@@ -1,10 +1,12 @@
+import { checkChunkCount } from './chunk-count.js';
 import { copyAttributes } from './attributes.js';
 import { groundColumns, objectColumns, sectionColumns } from './columns.js';
 import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
 import { axisRange, boundary, cellAt, checkOrigin, local, positiveEnd, slices } from './grid.js';
-import type { EdgeEnd, Node, PlacedScene, Point, Port } from './model.js';
+import type { EdgeEnd, Node, PlacedScene, Port } from './model.js';
+import { preparePath, type PathSegment } from './path.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from './snapshot.js';
-import { finite, forEachRow, indexScene, uint32 } from './validation.js';
+import { finite, indexScene, uint32 } from './validation.js';
 
 interface DraftChunk {
   cellU: number;
@@ -100,6 +102,35 @@ export function packScene(
     bounds: emptyBounds(),
   }));
 
+  // Check all ranges and path ordinals before a large ground or path expands into cells.
+  const ground = fragments.map((f) => {
+    const us = axisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
+    const vs = axisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
+    // A ground rectangle needs one distinct output chunk per covered cell.
+    uint32((us.last - us.first + 1) * (vs.last - vs.first + 1), 'ground chunk count');
+    return { us, vs };
+  });
+  const paths = [
+    ...scene.corridors.map((c, pathIndex) => ({
+      kind: 'corridors' as const,
+      pathIndex,
+      segments: preparePath(c.points, origin, c.id),
+    })),
+    ...scene.routes.map((r) => ({
+      kind: 'edges' as const,
+      pathIndex: index.edgeIndices.get(r.edgeId)!,
+      segments: preparePath(r.points, origin, r.edgeId),
+    })),
+  ];
+  const edges = scene.edges.map((e) => ({
+    id: e.id,
+    directed: e.directed,
+    source: copyEnd(e.source),
+    target: copyEnd(e.target),
+    ...(e.weight === undefined ? {} : { weight: e.weight }),
+    ...(e.metadata === undefined ? {} : { metadata: copyAttributes(e.metadata, true) }),
+  }));
+
   function packObject(node: Node, entityIndex: number, kind: 'nodes' | 'landmarks'): PackedNode {
     const p = index.placements.get(node.id)!;
     const fragmentIndex = index.primary.get(node.containerId)!;
@@ -157,11 +188,26 @@ export function packScene(
     kind: landmark.kind,
   }));
 
-  fragments.forEach((f, fragmentIndex) => {
-    const us = axisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
-    const vs = axisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
-    // A ground rectangle needs one distinct output chunk per covered cell.
-    uint32((us.last - us.first + 1) * (vs.last - vs.first + 1), 'ground chunk count');
+  checkChunkCount((add) => {
+    for (const c of drafts.values()) {
+      add(c.cellU, c.cellU + 1, c.cellV, c.cellV + 1);
+    }
+    for (const { us, vs } of ground) {
+      add(us.first, us.last + 1, vs.first, vs.last + 1);
+    }
+    for (const path of paths) {
+      for (const { horizontal, range, fixedCell } of path.segments) {
+        if (horizontal) {
+          add(range.first, range.last + 1, fixedCell, fixedCell + 1);
+        } else {
+          add(fixedCell, fixedCell + 1, range.first, range.last + 1);
+        }
+      }
+    }
+  });
+
+  ground.forEach(({ us, vs }, fragmentIndex) => {
+    const f = fragments[fragmentIndex]!;
     for (const u of slices(us)) {
       for (const v of slices(vs)) {
         const chunk = chunkAt(u.index, v.index);
@@ -194,44 +240,20 @@ export function packScene(
   }
 
   function packPath(
-    points: readonly Point[],
+    segments: readonly PathSegment[],
     pathIndex: number,
     kind: 'edges' | 'corridors',
-    id: string,
   ): void {
-    if (points.length < 2) {
-      throw new Error(`Path needs two points: ${id}`);
-    }
-    forEachRow(points, `points of ${id}`, (point) => {
-      finite(point.u, 'path point.u');
-      finite(point.v, 'path point.v');
-    });
-    let sequence = 0;
-    for (let i = 1; i < points.length; i++) {
-      const a = points[i - 1]!;
-      const b = points[i]!;
-      const horizontal = a.v === b.v;
-      if (horizontal === (a.u === b.u)) {
-        throw new Error(`Expected nonzero orthogonal segment: ${id}`);
-      }
-      const moving = horizontal ? 'u' : 'v';
-      const fixed = horizontal ? 'v' : 'u';
-      const reverse = a[moving] > b[moving];
-      const range = axisRange(
-        origin[moving],
-        Math.min(a[moving], b[moving]),
-        Math.max(a[moving], b[moving]),
-      );
-      const fixedCell = cellAt(a[fixed], origin[fixed]);
-      uint32(sequence + (range.last - range.first), 'path sequence');
+    for (const { horizontal, fixed, fixedCell, range, reverse, firstSequence } of segments) {
+      let sequence = firstSequence;
       for (const part of slices(range, reverse)) {
         const chunk = horizontal ? chunkAt(part.index, fixedCell) : chunkAt(fixedCell, part.index);
         const start = reverse ? part.hi : part.lo;
         const end = reverse ? part.lo : part.hi;
-        const u0 = horizontal ? start : a.u;
-        const u1 = horizontal ? end : a.u;
-        const v0 = horizontal ? a.v : start;
-        const v1 = horizontal ? a.v : end;
+        const u0 = horizontal ? start : fixed;
+        const u1 = horizontal ? end : fixed;
+        const v0 = horizontal ? fixed : start;
+        const v1 = horizontal ? fixed : end;
         const ou = chunk.origin[0]!;
         const ov = chunk.origin[1]!;
         const startU = local(u0, ou);
@@ -247,9 +269,8 @@ export function packScene(
       }
     }
   }
-  scene.corridors.forEach((c, i) => packPath(c.points, i, 'corridors', c.id));
-  for (const r of scene.routes) {
-    packPath(r.points, index.edgeIndices.get(r.edgeId)!, 'edges', r.edgeId);
+  for (const path of paths) {
+    packPath(path.segments, path.pathIndex, path.kind);
   }
 
   const chunks: Chunk[] = Array.from(drafts.values())
@@ -267,14 +288,6 @@ export function packScene(
       corridors: sectionColumns(c.corridors),
       edges: sectionColumns(c.edges),
     }));
-  const edges = scene.edges.map((e) => ({
-    id: e.id,
-    directed: e.directed,
-    source: copyEnd(e.source),
-    target: copyEnd(e.target),
-    ...(e.weight === undefined ? {} : { weight: e.weight }),
-    ...(e.metadata === undefined ? {} : { metadata: copyAttributes(e.metadata, true) }),
-  }));
   return {
     schemaVersion: 1,
     geometryRevision,

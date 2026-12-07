@@ -232,3 +232,64 @@ it('includes the decoded height of a port on the upper edge in the owner and fra
   expect(owner.bounds.maxHeightZ).toBeGreaterThanOrEqual(portZ);
   expect(snapshot.fragments[0]!.bounds.maxHeightZ).toBeGreaterThanOrEqual(portZ);
 });
+
+it('checks the last sequence of a whole path before expanding any ground or path', () => {
+  const s = sampleScene();
+  const enumerate = vi.spyOn(grid, 'slices').mockImplementation(() => {
+    throw new Error('Started enumeration');
+  });
+  const points = [
+    { u: 0, v: 0 },
+    { u: 34359738384, v: 0 },
+    { u: 0, v: 0 },
+  ];
+  expect(() => packScene({ ...s, routes: [{ edgeId: s.edges[0]!.id, points }] })).toThrow(
+    /path sequence/,
+  );
+  expect(() =>
+    packScene({
+      ...s,
+      corridors: [
+        {
+          id: 'first',
+          points: [
+            { u: 0, v: 0 },
+            { u: 16, v: 0 },
+          ],
+        },
+        { id: 'too long', points },
+      ],
+    }),
+  ).toThrow(/path sequence/);
+  expect(enumerate).not.toHaveBeenCalled();
+});
+
+it('counts distinct chunk owners when several valid ranges could overflow the output array', () => {
+  const s = sampleScene();
+  const enumerate = vi.spyOn(grid, 'slices').mockImplementation(() => {
+    throw new Error('Started enumeration');
+  });
+  const half = 2 ** 35;
+  const empty = {
+    ...s,
+    nodes: [],
+    landmarks: [],
+    edges: [],
+    routes: [],
+    fragments: [],
+    placements: [],
+    containers: [],
+  };
+  const path = (lastU: number) => ({
+    id: 'p',
+    points: [
+      { u: 0, v: 0 },
+      { u: half, v: 0 },
+      { u: lastU, v: 0 },
+    ],
+  });
+  expect(() => packScene({ ...empty, corridors: [path(2 * half)] })).toThrow(/chunk count/);
+  expect(enumerate).not.toHaveBeenCalled();
+  // Same section count, but the return leg reuses every owner. Stop before allocation.
+  expect(() => packScene({ ...empty, corridors: [path(0)] })).toThrow('Started enumeration');
+});
