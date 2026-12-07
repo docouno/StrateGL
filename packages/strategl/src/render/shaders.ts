@@ -93,8 +93,8 @@ uvec2 multiplyWords(uint a, uint b) {
 }
 `;
 
-export const VOLUME_CLIP_W = 2 ** -16;
-export const VOLUME_DEPTH_UNIT = 2 ** -24;
+export const VOLUME_CLIP_W: number = 2 ** -16;
+export const VOLUME_DEPTH_UNIT: number = 2 ** -24;
 
 export const volumeShaders: ShaderSource<
   | ViewUniform
