@@ -452,3 +452,54 @@ test('updates physical dimensions when only the writing axes change', async ({ p
     [280.5, 124.25],
   ]);
 });
+
+test('measures the rendered border box across fractional padding and nested scales', async ({
+  page,
+}) => {
+  for (const width of [0.109375, 160.109375]) {
+    const size = await mount(
+      page,
+      'plan',
+      `#host {transform:scale(1.75,2)} #surface {width:${width}px; height:20px; padding:0 .2px; scale:50% 125%}`,
+    );
+    const physical = await page.locator('#surface').evaluate((el) => {
+      const rect = el.getBoundingClientRect();
+      return [rect.width / (1.75 * 0.5), rect.height / (2 * 1.25)];
+    });
+    expect(size).toEqual(physical);
+    expect(physical[0]).toBeGreaterThan(0);
+    const refreshed = await page.evaluate(() => {
+      window.refreshSize();
+      return [window.camera.widthCss, window.camera.heightCss];
+    });
+    expect(refreshed).toEqual(physical);
+  }
+});
+
+test('follows writing axes after the mounted surface moves to a different parent', async ({
+  page,
+}) => {
+  await mount(
+    page,
+    'plan',
+    '#surface { width:auto; height:auto; inline-size:280.5px; block-size:124.25px } .vertical {writing-mode:vertical-rl}',
+  );
+  await page.evaluate(() => {
+    const next = document.body.appendChild(document.createElement('section'));
+    next.id = 'next';
+    next.moveBefore(document.getElementById('surface')!, null);
+  });
+  await page.locator('#next').evaluate((el) => el.classList.add('vertical'));
+  await expect
+    .poll(() => page.evaluate(() => [window.camera.widthCss, window.camera.heightCss]))
+    .toEqual([124.25, 280.5]);
+  expect(
+    await page.evaluate(() => {
+      window.camera.fitBounds(
+        { minU: 0, maxU: 10, minV: 0, maxV: 1, minZ: 0, maxHeightZ: 0 },
+        { durationMs: 0 },
+      );
+      return window.camera.zoom;
+    }),
+  ).toBe(12.425);
+});
