@@ -20,3 +20,6 @@ export {
   type WebGL2BackendOptions,
 } from './render/webgl2.js';
 export { WebGL2Error, type WebGL2DiagnosticCode } from './render/webgl-resources.js';
+export type * from './world/types.js';
+export { compileWorldPack } from './world/compile.js';
+export { Prisms } from './world/prisms.js';

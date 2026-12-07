@@ -1,15 +1,36 @@
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type { ShaderSource } from './webgl-resources.js';
 
-const viewUniforms = ['u_css', 'u_origin', 'u_originResidual', 'u_zoom', 'u_iso'] as const;
-type ViewUniform = (typeof viewUniforms)[number];
+export type ViewUniform = 'u_css' | 'u_origin' | 'u_originResidual' | 'u_zoom' | 'u_iso';
 
-const header = `#version 300 es
+export type GroundUniform = ViewUniform | 'u_color';
+export type VolumeUniform =
+  ViewUniform | 'u_depthScale' | 'u_depthShift' | 'u_albedo' | 'u_masks' | 'u_region';
+export type LineUniform =
+  | ViewUniform
+  | 'u_width'
+  | 'u_cssPerPixel'
+  | 'u_dash'
+  | 'u_dashPeriod'
+  | 'u_phasePerStep'
+  | 'u_color';
+export type ResolveUniform = 'u_linear' | 'u_alpha' | 'u_premultiply';
+
+const VIEW_UNIFORMS: readonly ViewUniform[] = [
+  'u_css',
+  'u_origin',
+  'u_originResidual',
+  'u_zoom',
+  'u_iso',
+];
+
+const HEADER = `#version 300 es
 precision highp float;
 precision highp int;
 `;
 
-const projection = `
+function projectionSnippet(): string {
+  return `
 uniform vec2 u_css;
 uniform vec2 u_origin;
 uniform vec2 u_originResidual;
@@ -45,76 +66,127 @@ vec2 quadCorner() {
   return vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);
 }
 `;
+}
 
-const colorFragment =
-  header +
-  `
-uniform vec4 u_color;
-out vec4 outColor;
-void main() { outColor = u_color; }
-`;
-
-export const groundShaders: ShaderSource<ViewUniform | 'u_color'> = {
-  name: 'ground',
-  uniforms: [...viewUniforms, 'u_color'],
-  vertex:
-    header +
-    projection +
-    `
+export function createGroundShaders(): ShaderSource<GroundUniform> {
+  return {
+    name: 'ground',
+    uniforms: [...VIEW_UNIFORMS, 'u_color'],
+    vertex:
+      HEADER +
+      projectionSnippet() +
+      `
 layout(location=0) in vec4 a_rect;
 void main() {
   vec2 p = a_rect.xy + quadCorner() * a_rect.zw;
   gl_Position = vec4(clipXY(projectPosition(vec3(p, 0.0))), 0.0, 1.0);
 }
 `,
-  fragment: colorFragment,
-};
-
-const transfer = `
-vec3 decodeSrgb(vec3 rgb) {
-  return mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)),
-    greaterThan(rgb, vec3(0.04045)));
+    fragment:
+      HEADER +
+      `
+uniform vec4 u_color;
+out vec4 outColor;
+void main() { outColor = u_color; }
+`,
+  };
 }
 
-vec3 encodeSrgb(vec3 rgb) {
-  return mix(12.92 * rgb, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055,
-    greaterThan(rgb, vec3(0.0031308)));
-}
-`;
-
-export const volumeShaders: ShaderSource<
-  ViewUniform | 'u_depth' | 'u_albedo' | 'u_masks' | 'u_region'
-> = {
-  name: 'volume',
-  uniforms: [...viewUniforms, 'u_depth', 'u_albedo', 'u_masks', 'u_region'],
-  vertex:
-    header +
-    projection +
-    `
+export function createVolumeShaders(): ShaderSource<VolumeUniform> {
+  const hHi = Math.fround(ISO_HEIGHT);
+  const hLo = Math.fround(ISO_HEIGHT - hHi);
+  return {
+    name: 'volume',
+    uniforms: [...VIEW_UNIFORMS, 'u_depthScale', 'u_depthShift', 'u_albedo', 'u_masks', 'u_region'],
+    vertex:
+      HEADER +
+      projectionSnippet() +
+      `
 layout(location=0) in vec3 a_position;
 layout(location=1) in vec3 a_normal;
 layout(location=2) in vec2 a_uv;
 layout(location=3) in vec3 a_anchor;
-layout(location=4) in vec3 a_scale;
-layout(location=5) in vec4 a_tintEmissive;
-uniform vec2 u_depth;
+layout(location=4) in vec3 a_anchorLow;
+layout(location=5) in vec3 a_scale;
+layout(location=6) in vec3 a_scaleLow;
+layout(location=7) in vec3 a_logScale;
+layout(location=8) in vec4 a_tintEmissive;
+uniform float u_depthScale;
+uniform vec2 u_depthShift;
 out vec3 v_normal;
 out vec2 v_uv;
 flat out vec4 v_tintEmissive;
+flat out vec3 v_logScale;
+
+const float H_HI = ${hHi};
+const float H_LO = ${hLo};
+
+vec2 twoSum(float a, float b) {
+  float s = a + b;
+  float bb = s - a;
+  return vec2(s, (a - (s - bb)) + (b - bb));
+}
+
+vec2 ddAdd(vec2 a, vec2 b) {
+  vec2 s = twoSum(a.x, b.x);
+  return twoSum(s.x, s.y + (a.y + b.y));
+}
+
+vec3 mulError3(vec3 a, vec3 b, vec3 p) {
+  vec3 hiA = uintBitsToFloat(floatBitsToUint(a) & uvec3(0xfffff000u));
+  vec3 hiB = uintBitsToFloat(floatBitsToUint(b) & uvec3(0xfffff000u));
+  vec3 loA = a - hiA;
+  vec3 loB = b - hiB;
+  return ((hiA * hiB - p + loA * hiB) + hiA * loB) + loA * loB;
+}
+
+float mulError1(float a, float b, float p) {
+  float hiA = uintBitsToFloat(floatBitsToUint(a) & 0xfffff000u);
+  float hiB = uintBitsToFloat(floatBitsToUint(b) & 0xfffff000u);
+  float loA = a - hiA;
+  float loB = b - hiB;
+  return ((hiA * hiB - p + loA * hiB) + hiA * loB) + loA * loB;
+}
+
+vec2 ddMul(vec2 a, vec2 b) {
+  float p = a.x * b.x;
+  return twoSum(p, mulError1(a.x, b.x, p) + (a.x * b.y + a.y * b.x));
+}
 
 void main() {
-  vec3 p = a_anchor + a_position * a_scale;
-  float depth = u_iso ? H * (p.x + p.y) + p.z : p.z;
-  gl_Position = vec4(clipXY(projectPosition(p)), -(u_depth.x * depth + u_depth.y), 1.0);
-  v_normal = a_normal / a_scale;
+  vec3 scaled = a_position * a_scale;
+  vec3 scaledLow = mulError3(a_position, a_scale, scaled) + a_position * a_scaleLow;
+  vec2 localU = ddAdd(vec2(a_anchor.x, a_anchorLow.x), vec2(scaled.x, scaledLow.x));
+  vec2 localV = ddAdd(vec2(a_anchor.y, a_anchorLow.y), vec2(scaled.y, scaledLow.y));
+  vec2 localZ = ddAdd(vec2(a_anchor.z, a_anchorLow.z), vec2(scaled.z, scaledLow.z));
+
+  vec2 relU = ddAdd(vec2(u_origin.x, u_originResidual.x), localU);
+  vec2 relV = ddAdd(vec2(u_origin.y, u_originResidual.y), localV);
+  vec2 projected;
+  if (u_iso) {
+    vec2 dx = ddAdd(relU, -relV);
+    vec2 elev = ddMul(localZ, vec2(H_HI, H_LO));
+    vec2 dy = ddAdd(ddAdd(relU, -elev), ddAdd(relV, -elev));
+    projected = u_zoom * vec2(dx.x + dx.y, 0.5 * (dy.x + dy.y));
+  } else {
+    projected = u_zoom * vec2(relU.x + relU.y, relV.x + relV.y);
+  }
+
+  vec2 depth = ddAdd(u_depthShift, localZ);
+  if (u_iso) {
+    depth = ddAdd(depth, ddMul(ddAdd(localU, localV), vec2(H_HI, H_LO)));
+  }
+  float clipDepth = (depth.x + depth.y) * u_depthScale;
+  gl_Position = vec4(clipXY(projected), -clipDepth, 1.0);
+  v_normal = a_normal;
   v_uv = a_uv;
   v_tintEmissive = a_tintEmissive;
+  v_logScale = a_logScale;
 }
 `,
-  fragment:
-    header +
-    transfer +
-    `
+    fragment:
+      HEADER +
+      `
 uniform highp sampler2D u_albedo;
 uniform highp sampler2D u_masks;
 uniform vec4 u_region;
@@ -122,21 +194,35 @@ uniform bool u_iso;
 in vec3 v_normal;
 in vec2 v_uv;
 flat in vec4 v_tintEmissive;
+flat in vec3 v_logScale;
 out vec4 outColor;
+
+vec3 transformedNormal(vec3 normal) {
+  vec3 magnitude = abs(normal);
+  bvec3 present = greaterThan(magnitude, vec3(0.0));
+  uint components = uint(present.x) + uint(present.y) + uint(present.z);
+  // An axis stays an axis under any positive diagonal scale.
+  if (components <= 1u) return sign(normal);
+  vec3 exponent = mix(vec3(-1024.0), log2(mix(vec3(1.0), magnitude, present)) - v_logScale, present);
+  float largest = max(exponent.x, max(exponent.y, exponent.z));
+  return normalize(sign(normal) * exp2(exponent - largest));
+}
 
 void main() {
   vec2 uv = mix(u_region.xy, u_region.zw, clamp(v_uv, 0.0, 1.0));
   vec3 base = texture(u_albedo, uv).rgb;
   vec2 mask = texture(u_masks, uv).rg;
-  vec3 tinted = mix(base, base * decodeSrgb(v_tintEmissive.rgb), mask.r);
-  vec3 light = normalize(vec3(-1.0, -1.0, 2.0));
-  float lit = u_iso ? 0.4 + 0.6 * max(0.0, dot(normalize(v_normal), light)) : 1.0;
+  vec3 tinted = mix(base, base * v_tintEmissive.rgb, mask.r);
+  vec3 light = normalize(vec3(-1.0, 1.0, 2.0));
+  float lit = u_iso ? 0.4 + 0.6 * max(0.0, dot(transformedNormal(v_normal), light)) : 1.0;
   outColor = vec4(clamp(tinted * (lit + mask.g * v_tintEmissive.a), 0.0, 1.0), 1.0);
 }
 `,
-};
+  };
+}
 
-const lineGeometry = `
+export function createLineShaders(): ShaderSource<LineUniform> {
+  const lineGeometry = `
 vec2 perpendicular(vec2 v) { return vec2(-v.y, v.x); }
 
 vec2 divider(vec2 along, vec2 neighbor) {
@@ -145,31 +231,22 @@ vec2 divider(vec2 along, vec2 neighbor) {
   return dot(neighbor, neighbor) > 0.0 && dot(sum, sum) > 1e-8 ? normalize(sum) : vec2(0.0);
 }
 `;
-
-export const lineShaders: ShaderSource<
-  | ViewUniform
-  | 'u_width'
-  | 'u_cssPerPixel'
-  | 'u_dash'
-  | 'u_dashPeriod'
-  | 'u_phasePerStep'
-  | 'u_color'
-> = {
-  name: 'polyline',
-  uniforms: [
-    ...viewUniforms,
-    'u_width',
-    'u_cssPerPixel',
-    'u_dash',
-    'u_dashPeriod',
-    'u_phasePerStep',
-    'u_color',
-  ],
-  vertex:
-    header +
-    projection +
-    lineGeometry +
-    `
+  return {
+    name: 'polyline',
+    uniforms: [
+      ...VIEW_UNIFORMS,
+      'u_width',
+      'u_cssPerPixel',
+      'u_dash',
+      'u_dashPeriod',
+      'u_phasePerStep',
+      'u_color',
+    ],
+    vertex:
+      HEADER +
+      projectionSnippet() +
+      lineGeometry +
+      `
 layout(location=0) in vec3 a_start;
 layout(location=1) in vec3 a_end;
 layout(location=2) in vec3 a_prev;
@@ -193,8 +270,8 @@ flat out vec2 v_endDivider;
 flat out vec2 v_runStart;
 flat out vec2 v_runEnd;
 
+// Build the high and low words from 16-bit limbs.
 uvec2 multiplyWords(uint a, uint b) {
-  // GLSL ES 3.00 has no extended multiply. Keep the 64-bit product in two words.
   uint bottom = (a & 0xffffu) * (b & 0xffffu);
   uint middle = (a >> 16u) * (b & 0xffffu) + (bottom >> 16u);
   uint crossTerm = (a & 0xffffu) * (b >> 16u) + (middle & 0xffffu);
@@ -320,10 +397,10 @@ void main() {
   gl_Position = vec4(clipXY(anchor + offset), 0.0, 1.0);
 }
 `,
-  fragment:
-    header +
-    lineGeometry +
-    `
+    fragment:
+      HEADER +
+      lineGeometry +
+      `
 uniform vec2 u_css;
 uniform vec2 u_cssPerPixel;
 uniform vec4 u_color;
@@ -395,23 +472,29 @@ void main() {
   outColor = u_color * coverage;
 }
 `,
-};
+  };
+}
 
-export const resolveShaders: ShaderSource<'u_linear' | 'u_alpha' | 'u_premultiply'> = {
-  name: 'resolve',
-  uniforms: ['u_linear', 'u_alpha', 'u_premultiply'],
-  vertex:
-    header +
-    `
+export function createResolveShaders(): ShaderSource<ResolveUniform> {
+  return {
+    name: 'resolve',
+    uniforms: ['u_linear', 'u_alpha', 'u_premultiply'],
+    vertex:
+      HEADER +
+      `
 void main() {
   vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }
 `,
-  fragment:
-    header +
-    transfer +
-    `
+    fragment:
+      HEADER +
+      `
+vec3 encodeSrgb(vec3 rgb) {
+  return mix(12.92 * rgb, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055,
+    greaterThan(rgb, vec3(0.0031308)));
+}
+
 uniform highp sampler2D u_linear;
 uniform bool u_alpha;
 uniform bool u_premultiply;
@@ -428,4 +511,5 @@ void main() {
   }
 }
 `,
-};
+  };
+}

@@ -48,15 +48,15 @@ function unique<T>(map: Map<string, T>, id: string, value: T, field: string): vo
   map.set(id, value);
 }
 
-function indexPorts(
-  ports: readonly Port[] = [],
+export function indexPorts(
+  ports: readonly Port[] | undefined,
   u: number,
   v: number,
   owner: string,
 ): Map<string, Port> {
   const byId = new Map<string, Port>();
-  forEachRow(ports, `ports of ${owner}`, (p) => {
-    checkId(p.id, 'port.id');
+  forEachRow(ports === undefined ? [] : ports, `ports of ${owner}`, (p) => {
+    checkId(p.id, `port.id of ${owner}`);
     if (byId.has(p.id)) {
       throw new Error(`Duplicate port ${owner}/${p.id}`);
     }

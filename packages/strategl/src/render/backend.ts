@@ -30,7 +30,7 @@ export interface VolumeBatch {
   readonly template: ResourceId;
   readonly material: ResourceId;
   /** Per instance: local (u,v,baseZ), then positive (scaleU,scaleV,scaleZ). */
-  readonly geometry: Float32Array;
+  readonly geometry: Float64Array;
   /** Per instance: sRGB tint (r,g,b), then linear emissive strength. */
   readonly attributes: Float32Array;
 }
