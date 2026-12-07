@@ -2,8 +2,10 @@
 
 StrateGL is a TypeScript library for visualizing spatial graphs. This repository contains the library and its browser workbench.
 
-- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes the package version, `strategl/layout` is reserved for headless layout, and `strategl/worker` defines the transport and fallback types.
+- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes the package version and spatial types, `strategl/layout` builds and packs headless scenes, and `strategl/worker` defines the transport and fallback types.
 - [`apps/workbench`](apps/workbench) is a private React app that displays the library version through its public package export.
+
+See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
 
 ## Develop
 
