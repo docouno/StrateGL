@@ -36,6 +36,9 @@ interface ChunkVolumeBounds extends VolumeBounds {
   readonly originU: number;
   readonly originV: number;
   readonly originZ: number;
+  /** Two Float64 words of the absolute U + V at the local anchor. */
+  readonly heading: number;
+  readonly headingResidual: number;
 }
 
 export interface TemplateData {
@@ -52,6 +55,12 @@ export interface ChunkData {
   source: RenderChunk;
   bounds: ChunkVolumeBounds | null;
   geometry: readonly Float32Array[];
+}
+
+/** Recover the part rounded away by a finite Float64 addition. */
+function sumError(a: number, b: number, sum: number): number {
+  const part = sum - a;
+  return a - (sum - part) + (b - part);
 }
 
 function emptyBounds(): VolumeBounds {
@@ -300,7 +309,14 @@ export function chunkBounds(
   ]) {
     requireCondition(Number.isFinite(Math.fround(value)), 'Volume bounds exceed Float32 range');
   }
-  return { ...bounds, originU, originV, originZ };
+  const chunkHeading = source.originU + source.originV;
+  const localHeading = originU + originV;
+  const heading = chunkHeading + localHeading;
+  const headingResidual =
+    sumError(source.originU, source.originV, chunkHeading) +
+    sumError(originU, originV, localHeading) +
+    sumError(chunkHeading, localHeading, heading);
+  return { ...bounds, originU, originV, originZ, heading, headingResidual };
 }
 
 export function prepareChunk(

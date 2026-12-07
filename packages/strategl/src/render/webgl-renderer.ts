@@ -65,6 +65,19 @@ type ViewUniforms = Record<
   WebGLUniformLocation | null
 >;
 
+function depthOffset(
+  bounds: NonNullable<ChunkData['bounds']>,
+  base: NonNullable<ChunkData['bounds']>,
+  iso: boolean,
+): number {
+  const dz = bounds.originZ - base.originZ;
+  if (!iso) {
+    return dz;
+  }
+  const heading = bounds.heading - base.heading + (bounds.headingResidual - base.headingResidual);
+  return ISO_HEIGHT * heading + dz;
+}
+
 // A shared t must produce the same world point before either chunk subtracts its origin.
 function pointAt(start: number, end: number, t: number): number {
   if (t === 0) {
@@ -558,21 +571,30 @@ export class WebGLRenderer {
     gl.uniform1i(locations.u_iso, iso ? 1 : 0);
   }
 
-  private origin(
-    u: ViewUniforms,
-    du: number,
-    dv: number,
-    tail?: WebGLUniformLocation | null,
-  ): void {
+  private origin(u: ViewUniforms, du: number, dv: number): void {
     const hiU = Math.fround(du);
     const hiV = Math.fround(dv);
     const lowU = du - hiU;
     const lowV = dv - hiV;
     this.gl.uniform2f(u.u_origin, hiU, hiV);
     this.gl.uniform2f(u.u_originResidual, lowU, lowV);
-    if (tail) {
-      this.gl.uniform2f(tail, lowU - Math.fround(lowU), lowV - Math.fround(lowV));
-    }
+  }
+
+  private volumeCamera(
+    u: typeof this.volumes.locations,
+    relativeU: number,
+    relativeV: number,
+  ): void {
+    const du = relativeU * VOLUME_CLIP_W;
+    const dv = relativeV * VOLUME_CLIP_W;
+    this.origin(u, du, dv);
+    const residualU = du - Math.fround(du);
+    const residualV = dv - Math.fround(dv);
+    this.gl.uniform2f(
+      u.u_originTail,
+      residualU - Math.fround(residualU),
+      residualV - Math.fround(residualV),
+    );
   }
 
   private linePass(
@@ -628,26 +650,23 @@ export class WebGLRenderer {
     }
   }
 
-  private volumeDepthOrigin(
+  private volumeAnchor(
     u: typeof this.volumes.locations,
     originU: number,
     originV: number,
     originZ: number,
   ): void {
     const gl = this.gl;
-    const scaledU = originU * VOLUME_DEPTH_UNIT;
-    const scaledV = originV * VOLUME_DEPTH_UNIT;
-    const scaledZ = originZ * VOLUME_DEPTH_UNIT;
-    const highU = Math.fround(scaledU),
-      highV = Math.fround(scaledV),
-      highZ = Math.fround(scaledZ);
-    const midU = scaledU - highU,
-      midV = scaledV - highV,
-      midZ = scaledZ - highZ;
-    gl.uniform3f(u.u_depthHigh, highU, highV, highZ);
-    gl.uniform3f(u.u_depthMiddle, midU, midV, midZ);
+    const highU = Math.fround(originU),
+      highV = Math.fround(originV),
+      highZ = Math.fround(originZ);
+    const midU = originU - highU,
+      midV = originV - highV,
+      midZ = originZ - highZ;
+    gl.uniform3f(u.u_anchorHigh, highU, highV, highZ);
+    gl.uniform3f(u.u_anchorMiddle, midU, midV, midZ);
     gl.uniform3f(
-      u.u_depthTail,
+      u.u_anchorTail,
       midU - Math.fround(midU),
       midV - Math.fround(midV),
       midZ - Math.fround(midZ),
@@ -682,26 +701,20 @@ export class WebGLRenderer {
       return;
     }
     const base = reference.bounds;
-    const sourceU = reference.source.originU;
-    const sourceV = reference.source.originV;
     // Use the same chunk-local chart for the bounds and shader. Combine the two
     // anchor deltas before projecting so a rebase preserves the depth interval.
     let far = Infinity,
       near = -Infinity;
     for (let i = 0; i < ids.length; i++) {
-      const { source, bounds } = chunks.get(ids[i]!)!;
+      const { bounds } = chunks.get(ids[i]!)!;
       if (!bounds) {
         continue;
       }
-      const du = source.originU - sourceU + (bounds.originU - base.originU);
-      const dv = source.originV - sourceV + (bounds.originV - base.originV);
-      const dz = bounds.originZ - base.originZ;
-      const low =
-        (iso ? ISO_HEIGHT * (du + bounds.minU + (dv + bounds.minV)) : 0) + (dz + bounds.minZ);
-      const high =
-        (iso ? ISO_HEIGHT * (du + bounds.maxU + (dv + bounds.maxV)) : 0) + (dz + bounds.maxZ);
-      far = Math.min(far, low);
-      near = Math.max(near, high);
+      const offset = depthOffset(bounds, base, iso);
+      const low = (iso ? ISO_HEIGHT * (bounds.minU + bounds.minV) : 0) + bounds.minZ;
+      const high = (iso ? ISO_HEIGHT * (bounds.maxU + bounds.maxV) : 0) + bounds.maxZ;
+      far = Math.min(far, offset + low);
+      near = Math.max(near, offset + high);
     }
     const center = far / 2 + near / 2;
     // Keep an interior margin so a rounded extreme never clips an outer face.
@@ -728,13 +741,15 @@ export class WebGLRenderer {
       if (!bounds) {
         continue;
       }
-      this.origin(u, source.originU - centerU, source.originV - centerV, u.u_originTail);
-      this.volumeDepthOrigin(u, bounds.originU, bounds.originV, bounds.originZ);
-      const depthU = source.originU - sourceU + (bounds.originU - base.originU);
-      const depthV = source.originV - sourceV + (bounds.originV - base.originV);
-      const depthZ = bounds.originZ - base.originZ;
-      const shift =
-        ((iso ? ISO_HEIGHT * (depthU + depthV) : 0) + depthZ - center) * VOLUME_DEPTH_UNIT;
+      // Resolve the shared world anchor before subtracting the camera, so
+      // opposing chunk and instance offsets cannot consume a fractional pan.
+      this.volumeCamera(
+        u,
+        source.originU + bounds.originU - centerU,
+        source.originV + bounds.originV - centerV,
+      );
+      this.volumeAnchor(u, bounds.originU, bounds.originV, bounds.originZ);
+      const shift = (depthOffset(bounds, base, iso) - center) * VOLUME_DEPTH_UNIT;
       const shiftHigh = Math.fround(shift);
       const shiftResidual = shift - shiftHigh;
       gl.uniform3f(

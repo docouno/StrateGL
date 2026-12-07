@@ -600,8 +600,7 @@ test('keeps planar edges and isometric depth independent of chunk anchoring', as
           ['object', 'lower'],
         ]) {
           backend.draw(lab.frame(camera, ids));
-          const coverage = lab.image().filter((value, i) => i % 4 === 0 && value > 0).length;
-          mixed &&= coverage === 4096 && lab.pixel(64, 64)[1] === 255;
+          mixed &&= lab.image().every((value, i) => value === images[1]![i]);
         }
       }
       return {
@@ -615,9 +614,61 @@ test('keeps planar edges and isometric depth independent of chunk anchoring', as
       compare('plan', axis, 2 ** 40 + 2 ** 15 + 1 / 1024, 1, 4096),
       compare('plan', axis, 2 ** 45 + 2 ** 20 + 1 / 32, 1, 64),
     ]);
+    const iso = compare('isometric', 0, 2 ** 62, 2048, 1 / 16);
+    const close = lab.camera('isometric', 4);
+    const lower = lab.volume([-8, 0, -1, 32, 32, 1], [1, 0, 0, 0]);
+    backend.setChunk('lower', {
+      ...lab.chunk([{ ...lower, template: 'plane' }]),
+      geometryRevision: ++revision,
+    });
+    const overlap = [0, 2 ** 62].flatMap((origin) => {
+      const upper = lab.volume([origin, 0, 0, 32, 32, 1], [1, 1, 1, 0]);
+      backend.setChunk('object', {
+        ...lab.chunk([{ ...upper, template: 'plane' }], -origin),
+        geometryRevision: ++revision,
+      });
+      return [
+        ['lower', 'object'],
+        ['object', 'lower'],
+      ].map((ids) => {
+        backend.draw(lab.frame(close, ids));
+        return lab.pixel(64, 96);
+      });
+    });
+    const near = lab.volume([0, 0, 0, 32, 32, 1], [1, 1, 1, 0]);
+    const distant = lab.volume([0, 0, 0, 1, 1, 1], [1, 0, 0, 0]);
+    backend.setChunk('object', {
+      ...lab.chunk([{ ...near, template: 'plane' }]),
+      geometryRevision: ++revision,
+    });
+    backend.setChunk(
+      'distant',
+      lab.chunk([{ ...distant, template: 'plane' }], -(2 ** 60), 2 ** 60),
+    );
+    const withDistant = [['object'], ['object', 'distant'], ['distant', 'object']].map((ids) => {
+      backend.draw(lab.frame(close, ids));
+      return lab.image().filter((value, i) => i % 4 === 0 && value > 0).length;
+    });
+    const pan = (['plan', 'isometric'] as const).map((mode) => {
+      const camera = lab.camera(mode, 64, 0.125, 0.5);
+      const frame = lab.frame(camera, ['object']);
+      const images = [0, 2 ** 62].map((origin) => {
+        const batch = lab.volume([-origin, 0, 0, 1, 1, 1], [1, 1, 1, 0]);
+        backend.setChunk('object', {
+          ...lab.chunk([{ ...batch, template: 'plane' }], origin),
+          geometryRevision: ++revision,
+        });
+        backend.draw(frame);
+        return lab.image();
+      });
+      return images[0]!.every((value, i) => value === images[1]![i]);
+    });
     return {
       planCases,
-      iso: compare('isometric', 0, 2 ** 62, 2048, 1 / 16),
+      iso,
+      overlap,
+      withDistant,
+      pan,
       error: lab.gl.getError(),
     };
   });
@@ -627,6 +678,11 @@ test('keeps planar edges and isometric depth independent of chunk anchoring', as
     expect(result.same).toBe(true);
   }
   expect(proof.iso).toMatchObject({ coverage: 4096, same: true, mixed: true });
+  const control = proof.overlap[0]!;
+  expect(control[1]).toBeGreaterThan(200);
+  expect(proof.overlap).toEqual([control, control, control, control]);
+  expect(proof.withDistant).toEqual([4096, 4096, 4096]);
+  expect(proof.pan).toEqual([true, true]);
   expect(proof.error).toBe(0);
 });
 

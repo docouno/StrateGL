@@ -99,9 +99,9 @@ export const VOLUME_DEPTH_UNIT: number = 2 ** -24;
 export const volumeShaders: ShaderSource<
   | ViewUniform
   | 'u_originTail'
-  | 'u_depthHigh'
-  | 'u_depthMiddle'
-  | 'u_depthTail'
+  | 'u_anchorHigh'
+  | 'u_anchorMiddle'
+  | 'u_anchorTail'
   | 'u_depthScale'
   | 'u_depthShift'
   | 'u_albedo'
@@ -112,9 +112,9 @@ export const volumeShaders: ShaderSource<
   uniforms: [
     ...viewUniforms,
     'u_originTail',
-    'u_depthHigh',
-    'u_depthMiddle',
-    'u_depthTail',
+    'u_anchorHigh',
+    'u_anchorMiddle',
+    'u_anchorTail',
     'u_depthScale',
     'u_depthShift',
     'u_albedo',
@@ -141,9 +141,9 @@ layout(location=10) in vec4 a_elevationScale;
 // Third words of the unprojected planar anchor and scale.
 layout(location=11) in vec4 a_horizontalTail;
 uniform vec2 u_originTail;
-uniform vec3 u_depthHigh;
-uniform vec3 u_depthMiddle;
-uniform vec3 u_depthTail;
+uniform vec3 u_anchorHigh;
+uniform vec3 u_anchorMiddle;
+uniform vec3 u_anchorTail;
 uniform float u_depthScale;
 uniform vec3 u_depthShift;
 out vec3 v_normal;
@@ -314,8 +314,8 @@ SplitPosition projectedElevation(float scaledZ, SplitPosition local) {
 
 SplitPosition diagonal(SplitPosition value) {
   return addPosition(
-    SplitPosition(value.high.xx * CLIP_W, value.middle.xx * CLIP_W, value.tail.xx * CLIP_W),
-    SplitPosition(-value.high.yy * CLIP_W, -value.middle.yy * CLIP_W, -value.tail.yy * CLIP_W));
+    SplitPosition(value.high.xx, value.middle.xx, value.tail.xx),
+    SplitPosition(-value.high.yy, -value.middle.yy, -value.tail.yy));
 }
 
 void main() {
@@ -324,10 +324,12 @@ void main() {
   vec3 productError = multiplicationError(a_position, a_scale, scaled);
   vec2 planarTail = multiplicationError(a_position, a_scaleLow, secondary).xy
     + a_position.xy * a_horizontalTail.zw;
-  SplitPosition planarOffset = addPosition(
+  SplitPosition planarOffset = scalePosition(addPosition(
     SplitPosition(scaled.xy, productError.xy, vec2(0.0)),
-    SplitPosition(secondary.xy, planarTail, vec2(0.0)));
-  SplitPosition anchor = SplitPosition(a_anchor.xy, a_anchorLow.xy, a_horizontalTail.xy);
+    SplitPosition(secondary.xy, planarTail, vec2(0.0))), CLIP_W);
+  SplitPosition anchor = addPosition(
+    scalePosition(SplitPosition(a_anchor.xy, a_anchorLow.xy, a_horizontalTail.xy), CLIP_W),
+    scalePosition(SplitPosition(-u_anchorHigh.xy, -u_anchorMiddle.xy, -u_anchorTail.xy), CLIP_W));
   SplitPosition localZ = SplitPosition(scaled.zz, (productError + secondary).zz, vec2(0.0));
   if (a_position.z != 0.0 && max(abs(a_anchor.z), abs(scaled.z)) >= PRECISE_HEIGHT) {
     localZ = multiplyFloat64(SplitPosition(a_scale.zz, a_scaleLow.zz, vec2(a_elevationScale.w)),
@@ -341,18 +343,18 @@ void main() {
     // chart before adding potentially small local offsets to the camera terms.
     SplitPosition horizontal = addPosition(diagonal(camera), diagonal(anchor));
     horizontal = addPosition(horizontal, diagonal(planarOffset));
-    SplitPosition elevation = projectedElevation(scaled.z, localZ);
+    SplitPosition elevation = scalePosition(projectedElevation(scaled.z, localZ), CLIP_W);
     SplitPosition vertical = addPosition(
       scalePosition(camera, 0.5),
       SplitPosition(-elevation.high, -elevation.middle, -elevation.tail));
     vertical = addPosition(vertical, scalePosition(anchor, 0.5));
     vertical = addPosition(vertical, scalePosition(planarOffset, 0.5));
-    vec2 screenHeight = (vertical.high * CLIP_W + vertical.middle * CLIP_W) + vertical.tail * CLIP_W;
+    vec2 screenHeight = (vertical.high + vertical.middle) + vertical.tail;
     projected = vec2((horizontal.high.x + horizontal.middle.x) + horizontal.tail.x,
       screenHeight.x + screenHeight.y);
   } else {
-    SplitPosition relative = addPosition(scalePosition(camera, CLIP_W), scalePosition(anchor, CLIP_W));
-    relative = addPosition(relative, scalePosition(planarOffset, CLIP_W));
+    SplitPosition relative = addPosition(camera, anchor);
+    relative = addPosition(relative, planarOffset);
     projected = (relative.high + relative.middle) + relative.tail;
   }
   // A shared power-of-two clip W leaves the projection unchanged and keeps
@@ -363,14 +365,11 @@ void main() {
   // Power-of-two scaling keeps the operands finite before they cancel.
   SplitPosition depth = addPosition(
     SplitPosition(a_anchor.zz * DEPTH_UNIT, a_anchorLow.zz * DEPTH_UNIT, vec2(a_height.w * DEPTH_UNIT)),
-    SplitPosition(-u_depthHigh.zz, -u_depthMiddle.zz, -u_depthTail.zz));
+    SplitPosition(-u_anchorHigh.zz * DEPTH_UNIT, -u_anchorMiddle.zz * DEPTH_UNIT, -u_anchorTail.zz * DEPTH_UNIT));
   depth = addPosition(depth, scalePosition(localZ, DEPTH_UNIT));
   depth = addPosition(depth, SplitPosition(u_depthShift.xx, u_depthShift.yy, u_depthShift.zz));
   if (u_iso) {
-    SplitPosition xy = addPosition(
-      scalePosition(anchor, DEPTH_UNIT),
-      SplitPosition(-u_depthHigh.xy, -u_depthMiddle.xy, -u_depthTail.xy));
-    xy = addPosition(xy, scalePosition(planarOffset, DEPTH_UNIT));
+    SplitPosition xy = scalePosition(addPosition(anchor, planarOffset), DEPTH_UNIT / CLIP_W);
     SplitPosition sum = addPosition(SplitPosition(xy.high.xx, xy.middle.xx, xy.tail.xx),
       SplitPosition(xy.high.yy, xy.middle.yy, xy.tail.yy));
     vec3 horizontal = vec3(sum.high.x, sum.middle.x, sum.tail.x);
