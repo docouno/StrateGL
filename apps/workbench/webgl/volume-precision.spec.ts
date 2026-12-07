@@ -478,6 +478,59 @@ test('retains the depth interval when local heights are smaller than the absolut
   }
 });
 
+test('keeps depth representable across opposing anchors independent of chunk ownership', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { api, backend } = lab;
+    await lab.ready;
+    const world = api.compileWorldPack(api.Prisms);
+    const plan = world.resolve({
+      source: { type: 'node', footprint: [1, 1], heightEnvelope: 0, ports: [] },
+      view: { mode: 'plan' },
+    });
+    const template = world.templates.get(plan.parts[0]!.template)!;
+    backend.setTemplate('upper', template);
+    backend.setTemplate('raised', {
+      ...template,
+      vertices: template.vertices.map((value, i) => (i % 8 === 2 ? 1 : value)),
+    });
+    backend.setMaterialAtlas(lab.atlas());
+    const limit = 2 ** 127;
+    const low = { ...lab.volume([-1, 0, -limit, 1, 1, limit], [1, 1, 1, 0]), template: 'raised' };
+    const high = { ...lab.volume([0, 0, limit, 1, 1, 1], [1, 1, 1, 0]), template: 'upper' };
+    const camera = lab.camera('plan', 32, 0, 0.5);
+    function draw(ids: string[]) {
+      const drawn = backend.draw(lab.frame(camera, ids));
+      return {
+        drawn,
+        pixels: [lab.pixel(48, 64)[0], lab.pixel(80, 64)[0]],
+        error: lab.gl.getError(),
+      };
+    }
+    const result = [
+      [low, high],
+      [high, low],
+    ].map((batches, geometryRevision) => {
+      backend.setChunk('together', { ...lab.chunk(batches), geometryRevision });
+      return draw(['together']);
+    });
+    backend.setChunk('low', lab.chunk([low]));
+    backend.setChunk('high', lab.chunk([high]));
+    result.push(draw(['low', 'high']));
+    return result;
+  });
+  expect(proof).toEqual(
+    Array.from({ length: 3 }, () => ({
+      drawn: true,
+      pixels: [255, 255],
+      error: 0,
+    })),
+  );
+});
+
 test('clips visible portions of very large registered volumes in both projections', async ({
   page,
 }) => {
@@ -487,6 +540,7 @@ test('clips visible portions of very large registered volumes in both projection
     const { api, backend } = lab;
     await lab.ready;
     const assignment = { assembly: 'fixture', variant: 'tall' };
+    const roofProfiles = [0.5, 0.3, 0.625, 0.75];
     const world = api.compileWorldPack({
       ...api.Prisms,
       materials: {
@@ -507,13 +561,12 @@ test('clips visible portions of very large registered volumes in both projection
               coarseMaterial: 'plain',
               planMaterial: 'plain',
               sizes: [{ footprint: [1, 1], heightEnvelope: 3e38 }],
-              stages: [
-                {
-                  id: 'one',
-                  threshold: 0,
-                  boxes: [{ min: [0, 0, 0], max: [1, 1, 0.5], material: 'plain' }],
-                },
-              ],
+              channels: [{ channel: 'stage', attribute: 'profile' }],
+              stages: roofProfiles.map((maxZ, threshold) => ({
+                id: String(threshold),
+                threshold,
+                boxes: [{ min: [0, 0, 0], max: [1, 1, maxZ], material: 'plain' }],
+              })),
             },
           ],
         },
@@ -548,26 +601,40 @@ test('clips visible portions of very large registered volumes in both projection
       isoPixels.push({ drawn, pixels: [lab.pixel(64, 10), lab.pixel(64, 68)] });
     }
     const roofs = [];
-    for (const heightEnvelope of [2 ** 51, 2 ** 53, 3e38]) {
+    for (const [heightEnvelope, profile, anchorZ = 0] of [
+      [2 ** 51, 0],
+      [2 ** 51, 1],
+      [2 ** 51, 2],
+      [2 ** 51, 2, 2 ** 50],
+      [2 ** 53, 2],
+      [1e24, 3],
+      [3e38, 0],
+      [3e38, 3],
+    ] as const) {
+      const sample = world.specimens.find((item) => item.stage === String(profile))!;
       const result = world.resolve({
         view: { mode: 'isometric' },
         source:
           heightEnvelope === 3e38
-            ? { type: 'specimen', id }
+            ? { type: 'specimen', id: sample.id }
             : { type: 'node', footprint: [1, 1], ports: [], heightEnvelope },
+        attributes: { profile },
       });
-      const base = result.scale[2] * 0.5;
+      if (result.silhouette.type !== 'boxes') {
+        throw new Error('Expected volumetric roof');
+      }
+      const base = anchorZ + result.silhouette.boxes[0]!.max[2];
       const focus = 0.5 - Math.sqrt(1.5) * base;
       const camera = lab.camera('isometric', 64, focus, focus);
       const frame = lab.frame(camera, ['object']);
-      const shape = lab.assemblyVolumes(result, 'isometric');
+      const shape = lab.assemblyVolumes(result, 'isometric', [0, 0, anchorZ]);
       const elevatedPlan = lab.assemblyVolumes(planar, 'isometric', [0, 0, base]);
       const pixels = [elevatedPlan, shape].map((current) => {
         backend.setChunk('object', { ...lab.chunk(current), geometryRevision: ++revision });
         backend.draw(frame);
         return [56, 64, 72].map((x) => lab.pixel(x, 72)[0]!);
       });
-      roofs.push(pixels);
+      roofs.push({ heightEnvelope, profile, anchorZ, pixels });
     }
     return { planDrawn, planPixels, isoPixels, roofs, glError: lab.gl.getError() };
   });
@@ -575,9 +642,18 @@ test('clips visible portions of very large registered volumes in both projection
   expect(proof.planPixels).toEqual([0, 255]);
   expect(proof.isoPixels[0]!.pixels[0]![0]).toBeGreaterThan(100);
   expect(proof.isoPixels[1]).toEqual(proof.isoPixels[0]);
-  for (const [baseline, roof] of proof.roofs) {
-    expect(baseline!.every((pixel) => pixel >= 225)).toBe(true);
-    expect(roof).toEqual(baseline);
+  for (const {
+    heightEnvelope,
+    profile,
+    anchorZ,
+    pixels: [baseline, roof],
+  } of proof.roofs) {
+    const label = `envelope ${heightEnvelope}, profile ${profile}, anchor Z ${anchorZ}`;
+    expect(
+      baseline!.every((pixel) => pixel >= 225),
+      label,
+    ).toBe(true);
+    expect(roof, label).toEqual(baseline);
   }
   expect(proof.glError).toBe(0);
 });

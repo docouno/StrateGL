@@ -118,7 +118,8 @@ layout(location=7) in vec3 a_scaleLow;
 layout(location=8) in vec3 a_logScale;
 // Projected base high, low, tail and the unprojected base's tail.
 layout(location=9) in vec4 a_height;
-layout(location=10) in vec3 a_elevationScale; // Half the projected local height scale.
+// Half-projected scale in three words, then the unprojected scale's third word.
+layout(location=10) in vec4 a_elevationScale;
 uniform vec2 u_originTail;
 uniform vec3 u_depthOrigin;
 uniform vec4 u_depthScale;
@@ -129,6 +130,8 @@ flat out vec4 v_tintEmissive;
 flat out vec3 v_logScale;
 
 const float CLIP_W = 0.0000152587890625; // 2^-16
+const float H_MIDDLE = ${Math.fround(ISO_HEIGHT - Math.fround(ISO_HEIGHT))};
+const float H_TAIL = ${ISO_HEIGHT - Math.fround(ISO_HEIGHT) - Math.fround(ISO_HEIGHT - Math.fround(ISO_HEIGHT))};
 
 struct SplitPosition { vec2 high; vec2 low; };
 
@@ -173,6 +176,59 @@ vec3 multiplicationError(vec3 a, vec3 b, vec3 product) {
   return ((hiA * hiB - product + loA * hiB) + hiA * loB) + loA * loB;
 }
 
+HeightPosition multiplyHeight(vec3 words, float factor) {
+  vec3 products = words * factor;
+  vec3 errors = multiplicationError(words, vec3(factor), products);
+  return addHeight(HeightPosition(products.xx, errors.xx, vec2(0.0)),
+    HeightPosition(products.yy, errors.yy, products.zz + errors.zz));
+}
+
+HeightPosition roundHeightToFloat64(HeightPosition value) {
+  float top = value.high.x;
+  uint bits = floatBitsToUint(abs(top));
+  int exponent = int((bits >> 23u) & 255u) - 127;
+  // Rounding is immaterial to projection at magnitudes where a Float64 ULP
+  // would underflow the Float32 arithmetic used to represent the correction.
+  if (exponent < -74) return value;
+  if ((bits & 0x7fffffu) == 0u && sign(top) * (value.middle.x + value.tail.x) < 0.0) exponent--;
+  float step = exp2(float(exponent - 52));
+  float ticks = roundEven(value.middle.x / step);
+  float middle = ticks * step;
+  float remainder = ((value.middle.x - middle) + value.tail.x) / step;
+  float lower = floor(remainder);
+  float fraction = remainder - lower;
+  // The Float32 leading word is an even multiple of a Float64 ULP.
+  float odd = mod(mod(ticks, 2.0) + mod(lower, 2.0), 2.0);
+  float increment = float(fraction > 0.5 || (fraction == 0.5 && odd != 0.0));
+  return HeightPosition(value.high, vec2(middle), vec2((lower + increment) * step));
+}
+
+HeightPosition projectFloat64Height(HeightPosition world) {
+  vec3 halfZ = 0.5 * vec3(world.high.x, world.middle.x, world.tail.x);
+  HeightPosition projected = addHeight(multiplyHeight(halfZ, H), multiplyHeight(halfZ, H_MIDDLE));
+  return roundHeightToFloat64(addHeight(projected, multiplyHeight(halfZ, H_TAIL)));
+}
+
+HeightPosition projectedElevation(float scaledZ) {
+  HeightPosition base = HeightPosition(0.5 * a_height.xx, 0.5 * a_height.yy, 0.5 * a_height.zz);
+  // A Float64 ULP remains subpixel at this magnitude even at maximum zoom.
+  if (a_position.z == 0.0 || max(abs(a_anchor.z), abs(scaledZ)) < 1073741824.0) {
+    return addHeight(base, multiplyHeight(a_elevationScale.xyz, a_position.z));
+  }
+
+  HeightPosition local = roundHeightToFloat64(multiplyHeight(
+    vec3(a_scale.z, a_scaleLow.z, a_elevationScale.w), a_position.z));
+  HeightPosition world = addHeight(HeightPosition(a_anchor.zz, a_anchorLow.zz, vec2(a_height.w)), local);
+  HeightPosition rounded = roundHeightToFloat64(world);
+  HeightPosition error = addHeight(world, HeightPosition(-rounded.high, -rounded.middle, -rounded.tail));
+  // Match the camera on representable world elevations. If addition would
+  // erase a local offset, keep its projection separate from the base chart.
+  if (error.high.x == 0.0 && error.middle.x == 0.0 && error.tail.x == 0.0) {
+    return projectFloat64Height(rounded);
+  }
+  return addHeight(base, projectFloat64Height(local));
+}
+
 void main() {
   vec3 scaled = a_position * a_scale;
   vec3 scaledLow = multiplicationError(a_position, a_scale, scaled) + a_position * a_scaleLow;
@@ -194,17 +250,10 @@ void main() {
       SplitPosition(-localHigh.yy, -localLow.yy));
     diagonal = addPosition(diagonal, localDiagonal);
 
-    // The projected base and scale were split in Float64. Keep their third words
-    // until the camera and local height have cancelled, then apply the planar offset.
+    HeightPosition elevation = projectedElevation(scaled.z);
     HeightPosition vertical = addHeight(
       HeightPosition(0.5 * u_origin, 0.5 * u_originResidual, 0.5 * u_originTail),
-      HeightPosition(-0.5 * a_height.xx, -0.5 * a_height.yy, -0.5 * a_height.zz));
-    vec3 height = -a_elevationScale * a_position.z;
-    vec3 error = multiplicationError(-a_elevationScale, a_position.zzz, height);
-    HeightPosition localHeight = addHeight(
-      HeightPosition(height.xx, error.xx, vec2(0.0)),
-      HeightPosition(height.yy, error.yy, height.zz + error.zz));
-    vertical = addHeight(vertical, localHeight);
+      HeightPosition(-elevation.high, -elevation.middle, -elevation.tail));
     vertical = addHeight(vertical, HeightPosition(0.5 * local.high, 0.5 * local.low, vec2(0.0)));
     vec2 screenHeight = (vertical.high * CLIP_W + vertical.middle * CLIP_W) + vertical.tail * CLIP_W;
     projected = vec2(diagonal.high.x + diagonal.low.x, screenHeight.x + screenHeight.y);

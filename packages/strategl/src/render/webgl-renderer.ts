@@ -470,7 +470,7 @@ export class WebGLRenderer {
         this.attribute(7, 3, GPU_INSTANCE_STRIDE, 9, 1);
         this.attribute(8, 3, GPU_INSTANCE_STRIDE, 12, 1);
         this.attribute(9, 4, GPU_INSTANCE_STRIDE, 15, 1);
-        this.attribute(10, 3, GPU_INSTANCE_STRIDE, 19, 1);
+        this.attribute(10, 4, GPU_INSTANCE_STRIDE, 19, 1);
         const attributes = this.upload(gl.ARRAY_BUFFER, batch.attributes, gl.DYNAMIC_DRAW);
         this.attribute(5, 4, ATTRIBUTE_STRIDE, 0, 1);
         const template = this.templates.get(batch.template)!;
@@ -638,8 +638,8 @@ export class WebGLRenderer {
     const { width, height } = this.atlas.source;
     let referenceU = Infinity,
       referenceV = Infinity;
-    let lowOriginZ = Infinity,
-      highOriginZ = -Infinity;
+    let lowAnchorZ = Infinity,
+      highAnchorZ = -Infinity;
     for (let i = 0; i < ids.length; i++) {
       const { source, bounds } = chunks.get(ids[i]!)!;
       if (!bounds) {
@@ -647,13 +647,13 @@ export class WebGLRenderer {
       }
       referenceU = Math.min(referenceU, source.originU);
       referenceV = Math.min(referenceV, source.originV);
-      lowOriginZ = Math.min(lowOriginZ, bounds.originZ);
-      highOriginZ = Math.max(highOriginZ, bounds.originZ);
+      lowAnchorZ = Math.min(lowAnchorZ, bounds.minAnchorZ);
+      highAnchorZ = Math.max(highAnchorZ, bounds.maxAnchorZ);
     }
-    if (lowOriginZ === Infinity) {
+    if (lowAnchorZ === Infinity) {
       return;
     }
-    const referenceZ = lowOriginZ / 2 + highOriginZ / 2;
+    const referenceZ = lowAnchorZ / 2 + highAnchorZ / 2;
     const baseHigh = Math.fround(referenceZ);
     const baseResidual = referenceZ - baseHigh;
 
