@@ -1,5 +1,5 @@
 import type { Point } from './model.js';
-import { finite } from './validation.js';
+import { finite, uint32 } from './validation.js';
 
 const SIZE = 16;
 
@@ -8,6 +8,8 @@ export function local(world: number, origin: number): number {
 }
 
 export function positiveEnd(start: number, span: number, field: string): number {
+  finite(start, field);
+  finite(span, field);
   const end = finite(start + span, field);
   if (!(span > 0 && end > start)) {
     throw new Error(`Invalid or collapsed ${field}`);
@@ -31,8 +33,8 @@ function cellStart(origin: number, index: number): number {
 }
 
 export function checkOrigin(origin: Point): void {
-  cellStart(origin.u, 0);
-  cellStart(origin.v, 0);
+  cellStart(finite(origin.u, 'origin.u'), 0);
+  cellStart(finite(origin.v, 'origin.v'), 0);
 }
 
 /** Subtraction can round across a boundary. The original world coordinate decides ownership. */
@@ -65,6 +67,7 @@ export function axisRange(origin: number, min: number, max: number): AxisRange {
   if (!(max > min && last >= first)) {
     throw new Error('Collapsed world interval');
   }
+  uint32(last - first + 1, 'chunk count');
   // At magnitudes with a binary64 spacing of 16 or more, rounding to even
   // can merge adjacent boundaries. In such a bin at most two consecutive
   // steps advance between ties. Inspect the outermost cells, where spacing

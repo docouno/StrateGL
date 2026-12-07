@@ -39,6 +39,9 @@ function checkScalar(key: string, value: Scalar): void {
 }
 
 export function copyAttributes(input: Attributes = {}, metadata = false): Record<string, Scalar> {
+  if (Object.prototype.toString.call(input) !== '[object Object]') {
+    throw new Error(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
+  }
   const entries = Object.entries(input);
   for (const [key, value] of entries) {
     if (metadata) {

@@ -1,4 +1,5 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
+import * as grid from '../src/layout/grid.js';
 import { packScene, type SceneSnapshot } from '../src/layout.js';
 import { sampleScene } from './scene-fixture.js';
 
@@ -182,9 +183,52 @@ it('owns a single-ULP section by its interval in either direction', () => {
   expect(sections(snapshot, 1)).toEqual([{ seq: 0, path: 1, owner: 4, from: next, to: b }]);
 });
 
-it('rejects a ground extent that cannot fit in the snapshot chunk array', () => {
+it('rejects impossible chunk counts before enumerating ground or path slices', () => {
   const s = sampleScene();
+  const enumerate = vi.spyOn(grid, 'slices').mockImplementation(() => {
+    throw new Error('Started enumeration');
+  });
   expect(() =>
     packScene({ ...s, fragments: [{ ...s.fragments[0]!, spanU: 16 * 65536, spanV: 16 * 65536 }] }),
   ).toThrow(/chunk count/);
+  expect(() =>
+    packScene({
+      origin: s.origin,
+      nodes: [],
+      landmarks: [],
+      containers: [],
+      placements: [],
+      fragments: [],
+      edges: [],
+      routes: [],
+      corridors: [
+        {
+          id: 'long',
+          points: [
+            { u: 0, v: 32 },
+            { u: 2 ** 36, v: 32 },
+          ],
+        },
+      ],
+    }),
+  ).toThrow(/chunk count/);
+  expect(enumerate).not.toHaveBeenCalled();
+});
+
+it('includes the decoded height of a port on the upper edge in the owner and fragment bounds', () => {
+  const s = sampleScene();
+  const height = 0.9 * 2 ** 30;
+  const snapshot = packScene({
+    ...s,
+    landmarks: [],
+    edges: [],
+    routes: [],
+    nodes: [{ ...s.nodes[0]!, ports: [{ id: 'top', side: 'uMin', u: 0, v: 0, z: height }] }],
+    placements: [{ ...s.placements[0]!, baseZ: 0.1 * 2 ** 30, heightEnvelope: height }],
+  });
+  const owner = snapshot.chunks[0]!;
+  const portZ = owner.nodes.baseZ[0]! + snapshot.nodes[0]!.ports[0]!.z;
+  expect(portZ).toBeGreaterThan(2 ** 30 + 1);
+  expect(owner.bounds.maxHeightZ).toBeGreaterThanOrEqual(portZ);
+  expect(snapshot.fragments[0]!.bounds.maxHeightZ).toBeGreaterThanOrEqual(portZ);
 });

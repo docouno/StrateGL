@@ -4,7 +4,7 @@ import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
 import { axisRange, boundary, cellAt, checkOrigin, local, positiveEnd, slices } from './grid.js';
 import type { EdgeEnd, Node, PlacedScene, Point, Port } from './model.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from './snapshot.js';
-import { finite, indexScene, uint32 } from './validation.js';
+import { finite, forEachRow, indexScene, uint32 } from './validation.js';
 
 interface DraftChunk {
   cellU: number;
@@ -106,6 +106,8 @@ export function packScene(
     const [spanU, spanV] = node.footprint ?? [1, 1];
     const endU = positiveEnd(p.u, spanU, 'footprint width');
     const endV = positiveEnd(p.v, spanV, 'footprint depth');
+    finite(p.baseZ, 'baseZ');
+    finite(p.heightEnvelope, 'heightEnvelope');
     const top = finite(p.baseZ + p.heightEnvelope, 'object top');
     if (p.baseZ < 0 || p.heightEnvelope < 0 || (p.heightEnvelope > 0 && top <= p.baseZ)) {
       throw new Error(`Invalid vertical extent of ${node.id}`);
@@ -137,6 +139,7 @@ export function packScene(
         throw new Error(`Port above heightEnvelope: ${node.id}/${port.id}`);
       }
       include(bounds, p.u + port.u, p.v + port.v, p.baseZ + port.z);
+      include(bounds, ou + u + port.u, ov + v + port.v, baseZ + port.z);
     }
     union(chunk.bounds, bounds);
     union(fragments[fragmentIndex]!.bounds, bounds);
@@ -199,6 +202,10 @@ export function packScene(
     if (points.length < 2) {
       throw new Error(`Path needs two points: ${id}`);
     }
+    forEachRow(points, `points of ${id}`, (point) => {
+      finite(point.u, 'path point.u');
+      finite(point.v, 'path point.v');
+    });
     let sequence = 0;
     for (let i = 1; i < points.length; i++) {
       const a = points[i - 1]!;

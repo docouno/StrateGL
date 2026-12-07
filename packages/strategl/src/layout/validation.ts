@@ -20,6 +20,24 @@ export function uint32(value: number, field: string): number {
   return value;
 }
 
+/** Array#forEach skips holes, which would leave unaddressable rows in the snapshot. */
+export function forEachRow<T>(
+  table: readonly T[],
+  name: string,
+  visit: (row: T, index: number) => void,
+): void {
+  if (!Array.isArray(table)) {
+    throw new Error(`Invalid table: ${name}`);
+  }
+  for (let i = 0; i < table.length; i++) {
+    const row = table[i] as T | undefined;
+    if (row === null || typeof row !== 'object') {
+      throw new Error(`Invalid row: ${name}[${i}]`);
+    }
+    visit(row, i);
+  }
+}
+
 function unique<T>(map: Map<string, T>, id: string, value: T, field: string): void {
   checkId(id, field);
   if (map.has(id)) {
@@ -30,7 +48,7 @@ function unique<T>(map: Map<string, T>, id: string, value: T, field: string): vo
 
 function portIds(ports: readonly Port[] = [], u: number, v: number, owner: string): Set<string> {
   const ids = new Set<string>();
-  for (const p of ports) {
+  forEachRow(ports, `ports of ${owner}`, (p) => {
     checkId(p.id, 'port.id');
     if (ids.has(p.id)) {
       throw new Error(`Duplicate port ${owner}/${p.id}`);
@@ -50,7 +68,7 @@ function portIds(ports: readonly Port[] = [], u: number, v: number, owner: strin
       throw new Error(`Invalid coordinates or side of port ${owner}/${p.id}`);
     }
     ids.add(p.id);
-  }
+  });
   return ids;
 }
 
@@ -90,14 +108,14 @@ export interface SceneIndex {
 export function indexScene(scene: PlacedScene): SceneIndex {
   const containers = new Map<string, Container>();
   const owners = new Map<string, Set<string>>();
-  for (const c of scene.containers) {
+  forEachRow(scene.containers, 'containers', (c) => {
     unique(containers, c.id, c, 'container.id');
     owners.set(c.id, new Set());
-  }
+  });
   const parentFirst = parentOrder(containers);
   const primary = new Map<string, number>();
   const fragments = new Map<string, SpatialFragment>();
-  scene.fragments.forEach((f, index) => {
+  forEachRow(scene.fragments, 'fragments', (f, index) => {
     unique(fragments, f.fragmentId, f, 'fragmentId');
     const container = containers.get(f.logicalContainerId);
     if (
@@ -121,31 +139,32 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     if (!containers.has(node.containerId)) {
       throw new Error(`Unknown container for ${node.id}`);
     }
-    const footprint = node.footprint ?? [1, 1];
+    const { footprint = [1, 1] } = node;
     if (
+      !Array.isArray(footprint) ||
       footprint.length !== 2 ||
       !uint32(footprint[0], 'spanU') ||
       !uint32(footprint[1], 'spanV')
     ) {
       throw new Error(`Invalid footprint of ${node.id}`);
     }
-    unique(owners, node.id, portIds(node.ports, ...footprint, node.id), 'entity ID');
+    unique(owners, node.id, portIds(node.ports, footprint[0], footprint[1], node.id), 'entity ID');
     objects.set(node.id, node);
   }
-  scene.nodes.forEach(addObject);
-  for (const landmark of scene.landmarks) {
+  forEachRow(scene.nodes, 'nodes', addObject);
+  forEachRow(scene.landmarks, 'landmarks', (landmark) => {
     checkId(landmark.kind, 'landmark.kind');
     addObject(landmark);
-  }
+  });
   const placements: SceneIndex['placements'] = new Map();
-  for (const p of scene.placements) {
+  forEachRow(scene.placements, 'placements', (p) => {
     const node = objects.get(p.entityId);
     const fragment = fragments.get(p.fragmentId);
     if (!node || !fragment || fragment.logicalContainerId !== node.containerId) {
       throw new Error(`Invalid placement of ${p.entityId} in ${p.fragmentId}`);
     }
     unique(placements, p.entityId, p, 'placement');
-  }
+  });
   for (const id of objects.keys()) {
     if (!placements.has(id)) {
       throw new Error(`Missing placement for ${id}`);
@@ -159,7 +178,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     }
   }
   const edgeIndices = new Map<string, number>();
-  scene.edges.forEach((edge, index) => {
+  forEachRow(scene.edges, 'edges', (edge, index) => {
     unique(edgeIndices, edge.id, index, 'edge.id');
     checkEnd(edge.source);
     checkEnd(edge.target);
@@ -171,19 +190,19 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     }
   });
   const routed = new Set<string>();
-  for (const route of scene.routes) {
+  forEachRow(scene.routes, 'routes', (route) => {
     if (!edgeIndices.has(route.edgeId) || routed.has(route.edgeId)) {
       throw new Error(`Invalid route: ${route.edgeId}`);
     }
     routed.add(route.edgeId);
-  }
+  });
   const corridors = new Set<string>();
-  for (const c of scene.corridors) {
+  forEachRow(scene.corridors, 'corridors', (c) => {
     checkId(c.id, 'corridor.id');
     if (corridors.has(c.id)) {
       throw new Error(`Duplicate corridor: ${c.id}`);
     }
     corridors.add(c.id);
-  }
+  });
   return { parentFirst, primary, placements, edgeIndices };
 }

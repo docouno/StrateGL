@@ -121,3 +121,46 @@ it('copies only declared endpoint fields into the transferable DTO', () => {
   const snapshot = packScene({ ...s, edges: [{ ...edge, source }] });
   expect(structuredClone(snapshot).edges[0]!.source).toEqual({ entityId: 'root', portId: 'door' });
 });
+
+it.each([
+  'containers',
+  'fragments',
+  'nodes',
+  'landmarks',
+  'edges',
+  'placements',
+  'corridors',
+  'routes',
+] as const)('rejects a missing row in %s with its table address', (table) => {
+  const input = Array.from<unknown>(s[table]);
+  const missing = input.length;
+  input.length++;
+  expect(() => packScene({ ...s, [table]: input })).toThrow(`${table}[${missing}]`);
+});
+
+it.each([
+  ['origin.u', { origin: { u: null, v: 0 } }],
+  ['baseZ', { placements: [{ ...p, baseZ: true }, s.placements[1]] }],
+  ['heightEnvelope', { placements: [{ ...p, heightEnvelope: null }, s.placements[1]] }],
+  ['ground width', { fragments: [{ ...fragment, spanU: true }] }],
+  [
+    'path point.u',
+    {
+      corridors: [
+        {
+          id: 'path',
+          points: [
+            { u: 0, v: 0 },
+            { u: '1', v: 0 },
+          ],
+        },
+      ],
+    },
+  ],
+  ['attributes', { nodes: [{ ...node, attributes: 'abc' }] }],
+  ['attributes', { nodes: [{ ...node, attributes: 99 }] }],
+  ['metadata', { edges: [{ ...edge, metadata: ['a'] }] }],
+  ['footprint', { nodes: [{ ...node, footprint: null }] }],
+] as const)('rejects malformed %s from a plain JS consumer', (field, invalidInput) => {
+  expect(() => packScene({ ...s, ...invalidInput } as unknown as PlacedScene)).toThrow(field);
+});
