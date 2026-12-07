@@ -583,7 +583,7 @@ test('accepts navigation in a non-editable viewport embedded in an editor', asyn
   await expect.poll(async () => (await pose(page))[2]).toBeCloseTo(32 * Math.exp(0.2), 9);
 
   await page.locator('#surface').evaluate((surface) => {
-    surface.contentEditable = 'true';
+    surface.setAttribute('contenteditable', 'true');
     surface.focus();
   });
   const before = await pose(page);
