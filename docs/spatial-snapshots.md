@@ -1,0 +1,46 @@
+# Spatial snapshots
+
+A headless producer can pack an explicitly placed graph, send its geometry to another thread, and update a single attribute at the receiver. The example builds 10,000 nodes near (1,000,000, −1,000,000), transfers their snapshot, then changes one node’s state by ID. Run it from the repository root after `make setup`.
+
+```sh
+make build package=strategl
+make exec package=strategl command='node examples/transfer.mjs'
+```
+
+See the [runnable example](../packages/strategl/examples/transfer.mjs). Import operations from `strategl/layout`. Both `strategl/layout` and `strategl` export the TypeScript contracts.
+
+## Placed input
+
+`packScene(scene)` accepts ordered tables of containers, nodes, landmarks and edges, plus their explicitly supplied geometry. A container names its parent, with `null` at a root. Container, node and landmark IDs share one namespace. Edge, fragment and corridor IDs each have their own namespace. A node or landmark belongs to a container and has one placement in its primary fragment. Each primary names its logical container and its spatial host (the parent, or itself at a root). Input can contain any finite nesting depth and direct leaves alongside child containers.
+
+World coordinates use binary64 numbers. The global plan axes `u` and `v` have equal scale. Object placement specifies the lower corner and a nonnegative `baseZ`. The two footprint spans are positive Uint32 slot counts and default to `[1, 1]`. A fixed, nonnegative `heightEnvelope` covers the object's visual states. A port has an owner-local ID, local `(u, v, z)` and one named side. Far faces and corners are inclusive. At a corner the side selects the exit direction. An edge records its ordered ends, optional owner-local port IDs, direction, weight and scalar metadata. A container end addresses its primary fragment's port. Optional edge routes and corridors supply separate nonzero orthogonal polylines at ground level. A route to a raised port uses the port's plan coordinates.
+
+`buildFlatScene({ nodeCount, seed, origin })` supplies a reproducible flat fixture with row corridors, short routed edges, 1×1 and 3×1 nodes and a separate 3×2 landmark. Defaults are 100 nodes, seed 0 and origin (0, 0). The fixture supports 100 through 10,000 nodes and a Uint32 seed. Custom producers can pass their own ordered inputs to `packScene`.
+
+## Chunk ownership and precision
+
+The grid has a side of 16 world units. On either axis the boundary at index `i` is `scene.origin[axis] + i * 16`. A point on a boundary belongs to the cell on its positive side. Each node or landmark lives entirely in the chunk containing its lower corner. Its footprint and ports can extend beyond that cell. Ground rectangles and path segments split at interior grid boundaries. A piece belongs to the cell containing its lower endpoint on each varying axis. Sequence numbers preserve the original direction across chunks.
+
+Use the **physical bounds** of each chunk for spatial queries. These closed world-space bounds include complete objects, ports, ground and line endpoints, including conservative extrema after local rounding. A horizontal or vertical line may have equal bounds on one axis. A fragment's bounds include its ground, direct objects and spatially hosted child fragments. `bounds.maxHeightZ` includes the full vertical envelope.
+
+A chunk stores a `Float64Array` origin in `[u, v, z]` order, with z origin 0. Its local coordinate columns store `Math.fround(world - chunkOrigin)`. Subtracting before narrowing preserves small local details such as 1/64 at ±1,000,000. Arbitrary decimal offsets can still round in binary32. Keep the CPU input for full-precision edits. Packing rejects non-finite coordinates, unsafe cell indices and geometry whose positive extents collapse in the chosen representation.
+
+## Reading the snapshot
+
+Schema version 1 is a structured-cloneable DTO for exchanging data within the same package version. Chunks are sorted by numeric `(cellU, cellV)`. Rows within a table follow input order. For identical ordered inputs, metadata and column bytes are deterministic on the same platform.
+
+| Chunk table | One row represents | Columns |
+| --- | --- | --- |
+| `nodes`, `landmarks` | A whole object | `entityIndex` into the corresponding metadata table, `fragmentIndex`, local `u, v, baseZ, heightEnvelope`, integer `spanU, spanV` |
+| `ground` | A clipped ground rectangle | `fragmentIndex`, local `minU, minV, maxU, maxV` |
+| `corridors`, `edges` | A clipped line section | `pathIndex` into `corridorIds` or `edges`, zero-based `sequence` within the path, local `startU, startV, endU, endV` |
+
+Indices, spans and sequence numbers are Uint32. Local geometry is Float32. Column views of a table share a backing buffer. Metadata retains logical IDs, parent and fragment assignments, landmark kinds, raw attributes, port definitions and edge semantics. The arrays and bounds belong to the snapshot. Treat them as read-only and use the owner handle for mutations.
+
+## Transfer and updates
+
+Pass the snapshot and `getTransferList(snapshot)` to `structuredClone` or a worker's `postMessage`. The list includes each owned backing buffer once. Transfer detaches the sender's buffers. The canonical input remains usable for a new pack.
+
+At the receiver, `openSnapshot(snapshot)` builds a local ID-to-row index once. `patchAttribute(id, key, value)` updates one raw string, finite number or boolean on a node or landmark. Expected work for a fixed-size key is constant in the scene size. A change returns `{ chunk, kind, row, key, geometryRevision, attributeRevision }`. Only the owning chunk's attribute revision advances. An equal value returns `null`; invalid targets, reserved structural keys and invalid values throw before mutation. The geometry buffers and bounds keep their identities. `ChannelMapping` declares how a visual pack may interpret an attribute as height, stage, color or indicator.
+
+A structural edit, including a change to the envelope, requires packing the edited input with `packScene(scene, { geometryRevision: previous.geometryRevision + 1 })`. Each new snapshot starts its chunk attribute revisions at zero. Row addresses apply only to the snapshot that produced them.

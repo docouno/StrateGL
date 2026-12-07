@@ -65,6 +65,16 @@ export function axisRange(origin: number, min: number, max: number): AxisRange {
   if (!(max > min && last >= first)) {
     throw new Error('Collapsed world interval');
   }
+  // At magnitudes with a binary64 spacing of 16 or more, rounding to even
+  // can merge adjacent boundaries. In such a bin at most two consecutive
+  // steps advance between ties. Inspect the outermost cells, where spacing
+  // is largest, before attempting to enumerate the interval.
+  if (Math.max(Math.abs(min), Math.abs(max)) >= 2 ** 56) {
+    for (let distance = 1; distance <= Math.min(2, last - first); distance++) {
+      cellStart(origin, first + distance);
+      cellStart(origin, last - distance);
+    }
+  }
   // Check partial end cells before enumerating a potentially long interior.
   for (const index of [first, last]) {
     const start = cellStart(origin, index);

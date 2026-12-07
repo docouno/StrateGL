@@ -42,6 +42,8 @@ function portIds(ports: readonly Port[] = [], u: number, v: number, owner: strin
       (p.side === 'vMax' && p.v === v);
     if (
       !onFace ||
+      !Number.isFinite(p.u) ||
+      !Number.isFinite(p.v) ||
       !(p.u >= 0 && p.u <= u && p.v >= 0 && p.v <= v && p.z >= 0) ||
       !Number.isFinite(p.z)
     ) {

@@ -100,7 +100,7 @@ export function buildFlatScene({
     heightEnvelope: 4,
   });
   return {
-    origin: { ...origin },
+    origin: { u: origin.u, v: origin.v },
     containers: [{ id: 'root', parentId: null }],
     fragments: [
       {
@@ -108,7 +108,8 @@ export function buildFlatScene({
         logicalContainerId: 'root',
         spatialHostId: 'root',
         role: 'primary',
-        ...origin,
+        u: origin.u,
+        v: origin.v,
         spanU,
         spanV,
       },

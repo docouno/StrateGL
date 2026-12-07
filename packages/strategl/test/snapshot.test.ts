@@ -1,0 +1,246 @@
+import { deepStrictEqual } from 'node:assert';
+import { expect, it } from 'vitest';
+import {
+  buildFlatScene,
+  getTransferList,
+  openSnapshot,
+  packScene,
+  type SceneSnapshot,
+} from '../src/layout.js';
+import { sampleScene, views } from './scene-fixture.js';
+
+it('produces identical bytes and metadata, transfers each backing once and reopens at 10k nodes', () => {
+  const options = { nodeCount: 10_000, seed: 127, origin: { u: 1e6, v: -1e6 } };
+  const scene = buildFlatScene(options);
+  const original = packScene(scene);
+  const repeat = packScene(buildFlatScene(options));
+  deepStrictEqual(original, repeat);
+  const list = getTransferList(original);
+  const sourceViews = views(original);
+  const expectedBuffers = [...new Set(sourceViews.map((v) => v.buffer))];
+  expect(list.length).toBe(expectedBuffers.length);
+  expect(new Set(list)).toEqual(new Set(expectedBuffers));
+  expect(list.length).toBeLessThan(sourceViews.length);
+  const nonempty = list.filter((b) => b.byteLength);
+  const handle = openSnapshot(original);
+  const receiver = structuredClone(original, { transfer: list });
+  expect(nonempty.every((b) => b.byteLength === 0)).toBe(true);
+  expect(() => handle.patchAttribute('node-9999', 'metric', 1)).toThrow(/transferred/);
+  expect(() => openSnapshot(original)).toThrow(/transferred/);
+  deepStrictEqual(receiver, repeat);
+  const referenceViews = views(repeat);
+  const referenceBuffers = new Map<ArrayBufferLike, ArrayBufferLike>();
+  for (const [i, view] of views(receiver).entries()) {
+    const ref = referenceViews[i]!;
+    if (referenceBuffers.has(ref.buffer)) {
+      if (referenceBuffers.get(ref.buffer) !== view.buffer) {
+        throw new Error('Lost shared backing');
+      }
+    } else {
+      referenceBuffers.set(ref.buffer, view.buffer);
+    }
+    if (view.byteLength !== ref.byteLength || view.byteOffset !== ref.byteOffset) {
+      throw new Error('Changed column range');
+    }
+    deepStrictEqual(
+      new Uint8Array(view.buffer, view.byteOffset, view.byteLength),
+      new Uint8Array(ref.buffer, ref.byteOffset, ref.byteLength),
+    );
+  }
+  expect(new Set(referenceBuffers.values()).size).toBe(referenceBuffers.size);
+  expect(
+    openSnapshot(receiver).patchAttribute('node-9999', 'metric', -1)?.row,
+  ).toBeGreaterThanOrEqual(0);
+  deepStrictEqual(scene, buildFlatScene(options));
+});
+
+it('retains distinct kinds, chosen corner sides and ordered weighted ends across transfer', () => {
+  const s = sampleScene();
+  const marker = s.landmarks[0]!;
+  const ports = [
+    { id: 'east', side: 'uMax', u: 3, v: 2, z: 0 },
+    { id: 'north', side: 'vMax', u: 3, v: 2, z: 0 },
+  ] as const;
+  const pair = ports.map((p, i) => ({
+    ...s.edges[0]!,
+    id: p.id,
+    target: { entityId: i ? 'b2' : 'b', portId: p.id },
+  }));
+  const snapshot = packScene({
+    ...s,
+    landmarks: [
+      { ...marker, ports },
+      { ...marker, ports, id: 'b2', kind: 'anchor' },
+    ],
+    placements: [
+      ...s.placements,
+      { ...s.placements[1]!, entityId: 'b2' },
+      { ...s.placements[0]!, entityId: 'a2' },
+    ],
+    edges: [
+      ...pair,
+      { id: 'plain', source: { entityId: 'a' }, target: { entityId: 'a2' }, directed: false },
+    ],
+    nodes: [...s.nodes, { id: 'a2', containerId: 'root' }],
+    routes: pair.map((e) => ({
+      edgeId: e.id,
+      points: [
+        { u: 1, v: 0 },
+        { u: 2, v: 0 },
+        { u: 2, v: 17 },
+      ],
+    })),
+  });
+  const receiver = structuredClone(snapshot, { transfer: getTransferList(snapshot) });
+  expect(receiver.landmarks.map((l) => l.kind)).toEqual(['marker', 'anchor']);
+  expect(receiver.landmarks[1]!.ports).toEqual(ports);
+  expect(receiver.edges).toEqual([
+    ...pair,
+    { id: 'plain', source: { entityId: 'a' }, target: { entityId: 'a2' }, directed: false },
+  ]);
+  const paths = receiver.edges.slice(0, 2).map((_, i) =>
+    receiver.chunks
+      .flatMap((c) =>
+        Array.from(c.edges.sequence, (sequence, row) => ({
+          index: c.edges.pathIndex[row],
+          sequence,
+          cell: [c.cellU, c.cellV],
+          coords: [c.edges.startU[row], c.edges.startV[row], c.edges.endU[row], c.edges.endV[row]],
+        }))
+          .filter((p) => p.index === i)
+          .map(({ sequence, cell, coords }) => ({ sequence, cell, coords })),
+      )
+      .sort((a, b) => a.sequence - b.sequence),
+  );
+  expect(paths[0]).toHaveLength(3);
+  expect(paths[0]).toEqual(paths[1]);
+});
+
+it('changes one scalar and revision in place after transfer, preserving every spatial column', () => {
+  const s = packScene(buildFlatScene(), { geometryRevision: 7 });
+  const snapshot = structuredClone(s, { transfer: getTransferList(s) });
+  const expected = structuredClone(snapshot);
+  const originalViews = views(snapshot);
+  const handle = openSnapshot(snapshot);
+  const index = snapshot.chunks.findLastIndex((c) => c.nodes.u.length > 0);
+  const owner = snapshot.chunks[index]!;
+  const row = owner.nodes.u.length - 1;
+  const idx = owner.nodes.entityIndex[row]!;
+  const target = snapshot.nodes[idx]!.id;
+  expect(index).toBeGreaterThan(0);
+  const proto: unknown = Object.getPrototypeOf(snapshot.nodes[idx]!.attributes);
+  const keys = ['metric', 'title', '__proto__', 'constructor', 'toString'];
+  keys.forEach((key, i) => {
+    const value = `fresh-${i}`;
+    expect(handle.patchAttribute(target, key, value)).toEqual({
+      chunk: index,
+      kind: 'nodes',
+      row,
+      key,
+      geometryRevision: 7,
+      attributeRevision: i + 1,
+    });
+    expect(handle.patchAttribute(target, key, value)).toBeNull();
+    Object.defineProperty(expected.nodes[idx]!.attributes, key, {
+      value,
+      configurable: true,
+      enumerable: true,
+      writable: true,
+    });
+    expected.chunks[index]!.attributeRevision++;
+  });
+  for (const [key, value] of [
+    ['u', 1],
+    ['kind', 'square'],
+    ['metric', Infinity],
+    ['metric', null],
+    ['metric', {}],
+  ] as const) {
+    expect(() => handle.patchAttribute(target, key, value as number)).toThrow();
+  }
+  expect(() => handle.patchAttribute('missing', 'state', true)).toThrow();
+  expect(() => handle.patchAttribute('root', 'state', true)).toThrow();
+  expect(Object.getPrototypeOf(snapshot.nodes[idx]!.attributes)).toBe(proto);
+  expect(views(snapshot).every((v, i) => v === originalViews[i])).toBe(true);
+  deepStrictEqual(snapshot, expected);
+});
+
+it('isolates input and sibling snapshots through attribute changes and structural repacking', () => {
+  const s = sampleScene();
+  const a = packScene(s);
+  const b = packScene(s, { geometryRevision: 1 });
+  const patchA = openSnapshot(a),
+    patchB = openSnapshot(b);
+  expect(patchA.patchAttribute('b', 'state', false)).toMatchObject({
+    kind: 'landmarks',
+    geometryRevision: 0,
+    attributeRevision: 1,
+  });
+  expect(s.landmarks[0]!.attributes!.state).toBe('idle');
+  expect(b.landmarks[0]!.attributes.state).toBe('idle');
+  expect(b.chunks.every((c) => c.attributeRevision === 0)).toBe(true);
+  expect(patchB.patchAttribute('b', 'new', 1)).toMatchObject({
+    geometryRevision: 1,
+    attributeRevision: 1,
+  });
+  expect(Object.hasOwn(a.landmarks[0]!.attributes, 'new')).toBe(false);
+  expect(Object.hasOwn(s.landmarks[0]!.attributes!, 'new')).toBe(false);
+  const changed = packScene(
+    {
+      ...s,
+      landmarks: [{ ...s.landmarks[0]!, footprint: [5, 2], ports: [] }],
+      edges: [],
+      routes: [],
+    },
+    { geometryRevision: 2 },
+  );
+  expect(changed.fragments[0]!.bounds.maxU).toBe(4);
+  expect(a.fragments[0]!.bounds.maxU).toBe(2);
+  expect(changed.chunks.every((c) => c.geometryRevision === 2 && c.attributeRevision === 0)).toBe(
+    true,
+  );
+  expect(() => packScene(s, { geometryRevision: -1 })).toThrow(/geometryRevision/);
+  expect(() => openSnapshot({ ...a, schemaVersion: 2 } as unknown as SceneSnapshot)).toThrow(
+    /schemaVersion/,
+  );
+});
+
+it.each([100, 10_000])(
+  'touches only addressed table entries after attach with %i nodes',
+  (nodeCount) => {
+    const snapshot = packScene(buildFlatScene({ nodeCount }));
+    let armed = false;
+    const reads: string[] = [];
+    function observe<T extends object>(table: T, name: string): T {
+      return new Proxy(table, {
+        get(target, key): unknown {
+          if (armed) {
+            if (typeof key !== 'string' || !/^\d+$/.test(key)) {
+              throw new Error(`Unexpected table scan: ${name}.${String(key)}`);
+            }
+            reads.push(name);
+          }
+          const result: unknown = Reflect.get(target, key, target);
+          return typeof result === 'function' ? result.bind(target) : result;
+        },
+      });
+    }
+    const watched = {
+      ...snapshot,
+      nodes: observe(snapshot.nodes, 'nodes'),
+      landmarks: observe(snapshot.landmarks, 'landmarks'),
+      chunks: observe(
+        snapshot.chunks.map((c) => ({
+          ...c,
+          nodes: { ...c.nodes, entityIndex: observe(c.nodes.entityIndex, 'row') },
+        })),
+        'chunks',
+      ),
+    };
+    const handle = openSnapshot(watched);
+    armed = true;
+    const change = handle.patchAttribute(`node-${nodeCount - 1}`, 'status', true);
+    expect(change?.attributeRevision).toBe(1);
+    expect(reads).toEqual(['chunks', 'row', 'nodes']);
+  },
+);

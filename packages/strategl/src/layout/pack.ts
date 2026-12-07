@@ -2,7 +2,7 @@ import { copyAttributes } from './attributes.js';
 import { groundColumns, objectColumns, sectionColumns } from './columns.js';
 import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
 import { axisRange, boundary, cellAt, checkOrigin, local, positiveEnd, slices } from './grid.js';
-import type { Node, PlacedScene, Point, Port } from './model.js';
+import type { EdgeEnd, Node, PlacedScene, Point, Port } from './model.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from './snapshot.js';
 import { finite, indexScene, uint32 } from './validation.js';
 
@@ -45,6 +45,10 @@ function union(target: Bounds, source: Bounds): void {
 
 function copyPorts(ports: readonly Port[] = []): Port[] {
   return ports.map(({ id, side, u, v, z }) => ({ id, side, u, v, z }));
+}
+
+function copyEnd({ entityId, portId }: EdgeEnd): EdgeEnd {
+  return portId === undefined ? { entityId } : { entityId, portId };
 }
 
 export interface PackOptions {
@@ -153,6 +157,8 @@ export function packScene(
   fragments.forEach((f, fragmentIndex) => {
     const us = axisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
     const vs = axisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
+    // A ground rectangle needs one distinct output chunk per covered cell.
+    uint32((us.last - us.first + 1) * (vs.last - vs.first + 1), 'ground chunk count');
     for (const u of slices(us)) {
       for (const v of slices(vs)) {
         const chunk = chunkAt(u.index, v.index);
@@ -257,8 +263,8 @@ export function packScene(
   const edges = scene.edges.map((e) => ({
     id: e.id,
     directed: e.directed,
-    source: { ...e.source },
-    target: { ...e.target },
+    source: copyEnd(e.source),
+    target: copyEnd(e.target),
     ...(e.weight === undefined ? {} : { weight: e.weight }),
     ...(e.metadata === undefined ? {} : { metadata: copyAttributes(e.metadata, true) }),
   }));
