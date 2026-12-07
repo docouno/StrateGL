@@ -9,7 +9,7 @@ export function check(condition: boolean, message: string): asserts condition {
 
 export function addId(ids: Set<string>, id: string, context: string): void {
   check(
-    typeof id === 'string' && id.trim().length > 0 && !ids.has(id),
+    typeof id === 'string' && id.length > 0 && !ids.has(id),
     `Invalid or duplicate ID "${id}" in ${context}`,
   );
   ids.add(id);

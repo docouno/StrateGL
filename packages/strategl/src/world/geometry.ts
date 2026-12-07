@@ -1,6 +1,7 @@
 import type { Footprint, Port } from '../layout/model.js';
 import type { VolumeTemplate } from '../render/backend.js';
-import { addId, check } from './atlas.js';
+import { indexPorts } from '../layout/validation.js';
+import { check } from './atlas.js';
 import type { AssemblyBox, AssemblyPoint } from './types.js';
 
 export const ASSEMBLY_ORIGIN: AssemblyPoint = Object.freeze([0, 0, 0]);
@@ -30,31 +31,12 @@ export function copyPorts(
   ports: readonly Port[],
   [u, v]: Footprint,
   context: string,
-  maxHeight = Infinity,
+  maxHeight: number = Infinity,
 ): readonly Port[] {
   check(Array.isArray(ports), `Expected physical ports in ${context}`);
-  const ids = new Set<string>();
-  return ports.map((port: Port) => {
-    addId(ids, port.id, context);
-    const onSide =
-      (port.side === 'uMin' && port.u === 0) ||
-      (port.side === 'uMax' && port.u === u) ||
-      (port.side === 'vMin' && port.v === 0) ||
-      (port.side === 'vMax' && port.v === v);
-    check(
-      onSide &&
-        Number.isFinite(port.u) &&
-        Number.isFinite(port.v) &&
-        port.u >= 0 &&
-        port.u <= u &&
-        port.v >= 0 &&
-        port.v <= v &&
-        Number.isFinite(port.z) &&
-        port.z >= 0 &&
-        port.z <= maxHeight,
-      `Invalid port "${port.id}" in ${context}`,
-    );
-    return { id: port.id, side: port.side, u: port.u, v: port.v, z: port.z };
+  return Array.from(indexPorts(ports, u, v, context).values(), ({ id, side, u, v, z }) => {
+    check(z <= maxHeight, `Invalid height of port "${id}" in ${context}`);
+    return { id, side, u, v, z };
   });
 }
 

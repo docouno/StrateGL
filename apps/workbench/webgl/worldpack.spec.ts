@@ -1,4 +1,4 @@
-import { readdirSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { expect, test } from '@playwright/test';
 import type { AssemblyPoint, WorldPack } from 'strategl';
 import { mountRenderer } from './renderer-fixture.js';
@@ -128,16 +128,78 @@ test('uses the same WebGL backend for an external asymmetric pack and its CPU si
   }
 });
 
+test('keeps a structural roof edge around extreme accent colors', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { api, backend } = lab;
+    await lab.ready;
+    lab.resize(480, 480);
+    const world = api.compileWorldPack(api.Prisms);
+    lab.registerWorld(world);
+    const camera = lab.camera('isometric', 160, -1.5, -1.5);
+    return (
+      [
+        ['dark', '#000000'],
+        ['light', '#FFFFFF'],
+      ] as const
+    ).map(([theme, accent], geometryRevision) => {
+      const result = world.resolve({
+        source: { type: 'node', footprint: [1, 1], heightEnvelope: 3, ports: [] },
+        view: { mode: 'isometric', theme },
+        attributes: { metric: 1 },
+        appearance: { accent },
+      });
+      backend.setChunk('roof', {
+        ...lab.chunk(lab.assemblyVolumes(result, 'isometric')),
+        geometryRevision,
+      });
+      backend.draw(lab.frame(camera, ['roof'], result.style.background));
+      const height = Math.fround(0.995) * 3;
+      const sample = (u: number, v: number) => {
+        const { x, y } = camera.project(u, v, height, { x: 0, y: 0 });
+        return lab.pixel(Math.floor(x), Math.floor(y));
+      };
+      return {
+        theme,
+        stage: result.stage,
+        roof: sample(0.14, 0.14),
+        backdrop: sample(0.06, 0.06),
+        accent: sample(0.32, 0.31),
+      };
+    });
+  });
+  const luminance = (pixel: number[]) =>
+    pixel.slice(0, 3).reduce((sum, code, i) => {
+      const channel = code / 255;
+      const linear = channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+      return sum + linear * [0.2126, 0.7152, 0.0722][i]!;
+    }, 0);
+  for (const { theme, stage, roof, backdrop, accent } of proof) {
+    const a = luminance(roof),
+      b = luminance(backdrop);
+    expect(stage).toBe('stage-6');
+    expect((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)).toBeGreaterThanOrEqual(3);
+    expect(accent[0]).toBe(theme === 'dark' ? 0 : 242);
+  }
+});
+
 test('draws Prisms palettes, structural strokes, contacts and the lit fallback with no asset requests', async ({
   page,
 }, testInfo) => {
-  const modules = readdirSync('../../packages/strategl/dist').filter((file) =>
-    /^attributes-[\w-]+\.mjs$/.test(file),
-  );
+  const files = new Set(['index.mjs']);
+  for (const file of files) {
+    const source = readFileSync('../../packages/strategl/dist/' + file, 'utf8');
+    // Admit the same-origin JS modules referenced by the emitted entry, including shared chunks.
+    for (const [, dependency] of source.matchAll(
+      /^import (?:[^'"\n]+ from )?["']\.\/([\w-]+\.mjs)["']/gm,
+    )) {
+      files.add(dependency!);
+    }
+  }
   const allowed = new Set([
     'https://renderer.test/',
-    'https://renderer.test/index.mjs',
-    ...modules.map((file) => 'https://renderer.test/' + file),
+    ...Array.from(files, (file) => 'https://renderer.test/' + file),
   ]);
   const requests: string[] = [];
   page.context().on('request', (request) => requests.push(request.url()));
@@ -153,6 +215,7 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
       .filter(({ path }) => path === 'texImage2D')
       .map(({ bytes }) => bytes);
     const samples = [];
+    const images = [];
     let geometryRevision = 0;
     for (const mode of ['isometric', 'plan'] as const) {
       for (const theme of ['dark', 'light'] as const) {
@@ -290,6 +353,9 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
             backend.draw(frame);
             const onSignal = read(signal);
             const after = lab.image();
+            if (theme === 'dark' && !monochrome && accent === '#8d4498') {
+              images.push({ mode, png: lab.canvas.toDataURL('image/png').split(',')[1]! });
+            }
             const isGray = (pixels: number[]) =>
               pixels.every(
                 (value, i) =>
@@ -320,7 +386,7 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
         }
       }
     }
-    return { textureUploads, samples, err: lab.gl.getError() };
+    return { textureUploads, samples, images, err: lab.gl.getError() };
   });
   const luminance = (pixel: number[]) =>
     pixel.slice(0, 3).reduce((sum, code, i) => {
@@ -363,7 +429,9 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
   }
   expect(requests.filter((url) => !allowed.has(url))).toEqual([]);
   expect(requests).toContain('https://renderer.test/index.mjs');
-  await page.screenshot({ path: testInfo.outputPath('prisms-plan.png') });
+  for (const { mode, png } of proof.images) {
+    writeFileSync(testInfo.outputPath('prisms-' + mode + '.png'), Buffer.from(png, 'base64'));
+  }
 
   // Exercise the same observer with an attempted request before the fixture import/first frame.
   const control = await page.context().newPage();

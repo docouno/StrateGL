@@ -469,6 +469,7 @@ export class WebGLRenderer {
         this.attribute(6, 3, GPU_INSTANCE_STRIDE, 6, 1);
         this.attribute(7, 3, GPU_INSTANCE_STRIDE, 9, 1);
         this.attribute(8, 3, GPU_INSTANCE_STRIDE, 12, 1);
+        this.attribute(9, 2, GPU_INSTANCE_STRIDE, 15, 1);
         const attributes = this.upload(gl.ARRAY_BUFFER, batch.attributes, gl.DYNAMIC_DRAW);
         this.attribute(5, 4, ATTRIBUTE_STRIDE, 0, 1);
         const template = this.templates.get(batch.template)!;

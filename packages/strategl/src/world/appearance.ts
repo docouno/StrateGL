@@ -28,7 +28,12 @@ export function tintColor(color: SrgbColor, monochrome: boolean | undefined): As
 
 const PALETTE_KEYS = ['background', 'field', 'outline', 'hairline', 'contact', 'accent'] as const;
 
-export function compileAppearance(pack: WorldPack) {
+interface CompiledAppearance {
+  palette(view: WorldView): WorldPalette;
+  fieldStyle: (view: WorldView) => WorldFieldStyle;
+}
+
+export function compileAppearance(pack: WorldPack): CompiledAppearance {
   function copyPalette(theme: 'dark' | 'light'): WorldPalette {
     const source = pack.palettes[theme];
     const palette = {} as Record<(typeof PALETTE_KEYS)[number], SrgbColor>;

@@ -1,5 +1,11 @@
 import { accentColor } from './appearance.js';
-import type { AssemblyStage, WorldMaterialTile, WorldPack, WorldPalette } from './types.js';
+import type {
+  AssemblyBox,
+  AssemblyStage,
+  WorldMaterialTile,
+  WorldPack,
+  WorldPalette,
+} from './types.js';
 
 const TINT = 255;
 const SIZE = 8;
@@ -37,6 +43,20 @@ function palette(hex: Record<keyof WorldPalette, string>): WorldPalette {
   };
 }
 
+function insetPanel(outer: AssemblyBox, panel: AssemblyBox): AssemblyBox[] {
+  const [u0, v0, z0] = outer.min;
+  const [u1, v1, z1] = outer.max;
+  const [innerU0, innerV0] = panel.min;
+  const [innerU1, innerV1] = panel.max;
+  return [
+    { min: [u0, v0, z0], max: [innerU0, v1, z1], material: outer.material },
+    { min: [innerU1, v0, z0], max: [u1, v1, z1], material: outer.material },
+    { min: [innerU0, v0, z0], max: [innerU1, innerV0, z1], material: outer.material },
+    { min: [innerU0, innerV1, z0], max: [innerU1, v1, z1], material: outer.material },
+    panel,
+  ];
+}
+
 const stages: readonly AssemblyStage[] = Array.from({ length: 6 }, (_, index) => {
   const top = 0.31 + index * 0.127;
   return {
@@ -45,7 +65,10 @@ const stages: readonly AssemblyStage[] = Array.from({ length: 6 }, (_, index) =>
     boxes: [
       { min: [0, 0, 0], max: [1, 1, 0.18], material: 'structure' },
       { min: [0.12, 0.12, 0.18], max: [0.88, 0.88, top], material: 'structure' },
-      { min: [0.27, 0.24, top], max: [0.73, 0.76, top + 0.05], material: 'accent' },
+      ...insetPanel(
+        { min: [0.12, 0.12, top], max: [0.88, 0.88, top + 0.05], material: 'structure' },
+        { min: [0.27, 0.24, top], max: [0.73, 0.76, top + 0.05], material: 'accent' },
+      ),
     ],
   };
 });
@@ -113,7 +136,11 @@ export const Prisms: WorldPack = {
               threshold: 0,
               boxes: [
                 { min: [0, 0, 0], max: [1, 1, 0.26], material: 'structure' },
-                { min: [0.22, 0.19, 0.26], max: [0.78, 0.81, 0.61], material: 'accent' },
+                { min: [0.16, 0.14, 0.26], max: [0.84, 0.86, 0.56], material: 'structure' },
+                ...insetPanel(
+                  { min: [0.16, 0.14, 0.56], max: [0.84, 0.86, 0.61], material: 'structure' },
+                  { min: [0.22, 0.19, 0.56], max: [0.78, 0.81, 0.61], material: 'accent' },
+                ),
               ],
             },
           ],

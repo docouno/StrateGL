@@ -100,6 +100,7 @@ layout(location=5) in vec4 a_tintEmissive;
 layout(location=6) in vec3 a_anchorLow;
 layout(location=7) in vec3 a_scaleLow;
 layout(location=8) in vec3 a_logScale;
+layout(location=9) in vec2 a_projectedBase;
 uniform vec4 u_depthScale;
 uniform vec2 u_depthShift;
 out vec3 v_normal;
@@ -130,13 +131,17 @@ void main() {
 
   vec2 screen;
   if (u_iso) {
-    float height = H * p.z;
-    float heightLow = multiplicationError(vec3(H), p.zzz, vec3(height)).z
-      + H * low.z + H_LOW * p.z;
-    vec2 shifted = u_origin + p.xy;
+    // Cancel the physical base height before adding any local vertex offset.
+    vec2 origin = u_origin - a_projectedBase.x;
+    vec2 originLow = sumError(u_origin, -a_projectedBase.xx, origin)
+      + (u_originResidual - a_projectedBase.y);
+    float height = H * scaled.z;
+    float heightLow = multiplicationError(vec3(H), scaled.zzz, vec3(height)).z
+      + H * scaledLow.z + H_LOW * scaled.z;
+    vec2 shifted = origin + p.xy;
     vec2 ground = shifted - height;
-    vec2 residual = (u_originResidual - heightLow) + low.xy
-      + (sumError(u_origin, p.xy, shifted) + sumError(shifted, -vec2(height), ground));
+    vec2 residual = (originLow - heightLow) + low.xy
+      + (sumError(origin, p.xy, shifted) + sumError(shifted, -vec2(height), ground));
     screen = projectDelta(vec3(ground + residual, 0.0));
   } else {
     screen = projectPosition(vec3(p.xy, 0.0), low.xy);

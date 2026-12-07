@@ -210,7 +210,7 @@ it('uses the ports from the snapshot, even an empty array or elevation above its
     ).toMatchObject({ variant: 'landmark', ports: [], footprint: [3, 2] });
   }
   const height = 1 + 2 ** -26;
-  const port: Port = { id: 'up', side: 'uMax', u: 1, v: 0, z: height };
+  const port: Port = { id: ' ', side: 'uMax', u: 1, v: 0, z: height };
   const scene = buildFlatScene();
   const id = scene.landmarks[0]!.id;
   const worldPorts = packScene({
@@ -301,10 +301,66 @@ it('rejects invalid declarations before delivering any catalog or templates', ()
         },
       ],
     }),
-  ).toThrow(/port "off-edge"/);
+  ).toThrow(/port .*off-edge/);
   expect(() =>
     compileWorldPack({ ...pack, node: { assembly: 'missing', variant: 'missing' } }),
   ).toThrow(/Unknown variant/);
+});
+
+it('validates authored tables, variant assignments and renderable catalog heights before compiling', () => {
+  const pack = externalPack();
+  const assembly = pack.assemblies[0]!;
+  const variant = assembly.variants[0]!;
+  const size = { footprint: [1, 1], heightEnvelope: 3e38 } as const;
+  const withSize = (input: (typeof variant.sizes)[number], stages = variant.stages): WorldPack => ({
+    ...pack,
+    assemblies: [
+      { ...assembly, variants: [{ ...variant, sizes: [input], stages }, assembly.variants[1]!] },
+    ],
+  });
+  const missing = null as unknown as WorldPack['node'];
+  expect(() => compileWorldPack({ ...pack, node: missing })).toThrow(/Unknown variant.*node/);
+  expect(() => compileWorldPack({ ...pack, landmarkFallback: missing })).toThrow(
+    /Unknown variant.*fallback/,
+  );
+  expect(() => compileWorldPack({ ...pack, landmarks: { incomplete: missing } })).toThrow(
+    /Unknown variant.*incomplete/,
+  );
+  expect(() => compileWorldPack(withSize({ ...size, ports: new Array<Port>(1) }))).toThrow(
+    /Invalid row.*ports.*specimen/,
+  );
+  expect(() => compileWorldPack(withSize(size))).toThrow(/Projected height.*specimen/);
+  const smallStage = [{ ...variant.stages[0]!, boxes: [variant.stages[0]!.boxes[0]!] }];
+  const valid = compileWorldPack(withSize(size, smallStage));
+  expect(
+    valid.resolve({
+      source: { type: 'specimen', id: valid.specimens[0]!.id },
+      view: { mode: 'isometric' },
+    }).scale[2],
+  ).toBe(Math.fround(size.heightEnvelope));
+  expect(() =>
+    compileWorldPack(
+      withSize(
+        { ...size, ports: [{ id: 'too-high', side: 'uMin', u: 0, v: 0.5, z: 3e38 }] },
+        smallStage,
+      ),
+    ),
+  ).toThrow(/Projected height.*port "too-high"/);
+
+  const world = compileWorldPack(pack);
+  const source = { ...SOURCE, heightEnvelope: 3e38 };
+  const attributes = { count: 10 };
+  expect(() => world.resolve({ source, view: { mode: 'isometric' }, attributes })).toThrow(
+    /Projected height.*tall/,
+  );
+  expect(
+    world.resolve({
+      source,
+      view: { mode: 'isometric' },
+      attributes: { ...attributes, growth: 0.5 },
+    }).scale[2],
+  ).toBe(Math.fround(Math.fround(3e38) * 0.5));
+  expect(world.resolve({ source, view: { mode: 'plan' }, attributes }).scale[2]).toBe(1);
 });
 
 function linear(channel: number): number {

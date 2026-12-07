@@ -80,7 +80,7 @@ Prisms supplies dark and light palettes and a `monochrome: true` view option. It
 
 ## Author a pack
 
-A declaration consists of material tiles, a pair of palettes, field styles, assemblies and variant assignments. Each variant specifies its sample sizes, ordered stages, coarse and plan materials, and optional channel mappings. Use normalized `[0, 1]` box corners. Use physical local coordinates for the ports of each sample size, with a positive specimen envelope and each port on its declared side.
+A declaration consists of material tiles, a pair of palettes, field styles, assemblies and variant assignments. Each variant specifies its sample sizes, ordered stages, coarse and plan materials, and optional channel mappings. Use normalized `[0, 1]` box corners. The compiled specimen must fit the renderer’s numeric range in both projections, including its authored port elevations. Use physical local coordinates for the ports of each sample size, with a positive specimen envelope and each port on its declared side.
 
 The pack below uses one material, declares its own assembly and reuses the Prisms palettes and field styles. It goes through the same compiler and can be registered using the specimen example.
 

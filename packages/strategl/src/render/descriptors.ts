@@ -1,4 +1,4 @@
-import { ISO_HEIGHT } from '../viewport/geometry.js';
+import { fitsVolumeHeight, ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
   GroundBatch,
   MaterialAtlas,
@@ -16,7 +16,7 @@ export const GROUND_STRIDE = 4;
 export const SEGMENT_STRIDE = 15;
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
-export const GPU_INSTANCE_STRIDE = 15;
+export const GPU_INSTANCE_STRIDE = 17;
 export const ATTRIBUTE_STRIDE = 4;
 
 export type ChunkOrigin = Pick<RenderChunk, 'originU' | 'originV'>;
@@ -225,6 +225,16 @@ function checkAttributes(batch: VolumeBatch, count: number): void {
   }
 }
 
+function fitsAxis(min: number, max: number, anchor: number, scale: number): boolean {
+  const high = Math.fround(anchor);
+  const factor = Math.fround(scale);
+  // A finite physical bound can still overflow when both high words round up.
+  return (
+    Number.isFinite(Math.fround(high + Math.fround(min * factor))) &&
+    Number.isFinite(Math.fround(high + Math.fround(max * factor)))
+  );
+}
+
 export function chunkBounds(
   source: RenderChunk,
   templates: ReadonlyMap<ResourceId, TemplateData>,
@@ -239,14 +249,14 @@ export function chunkBounds(
     }
     const b = template.bounds;
     const g = batch.geometry;
+    const maxLocalZ = Math.max(Math.abs(b.minZ), Math.abs(b.maxZ));
     for (let i = 0; i < g.length; i += INSTANCE_STRIDE) {
       requireCondition(
-        Number.isFinite(Math.fround(Math.max(Math.abs(b.minU), Math.abs(b.maxU)) * g[i + 3]!)) &&
-          Number.isFinite(Math.fround(Math.max(Math.abs(b.minV), Math.abs(b.maxV)) * g[i + 4]!)) &&
-          Number.isFinite(
-            Math.fround(ISO_HEIGHT * Math.max(Math.abs(b.minZ), Math.abs(b.maxZ)) * g[i + 5]!),
-          ),
-        'Scaled template exceeds local Float32 range',
+        fitsAxis(b.minU, b.maxU, g[i]!, g[i + 3]!) &&
+          fitsAxis(b.minV, b.maxV, g[i + 1]!, g[i + 4]!) &&
+          fitsAxis(b.minZ, b.maxZ, g[i + 2]!, g[i + 5]!) &&
+          fitsVolumeHeight(maxLocalZ * g[i + 5]!, Math.fround(maxLocalZ * Math.fround(g[i + 5]!))),
+        'Scaled template or instance anchor exceeds local Float32 range',
       );
       bounds.minU = Math.min(bounds.minU, g[i]! + b.minU * g[i + 3]!);
       bounds.maxU = Math.max(bounds.maxU, g[i]! + b.maxU * g[i + 3]!);
@@ -326,6 +336,9 @@ function packGeometry(geometry: Float64Array): Float32Array {
       // Preserve mixed normal directions even when an inverse scale would overflow.
       packed[j + axis + 12] = Math.log2(scale);
     }
+    const baseHeight = ISO_HEIGHT * geometry[i + 2]!;
+    packed[j + 15] = baseHeight;
+    packed[j + 16] = baseHeight - packed[j + 15]!;
   }
   return packed;
 }

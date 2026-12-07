@@ -1,6 +1,7 @@
 import { readAttribute } from '../layout/attributes.js';
 import type { ChannelMapping, Footprint, Port } from '../layout/model.js';
 import type { VolumeTemplate } from '../render/backend.js';
+import { fitsVolumeHeight, ISO_HEIGHT } from '../viewport/geometry.js';
 import { accentColor, compileAppearance, tintColor } from './appearance.js';
 import { addId, check, createMaterialAtlas } from './atlas.js';
 import {
@@ -38,7 +39,9 @@ interface CompiledStage {
 }
 
 interface CompiledVariant extends AssemblyVariantRef {
-  readonly sizes: readonly Pick<AssemblySpecimen, 'footprint' | 'heightEnvelope' | 'ports'>[];
+  readonly sizes: readonly (Pick<AssemblySpecimen, 'footprint' | 'heightEnvelope' | 'ports'> & {
+    readonly envelope: number;
+  })[];
   readonly channels: ReadonlyMap<ChannelMapping['channel'], string>;
   readonly stages: readonly CompiledStage[];
   readonly flat: readonly TemplatePart[];
@@ -59,6 +62,10 @@ function checkedEnvelope(value: number, context: string, specimen = false): numb
     `Invalid height envelope in ${context}`,
   );
   return rounded;
+}
+
+function checkProjectedHeight(height: number, context: string): void {
+  check(fitsVolumeHeight(height), `Projected height exceeds Float32 range in ${context}`);
 }
 
 const FLAT_TEMPLATE = resourceId('rectangle');
@@ -154,12 +161,15 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
       const key = footprint.join('×');
       addId(sizeIds, key, context);
       const specimenLabel = `specimen "${ref.assembly}/${ref.variant}/${key}"`;
-      checkedEnvelope(size.heightEnvelope, specimenLabel, true);
-      return {
-        footprint,
-        heightEnvelope: size.heightEnvelope,
-        ports: copyPorts(size.ports ?? [], footprint, specimenLabel, size.heightEnvelope),
-      };
+      const envelope = checkedEnvelope(size.heightEnvelope, specimenLabel, true);
+      const ports = copyPorts(size.ports ?? [], footprint, specimenLabel, size.heightEnvelope);
+      for (const { id, z } of ports) {
+        check(
+          Number.isFinite(Math.fround(ISO_HEIGHT * z)),
+          `Projected height exceeds Float32 range in ${specimenLabel} port "${id}"`,
+        );
+      }
+      return { footprint, heightEnvelope: size.heightEnvelope, envelope, ports };
     });
     const stageIds = new Set<string>();
     let threshold = -Infinity;
@@ -177,7 +187,7 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
     for (const { attribute, channel } of source.channels ?? []) {
       check(
         typeof attribute === 'string' &&
-          attribute.trim().length > 0 &&
+          attribute.length > 0 &&
           (channel === 'stage' ||
             channel === 'height' ||
             channel === 'color' ||
@@ -213,7 +223,7 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
   }
 
   function target(ref: AssemblyVariantRef, context: string): CompiledVariant {
-    const variant = ref && variants.get(resourceId(ref.assembly, ref.variant));
+    const variant = ref ? variants.get(resourceId(ref.assembly, ref.variant)) : undefined;
     check(
       variant !== undefined,
       `Unknown variant "${ref?.assembly}/${ref?.variant}" for ${context}`,
@@ -224,7 +234,7 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
   const fallback = target(pack.landmarkFallback, 'landmark fallback');
   const landmarks = new Map(
     Object.entries(pack.landmarks ?? {}).map(([kind, ref]) => {
-      check(kind.trim().length > 0, `Invalid landmark kind in ${label}`);
+      check(kind.length > 0, `Invalid landmark kind in ${label}`);
       return [kind, target(ref, `landmark "${kind}"`)] as const;
     }),
   );
@@ -236,6 +246,7 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
       specimen: AssemblySpecimen;
       variant: CompiledVariant;
       stage: CompiledStage;
+      envelope: number;
     }
   >();
   for (const variant of variants.values()) {
@@ -253,14 +264,16 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
       roles.push('landmark');
     }
     for (const stage of variant.stages) {
-      for (const size of variant.sizes) {
+      for (const { envelope, ...size } of variant.sizes) {
+        const specimenId = resourceId(
+          variant.assembly,
+          variant.variant,
+          stage.id,
+          ...size.footprint.map(String),
+        );
+        checkProjectedHeight(envelope * stage.shell.max[2], `specimen ${specimenId}`);
         const specimen: AssemblySpecimen = {
-          id: resourceId(
-            variant.assembly,
-            variant.variant,
-            stage.id,
-            ...size.footprint.map(String),
-          ),
+          id: specimenId,
           assembly: variant.assembly,
           variant: variant.variant,
           stage: stage.id,
@@ -270,7 +283,7 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
           origin: ASSEMBLY_ORIGIN,
         };
         specimens.push(specimen);
-        catalog.set(specimen.id, { specimen, variant, stage });
+        catalog.set(specimen.id, { specimen, variant, stage, envelope });
       }
     }
   }
@@ -293,9 +306,8 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
     if (source.type === 'specimen') {
       const item = catalog.get(source.id);
       check(item !== undefined, `Unknown specimen "${source.id}" in ${label}`);
-      ({ variant, stage } = item);
+      ({ variant, stage, envelope } = item);
       ({ footprint, ports } = item.specimen);
-      envelope = checkedEnvelope(item.specimen.heightEnvelope, source.id);
     } else {
       variant = source.type === 'node' ? node : (landmarks.get(source.kind) ?? fallback);
       const context = `placement of "${variant.assembly}/${variant.variant}"`;
@@ -316,6 +328,12 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
     const height = finiteAttribute(attribute('height')) ?? 1;
     const scaledHeight = Math.fround(envelope * Math.max(0, Math.min(1, height)));
     const flat = view.mode === 'plan' || scaledHeight === 0;
+    if (!flat) {
+      checkProjectedHeight(
+        scaledHeight * stage.shell.max[2],
+        `variant "${variant.assembly}/${variant.variant}", stage "${stage.id}"`,
+      );
+    }
     const scale: AssemblyPoint = [footprint[0], footprint[1], flat ? 1 : scaledHeight];
     const coarse = detail === 'coarse';
     const palette = appearance.palette(view);

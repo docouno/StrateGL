@@ -102,6 +102,16 @@ test('preserves both rounding directions of Uint32 footprint edges and a fractio
         errors.push(String(error));
       }
     }
+    const anchor = 2 ** 127 - 2 ** 100;
+    const span = 2 ** 127 - 2 ** 103;
+    try {
+      backend.setChunk('fractional', {
+        ...lab.chunk([lab.volume([anchor, -8192, 0, span, 16384, 1], [1, 1, 1, 0])]),
+        geometryRevision: 1,
+      });
+    } catch (error) {
+      errors.push(String(error));
+    }
     const ext = lab.gl.getExtension('WEBGL_lose_context')!;
     const event = (name: string) =>
       new Promise<void>((resolve) =>
@@ -137,9 +147,10 @@ test('preserves both rounding directions of Uint32 footprint edges and a fractio
     expect(item.afterReplacement, label).toBe(0);
     expect(item.afterRestore, label).toBe(item.inner);
   }
-  expect(proof.errors).toHaveLength(3);
+  expect(proof.errors).toHaveLength(4);
   expect(proof.errors[0]).toMatch(/Float64 instance/);
-  expect(proof.errors.slice(1).every((error) => /instance scale/.test(error))).toBe(true);
+  expect(proof.errors.slice(1, 3).every((error) => /instance scale/.test(error))).toBe(true);
+  expect(proof.errors[3]).toMatch(/template or instance anchor exceeds local Float32/);
   expect(proof.fractional).toEqual([255, 0]);
   expect(proof.afterContextRestore).toEqual(proof.fractional);
   expect(proof.state).toBe('ready');
@@ -243,6 +254,45 @@ test('keeps a raised flat silhouette and a distinguishable depth order after hei
       : [{ x: i % 128, y: 127 - Math.floor(i / 128), pixel, raised: proof[1]!.mask[i] }],
   );
   expect(differences).toEqual([]);
+});
+
+test('keeps the CPU-aligned top edge of high snapshot geometry at the maximum zoom', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { api, backend } = lab;
+    await lab.ready;
+    const world = api.compileWorldPack(api.Prisms);
+    lab.registerWorld(world);
+    const model = world.resolve({
+      source: { type: 'node', footprint: [1, 1], heightEnvelope: 0, ports: [] },
+      view: { mode: 'isometric' },
+    });
+    return [0, 2 ** 24, 137246539776, 2195944636416].map((baseZ, geometryRevision) => {
+      const focus = -Math.sqrt(1.5) * baseZ;
+      const camera = lab.camera('isometric', 8192, focus, focus);
+      backend.setChunk('flat', {
+        ...lab.chunk(lab.assemblyVolumes(model, 'isometric', [0, 0, baseZ])),
+        geometryRevision,
+      });
+      const drawn = backend.draw(lab.frame(camera, ['flat']));
+      const vertex = camera.project(0, 0, baseZ, { x: 0, y: 0 });
+      const firstPixel = Array.from({ length: 128 }, (_, y) => lab.pixel(64, y)[0]).findIndex(
+        (red) => red! > 0,
+      );
+      return { drawn, vertex, firstPixel, glError: lab.gl.getError() };
+    });
+  });
+  expect(proof).toEqual(
+    Array.from({ length: 4 }, () => ({
+      drawn: true,
+      vertex: { x: 64, y: 64 },
+      firstPixel: 64,
+      glError: 0,
+    })),
+  );
 });
 
 test('lights near-flat axial normals and an interpolated inclined surface', async ({ page }) => {
