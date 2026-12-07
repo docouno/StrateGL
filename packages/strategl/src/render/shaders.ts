@@ -186,7 +186,6 @@ uniform vec2 u_cssPerPixel;
 uniform float u_dashPeriod;
 uniform uvec2 u_phasePerStep;
 flat out vec2 v_start;
-flat out vec2 v_end;
 flat out vec2 v_direction;
 flat out vec2 v_startDivider;
 flat out vec2 v_endDivider;
@@ -253,7 +252,7 @@ void main() {
   vec2 delta = projectDelta(a_end - a_start);
   float span = length(delta);
   v_start = projectPosition(a_start);
-  v_end = projectPosition(a_end);
+  vec2 sectionEnd = projectPosition(a_end);
   vec3 axis = axisDirection(a_end - a_start);
   v_direction = direction(projectDelta(axis));
   v_startDivider = divider(v_direction, direction(projectDelta(axisDirection(a_prev))));
@@ -262,7 +261,7 @@ void main() {
   float aa = length(u_cssPerPixel);
   float radius = u_width * 0.5 + aa;
   v_runStart = v_start;
-  v_runEnd = v_end;
+  v_runEnd = sectionEnd;
   v_extensions = vec2(0.0);
   if (any(greaterThan(a_sectionDistances, vec2(0.0)))) {
     vec3 worldDirection = normalize(axis);
@@ -277,11 +276,14 @@ void main() {
   vec2 normal = perpendicular(v_direction);
   vec2 corner = quadCorner();
   vec2 cut = corner.x == 0.0 ? v_startDivider : v_endDivider;
-  if ((corner.x == 0.0 ? v_extensions.x : v_extensions.y) != 0.0) cut = vec2(0.0);
-  float extension = aa + joinExtent(cut, v_direction, radius);
-  float x = mix(-extension, span + extension, corner.x);
-  vec2 offset = x * v_direction + (2.0 * corner.y - 1.0) * radius * normal;
-  gl_Position = vec4(clipXY(v_start + offset), 0.0, 1.0);
+  // Terminate both quads at the cut. Rasterization gives the shared edge one
+  // owner even when the two local directions differ by a rounding error.
+  bool sliced = (corner.x == 0.0 ? a_sectionDistances.x : a_sectionDistances.y) > 0.0;
+  float extension = sliced ? 0.0 : aa + joinExtent(cut, v_direction, radius);
+  vec2 anchor = corner.x == 0.0 ? v_start : sectionEnd;
+  vec2 offset = (2.0 * corner.x - 1.0) * extension * v_direction
+    + (2.0 * corner.y - 1.0) * radius * normal;
+  gl_Position = vec4(clipXY(anchor + offset), 0.0, 1.0);
 }
 `,
   fragment:
@@ -295,7 +297,6 @@ uniform float u_width;
 uniform vec2 u_dash;
 uniform float u_dashPeriod;
 flat in vec2 v_start;
-flat in vec2 v_end;
 flat in vec2 v_direction;
 flat in vec2 v_startDivider;
 flat in vec2 v_endDivider;
@@ -325,12 +326,7 @@ void main() {
   vec2 pixel = gl_FragCoord.xy * u_cssPerPixel - 0.5 * u_css;
   pixel.y = -pixel.y;
   vec2 atStart = pixel - v_start;
-  vec2 atEnd = pixel - v_end;
   float s = dot(atStart, along);
-  // Artificial cuts own a half-open interval. Measure each cut at its shared
-  // endpoint so neighboring chunks make exactly one ownership decision.
-  if ((v_extensions.x != 0.0 && s < 0.0) ||
-      (v_extensions.y != 0.0 && dot(atEnd, along) >= 0.0)) discard;
   float coverage = edge(abs(dot(atStart, normal)) - radius, normal);
   vec2 atRunStart = pixel - v_runStart;
   vec2 atRunEnd = pixel - v_runEnd;

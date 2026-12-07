@@ -432,3 +432,65 @@ test('validates, retains and releases optional section distances on overlay edit
     error: 0,
   });
 });
+
+test('covers an oblique cut exactly once across two chunk-local coordinate systems', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.resize(96, 96, 2);
+    const origin = 1_000_000;
+    const lengthPerU = Math.hypot(1, 1 / 3);
+    function install(id: string, startU: number, endU: number, originU: number, originV: number) {
+      const row = [
+        startU - originU,
+        (startU - 120) / 3 - originV,
+        0,
+        endU - originU,
+        (endU - 120) / 3 - originV,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        (startU - 96) * lengthPerU,
+      ];
+      const batch = lab.line([row], 16, [1, 1, 1, 0.5]).polylines[0]!;
+      lab.backend.setChunk(id, {
+        ...lab.chunk([], origin + originU, -origin + originV),
+        polylines: [
+          id === 'whole'
+            ? batch
+            : {
+                ...batch,
+                sectionDistances: new Float32Array([
+                  (startU - 96) * lengthPerU,
+                  (129 - endU) * lengthPerU,
+                ]),
+              },
+        ],
+      });
+    }
+    install('whole', 96, 129, 128, 0);
+    install('a', 96, 112, 96, -16);
+    install('b', 112, 120, 112, -16);
+    install('c', 120, 128, 112, 0);
+    install('d', 128, 129, 128, 0);
+    const camera = lab.camera('plan', 0.5, origin + 128, -origin - 1);
+    function sample(ids: string[]) {
+      lab.backend.draw(lab.frame(camera, ids));
+      return lab.pixel(90, 89)[0];
+    }
+    return {
+      whole: sample(['whole']),
+      forward: sample(['a', 'b', 'c', 'd']),
+      reverse: sample(['d', 'c', 'b', 'a']),
+      owners: [sample(['b']), sample(['c'])].sort((a, b) => a! - b!),
+    };
+  });
+  expect(proof).toEqual({ whole: 188, forward: 188, reverse: 188, owners: [0, 188] });
+});
