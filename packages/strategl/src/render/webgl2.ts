@@ -30,16 +30,21 @@ export function createWebGL2Backend(
   canvas: Canvas,
   options: WebGL2BackendOptions = {},
 ): WebGL2Backend {
-  const gl = canvas.getContext('webgl2', {
-    alpha: true,
-    premultipliedAlpha: true,
-    antialias: false,
-  });
+  let gl: WebGL2RenderingContext | null;
+  try {
+    gl = canvas.getContext('webgl2', {
+      alpha: true,
+      premultipliedAlpha: true,
+      antialias: false,
+    });
+  } catch {
+    gl = null;
+  }
   if (!gl) {
     throw new WebGL2Error('WEBGL2_UNAVAILABLE', 'A WebGL 2 canvas context is required');
   }
   const context = gl;
-  let state: RenderBackendState = 'pending';
+  let state: RenderBackendState = context.isContextLost() ? 'lost' : 'pending';
   let error: WebGL2Error | null = null;
   let renderer: WebGLRenderer | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;

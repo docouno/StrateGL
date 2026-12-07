@@ -180,16 +180,19 @@ test('recognizes missing WebGL 2 and a real failed program link', async ({ page 
   await mountRenderer(page, 'failed-link');
   const failure = await page.evaluate(async () => {
     const lab = window.renderLab;
-    let missing: string | undefined;
     const empty = document.createElement('canvas');
     empty.getContext = () => null;
-    try {
-      lab.api.createWebGL2Backend(empty);
-    } catch (error) {
-      if (error instanceof lab.api.WebGL2Error) {
-        missing = error.code;
+    const transferred = document.createElement('canvas');
+    transferred.transferControlToOffscreen();
+    const missing = [empty, transferred].map((canvas) => {
+      try {
+        lab.api.createWebGL2Backend(canvas);
+      } catch (error) {
+        if (error instanceof lab.api.WebGL2Error) {
+          return error.code;
+        }
       }
-    }
+    });
     const state = await new Promise<string>((resolve) => {
       lab.create({ onStateChange: resolve, invalidate: () => lab.invalidations++ });
     });
@@ -208,7 +211,7 @@ test('recognizes missing WebGL 2 and a real failed program link', async ({ page 
     };
   });
   expect(failure).toMatchObject({
-    missing: 'WEBGL2_UNAVAILABLE',
+    missing: ['WEBGL2_UNAVAILABLE', 'WEBGL2_UNAVAILABLE'],
     state: 'failed',
     code: 'PROGRAM_LINK_FAILED',
     program: 'ground',
@@ -315,4 +318,36 @@ test('discards late shader completion across loss and disposal', async ({ page }
     restoredAfterDispose: 'disposed',
     timers: 0,
   });
+});
+
+test('recovers when a new backend is attached to an already lost canvas', async ({ page }) => {
+  await mountRenderer(page);
+  const duringLoss = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    const ext = lab.gl.getExtension('WEBGL_lose_context')!;
+    const lost = new Promise((resolve) =>
+      lab.canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    ext.loseContext();
+    await lost;
+    lab.backend.dispose();
+    const next = lab.create({ invalidate: () => lab.invalidations++ });
+    const result = { state: next.state, drew: next.draw(lab.frame(lab.camera('plan', 16), [])) };
+    const restored = new Promise((resolve) =>
+      lab.canvas.addEventListener('webglcontextrestored', resolve, { once: true }),
+    );
+    await new Promise(requestAnimationFrame);
+    ext.restoreContext();
+    await restored;
+    return result;
+  });
+  expect(duringLoss).toEqual({ state: 'lost', drew: false });
+  await expect.poll(() => page.evaluate(() => window.renderLab.backend.state)).toBe('ready');
+  const recovered = await page.evaluate(() => {
+    const lab = window.renderLab;
+    const drew = lab.backend.draw(lab.frame(lab.camera('plan', 16), [], [1, 0, 0, 1]));
+    return { drew, pixel: lab.pixel(64, 64), invalidations: lab.invalidations };
+  });
+  expect(recovered).toEqual({ drew: true, pixel: [255, 0, 0, 255], invalidations: 2 });
 });

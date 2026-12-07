@@ -149,3 +149,100 @@ for (const mode of ['plan', 'isometric'] as const) {
     }
   });
 }
+
+test('owns a joint pixel exactly once when its two chunks round differently', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { backend } = lab;
+    await lab.ready;
+    const color = [1, 1, 1, 0.5] as const;
+    const camera = lab.camera('plan', 20, -0.025);
+    function piece(
+      id: string,
+      start: number,
+      end: number,
+      origin: number,
+      incoming: number,
+      outgoing: number,
+    ) {
+      backend.setChunk(id, null);
+      backend.setChunk(id, {
+        ...lab.chunk([], origin, 0),
+        polylines: lab.line(
+          [[start - origin, 0, 0, end - origin, 0, 0, incoming, 0, 0, outgoing, 0, 0, 0]],
+          8,
+          color,
+        ).polylines,
+      });
+    }
+    const result = [];
+    for (const [incomingOrigin, outgoingOrigin] of [
+      [0, 0],
+      [0, 4],
+      [4, 0],
+    ] as const) {
+      piece('in', -2, 0, incomingOrigin, 0, 2);
+      piece('out', 0, 2, outgoingOrigin, 2, 0);
+      for (const ids of [
+        ['in', 'out'],
+        ['out', 'in'],
+      ]) {
+        backend.draw(lab.frame(camera, ids));
+        result.push([63, 64, 65].map((x) => lab.pixel(x, 64)[0]));
+      }
+    }
+    return result;
+  });
+  expect(proof).toEqual(Array.from({ length: 6 }, () => [188, 188, 188]));
+});
+
+test('reduces the phase of a million-step route before evaluating its local dash', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { backend } = lab;
+    await lab.ready;
+    const results = [];
+    for (const mode of ['plan', 'isometric'] as const) {
+      for (const zoom of [256, 357.125]) {
+        const camera = lab.camera(mode, zoom);
+        const length = 1_000_000;
+        const pitch = camera.cellPitchCss();
+        const reduced = ((length * pitch) % 12) / pitch;
+        function pixels(prefix: number) {
+          const base = lab.line([[-0.125, 0, 0, 0.125, 0, 0, 0, 0, 0, 0, 0, 0, prefix]])
+            .polylines[0]!;
+          backend.setChunk('route', null);
+          backend.setChunk('route', {
+            ...lab.chunk(),
+            polylines: [
+              {
+                ...base,
+                dash: { onCss: 7, offCss: 5 },
+              },
+            ],
+          });
+          backend.draw(lab.frame(camera, ['route']));
+          return lab.image();
+        }
+        const reference = pixels(reduced);
+        const long = pixels(length);
+        results.push({
+          count: long.filter((value, i) => value === 255 && i % 4 === 0).length,
+          maxDifference: long.reduce(
+            (max, value, i) => Math.max(max, Math.abs(reference[i]! - value)),
+            0,
+          ),
+        });
+      }
+    }
+    return results;
+  });
+  for (const result of proof) {
+    expect(result.count).toBeGreaterThan(50);
+    expect(result.maxDifference).toBeLessThanOrEqual(1);
+  }
+});

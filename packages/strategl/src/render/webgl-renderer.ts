@@ -106,7 +106,9 @@ export class WebGLRenderer {
     for (const program of this.programs) {
       program.finish(resources);
     }
-    this.linearFormat = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.RGBA8;
+    // Both formats blend in linear space. Encoding the 8-bit target in sRGB
+    // preserves dark colors that would be rounded away in a linear RGBA8 target.
+    this.linearFormat = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.SRGB8_ALPHA8;
     this.framebuffer = resources.keep(gl.createFramebuffer(), (f) => gl.deleteFramebuffer(f));
     this.color = this.texture(gl.NEAREST);
     this.depth = resources.keep(gl.createRenderbuffer(), (r) => gl.deleteRenderbuffer(r));
@@ -183,11 +185,16 @@ export class WebGLRenderer {
     if (data) {
       gl.bindVertexArray(null);
       const { vertices, indices } = data.source;
+      // WebGL reserves the maximum value of the index type for primitive restart.
+      const elementData =
+        indices.BYTES_PER_ELEMENT === 2 && indices.includes(0xffff)
+          ? new Uint32Array(indices)
+          : indices;
       const mesh: TemplateMesh = {
         vertices: this.upload(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW),
-        indices: this.upload(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW),
-        indexType: indices instanceof Uint16Array ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT,
-        count: indices.length,
+        indices: this.upload(gl.ELEMENT_ARRAY_BUFFER, elementData, gl.STATIC_DRAW),
+        indexType: elementData.BYTES_PER_ELEMENT === 2 ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT,
+        count: elementData.length,
       };
       this.templates.set(id, mesh);
       if (old) {
@@ -397,7 +404,12 @@ export class WebGLRenderer {
         continue;
       }
       const { source } = chunks.get(id)!;
-      gl.uniform2f(u.u_origin, source.originU - centerU, source.originV - centerV);
+      const du = source.originU - centerU,
+        dv = source.originV - centerV;
+      const hiU = Math.fround(du),
+        hiV = Math.fround(dv);
+      gl.uniform2f(u.u_origin, hiU, hiV);
+      gl.uniform2f(u.u_originResidual, du - hiU, dv - hiV);
       for (let j = 0; j < meshes.length; j++) {
         const mesh = meshes[j]!;
         const { width, widthUnit, dash } = mesh.source;
@@ -407,7 +419,18 @@ export class WebGLRenderer {
         }
         gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
         gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
-        gl.uniform2f(u.u_dash, dash?.onCss ?? 0, dash?.offCss ?? 0);
+        const on = Math.fround(dash?.onCss ?? 0);
+        const off = Math.fround(dash?.offCss ?? 0);
+        const period = Math.fround(on + off);
+        gl.uniform2f(u.u_dash, on, off);
+        gl.uniform1f(u.u_dashPeriod, period);
+        if (dash) {
+          // Store the fractional cycles per world step as two 32-bit words.
+          const word = 2 ** 32;
+          const cycles = ((pitch % period) / period) * word;
+          const hi = Math.floor(cycles);
+          gl.uniform2ui(u.u_phasePerStep, hi, Math.floor((cycles - hi) * word));
+        }
         gl.bindVertexArray(mesh.vao);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, mesh.count);
       }

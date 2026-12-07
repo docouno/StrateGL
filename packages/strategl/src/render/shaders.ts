@@ -139,10 +139,26 @@ vec2 divider(vec2 along, vec2 neighbor) {
 `;
 
 export const lineShaders: ShaderSource<
-  ViewUniform | 'u_width' | 'u_cssPerPixel' | 'u_dash' | 'u_color'
+  | ViewUniform
+  | 'u_originResidual'
+  | 'u_width'
+  | 'u_cssPerPixel'
+  | 'u_dash'
+  | 'u_dashPeriod'
+  | 'u_phasePerStep'
+  | 'u_color'
 > = {
   name: 'polyline',
-  uniforms: [...viewUniforms, 'u_width', 'u_cssPerPixel', 'u_dash', 'u_color'],
+  uniforms: [
+    ...viewUniforms,
+    'u_originResidual',
+    'u_width',
+    'u_cssPerPixel',
+    'u_dash',
+    'u_dashPeriod',
+    'u_phasePerStep',
+    'u_color',
+  ],
   vertex:
     header +
     projection +
@@ -155,6 +171,9 @@ layout(location=3) in vec3 a_next;
 layout(location=4) in float a_prefix;
 uniform float u_width;
 uniform vec2 u_cssPerPixel;
+uniform vec2 u_originResidual;
+uniform float u_dashPeriod;
+uniform uvec2 u_phasePerStep;
 flat out vec2 v_start;
 flat out vec2 v_end;
 flat out vec2 v_direction;
@@ -162,15 +181,52 @@ flat out vec2 v_startDivider;
 flat out vec2 v_endDivider;
 flat out vec2 v_span;
 
+vec2 projectLinePosition(vec3 p) {
+  // Recover the low bits lost when adding the local point to the high word.
+  // Two chunks can then round the same relative joint position before projection.
+  vec2 sum = u_origin + p.xy;
+  vec2 localPart = sum - u_origin;
+  vec2 error = (u_origin - (sum - localPart)) + (p.xy - localPart);
+  return projectDelta(vec3(sum + (error + u_originResidual), p.z));
+}
+
+uvec2 multiplyWords(uint a, uint b) {
+  // GLSL ES 3.00 has no extended multiply. Keep the 64-bit product in two words.
+  uint bottom = (a & 0xffffu) * (b & 0xffffu);
+  uint middle = (a >> 16u) * (b & 0xffffu) + (bottom >> 16u);
+  uint crossTerm = (a & 0xffffu) * (b >> 16u) + (middle & 0xffffu);
+  uint high = (a >> 16u) * (b >> 16u) + (middle >> 16u) + (crossTerm >> 16u);
+  return uvec2(high, (crossTerm << 16u) | (bottom & 0xffffu));
+}
+
+float prefixPhase(float steps) {
+  const float WORD = 4294967296.0;
+  float pitch = u_iso ? u_zoom * sqrt(1.25) : u_zoom;
+  float fraction = fract(steps) * pitch;
+  if (steps < 1.0) return mod(fraction, u_dashPeriod);
+
+  // The integer part is a Float32 mantissa times a power of two. Unsigned
+  // overflow discards complete dash cycles before we go back to CSS pixels.
+  uint bits = floatBitsToUint(floor(steps));
+  int shift = int((bits >> 23u) & 255u) - 150;
+  uint mantissa = ((bits & 0x7fffffu) | 0x800000u) >> uint(max(0, -shift));
+  uvec2 product = multiplyWords(mantissa, u_phasePerStep.y);
+  uint high = mantissa * u_phasePerStep.x + product.x;
+  if (shift >= 64) high = 0u;
+  else if (shift >= 32) high = product.y << uint(shift - 32);
+  else if (shift > 0) high = (high << uint(shift)) | (product.y >> uint(32 - shift));
+  return mod((float(high) / WORD) * u_dashPeriod + fraction, u_dashPeriod);
+}
+
 void main() {
   vec2 delta = projectDelta(a_end - a_start);
   float span = length(delta);
-  v_start = projectPosition(a_start);
-  v_end = projectPosition(a_end);
+  v_start = projectLinePosition(a_start);
+  v_end = projectLinePosition(a_end);
   v_direction = direction(delta);
   v_startDivider = divider(v_direction, direction(projectDelta(a_prev)));
   v_endDivider = divider(v_direction, direction(projectDelta(a_next)));
-  v_span = vec2(span, a_prefix * (u_iso ? u_zoom * sqrt(1.25) : u_zoom));
+  v_span = vec2(span, u_dashPeriod > 0.0 ? prefixPhase(a_prefix) : 0.0);
   vec2 normal = perpendicular(v_direction);
   vec2 corner = quadCorner();
   // Cover the half-join up to its inner miter, plus the filter footprint.
@@ -192,6 +248,7 @@ uniform vec2 u_cssPerPixel;
 uniform vec4 u_color;
 uniform float u_width;
 uniform vec2 u_dash;
+uniform float u_dashPeriod;
 flat in vec2 v_start;
 flat in vec2 v_end;
 flat in vec2 v_direction;
@@ -247,8 +304,7 @@ void main() {
   if (u_dash.x > 0.0) {
     // At a shared cut both halves evaluate the same longitudinal phase.
     float lengthAtPixel = span * fromStart / max(fromStart + toEnd, 1e-8);
-    float period = u_dash.x + u_dash.y;
-    float phase = mod(v_span.y + lengthAtPixel + 0.5 * u_dash.y, period) - 0.5 * u_dash.y;
+    float phase = mod(v_span.y + lengthAtPixel + 0.5 * u_dash.y, u_dashPeriod) - 0.5 * u_dash.y;
     float d = abs(phase - 0.5 * u_dash.x) - 0.5 * u_dash.x;
     coverage = min(coverage, edge(d, along));
   }

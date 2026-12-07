@@ -368,12 +368,16 @@ for (const mode of ['normal', 'no-float'] as const) {
       backend.draw(colorFrame);
       const colors = [24, 40, 56, 72].map((x) => lab.pixel(x, 64));
       lab.reset();
+      const containers = [];
       for (let i = 0; i < 500; i++) {
+        containers.push(`container-${i}`);
         backend.setChunk(
           `container-${i}`,
           lab.chunk([lab.volume([0, 0, 0, 1, 1, 1], [i / 500, 0, 1 - i / 500, 0])], i + 10, i),
         );
       }
+      backend.draw(lab.frame(camera, containers));
+      const containerInstances = lab.trace.instances.reduce((total, count) => total + count, 0);
       const extraTextures = lab.trace.writes.filter((write) => write.path.startsWith('tex'));
       backend.setChunk('overlay', lab.chunk());
       const overlay = lab.line([[-2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]], 8, [1, 1, 1, 0.5]);
@@ -391,13 +395,31 @@ for (const mode of ['normal', 'no-float'] as const) {
         ],
       });
       backend.draw(lab.frame(camera, ['overlay'], [0, 0, 0, 0]));
-      return { colors, atlas, extraTextures, linear, transparent: lab.pixel(64, 64) };
+      const transparent = lab.pixel(64, 64);
+      backend.draw(lab.frame(camera, [], [6 / 255, 12 / 255, 20 / 255, 1]));
+      const dark = lab.pixel(64, 64);
+      backend.setOverlay('overlay', {
+        revision: 2,
+        polylines: [{ ...overlay.polylines[0]!, color: [30 / 255, 60 / 255, 90 / 255, 0.1] }],
+      });
+      backend.draw(lab.frame(camera, ['overlay'], [0, 0, 0, 0]));
+      return {
+        colors,
+        atlas,
+        extraTextures,
+        containerInstances,
+        linear,
+        transparent,
+        dark,
+        darkTransparent: lab.pixel(64, 64),
+      };
     });
     expect(proof.atlas.map(({ path, bytes }) => [path, bytes])).toEqual([
       ['texImage2D', 12],
       ['texImage2D', 6],
     ]);
     expect(proof.extraTextures).toEqual([]);
+    expect(proof.containerInstances).toBe(500);
     const close = (actual: number[], expected: number[]) =>
       actual.forEach((value, index) =>
         expect(Math.abs(value - expected[index]!)).toBeLessThanOrEqual(2),
@@ -408,6 +430,8 @@ for (const mode of ['normal', 'no-float'] as const) {
     close(proof.colors[3]!, [176, 176, 176, 255]);
     close(proof.linear, [188, 188, 188, 255]);
     close(proof.transparent, [64, 0, 0, 128]);
+    close(proof.dark, [6, 12, 20, 255]);
+    close(proof.darkTransparent, [3, 6, 9, 26]);
   });
 }
 
@@ -497,4 +521,40 @@ test('rejects invalid resource changes before replacing active registrations', a
     pixel: [255, 0, 0, 255],
     state: 'ready',
   });
+});
+
+test('draws index arrays from another window and the last Uint16 vertex', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { backend, gl } = lab;
+    await lab.ready;
+    backend.setMaterialAtlas(lab.atlas());
+    const iframe = document.createElement('iframe');
+    document.body.append(iframe);
+    const foreign = iframe.contentWindow as Window & typeof globalThis;
+    const camera = lab.camera('plan', 24);
+    const frame = lab.frame(camera, ['template']);
+    const results = [];
+    for (const [count, indices] of [
+      [3, new foreign.Uint16Array([0, 1, 2])],
+      [65_536, new Uint16Array([0, 1, 65_535])],
+      [65_536, new Uint32Array([0, 1, 65_535])],
+    ] as const) {
+      const vertices = new Float32Array(count * 8);
+      for (let i = 5; i < vertices.length; i += 8) {
+        vertices[i] = 1;
+      }
+      vertices.set([-1, -1, 0], 0);
+      vertices.set([1, -1, 0], 8);
+      vertices.set([0, 1, 0], (count - 1) * 8);
+      backend.setTemplate('box', { vertices, indices });
+      backend.setChunk('template', lab.chunk([lab.volume([0, 0, 0, 1, 1, 1], [1, 0, 0, 0])]));
+      results.push({ drew: backend.draw(frame), pixel: lab.pixel(64, 64), error: gl.getError() });
+    }
+    return results;
+  });
+  expect(proof).toEqual(
+    Array.from({ length: 3 }, () => ({ drew: true, pixel: [255, 0, 0, 255], error: 0 })),
+  );
 });

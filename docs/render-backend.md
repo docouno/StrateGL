@@ -118,6 +118,6 @@ The shared atlas contains tightly packed RGBA8 sRGB albedo and RG8 linear tint a
 
 ## Readiness and recovery
 
-Give the backend exclusive use of the canvas's WebGL 2 drawing state. The factory returns in `pending` and throws a `WebGL2Error` with code `WEBGL2_UNAVAILABLE` when it cannot acquire a context. The first transition to `ready` calls the host's `invalidate` callback. The backend uses the browser's nonblocking program-completion query when available. [KHR_parallel_shader_compile](https://registry.khronos.org/webgl/extensions/KHR_parallel_shader_compile/)
+Give the backend exclusive use of the canvas's WebGL 2 drawing state. The factory returns in `pending` or `lost` if the canvas already has a lost context. It throws a `WebGL2Error` with code `WEBGL2_UNAVAILABLE` when it cannot acquire a context. The first transition to `ready` calls the host's `invalidate` callback. The backend uses the browser's nonblocking program-completion query when available. [KHR_parallel_shader_compile](https://registry.khronos.org/webgl/extensions/KHR_parallel_shader_compile/)
 
 During `lost` and restoration `pending`, the backend accepts descriptor updates. `draw` returns false until the current generation is ready. Observe `state` or `onStateChange` for progress and read `error` after a transition to `failed`. Program link failures report `PROGRAM_LINK_FAILED` and the program name. Allocation and framebuffer failures report `GPU_RESOURCE_FAILED`. Call `dispose()` to release resources, including while initialization or restoration is pending.
