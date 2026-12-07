@@ -185,6 +185,7 @@ layout(location=7) in vec3 a_spanDirection;
 layout(location=8) in vec3 a_spanStart;
 layout(location=9) in vec3 a_spanEnd;
 layout(location=10) in vec4 a_spanResidual;
+layout(location=11) in vec4 a_cutResidual;
 uniform float u_width;
 uniform vec2 u_cssPerPixel;
 uniform float u_dashPeriod;
@@ -252,13 +253,9 @@ float sectionExtension(vec3 point, vec3 axis, float distanceWorld, float cssPerW
   return distanceCss;
 }
 
-vec2 spanCut(vec2 start, vec2 end, float fraction) {
-  return floatBitsToInt(fraction) < 0 ? mix(end, start, -fraction) : mix(start, end, fraction);
-}
-
 void main() {
-  vec2 sectionStart = projectPosition(a_start);
-  vec2 sectionEnd = projectPosition(a_end);
+  vec2 sectionStart = projectPosition(a_start, a_cutResidual.xy);
+  vec2 sectionEnd = projectPosition(a_end, a_cutResidual.zw);
   bool hasSource = any(notEqual(a_spanDirection, vec3(0.0)));
   vec3 axis = axisDirection(hasSource ? a_spanDirection : a_end - a_start);
   v_direction = direction(projectDelta(axis));
@@ -268,11 +265,9 @@ void main() {
   float radius = u_width * 0.5 + aa;
   v_runStart = hasSource ? projectPosition(a_spanStart, a_spanResidual.xy) : sectionStart;
   v_runEnd = hasSource ? projectPosition(a_spanEnd, a_spanResidual.zw) : sectionEnd;
-  bvec2 sliced = hasSource ? lessThan(a_section, vec2(1.0)) : greaterThan(a_section, vec2(0.0));
-  if (hasSource) {
-    sectionStart = sliced.x ? spanCut(v_runStart, v_runEnd, a_section.x) : v_runStart;
-    sectionEnd = sliced.y ? spanCut(v_runStart, v_runEnd, a_section.y) : v_runEnd;
-  }
+  bvec2 sliced = greaterThan(a_section, vec2(0.0));
+  if (hasSource && !sliced.x) sectionStart = v_runStart;
+  if (hasSource && !sliced.y) sectionEnd = v_runEnd;
   v_reference = vec3(sectionStart, u_dashPeriod > 0.0 ? prefixPhase(a_prefix) : 0.0);
   bool axial = axis.z == 0.0 && ((axis.x == 0.0) != (axis.y == 0.0));
   if (axial) {
@@ -280,7 +275,7 @@ void main() {
     // screen-space start has already lost the low bits of the pixel position.
     bool sourceStart = hasSource && !sliced.x;
     vec3 start = sourceStart ? a_spanStart : a_start;
-    vec2 residual = sourceStart ? a_spanResidual.xy : vec2(0.0);
+    vec2 residual = sourceStart ? a_spanResidual.xy : a_cutResidual.xy;
     float steps = round(-dot(u_origin + start.xy, axis.xy));
     vec2 shift = steps * axis.xy;
     vec2 anchor = start.xy + shift;

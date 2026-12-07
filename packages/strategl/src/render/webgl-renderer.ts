@@ -59,30 +59,54 @@ type ViewUniforms = Record<
   WebGLUniformLocation | null
 >;
 
-// Keep the fraction from the nearer endpoint, including negative zero at the end.
-function cutFraction(length: number, before: number): number {
-  const remaining = Math.fround(length - Math.fround(before));
-  const after = Math.max(0, Math.min(remaining, length));
-  return after < length / 2 ? -after / length : (length - after) / length;
-}
-
-// A complete endpoint uses 1; an interior cut uses a signed fraction in [-0.5, 0.5].
-function sectionFractions(distances: Float32Array, points: Float64Array): Float32Array {
-  const packed = new Float32Array(distances.length);
-  for (let i = 0, j = 0; i < distances.length; i += 2, j += 6) {
+// Reconstruct each shared cut in world space before converting to the owner's GPU chart.
+function sectionPositions(
+  source: Float32Array,
+  distances: Float32Array,
+  points: Float64Array,
+  origin: ChunkOrigin,
+): { segments: Float32Array; cuts: Float32Array } {
+  const segments = new Float32Array(source);
+  const cuts = new Float32Array(distances.length * 3);
+  for (let row = 0; row < distances.length / 2; row++) {
+    const span = row * 6;
     const length = Math.hypot(
-      points[j + 3]! - points[j]!,
-      points[j + 4]! - points[j + 1]!,
-      points[j + 5]! - points[j + 2]!,
+      points[span + 3]! - points[span]!,
+      points[span + 4]! - points[span + 1]!,
+      points[span + 5]! - points[span + 2]!,
     );
-    const before = distances[i]!;
-    const after = distances[i + 1]!;
-    // Each side recovers the cut in the source span's chart using
-    // the same Float32 rounding on the complementary distances.
-    packed[i] = before === 0 ? 1 : cutFraction(length, before);
-    packed[i + 1] = after === 0 ? 1 : cutFraction(length, length - after);
+    for (let side = 0; side < 2; side++) {
+      const distance = distances[row * 2 + side]!;
+      if (distance === 0) {
+        continue;
+      }
+      cuts[span + side] = 1;
+      const near = distance <= length / 2;
+      const farDistance = near ? Math.fround(length - distance) : distance;
+      const remaining = length - farDistance;
+      // A rounded far distance can lose the entire short section. In that case
+      // its submitted local endpoint still locates the cut to the input precision.
+      if (!near && remaining <= 0) {
+        continue;
+      }
+      const fraction = (remaining > 0 ? remaining : distance) / length;
+      const fromStart = side === 0 ? near : !near;
+      const first = fromStart ? span : span + 3;
+      const last = fromStart ? span + 3 : span;
+      for (let axis = 0; axis < 3; axis++) {
+        const start = points[first + axis]!;
+        const world = start + (points[last + axis]! - start) * fraction;
+        const anchor = axis === 0 ? origin.originU : axis === 1 ? origin.originV : 0;
+        const local = world - anchor;
+        const k = row * SEGMENT_STRIDE + side * 3 + axis;
+        segments[k] = local;
+        if (axis < 2) {
+          cuts[span + 2 + side * 2 + axis] = local - segments[k];
+        }
+      }
+    }
   }
-  return packed;
+  return { segments, cuts };
 }
 
 function decode(value: number): number {
@@ -170,7 +194,7 @@ export class WebGLRenderer {
     clip?.clipControlEXT(clip.LOWER_LEFT_EXT, clip.NEGATIVE_ONE_TO_ONE_EXT);
     // WebGL checks disabled active inputs against their generic attribute type even
     // when the shader skips the source endpoints. The prior owner may have used integers.
-    for (let location = 8; location <= 10; location++) {
+    for (let location = 8; location <= 11; location++) {
       gl.vertexAttrib4f(location, 0, 0, 0, 0);
     }
     this.resolveVao = resources.keep(gl.createVertexArray(), (vao) => gl.deleteVertexArray(vao));
@@ -351,18 +375,23 @@ export class WebGLRenderer {
 
   private lineMeshes(lines: readonly PolylineBatch[], origin: ChunkOrigin): LineMesh[] {
     return lines.map((source) => {
-      const mesh = this.mesh(source.segments, SEGMENT_STRIDE);
+      const positions =
+        source.sectionDistances && source.spanEndpoints
+          ? sectionPositions(source.segments, source.sectionDistances, source.spanEndpoints, origin)
+          : null;
+      const mesh = this.mesh(positions?.segments ?? source.segments, SEGMENT_STRIDE);
       for (let i = 0; i < 4; i++) {
         this.attribute(i, 3, SEGMENT_STRIDE, i * 3, 1);
       }
       this.attribute(4, 1, SEGMENT_STRIDE, 12, 1);
       let sectionDistances: WebGLBuffer | null = null;
       if (source.sectionDistances) {
-        const stream = source.spanEndpoints
-          ? sectionFractions(source.sectionDistances, source.spanEndpoints)
-          : source.sectionDistances;
+        const stream = positions?.cuts ?? source.sectionDistances;
         sectionDistances = this.upload(this.gl.ARRAY_BUFFER, stream, this.gl.STATIC_DRAW);
-        this.attribute(6, 2, 2, 0, 1);
+        this.attribute(6, 2, positions ? 6 : 2, 0, 1);
+        if (positions) {
+          this.attribute(11, 4, 6, 2, 1);
+        }
       }
       return {
         ...mesh,
@@ -547,8 +576,7 @@ export class WebGLRenderer {
         gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
         gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
         if (!mesh.sectionDistances) {
-          const complete = mesh.spanEndpoints ? 1 : 0;
-          gl.vertexAttrib2f(6, complete, complete);
+          gl.vertexAttrib2f(6, 0, 0);
         }
         if (!mesh.spanEndpoints) {
           gl.vertexAttrib3f(7, 0, 0, 0);

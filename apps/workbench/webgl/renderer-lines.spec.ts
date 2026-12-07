@@ -443,7 +443,7 @@ test('validates, retains and releases optional line streams on overlay edits', a
     };
   });
   expect(proof).toEqual({
-    writes: [52, 8, 52],
+    writes: [52, 24, 52],
     rejected: true,
     stable: 0,
     released: true,
@@ -590,6 +590,45 @@ test('shares the raster edge of a cut between fractionally anchored chunks', asy
   for (const sample of proof) {
     expect(sample).toEqual({ whole: 188, forward: 188, reverse: 188, owners: [0, 188] });
   }
+});
+
+test('draws each side of a distant oblique cut on its own', async ({ page }) => {
+  await mountRenderer(page);
+  const owners = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.resize(96, 96);
+    const u = 1_000_000.3125;
+    const v = -999_999.78125;
+    const length = 1_000_000;
+    const cut = 500_000.03125;
+    const cutU = u + 0.6 * cut;
+    const cutV = v + 0.8 * cut;
+    const spanEndpoints = new Float64Array([u, v, 0, u + 600_000, v + 800_000, 0]);
+    const camera = lab.camera('plan', 4096, cutU + 0.375 / 4096, cutV - 0.3125 / 4096);
+    function sample(from: number, to: number, originU: number, originV: number) {
+      const points = (d: number) => [u + 0.6 * d - originU, v + 0.8 * d - originV, 0];
+      const row = [...points(from), ...points(to), 0, 0, 0, 0, 0, 0, from];
+      const batch = lab.line([row], 10).polylines[0]!;
+      lab.backend.setChunk('part', null);
+      lab.backend.setChunk('part', {
+        ...lab.chunk([], originU, originV),
+        polylines: [
+          { ...batch, spanEndpoints, sectionDistances: new Float32Array([from, length - to]) },
+        ],
+      });
+      lab.backend.draw(lab.frame(camera, ['part']));
+      return [lab.pixel(41, 40)[0], lab.pixel(53, 56)[0]];
+    }
+    return [
+      sample(cut - 0.5, cut, cutU - 13.123456, cutV + 3.65432),
+      sample(cut, cut + 0.5, cutU + 2.7654321, cutV - 14.81234),
+    ];
+  });
+  expect(owners).toEqual([
+    [255, 0],
+    [0, 255],
+  ]);
 });
 
 test('uses the original slope on both sides of oblique joins and grid cuts', async ({ page }) => {
