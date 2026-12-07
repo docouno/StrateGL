@@ -629,6 +629,7 @@ test('initializes the resolve, clip and raster state of an existing context', as
     canvas.width = canvas.height = 16;
     const gl = canvas.getContext('webgl2', { antialias: false })!;
     gl.enableVertexAttribArray(2);
+    for (let location = 6; location <= 10; location++) gl.vertexAttribI4i(location, 1, 2, 3, 4);
     const polygon = gl.getExtension('WEBGL_polygon_mode') as {
       polygonModeWEBGL(face: number, mode: number): void;
       LINE_WEBGL: number;
@@ -658,6 +659,8 @@ test('initializes the resolve, clip and raster state of an existing context', as
     const camera = api.createViewportCamera({ mode: 'plan', zoom: 4, widthCss: 16, heightCss: 16 });
     backend!.setChunk('top', {
       ...window.renderLab.chunk(),
+      polylines: window.renderLab.line([[-2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]], 2, [0, 1, 0, 1])
+        .polylines,
       ground: [
         {
           rectangles: new Float32Array([-2, -2, 4, 2]),
@@ -674,12 +677,20 @@ test('initializes the resolve, clip and raster state of an existing context', as
     });
     const pixel = new Uint8Array(4);
     gl.readPixels(8, 12, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    const line = new Uint8Array(4);
+    gl.readPixels(8, 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, line);
     backend!.dispose();
     const foreignPreserved = gl.isFramebuffer(foreign);
     gl.deleteFramebuffer(foreign);
-    return { drew, pixel: [...pixel], foreignPreserved, error: gl.getError() };
+    return { drew, pixel: [...pixel], line: [...line], foreignPreserved, error: gl.getError() };
   });
-  expect(proof).toEqual({ drew: true, pixel: [255, 0, 0, 255], foreignPreserved: true, error: 0 });
+  expect(proof).toEqual({
+    drew: true,
+    pixel: [255, 0, 0, 255],
+    line: [0, 255, 0, 255],
+    foreignPreserved: true,
+    error: 0,
+  });
 });
 
 test('keeps adjacent ground edges watertight across a chunk boundary at high zoom', async ({

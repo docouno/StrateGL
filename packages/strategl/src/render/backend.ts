@@ -55,11 +55,11 @@ export interface PolylineBatch {
    */
   readonly sectionDistances?: Float32Array;
   /**
-   * Per row: the original span's forward world direction (du,dv,dz), before cutting
-   * or rounding its endpoints. Reuse this vector on all pieces and as the neighbor
-   * direction at adjacent joins. Omit to derive the direction from the local endpoints.
+   * Per row: original world start (u,v,z) and end (u,v,z) in traversal order.
+   * For oblique joins and cuts, copy the same pair onto every piece before rounding
+   * to chunk-local coordinates. Use sectionDistances as well when cutting a span.
    */
-  readonly spanDirections?: Float32Array;
+  readonly spanEndpoints?: Float64Array;
   readonly width: number;
   readonly widthUnit: 'css' | 'world';
   readonly color: SrgbColor;

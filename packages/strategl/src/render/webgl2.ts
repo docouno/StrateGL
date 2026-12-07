@@ -1,7 +1,8 @@
-import type { RenderBackend, RenderBackendState, RenderOverlay, ResourceId } from './backend.js';
+import type { RenderBackend, RenderBackendState, ResourceId } from './backend.js';
 import {
   type AtlasData,
   type ChunkData,
+  type OverlayData,
   type TemplateData,
   checkColor,
   checkLines,
@@ -53,7 +54,7 @@ export function createWebGL2Backend(
   let atlas: AtlasData | null = null;
   const templates = new Map<ResourceId, TemplateData>();
   const chunks = new Map<ResourceId, ChunkData & { frame?: number }>();
-  const overlays = new Map<ResourceId, RenderOverlay>();
+  const overlays = new Map<ResourceId, OverlayData>();
 
   function transition(next: RenderBackendState): void {
     if (next !== state) {
@@ -144,7 +145,7 @@ export function createWebGL2Backend(
           generation.setChunk(id, chunk);
         }
         for (const [id, overlay] of overlays) {
-          generation.setOverlay(id, overlay.polylines);
+          generation.setOverlay(id, overlay);
         }
       } catch (cause) {
         fail(cause);
@@ -289,16 +290,20 @@ export function createWebGL2Backend(
         }
         return;
       }
-      if (!chunks.has(id)) {
+      const owner = chunks.get(id);
+      if (!owner) {
         throw new RangeError(`Unknown overlay chunk: ${id}`);
       }
       checkRevision(overlay.revision);
       if (overlay.revision === overlays.get(id)?.revision) {
         return;
       }
-      checkLines(overlay.polylines);
-      overlays.set(id, overlay);
-      updateGpu((active) => active.setOverlay(id, overlay.polylines));
+      const { originU, originV } = owner.source;
+      checkLines(overlay.polylines, owner.source);
+      // An existing overlay stays in the chart in which its geometry was registered.
+      const data: OverlayData = { ...overlay, originU, originV };
+      overlays.set(id, data);
+      updateGpu((active) => active.setOverlay(id, data));
     },
 
     draw(frame) {

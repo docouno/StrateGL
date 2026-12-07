@@ -182,6 +182,9 @@ layout(location=3) in vec3 a_next;
 layout(location=4) in float a_prefix;
 layout(location=6) in vec2 a_sectionDistances;
 layout(location=7) in vec3 a_spanDirection;
+layout(location=8) in vec3 a_spanStart;
+layout(location=9) in vec3 a_spanEnd;
+layout(location=10) in vec4 a_spanResidual;
 uniform float u_width;
 uniform vec2 u_cssPerPixel;
 uniform float u_dashPeriod;
@@ -236,23 +239,19 @@ float joinExtent(vec2 cut, vec2 along, float radius) {
 // Only a nearby corner can change coverage or fold the dash phase at a cut.
 // A negative result marks a partition boundary with no corner in reach.
 float sectionExtension(vec3 point, vec3 axis, float distanceWorld, float cssPerWorld,
-    float reach, inout vec2 cut, inout vec2 runEnd) {
+    float reach, bool hasSource, inout vec2 cut, inout vec2 runEnd) {
   if (distanceWorld == 0.0) return 0.0;
   float distanceCss = distanceWorld * cssPerWorld;
   if (distanceCss > reach) {
     cut = vec2(0.0);
     return -1.0;
   }
-  vec3 shift = axis * distanceWorld;
-  vec3 end = point + shift;
-  runEnd = projectPosition(end, sumError(point.xy, shift.xy, end.xy));
+  if (!hasSource) {
+    vec3 shift = axis * distanceWorld;
+    vec3 end = point + shift;
+    runEnd = projectPosition(end, sumError(point.xy, shift.xy, end.xy));
+  }
   return distanceCss;
-}
-
-// A real corner can be stored directly in one chunk and reconstructed from a
-// clipped section in another. Give their half-open join the same subpixel grid.
-vec2 joinPosition(vec2 p) {
-  return round(p / u_cssPerPixel * 256.0) * (u_cssPerPixel / 256.0);
 }
 
 void main() {
@@ -260,16 +259,16 @@ void main() {
   float span = length(delta);
   v_start = projectPosition(a_start);
   vec2 sectionEnd = projectPosition(a_end);
-  vec3 axis = axisDirection(any(notEqual(a_spanDirection, vec3(0.0)))
-    ? a_spanDirection : a_end - a_start);
+  bool hasSource = any(notEqual(a_spanDirection, vec3(0.0)));
+  vec3 axis = axisDirection(hasSource ? a_spanDirection : a_end - a_start);
   v_direction = direction(projectDelta(axis));
   v_startDivider = divider(v_direction, direction(projectDelta(axisDirection(a_prev))));
   v_endDivider = divider(v_direction, direction(projectDelta(axisDirection(a_next))));
   v_span = vec2(span, u_dashPeriod > 0.0 ? prefixPhase(a_prefix) : 0.0);
   float aa = length(u_cssPerPixel);
   float radius = u_width * 0.5 + aa;
-  v_runStart = v_start;
-  v_runEnd = sectionEnd;
+  v_runStart = hasSource ? projectPosition(a_spanStart, a_spanResidual.xy) : v_start;
+  v_runEnd = hasSource ? projectPosition(a_spanEnd, a_spanResidual.zw) : sectionEnd;
   v_extensions = vec2(0.0);
   if (any(greaterThan(a_sectionDistances, vec2(0.0)))) {
     vec3 worldDirection = normalize(axis);
@@ -277,12 +276,10 @@ void main() {
     float reach = 2.0 * (aa + joinExtent(v_startDivider, v_direction, radius)
       + joinExtent(v_endDivider, v_direction, radius));
     v_extensions.x = sectionExtension(a_start, -worldDirection, a_sectionDistances.x,
-      cssPerWorld, reach, v_startDivider, v_runStart);
+      cssPerWorld, reach, hasSource, v_startDivider, v_runStart);
     v_extensions.y = sectionExtension(a_end, worldDirection, a_sectionDistances.y,
-      cssPerWorld, reach, v_endDivider, v_runEnd);
+      cssPerWorld, reach, hasSource, v_endDivider, v_runEnd);
   }
-  v_runStart = joinPosition(v_runStart);
-  v_runEnd = joinPosition(v_runEnd);
   vec2 normal = perpendicular(v_direction);
   vec2 corner = quadCorner();
   vec2 cut = corner.x == 0.0 ? v_startDivider : v_endDivider;

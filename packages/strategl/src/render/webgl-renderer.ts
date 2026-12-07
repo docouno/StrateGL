@@ -8,11 +8,14 @@ import {
   VERTEX_STRIDE,
   type AtlasData,
   type ChunkData,
+  type ChunkOrigin,
+  type OverlayData,
   type TemplateData,
 } from './descriptors.js';
 import { groundShaders, lineShaders, resolveShaders, volumeShaders } from './shaders.js';
 import { GLProgram, GLResources, WebGL2Error } from './webgl-resources.js';
 
+const SPAN_STRIDE = 13;
 const EMPTY: readonly never[] = [];
 
 interface Mesh {
@@ -28,7 +31,7 @@ interface GroundMesh extends Mesh {
 interface LineMesh extends GroundMesh {
   source: PolylineBatch;
   sectionDistances: WebGLBuffer | null;
-  spanDirections: WebGLBuffer | null;
+  spanEndpoints: WebGLBuffer | null;
 }
 
 interface TemplateMesh {
@@ -139,6 +142,11 @@ export class WebGLRenderer {
       NEGATIVE_ONE_TO_ONE_EXT: number;
     } | null;
     clip?.clipControlEXT(clip.LOWER_LEFT_EXT, clip.NEGATIVE_ONE_TO_ONE_EXT);
+    // WebGL checks disabled active inputs against their generic attribute type even
+    // when the shader skips the source endpoints. The prior owner may have used integers.
+    for (let location = 8; location <= 10; location++) {
+      gl.vertexAttrib4f(location, 0, 0, 0, 0);
+    }
     this.resolveVao = resources.keep(gl.createVertexArray(), (vao) => gl.deleteVertexArray(vao));
     // The host may have disabled writes to the default framebuffer before handoff.
     // Set its draw destination once for this generation, before the first resolve.
@@ -288,32 +296,52 @@ export class WebGLRenderer {
     return { vao, buffer, count: data.length / stride };
   }
 
-  private lineStream(
-    data: Float32Array | undefined,
-    location: number,
-    size: number,
-  ): WebGLBuffer | null {
-    if (!data) {
-      return null;
+  private spanBuffer(points: Float64Array, origin: ChunkOrigin): WebGLBuffer {
+    // Pack the forward vector before rounding, both local endpoints and their XY low words.
+    const packed = new Float32Array((points.length / 6) * SPAN_STRIDE);
+    for (let i = 0, j = 0; i < points.length; i += 6, j += SPAN_STRIDE) {
+      for (let axis = 0; axis < 3; axis++) {
+        const anchor = axis === 0 ? origin.originU : axis === 1 ? origin.originV : 0;
+        const start = points[i + axis]!;
+        const end = points[i + axis + 3]!;
+        const localStart = start - anchor;
+        const localEnd = end - anchor;
+        packed[j + axis] = end - start;
+        packed[j + 3 + axis] = localStart;
+        packed[j + 6 + axis] = localEnd;
+        if (axis < 2) {
+          packed[j + 9 + axis] = localStart - packed[j + 3 + axis]!;
+          packed[j + 11 + axis] = localEnd - packed[j + 6 + axis]!;
+        }
+      }
     }
-    const buffer = this.upload(this.gl.ARRAY_BUFFER, data, this.gl.STATIC_DRAW);
-    this.attribute(location, size, size, 0, 1);
+    const buffer = this.upload(this.gl.ARRAY_BUFFER, packed, this.gl.STATIC_DRAW);
+    this.attribute(7, 3, SPAN_STRIDE, 0, 1);
+    this.attribute(8, 3, SPAN_STRIDE, 3, 1);
+    this.attribute(9, 3, SPAN_STRIDE, 6, 1);
+    this.attribute(10, 4, SPAN_STRIDE, 9, 1);
     return buffer;
   }
 
-  private lineMeshes(lines: readonly PolylineBatch[]): LineMesh[] {
+  private lineMeshes(lines: readonly PolylineBatch[], origin: ChunkOrigin): LineMesh[] {
     return lines.map((source) => {
       const mesh = this.mesh(source.segments, SEGMENT_STRIDE);
       for (let i = 0; i < 4; i++) {
         this.attribute(i, 3, SEGMENT_STRIDE, i * 3, 1);
       }
       this.attribute(4, 1, SEGMENT_STRIDE, 12, 1);
+      const sectionDistances = source.sectionDistances
+        ? this.upload(this.gl.ARRAY_BUFFER, source.sectionDistances, this.gl.STATIC_DRAW)
+        : null;
+      if (sectionDistances) {
+        this.attribute(6, 2, 2, 0, 1);
+      }
       return {
         ...mesh,
         source,
         color: premultiply(source.color),
-        sectionDistances: this.lineStream(source.sectionDistances, 6, 2),
-        spanDirections: this.lineStream(source.spanDirections, 7, 3),
+        sectionDistances,
+        spanEndpoints: source.spanEndpoints ? this.spanBuffer(source.spanEndpoints, origin) : null,
       };
     });
   }
@@ -331,8 +359,8 @@ export class WebGLRenderer {
       if (line.sectionDistances) {
         this.resources.remove(line.sectionDistances);
       }
-      if (line.spanDirections) {
-        this.resources.remove(line.spanDirections);
+      if (line.spanEndpoints) {
+        this.resources.remove(line.spanEndpoints);
       }
     }
   }
@@ -363,7 +391,7 @@ export class WebGLRenderer {
           this.attribute(0, 4, GROUND_STRIDE, 0, 1);
           return { ...mesh, color: premultiply(batch.color) };
         });
-        const lines = this.lineMeshes(source.polylines ?? EMPTY);
+        const lines = this.lineMeshes(source.polylines ?? EMPTY, source);
         const volumes = (source.volumes ?? EMPTY).map((batch) => {
           const mesh = this.mesh(batch.geometry, INSTANCE_STRIDE);
           this.attribute(3, 3, INSTANCE_STRIDE, 0, 1);
@@ -388,14 +416,14 @@ export class WebGLRenderer {
     this.resources.check('Update render chunk');
   }
 
-  setOverlay(id: ResourceId, lines: readonly PolylineBatch[] | null): void {
+  setOverlay(id: ResourceId, overlay: OverlayData | null): void {
     const old = this.overlays.get(id);
     if (old) {
       this.removeLines(old);
       this.overlays.delete(id);
     }
-    if (lines) {
-      this.overlays.set(id, this.lineMeshes(lines));
+    if (overlay) {
+      this.overlays.set(id, this.lineMeshes(overlay.polylines, overlay));
     }
     this.gl.bindVertexArray(null);
     this.gl.bindBuffer(this.gl.ARRAY_BUFFER, null);
@@ -493,7 +521,7 @@ export class WebGLRenderer {
         if (!mesh.sectionDistances) {
           gl.vertexAttrib2f(6, 0, 0);
         }
-        if (!mesh.spanDirections) {
+        if (!mesh.spanEndpoints) {
           gl.vertexAttrib3f(7, 0, 0, 0);
         }
         const on = dash?.onCss ?? 0;

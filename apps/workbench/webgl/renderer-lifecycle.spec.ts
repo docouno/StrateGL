@@ -81,6 +81,50 @@ test('restores current descriptors after real context loss', async ({ page }) =>
   });
 });
 
+test('retains the registration origin of an overlay across owner moves and context loss', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const original = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.resize(32, 32);
+    lab.backend.setChunk('owner', lab.chunk([], 1_000_000));
+    const batch = lab.line([[-1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0]]).polylines[0]!;
+    lab.backend.setOverlay('owner', {
+      revision: 0,
+      polylines: [{ ...batch, spanEndpoints: new Float64Array([999_999, 0, 0, 1_000_001, 0, 0]) }],
+    });
+    lab.backend.draw(lab.frame(lab.camera('plan', 8, 1_000_000, 0), ['owner']));
+    return lab.image();
+  });
+  expect(original.some((v, i) => i % 4 === 0 && v === 255)).toBe(true);
+  await page.evaluate(() => {
+    const lab = window.renderLab;
+    lab.backend.setChunk('owner', { ...lab.chunk([], 1_000_100), geometryRevision: 1 });
+  });
+  const imageAfterMove = () =>
+    page.evaluate(() => {
+      const lab = window.renderLab;
+      lab.backend.draw(lab.frame(lab.camera('plan', 8, 1_000_100, 0), ['owner']));
+      return lab.image();
+    });
+  expect(await imageAfterMove()).toEqual(original);
+  await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const ext = lab.gl.getExtension('WEBGL_lose_context')!;
+    const lost = new Promise((resolve) =>
+      lab.canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    ext.loseContext();
+    await lost;
+    await new Promise(requestAnimationFrame);
+    ext.restoreContext();
+  });
+  await expect.poll(() => page.evaluate(() => window.renderLab.backend.state)).toBe('ready');
+  expect(await imageAfterMove()).toEqual(original);
+});
+
 test('awaits readiness once and returns the demand-driven loop to idle', async ({ page }) => {
   await mountRenderer(page);
   const proof = await page.evaluate(async () => {

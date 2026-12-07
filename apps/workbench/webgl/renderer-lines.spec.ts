@@ -396,7 +396,7 @@ test('validates, retains and releases optional line streams on overlay edits', a
         {
           ...batch,
           sectionDistances: new Float32Array([0, 0.125]),
-          spanDirections: new Float32Array([1, 0, 0]),
+          spanEndpoints: new Float64Array([0, 0, 0, 1.125, 0, 0]),
         },
       ],
     });
@@ -411,11 +411,13 @@ test('validates, retains and releases optional line streams on overlay edits', a
       })),
       ...[
         [1, 0],
-        [0, 0, 0],
-        [-1, 0, 0],
-        [1, NaN, 0],
-        [Infinity, 0, 0],
-      ].map((values) => ({ spanDirections: new Float32Array(values) })),
+        [0, 0, 0, 0, 0, 0],
+        [1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, NaN, 0],
+        [Infinity, 0, 0, 1, 0, 0],
+        [0, 0, 0, 1e100, 0, 0],
+        [0, 0, 0, 1e-100, 0, 0],
+      ].map((values) => ({ spanEndpoints: new Float64Array(values) })),
     ];
     const rejected = invalid.every((stream) => {
       try {
@@ -441,7 +443,7 @@ test('validates, retains and releases optional line streams on overlay edits', a
     };
   });
   expect(proof).toEqual({
-    writes: [52, 8, 12],
+    writes: [52, 8, 52],
     rejected: true,
     stable: 0,
     released: true,
@@ -531,15 +533,16 @@ test('uses the original slope on both sides of oblique joins and grid cuts', asy
     let revision = 0;
     let visible = true;
     let maxDifference = 0;
-    const cornerPath: Point[] = [
-      [8 + eps, -8 / 3],
-      [16 + eps, 0],
-      [16 + eps - 8 / 3, 8],
+    const cornerPath = (offset: number): Point[] => [
+      [8 + offset, -8 / 3],
+      [16 + offset, 0],
+      [16 + offset - 8 / 3, 8],
     ];
-    for (const [original, centerU, centerV, zoom, dpr] of [
-      [cutPath, 16, 16, 32, 2],
-      [bentPath, 120, 0, 8, 1],
-      [cornerPath, 16 + eps, 0, 8, 1],
+    for (const [original, centerU, centerV, zoom, dpr, jitter] of [
+      [cutPath, 16, 16, 32, 2, 0],
+      [bentPath, 120, 0, 8, 1, 0],
+      [cornerPath(eps), 16 + eps, 0, 8, 1, 0],
+      [cornerPath(1 / 16), 16 + 1 / 16, 0, 8, 1, 1],
     ] as const) {
       for (const reverse of [false, true]) {
         const points = reverse ? original.slice().reverse() : original;
@@ -551,6 +554,7 @@ test('uses the original slope on both sides of oblique joins and grid cuts', asy
         let prefix = 0;
         for (const [i, dir] of directions.entries()) {
           const a = points[i]!;
+          const b = points[i + 1]!;
           const length = Math.hypot(...dir);
           const install = (
             ids: string[],
@@ -580,7 +584,14 @@ test('uses the original slope on both sides of oblique joins and grid cuts', asy
               polylines: [
                 {
                   ...batch,
-                  spanDirections: new Float32Array(dir),
+                  spanEndpoints: new Float64Array([
+                    origin + a[0],
+                    -origin + a[1],
+                    0,
+                    origin + b[0],
+                    -origin + b[1],
+                    0,
+                  ]),
                   ...(clip
                     ? { sectionDistances: new Float32Array([lo * length, (1 - hi) * length]) }
                     : {}),
@@ -591,9 +602,8 @@ test('uses the original slope on both sides of oblique joins and grid cuts', asy
           install(whole, 0, 1, original === cutPath ? 128 : Math.floor(centerU), 0, false);
           const cuts = [0, 1];
           for (const axis of [0, 1] as const) {
-            const b = points[i + 1]![axis];
-            const lower = Math.min(a[axis], b);
-            const upper = Math.max(a[axis], b);
+            const lower = Math.min(a[axis], b[axis]);
+            const upper = Math.max(a[axis], b[axis]);
             for (let grid = 16 * (Math.floor(lower / 16) + 1); grid < upper; grid += 16) {
               cuts.push((grid - a[axis]) / dir[axis]!);
             }
@@ -619,8 +629,8 @@ test('uses the original slope on both sides of oblique joins and grid cuts', asy
           const camera = lab.camera(
             mode,
             mode === 'plan' ? zoom : 2 * zoom,
-            origin + centerU - 0.5 / zoom,
-            -origin + centerV - 0.5 / zoom,
+            origin + centerU - (0.5 + jitter / 512) / zoom,
+            -origin + centerV - (0.5 - jitter / 1024) / zoom,
           );
           lab.backend.draw(lab.frame(camera, whole));
           const reference = lab.image();

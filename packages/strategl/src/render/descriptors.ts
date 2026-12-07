@@ -4,6 +4,7 @@ import type {
   MaterialRegion,
   PolylineBatch,
   RenderChunk,
+  RenderOverlay,
   ResourceId,
   SrgbColor,
   VolumeBatch,
@@ -15,6 +16,9 @@ export const SEGMENT_STRIDE = 13;
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
 export const ATTRIBUTE_STRIDE = 4;
+
+export type ChunkOrigin = Pick<RenderChunk, 'originU' | 'originV'>;
+export type OverlayData = RenderOverlay & ChunkOrigin;
 
 export interface VolumeBounds {
   minU: number;
@@ -146,11 +150,11 @@ function checkGround(batch: GroundBatch): void {
   }
 }
 
-export function checkLines(batches: readonly PolylineBatch[]): void {
+export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigin): void {
   for (const {
     segments,
     sectionDistances,
-    spanDirections,
+    spanEndpoints,
     width,
     widthUnit,
     color,
@@ -158,12 +162,11 @@ export function checkLines(batches: readonly PolylineBatch[]): void {
   } of batches) {
     checkArray(segments, SEGMENT_STRIDE, 'line segment');
     const count = segments.length / SEGMENT_STRIDE;
-    if (spanDirections) {
+    if (spanEndpoints) {
       requireCondition(
-        spanDirections.length === count * 3,
-        'Expected one span direction per segment',
+        spanEndpoints.length === count * 6,
+        'Expected two span endpoints per segment',
       );
-      checkArray(spanDirections, 3, 'span direction');
     }
     if (sectionDistances) {
       requireCondition(
@@ -197,13 +200,23 @@ export function checkLines(batches: readonly PolylineBatch[]): void {
             segments[i + 2]! !== segments[i + 5]!),
         'Invalid segment length or endpoints',
       );
-      if (spanDirections) {
-        const j = (i / SEGMENT_STRIDE) * 3;
-        const forward =
-          spanDirections[j]! * (segments[i + 3]! - segments[i]!) +
-          spanDirections[j + 1]! * (segments[i + 4]! - segments[i + 1]!) +
-          spanDirections[j + 2]! * (segments[i + 5]! - segments[i + 2]!);
-        requireCondition(forward > 0, 'Span direction must point along the section');
+      if (spanEndpoints) {
+        const j = (i / SEGMENT_STRIDE) * 6;
+        let forward = 0;
+        for (let axis = 0; axis < 3; axis++) {
+          const start = spanEndpoints[j + axis]!;
+          const end = spanEndpoints[j + axis + 3]!;
+          const anchor = axis === 0 ? origin.originU : axis === 1 ? origin.originV : 0;
+          const direction = Math.fround(end - start);
+          requireCondition(
+            Number.isFinite(Math.fround(start - anchor)) &&
+              Number.isFinite(Math.fround(end - anchor)) &&
+              Number.isFinite(direction),
+            'Span exceeds the local Float32 range',
+          );
+          forward += direction * (segments[i + axis + 3]! - segments[i + axis]!);
+        }
+        requireCondition(forward > 0, 'Span endpoints must follow the section');
       }
     }
   }
@@ -281,7 +294,7 @@ export function prepareChunk(
   for (const ground of source.ground ?? []) {
     checkGround(ground);
   }
-  checkLines(source.polylines ?? []);
+  checkLines(source.polylines ?? [], source);
   for (const batch of source.volumes ?? []) {
     requireCondition(
       atlas?.materials.has(batch.material) ?? false,
