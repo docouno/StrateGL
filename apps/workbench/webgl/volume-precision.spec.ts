@@ -520,12 +520,29 @@ test('keeps depth representable across opposing anchors independent of chunk own
     backend.setChunk('low', lab.chunk([low]));
     backend.setChunk('high', lab.chunk([high]));
     result.push(draw(['low', 'high']));
-    return result;
+    const isolated = [];
+    let revision = 2;
+    for (const height of [1e37, 2.7e38]) {
+      const byHeight = { ...lab.volume([0, 0, 0, 1, 1, height], [1, 1, 1, 0]), template: 'raised' };
+      const byBase = { ...lab.volume([0, 0, height, 1, 1, 1], [1, 1, 1, 0]), template: 'upper' };
+      for (const layer of [byHeight, byBase]) {
+        backend.setChunk('together', { ...lab.chunk([layer]), geometryRevision: revision++ });
+        isolated.push(draw(['together']));
+      }
+    }
+    return { result, isolated };
   });
-  expect(proof).toEqual(
+  expect(proof.result).toEqual(
     Array.from({ length: 3 }, () => ({
       drawn: true,
       pixels: [255, 255],
+      error: 0,
+    })),
+  );
+  expect(proof.isolated).toEqual(
+    Array.from({ length: 4 }, () => ({
+      drawn: true,
+      pixels: [0, 255],
       error: 0,
     })),
   );
@@ -540,7 +557,7 @@ test('clips visible portions of very large registered volumes in both projection
     const { api, backend } = lab;
     await lab.ready;
     const assignment = { assembly: 'fixture', variant: 'tall' };
-    const roofProfiles = [0.5, 0.3, 0.625, 0.75];
+    const roofProfiles = [0.5, 0.3, 0.625, 0.75, 0.013182959519326687];
     const world = api.compileWorldPack({
       ...api.Prisms,
       materials: {
@@ -605,11 +622,16 @@ test('clips visible portions of very large registered volumes in both projection
       [2 ** 51, 0],
       [2 ** 51, 1],
       [2 ** 51, 2],
+      [2 ** 51, 2, 0.125],
       [2 ** 51, 2, 2 ** 50],
       [2 ** 53, 2],
       [1e24, 3],
+      [1e24, 3, 3],
+      [20401094656, 4, 6356541397532672],
+      [40802189312, 4, 12713082795065344],
       [3e38, 0],
       [3e38, 3],
+      [3e38, 3, 3],
     ] as const) {
       const sample = world.specimens.find((item) => item.stage === String(profile))!;
       const result = world.resolve({

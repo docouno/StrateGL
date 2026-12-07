@@ -82,6 +82,20 @@ vec3 encodeSrgb(vec3 rgb) {
 }
 `;
 
+const wordMultiplication = `
+// Build the high and low words from 16-bit limbs.
+uvec2 multiplyWords(uint a, uint b) {
+  uint bottom = (a & 0xffffu) * (b & 0xffffu);
+  uint middle = (a >> 16u) * (b & 0xffffu) + (bottom >> 16u);
+  uint crossTerm = (a & 0xffffu) * (b >> 16u) + (middle & 0xffffu);
+  uint high = (a >> 16u) * (b >> 16u) + (middle >> 16u) + (crossTerm >> 16u);
+  return uvec2(high, (crossTerm << 16u) | (bottom & 0xffffu));
+}
+`;
+
+export const VOLUME_CLIP_W = 2 ** -16;
+export const VOLUME_DEPTH_UNIT = 2 ** -24;
+
 export const volumeShaders: ShaderSource<
   | ViewUniform
   | 'u_originTail'
@@ -122,14 +136,16 @@ layout(location=9) in vec4 a_height;
 layout(location=10) in vec4 a_elevationScale;
 uniform vec2 u_originTail;
 uniform vec3 u_depthOrigin;
-uniform vec4 u_depthScale;
-uniform vec2 u_depthShift;
+uniform float u_depthScale;
+uniform vec3 u_depthShift;
 out vec3 v_normal;
 out vec2 v_uv;
 flat out vec4 v_tintEmissive;
 flat out vec3 v_logScale;
 
-const float CLIP_W = 0.0000152587890625; // 2^-16
+const float CLIP_W = ${VOLUME_CLIP_W};
+const float DEPTH_UNIT = ${VOLUME_DEPTH_UNIT};
+const float PRECISE_HEIGHT = 1073741824.0;
 const float H_MIDDLE = ${Math.fround(ISO_HEIGHT - Math.fround(ISO_HEIGHT))};
 const float H_TAIL = ${ISO_HEIGHT - Math.fround(ISO_HEIGHT) - Math.fround(ISO_HEIGHT - Math.fround(ISO_HEIGHT))};
 
@@ -183,47 +199,120 @@ HeightPosition multiplyHeight(vec3 words, float factor) {
     HeightPosition(products.yy, errors.yy, products.zz + errors.zz));
 }
 
-HeightPosition roundHeightToFloat64(HeightPosition value) {
-  float top = value.high.x;
+float leadingWord(HeightPosition value) {
+  return value.high.x != 0.0 ? value.high.x
+    : value.middle.x != 0.0 ? value.middle.x : value.tail.x;
+}
+
+int heightExponent(HeightPosition value) {
+  float top = leadingWord(value);
   uint bits = floatBitsToUint(abs(top));
   int exponent = int((bits >> 23u) & 255u) - 127;
-  // Rounding is immaterial to projection at magnitudes where a Float64 ULP
-  // would underflow the Float32 arithmetic used to represent the correction.
-  if (exponent < -74) return value;
-  if ((bits & 0x7fffffu) == 0u && sign(top) * (value.middle.x + value.tail.x) < 0.0) exponent--;
+  if ((bits & 0x7fffffu) == 0u && top == value.high.x &&
+    sign(top) * (value.middle.x + value.tail.x) < 0.0) exponent--;
+  return exponent;
+}
+
+HeightPosition roundHeightToFloat64(HeightPosition value) {
+  int exponent = heightExponent(value);
+  // At this magnitude the Float64 ULP would underflow the Float32 correction.
+  if (exponent < -73) return value;
   float step = exp2(float(exponent - 52));
   float ticks = roundEven(value.middle.x / step);
   float middle = ticks * step;
-  float remainder = ((value.middle.x - middle) + value.tail.x) / step;
-  float lower = floor(remainder);
-  float fraction = remainder - lower;
+  float delta = value.middle.x - middle;
+  float remainder = delta + value.tail.x;
+  float error = sumError(vec2(delta), value.tail, vec2(remainder)).x;
+  float fraction = remainder / step;
+  float lower = floor(fraction);
+  float distance = fraction - lower;
   // The Float32 leading word is an even multiple of a Float64 ULP.
   float odd = mod(mod(ticks, 2.0) + mod(lower, 2.0), 2.0);
-  float increment = float(fraction > 0.5 || (fraction == 0.5 && odd != 0.0));
-  return HeightPosition(value.high, vec2(middle), vec2((lower + increment) * step));
+  bool aboveHalf = distance > 0.5 || (distance == 0.5 &&
+    (error > 0.0 || (error == 0.0 && odd != 0.0)));
+  return HeightPosition(value.high, vec2(middle), vec2((lower + float(aboveHalf)) * step));
+}
+
+${wordMultiplication}
+
+uvec2 addWords64(uvec2 a, uvec2 b) {
+  uint low = a.x + b.x;
+  return uvec2(low, a.y + b.y + uint(low < a.x));
+}
+
+// Recover the exact 53-bit binary64 significand from its Float32 words.
+uvec2 heightWord(float value, int exponent) {
+  if (value == 0.0) return uvec2(0u);
+  uint bits = floatBitsToUint(abs(value));
+  int shift = int((bits >> 23u) & 255u) - 127 - exponent + 29;
+  uint word = (bits & 0x7fffffu) | 0x800000u;
+  uvec2 result;
+  if (shift < 0) result = uvec2(word >> uint(-shift), 0u);
+  else if (shift == 0) result = uvec2(word, 0u);
+  else if (shift < 32) result = uvec2(word << uint(shift), word >> uint(32 - shift));
+  else result = uvec2(0u, word << uint(shift - 32));
+  return value > 0.0 ? result : addWords64(~result, uvec2(1u, 0u));
+}
+
+uvec2 heightSignificand(HeightPosition value, int exponent, float direction) {
+  return addWords64(addWords64(heightWord(value.high.x * direction, exponent),
+    heightWord(value.middle.x * direction, exponent)), heightWord(value.tail.x * direction, exponent));
+}
+
+HeightPosition multiplyFloat64(HeightPosition a, HeightPosition b) {
+  float aSign = sign(leadingWord(a));
+  float bSign = sign(leadingWord(b));
+  int aExp = heightExponent(a);
+  int bExp = heightExponent(b);
+  if (aSign == 0.0 || bSign == 0.0) return HeightPosition(vec2(0.0), vec2(0.0), vec2(0.0));
+  if (aExp < -73 || bExp < -73 || aExp + bExp < -73) {
+    // At very small magnitudes Float32 residual underflow is subpixel.
+    return multiplyHeight(vec3(a.high.x, a.middle.x, a.tail.x), leadingWord(b));
+  }
+  uvec2 x = heightSignificand(a, aExp, aSign);
+  uvec2 y = heightSignificand(b, bExp, bSign);
+  uvec2 low = multiplyWords(x.x, y.x).yx;
+  uvec2 middle = addWords64(addWords64(uvec2(low.y, 0u),
+    multiplyWords(x.x, y.y).yx), multiplyWords(x.y, y.x).yx);
+  uvec2 high = addWords64(uvec2(middle.y, 0u), multiplyWords(x.y, y.y).yx);
+  // Keep the entire 106-bit product until rounding. Close midpoints cannot
+  // be distinguished by a truncated Float32 expansion of the product.
+  uint carry = (high.y >> 9u) & 1u;
+  uint shift = 20u + carry;
+  uvec2 mantissa = uvec2((middle.x >> shift) | (high.x << (32u - shift)),
+    (high.x >> shift) | (high.y << (32u - shift)));
+  uint roundBit = 1u << (shift - 1u);
+  bool sticky = low.x != 0u || (middle.x & (roundBit - 1u)) != 0u;
+  if ((middle.x & roundBit) != 0u && (sticky || (mantissa.x & 1u) != 0u)) {
+    mantissa = addWords64(mantissa, uvec2(1u, 0u));
+  }
+  float exponent = float(aExp + bExp + int(carry));
+  float direction = aSign * bSign;
+  return HeightPosition(
+    vec2(direction * float((mantissa.y << 3u) | (mantissa.x >> 29u)) * exp2(exponent - 23.0)),
+    vec2(direction * float((mantissa.x >> 5u) & 0xffffffu) * exp2(exponent - 47.0)),
+    vec2(direction * float(mantissa.x & 31u) * exp2(exponent - 52.0)));
 }
 
 HeightPosition projectFloat64Height(HeightPosition world) {
-  vec3 halfZ = 0.5 * vec3(world.high.x, world.middle.x, world.tail.x);
-  HeightPosition projected = addHeight(multiplyHeight(halfZ, H), multiplyHeight(halfZ, H_MIDDLE));
-  return roundHeightToFloat64(addHeight(projected, multiplyHeight(halfZ, H_TAIL)));
+  return multiplyFloat64(world, HeightPosition(vec2(0.5 * H), vec2(0.5 * H_MIDDLE), vec2(0.5 * H_TAIL)));
 }
 
-HeightPosition projectedElevation(float scaledZ) {
+HeightPosition projectedElevation(float scaledZ, HeightPosition local) {
   HeightPosition base = HeightPosition(0.5 * a_height.xx, 0.5 * a_height.yy, 0.5 * a_height.zz);
   // A Float64 ULP remains subpixel at this magnitude even at maximum zoom.
-  if (a_position.z == 0.0 || max(abs(a_anchor.z), abs(scaledZ)) < 1073741824.0) {
+  bool tallLocal = abs(scaledZ) >= PRECISE_HEIGHT;
+  if (a_position.z == 0.0 || (!tallLocal && abs(a_anchor.z) < PRECISE_HEIGHT)) {
     return addHeight(base, multiplyHeight(a_elevationScale.xyz, a_position.z));
   }
 
-  HeightPosition local = roundHeightToFloat64(multiplyHeight(
-    vec3(a_scale.z, a_scaleLow.z, a_elevationScale.w), a_position.z));
   HeightPosition world = addHeight(HeightPosition(a_anchor.zz, a_anchorLow.zz, vec2(a_height.w)), local);
   HeightPosition rounded = roundHeightToFloat64(world);
   HeightPosition error = addHeight(world, HeightPosition(-rounded.high, -rounded.middle, -rounded.tail));
-  // Match the camera on representable world elevations. If addition would
-  // erase a local offset, keep its projection separate from the base chart.
-  if (error.high.x == 0.0 && error.middle.x == 0.0 && error.tail.x == 0.0) {
+  // Camera focus on a tall local surface uses its rounded world coordinate,
+  // even when a small base was rounded away. Keep small local offsets
+  // relative when the absolute Float64 coordinate cannot represent them.
+  if (tallLocal || (error.high.x == 0.0 && error.middle.x == 0.0 && error.tail.x == 0.0)) {
     return projectFloat64Height(rounded);
   }
   return addHeight(base, projectFloat64Height(local));
@@ -234,6 +323,11 @@ void main() {
   vec3 scaledLow = multiplicationError(a_position, a_scale, scaled) + a_position * a_scaleLow;
   SplitPosition local = addPosition(
     SplitPosition(a_anchor.xy, a_anchorLow.xy), SplitPosition(scaled.xy, scaledLow.xy));
+  HeightPosition localZ = HeightPosition(scaled.zz, scaledLow.zz, vec2(0.0));
+  if (a_position.z != 0.0 && max(abs(a_anchor.z), abs(scaled.z)) >= PRECISE_HEIGHT) {
+    localZ = multiplyFloat64(HeightPosition(a_scale.zz, a_scaleLow.zz, vec2(a_elevationScale.w)),
+      HeightPosition(a_position.zz, vec2(0.0), vec2(0.0)));
+  }
 
   vec2 projected;
   SplitPosition camera = SplitPosition(u_origin, u_originResidual);
@@ -250,7 +344,7 @@ void main() {
       SplitPosition(-localHigh.yy, -localLow.yy));
     diagonal = addPosition(diagonal, localDiagonal);
 
-    HeightPosition elevation = projectedElevation(scaled.z);
+    HeightPosition elevation = projectedElevation(scaled.z, localZ);
     HeightPosition vertical = addHeight(
       HeightPosition(0.5 * u_origin, 0.5 * u_originResidual, 0.5 * u_originTail),
       HeightPosition(-elevation.high, -elevation.middle, -elevation.tail));
@@ -266,22 +360,24 @@ void main() {
   // off-screen vertices finite through the diagonal and viewport transforms.
   vec2 screen = projected * ((u_zoom / u_css) * vec2(2.0, -2.0));
 
-  SplitPosition anchorZ = rebasePosition(SplitPosition(a_anchor.zz, a_anchorLow.zz),
-    SplitPosition(u_depthOrigin.xx, u_depthOrigin.yy), vec2(a_height.w - u_depthOrigin.z));
-  SplitPosition relativeZ = addPosition(anchorZ, SplitPosition(scaled.zz, scaledLow.zz));
-  vec3 depthPosition = vec3(local.high, relativeZ.high.x);
-  vec3 depthScale = u_depthScale.yyx;
-  vec3 d = depthScale * depthPosition;
-  vec3 dLow = multiplicationError(depthScale, depthPosition, d)
-    + depthScale * vec3(local.low, relativeZ.low.x) + u_depthScale.zzw * depthPosition;
-  float uv = d.x + d.y;
-  float localDepth = uv + d.z;
-  float depthHigh = localDepth + u_depthShift.x;
-  vec2 firstError = sumError(vec2(d.x, uv), vec2(d.yz), vec2(uv, localDepth));
-  float shiftError = sumError(vec2(localDepth), vec2(u_depthShift.x), vec2(depthHigh)).x;
-  float depth = depthHigh + (shiftError + firstError.x + firstError.y
-    + u_depthShift.y + (dLow.x + dLow.y + dLow.z));
-  gl_Position = vec4(screen, -depth * CLIP_W, CLIP_W);
+  // Subtract the frame center in world units before applying the depth scale.
+  // Power-of-two scaling keeps the operands finite before they cancel.
+  HeightPosition depth = addHeight(
+    HeightPosition(a_anchor.zz * DEPTH_UNIT, a_anchorLow.zz * DEPTH_UNIT, vec2(a_height.w * DEPTH_UNIT)),
+    HeightPosition(-u_depthOrigin.xx, -u_depthOrigin.yy, -u_depthOrigin.zz));
+  depth = addHeight(depth, HeightPosition(localZ.high * DEPTH_UNIT,
+    localZ.middle * DEPTH_UNIT, localZ.tail * DEPTH_UNIT));
+  depth = addHeight(depth, HeightPosition(u_depthShift.xx, u_depthShift.yy, u_depthShift.zz));
+  if (u_iso) {
+    SplitPosition xy = addPosition(
+      SplitPosition(local.high.xx * DEPTH_UNIT, local.low.xx * DEPTH_UNIT),
+      SplitPosition(local.high.yy * DEPTH_UNIT, local.low.yy * DEPTH_UNIT));
+    vec3 horizontal = vec3(xy.high.x, xy.low.x, 0.0);
+    HeightPosition heading = addHeight(multiplyHeight(horizontal, H), multiplyHeight(horizontal, H_MIDDLE));
+    depth = addHeight(depth, addHeight(heading, multiplyHeight(horizontal, H_TAIL)));
+  }
+  float clipDepth = ((depth.high.x + depth.middle.x) + depth.tail.x) * u_depthScale;
+  gl_Position = vec4(screen, -clipDepth, CLIP_W);
   v_normal = a_normal;
   v_uv = a_uv;
   v_tintEmissive = a_tintEmissive;
@@ -381,14 +477,7 @@ flat out vec2 v_endDivider;
 flat out vec2 v_runStart;
 flat out vec2 v_runEnd;
 
-uvec2 multiplyWords(uint a, uint b) {
-  // GLSL ES 3.00 has no extended multiply. Keep the 64-bit product in two words.
-  uint bottom = (a & 0xffffu) * (b & 0xffffu);
-  uint middle = (a >> 16u) * (b & 0xffffu) + (bottom >> 16u);
-  uint crossTerm = (a & 0xffffu) * (b >> 16u) + (middle & 0xffffu);
-  uint high = (a >> 16u) * (b >> 16u) + (middle >> 16u) + (crossTerm >> 16u);
-  return uvec2(high, (crossTerm << 16u) | (bottom & 0xffffu));
-}
+${wordMultiplication}
 
 float prefixPhase(float steps) {
   const float WORD = 4294967296.0;

@@ -12,7 +12,14 @@ import {
   type OverlayData,
   type TemplateData,
 } from './descriptors.js';
-import { groundShaders, lineShaders, resolveShaders, volumeShaders } from './shaders.js';
+import {
+  groundShaders,
+  lineShaders,
+  resolveShaders,
+  volumeShaders,
+  VOLUME_CLIP_W,
+  VOLUME_DEPTH_UNIT,
+} from './shaders.js';
 import { GLProgram, GLResources, WebGL2Error } from './webgl-resources.js';
 
 const LINE_STRIDE = 24;
@@ -654,8 +661,9 @@ export class WebGLRenderer {
       return;
     }
     const referenceZ = lowAnchorZ / 2 + highAnchorZ / 2;
-    const baseHigh = Math.fround(referenceZ);
-    const baseResidual = referenceZ - baseHigh;
+    const scaledReference = referenceZ * VOLUME_DEPTH_UNIT;
+    const baseHigh = Math.fround(scaledReference);
+    const baseResidual = scaledReference - baseHigh;
 
     // Camera translation has no effect on depth ordering. Center the intervals
     // before forming their dot product so small differences at high Z stay representable.
@@ -678,7 +686,7 @@ export class WebGLRenderer {
     }
     const center = far / 2 + near / 2;
     // Keep an interior margin so a rounded extreme never clips an outer face.
-    const scale = 1.98 / Math.max(near - far, 1);
+    const scale = (1.98 * (VOLUME_CLIP_W / VOLUME_DEPTH_UNIT)) / Math.max(near - far, 1);
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
@@ -686,14 +694,7 @@ export class WebGLRenderer {
     gl.useProgram(volumes.program);
     this.view(u, w, h, zoom, iso);
     gl.uniform3f(u.u_depthOrigin, baseHigh, baseResidual, baseResidual - Math.fround(baseResidual));
-    const horizontalScale = iso ? scale * ISO_HEIGHT : 0;
-    gl.uniform4f(
-      u.u_depthScale,
-      scale,
-      horizontalScale,
-      horizontalScale - Math.fround(horizontalScale),
-      scale - Math.fround(scale),
-    );
+    gl.uniform1f(u.u_depthScale, scale);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.albedo);
     gl.activeTexture(gl.TEXTURE1);
@@ -711,8 +712,15 @@ export class WebGLRenderer {
       this.origin(u, du, dv, u.u_originTail);
       const depthU = source.originU - referenceU;
       const depthV = source.originV - referenceV;
-      const shift = ((iso ? ISO_HEIGHT * (depthU + depthV) : 0) - center) * scale;
-      gl.uniform2f(u.u_depthShift, shift, shift - Math.fround(shift));
+      const shift = ((iso ? ISO_HEIGHT * (depthU + depthV) : 0) - center) * VOLUME_DEPTH_UNIT;
+      const shiftHigh = Math.fround(shift);
+      const shiftResidual = shift - shiftHigh;
+      gl.uniform3f(
+        u.u_depthShift,
+        shiftHigh,
+        shiftResidual,
+        shiftResidual - Math.fround(shiftResidual),
+      );
       for (let j = 0; j < meshes.length; j++) {
         const mesh = meshes[j]!;
         if (mesh.count === 0) {
