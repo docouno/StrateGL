@@ -1,3 +1,4 @@
+import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
   GroundBatch,
   MaterialAtlas,
@@ -182,11 +183,13 @@ export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigi
       for (let axis = 0; axis < 3; axis++) {
         const start = segments[i + axis]!;
         const end = segments[i + axis + 3]!;
-        const anchor = axis === 0 ? origin.originU : axis === 1 ? origin.originV : 0;
+        const anchor = axis === 0 ? origin.originU : origin.originV;
+        const startValue = axis === 2 ? ISO_HEIGHT * start : start - anchor;
+        const endValue = axis === 2 ? ISO_HEIGHT * end : end - anchor;
         const difference = Math.fround(end - start);
         requireCondition(
-          Number.isFinite(Math.fround(start - anchor)) &&
-            Number.isFinite(Math.fround(end - anchor)) &&
+          Number.isFinite(Math.fround(startValue)) &&
+            Number.isFinite(Math.fround(endValue)) &&
             Number.isFinite(difference) &&
             Number.isFinite(Math.fround(segments[i + axis + 6]!)) &&
             Number.isFinite(Math.fround(segments[i + axis + 9]!)),

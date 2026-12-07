@@ -15,8 +15,8 @@ import {
 import { groundShaders, lineShaders, resolveShaders, volumeShaders } from './shaders.js';
 import { GLProgram, GLResources, WebGL2Error } from './webgl-resources.js';
 
-const LINE_STRIDE = 22;
-const CUT_POSITION_WORDS = 10;
+const LINE_STRIDE = 24;
+const CUT_POSITION_WORDS = 12;
 const EMPTY: readonly never[] = [];
 
 interface Mesh {
@@ -69,7 +69,7 @@ function pointAt(start: number, end: number, t: number): number {
   return t <= 0.5 ? start + t * (end - start) : end + (1 - t) * (start - end);
 }
 
-// Two local XYZ positions followed by the low words of their XY coordinates.
+// Each endpoint stores local U, local V and projected height in high and low words.
 function packEndpoints(
   data: Float32Array,
   offset: number,
@@ -78,14 +78,12 @@ function packEndpoints(
   end: number,
   origin: number,
 ): void {
-  const localStart = start - origin;
-  const localEnd = end - origin;
+  const localStart = axis === 2 ? ISO_HEIGHT * start : start - origin;
+  const localEnd = axis === 2 ? ISO_HEIGHT * end : end - origin;
   data[offset + axis] = localStart;
   data[offset + 3 + axis] = localEnd;
-  if (axis < 2) {
-    data[offset + 6 + axis] = localStart - data[offset + axis]!;
-    data[offset + 8 + axis] = localEnd - data[offset + 3 + axis]!;
-  }
+  data[offset + 6 + axis] = localStart - data[offset + axis]!;
+  data[offset + 9 + axis] = localEnd - data[offset + 3 + axis]!;
 }
 
 function decode(value: number): number {
@@ -378,26 +376,28 @@ export class WebGLRenderer {
               anchor,
             );
           }
-          data[j + 10 + axis] = end - start;
-          data[j + 13 + axis] = rows[i + 6 + axis]!;
-          data[j + 16 + axis] = rows[i + 9 + axis]!;
+          data[j + 12 + axis] = end - start;
+          data[j + 15 + axis] = rows[i + 6 + axis]!;
+          data[j + 18 + axis] = rows[i + 9 + axis]!;
         }
         const prefix = rows[i + 12]!;
-        data[j + 19] = prefix;
-        data[j + 20] = prefix - data[j + 19]!;
-        data[j + 21] = Number(t0 > 0) + 2 * Number(t1 < 1);
+        data[j + 21] = prefix;
+        data[j + 22] = prefix - data[j + 21]!;
+        data[j + 23] = Number(t0 > 0) + 2 * Number(t1 < 1);
       }
       const mesh = this.mesh(data, stride);
       this.attribute(0, 3, stride, cutOffset, 1);
       this.attribute(1, 3, stride, cutOffset + 3, 1);
-      this.attribute(2, 3, stride, 13, 1);
-      this.attribute(3, 3, stride, 16, 1);
-      this.attribute(4, 3, stride, 19, 1);
-      this.attribute(5, 3, stride, 10, 1);
+      this.attribute(2, 3, stride, 15, 1);
+      this.attribute(3, 3, stride, 18, 1);
+      this.attribute(4, 3, stride, 21, 1);
+      this.attribute(5, 3, stride, 12, 1);
       this.attribute(6, 3, stride, 0, 1);
       this.attribute(7, 3, stride, 3, 1);
-      this.attribute(8, 4, stride, 6, 1);
-      this.attribute(9, 4, stride, cutOffset + 6, 1);
+      this.attribute(8, 3, stride, 6, 1);
+      this.attribute(9, 3, stride, 9, 1);
+      this.attribute(10, 3, stride, cutOffset + 6, 1);
+      this.attribute(11, 3, stride, cutOffset + 9, 1);
       return { ...mesh, source, linearColor: premultiply(source.color) };
     });
   }

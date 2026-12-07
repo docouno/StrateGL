@@ -183,8 +183,10 @@ layout(location=4) in vec3 a_path; // prefix high/low words, cut-end bit mask
 layout(location=5) in vec3 a_spanDirection;
 layout(location=6) in vec3 a_spanStart;
 layout(location=7) in vec3 a_spanEnd;
-layout(location=8) in vec4 a_spanResidual;
-layout(location=9) in vec4 a_cutResidual;
+layout(location=8) in vec3 a_spanStartLow;
+layout(location=9) in vec3 a_spanEndLow;
+layout(location=10) in vec3 a_cutStartLow;
+layout(location=11) in vec3 a_cutEndLow;
 uniform float u_width;
 uniform vec2 u_cssPerPixel;
 uniform float u_dashPeriod;
@@ -230,34 +232,74 @@ vec3 axisDirection(vec3 v) {
   return largest > 0.0 ? v / largest : vec3(0.0);
 }
 
+// Subtract the projected height before rounding camera-relative coordinates.
+struct LinePoint { vec2 high; vec2 low; };
+LinePoint linePoint(vec3 p, vec3 low) {
+  if (!u_iso) return LinePoint(p.xy, low.xy);
+  vec2 ground = p.xy - p.zz;
+  return LinePoint(ground, sumError(p.xy, -p.zz, ground) + (low.xy - low.zz));
+}
+
+vec2 projectPoint(LinePoint p) {
+  return projectPosition(vec3(p.high, 0.0), p.low);
+}
+
+// Keep the low word when scaling a long span by the camera's approximate parameter.
+vec2 productError(vec2 a, float b, vec2 product) {
+  vec2 hiA = uintBitsToFloat(floatBitsToUint(a) & uvec2(0xfffff000u));
+  float hiB = uintBitsToFloat(floatBitsToUint(b) & 0xfffff000u);
+  vec2 loA = a - hiA;
+  float loB = b - hiB;
+  return ((hiA * hiB - product + loA * hiB) + hiA * loB) + loA * loB;
+}
+
+vec2 cameraAnchor(LinePoint a, LinePoint b, vec2 first, vec2 last) {
+  vec2 projected = last - first;
+  float t = abs(projected.x) > abs(projected.y) ? -first.x / projected.x : -first.y / projected.y;
+  t = clamp(t, 0.0, 1.0);
+  vec2 delta = b.high - a.high;
+  vec2 lowDelta = sumError(b.high, -a.high, delta)
+    + (b.low - a.low);
+  vec2 shift = t * delta;
+  vec2 local = a.high + shift;
+  vec2 low = sumError(a.high, shift, local) + a.low
+    + t * lowDelta + productError(delta, t, shift);
+  return projectPoint(LinePoint(local, low));
+}
+
 float joinExtent(vec2 cut, vec2 along, float radius) {
   return radius * abs(dot(cut, perpendicular(along))) / max(0.00001, dot(cut, along));
 }
 
 void main() {
-  vec2 sectionStart = projectPosition(a_start, a_cutResidual.xy);
-  vec2 sectionEnd = projectPosition(a_end, a_cutResidual.zw);
+  vec2 sectionStart = projectPoint(linePoint(a_start, a_cutStartLow));
+  vec2 sectionEnd = projectPoint(linePoint(a_end, a_cutEndLow));
   vec3 axis = axisDirection(a_spanDirection);
   v_direction = direction(projectDelta(axis));
   v_startDivider = divider(v_direction, direction(projectDelta(axisDirection(a_prev))));
   v_endDivider = divider(v_direction, direction(projectDelta(axisDirection(a_next))));
   float aa = length(u_cssPerPixel);
   float radius = u_width * 0.5 + aa;
-  v_runStart = projectPosition(a_spanStart, a_spanResidual.xy);
-  v_runEnd = projectPosition(a_spanEnd, a_spanResidual.zw);
+  LinePoint first = linePoint(a_spanStart, a_spanStartLow);
+  LinePoint last = linePoint(a_spanEnd, a_spanEndLow);
+  v_runStart = projectPoint(first);
+  v_runEnd = projectPoint(last);
   v_reference = vec3(sectionStart, 0.0);
   bool axial = axis.z == 0.0 && ((axis.x == 0.0) != (axis.y == 0.0));
+  if (!axial && any(notEqual(v_runStart, v_runEnd)) && length(sectionStart) > length(u_css)) {
+    v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd);
+  }
   if (u_dashPeriod > 0.0) {
     v_reference.z = prefixPhase(a_path.x) + sign(a_path.y) * prefixPhase(abs(a_path.y));
-    if (!axial) v_reference.z += dot(sectionStart - v_runStart, v_direction);
+    if (!axial) v_reference.z += dot(v_reference.xy - v_runStart, v_direction);
   }
   if (axial) {
     // All pieces shift from the true start by whole path steps before projection.
-    float steps = round(-dot(u_origin + a_spanStart.xy, axis.xy));
+    float steps = round(-dot(u_origin + first.high, axis.xy));
     vec2 shift = steps * axis.xy;
-    vec2 anchor = a_spanStart.xy + shift;
-    vec2 residual = a_spanResidual.xy + sumError(a_spanStart.xy, shift, anchor);
-    v_reference.xy = projectPosition(vec3(anchor, a_spanStart.z), residual);
+    vec2 anchor = first.high + shift;
+    vec2 residual = first.low + sumError(first.high, shift, anchor);
+    v_reference.xy = projectPoint(LinePoint(anchor, residual));
     if (u_dashPeriod > 0.0) v_reference.z += sign(steps) * prefixPhase(abs(steps));
   }
   vec2 normal = perpendicular(v_direction);
@@ -269,13 +311,10 @@ void main() {
   bool atCut = (int(a_path.z) & sideBit) != 0;
   float extension = atCut ? 0.0 : aa + joinExtent(cut, v_direction, radius);
   vec2 anchor = corner.x == 0.0 ? sectionStart : sectionEnd;
-  if (axial) {
-    // Keep the offscreen quad corners close enough for their stroke width to
-    // remain representable, including in the middle of a long isometric line.
-    float distance = dot(anchor - v_reference.xy, v_direction);
-    float reach = length(u_css) + length(v_reference.xy) + radius + extension;
-    if (abs(distance) > reach) anchor = v_reference.xy + sign(distance) * reach * v_direction;
-  }
+  // Keep the stroke width representable at offscreen quad corners.
+  float distance = dot(anchor - v_reference.xy, v_direction);
+  float reach = length(u_css) + length(v_reference.xy) + radius + extension;
+  if (abs(distance) > reach) anchor = v_reference.xy + sign(distance) * reach * v_direction;
   vec2 offset = (2.0 * corner.x - 1.0) * extension * v_direction
     + (2.0 * corner.y - 1.0) * radius * normal;
   gl_Position = vec4(clipXY(anchor + offset), 0.0, 1.0);

@@ -510,6 +510,57 @@ test('shares the raster edge of a cut between fractionally anchored chunks', asy
   }
 });
 
+test('preserves the width of a long oblique span across the viewport', async ({ page }) => {
+  await mountRenderer(page);
+  const samples = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.resize(96, 96);
+    const u = 1_000_000.3125;
+    const v = -999_999.78125;
+    const du = 600_000.123456;
+    const dv = 800_000.78789;
+    const at = (t: number) => [u + t * du, v + t * dv, 100_000.123456 + t * 20_000.54321] as const;
+    const t = 0.314159265;
+    const center = at(t);
+    const samples = [];
+    for (const reverse of [false, true]) {
+      function install(id: string, from: number, to: number) {
+        const start = at(reverse ? to : from);
+        const end = at(reverse ? from : to);
+        const row = [...start, ...end, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        lab.backend.setChunk(id, {
+          ...lab.chunk([], u, v),
+          geometryRevision: Number(reverse),
+          polylines: lab.line([row], 10).polylines,
+        });
+      }
+      install('long', 0, 1);
+      install('short', t - 0.000005, t + 0.000005);
+      for (const mode of ['plan', 'isometric'] as const) {
+        const height = mode === 'isometric' ? Math.sqrt(1.5) * center[2] : 0;
+        const camera = lab.camera(
+          mode,
+          4096,
+          center[0] - height + 0.375 / 4096,
+          center[1] - height - 0.3125 / 4096,
+        );
+        lab.backend.draw(lab.frame(camera, ['short']));
+        const reference = lab.image();
+        lab.backend.draw(lab.frame(camera, ['long']));
+        const actual = lab.image();
+        samples.push({
+          center: lab.pixel(48, 48)[0],
+          outside: lab.pixel(30, 48)[0],
+          same: actual.every((value, i) => Math.abs(value - reference[i]!) <= 1),
+        });
+      }
+    }
+    return samples;
+  });
+  expect(samples).toEqual(Array(4).fill({ center: 255, outside: 0, same: true }));
+});
+
 test('draws each side of a distant oblique cut on its own', async ({ page }) => {
   await mountRenderer(page);
   const owners = await page.evaluate(async () => {
