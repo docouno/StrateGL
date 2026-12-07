@@ -424,6 +424,60 @@ test('keeps projected positions and depth continuous across adjacent Float32 hig
   expect(proof.glError).toBe(0);
 });
 
+test('retains the depth interval when local heights are smaller than the absolute Float64 step', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { api, backend } = lab;
+    await lab.ready;
+    const world = api.compileWorldPack(api.Prisms);
+    const flat = world.resolve({
+      source: { type: 'node', footprint: [1, 1], heightEnvelope: 0, ports: [] },
+      view: { mode: 'plan' },
+    });
+    const template = world.templates.get(flat.parts[0]!.template)!;
+    for (const [id, height] of [
+      ['low', 0.25],
+      ['high', 0.875],
+    ] as const) {
+      backend.setTemplate(id, {
+        ...template,
+        vertices: template.vertices.map((value, i) => (i % 8 === 2 ? height : value)),
+      });
+    }
+    backend.setMaterialAtlas(lab.atlas());
+    let revision = 0;
+    const result = [];
+    for (const mode of ['plan', 'isometric'] as const) {
+      const probe = [];
+      for (const baseZ of [0, 2 ** 50, 2 ** 53, 2 ** 54]) {
+        const focus = mode === 'plan' ? 0.125 : -Math.sqrt(1.5) * baseZ;
+        const camera = lab.camera(mode, mode === 'plan' ? 64 : 32, focus, focus);
+        const row = [0, 0, baseZ, 0.25, 0.25, 1];
+        const high = { ...lab.volume(row, [0.25, 0.25, 0.25, 0]), template: 'high' };
+        const low = { ...lab.volume(row, [1, 1, 1, 0]), template: 'low' };
+        const frame = lab.frame(camera, ['object']);
+        probe.push(
+          [[high], [low, high], [high, low]].map((batches) => {
+            backend.setChunk('object', { ...lab.chunk(batches), geometryRevision: revision++ });
+            backend.draw(frame);
+            return lab.image().filter((value, i) => i % 4 === 0 && value > 0).length;
+          }),
+        );
+      }
+      result.push(probe);
+    }
+    return result;
+  });
+  for (const [mode, samples] of proof.entries()) {
+    const control = samples[0]!;
+    expect(control[0]).toBe(mode === 0 ? 256 : 16);
+    expect(samples).toEqual(Array.from({ length: 4 }, () => control));
+  }
+});
+
 test('clips visible portions of very large registered volumes in both projections', async ({
   page,
 }) => {
@@ -493,12 +547,38 @@ test('clips visible portions of very large registered volumes in both projection
       const drawn = backend.draw(lab.frame(iso, ['object']));
       isoPixels.push({ drawn, pixels: [lab.pixel(64, 10), lab.pixel(64, 68)] });
     }
-    return { planDrawn, planPixels, isoPixels, glError: lab.gl.getError() };
+    const roofs = [];
+    for (const heightEnvelope of [2 ** 51, 2 ** 53, 3e38]) {
+      const result = world.resolve({
+        view: { mode: 'isometric' },
+        source:
+          heightEnvelope === 3e38
+            ? { type: 'specimen', id }
+            : { type: 'node', footprint: [1, 1], ports: [], heightEnvelope },
+      });
+      const base = result.scale[2] * 0.5;
+      const focus = 0.5 - Math.sqrt(1.5) * base;
+      const camera = lab.camera('isometric', 64, focus, focus);
+      const frame = lab.frame(camera, ['object']);
+      const shape = lab.assemblyVolumes(result, 'isometric');
+      const elevatedPlan = lab.assemblyVolumes(planar, 'isometric', [0, 0, base]);
+      const pixels = [elevatedPlan, shape].map((current) => {
+        backend.setChunk('object', { ...lab.chunk(current), geometryRevision: ++revision });
+        backend.draw(frame);
+        return [56, 64, 72].map((x) => lab.pixel(x, 72)[0]!);
+      });
+      roofs.push(pixels);
+    }
+    return { planDrawn, planPixels, isoPixels, roofs, glError: lab.gl.getError() };
   });
   expect(proof.planDrawn).toBe(true);
   expect(proof.planPixels).toEqual([0, 255]);
   expect(proof.isoPixels[0]!.pixels[0]![0]).toBeGreaterThan(100);
   expect(proof.isoPixels[1]).toEqual(proof.isoPixels[0]);
+  for (const [baseline, roof] of proof.roofs) {
+    expect(baseline!.every((pixel) => pixel >= 225)).toBe(true);
+    expect(roof).toEqual(baseline);
+  }
   expect(proof.glError).toBe(0);
 });
 

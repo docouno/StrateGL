@@ -16,7 +16,7 @@ export const GROUND_STRIDE = 4;
 export const SEGMENT_STRIDE = 15;
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
-export const GPU_INSTANCE_STRIDE = 19;
+export const GPU_INSTANCE_STRIDE = 22;
 export const ATTRIBUTE_STRIDE = 4;
 
 export type ChunkOrigin = Pick<RenderChunk, 'originU' | 'originV'>;
@@ -31,6 +31,11 @@ export interface VolumeBounds {
   maxZ: number;
 }
 
+interface ChunkVolumeBounds extends VolumeBounds {
+  /** The chunk's minZ and maxZ are measured from this anchor. */
+  readonly originZ: number;
+}
+
 export interface TemplateData {
   source: VolumeTemplate;
   bounds: VolumeBounds;
@@ -43,7 +48,7 @@ export interface AtlasData {
 
 export interface ChunkData {
   source: RenderChunk;
-  bounds: VolumeBounds | null;
+  bounds: ChunkVolumeBounds | null;
   geometry: readonly Float32Array[];
 }
 
@@ -239,8 +244,9 @@ export function chunkBounds(
   source: RenderChunk,
   templates: ReadonlyMap<ResourceId, TemplateData>,
   replacing?: { id: ResourceId; template: TemplateData },
-): VolumeBounds | null {
+): ChunkVolumeBounds | null {
   const bounds = emptyBounds();
+  let originZ = 0;
   for (const batch of source.volumes ?? []) {
     const template =
       replacing?.id === batch.template ? replacing.template : templates.get(batch.template);
@@ -258,12 +264,16 @@ export function chunkBounds(
           fitsVolumeHeight(maxLocalZ * g[i + 5]!, Math.fround(maxLocalZ * Math.fround(g[i + 5]!))),
         'Scaled template or instance anchor exceeds local Float32 range',
       );
+      if (bounds.minU === Infinity) {
+        originZ = g[i + 2]!;
+      }
+      const relativeZ = g[i + 2]! - originZ;
       bounds.minU = Math.min(bounds.minU, g[i]! + b.minU * g[i + 3]!);
       bounds.maxU = Math.max(bounds.maxU, g[i]! + b.maxU * g[i + 3]!);
       bounds.minV = Math.min(bounds.minV, g[i + 1]! + b.minV * g[i + 4]!);
       bounds.maxV = Math.max(bounds.maxV, g[i + 1]! + b.maxV * g[i + 4]!);
-      bounds.minZ = Math.min(bounds.minZ, g[i + 2]! + b.minZ * g[i + 5]!);
-      bounds.maxZ = Math.max(bounds.maxZ, g[i + 2]! + b.maxZ * g[i + 5]!);
+      bounds.minZ = Math.min(bounds.minZ, relativeZ + b.minZ * g[i + 5]!);
+      bounds.maxZ = Math.max(bounds.maxZ, relativeZ + b.maxZ * g[i + 5]!);
     }
   }
   if (bounds.minU === Infinity) {
@@ -274,12 +284,12 @@ export function chunkBounds(
     bounds.maxU,
     bounds.minV,
     bounds.maxV,
-    ISO_HEIGHT * bounds.minZ,
-    ISO_HEIGHT * bounds.maxZ,
+    ISO_HEIGHT * (originZ + bounds.minZ),
+    ISO_HEIGHT * (originZ + bounds.maxZ),
   ]) {
     requireCondition(Number.isFinite(Math.fround(value)), 'Volume bounds exceed Float32 range');
   }
-  return bounds;
+  return { ...bounds, originZ };
 }
 
 export function prepareChunk(
@@ -344,6 +354,13 @@ function packGeometry(geometry: Float64Array): Float32Array {
     // At tall baselines the viewport can resolve bits beyond a second Float32 word.
     packed[j + 17] = projectedResidual - packed[j + 16]!;
     packed[j + 18] = anchorZ - packed[j + 2]! - packed[j + 8]!;
+
+    // Half-height keeps every representable instance scale in range before the vertex transform.
+    const elevationScale = (ISO_HEIGHT * geometry[i + 5]!) / 2;
+    packed[j + 19] = elevationScale;
+    const elevationResidual = elevationScale - packed[j + 19]!;
+    packed[j + 20] = elevationResidual;
+    packed[j + 21] = elevationResidual - packed[j + 20]!;
   }
   return packed;
 }

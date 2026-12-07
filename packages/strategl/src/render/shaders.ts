@@ -118,6 +118,7 @@ layout(location=7) in vec3 a_scaleLow;
 layout(location=8) in vec3 a_logScale;
 // Projected base high, low, tail and the unprojected base's tail.
 layout(location=9) in vec4 a_height;
+layout(location=10) in vec3 a_elevationScale; // Half the projected local height scale.
 uniform vec2 u_originTail;
 uniform vec3 u_depthOrigin;
 uniform vec4 u_depthScale;
@@ -127,7 +128,6 @@ out vec2 v_uv;
 flat out vec4 v_tintEmissive;
 flat out vec3 v_logScale;
 
-const float H_LOW = ${ISO_HEIGHT - Math.fround(ISO_HEIGHT)};
 const float CLIP_W = 0.0000152587890625; // 2^-16
 
 struct SplitPosition { vec2 high; vec2 low; };
@@ -150,6 +150,21 @@ SplitPosition rebasePosition(SplitPosition value, SplitPosition reference, vec2 
   return addPosition(relative, SplitPosition(tail, vec2(0.0)));
 }
 
+struct HeightPosition { vec2 high; vec2 middle; vec2 tail; };
+
+HeightPosition addHeight(HeightPosition a, HeightPosition b) {
+  vec2 high = a.high + b.high;
+  vec2 middle = a.middle + b.middle;
+  vec2 highError = sumError(a.high, b.high, high);
+  vec2 carry = highError + middle;
+  vec2 leading = high + carry;
+  vec2 leadingError = sumError(high, carry, leading);
+  vec2 residual = sumError(highError, middle, carry)
+    + sumError(a.middle, b.middle, middle) + (a.tail + b.tail);
+  vec2 trailing = leadingError + residual;
+  return HeightPosition(leading, trailing, sumError(leadingError, residual, trailing));
+}
+
 vec3 multiplicationError(vec3 a, vec3 b, vec3 product) {
   vec3 hiA = uintBitsToFloat(floatBitsToUint(a) & uvec3(0xfffff000u));
   vec3 hiB = uintBitsToFloat(floatBitsToUint(b) & uvec3(0xfffff000u));
@@ -167,20 +182,32 @@ void main() {
   vec2 projected;
   SplitPosition camera = SplitPosition(u_origin, u_originResidual);
   if (u_iso) {
-    SplitPosition origin = rebasePosition(camera,
-      SplitPosition(a_height.xx, a_height.yy), u_originTail - a_height.zz);
-    SplitPosition ground = addPosition(origin, local);
-    float height = H * scaled.z;
-    float heightLow = multiplicationError(vec3(H), scaled.zzz, vec3(height)).z
-      + H * scaledLow.z + H_LOW * scaled.z;
-    SplitPosition elevation = addPosition(ground,
-      SplitPosition(vec2(-height), vec2(-heightLow)));
-    // Height affects only the vertical projection. Keep the horizontal diagonal
-    // independent of it even when the elevated coordinates are very large.
-    vec2 high = ground.high * CLIP_W;
-    vec2 low = ground.low * CLIP_W;
-    vec2 vertical = elevation.high * CLIP_W + elevation.low * CLIP_W;
-    projected = vec2((high.x - high.y) + (low.x - low.y), 0.5 * (vertical.x + vertical.y));
+    // Height cancels from the horizontal diagonal. Subtract the camera axes
+    // before introducing small vertex offsets into their potentially large chart.
+    SplitPosition diagonal = rebasePosition(
+      SplitPosition(u_origin.xx * CLIP_W, u_originResidual.xx * CLIP_W),
+      SplitPosition(u_origin.yy * CLIP_W, u_originResidual.yy * CLIP_W),
+      (u_originTail.xx - u_originTail.yy) * CLIP_W);
+    vec2 localHigh = local.high * CLIP_W;
+    vec2 localLow = local.low * CLIP_W;
+    SplitPosition localDiagonal = addPosition(SplitPosition(localHigh.xx, localLow.xx),
+      SplitPosition(-localHigh.yy, -localLow.yy));
+    diagonal = addPosition(diagonal, localDiagonal);
+
+    // The projected base and scale were split in Float64. Keep their third words
+    // until the camera and local height have cancelled, then apply the planar offset.
+    HeightPosition vertical = addHeight(
+      HeightPosition(0.5 * u_origin, 0.5 * u_originResidual, 0.5 * u_originTail),
+      HeightPosition(-0.5 * a_height.xx, -0.5 * a_height.yy, -0.5 * a_height.zz));
+    vec3 height = -a_elevationScale * a_position.z;
+    vec3 error = multiplicationError(-a_elevationScale, a_position.zzz, height);
+    HeightPosition localHeight = addHeight(
+      HeightPosition(height.xx, error.xx, vec2(0.0)),
+      HeightPosition(height.yy, error.yy, height.zz + error.zz));
+    vertical = addHeight(vertical, localHeight);
+    vertical = addHeight(vertical, HeightPosition(0.5 * local.high, 0.5 * local.low, vec2(0.0)));
+    vec2 screenHeight = (vertical.high * CLIP_W + vertical.middle * CLIP_W) + vertical.tail * CLIP_W;
+    projected = vec2(diagonal.high.x + diagonal.low.x, screenHeight.x + screenHeight.y);
   } else {
     SplitPosition relative = addPosition(camera, local);
     relative = addPosition(relative, SplitPosition(u_originTail, vec2(0.0)));

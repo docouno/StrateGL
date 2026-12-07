@@ -470,6 +470,7 @@ export class WebGLRenderer {
         this.attribute(7, 3, GPU_INSTANCE_STRIDE, 9, 1);
         this.attribute(8, 3, GPU_INSTANCE_STRIDE, 12, 1);
         this.attribute(9, 4, GPU_INSTANCE_STRIDE, 15, 1);
+        this.attribute(10, 3, GPU_INSTANCE_STRIDE, 19, 1);
         const attributes = this.upload(gl.ARRAY_BUFFER, batch.attributes, gl.DYNAMIC_DRAW);
         this.attribute(5, 4, ATTRIBUTE_STRIDE, 0, 1);
         const template = this.templates.get(batch.template)!;
@@ -637,8 +638,8 @@ export class WebGLRenderer {
     const { width, height } = this.atlas.source;
     let referenceU = Infinity,
       referenceV = Infinity;
-    let lowZ = Infinity,
-      highZ = -Infinity;
+    let lowOriginZ = Infinity,
+      highOriginZ = -Infinity;
     for (let i = 0; i < ids.length; i++) {
       const { source, bounds } = chunks.get(ids[i]!)!;
       if (!bounds) {
@@ -646,13 +647,13 @@ export class WebGLRenderer {
       }
       referenceU = Math.min(referenceU, source.originU);
       referenceV = Math.min(referenceV, source.originV);
-      lowZ = Math.min(lowZ, bounds.minZ);
-      highZ = Math.max(highZ, bounds.maxZ);
+      lowOriginZ = Math.min(lowOriginZ, bounds.originZ);
+      highOriginZ = Math.max(highOriginZ, bounds.originZ);
     }
-    if (lowZ === Infinity) {
+    if (lowOriginZ === Infinity) {
       return;
     }
-    const referenceZ = lowZ / 2 + highZ / 2;
+    const referenceZ = lowOriginZ / 2 + highOriginZ / 2;
     const baseHigh = Math.fround(referenceZ);
     const baseResidual = referenceZ - baseHigh;
 
@@ -667,12 +668,11 @@ export class WebGLRenderer {
       }
       const du = source.originU - referenceU;
       const dv = source.originV - referenceV;
+      const dz = bounds.originZ - referenceZ;
       const low =
-        (iso ? ISO_HEIGHT * (du + bounds.minU + (dv + bounds.minV)) : 0) +
-        (bounds.minZ - referenceZ);
+        (iso ? ISO_HEIGHT * (du + bounds.minU + (dv + bounds.minV)) : 0) + (dz + bounds.minZ);
       const high =
-        (iso ? ISO_HEIGHT * (du + bounds.maxU + (dv + bounds.maxV)) : 0) +
-        (bounds.maxZ - referenceZ);
+        (iso ? ISO_HEIGHT * (du + bounds.maxU + (dv + bounds.maxV)) : 0) + (dz + bounds.maxZ);
       far = Math.min(far, low);
       near = Math.max(near, high);
     }
