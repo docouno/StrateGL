@@ -56,7 +56,7 @@ export function indexPorts(
 ): Map<string, Port> {
   const byId = new Map<string, Port>();
   forEachRow(ports === undefined ? [] : ports, `ports of ${owner}`, (p) => {
-    checkId(p.id, 'port.id');
+    checkId(p.id, `port.id of ${owner}`);
     if (byId.has(p.id)) {
       throw new Error(`Duplicate port ${owner}/${p.id}`);
     }

@@ -247,7 +247,13 @@ for (const mode of ['plan', 'isometric'] as const) {
             pairWinners.set(pair, new Set());
           }
           pairWinners.get(pair)!.add(hit.i);
-          const lit = iso ? (hit.face === 2 ? 0.4 + (0.6 * 2) / Math.sqrt(6) : 0.4) : 1;
+          const lit = iso
+            ? hit.face === 2
+              ? 0.4 + (0.6 * 2) / Math.sqrt(6)
+              : hit.face === 1
+                ? 0.4 + 0.6 / Math.sqrt(6)
+                : 0.4
+            : 1;
           const encoded = 255 * (1.055 * lit ** (1 / 2.4) - 0.055);
           const index = ((css - 1 - y) * css + x) * 4;
           if (boxes[hit.i]!.rgb.some((c, i) => Math.abs(image[index + i]! - c * encoded) > 2)) {

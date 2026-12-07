@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
+import { srgbToLinear } from '../src/color.js';
 import {
   compileWorldPack,
-  createMaterialAtlas,
   createViewportCamera,
   Prisms,
   type AssemblyRequest,
@@ -10,9 +10,10 @@ import {
   type SrgbColor,
   type WorldPack,
 } from '../src/index.js';
-import { buildFlatScene, packScene } from '../src/layout.js';
+import { buildFlatScene, packScene, readAttribute } from '../src/layout.js';
+import { createMaterialAtlas } from '../src/world/atlas.js';
 
-const SOURCE = { type: 'node', footprint: [3, 1], heightEnvelope: 3, ports: [] } as const;
+const SOURCE = { type: 'node', footprint: [3, 1], heightEnvelope: 3 } as const;
 
 function externalPack(): WorldPack {
   const ref = { assembly: 'shape/kit', variant: 'asymmetric' };
@@ -64,7 +65,7 @@ function externalPack(): WorldPack {
   };
 }
 
-it('compiles each specimen into reproducible recipes, including an independently authored pack', () => {
+it('compiles each specimen into reproducible recipes, roles, and authored ports', () => {
   for (const [pack, count] of [
     [Prisms, 13],
     [externalPack(), 4],
@@ -74,39 +75,132 @@ it('compiles each specimen into reproducible recipes, including an independently
     expect(new Set(world.specimens.map(({ id }) => id)).size).toBe(count);
     expect(world.specimens).toEqual(compileWorldPack(pack).specimens);
     for (const item of world.specimens) {
+      expect(item.id.startsWith('[')).toBe(false);
       for (const mode of ['isometric', 'plan'] as const) {
         for (const detail of ['full', 'coarse'] as const) {
-          const result = world.resolve({
+          const litOff = world.resolve({
             source: { type: 'specimen', id: item.id, lit: false },
             view: { mode },
             detail,
             attributes: { count: 100, metric: 1, lit: true, on: true },
           });
-          expect(result).toMatchObject({
+          expect(litOff).toMatchObject({
             stage: item.stage,
             origin: item.origin,
             footprint: item.footprint,
-            ports: item.ports,
             emissive: 0,
           });
-          const triangles = result.parts.reduce(
+          const litOn = world.resolve({
+            source: { type: 'specimen', id: item.id, lit: true },
+            view: { mode },
+            detail,
+            attributes: { count: 0, metric: 0, lit: false, on: false },
+          });
+          expect(litOn.emissive).toBe(1);
+          const litInherited = world.resolve({
+            source: { type: 'specimen', id: item.id },
+            view: { mode },
+            detail,
+            attributes: { lit: true, on: true },
+          });
+          expect(litInherited.emissive).toBe(1);
+
+          const triangles = litOff.parts.reduce(
             (sum, { template }) => sum + world.templates.get(template)!.indices.length / 3,
             0,
           );
           if (mode === 'plan') {
             expect(triangles).toBe(2);
-            expect(result.silhouette).toEqual({ type: 'rectangle', footprint: item.footprint });
+            expect(litOff.silhouette).toEqual({ type: 'rectangle', footprint: item.footprint });
           } else if (detail === 'coarse') {
             expect(triangles).toBe(12);
-            expect(result.silhouette).toMatchObject({ type: 'boxes', boxes: [expect.anything()] });
+            expect(litOff.silhouette).toMatchObject({
+              type: 'boxes',
+              boxes: [expect.anything()],
+            });
+          } else if (pack === Prisms) {
+            expect(triangles).toBe(36);
+            expect(litOff.silhouette).toMatchObject({
+              type: 'boxes',
+              boxes: [expect.anything(), expect.anything(), expect.anything()],
+            });
           }
         }
       }
     }
   }
+
+  const prisms = compileWorldPack(Prisms);
+  const wideNodes = prisms.specimens.filter(
+    (item) => item.roles.includes('node') && item.footprint[0] === 3,
+  );
+  expect(wideNodes).toHaveLength(6);
+  for (const item of wideNodes) {
+    expect(item.roles).toEqual(['node']);
+    expect(item.landmarkKinds).toEqual([]);
+    expect(item.ports).toEqual([{ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }]);
+  }
+  const fallbackSpecimens = prisms.specimens.filter((item) =>
+    item.roles.includes('landmarkFallback'),
+  );
+  expect(fallbackSpecimens).toHaveLength(1);
+  expect(fallbackSpecimens[0]).toMatchObject({
+    footprint: [3, 2],
+    roles: ['landmarkFallback'],
+    landmarkKinds: [],
+    ports: [],
+  });
+
+  const external = compileWorldPack(externalPack());
+  const defaultSpecimens = external.specimens.filter((item) => item.variant === 'asymmetric');
+  const alternateSpecimens = external.specimens.filter((item) => item.variant === 'other');
+  expect(defaultSpecimens[0]).toMatchObject({
+    id: 'shape%2Fkit/asymmetric/low/3/1',
+    roles: ['node', 'landmarkFallback'],
+    landmarkKinds: [],
+  });
+  expect(alternateSpecimens[0]).toMatchObject({
+    roles: ['landmark'],
+    landmarkKinds: ['alternate'],
+  });
 });
 
-it('resolves channels independently and selects the geometry of the requested view and detail', () => {
+it('grows Prisms monotonically across six stages and drives lit without touching string state', () => {
+  const prisms = compileWorldPack(Prisms);
+  const heights: number[] = [];
+  for (let i = 0; i < 6; i++) {
+    const resolved = prisms.resolve({
+      source: { type: 'node', footprint: [1, 1], heightEnvelope: 2 },
+      view: { mode: 'isometric' },
+      attributes: { metric: i / 6, lit: i % 2 === 1 },
+    });
+    expect(resolved.stage).toBe(`stage-${i + 1}`);
+    expect(resolved.emissive).toBe(i % 2);
+    expect(resolved.silhouette.type).toBe('boxes');
+    if (resolved.silhouette.type === 'boxes') {
+      const top = Math.max(...resolved.silhouette.boxes.map(({ max }) => max[2]));
+      heights.push(top);
+    }
+  }
+  for (let i = 1; i < heights.length; i++) {
+    expect(heights[i]!).toBeGreaterThan(heights[i - 1]!);
+  }
+  const fallback = prisms.resolve({
+    source: { type: 'landmark', kind: 'unknown', footprint: [3, 2], heightEnvelope: 1 },
+    view: { mode: 'isometric' },
+    attributes: { state: 'busy' },
+  });
+  expect(fallback.emissive).toBe(0);
+  expect(
+    prisms.resolve({
+      source: { type: 'landmark', kind: 'unknown', footprint: [3, 2], heightEnvelope: 1 },
+      view: { mode: 'isometric' },
+      attributes: { state: 'busy', lit: true },
+    }).emissive,
+  ).toBe(1);
+});
+
+it('resolves channels independently, prioritizes mapped color over container override, and handles edge values', () => {
   const world = compileWorldPack(externalPack());
   const resolve = (overrides: Partial<AssemblyRequest> = {}) =>
     world.resolve({
@@ -114,13 +208,16 @@ it('resolves channels independently and selects the geometry of the requested vi
       view: { mode: 'isometric' },
       ...overrides,
     });
-  const a = resolve({ attributes: { count: 2, growth: 0.5, hue: '#FF0000', on: true } });
+  // Mapped color channel wins over valid container appearance override.
+  const a = resolve({
+    attributes: { count: 2, growth: 0.5, hue: '#FF0000', on: true },
+    appearance: { accent: '#00FF00' },
+  });
   expect(a).toMatchObject({
     stage: 'low',
     scale: [3, 1, 1.5],
-    tint: [1, 0, 0],
+    accent: [1, 0, 0],
     emissive: 1,
-    ports: [],
   });
   expect(a.silhouette).toEqual({
     type: 'boxes',
@@ -129,6 +226,13 @@ it('resolves channels independently and selects the geometry of the requested vi
       { min: [2.25, 0, 0.75], max: [3, 0.5, 1.5] },
     ],
   });
+  // Invalid mapped color falls through to valid container appearance override.
+  expect(
+    resolve({
+      attributes: { hue: 'not-hex' },
+      appearance: { accent: '#0000ff' },
+    }).accent,
+  ).toEqual([0, 0, 1]);
   expect(resolve({ detail: 'coarse', attributes: { growth: 0.5 } }).silhouette).toEqual({
     type: 'boxes',
     boxes: [{ min: [0, 0, 0], max: [3, 1, 1.5] }],
@@ -144,10 +248,11 @@ it('resolves channels independently and selects the geometry of the requested vi
     Object.create({ count: 10, hue: '#ffffff' }) as Record<string, number>,
     { growth: NaN },
   );
-  expect(resolve({ attributes: inherited, appearance: { accent: '#0000ff' } })).toMatchObject({
+  const inheritedAppearance = Object.create({ accent: '#ff00ff' }) as { accent?: string };
+  expect(resolve({ attributes: inherited, appearance: inheritedAppearance })).toMatchObject({
     scale: [3, 1, 3],
     stage: 'low',
-    tint: [0, 0, 1],
+    accent: Prisms.palettes.dark.accent.slice(0, 3),
     emissive: 0,
   });
   expect(
@@ -158,7 +263,7 @@ it('resolves channels independently and selects the geometry of the requested vi
   ).toMatchObject({
     stage: 'tall',
     scale: [3, 1, 3],
-    tint: Prisms.palettes.dark.accent.slice(0, 3),
+    accent: Prisms.palettes.dark.accent.slice(0, 3),
     emissive: 0,
   });
   expect(resolve({ source: { ...SOURCE, type: 'landmark', kind: 'alternate' } }).variant).toBe(
@@ -167,9 +272,10 @@ it('resolves channels independently and selects the geometry of the requested vi
   expect(resolve({ source: { ...SOURCE, type: 'landmark', kind: 'toString' } }).variant).toBe(
     'asymmetric',
   );
+  expect(readAttribute(null as unknown as undefined, 'count')).toBeUndefined();
 });
 
-it('uses the ports from the snapshot, even an empty array or elevation above its Float32 envelope', () => {
+it('aligns snapshot ports and resolved placed recipes without injecting authored ports', () => {
   const world = compileWorldPack(Prisms);
   for (const offset of [-1e6, 1e6]) {
     const scene = buildFlatScene({ origin: { u: offset, v: -offset } });
@@ -185,29 +291,30 @@ it('uses the ports from the snapshot, even an empty array or elevation above its
     const snapshot = packScene(input);
     const ports = snapshot.nodes.find(({ id }) => id === wide.id)!.ports;
     const plan = world.resolve({
-      source: { ...SOURCE, ports },
+      source: SOURCE,
       view: { mode: 'plan' },
       attributes: wide.attributes ?? {},
     });
-    const port = plan.ports[0]!;
+    expect(plan).toMatchObject({ footprint: [3, 1], scale: [3, 1, 1] });
+    const port = ports[0]!;
     expect(port).toMatchObject({ u: 0.5, v: 0, z: 0 });
     const points = scene.routes[route]!.points;
     expect(scene.edges[route]!.source.entityId === wide.id ? points[0] : points.at(-1)).toEqual({
       u: placement.u + port.u,
       v: placement.v + port.v,
     });
+    expect(snapshot.landmarks[0]!.ports).toEqual([]);
     expect(
       world.resolve({
         source: {
-          ...SOURCE,
           type: 'landmark',
           kind: 'unknown',
           footprint: [3, 2],
-          ports: snapshot.landmarks[0]!.ports,
+          heightEnvelope: 3,
         },
         view: { mode: 'plan' },
       }),
-    ).toMatchObject({ variant: 'landmark', ports: [], footprint: [3, 2] });
+    ).toMatchObject({ variant: 'landmark', footprint: [3, 2] });
   }
   const height = 1 + 2 ** -26;
   const port: Port = { id: ' ', side: 'uMax', u: 1, v: 0, z: height };
@@ -223,17 +330,17 @@ it('uses the ports from the snapshot, even an empty array or elevation above its
     ),
   }).landmarks.find((item) => item.id === id)!.ports;
   for (const mode of ['isometric', 'plan'] as const) {
-    const { ports } = world.resolve({
+    const resolved = world.resolve({
       source: {
         type: 'landmark',
         kind: 'unknown',
         footprint: [1, 1],
         heightEnvelope: Math.fround(height),
-        ports: worldPorts,
       },
       view: { mode },
       attributes: { metric: 0 },
     });
+    expect(resolved.variant).toBe('landmark');
     const camera = createViewportCamera({
       mode,
       widthCss: 128,
@@ -242,16 +349,82 @@ it('uses the ports from the snapshot, even an empty array or elevation above its
       centerU: 1e6,
       centerV: -1e6,
     });
-    const center = camera.project(1e6 + ports[0]!.u + 1 / 64, -1e6, 5 + ports[0]!.z, {
+    const center = camera.project(1e6 + worldPorts[0]!.u + 1 / 64, -1e6, 5 + worldPorts[0]!.z, {
       x: 0,
       y: 0,
     });
     expect(center).toEqual(camera.project(1e6 + 1 + 1 / 64, -1e6, 5 + height, { x: 0, y: 0 }));
-    expect(ports).toEqual([port]);
+    expect(worldPorts).toEqual([port]);
   }
 });
 
-it('rejects invalid declarations before delivering any catalog or templates', () => {
+it('prevents delimiter collisions, isolates independent packs, and freezes exported catalogs', () => {
+  const base = externalPack();
+  const variant = base.assemblies[0]!.variants[0]!;
+  const colliding = compileWorldPack({
+    ...base,
+    assemblies: [
+      { id: 'a/b', variants: [{ ...variant, id: 'c' }] },
+      { id: 'a', variants: [{ ...variant, id: 'b/c' }] },
+    ],
+    node: { assembly: 'a/b', variant: 'c' },
+    landmarkFallback: { assembly: 'a', variant: 'b/c' },
+    landmarks: {},
+  });
+  expect(colliding.specimens).toHaveLength(4);
+  expect(new Set(colliding.specimens.map((s) => s.id)).size).toBe(4);
+  expect(colliding.specimens.map((s) => s.id)).toContain('a%2Fb/c/low/3/1');
+  expect(colliding.specimens.map((s) => s.id)).toContain('a/b%2Fc/low/3/1');
+
+  // Independent packs with identical local IDs and input mutation after compile do not interfere.
+  const mutableAlbedo = Uint8Array.of(255, 0, 0, 255);
+  const mutablePalette: SrgbColor = [0.2, 0.4, 0.6, 1];
+  const mutablePack: WorldPack = {
+    ...base,
+    id: 'shared-name',
+    palettes: {
+      dark: { ...Prisms.palettes.dark, accent: mutablePalette },
+      light: { ...Prisms.palettes.light },
+    },
+    materials: {
+      tileWidth: 1,
+      tileHeight: 1,
+      tiles: [{ id: 'red', albedo: mutableAlbedo, masks: Uint8Array.of(0, 0) }],
+    },
+  };
+  const first = compileWorldPack(mutablePack);
+  const second = compileWorldPack({ ...base, id: 'shared-name' });
+  mutableAlbedo[0] = 0;
+  (mutablePalette as unknown as number[])[0] = 0.9;
+  expect(first.atlas.albedo[0]).toBe(255);
+  expect(first.resolve({ source: SOURCE, view: { mode: 'plan' } }).accent).toEqual([0.2, 0.4, 0.6]);
+  expect(second.resolve({ source: SOURCE, view: { mode: 'plan' } }).accent).toEqual(
+    Prisms.palettes.dark.accent.slice(0, 3),
+  );
+
+  // Built-in Prisms and compiled catalog/styles are frozen against runtime mutation.
+  expect(Object.isFrozen(Prisms)).toBe(true);
+  expect(Object.isFrozen(Prisms.palettes.dark.background)).toBe(true);
+  const prisms = compileWorldPack(Prisms);
+  const item = prisms.specimens[0]!;
+  expect(Object.isFrozen(prisms.specimens)).toBe(true);
+  expect(Object.isFrozen(item)).toBe(true);
+  expect(Object.isFrozen(item.footprint)).toBe(true);
+  expect(Object.isFrozen(item.ports)).toBe(true);
+  expect(Object.isFrozen(item.ports[0])).toBe(true);
+  expect(Object.isFrozen(item.roles)).toBe(true);
+  const style = prisms.fieldStyle({ mode: 'isometric', cellPitchCss: 24 });
+  expect(Object.isFrozen(style)).toBe(true);
+  expect(Object.isFrozen(style.outline.color)).toBe(true);
+  expect(() => {
+    (item.footprint as unknown as number[])[0] = 999;
+  }).toThrow(TypeError);
+  expect(() => {
+    (item.ports[0] as unknown as { u: number }).u = 777;
+  }).toThrow(TypeError);
+});
+
+it('rejects invalid declarations, atlas inputs, and runtime resolve/fieldStyle arguments with RangeError', () => {
   const pack = externalPack();
   const assembly = pack.assemblies[0]!;
   const variant = assembly.variants[0]!;
@@ -271,6 +444,7 @@ it('rejects invalid declarations before delivering any catalog or templates', ()
     expect(() => compile({ stages: [{ ...low, boxes: [{ ...box, ...patch }] }] })).toThrow(error);
   }
   expect(() => compile({ stages: [{ ...low, boxes: [] }] })).toThrow(/nonempty.*low/);
+  expect(() => compile({ stages: [{ ...low, boxes: new Array(1) }] })).toThrow(RangeError);
   expect(() => compile({ stages: [low, { ...low, id: 'out-of-order' }] })).toThrow(
     /threshold.*out-of-order/,
   );
@@ -282,7 +456,15 @@ it('rejects invalid declarations before delivering any catalog or templates', ()
       ],
     }),
   ).toThrow(/duplicate channel/);
+  expect(() =>
+    compile({ channels: null as unknown as NonNullable<AssemblyVariant['channels']> }),
+  ).toThrow(RangeError);
+  expect(() => compile({ coarseMaterial: 'missing' })).toThrow(/Unknown material.*missing/);
+  expect(() => compile({ planMaterial: 'missing' })).toThrow(/Unknown material.*missing/);
   expect(() => compile({ sizes: [{ footprint: [1, 1], heightEnvelope: 2 ** 128 }] })).toThrow(
+    /envelope.*asymmetric\/1×1/,
+  );
+  expect(() => compile({ sizes: [{ footprint: [1, 1], heightEnvelope: 2 ** 32 + 1 }] })).toThrow(
     /envelope.*asymmetric\/1×1/,
   );
   expect(() => compile({ sizes: [{ footprint: [1, 1], heightEnvelope: 1e-50 }] })).toThrow(
@@ -301,109 +483,322 @@ it('rejects invalid declarations before delivering any catalog or templates', ()
         },
       ],
     }),
-  ).toThrow(/port .*off-edge/);
+  ).toThrow(RangeError);
+  expect(() =>
+    compile({
+      sizes: [
+        {
+          footprint: [1, 1],
+          heightEnvelope: 1,
+          ports: [{ id: 'too-tall', side: 'uMin', u: 0, v: 0, z: 1.5 }],
+        },
+      ],
+    }),
+  ).toThrow(/height of port "too-tall"/);
+  expect(() =>
+    compile({
+      sizes: [
+        {
+          footprint: [1, 1],
+          heightEnvelope: 1,
+          ports: [{ id: '', side: 'uMin', u: 0, v: 0, z: 0 }],
+        },
+      ],
+    }),
+  ).toThrow(/port\.id of specimen/);
+  expect(() =>
+    compile({
+      sizes: [{ footprint: [1, 1], heightEnvelope: 1, ports: new Array<Port>(1) }],
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    compile({
+      sizes: [{ footprint: [1, 1], heightEnvelope: 1, ports: null as unknown as Port[] }],
+    }),
+  ).toThrow(RangeError);
+
+  const missing = null as unknown as WorldPack['node'];
+  expect(() => compileWorldPack(null as unknown as WorldPack)).toThrow(RangeError);
   expect(() =>
     compileWorldPack({ ...pack, node: { assembly: 'missing', variant: 'missing' } }),
   ).toThrow(/Unknown variant/);
-});
-
-it('validates authored tables, variant assignments and renderable catalog heights before compiling', () => {
-  const pack = externalPack();
-  const assembly = pack.assemblies[0]!;
-  const variant = assembly.variants[0]!;
-  const size = { footprint: [1, 1], heightEnvelope: 3e38 } as const;
-  const withSize = (input: (typeof variant.sizes)[number], stages = variant.stages): WorldPack => ({
-    ...pack,
-    assemblies: [
-      { ...assembly, variants: [{ ...variant, sizes: [input], stages }, assembly.variants[1]!] },
-    ],
-  });
-  const missing = null as unknown as WorldPack['node'];
   expect(() => compileWorldPack({ ...pack, node: missing })).toThrow(/Unknown variant.*node/);
+  expect(() =>
+    compileWorldPack({ ...pack, node: Object.create(pack.node) as WorldPack['node'] }),
+  ).toThrow(RangeError);
+  expect(() =>
+    compileWorldPack({
+      ...pack,
+      node: { assembly: { toJSON: () => 'shape/kit' } as unknown as string, variant: 'asymmetric' },
+    }),
+  ).toThrow(RangeError);
   expect(() => compileWorldPack({ ...pack, landmarkFallback: missing })).toThrow(
     /Unknown variant.*fallback/,
   );
   expect(() => compileWorldPack({ ...pack, landmarks: { incomplete: missing } })).toThrow(
     /Unknown variant.*incomplete/,
   );
-  expect(() => compileWorldPack(withSize({ ...size, ports: new Array<Port>(1) }))).toThrow(
-    /Invalid row.*ports.*specimen/,
-  );
-  expect(() => compileWorldPack(withSize(size))).toThrow(/Projected height.*specimen/);
-  const smallStage = [{ ...variant.stages[0]!, boxes: [variant.stages[0]!.boxes[0]!] }];
-  const valid = compileWorldPack(withSize(size, smallStage));
-  expect(
-    valid.resolve({
-      source: { type: 'specimen', id: valid.specimens[0]!.id },
-      view: { mode: 'isometric' },
-    }).scale[2],
-  ).toBe(Math.fround(size.heightEnvelope));
   expect(() =>
-    compileWorldPack(
-      withSize(
-        { ...size, ports: [{ id: 'too-high', side: 'uMin', u: 0, v: 0.5, z: 3e38 }] },
-        smallStage,
-      ),
-    ),
-  ).toThrow(/Projected height.*port "too-high"/);
+    compileWorldPack({
+      ...pack,
+      landmarks: 123 as unknown as NonNullable<WorldPack['landmarks']>,
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    compileWorldPack({
+      ...pack,
+      palettes: {
+        ...pack.palettes,
+        dark: { ...pack.palettes.dark, hairline: [1, 1, 1, 0.5] },
+      },
+    }),
+  ).toThrow(/alpha must be 1/);
+  expect(() =>
+    compileWorldPack({
+      ...pack,
+      palettes: Object.create(pack.palettes) as WorldPack['palettes'],
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    compileWorldPack({
+      ...pack,
+      field: {
+        ...pack.field,
+        hairline: { ...pack.field.hairline, modes: null as unknown as readonly ['isometric'] },
+      },
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    compileWorldPack({
+      ...pack,
+      field: { ...pack.field, contact: { widthCss: 1, radiusWorld: 0 } },
+    }),
+  ).toThrow(/radiusWorld/);
+  expect(() =>
+    compileWorldPack({
+      ...pack,
+      materials: {
+        ...pack.materials,
+        tiles: [{ ...pack.materials.tiles[0]!, tintSource: 'bogus' as 'accent' }],
+      },
+    }),
+  ).toThrow(/tintSource/);
 
+  // Internal createMaterialAtlas validation.
+  expect(() =>
+    createMaterialAtlas({
+      tileWidth: 1,
+      tileHeight: 1,
+      tiles: [{ id: 'a', albedo: Uint8Array.of(255, 255, 255, 254), masks: Uint8Array.of(0, 0) }],
+    }),
+  ).toThrow(/opaque/);
+  expect(() =>
+    createMaterialAtlas({
+      tileWidth: 1,
+      tileHeight: 1,
+      tiles: [
+        {
+          id: 'a',
+          albedo: new Uint8ClampedArray(4) as unknown as Uint8Array,
+          masks: Uint8Array.of(0, 0),
+        },
+      ],
+    }),
+  ).toThrow(RangeError);
+  expect(() => createMaterialAtlas({ tileWidth: 0, tileHeight: 1, tiles: [] })).toThrow(RangeError);
+
+  // Runtime resolve() and fieldStyle() validation.
   const world = compileWorldPack(pack);
-  const source = { ...SOURCE, heightEnvelope: 3e38 };
-  const attributes = { count: 10 };
-  expect(() => world.resolve({ source, view: { mode: 'isometric' }, attributes })).toThrow(
-    /Projected height.*tall/,
-  );
-  expect(
+  expect(() =>
+    world.resolve({ source: { type: 'specimen', id: 'missing' }, view: { mode: 'plan' } }),
+  ).toThrow(/Unknown specimen/);
+  expect(() =>
     world.resolve({
-      source,
+      source: { type: 'specimen', id: world.specimens[0]!.id, lit: 'yes' as unknown as boolean },
+      view: { mode: 'plan' },
+    }),
+  ).toThrow(/lit/);
+  expect(() => world.resolve({ source: SOURCE, view: { mode: 'bogus' as 'plan' } })).toThrow(
+    /view mode/,
+  );
+  expect(() =>
+    world.resolve({ source: SOURCE, view: { mode: 'plan', theme: 'toString' as 'dark' } }),
+  ).toThrow(/view theme/);
+  expect(() =>
+    world.resolve({
+      source: SOURCE,
+      view: { mode: 'plan', monochrome: 'yes' as unknown as boolean },
+    }),
+  ).toThrow(/monochrome/);
+  expect(() => world.fieldStyle({ mode: 'isometric', cellPitchCss: Number.NaN })).toThrow(
+    /cellPitchCss/,
+  );
+  expect(() => world.fieldStyle({ mode: 'isometric', cellPitchCss: -1 })).toThrow(/cellPitchCss/);
+  expect(() =>
+    world.resolve({
+      source: { ...SOURCE, type: 'bogus' as 'node' },
+      view: { mode: 'plan' },
+    }),
+  ).toThrow(/source type/);
+  expect(() =>
+    world.resolve({
+      source: { type: 'landmark', kind: '', footprint: [1, 1], heightEnvelope: 1 },
+      view: { mode: 'plan' },
+    }),
+  ).toThrow(/landmark kind/);
+  expect(() =>
+    world.resolve({ source: SOURCE, view: { mode: 'plan' }, detail: 'bogus' as 'full' }),
+  ).toThrow(/detail/);
+  expect(() =>
+    world.resolve({
+      source: SOURCE,
+      view: { mode: 'plan' },
+      attributes: null as unknown as Record<string, number>,
+    }),
+  ).toThrow(/attributes/);
+  expect(() =>
+    world.resolve({
+      source: { ...SOURCE, heightEnvelope: -1 },
       view: { mode: 'isometric' },
-      attributes: { ...attributes, growth: 0.5 },
-    }).scale[2],
-  ).toBe(Math.fround(Math.fround(3e38) * 0.5));
-  expect(world.resolve({ source, view: { mode: 'plan' }, attributes }).scale[2]).toBe(1);
+    }),
+  ).toThrow(/envelope/);
+  expect(() =>
+    world.resolve({
+      source: { ...SOURCE, heightEnvelope: 2 ** 32 + 1 },
+      view: { mode: 'isometric' },
+    }),
+  ).toThrow(/envelope/);
+
+  // Negative zero is normalized to positive zero.
+  const negZeroPack = compileWorldPack({
+    ...pack,
+    palettes: {
+      dark: { ...pack.palettes.dark, background: [-0, 0, 0, 1] },
+      light: pack.palettes.light,
+    },
+    assemblies: [
+      {
+        id: 'zero',
+        variants: [
+          {
+            ...variant,
+            id: 'v',
+            sizes: [
+              {
+                footprint: [1, 1],
+                heightEnvelope: 1,
+                ports: [{ id: 'p', side: 'vMin', u: -0, v: -0, z: -0 }],
+              },
+            ],
+            stages: [
+              {
+                id: 's',
+                threshold: -0,
+                boxes: [{ min: [-0, -0, -0], max: [1, 1, 1], material: 'red' }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    node: { assembly: 'zero', variant: 'v' },
+    landmarkFallback: { assembly: 'zero', variant: 'v' },
+    landmarks: {},
+  });
+  expect(Object.is(negZeroPack.fieldStyle({ mode: 'plan' }).background[0], 0)).toBe(true);
+  expect(Object.is(negZeroPack.specimens[0]!.ports[0]!.z, 0)).toBe(true);
 });
 
-function linear(channel: number): number {
-  return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+function luminanceFromSrgb(color: SrgbColor | readonly number[]): number {
+  return (
+    0.2126 * srgbToLinear(color[0]) +
+    0.7152 * srgbToLinear(color[1]) +
+    0.0722 * srgbToLinear(color[2])
+  );
 }
 
-function luminance(color: SrgbColor | readonly number[]): number {
-  return 0.2126 * linear(color[0]) + 0.7152 * linear(color[1]) + 0.0722 * linear(color[2]);
-}
-
-it('keeps structural faces and guides legible on both fields, also in monochrome', () => {
+it('keeps structural faces and guides >= 3:1 against both fields using actual atlas bytes, including monochrome', () => {
   const world = compileWorldPack(Prisms);
+  const { width, albedo, masks, materials } = world.atlas;
+  const materialCorner = (id: string) => {
+    const region = materials.find((entry) => entry.id === id)!;
+    const pixel = region.y * width + region.x;
+    return {
+      albedoLinear: [
+        srgbToLinear(albedo[pixel * 4]! / 255),
+        srgbToLinear(albedo[pixel * 4 + 1]! / 255),
+        srgbToLinear(albedo[pixel * 4 + 2]! / 255),
+      ] as const,
+      tintMask: masks[pixel * 2]! / 255,
+    };
+  };
+  const visibleLightFactors = [0.4, 0.4 + 0.6 / Math.sqrt(6), 0.4 + 1.2 / Math.sqrt(6)];
+
   for (const theme of ['dark', 'light'] as const) {
     for (const monochrome of [false, true]) {
-      const result = world.resolve({
+      const view = { mode: 'isometric' as const, theme, monochrome };
+      const style = world.fieldStyle({ ...view, cellPitchCss: 12 });
+      const full = world.resolve({
         source: SOURCE,
-        view: { mode: 'isometric', theme, monochrome, cellPitchCss: 12 },
+        view,
+        detail: 'full',
         appearance: { accent: '#ff00cc' },
       });
-      const { style } = result;
-      const structural = result.parts.find(({ material }) => material === 'structure')!;
+      const coarse = world.resolve({
+        source: SOURCE,
+        view,
+        detail: 'coarse',
+        appearance: { accent: '#ff00cc' },
+      });
+      const structuralParts = [
+        full.parts.find(({ material }) => material === 'structure')!,
+        coarse.parts.find(({ material }) => material === 'indicator')!,
+      ];
       for (const backdrop of [style.background, style.field]) {
+        const bgLum = luminanceFromSrgb(backdrop);
+        const faceLuminances = structuralParts.flatMap((part) => {
+          const texel = materialCorner(part.material);
+          const linearTint = part.tint.map(srgbToLinear);
+          const baseLum =
+            0.2126 *
+              (texel.albedoLinear[0] * (1 - texel.tintMask) +
+                texel.albedoLinear[0] * linearTint[0]! * texel.tintMask) +
+            0.7152 *
+              (texel.albedoLinear[1] * (1 - texel.tintMask) +
+                texel.albedoLinear[1] * linearTint[1]! * texel.tintMask) +
+            0.0722 *
+              (texel.albedoLinear[2] * (1 - texel.tintMask) +
+                texel.albedoLinear[2] * linearTint[2]! * texel.tintMask);
+          return visibleLightFactors.map((light) => light * baseLum);
+        });
         for (const brightness of [
-          luminance(style.outline.color),
-          luminance(style.hairline!.color),
-          ...[0.4, 0.4 + 0.6 / Math.sqrt(6), 0.4 + 1.2 / Math.sqrt(6)].map(
-            (light) => light * luminance(structural.tint),
-          ),
+          luminanceFromSrgb(style.outline.color),
+          luminanceFromSrgb(style.hairline!.color),
+          ...faceLuminances,
         ]) {
-          const background = luminance(backdrop);
           expect(
-            (Math.max(background, brightness) + 0.05) / (Math.min(background, brightness) + 0.05),
+            (Math.max(bgLum, brightness) + 0.05) / (Math.min(bgLum, brightness) + 0.05),
           ).toBeGreaterThanOrEqual(3);
         }
       }
       if (monochrome) {
-        for (const [r, g, b] of [result.tint, structural.tint, style.field, style.contact.color]) {
+        for (const [r, g, b] of [
+          full.accent,
+          ...full.parts.map((part) => part.tint),
+          style.background,
+          style.field,
+          style.outline.color,
+          style.hairline!.color,
+          style.contact.color,
+        ]) {
           expect(r).toBe(g);
           expect(r).toBe(b);
         }
       }
-      expect(world.fieldStyle({ mode: 'isometric', cellPitchCss: 11.999 }).hairline).toBeNull();
-      expect(world.fieldStyle({ mode: 'plan', cellPitchCss: 32 }).hairline).toBeNull();
+      expect(world.fieldStyle({ ...view, cellPitchCss: 11.999 }).hairline).toBeNull();
+      expect(
+        world.fieldStyle({ mode: 'plan', theme, monochrome, cellPitchCss: 32 }).hairline,
+      ).toBeNull();
     }
   }
 });
@@ -420,7 +815,7 @@ it('keeps the atlas independent of 500 distinct tints, palettes and indicator st
       appearance: { accent: '#' + (i * 5911).toString(16).padStart(6, '0') },
       attributes: { lit: i % 2 === 0 },
     });
-    seen.add(result.tint.join());
+    seen.add(result.accent.join());
   }
   expect(seen.size).toBe(500);
   expect(pack.atlas.albedo).toEqual(bytes);

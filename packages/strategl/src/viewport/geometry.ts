@@ -17,13 +17,6 @@ export interface WorldPoint {
 // In units of the equivalent plan-cell side (half the isometric tile width).
 export const ISO_HEIGHT: number = Math.sqrt(3 / 2);
 
-export function fitsVolumeHeight(height: number, high: number = Math.fround(height)): boolean {
-  return (
-    Number.isFinite(Math.fround(ISO_HEIGHT * height)) &&
-    Number.isFinite(Math.fround(Math.fround(ISO_HEIGHT) * high))
-  );
-}
-
 export function nonnegative(value: number, field: string): number {
   if (finite(value, field) < 0) {
     throw new RangeError(`Negative ${field}`);

@@ -1,15 +1,36 @@
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type { ShaderSource } from './webgl-resources.js';
 
-const viewUniforms = ['u_css', 'u_origin', 'u_originResidual', 'u_zoom', 'u_iso'] as const;
-type ViewUniform = (typeof viewUniforms)[number];
+export type ViewUniform = 'u_css' | 'u_origin' | 'u_originResidual' | 'u_zoom' | 'u_iso';
 
-const header = `#version 300 es
+export type GroundUniform = ViewUniform | 'u_color';
+export type VolumeUniform =
+  ViewUniform | 'u_depthScale' | 'u_depthShift' | 'u_albedo' | 'u_masks' | 'u_region';
+export type LineUniform =
+  | ViewUniform
+  | 'u_width'
+  | 'u_cssPerPixel'
+  | 'u_dash'
+  | 'u_dashPeriod'
+  | 'u_phasePerStep'
+  | 'u_color';
+export type ResolveUniform = 'u_linear' | 'u_alpha' | 'u_premultiply';
+
+const VIEW_UNIFORMS: readonly ViewUniform[] = [
+  'u_css',
+  'u_origin',
+  'u_originResidual',
+  'u_zoom',
+  'u_iso',
+];
+
+const HEADER = `#version 300 es
 precision highp float;
 precision highp int;
 `;
 
-const projection = `
+function projectionSnippet(): string {
+  return `
 uniform vec2 u_css;
 uniform vec2 u_origin;
 uniform vec2 u_originResidual;
@@ -45,349 +66,127 @@ vec2 quadCorner() {
   return vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);
 }
 `;
+}
 
-const colorFragment =
-  header +
-  `
-uniform vec4 u_color;
-out vec4 outColor;
-void main() { outColor = u_color; }
-`;
-
-export const groundShaders: ShaderSource<ViewUniform | 'u_color'> = {
-  name: 'ground',
-  uniforms: [...viewUniforms, 'u_color'],
-  vertex:
-    header +
-    projection +
-    `
+export function createGroundShaders(): ShaderSource<GroundUniform> {
+  return {
+    name: 'ground',
+    uniforms: [...VIEW_UNIFORMS, 'u_color'],
+    vertex:
+      HEADER +
+      projectionSnippet() +
+      `
 layout(location=0) in vec4 a_rect;
 void main() {
   vec2 p = a_rect.xy + quadCorner() * a_rect.zw;
   gl_Position = vec4(clipXY(projectPosition(vec3(p, 0.0))), 0.0, 1.0);
 }
 `,
-  fragment: colorFragment,
-};
-
-const transfer = `
-vec3 decodeSrgb(vec3 rgb) {
-  return mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)),
-    greaterThan(rgb, vec3(0.04045)));
+    fragment:
+      HEADER +
+      `
+uniform vec4 u_color;
+out vec4 outColor;
+void main() { outColor = u_color; }
+`,
+  };
 }
 
-vec3 encodeSrgb(vec3 rgb) {
-  return mix(12.92 * rgb, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055,
-    greaterThan(rgb, vec3(0.0031308)));
-}
-`;
-
-const wordMultiplication = `
-// Build the high and low words from 16-bit limbs.
-uvec2 multiplyWords(uint a, uint b) {
-  uint bottom = (a & 0xffffu) * (b & 0xffffu);
-  uint middle = (a >> 16u) * (b & 0xffffu) + (bottom >> 16u);
-  uint crossTerm = (a & 0xffffu) * (b >> 16u) + (middle & 0xffffu);
-  uint high = (a >> 16u) * (b >> 16u) + (middle >> 16u) + (crossTerm >> 16u);
-  return uvec2(high, (crossTerm << 16u) | (bottom & 0xffffu));
-}
-`;
-
-export const VOLUME_CLIP_W: number = 2 ** -16;
-export const VOLUME_DEPTH_UNIT: number = 2 ** -24;
-
-export const volumeShaders: ShaderSource<
-  | ViewUniform
-  | 'u_originTail'
-  | 'u_anchorHigh'
-  | 'u_anchorMiddle'
-  | 'u_anchorTail'
-  | 'u_depthScale'
-  | 'u_depthShift'
-  | 'u_albedo'
-  | 'u_masks'
-  | 'u_region'
-> = {
-  name: 'volume',
-  uniforms: [
-    ...viewUniforms,
-    'u_originTail',
-    'u_anchorHigh',
-    'u_anchorMiddle',
-    'u_anchorTail',
-    'u_depthScale',
-    'u_depthShift',
-    'u_albedo',
-    'u_masks',
-    'u_region',
-  ],
-  vertex:
-    header +
-    projection +
-    `
+export function createVolumeShaders(): ShaderSource<VolumeUniform> {
+  const hHi = Math.fround(ISO_HEIGHT);
+  const hLo = Math.fround(ISO_HEIGHT - hHi);
+  return {
+    name: 'volume',
+    uniforms: [...VIEW_UNIFORMS, 'u_depthScale', 'u_depthShift', 'u_albedo', 'u_masks', 'u_region'],
+    vertex:
+      HEADER +
+      projectionSnippet() +
+      `
 layout(location=0) in vec3 a_position;
 layout(location=1) in vec3 a_normal;
 layout(location=2) in vec2 a_uv;
 layout(location=3) in vec3 a_anchor;
-layout(location=4) in vec3 a_scale;
-layout(location=5) in vec4 a_tintEmissive;
-layout(location=6) in vec3 a_anchorLow;
-layout(location=7) in vec3 a_scaleLow;
-layout(location=8) in vec3 a_logScale;
-// Projected base high, low, tail and the unprojected base's tail.
-layout(location=9) in vec4 a_height;
-// Half-projected scale in three words, then the unprojected scale's third word.
-layout(location=10) in vec4 a_elevationScale;
-// Third words of the unprojected planar anchor and scale.
-layout(location=11) in vec4 a_horizontalTail;
-uniform vec2 u_originTail;
-uniform vec3 u_anchorHigh;
-uniform vec3 u_anchorMiddle;
-uniform vec3 u_anchorTail;
+layout(location=4) in vec3 a_anchorLow;
+layout(location=5) in vec3 a_scale;
+layout(location=6) in vec3 a_scaleLow;
+layout(location=7) in vec3 a_logScale;
+layout(location=8) in vec4 a_tintEmissive;
 uniform float u_depthScale;
-uniform vec3 u_depthShift;
+uniform vec2 u_depthShift;
 out vec3 v_normal;
 out vec2 v_uv;
 flat out vec4 v_tintEmissive;
 flat out vec3 v_logScale;
 
-const float CLIP_W = ${VOLUME_CLIP_W};
-const float DEPTH_UNIT = ${VOLUME_DEPTH_UNIT};
-const float PRECISE_HEIGHT = 1073741824.0;
-const float H_MIDDLE = ${Math.fround(ISO_HEIGHT - Math.fround(ISO_HEIGHT))};
-const float H_TAIL = ${ISO_HEIGHT - Math.fround(ISO_HEIGHT) - Math.fround(ISO_HEIGHT - Math.fround(ISO_HEIGHT))};
+const float H_HI = ${hHi};
+const float H_LO = ${hLo};
 
-struct SplitPosition { vec2 high; vec2 middle; vec2 tail; };
-
-SplitPosition addPosition(SplitPosition a, SplitPosition b) {
-  vec2 high = a.high + b.high;
-  vec2 middle = a.middle + b.middle;
-  vec2 highError = sumError(a.high, b.high, high);
-  vec2 carry = highError + middle;
-  vec2 leading = high + carry;
-  vec2 leadingError = sumError(high, carry, leading);
-  vec2 residual = sumError(highError, middle, carry)
-    + sumError(a.middle, b.middle, middle) + (a.tail + b.tail);
-  vec2 trailing = leadingError + residual;
-  return SplitPosition(leading, trailing, sumError(leadingError, residual, trailing));
+vec2 twoSum(float a, float b) {
+  float s = a + b;
+  float bb = s - a;
+  return vec2(s, (a - (s - bb)) + (b - bb));
 }
 
-SplitPosition scalePosition(SplitPosition position, float factor) {
-  return SplitPosition(position.high * factor, position.middle * factor, position.tail * factor);
+vec2 ddAdd(vec2 a, vec2 b) {
+  vec2 s = twoSum(a.x, b.x);
+  return twoSum(s.x, s.y + (a.y + b.y));
 }
 
-vec3 multiplicationError(vec3 a, vec3 b, vec3 product) {
+vec3 mulError3(vec3 a, vec3 b, vec3 p) {
   vec3 hiA = uintBitsToFloat(floatBitsToUint(a) & uvec3(0xfffff000u));
   vec3 hiB = uintBitsToFloat(floatBitsToUint(b) & uvec3(0xfffff000u));
   vec3 loA = a - hiA;
   vec3 loB = b - hiB;
-  return ((hiA * hiB - product + loA * hiB) + hiA * loB) + loA * loB;
+  return ((hiA * hiB - p + loA * hiB) + hiA * loB) + loA * loB;
 }
 
-SplitPosition multiplyHeight(vec3 words, float factor) {
-  vec3 products = words * factor;
-  vec3 errors = multiplicationError(words, vec3(factor), products);
-  return addPosition(SplitPosition(products.xx, errors.xx, vec2(0.0)),
-    SplitPosition(products.yy, errors.yy, products.zz + errors.zz));
+float mulError1(float a, float b, float p) {
+  float hiA = uintBitsToFloat(floatBitsToUint(a) & 0xfffff000u);
+  float hiB = uintBitsToFloat(floatBitsToUint(b) & 0xfffff000u);
+  float loA = a - hiA;
+  float loB = b - hiB;
+  return ((hiA * hiB - p + loA * hiB) + hiA * loB) + loA * loB;
 }
 
-float leadingWord(SplitPosition value) {
-  return value.high.x != 0.0 ? value.high.x
-    : value.middle.x != 0.0 ? value.middle.x : value.tail.x;
-}
-
-int heightExponent(SplitPosition value) {
-  float top = leadingWord(value);
-  uint bits = floatBitsToUint(abs(top));
-  int exponent = int((bits >> 23u) & 255u) - 127;
-  if ((bits & 0x7fffffu) == 0u && top == value.high.x &&
-    sign(top) * (value.middle.x + value.tail.x) < 0.0) exponent--;
-  return exponent;
-}
-
-SplitPosition roundHeightToFloat64(SplitPosition value) {
-  int exponent = heightExponent(value);
-  // At this magnitude the Float64 ULP would underflow the Float32 correction.
-  if (exponent < -73) return value;
-  float step = exp2(float(exponent - 52));
-  float ticks = roundEven(value.middle.x / step);
-  float middle = ticks * step;
-  float delta = value.middle.x - middle;
-  float remainder = delta + value.tail.x;
-  float error = sumError(vec2(delta), value.tail, vec2(remainder)).x;
-  float fraction = remainder / step;
-  float lower = floor(fraction);
-  float distance = fraction - lower;
-  // The Float32 leading word is an even multiple of a Float64 ULP.
-  float odd = mod(mod(ticks, 2.0) + mod(lower, 2.0), 2.0);
-  bool aboveHalf = distance > 0.5 || (distance == 0.5 &&
-    (error > 0.0 || (error == 0.0 && odd != 0.0)));
-  return SplitPosition(value.high, vec2(middle), vec2((lower + float(aboveHalf)) * step));
-}
-
-${wordMultiplication}
-
-uvec2 addWords64(uvec2 a, uvec2 b) {
-  uint low = a.x + b.x;
-  return uvec2(low, a.y + b.y + uint(low < a.x));
-}
-
-// Recover the exact 53-bit binary64 significand from its Float32 words.
-uvec2 heightWord(float value, int exponent) {
-  if (value == 0.0) return uvec2(0u);
-  uint bits = floatBitsToUint(abs(value));
-  int shift = int((bits >> 23u) & 255u) - 127 - exponent + 29;
-  uint word = (bits & 0x7fffffu) | 0x800000u;
-  uvec2 result;
-  if (shift < 0) result = uvec2(word >> uint(-shift), 0u);
-  else if (shift == 0) result = uvec2(word, 0u);
-  else if (shift < 32) result = uvec2(word << uint(shift), word >> uint(32 - shift));
-  else result = uvec2(0u, word << uint(shift - 32));
-  return value > 0.0 ? result : addWords64(~result, uvec2(1u, 0u));
-}
-
-uvec2 heightSignificand(SplitPosition value, int exponent, float direction) {
-  return addWords64(addWords64(heightWord(value.high.x * direction, exponent),
-    heightWord(value.middle.x * direction, exponent)), heightWord(value.tail.x * direction, exponent));
-}
-
-SplitPosition multiplyFloat64(SplitPosition a, SplitPosition b) {
-  float aSign = sign(leadingWord(a));
-  float bSign = sign(leadingWord(b));
-  int aExp = heightExponent(a);
-  int bExp = heightExponent(b);
-  if (aSign == 0.0 || bSign == 0.0) return SplitPosition(vec2(0.0), vec2(0.0), vec2(0.0));
-  if (aExp < -73 || bExp < -73 || aExp + bExp < -73) {
-    // At very small magnitudes Float32 residual underflow is subpixel.
-    return multiplyHeight(vec3(a.high.x, a.middle.x, a.tail.x), leadingWord(b));
-  }
-  uvec2 x = heightSignificand(a, aExp, aSign);
-  uvec2 y = heightSignificand(b, bExp, bSign);
-  uvec2 low = multiplyWords(x.x, y.x).yx;
-  uvec2 middle = addWords64(addWords64(uvec2(low.y, 0u),
-    multiplyWords(x.x, y.y).yx), multiplyWords(x.y, y.x).yx);
-  uvec2 high = addWords64(uvec2(middle.y, 0u), multiplyWords(x.y, y.y).yx);
-  // Keep the entire 106-bit product until rounding. Close midpoints cannot
-  // be distinguished by a truncated Float32 expansion of the product.
-  uint carry = (high.y >> 9u) & 1u;
-  uint shift = 20u + carry;
-  uvec2 mantissa = uvec2((middle.x >> shift) | (high.x << (32u - shift)),
-    (high.x >> shift) | (high.y << (32u - shift)));
-  uint roundBit = 1u << (shift - 1u);
-  bool sticky = low.x != 0u || (middle.x & (roundBit - 1u)) != 0u;
-  if ((middle.x & roundBit) != 0u && (sticky || (mantissa.x & 1u) != 0u)) {
-    mantissa = addWords64(mantissa, uvec2(1u, 0u));
-  }
-  float exponent = float(aExp + bExp + int(carry));
-  float direction = aSign * bSign;
-  return SplitPosition(
-    vec2(direction * float((mantissa.y << 3u) | (mantissa.x >> 29u)) * exp2(exponent - 23.0)),
-    vec2(direction * float((mantissa.x >> 5u) & 0xffffffu) * exp2(exponent - 47.0)),
-    vec2(direction * float(mantissa.x & 31u) * exp2(exponent - 52.0)));
-}
-
-SplitPosition projectFloat64Height(SplitPosition world) {
-  return multiplyFloat64(world, SplitPosition(vec2(0.5 * H), vec2(0.5 * H_MIDDLE), vec2(0.5 * H_TAIL)));
-}
-
-SplitPosition projectedElevation(float scaledZ, SplitPosition local) {
-  SplitPosition base = SplitPosition(0.5 * a_height.xx, 0.5 * a_height.yy, 0.5 * a_height.zz);
-  // A Float64 ULP remains subpixel at this magnitude even at maximum zoom.
-  bool tallLocal = abs(scaledZ) >= PRECISE_HEIGHT;
-  if (a_position.z == 0.0 || (!tallLocal && abs(a_anchor.z) < PRECISE_HEIGHT)) {
-    return addPosition(base, multiplyHeight(a_elevationScale.xyz, a_position.z));
-  }
-
-  SplitPosition absoluteBase = SplitPosition(a_anchor.zz, a_anchorLow.zz, vec2(a_height.w));
-  SplitPosition world = addPosition(absoluteBase, local);
-  SplitPosition rounded = roundHeightToFloat64(world);
-  // Match a camera focused on the rounded absolute surface. Retain relative
-  // detail only when the local elevation is smaller than the base's ULP.
-  if (heightExponent(local) < heightExponent(absoluteBase) - 52) {
-    SplitPosition error = addPosition(world, SplitPosition(-rounded.high, -rounded.middle, -rounded.tail));
-    if (error.high.x != 0.0 || error.middle.x != 0.0 || error.tail.x != 0.0) {
-      return addPosition(base, projectFloat64Height(local));
-    }
-  }
-  return projectFloat64Height(rounded);
-}
-
-SplitPosition diagonal(SplitPosition value) {
-  return addPosition(
-    SplitPosition(value.high.xx, value.middle.xx, value.tail.xx),
-    SplitPosition(-value.high.yy, -value.middle.yy, -value.tail.yy));
+vec2 ddMul(vec2 a, vec2 b) {
+  float p = a.x * b.x;
+  return twoSum(p, mulError1(a.x, b.x, p) + (a.x * b.y + a.y * b.x));
 }
 
 void main() {
   vec3 scaled = a_position * a_scale;
-  vec3 secondary = a_position * a_scaleLow;
-  vec3 productError = multiplicationError(a_position, a_scale, scaled);
-  vec2 planarTail = multiplicationError(a_position, a_scaleLow, secondary).xy
-    + a_position.xy * a_horizontalTail.zw;
-  SplitPosition planarOffset = scalePosition(addPosition(
-    SplitPosition(scaled.xy, productError.xy, vec2(0.0)),
-    SplitPosition(secondary.xy, planarTail, vec2(0.0))), CLIP_W);
-  SplitPosition anchor = addPosition(
-    scalePosition(SplitPosition(a_anchor.xy, a_anchorLow.xy, a_horizontalTail.xy), CLIP_W),
-    scalePosition(SplitPosition(-u_anchorHigh.xy, -u_anchorMiddle.xy, -u_anchorTail.xy), CLIP_W));
-  SplitPosition localZ = SplitPosition(scaled.zz, (productError + secondary).zz, vec2(0.0));
-  if (a_position.z != 0.0 && max(abs(a_anchor.z), abs(scaled.z)) >= PRECISE_HEIGHT) {
-    localZ = multiplyFloat64(SplitPosition(a_scale.zz, a_scaleLow.zz, vec2(a_elevationScale.w)),
-      SplitPosition(a_position.zz, vec2(0.0), vec2(0.0)));
-  }
+  vec3 scaledLow = mulError3(a_position, a_scale, scaled) + a_position * a_scaleLow;
+  vec2 localU = ddAdd(vec2(a_anchor.x, a_anchorLow.x), vec2(scaled.x, scaledLow.x));
+  vec2 localV = ddAdd(vec2(a_anchor.y, a_anchorLow.y), vec2(scaled.y, scaledLow.y));
+  vec2 localZ = ddAdd(vec2(a_anchor.z, a_anchorLow.z), vec2(scaled.z, scaledLow.z));
 
+  vec2 relU = ddAdd(vec2(u_origin.x, u_originResidual.x), localU);
+  vec2 relV = ddAdd(vec2(u_origin.y, u_originResidual.y), localV);
   vec2 projected;
-  SplitPosition camera = SplitPosition(u_origin, u_originResidual, u_originTail);
   if (u_iso) {
-    // Height cancels from the horizontal diagonal. Subtract the axes of each
-    // chart before adding potentially small local offsets to the camera terms.
-    SplitPosition horizontal = addPosition(diagonal(camera), diagonal(anchor));
-    horizontal = addPosition(horizontal, diagonal(planarOffset));
-    SplitPosition elevation = scalePosition(projectedElevation(scaled.z, localZ), CLIP_W);
-    SplitPosition vertical = addPosition(
-      scalePosition(camera, 0.5),
-      SplitPosition(-elevation.high, -elevation.middle, -elevation.tail));
-    vertical = addPosition(vertical, scalePosition(anchor, 0.5));
-    vertical = addPosition(vertical, scalePosition(planarOffset, 0.5));
-    vec2 screenHeight = (vertical.high + vertical.middle) + vertical.tail;
-    projected = vec2((horizontal.high.x + horizontal.middle.x) + horizontal.tail.x,
-      screenHeight.x + screenHeight.y);
+    vec2 dx = ddAdd(relU, -relV);
+    vec2 elev = ddMul(localZ, vec2(H_HI, H_LO));
+    vec2 dy = ddAdd(ddAdd(relU, -elev), ddAdd(relV, -elev));
+    projected = u_zoom * vec2(dx.x + dx.y, 0.5 * (dy.x + dy.y));
   } else {
-    SplitPosition relative = addPosition(camera, anchor);
-    relative = addPosition(relative, planarOffset);
-    projected = (relative.high + relative.middle) + relative.tail;
+    projected = u_zoom * vec2(relU.x + relU.y, relV.x + relV.y);
   }
-  // A shared power-of-two clip W leaves the projection unchanged and keeps
-  // off-screen vertices finite through the diagonal and viewport transforms.
-  vec2 screen = projected * ((u_zoom / u_css) * vec2(2.0, -2.0));
 
-  // Subtract the frame center in world units before applying the depth scale.
-  // Power-of-two scaling keeps the operands finite before they cancel.
-  SplitPosition depth = addPosition(
-    SplitPosition(a_anchor.zz * DEPTH_UNIT, a_anchorLow.zz * DEPTH_UNIT, vec2(a_height.w * DEPTH_UNIT)),
-    SplitPosition(-u_anchorHigh.zz * DEPTH_UNIT, -u_anchorMiddle.zz * DEPTH_UNIT, -u_anchorTail.zz * DEPTH_UNIT));
-  depth = addPosition(depth, scalePosition(localZ, DEPTH_UNIT));
-  depth = addPosition(depth, SplitPosition(u_depthShift.xx, u_depthShift.yy, u_depthShift.zz));
+  vec2 depth = ddAdd(u_depthShift, localZ);
   if (u_iso) {
-    SplitPosition xy = scalePosition(addPosition(anchor, planarOffset), DEPTH_UNIT / CLIP_W);
-    SplitPosition sum = addPosition(SplitPosition(xy.high.xx, xy.middle.xx, xy.tail.xx),
-      SplitPosition(xy.high.yy, xy.middle.yy, xy.tail.yy));
-    vec3 horizontal = vec3(sum.high.x, sum.middle.x, sum.tail.x);
-    SplitPosition heading = addPosition(multiplyHeight(horizontal, H), multiplyHeight(horizontal, H_MIDDLE));
-    depth = addPosition(depth, addPosition(heading, multiplyHeight(horizontal, H_TAIL)));
+    depth = ddAdd(depth, ddMul(ddAdd(localU, localV), vec2(H_HI, H_LO)));
   }
-  float clipDepth = ((depth.high.x + depth.middle.x) + depth.tail.x) * u_depthScale;
-  gl_Position = vec4(screen, -clipDepth, CLIP_W);
+  float clipDepth = (depth.x + depth.y) * u_depthScale;
+  gl_Position = vec4(clipXY(projected), -clipDepth, 1.0);
   v_normal = a_normal;
   v_uv = a_uv;
   v_tintEmissive = a_tintEmissive;
   v_logScale = a_logScale;
 }
 `,
-  fragment:
-    header +
-    transfer +
-    `
+    fragment:
+      HEADER +
+      `
 uniform highp sampler2D u_albedo;
 uniform highp sampler2D u_masks;
 uniform vec4 u_region;
@@ -399,11 +198,12 @@ flat in vec3 v_logScale;
 out vec4 outColor;
 
 vec3 transformedNormal(vec3 normal) {
-  bvec3 present = notEqual(normal, vec3(0.0));
+  vec3 magnitude = abs(normal);
+  bvec3 present = greaterThan(magnitude, vec3(0.0));
   uint components = uint(present.x) + uint(present.y) + uint(present.z);
   // An axis stays an axis under any positive diagonal scale.
   if (components <= 1u) return sign(normal);
-  vec3 exponent = mix(vec3(-1024.0), log2(abs(normal)) - v_logScale, present);
+  vec3 exponent = mix(vec3(-1024.0), log2(mix(vec3(1.0), magnitude, present)) - v_logScale, present);
   float largest = max(exponent.x, max(exponent.y, exponent.z));
   return normalize(sign(normal) * exp2(exponent - largest));
 }
@@ -412,15 +212,17 @@ void main() {
   vec2 uv = mix(u_region.xy, u_region.zw, clamp(v_uv, 0.0, 1.0));
   vec3 base = texture(u_albedo, uv).rgb;
   vec2 mask = texture(u_masks, uv).rg;
-  vec3 tinted = mix(base, base * decodeSrgb(v_tintEmissive.rgb), mask.r);
-  vec3 light = normalize(vec3(-1.0, -1.0, 2.0));
+  vec3 tinted = mix(base, base * v_tintEmissive.rgb, mask.r);
+  vec3 light = normalize(vec3(-1.0, 1.0, 2.0));
   float lit = u_iso ? 0.4 + 0.6 * max(0.0, dot(transformedNormal(v_normal), light)) : 1.0;
   outColor = vec4(clamp(tinted * (lit + mask.g * v_tintEmissive.a), 0.0, 1.0), 1.0);
 }
 `,
-};
+  };
+}
 
-const lineGeometry = `
+export function createLineShaders(): ShaderSource<LineUniform> {
+  const lineGeometry = `
 vec2 perpendicular(vec2 v) { return vec2(-v.y, v.x); }
 
 vec2 divider(vec2 along, vec2 neighbor) {
@@ -429,31 +231,22 @@ vec2 divider(vec2 along, vec2 neighbor) {
   return dot(neighbor, neighbor) > 0.0 && dot(sum, sum) > 1e-8 ? normalize(sum) : vec2(0.0);
 }
 `;
-
-export const lineShaders: ShaderSource<
-  | ViewUniform
-  | 'u_width'
-  | 'u_cssPerPixel'
-  | 'u_dash'
-  | 'u_dashPeriod'
-  | 'u_phasePerStep'
-  | 'u_color'
-> = {
-  name: 'polyline',
-  uniforms: [
-    ...viewUniforms,
-    'u_width',
-    'u_cssPerPixel',
-    'u_dash',
-    'u_dashPeriod',
-    'u_phasePerStep',
-    'u_color',
-  ],
-  vertex:
-    header +
-    projection +
-    lineGeometry +
-    `
+  return {
+    name: 'polyline',
+    uniforms: [
+      ...VIEW_UNIFORMS,
+      'u_width',
+      'u_cssPerPixel',
+      'u_dash',
+      'u_dashPeriod',
+      'u_phasePerStep',
+      'u_color',
+    ],
+    vertex:
+      HEADER +
+      projectionSnippet() +
+      lineGeometry +
+      `
 layout(location=0) in vec3 a_start;
 layout(location=1) in vec3 a_end;
 layout(location=2) in vec3 a_prev;
@@ -477,7 +270,14 @@ flat out vec2 v_endDivider;
 flat out vec2 v_runStart;
 flat out vec2 v_runEnd;
 
-${wordMultiplication}
+// Build the high and low words from 16-bit limbs.
+uvec2 multiplyWords(uint a, uint b) {
+  uint bottom = (a & 0xffffu) * (b & 0xffffu);
+  uint middle = (a >> 16u) * (b & 0xffffu) + (bottom >> 16u);
+  uint crossTerm = (a & 0xffffu) * (b >> 16u) + (middle & 0xffffu);
+  uint high = (a >> 16u) * (b >> 16u) + (middle >> 16u) + (crossTerm >> 16u);
+  return uvec2(high, (crossTerm << 16u) | (bottom & 0xffffu));
+}
 
 float prefixPhase(float steps) {
   const float WORD = 4294967296.0;
@@ -597,10 +397,10 @@ void main() {
   gl_Position = vec4(clipXY(anchor + offset), 0.0, 1.0);
 }
 `,
-  fragment:
-    header +
-    lineGeometry +
-    `
+    fragment:
+      HEADER +
+      lineGeometry +
+      `
 uniform vec2 u_css;
 uniform vec2 u_cssPerPixel;
 uniform vec4 u_color;
@@ -672,23 +472,29 @@ void main() {
   outColor = u_color * coverage;
 }
 `,
-};
+  };
+}
 
-export const resolveShaders: ShaderSource<'u_linear' | 'u_alpha' | 'u_premultiply'> = {
-  name: 'resolve',
-  uniforms: ['u_linear', 'u_alpha', 'u_premultiply'],
-  vertex:
-    header +
-    `
+export function createResolveShaders(): ShaderSource<ResolveUniform> {
+  return {
+    name: 'resolve',
+    uniforms: ['u_linear', 'u_alpha', 'u_premultiply'],
+    vertex:
+      HEADER +
+      `
 void main() {
   vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }
 `,
-  fragment:
-    header +
-    transfer +
-    `
+    fragment:
+      HEADER +
+      `
+vec3 encodeSrgb(vec3 rgb) {
+  return mix(12.92 * rgb, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055,
+    greaterThan(rgb, vec3(0.0031308)));
+}
+
 uniform highp sampler2D u_linear;
 uniform bool u_alpha;
 uniform bool u_premultiply;
@@ -705,4 +511,5 @@ void main() {
   }
 }
 `,
-};
+  };
+}

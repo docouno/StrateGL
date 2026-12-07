@@ -6,7 +6,9 @@ export function readAttribute(
   attributes: PackedAttributes | undefined,
   key: string,
 ): Scalar | undefined {
-  return attributes !== undefined && Object.hasOwn(attributes, key) ? attributes[key] : undefined;
+  return attributes !== null && typeof attributes === 'object' && Object.hasOwn(attributes, key)
+    ? attributes[key]
+    : undefined;
 }
 
 const structuralKeys = new Set([

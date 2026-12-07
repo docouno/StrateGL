@@ -1,30 +1,45 @@
 import type { Footprint, Port } from '../layout/model.js';
-import type { VolumeTemplate } from '../render/backend.js';
 import { indexPorts } from '../layout/validation.js';
-import { check } from './atlas.js';
-import type { AssemblyBox, AssemblyPoint } from './types.js';
+import type { VolumeTemplate } from '../render/backend.js';
+import type { AssemblyBox, AssemblyPoint, AssemblyScale } from './types.js';
+import { check, checkObject, forEachDense, normZero, own } from './validate.js';
 
-export const ASSEMBLY_ORIGIN: AssemblyPoint = Object.freeze([0, 0, 0]);
+export const ASSEMBLY_ORIGIN: AssemblyPoint = /* @__PURE__ */ Object.freeze([0, 0, 0]);
 const AXES = [0, 1, 2] as const;
+
+// Emit front-visible dimetric faces (+Z, +V, +U) before back faces (-V, -U, -Z)
+// for Early-Z rejection and deterministic depth tie-breaking on thin boxes.
 const BOX_FACES = [
   [2, 1, 0, 1],
-  [1, -1, 0, 2],
-  [0, -1, 1, 2],
   [1, 1, 0, 2],
   [0, 1, 1, 2],
+  [1, -1, 0, 2],
+  [0, -1, 1, 2],
   [2, -1, 0, 1],
 ] as const;
 
 export function copyFootprint(footprint: Footprint, context: string): Footprint {
-  check(
-    Array.isArray(footprint) &&
-      footprint.length === 2 &&
-      [footprint[0], footprint[1]].every(
-        (span) => Number.isInteger(span) && span > 0 && span <= 0xffffffff,
-      ),
-    `Invalid footprint in ${context}`,
-  );
-  return [footprint[0], footprint[1]];
+  if (
+    !Array.isArray(footprint) ||
+    footprint.length !== 2 ||
+    !Object.hasOwn(footprint, 0) ||
+    !Object.hasOwn(footprint, 1)
+  ) {
+    throw new RangeError(`Invalid footprint in ${context}`);
+  }
+  const u = footprint[0];
+  const v = footprint[1];
+  if (
+    !Number.isInteger(u) ||
+    u <= 0 ||
+    u > 0xffffffff ||
+    !Number.isInteger(v) ||
+    v <= 0 ||
+    v > 0xffffffff
+  ) {
+    throw new RangeError(`Invalid footprint in ${context}`);
+  }
+  return [u, v];
 }
 
 export function copyPorts(
@@ -34,30 +49,61 @@ export function copyPorts(
   maxHeight: number = Infinity,
 ): readonly Port[] {
   check(Array.isArray(ports), `Expected physical ports in ${context}`);
-  return Array.from(indexPorts(ports, u, v, context).values(), ({ id, side, u, v, z }) => {
+  if (ports.length === 0) {
+    return Object.freeze([]);
+  }
+  let indexed: Map<string, Port>;
+  try {
+    indexed = indexPorts(ports, u, v, context);
+  } catch (error) {
+    throw error instanceof RangeError
+      ? error
+      : new RangeError(error instanceof Error ? error.message : String(error));
+  }
+  const result: Port[] = [];
+  for (const { id, side, u: pu, v: pv, z } of indexed.values()) {
     check(z <= maxHeight, `Invalid height of port "${id}" in ${context}`);
-    return { id, side, u, v, z };
-  });
+    result.push(Object.freeze({ id, side, u: normZero(pu), v: normZero(pv), z: normZero(z) }));
+  }
+  return Object.freeze(result);
 }
 
-export function normalizedBox({ min, max, material }: AssemblyBox, context: string): AssemblyBox {
+export function normalizedBox(raw: AssemblyBox, context: string): AssemblyBox {
+  const box = checkObject(raw, context) as unknown as AssemblyBox;
+  const min = own(box, 'min');
+  const max = own(box, 'max');
+  const material = own(box, 'material');
   check(
     Array.isArray(min) &&
       min.length === 3 &&
       Array.isArray(max) &&
       max.length === 3 &&
-      AXES.every(
-        (i) =>
-          [min[i], max[i]].every(Number.isFinite) && min[i] >= 0 && min[i] < max[i] && max[i] <= 1,
-      ),
+      typeof material === 'string',
     `Invalid normalized box in ${context}`,
   );
-  const low: AssemblyPoint = [Math.fround(min[0]), Math.fround(min[1]), Math.fround(min[2])];
-  const high: AssemblyPoint = [Math.fround(max[0]), Math.fround(max[1]), Math.fround(max[2])];
-  check(
-    AXES.every((i) => low[i] < high[i]),
-    `Box collapses in Float32 in ${context}`,
-  );
+  const low: [number, number, number] = [0, 0, 0];
+  const high: [number, number, number] = [0, 0, 0];
+  const minValues: readonly unknown[] = min;
+  const maxValues: readonly unknown[] = max;
+  forEachDense(minValues, `${context}.min`, (value, i) => {
+    const upper = maxValues[i];
+    check(
+      Object.hasOwn(maxValues, i) &&
+        typeof value === 'number' &&
+        typeof upper === 'number' &&
+        Number.isFinite(value) &&
+        Number.isFinite(upper) &&
+        value >= 0 &&
+        value < upper &&
+        upper <= 1,
+      `Invalid normalized box in ${context}`,
+    );
+    const lo = normZero(Math.fround(value));
+    const hi = normZero(Math.fround(upper));
+    check(lo < hi, `Box collapses in Float32 in ${context}`);
+    low[i] = lo;
+    high[i] = hi;
+  });
   return { min: low, max: high, material };
 }
 
@@ -107,6 +153,6 @@ export function boxTemplate(boxes: readonly AssemblyBox[], flat = false): Volume
   return { vertices, indices };
 }
 
-export function scalePoint([u, v, z]: AssemblyPoint, scale: AssemblyPoint): AssemblyPoint {
+export function scalePoint([u, v, z]: AssemblyPoint, scale: AssemblyScale): AssemblyPoint {
   return [u * scale[0], v * scale[1], z * scale[2]];
 }

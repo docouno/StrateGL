@@ -3,6 +3,20 @@ import { expect, test } from '@playwright/test';
 import type { AssemblyPoint, WorldPack } from 'strategl';
 import { mountRenderer } from './renderer-fixture.js';
 
+function luminance(pixel: number[]): number {
+  return pixel.slice(0, 3).reduce((sum, code, i) => {
+    const channel = code / 255;
+    const linear = channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    return sum + linear * [0.2126, 0.7152, 0.0722][i]!;
+  }, 0);
+}
+
+function contrast(a: number[], b: number[]): number {
+  const x = luminance(a);
+  const y = luminance(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+
 test('uses the same WebGL backend for an external asymmetric pack and its CPU silhouette', async ({
   page,
 }) => {
@@ -53,6 +67,7 @@ test('uses the same WebGL backend for an external asymmetric pack and its CPU si
     };
     const pack = api.compileWorldPack(custom);
     lab.registerWorld(pack);
+    const specimen = pack.specimens[0]!;
     const draws = [];
     for (const [index, [view, detail]] of (
       [
@@ -62,7 +77,7 @@ test('uses the same WebGL backend for an external asymmetric pack and its CPU si
       ] as const
     ).entries()) {
       const result = pack.resolve({
-        source: { type: 'specimen', id: pack.specimens[0]!.id },
+        source: { type: 'specimen', id: specimen.id },
         detail,
         view: { mode: view, monochrome: true },
       });
@@ -108,7 +123,11 @@ test('uses the same WebGL backend for an external asymmetric pack and its CPU si
           return enter <= exit;
         });
       });
-      draws.push({ hits, colors: points.map(({ x, y }) => lab.pixel(x, y)), ports: result.ports });
+      draws.push({
+        hits,
+        colors: points.map(({ x, y }) => lab.pixel(x, y)),
+        ports: specimen.ports,
+      });
     }
     return draws;
   });
@@ -128,63 +147,154 @@ test('uses the same WebGL backend for an external asymmetric pack and its CPU si
   }
 });
 
-test('keeps a structural roof edge around extreme accent colors', async ({ page }) => {
+test('renders Prisms 1x1 and 3x1 nodes with stage growth, distinct three-face shading, entry port, and structural edge around extreme accents', async ({
+  page,
+}) => {
   await mountRenderer(page);
   const proof = await page.evaluate(async () => {
     const lab = window.renderLab;
     const { api, backend } = lab;
     await lab.ready;
-    lab.resize(480, 480);
+    lab.resize(320, 320);
     const world = api.compileWorldPack(api.Prisms);
     lab.registerWorld(world);
-    const camera = lab.camera('isometric', 160, -1.5, -1.5);
-    return (
+
+    // 1x1 extreme accent structural rim & 3-face shading check.
+    const rimChecks = (
       [
         ['dark', '#000000'],
         ['light', '#FFFFFF'],
       ] as const
     ).map(([theme, accent], geometryRevision) => {
+      const view = { mode: 'isometric' as const, theme };
+      const style = world.fieldStyle(view);
       const result = world.resolve({
-        source: { type: 'node', footprint: [1, 1], heightEnvelope: 3, ports: [] },
-        view: { mode: 'isometric', theme },
+        source: { type: 'node', footprint: [1, 1], heightEnvelope: 3 },
+        view,
         attributes: { metric: 1 },
         appearance: { accent },
       });
+      const camera = lab.camera('isometric', 120, -1.2, -1.2);
       backend.setChunk('roof', {
         ...lab.chunk(lab.assemblyVolumes(result, 'isometric')),
         geometryRevision,
       });
-      backend.draw(lab.frame(camera, ['roof'], result.style.background));
-      const height = Math.fround(0.995) * 3;
-      const sample = (u: number, v: number) => {
-        const { x, y } = camera.project(u, v, height, { x: 0, y: 0 });
+      backend.draw(lab.frame(camera, ['roof'], style.background));
+      const bodyTop = Math.fround(0.945) * 3;
+      const crownTop = Math.fround(0.995) * 3;
+      const sample = (u: number, v: number, z: number) => {
+        const { x, y } = camera.project(u, v, z, { x: 0, y: 0 });
         return lab.pixel(Math.floor(x), Math.floor(y));
       };
       return {
         theme,
         stage: result.stage,
-        roof: sample(0.14, 0.14),
-        backdrop: sample(0.06, 0.06),
-        accent: sample(0.32, 0.31),
+        topFace: sample(0.82, 0.5, bodyTop),
+        leftFace: sample(0.5, 0.88, bodyTop * 0.5),
+        rightFace: sample(0.88, 0.5, bodyTop * 0.5),
+        backdrop: lab.pixel(0, 0),
+        accent: sample(0.32, 0.31, crownTop),
       };
     });
+
+    // 3x1 Prisms node across iso/plan, full/coarse, stage-1 vs stage-6, lit on/off, and entry port.
+    const wideChecks = [];
+    let rev = 10;
+    const wideSpecimen = world.specimens.find(
+      (item) => item.roles.includes('node') && item.footprint[0] === 3 && item.stage === 'stage-6',
+    )!;
+    for (const mode of ['isometric', 'plan'] as const) {
+      const camera = lab.camera(mode, mode === 'plan' ? 48 : 72, 1.5, 0.5);
+      const view = { mode, theme: 'dark' as const };
+      const style = world.fieldStyle(view);
+      const stage1 = world.resolve({
+        source: { type: 'node', footprint: [3, 1], heightEnvelope: 1 },
+        view,
+        detail: 'full',
+        attributes: { metric: 0, lit: false },
+      });
+      const stage6Off = world.resolve({
+        source: { type: 'node', footprint: [3, 1], heightEnvelope: 1 },
+        view,
+        detail: 'full',
+        attributes: { metric: 1, lit: false },
+      });
+      const stage6On = world.resolve({
+        source: { type: 'node', footprint: [3, 1], heightEnvelope: 1 },
+        view,
+        detail: 'full',
+        attributes: { metric: 1, lit: true },
+      });
+      const coarse = world.resolve({
+        source: { type: 'node', footprint: [3, 1], heightEnvelope: 1 },
+        view,
+        detail: 'coarse',
+        attributes: { metric: 1, lit: false },
+      });
+      const drawAndSample = (
+        resolved: typeof stage1,
+        point: AssemblyPoint,
+        revision: number,
+        attrRevision = 0,
+      ) => {
+        backend.setChunk('wide', {
+          ...lab.chunk(lab.assemblyVolumes(resolved, mode)),
+          geometryRevision: revision,
+          attributeRevision: attrRevision,
+        });
+        backend.draw(lab.frame(camera, ['wide'], style.background));
+        const { x, y } = camera.project(point[0], point[1], point[2], { x: 0, y: 0 });
+        return lab.pixel(Math.floor(x), Math.floor(y));
+      };
+      const highTop = mode === 'plan' ? 0 : Math.fround(0.995);
+      const neighborU = mode === 'plan' ? 0.45 : 0.95;
+      const stage1AtHigh = drawAndSample(stage1, [1.5, 0.5, highTop], rev++);
+      const stage6AtHigh = drawAndSample(stage6Off, [1.5, 0.5, highTop], rev);
+      const stage6NeighborBefore = drawAndSample(stage6Off, [neighborU, 0.5, highTop], rev);
+      const stage6OnSignal = drawAndSample(stage6On, [1.5, 0.5, highTop], rev, 1);
+      const stage6NeighborAfter = drawAndSample(stage6On, [neighborU, 0.5, highTop], rev, 1);
+      rev++;
+      const coarseCenter = drawAndSample(coarse, [1.5, 0.5, highTop], rev++);
+      wideChecks.push({
+        mode,
+        ports: wideSpecimen.ports,
+        stage1AtHigh,
+        stage6AtHigh,
+        stage6OnSignal,
+        stage6NeighborBefore,
+        stage6NeighborAfter,
+        coarseCenter,
+        bg: lab.pixel(0, 0),
+      });
+    }
+    return { rimChecks, wideChecks, glError: lab.gl.getError() };
   });
-  const luminance = (pixel: number[]) =>
-    pixel.slice(0, 3).reduce((sum, code, i) => {
-      const channel = code / 255;
-      const linear = channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-      return sum + linear * [0.2126, 0.7152, 0.0722][i]!;
-    }, 0);
-  for (const { theme, stage, roof, backdrop, accent } of proof) {
-    const a = luminance(roof),
-      b = luminance(backdrop);
+
+  expect(proof.glError).toBe(0);
+  for (const { theme, stage, topFace, leftFace, rightFace, backdrop, accent } of proof.rimChecks) {
     expect(stage).toBe('stage-6');
-    expect((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)).toBeGreaterThanOrEqual(3);
+    // All 3 visible faces (+Z > +V > +U) have distinct luminance and >= 3:1 contrast vs backdrop.
+    expect(luminance(topFace)).toBeGreaterThan(luminance(leftFace));
+    expect(luminance(leftFace)).toBeGreaterThan(luminance(rightFace));
+    for (const face of [topFace, leftFace, rightFace]) {
+      expect(contrast(face, backdrop)).toBeGreaterThanOrEqual(3);
+    }
     expect(accent[0]).toBe(theme === 'dark' ? 0 : 242);
+  }
+  for (const check of proof.wideChecks) {
+    expect(check.ports).toEqual([{ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }]);
+    if (check.mode === 'isometric') {
+      // Stage-6 reaches the upper roof sample that stage-1 leaves at background.
+      expect(check.stage1AtHigh).toEqual(check.bg);
+      expect(check.stage6AtHigh).not.toEqual(check.bg);
+    }
+    expect(check.stage6OnSignal[0]! - check.stage6AtHigh[0]!).toBeGreaterThan(15);
+    expect(check.stage6NeighborAfter).toEqual(check.stage6NeighborBefore);
+    expect(check.coarseCenter).not.toEqual(check.bg);
   }
 });
 
-test('draws Prisms palettes, structural strokes, contacts and the lit fallback with no asset requests', async ({
+test('draws Prisms palettes, structural strokes, contacts and lit/off stability across extreme accents with no asset requests', async ({
   page,
 }, testInfo) => {
   const files = new Set(['index.mjs']);
@@ -217,28 +327,31 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
     const samples = [];
     const images = [];
     let geometryRevision = 0;
+    const port = { id: 'raised', side: 'vMin', u: 2.8, v: 0, z: 0.35 } as const;
     for (const mode of ['isometric', 'plan'] as const) {
       for (const theme of ['dark', 'light'] as const) {
         for (const monochrome of [false, true]) {
           for (const [accent, detail, ratio] of [
             ['#000000', 'full', 1],
+            ['#000000', 'coarse', 1],
+            ['#FFFFFF', 'full', 2],
             ['#FFFFFF', 'coarse', 2],
             ['#8d4498', 'full', 2],
           ] as const) {
             const zoom = mode === 'plan' ? 24 : 48;
-            const view = { mode, theme, monochrome, cellPitchCss: 24 };
+            const view = { mode, theme, monochrome };
+            const style = world.fieldStyle({ ...view, cellPitchCss: 24 });
             const request = {
               source: {
-                type: 'landmark',
+                type: 'landmark' as const,
                 kind: 'unknown',
-                footprint: [3, 2],
+                footprint: [3, 2] as const,
                 heightEnvelope: 0.75,
-                ports: [{ id: 'raised', side: 'vMin', u: 2.8, v: 0, z: 0.35 }],
               },
               view,
               detail,
               appearance: { accent },
-            } as const;
+            };
             lab.resize(160, 160, ratio);
             const camera = lab.camera(mode, zoom, 1.4, 0.55);
             const read = ([u, v, z]: AssemblyPoint) => {
@@ -246,7 +359,6 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
               return lab.pixel(Math.floor(x * ratio), Math.floor(y * ratio));
             };
             const off = world.resolve(request);
-            const style = off.style;
             const geom = lab.assemblyVolumes(off, mode);
             const revision = ++geometryRevision;
             const ground = [
@@ -271,14 +383,13 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
                 ],
                 style.hairline,
               );
-            const { u, v, z } = off.ports[0]!;
-            const pz = mode === 'plan' ? 0 : z;
+            const pz = mode === 'plan' ? 0 : port.z;
             const contact = lab.path(
               Array.from({ length: 16 }, (_, i) => {
                 const angle = (2 * Math.PI * i) / 16;
                 return [
-                  u + style.contact.radius * Math.cos(angle),
-                  v + style.contact.radius * Math.sin(angle),
+                  port.u + style.contact.radiusWorld * Math.cos(angle),
+                  port.v + style.contact.radiusWorld * Math.sin(angle),
                   pz,
                 ];
               }),
@@ -297,8 +408,8 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
             const ringSections = () =>
               Array.from({ length: 2 }, (_, axis) => {
                 const edge = camera.project(
-                  u + (axis === 0 ? style.contact.radius : 0),
-                  v - (axis === 1 ? style.contact.radius : 0),
+                  port.u + (axis === 0 ? style.contact.radiusWorld : 0),
+                  port.v - (axis === 1 ? style.contact.radiusWorld : 0),
                   pz,
                   { x: 0, y: 0 },
                 );
@@ -311,10 +422,12 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
             const beforeContact = ringSections();
             backend.setOverlay('pack', { revision: revision * 2, polylines: [border, contact] });
             backend.draw(frame);
-            const before = lab.image();
             const top = mode === 'plan' ? 0 : Math.fround(0.61) * 0.75;
             const signal: AssemblyPoint = [1.5, 1, top];
+            const adjacentTop: AssemblyPoint =
+              mode === 'plan' || detail === 'coarse' ? [0.45, 1, top] : [0.85, 1, top];
             const offSignal = read(signal);
+            const adjacentBefore = read(adjacentTop);
             const field = read([-1, 0, 0]);
             const bg = lab.pixel(0, 0);
             const structure = read(
@@ -324,13 +437,16 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
                   ? [0.2, 0.24, 0.195]
                   : [2.4, 0.45, top],
             );
-            const side =
+            const rightSide =
               mode === 'isometric'
                 ? read(detail === 'full' ? [3, 1.1, 0.1] : [3, 1.5, top / 2])
                 : null;
+            const leftSide =
+              mode === 'isometric'
+                ? read(detail === 'full' ? [1.5, 2, 0.1] : [1.5, 2, top / 2])
+                : null;
             const outline = read([2.6, 2, 0]);
             const guideAt = camera.project(-1.3, 0.4, 0, { x: 0, y: 0 });
-            // A 1 CSS px antialiased stroke can straddle pixel centers. Measure its strongest sample.
             const gx = Math.floor(guideAt.x * ratio);
             const gy = Math.floor(guideAt.y * ratio);
             const guide = Array.from({ length: 9 }, (_, i) =>
@@ -352,8 +468,17 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
             });
             backend.draw(frame);
             const onSignal = read(signal);
+            const adjacentAfter = read(adjacentTop);
+            const structureAfter = read(
+              mode === 'plan'
+                ? [0, 1.5, 0]
+                : detail === 'full'
+                  ? [0.2, 0.24, 0.195]
+                  : [2.4, 0.45, top],
+            );
+            const outlineAfter = read([2.6, 2, 0]);
             const after = lab.image();
-            if (theme === 'dark' && !monochrome && accent === '#8d4498') {
+            if (theme === 'dark' && !monochrome && accent === '#8d4498' && detail === 'full') {
               images.push({ mode, png: lab.canvas.toDataURL('image/png').split(',')[1]! });
             }
             const isGray = (pixels: number[]) =>
@@ -371,15 +496,19 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
               mono: monochrome,
               offSignal,
               onSignal,
+              adjacentBefore,
+              adjacentAfter,
+              structure,
+              structureAfter,
+              rightSide,
+              leftSide,
+              outline,
+              outlineAfter,
               field,
               bg,
-              structure,
-              side,
-              outline,
               guide,
               ring,
               grayscale: isGray(after),
-              changed: before.some((value, i) => value !== after[i]),
               writes: trace.writes.map(({ path }) => path),
             });
           }
@@ -388,25 +517,33 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
     }
     return { textureUploads, samples, images, err: lab.gl.getError() };
   });
-  const luminance = (pixel: number[]) =>
-    pixel.slice(0, 3).reduce((sum, code, i) => {
-      const c = code / 255;
-      const linear = c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-      return sum + linear * [0.2126, 0.7152, 0.0722][i]!;
-    }, 0);
-  const contrast = (a: number[], b: number[]) => {
-    const x = luminance(a),
-      y = luminance(b);
-    return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
-  };
   expect(proof.err).toBe(0);
   expect(proof.textureUploads).toEqual([1024, 512]);
   for (const sample of proof.samples) {
-    const { mode, theme, detail, ratio, accent, mono, structure, side, outline, guide, bg, field } =
-      sample;
+    const {
+      mode,
+      theme,
+      detail,
+      ratio,
+      accent,
+      mono,
+      structure,
+      rightSide,
+      leftSide,
+      outline,
+      guide,
+      bg,
+      field,
+    } = sample;
     const label = [mode, theme, detail, ratio, accent, mono].join(' ');
     for (const backdrop of [bg, field]) {
-      for (const color of [structure, outline, ...(side ? [side] : [])]) {
+      const faces = [
+        structure,
+        outline,
+        ...(rightSide ? [rightSide] : []),
+        ...(leftSide ? [leftSide] : []),
+      ];
+      for (const color of faces) {
         expect(
           contrast(color, backdrop),
           label + ' ' + JSON.stringify({ color, backdrop }),
@@ -420,7 +557,10 @@ test('draws Prisms palettes, structural strokes, contacts and the lit fallback w
       }
     }
     expect(sample.onSignal[0]! - sample.offSignal[0]!, label + ' indicator').toBeGreaterThan(15);
-    expect(sample.changed).toBe(true);
+    // Neighboring pixels outside the signal patch must stay stable across lit/off toggles.
+    expect(sample.adjacentAfter, label + ' adjacent').toEqual(sample.adjacentBefore);
+    expect(sample.structureAfter, label + ' structure').toEqual(sample.structure);
+    expect(sample.outlineAfter, label + ' outline').toEqual(sample.outline);
     expect(sample.ring, label + ' contact').toEqual([true, true]);
     expect(sample.writes.every((path) => path === 'bufferSubData')).toBe(true);
     if (mono) {
@@ -455,7 +595,7 @@ test('shares the atlas across 5 and 500 visible container accents and gates guid
     const { api, backend, trace } = lab;
     await lab.ready;
     const world = api.compileWorldPack(api.Prisms);
-    const source = { type: 'node', footprint: [1, 1], heightEnvelope: 1, ports: [] } as const;
+    const source = { type: 'node', footprint: [1, 1], heightEnvelope: 1 } as const;
     const baseAlbedo = world.atlas.albedo.slice();
     const baseMasks = world.atlas.masks.slice();
     lab.resize(340, 220);
@@ -468,8 +608,8 @@ test('shares the atlas across 5 and 500 visible container accents and gates guid
     for (const [geometryRevision, count] of [5, 500].entries()) {
       const geometry: number[] = [];
       const attributes: number[] = [];
-      let template = '',
-        material = '';
+      let template = '';
+      let material = '';
       for (let i = 0; i < count; i++) {
         const accent = '#' + (i * 5911 + 1).toString(16).padStart(6, '0');
         const result = world.resolve({
@@ -543,13 +683,13 @@ test('shares the atlas across 5 and 500 visible container accents and gates guid
       source,
       view: { mode: 'plan' },
       appearance: { accent: '#aabbcc\n' },
-    }).tint;
+    }).accent;
     return {
       textureUploads,
       guides,
       counts,
       invalid,
-      defaultTint: world.resolve({ source, view: { mode: 'plan' } }).tint,
+      defaultAccent: world.resolve({ source, view: { mode: 'plan' } }).accent,
       sameAlbedo: baseAlbedo.every((value, i) => world.atlas.albedo[i] === value),
       sameMasks: baseMasks.every((value, i) => world.atlas.masks[i] === value),
     };
@@ -564,5 +704,5 @@ test('shares the atlas across 5 and 500 visible container accents and gates guid
       { distinct: 500, instances: [500], textureWrites: [] },
     ],
   });
-  expect(proof.invalid).toEqual(proof.defaultTint);
+  expect(proof.invalid).toEqual(proof.defaultAccent);
 });

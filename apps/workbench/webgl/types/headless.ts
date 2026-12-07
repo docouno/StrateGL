@@ -2,12 +2,19 @@ import {
   compileWorldPack,
   createFrameLoop,
   createViewportCamera,
+  type AssemblyDetail,
+  type AssemblyLocalBox,
+  type AssemblyRole,
+  type AssemblyScale,
   type Bounds,
   type FrameClock,
   type RenderBackend,
   type RenderFrame,
   type VolumeBatch,
+  type WorldFieldConfig,
+  type WorldFieldView,
   type WorldPack,
+  type WorldTheme,
   Prisms,
 } from 'strategl';
 
@@ -22,20 +29,34 @@ declare const backend: RenderBackend;
 declare const frame: RenderFrame;
 backend.draw(frame);
 
-const declaration: WorldPack = Prisms;
+const theme: WorldTheme = 'dark';
+const detail: AssemblyDetail = 'full';
+const field: WorldFieldConfig = Prisms.field;
+const declaration: WorldPack = { ...Prisms, field };
 const world = compileWorldPack(declaration);
+const view: WorldFieldView = { mode: 'plan', theme, cellPitchCss: 24 };
+const style = world.fieldStyle(view);
+void style.contact.radiusWorld;
+
 const [item] = world.specimens;
 if (item) {
+  const role: AssemblyRole | undefined = item.roles[0];
+  void role;
   const instance = world.resolve({
     source: { type: 'specimen', id: item.id },
-    view: { mode: 'plan' },
+    view,
+    detail,
   });
+  const scale: AssemblyScale = instance.scale;
+  const localBox: AssemblyLocalBox | undefined =
+    instance.silhouette.type === 'boxes' ? instance.silhouette.boxes[0] : undefined;
+  void localBox;
   const [part] = instance.parts;
   if (part) {
     const batch: VolumeBatch = {
       template: part.template,
       material: part.material,
-      geometry: new Float64Array([0, 0, 0, ...instance.scale]),
+      geometry: new Float64Array([0, 0, 0, ...scale]),
       attributes: new Float32Array([...part.tint, instance.emissive]),
     };
     backend.setChunk('specimen', {

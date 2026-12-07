@@ -1,9 +1,9 @@
 import { readAttribute } from '../layout/attributes.js';
-import type { ChannelMapping, Footprint, Port } from '../layout/model.js';
+import type { ChannelMapping, Footprint } from '../layout/model.js';
 import type { VolumeTemplate } from '../render/backend.js';
-import { fitsVolumeHeight, ISO_HEIGHT } from '../viewport/geometry.js';
-import { accentColor, compileAppearance, tintColor } from './appearance.js';
-import { addId, check, createMaterialAtlas } from './atlas.js';
+import { fitsVolumeExtent } from '../render/limits.js';
+import { accentColor, checkedView, compileAppearance, tintColor } from './appearance.js';
+import { createMaterialAtlas } from './atlas.js';
 import {
   ASSEMBLY_ORIGIN,
   boxTemplate,
@@ -14,10 +14,14 @@ import {
   scalePoint,
 } from './geometry.js';
 import type {
+  Assembly,
   AssemblyBox,
+  AssemblyLocalBox,
   AssemblyPart,
-  AssemblyPoint,
   AssemblyRequest,
+  AssemblyRole,
+  AssemblyScale,
+  AssemblySize,
   AssemblySpecimen,
   AssemblyStage,
   AssemblyVariant,
@@ -26,6 +30,16 @@ import type {
   ResolvedAssembly,
   WorldPack,
 } from './types.js';
+import {
+  addId,
+  check,
+  checkObject,
+  deepFreeze,
+  forEachDense,
+  isPlainObject,
+  normZero,
+  own,
+} from './validate.js';
 
 type TemplatePart = Pick<AssemblyPart, 'template' | 'material'>;
 
@@ -39,55 +53,63 @@ interface CompiledStage {
 }
 
 interface CompiledVariant extends AssemblyVariantRef {
+  readonly label: string;
   readonly sizes: readonly (Pick<AssemblySpecimen, 'footprint' | 'heightEnvelope' | 'ports'> & {
     readonly envelope: number;
   })[];
-  readonly channels: ReadonlyMap<ChannelMapping['channel'], string>;
+  readonly stageAttr: string | undefined;
+  readonly heightAttr: string | undefined;
+  readonly colorAttr: string | undefined;
+  readonly indicatorAttr: string | undefined;
   readonly stages: readonly CompiledStage[];
   readonly flat: readonly TemplatePart[];
 }
 
+const FLAT_TEMPLATE = 'rectangle';
+
 function resourceId(...parts: readonly string[]): string {
-  return JSON.stringify(parts);
+  return parts.map((part) => part.replace(/[%/]/g, (ch) => (ch === '%' ? '%25' : '%2F'))).join('/');
 }
 
 function finiteAttribute(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
-function checkedEnvelope(value: number, context: string, specimen = false): number {
-  const rounded = Math.fround(value);
-  check(
-    Number.isFinite(value) && value >= 0 && Number.isFinite(rounded) && (!specimen || rounded > 0),
-    `Invalid height envelope in ${context}`,
-  );
+function checkedEnvelope(value: unknown, context: string, specimen = false): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new RangeError(`Invalid height envelope in ${context}`);
+  }
+  const rounded = normZero(Math.fround(value));
+  if (!fitsVolumeExtent(value) || !fitsVolumeExtent(rounded) || (specimen && rounded <= 0)) {
+    throw new RangeError(`Invalid height envelope in ${context}`);
+  }
   return rounded;
 }
 
-function checkProjectedHeight(height: number, context: string): void {
-  check(fitsVolumeHeight(height), `Projected height exceeds Float32 range in ${context}`);
-}
-
-const FLAT_TEMPLATE = resourceId('rectangle');
-
 /** Compile the shared render resources and resolve instances independently of a backend. */
-export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
-  const { id } = pack;
+export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
+  const pack = checkObject(rawPack, 'WorldPack') as unknown as WorldPack;
+  const id = addId(new Set(), own(pack, 'id'), 'WorldPack');
   const label = `pack "${id}"`;
-  addId(new Set(), id, 'WorldPack');
   const appearance = compileAppearance(pack);
-  const atlas = createMaterialAtlas(pack.materials);
-  const materials = new Map(
-    pack.materials.tiles.map(({ id: material, tint }) => {
-      check(
-        tint === undefined || tint === 'outline' || tint === 'accent',
-        `Invalid tint for material "${material}" in ${label}`,
-      );
-      return [material, tint] as const;
-    }),
-  );
-  function checkMaterial(material: string, context: string): void {
-    check(materials.has(material), `Unknown material "${material}" in ${context}`);
+  const atlas = createMaterialAtlas(own(pack, 'materials')!);
+
+  const materials = new Map<string, 'accent' | 'outline' | undefined>();
+  forEachDense(pack.materials.tiles, `materials.tiles in ${label}`, (tile) => {
+    const tintSource = own(tile, 'tintSource');
+    check(
+      tintSource === undefined || tintSource === 'outline' || tintSource === 'accent',
+      `Invalid tintSource for material "${tile.id}" in ${label}`,
+    );
+    materials.set(tile.id, tintSource);
+  });
+
+  function checkMaterial(material: unknown, context: string): string {
+    check(
+      typeof material === 'string' && materials.has(material),
+      `Unknown material "${String(material)}" in ${context}`,
+    );
+    return material;
   }
 
   const templates = new Map<string, VolumeTemplate>([
@@ -109,15 +131,23 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
   const assemblyIds = new Set<string>();
 
   function compileStage(
-    stage: AssemblyStage,
+    rawStage: AssemblyStage,
     ref: AssemblyVariantRef,
     context: string,
     coarseMaterial: string,
+    stageId: string,
+    threshold: number,
   ): CompiledStage {
-    check(stage.boxes.length > 0, `Expected a nonempty stage in ${context}`);
-    const boxes = stage.boxes.map((box, i) => {
-      checkMaterial(box.material, context);
-      return normalizedBox(box, `${context} box ${i}`);
+    const rawBoxes = own(rawStage, 'boxes');
+    check(
+      Array.isArray(rawBoxes) && rawBoxes.length > 0,
+      `Expected a nonempty stage in ${context}`,
+    );
+    const boxes: AssemblyBox[] = [];
+    forEachDense(rawBoxes, `${context} boxes`, (box, i) => {
+      const checked = checkObject(box, `${context} box ${i}`) as unknown as AssemblyBox;
+      checkMaterial(own(checked, 'material'), context);
+      boxes.push(normalizedBox(checked, `${context} box ${i}`));
     });
     // Preserve declaration order across materials, including equal-depth surfaces.
     const groups: { material: string; boxes: AssemblyBox[] }[] = [];
@@ -130,16 +160,16 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
       }
     }
     const full = groups.map(({ material, boxes: group }, i) => {
-      const template = resourceId(ref.assembly, ref.variant, stage.id, 'full', String(i));
+      const template = resourceId(ref.assembly, ref.variant, stageId, 'full', String(i));
       templates.set(template, boxTemplate(group));
       return { template, material };
     });
     const shell = enclosingBox(boxes, coarseMaterial);
-    const template = resourceId(ref.assembly, ref.variant, stage.id, 'coarse');
+    const template = resourceId(ref.assembly, ref.variant, stageId, 'coarse');
     templates.set(template, boxTemplate([shell]));
     return {
-      id: stage.id,
-      threshold: stage.threshold,
+      id: stageId,
+      threshold,
       boxes,
       shell,
       full,
@@ -147,206 +177,377 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
     };
   }
 
-  function compileVariant(source: AssemblyVariant, ref: AssemblyVariantRef): CompiledVariant {
+  function compileVariant(rawVariant: AssemblyVariant, ref: AssemblyVariantRef): CompiledVariant {
     const context = `variant "${ref.assembly}/${ref.variant}"`;
-    checkMaterial(source.coarseMaterial, context);
-    checkMaterial(source.planMaterial, context);
+    const coarseMaterial = checkMaterial(own(rawVariant, 'coarseMaterial'), context);
+    const planMaterial = checkMaterial(own(rawVariant, 'planMaterial'), context);
+    const rawSizes = own(rawVariant, 'sizes');
+    const rawStages = own(rawVariant, 'stages');
     check(
-      source.sizes.length > 0 && source.stages.length > 0,
+      Array.isArray(rawSizes) &&
+        rawSizes.length > 0 &&
+        Array.isArray(rawStages) &&
+        rawStages.length > 0,
       `Expected sizes and stages in ${context}`,
     );
+
     const sizeIds = new Set<string>();
-    const sizes = source.sizes.map((size) => {
-      const footprint = copyFootprint(size.footprint, context);
-      const key = footprint.join('×');
+    const sizes: CompiledVariant['sizes'][number][] = [];
+    forEachDense(rawSizes, `${context} sizes`, (rawSize, index) => {
+      const size = checkObject(rawSize, `${context} size ${index}`) as unknown as AssemblySize;
+      const footprint: Footprint = Object.freeze(copyFootprint(own(size, 'footprint')!, context));
+      const key = `${footprint[0]}×${footprint[1]}`;
       addId(sizeIds, key, context);
       const specimenLabel = `specimen "${ref.assembly}/${ref.variant}/${key}"`;
-      const envelope = checkedEnvelope(size.heightEnvelope, specimenLabel, true);
-      const ports = copyPorts(size.ports ?? [], footprint, specimenLabel, size.heightEnvelope);
-      for (const { id, z } of ports) {
-        check(
-          Number.isFinite(Math.fround(ISO_HEIGHT * z)),
-          `Projected height exceeds Float32 range in ${specimenLabel} port "${id}"`,
-        );
-      }
-      return { footprint, heightEnvelope: size.heightEnvelope, envelope, ports };
-    });
-    const stageIds = new Set<string>();
-    let threshold = -Infinity;
-    const stages = source.stages.map((stage) => {
-      addId(stageIds, stage.id, context);
-      const stageLabel = `${context}, stage "${stage.id}"`;
+      const rawEnvelope = own(size, 'heightEnvelope');
+      const envelope = checkedEnvelope(rawEnvelope, specimenLabel, true);
+      const rawPorts = own(size, 'ports');
       check(
-        Number.isFinite(stage.threshold) && stage.threshold > threshold,
+        rawPorts === undefined || Array.isArray(rawPorts),
+        `Expected physical ports in ${specimenLabel}`,
+      );
+      const ports = copyPorts(rawPorts ?? [], footprint, specimenLabel, rawEnvelope);
+      sizes.push({
+        footprint,
+        heightEnvelope: normZero(rawEnvelope as number),
+        envelope,
+        ports,
+      });
+    });
+
+    const stageIds = new Set<string>();
+    let previousThreshold = -Infinity;
+    const stages: CompiledStage[] = [];
+    forEachDense(rawStages, `${context} stages`, (rawStage, index) => {
+      const stage = checkObject(rawStage, `${context} stage ${index}`) as unknown as AssemblyStage;
+      const stageId = addId(stageIds, own(stage, 'id'), context);
+      const stageLabel = `${context}, stage "${stageId}"`;
+      const threshold = own(stage, 'threshold');
+      check(
+        typeof threshold === 'number' &&
+          Number.isFinite(threshold) &&
+          threshold > previousThreshold,
         `Invalid stage threshold in ${stageLabel}`,
       );
-      threshold = stage.threshold;
-      return compileStage(stage, ref, stageLabel, source.coarseMaterial);
-    });
-    const channels = new Map<ChannelMapping['channel'], string>();
-    for (const { attribute, channel } of source.channels ?? []) {
-      check(
-        typeof attribute === 'string' &&
-          attribute.length > 0 &&
-          (channel === 'stage' ||
-            channel === 'height' ||
-            channel === 'color' ||
-            channel === 'indicator') &&
-          !channels.has(channel),
-        `Invalid or duplicate channel "${channel}" in ${context}`,
+      previousThreshold = threshold;
+      stages.push(
+        compileStage(stage, ref, stageLabel, coarseMaterial, stageId, normZero(threshold)),
       );
-      channels.set(channel, attribute);
+    });
+
+    const rawChannels = own(rawVariant, 'channels');
+    check(
+      rawChannels === undefined || Array.isArray(rawChannels),
+      `Invalid channels in ${context}`,
+    );
+    const channels = new Map<ChannelMapping['channel'], string>();
+    if (rawChannels !== undefined) {
+      forEachDense(rawChannels, `${context} channels`, (rawMapping, index) => {
+        const mapping = checkObject(
+          rawMapping,
+          `${context} channel ${index}`,
+        ) as unknown as ChannelMapping;
+        const attribute = own(mapping, 'attribute');
+        const channel = own(mapping, 'channel');
+        check(
+          typeof attribute === 'string' &&
+            attribute.length > 0 &&
+            (channel === 'stage' ||
+              channel === 'height' ||
+              channel === 'color' ||
+              channel === 'indicator') &&
+            !channels.has(channel),
+          `Invalid or duplicate channel "${String(channel)}" in ${context}`,
+        );
+        channels.set(channel, attribute);
+      });
     }
+
     return {
       ...ref,
+      label: `placement of "${ref.assembly}/${ref.variant}"`,
       sizes,
       stages,
-      channels,
+      stageAttr: channels.get('stage'),
+      heightAttr: channels.get('height'),
+      colorAttr: channels.get('color'),
+      indicatorAttr: channels.get('indicator'),
       flat: [
         {
           template: FLAT_TEMPLATE,
-          material: source.planMaterial,
+          material: planMaterial,
         },
       ],
     };
   }
 
-  for (const assembly of pack.assemblies) {
-    addId(assemblyIds, assembly.id, label);
-    check(assembly.variants.length > 0, `Expected variants in assembly "${assembly.id}"`);
+  const rawAssemblies = own(pack, 'assemblies');
+  check(
+    Array.isArray(rawAssemblies) && rawAssemblies.length > 0,
+    `Expected assemblies in ${label}`,
+  );
+  forEachDense(rawAssemblies, `assemblies in ${label}`, (rawAssembly, index) => {
+    const assembly = checkObject(
+      rawAssembly,
+      `assembly ${index} in ${label}`,
+    ) as unknown as Assembly;
+    const assemblyId = addId(assemblyIds, own(assembly, 'id'), label);
+    const rawVariants = own(assembly, 'variants');
+    check(
+      Array.isArray(rawVariants) && rawVariants.length > 0,
+      `Expected variants in assembly "${assemblyId}"`,
+    );
     const variantIds = new Set<string>();
-    for (const source of assembly.variants) {
-      addId(variantIds, source.id, `assembly "${assembly.id}"`);
-      const variant = compileVariant(source, { assembly: assembly.id, variant: source.id });
+    forEachDense(rawVariants, `variants in assembly "${assemblyId}"`, (rawVariant, vIndex) => {
+      const source = checkObject(
+        rawVariant,
+        `variant ${vIndex} in assembly "${assemblyId}"`,
+      ) as unknown as AssemblyVariant;
+      const variantId = addId(variantIds, own(source, 'id'), `assembly "${assemblyId}"`);
+      const variant = compileVariant(source, { assembly: assemblyId, variant: variantId });
       variants.set(resourceId(variant.assembly, variant.variant), variant);
+    });
+  });
+
+  function target(rawRef: unknown, context: string): CompiledVariant {
+    if (!isPlainObject(rawRef)) {
+      throw new RangeError(`Unknown variant for ${context}`);
     }
+    const assembly = own(rawRef, 'assembly');
+    const variant = own(rawRef, 'variant');
+    const resolved =
+      typeof assembly === 'string' && typeof variant === 'string'
+        ? variants.get(resourceId(assembly, variant))
+        : undefined;
+    check(
+      resolved !== undefined,
+      `Unknown variant "${String(assembly)}/${String(variant)}" for ${context}`,
+    );
+    return resolved;
   }
 
-  function target(ref: AssemblyVariantRef, context: string): CompiledVariant {
-    const variant = ref ? variants.get(resourceId(ref.assembly, ref.variant)) : undefined;
-    check(
-      variant !== undefined,
-      `Unknown variant "${ref?.assembly}/${ref?.variant}" for ${context}`,
-    );
-    return variant;
-  }
-  const node = target(pack.node, 'node');
-  const fallback = target(pack.landmarkFallback, 'landmark fallback');
-  const landmarks = new Map(
-    Object.entries(pack.landmarks ?? {}).map(([kind, ref]) => {
-      check(kind.length > 0, `Invalid landmark kind in ${label}`);
-      return [kind, target(ref, `landmark "${kind}"`)] as const;
-    }),
+  const node = target(own(pack, 'node'), 'node');
+  const fallback = target(own(pack, 'landmarkFallback'), 'landmark fallback');
+  const rawLandmarks = own(pack, 'landmarks');
+  check(
+    rawLandmarks === undefined || isPlainObject(rawLandmarks),
+    `Invalid landmarks map in ${label}`,
   );
+  const landmarks = new Map<string, CompiledVariant>();
+  if (rawLandmarks !== undefined) {
+    for (const kind of Object.keys(rawLandmarks)) {
+      check(kind.length > 0, `Invalid landmark kind in ${label}`);
+      landmarks.set(kind, target(rawLandmarks[kind], `landmark "${kind}"`));
+    }
+  }
 
   const specimens: AssemblySpecimen[] = [];
   const catalog = new Map<
     string,
     {
-      specimen: AssemblySpecimen;
-      variant: CompiledVariant;
-      stage: CompiledStage;
-      envelope: number;
+      readonly specimen: AssemblySpecimen;
+      readonly variant: CompiledVariant;
+      readonly stage: CompiledStage;
+      readonly envelope: number;
     }
   >();
   for (const variant of variants.values()) {
-    const landmarkKinds = [...landmarks]
-      .filter(([, value]) => value === variant)
-      .map(([kind]) => kind);
-    const roles: AssemblySpecimen['roles'][number][] = [];
+    const landmarkKinds: string[] = [];
+    for (const [kind, value] of landmarks) {
+      if (value === variant) {
+        landmarkKinds.push(kind);
+      }
+    }
+    const roles: AssemblyRole[] = [];
     if (variant === node) {
       roles.push('node');
     }
     if (variant === fallback) {
       roles.push('landmarkFallback');
     }
-    if (landmarkKinds.length) {
+    if (landmarkKinds.length > 0) {
       roles.push('landmark');
     }
+    const frozenRoles = Object.freeze(roles);
+    const frozenKinds = Object.freeze(landmarkKinds);
     for (const stage of variant.stages) {
-      for (const { envelope, ...size } of variant.sizes) {
+      for (const { envelope, footprint, heightEnvelope, ports } of variant.sizes) {
         const specimenId = resourceId(
           variant.assembly,
           variant.variant,
           stage.id,
-          ...size.footprint.map(String),
+          String(footprint[0]),
+          String(footprint[1]),
         );
-        checkProjectedHeight(envelope * stage.shell.max[2], `specimen ${specimenId}`);
-        const specimen: AssemblySpecimen = {
+        const specimen: AssemblySpecimen = Object.freeze({
           id: specimenId,
           assembly: variant.assembly,
           variant: variant.variant,
           stage: stage.id,
-          ...size,
-          roles,
-          landmarkKinds,
+          footprint,
+          heightEnvelope,
+          ports,
+          roles: frozenRoles,
+          landmarkKinds: frozenKinds,
           origin: ASSEMBLY_ORIGIN,
-        };
+        });
         specimens.push(specimen);
         catalog.set(specimen.id, { specimen, variant, stage, envelope });
       }
     }
   }
+  const frozenSpecimens = deepFreeze(specimens);
 
-  return { id, atlas, templates, specimens, fieldStyle: appearance.fieldStyle, resolve };
+  return {
+    id,
+    atlas,
+    templates,
+    specimens: frozenSpecimens,
+    fieldStyle: appearance.fieldStyle,
+    resolve,
+  };
 
-  function resolve({
-    source,
-    view,
-    detail,
-    attributes,
-    appearance: overrides,
-  }: AssemblyRequest): ResolvedAssembly {
+  function resolve(rawRequest: AssemblyRequest): ResolvedAssembly {
+    if (!isPlainObject(rawRequest)) {
+      throw new RangeError('Expected an object for AssemblyRequest');
+    }
+    const request = rawRequest as unknown as AssemblyRequest;
+    const rawSource = own(request, 'source');
+    if (!isPlainObject(rawSource)) {
+      throw new RangeError('Expected an object for AssemblySource');
+    }
+    const sourceObj = rawSource;
+    const sourceType = own(sourceObj, 'type');
+    const view = checkedView(own(request, 'view')!, false);
+    const detail = own(request, 'detail');
+    if (detail !== undefined && detail !== 'full' && detail !== 'coarse') {
+      throw new RangeError(`Invalid detail "${String(detail)}"`);
+    }
+    const attributes = own(request, 'attributes');
+    if (attributes !== undefined && (typeof attributes !== 'object' || attributes === null)) {
+      throw new RangeError('Invalid attributes record');
+    }
+    const overrides = own(request, 'appearance');
+
     let variant: CompiledVariant;
     let stage: CompiledStage | undefined;
     let footprint: Footprint;
     let envelope: number;
-    let ports: readonly Port[];
+    let specimenLit: boolean | undefined;
 
-    if (source.type === 'specimen') {
-      const item = catalog.get(source.id);
-      check(item !== undefined, `Unknown specimen "${source.id}" in ${label}`);
+    if (sourceType === 'specimen') {
+      const specimenId = own(sourceObj as { readonly id: string }, 'id');
+      const item = typeof specimenId === 'string' ? catalog.get(specimenId) : undefined;
+      if (item === undefined) {
+        throw new RangeError(`Unknown specimen "${String(specimenId)}" in ${label}`);
+      }
+      const lit = own(sourceObj as { readonly lit?: boolean }, 'lit');
+      if (lit !== undefined && typeof lit !== 'boolean') {
+        throw new RangeError(`Invalid specimen lit "${String(lit)}"`);
+      }
       ({ variant, stage, envelope } = item);
-      ({ footprint, ports } = item.specimen);
+      footprint = item.specimen.footprint;
+      specimenLit = lit;
+    } else if (sourceType === 'node' || sourceType === 'landmark') {
+      if (sourceType === 'node') {
+        variant = node;
+      } else {
+        const kind = own(sourceObj as { readonly kind: string }, 'kind');
+        if (typeof kind !== 'string' || kind.length === 0) {
+          throw new RangeError(`Invalid landmark kind "${String(kind)}"`);
+        }
+        variant = landmarks.get(kind) ?? fallback;
+      }
+      const placed = sourceObj as {
+        readonly footprint: Footprint;
+        readonly heightEnvelope: number;
+      };
+      footprint = copyFootprint(own(placed, 'footprint')!, variant.label);
+      envelope = checkedEnvelope(own(placed, 'heightEnvelope'), variant.label);
     } else {
-      variant = source.type === 'node' ? node : (landmarks.get(source.kind) ?? fallback);
-      const context = `placement of "${variant.assembly}/${variant.variant}"`;
-      footprint = copyFootprint(source.footprint, context);
-      ports = copyPorts(source.ports, footprint, context);
-      envelope = checkedEnvelope(source.heightEnvelope, context);
+      throw new RangeError(`Invalid assembly source type "${String(sourceType)}"`);
     }
 
-    function attribute(channel: ChannelMapping['channel']) {
-      const key = variant.channels.get(channel);
-      return key === undefined ? undefined : readAttribute(attributes, key);
+    if (stage === undefined) {
+      const rawMetric =
+        variant.stageAttr === undefined ? undefined : readAttribute(attributes, variant.stageAttr);
+      const metric = finiteAttribute(rawMetric);
+      stage = variant.stages[0]!;
+      if (metric !== undefined) {
+        for (let i = variant.stages.length - 1; i >= 0; i--) {
+          if (variant.stages[i]!.threshold <= metric) {
+            stage = variant.stages[i]!;
+            break;
+          }
+        }
+      }
     }
 
-    const metric = finiteAttribute(attribute('stage'));
-    stage ??=
-      variant.stages.findLast(({ threshold }) => metric !== undefined && threshold <= metric) ??
-      variant.stages[0]!;
-    const height = finiteAttribute(attribute('height')) ?? 1;
-    const scaledHeight = Math.fround(envelope * Math.max(0, Math.min(1, height)));
+    const rawHeight =
+      variant.heightAttr === undefined ? undefined : readAttribute(attributes, variant.heightAttr);
+    const height = finiteAttribute(rawHeight) ?? 1;
+    const clampedHeight = height <= 0 ? 0 : height >= 1 ? 1 : height;
+    const scaledHeight = normZero(Math.fround(envelope * clampedHeight));
     const flat = view.mode === 'plan' || scaledHeight === 0;
-    if (!flat) {
-      checkProjectedHeight(
-        scaledHeight * stage.shell.max[2],
-        `variant "${variant.assembly}/${variant.variant}", stage "${stage.id}"`,
-      );
-    }
-    const scale: AssemblyPoint = [footprint[0], footprint[1], flat ? 1 : scaledHeight];
+    const scale: AssemblyScale = [footprint[0], footprint[1], flat ? 1 : scaledHeight];
     const coarse = detail === 'coarse';
-    const palette = appearance.palette(view);
+
+    const mappedColor =
+      variant.colorAttr === undefined ? undefined : readAttribute(attributes, variant.colorAttr);
+    const overrideAccent =
+      overrides !== undefined &&
+      typeof overrides === 'object' &&
+      overrides !== null &&
+      Object.hasOwn(overrides, 'accent')
+        ? overrides.accent
+        : undefined;
+    const resolvedAccentSrgb = accentColor(mappedColor) ?? accentColor(overrideAccent);
     const accent =
-      accentColor(attribute('color')) ?? accentColor(overrides?.accent) ?? palette.accent;
-    const tint = tintColor(accent, view.monochrome);
-    const outlineTint = tintColor(palette.outline, view.monochrome);
-    const parts = (flat ? variant.flat : coarse ? stage.coarse : stage.full).map((part) => ({
-      ...part,
-      tint: materials.get(part.material) === 'outline' ? outlineTint : tint,
-    }));
-    const emissive =
-      (source.type === 'specimen' ? source.lit : undefined) ?? attribute('indicator') === true;
+      resolvedAccentSrgb !== undefined
+        ? tintColor(resolvedAccentSrgb, view.monochrome)
+        : appearance.defaultAccentTint(view.theme, view.monochrome);
+    const outlineTint = appearance.outlineTint(view.theme, view.monochrome);
+
+    const templateParts = flat ? variant.flat : coarse ? stage.coarse : stage.full;
+    const parts: AssemblyPart[] = new Array<AssemblyPart>(templateParts.length);
+    for (let i = 0; i < templateParts.length; i++) {
+      const part = templateParts[i]!;
+      parts[i] = {
+        template: part.template,
+        material: part.material,
+        tint: materials.get(part.material) === 'outline' ? outlineTint : accent,
+      };
+    }
+
+    const indicator =
+      specimenLit ??
+      (variant.indicatorAttr !== undefined &&
+        readAttribute(attributes, variant.indicatorAttr) === true);
+
+    let silhouette: ResolvedAssembly['silhouette'];
+    if (flat) {
+      silhouette = { type: 'rectangle', footprint };
+    } else if (coarse) {
+      silhouette = {
+        type: 'boxes',
+        boxes: [
+          {
+            min: scalePoint(stage.shell.min, scale),
+            max: scalePoint(stage.shell.max, scale),
+          },
+        ],
+      };
+    } else {
+      const boxes: AssemblyLocalBox[] = new Array<AssemblyLocalBox>(stage.boxes.length);
+      for (let i = 0; i < stage.boxes.length; i++) {
+        const box = stage.boxes[i]!;
+        boxes[i] = {
+          min: scalePoint(box.min, scale),
+          max: scalePoint(box.max, scale),
+        };
+      }
+      silhouette = { type: 'boxes', boxes };
+    }
 
     return {
       assembly: variant.assembly,
@@ -354,21 +555,11 @@ export function compileWorldPack(pack: WorldPack): CompiledWorldPack {
       stage: stage.id,
       footprint,
       origin: ASSEMBLY_ORIGIN,
-      ports,
       scale,
       parts,
-      tint,
-      emissive: Number(emissive),
-      style: appearance.fieldStyle(view),
-      silhouette: flat
-        ? { type: 'rectangle', footprint }
-        : {
-            type: 'boxes',
-            boxes: (coarse ? [stage.shell] : stage.boxes).map(({ min, max }) => ({
-              min: scalePoint(min, scale),
-              max: scalePoint(max, scale),
-            })),
-          },
+      accent,
+      emissive: indicator ? 1 : 0,
+      silhouette,
     };
   }
 }
