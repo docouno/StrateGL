@@ -1,0 +1,120 @@
+{
+  "schemaVersion": 2,
+  "version": "0.6.0",
+  "releaseIdentity": "1e3a61daf9a5a1527dd049d9f04f84a42ec22aaba783b66d16cbc95af285914c",
+  "generation": "bc0f3fe7-337b-46cc-b2cf-c2f7353a9e29",
+  "packageMode": "registry",
+  "managed": {
+    ".devkit/compose.apps.yaml": {
+      "sha256": "33b4d3f4cd7b49f66dec159da509a82981fbb214908f5507dfaac98a40360ab2",
+      "mode": 420
+    },
+    ".devkit/project.mk": {
+      "sha256": "dd47ddb5e97e522fab4ad3fa94e58ca579bb6dca67a3940722015c7b56561ba6",
+      "mode": 420
+    },
+    ".devkit/runtime.sha256": {
+      "sha256": "f9e2068c4c476e4fcc11085e43750b1a07194322edf9195444daa18d8e6af91f",
+      "mode": 420
+    },
+    ".devkit/runtime/GUIDE.md": {
+      "sha256": "f4a28453e45ced46adb54b81cea2bab626719e698cac94b7cea5e4c31b15d4d2",
+      "mode": 420
+    },
+    ".devkit/runtime/LICENSE": {
+      "sha256": "da39312b3c1fd7a483ccb2ef16bf02836ac84ac9ef3b8f9511dc87b7dda929c1",
+      "mode": 420
+    },
+    ".devkit/runtime/api.env": {
+      "sha256": "0906f4ab98e156befc98147438fc775beb1511f0fc91a8a28e070d11decd6897",
+      "mode": 420
+    },
+    ".devkit/runtime/devkit.mk": {
+      "sha256": "3593a6d46063987facb7dd4fca0476c03d0c4f7eaa2e449f0c2ade446302bffa",
+      "mode": 420
+    },
+    ".devkit/runtime/devkit.sh": {
+      "sha256": "ae4b25e97706f88d4d2455efdfdb7d3a4146ffd0b8d8631b63a11cbffd722414",
+      "mode": 493
+    },
+    ".devkit/runtime/pnpm.env": {
+      "sha256": "7264d408b8302825d0ec663c87d07b943957cb1c6d76e6072ec9c388e6d990e0",
+      "mode": 420
+    },
+    ".devkit/runtime/rust.Dockerfile": {
+      "sha256": "88b4dfb67f04eb6639988453a62e3489bc2492aade0e811e32983ceca5abab94",
+      "mode": 420
+    },
+    ".devkit/runtime/toolchains.env": {
+      "sha256": "76dfa9ab279fb3d33dbb8fbd18f4ed1bcf7a7b33038fa6d0252a518ee64829b2",
+      "mode": 420
+    },
+    ".devkit/tooling-profiles.json": {
+      "sha256": "8587115d9b86ec51b0436bca972f5fe0e765b3bb807349dbd63a13af10a8aa80",
+      "mode": 420
+    }
+  },
+  "components": {
+    "apps/workbench": {
+      "role": "app",
+      "toolchain": "node",
+      "toolingProfile": "web",
+      "origin": {
+        "template": "react-web",
+        "version": "0.6.0",
+        "registrationIntent": {
+          "template": "react-web",
+          "api": null,
+          "use": [
+            "strategl"
+          ],
+          "reconcile": false
+        }
+      },
+      "toolDependencies": {
+        "@docouno/env": "0.6.0",
+        "@testing-library/dom": "10.4.2",
+        "@testing-library/react": "16.3.3",
+        "@types/node": "24.19.2",
+        "@types/react": "19.3.0",
+        "@types/react-dom": "19.3.0",
+        "@vitejs/plugin-react": "6.1.2",
+        "eslint": "10.13.0",
+        "jsdom": "30.1.3",
+        "prettier": "3.9.10",
+        "typescript": "6.0.3",
+        "vite": "8.3.5",
+        "vitest": "5.0.5"
+      },
+      "dependencies": [
+        "packages/strategl"
+      ],
+      "development": {
+        "owner": "managed",
+        "kind": "compose",
+        "service": "workbench"
+      }
+    },
+    "packages/strategl": {
+      "role": "library",
+      "toolchain": "node",
+      "toolingProfile": "ts-library",
+      "origin": {
+        "template": "ts-library",
+        "version": "0.6.0"
+      },
+      "toolDependencies": {
+        "@arethetypeswrong/core": "0.18.5",
+        "@docouno/env": "0.6.0",
+        "@types/node": "24.19.2",
+        "eslint": "10.13.0",
+        "prettier": "3.9.10",
+        "publint": "0.3.25",
+        "tsdown": "0.23.7",
+        "typescript": "6.0.3",
+        "vitest": "5.0.5"
+      },
+      "dependencies": []
+    }
+  }
+}

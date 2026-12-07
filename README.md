@@ -1,0 +1,42 @@
+# StrateGL
+
+StrateGL is a TypeScript library for visualizing spatial graphs. This repository contains the library and its browser workbench.
+
+- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes the package version, `strategl/layout` is reserved for headless layout, and `strategl/worker` defines the transport and fallback types.
+- [`apps/workbench`](apps/workbench) is a private React app that displays the library version through its public package export.
+
+## Develop
+
+Use Linux (x86-64 or ARM64) with a POSIX shell, GNU coreutils, `awk`, and `grep`. Install Git, GNU Make, `curl`, and system CA certificates. Use a local Docker Engine with Docker Compose 5.0 or later.
+
+The initial setup downloads the pinned tools, container images, and dependencies. See [Devkit 0.6.0](https://github.com/docouno/devkit/releases/tag/v0.6.0).
+
+```sh
+make setup
+make doctor
+make check
+make test
+make build
+make package package=strategl
+```
+
+Run the packaging command from a clean Git checkout. It writes the npm tarball and a validation receipt to `packages/strategl/release/`. See the [Devkit project guide](.devkit/runtime/GUIDE.md) for additional commands and the dependency workflow.
+
+## Browser smoke test
+
+After `make setup`, run `make test-webgl` to check WebGL 2 context creation and a framebuffer clear in headless Chromium with SwiftShader. The first run pulls a separate pinned Playwright image. Test results are stored under `.artifacts/webgl/`.
+
+## Open the workbench
+
+```sh
+make up app=workbench headless=1
+make info
+```
+
+Open the loopback URL reported by `make info`. The Vite development server reads the library directly from its workspace source so edits appear as you work.
+
+Run `make down` to stop the server. Use `make down cleanup=1` to also release the checkout's port lease.
+
+## License
+
+[MIT](LICENSE)
