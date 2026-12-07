@@ -12,7 +12,7 @@ import type {
 } from './backend.js';
 
 export const GROUND_STRIDE = 4;
-export const SEGMENT_STRIDE = 13;
+export const SEGMENT_STRIDE = 15;
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
 export const ATTRIBUTE_STRIDE = 4;
@@ -61,7 +61,7 @@ function requireCondition(condition: boolean, message: string): asserts conditio
   }
 }
 
-function checkArray(array: Float32Array, stride: number, label: string): void {
+function checkArray(array: ArrayLike<number>, stride: number, label: string): void {
   requireCondition(array.length % stride === 0, `Invalid ${label} stride`);
   for (let i = 0; i < array.length; i++) {
     requireCondition(Number.isFinite(array[i]), `Non-finite ${label} value`);
@@ -151,32 +151,12 @@ function checkGround(batch: GroundBatch): void {
 }
 
 export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigin): void {
-  for (const {
-    segments,
-    sectionDistances,
-    spanEndpoints,
-    width,
-    widthUnit,
-    color,
-    dash,
-  } of batches) {
+  for (const { segments, width, widthUnit, color, dash } of batches) {
+    requireCondition(
+      ArrayBuffer.isView(segments) && segments.BYTES_PER_ELEMENT === Float64Array.BYTES_PER_ELEMENT,
+      'Expected Float64 line segments',
+    );
     checkArray(segments, SEGMENT_STRIDE, 'line segment');
-    const count = segments.length / SEGMENT_STRIDE;
-    if (spanEndpoints) {
-      requireCondition(
-        spanEndpoints.length === count * 6,
-        'Expected two span endpoints per segment',
-      );
-    }
-    if (sectionDistances) {
-      requireCondition(
-        sectionDistances.length === count * 2,
-        'Expected two section distances per segment',
-      );
-      for (const distance of sectionDistances) {
-        requireCondition(Number.isFinite(distance) && distance >= 0, 'Invalid section distance');
-      }
-    }
     checkColor(color);
     requireCondition(
       Number.isFinite(Math.fround(width)) &&
@@ -193,31 +173,28 @@ export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigi
       );
     }
     for (let i = 0; i < segments.length; i += SEGMENT_STRIDE) {
-      requireCondition(
-        segments[i + 12]! >= 0 &&
-          (segments[i]! !== segments[i + 3]! ||
-            segments[i + 1]! !== segments[i + 4]! ||
-            segments[i + 2]! !== segments[i + 5]!),
-        'Invalid segment length or endpoints',
-      );
-      if (spanEndpoints) {
-        const j = (i / SEGMENT_STRIDE) * 6;
-        let forward = 0;
-        for (let axis = 0; axis < 3; axis++) {
-          const start = spanEndpoints[j + axis]!;
-          const end = spanEndpoints[j + axis + 3]!;
-          const anchor = axis === 0 ? origin.originU : axis === 1 ? origin.originV : 0;
-          const direction = Math.fround(end - start);
-          requireCondition(
-            Number.isFinite(Math.fround(start - anchor)) &&
-              Number.isFinite(Math.fround(end - anchor)) &&
-              Number.isFinite(direction),
-            'Span exceeds the local Float32 range',
-          );
-          forward += direction * (segments[i + axis + 3]! - segments[i + axis]!);
-        }
-        requireCondition(forward > 0, 'Span endpoints must follow the section');
+      const prefix = segments[i + 12]!;
+      const from = segments[i + 13]!;
+      const to = segments[i + 14]!;
+      requireCondition(prefix >= 0 && Number.isFinite(Math.fround(prefix)), 'Invalid path prefix');
+      requireCondition(from >= 0 && from < to && to <= 1, 'Invalid section interval');
+      let nonzero = false;
+      for (let axis = 0; axis < 3; axis++) {
+        const start = segments[i + axis]!;
+        const end = segments[i + axis + 3]!;
+        const anchor = axis === 0 ? origin.originU : axis === 1 ? origin.originV : 0;
+        const difference = Math.fround(end - start);
+        requireCondition(
+          Number.isFinite(Math.fround(start - anchor)) &&
+            Number.isFinite(Math.fround(end - anchor)) &&
+            Number.isFinite(difference) &&
+            Number.isFinite(Math.fround(segments[i + axis + 6]!)) &&
+            Number.isFinite(Math.fround(segments[i + axis + 9]!)),
+          'Line exceeds the local Float32 range',
+        );
+        nonzero ||= difference !== 0;
       }
+      requireCondition(nonzero, 'Expected a nonzero line span');
     }
   }
 }

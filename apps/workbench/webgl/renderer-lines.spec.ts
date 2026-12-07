@@ -7,7 +7,7 @@ test('draws all ground before drawing corridors across chunk boundaries', async 
     const lab = window.renderLab;
     await lab.ready;
     lab.resize(100, 100);
-    const line = lab.line([[2, 16, 0, 14, 16, 0, 0, 0, 0, 0, 0, 0, 0]], 8, [1, 0, 0, 1]);
+    const line = lab.line([[2, 16, 0, 14, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]], 8, [1, 0, 0, 1]);
     lab.backend.setChunk('first', {
       ...lab.chunk(),
       ground: [{ rectangles: new Float32Array([0, 0, 8, 32]), color: [0, 0, 1, 1] }],
@@ -59,7 +59,7 @@ for (const mode of ['plan', 'isometric'] as const) {
         const profile = (t: number, across: number) =>
           at(from.x + t * dx - across * dy, from.y + t * dy + across * dx);
         const frame = lab.frame(camera, ['whole']);
-        const hair = lab.line([[-2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], 0.2);
+        const hair = lab.line([[-2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]], 0.2);
         backend.setChunk('whole', { ...lab.chunk(), polylines: hair.polylines });
         backend.draw(frame);
         const hairline = [profile(14, 0), profile(14, 1.8)];
@@ -84,17 +84,11 @@ for (const mode of ['plan', 'isometric'] as const) {
           for (const reversed of [false, true]) {
             const a: [number, number] = reversed ? (turn ? [0, 2] : [2, 0]) : [-2, 0];
             const b: [number, number] = reversed ? [-2, 0] : turn ? [0, 2] : [2, 0];
-            const first = [...a, 0, 0, 0, 0, 0, 0, 0, b[0], b[1], 0, 0];
-            const second = [0, 0, 0, ...b, 0, -a[0], -a[1], 0, 0, 0, 0, 2];
+            const first = [...a, 0, 0, 0, 0, 0, 0, 0, b[0], b[1], 0, 0, 0, 1];
+            const second = [0, 0, 0, ...b, 0, -a[0], -a[1], 0, 0, 0, 0, 2, 0, 1];
             const base = lab.line([first, second], 8, [1, 1, 1, 0.5]).polylines[0]!;
             for (const dash of [undefined, { onCss: 7, offCss: 5 }]) {
               const batch = dash ? { ...base, dash } : base;
-              // Place the second section in a different origin without moving its join.
-              const shifted = second.slice();
-              shifted[0] = shifted[0]! - 1;
-              shifted[1] = shifted[1]! + 1;
-              shifted[3] = shifted[3]! - 1;
-              shifted[4] = shifted[4]! + 1;
               backend.setChunk('whole', null);
               backend.setChunk('whole', { ...lab.chunk(), polylines: [batch] });
               backend.draw(frame);
@@ -107,11 +101,11 @@ for (const mode of ['plan', 'isometric'] as const) {
               backend.setChunk('second', null);
               backend.setChunk('first', {
                 ...lab.chunk(),
-                polylines: [{ ...batch, segments: new Float32Array(first) }],
+                polylines: [{ ...batch, segments: new Float64Array(first) }],
               });
               backend.setChunk('second', {
                 ...lab.chunk([], 1, -1),
-                polylines: [{ ...batch, segments: new Float32Array(shifted) }],
+                polylines: [{ ...batch, segments: new Float64Array(second) }],
               });
               backend.draw(lab.frame(camera, ['second', 'first']));
               const split = lab.image();
@@ -170,7 +164,7 @@ test('owns a joint pixel exactly once when its two chunks round differently', as
       backend.setChunk(id, {
         ...lab.chunk([], origin, 0),
         polylines: lab.line(
-          [[start - origin, 0, 0, end - origin, 0, 0, incoming, 0, 0, outgoing, 0, 0, 0]],
+          [[start, 0, 0, end, 0, 0, incoming, 0, 0, outgoing, 0, 0, 0, 0, 1]],
           8,
           color,
         ).polylines,
@@ -218,7 +212,7 @@ test('reduces the phase of a million-step route before evaluating its local dash
           const period = onCss + offCss;
           const reduced = ((length * pitch) % period) / pitch;
           function pixels(prefix: number) {
-            const base = lab.line([[-0.125, 0, 0, 0.125, 0, 0, 0, 0, 0, 0, 0, 0, prefix]])
+            const base = lab.line([[-0.125, 0, 0, 0.125, 0, 0, 0, 0, 0, 0, 0, 0, prefix, 0, 1]])
               .polylines[0]!;
             backend.setChunk('route', null);
             backend.setChunk('route', {
@@ -256,13 +250,10 @@ test('subdividing a straight run before a turn preserves the dashed stroke', asy
   const proof = await page.evaluate(async () => {
     const lab = window.renderLab;
     await lab.ready;
-    const corner = [0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 3];
-    const whole = [[-3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], corner];
-    const split = [
-      [-3, 0, 0, -1.5, 0, 0, 0, 0, 0, 1, 0, 0, 0],
-      [-1.5, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.5],
-      corner,
-    ];
+    const corner = [0, 0, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, 3, 0, 1];
+    const horizontal = (t0: number, t1: number) => [-3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, t0, t1];
+    const whole = [horizontal(0, 1), corner];
+    const split = [horizontal(0, 0.5), horizontal(0.5, 1), corner];
     return (['plan', 'isometric'] as const).map((mode) => {
       const frame = lab.frame(lab.camera(mode, mode === 'plan' ? 20 : 40), ['route']);
       function image(rows: number[][], revision: number) {
@@ -305,47 +296,29 @@ test('partitions a translucent corner when the chunk cut falls inside the stroke
       const tail = reverse ? 0.125 : Math.fround(0.1);
       const beforeCut = reverse ? 2.875 : 3;
       const vertical = reverse ? 3 : 2;
-      const routeLength = beforeCut + tail + vertical;
       const pivot = 16 + tail;
-      const turn = [tail, 0, 0, tail, vertical, 0, 1, 0, 0, 0, 0, 0, beforeCut + tail];
+      const start = 16 - beforeCut;
+      const run = pivot - start;
+      const cut = reverse ? tail / run : beforeCut / run;
+      const horizontal = (t0: number, t1: number) =>
+        reverse
+          ? [pivot, 0, 0, start, 0, 0, 0, -vertical, 0, 0, 0, 0, vertical, t0, t1]
+          : [start, 0, 0, pivot, 0, 0, 0, 0, 0, 0, vertical, 0, 0, t0, t1];
+      const turn = reverse
+        ? [pivot, vertical, 0, pivot, 0, 0, 0, 0, 0, -run, 0, 0, 0, 0, 1]
+        : [pivot, 0, 0, pivot, vertical, 0, run, 0, 0, 0, 0, 0, run, 0, 1];
       for (const dashed of [false, true]) {
-        function install(id: string, origin: number, rows: number[][], extras?: number[]) {
-          const oriented = reverse
-            ? rows
-                .map((row) => {
-                  const length = Math.hypot(row[3]! - row[0]!, row[4]! - row[1]!);
-                  return [
-                    ...row.slice(3, 6),
-                    ...row.slice(0, 3),
-                    ...row.slice(9, 12).map((v) => -v),
-                    ...row.slice(6, 9).map((v) => -v),
-                    routeLength - row[12]! - length,
-                  ];
-                })
-                .reverse()
-            : rows;
-          const distances = reverse ? extras?.slice().reverse() : extras;
-          const batch = lab.line(oriented, 16, [1, 1, 1, 0.5]).polylines[0]!;
+        function install(id: string, origin: number, rows: number[][]) {
+          const batch = lab.line(rows, 16, [1, 1, 1, 0.5]).polylines[0]!;
           lab.backend.setChunk(id, {
             ...lab.chunk([], origin),
             geometryRevision: ++revision,
-            polylines: [
-              {
-                ...batch,
-                ...(dashed ? { dash: { onCss: 7, offCss: 5 } } : {}),
-                ...(distances ? { sectionDistances: new Float32Array(distances) } : {}),
-              },
-            ],
+            polylines: [dashed ? { ...batch, dash: { onCss: 7, offCss: 5 } } : batch],
           });
         }
-        install('whole', 16, [[-beforeCut, 0, 0, tail, 0, 0, 0, 0, 0, 0, 1, 0, 0], turn]);
-        install('first', 0, [[16 - beforeCut, 0, 0, 16, 0, 0, 0, 0, 0, 0, 1, 0, 0]], [0, tail]);
-        install(
-          'second',
-          16,
-          [[0, 0, 0, tail, 0, 0, 0, 0, 0, 0, 1, 0, beforeCut], turn],
-          [beforeCut, 0, 0, 0],
-        );
+        install('whole', 16, reverse ? [turn, horizontal(0, 1)] : [horizontal(0, 1), turn]);
+        install('first', 0, [reverse ? horizontal(cut, 1) : horizontal(0, cut)]);
+        install('second', 16, reverse ? [turn, horizontal(0, cut)] : [horizontal(cut, 1), turn]);
         for (const mode of ['plan', 'isometric'] as const) {
           for (const dpr of [1, 2]) {
             lab.resize(128, 128, dpr);
@@ -382,52 +355,53 @@ test('partitions a translucent corner when the chunk cut falls inside the stroke
   expect(proof.error).toBe(0);
 });
 
-test('validates, retains and releases optional line streams on overlay edits', async ({ page }) => {
+test('validates, retains and releases an overlay line batch', async ({ page }) => {
   await mountRenderer(page);
   const proof = await page.evaluate(async () => {
     const lab = window.renderLab;
     await lab.ready;
     lab.backend.setChunk('a', lab.chunk());
-    const batch = lab.line([[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0]]).polylines[0]!;
+    const row = [0, 0, 0, 1.125, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1 / 1.125];
+    const overlay = lab.line([row]);
     lab.reset();
-    lab.backend.setOverlay('a', {
-      revision: 0,
-      polylines: [
-        {
-          ...batch,
-          sectionDistances: new Float32Array([0, 0.125]),
-          spanEndpoints: new Float64Array([0, 0, 0, 1.125, 0, 0]),
-        },
-      ],
-    });
-    const writes = lab.trace.writes.map((w) => w.bytes);
+    lab.backend.setOverlay('a', overlay);
+    const writes = lab.trace.writes.length;
     const created = [...lab.trace.created];
     const camera = lab.camera('plan', 12);
     lab.backend.draw(lab.frame(camera, ['a']));
     lab.reset();
     const invalid = [
-      ...[[0], [1, -1], [0, Infinity], [NaN, 0]].map((values) => ({
-        sectionDistances: new Float32Array(values),
-      })),
+      row.slice(1),
       ...[
-        [1, 0],
-        [0, 0, 0, 0, 0, 0],
-        [1, 0, 0, 0, 0, 0],
-        [0, 0, 0, 1, NaN, 0],
-        [Infinity, 0, 0, 1, 0, 0],
-        [0, 0, 0, 1e100, 0, 0],
-        [0, 0, 0, 1e-100, 0, 0],
-      ].map((values) => ({ spanEndpoints: new Float64Array(values) })),
+        [0, Infinity],
+        [2, NaN],
+        [3, 0],
+        [3, 1e100],
+        [3, 1e-100],
+        [6, Infinity],
+        [9, NaN],
+        [12, -1],
+        [12, Infinity],
+        [13, -0.01],
+        [13, 1],
+        [14, 0],
+        [14, 1.01],
+        [14, NaN],
+      ].map(([field, value]) => {
+        const copy = row.slice();
+        copy[field!] = value!;
+        return copy;
+      }),
     ];
-    const rejected = invalid.every((stream) => {
+    const accepted = invalid.filter((badRow) => {
       try {
-        lab.backend.setOverlay('a', {
-          revision: 1,
-          polylines: [{ ...batch, ...stream }],
-        });
-        return false;
+        lab.backend.setOverlay('a', { ...lab.line([badRow]), revision: 1 });
+        return true;
       } catch (error) {
-        return error instanceof RangeError;
+        if (error instanceof RangeError) {
+          return false;
+        }
+        throw error;
       }
     });
     camera.panBy(1, 2);
@@ -436,15 +410,15 @@ test('validates, retains and releases optional line streams on overlay edits', a
     lab.backend.setChunk('a', null);
     return {
       writes,
-      rejected,
+      accepted,
       stable,
       released: created.every((id) => lab.trace.deleted.includes(id)),
       error: lab.gl.getError(),
     };
   });
   expect(proof).toEqual({
-    writes: [52, 24, 52],
-    rejected: true,
+    writes: 1,
+    accepted: [],
     stable: 0,
     released: true,
     error: 0,
@@ -460,37 +434,14 @@ test('covers an oblique cut exactly once across two chunk-local coordinate syste
     await lab.ready;
     lab.resize(96, 96, 2);
     const origin = 1_000_000;
-    const lengthPerU = Math.hypot(1, 1 / 3);
+    const start = [origin + 96, -origin - 8, 0];
+    const end = [origin + 129, -origin + 3, 0];
+    const span = [...start, ...end, 0, 0, 0, 0, 0, 0, 0];
     function install(id: string, startU: number, endU: number, originU: number, originV: number) {
-      const row = [
-        startU - originU,
-        (startU - 120) / 3 - originV,
-        0,
-        endU - originU,
-        (endU - 120) / 3 - originV,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        (startU - 96) * lengthPerU,
-      ];
-      const batch = lab.line([row], 16, [1, 1, 1, 0.5]).polylines[0]!;
+      const row = [...span, (startU - 96) / 33, (endU - 96) / 33];
       lab.backend.setChunk(id, {
         ...lab.chunk([], origin + originU, -origin + originV),
-        polylines: [
-          id === 'whole'
-            ? batch
-            : {
-                ...batch,
-                sectionDistances: new Float32Array([
-                  (startU - 96) * lengthPerU,
-                  (129 - endU) * lengthPerU,
-                ]),
-              },
-        ],
+        polylines: lab.line([row], 16, [1, 1, 1, 0.5]).polylines,
       });
     }
     install('whole', 96, 129, 128, 0);
@@ -526,52 +477,19 @@ test('shares the raster edge of a cut between fractionally anchored chunks', asy
       [16.1, 0, 0.53125, 48, 44],
       [256.3, 0.5, 0.265625, 47, 46],
     ] as const) {
-      const rate = Math.hypot(1, slope);
-      const points = new Float64Array([
-        world + cut - 4,
-        -world - 4 * slope,
-        0,
-        world + cut + 5,
-        -world + 5 * slope,
-        0,
-      ]);
-      const install = (id: string, start: number, end: number, origin: number) => {
-        const batch = lab.line(
-          [
-            [
-              cut + start - origin,
-              start * slope,
-              0,
-              cut + end - origin,
-              end * slope,
-              0,
-              0,
-              0,
-              0,
-              0,
-              0,
-              0,
-              (4 + start) * rate,
-            ],
-          ],
-          8,
-          [1, 1, 1, 0.5],
-        ).polylines[0]!;
+      const start = [world + cut - 4, -world - 4 * slope, 0];
+      const end = [world + cut + 5, -world + 5 * slope, 0];
+      const install = (id: string, t0: number, t1: number, origin: number) => {
+        const row = [...start, ...end, 0, 0, 0, 0, 0, 0, 0, t0, t1];
         lab.backend.setChunk(id, {
           ...lab.chunk([], world + origin, -world),
           geometryRevision: ++revision,
-          polylines: [
-            {
-              ...batch,
-              spanEndpoints: points,
-              sectionDistances: new Float32Array([(4 + start) * rate, (5 - end) * rate]),
-            },
-          ],
+          polylines: lab.line([row], 8, [1, 1, 1, 0.5]).polylines,
         });
       };
-      install('whole', -4, 5, cut);
-      install('first', -4, 0, 0);
-      install('second', 0, 5, cut);
+      install('whole', 0, 1, cut);
+      install('first', 0, 4 / 9, 0);
+      install('second', 4 / 9, 1, cut);
       const camera = lab.camera('plan', 64, world + cut - pan / 64, -world);
       const sample = (ids: string[]) => {
         lab.backend.draw(lab.frame(camera, ids));
@@ -604,18 +522,14 @@ test('draws each side of a distant oblique cut on its own', async ({ page }) => 
     const cut = 500_000.03125;
     const cutU = u + 0.6 * cut;
     const cutV = v + 0.8 * cut;
-    const spanEndpoints = new Float64Array([u, v, 0, u + 600_000, v + 800_000, 0]);
     const camera = lab.camera('plan', 4096, cutU + 0.375 / 4096, cutV - 0.3125 / 4096);
+    const span = [u, v, 0, u + 600_000, v + 800_000, 0, 0, 0, 0, 0, 0, 0, 0];
     function sample(from: number, to: number, originU: number, originV: number) {
-      const points = (d: number) => [u + 0.6 * d - originU, v + 0.8 * d - originV, 0];
-      const row = [...points(from), ...points(to), 0, 0, 0, 0, 0, 0, from];
-      const batch = lab.line([row], 10).polylines[0]!;
+      const row = [...span, from / length, to / length];
       lab.backend.setChunk('part', null);
       lab.backend.setChunk('part', {
         ...lab.chunk([], originU, originV),
-        polylines: [
-          { ...batch, spanEndpoints, sectionDistances: new Float32Array([from, length - to]) },
-        ],
+        polylines: lab.line([row], 10).polylines,
       });
       lab.backend.draw(lab.frame(camera, ['part']));
       return [lab.pixel(41, 40)[0], lab.pixel(53, 56)[0]];
@@ -629,6 +543,141 @@ test('draws each side of a distant oblique cut on its own', async ({ page }) => 
     [255, 0],
     [0, 255],
   ]);
+});
+
+test('retains fractional cuts near both ends and the middle of a million-unit span', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const samples = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.resize(96, 96);
+    const length = 1_000_000;
+    const samples = [];
+    let revision = 0;
+    for (const cut of [0.04, 500_000.012345, length - 0.04]) {
+      const camera = lab.camera('plan', 4096, cut, 0);
+      for (const [from, to] of [
+        [Math.max(0, cut - 1), cut],
+        [cut, Math.min(length, cut + 1)],
+      ] as const) {
+        const origin = cut - 65536.04;
+        const row = [0, 0, 0, length, 0, 0, 0, 0, 0, 0, 0, 0, 0, from / length, to / length];
+        lab.backend.setChunk('part', {
+          ...lab.chunk([], origin),
+          geometryRevision: ++revision,
+          polylines: lab.line([row], 8).polylines,
+        });
+        lab.backend.draw(lab.frame(camera, ['part']));
+        samples.push([lab.pixel(45, 48)[0], lab.pixel(50, 48)[0]]);
+      }
+    }
+    return samples;
+  });
+  expect(samples).toEqual([
+    [255, 0],
+    [0, 255],
+    [255, 0],
+    [0, 255],
+    [255, 0],
+    [0, 255],
+  ]);
+});
+
+test('keeps the physical dash phase across a fractional cut in a million-unit span', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    const size = 96;
+    const length = 1_000_000;
+    const prefix = 750_000.01234567;
+    const cut = 500_000.012345;
+    const u = 1_000_000.25;
+    const v = -999_999.625;
+    const t = cut / length;
+    lab.resize(size, size);
+    function install(id: string, originU: number, t0: number, t1: number) {
+      const row = [u, v, 0, u + length, v, 0, 0, 0, 0, 0, 0, 0, prefix, t0, t1];
+      const batch = lab.line([row], 12, [1, 1, 1, 0.5]).polylines[0]!;
+      lab.backend.setChunk(id, {
+        ...lab.chunk([], originU, v),
+        polylines: [{ ...batch, dash: { onCss: 8, offCss: 8 } }],
+      });
+    }
+    install('whole', u, 0, 1);
+    install('left', u + cut - 65536.04, (cut - 1) / length, t);
+    install('right', u + cut + 11.375, t, (cut + 1) / length);
+    const results = [];
+    for (const mode of ['plan', 'isometric'] as const) {
+      const camera = lab.camera(mode, mode === 'plan' ? 4096 : 8192, u + cut, v);
+      function image(ids: string[]) {
+        lab.backend.draw(lab.frame(camera, ids));
+        return lab.image();
+      }
+      const whole = image(['whole']);
+      const left = image(['left']);
+      const right = image(['right']);
+      const both = image(['left', 'right']);
+      const reversed = image(['right', 'left']);
+      const phaseAtCut = (prefix + cut) * camera.cellPitchCss();
+      const directionScale = mode === 'plan' ? 1 : Math.sqrt(1.25);
+      const dx = 1 / directionScale;
+      const dy = mode === 'plan' ? 0 : 0.5 / directionScale;
+      let lit = 0;
+      let gap = 0;
+      let mismatches = 0;
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const px = x + 0.5 - size / 2;
+          const py = size / 2 - y - 0.5;
+          const along = px * dx + py * dy;
+          const across = py * dx - px * dy;
+          const phase = (phaseAtCut + along) % 16;
+          // Sample the fully covered centers of dashes and gaps on each side.
+          if (
+            Math.abs(along) < 1 ||
+            Math.abs(across) > 3 ||
+            Math.min(phase % 8, 8 - (phase % 8)) < 1
+          ) {
+            continue;
+          }
+          const i = 4 * (y * size + x);
+          const expected = phase < 8 ? 188 : 0;
+          if (expected) {
+            lit++;
+          } else {
+            gap++;
+          }
+          if (
+            whole[i] !== expected ||
+            left[i] !== (along < 0 ? expected : 0) ||
+            right[i] !== (along > 0 ? expected : 0)
+          ) {
+            mismatches++;
+          }
+        }
+      }
+      results.push({
+        lit,
+        gap,
+        mismatches,
+        same: both.every(
+          (value, i) => Math.abs(value - whole[i]!) <= 1 && Math.abs(reversed[i]! - whole[i]!) <= 1,
+        ),
+      });
+    }
+    return results;
+  });
+  for (const result of proof) {
+    expect(result.lit).toBeGreaterThan(50);
+    expect(result.gap).toBeGreaterThan(50);
+    expect(result.mismatches).toBe(0);
+    expect(result.same).toBe(true);
+  }
 });
 
 test('uses the original slope on both sides of oblique joins and grid cuts', async ({ page }) => {
@@ -664,7 +713,10 @@ test('uses the original slope on both sides of oblique joins and grid cuts', asy
       [cornerPath(1 / 16), 16 + 1 / 16, 0, 8, 1, 1],
     ] as const) {
       for (const reverse of [false, true]) {
-        const points = reverse ? original.slice().reverse() : original;
+        const points = original.map(([u, v]) => [origin + u, -origin + v] as const);
+        if (reverse) {
+          points.reverse();
+        }
         const directions = points
           .slice(1)
           .map((b, i) => [b[0] - points[i]![0], b[1] - points[i]![1], 0]);
@@ -675,50 +727,33 @@ test('uses the original slope on both sides of oblique joins and grid cuts', asy
           const a = points[i]!;
           const b = points[i + 1]!;
           const length = Math.hypot(...dir);
-          const install = (
-            ids: string[],
-            lo: number,
-            hi: number,
-            ou: number,
-            ov: number,
-            clip: boolean,
-          ) => {
+          const install = (ids: string[], lo: number, hi: number, ou: number, ov: number) => {
             const id = (ids === whole ? 'span' : 'piece') + ids.length;
             ids.push(id);
             const row = [
-              a[0] + lo * dir[0]! - ou,
-              a[1] + lo * dir[1]! - ov,
+              ...a,
               0,
-              a[0] + hi * dir[0]! - ou,
-              a[1] + hi * dir[1]! - ov,
+              ...b,
               0,
               ...(directions[i - 1] ?? [0, 0, 0]),
               ...(directions[i + 1] ?? [0, 0, 0]),
-              prefix + lo * length,
+              prefix,
+              lo,
+              hi,
             ];
-            const batch = lab.line([row], 16, [1, 1, 1, 0.5]).polylines[0]!;
             lab.backend.setChunk(id, {
-              ...lab.chunk([], origin + ou, -origin + ov),
+              ...lab.chunk([], ou, ov),
               geometryRevision: ++revision,
-              polylines: [
-                {
-                  ...batch,
-                  spanEndpoints: new Float64Array([
-                    origin + a[0],
-                    -origin + a[1],
-                    0,
-                    origin + b[0],
-                    -origin + b[1],
-                    0,
-                  ]),
-                  ...(clip
-                    ? { sectionDistances: new Float32Array([lo * length, (1 - hi) * length]) }
-                    : {}),
-                },
-              ],
+              polylines: lab.line([row], 16, [1, 1, 1, 0.5]).polylines,
             });
           };
-          install(whole, 0, 1, original === cutPath ? 128 : Math.floor(centerU), 0, false);
+          install(
+            whole,
+            0,
+            1,
+            origin + (original === cutPath ? 128 : Math.floor(centerU)),
+            -origin,
+          );
           const cuts = [0, 1];
           for (const axis of [0, 1] as const) {
             const lower = Math.min(a[axis], b[axis]);
@@ -738,7 +773,6 @@ test('uses the original slope on both sides of oblique joins and grid cuts', asy
               hi,
               16 * Math.floor((a[0] + mid * dir[0]!) / 16),
               16 * Math.floor((a[1] + mid * dir[1]!) / 16),
-              cuts.length > 2,
             );
           }
           prefix += length;

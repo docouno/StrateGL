@@ -81,9 +81,11 @@ test('retains the geometry and attributes of 10,000 instances across camera fram
     const reused = trace.writes.length;
 
     lab.reset();
-    backend.setOverlay('0', lab.line([[0, 25, 0, 100, 25, 0, 0, 0, 0, 0, 0, 0, 0]]));
+    backend.setOverlay('0', lab.line([[0, 25, 0, 100, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]]));
     const overlayWrites = trace.writes.slice();
+    lab.reset();
     backend.draw(frame);
+    const overlayFrameWrites = trace.writes.length;
     backend.setOverlay('0', null);
 
     lab.reset();
@@ -102,6 +104,7 @@ test('retains the geometry and attributes of 10,000 instances across camera fram
       changedBluePixels: changed.filter((value, i) => i % 4 === 2 && value === 255).length,
       reused,
       overlayWrites,
+      overlayFrameWrites,
       registeredAgain: trace.instances.slice(),
       error: gl.getError(),
     };
@@ -126,7 +129,11 @@ test('retains the geometry and attributes of 10,000 instances across camera fram
   expect(proof.changedBluePixels).toBeGreaterThan(3000);
   expect(proof.reused).toBe(0);
   expect(proof.overlayWrites).toHaveLength(1);
-  expect(proof.overlayWrites[0]!.bytes).toBe(52);
+  const overlayWrite = proof.overlayWrites[0]!;
+  expect(overlayWrite.path).toBe('bufferData');
+  expect(overlayWrite.bytes).toBeGreaterThan(0);
+  expect(proof.firstWrites.map((write) => write.handle)).not.toContain(overlayWrite.handle);
+  expect(proof.overlayFrameWrites).toBe(0);
   expect(proof.registeredAgain).toEqual([1, 5000]);
   expect(proof.error).toBe(0);
 });
@@ -290,7 +297,7 @@ test('replays pass order after overlay and updates hidden template bounds', asyn
     backend.setMaterialAtlas(lab.atlas());
     const camera = lab.camera('plan', 32);
     const frame = lab.frame(camera, ['box']);
-    const route = lab.line([[-1.5, 0, 0, 1.5, 0, 0, 0, 0, 0, 0, 0, 0, 0]], 8, [1, 1, 1, 1]);
+    const route = lab.line([[-1.5, 0, 0, 1.5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]]);
     backend.setChunk('box', {
       ...lab.chunk([lab.volume([-0.5, -0.5, 0, 1, 1, 1], [1, 0, 0, 0])]),
       polylines: route.polylines,
@@ -380,7 +387,7 @@ for (const mode of ['normal', 'no-float'] as const) {
       const containerInstances = lab.trace.instances.reduce((total, count) => total + count, 0);
       const extraTextures = lab.trace.writes.filter((write) => write.path.startsWith('tex'));
       backend.setChunk('overlay', lab.chunk());
-      const overlay = lab.line([[-2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]], 8, [1, 1, 1, 0.5]);
+      const overlay = lab.line([[-2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]], 8, [1, 1, 1, 0.5]);
       backend.setOverlay('overlay', overlay);
       backend.draw(lab.frame(camera, ['overlay']));
       const linear = lab.pixel(64, 64);
@@ -629,9 +636,6 @@ test('initializes the resolve, clip and raster state of an existing context', as
     canvas.width = canvas.height = 16;
     const gl = canvas.getContext('webgl2', { antialias: false })!;
     gl.enableVertexAttribArray(2);
-    for (let location = 6; location <= 11; location++) {
-      gl.vertexAttribI4i(location, 1, 2, 3, 4);
-    }
     const polygon = gl.getExtension('WEBGL_polygon_mode') as {
       polygonModeWEBGL(face: number, mode: number): void;
       LINE_WEBGL: number;
@@ -661,8 +665,11 @@ test('initializes the resolve, clip and raster state of an existing context', as
     const camera = api.createViewportCamera({ mode: 'plan', zoom: 4, widthCss: 16, heightCss: 16 });
     backend!.setChunk('top', {
       ...window.renderLab.chunk(),
-      polylines: window.renderLab.line([[-2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]], 2, [0, 1, 0, 1])
-        .polylines,
+      polylines: window.renderLab.line(
+        [[-2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]],
+        2,
+        [0, 1, 0, 1],
+      ).polylines,
       ground: [
         {
           rectangles: new Float32Array([-2, -2, 4, 2]),

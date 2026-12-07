@@ -15,7 +15,8 @@ import {
 import { groundShaders, lineShaders, resolveShaders, volumeShaders } from './shaders.js';
 import { GLProgram, GLResources, WebGL2Error } from './webgl-resources.js';
 
-const SPAN_STRIDE = 13;
+const LINE_STRIDE = 22;
+const CUT_POSITION_WORDS = 10;
 const EMPTY: readonly never[] = [];
 
 interface Mesh {
@@ -25,13 +26,11 @@ interface Mesh {
 }
 
 interface GroundMesh extends Mesh {
-  color: SrgbColor;
+  linearColor: ReturnType<typeof premultiply>;
 }
 
 interface LineMesh extends GroundMesh {
   source: PolylineBatch;
-  sectionDistances: WebGLBuffer | null;
-  spanEndpoints: WebGLBuffer | null;
 }
 
 interface TemplateMesh {
@@ -59,62 +58,42 @@ type ViewUniforms = Record<
   WebGLUniformLocation | null
 >;
 
-// Reconstruct each shared cut in world space before converting to the owner's GPU chart.
-function sectionPositions(
-  source: Float32Array,
-  distances: Float32Array,
-  points: Float64Array,
-  origin: ChunkOrigin,
-): { segments: Float32Array; cuts: Float32Array } {
-  const segments = new Float32Array(source);
-  const cuts = new Float32Array(distances.length * 3);
-  for (let row = 0; row < distances.length / 2; row++) {
-    const span = row * 6;
-    const length = Math.hypot(
-      points[span + 3]! - points[span]!,
-      points[span + 4]! - points[span + 1]!,
-      points[span + 5]! - points[span + 2]!,
-    );
-    for (let side = 0; side < 2; side++) {
-      const distance = distances[row * 2 + side]!;
-      if (distance === 0) {
-        continue;
-      }
-      cuts[span + side] = 1;
-      const near = distance <= length / 2;
-      const farDistance = near ? Math.fround(length - distance) : distance;
-      const remaining = length - farDistance;
-      // A rounded far distance can lose the entire short section. In that case
-      // its submitted local endpoint still locates the cut to the input precision.
-      if (!near && remaining <= 0) {
-        continue;
-      }
-      const fraction = (remaining > 0 ? remaining : distance) / length;
-      const fromStart = side === 0 ? near : !near;
-      const first = fromStart ? span : span + 3;
-      const last = fromStart ? span + 3 : span;
-      for (let axis = 0; axis < 3; axis++) {
-        const start = points[first + axis]!;
-        const world = start + (points[last + axis]! - start) * fraction;
-        const anchor = axis === 0 ? origin.originU : axis === 1 ? origin.originV : 0;
-        const local = world - anchor;
-        const k = row * SEGMENT_STRIDE + side * 3 + axis;
-        segments[k] = local;
-        if (axis < 2) {
-          cuts[span + 2 + side * 2 + axis] = local - segments[k];
-        }
-      }
-    }
+// A shared t must produce the same world point before either chunk subtracts its origin.
+function pointAt(start: number, end: number, t: number): number {
+  if (t === 0) {
+    return start;
   }
-  return { segments, cuts };
+  if (t === 1) {
+    return end;
+  }
+  return t <= 0.5 ? start + t * (end - start) : end + (1 - t) * (start - end);
+}
+
+// Two local XYZ positions followed by the low words of their XY coordinates.
+function packEndpoints(
+  data: Float32Array,
+  offset: number,
+  axis: number,
+  start: number,
+  end: number,
+  origin: number,
+): void {
+  const localStart = start - origin;
+  const localEnd = end - origin;
+  data[offset + axis] = localStart;
+  data[offset + 3 + axis] = localEnd;
+  if (axis < 2) {
+    data[offset + 6 + axis] = localStart - data[offset + axis]!;
+    data[offset + 8 + axis] = localEnd - data[offset + 3 + axis]!;
+  }
 }
 
 function decode(value: number): number {
   return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
 }
 
-function premultiply([r, g, b, a]: SrgbColor): SrgbColor {
-  return [decode(r) * a, decode(g) * a, decode(b) * a, a];
+function premultiply([r, g, b, a]: SrgbColor) {
+  return [decode(r) * a, decode(g) * a, decode(b) * a, a] as const;
 }
 
 export class WebGLRenderer {
@@ -131,8 +110,6 @@ export class WebGLRenderer {
   private linearFormat = 0;
   private width = 0;
   private height = 0;
-  private outputAlpha = true;
-  private outputPremultiplied = true;
   private readonly templates = new Map<ResourceId, TemplateMesh>();
   private readonly chunks = new Map<ResourceId, ChunkMesh>();
   private readonly overlays = new Map<ResourceId, LineMesh[]>();
@@ -167,9 +144,6 @@ export class WebGLRenderer {
     for (const program of this.programs) {
       program.finish(resources);
     }
-    const attributes = gl.getContextAttributes();
-    this.outputAlpha = attributes?.alpha !== false;
-    this.outputPremultiplied = attributes?.premultipliedAlpha !== false;
     const surface = gl as WebGL2RenderingContext & {
       readonly drawingBufferFormat?: number;
       drawingBufferStorage(format: number, width: number, height: number): void;
@@ -192,16 +166,51 @@ export class WebGLRenderer {
       NEGATIVE_ONE_TO_ONE_EXT: number;
     } | null;
     clip?.clipControlEXT(clip.LOWER_LEFT_EXT, clip.NEGATIVE_ONE_TO_ONE_EXT);
-    // WebGL checks disabled active inputs against their generic attribute type even
-    // when the shader skips the source endpoints. The prior owner may have used integers.
-    for (let location = 8; location <= 11; location++) {
-      gl.vertexAttrib4f(location, 0, 0, 0, 0);
-    }
     this.resolveVao = resources.keep(gl.createVertexArray(), (vao) => gl.deleteVertexArray(vao));
     // The host may have disabled writes to the default framebuffer before handoff.
     // Set its draw destination once for this generation, before the first resolve.
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
     gl.drawBuffers([gl.BACK]);
+    // These settings are shared by every pass for the lifetime of this context generation.
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.RASTERIZER_DISCARD);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    gl.disable(gl.SAMPLE_COVERAGE);
+    gl.disable(gl.DITHER);
+    gl.colorMask(true, true, true, true);
+    gl.depthRange(0, 1);
+    gl.depthFunc(gl.LESS);
+    gl.clearDepth(1);
+    gl.blendEquation(gl.FUNC_ADD);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindSampler(0, null);
+    gl.bindSampler(1, null);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+    gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+    gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+
+    gl.useProgram(this.volumes.program);
+    gl.uniform1i(this.volumes.locations.u_albedo, 0);
+    gl.uniform1i(this.volumes.locations.u_masks, 1);
+    const attributes = gl.getContextAttributes();
+    gl.useProgram(this.resolve.program);
+    gl.uniform1i(this.resolve.locations.u_linear, 0);
+    gl.uniform1i(this.resolve.locations.u_alpha, attributes?.alpha === false ? 0 : 1);
+    gl.uniform1i(
+      this.resolve.locations.u_premultiply,
+      attributes?.premultipliedAlpha === false ? 0 : 1,
+    );
+    gl.useProgram(null);
+
     // Both formats blend in linear space. Encoding the 8-bit target in sRGB
     // preserves dark colors that would be rounded away in a linear RGBA8 target.
     this.linearFormat = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.SRGB8_ALPHA8;
@@ -236,13 +245,6 @@ export class WebGLRenderer {
     if (atlas) {
       const { width, height, albedo, masks } = atlas.source;
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
-      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
-      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
       this.albedo = this.texture(gl.LINEAR);
       gl.texImage2D(
         gl.TEXTURE_2D,
@@ -258,7 +260,6 @@ export class WebGLRenderer {
       this.masks = this.texture(gl.LINEAR);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, width, height, 0, gl.RG, gl.UNSIGNED_BYTE, masks);
       gl.bindTexture(gl.TEXTURE_2D, null);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
       resources.check('Upload material atlas');
     }
   }
@@ -346,60 +347,58 @@ export class WebGLRenderer {
     return { vao, buffer, count: data.length / stride };
   }
 
-  private spanBuffer(points: Float64Array, origin: ChunkOrigin): WebGLBuffer {
-    // Pack the forward vector before rounding, both local endpoints and their XY low words.
-    const packed = new Float32Array((points.length / 6) * SPAN_STRIDE);
-    for (let i = 0, j = 0; i < points.length; i += 6, j += SPAN_STRIDE) {
-      for (let axis = 0; axis < 3; axis++) {
-        const anchor = axis === 0 ? origin.originU : axis === 1 ? origin.originV : 0;
-        const start = points[i + axis]!;
-        const end = points[i + axis + 3]!;
-        const localStart = start - anchor;
-        const localEnd = end - anchor;
-        packed[j + axis] = end - start;
-        packed[j + 3 + axis] = localStart;
-        packed[j + 6 + axis] = localEnd;
-        if (axis < 2) {
-          packed[j + 9 + axis] = localStart - packed[j + 3 + axis]!;
-          packed[j + 11 + axis] = localEnd - packed[j + 6 + axis]!;
-        }
-      }
-    }
-    const buffer = this.upload(this.gl.ARRAY_BUFFER, packed, this.gl.STATIC_DRAW);
-    this.attribute(7, 3, SPAN_STRIDE, 0, 1);
-    this.attribute(8, 3, SPAN_STRIDE, 3, 1);
-    this.attribute(9, 3, SPAN_STRIDE, 6, 1);
-    this.attribute(10, 4, SPAN_STRIDE, 9, 1);
-    return buffer;
-  }
-
   private lineMeshes(lines: readonly PolylineBatch[], origin: ChunkOrigin): LineMesh[] {
     return lines.map((source) => {
-      const positions =
-        source.sectionDistances && source.spanEndpoints
-          ? sectionPositions(source.segments, source.sectionDistances, source.spanEndpoints, origin)
-          : null;
-      const mesh = this.mesh(positions?.segments ?? source.segments, SEGMENT_STRIDE);
-      for (let i = 0; i < 4; i++) {
-        this.attribute(i, 3, SEGMENT_STRIDE, i * 3, 1);
-      }
-      this.attribute(4, 1, SEGMENT_STRIDE, 12, 1);
-      let sectionDistances: WebGLBuffer | null = null;
-      if (source.sectionDistances) {
-        const stream = positions?.cuts ?? source.sectionDistances;
-        sectionDistances = this.upload(this.gl.ARRAY_BUFFER, stream, this.gl.STATIC_DRAW);
-        this.attribute(6, 2, positions ? 6 : 2, 0, 1);
-        if (positions) {
-          this.attribute(11, 4, 6, 2, 1);
+      const rows = source.segments;
+      let cutOffset = 0;
+      for (let i = 0; i < rows.length; i += SEGMENT_STRIDE) {
+        if (rows[i + 13] !== 0 || rows[i + 14] !== 1) {
+          cutOffset = LINE_STRIDE;
+          break;
         }
       }
-      return {
-        ...mesh,
-        source,
-        color: premultiply(source.color),
-        sectionDistances,
-        spanEndpoints: source.spanEndpoints ? this.spanBuffer(source.spanEndpoints, origin) : null,
-      };
+      // Whole spans reuse their original endpoints as both VAO inputs.
+      const stride = cutOffset ? LINE_STRIDE + CUT_POSITION_WORDS : LINE_STRIDE;
+      const data = new Float32Array((rows.length / SEGMENT_STRIDE) * stride);
+      for (let i = 0, j = 0; i < rows.length; i += SEGMENT_STRIDE, j += stride) {
+        const t0 = rows[i + 13]!;
+        const t1 = rows[i + 14]!;
+        for (let axis = 0; axis < 3; axis++) {
+          const start = rows[i + axis]!;
+          const end = rows[i + 3 + axis]!;
+          const anchor = axis === 0 ? origin.originU : axis === 1 ? origin.originV : 0;
+          packEndpoints(data, j, axis, start, end, anchor);
+          if (cutOffset) {
+            packEndpoints(
+              data,
+              j + cutOffset,
+              axis,
+              pointAt(start, end, t0),
+              pointAt(start, end, t1),
+              anchor,
+            );
+          }
+          data[j + 10 + axis] = end - start;
+          data[j + 13 + axis] = rows[i + 6 + axis]!;
+          data[j + 16 + axis] = rows[i + 9 + axis]!;
+        }
+        const prefix = rows[i + 12]!;
+        data[j + 19] = prefix;
+        data[j + 20] = prefix - data[j + 19]!;
+        data[j + 21] = Number(t0 > 0) + 2 * Number(t1 < 1);
+      }
+      const mesh = this.mesh(data, stride);
+      this.attribute(0, 3, stride, cutOffset, 1);
+      this.attribute(1, 3, stride, cutOffset + 3, 1);
+      this.attribute(2, 3, stride, 13, 1);
+      this.attribute(3, 3, stride, 16, 1);
+      this.attribute(4, 3, stride, 19, 1);
+      this.attribute(5, 3, stride, 10, 1);
+      this.attribute(6, 3, stride, 0, 1);
+      this.attribute(7, 3, stride, 3, 1);
+      this.attribute(8, 4, stride, 6, 1);
+      this.attribute(9, 4, stride, cutOffset + 6, 1);
+      return { ...mesh, source, linearColor: premultiply(source.color) };
     });
   }
 
@@ -410,64 +409,56 @@ export class WebGLRenderer {
     }
   }
 
-  private removeLines(lines: readonly LineMesh[]): void {
-    this.removeMeshes(lines);
-    for (const line of lines) {
-      if (line.sectionDistances) {
-        this.resources.remove(line.sectionDistances);
-      }
-      if (line.spanEndpoints) {
-        this.resources.remove(line.spanEndpoints);
-      }
+  updateChunkAttributes(id: ResourceId, data: ChunkData): void {
+    const gl = this.gl;
+    const volumes = this.chunks.get(id)!.volumes;
+    const batches = data.source.volumes ?? EMPTY;
+    for (let i = 0; i < volumes.length; i++) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, volumes[i]!.attributes);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, batches[i]!.attributes);
     }
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    this.resources.check('Update volume attributes');
   }
 
-  setChunk(id: ResourceId, data: ChunkData | null, attributesOnly = false): void {
+  setChunk(id: ResourceId, data: ChunkData | null): void {
     const gl = this.gl;
     const old = this.chunks.get(id);
-    if (attributesOnly && old && data) {
-      const batches = data.source.volumes ?? EMPTY;
-      for (let i = 0; i < old.volumes.length; i++) {
-        gl.bindBuffer(gl.ARRAY_BUFFER, old.volumes[i]!.attributes);
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, batches[i]!.attributes);
+    if (old) {
+      this.removeMeshes(old.ground);
+      this.removeMeshes(old.lines);
+      this.removeMeshes(old.volumes);
+      for (const volume of old.volumes) {
+        this.resources.remove(volume.attributes);
       }
-    } else {
-      if (old) {
-        this.removeMeshes(old.ground);
-        this.removeLines(old.lines);
-        this.removeMeshes(old.volumes);
-        for (const volume of old.volumes) {
-          this.resources.remove(volume.attributes);
-        }
-        this.chunks.delete(id);
-      }
-      if (data) {
-        const { source } = data;
-        const ground = (source.ground ?? EMPTY).map((batch) => {
-          const mesh = this.mesh(batch.rectangles, GROUND_STRIDE);
-          this.attribute(0, 4, GROUND_STRIDE, 0, 1);
-          return { ...mesh, color: premultiply(batch.color) };
-        });
-        const lines = this.lineMeshes(source.polylines ?? EMPTY, source);
-        const volumes = (source.volumes ?? EMPTY).map((batch) => {
-          const mesh = this.mesh(batch.geometry, INSTANCE_STRIDE);
-          this.attribute(3, 3, INSTANCE_STRIDE, 0, 1);
-          this.attribute(4, 3, INSTANCE_STRIDE, 3, 1);
-          const attributes = this.upload(gl.ARRAY_BUFFER, batch.attributes, gl.DYNAMIC_DRAW);
-          this.attribute(5, 4, ATTRIBUTE_STRIDE, 0, 1);
-          const template = this.templates.get(batch.template)!;
-          this.templateInputs(template);
-          return {
-            ...mesh,
-            attributes,
-            template,
-            templateId: batch.template,
-            materialId: batch.material,
-          };
-        });
-        gl.bindVertexArray(null);
-        this.chunks.set(id, { ground, lines, volumes });
-      }
+      this.chunks.delete(id);
+    }
+    if (data) {
+      const { source } = data;
+      const ground = (source.ground ?? EMPTY).map((batch) => {
+        const mesh = this.mesh(batch.rectangles, GROUND_STRIDE);
+        this.attribute(0, 4, GROUND_STRIDE, 0, 1);
+        return { ...mesh, linearColor: premultiply(batch.color) };
+      });
+      const lines = this.lineMeshes(source.polylines ?? EMPTY, source);
+      const volumes = (source.volumes ?? EMPTY).map((batch) => {
+        const mesh = this.mesh(batch.geometry, INSTANCE_STRIDE);
+        this.attribute(3, 3, INSTANCE_STRIDE, 0, 1);
+        this.attribute(4, 3, INSTANCE_STRIDE, 3, 1);
+        const attributes = this.upload(gl.ARRAY_BUFFER, batch.attributes, gl.DYNAMIC_DRAW);
+        this.attribute(5, 4, ATTRIBUTE_STRIDE, 0, 1);
+        const template = this.templates.get(batch.template)!;
+        this.templateInputs(template);
+        return {
+          ...mesh,
+          attributes,
+          template,
+          templateId: batch.template,
+          materialId: batch.material,
+        };
+      });
+      gl.bindVertexArray(null);
+      this.chunks.set(id, { ground, lines, volumes });
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     this.resources.check('Update render chunk');
@@ -476,7 +467,7 @@ export class WebGLRenderer {
   setOverlay(id: ResourceId, overlay: OverlayData | null): void {
     const old = this.overlays.get(id);
     if (old) {
-      this.removeLines(old);
+      this.removeMeshes(old);
       this.overlays.delete(id);
     }
     if (overlay) {
@@ -494,7 +485,6 @@ export class WebGLRenderer {
       return;
     }
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
     gl.bindTexture(gl.TEXTURE_2D, this.color);
     gl.texImage2D(
       gl.TEXTURE_2D,
@@ -569,18 +559,12 @@ export class WebGLRenderer {
       for (let j = 0; j < meshes.length; j++) {
         const mesh = meshes[j]!;
         const { width, widthUnit, dash } = mesh.source;
-        const c = mesh.color;
+        const c = mesh.linearColor;
         if (mesh.count === 0) {
           continue;
         }
         gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
         gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
-        if (!mesh.sectionDistances) {
-          gl.vertexAttrib2f(6, 0, 0);
-        }
-        if (!mesh.spanEndpoints) {
-          gl.vertexAttrib3f(7, 0, 0, 0);
-        }
         const on = dash?.onCss ?? 0;
         const off = dash?.offCss ?? 0;
         const period = on + off;
@@ -638,18 +622,13 @@ export class WebGLRenderer {
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
-    gl.depthFunc(gl.LESS);
     gl.disable(gl.BLEND);
     gl.useProgram(volumes.program);
     this.view(u, w, h, zoom, iso);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindSampler(0, null);
     gl.bindTexture(gl.TEXTURE_2D, this.albedo);
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindSampler(1, null);
     gl.bindTexture(gl.TEXTURE_2D, this.masks);
-    gl.uniform1i(u.u_albedo, 0);
-    gl.uniform1i(u.u_masks, 1);
 
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i]!;
@@ -696,18 +675,7 @@ export class WebGLRenderer {
     this.target(widthPx, heightPx);
 
     gl.viewport(0, 0, widthPx, heightPx);
-    gl.disable(gl.SCISSOR_TEST);
-    gl.disable(gl.STENCIL_TEST);
-    gl.disable(gl.CULL_FACE);
-    gl.disable(gl.RASTERIZER_DISCARD);
-    gl.disable(gl.POLYGON_OFFSET_FILL);
-    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
-    gl.disable(gl.SAMPLE_COVERAGE);
-    gl.disable(gl.DITHER);
-    gl.colorMask(true, true, true, true);
-    gl.depthRange(0, 1);
     gl.depthMask(true);
-    gl.clearDepth(1);
     const a = background[3];
     gl.clearColor(
       decode(background[0]) * a,
@@ -721,8 +689,6 @@ export class WebGLRenderer {
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.enable(gl.BLEND);
-    gl.blendEquation(gl.FUNC_ADD);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     const u = ground.locations;
     gl.useProgram(ground.program);
     this.view(u, w, h, scale, iso);
@@ -736,7 +702,7 @@ export class WebGLRenderer {
       this.origin(u, source.originU - centerU, source.originV - centerV);
       for (let j = 0; j < meshes.length; j++) {
         const mesh = meshes[j]!;
-        const c = mesh.color;
+        const c = mesh.linearColor;
         if (mesh.count === 0) {
           continue;
         }
@@ -758,11 +724,7 @@ export class WebGLRenderer {
     gl.bindVertexArray(this.resolveVao);
     gl.useProgram(resolve.program);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindSampler(0, null);
     gl.bindTexture(gl.TEXTURE_2D, this.color);
-    gl.uniform1i(resolve.locations.u_linear, 0);
-    gl.uniform1i(resolve.locations.u_alpha, this.outputAlpha ? 1 : 0);
-    gl.uniform1i(resolve.locations.u_premultiply, this.outputPremultiplied ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE1);

@@ -359,7 +359,7 @@ export async function mountRenderer(
               width,
               widthUnit: 'css',
               color,
-              segments: new Float32Array(segments.flat()),
+              segments: new Float64Array(segments.flat()),
             },
           ],
         };

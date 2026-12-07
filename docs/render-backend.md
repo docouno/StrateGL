@@ -82,7 +82,10 @@ backend.setChunk('specimen', {
     attributes: new Float32Array([0.3, 0.76, 0.95, 0]),
   }],
   polylines: [{
-    segments: new Float32Array([-2.5, 1.5, 0, 2.5, 1.5, 0, 0, 0, 0, 0, 0, 0, 0]),
+    segments: new Float64Array([
+      origin - 2.5, origin + 1.5, 0, origin + 2.5, origin + 1.5, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 1,
+    ]),
     width: 4,
     widthUnit: 'css',
     color: [1, 0.72, 0.25, 1],
@@ -102,7 +105,7 @@ The example shows the faces visible from the fixed dimetric view. Supply the com
 
 ## Retained data
 
-- Chunk origins are world-space JavaScript numbers. The backend subtracts the camera focus before converting the difference to GPU precision. Positions in chunks are local `Float32` values. Endpoints, dimensions, and heights use world units.
+- Chunk origins are world-space JavaScript numbers. The backend subtracts the camera focus before converting the difference to GPU precision. Ground rectangles and volume instances use chunk-local `Float32` positions. Polyline endpoints use world-space `Float64` coordinates. Dimensions and heights use world units.
 - A volume row contains a local anchor and three positive scale factors. The matching attribute row contains sRGB tint and a nonnegative linear emissive strength. A batch uses one template and one atlas region. The producer selects templates for the view and supplies complete footprints even when they extend into another chunk.
 - Keep submitted descriptors and typed arrays readable and immutable while registered. Register shared resources before their chunks. Replacement of a template or material atlas takes effect for all dependent registrations, including hidden ones. Remove dependent chunks before removing a referenced template or material.
 - Change `geometryRevision` to replace a chunk's geometry and attributes. An attribute-only change uses the same geometry revision and the same volume batch and row order. Only `attributeRevision` and the attribute arrays are read from that update. Revisions identify versions within one registration. Omit a chunk ID from the frame to hide it temporarily, or call `setChunk(id, null)` to release it and its overlay. A subsequent registration can reuse the ID and revisions.
@@ -110,15 +113,20 @@ The example shows the faces visible from the fixed dimetric view. Supply the com
 
 ## Lines and material pixels
 
-A line row consists of start XYZ, end XYZ, incoming direction XYZ, outgoing direction XYZ, and accumulated path length at the start. Use zero directions at true ends. At a join, supply the preceding and following segment directions even across a chunk boundary. Directions point along traversal. A closed outline supplies neighbors at its closing join. Exactly reversing or vanishing projected neighbors produce butt ends. Self-crossings composite in submission order.
+Each `PolylineBatch.segments` row is 15 `Float64` values in traversal order:
 
-When a chunk boundary cuts a straight span, supply optional `sectionDistances` with two nonnegative world distances per row: the omitted length before and after the section. Keep the row's endpoints in chunk-local coordinates and its prefix equal to the total path length up to the section start. Use the incoming and outgoing directions at the ends of the **original span** on every piece. For a three-unit span cut after 2.875 units, the first piece uses `[0, 0.125]` and the second uses `[2.875, 0]`. Both retain the original turn even when the stroke is wider than the last piece. Complete spans in the same batch use `[0, 0]`. Omitting the stream keeps the original 52-byte rows; supplying section distances alone adds eight GPU bytes per row.
+| Offset | Values |
+| --- | --- |
+| 0–5 | Original straight span's world start `(u, v, z)` and end `(u, v, z)` |
+| 6–11 | Incoming direction at the start and outgoing direction at the end, three world components each |
+| 12 | Cumulative path length in world steps at the original start |
+| 13–14 | Visible interval `[t0, t1]` along the original span, with `0 <= t0 < t1 <= 1` |
 
-For oblique joins and cuts across chunk origins, supply `spanEndpoints`, a `Float64Array` with six world coordinates per row: the original start and end `(u, v, z)` in traversal order. Copy the pair from the path before clipping and rounding. Reuse it for each piece of the same straight span. For the incoming and outgoing directions on neighboring spans, subtract the same original start from its end before conversion to Float32. Use `sectionDistances` for clipped sections as above. At each cut, round the shorter of the two distances to Float32 first. Subtract that stored value from the length of the original Float64 span to obtain the longer distance. Use this pair on opposite sides of the cut. The backend reconstructs the shared point before projecting it. If the stored longer distance rounds to the full span length, the chunk-local endpoint supplies the missing position. At that limit the cut inherits the precision of the submitted local coordinates. With only `segments`, the backend derives the slope and positions from the local endpoints.
+Use `[0, 1]` for a complete span. When a chunk boundary cuts it at `t = 0.75`, write the same original endpoints, neighbor directions and prefix into both chunks. The first chunk uses `[0, 0.75]` and the second uses `[0.75, 1]`. Compute the split parameter once so either chunk can draw its part independently. The backend computes the cut positions during registration and uploads coordinates relative to the owning chunk. An overlay moves with its owner, including after context restoration.
 
-The endpoint array costs 48 input bytes per row in batches that supply it. At registration the backend packs the direction and original endpoints into a chunk-local GPU stream. Clipped batches that supply both streams also retain the low parts of the local cut coordinates, adding 16 GPU bytes per row. In a retained overlay these coordinates are relative to the owner's origin at the time of registration. Moving that owner translates the overlay with it, including after context restoration.
+At each turn, get the incoming and outgoing directions from the adjoining original spans. Use zero directions at true path ends and fill in both neighbors at the closing join of an outline. Exactly reversing or vanishing projected neighbors produce butt ends. Self-crossings composite in submission order.
 
-Positive line widths clamp to at least one CSS pixel. World widths use the camera's cell pitch. Dash lengths are CSS pixels. For a dashed path made of axis-aligned ground segments, use distance in world steps along the entire path as the accumulated length, including earlier chunks. Both dash lengths must be positive. Line antialiasing uses the actual backing-pixels-per-CSS-pixel ratios.
+Positive line widths clamp to at least one CSS pixel. World widths use the camera's cell pitch. Dash lengths are CSS pixels. For a dashed path made of axis-aligned ground segments, count world steps along the entire path, including earlier chunks. Both dash lengths must be positive. Line antialiasing uses the actual backing-pixels-per-CSS-pixel ratios.
 
 The shared atlas contains tightly packed RGBA8 sRGB albedo and RG8 linear tint and emissive masks at the same dimensions. Row zero corresponds to texture coordinate `t=0`. Template UVs are normalized within their material rectangle and sampled between texel centers. Mask R interpolates between base and base × tint in linear RGB. Mask G scales emissive strength. Isometric faces receive fixed Lambert lighting, and plan uses the unlit tint and emissive result. Volumes are opaque. Ground and lines blend with premultiplied linear alpha. The default canvas receives premultiplied sRGB. For a canvas initialized before the factory call, the resolve respects its existing alpha mode. Initialization changes an explicitly configured sRGB drawing buffer to RGBA8 so the resolve encodes the output once. A straight-alpha canvas receives straight sRGB, and an opaque canvas composites against black in linear space before encoding to sRGB.
 

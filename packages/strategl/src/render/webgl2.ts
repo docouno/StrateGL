@@ -266,13 +266,12 @@ export function createWebGL2Backend(
       }
       checkRevision(source.geometryRevision);
       checkRevision(source.attributeRevision);
-      const attributesOnly = previous?.source.geometryRevision === source.geometryRevision;
-      if (previous && attributesOnly) {
+      if (previous && previous.source.geometryRevision === source.geometryRevision) {
         if (source.attributeRevision === previous.source.attributeRevision) {
           return;
         }
         previous.source = replaceAttributes(previous.source, source);
-        updateGpu((active) => active.setChunk(id, previous, true));
+        updateGpu((active) => active.updateChunkAttributes(id, previous));
       } else {
         const chunk = prepareChunk(source, templates, atlas);
         chunks.set(id, chunk);

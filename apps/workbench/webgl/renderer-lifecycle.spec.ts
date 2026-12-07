@@ -90,11 +90,10 @@ test('retains the registration origin of an overlay across owner moves and conte
     await lab.ready;
     lab.resize(32, 32);
     lab.backend.setChunk('owner', lab.chunk([], 1_000_000));
-    const batch = lab.line([[-1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0]]).polylines[0]!;
-    lab.backend.setOverlay('owner', {
-      revision: 0,
-      polylines: [{ ...batch, spanEndpoints: new Float64Array([999_999, 0, 0, 1_000_001, 0, 0]) }],
-    });
+    lab.backend.setOverlay(
+      'owner',
+      lab.line([[999_999, 0, 0, 1_000_001, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]]),
+    );
     lab.backend.draw(lab.frame(lab.camera('plan', 8, 1_000_000, 0), ['owner']));
     return lab.image();
   });
@@ -164,7 +163,7 @@ test('awaits readiness once and returns the demand-driven loop to idle', async (
       ...lab.chunk([lab.volume([1.5, 1.5, 0, 1, 1, 1], [1, 0, 0, 0])]),
       ground: [{ rectangles: new Float32Array([-1, -1, 2, 2]), color: [0, 0, 1, 1] }],
     });
-    backend.setOverlay('ground', lab.line([[-2, -2, 0, 2, -2, 0, 0, 0, 0, 0, 0, 0, 0]]));
+    backend.setOverlay('ground', lab.line([[-2, -2, 0, 2, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]]));
     const early = backend.draw(frame);
     for (let i = 0; i < 6; i++) {
       await new Promise(requestAnimationFrame);

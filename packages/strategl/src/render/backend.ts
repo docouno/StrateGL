@@ -43,25 +43,12 @@ export interface GroundBatch {
 
 export interface PolylineBatch {
   /**
-   * Per segment: local start and end (u,v,z), incoming and outgoing world direction (du,dv,dz),
-   * then cumulative length before the start, in axis-aligned ground steps. Zero directions
-   * denote true endpoints. At a join use the same adjoining directions on both sections.
+   * Per section: the original straight span's world start and end (u,v,z), incoming
+   * and outgoing directions (du,dv,dz), cumulative world steps at the original start,
+   * and the visible interval [t0,t1] along the span. Use [0,1] for a complete span.
+   * Adjacent sections share the same cut parameter. Zero directions denote path ends.
    */
-  readonly segments: Float32Array;
-  /**
-   * Per section: world distances along its straight span from the true start to the
-   * section start, and from the section end to the true end. Directions in segments
-   * then describe neighbors at the true ends. With spanEndpoints, round the shorter
-   * distance first and subtract it from the source length to obtain its complement.
-   * Omit for complete spans.
-   */
-  readonly sectionDistances?: Float32Array;
-  /**
-   * Per row: original world start (u,v,z) and end (u,v,z) in traversal order.
-   * For oblique joins and cuts, copy the same pair onto every piece before rounding
-   * to chunk-local coordinates. Use sectionDistances as well when cutting a span.
-   */
-  readonly spanEndpoints?: Float64Array;
+  readonly segments: Float64Array;
   readonly width: number;
   readonly widthUnit: 'css' | 'world';
   readonly color: SrgbColor;
