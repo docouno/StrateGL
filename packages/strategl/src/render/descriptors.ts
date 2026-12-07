@@ -16,7 +16,7 @@ export const GROUND_STRIDE = 4;
 export const SEGMENT_STRIDE = 15;
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
-export const GPU_INSTANCE_STRIDE = 23;
+export const GPU_INSTANCE_STRIDE = 27;
 export const ATTRIBUTE_STRIDE = 4;
 
 export type ChunkOrigin = Pick<RenderChunk, 'originU' | 'originV'>;
@@ -32,10 +32,10 @@ export interface VolumeBounds {
 }
 
 interface ChunkVolumeBounds extends VolumeBounds {
-  /** The chunk's minZ and maxZ are measured from this anchor. */
+  /** The chunk bounds are measured from this local anchor. */
+  readonly originU: number;
+  readonly originV: number;
   readonly originZ: number;
-  readonly minAnchorZ: number;
-  readonly maxAnchorZ: number;
 }
 
 export interface TemplateData {
@@ -248,9 +248,9 @@ export function chunkBounds(
   replacing?: { id: ResourceId; template: TemplateData },
 ): ChunkVolumeBounds | null {
   const bounds = emptyBounds();
+  let originU = 0;
+  let originV = 0;
   let originZ = 0;
-  let minAnchorZ = Infinity;
-  let maxAnchorZ = -Infinity;
   for (const batch of source.volumes ?? []) {
     const template =
       replacing?.id === batch.template ? replacing.template : templates.get(batch.template);
@@ -268,17 +268,21 @@ export function chunkBounds(
           fitsVolumeHeight(maxLocalZ * g[i + 5]!, Math.fround(maxLocalZ * Math.fround(g[i + 5]!))),
         'Scaled template or instance anchor exceeds local Float32 range',
       );
+      const anchorU = g[i]!;
+      const anchorV = g[i + 1]!;
       const anchorZ = g[i + 2]!;
       if (bounds.minU === Infinity) {
+        originU = anchorU;
+        originV = anchorV;
         originZ = anchorZ;
       }
-      minAnchorZ = Math.min(minAnchorZ, anchorZ);
-      maxAnchorZ = Math.max(maxAnchorZ, anchorZ);
+      const relativeU = anchorU - originU;
+      const relativeV = anchorV - originV;
       const relativeZ = anchorZ - originZ;
-      bounds.minU = Math.min(bounds.minU, g[i]! + b.minU * g[i + 3]!);
-      bounds.maxU = Math.max(bounds.maxU, g[i]! + b.maxU * g[i + 3]!);
-      bounds.minV = Math.min(bounds.minV, g[i + 1]! + b.minV * g[i + 4]!);
-      bounds.maxV = Math.max(bounds.maxV, g[i + 1]! + b.maxV * g[i + 4]!);
+      bounds.minU = Math.min(bounds.minU, relativeU + b.minU * g[i + 3]!);
+      bounds.maxU = Math.max(bounds.maxU, relativeU + b.maxU * g[i + 3]!);
+      bounds.minV = Math.min(bounds.minV, relativeV + b.minV * g[i + 4]!);
+      bounds.maxV = Math.max(bounds.maxV, relativeV + b.maxV * g[i + 4]!);
       bounds.minZ = Math.min(bounds.minZ, relativeZ + b.minZ * g[i + 5]!);
       bounds.maxZ = Math.max(bounds.maxZ, relativeZ + b.maxZ * g[i + 5]!);
     }
@@ -287,16 +291,16 @@ export function chunkBounds(
     return null;
   }
   for (const value of [
-    bounds.minU,
-    bounds.maxU,
-    bounds.minV,
-    bounds.maxV,
+    originU + bounds.minU,
+    originU + bounds.maxU,
+    originV + bounds.minV,
+    originV + bounds.maxV,
     ISO_HEIGHT * (originZ + bounds.minZ),
     ISO_HEIGHT * (originZ + bounds.maxZ),
   ]) {
     requireCondition(Number.isFinite(Math.fround(value)), 'Volume bounds exceed Float32 range');
   }
-  return { ...bounds, originZ, minAnchorZ, maxAnchorZ };
+  return { ...bounds, originU, originV, originZ };
 }
 
 export function prepareChunk(
@@ -369,6 +373,10 @@ function packGeometry(geometry: Float64Array): Float32Array {
     packed[j + 20] = elevationResidual;
     packed[j + 21] = elevationResidual - packed[j + 20]!;
     packed[j + 22] = geometry[i + 5]! - packed[j + 5]! - packed[j + 11]!;
+    packed[j + 23] = geometry[i]! - packed[j]! - packed[j + 6]!;
+    packed[j + 24] = geometry[i + 1]! - packed[j + 1]! - packed[j + 7]!;
+    packed[j + 25] = geometry[i + 3]! - packed[j + 3]! - packed[j + 9]!;
+    packed[j + 26] = geometry[i + 4]! - packed[j + 4]! - packed[j + 10]!;
   }
   return packed;
 }

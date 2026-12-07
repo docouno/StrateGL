@@ -548,6 +548,88 @@ test('keeps depth representable across opposing anchors independent of chunk own
   );
 });
 
+test('keeps planar edges and isometric depth independent of chunk anchoring', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { api, backend } = lab;
+    await lab.ready;
+    const world = api.compileWorldPack(api.Prisms);
+    const plan = world.resolve({
+      source: { type: 'node', footprint: [1, 1], heightEnvelope: 0, ports: [] },
+      view: { mode: 'plan' },
+    });
+    backend.setTemplate('plane', world.templates.get(plan.parts[0]!.template)!);
+    backend.setMaterialAtlas(lab.atlas());
+    let revision = 0;
+    function compare(
+      mode: 'plan' | 'isometric',
+      axis: 0 | 1,
+      offset: number,
+      span: number,
+      zoom: number,
+    ) {
+      const u = axis === 0 ? offset : 0;
+      const v = axis === 1 ? offset : 0;
+      const centerU = u + (mode === 'plan' && axis === 0 ? 0 : span / 2);
+      const centerV = v + (mode === 'plan' && axis === 1 ? 0 : span / 2);
+      const camera = lab.camera(mode, zoom, centerU, centerV);
+      const frame = lab.frame(camera, ['object']);
+      const images = [false, true].map((rebase) => {
+        const batch = lab.volume([rebase ? 0 : u, rebase ? 0 : v, 0, span, span, 1], [1, 1, 1, 0]);
+        backend.setChunk('object', {
+          ...lab.chunk([{ ...batch, template: 'plane' }], rebase ? u : 0, rebase ? v : 0),
+          geometryRevision: ++revision,
+        });
+        if (!backend.draw(frame)) {
+          throw new Error('Expected rendered volume');
+        }
+        return lab.image();
+      });
+      const edge = Array.from(
+        { length: 128 },
+        (_, coordinate) => (axis === 0 ? lab.pixel(coordinate, 64) : lab.pixel(64, coordinate))[0]!,
+      ).findIndex((pixel) => pixel > 0);
+      const same = images[0]!.every((value, i) => value === images[1]![i]);
+      let mixed = true;
+      if (mode === 'isometric') {
+        const batch = lab.volume([u, v, -1, span, span, 1], [1, 0, 0, 0]);
+        backend.setChunk('lower', lab.chunk([{ ...batch, template: 'plane' }]));
+        for (const ids of [
+          ['lower', 'object'],
+          ['object', 'lower'],
+        ]) {
+          backend.draw(lab.frame(camera, ids));
+          const coverage = lab.image().filter((value, i) => i % 4 === 0 && value > 0).length;
+          mixed &&= coverage === 4096 && lab.pixel(64, 64)[1] === 255;
+        }
+      }
+      return {
+        edge,
+        coverage: images[1]!.filter((value, i) => i % 4 === 0 && value > 0).length,
+        same,
+        mixed,
+      };
+    }
+    const planCases = ([0, 1] as const).flatMap((axis) => [
+      compare('plan', axis, 2 ** 40 + 2 ** 15 + 1 / 1024, 1, 4096),
+      compare('plan', axis, 2 ** 45 + 2 ** 20 + 1 / 32, 1, 64),
+    ]);
+    return {
+      planCases,
+      iso: compare('isometric', 0, 2 ** 62, 2048, 1 / 16),
+      error: lab.gl.getError(),
+    };
+  });
+  for (const result of proof.planCases) {
+    expect(result.edge).toBe(64);
+    expect(result.coverage).toBeGreaterThan(0);
+    expect(result.same).toBe(true);
+  }
+  expect(proof.iso).toMatchObject({ coverage: 4096, same: true, mixed: true });
+  expect(proof.error).toBe(0);
+});
+
 test('clips visible portions of very large registered volumes in both projections', async ({
   page,
 }) => {
@@ -557,7 +639,15 @@ test('clips visible portions of very large registered volumes in both projection
     const { api, backend } = lab;
     await lab.ready;
     const assignment = { assembly: 'fixture', variant: 'tall' };
-    const roofProfiles = [0.5, 0.3, 0.625, 0.75, 0.013182959519326687];
+    const roofProfiles = [
+      0.5,
+      0.3,
+      0.625,
+      0.75,
+      0.013182959519326687,
+      10.5 / 2 ** 30,
+      10.5 / 2 ** 32,
+    ];
     const world = api.compileWorldPack({
       ...api.Prisms,
       materials: {
@@ -629,6 +719,8 @@ test('clips visible portions of very large registered volumes in both projection
       [1e24, 3, 3],
       [20401094656, 4, 6356541397532672],
       [40802189312, 4, 12713082795065344],
+      [2 ** 30, 5, 2 ** 52],
+      [2 ** 32, 6, 2 ** 54],
       [3e38, 0],
       [3e38, 3],
       [3e38, 3, 3],
@@ -651,12 +743,17 @@ test('clips visible portions of very large registered volumes in both projection
       const frame = lab.frame(camera, ['object']);
       const shape = lab.assemblyVolumes(result, 'isometric', [0, 0, anchorZ]);
       const elevatedPlan = lab.assemblyVolumes(planar, 'isometric', [0, 0, base]);
-      const pixels = [elevatedPlan, shape].map((current) => {
+      const samples = [elevatedPlan, shape].map((current) => {
         backend.setChunk('object', { ...lab.chunk(current), geometryRevision: ++revision });
         backend.draw(frame);
-        return [56, 64, 72].map((x) => lab.pixel(x, 72)[0]!);
+        return {
+          pixels: [56, 64, 72].map((x) => lab.pixel(x, 72)[0]!),
+          firstRow: Array.from({ length: 128 }, (_, y) => lab.pixel(64, y)[0]!).findIndex(
+            (pixel) => pixel > 0,
+          ),
+        };
       });
-      roofs.push({ heightEnvelope, profile, anchorZ, pixels });
+      roofs.push({ heightEnvelope, profile, anchorZ, samples });
     }
     return { planDrawn, planPixels, isoPixels, roofs, glError: lab.gl.getError() };
   });
@@ -668,14 +765,15 @@ test('clips visible portions of very large registered volumes in both projection
     heightEnvelope,
     profile,
     anchorZ,
-    pixels: [baseline, roof],
+    samples: [baseline, roof],
   } of proof.roofs) {
     const label = `envelope ${heightEnvelope}, profile ${profile}, anchor Z ${anchorZ}`;
     expect(
-      baseline!.every((pixel) => pixel >= 225),
+      baseline!.pixels.every((pixel) => pixel >= 225),
       label,
     ).toBe(true);
-    expect(roof, label).toEqual(baseline);
+    expect(roof!.pixels, label).toEqual(baseline!.pixels);
+    expect(roof!.firstRow, label).toBe(baseline!.firstRow);
   }
   expect(proof.glError).toBe(0);
 });

@@ -478,6 +478,7 @@ export class WebGLRenderer {
         this.attribute(8, 3, GPU_INSTANCE_STRIDE, 12, 1);
         this.attribute(9, 4, GPU_INSTANCE_STRIDE, 15, 1);
         this.attribute(10, 4, GPU_INSTANCE_STRIDE, 19, 1);
+        this.attribute(11, 4, GPU_INSTANCE_STRIDE, 23, 1);
         const attributes = this.upload(gl.ARRAY_BUFFER, batch.attributes, gl.DYNAMIC_DRAW);
         this.attribute(5, 4, ATTRIBUTE_STRIDE, 0, 1);
         const template = this.templates.get(batch.template)!;
@@ -627,6 +628,32 @@ export class WebGLRenderer {
     }
   }
 
+  private volumeDepthOrigin(
+    u: typeof this.volumes.locations,
+    originU: number,
+    originV: number,
+    originZ: number,
+  ): void {
+    const gl = this.gl;
+    const scaledU = originU * VOLUME_DEPTH_UNIT;
+    const scaledV = originV * VOLUME_DEPTH_UNIT;
+    const scaledZ = originZ * VOLUME_DEPTH_UNIT;
+    const highU = Math.fround(scaledU),
+      highV = Math.fround(scaledV),
+      highZ = Math.fround(scaledZ);
+    const midU = scaledU - highU,
+      midV = scaledV - highV,
+      midZ = scaledZ - highZ;
+    gl.uniform3f(u.u_depthHigh, highU, highV, highZ);
+    gl.uniform3f(u.u_depthMiddle, midU, midV, midZ);
+    gl.uniform3f(
+      u.u_depthTail,
+      midU - Math.fround(midU),
+      midV - Math.fround(midV),
+      midZ - Math.fround(midZ),
+    );
+  }
+
   private volumePass(
     ids: readonly ResourceId[],
     chunks: ReadonlyMap<ResourceId, ChunkData>,
@@ -643,30 +670,22 @@ export class WebGLRenderer {
     const { gl, volumes } = this;
     const u = volumes.locations;
     const { width, height } = this.atlas.source;
-    let referenceU = Infinity,
-      referenceV = Infinity;
-    let lowAnchorZ = Infinity,
-      highAnchorZ = -Infinity;
+    let reference: ChunkData | undefined;
     for (let i = 0; i < ids.length; i++) {
-      const { source, bounds } = chunks.get(ids[i]!)!;
-      if (!bounds) {
-        continue;
+      const chunk = chunks.get(ids[i]!)!;
+      if (chunk.bounds) {
+        reference = chunk;
+        break;
       }
-      referenceU = Math.min(referenceU, source.originU);
-      referenceV = Math.min(referenceV, source.originV);
-      lowAnchorZ = Math.min(lowAnchorZ, bounds.minAnchorZ);
-      highAnchorZ = Math.max(highAnchorZ, bounds.maxAnchorZ);
     }
-    if (lowAnchorZ === Infinity) {
+    if (!reference?.bounds) {
       return;
     }
-    const referenceZ = lowAnchorZ / 2 + highAnchorZ / 2;
-    const scaledReference = referenceZ * VOLUME_DEPTH_UNIT;
-    const baseHigh = Math.fround(scaledReference);
-    const baseResidual = scaledReference - baseHigh;
-
-    // Camera translation has no effect on depth ordering. Center the intervals
-    // before forming their dot product so small differences at high Z stay representable.
+    const base = reference.bounds;
+    const sourceU = reference.source.originU;
+    const sourceV = reference.source.originV;
+    // Use the same chunk-local chart for the bounds and shader. Combine the two
+    // anchor deltas before projecting so a rebase preserves the depth interval.
     let far = Infinity,
       near = -Infinity;
     for (let i = 0; i < ids.length; i++) {
@@ -674,9 +693,9 @@ export class WebGLRenderer {
       if (!bounds) {
         continue;
       }
-      const du = source.originU - referenceU;
-      const dv = source.originV - referenceV;
-      const dz = bounds.originZ - referenceZ;
+      const du = source.originU - sourceU + (bounds.originU - base.originU);
+      const dv = source.originV - sourceV + (bounds.originV - base.originV);
+      const dz = bounds.originZ - base.originZ;
       const low =
         (iso ? ISO_HEIGHT * (du + bounds.minU + (dv + bounds.minV)) : 0) + (dz + bounds.minZ);
       const high =
@@ -693,7 +712,6 @@ export class WebGLRenderer {
     gl.disable(gl.BLEND);
     gl.useProgram(volumes.program);
     this.view(u, w, h, zoom, iso);
-    gl.uniform3f(u.u_depthOrigin, baseHigh, baseResidual, baseResidual - Math.fround(baseResidual));
     gl.uniform1f(u.u_depthScale, scale);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.albedo);
@@ -706,13 +724,17 @@ export class WebGLRenderer {
       if (meshes.length === 0) {
         continue;
       }
-      const { source } = chunks.get(id)!;
-      const du = source.originU - centerU,
-        dv = source.originV - centerV;
-      this.origin(u, du, dv, u.u_originTail);
-      const depthU = source.originU - referenceU;
-      const depthV = source.originV - referenceV;
-      const shift = ((iso ? ISO_HEIGHT * (depthU + depthV) : 0) - center) * VOLUME_DEPTH_UNIT;
+      const { source, bounds } = chunks.get(id)!;
+      if (!bounds) {
+        continue;
+      }
+      this.origin(u, source.originU - centerU, source.originV - centerV, u.u_originTail);
+      this.volumeDepthOrigin(u, bounds.originU, bounds.originV, bounds.originZ);
+      const depthU = source.originU - sourceU + (bounds.originU - base.originU);
+      const depthV = source.originV - sourceV + (bounds.originV - base.originV);
+      const depthZ = bounds.originZ - base.originZ;
+      const shift =
+        ((iso ? ISO_HEIGHT * (depthU + depthV) : 0) + depthZ - center) * VOLUME_DEPTH_UNIT;
       const shiftHigh = Math.fround(shift);
       const shiftResidual = shift - shiftHigh;
       gl.uniform3f(
