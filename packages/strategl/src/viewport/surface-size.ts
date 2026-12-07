@@ -6,23 +6,19 @@ export function observeSurfaceSize(
   resize: (width: number, height: number) => void,
 ): () => void {
   let horizontal = true;
-  const path: Element[] = [];
+  const path: Node[] = [];
 
-  function parent(el: Element): Element | null {
-    if (el.assignedSlot) {
-      return el.assignedSlot;
+  function parent(node: Node): Node | null {
+    if (node instanceof view.Element && node.assignedSlot) {
+      return node.assignedSlot;
     }
-    if (el.parentElement) {
-      return el.parentElement;
-    }
-    const root = el.getRootNode();
-    return root instanceof view.ShadowRoot ? root.host : null;
+    return node instanceof view.ShadowRoot ? node.host : node.parentNode;
   }
 
   // Follow the mounted element when it moves. Observe only its own ancestor
   // chain, so updates inside unrelated subtrees do not wake the viewport.
   function syncPath(): void {
-    let el: Element | null = surface;
+    let el: Node | null = surface;
     let index = 0;
     while (el && el === path[index]) {
       el = parent(el);
@@ -38,7 +34,16 @@ export function observeSurfaceSize(
       el = parent(el);
     }
     for (const ancestor of path) {
-      styles.observe(ancestor, { attributes: true, childList: ancestor !== surface });
+      styles.observe(ancestor, {
+        attributes: ancestor instanceof view.Element,
+        childList: ancestor !== surface,
+      });
+    }
+    if (!surface.isConnected) {
+      // Reinsertion can happen before the browser ever reports a zero size.
+      // Start a new observation so an unchanged logical size is delivered too.
+      boxes.unobserve(surface);
+      boxes.observe(surface, { box: 'border-box' });
     }
   }
 
@@ -54,6 +59,9 @@ export function observeSurfaceSize(
     // The visual border box includes the browser's actual padding, borders
     // and scrollbar gutters. Undo the positive axis scales supported by input.
     for (const el of path) {
+      if (!(el instanceof view.Element)) {
+        continue;
+      }
       const style = view.getComputedStyle(el);
       if (
         style.display === 'contents' ||
@@ -70,6 +78,10 @@ export function observeSurfaceSize(
         const [x, y = x] = style.scale.split(' ');
         sx *= Number(x);
         sy *= Number(y);
+      }
+      // A top-layer box is rendered outside its ancestors' transform chain.
+      if (el.matches(':is(:modal, :popover-open, :fullscreen)')) {
+        break;
       }
     }
     resize(

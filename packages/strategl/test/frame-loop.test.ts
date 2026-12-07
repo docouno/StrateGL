@@ -206,3 +206,18 @@ it.each([false, true])(
     expect([m.frames.size, m.timers.size]).toEqual([0, 0]);
   },
 );
+
+it('consumes a repeated deadline immediately when its timer has not yet been delivered', () => {
+  const m = manualClock(),
+    draw = vi.fn(),
+    loop = createFrameLoop(draw, m.clock);
+  loop.setWakeAt(10.2);
+  const stale = m.timers.values().next().value!;
+  m.tick(10.3);
+  loop.setWakeAt(10.2);
+  expect([m.frames.size, m.timers.size]).toEqual([1, 0]);
+  stale();
+  m.frame();
+  expect(draw.mock.calls).toEqual([[10.3]]);
+  expect([m.frames.size, m.timers.size]).toEqual([0, 0]);
+});

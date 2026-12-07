@@ -503,3 +503,49 @@ test('follows writing axes after the mounted surface moves to a different parent
     }),
   ).toBe(12.425);
 });
+
+for (const move of ['microtask', 'shadow-root'] as const) {
+  test(`reconnects a surface after a ${move} move with unchanged logical dimensions`, async ({
+    page,
+  }) => {
+    await mount(page, 'plan');
+    await page.evaluate(async (kind) => {
+      const s = document.getElementById('surface')!;
+      s.style.cssText = 'width:auto;height:auto;inline-size:280.5px;block-size:124.25px';
+      if (kind === 'shadow-root') {
+        document.getElementById('host')!.attachShadow({ mode: 'open' }).append(s);
+      }
+      window.refreshSize();
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      const next = document.body.appendChild(document.createElement('section'));
+      next.id = 'next';
+      if (kind === 'microtask') {
+        s.remove();
+        await Promise.resolve();
+      }
+      next.append(s);
+    }, move);
+    await expect.poll(() => page.evaluate(() => window.camera.widthCss)).toBe(280.5);
+    await page.locator('#next').evaluate((el) => {
+      el.style.writingMode = 'vertical-rl';
+    });
+    await expect
+      .poll(() => page.evaluate(() => [window.camera.widthCss, window.camera.heightCss]))
+      .toEqual([124.25, 280.5]);
+  });
+}
+
+test('measures a modal viewport inside the browser top layer', async ({ page }) => {
+  await mount(page, 'plan', '#host {transform:scale(2)}');
+  const sizes = await page.evaluate(() => {
+    const s = document.getElementById('surface')!;
+    const modal = document.getElementById('host')!.appendChild(document.createElement('dialog'));
+    modal.append(s);
+    modal.showModal();
+    window.refreshSize();
+    return [window.camera.widthCss, window.camera.heightCss];
+  });
+  expect(sizes).toEqual([200, 100]);
+});

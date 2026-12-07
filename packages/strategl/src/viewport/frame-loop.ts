@@ -86,17 +86,18 @@ export function createFrameLoop(
       if (disposed) {
         return;
       }
-      if (at !== null) {
-        finite(at, 'wake deadline');
+      if (at === null) {
+        clearWake();
+        return;
       }
-      if (at === deadline) {
+      finite(at, 'wake deadline');
+      const time = clock.now();
+      if (at === deadline && at > time) {
         return;
       }
       clearWake();
       deadline = at;
-      if (at !== null) {
-        arm(clock.now(), at);
-      }
+      arm(time, at);
     },
     dispose() {
       if (disposed) {
