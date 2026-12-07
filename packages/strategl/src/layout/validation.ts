@@ -1,3 +1,4 @@
+import { finite } from '../finite.js';
 import type {
   Container,
   EdgeEnd,
@@ -12,13 +13,6 @@ export function checkId(id: string, field: string): void {
   if (typeof id !== 'string' || id.length === 0) {
     throw new Error(`Invalid ${field}: expected a nonempty ID`);
   }
-}
-
-export function finite(value: number, field: string): number {
-  if (!Number.isFinite(value)) {
-    throw new Error(`Non-finite ${field}`);
-  }
-  return value;
 }
 
 export function uint32(value: number, field: string): number {

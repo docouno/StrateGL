@@ -1,0 +1,316 @@
+import { expect, test, type Page } from '@playwright/test';
+import type { ViewMode, ViewportCamera } from 'strategl';
+
+declare global {
+  interface Window {
+    camera: ViewportCamera;
+    detachViewport: () => void;
+    framesDrawn: number;
+  }
+}
+
+async function mount(page: Page, mode: ViewMode = 'isometric', css = '') {
+  await page.route('https://viewport.test/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (/^\/[\w-]+\.mjs$/.test(path)) {
+      await route.fulfill({
+        path: '../../packages/strategl/dist' + path,
+        contentType: 'text/javascript',
+      });
+      return;
+    }
+    await route.fulfill({
+      contentType: 'text/html',
+      body: `
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <script type="importmap">{"imports":{"strategl":"/index.mjs"}}</script>
+      <style>
+        body { margin: 0 } #host { position: absolute; left: 30px; top: 20px; transform-origin: 0 0 }
+        #surface { width: 200px; height: 100px; touch-action: none } ${css}
+      </style>
+      <div id="host"><div id="surface" tabindex="0"><input style="width: 20px"></div></div>`,
+    });
+  });
+  await page.goto('https://viewport.test/');
+  return page.evaluate(async (initialMode) => {
+    const { attachViewportNavigation, createFrameLoop, createViewportCamera } =
+      await import('strategl');
+    window.framesDrawn = 0;
+    const loop = createFrameLoop((t) => {
+      if (camera.advance(t)) {
+        loop.invalidate();
+      }
+      window.framesDrawn++;
+    });
+    const camera = createViewportCamera({ mode: initialMode, invalidate: loop.invalidate });
+    window.camera = camera;
+    const nav = attachViewportNavigation(document.getElementById('surface')!, camera);
+    window.detachViewport = () => {
+      nav.dispose();
+      loop.dispose();
+    };
+    return [camera.widthCss, camera.heightCss];
+  }, mode);
+}
+
+async function pose(page: Page) {
+  return page.evaluate(
+    () => [window.camera.centerU, window.camera.centerV, window.camera.zoom] as const,
+  );
+}
+
+for (const mode of ['isometric', 'plan'] as const) {
+  test(`tracks the wheel anchor, drag and focused screen axes in ${mode}`, async ({ page }) => {
+    await mount(page, mode, '#host { transform: scale(2) }');
+    const before = await pose(page);
+    const anchor = await page.evaluate(() =>
+      window.camera.unproject(140, 60, 0, { u: 0, v: 0, z: 0 }),
+    );
+    // Local (140,60) under transform, away from the focused editor.
+    await page.mouse.move(310, 140);
+    await page.mouse.wheel(0, -100);
+    await expect.poll(async () => (await pose(page))[2]).toBeCloseTo(before[2] * Math.exp(0.2), 9);
+    const projected = () =>
+      page.evaluate((p) => window.camera.project(p.u, p.v, 0, { x: 0, y: 0 }), anchor);
+    expect((await projected()).x).toBeCloseTo(140, 9);
+    expect((await projected()).y).toBeCloseTo(60, 9);
+    await page.mouse.down();
+    await page.mouse.move(350, 120);
+    await page.mouse.up();
+    expect((await projected()).x).toBeCloseTo(160, 9);
+    expect((await projected()).y).toBeCloseTo(50, 9);
+    await page.keyboard.press('ArrowRight');
+    expect((await projected()).x).toBeCloseTo(112, 9);
+    expect((await projected()).y).toBeCloseTo(50, 9);
+    await page.keyboard.press('=');
+    expect((await pose(page))[2]).toBeCloseTo(before[2] * Math.exp(0.2) * 1.25, 9);
+    await page.locator('input').focus();
+    const untouched = await pose(page);
+    await page.keyboard.press('ArrowLeft');
+    expect(await pose(page)).toEqual(untouched);
+
+    // Transforms do not cause layout resizes. Read the new visual rect on the next event.
+    await page.locator('#host').evaluate((el) => {
+      el.style.transform = 'scale(1.5)';
+    });
+    await page.mouse.move(180, 95);
+    await page.mouse.wheel(0, 100);
+    await expect.poll(async () => (await pose(page))[2]).toBeLessThan(untouched[2]);
+    expect((await pose(page)).slice(0, 2)).toEqual(untouched.slice(0, 2));
+  });
+}
+
+test('updates fractional physical dimensions, tracks reduced motion and detaches the host', async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  expect(
+    await mount(
+      page,
+      'plan',
+      '#surface { display: none; writing-mode: vertical-rl; padding: 2px; border: 1px solid; width: 201.5px }',
+    ),
+  ).toEqual([0, 0]);
+  const surface = page.locator('#surface');
+  await surface.evaluate((el) => {
+    el.style.display = 'block';
+  });
+  await expect
+    .poll(() => page.evaluate(() => [window.camera.widthCss, window.camera.heightCss]))
+    .toEqual([207.5, 106]);
+  const start = await page.evaluate(() => {
+    const before = window.framesDrawn;
+    window.camera.flyTo({ centerU: 10, centerV: 20, zoom: 128 });
+    return before;
+  });
+  await expect.poll(() => page.evaluate(() => window.framesDrawn)).toBe(start + 1);
+  expect(await pose(page)).toEqual([10, 20, 128]);
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  await page.evaluate(() => window.camera.flyTo({ centerU: 50, centerV: -2, zoom: 32 }, 60_000));
+  expect((await pose(page))[2]).toBeGreaterThan(32);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await expect.poll(() => pose(page)).toEqual([50, -2, 32]);
+  const drawn = await page.evaluate(() => {
+    window.detachViewport();
+    window.detachViewport();
+    return window.framesDrawn;
+  });
+  await surface.evaluate((el) => {
+    el.style.width = '400px';
+  });
+  await surface.focus();
+  await page.keyboard.press('ArrowRight');
+  await page.mouse.move(140, 100);
+  await page.mouse.wheel(0, 100);
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  expect(await pose(page)).toEqual([50, -2, 32]);
+  expect(await page.evaluate(() => [window.camera.widthCss, window.framesDrawn])).toEqual([
+    207.5,
+    drawn,
+  ]);
+});
+
+for (const dpr of [1, 2, 3]) {
+  test(`keeps both projection scales in CSS pixels at DPR ${dpr}`, async ({ browser }) => {
+    const context = await browser.newContext({ deviceScaleFactor: dpr });
+    try {
+      const page = await context.newPage();
+      const size = await mount(
+        page,
+        'isometric',
+        '#surface { box-sizing: content-box; width: 200.5px; padding: 2px; border: 1px solid }',
+      );
+      expect(size).toEqual([206.5, 106]);
+      const metrics = await page.evaluate(() => {
+        const cam = window.camera;
+        const iso = cam.cellPitchCss();
+        const isoPoint = cam.project(1, 0, 0, { x: 0, y: 0 });
+        cam.setViewMode('plan');
+        return [
+          window.devicePixelRatio,
+          iso,
+          isoPoint.x,
+          isoPoint.y,
+          cam.cellPitchCss(),
+          cam.project(1, 0, 0, { x: 0, y: 0 }).x,
+        ];
+      });
+      expect(metrics).toEqual([dpr, Math.sqrt(1280), 135.25, 69, 32, 135.25]);
+    } finally {
+      await context.close();
+    }
+  });
+}
+
+test('keeps the previous pinch midpoint under the moving pair on a scaled surface', async ({
+  page,
+  context,
+}) => {
+  await mount(page, 'plan', '#host { transform: scale(2) }');
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 3 });
+  const touch = (
+    type: 'touchStart' | 'touchEnd' | 'touchMove' | 'touchCancel',
+    points: [number, number, number][],
+  ) =>
+    cdp.send('Input.dispatchTouchEvent', {
+      type,
+      touchPoints: points.map(([id, x, y]) => ({ id, x: 30 + 2 * x, y: 20 + 2 * y })),
+    });
+  const anchor = await page.evaluate(() =>
+    window.camera.unproject(75, 50, 0, { u: 0, v: 0, z: 0 }),
+  );
+  await touch('touchStart', [
+    [1, 50, 50],
+    [2, 100, 50],
+  ]);
+  await touch('touchMove', [
+    [1, 60, 60],
+    [2, 160, 60],
+  ]);
+  await expect.poll(async () => (await pose(page))[2]).toBeCloseTo(64, 8);
+  const position = await page.evaluate(
+    (p) => window.camera.project(p.u, p.v, 0, { x: 0, y: 0 }),
+    anchor,
+  );
+  expect(position.x).toBeCloseTo(110, 8);
+  expect(position.y).toBeCloseTo(60, 8);
+  await touch('touchEnd', []);
+  const before = await pose(page);
+  await touch('touchStart', [[3, 120, 70]]);
+  await touch('touchCancel', []);
+  expect(await pose(page)).toEqual(before);
+});
+
+test('normalizes wheel units, clamps extreme deltas and leaves modified shortcuts alone', async ({
+  page,
+}) => {
+  await mount(page, 'plan');
+  const results = await page.evaluate(() => {
+    const surface = document.getElementById('surface')!;
+    const wheel = (deltaMode: number, deltaY: number, ctrlKey = false) => {
+      const e = new WheelEvent('wheel', {
+        deltaMode,
+        deltaY,
+        ctrlKey,
+        bubbles: true,
+        cancelable: true,
+        clientX: 130,
+        clientY: 70,
+      });
+      surface.dispatchEvent(e);
+      return [e.defaultPrevented, window.camera.zoom];
+    };
+    surface.focus();
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'ArrowRight', ctrlKey: true, bubbles: true }),
+    );
+    return [
+      wheel(1, -2),
+      wheel(2, 1, true),
+      wheel(2, 1e30),
+      wheel(2, -1e30),
+      window.camera.centerU,
+    ];
+  });
+  expect(results).toEqual([
+    [true, 32 * Math.exp(0.064)],
+    [true, 32 * Math.exp(0.064) * Math.exp(-0.2)],
+    [true, 1 / 256],
+    [true, 4096],
+    0,
+  ]);
+});
+
+test('rebases drag across a collapsed visual rect and releases capture on blur and dispose', async ({
+  page,
+}) => {
+  await mount(page, 'plan');
+  const host = page.locator('#host');
+  await page.mouse.move(130, 70);
+  await page.mouse.down();
+  const id = await page.evaluate(() => {
+    const surface = document.getElementById('surface')!;
+    // Chromium assigns pointerId 1 to its mouse.
+    return surface.hasPointerCapture(1);
+  });
+  expect(id).toBe(true);
+  await host.evaluate((el) => {
+    el.style.transform = 'scale(0)';
+  });
+  await page.mouse.move(200, 100);
+  await host.evaluate((el) => {
+    el.style.transform = '';
+  });
+  await page.mouse.move(160, 70);
+  expect(await pose(page)).toEqual([0, 0, 32]);
+  await page.mouse.move(192, 70);
+  expect(await pose(page)).toEqual([-1, 0, 32]);
+  await page.locator('input').focus();
+  await page.mouse.move(210, 70);
+  expect(await pose(page)).toEqual([-1, 0, 32]);
+  await page.mouse.up();
+  await page.mouse.move(130, 70);
+  await page.mouse.down();
+  const captured = await page.evaluate(() => {
+    const surface = document.getElementById('surface')!;
+    const before = surface.hasPointerCapture(1);
+    window.detachViewport();
+    return [before, surface.hasPointerCapture(1)];
+  });
+  expect(captured).toEqual([true, false]);
+  await page.mouse.move(190, 95);
+  await page.mouse.up();
+  expect(await pose(page)).toEqual([-1, 0, 32]);
+});

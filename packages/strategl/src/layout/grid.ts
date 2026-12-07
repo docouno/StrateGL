@@ -1,5 +1,6 @@
+import { finite } from '../finite.js';
 import type { Point } from './model.js';
-import { finite, uint32 } from './validation.js';
+import { uint32 } from './validation.js';
 
 const SIZE = 16;
 

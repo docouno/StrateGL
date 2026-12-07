@@ -1,6 +1,7 @@
+import { finite } from '../finite.js';
 import { axisRange, cellAt, type AxisRange } from './grid.js';
 import type { Point } from './model.js';
-import { finite, forEachRow, uint32 } from './validation.js';
+import { forEachRow, uint32 } from './validation.js';
 
 export interface PathSegment {
   readonly horizontal: boolean;
