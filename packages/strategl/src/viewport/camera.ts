@@ -120,16 +120,16 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     return true;
   }
 
-  function flyTo(target: CameraPose, durationMs = 240): void {
-    const u = finite(target.centerU, 'centerU'),
-      v = finite(target.centerV, 'centerV');
-    const scale = toPlan(target.zoom, mode);
+  function transitionTo(u: number, v: number, targetPlan: number | null, durationMs: number): void {
+    finite(u, 'centerU');
+    finite(v, 'centerV');
     nonnegative(durationMs, 'durationMs');
     const time = finite(now(), 'nowMs');
     const previousU = centerU,
       previousV = centerV,
       previousScale = planZoom;
     advance(time);
+    const scale = targetPlan ?? planZoom;
     flight = null;
     if (u !== centerU || v !== centerV || scale !== planZoom) {
       if (reduced || durationMs === 0) {
@@ -249,7 +249,9 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       const delta = 1 / planZoom - 1 / next;
       moveFocus((x - width / 2) * delta, (y - height / 2) * delta, next);
     },
-    flyTo,
+    flyTo(target, durationMs = 240) {
+      transitionTo(target.centerU, target.centerV, toPlan(target.zoom, mode), durationMs);
+    },
     fitBounds(bounds, { paddingCss = 0, durationMs = 240 } = {}) {
       checkBounds(bounds);
       nonnegative(paddingCss, 'paddingCss');
@@ -266,15 +268,13 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       const spanY = iso ? du / 2 + dv / 2 + ISO_HEIGHT * (bounds.maxHeightZ - bounds.minZ) : dv;
       const scale =
         spanX === 0 && spanY === 0
-          ? planZoom
+          ? null
           : clampPlan(Math.min(spanX ? w / spanX : Infinity, spanY ? h / spanY : Infinity));
       const lift = iso ? ISO_HEIGHT * lerp(bounds.minZ, bounds.maxHeightZ, 0.5) : 0;
-      flyTo(
-        {
-          centerU: lerp(bounds.minU, bounds.maxU, 0.5) - lift,
-          centerV: lerp(bounds.minV, bounds.maxV, 0.5) - lift,
-          zoom: iso ? 2 * scale : scale,
-        },
+      transitionTo(
+        lerp(bounds.minU, bounds.maxU, 0.5) - lift,
+        lerp(bounds.minV, bounds.maxV, 0.5) - lift,
+        scale,
         durationMs,
       );
     },

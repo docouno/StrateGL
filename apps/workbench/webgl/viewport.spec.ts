@@ -193,14 +193,10 @@ for (const dpr of [1, 2, 3]) {
   });
 }
 
-test('keeps the previous pinch midpoint under the moving pair on a scaled surface', async ({
-  page,
-  context,
-}) => {
-  await mount(page, 'plan', '#host { transform: scale(2) }');
-  const cdp = await context.newCDPSession(page);
+async function touchInput(page: Page) {
+  const cdp = await page.context().newCDPSession(page);
   await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 3 });
-  const touch = (
+  return (
     type: 'touchStart' | 'touchEnd' | 'touchMove' | 'touchCancel',
     points: [number, number, number][],
   ) =>
@@ -208,6 +204,13 @@ test('keeps the previous pinch midpoint under the moving pair on a scaled surfac
       type,
       touchPoints: points.map(([id, x, y]) => ({ id, x: 30 + 2 * x, y: 20 + 2 * y })),
     });
+}
+
+test('keeps the previous pinch midpoint under the moving pair on a scaled surface', async ({
+  page,
+}) => {
+  await mount(page, 'plan', '#host { transform: scale(2) }');
+  const touch = await touchInput(page);
   const anchor = await page.evaluate(() =>
     window.camera.unproject(75, 50, 0, { u: 0, v: 0, z: 0 }),
   );
@@ -314,3 +317,98 @@ test('rebases drag across a collapsed visual rect and releases capture on blur a
   await page.mouse.up();
   expect(await pose(page)).toEqual([-1, 0, 32]);
 });
+
+test('pans two simultaneous contacts through a clamp and a transient coincidence', async ({
+  page,
+}) => {
+  await mount(page, 'plan', '#host { transform: scale(2) }');
+  const touch = await touchInput(page);
+  for (const [zoom, spacing, delta] of [
+    [4096, 50, 10],
+    [32, 30, -30],
+  ] as const) {
+    await page.evaluate((z) => window.camera.flyTo({ centerU: 0, centerV: 0, zoom: z }, 0), zoom);
+    await touch('touchStart', [
+      [1, 70, 50],
+      [2, 70 + spacing, 50],
+    ]);
+    await touch('touchMove', [
+      [1, 70 + delta, 50],
+      [2, 70 + spacing + delta, 50],
+    ]);
+    const [u, v, z] = await pose(page);
+    expect(u).toBeCloseTo(-delta / zoom, 10);
+    expect(v).toBeCloseTo(0, 10);
+    expect(z).toBeCloseTo(zoom, 10);
+    await touch('touchEnd', []);
+  }
+});
+
+test('measures a fractional border box including reserved scrollbar gutters at attach', async ({
+  page,
+}) => {
+  const sizes = await mount(
+    page,
+    'plan',
+    '#host {transform: scale(2)} #surface {width:160.5px; padding:8px; border:2px solid; overflow:scroll; scrollbar-gutter:stable}',
+  );
+  expect(sizes).toEqual([180.5, 120]);
+});
+
+test('leaves navigation to an editor inside a shadow root', async ({ page }) => {
+  await mount(page, 'plan');
+  await page.locator('#surface').evaluate((el) => {
+    const root = el.attachShadow({ mode: 'open' });
+    root.innerHTML = '<input value="abcde">';
+    const input = root.querySelector('input')!;
+    input.focus();
+    input.setSelectionRange(2, 2);
+  });
+  await page.keyboard.press('ArrowRight');
+  expect(
+    await page
+      .locator('#surface')
+      .evaluate((el) => el.shadowRoot!.querySelector('input')!.selectionStart),
+  ).toBe(3);
+  await page.mouse.move(60, 30);
+  await page.mouse.down();
+  await page.mouse.move(85, 30);
+  await page.mouse.up();
+  const wheelAllowed = await page.locator('#surface').evaluate((surface) =>
+    surface.shadowRoot!.querySelector('input')!.dispatchEvent(
+      new WheelEvent('wheel', {
+        deltaY: -100,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      }),
+    ),
+  );
+  expect(wheelAllowed).toBe(true);
+  expect(await pose(page)).toEqual([0, 0, 32]);
+});
+
+for (const onFocus of ['dispose', 'redirect'] as const) {
+  test(`releases a newly captured pointer when focus handlers ${onFocus}`, async ({ page }) => {
+    await mount(page, 'plan');
+    await page.locator('#surface').evaluate((surface, action) => {
+      surface.addEventListener(
+        'focus',
+        () => {
+          if (action === 'dispose') {
+            window.detachViewport();
+          } else {
+            surface.querySelector('input')!.focus();
+          }
+        },
+        { once: true },
+      );
+    }, onFocus);
+    await page.mouse.move(130, 70);
+    await page.mouse.down();
+    await page.mouse.move(180, 70);
+    expect(await page.locator('#surface').evaluate((el) => el.hasPointerCapture(1))).toBe(false);
+    expect(await pose(page)).toEqual([0, 0, 32]);
+    await page.mouse.up();
+  });
+}

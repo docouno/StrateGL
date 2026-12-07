@@ -110,3 +110,19 @@ it('rejects invalid commands before changing the displayed or pending state', ()
   cam.flyTo({ centerU: 1, centerV: 2, zoom: 1 });
   expect(invalidate).toHaveBeenCalledTimes(1);
 });
+
+it('fits a point at the sampled zoom when replacing an unsampled flight', () => {
+  let time = 0;
+  const cam = createViewportCamera({ ...view, mode: 'plan', now: () => time });
+  cam.flyTo({ centerU: 100, centerV: -100, zoom: 128 }, 100);
+  time = 50;
+  cam.fitBounds(
+    { minU: 5, maxU: 5, minV: 3, maxV: 3, minZ: 0, maxHeightZ: 0 },
+    { durationMs: 100 },
+  );
+  for (const t of [50, 100, 150]) {
+    cam.advance(t);
+    expect(cam.zoom).toBe(64);
+  }
+  expect([cam.centerU, cam.centerV]).toEqual([5, 3]);
+});

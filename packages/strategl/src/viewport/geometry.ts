@@ -41,6 +41,15 @@ export function checkBounds(b: Bounds): void {
   }
 }
 
+// Reject only a provable separating gap. Subtracting a fractional focus and
+// combining the projected terms can put an exact contact a few ulps outside.
+function separated(a: number, b: number, c: number, limit: number): boolean {
+  const gap = a + b + c - limit;
+  return (
+    gap > 0 && gap > 8 * Number.EPSILON * Math.max(Math.abs(a), Math.abs(b), Math.abs(c), limit)
+  );
+}
+
 export function intersects(
   mode: ViewMode,
   centerU: number,
@@ -71,13 +80,13 @@ export function intersects(
   // On the last two axes the world coordinates reduce to u-h*z and v-h*z.
   const diagonal = halfY + halfX / 2;
   return (
-    u0 - v1 <= halfX &&
-    u1 - v0 >= -halfX &&
-    u0 / 2 + v0 / 2 - top <= halfY &&
-    u1 / 2 + v1 / 2 - bottom >= -halfY &&
-    u0 - top <= diagonal &&
-    u1 - bottom >= -diagonal &&
-    v0 - top <= diagonal &&
-    v1 - bottom >= -diagonal
+    !separated(u0, -v1, 0, halfX) &&
+    !separated(-u1, v0, 0, halfX) &&
+    !separated(u0 / 2, v0 / 2, -top, halfY) &&
+    !separated(-u1 / 2, -v1 / 2, bottom, halfY) &&
+    !separated(u0, -top, 0, diagonal) &&
+    !separated(-u1, bottom, 0, diagonal) &&
+    !separated(v0, -top, 0, diagonal) &&
+    !separated(-v1, bottom, 0, diagonal)
   );
 }

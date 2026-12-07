@@ -10,6 +10,14 @@ interface Contact {
   valid: boolean;
 }
 
+interface Pinch {
+  distance: number;
+  zoom: number;
+  appliedZoom: number;
+  sx: number;
+  sy: number;
+}
+
 const controls =
   'input, textarea, select, button, a[href], [contenteditable]:not([contenteditable="false"])';
 
@@ -23,6 +31,7 @@ export function attachViewportNavigation(
   }
   let disposed = false;
   const contacts: Contact[] = [];
+  let pinch: Pinch | null = null;
   const media = view.matchMedia('(prefers-reduced-motion: reduce)');
   const abort = new view.AbortController();
   const options = { signal: abort.signal };
@@ -35,21 +44,27 @@ export function attachViewportNavigation(
     const style = view!.getComputedStyle(surface);
     const extra = style.boxSizing !== 'border-box';
     const px = (value: string) => Number.parseFloat(value) || 0;
-    camera.resize(
+    const w =
       px(style.width) +
-        (extra
-          ? px(style.paddingLeft) +
-            px(style.paddingRight) +
-            px(style.borderLeftWidth) +
-            px(style.borderRightWidth)
-          : 0),
+      (extra
+        ? px(style.paddingLeft) +
+          px(style.paddingRight) +
+          px(style.borderLeftWidth) +
+          px(style.borderRightWidth)
+        : 0);
+    const h =
       px(style.height) +
-        (extra
-          ? px(style.paddingTop) +
-            px(style.paddingBottom) +
-            px(style.borderTopWidth) +
-            px(style.borderBottomWidth)
-          : 0),
+      (extra
+        ? px(style.paddingTop) +
+          px(style.paddingBottom) +
+          px(style.borderTopWidth) +
+          px(style.borderBottomWidth)
+        : 0);
+    // Resolved content sizes can exclude scrollbar gutters. The untransformed
+    // offset sizes include them but round to integer pixels. Keep the fraction.
+    camera.resize(
+      surface.offsetWidth + (w - Math.round(w)),
+      surface.offsetHeight + (h - Math.round(h)),
     );
   }
 
@@ -60,6 +75,7 @@ export function attachViewportNavigation(
   }
 
   function resetBaselines(): void {
+    pinch = null;
     for (const contact of contacts) {
       contact.valid = false;
     }
@@ -73,8 +89,13 @@ export function attachViewportNavigation(
     return false;
   }
 
-  function isControl(target: EventTarget | null): boolean {
-    return target instanceof view!.Element && !!target.closest(controls);
+  function isControl(event: Event): boolean {
+    for (const target of event.composedPath()) {
+      if (target instanceof view!.Element && target.matches(controls)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function contactIndex(id: number): number {
@@ -93,7 +114,7 @@ export function attachViewportNavigation(
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
-      isControl(event.target)
+      isControl(event)
     ) {
       return;
     }
@@ -101,8 +122,9 @@ export function attachViewportNavigation(
       return;
     }
     surface.setPointerCapture(event.pointerId);
-    surface.focus({ preventScroll: true });
     contacts.push({ id: event.pointerId, x: event.clientX, y: event.clientY, valid: true });
+    // Focus handlers may synchronously redirect focus or dispose the adapter.
+    surface.focus({ preventScroll: true });
     if (contacts.length === 1) {
       camera.panBy(0, 0);
     }
@@ -140,14 +162,23 @@ export function attachViewportNavigation(
     if (!other.valid) {
       return;
     }
-    const before = Math.hypot((oldX - other.x) * sx, (oldY - other.y) * sy);
     const after = Math.hypot((c.x - other.x) * sx, (c.y - other.y) * sy);
-    if (before === 0 || after === 0) {
-      return;
+    if (!pinch || pinch.sx !== sx || pinch.sy !== sy || pinch.appliedZoom !== camera.zoom) {
+      const before = Math.hypot((oldX - other.x) * sx, (oldY - other.y) * sy);
+      pinch = { distance: before || after, zoom: camera.zoom, appliedZoom: camera.zoom, sx, sy };
     }
     const midX = ((oldX - rect.left + (other.x - rect.left)) * sx) / 2;
     const midY = ((oldY - rect.top + (other.y - rect.top)) * sy) / 2;
-    camera.zoomAt(midX, midY, after / before);
+    // Pointer moves for the two contacts arrive separately. An intermediate
+    // clamp or coincidence must not change the pair's reference scale.
+    if (after > 0 && pinch.distance > 0) {
+      const active = pinch;
+      camera.zoomAt(midX, midY, (pinch.zoom / camera.zoom) * (after / pinch.distance));
+      if (pinch !== active) {
+        return;
+      }
+      pinch.appliedZoom = camera.zoom;
+    }
     camera.panBy(dx / 2, dy / 2);
   }
 
@@ -163,10 +194,14 @@ export function attachViewportNavigation(
       return;
     }
     contacts.splice(index, 1);
+    if (index < 2) {
+      pinch = null;
+    }
     release(event.pointerId);
   }
 
   function clearContacts(): void {
+    pinch = null;
     while (contacts.length) {
       release(contacts.pop()!.id);
     }
@@ -178,7 +213,7 @@ export function attachViewportNavigation(
       event.altKey ||
       event.metaKey ||
       event.shiftKey ||
-      isControl(event.target)
+      isControl(event)
     ) {
       return;
     }
@@ -202,9 +237,9 @@ export function attachViewportNavigation(
   function key(event: KeyboardEvent): void {
     if (
       event.defaultPrevented ||
-      event.target !== surface ||
+      event.composedPath()[0] !== surface ||
       !surface.matches(':focus') ||
-      isControl(surface) ||
+      isControl(event) ||
       event.isComposing ||
       event.altKey ||
       event.ctrlKey ||

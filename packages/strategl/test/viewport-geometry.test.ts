@@ -87,3 +87,13 @@ it('retains the visible end of a packed landmark outside its owner cell', () => 
   expect(cam.intersectsBounds(owner.bounds)).toBe(true);
   expect(cam.intersectsBounds({ ...owner.bounds, maxU: 0, maxV: 16 })).toBe(false);
 });
+
+it('preserves a closed edge contact under a fractional focus translation', () => {
+  const b = { minU: 52, maxU: 53, minV: 38.5, maxV: 39.5, minZ: 0, maxHeightZ: 80 };
+  for (const center of [-16.3, -16.4]) {
+    const cam = createViewportCamera({ ...viewport, centerU: center, centerV: center });
+    // minU - maxV = 12.5 exactly, and the focus has zero horizontal component.
+    expect(cam.intersectsBounds(b)).toBe(true);
+    expect(cam.intersectsBounds({ ...b, minU: b.minU + 1e-10 })).toBe(false);
+  }
+});
