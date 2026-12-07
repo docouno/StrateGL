@@ -558,3 +558,54 @@ test('draws index arrays from another window and the last Uint16 vertex', async 
     Array.from({ length: 3 }, () => ({ drew: true, pixel: [255, 0, 0, 255], error: 0 })),
   );
 });
+
+test('resolves to the alpha mode of an existing canvas context', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { api } = lab;
+    const results = [];
+    for (const [alpha, premultipliedAlpha] of [
+      [true, true],
+      [true, false],
+      [false, true],
+    ] as const) {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 16;
+      const gl = canvas.getContext('webgl2', { alpha, premultipliedAlpha, antialias: false })!;
+      if ('drawingBufferColorSpace' in gl) {
+        gl.drawingBufferColorSpace = 'display-p3';
+      }
+      let backend: ReturnType<typeof api.createWebGL2Backend> | undefined;
+      await new Promise<void>((invalidate) => {
+        backend = api.createWebGL2Backend(canvas, { invalidate });
+      });
+      const camera = api.createViewportCamera({ widthCss: 16, heightCss: 16 });
+      backend!.draw({ camera, widthPx: 16, heightPx: 16, chunks: [], background: [1, 0, 0, 0.5] });
+      const raw = new Uint8Array(4);
+      gl.readPixels(8, 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+      const output = document.createElement('canvas');
+      output.width = output.height = 16;
+      const composite = output.getContext('2d')!;
+      composite.fillStyle = '#000';
+      composite.fillRect(0, 0, 16, 16);
+      composite.drawImage(canvas, 0, 0);
+      const visible = composite.getImageData(8, 8, 1, 1).data[0];
+      results.push({ raw: [...raw], visible, space: gl.drawingBufferColorSpace });
+      backend!.dispose();
+    }
+    return results;
+  });
+  const expected = [
+    { raw: [128, 0, 0, 128], visible: 128 },
+    { raw: [255, 0, 0, 128], visible: 128 },
+    { raw: [188, 0, 0, 255], visible: 188 },
+  ];
+  for (const [i, actual] of proof.entries()) {
+    expect(actual.space).toBe('srgb');
+    expect(Math.abs(actual.visible! - expected[i]!.visible)).toBeLessThanOrEqual(1);
+    actual.raw.forEach((value, channel) =>
+      expect(Math.abs(value - expected[i]!.raw[channel]!)).toBeLessThanOrEqual(1),
+    );
+  }
+});

@@ -313,9 +313,9 @@ void main() {
 `,
 };
 
-export const resolveShaders: ShaderSource<'u_linear'> = {
+export const resolveShaders: ShaderSource<'u_linear' | 'u_alpha' | 'u_premultiply'> = {
   name: 'resolve',
-  uniforms: ['u_linear'],
+  uniforms: ['u_linear', 'u_alpha', 'u_premultiply'],
   vertex:
     header +
     `
@@ -329,10 +329,19 @@ void main() {
     transfer +
     `
 uniform highp sampler2D u_linear;
+uniform bool u_alpha;
+uniform bool u_premultiply;
 out vec4 outColor;
 void main() {
   vec4 c = texelFetch(u_linear, ivec2(gl_FragCoord.xy), 0);
-  outColor = c.a > 0.0 ? vec4(c.a * encodeSrgb(clamp(c.rgb / c.a, 0.0, 1.0)), c.a) : vec4(0.0);
+  if (!u_alpha) {
+    outColor = vec4(encodeSrgb(clamp(c.rgb, 0.0, 1.0)), 1.0);
+  } else if (c.a > 0.0) {
+    vec3 srgb = encodeSrgb(clamp(c.rgb / c.a, 0.0, 1.0));
+    outColor = vec4(u_premultiply ? c.a * srgb : srgb, c.a);
+  } else {
+    outColor = vec4(0.0);
+  }
 }
 `,
 };

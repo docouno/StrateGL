@@ -211,32 +211,36 @@ test('reduces the phase of a million-step route before evaluating its local dash
         const camera = lab.camera(mode, zoom);
         const length = 1_000_000;
         const pitch = camera.cellPitchCss();
-        const reduced = ((length * pitch) % 12) / pitch;
-        function pixels(prefix: number) {
-          const base = lab.line([[-0.125, 0, 0, 0.125, 0, 0, 0, 0, 0, 0, 0, 0, prefix]])
-            .polylines[0]!;
-          backend.setChunk('route', null);
-          backend.setChunk('route', {
-            ...lab.chunk(),
-            polylines: [
-              {
-                ...base,
-                dash: { onCss: 7, offCss: 5 },
-              },
-            ],
+        for (const [onCss, offCss] of [
+          [7, 5],
+          [7.1, 5.2],
+        ] as const) {
+          const period = onCss + offCss;
+          const reduced = ((length * pitch) % period) / pitch;
+          function pixels(prefix: number) {
+            const base = lab.line([[-0.125, 0, 0, 0.125, 0, 0, 0, 0, 0, 0, 0, 0, prefix]])
+              .polylines[0]!;
+            backend.setChunk('route', null);
+            backend.setChunk('route', {
+              ...lab.chunk(),
+              polylines: [{ ...base, dash: { onCss, offCss } }],
+            });
+            backend.draw(lab.frame(camera, ['route']));
+            return lab.image();
+          }
+          const reference = pixels(reduced);
+          const long = pixels(length);
+          results.push({
+            mode,
+            zoom,
+            onCss,
+            count: long.filter((value, i) => value === 255 && i % 4 === 0).length,
+            maxDifference: long.reduce(
+              (max, value, i) => Math.max(max, Math.abs(reference[i]! - value)),
+              0,
+            ),
           });
-          backend.draw(lab.frame(camera, ['route']));
-          return lab.image();
         }
-        const reference = pixels(reduced);
-        const long = pixels(length);
-        results.push({
-          count: long.filter((value, i) => value === 255 && i % 4 === 0).length,
-          maxDifference: long.reduce(
-            (max, value, i) => Math.max(max, Math.abs(reference[i]! - value)),
-            0,
-          ),
-        });
       }
     }
     return results;

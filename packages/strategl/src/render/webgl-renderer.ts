@@ -72,6 +72,8 @@ export class WebGLRenderer {
   private linearFormat = 0;
   private width = 0;
   private height = 0;
+  private outputAlpha = true;
+  private outputPremultiplied = true;
   private readonly templates = new Map<ResourceId, TemplateMesh>();
   private readonly chunks = new Map<ResourceId, ChunkMesh>();
   private readonly overlays = new Map<ResourceId, LineMesh[]>();
@@ -105,6 +107,12 @@ export class WebGLRenderer {
     const { gl, resources } = this;
     for (const program of this.programs) {
       program.finish(resources);
+    }
+    const attributes = gl.getContextAttributes();
+    this.outputAlpha = attributes?.alpha !== false;
+    this.outputPremultiplied = attributes?.premultipliedAlpha !== false;
+    if (gl.drawingBufferColorSpace === 'display-p3') {
+      gl.drawingBufferColorSpace = 'srgb';
     }
     // Both formats blend in linear space. Encoding the 8-bit target in sRGB
     // preserves dark colors that would be rounded away in a linear RGBA8 target.
@@ -419,13 +427,14 @@ export class WebGLRenderer {
         }
         gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
         gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
-        const on = Math.fround(dash?.onCss ?? 0);
-        const off = Math.fround(dash?.offCss ?? 0);
-        const period = Math.fround(on + off);
+        const on = dash?.onCss ?? 0;
+        const off = dash?.offCss ?? 0;
+        const period = on + off;
         gl.uniform2f(u.u_dash, on, off);
         gl.uniform1f(u.u_dashPeriod, period);
         if (dash) {
-          // Store the fractional cycles per world step as two 32-bit words.
+          // Use the CSS period before uniform conversion. Quantizing the period
+          // here would accumulate error with every cycle along the original path.
           const word = 2 ** 32;
           const cycles = ((pitch % period) / period) * word;
           const hi = Math.floor(cycles);
@@ -598,6 +607,8 @@ export class WebGLRenderer {
     gl.bindSampler(0, null);
     gl.bindTexture(gl.TEXTURE_2D, this.color);
     gl.uniform1i(resolve.locations.u_linear, 0);
+    gl.uniform1i(resolve.locations.u_alpha, this.outputAlpha ? 1 : 0);
+    gl.uniform1i(resolve.locations.u_premultiply, this.outputPremultiplied ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE1);
