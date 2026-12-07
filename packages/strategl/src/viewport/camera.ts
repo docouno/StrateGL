@@ -228,16 +228,7 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       );
     },
     intersectsBounds(bounds, marginCss = 0) {
-      return intersects(
-        mode,
-        pose.centerU,
-        pose.centerV,
-        pose.planZoom,
-        width,
-        height,
-        bounds,
-        marginCss,
-      );
+      return intersects(mode, pose, width, height, bounds, marginCss);
     },
     setViewMode(next) {
       if (checkMode(next) === mode) {

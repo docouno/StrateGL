@@ -55,9 +55,7 @@ function upper(value: number): number {
 
 export function intersects(
   mode: ViewMode,
-  centerU: number,
-  centerV: number,
-  planZoom: number,
+  pose: { centerU: number; centerV: number; planZoom: number },
   width: number,
   height: number,
   b: Bounds,
@@ -68,12 +66,12 @@ export function intersects(
   if (width === 0 || height === 0) {
     return false;
   }
-  const halfX = upper((width / 2 + margin) / planZoom);
-  const halfY = upper((height / 2 + margin) / planZoom);
-  const u0 = lower(b.minU - centerU),
-    u1 = upper(b.maxU - centerU);
-  const v0 = lower(b.minV - centerV),
-    v1 = upper(b.maxV - centerV);
+  const halfX = upper((width / 2 + margin) / pose.planZoom);
+  const halfY = upper((height / 2 + margin) / pose.planZoom);
+  const u0 = lower(b.minU - pose.centerU),
+    u1 = upper(b.maxU - pose.centerU);
+  const v0 = lower(b.minV - pose.centerV),
+    v1 = upper(b.maxV - pose.centerV);
   if (mode === 'plan') {
     return u0 <= halfX && u1 >= -halfX && v0 <= halfY && v1 >= -halfY;
   }
