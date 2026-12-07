@@ -1,0 +1,381 @@
+import type { Page } from '@playwright/test';
+import type * as StrateGL from 'strategl';
+import type {
+  MaterialAtlas,
+  RenderChunk,
+  RenderFrame,
+  RenderOverlay,
+  SrgbColor,
+  ViewMode,
+  ViewportCamera,
+  VolumeBatch,
+  VolumeTemplate,
+  WebGL2Backend,
+  WebGL2BackendOptions,
+} from 'strategl';
+
+interface Write {
+  path: string;
+  handle: number;
+  bytes: number;
+}
+
+interface Trace {
+  writes: Write[];
+  instances: number[];
+  draws: number;
+  created: number[];
+  deleted: number[];
+  linkChecks: number;
+  polls: number;
+}
+
+interface Lab {
+  gl: WebGL2RenderingContext;
+  canvas: HTMLCanvasElement;
+  api: typeof StrateGL;
+  create(options?: WebGL2BackendOptions): WebGL2Backend;
+  backend: WebGL2Backend;
+  states: string[];
+  trace: Trace;
+  ready: Promise<void>;
+  frame(camera: ViewportCamera, chunks: string[], color?: SrgbColor): RenderFrame;
+  image(): number[];
+  pixel(x: number, y: number): number[];
+  resize(width: number, height: number, ratio?: number): void;
+  camera(mode: ViewMode, zoom: number, centerU?: number, centerV?: number): ViewportCamera;
+  box(): VolumeTemplate;
+  atlas(): MaterialAtlas;
+  volume(geometry: number[], attributes: number[], material?: string): VolumeBatch;
+  chunk(volumes?: VolumeBatch[], originU?: number, originV?: number): RenderChunk;
+  line(segments: number[][], width?: number, color?: SrgbColor): RenderOverlay;
+  reset(): void;
+  controls: { finish: boolean; tasks: Map<number, () => void>; disableFloat: boolean };
+  programs: WebGLProgram[];
+  shaders: WebGLShader[];
+  invalidations: number;
+}
+
+declare global {
+  interface Window {
+    renderLab: Lab;
+  }
+}
+
+export async function mountRenderer(
+  page: Page,
+  mode: 'normal' | 'parallel' | 'failed-link' | 'no-float' = 'normal',
+): Promise<void> {
+  await page.route('https://renderer.test/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (/^\/[\w-]+\.mjs$/.test(path)) {
+      await route.fulfill({
+        path: '../../packages/strategl/dist' + path,
+        contentType: 'text/javascript',
+      });
+      return;
+    }
+    await route.fulfill({
+      contentType: 'text/html',
+      body: '<script type="importmap">{"imports":{"strategl":"/index.mjs"}}</script><canvas width="128" height="128"></canvas>',
+    });
+  });
+  await page.goto('https://renderer.test/');
+  await page.evaluate(async (mode) => {
+    const api = await import('strategl');
+    const canvas = document.querySelector('canvas')!;
+    const gl = canvas.getContext('webgl2', { antialias: false })!;
+    const ids = new Map<unknown, number>();
+    const trace: Trace = {
+      writes: [],
+      instances: [],
+      draws: 0,
+      created: [],
+      deleted: [],
+      linkChecks: 0,
+      polls: 0,
+    };
+    const controls = {
+      finish: false,
+      tasks: new Map<number, () => void>(),
+      disableFloat: mode === 'no-float',
+    };
+    const programs: WebGLProgram[] = [];
+    const shaders: WebGLShader[] = [];
+    const bound = gl.getParameter.bind(gl);
+    function wrap(
+      name: keyof WebGL2RenderingContext,
+      intercept: (args: unknown[], next: () => unknown) => unknown,
+    ): void {
+      const original: unknown = Reflect.get(gl, name);
+      if (typeof original !== 'function') {
+        throw new Error('Invalid GL instrumentation');
+      }
+      Object.defineProperty(gl, name, {
+        configurable: true,
+        value: (...args: unknown[]) => intercept(args, () => Reflect.apply(original, gl, args)),
+      });
+    }
+    for (const kind of [
+      'Program',
+      'Shader',
+      'Buffer',
+      'Texture',
+      'Framebuffer',
+      'Renderbuffer',
+      'VertexArray',
+    ] as const) {
+      wrap(`create${kind}`, (_args, next) => {
+        const handle = next();
+        if (handle) {
+          const id = ids.size + 1;
+          ids.set(handle, id);
+          trace.created.push(id);
+          if (kind === 'Program') {
+            programs.push(handle);
+          }
+          if (kind === 'Shader') {
+            shaders.push(handle);
+          }
+        }
+        return handle;
+      });
+      wrap(`delete${kind}`, ([handle], next) => {
+        trace.deleted.push(ids.get(handle) ?? -1);
+        return next();
+      });
+    }
+    for (const name of ['bufferData', 'bufferSubData'] as const) {
+      wrap(name, ([target, value, data], next) => {
+        const handle: unknown = bound(
+          target === gl.ARRAY_BUFFER ? gl.ARRAY_BUFFER_BINDING : gl.ELEMENT_ARRAY_BUFFER_BINDING,
+        );
+        const input = (name === 'bufferData' ? value : data) as ArrayBufferView | number;
+        trace.writes.push({
+          path: name,
+          handle: ids.get(handle) ?? -1,
+          bytes: typeof input === 'number' ? input : input.byteLength,
+        });
+        return next();
+      });
+    }
+    for (const name of ['texImage2D', 'texSubImage2D'] as const) {
+      wrap(name, (args, next) => {
+        const data = args[8] as ArrayBufferView | null;
+        const handle: unknown = bound(gl.TEXTURE_BINDING_2D);
+        trace.writes.push({
+          path: data ? name : 'attachment',
+          handle: ids.get(handle) ?? -1,
+          bytes: data?.byteLength ?? 0,
+        });
+        return next();
+      });
+    }
+    wrap('drawElementsInstanced', (args, next) => {
+      trace.instances.push(args[4] as number);
+      trace.draws++;
+      return next();
+    });
+    for (const name of ['drawArraysInstanced', 'drawArrays'] as const) {
+      wrap(name, (_args, next) => {
+        trace.draws++;
+        return next();
+      });
+    }
+    wrap('getExtension', ([name], next) => {
+      if (name === 'KHR_parallel_shader_compile') {
+        return mode === 'parallel' ? { COMPLETION_STATUS_KHR: 0x91b1 } : null;
+      }
+      if (name === 'EXT_color_buffer_float' && controls.disableFloat) {
+        return null;
+      }
+      return next();
+    });
+    wrap('getProgramParameter', ([, param], next) => {
+      if (param === 0x91b1) {
+        trace.polls++;
+        return controls.finish;
+      }
+      if (param === gl.LINK_STATUS) {
+        trace.linkChecks++;
+      }
+      return next();
+    });
+    if (mode === 'failed-link') {
+      wrap('shaderSource', ([shader, source], next) => {
+        if (shader === shaders[0]) {
+          WebGL2RenderingContext.prototype.shaderSource.call(
+            gl,
+            shader as WebGLShader,
+            '#version 300 es\ninvalid',
+          );
+          return;
+        }
+        if (typeof source !== 'string') {
+          throw new Error('Missing shader source');
+        }
+        return next();
+      });
+    }
+    if (mode === 'parallel') {
+      let timer = 0;
+      Object.defineProperty(window, 'setTimeout', {
+        configurable: true,
+        value: (callback: TimerHandler) => {
+          if (typeof callback !== 'function') {
+            throw new Error('Expected callable timer');
+          }
+          const id = ++timer;
+          controls.tasks.set(id, callback as () => void);
+          return id;
+        },
+      });
+      Object.defineProperty(window, 'clearTimeout', {
+        configurable: true,
+        value: (id?: number) => {
+          if (id !== undefined) {
+            controls.tasks.delete(id);
+          }
+        },
+      });
+    }
+
+    let cssWidth = 128,
+      cssHeight = 128;
+    const lab: Lab = {
+      api,
+      canvas,
+      gl,
+      trace,
+      controls,
+      programs,
+      shaders,
+      states: [],
+      invalidations: 0,
+      backend: undefined as unknown as WebGL2Backend,
+      ready: Promise.resolve(),
+      create(options = {}) {
+        lab.backend = api.createWebGL2Backend(canvas, options);
+        return lab.backend;
+      },
+      reset() {
+        trace.writes.length =
+          trace.instances.length =
+          trace.created.length =
+          trace.deleted.length =
+            0;
+        trace.draws = 0;
+      },
+      resize(width, height, ratio = 1) {
+        cssWidth = width;
+        cssHeight = height;
+        canvas.width = Math.round(width * ratio);
+        canvas.height = Math.round(height * ratio);
+        canvas.style.width = `${width}px`;
+        canvas.style.height = `${height}px`;
+      },
+      camera(mode, zoom, centerU = 0, centerV = 0) {
+        return api.createViewportCamera({
+          mode,
+          zoom,
+          centerU,
+          centerV,
+          widthCss: cssWidth,
+          heightCss: cssHeight,
+        });
+      },
+      frame(camera, chunks, background = [0, 0, 0, 1]) {
+        return { camera, chunks, widthPx: canvas.width, heightPx: canvas.height, background };
+      },
+      image() {
+        const pixels = new Uint8Array(canvas.width * canvas.height * 4);
+        gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        return Array.from(pixels);
+      },
+      pixel(x, y) {
+        const value = new Uint8Array(4);
+        gl.readPixels(x, canvas.height - 1 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, value);
+        return Array.from(value);
+      },
+      box() {
+        const vertices: number[] = [];
+        const indices: number[] = [];
+        for (const [axis, side] of [
+          [0, 0],
+          [0, 1],
+          [1, 0],
+          [1, 1],
+          [2, 0],
+          [2, 1],
+        ] as const) {
+          const base = vertices.length / 8;
+          for (const [s, t] of [
+            [0, 0],
+            [1, 0],
+            [0, 1],
+            [1, 1],
+          ] as const) {
+            const position = [0, 0, 0],
+              normal = [0, 0, 0];
+            position[axis] = side;
+            position[(axis + 1) % 3] = s;
+            position[(axis + 2) % 3] = t;
+            normal[axis] = side * 2 - 1;
+            vertices.push(...position, ...normal, s, t);
+          }
+          indices.push(base, base + 1, base + 2, base + 2, base + 1, base + 3);
+        }
+        return { vertices: new Float32Array(vertices), indices: new Uint16Array(indices) };
+      },
+      atlas() {
+        return {
+          width: 3,
+          height: 1,
+          albedo: new Uint8Array([255, 255, 255, 255, 128, 128, 128, 255, 255, 0, 255, 255]),
+          masks: new Uint8Array([255, 0, 0, 255, 255, 255]),
+          materials: [
+            { id: 'plain', x: 0, y: 0, width: 1, height: 1 },
+            { id: 'glow', x: 1, y: 0, width: 1, height: 1 },
+            { id: 'neighbor', x: 2, y: 0, width: 1, height: 1 },
+          ],
+        };
+      },
+      volume(geometry, attributes, material = 'plain') {
+        return {
+          template: 'box',
+          material,
+          geometry: new Float32Array(geometry),
+          attributes: new Float32Array(attributes),
+        };
+      },
+      chunk(volumes = [], originU = 0, originV = 0) {
+        return { originU, originV, geometryRevision: 0, attributeRevision: 0, volumes };
+      },
+      line(segments, width = 8, color = [1, 1, 1, 1]) {
+        return {
+          revision: 0,
+          polylines: [
+            {
+              width,
+              widthUnit: 'css',
+              color,
+              segments: new Float64Array(segments.flat()),
+            },
+          ],
+        };
+      },
+    };
+    window.renderLab = lab;
+    if (mode !== 'parallel' && mode !== 'failed-link') {
+      lab.ready = new Promise((resolve) => {
+        lab.create({
+          onStateChange: (state) => lab.states.push(state),
+          invalidate() {
+            lab.invalidations++;
+            resolve();
+          },
+        });
+      });
+    }
+  }, mode);
+}

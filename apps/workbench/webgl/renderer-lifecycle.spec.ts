@@ -1,0 +1,396 @@
+import { expect, test } from '@playwright/test';
+import { mountRenderer } from './renderer-fixture.js';
+
+test('restores current descriptors after real context loss', async ({ page }) => {
+  await mountRenderer(page);
+  const result = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { gl, canvas, backend } = lab;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    await lab.ready;
+    backend.setTemplate('box', lab.box());
+    backend.setMaterialAtlas(lab.atlas());
+    const chunk = lab.chunk([lab.volume([-2, -1, 0, 2, 2, 1], [1, 0, 0, 0])]);
+    backend.setChunk('editable', chunk);
+    backend.setChunk('removable', lab.chunk([lab.volume([0, -1, 0, 2, 2, 1], [0, 1, 0, 0])]));
+    const camera = lab.camera('plan', 30);
+    backend.draw(lab.frame(camera, ['editable', 'removable']));
+    const before = [lab.pixel(40, 64), lab.pixel(85, 64)];
+    const lostEvent = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    ext.loseContext();
+    await lostEvent;
+    lab.reset();
+    const lost = { state: backend.state, drew: backend.draw(lab.frame(camera, ['editable'])) };
+    backend.setChunk('editable', {
+      ...chunk,
+      attributeRevision: 1,
+      volumes: [lab.volume([], [0, 0, 1, 0])],
+    });
+    backend.setChunk('removable', null);
+    const lostWrites = lab.trace.writes.length;
+    const restoredEvent = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextrestored', resolve, { once: true }),
+    );
+    // The browser makes the context restorable after dispatch of the loss event completes.
+    await new Promise(requestAnimationFrame);
+    ext.restoreContext();
+    await restoredEvent;
+    return { before, lost, lostWrites };
+  });
+  expect(result).toEqual({
+    before: [
+      [255, 0, 0, 255],
+      [0, 255, 0, 255],
+    ],
+    lost: { state: 'lost', drew: false },
+    lostWrites: 0,
+  });
+  await expect.poll(() => page.evaluate(() => window.renderLab.backend.state)).toBe('ready');
+  const recovered = await page.evaluate(() => {
+    const lab = window.renderLab;
+    const { backend, gl, trace } = lab;
+    const frame = lab.frame(lab.camera('plan', 30), ['editable']);
+    const first = backend.draw(frame);
+    const pixels = [lab.pixel(40, 64), lab.pixel(85, 64)];
+    const reuploads = trace.writes.filter((write) => write.path === 'bufferData').length;
+    lab.reset();
+    backend.draw(frame);
+    return {
+      states: lab.states,
+      invalidations: lab.invalidations,
+      first,
+      pixels,
+      reuploads,
+      stable: trace.writes.length,
+      error: gl.getError(),
+    };
+  });
+  expect(recovered).toEqual({
+    states: ['ready', 'lost', 'pending', 'ready'],
+    invalidations: 2,
+    first: true,
+    pixels: [
+      [0, 0, 255, 255],
+      [0, 0, 0, 255],
+    ],
+    reuploads: 4,
+    stable: 0,
+    error: 0,
+  });
+});
+
+test('retains the registration origin of an overlay across owner moves and context loss', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const original = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.resize(32, 32);
+    lab.backend.setChunk('owner', lab.chunk([], 1_000_000));
+    lab.backend.setOverlay(
+      'owner',
+      lab.line([[999_999, 0, 0, 1_000_001, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]]),
+    );
+    lab.backend.draw(lab.frame(lab.camera('plan', 8, 1_000_000, 0), ['owner']));
+    return lab.image();
+  });
+  expect(original.some((v, i) => i % 4 === 0 && v === 255)).toBe(true);
+  await page.evaluate(() => {
+    const lab = window.renderLab;
+    lab.backend.setChunk('owner', { ...lab.chunk([], 1_000_100), geometryRevision: 1 });
+  });
+  const imageAfterMove = () =>
+    page.evaluate(() => {
+      const lab = window.renderLab;
+      lab.backend.draw(lab.frame(lab.camera('plan', 8, 1_000_100, 0), ['owner']));
+      return lab.image();
+    });
+  expect(await imageAfterMove()).toEqual(original);
+  await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const ext = lab.gl.getExtension('WEBGL_lose_context')!;
+    const lost = new Promise((resolve) =>
+      lab.canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    ext.loseContext();
+    await lost;
+    await new Promise(requestAnimationFrame);
+    ext.restoreContext();
+  });
+  await expect.poll(() => page.evaluate(() => window.renderLab.backend.state)).toBe('ready');
+  expect(await imageAfterMove()).toEqual(original);
+});
+
+test('awaits readiness once and returns the demand-driven loop to idle', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.backend.dispose();
+    const frame = lab.frame(lab.camera('plan', 16), ['ground'], [0, 1, 0, 1]);
+    let first = false,
+      delivered = 0,
+      requested = 0;
+    let pixel: number[] = [];
+    const readyLoop = lab.api.createFrameLoop(
+      () => {
+        delivered++;
+        first = lab.backend.draw(frame);
+        pixel = lab.pixel(64, 64);
+      },
+      {
+        now: () => performance.now(),
+        requestFrame(callback) {
+          requested++;
+          return requestAnimationFrame(callback);
+        },
+        cancelFrame: (id) => cancelAnimationFrame(id),
+        setTimer: (fn, delay) => window.setTimeout(fn, delay),
+        clearTimer: (id) => clearTimeout(id),
+      },
+    );
+    lab.reset();
+    const foreign = WebGL2RenderingContext.prototype.createBuffer.call(lab.gl);
+    lab.gl.bindBuffer(lab.gl.ARRAY_BUFFER, foreign);
+    lab.gl.bindBuffer(lab.gl.ARRAY_BUFFER, null);
+    const backend = lab.create({ invalidate: readyLoop.invalidate });
+    backend.setTemplate('box', lab.box());
+    backend.setMaterialAtlas(lab.atlas());
+    backend.setChunk('ground', {
+      ...lab.chunk([lab.volume([1.5, 1.5, 0, 1, 1, 1], [1, 0, 0, 0])]),
+      ground: [{ rectangles: new Float32Array([-1, -1, 2, 2]), color: [0, 0, 1, 1] }],
+    });
+    backend.setOverlay('ground', lab.line([[-2, -2, 0, 2, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]]));
+    const early = backend.draw(frame);
+    for (let i = 0; i < 6; i++) {
+      await new Promise(requestAnimationFrame);
+    }
+    backend.dispose();
+    const draws = lab.trace.draws;
+    const deletes = lab.trace.deleted.length;
+    const handles = lab.trace.created.slice().sort((a, b) => a - b);
+    const deleted = lab.trace.deleted.slice().sort((a, b) => a - b);
+    const gl = lab.gl;
+    const clean =
+      gl.getParameter(gl.CURRENT_PROGRAM) === null &&
+      lab.programs.every((p) => !gl.isProgram(p)) &&
+      lab.shaders.every((s) => !gl.isShader(s));
+    backend.dispose();
+    const stopped = backend.draw(frame);
+    lab.canvas.dispatchEvent(new Event('webglcontextrestored'));
+    readyLoop.dispose();
+    return {
+      delivered,
+      requested,
+      early,
+      first,
+      pixel,
+      handles,
+      deleted,
+      clean,
+      deletes,
+      after: lab.trace.deleted.length,
+      stopped,
+      draws,
+      afterDraw: lab.trace.draws,
+      foreignWasPreserved: gl.isBuffer(foreign) && !lab.trace.deleted.includes(-1),
+      active: backend.state,
+      foreignCreated: Boolean(foreign),
+    };
+  });
+  expect(proof).toMatchObject({
+    delivered: 1,
+    requested: 1,
+    early: false,
+    first: true,
+    pixel: [0, 0, 255, 255],
+    clean: true,
+    stopped: false,
+    foreignWasPreserved: true,
+    active: 'disposed',
+    foreignCreated: true,
+  });
+  expect(proof.handles).toEqual(proof.deleted);
+  expect(proof.handles.length).toBeGreaterThan(12);
+  expect(proof.after).toBe(proof.deletes);
+  expect(proof.afterDraw).toBe(proof.draws);
+});
+
+test('recognizes missing WebGL 2 and a real failed program link', async ({ page }) => {
+  await mountRenderer(page, 'failed-link');
+  const failure = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const empty = document.createElement('canvas');
+    empty.getContext = () => null;
+    const transferred = document.createElement('canvas');
+    transferred.transferControlToOffscreen();
+    const missing = [empty, transferred].map((canvas) => {
+      try {
+        lab.api.createWebGL2Backend(canvas);
+      } catch (error) {
+        if (error instanceof lab.api.WebGL2Error) {
+          return error.code;
+        }
+      }
+    });
+    const state = await new Promise<string>((resolve) => {
+      lab.create({ onStateChange: resolve, invalidate: () => lab.invalidations++ });
+    });
+    const { backend } = lab;
+    return {
+      missing,
+      state,
+      code: backend.error?.code,
+      program: backend.error?.program,
+      invalidations: lab.invalidations,
+      created: lab.trace.created.slice().sort((a, b) => a - b),
+      deleted: lab.trace.deleted.slice().sort((a, b) => a - b),
+      alive:
+        lab.programs.some((p) => lab.gl.isProgram(p)) ||
+        lab.shaders.some((s) => lab.gl.isShader(s)),
+    };
+  });
+  expect(failure).toMatchObject({
+    missing: ['WEBGL2_UNAVAILABLE', 'WEBGL2_UNAVAILABLE'],
+    state: 'failed',
+    code: 'PROGRAM_LINK_FAILED',
+    program: 'ground',
+    invalidations: 0,
+    alive: false,
+  });
+  expect(failure.created).toEqual(failure.deleted);
+});
+
+test('discards late shader completion across loss and disposal', async ({ page }) => {
+  await mountRenderer(page, 'parallel');
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { tasks } = lab.controls;
+    const { trace, canvas, gl } = lab;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const states: string[] = [];
+    function take() {
+      const [id, task] = tasks.entries().next().value!;
+      tasks.delete(id);
+      return task;
+    }
+    function event(name: string) {
+      return new Promise((resolve) => canvas.addEventListener(name, resolve, { once: true }));
+    }
+    function make() {
+      return lab.create({
+        onStateChange: (state) => states.push(state),
+        invalidate: () => lab.invalidations++,
+      });
+    }
+    const backend = make();
+    const frame = lab.frame(lab.camera('plan', 16), []);
+    take()();
+    take()();
+    const pending = {
+      state: backend.state,
+      polls: trace.polls,
+      links: trace.linkChecks,
+      drew: backend.draw(frame),
+      draws: trace.draws,
+      timers: tasks.size,
+    };
+    const stale = [...tasks.values()][0]!;
+    const lost = event('webglcontextlost');
+    ext.loseContext();
+    await lost;
+    const canceledOnLoss = tasks.size;
+    const restored = event('webglcontextrestored');
+    await new Promise(requestAnimationFrame);
+    ext.restoreContext();
+    await restored;
+    lab.controls.finish = true;
+    stale();
+    const afterStale = { state: backend.state, links: trace.linkChecks, timers: tasks.size };
+    take()();
+    const current = {
+      state: backend.state,
+      links: trace.linkChecks,
+      timers: tasks.size,
+      invalidations: lab.invalidations,
+      drew: backend.draw(frame),
+    };
+    backend.dispose();
+
+    lab.reset();
+    const pendingDispose = make();
+    const late = [...tasks.values()][0]!;
+    pendingDispose.dispose();
+    late();
+    const disposedPending = {
+      timers: tasks.size,
+      drew: pendingDispose.draw(frame),
+      invalidations: lab.invalidations,
+      allDeleted: trace.created.slice().sort().join() === trace.deleted.slice().sort().join(),
+    };
+    const lostDispose = make();
+    const lostAgain = event('webglcontextlost');
+    ext.loseContext();
+    await lostAgain;
+    lostDispose.dispose();
+    const restoredAgain = event('webglcontextrestored');
+    await new Promise(requestAnimationFrame);
+    ext.restoreContext();
+    await restoredAgain;
+    return {
+      pending,
+      canceledOnLoss,
+      afterStale,
+      current,
+      disposedPending,
+      states,
+      restoredAfterDispose: lostDispose.state,
+      timers: tasks.size,
+    };
+  });
+  expect(proof).toEqual({
+    pending: { state: 'pending', polls: 8, links: 0, drew: false, draws: 0, timers: 1 },
+    canceledOnLoss: 0,
+    afterStale: { state: 'pending', links: 0, timers: 1 },
+    current: { state: 'ready', links: 4, timers: 0, invalidations: 1, drew: true },
+    disposedPending: { timers: 0, drew: false, invalidations: 1, allDeleted: true },
+    states: ['lost', 'pending', 'ready', 'disposed', 'disposed', 'lost', 'disposed'],
+    restoredAfterDispose: 'disposed',
+    timers: 0,
+  });
+});
+
+test('recovers when a new backend is attached to an already lost canvas', async ({ page }) => {
+  await mountRenderer(page);
+  const duringLoss = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    const ext = lab.gl.getExtension('WEBGL_lose_context')!;
+    const lost = new Promise((resolve) =>
+      lab.canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    ext.loseContext();
+    await lost;
+    lab.backend.dispose();
+    const next = lab.create({ invalidate: () => lab.invalidations++ });
+    const result = { state: next.state, drew: next.draw(lab.frame(lab.camera('plan', 16), [])) };
+    const restored = new Promise((resolve) =>
+      lab.canvas.addEventListener('webglcontextrestored', resolve, { once: true }),
+    );
+    await new Promise(requestAnimationFrame);
+    ext.restoreContext();
+    await restored;
+    return result;
+  });
+  expect(duringLoss).toEqual({ state: 'lost', drew: false });
+  await expect.poll(() => page.evaluate(() => window.renderLab.backend.state)).toBe('ready');
+  const recovered = await page.evaluate(() => {
+    const lab = window.renderLab;
+    const drew = lab.backend.draw(lab.frame(lab.camera('plan', 16), [], [1, 0, 0, 1]));
+    return { drew, pixel: lab.pixel(64, 64), invalidations: lab.invalidations };
+  });
+  expect(recovered).toEqual({ drew: true, pixel: [255, 0, 0, 255], invalidations: 2 });
+});
