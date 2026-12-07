@@ -83,10 +83,10 @@ vec3 encodeSrgb(vec3 rgb) {
 `;
 
 export const volumeShaders: ShaderSource<
-  ViewUniform | 'u_depth' | 'u_albedo' | 'u_masks' | 'u_region'
+  ViewUniform | 'u_depthScale' | 'u_depthShift' | 'u_albedo' | 'u_masks' | 'u_region'
 > = {
   name: 'volume',
-  uniforms: [...viewUniforms, 'u_depth', 'u_albedo', 'u_masks', 'u_region'],
+  uniforms: [...viewUniforms, 'u_depthScale', 'u_depthShift', 'u_albedo', 'u_masks', 'u_region'],
   vertex:
     header +
     projection +
@@ -97,18 +97,67 @@ layout(location=2) in vec2 a_uv;
 layout(location=3) in vec3 a_anchor;
 layout(location=4) in vec3 a_scale;
 layout(location=5) in vec4 a_tintEmissive;
-uniform vec2 u_depth;
+layout(location=6) in vec3 a_anchorLow;
+layout(location=7) in vec3 a_scaleLow;
+layout(location=8) in vec3 a_logScale;
+uniform vec4 u_depthScale;
+uniform vec2 u_depthShift;
 out vec3 v_normal;
 out vec2 v_uv;
 flat out vec4 v_tintEmissive;
+flat out vec3 v_logScale;
+
+const float H_LOW = ${ISO_HEIGHT - Math.fround(ISO_HEIGHT)};
+
+vec3 additionError(vec3 a, vec3 b, vec3 sum) {
+  vec3 bPart = sum - a;
+  return (a - (sum - bPart)) + (b - bPart);
+}
+
+vec3 multiplicationError(vec3 a, vec3 b, vec3 product) {
+  vec3 hiA = uintBitsToFloat(floatBitsToUint(a) & uvec3(0xfffff000u));
+  vec3 hiB = uintBitsToFloat(floatBitsToUint(b) & uvec3(0xfffff000u));
+  vec3 loA = a - hiA;
+  vec3 loB = b - hiB;
+  return ((hiA * hiB - product + loA * hiB) + hiA * loB) + loA * loB;
+}
 
 void main() {
-  vec3 p = a_anchor + a_position * a_scale;
-  float depth = u_iso ? H * (p.x + p.y) + p.z : p.z;
-  gl_Position = vec4(clipXY(projectPosition(p)), -(u_depth.x * depth + u_depth.y), 1.0);
-  v_normal = a_normal / a_scale;
+  vec3 scaled = a_position * a_scale;
+  vec3 scaledLow = multiplicationError(a_position, a_scale, scaled) + a_position * a_scaleLow;
+  vec3 p = a_anchor + scaled;
+  vec3 low = additionError(a_anchor, scaled, p) + a_anchorLow + scaledLow;
+
+  vec2 screen;
+  if (u_iso) {
+    float height = H * p.z;
+    float heightLow = multiplicationError(vec3(H), p.zzz, vec3(height)).z
+      + H * low.z + H_LOW * p.z;
+    vec2 shifted = u_origin + p.xy;
+    vec2 ground = shifted - height;
+    vec2 residual = (u_originResidual - heightLow) + low.xy
+      + (sumError(u_origin, p.xy, shifted) + sumError(shifted, -vec2(height), ground));
+    screen = projectDelta(vec3(ground + residual, 0.0));
+  } else {
+    screen = projectPosition(vec3(p.xy, 0.0), low.xy);
+  }
+
+  vec3 depthScale = u_depthScale.yyx;
+  vec3 d = depthScale * p;
+  vec3 dLow = multiplicationError(depthScale, p, d) + depthScale * low;
+  dLow += u_depthScale.zzw * p;
+  float uv = d.x + d.y;
+  float localDepth = uv + d.z;
+  float depthHigh = localDepth + u_depthShift.x;
+  vec2 firstError = sumError(vec2(d.x, uv), vec2(d.yz), vec2(uv, localDepth));
+  float shiftError = sumError(vec2(localDepth), vec2(u_depthShift.x), vec2(depthHigh)).x;
+  float depth = depthHigh + (shiftError + firstError.x + firstError.y
+    + u_depthShift.y + (dLow.x + dLow.y + dLow.z));
+  gl_Position = vec4(clipXY(screen), -depth, 1.0);
+  v_normal = a_normal;
   v_uv = a_uv;
   v_tintEmissive = a_tintEmissive;
+  v_logScale = a_logScale;
 }
 `,
   fragment:
@@ -122,7 +171,18 @@ uniform bool u_iso;
 in vec3 v_normal;
 in vec2 v_uv;
 flat in vec4 v_tintEmissive;
+flat in vec3 v_logScale;
 out vec4 outColor;
+
+vec3 transformedNormal(vec3 normal) {
+  bvec3 present = notEqual(normal, vec3(0.0));
+  uint components = uint(present.x) + uint(present.y) + uint(present.z);
+  // An axis stays an axis under any positive diagonal scale.
+  if (components <= 1u) return sign(normal);
+  vec3 exponent = mix(vec3(-1024.0), log2(abs(normal)) - v_logScale, present);
+  float largest = max(exponent.x, max(exponent.y, exponent.z));
+  return normalize(sign(normal) * exp2(exponent - largest));
+}
 
 void main() {
   vec2 uv = mix(u_region.xy, u_region.zw, clamp(v_uv, 0.0, 1.0));
@@ -130,7 +190,7 @@ void main() {
   vec2 mask = texture(u_masks, uv).rg;
   vec3 tinted = mix(base, base * decodeSrgb(v_tintEmissive.rgb), mask.r);
   vec3 light = normalize(vec3(-1.0, -1.0, 2.0));
-  float lit = u_iso ? 0.4 + 0.6 * max(0.0, dot(normalize(v_normal), light)) : 1.0;
+  float lit = u_iso ? 0.4 + 0.6 * max(0.0, dot(transformedNormal(v_normal), light)) : 1.0;
   outColor = vec4(clamp(tinted * (lit + mask.g * v_tintEmissive.a), 0.0, 1.0), 1.0);
 }
 `,

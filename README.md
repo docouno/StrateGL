@@ -2,10 +2,10 @@
 
 StrateGL is a TypeScript library for visualizing spatial graphs. This repository contains the library and its browser workbench.
 
-- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes the WebGL 2 backend, viewport camera, navigation, frame loop, package version and spatial types. `strategl/layout` builds and packs headless scenes, and `strategl/worker` defines the transport and fallback types.
+- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes the WorldPack compiler, Prisms theme, WebGL 2 backend, viewport camera, navigation, frame loop, package version and spatial types. `strategl/layout` builds and packs headless scenes, and `strategl/worker` defines the transport and fallback types.
 - [`apps/workbench`](apps/workbench) is a private React app that displays the library version through its public package export.
 
-See [Render backend](docs/render-backend.md) for a first frame, retained resources, and context recovery. See [Viewport camera and frame loop](docs/viewport.md) for a browser example, projection units and input handling. See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
+See [World packs and Assembly](docs/world-packs.md) to render Prisms and author a pack. See [Render backend](docs/render-backend.md) for a first frame, retained resources, and context recovery. See [Viewport camera and frame loop](docs/viewport.md) for a browser example, projection units and input handling. See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
 
 ## Develop
 

@@ -78,7 +78,7 @@ backend.setChunk('specimen', {
   volumes: [{
     template: 'wedge',
     material: 'paint',
-    geometry: new Float32Array([-1, -1, 0, 2, 2, 1.5]),
+    geometry: new Float64Array([-1, -1, 0, 2, 2, 1.5]),
     attributes: new Float32Array([0.3, 0.76, 0.95, 0]),
   }],
   polylines: [{
@@ -105,8 +105,8 @@ The example shows the faces visible from the fixed dimetric view. Supply the com
 
 ## Retained data
 
-- Chunk origins are world-space JavaScript numbers. The backend subtracts the camera focus before converting the difference to GPU precision. Ground rectangles and volume instances use chunk-local `Float32` positions. Polyline endpoints use world-space `Float64` coordinates. Dimensions and heights use world units.
-- A volume row contains a local anchor and three positive scale factors. The matching attribute row contains sRGB tint and a nonnegative linear emissive strength. A batch uses one template and one atlas region. The producer selects templates for the view and supplies complete footprints even when they extend into another chunk.
+- Chunk origins are world-space JavaScript numbers. The backend subtracts the camera focus before converting the difference to GPU precision. Ground rectangles use chunk-local `Float32` positions. Volume instances use chunk-local `Float64` geometry rows. WebGL prepares and retains their GPU representation when the geometry is registered, preserving residuals through camera-relative projection. Polyline endpoints use world-space `Float64` coordinates. Dimensions and heights use world units.
+- A volume row contains six `Float64` values in order `(u, v, baseZ, scaleU, scaleV, scaleZ)`. Scale factors must be positive and representable for rendering. The matching attribute row contains sRGB tint and a nonnegative linear emissive strength. A batch uses one template and one atlas region. The producer selects templates for the view and supplies complete footprints even when they extend into another chunk.
 - Keep submitted descriptors and typed arrays readable and immutable while registered. Register shared resources before their chunks. Replacement of a template or material atlas takes effect for all dependent registrations, including hidden ones. Remove dependent chunks before removing a referenced template or material.
 - Change `geometryRevision` to replace a chunk's geometry and attributes. An attribute-only change uses the same geometry revision and the same volume batch and row order. Only `attributeRevision` and the attribute arrays are read from that update. Revisions identify versions within one registration. Omit a chunk ID from the frame to hide it temporarily, or call `setChunk(id, null)` to release it and its overlay. A subsequent registration can reuse the ID and revisions.
 - Use `setOverlay(id, { revision, polylines })` for chunk-local outlines and highlighted routes. It updates a separate GPU stream. Remove it with `setOverlay(id, null)`. Invalidate the host's frame loop after scene edits.

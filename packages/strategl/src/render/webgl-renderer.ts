@@ -3,7 +3,7 @@ import type { PolylineBatch, RenderFrame, ResourceId, SrgbColor } from './backen
 import {
   ATTRIBUTE_STRIDE,
   GROUND_STRIDE,
-  INSTANCE_STRIDE,
+  GPU_INSTANCE_STRIDE,
   SEGMENT_STRIDE,
   VERTEX_STRIDE,
   type AtlasData,
@@ -462,10 +462,13 @@ export class WebGLRenderer {
         return { ...mesh, linearColor: premultiply(batch.color) };
       });
       const lines = this.lineMeshes(source.polylines ?? EMPTY, source);
-      const volumes = (source.volumes ?? EMPTY).map((batch) => {
-        const mesh = this.mesh(batch.geometry, INSTANCE_STRIDE);
-        this.attribute(3, 3, INSTANCE_STRIDE, 0, 1);
-        this.attribute(4, 3, INSTANCE_STRIDE, 3, 1);
+      const volumes = (source.volumes ?? EMPTY).map((batch, index) => {
+        const mesh = this.mesh(data.geometry[index]!, GPU_INSTANCE_STRIDE);
+        this.attribute(3, 3, GPU_INSTANCE_STRIDE, 0, 1);
+        this.attribute(4, 3, GPU_INSTANCE_STRIDE, 3, 1);
+        this.attribute(6, 3, GPU_INSTANCE_STRIDE, 6, 1);
+        this.attribute(7, 3, GPU_INSTANCE_STRIDE, 9, 1);
+        this.attribute(8, 3, GPU_INSTANCE_STRIDE, 12, 1);
         const attributes = this.upload(gl.ARRAY_BUFFER, batch.attributes, gl.DYNAMIC_DRAW);
         this.attribute(5, 4, ATTRIBUTE_STRIDE, 0, 1);
         const template = this.templates.get(batch.template)!;
@@ -646,6 +649,14 @@ export class WebGLRenderer {
     gl.disable(gl.BLEND);
     gl.useProgram(volumes.program);
     this.view(u, w, h, zoom, iso);
+    const horizontalScale = iso ? scale * ISO_HEIGHT : 0;
+    gl.uniform4f(
+      u.u_depthScale,
+      scale,
+      horizontalScale,
+      horizontalScale - Math.fround(horizontalScale),
+      scale - Math.fround(scale),
+    );
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.albedo);
     gl.activeTexture(gl.TEXTURE1);
@@ -661,7 +672,8 @@ export class WebGLRenderer {
       const du = source.originU - centerU,
         dv = source.originV - centerV;
       this.origin(u, du, dv);
-      gl.uniform2f(u.u_depth, scale, ((iso ? ISO_HEIGHT * (du + dv) : 0) - center) * scale);
+      const shift = ((iso ? ISO_HEIGHT * (du + dv) : 0) - center) * scale;
+      gl.uniform2f(u.u_depthShift, shift, shift - Math.fround(shift));
       for (let j = 0; j < meshes.length; j++) {
         const mesh = meshes[j]!;
         if (mesh.count === 0) {

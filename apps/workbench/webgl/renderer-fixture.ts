@@ -1,7 +1,12 @@
 import type { Page } from '@playwright/test';
 import type * as StrateGL from 'strategl';
 import type {
+  CompiledWorldPack,
+  AssemblyPoint,
   MaterialAtlas,
+  PolylineBatch,
+  ResolvedAssembly,
+  WorldStroke,
   RenderChunk,
   RenderFrame,
   RenderOverlay,
@@ -47,6 +52,9 @@ interface Lab {
   box(): VolumeTemplate;
   atlas(): MaterialAtlas;
   volume(geometry: number[], attributes: number[], material?: string): VolumeBatch;
+  registerWorld(world: CompiledWorldPack): void;
+  assemblyVolumes(result: ResolvedAssembly, mode: ViewMode, anchor?: AssemblyPoint): VolumeBatch[];
+  path(points: readonly AssemblyPoint[], style: WorldStroke, closed?: boolean): PolylineBatch;
   chunk(volumes?: VolumeBatch[], originU?: number, originV?: number): RenderChunk;
   line(segments: number[][], width?: number, color?: SrgbColor): RenderOverlay;
   reset(): void;
@@ -344,8 +352,48 @@ export async function mountRenderer(
         return {
           template: 'box',
           material,
-          geometry: new Float32Array(geometry),
+          geometry: new Float64Array(geometry),
           attributes: new Float32Array(attributes),
+        };
+      },
+      registerWorld(world) {
+        lab.backend.setMaterialAtlas(world.atlas);
+        for (const [id, template] of world.templates) {
+          lab.backend.setTemplate(id, template);
+        }
+      },
+      assemblyVolumes(result, mode, [u, v, z] = [0, 0, 0]) {
+        return result.parts.map((part) => ({
+          template: part.template,
+          material: part.material,
+          geometry: new Float64Array([u, v, mode === 'plan' ? 0 : z, ...result.scale]),
+          attributes: new Float32Array([...part.tint, result.emissive]),
+        }));
+      },
+      path(points, style, closed = false) {
+        const zero: AssemblyPoint = [0, 0, 0];
+        const diff = (end: AssemblyPoint, start: AssemblyPoint): AssemblyPoint => [
+          end[0] - start[0],
+          end[1] - start[1],
+          end[2] - start[2],
+        ];
+        const segments: number[] = [];
+        const count = points.length - Number(!closed);
+        const point = (index: number) => points[(index + points.length) % points.length]!;
+        let prefix = 0;
+        for (let i = 0; i < count; i++) {
+          const start = point(i);
+          const end = point(i + 1);
+          const before = closed || i > 0 ? diff(start, point(i - 1)) : zero;
+          const after = closed || i < count - 1 ? diff(point(i + 2), end) : zero;
+          segments.push(...start, ...end, ...before, ...after, prefix, 0, 1);
+          prefix += Math.hypot(...diff(end, start));
+        }
+        return {
+          segments: new Float64Array(segments),
+          width: style.widthCss,
+          widthUnit: 'css',
+          color: style.color,
         };
       },
       chunk(volumes = [], originU = 0, originV = 0) {

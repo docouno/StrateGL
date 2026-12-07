@@ -16,6 +16,7 @@ export const GROUND_STRIDE = 4;
 export const SEGMENT_STRIDE = 15;
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
+export const GPU_INSTANCE_STRIDE = 15;
 export const ATTRIBUTE_STRIDE = 4;
 
 export type ChunkOrigin = Pick<RenderChunk, 'originU' | 'originV'>;
@@ -43,6 +44,7 @@ export interface AtlasData {
 export interface ChunkData {
   source: RenderChunk;
   bounds: VolumeBounds | null;
+  geometry: readonly Float32Array[];
 }
 
 function emptyBounds(): VolumeBounds {
@@ -238,6 +240,14 @@ export function chunkBounds(
     const b = template.bounds;
     const g = batch.geometry;
     for (let i = 0; i < g.length; i += INSTANCE_STRIDE) {
+      requireCondition(
+        Number.isFinite(Math.fround(Math.max(Math.abs(b.minU), Math.abs(b.maxU)) * g[i + 3]!)) &&
+          Number.isFinite(Math.fround(Math.max(Math.abs(b.minV), Math.abs(b.maxV)) * g[i + 4]!)) &&
+          Number.isFinite(
+            Math.fround(ISO_HEIGHT * Math.max(Math.abs(b.minZ), Math.abs(b.maxZ)) * g[i + 5]!),
+          ),
+        'Scaled template exceeds local Float32 range',
+      );
       bounds.minU = Math.min(bounds.minU, g[i]! + b.minU * g[i + 3]!);
       bounds.maxU = Math.max(bounds.maxU, g[i]! + b.maxU * g[i + 3]!);
       bounds.minV = Math.min(bounds.minV, g[i + 1]! + b.minV * g[i + 4]!);
@@ -254,8 +264,8 @@ export function chunkBounds(
     bounds.maxU,
     bounds.minV,
     bounds.maxV,
-    bounds.minZ,
-    bounds.maxZ,
+    ISO_HEIGHT * bounds.minZ,
+    ISO_HEIGHT * bounds.maxZ,
   ]) {
     requireCondition(Number.isFinite(Math.fround(value)), 'Volume bounds exceed Float32 range');
   }
@@ -275,22 +285,49 @@ export function prepareChunk(
     checkGround(ground);
   }
   checkLines(source.polylines ?? [], source);
-  for (const batch of source.volumes ?? []) {
+  const packed = (source.volumes ?? []).map((batch) => {
     requireCondition(
       atlas?.materials.has(batch.material) ?? false,
       `Unknown material: ${batch.material}`,
     );
     const { geometry } = batch;
+    requireCondition(
+      ArrayBuffer.isView(geometry) &&
+        Object.prototype.toString.call(geometry) === '[object Float64Array]',
+      'Expected Float64 instance geometry',
+    );
     checkArray(geometry, INSTANCE_STRIDE, 'instance geometry');
     for (let i = 0; i < geometry.length; i += INSTANCE_STRIDE) {
       requireCondition(
-        geometry[i + 3]! > 0 && geometry[i + 4]! > 0 && geometry[i + 5]! > 0,
-        'Invalid instance scale',
+        Number.isFinite(Math.fround(geometry[i]!)) &&
+          Number.isFinite(Math.fround(geometry[i + 1]!)) &&
+          Number.isFinite(Math.fround(ISO_HEIGHT * geometry[i + 2]!)),
+        'Instance anchor exceeds local Float32 range',
       );
     }
     checkAttributes(batch, geometry.length / INSTANCE_STRIDE);
+    return packGeometry(geometry);
+  });
+  return { source, bounds: chunkBounds(source, templates), geometry: packed };
+}
+
+function packGeometry(geometry: Float64Array): Float32Array {
+  const packed = new Float32Array((geometry.length / INSTANCE_STRIDE) * GPU_INSTANCE_STRIDE);
+  for (let i = 0, j = 0; i < geometry.length; i += INSTANCE_STRIDE, j += GPU_INSTANCE_STRIDE) {
+    for (let axis = 0; axis < 3; axis++) {
+      const anchor = geometry[i + axis]!;
+      const scale = geometry[i + axis + 3]!;
+      const high = Math.fround(scale);
+      requireCondition(Number.isFinite(high) && high > 0, 'Invalid instance scale');
+      packed[j + axis] = anchor;
+      packed[j + axis + 3] = high;
+      packed[j + axis + 6] = anchor - packed[j + axis]!;
+      packed[j + axis + 9] = scale - high;
+      // Preserve mixed normal directions even when an inverse scale would overflow.
+      packed[j + axis + 12] = Math.log2(scale);
+    }
   }
-  return { source, bounds: chunkBounds(source, templates) };
+  return packed;
 }
 
 /** Geometry fields are owned by geometryRevision, even if a new descriptor supplies copies. */
