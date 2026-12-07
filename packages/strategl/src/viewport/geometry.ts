@@ -41,13 +41,16 @@ export function checkBounds(b: Bounds): void {
   }
 }
 
-// Reject only a provable separating gap. Subtracting a fractional focus and
-// combining the projected terms can put an exact contact a few ulps outside.
-function separated(a: number, b: number, c: number, limit: number): boolean {
-  const gap = a + b + c - limit;
-  return (
-    gap > 0 && gap > 8 * Number.EPSILON * Math.max(Math.abs(a), Math.abs(b), Math.abs(c), limit)
-  );
+// Widen each interval once to retain closed contacts through rounding in the
+// focus subtraction and projection. All SAT axes then use ordinary comparisons.
+const ROUNDOFF = 8 * Number.EPSILON;
+
+function lower(value: number): number {
+  return value - Math.abs(value) * ROUNDOFF;
+}
+
+function upper(value: number): number {
+  return value + Math.abs(value) * ROUNDOFF;
 }
 
 export function intersects(
@@ -65,33 +68,28 @@ export function intersects(
   if (width === 0 || height === 0) {
     return false;
   }
-  const halfX = (width / 2 + margin) / planZoom;
-  const halfY = (height / 2 + margin) / planZoom;
-  const u0 = b.minU - centerU,
-    u1 = b.maxU - centerU;
-  const v0 = b.minV - centerV,
-    v1 = b.maxV - centerV;
+  const halfX = upper((width / 2 + margin) / planZoom);
+  const halfY = upper((height / 2 + margin) / planZoom);
+  const u0 = lower(b.minU - centerU),
+    u1 = upper(b.maxU - centerU);
+  const v0 = lower(b.minV - centerV),
+    v1 = upper(b.maxV - centerV);
   if (mode === 'plan') {
-    return (
-      !separated(u0, 0, 0, halfX) &&
-      !separated(-u1, 0, 0, halfX) &&
-      !separated(v0, 0, 0, halfY) &&
-      !separated(-v1, 0, 0, halfY)
-    );
+    return u0 <= halfX && u1 >= -halfX && v0 <= halfY && v1 >= -halfY;
   }
-  const bottom = ISO_HEIGHT * b.minZ,
-    top = ISO_HEIGHT * b.maxHeightZ;
+  const bottom = lower(ISO_HEIGHT * b.minZ),
+    top = upper(ISO_HEIGHT * b.maxHeightZ);
   // Separating axes of the projected box and viewport: x, y, y+x/2, y-x/2.
   // On the last two axes the world coordinates reduce to u-h*z and v-h*z.
   const diagonal = halfY + halfX / 2;
   return (
-    !separated(u0, -v1, 0, halfX) &&
-    !separated(-u1, v0, 0, halfX) &&
-    !separated(u0 / 2, v0 / 2, -top, halfY) &&
-    !separated(-u1 / 2, -v1 / 2, bottom, halfY) &&
-    !separated(u0, -top, 0, diagonal) &&
-    !separated(-u1, bottom, 0, diagonal) &&
-    !separated(v0, -top, 0, diagonal) &&
-    !separated(-v1, bottom, 0, diagonal)
+    u0 - v1 <= halfX &&
+    u1 - v0 >= -halfX &&
+    u0 / 2 + v0 / 2 - top <= halfY &&
+    u1 / 2 + v1 / 2 - bottom >= -halfY &&
+    u0 - top <= diagonal &&
+    u1 - bottom >= -diagonal &&
+    v0 - top <= diagonal &&
+    v1 - bottom >= -diagonal
   );
 }
