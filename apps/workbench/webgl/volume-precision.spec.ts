@@ -328,6 +328,102 @@ test('keeps the CPU-aligned edge and depth of high snapshots when the camera mov
   );
 });
 
+test('keeps projected positions and depth continuous across adjacent Float32 high words', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { api, backend } = lab;
+    await lab.ready;
+    const world = api.compileWorldPack(api.Prisms);
+    const model = world.resolve({
+      source: { type: 'node', footprint: [1, 1], heightEnvelope: 0, ports: [] },
+      view: { mode: 'isometric' },
+    });
+    lab.registerWorld(world);
+    const H = Math.sqrt(1.5);
+    const origin = 0.125;
+    const positions = [];
+    let revision = 0;
+    for (const [boundary, step, zoom] of [
+      [2 ** 40 + 2 ** 16, 2 ** -10, 8192],
+      [2 ** 50 + 2 ** 26, 0.25, 32],
+    ] as const) {
+      // Use physical Float64 rows to exercise the exact projected midpoint.
+      const base = boundary / H;
+      for (const pan of [-step, step]) {
+        const focus = -H * base + origin + pan;
+        const camera = lab.camera('isometric', zoom, focus, focus);
+        backend.setChunk('one', {
+          ...lab.chunk(lab.assemblyVolumes(model, 'isometric', [0, 0, base]), origin, origin),
+          geometryRevision: revision++,
+        });
+        const drawn = backend.draw(lab.frame(camera, ['one']));
+        const cpu = camera.project(origin, origin, base, { x: 0, y: 0 });
+        const gpu = Array.from({ length: 128 }, (_, y) => lab.pixel(64, y)[0]).findIndex(
+          (red) => red! > 0,
+        );
+        positions.push({ drawn, cpu: cpu.y, gpu });
+      }
+    }
+
+    backend.setChunk('one', null);
+    backend.setMaterialAtlas(lab.atlas());
+    const flat = world.templates.get(model.parts[0]!.template)!;
+    for (const [id, height] of [
+      ['low', 0.25],
+      ['high', 0.5],
+    ] as const) {
+      backend.setTemplate(id, {
+        ...flat,
+        vertices: flat.vertices.map((value, i) => (i % 8 === 2 ? height : value)),
+      });
+    }
+    const depths = [];
+    for (const base of [
+      0,
+      2 ** 40 + 2 ** 16,
+      2 ** 50 + 2 ** 26 - 0.25,
+      2 ** 50 + 2 ** 26,
+      2 ** 50 + 2 ** 26 + 0.25,
+    ]) {
+      const row = [0, 0, base, 1, 1, 1];
+      const low = { ...lab.volume(row, [1, 1, 1, 0]), template: 'low' };
+      const high = { ...lab.volume(row, [0.25, 0.25, 0.25, 0]), template: 'high' };
+      for (const mode of ['plan', 'isometric'] as const) {
+        const focus = mode === 'plan' ? 0.5 : 0.25 - H * base;
+        const camera = lab.camera(mode, 32, focus, focus);
+        const frame = lab.frame(camera, ['one']);
+        const pixels = [[low], [high], [low, high], [high, low]].map((batches) => {
+          backend.setChunk('one', { ...lab.chunk(batches), geometryRevision: revision++ });
+          backend.draw(frame);
+          return lab.pixel(64, 62)[0]!;
+        });
+        depths.push({ base, mode, pixels });
+      }
+    }
+    return { positions, depths, glError: lab.gl.getError() };
+  });
+  const expected = [68, 60, 72, 64];
+  for (const [i, result] of proof.positions.entries()) {
+    expect(result.drawn).toBe(true);
+    expect(result.cpu).toBe(expected[i]);
+    expect(result.gpu).toBe(result.cpu);
+  }
+  for (const {
+    base,
+    mode,
+    pixels: [low, high, forward, reverse],
+  } of proof.depths) {
+    const label = mode + ' at base Z ' + base;
+    expect(low, label).toBeGreaterThan(high!);
+    expect(high, label).toBeGreaterThan(0);
+    expect([forward, reverse], label).toEqual([high, high]);
+  }
+  expect(proof.glError).toBe(0);
+});
+
 test('clips visible portions of very large registered volumes in both projections', async ({
   page,
 }) => {

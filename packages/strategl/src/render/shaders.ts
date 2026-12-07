@@ -130,6 +130,26 @@ flat out vec3 v_logScale;
 const float H_LOW = ${ISO_HEIGHT - Math.fround(ISO_HEIGHT)};
 const float CLIP_W = 0.0000152587890625; // 2^-16
 
+struct SplitPosition { vec2 high; vec2 low; };
+
+SplitPosition addPosition(SplitPosition a, SplitPosition b) {
+  vec2 high = a.high + b.high;
+  vec2 low = a.low + b.low;
+  vec2 highError = sumError(a.high, b.high, high);
+  vec2 carry = highError + low;
+  vec2 result = high + carry;
+  vec2 residual = sumError(high, carry, result) + (
+    sumError(highError, low, carry) + sumError(a.low, b.low, low));
+  return SplitPosition(result, residual);
+}
+
+SplitPosition rebasePosition(SplitPosition value, SplitPosition reference, vec2 tail) {
+  // Adjacent high words can cancel almost entirely against the low words.
+  // Normalize their difference before adding tails or local vertex offsets.
+  SplitPosition relative = addPosition(value, SplitPosition(-reference.high, -reference.low));
+  return addPosition(relative, SplitPosition(tail, vec2(0.0)));
+}
+
 vec3 multiplicationError(vec3 a, vec3 b, vec3 product) {
   vec3 hiA = uintBitsToFloat(floatBitsToUint(a) & uvec3(0xfffff000u));
   vec3 hiB = uintBitsToFloat(floatBitsToUint(b) & uvec3(0xfffff000u));
@@ -141,43 +161,43 @@ vec3 multiplicationError(vec3 a, vec3 b, vec3 product) {
 void main() {
   vec3 scaled = a_position * a_scale;
   vec3 scaledLow = multiplicationError(a_position, a_scale, scaled) + a_position * a_scaleLow;
-  vec2 p = a_anchor.xy + scaled.xy;
-  vec2 low = sumError(a_anchor.xy, scaled.xy, p) + a_anchorLow.xy + scaledLow.xy;
+  SplitPosition local = addPosition(
+    SplitPosition(a_anchor.xy, a_anchorLow.xy), SplitPosition(scaled.xy, scaledLow.xy));
 
-  vec2 relative;
+  vec2 projected;
+  SplitPosition camera = SplitPosition(u_origin, u_originResidual);
   if (u_iso) {
-    // Cancel camera and base before adding offsets small enough to be visible at high zoom.
-    vec2 origin = u_origin - a_height.x;
-    vec2 originLow = sumError(u_origin, -a_height.xx, origin)
-      + (u_originResidual - a_height.y) + (u_originTail - a_height.z);
+    SplitPosition origin = rebasePosition(camera,
+      SplitPosition(a_height.xx, a_height.yy), u_originTail - a_height.zz);
+    SplitPosition ground = addPosition(origin, local);
     float height = H * scaled.z;
     float heightLow = multiplicationError(vec3(H), scaled.zzz, vec3(height)).z
       + H * scaledLow.z + H_LOW * scaled.z;
-    vec2 shifted = origin + p;
-    vec2 ground = shifted - height;
-    vec2 residual = (originLow - heightLow) + low
-      + (sumError(origin, p, shifted) + sumError(shifted, -vec2(height), ground));
-    relative = ground + residual;
+    SplitPosition elevation = addPosition(ground,
+      SplitPosition(vec2(-height), vec2(-heightLow)));
+    // Height affects only the vertical projection. Keep the horizontal diagonal
+    // independent of it even when the elevated coordinates are very large.
+    vec2 high = ground.high * CLIP_W;
+    vec2 low = ground.low * CLIP_W;
+    vec2 vertical = elevation.high * CLIP_W + elevation.low * CLIP_W;
+    projected = vec2((high.x - high.y) + (low.x - low.y), 0.5 * (vertical.x + vertical.y));
   } else {
-    vec2 shifted = u_origin + p;
-    relative = shifted + ((u_originResidual + low) + sumError(u_origin, p, shifted) + u_originTail);
+    SplitPosition relative = addPosition(camera, local);
+    relative = addPosition(relative, SplitPosition(u_originTail, vec2(0.0)));
+    projected = relative.high * CLIP_W + relative.low * CLIP_W;
   }
   // A shared power-of-two clip W leaves the projection unchanged and keeps
   // off-screen vertices finite through the diagonal and viewport transforms.
-  vec2 safe = relative * CLIP_W;
-  vec2 projected = u_iso ? vec2(safe.x - safe.y, 0.5 * (safe.x + safe.y)) : safe;
   vec2 screen = projected * ((u_zoom / u_css) * vec2(2.0, -2.0));
 
-  float anchorZ = a_anchor.z - u_depthOrigin.x;
-  float z = anchorZ + scaled.z;
-  vec2 zError = sumError(vec2(a_anchor.z, anchorZ), vec2(-u_depthOrigin.x, scaled.z), vec2(anchorZ, z));
-  float zLow = ((a_anchorLow.z - u_depthOrigin.y) + (a_height.w - u_depthOrigin.z))
-    + (zError.x + zError.y + scaledLow.z);
-  vec3 depthPosition = vec3(p, z);
+  SplitPosition anchorZ = rebasePosition(SplitPosition(a_anchor.zz, a_anchorLow.zz),
+    SplitPosition(u_depthOrigin.xx, u_depthOrigin.yy), vec2(a_height.w - u_depthOrigin.z));
+  SplitPosition relativeZ = addPosition(anchorZ, SplitPosition(scaled.zz, scaledLow.zz));
+  vec3 depthPosition = vec3(local.high, relativeZ.high.x);
   vec3 depthScale = u_depthScale.yyx;
   vec3 d = depthScale * depthPosition;
-  vec3 dLow = multiplicationError(depthScale, depthPosition, d) + depthScale * vec3(low, zLow);
-  dLow += u_depthScale.zzw * depthPosition;
+  vec3 dLow = multiplicationError(depthScale, depthPosition, d)
+    + depthScale * vec3(local.low, relativeZ.low.x) + u_depthScale.zzw * depthPosition;
   float uv = d.x + d.y;
   float localDepth = uv + d.z;
   float depthHigh = localDepth + u_depthShift.x;
