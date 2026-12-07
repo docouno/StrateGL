@@ -54,7 +54,6 @@ interface TemplateMesh {
 
 interface VolumeMesh extends Mesh {
   attributes: WebGLBuffer;
-  templateId: ResourceId;
   materialId: ResourceId;
   template: TemplateMesh;
 }
@@ -536,7 +535,6 @@ export class WebGLRenderer {
           ...mesh,
           attributes,
           template,
-          templateId: batch.template,
           materialId: batch.material,
         };
       });

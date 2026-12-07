@@ -2,7 +2,6 @@ import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
   GroundBatch,
   MaterialAtlas,
-  MaterialRegion,
   PolylineBatch,
   RenderChunk,
   RenderOverlay,
@@ -40,7 +39,6 @@ export type MaterialUvRect = readonly [u0: number, v0: number, u1: number, v1: n
 
 export interface AtlasData {
   source: MaterialAtlas;
-  materials: Map<ResourceId, MaterialRegion>;
   uvRegions: Map<ResourceId, MaterialUvRect>;
 }
 
@@ -135,7 +133,6 @@ export function prepareAtlas(source: MaterialAtlas): AtlasData {
       masks.length === width * height * 2,
     'Invalid atlas dimensions or pixel lengths',
   );
-  const materials = new Map<ResourceId, MaterialRegion>();
   const uvRegions = new Map<ResourceId, MaterialUvRect>();
   for (const region of regions) {
     const { id, x, y, width: w, height: h } = region;
@@ -150,10 +147,9 @@ export function prepareAtlas(source: MaterialAtlas): AtlasData {
         h > 0 &&
         x + w <= width &&
         y + h <= height &&
-        !materials.has(id),
+        !uvRegions.has(id),
       'Invalid or duplicate material region',
     );
-    materials.set(id, region);
     uvRegions.set(id, [
       (x + 0.5) / width,
       (y + 0.5) / height,
@@ -161,7 +157,7 @@ export function prepareAtlas(source: MaterialAtlas): AtlasData {
       (y + h - 0.5) / height,
     ]);
   }
-  return { source, materials, uvRegions };
+  return { source, uvRegions };
 }
 
 function checkGround(batch: GroundBatch): void {
@@ -362,7 +358,7 @@ export function prepareChunk(
   let hasVolumes = false;
   for (const batch of source.volumes ?? []) {
     requireCondition(
-      atlas?.materials.has(batch.material) ?? false,
+      atlas?.uvRegions.has(batch.material) ?? false,
       `Unknown material: ${batch.material}`,
     );
     const template = templates.get(batch.template);

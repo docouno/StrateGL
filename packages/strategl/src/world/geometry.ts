@@ -18,7 +18,7 @@ const BOX_FACES = [
   [2, -1, 0, 1],
 ] as const;
 
-export function copyFootprint(footprint: Footprint, context: string): Footprint {
+export function copyFootprint(footprint: unknown, context: string): Footprint {
   if (
     !Array.isArray(footprint) ||
     footprint.length !== 2 ||
@@ -27,9 +27,11 @@ export function copyFootprint(footprint: Footprint, context: string): Footprint 
   ) {
     throw new RangeError(`Invalid footprint in ${context}`);
   }
-  const u = footprint[0];
-  const v = footprint[1];
+  const u: unknown = footprint[0];
+  const v: unknown = footprint[1];
   if (
+    typeof u !== 'number' ||
+    typeof v !== 'number' ||
     !Number.isInteger(u) ||
     u <= 0 ||
     u > 0xffffffff ||
@@ -43,7 +45,7 @@ export function copyFootprint(footprint: Footprint, context: string): Footprint 
 }
 
 export function copyPorts(
-  ports: readonly Port[],
+  ports: unknown,
   [u, v]: Footprint,
   context: string,
   maxHeight: number = Infinity,
@@ -52,9 +54,27 @@ export function copyPorts(
   if (ports.length === 0) {
     return Object.freeze([]);
   }
+  const ownPorts: Port[] = [];
+  forEachDense(ports, `ports of ${context}`, (raw, index) => {
+    const port = checkObject(raw, `port ${index} of ${context}`);
+    const id = own(port, 'id');
+    const side = own(port, 'side');
+    const pu = own(port, 'u');
+    const pv = own(port, 'v');
+    const pz = own(port, 'z');
+    check(typeof id === 'string' && id.length > 0, `Invalid port.id of ${context}`);
+    check(
+      (side === 'uMin' || side === 'uMax' || side === 'vMin' || side === 'vMax') &&
+        typeof pu === 'number' &&
+        typeof pv === 'number' &&
+        typeof pz === 'number',
+      `Invalid coordinates or side of port ${context}/${id}`,
+    );
+    ownPorts.push({ id, side, u: pu, v: pv, z: pz });
+  });
   let indexed: Map<string, Port>;
   try {
-    indexed = indexPorts(ports, u, v, context);
+    indexed = indexPorts(ownPorts, u, v, context);
   } catch (error) {
     throw error instanceof RangeError
       ? error
@@ -68,8 +88,8 @@ export function copyPorts(
   return Object.freeze(result);
 }
 
-export function normalizedBox(raw: AssemblyBox, context: string): AssemblyBox {
-  const box = checkObject(raw, context) as unknown as AssemblyBox;
+export function normalizedBox(raw: unknown, context: string): AssemblyBox {
+  const box = checkObject(raw, context);
   const min = own(box, 'min');
   const max = own(box, 'max');
   const material = own(box, 'material');
@@ -83,9 +103,8 @@ export function normalizedBox(raw: AssemblyBox, context: string): AssemblyBox {
   );
   const low: [number, number, number] = [0, 0, 0];
   const high: [number, number, number] = [0, 0, 0];
-  const minValues: readonly unknown[] = min;
   const maxValues: readonly unknown[] = max;
-  forEachDense(minValues, `${context}.min`, (value, i) => {
+  forEachDense(min, `${context}.min`, (value, i) => {
     const upper = maxValues[i];
     check(
       Object.hasOwn(maxValues, i) &&
@@ -150,9 +169,9 @@ export function boxTemplate(boxes: readonly AssemblyBox[], flat = false): Volume
       face++;
     }
   }
-  return { vertices, indices };
+  return Object.freeze({ vertices, indices });
 }
 
-export function scalePoint([u, v, z]: AssemblyPoint, scale: AssemblyScale): AssemblyPoint {
-  return [u * scale[0], v * scale[1], z * scale[2]];
+export function scalePoint(point: AssemblyPoint, scale: AssemblyScale): AssemblyPoint {
+  return [point[0] * scale[0], point[1] * scale[1], point[2] * scale[2]];
 }

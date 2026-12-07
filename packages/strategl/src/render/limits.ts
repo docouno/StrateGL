@@ -19,6 +19,17 @@ export function fitsVolumeCoordinate(value: number): boolean {
   return Number.isFinite(value) && Math.abs(value) <= MAX_VOLUME_COORDINATE;
 }
 
-export function isTypedArray(value: unknown, tag: string): value is ArrayBufferView {
+interface TypedArrayTagMap {
+  '[object Uint8Array]': Uint8Array;
+  '[object Uint16Array]': Uint16Array;
+  '[object Uint32Array]': Uint32Array;
+  '[object Float32Array]': Float32Array;
+  '[object Float64Array]': Float64Array;
+}
+
+export function isTypedArray<Tag extends keyof TypedArrayTagMap>(
+  value: unknown,
+  tag: Tag,
+): value is TypedArrayTagMap[Tag] {
   return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === tag;
 }

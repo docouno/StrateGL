@@ -289,6 +289,7 @@ test('renders Prisms 1x1 and 3x1 nodes with stage growth, distinct three-face sh
       expect(check.stage6AtHigh).not.toEqual(check.bg);
     }
     expect(check.stage6OnSignal[0]! - check.stage6AtHigh[0]!).toBeGreaterThan(15);
+    expect(check.stage6NeighborBefore).not.toEqual(check.bg);
     expect(check.stage6NeighborAfter).toEqual(check.stage6NeighborBefore);
     expect(check.coarseCenter).not.toEqual(check.bg);
   }

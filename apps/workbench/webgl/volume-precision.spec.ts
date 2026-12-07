@@ -88,7 +88,8 @@ test('preserves Uint32 footprint edges, fractional scale, context restore, and a
     backend.draw(frame);
     const fractional = [lab.pixel(60, 64)[0], lab.pixel(68, 64)[0]];
 
-    // Reject out-of-domain inputs and wrong TypedArrays atomically without failing the backend.
+    // Reject out-of-domain inputs and wrong TypedArrays atomically without mutating live GPU state.
+    lab.reset();
     const invalidCalls: (() => void)[] = [
       () =>
         backend.setChunk('fractional', {
@@ -152,6 +153,11 @@ test('preserves Uint32 footprint edges, fractional scale, context restore, and a
           ],
         }),
       () =>
+        backend.setTemplate('box', {
+          vertices: new Float64Array(24) as unknown as Float32Array,
+          indices: new Uint16Array([0, 1, 2]),
+        }),
+      () =>
         backend.setTemplate('bad-verts', {
           vertices: new Float64Array(24) as unknown as Float32Array,
           indices: new Uint16Array([0, 1, 2]),
@@ -175,6 +181,11 @@ test('preserves Uint32 footprint edges, fractional scale, context restore, and a
         return error instanceof RangeError;
       }
     });
+    const invalidMutations =
+      lab.trace.writes.length + lab.trace.created.length + lab.trace.deleted.length;
+    const stateAfterInvalid = backend.state;
+    const drewAfterInvalid = backend.draw(frame);
+    const pixelsAfterInvalid = [lab.pixel(60, 64)[0], lab.pixel(68, 64)[0]];
 
     const ext = lab.gl.getExtension('WEBGL_lose_context')!;
     const event = (name: string) =>
@@ -196,6 +207,10 @@ test('preserves Uint32 footprint edges, fractional scale, context restore, and a
       cases,
       fractional,
       rejected,
+      invalidMutations,
+      stateAfterInvalid,
+      drewAfterInvalid,
+      pixelsAfterInvalid,
       afterContextRestore: [lab.pixel(60, 64)[0], lab.pixel(68, 64)[0]],
       state: backend.state,
       gl: lab.gl.getError(),
@@ -212,6 +227,10 @@ test('preserves Uint32 footprint edges, fractional scale, context restore, and a
     expect(item.afterRestore, label).toBe(item.inner);
   }
   expect(proof.rejected.every(Boolean)).toBe(true);
+  expect(proof.invalidMutations).toBe(0);
+  expect(proof.stateAfterInvalid).toBe('ready');
+  expect(proof.drewAfterInvalid).toBe(true);
+  expect(proof.pixelsAfterInvalid).toEqual(proof.fractional);
   expect(proof.fractional).toEqual([255, 0]);
   expect(proof.afterContextRestore).toEqual(proof.fractional);
   expect(proof.state).toBe('ready');
@@ -327,8 +346,10 @@ test('keeps a raised flat silhouette and real overlapping depth order across bas
     expect(result.over).toEqual(result.highOnly);
     expect(result.reversed).toEqual(result.highOnly);
   }
-  expect(proof[0]!.greenRing).toBe(proof[1]!.greenRing);
-  expect(proof[0]!.mask).toEqual(proof[1]!.mask);
+  for (const raised of proof.slice(1)) {
+    expect(raised.greenRing).toBe(proof[0]!.greenRing);
+    expect(raised.mask).toEqual(proof[0]!.mask);
+  }
 });
 
 test('keeps Floating Origin parity and camera-independent depth across chunks up to +-2^50', async ({

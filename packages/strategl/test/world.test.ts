@@ -97,6 +97,12 @@ it('compiles each specimen into reproducible recipes, roles, and authored ports'
             attributes: { count: 0, metric: 0, lit: false, on: false },
           });
           expect(litOn.emissive).toBe(1);
+          const litDefault = world.resolve({
+            source: { type: 'specimen', id: item.id },
+            view: { mode },
+            detail,
+          });
+          expect(litDefault.emissive).toBe(0);
           const litInherited = world.resolve({
             source: { type: 'specimen', id: item.id },
             view: { mode },
@@ -131,11 +137,15 @@ it('compiles each specimen into reproducible recipes, roles, and authored ports'
   }
 
   const prisms = compileWorldPack(Prisms);
+  const unitNodes = prisms.specimens.filter(
+    (item) => item.roles.includes('node') && item.footprint[0] === 1,
+  );
   const wideNodes = prisms.specimens.filter(
     (item) => item.roles.includes('node') && item.footprint[0] === 3,
   );
+  expect(unitNodes).toHaveLength(6);
   expect(wideNodes).toHaveLength(6);
-  for (const item of wideNodes) {
+  for (const item of [...unitNodes, ...wideNodes]) {
     expect(item.roles).toEqual(['node']);
     expect(item.landmarkKinds).toEqual([]);
     expect(item.ports).toEqual([{ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }]);
@@ -273,6 +283,8 @@ it('resolves channels independently, prioritizes mapped color over container ove
     'asymmetric',
   );
   expect(readAttribute(null as unknown as undefined, 'count')).toBeUndefined();
+  expect(readAttribute([] as unknown as undefined, 'length')).toBeUndefined();
+  expect(readAttribute(new Date() as unknown as undefined, 'getTime')).toBeUndefined();
 });
 
 it('aligns snapshot ports and resolved placed recipes without injecting authored ports', () => {
@@ -402,11 +414,16 @@ it('prevents delimiter collisions, isolates independent packs, and freezes expor
     Prisms.palettes.dark.accent.slice(0, 3),
   );
 
-  // Built-in Prisms and compiled catalog/styles are frozen against runtime mutation.
+  // Built-in Prisms and compiled pack/atlas/templates/catalog/styles are frozen against runtime mutation.
   expect(Object.isFrozen(Prisms)).toBe(true);
   expect(Object.isFrozen(Prisms.palettes.dark.background)).toBe(true);
   const prisms = compileWorldPack(Prisms);
   const item = prisms.specimens[0]!;
+  expect(Object.isFrozen(prisms)).toBe(true);
+  expect(Object.isFrozen(prisms.atlas)).toBe(true);
+  expect(Object.isFrozen(prisms.atlas.materials)).toBe(true);
+  expect(Object.isFrozen(prisms.atlas.materials[0])).toBe(true);
+  expect(Object.isFrozen(prisms.templates.values().next().value)).toBe(true);
   expect(Object.isFrozen(prisms.specimens)).toBe(true);
   expect(Object.isFrozen(item)).toBe(true);
   expect(Object.isFrozen(item.footprint)).toBe(true);
@@ -514,6 +531,41 @@ it('rejects invalid declarations, atlas inputs, and runtime resolve/fieldStyle a
   expect(() =>
     compile({
       sizes: [{ footprint: [1, 1], heightEnvelope: 1, ports: null as unknown as Port[] }],
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    compile({
+      sizes: [
+        {
+          footprint: [1, 1],
+          heightEnvelope: 1,
+          ports: [Object.create({ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }) as Port],
+        },
+      ],
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    compile({
+      sizes: [
+        {
+          footprint: [1, 1],
+          heightEnvelope: 1,
+          ports: [
+            Object.assign([], { id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }) as unknown as Port,
+          ],
+        },
+      ],
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    compile({
+      sizes: [
+        {
+          footprint: [1, 1],
+          heightEnvelope: 1,
+          ports: [{ id: Object.create(null) as string, side: 'vMin', u: 0.5, v: 0, z: 0 }],
+        },
+      ],
     }),
   ).toThrow(RangeError);
 
@@ -656,6 +708,74 @@ it('rejects invalid declarations, atlas inputs, and runtime resolve/fieldStyle a
       attributes: null as unknown as Record<string, number>,
     }),
   ).toThrow(/attributes/);
+  for (const nonPlain of [[], new Date(), new Map()]) {
+    expect(() =>
+      world.resolve({
+        source: SOURCE,
+        view: { mode: 'plan' },
+        attributes: nonPlain as unknown as Record<string, number>,
+      }),
+    ).toThrow(RangeError);
+  }
+  const dateView = Object.assign(new Date(), { mode: 'plan' as const });
+  expect(() => world.resolve({ source: SOURCE, view: dateView })).toThrow(RangeError);
+  expect(() => world.fieldStyle(dateView)).toThrow(RangeError);
+  for (const badAppearance of ['#ff0000', null, []]) {
+    expect(() =>
+      world.resolve({
+        source: SOURCE,
+        view: { mode: 'plan' },
+        appearance: badAppearance as unknown as NonNullable<AssemblyRequest['appearance']>,
+      }),
+    ).toThrow(RangeError);
+  }
+  const nullProto = Object.create(null) as unknown;
+  expect(() => compileWorldPack({ ...pack, id: nullProto as string })).toThrow(RangeError);
+  expect(() => world.resolve({ source: SOURCE, view: { mode: nullProto as 'plan' } })).toThrow(
+    RangeError,
+  );
+  expect(() =>
+    world.resolve({ source: SOURCE, view: { mode: 'plan' }, detail: nullProto as 'full' }),
+  ).toThrow(RangeError);
+  expect(() => world.fieldStyle({ mode: 'isometric', cellPitchCss: nullProto as number })).toThrow(
+    RangeError,
+  );
+  expect(() =>
+    world.resolve({
+      source: { type: 'specimen', id: nullProto as string },
+      view: { mode: 'plan' },
+    }),
+  ).toThrow(RangeError);
+
+  // Single-pass material compilation: pack.materials.tiles getter is read once.
+  let tileReads = 0;
+  const getterPack: WorldPack = {
+    ...pack,
+    materials: {
+      tileWidth: 1,
+      tileHeight: 1,
+      get tiles() {
+        tileReads++;
+        return [
+          {
+            id: 'red',
+            albedo: Uint8Array.of(255, 0, 0, 255),
+            masks: Uint8Array.of(0, 0),
+            tintSource: tileReads === 1 ? ('outline' as const) : ('accent' as const),
+          },
+        ];
+      },
+    },
+  };
+  const singlePass = compileWorldPack(getterPack);
+  expect(tileReads).toBe(1);
+  expect(
+    singlePass.resolve({
+      source: SOURCE,
+      view: { mode: 'plan' },
+      appearance: { accent: '#00ff00' },
+    }).parts[0]!.tint,
+  ).toEqual(singlePass.fieldStyle({ mode: 'plan' }).outline.color.slice(0, 3));
   expect(() =>
     world.resolve({
       source: { ...SOURCE, heightEnvelope: -1 },

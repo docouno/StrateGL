@@ -6,7 +6,9 @@ export function readAttribute(
   attributes: PackedAttributes | undefined,
   key: string,
 ): Scalar | undefined {
-  return attributes !== null && typeof attributes === 'object' && Object.hasOwn(attributes, key)
+  return attributes !== undefined &&
+    Object.prototype.toString.call(attributes) === '[object Object]' &&
+    Object.hasOwn(attributes, key)
     ? attributes[key]
     : undefined;
 }

@@ -238,7 +238,7 @@ export function createWebGL2Backend(
       const next = source && prepareAtlas(source);
       for (const chunk of chunks.values()) {
         for (const batch of chunk.source.volumes ?? []) {
-          if (!next?.materials.has(batch.material)) {
+          if (!next?.uvRegions.has(batch.material)) {
             throw new RangeError(`Material is still in use: ${batch.material}`);
           }
         }
