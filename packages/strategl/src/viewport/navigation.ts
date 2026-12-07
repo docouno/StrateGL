@@ -19,7 +19,8 @@ interface Pinch {
   sy: number;
 }
 
-const controls = 'input, textarea, select, button, a[href]';
+const controls =
+  'input, textarea, select, button, :any-link, details > summary:first-of-type, audio[controls], video[controls]';
 
 export function attachViewportNavigation(
   surface: Surface,
@@ -63,11 +64,15 @@ export function attachViewportNavigation(
       if (target instanceof view!.Element && target.matches(controls)) {
         return true;
       }
+      if (target instanceof view!.HTMLLabelElement && target.control) {
+        return true;
+      }
       if (!origin && target instanceof view!.HTMLElement) {
         origin = target;
       }
     }
-    return origin?.isContentEditable === true;
+    // Clicks on a browser-generated summary are retargeted to the details element.
+    return origin?.isContentEditable === true || origin instanceof view!.HTMLDetailsElement;
   }
 
   function contactIndex(id: number): number {

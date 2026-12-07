@@ -620,3 +620,22 @@ test('resumes pinch from the contact positions after a consumed move', async ({ 
   await expect.poll(async () => (await pose(page))[2]).toBeCloseTo((firstZoom * 101) / 100, 9);
   await touch('touchEnd', []);
 });
+
+test('leaves label activation and disclosure controls to the browser', async ({ page }) => {
+  await mount(page, 'plan');
+  await page.locator('#surface').evaluate((surface) => {
+    surface.innerHTML = `
+      <label for="grid"><span>Show grid</span></label><input id="grid" type="checkbox">
+      <details id="settings"><summary><span>Settings</span></summary>Grid size</details>
+      <details id="implicit">Details content</details>`;
+  });
+  const checkbox = page.locator('#grid');
+  await page.getByText('Show grid').click();
+  await expect(checkbox).toBeChecked();
+  await expect(checkbox).toBeFocused();
+  await page.getByText('Settings').click();
+  await expect(page.locator('#settings')).toHaveAttribute('open', '');
+  await page.locator('#implicit').click({ position: { x: 8, y: 8 } });
+  await expect(page.locator('#implicit')).toHaveAttribute('open', '');
+  expect(await pose(page)).toEqual([0, 0, 32]);
+});
