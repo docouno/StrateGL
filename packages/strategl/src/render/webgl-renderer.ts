@@ -114,6 +114,10 @@ export class WebGLRenderer {
     if (gl.drawingBufferColorSpace === 'display-p3') {
       gl.drawingBufferColorSpace = 'srgb';
     }
+    // The host may have disabled writes to the default framebuffer before handoff.
+    // Set its draw destination once for this generation, before the first resolve.
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.drawBuffers([gl.BACK]);
     // Both formats blend in linear space. Encoding the 8-bit target in sRGB
     // preserves dark colors that would be rounded away in a linear RGBA8 target.
     this.linearFormat = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.SRGB8_ALPHA8;

@@ -609,3 +609,37 @@ test('resolves to the alpha mode of an existing canvas context', async ({ page }
     );
   }
 });
+
+test('restores color writes to the default framebuffer of an existing context', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const { api } = window.renderLab;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 16;
+    const gl = canvas.getContext('webgl2', { antialias: false })!;
+    gl.drawBuffers([gl.NONE]);
+    const foreign = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, foreign);
+    let backend: ReturnType<typeof api.createWebGL2Backend> | undefined;
+    await new Promise<void>((invalidate) => {
+      backend = api.createWebGL2Backend(canvas, { invalidate });
+    });
+    const camera = api.createViewportCamera({ widthCss: 16, heightCss: 16 });
+    const drew = backend!.draw({
+      camera,
+      widthPx: 16,
+      heightPx: 16,
+      chunks: [],
+      background: [1, 0, 0, 1],
+    });
+    const pixel = new Uint8Array(4);
+    gl.readPixels(8, 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    backend!.dispose();
+    const foreignPreserved = gl.isFramebuffer(foreign);
+    gl.deleteFramebuffer(foreign);
+    return { drew, pixel: [...pixel], foreignPreserved, error: gl.getError() };
+  });
+  expect(proof).toEqual({ drew: true, pixel: [255, 0, 0, 255], foreignPreserved: true, error: 0 });
+});
