@@ -51,7 +51,9 @@ export interface PolylineBatch {
   /**
    * Per section: world distances along its straight span from the true start to the
    * section start, and from the section end to the true end. Directions in segments
-   * then describe neighbors at the true ends. Omit for complete spans.
+   * then describe neighbors at the true ends. With spanEndpoints, round the shorter
+   * distance first and subtract it from the source length to obtain its complement.
+   * Omit for complete spans.
    */
   readonly sectionDistances?: Float32Array;
   /**

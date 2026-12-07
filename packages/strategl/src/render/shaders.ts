@@ -180,7 +180,7 @@ layout(location=1) in vec3 a_end;
 layout(location=2) in vec3 a_prev;
 layout(location=3) in vec3 a_next;
 layout(location=4) in float a_prefix;
-layout(location=6) in vec2 a_sectionDistances;
+layout(location=6) in vec2 a_section;
 layout(location=7) in vec3 a_spanDirection;
 layout(location=8) in vec3 a_spanStart;
 layout(location=9) in vec3 a_spanEnd;
@@ -239,9 +239,8 @@ float joinExtent(vec2 cut, vec2 along, float radius) {
 // Only a nearby corner can change coverage or fold the dash phase at a cut.
 // A negative result marks a partition boundary with no corner in reach.
 float sectionExtension(vec3 point, vec3 axis, float distanceWorld, float cssPerWorld,
-    float reach, bool hasSource, inout vec2 cut, inout vec2 runEnd) {
-  if (distanceWorld == 0.0) return 0.0;
-  float distanceCss = distanceWorld * cssPerWorld;
+    vec2 sectionPoint, float reach, bool hasSource, inout vec2 cut, inout vec2 runEnd) {
+  float distanceCss = hasSource ? length(sectionPoint - runEnd) : distanceWorld * cssPerWorld;
   if (distanceCss > reach) {
     cut = vec2(0.0);
     return -1.0;
@@ -252,6 +251,10 @@ float sectionExtension(vec3 point, vec3 axis, float distanceWorld, float cssPerW
     runEnd = projectPosition(end, sumError(point.xy, shift.xy, end.xy));
   }
   return distanceCss;
+}
+
+vec2 spanCut(vec2 start, vec2 end, float fraction) {
+  return floatBitsToInt(fraction) < 0 ? mix(end, start, -fraction) : mix(start, end, fraction);
 }
 
 void main() {
@@ -269,24 +272,29 @@ void main() {
   float radius = u_width * 0.5 + aa;
   v_runStart = hasSource ? projectPosition(a_spanStart, a_spanResidual.xy) : v_start;
   v_runEnd = hasSource ? projectPosition(a_spanEnd, a_spanResidual.zw) : sectionEnd;
+  bvec2 sliced = hasSource ? lessThan(a_section, vec2(1.0)) : greaterThan(a_section, vec2(0.0));
+  if (hasSource) {
+    v_start = sliced.x ? spanCut(v_runStart, v_runEnd, a_section.x) : v_runStart;
+    sectionEnd = sliced.y ? spanCut(v_runStart, v_runEnd, a_section.y) : v_runEnd;
+  }
   v_extensions = vec2(0.0);
-  if (any(greaterThan(a_sectionDistances, vec2(0.0)))) {
+  if (any(sliced)) {
     vec3 worldDirection = normalize(axis);
     float cssPerWorld = length(projectDelta(worldDirection));
     float reach = 2.0 * (aa + joinExtent(v_startDivider, v_direction, radius)
       + joinExtent(v_endDivider, v_direction, radius));
-    v_extensions.x = sectionExtension(a_start, -worldDirection, a_sectionDistances.x,
-      cssPerWorld, reach, hasSource, v_startDivider, v_runStart);
-    v_extensions.y = sectionExtension(a_end, worldDirection, a_sectionDistances.y,
-      cssPerWorld, reach, hasSource, v_endDivider, v_runEnd);
+    if (sliced.x) v_extensions.x = sectionExtension(a_start, -worldDirection, a_section.x,
+      cssPerWorld, v_start, reach, hasSource, v_startDivider, v_runStart);
+    if (sliced.y) v_extensions.y = sectionExtension(a_end, worldDirection, a_section.y,
+      cssPerWorld, sectionEnd, reach, hasSource, v_endDivider, v_runEnd);
   }
   vec2 normal = perpendicular(v_direction);
   vec2 corner = quadCorner();
   vec2 cut = corner.x == 0.0 ? v_startDivider : v_endDivider;
   // Terminate both quads at the cut. Rasterization gives the shared edge one
   // owner when both sections use the same span direction.
-  bool sliced = (corner.x == 0.0 ? a_sectionDistances.x : a_sectionDistances.y) > 0.0;
-  float extension = sliced ? 0.0 : aa + joinExtent(cut, v_direction, radius);
+  bool atCut = corner.x == 0.0 ? sliced.x : sliced.y;
+  float extension = atCut ? 0.0 : aa + joinExtent(cut, v_direction, radius);
   vec2 anchor = corner.x == 0.0 ? v_start : sectionEnd;
   vec2 offset = (2.0 * corner.x - 1.0) * extension * v_direction
     + (2.0 * corner.y - 1.0) * radius * normal;
@@ -334,9 +342,11 @@ void main() {
   pixel.y = -pixel.y;
   vec2 atStart = pixel - v_start;
   float s = dot(atStart, along);
-  float coverage = edge(abs(dot(atStart, normal)) - radius, normal);
   vec2 atRunStart = pixel - v_runStart;
   vec2 atRunEnd = pixel - v_runEnd;
+  // Measure from the nearer endpoint to keep subpixel detail on long spans.
+  vec2 nearest = dot(atStart, atStart) <= dot(atRunEnd, atRunEnd) ? atStart : atRunEnd;
+  float coverage = edge(abs(dot(nearest, normal)) - radius, normal);
   float lengthAtPixel = s;
   if (dot(v_startDivider, v_startDivider) > 0.0) {
     float cutDistance = dot(atRunStart, v_startDivider);
@@ -348,7 +358,7 @@ void main() {
     coverage = min(coverage, bevel(atRunStart, along, v_startDivider,
       sign(dot(normal, v_startDivider)), radius));
   } else if (v_extensions.x >= 0.0) {
-    coverage = min(coverage, edge(-s - v_extensions.x, along));
+    coverage = min(coverage, edge(-dot(atRunStart, along), along));
   }
   if (dot(v_endDivider, v_endDivider) > 0.0) {
     float cutDistance = dot(atRunEnd, v_endDivider);
@@ -358,7 +368,7 @@ void main() {
     coverage = min(coverage, bevel(atRunEnd, along, v_endDivider,
       -sign(dot(normal, v_endDivider)), radius));
   } else if (v_extensions.y >= 0.0) {
-    coverage = min(coverage, edge(s - span - v_extensions.y, along));
+    coverage = min(coverage, edge(dot(atRunEnd, along), along));
   }
 
   if (u_dash.x > 0.0) {

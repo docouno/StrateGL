@@ -513,6 +513,85 @@ test('covers an oblique cut exactly once across two chunk-local coordinate syste
   expect(proof).toEqual({ whole: 188, forward: 188, reverse: 188, owners: [0, 188] });
 });
 
+test('shares the raster edge of a cut between fractionally anchored chunks', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.resize(96, 96);
+    const world = 1_000_000;
+    const samples = [];
+    let revision = 0;
+    for (const [cut, slope, pan, x, y] of [
+      [16.1, 0, 0.53125, 48, 44],
+      [256.3, 0.5, 0.265625, 47, 46],
+    ] as const) {
+      const rate = Math.hypot(1, slope);
+      const points = new Float64Array([
+        world + cut - 4,
+        -world - 4 * slope,
+        0,
+        world + cut + 5,
+        -world + 5 * slope,
+        0,
+      ]);
+      const install = (id: string, start: number, end: number, origin: number) => {
+        const batch = lab.line(
+          [
+            [
+              cut + start - origin,
+              start * slope,
+              0,
+              cut + end - origin,
+              end * slope,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              (4 + start) * rate,
+            ],
+          ],
+          8,
+          [1, 1, 1, 0.5],
+        ).polylines[0]!;
+        lab.backend.setChunk(id, {
+          ...lab.chunk([], world + origin, -world),
+          geometryRevision: ++revision,
+          polylines: [
+            {
+              ...batch,
+              spanEndpoints: points,
+              sectionDistances: new Float32Array([(4 + start) * rate, (5 - end) * rate]),
+            },
+          ],
+        });
+      };
+      install('whole', -4, 5, cut);
+      install('first', -4, 0, 0);
+      install('second', 0, 5, cut);
+      const camera = lab.camera('plan', 64, world + cut - pan / 64, -world);
+      const sample = (ids: string[]) => {
+        lab.backend.draw(lab.frame(camera, ids));
+        return lab.pixel(x, 95 - y)[0]!;
+      };
+      const whole = sample(['whole']);
+      samples.push({
+        whole,
+        forward: sample(['first', 'second']),
+        reverse: sample(['second', 'first']),
+        owners: [sample(['first']), sample(['second'])].sort((a, b) => a - b),
+      });
+    }
+    return samples;
+  });
+  for (const sample of proof) {
+    expect(sample).toEqual({ whole: 188, forward: 188, reverse: 188, owners: [0, 188] });
+  }
+});
+
 test('uses the original slope on both sides of oblique joins and grid cuts', async ({ page }) => {
   await mountRenderer(page);
   const proof = await page.evaluate(async () => {
@@ -541,6 +620,7 @@ test('uses the original slope on both sides of oblique joins and grid cuts', asy
     for (const [original, centerU, centerV, zoom, dpr, jitter] of [
       [cutPath, 16, 16, 32, 2, 0],
       [bentPath, 120, 0, 8, 1, 0],
+      [cornerPath(0.12), 16.12, 0, 8, 1, 0],
       [cornerPath(eps), 16 + eps, 0, 8, 1, 0],
       [cornerPath(1 / 16), 16 + 1 / 16, 0, 8, 1, 1],
     ] as const) {

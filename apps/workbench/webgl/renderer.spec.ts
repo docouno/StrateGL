@@ -629,7 +629,9 @@ test('initializes the resolve, clip and raster state of an existing context', as
     canvas.width = canvas.height = 16;
     const gl = canvas.getContext('webgl2', { antialias: false })!;
     gl.enableVertexAttribArray(2);
-    for (let location = 6; location <= 10; location++) gl.vertexAttribI4i(location, 1, 2, 3, 4);
+    for (let location = 6; location <= 10; location++) {
+      gl.vertexAttribI4i(location, 1, 2, 3, 4);
+    }
     const polygon = gl.getExtension('WEBGL_polygon_mode') as {
       polygonModeWEBGL(face: number, mode: number): void;
       LINE_WEBGL: number;

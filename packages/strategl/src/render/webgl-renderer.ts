@@ -59,6 +59,32 @@ type ViewUniforms = Record<
   WebGLUniformLocation | null
 >;
 
+// Keep the fraction from the nearer endpoint, including negative zero at the end.
+function cutFraction(length: number, before: number): number {
+  const remaining = Math.fround(length - Math.fround(before));
+  const after = Math.max(0, Math.min(remaining, length));
+  return after < length / 2 ? -after / length : (length - after) / length;
+}
+
+// A complete endpoint uses 1; an interior cut uses a signed fraction in [-0.5, 0.5].
+function sectionFractions(distances: Float32Array, points: Float64Array): Float32Array {
+  const packed = new Float32Array(distances.length);
+  for (let i = 0, j = 0; i < distances.length; i += 2, j += 6) {
+    const length = Math.hypot(
+      points[j + 3]! - points[j]!,
+      points[j + 4]! - points[j + 1]!,
+      points[j + 5]! - points[j + 2]!,
+    );
+    const before = distances[i]!;
+    const after = distances[i + 1]!;
+    // Each side recovers the cut in the source span's chart using
+    // the same Float32 rounding on the complementary distances.
+    packed[i] = before === 0 ? 1 : cutFraction(length, before);
+    packed[i + 1] = after === 0 ? 1 : cutFraction(length, length - after);
+  }
+  return packed;
+}
+
 function decode(value: number): number {
   return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
 }
@@ -330,10 +356,12 @@ export class WebGLRenderer {
         this.attribute(i, 3, SEGMENT_STRIDE, i * 3, 1);
       }
       this.attribute(4, 1, SEGMENT_STRIDE, 12, 1);
-      const sectionDistances = source.sectionDistances
-        ? this.upload(this.gl.ARRAY_BUFFER, source.sectionDistances, this.gl.STATIC_DRAW)
-        : null;
-      if (sectionDistances) {
+      let sectionDistances: WebGLBuffer | null = null;
+      if (source.sectionDistances) {
+        const stream = source.spanEndpoints
+          ? sectionFractions(source.sectionDistances, source.spanEndpoints)
+          : source.sectionDistances;
+        sectionDistances = this.upload(this.gl.ARRAY_BUFFER, stream, this.gl.STATIC_DRAW);
         this.attribute(6, 2, 2, 0, 1);
       }
       return {
@@ -519,7 +547,8 @@ export class WebGLRenderer {
         gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
         gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
         if (!mesh.sectionDistances) {
-          gl.vertexAttrib2f(6, 0, 0);
+          const complete = mesh.spanEndpoints ? 1 : 0;
+          gl.vertexAttrib2f(6, complete, complete);
         }
         if (!mesh.spanEndpoints) {
           gl.vertexAttrib3f(7, 0, 0, 0);
