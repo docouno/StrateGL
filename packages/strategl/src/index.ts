@@ -13,3 +13,10 @@ export {
 } from './viewport/camera.js';
 export { createFrameLoop, type FrameLoop, type FrameClock } from './viewport/frame-loop.js';
 export { attachViewportNavigation } from './viewport/navigation.js';
+export type * from './render/backend.js';
+export {
+  createWebGL2Backend,
+  type WebGL2Backend,
+  type WebGL2BackendOptions,
+} from './render/webgl2.js';
+export { WebGL2Error, type WebGL2DiagnosticCode } from './render/webgl-resources.js';

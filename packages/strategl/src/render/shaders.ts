@@ -1,0 +1,282 @@
+import { ISO_HEIGHT } from '../viewport/geometry.js';
+import type { ShaderSource } from './webgl-resources.js';
+
+const viewUniforms = ['u_css', 'u_origin', 'u_zoom', 'u_iso'] as const;
+type ViewUniform = (typeof viewUniforms)[number];
+
+const header = `#version 300 es
+precision highp float;
+precision highp int;
+`;
+
+const projection = `
+uniform vec2 u_css;
+uniform vec2 u_origin;
+uniform float u_zoom;
+uniform bool u_iso;
+const float H = ${ISO_HEIGHT};
+
+vec2 projectDelta(vec3 p) {
+  return u_zoom * (u_iso ? vec2(p.x - p.y, 0.5 * (p.x + p.y) - H * p.z) : p.xy);
+}
+
+vec2 projectPosition(vec3 p) {
+  return projectDelta(vec3(p.xy + u_origin, p.z));
+}
+
+vec2 clipXY(vec2 p) {
+  return p * vec2(2.0, -2.0) / u_css;
+}
+
+vec2 quadCorner() {
+  return vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);
+}
+`;
+
+const colorFragment =
+  header +
+  `
+uniform vec4 u_color;
+out vec4 outColor;
+void main() { outColor = u_color; }
+`;
+
+export const groundShaders: ShaderSource<ViewUniform | 'u_color'> = {
+  name: 'ground',
+  uniforms: [...viewUniforms, 'u_color'],
+  vertex:
+    header +
+    projection +
+    `
+layout(location=0) in vec4 a_rect;
+void main() {
+  vec2 p = a_rect.xy + quadCorner() * a_rect.zw;
+  gl_Position = vec4(clipXY(projectPosition(vec3(p, 0.0))), 0.0, 1.0);
+}
+`,
+  fragment: colorFragment,
+};
+
+const transfer = `
+vec3 decodeSrgb(vec3 rgb) {
+  return mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)),
+    greaterThan(rgb, vec3(0.04045)));
+}
+
+vec3 encodeSrgb(vec3 rgb) {
+  return mix(12.92 * rgb, 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055,
+    greaterThan(rgb, vec3(0.0031308)));
+}
+`;
+
+export const volumeShaders: ShaderSource<
+  ViewUniform | 'u_depth' | 'u_albedo' | 'u_masks' | 'u_region'
+> = {
+  name: 'volume',
+  uniforms: [...viewUniforms, 'u_depth', 'u_albedo', 'u_masks', 'u_region'],
+  vertex:
+    header +
+    projection +
+    `
+layout(location=0) in vec3 a_position;
+layout(location=1) in vec3 a_normal;
+layout(location=2) in vec2 a_uv;
+layout(location=3) in vec3 a_anchor;
+layout(location=4) in vec3 a_scale;
+layout(location=5) in vec4 a_tintEmissive;
+uniform vec2 u_depth;
+out vec3 v_normal;
+out vec2 v_uv;
+flat out vec4 v_tintEmissive;
+
+void main() {
+  vec3 p = a_anchor + a_position * a_scale;
+  float depth = u_iso ? H * (p.x + p.y) + p.z : p.z;
+  gl_Position = vec4(clipXY(projectPosition(p)), -(u_depth.x * depth + u_depth.y), 1.0);
+  v_normal = a_normal / a_scale;
+  v_uv = a_uv;
+  v_tintEmissive = a_tintEmissive;
+}
+`,
+  fragment:
+    header +
+    transfer +
+    `
+uniform highp sampler2D u_albedo;
+uniform highp sampler2D u_masks;
+uniform vec4 u_region;
+uniform bool u_iso;
+in vec3 v_normal;
+in vec2 v_uv;
+flat in vec4 v_tintEmissive;
+out vec4 outColor;
+
+void main() {
+  vec2 uv = mix(u_region.xy, u_region.zw, clamp(v_uv, 0.0, 1.0));
+  vec3 base = texture(u_albedo, uv).rgb;
+  vec2 mask = texture(u_masks, uv).rg;
+  vec3 tinted = mix(base, base * decodeSrgb(v_tintEmissive.rgb), mask.r);
+  vec3 light = normalize(vec3(-1.0, -1.0, 2.0));
+  float lit = u_iso ? 0.4 + 0.6 * max(0.0, dot(normalize(v_normal), light)) : 1.0;
+  outColor = vec4(clamp(tinted * (lit + mask.g * v_tintEmissive.a), 0.0, 1.0), 1.0);
+}
+`,
+};
+
+const lineGeometry = `
+vec2 perpendicular(vec2 v) { return vec2(-v.y, v.x); }
+
+vec2 direction(vec2 v) {
+  float size = length(v);
+  return size > 0.0 ? v / size : vec2(0.0);
+}
+
+vec2 divider(vec2 along, vec2 neighbor) {
+  vec2 sum = along + neighbor;
+  // A vanishing projected neighbor or a reversal makes a butt endpoint.
+  return dot(neighbor, neighbor) > 0.0 && dot(sum, sum) > 1e-8 ? normalize(sum) : vec2(0.0);
+}
+`;
+
+export const lineShaders: ShaderSource<
+  ViewUniform | 'u_width' | 'u_cssPerPixel' | 'u_dash' | 'u_color'
+> = {
+  name: 'polyline',
+  uniforms: [...viewUniforms, 'u_width', 'u_cssPerPixel', 'u_dash', 'u_color'],
+  vertex:
+    header +
+    projection +
+    lineGeometry +
+    `
+layout(location=0) in vec3 a_start;
+layout(location=1) in vec3 a_end;
+layout(location=2) in vec3 a_prev;
+layout(location=3) in vec3 a_next;
+layout(location=4) in float a_prefix;
+uniform float u_width;
+uniform vec2 u_cssPerPixel;
+flat out vec2 v_start;
+flat out vec2 v_end;
+flat out vec2 v_direction;
+flat out vec2 v_startDivider;
+flat out vec2 v_endDivider;
+flat out vec2 v_span;
+
+void main() {
+  vec2 delta = projectDelta(a_end - a_start);
+  float span = length(delta);
+  v_start = projectPosition(a_start);
+  v_end = projectPosition(a_end);
+  v_direction = direction(delta);
+  v_startDivider = divider(v_direction, direction(projectDelta(a_prev)));
+  v_endDivider = divider(v_direction, direction(projectDelta(a_next)));
+  v_span = vec2(span, a_prefix * (u_iso ? u_zoom * sqrt(1.25) : u_zoom));
+  vec2 normal = perpendicular(v_direction);
+  vec2 corner = quadCorner();
+  // Cover the half-join up to its inner miter, plus the filter footprint.
+  vec2 cut = corner.x == 0.0 ? v_startDivider : v_endDivider;
+  float aa = length(u_cssPerPixel);
+  float radius = u_width * 0.5 + aa;
+  float extension = aa + radius * abs(dot(cut, normal)) / max(0.00001, dot(cut, v_direction));
+  float x = mix(-extension, span + extension, corner.x);
+  vec2 offset = x * v_direction + (2.0 * corner.y - 1.0) * radius * normal;
+  gl_Position = vec4(clipXY(v_start + offset), 0.0, 1.0);
+}
+`,
+  fragment:
+    header +
+    lineGeometry +
+    `
+uniform vec2 u_css;
+uniform vec2 u_cssPerPixel;
+uniform vec4 u_color;
+uniform float u_width;
+uniform vec2 u_dash;
+flat in vec2 v_start;
+flat in vec2 v_end;
+flat in vec2 v_direction;
+flat in vec2 v_startDivider;
+flat in vec2 v_endDivider;
+flat in vec2 v_span;
+out vec4 outColor;
+
+float edge(float distance, vec2 normal) {
+  return clamp(0.5 - distance / dot(abs(normal), u_cssPerPixel), 0.0, 1.0);
+}
+
+float bevel(vec2 p, vec2 along, vec2 cut, float side, float radius) {
+  if (side == 0.0) return 1.0;
+  vec2 outward = side * perpendicular(cut);
+  return edge(dot(p, outward) - radius * dot(cut, along), outward);
+}
+
+void main() {
+  vec2 along = v_direction;
+  vec2 normal = perpendicular(along);
+  float radius = 0.5 * u_width;
+  float span = v_span.x;
+  // Both halves use the same pixel center and join position at the ownership
+  // boundary. Interpolated offsets from two quads can disagree at the cut.
+  vec2 pixel = gl_FragCoord.xy * u_cssPerPixel - 0.5 * u_css;
+  pixel.y = -pixel.y;
+  vec2 atStart = pixel - v_start;
+  vec2 atEnd = pixel - v_end;
+  float s = dot(atStart, along);
+  float coverage = edge(abs(dot(atStart, normal)) - radius, normal);
+  float fromStart = s;
+  float toEnd = span - s;
+  if (dot(v_startDivider, v_startDivider) > 0.0) {
+    float cutDistance = dot(atStart, v_startDivider);
+    if (cutDistance < 0.0) discard;
+    fromStart = cutDistance / dot(v_startDivider, along);
+    coverage = min(coverage, bevel(atStart, along, v_startDivider,
+      sign(dot(normal, v_startDivider)), radius));
+  } else {
+    coverage = min(coverage, edge(-s, along));
+  }
+  if (dot(v_endDivider, v_endDivider) > 0.0) {
+    float cutDistance = dot(atEnd, v_endDivider);
+    if (cutDistance >= 0.0) discard;
+    toEnd = -cutDistance / dot(v_endDivider, along);
+    coverage = min(coverage, bevel(atEnd, along, v_endDivider,
+      -sign(dot(normal, v_endDivider)), radius));
+  } else {
+    coverage = min(coverage, edge(s - span, along));
+  }
+
+  if (u_dash.x > 0.0) {
+    // At a shared cut both halves evaluate the same longitudinal phase.
+    float lengthAtPixel = span * fromStart / max(fromStart + toEnd, 1e-8);
+    float period = u_dash.x + u_dash.y;
+    float phase = mod(v_span.y + lengthAtPixel + 0.5 * u_dash.y, period) - 0.5 * u_dash.y;
+    float d = abs(phase - 0.5 * u_dash.x) - 0.5 * u_dash.x;
+    coverage = min(coverage, edge(d, along));
+  }
+  outColor = u_color * coverage;
+}
+`,
+};
+
+export const resolveShaders: ShaderSource<'u_linear'> = {
+  name: 'resolve',
+  uniforms: ['u_linear'],
+  vertex:
+    header +
+    `
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+`,
+  fragment:
+    header +
+    transfer +
+    `
+uniform highp sampler2D u_linear;
+out vec4 outColor;
+void main() {
+  vec4 c = texelFetch(u_linear, ivec2(gl_FragCoord.xy), 0);
+  outColor = c.a > 0.0 ? vec4(c.a * encodeSrgb(clamp(c.rgb / c.a, 0.0, 1.0)), c.a) : vec4(0.0);
+}
+`,
+};

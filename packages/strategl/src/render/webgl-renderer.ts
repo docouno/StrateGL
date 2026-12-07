@@ -1,0 +1,588 @@
+import { ISO_HEIGHT } from '../viewport/geometry.js';
+import type { PolylineBatch, RenderFrame, ResourceId, SrgbColor } from './backend.js';
+import {
+  ATTRIBUTE_STRIDE,
+  GROUND_STRIDE,
+  INSTANCE_STRIDE,
+  SEGMENT_STRIDE,
+  VERTEX_STRIDE,
+  type AtlasData,
+  type ChunkData,
+  type TemplateData,
+} from './descriptors.js';
+import { groundShaders, lineShaders, resolveShaders, volumeShaders } from './shaders.js';
+import { GLProgram, GLResources, WebGL2Error } from './webgl-resources.js';
+
+const EMPTY: readonly never[] = [];
+
+interface Mesh {
+  buffer: WebGLBuffer;
+  vao: WebGLVertexArrayObject;
+  count: number;
+}
+
+interface GroundMesh extends Mesh {
+  color: SrgbColor;
+}
+
+interface LineMesh extends GroundMesh {
+  source: PolylineBatch;
+}
+
+interface TemplateMesh {
+  vertices: WebGLBuffer;
+  indices: WebGLBuffer;
+  indexType: number;
+  count: number;
+}
+
+interface VolumeMesh extends Mesh {
+  attributes: WebGLBuffer;
+  templateId: ResourceId;
+  materialId: ResourceId;
+  template: TemplateMesh;
+}
+
+interface ChunkMesh {
+  ground: GroundMesh[];
+  lines: LineMesh[];
+  volumes: VolumeMesh[];
+}
+
+type ViewUniforms = Record<'u_css' | 'u_zoom' | 'u_iso' | 'u_origin', WebGLUniformLocation | null>;
+
+function decode(value: number): number {
+  return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+}
+
+function premultiply([r, g, b, a]: SrgbColor): SrgbColor {
+  return [decode(r) * a, decode(g) * a, decode(b) * a, a];
+}
+
+export class WebGLRenderer {
+  readonly resources: GLResources;
+  private readonly ground: GLProgram<(typeof groundShaders.uniforms)[number]>;
+  private readonly lines: GLProgram<(typeof lineShaders.uniforms)[number]>;
+  private readonly volumes: GLProgram<(typeof volumeShaders.uniforms)[number]>;
+  private readonly resolve: GLProgram<(typeof resolveShaders.uniforms)[number]>;
+  private readonly programs;
+  private framebuffer!: WebGLFramebuffer;
+  private color!: WebGLTexture;
+  private depth!: WebGLRenderbuffer;
+  private linearFormat = 0;
+  private width = 0;
+  private height = 0;
+  private readonly templates = new Map<ResourceId, TemplateMesh>();
+  private readonly chunks = new Map<ResourceId, ChunkMesh>();
+  private readonly overlays = new Map<ResourceId, LineMesh[]>();
+  private albedo: WebGLTexture | null = null;
+  private masks: WebGLTexture | null = null;
+  private atlas: AtlasData | null = null;
+
+  constructor(private readonly gl: WebGL2RenderingContext) {
+    this.resources = new GLResources(gl);
+    try {
+      this.ground = new GLProgram(this.resources, groundShaders);
+      this.lines = new GLProgram(this.resources, lineShaders);
+      this.volumes = new GLProgram(this.resources, volumeShaders);
+      this.resolve = new GLProgram(this.resources, resolveShaders);
+      this.programs = [this.ground, this.lines, this.volumes, this.resolve] as const;
+    } catch (error) {
+      this.resources.dispose();
+      throw error;
+    }
+  }
+
+  poll(completionEnum: number | undefined): boolean {
+    let ready = true;
+    for (const program of this.programs) {
+      ready = program.poll(this.gl, completionEnum) && ready;
+    }
+    return ready;
+  }
+
+  finish(): void {
+    const { gl, resources } = this;
+    for (const program of this.programs) {
+      program.finish(resources);
+    }
+    this.linearFormat = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.RGBA8;
+    this.framebuffer = resources.keep(gl.createFramebuffer(), (f) => gl.deleteFramebuffer(f));
+    this.color = this.texture(gl.NEAREST);
+    this.depth = resources.keep(gl.createRenderbuffer(), (r) => gl.deleteRenderbuffer(r));
+    resources.check('Initialize renderer');
+  }
+
+  private texture(filter: number): WebGLTexture {
+    const gl = this.gl;
+    const texture = this.resources.keep(gl.createTexture(), (t) => gl.deleteTexture(t));
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return texture;
+  }
+
+  setAtlas(atlas: AtlasData | null): void {
+    const { gl, resources } = this;
+    if (this.albedo) {
+      resources.remove(this.albedo);
+    }
+    if (this.masks) {
+      resources.remove(this.masks);
+    }
+    this.albedo = null;
+    this.masks = null;
+    this.atlas = atlas;
+    if (atlas) {
+      const { width, height, albedo, masks } = atlas.source;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      this.albedo = this.texture(gl.LINEAR);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.SRGB8_ALPHA8,
+        width,
+        height,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        albedo,
+      );
+      this.masks = this.texture(gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG8, width, height, 0, gl.RG, gl.UNSIGNED_BYTE, masks);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+      resources.check('Upload material atlas');
+    }
+  }
+
+  private upload(
+    target: number,
+    data: Float32Array | Uint16Array | Uint32Array,
+    usage: number,
+  ): WebGLBuffer {
+    const gl = this.gl;
+    const buffer = this.resources.keep(gl.createBuffer(), (b) => gl.deleteBuffer(b));
+    gl.bindBuffer(target, buffer);
+    gl.bufferData(target, data, usage);
+    return buffer;
+  }
+
+  setTemplate(id: ResourceId, data: TemplateData | null): void {
+    const { gl, resources } = this;
+    const old = this.templates.get(id);
+    if (data) {
+      gl.bindVertexArray(null);
+      const { vertices, indices } = data.source;
+      const mesh: TemplateMesh = {
+        vertices: this.upload(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW),
+        indices: this.upload(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW),
+        indexType: indices instanceof Uint16Array ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT,
+        count: indices.length,
+      };
+      this.templates.set(id, mesh);
+      if (old) {
+        for (const chunk of this.chunks.values()) {
+          for (const volume of chunk.volumes) {
+            if (volume.templateId === id) {
+              gl.bindVertexArray(volume.vao);
+              this.templateInputs(mesh);
+              volume.template = mesh;
+            }
+          }
+        }
+      }
+      gl.bindVertexArray(null);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
+    } else {
+      this.templates.delete(id);
+    }
+    if (old) {
+      resources.remove(old.vertices);
+      resources.remove(old.indices);
+    }
+    resources.check('Update volume template');
+  }
+
+  private attribute(
+    location: number,
+    size: number,
+    stride: number,
+    offset: number,
+    divisor: number,
+  ): void {
+    const gl = this.gl;
+    gl.enableVertexAttribArray(location);
+    gl.vertexAttribPointer(location, size, gl.FLOAT, false, 4 * stride, 4 * offset);
+    gl.vertexAttribDivisor(location, divisor);
+  }
+
+  private templateInputs(template: TemplateMesh): void {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, template.vertices);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, template.indices);
+    this.attribute(0, 3, VERTEX_STRIDE, 0, 0);
+    this.attribute(1, 3, VERTEX_STRIDE, 3, 0);
+    this.attribute(2, 2, VERTEX_STRIDE, 6, 0);
+  }
+
+  private mesh(data: Float32Array, stride: number): Mesh {
+    const gl = this.gl;
+    const vao = this.resources.keep(gl.createVertexArray(), (v) => gl.deleteVertexArray(v));
+    gl.bindVertexArray(vao);
+    const buffer = this.upload(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+    return { vao, buffer, count: data.length / stride };
+  }
+
+  private lineMeshes(lines: readonly PolylineBatch[]): LineMesh[] {
+    return lines.map((source) => {
+      const mesh = this.mesh(source.segments, SEGMENT_STRIDE);
+      for (let i = 0; i < 4; i++) {
+        this.attribute(i, 3, SEGMENT_STRIDE, i * 3, 1);
+      }
+      this.attribute(4, 1, SEGMENT_STRIDE, 12, 1);
+      return { ...mesh, source, color: premultiply(source.color) };
+    });
+  }
+
+  private removeMeshes(meshes: readonly Mesh[]): void {
+    for (const mesh of meshes) {
+      this.resources.remove(mesh.vao);
+      this.resources.remove(mesh.buffer);
+    }
+  }
+
+  setChunk(id: ResourceId, data: ChunkData | null, attributesOnly = false): void {
+    const gl = this.gl;
+    const old = this.chunks.get(id);
+    if (attributesOnly && old && data) {
+      const batches = data.source.volumes ?? EMPTY;
+      for (let i = 0; i < old.volumes.length; i++) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, old.volumes[i]!.attributes);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, batches[i]!.attributes);
+      }
+    } else {
+      if (old) {
+        this.removeMeshes(old.ground);
+        this.removeMeshes(old.lines);
+        this.removeMeshes(old.volumes);
+        for (const volume of old.volumes) {
+          this.resources.remove(volume.attributes);
+        }
+        this.chunks.delete(id);
+      }
+      if (data) {
+        const { source } = data;
+        const ground = (source.ground ?? EMPTY).map((batch) => {
+          const mesh = this.mesh(batch.rectangles, GROUND_STRIDE);
+          this.attribute(0, 4, GROUND_STRIDE, 0, 1);
+          return { ...mesh, color: premultiply(batch.color) };
+        });
+        const lines = this.lineMeshes(source.polylines ?? EMPTY);
+        const volumes = (source.volumes ?? EMPTY).map((batch) => {
+          const mesh = this.mesh(batch.geometry, INSTANCE_STRIDE);
+          this.attribute(3, 3, INSTANCE_STRIDE, 0, 1);
+          this.attribute(4, 3, INSTANCE_STRIDE, 3, 1);
+          const attributes = this.upload(gl.ARRAY_BUFFER, batch.attributes, gl.DYNAMIC_DRAW);
+          this.attribute(5, 4, ATTRIBUTE_STRIDE, 0, 1);
+          const template = this.templates.get(batch.template)!;
+          this.templateInputs(template);
+          return {
+            ...mesh,
+            attributes,
+            template,
+            templateId: batch.template,
+            materialId: batch.material,
+          };
+        });
+        gl.bindVertexArray(null);
+        this.chunks.set(id, { ground, lines, volumes });
+      }
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    this.resources.check('Update render chunk');
+  }
+
+  setOverlay(id: ResourceId, lines: readonly PolylineBatch[] | null): void {
+    const old = this.overlays.get(id);
+    if (old) {
+      this.removeMeshes(old);
+      this.overlays.delete(id);
+    }
+    if (lines) {
+      this.overlays.set(id, this.lineMeshes(lines));
+    }
+    this.gl.bindVertexArray(null);
+    this.gl.bindBuffer(this.gl.ARRAY_BUFFER, null);
+    this.resources.check('Update render overlay');
+  }
+
+  private target(width: number, height: number): void {
+    const { gl, resources } = this;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
+    if (this.width === width && this.height === height) {
+      return;
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, this.color);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      this.linearFormat,
+      width,
+      height,
+      0,
+      gl.RGBA,
+      this.linearFormat === gl.RGBA16F ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE,
+      null,
+    );
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.color, 0);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, this.depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.depth);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+    resources.check('Resize render target');
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new WebGL2Error('GPU_RESOURCE_FAILED', 'Linear framebuffer is incomplete');
+    }
+    this.width = width;
+    this.height = height;
+  }
+
+  private view(
+    locations: ViewUniforms,
+    width: number,
+    height: number,
+    zoom: number,
+    iso: boolean,
+  ): void {
+    const gl = this.gl;
+    gl.uniform2f(locations.u_css, width, height);
+    gl.uniform1f(locations.u_zoom, zoom);
+    gl.uniform1i(locations.u_iso, iso ? 1 : 0);
+  }
+
+  private linePass(
+    ids: readonly ResourceId[],
+    chunks: ReadonlyMap<ResourceId, ChunkData>,
+    centerU: number,
+    centerV: number,
+    w: number,
+    h: number,
+    zoom: number,
+    iso: boolean,
+    overlay: boolean,
+  ): void {
+    const { gl, lines } = this;
+    const u = lines.locations;
+    gl.useProgram(lines.program);
+    this.view(u, w, h, zoom, iso);
+    gl.uniform2f(u.u_cssPerPixel, w / this.width, h / this.height);
+    const pitch = zoom * (iso ? Math.sqrt(1.25) : 1);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!;
+      const meshes = (overlay ? this.overlays.get(id) : this.chunks.get(id)?.lines) ?? EMPTY;
+      if (meshes.length === 0) {
+        continue;
+      }
+      const { source } = chunks.get(id)!;
+      gl.uniform2f(u.u_origin, source.originU - centerU, source.originV - centerV);
+      for (let j = 0; j < meshes.length; j++) {
+        const mesh = meshes[j]!;
+        const { width, widthUnit, dash } = mesh.source;
+        const c = mesh.color;
+        if (mesh.count === 0) {
+          continue;
+        }
+        gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
+        gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
+        gl.uniform2f(u.u_dash, dash?.onCss ?? 0, dash?.offCss ?? 0);
+        gl.bindVertexArray(mesh.vao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, mesh.count);
+      }
+    }
+  }
+
+  private volumePass(
+    ids: readonly ResourceId[],
+    chunks: ReadonlyMap<ResourceId, ChunkData>,
+    centerU: number,
+    centerV: number,
+    w: number,
+    h: number,
+    zoom: number,
+    iso: boolean,
+  ): void {
+    if (!this.atlas) {
+      return;
+    }
+    const { gl, volumes } = this;
+    const u = volumes.locations;
+    const { width, height } = this.atlas.source;
+    let far = Infinity,
+      near = -Infinity;
+    for (let i = 0; i < ids.length; i++) {
+      const { source, bounds } = chunks.get(ids[i]!)!;
+      if (!bounds) {
+        continue;
+      }
+      const offset = iso ? ISO_HEIGHT * (source.originU - centerU + (source.originV - centerV)) : 0;
+      const low = iso ? ISO_HEIGHT * (bounds.minU + bounds.minV) + bounds.minZ : bounds.minZ;
+      const high = iso ? ISO_HEIGHT * (bounds.maxU + bounds.maxV) + bounds.maxZ : bounds.maxZ;
+      far = Math.min(far, offset + low);
+      near = Math.max(near, offset + high);
+    }
+    if (far === Infinity) {
+      return;
+    }
+    const center = far / 2 + near / 2;
+    // Keep an interior margin so a rounded extreme never clips an outer face.
+    const scale = 1.98 / Math.max(near - far, 1);
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.depthMask(true);
+    gl.depthFunc(gl.LESS);
+    gl.disable(gl.BLEND);
+    gl.useProgram(volumes.program);
+    this.view(u, w, h, zoom, iso);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindSampler(0, null);
+    gl.bindTexture(gl.TEXTURE_2D, this.albedo);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindSampler(1, null);
+    gl.bindTexture(gl.TEXTURE_2D, this.masks);
+    gl.uniform1i(u.u_albedo, 0);
+    gl.uniform1i(u.u_masks, 1);
+
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!;
+      const meshes = this.chunks.get(id)!.volumes;
+      if (meshes.length === 0) {
+        continue;
+      }
+      const { source } = chunks.get(id)!;
+      const du = source.originU - centerU,
+        dv = source.originV - centerV;
+      gl.uniform2f(u.u_origin, du, dv);
+      gl.uniform2f(u.u_depth, scale, ((iso ? ISO_HEIGHT * (du + dv) : 0) - center) * scale);
+      for (let j = 0; j < meshes.length; j++) {
+        const mesh = meshes[j]!;
+        if (mesh.count === 0) {
+          continue;
+        }
+        const region = this.atlas.materials.get(mesh.materialId)!;
+        gl.uniform4f(
+          u.u_region,
+          (region.x + 0.5) / width,
+          (region.y + 0.5) / height,
+          (region.x + region.width - 0.5) / width,
+          (region.y + region.height - 0.5) / height,
+        );
+        gl.bindVertexArray(mesh.vao);
+        gl.drawElementsInstanced(
+          gl.TRIANGLES,
+          mesh.template.count,
+          mesh.template.indexType,
+          0,
+          mesh.count,
+        );
+      }
+    }
+  }
+
+  draw(frame: RenderFrame, chunks: ReadonlyMap<ResourceId, ChunkData>): void {
+    const { gl, ground, resolve } = this;
+    const { widthPx, heightPx, background, chunks: ids } = frame;
+    const { centerU, centerV, widthCss: w, heightCss: h, mode, zoom } = frame.camera;
+    const iso = mode === 'isometric';
+    const scale = iso ? zoom / 2 : zoom;
+    this.target(widthPx, heightPx);
+
+    gl.viewport(0, 0, widthPx, heightPx);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.disable(gl.STENCIL_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.RASTERIZER_DISCARD);
+    gl.disable(gl.POLYGON_OFFSET_FILL);
+    gl.disable(gl.SAMPLE_ALPHA_TO_COVERAGE);
+    gl.disable(gl.SAMPLE_COVERAGE);
+    gl.disable(gl.DITHER);
+    gl.colorMask(true, true, true, true);
+    gl.depthRange(0, 1);
+    gl.depthMask(true);
+    gl.clearDepth(1);
+    const a = background[3];
+    gl.clearColor(
+      decode(background[0]) * a,
+      decode(background[1]) * a,
+      decode(background[2]) * a,
+      a,
+    );
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // All ground comes before any corridor, including across chunk boundaries.
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.enable(gl.BLEND);
+    gl.blendEquation(gl.FUNC_ADD);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const u = ground.locations;
+    gl.useProgram(ground.program);
+    this.view(u, w, h, scale, iso);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!;
+      const { source } = chunks.get(id)!;
+      const meshes = this.chunks.get(id)!.ground;
+      if (meshes.length === 0) {
+        continue;
+      }
+      gl.uniform2f(u.u_origin, source.originU - centerU, source.originV - centerV);
+      for (let j = 0; j < meshes.length; j++) {
+        const mesh = meshes[j]!;
+        const c = mesh.color;
+        if (mesh.count === 0) {
+          continue;
+        }
+        gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
+        gl.bindVertexArray(mesh.vao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, mesh.count);
+      }
+    }
+    this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, false);
+    this.volumePass(ids, chunks, centerU, centerV, w, h, scale, iso);
+
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.enable(gl.BLEND);
+    this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, true);
+
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindVertexArray(null);
+    gl.useProgram(resolve.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindSampler(0, null);
+    gl.bindTexture(gl.TEXTURE_2D, this.color);
+    gl.uniform1i(resolve.locations.u_linear, 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  dispose(): void {
+    this.resources.dispose();
+  }
+}
