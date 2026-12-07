@@ -115,6 +115,14 @@ export class WebGLRenderer {
     const attributes = gl.getContextAttributes();
     this.outputAlpha = attributes?.alpha !== false;
     this.outputPremultiplied = attributes?.premultipliedAlpha !== false;
+    const surface = gl as WebGL2RenderingContext & {
+      readonly drawingBufferFormat?: number;
+      drawingBufferStorage(format: number, width: number, height: number): void;
+    };
+    if (surface.drawingBufferFormat === gl.SRGB8_ALPHA8) {
+      // The resolve already encodes sRGB, including premultiplication after encoding.
+      surface.drawingBufferStorage(gl.RGBA8, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    }
     if (gl.drawingBufferColorSpace === 'display-p3') {
       gl.drawingBufferColorSpace = 'srgb';
     }

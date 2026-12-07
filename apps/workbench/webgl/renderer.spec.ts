@@ -565,16 +565,26 @@ test('resolves to the alpha mode of an existing canvas context', async ({ page }
     const lab = window.renderLab;
     const { api } = lab;
     const results = [];
-    for (const [alpha, premultipliedAlpha] of [
-      [true, true],
-      [true, false],
-      [false, true],
+    for (const [alpha, premultipliedAlpha, srgbStorage] of [
+      [true, true, false],
+      [true, false, false],
+      [false, true, false],
+      [true, true, true],
     ] as const) {
       const canvas = document.createElement('canvas');
       canvas.width = canvas.height = 16;
       const gl = canvas.getContext('webgl2', { alpha, premultipliedAlpha, antialias: false })!;
       if ('drawingBufferColorSpace' in gl) {
         gl.drawingBufferColorSpace = 'display-p3';
+      }
+      if (srgbStorage) {
+        const surface = gl as WebGL2RenderingContext & {
+          drawingBufferStorage(format: number, width: number, height: number): void;
+        };
+        surface.drawingBufferStorage(gl.SRGB8_ALPHA8, 16, 16);
+        if (gl.getError() !== gl.NO_ERROR) {
+          throw new Error('Could not configure an sRGB drawing buffer');
+        }
       }
       let backend: ReturnType<typeof api.createWebGL2Backend> | undefined;
       await new Promise<void>((invalidate) => {
@@ -600,6 +610,7 @@ test('resolves to the alpha mode of an existing canvas context', async ({ page }
     { raw: [128, 0, 0, 128], visible: 128 },
     { raw: [255, 0, 0, 128], visible: 128 },
     { raw: [188, 0, 0, 255], visible: 188 },
+    { raw: [128, 0, 0, 128], visible: 128 },
   ];
   for (const [i, actual] of proof.entries()) {
     expect(actual.space).toBe('srgb');
