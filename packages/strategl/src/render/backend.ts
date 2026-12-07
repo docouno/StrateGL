@@ -48,6 +48,12 @@ export interface PolylineBatch {
    * denote true endpoints. At a join use the same adjoining directions on both sections.
    */
   readonly segments: Float32Array;
+  /**
+   * Per section: world distances along its straight span from the true start to the
+   * section start, and from the section end to the true end. Directions in segments
+   * then describe neighbors at the true ends. Omit for complete spans.
+   */
+  readonly sectionDistances?: Float32Array;
   readonly width: number;
   readonly widthUnit: 'css' | 'world';
   readonly color: SrgbColor;

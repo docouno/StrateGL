@@ -27,6 +27,7 @@ interface GroundMesh extends Mesh {
 
 interface LineMesh extends GroundMesh {
   source: PolylineBatch;
+  sectionDistances: WebGLBuffer | null;
 }
 
 interface TemplateMesh {
@@ -293,7 +294,13 @@ export class WebGLRenderer {
         this.attribute(i, 3, SEGMENT_STRIDE, i * 3, 1);
       }
       this.attribute(4, 1, SEGMENT_STRIDE, 12, 1);
-      return { ...mesh, source, color: premultiply(source.color) };
+      const sectionDistances = source.sectionDistances
+        ? this.upload(this.gl.ARRAY_BUFFER, source.sectionDistances, this.gl.STATIC_DRAW)
+        : null;
+      if (sectionDistances) {
+        this.attribute(6, 2, 2, 0, 1);
+      }
+      return { ...mesh, source, sectionDistances, color: premultiply(source.color) };
     });
   }
 
@@ -301,6 +308,15 @@ export class WebGLRenderer {
     for (const mesh of meshes) {
       this.resources.remove(mesh.vao);
       this.resources.remove(mesh.buffer);
+    }
+  }
+
+  private removeLines(lines: readonly LineMesh[]): void {
+    this.removeMeshes(lines);
+    for (const line of lines) {
+      if (line.sectionDistances) {
+        this.resources.remove(line.sectionDistances);
+      }
     }
   }
 
@@ -316,7 +332,7 @@ export class WebGLRenderer {
     } else {
       if (old) {
         this.removeMeshes(old.ground);
-        this.removeMeshes(old.lines);
+        this.removeLines(old.lines);
         this.removeMeshes(old.volumes);
         for (const volume of old.volumes) {
           this.resources.remove(volume.attributes);
@@ -358,7 +374,7 @@ export class WebGLRenderer {
   setOverlay(id: ResourceId, lines: readonly PolylineBatch[] | null): void {
     const old = this.overlays.get(id);
     if (old) {
-      this.removeMeshes(old);
+      this.removeLines(old);
       this.overlays.delete(id);
     }
     if (lines) {
@@ -457,6 +473,9 @@ export class WebGLRenderer {
         }
         gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
         gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
+        if (!mesh.sectionDistances) {
+          gl.vertexAttrib2f(6, 0, 0);
+        }
         const on = dash?.onCss ?? 0;
         const off = dash?.offCss ?? 0;
         const period = on + off;

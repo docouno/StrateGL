@@ -21,13 +21,20 @@ vec2 projectDelta(vec3 p) {
   return u_zoom * (u_iso ? vec2(p.x - p.y, 0.5 * (p.x + p.y) - H * p.z) : p.xy);
 }
 
-vec2 projectPosition(vec3 p) {
-  // Recover the low bits lost when adding the local point to the high word.
-  // Two chunks can then round the same relative joint position before projection.
+// Keep the low word when different chunk anchors describe the same vertex.
+vec2 sumError(vec2 a, vec2 b, vec2 sum) {
+  vec2 bPart = sum - a;
+  return (a - (sum - bPart)) + (b - bPart);
+}
+
+vec2 projectPosition(vec3 p, vec2 localResidual) {
   vec2 sum = u_origin + p.xy;
-  vec2 localPart = sum - u_origin;
-  vec2 error = (u_origin - (sum - localPart)) + (p.xy - localPart);
-  return projectDelta(vec3(sum + (error + u_originResidual), p.z));
+  vec2 error = sumError(u_origin, p.xy, sum);
+  return projectDelta(vec3(sum + ((error + u_originResidual) + localResidual), p.z));
+}
+
+vec2 projectPosition(vec3 p) {
+  return projectPosition(p, vec2(0.0));
 }
 
 vec2 clipXY(vec2 p) {
@@ -173,6 +180,7 @@ layout(location=1) in vec3 a_end;
 layout(location=2) in vec3 a_prev;
 layout(location=3) in vec3 a_next;
 layout(location=4) in float a_prefix;
+layout(location=6) in vec2 a_sectionDistances;
 uniform float u_width;
 uniform vec2 u_cssPerPixel;
 uniform float u_dashPeriod;
@@ -183,6 +191,9 @@ flat out vec2 v_direction;
 flat out vec2 v_startDivider;
 flat out vec2 v_endDivider;
 flat out vec2 v_span;
+flat out vec2 v_extensions;
+flat out vec2 v_runStart;
+flat out vec2 v_runEnd;
 
 uvec2 multiplyWords(uint a, uint b) {
   // GLSL ES 3.00 has no extended multiply. Keep the 64-bit product in two words.
@@ -212,22 +223,60 @@ float prefixPhase(float steps) {
   return mod((float(high) / WORD) * u_dashPeriod + fraction, u_dashPeriod);
 }
 
+// Collinear sections and their neighbor descriptors can have different lengths.
+vec3 axisDirection(vec3 v) {
+  float largest = max(max(abs(v.x), abs(v.y)), abs(v.z));
+  return largest > 0.0 ? v / largest : vec3(0.0);
+}
+
+float joinExtent(vec2 cut, vec2 along, float radius) {
+  return radius * abs(dot(cut, perpendicular(along))) / max(0.00001, dot(cut, along));
+}
+
+// Only a nearby corner can change coverage or fold the dash phase at a cut.
+// Treat a remote corner as a straight continuation, keeping all math local.
+float sectionExtension(vec3 point, vec3 axis, float distanceWorld, float cssPerWorld,
+    float radius, float aa, inout vec2 cut, inout vec2 runEnd) {
+  if (distanceWorld == 0.0) return 0.0;
+  float distanceCss = distanceWorld * cssPerWorld;
+  if (distanceCss > 2.0 * (joinExtent(cut, v_direction, radius) + aa)) {
+    cut = v_direction;
+    return 0.0;
+  }
+  vec3 shift = axis * distanceWorld;
+  vec3 end = point + shift;
+  runEnd = projectPosition(end, sumError(point.xy, shift.xy, end.xy));
+  return distanceCss;
+}
+
 void main() {
   vec2 delta = projectDelta(a_end - a_start);
   float span = length(delta);
   v_start = projectPosition(a_start);
   v_end = projectPosition(a_end);
-  v_direction = direction(delta);
-  v_startDivider = divider(v_direction, direction(projectDelta(a_prev)));
-  v_endDivider = divider(v_direction, direction(projectDelta(a_next)));
+  vec3 axis = axisDirection(a_end - a_start);
+  v_direction = direction(projectDelta(axis));
+  v_startDivider = divider(v_direction, direction(projectDelta(axisDirection(a_prev))));
+  v_endDivider = divider(v_direction, direction(projectDelta(axisDirection(a_next))));
   v_span = vec2(span, u_dashPeriod > 0.0 ? prefixPhase(a_prefix) : 0.0);
-  vec2 normal = perpendicular(v_direction);
-  vec2 corner = quadCorner();
-  // Cover the half-join up to its inner miter, plus the filter footprint.
-  vec2 cut = corner.x == 0.0 ? v_startDivider : v_endDivider;
   float aa = length(u_cssPerPixel);
   float radius = u_width * 0.5 + aa;
-  float extension = aa + radius * abs(dot(cut, normal)) / max(0.00001, dot(cut, v_direction));
+  v_runStart = v_start;
+  v_runEnd = v_end;
+  v_extensions = vec2(0.0);
+  if (any(greaterThan(a_sectionDistances, vec2(0.0)))) {
+    vec3 worldDirection = normalize(axis);
+    float cssPerWorld = length(projectDelta(worldDirection));
+    v_extensions.x = sectionExtension(a_start, -worldDirection, a_sectionDistances.x,
+      cssPerWorld, radius, aa, v_startDivider, v_runStart);
+    v_extensions.y = sectionExtension(a_end, worldDirection, a_sectionDistances.y,
+      cssPerWorld, radius, aa, v_endDivider, v_runEnd);
+  }
+  vec2 normal = perpendicular(v_direction);
+  vec2 corner = quadCorner();
+  vec2 cut = corner.x == 0.0 ? v_startDivider : v_endDivider;
+  if ((corner.x == 0.0 ? v_extensions.x : v_extensions.y) > 0.0) cut = vec2(0.0);
+  float extension = aa + joinExtent(cut, v_direction, radius);
   float x = mix(-extension, span + extension, corner.x);
   vec2 offset = x * v_direction + (2.0 * corner.y - 1.0) * radius * normal;
   gl_Position = vec4(clipXY(v_start + offset), 0.0, 1.0);
@@ -249,6 +298,9 @@ flat in vec2 v_direction;
 flat in vec2 v_startDivider;
 flat in vec2 v_endDivider;
 flat in vec2 v_span;
+flat in vec2 v_extensions;
+flat in vec2 v_runStart;
+flat in vec2 v_runEnd;
 out vec4 outColor;
 
 float edge(float distance, vec2 normal) {
@@ -273,28 +325,35 @@ void main() {
   vec2 atStart = pixel - v_start;
   vec2 atEnd = pixel - v_end;
   float s = dot(atStart, along);
+  // Artificial cuts own a half-open interval. Measure each cut at its shared
+  // endpoint so neighboring chunks make exactly one ownership decision.
+  if ((v_extensions.x > 0.0 && s < 0.0) ||
+      (v_extensions.y > 0.0 && dot(atEnd, along) >= 0.0)) discard;
   float coverage = edge(abs(dot(atStart, normal)) - radius, normal);
+  vec2 atRunStart = pixel - v_runStart;
+  vec2 atRunEnd = pixel - v_runEnd;
   float lengthAtPixel = s;
   if (dot(v_startDivider, v_startDivider) > 0.0) {
-    float cutDistance = dot(atStart, v_startDivider);
+    float cutDistance = dot(atRunStart, v_startDivider);
     if (cutDistance < 0.0) discard;
     // Fold distance to the joint only inside its corner. Farther along
     // the stroke, dash boundaries stay perpendicular to the centerline.
-    lengthAtPixel = min(max(s, 0.0), 2.0 * cutDistance / dot(v_startDivider, along));
-    coverage = min(coverage, bevel(atStart, along, v_startDivider,
+    lengthAtPixel = min(max(s, -v_extensions.x),
+      2.0 * cutDistance / dot(v_startDivider, along) - v_extensions.x);
+    coverage = min(coverage, bevel(atRunStart, along, v_startDivider,
       sign(dot(normal, v_startDivider)), radius));
   } else {
-    coverage = min(coverage, edge(-s, along));
+    coverage = min(coverage, edge(-s - v_extensions.x, along));
   }
   if (dot(v_endDivider, v_endDivider) > 0.0) {
-    float cutDistance = dot(atEnd, v_endDivider);
+    float cutDistance = dot(atRunEnd, v_endDivider);
     if (cutDistance >= 0.0) discard;
-    lengthAtPixel = max(min(lengthAtPixel, span),
-      span + 2.0 * cutDistance / dot(v_endDivider, along));
-    coverage = min(coverage, bevel(atEnd, along, v_endDivider,
+    lengthAtPixel = max(min(lengthAtPixel, span + v_extensions.y),
+      span + v_extensions.y + 2.0 * cutDistance / dot(v_endDivider, along));
+    coverage = min(coverage, bevel(atRunEnd, along, v_endDivider,
       -sign(dot(normal, v_endDivider)), radius));
   } else {
-    coverage = min(coverage, edge(s - span, along));
+    coverage = min(coverage, edge(s - span - v_extensions.y, along));
   }
 
   if (u_dash.x > 0.0) {

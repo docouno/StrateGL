@@ -288,3 +288,119 @@ test('subdividing a straight run before a turn preserves the dashed stroke', asy
     { visible: true, same: true },
   ]);
 });
+
+test('partitions a translucent corner when the chunk cut falls inside the stroke', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    let revision = 0;
+    const differences: number[] = [];
+    let visible = true;
+    const tail = Math.fround(0.1);
+    const pivot = 16 + tail;
+    const turn = [tail, 0, 0, tail, 2, 0, 1, 0, 0, 0, 0, 0, 3 + tail];
+    for (const dashed of [false, true]) {
+      function install(id: string, origin: number, rows: number[][], extras?: number[]) {
+        const batch = lab.line(rows, 16, [1, 1, 1, 0.5]).polylines[0]!;
+        lab.backend.setChunk(id, {
+          ...lab.chunk([], origin),
+          geometryRevision: ++revision,
+          polylines: [
+            {
+              ...batch,
+              ...(dashed ? { dash: { onCss: 7, offCss: 5 } } : {}),
+              ...(extras ? { sectionDistances: new Float32Array(extras) } : {}),
+            },
+          ],
+        });
+      }
+      install('whole', 16, [[-3, 0, 0, tail, 0, 0, 0, 0, 0, 0, 1, 0, 0], turn]);
+      install('first', 0, [[13, 0, 0, 16, 0, 0, 0, 0, 0, 0, 1, 0, 0]], [0, tail]);
+      install('second', 16, [[0, 0, 0, tail, 0, 0, 0, 0, 0, 0, 1, 0, 3], turn], [3, 0, 0, 0]);
+      for (const mode of ['plan', 'isometric'] as const) {
+        for (const dpr of [1, 2]) {
+          lab.resize(128, 128, dpr);
+          const pitch = 14.2;
+          const camera = lab.camera(
+            mode,
+            mode === 'plan' ? pitch : 2 * pitch,
+            pivot + 0.5 / pitch,
+            0.5 / pitch,
+          );
+          lab.backend.draw(lab.frame(camera, ['whole']));
+          const reference = lab.image();
+          visible &&= reference.some((value, i) => i % 4 === 0 && value === 188);
+          for (const ids of [
+            ['first', 'second'],
+            ['second', 'first'],
+          ]) {
+            lab.backend.draw(lab.frame(camera, ids));
+            differences.push(
+              lab
+                .image()
+                .reduce((max, value, i) => Math.max(max, Math.abs(value - reference[i]!)), 0),
+            );
+          }
+        }
+      }
+    }
+    return { visible, differences, error: lab.gl.getError() };
+  });
+  expect(proof.visible).toBe(true);
+  expect(Math.max(...proof.differences)).toBeLessThanOrEqual(1);
+  expect(proof.error).toBe(0);
+});
+
+test('validates, retains and releases optional section distances on overlay edits', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.backend.setChunk('a', lab.chunk());
+    const batch = lab.line([[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0]]).polylines[0]!;
+    lab.reset();
+    lab.backend.setOverlay('a', {
+      revision: 0,
+      polylines: [{ ...batch, sectionDistances: new Float32Array([0, 0.125]) }],
+    });
+    const writes = lab.trace.writes.map((w) => w.bytes);
+    const created = [...lab.trace.created];
+    const camera = lab.camera('plan', 12);
+    lab.backend.draw(lab.frame(camera, ['a']));
+    lab.reset();
+    const rejected = [[0], [1, -1], [0, Infinity], [NaN, 0]].map((values) => {
+      try {
+        lab.backend.setOverlay('a', {
+          revision: 1,
+          polylines: [{ ...batch, sectionDistances: new Float32Array(values) }],
+        });
+        return false;
+      } catch (error) {
+        return error instanceof RangeError;
+      }
+    });
+    camera.panBy(1, 2);
+    lab.backend.draw(lab.frame(camera, ['a']));
+    const stable = lab.trace.writes.length + lab.trace.created.length + lab.trace.deleted.length;
+    lab.backend.setChunk('a', null);
+    return {
+      writes,
+      rejected,
+      stable,
+      released: created.every((id) => lab.trace.deleted.includes(id)),
+      error: lab.gl.getError(),
+    };
+  });
+  expect(proof).toEqual({
+    writes: [52, 8],
+    rejected: [true, true, true, true],
+    stable: 0,
+    released: true,
+    error: 0,
+  });
+});

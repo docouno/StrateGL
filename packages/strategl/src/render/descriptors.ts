@@ -147,8 +147,17 @@ function checkGround(batch: GroundBatch): void {
 }
 
 export function checkLines(batches: readonly PolylineBatch[]): void {
-  for (const { segments, width, widthUnit, color, dash } of batches) {
+  for (const { segments, sectionDistances, width, widthUnit, color, dash } of batches) {
     checkArray(segments, SEGMENT_STRIDE, 'line segment');
+    if (sectionDistances) {
+      requireCondition(
+        sectionDistances.length === (segments.length / SEGMENT_STRIDE) * 2,
+        'Expected two section distances per segment',
+      );
+      for (const distance of sectionDistances) {
+        requireCondition(Number.isFinite(distance) && distance >= 0, 'Invalid section distance');
+      }
+    }
     checkColor(color);
     requireCondition(
       Number.isFinite(Math.fround(width)) &&
