@@ -549,3 +549,74 @@ test('measures a modal viewport inside the browser top layer', async ({ page }) 
   });
   expect(sizes).toEqual([200, 100]);
 });
+
+test('pans across text without starting native selection or drag', async ({ page }) => {
+  await mount(page, 'plan');
+  await page.locator('#surface').evaluate((surface) => {
+    surface.textContent = 'Center (0.00, 0.00) viewport';
+  });
+  for (const x of [32, 48]) {
+    await page.mouse.move(x, 28);
+    await page.mouse.down();
+    await page.mouse.move(x + 120, 28, { steps: 10 });
+    await page.mouse.up();
+  }
+  expect(await pose(page)).toEqual([-240 / 32, 0, 32]);
+  expect(await page.evaluate(() => getSelection()?.toString())).toBe('');
+});
+
+test('accepts navigation in a non-editable viewport embedded in an editor', async ({ page }) => {
+  await mount(page, 'plan');
+  await page.evaluate(() => {
+    document.body.contentEditable = 'true';
+    document.getElementById('host')!.contentEditable = 'false';
+  });
+  await page.locator('#surface').focus();
+  await page.keyboard.press('ArrowRight');
+  expect(await pose(page)).toEqual([1.5, 0, 32]);
+  await page.mouse.move(130, 70);
+  await page.mouse.down();
+  await page.mouse.move(178, 70);
+  await page.mouse.up();
+  expect(await pose(page)).toEqual([0, 0, 32]);
+  await page.mouse.wheel(0, -100);
+  await expect.poll(async () => (await pose(page))[2]).toBeCloseTo(32 * Math.exp(0.2), 9);
+
+  await page.locator('#surface').evaluate((surface) => {
+    surface.contentEditable = 'true';
+    surface.focus();
+  });
+  const before = await pose(page);
+  await page.keyboard.press('ArrowRight');
+  expect(await pose(page)).toEqual(before);
+});
+
+test('resumes pinch from the contact positions after a consumed move', async ({ page }) => {
+  await mount(page, 'plan', '#host { transform: scale(2) }');
+  const touch = await touchInput(page);
+  const pair = (x: number): [number, number, number][] => [
+    [1, 40, 50],
+    [2, x, 50],
+  ];
+  await touch('touchStart', pair(100));
+  await touch('touchMove', pair(120));
+  const firstZoom = (32 * 80) / 60;
+  await expect.poll(async () => (await pose(page))[2]).toBeCloseTo(firstZoom, 9);
+  const surface = page.locator('#surface');
+  await surface.evaluate((el) => {
+    el.addEventListener(
+      'pointermove',
+      (event) => {
+        event.preventDefault();
+        el.setAttribute('data-move-consumed', '');
+      },
+      { capture: true, once: true },
+    );
+  });
+  await touch('touchMove', pair(140));
+  await expect(surface).toHaveAttribute('data-move-consumed', '');
+  expect((await pose(page))[2]).toBeCloseTo(firstZoom, 9);
+  await touch('touchMove', pair(141));
+  await expect.poll(async () => (await pose(page))[2]).toBeCloseTo((firstZoom * 101) / 100, 9);
+  await touch('touchEnd', []);
+});

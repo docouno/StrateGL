@@ -37,6 +37,8 @@ Drag to pan. Wheel zoom keeps the ground point under the cursor. A two-contact p
 
 The adapter observes border-box resizes. It checks for a switch of writing axes when the window resizes or attributes change along the observed ancestor chain. Call `navigation.refreshSize()` after a direct stylesheet edit that swaps the axes, or when Shadow DOM redistributes the surface to another slot. To fit immediately after a layout change, call `refreshSize()` before `fitBounds()`.
 
+For custom controls, `panBy(dxCss, dyCss)` moves the content by that screen-space delta. To move the view 48 CSS pixels to the right, call `panBy(-48, 0)`. `zoomAt(xCss, yCss, factor)` scales about a point in the surface's local CSS pixels.
+
 ## Project, query and fit
 
 The center `(centerU, centerV)` lies on the ground at the middle of the viewport. For offsets `a = u - centerU`, `b = v - centerV`, add the following offsets to that middle. Screen Y increases downward.
@@ -48,7 +50,7 @@ The center `(centerU, centerV)` lies on the ground at the middle of the viewport
 
 `setViewMode('plan')` preserves the center and sets `P = I / 2`. The equivalent plan scale is clamped to [1/256, 4096]. Defaults are isometric, center (0, 0), tile width 64, and an empty viewport until `resize(widthCss, heightCss)` or attachment.
 
-`project(u, v, z, out)` writes into a reusable `{ x, y }` object. Supply a known world height to `unproject(x, y, z, out)` with a reusable `{ u, v, z }`. In plan view the output lies on the ground. Distances and heights use isotropic world units. `cellPitchCss(extent = 1)` gives the projected length of an axial ground step, `extent × I × sqrt(5)/4` or `extent × P`. All screen quantities use logical CSS pixels at every device pixel ratio.
+`project(u, v, z, out)` writes into a reusable `{ x, y }` object. Supply a known world height to `unproject(x, y, z, out)` with a reusable `{ u, v, z }`. In plan view the output lies on the ground. Distances and heights use isotropic world units. Coordinates near ±1,000,000 are covered by round-trip tests. Custom coordinates and bounds must keep differences from the camera and intermediate projection terms finite. `cellPitchCss(extent = 1)` gives the projected length of an axial ground step, `extent × I × sqrt(5)/4` or `extent × P`. All screen quantities use logical CSS pixels at every device pixel ratio.
 
 Pass a physical `chunk.bounds` or `fragment.bounds` directly to `intersectsBounds(bounds, marginCss = 0)`. It intersects the closed projected solid, from `minZ` to the absolute top `maxHeightZ`, with the viewport expanded by the CSS margin. A touching edge is visible. The visibility test conservatively retains contacts within floating-point roundoff. A zero-width or zero-height viewport is empty.
 

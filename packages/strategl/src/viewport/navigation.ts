@@ -19,8 +19,7 @@ interface Pinch {
   sy: number;
 }
 
-const controls =
-  'input, textarea, select, button, a[href], [contenteditable]:not([contenteditable="false"])';
+const controls = 'input, textarea, select, button, a[href]';
 
 export function attachViewportNavigation(
   surface: Surface,
@@ -59,12 +58,16 @@ export function attachViewportNavigation(
   }
 
   function isControl(event: Event): boolean {
+    let origin: HTMLElement | undefined;
     for (const target of event.composedPath()) {
       if (target instanceof view!.Element && target.matches(controls)) {
         return true;
       }
+      if (!origin && target instanceof view!.HTMLElement) {
+        origin = target;
+      }
     }
-    return false;
+    return origin?.isContentEditable === true;
   }
 
   function contactIndex(id: number): number {
@@ -91,6 +94,8 @@ export function attachViewportNavigation(
       return;
     }
     surface.setPointerCapture(event.pointerId);
+    // Keep native text selection and drag-and-drop from taking over this pan.
+    event.preventDefault();
     contacts.push({ id: event.pointerId, x: event.clientX, y: event.clientY, valid: true });
     // Focus handlers may synchronously redirect focus or dispose the adapter.
     surface.focus({ preventScroll: true });
@@ -113,7 +118,11 @@ export function attachViewportNavigation(
     c.x = event.clientX;
     c.y = event.clientY;
     c.valid = valid;
-    if (!valid || !hadBase || index > 1 || event.defaultPrevented) {
+    if (!valid || !hadBase || index > 1) {
+      return;
+    }
+    if (event.defaultPrevented) {
+      pinch = null;
       return;
     }
     const sx = camera.widthCss / rect.width,

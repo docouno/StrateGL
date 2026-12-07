@@ -40,6 +40,7 @@ export interface ViewportCamera extends CameraPose {
   intersectsBounds(bounds: Bounds, marginCss?: number): boolean;
   setViewMode(mode: ViewMode): void;
   resize(widthCss: number, heightCss: number): void;
+  /** Move the content by this screen-space delta in CSS pixels. */
   panBy(dxCss: number, dyCss: number): void;
   zoomAt(xCss: number, yCss: number, factor: number): void;
   flyTo(target: CameraPose, durationMs?: number): void;
@@ -90,9 +91,12 @@ interface Flight {
 
 export function createViewportCamera(options: ViewportCameraOptions = {}): ViewportCamera {
   let mode = checkMode(options.mode ?? 'isometric');
-  let centerU = finite(options.centerU ?? 0, 'centerU'),
-    centerV = finite(options.centerV ?? 0, 'centerV');
-  let planZoom = toPlan(options.zoom ?? (mode === 'plan' ? 32 : 64), mode);
+  // Reuse numeric fields so a flight sample can update the pose in place.
+  const pose = {
+    centerU: finite(options.centerU ?? 0, 'centerU'),
+    centerV: finite(options.centerV ?? 0, 'centerV'),
+    planZoom: toPlan(options.zoom ?? (mode === 'plan' ? 32 : 64), mode),
+  };
   let width = nonnegative(options.widthCss ?? 0, 'widthCss'),
     height = nonnegative(options.heightCss ?? 0, 'heightCss');
   const invalidate = options.invalidate ?? (() => {});
@@ -107,16 +111,16 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     }
     const t = Math.max(0, (time - flight.start) / flight.duration);
     if (t >= 1) {
-      centerU = flight.toU;
-      centerV = flight.toV;
-      planZoom = flight.toPlan;
+      pose.centerU = flight.toU;
+      pose.centerV = flight.toV;
+      pose.planZoom = flight.toPlan;
       flight = null;
       return false;
     }
     const s = t * t * (3 - 2 * t);
-    centerU = lerp(flight.fromU, flight.toU, s);
-    centerV = lerp(flight.fromV, flight.toV, s);
-    planZoom = flight.fromPlan * (flight.toPlan / flight.fromPlan) ** s;
+    pose.centerU = lerp(flight.fromU, flight.toU, s);
+    pose.centerV = lerp(flight.fromV, flight.toV, s);
+    pose.planZoom = flight.fromPlan * (flight.toPlan / flight.fromPlan) ** s;
     return true;
   }
 
@@ -125,46 +129,51 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     finite(v, 'centerV');
     nonnegative(durationMs, 'durationMs');
     const time = finite(now(), 'nowMs');
-    const previousU = centerU,
-      previousV = centerV,
-      previousScale = planZoom;
+    const previousU = pose.centerU,
+      previousV = pose.centerV,
+      previousScale = pose.planZoom;
     advance(time);
-    const scale = targetPlan ?? planZoom;
+    const scale = targetPlan ?? pose.planZoom;
     flight = null;
-    if (u !== centerU || v !== centerV || scale !== planZoom) {
+    if (u !== pose.centerU || v !== pose.centerV || scale !== pose.planZoom) {
       if (reduced || durationMs === 0) {
-        centerU = u;
-        centerV = v;
-        planZoom = scale;
+        pose.centerU = u;
+        pose.centerV = v;
+        pose.planZoom = scale;
       } else {
         flight = {
           start: time,
           duration: durationMs,
-          fromU: centerU,
-          fromV: centerV,
-          fromPlan: planZoom,
+          fromU: pose.centerU,
+          fromV: pose.centerV,
+          fromPlan: pose.planZoom,
           toU: u,
           toV: v,
           toPlan: scale,
         };
       }
     }
-    if (flight || previousU !== centerU || previousV !== centerV || previousScale !== planZoom) {
+    if (
+      flight ||
+      previousU !== pose.centerU ||
+      previousV !== pose.centerV ||
+      previousScale !== pose.planZoom
+    ) {
       invalidate();
     }
   }
 
   // dx, dy are changes of focus in projected ground coordinates at unit plan scale.
   function moveFocus(dx: number, dy: number, scale: number): void {
-    const u = finite(centerU + (mode === 'plan' ? dx : dy + dx / 2), 'centerU');
-    const v = finite(centerV + (mode === 'plan' ? dy : dy - dx / 2), 'centerV');
+    const u = finite(pose.centerU + (mode === 'plan' ? dx : dy + dx / 2), 'centerU');
+    const v = finite(pose.centerV + (mode === 'plan' ? dy : dy - dx / 2), 'centerV');
     flight = null;
-    if (u === centerU && v === centerV && scale === planZoom) {
+    if (u === pose.centerU && v === pose.centerV && scale === pose.planZoom) {
       return;
     }
-    centerU = u;
-    centerV = v;
-    planZoom = scale;
+    pose.centerU = u;
+    pose.centerV = v;
+    pose.planZoom = scale;
     invalidate();
   }
 
@@ -173,13 +182,13 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       return mode;
     },
     get centerU() {
-      return centerU;
+      return pose.centerU;
     },
     get centerV() {
-      return centerV;
+      return pose.centerV;
     },
     get zoom() {
-      return mode === 'plan' ? planZoom : 2 * planZoom;
+      return mode === 'plan' ? pose.planZoom : 2 * pose.planZoom;
     },
     get widthCss() {
       return width;
@@ -188,12 +197,12 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       return height;
     },
     project(u, v, z, out) {
-      const a = finite(u, 'u') - centerU,
-        b = finite(v, 'v') - centerV;
+      const a = finite(u, 'u') - pose.centerU,
+        b = finite(v, 'v') - pose.centerV;
       nonnegative(z, 'z');
-      const x = finite(width / 2 + planZoom * (mode === 'plan' ? a : a - b), 'screen x');
+      const x = finite(width / 2 + pose.planZoom * (mode === 'plan' ? a : a - b), 'screen x');
       const y = finite(
-        height / 2 + planZoom * (mode === 'plan' ? b : a / 2 + b / 2 - ISO_HEIGHT * z),
+        height / 2 + pose.planZoom * (mode === 'plan' ? b : a / 2 + b / 2 - ISO_HEIGHT * z),
         'screen y',
       );
       out.x = x;
@@ -201,12 +210,12 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       return out;
     },
     unproject(x, y, z, out) {
-      const dx = (finite(x, 'x') - width / 2) / planZoom,
-        dy = (finite(y, 'y') - height / 2) / planZoom;
+      const dx = (finite(x, 'x') - width / 2) / pose.planZoom,
+        dy = (finite(y, 'y') - height / 2) / pose.planZoom;
       nonnegative(z, 'z');
       const groundY = mode === 'plan' ? dy : dy + ISO_HEIGHT * z;
-      const u = finite(centerU + (mode === 'plan' ? dx : groundY + dx / 2), 'u');
-      const v = finite(centerV + (mode === 'plan' ? dy : groundY - dx / 2), 'v');
+      const u = finite(pose.centerU + (mode === 'plan' ? dx : groundY + dx / 2), 'u');
+      const v = finite(pose.centerV + (mode === 'plan' ? dy : groundY - dx / 2), 'v');
       out.u = u;
       out.v = v;
       out.z = mode === 'plan' ? 0 : z;
@@ -214,12 +223,21 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     },
     cellPitchCss(extent = 1) {
       return finite(
-        nonnegative(extent, 'extent') * (planZoom * (mode === 'plan' ? 1 : Math.sqrt(1.25))),
+        nonnegative(extent, 'extent') * (pose.planZoom * (mode === 'plan' ? 1 : Math.sqrt(1.25))),
         'cell pitch',
       );
     },
     intersectsBounds(bounds, marginCss = 0) {
-      return intersects(mode, centerU, centerV, planZoom, width, height, bounds, marginCss);
+      return intersects(
+        mode,
+        pose.centerU,
+        pose.centerV,
+        pose.planZoom,
+        width,
+        height,
+        bounds,
+        marginCss,
+      );
     },
     setViewMode(next) {
       if (checkMode(next) === mode) {
@@ -240,13 +258,17 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       invalidate();
     },
     panBy(dx, dy) {
-      moveFocus(-finite(dx, 'dxCss') / planZoom, -finite(dy, 'dyCss') / planZoom, planZoom);
+      moveFocus(
+        -finite(dx, 'dxCss') / pose.planZoom,
+        -finite(dy, 'dyCss') / pose.planZoom,
+        pose.planZoom,
+      );
     },
     zoomAt(x, y, factor) {
       finite(x, 'xCss');
       finite(y, 'yCss');
-      const next = clampPlan(planZoom * positive(factor, 'factor'));
-      const delta = 1 / planZoom - 1 / next;
+      const next = clampPlan(pose.planZoom * positive(factor, 'factor'));
+      const delta = 1 / pose.planZoom - 1 / next;
       moveFocus((x - width / 2) * delta, (y - height / 2) * delta, next);
     },
     flyTo(target, durationMs = 240) {
@@ -281,9 +303,9 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
     setReducedMotion(reduce) {
       reduced = reduce;
       if (reduce && flight) {
-        centerU = flight.toU;
-        centerV = flight.toV;
-        planZoom = flight.toPlan;
+        pose.centerU = flight.toU;
+        pose.centerV = flight.toV;
+        pose.planZoom = flight.toPlan;
         flight = null;
         invalidate();
       }
