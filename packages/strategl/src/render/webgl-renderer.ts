@@ -49,7 +49,10 @@ interface ChunkMesh {
   volumes: VolumeMesh[];
 }
 
-type ViewUniforms = Record<'u_css' | 'u_zoom' | 'u_iso' | 'u_origin', WebGLUniformLocation | null>;
+type ViewUniforms = Record<
+  'u_css' | 'u_zoom' | 'u_iso' | 'u_origin' | 'u_originResidual',
+  WebGLUniformLocation | null
+>;
 
 function decode(value: number): number {
   return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
@@ -66,6 +69,7 @@ export class WebGLRenderer {
   private readonly volumes: GLProgram<(typeof volumeShaders.uniforms)[number]>;
   private readonly resolve: GLProgram<(typeof resolveShaders.uniforms)[number]>;
   private readonly programs;
+  private resolveVao!: WebGLVertexArrayObject;
   private framebuffer!: WebGLFramebuffer;
   private color!: WebGLTexture;
   private depth!: WebGLRenderbuffer;
@@ -114,6 +118,18 @@ export class WebGLRenderer {
     if (gl.drawingBufferColorSpace === 'display-p3') {
       gl.drawingBufferColorSpace = 'srgb';
     }
+    const polygon = gl.getExtension('WEBGL_polygon_mode') as {
+      polygonModeWEBGL(face: number, mode: number): void;
+      FILL_WEBGL: number;
+    } | null;
+    polygon?.polygonModeWEBGL(gl.FRONT_AND_BACK, polygon.FILL_WEBGL);
+    const clip = gl.getExtension('EXT_clip_control') as {
+      clipControlEXT(origin: number, depth: number): void;
+      LOWER_LEFT_EXT: number;
+      NEGATIVE_ONE_TO_ONE_EXT: number;
+    } | null;
+    clip?.clipControlEXT(clip.LOWER_LEFT_EXT, clip.NEGATIVE_ONE_TO_ONE_EXT);
+    this.resolveVao = resources.keep(gl.createVertexArray(), (vao) => gl.deleteVertexArray(vao));
     // The host may have disabled writes to the default framebuffer before handoff.
     // Set its draw destination once for this generation, before the first resolve.
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
@@ -392,6 +408,13 @@ export class WebGLRenderer {
     gl.uniform1i(locations.u_iso, iso ? 1 : 0);
   }
 
+  private origin(u: ViewUniforms, du: number, dv: number): void {
+    const hiU = Math.fround(du);
+    const hiV = Math.fround(dv);
+    this.gl.uniform2f(u.u_origin, hiU, hiV);
+    this.gl.uniform2f(u.u_originResidual, du - hiU, dv - hiV);
+  }
+
   private linePass(
     ids: readonly ResourceId[],
     chunks: ReadonlyMap<ResourceId, ChunkData>,
@@ -416,12 +439,7 @@ export class WebGLRenderer {
         continue;
       }
       const { source } = chunks.get(id)!;
-      const du = source.originU - centerU,
-        dv = source.originV - centerV;
-      const hiU = Math.fround(du),
-        hiV = Math.fround(dv);
-      gl.uniform2f(u.u_origin, hiU, hiV);
-      gl.uniform2f(u.u_originResidual, du - hiU, dv - hiV);
+      this.origin(u, source.originU - centerU, source.originV - centerV);
       for (let j = 0; j < meshes.length; j++) {
         const mesh = meshes[j]!;
         const { width, widthUnit, dash } = mesh.source;
@@ -510,7 +528,7 @@ export class WebGLRenderer {
       const { source } = chunks.get(id)!;
       const du = source.originU - centerU,
         dv = source.originV - centerV;
-      gl.uniform2f(u.u_origin, du, dv);
+      this.origin(u, du, dv);
       gl.uniform2f(u.u_depth, scale, ((iso ? ISO_HEIGHT * (du + dv) : 0) - center) * scale);
       for (let j = 0; j < meshes.length; j++) {
         const mesh = meshes[j]!;
@@ -583,7 +601,7 @@ export class WebGLRenderer {
       if (meshes.length === 0) {
         continue;
       }
-      gl.uniform2f(u.u_origin, source.originU - centerU, source.originV - centerV);
+      this.origin(u, source.originU - centerU, source.originV - centerV);
       for (let j = 0; j < meshes.length; j++) {
         const mesh = meshes[j]!;
         const c = mesh.color;
@@ -605,7 +623,7 @@ export class WebGLRenderer {
 
     gl.disable(gl.BLEND);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.bindVertexArray(null);
+    gl.bindVertexArray(this.resolveVao);
     gl.useProgram(resolve.program);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindSampler(0, null);

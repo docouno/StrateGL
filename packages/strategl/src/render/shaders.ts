@@ -1,7 +1,7 @@
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type { ShaderSource } from './webgl-resources.js';
 
-const viewUniforms = ['u_css', 'u_origin', 'u_zoom', 'u_iso'] as const;
+const viewUniforms = ['u_css', 'u_origin', 'u_originResidual', 'u_zoom', 'u_iso'] as const;
 type ViewUniform = (typeof viewUniforms)[number];
 
 const header = `#version 300 es
@@ -12,6 +12,7 @@ precision highp int;
 const projection = `
 uniform vec2 u_css;
 uniform vec2 u_origin;
+uniform vec2 u_originResidual;
 uniform float u_zoom;
 uniform bool u_iso;
 const float H = ${ISO_HEIGHT};
@@ -21,7 +22,12 @@ vec2 projectDelta(vec3 p) {
 }
 
 vec2 projectPosition(vec3 p) {
-  return projectDelta(vec3(p.xy + u_origin, p.z));
+  // Recover the low bits lost when adding the local point to the high word.
+  // Two chunks can then round the same relative joint position before projection.
+  vec2 sum = u_origin + p.xy;
+  vec2 localPart = sum - u_origin;
+  vec2 error = (u_origin - (sum - localPart)) + (p.xy - localPart);
+  return projectDelta(vec3(sum + (error + u_originResidual), p.z));
 }
 
 vec2 clipXY(vec2 p) {
@@ -140,7 +146,6 @@ vec2 divider(vec2 along, vec2 neighbor) {
 
 export const lineShaders: ShaderSource<
   | ViewUniform
-  | 'u_originResidual'
   | 'u_width'
   | 'u_cssPerPixel'
   | 'u_dash'
@@ -151,7 +156,6 @@ export const lineShaders: ShaderSource<
   name: 'polyline',
   uniforms: [
     ...viewUniforms,
-    'u_originResidual',
     'u_width',
     'u_cssPerPixel',
     'u_dash',
@@ -171,7 +175,6 @@ layout(location=3) in vec3 a_next;
 layout(location=4) in float a_prefix;
 uniform float u_width;
 uniform vec2 u_cssPerPixel;
-uniform vec2 u_originResidual;
 uniform float u_dashPeriod;
 uniform uvec2 u_phasePerStep;
 flat out vec2 v_start;
@@ -180,15 +183,6 @@ flat out vec2 v_direction;
 flat out vec2 v_startDivider;
 flat out vec2 v_endDivider;
 flat out vec2 v_span;
-
-vec2 projectLinePosition(vec3 p) {
-  // Recover the low bits lost when adding the local point to the high word.
-  // Two chunks can then round the same relative joint position before projection.
-  vec2 sum = u_origin + p.xy;
-  vec2 localPart = sum - u_origin;
-  vec2 error = (u_origin - (sum - localPart)) + (p.xy - localPart);
-  return projectDelta(vec3(sum + (error + u_originResidual), p.z));
-}
 
 uvec2 multiplyWords(uint a, uint b) {
   // GLSL ES 3.00 has no extended multiply. Keep the 64-bit product in two words.
@@ -221,8 +215,8 @@ float prefixPhase(float steps) {
 void main() {
   vec2 delta = projectDelta(a_end - a_start);
   float span = length(delta);
-  v_start = projectLinePosition(a_start);
-  v_end = projectLinePosition(a_end);
+  v_start = projectPosition(a_start);
+  v_end = projectPosition(a_end);
   v_direction = direction(delta);
   v_startDivider = divider(v_direction, direction(projectDelta(a_prev)));
   v_endDivider = divider(v_direction, direction(projectDelta(a_next)));
@@ -280,12 +274,13 @@ void main() {
   vec2 atEnd = pixel - v_end;
   float s = dot(atStart, along);
   float coverage = edge(abs(dot(atStart, normal)) - radius, normal);
-  float fromStart = s;
-  float toEnd = span - s;
+  float lengthAtPixel = s;
   if (dot(v_startDivider, v_startDivider) > 0.0) {
     float cutDistance = dot(atStart, v_startDivider);
     if (cutDistance < 0.0) discard;
-    fromStart = cutDistance / dot(v_startDivider, along);
+    // Fold distance to the joint only inside its corner. Farther along
+    // the stroke, dash boundaries stay perpendicular to the centerline.
+    lengthAtPixel = min(max(s, 0.0), 2.0 * cutDistance / dot(v_startDivider, along));
     coverage = min(coverage, bevel(atStart, along, v_startDivider,
       sign(dot(normal, v_startDivider)), radius));
   } else {
@@ -294,7 +289,8 @@ void main() {
   if (dot(v_endDivider, v_endDivider) > 0.0) {
     float cutDistance = dot(atEnd, v_endDivider);
     if (cutDistance >= 0.0) discard;
-    toEnd = -cutDistance / dot(v_endDivider, along);
+    lengthAtPixel = max(min(lengthAtPixel, span),
+      span + 2.0 * cutDistance / dot(v_endDivider, along));
     coverage = min(coverage, bevel(atEnd, along, v_endDivider,
       -sign(dot(normal, v_endDivider)), radius));
   } else {
@@ -302,8 +298,6 @@ void main() {
   }
 
   if (u_dash.x > 0.0) {
-    // At a shared cut both halves evaluate the same longitudinal phase.
-    float lengthAtPixel = span * fromStart / max(fromStart + toEnd, 1e-8);
     float phase = mod(v_span.y + lengthAtPixel + 0.5 * u_dash.y, u_dashPeriod) - 0.5 * u_dash.y;
     float d = abs(phase - 0.5 * u_dash.x) - 0.5 * u_dash.x;
     coverage = min(coverage, edge(d, along));

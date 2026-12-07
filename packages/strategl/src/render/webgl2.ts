@@ -102,6 +102,12 @@ export function createWebGL2Backend(
     let generation: WebGLRenderer;
     let completionEnum: number | undefined;
     try {
+      // Errors from the previous canvas owner must precede our diagnostics.
+      while (context.getError() !== context.NO_ERROR) {
+        if (context.isContextLost()) {
+          return;
+        }
+      }
       completionEnum = context.getExtension('KHR_parallel_shader_compile')?.COMPLETION_STATUS_KHR;
       generation = new WebGLRenderer(context);
       renderer = generation;

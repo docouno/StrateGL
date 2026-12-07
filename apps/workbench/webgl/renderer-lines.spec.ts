@@ -250,3 +250,41 @@ test('reduces the phase of a million-step route before evaluating its local dash
     expect(result.maxDifference).toBeLessThanOrEqual(1);
   }
 });
+
+test('subdividing a straight run before a turn preserves the dashed stroke', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    const corner = [0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 3];
+    const whole = [[-3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0], corner];
+    const split = [
+      [-3, 0, 0, -1.5, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+      [-1.5, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.5],
+      corner,
+    ];
+    return (['plan', 'isometric'] as const).map((mode) => {
+      const frame = lab.frame(lab.camera(mode, mode === 'plan' ? 20 : 40), ['route']);
+      function image(rows: number[][], revision: number) {
+        const batch = lab.line(rows, 16).polylines[0]!;
+        lab.backend.setChunk('route', {
+          ...lab.chunk(),
+          geometryRevision: revision,
+          polylines: [{ ...batch, dash: { onCss: 7, offCss: 5 } }],
+        });
+        lab.backend.draw(frame);
+        return lab.image();
+      }
+      const baseline = image(whole, 0);
+      const divided = image(split, 1);
+      return {
+        visible: baseline.some((value, i) => i % 4 === 0 && value === 255),
+        same: divided.every((value, i) => Math.abs(value - baseline[i]!) <= 1),
+      };
+    });
+  });
+  expect(proof).toEqual([
+    { visible: true, same: true },
+    { visible: true, same: true },
+  ]);
+});

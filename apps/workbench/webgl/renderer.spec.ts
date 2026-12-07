@@ -610,36 +610,89 @@ test('resolves to the alpha mode of an existing canvas context', async ({ page }
   }
 });
 
-test('restores color writes to the default framebuffer of an existing context', async ({
-  page,
-}) => {
+test('initializes the resolve, clip and raster state of an existing context', async ({ page }) => {
   await mountRenderer(page);
   const proof = await page.evaluate(async () => {
     const { api } = window.renderLab;
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 16;
     const gl = canvas.getContext('webgl2', { antialias: false })!;
+    gl.enableVertexAttribArray(2);
+    const polygon = gl.getExtension('WEBGL_polygon_mode') as {
+      polygonModeWEBGL(face: number, mode: number): void;
+      LINE_WEBGL: number;
+    } | null;
+    polygon?.polygonModeWEBGL(gl.FRONT_AND_BACK, polygon.LINE_WEBGL);
+    const clip = gl.getExtension('EXT_clip_control') as {
+      clipControlEXT(origin: number, depth: number): void;
+      UPPER_LEFT_EXT: number;
+      ZERO_TO_ONE_EXT: number;
+    } | null;
+    clip?.clipControlEXT(clip.UPPER_LEFT_EXT, clip.ZERO_TO_ONE_EXT);
+    gl.enable(0xffffffff); // A diagnostic left by the previous canvas owner.
     gl.drawBuffers([gl.NONE]);
     const foreign = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, foreign);
     let backend: ReturnType<typeof api.createWebGL2Backend> | undefined;
-    await new Promise<void>((invalidate) => {
-      backend = api.createWebGL2Backend(canvas, { invalidate });
+    await new Promise<void>((invalidate, reject) => {
+      backend = api.createWebGL2Backend(canvas, {
+        invalidate,
+        onStateChange(state) {
+          if (state === 'failed') {
+            reject(backend?.error ?? new Error('Backend initialization failed'));
+          }
+        },
+      });
     });
-    const camera = api.createViewportCamera({ widthCss: 16, heightCss: 16 });
+    const camera = api.createViewportCamera({ mode: 'plan', zoom: 4, widthCss: 16, heightCss: 16 });
+    backend!.setChunk('top', {
+      ...window.renderLab.chunk(),
+      ground: [
+        {
+          rectangles: new Float32Array([-2, -2, 4, 2]),
+          color: [1, 0, 0, 1],
+        },
+      ],
+    });
     const drew = backend!.draw({
       camera,
       widthPx: 16,
       heightPx: 16,
-      chunks: [],
-      background: [1, 0, 0, 1],
+      chunks: ['top'],
+      background: [0, 0, 0, 1],
     });
     const pixel = new Uint8Array(4);
-    gl.readPixels(8, 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    gl.readPixels(8, 12, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
     backend!.dispose();
     const foreignPreserved = gl.isFramebuffer(foreign);
     gl.deleteFramebuffer(foreign);
     return { drew, pixel: [...pixel], foreignPreserved, error: gl.getError() };
   });
   expect(proof).toEqual({ drew: true, pixel: [255, 0, 0, 255], foreignPreserved: true, error: 0 });
+});
+
+test('keeps adjacent ground edges watertight across a chunk boundary at high zoom', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const pixels = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    for (const [id, x, width, origin] of [
+      ['left', 15, 1, 0],
+      ['right', 0, 1, 16],
+      ['whole', 15, 2, 0],
+    ] as const) {
+      lab.backend.setChunk(id, {
+        ...lab.chunk([], origin),
+        ground: [{ rectangles: new Float32Array([x, -1, width, 2]), color: [1, 1, 1, 0.5] }],
+      });
+    }
+    const camera = lab.camera('plan', 3891, 16 - 0.531494140625 / 3891);
+    return [['whole'], ['left', 'right'], ['right', 'left']].map((ids) => {
+      lab.backend.draw(lab.frame(camera, ids));
+      return lab.pixel(64, 64);
+    });
+  });
+  expect(pixels).toEqual(Array.from({ length: 3 }, () => [188, 188, 188, 255]));
 });
