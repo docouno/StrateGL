@@ -86,6 +86,23 @@ function packEndpoints(
   data[offset + 9 + axis] = localEnd - data[offset + 3 + axis]!;
 }
 
+// Cancel the isometric viewing direction in Float64 before GPU conversion.
+function packDirection(
+  data: Float32Array,
+  offset: number,
+  du: number,
+  dv: number,
+  dz: number,
+): void {
+  const diagonal = du - dv;
+  const mean = 0.5 * (du + dv);
+  const vertical = mean - ISO_HEIGHT * dz;
+  const scale = Math.max(Math.abs(diagonal), Math.abs(mean), Math.abs(vertical)) || 1;
+  data[offset] = diagonal / scale;
+  data[offset + 1] = mean / scale;
+  data[offset + 2] = vertical / scale;
+}
+
 function decode(value: number): number {
   return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
 }
@@ -376,14 +393,18 @@ export class WebGLRenderer {
               anchor,
             );
           }
-          data[j + 12 + axis] = end - start;
-          data[j + 15 + axis] = rows[i + 6 + axis]!;
-          data[j + 18 + axis] = rows[i + 9 + axis]!;
         }
+        const du = rows[i + 3]! - rows[i]!;
+        const dv = rows[i + 4]! - rows[i + 1]!;
+        const dz = rows[i + 5]! - rows[i + 2]!;
+        packDirection(data, j + 12, du, dv, dz);
+        packDirection(data, j + 15, rows[i + 6]!, rows[i + 7]!, rows[i + 8]!);
+        packDirection(data, j + 18, rows[i + 9]!, rows[i + 10]!, rows[i + 11]!);
         const prefix = rows[i + 12]!;
         data[j + 21] = prefix;
         data[j + 22] = prefix - data[j + 21]!;
-        data[j + 23] = Number(t0 > 0) + 2 * Number(t1 < 1);
+        const axial = dz === 0 && (du === 0) !== (dv === 0);
+        data[j + 23] = Number(t0 > 0) + 2 * Number(t1 < 1) + 4 * Number(axial);
       }
       const mesh = this.mesh(data, stride);
       this.attribute(0, 3, stride, cutOffset, 1);

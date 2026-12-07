@@ -139,11 +139,6 @@ void main() {
 const lineGeometry = `
 vec2 perpendicular(vec2 v) { return vec2(-v.y, v.x); }
 
-vec2 direction(vec2 v) {
-  float size = length(v);
-  return size > 0.0 ? v / size : vec2(0.0);
-}
-
 vec2 divider(vec2 along, vec2 neighbor) {
   vec2 sum = along + neighbor;
   // A vanishing projected neighbor or a reversal makes a butt endpoint.
@@ -179,7 +174,7 @@ layout(location=0) in vec3 a_start;
 layout(location=1) in vec3 a_end;
 layout(location=2) in vec3 a_prev;
 layout(location=3) in vec3 a_next;
-layout(location=4) in vec3 a_path; // prefix high/low words, cut-end bit mask
+layout(location=4) in vec3 a_path; // prefix high/low words, two cut bits and the axial bit
 layout(location=5) in vec3 a_spanDirection;
 layout(location=6) in vec3 a_spanStart;
 layout(location=7) in vec3 a_spanEnd;
@@ -226,10 +221,15 @@ float prefixPhase(float steps) {
   return mod((float(high) / WORD) * u_dashPeriod + fraction, u_dashPeriod);
 }
 
-// Collinear sections and their neighbor descriptors can have different lengths.
-vec3 axisDirection(vec3 v) {
-  float largest = max(max(abs(v.x), abs(v.y)), abs(v.z));
-  return largest > 0.0 ? v / largest : vec3(0.0);
+// The input contains the two ground diagonals and the isometric vertical.
+vec2 planDelta(vec3 v) {
+  return vec2(v.y + 0.5 * v.x, v.y - 0.5 * v.x);
+}
+
+vec2 lineDirection(vec3 v) {
+  vec2 projected = u_iso ? v.xz : planDelta(v);
+  float largest = max(abs(projected.x), abs(projected.y));
+  return largest > 0.0 ? normalize(projected / largest) : vec2(0.0);
 }
 
 // Subtract the projected height before rounding camera-relative coordinates.
@@ -274,10 +274,9 @@ float joinExtent(vec2 cut, vec2 along, float radius) {
 void main() {
   vec2 sectionStart = projectPoint(linePoint(a_start, a_cutStartLow));
   vec2 sectionEnd = projectPoint(linePoint(a_end, a_cutEndLow));
-  vec3 axis = axisDirection(a_spanDirection);
-  v_direction = direction(projectDelta(axis));
-  v_startDivider = divider(v_direction, direction(projectDelta(axisDirection(a_prev))));
-  v_endDivider = divider(v_direction, direction(projectDelta(axisDirection(a_next))));
+  v_direction = lineDirection(a_spanDirection);
+  v_startDivider = divider(v_direction, lineDirection(a_prev));
+  v_endDivider = divider(v_direction, lineDirection(a_next));
   float aa = length(u_cssPerPixel);
   float radius = u_width * 0.5 + aa;
   LinePoint first = linePoint(a_spanStart, a_spanStartLow);
@@ -285,7 +284,7 @@ void main() {
   v_runStart = projectPoint(first);
   v_runEnd = projectPoint(last);
   v_reference = vec3(sectionStart, 0.0);
-  bool axial = axis.z == 0.0 && ((axis.x == 0.0) != (axis.y == 0.0));
+  bool axial = (int(a_path.z) & 4) != 0;
   if (!axial && any(notEqual(v_runStart, v_runEnd)) && length(sectionStart) > length(u_css)) {
     v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd);
   }
@@ -295,8 +294,9 @@ void main() {
   }
   if (axial) {
     // All pieces shift from the true start by whole path steps before projection.
-    float steps = round(-dot(u_origin + first.high, axis.xy));
-    vec2 shift = steps * axis.xy;
+    vec2 axis = sign(planDelta(a_spanDirection));
+    float steps = round(-dot(u_origin + first.high, axis));
+    vec2 shift = steps * axis;
     vec2 anchor = first.high + shift;
     vec2 residual = first.low + sumError(first.high, shift, anchor);
     v_reference.xy = projectPoint(LinePoint(anchor, residual));

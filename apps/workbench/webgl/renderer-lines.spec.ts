@@ -561,6 +561,44 @@ test('preserves the width of a long oblique span across the viewport', async ({ 
   expect(samples).toEqual(Array(4).fill({ center: 255, outside: 0, same: true }));
 });
 
+test('preserves visible turns nearly aligned with the isometric view ray', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    lab.resize(96, 96);
+    type Point = [number, number, number];
+    const h = Math.sqrt(1.5);
+    const n = 1_000_000;
+    const a: Point = [0, 0, 0];
+    const b: Point = [n + 0.03125, n + 0.015625, n / h];
+    const c: Point = [b[0] + n - 0.01875, b[1] + n + 0.022375, b[2] + n / h];
+    const ground = ([u, v, z]: Point): Point => [u - h * z, v - h * z, 0];
+    const delta = (p: Point, q: Point) => q.map((value, axis) => value - p[axis]!);
+    const focus = ground(b);
+    const camera = lab.camera('isometric', 8192, focus[0], focus[1]);
+    function draw(id: string, start: Point, join: Point, end: Point) {
+      const rows = [
+        [...start, ...join, 0, 0, 0, ...delta(join, end), 0, 0, 1],
+        [...join, ...end, ...delta(start, join), 0, 0, 0, 0, 0, 1],
+      ];
+      lab.backend.setChunk(id, {
+        ...lab.chunk(),
+        polylines: lab.line(rows, 10, [1, 1, 1, 0.5]).polylines,
+      });
+      lab.backend.draw(lab.frame(camera, [id]));
+      return lab.image();
+    }
+    const reference = draw('ground', ground(a), focus, ground(c));
+    const actual = draw('raised', a, b, c);
+    return {
+      visible: reference.some((value, i) => i % 4 === 0 && value === 188),
+      equal: actual.every((value, i) => Math.abs(value - reference[i]!) <= 1),
+    };
+  });
+  expect(proof).toEqual({ visible: true, equal: true });
+});
+
 test('draws each side of a distant oblique cut on its own', async ({ page }) => {
   await mountRenderer(page);
   const owners = await page.evaluate(async () => {
