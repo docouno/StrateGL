@@ -234,14 +234,14 @@ float joinExtent(vec2 cut, vec2 along, float radius) {
 }
 
 // Only a nearby corner can change coverage or fold the dash phase at a cut.
-// Treat a remote corner as a straight continuation, keeping all math local.
+// A negative result marks a partition boundary with no corner in reach.
 float sectionExtension(vec3 point, vec3 axis, float distanceWorld, float cssPerWorld,
-    float radius, float aa, inout vec2 cut, inout vec2 runEnd) {
+    float reach, inout vec2 cut, inout vec2 runEnd) {
   if (distanceWorld == 0.0) return 0.0;
   float distanceCss = distanceWorld * cssPerWorld;
-  if (distanceCss > 2.0 * (joinExtent(cut, v_direction, radius) + aa)) {
-    cut = v_direction;
-    return 0.0;
+  if (distanceCss > reach) {
+    cut = vec2(0.0);
+    return -1.0;
   }
   vec3 shift = axis * distanceWorld;
   vec3 end = point + shift;
@@ -267,15 +267,17 @@ void main() {
   if (any(greaterThan(a_sectionDistances, vec2(0.0)))) {
     vec3 worldDirection = normalize(axis);
     float cssPerWorld = length(projectDelta(worldDirection));
+    float reach = 2.0 * (aa + joinExtent(v_startDivider, v_direction, radius)
+      + joinExtent(v_endDivider, v_direction, radius));
     v_extensions.x = sectionExtension(a_start, -worldDirection, a_sectionDistances.x,
-      cssPerWorld, radius, aa, v_startDivider, v_runStart);
+      cssPerWorld, reach, v_startDivider, v_runStart);
     v_extensions.y = sectionExtension(a_end, worldDirection, a_sectionDistances.y,
-      cssPerWorld, radius, aa, v_endDivider, v_runEnd);
+      cssPerWorld, reach, v_endDivider, v_runEnd);
   }
   vec2 normal = perpendicular(v_direction);
   vec2 corner = quadCorner();
   vec2 cut = corner.x == 0.0 ? v_startDivider : v_endDivider;
-  if ((corner.x == 0.0 ? v_extensions.x : v_extensions.y) > 0.0) cut = vec2(0.0);
+  if ((corner.x == 0.0 ? v_extensions.x : v_extensions.y) != 0.0) cut = vec2(0.0);
   float extension = aa + joinExtent(cut, v_direction, radius);
   float x = mix(-extension, span + extension, corner.x);
   vec2 offset = x * v_direction + (2.0 * corner.y - 1.0) * radius * normal;
@@ -327,8 +329,8 @@ void main() {
   float s = dot(atStart, along);
   // Artificial cuts own a half-open interval. Measure each cut at its shared
   // endpoint so neighboring chunks make exactly one ownership decision.
-  if ((v_extensions.x > 0.0 && s < 0.0) ||
-      (v_extensions.y > 0.0 && dot(atEnd, along) >= 0.0)) discard;
+  if ((v_extensions.x != 0.0 && s < 0.0) ||
+      (v_extensions.y != 0.0 && dot(atEnd, along) >= 0.0)) discard;
   float coverage = edge(abs(dot(atStart, normal)) - radius, normal);
   vec2 atRunStart = pixel - v_runStart;
   vec2 atRunEnd = pixel - v_runEnd;
@@ -342,7 +344,7 @@ void main() {
       2.0 * cutDistance / dot(v_startDivider, along) - v_extensions.x);
     coverage = min(coverage, bevel(atRunStart, along, v_startDivider,
       sign(dot(normal, v_startDivider)), radius));
-  } else {
+  } else if (v_extensions.x >= 0.0) {
     coverage = min(coverage, edge(-s - v_extensions.x, along));
   }
   if (dot(v_endDivider, v_endDivider) > 0.0) {
@@ -352,7 +354,7 @@ void main() {
       span + v_extensions.y + 2.0 * cutDistance / dot(v_endDivider, along));
     coverage = min(coverage, bevel(atRunEnd, along, v_endDivider,
       -sign(dot(normal, v_endDivider)), radius));
-  } else {
+  } else if (v_extensions.y >= 0.0) {
     coverage = min(coverage, edge(s - span - v_extensions.y, along));
   }
 

@@ -299,50 +299,78 @@ test('partitions a translucent corner when the chunk cut falls inside the stroke
     let revision = 0;
     const differences: number[] = [];
     let visible = true;
-    const tail = Math.fround(0.1);
-    const pivot = 16 + tail;
-    const turn = [tail, 0, 0, tail, 2, 0, 1, 0, 0, 0, 0, 0, 3 + tail];
-    for (const dashed of [false, true]) {
-      function install(id: string, origin: number, rows: number[][], extras?: number[]) {
-        const batch = lab.line(rows, 16, [1, 1, 1, 0.5]).polylines[0]!;
-        lab.backend.setChunk(id, {
-          ...lab.chunk([], origin),
-          geometryRevision: ++revision,
-          polylines: [
-            {
-              ...batch,
-              ...(dashed ? { dash: { onCss: 7, offCss: 5 } } : {}),
-              ...(extras ? { sectionDistances: new Float32Array(extras) } : {}),
-            },
-          ],
-        });
-      }
-      install('whole', 16, [[-3, 0, 0, tail, 0, 0, 0, 0, 0, 0, 1, 0, 0], turn]);
-      install('first', 0, [[13, 0, 0, 16, 0, 0, 0, 0, 0, 0, 1, 0, 0]], [0, tail]);
-      install('second', 16, [[0, 0, 0, tail, 0, 0, 0, 0, 0, 0, 1, 0, 3], turn], [3, 0, 0, 0]);
-      for (const mode of ['plan', 'isometric'] as const) {
-        for (const dpr of [1, 2]) {
-          lab.resize(128, 128, dpr);
-          const pitch = 14.2;
-          const camera = lab.camera(
-            mode,
-            mode === 'plan' ? pitch : 2 * pitch,
-            pivot + 0.5 / pitch,
-            0.5 / pitch,
-          );
-          lab.backend.draw(lab.frame(camera, ['whole']));
-          const reference = lab.image();
-          visible &&= reference.some((value, i) => i % 4 === 0 && value === 188);
-          for (const ids of [
-            ['first', 'second'],
-            ['second', 'first'],
-          ]) {
-            lab.backend.draw(lab.frame(camera, ids));
-            differences.push(
-              lab
-                .image()
-                .reduce((max, value, i) => Math.max(max, Math.abs(value - reference[i]!)), 0),
+    for (const reverse of [false, true]) {
+      // The forward fixture puts a fractional true endpoint on the adjoining grid.
+      // The reverse fixture places a dash transition in the outgoing half of the join.
+      const tail = reverse ? 0.125 : Math.fround(0.1);
+      const beforeCut = reverse ? 2.875 : 3;
+      const vertical = reverse ? 3 : 2;
+      const routeLength = beforeCut + tail + vertical;
+      const pivot = 16 + tail;
+      const turn = [tail, 0, 0, tail, vertical, 0, 1, 0, 0, 0, 0, 0, beforeCut + tail];
+      for (const dashed of [false, true]) {
+        function install(id: string, origin: number, rows: number[][], extras?: number[]) {
+          const oriented = reverse
+            ? rows
+                .map((row) => {
+                  const length = Math.hypot(row[3]! - row[0]!, row[4]! - row[1]!);
+                  return [
+                    ...row.slice(3, 6),
+                    ...row.slice(0, 3),
+                    ...row.slice(9, 12).map((v) => -v),
+                    ...row.slice(6, 9).map((v) => -v),
+                    routeLength - row[12]! - length,
+                  ];
+                })
+                .reverse()
+            : rows;
+          const distances = reverse ? extras?.slice().reverse() : extras;
+          const batch = lab.line(oriented, 16, [1, 1, 1, 0.5]).polylines[0]!;
+          lab.backend.setChunk(id, {
+            ...lab.chunk([], origin),
+            geometryRevision: ++revision,
+            polylines: [
+              {
+                ...batch,
+                ...(dashed ? { dash: { onCss: 7, offCss: 5 } } : {}),
+                ...(distances ? { sectionDistances: new Float32Array(distances) } : {}),
+              },
+            ],
+          });
+        }
+        install('whole', 16, [[-beforeCut, 0, 0, tail, 0, 0, 0, 0, 0, 0, 1, 0, 0], turn]);
+        install('first', 0, [[16 - beforeCut, 0, 0, 16, 0, 0, 0, 0, 0, 0, 1, 0, 0]], [0, tail]);
+        install(
+          'second',
+          16,
+          [[0, 0, 0, tail, 0, 0, 0, 0, 0, 0, 1, 0, beforeCut], turn],
+          [beforeCut, 0, 0, 0],
+        );
+        for (const mode of ['plan', 'isometric'] as const) {
+          for (const dpr of [1, 2]) {
+            lab.resize(128, 128, dpr);
+            const pitch = reverse ? 17.75 : 14.2;
+            const offset = (reverse ? -0.5 : 0.5) / pitch;
+            const camera = lab.camera(
+              mode,
+              mode === 'plan' ? pitch : 2 * pitch,
+              pivot + offset,
+              offset,
             );
+            lab.backend.draw(lab.frame(camera, ['whole']));
+            const reference = lab.image();
+            visible &&= reference.some((value, i) => i % 4 === 0 && value === 188);
+            for (const ids of [
+              ['first', 'second'],
+              ['second', 'first'],
+            ]) {
+              lab.backend.draw(lab.frame(camera, ids));
+              differences.push(
+                lab
+                  .image()
+                  .reduce((max, value, i) => Math.max(max, Math.abs(value - reference[i]!)), 0),
+              );
+            }
           }
         }
       }
