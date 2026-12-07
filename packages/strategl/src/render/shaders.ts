@@ -181,6 +181,7 @@ layout(location=2) in vec3 a_prev;
 layout(location=3) in vec3 a_next;
 layout(location=4) in float a_prefix;
 layout(location=6) in vec2 a_sectionDistances;
+layout(location=7) in vec3 a_spanDirection;
 uniform float u_width;
 uniform vec2 u_cssPerPixel;
 uniform float u_dashPeriod;
@@ -248,12 +249,19 @@ float sectionExtension(vec3 point, vec3 axis, float distanceWorld, float cssPerW
   return distanceCss;
 }
 
+// A real corner can be stored directly in one chunk and reconstructed from a
+// clipped section in another. Give their half-open join the same subpixel grid.
+vec2 joinPosition(vec2 p) {
+  return round(p / u_cssPerPixel * 256.0) * (u_cssPerPixel / 256.0);
+}
+
 void main() {
   vec2 delta = projectDelta(a_end - a_start);
   float span = length(delta);
   v_start = projectPosition(a_start);
   vec2 sectionEnd = projectPosition(a_end);
-  vec3 axis = axisDirection(a_end - a_start);
+  vec3 axis = axisDirection(any(notEqual(a_spanDirection, vec3(0.0)))
+    ? a_spanDirection : a_end - a_start);
   v_direction = direction(projectDelta(axis));
   v_startDivider = divider(v_direction, direction(projectDelta(axisDirection(a_prev))));
   v_endDivider = divider(v_direction, direction(projectDelta(axisDirection(a_next))));
@@ -273,11 +281,13 @@ void main() {
     v_extensions.y = sectionExtension(a_end, worldDirection, a_sectionDistances.y,
       cssPerWorld, reach, v_endDivider, v_runEnd);
   }
+  v_runStart = joinPosition(v_runStart);
+  v_runEnd = joinPosition(v_runEnd);
   vec2 normal = perpendicular(v_direction);
   vec2 corner = quadCorner();
   vec2 cut = corner.x == 0.0 ? v_startDivider : v_endDivider;
   // Terminate both quads at the cut. Rasterization gives the shared edge one
-  // owner even when the two local directions differ by a rounding error.
+  // owner when both sections use the same span direction.
   bool sliced = (corner.x == 0.0 ? a_sectionDistances.x : a_sectionDistances.y) > 0.0;
   float extension = sliced ? 0.0 : aa + joinExtent(cut, v_direction, radius);
   vec2 anchor = corner.x == 0.0 ? v_start : sectionEnd;

@@ -28,6 +28,7 @@ interface GroundMesh extends Mesh {
 interface LineMesh extends GroundMesh {
   source: PolylineBatch;
   sectionDistances: WebGLBuffer | null;
+  spanDirections: WebGLBuffer | null;
 }
 
 interface TemplateMesh {
@@ -287,6 +288,19 @@ export class WebGLRenderer {
     return { vao, buffer, count: data.length / stride };
   }
 
+  private lineStream(
+    data: Float32Array | undefined,
+    location: number,
+    size: number,
+  ): WebGLBuffer | null {
+    if (!data) {
+      return null;
+    }
+    const buffer = this.upload(this.gl.ARRAY_BUFFER, data, this.gl.STATIC_DRAW);
+    this.attribute(location, size, size, 0, 1);
+    return buffer;
+  }
+
   private lineMeshes(lines: readonly PolylineBatch[]): LineMesh[] {
     return lines.map((source) => {
       const mesh = this.mesh(source.segments, SEGMENT_STRIDE);
@@ -294,13 +308,13 @@ export class WebGLRenderer {
         this.attribute(i, 3, SEGMENT_STRIDE, i * 3, 1);
       }
       this.attribute(4, 1, SEGMENT_STRIDE, 12, 1);
-      const sectionDistances = source.sectionDistances
-        ? this.upload(this.gl.ARRAY_BUFFER, source.sectionDistances, this.gl.STATIC_DRAW)
-        : null;
-      if (sectionDistances) {
-        this.attribute(6, 2, 2, 0, 1);
-      }
-      return { ...mesh, source, sectionDistances, color: premultiply(source.color) };
+      return {
+        ...mesh,
+        source,
+        color: premultiply(source.color),
+        sectionDistances: this.lineStream(source.sectionDistances, 6, 2),
+        spanDirections: this.lineStream(source.spanDirections, 7, 3),
+      };
     });
   }
 
@@ -316,6 +330,9 @@ export class WebGLRenderer {
     for (const line of lines) {
       if (line.sectionDistances) {
         this.resources.remove(line.sectionDistances);
+      }
+      if (line.spanDirections) {
+        this.resources.remove(line.spanDirections);
       }
     }
   }
@@ -475,6 +492,9 @@ export class WebGLRenderer {
         gl.uniform1f(u.u_width, Math.max(1, width * (widthUnit === 'world' ? pitch : 1)));
         if (!mesh.sectionDistances) {
           gl.vertexAttrib2f(6, 0, 0);
+        }
+        if (!mesh.spanDirections) {
+          gl.vertexAttrib3f(7, 0, 0, 0);
         }
         const on = dash?.onCss ?? 0;
         const off = dash?.offCss ?? 0;

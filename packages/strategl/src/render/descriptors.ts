@@ -147,11 +147,27 @@ function checkGround(batch: GroundBatch): void {
 }
 
 export function checkLines(batches: readonly PolylineBatch[]): void {
-  for (const { segments, sectionDistances, width, widthUnit, color, dash } of batches) {
+  for (const {
+    segments,
+    sectionDistances,
+    spanDirections,
+    width,
+    widthUnit,
+    color,
+    dash,
+  } of batches) {
     checkArray(segments, SEGMENT_STRIDE, 'line segment');
+    const count = segments.length / SEGMENT_STRIDE;
+    if (spanDirections) {
+      requireCondition(
+        spanDirections.length === count * 3,
+        'Expected one span direction per segment',
+      );
+      checkArray(spanDirections, 3, 'span direction');
+    }
     if (sectionDistances) {
       requireCondition(
-        sectionDistances.length === (segments.length / SEGMENT_STRIDE) * 2,
+        sectionDistances.length === count * 2,
         'Expected two section distances per segment',
       );
       for (const distance of sectionDistances) {
@@ -181,6 +197,14 @@ export function checkLines(batches: readonly PolylineBatch[]): void {
             segments[i + 2]! !== segments[i + 5]!),
         'Invalid segment length or endpoints',
       );
+      if (spanDirections) {
+        const j = (i / SEGMENT_STRIDE) * 3;
+        const forward =
+          spanDirections[j]! * (segments[i + 3]! - segments[i]!) +
+          spanDirections[j + 1]! * (segments[i + 4]! - segments[i + 1]!) +
+          spanDirections[j + 2]! * (segments[i + 5]! - segments[i + 2]!);
+        requireCondition(forward > 0, 'Span direction must point along the section');
+      }
     }
   }
 }

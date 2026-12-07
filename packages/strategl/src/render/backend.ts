@@ -54,6 +54,12 @@ export interface PolylineBatch {
    * then describe neighbors at the true ends. Omit for complete spans.
    */
   readonly sectionDistances?: Float32Array;
+  /**
+   * Per row: the original span's forward world direction (du,dv,dz), before cutting
+   * or rounding its endpoints. Reuse this vector on all pieces and as the neighbor
+   * direction at adjacent joins. Omit to derive the direction from the local endpoints.
+   */
+  readonly spanDirections?: Float32Array;
   readonly width: number;
   readonly widthUnit: 'css' | 'world';
   readonly color: SrgbColor;

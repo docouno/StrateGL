@@ -382,9 +382,7 @@ test('partitions a translucent corner when the chunk cut falls inside the stroke
   expect(proof.error).toBe(0);
 });
 
-test('validates, retains and releases optional section distances on overlay edits', async ({
-  page,
-}) => {
+test('validates, retains and releases optional line streams on overlay edits', async ({ page }) => {
   await mountRenderer(page);
   const proof = await page.evaluate(async () => {
     const lab = window.renderLab;
@@ -394,18 +392,36 @@ test('validates, retains and releases optional section distances on overlay edit
     lab.reset();
     lab.backend.setOverlay('a', {
       revision: 0,
-      polylines: [{ ...batch, sectionDistances: new Float32Array([0, 0.125]) }],
+      polylines: [
+        {
+          ...batch,
+          sectionDistances: new Float32Array([0, 0.125]),
+          spanDirections: new Float32Array([1, 0, 0]),
+        },
+      ],
     });
     const writes = lab.trace.writes.map((w) => w.bytes);
     const created = [...lab.trace.created];
     const camera = lab.camera('plan', 12);
     lab.backend.draw(lab.frame(camera, ['a']));
     lab.reset();
-    const rejected = [[0], [1, -1], [0, Infinity], [NaN, 0]].map((values) => {
+    const invalid = [
+      ...[[0], [1, -1], [0, Infinity], [NaN, 0]].map((values) => ({
+        sectionDistances: new Float32Array(values),
+      })),
+      ...[
+        [1, 0],
+        [0, 0, 0],
+        [-1, 0, 0],
+        [1, NaN, 0],
+        [Infinity, 0, 0],
+      ].map((values) => ({ spanDirections: new Float32Array(values) })),
+    ];
+    const rejected = invalid.every((stream) => {
       try {
         lab.backend.setOverlay('a', {
           revision: 1,
-          polylines: [{ ...batch, sectionDistances: new Float32Array(values) }],
+          polylines: [{ ...batch, ...stream }],
         });
         return false;
       } catch (error) {
@@ -425,8 +441,8 @@ test('validates, retains and releases optional section distances on overlay edit
     };
   });
   expect(proof).toEqual({
-    writes: [52, 8],
-    rejected: [true, true, true, true],
+    writes: [52, 8, 12],
+    rejected: true,
     stable: 0,
     released: true,
     error: 0,
@@ -493,4 +509,138 @@ test('covers an oblique cut exactly once across two chunk-local coordinate syste
     };
   });
   expect(proof).toEqual({ whole: 188, forward: 188, reverse: 188, owners: [0, 188] });
+});
+
+test('uses the original slope on both sides of oblique joins and grid cuts', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    await lab.ready;
+    type Point = readonly [number, number];
+    const origin = 1_000_000;
+    const eps = 1 / 4096;
+    const cutPath: Point[] = [
+      [4 + eps, 12],
+      [28 + eps, 20],
+    ];
+    const bentPath: Point[] = [
+      [112, -8 / 3],
+      [120, 0],
+      [120 - 8 / 3, 8],
+    ];
+    let revision = 0;
+    let visible = true;
+    let maxDifference = 0;
+    const cornerPath: Point[] = [
+      [8 + eps, -8 / 3],
+      [16 + eps, 0],
+      [16 + eps - 8 / 3, 8],
+    ];
+    for (const [original, centerU, centerV, zoom, dpr] of [
+      [cutPath, 16, 16, 32, 2],
+      [bentPath, 120, 0, 8, 1],
+      [cornerPath, 16 + eps, 0, 8, 1],
+    ] as const) {
+      for (const reverse of [false, true]) {
+        const points = reverse ? original.slice().reverse() : original;
+        const directions = points
+          .slice(1)
+          .map((b, i) => [b[0] - points[i]![0], b[1] - points[i]![1], 0]);
+        const whole: string[] = [];
+        const pieces: string[] = [];
+        let prefix = 0;
+        for (const [i, dir] of directions.entries()) {
+          const a = points[i]!;
+          const length = Math.hypot(...dir);
+          const install = (
+            ids: string[],
+            lo: number,
+            hi: number,
+            ou: number,
+            ov: number,
+            clip: boolean,
+          ) => {
+            const id = (ids === whole ? 'span' : 'piece') + ids.length;
+            ids.push(id);
+            const row = [
+              a[0] + lo * dir[0]! - ou,
+              a[1] + lo * dir[1]! - ov,
+              0,
+              a[0] + hi * dir[0]! - ou,
+              a[1] + hi * dir[1]! - ov,
+              0,
+              ...(directions[i - 1] ?? [0, 0, 0]),
+              ...(directions[i + 1] ?? [0, 0, 0]),
+              prefix + lo * length,
+            ];
+            const batch = lab.line([row], 16, [1, 1, 1, 0.5]).polylines[0]!;
+            lab.backend.setChunk(id, {
+              ...lab.chunk([], origin + ou, -origin + ov),
+              geometryRevision: ++revision,
+              polylines: [
+                {
+                  ...batch,
+                  spanDirections: new Float32Array(dir),
+                  ...(clip
+                    ? { sectionDistances: new Float32Array([lo * length, (1 - hi) * length]) }
+                    : {}),
+                },
+              ],
+            });
+          };
+          install(whole, 0, 1, original === cutPath ? 128 : Math.floor(centerU), 0, false);
+          const cuts = [0, 1];
+          for (const axis of [0, 1] as const) {
+            const b = points[i + 1]![axis];
+            const lower = Math.min(a[axis], b);
+            const upper = Math.max(a[axis], b);
+            for (let grid = 16 * (Math.floor(lower / 16) + 1); grid < upper; grid += 16) {
+              cuts.push((grid - a[axis]) / dir[axis]!);
+            }
+          }
+          cuts.sort((a, b) => a - b);
+          for (let j = 1; j < cuts.length; j++) {
+            const lo = cuts[j - 1]!,
+              hi = cuts[j]!,
+              mid = (lo + hi) / 2;
+            install(
+              pieces,
+              lo,
+              hi,
+              16 * Math.floor((a[0] + mid * dir[0]!) / 16),
+              16 * Math.floor((a[1] + mid * dir[1]!) / 16),
+              cuts.length > 2,
+            );
+          }
+          prefix += length;
+        }
+        for (const mode of ['plan', 'isometric'] as const) {
+          lab.resize(96, 96, dpr);
+          const camera = lab.camera(
+            mode,
+            mode === 'plan' ? zoom : 2 * zoom,
+            origin + centerU - 0.5 / zoom,
+            -origin + centerV - 0.5 / zoom,
+          );
+          lab.backend.draw(lab.frame(camera, whole));
+          const reference = lab.image();
+          visible &&= reference.some((value, i) => i % 4 === 0 && value === 188);
+          for (const ids of [pieces, pieces.slice().reverse()]) {
+            lab.backend.draw(lab.frame(camera, ids));
+            const actual = lab.image();
+            for (let channel = 0; channel < actual.length; channel++) {
+              maxDifference = Math.max(
+                maxDifference,
+                Math.abs(actual[channel]! - reference[channel]!),
+              );
+            }
+          }
+        }
+      }
+    }
+    return { visible, maxDifference, error: lab.gl.getError() };
+  });
+  expect(proof.visible).toBe(true);
+  expect(proof.maxDifference).toBeLessThanOrEqual(1);
+  expect(proof.error).toBe(0);
 });
