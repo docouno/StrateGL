@@ -1,0 +1,51 @@
+import type { Attributes, Scalar } from './model.js';
+
+const structuralKeys = new Set([
+  'id',
+  'entityId',
+  'containerId',
+  'fragmentId',
+  'logicalContainerId',
+  'spatialHostId',
+  'parent',
+  'parentId',
+  'role',
+  'kind',
+  'footprint',
+  'spanU',
+  'spanV',
+  'u',
+  'v',
+  'z',
+  'baseZ',
+  'heightEnvelope',
+  'ports',
+  'portId',
+  'source',
+  'target',
+]);
+
+export function checkAttribute(key: string, value: Scalar): void {
+  if (typeof key !== 'string' || key.length === 0 || structuralKeys.has(key)) {
+    throw new Error(`Invalid attribute key: ${key}`);
+  }
+  checkScalar(key, value);
+}
+
+function checkScalar(key: string, value: Scalar): void {
+  if (typeof value !== 'string' && typeof value !== 'boolean' && !Number.isFinite(value)) {
+    throw new Error(`Invalid scalar for ${key}`);
+  }
+}
+
+export function copyAttributes(input: Attributes = {}, metadata = false): Record<string, Scalar> {
+  const entries = Object.entries(input);
+  for (const [key, value] of entries) {
+    if (metadata) {
+      checkScalar(key, value);
+    } else {
+      checkAttribute(key, value);
+    }
+  }
+  return Object.fromEntries(entries);
+}
