@@ -5,6 +5,7 @@ WEBGL_ARTIFACTS_DIR ?= .artifacts/webgl
 
 .PHONY: test-webgl
 test-webgl:
+	@$(MAKE) --no-print-directory build package=strategl
 	@mkdir -p "$(WEBGL_ARTIFACTS_DIR)"
 	@set -eu; \
 		results=$$(mktemp -d "$(abspath $(WEBGL_ARTIFACTS_DIR))/run.XXXXXXXX"); \
@@ -14,6 +15,10 @@ test-webgl:
 			--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/node_modules,dst=/workspace/apps/workbench/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/webgl,dst=/workspace/apps/workbench/webgl,readonly" \
+			--mount "type=bind,src=$(CURDIR)/packages/strategl/dist,dst=/workspace/packages/strategl/dist,readonly" \
+			--mount "type=bind,src=$(CURDIR)/packages/strategl/package.json,dst=/workspace/packages/strategl/package.json,readonly" \
 			--mount "type=bind,src=$$results,dst=/test-results" \
 			--workdir /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" \
-			node node_modules/@playwright/test/cli.js test --config webgl/playwright.config.ts --output /test-results/output
+			sh -ec 'node node_modules/typescript/bin/tsc -p webgl/types && \
+				node node_modules/typescript/bin/tsc -p webgl/types/tsconfig.browser.json && \
+				node node_modules/@playwright/test/cli.js test --config webgl/playwright.config.ts --output /test-results/output'

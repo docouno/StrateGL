@@ -1,3 +1,4 @@
+import { finite } from '../finite.js';
 import { checkChunkCount } from './chunk-count.js';
 import { copyAttributes } from './attributes.js';
 import { groundColumns, objectColumns, sectionColumns } from './columns.js';
@@ -6,7 +7,7 @@ import { axisRange, boundary, cellAt, checkOrigin, local, positiveEnd, slices } 
 import type { EdgeEnd, Node, PlacedScene, Port } from './model.js';
 import { preparePath, type PathSegment } from './path.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from './snapshot.js';
-import { finite, indexScene, uint32 } from './validation.js';
+import { indexScene, uint32 } from './validation.js';
 
 interface DraftChunk {
   cellU: number;

@@ -1,0 +1,306 @@
+import type { Bounds } from '../layout/snapshot.js';
+import { finite } from '../finite.js';
+import {
+  checkBounds,
+  intersects,
+  ISO_HEIGHT,
+  nonnegative,
+  type ScreenPoint,
+  type ViewMode,
+  type WorldPoint,
+} from './geometry.js';
+
+export interface CameraPose {
+  readonly centerU: number;
+  readonly centerV: number;
+  /** CSS pixels across one tile in the current view. */
+  readonly zoom: number;
+}
+
+export interface ViewportCameraOptions extends Partial<CameraPose> {
+  readonly mode?: ViewMode;
+  readonly widthCss?: number;
+  readonly heightCss?: number;
+  readonly invalidate?: () => void;
+  readonly now?: () => number;
+}
+
+export interface FitOptions {
+  readonly paddingCss?: number;
+  readonly durationMs?: number;
+}
+
+export interface ViewportCamera extends CameraPose {
+  readonly mode: ViewMode;
+  readonly widthCss: number;
+  readonly heightCss: number;
+  project(u: number, v: number, z: number, out: ScreenPoint): ScreenPoint;
+  unproject(x: number, y: number, z: number, out: WorldPoint): WorldPoint;
+  cellPitchCss(extent?: number): number;
+  intersectsBounds(bounds: Bounds, marginCss?: number): boolean;
+  setViewMode(mode: ViewMode): void;
+  resize(widthCss: number, heightCss: number): void;
+  /** Move the content by this screen-space delta in CSS pixels. */
+  panBy(dxCss: number, dyCss: number): void;
+  zoomAt(xCss: number, yCss: number, factor: number): void;
+  flyTo(target: CameraPose, durationMs?: number): void;
+  fitBounds(bounds: Bounds, options?: FitOptions): void;
+  setReducedMotion(reduce: boolean): void;
+  advance(nowMs: number): boolean;
+}
+
+const MIN_PLAN = 1 / 256;
+const MAX_PLAN = 4096;
+
+function clampPlan(scale: number): number {
+  return Math.min(MAX_PLAN, Math.max(MIN_PLAN, scale));
+}
+
+function checkMode(mode: ViewMode): ViewMode {
+  if (mode !== 'isometric' && mode !== 'plan') {
+    throw new RangeError('Invalid view mode');
+  }
+  return mode;
+}
+
+function positive(value: number, field: string): number {
+  if (finite(value, field) <= 0) {
+    throw new RangeError(`Expected positive ${field}`);
+  }
+  return value;
+}
+
+function toPlan(zoom: number, mode: ViewMode): number {
+  return clampPlan(positive(zoom, 'zoom') * (mode === 'plan' ? 1 : 0.5));
+}
+
+function lerp(from: number, to: number, t: number): number {
+  return Math.sign(from) === Math.sign(to) ? from + (to - from) * t : (1 - t) * from + t * to;
+}
+
+interface Flight {
+  start: number;
+  duration: number;
+  fromU: number;
+  fromV: number;
+  fromPlan: number;
+  toU: number;
+  toV: number;
+  toPlan: number;
+}
+
+export function createViewportCamera(options: ViewportCameraOptions = {}): ViewportCamera {
+  let mode = checkMode(options.mode ?? 'isometric');
+  // Reuse numeric fields so a flight sample can update the pose in place.
+  const pose = {
+    centerU: finite(options.centerU ?? 0, 'centerU'),
+    centerV: finite(options.centerV ?? 0, 'centerV'),
+    planZoom: toPlan(options.zoom ?? (mode === 'plan' ? 32 : 64), mode),
+  };
+  let width = nonnegative(options.widthCss ?? 0, 'widthCss'),
+    height = nonnegative(options.heightCss ?? 0, 'heightCss');
+  const invalidate = options.invalidate ?? (() => {});
+  const now = options.now ?? (() => performance.now());
+  let reduced = false;
+  let flight: Flight | null = null;
+
+  function advance(time: number): boolean {
+    finite(time, 'nowMs');
+    if (!flight) {
+      return false;
+    }
+    const t = Math.max(0, (time - flight.start) / flight.duration);
+    if (t >= 1) {
+      pose.centerU = flight.toU;
+      pose.centerV = flight.toV;
+      pose.planZoom = flight.toPlan;
+      flight = null;
+      return false;
+    }
+    const s = t * t * (3 - 2 * t);
+    pose.centerU = lerp(flight.fromU, flight.toU, s);
+    pose.centerV = lerp(flight.fromV, flight.toV, s);
+    pose.planZoom = flight.fromPlan * (flight.toPlan / flight.fromPlan) ** s;
+    return true;
+  }
+
+  function transitionTo(u: number, v: number, targetPlan: number | null, durationMs: number): void {
+    finite(u, 'centerU');
+    finite(v, 'centerV');
+    nonnegative(durationMs, 'durationMs');
+    const time = finite(now(), 'nowMs');
+    const previousU = pose.centerU,
+      previousV = pose.centerV,
+      previousScale = pose.planZoom;
+    advance(time);
+    const scale = targetPlan ?? pose.planZoom;
+    flight = null;
+    if (u !== pose.centerU || v !== pose.centerV || scale !== pose.planZoom) {
+      if (reduced || durationMs === 0) {
+        pose.centerU = u;
+        pose.centerV = v;
+        pose.planZoom = scale;
+      } else {
+        flight = {
+          start: time,
+          duration: durationMs,
+          fromU: pose.centerU,
+          fromV: pose.centerV,
+          fromPlan: pose.planZoom,
+          toU: u,
+          toV: v,
+          toPlan: scale,
+        };
+      }
+    }
+    if (
+      flight ||
+      previousU !== pose.centerU ||
+      previousV !== pose.centerV ||
+      previousScale !== pose.planZoom
+    ) {
+      invalidate();
+    }
+  }
+
+  // dx, dy are changes of focus in projected ground coordinates at unit plan scale.
+  function moveFocus(dx: number, dy: number, scale: number): void {
+    const u = finite(pose.centerU + (mode === 'plan' ? dx : dy + dx / 2), 'centerU');
+    const v = finite(pose.centerV + (mode === 'plan' ? dy : dy - dx / 2), 'centerV');
+    flight = null;
+    if (u === pose.centerU && v === pose.centerV && scale === pose.planZoom) {
+      return;
+    }
+    pose.centerU = u;
+    pose.centerV = v;
+    pose.planZoom = scale;
+    invalidate();
+  }
+
+  return {
+    get mode() {
+      return mode;
+    },
+    get centerU() {
+      return pose.centerU;
+    },
+    get centerV() {
+      return pose.centerV;
+    },
+    get zoom() {
+      return mode === 'plan' ? pose.planZoom : 2 * pose.planZoom;
+    },
+    get widthCss() {
+      return width;
+    },
+    get heightCss() {
+      return height;
+    },
+    project(u, v, z, out) {
+      const a = finite(u, 'u') - pose.centerU,
+        b = finite(v, 'v') - pose.centerV;
+      nonnegative(z, 'z');
+      const x = finite(width / 2 + pose.planZoom * (mode === 'plan' ? a : a - b), 'screen x');
+      const y = finite(
+        height / 2 + pose.planZoom * (mode === 'plan' ? b : a / 2 + b / 2 - ISO_HEIGHT * z),
+        'screen y',
+      );
+      out.x = x;
+      out.y = y;
+      return out;
+    },
+    unproject(x, y, z, out) {
+      const dx = (finite(x, 'x') - width / 2) / pose.planZoom,
+        dy = (finite(y, 'y') - height / 2) / pose.planZoom;
+      nonnegative(z, 'z');
+      const groundY = mode === 'plan' ? dy : dy + ISO_HEIGHT * z;
+      const u = finite(pose.centerU + (mode === 'plan' ? dx : groundY + dx / 2), 'u');
+      const v = finite(pose.centerV + (mode === 'plan' ? dy : groundY - dx / 2), 'v');
+      out.u = u;
+      out.v = v;
+      out.z = mode === 'plan' ? 0 : z;
+      return out;
+    },
+    cellPitchCss(extent = 1) {
+      return finite(
+        nonnegative(extent, 'extent') * (pose.planZoom * (mode === 'plan' ? 1 : Math.sqrt(1.25))),
+        'cell pitch',
+      );
+    },
+    intersectsBounds(bounds, marginCss = 0) {
+      return intersects(mode, pose, width, height, bounds, marginCss);
+    },
+    setViewMode(next) {
+      if (checkMode(next) === mode) {
+        return;
+      }
+      flight = null;
+      mode = next;
+      invalidate();
+    },
+    resize(w, h) {
+      nonnegative(w, 'widthCss');
+      nonnegative(h, 'heightCss');
+      if (width === w && height === h) {
+        return;
+      }
+      width = w;
+      height = h;
+      invalidate();
+    },
+    panBy(dx, dy) {
+      moveFocus(
+        -finite(dx, 'dxCss') / pose.planZoom,
+        -finite(dy, 'dyCss') / pose.planZoom,
+        pose.planZoom,
+      );
+    },
+    zoomAt(x, y, factor) {
+      finite(x, 'xCss');
+      finite(y, 'yCss');
+      const next = clampPlan(pose.planZoom * positive(factor, 'factor'));
+      const delta = 1 / pose.planZoom - 1 / next;
+      moveFocus((x - width / 2) * delta, (y - height / 2) * delta, next);
+    },
+    flyTo(target, durationMs = 240) {
+      transitionTo(target.centerU, target.centerV, toPlan(target.zoom, mode), durationMs);
+    },
+    fitBounds(bounds, { paddingCss = 0, durationMs = 240 } = {}) {
+      checkBounds(bounds);
+      nonnegative(paddingCss, 'paddingCss');
+      nonnegative(durationMs, 'durationMs');
+      const w = width - 2 * paddingCss,
+        h = height - 2 * paddingCss;
+      if (w <= 0 || h <= 0) {
+        return;
+      }
+      const du = bounds.maxU - bounds.minU,
+        dv = bounds.maxV - bounds.minV;
+      const iso = mode === 'isometric';
+      const spanX = iso ? du + dv : du;
+      const spanY = iso ? du / 2 + dv / 2 + ISO_HEIGHT * (bounds.maxHeightZ - bounds.minZ) : dv;
+      const scale =
+        spanX === 0 && spanY === 0
+          ? null
+          : clampPlan(Math.min(spanX ? w / spanX : Infinity, spanY ? h / spanY : Infinity));
+      const lift = iso ? ISO_HEIGHT * lerp(bounds.minZ, bounds.maxHeightZ, 0.5) : 0;
+      transitionTo(
+        lerp(bounds.minU, bounds.maxU, 0.5) - lift,
+        lerp(bounds.minV, bounds.maxV, 0.5) - lift,
+        scale,
+        durationMs,
+      );
+    },
+    setReducedMotion(reduce) {
+      reduced = reduce;
+      if (reduce && flight) {
+        pose.centerU = flight.toU;
+        pose.centerV = flight.toV;
+        pose.planZoom = flight.toPlan;
+        flight = null;
+        invalidate();
+      }
+    },
+    advance,
+  };
+}
