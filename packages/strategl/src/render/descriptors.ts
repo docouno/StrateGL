@@ -36,7 +36,11 @@ interface ChunkVolumeBounds extends VolumeBounds {
   readonly originU: number;
   readonly originV: number;
   readonly originZ: number;
-  /** Two Float64 words of the absolute U + V at the local anchor. */
+  readonly worldU: number;
+  readonly worldV: number;
+  readonly worldResidualU: number;
+  readonly worldResidualV: number;
+  /** Half the world U + V, split to avoid overflow before depth rebase. */
   readonly heading: number;
   readonly headingResidual: number;
 }
@@ -309,14 +313,27 @@ export function chunkBounds(
   ]) {
     requireCondition(Number.isFinite(Math.fround(value)), 'Volume bounds exceed Float32 range');
   }
-  const chunkHeading = source.originU + source.originV;
-  const localHeading = originU + originV;
-  const heading = chunkHeading + localHeading;
+  const worldU = source.originU + originU;
+  const worldV = source.originV + originV;
+  const worldResidualU = sumError(source.originU, originU, worldU);
+  const worldResidualV = sumError(source.originV, originV, worldV);
+  const halfU = worldU / 2;
+  const halfV = worldV / 2;
+  const heading = halfU + halfV;
   const headingResidual =
-    sumError(source.originU, source.originV, chunkHeading) +
-    sumError(originU, originV, localHeading) +
-    sumError(chunkHeading, localHeading, heading);
-  return { ...bounds, originU, originV, originZ, heading, headingResidual };
+    sumError(halfU, halfV, heading) + (worldResidualU / 2 + worldResidualV / 2);
+  return {
+    ...bounds,
+    originU,
+    originV,
+    originZ,
+    worldU,
+    worldV,
+    worldResidualU,
+    worldResidualV,
+    heading,
+    headingResidual,
+  };
 }
 
 export function prepareChunk(

@@ -75,7 +75,7 @@ function depthOffset(
     return dz;
   }
   const heading = bounds.heading - base.heading + (bounds.headingResidual - base.headingResidual);
-  return ISO_HEIGHT * heading + dz;
+  return 2 * ISO_HEIGHT * heading + dz;
 }
 
 // A shared t must produce the same world point before either chunk subtracts its origin.
@@ -582,19 +582,26 @@ export class WebGLRenderer {
 
   private volumeCamera(
     u: typeof this.volumes.locations,
-    relativeU: number,
-    relativeV: number,
+    bounds: NonNullable<ChunkData['bounds']>,
+    centerU: number,
+    centerV: number,
   ): void {
-    const du = relativeU * VOLUME_CLIP_W;
-    const dv = relativeV * VOLUME_CLIP_W;
-    this.origin(u, du, dv);
-    const residualU = du - Math.fround(du);
-    const residualV = dv - Math.fround(dv);
-    this.gl.uniform2f(
-      u.u_originTail,
-      residualU - Math.fround(residualU),
-      residualV - Math.fround(residualV),
-    );
+    // Compose the chunk and instance offsets before subtracting the camera.
+    // Keep the addition residue separate so the local fraction survives even
+    // when it is below the ULP of the absolute world coordinate.
+    const du = (bounds.worldU - centerU) * VOLUME_CLIP_W;
+    const dv = (bounds.worldV - centerV) * VOLUME_CLIP_W;
+    const correctionU = bounds.worldResidualU * VOLUME_CLIP_W;
+    const correctionV = bounds.worldResidualV * VOLUME_CLIP_W;
+    const highU = Math.fround(du);
+    const highV = Math.fround(dv);
+    const lowU = du - highU;
+    const lowV = dv - highV;
+    const midU = Math.fround(lowU + correctionU);
+    const midV = Math.fround(lowV + correctionV);
+    this.gl.uniform2f(u.u_origin, highU, highV);
+    this.gl.uniform2f(u.u_originResidual, midU, midV);
+    this.gl.uniform2f(u.u_originTail, lowU - midU + correctionU, lowV - midV + correctionV);
   }
 
   private linePass(
@@ -737,17 +744,11 @@ export class WebGLRenderer {
       if (meshes.length === 0) {
         continue;
       }
-      const { source, bounds } = chunks.get(id)!;
+      const { bounds } = chunks.get(id)!;
       if (!bounds) {
         continue;
       }
-      // Resolve the shared world anchor before subtracting the camera, so
-      // opposing chunk and instance offsets cannot consume a fractional pan.
-      this.volumeCamera(
-        u,
-        source.originU + bounds.originU - centerU,
-        source.originV + bounds.originV - centerV,
-      );
+      this.volumeCamera(u, bounds, centerU, centerV);
       this.volumeAnchor(u, bounds.originU, bounds.originV, bounds.originZ);
       const shift = (depthOffset(bounds, base, iso) - center) * VOLUME_DEPTH_UNIT;
       const shiftHigh = Math.fround(shift);

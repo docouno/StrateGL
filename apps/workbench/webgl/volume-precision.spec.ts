@@ -663,12 +663,34 @@ test('keeps planar edges and isometric depth independent of chunk anchoring', as
       });
       return images[0]!.every((value, i) => value === images[1]![i]);
     });
+    const fractional = (['plan', 'isometric'] as const).flatMap((mode) =>
+      (
+        [
+          [2 ** 53, 0],
+          [0, 2 ** 53],
+          [1e308, 1e308],
+        ] as const
+      ).map((origin) => {
+        const batch = lab.volume([0.75, 0.75, 0, 1, 1, 1], [1, 1, 1, 0]);
+        const images = ([[0, 0], origin] as const).map(([u, v]) => {
+          const camera = lab.camera(mode, 64, u, v);
+          backend.setChunk('object', {
+            ...lab.chunk([{ ...batch, template: 'plane' }], u, v),
+            geometryRevision: ++revision,
+          });
+          backend.draw(lab.frame(camera, ['object']));
+          return lab.image();
+        });
+        return images[0]!.every((value, i) => value === images[1]![i]);
+      }),
+    );
     return {
       planCases,
       iso,
       overlap,
       withDistant,
       pan,
+      fractional,
       error: lab.gl.getError(),
     };
   });
@@ -683,6 +705,7 @@ test('keeps planar edges and isometric depth independent of chunk anchoring', as
   expect(proof.overlap).toEqual([control, control, control, control]);
   expect(proof.withDistant).toEqual([4096, 4096, 4096]);
   expect(proof.pan).toEqual([true, true]);
+  expect(proof.fractional).toEqual([true, true, true, true, true, true]);
   expect(proof.error).toBe(0);
 });
 
