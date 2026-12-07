@@ -1,3 +1,4 @@
+import { observeSurfaceSize } from './surface-size.js';
 import type { ViewportCamera } from './camera.js';
 
 // Resolve the host type in the consumer's environment, including ES-only projects.
@@ -24,7 +25,7 @@ const controls =
 export function attachViewportNavigation(
   surface: Surface,
   camera: ViewportCamera,
-): { dispose(): void } {
+): { refreshSize(): void; dispose(): void } {
   const view = surface.ownerDocument.defaultView;
   if (!view) {
     throw new Error('Viewport requires a document with a window');
@@ -35,38 +36,6 @@ export function attachViewportNavigation(
   const media = view.matchMedia('(prefers-reduced-motion: reduce)');
   const abort = new view.AbortController();
   const options = { signal: abort.signal };
-
-  function resizeInitial(): void {
-    if (!surface.getClientRects().length) {
-      camera.resize(0, 0);
-      return;
-    }
-    const style = view!.getComputedStyle(surface);
-    const extra = style.boxSizing !== 'border-box';
-    const px = (value: string) => Number.parseFloat(value) || 0;
-    const w =
-      px(style.width) +
-      (extra
-        ? px(style.paddingLeft) +
-          px(style.paddingRight) +
-          px(style.borderLeftWidth) +
-          px(style.borderRightWidth)
-        : 0);
-    const h =
-      px(style.height) +
-      (extra
-        ? px(style.paddingTop) +
-          px(style.paddingBottom) +
-          px(style.borderTopWidth) +
-          px(style.borderBottomWidth)
-        : 0);
-    // Resolved content sizes can exclude scrollbar gutters. The untransformed
-    // offset sizes include them but round to integer pixels. Keep the fraction.
-    camera.resize(
-      surface.offsetWidth + (w - Math.round(w)),
-      surface.offsetHeight + (h - Math.round(h)),
-    );
-  }
 
   function updateMotion(): void {
     if (!disposed) {
@@ -274,23 +243,13 @@ export function attachViewportNavigation(
     event.preventDefault();
   }
 
-  const observer = new view.ResizeObserver((entries) => {
-    const size = entries[0]?.borderBoxSize[0];
-    if (disposed || !size) {
-      return;
-    }
-    const horizontal = view.getComputedStyle(surface).writingMode.startsWith('horizontal');
-    const w = horizontal ? size.inlineSize : size.blockSize;
-    const h = horizontal ? size.blockSize : size.inlineSize;
+  updateMotion();
+  const refreshSize = observeSurfaceSize(surface, view, abort.signal, (w, h) => {
     if (!w || !h) {
       resetBaselines();
     }
     camera.resize(w, h);
   });
-
-  resizeInitial();
-  updateMotion();
-  observer.observe(surface, { box: 'border-box' });
   media.addEventListener('change', updateMotion, options);
   surface.addEventListener('pointerdown', down, options);
   surface.addEventListener('pointermove', move, options);
@@ -302,12 +261,12 @@ export function attachViewportNavigation(
   surface.addEventListener('blur', clearContacts, options);
   view.addEventListener('blur', clearContacts, options);
   return {
+    refreshSize,
     dispose() {
       if (disposed) {
         return;
       }
       disposed = true;
-      observer.disconnect();
       abort.abort();
       clearContacts();
     },

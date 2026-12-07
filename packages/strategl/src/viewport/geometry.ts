@@ -72,7 +72,12 @@ export function intersects(
   const v0 = b.minV - centerV,
     v1 = b.maxV - centerV;
   if (mode === 'plan') {
-    return u0 <= halfX && u1 >= -halfX && v0 <= halfY && v1 >= -halfY;
+    return (
+      !separated(u0, 0, 0, halfX) &&
+      !separated(-u1, 0, 0, halfX) &&
+      !separated(v0, 0, 0, halfY) &&
+      !separated(-v1, 0, 0, halfY)
+    );
   }
   const bottom = ISO_HEIGHT * b.minZ,
     top = ISO_HEIGHT * b.maxHeightZ;

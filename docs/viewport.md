@@ -35,6 +35,8 @@ window.addEventListener('pagehide', (event) => {
 
 Drag to pan. Wheel zoom keeps the ground point under the cursor. A two-contact pinch tracks the moving midpoint. With the surface focused, arrow keys move the view by 48 CSS pixels along screen axes, and `+`, `=` and `-` zoom about its center. The adapter measures the full border box, including fractional sizes. Place decorative framing outside the drawing area. Translation and positive axis-aligned CSS scaling of the surface or its ancestors are supported. Each gesture uses the current visual rectangle.
 
+The adapter observes border-box resizes. It checks for a switch of writing axes when attributes on the mounted surface or its ancestors change and when the window resizes. For a style change outside those signals, such as a direct stylesheet edit that swaps the axes, call `navigation.refreshSize()`. The same call measures new styles synchronously before an immediate fit.
+
 ## Project, query and fit
 
 The center `(centerU, centerV)` lies on the ground at the middle of the viewport. For offsets `a = u - centerU`, `b = v - centerV`, add the following offsets to that middle. Screen Y increases downward.
@@ -48,7 +50,7 @@ The center `(centerU, centerV)` lies on the ground at the middle of the viewport
 
 `project(u, v, z, out)` writes into a reusable `{ x, y }` object. Supply a known world height to `unproject(x, y, z, out)` with a reusable `{ u, v, z }`. In plan view the output lies on the ground. Distances and heights use isotropic world units. `cellPitchCss(extent = 1)` gives the projected length of an axial ground step, `extent × I × sqrt(5)/4` or `extent × P`. All screen quantities use logical CSS pixels at every device pixel ratio.
 
-Pass a physical `chunk.bounds` or `fragment.bounds` directly to `intersectsBounds(bounds, marginCss = 0)`. It intersects the closed projected solid, from `minZ` to the absolute top `maxHeightZ`, with the viewport expanded by the CSS margin. A touching edge is visible. The isometric test conservatively retains contacts within floating-point roundoff. A zero-width or zero-height viewport is empty.
+Pass a physical `chunk.bounds` or `fragment.bounds` directly to `intersectsBounds(bounds, marginCss = 0)`. It intersects the closed projected solid, from `minZ` to the absolute top `maxHeightZ`, with the viewport expanded by the CSS margin. A touching edge is visible. The visibility test conservatively retains contacts within floating-point roundoff. A zero-width or zero-height viewport is empty.
 
 `fitBounds(bounds, { paddingCss, durationMs })` centers the projected box and uses the largest allowed scale that fits the available axes, subject to the zoom limits. A point keeps the current zoom. A collapsed available area leaves the camera in place. `flyTo({ centerU, centerV, zoom }, durationMs = 240)` takes zoom in the current mode. Both transitions use smoothstep time and logarithmic zoom. Duration zero or reduced motion presents the destination on the next draw. A replacement flight samples the previous flight at command time. Drag, zoom and a view change take over from the last displayed pose.
 

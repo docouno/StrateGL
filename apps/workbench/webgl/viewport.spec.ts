@@ -5,6 +5,7 @@ declare global {
   interface Window {
     camera: ViewportCamera;
     detachViewport: () => void;
+    refreshSize: () => void;
     framesDrawn: number;
   }
 }
@@ -45,6 +46,7 @@ async function mount(page: Page, mode: ViewMode = 'isometric', css = '') {
     const camera = createViewportCamera({ mode: initialMode, invalidate: loop.invalidate });
     window.camera = camera;
     const nav = attachViewportNavigation(document.getElementById('surface')!, camera);
+    window.refreshSize = () => nav.refreshSize();
     window.detachViewport = () => {
       nav.dispose();
       loop.dispose();
@@ -412,3 +414,41 @@ for (const onFocus of ['dispose', 'redirect'] as const) {
     await page.mouse.up();
   });
 }
+
+test('updates physical dimensions when only the writing axes change', async ({ page }) => {
+  expect(
+    await mount(
+      page,
+      'plan',
+      '#surface { width:auto; height:auto; inline-size:280.5px; block-size:124.25px } #host.vertical { writing-mode:vertical-rl }',
+    ),
+  ).toEqual([280.5, 124.25]);
+  await page.locator('#host').evaluate((el) => el.classList.add('vertical'));
+  await expect
+    .poll(() => page.evaluate(() => [window.camera.widthCss, window.camera.heightCss]))
+    .toEqual([124.25, 280.5]);
+  expect(
+    await page.evaluate(() => {
+      window.camera.fitBounds(
+        { minU: 0, maxU: 10, minV: 0, maxV: 1, minZ: 0, maxHeightZ: 0 },
+        { durationMs: 0 },
+      );
+      return window.camera.zoom;
+    }),
+  ).toBe(12.425);
+  const sizes = await page.evaluate(() => {
+    // A stylesheet rule can change without any DOM mutations.
+    const sheet = document.styleSheets[0]!;
+    sheet.insertRule('#surface {writing-mode:horizontal-tb}', sheet.cssRules.length);
+    window.refreshSize();
+    const before = [window.camera.widthCss, window.camera.heightCss];
+    window.detachViewport();
+    sheet.deleteRule(sheet.cssRules.length - 1);
+    window.refreshSize();
+    return [before, [window.camera.widthCss, window.camera.heightCss]];
+  });
+  expect(sizes).toEqual([
+    [280.5, 124.25],
+    [280.5, 124.25],
+  ]);
+});

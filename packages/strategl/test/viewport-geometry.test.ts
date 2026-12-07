@@ -97,3 +97,18 @@ it('preserves a closed edge contact under a fractional focus translation', () =>
     expect(cam.intersectsBounds({ ...b, minU: b.minU + 1e-10 })).toBe(false);
   }
 });
+
+it('includes an exact plan contact with a fractional CSS margin', () => {
+  const cam = createViewportCamera({
+    mode: 'plan',
+    centerU: -6.508,
+    centerV: 39,
+    widthCss: 320,
+    heightCss: 240,
+    zoom: 25,
+  });
+  const b = { minU: 0, maxU: 1, minV: 38.5, maxV: 39.5, minZ: 0, maxHeightZ: 2 };
+  expect(cam.project(0, 39, 0, screen).x).toBe(322.7);
+  expect(cam.intersectsBounds(b, 2.7)).toBe(true);
+  expect(cam.intersectsBounds(b, 2.7 - 1e-10)).toBe(false);
+});
