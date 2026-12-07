@@ -33,9 +33,9 @@ window.addEventListener('pagehide', (event) => {
 });
 ```
 
-Drag to pan. Wheel zoom keeps the ground point under the cursor. A two-contact pinch tracks the moving midpoint. With the surface focused, arrow keys move the view by 48 CSS pixels along screen axes, and `+`, `=` and `-` zoom about its center. The adapter measures the full border box, including fractional sizes. Place decorative framing outside the drawing area. Translation and positive axis-aligned CSS scaling of the surface or its ancestors are supported. Each gesture uses the current visual rectangle.
+Drag to pan. Wheel zoom keeps the ground point under the cursor. A two-contact pinch tracks the moving midpoint. With the surface focused, arrow keys move the view by 48 CSS pixels along screen axes, and `+`, `=` and `-` zoom about its center. The adapter measures the full border box, including fractional sizes. Place decorative framing outside the drawing area. Translation and positive axis-aligned CSS scaling are supported along the DOM parents and exposed slot assignments of the surface. In a component with a closed shadow root, mount navigation on a drawing surface inside the root so its layout ancestors are accessible. Each gesture uses the current visual rectangle.
 
-The adapter observes border-box resizes. It checks for a switch of writing axes when the window resizes or attributes change along the observed ancestor chain. Call `navigation.refreshSize()` after a direct stylesheet edit that swaps the axes. Also call it when Shadow DOM redistributes the surface to a different slot so the adapter starts observing its new ancestors. To fit immediately after a layout change, call `refreshSize()` before `fitBounds()`.
+The adapter observes border-box resizes. It checks for a switch of writing axes when the window resizes or attributes change along the observed ancestor chain. Call `navigation.refreshSize()` after a direct stylesheet edit that swaps the axes, or when Shadow DOM redistributes the surface to another slot. To fit immediately after a layout change, call `refreshSize()` before `fitBounds()`.
 
 ## Project, query and fit
 
