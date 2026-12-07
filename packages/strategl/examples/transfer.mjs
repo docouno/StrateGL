@@ -1,4 +1,10 @@
-import { buildFlatScene, getTransferList, openSnapshot, packScene } from 'strategl/layout';
+import {
+  buildFlatScene,
+  getTransferList,
+  openSnapshot,
+  packScene,
+  readAttribute,
+} from 'strategl/layout';
 
 const scene = buildFlatScene({ nodeCount: 10_000, seed: 42, origin: { u: 1e6, v: -1e6 } });
 const source = packScene(scene);
@@ -12,7 +18,7 @@ if (change) {
   const entity = receiver[change.kind][table.entityIndex[change.row]];
   console.log({
     id: entity.id,
-    state: entity.attributes.state,
+    state: readAttribute(entity.attributes, change.key),
     worldU: chunk.origin[0] + table.u[change.row],
     worldV: chunk.origin[1] + table.v[change.row],
     geometryRevision: change.geometryRevision,

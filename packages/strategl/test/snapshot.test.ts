@@ -5,9 +5,44 @@ import {
   getTransferList,
   openSnapshot,
   packScene,
+  readAttribute,
   type SceneSnapshot,
 } from '../src/layout.js';
 import { sampleScene, views } from './scene-fixture.js';
+
+it('shares empty tables within a snapshot and keeps sibling transfers independent', () => {
+  const base = sampleScene();
+  const scene = { ...base, fragments: [{ ...base.fragments[0]!, spanU: 128 }] };
+  const a = packScene(scene);
+  const b = packScene(scene);
+  const empty = a.chunks.filter((c) => !c.edges.sequence.length && !c.corridors.sequence.length);
+  expect(empty.length).toBeGreaterThan(1);
+  for (const c of empty) {
+    expect(c.edges).toBe(empty[0]!.edges);
+    expect(c.corridors).toBe(c.edges);
+  }
+  const outgoing = getTransferList(a);
+  const sibling = getTransferList(b);
+  expect(sibling.some((buffer) => outgoing.includes(buffer))).toBe(false);
+  structuredClone(a, { transfer: outgoing });
+  const received = structuredClone(b, { transfer: sibling });
+  expect(openSnapshot(received).patchAttribute('a', 'metric', 3)?.attributeRevision).toBe(1);
+});
+
+it('reads only own scalar attributes and optional edge metadata after transfer', () => {
+  const s = packScene(sampleScene());
+  const received = structuredClone(s, { transfer: getTransferList(s) });
+  const attrs = received.nodes[0]!.attributes;
+  expect(readAttribute(attrs, 'state')).toBeUndefined();
+  expect(readAttribute(undefined, 'label')).toBeUndefined();
+  expect(readAttribute(received.edges[0]!.metadata, 'label')).toBe('main');
+  const handle = openSnapshot(received);
+  for (const key of ['constructor', 'toString', '__proto__']) {
+    expect(readAttribute(attrs, key)).toBeUndefined();
+    handle.patchAttribute('a', key, false);
+    expect(readAttribute(attrs, key)).toBe(false);
+  }
+});
 
 it('produces identical bytes and metadata, transfers each backing once and reopens at 10k nodes', () => {
   const options = { nodeCount: 10_000, seed: 127, origin: { u: 1e6, v: -1e6 } };

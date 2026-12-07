@@ -88,6 +88,7 @@ it('splits ground and directed sections at the exact grid boundary for a fractio
       { ...s.placements[1]!, u: b },
     ],
     fragments: [{ ...s.fragments[0]!, u: b, spanU: 18 }],
+    routes: [],
     corridors: intervals.map(([lo, hi], i) => ({
       id: `line${i}`,
       points: [
@@ -243,7 +244,8 @@ it('checks the last sequence of a whole path before expanding any ground or path
     { u: 34359738384, v: 0 },
     { u: 0, v: 0 },
   ];
-  expect(() => packScene({ ...s, routes: [{ edgeId: s.edges[0]!.id, points }] })).toThrow(
+  const edge = { ...s.edges[0]!, source: { entityId: 'root' }, target: { entityId: 'b' } };
+  expect(() => packScene({ ...s, edges: [edge], routes: [{ edgeId: edge.id, points }] })).toThrow(
     /path sequence/,
   );
   expect(() =>

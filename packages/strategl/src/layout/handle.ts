@@ -1,4 +1,4 @@
-import { checkAttribute } from './attributes.js';
+import { checkAttribute, readAttribute } from './attributes.js';
 import type { Scalar } from './model.js';
 import type { SceneSnapshot } from './snapshot.js';
 
@@ -65,7 +65,7 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
       }
       const entityIndex = chunk[address.kind].entityIndex[address.row]!;
       const attrs = snapshot[address.kind][entityIndex]!.attributes;
-      if (Object.hasOwn(attrs, key) && attrs[key] === value) {
+      if (readAttribute(attrs, key) === value) {
         return null;
       }
       if (chunk.attributeRevision === Number.MAX_SAFE_INTEGER) {

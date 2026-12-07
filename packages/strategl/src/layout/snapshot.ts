@@ -29,7 +29,14 @@ export interface PackedNode {
   readonly id: string;
   readonly containerId: string;
   readonly ports: readonly Port[];
-  readonly attributes: Attributes;
+  readonly attributes: PackedAttributes;
+}
+
+/** Snapshot records contain only the fields supplied by their producer. */
+export type PackedAttributes = Partial<Attributes>;
+
+export interface PackedEdge extends Omit<Edge, 'metadata'> {
+  readonly metadata?: PackedAttributes;
 }
 
 export interface PackedLandmark extends PackedNode {
@@ -48,7 +55,7 @@ export interface SceneSnapshot {
   readonly fragments: readonly PackedFragment[];
   readonly nodes: readonly PackedNode[];
   readonly landmarks: readonly PackedLandmark[];
-  readonly edges: readonly Edge[];
+  readonly edges: readonly PackedEdge[];
   readonly corridorIds: readonly string[];
   readonly chunks: readonly Chunk[];
 }

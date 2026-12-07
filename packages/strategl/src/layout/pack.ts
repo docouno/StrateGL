@@ -273,6 +273,10 @@ export function packScene(
     packPath(path.segments, path.pathIndex, path.kind);
   }
 
+  // Keep shared empty tables local to the snapshot that transfers their buffers.
+  const emptyObjects = objectColumns([]);
+  const emptyGround = groundColumns([]);
+  const emptySections = sectionColumns([]);
   const chunks: Chunk[] = Array.from(drafts.values())
     .sort((a, b) => a.cellU - b.cellU || a.cellV - b.cellV)
     .map((c) => ({
@@ -282,11 +286,11 @@ export function packScene(
       bounds: c.bounds,
       geometryRevision,
       attributeRevision: 0,
-      nodes: objectColumns(c.nodes),
-      landmarks: objectColumns(c.landmarks),
-      ground: groundColumns(c.ground),
-      corridors: sectionColumns(c.corridors),
-      edges: sectionColumns(c.edges),
+      nodes: c.nodes.length ? objectColumns(c.nodes) : emptyObjects,
+      landmarks: c.landmarks.length ? objectColumns(c.landmarks) : emptyObjects,
+      ground: c.ground.length ? groundColumns(c.ground) : emptyGround,
+      corridors: c.corridors.length ? sectionColumns(c.corridors) : emptySections,
+      edges: c.edges.length ? sectionColumns(c.edges) : emptySections,
     }));
   return {
     schemaVersion: 1,

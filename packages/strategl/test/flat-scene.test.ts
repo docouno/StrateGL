@@ -92,4 +92,7 @@ it('rejects invalid counts, seeds and unrepresentable worlds at the builder boun
   for (const u of [Infinity, 2 ** 60, 2 ** 54]) {
     expect(() => buildFlatScene({ origin: { u, v: 0 } })).toThrow();
   }
+  for (const u of [2 ** 52, -(2 ** 53)]) {
+    expect(() => buildFlatScene({ origin: { u, v: 0 } })).toThrow(/port offset/);
+  }
 });

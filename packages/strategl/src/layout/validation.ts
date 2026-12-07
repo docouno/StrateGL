@@ -1,4 +1,12 @@
-import type { Container, EdgeEnd, Node, PlacedScene, Port, SpatialFragment } from './model.js';
+import type {
+  Container,
+  EdgeEnd,
+  Node,
+  PlacedScene,
+  Point,
+  Port,
+  SpatialFragment,
+} from './model.js';
 
 export function checkId(id: string, field: string): void {
   if (typeof id !== 'string' || id.length === 0) {
@@ -46,11 +54,16 @@ function unique<T>(map: Map<string, T>, id: string, value: T, field: string): vo
   map.set(id, value);
 }
 
-function portIds(ports: readonly Port[] = [], u: number, v: number, owner: string): Set<string> {
-  const ids = new Set<string>();
+function indexPorts(
+  ports: readonly Port[] = [],
+  u: number,
+  v: number,
+  owner: string,
+): Map<string, Port> {
+  const byId = new Map<string, Port>();
   forEachRow(ports, `ports of ${owner}`, (p) => {
     checkId(p.id, 'port.id');
-    if (ids.has(p.id)) {
+    if (byId.has(p.id)) {
       throw new Error(`Duplicate port ${owner}/${p.id}`);
     }
     const onFace =
@@ -67,9 +80,9 @@ function portIds(ports: readonly Port[] = [], u: number, v: number, owner: strin
     ) {
       throw new Error(`Invalid coordinates or side of port ${owner}/${p.id}`);
     }
-    ids.add(p.id);
+    byId.set(p.id, p);
   });
-  return ids;
+  return byId;
 }
 
 /** A parent walk per unvisited chain gives a parent-first order without recursive calls. */
@@ -107,10 +120,9 @@ export interface SceneIndex {
 
 export function indexScene(scene: PlacedScene): SceneIndex {
   const containers = new Map<string, Container>();
-  const owners = new Map<string, Set<string>>();
+  const owners = new Map<string, Map<string, Port>>();
   forEachRow(scene.containers, 'containers', (c) => {
     unique(containers, c.id, c, 'container.id');
-    owners.set(c.id, new Set());
   });
   const parentFirst = parentOrder(containers);
   const primary = new Map<string, number>();
@@ -126,7 +138,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
       throw new Error(`Invalid primary fragment or host: ${f.fragmentId}`);
     }
     unique(primary, container.id, index, 'primary of container');
-    owners.set(container.id, portIds(f.ports, f.spanU, f.spanV, f.fragmentId));
+    owners.set(container.id, indexPorts(f.ports, f.spanU, f.spanV, f.fragmentId));
   });
   for (const id of containers.keys()) {
     if (!primary.has(id)) {
@@ -148,7 +160,12 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     ) {
       throw new Error(`Invalid footprint of ${node.id}`);
     }
-    unique(owners, node.id, portIds(node.ports, footprint[0], footprint[1], node.id), 'entity ID');
+    unique(
+      owners,
+      node.id,
+      indexPorts(node.ports, footprint[0], footprint[1], node.id),
+      'entity ID',
+    );
     objects.set(node.id, node);
   }
   forEachRow(scene.nodes, 'nodes', addObject);
@@ -189,11 +206,29 @@ export function indexScene(scene: PlacedScene): SceneIndex {
       finite(edge.weight, 'edge.weight');
     }
   });
+  function checkRouteEnd(id: string, end: EdgeEnd, point: Point | undefined): void {
+    if (end.portId === undefined) {
+      return;
+    }
+    const port = owners.get(end.entityId)!.get(end.portId)!;
+    const base = placements.get(end.entityId) ?? scene.fragments[primary.get(end.entityId)!]!;
+    if (point?.u !== base.u + port.u || point?.v !== base.v + port.v) {
+      throw new Error(`Route ${id} misses port ${end.entityId}/${end.portId}`);
+    }
+  }
   const routed = new Set<string>();
   forEachRow(scene.routes, 'routes', (route) => {
-    if (!edgeIndices.has(route.edgeId) || routed.has(route.edgeId)) {
+    const edgeIndex = edgeIndices.get(route.edgeId);
+    if (edgeIndex === undefined || routed.has(route.edgeId)) {
       throw new Error(`Invalid route: ${route.edgeId}`);
     }
+    const points = route.points;
+    if (!Array.isArray(route.points) || points.length < 2) {
+      throw new Error(`Route needs at least two points: ${route.edgeId}`);
+    }
+    const edge = scene.edges[edgeIndex]!;
+    checkRouteEnd(edge.id, edge.source, points[0]);
+    checkRouteEnd(edge.id, edge.target, points.at(-1));
     routed.add(route.edgeId);
   });
   const corridors = new Set<string>();

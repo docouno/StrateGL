@@ -1,4 +1,13 @@
 import type { Attributes, Scalar } from './model.js';
+import type { PackedAttributes } from './snapshot.js';
+
+/** Read an own scalar field from node attributes or optional edge metadata. */
+export function readAttribute(
+  attributes: PackedAttributes | undefined,
+  key: string,
+): Scalar | undefined {
+  return attributes !== undefined && Object.hasOwn(attributes, key) ? attributes[key] : undefined;
+}
 
 const structuralKeys = new Set([
   'id',

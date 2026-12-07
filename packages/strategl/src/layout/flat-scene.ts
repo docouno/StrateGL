@@ -51,6 +51,9 @@ export function buildFlatScene({
 
     const lane = origin.v + (row * 4 + 1 / 64);
     const portU = u + 0.5;
+    if (Math.fround(portU - u) !== 0.5) {
+      throw new Error('Unrepresentable flat scene port offset');
+    }
     axisRange(origin.v, lane, v);
     if (column === 0) {
       const rowCount = Math.min(columns, nodeCount - i);

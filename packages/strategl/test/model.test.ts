@@ -122,6 +122,18 @@ it('copies only declared endpoint fields into the transferable DTO', () => {
   expect(structuredClone(snapshot).edges[0]!.source).toEqual({ entityId: 'root', portId: 'door' });
 });
 
+it('checks only named ends of explicit routes in world plan coordinates', () => {
+  const moved = { ...s, placements: [p, { ...s.placements[1]!, u: 31 }] };
+  expect(() => packScene(moved)).toThrow('Route link misses port b/far');
+  expect(() => packScene({ ...moved, routes: [] })).not.toThrow();
+  const freeTarget = { ...edge, directed: false, target: { entityId: 'b' } };
+  expect(() => packScene({ ...moved, edges: [freeTarget] })).not.toThrow();
+  const movedGround = { ...fragment, u: 32 };
+  expect(() => packScene({ ...s, fragments: [movedGround], edges: [freeTarget] })).toThrow(
+    'Route link misses port root/door',
+  );
+});
+
 it.each([
   'containers',
   'fragments',
