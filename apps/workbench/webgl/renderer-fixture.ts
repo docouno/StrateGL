@@ -85,7 +85,7 @@ export async function mountRenderer(
     }
     await route.fulfill({
       contentType: 'text/html',
-      body: '<script type="importmap">{"imports":{"strategl":"/index.mjs"}}</script><canvas width="128" height="128"></canvas>',
+      body: '<script type="importmap">{"imports":{"strategl":"/index.mjs","strategl/layout":"/layout.mjs"}}</script><canvas width="128" height="128"></canvas>',
     });
   });
   await page.goto('https://renderer.test/');

@@ -16,7 +16,7 @@ export const GROUND_STRIDE = 4;
 export const SEGMENT_STRIDE = 15;
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
-export const GPU_INSTANCE_STRIDE = 17;
+export const GPU_INSTANCE_STRIDE = 19;
 export const ATTRIBUTE_STRIDE = 4;
 
 export type ChunkOrigin = Pick<RenderChunk, 'originU' | 'originV'>;
@@ -336,9 +336,14 @@ function packGeometry(geometry: Float64Array): Float32Array {
       // Preserve mixed normal directions even when an inverse scale would overflow.
       packed[j + axis + 12] = Math.log2(scale);
     }
-    const baseHeight = ISO_HEIGHT * geometry[i + 2]!;
-    packed[j + 15] = baseHeight;
-    packed[j + 16] = baseHeight - packed[j + 15]!;
+    const anchorZ = geometry[i + 2]!;
+    const projectedBase = ISO_HEIGHT * anchorZ;
+    packed[j + 15] = projectedBase;
+    const projectedResidual = projectedBase - packed[j + 15]!;
+    packed[j + 16] = projectedResidual;
+    // At tall baselines the viewport can resolve bits beyond a second Float32 word.
+    packed[j + 17] = projectedResidual - packed[j + 16]!;
+    packed[j + 18] = anchorZ - packed[j + 2]! - packed[j + 8]!;
   }
   return packed;
 }

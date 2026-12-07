@@ -83,10 +83,26 @@ vec3 encodeSrgb(vec3 rgb) {
 `;
 
 export const volumeShaders: ShaderSource<
-  ViewUniform | 'u_depthScale' | 'u_depthShift' | 'u_albedo' | 'u_masks' | 'u_region'
+  | ViewUniform
+  | 'u_originTail'
+  | 'u_depthOrigin'
+  | 'u_depthScale'
+  | 'u_depthShift'
+  | 'u_albedo'
+  | 'u_masks'
+  | 'u_region'
 > = {
   name: 'volume',
-  uniforms: [...viewUniforms, 'u_depthScale', 'u_depthShift', 'u_albedo', 'u_masks', 'u_region'],
+  uniforms: [
+    ...viewUniforms,
+    'u_originTail',
+    'u_depthOrigin',
+    'u_depthScale',
+    'u_depthShift',
+    'u_albedo',
+    'u_masks',
+    'u_region',
+  ],
   vertex:
     header +
     projection +
@@ -100,7 +116,10 @@ layout(location=5) in vec4 a_tintEmissive;
 layout(location=6) in vec3 a_anchorLow;
 layout(location=7) in vec3 a_scaleLow;
 layout(location=8) in vec3 a_logScale;
-layout(location=9) in vec2 a_projectedBase;
+// Projected base high, low, tail and the unprojected base's tail.
+layout(location=9) in vec4 a_height;
+uniform vec2 u_originTail;
+uniform vec3 u_depthOrigin;
 uniform vec4 u_depthScale;
 uniform vec2 u_depthShift;
 out vec3 v_normal;
@@ -109,11 +128,7 @@ flat out vec4 v_tintEmissive;
 flat out vec3 v_logScale;
 
 const float H_LOW = ${ISO_HEIGHT - Math.fround(ISO_HEIGHT)};
-
-vec3 additionError(vec3 a, vec3 b, vec3 sum) {
-  vec3 bPart = sum - a;
-  return (a - (sum - bPart)) + (b - bPart);
-}
+const float CLIP_W = 0.0000152587890625; // 2^-16
 
 vec3 multiplicationError(vec3 a, vec3 b, vec3 product) {
   vec3 hiA = uintBitsToFloat(floatBitsToUint(a) & uvec3(0xfffff000u));
@@ -126,31 +141,43 @@ vec3 multiplicationError(vec3 a, vec3 b, vec3 product) {
 void main() {
   vec3 scaled = a_position * a_scale;
   vec3 scaledLow = multiplicationError(a_position, a_scale, scaled) + a_position * a_scaleLow;
-  vec3 p = a_anchor + scaled;
-  vec3 low = additionError(a_anchor, scaled, p) + a_anchorLow + scaledLow;
+  vec2 p = a_anchor.xy + scaled.xy;
+  vec2 low = sumError(a_anchor.xy, scaled.xy, p) + a_anchorLow.xy + scaledLow.xy;
 
-  vec2 screen;
+  vec2 relative;
   if (u_iso) {
-    // Cancel the physical base height before adding any local vertex offset.
-    vec2 origin = u_origin - a_projectedBase.x;
-    vec2 originLow = sumError(u_origin, -a_projectedBase.xx, origin)
-      + (u_originResidual - a_projectedBase.y);
+    // Cancel camera and base before adding offsets small enough to be visible at high zoom.
+    vec2 origin = u_origin - a_height.x;
+    vec2 originLow = sumError(u_origin, -a_height.xx, origin)
+      + (u_originResidual - a_height.y) + (u_originTail - a_height.z);
     float height = H * scaled.z;
     float heightLow = multiplicationError(vec3(H), scaled.zzz, vec3(height)).z
       + H * scaledLow.z + H_LOW * scaled.z;
-    vec2 shifted = origin + p.xy;
+    vec2 shifted = origin + p;
     vec2 ground = shifted - height;
-    vec2 residual = (originLow - heightLow) + low.xy
-      + (sumError(origin, p.xy, shifted) + sumError(shifted, -vec2(height), ground));
-    screen = projectDelta(vec3(ground + residual, 0.0));
+    vec2 residual = (originLow - heightLow) + low
+      + (sumError(origin, p, shifted) + sumError(shifted, -vec2(height), ground));
+    relative = ground + residual;
   } else {
-    screen = projectPosition(vec3(p.xy, 0.0), low.xy);
+    vec2 shifted = u_origin + p;
+    relative = shifted + ((u_originResidual + low) + sumError(u_origin, p, shifted) + u_originTail);
   }
+  // A shared power-of-two clip W leaves the projection unchanged and keeps
+  // off-screen vertices finite through the diagonal and viewport transforms.
+  vec2 safe = relative * CLIP_W;
+  vec2 projected = u_iso ? vec2(safe.x - safe.y, 0.5 * (safe.x + safe.y)) : safe;
+  vec2 screen = projected * ((u_zoom / u_css) * vec2(2.0, -2.0));
 
+  float anchorZ = a_anchor.z - u_depthOrigin.x;
+  float z = anchorZ + scaled.z;
+  vec2 zError = sumError(vec2(a_anchor.z, anchorZ), vec2(-u_depthOrigin.x, scaled.z), vec2(anchorZ, z));
+  float zLow = ((a_anchorLow.z - u_depthOrigin.y) + (a_height.w - u_depthOrigin.z))
+    + (zError.x + zError.y + scaledLow.z);
+  vec3 depthPosition = vec3(p, z);
   vec3 depthScale = u_depthScale.yyx;
-  vec3 d = depthScale * p;
-  vec3 dLow = multiplicationError(depthScale, p, d) + depthScale * low;
-  dLow += u_depthScale.zzw * p;
+  vec3 d = depthScale * depthPosition;
+  vec3 dLow = multiplicationError(depthScale, depthPosition, d) + depthScale * vec3(low, zLow);
+  dLow += u_depthScale.zzw * depthPosition;
   float uv = d.x + d.y;
   float localDepth = uv + d.z;
   float depthHigh = localDepth + u_depthShift.x;
@@ -158,7 +185,7 @@ void main() {
   float shiftError = sumError(vec2(localDepth), vec2(u_depthShift.x), vec2(depthHigh)).x;
   float depth = depthHigh + (shiftError + firstError.x + firstError.y
     + u_depthShift.y + (dLow.x + dLow.y + dLow.z));
-  gl_Position = vec4(clipXY(screen), -depth, 1.0);
+  gl_Position = vec4(screen, -depth * CLIP_W, CLIP_W);
   v_normal = a_normal;
   v_uv = a_uv;
   v_tintEmissive = a_tintEmissive;

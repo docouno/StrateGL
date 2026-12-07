@@ -256,29 +256,62 @@ test('keeps a raised flat silhouette and a distinguishable depth order after hei
   expect(differences).toEqual([]);
 });
 
-test('keeps the CPU-aligned top edge of high snapshot geometry at the maximum zoom', async ({
+test('keeps the CPU-aligned edge and depth of high snapshots when the camera moves', async ({
   page,
 }) => {
   await mountRenderer(page);
   const proof = await page.evaluate(async () => {
+    const { buildFlatScene, packScene } = await import('strategl/layout');
     const lab = window.renderLab;
     const { api, backend } = lab;
     await lab.ready;
     const world = api.compileWorldPack(api.Prisms);
     lab.registerWorld(world);
-    const model = world.resolve({
-      source: { type: 'node', footprint: [1, 1], heightEnvelope: 0, ports: [] },
-      view: { mode: 'isometric' },
-    });
-    return [0, 2 ** 24, 137246539776, 2195944636416].map((baseZ, geometryRevision) => {
-      const focus = -Math.sqrt(1.5) * baseZ;
-      const camera = lab.camera('isometric', 8192, focus, focus);
+    const origin = { u: 0.125, v: 0.125 };
+    const scene = buildFlatScene({ origin });
+    const cases = [
+      [2 ** 24, 2 ** -10],
+      [137246539776, 0],
+      [2195944636416, 0],
+      [2 ** 40, 2 ** -10],
+      [2 ** 50, 0],
+    ];
+    return cases.map(([baseZ, pan], geometryRevision) => {
+      const snapshot = packScene({
+        ...scene,
+        nodes: [{ ...scene.nodes[0]!, footprint: [1, 1], ports: [] }],
+        landmarks: [],
+        edges: [],
+        corridors: [],
+        routes: [],
+        placements: [{ ...scene.placements[0]!, ...origin, baseZ: baseZ!, heightEnvelope: 0 }],
+      });
+      const chunk = snapshot.chunks[0]!;
+      const { nodes: row } = chunk;
+      const u = chunk.origin[0]! + row.u[0]!;
+      const v = chunk.origin[1]! + row.v[0]!;
+      const z = row.baseZ[0]!;
+      const lift = Math.sqrt(1.5) * z;
+      const camera = lab.camera('isometric', 8192, u - lift + pan!, v - lift + pan!);
+      const model = world.resolve({
+        source: {
+          type: 'node',
+          footprint: [row.spanU[0]!, row.spanV[0]!],
+          heightEnvelope: row.heightEnvelope[0]!,
+          ports: snapshot.nodes[0]!.ports,
+        },
+        view: { mode: 'isometric' },
+      });
       backend.setChunk('flat', {
-        ...lab.chunk(lab.assemblyVolumes(model, 'isometric', [0, 0, baseZ])),
+        ...lab.chunk(
+          lab.assemblyVolumes(model, 'isometric', [row.u[0]!, row.v[0]!, z]),
+          chunk.origin[0],
+          chunk.origin[1],
+        ),
         geometryRevision,
       });
       const drawn = backend.draw(lab.frame(camera, ['flat']));
-      const vertex = camera.project(0, 0, baseZ, { x: 0, y: 0 });
+      const vertex = camera.project(u, v, z, { x: 0, y: 0 });
       const firstPixel = Array.from({ length: 128 }, (_, y) => lab.pixel(64, y)[0]).findIndex(
         (red) => red! > 0,
       );
@@ -286,13 +319,91 @@ test('keeps the CPU-aligned top edge of high snapshot geometry at the maximum zo
     });
   });
   expect(proof).toEqual(
-    Array.from({ length: 4 }, () => ({
+    [60, 64, 64, 60, 64].map((y) => ({
       drawn: true,
-      vertex: { x: 64, y: 64 },
-      firstPixel: 64,
+      vertex: { x: 64, y },
+      firstPixel: y,
       glError: 0,
     })),
   );
+});
+
+test('clips visible portions of very large registered volumes in both projections', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { api, backend } = lab;
+    await lab.ready;
+    const assignment = { assembly: 'fixture', variant: 'tall' };
+    const world = api.compileWorldPack({
+      ...api.Prisms,
+      materials: {
+        tileWidth: 1,
+        tileHeight: 1,
+        tiles: [
+          { id: 'plain', albedo: Uint8Array.of(255, 255, 255, 255), masks: Uint8Array.of(0, 0) },
+        ],
+      },
+      node: assignment,
+      landmarkFallback: assignment,
+      assemblies: [
+        {
+          id: 'fixture',
+          variants: [
+            {
+              id: 'tall',
+              coarseMaterial: 'plain',
+              planMaterial: 'plain',
+              sizes: [{ footprint: [1, 1], heightEnvelope: 3e38 }],
+              stages: [
+                {
+                  id: 'one',
+                  threshold: 0,
+                  boxes: [{ min: [0, 0, 0], max: [1, 1, 0.5], material: 'plain' }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    lab.registerWorld(world);
+    const id = world.specimens[0]!.id;
+    const planar = world.resolve({ source: { type: 'specimen', id }, view: { mode: 'plan' } });
+    const volumes = lab.assemblyVolumes(planar, 'plan');
+    const flat = { ...volumes[0]!, geometry: new Float64Array([0, 0, 0, 2 ** 121, 1, 1]) };
+    backend.setChunk('object', lab.chunk([flat]));
+    const plan = lab.camera('plan', 64, 0, 0.5);
+    const planDrawn = backend.draw(lab.frame(plan, ['object']));
+    const planPixels = [lab.pixel(48, 64)[0], lab.pixel(80, 64)[0]];
+
+    const iso = lab.camera('isometric', 64);
+    const isoPixels = [];
+    let revision = 0;
+    for (const heightEnvelope of [1e30, 3e38]) {
+      const result = world.resolve({
+        view: { mode: 'isometric' },
+        source:
+          heightEnvelope === 3e38
+            ? { type: 'specimen', id }
+            : { type: 'node', footprint: [1, 1], ports: [], heightEnvelope },
+      });
+      backend.setChunk('object', {
+        ...lab.chunk(lab.assemblyVolumes(result, 'isometric')),
+        geometryRevision: ++revision,
+      });
+      const drawn = backend.draw(lab.frame(iso, ['object']));
+      isoPixels.push({ drawn, pixels: [lab.pixel(64, 10), lab.pixel(64, 68)] });
+    }
+    return { planDrawn, planPixels, isoPixels, glError: lab.gl.getError() };
+  });
+  expect(proof.planDrawn).toBe(true);
+  expect(proof.planPixels).toEqual([0, 255]);
+  expect(proof.isoPixels[0]!.pixels[0]![0]).toBeGreaterThan(100);
+  expect(proof.isoPixels[1]).toEqual(proof.isoPixels[0]);
+  expect(proof.glError).toBe(0);
 });
 
 test('lights near-flat axial normals and an interpolated inclined surface', async ({ page }) => {

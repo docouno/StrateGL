@@ -469,7 +469,7 @@ export class WebGLRenderer {
         this.attribute(6, 3, GPU_INSTANCE_STRIDE, 6, 1);
         this.attribute(7, 3, GPU_INSTANCE_STRIDE, 9, 1);
         this.attribute(8, 3, GPU_INSTANCE_STRIDE, 12, 1);
-        this.attribute(9, 2, GPU_INSTANCE_STRIDE, 15, 1);
+        this.attribute(9, 4, GPU_INSTANCE_STRIDE, 15, 1);
         const attributes = this.upload(gl.ARRAY_BUFFER, batch.attributes, gl.DYNAMIC_DRAW);
         this.attribute(5, 4, ATTRIBUTE_STRIDE, 0, 1);
         const template = this.templates.get(batch.template)!;
@@ -549,11 +549,21 @@ export class WebGLRenderer {
     gl.uniform1i(locations.u_iso, iso ? 1 : 0);
   }
 
-  private origin(u: ViewUniforms, du: number, dv: number): void {
+  private origin(
+    u: ViewUniforms,
+    du: number,
+    dv: number,
+    tail?: WebGLUniformLocation | null,
+  ): void {
     const hiU = Math.fround(du);
     const hiV = Math.fround(dv);
+    const lowU = du - hiU;
+    const lowV = dv - hiV;
     this.gl.uniform2f(u.u_origin, hiU, hiV);
-    this.gl.uniform2f(u.u_originResidual, du - hiU, dv - hiV);
+    this.gl.uniform2f(u.u_originResidual, lowU, lowV);
+    if (tail) {
+      this.gl.uniform2f(tail, lowU - Math.fround(lowU), lowV - Math.fround(lowV));
+    }
   }
 
   private linePass(
@@ -625,6 +635,29 @@ export class WebGLRenderer {
     const { gl, volumes } = this;
     const u = volumes.locations;
     const { width, height } = this.atlas.source;
+    let referenceU = Infinity,
+      referenceV = Infinity;
+    let lowZ = Infinity,
+      highZ = -Infinity;
+    for (let i = 0; i < ids.length; i++) {
+      const { source, bounds } = chunks.get(ids[i]!)!;
+      if (!bounds) {
+        continue;
+      }
+      referenceU = Math.min(referenceU, source.originU);
+      referenceV = Math.min(referenceV, source.originV);
+      lowZ = Math.min(lowZ, bounds.minZ);
+      highZ = Math.max(highZ, bounds.maxZ);
+    }
+    if (lowZ === Infinity) {
+      return;
+    }
+    const referenceZ = lowZ / 2 + highZ / 2;
+    const baseHigh = Math.fround(referenceZ);
+    const baseResidual = referenceZ - baseHigh;
+
+    // Camera translation has no effect on depth ordering. Center the intervals
+    // before forming their dot product so small differences at high Z stay representable.
     let far = Infinity,
       near = -Infinity;
     for (let i = 0; i < ids.length; i++) {
@@ -632,14 +665,16 @@ export class WebGLRenderer {
       if (!bounds) {
         continue;
       }
-      const offset = iso ? ISO_HEIGHT * (source.originU - centerU + (source.originV - centerV)) : 0;
-      const low = iso ? ISO_HEIGHT * (bounds.minU + bounds.minV) + bounds.minZ : bounds.minZ;
-      const high = iso ? ISO_HEIGHT * (bounds.maxU + bounds.maxV) + bounds.maxZ : bounds.maxZ;
-      far = Math.min(far, offset + low);
-      near = Math.max(near, offset + high);
-    }
-    if (far === Infinity) {
-      return;
+      const du = source.originU - referenceU;
+      const dv = source.originV - referenceV;
+      const low =
+        (iso ? ISO_HEIGHT * (du + bounds.minU + (dv + bounds.minV)) : 0) +
+        (bounds.minZ - referenceZ);
+      const high =
+        (iso ? ISO_HEIGHT * (du + bounds.maxU + (dv + bounds.maxV)) : 0) +
+        (bounds.maxZ - referenceZ);
+      far = Math.min(far, low);
+      near = Math.max(near, high);
     }
     const center = far / 2 + near / 2;
     // Keep an interior margin so a rounded extreme never clips an outer face.
@@ -650,6 +685,7 @@ export class WebGLRenderer {
     gl.disable(gl.BLEND);
     gl.useProgram(volumes.program);
     this.view(u, w, h, zoom, iso);
+    gl.uniform3f(u.u_depthOrigin, baseHigh, baseResidual, baseResidual - Math.fround(baseResidual));
     const horizontalScale = iso ? scale * ISO_HEIGHT : 0;
     gl.uniform4f(
       u.u_depthScale,
@@ -672,8 +708,10 @@ export class WebGLRenderer {
       const { source } = chunks.get(id)!;
       const du = source.originU - centerU,
         dv = source.originV - centerV;
-      this.origin(u, du, dv);
-      const shift = ((iso ? ISO_HEIGHT * (du + dv) : 0) - center) * scale;
+      this.origin(u, du, dv, u.u_originTail);
+      const depthU = source.originU - referenceU;
+      const depthV = source.originV - referenceV;
+      const shift = ((iso ? ISO_HEIGHT * (depthU + depthV) : 0) - center) * scale;
       gl.uniform2f(u.u_depthShift, shift, shift - Math.fround(shift));
       for (let j = 0; j < meshes.length; j++) {
         const mesh = meshes[j]!;
