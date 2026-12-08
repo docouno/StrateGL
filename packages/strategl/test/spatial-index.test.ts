@@ -378,26 +378,41 @@ describe('spatial index', () => {
       expect(() => buildSpatialIndex(snapshot as SceneSnapshot)).toThrow(RangeError);
     }
 
-    // Spoofed own [Symbol.toStringTag] on wrong TypedArray types must be rejected with RangeError (never TypeError).
-    const spoofedOrigin = structuredClone(source);
-    const fakeOrigin = new Uint8Array(24);
-    Object.defineProperty(fakeOrigin, Symbol.toStringTag, { value: 'Float64Array' });
-    (spoofedOrigin.chunks[0] as unknown as { origin: unknown }).origin = fakeOrigin;
-    expect(() => buildSpatialIndex(spoofedOrigin)).toThrow(RangeError);
+    // Spoofed [Symbol.toStringTag], prototype forgery (Object.setPrototypeOf / Object.create),
+    // and Proxy wrappers on TypedArrays must all be rejected with RangeError (never TypeError).
+    // Target the (0, 0) chunk whose actual origin is [0, 0, 0] so validateColumns cannot mask hasValidOrigin.
+    for (const fakeOrigin of [
+      Object.defineProperty(new Uint8Array(24), Symbol.toStringTag, { value: 'Float64Array' }),
+      Object.setPrototypeOf(new Uint8Array(24), Float64Array.prototype),
+      Object.setPrototypeOf({ byteLength: 24, 0: 0, 1: 0, 2: 0 }, Float64Array.prototype),
+      new Proxy(new Float64Array([0, 0, 0]), {}),
+    ]) {
+      const spoofedOrigin = structuredClone(source);
+      const originChunk = spoofedOrigin.chunks.find((chunk) => chunk.nodes.u.length > 0)!;
+      (originChunk as unknown as { origin: unknown }).origin = fakeOrigin;
+      expect(() => buildSpatialIndex(spoofedOrigin)).toThrow(RangeError);
+    }
 
-    const spoofedSpan = structuredClone(source);
-    const nodeChunk = spoofedSpan.chunks.find((chunk) => chunk.nodes.spanU.length > 0)!;
-    const fakeSpan = new Float32Array([1.5]);
-    Object.defineProperty(fakeSpan, Symbol.toStringTag, { value: 'Uint32Array' });
-    (nodeChunk.nodes as unknown as { spanU: unknown }).spanU = fakeSpan;
-    expect(() => buildSpatialIndex(spoofedSpan)).toThrow(RangeError);
+    for (const fakeSpan of [
+      Object.defineProperty(new Float32Array([1.5]), Symbol.toStringTag, { value: 'Uint32Array' }),
+      Object.setPrototypeOf(new Float32Array([1.5]), Uint32Array.prototype),
+      new Proxy(new Uint32Array([1]), {}),
+    ]) {
+      const spoofedSpan = structuredClone(source);
+      const nodeChunk = spoofedSpan.chunks.find((chunk) => chunk.nodes.spanU.length > 0)!;
+      (nodeChunk.nodes as unknown as { spanU: unknown }).spanU = fakeSpan;
+      expect(() => buildSpatialIndex(spoofedSpan)).toThrow(RangeError);
+    }
 
-    const spoofedBigInt = structuredClone(source);
-    const bigChunk = spoofedBigInt.chunks.find((chunk) => chunk.nodes.u.length > 0)!;
-    const fakeBigInt = new BigInt64Array([1n]);
-    Object.defineProperty(fakeBigInt, Symbol.toStringTag, { value: 'Float32Array' });
-    (bigChunk.nodes as unknown as { u: unknown }).u = fakeBigInt;
-    expect(() => buildSpatialIndex(spoofedBigInt)).toThrow(RangeError);
+    for (const fakeBigInt of [
+      Object.defineProperty(new BigInt64Array([1n]), Symbol.toStringTag, { value: 'Float32Array' }),
+      Object.setPrototypeOf(new BigInt64Array([1n]), Float32Array.prototype),
+    ]) {
+      const spoofedBigInt = structuredClone(source);
+      const bigChunk = spoofedBigInt.chunks.find((chunk) => chunk.nodes.u.length > 0)!;
+      (bigChunk.nodes as unknown as { u: unknown }).u = fakeBigInt;
+      expect(() => buildSpatialIndex(spoofedBigInt)).toThrow(RangeError);
+    }
 
     // Local u + spanU === u collapse AND world-space maxU === minU collapse at extreme origin.
     const collapsed = structuredClone(source);
@@ -512,6 +527,17 @@ describe('spatial index', () => {
     const forgedEmptyIndex: SpatialIndex = { ...emptyBuf, buffer: forgedEmptyBuf };
     expect(() => queryFrustumChunks(forgedEmptyIndex, plan)).toThrow(RangeError);
     expect(() => getTransferList(forgedEmptyIndex)).toThrow(RangeError);
+
+    // Fragment-only header forgery (valid chunkNodes/Levels = 0, invalid fragmentNodes/Levels = 1)
+    // must also be rejected eagerly in O(1) without masking via chunk tree counts.
+    const forgedFragmentOnlyBuf = new ArrayBuffer(112);
+    const forgedFragmentHeader = new Uint32Array(forgedFragmentOnlyBuf, 0, 16);
+    forgedFragmentHeader.set(new Uint32Array(emptyBuf.buffer, 0, 16));
+    forgedFragmentHeader[10] = 1; // fragmentNodes = 1 for fragmentCount = 0
+    forgedFragmentHeader[11] = 1; // fragmentLevels = 1 for fragmentCount = 0
+    const forgedFragmentOnlyIndex: SpatialIndex = { ...emptyBuf, buffer: forgedFragmentOnlyBuf };
+    expect(() => queryFrustumChunks(forgedFragmentOnlyIndex, plan)).toThrow(RangeError);
+    expect(() => getTransferList(forgedFragmentOnlyIndex)).toThrow(RangeError);
 
     for (const index of eagerInvalid) {
       expect(() => queryFrustumChunks(index, plan)).toThrow(RangeError);

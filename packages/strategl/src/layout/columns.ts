@@ -44,29 +44,34 @@ export type ObjectRow = Row<typeof objectSchema>;
 export type GroundRow = Row<typeof groundSchema>;
 export type SectionRow = Row<typeof sectionSchema>;
 
-const objectFields = Object.keys(objectSchema) as (keyof ObjectColumns)[];
-
 export function hasObjectColumnLengths(columns: ObjectColumns, rows: number): boolean {
-  for (const field of objectFields) {
-    if (columns?.[field]?.length !== rows) {
-      return false;
-    }
-  }
-  return true;
+  return (
+    columns !== null &&
+    columns !== undefined &&
+    columns.entityIndex?.length === rows &&
+    columns.fragmentIndex?.length === rows &&
+    columns.u?.length === rows &&
+    columns.v?.length === rows &&
+    columns.baseZ?.length === rows &&
+    columns.heightEnvelope?.length === rows &&
+    columns.spanU?.length === rows &&
+    columns.spanV?.length === rows
+  );
 }
 
 export function hasObjectColumnTypes(columns: ObjectColumns): boolean {
-  for (const field of objectFields) {
-    const column: unknown = columns?.[field];
-    if (objectSchema[field] === 'uint') {
-      if (!(column instanceof Uint32Array || isTypedArray(column, 'Uint32Array'))) {
-        return false;
-      }
-    } else if (!(column instanceof Float32Array || isTypedArray(column, 'Float32Array'))) {
-      return false;
-    }
-  }
-  return true;
+  return (
+    columns !== null &&
+    columns !== undefined &&
+    isTypedArray(columns.entityIndex, 'Uint32Array') &&
+    isTypedArray(columns.fragmentIndex, 'Uint32Array') &&
+    isTypedArray(columns.u, 'Float32Array') &&
+    isTypedArray(columns.v, 'Float32Array') &&
+    isTypedArray(columns.baseZ, 'Float32Array') &&
+    isTypedArray(columns.heightEnvelope, 'Float32Array') &&
+    isTypedArray(columns.spanU, 'Uint32Array') &&
+    isTypedArray(columns.spanV, 'Uint32Array')
+  );
 }
 
 function encode<S extends Schema>(schema: S, rows: readonly Row<S>[]): Columns<S> {

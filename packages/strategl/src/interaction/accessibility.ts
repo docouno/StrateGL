@@ -66,6 +66,7 @@ function validateOptions(options: AccessibilityOptions): void {
   const { controller, camera, label, describeTarget, formatAnnouncement } = options;
   check(
     Boolean(controller) &&
+      typeof controller.getTarget === 'function' &&
       typeof controller.subscribe === 'function' &&
       typeof controller.setFocus === 'function' &&
       typeof controller.select === 'function' &&
@@ -336,19 +337,18 @@ export function attachAccessibility(
     return (traversal ??= buildFocusTraversal(snapshot));
   }
 
-  function targetInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
-    if (traversal !== undefined) {
-      return traversal.info(targetId, selected);
+  function resolveTargetInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
+    const currentSnapshot = controller.snapshot;
+    if (currentSnapshot === snapshot) {
+      if (focusedTarget !== null && focusedTarget.id === targetId) {
+        return focusedTarget.selected === selected ? focusedTarget : { ...focusedTarget, selected };
+      }
+      if (traversal !== undefined) {
+        return traversal.info(targetId, selected);
+      }
     }
     const target = controller.getTarget(targetId);
-    return target === null ? null : focusTargetInfo(snapshot, target, selected);
-  }
-
-  function resolveTargetInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
-    if (focusedTarget !== null && focusedTarget.id === targetId) {
-      return focusedTarget.selected === selected ? focusedTarget : { ...focusedTarget, selected };
-    }
-    return targetInfo(targetId, selected);
+    return target === null ? null : focusTargetInfo(currentSnapshot, target, selected);
   }
 
   function formatEvent(event: FocusAnnouncementEvent): string {
@@ -429,6 +429,7 @@ export function attachAccessibility(
     if (notify && !sceneChanged && !focusChanged && !selectionChanged) {
       return;
     }
+    const intent = sceneChanged ? null : pending;
     if (sceneChanged) {
       snapshot = nextSnapshot;
       traversal = undefined;
@@ -438,26 +439,20 @@ export function attachAccessibility(
       resetIntent();
     }
     const previousIds = selectedIds;
-    const intent = pending;
     if (selectionChanged) {
       selectedIds = new Set(nextSelection);
       selection = nextSelection;
       resetIntent();
     }
-    let target: FocusTargetInfo | null = null;
-    if (nextFocus !== null) {
-      const isSelected = selectedIds.has(nextFocus);
-      target =
-        focusedTarget !== null && focusedTarget.id === nextFocus
-          ? focusedTarget.selected === isSelected
-            ? focusedTarget
-            : { ...focusedTarget, selected: isSelected }
-          : targetInfo(nextFocus, isSelected);
+    const target =
+      nextFocus === null ? null : resolveTargetInfo(nextFocus, selectedIds.has(nextFocus));
+    renderActive(target, focusChanged);
+    if (disposed) {
+      return;
     }
     focusedTarget = target;
-    renderActive(target, focusChanged);
     focusedId = nextFocus;
-    if (!notify || disposed || !surface.matches(':focus')) {
+    if (!notify || !surface.matches(':focus')) {
       return;
     }
     const messages: string[] = [];

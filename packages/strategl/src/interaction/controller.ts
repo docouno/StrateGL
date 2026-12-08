@@ -176,7 +176,7 @@ function readSelection(input: unknown): {
   readonly ids: readonly string[];
   readonly set: ReadonlySet<string>;
 } {
-  if (input === EMPTY_SELECTION) {
+  if (input === EMPTY_SELECTION || (Array.isArray(input) && input.length === 0)) {
     return { ids: EMPTY_SELECTION, set: EMPTY_SELECTION_SET };
   }
   if (Array.isArray(input) && mintedSelections.has(input)) {
@@ -539,12 +539,14 @@ export function createInteractionController(
       check(syncedSelection === undefined || selectionControlled, 'Selection is uncontrolled');
       check(syncedHover === undefined || hoverControlled, 'Hover is uncontrolled');
       const nextSel =
-        syncedSelection === undefined || syncedSelection === selection
-          ? { ids: selection, set: selectionSet }
+        syncedSelection === undefined ||
+        syncedSelection === selection ||
+        (selection.length === 0 && Array.isArray(syncedSelection) && syncedSelection.length === 0)
+          ? null
           : readSelection(syncedSelection);
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
-      commit(index, nextSel.ids, nextHover, focusedId, nextSel.set);
+      commit(index, nextSel?.ids ?? selection, nextHover, focusedId, nextSel?.set);
       drain();
     },
     setScene(snapshot) {
@@ -567,13 +569,7 @@ export function createInteractionController(
       const nextHover = hoverControlled ? hoveredId : knownId(nextIndex, hoveredId);
       const nextFocus = knownId(nextIndex, focusedId);
 
-      commit(
-        nextIndex,
-        nextSelection,
-        nextHover,
-        nextFocus,
-        nextSelection === selection ? selectionSet : undefined,
-      );
+      commit(nextIndex, nextSelection, nextHover, nextFocus);
       if (previousHoverId !== hoveredId) {
         enqueue(onHoverChange, {
           previousId: previousHoverId,

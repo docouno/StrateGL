@@ -519,6 +519,84 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     );
     throwingA11y.dispose();
 
+    // Reentrant controller.setScene(S2) inside describeTarget during selectionChanged must pair
+    // controller.getTarget() with controller.snapshot (S2) instead of stale local snapshot (S1).
+    const { packScene } = await import('strategl/layout');
+    const makePairScene = (bU: number) =>
+      packScene({
+        origin: { u: 0, v: 0 },
+        containers: [{ id: 'root', parentId: null }],
+        fragments: [
+          {
+            fragmentId: 'ground',
+            logicalContainerId: 'root',
+            spatialHostId: 'root',
+            role: 'primary',
+            u: 0,
+            v: 0,
+            spanU: 60,
+            spanV: 10,
+          },
+        ],
+        nodes: [
+          { id: 'a', containerId: 'root' },
+          { id: 'b', containerId: 'root' },
+        ],
+        landmarks: [],
+        placements: [
+          { entityId: 'a', fragmentId: 'ground', u: 0, v: 0, baseZ: 0, heightEnvelope: 1 },
+          { entityId: 'b', fragmentId: 'ground', u: bU, v: 0, baseZ: 0, heightEnvelope: 1 },
+        ],
+        edges: [],
+        routes: [],
+        corridors: [],
+      });
+    const sceneOneChunk = makePairScene(1); // 'a' and 'b' in chunk 0
+    const sceneTwoChunks = makePairScene(40); // 'a' in chunk 0, 'b' in chunk 2
+    let replacedInDescribe = false;
+    let describeCalls = 0;
+    const reentrantController = createInteractionController({ snapshot: sceneOneChunk });
+    const reentrantA11y = attachAccessibility(surface, {
+      controller: reentrantController,
+      camera,
+      describeTarget: (t) => {
+        describeCalls++;
+        if (describeCalls === 2 && !replacedInDescribe) {
+          replacedInDescribe = true;
+          reentrantController.setScene(sceneTwoChunks);
+        }
+        return `Node ${t.id}`;
+      },
+    });
+    surface.focus();
+    reentrantController.setFocus('a');
+    reentrantController.select('b');
+    const reentrantLives = [...surface.querySelectorAll('[role="status"]')].map(
+      (live) => live.textContent,
+    );
+    reentrantA11y.dispose();
+
+    // Simultaneous controlled sync() + setFocus() inside onSelectionChange preserves keyboard intent.
+    const comboController = createInteractionController({
+      snapshot: sceneOneChunk,
+      selection: ['a', 'b'],
+      onSelectionChange: (event) => {
+        comboController.sync({ selection: event.next });
+        comboController.setFocus('b');
+      },
+    });
+    const comboA11y = attachAccessibility(surface, { controller: comboController, camera });
+    surface.focus();
+    comboController.setFocus('a');
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+    const comboLives = [...surface.querySelectorAll('[role="status"]')].map(
+      (live) => live.textContent,
+    );
+    const comboFocused = comboController.focusedId;
+    comboA11y.dispose();
+
     // Simultaneous focus+selection removal in setScene merges both live messages atomically.
     const merged = attachAccessibility(surface, { controller, camera, label: 'Custom map' });
     const treeLabel = surface.querySelector('[role="tree"]')?.getAttribute('aria-label');
@@ -531,14 +609,20 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     );
     merged.dispose();
 
-    // Option and surface validation rejects invalid inputs with RangeError (including SVGElement).
+    // Option and surface validation rejects invalid inputs with RangeError (including SVGElement & missing getTarget).
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const noGetTarget = { ...controller, getTarget: undefined };
     const validationErrors = [
       () => attachAccessibility(null as unknown as HTMLElement, { controller, camera }),
       () => attachAccessibility(document as unknown as HTMLElement, { controller, camera }),
       () => attachAccessibility(svg as unknown as HTMLElement, { controller, camera }),
       () =>
         attachAccessibility(surface, null as unknown as Parameters<typeof attachAccessibility>[1]),
+      () =>
+        attachAccessibility(surface, {
+          controller: noGetTarget as unknown as typeof controller,
+          camera,
+        }),
       () => attachAccessibility(surface, { controller, camera, label: '   ' }),
       () =>
         attachAccessibility(surface, {
@@ -564,6 +648,10 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
       noopLives,
       threwInKey,
       afterThrowLives,
+      replacedInDescribe,
+      reentrantLives,
+      comboFocused,
+      comboLives,
       mergedLives,
       validationErrors,
     };
@@ -579,7 +667,11 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     noopLives: ['', 'Deselected Node node-1, in root. 1 item selected.'],
     threwInKey: true,
     afterThrowLives: ['Selection cleared.', ''],
+    replacedInDescribe: true,
+    reentrantLives: ['Selected Node b. 1 item selected.', ''],
+    comboFocused: 'b',
+    comboLives: ['Selected Node a, in root. 1 item selected.', ''],
     mergedLives: ['Graph focus cleared. Selection cleared.', ''],
-    validationErrors: [true, true, true, true, true, true],
+    validationErrors: [true, true, true, true, true, true, true],
   });
 });

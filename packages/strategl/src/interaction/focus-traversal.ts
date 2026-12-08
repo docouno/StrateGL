@@ -476,10 +476,8 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
   }
 
   // Construct runtime closures in a separate lexical scope so V8 releases all build scratch buffers.
-  return createFocusTraversal(
+  return createFocusTraversal({
     snapshot,
-    count,
-    objectCount,
     kinds,
     recordIndices,
     fragmentIndices,
@@ -491,7 +489,7 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     subtreeEnds,
     containerEntries,
     indexById,
-  );
+  });
 
   function collectRows(
     columns: ObjectColumns,
@@ -561,22 +559,36 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
   }
 }
 
-function createFocusTraversal(
-  snapshot: SceneSnapshot,
-  count: number,
-  objectCount: number,
-  kinds: Uint8Array,
-  recordIndices: Uint32Array,
-  fragmentIndices: Uint32Array,
-  levels: Uint32Array,
-  posInSets: Uint32Array,
-  setSizes: Uint32Array,
-  childCounts: Uint32Array,
-  centers: Float64Array,
-  subtreeEnds: Uint32Array,
-  containerEntries: Uint32Array,
-  indexById: ReadonlyMap<string, number>,
-): FocusTraversal {
+interface FocusTraversalData {
+  readonly snapshot: SceneSnapshot;
+  readonly kinds: Uint8Array;
+  readonly recordIndices: Uint32Array;
+  readonly fragmentIndices: Uint32Array;
+  readonly levels: Uint32Array;
+  readonly posInSets: Uint32Array;
+  readonly setSizes: Uint32Array;
+  readonly childCounts: Uint32Array;
+  readonly centers: Float64Array;
+  readonly subtreeEnds: Uint32Array;
+  readonly containerEntries: Uint32Array;
+  readonly indexById: ReadonlyMap<string, number>;
+}
+
+function createFocusTraversal({
+  snapshot,
+  kinds,
+  recordIndices,
+  fragmentIndices,
+  levels,
+  posInSets,
+  setSizes,
+  childCounts,
+  centers,
+  subtreeEnds,
+  containerEntries,
+  indexById,
+}: FocusTraversalData): FocusTraversal {
+  const count = kinds.length;
   return { info, byOrder, byDirection };
 
   function idAt(index: number): string {
@@ -643,7 +655,15 @@ function createFocusTraversal(
     const index = current === null ? undefined : indexById.get(current);
     const iso = camera.mode === 'isometric';
     if (index === undefined) {
-      const match = nearest(camera.centerU, camera.centerV, 0, iso, objectCount === 0, 0, count);
+      const match = nearest(
+        camera.centerU,
+        camera.centerV,
+        0,
+        iso,
+        count === containerEntries.length,
+        0,
+        count,
+      );
       return match >= 0 ? idAt(match) : null;
     }
 

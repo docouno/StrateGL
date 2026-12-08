@@ -341,26 +341,28 @@ it('matches fast-path silhouette resolution identically with wrapped WorldPack.r
     customWorld,
   );
   for (const detail of ['full', 'coarse'] as const) {
-    for (const [u, v, z] of [
-      [2.1, 2.5, 1], // outside inset shell.min[0] (0.2 * 3 = 0.6)
-      [2.5, 2.1, 1], // outside inset shell.min[1] (0.15 * 2 = 0.3)
-      [4.9, 3.0, 1], // outside inset shell.max[0] (0.9 * 3 = 2.7)
-      [3.8, 3.0, 1], // between the two inset boxes (gap in [0.55..0.65]*3)
-      [3.2, 3.0, 1.6], // hits first box (tie between winner and loser; winner must win!)
-      [4.3, 3.0, 1.8], // hits second box (tie at shell top z = 1.8; winner must win!)
-      [8.5, 8.5, 2], // flat shape
-      [9.2, 3.0, 1.6], // mapped landmark kind 'relay'
+    for (const [u, v, z, expected] of [
+      // Rays inside the entity AABB [2..5, 2..4, 0..2] that isolate each inset shell bound miss:
+      [2.4, 2.5, 1.8, { kind: 'container' }], // misses inset shell.min[0] (2.6)
+      [3.0, 2.25, 1.8, { kind: 'container' }], // misses inset shell.min[1] (2.3)
+      [4.9, 3.0, 0.1, { kind: 'container' }], // misses inset shell.max[0] (4.7)
+      // Inside inset shell (hits coarse shell vMax), but passes cleanly through gap between the 2 boxes in full:
+      [
+        3.85,
+        3.65,
+        0.25,
+        detail === 'coarse' ? { kind: 'node', id: 'winner', face: 'vMax' } : { kind: 'container' },
+      ],
+      [3.2, 3.0, 1.6, { kind: 'node', id: 'winner' }], // hits first box (tie between winner and loser)
+      [4.3, 3.0, 1.8, { kind: 'node', id: 'winner' }], // hits second box (tie at shell top z = 1.8)
+      [8.5, 8.5, 2, { kind: 'node', id: 'flat' }], // flat shape
+      [9.2, 3.0, 1.6, { kind: 'landmark', id: 'relay-lm', landmarkKind: 'relay' }], // mapped landmark 'relay'
     ] as const) {
       const screen = projected(fc.camera, LARGE.u + u, LARGE.v + v, z);
       const fast = pick({ ...fc, ...screen, detail });
       const slow = pick({ ...fc, world: customWrapped, ...screen, detail });
       expect(fast).toEqual(slow);
-      if (u === 4.3 && v === 3.0 && z === 1.8) {
-        expect(fast).toMatchObject({ kind: 'node', id: 'winner' });
-      }
-      if (u === 9.2 && v === 3.0 && z === 1.6) {
-        expect(fast).toMatchObject({ kind: 'landmark', id: 'relay-lm', landmarkKind: 'relay' });
-      }
+      expect(fast).toMatchObject(expected);
     }
   }
 });

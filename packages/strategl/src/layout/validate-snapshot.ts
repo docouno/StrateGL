@@ -18,7 +18,7 @@ export interface ValidatedTargetData {
 
 export function hasValidOrigin(origin: unknown): origin is Float64Array<ArrayBuffer> {
   return (
-    (origin instanceof Float64Array || isTypedArray(origin, 'Float64Array')) &&
+    isTypedArray(origin, 'Float64Array') &&
     origin.byteLength === 24 &&
     Number.isFinite(origin[0]) &&
     Number.isFinite(origin[1]) &&
@@ -178,15 +178,18 @@ export function validateSceneSnapshot(
   function addId(value: unknown): string {
     const id = readId(value);
     if (slots !== null) {
-      if (slots.has(id)) {
+      const prevSize = slots.size;
+      slots.set(id, nextSlot);
+      if (slots.size === prevSize) {
         throw new RangeError(`Duplicate snapshot ID: ${id}`);
       }
-      slots.set(id, nextSlot++);
+      nextSlot++;
     } else {
-      if (ids!.has(id)) {
+      const prevSize = ids!.size;
+      ids!.add(id);
+      if (ids!.size === prevSize) {
         throw new RangeError(`Duplicate snapshot ID: ${id}`);
       }
-      ids!.add(id);
     }
     return id;
   }
@@ -206,10 +209,11 @@ export function validateSceneSnapshot(
   forEachDense(snapshot.fragments, 'snapshot fragments', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot fragment');
     const id = readId(raw.fragmentId);
-    if (fragmentIds.has(id)) {
+    const prevFragmentCount = fragmentIds.size;
+    fragmentIds.add(id);
+    if (fragmentIds.size === prevFragmentCount) {
       throw new RangeError(`Duplicate fragment ID: ${id}`);
     }
-    fragmentIds.add(id);
 
     const { u, v, spanU, spanV, role, logicalContainerId, spatialHostId } = snapshot.fragments[i]!;
     if (

@@ -292,30 +292,50 @@ export function buildHighlights(
   hoveredId: string | null,
   focusedId: string | null,
 ): HighlightState {
-  const masks = new Map<string, number>();
-  function add(id: string | null, bit: number): void {
-    if (id !== null && index.slots.has(id)) {
-      masks.set(id, (masks.get(id) ?? 0) | bit);
-    }
-  }
-  for (let i = 0; i < selection.length; i++) {
-    add(selection[i]!, 1);
-  }
-  add(hoveredId, 2);
-  add(focusedId, 4);
-  if (masks.size === 0) {
-    return { targets: EMPTY_HIGHLIGHTS, selectionChunks: EMPTY_CHUNKS };
-  }
-
   const result: HighlightTarget[] = [];
   const selectionChunkSet = new Set<number>();
-  for (const [id, mask] of masks) {
-    const slot = index.slots.get(id)!;
+  let sawHover = false;
+  let sawFocus = false;
+
+  for (let i = 0; i < selection.length; i++) {
+    const id = selection[i]!;
+    const slot = index.slots.get(id);
+    if (slot === undefined) {
+      continue;
+    }
+    let mask = 1;
+    if (id === hoveredId) {
+      mask |= 2;
+      sawHover = true;
+    }
+    if (id === focusedId) {
+      mask |= 4;
+      sawFocus = true;
+    }
     const item = highlightFor(index, id, slot, mask);
     result.push(item);
-    if ((mask & 1) !== 0 && item.kind !== 'container') {
+    if (item.kind !== 'container') {
       selectionChunkSet.add(item.address.chunk);
     }
+  }
+  if (hoveredId !== null && !sawHover) {
+    const slot = index.slots.get(hoveredId);
+    if (slot !== undefined) {
+      const sameFocus = focusedId === hoveredId;
+      if (sameFocus) {
+        sawFocus = true;
+      }
+      result.push(highlightFor(index, hoveredId, slot, sameFocus ? 6 : 2));
+    }
+  }
+  if (focusedId !== null && !sawFocus) {
+    const slot = index.slots.get(focusedId);
+    if (slot !== undefined) {
+      result.push(highlightFor(index, focusedId, slot, 4));
+    }
+  }
+  if (result.length === 0) {
+    return { targets: EMPTY_HIGHLIGHTS, selectionChunks: EMPTY_CHUNKS };
   }
   result.sort(compareHighlights);
   return {
