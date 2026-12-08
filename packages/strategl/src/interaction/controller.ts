@@ -232,11 +232,19 @@ function selectId(
     if (mode === 'add') {
       return selection;
     }
-    return selection.length === 1
-      ? EMPTY_SELECTION
-      : mintSelection(selection.filter((value) => value !== id));
+    if (selection.length === 1) {
+      return EMPTY_SELECTION;
+    }
+    const next = [...selection];
+    next.splice(selection.indexOf(id), 1);
+    return mintSelection(next);
   }
-  return mode === 'remove' ? selection : mintSelection([...selection, id]);
+  if (mode === 'remove') {
+    return selection;
+  }
+  const next = [...selection];
+  next.push(id);
+  return mintSelection(next);
 }
 
 function knownId(index: TargetIndex, id: string | null): string | null {

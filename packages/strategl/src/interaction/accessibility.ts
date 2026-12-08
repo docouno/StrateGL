@@ -159,17 +159,19 @@ function createTreeId(surface: HTMLElement, view: NonNullable<Document['defaultV
 }
 
 function classifySelection(
-  previous: ReadonlySet<string>,
+  previous: ReadonlySet<string> | null,
   next: ReadonlySet<string>,
+  delta: SelectionDelta | undefined,
+  cleared: boolean,
   intent: KeySelection | null,
   info: (id: string, selected: boolean) => FocusTargetInfo | null,
 ): FocusAnnouncementEvent | null {
   if (next.size === 0) {
-    if (previous.size === 0) {
+    if (!cleared) {
       return null;
     }
-    if (intent?.kind === 'toggle-off' && previous.size === 1 && previous.has(intent.targetId)) {
-      const target = info(intent.targetId, false);
+    if (delta !== undefined) {
+      const target = info(delta.id, false);
       if (target) {
         return { type: 'select', target, selected: false, selectionCount: 0 };
       }
@@ -184,14 +186,22 @@ function classifySelection(
     }
   }
 
-  if (Math.abs(next.size - previous.size) > 1 && next.size !== 1) {
+  if (delta !== undefined) {
+    const target = info(delta.id, delta.added);
+    return target
+      ? { type: 'select', target, selected: delta.added, selectionCount: next.size }
+      : { type: 'selection-updated', selectionCount: next.size };
+  }
+
+  const prev = previous!;
+  if (Math.abs(next.size - prev.size) > 1 && next.size !== 1) {
     return { type: 'selection-updated', selectionCount: next.size };
   }
 
   let addedCount = 0;
   let addedId = '';
   for (const id of next) {
-    if (!previous.has(id)) {
+    if (!prev.has(id)) {
       addedId = id;
       if (++addedCount > 1) {
         return { type: 'selection-updated', selectionCount: next.size };
@@ -207,7 +217,7 @@ function classifySelection(
 
   let removedCount = 0;
   let removedId = '';
-  for (const id of previous) {
+  for (const id of prev) {
     if (!next.has(id)) {
       removedId = id;
       if (++removedCount > 1) {
@@ -502,16 +512,18 @@ export function attachAccessibility(
       resetIntent();
     }
     let previousIds: ReadonlySet<string> | null = null;
-    let clearedPrevSize = 0;
-    let clearedToggleOff: string | null = null;
     let singleDelta: SelectionDelta | undefined;
+    let cleared = false;
     if (selectionChanged) {
       if (nextSelection.length === 0) {
-        clearedPrevSize = selectedIds.size;
-        clearedToggleOff =
-          intent?.kind === 'toggle-off' && clearedPrevSize === 1 && selectedIds.has(intent.targetId)
-            ? intent.targetId
-            : null;
+        cleared = selectedIds.size > 0;
+        if (
+          intent?.kind === 'toggle-off' &&
+          selectedIds.size === 1 &&
+          selectedIds.has(intent.targetId)
+        ) {
+          singleDelta = { id: intent.targetId, added: false };
+        }
         selectedIds.clear();
       } else {
         const delta =
@@ -552,37 +564,14 @@ export function attachAccessibility(
       }
     }
     if (selectionChanged && !disposed && surface.matches(':focus')) {
-      let event: FocusAnnouncementEvent | null;
-      if (previousIds !== null) {
-        event = classifySelection(previousIds, selectedIds, intent, resolveAnnouncementInfo);
-      } else if (singleDelta !== undefined) {
-        const nextCount = selectedIds.size;
-        const replaced =
-          intent?.kind === 'replace' && nextCount === 1 && nextSelection[0] === intent.targetId
-            ? resolveAnnouncementInfo(intent.targetId, true)
-            : null;
-        if (replaced) {
-          event = { type: 'select', target: replaced, selected: true, selectionCount: 1 };
-        } else {
-          const changed = resolveAnnouncementInfo(singleDelta.id, singleDelta.added);
-          event = changed
-            ? {
-                type: 'select',
-                target: changed,
-                selected: singleDelta.added,
-                selectionCount: nextCount,
-              }
-            : { type: 'selection-updated', selectionCount: nextCount };
-        }
-      } else if (clearedPrevSize === 0) {
-        event = null;
-      } else {
-        const toggled =
-          clearedToggleOff === null ? null : resolveAnnouncementInfo(clearedToggleOff, false);
-        event = toggled
-          ? { type: 'select', target: toggled, selected: false, selectionCount: 0 }
-          : { type: 'selection-cleared' };
-      }
+      const event = classifySelection(
+        previousIds,
+        selectedIds,
+        singleDelta,
+        cleared,
+        intent,
+        resolveAnnouncementInfo,
+      );
       if (event !== null) {
         const msg = formatEvent(event);
         if (msg.length > 0) {

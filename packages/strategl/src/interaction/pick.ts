@@ -169,6 +169,8 @@ function createScratch() {
     centerUHi: 0,
     centerVLo: 0,
     centerVHi: 0,
+    // [0..3]: chunk/fragment-local [uHi, uLo, vHi, vLo]; [4..7]: flat-shifted [qUHi, qULo, qVHi, qVLo].
+    localRay: new Float64Array(8),
     bestZ: MISS,
     bestChunk: 0,
     bestObject: 0,
@@ -337,20 +339,71 @@ function collectChunks(tree: DecodedSpatialIndex, iso: boolean, scratch: Scratch
   }
 }
 
+/** Writes (hi + lo) + delta as a normalized 106-bit pair at out[offset..offset+1]. */
+function addLocalAxis(
+  out: Float64Array,
+  offset: number,
+  hi: number,
+  lo: number,
+  delta: number,
+): void {
+  const sHi = hi + delta;
+  const sV = sHi - hi;
+  const err = (Number.isFinite(sHi) ? hi - (sHi - sV) + (delta - sV) : 0) + lo;
+  const rHi = sHi + err;
+  const rV = rHi - sHi;
+  out[offset] = rHi;
+  out[offset + 1] = Number.isFinite(rHi) ? sHi - (rHi - rV) + (err - rV) : 0;
+}
+
+/** Writes (center - origin) + ray as a normalized 106-bit pair at out[offset..offset+1]. */
+function setLocalAxis(
+  out: Float64Array,
+  offset: number,
+  center: number,
+  origin: number,
+  ray: number,
+): void {
+  const dHi = center - origin;
+  const dV = dHi - center;
+  const dLo = Number.isFinite(dHi) ? center - (dHi - dV) + (-origin - dV) : 0;
+  addLocalAxis(out, offset, dHi, dLo, ray);
+}
+
+/** Computes (base + extent) - (rayHi + rayLo) without cancellation near base + extent. */
+function edgeMinusRay(base: number, extent: number, rayHi: number, rayLo: number): number {
+  const eHi = base + extent;
+  const eV = eHi - base;
+  const eLo = Number.isFinite(eHi) ? base - (eHi - eV) + (extent - eV) : 0;
+  const dHi = eHi - rayHi;
+  const dV = dHi - eHi;
+  const dLo = Number.isFinite(dHi) ? eHi - (dHi - dV) + (-rayHi - dV) : 0;
+  return dHi + (dLo + eLo - rayLo);
+}
+
 function flatRectangleExit(
   u: number,
   v: number,
   baseZ: number,
   spanU: number,
   spanV: number,
-  rayU: number,
-  rayV: number,
   scratch: Scratch,
 ): number {
-  const qU = rayU + ISO_HEIGHT * baseZ;
-  const qV = rayV + ISO_HEIGHT * baseZ;
+  const localRay = scratch.localRay;
+  const shift = ISO_HEIGHT * baseZ;
+  addLocalAxis(localRay, 4, localRay[0]!, localRay[1]!, shift);
+  addLocalAxis(localRay, 6, localRay[2]!, localRay[3]!, shift);
+  const qUHi = localRay[4]!;
+  const qULo = localRay[5]!;
+  const qVHi = localRay[6]!;
+  const qVLo = localRay[7]!;
   scratch.hitFace = undefined;
-  return qU >= u && qU <= u + spanU && qV >= v && qV <= v + spanV ? baseZ : MISS;
+  return edgeMinusRay(u, 0, qUHi, qULo) <= 0 &&
+    edgeMinusRay(u, spanU, qUHi, qULo) >= 0 &&
+    edgeMinusRay(v, 0, qVHi, qVLo) <= 0 &&
+    edgeMinusRay(v, spanV, qVHi, qVLo) >= 0
+    ? baseZ
+    : MISS;
 }
 
 function scaledBoxesExit(
@@ -364,20 +417,23 @@ function scaledBoxesExit(
   u: number,
   v: number,
   baseZ: number,
-  rayU: number,
-  rayV: number,
   scratch: Scratch,
 ): number {
+  const localRay = scratch.localRay;
+  const uHi = localRay[0]!;
+  const uLo = localRay[1]!;
+  const vHi = localRay[2]!;
+  const vLo = localRay[3]!;
   let best = MISS;
   for (let i = 0; i < boxes.length; i++) {
     const { min, max } = boxes[i]!;
     const top = baseZ + max[2] * scaleZ;
-    const uMax = (u + max[0] * scaleU - rayU) / ISO_HEIGHT;
-    const vMax = (v + max[1] * scaleV - rayV) / ISO_HEIGHT;
+    const uMax = edgeMinusRay(u, max[0] * scaleU, uHi, uLo) / ISO_HEIGHT;
+    const vMax = edgeMinusRay(v, max[1] * scaleV, vHi, vLo) / ISO_HEIGHT;
     const enter = Math.max(
       baseZ + min[2] * scaleZ,
-      (u + min[0] * scaleU - rayU) / ISO_HEIGHT,
-      (v + min[1] * scaleV - rayV) / ISO_HEIGHT,
+      edgeMinusRay(u, min[0] * scaleU, uHi, uLo) / ISO_HEIGHT,
+      edgeMinusRay(v, min[1] * scaleV, vHi, vLo) / ISO_HEIGHT,
     );
     const exit = Math.min(top, uMax, vMax);
     if (enter <= exit && exit > best) {
@@ -396,14 +452,12 @@ function silhouetteExit(
   baseZ: number,
   spanU: number,
   spanV: number,
-  rayU: number,
-  rayV: number,
   scratch: Scratch,
 ): number {
   if (silhouette.type === 'rectangle') {
-    return flatRectangleExit(u, v, baseZ, spanU, spanV, rayU, rayV, scratch);
+    return flatRectangleExit(u, v, baseZ, spanU, spanV, scratch);
   }
-  return scaledBoxesExit(silhouette.boxes, 1, 1, 1, u, v, baseZ, rayU, rayV, scratch);
+  return scaledBoxesExit(silhouette.boxes, 1, 1, 1, u, v, baseZ, scratch);
 }
 
 function scanChunk(
@@ -417,12 +471,12 @@ function scanChunk(
   ensureEntityChunkValid(tree, ci);
   const { snapshot, camera } = query;
   const chunk = checkedChunk(snapshot, tree, ci);
-  const localU = camera.centerU - chunk.origin[0]! + scratch.rayU;
-  const localV = camera.centerV - chunk.origin[1]! + scratch.rayV;
-  const uLo = lower(localU);
-  const uHi = upper(localU);
-  const vLo = lower(localV);
-  const vHi = upper(localV);
+  setLocalAxis(scratch.localRay, 0, camera.centerU, chunk.origin[0]!, scratch.rayU);
+  setLocalAxis(scratch.localRay, 2, camera.centerV, chunk.origin[1]!, scratch.rayV);
+  const uLo = lower(scratch.localRay[0]!);
+  const uHi = upper(scratch.localRay[0]!);
+  const vLo = lower(scratch.localRay[2]!);
+  const vHi = upper(scratch.localRay[2]!);
   const nodeCount = tree.chunkNodeCounts[ci]!;
   const levelOffset = tree.chunkEntityLevelOffsets[ci]!;
   const nodeOffset = tree.chunkEntityNodeOffsets[ci]!;
@@ -488,17 +542,7 @@ function scanChunk(
         level--;
         continue walk;
       }
-      const hitZ = resolveObject(
-        query,
-        fastResolve,
-        chunk,
-        object,
-        nodeCount,
-        iso,
-        localU,
-        localV,
-        scratch,
-      );
+      const hitZ = resolveObject(query, fastResolve, chunk, object, nodeCount, iso, scratch);
       if (
         hitZ !== MISS &&
         (hitZ > scratch.bestZ ||
@@ -522,8 +566,6 @@ function resolveObject(
   object: number,
   nodeCount: number,
   iso: boolean,
-  localU: number,
-  localV: number,
   scratch: Scratch,
 ): number {
   const { snapshot, world, detail } = query;
@@ -544,9 +586,19 @@ function resolveObject(
   const v = columns.v[row]!;
   const spanU = columns.spanU[row]!;
   const spanV = columns.spanV[row]!;
+  const localRay = scratch.localRay;
+  const uHi = localRay[0]!;
+  const uLo = localRay[1]!;
+  const vHi = localRay[2]!;
+  const vLo = localRay[3]!;
   if (!iso) {
     scratch.hitFace = undefined;
-    return localU >= u && localU <= u + spanU && localV >= v && localV <= v + spanV ? 0 : MISS;
+    return edgeMinusRay(u, 0, uHi, uLo) <= 0 &&
+      edgeMinusRay(u, spanU, uHi, uLo) >= 0 &&
+      edgeMinusRay(v, 0, vHi, vLo) <= 0 &&
+      edgeMinusRay(v, spanV, vHi, vLo) >= 0
+      ? 0
+      : MISS;
   }
 
   const heightEnvelope = columns.heightEnvelope[row]!;
@@ -564,38 +616,27 @@ function resolveObject(
       view,
     );
     if (view.flat) {
-      return flatRectangleExit(u, v, baseZ, spanU, spanV, localU, localV, scratch);
+      return flatRectangleExit(u, v, baseZ, spanU, spanV, scratch);
     }
     if (view.shell !== null) {
       const { min, max } = view.shell;
       const shellExit = Math.min(
         baseZ + max[2] * view.scaleZ,
-        (u + max[0] * view.scaleU - localU) / ISO_HEIGHT,
-        (v + max[1] * view.scaleV - localV) / ISO_HEIGHT,
+        edgeMinusRay(u, max[0] * view.scaleU, uHi, uLo) / ISO_HEIGHT,
+        edgeMinusRay(v, max[1] * view.scaleV, vHi, vLo) / ISO_HEIGHT,
       );
       if (
         shellExit < scratch.bestZ ||
         Math.max(
           baseZ + min[2] * view.scaleZ,
-          (u + min[0] * view.scaleU - localU) / ISO_HEIGHT,
-          (v + min[1] * view.scaleV - localV) / ISO_HEIGHT,
+          edgeMinusRay(u, min[0] * view.scaleU, uHi, uLo) / ISO_HEIGHT,
+          edgeMinusRay(v, min[1] * view.scaleV, vHi, vLo) / ISO_HEIGHT,
         ) > shellExit
       ) {
         return MISS;
       }
     }
-    return scaledBoxesExit(
-      view.boxes,
-      view.scaleU,
-      view.scaleV,
-      view.scaleZ,
-      u,
-      v,
-      baseZ,
-      localU,
-      localV,
-      scratch,
-    );
+    return scaledBoxesExit(view.boxes, view.scaleU, view.scaleV, view.scaleZ, u, v, baseZ, scratch);
   }
 
   const footprint = [spanU, spanV] as const;
@@ -608,7 +649,7 @@ function resolveObject(
     detail: detail ?? 'full',
     attributes: entity.attributes,
   });
-  return silhouetteExit(silhouette, u, v, baseZ, spanU, spanV, localU, localV, scratch);
+  return silhouetteExit(silhouette, u, v, baseZ, spanU, spanV, scratch);
 }
 
 function findFragment(
@@ -666,9 +707,18 @@ function findFragment(
     }
     const fragment = snapshot.fragments[index];
     check(isPlainObject(fragment), 'Invalid spatial index fragment reference');
-    const du = camera.centerU - fragment.u + scratch.rayU;
-    const dv = camera.centerV - fragment.v + scratch.rayV;
-    if (du >= 0 && du <= fragment.spanU && dv >= 0 && dv <= fragment.spanV) {
+    setLocalAxis(scratch.localRay, 0, camera.centerU, fragment.u, scratch.rayU);
+    setLocalAxis(scratch.localRay, 2, camera.centerV, fragment.v, scratch.rayV);
+    const duHi = scratch.localRay[0]!;
+    const duLo = scratch.localRay[1]!;
+    const dvHi = scratch.localRay[2]!;
+    const dvLo = scratch.localRay[3]!;
+    if (
+      edgeMinusRay(0, 0, duHi, duLo) <= 0 &&
+      edgeMinusRay(0, fragment.spanU, duHi, duLo) >= 0 &&
+      edgeMinusRay(0, 0, dvHi, dvLo) <= 0 &&
+      edgeMinusRay(0, fragment.spanV, dvHi, dvLo) >= 0
+    ) {
       bestFragment = index;
       bestDepth = depth;
     }

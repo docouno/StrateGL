@@ -459,12 +459,19 @@ interface FocusPreorderTables {
 
 /** Build from a validated TargetIndex (shared with InteractionController). */
 export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
-  // Build pre-order tables in a separate scope so V8 releases eU/eV/CSR/sort scratch
-  // before buildFocusSpatialTree allocates its Hilbert sort buffers.
-  const { tables, entityOrders } = buildFocusPreorder(index);
-  const entityTree = buildFocusSpatialTree(entityOrders, tables.centers);
+  // Build pre-order tables and entityTree in nested scopes so V8 Ignition releases
+  // build scratch and entityOrders before building containerTree.
+  const { tables, entityTree } = buildPreorderAndEntityTree(index);
   const containerTree = buildFocusSpatialTree(tables.containerEntries, tables.centers);
   return createFocusTraversal(index, tables, entityTree, containerTree);
+}
+
+function buildPreorderAndEntityTree(index: TargetIndex): {
+  readonly tables: FocusPreorderTables;
+  readonly entityTree: FocusSpatialTree;
+} {
+  const { tables, entityOrders } = buildFocusPreorder(index);
+  return { tables, entityTree: buildFocusSpatialTree(entityOrders, tables.centers) };
 }
 
 function buildFocusPreorder(index: TargetIndex): {

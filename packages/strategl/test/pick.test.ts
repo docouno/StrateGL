@@ -483,6 +483,213 @@ it.each([
   },
 );
 
+it('maintains spatial index soundness and edge parity under origin-span cancellation', () => {
+  const world = compileWorldPack(Prisms);
+
+  // 1. maxU === 0 from pure packScene(): adding a distant bystander in the same chunk must not flip a miss to a hit.
+  for (const mode of ['plan', 'isometric'] as const) {
+    const height = mode === 'isometric' ? 1 : 0;
+    const solo = packScene(
+      placed([{ id: 'wide', u: 0, v: 0, height, footprint: [2 ** 31, 1] }], {
+        u: -(2 ** 31),
+        v: 0,
+      }),
+    );
+    const withBystander = packScene(
+      placed(
+        [
+          { id: 'wide', u: 0, v: 0, height, footprint: [2 ** 31, 1] },
+          { id: 'bystander', u: 1, v: 10, height, footprint: [2 ** 31, 1] },
+        ],
+        { u: -(2 ** 31), v: 0 },
+      ),
+    );
+    const camera = {
+      mode,
+      centerU: 2 ** -22,
+      centerV: 0.5,
+      zoom: mode === 'isometric' ? 64 : 32,
+      widthCss: 64,
+      heightCss: 64,
+    };
+    const soloHit = pick({
+      snapshot: solo,
+      index: buildSpatialIndex(solo),
+      camera,
+      world,
+      xCss: 32,
+      yCss: 32,
+    });
+    const bystanderHit = pick({
+      snapshot: withBystander,
+      index: buildSpatialIndex(withBystander),
+      camera,
+      world,
+      xCss: 32,
+      yCss: 32,
+    });
+    expect(soloHit.kind).toBe('background');
+    expect(bystanderHit.kind).toBe('background');
+  }
+
+  // 2. minU cancellation on a 1x1 node from pure packScene() with a bystander in the same chunk.
+  const minBase = placed([{ id: 'tiny', u: 0, v: 0, height: 0 }], { u: -16, v: 0 });
+  const minWithBystander = placed(
+    [
+      { id: 'tiny', u: 0, v: 0, height: 0 },
+      { id: 'bystander', u: 6, v: 10, height: 0 },
+    ],
+    { u: -16, v: 0 },
+  );
+  const minCamera = {
+    mode: 'plan' as const,
+    centerU: -(2 ** -50),
+    centerV: 0.5,
+    zoom: 32,
+    widthCss: 64,
+    heightCss: 64,
+  };
+  const minSoloSnap = packScene({
+    ...minBase,
+    fragments: [{ ...minBase.fragments[0]!, u: 0, spanU: 16, v: 0, spanV: 16 }],
+    placements: minBase.placements.map((p) =>
+      p.entityId === 'tiny' ? { ...p, u: -(2 ** -55) } : p,
+    ),
+  });
+  const minBystanderSnap = packScene({
+    ...minWithBystander,
+    fragments: [{ ...minWithBystander.fragments[0]!, u: 0, spanU: 16, v: 0, spanV: 16 }],
+    placements: minWithBystander.placements.map((p) =>
+      p.entityId === 'tiny' ? { ...p, u: -(2 ** -55) } : p,
+    ),
+  });
+  expect(
+    pick({
+      snapshot: minSoloSnap,
+      index: buildSpatialIndex(minSoloSnap),
+      camera: minCamera,
+      world,
+      xCss: 32,
+      yCss: 32,
+    }).kind,
+  ).toBe('background');
+  expect(
+    pick({
+      snapshot: minBystanderSnap,
+      index: buildSpatialIndex(minBystanderSnap),
+      camera: minCamera,
+      world,
+      xCss: 32,
+      yCss: 32,
+    }).kind,
+  ).toBe('background');
+
+  // 3. Exact ray strictly inside u + spanU when centerU - ou rounds up and u + spanU rounds down.
+  const ou = -(2 ** 32 + 1);
+  const spanU = 2 ** 32 - 2;
+  const localU = Math.fround(0.5 + 2 ** -22);
+  const insideBase = packScene(
+    placed([{ id: 'inside', u: 0, v: 0, height: 0, footprint: [spanU, 1] }]),
+  );
+  const insideChunk = insideBase.chunks[0]!;
+  const insideSnap: SceneSnapshot = {
+    ...insideBase,
+    chunks: [
+      {
+        ...insideChunk,
+        origin: new Float64Array([ou, 0, 0]),
+        bounds: {
+          minU: ou + localU,
+          minV: 0,
+          minZ: 0,
+          maxU: -2.5 + 2 ** -21,
+          maxV: 1,
+          maxHeightZ: 0,
+        },
+        nodes: { ...insideChunk.nodes, u: new Float32Array([localU]), v: new Float32Array([0]) },
+      },
+    ],
+  };
+  const insideCam = {
+    mode: 'plan' as const,
+    centerU: -2.5 + 3 * 2 ** -23,
+    centerV: 0.5,
+    zoom: 2 ** 23,
+    widthCss: 64,
+    heightCss: 64,
+  };
+  expect(
+    pick({
+      snapshot: insideSnap,
+      index: buildSpatialIndex(insideSnap),
+      camera: insideCam,
+      world,
+      xCss: 32 - 1.5,
+      yCss: 32,
+    }),
+  ).toMatchObject({ kind: 'node', id: 'inside' });
+
+  // 4. Fragment upper-edge cancellation: ray at -1 + (1 + 2^-49) = +2^-49 passes tree widening
+  //    but must miss fragment [-16, 0] in the leaf test (where single-Float64 rounds 15 + 1 + 2^-49 -> 16).
+  const fragScene = packScene({
+    ...placed([], { u: -16, v: 0 }),
+    fragments: [
+      {
+        fragmentId: 'ground',
+        logicalContainerId: 'root',
+        spatialHostId: 'root',
+        role: 'primary',
+        u: -16,
+        v: 0,
+        spanU: 16,
+        spanV: 16,
+      },
+    ],
+  });
+  expect(
+    pick({
+      snapshot: fragScene,
+      index: buildSpatialIndex(fragScene),
+      camera: { mode: 'plan', centerU: -1, centerV: 8, zoom: 1, widthCss: 2, heightCss: 16 },
+      world,
+      xCss: 2 + 2 ** -49,
+      yCss: 8,
+    }).kind,
+  ).toBe('background');
+});
+
+it.each(['isometric', 'plan'] as const)(
+  'returns background when picking an empty scene in %s mode',
+  (mode) => {
+    const empty = packScene({
+      origin: ZERO,
+      containers: [],
+      fragments: [],
+      nodes: [],
+      landmarks: [],
+      placements: [],
+      edges: [],
+      routes: [],
+      corridors: [],
+    });
+    const index = buildSpatialIndex(empty);
+    const camera = { mode, centerU: 10, centerV: 20, zoom: 32, widthCss: 64, heightCss: 64 };
+    const hit = pick({
+      snapshot: empty,
+      index,
+      camera,
+      world: compileWorldPack(Prisms),
+      xCss: 32,
+      yCss: 32,
+    });
+    expect(hit).toEqual({
+      kind: 'background',
+      geometryRevision: empty.geometryRevision,
+      worldPoint: { u: 10, v: 20, z: 0 },
+    });
+  },
+);
+
 it('uses exact fragment extents and the deepest spatial host before background', () => {
   const draft = placed(
     [
