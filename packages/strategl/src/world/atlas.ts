@@ -1,5 +1,5 @@
 import type { MaterialAtlas, MaterialRegion } from '../render/backend.js';
-import { isTypedArray } from '../render/limits.js';
+import { isTypedArray } from '../guards.js';
 import type { WorldMaterials } from './types.js';
 import { addId, check, checkObject, deepFreeze, forEachDense, own } from './validate.js';
 

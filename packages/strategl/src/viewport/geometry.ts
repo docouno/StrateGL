@@ -45,11 +45,11 @@ export function checkBounds(b: Bounds): void {
 // focus subtraction and projection. All SAT axes then use ordinary comparisons.
 const ROUNDOFF = 8 * Number.EPSILON;
 
-function lower(value: number): number {
+export function lower(value: number): number {
   return value - Math.abs(value) * ROUNDOFF;
 }
 
-function upper(value: number): number {
+export function upper(value: number): number {
   return value + Math.abs(value) * ROUNDOFF;
 }
 
@@ -68,18 +68,47 @@ export function intersects(
   }
   const halfX = upper((width / 2 + margin) / pose.planZoom);
   const halfY = upper((height / 2 + margin) / pose.planZoom);
-  const u0 = lower(b.minU - pose.centerU),
-    u1 = upper(b.maxU - pose.centerU);
-  const v0 = lower(b.minV - pose.centerV),
-    v1 = upper(b.maxV - pose.centerV);
+  return intersectsFrustum(
+    mode,
+    pose.centerU,
+    pose.centerV,
+    halfX,
+    halfY,
+    halfY + halfX / 2,
+    b.minU,
+    b.minV,
+    b.minZ,
+    b.maxU,
+    b.maxV,
+    b.maxHeightZ,
+  );
+}
+
+export function intersectsFrustum(
+  mode: ViewMode,
+  centerU: number,
+  centerV: number,
+  halfX: number,
+  halfY: number,
+  diagonal: number,
+  minU: number,
+  minV: number,
+  minZ: number,
+  maxU: number,
+  maxV: number,
+  maxZ: number,
+): boolean {
+  const u0 = lower(minU - centerU),
+    u1 = upper(maxU - centerU);
+  const v0 = lower(minV - centerV),
+    v1 = upper(maxV - centerV);
   if (mode === 'plan') {
     return u0 <= halfX && u1 >= -halfX && v0 <= halfY && v1 >= -halfY;
   }
-  const bottom = lower(ISO_HEIGHT * b.minZ),
-    top = upper(ISO_HEIGHT * b.maxHeightZ);
+  const bottom = lower(ISO_HEIGHT * minZ),
+    top = upper(ISO_HEIGHT * maxZ);
   // Separating axes of the projected box and viewport: x, y, y+x/2, y-x/2.
   // On the last two axes the world coordinates reduce to u-h*z and v-h*z.
-  const diagonal = halfY + halfX / 2;
   return (
     u0 - v1 <= halfX &&
     u1 - v0 >= -halfX &&

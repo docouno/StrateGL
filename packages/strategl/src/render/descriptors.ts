@@ -10,7 +10,8 @@ import type {
   VolumeBatch,
   VolumeTemplate,
 } from './backend.js';
-import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin, isTypedArray } from './limits.js';
+import { isTypedArray } from '../guards.js';
+import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from './limits.js';
 
 export const GROUND_STRIDE = 4;
 export const SEGMENT_STRIDE = 15;

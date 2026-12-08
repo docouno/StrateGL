@@ -24,6 +24,7 @@ test('uses the same WebGL backend for an external asymmetric pack and its CPU si
   const proof = await page.evaluate(async () => {
     const { api, backend, ready, ...lab } = window.renderLab;
     await ready;
+    const { packScene, buildSpatialIndex } = await import('strategl/layout');
     const variant = { assembly: 'split', variant: 'towers' };
     const custom: WorldPack = {
       ...api.Prisms,
@@ -57,6 +58,7 @@ test('uses the same WebGL backend for an external asymmetric pack and its CPU si
                   boxes: [
                     { min: [0, 0, 0], max: [0.23, 1, 1], material: 'red' },
                     { min: [0.77, 0, 0], max: [1, 0.8, 0.7], material: 'red' },
+                    { min: [0.23, 0.8, 0.35], max: [0.77, 1, 0.48], material: 'red' },
                   ],
                 },
               ],
@@ -82,6 +84,37 @@ test('uses the same WebGL backend for an external asymmetric pack and its CPU si
         view: { mode: view, monochrome: true },
       });
       const offset = index % 2 === 0 ? 1e6 : -1e6;
+      const origin = { u: offset, v: -offset };
+      const snapshot = packScene({
+        origin,
+        containers: [{ id: 'root', parentId: null }],
+        fragments: [
+          {
+            ...origin,
+            fragmentId: 'ground',
+            logicalContainerId: 'root',
+            spatialHostId: 'root',
+            role: 'primary',
+            spanU: 3,
+            spanV: 1,
+          },
+        ],
+        nodes: [{ id: 'model', containerId: 'root', footprint: specimen.footprint }],
+        placements: [
+          {
+            ...origin,
+            entityId: 'model',
+            fragmentId: 'ground',
+            baseZ: 0,
+            heightEnvelope: specimen.heightEnvelope,
+          },
+        ],
+        landmarks: [],
+        edges: [],
+        corridors: [],
+        routes: [],
+      });
+      const spatialIndex = buildSpatialIndex(snapshot);
       backend.setChunk('model', {
         ...lab.chunk(lab.assemblyVolumes(result, view), offset, -offset),
         geometryRevision: index,
@@ -96,33 +129,25 @@ test('uses the same WebGL backend for an external asymmetric pack and its CPU si
       const points =
         view === 'plan'
           ? [project(1.5, 0.5, 0), project(2.94, 0.5, 0), project(3.06, 0.5, 0)]
-          : [project(1.5, 0.5, 0.6), project(0.35, 0.45, 0.6), project(0, -0.5, 0.6)];
-      const hits = points.map(({ x, y }) => {
-        const at = camera.unproject(x + 0.5, y + 0.5, 0, { u: 0, v: 0, z: 0 });
-        const u = at.u - offset;
-        const v = at.v + offset;
-        if (result.silhouette.type === 'rectangle') {
-          return u >= 0 && u <= result.footprint[0] && v >= 0 && v <= result.footprint[1];
-        }
-        const { u: alongU, v: alongV } = camera.unproject(x + 0.5, y + 0.5, 1, {
-          u: 0,
-          v: 0,
-          z: 0,
-        });
-        return result.silhouette.boxes.some(({ min, max }) => {
-          const enter = Math.max(
-            min[2],
-            (min[0] - u) / (alongU - at.u),
-            (min[1] - v) / (alongV - at.v),
-          );
-          const exit = Math.min(
-            max[2],
-            (max[0] - u) / (alongU - at.u),
-            (max[1] - v) / (alongV - at.v),
-          );
-          return enter <= exit;
-        });
-      });
+          : [
+              project(1.5, 0.5, 0.6),
+              project(0.35, 0.45, 0.6),
+              project(0, -0.5, 0.6),
+              project(1.5, 0.92, 0.6 * 0.48),
+              project(1.5, 0.9, 0.03),
+            ];
+      const hits = points.map(
+        ({ x, y }) =>
+          api.pick({
+            snapshot,
+            index: spatialIndex,
+            world: pack,
+            camera,
+            detail,
+            xCss: x + 0.5,
+            yCss: y + 0.5,
+          }).kind === 'node',
+      );
       draws.push({
         hits,
         colors: points.map(({ x, y }) => lab.pixel(x, y)),
@@ -132,8 +157,8 @@ test('uses the same WebGL backend for an external asymmetric pack and its CPU si
     return draws;
   });
   expect(proof.map(({ hits }) => hits)).toEqual([
-    [false, true, false],
-    [true, true, false],
+    [false, true, false, true, false],
+    [true, true, false, true, true],
     [true, true, false],
   ]);
   for (const { hits, colors, ports } of proof) {
@@ -155,6 +180,7 @@ test('renders Prisms 1x1 and 3x1 nodes with stage growth, distinct three-face sh
     const lab = window.renderLab;
     const { api, backend } = lab;
     await lab.ready;
+    const { packScene, buildSpatialIndex, openSnapshot } = await import('strategl/layout');
     lab.resize(320, 320);
     const world = api.compileWorldPack(api.Prisms);
     lab.registerWorld(world);
@@ -247,6 +273,50 @@ test('renders Prisms 1x1 and 3x1 nodes with stage growth, distinct three-face sh
         return lab.pixel(Math.floor(x), Math.floor(y));
       };
       const highTop = mode === 'plan' ? 0 : Math.fround(0.995);
+      const origin = { u: 0, v: 0 };
+      const snapshot = packScene({
+        origin,
+        containers: [{ id: 'root', parentId: null }],
+        fragments: [
+          {
+            ...origin,
+            fragmentId: 'ground',
+            logicalContainerId: 'root',
+            spatialHostId: 'root',
+            role: 'primary',
+            spanU: 3,
+            spanV: 1,
+          },
+        ],
+        nodes: [{ id: 'wide', containerId: 'root', footprint: [3, 1], attributes: { metric: 0 } }],
+        placements: [
+          {
+            ...origin,
+            entityId: 'wide',
+            fragmentId: 'ground',
+            baseZ: 0,
+            heightEnvelope: 1,
+          },
+        ],
+        landmarks: [],
+        edges: [],
+        corridors: [],
+        routes: [],
+      });
+      const index = buildSpatialIndex(snapshot);
+      const roof = camera.project(1.5, 0.5, highTop, { x: 0, y: 0 });
+      const pickRoof = () =>
+        api.pick({
+          snapshot,
+          index,
+          camera,
+          world,
+          xCss: Math.floor(roof.x) + 0.5,
+          yCss: Math.floor(roof.y) + 0.5,
+        }).kind === 'node';
+      const stage1Hit = pickRoof();
+      openSnapshot(snapshot).patchAttribute('wide', 'metric', 1);
+      const stage6Hit = pickRoof();
       const neighborU = mode === 'plan' ? 0.45 : 0.95;
       const stage1AtHigh = drawAndSample(stage1, [1.5, 0.5, highTop], rev++);
       const stage6AtHigh = drawAndSample(stage6Off, [1.5, 0.5, highTop], rev);
@@ -260,6 +330,8 @@ test('renders Prisms 1x1 and 3x1 nodes with stage growth, distinct three-face sh
         ports: wideSpecimen.ports,
         stage1AtHigh,
         stage6AtHigh,
+        stage1Hit,
+        stage6Hit,
         stage6OnSignal,
         stage6NeighborBefore,
         stage6NeighborAfter,
@@ -283,6 +355,9 @@ test('renders Prisms 1x1 and 3x1 nodes with stage growth, distinct three-face sh
   }
   for (const check of proof.wideChecks) {
     expect(check.ports).toEqual([{ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }]);
+    expect(check.stage1Hit).toBe(check.stage1AtHigh.some((code, i) => code !== check.bg[i]));
+    expect(check.stage6Hit).toBe(true);
+    expect(check.stage6AtHigh).not.toEqual(check.bg);
     if (check.mode === 'isometric') {
       // Stage-6 reaches the upper roof sample that stage-1 leaves at background.
       expect(check.stage1AtHigh).toEqual(check.bg);

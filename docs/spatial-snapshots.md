@@ -48,3 +48,5 @@ At the receiver, `openSnapshot(snapshot)` builds a local ID-to-row index once. `
 Use `readAttribute(entity.attributes, mapping.attribute)` to read user-defined keys. It returns an own scalar value or `undefined` for an absent field. The same operation accepts optional edge metadata. For example, an absent `constructor` returns `undefined`, and an explicitly supplied `constructor: false` returns `false`.
 
 A structural edit, including a change to the envelope, requires packing the edited input with `packScene(scene, { geometryRevision: previous.geometryRevision + 1 })`. Each new snapshot starts its chunk attribute revisions at zero. Row addresses apply only to the snapshot that produced them.
+
+Use [the spatial index](picking-and-focus.md) to query visible chunks and pick scene entities. It transfers separately and can be reused across attribute patches.

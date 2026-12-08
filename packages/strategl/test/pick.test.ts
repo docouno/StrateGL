@@ -1,0 +1,585 @@
+import { expect, it, vi } from 'vitest';
+import { pick, type PickQuery } from '../src/interaction/pick.js';
+import { buildFlatScene } from '../src/layout/flat-scene.js';
+import { openSnapshot } from '../src/layout/handle.js';
+import type { Attributes, Footprint, PlacedScene, Point } from '../src/layout/model.js';
+import { packScene } from '../src/layout/pack.js';
+import type { Bounds } from '../src/layout/snapshot.js';
+import { buildSpatialIndex, getSpatialIndexTransferList } from '../src/layout/spatial-index.js';
+import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
+import { ISO_HEIGHT, type ViewMode } from '../src/viewport/geometry.js';
+import { compileWorldPack } from '../src/world/compile.js';
+import { Prisms } from '../src/world/prisms.js';
+import type { AssemblyBox, AssemblyVariant, CompiledWorldPack } from '../src/world/types.js';
+
+interface Item {
+  id: string;
+  u: number;
+  v: number;
+  baseZ?: number;
+  height?: number;
+  footprint?: Footprint;
+  landmarkKind?: string;
+  containerId?: string;
+  attributes?: Attributes;
+}
+
+const ZERO = { u: 0, v: 0 };
+const LARGE = { u: 1e6, v: -1e6 };
+const BASE_BOX: AssemblyBox = { min: [0, 0, 0], max: [1, 1, 1], material: 'structure' };
+
+function testWorld(landmarkBoxes: readonly AssemblyBox[] = [BASE_BOX]): CompiledWorldPack {
+  const box: AssemblyVariant = {
+    id: 'box',
+    sizes: [{ footprint: [1, 1], heightEnvelope: 1 }],
+    coarseMaterial: 'structure',
+    planMaterial: 'structure',
+    channels: [{ channel: 'height', attribute: 'height' }],
+    stages: [{ id: 'body', threshold: 0, boxes: [BASE_BOX] }],
+  };
+  return compileWorldPack({
+    ...Prisms,
+    id: 'test-geometry',
+    assemblies: [
+      {
+        id: 'test',
+        variants: [
+          box,
+          { ...box, id: 'landmark', stages: [{ id: 'body', threshold: 0, boxes: landmarkBoxes }] },
+        ],
+      },
+    ],
+    node: { assembly: 'test', variant: 'box' },
+    landmarkFallback: { assembly: 'test', variant: 'landmark' },
+  });
+}
+
+function placed(items: readonly Item[], origin: Point = ZERO): PlacedScene {
+  const entity = ({ id, containerId = 'root', footprint = [1, 1], attributes = {} }: Item) => ({
+    id,
+    containerId,
+    footprint,
+    attributes,
+  });
+  return {
+    origin,
+    containers: [{ id: 'root', parentId: null }],
+    fragments: [
+      {
+        fragmentId: 'floor-root',
+        logicalContainerId: 'root',
+        spatialHostId: 'root',
+        role: 'primary',
+        ...origin,
+        spanU: 32,
+        spanV: 32,
+      },
+    ],
+    nodes: items.filter((item) => item.landmarkKind === undefined).map(entity),
+    landmarks: items
+      .filter((item) => item.landmarkKind !== undefined)
+      .map((item) => ({ ...entity(item), kind: item.landmarkKind! })),
+    placements: items.map((item) => ({
+      entityId: item.id,
+      fragmentId: `floor-${item.containerId ?? 'root'}`,
+      u: origin.u + item.u,
+      v: origin.v + item.v,
+      baseZ: item.baseZ ?? 0,
+      heightEnvelope: item.height ?? 1,
+    })),
+    corridors: [],
+    routes: [],
+    edges: [],
+  };
+}
+
+function fixture(scene: PlacedScene, mode: ViewMode = 'isometric', world = testWorld()) {
+  const snapshot = packScene(scene, { geometryRevision: 7 });
+  const index = buildSpatialIndex(snapshot);
+  const camera = createViewportCamera({
+    mode,
+    centerU: scene.origin.u,
+    centerV: scene.origin.v,
+    widthCss: 1024,
+    heightCss: 768,
+    zoom: mode === 'isometric' ? 64 : 32,
+  });
+  return { snapshot, index, camera, world };
+}
+
+function projected(camera: ViewportCamera, u: number, v: number, z: number) {
+  const { x, y } = camera.project(u, v, z, { x: 0, y: 0 });
+  return { xCss: x, yCss: y };
+}
+
+it('picks the nearest visible roof or side of a 3×2 landmark crossing an owner chunk boundary', () => {
+  const f = fixture(
+    placed(
+      [
+        { id: 'behind', u: 9.5, v: 9.5, footprint: [3, 1] },
+        { id: 'front', u: 15.5, v: 15.5, height: 6, footprint: [3, 2], landmarkKind: 'marker' },
+        { id: 'across', u: 16.5, v: 16.5, height: 2 },
+      ],
+      LARGE,
+    ),
+  );
+  const owner = f.snapshot.chunks.findIndex((chunk) => chunk.landmarks.u.length > 0);
+  expect(f.snapshot.chunks[owner]?.cellU).toBe(0);
+  for (const [u, v, z, face] of [
+    [17, 16.5, 6, 'top'],
+    [18.5, 16.25, 4, 'uMax'],
+    [16.5, 17.5, 4, 'vMax'],
+  ] as const) {
+    const screen = projected(f.camera, LARGE.u + u, LARGE.v + v, z);
+    const hit = pick({ ...f, ...screen });
+    expect(hit).toMatchObject({
+      kind: 'landmark',
+      landmarkKind: 'marker',
+      id: 'front',
+      face,
+      containerId: 'root',
+      fragmentId: 'floor-root',
+      fragmentIndex: 0,
+      address: { chunk: owner, row: 0, kind: 'landmarks' },
+    });
+    expect(hit.worldPoint.u).toBeCloseTo(LARGE.u + u, 8);
+    expect(hit.worldPoint.v).toBeCloseTo(LARGE.v + v, 8);
+    expect(hit.worldPoint.z).toBeCloseTo(z, 8);
+    const roundTrip = projected(f.camera, hit.worldPoint.u, hit.worldPoint.v, hit.worldPoint.z);
+    expect(roundTrip.xCss).toBeCloseTo(screen.xCss, 8);
+    expect(roundTrip.yCss).toBeCloseTo(screen.yCss, 8);
+  }
+  expect(
+    pick({ ...f, ...projected(f.camera, LARGE.u + 17, LARGE.v + 16.5, 6), detail: 'coarse' }),
+  ).toMatchObject({ kind: 'landmark', id: 'front' });
+});
+
+it('reaches the visible top of a tall rear 1×1 object above a short foreground object', () => {
+  const f = fixture(
+    placed([
+      { id: 'short', u: 6, v: 6, footprint: [3, 1] },
+      { id: 'tower', u: 5, v: 5, height: 7 },
+    ]),
+  );
+  const high = pick({ ...f, ...projected(f.camera, 5.5, 5.5, 7) });
+  const low = pick({ ...f, ...projected(f.camera, 6.5, 6.5, 1) });
+  expect(high).toMatchObject({ kind: 'node', id: 'tower', face: 'top' });
+  expect(low).toMatchObject({ kind: 'node', id: 'short', face: 'top' });
+});
+
+it.each([
+  {
+    label: 'between separate towers',
+    boxes: [
+      { min: [0, 0.75, 0], max: [0.25, 1, 1], material: 'structure' },
+      { min: [0.75, 0, 0], max: [1, 0.25, 1], material: 'structure' },
+    ],
+  },
+  {
+    label: 'under an elevated canopy',
+    boxes: [
+      { min: [0, 0.75, 0], max: [0.25, 1, 0.75], material: 'structure' },
+      { min: [0, 0, 0.75], max: [1, 1, 1], material: 'structure' },
+    ],
+  },
+] as const)('picks through the full silhouette $label and hits the coarse shell', ({ boxes }) => {
+  const f = fixture(
+    placed(
+      [
+        { id: 'solid', u: 2, v: 2, height: 0.25 },
+        { id: 'open', u: 2, v: 2, landmarkKind: 'kit' },
+      ],
+      LARGE,
+    ),
+    'isometric',
+    testWorld(boxes),
+  );
+  const query = { ...f, ...projected(f.camera, LARGE.u + 2.5, LARGE.v + 2.5, 0.25) };
+  expect(pick(query)).toMatchObject({ kind: 'node', id: 'solid' });
+  expect(pick({ ...query, detail: 'coarse' })).toMatchObject({ kind: 'landmark', id: 'open' });
+});
+
+it('picks flat Assemblies at the stored base height and ignores base height in plan', () => {
+  const f = fixture(
+    placed(
+      [
+        { id: 'ground-flat', u: 1.25, v: 2.5, height: 0 },
+        { id: 'raised-flat', u: 5.5, v: 6.5, baseZ: 4, height: 5, attributes: { height: 0 } },
+      ],
+      { u: 1e6 + 0.1, v: -1e6 + 0.1 },
+    ),
+  );
+  const { u, v } = f.snapshot.origin;
+  const ground = pick({ ...f, ...projected(f.camera, u + 1.5, v + 3, 0) });
+  expect(ground).toMatchObject({
+    kind: 'node',
+    id: 'ground-flat',
+    worldPoint: { z: 0 },
+    face: 'top',
+  });
+  const raised = pick({ ...f, ...projected(f.camera, u + 5.75, v + 7, 4) });
+  expect(raised).toMatchObject({
+    kind: 'node',
+    id: 'raised-flat',
+    worldPoint: { z: 4 },
+    face: 'top',
+  });
+
+  f.camera.setViewMode('plan');
+  const resolve = vi.fn(f.world.resolve.bind(f.world));
+  const plan = { ...f, world: { ...f.world, resolve } };
+  expect(pick({ ...plan, ...projected(f.camera, u + 6.5, v + 7.5, 4) })).toMatchObject({
+    kind: 'node',
+    id: 'raised-flat',
+    worldPoint: { z: 0 },
+    face: 'top',
+  });
+  expect(pick({ ...plan, ...projected(f.camera, u + 6.5 + 2 ** -18, v + 7.5, 4) })).toMatchObject({
+    kind: 'container',
+  });
+  expect(resolve).not.toHaveBeenCalled();
+});
+
+it.each(['isometric', 'plan'] as const)(
+  'preserves a closed edge when %s camera center rounds to chunk maxU',
+  (mode) => {
+    const origin = { u: 2 ** 50 - 0.375, v: 0 };
+    const draft = placed([{ id: 'flat', u: 0, v: 1, height: 0 }], origin);
+    const f = fixture(
+      {
+        ...draft,
+        fragments: [{ ...draft.fragments[0]!, u: origin.u + 8, spanU: 8, v: 16, spanV: 4 }],
+      },
+      mode,
+    );
+    const own = f.snapshot.chunks.find((chunk) => chunk.nodes.u.length > 0)!;
+    const localRoundedMax = own.bounds.maxU - own.origin[0]!;
+    expect(localRoundedMax).toBeLessThan(1);
+    const camera = {
+      mode,
+      centerU: own.bounds.maxU,
+      centerV: 1.5,
+      zoom: mode === 'isometric' ? 64 : 32,
+      widthCss: 64,
+      heightCss: 64,
+    };
+    const rel = 1 - localRoundedMax;
+    const xCss = 32 + 32 * rel;
+    const yCss = 32 + (mode === 'isometric' ? 16 * rel : 0);
+    expect(pick({ ...f, camera, xCss, yCss })).toMatchObject({ kind: 'node', id: 'flat' });
+  },
+);
+
+it.each([
+  { u: 0, spanU: 2 ** 24 + 1 },
+  { u: 1 / 64, spanU: 2 ** 24 },
+])(
+  'retains the exact plan footprint where Float32 rounds a far bound down (%o)',
+  ({ u, spanU }) => {
+    const f = fixture(placed([{ id: 'wide', u, v: 0.5, footprint: [spanU, 1] }], LARGE), 'plan');
+    const edge = u + spanU;
+    expect(Math.fround(edge)).toBeLessThan(edge);
+    const point = projected(f.camera, LARGE.u + edge, LARGE.v + 1, 0);
+    expect(pick({ ...f, ...point })).toMatchObject({ kind: 'node', id: 'wide' });
+    expect(pick({ ...f, xCss: point.xCss + 0.125, yCss: point.yCss })).toMatchObject({
+      kind: 'background',
+    });
+  },
+);
+
+it('uses exact fragment extents and the deepest spatial host before background', () => {
+  const draft = placed(
+    [
+      { id: 'a', u: 3, v: 3, containerId: 'leaf' },
+      { id: 'marker', u: 5, v: 5, containerId: 'leaf', landmarkKind: 'sign' },
+    ],
+    LARGE,
+  );
+  const f = fixture(
+    {
+      ...draft,
+      containers: [
+        ...draft.containers,
+        { id: 'mid', parentId: 'root' },
+        { id: 'leaf', parentId: 'mid' },
+      ],
+      fragments: [
+        { ...draft.fragments[0]!, spanU: 10.1, spanV: 12 },
+        {
+          fragmentId: 'floor-mid',
+          role: 'primary',
+          logicalContainerId: 'mid',
+          spatialHostId: 'root',
+          u: LARGE.u + 1,
+          v: LARGE.v + 1,
+          spanU: 7,
+          spanV: 7,
+        },
+        {
+          fragmentId: 'floor-leaf',
+          role: 'primary',
+          logicalContainerId: 'leaf',
+          spatialHostId: 'mid',
+          u: LARGE.u + 2,
+          v: LARGE.v + 2,
+          spanU: 4,
+          spanV: 4,
+        },
+      ],
+    },
+    'plan',
+  );
+  for (const [u, v, kind, id] of [
+    [3.5, 3.5, 'node', 'a'],
+    [5.5, 5.5, 'landmark', 'marker'],
+    [4.5, 4.5, 'container', 'leaf'],
+    [7.5, 7.5, 'container', 'mid'],
+    [9.5, 9.5, 'container', 'root'],
+  ] as const) {
+    expect(pick({ ...f, ...projected(f.camera, LARGE.u + u, LARGE.v + v, 0) })).toMatchObject({
+      kind,
+      id,
+    });
+  }
+  const camera = {
+    mode: 'plan' as const,
+    zoom: 1024,
+    widthCss: 64,
+    heightCss: 64,
+    centerU: LARGE.u + 10.1,
+    centerV: LARGE.v + 3,
+  };
+  expect(pick({ ...f, camera, xCss: 32 + 2 ** -26, yCss: 32 })).toMatchObject({
+    kind: 'container',
+    id: 'root',
+  });
+  expect(pick({ ...f, camera, xCss: 32 + 2 ** -20, yCss: 32 })).toMatchObject({
+    kind: 'background',
+  });
+});
+
+it.each(['isometric', 'plan'] as const)(
+  'orders depth ties in %s by chunk, table, and original row',
+  (mode) => {
+    const f = fixture(
+      placed([
+        { id: 'landmark', u: 15, v: 1, landmarkKind: 'plaque' },
+        { id: 'first', u: 15, v: 1 },
+        { id: 'second', u: 15, v: 1 },
+        { id: 'neighbor', u: 16, v: 1 },
+      ]),
+      mode,
+    );
+    const hit = pick({ ...f, ...projected(f.camera, 16, 1.5, 1) });
+    expect(hit).toMatchObject({ kind: 'node', id: 'first', address: { row: 0, kind: 'nodes' } });
+  },
+);
+
+it('picks current silhouette stages after patching attributes in the same indexed snapshot', () => {
+  const f = fixture(
+    placed([{ id: 'prism', u: 3, v: 3, height: 3, attributes: { metric: 0 } }]),
+    'isometric',
+    compileWorldPack(Prisms),
+  );
+  const point = { ...f, ...projected(f.camera, 3.5, 3.5, 2.9) };
+  expect(pick(point).kind).toBe('background');
+  expect(openSnapshot(f.snapshot).patchAttribute('prism', 'metric', 1)).not.toBeNull();
+  expect(pick(point)).toMatchObject({ kind: 'node', id: 'prism' });
+
+  const sized = fixture(placed([{ id: 'box', u: 3, v: 3, height: 3 }]), 'isometric');
+  const roof = { ...sized, ...projected(sized.camera, 3.5, 3.5, 2.9) };
+  expect(pick(roof)).toMatchObject({ kind: 'node', id: 'box' });
+  openSnapshot(sized.snapshot).patchAttribute('box', 'height', 0);
+  expect(pick(roof).kind).not.toBe('node');
+});
+
+it('validates input on zero viewports and protects typed-array reads on visited chunks', () => {
+  const f = fixture(
+    placed([
+      { id: 'a', u: 0, v: 0 },
+      { id: 'b', u: 17, v: 17 },
+    ]),
+    'plan',
+  );
+  const query = { ...f, ...projected(f.camera, 17.5, 17.5, 0) };
+  const zero = { ...query, camera: { ...f.camera, widthCss: 0 } };
+  expect(pick(zero)).toEqual({ kind: 'background', worldPoint: { u: 0, v: 0, z: 0 } });
+  expect(() => pick({ ...zero, xCss: NaN })).toThrow(RangeError);
+  expect(() => pick({ ...zero, detail: 'tiny' } as unknown as PickQuery)).toThrow(RangeError);
+  expect(() => pick({ ...zero, world: null } as unknown as PickQuery)).toThrow(RangeError);
+  expect(() =>
+    pick({ ...zero, camera: { ...zero.camera, mode: 'isometric', zoom: Number.MIN_VALUE } }),
+  ).toThrow(RangeError);
+  expect(() => pick({ ...query, camera: { ...f.camera, zoom: 1e-308 } })).toThrow(RangeError);
+  expect(() => pick({ ...zero, snapshot: { ...f.snapshot, geometryRevision: 8 } })).toThrow(
+    RangeError,
+  );
+  expect(() =>
+    pick({
+      ...zero,
+      snapshot: {
+        ...f.snapshot,
+        nodes: [],
+        landmarks: f.snapshot.nodes.map((item) => ({ ...item, kind: 'm' })),
+      },
+    }),
+  ).toThrow(RangeError);
+
+  const changed = structuredClone(f.snapshot);
+  const later = changed.chunks.find((c) => c.nodes.entityIndex[0] === 1)!;
+  later.origin[0] = NaN;
+  expect(() => pick({ ...query, snapshot: changed })).toThrow(RangeError);
+  later.origin[0] = 16;
+  const savedEntity = later.nodes.entityIndex[0]!;
+  later.nodes.entityIndex[0] = 0xffffffff;
+  expect(() => pick({ ...query, snapshot: changed })).toThrow(RangeError);
+  later.nodes.entityIndex[0] = savedEntity;
+  later.nodes.fragmentIndex[0] = f.snapshot.fragments.length;
+  expect(() => pick({ ...query, snapshot: changed })).toThrow(RangeError);
+  structuredClone(later.nodes.u, { transfer: [later.nodes.u.buffer] });
+  expect(() => pick({ ...query, snapshot: changed })).toThrow(RangeError);
+
+  const received = structuredClone(f.index, { transfer: getSpatialIndexTransferList(f.index) });
+  expect(() => pick(zero)).toThrow(RangeError);
+  expect(pick({ ...query, index: received })).toMatchObject({ kind: 'node', id: 'b' });
+});
+
+it('isolates nested picks and recovers after a throwing resolver', () => {
+  const f = fixture(
+    placed([
+      { id: 'low', u: 2, v: 2 },
+      { id: 'tall', u: 20, v: 20, height: 6 },
+    ]),
+  );
+  const outer = { ...f, ...projected(f.camera, 20.25, 20.25, 6) };
+  const inner = { ...f, ...projected(f.camera, 2.5, 2.5, 1) };
+  const resolve: CompiledWorldPack['resolve'] = (request) => {
+    expect(pick(inner)).toMatchObject({ kind: 'node', id: 'low' });
+    return f.world.resolve(request);
+  };
+  expect(pick({ ...outer, world: { ...f.world, resolve } })).toMatchObject({
+    kind: 'node',
+    id: 'tall',
+  });
+  const error = new Error('test resolver error');
+  expect(() =>
+    pick({
+      ...outer,
+      world: {
+        ...f.world,
+        resolve: () => {
+          throw error;
+        },
+      },
+    }),
+  ).toThrow(error);
+  expect(pick(outer)).toMatchObject({ kind: 'node', id: 'tall' });
+});
+
+it.each(['ascending', 'descending', 'hilbert', 'chunks'])(
+  'prunes depth-ordered silhouette resolution for %s overlapping candidates',
+  (order) => {
+    let objects: Item[];
+    let winner: Item;
+    if (order === 'hilbert') {
+      objects = Array.from({ length: 256 }, (_, i) => {
+        const u = i % 16;
+        const v = Math.floor(i / 16);
+        return { id: `box-${i}`, u, v, baseZ: Math.min(u, v) / ISO_HEIGHT, height: 1 };
+      });
+      winner = objects[255]!;
+    } else {
+      const stride = order === 'chunks' ? 16 : 0.25;
+      objects = Array.from({ length: 60 }, (_, i) => ({
+        id: `box-${i}`,
+        u: i * stride,
+        v: i * stride,
+        baseZ: (i * stride) / ISO_HEIGHT,
+        height: 1,
+      }));
+      winner = objects[59]!;
+      if (order === 'descending') {
+        objects.reverse();
+      }
+    }
+    const f = fixture(placed(objects, LARGE));
+    const resolve = vi.fn(f.world.resolve.bind(f.world));
+    const result = pick({
+      ...f,
+      world: { ...f.world, resolve },
+      ...projected(
+        f.camera,
+        LARGE.u + winner.u + 0.5,
+        LARGE.v + winner.v + 0.5,
+        Math.fround(winner.baseZ!) + 0.75,
+      ),
+    });
+    expect(result).toMatchObject({ kind: 'node', id: winner.id });
+    expect(resolve.mock.calls.length).toBeGreaterThan(0);
+    expect(resolve.mock.calls.length).toBeLessThanOrEqual(2);
+  },
+);
+
+it('keeps p95 pick time below 0.5 ms on sparse and overlapping 10,000-node scenes', () => {
+  const dense = Array.from({ length: 10_000 }, (_, i): Item => {
+    const u = (i % 100) / 8;
+    const v = Math.floor(i / 100) / 8;
+    return {
+      id: `box-${i}`,
+      u,
+      v,
+      height: (i % 7) * 0.125 + 1,
+      footprint: i % 4 === 0 ? [3, 2] : [1, 1],
+      attributes: { metric: 1 },
+    };
+  });
+  const scenes = [
+    { name: 'sparse', scene: buildFlatScene({ nodeCount: 10_000, seed: 1, origin: LARGE }) },
+    { name: 'dense', scene: placed(dense, LARGE) },
+  ];
+  const sampleCount = 512;
+  const world = compileWorldPack(Prisms);
+  for (const { name, scene } of scenes) {
+    const f = fixture(scene, 'isometric', world);
+    const bounds = f.snapshot.chunks.reduce<Bounds>(
+      (bounds, chunk) => {
+        bounds.minU = Math.min(bounds.minU, chunk.bounds.minU);
+        bounds.minV = Math.min(bounds.minV, chunk.bounds.minV);
+        bounds.maxU = Math.max(bounds.maxU, chunk.bounds.maxU);
+        bounds.maxV = Math.max(bounds.maxV, chunk.bounds.maxV);
+        bounds.maxHeightZ = Math.max(bounds.maxHeightZ, chunk.bounds.maxHeightZ);
+        return bounds;
+      },
+      { minU: Infinity, minV: Infinity, minZ: 0, maxU: -Infinity, maxV: -Infinity, maxHeightZ: 0 },
+    );
+    for (const [mode, detail] of [
+      ['isometric', 'full'],
+      ['isometric', 'coarse'],
+      ['plan', 'full'],
+    ] as const) {
+      f.camera.setViewMode(mode);
+      f.camera.fitBounds(bounds, { durationMs: 0, paddingCss: 8 });
+      const points = Array.from({ length: sampleCount }, (_, sample) => {
+        const item = scene.placements[(sample * 239) % scene.placements.length]!;
+        return { ...f, detail, ...projected(f.camera, item.u + 0.5, item.v + 0.5, 0) };
+      });
+      for (const point of points) {
+        pick(point);
+      }
+      const elapsed = new Float64Array(sampleCount);
+      let hits = 0;
+      for (let i = 0; i < sampleCount; i++) {
+        const before = performance.now();
+        const result = pick(points[i]!);
+        elapsed[i] = performance.now() - before;
+        hits += Number(result.kind === 'node');
+      }
+      expect(hits).toBeGreaterThan(sampleCount / 2);
+      const p95 = elapsed.sort()[Math.ceil(sampleCount * 0.95) - 1]!;
+      console.info(
+        `pick p95 | ${name} | ${mode}/${detail} | ${p95.toFixed(3)} ms | ${hits}/${sampleCount} hits`,
+      );
+      expect(p95).toBeLessThan(0.5);
+    }
+  }
+}, 20_000);

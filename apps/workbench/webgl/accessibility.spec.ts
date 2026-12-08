@@ -1,0 +1,381 @@
+import { expect, test, type Page } from '@playwright/test';
+import type { AccessibilityHandle, InteractionController, ViewportCamera } from 'strategl';
+
+interface Fixture {
+  controller: InteractionController;
+  camera: ViewportCamera;
+  handle: AccessibilityHandle;
+  indexCount: number;
+  requests: readonly string[][];
+  setScene(count: number): void;
+}
+
+declare global {
+  interface Window {
+    focusFixture: Fixture;
+  }
+}
+
+async function mount(
+  page: Page,
+  { count = 100, controlled = false, original = false } = {},
+): Promise<void> {
+  const prior = original
+    ? 'role="region" tabindex="-1" aria-roledescription="map" aria-activedescendant="prior"'
+    : '';
+  await page.route('https://focus.test/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (/^\/[\w-]+\.mjs$/.test(path)) {
+      await route.fulfill({
+        path: '../../packages/strategl/dist' + path,
+        contentType: 'text/javascript',
+      });
+      return;
+    }
+    await route.fulfill({
+      contentType: 'text/html',
+      body: `
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <script type="importmap">{"imports":{"strategl":"/index.mjs","strategl/layout":"/layout.mjs"}}</script>
+      <style>#graph { width: 400px; height: 240px; position: relative; }</style>
+      <div id="graph" aria-label="" ${prior}>
+        <canvas tabindex="-1"></canvas>
+        <input tabindex="-1" aria-label="Editor">
+        <div id="shadow-host"></div>
+        <div id="editable" tabindex="-1" contenteditable="true">Editable text</div>
+      </div>
+      <button id="outside">Outside</button><div id="secondary"></div>`,
+    });
+  });
+  await page.goto('https://focus.test/');
+  await page.evaluate(
+    async ({ count, controlled }) => {
+      const {
+        attachAccessibility,
+        attachViewportNavigation,
+        createInteractionController,
+        createViewportCamera,
+      } = await import('strategl');
+      const { buildFlatScene, buildSpatialIndex, packScene } = await import('strategl/layout');
+      const origin = { u: 1e6, v: -1e6 };
+      const sceneFor = (count: number) =>
+        packScene(
+          count > 0
+            ? buildFlatScene({ nodeCount: count, origin })
+            : {
+                origin,
+                containers: [],
+                fragments: [],
+                nodes: [],
+                landmarks: [],
+                placements: [],
+                corridors: [],
+                edges: [],
+                routes: [],
+              },
+        );
+      const snapshot = sceneFor(count);
+      const index = buildSpatialIndex(snapshot);
+      const requests: string[][] = [];
+      const controller = createInteractionController({
+        snapshot,
+        ...(controlled
+          ? {
+              selection: [],
+              onSelectionChange: (event) => requests.push([...event.next]),
+            }
+          : {}),
+      });
+      const camera = createViewportCamera({ centerU: origin.u, centerV: origin.v });
+      const surface = document.getElementById('graph')!;
+      attachViewportNavigation(surface, camera);
+      const handle = attachAccessibility(surface, { controller, camera });
+      window.focusFixture = {
+        controller,
+        camera,
+        handle,
+        indexCount: index.entityCount,
+        requests,
+        setScene: (count) => controller.setScene(sceneFor(count)),
+      };
+    },
+    { count, controlled },
+  );
+}
+
+async function current(page: Page) {
+  return page.evaluate(() => {
+    const { controller, camera } = window.focusFixture;
+    const surface = document.getElementById('graph')!;
+    const root = surface.querySelector('[data-strategl-a11y="root"]')!;
+    const tree = root.querySelector('[role="tree"]')!;
+    const activeId = surface.getAttribute('aria-activedescendant');
+    const entry = activeId ? document.getElementById(activeId) : null;
+    return {
+      activeId,
+      focus: controller.focusedId,
+      selection: controller.selection,
+      pose: [camera.centerU, camera.centerV, camera.zoom],
+      lives: [...root.querySelectorAll('[role="status"]')].map((e) => e.textContent),
+      label: entry?.getAttribute('aria-label'),
+      selected: entry?.getAttribute('aria-selected'),
+      size: entry?.getAttribute('aria-setsize'),
+      treeHidden: tree.getAttribute('aria-hidden'),
+    };
+  });
+}
+
+type KeyModifiers = Pick<KeyboardEventInit, 'ctrlKey' | 'altKey' | 'metaKey' | 'isComposing'>;
+
+async function dispatchKey(page: Page, key: string, init: KeyModifiers = {}) {
+  return page.evaluate(
+    ({ key, init }) => {
+      const event = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init, key });
+      document.getElementById('graph')!.dispatchEvent(event);
+      return event.defaultPrevented;
+    },
+    { key, init },
+  );
+}
+
+test('virtualizes a 10,000-node graph and keeps camera and focus keys independent', async ({
+  page,
+}) => {
+  await mount(page, { count: 10_000 });
+  const surface = page.locator('#graph');
+  const root = surface.locator('[data-strategl-a11y="root"]');
+  await expect(surface).toHaveAttribute('role', 'application');
+  await expect(surface).toHaveAttribute('aria-roledescription', 'spatial graph');
+  await expect(surface).toHaveAttribute('aria-label', 'Spatial graph');
+  await expect(root.locator('div')).toHaveCount(5);
+  await expect(root.locator('[role="tree"] > [role="treeitem"]')).toHaveCount(2);
+  await expect(
+    root.locator(':scope > [role="status"][aria-live="polite"][aria-atomic="true"]'),
+  ).toHaveCount(2);
+  expect(await page.evaluate(() => window.focusFixture.indexCount)).toBe(10_001);
+
+  await surface.focus();
+  await page.keyboard.press('Home');
+  const first = await current(page);
+  expect(first).toMatchObject({
+    focus: 'root',
+    label: 'Container root, 10001 items',
+    lives: ['', ''],
+  });
+  const tree = surface.getByRole('tree', { name: 'Spatial graph' });
+  await expect(tree.getByRole('treeitem')).toHaveCount(1);
+  await expect(tree.getByRole('treeitem')).toHaveAccessibleName('Container root, 10001 items');
+
+  expect(await dispatchKey(page, ']', { ctrlKey: true, altKey: true })).toBe(true);
+  const second = await current(page);
+  expect(second).toMatchObject({
+    focus: 'landmark',
+    label: 'Landmark landmark (fixture), in root',
+    lives: ['', ''],
+  });
+  expect(first.activeId).toMatch(/-0$/);
+  expect(second.activeId).toMatch(/-1$/);
+  expect(await dispatchKey(page, '[', { altKey: true })).toBe(true);
+  expect((await current(page)).activeId).toBe(first.activeId);
+  expect(await dispatchKey(page, ']', { ctrlKey: true })).toBe(false);
+  expect(await dispatchKey(page, ']', { metaKey: true })).toBe(false);
+  expect(await dispatchKey(page, ']', { isComposing: true })).toBe(false);
+
+  await page.evaluate(() => window.focusFixture.controller.setFocus('node-5057'));
+  const before = await current(page);
+  await page.keyboard.press('ArrowRight');
+  await page.keyboard.press('=');
+  const after = await current(page);
+  expect(after.focus).toBe(before.focus);
+  expect(after.pose[0]).not.toBe(before.pose[0]);
+  expect(after.pose[2]).toBe(before.pose[2]! * 1.25);
+  await page.keyboard.press('Shift+ArrowRight');
+  expect(await current(page)).toMatchObject({ focus: 'node-4958', pose: after.pose });
+
+  await page.evaluate(() => {
+    const { camera, controller } = window.focusFixture;
+    camera.setViewMode('plan');
+    controller.setFocus('node-5057');
+  });
+  await page.keyboard.press('Shift+ArrowRight');
+  expect((await current(page)).focus).toBe('node-5058');
+  await page.keyboard.press('Enter');
+  expect(await current(page)).toMatchObject({ selection: ['node-5058'], selected: 'true' });
+  await page.keyboard.down('Shift');
+  await page.keyboard.down('Space');
+  await page.keyboard.down('Space');
+  await page.keyboard.up('Space');
+  await page.keyboard.up('Shift');
+  expect(await current(page)).toMatchObject({ selection: [], selected: 'false' });
+  await page.keyboard.press('Space');
+  await page.keyboard.down('Escape');
+  await page.keyboard.down('Escape');
+  await page.keyboard.up('Escape');
+  expect(await current(page)).toMatchObject({
+    activeId: null,
+    focus: null,
+    selection: ['node-5058'],
+    treeHidden: 'true',
+  });
+  await page.keyboard.press('Escape');
+  expect((await current(page)).selection).toEqual([]);
+  expect(await dispatchKey(page, 'Escape')).toBe(false);
+
+  for (let i = 0; i < 8; i++) {
+    await page.keyboard.press('End');
+    await page.keyboard.press('[');
+    await page.keyboard.press(']');
+    await page.keyboard.press('Home');
+  }
+  await expect(root.locator('div')).toHaveCount(5);
+  await expect(surface).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(page.locator('#outside')).toBeFocused();
+  await page.keyboard.press('Shift+Tab');
+  await expect(surface).toBeFocused();
+});
+
+test('updates metadata and announces only committed controlled selection', async ({ page }) => {
+  await mount(page, { controlled: true });
+  const surface = page.locator('#graph');
+  await surface.focus();
+  await page.evaluate(() => {
+    const { controller } = window.focusFixture;
+    controller.sync({ selection: ['node-0'] });
+    controller.setFocus('node-1');
+  });
+  const initial = await current(page);
+  await page.keyboard.press('Enter');
+  expect((await current(page)).lives).toEqual(initial.lives);
+  expect(await page.evaluate(() => window.focusFixture.requests)).toEqual([['node-1']]);
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['node-1'] }));
+  expect((await current(page)).lives).toContain('Selected Node node-1, in root. 1 item selected.');
+
+  await page.evaluate(() =>
+    window.focusFixture.controller.sync({ selection: ['node-1', 'node-2', 'node-3'] }),
+  );
+  expect((await current(page)).lives).toContain('3 items selected.');
+  await page.evaluate(() =>
+    window.focusFixture.controller.sync({ selection: ['node-1', 'node-2'] }),
+  );
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['node-1'] }));
+  expect((await current(page)).lives).toContain('Selected Node node-1, in root. 1 item selected.');
+
+  await page.keyboard.press('Shift+Space');
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: [] }));
+  expect((await current(page)).lives).toContain(
+    'Deselected Node node-1, in root. 0 items selected.',
+  );
+
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['node-1'] }));
+  await page.keyboard.press('Shift+Space');
+  const declined = await current(page);
+  expect(declined).toMatchObject({ selection: ['node-1'], selected: 'true' });
+  await surface.click({ position: { x: 360, y: 210 } });
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: [] }));
+  expect((await current(page)).lives).toContain('Selection cleared.');
+
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['node-1'] }));
+  await page.keyboard.press('Shift+Space');
+  await page.locator('#outside').focus();
+  await surface.focus();
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: [] }));
+  expect((await current(page)).lives).toContain('Selection cleared.');
+
+  await page.evaluate(() => window.focusFixture.setScene(110));
+  expect(await current(page)).toMatchObject({ activeId: initial.activeId, size: '111' });
+  await page.locator('#outside').focus();
+  const silent = (await current(page)).lives;
+  await page.evaluate(() => {
+    window.focusFixture.controller.sync({ selection: ['node-1'] });
+    window.focusFixture.setScene(0);
+  });
+  expect(await current(page)).toMatchObject({
+    activeId: null,
+    treeHidden: 'true',
+    lives: silent,
+    selection: ['node-1'],
+  });
+  await surface.focus();
+  await page.keyboard.press('Home');
+  const empty = await current(page);
+  expect(empty.lives).toContain('No graph items.');
+  await page.keyboard.press('Shift+ArrowLeft');
+  expect((await current(page)).lives).toEqual([...empty.lives].reverse());
+});
+
+test('supports an embedded shadow surface, protects editors and restores borrowed attributes', async ({
+  page,
+}) => {
+  await mount(page, { original: true });
+  const surface = page.locator('#graph');
+  await surface.focus();
+  await page.keyboard.press('Home');
+  await page.evaluate(async () => {
+    const { attachAccessibility } = await import('strategl');
+    const { controller, camera } = window.focusFixture;
+    const shadow = document.getElementById('secondary')!.attachShadow({ mode: 'open' });
+    shadow.innerHTML =
+      '<div id="shadow-label">Second graph</div><div id="shadow-graph" aria-labelledby="shadow-label"><canvas></canvas></div>';
+    const graph = shadow.getElementById('shadow-graph')!;
+    attachAccessibility(graph, {
+      controller,
+      camera,
+      describeTarget: ({ id }) => 'Graph item ' + id,
+      formatAnnouncement: (event) => (event.type === 'focus' ? 'Focus: ' + event.target.id : ''),
+    });
+    const host = document.getElementById('shadow-host')!;
+    host.attachShadow({ mode: 'open' }).innerHTML =
+      '<input aria-label="Shadow editor" type="text">';
+  });
+  const secondary = page.locator('#shadow-graph');
+  await expect(secondary.getByRole('tree', { name: 'Second graph' })).toHaveCount(1);
+  const originalId = (await current(page)).activeId;
+  expect(await secondary.getAttribute('aria-activedescendant')).not.toBe(originalId);
+  await secondary.focus();
+  await page.keyboard.press(']');
+  await expect(secondary.getByRole('treeitem')).toHaveAccessibleName('Graph item landmark');
+  await expect(secondary.getByText('Focus: landmark', { exact: true })).toHaveCount(1);
+
+  const changed = await current(page);
+  for (const editor of [
+    page.getByRole('textbox', { name: 'Editor', exact: true }),
+    page.getByRole('textbox', { name: 'Shadow editor' }),
+    page.locator('#editable'),
+  ]) {
+    await editor.focus();
+    await page.keyboard.press('End');
+    await page.keyboard.press('Shift+ArrowRight');
+    await page.keyboard.press('Enter');
+    expect(await current(page)).toEqual(changed);
+  }
+
+  expect(
+    await page.evaluate(async () => {
+      const { attachAccessibility } = await import('strategl');
+      const { controller, camera } = window.focusFixture;
+      try {
+        attachAccessibility(document.getElementById('graph')!, { controller, camera });
+        return false;
+      } catch (error) {
+        return error instanceof RangeError;
+      }
+    }),
+  ).toBe(true);
+
+  await page.evaluate(() => {
+    const { handle } = window.focusFixture;
+    handle.dispose();
+    handle.dispose();
+  });
+  await expect(surface.locator('[data-strategl-a11y]')).toHaveCount(0);
+  await expect(surface).toHaveAttribute('role', 'region');
+  await expect(surface).toHaveAttribute('tabindex', '-1');
+  await expect(surface).toHaveAttribute('aria-label', '');
+  await expect(surface).toHaveAttribute('aria-roledescription', 'map');
+  await expect(surface).toHaveAttribute('aria-activedescendant', 'prior');
+  await surface.focus();
+  expect(await dispatchKey(page, 'Home')).toBe(false);
+  expect(await page.evaluate(() => window.focusFixture.controller.focusedId)).toBe('landmark');
+});

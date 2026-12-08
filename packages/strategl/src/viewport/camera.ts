@@ -49,6 +49,34 @@ export interface ViewportCamera extends CameraPose {
   advance(nowMs: number): boolean;
 }
 
+export type CameraView = Pick<
+  ViewportCamera,
+  'mode' | 'centerU' | 'centerV' | 'zoom' | 'widthCss' | 'heightCss'
+>;
+
+/** The projection scale consumed by rendering and spatial queries. */
+export function validateCameraView(camera: CameraView): number {
+  if (
+    camera === null ||
+    typeof camera !== 'object' ||
+    (camera.mode !== 'isometric' && camera.mode !== 'plan') ||
+    !Number.isFinite(camera.centerU) ||
+    !Number.isFinite(camera.centerV) ||
+    !Number.isFinite(camera.zoom) ||
+    !Number.isFinite(camera.widthCss) ||
+    !Number.isFinite(camera.heightCss) ||
+    camera.widthCss < 0 ||
+    camera.heightCss < 0
+  ) {
+    throw new RangeError('Invalid camera view');
+  }
+  const planZoom = camera.mode === 'plan' ? camera.zoom : camera.zoom * 0.5;
+  if (!(planZoom > 0)) {
+    throw new RangeError('Expected positive camera scale');
+  }
+  return planZoom;
+}
+
 const MIN_PLAN = 1 / 256;
 const MAX_PLAN = 4096;
 

@@ -1,4 +1,4 @@
-import type { ViewportCamera } from '../viewport/camera.js';
+import type { CameraView } from '../viewport/camera.js';
 
 export type SrgbColor = readonly [red: number, green: number, blue: number, alpha: number];
 export type ResourceId = string;
@@ -71,10 +71,7 @@ export interface RenderOverlay {
 }
 
 export interface RenderFrame {
-  readonly camera: Pick<
-    ViewportCamera,
-    'centerU' | 'centerV' | 'mode' | 'zoom' | 'widthCss' | 'heightCss'
-  >;
+  readonly camera: CameraView;
   readonly widthPx: number;
   readonly heightPx: number;
   readonly background: SrgbColor;

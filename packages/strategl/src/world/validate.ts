@@ -1,8 +1,6 @@
-export function check(condition: boolean, message: string): asserts condition {
-  if (!condition) {
-    throw new RangeError(message);
-  }
-}
+import { check, isPlainObject } from '../guards.js';
+
+export { check, forEachDense, isPlainObject } from '../guards.js';
 
 export function formatValue(value: unknown): string {
   if (
@@ -19,10 +17,6 @@ export function formatValue(value: unknown): string {
   return Object.prototype.toString.call(value);
 }
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Object.prototype.toString.call(value) === '[object Object]';
-}
-
 export function checkObject(value: unknown, context: string): Record<string, unknown> {
   check(isPlainObject(value), `Expected an object for ${context}`);
   return value;
@@ -30,19 +24,6 @@ export function checkObject(value: unknown, context: string): Record<string, unk
 
 export function own(obj: Record<string, unknown>, key: string): unknown {
   return Object.hasOwn(obj, key) ? obj[key] : undefined;
-}
-
-export function forEachDense(
-  value: unknown,
-  context: string,
-  visit: (item: unknown, index: number) => void,
-): void {
-  check(Array.isArray(value), `Expected an array for ${context}`);
-  const items: readonly unknown[] = value;
-  for (let i = 0; i < items.length; i++) {
-    check(Object.hasOwn(items, i), `Sparse entry at index ${i} in ${context}`);
-    visit(items[i], i);
-  }
 }
 
 export function addId(ids: Set<string>, id: unknown, context: string): string {

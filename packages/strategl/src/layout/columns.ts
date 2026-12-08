@@ -1,3 +1,5 @@
+import { isTypedArray } from '../guards.js';
+
 /** Each table owns one backing buffer, partitioned into disjoint column views. */
 const objectSchema = {
   entityIndex: 'uint',
@@ -41,6 +43,27 @@ export type SectionColumns = Columns<typeof sectionSchema>;
 export type ObjectRow = Row<typeof objectSchema>;
 export type GroundRow = Row<typeof groundSchema>;
 export type SectionRow = Row<typeof sectionSchema>;
+
+const objectFields = Object.keys(objectSchema) as (keyof ObjectColumns)[];
+
+export function hasObjectColumnLengths(columns: ObjectColumns, rows: number): boolean {
+  for (const field of objectFields) {
+    if (columns?.[field]?.length !== rows) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function hasObjectColumnTypes(columns: ObjectColumns): boolean {
+  for (const field of objectFields) {
+    const tag = objectSchema[field] === 'uint' ? '[object Uint32Array]' : '[object Float32Array]';
+    if (!isTypedArray(columns?.[field], tag)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function encode<S extends Schema>(schema: S, rows: readonly Row<S>[]): Columns<S> {
   const fields = Object.entries(schema);

@@ -1,3 +1,4 @@
+import { acceptsSurfaceKey, pathHasControl } from './surface-events.js';
 import { observeSurfaceSize } from './surface-size.js';
 import type { ViewportCamera } from './camera.js';
 
@@ -19,17 +20,15 @@ interface Pinch {
   sy: number;
 }
 
-const controls =
-  'input, textarea, select, button, :any-link, details > summary:first-of-type, audio[controls], video[controls]';
-
 export function attachViewportNavigation(
   surface: Surface,
   camera: ViewportCamera,
 ): { refreshSize(): void; dispose(): void } {
-  const view = surface.ownerDocument.defaultView;
-  if (!view) {
+  const hostWindow = surface.ownerDocument.defaultView;
+  if (!hostWindow) {
     throw new Error('Viewport requires a document with a window');
   }
+  const view = hostWindow;
   let disposed = false;
   const contacts: Contact[] = [];
   let pinch: Pinch | null = null;
@@ -58,23 +57,6 @@ export function attachViewportNavigation(
     return false;
   }
 
-  function isControl(event: Event): boolean {
-    let origin: HTMLElement | undefined;
-    for (const target of event.composedPath()) {
-      if (target instanceof view!.Element && target.matches(controls)) {
-        return true;
-      }
-      if (target instanceof view!.HTMLLabelElement && target.control) {
-        return true;
-      }
-      if (!origin && target instanceof view!.HTMLElement) {
-        origin = target;
-      }
-    }
-    // Clicks on a browser-generated summary are retargeted to the details element.
-    return origin?.isContentEditable === true || origin instanceof view!.HTMLDetailsElement;
-  }
-
   function contactIndex(id: number): number {
     for (let i = 0; i < contacts.length; i++) {
       if (contacts[i]!.id === id) {
@@ -91,7 +73,7 @@ export function attachViewportNavigation(
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
-      isControl(event)
+      pathHasControl(event.composedPath(), view)
     ) {
       return;
     }
@@ -196,7 +178,7 @@ export function attachViewportNavigation(
       event.altKey ||
       event.metaKey ||
       event.shiftKey ||
-      isControl(event)
+      pathHasControl(event.composedPath(), view)
     ) {
       return;
     }
@@ -219,11 +201,7 @@ export function attachViewportNavigation(
 
   function key(event: KeyboardEvent): void {
     if (
-      event.defaultPrevented ||
-      event.composedPath()[0] !== surface ||
-      !surface.matches(':focus') ||
-      isControl(event) ||
-      event.isComposing ||
+      !acceptsSurfaceKey(event, surface, view) ||
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
