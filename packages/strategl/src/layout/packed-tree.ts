@@ -58,7 +58,7 @@ export function quantize(center: number, min: number, halfSpan: number): number 
 }
 
 /** Stable in-place sort by unsigned 32-bit key for small trees, preserving index order on ties. */
-export function insertionSortIndices(leafIndices: Uint32Array, keys: Uint32Array): void {
+function insertionSortIndices(leafIndices: Uint32Array, keys: Uint32Array): void {
   const n = leafIndices.length;
   for (let i = 1; i < n; i++) {
     const idx = leafIndices[i]!;

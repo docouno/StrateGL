@@ -14,6 +14,7 @@ import {
   sameHighlights,
   targetFor,
   type HighlightState,
+  type SelectionDelta,
   type TargetIndex,
   validateHit,
 } from './target-index.js';
@@ -162,7 +163,7 @@ export interface InteractionController {
 
 const mintedSelections = /* @__PURE__ */ new WeakSet<readonly string[]>();
 const EMPTY_SELECTION: readonly string[] = /* @__PURE__ */ Object.freeze([]);
-const EMPTY_SELECTION_SET: ReadonlySet<string> = /* @__PURE__ */ new Set();
+const EMPTY_SELECTION_SET = /* @__PURE__ */ new Set<string>();
 const EMPTY_PARSED_SELECTION = /* @__PURE__ */ Object.freeze({
   ids: EMPTY_SELECTION,
   set: EMPTY_SELECTION_SET,
@@ -179,7 +180,7 @@ function mintSelection(ids: string[]): readonly string[] {
 
 function readSelection(input: unknown): {
   readonly ids: readonly string[];
-  readonly set: ReadonlySet<string>;
+  readonly set: Set<string>;
 } {
   if (input === EMPTY_SELECTION || (Array.isArray(input) && input.length === 0)) {
     return EMPTY_PARSED_SELECTION;
@@ -194,6 +195,29 @@ function readSelection(input: unknown): {
     set.add(id);
   });
   return set.size === 0 ? EMPTY_PARSED_SELECTION : { ids: mintSelection([...set]), set };
+}
+
+function findSingleSelectionDelta(
+  prev: readonly string[],
+  next: readonly string[],
+): SelectionDelta | undefined {
+  const diff = next.length - prev.length;
+  if (diff !== 1 && diff !== -1) {
+    return undefined;
+  }
+  const longer = diff === 1 ? next : prev;
+  const shorter = diff === 1 ? prev : next;
+  let i = 0;
+  while (i < shorter.length && shorter[i] === longer[i]) {
+    i++;
+  }
+  const id = longer[i]!;
+  for (let j = i; j < shorter.length; j++) {
+    if (shorter[j] !== longer[j + 1]) {
+      return undefined;
+    }
+  }
+  return { id, added: diff === 1 };
 }
 
 function validateHover(id: unknown): asserts id is string | null {
@@ -346,7 +370,7 @@ export function createInteractionController(
     nextSelection: readonly string[],
     nextHover: string | null,
     nextFocus: string | null,
-    nextSelectionSet?: ReadonlySet<string>,
+    nextSelectionSet?: Set<string>,
   ): void {
     const sceneChanged = nextIndex !== index;
     const selectionChanged = !sameArray(selection, nextSelection);
@@ -356,9 +380,14 @@ export function createInteractionController(
       return;
     }
 
+    const selectionDelta =
+      !sceneChanged && selectionChanged
+        ? findSingleSelectionDelta(selection, nextSelection)
+        : undefined;
+
     let nextHighlightState: HighlightState;
     let highlightsChanged: boolean;
-    if (!sceneChanged && !selectionChanged) {
+    if (!sceneChanged && (!selectionChanged || selectionDelta !== undefined)) {
       const patched = patchHighlights(
         index,
         highlightState,
@@ -367,6 +396,7 @@ export function createInteractionController(
         nextHover,
         focusedId,
         nextFocus,
+        selectionDelta,
       );
       if (patched === null) {
         nextHighlightState = highlightState;
@@ -392,9 +422,21 @@ export function createInteractionController(
     index = nextIndex;
     if (selectionChanged) {
       selection = nextSelection;
-      selectionSet =
-        nextSelectionSet ??
-        (nextSelection.length === 0 ? EMPTY_SELECTION_SET : new Set(nextSelection));
+      if (nextSelectionSet !== undefined) {
+        selectionSet = nextSelectionSet;
+      } else if (nextSelection.length === 0) {
+        selectionSet = EMPTY_SELECTION_SET;
+      } else if (selectionDelta !== undefined) {
+        if (selectionSet === EMPTY_SELECTION_SET) {
+          selectionSet = new Set([selectionDelta.id]);
+        } else if (selectionDelta.added) {
+          selectionSet.add(selectionDelta.id);
+        } else {
+          selectionSet.delete(selectionDelta.id);
+        }
+      } else {
+        selectionSet = new Set(nextSelection);
+      }
     }
     hoveredId = nextHover;
     focusedId = nextFocus;
@@ -544,7 +586,9 @@ export function createInteractionController(
         syncedSelection === selection ||
         (Array.isArray(syncedSelection) && sameArray(selection, syncedSelection))
           ? null
-          : readSelection(syncedSelection);
+          : Array.isArray(syncedSelection) && mintedSelections.has(syncedSelection)
+            ? { ids: syncedSelection, set: undefined }
+            : readSelection(syncedSelection);
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
       commit(index, nextSel?.ids ?? selection, nextHover, focusedId, nextSel?.set);

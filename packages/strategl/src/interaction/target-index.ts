@@ -40,11 +40,16 @@ export function getControllerTargetIndex(controller: InteractionController): Tar
 
 export interface HighlightState {
   readonly targets: readonly HighlightTarget[];
-  readonly selectionChunks: readonly number[];
+  readonly selectionChunkCounts: ReadonlyMap<number, number>;
+}
+
+export interface SelectionDelta {
+  readonly id: string;
+  readonly added: boolean;
 }
 
 const EMPTY_HIGHLIGHTS: readonly HighlightTarget[] = /* @__PURE__ */ Object.freeze([]);
-const EMPTY_CHUNKS: readonly number[] = /* @__PURE__ */ Object.freeze([]);
+const EMPTY_CHUNK_COUNTS: ReadonlyMap<number, number> = /* @__PURE__ */ new Map();
 
 // Bitmask order: 1 = selected, 2 = hovered, 4 = focused.
 const ROLES_BY_MASK: readonly (readonly HighlightRole[])[] = /* @__PURE__ */ Object.freeze([
@@ -317,7 +322,7 @@ export function buildHighlights(
   focusedId: string | null,
 ): HighlightState {
   const result: HighlightTarget[] = [];
-  const selectionChunkSet = new Set<number>();
+  const selectionChunkCounts = new Map<number, number>();
   let sawHover = false;
   let sawFocus = false;
 
@@ -339,7 +344,8 @@ export function buildHighlights(
     const item = highlightFor(index, id, slot, mask);
     result.push(item);
     if (item.kind !== 'container') {
-      selectionChunkSet.add(item.address.chunk);
+      const chunk = item.address.chunk;
+      selectionChunkCounts.set(chunk, (selectionChunkCounts.get(chunk) ?? 0) + 1);
     }
   }
   if (hoveredId !== null && !sawHover) {
@@ -359,18 +365,19 @@ export function buildHighlights(
     }
   }
   if (result.length === 0) {
-    return { targets: EMPTY_HIGHLIGHTS, selectionChunks: EMPTY_CHUNKS };
+    return { targets: EMPTY_HIGHLIGHTS, selectionChunkCounts: EMPTY_CHUNK_COUNTS };
   }
   result.sort(compareHighlights);
   return {
     targets: Object.freeze(result),
-    selectionChunks: selectionChunkSet.size === 0 ? EMPTY_CHUNKS : [...selectionChunkSet],
+    selectionChunkCounts:
+      selectionChunkCounts.size === 0 ? EMPTY_CHUNK_COUNTS : selectionChunkCounts,
   };
 }
 
 /**
- * Incrementally patches highlights when only hover or focus changes on the same scene
- * and selection, reusing all unchanged frozen descriptors without O(K log K) sorting.
+ * Incrementally patches highlights when hover, focus, or at most one selected ID changes
+ * on the same scene, reusing all unchanged frozen descriptors without O(K log K) sorting.
  */
 export function patchHighlights(
   index: TargetIndex,
@@ -380,9 +387,34 @@ export function patchHighlights(
   nextHover: string | null,
   prevFocus: string | null,
   nextFocus: string | null,
+  selectionDelta?: SelectionDelta,
 ): HighlightState | null {
-  for (let i = 0; i < current.selectionChunks.length; i++) {
-    assertChunkAttached(index, current.selectionChunks[i]!);
+  let nextChunkCounts = current.selectionChunkCounts;
+  if (selectionDelta !== undefined) {
+    const deltaSlot = index.slots.get(selectionDelta.id);
+    if (
+      deltaSlot !== undefined &&
+      !isContainerSlot(index, deltaSlot) &&
+      selectionDelta.added !== selectedIds.has(selectionDelta.id)
+    ) {
+      const chunk = index.entityChunks[deltaSlot - index.containerCount]!;
+      const counts = new Map(current.selectionChunkCounts);
+      if (selectionDelta.added) {
+        counts.set(chunk, (counts.get(chunk) ?? 0) + 1);
+      } else {
+        const nextCount = (counts.get(chunk) ?? 0) - 1;
+        if (nextCount > 0) {
+          counts.set(chunk, nextCount);
+        } else {
+          counts.delete(chunk);
+        }
+      }
+      nextChunkCounts = counts.size === 0 ? EMPTY_CHUNK_COUNTS : counts;
+    }
+  }
+
+  for (const chunk of nextChunkCounts.keys()) {
+    assertChunkAttached(index, chunk);
   }
   for (const activeId of [nextHover, nextFocus]) {
     if (activeId !== null) {
@@ -394,9 +426,13 @@ export function patchHighlights(
   }
 
   const changedIds: string[] = [];
-  const replacements: HighlightTarget[] = [];
-  let removedCount = 0;
-  const candidates = [prevHover, nextHover, prevFocus, nextFocus];
+  const changes: Array<{
+    readonly id: string;
+    readonly slot: number;
+    readonly oldMask: number;
+    readonly item: HighlightTarget | null;
+  }> = [];
+  const candidates = [prevHover, nextHover, prevFocus, nextFocus, selectionDelta?.id ?? null];
   for (let i = 0; i < candidates.length; i++) {
     const id = candidates[i]!;
     if (id === null || changedIds.includes(id)) {
@@ -406,57 +442,91 @@ export function patchHighlights(
     if (slot === undefined) {
       continue;
     }
-    const selectedBit = selectedIds.has(id) ? 1 : 0;
-    const oldMask = selectedBit | (id === prevHover ? 2 : 0) | (id === prevFocus ? 4 : 0);
-    const newMask = selectedBit | (id === nextHover ? 2 : 0) | (id === nextFocus ? 4 : 0);
+    const wasSelected = selectedIds.has(id);
+    const nowSelected =
+      selectionDelta !== undefined && id === selectionDelta.id ? selectionDelta.added : wasSelected;
+    const oldMask = (wasSelected ? 1 : 0) | (id === prevHover ? 2 : 0) | (id === prevFocus ? 4 : 0);
+    const newMask = (nowSelected ? 1 : 0) | (id === nextHover ? 2 : 0) | (id === nextFocus ? 4 : 0);
     if (oldMask === newMask) {
       continue;
     }
     changedIds.push(id);
-    if (oldMask !== 0) {
-      removedCount++;
-    }
-    if (newMask !== 0) {
-      replacements.push(highlightFor(index, id, slot, newMask));
-    }
+    changes.push({
+      id,
+      slot,
+      oldMask,
+      item: newMask === 0 ? null : highlightFor(index, id, slot, newMask),
+    });
   }
-  if (changedIds.length === 0) {
+  if (changes.length === 0) {
     return null;
   }
 
-  const previous = current.targets;
-  const finalLength = previous.length - removedCount + replacements.length;
-  if (finalLength === 0) {
-    return { targets: EMPTY_HIGHLIGHTS, selectionChunks: current.selectionChunks };
-  }
-  if (replacements.length > 1) {
-    replacements.sort(compareHighlights);
-  }
-  const c0 = changedIds[0];
-  const c1 = changedIds[1];
-  const c2 = changedIds[2];
-  const c3 = changedIds[3];
-  const merged = new Array<HighlightTarget>(finalLength);
-  let write = 0;
-  let repIndex = 0;
-  for (let i = 0; i < previous.length; i++) {
-    const item = previous[i]!;
-    const id = item.id;
-    if (id === c0 || id === c1 || id === c2 || id === c3) {
-      continue;
+  const merged = [...current.targets];
+  for (let i = 0; i < changes.length; i++) {
+    const change = changes[i]!;
+    const pos = lowerBoundHighlight(merged, index, change.id, change.slot);
+    if (change.oldMask !== 0 && change.item !== null) {
+      merged[pos] = change.item;
+    } else if (change.oldMask !== 0) {
+      merged.splice(pos, 1);
+    } else {
+      merged.splice(pos, 0, change.item!);
     }
-    while (repIndex < replacements.length && compareHighlights(replacements[repIndex]!, item) < 0) {
-      merged[write++] = replacements[repIndex++]!;
-    }
-    merged[write++] = item;
   }
-  while (repIndex < replacements.length) {
-    merged[write++] = replacements[repIndex++]!;
+  if (merged.length === 0) {
+    return { targets: EMPTY_HIGHLIGHTS, selectionChunkCounts: nextChunkCounts };
   }
   return {
     targets: Object.freeze(merged),
-    selectionChunks: current.selectionChunks,
+    selectionChunkCounts: nextChunkCounts,
   };
+}
+
+function compareSlotToHighlight(
+  index: TargetIndex,
+  id: string,
+  slot: number,
+  item: HighlightTarget,
+): number {
+  if (isContainerSlot(index, slot)) {
+    if (item.kind !== 'container') {
+      return 1;
+    }
+    return (
+      index.primaryFragments[slot]! - item.fragmentIndices[0]! ||
+      (id < item.id ? -1 : id > item.id ? 1 : 0)
+    );
+  }
+  if (item.kind === 'container') {
+    return -1;
+  }
+  const entityOffset = slot - index.containerCount;
+  const isLandmark = slot >= index.containerCount + index.nodeCount ? 1 : 0;
+  return (
+    index.entityChunks[entityOffset]! - item.address.chunk ||
+    isLandmark - Number(item.kind === 'landmark') ||
+    index.entityRows[entityOffset]! - item.address.row
+  );
+}
+
+function lowerBoundHighlight(
+  targets: readonly HighlightTarget[],
+  index: TargetIndex,
+  id: string,
+  slot: number,
+): number {
+  let lo = 0;
+  let hi = targets.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareSlotToHighlight(index, id, slot, targets[mid]!) > 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
 }
 
 function compareHighlights(a: HighlightTarget, b: HighlightTarget): number {

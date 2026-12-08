@@ -1,4 +1,5 @@
 import { check, isPlainObject } from '../guards.js';
+import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
 import {
   decodeSpatialIndex,
   ensureChunkTreeValid,
@@ -29,7 +30,7 @@ function sortChunkIndices(result: number[], chunkCount: number, reentrant: boole
     }
     return;
   }
-  if (n < 64) {
+  if (n < RADIX_SORT_THRESHOLD) {
     for (let i = 1; i < n; i++) {
       const value = result[i]!;
       let j = i - 1;
@@ -46,7 +47,11 @@ function sortChunkIndices(result: number[], chunkCount: number, reentrant: boole
     buf = new Uint32Array(n);
   } else {
     if (sortScratch.length < n) {
-      sortScratch = new Uint32Array(n);
+      let cap = Math.max(RADIX_SORT_THRESHOLD, sortScratch.length);
+      while (cap < n) {
+        cap *= 2;
+      }
+      sortScratch = new Uint32Array(cap);
     }
     buf = sortScratch.subarray(0, n);
   }

@@ -412,12 +412,15 @@ describe('focus traversal', () => {
     const liveTable = buildFocusTraversal(targetIndex);
     const targetBeforeTransfer = targetFor(targetIndex, 'r1')!;
     const containerBeforeTransfer = targetFor(targetIndex, 'root')!;
+    const emptyChildBeforeTransfer = targetFor(targetIndex, 'leafA')!;
     structuredClone(snapshot, { transfer: getTransferList(snapshot) });
     expect(() => buildFocusTraversal(targetIndex)).toThrow(RangeError);
     expect(() => focusTargetInfo(targetIndex, targetBeforeTransfer, false)).toThrow(RangeError);
     expect(() => focusTargetInfo(targetIndex, containerBeforeTransfer, false)).toThrow(RangeError);
+    expect(() => focusTargetInfo(targetIndex, emptyChildBeforeTransfer, false)).toThrow(RangeError);
     expect(() => liveTable.info('r1', false)).toThrow(RangeError);
     expect(() => liveTable.info('root', false)).toThrow(RangeError);
+    expect(() => liveTable.info('leafA', false)).toThrow(RangeError);
   });
 
   it('matches a brute-force reference oracle for spatial branch-and-bound and Float64 radix sorting', () => {
@@ -470,21 +473,25 @@ describe('focus traversal', () => {
       { id: 'pos-zero-lo-u', u: -1, v: +0 },
       { id: 'sub-pos', u: 0, v: Number.MIN_VALUE },
       { id: 'sub-neg', u: 0, v: -Number.MIN_VALUE },
-      // Same HI_WORD, distinct bytes across all 4 LO_WORD passes (passes 0..3) in both signs.
+      // Same HI_WORD, distinct bytes across all 4 LO_WORD passes (passes 0..3) in both signs,
+      // including bit 31 of LO_WORD (1 + 2^-21 = 0x80000000) and unsorted negative runs.
+      { id: 'pos-b3-msb', u: 0, v: 1 + 2 ** -21 },
       { id: 'pos-b0', u: 0, v: 1 + 2 ** -52 },
       { id: 'pos-b1', u: 0, v: 1 + 2 ** -44 },
       { id: 'pos-b2', u: 0, v: 1 + 2 ** -36 },
       { id: 'pos-b3', u: 0, v: 1 + 2 ** -28 },
       { id: 'pos-base', u: 0, v: 1 },
-      { id: 'neg-b3', u: 0, v: -1 - 2 ** -28 },
-      { id: 'neg-b2', u: 0, v: -1 - 2 ** -36 },
-      { id: 'neg-b1', u: 0, v: -1 - 2 ** -44 },
-      { id: 'neg-b0', u: 0, v: -1 - 2 ** -52 },
       { id: 'neg-base', u: 0, v: -1 },
+      { id: 'neg-b0', u: 0, v: -1 - 2 ** -52 },
+      { id: 'neg-b1', u: 0, v: -1 - 2 ** -44 },
+      { id: 'neg-b2', u: 0, v: -1 - 2 ** -36 },
+      { id: 'neg-b3', u: 0, v: -1 - 2 ** -28 },
+      { id: 'neg-b3-msb', u: 0, v: -1 - 2 ** -21 },
       { id: 'u-neg-b0', u: -1 - 2 ** -52, v: 2 },
       { id: 'u-neg-b1', u: -1 - 2 ** -44, v: 2 },
       { id: 'u-neg-b2', u: -1 - 2 ** -36, v: 2 },
       { id: 'u-neg-b3', u: -1 - 2 ** -28, v: 2 },
+      { id: 'u-pos-b3-msb', u: 1 + 2 ** -21, v: 2 },
       { id: 'u-pos-b3', u: 1 + 2 ** -28, v: 2 },
       { id: 'u-pos-b2', u: 1 + 2 ** -36, v: 2 },
       { id: 'u-pos-b1', u: 1 + 2 ** -44, v: 2 },
@@ -575,9 +582,10 @@ describe('focus traversal', () => {
       }
     }
     // Competing foreign entities (owned by c-root, outside c-62 / c-69 subtrees) placed closer than
-    // own children so deleting [start, end) subtree isolation filters fails both queryDirection and queryNearest.
+    // own children (c-62 center (119, 90.5) -> foreign at (120, 90.5), along = +1; c-69 center (90, 104.75) -> (90, 106))
+    // so deleting [start, end) subtree isolation filters fails both queryDirection and queryNearest.
     nodes.push({ id: 'foreign-c62-right', containerId: 'c-root' });
-    placements.push(place('foreign-c62-right', 'ground-c-root', 118.5, 89.5, 1, 0));
+    placements.push(place('foreign-c62-right', 'ground-c-root', 119.5, 90, 1, 0));
     nodes.push({ id: 'foreign-c69-down', containerId: 'c-root' });
     placements.push(place('foreign-c69-down', 'ground-c-root', 89.5, 105.5, 1, 0));
     const multiSnap: SceneSnapshot = packScene({
@@ -823,8 +831,11 @@ describe('focus traversal', () => {
       }),
     ).toBe('t-1');
 
-    // Subnormal d^2 (< 2^-1022): s-63 in Bucket 0 (containing origin) has d^2 = 2^-1074 with
-    // Math.sqrt(d^2) ≈ 2.22e-162 < 2.3e-162 (s-0 in Bucket 1), while true hypot(s-63) ≈ 3.09e-162.
+    // Subnormal d^2 (< 2^-1022) cross-bucket pruning:
+    // Bucket 0 [0..15] holds s-1..s-14 (Q0), s-63 (-2.7e-162, -1.5e-162, Q0), and s-15 (+1e-160, +1e-160, Q2),
+    // so Bucket 0 contains (0, 0) (minDist = 0) and visits s-63 first (d^2 = 2^-1074, sqrt(d^2) ≈ 2.22e-162,
+    // true hypot ≈ 3.09e-162). Bucket 1 [16..31] starts with s-0 (+2.3e-162, -0.1e-162, Q3, minDist ≈ 2.302e-162):
+    // reverting MIN_NORMAL_D2 to d^2 > 0 shrinks bestRadius to 2.22e-162 and falsely prunes Bucket 1.
     const subMany = Array.from({ length: 64 }, (_, i) => ({ id: `s-${i}`, parentId: null }));
     const subManyBase = packScene({
       ...scene(subMany),
@@ -834,24 +845,51 @@ describe('focus traversal', () => {
       ...subManyBase,
       fragments: subManyBase.fragments.map((f, i) => {
         if (i === 0) {
-          return { ...f, u: 1.3e-162, v: -1e-162, spanU: 2e-162, spanV: 2e-162 }; // center (2.3e-162, 0) -> Bucket 1
+          return { ...f, u: 1.3e-162, v: -1.1e-162, spanU: 2e-162, spanV: 2e-162 }; // center (+2.3e-162, -0.1e-162) -> Q3 Bucket 1
         }
         if (i === 63) {
-          return { ...f, u: -3.7e-162, v: -2.5e-162, spanU: 2e-162, spanV: 2e-162 }; // center (-2.7e-162, -1.5e-162) -> Bucket 0
+          return { ...f, u: -3.7e-162, v: -2.5e-162, spanU: 2e-162, spanV: 2e-162 }; // center (-2.7e-162, -1.5e-162) -> Q0 Bucket 0
         }
         if (i === 15) {
-          return { ...f, u: 0, v: 0, spanU: 2e-161, spanV: 2e-161 }; // center (1e-161, 1e-161) -> pulls Bucket 0 across (0, 0)
+          return { ...f, u: 0.9e-160, v: 0.9e-160, spanU: 2e-161, spanV: 2e-161 }; // center (+1e-160, +1e-160) -> Q2 Bucket 0
         }
         if (i < 15) {
-          return { ...f, u: -1.1e-160, v: -1.1e-160, spanU: 2e-161, spanV: 2e-161 }; // Quadrant 0 -> Bucket 0
+          return { ...f, u: -1.1e-160, v: -1.1e-160, spanU: 2e-161, spanV: 2e-161 }; // center (-1e-160, -1e-160) -> Q0 Bucket 0
         }
-        return { ...f, u: 0.9e-160, v: -1.1e-160, spanU: 2e-161, spanV: 2e-161 }; // Quadrant 3 -> Buckets 1..3
+        return { ...f, u: 0.9e-160, v: -1.1e-160, spanU: 2e-161, spanV: 2e-161 }; // center (+1e-160, -1e-160) -> Q3 Buckets 1..3
       }),
     };
     const subManyTable = buildFocusTraversal(buildTargetIndex(subManySnap));
     expect(
       subManyTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 0, centerV: 0 }),
     ).toBe('s-0');
+
+    // Extreme +-1e308 isometric ArrowRight: a candidate with du = +Infinity, dv = -Infinity yields
+    // sy = NaN (across = NaN, score = NaN) and must not poison bestScore over a valid finite candidate.
+    const nanMany = Array.from({ length: 64 }, (_, i) => ({ id: `x-${i}`, parentId: null }));
+    const nanManyBase = packScene({
+      ...scene(nanMany),
+      fragments: nanMany.map((c, i) => fragment(c, i * 4, 0, 2, 2)),
+    });
+    const nanManySnap = {
+      ...nanManyBase,
+      fragments: nanManyBase.fragments.map((f, i) => {
+        if (i === 0) {
+          return { ...f, u: -1e308, v: 1e308, spanU: 1e295, spanV: 1e295 }; // source
+        }
+        if (i === 1) {
+          return { ...f, u: 1e308, v: -1e308, spanU: 1e295, spanV: 1e295 }; // du=+Inf, dv=-Inf -> sy=NaN
+        }
+        if (i === 2) {
+          return { ...f, u: -1e308 + 3e296, v: 1e308 + 2e296, spanU: 1e295, spanV: 1e295 }; // valid finite out-of-cone
+        }
+        return { ...f, u: -1e308, v: 1e308 + (i + 1) * 1e296, spanU: 1e295, spanV: 1e295 }; // along < 0
+      }),
+    };
+    const nanManyTable = buildFocusTraversal(buildTargetIndex(nanManySnap));
+    expect(
+      nanManyTable.byDirection('x-0', 'ArrowRight', { mode: 'isometric', centerU: 0, centerV: 0 }),
+    ).toBe('x-2');
 
     // Overflow in Bucket 0: b-0 (5, 1), b-1 (-1e200, 10), and b-2 (20, 10) share Bucket 0 (containing (10, 1)),
     // forcing d^2 overflow on b-1 and Math.hypot recomputation before evaluating b-2 (dist ~13.45 < 25).

@@ -324,6 +324,89 @@ export function buildFocusSpatialTree(
   return { leafOrder, nodeBoxes, nodeOrderRanges, levelBounds };
 }
 
+function enqueueDirectionNode(
+  tree: FocusSpatialTree,
+  node: number,
+  lvl: number,
+  u: number,
+  v: number,
+  z: number,
+  iso: boolean,
+  horizontal: boolean,
+  sign: number,
+  weight: number,
+  start: number,
+  end: number,
+  best: number,
+  bestCone: boolean,
+  bestScore: number,
+): void {
+  const { nodeBoxes, nodeOrderRanges } = tree;
+  if (nodeOrderRanges[node * 2 + 1]! < start || nodeOrderRanges[node * 2]! >= end) {
+    return;
+  }
+  if (!projectNodeBox(nodeBoxes, node, u, v, z, iso)) {
+    sharedHeap.push(node, lvl, 1, 0);
+    return;
+  }
+  const sxLo = projectedBox[0]!;
+  const sxHi = projectedBox[1]!;
+  const syLo = projectedBox[2]!;
+  const syHi = projectedBox[3]!;
+  const alongLo = horizontal ? (sign > 0 ? sxLo : -sxHi) : sign > 0 ? syLo : -syHi;
+  const alongHi = horizontal ? (sign > 0 ? sxHi : -sxLo) : sign > 0 ? syHi : -syLo;
+  if (!(alongHi > 1e-9)) {
+    return;
+  }
+  const otherLo = horizontal ? syLo : sxLo;
+  const otherHi = horizontal ? syHi : sxHi;
+  const acrossMin = otherLo > 0 ? otherLo : otherHi < 0 ? -otherHi : 0;
+  const canBeInCone = acrossMin <= alongHi;
+  if (bestCone && !canBeInCone) {
+    return;
+  }
+  const minAlong = alongLo > 1e-9 ? alongLo : 1e-9;
+  const effectiveAlong = bestCone && acrossMin > minAlong ? acrossMin : minAlong;
+  const minScore = safeLower(effectiveAlong + weight * acrossMin);
+  if (best >= 0 && canBeInCone === bestCone && minScore > bestScore) {
+    return;
+  }
+  sharedHeap.push(node, lvl, canBeInCone ? 1 : 0, minScore);
+}
+
+function enqueueNearestNode(
+  tree: FocusSpatialTree,
+  node: number,
+  lvl: number,
+  u: number,
+  v: number,
+  z: number,
+  iso: boolean,
+  start: number,
+  end: number,
+  best: number,
+  bestRadius: number,
+): void {
+  const { nodeBoxes, nodeOrderRanges } = tree;
+  if (nodeOrderRanges[node * 2 + 1]! < start || nodeOrderRanges[node * 2]! >= end) {
+    return;
+  }
+  let minDist = 0;
+  if (projectNodeBox(nodeBoxes, node, u, v, z, iso)) {
+    const sxLo = projectedBox[0]!;
+    const sxHi = projectedBox[1]!;
+    const syLo = projectedBox[2]!;
+    const syHi = projectedBox[3]!;
+    const dx = sxLo > 0 ? sxLo : sxHi < 0 ? -sxHi : 0;
+    const dy = syLo > 0 ? syLo : syHi < 0 ? -syHi : 0;
+    minDist = safeLower(Math.hypot(dx, dy));
+  }
+  if (best >= 0 && minDist > bestRadius) {
+    return;
+  }
+  sharedHeap.push(node, lvl, 1, minDist);
+}
+
 export function queryDirection(
   tree: FocusSpatialTree,
   centers: Float64Array,
@@ -337,7 +420,7 @@ export function queryDirection(
   start: number,
   end: number,
 ): number {
-  const { leafOrder, nodeBoxes, nodeOrderRanges, levelBounds } = tree;
+  const { leafOrder, levelBounds } = tree;
   const n = leafOrder.length;
   if (n === 0 || start >= end) {
     return -1;
@@ -348,113 +431,121 @@ export function queryDirection(
   let bestScore = Infinity;
   let bestAcross = Infinity;
   let bestAlong = Infinity;
-
-  function scanLeaves(first: number, limit: number): void {
-    for (let cursor = first; cursor < limit; cursor++) {
-      const i = leafOrder[cursor]!;
-      if (i < start || i >= end) {
-        continue;
-      }
-      const base = i * 3;
-      const du = centers[base]! - u;
-      const dv = centers[base + 1]! - v;
-      const sx = iso ? du - dv : du;
-      const sy = iso ? du * 0.5 + dv * 0.5 - ISO_HEIGHT * (centers[base + 2]! - z) : dv;
-      const along = (horizontal ? sx : sy) * sign;
-      if (!(along > 1e-9)) {
-        continue;
-      }
-      const across = Math.abs(horizontal ? sy : sx);
-      const inCone = across <= along;
-      const score = along + weight * across;
-      if (
-        best < 0 ||
-        (inCone !== bestCone
-          ? inCone
-          : score < bestScore ||
-            (score === bestScore &&
-              (across < bestAcross ||
-                (across === bestAcross &&
-                  (along < bestAlong || (along === bestAlong && i < best))))))
-      ) {
-        best = i;
-        bestCone = inCone;
-        bestScore = score;
-        bestAcross = across;
-        bestAlong = along;
-      }
-    }
-  }
-
-  if (levelBounds.length === 0) {
-    scanLeaves(0, n);
-    return best;
-  }
+  const flat = levelBounds.length === 0;
 
   try {
-    const top = levelBounds.length - 2;
-    enqueueNode(levelBounds[top]!, top);
-    while (sharedHeap.size > 0) {
-      const entryCone = sharedHeap.cones[0] === 1;
-      if (bestCone && !entryCone) {
-        break;
-      }
-      if (best >= 0 && entryCone === bestCone && sharedHeap.scores[0]! > bestScore) {
-        break;
-      }
-      const node = sharedHeap.nodes[0]!;
-      const lvl = sharedHeap.levels[0]!;
-      sharedHeap.pop();
-      const localIdx = node - levelBounds[lvl]!;
-      if (lvl === 0) {
-        const first = localIdx * SPATIAL_NODE_SIZE;
-        scanLeaves(first, Math.min(n, first + SPATIAL_NODE_SIZE));
-      } else {
-        const childBase = levelBounds[lvl - 1]!;
-        const first = childBase + localIdx * SPATIAL_NODE_SIZE;
-        const limit = Math.min(levelBounds[lvl]!, first + SPATIAL_NODE_SIZE);
-        for (let child = first; child < limit; child++) {
-          enqueueNode(child, lvl - 1);
+    if (!flat) {
+      const top = levelBounds.length - 2;
+      enqueueDirectionNode(
+        tree,
+        levelBounds[top]!,
+        top,
+        u,
+        v,
+        z,
+        iso,
+        horizontal,
+        sign,
+        weight,
+        start,
+        end,
+        best,
+        bestCone,
+        bestScore,
+      );
+    }
+    for (;;) {
+      let first = 0;
+      let limit = n;
+      if (!flat) {
+        limit = -1;
+        while (sharedHeap.size > 0) {
+          const entryCone = sharedHeap.cones[0] === 1;
+          if (bestCone && !entryCone) {
+            return best;
+          }
+          if (best >= 0 && entryCone === bestCone && sharedHeap.scores[0]! > bestScore) {
+            return best;
+          }
+          const node = sharedHeap.nodes[0]!;
+          const lvl = sharedHeap.levels[0]!;
+          sharedHeap.pop();
+          const localIdx = node - levelBounds[lvl]!;
+          if (lvl === 0) {
+            first = localIdx * SPATIAL_NODE_SIZE;
+            limit = Math.min(n, first + SPATIAL_NODE_SIZE);
+            break;
+          }
+          const childBase = levelBounds[lvl - 1]!;
+          const childFirst = childBase + localIdx * SPATIAL_NODE_SIZE;
+          const childLimit = Math.min(levelBounds[lvl]!, childFirst + SPATIAL_NODE_SIZE);
+          for (let child = childFirst; child < childLimit; child++) {
+            enqueueDirectionNode(
+              tree,
+              child,
+              lvl - 1,
+              u,
+              v,
+              z,
+              iso,
+              horizontal,
+              sign,
+              weight,
+              start,
+              end,
+              best,
+              bestCone,
+              bestScore,
+            );
+          }
+        }
+        if (limit < 0) {
+          return best;
         }
       }
+      for (let cursor = first; cursor < limit; cursor++) {
+        const i = leafOrder[cursor]!;
+        if (i < start || i >= end) {
+          continue;
+        }
+        const base = i * 3;
+        const du = centers[base]! - u;
+        const dv = centers[base + 1]! - v;
+        const sx = iso ? du - dv : du;
+        const sy = iso ? du * 0.5 + dv * 0.5 - ISO_HEIGHT * (centers[base + 2]! - z) : dv;
+        const along = (horizontal ? sx : sy) * sign;
+        if (!(along > 1e-9)) {
+          continue;
+        }
+        const across = Math.abs(horizontal ? sy : sx);
+        if (!(across >= 0)) {
+          continue;
+        }
+        const inCone = across <= along;
+        const score = along + weight * across;
+        if (
+          best < 0 ||
+          (inCone !== bestCone
+            ? inCone
+            : score < bestScore ||
+              (score === bestScore &&
+                (across < bestAcross ||
+                  (across === bestAcross &&
+                    (along < bestAlong || (along === bestAlong && i < best))))))
+        ) {
+          best = i;
+          bestCone = inCone;
+          bestScore = score;
+          bestAcross = across;
+          bestAlong = along;
+        }
+      }
+      if (flat) {
+        return best;
+      }
     }
-    return best;
   } finally {
     sharedHeap.clear();
-  }
-
-  function enqueueNode(node: number, lvl: number): void {
-    if (nodeOrderRanges[node * 2 + 1]! < start || nodeOrderRanges[node * 2]! >= end) {
-      return;
-    }
-    if (!projectNodeBox(nodeBoxes, node, u, v, z, iso)) {
-      sharedHeap.push(node, lvl, 1, 0);
-      return;
-    }
-    const sxLo = projectedBox[0]!;
-    const sxHi = projectedBox[1]!;
-    const syLo = projectedBox[2]!;
-    const syHi = projectedBox[3]!;
-    const alongLo = horizontal ? (sign > 0 ? sxLo : -sxHi) : sign > 0 ? syLo : -syHi;
-    const alongHi = horizontal ? (sign > 0 ? sxHi : -sxLo) : sign > 0 ? syHi : -syLo;
-    if (!(alongHi > 1e-9)) {
-      return;
-    }
-    const otherLo = horizontal ? syLo : sxLo;
-    const otherHi = horizontal ? syHi : sxHi;
-    const acrossMin = otherLo > 0 ? otherLo : otherHi < 0 ? -otherHi : 0;
-    const canBeInCone = acrossMin <= alongHi;
-    if (bestCone && !canBeInCone) {
-      return;
-    }
-    const minAlong = alongLo > 1e-9 ? alongLo : 1e-9;
-    const effectiveAlong = bestCone && acrossMin > minAlong ? acrossMin : minAlong;
-    const rawScore = safeLower(effectiveAlong + weight * acrossMin);
-    const minScore = Number.isNaN(rawScore) ? 0 : rawScore;
-    if (best >= 0 && canBeInCone === bestCone && minScore > bestScore) {
-      return;
-    }
-    sharedHeap.push(node, lvl, canBeInCone ? 1 : 0, minScore);
   }
 }
 
@@ -468,7 +559,7 @@ export function queryNearest(
   start: number,
   end: number,
 ): number {
-  const { leafOrder, nodeBoxes, nodeOrderRanges, levelBounds } = tree;
+  const { leafOrder, levelBounds } = tree;
   const n = leafOrder.length;
   if (n === 0 || start >= end) {
     return -1;
@@ -478,99 +569,85 @@ export function queryNearest(
   let bestDistance = Infinity;
   let bestRadius = Infinity;
   let useHypot = false;
-
-  function scanLeaves(first: number, limit: number): void {
-    for (let cursor = first; cursor < limit; cursor++) {
-      const i = leafOrder[cursor]!;
-      if (i < start || i >= end) {
-        continue;
-      }
-      const base = i * 3;
-      const du = centers[base]! - u;
-      const dv = centers[base + 1]! - v;
-      const sx = iso ? du - dv : du;
-      const sy = iso ? du * 0.5 + dv * 0.5 - ISO_HEIGHT * (centers[base + 2]! - z) : dv;
-      if (!useHypot) {
-        const d2 = sx * sx + sy * sy;
-        if (Number.isFinite(d2) && (d2 >= MIN_NORMAL_D2 || (sx === 0 && sy === 0))) {
-          if (best < 0 || d2 < bestDistance || (d2 === bestDistance && i < best)) {
-            best = i;
-            bestDistance = d2;
-            bestRadius = safeUpper(Math.sqrt(d2));
-          }
-          continue;
-        }
-        useHypot = true;
-        if (best >= 0) {
-          const bb = best * 3;
-          const bdu = centers[bb]! - u;
-          const bdv = centers[bb + 1]! - v;
-          const bsx = iso ? bdu - bdv : bdu;
-          const bsy = iso ? bdu * 0.5 + bdv * 0.5 - ISO_HEIGHT * (centers[bb + 2]! - z) : bdv;
-          bestDistance = Math.hypot(bsx, bsy);
-          bestRadius = safeUpper(bestDistance);
-        }
-      }
-      const distance = Math.hypot(sx, sy);
-      if (best < 0 || distance < bestDistance || (distance === bestDistance && i < best)) {
-        best = i;
-        bestDistance = distance;
-        bestRadius = safeUpper(distance);
-      }
-    }
-  }
-
-  if (levelBounds.length === 0) {
-    scanLeaves(0, n);
-    return best;
-  }
+  const flat = levelBounds.length === 0;
 
   try {
-    const top = levelBounds.length - 2;
-    enqueueNode(levelBounds[top]!, top);
-    while (sharedHeap.size > 0) {
-      if (best >= 0 && sharedHeap.scores[0]! > bestRadius) {
-        break;
-      }
-      const node = sharedHeap.nodes[0]!;
-      const lvl = sharedHeap.levels[0]!;
-      sharedHeap.pop();
-      const localIdx = node - levelBounds[lvl]!;
-      if (lvl === 0) {
-        const first = localIdx * SPATIAL_NODE_SIZE;
-        scanLeaves(first, Math.min(n, first + SPATIAL_NODE_SIZE));
-      } else {
-        const childBase = levelBounds[lvl - 1]!;
-        const first = childBase + localIdx * SPATIAL_NODE_SIZE;
-        const limit = Math.min(levelBounds[lvl]!, first + SPATIAL_NODE_SIZE);
-        for (let child = first; child < limit; child++) {
-          enqueueNode(child, lvl - 1);
+    if (!flat) {
+      const top = levelBounds.length - 2;
+      enqueueNearestNode(tree, levelBounds[top]!, top, u, v, z, iso, start, end, best, bestRadius);
+    }
+    for (;;) {
+      let first = 0;
+      let limit = n;
+      if (!flat) {
+        limit = -1;
+        while (sharedHeap.size > 0) {
+          if (best >= 0 && sharedHeap.scores[0]! > bestRadius) {
+            return best;
+          }
+          const node = sharedHeap.nodes[0]!;
+          const lvl = sharedHeap.levels[0]!;
+          sharedHeap.pop();
+          const localIdx = node - levelBounds[lvl]!;
+          if (lvl === 0) {
+            first = localIdx * SPATIAL_NODE_SIZE;
+            limit = Math.min(n, first + SPATIAL_NODE_SIZE);
+            break;
+          }
+          const childBase = levelBounds[lvl - 1]!;
+          const childFirst = childBase + localIdx * SPATIAL_NODE_SIZE;
+          const childLimit = Math.min(levelBounds[lvl]!, childFirst + SPATIAL_NODE_SIZE);
+          for (let child = childFirst; child < childLimit; child++) {
+            enqueueNearestNode(tree, child, lvl - 1, u, v, z, iso, start, end, best, bestRadius);
+          }
+        }
+        if (limit < 0) {
+          return best;
         }
       }
+      for (let cursor = first; cursor < limit; cursor++) {
+        const i = leafOrder[cursor]!;
+        if (i < start || i >= end) {
+          continue;
+        }
+        const base = i * 3;
+        const du = centers[base]! - u;
+        const dv = centers[base + 1]! - v;
+        const sx = iso ? du - dv : du;
+        const sy = iso ? du * 0.5 + dv * 0.5 - ISO_HEIGHT * (centers[base + 2]! - z) : dv;
+        if (!useHypot) {
+          const d2 = sx * sx + sy * sy;
+          if (Number.isFinite(d2) && (d2 >= MIN_NORMAL_D2 || (sx === 0 && sy === 0))) {
+            if (best < 0 || d2 < bestDistance || (d2 === bestDistance && i < best)) {
+              best = i;
+              bestDistance = d2;
+              bestRadius = safeUpper(Math.sqrt(d2));
+            }
+            continue;
+          }
+          useHypot = true;
+          if (best >= 0) {
+            const bb = best * 3;
+            const bdu = centers[bb]! - u;
+            const bdv = centers[bb + 1]! - v;
+            const bsx = iso ? bdu - bdv : bdu;
+            const bsy = iso ? bdu * 0.5 + bdv * 0.5 - ISO_HEIGHT * (centers[bb + 2]! - z) : bdv;
+            bestDistance = Math.hypot(bsx, bsy);
+            bestRadius = safeUpper(bestDistance);
+          }
+        }
+        const distance = Math.hypot(sx, sy);
+        if (best < 0 || distance < bestDistance || (distance === bestDistance && i < best)) {
+          best = i;
+          bestDistance = distance;
+          bestRadius = safeUpper(distance);
+        }
+      }
+      if (flat) {
+        return best;
+      }
     }
-    return best;
   } finally {
     sharedHeap.clear();
-  }
-
-  function enqueueNode(node: number, lvl: number): void {
-    if (nodeOrderRanges[node * 2 + 1]! < start || nodeOrderRanges[node * 2]! >= end) {
-      return;
-    }
-    let minDist = 0;
-    if (projectNodeBox(nodeBoxes, node, u, v, z, iso)) {
-      const sxLo = projectedBox[0]!;
-      const sxHi = projectedBox[1]!;
-      const syLo = projectedBox[2]!;
-      const syHi = projectedBox[3]!;
-      const dx = sxLo > 0 ? sxLo : sxHi < 0 ? -sxHi : 0;
-      const dy = syLo > 0 ? syLo : syHi < 0 ? -syHi : 0;
-      const rawDist = safeLower(Math.hypot(dx, dy));
-      minDist = Number.isNaN(rawDist) ? 0 : rawDist;
-    }
-    if (best >= 0 && minDist > bestRadius) {
-      return;
-    }
-    sharedHeap.push(node, lvl, 1, minDist);
   }
 }

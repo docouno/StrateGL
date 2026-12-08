@@ -801,6 +801,24 @@ it('patches hover and focus highlights incrementally with large selections', () 
   expect(performance.now() - syncBefore).toBeLessThan(100);
   expect(controlled.selection).toBe(largeSelectionRef);
   expect(controlled.getHighlights()[2_500]).toBe(largeUntouched);
+
+  // Single-ID selection add/remove/toggle incrementally patches highlights without O(K log K) rebuilds.
+  const uncontrolledLarge = createInteractionController({
+    snapshot,
+    defaultSelection: allNodes,
+  });
+  const untouchedBeforeDelta = uncontrolledLarge.getHighlights()[2_500]!;
+  const deltaBefore = performance.now();
+  for (let i = 0; i < 40; i++) {
+    const id = allNodes[i]!;
+    uncontrolledLarge.select(id, 'remove');
+    uncontrolledLarge.select(id, 'add');
+    uncontrolledLarge.select(id, 'toggle');
+    uncontrolledLarge.select(id, 'toggle');
+  }
+  expect(performance.now() - deltaBefore).toBeLessThan(150);
+  expect(uncontrolledLarge.selection.length).toBe(allNodes.length);
+  expect(uncontrolledLarge.getHighlights()[2_500]).toBe(untouchedBeforeDelta);
 });
 
 it('validates runtime arguments and scene geometry without a partial commit', () => {
@@ -931,6 +949,54 @@ it('rejects detached target reads and commits while preserving the previous stat
   expect(controller.selection).toBe(previous);
   expect(controller.hoveredId).toBeNull();
   expect(controller.getHighlights()).toBe(highlights);
+
+  // Controlled removal of the sole entity in a detached chunk matches full buildHighlights parity,
+  // while removing only one of two selected entities in that same detached chunk still throws.
+  const sameChunkSnap = packScene(withNeighbor(sampleScene(), 'x'));
+  const sameChunkCtrl = createInteractionController({
+    snapshot: sameChunkSnap,
+    selection: ['a', 'x'],
+  });
+  const aTarget = sameChunkCtrl.getTarget('a');
+  const xTarget = sameChunkCtrl.getTarget('x');
+  if (aTarget?.kind !== 'node' || xTarget?.kind !== 'node') {
+    throw new Error('Missing fixture nodes');
+  }
+  expect(aTarget.address.chunk).toBe(xTarget.address.chunk);
+  const aBuf = sameChunkSnap.chunks[aTarget.address.chunk]!.nodes.entityIndex.buffer;
+  structuredClone(aBuf, { transfer: [aBuf] });
+  expect(() => sameChunkCtrl.sync({ selection: ['a'] })).toThrow(RangeError);
+  expect(sameChunkCtrl.selection).toEqual(['a', 'x']);
+
+  const crossChunkSnap = packScene(sampleScene());
+  const crossChunkCtrl = createInteractionController({
+    snapshot: crossChunkSnap,
+    selection: ['a', 'b'],
+  });
+  const bTarget = crossChunkCtrl.getTarget('b');
+  if (bTarget?.kind !== 'landmark') {
+    throw new Error('Missing fixture landmark');
+  }
+  const bBuf = crossChunkSnap.chunks[bTarget.address.chunk]!.landmarks.entityIndex.buffer;
+  structuredClone(bBuf, { transfer: [bBuf] });
+  crossChunkCtrl.sync({ selection: ['a'] });
+  expect(crossChunkCtrl.selection).toEqual(['a']);
+  expect(crossChunkCtrl.getHighlights().map((h) => h.id)).toEqual(['a']);
+
+  const detachedSingleSnap = packScene(sampleScene());
+  const detachedSingleCtrl = createInteractionController({
+    snapshot: detachedSingleSnap,
+    selection: ['b'],
+  });
+  const bSingle = detachedSingleCtrl.getTarget('b');
+  if (bSingle?.kind !== 'landmark') {
+    throw new Error('Missing fixture landmark');
+  }
+  const bSingleBuf = detachedSingleSnap.chunks[bSingle.address.chunk]!.landmarks.entityIndex.buffer;
+  structuredClone(bSingleBuf, { transfer: [bSingleBuf] });
+  detachedSingleCtrl.sync({ selection: [] });
+  expect(detachedSingleCtrl.selection).toEqual([]);
+  expect(detachedSingleCtrl.getHighlights()).toEqual([]);
 });
 
 it('accepts prototype-like IDs and exposes frozen target descriptors', () => {

@@ -438,19 +438,50 @@ function sortByCoordPair(
           slice[j + 1] = slot;
         }
       } else {
-        const tmp = Array.from(slice.subarray(i, runEnd));
-        tmp.sort((a, b) => compareId(idOf(a), idOf(b)));
-        for (let k = 0; k < runLen; k++) {
-          slice[i + k] = tmp[k]!;
-        }
+        slice.subarray(i, runEnd).sort((a, b) => compareId(idOf(a), idOf(b)));
       }
     }
     i = runEnd;
   }
 }
 
+interface FocusPreorderData {
+  readonly orderBySlot: Uint32Array;
+  readonly slotByOrder: Uint32Array;
+  readonly centers: Float64Array;
+  readonly containerEntries: Uint32Array;
+  readonly containerLevels: Uint32Array;
+  readonly containerPosInSets: Uint32Array;
+  readonly containerSetSizes: Uint32Array;
+  readonly childCounts: Uint32Array;
+  readonly subtreeEnds: Uint32Array;
+  readonly entityOrders: Uint32Array;
+}
+
 /** Build from a validated TargetIndex (shared with InteractionController). */
 export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
+  // Build pre-order tables in a separate scope so V8 releases eU/eV/CSR/sort scratch
+  // before buildFocusSpatialTree allocates its Hilbert sort buffers.
+  const preorder = buildFocusPreorder(index);
+  const entityTree = buildFocusSpatialTree(preorder.entityOrders, preorder.centers);
+  const containerTree = buildFocusSpatialTree(preorder.containerEntries, preorder.centers);
+  return createFocusTraversal({
+    index,
+    orderBySlot: preorder.orderBySlot,
+    slotByOrder: preorder.slotByOrder,
+    centers: preorder.centers,
+    containerEntries: preorder.containerEntries,
+    containerLevels: preorder.containerLevels,
+    containerPosInSets: preorder.containerPosInSets,
+    containerSetSizes: preorder.containerSetSizes,
+    childCounts: preorder.childCounts,
+    subtreeEnds: preorder.subtreeEnds,
+    entityTree,
+    containerTree,
+  });
+}
+
+function buildFocusPreorder(index: TargetIndex): FocusPreorderData {
   const { snapshot, containerCount, nodeCount } = index;
   const objectCount = nodeCount + snapshot.landmarks.length;
   const count = objectCount + containerCount;
@@ -515,12 +546,9 @@ export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
     }
   }
 
-  // Flat scratch columns for entity coordinates and centers.
+  // Flat scratch columns for entity sort keys; centers are computed directly during DFS.
   const eU = new Float64Array(objectCount);
   const eV = new Float64Array(objectCount);
-  const eCenterU = new Float64Array(objectCount);
-  const eCenterV = new Float64Array(objectCount);
-  const eCenterZ = new Float64Array(objectCount);
   let collected = 0;
 
   for (let ci = 0; ci < snapshot.chunks.length; ci++) {
@@ -636,8 +664,16 @@ export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
 
     for (let i = eStart; i < eEnd; i++) {
       const slot = branchEntities[i]!;
+      const chunk = snapshot.chunks[index.entityChunks[slot]!]!;
+      const row = index.entityRows[slot]!;
+      const cols = slot < nodeCount ? chunk.nodes : chunk.landmarks;
       entityOrders[writtenEntities++] = written;
-      writeEntry(containerCount + slot, eCenterU[slot]!, eCenterV[slot]!, eCenterZ[slot]!);
+      writeEntry(
+        containerCount + slot,
+        eU[slot]! + cols.spanU[row]! * 0.5,
+        eV[slot]! + cols.spanV[row]! * 0.5,
+        cols.baseZ[row]! + cols.heightEnvelope[row]! * 0.5,
+      );
     }
     enqueue(childContainers, cStart, cEnd, level + 1, directEntityCount);
   }
@@ -645,12 +681,7 @@ export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
     subtreeEnds[openBranches[i]!] = written;
   }
 
-  const entityTree = buildFocusSpatialTree(entityOrders, centers);
-  const containerTree = buildFocusSpatialTree(containerEntries, centers);
-
-  // Construct runtime closures in a separate lexical scope so V8 releases all build scratch buffers.
-  return createFocusTraversal({
-    index,
+  return {
     orderBySlot,
     slotByOrder,
     centers,
@@ -660,9 +691,8 @@ export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
     containerSetSizes,
     childCounts,
     subtreeEnds,
-    entityTree,
-    containerTree,
-  });
+    entityOrders,
+  };
 
   function collectRows(
     columns: ObjectColumns,
@@ -685,9 +715,6 @@ export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
       const v = ov + columns.v[row]!;
       eU[slot] = u === 0 ? 0 : u;
       eV[slot] = v === 0 ? 0 : v;
-      eCenterU[slot] = u + columns.spanU[row]! * 0.5;
-      eCenterV[slot] = v + columns.spanV[row]! * 0.5;
-      eCenterZ[slot] = columns.baseZ[row]! + columns.heightEnvelope[row]! * 0.5;
       const branchCi = branchByFragment[fragIdx]!;
       branchEntities[branchEntityCursors[branchCi]!++] = slot;
     }
