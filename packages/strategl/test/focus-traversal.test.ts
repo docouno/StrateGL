@@ -140,9 +140,14 @@ describe('focus traversal', () => {
       expect(current).toBe(id);
       const fromTable = table.info(id, false);
       expect(fromTable).toMatchObject({ level, posInSet, setSize, childCount });
+      expect(Object.isFrozen(fromTable)).toBe(true);
       const resolved = controller.getTarget(id)!;
-      expect(focusTargetInfo(index, resolved, false)).toEqual(fromTable);
-      expect(focusTargetInfo(index, resolved, true)).toEqual(table.info(id, true));
+      const directFalse = focusTargetInfo(index, resolved, false);
+      const directTrue = focusTargetInfo(index, resolved, true);
+      expect(Object.isFrozen(directFalse)).toBe(true);
+      expect(Object.isFrozen(directTrue)).toBe(true);
+      expect(directFalse).toEqual(fromTable);
+      expect(directTrue).toEqual(table.info(id, true));
     }
 
     // Reversed fragments exercise non-aligned fragmentIndex !== containerIndex in both paths.

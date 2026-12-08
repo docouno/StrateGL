@@ -88,7 +88,7 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
         enumerable: true,
         configurable: true,
       });
-      chunk.attributeRevision++;
+      (chunk as { attributeRevision: number }).attributeRevision++;
       return {
         ...address,
         key,

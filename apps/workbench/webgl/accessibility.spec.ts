@@ -444,10 +444,12 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     handle.dispose();
     controller.setFocus('root');
 
+    let frozenCallbacks = true;
     const before = attachAccessibility(surface, {
       controller,
       camera,
       describeTarget(target) {
+        frozenCallbacks &&= Object.isFrozen(target);
         if (target.id === 'root') {
           controller.setFocus('node-0');
         }
@@ -467,7 +469,10 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     const after = attachAccessibility(surface, {
       controller,
       camera,
-      formatAnnouncement() {
+      formatAnnouncement(event) {
+        if ('target' in event) {
+          frozenCallbacks &&= Object.isFrozen(event.target);
+        }
         announcements++;
         outside.focus();
         return 'Focus moved';
@@ -481,21 +486,25 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     const activeElement = document.activeElement?.id;
     after.dispose();
 
-    // Uncontrolled no-op Enter on already-selected sole target must not leave stale replace intent
-    // for a subsequent programmatic select.
-    const uncontrolledNoop = attachAccessibility(surface, { controller, camera });
+    // Keyboard Enter replace from a multi-selection announces the target as selected,
+    // then clears pending intent so a subsequent programmatic replace announces the diff.
+    const replaceA11y = attachAccessibility(surface, { controller, camera });
     surface.focus();
     controller.setFocus('node-0');
     controller.select('node-0');
+    controller.select('node-1', 'add');
     surface.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
     );
+    const enterReplaceLive = [...surface.querySelectorAll('[role="status"]')]
+      .map((live) => live.textContent)
+      .find(Boolean);
     controller.select('node-1', 'add');
     controller.select('node-0', 'replace');
-    const noopLives = [...surface.querySelectorAll('[role="status"]')].map(
-      (live) => live.textContent,
-    );
-    uncontrolledNoop.dispose();
+    const programmaticReplaceLive = [...surface.querySelectorAll('[role="status"]')]
+      .map((live) => live.textContent)
+      .find(Boolean);
+    replaceA11y.dispose();
 
     // Throwing selection callback in controlled mode must clean up pending intent.
     let shouldThrow = true;
@@ -652,12 +661,14 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
 
     return {
       label,
+      frozenCallbacks,
       selection,
       announcements,
       liveMessages,
       activeElement,
       treeLabel,
-      noopLives,
+      enterReplaceLive,
+      programmaticReplaceLive,
       threwInKey,
       afterThrowLives,
       replacedInDescribe,
@@ -671,12 +682,14 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
 
   expect(proof).toEqual({
     label: 'node-0',
+    frozenCallbacks: true,
     selection: ['node-0'],
     announcements: 1,
     liveMessages: ['', ''],
     activeElement: 'outside',
     treeLabel: 'Custom map',
-    noopLives: ['', 'Deselected Node node-1, in root. 1 item selected.'],
+    enterReplaceLive: 'Selected Node node-0, in root. 1 item selected.',
+    programmaticReplaceLive: 'Deselected Node node-1, in root. 1 item selected.',
     threwInKey: true,
     afterThrowLives: ['Selection cleared.', ''],
     replacedInDescribe: true,

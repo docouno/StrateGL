@@ -271,6 +271,8 @@ export function validateSceneSnapshot(
     )) {
       throw new RangeError(`Invalid ground bounds: ${id}`);
     }
+    f64AddUp(u, spanU);
+    f64AddUp(v, spanV);
     primaryFragmentMap.set(logicalContainerId, i);
     if (primaryFragments !== null) {
       primaryFragments[slots!.get(logicalContainerId)!] = i;

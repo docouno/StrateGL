@@ -34,7 +34,7 @@ export type InteractionTarget =
       readonly fragmentIndex: number;
       readonly address: RowAddress;
       /** World bounds of the static height envelope. */
-      readonly bounds: Readonly<Bounds>;
+      readonly bounds: Bounds;
     }
   | {
       readonly kind: 'landmark';
@@ -45,7 +45,7 @@ export type InteractionTarget =
       readonly fragmentIndex: number;
       readonly address: RowAddress;
       /** World bounds of the static height envelope. */
-      readonly bounds: Readonly<Bounds>;
+      readonly bounds: Bounds;
     }
   | {
       readonly kind: 'container';
@@ -54,7 +54,7 @@ export type InteractionTarget =
       readonly fragmentIds: readonly string[];
       readonly fragmentIndices: readonly number[];
       /** Ground bounds covering the container's fragments at z = 0. */
-      readonly bounds: Readonly<Bounds>;
+      readonly bounds: Bounds;
     };
 
 export interface HoverChangeEvent {
@@ -98,7 +98,7 @@ export type HighlightTarget =
       readonly fragmentIndex: number;
       readonly address: RowAddress;
       /** World bounds of the static height envelope. */
-      readonly bounds: Readonly<Bounds>;
+      readonly bounds: Bounds;
     }
   | {
       readonly kind: 'landmark';
@@ -109,7 +109,7 @@ export type HighlightTarget =
       readonly fragmentIndex: number;
       readonly address: RowAddress;
       /** World bounds of the static height envelope. */
-      readonly bounds: Readonly<Bounds>;
+      readonly bounds: Bounds;
     }
   | {
       readonly kind: 'container';
@@ -118,7 +118,7 @@ export type HighlightTarget =
       readonly roles: readonly HighlightRole[];
       readonly fragmentIndices: readonly number[];
       /** Ground bounds covering the container's fragments at z = 0. */
-      readonly bounds: Readonly<Bounds>;
+      readonly bounds: Bounds;
     };
 
 export interface ControlledInteractionState {
@@ -184,7 +184,7 @@ function readSelection(input: unknown): {
   readonly ids: readonly string[];
   readonly set: Set<string>;
 } {
-  if (input === EMPTY_SELECTION || (Array.isArray(input) && input.length === 0)) {
+  if (Array.isArray(input) && input.length === 0) {
     return EMPTY_PARSED_SELECTION;
   }
   if (Array.isArray(input) && mintedSelections.has(input)) {
@@ -196,7 +196,7 @@ function readSelection(input: unknown): {
     check(typeof id === 'string' && id.length > 0, 'Invalid selection ID');
     set.add(id);
   });
-  return set.size === 0 ? EMPTY_PARSED_SELECTION : { ids: mintSelection([...set]), set };
+  return { ids: mintSelection([...set]), set };
 }
 
 function validateHover(id: unknown): asserts id is string | null {

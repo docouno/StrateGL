@@ -471,17 +471,17 @@ export function patchHighlights(
     }
   }
 
-  const changedIds: string[] = [];
-  const changes: Array<{
-    readonly id: string;
-    readonly slot: number;
-    readonly oldMask: number;
-    readonly item: HighlightTarget | null;
-  }> = [];
-  const candidates = [prevHover, nextHover, prevFocus, nextFocus, selectionDelta?.id ?? null];
+  let merged: HighlightTarget[] | null = null;
+  const candidates = [
+    prevHover !== nextHover ? prevHover : null,
+    prevHover !== nextHover ? nextHover : null,
+    prevFocus !== nextFocus ? prevFocus : null,
+    prevFocus !== nextFocus ? nextFocus : null,
+    selectionDelta?.id ?? null,
+  ];
   for (let i = 0; i < candidates.length; i++) {
     const id = candidates[i]!;
-    if (id === null || changedIds.includes(id)) {
+    if (id === null || candidates.indexOf(id) !== i) {
       continue;
     }
     const slot = index.slots.get(id);
@@ -496,29 +496,21 @@ export function patchHighlights(
     if (oldMask === newMask) {
       continue;
     }
-    changedIds.push(id);
-    changes.push({
-      id,
-      slot,
-      oldMask,
-      item: newMask === 0 ? null : highlightFor(index, id, slot, newMask),
-    });
-  }
-  if (changes.length === 0) {
-    return null;
-  }
-
-  const merged = [...current.targets];
-  for (let i = 0; i < changes.length; i++) {
-    const change = changes[i]!;
-    const pos = lowerBoundHighlight(merged, index, change.id, change.slot);
-    if (change.oldMask !== 0 && change.item !== null) {
-      merged[pos] = change.item;
-    } else if (change.oldMask !== 0) {
+    merged ??= [...current.targets];
+    const pos = lowerBoundHighlight(merged, index, id, slot);
+    if (newMask === 0) {
       merged.splice(pos, 1);
     } else {
-      merged.splice(pos, 0, change.item!);
+      const item = highlightFor(index, id, slot, newMask);
+      if (oldMask !== 0) {
+        merged[pos] = item;
+      } else {
+        merged.splice(pos, 0, item);
+      }
     }
+  }
+  if (merged === null) {
+    return null;
   }
   return {
     targets: merged.length === 0 ? EMPTY_HIGHLIGHTS : Object.freeze(merged),

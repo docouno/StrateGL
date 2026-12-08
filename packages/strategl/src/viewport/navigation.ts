@@ -17,10 +17,15 @@ interface Pinch {
   sy: number;
 }
 
+export interface ViewportNavigationHandle {
+  refreshSize(): void;
+  dispose(): void;
+}
+
 export function attachViewportNavigation(
   surface: Surface,
   camera: ViewportCamera,
-): { refreshSize(): void; dispose(): void } {
+): ViewportNavigationHandle {
   const hostWindow = surface.ownerDocument.defaultView;
   if (!hostWindow) {
     throw new Error('Viewport requires a document with a window');

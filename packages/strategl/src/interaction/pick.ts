@@ -388,6 +388,26 @@ function edgeMinusRay(base: number, extent: number, rayHi: number, rayLo: number
   return dHi + (dLo + eLo - rayLo);
 }
 
+function inLocalRect(
+  u: number,
+  v: number,
+  spanU: number,
+  spanV: number,
+  ray: Float64Array,
+  offset: number,
+): boolean {
+  const uHi = ray[offset]!;
+  const uLo = ray[offset + 1]!;
+  const vHi = ray[offset + 2]!;
+  const vLo = ray[offset + 3]!;
+  return (
+    (u < uHi || (u === uHi && uLo >= 0)) &&
+    edgeMinusRay(u, spanU, uHi, uLo) >= 0 &&
+    (v < vHi || (v === vHi && vLo >= 0)) &&
+    edgeMinusRay(v, spanV, vHi, vLo) >= 0
+  );
+}
+
 function flatRectangleExit(
   u: number,
   v: number,
@@ -400,17 +420,8 @@ function flatRectangleExit(
   const shift = ISO_HEIGHT * baseZ;
   addLocalAxis(localRay, 4, localRay[0]!, localRay[1]!, shift);
   addLocalAxis(localRay, 6, localRay[2]!, localRay[3]!, shift);
-  const qUHi = localRay[4]!;
-  const qULo = localRay[5]!;
-  const qVHi = localRay[6]!;
-  const qVLo = localRay[7]!;
   scratch.hitFace = undefined;
-  return edgeMinusRay(u, 0, qUHi, qULo) <= 0 &&
-    edgeMinusRay(u, spanU, qUHi, qULo) >= 0 &&
-    edgeMinusRay(v, 0, qVHi, qVLo) <= 0 &&
-    edgeMinusRay(v, spanV, qVHi, qVLo) >= 0
-    ? baseZ
-    : MISS;
+  return inLocalRect(u, v, spanU, spanV, localRay, 4) ? baseZ : MISS;
 }
 
 function scaledBoxesExit(
@@ -594,19 +605,14 @@ function resolveObject(
   const spanU = columns.spanU[row]!;
   const spanV = columns.spanV[row]!;
   const localRay = scratch.localRay;
+  if (!iso) {
+    scratch.hitFace = undefined;
+    return inLocalRect(u, v, spanU, spanV, localRay, 0) ? 0 : MISS;
+  }
   const uHi = localRay[0]!;
   const uLo = localRay[1]!;
   const vHi = localRay[2]!;
   const vLo = localRay[3]!;
-  if (!iso) {
-    scratch.hitFace = undefined;
-    return edgeMinusRay(u, 0, uHi, uLo) <= 0 &&
-      edgeMinusRay(u, spanU, uHi, uLo) >= 0 &&
-      edgeMinusRay(v, 0, vHi, vLo) <= 0 &&
-      edgeMinusRay(v, spanV, vHi, vLo) >= 0
-      ? 0
-      : MISS;
-  }
 
   const heightEnvelope = columns.heightEnvelope[row]!;
   const baseZ = columns.baseZ[row]!;
@@ -716,16 +722,7 @@ function findFragment(
     check(isPlainObject(fragment), 'Invalid spatial index fragment reference');
     setLocalAxis(scratch.localRay, 0, camera.centerU, fragment.u, scratch.rayU);
     setLocalAxis(scratch.localRay, 2, camera.centerV, fragment.v, scratch.rayV);
-    const duHi = scratch.localRay[0]!;
-    const duLo = scratch.localRay[1]!;
-    const dvHi = scratch.localRay[2]!;
-    const dvLo = scratch.localRay[3]!;
-    if (
-      edgeMinusRay(0, 0, duHi, duLo) <= 0 &&
-      edgeMinusRay(0, fragment.spanU, duHi, duLo) >= 0 &&
-      edgeMinusRay(0, 0, dvHi, dvLo) <= 0 &&
-      edgeMinusRay(0, fragment.spanV, dvHi, dvLo) >= 0
-    ) {
+    if (inLocalRect(0, 0, fragment.spanU, fragment.spanV, scratch.localRay, 0)) {
       bestFragment = index;
       bestDepth = depth;
     }

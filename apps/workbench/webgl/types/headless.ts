@@ -43,6 +43,8 @@ declare const clock: FrameClock;
 const loop = createFrameLoop(() => {}, clock);
 const camera = createViewportCamera({ now: () => clock.now(), invalidate: loop.invalidate });
 declare const bounds: Bounds;
+// @ts-expect-error Bounds fields are readonly to match snapshot immutability.
+bounds.minU = 0;
 camera.fitBounds(bounds);
 loop.dispose();
 
@@ -56,6 +58,8 @@ const field: WorldFieldConfig = Prisms.field;
 const declaration: WorldPack = { ...Prisms, field };
 const world = compileWorldPack(declaration);
 declare const snapshot: SceneSnapshot;
+// @ts-expect-error Chunk.attributeRevision is owned by SnapshotHandle and readonly to consumers.
+snapshot.chunks[0]!.attributeRevision = 1;
 const index: SpatialIndex = buildSpatialIndex(snapshot);
 const cameraView: CameraView = frame.camera;
 queryFrustumChunks(index, cameraView, { out: [] });

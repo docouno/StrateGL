@@ -182,7 +182,7 @@ it('changes one scalar and revision in place after transfer, preserving every sp
       enumerable: true,
       writable: true,
     });
-    expected.chunks[index]!.attributeRevision++;
+    (expected.chunks[index]! as { attributeRevision: number }).attributeRevision++;
   });
   for (const [key, value] of [
     ['u', 1],

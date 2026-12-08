@@ -372,7 +372,9 @@ export function attachAccessibility(
     const currentSnapshot = controller.snapshot;
     if (currentSnapshot === snapshot) {
       if (focusedTarget !== null && focusedTarget.id === targetId) {
-        return focusedTarget.selected === selected ? focusedTarget : { ...focusedTarget, selected };
+        return focusedTarget.selected === selected
+          ? focusedTarget
+          : Object.freeze({ ...focusedTarget, selected });
       }
       if (traversal !== undefined) {
         return traversal.info(targetId, selected);
@@ -594,13 +596,6 @@ export function attachAccessibility(
     }
   }
 
-  function handleKey(event: KeyboardEvent): void {
-    if (!event.repeat) {
-      resetIntent();
-    }
-    event.preventDefault();
-  }
-
   function moveFocus(next: string | null): void {
     if (next === null) {
       announce({ type: 'empty' });
@@ -621,32 +616,34 @@ export function attachAccessibility(
       case 'ArrowUp':
       case 'ArrowDown':
         if (shiftKey && !ctrlKey && !altKey && !metaKey) {
-          handleKey(event);
+          event.preventDefault();
           moveFocus(table().byDirection(focusedId, key, camera));
         }
         break;
       case '[':
       case ']':
         if (!metaKey && (!ctrlKey || altKey)) {
-          handleKey(event);
+          event.preventDefault();
           moveFocus(table().byOrder(focusedId, key));
         }
         break;
       case 'Home':
       case 'End':
         if (unmodified) {
-          handleKey(event);
+          event.preventDefault();
           moveFocus(table().byOrder(focusedId, key));
         }
         break;
       case 'Enter':
       case ' ':
         if (!altKey && !metaKey && focusedId !== null) {
-          handleKey(event);
+          event.preventDefault();
           if (!repeat) {
             const toggle = ctrlKey || shiftKey;
             if (!toggle) {
-              pending = { kind: 'replace', targetId: focusedId };
+              if (selectedIds.size !== 1 || !selectedIds.has(focusedId)) {
+                pending = { kind: 'replace', targetId: focusedId };
+              }
             } else if (selectedIds.has(focusedId)) {
               pending = { kind: 'toggle-off', targetId: focusedId };
             }
@@ -655,17 +652,13 @@ export function attachAccessibility(
             } catch (error) {
               resetIntent();
               throw error;
-            } finally {
-              if (!controller.selectionControlled) {
-                resetIntent();
-              }
             }
           }
         }
         break;
       case 'Escape':
         if (unmodified && (focusedId !== null || selection.length > 0)) {
-          handleKey(event);
+          event.preventDefault();
           if (!repeat) {
             if (focusedId !== null) {
               controller.setFocus(null, 'keyboard');

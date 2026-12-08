@@ -20,7 +20,7 @@ export {
 } from './viewport/camera.js';
 export { queryFrustumChunks, type FrustumQueryOptions } from './viewport/frustum.js';
 export { createFrameLoop, type FrameLoop, type FrameClock } from './viewport/frame-loop.js';
-export { attachViewportNavigation } from './viewport/navigation.js';
+export { attachViewportNavigation, type ViewportNavigationHandle } from './viewport/navigation.js';
 export { pick, type PickFace, type PickQuery, type PickResult } from './interaction/pick.js';
 export { createInteractionController } from './interaction/controller.js';
 export type {

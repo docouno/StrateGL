@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   compileWorldPack,
+  createInteractionController,
   createViewportCamera,
   pick,
   Prisms,
@@ -423,15 +424,21 @@ describe('spatial index', () => {
     const collapsed = structuredClone(source);
     const firstChunk = collapsed.chunks.find((chunk) => chunk.nodes.u.length > 0)!;
     firstChunk.nodes.u[0] = 1e20;
-    firstChunk.bounds.maxU = 1e21;
+    (firstChunk as { bounds: typeof firstChunk.bounds }).bounds = {
+      ...firstChunk.bounds,
+      maxU: 1e21,
+    };
     expect(() => buildSpatialIndex(collapsed)).toThrow(RangeError);
 
     const worldCollapsed = structuredClone(source);
     const wc = worldCollapsed.chunks.find((chunk) => chunk.nodes.u.length > 0)!;
     wc.origin[0] = 1e20;
     wc.nodes.u[0] = 0;
-    wc.bounds.minU = 1e20;
-    wc.bounds.maxU = 1e20;
+    (wc as { bounds: typeof wc.bounds }).bounds = {
+      ...wc.bounds,
+      minU: 1e20,
+      maxU: 1e20,
+    };
     expect(() => buildSpatialIndex(worldCollapsed)).toThrow(RangeError);
 
     const nested = packScene({
@@ -780,5 +787,31 @@ describe('spatial index', () => {
     expect(() => buildSpatialIndex(manualGapZ)).toThrow(
       new RangeError('Invalid snapshot object bounds'),
     );
+
+    // Fragment Float64 upper-tail: (Number.MAX_VALUE, Number.MAX_VALUE + 2^970) passes naive u + spanU
+    // finite checks, so validateSceneSnapshot must reject it via f64AddUp before allocating index buffers.
+    const fragU = Number.MAX_VALUE - 2 ** 971;
+    const exactFragSpan = 2 ** 971;
+    const gapFragSpan = 2 ** 971 + 2 ** 969;
+    expect(fragU + gapFragSpan).toBe(Number.MAX_VALUE);
+    const makeManualFragSnap = (spanU: number): SceneSnapshot => ({
+      ...exactSnap,
+      nodes: [],
+      chunks: [],
+      fragments: [
+        {
+          ...exactSnap.fragments[0]!,
+          u: fragU,
+          v: 0,
+          spanU,
+          spanV: 16,
+          bounds: { minU: fragU, minV: 0, minZ: 0, maxU: fragU + spanU, maxV: 16, maxHeightZ: 0 },
+        },
+      ],
+    });
+    expect(buildSpatialIndex(makeManualFragSnap(exactFragSpan)).fragmentCount).toBe(1);
+    const gapFragSnap = makeManualFragSnap(gapFragSpan);
+    expect(() => createInteractionController({ snapshot: gapFragSnap })).toThrow(RangeError);
+    expect(() => buildSpatialIndex(gapFragSnap)).toThrow(RangeError);
   });
 });

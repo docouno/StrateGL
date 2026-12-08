@@ -1197,14 +1197,14 @@ it('keeps p95 pick time below 0.5 ms on sparse, dense, stage-1, and miss 10,000-
   for (const { name, scene, expectHits, offset } of scenes) {
     const f = fixture(scene, 'isometric', world);
     const bounds = f.snapshot.chunks.reduce<Bounds>(
-      (bounds, chunk) => {
-        bounds.minU = Math.min(bounds.minU, chunk.bounds.minU);
-        bounds.minV = Math.min(bounds.minV, chunk.bounds.minV);
-        bounds.maxU = Math.max(bounds.maxU, chunk.bounds.maxU);
-        bounds.maxV = Math.max(bounds.maxV, chunk.bounds.maxV);
-        bounds.maxHeightZ = Math.max(bounds.maxHeightZ, chunk.bounds.maxHeightZ);
-        return bounds;
-      },
+      (acc, chunk) => ({
+        minU: Math.min(acc.minU, chunk.bounds.minU),
+        minV: Math.min(acc.minV, chunk.bounds.minV),
+        minZ: 0,
+        maxU: Math.max(acc.maxU, chunk.bounds.maxU),
+        maxV: Math.max(acc.maxV, chunk.bounds.maxV),
+        maxHeightZ: Math.max(acc.maxHeightZ, chunk.bounds.maxHeightZ),
+      }),
       { minU: Infinity, minV: Infinity, minZ: 0, maxU: -Infinity, maxV: -Infinity, maxHeightZ: 0 },
     );
     for (const [mode, detail] of [

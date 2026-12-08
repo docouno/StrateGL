@@ -97,7 +97,7 @@ function makeEntityInfo(
   const fragmentId = snapshot.fragments[fragmentIndex]!.fragmentId;
   if (isNode) {
     const node = snapshot.nodes[recordIndex]!;
-    return {
+    return Object.freeze({
       kind: 'node',
       id: node.id,
       containerId: node.containerId,
@@ -107,10 +107,10 @@ function makeEntityInfo(
       posInSet,
       setSize,
       childCount: 0,
-    };
+    });
   }
   const landmark = snapshot.landmarks[recordIndex]!;
-  return {
+  return Object.freeze({
     kind: 'landmark',
     id: landmark.id,
     landmarkKind: landmark.kind,
@@ -121,7 +121,7 @@ function makeEntityInfo(
     posInSet,
     setSize,
     childCount: 0,
-  };
+  });
 }
 
 function assertContainerAttached(
@@ -204,7 +204,7 @@ export function focusTargetInfo(
     const parentDirectEntities =
       parentFragIndex >= 0 ? index.fragmentEntityCounts[parentFragIndex]! : 0;
 
-    return {
+    return Object.freeze({
       kind: 'container',
       id: target.id,
       parentId,
@@ -213,7 +213,7 @@ export function focusTargetInfo(
       posInSet: parentDirectEntities + beforeContainers + 1,
       setSize: parentDirectEntities + siblingContainers,
       childCount: childEntities + childContainers,
-    };
+    });
   }
 
   assertChunkAttached(index, target.address.chunk);
@@ -824,7 +824,7 @@ function createFocusTraversal(
         index.primaryFragments[slot]!,
         parentFragmentOf(index, container.parentId),
       );
-      return {
+      return Object.freeze({
         kind: 'container',
         id: container.id,
         parentId: container.parentId,
@@ -833,7 +833,7 @@ function createFocusTraversal(
         posInSet: containerPosInSets[slot]!,
         setSize: containerSetSizes[slot]!,
         childCount: childCounts[slot]!,
-      };
+      });
     }
     const order = orderBySlot[slot]!;
     const parentEntry = findParentContainerOrder(containerEntries, order);

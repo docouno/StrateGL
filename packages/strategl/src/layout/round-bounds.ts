@@ -34,7 +34,7 @@ export function f64AddUp(a: number, b: number): number {
     return sum === 0 ? 0 : sum;
   }
   double[0] = sum;
-  doubleBits[0] = sum === 0 ? 1n : doubleBits[0]! + (sum > 0 ? 1n : -1n);
+  doubleBits[0] = doubleBits[0]! + (sum > 0 ? 1n : -1n);
   const upper = double[0];
   if (!Number.isFinite(upper)) {
     throw new RangeError('Spatial bound exceeds Float64 range');
