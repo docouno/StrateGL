@@ -921,6 +921,27 @@ describe('focus traversal', () => {
     expect(
       bigManyTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 10, centerV: 1 }),
     ).toBe('b-0');
+
+    // Empty container subtree (nested empty containers only) skips entityTree in O(1) and stays put.
+    const emptySubtreeSnap = packScene({
+      ...scene([
+        { id: 'outer', parentId: null },
+        { id: 'empty-parent', parentId: 'outer' },
+        { id: 'empty-child', parentId: 'empty-parent' },
+        { id: 'populated', parentId: 'outer' },
+      ]),
+      fragments: [
+        fragment({ id: 'outer', parentId: null }, 0, 0, 20, 20),
+        fragment({ id: 'empty-parent', parentId: 'outer' }, 10, 0, 4, 4),
+        fragment({ id: 'empty-child', parentId: 'empty-parent' }, 11, 1, 2, 2),
+        fragment({ id: 'populated', parentId: 'outer' }, 0, 0, 4, 4),
+      ],
+      nodes: [{ id: 'pop-n', containerId: 'populated', footprint: [1, 1] }],
+      placements: [place('pop-n', 'ground-populated', 1, 1)],
+    });
+    const emptySubtreeTable = buildFocusTraversal(buildTargetIndex(emptySubtreeSnap));
+    expect(emptySubtreeTable.byDirection('empty-parent', 'ArrowRight', plan)).toBe('empty-parent');
+    expect(emptySubtreeTable.byDirection('outer', 'ArrowRight', plan)).toBe('empty-parent');
   });
 
   it('measures a one-time 10,000-node build separately from warmed directional steps', () => {

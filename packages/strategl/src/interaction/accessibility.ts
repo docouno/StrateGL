@@ -67,6 +67,9 @@ const entryAttributes = [
   'aria-setsize',
 ] as const;
 const defaultName = 'Spatial graph';
+const LAZY_SCAN_ENTITY_LIMIT = 1024;
+const LAZY_SCAN_CHUNK_SPAN_LIMIT = 16;
+const LAZY_SCAN_FALLBACK_LIMIT = 4;
 let nextTreeId = 0;
 
 function validateOptions(options: AccessibilityOptions): void {
@@ -293,6 +296,8 @@ export function attachAccessibility(
   const entries = [createEntry(0), createEntry(1)] as const;
   const lives = [createLiveSlot(), createLiveSlot()] as const;
   let activeSlot: 0 | 1 = 1;
+  let activeSlotVisible = false;
+  let activeDomDirty = false;
   let nextLiveSlot: 0 | 1 = 0;
   let pending: KeySelection | null = null;
   let disposed = false;
@@ -308,6 +313,7 @@ export function attachAccessibility(
   let focusedTarget: FocusTargetInfo | null = null;
   let traversal: FocusTraversal | undefined;
   let fallbackIndex: TargetIndex | undefined;
+  let fallbackInfoCalls = 0;
   let refreshing = false;
   let refreshPending = false;
 
@@ -381,9 +387,26 @@ export function attachAccessibility(
       }
     }
     const target = controller.getTarget(targetId);
-    return target === null
-      ? null
-      : focusTargetInfo(targetIndexFor(currentSnapshot), target, selected);
+    if (target === null) {
+      return null;
+    }
+    const targetIndex = targetIndexFor(currentSnapshot);
+    if (
+      currentSnapshot === snapshot &&
+      (fallbackInfoCalls >= LAZY_SCAN_FALLBACK_LIMIT ||
+        targetIndex.containerCount > LAZY_SCAN_ENTITY_LIMIT ||
+        (target.kind !== 'container' &&
+          (targetIndex.fragmentEntityCounts[target.fragmentIndex]! > LAZY_SCAN_ENTITY_LIMIT ||
+            targetIndex.fragmentMaxChunk[target.fragmentIndex]! -
+              targetIndex.fragmentMinChunk[target.fragmentIndex]! >
+              LAZY_SCAN_CHUNK_SPAN_LIMIT)))
+    ) {
+      return table().info(targetId, selected);
+    }
+    if (currentSnapshot === snapshot) {
+      fallbackInfoCalls++;
+    }
+    return focusTargetInfo(targetIndex, target, selected);
   }
 
   function resolveAnnouncementInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
@@ -450,26 +473,29 @@ export function attachAccessibility(
       setAttribute(tree, 'aria-hidden', 'true');
       hideEntry(entries[0]);
       hideEntry(entries[1]);
+      activeSlotVisible = false;
       return;
     }
     const name = displayName(target);
     if (disposed) {
       return;
     }
+    const activate = changed || !activeSlotVisible;
     // Publish the next ID while both slots are available to the browser.
-    const slot = changed ? (activeSlot === 0 ? 1 : 0) : activeSlot;
+    const slot = activate ? (activeSlot === 0 ? 1 : 0) : activeSlot;
     const entry = entries[slot];
     setAttribute(entry, 'aria-label', name);
     setAttribute(entry, 'aria-selected', String(target.selected));
     setAttribute(entry, 'aria-level', String(target.level));
     setAttribute(entry, 'aria-posinset', String(target.posInSet));
     setAttribute(entry, 'aria-setsize', String(target.setSize));
-    if (changed) {
+    if (activate) {
       entry.removeAttribute('aria-hidden');
       tree.removeAttribute('aria-hidden');
       surface.setAttribute('aria-activedescendant', entry.id);
       hideEntry(entries[activeSlot]);
       activeSlot = slot;
+      activeSlotVisible = true;
     }
   }
 
@@ -500,7 +526,7 @@ export function attachAccessibility(
     const focusChanged = nextFocus !== focusedId;
     const selectionChanged = nextSelection !== selection;
     const sceneChanged = nextSnapshot !== snapshot;
-    if (notify && !sceneChanged && !focusChanged && !selectionChanged) {
+    if (notify && !activeDomDirty && !sceneChanged && !focusChanged && !selectionChanged) {
       return;
     }
     const intent = sceneChanged ? null : pending;
@@ -508,6 +534,7 @@ export function attachAccessibility(
       snapshot = nextSnapshot;
       traversal = undefined;
       fallbackIndex = undefined;
+      fallbackInfoCalls = 0;
     }
     if (sceneChanged || focusChanged) {
       focusedTarget = null;
@@ -547,12 +574,14 @@ export function attachAccessibility(
       selection = nextSelection;
       resetIntent();
     }
+    activeDomDirty = true;
     const target =
       nextFocus === null ? null : resolveTargetInfo(nextFocus, selectedIds.has(nextFocus));
     renderActive(target, focusChanged);
     if (disposed) {
       return;
     }
+    activeDomDirty = false;
     focusedTarget = target;
     focusedId = nextFocus;
     if (!notify || !surface.matches(':focus')) {
@@ -610,6 +639,7 @@ export function attachAccessibility(
     }
     const { key, shiftKey, ctrlKey, altKey, metaKey, repeat } = event;
     const unmodified = !shiftKey && !ctrlKey && !altKey && !metaKey;
+    const currentFocus = controller.focusedId;
     switch (key) {
       case 'ArrowLeft':
       case 'ArrowRight':
@@ -617,38 +647,38 @@ export function attachAccessibility(
       case 'ArrowDown':
         if (shiftKey && !ctrlKey && !altKey && !metaKey) {
           event.preventDefault();
-          moveFocus(table().byDirection(focusedId, key, camera));
+          moveFocus(table().byDirection(currentFocus, key, camera));
         }
         break;
       case '[':
       case ']':
         if (!metaKey && (!ctrlKey || altKey)) {
           event.preventDefault();
-          moveFocus(table().byOrder(focusedId, key));
+          moveFocus(table().byOrder(currentFocus, key));
         }
         break;
       case 'Home':
       case 'End':
         if (unmodified) {
           event.preventDefault();
-          moveFocus(table().byOrder(focusedId, key));
+          moveFocus(table().byOrder(currentFocus, key));
         }
         break;
       case 'Enter':
       case ' ':
-        if (!altKey && !metaKey && focusedId !== null) {
+        if (!altKey && !metaKey && currentFocus !== null) {
           event.preventDefault();
           if (!repeat) {
             const toggle = ctrlKey || shiftKey;
             if (!toggle) {
-              if (selectedIds.size !== 1 || !selectedIds.has(focusedId)) {
-                pending = { kind: 'replace', targetId: focusedId };
+              if (selectedIds.size !== 1 || !selectedIds.has(currentFocus)) {
+                pending = { kind: 'replace', targetId: currentFocus };
               }
-            } else if (selectedIds.has(focusedId)) {
-              pending = { kind: 'toggle-off', targetId: focusedId };
+            } else if (selectedIds.has(currentFocus)) {
+              pending = { kind: 'toggle-off', targetId: currentFocus };
             }
             try {
-              controller.select(focusedId, toggle ? 'toggle' : 'replace', 'keyboard');
+              controller.select(currentFocus, toggle ? 'toggle' : 'replace', 'keyboard');
             } catch (error) {
               resetIntent();
               throw error;
@@ -657,10 +687,10 @@ export function attachAccessibility(
         }
         break;
       case 'Escape':
-        if (unmodified && (focusedId !== null || selection.length > 0)) {
+        if (unmodified && (currentFocus !== null || controller.selection.length > 0)) {
           event.preventDefault();
           if (!repeat) {
-            if (focusedId !== null) {
+            if (currentFocus !== null) {
               controller.setFocus(null, 'keyboard');
             } else {
               controller.clearSelection('keyboard');

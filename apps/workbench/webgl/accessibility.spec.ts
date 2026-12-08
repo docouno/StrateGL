@@ -571,6 +571,47 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
       .find(Boolean);
     syncThrowA11y.dispose();
 
+    // Recover DOM attributes and live keyboard target after a one-off describeTarget exception.
+    let throwDescribe = false;
+    const recoverCtrl = createInteractionController({ snapshot: controller.snapshot });
+    recoverCtrl.setFocus('node-0');
+    const recoverA11y = attachAccessibility(surface, {
+      controller: recoverCtrl,
+      camera,
+      describeTarget(target) {
+        if (throwDescribe) {
+          throwDescribe = false;
+          throw new Error('transient describe failure');
+        }
+        return target.id;
+      },
+    });
+    surface.focus();
+    throwDescribe = true;
+    try {
+      recoverCtrl.select('node-0');
+    } catch {
+      // Expected transient describeTarget throw during selection sync.
+    }
+    // Hover-only commit must still repair dirty aria-selected because activeDomDirty stayed true.
+    recoverCtrl.setHover('node-1');
+    const repairedAriaSelected = document
+      .getElementById(surface.getAttribute('aria-activedescendant')!)
+      ?.getAttribute('aria-selected');
+
+    throwDescribe = true;
+    try {
+      recoverCtrl.setFocus('node-1');
+    } catch {
+      // Expected transient describeTarget throw during focus sync.
+    }
+    // Pressing Enter must use live controller.focusedId ('node-1'), not stale closure 'node-0'.
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+    const recoveredEnterSelection = recoverCtrl.selection;
+    recoverA11y.dispose();
+
     // Reentrant controller.setScene(S2) inside describeTarget during selectionChanged must pair
     // controller.getTarget() with controller.snapshot (S2) instead of stale local snapshot (S1).
     const { packScene } = await import('strategl/layout');
@@ -605,6 +646,68 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
       });
     const sceneOneChunk = makePairScene(1); // 'a' and 'b' in chunk 0
     const sceneTwoChunks = makePairScene(40); // 'a' in chunk 0, 'b' in chunk 2
+
+    // Duck-typed controller with initial missing focusedId activates aria-activedescendant once present.
+    const ghostListeners = new Set<() => void>();
+    const ghostBase = createInteractionController({ snapshot: sceneOneChunk });
+    let ghostSnap = sceneOneChunk;
+    const ghostCtrl = {
+      ...ghostBase,
+      get snapshot() {
+        return ghostSnap;
+      },
+      get selection() {
+        return ghostBase.selection;
+      },
+      get focusedId() {
+        return 'ghost';
+      },
+      getTarget(targetId: string) {
+        return targetId === 'ghost' && ghostSnap.nodes.some((n) => n.id === 'ghost')
+          ? createInteractionController({ snapshot: ghostSnap }).getTarget('ghost')
+          : null;
+      },
+      subscribe(fn: () => void) {
+        ghostListeners.add(fn);
+        return () => {
+          ghostListeners.delete(fn);
+        };
+      },
+    };
+    const ghostA11y = attachAccessibility(surface, { controller: ghostCtrl, camera });
+    const ghostBeforeActive = surface.getAttribute('aria-activedescendant');
+    ghostSnap = packScene({
+      origin: { u: 0, v: 0 },
+      containers: [{ id: 'root', parentId: null }],
+      fragments: [
+        {
+          fragmentId: 'ground',
+          logicalContainerId: 'root',
+          spatialHostId: 'root',
+          role: 'primary',
+          u: 0,
+          v: 0,
+          spanU: 16,
+          spanV: 16,
+        },
+      ],
+      nodes: [{ id: 'ghost', containerId: 'root', footprint: [1, 1] }],
+      landmarks: [],
+      placements: [
+        { entityId: 'ghost', fragmentId: 'ground', u: 0, v: 0, baseZ: 0, heightEnvelope: 1 },
+      ],
+      edges: [],
+      corridors: [],
+      routes: [],
+    });
+    for (const fn of ghostListeners) {
+      fn();
+    }
+    const ghostAfterActive = surface.getAttribute('aria-activedescendant');
+    const ghostAfterLabel = ghostAfterActive
+      ? document.getElementById(ghostAfterActive)?.getAttribute('aria-label')
+      : null;
+    ghostA11y.dispose();
     let replacedInDescribe = false;
     let describeCalls = 0;
     const reentrantController = createInteractionController({ snapshot: sceneOneChunk });
@@ -705,6 +808,10 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
       syncThrew,
       syncThrowAriaSelected,
       syncThrowLive,
+      repairedAriaSelected,
+      recoveredEnterSelection,
+      ghostBeforeActive,
+      ghostAfterLabel,
       replacedInDescribe,
       reentrantLives,
       comboFocused,
@@ -729,6 +836,10 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     syncThrew: true,
     syncThrowAriaSelected: 'false',
     syncThrowLive: 'Selection cleared.',
+    repairedAriaSelected: 'true',
+    recoveredEnterSelection: ['node-1'],
+    ghostBeforeActive: null,
+    ghostAfterLabel: 'Node ghost, in root',
     replacedInDescribe: true,
     reentrantLives: ['Selected Node b. 1 item selected.', ''],
     comboFocused: 'b',

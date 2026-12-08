@@ -12,6 +12,7 @@ import {
   buildFlatScene,
   buildSpatialIndex,
   getTransferList,
+  openSnapshot,
   packScene,
   type PlacedScene,
   type SceneSnapshot,
@@ -813,5 +814,259 @@ describe('spatial index', () => {
     const gapFragSnap = makeManualFragSnap(gapFragSpan);
     expect(() => createInteractionController({ snapshot: gapFragSnap })).toThrow(RangeError);
     expect(() => buildSpatialIndex(gapFragSnap)).toThrow(RangeError);
+
+    // packScene includes f64AddUp(baseZ, heightEnvelope) in maxHeightZ; validateSceneSnapshot rejects
+    // forged snapshots with collapsed positive height or zero-width right-associated entityBounds.
+    const zRoundSnap = packScene({
+      ...makePlaced(2 ** 53),
+      placements: [
+        {
+          entityId: 'tall',
+          fragmentId: 'root-ground',
+          u: 1,
+          v: 1,
+          baseZ: 1,
+          heightEnvelope: 2 ** 53,
+        },
+      ],
+    });
+    expect(zRoundSnap.chunks[0]!.bounds.maxHeightZ).toBe(2 ** 53 + 2);
+    expect(buildSpatialIndex(zRoundSnap).entityCount).toBe(1);
+
+    const collapsedHeightSnap: SceneSnapshot = {
+      ...exactSnap,
+      chunks: [
+        {
+          ...chunk,
+          bounds: { ...chunk.bounds, minZ: 2 ** 60, maxHeightZ: 2 ** 60 },
+          nodes: {
+            ...chunk.nodes,
+            baseZ: new Float32Array([2 ** 60]),
+            heightEnvelope: new Float32Array([1]),
+          },
+        },
+      ],
+    };
+    expect(() => buildSpatialIndex(collapsedHeightSnap)).toThrow(RangeError);
+
+    const zeroWidthEntitySnap: SceneSnapshot = {
+      ...exactSnap,
+      chunks: [
+        {
+          ...chunk,
+          origin: new Float64Array([2 ** 53, 0, 0]),
+          bounds: {
+            minU: 2 ** 53 + 2,
+            maxU: 2 ** 53 + 4,
+            minV: 0,
+            maxV: 1,
+            minZ: 0,
+            maxHeightZ: 1,
+          },
+          nodes: {
+            ...chunk.nodes,
+            u: new Float32Array([1.5]),
+            v: new Float32Array([0]),
+            baseZ: new Float32Array([0]),
+            heightEnvelope: new Float32Array([1]),
+            spanU: new Uint32Array([1]),
+            spanV: new Uint32Array([1]),
+          },
+        },
+      ],
+    };
+    expect(() => buildSpatialIndex(zeroWidthEntitySnap)).toThrow(RangeError);
+  });
+
+  it('keeps frustum culling aligned with pick and WebGL at 2^50..2^52 origins and ±1e308 bounds', () => {
+    const world = compileWorldPack(Prisms);
+    for (const [originU, centerU, zoom, widthCss] of [
+      [2 ** 50 - 0.375, 2 ** 50 + 0.75, 1024, 384],
+      [2 ** 52 - 0.5, 2 ** 52 + 1, 1024, 1920],
+    ] as const) {
+      const snap = packScene({
+        origin: { u: originU, v: 0 },
+        containers: [{ id: 'root', parentId: null }],
+        fragments: [
+          {
+            fragmentId: 'ground',
+            logicalContainerId: 'root',
+            spatialHostId: 'root',
+            role: 'primary',
+            u: originU,
+            v: 0,
+            spanU: 1,
+            spanV: 1,
+          },
+        ],
+        nodes: [{ id: 'edge', containerId: 'root', footprint: [1, 1] }],
+        landmarks: [],
+        placements: [
+          { entityId: 'edge', fragmentId: 'ground', u: originU, v: 0, baseZ: 0, heightEnvelope: 0 },
+        ],
+        edges: [],
+        corridors: [],
+        routes: [],
+      });
+      const index = buildSpatialIndex(snap);
+      const planCam: CameraView = {
+        mode: 'plan',
+        centerU,
+        centerV: 0.5,
+        zoom,
+        widthCss,
+        heightCss: 720,
+      };
+      const hit = pick({ snapshot: snap, index, camera: planCam, world, xCss: 10, yCss: 360 });
+      expect(hit).toMatchObject({ kind: 'node', id: 'edge' });
+      expect(queryFrustumChunks(index, planCam)).toEqual([0]);
+
+      const isoCam: CameraView = {
+        mode: 'isometric',
+        centerU,
+        centerV: 0,
+        zoom: zoom * 2,
+        widthCss,
+        heightCss: 720,
+      };
+      expect(queryFrustumChunks(index, isoCam)).toEqual([0]);
+    }
+
+    // Extreme ±1e308 coordinates stay overflow-free in both intersectsBounds and queryFrustumChunks.
+    const base = packScene(emptyScene());
+    const emptyTables = packScene({
+      ...emptyScene(),
+      containers: [{ id: 'root', parentId: null }],
+      fragments: [
+        {
+          fragmentId: 'g',
+          logicalContainerId: 'root',
+          spatialHostId: 'root',
+          role: 'primary',
+          u: 0,
+          v: 0,
+          spanU: 1,
+          spanV: 1,
+        },
+      ],
+    }).chunks[0]!;
+    const extremeA: SceneSnapshot = {
+      ...base,
+      chunks: [
+        {
+          ...emptyTables,
+          bounds: {
+            minU: 1.7e308,
+            maxU: 1.7e308,
+            minV: 1.7e308,
+            maxV: 1.7e308,
+            minZ: 1.5e308,
+            maxHeightZ: 1.5e308,
+          },
+        },
+      ],
+    };
+    const camA: CameraView = {
+      mode: 'isometric',
+      centerU: 0,
+      centerV: 0,
+      zoom: 2e-305,
+      widthCss: 200,
+      heightCss: 3000,
+    };
+    expect(queryFrustumChunks(buildSpatialIndex(extremeA), camA)).toEqual([0]);
+
+    const centerIsoZ = (1e308 / Math.sqrt(3 / 2)) * 2;
+    const extremeB: SceneSnapshot = {
+      ...base,
+      chunks: [
+        {
+          ...emptyTables,
+          bounds: {
+            minU: 1e308,
+            maxU: 1e308,
+            minV: 1e308,
+            maxV: 1e308,
+            minZ: centerIsoZ,
+            maxHeightZ: centerIsoZ,
+          },
+        },
+      ],
+    };
+    const camB = createViewportCamera({
+      mode: 'isometric',
+      centerU: -1e308,
+      centerV: -1e308,
+      zoom: 64,
+      widthCss: 800,
+      heightCss: 600,
+    });
+    expect(camB.intersectsBounds(extremeB.chunks[0]!.bounds)).toBe(true);
+    expect(queryFrustumChunks(buildSpatialIndex(extremeB), camB)).toEqual([0]);
+    const camOverflow = createViewportCamera({
+      mode: 'isometric',
+      centerU: -1e308,
+      centerV: -1e308,
+      zoom: 1,
+      widthCss: 800,
+      heightCss: 600,
+    });
+    expect(() => camOverflow.intersectsBounds(extremeB.chunks[0]!.bounds, 1e308)).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      queryFrustumChunks(buildSpatialIndex(extremeB), camOverflow, { marginCss: 1e308 }),
+    ).toThrow(RangeError);
+  });
+
+  it('validates detached, sparse, forged, and getter-backed inputs in getTransferList and openSnapshot', () => {
+    const snap = packScene(sampleScene());
+    const buffers = getTransferList(snap);
+    structuredClone(snap, { transfer: buffers });
+    expect(() => getTransferList(snap)).toThrow(RangeError);
+    expect(() => getTransferList({ chunks: [] } as unknown as SceneSnapshot)).toThrow(RangeError);
+    expect(() =>
+      getTransferList({ schemaVersion: 1, chunks: Array(1) } as unknown as SceneSnapshot),
+    ).toThrow(RangeError);
+    expect(() =>
+      getTransferList({
+        schemaVersion: 1,
+        chunks: [
+          {
+            origin: { buffer: 'bogus' },
+            nodes: {},
+            landmarks: {},
+            ground: {},
+            corridors: {},
+            edges: {},
+          },
+        ],
+      } as unknown as SceneSnapshot),
+    ).toThrow(RangeError);
+
+    // Double-read getter on SpatialIndex.buffer must not return an unvalidated buffer.
+    const validIndex = buildSpatialIndex(packScene(sampleScene()));
+    let reads = 0;
+    const trickyIndex = {
+      schemaVersion: 1 as const,
+      geometryRevision: validIndex.geometryRevision,
+      chunkCount: validIndex.chunkCount,
+      fragmentCount: validIndex.fragmentCount,
+      entityCount: validIndex.entityCount,
+      get buffer() {
+        return reads++ === 0 ? validIndex.buffer : ('bogus' as unknown as ArrayBuffer);
+      },
+    };
+    expect(getTransferList(trickyIndex)).toEqual([validIndex.buffer]);
+
+    // openSnapshot rejects sparse chunks and partially detached object columns.
+    const partial = packScene(sampleScene());
+    const nodeChunk = partial.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
+    const detachedNodeBuf = nodeChunk.nodes.entityIndex.buffer;
+    structuredClone(detachedNodeBuf, { transfer: [detachedNodeBuf] });
+    expect(() => openSnapshot(partial)).toThrow(/transferred|detached/i);
+    expect(() => openSnapshot({ ...packScene(sampleScene()), chunks: Array(1) })).toThrow(
+      RangeError,
+    );
   });
 });

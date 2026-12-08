@@ -3,6 +3,7 @@ import { hasObjectColumnLengths, type ObjectColumns } from '../layout/columns.js
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { hasValidOrigin, validateSceneSnapshot } from '../layout/validate-snapshot.js';
+import type { WorldPoint } from '../viewport/geometry.js';
 import type {
   HighlightRole,
   HighlightTarget,
@@ -258,30 +259,44 @@ export function targetFor(index: TargetIndex, id: string | null): InteractionTar
   });
 }
 
-export function validateHit(index: TargetIndex, hit: unknown): void {
-  check(isPlainObject(hit) && isPlainObject(hit.worldPoint), 'Invalid pick result');
+export function validateHit(
+  index: TargetIndex,
+  hit: unknown,
+  backgroundPointOut?: WorldPoint,
+): string | null {
+  check(isPlainObject(hit), 'Invalid pick result');
+  const worldPoint = hit.worldPoint;
+  check(isPlainObject(worldPoint), 'Invalid pick result');
   check(
     hit.geometryRevision === index.snapshot.geometryRevision,
     'Pick result belongs to another geometry revision',
   );
-  const { worldPoint } = hit;
+  const u = worldPoint.u;
+  const v = worldPoint.v;
+  const z = worldPoint.z;
   check(
-    Number.isFinite(worldPoint.u) &&
-      Number.isFinite(worldPoint.v) &&
-      typeof worldPoint.z === 'number' &&
-      Number.isFinite(worldPoint.z) &&
-      worldPoint.z >= 0,
+    Number.isFinite(u) &&
+      Number.isFinite(v) &&
+      typeof z === 'number' &&
+      Number.isFinite(z) &&
+      z >= 0,
     'Invalid pick world point',
   );
-  if (hit.kind === 'background') {
-    return;
+  const kind = hit.kind;
+  if (kind === 'background') {
+    if (backgroundPointOut !== undefined) {
+      backgroundPointOut.u = u as number;
+      backgroundPointOut.v = v as number;
+      backgroundPointOut.z = z;
+    }
+    return null;
   }
   const { id } = hit;
   check(typeof id === 'string', 'Invalid pick target ID');
   const slot = index.slots.get(id);
   check(slot !== undefined, 'Unknown pick target');
   const { snapshot } = index;
-  if (hit.kind === 'container') {
+  if (kind === 'container') {
     const fi = hit.fragmentIndex;
     check(
       typeof fi === 'number' && Number.isInteger(fi) && fi >= 0 && fi < snapshot.fragments.length,
@@ -291,15 +306,15 @@ export function validateHit(index: TargetIndex, hit: unknown): void {
     check(
       isContainerSlot(index, slot) &&
         fragment !== undefined &&
-        fragment.logicalContainerId === hit.id &&
+        fragment.logicalContainerId === id &&
         fragment.fragmentId === hit.fragmentId,
       'Pick result does not match the scene container',
     );
-    return;
+    return id;
   }
-  const nodeMatch = hit.kind === 'node' && isNodeSlot(index, slot);
+  const nodeMatch = kind === 'node' && isNodeSlot(index, slot);
   const landmarkMatch =
-    hit.kind === 'landmark' && !isContainerSlot(index, slot) && !isNodeSlot(index, slot);
+    kind === 'landmark' && !isContainerSlot(index, slot) && !isNodeSlot(index, slot);
   check(
     (nodeMatch || landmarkMatch) &&
       isPlainObject(hit.address) &&
@@ -316,10 +331,10 @@ export function validateHit(index: TargetIndex, hit: unknown): void {
       hit.fragmentIndex === fragmentIndex &&
       hit.fragmentId === fragment.fragmentId &&
       hit.containerId === fragment.logicalContainerId &&
-      (hit.kind === 'node' ||
-        hit.landmarkKind === snapshot.landmarks[columns.entityIndex[row]!]!.kind),
+      (kind === 'node' || hit.landmarkKind === snapshot.landmarks[columns.entityIndex[row]!]!.kind),
     'Pick result does not match the scene entity',
   );
+  return id;
 }
 
 function highlightFor(index: TargetIndex, id: string, slot: number, mask: number): HighlightTarget {

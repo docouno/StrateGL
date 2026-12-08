@@ -35,11 +35,11 @@ export function checkBounds(b: Bounds): void {
 const ROUNDOFF = 8 * Number.EPSILON;
 
 export function lower(value: number): number {
-  return value - Math.abs(value) * ROUNDOFF;
+  return Number.isFinite(value) ? value - Math.abs(value) * ROUNDOFF : value;
 }
 
 export function upper(value: number): number {
-  return value + Math.abs(value) * ROUNDOFF;
+  return Number.isFinite(value) ? value + Math.abs(value) * ROUNDOFF : value;
 }
 
 export function intersects(
@@ -57,13 +57,18 @@ export function intersects(
   }
   const halfX = upper((width / 2 + margin) / pose.planZoom);
   const halfY = upper((height / 2 + margin) / pose.planZoom);
+  const diagonal = mode === 'isometric' ? halfY + halfX / 2 : 0;
+  check(
+    Number.isFinite(halfX) && Number.isFinite(halfY) && Number.isFinite(diagonal),
+    'Frustum dimensions exceed Float64 range',
+  );
   return intersectsFrustum(
     mode,
     pose.centerU,
     pose.centerV,
     halfX,
     halfY,
-    halfY + halfX / 2,
+    diagonal,
     b.minU,
     b.minV,
     b.minZ,
@@ -72,6 +77,10 @@ export function intersects(
     b.maxHeightZ,
   );
 }
+
+// Above 1e307, differences or ISO_HEIGHT * z can overflow Float64; scaling by 1/8 (exact power of 2)
+// keeps every SAT intermediate below 0.51 * Number.MAX_VALUE without mantissa rounding.
+const SAFE_FRUSTUM_COORD = 1e307;
 
 export function intersectsFrustum(
   mode: ViewMode,
@@ -87,15 +96,40 @@ export function intersectsFrustum(
   maxV: number,
   maxZ: number,
 ): boolean {
-  const u0 = lower(minU - centerU),
-    u1 = upper(maxU - centerU);
-  const v0 = lower(minV - centerV),
-    v1 = upper(maxV - centerV);
+  if (
+    Math.max(
+      Math.abs(minU),
+      Math.abs(maxU),
+      Math.abs(minV),
+      Math.abs(maxV),
+      Math.abs(centerU),
+      Math.abs(centerV),
+      maxZ,
+    ) > SAFE_FRUSTUM_COORD
+  ) {
+    centerU *= 0.125;
+    centerV *= 0.125;
+    halfX *= 0.125;
+    halfY *= 0.125;
+    diagonal *= 0.125;
+    minU *= 0.125;
+    minV *= 0.125;
+    minZ *= 0.125;
+    maxU *= 0.125;
+    maxV *= 0.125;
+    maxZ *= 0.125;
+  }
+  // Widen in world space before subtracting the camera center so Float64 rounding
+  // of chunk bounds at large safe-integer origins (2^50..2^53) does not cause false culls.
+  const u0 = lower(lower(minU) - upper(centerU));
+  const u1 = upper(upper(maxU) - lower(centerU));
+  const v0 = lower(lower(minV) - upper(centerV));
+  const v1 = upper(upper(maxV) - lower(centerV));
   if (mode === 'plan') {
     return u0 <= halfX && u1 >= -halfX && v0 <= halfY && v1 >= -halfY;
   }
-  const bottom = lower(ISO_HEIGHT * minZ),
-    top = upper(ISO_HEIGHT * maxZ);
+  const bottom = lower(ISO_HEIGHT * minZ);
+  const top = upper(ISO_HEIGHT * maxZ);
   // Separating axes of the projected box and viewport: x, y, y+x/2, y-x/2.
   // On the last two axes the world coordinates reduce to u-h*z and v-h*z.
   return (

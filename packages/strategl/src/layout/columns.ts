@@ -74,6 +74,31 @@ export function hasObjectColumnTypes(columns: ObjectColumns): boolean {
   );
 }
 
+export function hasGroundColumnTypes(columns: GroundColumns): boolean {
+  return (
+    columns !== null &&
+    columns !== undefined &&
+    isTypedArray(columns.fragmentIndex, 'Uint32Array') &&
+    isTypedArray(columns.minU, 'Float32Array') &&
+    isTypedArray(columns.minV, 'Float32Array') &&
+    isTypedArray(columns.maxU, 'Float32Array') &&
+    isTypedArray(columns.maxV, 'Float32Array')
+  );
+}
+
+export function hasSectionColumnTypes(columns: SectionColumns): boolean {
+  return (
+    columns !== null &&
+    columns !== undefined &&
+    isTypedArray(columns.pathIndex, 'Uint32Array') &&
+    isTypedArray(columns.sequence, 'Uint32Array') &&
+    isTypedArray(columns.startU, 'Float32Array') &&
+    isTypedArray(columns.startV, 'Float32Array') &&
+    isTypedArray(columns.endU, 'Float32Array') &&
+    isTypedArray(columns.endV, 'Float32Array')
+  );
+}
+
 function encode<S extends Schema>(schema: S, rows: readonly Row<S>[]): Columns<S> {
   const fields = Object.entries(schema);
   const bytes = rows.length * Float32Array.BYTES_PER_ELEMENT;

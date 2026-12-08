@@ -17,6 +17,7 @@ import {
   targetFor,
   type HighlightPatch,
   type HighlightState,
+  type SelectionDelta,
   type TargetIndex,
   validateHit,
 } from './target-index.js';
@@ -312,6 +313,7 @@ export function createInteractionController(
   let dirtySubscribe = false;
   let drainFailed = false;
   let drainError: unknown;
+  const bgPoint: WorldPoint = { u: 0, v: 0, z: 0 };
 
   function enqueue<Event>(callback: ((event: Event) => void) | undefined, event: Event): void {
     if (callback !== undefined) {
@@ -387,9 +389,10 @@ export function createInteractionController(
     nextHover: string | null,
     nextFocus: string | null,
     nextSelectionSet?: Set<string>,
+    knownDelta?: SelectionDelta,
   ): void {
     const sceneChanged = nextIndex !== index;
-    const selectionChanged = !sameArray(selection, nextSelection);
+    const selectionChanged = knownDelta !== undefined || !sameArray(selection, nextSelection);
     const hoverChanged = hoveredId !== nextHover;
     const focusChanged = focusedId !== nextFocus;
     if (!sceneChanged && !selectionChanged && !hoverChanged && !focusChanged) {
@@ -398,7 +401,7 @@ export function createInteractionController(
 
     const selectionDelta =
       !sceneChanged && selectionChanged
-        ? findSingleSelectionDelta(selection, nextSelection)
+        ? (knownDelta ?? findSingleSelectionDelta(selection, nextSelection))
         : undefined;
 
     let nextHighlightState: HighlightState | null = null;
@@ -472,12 +475,20 @@ export function createInteractionController(
   ): void {
     const previous = selection;
     const next = id === null ? EMPTY_SELECTION : selectId(selection, selectionSet, id, mode);
-    if (sameArray(previous, next)) {
+    if (next === previous || sameArray(previous, next)) {
       return;
     }
     const target = onSelectionChange === undefined ? null : targetFor(index, id);
     if (!selectionControlled) {
-      commit(index, next, hoveredId, focusedId);
+      let knownDelta: SelectionDelta | undefined;
+      if (id !== null && mode !== 'replace') {
+        knownDelta = { id, added: next.length > previous.length };
+      } else if (id !== null && previous.length === 0) {
+        knownDelta = { id, added: true };
+      } else if (id === null && previous.length === 1) {
+        knownDelta = { id: previous[0]!, added: false };
+      }
+      commit(index, next, hoveredId, focusedId, undefined, knownDelta);
     }
     enqueue(onSelectionChange, { previous, next, target, hit, mode, source });
   }
@@ -529,31 +540,37 @@ export function createInteractionController(
     },
     applyHoverHit(hit, source = 'pointer') {
       validateSource(source);
-      validateHit(index, hit);
-      changeHover(hit.kind === 'background' ? null : hit.id, hit, source);
+      const targetId = validateHit(index, hit);
+      changeHover(targetId, hit, source);
     },
     applyClickHit(hit, mode = 'replace', source = 'pointer') {
       validateMode(mode);
       validateSource(source);
-      validateHit(index, hit);
-      if (hit.kind === 'background') {
+      const targetId = validateHit(
+        index,
+        hit,
+        onBackgroundClick !== undefined ? bgPoint : undefined,
+      );
+      if (targetId === null) {
         const previousSelection = selection;
         const clearRequested = mode === 'replace' && previousSelection.length > 0;
+        const worldPoint =
+          onBackgroundClick === undefined
+            ? null
+            : Object.freeze({ u: bgPoint.u, v: bgPoint.v, z: bgPoint.z });
         if (clearRequested) {
           changeSelection(null, mode, source, hit);
         }
-        enqueue(onBackgroundClick, {
-          worldPoint: Object.freeze({
-            u: hit.worldPoint.u,
-            v: hit.worldPoint.v,
-            z: hit.worldPoint.z,
-          }),
-          previousSelection,
-          clearRequested,
-          source,
-        });
+        if (worldPoint !== null) {
+          enqueue(onBackgroundClick, {
+            worldPoint,
+            previousSelection,
+            clearRequested,
+            source,
+          });
+        }
       } else {
-        changeSelection(hit.id, mode, source, hit);
+        changeSelection(targetId, mode, source, hit);
       }
       drain();
     },

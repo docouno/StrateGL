@@ -460,13 +460,45 @@ it('services synchronous controlled commits before a background callback that th
   // 4. An oscillating subscriber that always mutates and throws terminates cleanly with the first error.
   let oscCalls = 0;
   const oscCtrl = createInteractionController({ snapshot });
-  oscCtrl.subscribe(() => {
+  const unsubOsc = oscCtrl.subscribe(() => {
     oscCalls++;
     oscCtrl.select(oscCtrl.selection[0] === 'a' ? 'b' : 'a');
     throw new Error(`osc-${oscCalls}`);
   });
   expect(() => oscCtrl.select('a')).toThrow('osc-1');
+  expect(oscCalls).toBeGreaterThan(1);
   expect(oscCalls).toBeLessThanOrEqual(10);
+  unsubOsc();
+  oscCtrl.select('a');
+  expect(oscCtrl.selection).toEqual(['a']);
+
+  // 5. applyClickHit reads hit.worldPoint once before commit (immune to TOCTOU getters).
+  let wpReads = 0;
+  const singleReadHit: PickResult = {
+    kind: 'background',
+    geometryRevision: snapshot.geometryRevision,
+    get worldPoint() {
+      if (++wpReads > 1) {
+        throw new Error('worldPoint read twice');
+      }
+      return { u: 4, v: 5, z: 0 };
+    },
+  };
+  const onBg = vi.fn();
+  const singleReadCtrl = createInteractionController({
+    snapshot,
+    defaultSelection: ['a'],
+    onBackgroundClick: onBg,
+  });
+  singleReadCtrl.applyClickHit(singleReadHit);
+  expect(wpReads).toBe(1);
+  expect(singleReadCtrl.selection).toEqual([]);
+  expect(onBg).toHaveBeenCalledWith({
+    worldPoint: { u: 4, v: 5, z: 0 },
+    previousSelection: ['a'],
+    clearRequested: true,
+    source: 'pointer',
+  });
 });
 
 it('keeps reentrant subscriber changes behind the already queued user event', () => {
@@ -1057,14 +1089,16 @@ it('rejects detached target reads and commits while preserving the previous stat
   }
   const previous = controller.selection;
   const highlights = controller.getHighlights();
+  const allBuffers = getTransferList(snapshot);
   const buffer = snapshot.chunks[b.address.chunk]!.landmarks.entityIndex.buffer;
   structuredClone(buffer, { transfer: [buffer] });
+  expect(() => getTransferList(snapshot)).toThrow(RangeError);
   expect(() => controller.setScene(snapshot)).toThrow(RangeError);
   expect(() => controller.getTarget('b')).toThrow(RangeError);
   expect(() => controller.setHover('a')).toThrow(RangeError);
   expect(() => controller.select('a', 'add')).toThrow(RangeError);
 
-  const remainingBuffers = getTransferList(snapshot).filter((value) => value !== buffer);
+  const remainingBuffers = allBuffers.filter((value) => value !== buffer);
   structuredClone(remainingBuffers, { transfer: remainingBuffers });
   expect(() => controller.applyHoverHit(a)).toThrow(RangeError);
   expect(() => controller.select('a')).toThrow(RangeError);

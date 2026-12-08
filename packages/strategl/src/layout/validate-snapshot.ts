@@ -150,8 +150,11 @@ function validateColumns(
         v + spanV > v &&
         maxU > minU &&
         maxV > minV &&
+        ou + (u + spanU) > minU &&
+        ov + (v + spanV) > minV &&
         z >= 0 &&
         height >= 0 &&
+        (height === 0 || Math.fround(z + height) > z) &&
         spanU > 0 &&
         spanV > 0,
       'Invalid snapshot object bounds',
@@ -170,7 +173,8 @@ function validateColumns(
         maxV <= bounds.maxV &&
         groupedMaxV <= bounds.maxV &&
         bounds.minZ <= z &&
-        maxZ <= bounds.maxHeightZ,
+        maxZ <= bounds.maxHeightZ &&
+        localMaxZ <= bounds.maxHeightZ,
       'Invalid snapshot object bounds',
     );
     marked[entityIndex] = 1;

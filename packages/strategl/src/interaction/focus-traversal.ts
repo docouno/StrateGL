@@ -455,6 +455,7 @@ interface FocusPreorderTables {
   readonly containerSetSizes: Uint32Array;
   readonly childCounts: Uint32Array;
   readonly subtreeEnds: Uint32Array;
+  readonly subtreeHasEntities: Uint8Array;
 }
 
 /** Build from a validated TargetIndex (shared with InteractionController). */
@@ -669,6 +670,7 @@ function buildFocusPreorder(index: TargetIndex): {
   const containerSetSizes = new Uint32Array(containerCount);
   const childCounts = new Uint32Array(containerCount);
   const subtreeEnds = new Uint32Array(containerCount);
+  const subtreeHasEntities = new Uint8Array(containerCount);
   const entityOrders = new Uint32Array(objectCount);
 
   let written = 0;
@@ -679,6 +681,7 @@ function buildFocusPreorder(index: TargetIndex): {
   const pendingPos: number[] = [];
   const pendingSetSize: number[] = [];
   const openBranches: number[] = [];
+  const openEntityStarts: number[] = [];
   enqueue(roots, 0, roots.length, 1, 0);
 
   while (pendingBranch.length > 0) {
@@ -687,10 +690,13 @@ function buildFocusPreorder(index: TargetIndex): {
     const posInSet = pendingPos.pop()!;
     const setSize = pendingSetSize.pop()!;
     while (openBranches.length >= level) {
-      subtreeEnds[openBranches.pop()!] = written;
+      const closed = openBranches.pop()!;
+      subtreeEnds[closed] = written;
+      subtreeHasEntities[closed] = writtenEntities > openEntityStarts.pop()! ? 1 : 0;
     }
 
     openBranches.push(ci);
+    openEntityStarts.push(writtenEntities);
     const fragment = snapshot.fragments[index.primaryFragments[ci]!]!;
     const eStart = branchEntityStarts[ci]!;
     const eEnd = branchEntityStarts[ci + 1]!;
@@ -722,7 +728,9 @@ function buildFocusPreorder(index: TargetIndex): {
     enqueue(childContainers, cStart, cEnd, level + 1, directEntityCount);
   }
   for (let i = 0; i < openBranches.length; i++) {
-    subtreeEnds[openBranches[i]!] = written;
+    const closed = openBranches[i]!;
+    subtreeEnds[closed] = written;
+    subtreeHasEntities[closed] = writtenEntities > openEntityStarts[i]! ? 1 : 0;
   }
 
   return {
@@ -736,6 +744,7 @@ function buildFocusPreorder(index: TargetIndex): {
       containerSetSizes,
       childCounts,
       subtreeEnds,
+      subtreeHasEntities,
     },
     entityOrders,
   };
@@ -793,6 +802,7 @@ function createFocusTraversal(
     containerSetSizes,
     childCounts,
     subtreeEnds,
+    subtreeHasEntities,
   }: FocusPreorderTables,
   entityTree: FocusSpatialTree,
   containerTree: FocusSpatialTree,
@@ -922,7 +932,7 @@ function createFocusTraversal(
     if (match >= 0) {
       return idAt(match);
     }
-    if (!isContainer) {
+    if (!isContainer || subtreeHasEntities[slot!] === 0) {
       return current;
     }
     const end = subtreeEnds[slot!]!;

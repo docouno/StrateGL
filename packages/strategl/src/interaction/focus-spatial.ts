@@ -130,14 +130,6 @@ const MIN_NORMAL_D2 = 2 ** -1022;
 const sharedHeap = /* @__PURE__ */ new SearchHeap();
 const projectedBox = /* @__PURE__ */ new Float64Array(4);
 
-function safeLower(value: number): number {
-  return Number.isFinite(value) ? lower(value) : value;
-}
-
-function safeUpper(value: number): number {
-  return Number.isFinite(value) ? upper(value) : value;
-}
-
 /** Projects a node's 3D AABB into [sxLo, sxHi, syLo, syHi] in projectedBox; returns false on NaN. */
 function projectNodeBox(
   nodeBoxes: Float64Array,
@@ -159,10 +151,10 @@ function projectNodeBox(
   if (iso) {
     const dzLo = nodeBoxes[bo + 2]! - z;
     const dzHi = nodeBoxes[bo + 5]! - z;
-    sxLo = safeLower(duLo - dvHi);
-    sxHi = safeUpper(duHi - dvLo);
-    syLo = safeLower(duLo * 0.5 + dvLo * 0.5 - ISO_HEIGHT * dzHi);
-    syHi = safeUpper(duHi * 0.5 + dvHi * 0.5 - ISO_HEIGHT * dzLo);
+    sxLo = lower(duLo - dvHi);
+    sxHi = upper(duHi - dvLo);
+    syLo = lower(duLo * 0.5 + dvLo * 0.5 - ISO_HEIGHT * dzHi);
+    syHi = upper(duHi * 0.5 + dvHi * 0.5 - ISO_HEIGHT * dzLo);
   } else {
     sxLo = duLo;
     sxHi = duHi;
@@ -374,7 +366,7 @@ function enqueueDirectionNode(
   }
   const minAlong = alongLo > 1e-9 ? alongLo : 1e-9;
   const effectiveAlong = bestCone && acrossMin > minAlong ? acrossMin : minAlong;
-  const minScore = safeLower(effectiveAlong + weight * acrossMin);
+  const minScore = lower(effectiveAlong + weight * acrossMin);
   if (best >= 0 && canBeInCone === bestCone && minScore > bestScore) {
     return;
   }
@@ -406,7 +398,7 @@ function enqueueNearestNode(
     const syHi = projectedBox[3]!;
     const dx = sxLo > 0 ? sxLo : sxHi < 0 ? -sxHi : 0;
     const dy = syLo > 0 ? syLo : syHi < 0 ? -syHi : 0;
-    minDist = safeLower(Math.hypot(dx, dy));
+    minDist = lower(Math.hypot(dx, dy));
   }
   if (best >= 0 && minDist > bestRadius) {
     return;
@@ -628,7 +620,7 @@ export function queryNearest(
             if (best < 0 || d2 < bestDistance || (d2 === bestDistance && i < best)) {
               best = i;
               bestDistance = d2;
-              bestRadius = safeUpper(Math.sqrt(d2));
+              bestRadius = upper(Math.sqrt(d2));
             }
             continue;
           }
@@ -640,14 +632,14 @@ export function queryNearest(
             const bsx = iso ? bdu - bdv : bdu;
             const bsy = iso ? bdu * 0.5 + bdv * 0.5 - ISO_HEIGHT * (centers[bb + 2]! - z) : bdv;
             bestDistance = Math.hypot(bsx, bsy);
-            bestRadius = safeUpper(bestDistance);
+            bestRadius = upper(bestDistance);
           }
         }
         const distance = Math.hypot(sx, sy);
         if (best < 0 || distance < bestDistance || (distance === bestDistance && i < best)) {
           best = i;
           bestDistance = distance;
-          bestRadius = safeUpper(distance);
+          bestRadius = upper(distance);
         }
       }
       if (flat) {

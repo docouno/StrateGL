@@ -746,6 +746,35 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     id: 'root',
     worldPoint: { u: 1e308 - 0.7e308, v: 0, z: 0 },
   });
+
+  // 8. Re-associate when finite center - origin overflows after adding ray at +Number.MAX_VALUE.
+  const maxEdgeFragSnap = makeFragmentOnlySnap(
+    -(Number.MAX_VALUE - 2 ** 971),
+    -1,
+    Number.MAX_VALUE,
+    2,
+  );
+  expect(
+    pick({
+      snapshot: maxEdgeFragSnap,
+      index: buildSpatialIndex(maxEdgeFragSnap),
+      camera: {
+        mode: 'plan',
+        centerU: -(2 ** 970),
+        centerV: 0,
+        zoom: 1,
+        widthCss: 2,
+        heightCss: 2,
+      },
+      world,
+      xCss: 1 + 3 * 2 ** 970,
+      yCss: 1,
+    }),
+  ).toMatchObject({
+    kind: 'container',
+    id: 'root',
+    worldPoint: { u: 2 ** 971, v: 0, z: 0 },
+  });
 });
 
 it.each(['isometric', 'plan'] as const)(

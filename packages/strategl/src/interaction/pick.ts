@@ -373,7 +373,9 @@ function setLocalAxis(
   const dHi = center - origin;
   if (Number.isFinite(dHi)) {
     addLocalAxis(out, offset, dHi, fast2SumErr(center, -origin, dHi), ray);
-    return;
+    if (Number.isFinite(out[offset]!)) {
+      return;
+    }
   }
   const wHi = center + ray;
   addLocalAxis(out, offset, wHi, fast2SumErr(center, ray, wHi), -origin);

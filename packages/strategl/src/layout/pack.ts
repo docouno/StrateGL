@@ -158,13 +158,14 @@ export function packScene(
     if (p.heightEnvelope > 0 && !(localTop > baseZ)) {
       throw new Error(`Collapsed height of ${node.id}`);
     }
-    froundUp(f64AddUp(baseZ, heightEnvelope));
+    const localMaxZ = f64AddUp(baseZ, heightEnvelope);
+    froundUp(localMaxZ);
     const bounds = emptyBounds();
     include(bounds, p.u, p.v, p.baseZ);
     include(bounds, endU, endV, top);
     include(bounds, ou + u, ov + v, baseZ);
     include(bounds, ou + u + spanU, ov + v + spanV, baseZ + heightEnvelope);
-    include(bounds, ou + f64AddUp(u, spanU), ov + f64AddUp(v, spanV), baseZ + heightEnvelope);
+    include(bounds, ou + f64AddUp(u, spanU), ov + f64AddUp(v, spanV), localMaxZ);
     include(
       bounds,
       ou + Math.fround(u + Math.fround(spanU)),
