@@ -394,6 +394,79 @@ it('services synchronous controlled commits before a background callback that th
   controller.select('b');
   expect(order).toEqual(['selection', 'invalidate', 'subscribe']);
   expect(controller.selection).toEqual(['b']);
+
+  // 1. Reentrant commit inside a throwing user callback still flushes invalidate and subscribers
+  //    while cancelling remaining queued user callbacks and rethrowing the original error.
+  const syncThrowOrder: string[] = [];
+  const syncThrowCtrl = createInteractionController({
+    snapshot,
+    selection: ['a'],
+    invalidate: () => syncThrowOrder.push(`invalidate:${syncThrowCtrl.selection.join()}`),
+    onSelectionChange(event) {
+      syncThrowOrder.push('selection');
+      syncThrowCtrl.sync({ selection: event.next });
+      throw new Error('post-sync failure');
+    },
+    onBackgroundClick() {
+      syncThrowOrder.push('background');
+    },
+  });
+  syncThrowCtrl.subscribe(() => syncThrowOrder.push(`subscribe:${syncThrowCtrl.selection.join()}`));
+  expect(() => syncThrowCtrl.applyClickHit(background)).toThrow('post-sync failure');
+  expect(syncThrowCtrl.selection).toEqual([]);
+  expect(syncThrowOrder).toEqual(['selection', 'invalidate:', 'subscribe:']);
+
+  // 2. Throwing invalidate still notifies subscribers, cancels queued user callbacks, and rethrows.
+  const invThrowOrder: string[] = [];
+  const invThrowCtrl = createInteractionController({
+    snapshot,
+    invalidate() {
+      invThrowOrder.push('invalidate');
+      throw new Error('invalidate failure');
+    },
+    onSelectionChange() {
+      invThrowOrder.push('selection');
+    },
+  });
+  invThrowCtrl.subscribe(() => invThrowOrder.push(`subscribe:${invThrowCtrl.selection.join()}`));
+  expect(() => invThrowCtrl.select('a')).toThrow('invalidate failure');
+  expect(invThrowOrder).toEqual(['invalidate', 'subscribe:a']);
+
+  // 3. First subscriber committing and throwing still notifies sibling subscribers and invalidates.
+  const subThrowOrder: string[] = [];
+  const subThrowCtrl = createInteractionController({
+    snapshot,
+    invalidate: () => subThrowOrder.push(`invalidate:${subThrowCtrl.selection.join()}`),
+  });
+  subThrowCtrl.subscribe(() => {
+    subThrowOrder.push(`sub1:${subThrowCtrl.selection.join()}`);
+    if (subThrowCtrl.selection[0] === 'a') {
+      subThrowCtrl.select('b');
+      throw new Error('subscriber failure');
+    }
+  });
+  subThrowCtrl.subscribe(() => subThrowOrder.push(`sub2:${subThrowCtrl.selection.join()}`));
+  expect(() => subThrowCtrl.select('a')).toThrow('subscriber failure');
+  expect(subThrowCtrl.selection).toEqual(['b']);
+  expect(subThrowOrder).toEqual([
+    'invalidate:a',
+    'sub1:a',
+    'sub2:b',
+    'invalidate:b',
+    'sub1:b',
+    'sub2:b',
+  ]);
+
+  // 4. An oscillating subscriber that always mutates and throws terminates cleanly with the first error.
+  let oscCalls = 0;
+  const oscCtrl = createInteractionController({ snapshot });
+  oscCtrl.subscribe(() => {
+    oscCalls++;
+    oscCtrl.select(oscCtrl.selection[0] === 'a' ? 'b' : 'a');
+    throw new Error(`osc-${oscCalls}`);
+  });
+  expect(() => oscCtrl.select('a')).toThrow('osc-1');
+  expect(oscCalls).toBeLessThanOrEqual(10);
 });
 
 it('keeps reentrant subscriber changes behind the already queued user event', () => {
@@ -745,7 +818,7 @@ it('patches hover and focus highlights incrementally with large selections', () 
   const elapsed = performance.now() - before;
   const afterHighlights = controller.getHighlights();
   expect(afterHighlights).toHaveLength(5_000);
-  // Full deterministic order must survive multi-replacement merges (replacements.length > 1).
+  // Full deterministic order must survive multi-target highlight patches.
   expect(afterHighlights.map((h) => h.id)).toEqual(initialOrder);
   // Unchanged selected targets reuse their exact frozen object instances.
   expect(afterHighlights[2_500]).toBe(untouchedBefore);

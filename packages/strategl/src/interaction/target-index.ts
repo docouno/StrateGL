@@ -174,13 +174,13 @@ function readEntityChunk(
 
 export function requireTarget(index: TargetIndex, id: string): void {
   const slot = index.slots.get(id);
-  check(typeof id === 'string' && slot !== undefined, 'Unknown interaction target');
+  check(slot !== undefined, 'Unknown interaction target');
   if (!isContainerSlot(index, slot)) {
     readEntityChunk(index, slot);
   }
 }
 
-function containerBounds(snapshot: SceneSnapshot, fragmentIndex: number): Readonly<Bounds> {
+function containerBounds(snapshot: SceneSnapshot, fragmentIndex: number): Bounds {
   const f = snapshot.fragments[fragmentIndex]!;
   return Object.freeze({
     minU: f.u,
@@ -192,7 +192,7 @@ function containerBounds(snapshot: SceneSnapshot, fragmentIndex: number): Readon
   });
 }
 
-function entityBounds(chunk: Chunk, columns: ObjectColumns, row: number): Readonly<Bounds> {
+function entityBounds(chunk: Chunk, columns: ObjectColumns, row: number): Bounds {
   const ou = chunk.origin[0]!;
   const ov = chunk.origin[1]!;
   const u = columns.u[row]!;
@@ -439,11 +439,7 @@ export function patchHighlights(
   let chunkDelta = 0;
   if (selectionDelta !== undefined) {
     const deltaSlot = index.slots.get(selectionDelta.id);
-    if (
-      deltaSlot !== undefined &&
-      !isContainerSlot(index, deltaSlot) &&
-      selectionDelta.added !== selectedIds.has(selectionDelta.id)
-    ) {
+    if (deltaSlot !== undefined && !isContainerSlot(index, deltaSlot)) {
       chunkKey = chunkTableKey(
         index.entityChunks[deltaSlot - index.containerCount]!,
         deltaSlot >= index.containerCount + index.nodeCount,

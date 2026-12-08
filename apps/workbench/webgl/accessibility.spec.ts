@@ -540,6 +540,37 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     );
     throwingA11y.dispose();
 
+    // Controlled onSelectionChange that commits sync() before throwing must still flush
+    // the committed selection to attachAccessibility (ARIA state and live announcement).
+    const syncThrowController = createInteractionController({
+      snapshot: controller.snapshot,
+      selection: ['node-0'],
+      onSelectionChange(event) {
+        syncThrowController.sync({ selection: event.next });
+        throw new Error('post-sync host failure');
+      },
+    });
+    const syncThrowA11y = attachAccessibility(surface, {
+      controller: syncThrowController,
+      camera,
+    });
+    surface.focus();
+    syncThrowController.setFocus('node-0');
+    let syncThrew = false;
+    try {
+      syncThrowController.clearSelection();
+    } catch {
+      syncThrew = true;
+    }
+    const syncThrowActiveId = surface.getAttribute('aria-activedescendant')!;
+    const syncThrowAriaSelected = document
+      .getElementById(syncThrowActiveId)
+      ?.getAttribute('aria-selected');
+    const syncThrowLive = [...surface.querySelectorAll('[role="status"]')]
+      .map((live) => live.textContent)
+      .find(Boolean);
+    syncThrowA11y.dispose();
+
     // Reentrant controller.setScene(S2) inside describeTarget during selectionChanged must pair
     // controller.getTarget() with controller.snapshot (S2) instead of stale local snapshot (S1).
     const { packScene } = await import('strategl/layout');
@@ -671,6 +702,9 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
       programmaticReplaceLive,
       threwInKey,
       afterThrowLives,
+      syncThrew,
+      syncThrowAriaSelected,
+      syncThrowLive,
       replacedInDescribe,
       reentrantLives,
       comboFocused,
@@ -692,6 +726,9 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     programmaticReplaceLive: 'Deselected Node node-1, in root. 1 item selected.',
     threwInKey: true,
     afterThrowLives: ['Selection cleared.', ''],
+    syncThrew: true,
+    syncThrowAriaSelected: 'false',
+    syncThrowLive: 'Selection cleared.',
     replacedInDescribe: true,
     reentrantLives: ['Selected Node b. 1 item selected.', ''],
     comboFocused: 'b',

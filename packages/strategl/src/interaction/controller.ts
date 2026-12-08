@@ -310,10 +310,24 @@ export function createInteractionController(
   let draining = false;
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
+  let drainFailed = false;
+  let drainError: unknown;
 
   function enqueue<Event>(callback: ((event: Event) => void) | undefined, event: Event): void {
     if (callback !== undefined) {
       eventQueue.push(() => callback(event));
+    }
+  }
+
+  function runDrained(fn: () => void): void {
+    try {
+      fn();
+    } catch (error) {
+      if (!drainFailed) {
+        drainFailed = true;
+        drainError = error;
+        eventQueue.length = 0;
+      }
     }
   }
 
@@ -322,32 +336,47 @@ export function createInteractionController(
       return;
     }
     draining = true;
+    drainFailed = false;
+    drainError = undefined;
     let head = 0;
+    let recoveryPasses = 0;
     try {
       // System observers see reentrant commits before the next queued user event.
-      while (dirtyInvalidate || dirtySubscribe || head < eventQueue.length) {
+      // After an exception, drop remaining user callbacks but flush committed state to
+      // invalidate and subscribers (bounded against oscillating throwing listeners).
+      while (
+        (!drainFailed && head < eventQueue.length) ||
+        ((dirtyInvalidate || dirtySubscribe) && (!drainFailed || recoveryPasses++ < 8))
+      ) {
         if (dirtyInvalidate) {
           dirtyInvalidate = false;
-          invalidate?.();
+          if (invalidate !== undefined) {
+            runDrained(invalidate);
+          }
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
           if (listeners.size === 1) {
-            listeners.values().next().value!();
+            runDrained(listeners.values().next().value!);
           } else if (listeners.size > 1) {
             for (const listener of [...listeners]) {
               if (listeners.has(listener)) {
-                listener();
+                runDrained(listener);
               }
             }
           }
         } else {
-          eventQueue[head++]!();
+          runDrained(eventQueue[head++]!);
         }
+      }
+      if (drainFailed) {
+        throw drainError;
       }
     } finally {
       eventQueue.length = 0;
       dirtyInvalidate = false;
       dirtySubscribe = false;
+      drainFailed = false;
+      drainError = undefined;
       draining = false;
     }
   }
