@@ -179,20 +179,9 @@ function projectNodeBox(
   return true;
 }
 
-export function buildFocusSpatialTree(
-  orders: Uint32Array,
-  centers: Float64Array,
-): FocusSpatialTree {
+/** Sorts leaf orders by Hilbert key in a separate frame so sort scratch is released before tree allocation. */
+function sortLeafOrder(orders: Uint32Array, centers: Float64Array): Uint32Array {
   const n = orders.length;
-  if (n < RADIX_SORT_THRESHOLD) {
-    return {
-      leafOrder: orders,
-      nodeBoxes: EMPTY_F64,
-      nodeOrderRanges: EMPTY_U32,
-      levelBounds: EMPTY_U32,
-    };
-  }
-
   let minU = Infinity;
   let maxU = -Infinity;
   let minV = Infinity;
@@ -224,6 +213,24 @@ export function buildFocusSpatialTree(
   for (let i = 0; i < n; i++) {
     leafOrder[i] = orders[leafOrder[i]!]!;
   }
+  return leafOrder;
+}
+
+export function buildFocusSpatialTree(
+  orders: Uint32Array,
+  centers: Float64Array,
+): FocusSpatialTree {
+  const n = orders.length;
+  if (n < RADIX_SORT_THRESHOLD) {
+    return {
+      leafOrder: orders,
+      nodeBoxes: EMPTY_F64,
+      nodeOrderRanges: EMPTY_U32,
+      levelBounds: EMPTY_U32,
+    };
+  }
+
+  const leafOrder = sortLeafOrder(orders, centers);
 
   let levelCount = 0;
   let totalNodes = 0;

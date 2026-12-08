@@ -40,7 +40,13 @@ export function getControllerTargetIndex(controller: InteractionController): Tar
 
 export interface HighlightState {
   readonly targets: readonly HighlightTarget[];
-  readonly selectionChunkCounts: ReadonlyMap<number, number>;
+  readonly selectionChunkCounts: Map<number, number>;
+}
+
+export interface HighlightPatch {
+  readonly targets: readonly HighlightTarget[];
+  readonly chunkKey: number;
+  readonly chunkDelta: number;
 }
 
 export interface SelectionDelta {
@@ -49,7 +55,7 @@ export interface SelectionDelta {
 }
 
 const EMPTY_HIGHLIGHTS: readonly HighlightTarget[] = /* @__PURE__ */ Object.freeze([]);
-const EMPTY_CHUNK_COUNTS: ReadonlyMap<number, number> = /* @__PURE__ */ new Map();
+const EMPTY_CHUNK_COUNTS: Map<number, number> = /* @__PURE__ */ new Map();
 
 // Bitmask order: 1 = selected, 2 = hovered, 4 = focused.
 const ROLES_BY_MASK: readonly (readonly HighlightRole[])[] = /* @__PURE__ */ Object.freeze([
@@ -416,7 +422,8 @@ export function buildHighlights(
 
 /**
  * Incrementally patches highlights when hover, focus, or at most one selected ID changes
- * on the same scene, reusing all unchanged frozen descriptors without O(K log K) sorting.
+ * on the same scene, reusing all unchanged frozen descriptors without O(K log K) sorting
+ * or cloning the chunk-count map.
  */
 export function patchHighlights(
   index: TargetIndex,
@@ -427,8 +434,9 @@ export function patchHighlights(
   prevFocus: string | null,
   nextFocus: string | null,
   selectionDelta?: SelectionDelta,
-): HighlightState | null {
-  let nextChunkCounts = current.selectionChunkCounts;
+): HighlightPatch | null {
+  let chunkKey = -1;
+  let chunkDelta = 0;
   if (selectionDelta !== undefined) {
     const deltaSlot = index.slots.get(selectionDelta.id);
     if (
@@ -436,27 +444,23 @@ export function patchHighlights(
       !isContainerSlot(index, deltaSlot) &&
       selectionDelta.added !== selectedIds.has(selectionDelta.id)
     ) {
-      const key = chunkTableKey(
+      chunkKey = chunkTableKey(
         index.entityChunks[deltaSlot - index.containerCount]!,
         deltaSlot >= index.containerCount + index.nodeCount,
       );
-      const counts = new Map(current.selectionChunkCounts);
-      if (selectionDelta.added) {
-        counts.set(key, (counts.get(key) ?? 0) + 1);
-      } else {
-        const nextCount = (counts.get(key) ?? 0) - 1;
-        if (nextCount > 0) {
-          counts.set(key, nextCount);
-        } else {
-          counts.delete(key);
-        }
-      }
-      nextChunkCounts = counts.size === 0 ? EMPTY_CHUNK_COUNTS : counts;
+      chunkDelta = selectionDelta.added ? 1 : -1;
     }
   }
 
-  for (const key of nextChunkCounts.keys()) {
-    assertChunkTableAttached(index, key);
+  const dropKey =
+    chunkDelta === -1 && (current.selectionChunkCounts.get(chunkKey) ?? 0) <= 1 ? chunkKey : -1;
+  for (const key of current.selectionChunkCounts.keys()) {
+    if (key !== dropKey) {
+      assertChunkTableAttached(index, key);
+    }
+  }
+  if (chunkDelta === 1 && !current.selectionChunkCounts.has(chunkKey)) {
+    assertChunkTableAttached(index, chunkKey);
   }
   for (const activeId of [nextHover, nextFocus]) {
     if (activeId !== null) {
@@ -516,13 +520,37 @@ export function patchHighlights(
       merged.splice(pos, 0, change.item!);
     }
   }
-  if (merged.length === 0) {
-    return { targets: EMPTY_HIGHLIGHTS, selectionChunkCounts: nextChunkCounts };
-  }
   return {
-    targets: Object.freeze(merged),
-    selectionChunkCounts: nextChunkCounts,
+    targets: merged.length === 0 ? EMPTY_HIGHLIGHTS : Object.freeze(merged),
+    chunkKey,
+    chunkDelta,
   };
+}
+
+/** Applies the validated chunk-count delta in place at commit time. */
+export function applyHighlightPatch(
+  current: HighlightState,
+  patch: HighlightPatch,
+): HighlightState {
+  let counts = current.selectionChunkCounts;
+  if (patch.chunkDelta > 0) {
+    if (counts === EMPTY_CHUNK_COUNTS) {
+      counts = new Map([[patch.chunkKey, 1]]);
+    } else {
+      counts.set(patch.chunkKey, (counts.get(patch.chunkKey) ?? 0) + 1);
+    }
+  } else if (patch.chunkDelta < 0) {
+    const next = (counts.get(patch.chunkKey) ?? 0) - 1;
+    if (next > 0) {
+      counts.set(patch.chunkKey, next);
+    } else {
+      counts.delete(patch.chunkKey);
+      if (counts.size === 0) {
+        counts = EMPTY_CHUNK_COUNTS;
+      }
+    }
+  }
+  return { targets: patch.targets, selectionChunkCounts: counts };
 }
 
 function compareSlotToHighlight(

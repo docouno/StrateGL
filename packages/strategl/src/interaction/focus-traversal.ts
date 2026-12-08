@@ -474,13 +474,22 @@ function buildPreorderAndEntityTree(index: TargetIndex): {
   return { tables, entityTree: buildFocusSpatialTree(entityOrders, tables.centers) };
 }
 
-function buildFocusPreorder(index: TargetIndex): {
-  readonly tables: FocusPreorderTables;
-  readonly entityOrders: Uint32Array;
-} {
+interface SortedBranchMembers {
+  readonly roots: Uint32Array;
+  readonly childContainerStarts: Uint32Array;
+  readonly childContainers: Uint32Array;
+  readonly branchEntityStarts: Uint32Array;
+  readonly branchEntities: Uint32Array;
+}
+
+/**
+ * Builds and sorts the CSR child-container and entity lists in a separate frame so
+ * temporary sort key and scratch typed arrays become GC-eligible before DFS allocates
+ * the retained preorder tables.
+ */
+function sortBranchMembers(index: TargetIndex): SortedBranchMembers {
   const { snapshot, containerCount, nodeCount } = index;
   const objectCount = nodeCount + snapshot.landmarks.length;
-  const count = objectCount + containerCount;
 
   // Map every fragment to its owning container slot and compute CSR entity ranges.
   const branchByFragment = new Uint32Array(snapshot.fragments.length);
@@ -611,6 +620,45 @@ function buildFocusPreorder(index: TargetIndex): {
     }
   }
 
+  return { roots, childContainerStarts, childContainers, branchEntityStarts, branchEntities };
+
+  function collectRows(
+    columns: ObjectColumns,
+    slotOffset: number,
+    table: readonly unknown[],
+    ou: number,
+    ov: number,
+  ): void {
+    const rowCount = columns.entityIndex.length;
+    for (let row = 0; row < rowCount; row++) {
+      const recordIdx = columns.entityIndex[row]!;
+      const fragIdx = columns.fragmentIndex[row]!;
+      check(
+        table[recordIdx] !== undefined && snapshot.fragments[fragIdx] !== undefined,
+        'Invalid scene entity or fragment index',
+      );
+      const slot = slotOffset + recordIdx;
+      collected++;
+      const u = ou + columns.u[row]!;
+      const v = ov + columns.v[row]!;
+      eU[slot] = u === 0 ? 0 : u;
+      eV[slot] = v === 0 ? 0 : v;
+      const branchCi = branchByFragment[fragIdx]!;
+      branchEntities[branchEntityCursors[branchCi]!++] = slot;
+    }
+  }
+}
+
+function buildFocusPreorder(index: TargetIndex): {
+  readonly tables: FocusPreorderTables;
+  readonly entityOrders: Uint32Array;
+} {
+  const { roots, childContainerStarts, childContainers, branchEntityStarts, branchEntities } =
+    sortBranchMembers(index);
+  const { snapshot, containerCount, nodeCount } = index;
+  const objectCount = nodeCount + snapshot.landmarks.length;
+  const count = objectCount + containerCount;
+
   // Compact retained arrays: bidirectional slot/order permutation + centers + O(C) metadata.
   const orderBySlot = new Uint32Array(count);
   const slotByOrder = new Uint32Array(count);
@@ -666,8 +714,8 @@ function buildFocusPreorder(index: TargetIndex): {
       entityOrders[writtenEntities++] = written;
       writeEntry(
         containerCount + slot,
-        eU[slot]! + cols.spanU[row]! * 0.5,
-        eV[slot]! + cols.spanV[row]! * 0.5,
+        chunk.origin[0]! + cols.u[row]! + cols.spanU[row]! * 0.5,
+        chunk.origin[1]! + cols.v[row]! + cols.spanV[row]! * 0.5,
         cols.baseZ[row]! + cols.heightEnvelope[row]! * 0.5,
       );
     }
@@ -691,32 +739,6 @@ function buildFocusPreorder(index: TargetIndex): {
     },
     entityOrders,
   };
-
-  function collectRows(
-    columns: ObjectColumns,
-    slotOffset: number,
-    table: readonly unknown[],
-    ou: number,
-    ov: number,
-  ): void {
-    const rowCount = columns.entityIndex.length;
-    for (let row = 0; row < rowCount; row++) {
-      const recordIdx = columns.entityIndex[row]!;
-      const fragIdx = columns.fragmentIndex[row]!;
-      check(
-        table[recordIdx] !== undefined && snapshot.fragments[fragIdx] !== undefined,
-        'Invalid scene entity or fragment index',
-      );
-      const slot = slotOffset + recordIdx;
-      collected++;
-      const u = ou + columns.u[row]!;
-      const v = ov + columns.v[row]!;
-      eU[slot] = u === 0 ? 0 : u;
-      eV[slot] = v === 0 ? 0 : v;
-      const branchCi = branchByFragment[fragIdx]!;
-      branchEntities[branchEntityCursors[branchCi]!++] = slot;
-    }
-  }
 
   function enqueue(
     children: Uint32Array,

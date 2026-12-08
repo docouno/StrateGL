@@ -836,20 +836,34 @@ it('patches hover and focus highlights incrementally with large selections', () 
   expect(controlled.selection).toBe(largeSelectionRef);
   expect(controlled.getHighlights()[2_500]).toBe(largeUntouched);
 
-  // Single-ID selection add/remove/toggle incrementally patches highlights without O(K log K) rebuilds.
+  // Single-ID selection add/remove/toggle incrementally patches highlights without O(K log K) rebuilds
+  // or cloning the selection chunk-count Map.
   const uncontrolledLarge = createInteractionController({
     snapshot,
     defaultSelection: allNodes,
   });
   const untouchedBeforeDelta = uncontrolledLarge.getHighlights()[2_500]!;
+  const OriginalMap = globalThis.Map;
+  let mapConstructs = 0;
+  globalThis.Map = new Proxy(OriginalMap, {
+    construct(target, args, newTarget) {
+      mapConstructs++;
+      return Reflect.construct(target, args, newTarget) as Map<unknown, unknown>;
+    },
+  });
   const deltaBefore = performance.now();
-  for (let i = 0; i < 40; i++) {
-    const id = allNodes[i]!;
-    uncontrolledLarge.select(id, 'remove');
-    uncontrolledLarge.select(id, 'add');
-    uncontrolledLarge.select(id, 'toggle');
-    uncontrolledLarge.select(id, 'toggle');
+  try {
+    for (let i = 0; i < 40; i++) {
+      const id = allNodes[i]!;
+      uncontrolledLarge.select(id, 'remove');
+      uncontrolledLarge.select(id, 'add');
+      uncontrolledLarge.select(id, 'toggle');
+      uncontrolledLarge.select(id, 'toggle');
+    }
+  } finally {
+    globalThis.Map = OriginalMap;
   }
+  expect(mapConstructs).toBe(0);
   expect(performance.now() - deltaBefore).toBeLessThan(150);
   expect(uncontrolledLarge.selection.length).toBe(allNodes.length);
   expect(uncontrolledLarge.getHighlights()[2_500]).toBe(untouchedBeforeDelta);

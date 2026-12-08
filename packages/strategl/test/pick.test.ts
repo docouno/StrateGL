@@ -618,16 +618,23 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     widthCss: 64,
     heightCss: 64,
   };
+  const insideHit = pick({
+    snapshot: insideSnap,
+    index: buildSpatialIndex(insideSnap),
+    camera: insideCam,
+    world,
+    xCss: 32 - 1.5,
+    yCss: 32,
+  });
+  expect(insideHit).toMatchObject({ kind: 'node', id: 'inside' });
+  expect(insideHit.worldPoint.u).toBe(-2.5 + 1.5 * 2 ** -23);
+  expect(insideHit.worldPoint.u).toBeLessThan(-2.5 + 2 ** -22);
   expect(
-    pick({
-      snapshot: insideSnap,
-      index: buildSpatialIndex(insideSnap),
-      camera: insideCam,
-      world,
-      xCss: 32 - 1.5,
-      yCss: 32,
-    }),
-  ).toMatchObject({ kind: 'node', id: 'inside' });
+    insideCam.widthCss * 0.5 + (insideHit.worldPoint.u - insideCam.centerU) * insideCam.zoom,
+  ).toBeCloseTo(32 - 1.5, 9);
+  expect(
+    insideCam.heightCss * 0.5 + (insideHit.worldPoint.v - insideCam.centerV) * insideCam.zoom,
+  ).toBeCloseTo(32, 9);
 
   // 4. Fragment upper-edge cancellation: ray at -1 + (1 + 2^-49) = +2^-49 passes tree widening
   //    but must miss fragment [-16, 0] in the leaf test (where single-Float64 rounds 15 + 1 + 2^-49 -> 16).
@@ -656,6 +663,89 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       yCss: 8,
     }).kind,
   ).toBe('background');
+
+  // 5. Large-origin container hits compute worldPoint directly without fragment.u round-trip loss.
+  const hugeFragBase = packScene(placed([]));
+  const makeFragmentOnlySnap = (
+    u: number,
+    v: number,
+    spanU: number,
+    spanV: number,
+  ): SceneSnapshot => ({
+    ...hugeFragBase,
+    chunks: [],
+    fragments: [
+      {
+        ...hugeFragBase.fragments[0]!,
+        u,
+        v,
+        spanU,
+        spanV,
+        bounds: { minU: u, minV: v, minZ: 0, maxU: u + spanU, maxV: v + spanV, maxHeightZ: 0 },
+      },
+    ],
+  });
+  const hugeFragSnap = makeFragmentOnlySnap(-1e18, -1e18, 2e18, 2e18);
+  const hugeFragHit = pick({
+    snapshot: hugeFragSnap,
+    index: buildSpatialIndex(hugeFragSnap),
+    camera: { mode: 'plan', centerU: 1.5, centerV: 2.5, zoom: 64, widthCss: 64, heightCss: 64 },
+    world,
+    xCss: 32,
+    yCss: 32,
+  });
+  expect(hugeFragHit).toMatchObject({
+    kind: 'container',
+    id: 'root',
+    worldPoint: { u: 1.5, v: 2.5, z: 0 },
+  });
+
+  // 6. Fast2Sum avoids Knuth TwoSum intermediate overflow on ±Number.MAX_VALUE fragments/rays.
+  const bjmOffset = -1.5 * 2 ** 971;
+  const maxNegFragSnap = makeFragmentOnlySnap(-Number.MAX_VALUE, -1, Number.MAX_VALUE, 2);
+  expect(
+    pick({
+      snapshot: maxNegFragSnap,
+      index: buildSpatialIndex(maxNegFragSnap),
+      camera: { mode: 'plan', centerU: bjmOffset, centerV: 0, zoom: 1, widthCss: 2, heightCss: 2 },
+      world,
+      xCss: 1,
+      yCss: 1,
+    }),
+  ).toMatchObject({ kind: 'container', id: 'root', worldPoint: { u: bjmOffset, v: 0, z: 0 } });
+
+  const maxPosFragSnap = makeFragmentOnlySnap(0, -1, Number.MAX_VALUE, 2);
+  expect(
+    pick({
+      snapshot: maxPosFragSnap,
+      index: buildSpatialIndex(maxPosFragSnap),
+      camera: { mode: 'plan', centerU: bjmOffset, centerV: 0, zoom: 1, widthCss: 2, heightCss: 2 },
+      world,
+      xCss: Number.MAX_VALUE,
+      yCss: 1,
+    }),
+  ).toMatchObject({
+    kind: 'container',
+    id: 'root',
+    worldPoint: { u: bjmOffset + Number.MAX_VALUE, v: 0, z: 0 },
+  });
+
+  // 7. Re-associate (center + ray) - origin when center - origin overflows ±1e308.
+  const wideMaxFragSnap = makeFragmentOnlySnap(-1e308, -1, 1.5e308, 2);
+  expect(
+    pick({
+      snapshot: wideMaxFragSnap,
+      index: buildSpatialIndex(wideMaxFragSnap),
+      camera: { mode: 'plan', centerU: 1e308, centerV: 0, zoom: 1, widthCss: 2, heightCss: 2 },
+      world,
+      xCss: 1 - 0.7e308,
+      yCss: 1,
+    }),
+  ).toMatchObject({
+    kind: 'container',
+    id: 'root',
+    worldPoint: { u: 1e308 - 0.7e308, v: 0, z: 0 },
+  });
 });
 
 it.each(['isometric', 'plan'] as const)(

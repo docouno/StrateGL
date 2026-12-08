@@ -1,7 +1,7 @@
 import { check, forEachDense, isPlainObject, isTypedArray } from '../guards.js';
 import { hasObjectColumnLengths, hasObjectColumnTypes, type ObjectColumns } from './columns.js';
 import type { Container } from './model.js';
-import { f64AddUp } from './round-bounds.js';
+import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
 import type { Bounds, PackedNode, SceneSnapshot } from './snapshot.js';
 
 export interface ValidatedSnapshotStructure {
@@ -158,8 +158,10 @@ function validateColumns(
     );
     const groupedMaxU = ou + f64AddUp(u, spanU);
     const groupedMaxV = ov + f64AddUp(v, spanV);
+    const localMaxZ = f64AddUp(z, height);
     check(
-      Number.isFinite(groupedMaxU) &&
+      localMaxZ <= MAX_FLOAT32 &&
+        Number.isFinite(groupedMaxU) &&
         Number.isFinite(groupedMaxV) &&
         bounds.minU <= minU &&
         maxU <= bounds.maxU &&

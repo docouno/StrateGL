@@ -719,4 +719,66 @@ describe('spatial index', () => {
       expect(out).toEqual(partialExpected);
     }
   });
+
+  it('aligns packScene and buildSpatialIndex on Float32 local-bound overflow boundaries', () => {
+    const maxF32 = Math.fround(3.4028234663852886e38);
+    const baseZ = maxF32 - 2 ** 104;
+    const exactHeight = 2 ** 104;
+    const gapHeight = 2 ** 104 + 2 ** 102;
+    // Confirm the (MAX_F32, MAX_F32 + 2^103) gap where Math.fround rounds down to maxF32.
+    expect(Math.fround(baseZ + gapHeight)).toBe(maxF32);
+    expect(baseZ + gapHeight).toBeGreaterThan(maxF32);
+
+    const makePlaced = (heightEnvelope: number): PlacedScene => ({
+      origin: { u: 0, v: 0 },
+      containers: [{ id: 'root', parentId: null }],
+      fragments: [
+        {
+          fragmentId: 'root-ground',
+          logicalContainerId: 'root',
+          spatialHostId: 'root',
+          role: 'primary',
+          u: 0,
+          v: 0,
+          spanU: 16,
+          spanV: 16,
+        },
+      ],
+      nodes: [{ id: 'tall', containerId: 'root', footprint: [1, 1] }],
+      landmarks: [],
+      placements: [
+        { entityId: 'tall', fragmentId: 'root-ground', u: 1, v: 1, baseZ, heightEnvelope },
+      ],
+      edges: [],
+      corridors: [],
+      routes: [],
+    });
+
+    // Exact MAX_F32 vertical bound is accepted by both packScene and buildSpatialIndex.
+    const exactSnap = packScene(makePlaced(exactHeight));
+    expect(buildSpatialIndex(exactSnap).entityCount).toBe(1);
+
+    // baseZ + heightEnvelope in (MAX_F32, MAX_F32 + 2^103) is rejected eagerly by packScene.
+    expect(() => packScene(makePlaced(gapHeight))).toThrow(RangeError);
+
+    // Hand-crafted snapshots exceeding MAX_F32 on Z are rejected during validation before indexing.
+    const chunk = exactSnap.chunks[0]!;
+    const manualGapZ: SceneSnapshot = {
+      ...exactSnap,
+      chunks: [
+        {
+          ...chunk,
+          bounds: { ...chunk.bounds, maxHeightZ: baseZ + gapHeight },
+          nodes: {
+            ...chunk.nodes,
+            baseZ: new Float32Array([baseZ]),
+            heightEnvelope: new Float32Array([gapHeight]),
+          },
+        },
+      ],
+    };
+    expect(() => buildSpatialIndex(manualGapZ)).toThrow(
+      new RangeError('Invalid snapshot object bounds'),
+    );
+  });
 });

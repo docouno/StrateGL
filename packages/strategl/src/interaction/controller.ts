@@ -4,6 +4,7 @@ import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type { PickResult } from './pick.js';
 import {
+  applyHighlightPatch,
   assertAttached,
   buildHighlights,
   buildTargetIndex,
@@ -14,6 +15,7 @@ import {
   sameArray,
   sameHighlights,
   targetFor,
+  type HighlightPatch,
   type HighlightState,
   type TargetIndex,
   validateHit,
@@ -370,10 +372,11 @@ export function createInteractionController(
         ? findSingleSelectionDelta(selection, nextSelection)
         : undefined;
 
-    let nextHighlightState: HighlightState;
+    let nextHighlightState: HighlightState | null = null;
+    let highlightPatch: HighlightPatch | null = null;
     let highlightsChanged: boolean;
     if (!sceneChanged && (!selectionChanged || selectionDelta !== undefined)) {
-      const patched = patchHighlights(
+      highlightPatch = patchHighlights(
         index,
         highlightState,
         selectionSet,
@@ -383,13 +386,7 @@ export function createInteractionController(
         nextFocus,
         selectionDelta,
       );
-      if (patched === null) {
-        nextHighlightState = highlightState;
-        highlightsChanged = false;
-      } else {
-        nextHighlightState = patched;
-        highlightsChanged = true;
-      }
+      highlightsChanged = highlightPatch !== null;
     } else {
       nextHighlightState = buildHighlights(nextIndex, nextSelection, nextHover, nextFocus);
       highlightsChanged = !sameHighlights(highlightState.targets, nextHighlightState.targets);
@@ -428,7 +425,10 @@ export function createInteractionController(
     hoveredTarget = nextHoveredTarget;
     focusedTarget = nextFocusedTarget;
     if (highlightsChanged) {
-      highlightState = nextHighlightState;
+      highlightState =
+        highlightPatch !== null
+          ? applyHighlightPatch(highlightState, highlightPatch)
+          : nextHighlightState!;
       highlightRevision++;
       dirtyInvalidate = true;
     }

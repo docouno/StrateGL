@@ -6,7 +6,7 @@ import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
 import { axisRange, boundary, cellAt, checkOrigin, local, positiveEnd, slices } from './grid.js';
 import type { EdgeEnd, Node, PlacedScene, Port } from './model.js';
 import { preparePath, type PathSegment } from './path.js';
-import { f64AddUp } from './round-bounds.js';
+import { f64AddUp, froundUp } from './round-bounds.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from './snapshot.js';
 import { indexScene, uint32 } from './validation.js';
 
@@ -156,6 +156,7 @@ export function packScene(
     if (p.heightEnvelope > 0 && !(localTop > baseZ)) {
       throw new Error(`Collapsed height of ${node.id}`);
     }
+    froundUp(f64AddUp(baseZ, heightEnvelope));
     const bounds = emptyBounds();
     include(bounds, p.u, p.v, p.baseZ);
     include(bounds, endU, endV, top);

@@ -339,6 +339,14 @@ function collectChunks(tree: DecodedSpatialIndex, iso: boolean, scratch: Scratch
   }
 }
 
+/** Overflow-free Fast2Sum rounding error of a + b when sum is finite. */
+function fast2SumErr(a: number, b: number, sum: number): number {
+  if (!Number.isFinite(sum)) {
+    return 0;
+  }
+  return Math.abs(a) >= Math.abs(b) ? b - (sum - a) : a - (sum - b);
+}
+
 /** Writes (hi + lo) + delta as a normalized 106-bit pair at out[offset..offset+1]. */
 function addLocalAxis(
   out: Float64Array,
@@ -348,12 +356,10 @@ function addLocalAxis(
   delta: number,
 ): void {
   const sHi = hi + delta;
-  const sV = sHi - hi;
-  const err = (Number.isFinite(sHi) ? hi - (sHi - sV) + (delta - sV) : 0) + lo;
+  const err = fast2SumErr(hi, delta, sHi) + lo;
   const rHi = sHi + err;
-  const rV = rHi - sHi;
   out[offset] = rHi;
-  out[offset + 1] = Number.isFinite(rHi) ? sHi - (rHi - rV) + (err - rV) : 0;
+  out[offset + 1] = fast2SumErr(sHi, err, rHi);
 }
 
 /** Writes (center - origin) + ray as a normalized 106-bit pair at out[offset..offset+1]. */
@@ -365,19 +371,20 @@ function setLocalAxis(
   ray: number,
 ): void {
   const dHi = center - origin;
-  const dV = dHi - center;
-  const dLo = Number.isFinite(dHi) ? center - (dHi - dV) + (-origin - dV) : 0;
-  addLocalAxis(out, offset, dHi, dLo, ray);
+  if (Number.isFinite(dHi)) {
+    addLocalAxis(out, offset, dHi, fast2SumErr(center, -origin, dHi), ray);
+    return;
+  }
+  const wHi = center + ray;
+  addLocalAxis(out, offset, wHi, fast2SumErr(center, ray, wHi), -origin);
 }
 
 /** Computes (base + extent) - (rayHi + rayLo) without cancellation near base + extent. */
 function edgeMinusRay(base: number, extent: number, rayHi: number, rayLo: number): number {
   const eHi = base + extent;
-  const eV = eHi - base;
-  const eLo = Number.isFinite(eHi) ? base - (eHi - eV) + (extent - eV) : 0;
+  const eLo = fast2SumErr(base, extent, eHi);
   const dHi = eHi - rayHi;
-  const dV = dHi - eHi;
-  const dLo = Number.isFinite(dHi) ? eHi - (dHi - dV) + (-rayHi - dV) : 0;
+  const dLo = fast2SumErr(eHi, -rayHi, dHi);
   return dHi + (dLo + eLo - rayLo);
 }
 
@@ -748,14 +755,13 @@ function objectHit(
   const { fragmentId } = snapshot.fragments[fragmentIndex]!;
   const entity = snapshot[kind][entityIndex]!;
   const z = scratch.bestZ;
-  const ou = chunk.origin[0]!;
-  const ov = chunk.origin[1]!;
   const address = Object.freeze({ chunk: ci, kind, row });
-  const point = worldPoint(
-    ou + (camera.centerU - ou + scratch.rayU + ISO_HEIGHT * z),
-    ov + (camera.centerV - ov + scratch.rayV + ISO_HEIGHT * z),
-    z,
-  );
+  const shift = ISO_HEIGHT * z;
+  const uHi = camera.centerU + scratch.rayU;
+  const vHi = camera.centerV + scratch.rayV;
+  addLocalAxis(scratch.localRay, 0, uHi, fast2SumErr(camera.centerU, scratch.rayU, uHi), shift);
+  addLocalAxis(scratch.localRay, 2, vHi, fast2SumErr(camera.centerV, scratch.rayV, vHi), shift);
+  const point = worldPoint(scratch.localRay[0]!, scratch.localRay[2]!, z);
   const face = scratch.bestFace;
   const hit: PickResult =
     kind === 'nodes'
@@ -851,11 +857,7 @@ export function pick(query: PickQuery): PickResult {
         geometryRevision: snapshot.geometryRevision,
         fragmentId: fragment.fragmentId,
         fragmentIndex,
-        worldPoint: worldPoint(
-          fragment.u + (camera.centerU - fragment.u + scratch.rayU),
-          fragment.v + (camera.centerV - fragment.v + scratch.rayV),
-          0,
-        ),
+        worldPoint: worldPoint(camera.centerU + scratch.rayU, camera.centerV + scratch.rayV, 0),
       };
     }
     return {
