@@ -122,9 +122,13 @@ class SearchHeap {
 
 const EMPTY_F64 = /* @__PURE__ */ new Float64Array(0);
 const EMPTY_U32 = /* @__PURE__ */ new Uint32Array(0);
+// Smallest positive normal Float64: below this, sx*sx + sy*sy loses mantissa precision and
+// Math.sqrt(d2) can understate Math.hypot(sx, sy), so nearest() switches to Math.hypot.
+const MIN_NORMAL_D2 = 2 ** -1022;
 
+// Both queries are synchronous internal scans with no user callbacks, so scratch is non-reentrant.
 const sharedHeap = /* @__PURE__ */ new SearchHeap();
-let heapBusy = false;
+const projectedBox = /* @__PURE__ */ new Float64Array(4);
 
 function safeLower(value: number): number {
   return Number.isFinite(value) ? lower(value) : value;
@@ -132,6 +136,47 @@ function safeLower(value: number): number {
 
 function safeUpper(value: number): number {
   return Number.isFinite(value) ? upper(value) : value;
+}
+
+/** Projects a node's 3D AABB into [sxLo, sxHi, syLo, syHi] in projectedBox; returns false on NaN. */
+function projectNodeBox(
+  nodeBoxes: Float64Array,
+  node: number,
+  u: number,
+  v: number,
+  z: number,
+  iso: boolean,
+): boolean {
+  const bo = node * 6;
+  const duLo = nodeBoxes[bo]! - u;
+  const duHi = nodeBoxes[bo + 3]! - u;
+  const dvLo = nodeBoxes[bo + 1]! - v;
+  const dvHi = nodeBoxes[bo + 4]! - v;
+  let sxLo: number;
+  let sxHi: number;
+  let syLo: number;
+  let syHi: number;
+  if (iso) {
+    const dzLo = nodeBoxes[bo + 2]! - z;
+    const dzHi = nodeBoxes[bo + 5]! - z;
+    sxLo = safeLower(duLo - dvHi);
+    sxHi = safeUpper(duHi - dvLo);
+    syLo = safeLower(duLo * 0.5 + dvLo * 0.5 - ISO_HEIGHT * dzHi);
+    syHi = safeUpper(duHi * 0.5 + dvHi * 0.5 - ISO_HEIGHT * dzLo);
+  } else {
+    sxLo = duLo;
+    sxHi = duHi;
+    syLo = dvLo;
+    syHi = dvHi;
+  }
+  if (Number.isNaN(sxLo) || Number.isNaN(sxHi) || Number.isNaN(syLo) || Number.isNaN(syHi)) {
+    return false;
+  }
+  projectedBox[0] = sxLo;
+  projectedBox[1] = sxHi;
+  projectedBox[2] = syLo;
+  projectedBox[3] = syHi;
+  return true;
 }
 
 export function buildFocusSpatialTree(
@@ -164,22 +209,20 @@ export function buildFocusSpatialTree(
   const halfU = maxU * 0.5 - minU * 0.5;
   const halfV = maxV * 0.5 - minV * 0.5;
   const keys = new Uint32Array(n);
-  const perm = new Uint32Array(n);
+  const leafOrder = new Uint32Array(n);
   for (let i = 0; i < n; i++) {
     const base = orders[i]! * 3;
     keys[i] = hilbertKey(
       quantize(centers[base]!, minU, halfU),
       quantize(centers[base + 1]!, minV, halfV),
     );
-    perm[i] = i;
+    leafOrder[i] = i;
   }
   const scratch = new Uint32Array(n);
   const counts = new Uint32Array(256);
-  radixSortIndices(perm, keys, scratch, counts);
-
-  const leafOrder = new Uint32Array(n);
+  radixSortIndices(leafOrder, keys, scratch, counts);
   for (let i = 0; i < n; i++) {
-    leafOrder[i] = orders[perm[i]!]!;
+    leafOrder[i] = orders[leafOrder[i]!]!;
   }
 
   let levelCount = 0;
@@ -348,26 +391,20 @@ export function queryDirection(
     return best;
   }
 
-  const ownsHeap = !heapBusy;
-  const heap = ownsHeap ? sharedHeap : new SearchHeap();
-  if (ownsHeap) {
-    heapBusy = true;
-  }
-  heap.clear();
   try {
     const top = levelBounds.length - 2;
     enqueueNode(levelBounds[top]!, top);
-    while (heap.size > 0) {
-      const entryCone = heap.cones[0] === 1;
+    while (sharedHeap.size > 0) {
+      const entryCone = sharedHeap.cones[0] === 1;
       if (bestCone && !entryCone) {
         break;
       }
-      if (best >= 0 && entryCone === bestCone && heap.scores[0]! > bestScore) {
+      if (best >= 0 && entryCone === bestCone && sharedHeap.scores[0]! > bestScore) {
         break;
       }
-      const node = heap.nodes[0]!;
-      const lvl = heap.levels[0]!;
-      heap.pop();
+      const node = sharedHeap.nodes[0]!;
+      const lvl = sharedHeap.levels[0]!;
+      sharedHeap.pop();
       const localIdx = node - levelBounds[lvl]!;
       if (lvl === 0) {
         const first = localIdx * SPATIAL_NODE_SIZE;
@@ -383,42 +420,21 @@ export function queryDirection(
     }
     return best;
   } finally {
-    heap.clear();
-    if (ownsHeap) {
-      heapBusy = false;
-    }
+    sharedHeap.clear();
   }
 
   function enqueueNode(node: number, lvl: number): void {
     if (nodeOrderRanges[node * 2 + 1]! < start || nodeOrderRanges[node * 2]! >= end) {
       return;
     }
-    const bo = node * 6;
-    const duLo = nodeBoxes[bo]! - u;
-    const duHi = nodeBoxes[bo + 3]! - u;
-    const dvLo = nodeBoxes[bo + 1]! - v;
-    const dvHi = nodeBoxes[bo + 4]! - v;
-    let sxLo: number;
-    let sxHi: number;
-    let syLo: number;
-    let syHi: number;
-    if (iso) {
-      const dzLo = nodeBoxes[bo + 2]! - z;
-      const dzHi = nodeBoxes[bo + 5]! - z;
-      sxLo = safeLower(duLo - dvHi);
-      sxHi = safeUpper(duHi - dvLo);
-      syLo = safeLower(duLo * 0.5 + dvLo * 0.5 - ISO_HEIGHT * dzHi);
-      syHi = safeUpper(duHi * 0.5 + dvHi * 0.5 - ISO_HEIGHT * dzLo);
-    } else {
-      sxLo = duLo;
-      sxHi = duHi;
-      syLo = dvLo;
-      syHi = dvHi;
-    }
-    if (Number.isNaN(sxLo) || Number.isNaN(sxHi) || Number.isNaN(syLo) || Number.isNaN(syHi)) {
-      heap.push(node, lvl, 1, 0);
+    if (!projectNodeBox(nodeBoxes, node, u, v, z, iso)) {
+      sharedHeap.push(node, lvl, 1, 0);
       return;
     }
+    const sxLo = projectedBox[0]!;
+    const sxHi = projectedBox[1]!;
+    const syLo = projectedBox[2]!;
+    const syHi = projectedBox[3]!;
     const alongLo = horizontal ? (sign > 0 ? sxLo : -sxHi) : sign > 0 ? syLo : -syHi;
     const alongHi = horizontal ? (sign > 0 ? sxHi : -sxLo) : sign > 0 ? syHi : -syLo;
     if (!(alongHi > 1e-9)) {
@@ -438,7 +454,7 @@ export function queryDirection(
     if (best >= 0 && canBeInCone === bestCone && minScore > bestScore) {
       return;
     }
-    heap.push(node, lvl, canBeInCone ? 1 : 0, minScore);
+    sharedHeap.push(node, lvl, canBeInCone ? 1 : 0, minScore);
   }
 }
 
@@ -476,7 +492,7 @@ export function queryNearest(
       const sy = iso ? du * 0.5 + dv * 0.5 - ISO_HEIGHT * (centers[base + 2]! - z) : dv;
       if (!useHypot) {
         const d2 = sx * sx + sy * sy;
-        if (Number.isFinite(d2) && (d2 > 0 || (sx === 0 && sy === 0))) {
+        if (Number.isFinite(d2) && (d2 >= MIN_NORMAL_D2 || (sx === 0 && sy === 0))) {
           if (best < 0 || d2 < bestDistance || (d2 === bestDistance && i < best)) {
             best = i;
             bestDistance = d2;
@@ -485,8 +501,15 @@ export function queryNearest(
           continue;
         }
         useHypot = true;
-        bestDistance = best < 0 ? Infinity : Math.sqrt(bestDistance);
-        bestRadius = safeUpper(bestDistance);
+        if (best >= 0) {
+          const bb = best * 3;
+          const bdu = centers[bb]! - u;
+          const bdv = centers[bb + 1]! - v;
+          const bsx = iso ? bdu - bdv : bdu;
+          const bsy = iso ? bdu * 0.5 + bdv * 0.5 - ISO_HEIGHT * (centers[bb + 2]! - z) : bdv;
+          bestDistance = Math.hypot(bsx, bsy);
+          bestRadius = safeUpper(bestDistance);
+        }
       }
       const distance = Math.hypot(sx, sy);
       if (best < 0 || distance < bestDistance || (distance === bestDistance && i < best)) {
@@ -502,22 +525,16 @@ export function queryNearest(
     return best;
   }
 
-  const ownsHeap = !heapBusy;
-  const heap = ownsHeap ? sharedHeap : new SearchHeap();
-  if (ownsHeap) {
-    heapBusy = true;
-  }
-  heap.clear();
   try {
     const top = levelBounds.length - 2;
     enqueueNode(levelBounds[top]!, top);
-    while (heap.size > 0) {
-      if (best >= 0 && heap.scores[0]! > bestRadius) {
+    while (sharedHeap.size > 0) {
+      if (best >= 0 && sharedHeap.scores[0]! > bestRadius) {
         break;
       }
-      const node = heap.nodes[0]!;
-      const lvl = heap.levels[0]!;
-      heap.pop();
+      const node = sharedHeap.nodes[0]!;
+      const lvl = sharedHeap.levels[0]!;
+      sharedHeap.pop();
       const localIdx = node - levelBounds[lvl]!;
       if (lvl === 0) {
         const first = localIdx * SPATIAL_NODE_SIZE;
@@ -533,40 +550,19 @@ export function queryNearest(
     }
     return best;
   } finally {
-    heap.clear();
-    if (ownsHeap) {
-      heapBusy = false;
-    }
+    sharedHeap.clear();
   }
 
   function enqueueNode(node: number, lvl: number): void {
     if (nodeOrderRanges[node * 2 + 1]! < start || nodeOrderRanges[node * 2]! >= end) {
       return;
     }
-    const bo = node * 6;
-    const duLo = nodeBoxes[bo]! - u;
-    const duHi = nodeBoxes[bo + 3]! - u;
-    const dvLo = nodeBoxes[bo + 1]! - v;
-    const dvHi = nodeBoxes[bo + 4]! - v;
-    let sxLo: number;
-    let sxHi: number;
-    let syLo: number;
-    let syHi: number;
-    if (iso) {
-      const dzLo = nodeBoxes[bo + 2]! - z;
-      const dzHi = nodeBoxes[bo + 5]! - z;
-      sxLo = safeLower(duLo - dvHi);
-      sxHi = safeUpper(duHi - dvLo);
-      syLo = safeLower(duLo * 0.5 + dvLo * 0.5 - ISO_HEIGHT * dzHi);
-      syHi = safeUpper(duHi * 0.5 + dvHi * 0.5 - ISO_HEIGHT * dzLo);
-    } else {
-      sxLo = duLo;
-      sxHi = duHi;
-      syLo = dvLo;
-      syHi = dvHi;
-    }
     let minDist = 0;
-    if (!Number.isNaN(sxLo) && !Number.isNaN(sxHi) && !Number.isNaN(syLo) && !Number.isNaN(syHi)) {
+    if (projectNodeBox(nodeBoxes, node, u, v, z, iso)) {
+      const sxLo = projectedBox[0]!;
+      const sxHi = projectedBox[1]!;
+      const syLo = projectedBox[2]!;
+      const syHi = projectedBox[3]!;
       const dx = sxLo > 0 ? sxLo : sxHi < 0 ? -sxHi : 0;
       const dy = syLo > 0 ? syLo : syHi < 0 ? -syHi : 0;
       const rawDist = safeLower(Math.hypot(dx, dy));
@@ -575,6 +571,6 @@ export function queryNearest(
     if (best >= 0 && minDist > bestRadius) {
       return;
     }
-    heap.push(node, lvl, 1, minDist);
+    sharedHeap.push(node, lvl, 1, minDist);
   }
 }

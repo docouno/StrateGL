@@ -417,20 +417,16 @@ describe('focus traversal', () => {
     expect(() => focusTargetInfo(targetIndex, targetBeforeTransfer, false)).toThrow(RangeError);
     expect(() => focusTargetInfo(targetIndex, containerBeforeTransfer, false)).toThrow(RangeError);
     expect(() => liveTable.info('r1', false)).toThrow(RangeError);
+    expect(() => liveTable.info('root', false)).toThrow(RangeError);
   });
 
   it('matches a brute-force reference oracle for spatial branch-and-bound and Float64 radix sorting', () => {
-    // 1. Float64 radix sort (>= 64 items) with negative coordinates, -0 vs +0, subnormals,
-    //    and both small (< 32) and large (>= 32) coincident (v, u) tie runs.
+    // 1. Float64 radix sort (>= 64 items) on entity tie-runs (< 32 and >= 32) and negative/positive values.
     const root: Container = { id: 'root', parentId: null };
     const radixItems: Array<{ id: string; u: number; v: number }> = [];
-    // 40 coincident items at (-0, -0) and (+0, +0) in reverse ID order (tests >= 32 tie run + -0/+0).
+    // 40 coincident items at (0, 0) in reverse ID order (tests >= 32 tie run).
     for (let i = 39; i >= 0; i--) {
-      radixItems.push({
-        id: `zero-${String(i).padStart(2, '0')}`,
-        u: i % 2 === 0 ? -0 : 0,
-        v: i % 3 === 0 ? -0 : 0,
-      });
+      radixItems.push({ id: `zero-${String(i).padStart(2, '0')}`, u: 0, v: 0 });
     }
     // 4 coincident items at (-10.5, -10.5) (tests < 32 tie run + negative Float64).
     for (const suffix of ['d', 'b', 'c', 'a']) {
@@ -467,6 +463,94 @@ describe('focus traversal', () => {
     }
     expect(actualRadixOrder).toEqual(expectedRadixOrder);
 
+    // 1b. Raw Float64 radix sort on >= 64 sibling containers covering all 4 LO_WORD bytes (both signs),
+    //     subnormals (+-Number.MIN_VALUE), unmasked -0/+0 with distinct u, and odd-pass copy-back.
+    const f64Specs: Array<{ id: string; u: number; v: number }> = [
+      { id: 'neg-zero-hi-u', u: 1, v: -0 },
+      { id: 'pos-zero-lo-u', u: -1, v: +0 },
+      { id: 'sub-pos', u: 0, v: Number.MIN_VALUE },
+      { id: 'sub-neg', u: 0, v: -Number.MIN_VALUE },
+      // Same HI_WORD, distinct bytes across all 4 LO_WORD passes (passes 0..3) in both signs.
+      { id: 'pos-b0', u: 0, v: 1 + 2 ** -52 },
+      { id: 'pos-b1', u: 0, v: 1 + 2 ** -44 },
+      { id: 'pos-b2', u: 0, v: 1 + 2 ** -36 },
+      { id: 'pos-b3', u: 0, v: 1 + 2 ** -28 },
+      { id: 'pos-base', u: 0, v: 1 },
+      { id: 'neg-b3', u: 0, v: -1 - 2 ** -28 },
+      { id: 'neg-b2', u: 0, v: -1 - 2 ** -36 },
+      { id: 'neg-b1', u: 0, v: -1 - 2 ** -44 },
+      { id: 'neg-b0', u: 0, v: -1 - 2 ** -52 },
+      { id: 'neg-base', u: 0, v: -1 },
+      { id: 'u-neg-b0', u: -1 - 2 ** -52, v: 2 },
+      { id: 'u-neg-b1', u: -1 - 2 ** -44, v: 2 },
+      { id: 'u-neg-b2', u: -1 - 2 ** -36, v: 2 },
+      { id: 'u-neg-b3', u: -1 - 2 ** -28, v: 2 },
+      { id: 'u-pos-b3', u: 1 + 2 ** -28, v: 2 },
+      { id: 'u-pos-b2', u: 1 + 2 ** -36, v: 2 },
+      { id: 'u-pos-b1', u: 1 + 2 ** -44, v: 2 },
+      { id: 'u-pos-b0', u: 1 + 2 ** -52, v: 2 },
+    ];
+    while (f64Specs.length < 68) {
+      const idx = f64Specs.length;
+      f64Specs.push({ id: `pad-${idx}`, u: (idx - 40) * 0.5, v: 10 - idx * 0.25 });
+    }
+    const f64Containers = f64Specs.map(({ id }) => ({ id, parentId: null }));
+    const f64Base = packScene({
+      ...scene(f64Containers),
+      fragments: f64Containers.map((c, i) => fragment(c, i, 0, 2, 2)),
+    });
+    const f64Snap: SceneSnapshot = {
+      ...f64Base,
+      fragments: f64Base.fragments.map((f, i) => ({
+        ...f,
+        u: f64Specs[i]!.u,
+        v: f64Specs[i]!.v,
+        spanU: 2,
+        spanV: 2,
+      })),
+    };
+    const f64Table = buildFocusTraversal(buildTargetIndex(f64Snap));
+    const expectedF64Order = [...f64Specs]
+      .sort((a, b) => a.v - b.v || a.u - b.u || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .map((item) => item.id);
+    const actualF64Order: string[] = [];
+    let f64Cur: string | null = f64Table.byOrder(null, 'Home');
+    while (f64Cur !== null) {
+      actualF64Order.push(f64Cur);
+      const next = f64Table.byOrder(f64Cur, ']');
+      if (next === f64Cur) {
+        break;
+      }
+      f64Cur = next;
+    }
+    expect(actualF64Order).toEqual(expectedF64Order);
+
+    // Odd-pass copy-back: only byte pass 6 varies across 64 positive Float64 values (1 swap -> src !== slice).
+    const oddContainers = Array.from({ length: 64 }, (_, i) => ({
+      id: `odd-${String(i).padStart(2, '0')}`,
+      parentId: null,
+    }));
+    const oddBase = packScene({
+      ...scene(oddContainers),
+      fragments: oddContainers.map((c, i) => fragment(c, 0, 1 + ((63 - i) % 8) / 8, 2, 2)),
+    });
+    const oddTable = buildFocusTraversal(buildTargetIndex(oddBase));
+    const expectedOddOrder = oddContainers
+      .map((c, i) => ({ id: c.id, v: 1 + ((63 - i) % 8) / 8 }))
+      .sort((a, b) => a.v - b.v || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .map((item) => item.id);
+    const actualOddOrder: string[] = [];
+    let oddCur: string | null = oddTable.byOrder(null, 'Home');
+    while (oddCur !== null) {
+      actualOddOrder.push(oddCur);
+      const next = oddTable.byOrder(oddCur, ']');
+      if (next === oddCur) {
+        break;
+      }
+      oddCur = next;
+    }
+    expect(actualOddOrder).toEqual(expectedOddOrder);
+
     // 2. Multi-container hierarchy (70 containers >= 64 -> container R-Tree + 140 entities -> entity R-Tree)
     //    verified 100% against an independent brute-force linear scan across both modes and all 4 directions.
     const containers: Container[] = [{ id: 'c-root', parentId: null }];
@@ -483,11 +567,19 @@ describe('focus traversal', () => {
       for (let k = 0; k < 2; k++) {
         const nid = `n-${ci}-${k}`;
         nodes.push({ id: nid, containerId: c.id });
+        // Place c-62's second child strictly right of its center (fx + 8) so ArrowRight descent hits queryDirection.
+        const du = ci === 62 && k === 1 ? 8 : k * 4;
         placements.push(
-          place(nid, `ground-${c.id}`, fx + k * 4, fy + (ci % 4) * 2, 1 + (ci % 5), k * 3),
+          place(nid, `ground-${c.id}`, fx + du, fy + (ci % 4) * 2, 1 + (ci % 5), k * 3),
         );
       }
     }
+    // Competing foreign entities (owned by c-root, outside c-62 / c-69 subtrees) placed closer than
+    // own children so deleting [start, end) subtree isolation filters fails both queryDirection and queryNearest.
+    nodes.push({ id: 'foreign-c62-right', containerId: 'c-root' });
+    placements.push(place('foreign-c62-right', 'ground-c-root', 118.5, 89.5, 1, 0));
+    nodes.push({ id: 'foreign-c69-down', containerId: 'c-root' });
+    placements.push(place('foreign-c69-down', 'ground-c-root', 89.5, 105.5, 1, 0));
     const multiSnap: SceneSnapshot = packScene({
       ...scene(containers),
       fragments: fragmentsList,
@@ -681,9 +773,11 @@ describe('focus traversal', () => {
       'c-root',
       'c-1',
       'c-35',
+      'c-62',
       'c-69',
       'n-1-0',
       'n-35-1',
+      'n-62-1',
       'n-69-1',
     ];
     const dirs: readonly FocusDirection[] = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
@@ -695,8 +789,16 @@ describe('focus traversal', () => {
         }
       }
     }
+    // Explicitly assert subtree isolation rejects closer foreign entities for both queryDirection and queryNearest.
+    expect(
+      multiTable.byDirection('c-62', 'ArrowRight', { mode: 'plan', centerU: 0, centerV: 0 }),
+    ).toBe('n-62-1');
+    expect(
+      multiTable.byDirection('c-69', 'ArrowDown', { mode: 'plan', centerU: 0, centerV: 0 }),
+    ).toBe('n-69-1');
 
-    // 3. Exercise spatial R-Tree (>= 64 items) queryNearest under both d^2 underflow (1e-200) and overflow (1e200).
+    // 3. Exercise spatial R-Tree (>= 64 items) queryNearest under underflow (1e-200),
+    //    subnormal d^2 (2.3e-162 vs 2.7e-162 across buckets), and Bucket-0 overflow (1e200).
     const tinyMany = Array.from({ length: 64 }, (_, i) => ({ id: `t-${i}`, parentId: null }));
     const tinyManyBase = packScene({
       ...scene(tinyMany),
@@ -721,6 +823,38 @@ describe('focus traversal', () => {
       }),
     ).toBe('t-1');
 
+    // Subnormal d^2 (< 2^-1022): s-63 in Bucket 0 (containing origin) has d^2 = 2^-1074 with
+    // Math.sqrt(d^2) ≈ 2.22e-162 < 2.3e-162 (s-0 in Bucket 1), while true hypot(s-63) ≈ 3.09e-162.
+    const subMany = Array.from({ length: 64 }, (_, i) => ({ id: `s-${i}`, parentId: null }));
+    const subManyBase = packScene({
+      ...scene(subMany),
+      fragments: subMany.map((c, i) => fragment(c, i, 0, 2, 2)),
+    });
+    const subManySnap = {
+      ...subManyBase,
+      fragments: subManyBase.fragments.map((f, i) => {
+        if (i === 0) {
+          return { ...f, u: 1.3e-162, v: -1e-162, spanU: 2e-162, spanV: 2e-162 }; // center (2.3e-162, 0) -> Bucket 1
+        }
+        if (i === 63) {
+          return { ...f, u: -3.7e-162, v: -2.5e-162, spanU: 2e-162, spanV: 2e-162 }; // center (-2.7e-162, -1.5e-162) -> Bucket 0
+        }
+        if (i === 15) {
+          return { ...f, u: 0, v: 0, spanU: 2e-161, spanV: 2e-161 }; // center (1e-161, 1e-161) -> pulls Bucket 0 across (0, 0)
+        }
+        if (i < 15) {
+          return { ...f, u: -1.1e-160, v: -1.1e-160, spanU: 2e-161, spanV: 2e-161 }; // Quadrant 0 -> Bucket 0
+        }
+        return { ...f, u: 0.9e-160, v: -1.1e-160, spanU: 2e-161, spanV: 2e-161 }; // Quadrant 3 -> Buckets 1..3
+      }),
+    };
+    const subManyTable = buildFocusTraversal(buildTargetIndex(subManySnap));
+    expect(
+      subManyTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 0, centerV: 0 }),
+    ).toBe('s-0');
+
+    // Overflow in Bucket 0: b-0 (5, 1), b-1 (-1e200, 10), and b-2 (20, 10) share Bucket 0 (containing (10, 1)),
+    // forcing d^2 overflow on b-1 and Math.hypot recomputation before evaluating b-2 (dist ~13.45 < 25).
     const bigMany = Array.from({ length: 64 }, (_, i) => ({ id: `b-${i}`, parentId: null }));
     const bigManyBase = packScene({
       ...scene(bigMany),
@@ -730,10 +864,12 @@ describe('focus traversal', () => {
       ...bigManyBase,
       fragments: bigManyBase.fragments.map((f, i) =>
         i === 0
-          ? { ...f, u: 0, v: 0, spanU: 10, spanV: 2 } // center (5, 1), dist 5 from (10, 1)
+          ? { ...f, u: 0, v: 0, spanU: 10, spanV: 2 } // center (5, 1), dist 5
           : i === 1
-            ? { ...f, u: 1e200, v: 1, spanU: 1e190, spanV: 2 } // overflows d^2
-            : { ...f, u: 20 + i * 2, v: 2, spanU: 2, spanV: 2 },
+            ? { ...f, u: -1e200, v: 9, spanU: 1e190, spanV: 2 } // center (-1e200, 10), overflows d^2 inside Bucket 0
+            : i === 2
+              ? { ...f, u: 19, v: 9, spanU: 2, spanV: 2 } // center (20, 10), dist ~13.45 inside Bucket 0
+              : { ...f, u: 1e200, v: 0, spanU: 1e190, spanV: 2 },
       ),
     };
     const bigManyTable = buildFocusTraversal(buildTargetIndex(bigManySnap));

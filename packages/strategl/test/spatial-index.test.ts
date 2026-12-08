@@ -501,12 +501,17 @@ describe('spatial index', () => {
     new Uint8Array(resizable).set(new Uint8Array(source.buffer));
     Object.defineProperty(resizable, 'resizable', { value: false });
 
-    const eagerInvalid: SpatialIndex[] = [
+    const metadataMutants: SpatialIndex[] = [
       { ...source, schemaVersion: 2 as 1 },
       { ...source, chunkCount: 2 },
       { ...source, fragmentCount: 2 },
       { ...source, entityCount: 18 },
       { ...source, geometryRevision: 1.5 },
+    ];
+    const eagerInvalid: SpatialIndex[] = [
+      // Exercise checkMetadata() on both cached (same buffer) and cold (sliced buffer) paths.
+      ...metadataMutants,
+      ...metadataMutants.map((mutant) => ({ ...mutant, buffer: source.buffer.slice() })),
       { ...source, buffer: source.buffer.slice(8) },
       { ...source, buffer: forgedTag as unknown as ArrayBuffer },
       { ...source, buffer: proxied },
@@ -573,8 +578,8 @@ describe('spatial index', () => {
         new Uint32Array(buf, tree.entityTreeLevels.byteOffset, 1)[0] = 18;
       },
       (buf) => {
-        // Invert parent box (maxU < minU) to exercise lo <= hi validation.
-        new Float32Array(buf, tree.entityTreeBoxes.byteOffset + 17 * 24, 6)[3] = 0;
+        // Invert leaf 0 box (maxU < minU) so parent containment cannot mask lo <= hi validation.
+        new Float32Array(buf, tree.entityTreeBoxes.byteOffset, 6)[3] = 0;
       },
       (buf) => {
         // Shrink parent maxU while keeping lo <= hi (1/64 <= 0.5 < 1 + 1/64) to test parent containment.
@@ -608,6 +613,12 @@ describe('spatial index', () => {
       },
       (buf) => {
         new Float64Array(buf, tree.fragmentTreeBoxes.byteOffset, 4)[0] = NaN;
+      },
+      (buf) => {
+        new Float64Array(buf, tree.fragmentTreeBoxes.byteOffset, 4)[0] = -Infinity;
+      },
+      (buf) => {
+        new Float64Array(buf, tree.fragmentTreeBoxes.byteOffset, 4)[2] = Infinity;
       },
       (buf) => {
         new Uint32Array(buf, tree.fragmentTreeIndices.byteOffset, 1)[0] = 1;
