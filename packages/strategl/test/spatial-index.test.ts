@@ -514,28 +514,23 @@ describe('spatial index', () => {
       new Uint32Array(buffer, byte, 1)[0] = value;
       eagerInvalid.push({ ...source, buffer });
     }
-    // Chunk-only header forgery (invalid chunkNodes/Levels = 1, valid fragmentNodes/Levels = 0)
-    // must be rejected eagerly in O(1) without masking via fragment tree counts, even on getTransferList().
+    // Each header tree-size invariant (chunkNodes, chunkLevels, fragmentNodes, fragmentLevels)
+    // must be rejected eagerly in O(1) without masking by its peer, even on getTransferList().
     const emptyBuf = buildSpatialIndex(packScene(emptyScene()));
-    const forgedChunkOnlyBuf = new ArrayBuffer(128);
-    const forgedChunkHeader = new Uint32Array(forgedChunkOnlyBuf, 0, 16);
-    forgedChunkHeader.set(new Uint32Array(emptyBuf.buffer, 0, 16));
-    forgedChunkHeader[6] = 1; // chunkNodes = 1 for chunkCount = 0
-    forgedChunkHeader[7] = 1; // chunkLevels = 1 for chunkCount = 0
-    const forgedChunkOnlyIndex: SpatialIndex = { ...emptyBuf, buffer: forgedChunkOnlyBuf };
-    expect(() => queryFrustumChunks(forgedChunkOnlyIndex, plan)).toThrow(RangeError);
-    expect(() => getTransferList(forgedChunkOnlyIndex)).toThrow(RangeError);
-
-    // Fragment-only header forgery (valid chunkNodes/Levels = 0, invalid fragmentNodes/Levels = 1)
-    // must also be rejected eagerly in O(1) without masking via chunk tree counts.
-    const forgedFragmentOnlyBuf = new ArrayBuffer(112);
-    const forgedFragmentHeader = new Uint32Array(forgedFragmentOnlyBuf, 0, 16);
-    forgedFragmentHeader.set(new Uint32Array(emptyBuf.buffer, 0, 16));
-    forgedFragmentHeader[10] = 1; // fragmentNodes = 1 for fragmentCount = 0
-    forgedFragmentHeader[11] = 1; // fragmentLevels = 1 for fragmentCount = 0
-    const forgedFragmentOnlyIndex: SpatialIndex = { ...emptyBuf, buffer: forgedFragmentOnlyBuf };
-    expect(() => queryFrustumChunks(forgedFragmentOnlyIndex, plan)).toThrow(RangeError);
-    expect(() => getTransferList(forgedFragmentOnlyIndex)).toThrow(RangeError);
+    for (const [word, bytes] of [
+      [6, 128], // chunkNodes = 1 for chunkCount = 0
+      [7, 80], // chunkLevels = 1 for chunkCount = 0
+      [10, 112], // fragmentNodes = 1 for fragmentCount = 0
+      [11, 80], // fragmentLevels = 1 for fragmentCount = 0
+    ] as const) {
+      const forgedBuf = new ArrayBuffer(bytes);
+      const forgedHeader = new Uint32Array(forgedBuf, 0, 16);
+      forgedHeader.set(new Uint32Array(emptyBuf.buffer, 0, 16));
+      forgedHeader[word] = 1;
+      const forgedIndex: SpatialIndex = { ...emptyBuf, buffer: forgedBuf };
+      expect(() => queryFrustumChunks(forgedIndex, plan)).toThrow(RangeError);
+      expect(() => getTransferList(forgedIndex)).toThrow(RangeError);
+    }
 
     for (const index of eagerInvalid) {
       expect(() => queryFrustumChunks(index, plan)).toThrow(RangeError);

@@ -113,20 +113,36 @@ function makeFocusTargetInfo(
   };
 }
 
+const SHALLOW_DEPTH_HOPS = 8;
+
 function containerDepth(snapshot: SceneSnapshot, parentId: string | null): number {
-  if (parentId === null) {
-    return 1;
-  }
-  const parents = new Map<string, string | null>();
-  for (let i = 0; i < snapshot.containers.length; i++) {
-    const c = snapshot.containers[i]!;
-    parents.set(c.id, c.parentId);
-  }
   let level = 1;
   let cursor: string | null = parentId;
+  const containers = snapshot.containers;
+  while (cursor !== null && level <= SHALLOW_DEPTH_HOPS) {
+    let next: string | null = null;
+    for (let i = 0; i < containers.length; i++) {
+      const c = containers[i]!;
+      if (c.id === cursor) {
+        next = c.parentId;
+        break;
+      }
+    }
+    level++;
+    check(level <= containers.length, 'Cyclic container parent chain');
+    cursor = next;
+  }
+  if (cursor === null) {
+    return level;
+  }
+  const parents = new Map<string, string | null>();
+  for (let i = 0; i < containers.length; i++) {
+    const c = containers[i]!;
+    parents.set(c.id, c.parentId);
+  }
   while (cursor !== null) {
     level++;
-    check(level <= snapshot.containers.length, 'Cyclic container parent chain');
+    check(level <= containers.length, 'Cyclic container parent chain');
     cursor = parents.get(cursor) ?? null;
   }
   return level;
@@ -168,28 +184,56 @@ export function focusTargetInfo(
     let childContainers = 0;
 
     if (snapshot.containers.length > 1) {
-      const primaryByContainer = new Map<string, number>();
-      for (let fi = 0; fi < snapshot.fragments.length; fi++) {
-        const f = snapshot.fragments[fi]!;
-        if (f.role === 'primary') {
-          primaryByContainer.set(f.logicalContainerId, fi);
-        }
-      }
-      if (parentId !== null) {
-        parentFragIndex = primaryByContainer.get(parentId)!;
-      }
+      const fragments = snapshot.fragments;
+      let unresolvedSiblings: Set<string> | null = null;
       siblingContainers = 0;
       for (let ci = 0; ci < snapshot.containers.length; ci++) {
         const other = snapshot.containers[ci]!;
+        if (other.id === parentId) {
+          const direct = fragments[ci];
+          if (
+            direct !== undefined &&
+            direct.role === 'primary' &&
+            direct.logicalContainerId === parentId
+          ) {
+            parentFragIndex = ci;
+          }
+        }
         if (other.parentId === target.id) {
           childContainers++;
         }
         if (other.parentId === parentId) {
           siblingContainers++;
           if (other.id !== target.id) {
-            const frag = snapshot.fragments[primaryByContainer.get(other.id)!]!;
-            const diff = frag.v - targetFrag.v || frag.u - targetFrag.u;
-            if (diff < 0 || (diff === 0 && other.id < target.id)) {
+            const direct = fragments[ci];
+            if (
+              direct !== undefined &&
+              direct.role === 'primary' &&
+              direct.logicalContainerId === other.id
+            ) {
+              const diff = direct.v - targetFrag.v || direct.u - targetFrag.u;
+              if (diff < 0 || (diff === 0 && other.id < target.id)) {
+                beforeContainers++;
+              }
+            } else {
+              unresolvedSiblings ??= new Set();
+              unresolvedSiblings.add(other.id);
+            }
+          }
+        }
+      }
+      if ((parentId !== null && parentFragIndex === -1) || unresolvedSiblings !== null) {
+        for (let fi = 0; fi < fragments.length; fi++) {
+          const f = fragments[fi]!;
+          if (f.role !== 'primary') {
+            continue;
+          }
+          if (parentFragIndex === -1 && f.logicalContainerId === parentId) {
+            parentFragIndex = fi;
+          }
+          if (unresolvedSiblings !== null && unresolvedSiblings.has(f.logicalContainerId)) {
+            const diff = f.v - targetFrag.v || f.u - targetFrag.u;
+            if (diff < 0 || (diff === 0 && f.logicalContainerId < target.id)) {
               beforeContainers++;
             }
           }
@@ -340,10 +384,12 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     containerSlotById.set(snapshot.containers[i]!.id, i);
   }
   const branches: BranchLists[] = new Array<BranchLists>(containerCount);
+  const branchByFragment = new Uint32Array(snapshot.fragments.length);
   for (let fi = 0; fi < snapshot.fragments.length; fi++) {
     const fragment = snapshot.fragments[fi]!;
+    const ci = containerSlotById.get(fragment.logicalContainerId)!;
+    branchByFragment[fi] = ci;
     if (fragment.role === 'primary') {
-      const ci = containerSlotById.get(fragment.logicalContainerId)!;
       branches[ci] = {
         containerIndex: ci,
         fragmentIndex: fi,
@@ -494,7 +540,7 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
   function collectRows(
     columns: ObjectColumns,
     slotOffset: number,
-    table: readonly { readonly containerId: string }[],
+    table: readonly unknown[],
     ou: number,
     ov: number,
   ): void {
@@ -519,7 +565,7 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
       eCenterU[slot] = u + columns.spanU[row]! * 0.5;
       eCenterV[slot] = v + columns.spanV[row]! * 0.5;
       eCenterZ[slot] = columns.baseZ[row]! + columns.heightEnvelope[row]! * 0.5;
-      branches[containerSlotById.get(record.containerId)!]!.entities.push(slot);
+      branches[branchByFragment[fragIdx]!]!.entities.push(slot);
     }
   }
 

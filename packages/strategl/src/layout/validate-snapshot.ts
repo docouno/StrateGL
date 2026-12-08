@@ -286,19 +286,28 @@ export function validateSceneSnapshot(
   if (collectTargets) {
     check(totalTargets <= 0xffffffff, 'Too many interaction targets');
   }
-  check(Array.isArray(snapshot.chunks), 'Expected an array for snapshot chunks');
+  const rawChunks: unknown = snapshot.chunks;
+  if (!Array.isArray(rawChunks)) {
+    throw new RangeError('Expected an array for snapshot chunks');
+  }
+  const denseChunks: readonly unknown[] = rawChunks;
+  for (let i = 0; i < denseChunks.length; i++) {
+    if (denseChunks[i] === undefined && !Object.hasOwn(denseChunks, i)) {
+      throw new RangeError(`Sparse entry at index ${i} in snapshot chunks`);
+    }
+  }
   const totalEntities = snapshot.nodes.length + snapshot.landmarks.length;
   const entityChunks = collectTargets ? new Uint32Array(totalEntities) : null;
   const entityRows = collectTargets ? new Uint32Array(totalEntities) : null;
-  const chunkNodeCounts = collectTargets ? new Uint32Array(snapshot.chunks.length) : null;
-  const chunkLandmarkCounts = collectTargets ? new Uint32Array(snapshot.chunks.length) : null;
+  const chunkNodeCounts = collectTargets ? new Uint32Array(denseChunks.length) : null;
+  const chunkLandmarkCounts = collectTargets ? new Uint32Array(denseChunks.length) : null;
 
   const seenNodes = new Uint8Array(snapshot.nodes.length);
   const seenLandmarks = new Uint8Array(snapshot.landmarks.length);
   let nodeCount = 0;
   let landmarkCount = 0;
-  forEachDense(snapshot.chunks, 'snapshot chunks', (raw, i) => {
-    check(isPlainObject(raw), 'Invalid snapshot chunk');
+  for (let i = 0; i < denseChunks.length; i++) {
+    check(isPlainObject(denseChunks[i]), 'Invalid snapshot chunk');
     const { geometryRevision, origin, bounds, nodes, landmarks } = snapshot.chunks[i]!;
     check(
       geometryRevision === snapshot.geometryRevision && hasValidOrigin(origin),
@@ -335,7 +344,7 @@ export function validateSceneSnapshot(
     }
     nodeCount += chunkNodes;
     landmarkCount += chunkLandmarks;
-  });
+  }
   check(
     nodeCount === snapshot.nodes.length && landmarkCount === snapshot.landmarks.length,
     'Missing or detached snapshot object rows',

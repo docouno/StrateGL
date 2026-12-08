@@ -139,6 +139,29 @@ describe('focus traversal', () => {
       expect(focusTargetInfo(snap, resolved, false)).toEqual(fromTable);
       expect(focusTargetInfo(snap, resolved, true)).toEqual(table.info(id, true));
     }
+
+    // Reversed fragments exercise both the non-aligned fallback in focusTargetInfo and
+    // branchByFragment indexing in buildFocusTraversal when fragment index !== container index.
+    const reordered = structuredClone(snap);
+    const lastFrag = reordered.fragments.length - 1;
+    (reordered as { fragments: typeof reordered.fragments }).fragments = [
+      ...reordered.fragments,
+    ].reverse();
+    for (const chunk of reordered.chunks) {
+      for (let i = 0; i < chunk.nodes.fragmentIndex.length; i++) {
+        chunk.nodes.fragmentIndex[i] = lastFrag - chunk.nodes.fragmentIndex[i]!;
+      }
+      for (let i = 0; i < chunk.landmarks.fragmentIndex.length; i++) {
+        chunk.landmarks.fragmentIndex[i] = lastFrag - chunk.landmarks.fragmentIndex[i]!;
+      }
+    }
+    const reorderedController = createInteractionController({ snapshot: reordered });
+    const reorderedTable = buildFocusTraversal(reordered);
+    for (const [id] of expected) {
+      expect(focusTargetInfo(reordered, reorderedController.getTarget(id)!, false)).toEqual(
+        reorderedTable.info(id, false),
+      );
+    }
     expect(controller.getTarget('missing')).toBeNull();
     expect(table.byOrder(current, ']')).toBe('other');
     expect(table.byOrder(null, '[')).toBe('other');
@@ -227,10 +250,17 @@ describe('focus traversal', () => {
       fragments: containers.map((container) => fragment(container, 0, 0, 1, 1)),
     });
     const table = buildFocusTraversal(snapshot);
+    const controller = createInteractionController({ snapshot });
     expect(table.byOrder(null, 'End')).toBe('c14999');
     expect(table.byOrder('c14998', ']')).toBe('c14999');
     expect(table.byOrder('c14999', '[')).toBe('c14998');
     expect(table.info('c14999', false)).toMatchObject({ level: 15_000, childCount: 0 });
+    expect(focusTargetInfo(snapshot, controller.getTarget('c5')!, false)).toEqual(
+      table.info('c5', false),
+    );
+    expect(focusTargetInfo(snapshot, controller.getTarget('c14999')!, false)).toEqual(
+      table.info('c14999', false),
+    );
   });
 
   it.each([

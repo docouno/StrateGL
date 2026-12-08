@@ -783,6 +783,12 @@ it('patches hover and focus highlights incrementally with large selections', () 
   expect(() => controlled.sync({ selection: Array<string>(1), hover: allNodes[4]! })).toThrow(
     RangeError,
   );
+  expect(() => controlled.sync({ selection: null as never, hover: allNodes[4]! })).toThrow(
+    RangeError,
+  );
+  expect(() =>
+    controlled.sync({ selection: { 0: allNodes[0]!, length: 1 } as never, hover: allNodes[4]! }),
+  ).toThrow(RangeError);
 
   const largeHostSelection = [...allNodes];
   controlled.sync({ selection: largeHostSelection, hover: null });
@@ -859,6 +865,7 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
     { ...snapshot, chunks: null as unknown as SceneSnapshot['chunks'] },
     { ...snapshot, chunks: undefined as unknown as SceneSnapshot['chunks'] },
     { ...snapshot, chunks: { length: 1e8 } as unknown as SceneSnapshot['chunks'] },
+    { ...snapshot, chunks: Array<SceneSnapshot['chunks'][number]>(1e8) },
   ];
   for (const invalid of invalidScenes) {
     expect(() => createInteractionController({ snapshot: invalid })).toThrow(RangeError);
