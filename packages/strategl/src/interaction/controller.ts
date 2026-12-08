@@ -162,6 +162,10 @@ export interface InteractionController {
 const mintedSelections = /* @__PURE__ */ new WeakSet<readonly string[]>();
 const EMPTY_SELECTION: readonly string[] = /* @__PURE__ */ Object.freeze([]);
 const EMPTY_SELECTION_SET: ReadonlySet<string> = /* @__PURE__ */ new Set();
+const EMPTY_PARSED_SELECTION = /* @__PURE__ */ Object.freeze({
+  ids: EMPTY_SELECTION,
+  set: EMPTY_SELECTION_SET,
+});
 
 function mintSelection(ids: string[]): readonly string[] {
   if (ids.length === 0) {
@@ -177,7 +181,7 @@ function readSelection(input: unknown): {
   readonly set: ReadonlySet<string>;
 } {
   if (input === EMPTY_SELECTION || (Array.isArray(input) && input.length === 0)) {
-    return { ids: EMPTY_SELECTION, set: EMPTY_SELECTION_SET };
+    return EMPTY_PARSED_SELECTION;
   }
   if (Array.isArray(input) && mintedSelections.has(input)) {
     const ids = input as readonly string[];
@@ -188,9 +192,7 @@ function readSelection(input: unknown): {
     check(typeof id === 'string' && id.length > 0, 'Invalid selection ID');
     set.add(id);
   });
-  return set.size === 0
-    ? { ids: EMPTY_SELECTION, set: EMPTY_SELECTION_SET }
-    : { ids: mintSelection([...set]), set };
+  return set.size === 0 ? EMPTY_PARSED_SELECTION : { ids: mintSelection([...set]), set };
 }
 
 function validateHover(id: unknown): asserts id is string | null {
@@ -270,9 +272,7 @@ export function createInteractionController(
   const initialSelection = ownedSelection !== undefined ? ownedSelection : defaultSelection;
   const initialHover = ownedHover !== undefined ? ownedHover : defaultHover;
   const parsedSelection =
-    initialSelection === undefined
-      ? { ids: EMPTY_SELECTION, set: EMPTY_SELECTION_SET }
-      : readSelection(initialSelection);
+    initialSelection === undefined ? EMPTY_PARSED_SELECTION : readSelection(initialSelection);
   let selection = parsedSelection.ids;
   let selectionSet = parsedSelection.set;
   let hoveredId = initialHover === undefined ? null : initialHover;
@@ -541,7 +541,7 @@ export function createInteractionController(
       const nextSel =
         syncedSelection === undefined ||
         syncedSelection === selection ||
-        (selection.length === 0 && Array.isArray(syncedSelection) && syncedSelection.length === 0)
+        (Array.isArray(syncedSelection) && sameArray(selection, syncedSelection))
           ? null
           : readSelection(syncedSelection);
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;

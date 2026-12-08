@@ -455,7 +455,18 @@ function compareHighlights(a: HighlightTarget, b: HighlightTarget): number {
 }
 
 export function sameArray<T>(a: readonly T[], b: readonly T[]): boolean {
-  return a === b || (a.length === b.length && a.every((value, i) => value === b[i]));
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function sameBounds(a: Bounds, b: Bounds): boolean {

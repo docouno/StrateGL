@@ -58,23 +58,29 @@ function depths(
 ): Map<string, number> {
   const result = new Map<string, number>();
   const chain: string[] = [];
-  const inChain = new Set<string>();
   for (const id of containers.keys()) {
     if (result.has(id)) {
       continue;
     }
     chain.length = 0;
-    inChain.clear();
     let cursor: string | null = id;
-    while (cursor !== null && !result.has(cursor)) {
-      if (!containers.has(cursor) || inChain.has(cursor)) {
+    let depth = -1;
+    while (cursor !== null) {
+      const existing = result.get(cursor);
+      if (existing !== undefined) {
+        if (existing === -1) {
+          throw new RangeError(`Invalid or cyclic ${context}: ${cursor}`);
+        }
+        depth = existing;
+        break;
+      }
+      if (!containers.has(cursor)) {
         throw new RangeError(`Invalid or cyclic ${context}: ${cursor}`);
       }
-      inChain.add(cursor);
+      result.set(cursor, -1);
       chain.push(cursor);
       cursor = parentOf(cursor);
     }
-    let depth = cursor === null ? -1 : result.get(cursor)!;
     for (let i = chain.length - 1; i >= 0; i--) {
       result.set(chain[i]!, ++depth);
     }
@@ -280,6 +286,7 @@ export function validateSceneSnapshot(
   if (collectTargets) {
     check(totalTargets <= 0xffffffff, 'Too many interaction targets');
   }
+  check(Array.isArray(snapshot.chunks), 'Expected an array for snapshot chunks');
   const totalEntities = snapshot.nodes.length + snapshot.landmarks.length;
   const entityChunks = collectTargets ? new Uint32Array(totalEntities) : null;
   const entityRows = collectTargets ? new Uint32Array(totalEntities) : null;

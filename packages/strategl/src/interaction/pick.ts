@@ -700,19 +700,34 @@ function objectHit(
     ov + (camera.centerV - ov + scratch.rayV + ISO_HEIGHT * z),
     z,
   );
-  const base = {
-    id: entity.id,
-    geometryRevision: snapshot.geometryRevision,
-    containerId: entity.containerId,
-    fragmentId,
-    fragmentIndex,
-    address,
-    worldPoint: point,
-    ...(scratch.bestFace !== undefined ? { face: scratch.bestFace } : undefined),
-  };
-  return kind === 'nodes'
-    ? { kind: 'node', ...base }
-    : { kind: 'landmark', landmarkKind: snapshot.landmarks[entityIndex]!.kind, ...base };
+  const face = scratch.bestFace;
+  const hit: PickResult =
+    kind === 'nodes'
+      ? {
+          kind: 'node',
+          id: entity.id,
+          geometryRevision: snapshot.geometryRevision,
+          containerId: entity.containerId,
+          fragmentId,
+          fragmentIndex,
+          address,
+          worldPoint: point,
+        }
+      : {
+          kind: 'landmark',
+          id: entity.id,
+          geometryRevision: snapshot.geometryRevision,
+          landmarkKind: snapshot.landmarks[entityIndex]!.kind,
+          containerId: entity.containerId,
+          fragmentId,
+          fragmentIndex,
+          address,
+          worldPoint: point,
+        };
+  if (face !== undefined) {
+    (hit as { face?: PickFace }).face = face;
+  }
+  return hit;
 }
 
 /** Resolve one CSS-pixel point synchronously against the visible Assembly geometry. */

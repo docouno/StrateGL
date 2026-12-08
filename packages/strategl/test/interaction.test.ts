@@ -772,6 +772,29 @@ it('patches hover and focus highlights incrementally with large selections', () 
   controlled.sync({ selection: proposed!, hover: allNodes[2]! });
   expect(controlled.selection).toBe(proposed);
   expect(controlled.hoveredId).toBe(allNodes[2]);
+
+  // Host-owned equal selection arrays (e.g. React state) must reuse the internal frozen selection
+  // and incremental highlight patching without aliasing caller memory or bypassing validation.
+  const hostCopy = [allNodes[0]!];
+  controlled.sync({ selection: hostCopy, hover: allNodes[3]! });
+  expect(controlled.selection).toBe(proposed);
+  hostCopy[0] = allNodes[4]!;
+  expect(controlled.selection).toEqual([allNodes[0]!]);
+  expect(() => controlled.sync({ selection: Array<string>(1), hover: allNodes[4]! })).toThrow(
+    RangeError,
+  );
+
+  const largeHostSelection = [...allNodes];
+  controlled.sync({ selection: largeHostSelection, hover: null });
+  const largeSelectionRef = controlled.selection;
+  const largeUntouched = controlled.getHighlights()[2_500]!;
+  const syncBefore = performance.now();
+  for (let i = 0; i < 200; i++) {
+    controlled.sync({ selection: largeHostSelection, hover: allNodes[i % 100]! });
+  }
+  expect(performance.now() - syncBefore).toBeLessThan(100);
+  expect(controlled.selection).toBe(largeSelectionRef);
+  expect(controlled.getHighlights()[2_500]).toBe(largeUntouched);
 });
 
 it('validates runtime arguments and scene geometry without a partial commit', () => {
@@ -833,8 +856,12 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
     { ...snapshot, fragments: [] },
     { ...snapshot, containers: [{ id: 'root', parentId: 'root' }] },
     { ...snapshot, nodes: [{ ...snapshot.nodes[0]!, id: 'root' }] },
+    { ...snapshot, chunks: null as unknown as SceneSnapshot['chunks'] },
+    { ...snapshot, chunks: undefined as unknown as SceneSnapshot['chunks'] },
+    { ...snapshot, chunks: { length: 1e8 } as unknown as SceneSnapshot['chunks'] },
   ];
   for (const invalid of invalidScenes) {
+    expect(() => createInteractionController({ snapshot: invalid })).toThrow(RangeError);
     expect(() => controller.setScene(invalid)).toThrow(RangeError);
   }
   const before = controller.selection;

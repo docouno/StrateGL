@@ -514,19 +514,17 @@ describe('spatial index', () => {
       new Uint32Array(buffer, byte, 1)[0] = value;
       eagerInvalid.push({ ...source, buffer });
     }
-    // Header tree-size invariants (chunkNodes/Levels, fragmentNodes/Levels) are rejected eagerly in O(1),
-    // even when total byteLength matches payloadBytes(counts) and even on getTransferList().
+    // Chunk-only header forgery (invalid chunkNodes/Levels = 1, valid fragmentNodes/Levels = 0)
+    // must be rejected eagerly in O(1) without masking via fragment tree counts, even on getTransferList().
     const emptyBuf = buildSpatialIndex(packScene(emptyScene()));
-    const forgedEmptyBuf = new ArrayBuffer(168);
-    const forgedHeader = new Uint32Array(forgedEmptyBuf, 0, 16);
-    forgedHeader.set(new Uint32Array(emptyBuf.buffer, 0, 16));
-    forgedHeader[6] = 1; // chunkNodes = 1 for chunkCount = 0
-    forgedHeader[7] = 1; // chunkLevels = 1 for chunkCount = 0
-    forgedHeader[10] = 1; // fragmentNodes = 1 for fragmentCount = 0
-    forgedHeader[11] = 1; // fragmentLevels = 1 for fragmentCount = 0
-    const forgedEmptyIndex: SpatialIndex = { ...emptyBuf, buffer: forgedEmptyBuf };
-    expect(() => queryFrustumChunks(forgedEmptyIndex, plan)).toThrow(RangeError);
-    expect(() => getTransferList(forgedEmptyIndex)).toThrow(RangeError);
+    const forgedChunkOnlyBuf = new ArrayBuffer(128);
+    const forgedChunkHeader = new Uint32Array(forgedChunkOnlyBuf, 0, 16);
+    forgedChunkHeader.set(new Uint32Array(emptyBuf.buffer, 0, 16));
+    forgedChunkHeader[6] = 1; // chunkNodes = 1 for chunkCount = 0
+    forgedChunkHeader[7] = 1; // chunkLevels = 1 for chunkCount = 0
+    const forgedChunkOnlyIndex: SpatialIndex = { ...emptyBuf, buffer: forgedChunkOnlyBuf };
+    expect(() => queryFrustumChunks(forgedChunkOnlyIndex, plan)).toThrow(RangeError);
+    expect(() => getTransferList(forgedChunkOnlyIndex)).toThrow(RangeError);
 
     // Fragment-only header forgery (valid chunkNodes/Levels = 0, invalid fragmentNodes/Levels = 1)
     // must also be rejected eagerly in O(1) without masking via chunk tree counts.
