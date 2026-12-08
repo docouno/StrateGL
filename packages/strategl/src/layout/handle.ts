@@ -1,6 +1,12 @@
-import { check, forEachDense, intrinsicGetter, isPlainObject } from '../guards.js';
+import {
+  check,
+  forEachDense,
+  intrinsicGetter,
+  isPlainObject,
+  typedArrayBuffer,
+} from '../guards.js';
 import { checkAttribute, readAttribute } from './attributes.js';
-import { hasGroundColumnTypes, hasObjectColumnTypes, hasSectionColumnTypes } from './columns.js';
+import { collectTableBuffers } from './columns.js';
 import type { Scalar } from './model.js';
 import type { Chunk, SceneSnapshot } from './snapshot.js';
 import { decodeSpatialIndex, type SpatialIndex } from './spatial-index.js';
@@ -38,35 +44,22 @@ export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffe
     const tree = decodeSpatialIndex(value as unknown as SpatialIndex);
     return [tree.chunkTreeBoxes.buffer as ArrayBuffer];
   }
+  const chunks = value.chunks;
   check(
-    value.schemaVersion === 1 && Array.isArray(value.chunks),
+    value.schemaVersion === 1 && Array.isArray(chunks),
     'Expected a SceneSnapshot or SpatialIndex',
   );
   const buffers = new Set<ArrayBuffer>();
-  forEachDense(value.chunks, 'snapshot chunks', (raw) => {
+  forEachDense(chunks, 'snapshot chunks', (raw) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
-    const chunk = raw as unknown as Chunk;
-    check(
-      hasValidOrigin(chunk.origin) &&
-        hasObjectColumnTypes(chunk.nodes) &&
-        hasObjectColumnTypes(chunk.landmarks) &&
-        hasGroundColumnTypes(chunk.ground) &&
-        hasSectionColumnTypes(chunk.corridors) &&
-        hasSectionColumnTypes(chunk.edges),
-      'Invalid or detached snapshot chunk',
-    );
-    buffers.add(readAttachedBuffer(chunk.origin.buffer));
-    for (const table of [
-      chunk.nodes,
-      chunk.landmarks,
-      chunk.ground,
-      chunk.corridors,
-      chunk.edges,
-    ]) {
-      for (const column of Object.values(table)) {
-        buffers.add(readAttachedBuffer(column.buffer));
-      }
-    }
+    const origin = raw.origin;
+    check(hasValidOrigin(origin), 'Invalid or detached snapshot chunk');
+    buffers.add(readAttachedBuffer(typedArrayBuffer(origin)));
+    collectTableBuffers(raw.nodes, 'object', readAttachedBuffer, buffers);
+    collectTableBuffers(raw.landmarks, 'object', readAttachedBuffer, buffers);
+    collectTableBuffers(raw.ground, 'ground', readAttachedBuffer, buffers);
+    collectTableBuffers(raw.corridors, 'section', readAttachedBuffer, buffers);
+    collectTableBuffers(raw.edges, 'section', readAttachedBuffer, buffers);
   });
   return [...buffers];
 }
@@ -95,13 +88,14 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     const chunk = raw as unknown as Chunk;
-    if (!chunk.origin?.byteLength || arrayBufferDetached?.call(chunk.origin.buffer)) {
+    const origin = chunk.origin;
+    if (!origin?.byteLength) {
       throw new Error('Cannot open a transferred snapshot');
     }
-    readAttachedBuffer(chunk.origin.buffer);
+    readAttachedBuffer(origin.buffer);
     for (const kind of ['nodes', 'landmarks'] as const) {
       const ids = chunk[kind]?.entityIndex;
-      if (!ids || arrayBufferDetached?.call(ids.buffer)) {
+      if (!ids) {
         throw new Error('Cannot open a transferred snapshot');
       }
       readAttachedBuffer(ids.buffer);
@@ -121,7 +115,10 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
       if (!chunk.origin.byteLength) {
         throw new Error('Cannot patch a transferred snapshot');
       }
-      const entityIndex = chunk[address.kind].entityIndex[address.row]!;
+      const entityIndex = chunk[address.kind].entityIndex[address.row];
+      if (entityIndex === undefined) {
+        throw new Error('Cannot patch a transferred snapshot');
+      }
       const attrs = snapshot[address.kind][entityIndex]!.attributes;
       if (readAttribute(attrs, key) === value) {
         return null;

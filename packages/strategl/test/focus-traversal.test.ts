@@ -922,26 +922,62 @@ describe('focus traversal', () => {
       bigManyTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 10, centerV: 1 }),
     ).toBe('b-0');
 
-    // Empty container subtree (nested empty containers only) skips entityTree in O(1) and stays put.
+    // Empty container subtrees skip entityTree cleanly while populated subtrees propagate
+    // subtreeHasEntities = 1 across both loop-closed (mid) and flush-closed (outer) 0-direct-entity ancestors.
     const emptySubtreeSnap = packScene({
       ...scene([
         { id: 'outer', parentId: null },
+        { id: 'mid', parentId: 'outer' },
+        { id: 'populated', parentId: 'mid' },
         { id: 'empty-parent', parentId: 'outer' },
         { id: 'empty-child', parentId: 'empty-parent' },
-        { id: 'populated', parentId: 'outer' },
       ]),
       fragments: [
-        fragment({ id: 'outer', parentId: null }, 0, 0, 20, 20),
-        fragment({ id: 'empty-parent', parentId: 'outer' }, 10, 0, 4, 4),
-        fragment({ id: 'empty-child', parentId: 'empty-parent' }, 11, 1, 2, 2),
-        fragment({ id: 'populated', parentId: 'outer' }, 0, 0, 4, 4),
+        fragment({ id: 'outer', parentId: null }, 9, -1, 2, 2),
+        fragment({ id: 'mid', parentId: 'outer' }, 1, -1, 2, 2),
+        fragment({ id: 'populated', parentId: 'mid' }, 1, -1, 2, 2),
+        fragment({ id: 'empty-parent', parentId: 'outer' }, 17, -1, 2, 2),
+        fragment({ id: 'empty-child', parentId: 'empty-parent' }, 17, -1, 2, 2),
       ],
       nodes: [{ id: 'pop-n', containerId: 'populated', footprint: [1, 1] }],
-      placements: [place('pop-n', 'ground-populated', 1, 1)],
+      placements: [place('pop-n', 'ground-populated', 2, 10)],
     });
     const emptySubtreeTable = buildFocusTraversal(buildTargetIndex(emptySubtreeSnap));
-    expect(emptySubtreeTable.byDirection('empty-parent', 'ArrowRight', plan)).toBe('empty-parent');
-    expect(emptySubtreeTable.byDirection('outer', 'ArrowRight', plan)).toBe('empty-parent');
+    // All containers share center v = 0, so ArrowDown finds no container and must test subtreeHasEntities.
+    expect(emptySubtreeTable.byDirection('outer', 'ArrowDown', plan)).toBe('pop-n');
+    expect(emptySubtreeTable.byDirection('mid', 'ArrowDown', plan)).toBe('pop-n');
+    expect(emptySubtreeTable.byDirection('empty-parent', 'ArrowDown', plan)).toBe('empty-parent');
+    expect(emptySubtreeTable.byDirection('empty-child', 'ArrowDown', plan)).toBe('empty-child');
+
+    // Empty nested subtree sitting spatially inside a >= 64-entity Hilbert R-Tree stays put cleanly.
+    const populated64Nodes = Array.from({ length: 64 }, (_, i) => ({
+      id: `p64-${i}`,
+      containerId: 'pop-64',
+      footprint: [1, 1] as const,
+    }));
+    const emptyInHilbertSnap = packScene({
+      ...scene([
+        { id: 'outer-64', parentId: null },
+        { id: 'pop-64', parentId: 'outer-64' },
+        { id: 'empty-hilbert', parentId: 'outer-64' },
+        { id: 'empty-hilbert-leaf', parentId: 'empty-hilbert' },
+      ]),
+      fragments: [
+        fragment({ id: 'outer-64', parentId: null }, 7, -1, 2, 2),
+        fragment({ id: 'pop-64', parentId: 'outer-64' }, 0, -1, 2, 2),
+        fragment({ id: 'empty-hilbert', parentId: 'outer-64' }, 8, -1, 2, 2),
+        fragment({ id: 'empty-hilbert-leaf', parentId: 'empty-hilbert' }, 8, -1, 2, 2),
+      ],
+      nodes: populated64Nodes,
+      placements: populated64Nodes.map((n, i) =>
+        place(n.id, 'ground-pop-64', (i % 8) * 2, 6 + Math.floor(i / 8) * 2),
+      ),
+    });
+    const emptyInHilbertTable = buildFocusTraversal(buildTargetIndex(emptyInHilbertSnap));
+    expect(emptyInHilbertTable.byDirection('empty-hilbert', 'ArrowDown', plan)).toBe(
+      'empty-hilbert',
+    );
+    expect(emptyInHilbertTable.byDirection('outer-64', 'ArrowDown', plan)).toMatch(/^p64-/);
   });
 
   it('measures a one-time 10,000-node build separately from warmed directional steps', () => {

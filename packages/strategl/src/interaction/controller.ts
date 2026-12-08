@@ -301,7 +301,7 @@ export function createInteractionController(
   if (!hoverControlled && hoveredId !== null) {
     requireTarget(index, hoveredId);
   }
-  let hoveredTarget = targetFor(index, hoveredId);
+  let hoveredTarget = onHoverChange === undefined ? null : targetFor(index, hoveredId);
   let focusedTarget: InteractionTarget | null = null;
   let highlightState: HighlightState = buildHighlights(index, selection, hoveredId, focusedId);
   let highlightRevision = 0;
@@ -315,10 +315,8 @@ export function createInteractionController(
   let drainError: unknown;
   const bgPoint: WorldPoint = { u: 0, v: 0, z: 0 };
 
-  function enqueue<Event>(callback: ((event: Event) => void) | undefined, event: Event): void {
-    if (callback !== undefined) {
-      eventQueue.push(() => callback(event));
-    }
+  function enqueue<Event>(callback: (event: Event) => void, event: Event): void {
+    eventQueue.push(() => callback(event));
   }
 
   function runDrained(fn: () => void): void {
@@ -425,9 +423,17 @@ export function createInteractionController(
     }
 
     const nextHoveredTarget =
-      sceneChanged || hoverChanged ? targetFor(nextIndex, nextHover) : hoveredTarget;
+      onHoverChange === undefined
+        ? null
+        : sceneChanged || hoverChanged
+          ? targetFor(nextIndex, nextHover)
+          : hoveredTarget;
     const nextFocusedTarget =
-      sceneChanged || focusChanged ? targetFor(nextIndex, nextFocus) : focusedTarget;
+      onFocusChange === undefined
+        ? null
+        : sceneChanged || focusChanged
+          ? targetFor(nextIndex, nextFocus)
+          : focusedTarget;
     check(
       !highlightsChanged || highlightRevision < Number.MAX_SAFE_INTEGER,
       'Interaction highlight revision exhausted',
@@ -475,7 +481,7 @@ export function createInteractionController(
   ): void {
     const previous = selection;
     const next = id === null ? EMPTY_SELECTION : selectId(selection, selectionSet, id, mode);
-    if (next === previous || sameArray(previous, next)) {
+    if (next === previous) {
       return;
     }
     const target = onSelectionChange === undefined ? null : targetFor(index, id);
@@ -490,7 +496,9 @@ export function createInteractionController(
       }
       commit(index, next, hoveredId, focusedId, undefined, knownDelta);
     }
-    enqueue(onSelectionChange, { previous, next, target, hit, mode, source });
+    if (onSelectionChange !== undefined) {
+      enqueue(onSelectionChange, { previous, next, target, hit, mode, source });
+    }
   }
 
   function changeHover(
@@ -510,7 +518,9 @@ export function createInteractionController(
       commit(index, selection, nextId, focusedId);
       next = hoveredTarget;
     }
-    enqueue(onHoverChange, { previousId, previous, next, hit, source });
+    if (onHoverChange !== undefined) {
+      enqueue(onHoverChange, { previousId, previous, next, hit, source });
+    }
     drain();
   }
 
@@ -561,7 +571,7 @@ export function createInteractionController(
         if (clearRequested) {
           changeSelection(null, mode, source, hit);
         }
-        if (worldPoint !== null) {
+        if (onBackgroundClick !== undefined && worldPoint !== null) {
           enqueue(onBackgroundClick, {
             worldPoint,
             previousSelection,
@@ -603,7 +613,9 @@ export function createInteractionController(
       }
       const previous = focusedTarget;
       commit(index, selection, hoveredId, id);
-      enqueue(onFocusChange, { previous, next: focusedTarget, source });
+      if (onFocusChange !== undefined) {
+        enqueue(onFocusChange, { previous, next: focusedTarget, source });
+      }
       drain();
     },
     sync(state) {
@@ -646,7 +658,7 @@ export function createInteractionController(
       const nextFocus = knownId(nextIndex, focusedId);
 
       commit(nextIndex, nextSelection, nextHover, nextFocus);
-      if (previousHoverId !== hoveredId) {
+      if (previousHoverId !== hoveredId && onHoverChange !== undefined) {
         enqueue(onHoverChange, {
           previousId: previousHoverId,
           previous: previousHover,
@@ -655,7 +667,7 @@ export function createInteractionController(
           source: 'scene',
         });
       }
-      if (previousSelection !== selection) {
+      if (previousSelection !== selection && onSelectionChange !== undefined) {
         enqueue(onSelectionChange, {
           previous: previousSelection,
           next: selection,
@@ -665,7 +677,7 @@ export function createInteractionController(
           source: 'scene',
         });
       }
-      if (previousFocusId !== focusedId) {
+      if (previousFocusId !== focusedId && onFocusChange !== undefined) {
         enqueue(onFocusChange, {
           previous: previousFocus,
           next: focusedTarget,

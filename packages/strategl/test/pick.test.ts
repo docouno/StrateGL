@@ -775,6 +775,120 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     id: 'root',
     worldPoint: { u: 2 ** 971, v: 0, z: 0 },
   });
+
+  // 9. Fall back to (ray - origin) + center when both (center - origin) and fl(center + ray) - origin overflow.
+  const tripleGroupFragSnap = makeFragmentOnlySnap(
+    -(2 ** 1023 - 5 * 2 ** 970),
+    -1,
+    Number.MAX_VALUE,
+    2,
+  );
+  expect(
+    pick({
+      snapshot: tripleGroupFragSnap,
+      index: buildSpatialIndex(tripleGroupFragSnap),
+      camera: {
+        mode: 'plan',
+        centerU: 2 ** 1023 + 2 * 2 ** 971,
+        centerV: 0,
+        zoom: 1,
+        widthCss: 2,
+        heightCss: 2,
+      },
+      world,
+      xCss: -(2 ** 970),
+      yCss: 1,
+    }),
+  ).toMatchObject({
+    kind: 'container',
+    id: 'root',
+    worldPoint: { u: 2 ** 1023 + 2 * 2 ** 971, v: 0, z: 0 },
+  });
+
+  // 10. Camera properties are read once and cached against reentrant mutation inside custom world.resolve().
+  const reentrantSnap = packScene(placed([{ id: 'n', u: 0, v: 0, height: 2 }]));
+  const reentrantIndex = buildSpatialIndex(reentrantSnap);
+  const baseCamera = createViewportCamera({
+    mode: 'isometric',
+    centerU: 0.5,
+    centerV: 0.5,
+    zoom: 64,
+    widthCss: 400,
+    heightCss: 300,
+  });
+  const baseHit = pick({
+    snapshot: reentrantSnap,
+    index: reentrantIndex,
+    camera: baseCamera,
+    world,
+    ...projected(baseCamera, 0.5, 0.5, 2),
+  });
+  let panned = false;
+  const mutatingWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      if (!panned) {
+        panned = true;
+        baseCamera.panBy(5000, 5000);
+      }
+      return world.resolve(request);
+    },
+  };
+  const pt = projected(baseCamera, 0.5, 0.5, 2);
+  const reentrantHit = pick({
+    snapshot: reentrantSnap,
+    index: reentrantIndex,
+    camera: baseCamera,
+    world: mutatingWorld,
+    ...pt,
+  });
+  expect(panned).toBe(true);
+  expect(reentrantHit).toEqual(baseHit);
+
+  const camCounts = { mode: 0, centerU: 0, centerV: 0, zoom: 0, widthCss: 0, heightCss: 0 };
+  const countedCam = {
+    get mode(): 'isometric' {
+      camCounts.mode++;
+      return 'isometric';
+    },
+    get centerU() {
+      camCounts.centerU++;
+      return 0.5;
+    },
+    get centerV() {
+      camCounts.centerV++;
+      return 0.5;
+    },
+    get zoom() {
+      camCounts.zoom++;
+      return 64;
+    },
+    get widthCss() {
+      camCounts.widthCss++;
+      return 400;
+    },
+    get heightCss() {
+      camCounts.heightCss++;
+      return 300;
+    },
+  };
+  expect(
+    pick({
+      snapshot: reentrantSnap,
+      index: reentrantIndex,
+      camera: countedCam,
+      world,
+      ...pt,
+    }),
+  ).toEqual(baseHit);
+  expect(camCounts).toEqual({
+    mode: 1,
+    centerU: 1,
+    centerV: 1,
+    zoom: 1,
+    widthCss: 1,
+    heightCss: 1,
+  });
 });
 
 it.each(['isometric', 'plan'] as const)(

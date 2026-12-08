@@ -2,7 +2,7 @@ import { check, isPlainObject } from '../guards.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
 import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
-import type { InteractionController } from './controller.js';
+import type { InteractionController, InteractionTarget } from './controller.js';
 import {
   buildFocusTraversal,
   focusTargetInfo,
@@ -69,8 +69,26 @@ const entryAttributes = [
 const defaultName = 'Spatial graph';
 const LAZY_SCAN_ENTITY_LIMIT = 1024;
 const LAZY_SCAN_CHUNK_SPAN_LIMIT = 16;
-const LAZY_SCAN_FALLBACK_LIMIT = 4;
 let nextTreeId = 0;
+
+function estimateFallbackScanWork(targetIndex: TargetIndex, target: InteractionTarget): number {
+  let work = targetIndex.containerCount;
+  if (target.kind === 'container' || work > LAZY_SCAN_ENTITY_LIMIT) {
+    return work;
+  }
+  const minChunk = targetIndex.fragmentMinChunk[target.fragmentIndex]!;
+  const maxChunk = targetIndex.fragmentMaxChunk[target.fragmentIndex]!;
+  if (maxChunk - minChunk > LAZY_SCAN_CHUNK_SPAN_LIMIT) {
+    return LAZY_SCAN_ENTITY_LIMIT + 1;
+  }
+  for (let ci = minChunk; ci <= maxChunk; ci++) {
+    work += targetIndex.chunkNodeCounts[ci]! + targetIndex.chunkLandmarkCounts[ci]!;
+    if (work > LAZY_SCAN_ENTITY_LIMIT) {
+      return work;
+    }
+  }
+  return work;
+}
 
 function validateOptions(options: AccessibilityOptions): void {
   check(isPlainObject(options), 'Expected accessibility options');
@@ -313,7 +331,7 @@ export function attachAccessibility(
   let focusedTarget: FocusTargetInfo | null = null;
   let traversal: FocusTraversal | undefined;
   let fallbackIndex: TargetIndex | undefined;
-  let fallbackInfoCalls = 0;
+  let fallbackScanWork = 0;
   let refreshing = false;
   let refreshPending = false;
 
@@ -371,10 +389,18 @@ export function attachAccessibility(
   }
 
   function table(): FocusTraversal {
+    const currentSnapshot = controller.snapshot;
+    if (currentSnapshot !== snapshot) {
+      return buildFocusTraversal(targetIndexFor(currentSnapshot));
+    }
     return (traversal ??= buildFocusTraversal(targetIndexFor(snapshot)));
   }
 
-  function resolveTargetInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
+  function resolveTargetInfo(
+    targetId: string,
+    selected: boolean,
+    resolvedTarget?: InteractionTarget,
+  ): FocusTargetInfo | null {
     const currentSnapshot = controller.snapshot;
     if (currentSnapshot === snapshot) {
       if (focusedTarget !== null && focusedTarget.id === targetId) {
@@ -386,25 +412,22 @@ export function attachAccessibility(
         return traversal.info(targetId, selected);
       }
     }
-    const target = controller.getTarget(targetId);
+    const target = resolvedTarget ?? controller.getTarget(targetId);
     if (target === null) {
       return null;
     }
     const targetIndex = targetIndexFor(currentSnapshot);
-    if (
-      currentSnapshot === snapshot &&
-      (fallbackInfoCalls >= LAZY_SCAN_FALLBACK_LIMIT ||
-        targetIndex.containerCount > LAZY_SCAN_ENTITY_LIMIT ||
-        (target.kind !== 'container' &&
-          (targetIndex.fragmentEntityCounts[target.fragmentIndex]! > LAZY_SCAN_ENTITY_LIMIT ||
-            targetIndex.fragmentMaxChunk[target.fragmentIndex]! -
-              targetIndex.fragmentMinChunk[target.fragmentIndex]! >
-              LAZY_SCAN_CHUNK_SPAN_LIMIT)))
-    ) {
-      return table().info(targetId, selected);
-    }
     if (currentSnapshot === snapshot) {
-      fallbackInfoCalls++;
+      const callWork = estimateFallbackScanWork(targetIndex, target);
+      const totalTargets =
+        targetIndex.containerCount + targetIndex.nodeCount + currentSnapshot.landmarks.length;
+      if (
+        callWork > LAZY_SCAN_ENTITY_LIMIT ||
+        fallbackScanWork + callWork >= Math.max(LAZY_SCAN_ENTITY_LIMIT, totalTargets)
+      ) {
+        return table().info(targetId, selected);
+      }
+      fallbackScanWork += callWork;
     }
     return focusTargetInfo(targetIndex, target, selected);
   }
@@ -444,6 +467,7 @@ export function attachAccessibility(
           childCount: 0,
         };
       }
+      return resolveTargetInfo(targetId, selected, target);
     }
     return resolveTargetInfo(targetId, selected);
   }
@@ -534,7 +558,7 @@ export function attachAccessibility(
       snapshot = nextSnapshot;
       traversal = undefined;
       fallbackIndex = undefined;
-      fallbackInfoCalls = 0;
+      fallbackScanWork = 0;
     }
     if (sceneChanged || focusChanged) {
       focusedTarget = null;
@@ -670,11 +694,19 @@ export function attachAccessibility(
           event.preventDefault();
           if (!repeat) {
             const toggle = ctrlKey || shiftKey;
+            const liveSelection = controller.selection;
+            const isSelected =
+              liveSelection === selection
+                ? selectedIds.has(currentFocus)
+                : liveSelection.includes(currentFocus);
             if (!toggle) {
-              if (selectedIds.size !== 1 || !selectedIds.has(currentFocus)) {
+              const soleSelected =
+                isSelected &&
+                (liveSelection === selection ? selectedIds.size === 1 : liveSelection.length === 1);
+              if (!soleSelected) {
                 pending = { kind: 'replace', targetId: currentFocus };
               }
-            } else if (selectedIds.has(currentFocus)) {
+            } else if (isSelected) {
               pending = { kind: 'toggle-off', targetId: currentFocus };
             }
             try {

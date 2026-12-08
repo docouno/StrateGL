@@ -54,27 +54,48 @@ export type CameraView = Pick<
   'mode' | 'centerU' | 'centerV' | 'zoom' | 'widthCss' | 'heightCss'
 >;
 
-/** The projection scale consumed by rendering and spatial queries. */
-export function validateCameraView(camera: CameraView): number {
+export interface ReadCameraView {
+  mode: ViewMode;
+  centerU: number;
+  centerV: number;
+  planZoom: number;
+  widthCss: number;
+  heightCss: number;
+}
+
+/** Reads and validates a CameraView once into a reusable scratch record. */
+export function readCameraView(camera: CameraView, out: ReadCameraView): void {
+  if (camera === null || typeof camera !== 'object') {
+    throw new RangeError('Invalid camera view');
+  }
+  const mode = camera.mode;
+  const centerU = camera.centerU;
+  const centerV = camera.centerV;
+  const zoom = camera.zoom;
+  const widthCss = camera.widthCss;
+  const heightCss = camera.heightCss;
   if (
-    camera === null ||
-    typeof camera !== 'object' ||
-    (camera.mode !== 'isometric' && camera.mode !== 'plan') ||
-    !Number.isFinite(camera.centerU) ||
-    !Number.isFinite(camera.centerV) ||
-    !Number.isFinite(camera.zoom) ||
-    !Number.isFinite(camera.widthCss) ||
-    !Number.isFinite(camera.heightCss) ||
-    camera.widthCss < 0 ||
-    camera.heightCss < 0
+    (mode !== 'isometric' && mode !== 'plan') ||
+    !Number.isFinite(centerU) ||
+    !Number.isFinite(centerV) ||
+    !Number.isFinite(zoom) ||
+    !Number.isFinite(widthCss) ||
+    !Number.isFinite(heightCss) ||
+    widthCss < 0 ||
+    heightCss < 0
   ) {
     throw new RangeError('Invalid camera view');
   }
-  const planZoom = camera.mode === 'plan' ? camera.zoom : camera.zoom * 0.5;
+  const planZoom = mode === 'plan' ? zoom : zoom * 0.5;
   if (!(planZoom > 0)) {
     throw new RangeError('Expected positive camera scale');
   }
-  return planZoom;
+  out.mode = mode;
+  out.centerU = centerU;
+  out.centerV = centerV;
+  out.planZoom = planZoom;
+  out.widthCss = widthCss;
+  out.heightCss = heightCss;
 }
 
 const MIN_PLAN = 1 / 256;

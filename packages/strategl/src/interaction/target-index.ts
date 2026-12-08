@@ -1,5 +1,5 @@
 import { check, isPlainObject } from '../guards.js';
-import { hasObjectColumnLengths, type ObjectColumns } from '../layout/columns.js';
+import { hasObjectColumns, type ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { hasValidOrigin, validateSceneSnapshot } from '../layout/validate-snapshot.js';
@@ -134,7 +134,7 @@ function assertChunkTableAttached(index: TargetIndex, key: number): void {
   const columns = isLandmark ? chunk.landmarks : chunk.nodes;
   const expected = (isLandmark ? index.chunkLandmarkCounts : index.chunkNodeCounts)[ci]!;
   check(
-    hasValidOrigin(chunk.origin) && hasObjectColumnLengths(columns, expected),
+    hasValidOrigin(chunk.origin) && hasObjectColumns(columns, expected),
     'Interaction snapshot has detached geometry',
   );
 }
@@ -143,8 +143,8 @@ export function assertChunkAttached(index: TargetIndex, ci: number): void {
   const chunk = index.snapshot.chunks[ci]!;
   check(
     hasValidOrigin(chunk.origin) &&
-      hasObjectColumnLengths(chunk.nodes, index.chunkNodeCounts[ci]!) &&
-      hasObjectColumnLengths(chunk.landmarks, index.chunkLandmarkCounts[ci]!),
+      hasObjectColumns(chunk.nodes, index.chunkNodeCounts[ci]!) &&
+      hasObjectColumns(chunk.landmarks, index.chunkLandmarkCounts[ci]!),
     'Interaction snapshot has detached geometry',
   );
 }
@@ -155,29 +155,35 @@ export function assertAttached(index: TargetIndex): void {
   }
 }
 
+function assertEntityChunkAttached(index: TargetIndex, slot: number): void {
+  const ci = index.entityChunks[slot - index.containerCount]!;
+  const kind = entityTable(index, slot);
+  const chunk = index.snapshot.chunks[ci]!;
+  const expected = (kind === 'nodes' ? index.chunkNodeCounts : index.chunkLandmarkCounts)[ci]!;
+  check(
+    hasValidOrigin(chunk.origin) && hasObjectColumns(chunk[kind], expected),
+    'Interaction target has detached geometry',
+  );
+}
+
 function readEntityChunk(
   index: TargetIndex,
   slot: number,
 ): { chunk: Chunk; ci: number; kind: RowAddress['kind']; row: number; columns: ObjectColumns } {
+  assertEntityChunkAttached(index, slot);
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const kind = entityTable(index, slot);
   const chunk = index.snapshot.chunks[ci]!;
-  const columns = chunk[kind];
-  const expected = (kind === 'nodes' ? index.chunkNodeCounts : index.chunkLandmarkCounts)[ci]!;
-  check(
-    hasValidOrigin(chunk.origin) && hasObjectColumnLengths(columns, expected),
-    'Interaction target has detached geometry',
-  );
-  return { chunk, ci, kind, row, columns };
+  return { chunk, ci, kind, row, columns: chunk[kind] };
 }
 
 export function requireTarget(index: TargetIndex, id: string): void {
   const slot = index.slots.get(id);
   check(slot !== undefined, 'Unknown interaction target');
   if (!isContainerSlot(index, slot)) {
-    readEntityChunk(index, slot);
+    assertEntityChunkAttached(index, slot);
   }
 }
 
@@ -315,19 +321,26 @@ export function validateHit(
   const nodeMatch = kind === 'node' && isNodeSlot(index, slot);
   const landmarkMatch =
     kind === 'landmark' && !isContainerSlot(index, slot) && !isNodeSlot(index, slot);
+  const address = hit.address;
+  const face = hit.face;
   check(
     (nodeMatch || landmarkMatch) &&
-      isPlainObject(hit.address) &&
-      (hit.face === undefined || hit.face === 'top' || hit.face === 'uMax' || hit.face === 'vMax'),
+      isPlainObject(address) &&
+      (face === undefined || face === 'top' || face === 'uMax' || face === 'vMax'),
     'Invalid pick entity, address, or face',
   );
-  const { ci, kind: table, row, columns } = readEntityChunk(index, slot);
+  assertEntityChunkAttached(index, slot);
+  const entityOffset = slot - index.containerCount;
+  const ci = index.entityChunks[entityOffset]!;
+  const row = index.entityRows[entityOffset]!;
+  const table = entityTable(index, slot);
+  const columns = snapshot.chunks[ci]![table];
   const fragmentIndex = columns.fragmentIndex[row]!;
   const fragment = snapshot.fragments[fragmentIndex]!;
   check(
-    hit.address.chunk === ci &&
-      hit.address.kind === table &&
-      hit.address.row === row &&
+    address.chunk === ci &&
+      address.kind === table &&
+      address.row === row &&
       hit.fragmentIndex === fragmentIndex &&
       hit.fragmentId === fragment.fragmentId &&
       hit.containerId === fragment.logicalContainerId &&
@@ -463,22 +476,25 @@ export function patchHighlights(
     }
   }
 
-  const dropKey =
-    chunkDelta === -1 && (current.selectionChunkCounts.get(chunkKey) ?? 0) <= 1 ? chunkKey : -1;
-  for (const key of current.selectionChunkCounts.keys()) {
-    if (key !== dropKey) {
-      assertChunkTableAttached(index, key);
+  if (current.selectionChunkCounts.size > 0) {
+    const dropKey =
+      chunkDelta === -1 && (current.selectionChunkCounts.get(chunkKey) ?? 0) <= 1 ? chunkKey : -1;
+    for (const key of current.selectionChunkCounts.keys()) {
+      if (key !== dropKey) {
+        assertChunkTableAttached(index, key);
+      }
     }
   }
-  if (chunkDelta === 1 && !current.selectionChunkCounts.has(chunkKey)) {
-    assertChunkTableAttached(index, chunkKey);
+  if (nextHover !== null) {
+    const slot = index.slots.get(nextHover);
+    if (slot !== undefined && !isContainerSlot(index, slot)) {
+      assertEntityChunkAttached(index, slot);
+    }
   }
-  for (const activeId of [nextHover, nextFocus]) {
-    if (activeId !== null) {
-      const slot = index.slots.get(activeId);
-      if (slot !== undefined && !isContainerSlot(index, slot)) {
-        readEntityChunk(index, slot);
-      }
+  if (nextFocus !== null && nextFocus !== nextHover) {
+    const slot = index.slots.get(nextFocus);
+    if (slot !== undefined && !isContainerSlot(index, slot)) {
+      assertEntityChunkAttached(index, slot);
     }
   }
 

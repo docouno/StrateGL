@@ -6,7 +6,7 @@ import {
   SPATIAL_NODE_SIZE,
   type SpatialIndex,
 } from '../layout/spatial-index.js';
-import { validateCameraView, type CameraView } from './camera.js';
+import { readCameraView, type CameraView, type ReadCameraView } from './camera.js';
 import { intersectsFrustum, upper } from './geometry.js';
 
 export interface FrustumQueryOptions {
@@ -16,6 +16,14 @@ export interface FrustumQueryOptions {
 
 // Two counters per level, with at most eight levels for 32-bit node offsets.
 const counters = new Uint32Array(16);
+const cameraScratch: ReadCameraView = {
+  mode: 'isometric',
+  centerU: 0,
+  centerV: 0,
+  planZoom: 1,
+  widthCss: 0,
+  heightCss: 0,
+};
 let sortScratch = new Uint32Array(0);
 let traversing = false;
 
@@ -64,20 +72,6 @@ function sortChunkIndices(result: number[], chunkCount: number, reentrant: boole
   }
 }
 
-function validateOptions(options: unknown): void {
-  if (options === undefined) {
-    return;
-  }
-  check(isPlainObject(options), 'Invalid frustum query options');
-  const { marginCss, out } = options;
-  check(
-    marginCss === undefined ||
-      (typeof marginCss === 'number' && Number.isFinite(marginCss) && marginCss >= 0),
-    'Invalid frustum margin',
-  );
-  check(out === undefined || Array.isArray(out), 'Expected a frustum output array');
-}
-
 export function queryFrustumChunks(
   index: SpatialIndex,
   camera: CameraView,
@@ -85,10 +79,25 @@ export function queryFrustumChunks(
 ): number[] {
   const tree = decodeSpatialIndex(index);
   ensureChunkTreeValid(tree);
-  const planZoom = validateCameraView(camera);
-  validateOptions(options);
-  const { marginCss: margin = 0, out } = options ?? {};
-  const { mode, centerU, centerV, widthCss, heightCss } = camera;
+  readCameraView(camera, cameraScratch);
+  const { mode, centerU, centerV, planZoom, widthCss, heightCss } = cameraScratch;
+  let margin = 0;
+  let out: number[] | undefined;
+  if (options !== undefined) {
+    check(isPlainObject(options), 'Invalid frustum query options');
+    const rawMargin = options.marginCss;
+    const rawOut = options.out;
+    check(
+      rawMargin === undefined ||
+        (typeof rawMargin === 'number' && Number.isFinite(rawMargin) && rawMargin >= 0),
+      'Invalid frustum margin',
+    );
+    check(rawOut === undefined || Array.isArray(rawOut), 'Expected a frustum output array');
+    if (rawMargin !== undefined) {
+      margin = rawMargin;
+    }
+    out = rawOut;
+  }
   if (widthCss === 0 || heightCss === 0) {
     const result = out ?? [];
     result.length = 0;

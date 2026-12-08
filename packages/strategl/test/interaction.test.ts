@@ -499,6 +499,41 @@ it('services synchronous controlled commits before a background callback that th
     clearRequested: true,
     source: 'pointer',
   });
+
+  // 6. applyHoverHit reads entity hit.worldPoint, hit.address, and hit.face once.
+  const baseNodeHit = hitFor(singleReadCtrl, 'a');
+  if (baseNodeHit.kind !== 'node') {
+    throw new Error('Missing fixture node hit');
+  }
+  let nodeWpReads = 0;
+  let addressReads = 0;
+  let faceReads = 0;
+  const singleReadNodeHit: PickResult = {
+    kind: 'node',
+    id: baseNodeHit.id,
+    geometryRevision: baseNodeHit.geometryRevision,
+    containerId: baseNodeHit.containerId,
+    fragmentId: baseNodeHit.fragmentId,
+    fragmentIndex: baseNodeHit.fragmentIndex,
+    get address() {
+      addressReads++;
+      return baseNodeHit.address;
+    },
+    get worldPoint() {
+      nodeWpReads++;
+      return baseNodeHit.worldPoint;
+    },
+    get face() {
+      faceReads++;
+      return 'top' as const;
+    },
+  };
+  singleReadCtrl.applyHoverHit(singleReadNodeHit);
+  expect({ nodeWpReads, addressReads, faceReads }).toEqual({
+    nodeWpReads: 1,
+    addressReads: 1,
+    faceReads: 1,
+  });
 });
 
 it('keeps reentrant subscriber changes behind the already queued user event', () => {

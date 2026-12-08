@@ -52,11 +52,20 @@ export function intrinsicGetter<T, R>(
   return typeof getter === 'function' ? (getter as (this: T) => R) : undefined;
 }
 
+const typedArrayProto = /* @__PURE__ */ (() =>
+  Object.getPrototypeOf(Uint8Array.prototype) as object)();
+
 const typedArrayTag = /* @__PURE__ */ (() =>
-  intrinsicGetter<unknown, string | undefined>(
-    Object.getPrototypeOf(Uint8Array.prototype) as object,
-    Symbol.toStringTag,
-  )!)();
+  intrinsicGetter<unknown, string | undefined>(typedArrayProto, Symbol.toStringTag)!)();
+
+const typedArrayBufferGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<ArrayBufferView, ArrayBuffer>(typedArrayProto, 'buffer')!)();
+
+const typedArrayLengthGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'length')!)();
+
+const typedArrayByteLengthGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'byteLength')!)();
 
 interface TypedArrayTagMap {
   Uint8Array: Uint8Array;
@@ -71,4 +80,27 @@ export function isTypedArray<Tag extends keyof TypedArrayTagMap>(
   tag: Tag,
 ): value is TypedArrayTagMap[Tag] {
   return typedArrayTag.call(value) === tag;
+}
+
+export function typedArrayBuffer(value: ArrayBufferView): ArrayBuffer {
+  return typedArrayBufferGetter.call(value);
+}
+
+export function typedArrayLength(value: ArrayBufferView): number {
+  return typedArrayLengthGetter.call(value);
+}
+
+export function isTypedArrayWithLength<Tag extends keyof TypedArrayTagMap>(
+  value: unknown,
+  tag: Tag,
+  length: number,
+): value is TypedArrayTagMap[Tag] {
+  return (
+    typedArrayTag.call(value) === tag &&
+    typedArrayLengthGetter.call(value as ArrayBufferView) === length
+  );
+}
+
+export function typedArrayByteLength(value: ArrayBufferView): number {
+  return typedArrayByteLengthGetter.call(value);
 }

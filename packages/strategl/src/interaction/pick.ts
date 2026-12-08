@@ -1,5 +1,5 @@
 import { check, isPlainObject } from '../guards.js';
-import { hasObjectColumnLengths, hasObjectColumnTypes } from '../layout/columns.js';
+import { hasObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import {
@@ -12,7 +12,7 @@ import {
   type SpatialIndex,
 } from '../layout/spatial-index.js';
 import { hasValidOrigin } from '../layout/validate-snapshot.js';
-import { validateCameraView, type CameraView } from '../viewport/camera.js';
+import { readCameraView, type CameraView, type ReadCameraView } from '../viewport/camera.js';
 import { ISO_HEIGHT, lower, upper, type WorldPoint } from '../viewport/geometry.js';
 import {
   getFastSilhouetteResolver,
@@ -159,6 +159,8 @@ function createScratch() {
       scaleV: 1,
       scaleZ: 1,
     } satisfies SilhouetteView,
+    centerU: 0,
+    centerV: 0,
     rayU: 0,
     rayV: 0,
     rayULo: 0,
@@ -181,6 +183,14 @@ function createScratch() {
 
 type Scratch = ReturnType<typeof createScratch>;
 const sharedScratch: Scratch = /* @__PURE__ */ createScratch();
+const cameraScratch: ReadCameraView = {
+  mode: 'isometric',
+  centerU: 0,
+  centerV: 0,
+  planZoom: 1,
+  widthCss: 0,
+  heightCss: 0,
+};
 let scratchBusy = false;
 
 function finite(value: number, name: string): number {
@@ -223,10 +233,8 @@ function checkedChunk(snapshot: SceneSnapshot, tree: DecodedSpatialIndex, ci: nu
   if (!(
     hasChunkOrigin(chunk) &&
     chunk.geometryRevision === snapshot.geometryRevision &&
-    hasObjectColumnTypes(chunk.nodes) &&
-    hasObjectColumnTypes(chunk.landmarks) &&
-    hasObjectColumnLengths(chunk.nodes, tree.chunkNodeCounts[ci]!) &&
-    hasObjectColumnLengths(chunk.landmarks, tree.chunkLandmarkCounts[ci]!)
+    hasObjectColumns(chunk.nodes, tree.chunkNodeCounts[ci]!) &&
+    hasObjectColumns(chunk.landmarks, tree.chunkLandmarkCounts[ci]!)
   )) {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
@@ -378,7 +386,14 @@ function setLocalAxis(
     }
   }
   const wHi = center + ray;
-  addLocalAxis(out, offset, wHi, fast2SumErr(center, ray, wHi), -origin);
+  if (Number.isFinite(wHi)) {
+    addLocalAxis(out, offset, wHi, fast2SumErr(center, ray, wHi), -origin);
+    if (Number.isFinite(out[offset]!)) {
+      return;
+    }
+  }
+  const rHi = ray - origin;
+  addLocalAxis(out, offset, rHi, fast2SumErr(ray, -origin, rHi), center);
 }
 
 /** Computes (base + extent) - (rayHi + rayLo) without cancellation near base + extent. */
@@ -489,10 +504,10 @@ function scanChunk(
   iso: boolean,
 ): void {
   ensureEntityChunkValid(tree, ci);
-  const { snapshot, camera } = query;
+  const { snapshot } = query;
   const chunk = checkedChunk(snapshot, tree, ci);
-  setLocalAxis(scratch.localRay, 0, camera.centerU, chunk.origin[0]!, scratch.rayU);
-  setLocalAxis(scratch.localRay, 2, camera.centerV, chunk.origin[1]!, scratch.rayV);
+  setLocalAxis(scratch.localRay, 0, scratch.centerU, chunk.origin[0]!, scratch.rayU);
+  setLocalAxis(scratch.localRay, 2, scratch.centerV, chunk.origin[1]!, scratch.rayV);
   const uLo = lower(scratch.localRay[0]!);
   const uHi = upper(scratch.localRay[0]!);
   const vLo = lower(scratch.localRay[2]!);
@@ -670,7 +685,6 @@ function resolveObject(
 function findFragment(
   snapshot: SceneSnapshot,
   tree: DecodedSpatialIndex,
-  camera: CameraView,
   scratch: Scratch,
 ): number {
   ensureFragmentTreeValid(tree);
@@ -722,8 +736,8 @@ function findFragment(
     }
     const fragment = snapshot.fragments[index];
     check(isPlainObject(fragment), 'Invalid spatial index fragment reference');
-    setLocalAxis(scratch.localRay, 0, camera.centerU, fragment.u, scratch.rayU);
-    setLocalAxis(scratch.localRay, 2, camera.centerV, fragment.v, scratch.rayV);
+    setLocalAxis(scratch.localRay, 0, scratch.centerU, fragment.u, scratch.rayU);
+    setLocalAxis(scratch.localRay, 2, scratch.centerV, fragment.v, scratch.rayV);
     if (inLocalRect(0, 0, fragment.spanU, fragment.spanV, scratch.localRay, 0)) {
       bestFragment = index;
       bestDepth = depth;
@@ -738,7 +752,6 @@ function worldPoint(u: number, v: number, z: number): Readonly<WorldPoint> {
 
 function objectHit(
   snapshot: SceneSnapshot,
-  camera: CameraView,
   tree: DecodedSpatialIndex,
   scratch: Scratch,
 ): PickResult {
@@ -756,10 +769,10 @@ function objectHit(
   const z = scratch.bestZ;
   const address = Object.freeze({ chunk: ci, kind, row });
   const shift = ISO_HEIGHT * z;
-  const uHi = camera.centerU + scratch.rayU;
-  const vHi = camera.centerV + scratch.rayV;
-  addLocalAxis(scratch.localRay, 0, uHi, fast2SumErr(camera.centerU, scratch.rayU, uHi), shift);
-  addLocalAxis(scratch.localRay, 2, vHi, fast2SumErr(camera.centerV, scratch.rayV, vHi), shift);
+  const uHi = scratch.centerU + scratch.rayU;
+  const vHi = scratch.centerV + scratch.rayV;
+  addLocalAxis(scratch.localRay, 0, uHi, fast2SumErr(scratch.centerU, scratch.rayU, uHi), shift);
+  addLocalAxis(scratch.localRay, 2, vHi, fast2SumErr(scratch.centerV, scratch.rayV, vHi), shift);
   const point = worldPoint(scratch.localRay[0]!, scratch.localRay[2]!, z);
   const face = scratch.bestFace;
   const hit: PickResult =
@@ -797,7 +810,8 @@ export function pick(query: PickQuery): PickResult {
   const { index, snapshot, camera, world, xCss, yCss, detail } = query;
   const tree = decodeSpatialIndex(index);
   assertSnapshotMatch(snapshot, tree, index);
-  const planZoom = validateCameraView(camera);
+  readCameraView(camera, cameraScratch);
+  const { mode, centerU, centerV, planZoom, widthCss, heightCss } = cameraScratch;
   finite(xCss, 'xCss');
   finite(yCss, 'yCss');
   check(
@@ -805,33 +819,35 @@ export function pick(query: PickQuery): PickResult {
     'Invalid Assembly detail',
   );
   check(typeof world?.resolve === 'function', 'Expected a compiled WorldPack');
-  if (camera.widthCss === 0 || camera.heightCss === 0) {
+  if (widthCss === 0 || heightCss === 0) {
     return {
       kind: 'background',
       geometryRevision: snapshot.geometryRevision,
-      worldPoint: worldPoint(camera.centerU, camera.centerV, 0),
+      worldPoint: worldPoint(centerU, centerV, 0),
     };
   }
 
-  const dx = finite((xCss - camera.widthCss * 0.5) / planZoom, 'projected x');
-  const dy = finite((yCss - camera.heightCss * 0.5) / planZoom, 'projected y');
-  const iso = camera.mode === 'isometric';
+  const dx = finite((xCss - widthCss * 0.5) / planZoom, 'projected x');
+  const dy = finite((yCss - heightCss * 0.5) / planZoom, 'projected y');
+  const iso = mode === 'isometric';
   const ownsScratch = !scratchBusy;
   const scratch = ownsScratch ? sharedScratch : createScratch();
   if (ownsScratch) {
     scratchBusy = true;
   }
   try {
+    scratch.centerU = centerU;
+    scratch.centerV = centerV;
     scratch.rayU = finite(iso ? dy + dx * 0.5 : dx, 'ray u');
     scratch.rayV = finite(iso ? dy - dx * 0.5 : dy, 'ray v');
     scratch.rayULo = lower(scratch.rayU);
     scratch.rayUHi = upper(scratch.rayU);
     scratch.rayVLo = lower(scratch.rayV);
     scratch.rayVHi = upper(scratch.rayV);
-    scratch.centerULo = lower(camera.centerU);
-    scratch.centerUHi = upper(camera.centerU);
-    scratch.centerVLo = lower(camera.centerV);
-    scratch.centerVHi = upper(camera.centerV);
+    scratch.centerULo = lower(centerU);
+    scratch.centerUHi = upper(centerU);
+    scratch.centerVLo = lower(centerV);
+    scratch.centerVHi = upper(centerV);
     scratch.bestZ = MISS;
     scratch.bestFace = undefined;
 
@@ -845,9 +861,9 @@ export function pick(query: PickQuery): PickResult {
       }
     }
     if (scratch.bestZ !== MISS) {
-      return objectHit(snapshot, camera, tree, scratch);
+      return objectHit(snapshot, tree, scratch);
     }
-    const fragmentIndex = findFragment(snapshot, tree, camera, scratch);
+    const fragmentIndex = findFragment(snapshot, tree, scratch);
     if (fragmentIndex >= 0) {
       const fragment = snapshot.fragments[fragmentIndex]!;
       return {
@@ -856,13 +872,13 @@ export function pick(query: PickQuery): PickResult {
         geometryRevision: snapshot.geometryRevision,
         fragmentId: fragment.fragmentId,
         fragmentIndex,
-        worldPoint: worldPoint(camera.centerU + scratch.rayU, camera.centerV + scratch.rayV, 0),
+        worldPoint: worldPoint(centerU + scratch.rayU, centerV + scratch.rayV, 0),
       };
     }
     return {
       kind: 'background',
       geometryRevision: snapshot.geometryRevision,
-      worldPoint: worldPoint(camera.centerU + scratch.rayU, camera.centerV + scratch.rayV, 0),
+      worldPoint: worldPoint(centerU + scratch.rayU, centerV + scratch.rayV, 0),
     };
   } finally {
     if (ownsScratch) {

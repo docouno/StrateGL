@@ -1,4 +1,10 @@
-import { isTypedArray } from '../guards.js';
+import {
+  check,
+  isPlainObject,
+  isTypedArray,
+  isTypedArrayWithLength,
+  typedArrayBuffer,
+} from '../guards.js';
 
 /** Each table owns one backing buffer, partitioned into disjoint column views. */
 const objectSchema = {
@@ -44,59 +50,51 @@ export type ObjectRow = Row<typeof objectSchema>;
 export type GroundRow = Row<typeof groundSchema>;
 export type SectionRow = Row<typeof sectionSchema>;
 
-export function hasObjectColumnLengths(columns: ObjectColumns, rows: number): boolean {
+export function hasObjectColumns(columns: ObjectColumns, rows: number): boolean {
   return (
     columns !== null &&
     columns !== undefined &&
-    columns.entityIndex?.length === rows &&
-    columns.fragmentIndex?.length === rows &&
-    columns.u?.length === rows &&
-    columns.v?.length === rows &&
-    columns.baseZ?.length === rows &&
-    columns.heightEnvelope?.length === rows &&
-    columns.spanU?.length === rows &&
-    columns.spanV?.length === rows
+    isTypedArrayWithLength(columns.entityIndex, 'Uint32Array', rows) &&
+    isTypedArrayWithLength(columns.fragmentIndex, 'Uint32Array', rows) &&
+    isTypedArrayWithLength(columns.u, 'Float32Array', rows) &&
+    isTypedArrayWithLength(columns.v, 'Float32Array', rows) &&
+    isTypedArrayWithLength(columns.baseZ, 'Float32Array', rows) &&
+    isTypedArrayWithLength(columns.heightEnvelope, 'Float32Array', rows) &&
+    isTypedArrayWithLength(columns.spanU, 'Uint32Array', rows) &&
+    isTypedArrayWithLength(columns.spanV, 'Uint32Array', rows)
   );
 }
 
-export function hasObjectColumnTypes(columns: ObjectColumns): boolean {
-  return (
-    columns !== null &&
-    columns !== undefined &&
-    isTypedArray(columns.entityIndex, 'Uint32Array') &&
-    isTypedArray(columns.fragmentIndex, 'Uint32Array') &&
-    isTypedArray(columns.u, 'Float32Array') &&
-    isTypedArray(columns.v, 'Float32Array') &&
-    isTypedArray(columns.baseZ, 'Float32Array') &&
-    isTypedArray(columns.heightEnvelope, 'Float32Array') &&
-    isTypedArray(columns.spanU, 'Uint32Array') &&
-    isTypedArray(columns.spanV, 'Uint32Array')
-  );
+type ColumnField = readonly [key: string, tag: 'Uint32Array' | 'Float32Array'];
+
+function schemaFields(schema: Schema): readonly ColumnField[] {
+  return Object.entries(schema).map(([key, type]) => [
+    key,
+    type === 'float' ? 'Float32Array' : 'Uint32Array',
+  ]);
 }
 
-export function hasGroundColumnTypes(columns: GroundColumns): boolean {
-  return (
-    columns !== null &&
-    columns !== undefined &&
-    isTypedArray(columns.fragmentIndex, 'Uint32Array') &&
-    isTypedArray(columns.minU, 'Float32Array') &&
-    isTypedArray(columns.minV, 'Float32Array') &&
-    isTypedArray(columns.maxU, 'Float32Array') &&
-    isTypedArray(columns.maxV, 'Float32Array')
-  );
-}
+const tableFields: Readonly<Record<'object' | 'ground' | 'section', readonly ColumnField[]>> =
+  /* @__PURE__ */ (() => ({
+    object: schemaFields(objectSchema),
+    ground: schemaFields(groundSchema),
+    section: schemaFields(sectionSchema),
+  }))();
 
-export function hasSectionColumnTypes(columns: SectionColumns): boolean {
-  return (
-    columns !== null &&
-    columns !== undefined &&
-    isTypedArray(columns.pathIndex, 'Uint32Array') &&
-    isTypedArray(columns.sequence, 'Uint32Array') &&
-    isTypedArray(columns.startU, 'Float32Array') &&
-    isTypedArray(columns.startV, 'Float32Array') &&
-    isTypedArray(columns.endU, 'Float32Array') &&
-    isTypedArray(columns.endV, 'Float32Array')
-  );
+export function collectTableBuffers(
+  table: unknown,
+  kind: 'object' | 'ground' | 'section',
+  readBuffer: (buffer: unknown) => ArrayBuffer,
+  out: Set<ArrayBuffer>,
+): void {
+  check(isPlainObject(table), 'Invalid or detached snapshot chunk');
+  const fields = tableFields[kind];
+  for (let i = 0; i < fields.length; i++) {
+    const [key, tag] = fields[i]!;
+    const column = table[key];
+    check(isTypedArray(column, tag), 'Invalid or detached snapshot chunk');
+    out.add(readBuffer(typedArrayBuffer(column)));
+  }
 }
 
 function encode<S extends Schema>(schema: S, rows: readonly Row<S>[]): Columns<S> {

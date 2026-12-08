@@ -1,6 +1,12 @@
-import { check, forEachDense, isPlainObject, isTypedArray } from '../guards.js';
-import { hasObjectColumnLengths, hasObjectColumnTypes, type ObjectColumns } from './columns.js';
-import type { Container } from './model.js';
+import {
+  check,
+  forEachDense,
+  isPlainObject,
+  isTypedArray,
+  typedArrayByteLength,
+  typedArrayLength,
+} from '../guards.js';
+import { hasObjectColumns, type ObjectColumns } from './columns.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
 import type { Bounds, PackedNode, SceneSnapshot } from './snapshot.js';
 
@@ -28,10 +34,12 @@ interface TargetBuffers {
   readonly fragmentMaxChunk: Uint32Array;
 }
 
+const UNSET = 0xffffffff;
+
 export function hasValidOrigin(origin: unknown): origin is Float64Array<ArrayBuffer> {
   return (
     isTypedArray(origin, 'Float64Array') &&
-    origin.byteLength === 24 &&
+    typedArrayByteLength(origin) === 24 &&
     Number.isFinite(origin[0]) &&
     Number.isFinite(origin[1]) &&
     origin[2] === 0
@@ -62,42 +70,40 @@ function readId(value: unknown): string {
   return value;
 }
 
-/** Parent-first depths with a single visit per ID, including on deep chains. */
-function depths(
-  containers: ReadonlyMap<string, Container>,
-  parentOf: (id: string) => string | null,
+/** Parent-first depths over dense container indices 0..count-1 with a single visit per slot. */
+function validateDepths(
+  count: number,
+  depthBuf: Int32Array,
+  parentOf: (slot: number) => number,
+  idOf: (slot: number) => string,
   context: string,
-): Map<string, number> {
-  const result = new Map<string, number>();
-  const chain: string[] = [];
-  for (const id of containers.keys()) {
-    if (result.has(id)) {
+): void {
+  depthBuf.fill(-2);
+  const chain: number[] = [];
+  for (let slot = 0; slot < count; slot++) {
+    if (depthBuf[slot]! >= 0) {
       continue;
     }
     chain.length = 0;
-    let cursor: string | null = id;
+    let cursor = slot;
     let depth = -1;
-    while (cursor !== null) {
-      const existing = result.get(cursor);
-      if (existing !== undefined) {
-        if (existing === -1) {
-          throw new RangeError(`Invalid or cyclic ${context}: ${cursor}`);
-        }
+    while (cursor !== -1) {
+      const existing = depthBuf[cursor]!;
+      if (existing >= 0) {
         depth = existing;
         break;
       }
-      if (!containers.has(cursor)) {
-        throw new RangeError(`Invalid or cyclic ${context}: ${cursor}`);
+      if (existing === -1) {
+        throw new RangeError(`Invalid or cyclic ${context}: ${idOf(cursor)}`);
       }
-      result.set(cursor, -1);
+      depthBuf[cursor] = -1;
       chain.push(cursor);
       cursor = parentOf(cursor);
     }
     for (let i = chain.length - 1; i >= 0; i--) {
-      result.set(chain[i]!, ++depth);
+      depthBuf[chain[i]!] = ++depth;
     }
   }
-  return result;
 }
 
 function validateColumns(
@@ -111,9 +117,11 @@ function validateColumns(
   entityOffset: number,
   targets: TargetBuffers | null,
 ): number {
-  check(hasObjectColumnTypes(columns), 'Invalid snapshot object column type');
-  const count = columns.entityIndex.length;
-  check(hasObjectColumnLengths(columns, count), 'Inconsistent snapshot object column lengths');
+  const count =
+    columns !== null && columns !== undefined && isTypedArray(columns.entityIndex, 'Uint32Array')
+      ? typedArrayLength(columns.entityIndex)
+      : -1;
+  check(count >= 0 && hasObjectColumns(columns, count), 'Invalid snapshot object columns');
 
   const ou = origin[0]!;
   const ov = origin[1]!;
@@ -146,17 +154,13 @@ function validateColumns(
         Number.isFinite(maxU) &&
         Number.isFinite(maxV) &&
         Number.isFinite(maxZ) &&
-        u + spanU > u &&
-        v + spanV > v &&
         maxU > minU &&
         maxV > minV &&
         ou + (u + spanU) > minU &&
         ov + (v + spanV) > minV &&
         z >= 0 &&
         height >= 0 &&
-        (height === 0 || Math.fround(z + height) > z) &&
-        spanU > 0 &&
-        spanV > 0,
+        (height === 0 || Math.fround(maxZ) > z),
       'Invalid snapshot object bounds',
     );
     const groupedMaxU = ou + f64AddUp(u, spanU);
@@ -173,7 +177,6 @@ function validateColumns(
         maxV <= bounds.maxV &&
         groupedMaxV <= bounds.maxV &&
         bounds.minZ <= z &&
-        maxZ <= bounds.maxHeightZ &&
         localMaxZ <= bounds.maxHeightZ,
       'Invalid snapshot object bounds',
     );
@@ -231,18 +234,39 @@ export function validateSceneSnapshot(
     return id;
   }
 
-  const containers = new Map<string, Container>();
+  const containerSlots = slots ?? new Map<string, number>();
   forEachDense(snapshot.containers, 'snapshot containers', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot container');
     const id = addId(raw.id);
     check(raw.parentId === null || typeof raw.parentId === 'string', 'Invalid container parent');
-    containers.set(id, snapshot.containers[i]!);
+    if (slots === null) {
+      containerSlots.set(id, i);
+    }
   });
-  depths(containers, (id) => containers.get(id)!.parentId, 'container parent');
+  const containerCount = snapshot.containers.length;
+  const depthBuf = new Int32Array(containerCount);
+  validateDepths(
+    containerCount,
+    depthBuf,
+    (slot) => {
+      const parentId = snapshot.containers[slot]!.parentId;
+      if (parentId === null) {
+        return -1;
+      }
+      const parentSlot = containerSlots.get(parentId);
+      if (parentSlot === undefined) {
+        throw new RangeError(`Invalid or cyclic container parent: ${parentId}`);
+      }
+      return parentSlot;
+    },
+    (slot) => snapshot.containers[slot]!.id,
+    'container parent',
+  );
 
   const fragmentIds = new Set<string>();
-  const primaryFragmentMap = new Map<string, number>();
-  const primaryFragments = collectTargets ? new Uint32Array(snapshot.containers.length) : null;
+  const primaryFragments = new Uint32Array(containerCount);
+  primaryFragments.fill(UNSET);
+  let matchedPrimary = 0;
   forEachDense(snapshot.fragments, 'snapshot fragments', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot fragment');
     const id = readId(raw.fragmentId);
@@ -253,11 +277,13 @@ export function validateSceneSnapshot(
     }
 
     const { u, v, spanU, spanV, role, logicalContainerId, spatialHostId } = snapshot.fragments[i]!;
+    const logicalSlot = containerSlots.get(logicalContainerId);
+    const hostSlot = containerSlots.get(spatialHostId);
     if (
       role !== 'primary' ||
-      !containers.has(logicalContainerId) ||
-      !containers.has(spatialHostId) ||
-      primaryFragmentMap.has(logicalContainerId)
+      logicalSlot === undefined ||
+      hostSlot === undefined ||
+      primaryFragments[logicalSlot] !== UNSET
     ) {
       throw new RangeError(`Invalid primary fragment or host: ${id}`);
     }
@@ -277,34 +303,40 @@ export function validateSceneSnapshot(
     }
     f64AddUp(u, spanU);
     f64AddUp(v, spanV);
-    primaryFragmentMap.set(logicalContainerId, i);
-    if (primaryFragments !== null) {
-      primaryFragments[slots!.get(logicalContainerId)!] = i;
-    }
+    primaryFragments[logicalSlot] = i;
+    matchedPrimary++;
   });
-  check(containers.size === primaryFragmentMap.size, 'Missing primary fragment');
+  check(containerCount === matchedPrimary, 'Missing primary fragment');
 
-  const spatialDepths = depths(
-    containers,
-    (id) => {
-      const host = snapshot.fragments[primaryFragmentMap.get(id)!]!.spatialHostId;
-      return host === id ? null : host;
+  validateDepths(
+    containerCount,
+    depthBuf,
+    (slot) => {
+      const hostId = snapshot.fragments[primaryFragments[slot]!]!.spatialHostId;
+      const hostSlot = containerSlots.get(hostId);
+      if (hostSlot === undefined) {
+        throw new RangeError(`Invalid or cyclic spatial host: ${hostId}`);
+      }
+      return hostSlot === slot ? -1 : hostSlot;
     },
+    (slot) => snapshot.containers[slot]!.id,
     'spatial host',
   );
   let fragmentDepths: Uint32Array | null = null;
   if (!collectTargets) {
     fragmentDepths = new Uint32Array(snapshot.fragments.length);
-    for (let i = 0; i < snapshot.fragments.length; i++) {
-      fragmentDepths[i] = spatialDepths.get(snapshot.fragments[i]!.logicalContainerId)!;
+    for (let slot = 0; slot < containerCount; slot++) {
+      fragmentDepths[primaryFragments[slot]!] = depthBuf[slot]!;
     }
   }
 
   function validateEntity(raw: unknown): asserts raw is Record<string, unknown> {
     check(isPlainObject(raw), 'Invalid snapshot entity');
     addId(raw.id);
+    const containerSlot =
+      typeof raw.containerId === 'string' ? containerSlots.get(raw.containerId) : undefined;
     check(
-      typeof raw.containerId === 'string' && containers.has(raw.containerId),
+      containerSlot !== undefined && containerSlot < containerCount,
       'Unknown entity container',
     );
   }
@@ -383,7 +415,7 @@ export function validateSceneSnapshot(
   if (targets !== null) {
     return {
       slots: slots!,
-      primaryFragments: primaryFragments!,
+      primaryFragments,
       entityChunks: targets.entityChunks,
       entityRows: targets.entityRows,
       chunkNodeCounts: chunkNodeCounts!,

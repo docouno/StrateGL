@@ -848,3 +848,217 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     validationErrors: [true, true, true, true, true, true, true],
   });
 });
+
+test('adapts focus metadata lookup across large/small scenes and handles reentrant snapshot or selection changes', async ({
+  page,
+}) => {
+  // 1. Fresh 10,000-node scene BEFORE any keyboard keys: repeated container clicks stay cheap and
+  //    programmatic setFocus on a node immediately upgrades to FocusTraversal with exact ARIA metadata.
+  await mount(page, { count: 10_000 });
+  const largeProof = await page.evaluate(() => {
+    const { controller } = window.focusFixture;
+    const surface = document.getElementById('graph')!;
+    surface.focus();
+    controller.select('node-0', 'replace', 'pointer');
+    const containerLives: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      controller.select('root', 'toggle', 'pointer');
+      const live = [...surface.querySelectorAll('[role="status"]')]
+        .map((n) => n.textContent ?? '')
+        .find((text) => text.length > 0);
+      containerLives.push(live ?? '');
+    }
+    controller.setFocus('node-5057');
+    const activeId = surface.getAttribute('aria-activedescendant');
+    const entry = activeId ? document.getElementById(activeId) : null;
+    const beforeKey = {
+      label: entry?.getAttribute('aria-label'),
+      level: entry?.getAttribute('aria-level'),
+      pos: entry?.getAttribute('aria-posinset'),
+      size: entry?.getAttribute('aria-setsize'),
+    };
+    // Verify exact parity once keyboard navigation runs on the same FocusTraversal table.
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: ']', bubbles: true, cancelable: true }),
+    );
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '[', bubbles: true, cancelable: true }),
+    );
+    const activeAfter = surface.getAttribute('aria-activedescendant');
+    const entryAfter = activeAfter ? document.getElementById(activeAfter) : null;
+    const afterKey = {
+      label: entryAfter?.getAttribute('aria-label'),
+      level: entryAfter?.getAttribute('aria-level'),
+      pos: entryAfter?.getAttribute('aria-posinset'),
+      size: entryAfter?.getAttribute('aria-setsize'),
+    };
+    return { containerLives, beforeKey, afterKey };
+  });
+  expect(largeProof.containerLives[0]).toBe(
+    'Selected Container root, 10001 items. 2 items selected.',
+  );
+  expect(largeProof.containerLives[5]).toBe(
+    'Deselected Container root, 10001 items. 1 item selected.',
+  );
+  expect(largeProof.beforeKey).toMatchObject({
+    label: 'Node node-5057, in root',
+    level: '2',
+    size: '10001',
+  });
+  expect(largeProof.beforeKey).toEqual(largeProof.afterKey);
+
+  // 2. Fresh 100-node scene BEFORE any keyboard keys: repeated setFocus crosses the amortized
+  //    fallbackScanWork budget and preserves identical ARIA metadata before and after upgrade.
+  await mount(page, { count: 100 });
+  const smallProof = await page.evaluate(async () => {
+    const { controller } = window.focusFixture;
+    const surface = document.getElementById('graph')!;
+    surface.focus();
+    const readActive = () => {
+      const id = surface.getAttribute('aria-activedescendant');
+      const el = id ? document.getElementById(id) : null;
+      return {
+        label: el?.getAttribute('aria-label'),
+        level: el?.getAttribute('aria-level'),
+        pos: el?.getAttribute('aria-posinset'),
+        size: el?.getAttribute('aria-setsize'),
+      };
+    };
+    controller.setFocus('node-0');
+    const firstVisit = readActive();
+    for (let i = 1; i <= 15; i++) {
+      controller.setFocus(`node-${i}`);
+    }
+    controller.setFocus('node-0');
+    const afterUpgradeVisit = readActive();
+
+    // 3. Reentrant snapshot/selection drift before syncDom: keydown('Home') uses live controller.snapshot
+    //    and keydown('Enter') evaluates keyboard intent against live controller.selection.
+    const { attachAccessibility, createInteractionController } = await import('strategl');
+    const { packScene } = await import('strategl/layout');
+    const { camera, handle } = window.focusFixture;
+    handle.dispose();
+
+    const makeScene = (nodeId: string) =>
+      packScene({
+        origin: { u: 0, v: 0 },
+        containers: [{ id: `root-${nodeId}`, parentId: null }],
+        fragments: [
+          {
+            fragmentId: `g-${nodeId}`,
+            logicalContainerId: `root-${nodeId}`,
+            spatialHostId: `root-${nodeId}`,
+            role: 'primary',
+            u: 0,
+            v: 0,
+            spanU: 16,
+            spanV: 16,
+          },
+        ],
+        nodes: [{ id: nodeId, containerId: `root-${nodeId}`, footprint: [1, 1] }],
+        landmarks: [],
+        placements: [
+          { entityId: nodeId, fragmentId: `g-${nodeId}`, u: 1, v: 1, baseZ: 0, heightEnvelope: 1 },
+        ],
+        edges: [],
+        corridors: [],
+        routes: [],
+      });
+    const sceneA = makeScene('alpha');
+    const sceneB = makeScene('beta');
+    const backing = createInteractionController({ snapshot: sceneA });
+    let suppressNotify = false;
+    const listeners = new Set<() => void>();
+    backing.subscribe(() => {
+      if (!suppressNotify) {
+        for (const fn of listeners) {
+          fn();
+        }
+      }
+    });
+    const proxyController: InteractionController = {
+      get snapshot() {
+        return backing.snapshot;
+      },
+      get selection() {
+        return backing.selection;
+      },
+      get hoveredId() {
+        return backing.hoveredId;
+      },
+      get focusedId() {
+        return backing.focusedId;
+      },
+      get selectionControlled() {
+        return backing.selectionControlled;
+      },
+      get hoverControlled() {
+        return backing.hoverControlled;
+      },
+      get highlightRevision() {
+        return backing.highlightRevision;
+      },
+      getTarget: (id) => backing.getTarget(id),
+      getHighlights: () => backing.getHighlights(),
+      applyHoverHit: (hit, source) => backing.applyHoverHit(hit, source),
+      applyClickHit: (hit, mode, source) => backing.applyClickHit(hit, mode, source),
+      select: (id, mode, source) => backing.select(id, mode, source),
+      clearSelection: (source) => backing.clearSelection(source),
+      setHover: (id, source) => backing.setHover(id, source),
+      setFocus: (id, source) => backing.setFocus(id, source),
+      sync: (state) => backing.sync(state),
+      setScene: (next) => backing.setScene(next),
+      subscribe: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    const reentrantA11y = attachAccessibility(surface, { controller: proxyController, camera });
+    surface.focus();
+    // Prime traversal on sceneA via Home.
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }),
+    );
+    const focusOnA = backing.focusedId;
+    // Swap scene to sceneB without notifying syncDom yet, then press Home.
+    suppressNotify = true;
+    backing.setScene(sceneB);
+    suppressNotify = false;
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }),
+    );
+    const focusOnB = backing.focusedId;
+    // With selection ['root-beta', 'beta'] cached, programmatically narrow to ['beta'] before
+    // syncDom runs; pressing Enter on already-sole-selected 'beta' must not leak a replace intent.
+    backing.select('root-beta');
+    backing.select('beta', 'add');
+    backing.setFocus('beta');
+    suppressNotify = true;
+    backing.select('beta', 'replace');
+    suppressNotify = false;
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+    for (const fn of listeners) {
+      fn();
+    }
+    const deferredLives = [...surface.querySelectorAll('[role="status"]')].map(
+      (n) => n.textContent ?? '',
+    );
+    reentrantA11y.dispose();
+
+    return { firstVisit, afterUpgradeVisit, focusOnA, focusOnB, deferredLives };
+  });
+
+  expect(smallProof.firstVisit).toMatchObject({
+    label: 'Node node-0, in root',
+    level: '2',
+    size: '101',
+  });
+  expect(smallProof.afterUpgradeVisit).toEqual(smallProof.firstVisit);
+  expect(smallProof.focusOnA).toBe('root-alpha');
+  expect(smallProof.focusOnB).toBe('root-beta');
+  expect(smallProof.deferredLives).toContain(
+    'Deselected Container root-beta, 1 item. 1 item selected.',
+  );
+});
