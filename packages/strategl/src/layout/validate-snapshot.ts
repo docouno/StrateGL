@@ -18,7 +18,7 @@ export interface ValidatedTargetData {
 
 export function hasValidOrigin(origin: unknown): origin is Float64Array<ArrayBuffer> {
   return (
-    (origin instanceof Float64Array || isTypedArray(origin, '[object Float64Array]')) &&
+    (origin instanceof Float64Array || isTypedArray(origin, 'Float64Array')) &&
     origin.byteLength === 24 &&
     Number.isFinite(origin[0]) &&
     Number.isFinite(origin[1]) &&
@@ -67,10 +67,9 @@ function depths(
     inChain.clear();
     let cursor: string | null = id;
     while (cursor !== null && !result.has(cursor)) {
-      check(
-        containers.has(cursor) && !inChain.has(cursor),
-        `Invalid or cyclic ${context}: ${cursor}`,
-      );
+      if (!containers.has(cursor) || inChain.has(cursor)) {
+        throw new RangeError(`Invalid or cyclic ${context}: ${cursor}`);
+      }
       inChain.add(cursor);
       chain.push(cursor);
       cursor = parentOf(cursor);
@@ -133,6 +132,8 @@ function validateColumns(
         Number.isFinite(maxZ) &&
         u + spanU > u &&
         v + spanV > v &&
+        maxU > minU &&
+        maxV > minV &&
         z >= 0 &&
         height >= 0 &&
         spanU > 0 &&
@@ -177,10 +178,14 @@ export function validateSceneSnapshot(
   function addId(value: unknown): string {
     const id = readId(value);
     if (slots !== null) {
-      check(!slots.has(id), `Duplicate snapshot ID: ${id}`);
+      if (slots.has(id)) {
+        throw new RangeError(`Duplicate snapshot ID: ${id}`);
+      }
       slots.set(id, nextSlot++);
     } else {
-      check(!ids!.has(id), `Duplicate snapshot ID: ${id}`);
+      if (ids!.has(id)) {
+        throw new RangeError(`Duplicate snapshot ID: ${id}`);
+      }
       ids!.add(id);
     }
     return id;
@@ -201,30 +206,34 @@ export function validateSceneSnapshot(
   forEachDense(snapshot.fragments, 'snapshot fragments', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot fragment');
     const id = readId(raw.fragmentId);
-    check(!fragmentIds.has(id), `Duplicate fragment ID: ${id}`);
+    if (fragmentIds.has(id)) {
+      throw new RangeError(`Duplicate fragment ID: ${id}`);
+    }
     fragmentIds.add(id);
 
     const { u, v, spanU, spanV, role, logicalContainerId, spatialHostId } = snapshot.fragments[i]!;
-    check(
-      role === 'primary' &&
-        containers.has(logicalContainerId) &&
-        containers.has(spatialHostId) &&
-        !primaryFragmentMap.has(logicalContainerId),
-      `Invalid primary fragment or host: ${id}`,
-    );
-    check(
+    if (
+      role !== 'primary' ||
+      !containers.has(logicalContainerId) ||
+      !containers.has(spatialHostId) ||
+      primaryFragmentMap.has(logicalContainerId)
+    ) {
+      throw new RangeError(`Invalid primary fragment or host: ${id}`);
+    }
+    if (!(
       Number.isFinite(u) &&
-        Number.isFinite(v) &&
-        Number.isFinite(spanU) &&
-        Number.isFinite(spanV) &&
-        spanU > 0 &&
-        spanV > 0 &&
-        Number.isFinite(u + spanU) &&
-        Number.isFinite(v + spanV) &&
-        u + spanU > u &&
-        v + spanV > v,
-      `Invalid ground bounds: ${id}`,
-    );
+      Number.isFinite(v) &&
+      Number.isFinite(spanU) &&
+      Number.isFinite(spanV) &&
+      spanU > 0 &&
+      spanV > 0 &&
+      Number.isFinite(u + spanU) &&
+      Number.isFinite(v + spanV) &&
+      u + spanU > u &&
+      v + spanV > v
+    )) {
+      throw new RangeError(`Invalid ground bounds: ${id}`);
+    }
     primaryFragmentMap.set(logicalContainerId, i);
     if (primaryFragments !== null) {
       primaryFragments[slots!.get(logicalContainerId)!] = i;

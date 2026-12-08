@@ -4,6 +4,7 @@ import type { SceneSnapshot } from '../layout/snapshot.js';
 import { hasValidOrigin } from '../layout/validate-snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
+import type { InteractionTarget } from './controller.js';
 
 export type FocusTargetInfo =
   | {
@@ -54,204 +55,42 @@ export interface FocusTraversal {
   byDirection(current: string | null, key: FocusDirection, camera: FocusCamera): string | null;
 }
 
-function comparePosition(
-  au: number,
-  av: number,
-  aid: string,
-  bu: number,
-  bv: number,
-  bid: string,
-): number {
-  return av - bv || au - bu || (aid < bid ? -1 : aid > bid ? 1 : 0);
+function compareId(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function assertSnapshotChunksAttached(snapshot: SceneSnapshot): void {
-  let rows = 0;
-  for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-    const chunk = snapshot.chunks[ci]!;
-    check(hasValidOrigin(chunk.origin), 'Detached scene snapshot');
-    const nodeCount = chunk.nodes.entityIndex.length;
-    const landmarkCount = chunk.landmarks.entityIndex.length;
-    check(
-      hasObjectColumnLengths(chunk.nodes, nodeCount) &&
-        hasObjectColumnLengths(chunk.landmarks, landmarkCount),
-      'Unexpected scene column length',
-    );
-    rows += nodeCount + landmarkCount;
-  }
-  check(
-    rows === snapshot.nodes.length + snapshot.landmarks.length,
-    'Unexpected scene entity count',
-  );
-}
-
-function containerDepth(snapshot: SceneSnapshot, containerId: string): number {
-  const parents = new Map<string, string | null>();
-  for (let i = 0; i < snapshot.containers.length; i++) {
-    const c = snapshot.containers[i]!;
-    parents.set(c.id, c.parentId);
-  }
-  let level = 1;
-  let cursor = parents.get(containerId) ?? null;
-  while (cursor !== null) {
-    level++;
-    check(level <= snapshot.containers.length, 'Cyclic container parent chain');
-    cursor = parents.get(cursor) ?? null;
-  }
-  return level;
-}
-
-/**
- * Computes exact tree metadata for one target without sorting or building the full
- * FocusTraversal table (avoids allocating traversal structures on pointer-only clicks).
- */
-export function focusTargetInfo(
+function makeFocusTargetInfo(
   snapshot: SceneSnapshot,
-  id: string,
+  kind: number,
+  recordIndex: number,
+  fragmentIndex: number,
   selected: boolean,
-): FocusTargetInfo | null {
-  assertSnapshotChunksAttached(snapshot);
-
-  for (let i = 0; i < snapshot.containers.length; i++) {
-    const container = snapshot.containers[i]!;
-    if (container.id !== id) {
-      continue;
-    }
-    const primaryByContainer = new Map<string, number>();
-    for (let fi = 0; fi < snapshot.fragments.length; fi++) {
-      const f = snapshot.fragments[fi]!;
-      if (f.role === 'primary') {
-        primaryByContainer.set(f.logicalContainerId, fi);
-      }
-    }
-    const targetFrag = snapshot.fragments[primaryByContainer.get(id)!]!;
-    const parentId = container.parentId;
-    let siblingContainers = 0;
-    let beforeContainers = 0;
-    let childContainers = 0;
-    for (let ci = 0; ci < snapshot.containers.length; ci++) {
-      const other = snapshot.containers[ci]!;
-      if (other.parentId === id) {
-        childContainers++;
-      }
-      if (other.parentId === parentId) {
-        siblingContainers++;
-        if (other.id !== id) {
-          const frag = snapshot.fragments[primaryByContainer.get(other.id)!]!;
-          if (comparePosition(frag.u, frag.v, other.id, targetFrag.u, targetFrag.v, id) < 0) {
-            beforeContainers++;
-          }
-        }
-      }
-    }
-    let childEntities = 0;
-    let parentDirectEntities = 0;
-    for (let ni = 0; ni < snapshot.nodes.length; ni++) {
-      const cid = snapshot.nodes[ni]!.containerId;
-      if (cid === id) {
-        childEntities++;
-      }
-      if (parentId !== null && cid === parentId) {
-        parentDirectEntities++;
-      }
-    }
-    for (let li = 0; li < snapshot.landmarks.length; li++) {
-      const cid = snapshot.landmarks[li]!.containerId;
-      if (cid === id) {
-        childEntities++;
-      }
-      if (parentId !== null && cid === parentId) {
-        parentDirectEntities++;
-      }
-    }
+  level: number,
+  posInSet: number,
+  setSize: number,
+  childCount: number,
+): FocusTargetInfo {
+  if (kind === CONTAINER) {
+    const container = snapshot.containers[recordIndex]!;
     return {
       kind: 'container',
-      id,
-      parentId,
+      id: container.id,
+      parentId: container.parentId,
       selected,
-      level: containerDepth(snapshot, id),
-      posInSet: parentDirectEntities + beforeContainers + 1,
-      setSize: parentDirectEntities + siblingContainers,
-      childCount: childEntities + childContainers,
+      level,
+      posInSet,
+      setSize,
+      childCount,
     };
   }
-
-  let targetKind: 'node' | 'landmark' | null = null;
-  let targetIndex = -1;
-  let containerId = '';
-  let landmarkKind = '';
-  for (let i = 0; i < snapshot.nodes.length; i++) {
-    if (snapshot.nodes[i]!.id === id) {
-      targetKind = 'node';
-      targetIndex = i;
-      containerId = snapshot.nodes[i]!.containerId;
-      break;
-    }
-  }
-  if (targetKind === null) {
-    for (let i = 0; i < snapshot.landmarks.length; i++) {
-      if (snapshot.landmarks[i]!.id === id) {
-        targetKind = 'landmark';
-        targetIndex = i;
-        containerId = snapshot.landmarks[i]!.containerId;
-        landmarkKind = snapshot.landmarks[i]!.kind;
-        break;
-      }
-    }
-  }
-  if (targetKind === null) {
-    return null;
-  }
-
-  let targetU = 0;
-  let targetV = 0;
-  let fragmentId = '';
-  let found = false;
-  const targetTable = targetKind === 'node' ? 'nodes' : 'landmarks';
-  for (let ci = 0; ci < snapshot.chunks.length && !found; ci++) {
-    const chunk = snapshot.chunks[ci]!;
-    const columns = chunk[targetTable];
-    const ou = chunk.origin[0]!;
-    const ov = chunk.origin[1]!;
-    for (let row = 0; row < columns.entityIndex.length; row++) {
-      if (columns.entityIndex[row] === targetIndex) {
-        const fragment = snapshot.fragments[columns.fragmentIndex[row]!];
-        check(fragment !== undefined, 'Invalid scene entity or fragment index');
-        targetU = ou + columns.u[row]!;
-        targetV = ov + columns.v[row]!;
-        fragmentId = fragment.fragmentId;
-        found = true;
-        break;
-      }
-    }
-  }
-  check(found, 'Missing scene entity placement');
-
-  let directEntities = 0;
-  let beforeEntities = 0;
-  for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-    const chunk = snapshot.chunks[ci]!;
-    const ou = chunk.origin[0]!;
-    const ov = chunk.origin[1]!;
-    scanSiblings(chunk.nodes, snapshot.nodes, ou, ov);
-    scanSiblings(chunk.landmarks, snapshot.landmarks, ou, ov);
-  }
-  let childContainers = 0;
-  for (let i = 0; i < snapshot.containers.length; i++) {
-    if (snapshot.containers[i]!.parentId === containerId) {
-      childContainers++;
-    }
-  }
-
-  const level = containerDepth(snapshot, containerId) + 1;
-  const posInSet = beforeEntities + 1;
-  const setSize = directEntities + childContainers;
-  if (targetKind === 'landmark') {
+  const fragmentId = snapshot.fragments[fragmentIndex]!.fragmentId;
+  if (kind === LANDMARK) {
+    const landmark = snapshot.landmarks[recordIndex]!;
     return {
       kind: 'landmark',
-      id,
-      landmarkKind,
-      containerId,
+      id: landmark.id,
+      landmarkKind: landmark.kind,
+      containerId: landmark.containerId,
       fragmentId,
       selected,
       level,
@@ -260,10 +99,11 @@ export function focusTargetInfo(
       childCount: 0,
     };
   }
+  const node = snapshot.nodes[recordIndex]!;
   return {
     kind: 'node',
-    id,
-    containerId,
+    id: node.id,
+    containerId: node.containerId,
     fragmentId,
     selected,
     level,
@@ -271,33 +111,211 @@ export function focusTargetInfo(
     setSize,
     childCount: 0,
   };
+}
+
+function containerDepth(snapshot: SceneSnapshot, parentId: string | null): number {
+  if (parentId === null) {
+    return 1;
+  }
+  const parents = new Map<string, string | null>();
+  for (let i = 0; i < snapshot.containers.length; i++) {
+    const c = snapshot.containers[i]!;
+    parents.set(c.id, c.parentId);
+  }
+  let level = 1;
+  let cursor: string | null = parentId;
+  while (cursor !== null) {
+    level++;
+    check(level <= snapshot.containers.length, 'Cyclic container parent chain');
+    cursor = parents.get(cursor) ?? null;
+  }
+  return level;
+}
+
+function checkChunkColumns(chunk: SceneSnapshot['chunks'][number]): {
+  readonly nodeCount: number;
+  readonly landmarkCount: number;
+} {
+  check(hasValidOrigin(chunk.origin), 'Detached scene snapshot');
+  const nodeCount = chunk.nodes.entityIndex.length;
+  const landmarkCount = chunk.landmarks.entityIndex.length;
+  check(
+    hasObjectColumnLengths(chunk.nodes, nodeCount) &&
+      hasObjectColumnLengths(chunk.landmarks, landmarkCount),
+    'Unexpected scene column length',
+  );
+  return { nodeCount, landmarkCount };
+}
+
+/**
+ * Computes exact tree metadata for one already-resolved target without sorting or building
+ * the full FocusTraversal table (avoids allocating traversal structures on pointer clicks).
+ */
+export function focusTargetInfo(
+  snapshot: SceneSnapshot,
+  target: InteractionTarget,
+  selected: boolean,
+): FocusTargetInfo {
+  const expectedRows = snapshot.nodes.length + snapshot.landmarks.length;
+
+  if (target.kind === 'container') {
+    const targetFragIndex = target.fragmentIndices[0]!;
+    const targetFrag = snapshot.fragments[targetFragIndex]!;
+    const parentId = target.parentId;
+    let parentFragIndex = -1;
+    let siblingContainers = 1;
+    let beforeContainers = 0;
+    let childContainers = 0;
+
+    if (snapshot.containers.length > 1) {
+      const primaryByContainer = new Map<string, number>();
+      for (let fi = 0; fi < snapshot.fragments.length; fi++) {
+        const f = snapshot.fragments[fi]!;
+        if (f.role === 'primary') {
+          primaryByContainer.set(f.logicalContainerId, fi);
+        }
+      }
+      if (parentId !== null) {
+        parentFragIndex = primaryByContainer.get(parentId)!;
+      }
+      siblingContainers = 0;
+      for (let ci = 0; ci < snapshot.containers.length; ci++) {
+        const other = snapshot.containers[ci]!;
+        if (other.parentId === target.id) {
+          childContainers++;
+        }
+        if (other.parentId === parentId) {
+          siblingContainers++;
+          if (other.id !== target.id) {
+            const frag = snapshot.fragments[primaryByContainer.get(other.id)!]!;
+            const diff = frag.v - targetFrag.v || frag.u - targetFrag.u;
+            if (diff < 0 || (diff === 0 && other.id < target.id)) {
+              beforeContainers++;
+            }
+          }
+        }
+      }
+    }
+
+    let rows = 0;
+    let childEntities = 0;
+    let parentDirectEntities = 0;
+    for (let ci = 0; ci < snapshot.chunks.length; ci++) {
+      const chunk = snapshot.chunks[ci]!;
+      const { nodeCount, landmarkCount } = checkChunkColumns(chunk);
+      rows += nodeCount + landmarkCount;
+      countFragmentRows(chunk.nodes.fragmentIndex, nodeCount);
+      countFragmentRows(chunk.landmarks.fragmentIndex, landmarkCount);
+    }
+    check(rows === expectedRows, 'Unexpected scene entity count');
+
+    return {
+      kind: 'container',
+      id: target.id,
+      parentId,
+      selected,
+      level: containerDepth(snapshot, parentId),
+      posInSet: parentDirectEntities + beforeContainers + 1,
+      setSize: parentDirectEntities + siblingContainers,
+      childCount: childEntities + childContainers,
+    };
+
+    function countFragmentRows(fragmentIndices: Uint32Array, count: number): void {
+      for (let row = 0; row < count; row++) {
+        const fi = fragmentIndices[row]!;
+        if (fi === targetFragIndex) {
+          childEntities++;
+        } else if (fi === parentFragIndex) {
+          parentDirectEntities++;
+        }
+      }
+    }
+  }
+
+  const targetChunk = snapshot.chunks[target.address.chunk]!;
+  checkChunkColumns(targetChunk);
+  const targetColumns = targetChunk[target.address.kind];
+  const targetRow = target.address.row;
+  const targetU = targetChunk.origin[0]! + targetColumns.u[targetRow]!;
+  const targetV = targetChunk.origin[1]! + targetColumns.v[targetRow]!;
+  const targetFragIndex = target.fragmentIndex;
+
+  let rows = 0;
+  let directEntities = 0;
+  let beforeEntities = 0;
+  for (let ci = 0; ci < snapshot.chunks.length; ci++) {
+    const chunk = snapshot.chunks[ci]!;
+    const { nodeCount, landmarkCount } = checkChunkColumns(chunk);
+    rows += nodeCount + landmarkCount;
+    const ou = chunk.origin[0]!;
+    const ov = chunk.origin[1]!;
+    scanSiblings(chunk.nodes, snapshot.nodes, nodeCount, ou, ov);
+    scanSiblings(chunk.landmarks, snapshot.landmarks, landmarkCount, ou, ov);
+  }
+  check(rows === expectedRows, 'Unexpected scene entity count');
+
+  let childContainers = 0;
+  let containerParentId: string | null = null;
+  for (let i = 0; i < snapshot.containers.length; i++) {
+    const c = snapshot.containers[i]!;
+    if (c.parentId === target.containerId) {
+      childContainers++;
+    }
+    if (c.id === target.containerId) {
+      containerParentId = c.parentId;
+    }
+  }
+
+  const level = containerDepth(snapshot, containerParentId) + 1;
+  const posInSet = beforeEntities + 1;
+  const setSize = directEntities + childContainers;
+  const recordIndex = targetColumns.entityIndex[targetRow]!;
+  return makeFocusTargetInfo(
+    snapshot,
+    target.kind === 'landmark' ? LANDMARK : NODE,
+    recordIndex,
+    targetFragIndex,
+    selected,
+    level,
+    posInSet,
+    setSize,
+    0,
+  );
 
   function scanSiblings(
     columns: ObjectColumns,
-    records: readonly { readonly id: string; readonly containerId: string }[],
+    records: readonly { readonly id: string }[],
+    count: number,
     ou: number,
     ov: number,
   ): void {
-    const count = columns.entityIndex.length;
+    const fragIndices = columns.fragmentIndex;
+    const us = columns.u;
+    const vs = columns.v;
     for (let row = 0; row < count; row++) {
-      const record = records[columns.entityIndex[row]!];
-      check(record !== undefined, 'Invalid scene entity or fragment index');
-      if (record.containerId !== containerId) {
+      if (fragIndices[row] !== targetFragIndex) {
         continue;
       }
       directEntities++;
-      if (
-        record.id !== id &&
-        comparePosition(
-          ou + columns.u[row]!,
-          ov + columns.v[row]!,
-          record.id,
-          targetU,
-          targetV,
-          id,
-        ) < 0
-      ) {
+      const v = ov + vs[row]!;
+      if (v < targetV) {
         beforeEntities++;
+        continue;
+      }
+      if (v > targetV) {
+        continue;
+      }
+      const u = ou + us[row]!;
+      if (u < targetU) {
+        beforeEntities++;
+        continue;
+      }
+      if (u === targetU) {
+        const record = records[columns.entityIndex[row]!];
+        check(record !== undefined, 'Invalid scene entity or fragment index');
+        if (record.id < target.id) {
+          beforeEntities++;
+        }
       }
     }
   }
@@ -313,7 +331,8 @@ interface BranchLists {
 /** Build only from a snapshot accepted by the interaction controller. */
 export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
   const containerCount = snapshot.containers.length;
-  const objectCount = snapshot.nodes.length + snapshot.landmarks.length;
+  const nodeCount = snapshot.nodes.length;
+  const objectCount = nodeCount + snapshot.landmarks.length;
   const count = objectCount + containerCount;
 
   const containerSlotById = new Map<string, number>();
@@ -334,9 +353,7 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     }
   }
 
-  // Flat scratch columns avoid allocating intermediate JS objects per entity.
-  const eKind = new Uint8Array(objectCount);
-  const eRecord = new Uint32Array(objectCount);
+  // Flat scratch columns indexed by [0, nodeCount) for nodes and [nodeCount, objectCount) for landmarks.
   const eFragment = new Uint32Array(objectCount);
   const eU = new Float64Array(objectCount);
   const eV = new Float64Array(objectCount);
@@ -350,8 +367,8 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     check(hasValidOrigin(chunk.origin), 'Detached scene snapshot');
     const ou = chunk.origin[0]!;
     const ov = chunk.origin[1]!;
-    collectRows(chunk.nodes, NODE, ou, ov);
-    collectRows(chunk.landmarks, LANDMARK, ou, ov);
+    collectRows(chunk.nodes, 0, snapshot.nodes, ou, ov);
+    collectRows(chunk.landmarks, nodeCount, snapshot.landmarks, ou, ov);
   }
   check(collected === objectCount, 'Unexpected scene entity count');
 
@@ -367,21 +384,16 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
   const compareBranchIndex = (a: number, b: number): number => {
     const fa = snapshot.fragments[branches[a]!.fragmentIndex]!;
     const fb = snapshot.fragments[branches[b]!.fragmentIndex]!;
-    return comparePosition(
-      fa.u,
-      fa.v,
-      snapshot.containers[a]!.id,
-      fb.u,
-      fb.v,
-      snapshot.containers[b]!.id,
+    return (
+      fa.v - fb.v ||
+      fa.u - fb.u ||
+      compareId(snapshot.containers[a]!.id, snapshot.containers[b]!.id)
     );
   };
   const entityId = (slot: number): string =>
-    eKind[slot] === NODE
-      ? snapshot.nodes[eRecord[slot]!]!.id
-      : snapshot.landmarks[eRecord[slot]!]!.id;
+    slot < nodeCount ? snapshot.nodes[slot]!.id : snapshot.landmarks[slot - nodeCount]!.id;
   const compareEntityIndex = (a: number, b: number): number =>
-    comparePosition(eU[a]!, eV[a]!, entityId(a), eU[b]!, eV[b]!, entityId(b));
+    eV[a]! - eV[b]! || eU[a]! - eU[b]! || compareId(entityId(a), entityId(b));
 
   roots.sort(compareBranchIndex);
   for (let i = 0; i < containerCount; i++) {
@@ -395,9 +407,9 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
   const levels = new Uint32Array(count);
   const posInSets = new Uint32Array(count);
   const setSizes = new Uint32Array(count);
-  const childCounts = new Uint32Array(count);
   const centers = new Float64Array(count * 3);
-  const subtreeEnds = new Uint32Array(count);
+  const childCounts = new Uint32Array(containerCount);
+  const subtreeEnds = new Uint32Array(containerCount);
   const containerEntries = new Uint32Array(containerCount);
   const indexById = new Map<string, number>();
 
@@ -418,12 +430,13 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     while (openBranches.length >= level) {
       subtreeEnds[openBranches.pop()!] = written;
     }
-    openBranches.push(written);
 
     const branch = branches[branchIdx]!;
+    openBranches.push(branch.containerIndex);
     const container = snapshot.containers[branch.containerIndex]!;
     const fragment = snapshot.fragments[branch.fragmentIndex]!;
     const childCount = branch.entities.length + branch.containers.length;
+    childCounts[branch.containerIndex] = childCount;
     containerEntries[writtenContainers++] = written;
     writeEntry(
       CONTAINER,
@@ -433,7 +446,6 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
       level,
       posInSet,
       setSize,
-      childCount,
       fragment.u + fragment.spanU * 0.5,
       fragment.v + fragment.spanV * 0.5,
       0,
@@ -442,15 +454,16 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     const childEntities = branch.entities;
     for (let i = 0; i < childEntities.length; i++) {
       const slot = childEntities[i]!;
+      const isNode = slot < nodeCount;
+      const recordIdx = isNode ? slot : slot - nodeCount;
       writeEntry(
-        eKind[slot]!,
-        eRecord[slot]!,
+        isNode ? NODE : LANDMARK,
+        recordIdx,
         eFragment[slot]!,
         entityId(slot),
         level + 1,
         i + 1,
         childCount,
-        0,
         eCenterU[slot]!,
         eCenterV[slot]!,
         eCenterZ[slot]!,
@@ -462,17 +475,33 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     subtreeEnds[openBranches[i]!] = written;
   }
 
-  return { info, byOrder, byDirection };
+  // Construct runtime closures in a separate lexical scope so V8 releases all build scratch buffers.
+  return createFocusTraversal(
+    snapshot,
+    count,
+    objectCount,
+    kinds,
+    recordIndices,
+    fragmentIndices,
+    levels,
+    posInSets,
+    setSizes,
+    childCounts,
+    centers,
+    subtreeEnds,
+    containerEntries,
+    indexById,
+  );
 
   function collectRows(
     columns: ObjectColumns,
-    kind: typeof NODE | typeof LANDMARK,
+    slotOffset: number,
+    table: readonly { readonly containerId: string }[],
     ou: number,
     ov: number,
   ): void {
     const rowCount = columns.entityIndex.length;
     check(hasObjectColumnLengths(columns, rowCount), 'Unexpected scene column length');
-    const table = kind === NODE ? snapshot.nodes : snapshot.landmarks;
     for (let row = 0; row < rowCount; row++) {
       const recordIdx = columns.entityIndex[row]!;
       const fragIdx = columns.fragmentIndex[row]!;
@@ -482,11 +511,10 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
         record !== undefined && fragment !== undefined,
         'Invalid scene entity or fragment index',
       );
-      const slot = collected++;
+      const slot = slotOffset + recordIdx;
+      collected++;
       const u = ou + columns.u[row]!;
       const v = ov + columns.v[row]!;
-      eKind[slot] = kind;
-      eRecord[slot] = recordIdx;
       eFragment[slot] = fragIdx;
       eU[slot] = u;
       eV[slot] = v;
@@ -515,7 +543,6 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     level: number,
     posInSet: number,
     setSize: number,
-    childCount: number,
     u: number,
     v: number,
     z: number,
@@ -528,11 +555,29 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     levels[idx] = level;
     posInSets[idx] = posInSet;
     setSizes[idx] = setSize;
-    childCounts[idx] = childCount;
     centers[idx * 3] = u;
     centers[idx * 3 + 1] = v;
     centers[idx * 3 + 2] = z;
   }
+}
+
+function createFocusTraversal(
+  snapshot: SceneSnapshot,
+  count: number,
+  objectCount: number,
+  kinds: Uint8Array,
+  recordIndices: Uint32Array,
+  fragmentIndices: Uint32Array,
+  levels: Uint32Array,
+  posInSets: Uint32Array,
+  setSizes: Uint32Array,
+  childCounts: Uint32Array,
+  centers: Float64Array,
+  subtreeEnds: Uint32Array,
+  containerEntries: Uint32Array,
+  indexById: ReadonlyMap<string, number>,
+): FocusTraversal {
+  return { info, byOrder, byDirection };
 
   function idAt(index: number): string {
     const kind = kinds[index]!;
@@ -550,51 +595,17 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     }
     const kind = kinds[index]!;
     const record = recordIndices[index]!;
-    const level = levels[index]!;
-    const posInSet = posInSets[index]!;
-    const setSize = setSizes[index]!;
-    const childCount = childCounts[index]!;
-    if (kind === CONTAINER) {
-      const container = snapshot.containers[record]!;
-      return {
-        kind: 'container',
-        id: container.id,
-        parentId: container.parentId,
-        selected,
-        level,
-        posInSet,
-        setSize,
-        childCount,
-      };
-    }
-    const fragmentId = snapshot.fragments[fragmentIndices[index]!]!.fragmentId;
-    if (kind === LANDMARK) {
-      const landmark = snapshot.landmarks[record]!;
-      return {
-        kind: 'landmark',
-        id: landmark.id,
-        landmarkKind: landmark.kind,
-        containerId: landmark.containerId,
-        fragmentId,
-        selected,
-        level,
-        posInSet,
-        setSize,
-        childCount,
-      };
-    }
-    const node = snapshot.nodes[record]!;
-    return {
-      kind: 'node',
-      id: node.id,
-      containerId: node.containerId,
-      fragmentId,
+    return makeFocusTargetInfo(
+      snapshot,
+      kind,
+      record,
+      fragmentIndices[index]!,
       selected,
-      level,
-      posInSet,
-      setSize,
-      childCount,
-    };
+      levels[index]!,
+      posInSets[index]!,
+      setSizes[index]!,
+      kind === CONTAINER ? childCounts[record]! : 0,
+    );
   }
 
   function byOrder(current: string | null, key: FocusOrderKey): string | null {
@@ -650,7 +661,7 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     if (!isContainer) {
       return current;
     }
-    const end = subtreeEnds[index]!;
+    const end = subtreeEnds[recordIndices[index]!]!;
     const child = inDirection(u, v, z, iso, horizontal, sign, weight, false, index + 1, end);
     if (child >= 0) {
       return idAt(child);

@@ -219,7 +219,7 @@ it('picks flat Assemblies at the stored base height and ignores base height in p
     geometryRevision: 7,
     worldPoint: { z: 0 },
   });
-  expect('face' in ground && ground.face !== undefined).toBe(false);
+  expect('face' in ground).toBe(false);
   const raised = pick({ ...f, ...projected(f.camera, u + 5.75, v + 7, 4) });
   expect(raised).toMatchObject({
     kind: 'node',
@@ -227,7 +227,7 @@ it('picks flat Assemblies at the stored base height and ignores base height in p
     geometryRevision: 7,
     worldPoint: { z: 4 },
   });
-  expect('face' in raised && raised.face !== undefined).toBe(false);
+  expect('face' in raised).toBe(false);
 
   f.camera.setViewMode('plan');
   const resolve = vi.fn(f.world.resolve.bind(f.world));
@@ -239,7 +239,7 @@ it('picks flat Assemblies at the stored base height and ignores base height in p
     geometryRevision: 7,
     worldPoint: { z: 0 },
   });
-  expect('face' in planHit && planHit.face !== undefined).toBe(false);
+  expect('face' in planHit).toBe(false);
   expect(pick({ ...plan, ...projected(f.camera, u + 6.5 + 2 ** -18, v + 7.5, 4) })).toMatchObject({
     kind: 'container',
     geometryRevision: 7,
@@ -248,37 +248,119 @@ it('picks flat Assemblies at the stored base height and ignores base height in p
 });
 
 it('matches fast-path silhouette resolution identically with wrapped WorldPack.resolve', () => {
-  const boxes: readonly AssemblyBox[] = [
-    { min: [0, 0.75, 0], max: [0.25, 1, 0.75], material: 'structure' },
-    { min: [0, 0, 0.75], max: [1, 1, 1], material: 'structure' },
-  ];
-  const f = fixture(
+  // Multi-stage Prisms pack (exercises metric-based stage selection and 3-box stage.shell pre-test).
+  const prismsWorld = compileWorldPack(Prisms);
+  const prismsWrapped: CompiledWorldPack = {
+    ...prismsWorld,
+    resolve: (request) => prismsWorld.resolve(request),
+  };
+  const fp = fixture(
     placed(
       [
-        { id: 'prism', u: 2, v: 2, height: 3, attributes: { metric: 0.7 } },
-        { id: 'flat', u: 5, v: 5, baseZ: 2, height: 3, attributes: { height: 0 } },
-        { id: 'kit', u: 2, v: 2, height: 2, landmarkKind: 'canopy' },
+        { id: 'low', u: 2, v: 2, height: 3, attributes: { metric: 0 } },
+        { id: 'mid', u: 6, v: 2, height: 3, attributes: { metric: 0.55 } },
+        { id: 'high', u: 10, v: 2, height: 3, attributes: { metric: 1 } },
+        { id: 'lm', u: 2, v: 6, height: 2, footprint: [3, 2], landmarkKind: 'tower' },
       ],
       LARGE,
     ),
     'isometric',
-    testWorld(boxes),
+    prismsWorld,
   );
-  const wrapped: CompiledWorldPack = {
-    ...f.world,
-    resolve: (request) => f.world.resolve(request),
-  };
   for (const detail of ['full', 'coarse'] as const) {
     for (const [u, v, z] of [
-      [2.5, 2.5, 1.5],
-      [2.5, 2.5, 2],
-      [2.1, 2.9, 1],
-      [5.5, 5.5, 2],
+      [2.5, 2.5, 0.9],
+      [2.5, 2.5, 2.5], // misses stage-1 shell, must match wrapped
+      [6.5, 2.5, 1.8],
+      [10.5, 2.5, 2.9],
+      [3.5, 7, 1.2],
     ] as const) {
-      const screen = projected(f.camera, LARGE.u + u, LARGE.v + v, z);
-      expect(pick({ ...f, ...screen, detail })).toEqual(
-        pick({ ...f, world: wrapped, ...screen, detail }),
+      const screen = projected(fp.camera, LARGE.u + u, LARGE.v + v, z);
+      expect(pick({ ...fp, ...screen, detail })).toEqual(
+        pick({ ...fp, world: prismsWrapped, ...screen, detail }),
       );
+    }
+  }
+
+  // Custom pack with mapped landmark kind and inset multi-box stage (shell min > 0, max < 1 on [3, 2])
+  // plus height-0 flat shape and multi-box shellExit === scratch.bestZ tie where loser visits first.
+  const insetBoxes: readonly AssemblyBox[] = [
+    { min: [0.2, 0.15, 0.1], max: [0.55, 0.85, 0.8], material: 'structure' },
+    { min: [0.65, 0.25, 0.2], max: [0.9, 0.75, 0.9], material: 'structure' },
+  ];
+  const mappedVariant: AssemblyVariant = {
+    id: 'mapped',
+    sizes: [{ footprint: [3, 2], heightEnvelope: 2 }],
+    coarseMaterial: 'structure',
+    planMaterial: 'structure',
+    channels: [{ channel: 'height', attribute: 'height' }],
+    stages: [{ id: 'split', threshold: 0, boxes: insetBoxes }],
+  };
+  const customWorld = compileWorldPack({
+    ...Prisms,
+    id: 'mapped-inset',
+    assemblies: [
+      {
+        id: 'custom',
+        variants: [
+          mappedVariant,
+          {
+            ...mappedVariant,
+            id: 'fallback',
+            stages: [{ id: 'body', threshold: 0, boxes: [BASE_BOX] }],
+          },
+        ],
+      },
+    ],
+    node: { assembly: 'custom', variant: 'mapped' },
+    landmarkFallback: { assembly: 'custom', variant: 'fallback' },
+    landmarks: { relay: { assembly: 'custom', variant: 'mapped' } },
+  });
+  const customWrapped: CompiledWorldPack = {
+    ...customWorld,
+    resolve: (request) => customWorld.resolve(request),
+  };
+  const fc = fixture(
+    placed(
+      [
+        { id: 'winner', u: 2, v: 2, height: 2, footprint: [3, 2] },
+        {
+          id: 'loser',
+          u: 2,
+          v: 2,
+          height: 4,
+          footprint: [3, 2],
+          attributes: { height: 0.5 }, // larger envelope pops first, identical shellExit === bestZ
+        },
+        { id: 'flat', u: 8, v: 8, baseZ: 2, height: 3, attributes: { height: 0 } },
+        { id: 'relay-lm', u: 8, v: 2, height: 2, footprint: [3, 2], landmarkKind: 'relay' },
+      ],
+      LARGE,
+    ),
+    'isometric',
+    customWorld,
+  );
+  for (const detail of ['full', 'coarse'] as const) {
+    for (const [u, v, z] of [
+      [2.1, 2.5, 1], // outside inset shell.min[0] (0.2 * 3 = 0.6)
+      [2.5, 2.1, 1], // outside inset shell.min[1] (0.15 * 2 = 0.3)
+      [4.9, 3.0, 1], // outside inset shell.max[0] (0.9 * 3 = 2.7)
+      [3.8, 3.0, 1], // between the two inset boxes (gap in [0.55..0.65]*3)
+      [3.2, 3.0, 1.6], // hits first box (tie between winner and loser; winner must win!)
+      [4.3, 3.0, 1.8], // hits second box (tie at shell top z = 1.8; winner must win!)
+      [8.5, 8.5, 2], // flat shape
+      [9.2, 3.0, 1.6], // mapped landmark kind 'relay'
+    ] as const) {
+      const screen = projected(fc.camera, LARGE.u + u, LARGE.v + v, z);
+      const fast = pick({ ...fc, ...screen, detail });
+      const slow = pick({ ...fc, world: customWrapped, ...screen, detail });
+      expect(fast).toEqual(slow);
+      if (u === 4.3 && v === 3.0 && z === 1.8) {
+        expect(fast).toMatchObject({ kind: 'node', id: 'winner' });
+      }
+      if (u === 9.2 && v === 3.0 && z === 1.6) {
+        expect(fast).toMatchObject({ kind: 'landmark', id: 'relay-lm', landmarkKind: 'relay' });
+      }
     }
   }
 });
@@ -379,10 +461,11 @@ it('uses exact fragment extents and the deepest spatial host before background',
     [7.5, 7.5, 'container', 'mid'],
     [9.5, 9.5, 'container', 'root'],
   ] as const) {
-    expect(pick({ ...f, ...projected(f.camera, LARGE.u + u, LARGE.v + v, 0) })).toMatchObject({
-      kind,
-      id,
-    });
+    const hit = pick({ ...f, ...projected(f.camera, LARGE.u + u, LARGE.v + v, 0) });
+    expect(hit).toMatchObject({ kind, id });
+    if (kind === 'landmark') {
+      expect('face' in hit).toBe(false);
+    }
   }
   const camera = {
     mode: 'plan' as const,
@@ -453,14 +536,16 @@ it('traverses multi-level fragment trees (>= 17 fragments) and breaks equal-dept
       spanU: 10,
       spanV: 10,
     })),
-    // Two overlapping equal-depth fragments at (LARGE.u + 40, LARGE.v + 40); higher index (c23) wins.
+    // Two overlapping equal-depth fragments at (LARGE.u + 40, LARGE.v + 40).
+    // Give c23 (higher index 24) a lower Hilbert center than c22 (index 23) so the winner
+    // visits first on the LIFO stack (or vice versa via c24), ensuring index <= bestFragment is exercised.
     {
       fragmentId: 'f-22',
       logicalContainerId: 'c22',
       spatialHostId: 'root',
       role: 'primary' as const,
-      u: LARGE.u + 40,
-      v: LARGE.v + 40,
+      u: LARGE.u + 42,
+      v: LARGE.v + 42,
       spanU: 8,
       spanV: 8,
     },
@@ -469,8 +554,8 @@ it('traverses multi-level fragment trees (>= 17 fragments) and breaks equal-dept
       logicalContainerId: 'c23',
       spatialHostId: 'root',
       role: 'primary' as const,
-      u: LARGE.u + 42,
-      v: LARGE.v + 42,
+      u: LARGE.u + 40,
+      v: LARGE.v + 40,
       spanU: 8,
       spanV: 8,
     },
@@ -489,12 +574,13 @@ it('traverses multi-level fragment trees (>= 17 fragments) and breaks equal-dept
     },
     'plan',
   );
+  // Overlap region [42..48]: c23 (index 24) wins even when visited ahead of c22 (index 23).
   expect(pick({ ...f, ...projected(f.camera, LARGE.u + 44, LARGE.v + 44, 0) })).toMatchObject({
     kind: 'container',
     id: 'c23',
     fragmentIndex: 24,
   });
-  expect(pick({ ...f, ...projected(f.camera, LARGE.u + 41, LARGE.v + 41, 0) })).toMatchObject({
+  expect(pick({ ...f, ...projected(f.camera, LARGE.u + 49, LARGE.v + 49, 0) })).toMatchObject({
     kind: 'container',
     id: 'c22',
     fragmentIndex: 23,
@@ -728,7 +814,7 @@ it('keeps p95 pick time below 0.5 ms on sparse, dense, stage-1, and miss 10,000-
     {
       name: 'stage1-overlap',
       scene: placed(stage1Overlap, LARGE),
-      expectHits: 'any' as const,
+      expectHits: 'mostly' as const,
       offset: [0.5, 0.5, 2.5] as const,
     },
     {

@@ -54,6 +54,7 @@ export type InteractionTarget =
     };
 
 export interface HoverChangeEvent {
+  /** Previous hovered ID; remains set even when a controlled ID is absent from the scene. */
   readonly previousId: string | null;
   readonly previous: InteractionTarget | null;
   readonly next: InteractionTarget | null;
@@ -146,7 +147,7 @@ export interface InteractionController {
   /** Monotonic revision of this controller's highlights. */
   readonly highlightRevision: number;
   getTarget(id: string): InteractionTarget | null;
-  getHighlights(): readonly HighlightTarget[];
+  getHighlights(this: void): readonly HighlightTarget[];
   applyHoverHit(hit: PickResult, source?: InteractionSource): void;
   applyClickHit(hit: PickResult, mode?: SelectionMode, source?: InteractionSource): void;
   select(id: string, mode?: SelectionMode, source?: InteractionSource): void;
@@ -155,16 +156,33 @@ export interface InteractionController {
   setFocus(id: string | null, source?: InteractionSource): void;
   sync(state: ControlledInteractionState): void;
   setScene(snapshot: SceneSnapshot): void;
-  subscribe(listener: () => void): () => void;
+  subscribe(this: void, listener: () => void): () => void;
 }
 
+const mintedSelections = /* @__PURE__ */ new WeakSet<readonly string[]>();
 const EMPTY_SELECTION: readonly string[] = /* @__PURE__ */ Object.freeze([]);
 const EMPTY_SELECTION_SET: ReadonlySet<string> = /* @__PURE__ */ new Set();
+
+function mintSelection(ids: string[]): readonly string[] {
+  if (ids.length === 0) {
+    return EMPTY_SELECTION;
+  }
+  const frozen = Object.freeze(ids);
+  mintedSelections.add(frozen);
+  return frozen;
+}
 
 function readSelection(input: unknown): {
   readonly ids: readonly string[];
   readonly set: ReadonlySet<string>;
 } {
+  if (input === EMPTY_SELECTION) {
+    return { ids: EMPTY_SELECTION, set: EMPTY_SELECTION_SET };
+  }
+  if (Array.isArray(input) && mintedSelections.has(input)) {
+    const ids = input as readonly string[];
+    return { ids, set: new Set(ids) };
+  }
   const set = new Set<string>();
   forEachDense(input, 'selection', (id) => {
     check(typeof id === 'string' && id.length > 0, 'Invalid selection ID');
@@ -172,7 +190,7 @@ function readSelection(input: unknown): {
   });
   return set.size === 0
     ? { ids: EMPTY_SELECTION, set: EMPTY_SELECTION_SET }
-    : { ids: Object.freeze([...set]), set };
+    : { ids: mintSelection([...set]), set };
 }
 
 function validateHover(id: unknown): asserts id is string | null {
@@ -203,7 +221,7 @@ function selectId(
   mode: SelectionMode,
 ): readonly string[] {
   if (mode === 'replace') {
-    return selection.length === 1 && selection[0] === id ? selection : Object.freeze([id]);
+    return selection.length === 1 && selection[0] === id ? selection : mintSelection([id]);
   }
   const contains = selectedSet.has(id);
   if (contains) {
@@ -212,9 +230,9 @@ function selectId(
     }
     return selection.length === 1
       ? EMPTY_SELECTION
-      : Object.freeze(selection.filter((value) => value !== id));
+      : mintSelection(selection.filter((value) => value !== id));
   }
-  return mode === 'remove' ? selection : Object.freeze([...selection, id]);
+  return mode === 'remove' ? selection : mintSelection([...selection, id]);
 }
 
 function knownId(index: TargetIndex, id: string | null): string | null {
@@ -545,7 +563,7 @@ export function createInteractionController(
         ? selection
         : selection.every((id) => nextIndex.slots.has(id))
           ? selection
-          : Object.freeze(selection.filter((id) => nextIndex.slots.has(id)));
+          : mintSelection(selection.filter((id) => nextIndex.slots.has(id)));
       const nextHover = hoverControlled ? hoveredId : knownId(nextIndex, hoveredId);
       const nextFocus = knownId(nextIndex, focusedId);
 

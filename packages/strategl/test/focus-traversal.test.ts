@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { createInteractionController } from '../src/interaction/controller.js';
 import {
   buildFocusTraversal,
   focusTargetInfo,
@@ -56,24 +57,32 @@ function scene(containers: readonly Container[]): PlacedScene {
 function hierarchy() {
   const root = { id: 'root', parentId: null };
   const branchA = { id: 'branchA', parentId: 'root' };
+  const leafA = { id: 'leafA', parentId: 'branchA' };
   const branchB = { id: 'branchB', parentId: 'root' };
   const other = { id: 'other', parentId: null };
   return packScene({
-    ...scene([other, branchB, root, branchA]),
+    ...scene([other, branchB, root, leafA, branchA]),
     fragments: [
       fragment(other, 24, 24),
       fragment(branchB, 8, 8),
       fragment(root, 0, 0),
+      fragment(leafA, 6, 10),
       fragment(branchA, 4, 8),
     ],
     nodes: [
       { id: 'r2', containerId: 'root' },
+      { id: 'a0', containerId: 'branchA' },
       { id: 'b1', containerId: 'branchB' },
       { id: 'r1', containerId: 'root' },
     ],
-    landmarks: [{ id: 'a1', kind: 'marker', containerId: 'branchA' }],
+    landmarks: [
+      { id: 'rl', kind: 'hub', containerId: 'root' },
+      { id: 'a1', kind: 'marker', containerId: 'branchA' },
+    ],
     placements: [
       place('r2', 'ground-root', 8, 4),
+      place('rl', 'ground-root', 6, 4),
+      place('a0', 'ground-branchA', 4, 8),
       place('b1', 'ground-branchB', 8, 8),
       place('a1', 'ground-branchA', 4, 8),
       place('r1', 'ground-root', 4, 4),
@@ -105,14 +114,18 @@ const isometric: FocusCamera = { ...plan, mode: 'isometric' };
 describe('focus traversal', () => {
   it('orders direct entities before child containers and matches single-target focusTargetInfo', () => {
     const snap = hierarchy();
+    const controller = createInteractionController({ snapshot: snap });
     const table = buildFocusTraversal(snap);
     const expected = [
-      ['root', 1, 1, 2, 4],
-      ['r1', 2, 1, 4, 0],
-      ['r2', 2, 2, 4, 0],
-      ['branchA', 2, 3, 4, 1],
-      ['a1', 3, 1, 1, 0],
-      ['branchB', 2, 4, 4, 1],
+      ['root', 1, 1, 2, 5],
+      ['r1', 2, 1, 5, 0],
+      ['rl', 2, 2, 5, 0],
+      ['r2', 2, 3, 5, 0],
+      ['branchA', 2, 4, 5, 3],
+      ['a0', 3, 1, 3, 0],
+      ['a1', 3, 2, 3, 0],
+      ['leafA', 3, 3, 3, 0],
+      ['branchB', 2, 5, 5, 1],
       ['b1', 3, 1, 1, 0],
       ['other', 1, 2, 2, 0],
     ] as const;
@@ -122,10 +135,11 @@ describe('focus traversal', () => {
       expect(current).toBe(id);
       const fromTable = table.info(id, false);
       expect(fromTable).toMatchObject({ level, posInSet, setSize, childCount });
-      expect(focusTargetInfo(snap, id, false)).toEqual(fromTable);
-      expect(focusTargetInfo(snap, id, true)).toEqual(table.info(id, true));
+      const resolved = controller.getTarget(id)!;
+      expect(focusTargetInfo(snap, resolved, false)).toEqual(fromTable);
+      expect(focusTargetInfo(snap, resolved, true)).toEqual(table.info(id, true));
     }
-    expect(focusTargetInfo(snap, 'missing', false)).toBeNull();
+    expect(controller.getTarget('missing')).toBeNull();
     expect(table.byOrder(current, ']')).toBe('other');
     expect(table.byOrder(null, '[')).toBe('other');
     for (const [id] of [...expected].reverse().slice(1)) {
@@ -143,10 +157,64 @@ describe('focus traversal', () => {
       fragmentId: 'ground-branchA',
       containerId: 'branchA',
       level: 3,
-      posInSet: 1,
-      setSize: 1,
+      posInSet: 2,
+      setSize: 3,
       childCount: 0,
     });
+  });
+
+  it('handles d^2 underflow and overflow cleanly via Math.hypot fallback in nearest()', () => {
+    // Underflow: container-only scene (Float64 fragment centers 1e-200 and 2e-200).
+    // Camera at 2e-200 gives 'far' sx = -1e-200 (sx^2 underflows to 0) and 'near' sx = 0.
+    // Without the underflow guard, 'far' would lock in d^2 = 0 and beat 'near'.
+    const far = { id: 'far', parentId: null };
+    const near = { id: 'near', parentId: null };
+    const tinyBase = packScene({
+      ...scene([far, near]),
+      fragments: [fragment(far, 0, 0, 2, 2), fragment(near, 0, 0, 4, 2)],
+    });
+    const tinySnap = {
+      ...tinyBase,
+      fragments: [
+        { ...tinyBase.fragments[0]!, u: 0, v: 0, spanU: 2e-200, spanV: 2e-200 },
+        { ...tinyBase.fragments[1]!, u: 0, v: 0, spanU: 4e-200, spanV: 2e-200 },
+      ],
+    };
+    const tinyTable = buildFocusTraversal(tinySnap);
+    expect(
+      tinyTable.byDirection(null, 'ArrowRight', {
+        mode: 'plan',
+        centerU: 2e-200,
+        centerV: 1e-200,
+      }),
+    ).toBe('near');
+
+    // Overflow: 'first' has distance 5 (d^2 = 25), 'huge' overflows d^2 to Infinity and forces
+    // useHypot = true with bestDistance = Math.sqrt(25) = 5, and 'mid' has distance 10 (< 25, > 5).
+    // Without Math.sqrt(bestDistance), 'mid' would wrongly beat 'first'.
+    const first = { id: 'first', parentId: null };
+    const huge = { id: 'huge', parentId: null };
+    const mid = { id: 'mid', parentId: null };
+    const bigBase = packScene({
+      ...scene([first, huge, mid]),
+      fragments: [
+        fragment(first, 0, 0, 10, 2), // center (5, 1) -> dist 5 from (10, 1)
+        fragment(huge, 0, 1, 2, 2),
+        fragment(mid, 19, 2, 2, 2), // center (20, 3) -> dist ~10.2 from (10, 1)
+      ],
+    });
+    const bigSnap = {
+      ...bigBase,
+      fragments: [
+        bigBase.fragments[0]!,
+        { ...bigBase.fragments[1]!, u: 1e200, v: 1, spanU: 1e190, spanV: 2 },
+        bigBase.fragments[2]!,
+      ],
+    };
+    const bigTable = buildFocusTraversal(bigSnap);
+    expect(
+      bigTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 10, centerV: 1 }),
+    ).toBe('first');
   });
 
   it('walks a 15,000-level chain iteratively', () => {
@@ -300,9 +368,10 @@ describe('focus traversal', () => {
     expect(table.byOrder(null, 'End')).toBeNull();
     expect(table.byDirection(null, 'ArrowLeft', plan)).toBeNull();
     const snapshot = hierarchy();
+    const targetBeforeTransfer = createInteractionController({ snapshot }).getTarget('r1')!;
     structuredClone(snapshot, { transfer: getTransferList(snapshot) });
     expect(() => buildFocusTraversal(snapshot)).toThrow(RangeError);
-    expect(() => focusTargetInfo(snapshot, 'r1', false)).toThrow(RangeError);
+    expect(() => focusTargetInfo(snapshot, targetBeforeTransfer, false)).toThrow(RangeError);
   });
 
   it('measures a one-time 10,000-node build separately from warmed directional steps', () => {

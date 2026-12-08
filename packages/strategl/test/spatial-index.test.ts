@@ -129,6 +129,103 @@ describe('spatial index', () => {
     expect(tree.chunkEntityNodeOffsets[1]).toBe(tree.entityTreeIndices.length);
   });
 
+  it('sorts >= 256 leaves stably by unsigned Hilbert key across odd and even radix passes', () => {
+    // All four dyadic Float32 coordinates have low Hilbert byte 0xaa (uniform pass 0),
+    // while bytes 1..3 vary (3 non-uniform passes -> exercises odd-pass copy-back).
+    // Listed in reverse key order: 0xeaaaaaaa, 0xaaaaaaaa, 0x03aaaaaa, 0x000003aa.
+    const oddCoords = [
+      [32768 / 4096, 0],
+      [65535 / 4096, 65535 / 4096],
+      [0, 4096 / 4096],
+      [0, 16 / 4096],
+    ] as const;
+    for (const count of [255, 256, 257]) {
+      const nodes = Array.from({ length: count }, (_, i) => ({
+        id: `n-${i}`,
+        containerId: 'root',
+      }));
+      const snapshot = packScene({
+        ...emptyScene(),
+        containers: [{ id: 'root', parentId: null }],
+        fragments: [
+          {
+            fragmentId: 'ground',
+            logicalContainerId: 'root',
+            spatialHostId: 'root',
+            role: 'primary',
+            u: 0,
+            v: 0,
+            spanU: 16,
+            spanV: 16,
+          },
+        ],
+        nodes,
+        placements: nodes.map((node, i) => {
+          const [u, v] = oddCoords[i % oddCoords.length]!;
+          return {
+            entityId: node.id,
+            fragmentId: 'ground',
+            u,
+            v,
+            baseZ: 0,
+            heightEnvelope: 0,
+          };
+        }),
+      });
+      const tree = decodeSpatialIndex(buildSpatialIndex(snapshot));
+      expect(tree.chunkCount).toBe(1);
+      const leafOrder = [...tree.entityTreeIndices.subarray(0, count)];
+      // Expected stable unsigned order: group 3 (0x000003aa), group 2 (0x03aaaaaa),
+      // group 1 (0xaaaaaaaa), group 0 (0xeaaaaaaa), preserving ascending index within each group.
+      const expected: number[] = [];
+      for (const group of [3, 2, 1, 0]) {
+        for (let i = group; i < count; i += 4) {
+          expected.push(i);
+        }
+      }
+      expect(leafOrder).toEqual(expected);
+    }
+
+    // Also cover 4 non-uniform passes including exact 0x00000000 and 0xffffffff unsigned bounds.
+    const fullCoords = [
+      [65535 / 4096, 0], // 0xffffffff
+      [0, 0], // 0x00000000
+      [65535 / 4096, 65535 / 4096], // 0xaaaaaaaa
+      [0, 4096 / 4096], // 0x03aaaaaa
+    ] as const;
+    const count = 256;
+    const nodes = Array.from({ length: count }, (_, i) => ({ id: `b-${i}`, containerId: 'root' }));
+    const boundarySnap = packScene({
+      ...emptyScene(),
+      containers: [{ id: 'root', parentId: null }],
+      fragments: [
+        {
+          fragmentId: 'ground',
+          logicalContainerId: 'root',
+          spatialHostId: 'root',
+          role: 'primary',
+          u: 0,
+          v: 0,
+          spanU: 16,
+          spanV: 16,
+        },
+      ],
+      nodes,
+      placements: nodes.map((node, i) => {
+        const [u, v] = fullCoords[i % fullCoords.length]!;
+        return { entityId: node.id, fragmentId: 'ground', u, v, baseZ: 0, heightEnvelope: 0 };
+      }),
+    });
+    const boundaryTree = decodeSpatialIndex(buildSpatialIndex(boundarySnap));
+    const expectedFull: number[] = [];
+    for (const group of [1, 3, 2, 0]) {
+      for (let i = group; i < count; i += 4) {
+        expectedFull.push(i);
+      }
+    }
+    expect([...boundaryTree.entityTreeIndices.subarray(0, count)]).toEqual(expectedFull);
+  });
+
   it('orders extreme finite Hilbert centers without NaNs in index bounds', () => {
     const source = oneChunk(0);
     const template = source.chunks[0]!;
@@ -233,11 +330,26 @@ describe('spatial index', () => {
         ...source,
         chunks: source.chunks.map((chunk) => ({ ...chunk, origin: new Float64Array([0, 0, 1]) })),
       },
+      // Valid-but-tight chunk.bounds failures across all 6 faces (must reach validateColumns, not isValidBounds).
       {
         ...source,
         chunks: source.chunks.map((chunk) => ({
           ...chunk,
-          bounds: { ...chunk.bounds, maxHeightZ: 0 },
+          bounds: { ...chunk.bounds, maxHeightZ: chunk.bounds.minZ },
+        })),
+      },
+      {
+        ...source,
+        chunks: source.chunks.map((chunk) => ({
+          ...chunk,
+          bounds: { ...chunk.bounds, minZ: chunk.bounds.maxHeightZ },
+        })),
+      },
+      {
+        ...source,
+        chunks: source.chunks.map((chunk) => ({
+          ...chunk,
+          bounds: { ...chunk.bounds, minU: chunk.bounds.maxU },
         })),
       },
       {
@@ -247,16 +359,60 @@ describe('spatial index', () => {
           bounds: { ...chunk.bounds, maxU: chunk.bounds.minU },
         })),
       },
+      {
+        ...source,
+        chunks: source.chunks.map((chunk) => ({
+          ...chunk,
+          bounds: { ...chunk.bounds, minV: chunk.bounds.maxV },
+        })),
+      },
+      {
+        ...source,
+        chunks: source.chunks.map((chunk) => ({
+          ...chunk,
+          bounds: { ...chunk.bounds, maxV: chunk.bounds.minV },
+        })),
+      },
     ];
     for (const snapshot of invalid) {
       expect(() => buildSpatialIndex(snapshot as SceneSnapshot)).toThrow(RangeError);
     }
 
+    // Spoofed own [Symbol.toStringTag] on wrong TypedArray types must be rejected with RangeError (never TypeError).
+    const spoofedOrigin = structuredClone(source);
+    const fakeOrigin = new Uint8Array(24);
+    Object.defineProperty(fakeOrigin, Symbol.toStringTag, { value: 'Float64Array' });
+    (spoofedOrigin.chunks[0] as unknown as { origin: unknown }).origin = fakeOrigin;
+    expect(() => buildSpatialIndex(spoofedOrigin)).toThrow(RangeError);
+
+    const spoofedSpan = structuredClone(source);
+    const nodeChunk = spoofedSpan.chunks.find((chunk) => chunk.nodes.spanU.length > 0)!;
+    const fakeSpan = new Float32Array([1.5]);
+    Object.defineProperty(fakeSpan, Symbol.toStringTag, { value: 'Uint32Array' });
+    (nodeChunk.nodes as unknown as { spanU: unknown }).spanU = fakeSpan;
+    expect(() => buildSpatialIndex(spoofedSpan)).toThrow(RangeError);
+
+    const spoofedBigInt = structuredClone(source);
+    const bigChunk = spoofedBigInt.chunks.find((chunk) => chunk.nodes.u.length > 0)!;
+    const fakeBigInt = new BigInt64Array([1n]);
+    Object.defineProperty(fakeBigInt, Symbol.toStringTag, { value: 'Float32Array' });
+    (bigChunk.nodes as unknown as { u: unknown }).u = fakeBigInt;
+    expect(() => buildSpatialIndex(spoofedBigInt)).toThrow(RangeError);
+
+    // Local u + spanU === u collapse AND world-space maxU === minU collapse at extreme origin.
     const collapsed = structuredClone(source);
     const firstChunk = collapsed.chunks.find((chunk) => chunk.nodes.u.length > 0)!;
     firstChunk.nodes.u[0] = 1e20;
     firstChunk.bounds.maxU = 1e21;
     expect(() => buildSpatialIndex(collapsed)).toThrow(RangeError);
+
+    const worldCollapsed = structuredClone(source);
+    const wc = worldCollapsed.chunks.find((chunk) => chunk.nodes.u.length > 0)!;
+    wc.origin[0] = 1e20;
+    wc.nodes.u[0] = 0;
+    wc.bounds.minU = 1e20;
+    wc.bounds.maxU = 1e20;
+    expect(() => buildSpatialIndex(worldCollapsed)).toThrow(RangeError);
 
     const nested = packScene({
       ...sampleScene(),
@@ -343,6 +499,20 @@ describe('spatial index', () => {
       new Uint32Array(buffer, byte, 1)[0] = value;
       eagerInvalid.push({ ...source, buffer });
     }
+    // Header tree-size invariants (chunkNodes/Levels, fragmentNodes/Levels) are rejected eagerly in O(1),
+    // even when total byteLength matches payloadBytes(counts) and even on getTransferList().
+    const emptyBuf = buildSpatialIndex(packScene(emptyScene()));
+    const forgedEmptyBuf = new ArrayBuffer(168);
+    const forgedHeader = new Uint32Array(forgedEmptyBuf, 0, 16);
+    forgedHeader.set(new Uint32Array(emptyBuf.buffer, 0, 16));
+    forgedHeader[6] = 1; // chunkNodes = 1 for chunkCount = 0
+    forgedHeader[7] = 1; // chunkLevels = 1 for chunkCount = 0
+    forgedHeader[10] = 1; // fragmentNodes = 1 for fragmentCount = 0
+    forgedHeader[11] = 1; // fragmentLevels = 1 for fragmentCount = 0
+    const forgedEmptyIndex: SpatialIndex = { ...emptyBuf, buffer: forgedEmptyBuf };
+    expect(() => queryFrustumChunks(forgedEmptyIndex, plan)).toThrow(RangeError);
+    expect(() => getTransferList(forgedEmptyIndex)).toThrow(RangeError);
+
     for (const index of eagerInvalid) {
       expect(() => queryFrustumChunks(index, plan)).toThrow(RangeError);
     }
@@ -382,19 +552,39 @@ describe('spatial index', () => {
       );
     }
 
-    // Fragment tree corruptions fail when pick() enters the ground fallback.
-    const badDepth = source.buffer.slice();
-    new Uint32Array(badDepth, tree.fragmentDepths.byteOffset, 1)[0] = 1;
-    expect(() =>
-      pick({
-        snapshot,
-        index: { ...source, buffer: badDepth },
-        camera: { ...camera, centerU: 1.5, centerV: 1.5 },
-        world,
-        xCss: 50,
-        yCss: 50,
-      }),
-    ).toThrow(RangeError);
+    // Fragment tree corruptions stay lazy until pick() enters the ground fallback.
+    const fragmentMutations: Array<(buf: ArrayBuffer) => void> = [
+      (buf) => {
+        new Uint32Array(buf, tree.fragmentDepths.byteOffset, 1)[0] = 1;
+      },
+      (buf) => {
+        new Float64Array(buf, tree.fragmentTreeBoxes.byteOffset, 4)[0] = NaN;
+      },
+      (buf) => {
+        new Uint32Array(buf, tree.fragmentTreeIndices.byteOffset, 1)[0] = 1;
+      },
+    ];
+    for (const mutate of fragmentMutations) {
+      const buffer = source.buffer.slice();
+      mutate(buffer);
+      const corrupted: SpatialIndex = { ...source, buffer };
+      // Frustum queries and direct entity hits do not read the fragment tree.
+      expect(queryFrustumChunks(corrupted, camera)).toEqual([0]);
+      expect(pick({ snapshot, index: corrupted, camera, world, xCss: 50, yCss: 50 }).kind).toBe(
+        'node',
+      );
+      // Missing all entities enters findFragment() and rejects the corrupted fragment section.
+      expect(() =>
+        pick({
+          snapshot,
+          index: corrupted,
+          camera: { ...camera, centerU: 1.5, centerV: 1.5 },
+          world,
+          xCss: 50,
+          yCss: 50,
+        }),
+      ).toThrow(RangeError);
+    }
   });
 
   it('matches a scan of camera-intersecting chunks, including ground-only chunks and tall roofs', () => {

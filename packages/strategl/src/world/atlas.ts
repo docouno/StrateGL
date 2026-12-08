@@ -52,13 +52,14 @@ export function compileMaterials(source: unknown, context = 'materials'): Compil
     }
     const albedoBytes = own(tile, 'albedo');
     const maskBytes = own(tile, 'masks');
-    check(
-      isTypedArray(albedoBytes, '[object Uint8Array]') &&
-        albedoBytes.length === tilePixels * 4 &&
-        isTypedArray(maskBytes, '[object Uint8Array]') &&
-        maskBytes.length === tilePixels * 2,
-      `Invalid material tile "${id}" byte arrays`,
-    );
+    if (!(
+      isTypedArray(albedoBytes, 'Uint8Array') &&
+      albedoBytes.length === tilePixels * 4 &&
+      isTypedArray(maskBytes, 'Uint8Array') &&
+      maskBytes.length === tilePixels * 2
+    )) {
+      throw new RangeError(`Invalid material tile "${id}" byte arrays`);
+    }
     for (let i = 3; i < albedoBytes.length; i += 4) {
       if (albedoBytes[i] !== 255) {
         throw new RangeError(`Material tile "${id}" must be opaque`);

@@ -692,13 +692,15 @@ it('merges roles in deterministic render order and exposes exact Float64 bounds 
 
 it('patches hover and focus highlights incrementally with large selections', () => {
   const snapshot = packScene(buildFlatScene({ nodeCount: 5_000 }));
+  const landmarkId = snapshot.landmarks[0]!.id;
   const allNodes = snapshot.nodes.map((n) => n.id);
   const controller = createInteractionController({ snapshot, defaultSelection: allNodes });
   const initialHighlights = controller.getHighlights();
+  const initialOrder = initialHighlights.map((h) => h.id);
   expect(initialHighlights).toHaveLength(5_000);
   const untouchedBefore = initialHighlights[2_500]!;
 
-  // Warmup + measure 200 hover transitions across a 5,000-node selection.
+  // Warmup + measure 200 hover transitions across a 5,000-node selection (including wraparound 99 -> 0).
   for (let i = 0; i < 40; i++) {
     controller.setHover(allNodes[i]!);
   }
@@ -709,6 +711,8 @@ it('patches hover and focus highlights incrementally with large selections', () 
   const elapsed = performance.now() - before;
   const afterHighlights = controller.getHighlights();
   expect(afterHighlights).toHaveLength(5_000);
+  // Full deterministic order must survive multi-replacement merges (replacements.length > 1).
+  expect(afterHighlights.map((h) => h.id)).toEqual(initialOrder);
   // Unchanged selected targets reuse their exact frozen object instances.
   expect(afterHighlights[2_500]).toBe(untouchedBefore);
   expect(afterHighlights.find((h) => h.id === allNodes[99])?.roles).toEqual([
@@ -716,6 +720,58 @@ it('patches hover and focus highlights incrementally with large selections', () 
     'hovered',
   ]);
   expect(elapsed).toBeLessThan(100);
+
+  // Backward focus jump across selected targets preserves full order and roles.
+  controller.setFocus(allNodes[99]!);
+  controller.setFocus(allNodes[0]!);
+  const afterFocus = controller.getHighlights();
+  expect(afterFocus.map((h) => h.id)).toEqual(initialOrder);
+  expect(afterFocus.find((h) => h.id === allNodes[0])?.roles).toEqual(['selected', 'focused']);
+  expect(afterFocus.find((h) => h.id === allNodes[99])?.roles).toEqual(['selected', 'hovered']);
+
+  // Inserting and removing unselected landmark and container targets preserves render order.
+  controller.setHover(landmarkId);
+  controller.setFocus('root');
+  const withUnselected = controller.getHighlights();
+  expect(withUnselected).toHaveLength(5_002);
+  expect(withUnselected.at(-1)).toMatchObject({
+    kind: 'container',
+    id: 'root',
+    roles: ['focused'],
+  });
+  expect(withUnselected.find((h) => h.id === landmarkId)).toMatchObject({
+    kind: 'landmark',
+    id: landmarkId,
+    roles: ['hovered'],
+  });
+  controller.setHover(null);
+  controller.setFocus(null);
+  expect(controller.getHighlights().map((h) => h.id)).toEqual(initialOrder);
+
+  // Controlled ghost-to-ghost hover no-op returns null from patchHighlights without bumping revision,
+  // and syncing back event.next preserves selection array identity for O(1) hover fast-path.
+  let proposed: readonly string[] | null = null;
+  const controlled = createInteractionController({
+    snapshot,
+    selection: [],
+    hover: 'ghost-1',
+    onSelectionChange: (event) => {
+      proposed = event.next;
+    },
+  });
+  const ghostRev = controlled.highlightRevision;
+  const ghostHighlights = controlled.getHighlights();
+  controlled.sync({ hover: 'ghost-2' });
+  expect(controlled.highlightRevision).toBe(ghostRev);
+  expect(controlled.getHighlights()).toBe(ghostHighlights);
+
+  controlled.select(allNodes[0]!);
+  expect(proposed).not.toBeNull();
+  controlled.sync({ selection: proposed!, hover: allNodes[1]! });
+  expect(controlled.selection).toBe(proposed);
+  controlled.sync({ selection: proposed!, hover: allNodes[2]! });
+  expect(controlled.selection).toBe(proposed);
+  expect(controlled.hoveredId).toBe(allNodes[2]);
 });
 
 it('validates runtime arguments and scene geometry without a partial commit', () => {

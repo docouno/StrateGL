@@ -246,9 +246,9 @@ export function attachAccessibility(
   check(surface instanceof view.HTMLElement, 'Expected an HTML element surface');
   check(!activeSurfaces.has(surface), 'Accessibility is already attached to this surface');
 
-  const { controller, camera, formatAnnouncement } = options;
+  const { controller, camera, describeTarget, formatAnnouncement } = options;
   const displayName = (target: FocusTargetInfo): string => {
-    const label = options.describeTarget?.(target);
+    const label = describeTarget?.(target);
     return label?.trim() ? label : defaultDescription(target);
   };
   const hostLabel = surface.getAttribute('aria-label')?.trim();
@@ -285,6 +285,7 @@ export function attachAccessibility(
   let selection = controller.selection;
   let selectedIds = new Set(selection);
   let focusedId: string | null = null;
+  let focusedTarget: FocusTargetInfo | null = null;
   let traversal: FocusTraversal | undefined;
   let refreshing = false;
   let refreshPending = false;
@@ -336,9 +337,18 @@ export function attachAccessibility(
   }
 
   function targetInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
-    return traversal
-      ? traversal.info(targetId, selected)
-      : focusTargetInfo(snapshot, targetId, selected);
+    if (traversal !== undefined) {
+      return traversal.info(targetId, selected);
+    }
+    const target = controller.getTarget(targetId);
+    return target === null ? null : focusTargetInfo(snapshot, target, selected);
+  }
+
+  function resolveTargetInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
+    if (focusedTarget !== null && focusedTarget.id === targetId) {
+      return focusedTarget.selected === selected ? focusedTarget : { ...focusedTarget, selected };
+    }
+    return targetInfo(targetId, selected);
   }
 
   function formatEvent(event: FocusAnnouncementEvent): string {
@@ -424,6 +434,7 @@ export function attachAccessibility(
       traversal = undefined;
     }
     if (sceneChanged || focusChanged) {
+      focusedTarget = null;
       resetIntent();
     }
     const previousIds = selectedIds;
@@ -433,7 +444,17 @@ export function attachAccessibility(
       selection = nextSelection;
       resetIntent();
     }
-    const target = nextFocus === null ? null : targetInfo(nextFocus, selectedIds.has(nextFocus));
+    let target: FocusTargetInfo | null = null;
+    if (nextFocus !== null) {
+      const isSelected = selectedIds.has(nextFocus);
+      target =
+        focusedTarget !== null && focusedTarget.id === nextFocus
+          ? focusedTarget.selected === isSelected
+            ? focusedTarget
+            : { ...focusedTarget, selected: isSelected }
+          : targetInfo(nextFocus, isSelected);
+    }
+    focusedTarget = target;
     renderActive(target, focusChanged);
     focusedId = nextFocus;
     if (!notify || disposed || !surface.matches(':focus')) {
@@ -447,7 +468,7 @@ export function attachAccessibility(
       }
     }
     if (selectionChanged && !disposed && surface.matches(':focus')) {
-      const event = classifySelection(previousIds, selectedIds, intent, targetInfo);
+      const event = classifySelection(previousIds, selectedIds, intent, resolveTargetInfo);
       if (event !== null) {
         const msg = formatEvent(event);
         if (msg.length > 0) {
@@ -471,7 +492,9 @@ export function attachAccessibility(
   }
 
   function handleKey(event: KeyboardEvent): void {
-    resetIntent();
+    if (!event.repeat) {
+      resetIntent();
+    }
     event.preventDefault();
   }
 
@@ -524,9 +547,15 @@ export function attachAccessibility(
             } else if (selectedIds.has(focusedId)) {
               pending = { kind: 'toggle-off', targetId: focusedId };
             }
-            controller.select(focusedId, toggle ? 'toggle' : 'replace', 'keyboard');
-            if (!controller.selectionControlled) {
+            try {
+              controller.select(focusedId, toggle ? 'toggle' : 'replace', 'keyboard');
+            } catch (error) {
               resetIntent();
+              throw error;
+            } finally {
+              if (!controller.selectionControlled) {
+                resetIntent();
+              }
             }
           }
         }
@@ -554,6 +583,7 @@ export function attachAccessibility(
     abort.abort();
     unsubscribe();
     traversal = undefined;
+    focusedTarget = null;
     selectedIds.clear();
     pending = null;
     surface.removeAttribute('aria-activedescendant');

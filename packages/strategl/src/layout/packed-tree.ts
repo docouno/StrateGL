@@ -9,17 +9,6 @@ export interface PackedTree {
   readonly dimensions: 2 | 3;
 }
 
-export function treeSize(leaves: number): { nodes: number; levels: number } {
-  let nodes = leaves;
-  let levels = leaves > 0 ? 1 : 0;
-  while (leaves > SPATIAL_NODE_SIZE) {
-    leaves = Math.ceil(leaves / SPATIAL_NODE_SIZE);
-    nodes += leaves;
-    levels++;
-  }
-  return { nodes, levels };
-}
-
 export function treeNodeCount(leaves: number): number {
   let nodes = leaves;
   while (leaves > SPATIAL_NODE_SIZE) {
@@ -202,7 +191,6 @@ export function validatePackedTree(
   nodeCount: number,
   levelOffset: number,
   levelCount: number,
-  seen: Uint8Array,
 ): void {
   check(
     treeNodeCount(leafCount) === nodeCount && treeLevelCount(leafCount) === levelCount,
@@ -212,7 +200,7 @@ export function validatePackedTree(
     return;
   }
 
-  seen.fill(0, 0, leafCount);
+  const seen = new Uint8Array(leafCount);
   const stride = 2 * dimensions;
   for (let i = nodeOffset; i < nodeOffset + nodeCount; i++) {
     const offset = i * stride;

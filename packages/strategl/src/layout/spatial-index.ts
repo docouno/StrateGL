@@ -1,11 +1,10 @@
-import { check, isPlainObject } from '../guards.js';
+import { check, intrinsicGetter, isPlainObject } from '../guards.js';
 import type { ObjectColumns } from './columns.js';
 import {
   packTree,
   SPATIAL_NODE_SIZE,
   treeLevelCount,
   treeNodeCount,
-  treeSize,
   validatePackedTree,
 } from './packed-tree.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
@@ -71,15 +70,6 @@ const VERSION = 1;
 const HEADER_BYTES = 64;
 const U32_RANGE = 2 ** 32;
 const decoded = new WeakMap<ArrayBuffer, DecodedSpatialIndex>();
-
-function intrinsicGetter<T, R>(proto: object, property: string): ((this: T) => R) | undefined {
-  const descriptor = Object.getOwnPropertyDescriptor(proto, property);
-  if (descriptor === undefined) {
-    return undefined;
-  }
-  const getter: unknown = Reflect.get(descriptor, 'get');
-  return typeof getter === 'function' ? (getter as (this: T) => R) : undefined;
-}
 
 const arrayBufferByteLength = /* @__PURE__ */ intrinsicGetter<ArrayBuffer, number>(
   ArrayBuffer.prototype,
@@ -181,16 +171,29 @@ function readHeader(buffer: ArrayBuffer): SectionCounts {
       header[15] === 0,
     'Invalid spatial index header',
   );
+  const chunkCount = header[3]!;
+  const fragmentCount = header[4]!;
+  const chunkNodes = header[6]!;
+  const chunkLevels = header[7]!;
+  const fragmentNodes = header[10]!;
+  const fragmentLevels = header[11]!;
+  check(
+    chunkNodes === treeNodeCount(chunkCount) &&
+      chunkLevels === treeLevelCount(chunkCount) &&
+      fragmentNodes === treeNodeCount(fragmentCount) &&
+      fragmentLevels === treeLevelCount(fragmentCount),
+    'Invalid spatial index header',
+  );
   return {
-    chunkCount: header[3]!,
-    fragmentCount: header[4]!,
+    chunkCount,
+    fragmentCount,
     entityCount: header[5]!,
-    chunkNodes: header[6]!,
-    chunkLevels: header[7]!,
+    chunkNodes,
+    chunkLevels,
     entityNodes: header[8]!,
     entityLevels: header[9]!,
-    fragmentNodes: header[10]!,
-    fragmentLevels: header[11]!,
+    fragmentNodes,
+    fragmentLevels,
     geometryRevision: header[13]! * U32_RANGE + header[12]!,
   };
 }
@@ -244,7 +247,6 @@ export function ensureChunkTreeValid(tree: DecodedSpatialIndex): void {
     tree.chunkNodes,
     0,
     tree.chunkLevels,
-    new Uint8Array(tree.chunkCount),
   );
   tree.chunkTreeValidated = true;
 }
@@ -268,7 +270,6 @@ export function ensureFragmentTreeValid(tree: DecodedSpatialIndex): void {
     tree.fragmentNodes,
     0,
     tree.fragmentLevels,
-    new Uint8Array(tree.fragmentCount),
   );
   tree.fragmentTreeValidated = true;
 }
@@ -293,7 +294,6 @@ export function ensureEntityChunkValid(tree: DecodedSpatialIndex, ci: number): v
     tree.chunkEntityNodeOffsets[ci + 1]! - nodeStart,
     levelStart,
     tree.chunkEntityLevelOffsets[ci + 1]! - levelStart,
-    new Uint8Array(leafCount),
   );
   validated[ci] = 1;
 }
@@ -354,8 +354,10 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
   const chunkCount = snapshot.chunks.length;
   const fragmentCount = snapshot.fragments.length;
   const entityCount = snapshot.nodes.length + snapshot.landmarks.length;
-  const chunkSize = treeSize(chunkCount);
-  const fragmentSize = treeSize(fragmentCount);
+  const chunkNodes = treeNodeCount(chunkCount);
+  const chunkLevels = treeLevelCount(chunkCount);
+  const fragmentNodes = treeNodeCount(fragmentCount);
+  const fragmentLevels = treeLevelCount(fragmentCount);
   let largestTree = Math.max(chunkCount, fragmentCount);
   let entityNodes = 0;
   let entityLevels = 0;
@@ -370,15 +372,15 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
     chunkCount,
     fragmentCount,
     entityCount,
-    chunkNodes: chunkSize.nodes,
-    chunkLevels: chunkSize.levels,
+    chunkNodes,
+    chunkLevels,
     entityNodes,
     entityLevels,
-    fragmentNodes: fragmentSize.nodes,
-    fragmentLevels: fragmentSize.levels,
+    fragmentNodes,
+    fragmentLevels,
   };
   check(
-    Math.max(chunkSize.nodes, fragmentSize.nodes, entityNodes, entityLevels) < U32_RANGE,
+    Math.max(chunkNodes, fragmentNodes, entityNodes, entityLevels) < U32_RANGE,
     'Spatial index exceeds Uint32 capacity',
   );
   const buffer = new ArrayBuffer(payloadBytes(counts));

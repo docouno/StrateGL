@@ -27,29 +27,48 @@ export function forEachDense(
   context: string,
   visit: (item: unknown, index: number) => void,
 ): void {
-  check(Array.isArray(value), `Expected an array for ${context}`);
+  if (!Array.isArray(value)) {
+    throw new RangeError(`Expected an array for ${context}`);
+  }
   const items: readonly unknown[] = value;
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    check(
-      item !== undefined || Object.hasOwn(items, i),
-      `Sparse entry at index ${i} in ${context}`,
-    );
+    if (item === undefined && !Object.hasOwn(items, i)) {
+      throw new RangeError(`Sparse entry at index ${i} in ${context}`);
+    }
     visit(item, i);
   }
 }
 
+export function intrinsicGetter<T, R>(
+  proto: object,
+  property: PropertyKey,
+): ((this: T) => R) | undefined {
+  const descriptor = Object.getOwnPropertyDescriptor(proto, property);
+  if (descriptor === undefined) {
+    return undefined;
+  }
+  const getter: unknown = Reflect.get(descriptor, 'get');
+  return typeof getter === 'function' ? (getter as (this: T) => R) : undefined;
+}
+
+const typedArrayTag = /* @__PURE__ */ (() =>
+  intrinsicGetter<unknown, string | undefined>(
+    Object.getPrototypeOf(Uint8Array.prototype) as object,
+    Symbol.toStringTag,
+  )!)();
+
 interface TypedArrayTagMap {
-  '[object Uint8Array]': Uint8Array;
-  '[object Uint16Array]': Uint16Array;
-  '[object Uint32Array]': Uint32Array;
-  '[object Float32Array]': Float32Array;
-  '[object Float64Array]': Float64Array;
+  Uint8Array: Uint8Array;
+  Uint16Array: Uint16Array;
+  Uint32Array: Uint32Array;
+  Float32Array: Float32Array;
+  Float64Array: Float64Array;
 }
 
 export function isTypedArray<Tag extends keyof TypedArrayTagMap>(
   value: unknown,
   tag: Tag,
 ): value is TypedArrayTagMap[Tag] {
-  return ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === tag;
+  return typedArrayTag.call(value) === tag;
 }

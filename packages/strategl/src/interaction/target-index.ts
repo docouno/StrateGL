@@ -351,6 +351,7 @@ export function patchHighlights(
 
   const changedIds: string[] = [];
   const replacements: HighlightTarget[] = [];
+  let removedCount = 0;
   const candidates = [prevHover, nextHover, prevFocus, nextFocus];
   for (let i = 0; i < candidates.length; i++) {
     const id = candidates[i]!;
@@ -368,6 +369,9 @@ export function patchHighlights(
       continue;
     }
     changedIds.push(id);
+    if (oldMask !== 0) {
+      removedCount++;
+    }
     if (newMask !== 0) {
       replacements.push(highlightFor(index, id, slot, newMask));
     }
@@ -376,27 +380,37 @@ export function patchHighlights(
     return null;
   }
 
+  const previous = current.targets;
+  const finalLength = previous.length - removedCount + replacements.length;
+  if (finalLength === 0) {
+    return { targets: EMPTY_HIGHLIGHTS, selectionChunks: current.selectionChunks };
+  }
   if (replacements.length > 1) {
     replacements.sort(compareHighlights);
   }
-  const previous = current.targets;
-  const merged: HighlightTarget[] = [];
+  const c0 = changedIds[0];
+  const c1 = changedIds[1];
+  const c2 = changedIds[2];
+  const c3 = changedIds[3];
+  const merged = new Array<HighlightTarget>(finalLength);
+  let write = 0;
   let repIndex = 0;
   for (let i = 0; i < previous.length; i++) {
     const item = previous[i]!;
-    if (changedIds.includes(item.id)) {
+    const id = item.id;
+    if (id === c0 || id === c1 || id === c2 || id === c3) {
       continue;
     }
     while (repIndex < replacements.length && compareHighlights(replacements[repIndex]!, item) < 0) {
-      merged.push(replacements[repIndex++]!);
+      merged[write++] = replacements[repIndex++]!;
     }
-    merged.push(item);
+    merged[write++] = item;
   }
   while (repIndex < replacements.length) {
-    merged.push(replacements[repIndex++]!);
+    merged[write++] = replacements[repIndex++]!;
   }
   return {
-    targets: merged.length === 0 ? EMPTY_HIGHLIGHTS : Object.freeze(merged),
+    targets: Object.freeze(merged),
     selectionChunks: current.selectionChunks,
   };
 }

@@ -59,10 +59,10 @@ export function hasObjectColumnTypes(columns: ObjectColumns): boolean {
   for (const field of objectFields) {
     const column: unknown = columns?.[field];
     if (objectSchema[field] === 'uint') {
-      if (!(column instanceof Uint32Array || isTypedArray(column, '[object Uint32Array]'))) {
+      if (!(column instanceof Uint32Array || isTypedArray(column, 'Uint32Array'))) {
         return false;
       }
-    } else if (!(column instanceof Float32Array || isTypedArray(column, '[object Float32Array]'))) {
+    } else if (!(column instanceof Float32Array || isTypedArray(column, 'Float32Array'))) {
       return false;
     }
   }

@@ -277,10 +277,29 @@ test('updates metadata and announces only committed controlled selection', async
   expect((await current(page)).lives).toContain('Selected Node node-1, in root. 1 item selected.');
 
   await page.keyboard.press('Shift+Space');
+  // Auto-repeat on a held selection key must not wipe pending intent before async sync().
+  await page.evaluate(() => {
+    document.querySelector('#graph')!.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: ' ',
+        shiftKey: true,
+        repeat: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
   await page.evaluate(() => window.focusFixture.controller.sync({ selection: [] }));
   expect((await current(page)).lives).toContain(
     'Deselected Node node-1, in root. 0 items selected.',
   );
+
+  // Controlled no-op Enter after declined Shift+Space resets stale toggle-off intent.
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['node-1'] }));
+  await page.keyboard.press('Shift+Space');
+  await page.keyboard.press('Enter');
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: [] }));
+  expect((await current(page)).lives).toContain('Selection cleared.');
 
   // Non-a11y keys (ArrowRight handled by viewport navigation) must clear stale pending intent.
   await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['node-1'] }));
@@ -406,7 +425,7 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
 }) => {
   await mount(page);
   const proof = await page.evaluate(async () => {
-    const { attachAccessibility } = await import('strategl');
+    const { attachAccessibility, createInteractionController } = await import('strategl');
     const { controller, camera, handle } = window.focusFixture;
     const surface = document.getElementById('graph')!;
     const outside = document.getElementById('outside')!;
@@ -450,6 +469,56 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     const activeElement = document.activeElement?.id;
     after.dispose();
 
+    // Uncontrolled no-op Enter on already-selected sole target must not leave stale replace intent
+    // for a subsequent programmatic select.
+    const uncontrolledNoop = attachAccessibility(surface, { controller, camera });
+    surface.focus();
+    controller.setFocus('node-0');
+    controller.select('node-0');
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+    controller.select('node-1', 'add');
+    controller.select('node-0', 'replace');
+    const noopLives = [...surface.querySelectorAll('[role="status"]')].map(
+      (live) => live.textContent,
+    );
+    uncontrolledNoop.dispose();
+
+    // Throwing selection callback in controlled mode must clean up pending intent.
+    let shouldThrow = true;
+    const throwingController = createInteractionController({
+      snapshot: controller.snapshot,
+      selection: ['node-0'],
+      onSelectionChange: () => {
+        if (shouldThrow) {
+          throw new Error('host callback failed');
+        }
+      },
+    });
+    const throwingA11y = attachAccessibility(surface, { controller: throwingController, camera });
+    surface.focus();
+    throwingController.setFocus('node-0');
+    // Dispatching Shift+Space triggers controller.select() -> host callback throws -> pending must reset.
+    let threwInKey = false;
+    window.addEventListener(
+      'error',
+      (e) => {
+        e.preventDefault();
+        threwInKey = true;
+      },
+      { once: true },
+    );
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: ' ', shiftKey: true, bubbles: true, cancelable: true }),
+    );
+    shouldThrow = false;
+    throwingController.sync({ selection: [] });
+    const afterThrowLives = [...surface.querySelectorAll('[role="status"]')].map(
+      (live) => live.textContent,
+    );
+    throwingA11y.dispose();
+
     // Simultaneous focus+selection removal in setScene merges both live messages atomically.
     const merged = attachAccessibility(surface, { controller, camera, label: 'Custom map' });
     const treeLabel = surface.querySelector('[role="tree"]')?.getAttribute('aria-label');
@@ -462,10 +531,12 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     );
     merged.dispose();
 
-    // Option and surface validation rejects invalid inputs with RangeError.
+    // Option and surface validation rejects invalid inputs with RangeError (including SVGElement).
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     const validationErrors = [
       () => attachAccessibility(null as unknown as HTMLElement, { controller, camera }),
       () => attachAccessibility(document as unknown as HTMLElement, { controller, camera }),
+      () => attachAccessibility(svg as unknown as HTMLElement, { controller, camera }),
       () =>
         attachAccessibility(surface, null as unknown as Parameters<typeof attachAccessibility>[1]),
       () => attachAccessibility(surface, { controller, camera, label: '   ' }),
@@ -490,6 +561,9 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
       liveMessages,
       activeElement,
       treeLabel,
+      noopLives,
+      threwInKey,
+      afterThrowLives,
       mergedLives,
       validationErrors,
     };
@@ -502,7 +576,10 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     liveMessages: ['', ''],
     activeElement: 'outside',
     treeLabel: 'Custom map',
+    noopLives: ['', 'Deselected Node node-1, in root. 1 item selected.'],
+    threwInKey: true,
+    afterThrowLives: ['Selection cleared.', ''],
     mergedLives: ['Graph focus cleared. Selection cleared.', ''],
-    validationErrors: [true, true, true, true, true],
+    validationErrors: [true, true, true, true, true, true],
   });
 });

@@ -85,7 +85,11 @@ const controller = createInteractionController({
   },
 });
 controller.applyHoverHit(result);
-const highlights: readonly HighlightTarget[] = controller.getHighlights();
+const subscribeUnbound: (listener: () => void) => () => void = controller.subscribe;
+const getHighlightsUnbound: () => readonly HighlightTarget[] = controller.getHighlights;
+const highlights: readonly HighlightTarget[] = getHighlightsUnbound();
+const unsubscribe = subscribeUnbound(() => {});
+unsubscribe();
 const target: InteractionTarget | null = controller.getTarget('node');
 if (target) {
   camera.fitBounds(target.bounds);

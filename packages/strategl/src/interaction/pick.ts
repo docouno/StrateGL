@@ -174,7 +174,6 @@ function createScratch() {
     bestObject: 0,
     bestFace: undefined as PickFace | undefined,
     hitFace: undefined as PickFace | undefined,
-    lastFragment: -1,
   };
 }
 
@@ -183,7 +182,9 @@ const sharedScratch: Scratch = /* @__PURE__ */ createScratch();
 let scratchBusy = false;
 
 function finite(value: number, name: string): number {
-  check(Number.isFinite(value), `Expected finite ${name}`);
+  if (!Number.isFinite(value)) {
+    throw new RangeError(`Expected finite ${name}`);
+  }
   return value;
 }
 
@@ -217,15 +218,16 @@ function assertSnapshotMatch(
 
 function checkedChunk(snapshot: SceneSnapshot, tree: DecodedSpatialIndex, ci: number): Chunk {
   const chunk = snapshot.chunks[ci];
-  check(
+  if (!(
     hasChunkOrigin(chunk) &&
-      chunk.geometryRevision === snapshot.geometryRevision &&
-      hasObjectColumnTypes(chunk.nodes) &&
-      hasObjectColumnTypes(chunk.landmarks) &&
-      hasObjectColumnLengths(chunk.nodes, tree.chunkNodeCounts[ci]!) &&
-      hasObjectColumnLengths(chunk.landmarks, tree.chunkLandmarkCounts[ci]!),
-    `Snapshot chunk ${ci} does not match the spatial index`,
-  );
+    chunk.geometryRevision === snapshot.geometryRevision &&
+    hasObjectColumnTypes(chunk.nodes) &&
+    hasObjectColumnTypes(chunk.landmarks) &&
+    hasObjectColumnLengths(chunk.nodes, tree.chunkNodeCounts[ci]!) &&
+    hasObjectColumnLengths(chunk.landmarks, tree.chunkLandmarkCounts[ci]!)
+  )) {
+    throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
+  }
   return chunk;
 }
 
@@ -530,16 +532,10 @@ function resolveObject(
   const node = isNode ? snapshot.nodes[entityIndex] : undefined;
   const landmark = isNode ? undefined : snapshot.landmarks[entityIndex];
   const entity = node ?? landmark;
-  check(isPlainObject(entity), 'Invalid spatial index object reference');
-  if (fastResolve === undefined || fragmentIndex !== scratch.lastFragment) {
-    check(
-      isPlainObject(snapshot.fragments[fragmentIndex]),
-      'Invalid spatial index object reference',
-    );
-    if (fastResolve !== undefined) {
-      scratch.lastFragment = fragmentIndex;
-    }
-  }
+  check(
+    isPlainObject(entity) && isPlainObject(snapshot.fragments[fragmentIndex]),
+    'Invalid spatial index object reference',
+  );
 
   const u = columns.u[row]!;
   const v = columns.v[row]!;
@@ -704,55 +700,19 @@ function objectHit(
     ov + (camera.centerV - ov + scratch.rayV + ISO_HEIGHT * z),
     z,
   );
-  if (kind === 'nodes') {
-    return scratch.bestFace === undefined
-      ? {
-          kind: 'node',
-          id: entity.id,
-          geometryRevision: snapshot.geometryRevision,
-          containerId: entity.containerId,
-          fragmentId,
-          fragmentIndex,
-          address,
-          worldPoint: point,
-        }
-      : {
-          kind: 'node',
-          id: entity.id,
-          geometryRevision: snapshot.geometryRevision,
-          containerId: entity.containerId,
-          fragmentId,
-          fragmentIndex,
-          address,
-          worldPoint: point,
-          face: scratch.bestFace,
-        };
-  }
-  const landmarkKind = snapshot.landmarks[entityIndex]!.kind;
-  return scratch.bestFace === undefined
-    ? {
-        kind: 'landmark',
-        id: entity.id,
-        geometryRevision: snapshot.geometryRevision,
-        landmarkKind,
-        containerId: entity.containerId,
-        fragmentId,
-        fragmentIndex,
-        address,
-        worldPoint: point,
-      }
-    : {
-        kind: 'landmark',
-        id: entity.id,
-        geometryRevision: snapshot.geometryRevision,
-        landmarkKind,
-        containerId: entity.containerId,
-        fragmentId,
-        fragmentIndex,
-        address,
-        worldPoint: point,
-        face: scratch.bestFace,
-      };
+  const base = {
+    id: entity.id,
+    geometryRevision: snapshot.geometryRevision,
+    containerId: entity.containerId,
+    fragmentId,
+    fragmentIndex,
+    address,
+    worldPoint: point,
+    ...(scratch.bestFace !== undefined ? { face: scratch.bestFace } : undefined),
+  };
+  return kind === 'nodes'
+    ? { kind: 'node', ...base }
+    : { kind: 'landmark', landmarkKind: snapshot.landmarks[entityIndex]!.kind, ...base };
 }
 
 /** Resolve one CSS-pixel point synchronously against the visible Assembly geometry. */
@@ -798,7 +758,6 @@ export function pick(query: PickQuery): PickResult {
     scratch.centerVHi = upper(camera.centerV);
     scratch.bestZ = MISS;
     scratch.bestFace = undefined;
-    scratch.lastFragment = -1;
 
     const fastResolve = getFastSilhouetteResolver(world);
     collectChunks(tree, iso, scratch);

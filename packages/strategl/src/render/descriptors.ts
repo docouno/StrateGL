@@ -79,9 +79,9 @@ export function checkRevision(revision: number): void {
 
 export function prepareTemplate(source: VolumeTemplate): TemplateData {
   const { vertices, indices } = source;
-  check(isTypedArray(vertices, '[object Float32Array]'), 'Expected Float32 template vertices');
+  check(isTypedArray(vertices, 'Float32Array'), 'Expected Float32 template vertices');
   check(
-    isTypedArray(indices, '[object Uint16Array]') || isTypedArray(indices, '[object Uint32Array]'),
+    isTypedArray(indices, 'Uint16Array') || isTypedArray(indices, 'Uint32Array'),
     'Expected Uint16 or Uint32 template indices',
   );
   checkArray(vertices, VERTEX_STRIDE, 'template vertex');
@@ -113,7 +113,7 @@ export function prepareTemplate(source: VolumeTemplate): TemplateData {
 export function prepareAtlas(source: MaterialAtlas): AtlasData {
   const { width, height, albedo, masks, materials: regions } = source;
   check(
-    isTypedArray(albedo, '[object Uint8Array]') && isTypedArray(masks, '[object Uint8Array]'),
+    isTypedArray(albedo, 'Uint8Array') && isTypedArray(masks, 'Uint8Array'),
     'Expected Uint8 material atlas buffers',
   );
   check(
@@ -154,10 +154,7 @@ export function prepareAtlas(source: MaterialAtlas): AtlasData {
 
 function checkGround(batch: GroundBatch): void {
   checkColor(batch.color);
-  check(
-    isTypedArray(batch.rectangles, '[object Float32Array]'),
-    'Expected Float32 ground rectangles',
-  );
+  check(isTypedArray(batch.rectangles, 'Float32Array'), 'Expected Float32 ground rectangles');
   checkArray(batch.rectangles, GROUND_STRIDE, 'ground rectangle');
   for (let i = 0; i < batch.rectangles.length; i += GROUND_STRIDE) {
     check(
@@ -169,7 +166,7 @@ function checkGround(batch: GroundBatch): void {
 
 export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigin): void {
   for (const { segments, width, widthUnit, color, dash } of batches) {
-    check(isTypedArray(segments, '[object Float64Array]'), 'Expected Float64 line segments');
+    check(isTypedArray(segments, 'Float64Array'), 'Expected Float64 line segments');
     checkArray(segments, SEGMENT_STRIDE, 'line segment');
     checkColor(color);
     check(
@@ -217,7 +214,7 @@ export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigi
 
 function checkAttributes(batch: VolumeBatch, count: number): void {
   const { attributes } = batch;
-  check(isTypedArray(attributes, '[object Float32Array]'), 'Expected Float32 instance attributes');
+  check(isTypedArray(attributes, 'Float32Array'), 'Expected Float32 instance attributes');
   check(attributes.length === count * ATTRIBUTE_STRIDE, 'Invalid instance attribute count');
   for (let i = 0; i < attributes.length; i += ATTRIBUTE_STRIDE) {
     check(
@@ -341,7 +338,7 @@ export function prepareChunk(
     const template = templates.get(batch.template);
     check(template !== undefined, `Unknown template: ${batch.template}`);
     const { geometry } = batch;
-    check(isTypedArray(geometry, '[object Float64Array]'), 'Expected Float64 instance geometry');
+    check(isTypedArray(geometry, 'Float64Array'), 'Expected Float64 instance geometry');
     check(geometry.length % INSTANCE_STRIDE === 0, 'Invalid instance geometry stride');
     checkAttributes(batch, geometry.length / INSTANCE_STRIDE);
     if (accumulateVolumeBounds(bounds, geometry, template.bounds)) {
