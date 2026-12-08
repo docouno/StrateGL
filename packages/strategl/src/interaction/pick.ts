@@ -15,6 +15,7 @@ import type {
   AssemblySource,
   CompiledWorldPack,
 } from '../world/types.js';
+import { recordPickSnapshot } from './pick-snapshot.js';
 
 export type PickFace = 'top' | 'uMax' | 'vMax';
 
@@ -612,7 +613,10 @@ export function pick(query: PickQuery): PickResult {
     throw new RangeError('Expected a compiled WorldPack');
   }
   if (camera.widthCss === 0 || camera.heightCss === 0) {
-    return { kind: 'background', worldPoint: worldPoint(camera.centerU, camera.centerV, 0) };
+    return recordPickSnapshot(snapshot, {
+      kind: 'background',
+      worldPoint: worldPoint(camera.centerU, camera.centerV, 0),
+    });
   }
 
   const dx = finite((xCss - camera.widthCss * 0.5) / planZoom, 'projected x');
@@ -645,12 +649,12 @@ export function pick(query: PickQuery): PickResult {
       }
     }
     if (scratch.bestZ !== MISS) {
-      return objectHit(snapshot, camera, tree, scratch);
+      return recordPickSnapshot(snapshot, objectHit(snapshot, camera, tree, scratch));
     }
     const fragmentIndex = findFragment(snapshot, tree, camera, scratch);
     if (fragmentIndex >= 0) {
       const fragment = snapshot.fragments[fragmentIndex]!;
-      return {
+      return recordPickSnapshot(snapshot, {
         kind: 'container',
         id: fragment.logicalContainerId,
         fragmentId: fragment.fragmentId,
@@ -660,12 +664,12 @@ export function pick(query: PickQuery): PickResult {
           fragment.v + (camera.centerV - fragment.v + scratch.rayV),
           0,
         ),
-      };
+      });
     }
-    return {
+    return recordPickSnapshot(snapshot, {
       kind: 'background',
       worldPoint: worldPoint(camera.centerU + scratch.rayU, camera.centerV + scratch.rayV, 0),
-    };
+    });
   } finally {
     if (ownsScratch) {
       scratchBusy = false;

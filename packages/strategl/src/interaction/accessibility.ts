@@ -240,6 +240,8 @@ export function attachAccessibility(
   let selectedIds = new Set(selection);
   let focusedId: string | null = null;
   let traversal: ReturnType<typeof buildFocusTraversal> | undefined;
+  let refreshing = false;
+  let refreshPending = false;
 
   activeSurfaces.add(surface);
   try {
@@ -254,8 +256,8 @@ export function attachAccessibility(
       surface.setAttribute('aria-label', label ?? defaultName);
     }
     surface.append(root);
-    refresh(false);
     unsubscribe = controller.subscribe(() => refresh(true));
+    refresh(false);
     surface.addEventListener('keydown', keydown, listenerOptions);
     surface.addEventListener('blur', resetIntent, listenerOptions);
     surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
@@ -293,7 +295,7 @@ export function attachAccessibility(
     const message = formatAnnouncement
       ? formatAnnouncement(event)
       : defaultAnnouncement(event, displayName);
-    if (message.length > 0) {
+    if (message.length > 0 && !disposed && surface.matches(':focus')) {
       lives[1 - nextLiveSlot]!.textContent = '';
       lives[nextLiveSlot].textContent = message;
       nextLiveSlot = nextLiveSlot === 0 ? 1 : 0;
@@ -330,6 +332,26 @@ export function attachAccessibility(
   }
 
   function refresh(notify: boolean): void {
+    // A description can synchronously change focus while the first render is
+    // still in progress. Reconcile again after it completes.
+    if (refreshing) {
+      refreshPending = true;
+      return;
+    }
+    refreshing = true;
+    try {
+      syncDom(notify);
+      while (refreshPending && !disposed) {
+        refreshPending = false;
+        syncDom(true);
+      }
+    } finally {
+      refreshing = false;
+      refreshPending = false;
+    }
+  }
+
+  function syncDom(notify: boolean): void {
     const nextSnapshot = controller.snapshot;
     const nextFocus = controller.focusedId;
     const nextSelection = controller.selection;

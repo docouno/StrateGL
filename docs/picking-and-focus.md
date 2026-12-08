@@ -33,7 +33,9 @@ An index holds one opaque, read-only `ArrayBuffer`. It stores world bounds in Fl
 
 ## Hit results
 
-`pick()` runs synchronously on the CPU. Set `detail` to the assembly detail used for the scene, either `'full'` (the default) or `'coarse'`. In isometric view it picks the nearest visible assembly face, including elevated flat surfaces. In plan view it uses the closed footprint at ground level. A node or landmark hit includes its row address, world hit point and face. Otherwise, the deepest spatially nested container covering the ground point wins. A background hit carries the ground point.
+`pick()` runs synchronously on the CPU. Set `detail` to the assembly detail used for the scene, either `'full'` (the default) or `'coarse'`. In isometric view it picks the nearest visible assembly face, including elevated flat surfaces. In plan view it compares the inverse-projected point with the closed footprint at ground level. A camera projection round trip can shift a point on an exact edge by floating-point roundoff. A node or landmark hit includes its row address, world hit point and face. Otherwise, the deepest spatially nested container covering the ground point wins. A background hit carries the ground point.
+
+Run a fresh `pick()` after replacing the scene. The controller rejects an original hit from a different snapshot, even if its ID and row address still match.
 
 ## Interaction state
 

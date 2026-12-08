@@ -379,3 +379,63 @@ test('supports an embedded shadow surface, protects editors and restores borrowe
   expect(await dispatchKey(page, 'Home')).toBe(false);
   expect(await page.evaluate(() => window.focusFixture.controller.focusedId)).toBe('landmark');
 });
+
+test('keeps focus consistent when accessibility callbacks change state or DOM focus', async ({
+  page,
+}) => {
+  await mount(page);
+  const proof = await page.evaluate(async () => {
+    const { attachAccessibility } = await import('strategl');
+    const { controller, camera, handle } = window.focusFixture;
+    const surface = document.getElementById('graph')!;
+    const outside = document.getElementById('outside')!;
+    handle.dispose();
+    controller.setFocus('root');
+
+    const before = attachAccessibility(surface, {
+      controller,
+      camera,
+      describeTarget(target) {
+        if (target.id === 'root') {
+          controller.setFocus('node-0');
+        }
+        return target.id;
+      },
+    });
+    surface.focus();
+    const id = surface.getAttribute('aria-activedescendant')!;
+    const label = document.getElementById(id)?.getAttribute('aria-label');
+    surface.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+    const selection = controller.selection;
+    before.dispose();
+
+    let announcements = 0;
+    const after = attachAccessibility(surface, {
+      controller,
+      camera,
+      formatAnnouncement() {
+        announcements++;
+        outside.focus();
+        return 'Focus moved';
+      },
+    });
+    surface.focus();
+    controller.setFocus('node-1');
+    const liveMessages = [...surface.querySelectorAll('[role="status"]')].map(
+      (live) => live.textContent,
+    );
+    const activeElement = document.activeElement?.id;
+    after.dispose();
+    return { label, selection, announcements, liveMessages, activeElement };
+  });
+
+  expect(proof).toEqual({
+    label: 'node-0',
+    selection: ['node-0'],
+    announcements: 1,
+    liveMessages: ['', ''],
+    activeElement: 'outside',
+  });
+});

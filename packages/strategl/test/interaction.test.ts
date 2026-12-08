@@ -1,6 +1,10 @@
 import { expect, it, vi } from 'vitest';
 import {
+  compileWorldPack,
   createInteractionController,
+  createViewportCamera,
+  pick,
+  Prisms,
   type BackgroundClickEvent,
   type ControlledInteractionState,
   type FocusChangeEvent,
@@ -10,7 +14,13 @@ import {
   type PickResult,
   type SelectionChangeEvent,
 } from '../src/index.js';
-import { getTransferList, packScene, type PlacedScene, type SceneSnapshot } from '../src/layout.js';
+import {
+  buildSpatialIndex,
+  getTransferList,
+  packScene,
+  type PlacedScene,
+  type SceneSnapshot,
+} from '../src/layout.js';
 import { sampleScene } from './scene-fixture.js';
 
 const worldPoint = { u: 0.5, v: 0.5, z: 0 };
@@ -51,6 +61,46 @@ function withoutNode(scene: PlacedScene, id: string): PlacedScene {
     placements: scene.placements.filter((placement) => placement.entityId !== id),
   };
 }
+
+it('rejects original hits after scene replacement even when the row address still matches', () => {
+  const scene = sampleScene();
+  const before = packScene(scene);
+  const moved = packScene(
+    {
+      ...scene,
+      placements: scene.placements.map((placement) =>
+        placement.entityId === 'a' ? { ...placement, u: 1.5 } : placement,
+      ),
+    },
+    { geometryRevision: 1 },
+  );
+  const world = compileWorldPack(Prisms);
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 160, heightCss: 160, zoom: 16 });
+  const clickAt = (snapshot: SceneSnapshot, u: number, v: number) => {
+    const { x, y } = camera.project(u, v, 0, { x: 0, y: 0 });
+    return pick({ snapshot, index: buildSpatialIndex(snapshot), world, camera, xCss: x, yCss: y });
+  };
+  const oldHit = clickAt(before, 0.5, 0.5);
+  const oldBackground = clickAt(before, -1, -1);
+  const replacement = clickAt(moved, 2, 0.5);
+  expect(oldHit).toMatchObject({ kind: 'node', id: 'a', address: { row: 0 } });
+  expect(replacement).toMatchObject({ kind: 'node', id: 'a', address: { row: 0 } });
+  expect(clickAt(moved, 0.5, 0.5).kind).toBe('container');
+  expect(oldBackground.kind).toBe('background');
+
+  const onBackgroundClick = vi.fn();
+  const controller = createInteractionController({ snapshot: before, onBackgroundClick });
+  controller.setScene(moved);
+  expect(() => controller.applyHoverHit(oldHit)).toThrow(RangeError);
+  expect(() => controller.applyClickHit(oldHit)).toThrow(RangeError);
+  expect(controller.hoveredId).toBeNull();
+  expect(controller.selection).toEqual([]);
+  controller.applyClickHit(replacement);
+  expect(controller.selection).toEqual(['a']);
+  expect(() => controller.applyClickHit(oldBackground)).toThrow(RangeError);
+  expect(controller.selection).toEqual(['a']);
+  expect(onBackgroundClick).not.toHaveBeenCalled();
+});
 
 it('applies uncontrolled hover, selection modes, and background clicks in order', () => {
   const order: string[] = [];

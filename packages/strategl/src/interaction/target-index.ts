@@ -4,6 +4,7 @@ import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { validateSceneSnapshot } from '../layout/validate-snapshot.js';
 import type { HighlightRole, HighlightTarget, InteractionTarget } from './controller.js';
+import { assertPickSnapshot } from './pick-snapshot.js';
 
 const NODE = 0;
 const LANDMARK = 1;
@@ -148,6 +149,7 @@ export function targetFor(index: TargetIndex, id: string | null): InteractionTar
 
 export function validateHit(index: TargetIndex, hit: unknown): void {
   check(isPlainObject(hit) && isPlainObject(hit.worldPoint), 'Invalid pick result');
+  assertPickSnapshot(index.snapshot, hit);
   const { worldPoint } = hit;
   check(
     Number.isFinite(worldPoint.u) &&
