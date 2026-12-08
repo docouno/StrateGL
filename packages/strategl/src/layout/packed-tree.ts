@@ -130,37 +130,47 @@ export function packTree(
     return;
   }
   const stride = 2 * dimensions;
+  if (leafCount <= SPATIAL_NODE_SIZE) {
+    for (let i = 0; i < leafCount; i++) {
+      indices[nodeOffset + i] = i;
+    }
+    const base = nodeOffset * stride;
+    const total = leafCount * stride;
+    for (let i = 0; i < total; i++) {
+      boxes[base + i] = leaves[i]!;
+    }
+    levels[levelOffset] = leafCount;
+    return;
+  }
   const leafIndices = indices.subarray(nodeOffset, nodeOffset + leafCount);
   for (let i = 0; i < leafCount; i++) {
     leafIndices[i] = i;
   }
 
-  if (leafCount > SPATIAL_NODE_SIZE) {
-    let minU = Infinity;
-    let minV = Infinity;
-    let maxU = -Infinity;
-    let maxV = -Infinity;
-    for (let i = 0; i < leafCount * stride; i += stride) {
-      const u = leaves[i]! * 0.5 + leaves[i + dimensions]! * 0.5;
-      const v = leaves[i + 1]! * 0.5 + leaves[i + dimensions + 1]! * 0.5;
-      minU = Math.min(minU, u);
-      maxU = Math.max(maxU, u);
-      minV = Math.min(minV, v);
-      maxV = Math.max(maxV, v);
-    }
-    const halfU = maxU * 0.5 - minU * 0.5;
-    const halfV = maxV * 0.5 - minV * 0.5;
-    for (let i = 0; i < leafCount; i++) {
-      const offset = i * stride;
-      const u = leaves[offset]! * 0.5 + leaves[offset + dimensions]! * 0.5;
-      const v = leaves[offset + 1]! * 0.5 + leaves[offset + dimensions + 1]! * 0.5;
-      keys[i] = hilbertKey(quantize(u, minU, halfU), quantize(v, minV, halfV));
-    }
-    if (leafCount >= RADIX_SORT_THRESHOLD) {
-      radixSortIndices(leafIndices, keys, scratch, radixCounts);
-    } else {
-      insertionSortIndices(leafIndices, keys);
-    }
+  let minU = Infinity;
+  let minV = Infinity;
+  let maxU = -Infinity;
+  let maxV = -Infinity;
+  for (let i = 0; i < leafCount * stride; i += stride) {
+    const u = leaves[i]! * 0.5 + leaves[i + dimensions]! * 0.5;
+    const v = leaves[i + 1]! * 0.5 + leaves[i + dimensions + 1]! * 0.5;
+    minU = Math.min(minU, u);
+    maxU = Math.max(maxU, u);
+    minV = Math.min(minV, v);
+    maxV = Math.max(maxV, v);
+  }
+  const halfU = maxU * 0.5 - minU * 0.5;
+  const halfV = maxV * 0.5 - minV * 0.5;
+  for (let i = 0; i < leafCount; i++) {
+    const offset = i * stride;
+    const u = leaves[offset]! * 0.5 + leaves[offset + dimensions]! * 0.5;
+    const v = leaves[offset + 1]! * 0.5 + leaves[offset + dimensions + 1]! * 0.5;
+    keys[i] = hilbertKey(quantize(u, minU, halfU), quantize(v, minV, halfV));
+  }
+  if (leafCount >= RADIX_SORT_THRESHOLD) {
+    radixSortIndices(leafIndices, keys, scratch, radixCounts);
+  } else {
+    insertionSortIndices(leafIndices, keys);
   }
 
   for (let i = 0; i < leafCount; i++) {

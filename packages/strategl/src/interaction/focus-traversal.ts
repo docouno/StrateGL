@@ -1,6 +1,7 @@
 import { check } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
+import { F64_HI_WORD, F64_LO_WORD } from '../layout/round-bounds.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { InteractionTarget } from './controller.js';
@@ -50,14 +51,6 @@ export type FocusTargetInfo =
 export type FocusCamera = Pick<CameraView, 'mode' | 'centerU' | 'centerV'>;
 export type FocusDirection = 'ArrowLeft' | 'ArrowRight' | 'ArrowUp' | 'ArrowDown';
 export type FocusOrderKey = '[' | ']' | 'Home' | 'End';
-
-const LITTLE_ENDIAN = /* @__PURE__ */ (() => {
-  const probe = new Uint16Array(1);
-  probe[0] = 0x00ff;
-  return new Uint8Array(probe.buffer)[0] === 0xff;
-})();
-const LO_WORD = LITTLE_ENDIAN ? 0 : 1;
-const HI_WORD = LITTLE_ENDIAN ? 1 : 0;
 
 export interface FocusTraversal {
   info(id: string, selected: boolean): FocusTargetInfo | null;
@@ -322,12 +315,12 @@ function radixSortByFloat64(
   let dst = scratch;
   for (let pass = 0; pass < 8; pass++) {
     const isHi = pass >= 4;
-    const wordOffset = isHi ? HI_WORD : LO_WORD;
+    const wordOffset = isHi ? F64_HI_WORD : F64_LO_WORD;
     const shift = (pass & 3) * 8;
     counts.fill(0);
     for (let i = 0; i < n; i++) {
       const slot = src[i]!;
-      const hi = bits[slot * 2 + HI_WORD]!;
+      const hi = bits[slot * 2 + F64_HI_WORD]!;
       const raw = bits[slot * 2 + wordOffset]!;
       const mask = hi >> 31;
       const keyWord = isHi ? raw ^ (mask | 0x80000000) : raw ^ mask;
@@ -349,7 +342,7 @@ function radixSortByFloat64(
     }
     for (let i = 0; i < n; i++) {
       const slot = src[i]!;
-      const hi = bits[slot * 2 + HI_WORD]!;
+      const hi = bits[slot * 2 + F64_HI_WORD]!;
       const raw = bits[slot * 2 + wordOffset]!;
       const mask = hi >> 31;
       const keyWord = isHi ? raw ^ (mask | 0x80000000) : raw ^ mask;
@@ -492,18 +485,14 @@ function sortBranchMembers(index: TargetIndex): SortedBranchMembers {
   const { snapshot, containerCount, nodeCount } = index;
   const objectCount = nodeCount + snapshot.landmarks.length;
 
-  // Map every fragment to its owning container slot and compute CSR entity ranges.
-  const branchByFragment = new Uint32Array(snapshot.fragments.length);
-  const branchEntityCounts = new Uint32Array(containerCount);
-  for (let fi = 0; fi < snapshot.fragments.length; fi++) {
-    const ci = index.slots.get(snapshot.fragments[fi]!.logicalContainerId)!;
-    branchByFragment[fi] = ci;
-    branchEntityCounts[ci]! += index.fragmentEntityCounts[fi]!;
-  }
+  // Map every primary fragment to its container slot and prefix-sum CSR entity ranges.
+  const branchByFragment = new Uint32Array(containerCount);
   const branchEntityStarts = new Uint32Array(containerCount + 1);
   let maxSlice = 0;
   for (let ci = 0; ci < containerCount; ci++) {
-    const cnt = branchEntityCounts[ci]!;
+    const fi = index.primaryFragments[ci]!;
+    branchByFragment[fi] = ci;
+    const cnt = index.fragmentEntityCounts[fi]!;
     if (cnt > maxSlice) {
       maxSlice = cnt;
     }

@@ -141,13 +141,6 @@ export function isAttachedArrayBuffer(buffer: unknown): buffer is ArrayBuffer {
 }
 
 export function readAttachedArrayBuffer(buffer: unknown): ArrayBuffer {
-  arrayBufferByteLength(buffer, 'Invalid snapshot buffer');
-  const buf = buffer as ArrayBuffer;
-  if (
-    arrayBufferResizableGetter?.call(buf) === true ||
-    arrayBufferDetachedGetter?.call(buf) === true
-  ) {
-    throw new RangeError('Detached or resizable snapshot buffer');
-  }
-  return buf;
+  check(isAttachedArrayBuffer(buffer), 'Invalid, detached, or resizable snapshot buffer');
+  return buffer;
 }

@@ -1125,15 +1125,21 @@ describe('spatial index', () => {
     Object.defineProperty(shadowedIds, 'length', { value: 1 });
     expect(() => openSnapshot(shadowedIdsSnap)).toThrow(RangeError);
 
-    // Forged plain objects, wrong TypedArray kinds, and bare Proxies on entityIndex throw RangeError.
+    // Forged plain objects, wrong TypedArray kinds, intermediate prototypes, and bare Proxies on entityIndex throw RangeError.
     const badIdsBase = packScene(sampleScene());
     const badIdsChunk = badIdsBase.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
-    for (const forgedIds of [
+    const forgedProto = Object.create(Uint32Array.prototype, {
+      [Symbol.toStringTag]: { value: 'Uint32Array' },
+    }) as object;
+    const forgedCases: readonly unknown[] = [
       { length: 0, buffer: new ArrayBuffer(0) },
       new Float32Array([0.5]),
       new BigUint64Array([0n]),
       new Proxy(new Uint32Array([0]), {}),
-    ]) {
+      Object.setPrototypeOf(new Float32Array([0.5]), forgedProto),
+      Object.setPrototypeOf({ buffer: new ArrayBuffer(4), length: 1, 0: 0 }, forgedProto),
+    ];
+    for (const forgedIds of forgedCases) {
       expect(() =>
         openSnapshot({
           ...badIdsBase,
@@ -1144,7 +1150,7 @@ describe('spatial index', () => {
                   ...c,
                   nodes: {
                     ...c.nodes,
-                    entityIndex: forgedIds as unknown as Uint32Array<ArrayBuffer>,
+                    entityIndex: forgedIds as Uint32Array<ArrayBuffer>,
                   },
                 },
           ),
@@ -1171,9 +1177,27 @@ describe('spatial index', () => {
     for (const col of Object.values(zeroNodeChunk.nodes)) {
       Object.defineProperty(col, 'length', { value: 1 });
     }
-    expect(buildSpatialIndex(emptyLenShadowSnap).entityCount).toBe(2);
+    const emptyLenIndex = buildSpatialIndex(emptyLenShadowSnap);
+    expect(emptyLenIndex.entityCount).toBe(2);
     const emptyLenCtrl = createInteractionController({ snapshot: emptyLenShadowSnap });
     emptyLenCtrl.setScene(emptyLenShadowSnap);
+    expect(
+      pick({
+        snapshot: emptyLenShadowSnap,
+        index: emptyLenIndex,
+        camera: {
+          mode: 'plan',
+          centerU: (zeroNodeChunk.bounds.minU + zeroNodeChunk.bounds.maxU) * 0.5,
+          centerV: (zeroNodeChunk.bounds.minV + zeroNodeChunk.bounds.maxV) * 0.5,
+          zoom: 32,
+          widthCss: 200,
+          heightCss: 200,
+        },
+        world: compileWorldPack(Prisms),
+        xCss: 100,
+        yCss: 100,
+      }),
+    ).toMatchObject({ kind: 'landmark', id: 'b' });
 
     // Detached 0-length object columns, resizable ArrayBuffers, and SharedArrayBuffers are rejected
     // uniformly across buildSpatialIndex, openSnapshot, getTransferList, createInteractionController,
@@ -1187,6 +1211,8 @@ describe('spatial index', () => {
     const emptyDetachedIndex = buildSpatialIndex(emptyDetachedSnap);
     structuredClone(emptyLandmarksBuf, { transfer: [emptyLandmarksBuf] });
     expect(() => buildSpatialIndex(emptyDetachedSnap)).toThrow(RangeError);
+    expect(() => openSnapshot(emptyDetachedSnap)).toThrow(RangeError);
+    expect(() => getTransferList(emptyDetachedSnap)).toThrow(RangeError);
     expect(() => createInteractionController({ snapshot: emptyDetachedSnap })).toThrow(RangeError);
     expect(() => emptyDetachedCtrl.setScene(emptyDetachedSnap)).toThrow(RangeError);
     expect(() =>
@@ -1250,15 +1276,32 @@ describe('spatial index', () => {
     }
 
     // Single-read capture between validateSceneSnapshot and buildSpatialIndex prevents TOCTOU
-    // getters on geometryRevision, columns, chunk bounds, and fragments from poisoning the index.
+    // getters on geometryRevision, entity.containerId, columns, chunk bounds, and fragments from poisoning the index.
     const colGetterSnap = packScene(sampleScene());
     const targetColChunk = colGetterSnap.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
-    const singleReadCounts = { rev: 0, entityIndex: 0, baseZ: 0, minZ: 0, spanU: 0 };
+    const singleReadCounts = {
+      rev: 0,
+      containerId: 0,
+      entityIndex: 0,
+      baseZ: 0,
+      minZ: 0,
+      spanU: 0,
+    };
     const trickyColSnap: SceneSnapshot = {
       ...colGetterSnap,
       get geometryRevision() {
         return singleReadCounts.rev++ === 0 ? colGetterSnap.geometryRevision : -1;
       },
+      nodes: colGetterSnap.nodes.map((n, i) =>
+        i !== 0
+          ? n
+          : {
+              ...n,
+              get containerId() {
+                return singleReadCounts.containerId++ === 0 ? n.containerId : 'missing';
+              },
+            },
+      ),
       fragments: colGetterSnap.fragments.map((f, i) =>
         i !== 0
           ? f
@@ -1298,13 +1341,20 @@ describe('spatial index', () => {
     };
     const builtFromGetters = buildSpatialIndex(trickyColSnap);
     expect(builtFromGetters.entityCount).toBe(2);
-    expect(singleReadCounts).toEqual({ rev: 1, entityIndex: 1, baseZ: 1, minZ: 1, spanU: 1 });
-    // Transferring and decoding proves no poisoned boxes or negative geometryRevision entered the buffer.
+    expect(singleReadCounts).toEqual({
+      rev: 1,
+      containerId: 1,
+      entityIndex: 1,
+      baseZ: 1,
+      minZ: 1,
+      spanU: 1,
+    });
+    // Full byte equality proves no poisoned boxes or negative geometryRevision entered the buffer.
     const transferredGetters = structuredClone(builtFromGetters, {
       transfer: getTransferList(builtFromGetters),
     });
-    expect(decodeSpatialIndex(transferredGetters).geometryRevision).toBe(
-      colGetterSnap.geometryRevision,
+    expect(new Uint8Array(transferredGetters.buffer)).toEqual(
+      new Uint8Array(buildSpatialIndex(colGetterSnap).buffer),
     );
 
     // Double-read getter on SpatialIndex.buffer, prototype-derived SpatialIndex, and SceneSnapshot chunks/origin.

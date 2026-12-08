@@ -35,12 +35,12 @@ export interface ValidatedSnapshotStructure {
   readonly chunkBounds: Float64Array;
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
-  readonly chunkNodes: readonly ValidatedObjectColumns[];
-  readonly chunkLandmarks: readonly ValidatedObjectColumns[];
+  readonly chunkNodes: readonly (ValidatedObjectColumns | null)[];
+  readonly chunkLandmarks: readonly (ValidatedObjectColumns | null)[];
 }
 
 export interface ValidatedTargetData {
-  readonly slots: Map<string, number>;
+  readonly slots: ReadonlyMap<string, number>;
   readonly containerCount: number;
   readonly nodeCount: number;
   readonly primaryFragments: Uint32Array;
@@ -64,10 +64,10 @@ interface TargetBuffers {
   readonly fragmentMaxChunk: Uint32Array;
 }
 
-interface ColumnValidationResult {
-  readonly count: number;
-  readonly sharedBuffer: ArrayBuffer | null;
-  readonly views: ValidatedObjectColumns;
+interface ColumnValidationOut {
+  count: number;
+  sharedBuffer: ArrayBuffer | null;
+  views: ValidatedObjectColumns | null;
 }
 
 const UNSET = 0xffffffff;
@@ -159,7 +159,8 @@ function validateColumns(
   chunkIndex: number,
   entityOffset: number,
   targets: TargetBuffers | null,
-): ColumnValidationResult {
+  out: ColumnValidationOut,
+): void {
   check(columns !== null && typeof columns === 'object', 'Invalid snapshot object columns');
   const entityIds = columns.entityIndex;
   const fragmentIds = columns.fragmentIndex;
@@ -248,18 +249,19 @@ function validateColumns(
       targets.fragmentMaxChunk[fragIndex] = chunkIndex;
     }
   }
-  return {
-    count,
-    sharedBuffer,
-    views: {
-      u: uCol,
-      v: vCol,
-      baseZ: baseZCol,
-      heightEnvelope: heightCol,
-      spanU: spanUCol,
-      spanV: spanVCol,
-    },
-  };
+  out.count = count;
+  out.sharedBuffer = sharedBuffer;
+  out.views =
+    targets === null && count > 0
+      ? {
+          u: uCol,
+          v: vCol,
+          baseZ: baseZCol,
+          heightEnvelope: heightCol,
+          spanU: spanUCol,
+          spanV: spanVCol,
+        }
+      : null;
 }
 
 export function validateSceneSnapshot(snapshot: SceneSnapshot): ValidatedSnapshotStructure;
@@ -283,7 +285,6 @@ export function validateSceneSnapshot(
   const containerSlots = slots ?? new Map<string, number>();
   const containerIds: string[] = [];
   const parentIds: (string | null)[] = [];
-  let nextSlot = 0;
 
   forEachDense(snapshot.containers, 'snapshot containers', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot container');
@@ -297,7 +298,6 @@ export function validateSceneSnapshot(
     check(parentId === null || typeof parentId === 'string', 'Invalid container parent');
     containerIds.push(id);
     parentIds.push(parentId);
-    nextSlot++;
   });
   const containerCount = containerIds.length;
   const depthBuf = new Int32Array(containerCount);
@@ -404,11 +404,10 @@ export function validateSceneSnapshot(
     const id = readId(raw.id);
     if (slots !== null) {
       const prevSize = slots.size;
-      slots.set(id, nextSlot);
+      slots.set(id, prevSize);
       if (slots.size === prevSize) {
         throw new RangeError(`Duplicate snapshot ID: ${id}`);
       }
-      nextSlot++;
     } else {
       if (containerSlots.has(id)) {
         throw new RangeError(`Duplicate snapshot ID: ${id}`);
@@ -419,8 +418,9 @@ export function validateSceneSnapshot(
         throw new RangeError(`Duplicate snapshot ID: ${id}`);
       }
     }
+    const containerId = raw.containerId;
     const containerSlot =
-      typeof raw.containerId === 'string' ? containerSlots.get(raw.containerId) : undefined;
+      typeof containerId === 'string' ? containerSlots.get(containerId) : undefined;
     check(
       containerSlot !== undefined && containerSlot < containerCount,
       'Unknown entity container',
@@ -470,8 +470,8 @@ export function validateSceneSnapshot(
   const chunkNodeBuffers: (ArrayBuffer | null)[] | null = collectTargets ? [] : null;
   const chunkLandmarkBuffers: (ArrayBuffer | null)[] | null = collectTargets ? [] : null;
   const allChunkBounds = collectTargets ? null : new Float64Array(chunkCount * 6);
-  const chunkNodes: ValidatedObjectColumns[] | null = collectTargets ? null : [];
-  const chunkLandmarks: ValidatedObjectColumns[] | null = collectTargets ? null : [];
+  const chunkNodes: (ValidatedObjectColumns | null)[] | null = collectTargets ? null : [];
+  const chunkLandmarks: (ValidatedObjectColumns | null)[] | null = collectTargets ? null : [];
 
   const seenNodes = new Uint8Array(totalNodes);
   const seenLandmarks = new Uint8Array(totalLandmarks);
@@ -483,6 +483,7 @@ export function validateSceneSnapshot(
     maxV: 0,
     maxHeightZ: 0,
   };
+  const colOut: ColumnValidationOut = { count: 0, sharedBuffer: null, views: null };
   let nodeCount = 0;
   let landmarkCount = 0;
   for (let i = 0; i < chunkCount; i++) {
@@ -508,7 +509,7 @@ export function validateSceneSnapshot(
       allChunkBounds[o + 4] = chunkBounds.maxV;
       allChunkBounds[o + 5] = chunkBounds.maxHeightZ;
     }
-    const validatedNodes = validateColumns(
+    validateColumns(
       nodes,
       nodeContainerSlots,
       fragmentLogicalSlots,
@@ -518,8 +519,17 @@ export function validateSceneSnapshot(
       i,
       0,
       targets,
+      colOut,
     );
-    const validatedLandmarks = validateColumns(
+    chunkNodeCounts[i] = colOut.count;
+    nodeCount += colOut.count;
+    if (chunkOriginBuffers !== null) {
+      chunkOriginBuffers.push(typedArrayBuffer(origin));
+      chunkNodeBuffers!.push(colOut.sharedBuffer);
+    } else {
+      chunkNodes!.push(colOut.views);
+    }
+    validateColumns(
       landmarks,
       landmarkContainerSlots,
       fragmentLogicalSlots,
@@ -529,19 +539,15 @@ export function validateSceneSnapshot(
       i,
       totalNodes,
       targets,
+      colOut,
     );
-    chunkNodeCounts[i] = validatedNodes.count;
-    chunkLandmarkCounts[i] = validatedLandmarks.count;
-    if (chunkOriginBuffers !== null) {
-      chunkOriginBuffers.push(typedArrayBuffer(origin));
-      chunkNodeBuffers!.push(validatedNodes.sharedBuffer);
-      chunkLandmarkBuffers!.push(validatedLandmarks.sharedBuffer);
+    chunkLandmarkCounts[i] = colOut.count;
+    landmarkCount += colOut.count;
+    if (chunkLandmarkBuffers !== null) {
+      chunkLandmarkBuffers.push(colOut.sharedBuffer);
     } else {
-      chunkNodes!.push(validatedNodes.views);
-      chunkLandmarks!.push(validatedLandmarks.views);
+      chunkLandmarks!.push(colOut.views);
     }
-    nodeCount += validatedNodes.count;
-    landmarkCount += validatedLandmarks.count;
   }
   check(
     nodeCount === totalNodes && landmarkCount === totalLandmarks,

@@ -177,6 +177,7 @@ function createScratch() {
     bestZ: MISS,
     bestChunk: 0,
     bestObject: 0,
+    bestNodeCount: 0,
     bestFace: undefined as PickFace | undefined,
     bestEntity: null as PackedNode | PackedLandmark | null,
     bestFragment: null as SpatialFragment | null,
@@ -231,13 +232,23 @@ function assertSnapshotMatch(snapshot: SceneSnapshot, tree: DecodedSpatialIndex)
   );
 }
 
-function checkedChunk(snapshot: SceneSnapshot, tree: DecodedSpatialIndex, ci: number): Chunk {
+function assertIndexAttached(tree: DecodedSpatialIndex): void {
+  check(tree.chunkEntityNodeOffsets.length === tree.chunkCount + 1, 'Detached spatial index');
+}
+
+function checkedChunk(
+  snapshot: SceneSnapshot,
+  tree: DecodedSpatialIndex,
+  ci: number,
+  nodeCount: number,
+  landmarkCount: number,
+): Chunk {
   const chunk = snapshot.chunks[ci];
   if (!(
     hasChunkOrigin(chunk) &&
     chunk.geometryRevision === tree.geometryRevision &&
-    hasObjectColumns(chunk.nodes, tree.chunkNodeCounts[ci]!) &&
-    hasObjectColumns(chunk.landmarks, tree.chunkLandmarkCounts[ci]!)
+    hasObjectColumns(chunk.nodes, nodeCount) &&
+    hasObjectColumns(chunk.landmarks, landmarkCount)
   )) {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
@@ -297,6 +308,7 @@ function pushRange(
 }
 
 function collectChunks(tree: DecodedSpatialIndex, iso: boolean, scratch: Scratch): void {
+  assertIndexAttached(tree);
   ensureChunkTreeValid(tree);
   const { chunkTreeLevels: levels, chunkTreeBoxes: boxes, chunkTreeIndices: indices } = tree;
   const { rayULo, rayUHi, rayVLo, rayVHi, centerULo, centerUHi, centerVLo, centerVHi } = scratch;
@@ -509,15 +521,17 @@ function scanChunk(
   ci: number,
   iso: boolean,
 ): void {
+  assertIndexAttached(tree);
   ensureEntityChunkValid(tree, ci);
-  const chunk = checkedChunk(snapshot, tree, ci);
+  const nodeCount = tree.chunkNodeCounts[ci]!;
+  const chunk = checkedChunk(snapshot, tree, ci, nodeCount, tree.chunkLandmarkCounts[ci]!);
+  assertIndexAttached(tree);
   setLocalAxis(scratch.localRay, 0, scratch.centerU, chunk.origin[0]!, scratch.rayU);
   setLocalAxis(scratch.localRay, 2, scratch.centerV, chunk.origin[1]!, scratch.rayV);
   const uLo = lower(scratch.localRay[0]!);
   const uHi = upper(scratch.localRay[0]!);
   const vLo = lower(scratch.localRay[2]!);
   const vHi = upper(scratch.localRay[2]!);
-  const nodeCount = tree.chunkNodeCounts[ci]!;
   const levelOffset = tree.chunkEntityLevelOffsets[ci]!;
   const nodeOffset = tree.chunkEntityNodeOffsets[ci]!;
   const { entityTreeLevels: levels, entityTreeBoxes: boxes, entityTreeIndices: indices } = tree;
@@ -575,6 +589,7 @@ function scanChunk(
         continue;
       }
       level = scratch.stackLevels[sp]!;
+      assertIndexAttached(tree);
       const object = indices[nodeOffset + node]!;
       if (level > 0) {
         start = object;
@@ -603,6 +618,7 @@ function scanChunk(
         scratch.bestZ = hitZ;
         scratch.bestChunk = ci;
         scratch.bestObject = object;
+        scratch.bestNodeCount = nodeCount;
         scratch.bestFace = scratch.hitFace;
         scratch.bestEntity = scratch.hitEntity;
         scratch.bestFragment = scratch.hitFragment;
@@ -709,6 +725,7 @@ function findFragment(
   tree: DecodedSpatialIndex,
   scratch: Scratch,
 ): number {
+  assertIndexAttached(tree);
   ensureFragmentTreeValid(tree);
   const {
     fragmentTreeLevels: levels,
@@ -724,6 +741,7 @@ function findFragment(
   let bestFragment = -1;
   let bestDepth = -1;
   while (sp > 0) {
+    assertIndexAttached(tree);
     const node = scratch.stackNodes[--sp]!;
     level = scratch.stackLevels[sp]!;
     const offset = node * 4;
@@ -775,7 +793,7 @@ function worldPoint(u: number, v: number, z: number): Readonly<WorldPoint> {
 function objectHit(tree: DecodedSpatialIndex, scratch: Scratch): PickResult {
   const ci = scratch.bestChunk;
   const oi = scratch.bestObject;
-  const nodes = tree.chunkNodeCounts[ci]!;
+  const nodes = scratch.bestNodeCount;
   const kind = oi < nodes ? 'nodes' : 'landmarks';
   const row = kind === 'nodes' ? oi : oi - nodes;
   const fragmentIndex = scratch.bestFragmentIndex;
@@ -914,6 +932,8 @@ export function pick(query: PickQuery): PickResult {
       scratch.hitFragment = null;
       scratch.bestEntity = null;
       scratch.bestFragment = null;
+      scratch.silhouette.shell = null;
+      scratch.silhouette.boxes = EMPTY_BOXES;
       scratchBusy = false;
     }
   }

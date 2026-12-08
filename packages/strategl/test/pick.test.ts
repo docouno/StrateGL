@@ -816,13 +816,16 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     widthCss: 400,
     heightCss: 300,
   });
+  // Prisms stage-1 top sits at 0.36 * height = 0.72 so projecting at z = 0.72 hits the node directly.
+  const pt = projected(baseCamera, 0.5, 0.5, 0.72);
   const baseHit = pick({
     snapshot: reentrantSnap,
     index: reentrantIndex,
     camera: baseCamera,
     world,
-    ...projected(baseCamera, 0.5, 0.5, 2),
+    ...pt,
   });
+  expect(baseHit).toMatchObject({ kind: 'node', id: 'n', face: 'top' });
   let panned = false;
   const mutatingWorld: CompiledWorldPack = {
     ...world,
@@ -834,7 +837,6 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       return world.resolve(request);
     },
   };
-  const pt = projected(baseCamera, 0.5, 0.5, 2);
   const reentrantHit = pick({
     snapshot: reentrantSnap,
     index: reentrantIndex,
@@ -907,7 +909,7 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     widthCss: 400,
     heightCss: 300,
   });
-  const overlapPt = projected(overlapCam, 0.5, 0.5, 2);
+  const overlapPt = projected(overlapCam, 0.5, 0.5, 0.72);
   const expectedOverlapHit = pick({
     snapshot: overlapSnap,
     index: overlapIndex,
@@ -915,6 +917,7 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     world,
     ...overlapPt,
   });
+  expect(expectedOverlapHit).toMatchObject({ kind: 'node', id: 'first', face: 'top' });
   const queryReads = { snapshot: 0, world: 0, detail: 0 };
   let resolveCalls = 0;
   const queryMutatingWorld: CompiledWorldPack = {
@@ -954,13 +957,19 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   //     the captured objectHit cleanly without TypeError and preserves tree.geometryRevision.
   const detachSnap = packScene(placed([{ id: 'solo', u: 0, v: 0, height: 2 }]));
   const detachIndex = buildSpatialIndex(detachSnap);
-  const detachPt = projected(overlapCam, 0.5, 0.5, 2);
+  const detachPt = projected(overlapCam, 0.5, 0.5, 0.72);
   const expectedDetachHit = pick({
     snapshot: detachSnap,
     index: detachIndex,
     camera: overlapCam,
     world,
     ...detachPt,
+  });
+  expect(expectedDetachHit).toMatchObject({
+    kind: 'node',
+    id: 'solo',
+    geometryRevision: 0,
+    face: 'top',
   });
   const detachingWorld: CompiledWorldPack = {
     ...world,
@@ -979,19 +988,45 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       ...detachPt,
     }),
   ).toEqual(expectedDetachHit);
+  expect(detachSnap.chunks[0]!.origin.byteLength).toBe(0);
 
   // 13. SpatialIndex metadata getters are read once via decodeSpatialIndex (not re-read in assertSnapshotMatch).
   const idxBaseSnap = packScene(placed([{ id: 'x', u: 0, v: 0, height: 2 }]));
   const idxBase = buildSpatialIndex(idxBaseSnap);
-  let revIdxReads = 0;
-  let chunkIdxReads = 0;
-  const shiftingIndex = {
+  const metaReads = { rev: 0, chunk: 0, frag: 0, entity: 0 };
+  const shiftingMatchIndex = {
     schemaVersion: 1 as const,
     get geometryRevision() {
-      return revIdxReads++ === 0 ? idxBase.geometryRevision : 99;
+      return metaReads.rev++ === 0 ? idxBase.geometryRevision : 99;
     },
     get chunkCount() {
-      return chunkIdxReads++ === 0 ? idxBase.chunkCount : 0;
+      return metaReads.chunk++ === 0 ? idxBase.chunkCount : 0;
+    },
+    get fragmentCount() {
+      return metaReads.frag++ === 0 ? idxBase.fragmentCount : 99;
+    },
+    get entityCount() {
+      return metaReads.entity++ === 0 ? idxBase.entityCount : 99;
+    },
+    buffer: idxBase.buffer,
+  };
+  expect(
+    pick({
+      snapshot: idxBaseSnap,
+      index: shiftingMatchIndex,
+      camera: overlapCam,
+      world,
+      ...detachPt,
+    }),
+  ).toMatchObject({ kind: 'node', id: 'x', face: 'top' });
+  expect(metaReads).toEqual({ rev: 1, chunk: 1, frag: 1, entity: 1 });
+
+  let mismatchChunkReads = 0;
+  const shiftingMismatchIndex = {
+    schemaVersion: 1 as const,
+    geometryRevision: idxBase.geometryRevision,
+    get chunkCount() {
+      return mismatchChunkReads++ === 0 ? idxBase.chunkCount : 0;
     },
     fragmentCount: idxBase.fragmentCount,
     entityCount: idxBase.entityCount,
@@ -999,14 +1034,142 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   };
   expect(() =>
     pick({
-      snapshot: { ...idxBaseSnap, geometryRevision: 99, chunks: [] },
-      index: shiftingIndex,
+      snapshot: { ...idxBaseSnap, chunks: [] },
+      index: shiftingMismatchIndex,
       camera: overlapCam,
       world,
       ...detachPt,
     }),
   ).toThrow(RangeError);
-  expect({ revIdxReads, chunkIdxReads }).toEqual({ revIdxReads: 1, chunkIdxReads: 1 });
+  expect(mismatchChunkReads).toBe(1);
+
+  // 14. Reentrant transfer of SpatialIndex inside custom world.resolve() never corrupts objectHit,
+  //     never turns a container hit into background, and rejects continued tree/chunk traversal.
+  const soloIdxSnap = packScene(placed([{ id: 'solo', u: 0, v: 0, height: 2 }]));
+  const soloIdx = buildSpatialIndex(soloIdxSnap);
+  const expectedSoloIdxHit = pick({
+    snapshot: soloIdxSnap,
+    index: soloIdx,
+    camera: overlapCam,
+    world,
+    ...detachPt,
+  });
+  expect(expectedSoloIdxHit).toMatchObject({
+    kind: 'node',
+    id: 'solo',
+    geometryRevision: 0,
+    address: { chunk: 0, kind: 'nodes', row: 0 },
+  });
+  const detachSoloIdxWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      structuredClone(soloIdx, { transfer: getTransferList(soloIdx) });
+      return world.resolve(request);
+    },
+  };
+  expect(
+    pick({
+      snapshot: soloIdxSnap,
+      index: soloIdx,
+      camera: overlapCam,
+      world: detachSoloIdxWorld,
+      ...detachPt,
+    }),
+  ).toEqual(expectedSoloIdxHit);
+  expect(soloIdx.buffer.byteLength).toBe(0);
+
+  const missIdxSnap = packScene(placed([{ id: 'solo', u: 0, v: 0, height: 2 }]));
+  const missIdx = buildSpatialIndex(missIdxSnap);
+  const detachMissWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      structuredClone(missIdx, { transfer: getTransferList(missIdx) });
+      return { ...world.resolve(request), silhouette: { type: 'boxes', boxes: [] } };
+    },
+  };
+  expect(() =>
+    pick({
+      snapshot: missIdxSnap,
+      index: missIdx,
+      camera: overlapCam,
+      world: detachMissWorld,
+      ...detachPt,
+    }),
+  ).toThrow(RangeError);
+  expect(missIdx.buffer.byteLength).toBe(0);
+
+  // 16 nodes at (0,0) form group 0 and 1 node at (1,1) forms a 1-leaf group 1 with higher sweptExit;
+  // detaching during group 1's sole leaf forces the next pop to be group 0's level-1 internal node.
+  const deepChunkSnap = packScene(
+    placed([
+      ...Array.from({ length: 16 }, (_, i) => ({ id: `n-${i}`, u: 0, v: 0, height: 2 })),
+      { id: 'front-group', u: 1, v: 1, height: 2 },
+    ]),
+  );
+  const deepChunkIdx = buildSpatialIndex(deepChunkSnap);
+  let deepDetached = false;
+  const detachDeepWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      if (!deepDetached) {
+        deepDetached = true;
+        structuredClone(deepChunkIdx, { transfer: getTransferList(deepChunkIdx) });
+      }
+      return { ...world.resolve(request), silhouette: { type: 'boxes', boxes: [] } };
+    },
+  };
+  expect(() =>
+    pick({
+      snapshot: deepChunkSnap,
+      index: deepChunkIdx,
+      camera: overlapCam,
+      world: detachDeepWorld,
+      ...detachPt,
+    }),
+  ).toThrow(RangeError);
+  expect(deepDetached).toBe(true);
+  expect(deepChunkIdx.buffer.byteLength).toBe(0);
+
+  const twoChunkSnap = packScene(
+    placed([
+      { id: 'c0', u: 15, v: 15, height: 2 },
+      { id: 'c1', u: 16, v: 16, height: 2 },
+    ]),
+  );
+  expect(twoChunkSnap.chunks.filter((c) => c.nodes.entityIndex.length > 0)).toHaveLength(2);
+  const twoChunkIdx = buildSpatialIndex(twoChunkSnap);
+  const twoChunkCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: 16,
+    centerV: 16,
+    zoom: 64,
+    widthCss: 400,
+    heightCss: 300,
+  });
+  // Ray through (15.5, 15.5, 0.72) sweeps through chunk 0 [15..16] and chunk 1 [16..17] at z ~= 1.54.
+  const twoChunkPt = projected(twoChunkCam, 15.5, 15.5, 0.72);
+  let chunkDetached = false;
+  const detachChunkLoopWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      if (!chunkDetached) {
+        chunkDetached = true;
+        structuredClone(twoChunkIdx, { transfer: getTransferList(twoChunkIdx) });
+      }
+      return { ...world.resolve(request), silhouette: { type: 'boxes', boxes: [] } };
+    },
+  };
+  expect(() =>
+    pick({
+      snapshot: twoChunkSnap,
+      index: twoChunkIdx,
+      camera: twoChunkCam,
+      world: detachChunkLoopWorld,
+      ...twoChunkPt,
+    }),
+  ).toThrow(RangeError);
+  expect(chunkDetached).toBe(true);
+  expect(twoChunkIdx.buffer.byteLength).toBe(0);
 });
 
 it.each(['isometric', 'plan'] as const)(

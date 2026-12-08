@@ -7,7 +7,11 @@ import {
 import { hasObjectColumns, type ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
-import { hasValidOrigin, validateSceneSnapshot } from '../layout/validate-snapshot.js';
+import {
+  hasValidOrigin,
+  validateSceneSnapshot,
+  type ValidatedTargetData,
+} from '../layout/validate-snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type {
   HighlightRole,
@@ -16,22 +20,8 @@ import type {
   InteractionTarget,
 } from './controller.js';
 
-export interface TargetIndex {
+export interface TargetIndex extends ValidatedTargetData {
   readonly snapshot: SceneSnapshot;
-  readonly slots: ReadonlyMap<string, number>;
-  readonly containerCount: number;
-  readonly nodeCount: number;
-  readonly primaryFragments: Uint32Array;
-  readonly entityChunks: Uint32Array;
-  readonly entityRows: Uint32Array;
-  readonly chunkNodeCounts: Uint32Array;
-  readonly chunkLandmarkCounts: Uint32Array;
-  readonly chunkOriginBuffers: readonly ArrayBuffer[];
-  readonly chunkNodeBuffers: readonly (ArrayBuffer | null)[];
-  readonly chunkLandmarkBuffers: readonly (ArrayBuffer | null)[];
-  readonly fragmentEntityCounts: Uint32Array;
-  readonly fragmentMinChunk: Uint32Array;
-  readonly fragmentMaxChunk: Uint32Array;
 }
 
 const controllerIndices = /* @__PURE__ */ new WeakMap<InteractionController, () => TargetIndex>();
@@ -79,23 +69,9 @@ const ROLES_BY_MASK: readonly (readonly HighlightRole[])[] = /* @__PURE__ */ Obj
 ]);
 
 export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
-  const data = validateSceneSnapshot(snapshot, true);
   return {
     snapshot,
-    slots: data.slots,
-    containerCount: data.containerCount,
-    nodeCount: data.nodeCount,
-    primaryFragments: data.primaryFragments,
-    entityChunks: data.entityChunks,
-    entityRows: data.entityRows,
-    chunkNodeCounts: data.chunkNodeCounts,
-    chunkLandmarkCounts: data.chunkLandmarkCounts,
-    chunkOriginBuffers: data.chunkOriginBuffers,
-    chunkNodeBuffers: data.chunkNodeBuffers,
-    chunkLandmarkBuffers: data.chunkLandmarkBuffers,
-    fragmentEntityCounts: data.fragmentEntityCounts,
-    fragmentMinChunk: data.fragmentMinChunk,
-    fragmentMaxChunk: data.fragmentMaxChunk,
+    ...validateSceneSnapshot(snapshot, true),
   };
 }
 
@@ -138,9 +114,7 @@ function chunkTableKey(chunk: number, isLandmark: boolean): number {
   return chunk * 2 + (isLandmark ? 1 : 0);
 }
 
-function assertChunkTableAttached(index: TargetIndex, key: number): void {
-  const ci = Math.trunc(key / 2);
-  const isLandmark = key % 2 === 1;
+function assertTableAttached(index: TargetIndex, ci: number, isLandmark: boolean): void {
   const tableBuf = (isLandmark ? index.chunkLandmarkBuffers : index.chunkNodeBuffers)[ci]!;
   if (canCheckDetachedArrayBuffer && tableBuf !== null) {
     const originBuf = index.chunkOriginBuffers[ci]!;
@@ -159,7 +133,27 @@ function assertChunkTableAttached(index: TargetIndex, key: number): void {
   );
 }
 
+function assertSlotAttached(index: TargetIndex, slot: number): void {
+  assertTableAttached(
+    index,
+    index.entityChunks[slot - index.containerCount]!,
+    slot >= index.containerCount + index.nodeCount,
+  );
+}
+
 export function assertChunkAttached(index: TargetIndex, ci: number): void {
+  const nodeBuf = index.chunkNodeBuffers[ci]!;
+  const landmarkBuf = index.chunkLandmarkBuffers[ci]!;
+  if (canCheckDetachedArrayBuffer && nodeBuf !== null && landmarkBuf !== null) {
+    const originBuf = index.chunkOriginBuffers[ci]!;
+    check(
+      !isDetachedArrayBuffer(originBuf) &&
+        !isDetachedArrayBuffer(nodeBuf) &&
+        (landmarkBuf === nodeBuf || !isDetachedArrayBuffer(landmarkBuf)),
+      'Interaction snapshot has detached geometry',
+    );
+    return;
+  }
   const chunk = index.snapshot.chunks[ci]!;
   check(
     hasValidOrigin(chunk.origin) &&
@@ -175,22 +169,11 @@ export function assertAttached(index: TargetIndex): void {
   }
 }
 
-function assertEntityChunkAttached(index: TargetIndex, slot: number): void {
-  const ci = index.entityChunks[slot - index.containerCount]!;
-  const kind = entityTable(index, slot);
-  const chunk = index.snapshot.chunks[ci]!;
-  const expected = (kind === 'nodes' ? index.chunkNodeCounts : index.chunkLandmarkCounts)[ci]!;
-  check(
-    hasValidOrigin(chunk.origin) && hasObjectColumns(chunk[kind], expected),
-    'Interaction target has detached geometry',
-  );
-}
-
 export function requireTarget(index: TargetIndex, id: string): void {
   const slot = index.slots.get(id);
   check(slot !== undefined, 'Unknown interaction target');
   if (!isContainerSlot(index, slot)) {
-    assertEntityChunkAttached(index, slot);
+    assertSlotAttached(index, slot);
   }
 }
 
@@ -243,7 +226,7 @@ export function targetFor(index: TargetIndex, id: string | null): InteractionTar
     });
   }
 
-  assertEntityChunkAttached(index, slot);
+  assertSlotAttached(index, slot);
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
@@ -342,7 +325,7 @@ export function validateHit(
       (face === undefined || face === 'top' || face === 'uMax' || face === 'vMax'),
     'Invalid pick entity, address, or face',
   );
-  assertEntityChunkAttached(index, slot);
+  assertSlotAttached(index, slot);
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
@@ -382,7 +365,7 @@ function highlightFor(
     });
   }
   if (checkAttached) {
-    assertEntityChunkAttached(index, slot);
+    assertSlotAttached(index, slot);
   }
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
@@ -514,20 +497,23 @@ export function patchHighlights(
       chunkDelta === -1 && (current.selectionChunkCounts.get(chunkKey) ?? 0) <= 1 ? chunkKey : -1;
     for (const key of current.selectionChunkCounts.keys()) {
       if (key !== dropKey) {
-        assertChunkTableAttached(index, key);
+        assertTableAttached(index, Math.trunc(key / 2), key % 2 === 1);
       }
     }
+  }
+  if (chunkDelta > 0 && !current.selectionChunkCounts.has(chunkKey)) {
+    assertTableAttached(index, Math.trunc(chunkKey / 2), chunkKey % 2 === 1);
   }
   if (nextHover !== null) {
     const slot = index.slots.get(nextHover);
     if (slot !== undefined && !isContainerSlot(index, slot)) {
-      assertEntityChunkAttached(index, slot);
+      assertSlotAttached(index, slot);
     }
   }
   if (nextFocus !== null && nextFocus !== nextHover) {
     const slot = index.slots.get(nextFocus);
     if (slot !== undefined && !isContainerSlot(index, slot)) {
-      assertEntityChunkAttached(index, slot);
+      assertSlotAttached(index, slot);
     }
   }
 
@@ -561,7 +547,7 @@ export function patchHighlights(
     if (newMask === 0) {
       merged.splice(pos, 1);
     } else {
-      const item = highlightFor(index, id, slot, newMask);
+      const item = highlightFor(index, id, slot, newMask, false);
       if (oldMask !== 0) {
         merged[pos] = item;
       } else {

@@ -460,8 +460,12 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
     views.chunkNodeCounts[ci] = nodeCount;
     views.chunkLandmarkCounts[ci] = landmarkCount;
     const count = nodeCount + landmarkCount;
-    writeObjectLeaves(validatedChunkNodes[ci]!, nodeCount, 0, entityLeaves);
-    writeObjectLeaves(validatedChunkLandmarks[ci]!, landmarkCount, nodeCount, entityLeaves);
+    if (nodeCount > 0) {
+      writeObjectLeaves(validatedChunkNodes[ci]!, nodeCount, 0, entityLeaves);
+    }
+    if (landmarkCount > 0) {
+      writeObjectLeaves(validatedChunkLandmarks[ci]!, landmarkCount, nodeCount, entityLeaves);
+    }
     packTree(
       entities,
       nodeOffset,

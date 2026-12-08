@@ -8,8 +8,8 @@ const LITTLE_ENDIAN = /* @__PURE__ */ (() => {
   double[0] = 1;
   return doubleWords[1] === 0x3ff00000;
 })();
-const LO = LITTLE_ENDIAN ? 0 : 1;
-const HI = LITTLE_ENDIAN ? 1 : 0;
+export const F64_LO_WORD: 0 | 1 = LITTLE_ENDIAN ? 0 : 1;
+export const F64_HI_WORD: 0 | 1 = LITTLE_ENDIAN ? 1 : 0;
 
 export function froundUp(value: number): number {
   const rounded = Math.fround(value);
@@ -41,16 +41,16 @@ export function f64AddUp(a: number, b: number): number {
   }
   double[0] = sum;
   if (sum > 0) {
-    const lo = (doubleWords[LO]! + 1) >>> 0;
-    doubleWords[LO] = lo;
+    const lo = (doubleWords[F64_LO_WORD]! + 1) >>> 0;
+    doubleWords[F64_LO_WORD] = lo;
     if (lo === 0) {
-      doubleWords[HI] = (doubleWords[HI]! + 1) >>> 0;
+      doubleWords[F64_HI_WORD] = (doubleWords[F64_HI_WORD]! + 1) >>> 0;
     }
   } else {
-    const lo = doubleWords[LO]!;
-    doubleWords[LO] = (lo - 1) >>> 0;
+    const lo = doubleWords[F64_LO_WORD]!;
+    doubleWords[F64_LO_WORD] = (lo - 1) >>> 0;
     if (lo === 0) {
-      doubleWords[HI] = (doubleWords[HI]! - 1) >>> 0;
+      doubleWords[F64_HI_WORD] = (doubleWords[F64_HI_WORD]! - 1) >>> 0;
     }
   }
   const upper = double[0];

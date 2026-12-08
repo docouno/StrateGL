@@ -82,7 +82,8 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
       const native = isTypedArray(ids as unknown, 'Uint32Array');
       if (
         !native &&
-        (!(ids instanceof Uint32Array) ||
+        (typeof ids !== 'object' ||
+          Object.getPrototypeOf(ids) !== Uint32Array.prototype ||
           Object.hasOwn(ids, Symbol.toStringTag) ||
           ids[Symbol.toStringTag] !== 'Uint32Array')
       ) {
