@@ -1077,23 +1077,154 @@ describe('spatial index', () => {
     expect(transferWithExtra).toEqual(expectedExtraBufs);
     expect(transferWithExtra).not.toContain(foreignBuf);
 
-    // Shadowed .buffer on a detached origin or shadowed .length on a detached object column must fail.
+    // Shadowed .buffer on attached origin and attached columns must still return the true backing
+    // buffers (and never leak foreignBuf), while detached tables with all 8 columns shadowed must fail.
+    const liveShadowSnap = packScene(sampleScene());
+    const liveShadowChunk = liveShadowSnap.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
+    const expectedLiveBufs = getTransferList(liveShadowSnap);
+    Object.defineProperty(liveShadowChunk.origin, 'buffer', { value: foreignBuf });
+    Object.defineProperty(liveShadowChunk.nodes.u, 'buffer', { value: foreignBuf });
+    const liveShadowBufs = getTransferList(liveShadowSnap);
+    expect(liveShadowBufs).toEqual(expectedLiveBufs);
+    expect(liveShadowBufs).not.toContain(foreignBuf);
+
+    const detachedTableShadowSnap = packScene(sampleScene());
+    const detachedTableChunk = detachedTableShadowSnap.chunks.find(
+      (c) => c.nodes.entityIndex.length > 0,
+    )!;
+    const detachedTableBuf = detachedTableChunk.nodes.entityIndex.buffer;
+    structuredClone(detachedTableBuf, { transfer: [detachedTableBuf] });
+    for (const col of Object.values(detachedTableChunk.nodes)) {
+      Object.defineProperty(col, 'buffer', { value: new ArrayBuffer(32) });
+    }
+    expect(() => getTransferList(detachedTableShadowSnap)).toThrow(RangeError);
+
+    // Shadowed detached origin and shadowed detached entityIndex must be rejected everywhere,
+    // including openSnapshot and patchAttribute (and never throw uncaught TypeError).
     const shadowedOriginSnap = packScene(sampleScene());
-    const detachedOrigin = shadowedOriginSnap.chunks[0]!.origin;
+    const shadowedOriginHandle = openSnapshot(shadowedOriginSnap);
+    const detachedOrigin = shadowedOriginSnap.chunks.find(
+      (c) => c.nodes.entityIndex.length > 0,
+    )!.origin;
     structuredClone(detachedOrigin.buffer, { transfer: [detachedOrigin.buffer] });
     Object.defineProperty(detachedOrigin, 'buffer', { value: new ArrayBuffer(24) });
     Object.defineProperty(detachedOrigin, 'byteLength', { value: 24 });
     expect(() => getTransferList(shadowedOriginSnap)).toThrow(RangeError);
     expect(() => buildSpatialIndex(shadowedOriginSnap)).toThrow(RangeError);
+    expect(() => openSnapshot(shadowedOriginSnap)).toThrow(RangeError);
+    expect(() => shadowedOriginHandle.patchAttribute('a', 'metric', 99)).toThrow(
+      'Cannot patch a transferred snapshot',
+    );
 
+    const shadowedIdsSnap = packScene(sampleScene());
+    const shadowedIds = shadowedIdsSnap.chunks.find((c) => c.nodes.entityIndex.length > 0)!.nodes
+      .entityIndex;
+    structuredClone(shadowedIds.buffer, { transfer: [shadowedIds.buffer] });
+    Object.defineProperty(shadowedIds, 'buffer', { value: new ArrayBuffer(4) });
+    Object.defineProperty(shadowedIds, 'length', { value: 1 });
+    expect(() => openSnapshot(shadowedIdsSnap)).toThrow(RangeError);
+
+    // Shadowing .length on ALL 8 columns of a detached table unmasks intrinsic TypedArray.length,
+    // and shadowing .length = 1 on an attached empty table still validates cleanly as 0 rows.
     const shadowedLenSnap = packScene(sampleScene());
     const shadowedChunk = shadowedLenSnap.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
     const origNodeLen = shadowedChunk.nodes.entityIndex.length;
     const shadowedNodeBuf = shadowedChunk.nodes.entityIndex.buffer;
     const shadowedCtrl = createInteractionController({ snapshot: shadowedLenSnap });
     structuredClone(shadowedNodeBuf, { transfer: [shadowedNodeBuf] });
-    Object.defineProperty(shadowedChunk.nodes.entityIndex, 'length', { value: origNodeLen });
+    for (const col of Object.values(shadowedChunk.nodes)) {
+      Object.defineProperty(col, 'length', { value: origNodeLen });
+    }
     expect(() => shadowedCtrl.getTarget('a')).toThrow(RangeError);
+
+    const emptyLenShadowSnap = packScene(sampleScene());
+    const zeroNodeChunk = emptyLenShadowSnap.chunks.find((c) => c.nodes.entityIndex.length === 0)!;
+    for (const col of Object.values(zeroNodeChunk.nodes)) {
+      Object.defineProperty(col, 'length', { value: 1 });
+    }
+    expect(buildSpatialIndex(emptyLenShadowSnap).entityCount).toBe(2);
+
+    // Detached 0-length object columns, resizable ArrayBuffers, and SharedArrayBuffers are rejected
+    // uniformly across buildSpatialIndex, createInteractionController, setScene, and pick.
+    const emptyDetachedSnap = packScene(sampleScene());
+    const zeroLmChunk = emptyDetachedSnap.chunks.find(
+      (c) => c.landmarks.entityIndex.length === 0 && c.nodes.entityIndex.length > 0,
+    )!;
+    const emptyLandmarksBuf = zeroLmChunk.landmarks.entityIndex.buffer;
+    const emptyDetachedCtrl = createInteractionController({ snapshot: emptyDetachedSnap });
+    const emptyDetachedIndex = buildSpatialIndex(emptyDetachedSnap);
+    structuredClone(emptyLandmarksBuf, { transfer: [emptyLandmarksBuf] });
+    expect(() => buildSpatialIndex(emptyDetachedSnap)).toThrow(RangeError);
+    expect(() => createInteractionController({ snapshot: emptyDetachedSnap })).toThrow(RangeError);
+    expect(() => emptyDetachedCtrl.setScene(emptyDetachedSnap)).toThrow(RangeError);
+    expect(() =>
+      pick({
+        snapshot: emptyDetachedSnap,
+        index: emptyDetachedIndex,
+        camera: {
+          mode: 'plan',
+          centerU: (zeroLmChunk.bounds.minU + zeroLmChunk.bounds.maxU) * 0.5,
+          centerV: (zeroLmChunk.bounds.minV + zeroLmChunk.bounds.maxV) * 0.5,
+          zoom: 32,
+          widthCss: 200,
+          heightCss: 200,
+        },
+        world: compileWorldPack(Prisms),
+        xCss: 100,
+        yCss: 100,
+      }),
+    ).toThrow(RangeError);
+
+    const rabSnap = packScene(sampleScene());
+    const FlexibleBuffer = ArrayBuffer as unknown as new (
+      length: number,
+      options: { maxByteLength: number },
+    ) => ArrayBuffer;
+    const rabOrigin = new Float64Array(new FlexibleBuffer(24, { maxByteLength: 64 }));
+    rabOrigin.set(rabSnap.chunks[0]!.origin);
+    expect(() =>
+      buildSpatialIndex({
+        ...rabSnap,
+        chunks: [{ ...rabSnap.chunks[0]!, origin: rabOrigin }, ...rabSnap.chunks.slice(1)],
+      }),
+    ).toThrow(RangeError);
+
+    const sabOrigin = new Float64Array(new SharedArrayBuffer(24));
+    sabOrigin.set(rabSnap.chunks[0]!.origin);
+    expect(() =>
+      buildSpatialIndex({
+        ...rabSnap,
+        chunks: [
+          { ...rabSnap.chunks[0]!, origin: sabOrigin as unknown as Float64Array<ArrayBuffer> },
+          ...rabSnap.chunks.slice(1),
+        ],
+      }),
+    ).toThrow(RangeError);
+
+    // Single-read columns in validateColumns: getter changing on 2nd read never causes TypeError.
+    const colGetterSnap = packScene(sampleScene());
+    const targetColChunk = colGetterSnap.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
+    let entityColReads = 0;
+    const trickyColSnap: SceneSnapshot = {
+      ...colGetterSnap,
+      chunks: colGetterSnap.chunks.map((c) =>
+        c !== targetColChunk
+          ? c
+          : {
+              ...c,
+              nodes: {
+                ...c.nodes,
+                get entityIndex() {
+                  return entityColReads++ === 0
+                    ? targetColChunk.nodes.entityIndex
+                    : ({} as Uint32Array<ArrayBuffer>);
+                },
+              },
+            },
+      ),
+    };
+    expect(buildSpatialIndex(trickyColSnap).entityCount).toBe(2);
+    expect(entityColReads).toBe(1);
 
     // Double-read getter on SpatialIndex.buffer and SceneSnapshot chunks/origin must read once.
     const validIndex = buildSpatialIndex(packScene(sampleScene()));
@@ -1189,9 +1320,67 @@ describe('spatial index', () => {
       heightCss: 1,
     });
 
-    // openSnapshot rejects sparse chunks, forged non-ArrayBuffer buffers with RangeError,
+    // intersectsBounds and fitBounds read each Bounds property once.
+    const testCam = createViewportCamera({
+      mode: 'isometric',
+      centerU: 0,
+      centerV: 0,
+      zoom: 64,
+      widthCss: 400,
+      heightCss: 300,
+    });
+    for (const invoke of [
+      (b: SceneSnapshot['chunks'][number]['bounds']) => testCam.intersectsBounds(b),
+      (b: SceneSnapshot['chunks'][number]['bounds']) => testCam.fitBounds(b, { durationMs: 0 }),
+    ]) {
+      const readsB = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+      const onceBounds = {
+        get minU() {
+          readsB.minU++;
+          return 0;
+        },
+        get minV() {
+          readsB.minV++;
+          return 0;
+        },
+        get minZ() {
+          readsB.minZ++;
+          return 0;
+        },
+        get maxU() {
+          readsB.maxU++;
+          return 2;
+        },
+        get maxV() {
+          readsB.maxV++;
+          return 2;
+        },
+        get maxHeightZ() {
+          readsB.maxHeightZ++;
+          return 1;
+        },
+      };
+      invoke(onceBounds);
+      expect(readsB).toEqual({ minU: 1, minV: 1, minZ: 1, maxU: 1, maxV: 1, maxHeightZ: 1 });
+    }
+
+    // openSnapshot rejects sparse chunks, forged origin/buffers with RangeError,
     // partially detached object columns, and post-open partial detach in patchAttribute.
     const bogusOriginSnap = packScene(sampleScene());
+    expect(() =>
+      openSnapshot({
+        ...bogusOriginSnap,
+        chunks: [
+          {
+            ...bogusOriginSnap.chunks[0]!,
+            origin: {
+              byteLength: 24,
+              buffer: new ArrayBuffer(24),
+            } as unknown as Float64Array<ArrayBuffer>,
+          },
+        ],
+      }),
+    ).toThrow(RangeError);
     expect(() =>
       openSnapshot({
         ...bogusOriginSnap,

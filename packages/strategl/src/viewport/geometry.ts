@@ -1,6 +1,6 @@
 import { check } from '../guards.js';
 import type { Bounds } from '../layout/snapshot.js';
-import { isValidBounds } from '../layout/validate-snapshot.js';
+import { readValidBounds, type MutableBounds } from '../layout/validate-snapshot.js';
 import { finite } from '../finite.js';
 
 export type ViewMode = 'isometric' | 'plan';
@@ -26,8 +26,19 @@ export function nonnegative(value: number, field: string): number {
   return value;
 }
 
-export function checkBounds(b: Bounds): void {
-  check(isValidBounds(b), 'Expected finite ordered world bounds with nonnegative height');
+const BOUNDS_ERROR = 'Expected finite ordered world bounds with nonnegative height';
+
+const boundsScratch: MutableBounds = {
+  minU: 0,
+  minV: 0,
+  minZ: 0,
+  maxU: 0,
+  maxV: 0,
+  maxHeightZ: 0,
+};
+
+export function readBounds(b: Bounds, out: MutableBounds): void {
+  readValidBounds(b, out, BOUNDS_ERROR);
 }
 
 // Widen each interval once to retain closed contacts through rounding in the
@@ -50,7 +61,8 @@ export function intersects(
   b: Bounds,
   margin: number,
 ): boolean {
-  checkBounds(b);
+  readBounds(b, boundsScratch);
+  const { minU, minV, minZ, maxU, maxV, maxHeightZ } = boundsScratch;
   nonnegative(margin, 'marginCss');
   if (width === 0 || height === 0) {
     return false;
@@ -69,12 +81,12 @@ export function intersects(
     halfX,
     halfY,
     diagonal,
-    b.minU,
-    b.minV,
-    b.minZ,
-    b.maxU,
-    b.maxV,
-    b.maxHeightZ,
+    minU,
+    minV,
+    minZ,
+    maxU,
+    maxV,
+    maxHeightZ,
   );
 }
 

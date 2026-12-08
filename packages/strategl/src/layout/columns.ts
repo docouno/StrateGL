@@ -1,5 +1,6 @@
 import {
   check,
+  isAttachedArrayBuffer,
   isPlainObject,
   isTypedArray,
   isTypedArrayWithLength,
@@ -51,18 +52,59 @@ export type GroundRow = Row<typeof groundSchema>;
 export type SectionRow = Row<typeof sectionSchema>;
 
 export function hasObjectColumns(columns: ObjectColumns, rows: number): boolean {
-  return (
-    columns !== null &&
-    columns !== undefined &&
-    isTypedArrayWithLength(columns.entityIndex, 'Uint32Array', rows) &&
-    isTypedArrayWithLength(columns.fragmentIndex, 'Uint32Array', rows) &&
-    isTypedArrayWithLength(columns.u, 'Float32Array', rows) &&
-    isTypedArrayWithLength(columns.v, 'Float32Array', rows) &&
-    isTypedArrayWithLength(columns.baseZ, 'Float32Array', rows) &&
-    isTypedArrayWithLength(columns.heightEnvelope, 'Float32Array', rows) &&
-    isTypedArrayWithLength(columns.spanU, 'Uint32Array', rows) &&
-    isTypedArrayWithLength(columns.spanV, 'Uint32Array', rows)
-  );
+  if (columns === null || columns === undefined) {
+    return false;
+  }
+  const entityIndex = columns.entityIndex;
+  const fragmentIndex = columns.fragmentIndex;
+  const u = columns.u;
+  const v = columns.v;
+  const baseZ = columns.baseZ;
+  const heightEnvelope = columns.heightEnvelope;
+  const spanU = columns.spanU;
+  const spanV = columns.spanV;
+  if (!(
+    isTypedArrayWithLength(entityIndex, 'Uint32Array', rows) &&
+    isTypedArrayWithLength(fragmentIndex, 'Uint32Array', rows) &&
+    isTypedArrayWithLength(u, 'Float32Array', rows) &&
+    isTypedArrayWithLength(v, 'Float32Array', rows) &&
+    isTypedArrayWithLength(baseZ, 'Float32Array', rows) &&
+    isTypedArrayWithLength(heightEnvelope, 'Float32Array', rows) &&
+    isTypedArrayWithLength(spanU, 'Uint32Array', rows) &&
+    isTypedArrayWithLength(spanV, 'Uint32Array', rows)
+  )) {
+    return false;
+  }
+  const firstBuf = typedArrayBuffer(entityIndex);
+  if (!isAttachedArrayBuffer(firstBuf)) {
+    return false;
+  }
+  let buf = typedArrayBuffer(fragmentIndex);
+  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
+    return false;
+  }
+  buf = typedArrayBuffer(u);
+  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
+    return false;
+  }
+  buf = typedArrayBuffer(v);
+  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
+    return false;
+  }
+  buf = typedArrayBuffer(baseZ);
+  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
+    return false;
+  }
+  buf = typedArrayBuffer(heightEnvelope);
+  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
+    return false;
+  }
+  buf = typedArrayBuffer(spanU);
+  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
+    return false;
+  }
+  buf = typedArrayBuffer(spanV);
+  return buf === firstBuf || isAttachedArrayBuffer(buf);
 }
 
 type ColumnField = readonly [key: string, tag: 'Uint32Array' | 'Float32Array'];

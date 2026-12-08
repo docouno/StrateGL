@@ -295,11 +295,11 @@ export function createInteractionController(
   let index = buildTargetIndex(options.snapshot);
   if (!selectionControlled) {
     for (const id of selection) {
-      requireTarget(index, id);
+      check(index.slots.has(id), 'Unknown interaction target');
     }
   }
   if (!hoverControlled && hoveredId !== null) {
-    requireTarget(index, hoveredId);
+    check(index.slots.has(hoveredId), 'Unknown interaction target');
   }
   let hoveredTarget = onHoverChange === undefined ? null : targetFor(index, hoveredId);
   let focusedTarget: InteractionTarget | null = null;

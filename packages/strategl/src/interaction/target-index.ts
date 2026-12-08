@@ -166,19 +166,6 @@ function assertEntityChunkAttached(index: TargetIndex, slot: number): void {
   );
 }
 
-function readEntityChunk(
-  index: TargetIndex,
-  slot: number,
-): { chunk: Chunk; ci: number; kind: RowAddress['kind']; row: number; columns: ObjectColumns } {
-  assertEntityChunkAttached(index, slot);
-  const entityOffset = slot - index.containerCount;
-  const ci = index.entityChunks[entityOffset]!;
-  const row = index.entityRows[entityOffset]!;
-  const kind = entityTable(index, slot);
-  const chunk = index.snapshot.chunks[ci]!;
-  return { chunk, ci, kind, row, columns: chunk[kind] };
-}
-
 export function requireTarget(index: TargetIndex, id: string): void {
   const slot = index.slots.get(id);
   check(slot !== undefined, 'Unknown interaction target');
@@ -236,7 +223,13 @@ export function targetFor(index: TargetIndex, id: string | null): InteractionTar
     });
   }
 
-  const { chunk, ci, kind, row, columns } = readEntityChunk(index, slot);
+  assertEntityChunkAttached(index, slot);
+  const entityOffset = slot - index.containerCount;
+  const ci = index.entityChunks[entityOffset]!;
+  const row = index.entityRows[entityOffset]!;
+  const kind = entityTable(index, slot);
+  const chunk = snapshot.chunks[ci]!;
+  const columns = chunk[kind];
   const fragmentIndex = columns.fragmentIndex[row]!;
   const { logicalContainerId: containerId, fragmentId } = snapshot.fragments[fragmentIndex]!;
   const address = Object.freeze({ chunk: ci, kind, row });
@@ -350,7 +343,13 @@ export function validateHit(
   return id;
 }
 
-function highlightFor(index: TargetIndex, id: string, slot: number, mask: number): HighlightTarget {
+function highlightFor(
+  index: TargetIndex,
+  id: string,
+  slot: number,
+  mask: number,
+  checkAttached = true,
+): HighlightTarget {
   const roles = ROLES_BY_MASK[mask]!;
   if (isContainerSlot(index, slot)) {
     const fi = index.primaryFragments[slot]!;
@@ -362,7 +361,15 @@ function highlightFor(index: TargetIndex, id: string, slot: number, mask: number
       bounds: containerBounds(index.snapshot, fi),
     });
   }
-  const { chunk, ci, kind, row, columns } = readEntityChunk(index, slot);
+  if (checkAttached) {
+    assertEntityChunkAttached(index, slot);
+  }
+  const entityOffset = slot - index.containerCount;
+  const ci = index.entityChunks[entityOffset]!;
+  const row = index.entityRows[entityOffset]!;
+  const kind = entityTable(index, slot);
+  const chunk = index.snapshot.chunks[ci]!;
+  const columns = chunk[kind];
   const bounds = entityBounds(chunk, columns, row);
   const address = Object.freeze({ chunk: ci, kind, row });
   const fragmentIndex = columns.fragmentIndex[row]!;
@@ -414,12 +421,18 @@ export function buildHighlights(
       mask |= 4;
       sawFocus = true;
     }
-    const item = highlightFor(index, id, slot, mask);
-    result.push(item);
-    if (item.kind !== 'container') {
-      const key = chunkTableKey(item.address.chunk, item.kind === 'landmark');
-      selectionChunkCounts.set(key, (selectionChunkCounts.get(key) ?? 0) + 1);
+    if (isContainerSlot(index, slot)) {
+      result.push(highlightFor(index, id, slot, mask, false));
+      continue;
     }
+    const entityOffset = slot - index.containerCount;
+    const key = chunkTableKey(
+      index.entityChunks[entityOffset]!,
+      slot >= index.containerCount + index.nodeCount,
+    );
+    const prevCount = selectionChunkCounts.get(key) ?? 0;
+    result.push(highlightFor(index, id, slot, mask, prevCount === 0));
+    selectionChunkCounts.set(key, prevCount + 1);
   }
   if (hoveredId !== null && !sawHover) {
     const slot = index.slots.get(hoveredId);

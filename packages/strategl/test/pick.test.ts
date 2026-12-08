@@ -889,6 +889,66 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     widthCss: 1,
     heightCss: 1,
   });
+
+  // 11. query.snapshot, query.world, query.detail, and world.resolve are read once and immune
+  //     to mutating query inside custom world.resolve() across multiple overlapping candidates.
+  const overlapSnap = packScene(
+    placed([
+      { id: 'first', u: 0, v: 0, height: 2 },
+      { id: 'second', u: 0, v: 0, height: 2 },
+    ]),
+  );
+  const overlapIndex = buildSpatialIndex(overlapSnap);
+  const overlapCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: 0.5,
+    centerV: 0.5,
+    zoom: 64,
+    widthCss: 400,
+    heightCss: 300,
+  });
+  const overlapPt = projected(overlapCam, 0.5, 0.5, 2);
+  const expectedOverlapHit = pick({
+    snapshot: overlapSnap,
+    index: overlapIndex,
+    camera: overlapCam,
+    world,
+    ...overlapPt,
+  });
+  const queryReads = { snapshot: 0, world: 0, detail: 0 };
+  let resolveCalls = 0;
+  const queryMutatingWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      if (++resolveCalls === 1) {
+        Object.defineProperty(mutableQuery, 'world', { value: null, configurable: true });
+        Object.defineProperty(mutableQuery, 'detail', { value: 'invalid', configurable: true });
+        Object.defineProperty(mutableQuery, 'snapshot', { value: null, configurable: true });
+        Object.defineProperty(queryMutatingWorld, 'resolve', { value: null, configurable: true });
+      }
+      return world.resolve(request);
+    },
+  };
+  const mutableQuery: PickQuery = {
+    get snapshot() {
+      queryReads.snapshot++;
+      return overlapSnap;
+    },
+    index: overlapIndex,
+    camera: overlapCam,
+    get world() {
+      queryReads.world++;
+      return queryMutatingWorld;
+    },
+    get detail() {
+      queryReads.detail++;
+      return 'full' as const;
+    },
+    ...overlapPt,
+  };
+  expect(pick(mutableQuery)).toEqual(expectedOverlapHit);
+  expect(resolveCalls).toBe(2);
+  expect(queryReads).toEqual({ snapshot: 1, world: 1, detail: 1 });
 });
 
 it.each(['isometric', 'plan'] as const)(

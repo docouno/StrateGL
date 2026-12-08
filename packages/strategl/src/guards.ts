@@ -40,10 +40,7 @@ export function forEachDense(
   }
 }
 
-export function intrinsicGetter<T, R>(
-  proto: object,
-  property: PropertyKey,
-): ((this: T) => R) | undefined {
+function intrinsicGetter<T, R>(proto: object, property: PropertyKey): ((this: T) => R) | undefined {
   const descriptor = Object.getOwnPropertyDescriptor(proto, property);
   if (descriptor === undefined) {
     return undefined;
@@ -64,8 +61,14 @@ const typedArrayBufferGetter = /* @__PURE__ */ (() =>
 const typedArrayLengthGetter = /* @__PURE__ */ (() =>
   intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'length')!)();
 
-const typedArrayByteLengthGetter = /* @__PURE__ */ (() =>
-  intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'byteLength')!)();
+const arrayBufferByteLengthGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<ArrayBuffer, number>(ArrayBuffer.prototype, 'byteLength')!)();
+
+const arrayBufferResizableGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<ArrayBuffer, boolean>(ArrayBuffer.prototype, 'resizable'))();
+
+const arrayBufferDetachedGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<ArrayBuffer, boolean>(ArrayBuffer.prototype, 'detached'))();
 
 interface TypedArrayTagMap {
   Uint8Array: Uint8Array;
@@ -101,6 +104,38 @@ export function isTypedArrayWithLength<Tag extends keyof TypedArrayTagMap>(
   );
 }
 
-export function typedArrayByteLength(value: ArrayBufferView): number {
-  return typedArrayByteLengthGetter.call(value);
+export function arrayBufferByteLength(buffer: unknown, message: string): number {
+  try {
+    return arrayBufferByteLengthGetter.call(buffer as ArrayBuffer);
+  } catch {
+    throw new RangeError(message);
+  }
+}
+
+export function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
+  return arrayBufferResizableGetter?.call(buffer) === true;
+}
+
+export function isAttachedArrayBuffer(buffer: unknown): buffer is ArrayBuffer {
+  try {
+    arrayBufferByteLengthGetter.call(buffer as ArrayBuffer);
+  } catch {
+    return false;
+  }
+  const buf = buffer as ArrayBuffer;
+  return (
+    arrayBufferResizableGetter?.call(buf) !== true && arrayBufferDetachedGetter?.call(buf) !== true
+  );
+}
+
+export function readAttachedArrayBuffer(buffer: unknown): ArrayBuffer {
+  arrayBufferByteLength(buffer, 'Invalid snapshot buffer');
+  const buf = buffer as ArrayBuffer;
+  if (
+    arrayBufferResizableGetter?.call(buf) === true ||
+    arrayBufferDetachedGetter?.call(buf) === true
+  ) {
+    throw new RangeError('Detached or resizable snapshot buffer');
+  }
+  return buf;
 }

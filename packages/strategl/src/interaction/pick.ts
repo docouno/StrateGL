@@ -497,14 +497,16 @@ function silhouetteExit(
 
 function scanChunk(
   tree: DecodedSpatialIndex,
-  query: PickQuery,
+  snapshot: SceneSnapshot,
+  world: CompiledWorldPack,
+  resolveWorld: CompiledWorldPack['resolve'],
+  detail: AssemblyDetail,
   fastResolve: SilhouetteResolver | undefined,
   scratch: Scratch,
   ci: number,
   iso: boolean,
 ): void {
   ensureEntityChunkValid(tree, ci);
-  const { snapshot } = query;
   const chunk = checkedChunk(snapshot, tree, ci);
   setLocalAxis(scratch.localRay, 0, scratch.centerU, chunk.origin[0]!, scratch.rayU);
   setLocalAxis(scratch.localRay, 2, scratch.centerV, chunk.origin[1]!, scratch.rayV);
@@ -577,7 +579,18 @@ function scanChunk(
         level--;
         continue walk;
       }
-      const hitZ = resolveObject(query, fastResolve, chunk, object, nodeCount, iso, scratch);
+      const hitZ = resolveObject(
+        snapshot,
+        world,
+        resolveWorld,
+        detail,
+        fastResolve,
+        chunk,
+        object,
+        nodeCount,
+        iso,
+        scratch,
+      );
       if (
         hitZ !== MISS &&
         (hitZ > scratch.bestZ ||
@@ -595,7 +608,10 @@ function scanChunk(
 }
 
 function resolveObject(
-  query: PickQuery,
+  snapshot: SceneSnapshot,
+  world: CompiledWorldPack,
+  resolveWorld: CompiledWorldPack['resolve'],
+  detail: AssemblyDetail,
   fastResolve: SilhouetteResolver | undefined,
   chunk: Chunk,
   object: number,
@@ -603,7 +619,6 @@ function resolveObject(
   iso: boolean,
   scratch: Scratch,
 ): number {
-  const { snapshot, world, detail } = query;
   const isNode = object < nodeCount;
   const row = isNode ? object : object - nodeCount;
   const columns = isNode ? chunk.nodes : chunk.landmarks;
@@ -673,10 +688,10 @@ function resolveObject(
   const source: AssemblySource = landmark
     ? { type: 'landmark', kind: landmark.kind, footprint, heightEnvelope }
     : { type: 'node', footprint, heightEnvelope };
-  const { silhouette } = world.resolve({
+  const { silhouette } = resolveWorld.call(world, {
     source,
     view: ISOMETRIC,
-    detail: detail ?? 'full',
+    detail,
     attributes: entity.attributes,
   });
   return silhouetteExit(silhouette, u, v, baseZ, spanU, spanV, scratch);
@@ -818,7 +833,10 @@ export function pick(query: PickQuery): PickResult {
     detail === undefined || detail === 'full' || detail === 'coarse',
     'Invalid Assembly detail',
   );
-  check(typeof world?.resolve === 'function', 'Expected a compiled WorldPack');
+  const resolvedDetail: AssemblyDetail = detail ?? 'full';
+  const resolveWorld: unknown =
+    world !== null && typeof world === 'object' ? Reflect.get(world, 'resolve') : undefined;
+  check(typeof resolveWorld === 'function', 'Expected a compiled WorldPack');
   if (widthCss === 0 || heightCss === 0) {
     return {
       kind: 'background',
@@ -855,7 +873,17 @@ export function pick(query: PickQuery): PickResult {
     collectChunks(tree, iso, scratch);
     const candidates = scratch.candidates;
     while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
-      scanChunk(tree, query, fastResolve, scratch, candidates.pop(), iso);
+      scanChunk(
+        tree,
+        snapshot,
+        world,
+        resolveWorld as CompiledWorldPack['resolve'],
+        resolvedDetail,
+        fastResolve,
+        scratch,
+        candidates.pop(),
+        iso,
+      );
       if (!iso && scratch.bestZ !== MISS) {
         break;
       }

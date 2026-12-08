@@ -1,4 +1,4 @@
-import { check } from '../guards.js';
+import { check, typedArrayLength } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
@@ -274,7 +274,7 @@ export function focusTargetInfo(
     ou: number,
     ov: number,
   ): void {
-    const count = columns.entityIndex.length;
+    const count = typedArrayLength(columns.entityIndex);
     const fragIndices = columns.fragmentIndex;
     const us = columns.u;
     const vs = columns.v;
@@ -630,7 +630,7 @@ function sortBranchMembers(index: TargetIndex): SortedBranchMembers {
     ou: number,
     ov: number,
   ): void {
-    const rowCount = columns.entityIndex.length;
+    const rowCount = typedArrayLength(columns.entityIndex);
     for (let row = 0; row < rowCount; row++) {
       const recordIdx = columns.entityIndex[row]!;
       const fragIdx = columns.fragmentIndex[row]!;

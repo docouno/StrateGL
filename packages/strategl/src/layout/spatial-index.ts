@@ -1,4 +1,4 @@
-import { check, intrinsicGetter, isPlainObject } from '../guards.js';
+import { arrayBufferByteLength, check, isPlainObject, isResizableArrayBuffer } from '../guards.js';
 import type { ObjectColumns } from './columns.js';
 import {
   packTree,
@@ -71,23 +71,6 @@ const VERSION = 1;
 const HEADER_BYTES = 64;
 const U32_RANGE = 2 ** 32;
 const decoded = new WeakMap<ArrayBuffer, DecodedSpatialIndex>();
-
-const arrayBufferByteLength = /* @__PURE__ */ intrinsicGetter<ArrayBuffer, number>(
-  ArrayBuffer.prototype,
-  'byteLength',
-)!;
-const arrayBufferResizable = /* @__PURE__ */ intrinsicGetter<ArrayBuffer, boolean>(
-  ArrayBuffer.prototype,
-  'resizable',
-);
-
-function readBufferByteLength(buffer: unknown): number {
-  try {
-    return arrayBufferByteLength.call(buffer as ArrayBuffer);
-  } catch {
-    throw new RangeError('Invalid or detached spatial index buffer');
-  }
-}
 
 interface SectionSpec<K extends keyof IndexViews> {
   readonly key: K;
@@ -302,7 +285,7 @@ export function ensureEntityChunkValid(tree: DecodedSpatialIndex, ci: number): v
 export function decodeSpatialIndex(index: SpatialIndex): DecodedSpatialIndex {
   check(isPlainObject(index), 'Expected a spatial index');
   const { buffer } = index;
-  const byteLength = readBufferByteLength(buffer);
+  const byteLength = arrayBufferByteLength(buffer, 'Invalid or detached spatial index buffer');
   const cached = decoded.get(buffer);
   if (cached !== undefined) {
     check(byteLength === cached.byteLength, 'Detached spatial index');
@@ -311,9 +294,7 @@ export function decodeSpatialIndex(index: SpatialIndex): DecodedSpatialIndex {
   }
 
   check(
-    arrayBufferResizable?.call(buffer) !== true &&
-      byteLength >= HEADER_BYTES &&
-      byteLength % 8 === 0,
+    !isResizableArrayBuffer(buffer) && byteLength >= HEADER_BYTES && byteLength % 8 === 0,
     'Invalid or detached spatial index buffer',
   );
   const counts = readHeader(buffer);
@@ -335,8 +316,13 @@ export function decodeSpatialIndex(index: SpatialIndex): DecodedSpatialIndex {
   return result;
 }
 
-function writeObjectLeaves(columns: ObjectColumns, start: number, leaves: Float64Array): void {
-  for (let i = 0; i < columns.entityIndex.length; i++) {
+function writeObjectLeaves(
+  columns: ObjectColumns,
+  count: number,
+  start: number,
+  leaves: Float64Array,
+): void {
+  for (let i = 0; i < count; i++) {
     const offset = (start + i) * 6;
     const u = columns.u[i]!;
     const v = columns.v[i]!;
@@ -351,7 +337,7 @@ function writeObjectLeaves(columns: ObjectColumns, start: number, leaves: Float6
 }
 
 export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
-  const { fragmentDepths } = validateSceneSnapshot(snapshot);
+  const { fragmentDepths, chunkNodeCounts, chunkLandmarkCounts } = validateSceneSnapshot(snapshot);
   const chunkCount = snapshot.chunks.length;
   const fragmentCount = snapshot.fragments.length;
   const entityCount = snapshot.nodes.length + snapshot.landmarks.length;
@@ -362,8 +348,8 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
   let largestTree = Math.max(chunkCount, fragmentCount);
   let entityNodes = 0;
   let entityLevels = 0;
-  for (const chunk of snapshot.chunks) {
-    const leaves = chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length;
+  for (let ci = 0; ci < chunkCount; ci++) {
+    const leaves = chunkNodeCounts[ci]! + chunkLandmarkCounts[ci]!;
     entityNodes += treeNodeCount(leaves);
     entityLevels += treeLevelCount(leaves);
     largestTree = Math.max(largestTree, leaves);
@@ -468,13 +454,13 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
   let levelOffset = 0;
   for (let ci = 0; ci < chunkCount; ci++) {
     const { nodes, landmarks } = snapshot.chunks[ci]!;
-    const nodeCount = nodes.entityIndex.length;
-    const landmarkCount = landmarks.entityIndex.length;
+    const nodeCount = chunkNodeCounts[ci]!;
+    const landmarkCount = chunkLandmarkCounts[ci]!;
     views.chunkNodeCounts[ci] = nodeCount;
     views.chunkLandmarkCounts[ci] = landmarkCount;
     const count = nodeCount + landmarkCount;
-    writeObjectLeaves(nodes, 0, leaves);
-    writeObjectLeaves(landmarks, nodeCount, leaves);
+    writeObjectLeaves(nodes, nodeCount, 0, leaves);
+    writeObjectLeaves(landmarks, landmarkCount, nodeCount, leaves);
     packTree(entities, nodeOffset, levelOffset, count, leaves, keys, sortScratch, radixCounts);
     nodeOffset += treeNodeCount(count);
     levelOffset += treeLevelCount(count);

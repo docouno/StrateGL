@@ -903,6 +903,7 @@ test('adapts focus metadata lookup across large/small scenes and handles reentra
   expect(largeProof.beforeKey).toMatchObject({
     label: 'Node node-5057, in root',
     level: '2',
+    pos: '5059',
     size: '10001',
   });
   expect(largeProof.beforeKey).toEqual(largeProof.afterKey);
@@ -1053,6 +1054,7 @@ test('adapts focus metadata lookup across large/small scenes and handles reentra
   expect(smallProof.firstVisit).toMatchObject({
     label: 'Node node-0, in root',
     level: '2',
+    pos: '2',
     size: '101',
   });
   expect(smallProof.afterUpgradeVisit).toEqual(smallProof.firstVisit);
