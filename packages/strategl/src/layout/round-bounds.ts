@@ -3,7 +3,13 @@ export const MAX_FLOAT32: number = (2 - 2 ** -23) * 2 ** 127;
 const float = new Float32Array(1);
 const floatBits = new Uint32Array(float.buffer);
 const double = new Float64Array(1);
-const doubleBits = new BigUint64Array(double.buffer);
+const doubleWords = new Uint32Array(double.buffer);
+const LITTLE_ENDIAN = /* @__PURE__ */ (() => {
+  double[0] = 1;
+  return doubleWords[1] === 0x3ff00000;
+})();
+const LO = LITTLE_ENDIAN ? 0 : 1;
+const HI = LITTLE_ENDIAN ? 1 : 0;
 
 export function froundUp(value: number): number {
   const rounded = Math.fround(value);
@@ -34,10 +40,22 @@ export function f64AddUp(a: number, b: number): number {
     return sum === 0 ? 0 : sum;
   }
   double[0] = sum;
-  doubleBits[0] = doubleBits[0]! + (sum > 0 ? 1n : -1n);
+  if (sum > 0) {
+    const lo = (doubleWords[LO]! + 1) >>> 0;
+    doubleWords[LO] = lo;
+    if (lo === 0) {
+      doubleWords[HI] = (doubleWords[HI]! + 1) >>> 0;
+    }
+  } else {
+    const lo = doubleWords[LO]!;
+    doubleWords[LO] = (lo - 1) >>> 0;
+    if (lo === 0) {
+      doubleWords[HI] = (doubleWords[HI]! - 1) >>> 0;
+    }
+  }
   const upper = double[0];
   if (!Number.isFinite(upper)) {
     throw new RangeError('Spatial bound exceeds Float64 range');
   }
-  return upper;
+  return upper === 0 ? 0 : upper;
 }

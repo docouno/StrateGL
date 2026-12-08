@@ -116,8 +116,20 @@ export function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
   return arrayBufferResizableGetter?.call(buffer) === true;
 }
 
+export const canCheckDetachedArrayBuffer: boolean = arrayBufferDetachedGetter !== undefined;
+
+export function isDetachedArrayBuffer(buffer: ArrayBuffer): boolean {
+  return arrayBufferDetachedGetter!.call(buffer);
+}
+
 export function isAttachedArrayBuffer(buffer: unknown): buffer is ArrayBuffer {
   try {
+    if (arrayBufferResizableGetter !== undefined && arrayBufferDetachedGetter !== undefined) {
+      return (
+        !arrayBufferResizableGetter.call(buffer as ArrayBuffer) &&
+        !arrayBufferDetachedGetter.call(buffer as ArrayBuffer)
+      );
+    }
     arrayBufferByteLengthGetter.call(buffer as ArrayBuffer);
   } catch {
     return false;

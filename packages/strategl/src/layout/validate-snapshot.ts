@@ -8,33 +8,49 @@ import {
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
-import type { ObjectColumns } from './columns.js';
+import { validateObjectColumnViews, type ObjectColumns } from './columns.js';
 import type { SpatialFragment } from './model.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
-import type { Bounds, PackedNode, SceneSnapshot } from './snapshot.js';
+import type { Bounds, Chunk, SceneSnapshot } from './snapshot.js';
 
-export interface MutableBounds {
-  minU: number;
-  minV: number;
-  minZ: number;
-  maxU: number;
-  maxV: number;
-  maxHeightZ: number;
+export type MutableBounds = { -readonly [K in keyof Bounds]: Bounds[K] };
+
+export interface ValidatedObjectColumns {
+  readonly u: Float32Array<ArrayBuffer>;
+  readonly v: Float32Array<ArrayBuffer>;
+  readonly baseZ: Float32Array<ArrayBuffer>;
+  readonly heightEnvelope: Float32Array<ArrayBuffer>;
+  readonly spanU: Uint32Array<ArrayBuffer>;
+  readonly spanV: Uint32Array<ArrayBuffer>;
 }
 
 export interface ValidatedSnapshotStructure {
+  readonly geometryRevision: number;
+  readonly chunkCount: number;
+  readonly fragmentCount: number;
+  readonly nodeCount: number;
+  readonly landmarkCount: number;
   readonly fragmentDepths: Uint32Array;
+  readonly fragmentBoxes: Float64Array;
+  readonly chunkBounds: Float64Array;
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
+  readonly chunkNodes: readonly ValidatedObjectColumns[];
+  readonly chunkLandmarks: readonly ValidatedObjectColumns[];
 }
 
 export interface ValidatedTargetData {
   readonly slots: Map<string, number>;
+  readonly containerCount: number;
+  readonly nodeCount: number;
   readonly primaryFragments: Uint32Array;
   readonly entityChunks: Uint32Array;
   readonly entityRows: Uint32Array;
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
+  readonly chunkOriginBuffers: readonly ArrayBuffer[];
+  readonly chunkNodeBuffers: readonly (ArrayBuffer | null)[];
+  readonly chunkLandmarkBuffers: readonly (ArrayBuffer | null)[];
   readonly fragmentEntityCounts: Uint32Array;
   readonly fragmentMinChunk: Uint32Array;
   readonly fragmentMaxChunk: Uint32Array;
@@ -46,6 +62,12 @@ interface TargetBuffers {
   readonly fragmentEntityCounts: Uint32Array;
   readonly fragmentMinChunk: Uint32Array;
   readonly fragmentMaxChunk: Uint32Array;
+}
+
+interface ColumnValidationResult {
+  readonly count: number;
+  readonly sharedBuffer: ArrayBuffer | null;
+  readonly views: ValidatedObjectColumns;
 }
 
 const UNSET = 0xffffffff;
@@ -129,15 +151,15 @@ function validateDepths(
 
 function validateColumns(
   columns: ObjectColumns,
-  entities: readonly PackedNode[],
+  entityContainerSlots: readonly number[],
+  fragmentLogicalSlots: Int32Array,
   marked: Uint8Array,
-  snapshot: SceneSnapshot,
   origin: Float64Array,
   bounds: Bounds,
   chunkIndex: number,
   entityOffset: number,
   targets: TargetBuffers | null,
-): number {
+): ColumnValidationResult {
   check(columns !== null && typeof columns === 'object', 'Invalid snapshot object columns');
   const entityIds = columns.entityIndex;
   const fragmentIds = columns.fragmentIndex;
@@ -149,44 +171,30 @@ function validateColumns(
   const spanVCol = columns.spanV;
   check(isTypedArray(entityIds, 'Uint32Array'), 'Invalid snapshot object columns');
   const count = typedArrayLength(entityIds);
-  const firstBuf = typedArrayBuffer(entityIds);
-  check(
-    isAttachedArrayBuffer(firstBuf) &&
-      isTypedArrayWithLength(fragmentIds, 'Uint32Array', count) &&
-      isTypedArrayWithLength(uCol, 'Float32Array', count) &&
-      isTypedArrayWithLength(vCol, 'Float32Array', count) &&
-      isTypedArrayWithLength(baseZCol, 'Float32Array', count) &&
-      isTypedArrayWithLength(heightCol, 'Float32Array', count) &&
-      isTypedArrayWithLength(spanUCol, 'Uint32Array', count) &&
-      isTypedArrayWithLength(spanVCol, 'Uint32Array', count),
-    'Invalid snapshot object columns',
+  const sharedBuffer = validateObjectColumnViews(
+    entityIds,
+    fragmentIds,
+    uCol,
+    vCol,
+    baseZCol,
+    heightCol,
+    spanUCol,
+    spanVCol,
+    count,
   );
-  let buf = typedArrayBuffer(fragmentIds);
-  check(buf === firstBuf || isAttachedArrayBuffer(buf), 'Invalid snapshot object columns');
-  buf = typedArrayBuffer(uCol);
-  check(buf === firstBuf || isAttachedArrayBuffer(buf), 'Invalid snapshot object columns');
-  buf = typedArrayBuffer(vCol);
-  check(buf === firstBuf || isAttachedArrayBuffer(buf), 'Invalid snapshot object columns');
-  buf = typedArrayBuffer(baseZCol);
-  check(buf === firstBuf || isAttachedArrayBuffer(buf), 'Invalid snapshot object columns');
-  buf = typedArrayBuffer(heightCol);
-  check(buf === firstBuf || isAttachedArrayBuffer(buf), 'Invalid snapshot object columns');
-  buf = typedArrayBuffer(spanUCol);
-  check(buf === firstBuf || isAttachedArrayBuffer(buf), 'Invalid snapshot object columns');
-  buf = typedArrayBuffer(spanVCol);
-  check(buf === firstBuf || isAttachedArrayBuffer(buf), 'Invalid snapshot object columns');
+  check(sharedBuffer !== false, 'Invalid snapshot object columns');
 
   const ou = origin[0]!;
   const ov = origin[1]!;
+  const entityCount = entityContainerSlots.length;
+  const fragmentCount = fragmentLogicalSlots.length;
   for (let row = 0; row < count; row++) {
     const entityIndex = entityIds[row]!;
-    const entity = entities[entityIndex];
     const fragIndex = fragmentIds[row]!;
-    const fragment = snapshot.fragments[fragIndex];
     check(
-      entity !== undefined &&
-        fragment !== undefined &&
-        entity.containerId === fragment.logicalContainerId &&
+      entityIndex < entityCount &&
+        fragIndex < fragmentCount &&
+        entityContainerSlots[entityIndex] === fragmentLogicalSlots[fragIndex] &&
         marked[entityIndex] === 0,
       'Invalid or duplicate snapshot object row',
     );
@@ -240,7 +248,18 @@ function validateColumns(
       targets.fragmentMaxChunk[fragIndex] = chunkIndex;
     }
   }
-  return count;
+  return {
+    count,
+    sharedBuffer,
+    views: {
+      u: uCol,
+      v: vCol,
+      baseZ: baseZCol,
+      heightEnvelope: heightCol,
+      spanU: spanUCol,
+      spanV: spanVCol,
+    },
+  };
 }
 
 export function validateSceneSnapshot(snapshot: SceneSnapshot): ValidatedSnapshotStructure;
@@ -252,16 +271,18 @@ export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
   collectTargets = false,
 ): ValidatedSnapshotStructure | ValidatedTargetData {
+  check(isPlainObject(snapshot), 'Invalid scene snapshot header');
+  const schemaVersion = snapshot.schemaVersion;
+  const geometryRevision = snapshot.geometryRevision;
   check(
-    isPlainObject(snapshot) &&
-      snapshot.schemaVersion === 1 &&
-      Number.isSafeInteger(snapshot.geometryRevision) &&
-      snapshot.geometryRevision >= 0,
+    schemaVersion === 1 && Number.isSafeInteger(geometryRevision) && geometryRevision >= 0,
     'Invalid scene snapshot header',
   );
   const slots = collectTargets ? new Map<string, number>() : null;
   const ids = collectTargets ? null : new Set<string>();
   const containerSlots = slots ?? new Map<string, number>();
+  const containerIds: string[] = [];
+  const parentIds: (string | null)[] = [];
   let nextSlot = 0;
 
   forEachDense(snapshot.containers, 'snapshot containers', (raw, i) => {
@@ -272,16 +293,19 @@ export function validateSceneSnapshot(
     if (containerSlots.size === prevSize) {
       throw new RangeError(`Duplicate snapshot ID: ${id}`);
     }
-    check(raw.parentId === null || typeof raw.parentId === 'string', 'Invalid container parent');
+    const parentId = raw.parentId;
+    check(parentId === null || typeof parentId === 'string', 'Invalid container parent');
+    containerIds.push(id);
+    parentIds.push(parentId);
     nextSlot++;
   });
-  const containerCount = snapshot.containers.length;
+  const containerCount = containerIds.length;
   const depthBuf = new Int32Array(containerCount);
   validateDepths(
     containerCount,
     depthBuf,
     (slot) => {
-      const parentId = snapshot.containers[slot]!.parentId;
+      const parentId = parentIds[slot]!;
       if (parentId === null) {
         return -1;
       }
@@ -291,13 +315,17 @@ export function validateSceneSnapshot(
       }
       return parentSlot;
     },
-    (slot) => snapshot.containers[slot]!.id,
+    (slot) => containerIds[slot]!,
     'container parent',
   );
+  parentIds.length = 0;
 
   const fragmentIds = new Set<string>();
   const primaryFragments = new Uint32Array(containerCount);
   primaryFragments.fill(UNSET);
+  const fragmentLogicalSlots = new Int32Array(containerCount);
+  const hostSlotsByContainer = new Int32Array(containerCount);
+  const fragmentBoxes = collectTargets ? null : new Float64Array(containerCount * 4);
   let matchedPrimary = 0;
   forEachDense(snapshot.fragments, 'snapshot fragments', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot fragment');
@@ -334,9 +362,18 @@ export function validateSceneSnapshot(
     )) {
       throw new RangeError(`Invalid ground bounds: ${id}`);
     }
-    f64AddUp(u, spanU);
-    f64AddUp(v, spanV);
+    const maxU = f64AddUp(u, spanU);
+    const maxV = f64AddUp(v, spanV);
     primaryFragments[logicalSlot] = i;
+    fragmentLogicalSlots[i] = logicalSlot;
+    hostSlotsByContainer[logicalSlot] = hostSlot;
+    if (fragmentBoxes !== null) {
+      const o = i * 4;
+      fragmentBoxes[o] = u;
+      fragmentBoxes[o + 1] = v;
+      fragmentBoxes[o + 2] = maxU;
+      fragmentBoxes[o + 3] = maxV;
+    }
     matchedPrimary++;
   });
   check(containerCount === matchedPrimary, 'Missing primary fragment');
@@ -346,25 +383,23 @@ export function validateSceneSnapshot(
     containerCount,
     depthBuf,
     (slot) => {
-      const hostId = snapshot.fragments[primaryFragments[slot]!]!.spatialHostId;
-      const hostSlot = containerSlots.get(hostId);
-      if (hostSlot === undefined) {
-        throw new RangeError(`Invalid or cyclic spatial host: ${hostId}`);
-      }
+      const hostSlot = hostSlotsByContainer[slot]!;
       return hostSlot === slot ? -1 : hostSlot;
     },
-    (slot) => snapshot.containers[slot]!.id,
+    (slot) => containerIds[slot]!,
     'spatial host',
   );
+  containerIds.length = 0;
+
   let fragmentDepths: Uint32Array | null = null;
   if (!collectTargets) {
-    fragmentDepths = new Uint32Array(snapshot.fragments.length);
+    fragmentDepths = new Uint32Array(containerCount);
     for (let slot = 0; slot < containerCount; slot++) {
       fragmentDepths[primaryFragments[slot]!] = depthBuf[slot]!;
     }
   }
 
-  function validateEntity(raw: unknown): asserts raw is Record<string, unknown> {
+  function validateEntity(raw: unknown, outSlots: number[]): Record<string, unknown> {
     check(isPlainObject(raw), 'Invalid snapshot entity');
     const id = readId(raw.id);
     if (slots !== null) {
@@ -390,41 +425,56 @@ export function validateSceneSnapshot(
       containerSlot !== undefined && containerSlot < containerCount,
       'Unknown entity container',
     );
+    outSlots.push(containerSlot);
+    return raw;
   }
-  forEachDense(snapshot.nodes, 'snapshot nodes', validateEntity);
+  const nodeContainerSlots: number[] = [];
+  forEachDense(snapshot.nodes, 'snapshot nodes', (raw) => {
+    validateEntity(raw, nodeContainerSlots);
+  });
+  const landmarkContainerSlots: number[] = [];
   forEachDense(snapshot.landmarks, 'snapshot landmarks', (raw) => {
-    validateEntity(raw);
-    readId(raw.kind);
+    const entity = validateEntity(raw, landmarkContainerSlots);
+    readId(entity.kind);
   });
   if (slots === null) {
     containerSlots.clear();
     ids!.clear();
   }
 
-  const totalTargets =
-    snapshot.containers.length + snapshot.nodes.length + snapshot.landmarks.length;
+  const totalNodes = nodeContainerSlots.length;
+  const totalLandmarks = landmarkContainerSlots.length;
+  const totalEntities = totalNodes + totalLandmarks;
+  const totalTargets = containerCount + totalEntities;
   if (collectTargets) {
     check(totalTargets <= 0xffffffff, 'Too many interaction targets');
   }
-  const chunks = snapshot.chunks;
-  forEachDense(chunks, 'snapshot chunks', (raw) => {
+  const chunkList: Record<string, unknown>[] = [];
+  forEachDense(snapshot.chunks, 'snapshot chunks', (raw) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
+    chunkList.push(raw);
   });
-  const totalEntities = snapshot.nodes.length + snapshot.landmarks.length;
+  const chunkCount = chunkList.length;
   const targets: TargetBuffers | null = collectTargets
     ? {
         entityChunks: new Uint32Array(totalEntities),
         entityRows: new Uint32Array(totalEntities),
-        fragmentEntityCounts: new Uint32Array(snapshot.fragments.length),
-        fragmentMinChunk: new Uint32Array(snapshot.fragments.length),
-        fragmentMaxChunk: new Uint32Array(snapshot.fragments.length),
+        fragmentEntityCounts: new Uint32Array(containerCount),
+        fragmentMinChunk: new Uint32Array(containerCount),
+        fragmentMaxChunk: new Uint32Array(containerCount),
       }
     : null;
-  const chunkNodeCounts = new Uint32Array(chunks.length);
-  const chunkLandmarkCounts = new Uint32Array(chunks.length);
+  const chunkNodeCounts = new Uint32Array(chunkCount);
+  const chunkLandmarkCounts = new Uint32Array(chunkCount);
+  const chunkOriginBuffers: ArrayBuffer[] | null = collectTargets ? [] : null;
+  const chunkNodeBuffers: (ArrayBuffer | null)[] | null = collectTargets ? [] : null;
+  const chunkLandmarkBuffers: (ArrayBuffer | null)[] | null = collectTargets ? [] : null;
+  const allChunkBounds = collectTargets ? null : new Float64Array(chunkCount * 6);
+  const chunkNodes: ValidatedObjectColumns[] | null = collectTargets ? null : [];
+  const chunkLandmarks: ValidatedObjectColumns[] | null = collectTargets ? null : [];
 
-  const seenNodes = new Uint8Array(snapshot.nodes.length);
-  const seenLandmarks = new Uint8Array(snapshot.landmarks.length);
+  const seenNodes = new Uint8Array(totalNodes);
+  const seenLandmarks = new Uint8Array(totalLandmarks);
   const chunkBounds: MutableBounds = {
     minU: 0,
     minV: 0,
@@ -435,57 +485,98 @@ export function validateSceneSnapshot(
   };
   let nodeCount = 0;
   let landmarkCount = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    const { geometryRevision, origin, bounds, nodes, landmarks } = chunks[i]!;
+  for (let i = 0; i < chunkCount; i++) {
+    const {
+      geometryRevision: chunkRev,
+      origin,
+      bounds,
+      nodes,
+      landmarks,
+    } = chunkList[i]! as unknown as Chunk;
     check(
-      geometryRevision === snapshot.geometryRevision && hasValidOrigin(origin),
+      chunkRev === geometryRevision && hasValidOrigin(origin),
       'Invalid or detached snapshot chunk origin',
     );
     check(isPlainObject(bounds), 'Invalid snapshot chunk bounds');
     readValidBounds(bounds, chunkBounds, 'Invalid snapshot chunk bounds');
-    const chunkNodes = validateColumns(
+    if (allChunkBounds !== null) {
+      const o = i * 6;
+      allChunkBounds[o] = chunkBounds.minU;
+      allChunkBounds[o + 1] = chunkBounds.minV;
+      allChunkBounds[o + 2] = chunkBounds.minZ;
+      allChunkBounds[o + 3] = chunkBounds.maxU;
+      allChunkBounds[o + 4] = chunkBounds.maxV;
+      allChunkBounds[o + 5] = chunkBounds.maxHeightZ;
+    }
+    const validatedNodes = validateColumns(
       nodes,
-      snapshot.nodes,
+      nodeContainerSlots,
+      fragmentLogicalSlots,
       seenNodes,
-      snapshot,
       origin,
       chunkBounds,
       i,
       0,
       targets,
     );
-    const chunkLandmarks = validateColumns(
+    const validatedLandmarks = validateColumns(
       landmarks,
-      snapshot.landmarks,
+      landmarkContainerSlots,
+      fragmentLogicalSlots,
       seenLandmarks,
-      snapshot,
       origin,
       chunkBounds,
       i,
-      snapshot.nodes.length,
+      totalNodes,
       targets,
     );
-    chunkNodeCounts[i] = chunkNodes;
-    chunkLandmarkCounts[i] = chunkLandmarks;
-    nodeCount += chunkNodes;
-    landmarkCount += chunkLandmarks;
+    chunkNodeCounts[i] = validatedNodes.count;
+    chunkLandmarkCounts[i] = validatedLandmarks.count;
+    if (chunkOriginBuffers !== null) {
+      chunkOriginBuffers.push(typedArrayBuffer(origin));
+      chunkNodeBuffers!.push(validatedNodes.sharedBuffer);
+      chunkLandmarkBuffers!.push(validatedLandmarks.sharedBuffer);
+    } else {
+      chunkNodes!.push(validatedNodes.views);
+      chunkLandmarks!.push(validatedLandmarks.views);
+    }
+    nodeCount += validatedNodes.count;
+    landmarkCount += validatedLandmarks.count;
   }
   check(
-    nodeCount === snapshot.nodes.length && landmarkCount === snapshot.landmarks.length,
+    nodeCount === totalNodes && landmarkCount === totalLandmarks,
     'Missing or detached snapshot object rows',
   );
   if (targets !== null) {
     return {
       slots: slots!,
+      containerCount,
+      nodeCount: totalNodes,
       primaryFragments,
       entityChunks: targets.entityChunks,
       entityRows: targets.entityRows,
       chunkNodeCounts,
       chunkLandmarkCounts,
+      chunkOriginBuffers: chunkOriginBuffers!,
+      chunkNodeBuffers: chunkNodeBuffers!,
+      chunkLandmarkBuffers: chunkLandmarkBuffers!,
       fragmentEntityCounts: targets.fragmentEntityCounts,
       fragmentMinChunk: targets.fragmentMinChunk,
       fragmentMaxChunk: targets.fragmentMaxChunk,
     };
   }
-  return { fragmentDepths: fragmentDepths!, chunkNodeCounts, chunkLandmarkCounts };
+  return {
+    geometryRevision,
+    chunkCount,
+    fragmentCount: containerCount,
+    nodeCount: totalNodes,
+    landmarkCount: totalLandmarks,
+    fragmentDepths: fragmentDepths!,
+    fragmentBoxes: fragmentBoxes!,
+    chunkBounds: allChunkBounds!,
+    chunkNodeCounts,
+    chunkLandmarkCounts,
+    chunkNodes: chunkNodes!,
+    chunkLandmarks: chunkLandmarks!,
+  };
 }

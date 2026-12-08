@@ -121,7 +121,7 @@ export function packTree(
   nodeOffset: number,
   levelOffset: number,
   leafCount: number,
-  leaves: Float64Array,
+  leaves: Float32Array | Float64Array,
   keys: Uint32Array,
   scratch: Uint32Array,
   radixCounts: Uint32Array,

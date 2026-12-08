@@ -1,7 +1,8 @@
 import { check, isPlainObject } from '../guards.js';
 import { hasObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
-import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
+import type { SpatialFragment } from '../layout/model.js';
+import type { Chunk, PackedLandmark, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import {
   decodeSpatialIndex,
   ensureChunkTreeValid,
@@ -177,7 +178,13 @@ function createScratch() {
     bestChunk: 0,
     bestObject: 0,
     bestFace: undefined as PickFace | undefined,
+    bestEntity: null as PackedNode | PackedLandmark | null,
+    bestFragment: null as SpatialFragment | null,
+    bestFragmentIndex: 0,
     hitFace: undefined as PickFace | undefined,
+    hitEntity: null as PackedNode | PackedLandmark | null,
+    hitFragment: null as SpatialFragment | null,
+    hitFragmentIndex: 0,
   };
 }
 
@@ -206,24 +213,20 @@ function hasChunkOrigin(chunk: unknown): chunk is Pick<Chunk, 'origin'> {
   );
 }
 
-function assertSnapshotMatch(
-  snapshot: SceneSnapshot,
-  tree: DecodedSpatialIndex,
-  index: SpatialIndex,
-): void {
+function assertSnapshotMatch(snapshot: SceneSnapshot, tree: DecodedSpatialIndex): void {
   check(
     isPlainObject(snapshot) &&
       snapshot.schemaVersion === 1 &&
-      snapshot.geometryRevision === index.geometryRevision &&
+      snapshot.geometryRevision === tree.geometryRevision &&
       Array.isArray(snapshot.chunks) &&
-      snapshot.chunks.length === index.chunkCount &&
+      snapshot.chunks.length === tree.chunkCount &&
       Array.isArray(snapshot.fragments) &&
-      snapshot.fragments.length === index.fragmentCount &&
+      snapshot.fragments.length === tree.fragmentCount &&
       Array.isArray(snapshot.nodes) &&
       snapshot.nodes.length === tree.nodeCount &&
       Array.isArray(snapshot.landmarks) &&
-      snapshot.landmarks.length === index.entityCount - tree.nodeCount &&
-      (index.chunkCount === 0 || hasChunkOrigin(snapshot.chunks[0])),
+      snapshot.landmarks.length === tree.entityCount - tree.nodeCount &&
+      (tree.chunkCount === 0 || hasChunkOrigin(snapshot.chunks[0])),
     'Snapshot does not match the spatial index or has been transferred',
   );
 }
@@ -232,7 +235,7 @@ function checkedChunk(snapshot: SceneSnapshot, tree: DecodedSpatialIndex, ci: nu
   const chunk = snapshot.chunks[ci];
   if (!(
     hasChunkOrigin(chunk) &&
-    chunk.geometryRevision === snapshot.geometryRevision &&
+    chunk.geometryRevision === tree.geometryRevision &&
     hasObjectColumns(chunk.nodes, tree.chunkNodeCounts[ci]!) &&
     hasObjectColumns(chunk.landmarks, tree.chunkLandmarkCounts[ci]!)
   )) {
@@ -601,6 +604,9 @@ function scanChunk(
         scratch.bestChunk = ci;
         scratch.bestObject = object;
         scratch.bestFace = scratch.hitFace;
+        scratch.bestEntity = scratch.hitEntity;
+        scratch.bestFragment = scratch.hitFragment;
+        scratch.bestFragmentIndex = scratch.hitFragmentIndex;
       }
     }
     return;
@@ -627,10 +633,11 @@ function resolveObject(
   const node = isNode ? snapshot.nodes[entityIndex] : undefined;
   const landmark = isNode ? undefined : snapshot.landmarks[entityIndex];
   const entity = node ?? landmark;
-  check(
-    isPlainObject(entity) && isPlainObject(snapshot.fragments[fragmentIndex]),
-    'Invalid spatial index object reference',
-  );
+  const fragment = snapshot.fragments[fragmentIndex];
+  check(isPlainObject(entity) && isPlainObject(fragment), 'Invalid spatial index object reference');
+  scratch.hitEntity = entity;
+  scratch.hitFragment = fragment;
+  scratch.hitFragmentIndex = fragmentIndex;
 
   const u = columns.u[row]!;
   const v = columns.v[row]!;
@@ -765,22 +772,15 @@ function worldPoint(u: number, v: number, z: number): Readonly<WorldPoint> {
   return Object.freeze({ u: finite(u, 'hit u'), v: finite(v, 'hit v'), z: z === 0 ? 0 : z });
 }
 
-function objectHit(
-  snapshot: SceneSnapshot,
-  tree: DecodedSpatialIndex,
-  scratch: Scratch,
-): PickResult {
+function objectHit(tree: DecodedSpatialIndex, scratch: Scratch): PickResult {
   const ci = scratch.bestChunk;
   const oi = scratch.bestObject;
-  const chunk = snapshot.chunks[ci]!;
   const nodes = tree.chunkNodeCounts[ci]!;
   const kind = oi < nodes ? 'nodes' : 'landmarks';
-  const columns = chunk[kind];
   const row = kind === 'nodes' ? oi : oi - nodes;
-  const entityIndex = columns.entityIndex[row]!;
-  const fragmentIndex = columns.fragmentIndex[row]!;
-  const { fragmentId } = snapshot.fragments[fragmentIndex]!;
-  const entity = snapshot[kind][entityIndex]!;
+  const fragmentIndex = scratch.bestFragmentIndex;
+  const { fragmentId } = scratch.bestFragment!;
+  const entity = scratch.bestEntity!;
   const z = scratch.bestZ;
   const address = Object.freeze({ chunk: ci, kind, row });
   const shift = ISO_HEIGHT * z;
@@ -795,7 +795,7 @@ function objectHit(
       ? {
           kind: 'node',
           id: entity.id,
-          geometryRevision: snapshot.geometryRevision,
+          geometryRevision: tree.geometryRevision,
           containerId: entity.containerId,
           fragmentId,
           fragmentIndex,
@@ -805,8 +805,8 @@ function objectHit(
       : {
           kind: 'landmark',
           id: entity.id,
-          geometryRevision: snapshot.geometryRevision,
-          landmarkKind: snapshot.landmarks[entityIndex]!.kind,
+          geometryRevision: tree.geometryRevision,
+          landmarkKind: (entity as PackedLandmark).kind,
           containerId: entity.containerId,
           fragmentId,
           fragmentIndex,
@@ -824,7 +824,7 @@ export function pick(query: PickQuery): PickResult {
   check(isPlainObject(query), 'Expected a pick query object');
   const { index, snapshot, camera, world, xCss, yCss, detail } = query;
   const tree = decodeSpatialIndex(index);
-  assertSnapshotMatch(snapshot, tree, index);
+  assertSnapshotMatch(snapshot, tree);
   readCameraView(camera, cameraScratch);
   const { mode, centerU, centerV, planZoom, widthCss, heightCss } = cameraScratch;
   finite(xCss, 'xCss');
@@ -840,7 +840,7 @@ export function pick(query: PickQuery): PickResult {
   if (widthCss === 0 || heightCss === 0) {
     return {
       kind: 'background',
-      geometryRevision: snapshot.geometryRevision,
+      geometryRevision: tree.geometryRevision,
       worldPoint: worldPoint(centerU, centerV, 0),
     };
   }
@@ -889,7 +889,7 @@ export function pick(query: PickQuery): PickResult {
       }
     }
     if (scratch.bestZ !== MISS) {
-      return objectHit(snapshot, tree, scratch);
+      return objectHit(tree, scratch);
     }
     const fragmentIndex = findFragment(snapshot, tree, scratch);
     if (fragmentIndex >= 0) {
@@ -897,7 +897,7 @@ export function pick(query: PickQuery): PickResult {
       return {
         kind: 'container',
         id: fragment.logicalContainerId,
-        geometryRevision: snapshot.geometryRevision,
+        geometryRevision: tree.geometryRevision,
         fragmentId: fragment.fragmentId,
         fragmentIndex,
         worldPoint: worldPoint(centerU + scratch.rayU, centerV + scratch.rayV, 0),
@@ -905,11 +905,15 @@ export function pick(query: PickQuery): PickResult {
     }
     return {
       kind: 'background',
-      geometryRevision: snapshot.geometryRevision,
+      geometryRevision: tree.geometryRevision,
       worldPoint: worldPoint(centerU + scratch.rayU, centerV + scratch.rayV, 0),
     };
   } finally {
     if (ownsScratch) {
+      scratch.hitEntity = null;
+      scratch.hitFragment = null;
+      scratch.bestEntity = null;
+      scratch.bestFragment = null;
       scratchBusy = false;
     }
   }

@@ -949,6 +949,64 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   expect(pick(mutableQuery)).toEqual(expectedOverlapHit);
   expect(resolveCalls).toBe(2);
   expect(queryReads).toEqual({ snapshot: 1, world: 1, detail: 1 });
+
+  // 12. Reentrant transfer/mutation of snapshot inside custom world.resolve() still returns
+  //     the captured objectHit cleanly without TypeError and preserves tree.geometryRevision.
+  const detachSnap = packScene(placed([{ id: 'solo', u: 0, v: 0, height: 2 }]));
+  const detachIndex = buildSpatialIndex(detachSnap);
+  const detachPt = projected(overlapCam, 0.5, 0.5, 2);
+  const expectedDetachHit = pick({
+    snapshot: detachSnap,
+    index: detachIndex,
+    camera: overlapCam,
+    world,
+    ...detachPt,
+  });
+  const detachingWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      structuredClone(detachSnap, { transfer: getTransferList(detachSnap) });
+      (detachSnap as { geometryRevision: number }).geometryRevision = 999;
+      return world.resolve(request);
+    },
+  };
+  expect(
+    pick({
+      snapshot: detachSnap,
+      index: detachIndex,
+      camera: overlapCam,
+      world: detachingWorld,
+      ...detachPt,
+    }),
+  ).toEqual(expectedDetachHit);
+
+  // 13. SpatialIndex metadata getters are read once via decodeSpatialIndex (not re-read in assertSnapshotMatch).
+  const idxBaseSnap = packScene(placed([{ id: 'x', u: 0, v: 0, height: 2 }]));
+  const idxBase = buildSpatialIndex(idxBaseSnap);
+  let revIdxReads = 0;
+  let chunkIdxReads = 0;
+  const shiftingIndex = {
+    schemaVersion: 1 as const,
+    get geometryRevision() {
+      return revIdxReads++ === 0 ? idxBase.geometryRevision : 99;
+    },
+    get chunkCount() {
+      return chunkIdxReads++ === 0 ? idxBase.chunkCount : 0;
+    },
+    fragmentCount: idxBase.fragmentCount,
+    entityCount: idxBase.entityCount,
+    buffer: idxBase.buffer,
+  };
+  expect(() =>
+    pick({
+      snapshot: { ...idxBaseSnap, geometryRevision: 99, chunks: [] },
+      index: shiftingIndex,
+      camera: overlapCam,
+      world,
+      ...detachPt,
+    }),
+  ).toThrow(RangeError);
+  expect({ revIdxReads, chunkIdxReads }).toEqual({ revIdxReads: 1, chunkIdxReads: 1 });
 });
 
 it.each(['isometric', 'plan'] as const)(

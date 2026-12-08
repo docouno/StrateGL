@@ -68,22 +68,31 @@ const entryAttributes = [
 ] as const;
 const defaultName = 'Spatial graph';
 const LAZY_SCAN_ENTITY_LIMIT = 1024;
-const LAZY_SCAN_CHUNK_SPAN_LIMIT = 16;
+const LAZY_SCAN_CHUNK_OVERHEAD = 64;
 let nextTreeId = 0;
 
-function estimateFallbackScanWork(targetIndex: TargetIndex, target: InteractionTarget): number {
+function estimateFallbackScanWork(
+  targetIndex: TargetIndex,
+  target: InteractionTarget,
+  budget: number,
+): number {
   let work = targetIndex.containerCount;
-  if (target.kind === 'container' || work > LAZY_SCAN_ENTITY_LIMIT) {
+  if (target.kind === 'container' || work >= budget) {
     return work;
   }
-  const minChunk = targetIndex.fragmentMinChunk[target.fragmentIndex]!;
-  const maxChunk = targetIndex.fragmentMaxChunk[target.fragmentIndex]!;
-  if (maxChunk - minChunk > LAZY_SCAN_CHUNK_SPAN_LIMIT) {
-    return LAZY_SCAN_ENTITY_LIMIT + 1;
+  const fi = target.fragmentIndex;
+  const fragEntities = targetIndex.fragmentEntityCounts[fi]!;
+  if (work + fragEntities >= budget) {
+    return work + fragEntities;
   }
+  const minChunk = targetIndex.fragmentMinChunk[fi]!;
+  const maxChunk = targetIndex.fragmentMaxChunk[fi]!;
   for (let ci = minChunk; ci <= maxChunk; ci++) {
-    work += targetIndex.chunkNodeCounts[ci]! + targetIndex.chunkLandmarkCounts[ci]!;
-    if (work > LAZY_SCAN_ENTITY_LIMIT) {
+    work +=
+      LAZY_SCAN_CHUNK_OVERHEAD +
+      targetIndex.chunkNodeCounts[ci]! +
+      targetIndex.chunkLandmarkCounts[ci]!;
+    if (work >= budget) {
       return work;
     }
   }
@@ -418,13 +427,11 @@ export function attachAccessibility(
     }
     const targetIndex = targetIndexFor(currentSnapshot);
     if (currentSnapshot === snapshot) {
-      const callWork = estimateFallbackScanWork(targetIndex, target);
       const totalTargets =
         targetIndex.containerCount + targetIndex.nodeCount + currentSnapshot.landmarks.length;
-      if (
-        callWork > LAZY_SCAN_ENTITY_LIMIT ||
-        fallbackScanWork + callWork >= Math.max(LAZY_SCAN_ENTITY_LIMIT, totalTargets)
-      ) {
+      const remainingBudget = Math.max(LAZY_SCAN_ENTITY_LIMIT, totalTargets) - fallbackScanWork;
+      const callWork = estimateFallbackScanWork(targetIndex, target, remainingBudget);
+      if (callWork >= remainingBudget) {
         return table().info(targetId, selected);
       }
       fallbackScanWork += callWork;

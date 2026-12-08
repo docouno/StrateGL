@@ -18,7 +18,7 @@ import { hasValidOrigin } from './validate-snapshot.js';
 
 export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffer[] {
   check(isPlainObject(value), 'Expected a SceneSnapshot or SpatialIndex');
-  if (Object.hasOwn(value, 'buffer')) {
+  if ('buffer' in value) {
     const tree = decodeSpatialIndex(value as unknown as SpatialIndex);
     return [tree.chunkTreeBoxes.buffer as ArrayBuffer];
   }
@@ -32,12 +32,12 @@ export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffe
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     const origin = raw.origin;
     check(hasValidOrigin(origin), 'Invalid or detached snapshot chunk');
-    buffers.add(readAttachedArrayBuffer(typedArrayBuffer(origin)));
-    collectTableBuffers(raw.nodes, 'object', readAttachedArrayBuffer, buffers);
-    collectTableBuffers(raw.landmarks, 'object', readAttachedArrayBuffer, buffers);
-    collectTableBuffers(raw.ground, 'ground', readAttachedArrayBuffer, buffers);
-    collectTableBuffers(raw.corridors, 'section', readAttachedArrayBuffer, buffers);
-    collectTableBuffers(raw.edges, 'section', readAttachedArrayBuffer, buffers);
+    buffers.add(typedArrayBuffer(origin));
+    collectTableBuffers(raw.nodes, 'object', buffers);
+    collectTableBuffers(raw.landmarks, 'object', buffers);
+    collectTableBuffers(raw.ground, 'ground', buffers);
+    collectTableBuffers(raw.corridors, 'section', buffers);
+    collectTableBuffers(raw.edges, 'section', buffers);
   });
   return [...buffers];
 }
@@ -80,6 +80,14 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
         throw new Error('Cannot open a transferred snapshot');
       }
       const native = isTypedArray(ids as unknown, 'Uint32Array');
+      if (
+        !native &&
+        (!(ids instanceof Uint32Array) ||
+          Object.hasOwn(ids, Symbol.toStringTag) ||
+          ids[Symbol.toStringTag] !== 'Uint32Array')
+      ) {
+        throw new RangeError('Invalid snapshot entityIndex');
+      }
       readAttachedArrayBuffer(native ? typedArrayBuffer(ids) : ids.buffer);
       const length = native ? typedArrayLength(ids) : ids.length;
       const entities = snapshot[kind];

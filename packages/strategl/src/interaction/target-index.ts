@@ -1,4 +1,9 @@
-import { check, isPlainObject } from '../guards.js';
+import {
+  canCheckDetachedArrayBuffer,
+  check,
+  isDetachedArrayBuffer,
+  isPlainObject,
+} from '../guards.js';
 import { hasObjectColumns, type ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
@@ -21,6 +26,9 @@ export interface TargetIndex {
   readonly entityRows: Uint32Array;
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
+  readonly chunkOriginBuffers: readonly ArrayBuffer[];
+  readonly chunkNodeBuffers: readonly (ArrayBuffer | null)[];
+  readonly chunkLandmarkBuffers: readonly (ArrayBuffer | null)[];
   readonly fragmentEntityCounts: Uint32Array;
   readonly fragmentMinChunk: Uint32Array;
   readonly fragmentMaxChunk: Uint32Array;
@@ -75,13 +83,16 @@ export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
   return {
     snapshot,
     slots: data.slots,
-    containerCount: snapshot.containers.length,
-    nodeCount: snapshot.nodes.length,
+    containerCount: data.containerCount,
+    nodeCount: data.nodeCount,
     primaryFragments: data.primaryFragments,
     entityChunks: data.entityChunks,
     entityRows: data.entityRows,
     chunkNodeCounts: data.chunkNodeCounts,
     chunkLandmarkCounts: data.chunkLandmarkCounts,
+    chunkOriginBuffers: data.chunkOriginBuffers,
+    chunkNodeBuffers: data.chunkNodeBuffers,
+    chunkLandmarkBuffers: data.chunkLandmarkBuffers,
     fragmentEntityCounts: data.fragmentEntityCounts,
     fragmentMinChunk: data.fragmentMinChunk,
     fragmentMaxChunk: data.fragmentMaxChunk,
@@ -130,6 +141,15 @@ function chunkTableKey(chunk: number, isLandmark: boolean): number {
 function assertChunkTableAttached(index: TargetIndex, key: number): void {
   const ci = Math.trunc(key / 2);
   const isLandmark = key % 2 === 1;
+  const tableBuf = (isLandmark ? index.chunkLandmarkBuffers : index.chunkNodeBuffers)[ci]!;
+  if (canCheckDetachedArrayBuffer && tableBuf !== null) {
+    const originBuf = index.chunkOriginBuffers[ci]!;
+    check(
+      !isDetachedArrayBuffer(originBuf) && !isDetachedArrayBuffer(tableBuf),
+      'Interaction snapshot has detached geometry',
+    );
+    return;
+  }
   const chunk = index.snapshot.chunks[ci]!;
   const columns = isLandmark ? chunk.landmarks : chunk.nodes;
   const expected = (isLandmark ? index.chunkLandmarkCounts : index.chunkNodeCounts)[ci]!;
@@ -537,7 +557,7 @@ export function patchHighlights(
       continue;
     }
     merged ??= [...current.targets];
-    const pos = lowerBoundHighlight(merged, index, id, slot);
+    const pos = lowerBoundHighlight(merged, index, slot);
     if (newMask === 0) {
       merged.splice(pos, 1);
     } else {
@@ -585,20 +605,12 @@ export function applyHighlightPatch(
   return { targets: patch.targets, selectionChunkCounts: counts };
 }
 
-function compareSlotToHighlight(
-  index: TargetIndex,
-  id: string,
-  slot: number,
-  item: HighlightTarget,
-): number {
+function compareSlotToHighlight(index: TargetIndex, slot: number, item: HighlightTarget): number {
   if (isContainerSlot(index, slot)) {
     if (item.kind !== 'container') {
       return 1;
     }
-    return (
-      index.primaryFragments[slot]! - item.fragmentIndices[0]! ||
-      (id < item.id ? -1 : id > item.id ? 1 : 0)
-    );
+    return index.primaryFragments[slot]! - item.fragmentIndices[0]!;
   }
   if (item.kind === 'container') {
     return -1;
@@ -615,14 +627,13 @@ function compareSlotToHighlight(
 function lowerBoundHighlight(
   targets: readonly HighlightTarget[],
   index: TargetIndex,
-  id: string,
   slot: number,
 ): number {
   let lo = 0;
   let hi = targets.length;
   while (lo < hi) {
     const mid = (lo + hi) >>> 1;
-    if (compareSlotToHighlight(index, id, slot, targets[mid]!) > 0) {
+    if (compareSlotToHighlight(index, slot, targets[mid]!) > 0) {
       lo = mid + 1;
     } else {
       hi = mid;
@@ -636,9 +647,7 @@ function compareHighlights(a: HighlightTarget, b: HighlightTarget): number {
     if (b.kind !== 'container') {
       return 1;
     }
-    return (
-      a.fragmentIndices[0]! - b.fragmentIndices[0]! || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
-    );
+    return a.fragmentIndices[0]! - b.fragmentIndices[0]!;
   }
   if (b.kind === 'container') {
     return -1;

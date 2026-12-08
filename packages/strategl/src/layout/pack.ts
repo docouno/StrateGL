@@ -8,9 +8,8 @@ import type { EdgeEnd, Node, PlacedScene, Port } from './model.js';
 import { preparePath, type PathSegment } from './path.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from './snapshot.js';
+import type { MutableBounds } from './validate-snapshot.js';
 import { indexScene, uint32 } from './validation.js';
-
-type MutableBounds = { -readonly [K in keyof Bounds]: Bounds[K] };
 
 interface DraftChunk {
   cellU: number;

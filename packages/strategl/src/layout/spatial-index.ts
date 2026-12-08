@@ -1,5 +1,4 @@
 import { arrayBufferByteLength, check, isPlainObject, isResizableArrayBuffer } from '../guards.js';
-import type { ObjectColumns } from './columns.js';
 import {
   packTree,
   RADIX_SORT_THRESHOLD,
@@ -10,7 +9,7 @@ import {
 } from './packed-tree.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import type { SceneSnapshot } from './snapshot.js';
-import { validateSceneSnapshot } from './validate-snapshot.js';
+import { validateSceneSnapshot, type ValidatedObjectColumns } from './validate-snapshot.js';
 
 export { SPATIAL_NODE_SIZE } from './packed-tree.js';
 
@@ -317,45 +316,65 @@ export function decodeSpatialIndex(index: SpatialIndex): DecodedSpatialIndex {
 }
 
 function writeObjectLeaves(
-  columns: ObjectColumns,
+  columns: ValidatedObjectColumns,
   count: number,
   start: number,
-  leaves: Float64Array,
+  leaves: Float32Array,
 ): void {
+  const {
+    u: us,
+    v: vs,
+    baseZ: zs,
+    spanU: spanUs,
+    spanV: spanVs,
+    heightEnvelope: heights,
+  } = columns;
   for (let i = 0; i < count; i++) {
     const offset = (start + i) * 6;
-    const u = columns.u[i]!;
-    const v = columns.v[i]!;
-    const z = columns.baseZ[i]!;
+    const u = us[i]!;
+    const v = vs[i]!;
+    const z = zs[i]!;
     leaves[offset] = u;
     leaves[offset + 1] = v;
     leaves[offset + 2] = z;
-    leaves[offset + 3] = froundUp(f64AddUp(u, columns.spanU[i]!));
-    leaves[offset + 4] = froundUp(f64AddUp(v, columns.spanV[i]!));
-    leaves[offset + 5] = froundUp(f64AddUp(z, columns.heightEnvelope[i]!));
+    leaves[offset + 3] = froundUp(f64AddUp(u, spanUs[i]!));
+    leaves[offset + 4] = froundUp(f64AddUp(v, spanVs[i]!));
+    leaves[offset + 5] = froundUp(f64AddUp(z, heights[i]!));
   }
 }
 
 export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
-  const { fragmentDepths, chunkNodeCounts, chunkLandmarkCounts } = validateSceneSnapshot(snapshot);
-  const chunkCount = snapshot.chunks.length;
-  const fragmentCount = snapshot.fragments.length;
-  const entityCount = snapshot.nodes.length + snapshot.landmarks.length;
+  const {
+    geometryRevision,
+    chunkCount,
+    fragmentCount,
+    nodeCount: totalNodeCount,
+    landmarkCount: totalLandmarkCount,
+    fragmentDepths,
+    fragmentBoxes,
+    chunkBounds,
+    chunkNodeCounts,
+    chunkLandmarkCounts,
+    chunkNodes: validatedChunkNodes,
+    chunkLandmarks: validatedChunkLandmarks,
+  } = validateSceneSnapshot(snapshot);
+  const entityCount = totalNodeCount + totalLandmarkCount;
   const chunkNodes = treeNodeCount(chunkCount);
   const chunkLevels = treeLevelCount(chunkCount);
   const fragmentNodes = treeNodeCount(fragmentCount);
   const fragmentLevels = treeLevelCount(fragmentCount);
-  let largestTree = Math.max(chunkCount, fragmentCount);
+  let maxChunkEntities = 0;
   let entityNodes = 0;
   let entityLevels = 0;
   for (let ci = 0; ci < chunkCount; ci++) {
     const leaves = chunkNodeCounts[ci]! + chunkLandmarkCounts[ci]!;
     entityNodes += treeNodeCount(leaves);
     entityLevels += treeLevelCount(leaves);
-    largestTree = Math.max(largestTree, leaves);
+    maxChunkEntities = Math.max(maxChunkEntities, leaves);
   }
+  const largestTree = Math.max(chunkCount, fragmentCount, maxChunkEntities);
   const counts: SectionCounts = {
-    geometryRevision: snapshot.geometryRevision,
+    geometryRevision,
     chunkCount,
     fragmentCount,
     entityCount,
@@ -389,20 +408,10 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
   ]);
 
   const views = readViews(buffer, counts);
-  const leaves = new Float64Array(largestTree * 6);
   const keys = new Uint32Array(largestTree);
   const sortScratch = new Uint32Array(largestTree >= RADIX_SORT_THRESHOLD ? largestTree : 0);
   const radixCounts = new Uint32Array(largestTree >= RADIX_SORT_THRESHOLD ? 256 : 0);
-  for (let i = 0; i < chunkCount; i++) {
-    const b = snapshot.chunks[i]!.bounds;
-    const o = i * 6;
-    leaves[o] = b.minU;
-    leaves[o + 1] = b.minV;
-    leaves[o + 2] = b.minZ;
-    leaves[o + 3] = b.maxU;
-    leaves[o + 4] = b.maxV;
-    leaves[o + 5] = b.maxHeightZ;
-  }
+
   packTree(
     {
       dimensions: 3,
@@ -413,20 +422,12 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
     0,
     0,
     chunkCount,
-    leaves,
+    chunkBounds,
     keys,
     sortScratch,
     radixCounts,
   );
 
-  for (let i = 0; i < fragmentCount; i++) {
-    const f = snapshot.fragments[i]!;
-    const o = i * 4;
-    leaves[o] = f.u;
-    leaves[o + 1] = f.v;
-    leaves[o + 2] = f64AddUp(f.u, f.spanU);
-    leaves[o + 3] = f64AddUp(f.v, f.spanV);
-  }
   packTree(
     {
       dimensions: 2,
@@ -437,13 +438,14 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
     0,
     0,
     fragmentCount,
-    leaves,
+    fragmentBoxes,
     keys,
     sortScratch,
     radixCounts,
   );
   views.fragmentDepths.set(fragmentDepths);
 
+  const entityLeaves = new Float32Array(maxChunkEntities * 6);
   const entities = {
     dimensions: 3 as const,
     boxes: views.entityTreeBoxes,
@@ -453,15 +455,23 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
   let nodeOffset = 0;
   let levelOffset = 0;
   for (let ci = 0; ci < chunkCount; ci++) {
-    const { nodes, landmarks } = snapshot.chunks[ci]!;
     const nodeCount = chunkNodeCounts[ci]!;
     const landmarkCount = chunkLandmarkCounts[ci]!;
     views.chunkNodeCounts[ci] = nodeCount;
     views.chunkLandmarkCounts[ci] = landmarkCount;
     const count = nodeCount + landmarkCount;
-    writeObjectLeaves(nodes, nodeCount, 0, leaves);
-    writeObjectLeaves(landmarks, landmarkCount, nodeCount, leaves);
-    packTree(entities, nodeOffset, levelOffset, count, leaves, keys, sortScratch, radixCounts);
+    writeObjectLeaves(validatedChunkNodes[ci]!, nodeCount, 0, entityLeaves);
+    writeObjectLeaves(validatedChunkLandmarks[ci]!, landmarkCount, nodeCount, entityLeaves);
+    packTree(
+      entities,
+      nodeOffset,
+      levelOffset,
+      count,
+      entityLeaves,
+      keys,
+      sortScratch,
+      radixCounts,
+    );
     nodeOffset += treeNodeCount(count);
     levelOffset += treeLevelCount(count);
     views.chunkEntityNodeOffsets[ci + 1] = nodeOffset;
@@ -471,7 +481,7 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
   decoded.set(buffer, {
     ...counts,
     ...views,
-    nodeCount: snapshot.nodes.length,
+    nodeCount: totalNodeCount,
     byteLength: buffer.byteLength,
     chunkTreeValidated: true,
     fragmentTreeValidated: true,

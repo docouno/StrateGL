@@ -1,4 +1,4 @@
-import { check, typedArrayLength } from '../guards.js';
+import { check } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
@@ -233,8 +233,8 @@ export function focusTargetInfo(
     const chunk = snapshot.chunks[ci]!;
     const ou = chunk.origin[0]!;
     const ov = chunk.origin[1]!;
-    scanSiblings(chunk.nodes, snapshot.nodes, ou, ov);
-    scanSiblings(chunk.landmarks, snapshot.landmarks, ou, ov);
+    scanSiblings(chunk.nodes, index.chunkNodeCounts[ci]!, snapshot.nodes, ou, ov);
+    scanSiblings(chunk.landmarks, index.chunkLandmarkCounts[ci]!, snapshot.landmarks, ou, ov);
   }
   check(
     directEntities === index.fragmentEntityCounts[targetFragIndex]!,
@@ -270,11 +270,11 @@ export function focusTargetInfo(
 
   function scanSiblings(
     columns: ObjectColumns,
+    count: number,
     records: readonly { readonly id: string }[],
     ou: number,
     ov: number,
   ): void {
-    const count = typedArrayLength(columns.entityIndex);
     const fragIndices = columns.fragmentIndex;
     const us = columns.u;
     const vs = columns.v;
@@ -562,8 +562,15 @@ function sortBranchMembers(index: TargetIndex): SortedBranchMembers {
     const chunk = snapshot.chunks[ci]!;
     const ou = chunk.origin[0]!;
     const ov = chunk.origin[1]!;
-    collectRows(chunk.nodes, 0, snapshot.nodes, ou, ov);
-    collectRows(chunk.landmarks, nodeCount, snapshot.landmarks, ou, ov);
+    collectRows(chunk.nodes, index.chunkNodeCounts[ci]!, 0, snapshot.nodes, ou, ov);
+    collectRows(
+      chunk.landmarks,
+      index.chunkLandmarkCounts[ci]!,
+      nodeCount,
+      snapshot.landmarks,
+      ou,
+      ov,
+    );
   }
   check(collected === objectCount, 'Unexpected scene entity count');
 
@@ -625,12 +632,12 @@ function sortBranchMembers(index: TargetIndex): SortedBranchMembers {
 
   function collectRows(
     columns: ObjectColumns,
+    rowCount: number,
     slotOffset: number,
     table: readonly unknown[],
     ou: number,
     ov: number,
   ): void {
-    const rowCount = typedArrayLength(columns.entityIndex);
     for (let row = 0; row < rowCount; row++) {
       const recordIdx = columns.entityIndex[row]!;
       const fragIdx = columns.fragmentIndex[row]!;

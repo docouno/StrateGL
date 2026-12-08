@@ -4,6 +4,7 @@ import {
   isPlainObject,
   isTypedArray,
   isTypedArrayWithLength,
+  readAttachedArrayBuffer,
   typedArrayBuffer,
 } from '../guards.js';
 
@@ -51,18 +52,22 @@ export type ObjectRow = Row<typeof objectSchema>;
 export type GroundRow = Row<typeof groundSchema>;
 export type SectionRow = Row<typeof sectionSchema>;
 
-export function hasObjectColumns(columns: ObjectColumns, rows: number): boolean {
-  if (columns === null || columns === undefined) {
-    return false;
-  }
-  const entityIndex = columns.entityIndex;
-  const fragmentIndex = columns.fragmentIndex;
-  const u = columns.u;
-  const v = columns.v;
-  const baseZ = columns.baseZ;
-  const heightEnvelope = columns.heightEnvelope;
-  const spanU = columns.spanU;
-  const spanV = columns.spanV;
+/**
+ * Validates eight already-read object column views against a row count and attached ArrayBuffers.
+ * Returns `false` if invalid, the shared `ArrayBuffer` if all eight share one backing buffer,
+ * or `null` if valid across multiple attached backing buffers.
+ */
+export function validateObjectColumnViews(
+  entityIndex: unknown,
+  fragmentIndex: unknown,
+  u: unknown,
+  v: unknown,
+  baseZ: unknown,
+  heightEnvelope: unknown,
+  spanU: unknown,
+  spanV: unknown,
+  rows: number,
+): ArrayBuffer | null | false {
   if (!(
     isTypedArrayWithLength(entityIndex, 'Uint32Array', rows) &&
     isTypedArrayWithLength(fragmentIndex, 'Uint32Array', rows) &&
@@ -79,32 +84,76 @@ export function hasObjectColumns(columns: ObjectColumns, rows: number): boolean 
   if (!isAttachedArrayBuffer(firstBuf)) {
     return false;
   }
+  let shared = true;
   let buf = typedArrayBuffer(fragmentIndex);
-  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
-    return false;
+  if (buf !== firstBuf) {
+    if (!isAttachedArrayBuffer(buf)) {
+      return false;
+    }
+    shared = false;
   }
   buf = typedArrayBuffer(u);
-  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
-    return false;
+  if (buf !== firstBuf) {
+    if (!isAttachedArrayBuffer(buf)) {
+      return false;
+    }
+    shared = false;
   }
   buf = typedArrayBuffer(v);
-  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
-    return false;
+  if (buf !== firstBuf) {
+    if (!isAttachedArrayBuffer(buf)) {
+      return false;
+    }
+    shared = false;
   }
   buf = typedArrayBuffer(baseZ);
-  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
-    return false;
+  if (buf !== firstBuf) {
+    if (!isAttachedArrayBuffer(buf)) {
+      return false;
+    }
+    shared = false;
   }
   buf = typedArrayBuffer(heightEnvelope);
-  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
-    return false;
+  if (buf !== firstBuf) {
+    if (!isAttachedArrayBuffer(buf)) {
+      return false;
+    }
+    shared = false;
   }
   buf = typedArrayBuffer(spanU);
-  if (buf !== firstBuf && !isAttachedArrayBuffer(buf)) {
-    return false;
+  if (buf !== firstBuf) {
+    if (!isAttachedArrayBuffer(buf)) {
+      return false;
+    }
+    shared = false;
   }
   buf = typedArrayBuffer(spanV);
-  return buf === firstBuf || isAttachedArrayBuffer(buf);
+  if (buf !== firstBuf) {
+    if (!isAttachedArrayBuffer(buf)) {
+      return false;
+    }
+    shared = false;
+  }
+  return shared ? firstBuf : null;
+}
+
+export function hasObjectColumns(columns: ObjectColumns, rows: number): boolean {
+  if (columns === null || typeof columns !== 'object') {
+    return false;
+  }
+  return (
+    validateObjectColumnViews(
+      columns.entityIndex,
+      columns.fragmentIndex,
+      columns.u,
+      columns.v,
+      columns.baseZ,
+      columns.heightEnvelope,
+      columns.spanU,
+      columns.spanV,
+      rows,
+    ) !== false
+  );
 }
 
 type ColumnField = readonly [key: string, tag: 'Uint32Array' | 'Float32Array'];
@@ -126,7 +175,6 @@ const tableFields: Readonly<Record<'object' | 'ground' | 'section', readonly Col
 export function collectTableBuffers(
   table: unknown,
   kind: 'object' | 'ground' | 'section',
-  readBuffer: (buffer: unknown) => ArrayBuffer,
   out: Set<ArrayBuffer>,
 ): void {
   check(isPlainObject(table), 'Invalid or detached snapshot chunk');
@@ -135,7 +183,7 @@ export function collectTableBuffers(
     const [key, tag] = fields[i]!;
     const column = table[key];
     check(isTypedArray(column, tag), 'Invalid or detached snapshot chunk');
-    out.add(readBuffer(typedArrayBuffer(column)));
+    out.add(readAttachedArrayBuffer(typedArrayBuffer(column)));
   }
 }
 
