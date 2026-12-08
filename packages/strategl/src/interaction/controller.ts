@@ -8,6 +8,7 @@ import {
   buildHighlights,
   buildTargetIndex,
   patchHighlights,
+  registerControllerIndex,
   requireTarget,
   sameArray,
   sameHighlights,
@@ -446,7 +447,7 @@ export function createInteractionController(
     drain();
   }
 
-  return {
+  const controller: InteractionController = {
     get snapshot() {
       return index.snapshot;
     },
@@ -606,4 +607,6 @@ export function createInteractionController(
       };
     },
   };
+  registerControllerIndex(controller, () => index);
+  return controller;
 }

@@ -13,10 +13,51 @@ export interface FrustumQueryOptions {
   readonly out?: number[];
 }
 
-const ascending = (a: number, b: number): number => a - b;
 // Two counters per level, with at most eight levels for 32-bit node offsets.
 const counters = new Uint32Array(16);
+let sortScratch = new Uint32Array(0);
 let traversing = false;
+
+function sortChunkIndices(result: number[], chunkCount: number, reentrant: boolean): void {
+  const n = result.length;
+  if (n <= 1) {
+    return;
+  }
+  if (n === chunkCount) {
+    for (let i = 0; i < n; i++) {
+      result[i] = i;
+    }
+    return;
+  }
+  if (n < 64) {
+    for (let i = 1; i < n; i++) {
+      const value = result[i]!;
+      let j = i - 1;
+      while (j >= 0 && result[j]! > value) {
+        result[j + 1] = result[j]!;
+        j--;
+      }
+      result[j + 1] = value;
+    }
+    return;
+  }
+  let buf: Uint32Array;
+  if (reentrant) {
+    buf = new Uint32Array(n);
+  } else {
+    if (sortScratch.length < n) {
+      sortScratch = new Uint32Array(n);
+    }
+    buf = sortScratch.subarray(0, n);
+  }
+  for (let i = 0; i < n; i++) {
+    buf[i] = result[i]!;
+  }
+  buf.sort();
+  for (let i = 0; i < n; i++) {
+    result[i] = buf[i]!;
+  }
+}
 
 function validateOptions(options: unknown): void {
   if (options === undefined) {
@@ -108,8 +149,9 @@ export function queryFrustumChunks(
         stack[2 * level + 1] = Math.min(child + SPATIAL_NODE_SIZE, levels[level]!);
       }
     }
+    sortChunkIndices(result, tree.chunkCount, wasTraversing);
   } finally {
     traversing = wasTraversing;
   }
-  return result.sort(ascending);
+  return result;
 }

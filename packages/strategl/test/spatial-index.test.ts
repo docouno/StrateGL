@@ -502,13 +502,20 @@ describe('spatial index', () => {
     Object.defineProperty(resizable, 'resizable', { value: false });
 
     const eagerInvalid: SpatialIndex[] = [
+      { ...source, schemaVersion: 2 as 1 },
       { ...source, chunkCount: 2 },
+      { ...source, fragmentCount: 2 },
+      { ...source, entityCount: 18 },
       { ...source, geometryRevision: 1.5 },
       { ...source, buffer: source.buffer.slice(8) },
       { ...source, buffer: forgedTag as unknown as ArrayBuffer },
       { ...source, buffer: proxied },
       { ...source, buffer: resizable },
     ];
+    // Entity count mismatch between header[5] and sum of chunkNodeCounts+chunkLandmarkCounts (validateChunkOffsets).
+    const badEntityTotal = source.buffer.slice();
+    new Uint32Array(badEntityTotal, 20, 1)[0] = 18;
+    eagerInvalid.push({ ...source, entityCount: 18, buffer: badEntityTotal });
     for (const [byte, value] of [
       [0, 0],
       [4, 2],
@@ -566,8 +573,20 @@ describe('spatial index', () => {
         new Uint32Array(buf, tree.entityTreeLevels.byteOffset, 1)[0] = 18;
       },
       (buf) => {
-        // Shrink parent box maxU below child maxU.
+        // Invert parent box (maxU < minU) to exercise lo <= hi validation.
         new Float32Array(buf, tree.entityTreeBoxes.byteOffset + 17 * 24, 6)[3] = 0;
+      },
+      (buf) => {
+        // Shrink parent maxU while keeping lo <= hi (1/64 <= 0.5 < 1 + 1/64) to test parent containment.
+        new Float32Array(buf, tree.entityTreeBoxes.byteOffset + 17 * 24, 6)[3] = 0.5;
+      },
+      (buf) => {
+        // Raise parent minU while keeping lo <= hi (1/64 < 0.5 <= 1 + 1/64) to test parent containment.
+        new Float32Array(buf, tree.entityTreeBoxes.byteOffset + 17 * 24, 6)[0] = 0.5;
+      },
+      (buf) => {
+        // Corrupt parent child-slice offset (expected 0) to test parent child-pointer validation.
+        new Uint32Array(buf, tree.entityTreeIndices.byteOffset + 17 * 4, 1)[0] = 1;
       },
     ];
     for (const mutate of entityMutations) {
@@ -659,6 +678,34 @@ describe('spatial index', () => {
           expect(out).toEqual(expected);
         }
       }
+      // Exercise both full-scene fast-path (n === chunkCount) and large partial sort (64 <= n < chunkCount).
+      const wide = createViewportCamera({
+        mode,
+        widthCss: 2000,
+        heightCss: 2000,
+        centerU: origin.u + 250,
+        centerV: origin.v + 200,
+        zoom: 1,
+      });
+      const allExpected = [...snapshot.chunks.keys()];
+      expect(queryFrustumChunks(index, wide, { out })).toBe(out);
+      expect(out).toEqual(allExpected);
+
+      const partialLarge = createViewportCamera({
+        mode,
+        widthCss: 900,
+        heightCss: 700,
+        centerU: origin.u + 220,
+        centerV: origin.v + 160,
+        zoom: 4,
+      });
+      const partialExpected = [...snapshot.chunks.keys()].filter((ci) =>
+        partialLarge.intersectsBounds(snapshot.chunks[ci]!.bounds, 0),
+      );
+      expect(partialExpected.length).toBeGreaterThanOrEqual(64);
+      expect(partialExpected.length).toBeLessThan(snapshot.chunks.length);
+      expect(queryFrustumChunks(index, partialLarge, { out })).toBe(out);
+      expect(out).toEqual(partialExpected);
     }
   });
 });

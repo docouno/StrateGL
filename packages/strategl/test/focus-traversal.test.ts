@@ -4,7 +4,9 @@ import {
   buildFocusTraversal,
   focusTargetInfo,
   type FocusCamera,
+  type FocusDirection,
 } from '../src/interaction/focus-traversal.js';
+import { buildTargetIndex, targetFor } from '../src/interaction/target-index.js';
 import {
   buildFlatScene,
   getTransferList,
@@ -12,7 +14,9 @@ import {
   type Container,
   type PlacedScene,
   type Point,
+  type SceneSnapshot,
 } from '../src/layout.js';
+import { ISO_HEIGHT } from '../src/viewport/geometry.js';
 
 const origin: Point = { u: 1_000_000, v: -1_000_000 };
 
@@ -114,8 +118,9 @@ const isometric: FocusCamera = { ...plan, mode: 'isometric' };
 describe('focus traversal', () => {
   it('orders direct entities before child containers and matches single-target focusTargetInfo', () => {
     const snap = hierarchy();
+    const index = buildTargetIndex(snap);
     const controller = createInteractionController({ snapshot: snap });
-    const table = buildFocusTraversal(snap);
+    const table = buildFocusTraversal(index);
     const expected = [
       ['root', 1, 1, 2, 5],
       ['r1', 2, 1, 5, 0],
@@ -136,12 +141,11 @@ describe('focus traversal', () => {
       const fromTable = table.info(id, false);
       expect(fromTable).toMatchObject({ level, posInSet, setSize, childCount });
       const resolved = controller.getTarget(id)!;
-      expect(focusTargetInfo(snap, resolved, false)).toEqual(fromTable);
-      expect(focusTargetInfo(snap, resolved, true)).toEqual(table.info(id, true));
+      expect(focusTargetInfo(index, resolved, false)).toEqual(fromTable);
+      expect(focusTargetInfo(index, resolved, true)).toEqual(table.info(id, true));
     }
 
-    // Reversed fragments exercise both the non-aligned fallback in focusTargetInfo and
-    // branchByFragment indexing in buildFocusTraversal when fragment index !== container index.
+    // Reversed fragments exercise non-aligned fragmentIndex !== containerIndex in both paths.
     const reordered = structuredClone(snap);
     const lastFrag = reordered.fragments.length - 1;
     (reordered as { fragments: typeof reordered.fragments }).fragments = [
@@ -155,10 +159,10 @@ describe('focus traversal', () => {
         chunk.landmarks.fragmentIndex[i] = lastFrag - chunk.landmarks.fragmentIndex[i]!;
       }
     }
-    const reorderedController = createInteractionController({ snapshot: reordered });
-    const reorderedTable = buildFocusTraversal(reordered);
+    const reorderedIndex = buildTargetIndex(reordered);
+    const reorderedTable = buildFocusTraversal(reorderedIndex);
     for (const [id] of expected) {
-      expect(focusTargetInfo(reordered, reorderedController.getTarget(id)!, false)).toEqual(
+      expect(focusTargetInfo(reorderedIndex, targetFor(reorderedIndex, id)!, false)).toEqual(
         reorderedTable.info(id, false),
       );
     }
@@ -203,7 +207,7 @@ describe('focus traversal', () => {
         { ...tinyBase.fragments[1]!, u: 0, v: 0, spanU: 4e-200, spanV: 2e-200 },
       ],
     };
-    const tinyTable = buildFocusTraversal(tinySnap);
+    const tinyTable = buildFocusTraversal(buildTargetIndex(tinySnap));
     expect(
       tinyTable.byDirection(null, 'ArrowRight', {
         mode: 'plan',
@@ -234,7 +238,7 @@ describe('focus traversal', () => {
         bigBase.fragments[2]!,
       ],
     };
-    const bigTable = buildFocusTraversal(bigSnap);
+    const bigTable = buildFocusTraversal(buildTargetIndex(bigSnap));
     expect(
       bigTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 10, centerV: 1 }),
     ).toBe('first');
@@ -249,16 +253,14 @@ describe('focus traversal', () => {
       ...scene(containers),
       fragments: containers.map((container) => fragment(container, 0, 0, 1, 1)),
     });
-    const table = buildFocusTraversal(snapshot);
-    const controller = createInteractionController({ snapshot });
+    const index = buildTargetIndex(snapshot);
+    const table = buildFocusTraversal(index);
     expect(table.byOrder(null, 'End')).toBe('c14999');
     expect(table.byOrder('c14998', ']')).toBe('c14999');
     expect(table.byOrder('c14999', '[')).toBe('c14998');
     expect(table.info('c14999', false)).toMatchObject({ level: 15_000, childCount: 0 });
-    expect(focusTargetInfo(snapshot, controller.getTarget('c5')!, false)).toEqual(
-      table.info('c5', false),
-    );
-    expect(focusTargetInfo(snapshot, controller.getTarget('c14999')!, false)).toEqual(
+    expect(focusTargetInfo(index, targetFor(index, 'c5')!, false)).toEqual(table.info('c5', false));
+    expect(focusTargetInfo(index, targetFor(index, 'c14999')!, false)).toEqual(
       table.info('c14999', false),
     );
   });
@@ -267,7 +269,7 @@ describe('focus traversal', () => {
     [1, 1],
     [5, 4],
   ])('has symmetric projected neighbors on a %d × %d uniform grid', (uPitch, vPitch) => {
-    const table = buildFocusTraversal(grid(uPitch, vPitch));
+    const table = buildFocusTraversal(buildTargetIndex(grid(uPitch, vPitch)));
     for (let row = 1; row < 9; row++) {
       for (let col = 1; col < 9; col++) {
         const i = row * 10 + col;
@@ -287,7 +289,9 @@ describe('focus traversal', () => {
   });
 
   it('stays on projected rows and columns for mixed footprints at a floating origin', () => {
-    const table = buildFocusTraversal(packScene(buildFlatScene({ nodeCount: 100, origin })));
+    const table = buildFocusTraversal(
+      buildTargetIndex(packScene(buildFlatScene({ nodeCount: 100, origin }))),
+    );
     for (let row = 0; row < 9; row++) {
       for (let col = 0; col < 9; col++) {
         const i = row * 10 + col;
@@ -311,7 +315,9 @@ describe('focus traversal', () => {
   });
 
   it('uses the live camera center, handles container-only/elevation/boundary/out-of-cone cases and descends into containers', () => {
-    const table = buildFocusTraversal(packScene(buildFlatScene({ nodeCount: 100, origin })));
+    const table = buildFocusTraversal(
+      buildTargetIndex(packScene(buildFlatScene({ nodeCount: 100, origin }))),
+    );
     expect(table.byDirection(null, 'ArrowRight', plan)).toBe('node-0');
     expect(
       table.byDirection(null, 'ArrowDown', {
@@ -326,7 +332,7 @@ describe('focus traversal', () => {
     expect(child).toMatch(/^node-/);
     expect(next).toMatch(/^node-/);
 
-    const nested = buildFocusTraversal(hierarchy());
+    const nested = buildFocusTraversal(buildTargetIndex(hierarchy()));
     expect(nested.byDirection('root', 'ArrowRight', plan)).toBe('branchB');
     expect(nested.byDirection('branchA', 'ArrowLeft', plan)).toBe('root');
     expect(nested.byDirection('a1', 'ArrowRight', plan)).toBe('b1');
@@ -339,10 +345,12 @@ describe('focus traversal', () => {
     const c1 = { id: 'c1', parentId: null };
     const c2 = { id: 'c2', parentId: null };
     const containerOnly = buildFocusTraversal(
-      packScene({
-        ...scene([c1, c2]),
-        fragments: [fragment(c1, 0, 0, 4, 4), fragment(c2, 20, 0, 4, 4)],
-      }),
+      buildTargetIndex(
+        packScene({
+          ...scene([c1, c2]),
+          fragments: [fragment(c1, 0, 0, 4, 4), fragment(c2, 20, 0, 4, 4)],
+        }),
+      ),
     );
     expect(
       containerOnly.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 19, centerV: 2 }),
@@ -355,21 +363,23 @@ describe('focus traversal', () => {
     // plus out-of-cone half-plane fallback and nearest fallback when descending from a container.
     const solo = { id: 'solo', parentId: null };
     const elevated = buildFocusTraversal(
-      packScene({
-        ...scene([solo]),
-        fragments: [fragment(solo, 0, 0, 20, 20)],
-        nodes: [
-          { id: 'low', containerId: 'solo' },
-          { id: 'high', containerId: 'solo' },
-          { id: 'side', containerId: 'solo' },
-        ],
-        placements: [
-          place('low', 'ground-solo', 2, 2, 1, 0),
-          place('high', 'ground-solo', 2, 2, 1, 10),
-          // Out-of-cone candidate to the right of low (du = 1, dv = 5 -> sx = 1, sy = 5 in plan).
-          place('side', 'ground-solo', 3, 7, 1, 0),
-        ],
-      }),
+      buildTargetIndex(
+        packScene({
+          ...scene([solo]),
+          fragments: [fragment(solo, 0, 0, 20, 20)],
+          nodes: [
+            { id: 'low', containerId: 'solo' },
+            { id: 'high', containerId: 'solo' },
+            { id: 'side', containerId: 'solo' },
+          ],
+          placements: [
+            place('low', 'ground-solo', 2, 2, 1, 0),
+            place('high', 'ground-solo', 2, 2, 1, 10),
+            // Out-of-cone candidate to the right of low (du = 1, dv = 5 -> sx = 1, sy = 5 in plan).
+            place('side', 'ground-solo', 3, 7, 1, 0),
+          ],
+        }),
+      ),
     );
     // From 'low' moving Up in isometric reaches 'high' directly above it via -ISO_HEIGHT * dz.
     expect(
@@ -391,23 +401,352 @@ describe('focus traversal', () => {
   });
 
   it('returns no focus in an empty scene and rejects detached inputs', () => {
-    const table = buildFocusTraversal(packScene(scene([])));
+    const table = buildFocusTraversal(buildTargetIndex(packScene(scene([]))));
     expect(table.byOrder(null, ']')).toBeNull();
     expect(table.byOrder(null, '[')).toBeNull();
     expect(table.byOrder(null, 'Home')).toBeNull();
     expect(table.byOrder(null, 'End')).toBeNull();
     expect(table.byDirection(null, 'ArrowLeft', plan)).toBeNull();
     const snapshot = hierarchy();
-    const targetBeforeTransfer = createInteractionController({ snapshot }).getTarget('r1')!;
+    const targetIndex = buildTargetIndex(snapshot);
+    const liveTable = buildFocusTraversal(targetIndex);
+    const targetBeforeTransfer = targetFor(targetIndex, 'r1')!;
+    const containerBeforeTransfer = targetFor(targetIndex, 'root')!;
     structuredClone(snapshot, { transfer: getTransferList(snapshot) });
-    expect(() => buildFocusTraversal(snapshot)).toThrow(RangeError);
-    expect(() => focusTargetInfo(snapshot, targetBeforeTransfer, false)).toThrow(RangeError);
+    expect(() => buildFocusTraversal(targetIndex)).toThrow(RangeError);
+    expect(() => focusTargetInfo(targetIndex, targetBeforeTransfer, false)).toThrow(RangeError);
+    expect(() => focusTargetInfo(targetIndex, containerBeforeTransfer, false)).toThrow(RangeError);
+    expect(() => liveTable.info('r1', false)).toThrow(RangeError);
+  });
+
+  it('matches a brute-force reference oracle for spatial branch-and-bound and Float64 radix sorting', () => {
+    // 1. Float64 radix sort (>= 64 items) with negative coordinates, -0 vs +0, subnormals,
+    //    and both small (< 32) and large (>= 32) coincident (v, u) tie runs.
+    const root: Container = { id: 'root', parentId: null };
+    const radixItems: Array<{ id: string; u: number; v: number }> = [];
+    // 40 coincident items at (-0, -0) and (+0, +0) in reverse ID order (tests >= 32 tie run + -0/+0).
+    for (let i = 39; i >= 0; i--) {
+      radixItems.push({
+        id: `zero-${String(i).padStart(2, '0')}`,
+        u: i % 2 === 0 ? -0 : 0,
+        v: i % 3 === 0 ? -0 : 0,
+      });
+    }
+    // 4 coincident items at (-10.5, -10.5) (tests < 32 tie run + negative Float64).
+    for (const suffix of ['d', 'b', 'c', 'a']) {
+      radixItems.push({ id: `neg-${suffix}`, u: -10.5, v: -10.5 });
+    }
+    // Spread negative, fractional, and positive coordinates across 40 more items.
+    for (let i = 0; i < 40; i++) {
+      const u = (i - 20) * 1.375;
+      const v = (20 - i) * 2.125;
+      radixItems.push({ id: `mix-${String(i).padStart(2, '0')}`, u, v });
+    }
+    const radixSnap = packScene({
+      ...scene([root]),
+      fragments: [fragment(root, -64, -64, 128, 128)],
+      nodes: radixItems.map(({ id }) => ({ id, containerId: 'root' })),
+      placements: radixItems.map(({ id, u, v }) => place(id, 'ground-root', u, v)),
+    });
+    const radixTable = buildFocusTraversal(buildTargetIndex(radixSnap));
+    const expectedRadixOrder = [
+      'root',
+      ...[...radixItems]
+        .sort((a, b) => a.v - b.v || a.u - b.u || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map((item) => item.id),
+    ];
+    const actualRadixOrder: string[] = [];
+    let cursor: string | null = radixTable.byOrder(null, 'Home');
+    while (cursor !== null) {
+      actualRadixOrder.push(cursor);
+      const next = radixTable.byOrder(cursor, ']');
+      if (next === cursor) {
+        break;
+      }
+      cursor = next;
+    }
+    expect(actualRadixOrder).toEqual(expectedRadixOrder);
+
+    // 2. Multi-container hierarchy (70 containers >= 64 -> container R-Tree + 140 entities -> entity R-Tree)
+    //    verified 100% against an independent brute-force linear scan across both modes and all 4 directions.
+    const containers: Container[] = [{ id: 'c-root', parentId: null }];
+    const fragmentsList = [fragment(containers[0]!, -10, -10, 200, 200)];
+    const nodes: Array<{ id: string; containerId: string }> = [];
+    const placements: Array<PlacedScene['placements'][number]> = [];
+    for (let ci = 1; ci < 70; ci++) {
+      const parentId = ci <= 10 ? 'c-root' : `c-${((ci - 1) % 10) + 1}`;
+      const c: Container = { id: `c-${ci}`, parentId };
+      containers.push(c);
+      const fx = (ci % 9) * 14 + (ci % 3) * 0.5;
+      const fy = Math.floor(ci / 9) * 14 + (ci % 5) * 0.25;
+      fragmentsList.push(fragment(c, fx, fy, 12, 12));
+      for (let k = 0; k < 2; k++) {
+        const nid = `n-${ci}-${k}`;
+        nodes.push({ id: nid, containerId: c.id });
+        placements.push(
+          place(nid, `ground-${c.id}`, fx + k * 4, fy + (ci % 4) * 2, 1 + (ci % 5), k * 3),
+        );
+      }
+    }
+    const multiSnap: SceneSnapshot = packScene({
+      ...scene(containers),
+      fragments: fragmentsList,
+      nodes,
+      placements,
+    });
+    const multiIndex = buildTargetIndex(multiSnap);
+    const multiTable = buildFocusTraversal(multiIndex);
+
+    // Build brute-force reference from pre-order traversal and exact centers.
+    interface RefItem {
+      readonly id: string;
+      readonly isContainer: boolean;
+      readonly u: number;
+      readonly v: number;
+      readonly z: number;
+      readonly order: number;
+      subtreeEnd: number;
+    }
+    const refItems: RefItem[] = [];
+    const refById = new Map<string, RefItem>();
+    let cur: string | null = multiTable.byOrder(null, 'Home');
+    while (cur !== null) {
+      const t = targetFor(multiIndex, cur)!;
+      const item: RefItem = {
+        id: cur,
+        isContainer: t.kind === 'container',
+        u: (t.bounds.minU + t.bounds.maxU) * 0.5,
+        v: (t.bounds.minV + t.bounds.maxV) * 0.5,
+        z: t.kind === 'container' ? 0 : (t.bounds.minZ + t.bounds.maxHeightZ) * 0.5,
+        order: refItems.length,
+        subtreeEnd: 0,
+      };
+      refItems.push(item);
+      refById.set(cur, item);
+      const next = multiTable.byOrder(cur, ']');
+      if (next === cur) {
+        break;
+      }
+      cur = next;
+    }
+    // Compute subtreeEnd for each container from info(id).level.
+    for (let i = 0; i < refItems.length; i++) {
+      const item = refItems[i]!;
+      if (!item.isContainer) {
+        continue;
+      }
+      const lvl = multiTable.info(item.id, false)!.level;
+      let end = i + 1;
+      while (end < refItems.length && multiTable.info(refItems[end]!.id, false)!.level > lvl) {
+        end++;
+      }
+      item.subtreeEnd = end;
+    }
+
+    function bruteNearest(
+      u: number,
+      v: number,
+      z: number,
+      iso: boolean,
+      wantContainers: boolean,
+      start: number,
+      end: number,
+    ): string | null {
+      let best: RefItem | null = null;
+      let bestDist = Infinity;
+      for (let i = start; i < end; i++) {
+        const it = refItems[i]!;
+        if (it.isContainer !== wantContainers) {
+          continue;
+        }
+        const du = it.u - u;
+        const dv = it.v - v;
+        const sx = iso ? du - dv : du;
+        const sy = iso ? du * 0.5 + dv * 0.5 - ISO_HEIGHT * (it.z - z) : dv;
+        const d = Math.hypot(sx, sy);
+        if (best === null || d < bestDist) {
+          best = it;
+          bestDist = d;
+        }
+      }
+      return best?.id ?? null;
+    }
+
+    function bruteDir(
+      u: number,
+      v: number,
+      z: number,
+      iso: boolean,
+      dir: FocusDirection,
+      wantContainers: boolean,
+      start: number,
+      end: number,
+    ): string | null {
+      const horizontal = dir === 'ArrowLeft' || dir === 'ArrowRight';
+      const sign = dir === 'ArrowRight' || dir === 'ArrowDown' ? 1 : -1;
+      const weight = iso ? 4 : 2;
+      let best: RefItem | null = null;
+      let bestCone = false;
+      let bestScore = Infinity;
+      let bestAcross = Infinity;
+      let bestAlong = Infinity;
+      for (let i = start; i < end; i++) {
+        const it = refItems[i]!;
+        if (it.isContainer !== wantContainers) {
+          continue;
+        }
+        const du = it.u - u;
+        const dv = it.v - v;
+        const sx = iso ? du - dv : du;
+        const sy = iso ? du * 0.5 + dv * 0.5 - ISO_HEIGHT * (it.z - z) : dv;
+        const along = (horizontal ? sx : sy) * sign;
+        if (!(along > 1e-9)) {
+          continue;
+        }
+        const across = Math.abs(horizontal ? sy : sx);
+        const inCone = across <= along;
+        const score = along + weight * across;
+        if (
+          best === null ||
+          (inCone !== bestCone
+            ? inCone
+            : score < bestScore ||
+              (score === bestScore &&
+                (across < bestAcross || (across === bestAcross && along < bestAlong))))
+        ) {
+          best = it;
+          bestCone = inCone;
+          bestScore = score;
+          bestAcross = across;
+          bestAlong = along;
+        }
+      }
+      return best?.id ?? null;
+    }
+
+    function bruteByDirection(
+      currentId: string | null,
+      dir: FocusDirection,
+      cam: FocusCamera,
+    ): string | null {
+      const iso = cam.mode === 'isometric';
+      if (currentId === null) {
+        return bruteNearest(cam.centerU, cam.centerV, 0, iso, false, 0, refItems.length);
+      }
+      const curItem = refById.get(currentId)!;
+      const hit = bruteDir(
+        curItem.u,
+        curItem.v,
+        curItem.z,
+        iso,
+        dir,
+        curItem.isContainer,
+        0,
+        refItems.length,
+      );
+      if (hit !== null) {
+        return hit;
+      }
+      if (!curItem.isContainer) {
+        return currentId;
+      }
+      const child = bruteDir(
+        curItem.u,
+        curItem.v,
+        curItem.z,
+        iso,
+        dir,
+        false,
+        curItem.order + 1,
+        curItem.subtreeEnd,
+      );
+      if (child !== null) {
+        return child;
+      }
+      return (
+        bruteNearest(
+          curItem.u,
+          curItem.v,
+          curItem.z,
+          iso,
+          false,
+          curItem.order + 1,
+          curItem.subtreeEnd,
+        ) ?? currentId
+      );
+    }
+
+    const sampleIds: Array<string | null> = [
+      null,
+      'c-root',
+      'c-1',
+      'c-35',
+      'c-69',
+      'n-1-0',
+      'n-35-1',
+      'n-69-1',
+    ];
+    const dirs: readonly FocusDirection[] = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
+    for (const mode of ['plan', 'isometric'] as const) {
+      const cam: FocusCamera = { mode, centerU: 42, centerV: 35 };
+      for (const id of sampleIds) {
+        for (const dir of dirs) {
+          expect(multiTable.byDirection(id, dir, cam)).toBe(bruteByDirection(id, dir, cam));
+        }
+      }
+    }
+
+    // 3. Exercise spatial R-Tree (>= 64 items) queryNearest under both d^2 underflow (1e-200) and overflow (1e200).
+    const tinyMany = Array.from({ length: 64 }, (_, i) => ({ id: `t-${i}`, parentId: null }));
+    const tinyManyBase = packScene({
+      ...scene(tinyMany),
+      fragments: tinyMany.map((c, i) => fragment(c, i, 0, 2, 2)),
+    });
+    const tinyManySnap = {
+      ...tinyManyBase,
+      fragments: tinyManyBase.fragments.map((f, i) => ({
+        ...f,
+        u: i === 0 ? 0 : i === 1 ? 1e-200 : (i + 2) * 1e-200,
+        v: 0,
+        spanU: 2e-200,
+        spanV: 2e-200,
+      })),
+    };
+    const tinyManyTable = buildFocusTraversal(buildTargetIndex(tinyManySnap));
+    expect(
+      tinyManyTable.byDirection(null, 'ArrowRight', {
+        mode: 'plan',
+        centerU: 2e-200,
+        centerV: 1e-200,
+      }),
+    ).toBe('t-1');
+
+    const bigMany = Array.from({ length: 64 }, (_, i) => ({ id: `b-${i}`, parentId: null }));
+    const bigManyBase = packScene({
+      ...scene(bigMany),
+      fragments: bigMany.map((c, i) => fragment(c, i * 4, 0, 2, 2)),
+    });
+    const bigManySnap = {
+      ...bigManyBase,
+      fragments: bigManyBase.fragments.map((f, i) =>
+        i === 0
+          ? { ...f, u: 0, v: 0, spanU: 10, spanV: 2 } // center (5, 1), dist 5 from (10, 1)
+          : i === 1
+            ? { ...f, u: 1e200, v: 1, spanU: 1e190, spanV: 2 } // overflows d^2
+            : { ...f, u: 20 + i * 2, v: 2, spanU: 2, spanV: 2 },
+      ),
+    };
+    const bigManyTable = buildFocusTraversal(buildTargetIndex(bigManySnap));
+    expect(
+      bigManyTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 10, centerV: 1 }),
+    ).toBe('b-0');
   });
 
   it('measures a one-time 10,000-node build separately from warmed directional steps', () => {
     const snapshot = packScene(buildFlatScene({ nodeCount: 10_000, origin }));
+    const index = buildTargetIndex(snapshot);
     const start = performance.now();
-    const table = buildFocusTraversal(snapshot);
+    const table = buildFocusTraversal(index);
     const buildMs = performance.now() - start;
     // Warmup JIT before sampling.
     let current: string | null = 'node-4040';

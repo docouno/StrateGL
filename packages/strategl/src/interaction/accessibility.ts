@@ -1,4 +1,5 @@
 import { check, isPlainObject } from '../guards.js';
+import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
 import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
 import type { InteractionController } from './controller.js';
@@ -8,6 +9,7 @@ import {
   type FocusTargetInfo,
   type FocusTraversal,
 } from './focus-traversal.js';
+import { buildTargetIndex, getControllerTargetIndex, type TargetIndex } from './target-index.js';
 
 export type { FocusTargetInfo } from './focus-traversal.js';
 
@@ -248,6 +250,7 @@ export function attachAccessibility(
   check(!activeSurfaces.has(surface), 'Accessibility is already attached to this surface');
 
   const { controller, camera, describeTarget, formatAnnouncement } = options;
+  const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
   const displayName = (target: FocusTargetInfo): string => {
     const label = describeTarget?.(target);
     return label?.trim() ? label : defaultDescription(target);
@@ -288,6 +291,7 @@ export function attachAccessibility(
   let focusedId: string | null = null;
   let focusedTarget: FocusTargetInfo | null = null;
   let traversal: FocusTraversal | undefined;
+  let fallbackIndex: TargetIndex | undefined;
   let refreshing = false;
   let refreshPending = false;
 
@@ -333,8 +337,19 @@ export function attachAccessibility(
     return region;
   }
 
+  function targetIndexFor(expectedSnapshot: SceneSnapshot): TargetIndex {
+    const live = getControllerTargetIndex(controller);
+    if (live !== null && live.snapshot === expectedSnapshot) {
+      return live;
+    }
+    if (fallbackIndex === undefined || fallbackIndex.snapshot !== expectedSnapshot) {
+      fallbackIndex = buildTargetIndex(expectedSnapshot);
+    }
+    return fallbackIndex;
+  }
+
   function table(): FocusTraversal {
-    return (traversal ??= buildFocusTraversal(snapshot));
+    return (traversal ??= buildFocusTraversal(targetIndexFor(snapshot)));
   }
 
   function resolveTargetInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
@@ -348,7 +363,48 @@ export function attachAccessibility(
       }
     }
     const target = controller.getTarget(targetId);
-    return target === null ? null : focusTargetInfo(currentSnapshot, target, selected);
+    return target === null
+      ? null
+      : focusTargetInfo(targetIndexFor(currentSnapshot), target, selected);
+  }
+
+  function resolveAnnouncementInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
+    // Default node/landmark select announcements never read hierarchy counts or sibling positions,
+    // so skip focusTargetInfo() scanning on pointer-only clicks when no custom formatter is supplied.
+    if (!hasCustomFormatter) {
+      const target = controller.getTarget(targetId);
+      if (target === null) {
+        return null;
+      }
+      if (target.kind === 'node') {
+        return {
+          kind: 'node',
+          id: target.id,
+          containerId: target.containerId,
+          fragmentId: target.fragmentId,
+          selected,
+          level: 0,
+          posInSet: 0,
+          setSize: 0,
+          childCount: 0,
+        };
+      }
+      if (target.kind === 'landmark') {
+        return {
+          kind: 'landmark',
+          id: target.id,
+          landmarkKind: target.landmarkKind,
+          containerId: target.containerId,
+          fragmentId: target.fragmentId,
+          selected,
+          level: 0,
+          posInSet: 0,
+          setSize: 0,
+          childCount: 0,
+        };
+      }
+    }
+    return resolveTargetInfo(targetId, selected);
   }
 
   function formatEvent(event: FocusAnnouncementEvent): string {
@@ -433,6 +489,7 @@ export function attachAccessibility(
     if (sceneChanged) {
       snapshot = nextSnapshot;
       traversal = undefined;
+      fallbackIndex = undefined;
     }
     if (sceneChanged || focusChanged) {
       focusedTarget = null;
@@ -463,7 +520,7 @@ export function attachAccessibility(
       }
     }
     if (selectionChanged && !disposed && surface.matches(':focus')) {
-      const event = classifySelection(previousIds, selectedIds, intent, resolveTargetInfo);
+      const event = classifySelection(previousIds, selectedIds, intent, resolveAnnouncementInfo);
       if (event !== null) {
         const msg = formatEvent(event);
         if (msg.length > 0) {
@@ -578,6 +635,7 @@ export function attachAccessibility(
     abort.abort();
     unsubscribe();
     traversal = undefined;
+    fallbackIndex = undefined;
     focusedTarget = null;
     selectedIds.clear();
     pending = null;

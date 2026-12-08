@@ -1,10 +1,16 @@
 import { check } from '../guards.js';
-import { hasObjectColumnLengths, type ObjectColumns } from '../layout/columns.js';
+import type { ObjectColumns } from '../layout/columns.js';
+import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
-import { hasValidOrigin } from '../layout/validate-snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
-import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type { InteractionTarget } from './controller.js';
+import {
+  buildFocusSpatialTree,
+  queryDirection,
+  queryNearest,
+  type FocusSpatialTree,
+} from './focus-spatial.js';
+import { assertChunkAttached, type TargetIndex } from './target-index.js';
 
 export type FocusTargetInfo =
   | {
@@ -49,6 +55,14 @@ const CONTAINER = 0;
 const NODE = 1;
 const LANDMARK = 2;
 
+const LITTLE_ENDIAN = /* @__PURE__ */ (() => {
+  const probe = new Uint16Array(1);
+  probe[0] = 0x00ff;
+  return new Uint8Array(probe.buffer)[0] === 0xff;
+})();
+const LO_WORD = LITTLE_ENDIAN ? 0 : 1;
+const HI_WORD = LITTLE_ENDIAN ? 1 : 0;
+
 export interface FocusTraversal {
   info(id: string, selected: boolean): FocusTargetInfo | null;
   byOrder(current: string | null, key: FocusOrderKey): string | null;
@@ -57,6 +71,21 @@ export interface FocusTraversal {
 
 function compareId(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isFragmentBefore(
+  frag: { readonly u: number; readonly v: number },
+  id: string,
+  targetFrag: { readonly u: number; readonly v: number },
+  targetId: string,
+): boolean {
+  if (frag.v !== targetFrag.v) {
+    return frag.v < targetFrag.v;
+  }
+  if (frag.u !== targetFrag.u) {
+    return frag.u < targetFrag.u;
+  }
+  return id < targetId;
 }
 
 function makeFocusTargetInfo(
@@ -113,94 +142,47 @@ function makeFocusTargetInfo(
   };
 }
 
-const SHALLOW_DEPTH_HOPS = 8;
-
-function containerDepth(snapshot: SceneSnapshot, parentId: string | null): number {
+function containerDepth(index: TargetIndex, parentId: string | null): number {
+  const containers = index.snapshot.containers;
   let level = 1;
   let cursor: string | null = parentId;
-  const containers = snapshot.containers;
-  while (cursor !== null && level <= SHALLOW_DEPTH_HOPS) {
-    let next: string | null = null;
-    for (let i = 0; i < containers.length; i++) {
-      const c = containers[i]!;
-      if (c.id === cursor) {
-        next = c.parentId;
-        break;
-      }
-    }
-    level++;
-    check(level <= containers.length, 'Cyclic container parent chain');
-    cursor = next;
-  }
-  if (cursor === null) {
-    return level;
-  }
-  const parents = new Map<string, string | null>();
-  for (let i = 0; i < containers.length; i++) {
-    const c = containers[i]!;
-    parents.set(c.id, c.parentId);
-  }
   while (cursor !== null) {
+    const slot = index.slots.get(cursor);
     level++;
     check(level <= containers.length, 'Cyclic container parent chain');
-    cursor = parents.get(cursor) ?? null;
+    cursor = slot !== undefined && slot < index.containerCount ? containers[slot]!.parentId : null;
   }
   return level;
 }
 
-function checkChunkColumns(chunk: SceneSnapshot['chunks'][number]): {
-  readonly nodeCount: number;
-  readonly landmarkCount: number;
-} {
-  check(hasValidOrigin(chunk.origin), 'Detached scene snapshot');
-  const nodeCount = chunk.nodes.entityIndex.length;
-  const landmarkCount = chunk.landmarks.entityIndex.length;
-  check(
-    hasObjectColumnLengths(chunk.nodes, nodeCount) &&
-      hasObjectColumnLengths(chunk.landmarks, landmarkCount),
-    'Unexpected scene column length',
-  );
-  return { nodeCount, landmarkCount };
-}
-
-function isFragmentBefore(
-  frag: { readonly u: number; readonly v: number },
-  id: string,
-  targetFrag: { readonly u: number; readonly v: number },
-  targetId: string,
-): boolean {
-  const diff = frag.v - targetFrag.v || frag.u - targetFrag.u;
-  return diff < 0 || (diff === 0 && id < targetId);
-}
-
 /**
- * Computes exact tree metadata for one already-resolved target without sorting or building
- * the full FocusTraversal table (avoids allocating traversal structures on pointer clicks).
+ * Computes exact tree metadata for one already-resolved target without building
+ * the full FocusTraversal table. Uses TargetIndex fragment counts and chunk ranges
+ * so container lookups are O(C) with zero chunk scans and entity lookups scan only
+ * the chunks overlapped by their fragment.
  */
 export function focusTargetInfo(
-  snapshot: SceneSnapshot,
+  index: TargetIndex,
   target: InteractionTarget,
   selected: boolean,
 ): FocusTargetInfo {
-  const expectedRows = snapshot.nodes.length + snapshot.landmarks.length;
+  const { snapshot } = index;
 
   if (target.kind === 'container') {
     const targetFragIndex = target.fragmentIndices[0]!;
     const targetFrag = snapshot.fragments[targetFragIndex]!;
     const parentId = target.parentId;
-    const fragments = snapshot.fragments;
-    let parentFragIndex = -1;
+    const parentSlot = parentId === null ? undefined : index.slots.get(parentId);
+    const parentFragIndex =
+      parentSlot !== undefined && parentSlot < index.containerCount
+        ? index.primaryFragments[parentSlot]!
+        : -1;
     let siblingContainers = 0;
     let beforeContainers = 0;
     let childContainers = 0;
-    let unresolvedSiblings: Set<string> | null = null;
 
     for (let ci = 0; ci < snapshot.containers.length; ci++) {
       const other = snapshot.containers[ci]!;
-      const direct = fragments[ci];
-      if (other.id === parentId && direct?.logicalContainerId === parentId) {
-        parentFragIndex = ci;
-      }
       if (other.parentId === target.id) {
         childContainers++;
       }
@@ -208,104 +190,74 @@ export function focusTargetInfo(
         continue;
       }
       siblingContainers++;
-      if (other.id === target.id) {
-        continue;
-      }
-      if (direct?.logicalContainerId === other.id) {
-        if (isFragmentBefore(direct, other.id, targetFrag, target.id)) {
-          beforeContainers++;
-        }
-      } else {
-        unresolvedSiblings ??= new Set();
-        unresolvedSiblings.add(other.id);
-      }
-    }
-    if ((parentId !== null && parentFragIndex === -1) || unresolvedSiblings !== null) {
-      for (let fi = 0; fi < fragments.length; fi++) {
-        const f = fragments[fi]!;
-        if (parentFragIndex === -1 && f.logicalContainerId === parentId) {
-          parentFragIndex = fi;
-        }
-        if (
-          unresolvedSiblings !== null &&
-          unresolvedSiblings.has(f.logicalContainerId) &&
-          isFragmentBefore(f, f.logicalContainerId, targetFrag, target.id)
-        ) {
+      if (other.id !== target.id) {
+        const frag = snapshot.fragments[index.primaryFragments[ci]!]!;
+        if (isFragmentBefore(frag, other.id, targetFrag, target.id)) {
           beforeContainers++;
         }
       }
     }
 
-    let rows = 0;
-    let childEntities = 0;
-    let parentDirectEntities = 0;
-    for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-      const chunk = snapshot.chunks[ci]!;
-      const { nodeCount, landmarkCount } = checkChunkColumns(chunk);
-      rows += nodeCount + landmarkCount;
-      countFragmentRows(chunk.nodes.fragmentIndex, nodeCount);
-      countFragmentRows(chunk.landmarks.fragmentIndex, landmarkCount);
+    const childEntities = index.fragmentEntityCounts[targetFragIndex]!;
+    const parentDirectEntities =
+      parentFragIndex >= 0 ? index.fragmentEntityCounts[parentFragIndex]! : 0;
+    if (childEntities > 0) {
+      assertChunkAttached(index, index.fragmentMinChunk[targetFragIndex]!);
     }
-    check(rows === expectedRows, 'Unexpected scene entity count');
+    if (parentDirectEntities > 0) {
+      assertChunkAttached(index, index.fragmentMinChunk[parentFragIndex]!);
+    }
 
     return {
       kind: 'container',
       id: target.id,
       parentId,
       selected,
-      level: containerDepth(snapshot, parentId),
+      level: containerDepth(index, parentId),
       posInSet: parentDirectEntities + beforeContainers + 1,
       setSize: parentDirectEntities + siblingContainers,
       childCount: childEntities + childContainers,
     };
-
-    function countFragmentRows(fragmentIndices: Uint32Array, count: number): void {
-      for (let row = 0; row < count; row++) {
-        const fi = fragmentIndices[row]!;
-        if (fi === targetFragIndex) {
-          childEntities++;
-        } else if (fi === parentFragIndex) {
-          parentDirectEntities++;
-        }
-      }
-    }
   }
 
+  assertChunkAttached(index, target.address.chunk);
   const targetChunk = snapshot.chunks[target.address.chunk]!;
-  checkChunkColumns(targetChunk);
   const targetColumns = targetChunk[target.address.kind];
   const targetRow = target.address.row;
   const targetU = targetChunk.origin[0]! + targetColumns.u[targetRow]!;
   const targetV = targetChunk.origin[1]! + targetColumns.v[targetRow]!;
   const targetFragIndex = target.fragmentIndex;
 
-  let rows = 0;
+  const minChunk = index.fragmentMinChunk[targetFragIndex]!;
+  const maxChunk = index.fragmentMaxChunk[targetFragIndex]!;
   let directEntities = 0;
   let beforeEntities = 0;
-  for (let ci = 0; ci < snapshot.chunks.length; ci++) {
+  for (let ci = minChunk; ci <= maxChunk; ci++) {
+    assertChunkAttached(index, ci);
     const chunk = snapshot.chunks[ci]!;
-    const { nodeCount, landmarkCount } = checkChunkColumns(chunk);
-    rows += nodeCount + landmarkCount;
     const ou = chunk.origin[0]!;
     const ov = chunk.origin[1]!;
-    scanSiblings(chunk.nodes, snapshot.nodes, nodeCount, ou, ov);
-    scanSiblings(chunk.landmarks, snapshot.landmarks, landmarkCount, ou, ov);
+    scanSiblings(chunk.nodes, snapshot.nodes, ou, ov);
+    scanSiblings(chunk.landmarks, snapshot.landmarks, ou, ov);
   }
-  check(rows === expectedRows, 'Unexpected scene entity count');
+  check(
+    directEntities === index.fragmentEntityCounts[targetFragIndex]!,
+    'Unexpected scene entity count',
+  );
 
   let childContainers = 0;
-  let containerParentId: string | null = null;
   for (let i = 0; i < snapshot.containers.length; i++) {
-    const c = snapshot.containers[i]!;
-    if (c.parentId === target.containerId) {
+    if (snapshot.containers[i]!.parentId === target.containerId) {
       childContainers++;
     }
-    if (c.id === target.containerId) {
-      containerParentId = c.parentId;
-    }
   }
+  const containerSlot = index.slots.get(target.containerId);
+  const containerParentId =
+    containerSlot !== undefined && containerSlot < index.containerCount
+      ? snapshot.containers[containerSlot]!.parentId
+      : null;
 
-  const level = containerDepth(snapshot, containerParentId) + 1;
+  const level = containerDepth(index, containerParentId) + 1;
   const posInSet = beforeEntities + 1;
   const setSize = directEntities + childContainers;
   const recordIndex = targetColumns.entityIndex[targetRow]!;
@@ -324,10 +276,10 @@ export function focusTargetInfo(
   function scanSiblings(
     columns: ObjectColumns,
     records: readonly { readonly id: string }[],
-    count: number,
     ou: number,
     ov: number,
   ): void {
+    const count = columns.entityIndex.length;
     const fragIndices = columns.fragmentIndex;
     const us = columns.u;
     const vs = columns.v;
@@ -360,42 +312,211 @@ export function focusTargetInfo(
   }
 }
 
-interface BranchLists {
-  readonly containerIndex: number;
-  readonly fragmentIndex: number;
-  readonly containers: number[];
-  readonly entities: number[];
+/**
+ * Stable 8-bit LSD radix sort by finite Float64 value (with -0 normalized to +0)
+ * using monotonic IEEE-754 sign-magnitude bit flipping.
+ */
+function radixSortByFloat64(
+  slice: Uint32Array,
+  bits: Uint32Array,
+  scratch: Uint32Array,
+  counts: Uint32Array,
+): void {
+  const n = slice.length;
+  let src = slice;
+  let dst = scratch;
+  for (let pass = 0; pass < 8; pass++) {
+    const isHi = pass >= 4;
+    const wordOffset = isHi ? HI_WORD : LO_WORD;
+    const shift = (pass & 3) * 8;
+    counts.fill(0);
+    for (let i = 0; i < n; i++) {
+      const slot = src[i]!;
+      const hi = bits[slot * 2 + HI_WORD]!;
+      const raw = bits[slot * 2 + wordOffset]!;
+      const mask = hi >> 31;
+      const keyWord = isHi ? raw ^ (mask | 0x80000000) : raw ^ mask;
+      counts[(keyWord >>> shift) & 0xff]!++;
+    }
+    let uniform = false;
+    let sum = 0;
+    for (let b = 0; b < 256; b++) {
+      const c = counts[b]!;
+      if (c === n) {
+        uniform = true;
+        break;
+      }
+      counts[b] = sum;
+      sum += c;
+    }
+    if (uniform) {
+      continue;
+    }
+    for (let i = 0; i < n; i++) {
+      const slot = src[i]!;
+      const hi = bits[slot * 2 + HI_WORD]!;
+      const raw = bits[slot * 2 + wordOffset]!;
+      const mask = hi >> 31;
+      const keyWord = isHi ? raw ^ (mask | 0x80000000) : raw ^ mask;
+      dst[counts[(keyWord >>> shift) & 0xff]!++] = slot;
+    }
+    const next = src;
+    src = dst;
+    dst = next;
+  }
+  if (src !== slice) {
+    slice.set(src.subarray(0, n));
+  }
 }
 
-/** Build only from a snapshot accepted by the interaction controller. */
-export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
-  const containerCount = snapshot.containers.length;
-  const nodeCount = snapshot.nodes.length;
+function sortByCoordPair(
+  slice: Uint32Array,
+  us: Float64Array,
+  vs: Float64Array,
+  uBits: Uint32Array,
+  vBits: Uint32Array,
+  idOf: (slot: number) => string,
+  scratch: Uint32Array,
+  counts: Uint32Array,
+): void {
+  const n = slice.length;
+  if (n <= 1) {
+    return;
+  }
+  if (n < RADIX_SORT_THRESHOLD) {
+    for (let i = 1; i < n; i++) {
+      const slot = slice[i]!;
+      const v = vs[slot]!;
+      const u = us[slot]!;
+      let id: string | undefined;
+      let j = i - 1;
+      while (j >= 0) {
+        const prev = slice[j]!;
+        const pv = vs[prev]!;
+        if (pv < v) {
+          break;
+        }
+        if (pv === v) {
+          const pu = us[prev]!;
+          if (pu < u) {
+            break;
+          }
+          if (pu === u) {
+            id ??= idOf(slot);
+            if (idOf(prev) <= id) {
+              break;
+            }
+          }
+        }
+        slice[j + 1] = prev;
+        j--;
+      }
+      slice[j + 1] = slot;
+    }
+    return;
+  }
+
+  radixSortByFloat64(slice, uBits, scratch, counts);
+  radixSortByFloat64(slice, vBits, scratch, counts);
+
+  // Resolve exact (v, u) ties by ID; only coincident runs pay string comparison cost.
+  let i = 0;
+  while (i < n) {
+    const first = slice[i]!;
+    const v = vs[first]!;
+    const u = us[first]!;
+    let runEnd = i + 1;
+    while (runEnd < n && vs[slice[runEnd]!] === v && us[slice[runEnd]!] === u) {
+      runEnd++;
+    }
+    const runLen = runEnd - i;
+    if (runLen > 1) {
+      if (runLen < 32) {
+        for (let k = i + 1; k < runEnd; k++) {
+          const slot = slice[k]!;
+          const id = idOf(slot);
+          let j = k - 1;
+          while (j >= i && idOf(slice[j]!) > id) {
+            slice[j + 1] = slice[j]!;
+            j--;
+          }
+          slice[j + 1] = slot;
+        }
+      } else {
+        const tmp = Array.from(slice.subarray(i, runEnd));
+        tmp.sort((a, b) => compareId(idOf(a), idOf(b)));
+        for (let k = 0; k < runLen; k++) {
+          slice[i + k] = tmp[k]!;
+        }
+      }
+    }
+    i = runEnd;
+  }
+}
+
+/** Build from a validated TargetIndex (shared with InteractionController). */
+export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
+  const { snapshot, containerCount, nodeCount } = index;
   const objectCount = nodeCount + snapshot.landmarks.length;
   const count = objectCount + containerCount;
 
-  const containerSlotById = new Map<string, number>();
-  for (let i = 0; i < containerCount; i++) {
-    containerSlotById.set(snapshot.containers[i]!.id, i);
-  }
-  const branches: BranchLists[] = new Array<BranchLists>(containerCount);
+  // Map every fragment to its owning container slot and compute CSR entity ranges.
   const branchByFragment = new Uint32Array(snapshot.fragments.length);
+  const branchEntityCounts = new Uint32Array(containerCount);
   for (let fi = 0; fi < snapshot.fragments.length; fi++) {
-    const fragment = snapshot.fragments[fi]!;
-    const ci = containerSlotById.get(fragment.logicalContainerId)!;
+    const ci = index.slots.get(snapshot.fragments[fi]!.logicalContainerId)!;
     branchByFragment[fi] = ci;
-    if (fragment.role === 'primary') {
-      branches[ci] = {
-        containerIndex: ci,
-        fragmentIndex: fi,
-        containers: [],
-        entities: [],
-      };
+    branchEntityCounts[ci]! += index.fragmentEntityCounts[fi]!;
+  }
+  const branchEntityStarts = new Uint32Array(containerCount + 1);
+  let maxSlice = 0;
+  for (let ci = 0; ci < containerCount; ci++) {
+    const cnt = branchEntityCounts[ci]!;
+    if (cnt > maxSlice) {
+      maxSlice = cnt;
+    }
+    branchEntityStarts[ci + 1] = branchEntityStarts[ci]! + cnt;
+  }
+  const branchEntityCursors = branchEntityStarts.slice(0, containerCount);
+  const branchEntities = new Uint32Array(objectCount);
+
+  // Build CSR child-container lists and root list without per-container JS arrays.
+  const childContainerCounts = new Uint32Array(containerCount);
+  let rootCount = 0;
+  for (let ci = 0; ci < containerCount; ci++) {
+    const parentId = snapshot.containers[ci]!.parentId;
+    if (parentId === null) {
+      rootCount++;
+    } else {
+      childContainerCounts[index.slots.get(parentId)!]!++;
+    }
+  }
+  if (rootCount > maxSlice) {
+    maxSlice = rootCount;
+  }
+  const childContainerStarts = new Uint32Array(containerCount + 1);
+  for (let ci = 0; ci < containerCount; ci++) {
+    const cnt = childContainerCounts[ci]!;
+    if (cnt > maxSlice) {
+      maxSlice = cnt;
+    }
+    childContainerStarts[ci + 1] = childContainerStarts[ci]! + cnt;
+  }
+  const childContainerCursors = childContainerStarts.slice(0, containerCount);
+  const childContainers = new Uint32Array(containerCount - rootCount);
+  const roots = new Uint32Array(rootCount);
+  let rootCursor = 0;
+  for (let ci = 0; ci < containerCount; ci++) {
+    const parentId = snapshot.containers[ci]!.parentId;
+    if (parentId === null) {
+      roots[rootCursor++] = ci;
+    } else {
+      const parentCi = index.slots.get(parentId)!;
+      childContainers[childContainerCursors[parentCi]!++] = ci;
     }
   }
 
-  // Flat scratch columns indexed by [0, nodeCount) for nodes and [nodeCount, objectCount) for landmarks.
-  const eFragment = new Uint32Array(objectCount);
+  // Flat scratch columns for entity coordinates and centers.
   const eU = new Float64Array(objectCount);
   const eV = new Float64Array(objectCount);
   const eCenterU = new Float64Array(objectCount);
@@ -404,8 +525,8 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
   let collected = 0;
 
   for (let ci = 0; ci < snapshot.chunks.length; ci++) {
+    assertChunkAttached(index, ci);
     const chunk = snapshot.chunks[ci]!;
-    check(hasValidOrigin(chunk.origin), 'Detached scene snapshot');
     const ou = chunk.origin[0]!;
     const ov = chunk.origin[1]!;
     collectRows(chunk.nodes, 0, snapshot.nodes, ou, ov);
@@ -413,58 +534,83 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
   }
   check(collected === objectCount, 'Unexpected scene entity count');
 
-  const roots: number[] = [];
-  for (let i = 0; i < containerCount; i++) {
-    const parentId = snapshot.containers[i]!.parentId;
-    if (parentId === null) {
-      roots.push(i);
-    } else {
-      branches[containerSlotById.get(parentId)!]!.containers.push(i);
+  // Container coordinates for O(C) sorting (only allocated if any container slice needs sorting).
+  const cU = new Float64Array(containerCount);
+  const cV = new Float64Array(containerCount);
+  for (let ci = 0; ci < containerCount; ci++) {
+    const frag = snapshot.fragments[index.primaryFragments[ci]!]!;
+    cU[ci] = frag.u === 0 ? 0 : frag.u;
+    cV[ci] = frag.v === 0 ? 0 : frag.v;
+  }
+
+  const sortScratch = new Uint32Array(maxSlice >= RADIX_SORT_THRESHOLD ? maxSlice : 0);
+  const radixCounts = new Uint32Array(maxSlice >= RADIX_SORT_THRESHOLD ? 256 : 0);
+  const cUBits = new Uint32Array(cU.buffer);
+  const cVBits = new Uint32Array(cV.buffer);
+  const eUBits = new Uint32Array(eU.buffer);
+  const eVBits = new Uint32Array(eV.buffer);
+
+  const containerIdOf = (ci: number): string => snapshot.containers[ci]!.id;
+  const entityIdOf = (slot: number): string =>
+    slot < nodeCount ? snapshot.nodes[slot]!.id : snapshot.landmarks[slot - nodeCount]!.id;
+
+  sortByCoordPair(roots, cU, cV, cUBits, cVBits, containerIdOf, sortScratch, radixCounts);
+  for (let ci = 0; ci < containerCount; ci++) {
+    const cStart = childContainerStarts[ci]!;
+    const cEnd = childContainerStarts[ci + 1]!;
+    if (cEnd - cStart > 1) {
+      sortByCoordPair(
+        childContainers.subarray(cStart, cEnd),
+        cU,
+        cV,
+        cUBits,
+        cVBits,
+        containerIdOf,
+        sortScratch,
+        radixCounts,
+      );
+    }
+    const eStart = branchEntityStarts[ci]!;
+    const eEnd = branchEntityStarts[ci + 1]!;
+    if (eEnd - eStart > 1) {
+      sortByCoordPair(
+        branchEntities.subarray(eStart, eEnd),
+        eU,
+        eV,
+        eUBits,
+        eVBits,
+        entityIdOf,
+        sortScratch,
+        radixCounts,
+      );
     }
   }
-  const compareBranchIndex = (a: number, b: number): number => {
-    const fa = snapshot.fragments[branches[a]!.fragmentIndex]!;
-    const fb = snapshot.fragments[branches[b]!.fragmentIndex]!;
-    return (
-      fa.v - fb.v ||
-      fa.u - fb.u ||
-      compareId(snapshot.containers[a]!.id, snapshot.containers[b]!.id)
-    );
-  };
-  const entityId = (slot: number): string =>
-    slot < nodeCount ? snapshot.nodes[slot]!.id : snapshot.landmarks[slot - nodeCount]!.id;
-  const compareEntityIndex = (a: number, b: number): number =>
-    eV[a]! - eV[b]! || eU[a]! - eU[b]! || compareId(entityId(a), entityId(b));
 
-  roots.sort(compareBranchIndex);
-  for (let i = 0; i < containerCount; i++) {
-    branches[i]!.containers.sort(compareBranchIndex);
-    branches[i]!.entities.sort(compareEntityIndex);
-  }
-
+  // Compact retained arrays: O(N) core tables + O(C) container metadata (no duplicate ID Map).
+  const orderBySlot = new Uint32Array(count);
   const kinds = new Uint8Array(count);
   const recordIndices = new Uint32Array(count);
-  const fragmentIndices = new Uint32Array(count);
-  const levels = new Uint32Array(count);
-  const posInSets = new Uint32Array(count);
-  const setSizes = new Uint32Array(count);
   const centers = new Float64Array(count * 3);
+  const containerEntries = new Uint32Array(containerCount);
+  const containerLevels = new Uint32Array(containerCount);
+  const containerPosInSets = new Uint32Array(containerCount);
+  const containerSetSizes = new Uint32Array(containerCount);
   const childCounts = new Uint32Array(containerCount);
   const subtreeEnds = new Uint32Array(containerCount);
-  const containerEntries = new Uint32Array(containerCount);
-  const indexById = new Map<string, number>();
+  const entityOrders = new Uint32Array(objectCount);
 
   let written = 0;
   let writtenContainers = 0;
+  let writtenEntities = 0;
   const pendingBranch: number[] = [];
   const pendingLevel: number[] = [];
   const pendingPos: number[] = [];
   const pendingSetSize: number[] = [];
   const openBranches: number[] = [];
-  enqueue(roots, 1, 0);
+  enqueue(roots, 0, roots.length, 1, 0);
 
   while (pendingBranch.length > 0) {
-    const branchIdx = pendingBranch.pop()!;
+    const ci = pendingBranch.pop()!;
     const level = pendingLevel.pop()!;
     const posInSet = pendingPos.pop()!;
     const setSize = pendingSetSize.pop()!;
@@ -472,64 +618,67 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
       subtreeEnds[openBranches.pop()!] = written;
     }
 
-    const branch = branches[branchIdx]!;
-    openBranches.push(branch.containerIndex);
-    const container = snapshot.containers[branch.containerIndex]!;
-    const fragment = snapshot.fragments[branch.fragmentIndex]!;
-    const childCount = branch.entities.length + branch.containers.length;
-    childCounts[branch.containerIndex] = childCount;
+    openBranches.push(ci);
+    const fragment = snapshot.fragments[index.primaryFragments[ci]!]!;
+    const eStart = branchEntityStarts[ci]!;
+    const eEnd = branchEntityStarts[ci + 1]!;
+    const cStart = childContainerStarts[ci]!;
+    const cEnd = childContainerStarts[ci + 1]!;
+    const directEntityCount = eEnd - eStart;
+    const childCount = directEntityCount + (cEnd - cStart);
+
+    containerLevels[ci] = level;
+    containerPosInSets[ci] = posInSet;
+    containerSetSizes[ci] = setSize;
+    childCounts[ci] = childCount;
     containerEntries[writtenContainers++] = written;
     writeEntry(
       CONTAINER,
-      branch.containerIndex,
-      branch.fragmentIndex,
-      container.id,
-      level,
-      posInSet,
-      setSize,
+      ci,
+      ci,
       fragment.u + fragment.spanU * 0.5,
       fragment.v + fragment.spanV * 0.5,
       0,
     );
 
-    const childEntities = branch.entities;
-    for (let i = 0; i < childEntities.length; i++) {
-      const slot = childEntities[i]!;
+    for (let i = eStart; i < eEnd; i++) {
+      const slot = branchEntities[i]!;
       const isNode = slot < nodeCount;
       const recordIdx = isNode ? slot : slot - nodeCount;
+      entityOrders[writtenEntities++] = written;
       writeEntry(
         isNode ? NODE : LANDMARK,
         recordIdx,
-        eFragment[slot]!,
-        entityId(slot),
-        level + 1,
-        i + 1,
-        childCount,
+        containerCount + slot,
         eCenterU[slot]!,
         eCenterV[slot]!,
         eCenterZ[slot]!,
       );
     }
-    enqueue(branch.containers, level + 1, childEntities.length);
+    enqueue(childContainers, cStart, cEnd, level + 1, directEntityCount);
   }
   for (let i = 0; i < openBranches.length; i++) {
     subtreeEnds[openBranches[i]!] = written;
   }
 
+  const entityTree = buildFocusSpatialTree(entityOrders, centers);
+  const containerTree = buildFocusSpatialTree(containerEntries, centers);
+
   // Construct runtime closures in a separate lexical scope so V8 releases all build scratch buffers.
   return createFocusTraversal({
-    snapshot,
+    index,
+    orderBySlot,
     kinds,
     recordIndices,
-    fragmentIndices,
-    levels,
-    posInSets,
-    setSizes,
-    childCounts,
     centers,
-    subtreeEnds,
     containerEntries,
-    indexById,
+    containerLevels,
+    containerPosInSets,
+    containerSetSizes,
+    childCounts,
+    subtreeEnds,
+    entityTree,
+    containerTree,
   });
 
   function collectRows(
@@ -540,36 +689,40 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
     ov: number,
   ): void {
     const rowCount = columns.entityIndex.length;
-    check(hasObjectColumnLengths(columns, rowCount), 'Unexpected scene column length');
     for (let row = 0; row < rowCount; row++) {
       const recordIdx = columns.entityIndex[row]!;
       const fragIdx = columns.fragmentIndex[row]!;
-      const record = table[recordIdx];
-      const fragment = snapshot.fragments[fragIdx];
       check(
-        record !== undefined && fragment !== undefined,
+        table[recordIdx] !== undefined && snapshot.fragments[fragIdx] !== undefined,
         'Invalid scene entity or fragment index',
       );
       const slot = slotOffset + recordIdx;
       collected++;
       const u = ou + columns.u[row]!;
       const v = ov + columns.v[row]!;
-      eFragment[slot] = fragIdx;
-      eU[slot] = u;
-      eV[slot] = v;
+      eU[slot] = u === 0 ? 0 : u;
+      eV[slot] = v === 0 ? 0 : v;
       eCenterU[slot] = u + columns.spanU[row]! * 0.5;
       eCenterV[slot] = v + columns.spanV[row]! * 0.5;
       eCenterZ[slot] = columns.baseZ[row]! + columns.heightEnvelope[row]! * 0.5;
-      branches[branchByFragment[fragIdx]!]!.entities.push(slot);
+      const branchCi = branchByFragment[fragIdx]!;
+      branchEntities[branchEntityCursors[branchCi]!++] = slot;
     }
   }
 
-  function enqueue(children: number[], level: number, positionsTaken: number): void {
-    const total = positionsTaken + children.length;
-    for (let i = children.length - 1; i >= 0; i--) {
+  function enqueue(
+    children: Uint32Array,
+    start: number,
+    end: number,
+    level: number,
+    positionsTaken: number,
+  ): void {
+    const childLen = end - start;
+    const total = positionsTaken + childLen;
+    for (let i = end - 1; i >= start; i--) {
       pendingBranch.push(children[i]!);
       pendingLevel.push(level);
-      pendingPos.push(positionsTaken + i + 1);
+      pendingPos.push(positionsTaken + (i - start) + 1);
       pendingSetSize.push(total);
     }
   }
@@ -577,64 +730,73 @@ export function buildFocusTraversal(snapshot: SceneSnapshot): FocusTraversal {
   function writeEntry(
     kind: number,
     recordIndex: number,
-    fragmentIndex: number,
-    id: string,
-    level: number,
-    posInSet: number,
-    setSize: number,
+    targetSlot: number,
     u: number,
     v: number,
     z: number,
   ): void {
     const idx = written++;
-    indexById.set(id, idx);
+    orderBySlot[targetSlot] = idx;
     kinds[idx] = kind;
     recordIndices[idx] = recordIndex;
-    fragmentIndices[idx] = fragmentIndex;
-    levels[idx] = level;
-    posInSets[idx] = posInSet;
-    setSizes[idx] = setSize;
     centers[idx * 3] = u;
     centers[idx * 3 + 1] = v;
     centers[idx * 3 + 2] = z;
   }
 }
 
+function findParentContainerOrder(containerEntries: Uint32Array, idx: number): number {
+  let lo = 0;
+  let hi = containerEntries.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1;
+    if (containerEntries[mid]! < idx) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return containerEntries[lo]!;
+}
+
 interface FocusTraversalData {
-  readonly snapshot: SceneSnapshot;
+  readonly index: TargetIndex;
+  readonly orderBySlot: Uint32Array;
   readonly kinds: Uint8Array;
   readonly recordIndices: Uint32Array;
-  readonly fragmentIndices: Uint32Array;
-  readonly levels: Uint32Array;
-  readonly posInSets: Uint32Array;
-  readonly setSizes: Uint32Array;
-  readonly childCounts: Uint32Array;
   readonly centers: Float64Array;
-  readonly subtreeEnds: Uint32Array;
   readonly containerEntries: Uint32Array;
-  readonly indexById: ReadonlyMap<string, number>;
+  readonly containerLevels: Uint32Array;
+  readonly containerPosInSets: Uint32Array;
+  readonly containerSetSizes: Uint32Array;
+  readonly childCounts: Uint32Array;
+  readonly subtreeEnds: Uint32Array;
+  readonly entityTree: FocusSpatialTree;
+  readonly containerTree: FocusSpatialTree;
 }
 
 function createFocusTraversal({
-  snapshot,
+  index,
+  orderBySlot,
   kinds,
   recordIndices,
-  fragmentIndices,
-  levels,
-  posInSets,
-  setSizes,
-  childCounts,
   centers,
-  subtreeEnds,
   containerEntries,
-  indexById,
+  containerLevels,
+  containerPosInSets,
+  containerSetSizes,
+  childCounts,
+  subtreeEnds,
+  entityTree,
+  containerTree,
 }: FocusTraversalData): FocusTraversal {
+  const { snapshot } = index;
   const count = kinds.length;
   return { info, byOrder, byDirection };
 
-  function idAt(index: number): string {
-    const kind = kinds[index]!;
-    const record = recordIndices[index]!;
+  function idAt(order: number): string {
+    const kind = kinds[order]!;
+    const record = recordIndices[order]!;
     if (kind === CONTAINER) {
       return snapshot.containers[record]!.id;
     }
@@ -642,22 +804,43 @@ function createFocusTraversal({
   }
 
   function info(id: string, selected: boolean): FocusTargetInfo | null {
-    const index = indexById.get(id);
-    if (index === undefined) {
+    const slot = index.slots.get(id);
+    if (slot === undefined) {
       return null;
     }
-    const kind = kinds[index]!;
-    const record = recordIndices[index]!;
+    const order = orderBySlot[slot]!;
+    const kind = kinds[order]!;
+    const record = recordIndices[order]!;
+    if (kind === CONTAINER) {
+      return makeFocusTargetInfo(
+        snapshot,
+        CONTAINER,
+        record,
+        index.primaryFragments[record]!,
+        selected,
+        containerLevels[record]!,
+        containerPosInSets[record]!,
+        containerSetSizes[record]!,
+        childCounts[record]!,
+      );
+    }
+    const parentEntry = findParentContainerOrder(containerEntries, order);
+    const parentCi = recordIndices[parentEntry]!;
+    const entityOffset = slot - index.containerCount;
+    const chunk = snapshot.chunks[index.entityChunks[entityOffset]!]!;
+    const fragmentIndex =
+      chunk[kind === NODE ? 'nodes' : 'landmarks'].fragmentIndex[index.entityRows[entityOffset]!];
+    check(fragmentIndex !== undefined, 'Detached scene snapshot');
     return makeFocusTargetInfo(
       snapshot,
       kind,
       record,
-      fragmentIndices[index]!,
+      fragmentIndex,
       selected,
-      levels[index]!,
-      posInSets[index]!,
-      setSizes[index]!,
-      kind === CONTAINER ? childCounts[record]! : 0,
+      containerLevels[parentCi]! + 1,
+      order - parentEntry,
+      childCounts[parentCi]!,
+      0,
     );
   }
 
@@ -665,7 +848,8 @@ function createFocusTraversal({
     if (count === 0) {
       return null;
     }
-    const index = current === null ? undefined : indexById.get(current);
+    const slot = current === null ? undefined : index.slots.get(current);
+    const order = slot === undefined ? undefined : orderBySlot[slot];
     const last = count - 1;
     let next: number;
     switch (key) {
@@ -676,10 +860,10 @@ function createFocusTraversal({
         next = last;
         break;
       case ']':
-        next = index === undefined ? 0 : Math.min(last, index + 1);
+        next = order === undefined ? 0 : Math.min(last, order + 1);
         break;
       case '[':
-        next = index === undefined ? last : Math.max(0, index - 1);
+        next = order === undefined ? last : Math.max(0, order - 1);
         break;
     }
     return idAt(next);
@@ -693,138 +877,59 @@ function createFocusTraversal({
     if (count === 0) {
       return null;
     }
-    const index = current === null ? undefined : indexById.get(current);
+    const slot = current === null ? undefined : index.slots.get(current);
+    const order = slot === undefined ? undefined : orderBySlot[slot];
     const iso = camera.mode === 'isometric';
-    if (index === undefined) {
-      const match = nearest(
-        camera.centerU,
-        camera.centerV,
-        0,
-        iso,
-        count === containerEntries.length,
-        0,
-        count,
-      );
+    if (order === undefined) {
+      const tree = entityTree.leafOrder.length > 0 ? entityTree : containerTree;
+      const match = queryNearest(tree, centers, camera.centerU, camera.centerV, 0, iso, 0, count);
       return match >= 0 ? idAt(match) : null;
     }
 
-    const u = centers[index * 3]!;
-    const v = centers[index * 3 + 1]!;
-    const z = centers[index * 3 + 2]!;
-    const isContainer = kinds[index] === CONTAINER;
+    const u = centers[order * 3]!;
+    const v = centers[order * 3 + 1]!;
+    const z = centers[order * 3 + 2]!;
+    const isContainer = kinds[order] === CONTAINER;
     const horizontal = key === 'ArrowLeft' || key === 'ArrowRight';
     const sign = key === 'ArrowRight' || key === 'ArrowDown' ? 1 : -1;
     const weight = iso ? 4 : 2;
-    const match = inDirection(u, v, z, iso, horizontal, sign, weight, isContainer, 0, count);
+    const match = queryDirection(
+      isContainer ? containerTree : entityTree,
+      centers,
+      u,
+      v,
+      z,
+      iso,
+      horizontal,
+      sign,
+      weight,
+      0,
+      count,
+    );
     if (match >= 0) {
       return idAt(match);
     }
     if (!isContainer) {
       return current;
     }
-    const end = subtreeEnds[recordIndices[index]!]!;
-    const child = inDirection(u, v, z, iso, horizontal, sign, weight, false, index + 1, end);
+    const end = subtreeEnds[recordIndices[order]!]!;
+    const child = queryDirection(
+      entityTree,
+      centers,
+      u,
+      v,
+      z,
+      iso,
+      horizontal,
+      sign,
+      weight,
+      order + 1,
+      end,
+    );
     if (child >= 0) {
       return idAt(child);
     }
-    const fallback = nearest(u, v, z, iso, false, index + 1, end);
+    const fallback = queryNearest(entityTree, centers, u, v, z, iso, order + 1, end);
     return fallback >= 0 ? idAt(fallback) : current;
-  }
-
-  function inDirection(
-    u: number,
-    v: number,
-    z: number,
-    iso: boolean,
-    horizontal: boolean,
-    sign: number,
-    weight: number,
-    containers: boolean,
-    start: number,
-    end: number,
-  ): number {
-    let best = -1;
-    let bestCone = false;
-    let bestScore = Infinity;
-    let bestAcross = Infinity;
-    let bestAlong = Infinity;
-    const first = containers ? 0 : start;
-    const limit = containers ? containerEntries.length : end;
-    for (let cursor = first; cursor < limit; cursor++) {
-      const i = containers ? containerEntries[cursor]! : cursor;
-      if (!containers && kinds[i] === CONTAINER) {
-        continue;
-      }
-      const du = centers[i * 3]! - u;
-      const dv = centers[i * 3 + 1]! - v;
-      const sx = iso ? du - dv : du;
-      const sy = iso ? du * 0.5 + dv * 0.5 - ISO_HEIGHT * (centers[i * 3 + 2]! - z) : dv;
-      const along = (horizontal ? sx : sy) * sign;
-      if (!(along > 1e-9)) {
-        continue;
-      }
-      const across = Math.abs(horizontal ? sy : sx);
-      const inCone = across <= along;
-      const score = along + weight * across;
-      if (
-        best < 0 ||
-        (inCone !== bestCone
-          ? inCone
-          : score < bestScore ||
-            (score === bestScore &&
-              (across < bestAcross || (across === bestAcross && along < bestAlong))))
-      ) {
-        best = i;
-        bestCone = inCone;
-        bestScore = score;
-        bestAcross = across;
-        bestAlong = along;
-      }
-    }
-    return best;
-  }
-
-  function nearest(
-    u: number,
-    v: number,
-    z: number,
-    iso: boolean,
-    containers: boolean,
-    start: number,
-    end: number,
-  ): number {
-    let best = -1;
-    let bestDistance = Infinity;
-    let useHypot = false;
-    const first = containers ? 0 : start;
-    const limit = containers ? containerEntries.length : end;
-    for (let cursor = first; cursor < limit; cursor++) {
-      const i = containers ? containerEntries[cursor]! : cursor;
-      if (!containers && kinds[i] === CONTAINER) {
-        continue;
-      }
-      const du = centers[i * 3]! - u;
-      const dv = centers[i * 3 + 1]! - v;
-      const sx = iso ? du - dv : du;
-      const sy = iso ? du * 0.5 + dv * 0.5 - ISO_HEIGHT * (centers[i * 3 + 2]! - z) : dv;
-      if (!useHypot) {
-        const d2 = sx * sx + sy * sy;
-        if (Number.isFinite(d2) && (d2 > 0 || (sx === 0 && sy === 0))) {
-          if (best < 0 || d2 < bestDistance) {
-            best = i;
-            bestDistance = d2;
-          }
-          continue;
-        }
-        useHypot = true;
-        bestDistance = best < 0 ? Infinity : Math.sqrt(bestDistance);
-      }
-      const distance = Math.hypot(sx, sy);
-      if (best < 0 || distance < bestDistance) {
-        best = i;
-        bestDistance = distance;
-      }
-    }
-    return best;
   }
 }

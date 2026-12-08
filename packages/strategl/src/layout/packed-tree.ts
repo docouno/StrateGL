@@ -28,7 +28,7 @@ export function treeLevelCount(leaves: number): number {
   return levels;
 }
 
-function hilbertKey(x: number, y: number): number {
+export function hilbertKey(x: number, y: number): number {
   let key = 0;
   for (let bit = 0x8000; bit !== 0; bit >>>= 1) {
     const rx = (x & bit) === 0 ? 0 : 1;
@@ -47,7 +47,7 @@ function hilbertKey(x: number, y: number): number {
   return key;
 }
 
-function quantize(center: number, min: number, halfSpan: number): number {
+export function quantize(center: number, min: number, halfSpan: number): number {
   if (halfSpan === 0) {
     return 0;
   }
@@ -58,7 +58,7 @@ function quantize(center: number, min: number, halfSpan: number): number {
 }
 
 /** Stable in-place sort by unsigned 32-bit key for small trees, preserving index order on ties. */
-function insertionSortIndices(leafIndices: Uint32Array, keys: Uint32Array): void {
+export function insertionSortIndices(leafIndices: Uint32Array, keys: Uint32Array): void {
   const n = leafIndices.length;
   for (let i = 1; i < n; i++) {
     const idx = leafIndices[i]!;
@@ -73,7 +73,7 @@ function insertionSortIndices(leafIndices: Uint32Array, keys: Uint32Array): void
 }
 
 /** Stable 8-bit LSD radix sort by unsigned 32-bit key, preserving original index order on ties. */
-function radixSortIndices(
+export function radixSortIndices(
   leafIndices: Uint32Array,
   keys: Uint32Array,
   scratch: Uint32Array,

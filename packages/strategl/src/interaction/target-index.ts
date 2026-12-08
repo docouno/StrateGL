@@ -3,7 +3,12 @@ import { hasObjectColumnLengths, type ObjectColumns } from '../layout/columns.js
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { hasValidOrigin, validateSceneSnapshot } from '../layout/validate-snapshot.js';
-import type { HighlightRole, HighlightTarget, InteractionTarget } from './controller.js';
+import type {
+  HighlightRole,
+  HighlightTarget,
+  InteractionController,
+  InteractionTarget,
+} from './controller.js';
 
 export interface TargetIndex {
   readonly snapshot: SceneSnapshot;
@@ -15,6 +20,22 @@ export interface TargetIndex {
   readonly entityRows: Uint32Array;
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
+  readonly fragmentEntityCounts: Uint32Array;
+  readonly fragmentMinChunk: Uint32Array;
+  readonly fragmentMaxChunk: Uint32Array;
+}
+
+const controllerIndices = /* @__PURE__ */ new WeakMap<InteractionController, () => TargetIndex>();
+
+export function registerControllerIndex(
+  controller: InteractionController,
+  readIndex: () => TargetIndex,
+): void {
+  controllerIndices.set(controller, readIndex);
+}
+
+export function getControllerTargetIndex(controller: InteractionController): TargetIndex | null {
+  return controllerIndices.get(controller)?.() ?? null;
 }
 
 export interface HighlightState {
@@ -49,6 +70,9 @@ export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
     entityRows: data.entityRows,
     chunkNodeCounts: data.chunkNodeCounts,
     chunkLandmarkCounts: data.chunkLandmarkCounts,
+    fragmentEntityCounts: data.fragmentEntityCounts,
+    fragmentMinChunk: data.fragmentMinChunk,
+    fragmentMaxChunk: data.fragmentMaxChunk,
   };
 }
 
@@ -64,7 +88,7 @@ function entityTable(index: TargetIndex, slot: number): RowAddress['kind'] {
   return slot < index.containerCount + index.nodeCount ? 'nodes' : 'landmarks';
 }
 
-function assertChunkAttached(index: TargetIndex, ci: number): void {
+export function assertChunkAttached(index: TargetIndex, ci: number): void {
   const chunk = index.snapshot.chunks[ci]!;
   check(
     hasValidOrigin(chunk.origin) &&

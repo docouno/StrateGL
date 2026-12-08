@@ -14,6 +14,17 @@ export interface ValidatedTargetData {
   readonly entityRows: Uint32Array;
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
+  readonly fragmentEntityCounts: Uint32Array;
+  readonly fragmentMinChunk: Uint32Array;
+  readonly fragmentMaxChunk: Uint32Array;
+}
+
+interface TargetBuffers {
+  readonly entityChunks: Uint32Array;
+  readonly entityRows: Uint32Array;
+  readonly fragmentEntityCounts: Uint32Array;
+  readonly fragmentMinChunk: Uint32Array;
+  readonly fragmentMaxChunk: Uint32Array;
 }
 
 export function hasValidOrigin(origin: unknown): origin is Float64Array<ArrayBuffer> {
@@ -97,8 +108,7 @@ function validateColumns(
   bounds: Bounds,
   chunkIndex: number,
   entityOffset: number,
-  entityChunks: Uint32Array | null,
-  entityRows: Uint32Array | null,
+  targets: TargetBuffers | null,
 ): number {
   check(hasObjectColumnTypes(columns), 'Invalid snapshot object column type');
   const count = columns.entityIndex.length;
@@ -109,7 +119,8 @@ function validateColumns(
   for (let row = 0; row < count; row++) {
     const entityIndex = columns.entityIndex[row]!;
     const entity = entities[entityIndex];
-    const fragment = snapshot.fragments[columns.fragmentIndex[row]!];
+    const fragIndex = columns.fragmentIndex[row]!;
+    const fragment = snapshot.fragments[fragIndex];
     check(
       entity !== undefined &&
         fragment !== undefined &&
@@ -153,10 +164,16 @@ function validateColumns(
       'Invalid snapshot object bounds',
     );
     marked[entityIndex] = 1;
-    if (entityChunks !== null && entityRows !== null) {
+    if (targets !== null) {
       const target = entityOffset + entityIndex;
-      entityChunks[target] = chunkIndex;
-      entityRows[target] = row;
+      targets.entityChunks[target] = chunkIndex;
+      targets.entityRows[target] = row;
+      const prev = targets.fragmentEntityCounts[fragIndex]!;
+      if (prev === 0) {
+        targets.fragmentMinChunk[fragIndex] = chunkIndex;
+      }
+      targets.fragmentEntityCounts[fragIndex] = prev + 1;
+      targets.fragmentMaxChunk[fragIndex] = chunkIndex;
     }
   }
   return count;
@@ -291,8 +308,15 @@ export function validateSceneSnapshot(
     check(isPlainObject(raw), 'Invalid snapshot chunk');
   });
   const totalEntities = snapshot.nodes.length + snapshot.landmarks.length;
-  const entityChunks = collectTargets ? new Uint32Array(totalEntities) : null;
-  const entityRows = collectTargets ? new Uint32Array(totalEntities) : null;
+  const targets: TargetBuffers | null = collectTargets
+    ? {
+        entityChunks: new Uint32Array(totalEntities),
+        entityRows: new Uint32Array(totalEntities),
+        fragmentEntityCounts: new Uint32Array(snapshot.fragments.length),
+        fragmentMinChunk: new Uint32Array(snapshot.fragments.length),
+        fragmentMaxChunk: new Uint32Array(snapshot.fragments.length),
+      }
+    : null;
   const chunkNodeCounts = collectTargets ? new Uint32Array(chunks.length) : null;
   const chunkLandmarkCounts = collectTargets ? new Uint32Array(chunks.length) : null;
 
@@ -316,8 +340,7 @@ export function validateSceneSnapshot(
       bounds,
       i,
       0,
-      entityChunks,
-      entityRows,
+      targets,
     );
     const chunkLandmarks = validateColumns(
       landmarks,
@@ -328,8 +351,7 @@ export function validateSceneSnapshot(
       bounds,
       i,
       snapshot.nodes.length,
-      entityChunks,
-      entityRows,
+      targets,
     );
     if (chunkNodeCounts !== null && chunkLandmarkCounts !== null) {
       chunkNodeCounts[i] = chunkNodes;
@@ -342,14 +364,17 @@ export function validateSceneSnapshot(
     nodeCount === snapshot.nodes.length && landmarkCount === snapshot.landmarks.length,
     'Missing or detached snapshot object rows',
   );
-  if (collectTargets) {
+  if (targets !== null) {
     return {
       slots: slots!,
       primaryFragments: primaryFragments!,
-      entityChunks: entityChunks!,
-      entityRows: entityRows!,
+      entityChunks: targets.entityChunks,
+      entityRows: targets.entityRows,
       chunkNodeCounts: chunkNodeCounts!,
       chunkLandmarkCounts: chunkLandmarkCounts!,
+      fragmentEntityCounts: targets.fragmentEntityCounts,
+      fragmentMinChunk: targets.fragmentMinChunk,
+      fragmentMaxChunk: targets.fragmentMaxChunk,
     };
   }
   return { fragmentDepths: fragmentDepths! };
