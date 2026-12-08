@@ -1,45 +1,73 @@
-import { isPlainObject, isTypedArray } from '../guards.js';
-import { hasObjectColumnLengths } from '../layout/columns.js';
+import { check, isPlainObject } from '../guards.js';
+import { hasObjectColumnLengths, hasObjectColumnTypes } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import {
   decodeSpatialIndex,
+  ensureChunkTreeValid,
+  ensureEntityChunkValid,
+  ensureFragmentTreeValid,
   SPATIAL_NODE_SIZE,
+  type DecodedSpatialIndex,
   type SpatialIndex,
 } from '../layout/spatial-index.js';
+import { hasValidOrigin } from '../layout/validate-snapshot.js';
 import { validateCameraView, type CameraView } from '../viewport/camera.js';
 import { ISO_HEIGHT, lower, upper, type WorldPoint } from '../viewport/geometry.js';
+import {
+  getFastSilhouetteResolver,
+  type SilhouetteResolver,
+  type SilhouetteView,
+} from '../world/compile.js';
 import type {
+  AssemblyBox,
   AssemblyDetail,
   AssemblySilhouette,
   AssemblySource,
   CompiledWorldPack,
 } from '../world/types.js';
-import { recordPickSnapshot } from './pick-snapshot.js';
 
 export type PickFace = 'top' | 'uMax' | 'vMax';
 
-interface ObjectHit {
-  readonly id: string;
-  readonly containerId: string;
-  readonly fragmentId: string;
-  readonly fragmentIndex: number;
-  readonly address: RowAddress;
-  readonly worldPoint: WorldPoint;
-  readonly face: PickFace;
-}
-
 export type PickResult =
-  | (ObjectHit & { readonly kind: 'node' })
-  | (ObjectHit & { readonly kind: 'landmark'; readonly landmarkKind: string })
+  | {
+      readonly kind: 'node';
+      readonly id: string;
+      readonly geometryRevision: number;
+      readonly containerId: string;
+      readonly fragmentId: string;
+      readonly fragmentIndex: number;
+      readonly address: RowAddress;
+      readonly worldPoint: Readonly<WorldPoint>;
+      /** Present for 3D box hits in isometric mode; omitted in plan mode and for flat shapes. */
+      readonly face?: PickFace;
+    }
+  | {
+      readonly kind: 'landmark';
+      readonly id: string;
+      readonly geometryRevision: number;
+      readonly landmarkKind: string;
+      readonly containerId: string;
+      readonly fragmentId: string;
+      readonly fragmentIndex: number;
+      readonly address: RowAddress;
+      readonly worldPoint: Readonly<WorldPoint>;
+      /** Present for 3D box hits in isometric mode; omitted in plan mode and for flat shapes. */
+      readonly face?: PickFace;
+    }
   | {
       readonly kind: 'container';
       readonly id: string;
+      readonly geometryRevision: number;
       readonly fragmentId: string;
       readonly fragmentIndex: number;
-      readonly worldPoint: WorldPoint;
+      readonly worldPoint: Readonly<WorldPoint>;
     }
-  | { readonly kind: 'background'; readonly worldPoint: WorldPoint };
+  | {
+      readonly kind: 'background';
+      readonly geometryRevision: number;
+      readonly worldPoint: Readonly<WorldPoint>;
+    };
 
 export interface PickQuery {
   readonly snapshot: SceneSnapshot;
@@ -51,12 +79,11 @@ export interface PickQuery {
   readonly detail?: AssemblyDetail;
 }
 
-type DecodedIndex = ReturnType<typeof decodeSpatialIndex>;
-
 const MISS = -Infinity;
 // A 32-bit leaf count allows at most eight levels with fan-out 16.
 const STACK_CAPACITY = 8 * SPATIAL_NODE_SIZE;
 const ISOMETRIC = /* @__PURE__ */ Object.freeze({ mode: 'isometric' } as const);
+const EMPTY_BOXES: readonly AssemblyBox[] = /* @__PURE__ */ Object.freeze([]);
 
 function frontOf(aZ: number, a: number, bZ: number, b: number): boolean {
   return aZ > bZ || (aZ === bZ && a < b);
@@ -124,6 +151,14 @@ function createScratch() {
     stackLevels: new Uint32Array(STACK_CAPACITY),
     stackExits: new Float64Array(STACK_CAPACITY),
     candidates: new ChunkCandidates(),
+    silhouette: {
+      flat: false,
+      shell: null,
+      boxes: EMPTY_BOXES,
+      scaleU: 1,
+      scaleV: 1,
+      scaleZ: 1,
+    } satisfies SilhouetteView,
     rayU: 0,
     rayV: 0,
     rayULo: 0,
@@ -137,8 +172,9 @@ function createScratch() {
     bestZ: MISS,
     bestChunk: 0,
     bestObject: 0,
-    bestFace: 'top' as PickFace,
-    hitFace: 'top' as PickFace,
+    bestFace: undefined as PickFace | undefined,
+    hitFace: undefined as PickFace | undefined,
+    lastFragment: -1,
   };
 }
 
@@ -147,53 +183,49 @@ const sharedScratch: Scratch = /* @__PURE__ */ createScratch();
 let scratchBusy = false;
 
 function finite(value: number, name: string): number {
-  if (!Number.isFinite(value)) {
-    throw new RangeError(`Expected finite ${name}`);
-  }
+  check(Number.isFinite(value), `Expected finite ${name}`);
   return value;
 }
 
-function hasOrigin(chunk: unknown): chunk is Pick<Chunk, 'origin'> {
-  const origin =
-    chunk !== null && typeof chunk === 'object' && 'origin' in chunk ? chunk.origin : undefined;
+function hasChunkOrigin(chunk: unknown): chunk is Pick<Chunk, 'origin'> {
   return (
-    isTypedArray(origin, '[object Float64Array]') &&
-    origin.length === 3 &&
-    Number.isFinite(origin[0]) &&
-    Number.isFinite(origin[1]) &&
-    origin[2] === 0
+    chunk !== null && typeof chunk === 'object' && 'origin' in chunk && hasValidOrigin(chunk.origin)
   );
 }
 
-function assertSnapshotMatch(snapshot: SceneSnapshot, tree: DecodedIndex, index: SpatialIndex) {
-  if (
-    !isPlainObject(snapshot) ||
-    snapshot.schemaVersion !== 1 ||
-    snapshot.geometryRevision !== index.geometryRevision ||
-    !Array.isArray(snapshot.chunks) ||
-    snapshot.chunks.length !== index.chunkCount ||
-    !Array.isArray(snapshot.fragments) ||
-    snapshot.fragments.length !== index.fragmentCount ||
-    !Array.isArray(snapshot.nodes) ||
-    snapshot.nodes.length !== tree.nodeCount ||
-    !Array.isArray(snapshot.landmarks) ||
-    snapshot.landmarks.length !== index.entityCount - tree.nodeCount ||
-    (index.chunkCount > 0 && !hasOrigin(snapshot.chunks[0]))
-  ) {
-    throw new RangeError('Snapshot does not match the spatial index or has been transferred');
-  }
+function assertSnapshotMatch(
+  snapshot: SceneSnapshot,
+  tree: DecodedSpatialIndex,
+  index: SpatialIndex,
+): void {
+  check(
+    isPlainObject(snapshot) &&
+      snapshot.schemaVersion === 1 &&
+      snapshot.geometryRevision === index.geometryRevision &&
+      Array.isArray(snapshot.chunks) &&
+      snapshot.chunks.length === index.chunkCount &&
+      Array.isArray(snapshot.fragments) &&
+      snapshot.fragments.length === index.fragmentCount &&
+      Array.isArray(snapshot.nodes) &&
+      snapshot.nodes.length === tree.nodeCount &&
+      Array.isArray(snapshot.landmarks) &&
+      snapshot.landmarks.length === index.entityCount - tree.nodeCount &&
+      (index.chunkCount === 0 || hasChunkOrigin(snapshot.chunks[0])),
+    'Snapshot does not match the spatial index or has been transferred',
+  );
 }
 
-function checkedChunk(snapshot: SceneSnapshot, tree: DecodedIndex, ci: number): Chunk {
+function checkedChunk(snapshot: SceneSnapshot, tree: DecodedSpatialIndex, ci: number): Chunk {
   const chunk = snapshot.chunks[ci];
-  if (
-    !hasOrigin(chunk) ||
-    chunk.geometryRevision !== snapshot.geometryRevision ||
-    !hasObjectColumnLengths(chunk.nodes, tree.chunkNodeCounts[ci]!) ||
-    !hasObjectColumnLengths(chunk.landmarks, tree.chunkLandmarkCounts[ci]!)
-  ) {
-    throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
-  }
+  check(
+    hasChunkOrigin(chunk) &&
+      chunk.geometryRevision === snapshot.geometryRevision &&
+      hasObjectColumnTypes(chunk.nodes) &&
+      hasObjectColumnTypes(chunk.landmarks) &&
+      hasObjectColumnLengths(chunk.nodes, tree.chunkNodeCounts[ci]!) &&
+      hasObjectColumnLengths(chunk.landmarks, tree.chunkLandmarkCounts[ci]!),
+    `Snapshot chunk ${ci} does not match the spatial index`,
+  );
   return chunk;
 }
 
@@ -249,7 +281,8 @@ function pushRange(
   return sp;
 }
 
-function collectChunks(tree: DecodedIndex, iso: boolean, scratch: Scratch): void {
+function collectChunks(tree: DecodedSpatialIndex, iso: boolean, scratch: Scratch): void {
+  ensureChunkTreeValid(tree);
   const { chunkTreeLevels: levels, chunkTreeBoxes: boxes, chunkTreeIndices: indices } = tree;
   const { rayULo, rayUHi, rayVLo, rayVHi, centerULo, centerUHi, centerVLo, centerVHi } = scratch;
   const candidates = scratch.candidates;
@@ -299,6 +332,58 @@ function collectChunks(tree: DecodedIndex, iso: boolean, scratch: Scratch): void
   }
 }
 
+function flatRectangleExit(
+  u: number,
+  v: number,
+  baseZ: number,
+  spanU: number,
+  spanV: number,
+  rayU: number,
+  rayV: number,
+  scratch: Scratch,
+): number {
+  const qU = rayU + ISO_HEIGHT * baseZ;
+  const qV = rayV + ISO_HEIGHT * baseZ;
+  scratch.hitFace = undefined;
+  return qU >= u && qU <= u + spanU && qV >= v && qV <= v + spanV ? baseZ : MISS;
+}
+
+function scaledBoxesExit(
+  boxes: readonly {
+    readonly min: readonly [number, number, number];
+    readonly max: readonly [number, number, number];
+  }[],
+  scaleU: number,
+  scaleV: number,
+  scaleZ: number,
+  u: number,
+  v: number,
+  baseZ: number,
+  rayU: number,
+  rayV: number,
+  scratch: Scratch,
+): number {
+  let best = MISS;
+  for (let i = 0; i < boxes.length; i++) {
+    const { min, max } = boxes[i]!;
+    const top = baseZ + max[2] * scaleZ;
+    const uMax = (u + max[0] * scaleU - rayU) / ISO_HEIGHT;
+    const vMax = (v + max[1] * scaleV - rayV) / ISO_HEIGHT;
+    const enter = Math.max(
+      baseZ + min[2] * scaleZ,
+      (u + min[0] * scaleU - rayU) / ISO_HEIGHT,
+      (v + min[1] * scaleV - rayV) / ISO_HEIGHT,
+    );
+    const exit = Math.min(top, uMax, vMax);
+    if (enter <= exit && exit > best) {
+      best = exit;
+      // Match the visible face order of the Assembly box template.
+      scratch.hitFace = exit === top ? 'top' : exit === vMax ? 'vMax' : 'uMax';
+    }
+  }
+  return best;
+}
+
 function silhouetteExit(
   silhouette: AssemblySilhouette,
   u: number,
@@ -311,39 +396,20 @@ function silhouetteExit(
   scratch: Scratch,
 ): number {
   if (silhouette.type === 'rectangle') {
-    const qU = rayU + ISO_HEIGHT * baseZ;
-    const qV = rayV + ISO_HEIGHT * baseZ;
-    scratch.hitFace = 'top';
-    return qU >= u && qU <= u + spanU && qV >= v && qV <= v + spanV ? baseZ : MISS;
+    return flatRectangleExit(u, v, baseZ, spanU, spanV, rayU, rayV, scratch);
   }
-
-  let best = MISS;
-  for (const { min, max } of silhouette.boxes) {
-    const top = baseZ + max[2];
-    const uMax = (u + max[0] - rayU) / ISO_HEIGHT;
-    const vMax = (v + max[1] - rayV) / ISO_HEIGHT;
-    const enter = Math.max(
-      baseZ + min[2],
-      (u + min[0] - rayU) / ISO_HEIGHT,
-      (v + min[1] - rayV) / ISO_HEIGHT,
-    );
-    const exit = Math.min(top, uMax, vMax);
-    if (enter <= exit && exit > best) {
-      best = exit;
-      // Match the visible face order of the Assembly box template.
-      scratch.hitFace = exit === top ? 'top' : exit === vMax ? 'vMax' : 'uMax';
-    }
-  }
-  return best;
+  return scaledBoxesExit(silhouette.boxes, 1, 1, 1, u, v, baseZ, rayU, rayV, scratch);
 }
 
 function scanChunk(
-  tree: DecodedIndex,
+  tree: DecodedSpatialIndex,
   query: PickQuery,
+  fastResolve: SilhouetteResolver | undefined,
   scratch: Scratch,
   ci: number,
   iso: boolean,
 ): void {
+  ensureEntityChunkValid(tree, ci);
   const { snapshot, camera } = query;
   const chunk = checkedChunk(snapshot, tree, ci);
   const localU = camera.centerU - chunk.origin[0]! + scratch.rayU;
@@ -417,7 +483,17 @@ function scanChunk(
         level--;
         continue walk;
       }
-      const hitZ = resolveObject(query, chunk, object, nodeCount, iso, localU, localV, scratch);
+      const hitZ = resolveObject(
+        query,
+        fastResolve,
+        chunk,
+        object,
+        nodeCount,
+        iso,
+        localU,
+        localV,
+        scratch,
+      );
       if (
         hitZ !== MISS &&
         (hitZ > scratch.bestZ ||
@@ -436,6 +512,7 @@ function scanChunk(
 
 function resolveObject(
   query: PickQuery,
+  fastResolve: SilhouetteResolver | undefined,
   chunk: Chunk,
   object: number,
   nodeCount: number,
@@ -453,8 +530,15 @@ function resolveObject(
   const node = isNode ? snapshot.nodes[entityIndex] : undefined;
   const landmark = isNode ? undefined : snapshot.landmarks[entityIndex];
   const entity = node ?? landmark;
-  if (entity === undefined || snapshot.fragments[fragmentIndex] === undefined) {
-    throw new RangeError('Invalid spatial index object reference');
+  check(isPlainObject(entity), 'Invalid spatial index object reference');
+  if (fastResolve === undefined || fragmentIndex !== scratch.lastFragment) {
+    check(
+      isPlainObject(snapshot.fragments[fragmentIndex]),
+      'Invalid spatial index object reference',
+    );
+    if (fastResolve !== undefined) {
+      scratch.lastFragment = fragmentIndex;
+    }
   }
 
   const u = columns.u[row]!;
@@ -462,12 +546,60 @@ function resolveObject(
   const spanU = columns.spanU[row]!;
   const spanV = columns.spanV[row]!;
   if (!iso) {
-    scratch.hitFace = 'top';
+    scratch.hitFace = undefined;
     return localU >= u && localU <= u + spanU && localV >= v && localV <= v + spanV ? 0 : MISS;
   }
 
-  const footprint = [spanU, spanV] as const;
   const heightEnvelope = columns.heightEnvelope[row]!;
+  const baseZ = columns.baseZ[row]!;
+  if (fastResolve !== undefined) {
+    const view = scratch.silhouette;
+    fastResolve(
+      isNode,
+      landmark?.kind,
+      spanU,
+      spanV,
+      heightEnvelope,
+      entity.attributes,
+      detail === 'coarse',
+      view,
+    );
+    if (view.flat) {
+      return flatRectangleExit(u, v, baseZ, spanU, spanV, localU, localV, scratch);
+    }
+    if (view.shell !== null) {
+      const { min, max } = view.shell;
+      const shellExit = Math.min(
+        baseZ + max[2] * view.scaleZ,
+        (u + max[0] * view.scaleU - localU) / ISO_HEIGHT,
+        (v + max[1] * view.scaleV - localV) / ISO_HEIGHT,
+      );
+      if (
+        shellExit < scratch.bestZ ||
+        Math.max(
+          baseZ + min[2] * view.scaleZ,
+          (u + min[0] * view.scaleU - localU) / ISO_HEIGHT,
+          (v + min[1] * view.scaleV - localV) / ISO_HEIGHT,
+        ) > shellExit
+      ) {
+        return MISS;
+      }
+    }
+    return scaledBoxesExit(
+      view.boxes,
+      view.scaleU,
+      view.scaleV,
+      view.scaleZ,
+      u,
+      v,
+      baseZ,
+      localU,
+      localV,
+      scratch,
+    );
+  }
+
+  const footprint = [spanU, spanV] as const;
   const source: AssemblySource = landmark
     ? { type: 'landmark', kind: landmark.kind, footprint, heightEnvelope }
     : { type: 'node', footprint, heightEnvelope };
@@ -477,25 +609,16 @@ function resolveObject(
     detail: detail ?? 'full',
     attributes: entity.attributes,
   });
-  return silhouetteExit(
-    silhouette,
-    u,
-    v,
-    columns.baseZ[row]!,
-    spanU,
-    spanV,
-    localU,
-    localV,
-    scratch,
-  );
+  return silhouetteExit(silhouette, u, v, baseZ, spanU, spanV, localU, localV, scratch);
 }
 
 function findFragment(
   snapshot: SceneSnapshot,
-  tree: DecodedIndex,
+  tree: DecodedSpatialIndex,
   camera: CameraView,
   scratch: Scratch,
 ): number {
+  ensureFragmentTreeValid(tree);
   const {
     fragmentTreeLevels: levels,
     fragmentTreeBoxes: boxes,
@@ -540,9 +663,7 @@ function findFragment(
       continue;
     }
     const fragment = snapshot.fragments[index];
-    if (fragment === undefined) {
-      throw new RangeError('Invalid spatial index fragment reference');
-    }
+    check(isPlainObject(fragment), 'Invalid spatial index fragment reference');
     const du = camera.centerU - fragment.u + scratch.rayU;
     const dv = camera.centerV - fragment.v + scratch.rayV;
     if (du >= 0 && du <= fragment.spanU && dv >= 0 && dv <= fragment.spanV) {
@@ -553,14 +674,14 @@ function findFragment(
   return bestFragment;
 }
 
-function worldPoint(u: number, v: number, z: number): WorldPoint {
-  return { u: finite(u, 'hit u'), v: finite(v, 'hit v'), z: z === 0 ? 0 : z };
+function worldPoint(u: number, v: number, z: number): Readonly<WorldPoint> {
+  return Object.freeze({ u: finite(u, 'hit u'), v: finite(v, 'hit v'), z: z === 0 ? 0 : z });
 }
 
 function objectHit(
   snapshot: SceneSnapshot,
   camera: CameraView,
-  tree: DecodedIndex,
+  tree: DecodedSpatialIndex,
   scratch: Scratch,
 ): PickResult {
   const ci = scratch.bestChunk;
@@ -577,46 +698,83 @@ function objectHit(
   const z = scratch.bestZ;
   const ou = chunk.origin[0]!;
   const ov = chunk.origin[1]!;
-  const hit: ObjectHit = {
-    id: entity.id,
-    containerId: entity.containerId,
-    fragmentId,
-    fragmentIndex,
-    address: { chunk: ci, kind, row },
-    worldPoint: worldPoint(
-      ou + (camera.centerU - ou + scratch.rayU + ISO_HEIGHT * z),
-      ov + (camera.centerV - ov + scratch.rayV + ISO_HEIGHT * z),
-      z,
-    ),
-    face: scratch.bestFace,
-  };
-  return kind === 'nodes'
-    ? { ...hit, kind: 'node' }
-    : { ...hit, kind: 'landmark', landmarkKind: snapshot.landmarks[entityIndex]!.kind };
+  const address = Object.freeze({ chunk: ci, kind, row });
+  const point = worldPoint(
+    ou + (camera.centerU - ou + scratch.rayU + ISO_HEIGHT * z),
+    ov + (camera.centerV - ov + scratch.rayV + ISO_HEIGHT * z),
+    z,
+  );
+  if (kind === 'nodes') {
+    return scratch.bestFace === undefined
+      ? {
+          kind: 'node',
+          id: entity.id,
+          geometryRevision: snapshot.geometryRevision,
+          containerId: entity.containerId,
+          fragmentId,
+          fragmentIndex,
+          address,
+          worldPoint: point,
+        }
+      : {
+          kind: 'node',
+          id: entity.id,
+          geometryRevision: snapshot.geometryRevision,
+          containerId: entity.containerId,
+          fragmentId,
+          fragmentIndex,
+          address,
+          worldPoint: point,
+          face: scratch.bestFace,
+        };
+  }
+  const landmarkKind = snapshot.landmarks[entityIndex]!.kind;
+  return scratch.bestFace === undefined
+    ? {
+        kind: 'landmark',
+        id: entity.id,
+        geometryRevision: snapshot.geometryRevision,
+        landmarkKind,
+        containerId: entity.containerId,
+        fragmentId,
+        fragmentIndex,
+        address,
+        worldPoint: point,
+      }
+    : {
+        kind: 'landmark',
+        id: entity.id,
+        geometryRevision: snapshot.geometryRevision,
+        landmarkKind,
+        containerId: entity.containerId,
+        fragmentId,
+        fragmentIndex,
+        address,
+        worldPoint: point,
+        face: scratch.bestFace,
+      };
 }
 
 /** Resolve one CSS-pixel point synchronously against the visible Assembly geometry. */
 export function pick(query: PickQuery): PickResult {
-  if (!isPlainObject(query)) {
-    throw new RangeError('Expected a pick query object');
-  }
+  check(isPlainObject(query), 'Expected a pick query object');
   const { index, snapshot, camera, world, xCss, yCss, detail } = query;
   const tree = decodeSpatialIndex(index);
   assertSnapshotMatch(snapshot, tree, index);
   const planZoom = validateCameraView(camera);
   finite(xCss, 'xCss');
   finite(yCss, 'yCss');
-  if (detail !== undefined && detail !== 'full' && detail !== 'coarse') {
-    throw new RangeError('Invalid Assembly detail');
-  }
-  if (typeof world?.resolve !== 'function') {
-    throw new RangeError('Expected a compiled WorldPack');
-  }
+  check(
+    detail === undefined || detail === 'full' || detail === 'coarse',
+    'Invalid Assembly detail',
+  );
+  check(typeof world?.resolve === 'function', 'Expected a compiled WorldPack');
   if (camera.widthCss === 0 || camera.heightCss === 0) {
-    return recordPickSnapshot(snapshot, {
+    return {
       kind: 'background',
+      geometryRevision: snapshot.geometryRevision,
       worldPoint: worldPoint(camera.centerU, camera.centerV, 0),
-    });
+    };
   }
 
   const dx = finite((xCss - camera.widthCss * 0.5) / planZoom, 'projected x');
@@ -639,24 +797,28 @@ export function pick(query: PickQuery): PickResult {
     scratch.centerVLo = lower(camera.centerV);
     scratch.centerVHi = upper(camera.centerV);
     scratch.bestZ = MISS;
+    scratch.bestFace = undefined;
+    scratch.lastFragment = -1;
 
+    const fastResolve = getFastSilhouetteResolver(world);
     collectChunks(tree, iso, scratch);
     const candidates = scratch.candidates;
     while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
-      scanChunk(tree, query, scratch, candidates.pop(), iso);
+      scanChunk(tree, query, fastResolve, scratch, candidates.pop(), iso);
       if (!iso && scratch.bestZ !== MISS) {
         break;
       }
     }
     if (scratch.bestZ !== MISS) {
-      return recordPickSnapshot(snapshot, objectHit(snapshot, camera, tree, scratch));
+      return objectHit(snapshot, camera, tree, scratch);
     }
     const fragmentIndex = findFragment(snapshot, tree, camera, scratch);
     if (fragmentIndex >= 0) {
       const fragment = snapshot.fragments[fragmentIndex]!;
-      return recordPickSnapshot(snapshot, {
+      return {
         kind: 'container',
         id: fragment.logicalContainerId,
+        geometryRevision: snapshot.geometryRevision,
         fragmentId: fragment.fragmentId,
         fragmentIndex,
         worldPoint: worldPoint(
@@ -664,12 +826,13 @@ export function pick(query: PickQuery): PickResult {
           fragment.v + (camera.centerV - fragment.v + scratch.rayV),
           0,
         ),
-      });
+      };
     }
-    return recordPickSnapshot(snapshot, {
+    return {
       kind: 'background',
+      geometryRevision: snapshot.geometryRevision,
       worldPoint: worldPoint(camera.centerU + scratch.rayU, camera.centerV + scratch.rayV, 0),
-    });
+    };
   } finally {
     if (ownsScratch) {
       scratchBusy = false;

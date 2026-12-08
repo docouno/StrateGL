@@ -15,6 +15,7 @@ import {
   type SelectionChangeEvent,
 } from '../src/index.js';
 import {
+  buildFlatScene,
   buildSpatialIndex,
   getTransferList,
   packScene,
@@ -23,24 +24,52 @@ import {
 } from '../src/layout.js';
 import { sampleScene } from './scene-fixture.js';
 
-const worldPoint = { u: 0.5, v: 0.5, z: 0 };
-const background: PickResult = { kind: 'background', worldPoint };
+const worldPoint = Object.freeze({ u: 0.5, v: 0.5, z: 0 });
+
+function backgroundFor(snapshot: SceneSnapshot): PickResult {
+  return { kind: 'background', geometryRevision: snapshot.geometryRevision, worldPoint };
+}
 
 function hitFor(controller: InteractionController, id: string): PickResult {
   const target = controller.getTarget(id);
   if (target === null) {
     throw new Error(`Fixture is missing ${id}`);
   }
+  const geometryRevision = controller.snapshot.geometryRevision;
   if (target.kind === 'container') {
     return {
       kind: 'container',
       id,
+      geometryRevision,
       fragmentIndex: target.fragmentIndices[0]!,
       fragmentId: target.fragmentIds[0]!,
       worldPoint,
     };
   }
-  return { ...target, face: 'top', worldPoint };
+  if (target.kind === 'landmark') {
+    return {
+      kind: 'landmark',
+      id,
+      geometryRevision,
+      landmarkKind: target.landmarkKind,
+      containerId: target.containerId,
+      fragmentId: target.fragmentId,
+      fragmentIndex: target.fragmentIndex,
+      address: target.address,
+      face: 'top',
+      worldPoint,
+    };
+  }
+  return {
+    kind: 'node',
+    id,
+    geometryRevision,
+    containerId: target.containerId,
+    fragmentId: target.fragmentId,
+    fragmentIndex: target.fragmentIndex,
+    address: target.address,
+    worldPoint,
+  };
 }
 
 function withNeighbor(scene: PlacedScene, id = 'x'): PlacedScene {
@@ -62,9 +91,9 @@ function withoutNode(scene: PlacedScene, id: string): PlacedScene {
   };
 }
 
-it('rejects original hits after scene replacement even when the row address still matches', () => {
+it('rejects stale hits (including clones) after scene replacement with a new geometryRevision', () => {
   const scene = sampleScene();
-  const before = packScene(scene);
+  const before = packScene(scene, { geometryRevision: 0 });
   const moved = packScene(
     {
       ...scene,
@@ -81,18 +110,27 @@ it('rejects original hits after scene replacement even when the row address stil
     return pick({ snapshot, index: buildSpatialIndex(snapshot), world, camera, xCss: x, yCss: y });
   };
   const oldHit = clickAt(before, 0.5, 0.5);
+  const oldHitClone = structuredClone(oldHit);
   const oldBackground = clickAt(before, -1, -1);
   const replacement = clickAt(moved, 2, 0.5);
-  expect(oldHit).toMatchObject({ kind: 'node', id: 'a', address: { row: 0 } });
-  expect(replacement).toMatchObject({ kind: 'node', id: 'a', address: { row: 0 } });
+  expect(oldHit).toMatchObject({ kind: 'node', id: 'a', geometryRevision: 0, address: { row: 0 } });
+  expect(replacement).toMatchObject({
+    kind: 'node',
+    id: 'a',
+    geometryRevision: 1,
+    address: { row: 0 },
+  });
   expect(clickAt(moved, 0.5, 0.5).kind).toBe('container');
-  expect(oldBackground.kind).toBe('background');
+  expect(oldBackground).toMatchObject({ kind: 'background', geometryRevision: 0 });
 
   const onBackgroundClick = vi.fn();
   const controller = createInteractionController({ snapshot: before, onBackgroundClick });
   controller.setScene(moved);
   expect(() => controller.applyHoverHit(oldHit)).toThrow(RangeError);
   expect(() => controller.applyClickHit(oldHit)).toThrow(RangeError);
+  expect(() => controller.applyHoverHit(oldHitClone)).toThrow(RangeError);
+  expect(() => controller.applyClickHit(oldHitClone)).toThrow(RangeError);
+  expect(() => controller.applyClickHit({ ...oldHit })).toThrow(RangeError);
   expect(controller.hoveredId).toBeNull();
   expect(controller.selection).toEqual([]);
   controller.applyClickHit(replacement);
@@ -102,25 +140,30 @@ it('rejects original hits after scene replacement even when the row address stil
   expect(onBackgroundClick).not.toHaveBeenCalled();
 });
 
-it('applies uncontrolled hover, selection modes, and background clicks in order', () => {
+it('applies uncontrolled hover, selection modes, container hits, clearSelection and background clicks in order', () => {
   const order: string[] = [];
   const onHoverChange = vi.fn<(event: HoverChangeEvent) => void>();
   const onSelectionChange = vi.fn((event: SelectionChangeEvent) => {
     order.push(`selection:${event.mode}`);
   });
   const onBackgroundClick = vi.fn((event: BackgroundClickEvent) => {
-    order.push(`background:${event.clearRequested}`);
+    order.push(`background:${event.clearRequested}:${event.source}`);
   });
+  const onFocusChange = vi.fn<(event: FocusChangeEvent) => void>();
   const invalidate = vi.fn();
+  const snapshot = packScene(sampleScene());
+  const background = backgroundFor(snapshot);
   const controller = createInteractionController({
-    snapshot: packScene(sampleScene()),
+    snapshot,
     onHoverChange,
     onSelectionChange,
     onBackgroundClick,
+    onFocusChange,
     invalidate,
   });
   const a = hitFor(controller, 'a');
   const b = hitFor(controller, 'b');
+  const rootHit = hitFor(controller, 'root');
   controller.applyHoverHit(a);
   const once = controller.getHighlights();
   controller.applyHoverHit(a);
@@ -128,11 +171,33 @@ it('applies uncontrolled hover, selection modes, and background clicks in order'
   expect(controller.highlightRevision).toBe(1);
   expect(invalidate).toHaveBeenCalledTimes(1);
 
+  controller.applyHoverHit(rootHit);
+  expect(controller.hoveredId).toBe('root');
+  expect(onHoverChange.mock.lastCall?.[0]).toMatchObject({
+    previousId: 'a',
+    previous: { kind: 'node', id: 'a' },
+    next: { kind: 'container', id: 'root', fragmentIds: ['ground'] },
+    hit: rootHit,
+    source: 'pointer',
+  });
+  controller.applyClickHit(rootHit);
+  expect(controller.selection).toEqual(['root']);
+  expect(onSelectionChange.mock.lastCall?.[0].hit).toBe(rootHit);
+  controller.setHover(null);
+  expect(controller.hoveredId).toBeNull();
+  expect(onHoverChange.mock.lastCall?.[0]).toMatchObject({
+    previousId: 'root',
+    next: null,
+    hit: null,
+    source: 'programmatic',
+  });
+
+  controller.applyHoverHit(a);
   controller.applyHoverHit(background);
   expect(controller.hoveredId).toBeNull();
   expect(onHoverChange.mock.lastCall?.[0]).toMatchObject({
     previousId: 'a',
-    current: null,
+    next: null,
     source: 'pointer',
   });
   expect(onHoverChange.mock.lastCall?.[0].hit).toBe(background);
@@ -141,34 +206,82 @@ it('applies uncontrolled hover, selection modes, and background clicks in order'
   expect(controller.getHighlights().map(({ id, roles }) => [id, roles])).toEqual([
     ['a', ['selected']],
   ]);
-  expect(onSelectionChange.mock.lastCall?.[0].target).toMatchObject({ kind: 'node', id: 'a' });
+  expect(onSelectionChange.mock.lastCall?.[0]).toMatchObject({
+    target: { kind: 'node', id: 'a' },
+    hit: a,
+  });
   controller.applyClickHit(b, 'toggle');
+  expect(controller.selection).toEqual(['a', 'b']);
+  controller.applyClickHit(b, 'toggle');
+  expect(controller.selection).toEqual(['a']);
+  controller.applyClickHit(b, 'add');
   expect(controller.selection).toEqual(['a', 'b']);
   controller.applyClickHit(b, 'add');
   expect(controller.selection).toEqual(['a', 'b']);
   controller.select('a', 'remove');
   expect(controller.selection).toEqual(['b']);
+  // Removing an unselected ID is a no-op (must not add).
+  controller.select('a', 'remove');
+  expect(controller.selection).toEqual(['b']);
+  expect(onSelectionChange.mock.lastCall?.[0].hit).toBeNull();
+  controller.clearSelection();
+  expect(controller.selection).toEqual([]);
+  expect(onSelectionChange.mock.lastCall?.[0]).toEqual({
+    previous: ['b'],
+    next: [],
+    target: null,
+    hit: null,
+    mode: 'replace',
+    source: 'programmatic',
+  });
+  // No-op clearSelection when already empty.
+  const callsBeforeEmptyClear = onSelectionChange.mock.calls.length;
+  controller.clearSelection();
+  expect(onSelectionChange.mock.calls.length).toBe(callsBeforeEmptyClear);
+
   controller.applyClickHit(a);
   expect(controller.selection).toEqual(['a']);
   controller.applyClickHit(background, 'toggle');
   expect(controller.selection).toEqual(['a']);
   controller.applyClickHit(background);
   expect(controller.selection).toEqual([]);
-  controller.applyClickHit(background);
+  controller.applyClickHit(background, 'replace', 'keyboard');
   expect(order).toEqual([
     'selection:replace',
+    'selection:replace',
     'selection:toggle',
+    'selection:toggle',
+    'selection:add',
     'selection:remove',
     'selection:replace',
-    'background:false',
     'selection:replace',
-    'background:true',
-    'background:false',
+    'background:false:pointer',
+    'selection:replace',
+    'background:true:pointer',
+    'background:false:keyboard',
   ]);
   expect(onBackgroundClick.mock.calls[1]?.[0]).toEqual({
     previousSelection: ['a'],
     clearRequested: true,
     worldPoint,
+    source: 'pointer',
+  });
+  expect(Object.isFrozen(onBackgroundClick.mock.calls[1]?.[0].worldPoint)).toBe(true);
+
+  controller.setFocus('a');
+  controller.setFocus('a');
+  expect(onFocusChange).toHaveBeenCalledTimes(1);
+  expect(onFocusChange.mock.lastCall?.[0]).toMatchObject({
+    previous: null,
+    next: { kind: 'node', id: 'a' },
+    source: 'programmatic',
+  });
+  controller.setFocus(null);
+  expect(onFocusChange).toHaveBeenCalledTimes(2);
+  expect(onFocusChange.mock.lastCall?.[0]).toMatchObject({
+    previous: { kind: 'node', id: 'a' },
+    next: null,
+    source: 'programmatic',
   });
 });
 
@@ -177,9 +290,11 @@ it('treats controlled changes as requests and observes invisible changes without
   const onHoverChange = vi.fn<(event: HoverChangeEvent) => void>();
   const invalidate = vi.fn();
   const subscribe = vi.fn();
+  const snapshot = packScene(sampleScene());
+  const background = backgroundFor(snapshot);
   const providedSelection = ['a', 'a'];
   const controller = createInteractionController({
-    snapshot: packScene(sampleScene()),
+    snapshot,
     selection: providedSelection,
     hover: 'missing',
     onSelectionChange,
@@ -195,19 +310,29 @@ it('treats controlled changes as requests and observes invisible changes without
   expect(controller.selectionControlled).toBe(true);
   expect(controller.hoverControlled).toBe(true);
 
-  controller.applyClickHit(hitFor(controller, 'b'));
+  const bHit = hitFor(controller, 'b');
+  controller.applyClickHit(bHit);
   expect(onSelectionChange.mock.lastCall?.[0]).toMatchObject({
     previous: ['a'],
     next: ['b'],
+    hit: bHit,
     mode: 'replace',
     source: 'pointer',
+  });
+  controller.clearSelection('keyboard');
+  expect(onSelectionChange.mock.lastCall?.[0]).toEqual({
+    previous: ['a'],
+    next: [],
+    target: null,
+    hit: null,
+    mode: 'replace',
+    source: 'keyboard',
   });
   controller.applyHoverHit(background);
   expect(onHoverChange).toHaveBeenCalledExactlyOnceWith({
     previousId: 'missing',
-    currentId: null,
     previous: null,
-    current: null,
+    next: null,
     hit: background,
     source: 'pointer',
   });
@@ -220,6 +345,7 @@ it('treats controlled changes as requests and observes invisible changes without
   controller.sync({ selection: ['b'], hover: null });
   const syncedSelection = controller.selection;
   const syncedHighlights = controller.getHighlights();
+  controller.sync({ selection: syncedSelection, hover: null });
   controller.sync({ selection: ['b', 'b'], hover: null });
   expect(controller.selection).toBe(syncedSelection);
   expect(controller.getHighlights()).toBe(syncedHighlights);
@@ -236,14 +362,16 @@ it('treats controlled changes as requests and observes invisible changes without
   expect(controller.highlightRevision).toBe(invisibleRevision);
   expect(invalidate).toHaveBeenCalledTimes(2);
   expect(subscribe).toHaveBeenCalledTimes(3);
-  expect(onSelectionChange).toHaveBeenCalledTimes(1);
+  expect(onSelectionChange).toHaveBeenCalledTimes(2);
   expect(onHoverChange).toHaveBeenCalledTimes(1);
 });
 
 it('services synchronous controlled commits before a background callback that throws', () => {
   const order: string[] = [];
+  const snapshot = packScene(sampleScene());
+  const background = backgroundFor(snapshot);
   const controller = createInteractionController({
-    snapshot: packScene(sampleScene()),
+    snapshot,
     selection: ['a'],
     invalidate: () => order.push('invalidate'),
     onSelectionChange(event) {
@@ -255,6 +383,7 @@ it('services synchronous controlled commits before a background callback that th
       expect(controller.selection).toEqual([]);
       expect(event.previousSelection).toEqual(['a']);
       expect(event.clearRequested).toBe(true);
+      expect(event.source).toBe('pointer');
       throw new Error('host failure');
     },
   });
@@ -333,10 +462,10 @@ it('supports independent ownership for selection and hover at pointer rates', ()
   reverse.applyClickHit(b);
   expect(reverse.hoveredId).toBeNull();
   expect(reverse.selection).toEqual(['b']);
-  expect(onHoverChange.mock.lastCall?.[0].currentId).toBe('b');
+  expect(onHoverChange.mock.lastCall?.[0].next?.id).toBe('b');
 });
 
-it('refreshes subscribers when scene metadata changes with stable highlights', () => {
+it('refreshes subscribers when scene metadata changes with stable highlights and invalidates when highlighted geometry moves', () => {
   const scene = sampleScene();
   const invalidate = vi.fn();
   const listener = vi.fn();
@@ -355,6 +484,36 @@ it('refreshes subscribers when scene metadata changes with stable highlights', (
   expect(invalidate).not.toHaveBeenCalled();
   controller.setScene(controller.snapshot);
   expect(listener).toHaveBeenCalledTimes(1);
+
+  // Moving a highlighted target must advance highlightRevision and invalidate.
+  controller.setScene(
+    packScene(
+      {
+        ...scene,
+        placements: scene.placements.map((p) => (p.entityId === 'a' ? { ...p, u: 1.5 } : p)),
+      },
+      { geometryRevision: 8 },
+    ),
+  );
+  expect(controller.highlightRevision).toBe(revision + 1);
+  expect(invalidate).toHaveBeenCalledTimes(1);
+  expect(controller.getHighlights()[0]?.bounds.minU).toBe(1.5);
+
+  // Changing landmarkKind on a highlighted landmark must also invalidate.
+  controller.setFocus('b');
+  invalidate.mockClear();
+  const landmarkRev = controller.highlightRevision;
+  controller.setScene(
+    packScene(
+      {
+        ...scene,
+        landmarks: scene.landmarks.map((l) => ({ ...l, kind: 'beacon' })),
+      },
+      { geometryRevision: 9 },
+    ),
+  );
+  expect(controller.highlightRevision).toBe(landmarkRev + 1);
+  expect(invalidate).toHaveBeenCalledTimes(1);
 });
 
 it('sanitizes removed targets and emits captured previous targets after snapshot transfer', () => {
@@ -396,10 +555,11 @@ it('sanitizes removed targets and emits captured previous targets after snapshot
     source: 'scene',
     mode: 'remove',
     target: null,
+    hit: null,
   });
   expect(onFocusChange.mock.lastCall?.[0]).toMatchObject({
     previous: { kind: 'node', id: 'a' },
-    current: null,
+    next: null,
     source: 'scene',
   });
 });
@@ -428,54 +588,95 @@ it('retains controlled IDs across scene replacement and refreshes resolved targe
   controller.setHover('b');
   expect(onHoverChange.mock.lastCall?.[0]).toMatchObject({
     previous: { kind: 'node', id: 'a' },
-    current: { kind: 'landmark', id: 'b' },
+    next: { kind: 'landmark', id: 'b' },
   });
 });
 
-it('merges roles in render order and uses exact world and ground bounds', () => {
-  const scene = sampleScene();
+it('merges roles in deterministic render order and exposes exact Float64 bounds on targets and highlights', () => {
+  const base = sampleScene();
   const snapshot = packScene({
-    ...scene,
+    ...base,
     origin: { u: 1e6, v: 1e6 },
-    nodes: [{ id: 'a', containerId: 'root', footprint: [2 ** 24 + 3, 1] }],
-    placements: scene.placements.map((placement) => ({
-      ...placement,
-      u: 1e6 + placement.u,
-      v: 1e6 + placement.v,
-      heightEnvelope: placement.entityId === 'a' ? 6 : placement.heightEnvelope,
-    })),
-    fragments: scene.fragments.map((fragment) => ({ ...fragment, u: 1e6, v: 1e6 })),
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'sub', parentId: 'root' },
+    ],
+    fragments: [
+      { ...base.fragments[0]!, u: 1e6, v: 1e6 },
+      {
+        fragmentId: 'ground-sub',
+        role: 'primary',
+        logicalContainerId: 'sub',
+        spatialHostId: 'root',
+        u: 1e6 + 0.5,
+        v: 1e6 + 0.5,
+        spanU: 1,
+        spanV: 1,
+      },
+    ],
+    nodes: [
+      { id: 'a', containerId: 'root', footprint: [2 ** 24 + 3, 1] },
+      { id: 'a2', containerId: 'root', footprint: [1, 1] },
+    ],
+    landmarks: [
+      ...base.landmarks,
+      { id: 'b2', containerId: 'root', kind: 'marker', footprint: [1, 1] },
+    ],
+    placements: [
+      ...base.placements.map((placement) => ({
+        ...placement,
+        u: 1e6 + placement.u,
+        v: 1e6 + placement.v,
+        heightEnvelope: placement.entityId === 'a' ? 6 : placement.heightEnvelope,
+      })),
+      { entityId: 'a2', fragmentId: 'ground', u: 1e6 + 1, v: 1e6, baseZ: 0, heightEnvelope: 1 },
+      { entityId: 'b2', fragmentId: 'ground', u: 1e6 + 2, v: 1e6, baseZ: 0, heightEnvelope: 1 },
+    ],
     edges: [],
     routes: [],
   });
   const invalidate = vi.fn();
   const controller = createInteractionController({
     snapshot,
-    selection: ['root', 'b', 'a'],
+    selection: ['sub', 'root', 'b2', 'b', 'a2', 'a'],
     defaultHover: 'a',
     invalidate,
   });
   controller.setFocus('a');
   const highlights = controller.getHighlights();
-  const a = highlights.find(({ id }) => id === 'a')!;
-  expect(a).toMatchObject({
+  // Deterministic order: chunk ascending, nodes before landmarks within a chunk, row ascending, then containers.
+  expect(highlights.map((h) => h.id)).toEqual(['b', 'a', 'a2', 'b2', 'root', 'sub']);
+  const expectedABounds = {
+    minU: 1e6,
+    minV: 1e6,
+    minZ: 0,
+    maxU: 1e6 + (2 ** 24 + 3),
+    maxV: 1e6 + 1,
+    maxHeightZ: 6,
+  };
+  const expectedRootBounds = {
+    minU: 1e6,
+    minV: 1e6,
+    minZ: 0,
+    maxU: 1e6 + 2,
+    maxV: 1e6 + 2,
+    maxHeightZ: 0,
+  };
+  expect(highlights[1]).toMatchObject({
     kind: 'node',
+    id: 'a',
     roles: ['selected', 'hovered', 'focused'],
-    bounds: {
-      minU: 1e6,
-      minV: 1e6,
-      minZ: 0,
-      maxU: 1e6 + (2 ** 24 + 3),
-      maxV: 1e6 + 1,
-      maxHeightZ: 6,
-    },
+    bounds: expectedABounds,
   });
-  expect(highlights.at(-1)).toMatchObject({
+  expect(highlights[4]).toMatchObject({
     kind: 'container',
     id: 'root',
     fragmentIndices: [0],
-    bounds: { minU: 1e6, minV: 1e6, minZ: 0, maxU: 1e6 + 2, maxV: 1e6 + 2, maxHeightZ: 0 },
+    bounds: expectedRootBounds,
   });
+  expect(controller.getTarget('a')?.bounds).toEqual(expectedABounds);
+  expect(controller.getTarget('root')?.bounds).toEqual(expectedRootBounds);
+  expect(Object.isFrozen(controller.getTarget('a')?.bounds)).toBe(true);
   expect(Object.isFrozen(highlights)).toBe(true);
   for (const target of highlights) {
     expect(Object.isFrozen(target)).toBe(true);
@@ -483,10 +684,38 @@ it('merges roles in render order and uses exact world and ground bounds', () => 
     expect(Object.isFrozen(target.bounds)).toBe(true);
   }
   const revision = controller.highlightRevision;
-  controller.sync({ selection: ['b', 'a', 'root'] });
+  controller.sync({ selection: ['b', 'a', 'a2', 'b2', 'root', 'sub'] });
   expect(controller.highlightRevision).toBe(revision);
   expect(controller.getHighlights()).toBe(highlights);
   expect(invalidate).toHaveBeenCalledTimes(1);
+});
+
+it('patches hover and focus highlights incrementally with large selections', () => {
+  const snapshot = packScene(buildFlatScene({ nodeCount: 5_000 }));
+  const allNodes = snapshot.nodes.map((n) => n.id);
+  const controller = createInteractionController({ snapshot, defaultSelection: allNodes });
+  const initialHighlights = controller.getHighlights();
+  expect(initialHighlights).toHaveLength(5_000);
+  const untouchedBefore = initialHighlights[2_500]!;
+
+  // Warmup + measure 200 hover transitions across a 5,000-node selection.
+  for (let i = 0; i < 40; i++) {
+    controller.setHover(allNodes[i]!);
+  }
+  const before = performance.now();
+  for (let i = 0; i < 200; i++) {
+    controller.setHover(allNodes[i % 100]!);
+  }
+  const elapsed = performance.now() - before;
+  const afterHighlights = controller.getHighlights();
+  expect(afterHighlights).toHaveLength(5_000);
+  // Unchanged selected targets reuse their exact frozen object instances.
+  expect(afterHighlights[2_500]).toBe(untouchedBefore);
+  expect(afterHighlights.find((h) => h.id === allNodes[99])?.roles).toEqual([
+    'selected',
+    'hovered',
+  ]);
+  expect(elapsed).toBeLessThan(100);
 });
 
 it('validates runtime arguments and scene geometry without a partial commit', () => {
@@ -525,16 +754,20 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
   controller.subscribe(listener);
   const a = hitFor(controller, 'a');
   const b = hitFor(controller, 'b');
+  const root = hitFor(controller, 'root');
   const badHits: unknown[] = [
     null,
     { ...a, worldPoint: null },
     { ...a, address: null },
     { ...a, containerId: 'wrong' },
     { ...a, face: 'left' },
+    { ...a, geometryRevision: 99 },
     { ...b, kind: 'node' },
     { ...b, landmarkKind: 'wrong' },
-    { ...hitFor(controller, 'root'), fragmentIndex: -1 },
-    { kind: 'background', worldPoint: { ...worldPoint, z: -1 } },
+    { ...root, fragmentIndex: -1 },
+    { ...root, fragmentId: 'wrong' },
+    { kind: 'background', geometryRevision: 0, worldPoint: { ...worldPoint, z: -1 } },
+    { kind: 'background', geometryRevision: 1, worldPoint },
   ];
   for (const hit of badHits) {
     expect(() => controller.applyHoverHit(hit as PickResult)).toThrow(RangeError);
@@ -554,6 +787,7 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
     controller.sync({ selection: ['a'], hover: 123 } as unknown as ControlledInteractionState),
   ).toThrow(RangeError);
   expect(() => controller.select('a', 'invalid' as never)).toThrow(RangeError);
+  expect(() => controller.clearSelection('invalid' as never)).toThrow(RangeError);
   expect(() => controller.setFocus('unknown')).toThrow(RangeError);
   expect(() => controller.setHover(null, 'invalid' as never)).toThrow(RangeError);
   expect(controller.selection).toBe(before);
@@ -606,5 +840,6 @@ it('accepts prototype-like IDs and exposes frozen target descriptors', () => {
   }
   expect(Object.isFrozen(container.fragmentIds)).toBe(true);
   expect(Object.isFrozen(container.fragmentIndices)).toBe(true);
+  expect(Object.isFrozen(container.bounds)).toBe(true);
   expect(controller.getTarget('toString')).toBeNull();
 });

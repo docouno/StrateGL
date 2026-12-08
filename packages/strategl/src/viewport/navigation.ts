@@ -1,9 +1,6 @@
-import { acceptsSurfaceKey, pathHasControl } from './surface-events.js';
+import { acceptsSurfaceKey, pathHasControl, type Surface } from './surface-events.js';
 import { observeSurfaceSize } from './surface-size.js';
 import type { ViewportCamera } from './camera.js';
-
-// Resolve the host type in the consumer's environment, including ES-only projects.
-type Surface = typeof globalThis extends { HTMLElement: { prototype: infer E } } ? E : never;
 
 interface Contact {
   id: number;

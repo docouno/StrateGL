@@ -1,11 +1,11 @@
 import { expect, it, vi } from 'vitest';
 import { pick, type PickQuery } from '../src/interaction/pick.js';
 import { buildFlatScene } from '../src/layout/flat-scene.js';
-import { openSnapshot } from '../src/layout/handle.js';
+import { getTransferList, openSnapshot } from '../src/layout/handle.js';
 import type { Attributes, Footprint, PlacedScene, Point } from '../src/layout/model.js';
 import { packScene } from '../src/layout/pack.js';
 import type { Bounds } from '../src/layout/snapshot.js';
-import { buildSpatialIndex, getSpatialIndexTransferList } from '../src/layout/spatial-index.js';
+import { buildSpatialIndex } from '../src/layout/spatial-index.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import { ISO_HEIGHT, type ViewMode } from '../src/viewport/geometry.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -136,12 +136,14 @@ it('picks the nearest visible roof or side of a 3×2 landmark crossing an owner 
       kind: 'landmark',
       landmarkKind: 'marker',
       id: 'front',
+      geometryRevision: 7,
       face,
       containerId: 'root',
       fragmentId: 'floor-root',
       fragmentIndex: 0,
       address: { chunk: owner, row: 0, kind: 'landmarks' },
     });
+    expect(Object.isFrozen(hit.worldPoint)).toBe(true);
     expect(hit.worldPoint.u).toBeCloseTo(LARGE.u + u, 8);
     expect(hit.worldPoint.v).toBeCloseTo(LARGE.v + v, 8);
     expect(hit.worldPoint.z).toBeCloseTo(z, 8);
@@ -214,30 +216,71 @@ it('picks flat Assemblies at the stored base height and ignores base height in p
   expect(ground).toMatchObject({
     kind: 'node',
     id: 'ground-flat',
+    geometryRevision: 7,
     worldPoint: { z: 0 },
-    face: 'top',
   });
+  expect('face' in ground && ground.face !== undefined).toBe(false);
   const raised = pick({ ...f, ...projected(f.camera, u + 5.75, v + 7, 4) });
   expect(raised).toMatchObject({
     kind: 'node',
     id: 'raised-flat',
+    geometryRevision: 7,
     worldPoint: { z: 4 },
-    face: 'top',
   });
+  expect('face' in raised && raised.face !== undefined).toBe(false);
 
   f.camera.setViewMode('plan');
   const resolve = vi.fn(f.world.resolve.bind(f.world));
   const plan = { ...f, world: { ...f.world, resolve } };
-  expect(pick({ ...plan, ...projected(f.camera, u + 6.5, v + 7.5, 4) })).toMatchObject({
+  const planHit = pick({ ...plan, ...projected(f.camera, u + 6.5, v + 7.5, 4) });
+  expect(planHit).toMatchObject({
     kind: 'node',
     id: 'raised-flat',
+    geometryRevision: 7,
     worldPoint: { z: 0 },
-    face: 'top',
   });
+  expect('face' in planHit && planHit.face !== undefined).toBe(false);
   expect(pick({ ...plan, ...projected(f.camera, u + 6.5 + 2 ** -18, v + 7.5, 4) })).toMatchObject({
     kind: 'container',
+    geometryRevision: 7,
   });
   expect(resolve).not.toHaveBeenCalled();
+});
+
+it('matches fast-path silhouette resolution identically with wrapped WorldPack.resolve', () => {
+  const boxes: readonly AssemblyBox[] = [
+    { min: [0, 0.75, 0], max: [0.25, 1, 0.75], material: 'structure' },
+    { min: [0, 0, 0.75], max: [1, 1, 1], material: 'structure' },
+  ];
+  const f = fixture(
+    placed(
+      [
+        { id: 'prism', u: 2, v: 2, height: 3, attributes: { metric: 0.7 } },
+        { id: 'flat', u: 5, v: 5, baseZ: 2, height: 3, attributes: { height: 0 } },
+        { id: 'kit', u: 2, v: 2, height: 2, landmarkKind: 'canopy' },
+      ],
+      LARGE,
+    ),
+    'isometric',
+    testWorld(boxes),
+  );
+  const wrapped: CompiledWorldPack = {
+    ...f.world,
+    resolve: (request) => f.world.resolve(request),
+  };
+  for (const detail of ['full', 'coarse'] as const) {
+    for (const [u, v, z] of [
+      [2.5, 2.5, 1.5],
+      [2.5, 2.5, 2],
+      [2.1, 2.9, 1],
+      [5.5, 5.5, 2],
+    ] as const) {
+      const screen = projected(f.camera, LARGE.u + u, LARGE.v + v, z);
+      expect(pick({ ...f, ...screen, detail })).toEqual(
+        pick({ ...f, world: wrapped, ...screen, detail }),
+      );
+    }
+  }
 });
 
 it.each(['isometric', 'plan'] as const)(
@@ -359,14 +402,23 @@ it('uses exact fragment extents and the deepest spatial host before background',
 });
 
 it.each(['isometric', 'plan'] as const)(
-  'orders depth ties in %s by chunk, table, and original row',
+  'orders depth ties in %s by chunk, table, and original row even when losers visit first',
   (mode) => {
+    // Larger envelopes force neighbor/landmark/second to pop ahead of first on the
+    // isometric depth heap/stack while attributes keep all actual tops at z = 1.
     const f = fixture(
       placed([
-        { id: 'landmark', u: 15, v: 1, landmarkKind: 'plaque' },
-        { id: 'first', u: 15, v: 1 },
-        { id: 'second', u: 15, v: 1 },
-        { id: 'neighbor', u: 16, v: 1 },
+        {
+          id: 'landmark',
+          u: 15,
+          v: 1,
+          height: 3,
+          landmarkKind: 'plaque',
+          attributes: { height: 1 / 3 },
+        },
+        { id: 'first', u: 15, v: 1, height: 1 },
+        { id: 'second', u: 15, v: 1, height: 4, attributes: { height: 0.25 } },
+        { id: 'neighbor', u: 16, v: 1, height: 5, attributes: { height: 0.2 } },
       ]),
       mode,
     );
@@ -374,6 +426,80 @@ it.each(['isometric', 'plan'] as const)(
     expect(hit).toMatchObject({ kind: 'node', id: 'first', address: { row: 0, kind: 'nodes' } });
   },
 );
+
+it('traverses multi-level fragment trees (>= 17 fragments) and breaks equal-depth ties by highest index', () => {
+  const containers = [
+    { id: 'root', parentId: null },
+    ...Array.from({ length: 24 }, (_, i) => ({ id: `c${i}`, parentId: 'root' })),
+  ];
+  const fragments = [
+    {
+      fragmentId: 'f-root',
+      logicalContainerId: 'root',
+      spatialHostId: 'root',
+      role: 'primary' as const,
+      u: LARGE.u,
+      v: LARGE.v,
+      spanU: 100,
+      spanV: 100,
+    },
+    ...Array.from({ length: 22 }, (_, i) => ({
+      fragmentId: `f-${i}`,
+      logicalContainerId: `c${i}`,
+      spatialHostId: 'root',
+      role: 'primary' as const,
+      u: LARGE.u + (i % 5) * 18,
+      v: LARGE.v + Math.floor(i / 5) * 18,
+      spanU: 10,
+      spanV: 10,
+    })),
+    // Two overlapping equal-depth fragments at (LARGE.u + 40, LARGE.v + 40); higher index (c23) wins.
+    {
+      fragmentId: 'f-22',
+      logicalContainerId: 'c22',
+      spatialHostId: 'root',
+      role: 'primary' as const,
+      u: LARGE.u + 40,
+      v: LARGE.v + 40,
+      spanU: 8,
+      spanV: 8,
+    },
+    {
+      fragmentId: 'f-23',
+      logicalContainerId: 'c23',
+      spatialHostId: 'root',
+      role: 'primary' as const,
+      u: LARGE.u + 42,
+      v: LARGE.v + 42,
+      spanU: 8,
+      spanV: 8,
+    },
+  ];
+  const f = fixture(
+    {
+      origin: LARGE,
+      containers,
+      fragments,
+      nodes: [],
+      landmarks: [],
+      placements: [],
+      corridors: [],
+      routes: [],
+      edges: [],
+    },
+    'plan',
+  );
+  expect(pick({ ...f, ...projected(f.camera, LARGE.u + 44, LARGE.v + 44, 0) })).toMatchObject({
+    kind: 'container',
+    id: 'c23',
+    fragmentIndex: 24,
+  });
+  expect(pick({ ...f, ...projected(f.camera, LARGE.u + 41, LARGE.v + 41, 0) })).toMatchObject({
+    kind: 'container',
+    id: 'c22',
+    fragmentIndex: 23,
+  });
+});
 
 it('picks current silhouette stages after patching attributes in the same indexed snapshot', () => {
   const f = fixture(
@@ -403,7 +529,11 @@ it('validates input on zero viewports and protects typed-array reads on visited 
   );
   const query = { ...f, ...projected(f.camera, 17.5, 17.5, 0) };
   const zero = { ...query, camera: { ...f.camera, widthCss: 0 } };
-  expect(pick(zero)).toEqual({ kind: 'background', worldPoint: { u: 0, v: 0, z: 0 } });
+  expect(pick(zero)).toEqual({
+    kind: 'background',
+    geometryRevision: 7,
+    worldPoint: { u: 0, v: 0, z: 0 },
+  });
   expect(() => pick({ ...zero, xCss: NaN })).toThrow(RangeError);
   expect(() => pick({ ...zero, detail: 'tiny' } as unknown as PickQuery)).toThrow(RangeError);
   expect(() => pick({ ...zero, world: null } as unknown as PickQuery)).toThrow(RangeError);
@@ -434,12 +564,20 @@ it('validates input on zero viewports and protects typed-array reads on visited 
   later.nodes.entityIndex[0] = 0xffffffff;
   expect(() => pick({ ...query, snapshot: changed })).toThrow(RangeError);
   later.nodes.entityIndex[0] = savedEntity;
+  const savedNode = changed.nodes[savedEntity]!;
+  (changed.nodes as unknown[])[savedEntity] = null;
+  expect(() => pick({ ...query, snapshot: changed })).toThrow(RangeError);
+  (changed.nodes as unknown[])[savedEntity] = savedNode;
+  const savedU = later.nodes.u;
+  (later.nodes as unknown as { u: unknown }).u = [1];
+  expect(() => pick({ ...query, snapshot: changed })).toThrow(RangeError);
+  (later.nodes as unknown as { u: Float32Array }).u = savedU;
   later.nodes.fragmentIndex[0] = f.snapshot.fragments.length;
   expect(() => pick({ ...query, snapshot: changed })).toThrow(RangeError);
   structuredClone(later.nodes.u, { transfer: [later.nodes.u.buffer] });
   expect(() => pick({ ...query, snapshot: changed })).toThrow(RangeError);
 
-  const received = structuredClone(f.index, { transfer: getSpatialIndexTransferList(f.index) });
+  const received = structuredClone(f.index, { transfer: getTransferList(f.index) });
   expect(() => pick(zero)).toThrow(RangeError);
   expect(pick({ ...query, index: received })).toMatchObject({ kind: 'node', id: 'b' });
 });
@@ -520,7 +658,32 @@ it.each(['ascending', 'descending', 'hilbert', 'chunks'])(
   },
 );
 
-it('keeps p95 pick time below 0.5 ms on sparse and overlapping 10,000-node scenes', () => {
+it('drains multi-step chunk candidate heap past foreground misses to reach the true winner', () => {
+  // 25 chunks along the isometric ray: chunks 5..24 have height: 0 (miss at ray z)
+  // while chunk 4 holds the true hit, forcing 20+ heap pops with multi-level sift-down.
+  const objects: Item[] = Array.from({ length: 25 }, (_, i) => ({
+    id: `chunk-${i}`,
+    u: i * 16,
+    v: i * 16,
+    baseZ: (i * 16) / ISO_HEIGHT,
+    height: 1,
+    attributes: i > 4 ? { height: 0 } : {},
+  }));
+  const f = fixture(placed(objects, LARGE));
+  const target = objects[4]!;
+  const result = pick({
+    ...f,
+    ...projected(
+      f.camera,
+      LARGE.u + target.u + 0.5,
+      LARGE.v + target.v + 0.5,
+      Math.fround(target.baseZ!) + 0.5,
+    ),
+  });
+  expect(result).toMatchObject({ kind: 'node', id: 'chunk-4' });
+});
+
+it('keeps p95 pick time below 0.5 ms on sparse, dense, stage-1, and miss 10,000-node scenes', () => {
   const dense = Array.from({ length: 10_000 }, (_, i): Item => {
     const u = (i % 100) / 8;
     const v = Math.floor(i / 100) / 8;
@@ -533,13 +696,51 @@ it('keeps p95 pick time below 0.5 ms on sparse and overlapping 10,000-node scene
       attributes: { metric: 1 },
     };
   });
+  const stage1Overlap = Array.from({ length: 10_000 }, (_, i): Item => ({
+    id: `stage1-${i}`,
+    u: (i % 100) * 0.25,
+    v: Math.floor(i / 100) * 0.25,
+    height: 3,
+    footprint: i % 4 === 0 ? [3, 2] : [1, 1],
+    attributes: { metric: 0 },
+  }));
+  const stage1Gaps = Array.from({ length: 10_000 }, (_, i): Item => ({
+    id: `gap-${i}`,
+    u: (i % 100) * 3,
+    v: Math.floor(i / 100) * 3,
+    height: 3,
+    footprint: [1, 1],
+    attributes: { metric: 0 },
+  }));
   const scenes = [
-    { name: 'sparse', scene: buildFlatScene({ nodeCount: 10_000, seed: 1, origin: LARGE }) },
-    { name: 'dense', scene: placed(dense, LARGE) },
+    {
+      name: 'sparse',
+      scene: buildFlatScene({ nodeCount: 10_000, seed: 1, origin: LARGE }),
+      expectHits: 'mostly' as const,
+      offset: [0.5, 0.5, 0] as const,
+    },
+    {
+      name: 'dense',
+      scene: placed(dense, LARGE),
+      expectHits: 'mostly' as const,
+      offset: [0.5, 0.5, 0] as const,
+    },
+    {
+      name: 'stage1-overlap',
+      scene: placed(stage1Overlap, LARGE),
+      expectHits: 'any' as const,
+      offset: [0.5, 0.5, 2.5] as const,
+    },
+    {
+      name: 'stage1-miss',
+      scene: placed(stage1Gaps, LARGE),
+      expectHits: 'none' as const,
+      offset: [1.2, 1.2, 0] as const,
+    },
   ];
   const sampleCount = 512;
   const world = compileWorldPack(Prisms);
-  for (const { name, scene } of scenes) {
+  for (const { name, scene, expectHits, offset } of scenes) {
     const f = fixture(scene, 'isometric', world);
     const bounds = f.snapshot.chunks.reduce<Bounds>(
       (bounds, chunk) => {
@@ -561,7 +762,12 @@ it('keeps p95 pick time below 0.5 ms on sparse and overlapping 10,000-node scene
       f.camera.fitBounds(bounds, { durationMs: 0, paddingCss: 8 });
       const points = Array.from({ length: sampleCount }, (_, sample) => {
         const item = scene.placements[(sample * 239) % scene.placements.length]!;
-        return { ...f, detail, ...projected(f.camera, item.u + 0.5, item.v + 0.5, 0) };
+        const z = mode === 'isometric' ? offset[2] : 0;
+        return {
+          ...f,
+          detail,
+          ...projected(f.camera, item.u + offset[0], item.v + offset[1], z),
+        };
       });
       for (const point of points) {
         pick(point);
@@ -574,7 +780,11 @@ it('keeps p95 pick time below 0.5 ms on sparse and overlapping 10,000-node scene
         elapsed[i] = performance.now() - before;
         hits += Number(result.kind === 'node');
       }
-      expect(hits).toBeGreaterThan(sampleCount / 2);
+      if (expectHits === 'mostly') {
+        expect(hits).toBeGreaterThan(sampleCount / 2);
+      } else if (expectHits === 'none') {
+        expect(hits).toBe(0);
+      }
       const p95 = elapsed.sort()[Math.ceil(sampleCount * 0.95) - 1]!;
       console.info(
         `pick p95 | ${name} | ${mode}/${detail} | ${p95.toFixed(3)} ms | ${hits}/${sampleCount} hits`,

@@ -1,4 +1,4 @@
-import { check, forEachDense, isPlainObject } from '../guards.js';
+import { check, forEachDense, isPlainObject, own } from '../guards.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
@@ -7,10 +7,12 @@ import {
   assertAttached,
   buildHighlights,
   buildTargetIndex,
+  patchHighlights,
   requireTarget,
   sameArray,
   sameHighlights,
   targetFor,
+  type HighlightState,
   type TargetIndex,
   validateHit,
 } from './target-index.js';
@@ -19,30 +21,42 @@ export type SelectionMode = 'replace' | 'toggle' | 'add' | 'remove';
 export type HighlightRole = 'selected' | 'hovered' | 'focused';
 export type InteractionSource = 'pointer' | 'keyboard' | 'programmatic' | 'scene';
 
-interface EntityAddress {
-  readonly id: string;
-  readonly containerId: string;
-  readonly fragmentId: string;
-  readonly fragmentIndex: number;
-  readonly address: RowAddress;
-}
-
 export type InteractionTarget =
-  | (EntityAddress & { readonly kind: 'node' })
-  | (EntityAddress & { readonly kind: 'landmark'; readonly landmarkKind: string })
+  | {
+      readonly kind: 'node';
+      readonly id: string;
+      readonly containerId: string;
+      readonly fragmentId: string;
+      readonly fragmentIndex: number;
+      readonly address: RowAddress;
+      /** World bounds of the static height envelope. */
+      readonly bounds: Readonly<Bounds>;
+    }
+  | {
+      readonly kind: 'landmark';
+      readonly id: string;
+      readonly landmarkKind: string;
+      readonly containerId: string;
+      readonly fragmentId: string;
+      readonly fragmentIndex: number;
+      readonly address: RowAddress;
+      /** World bounds of the static height envelope. */
+      readonly bounds: Readonly<Bounds>;
+    }
   | {
       readonly kind: 'container';
       readonly id: string;
       readonly parentId: string | null;
       readonly fragmentIds: readonly string[];
       readonly fragmentIndices: readonly number[];
+      /** Ground bounds covering the container's fragments at z = 0. */
+      readonly bounds: Readonly<Bounds>;
     };
 
 export interface HoverChangeEvent {
   readonly previousId: string | null;
-  readonly currentId: string | null;
   readonly previous: InteractionTarget | null;
-  readonly current: InteractionTarget | null;
+  readonly next: InteractionTarget | null;
   readonly hit: PickResult | null;
   readonly source: InteractionSource;
 }
@@ -51,40 +65,56 @@ export interface SelectionChangeEvent {
   readonly previous: readonly string[];
   readonly next: readonly string[];
   readonly target: InteractionTarget | null;
+  readonly hit: PickResult | null;
   readonly mode: SelectionMode;
   readonly source: InteractionSource;
 }
 
 export interface BackgroundClickEvent {
-  readonly worldPoint: WorldPoint;
+  readonly worldPoint: Readonly<WorldPoint>;
   readonly previousSelection: readonly string[];
   /** True when the click requested clearing a nonempty selection. */
   readonly clearRequested: boolean;
+  readonly source: InteractionSource;
 }
 
 export interface FocusChangeEvent {
   readonly previous: InteractionTarget | null;
-  readonly current: InteractionTarget | null;
+  readonly next: InteractionTarget | null;
   readonly source: InteractionSource;
 }
 
-interface Highlight {
-  readonly id: string;
-  /** A nonempty subset in selected, hovered, focused order. */
-  readonly roles: readonly HighlightRole[];
-  /** World bounds of the static height envelope, or ground bounds for a container. */
-  readonly bounds: Readonly<Bounds>;
-}
-
-interface EntityHighlight extends Highlight {
-  readonly fragmentIndex: number;
-  readonly address: RowAddress;
-}
-
 export type HighlightTarget =
-  | (EntityHighlight & { readonly kind: 'node' })
-  | (EntityHighlight & { readonly kind: 'landmark'; readonly landmarkKind: string })
-  | (Highlight & { readonly kind: 'container'; readonly fragmentIndices: readonly number[] });
+  | {
+      readonly kind: 'node';
+      readonly id: string;
+      /** A nonempty subset in selected, hovered, focused order. */
+      readonly roles: readonly HighlightRole[];
+      readonly fragmentIndex: number;
+      readonly address: RowAddress;
+      /** World bounds of the static height envelope. */
+      readonly bounds: Readonly<Bounds>;
+    }
+  | {
+      readonly kind: 'landmark';
+      readonly id: string;
+      readonly landmarkKind: string;
+      /** A nonempty subset in selected, hovered, focused order. */
+      readonly roles: readonly HighlightRole[];
+      readonly fragmentIndex: number;
+      readonly address: RowAddress;
+      /** World bounds of the static height envelope. */
+      readonly bounds: Readonly<Bounds>;
+    }
+  | {
+      readonly kind: 'container';
+      readonly id: string;
+      /** A nonempty subset in selected, hovered, focused order. */
+      readonly roles: readonly HighlightRole[];
+      readonly fragmentIndices: readonly number[];
+      /** Ground bounds covering the container's fragments at z = 0. */
+      readonly bounds: Readonly<Bounds>;
+    };
 
 export interface ControlledInteractionState {
   readonly selection?: readonly string[];
@@ -129,18 +159,20 @@ export interface InteractionController {
 }
 
 const EMPTY_SELECTION: readonly string[] = /* @__PURE__ */ Object.freeze([]);
+const EMPTY_SELECTION_SET: ReadonlySet<string> = /* @__PURE__ */ new Set();
 
-function own<T extends object, K extends keyof T>(input: T, key: K): T[K] | undefined {
-  return Object.hasOwn(input, key) ? input[key] : undefined;
-}
-
-function readSelection(input: unknown): readonly string[] {
-  const ids = new Set<string>();
+function readSelection(input: unknown): {
+  readonly ids: readonly string[];
+  readonly set: ReadonlySet<string>;
+} {
+  const set = new Set<string>();
   forEachDense(input, 'selection', (id) => {
     check(typeof id === 'string' && id.length > 0, 'Invalid selection ID');
-    ids.add(id);
+    set.add(id);
   });
-  return ids.size === 0 ? EMPTY_SELECTION : Object.freeze([...ids]);
+  return set.size === 0
+    ? { ids: EMPTY_SELECTION, set: EMPTY_SELECTION_SET }
+    : { ids: Object.freeze([...set]), set };
 }
 
 function validateHover(id: unknown): asserts id is string | null {
@@ -166,15 +198,21 @@ function validateMode(mode: SelectionMode): void {
 
 function selectId(
   selection: readonly string[],
+  selectedSet: ReadonlySet<string>,
   id: string,
   mode: SelectionMode,
 ): readonly string[] {
   if (mode === 'replace') {
     return selection.length === 1 && selection[0] === id ? selection : Object.freeze([id]);
   }
-  const contains = selection.includes(id);
+  const contains = selectedSet.has(id);
   if (contains) {
-    return mode === 'add' ? selection : Object.freeze(selection.filter((value) => value !== id));
+    if (mode === 'add') {
+      return selection;
+    }
+    return selection.length === 1
+      ? EMPTY_SELECTION
+      : Object.freeze(selection.filter((value) => value !== id));
   }
   return mode === 'remove' ? selection : Object.freeze([...selection, id]);
 }
@@ -213,8 +251,12 @@ export function createInteractionController(
 
   const initialSelection = ownedSelection !== undefined ? ownedSelection : defaultSelection;
   const initialHover = ownedHover !== undefined ? ownedHover : defaultHover;
-  let selection =
-    initialSelection === undefined ? EMPTY_SELECTION : readSelection(initialSelection);
+  const parsedSelection =
+    initialSelection === undefined
+      ? { ids: EMPTY_SELECTION, set: EMPTY_SELECTION_SET }
+      : readSelection(initialSelection);
+  let selection = parsedSelection.ids;
+  let selectionSet = parsedSelection.set;
   let hoveredId = initialHover === undefined ? null : initialHover;
   let focusedId: string | null = null;
   validateHover(hoveredId);
@@ -230,7 +272,7 @@ export function createInteractionController(
   }
   let hoveredTarget = targetFor(index, hoveredId);
   let focusedTarget: InteractionTarget | null = null;
-  let highlights = buildHighlights(index, selection, hoveredId, focusedId);
+  let highlightState: HighlightState = buildHighlights(index, selection, hoveredId, focusedId);
   let highlightRevision = 0;
 
   const listeners = new Set<() => void>();
@@ -259,9 +301,13 @@ export function createInteractionController(
           invalidate?.();
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
-          for (const listener of [...listeners]) {
-            if (listeners.has(listener)) {
-              listener();
+          if (listeners.size === 1) {
+            listeners.values().next().value!();
+          } else if (listeners.size > 1) {
+            for (const listener of [...listeners]) {
+              if (listeners.has(listener)) {
+                listener();
+              }
             }
           }
         } else {
@@ -281,6 +327,7 @@ export function createInteractionController(
     nextSelection: readonly string[],
     nextHover: string | null,
     nextFocus: string | null,
+    nextSelectionSet?: ReadonlySet<string>,
   ): void {
     const sceneChanged = nextIndex !== index;
     const selectionChanged = !sameArray(selection, nextSelection);
@@ -289,8 +336,31 @@ export function createInteractionController(
     if (!sceneChanged && !selectionChanged && !hoverChanged && !focusChanged) {
       return;
     }
-    const nextHighlights = buildHighlights(nextIndex, nextSelection, nextHover, nextFocus);
-    const highlightsChanged = !sameHighlights(highlights, nextHighlights);
+
+    let nextHighlightState: HighlightState;
+    let highlightsChanged: boolean;
+    if (!sceneChanged && !selectionChanged) {
+      const patched = patchHighlights(
+        index,
+        highlightState,
+        selectionSet,
+        hoveredId,
+        nextHover,
+        focusedId,
+        nextFocus,
+      );
+      if (patched === null) {
+        nextHighlightState = highlightState;
+        highlightsChanged = false;
+      } else {
+        nextHighlightState = patched;
+        highlightsChanged = true;
+      }
+    } else {
+      nextHighlightState = buildHighlights(nextIndex, nextSelection, nextHover, nextFocus);
+      highlightsChanged = !sameHighlights(highlightState.targets, nextHighlightState.targets);
+    }
+
     const nextHoveredTarget =
       sceneChanged || hoverChanged ? targetFor(nextIndex, nextHover) : hoveredTarget;
     const nextFocusedTarget =
@@ -303,13 +373,16 @@ export function createInteractionController(
     index = nextIndex;
     if (selectionChanged) {
       selection = nextSelection;
+      selectionSet =
+        nextSelectionSet ??
+        (nextSelection.length === 0 ? EMPTY_SELECTION_SET : new Set(nextSelection));
     }
     hoveredId = nextHover;
     focusedId = nextFocus;
     hoveredTarget = nextHoveredTarget;
     focusedTarget = nextFocusedTarget;
     if (highlightsChanged) {
-      highlights = nextHighlights;
+      highlightState = nextHighlightState;
       highlightRevision++;
       dirtyInvalidate = true;
     }
@@ -320,9 +393,10 @@ export function createInteractionController(
     id: string | null,
     mode: SelectionMode,
     source: InteractionSource,
+    hit: PickResult | null,
   ): void {
     const previous = selection;
-    const next = id === null ? EMPTY_SELECTION : selectId(selection, id, mode);
+    const next = id === null ? EMPTY_SELECTION : selectId(selection, selectionSet, id, mode);
     if (sameArray(previous, next)) {
       return;
     }
@@ -330,27 +404,27 @@ export function createInteractionController(
     if (!selectionControlled) {
       commit(index, next, hoveredId, focusedId);
     }
-    enqueue(onSelectionChange, { previous, next, target, mode, source });
+    enqueue(onSelectionChange, { previous, next, target, hit, mode, source });
   }
 
   function changeHover(
-    next: string | null,
+    nextId: string | null,
     hit: PickResult | null,
     source: InteractionSource,
   ): void {
-    if (next === hoveredId) {
+    if (nextId === hoveredId) {
       return;
     }
     const previousId = hoveredId;
     const previous = hoveredTarget;
-    let current: InteractionTarget | null;
+    let next: InteractionTarget | null;
     if (hoverControlled) {
-      current = onHoverChange === undefined ? null : targetFor(index, next);
+      next = onHoverChange === undefined ? null : targetFor(index, nextId);
     } else {
-      commit(index, selection, next, focusedId);
-      current = hoveredTarget;
+      commit(index, selection, nextId, focusedId);
+      next = hoveredTarget;
     }
-    enqueue(onHoverChange, { previousId, currentId: next, previous, current, hit, source });
+    enqueue(onHoverChange, { previousId, previous, next, hit, source });
     drain();
   }
 
@@ -376,7 +450,7 @@ export function createInteractionController(
       return targetFor(index, id);
     },
     getHighlights() {
-      return highlights;
+      return highlightState.targets;
     },
     applyHoverHit(hit, source = 'pointer') {
       validateSource(source);
@@ -391,15 +465,20 @@ export function createInteractionController(
         const previousSelection = selection;
         const clearRequested = mode === 'replace' && previousSelection.length > 0;
         if (clearRequested) {
-          changeSelection(null, mode, source);
+          changeSelection(null, mode, source, hit);
         }
         enqueue(onBackgroundClick, {
-          worldPoint: hit.worldPoint,
+          worldPoint: Object.freeze({
+            u: hit.worldPoint.u,
+            v: hit.worldPoint.v,
+            z: hit.worldPoint.z,
+          }),
           previousSelection,
           clearRequested,
+          source,
         });
       } else {
-        changeSelection(hit.id, mode, source);
+        changeSelection(hit.id, mode, source, hit);
       }
       drain();
     },
@@ -407,12 +486,12 @@ export function createInteractionController(
       validateMode(mode);
       validateSource(source);
       requireTarget(index, id);
-      changeSelection(id, mode, source);
+      changeSelection(id, mode, source, null);
       drain();
     },
     clearSelection(source = 'programmatic') {
       validateSource(source);
-      changeSelection(null, 'replace', source);
+      changeSelection(null, 'replace', source, null);
       drain();
     },
     setHover(id, source = 'programmatic') {
@@ -432,7 +511,7 @@ export function createInteractionController(
       }
       const previous = focusedTarget;
       commit(index, selection, hoveredId, id);
-      enqueue(onFocusChange, { previous, current: focusedTarget, source });
+      enqueue(onFocusChange, { previous, next: focusedTarget, source });
       drain();
     },
     sync(state) {
@@ -441,11 +520,13 @@ export function createInteractionController(
       const syncedHover = own(state, 'hover');
       check(syncedSelection === undefined || selectionControlled, 'Selection is uncontrolled');
       check(syncedHover === undefined || hoverControlled, 'Hover is uncontrolled');
-      const nextSelection =
-        syncedSelection === undefined ? selection : readSelection(syncedSelection);
+      const nextSel =
+        syncedSelection === undefined || syncedSelection === selection
+          ? { ids: selection, set: selectionSet }
+          : readSelection(syncedSelection);
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
-      commit(index, nextSelection, nextHover, focusedId);
+      commit(index, nextSel.ids, nextHover, focusedId, nextSel.set);
       drain();
     },
     setScene(snapshot) {
@@ -462,17 +543,24 @@ export function createInteractionController(
       const previousFocus = focusedTarget;
       const nextSelection = selectionControlled
         ? selection
-        : Object.freeze(selection.filter((id) => nextIndex.slots.has(id)));
+        : selection.every((id) => nextIndex.slots.has(id))
+          ? selection
+          : Object.freeze(selection.filter((id) => nextIndex.slots.has(id)));
       const nextHover = hoverControlled ? hoveredId : knownId(nextIndex, hoveredId);
       const nextFocus = knownId(nextIndex, focusedId);
 
-      commit(nextIndex, nextSelection, nextHover, nextFocus);
+      commit(
+        nextIndex,
+        nextSelection,
+        nextHover,
+        nextFocus,
+        nextSelection === selection ? selectionSet : undefined,
+      );
       if (previousHoverId !== hoveredId) {
         enqueue(onHoverChange, {
           previousId: previousHoverId,
-          currentId: hoveredId,
           previous: previousHover,
-          current: hoveredTarget,
+          next: hoveredTarget,
           hit: null,
           source: 'scene',
         });
@@ -482,6 +570,7 @@ export function createInteractionController(
           previous: previousSelection,
           next: selection,
           target: null,
+          hit: null,
           mode: 'remove',
           source: 'scene',
         });
@@ -489,7 +578,7 @@ export function createInteractionController(
       if (previousFocusId !== focusedId) {
         enqueue(onFocusChange, {
           previous: previousFocus,
-          current: focusedTarget,
+          next: focusedTarget,
           source: 'scene',
         });
       }

@@ -1,8 +1,18 @@
+import { check, isPlainObject } from '../guards.js';
 import { checkAttribute, readAttribute } from './attributes.js';
 import type { Scalar } from './model.js';
 import type { SceneSnapshot } from './snapshot.js';
+import { decodeSpatialIndex, type SpatialIndex } from './spatial-index.js';
 
-export function getTransferList(snapshot: SceneSnapshot): ArrayBuffer[] {
+export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffer[] {
+  check(isPlainObject(value), 'Expected a SceneSnapshot or SpatialIndex');
+  if (Object.hasOwn(value, 'buffer')) {
+    const index = value as unknown as SpatialIndex;
+    decodeSpatialIndex(index);
+    return [index.buffer];
+  }
+  check(Array.isArray(value.chunks), 'Expected a SceneSnapshot or SpatialIndex');
+  const snapshot = value as unknown as SceneSnapshot;
   const buffers = new Set<ArrayBuffer>();
   for (const chunk of snapshot.chunks) {
     buffers.add(chunk.origin.buffer);

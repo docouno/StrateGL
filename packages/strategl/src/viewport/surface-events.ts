@@ -1,3 +1,6 @@
+// Resolve the browser type in the consumer's environment, including ES-only imports.
+export type Surface = typeof globalThis extends { HTMLElement: { prototype: infer E } } ? E : never;
+
 type BrowserWindow = NonNullable<Document['defaultView']>;
 
 const controls =

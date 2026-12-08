@@ -1,12 +1,15 @@
-import { isPlainObject } from '../guards.js';
-import { acceptsSurfaceKey } from '../viewport/surface-events.js';
+import { check, isPlainObject } from '../guards.js';
+import type { CameraView } from '../viewport/camera.js';
+import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
 import type { InteractionController } from './controller.js';
-import { buildFocusTraversal, type FocusCamera, type FocusTargetInfo } from './focus-traversal.js';
+import {
+  buildFocusTraversal,
+  focusTargetInfo,
+  type FocusTargetInfo,
+  type FocusTraversal,
+} from './focus-traversal.js';
 
 export type { FocusTargetInfo } from './focus-traversal.js';
-
-// Resolve the browser type in the consumer's environment, including ES-only imports.
-type Surface = typeof globalThis extends { HTMLElement: { prototype: infer E } } ? E : never;
 
 export type FocusAnnouncementEvent =
   | { readonly type: 'focus'; readonly target: FocusTargetInfo }
@@ -23,7 +26,7 @@ export type FocusAnnouncementEvent =
 
 export interface AccessibilityOptions {
   readonly controller: InteractionController;
-  readonly camera: FocusCamera;
+  readonly camera: Pick<CameraView, 'mode' | 'centerU' | 'centerV'>;
   /** Name used for the inner tree and an unlabelled surface. Defaults to "Spatial graph". */
   readonly label?: string;
   readonly describeTarget?: (target: FocusTargetInfo) => string;
@@ -35,9 +38,10 @@ export interface AccessibilityHandle {
   dispose(): void;
 }
 
-type KeySelection =
-  | { readonly kind: 'replace' | 'toggle-off'; readonly targetId: string }
-  | { readonly kind: 'clear' };
+interface KeySelection {
+  readonly kind: 'replace' | 'toggle-off';
+  readonly targetId: string;
+}
 
 const activeSurfaces = new WeakSet<HTMLElement>();
 const surfaceAttributes = [
@@ -58,36 +62,32 @@ const defaultName = 'Spatial graph';
 let nextTreeId = 0;
 
 function validateOptions(options: AccessibilityOptions): void {
-  if (!isPlainObject(options)) {
-    throw new RangeError('Expected accessibility options');
-  }
+  check(isPlainObject(options), 'Expected accessibility options');
   const { controller, camera, label, describeTarget, formatAnnouncement } = options;
-  if (
-    !controller ||
-    typeof controller.subscribe !== 'function' ||
-    typeof controller.setFocus !== 'function' ||
-    typeof controller.select !== 'function' ||
-    typeof controller.clearSelection !== 'function'
-  ) {
-    throw new RangeError('Expected an interaction controller');
-  }
-  if (
-    !camera ||
-    (camera.mode !== 'isometric' && camera.mode !== 'plan') ||
-    !Number.isFinite(camera.centerU) ||
-    !Number.isFinite(camera.centerV)
-  ) {
-    throw new RangeError('Expected a valid focus camera');
-  }
-  if (label !== undefined && (typeof label !== 'string' || label.trim().length === 0)) {
-    throw new RangeError('Expected a nonempty accessibility label');
-  }
-  if (
-    (describeTarget !== undefined && typeof describeTarget !== 'function') ||
-    (formatAnnouncement !== undefined && typeof formatAnnouncement !== 'function')
-  ) {
-    throw new RangeError('Expected accessibility callbacks to be functions');
-  }
+  check(
+    Boolean(controller) &&
+      typeof controller.subscribe === 'function' &&
+      typeof controller.setFocus === 'function' &&
+      typeof controller.select === 'function' &&
+      typeof controller.clearSelection === 'function',
+    'Expected an interaction controller',
+  );
+  check(
+    Boolean(camera) &&
+      (camera.mode === 'isometric' || camera.mode === 'plan') &&
+      Number.isFinite(camera.centerU) &&
+      Number.isFinite(camera.centerV),
+    'Expected a valid focus camera',
+  );
+  check(
+    label === undefined || (typeof label === 'string' && label.trim().length > 0),
+    'Expected a nonempty accessibility label',
+  );
+  check(
+    (describeTarget === undefined || typeof describeTarget === 'function') &&
+      (formatAnnouncement === undefined || typeof formatAnnouncement === 'function'),
+    'Expected accessibility callbacks to be functions',
+  );
 }
 
 function defaultDescription(target: FocusTargetInfo): string {
@@ -154,8 +154,11 @@ function classifySelection(
   next: ReadonlySet<string>,
   intent: KeySelection | null,
   info: (id: string, selected: boolean) => FocusTargetInfo | null,
-): FocusAnnouncementEvent {
+): FocusAnnouncementEvent | null {
   if (next.size === 0) {
+    if (previous.size === 0) {
+      return null;
+    }
     if (intent?.kind === 'toggle-off' && previous.size === 1 && previous.has(intent.targetId)) {
       const target = info(intent.targetId, false);
       if (target) {
@@ -172,14 +175,50 @@ function classifySelection(
     }
   }
 
-  const added = [...next].filter((id) => !previous.has(id));
-  const removed = [...previous].filter((id) => !next.has(id));
-  const selected = added.length === 1 && (removed.length === 0 || next.size === 1);
-  const deselected = removed.length === 1 && added.length === 0;
-  if (selected || deselected) {
-    const target = info((selected ? added : removed)[0]!, selected);
+  if (Math.abs(next.size - previous.size) > 1 && next.size !== 1) {
+    return { type: 'selection-updated', selectionCount: next.size };
+  }
+
+  let addedCount = 0;
+  let addedId = '';
+  for (const id of next) {
+    if (!previous.has(id)) {
+      addedId = id;
+      if (++addedCount > 1) {
+        return { type: 'selection-updated', selectionCount: next.size };
+      }
+    }
+  }
+  if (addedCount === 1 && next.size === 1) {
+    const target = info(addedId, true);
+    return target
+      ? { type: 'select', target, selected: true, selectionCount: 1 }
+      : { type: 'selection-updated', selectionCount: 1 };
+  }
+
+  let removedCount = 0;
+  let removedId = '';
+  for (const id of previous) {
+    if (!next.has(id)) {
+      removedId = id;
+      if (++removedCount > 1) {
+        return { type: 'selection-updated', selectionCount: next.size };
+      }
+    }
+  }
+
+  if (addedCount === 0 && removedCount === 0) {
+    return null;
+  }
+  if (addedCount === 1 && removedCount === 0) {
+    const target = info(addedId, true);
     if (target) {
-      return { type: 'select', target, selected, selectionCount: next.size };
+      return { type: 'select', target, selected: true, selectionCount: next.size };
+    }
+  } else if (removedCount === 1 && addedCount === 0) {
+    const target = info(removedId, false);
+    if (target) {
+      return { type: 'select', target, selected: false, selectionCount: next.size };
     }
   }
   return { type: 'selection-updated', selectionCount: next.size };
@@ -190,15 +229,22 @@ export function attachAccessibility(
   options: AccessibilityOptions,
 ): AccessibilityHandle {
   validateOptions(options);
+  check(
+    surface !== null &&
+      typeof surface === 'object' &&
+      'ownerDocument' in surface &&
+      surface.ownerDocument !== null &&
+      typeof surface.ownerDocument === 'object',
+    'Expected an HTML element surface',
+  );
   const doc = surface.ownerDocument;
   const hostWindow = doc.defaultView;
   if (!hostWindow) {
     throw new Error('Accessibility requires a document with a window');
   }
   const view = hostWindow;
-  if (activeSurfaces.has(surface)) {
-    throw new RangeError('Accessibility is already attached to this surface');
-  }
+  check(surface instanceof view.HTMLElement, 'Expected an HTML element surface');
+  check(!activeSurfaces.has(surface), 'Accessibility is already attached to this surface');
 
   const { controller, camera, formatAnnouncement } = options;
   const displayName = (target: FocusTargetInfo): string => {
@@ -239,7 +285,7 @@ export function attachAccessibility(
   let selection = controller.selection;
   let selectedIds = new Set(selection);
   let focusedId: string | null = null;
-  let traversal: ReturnType<typeof buildFocusTraversal> | undefined;
+  let traversal: FocusTraversal | undefined;
   let refreshing = false;
   let refreshPending = false;
 
@@ -258,6 +304,7 @@ export function attachAccessibility(
     surface.append(root);
     unsubscribe = controller.subscribe(() => refresh(true));
     refresh(false);
+    surface.addEventListener('keydown', resetKeyIntent, { ...listenerOptions, capture: true });
     surface.addEventListener('keydown', keydown, listenerOptions);
     surface.addEventListener('blur', resetIntent, listenerOptions);
     surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
@@ -284,22 +331,33 @@ export function attachAccessibility(
     return region;
   }
 
-  function table(): ReturnType<typeof buildFocusTraversal> {
+  function table(): FocusTraversal {
     return (traversal ??= buildFocusTraversal(snapshot));
   }
 
-  function announce(event: FocusAnnouncementEvent): void {
+  function targetInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
+    return traversal
+      ? traversal.info(targetId, selected)
+      : focusTargetInfo(snapshot, targetId, selected);
+  }
+
+  function formatEvent(event: FocusAnnouncementEvent): string {
     if (disposed || !surface.matches(':focus')) {
-      return;
+      return '';
     }
-    const message = formatAnnouncement
-      ? formatAnnouncement(event)
-      : defaultAnnouncement(event, displayName);
+    return formatAnnouncement ? formatAnnouncement(event) : defaultAnnouncement(event, displayName);
+  }
+
+  function publishLive(message: string): void {
     if (message.length > 0 && !disposed && surface.matches(':focus')) {
       lives[1 - nextLiveSlot]!.textContent = '';
       lives[nextLiveSlot].textContent = message;
       nextLiveSlot = nextLiveSlot === 0 ? 1 : 0;
     }
+  }
+
+  function announce(event: FocusAnnouncementEvent): void {
+    publishLive(formatEvent(event));
   }
 
   function renderActive(target: FocusTargetInfo | null, changed: boolean): void {
@@ -375,26 +433,41 @@ export function attachAccessibility(
       selection = nextSelection;
       resetIntent();
     }
-    const target = nextFocus === null ? null : table().info(nextFocus, selectedIds.has(nextFocus));
+    const target = nextFocus === null ? null : targetInfo(nextFocus, selectedIds.has(nextFocus));
     renderActive(target, focusChanged);
     focusedId = nextFocus;
-    if (!notify || !surface.matches(':focus')) {
+    if (!notify || disposed || !surface.matches(':focus')) {
       return;
     }
+    const messages: string[] = [];
     if (focusChanged) {
-      announce(target ? { type: 'focus', target } : { type: 'focus-cleared' });
+      const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
+      if (msg.length > 0) {
+        messages.push(msg);
+      }
     }
-    if (selectionChanged) {
-      announce(
-        classifySelection(previousIds, selectedIds, intent, (id, selected) =>
-          table().info(id, selected),
-        ),
-      );
+    if (selectionChanged && !disposed && surface.matches(':focus')) {
+      const event = classifySelection(previousIds, selectedIds, intent, targetInfo);
+      if (event !== null) {
+        const msg = formatEvent(event);
+        if (msg.length > 0) {
+          messages.push(msg);
+        }
+      }
+    }
+    if (messages.length > 0) {
+      publishLive(messages.join(' '));
     }
   }
 
   function resetIntent(): void {
     pending = null;
+  }
+
+  function resetKeyIntent(event: KeyboardEvent): void {
+    if (!event.repeat) {
+      pending = null;
+    }
   }
 
   function handleKey(event: KeyboardEvent): void {
@@ -452,6 +525,9 @@ export function attachAccessibility(
               pending = { kind: 'toggle-off', targetId: focusedId };
             }
             controller.select(focusedId, toggle ? 'toggle' : 'replace', 'keyboard');
+            if (!controller.selectionControlled) {
+              resetIntent();
+            }
           }
         }
         break;
@@ -462,7 +538,6 @@ export function attachAccessibility(
             if (focusedId !== null) {
               controller.setFocus(null, 'keyboard');
             } else {
-              pending = { kind: 'clear' };
               controller.clearSelection('keyboard');
             }
           }
@@ -478,6 +553,9 @@ export function attachAccessibility(
     disposed = true;
     abort.abort();
     unsubscribe();
+    traversal = undefined;
+    selectedIds.clear();
+    pending = null;
     surface.removeAttribute('aria-activedescendant');
     root.remove();
     for (let i = 0; i < surfaceAttributes.length; i++) {

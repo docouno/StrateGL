@@ -207,6 +207,10 @@ test('virtualizes a 10,000-node graph and keeps camera and focus keys independen
   await page.keyboard.up('Space');
   await page.keyboard.up('Shift');
   expect(await current(page)).toMatchObject({ selection: [], selected: 'false' });
+  await page.keyboard.press('Control+Enter');
+  expect(await current(page)).toMatchObject({ selection: ['node-5058'], selected: 'true' });
+  await page.keyboard.press('Control+Space');
+  expect(await current(page)).toMatchObject({ selection: [], selected: 'false' });
   await page.keyboard.press('Space');
   await page.keyboard.down('Escape');
   await page.keyboard.down('Escape');
@@ -217,6 +221,7 @@ test('virtualizes a 10,000-node graph and keeps camera and focus keys independen
     selection: ['node-5058'],
     treeHidden: 'true',
   });
+  expect((await current(page)).lives).toContain('Graph focus cleared.');
   await page.keyboard.press('Escape');
   expect((await current(page)).selection).toEqual([]);
   expect(await dispatchKey(page, 'Escape')).toBe(false);
@@ -255,8 +260,17 @@ test('updates metadata and announces only committed controlled selection', async
     window.focusFixture.controller.sync({ selection: ['node-1', 'node-2', 'node-3'] }),
   );
   expect((await current(page)).lives).toContain('3 items selected.');
+  // Reordering the same selection set must not emit a spurious live announcement.
+  const beforeReorder = (await current(page)).lives;
+  await page.evaluate(() =>
+    window.focusFixture.controller.sync({ selection: ['node-3', 'node-1', 'node-2'] }),
+  );
+  expect((await current(page)).lives).toEqual(beforeReorder);
   await page.evaluate(() =>
     window.focusFixture.controller.sync({ selection: ['node-1', 'node-2'] }),
+  );
+  expect((await current(page)).lives).toContain(
+    'Deselected Node node-3, in root. 2 items selected.',
   );
   await page.keyboard.press('Enter');
   await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['node-1'] }));
@@ -267,6 +281,13 @@ test('updates metadata and announces only committed controlled selection', async
   expect((await current(page)).lives).toContain(
     'Deselected Node node-1, in root. 0 items selected.',
   );
+
+  // Non-a11y keys (ArrowRight handled by viewport navigation) must clear stale pending intent.
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['node-1'] }));
+  await page.keyboard.press('Shift+Space');
+  await page.keyboard.press('ArrowRight');
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: [] }));
+  expect((await current(page)).lives).toContain('Selection cleared.');
 
   await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['node-1'] }));
   await page.keyboard.press('Shift+Space');
@@ -428,7 +449,50 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     );
     const activeElement = document.activeElement?.id;
     after.dispose();
-    return { label, selection, announcements, liveMessages, activeElement };
+
+    // Simultaneous focus+selection removal in setScene merges both live messages atomically.
+    const merged = attachAccessibility(surface, { controller, camera, label: 'Custom map' });
+    const treeLabel = surface.querySelector('[role="tree"]')?.getAttribute('aria-label');
+    surface.focus();
+    controller.setFocus('node-0');
+    controller.select('node-0');
+    window.focusFixture.setScene(0);
+    const mergedLives = [...surface.querySelectorAll('[role="status"]')].map(
+      (live) => live.textContent,
+    );
+    merged.dispose();
+
+    // Option and surface validation rejects invalid inputs with RangeError.
+    const validationErrors = [
+      () => attachAccessibility(null as unknown as HTMLElement, { controller, camera }),
+      () => attachAccessibility(document as unknown as HTMLElement, { controller, camera }),
+      () =>
+        attachAccessibility(surface, null as unknown as Parameters<typeof attachAccessibility>[1]),
+      () => attachAccessibility(surface, { controller, camera, label: '   ' }),
+      () =>
+        attachAccessibility(surface, {
+          controller,
+          camera: { mode: 'invalid' as 'plan', centerU: 0, centerV: 0 },
+        }),
+    ].map((call) => {
+      try {
+        call();
+        return false;
+      } catch (error) {
+        return error instanceof RangeError;
+      }
+    });
+
+    return {
+      label,
+      selection,
+      announcements,
+      liveMessages,
+      activeElement,
+      treeLabel,
+      mergedLives,
+      validationErrors,
+    };
   });
 
   expect(proof).toEqual({
@@ -437,5 +501,8 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
     announcements: 1,
     liveMessages: ['', ''],
     activeElement: 'outside',
+    treeLabel: 'Custom map',
+    mergedLives: ['Graph focus cleared. Selection cleared.', ''],
+    validationErrors: [true, true, true, true, true],
   });
 });

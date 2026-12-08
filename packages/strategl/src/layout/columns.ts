@@ -57,8 +57,12 @@ export function hasObjectColumnLengths(columns: ObjectColumns, rows: number): bo
 
 export function hasObjectColumnTypes(columns: ObjectColumns): boolean {
   for (const field of objectFields) {
-    const tag = objectSchema[field] === 'uint' ? '[object Uint32Array]' : '[object Float32Array]';
-    if (!isTypedArray(columns?.[field], tag)) {
+    const column: unknown = columns?.[field];
+    if (objectSchema[field] === 'uint') {
+      if (!(column instanceof Uint32Array || isTypedArray(column, '[object Uint32Array]'))) {
+        return false;
+      }
+    } else if (!(column instanceof Float32Array || isTypedArray(column, '[object Float32Array]'))) {
       return false;
     }
   }

@@ -1,4 +1,6 @@
+import { check } from '../guards.js';
 import type { Bounds } from '../layout/snapshot.js';
+import { isValidBounds } from '../layout/validate-snapshot.js';
 import { finite } from '../finite.js';
 
 export type ViewMode = 'isometric' | 'plan';
@@ -25,20 +27,7 @@ export function nonnegative(value: number, field: string): number {
 }
 
 export function checkBounds(b: Bounds): void {
-  if (!(
-    Number.isFinite(b.minU) &&
-    Number.isFinite(b.maxU) &&
-    b.minU <= b.maxU &&
-    Number.isFinite(b.minV) &&
-    Number.isFinite(b.maxV) &&
-    b.minV <= b.maxV &&
-    Number.isFinite(b.minZ) &&
-    Number.isFinite(b.maxHeightZ) &&
-    b.minZ >= 0 &&
-    b.minZ <= b.maxHeightZ
-  )) {
-    throw new RangeError('Expected finite ordered world bounds with nonnegative height');
-  }
+  check(isValidBounds(b), 'Expected finite ordered world bounds with nonnegative height');
 }
 
 // Widen each interval once to retain closed contacts through rounding in the

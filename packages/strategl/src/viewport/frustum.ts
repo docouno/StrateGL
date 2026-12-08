@@ -1,6 +1,7 @@
 import { check, isPlainObject } from '../guards.js';
 import {
   decodeSpatialIndex,
+  ensureChunkTreeValid,
   SPATIAL_NODE_SIZE,
   type SpatialIndex,
 } from '../layout/spatial-index.js';
@@ -37,6 +38,7 @@ export function queryFrustumChunks(
   options?: FrustumQueryOptions,
 ): number[] {
   const tree = decodeSpatialIndex(index);
+  ensureChunkTreeValid(tree);
   const planZoom = validateCameraView(camera);
   validateOptions(options);
   const { marginCss: margin = 0, out } = options ?? {};

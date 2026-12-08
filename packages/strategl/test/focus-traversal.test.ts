@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { buildFocusTraversal, type FocusCamera } from '../src/interaction/focus-traversal.js';
+import {
+  buildFocusTraversal,
+  focusTargetInfo,
+  type FocusCamera,
+} from '../src/interaction/focus-traversal.js';
 import {
   buildFlatScene,
   getTransferList,
@@ -11,8 +15,15 @@ import {
 
 const origin: Point = { u: 1_000_000, v: -1_000_000 };
 
-function place(entityId: string, fragmentId: string, u: number, v: number, heightEnvelope = 1) {
-  return { entityId, fragmentId, u, v, baseZ: 0, heightEnvelope };
+function place(
+  entityId: string,
+  fragmentId: string,
+  u: number,
+  v: number,
+  heightEnvelope = 1,
+  baseZ = 0,
+) {
+  return { entityId, fragmentId, u, v, baseZ, heightEnvelope };
 }
 
 function fragment(container: Container, u: number, v: number, spanU = 8, spanV = 8) {
@@ -92,8 +103,9 @@ const plan: FocusCamera = { mode: 'plan', centerU: origin.u, centerV: origin.v }
 const isometric: FocusCamera = { ...plan, mode: 'isometric' };
 
 describe('focus traversal', () => {
-  it('orders direct entities before child containers and includes exact sibling metadata', () => {
-    const table = buildFocusTraversal(hierarchy());
+  it('orders direct entities before child containers and matches single-target focusTargetInfo', () => {
+    const snap = hierarchy();
+    const table = buildFocusTraversal(snap);
     const expected = [
       ['root', 1, 1, 2, 4],
       ['r1', 2, 1, 4, 0],
@@ -108,8 +120,12 @@ describe('focus traversal', () => {
     for (const [id, level, posInSet, setSize, childCount] of expected) {
       current = table.byOrder(current, ']');
       expect(current).toBe(id);
-      expect(table.info(id, false)).toMatchObject({ level, posInSet, setSize, childCount });
+      const fromTable = table.info(id, false);
+      expect(fromTable).toMatchObject({ level, posInSet, setSize, childCount });
+      expect(focusTargetInfo(snap, id, false)).toEqual(fromTable);
+      expect(focusTargetInfo(snap, id, true)).toEqual(table.info(id, true));
     }
+    expect(focusTargetInfo(snap, 'missing', false)).toBeNull();
     expect(table.byOrder(current, ']')).toBe('other');
     expect(table.byOrder(null, '[')).toBe('other');
     for (const [id] of [...expected].reverse().slice(1)) {
@@ -196,7 +212,7 @@ describe('focus traversal', () => {
     expect(table.byDirection('node-54', 'ArrowRight', isometric)).toBe('node-45');
   });
 
-  it('uses the live camera center and descends into a lone container', () => {
+  it('uses the live camera center, handles container-only/elevation/boundary/out-of-cone cases and descends into containers', () => {
     const table = buildFocusTraversal(packScene(buildFlatScene({ nodeCount: 100, origin })));
     expect(table.byDirection(null, 'ArrowRight', plan)).toBe('node-0');
     expect(
@@ -216,6 +232,64 @@ describe('focus traversal', () => {
     expect(nested.byDirection('root', 'ArrowRight', plan)).toBe('branchB');
     expect(nested.byDirection('branchA', 'ArrowLeft', plan)).toBe('root');
     expect(nested.byDirection('a1', 'ArrowRight', plan)).toBe('b1');
+    // Boundary hold when no candidate exists in direction.
+    expect(nested.byDirection('b1', 'ArrowRight', plan)).toBe('b1');
+    // Empty leaf container with no sibling in direction holds focus on itself.
+    expect(nested.byDirection('other', 'ArrowRight', plan)).toBe('other');
+
+    // Container-only scene (objectCount === 0) picks nearest container when focusedId is null.
+    const c1 = { id: 'c1', parentId: null };
+    const c2 = { id: 'c2', parentId: null };
+    const containerOnly = buildFocusTraversal(
+      packScene({
+        ...scene([c1, c2]),
+        fragments: [fragment(c1, 0, 0, 4, 4), fragment(c2, 20, 0, 4, 4)],
+      }),
+    );
+    expect(
+      containerOnly.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 19, centerV: 2 }),
+    ).toBe('c2');
+    expect(
+      containerOnly.byDirection('c2', 'ArrowLeft', { mode: 'plan', centerU: 19, centerV: 2 }),
+    ).toBe('c1');
+
+    // Elevated entities in isometric projection use z offset for both byDirection and nearest,
+    // plus out-of-cone half-plane fallback and nearest fallback when descending from a container.
+    const solo = { id: 'solo', parentId: null };
+    const elevated = buildFocusTraversal(
+      packScene({
+        ...scene([solo]),
+        fragments: [fragment(solo, 0, 0, 20, 20)],
+        nodes: [
+          { id: 'low', containerId: 'solo' },
+          { id: 'high', containerId: 'solo' },
+          { id: 'side', containerId: 'solo' },
+        ],
+        placements: [
+          place('low', 'ground-solo', 2, 2, 1, 0),
+          place('high', 'ground-solo', 2, 2, 1, 10),
+          // Out-of-cone candidate to the right of low (du = 1, dv = 5 -> sx = 1, sy = 5 in plan).
+          place('side', 'ground-solo', 3, 7, 1, 0),
+        ],
+      }),
+    );
+    // From 'low' moving Up in isometric reaches 'high' directly above it via -ISO_HEIGHT * dz.
+    expect(
+      elevated.byDirection('low', 'ArrowUp', { mode: 'isometric', centerU: 2.5, centerV: 2.5 }),
+    ).toBe('high');
+    // Isometric nearest picks 'low' at ground center (2.5, 2.5, 0) rather than raised 'high'.
+    expect(
+      elevated.byDirection(null, 'ArrowDown', { mode: 'isometric', centerU: 2.5, centerV: 2.5 }),
+    ).toBe('low');
+    // Out-of-cone fallback in plan: 'side' is at (+1, +5), outside +-45 deg cone but still along > 0.
+    expect(
+      elevated.byDirection('low', 'ArrowRight', { mode: 'plan', centerU: 0, centerV: 0 }),
+    ).toBe('side');
+    // Descending from container center (10, 10) going Right finds no child to the right (all at u <= 3.5),
+    // falling back to nearest child ('side' at (3.5, 7.5)).
+    expect(
+      elevated.byDirection('solo', 'ArrowRight', { mode: 'plan', centerU: 10, centerV: 10 }),
+    ).toBe('side');
   });
 
   it('returns no focus in an empty scene and rejects detached inputs', () => {
@@ -228,24 +302,40 @@ describe('focus traversal', () => {
     const snapshot = hierarchy();
     structuredClone(snapshot, { transfer: getTransferList(snapshot) });
     expect(() => buildFocusTraversal(snapshot)).toThrow(RangeError);
+    expect(() => focusTargetInfo(snapshot, 'r1', false)).toThrow(RangeError);
   });
 
-  it('measures a one-time 10,000-node build separately from directional steps', () => {
+  it('measures a one-time 10,000-node build separately from warmed directional steps', () => {
     const snapshot = packScene(buildFlatScene({ nodeCount: 10_000, origin }));
     const start = performance.now();
     const table = buildFocusTraversal(snapshot);
     const buildMs = performance.now() - start;
-    const steps: number[] = [];
+    // Warmup JIT before sampling.
     let current: string | null = 'node-4040';
-    for (let i = 0; i < 250; i++) {
+    for (let i = 0; i < 40; i++) {
+      current = table.byDirection(current, i % 2 === 0 ? 'ArrowRight' : 'ArrowLeft', plan);
+    }
+    const planSteps: number[] = [];
+    for (let i = 0; i < 200; i++) {
       const step = performance.now();
       current = table.byDirection(current, i % 2 === 0 ? 'ArrowRight' : 'ArrowLeft', plan);
-      steps.push(performance.now() - step);
+      planSteps.push(performance.now() - step);
     }
     expect(current).toBe('node-4040');
-    const p95 = steps.sort((a, b) => a - b)[Math.ceil(steps.length * 0.95) - 1]!;
+    const isoSteps: number[] = [];
+    for (let i = 0; i < 200; i++) {
+      const step = performance.now();
+      current = table.byDirection(current, i % 2 === 0 ? 'ArrowDown' : 'ArrowUp', isometric);
+      isoSteps.push(performance.now() - step);
+    }
+    expect(current).toBe('node-4040');
+    const planP95 = planSteps.sort((a, b) => a - b)[Math.ceil(planSteps.length * 0.95) - 1]!;
+    const isoP95 = isoSteps.sort((a, b) => a - b)[Math.ceil(isoSteps.length * 0.95) - 1]!;
     console.info(
-      `Focus traversal (10,000 nodes): build ${buildMs.toFixed(2)} ms, direction p95 ${p95.toFixed(3)} ms`,
+      `Focus traversal (10,000 nodes): build ${buildMs.toFixed(2)} ms, plan p95 ${planP95.toFixed(3)} ms, iso p95 ${isoP95.toFixed(3)} ms`,
     );
+    expect(buildMs).toBeLessThan(250);
+    expect(planP95).toBeLessThan(5);
+    expect(isoP95).toBeLessThan(5);
   });
 });

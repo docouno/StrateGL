@@ -9,16 +9,21 @@ import {
   type AssemblyLocalBox,
   type AssemblyRole,
   type AssemblyScale,
+  type BackgroundClickEvent,
   type Bounds,
   type CameraView,
   type FocusAnnouncementEvent,
+  type FocusChangeEvent,
   type FocusTargetInfo,
   type FrameClock,
   type HighlightTarget,
+  type HoverChangeEvent,
   type InteractionTarget,
+  type PickFace,
   type PickResult,
   type RenderBackend,
   type RenderFrame,
+  type SelectionChangeEvent,
   type SpatialIndex,
   type VolumeBatch,
   type WorldFieldConfig,
@@ -27,11 +32,12 @@ import {
   type WorldTheme,
   Prisms,
 } from 'strategl';
-import {
-  buildSpatialIndex,
-  getSpatialIndexTransferList,
-  type SceneSnapshot,
-} from 'strategl/layout';
+// @ts-expect-error Layout runtime functions must not leak into the root entry point even as types.
+import type { buildSpatialIndex as LeakedBuildSpatialIndex } from 'strategl';
+import { buildSpatialIndex, getTransferList, type SceneSnapshot } from 'strategl/layout';
+
+declare const leakedLayoutFn: LeakedBuildSpatialIndex;
+void leakedLayoutFn;
 
 declare const clock: FrameClock;
 const loop = createFrameLoop(() => {}, clock);
@@ -53,15 +59,40 @@ declare const snapshot: SceneSnapshot;
 const index: SpatialIndex = buildSpatialIndex(snapshot);
 const cameraView: CameraView = frame.camera;
 queryFrustumChunks(index, cameraView, { out: [] });
-getSpatialIndexTransferList(index);
+getTransferList(snapshot);
+getTransferList(index);
 const result: PickResult = pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
-const controller = createInteractionController({ snapshot });
+const revision: number = result.geometryRevision;
+// @ts-expect-error PickResult.worldPoint is readonly to match its frozen runtime object.
+result.worldPoint.u = 0;
+const face: PickFace | undefined =
+  result.kind === 'node' || result.kind === 'landmark' ? result.face : undefined;
+const controller = createInteractionController({
+  snapshot,
+  onHoverChange: (event: HoverChangeEvent) => {
+    void [event.previousId, event.previous, event.next, event.hit, event.source];
+  },
+  onSelectionChange: (event: SelectionChangeEvent) => {
+    void [event.previous, event.next, event.target, event.hit, event.mode, event.source];
+  },
+  onBackgroundClick: (event: BackgroundClickEvent) => {
+    void [event.worldPoint, event.previousSelection, event.clearRequested, event.source];
+  },
+  onFocusChange: (event: FocusChangeEvent) => {
+    if (event.next) {
+      camera.fitBounds(event.next.bounds);
+    }
+  },
+});
 controller.applyHoverHit(result);
 const highlights: readonly HighlightTarget[] = controller.getHighlights();
 const target: InteractionTarget | null = controller.getTarget('node');
+if (target) {
+  camera.fitBounds(target.bounds);
+}
 declare const focusInfo: FocusTargetInfo;
 const announcement: FocusAnnouncementEvent = { type: 'focus', target: focusInfo };
-void [highlights, target, announcement];
+void [revision, face, highlights, target, announcement];
 const view: WorldFieldView = { mode: 'plan', theme, cellPitchCss: 24 };
 const style = world.fieldStyle(view);
 void style.contact.radiusWorld;

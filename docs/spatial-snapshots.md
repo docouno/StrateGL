@@ -41,7 +41,7 @@ Indices, spans and sequence numbers are Uint32. Local geometry is Float32. Colum
 
 ## Transfer and updates
 
-Pass the snapshot and `getTransferList(snapshot)` to `structuredClone` or a worker's `postMessage`. The list includes each owned backing buffer once. Transfer detaches the sender's buffers. The canonical input remains usable for a new pack.
+Pass the snapshot and `getTransferList(snapshot)` to `structuredClone` or a worker's `postMessage`. The same `getTransferList()` helper also accepts a `SpatialIndex`. The list includes each owned backing buffer once. Transfer detaches the sender's buffers. The canonical input remains usable for a new pack.
 
 At the receiver, `openSnapshot(snapshot)` builds a local ID-to-row index once. `patchAttribute(id, key, value)` updates one raw string, finite number or boolean on a node or landmark. Expected work for a fixed-size key is constant in the scene size. A change returns `{ chunk, kind, row, key, geometryRevision, attributeRevision }`. Only the owning chunk's attribute revision advances. An equal value returns `null`; invalid targets, reserved structural keys and invalid values throw before mutation. The geometry buffers and bounds keep their identities. `ChannelMapping` declares how a visual pack may interpret an attribute as height, stage, color or indicator.
 

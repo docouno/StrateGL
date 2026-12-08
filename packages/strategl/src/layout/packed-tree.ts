@@ -20,6 +20,24 @@ export function treeSize(leaves: number): { nodes: number; levels: number } {
   return { nodes, levels };
 }
 
+export function treeNodeCount(leaves: number): number {
+  let nodes = leaves;
+  while (leaves > SPATIAL_NODE_SIZE) {
+    leaves = Math.ceil(leaves / SPATIAL_NODE_SIZE);
+    nodes += leaves;
+  }
+  return nodes;
+}
+
+export function treeLevelCount(leaves: number): number {
+  let levels = leaves > 0 ? 1 : 0;
+  while (leaves > SPATIAL_NODE_SIZE) {
+    leaves = Math.ceil(leaves / SPATIAL_NODE_SIZE);
+    levels++;
+  }
+  return levels;
+}
+
 function hilbertKey(x: number, y: number): number {
   let key = 0;
   for (let bit = 0x8000; bit !== 0; bit >>>= 1) {
@@ -31,7 +49,9 @@ function hilbertKey(x: number, y: number): number {
         x = 0xffff - x;
         y = 0xffff - y;
       }
-      [x, y] = [y, x];
+      const swapped = x;
+      x = y;
+      y = swapped;
     }
   }
   return key;
@@ -47,6 +67,49 @@ function quantize(center: number, min: number, halfSpan: number): number {
   );
 }
 
+/** Stable 8-bit LSD radix sort by unsigned 32-bit key, preserving original index order on ties. */
+function radixSortIndices(
+  leafIndices: Uint32Array,
+  keys: Uint32Array,
+  scratch: Uint32Array,
+  counts: Uint32Array,
+): void {
+  const n = leafIndices.length;
+  let src = leafIndices;
+  let dst = scratch;
+  for (let shift = 0; shift < 32; shift += 8) {
+    counts.fill(0);
+    for (let i = 0; i < n; i++) {
+      counts[(keys[src[i]!]! >>> shift) & 0xff]!++;
+    }
+    let uniform = false;
+    let sum = 0;
+    for (let b = 0; b < 256; b++) {
+      const count = counts[b]!;
+      if (count === n) {
+        uniform = true;
+        break;
+      }
+      counts[b] = sum;
+      sum += count;
+    }
+    if (uniform) {
+      continue;
+    }
+    for (let i = 0; i < n; i++) {
+      const idx = src[i]!;
+      const bucket = (keys[idx]! >>> shift) & 0xff;
+      dst[counts[bucket]!++] = idx;
+    }
+    const next = src;
+    src = dst;
+    dst = next;
+  }
+  if (src !== leafIndices) {
+    leafIndices.set(src.subarray(0, n));
+  }
+}
+
 /** Writes a bottom-up tree. Node and level pointers are relative to the tree's own slices. */
 export function packTree(
   { boxes, indices, levels, dimensions }: PackedTree,
@@ -55,6 +118,8 @@ export function packTree(
   leafCount: number,
   leaves: Float64Array,
   keys: Uint32Array,
+  scratch: Uint32Array,
+  radixCounts: Uint32Array,
 ): void {
   if (leafCount === 0) {
     return;
@@ -86,7 +151,11 @@ export function packTree(
       const v = leaves[offset + 1]! * 0.5 + leaves[offset + dimensions + 1]! * 0.5;
       keys[i] = hilbertKey(quantize(u, minU, halfU), quantize(v, minV, halfV));
     }
-    leafIndices.sort((a, b) => keys[a]! - keys[b]! || a - b);
+    if (leafCount >= 256) {
+      radixSortIndices(leafIndices, keys, scratch, radixCounts);
+    } else {
+      leafIndices.sort((a, b) => keys[a]! - keys[b]! || a - b);
+    }
   }
 
   for (let i = 0; i < leafCount; i++) {
@@ -135,8 +204,10 @@ export function validatePackedTree(
   levelCount: number,
   seen: Uint8Array,
 ): void {
-  const size = treeSize(leafCount);
-  check(size.nodes === nodeCount && size.levels === levelCount, 'Invalid spatial tree size');
+  check(
+    treeNodeCount(leafCount) === nodeCount && treeLevelCount(leafCount) === levelCount,
+    'Invalid spatial tree size',
+  );
   if (leafCount === 0) {
     return;
   }

@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { createViewportCamera, queryFrustumChunks, type CameraView } from '../src/index.js';
+import {
+  compileWorldPack,
+  createViewportCamera,
+  pick,
+  Prisms,
+  queryFrustumChunks,
+  type CameraView,
+} from '../src/index.js';
 import {
   buildFlatScene,
   buildSpatialIndex,
-  getSpatialIndexTransferList,
+  getTransferList,
   packScene,
   type PlacedScene,
   type SceneSnapshot,
@@ -56,7 +63,7 @@ const plan: CameraView = {
 };
 
 describe('spatial index', () => {
-  it('transfers exactly one buffer and is byte-deterministic across builds', () => {
+  it('transfers exactly one buffer via unified getTransferList and is byte-deterministic', () => {
     const snapshot = packScene(
       buildFlatScene({ nodeCount: 10_000, seed: 42, origin: { u: 1e6, v: -1e6 } }),
       { geometryRevision: Number.MAX_SAFE_INTEGER },
@@ -65,15 +72,17 @@ describe('spatial index', () => {
     const repeated = buildSpatialIndex(snapshot);
     const bytes = new Uint8Array(index.buffer).slice();
     expect(new Uint8Array(repeated.buffer)).toEqual(bytes);
-    const transfer = getSpatialIndexTransferList(index);
+    const transfer = getTransferList(index);
     expect(transfer).toEqual([index.buffer]);
+    expect(() => getTransferList(null as unknown as SpatialIndex)).toThrow(RangeError);
+    expect(() => getTransferList({} as unknown as SpatialIndex)).toThrow(RangeError);
 
     const camera = { ...plan, centerU: 1e6, centerV: -1e6 };
     const hits = queryFrustumChunks(index, camera);
     expect(hits.length).toBeGreaterThan(0);
     const received = structuredClone(index, { transfer });
     expect(index.buffer.byteLength).toBe(0);
-    expect(() => getSpatialIndexTransferList(index)).toThrow(RangeError);
+    expect(() => getTransferList(index)).toThrow(RangeError);
     expect(() => queryFrustumChunks(index, camera)).toThrow(RangeError);
     expect(new Uint8Array(received.buffer)).toEqual(bytes);
     expect(received.geometryRevision).toBe(Number.MAX_SAFE_INTEGER);
@@ -83,7 +92,7 @@ describe('spatial index', () => {
   it('preserves a transferable empty index and validates the frustum before writing out', () => {
     const index = buildSpatialIndex(packScene(emptyScene()));
     expect(index.buffer.byteLength).toBe(72);
-    const received = structuredClone(index, { transfer: getSpatialIndexTransferList(index) });
+    const received = structuredClone(index, { transfer: getTransferList(index) });
     expect(index.buffer.byteLength).toBe(0);
     const out = [7];
     const query = (camera: CameraView, marginCss?: number) =>
@@ -133,13 +142,13 @@ describe('spatial index', () => {
       };
     });
     const index = buildSpatialIndex({ ...source, chunks });
-    const transferred = structuredClone(index, { transfer: getSpatialIndexTransferList(index) });
+    const transferred = structuredClone(index, { transfer: getTransferList(index) });
     const tree = decodeSpatialIndex(transferred);
     expect(tree.chunkTreeBoxes.every(Number.isFinite)).toBe(true);
     expect(queryFrustumChunks(transferred, plan)).toEqual([16]);
   });
 
-  it('rounds Float32 and Float64 upper boundaries outward after adding a span', () => {
+  it('rounds Float32 and Float64 upper boundaries outward across signs and magnitudes', () => {
     for (const [offset, span] of [
       [0, 2 ** 24 + 1],
       [1 / 64, 2 ** 24],
@@ -150,7 +159,7 @@ describe('spatial index', () => {
         ...emptyScene(),
         origin,
         containers,
-        fragments: fragments.map((f) => ({ ...f, ...origin, spanU: 10.1 })),
+        fragments: fragments.map((f) => ({ ...f, ...origin, spanU: 10.1, spanV: 10.2 })),
         nodes: [{ id: 'a', containerId: 'root', footprint: [span, 1] }],
         placements: [
           {
@@ -168,14 +177,19 @@ describe('spatial index', () => {
       expect(tree.entityTreeBoxes[0]).toBe(offset);
       expect(tree.entityTreeBoxes[3]).toBeGreaterThanOrEqual(offset + span);
       expect(tree.fragmentTreeBoxes[2]).toBeGreaterThan(origin.u + 10.1);
+      expect(tree.fragmentTreeBoxes[3]).toBeGreaterThan(origin.v + 10.2);
     }
+    expect(f64AddUp(-1e6, 10.3)).toBe(-1e6 + 10.3);
     expect(froundUp(-16777219)).toBe(-16777218);
     expect(froundUp(-Number.MIN_VALUE)).toBe(0);
     expect(froundUp(Number.MIN_VALUE)).toBe(2 ** -149);
     expect(() => froundUp(-1e39)).toThrow(RangeError);
     const maxF32 = Math.fround(3.4028234663852886e38);
     expect(() => froundUp(maxF32 * (1 + Number.EPSILON))).toThrow(RangeError);
+    expect(f64AddUp(-1e6, 2 ** -35)).toBeGreaterThan(-1e6);
+    expect(f64AddUp(2 ** -55, 1)).toBeGreaterThan(1);
     expect(() => f64AddUp(Number.MAX_VALUE, Number.MIN_VALUE)).toThrow(RangeError);
+    expect(() => f64AddUp(Number.MIN_VALUE, Number.MAX_VALUE)).toThrow(RangeError);
   });
 
   it('uses spatial hosts independently of parent order for fragment depth', () => {
@@ -202,7 +216,7 @@ describe('spatial index', () => {
     ]).toEqual([1, 0, 2]);
   });
 
-  it('rejects invalid scene records, links, placements and detached columns', () => {
+  it('rejects invalid scene records, links, placements, under-sized chunk bounds and detached columns', () => {
     const source = packScene(sampleScene());
     const f = source.fragments[0]!;
     const c = source.containers[0]!;
@@ -219,10 +233,31 @@ describe('spatial index', () => {
         ...source,
         chunks: source.chunks.map((chunk) => ({ ...chunk, origin: new Float64Array([0, 0, 1]) })),
       },
+      {
+        ...source,
+        chunks: source.chunks.map((chunk) => ({
+          ...chunk,
+          bounds: { ...chunk.bounds, maxHeightZ: 0 },
+        })),
+      },
+      {
+        ...source,
+        chunks: source.chunks.map((chunk) => ({
+          ...chunk,
+          bounds: { ...chunk.bounds, maxU: chunk.bounds.minU },
+        })),
+      },
     ];
     for (const snapshot of invalid) {
       expect(() => buildSpatialIndex(snapshot as SceneSnapshot)).toThrow(RangeError);
     }
+
+    const collapsed = structuredClone(source);
+    const firstChunk = collapsed.chunks.find((chunk) => chunk.nodes.u.length > 0)!;
+    firstChunk.nodes.u[0] = 1e20;
+    firstChunk.bounds.maxU = 1e21;
+    expect(() => buildSpatialIndex(collapsed)).toThrow(RangeError);
+
     const nested = packScene({
       ...sampleScene(),
       containers: [...sampleScene().containers, { id: 'nested', parentId: 'root' }],
@@ -251,38 +286,115 @@ describe('spatial index', () => {
     expect(() => buildSpatialIndex(source)).toThrow(RangeError);
   });
 
-  it('rejects malformed or resizable index buffers before traversal', () => {
-    const source = buildSpatialIndex(oneChunk(17));
+  it('rejects forged, shadowed, resizable, or malformed index buffers lazily before reading each section', () => {
+    const snapshot = oneChunk(17);
+    const source = buildSpatialIndex(snapshot);
     const tree = decodeSpatialIndex(source);
-    const invalid: SpatialIndex[] = [
+    const world = compileWorldPack(Prisms);
+    const camera: CameraView = {
+      mode: 'plan',
+      centerU: 0.5,
+      centerV: 0.5,
+      zoom: 32,
+      widthCss: 100,
+      heightCss: 100,
+    };
+
+    const forgedTag = {
+      [Symbol.toStringTag]: 'ArrayBuffer',
+      byteLength: 72,
+      *[Symbol.iterator]() {
+        yield* new Uint32Array(buildSpatialIndex(packScene(emptyScene())).buffer);
+      },
+    };
+    const proxied = new Proxy(source.buffer.slice(), {});
+    const shadowedDetached = source.buffer.slice();
+    const shadowedIndex: SpatialIndex = { ...source, buffer: shadowedDetached };
+    expect(queryFrustumChunks(shadowedIndex, camera)).toEqual([0]);
+    structuredClone(shadowedDetached, { transfer: [shadowedDetached] });
+    Object.defineProperty(shadowedDetached, 'byteLength', { value: source.buffer.byteLength });
+    expect(() => queryFrustumChunks(shadowedIndex, camera)).toThrow(RangeError);
+
+    const FlexibleBuffer = ArrayBuffer as unknown as new (
+      length: number,
+      options: { maxByteLength: number },
+    ) => ArrayBuffer;
+    const resizable = new FlexibleBuffer(source.buffer.byteLength, {
+      maxByteLength: source.buffer.byteLength * 2,
+    });
+    new Uint8Array(resizable).set(new Uint8Array(source.buffer));
+    Object.defineProperty(resizable, 'resizable', { value: false });
+
+    const eagerInvalid: SpatialIndex[] = [
       { ...source, chunkCount: 2 },
       { ...source, geometryRevision: 1.5 },
       { ...source, buffer: source.buffer.slice(8) },
+      { ...source, buffer: forgedTag as unknown as ArrayBuffer },
+      { ...source, buffer: proxied },
+      { ...source, buffer: resizable },
     ];
     for (const [byte, value] of [
       [0, 0],
       [52, 2 ** 21],
       [60, 1],
-      [tree.entityTreeIndices.byteOffset, 17],
-      [tree.entityTreeLevels.byteOffset, 18],
       [tree.chunkEntityLevelOffsets.byteOffset + 4, 3],
     ] as const) {
       const buffer = source.buffer.slice();
       new Uint32Array(buffer, byte, 1)[0] = value;
-      invalid.push({ ...source, buffer });
+      eagerInvalid.push({ ...source, buffer });
     }
-    const FlexibleBuffer = ArrayBuffer as unknown as new (
-      length: number,
-      options: { maxByteLength: number },
-    ) => ArrayBuffer;
-    const buffer = new FlexibleBuffer(source.buffer.byteLength, {
-      maxByteLength: source.buffer.byteLength * 2,
-    });
-    new Uint8Array(buffer).set(new Uint8Array(source.buffer));
-    invalid.push({ ...source, buffer });
-    for (const index of invalid) {
+    for (const index of eagerInvalid) {
       expect(() => queryFrustumChunks(index, plan)).toThrow(RangeError);
     }
+
+    // Chunk tree corruptions fail on queryFrustumChunks (lazy chunk-tree validation).
+    const badChunkMinZ = source.buffer.slice();
+    new Float64Array(badChunkMinZ, tree.chunkTreeBoxes.byteOffset, 6)[2] = -1;
+    expect(() => queryFrustumChunks({ ...source, buffer: badChunkMinZ }, plan)).toThrow(RangeError);
+
+    // Entity tree corruptions fail when pick() enters the corrupted chunk.
+    const entityMutations: Array<(buf: ArrayBuffer) => void> = [
+      (buf) => {
+        new Uint32Array(buf, tree.entityTreeIndices.byteOffset, 1)[0] = 17;
+      },
+      (buf) => {
+        // Duplicate leaf index (leaf 1 equals leaf 0).
+        const leaves = new Uint32Array(buf, tree.entityTreeIndices.byteOffset, 2);
+        leaves[1] = leaves[0]!;
+      },
+      (buf) => {
+        new Uint32Array(buf, tree.entityTreeLevels.byteOffset, 1)[0] = 18;
+      },
+      (buf) => {
+        // Shrink parent box maxU below child maxU.
+        new Float32Array(buf, tree.entityTreeBoxes.byteOffset + 17 * 24, 6)[3] = 0;
+      },
+    ];
+    for (const mutate of entityMutations) {
+      const buffer = source.buffer.slice();
+      mutate(buffer);
+      const corrupted: SpatialIndex = { ...source, buffer };
+      // Cold frustum query stays O(C) and does not scan entity trees.
+      expect(queryFrustumChunks(corrupted, camera)).toEqual([0]);
+      // Entering chunk 0 validates its entity tree and throws RangeError.
+      expect(() => pick({ snapshot, index: corrupted, camera, world, xCss: 50, yCss: 50 })).toThrow(
+        RangeError,
+      );
+    }
+
+    // Fragment tree corruptions fail when pick() enters the ground fallback.
+    const badDepth = source.buffer.slice();
+    new Uint32Array(badDepth, tree.fragmentDepths.byteOffset, 1)[0] = 1;
+    expect(() =>
+      pick({
+        snapshot,
+        index: { ...source, buffer: badDepth },
+        camera: { ...camera, centerU: 1.5, centerV: 1.5 },
+        world,
+        xCss: 50,
+        yCss: 50,
+      }),
+    ).toThrow(RangeError);
   });
 
   it('matches a scan of camera-intersecting chunks, including ground-only chunks and tall roofs', () => {

@@ -1,6 +1,6 @@
 import { check, isPlainObject } from '../guards.js';
 
-export { check, forEachDense, isPlainObject } from '../guards.js';
+export { check, forEachDense, isPlainObject, own } from '../guards.js';
 
 export function formatValue(value: unknown): string {
   if (
@@ -20,10 +20,6 @@ export function formatValue(value: unknown): string {
 export function checkObject(value: unknown, context: string): Record<string, unknown> {
   check(isPlainObject(value), `Expected an object for ${context}`);
   return value;
-}
-
-export function own(obj: Record<string, unknown>, key: string): unknown {
-  return Object.hasOwn(obj, key) ? obj[key] : undefined;
 }
 
 export function addId(ids: Set<string>, id: unknown, context: string): string {
