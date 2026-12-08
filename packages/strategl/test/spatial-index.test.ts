@@ -129,7 +129,7 @@ describe('spatial index', () => {
     expect(tree.chunkEntityNodeOffsets[1]).toBe(tree.entityTreeIndices.length);
   });
 
-  it('sorts >= 256 leaves stably by unsigned Hilbert key across odd and even radix passes', () => {
+  it('sorts leaves stably by unsigned Hilbert key across insertion and radix thresholds', () => {
     // All four dyadic Float32 coordinates have low Hilbert byte 0xaa (uniform pass 0),
     // while bytes 1..3 vary (3 non-uniform passes -> exercises odd-pass copy-back).
     // Listed in reverse key order: 0xeaaaaaaa, 0xaaaaaaaa, 0x03aaaaaa, 0x000003aa.
@@ -139,7 +139,7 @@ describe('spatial index', () => {
       [0, 4096 / 4096],
       [0, 16 / 4096],
     ] as const;
-    for (const count of [255, 256, 257]) {
+    for (const count of [63, 64, 65]) {
       const nodes = Array.from({ length: count }, (_, i) => ({
         id: `n-${i}`,
         containerId: 'root',
@@ -186,44 +186,49 @@ describe('spatial index', () => {
       expect(leafOrder).toEqual(expected);
     }
 
-    // Also cover 4 non-uniform passes including exact 0x00000000 and 0xffffffff unsigned bounds.
+    // Also cover 4 non-uniform passes including exact 0x00000000 and 0xffffffff unsigned bounds
+    // across both insertion sort (< 64) and radix sort (>= 64).
     const fullCoords = [
       [65535 / 4096, 0], // 0xffffffff
       [0, 0], // 0x00000000
       [65535 / 4096, 65535 / 4096], // 0xaaaaaaaa
       [0, 4096 / 4096], // 0x03aaaaaa
     ] as const;
-    const count = 256;
-    const nodes = Array.from({ length: count }, (_, i) => ({ id: `b-${i}`, containerId: 'root' }));
-    const boundarySnap = packScene({
-      ...emptyScene(),
-      containers: [{ id: 'root', parentId: null }],
-      fragments: [
-        {
-          fragmentId: 'ground',
-          logicalContainerId: 'root',
-          spatialHostId: 'root',
-          role: 'primary',
-          u: 0,
-          v: 0,
-          spanU: 16,
-          spanV: 16,
-        },
-      ],
-      nodes,
-      placements: nodes.map((node, i) => {
-        const [u, v] = fullCoords[i % fullCoords.length]!;
-        return { entityId: node.id, fragmentId: 'ground', u, v, baseZ: 0, heightEnvelope: 0 };
-      }),
-    });
-    const boundaryTree = decodeSpatialIndex(buildSpatialIndex(boundarySnap));
-    const expectedFull: number[] = [];
-    for (const group of [1, 3, 2, 0]) {
-      for (let i = group; i < count; i += 4) {
-        expectedFull.push(i);
+    for (const count of [63, 64]) {
+      const nodes = Array.from({ length: count }, (_, i) => ({
+        id: `b-${i}`,
+        containerId: 'root',
+      }));
+      const boundarySnap = packScene({
+        ...emptyScene(),
+        containers: [{ id: 'root', parentId: null }],
+        fragments: [
+          {
+            fragmentId: 'ground',
+            logicalContainerId: 'root',
+            spatialHostId: 'root',
+            role: 'primary',
+            u: 0,
+            v: 0,
+            spanU: 16,
+            spanV: 16,
+          },
+        ],
+        nodes,
+        placements: nodes.map((node, i) => {
+          const [u, v] = fullCoords[i % fullCoords.length]!;
+          return { entityId: node.id, fragmentId: 'ground', u, v, baseZ: 0, heightEnvelope: 0 };
+        }),
+      });
+      const boundaryTree = decodeSpatialIndex(buildSpatialIndex(boundarySnap));
+      const expectedFull: number[] = [];
+      for (const group of [1, 3, 2, 0]) {
+        for (let i = group; i < count; i += 4) {
+          expectedFull.push(i);
+        }
       }
+      expect([...boundaryTree.entityTreeIndices.subarray(0, count)]).toEqual(expectedFull);
     }
-    expect([...boundaryTree.entityTreeIndices.subarray(0, count)]).toEqual(expectedFull);
   });
 
   it('orders extreme finite Hilbert centers without NaNs in index bounds', () => {
@@ -506,7 +511,9 @@ describe('spatial index', () => {
     ];
     for (const [byte, value] of [
       [0, 0],
-      [52, 2 ** 21],
+      [4, 2],
+      [8, 8],
+      [56, 1],
       [60, 1],
       [tree.chunkEntityLevelOffsets.byteOffset + 4, 3],
     ] as const) {
@@ -514,6 +521,10 @@ describe('spatial index', () => {
       new Uint32Array(buffer, byte, 1)[0] = value;
       eagerInvalid.push({ ...source, buffer });
     }
+    // High word >= 2^21 exceeds MAX_SAFE_INTEGER; match geometryRevision so checkMetadata cannot mask readHeader().
+    const unsafeRevisionBuffer = source.buffer.slice();
+    new Uint32Array(unsafeRevisionBuffer, 48, 2).set([0, 2 ** 21]);
+    eagerInvalid.push({ ...source, geometryRevision: 2 ** 53, buffer: unsafeRevisionBuffer });
     // Each header tree-size invariant (chunkNodes, chunkLevels, fragmentNodes, fragmentLevels)
     // must be rejected eagerly in O(1) without masking by its peer, even on getTransferList().
     const emptyBuf = buildSpatialIndex(packScene(emptyScene()));

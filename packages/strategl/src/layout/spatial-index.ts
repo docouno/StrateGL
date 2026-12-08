@@ -2,6 +2,7 @@ import { check, intrinsicGetter, isPlainObject } from '../guards.js';
 import type { ObjectColumns } from './columns.js';
 import {
   packTree,
+  RADIX_SORT_THRESHOLD,
   SPATIAL_NODE_SIZE,
   treeLevelCount,
   treeNodeCount,
@@ -404,8 +405,8 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
   const views = readViews(buffer, counts);
   const leaves = new Float64Array(largestTree * 6);
   const keys = new Uint32Array(largestTree);
-  const sortScratch = new Uint32Array(largestTree >= 256 ? largestTree : 0);
-  const radixCounts = new Uint32Array(largestTree >= 256 ? 256 : 0);
+  const sortScratch = new Uint32Array(largestTree >= RADIX_SORT_THRESHOLD ? largestTree : 0);
+  const radixCounts = new Uint32Array(largestTree >= RADIX_SORT_THRESHOLD ? 256 : 0);
   for (let i = 0; i < chunkCount; i++) {
     const b = snapshot.chunks[i]!.bounds;
     const o = i * 6;

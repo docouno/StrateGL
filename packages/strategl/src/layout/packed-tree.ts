@@ -1,6 +1,7 @@
 import { check } from '../guards.js';
 
 export const SPATIAL_NODE_SIZE = 16;
+export const RADIX_SORT_THRESHOLD = 64;
 
 export interface PackedTree {
   readonly boxes: Float32Array | Float64Array;
@@ -54,6 +55,21 @@ function quantize(center: number, min: number, halfSpan: number): number {
     0xffff,
     Math.max(0, Math.floor(0xffff * ((center * 0.5 - min * 0.5) / halfSpan))),
   );
+}
+
+/** Stable in-place sort by unsigned 32-bit key for small trees, preserving index order on ties. */
+function insertionSortIndices(leafIndices: Uint32Array, keys: Uint32Array): void {
+  const n = leafIndices.length;
+  for (let i = 1; i < n; i++) {
+    const idx = leafIndices[i]!;
+    const key = keys[idx]!;
+    let j = i - 1;
+    while (j >= 0 && keys[leafIndices[j]!]! > key) {
+      leafIndices[j + 1] = leafIndices[j]!;
+      j--;
+    }
+    leafIndices[j + 1] = idx;
+  }
 }
 
 /** Stable 8-bit LSD radix sort by unsigned 32-bit key, preserving original index order on ties. */
@@ -140,10 +156,10 @@ export function packTree(
       const v = leaves[offset + 1]! * 0.5 + leaves[offset + dimensions + 1]! * 0.5;
       keys[i] = hilbertKey(quantize(u, minU, halfU), quantize(v, minV, halfV));
     }
-    if (leafCount >= 256) {
+    if (leafCount >= RADIX_SORT_THRESHOLD) {
       radixSortIndices(leafIndices, keys, scratch, radixCounts);
     } else {
-      leafIndices.sort((a, b) => keys[a]! - keys[b]! || a - b);
+      insertionSortIndices(leafIndices, keys);
     }
   }
 

@@ -163,6 +163,16 @@ function checkChunkColumns(chunk: SceneSnapshot['chunks'][number]): {
   return { nodeCount, landmarkCount };
 }
 
+function isFragmentBefore(
+  frag: { readonly u: number; readonly v: number },
+  id: string,
+  targetFrag: { readonly u: number; readonly v: number },
+  targetId: string,
+): boolean {
+  const diff = frag.v - targetFrag.v || frag.u - targetFrag.u;
+  return diff < 0 || (diff === 0 && id < targetId);
+}
+
 /**
  * Computes exact tree metadata for one already-resolved target without sorting or building
  * the full FocusTraversal table (avoids allocating traversal structures on pointer clicks).
@@ -178,65 +188,50 @@ export function focusTargetInfo(
     const targetFragIndex = target.fragmentIndices[0]!;
     const targetFrag = snapshot.fragments[targetFragIndex]!;
     const parentId = target.parentId;
+    const fragments = snapshot.fragments;
     let parentFragIndex = -1;
-    let siblingContainers = 1;
+    let siblingContainers = 0;
     let beforeContainers = 0;
     let childContainers = 0;
+    let unresolvedSiblings: Set<string> | null = null;
 
-    if (snapshot.containers.length > 1) {
-      const fragments = snapshot.fragments;
-      let unresolvedSiblings: Set<string> | null = null;
-      siblingContainers = 0;
-      for (let ci = 0; ci < snapshot.containers.length; ci++) {
-        const other = snapshot.containers[ci]!;
-        if (other.id === parentId) {
-          const direct = fragments[ci];
-          if (
-            direct !== undefined &&
-            direct.role === 'primary' &&
-            direct.logicalContainerId === parentId
-          ) {
-            parentFragIndex = ci;
-          }
-        }
-        if (other.parentId === target.id) {
-          childContainers++;
-        }
-        if (other.parentId === parentId) {
-          siblingContainers++;
-          if (other.id !== target.id) {
-            const direct = fragments[ci];
-            if (
-              direct !== undefined &&
-              direct.role === 'primary' &&
-              direct.logicalContainerId === other.id
-            ) {
-              const diff = direct.v - targetFrag.v || direct.u - targetFrag.u;
-              if (diff < 0 || (diff === 0 && other.id < target.id)) {
-                beforeContainers++;
-              }
-            } else {
-              unresolvedSiblings ??= new Set();
-              unresolvedSiblings.add(other.id);
-            }
-          }
-        }
+    for (let ci = 0; ci < snapshot.containers.length; ci++) {
+      const other = snapshot.containers[ci]!;
+      const direct = fragments[ci];
+      if (other.id === parentId && direct?.logicalContainerId === parentId) {
+        parentFragIndex = ci;
       }
-      if ((parentId !== null && parentFragIndex === -1) || unresolvedSiblings !== null) {
-        for (let fi = 0; fi < fragments.length; fi++) {
-          const f = fragments[fi]!;
-          if (f.role !== 'primary') {
-            continue;
-          }
-          if (parentFragIndex === -1 && f.logicalContainerId === parentId) {
-            parentFragIndex = fi;
-          }
-          if (unresolvedSiblings !== null && unresolvedSiblings.has(f.logicalContainerId)) {
-            const diff = f.v - targetFrag.v || f.u - targetFrag.u;
-            if (diff < 0 || (diff === 0 && f.logicalContainerId < target.id)) {
-              beforeContainers++;
-            }
-          }
+      if (other.parentId === target.id) {
+        childContainers++;
+      }
+      if (other.parentId !== parentId) {
+        continue;
+      }
+      siblingContainers++;
+      if (other.id === target.id) {
+        continue;
+      }
+      if (direct?.logicalContainerId === other.id) {
+        if (isFragmentBefore(direct, other.id, targetFrag, target.id)) {
+          beforeContainers++;
+        }
+      } else {
+        unresolvedSiblings ??= new Set();
+        unresolvedSiblings.add(other.id);
+      }
+    }
+    if ((parentId !== null && parentFragIndex === -1) || unresolvedSiblings !== null) {
+      for (let fi = 0; fi < fragments.length; fi++) {
+        const f = fragments[fi]!;
+        if (parentFragIndex === -1 && f.logicalContainerId === parentId) {
+          parentFragIndex = fi;
+        }
+        if (
+          unresolvedSiblings !== null &&
+          unresolvedSiblings.has(f.logicalContainerId) &&
+          isFragmentBefore(f, f.logicalContainerId, targetFrag, target.id)
+        ) {
+          beforeContainers++;
         }
       }
     }

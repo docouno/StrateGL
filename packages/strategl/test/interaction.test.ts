@@ -865,12 +865,32 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
     { ...snapshot, chunks: null as unknown as SceneSnapshot['chunks'] },
     { ...snapshot, chunks: undefined as unknown as SceneSnapshot['chunks'] },
     { ...snapshot, chunks: { length: 1e8 } as unknown as SceneSnapshot['chunks'] },
-    { ...snapshot, chunks: Array<SceneSnapshot['chunks'][number]>(1e8) },
+    { ...snapshot, chunks: Object.assign({ length: snapshot.chunks.length }, snapshot.chunks) },
   ];
   for (const invalid of invalidScenes) {
     expect(() => createInteractionController({ snapshot: invalid })).toThrow(RangeError);
     expect(() => controller.setScene(invalid)).toThrow(RangeError);
   }
+  // Sparse chunk arrays must fail before allocating per-chunk Uint32Arrays.
+  const sparseChunksScene: SceneSnapshot = {
+    ...snapshot,
+    chunks: Array<SceneSnapshot['chunks'][number]>(1e8),
+  };
+  const OriginalUint32Array = globalThis.Uint32Array;
+  const allocatedLengths: number[] = [];
+  globalThis.Uint32Array = new Proxy(OriginalUint32Array, {
+    construct(target, args: [number], newTarget) {
+      allocatedLengths.push(args[0]);
+      return Reflect.construct(target, args, newTarget) as Uint32Array<ArrayBuffer>;
+    },
+  });
+  try {
+    expect(() => createInteractionController({ snapshot: sparseChunksScene })).toThrow(RangeError);
+    expect(() => controller.setScene(sparseChunksScene)).toThrow(RangeError);
+  } finally {
+    globalThis.Uint32Array = OriginalUint32Array;
+  }
+  expect(allocatedLengths.every((len) => len < 1e8)).toBe(true);
   const before = controller.selection;
   const highlights = controller.getHighlights();
   expect(() =>

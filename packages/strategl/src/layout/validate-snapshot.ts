@@ -286,29 +286,22 @@ export function validateSceneSnapshot(
   if (collectTargets) {
     check(totalTargets <= 0xffffffff, 'Too many interaction targets');
   }
-  const rawChunks: unknown = snapshot.chunks;
-  if (!Array.isArray(rawChunks)) {
-    throw new RangeError('Expected an array for snapshot chunks');
-  }
-  const denseChunks: readonly unknown[] = rawChunks;
-  for (let i = 0; i < denseChunks.length; i++) {
-    if (denseChunks[i] === undefined && !Object.hasOwn(denseChunks, i)) {
-      throw new RangeError(`Sparse entry at index ${i} in snapshot chunks`);
-    }
-  }
+  const chunks = snapshot.chunks;
+  forEachDense(chunks, 'snapshot chunks', (raw) => {
+    check(isPlainObject(raw), 'Invalid snapshot chunk');
+  });
   const totalEntities = snapshot.nodes.length + snapshot.landmarks.length;
   const entityChunks = collectTargets ? new Uint32Array(totalEntities) : null;
   const entityRows = collectTargets ? new Uint32Array(totalEntities) : null;
-  const chunkNodeCounts = collectTargets ? new Uint32Array(denseChunks.length) : null;
-  const chunkLandmarkCounts = collectTargets ? new Uint32Array(denseChunks.length) : null;
+  const chunkNodeCounts = collectTargets ? new Uint32Array(chunks.length) : null;
+  const chunkLandmarkCounts = collectTargets ? new Uint32Array(chunks.length) : null;
 
   const seenNodes = new Uint8Array(snapshot.nodes.length);
   const seenLandmarks = new Uint8Array(snapshot.landmarks.length);
   let nodeCount = 0;
   let landmarkCount = 0;
-  for (let i = 0; i < denseChunks.length; i++) {
-    check(isPlainObject(denseChunks[i]), 'Invalid snapshot chunk');
-    const { geometryRevision, origin, bounds, nodes, landmarks } = snapshot.chunks[i]!;
+  for (let i = 0; i < chunks.length; i++) {
+    const { geometryRevision, origin, bounds, nodes, landmarks } = chunks[i]!;
     check(
       geometryRevision === snapshot.geometryRevision && hasValidOrigin(origin),
       'Invalid or detached snapshot chunk origin',
