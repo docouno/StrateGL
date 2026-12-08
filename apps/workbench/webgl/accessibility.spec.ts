@@ -272,6 +272,18 @@ test('updates metadata and announces only committed controlled selection', async
   expect((await current(page)).lives).toContain(
     'Deselected Node node-3, in root. 2 items selected.',
   );
+  // Single-item add fast-path for both known and unknown controlled IDs.
+  await page.evaluate(() =>
+    window.focusFixture.controller.sync({ selection: ['node-1', 'node-2', 'node-3'] }),
+  );
+  expect((await current(page)).lives).toContain('Selected Node node-3, in root. 3 items selected.');
+  await page.evaluate(() =>
+    window.focusFixture.controller.sync({ selection: ['node-1', 'node-2', 'node-3', 'ghost-id'] }),
+  );
+  expect((await current(page)).lives).toContain('4 items selected.');
+  await page.evaluate(() =>
+    window.focusFixture.controller.sync({ selection: ['node-1', 'node-2'] }),
+  );
   await page.keyboard.press('Enter');
   await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['node-1'] }));
   expect((await current(page)).lives).toContain('Selected Node node-1, in root. 1 item selected.');

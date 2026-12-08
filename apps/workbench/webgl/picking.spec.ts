@@ -207,3 +207,169 @@ test('picks the nearest visible assembly at WebGL pixel centers in both projecti
     expect(colors[2]).toEqual([0, 0, 0, 255]);
   }
 });
+
+test('matches WebGL pixels for asymmetric multi-box assemblies, detail modes, and face orientation', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const { api, backend, ready, ...lab } = window.renderLab;
+    await ready;
+    const { packScene, buildSpatialIndex } = await import('strategl/layout');
+    const material = 'stone';
+    const variant = { assembly: 'arch', variant: 'default' };
+    const custom: WorldPack = {
+      ...api.Prisms,
+      materials: {
+        tileWidth: 1,
+        tileHeight: 1,
+        tiles: [
+          { id: material, albedo: Uint8Array.of(255, 255, 255, 255), masks: Uint8Array.of(255, 0) },
+        ],
+      },
+      node: variant,
+      landmarkFallback: variant,
+      assemblies: [
+        {
+          id: variant.assembly,
+          variants: [
+            {
+              id: variant.variant,
+              sizes: [{ footprint: [5, 1], heightEnvelope: 4 }],
+              coarseMaterial: material,
+              planMaterial: material,
+              stages: [
+                {
+                  id: 'arch',
+                  threshold: 0,
+                  boxes: [
+                    { min: [0, 0, 0], max: [0.2, 1, 1], material },
+                    { min: [0.8, 0, 0], max: [1, 1, 1], material },
+                    { min: [0.2, 0, 0.75], max: [0.8, 1, 1], material },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const world = api.compileWorldPack(custom);
+    lab.registerWorld(world);
+    lab.resize(256, 200, 1);
+
+    const snapshot = packScene({
+      origin: { u: 0, v: 0 },
+      containers: [{ id: 'root', parentId: null }],
+      fragments: [
+        {
+          u: -6,
+          v: -6,
+          fragmentId: 'root-ground',
+          logicalContainerId: 'root',
+          spatialHostId: 'root',
+          role: 'primary',
+          spanU: 16,
+          spanV: 16,
+        },
+      ],
+      nodes: [{ id: 'arch', containerId: 'root', footprint: [5, 1] }],
+      landmarks: [],
+      placements: [
+        { entityId: 'arch', fragmentId: 'root-ground', u: 0, v: 0, baseZ: 2, heightEnvelope: 4 },
+      ],
+      edges: [],
+      routes: [],
+      corridors: [],
+    });
+    const spatialIndex = buildSpatialIndex(snapshot);
+    const camera = lab.camera('isometric', 24, -1.5, -3.5);
+
+    const probes = [
+      // Open arch gap underneath the top bridge: empty in 'full', filled in 'coarse'.
+      [2.5, 0.5, 2.5],
+      // Top bridge roof -> 'top' face (brightest WebGL normal shading).
+      [2.5, 0.5, 6],
+      // Right pillar +V side -> 'vMax' face (medium WebGL normal shading).
+      [4.5, 1, 4],
+      // Right pillar +U side -> 'uMax' face (darkest WebGL normal shading).
+      [5, 0.5, 4],
+    ] as const;
+    const pixels = probes.map(([u, v, z]) => {
+      const p = camera.project(u, v, z, { x: 0, y: 0 });
+      const x = Math.floor(p.x);
+      const y = Math.floor(p.y);
+      return { x, y, xCss: x + 0.5, yCss: y + 0.5 };
+    });
+
+    const source: AssemblySource = { type: 'node', footprint: [5, 1], heightEnvelope: 4 };
+    const renderDetail = (detail: 'full' | 'coarse') => {
+      const resolved = world.resolve({
+        source,
+        view: { mode: 'isometric' },
+        detail,
+        appearance: { accent: '#ffffff' },
+      });
+      const volumes = lab.assemblyVolumes(resolved, 'isometric', [0, 0, 2]);
+      backend.setChunk('arch', {
+        ...lab.chunk(volumes, 0, 0),
+        geometryRevision: detail === 'full' ? 1 : 2,
+      });
+      backend.draw(lab.frame(camera, ['arch']));
+      return pixels.map(({ x, y }) => lab.pixel(x, y));
+    };
+
+    const fullColors = renderDetail('full');
+    const coarseColors = renderDetail('coarse');
+    const fullHits = pixels.map(({ xCss, yCss }) => {
+      const hit = api.pick({
+        snapshot,
+        index: spatialIndex,
+        camera,
+        world,
+        xCss,
+        yCss,
+        detail: 'full',
+      });
+      return {
+        kind: hit.kind,
+        id: 'id' in hit ? hit.id : null,
+        face: 'face' in hit ? (hit.face ?? null) : null,
+      };
+    });
+    const coarseGapHit = api.pick({
+      snapshot,
+      index: spatialIndex,
+      camera,
+      world,
+      xCss: pixels[0]!.xCss,
+      yCss: pixels[0]!.yCss,
+      detail: 'coarse',
+    });
+    return {
+      fullColors,
+      coarseColors,
+      fullHits,
+      coarseGapHit: { kind: coarseGapHit.kind, id: 'id' in coarseGapHit ? coarseGapHit.id : null },
+      error: lab.gl.getError(),
+    };
+  });
+
+  expect(proof.error).toBe(0);
+  // Open gap in full detail renders black and picks container; coarse detail fills the shell and picks arch.
+  expect(proof.fullColors[0]).toEqual([0, 0, 0, 255]);
+  expect(proof.fullHits[0]).toEqual({ kind: 'container', id: 'root', face: null });
+  expect(proof.coarseColors[0]![0]).toBeGreaterThan(80);
+  expect(proof.coarseGapHit).toEqual({ kind: 'node', id: 'arch' });
+
+  // Face parity: CPU face classification matches WebGL three-face directional shading (top > vMax > uMax).
+  expect(proof.fullHits.slice(1)).toEqual([
+    { kind: 'node', id: 'arch', face: 'top' },
+    { kind: 'node', id: 'arch', face: 'vMax' },
+    { kind: 'node', id: 'arch', face: 'uMax' },
+  ]);
+  const [topLuma, vMaxLuma, uMaxLuma] = proof.fullColors.slice(1).map((c) => c[0]!);
+  expect(topLuma).toBeGreaterThan(vMaxLuma!);
+  expect(vMaxLuma).toBeGreaterThan(uMaxLuma!);
+  expect(uMaxLuma).toBeGreaterThan(80);
+});

@@ -6,6 +6,7 @@ import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
 import { axisRange, boundary, cellAt, checkOrigin, local, positiveEnd, slices } from './grid.js';
 import type { EdgeEnd, Node, PlacedScene, Port } from './model.js';
 import { preparePath, type PathSegment } from './path.js';
+import { f64AddUp } from './round-bounds.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from './snapshot.js';
 import { indexScene, uint32 } from './validation.js';
 
@@ -160,6 +161,7 @@ export function packScene(
     include(bounds, endU, endV, top);
     include(bounds, ou + u, ov + v, baseZ);
     include(bounds, ou + u + spanU, ov + v + spanV, baseZ + heightEnvelope);
+    include(bounds, ou + f64AddUp(u, spanU), ov + f64AddUp(v, spanV), baseZ + heightEnvelope);
     include(
       bounds,
       ou + Math.fround(u + Math.fround(spanU)),

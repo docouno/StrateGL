@@ -445,7 +445,7 @@ function sortByCoordPair(
   }
 }
 
-interface FocusPreorderData {
+interface FocusPreorderTables {
   readonly orderBySlot: Uint32Array;
   readonly slotByOrder: Uint32Array;
   readonly centers: Float64Array;
@@ -455,33 +455,22 @@ interface FocusPreorderData {
   readonly containerSetSizes: Uint32Array;
   readonly childCounts: Uint32Array;
   readonly subtreeEnds: Uint32Array;
-  readonly entityOrders: Uint32Array;
 }
 
 /** Build from a validated TargetIndex (shared with InteractionController). */
 export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
   // Build pre-order tables in a separate scope so V8 releases eU/eV/CSR/sort scratch
   // before buildFocusSpatialTree allocates its Hilbert sort buffers.
-  const preorder = buildFocusPreorder(index);
-  const entityTree = buildFocusSpatialTree(preorder.entityOrders, preorder.centers);
-  const containerTree = buildFocusSpatialTree(preorder.containerEntries, preorder.centers);
-  return createFocusTraversal({
-    index,
-    orderBySlot: preorder.orderBySlot,
-    slotByOrder: preorder.slotByOrder,
-    centers: preorder.centers,
-    containerEntries: preorder.containerEntries,
-    containerLevels: preorder.containerLevels,
-    containerPosInSets: preorder.containerPosInSets,
-    containerSetSizes: preorder.containerSetSizes,
-    childCounts: preorder.childCounts,
-    subtreeEnds: preorder.subtreeEnds,
-    entityTree,
-    containerTree,
-  });
+  const { tables, entityOrders } = buildFocusPreorder(index);
+  const entityTree = buildFocusSpatialTree(entityOrders, tables.centers);
+  const containerTree = buildFocusSpatialTree(tables.containerEntries, tables.centers);
+  return createFocusTraversal(index, tables, entityTree, containerTree);
 }
 
-function buildFocusPreorder(index: TargetIndex): FocusPreorderData {
+function buildFocusPreorder(index: TargetIndex): {
+  readonly tables: FocusPreorderTables;
+  readonly entityOrders: Uint32Array;
+} {
   const { snapshot, containerCount, nodeCount } = index;
   const objectCount = nodeCount + snapshot.landmarks.length;
   const count = objectCount + containerCount;
@@ -682,15 +671,17 @@ function buildFocusPreorder(index: TargetIndex): FocusPreorderData {
   }
 
   return {
-    orderBySlot,
-    slotByOrder,
-    centers,
-    containerEntries,
-    containerLevels,
-    containerPosInSets,
-    containerSetSizes,
-    childCounts,
-    subtreeEnds,
+    tables: {
+      orderBySlot,
+      slotByOrder,
+      centers,
+      containerEntries,
+      containerLevels,
+      containerPosInSets,
+      containerSetSizes,
+      childCounts,
+      subtreeEnds,
+    },
     entityOrders,
   };
 
@@ -761,35 +752,22 @@ function findParentContainerOrder(containerEntries: Uint32Array, idx: number): n
   return containerEntries[lo]!;
 }
 
-interface FocusTraversalData {
-  readonly index: TargetIndex;
-  readonly orderBySlot: Uint32Array;
-  readonly slotByOrder: Uint32Array;
-  readonly centers: Float64Array;
-  readonly containerEntries: Uint32Array;
-  readonly containerLevels: Uint32Array;
-  readonly containerPosInSets: Uint32Array;
-  readonly containerSetSizes: Uint32Array;
-  readonly childCounts: Uint32Array;
-  readonly subtreeEnds: Uint32Array;
-  readonly entityTree: FocusSpatialTree;
-  readonly containerTree: FocusSpatialTree;
-}
-
-function createFocusTraversal({
-  index,
-  orderBySlot,
-  slotByOrder,
-  centers,
-  containerEntries,
-  containerLevels,
-  containerPosInSets,
-  containerSetSizes,
-  childCounts,
-  subtreeEnds,
-  entityTree,
-  containerTree,
-}: FocusTraversalData): FocusTraversal {
+function createFocusTraversal(
+  index: TargetIndex,
+  {
+    orderBySlot,
+    slotByOrder,
+    centers,
+    containerEntries,
+    containerLevels,
+    containerPosInSets,
+    containerSetSizes,
+    childCounts,
+    subtreeEnds,
+  }: FocusPreorderTables,
+  entityTree: FocusSpatialTree,
+  containerTree: FocusSpatialTree,
+): FocusTraversal {
   const { snapshot, containerCount, nodeCount } = index;
   const landmarkBase = containerCount + nodeCount;
   const count = slotByOrder.length;

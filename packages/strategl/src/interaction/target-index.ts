@@ -93,6 +93,45 @@ function entityTable(index: TargetIndex, slot: number): RowAddress['kind'] {
   return slot < index.containerCount + index.nodeCount ? 'nodes' : 'landmarks';
 }
 
+export function findSingleSelectionDelta(
+  prev: readonly string[],
+  next: readonly string[],
+): SelectionDelta | undefined {
+  const diff = next.length - prev.length;
+  if (diff !== 1 && diff !== -1) {
+    return undefined;
+  }
+  const longer = diff === 1 ? next : prev;
+  const shorter = diff === 1 ? prev : next;
+  let i = 0;
+  while (i < shorter.length && shorter[i] === longer[i]) {
+    i++;
+  }
+  const id = longer[i]!;
+  for (let j = i; j < shorter.length; j++) {
+    if (shorter[j] !== longer[j + 1]) {
+      return undefined;
+    }
+  }
+  return { id, added: diff === 1 };
+}
+
+function chunkTableKey(chunk: number, isLandmark: boolean): number {
+  return chunk * 2 + (isLandmark ? 1 : 0);
+}
+
+function assertChunkTableAttached(index: TargetIndex, key: number): void {
+  const ci = Math.trunc(key / 2);
+  const isLandmark = key % 2 === 1;
+  const chunk = index.snapshot.chunks[ci]!;
+  const columns = isLandmark ? chunk.landmarks : chunk.nodes;
+  const expected = (isLandmark ? index.chunkLandmarkCounts : index.chunkNodeCounts)[ci]!;
+  check(
+    hasValidOrigin(chunk.origin) && hasObjectColumnLengths(columns, expected),
+    'Interaction snapshot has detached geometry',
+  );
+}
+
 export function assertChunkAttached(index: TargetIndex, ci: number): void {
   const chunk = index.snapshot.chunks[ci]!;
   check(
@@ -344,8 +383,8 @@ export function buildHighlights(
     const item = highlightFor(index, id, slot, mask);
     result.push(item);
     if (item.kind !== 'container') {
-      const chunk = item.address.chunk;
-      selectionChunkCounts.set(chunk, (selectionChunkCounts.get(chunk) ?? 0) + 1);
+      const key = chunkTableKey(item.address.chunk, item.kind === 'landmark');
+      selectionChunkCounts.set(key, (selectionChunkCounts.get(key) ?? 0) + 1);
     }
   }
   if (hoveredId !== null && !sawHover) {
@@ -397,24 +436,27 @@ export function patchHighlights(
       !isContainerSlot(index, deltaSlot) &&
       selectionDelta.added !== selectedIds.has(selectionDelta.id)
     ) {
-      const chunk = index.entityChunks[deltaSlot - index.containerCount]!;
+      const key = chunkTableKey(
+        index.entityChunks[deltaSlot - index.containerCount]!,
+        deltaSlot >= index.containerCount + index.nodeCount,
+      );
       const counts = new Map(current.selectionChunkCounts);
       if (selectionDelta.added) {
-        counts.set(chunk, (counts.get(chunk) ?? 0) + 1);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
       } else {
-        const nextCount = (counts.get(chunk) ?? 0) - 1;
+        const nextCount = (counts.get(key) ?? 0) - 1;
         if (nextCount > 0) {
-          counts.set(chunk, nextCount);
+          counts.set(key, nextCount);
         } else {
-          counts.delete(chunk);
+          counts.delete(key);
         }
       }
       nextChunkCounts = counts.size === 0 ? EMPTY_CHUNK_COUNTS : counts;
     }
   }
 
-  for (const chunk of nextChunkCounts.keys()) {
-    assertChunkAttached(index, chunk);
+  for (const key of nextChunkCounts.keys()) {
+    assertChunkTableAttached(index, key);
   }
   for (const activeId of [nextHover, nextFocus]) {
     if (activeId !== null) {

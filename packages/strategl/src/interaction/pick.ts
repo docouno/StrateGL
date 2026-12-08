@@ -289,8 +289,11 @@ function collectChunks(tree: DecodedSpatialIndex, iso: boolean, scratch: Scratch
   const { rayULo, rayUHi, rayVLo, rayVHi, centerULo, centerUHi, centerVLo, centerVHi } = scratch;
   const candidates = scratch.candidates;
   candidates.size = 0;
+  if (levels.length === 0) {
+    return;
+  }
   let level = levels.length - 1;
-  let sp = pushRange(scratch, 0, levels[level - 1] ?? 0, levels[level] ?? 0, level);
+  let sp = pushRange(scratch, 0, level > 0 ? levels[level - 1]! : 0, levels[level]!, level);
   while (sp > 0) {
     const offset = scratch.stackNodes[--sp]! * 6;
     level = scratch.stackLevels[sp]!;
@@ -621,8 +624,11 @@ function findFragment(
     fragmentTreeIndices: indices,
   } = tree;
   const { centerULo, centerUHi, centerVLo, centerVHi, rayULo, rayUHi, rayVLo, rayVHi } = scratch;
+  if (levels.length === 0) {
+    return -1;
+  }
   let level = levels.length - 1;
-  let sp = pushRange(scratch, 0, levels[level - 1] ?? 0, levels[level] ?? 0, level);
+  let sp = pushRange(scratch, 0, level > 0 ? levels[level - 1]! : 0, levels[level]!, level);
   let bestFragment = -1;
   let bestDepth = -1;
   while (sp > 0) {

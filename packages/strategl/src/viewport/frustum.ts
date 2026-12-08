@@ -116,7 +116,7 @@ export function queryFrustumChunks(
   try {
     let level = levels.length - 1;
     const top = level;
-    stack[2 * level] = levels[level - 1] ?? 0;
+    stack[2 * level] = level > 0 ? levels[level - 1]! : 0;
     stack[2 * level + 1] = levels[level]!;
     while (level <= top) {
       const cursor = 2 * level;

@@ -688,6 +688,40 @@ it('merges roles in deterministic render order and exposes exact Float64 bounds 
   expect(controller.highlightRevision).toBe(revision);
   expect(controller.getHighlights()).toBe(highlights);
   expect(invalidate).toHaveBeenCalledTimes(1);
+
+  // Incremental binary-search patching must preserve exact order for landmarks after nodes in the
+  // same chunk (b2 after a2) and between multiple containers (root before sub).
+  controller.sync({ selection: ['b', 'a', 'a2', 'sub'] });
+  controller.setHover('b2');
+  expect(controller.getHighlights().map((h) => h.id)).toEqual(['b', 'a', 'a2', 'b2', 'sub']);
+  controller.sync({ selection: ['b', 'a', 'a2', 'b2', 'sub'] });
+  controller.setHover('root');
+  expect(controller.getHighlights().map((h) => h.id)).toEqual([
+    'b',
+    'a',
+    'a2',
+    'b2',
+    'root',
+    'sub',
+  ]);
+  controller.setHover(null);
+  expect(controller.getHighlights().map((h) => h.id)).toEqual(['b', 'a', 'a2', 'b2', 'sub']);
+
+  // Length-diff-1 replacements that change > 1 ID (e.g. ['a', 'b'] -> ['root'] and ['a'] -> ['b', 'root'])
+  // must reject single-delta patching and rebuild both highlights and selectionSet accurately.
+  const replaceCtrl = createInteractionController({ snapshot, defaultSelection: ['a', 'b'] });
+  replaceCtrl.select('root', 'replace');
+  expect(replaceCtrl.getHighlights().map((h) => h.id)).toEqual(['root']);
+  replaceCtrl.select('a', 'toggle');
+  expect(replaceCtrl.selection).toEqual(['root', 'a']);
+  expect(replaceCtrl.getHighlights().map((h) => h.id)).toEqual(['a', 'root']);
+
+  controller.setFocus(null);
+  controller.sync({ selection: ['a', 'b'] });
+  controller.sync({ selection: ['root'] });
+  expect(controller.getHighlights().map((h) => h.id)).toEqual(['root']);
+  controller.sync({ selection: ['b', 'a2'] });
+  expect(controller.getHighlights().map((h) => h.id)).toEqual(['b', 'a2']);
 });
 
 it('patches hover and focus highlights incrementally with large selections', () => {
@@ -819,6 +853,7 @@ it('patches hover and focus highlights incrementally with large selections', () 
   expect(performance.now() - deltaBefore).toBeLessThan(150);
   expect(uncontrolledLarge.selection.length).toBe(allNodes.length);
   expect(uncontrolledLarge.getHighlights()[2_500]).toBe(untouchedBeforeDelta);
+  expect(uncontrolledLarge.getHighlights().map((h) => h.id)).toEqual(initialOrder);
 });
 
 it('validates runtime arguments and scene geometry without a partial commit', () => {
@@ -950,13 +985,16 @@ it('rejects detached target reads and commits while preserving the previous stat
   expect(controller.hoveredId).toBeNull();
   expect(controller.getHighlights()).toBe(highlights);
 
-  // Controlled removal of the sole entity in a detached chunk matches full buildHighlights parity,
-  // while removing only one of two selected entities in that same detached chunk still throws.
+  // Incremental add/remove refcounts per (chunk, table) must match full buildHighlights parity:
+  // - incrementally adding a second node in the same chunk increments refcount so removing one still throws;
+  // - incrementally adding the sole entity from [] tracks its table so subsequent hover throws;
+  // - detaching only landmarks in a mixed chunk must not fail patches when only nodes remain selected.
   const sameChunkSnap = packScene(withNeighbor(sampleScene(), 'x'));
   const sameChunkCtrl = createInteractionController({
     snapshot: sameChunkSnap,
-    selection: ['a', 'x'],
+    selection: ['a'],
   });
+  sameChunkCtrl.sync({ selection: ['a', 'x'] });
   const aTarget = sameChunkCtrl.getTarget('a');
   const xTarget = sameChunkCtrl.getTarget('x');
   if (aTarget?.kind !== 'node' || xTarget?.kind !== 'node') {
@@ -967,6 +1005,46 @@ it('rejects detached target reads and commits while preserving the previous stat
   structuredClone(aBuf, { transfer: [aBuf] });
   expect(() => sameChunkCtrl.sync({ selection: ['a'] })).toThrow(RangeError);
   expect(sameChunkCtrl.selection).toEqual(['a', 'x']);
+
+  const addedSoleSnap = packScene(sampleScene());
+  const addedSoleCtrl = createInteractionController({ snapshot: addedSoleSnap });
+  addedSoleCtrl.select('b', 'add');
+  const bAdded = addedSoleCtrl.getTarget('b');
+  if (bAdded?.kind !== 'landmark') {
+    throw new Error('Missing fixture landmark');
+  }
+  const bAddedBuf = addedSoleSnap.chunks[bAdded.address.chunk]!.landmarks.entityIndex.buffer;
+  structuredClone(bAddedBuf, { transfer: [bAddedBuf] });
+  expect(() => addedSoleCtrl.setHover('a')).toThrow(RangeError);
+
+  const mixedBase = sampleScene();
+  const mixedSnap = packScene({
+    ...mixedBase,
+    landmarks: [
+      ...mixedBase.landmarks,
+      { id: 'lm-same', containerId: 'root', kind: 'marker', footprint: [1, 1] },
+    ],
+    placements: [
+      ...mixedBase.placements,
+      { entityId: 'lm-same', fragmentId: 'ground', u: 2, v: 2, baseZ: 0, heightEnvelope: 1 },
+    ],
+  });
+  const mixedCtrl = createInteractionController({
+    snapshot: mixedSnap,
+    selection: ['a', 'lm-same'],
+  });
+  const mixedNode = mixedCtrl.getTarget('a');
+  const mixedLm = mixedCtrl.getTarget('lm-same');
+  if (mixedNode?.kind !== 'node' || mixedLm?.kind !== 'landmark') {
+    throw new Error('Missing mixed-chunk entities');
+  }
+  expect(mixedNode.address.chunk).toBe(mixedLm.address.chunk);
+  const mixedLmBuf = mixedSnap.chunks[mixedLm.address.chunk]!.landmarks.entityIndex.buffer;
+  structuredClone(mixedLmBuf, { transfer: [mixedLmBuf] });
+  mixedCtrl.sync({ selection: ['a'] });
+  mixedCtrl.setHover('root');
+  expect(mixedCtrl.selection).toEqual(['a']);
+  expect(mixedCtrl.getHighlights().map((h) => h.id)).toEqual(['a', 'root']);
 
   const crossChunkSnap = packScene(sampleScene());
   const crossChunkCtrl = createInteractionController({

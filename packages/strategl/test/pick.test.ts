@@ -4,7 +4,7 @@ import { buildFlatScene } from '../src/layout/flat-scene.js';
 import { getTransferList, openSnapshot } from '../src/layout/handle.js';
 import type { Attributes, Footprint, PlacedScene, Point } from '../src/layout/model.js';
 import { packScene } from '../src/layout/pack.js';
-import type { Bounds } from '../src/layout/snapshot.js';
+import type { Bounds, SceneSnapshot } from '../src/layout/snapshot.js';
 import { buildSpatialIndex } from '../src/layout/spatial-index.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import { ISO_HEIGHT, type ViewMode } from '../src/viewport/geometry.js';
@@ -411,6 +411,75 @@ it.each([
     expect(pick({ ...f, xCss: point.xCss + 0.125, yCss: point.yCss })).toMatchObject({
       kind: 'background',
     });
+  },
+);
+
+it.each([
+  { mode: 'plan' as const, localU: Math.fround(0.5 + 3 * 2 ** -23), rayU: 2 ** -22 },
+  { mode: 'isometric' as const, localU: Math.fround(0.5 + 3 * 2 ** -23), rayU: 2 ** -22 },
+  { mode: 'plan' as const, localU: Math.fround(0.5 + 2 ** -23), rayU: 2 ** -23 },
+])(
+  'does not prune a chunk when (origin + u) + spanU cancels below origin + (u + spanU) (%o)',
+  ({ mode, localU, rayU }) => {
+    const ou = -(2 ** 32 + 1);
+    const spanU = 2 ** 32 - 2;
+    const height = mode === 'isometric' ? 1 : 0;
+    const base = packScene(placed([{ id: 'span', u: 0, v: 0, height, footprint: [spanU, 1] }]));
+    const chunk = base.chunks[0]!;
+    const uCol = new Float32Array([localU]);
+    const vCol = new Float32Array([0]);
+    const tightMaxU = ou + localU + spanU;
+    const outwardMaxU = ou + (localU + spanU);
+    const tightSnapshot: SceneSnapshot = {
+      ...base,
+      chunks: [
+        {
+          ...chunk,
+          origin: new Float64Array([ou, 0, 0]),
+          bounds: {
+            minU: ou + localU,
+            minV: 0,
+            minZ: 0,
+            maxU: tightMaxU,
+            maxV: 1,
+            maxHeightZ: height,
+          },
+          nodes: { ...chunk.nodes, u: uCol, v: vCol },
+        },
+      ],
+    };
+    expect(() => buildSpatialIndex(tightSnapshot)).toThrow(RangeError);
+
+    const validMaxU = Math.max(outwardMaxU, -2.5 + 2 ** -21);
+    const validSnapshot: SceneSnapshot = {
+      ...tightSnapshot,
+      chunks: [
+        {
+          ...tightSnapshot.chunks[0]!,
+          bounds: { ...tightSnapshot.chunks[0]!.bounds, maxU: validMaxU },
+        },
+      ],
+    };
+    const index = buildSpatialIndex(validSnapshot);
+    const world = compileWorldPack(Prisms);
+    const zoom = mode === 'isometric' ? 8192 : 4096;
+    const camera = { mode, centerU: -2.5, centerV: 0.5, zoom, widthCss: 64, heightCss: 64 };
+    const xCss = 32 + 4096 * rayU;
+    const yCss = 32 + (mode === 'isometric' ? 2048 * rayU : 0);
+    expect(pick({ snapshot: validSnapshot, index, camera, world, xCss, yCss })).toMatchObject({
+      kind: 'node',
+      id: 'span',
+    });
+
+    // packScene must also emit chunk.bounds satisfying ou + f64AddUp(u, spanU) when u + spanU loses bits.
+    const packed = packScene(
+      placed([{ id: 'span', u: 2 ** -24, v: 0, height, footprint: [2 ** 30, 1] }], {
+        u: -(2 ** 28),
+        v: 0,
+      }),
+    );
+    expect(() => buildSpatialIndex(packed)).not.toThrow();
+    expect(packed.chunks[0]!.bounds.maxU).toBeGreaterThanOrEqual(-(2 ** 28) + (2 ** 30 + 2 ** -22));
   },
 );
 

@@ -582,7 +582,7 @@ describe('focus traversal', () => {
       }
     }
     // Competing foreign entities (owned by c-root, outside c-62 / c-69 subtrees) placed closer than
-    // own children (c-62 center (119, 90.5) -> foreign at (120, 90.5), along = +1; c-69 center (90, 104.75) -> (90, 106))
+    // own children (c-62 center (119, 90.5) -> foreign at (120, 90.5), along = +1; c-69 center (90, 105) -> (90, 106))
     // so deleting [start, end) subtree isolation filters fails both queryDirection and queryNearest.
     nodes.push({ id: 'foreign-c62-right', containerId: 'c-root' });
     placements.push(place('foreign-c62-right', 'ground-c-root', 119.5, 90, 1, 0));
@@ -864,8 +864,10 @@ describe('focus traversal', () => {
       subManyTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 0, centerV: 0 }),
     ).toBe('s-0');
 
-    // Extreme +-1e308 isometric ArrowRight: a candidate with du = +Infinity, dv = -Infinity yields
-    // sy = NaN (across = NaN, score = NaN) and must not poison bestScore over a valid finite candidate.
+    // Extreme +-1e308 isometric ArrowRight: a full 16-item Bucket 3 at (+1e308, -1e308) has
+    // du = +Infinity, dv = -Infinity -> sy = NaN, so projectNodeBox returns false and queues
+    // Bucket 3 first with (cone = 1, minScore = 0) while best === -1; NaN across must not poison
+    // bestScore and block the valid finite out-of-cone candidate x-17.
     const nanMany = Array.from({ length: 64 }, (_, i) => ({ id: `x-${i}`, parentId: null }));
     const nanManyBase = packScene({
       ...scene(nanMany),
@@ -877,10 +879,10 @@ describe('focus traversal', () => {
         if (i === 0) {
           return { ...f, u: -1e308, v: 1e308, spanU: 1e295, spanV: 1e295 }; // source
         }
-        if (i === 1) {
-          return { ...f, u: 1e308, v: -1e308, spanU: 1e295, spanV: 1e295 }; // du=+Inf, dv=-Inf -> sy=NaN
+        if (i >= 1 && i <= 16) {
+          return { ...f, u: 1e308, v: -1e308, spanU: 1e295, spanV: 1e295 }; // full Bucket 3 -> projectNodeBox === false
         }
-        if (i === 2) {
+        if (i === 17) {
           return { ...f, u: -1e308 + 3e296, v: 1e308 + 2e296, spanU: 1e295, spanV: 1e295 }; // valid finite out-of-cone
         }
         return { ...f, u: -1e308, v: 1e308 + (i + 1) * 1e296, spanU: 1e295, spanV: 1e295 }; // along < 0
@@ -889,7 +891,7 @@ describe('focus traversal', () => {
     const nanManyTable = buildFocusTraversal(buildTargetIndex(nanManySnap));
     expect(
       nanManyTable.byDirection('x-0', 'ArrowRight', { mode: 'isometric', centerU: 0, centerV: 0 }),
-    ).toBe('x-2');
+    ).toBe('x-17');
 
     // Overflow in Bucket 0: b-0 (5, 1), b-1 (-1e200, 10), and b-2 (20, 10) share Bucket 0 (containing (10, 1)),
     // forcing d^2 overflow on b-1 and Math.hypot recomputation before evaluating b-2 (dist ~13.45 < 25).

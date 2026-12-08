@@ -1,6 +1,7 @@
 import { check, forEachDense, isPlainObject, isTypedArray } from '../guards.js';
 import { hasObjectColumnLengths, hasObjectColumnTypes, type ObjectColumns } from './columns.js';
 import type { Container } from './model.js';
+import { f64AddUp } from './round-bounds.js';
 import type { Bounds, PackedNode, SceneSnapshot } from './snapshot.js';
 
 export interface ValidatedSnapshotStructure {
@@ -144,8 +145,6 @@ function validateColumns(
         Number.isFinite(minV) &&
         Number.isFinite(maxU) &&
         Number.isFinite(maxV) &&
-        Number.isFinite(ou + (u + spanU)) &&
-        Number.isFinite(ov + (v + spanV)) &&
         Number.isFinite(maxZ) &&
         u + spanU > u &&
         v + spanV > v &&
@@ -154,11 +153,20 @@ function validateColumns(
         z >= 0 &&
         height >= 0 &&
         spanU > 0 &&
-        spanV > 0 &&
+        spanV > 0,
+      'Invalid snapshot object bounds',
+    );
+    const groupedMaxU = ou + f64AddUp(u, spanU);
+    const groupedMaxV = ov + f64AddUp(v, spanV);
+    check(
+      Number.isFinite(groupedMaxU) &&
+        Number.isFinite(groupedMaxV) &&
         bounds.minU <= minU &&
         maxU <= bounds.maxU &&
+        groupedMaxU <= bounds.maxU &&
         bounds.minV <= minV &&
         maxV <= bounds.maxV &&
+        groupedMaxV <= bounds.maxV &&
         bounds.minZ <= z &&
         maxZ <= bounds.maxHeightZ,
       'Invalid snapshot object bounds',

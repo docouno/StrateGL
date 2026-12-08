@@ -7,6 +7,7 @@ import {
   assertAttached,
   buildHighlights,
   buildTargetIndex,
+  findSingleSelectionDelta,
   patchHighlights,
   registerControllerIndex,
   requireTarget,
@@ -14,7 +15,6 @@ import {
   sameHighlights,
   targetFor,
   type HighlightState,
-  type SelectionDelta,
   type TargetIndex,
   validateHit,
 } from './target-index.js';
@@ -195,29 +195,6 @@ function readSelection(input: unknown): {
     set.add(id);
   });
   return set.size === 0 ? EMPTY_PARSED_SELECTION : { ids: mintSelection([...set]), set };
-}
-
-function findSingleSelectionDelta(
-  prev: readonly string[],
-  next: readonly string[],
-): SelectionDelta | undefined {
-  const diff = next.length - prev.length;
-  if (diff !== 1 && diff !== -1) {
-    return undefined;
-  }
-  const longer = diff === 1 ? next : prev;
-  const shorter = diff === 1 ? prev : next;
-  let i = 0;
-  while (i < shorter.length && shorter[i] === longer[i]) {
-    i++;
-  }
-  const id = longer[i]!;
-  for (let j = i; j < shorter.length; j++) {
-    if (shorter[j] !== longer[j + 1]) {
-      return undefined;
-    }
-  }
-  return { id, added: diff === 1 };
 }
 
 function validateHover(id: unknown): asserts id is string | null {

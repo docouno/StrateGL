@@ -9,7 +9,13 @@ import {
   type FocusTargetInfo,
   type FocusTraversal,
 } from './focus-traversal.js';
-import { buildTargetIndex, getControllerTargetIndex, type TargetIndex } from './target-index.js';
+import {
+  buildTargetIndex,
+  findSingleSelectionDelta,
+  getControllerTargetIndex,
+  type SelectionDelta,
+  type TargetIndex,
+} from './target-index.js';
 
 export type { FocusTargetInfo } from './focus-traversal.js';
 
@@ -495,9 +501,35 @@ export function attachAccessibility(
       focusedTarget = null;
       resetIntent();
     }
-    const previousIds = selectedIds;
+    let previousIds: ReadonlySet<string> | null = null;
+    let clearedPrevSize = 0;
+    let clearedToggleOff: string | null = null;
+    let singleDelta: SelectionDelta | undefined;
     if (selectionChanged) {
-      selectedIds = new Set(nextSelection);
+      if (nextSelection.length === 0) {
+        clearedPrevSize = selectedIds.size;
+        clearedToggleOff =
+          intent?.kind === 'toggle-off' && clearedPrevSize === 1 && selectedIds.has(intent.targetId)
+            ? intent.targetId
+            : null;
+        selectedIds.clear();
+      } else {
+        const delta =
+          selectedIds.size === selection.length
+            ? findSingleSelectionDelta(selection, nextSelection)
+            : undefined;
+        if (delta !== undefined && delta.added !== selectedIds.has(delta.id)) {
+          if (delta.added) {
+            selectedIds.add(delta.id);
+          } else {
+            selectedIds.delete(delta.id);
+          }
+          singleDelta = delta;
+        } else {
+          previousIds = selectedIds;
+          selectedIds = new Set(nextSelection);
+        }
+      }
       selection = nextSelection;
       resetIntent();
     }
@@ -520,7 +552,37 @@ export function attachAccessibility(
       }
     }
     if (selectionChanged && !disposed && surface.matches(':focus')) {
-      const event = classifySelection(previousIds, selectedIds, intent, resolveAnnouncementInfo);
+      let event: FocusAnnouncementEvent | null;
+      if (previousIds !== null) {
+        event = classifySelection(previousIds, selectedIds, intent, resolveAnnouncementInfo);
+      } else if (singleDelta !== undefined) {
+        const nextCount = selectedIds.size;
+        const replaced =
+          intent?.kind === 'replace' && nextCount === 1 && nextSelection[0] === intent.targetId
+            ? resolveAnnouncementInfo(intent.targetId, true)
+            : null;
+        if (replaced) {
+          event = { type: 'select', target: replaced, selected: true, selectionCount: 1 };
+        } else {
+          const changed = resolveAnnouncementInfo(singleDelta.id, singleDelta.added);
+          event = changed
+            ? {
+                type: 'select',
+                target: changed,
+                selected: singleDelta.added,
+                selectionCount: nextCount,
+              }
+            : { type: 'selection-updated', selectionCount: nextCount };
+        }
+      } else if (clearedPrevSize === 0) {
+        event = null;
+      } else {
+        const toggled =
+          clearedToggleOff === null ? null : resolveAnnouncementInfo(clearedToggleOff, false);
+        event = toggled
+          ? { type: 'select', target: toggled, selected: false, selectionCount: 0 }
+          : { type: 'selection-cleared' };
+      }
       if (event !== null) {
         const msg = formatEvent(event);
         if (msg.length > 0) {
