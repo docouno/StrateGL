@@ -455,7 +455,7 @@ test('rejects an unrepresentable fit before deferring it on a hidden surface', a
         maxHeightZ: 1e308,
       });
     } catch (error) {
-      rejected = error instanceof RangeError;
+      rejected = error instanceof Error && error.message === 'Non-finite centerU';
     }
     lab.host.style.removeProperty('display');
     return rejected;
