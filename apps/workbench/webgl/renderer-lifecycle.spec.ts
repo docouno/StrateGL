@@ -7,11 +7,20 @@ test('keeps disposal terminal when reading a frame window closes the backend', a
     const lab = window.renderLab;
     const { backend } = lab;
     await lab.ready;
+    backend.setChunk('card', lab.chunk());
+    const camera = lab.camera('plan', 32);
     const drew = backend.draw({
-      ...lab.frame(lab.camera('plan', 32), []),
+      ...lab.frame(camera, []),
       get views() {
         backend.dispose();
-        return [];
+        return [
+          {
+            camera,
+            background: [0, 0, 0, 1],
+            chunks: ['card'],
+            rectCss: { x: 0, y: 0, width: 64, height: 64 },
+          },
+        ];
       },
     });
     return {
@@ -29,6 +38,31 @@ test('keeps disposal terminal when reading a frame window closes the backend', a
     states: ['ready', 'disposed'],
     contextLost: false,
   });
+});
+
+test('makes no GPU submission after disposal while reading the camera', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { backend, gl } = lab;
+    await lab.ready;
+    const camera = lab.camera('plan', 32);
+    const frame = lab.frame(camera, []);
+    const drew = backend.draw({
+      ...frame,
+      camera: {
+        ...camera,
+        get mode() {
+          backend.dispose();
+          gl.clearColor(1, 0, 0, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          return 'plan';
+        },
+      },
+    });
+    return { drew, state: backend.state, pixel: lab.pixel(0, 0), error: gl.getError() };
+  });
+  expect(proof).toEqual({ drew: false, state: 'disposed', pixel: [255, 0, 0, 255], error: 0 });
 });
 
 test('restores current descriptors after real context loss', async ({ page }) => {

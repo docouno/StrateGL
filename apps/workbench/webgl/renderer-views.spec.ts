@@ -2,6 +2,61 @@ import { expect, test } from '@playwright/test';
 import type { RenderPalette, RenderSubview, SrgbColor } from 'strategl';
 import { mountRenderer } from './renderer-fixture.js';
 
+test('validates resource IDs after capturing the main view and additional windows', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { backend } = lab;
+    await lab.ready;
+    const camera = lab.camera('plan', 32);
+    const frame = lab.frame(camera, ['main']);
+    backend.setChunk('main', lab.chunk());
+    lab.reset();
+    let rejected = false;
+    try {
+      backend.draw({
+        ...frame,
+        get views() {
+          backend.setChunk('main', null);
+          return [];
+        },
+      });
+    } catch (error) {
+      rejected = error instanceof RangeError;
+    }
+    const rejectedDraws = lab.trace.draws;
+    backend.setChunk('card', lab.chunk());
+    const card: RenderSubview = {
+      camera,
+      chunks: ['card'],
+      background: [0, 0, 0, 1],
+      rectCss: { x: 0, y: 0, width: 32, height: 32 },
+    };
+    let reads = 0;
+    const drew = backend.draw({
+      ...frame,
+      chunks: [],
+      get views() {
+        if (++reads === 2) {
+          backend.setChunk('card', null);
+        }
+        return [card];
+      },
+    });
+    return { rejected, rejectedDraws, reads, drew, state: backend.state, error: backend.error };
+  });
+  expect(proof).toEqual({
+    rejected: true,
+    rejectedDraws: 0,
+    reads: 1,
+    drew: true,
+    state: 'ready',
+    error: null,
+  });
+});
+
 test('composites clipped views with one resolve and independent palette and depth state', async ({
   page,
 }) => {

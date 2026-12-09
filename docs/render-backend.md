@@ -102,7 +102,7 @@ function dispose() {
 
 The example shows the faces visible from the fixed dimetric view. Supply the complete mesh if it will be used in other views. To resize a live surface, update the canvas backing dimensions, the camera's physical CSS dimensions, and the frame's pixel dimensions together, then invalidate. The frame dimensions must match the WebGL drawing buffer. A zero-sized viewport skips drawing.
 
-`RenderFrame.views` can display additional windows on the same canvas. Each window supplies a camera, background, chunk list and `rectCss` measured in surface-local CSS pixels from the top left. The camera fits the full rectangle. An optional `clipCss` crops the window in those same coordinates. Each window clears color and depth inside its visible area before submitting its passes. Windows later in the list cover earlier ones. The renderer resolves the shared linear framebuffer to the canvas once.
+`RenderFrame.views` can display additional windows on the same canvas. Each window supplies a camera, background, chunk list and `rectCss` measured in surface-local CSS pixels from the top left. The camera fits the full rectangle. An optional `clipCss` crops the window in those same coordinates. The standalone backend reads the frame description before checking resource IDs or issuing WebGL commands. Each window clears color and depth inside its visible area before submitting its passes. Windows later in the list cover earlier ones. The renderer resolves the shared linear framebuffer to the canvas once.
 
 ## Retained data
 

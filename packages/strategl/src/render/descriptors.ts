@@ -5,7 +5,10 @@ import type {
   MaterialAtlas,
   PolylineBatch,
   RenderChunk,
+  RenderFrame,
   RenderPaletteRole,
+  RenderRect,
+  RenderView,
   ResourceId,
   SrgbColor,
   VolumeBatch,
@@ -20,6 +23,7 @@ import {
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
+import { readCameraView, type ReadCameraView } from '../viewport/camera.js';
 import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from './limits.js';
 
 export const GROUND_STRIDE = 4;
@@ -96,8 +100,80 @@ function readPaint(color: SrgbColor | RenderPaletteRole): SrgbColor | RenderPale
   if (typeof color === 'string') {
     return color;
   }
+  return readColor(color);
+}
+
+function readColor(color: SrgbColor): SrgbColor {
   check(Array.isArray(color) && color.length === 4, 'Expected sRGB RGBA color tuple');
   return [color[0], color[1], color[2], color[3]];
+}
+
+const frameCamera: ReadCameraView = {
+  mode: 'plan',
+  centerU: 0,
+  centerV: 0,
+  planZoom: 1,
+  widthCss: 0,
+  heightCss: 0,
+};
+
+function readView(view: RenderView): RenderView {
+  const { camera, background, chunks, palette } = view;
+  readCameraView(camera, frameCamera);
+  const { mode, centerU, centerV, planZoom, widthCss, heightCss } = frameCamera;
+  const captured = {
+    camera: {
+      mode,
+      centerU,
+      centerV,
+      zoom: mode === 'plan' ? planZoom : 2 * planZoom,
+      widthCss,
+      heightCss,
+    },
+    background: readColor(background),
+    chunks: [...chunks],
+  };
+  if (!palette) {
+    return captured;
+  }
+  const { field, outline, hairline, contact, accent, monochrome } = palette;
+  return {
+    ...captured,
+    palette: {
+      field: readColor(field),
+      outline: readColor(outline),
+      hairline: hairline === null ? null : readColor(hairline),
+      contact: readColor(contact),
+      accent: readColor(accent),
+      ...(monochrome === undefined ? {} : { monochrome }),
+    },
+  };
+}
+
+function readRect({ x, y, width, height }: RenderRect): RenderRect {
+  return { x, y, width, height };
+}
+
+export function readFrame(frame: RenderFrame): RenderFrame {
+  const { widthPx, heightPx, views } = frame;
+  const main = readView(frame);
+  return {
+    ...main,
+    widthPx,
+    heightPx,
+    ...(views === undefined
+      ? {}
+      : {
+          views: Array.from(views, (view) => {
+            const { rectCss, clipCss } = view;
+            return {
+              ...readView(view),
+              rectCss: readRect(rectCss),
+              ...(clipCss === undefined ? {} : { clipCss: readRect(clipCss) }),
+            };
+          }),
+        }),
+  };
 }
 
 export function checkRevision(revision: number): void {

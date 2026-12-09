@@ -19,6 +19,7 @@ import {
   prepareAtlas,
   prepareTemplate,
   readChunk,
+  readFrame,
   readInstancePatches,
   readPolylines,
   validateChunk,
@@ -500,8 +501,15 @@ function createBackend(
       updateGpu((active) => active.setOverlay(id, data));
     },
 
-    draw(frame) {
+    draw(input) {
       if (state !== 'ready' || !renderer || context.isContextLost()) {
+        return false;
+      }
+      // The engine supplies its own reusable frame. Standalone callers can
+      // execute callbacks while their frame and view properties are read.
+      const frame = ownsContext ? input : readFrame(input);
+      const active = renderer;
+      if (state !== 'ready' || !active || context.isContextLost()) {
         return false;
       }
       const { widthPx, heightPx, camera } = frame;
@@ -522,10 +530,6 @@ function createBackend(
           }
           checkView(view);
         }
-      }
-      const active = renderer;
-      if (state !== 'ready' || !active || context.isContextLost()) {
-        return false;
       }
       try {
         active.draw(frame, chunks);
