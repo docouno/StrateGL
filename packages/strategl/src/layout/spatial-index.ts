@@ -132,13 +132,20 @@ function readViews(buffer: ArrayBuffer, c: SectionCounts): IndexViews {
   return views as unknown as IndexViews;
 }
 
-function checkMetadata(index: SpatialIndex, counts: IndexCounts): void {
+function checkMetadata(
+  schemaVersion: unknown,
+  geometryRevision: unknown,
+  chunkCount: unknown,
+  fragmentCount: unknown,
+  entityCount: unknown,
+  counts: IndexCounts,
+): void {
   check(
-    index.schemaVersion === VERSION &&
-      index.geometryRevision === counts.geometryRevision &&
-      index.chunkCount === counts.chunkCount &&
-      index.fragmentCount === counts.fragmentCount &&
-      index.entityCount === counts.entityCount,
+    schemaVersion === VERSION &&
+      geometryRevision === counts.geometryRevision &&
+      chunkCount === counts.chunkCount &&
+      fragmentCount === counts.fragmentCount &&
+      entityCount === counts.entityCount,
     'Invalid spatial index metadata',
   );
 }
@@ -287,12 +294,12 @@ export function ensureEntityChunkValid(tree: DecodedSpatialIndex, ci: number): v
 
 export function decodeSpatialIndex(index: SpatialIndex): DecodedSpatialIndex {
   check(isPlainObject(index), 'Expected a spatial index');
-  const { buffer } = index;
+  const { schemaVersion, geometryRevision, chunkCount, fragmentCount, entityCount, buffer } = index;
   const byteLength = arrayBufferByteLength(buffer, 'Invalid or detached spatial index buffer');
   const cached = decoded.get(buffer);
   if (cached !== undefined) {
     check(byteLength === cached.byteLength, 'Detached spatial index');
-    checkMetadata(index, cached);
+    checkMetadata(schemaVersion, geometryRevision, chunkCount, fragmentCount, entityCount, cached);
     return cached;
   }
 
@@ -301,7 +308,7 @@ export function decodeSpatialIndex(index: SpatialIndex): DecodedSpatialIndex {
     'Invalid or detached spatial index buffer',
   );
   const counts = readHeader(buffer);
-  checkMetadata(index, counts);
+  checkMetadata(schemaVersion, geometryRevision, chunkCount, fragmentCount, entityCount, counts);
   check(payloadBytes(counts) === byteLength, 'Invalid spatial index byte length');
 
   const views = readViews(buffer, counts);

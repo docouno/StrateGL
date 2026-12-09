@@ -39,7 +39,11 @@ export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffe
     collectTableBuffers(raw.corridors, 'section', buffers);
     collectTableBuffers(raw.edges, 'section', buffers);
   });
-  return [...buffers];
+  const result = [...buffers];
+  for (let i = 0; i < result.length; i++) {
+    readAttachedArrayBuffer(result[i]);
+  }
+  return result;
 }
 
 export interface RowAddress {
@@ -63,6 +67,7 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
     throw new Error('Unsupported snapshot schemaVersion');
   }
   const addresses = new Map<string, RowAddress>();
+  const checkedBuffers: ArrayBuffer[] = [];
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     const chunk = raw as unknown as Chunk;
@@ -73,7 +78,7 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
     if (typedArrayLength(origin) !== 3) {
       throw new RangeError('Cannot open a transferred snapshot');
     }
-    readAttachedArrayBuffer(typedArrayBuffer(origin));
+    checkedBuffers.push(readAttachedArrayBuffer(typedArrayBuffer(origin)));
     for (const kind of ['nodes', 'landmarks'] as const) {
       const ids = chunk[kind]?.entityIndex;
       if (!ids) {
@@ -89,14 +94,21 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
       ) {
         throw new RangeError('Invalid snapshot entityIndex');
       }
-      readAttachedArrayBuffer(native ? typedArrayBuffer(ids) : ids.buffer);
+      checkedBuffers.push(readAttachedArrayBuffer(native ? typedArrayBuffer(ids) : ids.buffer));
       const length = native ? typedArrayLength(ids) : ids.length;
       const entities = snapshot[kind];
       for (let row = 0; row < length; row++) {
-        addresses.set(entities[ids[row]!]!.id, { chunk: index, kind, row });
+        const entityIndex = ids[row];
+        if (entityIndex === undefined) {
+          throw new RangeError('Cannot open a transferred snapshot');
+        }
+        addresses.set(entities[entityIndex]!.id, { chunk: index, kind, row });
       }
     }
   });
+  for (let i = 0; i < checkedBuffers.length; i++) {
+    readAttachedArrayBuffer(checkedBuffers[i]);
+  }
   return {
     patchAttribute(id, key, value) {
       const address = addresses.get(id);

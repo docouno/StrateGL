@@ -1476,18 +1476,250 @@ describe('spatial index', () => {
     expect(preservedOut).toEqual([99]);
 
     const optDetachIdx = buildSpatialIndex(packScene(sampleScene()));
+    const optPreservedOut = [99];
     expect(() =>
       queryFrustumChunks(
         optDetachIdx,
-        { mode: 'plan', centerU: 0, centerV: 0, zoom: 32, widthCss: 400, heightCss: 300 },
+        { mode: 'plan', centerU: 0, centerV: 0, zoom: 32, widthCss: 0, heightCss: 0 },
         {
           get marginCss() {
             structuredClone(optDetachIdx, { transfer: getTransferList(optDetachIdx) });
             return 0;
           },
+          out: optPreservedOut,
         },
       ),
     ).toThrow(new RangeError('Detached spatial index'));
+    expect(optPreservedOut).toEqual([99]);
+
+    // Metadata getters on SpatialIndex that detach buffer fail with RangeError on both cached and uncached paths.
+    const cachedMetaIdx = buildSpatialIndex(packScene(sampleScene()));
+    const evilCachedMeta: SpatialIndex = {
+      schemaVersion: 1,
+      geometryRevision: cachedMetaIdx.geometryRevision,
+      chunkCount: cachedMetaIdx.chunkCount,
+      fragmentCount: cachedMetaIdx.fragmentCount,
+      get entityCount() {
+        structuredClone(cachedMetaIdx.buffer, { transfer: [cachedMetaIdx.buffer] });
+        return cachedMetaIdx.entityCount;
+      },
+      buffer: cachedMetaIdx.buffer,
+    };
+    expect(() => getTransferList(evilCachedMeta)).toThrow(RangeError);
+    expect(cachedMetaIdx.buffer.byteLength).toBe(0);
+
+    const uncachedSrc = buildSpatialIndex(packScene(sampleScene()));
+    const uncachedBuf = uncachedSrc.buffer.slice(0);
+    const evilUncachedMeta: SpatialIndex = {
+      schemaVersion: 1,
+      geometryRevision: uncachedSrc.geometryRevision,
+      chunkCount: uncachedSrc.chunkCount,
+      fragmentCount: uncachedSrc.fragmentCount,
+      get entityCount() {
+        structuredClone(uncachedBuf, { transfer: [uncachedBuf] });
+        return uncachedSrc.entityCount;
+      },
+      buffer: uncachedBuf,
+    };
+    expect(() => decodeSpatialIndex(evilUncachedMeta)).toThrow(RangeError);
+    expect(uncachedBuf.byteLength).toBe(0);
+
+    // Cross-table, 0-object ground-only, and cross-chunk TOCTOU detach in validateSceneSnapshot.
+    for (const entry of [
+      (s: SceneSnapshot) => buildSpatialIndex(s),
+      (s: SceneSnapshot) => createInteractionController({ snapshot: s }),
+    ]) {
+      const crossTableSnap = packScene(sampleScene());
+      const nodeChunk = crossTableSnap.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
+      const evilCrossTable: SceneSnapshot = {
+        ...crossTableSnap,
+        chunks: crossTableSnap.chunks.map((c) =>
+          c !== nodeChunk
+            ? c
+            : {
+                ...c,
+                landmarks: {
+                  ...c.landmarks,
+                  get spanV() {
+                    const buf = c.nodes.entityIndex.buffer;
+                    if (buf.byteLength > 0) {
+                      structuredClone(buf, { transfer: [buf] });
+                    }
+                    return c.landmarks.spanV;
+                  },
+                },
+              },
+        ),
+      };
+      expect(() => entry(evilCrossTable)).toThrow(
+        new RangeError('Invalid or detached snapshot chunk'),
+      );
+      expect(nodeChunk.nodes.entityIndex.buffer.byteLength).toBe(0);
+
+      const groundOnlySnap = packScene({
+        origin: { u: 0, v: 0 },
+        containers: [{ id: 'root', parentId: null }],
+        fragments: [
+          {
+            fragmentId: 'floor-root',
+            logicalContainerId: 'root',
+            spatialHostId: 'root',
+            role: 'primary',
+            u: 0,
+            v: 0,
+            spanU: 8,
+            spanV: 8,
+          },
+        ],
+        nodes: [],
+        landmarks: [],
+        placements: [],
+        corridors: [],
+        routes: [],
+        edges: [],
+      });
+      const groundChunk = groundOnlySnap.chunks[0]!;
+      const evilGroundOnly: SceneSnapshot = {
+        ...groundOnlySnap,
+        chunks: [
+          {
+            ...groundChunk,
+            bounds: {
+              ...groundChunk.bounds,
+              get minU() {
+                const buf = groundChunk.origin.buffer;
+                if (buf.byteLength > 0) {
+                  structuredClone(buf, { transfer: [buf] });
+                }
+                return groundChunk.bounds.minU;
+              },
+            },
+          },
+        ],
+      };
+      expect(() => entry(evilGroundOnly)).toThrow(
+        new RangeError('Invalid or detached snapshot chunk'),
+      );
+      expect(groundChunk.origin.buffer.byteLength).toBe(0);
+
+      const crossChunkSnap = packScene(sampleScene());
+      expect(crossChunkSnap.chunks.length).toBeGreaterThanOrEqual(2);
+      const firstChunk = crossChunkSnap.chunks[0]!;
+      const secondChunk = crossChunkSnap.chunks[1]!;
+      const evilCrossChunk: SceneSnapshot = {
+        ...crossChunkSnap,
+        chunks: [
+          firstChunk,
+          {
+            ...secondChunk,
+            get origin() {
+              const buf = firstChunk.origin.buffer;
+              if (buf.byteLength > 0) {
+                structuredClone(buf, { transfer: [buf] });
+              }
+              return secondChunk.origin;
+            },
+          },
+          ...crossChunkSnap.chunks.slice(2),
+        ],
+      };
+      expect(() => entry(evilCrossChunk)).toThrow(
+        new RangeError('Invalid or detached snapshot chunk'),
+      );
+      expect(firstChunk.origin.buffer.byteLength).toBe(0);
+    }
+
+    // TOCTOU detach of earlier collected buffers in getTransferList(snapshot) and openSnapshot(snapshot).
+    const transferToctouSnap = packScene(sampleScene());
+    const transferChunk0 = transferToctouSnap.chunks[0]!;
+    const evilTransferSnap: SceneSnapshot = {
+      ...transferToctouSnap,
+      chunks: [
+        {
+          ...transferChunk0,
+          get edges() {
+            const buf = transferChunk0.origin.buffer;
+            if (buf.byteLength > 0) {
+              structuredClone(buf, { transfer: [buf] });
+            }
+            return transferChunk0.edges;
+          },
+        },
+        ...transferToctouSnap.chunks.slice(1),
+      ],
+    };
+    expect(() => getTransferList(evilTransferSnap)).toThrow(RangeError);
+    expect(transferChunk0.origin.buffer.byteLength).toBe(0);
+
+    const openToctouSnap = packScene(sampleScene());
+    const openChunk0 = openToctouSnap.chunks[0]!;
+    const evilOpenSnap: SceneSnapshot = {
+      ...openToctouSnap,
+      chunks: [
+        {
+          ...openChunk0,
+          get landmarks() {
+            const buf = openChunk0.origin.buffer;
+            if (buf.byteLength > 0) {
+              structuredClone(buf, { transfer: [buf] });
+            }
+            return openChunk0.landmarks;
+          },
+        },
+        ...openToctouSnap.chunks.slice(1),
+      ],
+    };
+    expect(() => openSnapshot(evilOpenSnap)).toThrow(RangeError);
+    expect(openChunk0.origin.buffer.byteLength).toBe(0);
+
+    const openRowSnap = packScene({
+      origin: { u: 0, v: 0 },
+      containers: [{ id: 'root', parentId: null }],
+      fragments: [
+        {
+          fragmentId: 'floor-root',
+          logicalContainerId: 'root',
+          spatialHostId: 'root',
+          role: 'primary',
+          u: 0,
+          v: 0,
+          spanU: 16,
+          spanV: 16,
+        },
+      ],
+      nodes: [
+        { id: 'n0', containerId: 'root', footprint: [1, 1], attributes: {} },
+        { id: 'n1', containerId: 'root', footprint: [1, 1], attributes: {} },
+      ],
+      landmarks: [],
+      placements: [
+        { entityId: 'n0', fragmentId: 'floor-root', u: 1, v: 1, baseZ: 0, heightEnvelope: 1 },
+        { entityId: 'n1', fragmentId: 'floor-root', u: 3, v: 1, baseZ: 0, heightEnvelope: 1 },
+      ],
+      corridors: [],
+      routes: [],
+      edges: [],
+    });
+    const openRowChunk = openRowSnap.chunks[0]!;
+    const evilOpenRowSnap: SceneSnapshot = {
+      ...openRowSnap,
+      nodes: openRowSnap.nodes.map((n, i) =>
+        i !== 0
+          ? n
+          : {
+              ...n,
+              get id() {
+                const buf = openRowChunk.nodes.entityIndex.buffer;
+                if (buf.byteLength > 0) {
+                  structuredClone(buf, { transfer: [buf] });
+                }
+                return n.id;
+              },
+            },
+      ),
+    };
+    expect(() => openSnapshot(evilOpenRowSnap)).toThrow(RangeError);
+    expect(openRowChunk.nodes.entityIndex.buffer.byteLength).toBe(0);
 
     const outResetDetachIdx = buildSpatialIndex(packScene(sampleScene()));
     const resetProxyOut = new Proxy<number[]>([], {

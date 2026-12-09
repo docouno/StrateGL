@@ -4,7 +4,7 @@ import {
   isDetachedArrayBuffer,
   isPlainObject,
 } from '../guards.js';
-import { hasObjectColumns, type ObjectColumns } from '../layout/columns.js';
+import { readObjectColumns, type ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import {
@@ -128,7 +128,7 @@ function assertTableAttached(index: TargetIndex, ci: number, isLandmark: boolean
   const columns = isLandmark ? chunk.landmarks : chunk.nodes;
   const expected = (isLandmark ? index.chunkLandmarkCounts : index.chunkNodeCounts)[ci]!;
   check(
-    hasValidOrigin(chunk.origin) && hasObjectColumns(columns, expected),
+    hasValidOrigin(chunk.origin) && readObjectColumns(columns, expected) !== false,
     'Interaction snapshot has detached geometry',
   );
 }
@@ -157,8 +157,8 @@ export function assertChunkAttached(index: TargetIndex, ci: number): void {
   const chunk = index.snapshot.chunks[ci]!;
   check(
     hasValidOrigin(chunk.origin) &&
-      hasObjectColumns(chunk.nodes, index.chunkNodeCounts[ci]!) &&
-      hasObjectColumns(chunk.landmarks, index.chunkLandmarkCounts[ci]!),
+      readObjectColumns(chunk.nodes, index.chunkNodeCounts[ci]!) !== false &&
+      readObjectColumns(chunk.landmarks, index.chunkLandmarkCounts[ci]!) !== false,
     'Interaction snapshot has detached geometry',
   );
 }

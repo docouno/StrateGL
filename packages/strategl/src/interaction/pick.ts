@@ -1,5 +1,5 @@
-import { check, isPlainObject } from '../guards.js';
-import { readObjectColumns, type MutableObjectColumns } from '../layout/columns.js';
+import { check, isPlainObject, typedArrayLength } from '../guards.js';
+import { clearObjectColumns, createObjectColumns, readObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { SpatialFragment } from '../layout/model.js';
 import type { PackedLandmark, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
@@ -86,32 +86,6 @@ const MISS = -Infinity;
 const STACK_CAPACITY = 8 * SPATIAL_NODE_SIZE;
 const ISOMETRIC = /* @__PURE__ */ Object.freeze({ mode: 'isometric' } as const);
 const EMPTY_BOXES: readonly AssemblyBox[] = /* @__PURE__ */ Object.freeze([]);
-const EMPTY_U32: Uint32Array<ArrayBuffer> = /* @__PURE__ */ new Uint32Array(0);
-const EMPTY_F32: Float32Array<ArrayBuffer> = /* @__PURE__ */ new Float32Array(0);
-
-function createObjectColumns(): MutableObjectColumns {
-  return {
-    entityIndex: EMPTY_U32,
-    fragmentIndex: EMPTY_U32,
-    u: EMPTY_F32,
-    v: EMPTY_F32,
-    baseZ: EMPTY_F32,
-    heightEnvelope: EMPTY_F32,
-    spanU: EMPTY_U32,
-    spanV: EMPTY_U32,
-  };
-}
-
-function clearObjectColumns(cols: MutableObjectColumns): void {
-  cols.entityIndex = EMPTY_U32;
-  cols.fragmentIndex = EMPTY_U32;
-  cols.u = EMPTY_F32;
-  cols.v = EMPTY_F32;
-  cols.baseZ = EMPTY_F32;
-  cols.heightEnvelope = EMPTY_F32;
-  cols.spanU = EMPTY_U32;
-  cols.spanV = EMPTY_U32;
-}
 
 function frontOf(aZ: number, a: number, bZ: number, b: number): boolean {
   return aZ > bZ || (aZ === bZ && a < b);
@@ -205,6 +179,8 @@ function createScratch() {
     chunkOriginV: 0,
     nodeCols: createObjectColumns(),
     landmarkCols: createObjectColumns(),
+    nodeColsShared: true,
+    landmarkColsShared: true,
     bestZ: MISS,
     bestChunk: 0,
     bestObject: 0,
@@ -281,15 +257,21 @@ function readCheckedChunk(
   }
   const originU = origin[0]!;
   const originV = origin[1]!;
-  if (!(
-    chunk.geometryRevision === tree.geometryRevision &&
-    readObjectColumns(chunk.nodes, nodeCount, scratch.nodeCols) &&
-    readObjectColumns(chunk.landmarks, landmarkCount, scratch.landmarkCols)
-  )) {
+  if (chunk.geometryRevision !== tree.geometryRevision) {
+    throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
+  }
+  const nodeBuf = readObjectColumns(chunk.nodes, nodeCount, scratch.nodeCols);
+  if (nodeBuf === false) {
+    throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
+  }
+  const landmarkBuf = readObjectColumns(chunk.landmarks, landmarkCount, scratch.landmarkCols);
+  if (landmarkBuf === false) {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
   scratch.chunkOriginU = originU;
   scratch.chunkOriginV = originV;
+  scratch.nodeColsShared = nodeBuf !== null;
+  scratch.landmarkColsShared = landmarkBuf !== null;
 }
 
 function includesPoint(
@@ -678,25 +660,21 @@ function resolveObject(
   const isNode = object < nodeCount;
   const row = isNode ? object : object - nodeCount;
   const columns = isNode ? scratch.nodeCols : scratch.landmarkCols;
-  const entityIndex = columns.entityIndex[row];
-  const fragmentIndex = columns.fragmentIndex[row];
-  const u = columns.u[row];
-  const v = columns.v[row];
-  const spanU = columns.spanU[row];
-  const spanV = columns.spanV[row];
-  const baseZ = columns.baseZ[row];
-  const heightEnvelope = columns.heightEnvelope[row];
+  const shared = isNode ? scratch.nodeColsShared : scratch.landmarkColsShared;
   check(
-    entityIndex !== undefined &&
-      fragmentIndex !== undefined &&
-      u !== undefined &&
-      v !== undefined &&
-      spanU !== undefined &&
-      spanV !== undefined &&
-      baseZ !== undefined &&
-      heightEnvelope !== undefined,
+    typedArrayLength(columns.entityIndex) > row &&
+      (shared ||
+        (typedArrayLength(columns.fragmentIndex) > row &&
+          typedArrayLength(columns.u) > row &&
+          typedArrayLength(columns.v) > row &&
+          typedArrayLength(columns.spanU) > row &&
+          typedArrayLength(columns.spanV) > row &&
+          typedArrayLength(columns.baseZ) > row &&
+          typedArrayLength(columns.heightEnvelope) > row)),
     'Snapshot chunk has detached geometry',
   );
+  const entityIndex = columns.entityIndex[row]!;
+  const fragmentIndex = columns.fragmentIndex[row]!;
   const node = isNode ? snapshot.nodes[entityIndex] : undefined;
   const landmark = isNode ? undefined : snapshot.landmarks[entityIndex];
   const entity = node ?? landmark;
@@ -706,6 +684,10 @@ function resolveObject(
   scratch.hitFragment = fragment;
   scratch.hitFragmentIndex = fragmentIndex;
 
+  const u = columns.u[row]!;
+  const v = columns.v[row]!;
+  const spanU = columns.spanU[row]!;
+  const spanV = columns.spanV[row]!;
   const localRay = scratch.localRay;
   if (!iso) {
     scratch.hitFace = undefined;
@@ -715,6 +697,9 @@ function resolveObject(
   const uLo = localRay[1]!;
   const vHi = localRay[2]!;
   const vLo = localRay[3]!;
+
+  const heightEnvelope = columns.heightEnvelope[row]!;
+  const baseZ = columns.baseZ[row]!;
 
   if (fastResolve !== undefined) {
     const view = scratch.silhouette;

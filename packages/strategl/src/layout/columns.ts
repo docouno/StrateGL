@@ -6,6 +6,7 @@ import {
   isTypedArrayWithLength,
   readAttachedArrayBuffer,
   typedArrayBuffer,
+  typedArrayLength,
 } from '../guards.js';
 
 /** Each table owns one backing buffer, partitioned into disjoint column views. */
@@ -53,96 +54,44 @@ export type ObjectRow = Row<typeof objectSchema>;
 export type GroundRow = Row<typeof groundSchema>;
 export type SectionRow = Row<typeof sectionSchema>;
 
+const EMPTY_U32: Uint32Array<ArrayBuffer> = /* @__PURE__ */ new Uint32Array(0);
+const EMPTY_F32: Float32Array<ArrayBuffer> = /* @__PURE__ */ new Float32Array(0);
+
+export function createObjectColumns(): MutableObjectColumns {
+  return {
+    entityIndex: EMPTY_U32,
+    fragmentIndex: EMPTY_U32,
+    u: EMPTY_F32,
+    v: EMPTY_F32,
+    baseZ: EMPTY_F32,
+    heightEnvelope: EMPTY_F32,
+    spanU: EMPTY_U32,
+    spanV: EMPTY_U32,
+  };
+}
+
+export function clearObjectColumns(cols: MutableObjectColumns): void {
+  cols.entityIndex = EMPTY_U32;
+  cols.fragmentIndex = EMPTY_U32;
+  cols.u = EMPTY_F32;
+  cols.v = EMPTY_F32;
+  cols.baseZ = EMPTY_F32;
+  cols.heightEnvelope = EMPTY_F32;
+  cols.spanU = EMPTY_U32;
+  cols.spanV = EMPTY_U32;
+}
+
 /**
- * Validates eight already-read object column views against a row count and attached ArrayBuffers.
+ * Reads and validates all eight object column views once against a row count (inferred from
+ * `entityIndex` when `expectedRows` is `null`) and attached non-resizable `ArrayBuffer`s.
  * Returns `false` if invalid, the shared `ArrayBuffer` if all eight share one backing buffer,
  * or `null` if valid across multiple attached backing buffers.
  */
-export function validateObjectColumnViews(
-  entityIndex: unknown,
-  fragmentIndex: unknown,
-  u: unknown,
-  v: unknown,
-  baseZ: unknown,
-  heightEnvelope: unknown,
-  spanU: unknown,
-  spanV: unknown,
-  rows: number,
-): ArrayBuffer | null | false {
-  if (!(
-    isTypedArrayWithLength(entityIndex, 'Uint32Array', rows) &&
-    isTypedArrayWithLength(fragmentIndex, 'Uint32Array', rows) &&
-    isTypedArrayWithLength(u, 'Float32Array', rows) &&
-    isTypedArrayWithLength(v, 'Float32Array', rows) &&
-    isTypedArrayWithLength(baseZ, 'Float32Array', rows) &&
-    isTypedArrayWithLength(heightEnvelope, 'Float32Array', rows) &&
-    isTypedArrayWithLength(spanU, 'Uint32Array', rows) &&
-    isTypedArrayWithLength(spanV, 'Uint32Array', rows)
-  )) {
-    return false;
-  }
-  const firstBuf = typedArrayBuffer(entityIndex);
-  if (!isAttachedArrayBuffer(firstBuf)) {
-    return false;
-  }
-  let shared = true;
-  let buf = typedArrayBuffer(fragmentIndex);
-  if (buf !== firstBuf) {
-    if (!isAttachedArrayBuffer(buf)) {
-      return false;
-    }
-    shared = false;
-  }
-  buf = typedArrayBuffer(u);
-  if (buf !== firstBuf) {
-    if (!isAttachedArrayBuffer(buf)) {
-      return false;
-    }
-    shared = false;
-  }
-  buf = typedArrayBuffer(v);
-  if (buf !== firstBuf) {
-    if (!isAttachedArrayBuffer(buf)) {
-      return false;
-    }
-    shared = false;
-  }
-  buf = typedArrayBuffer(baseZ);
-  if (buf !== firstBuf) {
-    if (!isAttachedArrayBuffer(buf)) {
-      return false;
-    }
-    shared = false;
-  }
-  buf = typedArrayBuffer(heightEnvelope);
-  if (buf !== firstBuf) {
-    if (!isAttachedArrayBuffer(buf)) {
-      return false;
-    }
-    shared = false;
-  }
-  buf = typedArrayBuffer(spanU);
-  if (buf !== firstBuf) {
-    if (!isAttachedArrayBuffer(buf)) {
-      return false;
-    }
-    shared = false;
-  }
-  buf = typedArrayBuffer(spanV);
-  if (buf !== firstBuf) {
-    if (!isAttachedArrayBuffer(buf)) {
-      return false;
-    }
-    shared = false;
-  }
-  return shared ? firstBuf : null;
-}
-
 export function readObjectColumns(
   columns: ObjectColumns,
-  rows: number,
-  out: MutableObjectColumns,
-): boolean {
+  expectedRows: number | null,
+  out?: MutableObjectColumns,
+): ArrayBuffer | null | false {
   if (columns === null || typeof columns !== 'object') {
     return false;
   }
@@ -154,49 +103,68 @@ export function readObjectColumns(
   const heightEnvelope = columns.heightEnvelope;
   const spanU = columns.spanU;
   const spanV = columns.spanV;
+  if (!isTypedArray(entityIndex, 'Uint32Array')) {
+    return false;
+  }
+  const rows = typedArrayLength(entityIndex);
   if (
-    validateObjectColumnViews(
-      entityIndex,
-      fragmentIndex,
-      u,
-      v,
-      baseZ,
-      heightEnvelope,
-      spanU,
-      spanV,
-      rows,
-    ) === false
+    (expectedRows !== null && rows !== expectedRows) ||
+    !(
+      isTypedArrayWithLength(fragmentIndex, 'Uint32Array', rows) &&
+      isTypedArrayWithLength(u, 'Float32Array', rows) &&
+      isTypedArrayWithLength(v, 'Float32Array', rows) &&
+      isTypedArrayWithLength(baseZ, 'Float32Array', rows) &&
+      isTypedArrayWithLength(heightEnvelope, 'Float32Array', rows) &&
+      isTypedArrayWithLength(spanU, 'Uint32Array', rows) &&
+      isTypedArrayWithLength(spanV, 'Uint32Array', rows)
+    )
   ) {
     return false;
   }
-  out.entityIndex = entityIndex;
-  out.fragmentIndex = fragmentIndex;
-  out.u = u;
-  out.v = v;
-  out.baseZ = baseZ;
-  out.heightEnvelope = heightEnvelope;
-  out.spanU = spanU;
-  out.spanV = spanV;
-  return true;
-}
-
-export function hasObjectColumns(columns: ObjectColumns, rows: number): boolean {
-  if (columns === null || typeof columns !== 'object') {
+  const firstBuf = typedArrayBuffer(entityIndex);
+  if (!isAttachedArrayBuffer(firstBuf)) {
     return false;
   }
-  return (
-    validateObjectColumnViews(
-      columns.entityIndex,
-      columns.fragmentIndex,
-      columns.u,
-      columns.v,
-      columns.baseZ,
-      columns.heightEnvelope,
-      columns.spanU,
-      columns.spanV,
-      rows,
-    ) !== false
-  );
+  const b1 = typedArrayBuffer(fragmentIndex);
+  const b2 = typedArrayBuffer(u);
+  const b3 = typedArrayBuffer(v);
+  const b4 = typedArrayBuffer(baseZ);
+  const b5 = typedArrayBuffer(heightEnvelope);
+  const b6 = typedArrayBuffer(spanU);
+  const b7 = typedArrayBuffer(spanV);
+  const shared =
+    b1 === firstBuf &&
+    b2 === firstBuf &&
+    b3 === firstBuf &&
+    b4 === firstBuf &&
+    b5 === firstBuf &&
+    b6 === firstBuf &&
+    b7 === firstBuf;
+  if (
+    !shared &&
+    !(
+      (b1 === firstBuf || isAttachedArrayBuffer(b1)) &&
+      (b2 === firstBuf || isAttachedArrayBuffer(b2)) &&
+      (b3 === firstBuf || isAttachedArrayBuffer(b3)) &&
+      (b4 === firstBuf || isAttachedArrayBuffer(b4)) &&
+      (b5 === firstBuf || isAttachedArrayBuffer(b5)) &&
+      (b6 === firstBuf || isAttachedArrayBuffer(b6)) &&
+      (b7 === firstBuf || isAttachedArrayBuffer(b7))
+    )
+  ) {
+    return false;
+  }
+  if (out !== undefined) {
+    out.entityIndex = entityIndex;
+    out.fragmentIndex = fragmentIndex;
+    out.u = u;
+    out.v = v;
+    out.baseZ = baseZ;
+    out.heightEnvelope = heightEnvelope;
+    out.spanU = spanU;
+    out.spanV = spanV;
+  }
+  return shared ? firstBuf : null;
 }
 
 type ColumnField = readonly [key: string, tag: 'Uint32Array' | 'Float32Array'];
