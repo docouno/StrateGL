@@ -430,6 +430,67 @@ test('supports an embedded shadow surface, protects editors and restores borrowe
   await surface.focus();
   expect(await dispatchKey(page, 'Home')).toBe(false);
   expect(await page.evaluate(() => window.focusFixture.controller.focusedId)).toBe('landmark');
+
+  // Host-owned attributes (non-empty aria-label, tabindex, aria-roledescription, or aria-labelledby)
+  // updated while attached must survive dispose(), while borrowed attributes still restore cleanly.
+  const hostOwned = await page.evaluate(async () => {
+    const { attachAccessibility } = await import('strategl');
+    const { controller, camera } = window.focusFixture;
+
+    const el = document.createElement('div');
+    el.setAttribute('role', 'region');
+    el.setAttribute('tabindex', '0');
+    el.setAttribute('aria-label', 'Workspace A');
+    el.setAttribute('aria-roledescription', 'map');
+    el.setAttribute('aria-activedescendant', 'prior');
+    document.body.append(el);
+    const h1 = attachAccessibility(el, { controller, camera });
+    el.setAttribute('aria-label', 'Workspace B');
+    el.setAttribute('tabindex', '-1');
+    el.setAttribute('aria-roledescription', 'canvas');
+    h1.dispose();
+    const afterExplicit = {
+      role: el.getAttribute('role'),
+      tabindex: el.getAttribute('tabindex'),
+      label: el.getAttribute('aria-label'),
+      roleDescription: el.getAttribute('aria-roledescription'),
+      active: el.getAttribute('aria-activedescendant'),
+    };
+    el.remove();
+
+    const labelled = document.createElement('div');
+    labelled.setAttribute('aria-labelledby', 'outside');
+    document.body.append(labelled);
+    const h2 = attachAccessibility(labelled, { controller, camera });
+    labelled.setAttribute('aria-label', 'Dynamic');
+    h2.dispose();
+    const afterLabelled = {
+      role: labelled.getAttribute('role'),
+      tabindex: labelled.getAttribute('tabindex'),
+      label: labelled.getAttribute('aria-label'),
+      roleDescription: labelled.getAttribute('aria-roledescription'),
+      active: labelled.getAttribute('aria-activedescendant'),
+    };
+    labelled.remove();
+
+    return { afterExplicit, afterLabelled };
+  });
+  expect(hostOwned).toEqual({
+    afterExplicit: {
+      role: 'region',
+      tabindex: '-1',
+      label: 'Workspace B',
+      roleDescription: 'canvas',
+      active: 'prior',
+    },
+    afterLabelled: {
+      role: null,
+      tabindex: null,
+      label: 'Dynamic',
+      roleDescription: null,
+      active: null,
+    },
+  });
 });
 
 test('keeps focus consistent when accessibility callbacks change state or DOM focus', async ({

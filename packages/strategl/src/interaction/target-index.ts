@@ -57,16 +57,17 @@ const EMPTY_HIGHLIGHTS: readonly HighlightTarget[] = /* @__PURE__ */ Object.free
 const EMPTY_CHUNK_COUNTS: Map<number, number> = /* @__PURE__ */ new Map();
 
 // Bitmask order: 1 = selected, 2 = hovered, 4 = focused.
-const ROLES_BY_MASK: readonly (readonly HighlightRole[])[] = /* @__PURE__ */ Object.freeze([
-  Object.freeze([] as const),
-  Object.freeze(['selected'] as const),
-  Object.freeze(['hovered'] as const),
-  Object.freeze(['selected', 'hovered'] as const),
-  Object.freeze(['focused'] as const),
-  Object.freeze(['selected', 'focused'] as const),
-  Object.freeze(['hovered', 'focused'] as const),
-  Object.freeze(['selected', 'hovered', 'focused'] as const),
-]);
+const ROLES_BY_MASK: readonly (readonly HighlightRole[])[] = /* @__PURE__ */ (() =>
+  Object.freeze([
+    Object.freeze([] as const),
+    Object.freeze(['selected'] as const),
+    Object.freeze(['hovered'] as const),
+    Object.freeze(['selected', 'hovered'] as const),
+    Object.freeze(['focused'] as const),
+    Object.freeze(['selected', 'focused'] as const),
+    Object.freeze(['hovered', 'focused'] as const),
+    Object.freeze(['selected', 'hovered', 'focused'] as const),
+  ]))();
 
 export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
   return {

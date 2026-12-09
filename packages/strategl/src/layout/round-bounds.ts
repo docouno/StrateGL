@@ -1,9 +1,9 @@
 export const MAX_FLOAT32: number = (2 - 2 ** -23) * 2 ** 127;
 
-const float = new Float32Array(1);
-const floatBits = new Uint32Array(float.buffer);
-const double = new Float64Array(1);
-const doubleWords = new Uint32Array(double.buffer);
+const float = /* @__PURE__ */ new Float32Array(1);
+const floatBits = /* @__PURE__ */ new Uint32Array(float.buffer);
+const double = /* @__PURE__ */ new Float64Array(1);
+const doubleWords = /* @__PURE__ */ new Uint32Array(double.buffer);
 const LITTLE_ENDIAN = /* @__PURE__ */ (() => {
   double[0] = 1;
   return doubleWords[1] === 0x3ff00000;

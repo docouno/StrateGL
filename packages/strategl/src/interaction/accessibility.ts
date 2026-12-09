@@ -51,14 +51,9 @@ interface KeySelection {
   readonly targetId: string;
 }
 
-const activeSurfaces = new WeakSet<HTMLElement>();
-const surfaceAttributes = [
-  'role',
-  'tabindex',
-  'aria-label',
-  'aria-roledescription',
-  'aria-activedescendant',
-] as const;
+const activeSurfaces = /* @__PURE__ */ new WeakSet<HTMLElement>();
+const EMPTY_SELECTION: readonly string[] = /* @__PURE__ */ Object.freeze([]);
+const noop = (): void => {};
 const entryAttributes = [
   'aria-label',
   'aria-selected',
@@ -328,13 +323,13 @@ export function attachAccessibility(
   let nextLiveSlot: 0 | 1 = 0;
   let pending: KeySelection | null = null;
   let disposed = false;
-  let unsubscribe: () => void = () => {};
+  let unsubscribe: () => void = noop;
   const abort = new view.AbortController();
   const listenerOptions = { signal: abort.signal };
-  const original = surfaceAttributes.map((attr) => surface.getAttribute(attr));
+  const borrowed: Array<readonly [string, string | null]> = [];
 
-  let snapshot = controller.snapshot;
-  let selection = controller.selection;
+  let snapshot: SceneSnapshot | undefined = controller.snapshot;
+  let selection: readonly string[] = controller.selection;
   let selectedIds = new Set(selection);
   let focusedId: string | null = null;
   let focusedTarget: FocusTargetInfo | null = null;
@@ -346,15 +341,16 @@ export function attachAccessibility(
 
   activeSurfaces.add(surface);
   try {
-    surface.setAttribute('role', 'application');
+    borrowed.push(['aria-activedescendant', surface.getAttribute('aria-activedescendant')]);
+    borrowAttribute('role', 'application');
     if (!surface.hasAttribute('tabindex')) {
-      surface.setAttribute('tabindex', '0');
+      borrowAttribute('tabindex', '0');
     }
     if (!surface.hasAttribute('aria-roledescription')) {
-      surface.setAttribute('aria-roledescription', 'spatial graph');
+      borrowAttribute('aria-roledescription', 'spatial graph');
     }
     if (!hostLabel && !hostLabelledBy?.trim()) {
-      surface.setAttribute('aria-label', label ?? defaultName);
+      borrowAttribute('aria-label', label ?? defaultName);
     }
     surface.append(root);
     unsubscribe = controller.subscribe(() => refresh(true));
@@ -369,6 +365,12 @@ export function attachAccessibility(
   }
 
   return { dispose };
+
+  function borrowAttribute(name: string, value: string): void {
+    const prior = surface.getAttribute(name);
+    surface.setAttribute(name, value);
+    borrowed.push([name, prior]);
+  }
 
   function createEntry(slot: number): HTMLElement {
     const entry = tree.appendChild(doc.createElement('div'));
@@ -402,7 +404,7 @@ export function attachAccessibility(
     if (currentSnapshot !== snapshot) {
       return buildFocusTraversal(targetIndexFor(currentSnapshot));
     }
-    return (traversal ??= buildFocusTraversal(targetIndexFor(snapshot)));
+    return (traversal ??= buildFocusTraversal(targetIndexFor(currentSnapshot)));
   }
 
   function resolveTargetInfo(
@@ -747,6 +749,9 @@ export function attachAccessibility(
     disposed = true;
     abort.abort();
     unsubscribe();
+    unsubscribe = noop;
+    snapshot = undefined;
+    selection = EMPTY_SELECTION;
     traversal = undefined;
     fallbackIndex = undefined;
     focusedTarget = null;
@@ -754,15 +759,15 @@ export function attachAccessibility(
     pending = null;
     surface.removeAttribute('aria-activedescendant');
     root.remove();
-    for (let i = 0; i < surfaceAttributes.length; i++) {
-      const attr = surfaceAttributes[i]!;
-      const value = original[i]!;
+    for (let i = borrowed.length - 1; i >= 0; i--) {
+      const [attr, value] = borrowed[i]!;
       if (value === null) {
         surface.removeAttribute(attr);
       } else {
         surface.setAttribute(attr, value);
       }
     }
+    borrowed.length = 0;
     activeSurfaces.delete(surface);
   }
 }

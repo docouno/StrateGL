@@ -96,7 +96,7 @@ function section<K extends keyof IndexViews>(
 }
 
 // Single source of truth for both total payload sizing and view slicing.
-const SECTIONS: readonly SectionSpec<keyof IndexViews>[] = [
+const SECTIONS: readonly SectionSpec<keyof IndexViews>[] = /* @__PURE__ */ (() => [
   section('chunkTreeBoxes', Float64Array, (c) => c.chunkNodes * 6),
   section('fragmentTreeBoxes', Float64Array, (c) => c.fragmentNodes * 4),
   section('entityTreeBoxes', Float32Array, (c) => c.entityNodes * 6),
@@ -111,7 +111,7 @@ const SECTIONS: readonly SectionSpec<keyof IndexViews>[] = [
   section('fragmentTreeIndices', Uint32Array, (c) => c.fragmentNodes),
   section('fragmentTreeLevels', Uint32Array, (c) => c.fragmentLevels),
   section('fragmentDepths', Uint32Array, (c) => c.fragmentCount),
-];
+])();
 
 function payloadBytes(c: SectionCounts): number {
   let size = HEADER_BYTES;
