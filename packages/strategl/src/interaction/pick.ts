@@ -1,9 +1,10 @@
 import { check, isPlainObject } from '../guards.js';
-import { hasObjectColumns } from '../layout/columns.js';
+import { readObjectColumns, type MutableObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { SpatialFragment } from '../layout/model.js';
-import type { Chunk, PackedLandmark, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
+import type { PackedLandmark, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import {
+  assertIndexAttached,
   decodeSpatialIndex,
   ensureChunkTreeValid,
   ensureEntityChunkValid,
@@ -85,6 +86,32 @@ const MISS = -Infinity;
 const STACK_CAPACITY = 8 * SPATIAL_NODE_SIZE;
 const ISOMETRIC = /* @__PURE__ */ Object.freeze({ mode: 'isometric' } as const);
 const EMPTY_BOXES: readonly AssemblyBox[] = /* @__PURE__ */ Object.freeze([]);
+const EMPTY_U32: Uint32Array<ArrayBuffer> = /* @__PURE__ */ new Uint32Array(0);
+const EMPTY_F32: Float32Array<ArrayBuffer> = /* @__PURE__ */ new Float32Array(0);
+
+function createObjectColumns(): MutableObjectColumns {
+  return {
+    entityIndex: EMPTY_U32,
+    fragmentIndex: EMPTY_U32,
+    u: EMPTY_F32,
+    v: EMPTY_F32,
+    baseZ: EMPTY_F32,
+    heightEnvelope: EMPTY_F32,
+    spanU: EMPTY_U32,
+    spanV: EMPTY_U32,
+  };
+}
+
+function clearObjectColumns(cols: MutableObjectColumns): void {
+  cols.entityIndex = EMPTY_U32;
+  cols.fragmentIndex = EMPTY_U32;
+  cols.u = EMPTY_F32;
+  cols.v = EMPTY_F32;
+  cols.baseZ = EMPTY_F32;
+  cols.heightEnvelope = EMPTY_F32;
+  cols.spanU = EMPTY_U32;
+  cols.spanV = EMPTY_U32;
+}
 
 function frontOf(aZ: number, a: number, bZ: number, b: number): boolean {
   return aZ > bZ || (aZ === bZ && a < b);
@@ -174,6 +201,10 @@ function createScratch() {
     centerVHi: 0,
     // [0..3]: chunk/fragment-local [uHi, uLo, vHi, vLo]; [4..7]: flat-shifted [qUHi, qULo, qVHi, qVLo].
     localRay: new Float64Array(8),
+    chunkOriginU: 0,
+    chunkOriginV: 0,
+    nodeCols: createObjectColumns(),
+    landmarkCols: createObjectColumns(),
     bestZ: MISS,
     bestChunk: 0,
     bestObject: 0,
@@ -208,7 +239,7 @@ function finite(value: number, name: string): number {
   return value;
 }
 
-function hasChunkOrigin(chunk: unknown): chunk is Pick<Chunk, 'origin'> {
+function hasChunkOrigin(chunk: unknown): boolean {
   return (
     chunk !== null && typeof chunk === 'object' && 'origin' in chunk && hasValidOrigin(chunk.origin)
   );
@@ -232,27 +263,33 @@ function assertSnapshotMatch(snapshot: SceneSnapshot, tree: DecodedSpatialIndex)
   );
 }
 
-function assertIndexAttached(tree: DecodedSpatialIndex): void {
-  check(tree.chunkEntityNodeOffsets.length === tree.chunkCount + 1, 'Detached spatial index');
-}
-
-function checkedChunk(
+function readCheckedChunk(
   snapshot: SceneSnapshot,
   tree: DecodedSpatialIndex,
   ci: number,
   nodeCount: number,
   landmarkCount: number,
-): Chunk {
+  scratch: Scratch,
+): void {
   const chunk = snapshot.chunks[ci];
+  if (chunk === null || typeof chunk !== 'object') {
+    throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
+  }
+  const origin = chunk.origin;
+  if (!hasValidOrigin(origin)) {
+    throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
+  }
+  const originU = origin[0]!;
+  const originV = origin[1]!;
   if (!(
-    hasChunkOrigin(chunk) &&
     chunk.geometryRevision === tree.geometryRevision &&
-    hasObjectColumns(chunk.nodes, nodeCount) &&
-    hasObjectColumns(chunk.landmarks, landmarkCount)
+    readObjectColumns(chunk.nodes, nodeCount, scratch.nodeCols) &&
+    readObjectColumns(chunk.landmarks, landmarkCount, scratch.landmarkCols)
   )) {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
-  return chunk;
+  scratch.chunkOriginU = originU;
+  scratch.chunkOriginV = originV;
 }
 
 function includesPoint(
@@ -308,7 +345,6 @@ function pushRange(
 }
 
 function collectChunks(tree: DecodedSpatialIndex, iso: boolean, scratch: Scratch): void {
-  assertIndexAttached(tree);
   ensureChunkTreeValid(tree);
   const { chunkTreeLevels: levels, chunkTreeBoxes: boxes, chunkTreeIndices: indices } = tree;
   const { rayULo, rayUHi, rayVLo, rayVHi, centerULo, centerUHi, centerVLo, centerVHi } = scratch;
@@ -524,10 +560,10 @@ function scanChunk(
   assertIndexAttached(tree);
   ensureEntityChunkValid(tree, ci);
   const nodeCount = tree.chunkNodeCounts[ci]!;
-  const chunk = checkedChunk(snapshot, tree, ci, nodeCount, tree.chunkLandmarkCounts[ci]!);
+  readCheckedChunk(snapshot, tree, ci, nodeCount, tree.chunkLandmarkCounts[ci]!, scratch);
   assertIndexAttached(tree);
-  setLocalAxis(scratch.localRay, 0, scratch.centerU, chunk.origin[0]!, scratch.rayU);
-  setLocalAxis(scratch.localRay, 2, scratch.centerV, chunk.origin[1]!, scratch.rayV);
+  setLocalAxis(scratch.localRay, 0, scratch.centerU, scratch.chunkOriginU, scratch.rayU);
+  setLocalAxis(scratch.localRay, 2, scratch.centerV, scratch.chunkOriginV, scratch.rayV);
   const uLo = lower(scratch.localRay[0]!);
   const uHi = upper(scratch.localRay[0]!);
   const vLo = lower(scratch.localRay[2]!);
@@ -603,7 +639,6 @@ function scanChunk(
         resolveWorld,
         detail,
         fastResolve,
-        chunk,
         object,
         nodeCount,
         iso,
@@ -635,7 +670,6 @@ function resolveObject(
   resolveWorld: CompiledWorldPack['resolve'],
   detail: AssemblyDetail,
   fastResolve: SilhouetteResolver | undefined,
-  chunk: Chunk,
   object: number,
   nodeCount: number,
   iso: boolean,
@@ -643,9 +677,26 @@ function resolveObject(
 ): number {
   const isNode = object < nodeCount;
   const row = isNode ? object : object - nodeCount;
-  const columns = isNode ? chunk.nodes : chunk.landmarks;
-  const entityIndex = columns.entityIndex[row]!;
-  const fragmentIndex = columns.fragmentIndex[row]!;
+  const columns = isNode ? scratch.nodeCols : scratch.landmarkCols;
+  const entityIndex = columns.entityIndex[row];
+  const fragmentIndex = columns.fragmentIndex[row];
+  const u = columns.u[row];
+  const v = columns.v[row];
+  const spanU = columns.spanU[row];
+  const spanV = columns.spanV[row];
+  const baseZ = columns.baseZ[row];
+  const heightEnvelope = columns.heightEnvelope[row];
+  check(
+    entityIndex !== undefined &&
+      fragmentIndex !== undefined &&
+      u !== undefined &&
+      v !== undefined &&
+      spanU !== undefined &&
+      spanV !== undefined &&
+      baseZ !== undefined &&
+      heightEnvelope !== undefined,
+    'Snapshot chunk has detached geometry',
+  );
   const node = isNode ? snapshot.nodes[entityIndex] : undefined;
   const landmark = isNode ? undefined : snapshot.landmarks[entityIndex];
   const entity = node ?? landmark;
@@ -655,10 +706,6 @@ function resolveObject(
   scratch.hitFragment = fragment;
   scratch.hitFragmentIndex = fragmentIndex;
 
-  const u = columns.u[row]!;
-  const v = columns.v[row]!;
-  const spanU = columns.spanU[row]!;
-  const spanV = columns.spanV[row]!;
   const localRay = scratch.localRay;
   if (!iso) {
     scratch.hitFace = undefined;
@@ -669,8 +716,6 @@ function resolveObject(
   const vHi = localRay[2]!;
   const vLo = localRay[3]!;
 
-  const heightEnvelope = columns.heightEnvelope[row]!;
-  const baseZ = columns.baseZ[row]!;
   if (fastResolve !== undefined) {
     const view = scratch.silhouette;
     fastResolve(
@@ -781,6 +826,7 @@ function findFragment(
     if (inLocalRect(0, 0, fragment.spanU, fragment.spanV, scratch.localRay, 0)) {
       bestFragment = index;
       bestDepth = depth;
+      scratch.bestFragment = fragment;
     }
   }
   return bestFragment;
@@ -855,6 +901,7 @@ export function pick(query: PickQuery): PickResult {
   const resolveWorld: unknown =
     world !== null && typeof world === 'object' ? Reflect.get(world, 'resolve') : undefined;
   check(typeof resolveWorld === 'function', 'Expected a compiled WorldPack');
+  assertIndexAttached(tree);
   if (widthCss === 0 || heightCss === 0) {
     return {
       kind: 'background',
@@ -911,7 +958,7 @@ export function pick(query: PickQuery): PickResult {
     }
     const fragmentIndex = findFragment(snapshot, tree, scratch);
     if (fragmentIndex >= 0) {
-      const fragment = snapshot.fragments[fragmentIndex]!;
+      const fragment = scratch.bestFragment!;
       return {
         kind: 'container',
         id: fragment.logicalContainerId,
@@ -928,6 +975,8 @@ export function pick(query: PickQuery): PickResult {
     };
   } finally {
     if (ownsScratch) {
+      clearObjectColumns(scratch.nodeCols);
+      clearObjectColumns(scratch.landmarkCols);
       scratch.hitEntity = null;
       scratch.hitFragment = null;
       scratch.bestEntity = null;

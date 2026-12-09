@@ -214,6 +214,10 @@ function validateChunkOffsets(c: SectionCounts, views: IndexViews): number {
   return nodeCount;
 }
 
+export function assertIndexAttached(tree: DecodedSpatialIndex): void {
+  check(tree.chunkEntityNodeOffsets.length === tree.chunkCount + 1, 'Detached spatial index');
+}
+
 export function ensureChunkTreeValid(tree: DecodedSpatialIndex): void {
   if (tree.chunkTreeValidated) {
     return;

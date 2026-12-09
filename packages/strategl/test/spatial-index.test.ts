@@ -1452,6 +1452,78 @@ describe('spatial index', () => {
       heightCss: 1,
     });
 
+    // queryFrustumChunks rejects reentrant index detachment triggered by camera/options getters or Proxy out.
+    const camDetachIdx = buildSpatialIndex(packScene(sampleScene()));
+    expect(camDetachIdx.chunkCount).toBeGreaterThanOrEqual(2);
+    const preservedOut = [99];
+    expect(() =>
+      queryFrustumChunks(
+        camDetachIdx,
+        {
+          get mode(): 'plan' {
+            structuredClone(camDetachIdx, { transfer: getTransferList(camDetachIdx) });
+            return 'plan';
+          },
+          centerU: 0,
+          centerV: 0,
+          zoom: 32,
+          widthCss: 0,
+          heightCss: 0,
+        },
+        { out: preservedOut },
+      ),
+    ).toThrow(new RangeError('Detached spatial index'));
+    expect(preservedOut).toEqual([99]);
+
+    const optDetachIdx = buildSpatialIndex(packScene(sampleScene()));
+    expect(() =>
+      queryFrustumChunks(
+        optDetachIdx,
+        { mode: 'plan', centerU: 0, centerV: 0, zoom: 32, widthCss: 400, heightCss: 300 },
+        {
+          get marginCss() {
+            structuredClone(optDetachIdx, { transfer: getTransferList(optDetachIdx) });
+            return 0;
+          },
+        },
+      ),
+    ).toThrow(new RangeError('Detached spatial index'));
+
+    const outResetDetachIdx = buildSpatialIndex(packScene(sampleScene()));
+    const resetProxyOut = new Proxy<number[]>([], {
+      set(target, prop, value, receiver) {
+        if (prop === 'length' && value === 0 && outResetDetachIdx.buffer.byteLength > 0) {
+          structuredClone(outResetDetachIdx, { transfer: getTransferList(outResetDetachIdx) });
+        }
+        return Reflect.set(target, prop, value, receiver);
+      },
+    });
+    expect(() =>
+      queryFrustumChunks(
+        outResetDetachIdx,
+        { mode: 'plan', centerU: 0, centerV: 0, zoom: 32, widthCss: 400, heightCss: 300 },
+        { out: resetProxyOut },
+      ),
+    ).toThrow(new RangeError('Detached spatial index'));
+
+    const outPushDetachIdx = buildSpatialIndex(packScene(sampleScene()));
+    const pushProxyOut = new Proxy<number[]>([], {
+      set(target, prop, value, receiver) {
+        const ok = Reflect.set(target, prop, value, receiver);
+        if (prop === '0' && outPushDetachIdx.buffer.byteLength > 0) {
+          structuredClone(outPushDetachIdx, { transfer: getTransferList(outPushDetachIdx) });
+        }
+        return ok;
+      },
+    });
+    expect(() =>
+      queryFrustumChunks(
+        outPushDetachIdx,
+        { mode: 'plan', centerU: 0, centerV: 0, zoom: 32, widthCss: 400, heightCss: 300 },
+        { out: pushProxyOut },
+      ),
+    ).toThrow(new RangeError('Detached spatial index'));
+
     // intersectsBounds and fitBounds read each Bounds property once.
     const testCam = createViewportCamera({
       mode: 'isometric',

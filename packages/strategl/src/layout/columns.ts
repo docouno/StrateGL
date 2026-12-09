@@ -46,6 +46,7 @@ type Columns<S extends Schema> = {
 };
 
 export type ObjectColumns = Columns<typeof objectSchema>;
+export type MutableObjectColumns = { -readonly [K in keyof ObjectColumns]: ObjectColumns[K] };
 export type GroundColumns = Columns<typeof groundSchema>;
 export type SectionColumns = Columns<typeof sectionSchema>;
 export type ObjectRow = Row<typeof objectSchema>;
@@ -135,6 +136,48 @@ export function validateObjectColumnViews(
     shared = false;
   }
   return shared ? firstBuf : null;
+}
+
+export function readObjectColumns(
+  columns: ObjectColumns,
+  rows: number,
+  out: MutableObjectColumns,
+): boolean {
+  if (columns === null || typeof columns !== 'object') {
+    return false;
+  }
+  const entityIndex = columns.entityIndex;
+  const fragmentIndex = columns.fragmentIndex;
+  const u = columns.u;
+  const v = columns.v;
+  const baseZ = columns.baseZ;
+  const heightEnvelope = columns.heightEnvelope;
+  const spanU = columns.spanU;
+  const spanV = columns.spanV;
+  if (
+    validateObjectColumnViews(
+      entityIndex,
+      fragmentIndex,
+      u,
+      v,
+      baseZ,
+      heightEnvelope,
+      spanU,
+      spanV,
+      rows,
+    ) === false
+  ) {
+    return false;
+  }
+  out.entityIndex = entityIndex;
+  out.fragmentIndex = fragmentIndex;
+  out.u = u;
+  out.v = v;
+  out.baseZ = baseZ;
+  out.heightEnvelope = heightEnvelope;
+  out.spanU = spanU;
+  out.spanV = spanV;
+  return true;
 }
 
 export function hasObjectColumns(columns: ObjectColumns, rows: number): boolean {

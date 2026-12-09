@@ -61,6 +61,8 @@ const typedArrayBufferGetter = /* @__PURE__ */ (() =>
 const typedArrayLengthGetter = /* @__PURE__ */ (() =>
   intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'length')!)();
 
+const NativeDataView = DataView;
+
 const arrayBufferByteLengthGetter = /* @__PURE__ */ (() =>
   intrinsicGetter<ArrayBuffer, number>(ArrayBuffer.prototype, 'byteLength')!)();
 
@@ -130,7 +132,10 @@ export function isAttachedArrayBuffer(buffer: unknown): buffer is ArrayBuffer {
         !arrayBufferDetachedGetter.call(buffer as ArrayBuffer)
       );
     }
-    arrayBufferByteLengthGetter.call(buffer as ArrayBuffer);
+    const byteLength = arrayBufferByteLengthGetter.call(buffer as ArrayBuffer);
+    if (arrayBufferDetachedGetter === undefined && byteLength === 0) {
+      void new NativeDataView(buffer as ArrayBuffer, 0, 0);
+    }
   } catch {
     return false;
   }

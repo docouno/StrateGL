@@ -1,6 +1,7 @@
 import { check, isPlainObject } from '../guards.js';
 import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
 import {
+  assertIndexAttached,
   decodeSpatialIndex,
   ensureChunkTreeValid,
   SPATIAL_NODE_SIZE,
@@ -98,6 +99,7 @@ export function queryFrustumChunks(
     }
     out = rawOut;
   }
+  assertIndexAttached(tree);
   if (widthCss === 0 || heightCss === 0) {
     const result = out ?? [];
     result.length = 0;
@@ -117,6 +119,7 @@ export function queryFrustumChunks(
   if (tree.chunkCount === 0) {
     return result;
   }
+  assertIndexAttached(tree);
 
   const { chunkTreeBoxes: boxes, chunkTreeIndices: indices, chunkTreeLevels: levels } = tree;
   const stack = traversing ? new Uint32Array(counters.length) : counters;
@@ -157,6 +160,7 @@ export function queryFrustumChunks(
       const child = indices[node]!;
       if (level === 0) {
         result.push(child);
+        assertIndexAttached(tree);
       } else {
         level--;
         stack[2 * level] = child;

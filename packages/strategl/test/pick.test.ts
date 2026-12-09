@@ -1095,18 +1095,20 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       world: detachMissWorld,
       ...detachPt,
     }),
-  ).toThrow(RangeError);
+  ).toThrow(new RangeError('Detached spatial index'));
   expect(missIdx.buffer.byteLength).toBe(0);
 
-  // 16 nodes at (0,0) form group 0 and 1 node at (1,1) forms a 1-leaf group 1 with higher sweptExit;
-  // detaching during group 1's sole leaf forces the next pop to be group 0's level-1 internal node.
+  // 16 nodes at (0,0) form group 0 and 1 node at (0.5,0.5) forms a 1-leaf group 1 with higher sweptExit;
+  // returning a real hit at z = 0.5 makes findFragment unreachable while group 0 (zExit ~= 0.704 >= 0.5)
+  // still pops its level-1 internal node and must throw 'Detached spatial index'.
   const deepChunkSnap = packScene(
     placed([
       ...Array.from({ length: 16 }, (_, i) => ({ id: `n-${i}`, u: 0, v: 0, height: 2 })),
-      { id: 'front-group', u: 1, v: 1, height: 2 },
+      { id: 'front-group', u: 0.5, v: 0.5, height: 2 },
     ]),
   );
   const deepChunkIdx = buildSpatialIndex(deepChunkSnap);
+  const deepPt = projected(overlapCam, 0.75, 0.75, 0.5);
   let deepDetached = false;
   const detachDeepWorld: CompiledWorldPack = {
     ...world,
@@ -1115,7 +1117,10 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
         deepDetached = true;
         structuredClone(deepChunkIdx, { transfer: getTransferList(deepChunkIdx) });
       }
-      return { ...world.resolve(request), silhouette: { type: 'boxes', boxes: [] } };
+      return {
+        ...world.resolve(request),
+        silhouette: { type: 'boxes', boxes: [{ min: [0, 0, 0], max: [1, 1, 0.5] }] },
+      };
     },
   };
   expect(() =>
@@ -1124,30 +1129,31 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       index: deepChunkIdx,
       camera: overlapCam,
       world: detachDeepWorld,
-      ...detachPt,
+      ...deepPt,
     }),
-  ).toThrow(RangeError);
+  ).toThrow(new RangeError('Detached spatial index'));
   expect(deepDetached).toBe(true);
   expect(deepChunkIdx.buffer.byteLength).toBe(0);
 
   const twoChunkSnap = packScene(
     placed([
-      { id: 'c0', u: 15, v: 15, height: 2 },
-      { id: 'c1', u: 16, v: 16, height: 2 },
+      { id: 'c0', u: 15, v: 15, footprint: [2, 2], height: 2 },
+      { id: 'c1', u: 16.25, v: 16.25, height: 2 },
     ]),
   );
   expect(twoChunkSnap.chunks.filter((c) => c.nodes.entityIndex.length > 0)).toHaveLength(2);
   const twoChunkIdx = buildSpatialIndex(twoChunkSnap);
   const twoChunkCam = createViewportCamera({
     mode: 'isometric',
-    centerU: 16,
-    centerV: 16,
+    centerU: 16.5,
+    centerV: 16.5,
     zoom: 64,
     widthCss: 400,
     heightCss: 300,
   });
-  // Ray through (15.5, 15.5, 0.72) sweeps through chunk 0 [15..16] and chunk 1 [16..17] at z ~= 1.54.
-  const twoChunkPt = projected(twoChunkCam, 15.5, 15.5, 0.72);
+  // Ray through (16.5, 16.5, 0.5) hits c1 in chunk 1 (zExit ~= 1.112) at z = 0.5 while chunk 0
+  // (zExit ~= 0.908 >= 0.5) stays unpruned; findFragment is unreachable and checkedChunk cannot mask it.
+  const twoChunkPt = projected(twoChunkCam, 16.5, 16.5, 0.5);
   let chunkDetached = false;
   const detachChunkLoopWorld: CompiledWorldPack = {
     ...world,
@@ -1156,7 +1162,10 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
         chunkDetached = true;
         structuredClone(twoChunkIdx, { transfer: getTransferList(twoChunkIdx) });
       }
-      return { ...world.resolve(request), silhouette: { type: 'boxes', boxes: [] } };
+      return {
+        ...world.resolve(request),
+        silhouette: { type: 'boxes', boxes: [{ min: [0, 0, 0], max: [1, 1, 0.5] }] },
+      };
     },
   };
   expect(() =>
@@ -1167,9 +1176,148 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       world: detachChunkLoopWorld,
       ...twoChunkPt,
     }),
-  ).toThrow(RangeError);
+  ).toThrow(new RangeError('Detached spatial index'));
   expect(chunkDetached).toBe(true);
   expect(twoChunkIdx.buffer.byteLength).toBe(0);
+
+  // 15. Single-read chunk.origin/nodes/fragments in pick() and mid-chunk column detach protection.
+  const singleChunkSnap = packScene(
+    placed([
+      { id: 'c0-anchor', u: 0, v: 0, height: 2 },
+      { id: 'c1-target', u: 16, v: 16, height: 2 },
+    ]),
+  );
+  const singleChunkIdx = buildSpatialIndex(singleChunkSnap);
+  const targetChunkIdx = singleChunkSnap.chunks.findIndex(
+    (c) => c.origin[0] === 16 && c.origin[1] === 16,
+  );
+  expect(targetChunkIdx).toBeGreaterThan(0);
+  const targetChunk = singleChunkSnap.chunks[targetChunkIdx]!;
+  let targetOriginReads = 0;
+  let targetNodesReads = 0;
+  const singleReadChunkSnap: SceneSnapshot = {
+    ...singleChunkSnap,
+    chunks: singleChunkSnap.chunks.map((c, idx) =>
+      idx !== targetChunkIdx
+        ? c
+        : {
+            ...c,
+            get origin() {
+              if (++targetOriginReads === 1) {
+                return targetChunk.origin;
+              }
+              structuredClone(singleChunkIdx, { transfer: getTransferList(singleChunkIdx) });
+              return null as unknown as Float64Array<ArrayBuffer>;
+            },
+            get nodes() {
+              if (++targetNodesReads === 1) {
+                return targetChunk.nodes;
+              }
+              return null as unknown as typeof targetChunk.nodes;
+            },
+          },
+    ),
+  };
+  const targetChunkCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: 16.5,
+    centerV: 16.5,
+    zoom: 64,
+    widthCss: 400,
+    heightCss: 300,
+  });
+  expect(
+    pick({
+      snapshot: singleReadChunkSnap,
+      index: singleChunkIdx,
+      camera: targetChunkCam,
+      world,
+      ...projected(targetChunkCam, 16.5, 16.5, 0.72),
+    }),
+  ).toMatchObject({ kind: 'node', id: 'c1-target', face: 'top' });
+  expect({ targetOriginReads, targetNodesReads }).toEqual({
+    targetOriginReads: 1,
+    targetNodesReads: 1,
+  });
+
+  // Multi-buffer ObjectColumns: detaching only the `u` column during candidate 1 rejects candidate 2.
+  const multiBufBase = packScene(
+    placed([
+      { id: 'm0', u: 0, v: 0, height: 2 },
+      { id: 'm1', u: 0, v: 0, height: 2 },
+    ]),
+  );
+  const multiNodeChunk = multiBufBase.chunks[0]!;
+  const multiNodes = {
+    entityIndex: new Uint32Array(multiNodeChunk.nodes.entityIndex),
+    fragmentIndex: new Uint32Array(multiNodeChunk.nodes.fragmentIndex),
+    u: new Float32Array(multiNodeChunk.nodes.u),
+    v: new Float32Array(multiNodeChunk.nodes.v),
+    baseZ: new Float32Array(multiNodeChunk.nodes.baseZ),
+    heightEnvelope: new Float32Array(multiNodeChunk.nodes.heightEnvelope),
+    spanU: new Uint32Array(multiNodeChunk.nodes.spanU),
+    spanV: new Uint32Array(multiNodeChunk.nodes.spanV),
+  };
+  const multiBufSnap: SceneSnapshot = {
+    ...multiBufBase,
+    chunks: [{ ...multiNodeChunk, nodes: multiNodes }, ...multiBufBase.chunks.slice(1)],
+  };
+  const multiBufIdx = buildSpatialIndex(multiBufSnap);
+  let multiResolveCalls = 0;
+  const detachUColWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      if (++multiResolveCalls === 1) {
+        structuredClone(multiNodes.u.buffer, { transfer: [multiNodes.u.buffer] });
+      }
+      return world.resolve(request);
+    },
+  };
+  expect(() =>
+    pick({
+      snapshot: multiBufSnap,
+      index: multiBufIdx,
+      camera: overlapCam,
+      world: detachUColWorld,
+      ...detachPt,
+    }),
+  ).toThrow(new RangeError('Snapshot chunk has detached geometry'));
+  expect(multiResolveCalls).toBe(1);
+  expect(multiNodes.u.buffer.byteLength).toBe(0);
+
+  // Container hit reads snapshot.fragments[i] once (captured in findFragment, not re-read in pick).
+  const floorBase = packScene(placed([{ id: 'corner', u: 0, v: 0, height: 2 }]));
+  const floorIdx = buildSpatialIndex(floorBase);
+  let fragSlotReads = 0;
+  const singleFragList = [floorBase.fragments[0]!];
+  Object.defineProperty(singleFragList, 0, {
+    enumerable: true,
+    get() {
+      return ++fragSlotReads === 1 ? floorBase.fragments[0]! : null;
+    },
+  });
+  const singleFragSnap: SceneSnapshot = {
+    ...floorBase,
+    fragments: singleFragList,
+  };
+  const floorCam = createViewportCamera({
+    mode: 'plan',
+    centerU: 3,
+    centerV: 3,
+    zoom: 64,
+    widthCss: 400,
+    heightCss: 300,
+  });
+  expect(
+    pick({
+      snapshot: singleFragSnap,
+      index: floorIdx,
+      camera: floorCam,
+      world,
+      ...projected(floorCam, 3, 3, 0),
+    }),
+  ).toMatchObject({ kind: 'container', id: 'root' });
+  expect(fragSlotReads).toBe(1);
 });
 
 it.each(['isometric', 'plan'] as const)(
