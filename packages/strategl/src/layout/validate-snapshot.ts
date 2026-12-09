@@ -8,6 +8,7 @@ import {
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
+import { checkAttribute } from './attributes.js';
 import {
   createObjectColumns,
   readGeometryColumns,
@@ -586,6 +587,15 @@ export function validateSceneSnapshot(
   function validateEntity(raw: unknown, outSlots: number[]): Record<string, unknown> {
     check(isPlainObject(raw), 'Invalid snapshot entity');
     const id = readId(raw.id);
+    const attributes = raw.attributes;
+    check(isPlainObject(attributes), 'Invalid snapshot attributes');
+    for (const [key, value] of Object.entries(attributes)) {
+      check(
+        typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number',
+        'Invalid snapshot attribute value',
+      );
+      checkAttribute(key, value);
+    }
     if (slots !== null) {
       const prevSize = slots.size;
       slots.set(id, prevSize);

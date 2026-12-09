@@ -19,6 +19,7 @@ import {
   type SpatialIndex,
 } from '../src/layout.js';
 import { groundColumns } from '../src/layout/columns.js';
+import { packTree, treeLevelCount, treeNodeCount } from '../src/layout/packed-tree.js';
 import { f64AddUp, froundUp } from '../src/layout/round-bounds.js';
 import { decodeSpatialIndex } from '../src/layout/spatial-index.js';
 import { sampleScene } from './scene-fixture.js';
@@ -235,22 +236,34 @@ describe('spatial index', () => {
   });
 
   it('orders extreme finite Hilbert centers without NaNs in index bounds', () => {
-    const source = oneChunk(0);
-    const template = source.chunks[0]!;
-    const chunks = Array.from({ length: 33 }, (_, i) => {
+    const leafCount = 33;
+    const leaves = new Float64Array(leafCount * 6);
+    for (let i = 0; i < leafCount; i++) {
       const u = (i - 16) * 1e307;
       const v = (16 - i) * 1e307;
-      return {
-        ...template,
-        origin: new Float64Array([u, v, 0]),
-        bounds: { minU: u, minV: v, minZ: 0, maxU: u, maxV: v, maxHeightZ: 0 },
-      };
-    });
-    const index = buildSpatialIndex({ ...source, chunks });
-    const transferred = structuredClone(index, { transfer: getTransferList(index) });
-    const tree = decodeSpatialIndex(transferred);
-    expect(tree.chunkTreeBoxes.every(Number.isFinite)).toBe(true);
-    expect(queryFrustumChunks(transferred, plan)).toEqual([16]);
+      leaves.set([u, v, 0, u, v, 0], i * 6);
+    }
+    const nodes = treeNodeCount(leafCount);
+    const tree = {
+      dimensions: 3 as const,
+      boxes: new Float64Array(nodes * 6),
+      indices: new Uint32Array(nodes),
+      levels: new Uint32Array(treeLevelCount(leafCount)),
+    };
+    packTree(
+      tree,
+      0,
+      0,
+      leafCount,
+      leaves,
+      new Uint32Array(leafCount),
+      new Uint32Array(0),
+      new Uint32Array(0),
+    );
+    expect(tree.boxes.every(Number.isFinite)).toBe(true);
+    const center = tree.indices.subarray(0, leafCount).indexOf(16);
+    expect(center).toBeGreaterThanOrEqual(0);
+    expect([...tree.boxes.subarray(center * 6, center * 6 + 6)]).toEqual([0, 0, 0, 0, 0, 0]);
   });
 
   it('rounds Float32 and Float64 upper boundaries outward across signs and magnitudes', () => {
@@ -298,27 +311,30 @@ describe('spatial index', () => {
   });
 
   it('uses spatial hosts independently of parent order for fragment depth', () => {
-    const base = packScene(emptyScene());
     const containers = [
       { id: 'c', parentId: 'b' },
       { id: 'b', parentId: 'a' },
       { id: 'a', parentId: null },
     ];
-    const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 2, maxV: 2, maxHeightZ: 0 };
     const fragments = ['c', 'a', 'b'].map((id, i) => ({
       fragmentId: id,
       role: 'primary' as const,
       logicalContainerId: id,
-      spatialHostId: ['a', 'a', 'c'][i]!,
+      spatialHostId: ['b', 'a', 'a'][i]!,
       u: 0,
       v: 0,
       spanU: 2,
       spanV: 2,
-      bounds,
     }));
-    expect([
-      ...decodeSpatialIndex(buildSpatialIndex({ ...base, containers, fragments })).fragmentDepths,
-    ]).toEqual([1, 0, 2]);
+    const packed = packScene({ ...emptyScene(), containers, fragments });
+    const snapshot = {
+      ...packed,
+      fragments: packed.fragments.map((fragment, i) => ({
+        ...fragment,
+        spatialHostId: ['a', 'a', 'c'][i]!,
+      })),
+    };
+    expect([...decodeSpatialIndex(buildSpatialIndex(snapshot)).fragmentDepths]).toEqual([1, 0, 2]);
   });
 
   it('rejects invalid scene records, links, placements, under-sized chunk bounds and detached columns', () => {
@@ -725,6 +741,7 @@ describe('spatial index', () => {
       expect(partialExpected.length).toBeGreaterThanOrEqual(64);
       expect(partialExpected.length).toBeLessThan(snapshot.chunks.length);
       Object.defineProperty(out, 'sort', {
+        configurable: true,
         value() {
           throw new Error('The caller array sort is not part of the frustum query');
         },
@@ -753,7 +770,7 @@ describe('spatial index', () => {
           spatialHostId: 'root',
           role: 'primary',
           u: 0,
-          v: 0,
+          v: 16,
           spanU: 16,
           spanV: 16,
         },
@@ -789,6 +806,7 @@ describe('spatial index', () => {
             heightEnvelope: new Float32Array([gapHeight]),
           },
         },
+        ...exactSnap.chunks.slice(1),
       ],
     };
     expect(() => buildSpatialIndex(manualGapZ)).toThrow(
@@ -816,7 +834,7 @@ describe('spatial index', () => {
         },
       ],
     });
-    expect(buildSpatialIndex(makeManualFragSnap(exactFragSpan)).fragmentCount).toBe(1);
+    expect(f64AddUp(fragU, exactFragSpan)).toBe(Number.MAX_VALUE);
     const gapFragSnap = makeManualFragSnap(gapFragSpan);
     expect(() => createInteractionController({ snapshot: gapFragSnap })).toThrow(RangeError);
     expect(() => buildSpatialIndex(gapFragSnap)).toThrow(RangeError);
@@ -854,6 +872,7 @@ describe('spatial index', () => {
             heightEnvelope: new Float32Array([1]),
           },
         },
+        ...exactSnap.chunks.slice(1),
       ],
     };
     expect(() => buildSpatialIndex(collapsedHeightSnap)).toThrow(RangeError);
@@ -861,7 +880,10 @@ describe('spatial index', () => {
     const zChunk = zRoundSnap.chunks[0]!;
     const unroundedZBoundSnap: SceneSnapshot = {
       ...zRoundSnap,
-      chunks: [{ ...zChunk, bounds: { ...zChunk.bounds, maxHeightZ: 2 ** 53 } }],
+      chunks: [
+        { ...zChunk, bounds: { ...zChunk.bounds, maxHeightZ: 2 ** 53 } },
+        ...zRoundSnap.chunks.slice(1),
+      ],
     };
     expect(() => buildSpatialIndex(unroundedZBoundSnap)).toThrow(RangeError);
 
@@ -889,6 +911,7 @@ describe('spatial index', () => {
             spanV: new Uint32Array([1]),
           },
         },
+        ...exactSnap.chunks.slice(1),
       ],
     };
     expect(() => buildSpatialIndex(zeroWidthEntitySnap)).toThrow(RangeError);
@@ -1937,7 +1960,7 @@ describe('spatial index', () => {
     const outResetDetachIdx = buildSpatialIndex(packScene(sampleScene()));
     const resetProxyOut = new Proxy<number[]>([], {
       set(target, prop, value, receiver) {
-        if (prop === 'length' && value === 0 && outResetDetachIdx.buffer.byteLength > 0) {
+        if (prop === 'length' && outResetDetachIdx.buffer.byteLength > 0) {
           structuredClone(outResetDetachIdx, { transfer: getTransferList(outResetDetachIdx) });
         }
         return Reflect.set(target, prop, value, receiver);

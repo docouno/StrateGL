@@ -109,8 +109,8 @@ export function queryFrustumChunks(
   );
 
   const result = out ?? [];
-  result.length = 0;
   if (tree.chunkCount === 0) {
+    result.length = 0;
     return result;
   }
   assertIndexAttached(tree);
@@ -120,6 +120,7 @@ export function queryFrustumChunks(
   const wasTraversing = traversing;
   traversing = true;
   try {
+    let count = 0;
     let level = levels.length - 1;
     const top = level;
     stack[2 * level] = level > 0 ? levels[level - 1]! : 0;
@@ -153,7 +154,7 @@ export function queryFrustumChunks(
       }
       const child = indices[node]!;
       if (level === 0) {
-        result.push(child);
+        result[count++] = child;
         assertIndexAttached(tree);
       } else {
         level--;
@@ -161,6 +162,7 @@ export function queryFrustumChunks(
         stack[2 * level + 1] = Math.min(child + SPATIAL_NODE_SIZE, levels[level]!);
       }
     }
+    result.length = count;
     sortChunkIndices(result, tree.chunkCount, wasTraversing);
     assertIndexAttached(tree);
   } finally {

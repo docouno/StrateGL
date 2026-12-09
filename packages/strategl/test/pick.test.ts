@@ -4,8 +4,9 @@ import { buildFlatScene } from '../src/layout/flat-scene.js';
 import { getTransferList, openSnapshot } from '../src/layout/handle.js';
 import type { Attributes, Footprint, PlacedScene, Point } from '../src/layout/model.js';
 import { packScene } from '../src/layout/pack.js';
+import { f64AddUp } from '../src/layout/round-bounds.js';
 import type { Bounds, SceneSnapshot } from '../src/layout/snapshot.js';
-import { buildSpatialIndex } from '../src/layout/spatial-index.js';
+import { buildSpatialIndex, decodeSpatialIndex } from '../src/layout/spatial-index.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import { ISO_HEIGHT, type ViewMode } from '../src/viewport/geometry.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -397,6 +398,25 @@ it.each(['isometric', 'plan'] as const)(
   },
 );
 
+function cancellationSnapshot(id: string, originU: number, localU: number, height: number) {
+  const scene = placed([{ id, u: 0, v: 0, height, footprint: [2 ** 32 - 2, 1] }], {
+    u: originU,
+    v: 0,
+  });
+  const base = packScene({
+    ...scene,
+    fragments: [{ ...scene.fragments[0]!, v: 16, spanU: 16, spanV: 16 }],
+  });
+  const owner = base.chunks[0]!;
+  return {
+    ...base,
+    chunks: [
+      { ...owner, nodes: { ...owner.nodes, u: new Float32Array([localU]) } },
+      ...base.chunks.slice(1),
+    ],
+  };
+}
+
 it.each([
   { u: 0, spanU: 2 ** 24 + 1 },
   { u: 1 / 64, spanU: 2 ** 24 },
@@ -424,10 +444,8 @@ it.each([
     const ou = -(2 ** 32 + 1);
     const spanU = 2 ** 32 - 2;
     const height = mode === 'isometric' ? 1 : 0;
-    const base = packScene(placed([{ id: 'span', u: 0, v: 0, height, footprint: [spanU, 1] }]));
+    const base = cancellationSnapshot('span', ou, localU, height);
     const chunk = base.chunks[0]!;
-    const uCol = new Float32Array([localU]);
-    const vCol = new Float32Array([0]);
     const tightMaxU = ou + localU + spanU;
     const outwardMaxU = ou + (localU + spanU);
     const tightSnapshot: SceneSnapshot = {
@@ -435,7 +453,6 @@ it.each([
       chunks: [
         {
           ...chunk,
-          origin: new Float64Array([ou, 0, 0]),
           bounds: {
             minU: ou + localU,
             minV: 0,
@@ -444,8 +461,8 @@ it.each([
             maxV: 1,
             maxHeightZ: height,
           },
-          nodes: { ...chunk.nodes, u: uCol, v: vCol },
         },
+        ...base.chunks.slice(1),
       ],
     };
     expect(() => buildSpatialIndex(tightSnapshot)).toThrow(RangeError);
@@ -458,6 +475,7 @@ it.each([
           ...tightSnapshot.chunks[0]!,
           bounds: { ...tightSnapshot.chunks[0]!.bounds, maxU: validMaxU },
         },
+        ...base.chunks.slice(1),
       ],
     };
     const index = buildSpatialIndex(validSnapshot);
@@ -586,18 +604,14 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
 
   // 3. Exact ray strictly inside u + spanU when centerU - ou rounds up and u + spanU rounds down.
   const ou = -(2 ** 32 + 1);
-  const spanU = 2 ** 32 - 2;
   const localU = Math.fround(0.5 + 2 ** -22);
-  const insideBase = packScene(
-    placed([{ id: 'inside', u: 0, v: 0, height: 0, footprint: [spanU, 1] }]),
-  );
+  const insideBase = cancellationSnapshot('inside', ou, localU, 0);
   const insideChunk = insideBase.chunks[0]!;
   const insideSnap: SceneSnapshot = {
     ...insideBase,
     chunks: [
       {
         ...insideChunk,
-        origin: new Float64Array([ou, 0, 0]),
         bounds: {
           minU: ou + localU,
           minV: 0,
@@ -606,8 +620,8 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
           maxV: 1,
           maxHeightZ: 0,
         },
-        nodes: { ...insideChunk.nodes, u: new Float32Array([localU]), v: new Float32Array([0]) },
       },
+      ...insideBase.chunks.slice(1),
     ],
   };
   const insideCam = {
@@ -673,7 +687,6 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     spanV: number,
   ): SceneSnapshot => ({
     ...hugeFragBase,
-    chunks: [],
     fragments: [
       {
         ...hugeFragBase.fragments[0]!,
@@ -685,10 +698,17 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       },
     ],
   });
+  // These synthetic fragment leaves exercise the ray math beyond the packed ground grid.
+  function extremeIndex(snapshot: SceneSnapshot) {
+    const index = buildSpatialIndex(hugeFragBase);
+    const { u, v, spanU, spanV } = snapshot.fragments[0]!;
+    decodeSpatialIndex(index).fragmentTreeBoxes.set([u, v, f64AddUp(u, spanU), f64AddUp(v, spanV)]);
+    return index;
+  }
   const hugeFragSnap = makeFragmentOnlySnap(-1e18, -1e18, 2e18, 2e18);
   const hugeFragHit = pick({
     snapshot: hugeFragSnap,
-    index: buildSpatialIndex(hugeFragSnap),
+    index: extremeIndex(hugeFragSnap),
     camera: { mode: 'plan', centerU: 1.5, centerV: 2.5, zoom: 64, widthCss: 64, heightCss: 64 },
     world,
     xCss: 32,
@@ -706,7 +726,7 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   expect(
     pick({
       snapshot: maxNegFragSnap,
-      index: buildSpatialIndex(maxNegFragSnap),
+      index: extremeIndex(maxNegFragSnap),
       camera: { mode: 'plan', centerU: bjmOffset, centerV: 0, zoom: 1, widthCss: 2, heightCss: 2 },
       world,
       xCss: 1,
@@ -718,7 +738,7 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   expect(
     pick({
       snapshot: maxPosFragSnap,
-      index: buildSpatialIndex(maxPosFragSnap),
+      index: extremeIndex(maxPosFragSnap),
       camera: { mode: 'plan', centerU: bjmOffset, centerV: 0, zoom: 1, widthCss: 2, heightCss: 2 },
       world,
       xCss: Number.MAX_VALUE,
@@ -735,7 +755,7 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   expect(
     pick({
       snapshot: wideMaxFragSnap,
-      index: buildSpatialIndex(wideMaxFragSnap),
+      index: extremeIndex(wideMaxFragSnap),
       camera: { mode: 'plan', centerU: 1e308, centerV: 0, zoom: 1, widthCss: 2, heightCss: 2 },
       world,
       xCss: 1 - 0.7e308,
@@ -757,7 +777,7 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   expect(
     pick({
       snapshot: maxEdgeFragSnap,
-      index: buildSpatialIndex(maxEdgeFragSnap),
+      index: extremeIndex(maxEdgeFragSnap),
       camera: {
         mode: 'plan',
         centerU: -(2 ** 970),
@@ -786,7 +806,7 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   expect(
     pick({
       snapshot: tripleGroupFragSnap,
-      index: buildSpatialIndex(tripleGroupFragSnap),
+      index: extremeIndex(tripleGroupFragSnap),
       camera: {
         mode: 'plan',
         centerU: 2 ** 1023 + 2 * 2 ** 971,

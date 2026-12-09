@@ -105,7 +105,9 @@ for (const mode of ['plan', 'isometric'] as const) {
               });
               backend.setChunk('second', {
                 ...lab.chunk([], 1, -1),
-                polylines: [{ ...batch, segments: new Float64Array(second) }],
+                polylines: [
+                  { ...batch, segments: lab.anchoredLine([second], 1, -1).polylines[0]!.segments },
+                ],
               });
               backend.draw(lab.frame(camera, ['second', 'first']));
               const split = lab.image();
@@ -164,7 +166,7 @@ test('owns a joint pixel exactly once when its two chunks round differently', as
       backend.setChunk(id, {
         ...lab.chunk([], origin, 0),
         polylines: lab.line(
-          [[start, 0, 0, end, 0, 0, incoming, 0, 0, outgoing, 0, 0, 0, 0, 1]],
+          [[start - origin, 0, 0, end - origin, 0, 0, incoming, 0, 0, outgoing, 0, 0, 0, 0, 1]],
           8,
           color,
         ).polylines,
@@ -309,7 +311,7 @@ test('partitions a translucent corner when the chunk cut falls inside the stroke
         : [pivot, 0, 0, pivot, vertical, 0, run, 0, 0, 0, 0, 0, run, 0, 1];
       for (const dashed of [false, true]) {
         function install(id: string, origin: number, rows: number[][]) {
-          const batch = lab.line(rows, 16, [1, 1, 1, 0.5]).polylines[0]!;
+          const batch = lab.anchoredLine(rows, origin, 0, 16, [1, 1, 1, 0.5]).polylines[0]!;
           lab.backend.setChunk(id, {
             ...lab.chunk([], origin),
             geometryRevision: ++revision,
@@ -441,7 +443,8 @@ test('covers an oblique cut exactly once across two chunk-local coordinate syste
       const row = [...span, (startU - 96) / 33, (endU - 96) / 33];
       lab.backend.setChunk(id, {
         ...lab.chunk([], origin + originU, -origin + originV),
-        polylines: lab.line([row], 16, [1, 1, 1, 0.5]).polylines,
+        polylines: lab.anchoredLine([row], origin + originU, -origin + originV, 16, [1, 1, 1, 0.5])
+          .polylines,
       });
     }
     install('whole', 96, 129, 128, 0);
@@ -484,7 +487,7 @@ test('shares the raster edge of a cut between fractionally anchored chunks', asy
         lab.backend.setChunk(id, {
           ...lab.chunk([], world + origin, -world),
           geometryRevision: ++revision,
-          polylines: lab.line([row], 8, [1, 1, 1, 0.5]).polylines,
+          polylines: lab.anchoredLine([row], world + origin, -world, 8, [1, 1, 1, 0.5]).polylines,
         });
       };
       install('whole', 0, 1, cut);
@@ -532,7 +535,7 @@ test('preserves the width of a long oblique span across the viewport', async ({ 
         lab.backend.setChunk(id, {
           ...lab.chunk([], u, v),
           geometryRevision: Number(reverse),
-          polylines: lab.line([row], 10).polylines,
+          polylines: lab.anchoredLine([row], u, v, 10).polylines,
         });
       }
       install('long', 0, 1);
@@ -618,7 +621,7 @@ test('draws each side of a distant oblique cut on its own', async ({ page }) => 
       lab.backend.setChunk('part', null);
       lab.backend.setChunk('part', {
         ...lab.chunk([], originU, originV),
-        polylines: lab.line([row], 10).polylines,
+        polylines: lab.anchoredLine([row], originU, originV, 10).polylines,
       });
       lab.backend.draw(lab.frame(camera, ['part']));
       return [lab.pixel(41, 40)[0], lab.pixel(53, 56)[0]];
@@ -656,7 +659,7 @@ test('retains fractional cuts near both ends and the middle of a million-unit sp
         lab.backend.setChunk('part', {
           ...lab.chunk([], origin),
           geometryRevision: ++revision,
-          polylines: lab.line([row], 8).polylines,
+          polylines: lab.anchoredLine([row], origin, 0, 8).polylines,
         });
         lab.backend.draw(lab.frame(camera, ['part']));
         samples.push([lab.pixel(45, 48)[0], lab.pixel(50, 48)[0]]);
@@ -691,7 +694,7 @@ test('keeps the physical dash phase across a fractional cut in a million-unit sp
     lab.resize(size, size);
     function install(id: string, originU: number, t0: number, t1: number) {
       const row = [u, v, 0, u + length, v, 0, 0, 0, 0, 0, 0, 0, prefix, t0, t1];
-      const batch = lab.line([row], 12, [1, 1, 1, 0.5]).polylines[0]!;
+      const batch = lab.anchoredLine([row], originU, v, 12, [1, 1, 1, 0.5]).polylines[0]!;
       lab.backend.setChunk(id, {
         ...lab.chunk([], originU, v),
         polylines: [{ ...batch, dash: { onCss: 8, offCss: 8 } }],
@@ -833,7 +836,7 @@ test('uses the original slope on both sides of oblique joins and grid cuts', asy
             lab.backend.setChunk(id, {
               ...lab.chunk([], ou, ov),
               geometryRevision: ++revision,
-              polylines: lab.line([row], 16, [1, 1, 1, 0.5]).polylines,
+              polylines: lab.anchoredLine([row], ou, ov, 16, [1, 1, 1, 0.5]).polylines,
             });
           };
           install(

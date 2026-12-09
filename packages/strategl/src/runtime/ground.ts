@@ -1,7 +1,7 @@
 import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { boundary } from '../layout/grid.js';
 import type { Point } from '../layout/model.js';
-import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
+import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { CompiledWorldPack, WorldFieldStyle } from '../world/types.js';
@@ -16,6 +16,7 @@ function direction(a: Point, b: Point): Point {
 
 function appendSection(
   out: number[],
+  origin: Float64Array,
   start: Point,
   end: Point,
   incoming: Point,
@@ -25,11 +26,11 @@ function appendSection(
   t1: number,
 ): void {
   out.push(
-    start.u,
-    start.v,
+    start.u - origin[0]!,
+    start.v - origin[1]!,
     0,
-    end.u,
-    end.v,
+    end.u - origin[0]!,
+    end.v - origin[1]!,
     0,
     incoming.u,
     incoming.v,
@@ -43,7 +44,12 @@ function appendSection(
   );
 }
 
-function appendPaths(out: number[], sections: SectionColumns, spans: PathSpanColumns): void {
+function appendPaths(
+  out: number[],
+  origin: Float64Array,
+  sections: SectionColumns,
+  spans: PathSpanColumns,
+): void {
   const { offsets, startU, startV, endU, endV, distance } = spans;
   const spanDirection = (i: number): Point => ({
     u: endU[i]! - startU[i]!,
@@ -57,6 +63,7 @@ function appendPaths(out: number[], sections: SectionColumns, spans: PathSpanCol
     const closed = startU[first] === endU[last] && startV[first] === endV[last];
     appendSection(
       out,
+      origin,
       { u: startU[i]!, v: startV[i]! },
       { u: endU[i]!, v: endV[i]! },
       i > first ? spanDirection(i - 1) : closed ? spanDirection(last) : noDirection,
@@ -102,10 +109,15 @@ export function appendFragmentPerimeter(
   fragment: PackedFragment,
 ): void {
   const { rect, clip } = groundRects(origin, chunk, fragment);
-  appendPerimeter(out, rect, clip);
+  appendPerimeter(out, chunk.origin, rect, clip);
 }
 
-function appendPerimeter(out: number[], rect: GroundRect, clip: GroundRect): void {
+function appendPerimeter(
+  out: number[],
+  origin: Float64Array,
+  rect: GroundRect,
+  clip: GroundRect,
+): void {
   const corners: readonly Point[] = [
     { u: rect.minU, v: rect.minV },
     { u: rect.maxU, v: rect.minV },
@@ -128,6 +140,7 @@ function appendPerimeter(out: number[], rect: GroundRect, clip: GroundRect): voi
       const end = corners[(i + 1) % 4]!;
       appendSection(
         out,
+        origin,
         start,
         end,
         direction(corners[(i + 3) % 4]!, start),
@@ -141,7 +154,12 @@ function appendPerimeter(out: number[], rect: GroundRect, clip: GroundRect): voi
   }
 }
 
-function appendGuides(out: number[], rect: GroundRect, clip: GroundRect): void {
+function appendGuides(
+  out: number[],
+  origin: Float64Array,
+  rect: GroundRect,
+  clip: GroundRect,
+): void {
   const spanU = rect.maxU - rect.minU;
   const spanV = rect.maxV - rect.minV;
   const v0 = (clip.minV - rect.minV) / spanV;
@@ -156,6 +174,7 @@ function appendGuides(out: number[], rect: GroundRect, clip: GroundRect): void {
     if (u > previous && u >= clip.minU && u < clip.maxU) {
       appendSection(
         out,
+        origin,
         { u, v: rect.minV },
         { u, v: rect.maxV },
         noDirection,
@@ -173,6 +192,7 @@ function appendGuides(out: number[], rect: GroundRect, clip: GroundRect): void {
     if (v > previous && v >= clip.minV && v < clip.maxV) {
       appendSection(
         out,
+        origin,
         { u: rect.minU, v },
         { u: rect.maxU, v },
         noDirection,
@@ -209,15 +229,15 @@ export function prepareGround(
     rectangles[i + 1] = ground.minV[row]!;
     rectangles[i + 2] = ground.maxU[row]! - ground.minU[row]!;
     rectangles[i + 3] = ground.maxV[row]! - ground.minV[row]!;
-    appendPerimeter(perimeter, rect, clip);
+    appendPerimeter(perimeter, chunk.origin, rect, clip);
     if (hairline) {
-      appendGuides(guides, rect, clip);
+      appendGuides(guides, chunk.origin, rect, clip);
     }
   }
   const corridors: number[] = [];
   const edges: number[] = [];
-  appendPaths(corridors, chunk.corridors, snapshot.corridorSpans);
-  appendPaths(edges, chunk.edges, snapshot.edgeSpans);
+  appendPaths(corridors, chunk.origin, chunk.corridors, snapshot.corridorSpans);
+  appendPaths(edges, chunk.origin, chunk.edges, snapshot.edgeSpans);
   const polylines: PolylineBatch[] = [];
   const append = (rows: number[], color: PolylineBatch['color'], width: number): void => {
     if (rows.length) {
@@ -247,21 +267,42 @@ export function prepareDecorations(
   snapshot: SceneSnapshot,
   chunk: Chunk,
   world: CompiledWorldPack,
-): RenderOverlay | null {
+  first: number,
+  end: number,
+): { overlay: RenderOverlay; bounds: Bounds } {
   const field = world.fieldStyle({ mode: 'isometric' });
   const out = { outline: [], contact: [] };
   const originU = chunk.origin[0]!;
   const originV = chunk.origin[1]!;
+  let minU = Infinity;
+  let minV = Infinity;
+  let minZ = Infinity;
+  let maxU = -Infinity;
+  let maxV = -Infinity;
+  let maxHeightZ = -Infinity;
+  let offset = 0;
   for (const kind of ['nodes', 'landmarks'] as const) {
     const columns = chunk[kind];
-    for (let row = 0; row < columns.entityIndex.length; row++) {
+    const last = Math.min(end - offset, columns.entityIndex.length);
+    for (let row = Math.max(0, first - offset); row < last; row++) {
+      const u = columns.u[row]!;
+      const v = columns.v[row]!;
+      const z = columns.baseZ[row]!;
+      const spanU = columns.spanU[row]!;
+      const spanV = columns.spanV[row]!;
+      minU = Math.min(minU, u);
+      minV = Math.min(minV, v);
+      minZ = Math.min(minZ, z);
+      maxU = Math.max(maxU, u + spanU);
+      maxV = Math.max(maxV, v + spanV);
+      maxHeightZ = Math.max(maxHeightZ, z + columns.heightEnvelope[row]!);
       appendObjectDecor(
         out,
         {
-          u: originU + columns.u[row]!,
-          v: originV + columns.v[row]!,
-          z: columns.baseZ[row]!,
-          footprint: [columns.spanU[row]!, columns.spanV[row]!],
+          u,
+          v,
+          z,
+          footprint: [spanU, spanV],
           ports: snapshot[kind][columns.entityIndex[row]!]!.ports,
         },
         'isometric',
@@ -269,9 +310,19 @@ export function prepareDecorations(
         true,
       );
     }
+    offset += columns.entityIndex.length;
   }
-  const polylines = objectDecorBatches(out, field);
-  return polylines.length ? { revision: 0, polylines } : null;
+  return {
+    overlay: { revision: 0, polylines: objectDecorBatches(out, field) },
+    bounds: {
+      minU: originU + minU,
+      minV: originV + minV,
+      minZ,
+      maxU: originU + maxU,
+      maxV: originV + maxV,
+      maxHeightZ,
+    },
+  };
 }
 
 /** Conservative screen-space reach outside a chunk's structural bounds. */

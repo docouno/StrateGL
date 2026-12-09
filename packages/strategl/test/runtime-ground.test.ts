@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildSpatialIndex, packScene, type PlacedScene } from '../src/layout.js';
+import { sectionColumns } from '../src/layout/columns.js';
 import { prepareDecorations, prepareGround } from '../src/runtime/ground.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -51,7 +52,9 @@ describe('runtime ground preparation', () => {
     const first = bottom(0);
     const second = bottom(1);
     expect(corner.ground![0]!.rectangles).toEqual(new Float32Array([1.25, 2.5, 14.75, 13.5]));
-    expect(first.subarray(0, 13)).toEqual(second.subarray(0, 13));
+    expect(first[0]).toBe(second[0]! + 16);
+    expect(first[3]).toBe(second[3]! + 16);
+    expect(first.subarray(6, 13)).toEqual(second.subarray(6, 13));
     expect(first[13]).toBe(0);
     expect(first[14]).toBe(14.75 / 49);
     expect(second[13]).toBe(first[14]);
@@ -73,9 +76,14 @@ describe('runtime ground preparation', () => {
       }
       const { polylines } = prepareGround(snapshot, chunk, world);
       const segments = polylines!.at(-1)!.segments;
-      return Array.from({ length: segments.length / 15 }, (_, i) => [
-        ...segments.subarray(i * 15, (i + 1) * 15),
-      ]);
+      return Array.from({ length: segments.length / 15 }, (_, i) => {
+        const row = Array.from(segments.subarray(i * 15, (i + 1) * 15));
+        row[0] = row[0]! + chunk.origin[0]!;
+        row[1] = row[1]! + chunk.origin[1]!;
+        row[3] = row[3]! + chunk.origin[0]!;
+        row[4] = row[4]! + chunk.origin[1]!;
+        return row;
+      });
     });
     const reversed = sections.filter((row) => row[12] === 0).sort((a, b) => a[13]! - b[13]!);
     expect(reversed).toHaveLength(3);
@@ -105,13 +113,15 @@ describe('runtime ground preparation', () => {
     const noPorts = snapshot.chunks.find(({ nodes }) => nodes.entityIndex.length > 0)!;
     const raised = snapshot.chunks.find(({ landmarks }) => landmarks.entityIndex.length > 0)!;
     expect(
-      prepareDecorations(snapshot, noPorts, world)!.polylines.map(({ color }) => color),
+      prepareDecorations(snapshot, noPorts, world, 0, 1).overlay.polylines.map(
+        ({ color }) => color,
+      ),
     ).toEqual(['outline']);
-    const lines = prepareDecorations(snapshot, raised, world)!.polylines;
+    const lines = prepareDecorations(snapshot, raised, world, 0, 1).overlay.polylines;
     expect(lines.map(({ color }) => color)).toEqual(['outline', 'contact']);
     expect(lines[0]!.segments[2]).toBe(2);
     expect(lines[1]!.segments[2]).toBe(2 + 1 / 64);
-    expect(lines[1]!.segments[0]).toBe(2 + Prisms.field.contact.radiusWorld);
+    expect(lines[1]!.segments[0]).toBe(18 + Prisms.field.contact.radiusWorld);
     expect(lines[1]!.segments[1]).toBe(16);
   });
 
@@ -138,7 +148,9 @@ describe('runtime ground preparation', () => {
     expect(() =>
       buildSpatialIndex({
         ...snapshot,
-        chunks: snapshot.chunks.filter(({ corridors }) => corridors.t1[0] !== 1),
+        chunks: snapshot.chunks.map((chunk) =>
+          chunk.corridors.t1[0] === 1 ? { ...chunk, corridors: sectionColumns([]) } : chunk,
+        ),
       }),
     ).toThrow('Missing snapshot path section');
   });

@@ -39,7 +39,7 @@ Picking follows the last successfully presented camera and detail. After a shape
 
 ## Retained data and diagnostics
 
-The same snapshot drives both projections. Full and Coarse geometry stay resident. The renderer enters Coarse above 2,500 visible nodes and landmarks or below an 8 CSS px cell pitch. It returns to Full at 2,000 or fewer visible objects and a pitch of at least 10 CSS px. Coarse uses a box shell of at most 12 triangles in isometric view. Plan uses a footprint quad throughout.
+The same snapshot drives both projections. Full and Coarse geometry stay resident. The renderer enters Coarse above 2,500 visible nodes and landmarks or below an 8 CSS px cell pitch. It returns to Full at 2,000 or fewer visible objects and a pitch of at least 10 CSS px. Coarse uses a box shell of at most 12 triangles in isometric view. Plan uses a footprint quad throughout. Full-detail footprint and port strokes are culled in retained pages with room for their visible stroke, including at the viewport edge.
 
 A scalar update looks up one source row and patches its retained instance ranges, including any affected highlight. Its cost is bounded by the installed pack's recipe and the size of one local page. A changed scalar with no visual mapping updates only the snapshot. Theme changes apply per-view colors on draw. Replacing the scene or the pack prepares resources for the whole scene. The next frame after any visual change still performs its usual culling and draw. Context restoration uploads the current atlas and retained resources and resumes rendering.
 

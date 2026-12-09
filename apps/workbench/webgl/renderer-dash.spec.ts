@@ -16,8 +16,8 @@ test('keeps dash pixels at the middle and far end of a million-step line', async
       [1, 0],
       [0, -1],
     ] as const) {
-      const start = [originU, originV, 0];
-      const end = [originU + du * length, originV + dv * length, 0];
+      const start = [0, 0, 0];
+      const end = [du * length, dv * length, 0];
       const line = lab.line([[...start, ...end, 0, 0, 0, 0, 0, 0, prefix, 0, 1]]);
       lab.backend.setChunk('route', null);
       lab.backend.setChunk('route', {

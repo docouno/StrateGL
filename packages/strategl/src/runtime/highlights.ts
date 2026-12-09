@@ -53,7 +53,13 @@ export interface RuntimeHighlights {
   apply(changes: readonly (HighlightTarget | string)[]): void;
   patch(id: string): void;
   setDebug(flags: DebugFlags): void;
-  append(chunk: number, mode: ViewMode, detail: AssemblyDetail, out: ResourceId[]): void;
+  append(
+    chunk: number,
+    mode: ViewMode,
+    detail: AssemblyDetail,
+    out: ResourceId[],
+    offset: number,
+  ): number;
   dispose(): void;
 }
 
@@ -201,8 +207,8 @@ export function createHighlights(
       attributes: entity.attributes,
       footprint,
       ports: entity.ports,
-      u: owner.origin[0]! + columns.u[row]!,
-      v: owner.origin[1]! + columns.v[row]!,
+      u: columns.u[row]!,
+      v: columns.v[row]!,
       z: columns.baseZ[row]!,
     };
   }
@@ -354,10 +360,10 @@ export function createHighlights(
       }
       flush();
     },
-    append(chunk: number, mode: ViewMode, detail: AssemblyDetail, out: ResourceId[]): void {
+    append(chunk, mode, detail, out, offset) {
       const groups = chunkPages[chunk]!;
       if (groups.size === 0) {
-        return;
+        return offset;
       }
       const variantGroups =
         mode === 'plan' ? PLAN_GROUPS : detail === 'full' ? FULL_GROUPS : COARSE_GROUPS;
@@ -365,10 +371,11 @@ export function createHighlights(
         const pages = groups.get(group);
         if (pages) {
           for (const page of pages.values()) {
-            out.push(page.id);
+            out[offset++] = page.id;
           }
         }
       }
+      return offset;
     },
     dispose(): void {
       for (const id of entries.keys()) {

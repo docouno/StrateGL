@@ -6,6 +6,13 @@ test('measures a continuous series and starts a fresh interval after idle', asyn
   await page.evaluate(() => {
     const lab = window.runtimeLab;
     let time = 100;
+    const gl = WebGL2RenderingContext.prototype;
+    gl.drawArrays = new Proxy(Reflect.get(gl, 'drawArrays'), {
+      apply(call, self, args): void {
+        time += 40;
+        Reflect.apply(call, self, args);
+      },
+    });
     Object.defineProperty(performance, 'now', {
       configurable: true,
       value: () => {
@@ -58,8 +65,8 @@ test('publishes the latched GPU failure before reentrant disposal', async ({ pag
   const events = await page.evaluate(async () => {
     const lab = window.runtimeLab;
     const gl = WebGL2RenderingContext.prototype;
-    const getError = Reflect.get(gl, 'getError') as (this: WebGL2RenderingContext) => number;
-    const bufferData = Reflect.get(gl, 'bufferData') as typeof gl.bufferData;
+    const getError = Reflect.get(gl, 'getError');
+    const bufferData = Reflect.get(gl, 'bufferData');
     let armed = false;
     let allocationFailed = false;
     gl.bufferData = new Proxy(bufferData, {

@@ -267,7 +267,7 @@ function prepareOverlay(
     preview.debug,
   );
   const polylines = objectDecorBatches(decor, field);
-  checkLines(polylines, preview.chunk);
+  checkLines(polylines);
   return { revision, polylines };
 }
 

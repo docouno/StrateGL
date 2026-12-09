@@ -1,4 +1,4 @@
-import { check, forEachDense, isPlainObject, own } from '../guards.js';
+import { check, isPlainObject, own } from '../guards.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
@@ -197,22 +197,36 @@ function mintSelection(ids: string[]): readonly string[] {
   return frozen;
 }
 
-function readSelection(input: unknown): {
+function readSelection(
+  input: unknown,
+  previous = EMPTY_SELECTION,
+): {
   readonly ids: readonly string[];
-  readonly set: Set<string>;
+  readonly set?: Set<string>;
 } {
-  if (Array.isArray(input) && input.length === 0) {
+  check(Array.isArray(input), 'Expected an array for selection');
+  const items: readonly unknown[] = input;
+  if (mintedSelections.has(input)) {
+    return { ids: input };
+  }
+  const length = items.length;
+  if (length === 0) {
     return EMPTY_PARSED_SELECTION;
   }
-  if (Array.isArray(input) && mintedSelections.has(input)) {
-    const ids = input as readonly string[];
-    return { ids, set: new Set(ids) };
-  }
-  const set = new Set<string>();
-  forEachDense(input, 'selection', (id) => {
+  let set: Set<string> | undefined;
+  for (let i = 0; i < length; i++) {
+    const id = items[i];
+    if (!set && i < previous.length && id === previous[i]) {
+      continue;
+    }
+    set ??= new Set(previous.slice(0, i));
     check(typeof id === 'string' && id.length > 0, 'Invalid selection ID');
     set.add(id);
-  });
+  }
+  if (!set && length === previous.length) {
+    return { ids: previous };
+  }
+  set ??= new Set(previous.slice(0, length));
   return { ids: mintSelection([...set]), set };
 }
 
@@ -327,7 +341,7 @@ export function createInteractionControllerWithLifetime(
   const parsedSelection =
     initialSelection === undefined ? EMPTY_PARSED_SELECTION : readSelection(initialSelection);
   let selection = parsedSelection.ids;
-  let selectionSet = parsedSelection.set;
+  let selectionSet = parsedSelection.set ?? new Set(selection);
   let hoveredId = initialHover === undefined ? null : initialHover;
   let focusedId: string | null = null;
   validateHover(hoveredId);
@@ -690,13 +704,10 @@ export function createInteractionControllerWithLifetime(
       check(syncedSelection === undefined || selectionControlled, 'Selection is uncontrolled');
       check(syncedHover === undefined || hoverControlled, 'Hover is uncontrolled');
       const nextSel =
-        syncedSelection === undefined ||
-        syncedSelection === selection ||
-        (Array.isArray(syncedSelection) && sameArray(selection, syncedSelection))
-          ? null
-          : Array.isArray(syncedSelection) && mintedSelections.has(syncedSelection)
-            ? { ids: syncedSelection, set: undefined }
-            : readSelection(syncedSelection);
+        syncedSelection === undefined ? null : readSelection(syncedSelection, selection);
+      if (!isLive()) {
+        return;
+      }
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
       commit(index, nextSel?.ids ?? selection, nextHover, focusedId, nextSel?.set);

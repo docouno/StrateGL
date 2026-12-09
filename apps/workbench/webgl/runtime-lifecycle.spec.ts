@@ -1,6 +1,35 @@
 import { expect, test } from '@playwright/test';
 import { rendered, runtimePage } from './runtime-fixture.js';
 
+test('preserves the camera when reading a fit option disposes the engine', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+  });
+  await rendered(page);
+  const result = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const target = engine.interaction.getTarget('test-0')!;
+    const before = engine.project(8, 8, 0, { x: 0, y: 0 });
+    let rejected = false;
+    try {
+      engine.fitBounds(target.bounds, {
+        get paddingCss() {
+          engine.dispose();
+          return 10;
+        },
+        durationMs: 0,
+      });
+    } catch (error) {
+      rejected = error instanceof Error && error.message === 'Engine is disposed';
+    }
+    return { before, after: engine.project(8, 8, 0, { x: 0, y: 0 }), rejected };
+  });
+  expect(result.rejected).toBe(true);
+  expect(result.after).toEqual(result.before);
+});
+
 test('mounts a far scene, keeps template state transactional, and releases its private context', async ({
   page,
 }) => {
@@ -93,6 +122,7 @@ test('mounts a far scene, keeps template state transactional, and releases its p
     const newScene = lab.layout.packScene(lab.scene(1_000_000, 2, 4));
     let wrongScene = false;
     let wrongRevision = false;
+    let missingAttributes = false;
     let wrongPack = false;
     let borrowed = false;
     let other: ReturnType<typeof lab.api.mount> | undefined;
@@ -108,6 +138,13 @@ test('mounts a far scene, keeps template state transactional, and releases its p
       });
     } catch {
       wrongRevision = true;
+    }
+    const incomplete = structuredClone(newScene);
+    Reflect.deleteProperty(incomplete.nodes[0]!, 'attributes');
+    try {
+      engine.setScene(incomplete);
+    } catch (error) {
+      missingAttributes = error instanceof RangeError;
     }
     try {
       engine.setWorldPack({ ...lab.api.Prisms, assemblies: [] });
@@ -128,6 +165,7 @@ test('mounts a far scene, keeps template state transactional, and releases its p
     return {
       wrongScene,
       wrongRevision,
+      missingAttributes,
       wrongPack,
       borrowed,
       preserved,
@@ -137,6 +175,7 @@ test('mounts a far scene, keeps template state transactional, and releases its p
   expect(result).toEqual({
     wrongScene: true,
     wrongRevision: true,
+    missingAttributes: true,
     wrongPack: true,
     borrowed: true,
     preserved: 1_000_001,

@@ -1,6 +1,8 @@
+import { check } from '../guards.js';
 import type {
   RenderBackend,
   RenderBackendState,
+  RenderOverlay,
   RenderRect,
   RenderView,
   ResourceId,
@@ -8,7 +10,6 @@ import type {
 import {
   type AtlasData,
   type ChunkData,
-  type OverlayData,
   type TemplateData,
   applyInstancePatches,
   checkColor,
@@ -126,7 +127,7 @@ function createBackend(
   let maxHeight = 0;
   const templates = new Map<ResourceId, TemplateData>();
   const chunks = new Map<ResourceId, RegisteredChunk>();
-  const overlays = new Map<ResourceId, OverlayData>();
+  const overlays = new Map<ResourceId, RenderOverlay>();
 
   function transition(next: RenderBackendState): void {
     if (next !== state) {
@@ -409,7 +410,6 @@ function createBackend(
       if (!canUpdate()) {
         return;
       }
-      const previous = chunks.get(id);
       if (!source) {
         if (chunks.delete(id)) {
           const hadOverlay = overlays.delete(id);
@@ -422,13 +422,20 @@ function createBackend(
         }
         return;
       }
-      checkRevision(source.geometryRevision);
-      if (previous && previous.source.geometryRevision === source.geometryRevision) {
+      const { geometryRevision } = source;
+      const preview = registration?.preview;
+      if (!canUpdate()) {
+        return;
+      }
+      checkRevision(geometryRevision);
+      check(preview === undefined || typeof preview === 'boolean', 'Invalid preview flag');
+      const previous = chunks.get(id);
+      if (previous?.source.geometryRevision === geometryRevision) {
         return;
       }
       const chunk = {
         ...prepareChunk(source, templates, atlas),
-        preview: registration?.preview ?? previous?.preview ?? false,
+        preview: preview ?? previous?.preview ?? false,
       };
       chunks.set(id, chunk);
       updateGpu((active) => uploadChunk(active, id, chunk));
@@ -461,21 +468,20 @@ function createBackend(
         }
         return;
       }
-      const owner = chunks.get(id);
-      if (!owner) {
-        throw new RangeError(`Unknown overlay chunk: ${id}`);
-      }
-      checkRevision(overlay.revision);
-      if (overlay.dynamic !== undefined && typeof overlay.dynamic !== 'boolean') {
-        throw new RangeError('Invalid overlay usage');
-      }
-      if (overlay.revision === overlays.get(id)?.revision) {
+      const { revision, dynamic, polylines } = overlay;
+      checkRevision(revision);
+      check(dynamic === undefined || typeof dynamic === 'boolean', 'Invalid overlay usage');
+      checkLines(polylines);
+      if (!canUpdate()) {
         return;
       }
-      const { originU, originV } = owner.source;
-      checkLines(overlay.polylines, owner.source);
-      // An existing overlay stays in the chart in which its geometry was registered.
-      const data: OverlayData = { ...overlay, originU, originV };
+      if (!chunks.has(id)) {
+        throw new RangeError(`Unknown overlay chunk: ${id}`);
+      }
+      if (revision === overlays.get(id)?.revision) {
+        return;
+      }
+      const data = { revision, polylines, ...(dynamic === undefined ? {} : { dynamic }) };
       overlays.set(id, data);
       updateGpu((active) => active.setOverlay(id, data));
     },

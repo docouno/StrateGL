@@ -5,7 +5,6 @@ import type {
   MaterialAtlas,
   PolylineBatch,
   RenderChunk,
-  RenderOverlay,
   RenderPaletteRole,
   ResourceId,
   SrgbColor,
@@ -28,9 +27,6 @@ export const SEGMENT_STRIDE = 15;
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
 export const ATTRIBUTE_STRIDE = 4;
-
-export type ChunkOrigin = Pick<RenderChunk, 'originU' | 'originV'>;
-export type OverlayData = RenderOverlay & ChunkOrigin;
 
 export interface VolumeBounds {
   minU: number;
@@ -186,7 +182,7 @@ function checkGround(batch: GroundBatch): void {
   }
 }
 
-export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigin): void {
+export function checkLines(batches: readonly PolylineBatch[]): void {
   for (const { segments, width, widthUnit, color, dash } of batches) {
     check(isTypedArray(segments, 'Float64Array'), 'Expected Float64 line segments');
     checkArray(segments, SEGMENT_STRIDE, 'line segment');
@@ -215,9 +211,8 @@ export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigi
       for (let axis = 0; axis < 3; axis++) {
         const start = segments[i + axis]!;
         const end = segments[i + axis + 3]!;
-        const anchor = axis === 0 ? origin.originU : origin.originV;
-        const startValue = axis === 2 ? ISO_HEIGHT * start : start - anchor;
-        const endValue = axis === 2 ? ISO_HEIGHT * end : end - anchor;
+        const startValue = axis === 2 ? ISO_HEIGHT * start : start;
+        const endValue = axis === 2 ? ISO_HEIGHT * end : end;
         const difference = Math.fround(end - start);
         check(
           Number.isFinite(Math.fround(startValue)) &&
@@ -412,7 +407,7 @@ export function validateChunk(
   for (const ground of source.ground ?? []) {
     checkGround(ground);
   }
-  checkLines(source.polylines ?? [], source);
+  checkLines(source.polylines ?? []);
   const bounds = chunkBounds(source, templates);
   for (const batch of source.volumes ?? []) {
     const count = batch.geometry.length / INSTANCE_STRIDE;

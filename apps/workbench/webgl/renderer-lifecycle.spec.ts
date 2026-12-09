@@ -102,10 +102,7 @@ test('retains the registration origin of an overlay across owner moves and conte
     await lab.ready;
     lab.resize(32, 32);
     lab.backend.setChunk('owner', lab.chunk([], 1_000_000));
-    lab.backend.setOverlay(
-      'owner',
-      lab.line([[999_999, 0, 0, 1_000_001, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]]),
-    );
+    lab.backend.setOverlay('owner', lab.line([[-1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]]));
     lab.backend.draw(lab.frame(lab.camera('plan', 8, 1_000_000, 0), ['owner']));
     return lab.image();
   });

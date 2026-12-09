@@ -58,6 +58,13 @@ interface Lab {
   path(points: readonly AssemblyPoint[], style: WorldStroke, closed?: boolean): PolylineBatch;
   chunk(volumes?: VolumeBatch[], originU?: number, originV?: number): RenderChunk;
   line(segments: number[][], width?: number, color?: SrgbColor): RenderOverlay;
+  anchoredLine(
+    segments: number[][],
+    originU: number,
+    originV: number,
+    width?: number,
+    color?: SrgbColor,
+  ): RenderOverlay;
   reset(): void;
   controls: { finish: boolean; tasks: Map<number, () => void>; disableFloat: boolean };
   programs: WebGLProgram[];
@@ -417,6 +424,20 @@ export async function mountRenderer(
             },
           ],
         };
+      },
+      anchoredLine(segments, originU, originV, width, color) {
+        return lab.line(
+          segments.map(([u, v, z, endU, endV, ...rest]) => [
+            u! - originU,
+            v! - originV,
+            z!,
+            endU! - originU,
+            endV! - originV,
+            ...rest,
+          ]),
+          width,
+          color,
+        );
       },
     };
     window.renderLab = lab;

@@ -98,6 +98,17 @@ test('selects by touch tap and suppresses selection for pinch and cancellation',
     expect(await selection(page)).toEqual(['test-0']);
     await page.evaluate(() => window.runtimeLab.engine.interaction.clearSelection());
 
+    const button = (await page.locator('#sentinel').boundingBox())!;
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [
+        first,
+        { id: 2, x: button.x + button.width / 2, y: button.y + button.height / 2 },
+      ],
+    });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    expect(await selection(page)).toEqual([]);
+
     await cdp.send('Input.dispatchTouchEvent', {
       type: 'touchStart',
       touchPoints: [first, second],

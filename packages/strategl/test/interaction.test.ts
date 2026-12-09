@@ -366,6 +366,28 @@ it('treats controlled changes as requests and observes invisible changes without
   expect(onHoverChange).toHaveBeenCalledTimes(1);
 });
 
+it('commits one controlled selection and hover after all host fields are read', () => {
+  const controller = createInteractionController({
+    snapshot: packScene(sampleScene()),
+    selection: ['a'],
+    hover: null,
+  });
+  const selection = ['a'];
+  let reads = 0;
+  Object.defineProperty(selection, 0, {
+    get() {
+      reads++;
+      controller.sync({ selection: ['b'], hover: 'b' });
+      return 'a';
+    },
+  });
+  controller.sync({ selection, hover: 'a' });
+  expect(reads).toBe(1);
+  expect(controller.selection).toEqual(['a']);
+  expect(controller.hoveredId).toBe('a');
+  expect(controller.getHighlights()).toMatchObject([{ id: 'a', roles: ['selected', 'hovered'] }]);
+});
+
 it('services synchronous controlled commits before a background callback that throws', () => {
   const order: string[] = [];
   const snapshot = packScene(sampleScene());

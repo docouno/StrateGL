@@ -1,6 +1,95 @@
 import { expect, test } from '@playwright/test';
 import { rendered, runtimePage } from './runtime-fixture';
 
+test('preserves fractional contact rings near the chunk origin limit', async ({ page }) => {
+  await runtimePage(page);
+  const counts = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const { Prisms } = lab.api;
+    const worldPack = {
+      ...Prisms,
+      palettes: {
+        ...Prisms.palettes,
+        dark: { ...Prisms.palettes.dark, contact: [0, 1, 0, 1] as const },
+      },
+    };
+    const counts: number[] = [];
+    for (const viewMode of ['plan', 'isometric'] as const) {
+      for (const origin of [0, 2 ** 52]) {
+        const scene = lab.scene(origin, 1);
+        const snapshot = lab.layout.packScene({
+          ...scene,
+          nodes: [
+            {
+              ...scene.nodes[0]!,
+              footprint: [2, 2],
+              ports: [{ id: 'right', side: 'uMax', u: 2, v: 1, z: 0.5 }],
+            },
+          ],
+        });
+        const engine = await new Promise<ReturnType<typeof lab.mount>>((finish) => {
+          const current = lab.mount({
+            scene: snapshot,
+            viewMode,
+            worldPack,
+            onFrame: () => finish(current),
+          });
+          current.flyTo({ centerU: origin + 2, centerV: -origin + 2, zoom: 150 }, 0);
+        });
+        const { x, y } = engine.project(origin + 3, -origin + 2, viewMode === 'plan' ? 0 : 0.5, {
+          x: 0,
+          y: 0,
+        });
+        const pixels = lab.area(x - 16, y - 16, 32, 32);
+        let count = 0;
+        for (let i = 0; i < pixels.length; i += 4) {
+          const [red, green, blue] = [pixels[i]!, pixels[i + 1]!, pixels[i + 2]!];
+          count += Number(green >= 180 && green > red + 30 && green > blue + 30);
+        }
+        counts.push(count);
+        engine.dispose();
+      }
+    }
+    return counts;
+  });
+  for (const index of [0, 2]) {
+    expect(counts[index]).toBeGreaterThan(15);
+    expect(counts[index + 1]).toBe(counts[index]);
+  }
+});
+
+test('omits decoration pages outside the view when their fragment is still visible', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const input = lab.scene(0, 10_000);
+    const snapshot = lab.layout.packScene({
+      ...input,
+      nodes: input.nodes.map((node) => ({
+        ...node,
+        ports: [{ id: 'right', side: 'uMax', u: 1, v: 0.5, z: 0 }],
+      })),
+    });
+    const engine = lab.mount({ scene: snapshot, viewMode: 'plan' });
+    engine.flyTo({ centerU: 15.5, centerV: 15.5, zoom: 2500 }, 0);
+  });
+  await rendered(page);
+  const proof = await page.evaluate(() => {
+    const { engine, trace } = window.runtimeLab;
+    return {
+      stats: engine.getStats(),
+      rows: trace.instancedRows,
+      volumeDraws: trace.indexed.length,
+    };
+  });
+  expect(proof.stats).toMatchObject({ visibleInstances: 0, detail: 'full' });
+  expect(proof.volumeDraws).toBe(0);
+  expect(proof.rows).toBeGreaterThan(0);
+  expect(proof.rows).toBeLessThan(32);
+});
+
 for (const dpr of [1, 2]) {
   test.describe(`ground and decoration at DPR ${dpr}`, () => {
     test.use({ deviceScaleFactor: dpr });

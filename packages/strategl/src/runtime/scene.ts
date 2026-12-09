@@ -6,7 +6,7 @@ import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import { checkLines, prepareAtlas, prepareTemplate, validateChunk } from '../render/descriptors.js';
-import type { CameraView } from '../viewport/camera.js';
+import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { intersectsFrustum, upper } from '../viewport/geometry.js';
 import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
 import { prepareDecorations, prepareGround } from './ground.js';
@@ -81,7 +81,14 @@ export interface SceneBinding {
   release(backend: RenderBackend): void;
   patch(backend: RenderBackend, id: string, key: string, value: Scalar): ScenePatch;
   countVisible(camera: CameraView, chunks: readonly number[]): number;
-  append(chunkIndex: number, mode: CameraView['mode'], detail: AssemblyDetail, out: string[]): void;
+  append(
+    chunkIndex: number,
+    camera: ViewportCamera,
+    detail: AssemblyDetail,
+    marginCss: number,
+    out: string[],
+    offset: number,
+  ): number;
 }
 
 export function prepareScene(
@@ -110,11 +117,18 @@ export function prepareScene(
       objectsById,
       (id, descriptor) => registrations.push({ id, chunk: descriptor }),
     );
-    const overlay = prepareDecorations(snapshot, chunk, world);
-    const decor = overlay ? prefix + ':decor' : null;
-    if (decor && overlay) {
+    const decor = pages.full.map((_, page) => {
+      const first = page * INSTANCE_PAGE_SIZE;
+      const { overlay, bounds } = prepareDecorations(
+        snapshot,
+        chunk,
+        world,
+        first,
+        first + INSTANCE_PAGE_SIZE,
+      );
+      const id = prefix + ':decor:' + page;
       registrations.push({
-        id: decor,
+        id,
         chunk: {
           originU: chunk.origin[0]!,
           originV: chunk.origin[1]!,
@@ -122,7 +136,8 @@ export function prepareScene(
         },
         overlay,
       });
-    }
+      return { id, bounds };
+    });
     return { ground, pages, decor, visiblePages: new Uint8Array(pages.full.length) };
   });
 
@@ -141,7 +156,7 @@ export function prepareScene(
       for (const { chunk, overlay } of registrations) {
         validateChunk(chunk, templates, atlas);
         if (overlay) {
-          checkLines(overlay.polylines, chunk);
+          checkLines(overlay.polylines);
         }
       }
     },
@@ -219,18 +234,24 @@ export function prepareScene(
       }
       return count;
     },
-    append(chunkIndex: number, mode: CameraView['mode'], detail: AssemblyDetail, out: string[]) {
+    append(chunkIndex, camera, detail, marginCss, out, offset) {
       const chunk = draw[chunkIndex]!;
-      out.push(chunk.ground);
-      const pages = chunk.pages[mode === 'plan' ? 'plan' : detail];
+      out[offset++] = chunk.ground;
+      const pages = chunk.pages[camera.mode === 'plan' ? 'plan' : detail];
       for (let i = 0; i < pages.length; i++) {
         if (chunk.visiblePages[i]) {
-          out.push(pages[i]!);
+          out[offset++] = pages[i]!;
         }
       }
-      if (detail === 'full' && chunk.decor) {
-        out.push(chunk.decor);
+      if (detail === 'full') {
+        for (let i = 0; i < chunk.decor.length; i++) {
+          const { id, bounds } = chunk.decor[i]!;
+          if (chunk.visiblePages[i] || camera.intersectsBounds(bounds, marginCss)) {
+            out[offset++] = id;
+          }
+        }
       }
+      return offset;
     },
   };
 }

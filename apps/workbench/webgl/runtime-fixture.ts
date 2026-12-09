@@ -19,6 +19,7 @@ interface Trace {
   deletedBuffers: number;
   atlasUploads: number;
   indexed: { count: number; instances: number }[];
+  instancedRows: number;
   draws: number;
   resolves: number;
   reads: number;
@@ -92,6 +93,7 @@ export async function runtimePage(page: Page): Promise<void> {
       deletedBuffers: 0,
       atlasUploads: 0,
       indexed: [],
+      instancedRows: 0,
       draws: 0,
       resolves: 0,
       reads: 0,
@@ -192,8 +194,9 @@ export async function runtimePage(page: Page): Promise<void> {
         trace.indexed.push({ count: args[1] as number, instances: args[4] as number });
         return next();
       });
-      wrap('drawArraysInstanced', (_args, next) => {
+      wrap('drawArraysInstanced', (args, next) => {
         trace.draws++;
+        trace.instancedRows += args[3] as number;
         return next();
       });
       wrap('drawArrays', (_args, next) => {
@@ -325,6 +328,7 @@ export async function runtimePage(page: Page): Promise<void> {
       },
       resetTrace() {
         trace.writes.length = trace.indexed.length = 0;
+        trace.instancedRows = 0;
         trace.atlasUploads =
           trace.createdBuffers =
           trace.deletedBuffers =

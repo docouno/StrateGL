@@ -82,7 +82,7 @@ backend.setChunk('specimen', {
   }],
   polylines: [{
     segments: new Float64Array([
-      origin - 2.5, origin + 1.5, 0, origin + 2.5, origin + 1.5, 0,
+      -2.5, 1.5, 0, 2.5, 1.5, 0,
       0, 0, 0, 0, 0, 0, 0, 0, 1,
     ]),
     width: 4,
@@ -106,7 +106,7 @@ The example shows the faces visible from the fixed dimetric view. Supply the com
 
 ## Retained data
 
-- Chunk origins are world-space JavaScript numbers within `[-2^53 + 1, 2^53 - 1]`. Ground rectangles use chunk-local `Float32` positions. Volume instances use chunk-local `Float64` geometry rows with local anchors and positive scales up to `2^32` (and scaled local coordinates within `[-2^33, 2^33]`). WebGL packs compact double-single `Float32` words during chunk upload and projects them relative to the chunk origin without retaining a duplicate packed buffer on the CPU. The volume depth interval comes from the submitted bounds and is independent of camera translation. Polyline endpoints use world-space `Float64` coordinates. Dimensions and heights use world units.
+- Chunk origins are world-space JavaScript numbers within `[-2^53 + 1, 2^53 - 1]`. Ground rectangles use chunk-local `Float32` positions. Volume instances use chunk-local `Float64` geometry rows with local anchors and positive scales up to `2^32` (and scaled local coordinates within `[-2^33, 2^33]`). WebGL packs compact double-single `Float32` words during chunk upload and projects them relative to the chunk origin without retaining a duplicate packed buffer on the CPU. The volume depth interval comes from the submitted bounds and is independent of camera translation. Polyline endpoints use `Float64` positions relative to the chunk origin in U and V. Dimensions and heights use world units.
 - A volume row contains six `Float64` values in order `(u, v, baseZ, scaleU, scaleV, scaleZ)`. Scale factors are positive (`Math.fround(scale) > 0`) and within the supported local range. The matching `Float32Array` attribute row contains sRGB tint and a finite nonnegative linear emissive strength. Use `(-1, 0, 0)` for the view palette's accent and `(-2, 0, 0)` for its outline. Each batch uses a single template and either one atlas material or one material per row. The latter preserves row order across material changes, including at a depth tie.
 - Use `patchInstances(id, updates)` to write ranges in a registered volume batch. Each entry supplies a `batch` index, a starting row `offset`, and one or more of `attributes`, `geometry` and `materials` with the same nonempty row range. Attributes can change in any batch. Geometry changes require a fixed `VolumeBatch.bounds` envelope, and material changes require that same envelope and per-row materials.
 - In an envelope, U/V coordinates are relative to the chunk origin and Z coordinates are in world space. Page anchors can include an authored part's physical offset and share the `[-2^33, 2^33]` scaled coordinate range. Scales stay within `2^32`. A page allows zero Z scale for flat geometry. Rows with all three scales zero reserve addresses without drawing. Adding or removing active rows can repack that page's GPU streams in the original row order. A patch retains the buffer objects and updates the restore source.
@@ -120,12 +120,12 @@ Each `PolylineBatch.segments` row is 15 `Float64` values in traversal order:
 
 | Offset | Values |
 | --- | --- |
-| 0–5 | Original straight span's world start `(u, v, z)` and end `(u, v, z)` |
+| 0–5 | Original straight span's start and end `(u, v, z)` in the owning chunk's coordinates |
 | 6–11 | Incoming direction at the start and outgoing direction at the end, three world components each |
 | 12 | Cumulative projected path length at the original start, measured in projected ground-axis steps |
 | 13–14 | Visible interval `[t0, t1]` along the original span, with `0 <= t0 < t1 <= 1` |
 
-Use `[0, 1]` for a complete span. When a chunk boundary cuts it at `t = 0.75`, write the same original endpoints, neighbor directions and prefix into both chunks. The first chunk uses `[0, 0.75]` and the second uses `[0.75, 1]`. Compute the split parameter once so either chunk can draw its part independently. The backend computes the cut positions during registration and uploads coordinates relative to the owning chunk. An overlay moves with its owner, including after context restoration.
+Use `[0, 1]` for a complete span. When a chunk boundary cuts it at `t = 0.75`, express the original endpoints relative to each chunk's origin and keep the neighbor directions and prefix the same. The first chunk uses `[0, 0.75]` and the second uses `[0.75, 1]`. Compute the split parameter once so either chunk can draw its part independently. Build generated detail such as port rings directly in chunk-local coordinates to preserve fractional offsets. The backend computes the cut positions during registration. An overlay moves with its owner, including after context restoration.
 
 At each turn, get the incoming and outgoing directions from the adjoining original spans. Use zero directions at true path ends and fill in both neighbors at the closing join of an outline. Exactly reversing or vanishing projected neighbors produce butt ends. Self-crossings composite in submission order.
 

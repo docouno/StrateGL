@@ -87,9 +87,6 @@ export function attachNavigation(
     if (contactIndex(event.pointerId) >= 0) {
       return;
     }
-    if (contacts.length > 0 && event.pointerType === 'touch') {
-      tapAllowed = false;
-    }
     if (
       event.defaultPrevented ||
       event.button !== 0 ||
@@ -109,9 +106,9 @@ export function attachNavigation(
     // Keep native text selection and drag-and-drop from taking over this pan.
     event.preventDefault();
     contacts.push({ id: event.pointerId, x, y, valid: true });
-    tapAllowed = contacts.length === 1;
-    dragging = !tapAllowed;
-    if (tapAllowed) {
+    dragging = contacts.length > 1;
+    tapAllowed = !dragging && (event.pointerType !== 'touch' || event.isPrimary);
+    if (!dragging) {
       startX = panX = x;
       startY = panY = y;
     }
@@ -379,6 +376,17 @@ export function attachNavigation(
   surface.addEventListener('keydown', key, options);
   surface.addEventListener('blur', blur, options);
   view.addEventListener('blur', blur, options);
+  if (pointer) {
+    view.addEventListener(
+      'pointerdown',
+      (event) => {
+        if (tapAllowed && event.pointerType === 'touch' && contacts[0]?.id !== event.pointerId) {
+          tapAllowed = false;
+        }
+      },
+      { ...options, capture: true, passive: true },
+    );
+  }
   return {
     reset: clearContacts,
     recheck() {

@@ -521,16 +521,33 @@ test('rejects invalid resource changes before replacing active registrations', a
     });
     const mutationCalls =
       lab.trace.writes.length + lab.trace.created.length + lab.trace.deleted.length;
+    backend.setTemplate('unused', lab.box());
+    let staleTemplateRejected = false;
+    try {
+      backend.setChunk(
+        'stale',
+        { ...chunk, volumes: [{ ...chunk.volumes![0]!, template: 'unused' }] },
+        {
+          get preview() {
+            backend.setTemplate('unused', null);
+            return true;
+          },
+        },
+      );
+    } catch (error) {
+      staleTemplateRejected = error instanceof RangeError;
+    }
     const drew = backend.draw(frame);
     const pixel = lab.pixel(64, 64);
     backend.setChunk('known', null);
     backend.setMaterialAtlas(null);
     backend.setTemplate('box', null);
-    return { rejected, mutationCalls, drew, pixel, state: backend.state };
+    return { rejected, mutationCalls, staleTemplateRejected, drew, pixel, state: backend.state };
   });
   expect(proof).toEqual({
     rejected: [true, true, true, true, true, true],
     mutationCalls: 0,
+    staleTemplateRejected: true,
     drew: true,
     pixel: [255, 0, 0, 255],
     state: 'ready',

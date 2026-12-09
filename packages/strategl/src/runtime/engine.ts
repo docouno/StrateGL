@@ -351,6 +351,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     readBounds(bounds, next);
     const paddingCss = nonnegative(options.paddingCss ?? 0, 'paddingCss');
     const durationMs = nonnegative(options.durationMs ?? 240, 'durationMs');
+    active();
     fit = { bounds: next, options: { paddingCss, durationMs }, automatic: false };
     applyFit();
   }
@@ -411,11 +412,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       queryFrustumChunks(binding.index, camera, frustum);
       const visible = binding.countVisible(camera, chunks);
       const detail = chooseDetail(resetDetail ? 'full' : sample.detail, visible, pitch);
-      drawIds.length = 0;
+      let draws = 0;
       for (const index of chunks) {
-        binding.append(index, camera.mode, detail, drawIds);
-        highlights?.append(index, camera.mode, detail, drawIds);
+        draws = binding.append(index, camera, detail, frustum.marginCss, drawIds, draws);
+        draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
       }
+      drawIds.length = draws;
       submission.background = paint.background;
       submission.palette = paint.palette;
       submission.widthPx = widthPx;
@@ -691,7 +693,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     zoomAt,
     flyTo(pose, durationMs) {
       active();
-      camera.flyTo(pose, durationMs);
+      const { centerU, centerV, zoom } = pose;
+      active();
+      camera.flyTo({ centerU, centerV, zoom }, durationMs);
       fit = null;
     },
     fitBounds(bounds, options) {

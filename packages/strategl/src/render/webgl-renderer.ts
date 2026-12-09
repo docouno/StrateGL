@@ -3,6 +3,7 @@ import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
   InstancePatch,
   PolylineBatch,
+  RenderOverlay,
   RenderFrame,
   RenderChunk,
   RenderPalette,
@@ -20,8 +21,6 @@ import {
   instancePatchLength,
   type AtlasData,
   type ChunkData,
-  type ChunkOrigin,
-  type OverlayData,
   type TemplateData,
 } from './descriptors.js';
 import {
@@ -111,7 +110,6 @@ interface ChunkMesh {
 
 type ViewUniforms = Record<ViewUniform, WebGLUniformLocation | null>;
 
-// A shared t must produce the same world point before either chunk subtracts its origin.
 function pointAt(start: number, end: number, t: number): number {
   if (t === 0) {
     return start;
@@ -129,10 +127,9 @@ function packEndpoints(
   axis: number,
   start: number,
   end: number,
-  origin: number,
 ): void {
-  const localStart = axis === 2 ? ISO_HEIGHT * start : start - origin;
-  const localEnd = axis === 2 ? ISO_HEIGHT * end : end - origin;
+  const localStart = axis === 2 ? ISO_HEIGHT * start : start;
+  const localEnd = axis === 2 ? ISO_HEIGHT * end : end;
   const startHi = Math.fround(localStart);
   const endHi = Math.fround(localEnd);
   data[offset + axis] = startHi;
@@ -540,12 +537,7 @@ export class WebGLRenderer {
     return { vao, buffer, count: data.length / stride };
   }
 
-  private lineMesh(
-    source: PolylineBatch,
-    origin: ChunkOrigin,
-    dynamic = false,
-    previous?: LineMesh,
-  ): LineMesh {
+  private lineMesh(source: PolylineBatch, dynamic = false, previous?: LineMesh): LineMesh {
     const rows = source.segments;
     let cutOffset = LINE_STRIDE;
     if (!dynamic) {
@@ -567,8 +559,7 @@ export class WebGLRenderer {
       for (let axis = 0; axis < 3; axis++) {
         const start = rows[i + axis]!;
         const end = rows[i + 3 + axis]!;
-        const anchor = axis === 0 ? origin.originU : axis === 1 ? origin.originV : 0;
-        packEndpoints(data, j, axis, start, end, anchor);
+        packEndpoints(data, j, axis, start, end);
         if (cutOffset) {
           packEndpoints(
             data,
@@ -576,7 +567,6 @@ export class WebGLRenderer {
             axis,
             pointAt(start, end, t0),
             pointAt(start, end, t1),
-            anchor,
           );
         }
       }
@@ -758,7 +748,7 @@ export class WebGLRenderer {
         this.attribute(0, 4, GROUND_STRIDE, 0, 1);
         return { ...mesh, linearColor: prepareColor(batch.color) };
       });
-      const lines = (source.polylines ?? EMPTY).map((batch) => this.lineMesh(batch, source));
+      const lines = (source.polylines ?? EMPTY).map((batch) => this.lineMesh(batch));
       const volumes = (source.volumes ?? EMPTY).map((batch) => {
         const capacity = batch.geometry.length / INSTANCE_STRIDE;
         const slots = batch.bounds ? new Uint32Array(capacity + 1) : null;
@@ -815,11 +805,11 @@ export class WebGLRenderer {
     return uploaded;
   }
 
-  setOverlay(id: ResourceId, overlay: OverlayData | null): void {
+  setOverlay(id: ResourceId, overlay: RenderOverlay | null): void {
     const old = this.overlays.get(id);
     if (overlay) {
       const next = overlay.polylines.map((batch, index) =>
-        this.lineMesh(batch, overlay, overlay.dynamic, old?.[index]),
+        this.lineMesh(batch, overlay.dynamic, old?.[index]),
       );
       if (old) {
         this.removeMeshes(old.slice(next.length));
