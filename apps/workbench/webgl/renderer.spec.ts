@@ -67,15 +67,13 @@ test('retains the geometry and attributes of 10,000 instances across camera fram
     for (let i = 0; i < attributes.length; i += 4) {
       attributes[i + 2] = 1;
     }
-    const edited = { ...lab.volume([], []), attributes };
-    backend.setChunk('0', { ...lab.chunk([edited]), attributeRevision: 1 });
+    backend.patchInstances('0', [{ batch: 0, offset: 0, attributes }]);
     backend.draw(frame);
     const changed = lab.image();
     const edits = trace.writes.slice();
     const allocations = trace.created.length + trace.deleted.length;
 
     lab.reset();
-    backend.setChunk('0', { ...lab.chunk([edited]), attributeRevision: 1 });
     backend.draw(lab.frame(camera, ['1']));
     backend.draw(frame);
     const reused = trace.writes.length;
@@ -507,7 +505,10 @@ test('rejects invalid resource changes before replacing active registrations', a
           geometryRevision: 1,
           volumes: [{ ...chunk.volumes![0]!, template: 'unknown' }],
         }),
-      () => backend.setChunk('known', { ...chunk, attributeRevision: 1, volumes: [] }),
+      () =>
+        backend.patchInstances('known', [
+          { batch: 1, offset: 0, attributes: new Float32Array([1, 0, 0, 0]) },
+        ]),
       () => backend.setOverlay('unknown', lab.line([])),
       () => backend.draw({ ...frame, chunks: ['known', 'known'] }),
     ].map((change) => {

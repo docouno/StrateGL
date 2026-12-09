@@ -195,7 +195,6 @@ function prepareGeometry(
     originU: 0,
     originV: 0,
     geometryRevision: revision,
-    attributeRevision: 0,
     volumes: assembly.parts.map(({ template, material }, index) => ({
       template,
       material,

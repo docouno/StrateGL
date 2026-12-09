@@ -41,6 +41,8 @@ export function attachNavigation(
   const contacts: Contact[] = [];
   let startX = 0;
   let startY = 0;
+  let panX = 0;
+  let panY = 0;
   let dragging = false;
   let tapAllowed = false;
   let pinch: Pinch | null = null;
@@ -110,8 +112,8 @@ export function attachNavigation(
     tapAllowed = contacts.length === 1;
     dragging = !tapAllowed;
     if (tapAllowed) {
-      startX = x;
-      startY = y;
+      startX = panX = x;
+      startY = panY = y;
     }
     // Focus handlers may synchronously redirect focus or dispose the adapter.
     surface.focus({ preventScroll: true });
@@ -155,34 +157,43 @@ export function attachNavigation(
     c.y = event.clientY;
     c.valid = valid;
     if (!valid || !hadBase || index > 1) {
+      if (contacts.length === 1) {
+        panX = c.x;
+        panY = c.y;
+      }
+      return;
+    }
+    const sx = camera.widthCss / rect.width,
+      sy = camera.heightCss / rect.height;
+    if (contacts.length === 1) {
+      if (
+        !dragging &&
+        (exceedsRadius(c.x, c.y, sx, sy) ||
+          event.getCoalescedEvents?.().some((e) => exceedsRadius(e.clientX, e.clientY, sx, sy)))
+      ) {
+        tapAllowed = false;
+        dragging = true;
+      }
+      if (event.defaultPrevented) {
+        // A consumed move still counts as travel for tap classification.
+        // Exclude its delta from the pending camera motion.
+        panX += c.x - oldX;
+        panY += c.y - oldY;
+      } else if (dragging && (c.x !== panX || c.y !== panY)) {
+        camera.panBy((c.x - panX) * sx, (c.y - panY) * sy);
+        panX = c.x;
+        panY = c.y;
+        pointer?.clearHover();
+      }
       return;
     }
     if (event.defaultPrevented) {
       pinch = null;
       return;
     }
-    const sx = camera.widthCss / rect.width,
-      sy = camera.heightCss / rect.height;
     const dx = (c.x - oldX) * sx,
       dy = (c.y - oldY) * sy;
-    if (contacts.length === 1 && !dragging) {
-      const crossed =
-        exceedsRadius(c.x, c.y, sx, sy) ||
-        event.getCoalescedEvents?.().some((e) => exceedsRadius(e.clientX, e.clientY, sx, sy));
-      if (!crossed) {
-        return;
-      }
-      tapAllowed = false;
-      dragging = true;
-      camera.panBy((c.x - startX) * sx, (c.y - startY) * sy);
-      pointer?.clearHover();
-      return;
-    }
     if (dx === 0 && dy === 0) {
-      return;
-    }
-    if (contacts.length === 1) {
-      camera.panBy(dx, dy);
       return;
     }
     const other = contacts[1 - index]!;
@@ -219,6 +230,10 @@ export function attachNavigation(
     contacts.splice(index, 1);
     tapAllowed = false;
     dragging = contacts.length > 0;
+    if (contacts.length === 1) {
+      panX = contacts[0]!.x;
+      panY = contacts[0]!.y;
+    }
     if (index < 2) {
       pinch = null;
     }
@@ -249,9 +264,11 @@ export function attachNavigation(
       !pathHasControl(event.composedPath(), view) &&
       allowsPoint(x, y, rect);
     // Clear the contact before capture release or any callback.
+    const panDx = (x - panX) * sx;
+    const panDy = (y - panY) * sy;
     end(index, event.pointerId);
     if (crossed && containsPoint(x, y, rect) && !event.defaultPrevented) {
-      camera.panBy((x - startX) * sx, (y - startY) * sy);
+      camera.panBy(panDx, panDy);
     }
     if (tap) {
       pointer?.tap(x, y, event.shiftKey);

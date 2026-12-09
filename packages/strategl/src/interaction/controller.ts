@@ -289,6 +289,14 @@ function createUnsubscribe(listeners: Set<ListenerEntry>, entry: ListenerEntry):
 export function createInteractionController(
   options: InteractionControllerOptions,
 ): InteractionController {
+  return createInteractionControllerWithLifetime(options, () => true);
+}
+
+export function createInteractionControllerWithLifetime(
+  options: InteractionControllerOptions,
+  isLive: () => boolean,
+  isHitCurrent = () => true,
+): InteractionController {
   check(isPlainObject(options), 'Expected interaction controller options');
   const invalidate = own(options, 'invalidate');
   const onHoverChange = own(options, 'onHoverChange');
@@ -349,11 +357,23 @@ export function createInteractionController(
   let drainError: unknown;
   const bgPoint: WorldPoint = { u: 0, v: 0, z: 0 };
 
-  function enqueue<Event>(callback: (event: Event) => void, event: Event): void {
-    eventQueue.push(() => callback(event));
+  function enqueue<Event>(
+    callback: (event: Event) => void,
+    event: Event,
+    requiresPresentation = false,
+  ): void {
+    const targetIndex = index;
+    eventQueue.push(() => {
+      if (targetIndex === index && (!requiresPresentation || isHitCurrent())) {
+        callback(event);
+      }
+    });
   }
 
   function runDrained(fn: () => void): void {
+    if (!isLive()) {
+      return;
+    }
     try {
       fn();
     } catch (error) {
@@ -379,9 +399,10 @@ export function createInteractionController(
       // After an exception, drop remaining user callbacks but flush committed state to
       // invalidate and subscribers (bounded against oscillating throwing listeners).
       while (
-        (!drainFailed && head < eventQueue.length) ||
-        ((dirtyInvalidate || dirtySubscribe || highlightChanges !== undefined) &&
-          (!drainFailed || recoveryPasses++ < 8))
+        isLive() &&
+        ((!drainFailed && head < eventQueue.length) ||
+          ((dirtyInvalidate || dirtySubscribe || highlightChanges !== undefined) &&
+            (!drainFailed || recoveryPasses++ < 8)))
       ) {
         if (highlightChanges !== undefined) {
           const changes = highlightChanges;
@@ -542,7 +563,7 @@ export function createInteractionController(
       commit(index, next, hoveredId, focusedId, undefined, knownDelta);
     }
     if (onSelectionChange !== undefined) {
-      enqueue(onSelectionChange, { previous, next, target, hit, mode, source });
+      enqueue(onSelectionChange, { previous, next, target, hit, mode, source }, hit !== null);
     }
   }
 
@@ -564,7 +585,7 @@ export function createInteractionController(
       next = hoveredTarget;
     }
     if (onHoverChange !== undefined) {
-      enqueue(onHoverChange, { previousId, previous, next, hit, source });
+      enqueue(onHoverChange, { previousId, previous, next, hit, source }, hit !== null);
     }
     drain();
   }
@@ -617,12 +638,11 @@ export function createInteractionController(
           changeSelection(null, mode, source, hit);
         }
         if (onBackgroundClick !== undefined && worldPoint !== null) {
-          enqueue(onBackgroundClick, {
-            worldPoint,
-            previousSelection,
-            clearRequested,
-            source,
-          });
+          enqueue(
+            onBackgroundClick,
+            { worldPoint, previousSelection, clearRequested, source },
+            true,
+          );
         }
       } else {
         changeSelection(targetId, mode, source, hit);

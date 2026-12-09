@@ -12,6 +12,7 @@ import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
 import { prepareDecorations, prepareGround } from './ground.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import {
+  INSTANCE_PAGE_SIZE,
   SCENE_BOX,
   prepareInstances,
   prepareInstanceEdits,
@@ -118,12 +119,11 @@ export function prepareScene(
           originU: chunk.origin[0]!,
           originV: chunk.origin[1]!,
           geometryRevision: 0,
-          attributeRevision: 0,
         },
         overlay,
       });
     }
-    return { ground, pages, decor };
+    return { ground, pages, decor, visiblePages: new Uint8Array(pages.full.length) };
   });
 
   return {
@@ -185,6 +185,9 @@ export function prepareScene(
       for (const index of chunks) {
         const chunk = snapshot.chunks[index]!;
         const { origin } = chunk;
+        const { visiblePages } = draw[index]!;
+        visiblePages.fill(0);
+        let first = 0;
         for (const kind of OBJECT_KINDS) {
           const columns = chunk[kind];
           for (let row = 0; row < columns.entityIndex.length; row++) {
@@ -208,8 +211,10 @@ export function prepareScene(
               )
             ) {
               count++;
+              visiblePages[Math.floor((first + row) / INSTANCE_PAGE_SIZE)] = 1;
             }
           }
+          first += columns.entityIndex.length;
         }
       }
       return count;
@@ -218,8 +223,10 @@ export function prepareScene(
       const chunk = draw[chunkIndex]!;
       out.push(chunk.ground);
       const pages = chunk.pages[mode === 'plan' ? 'plan' : detail];
-      for (const id of pages) {
-        out.push(id);
+      for (let i = 0; i < pages.length; i++) {
+        if (chunk.visiblePages[i]) {
+          out.push(pages[i]!);
+        }
       }
       if (detail === 'full' && chunk.decor) {
         out.push(chunk.decor);

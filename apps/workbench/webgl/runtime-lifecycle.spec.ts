@@ -284,10 +284,100 @@ test('draws when the CSS surface is wider than the drawing buffer', async ({ pag
     return {
       css: lab.canvas.getBoundingClientRect().width,
       buffer: lab.gl.drawingBufferWidth,
+      windowDpr: window.devicePixelRatio,
       stats: lab.engine.getStats(),
     };
   });
   expect(result.css).toBe(20000);
   expect(result.buffer).toBeGreaterThan(0);
+  expect(result.buffer).toBeLessThan(result.css * result.windowDpr);
+  expect(result.stats.dpr).toBe(result.windowDpr);
   expect(result.stats).toMatchObject({ state: 'ready', idle: true, visibleInstances: 1 });
+});
+
+test('arbitrates reentrant ownership before publishing a prepared scene', async ({ page }) => {
+  await runtimePage(page);
+  const result = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const scene = lab.layout.packScene(lab.scene());
+    const next = lab.layout.packScene(lab.scene(0, 1));
+    const other = document.createElement('div');
+    document.body.append(other);
+    class ReentrantAccents extends Map<string, string> {
+      constructor(private readonly reenter: () => void) {
+        super();
+      }
+
+      override [Symbol.iterator]() {
+        this.reenter();
+        return super[Symbol.iterator]();
+      }
+    }
+    const rejected = (operation: () => void) => {
+      try {
+        operation();
+        return false;
+      } catch (error) {
+        return error instanceof RangeError;
+      }
+    };
+    const mountRejected = rejected(() => {
+      lab.api.mount(lab.host, {
+        scene,
+        containerAccents: new ReentrantAccents(() => lab.mount({ scene })),
+      });
+    });
+    const engine = lab.engine;
+    const sceneRejected = rejected(() => {
+      engine.setScene(next, {
+        containerAccents: new ReentrantAccents(() => lab.api.mount(other, { scene: next })),
+      });
+    });
+    const changedBindingRejected = rejected(() => {
+      engine.setScene(lab.layout.packScene(lab.scene(0, 1)), {
+        containerAccents: new ReentrantAccents(() => engine.setWorldPack(lab.pack())),
+      });
+    });
+    return {
+      mountRejected,
+      sceneRejected,
+      changedBindingRejected,
+      stillMounted: engine.interaction.getTarget('test-1') !== null,
+      canvases: [
+        lab.host.querySelectorAll('canvas').length,
+        other.querySelectorAll('canvas').length,
+      ],
+    };
+  });
+  expect(result).toEqual({
+    mountRejected: true,
+    sceneRejected: true,
+    changedBindingRejected: true,
+    stillMounted: true,
+    canvases: [1, 1],
+  });
+  await rendered(page);
+});
+
+test('stops queued interaction observers when a subscriber disposes the engine', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const notifications = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const events: string[] = [];
+    const engine = lab.mount({
+      scene: lab.layout.packScene(lab.scene()),
+      interaction: { onSelectionChange: () => events.push('selection') },
+      onStateChange: (state) => events.push(state),
+    });
+    engine.interaction.subscribe(() => {
+      events.push('first');
+      engine.dispose();
+    });
+    engine.interaction.subscribe(() => events.push('second'));
+    engine.interaction.select('test-0');
+    return events;
+  });
+  expect(notifications).toEqual(['first', 'disposed']);
 });

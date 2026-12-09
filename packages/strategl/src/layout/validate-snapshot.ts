@@ -18,7 +18,9 @@ import {
   type PathSpanColumns,
   type SectionColumns,
 } from './columns.js';
-import type { SpatialFragment } from './model.js';
+import { axisRange, boundary } from './grid.js';
+import type { Point, SpatialFragment } from './model.js';
+import { pathParameter } from './path.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
 import { SNAPSHOT_VERSION, type Bounds, type Chunk, type SceneSnapshot } from './snapshot.js';
 
@@ -266,13 +268,26 @@ function validateColumnRows(
   }
 }
 
-function validatePathSpans(columns: PathSpanColumns, pathCount: number, allowEmpty: boolean): void {
+interface PathCoverage {
+  readonly columns: PathSpanColumns;
+  readonly nextCell: Float64Array;
+  readonly lastCell: Float64Array;
+}
+
+function validatePathSpans(
+  columns: PathSpanColumns,
+  pathCount: number,
+  allowEmpty: boolean,
+  origin: Point,
+): PathCoverage {
   const { offsets, startU, startV, endU, endV, distance } = columns;
   const total = typedArrayLength(startU);
   check(
     typedArrayLength(offsets) === pathCount + 1 && offsets[0] === 0 && offsets[pathCount] === total,
     'Invalid snapshot path offsets',
   );
+  const nextCell = new Float64Array(total);
+  const lastCell = new Float64Array(total);
   for (let path = 0; path < pathCount; path++) {
     const first = offsets[path]!;
     const last = offsets[path + 1]!;
@@ -294,17 +309,33 @@ function validatePathSpans(columns: PathSpanColumns, pathCount: number, allowEmp
       );
       prefix += Math.abs(du) + Math.abs(dv);
       check(Number.isFinite(prefix), 'Invalid snapshot path length');
+      const start = du === 0 ? startV[i]! : startU[i]!;
+      const end = du === 0 ? endV[i]! : endU[i]!;
+      const range = axisRange(
+        du === 0 ? origin.v : origin.u,
+        Math.min(start, end),
+        Math.max(start, end),
+      );
+      nextCell[i] = range.first;
+      lastCell[i] = range.last;
     }
   }
+  return { columns, nextCell, lastCell };
 }
 
 function validateSections(
   columns: SectionColumns,
-  spans: PathSpanColumns,
-  pathCount: number,
+  coverage: PathCoverage,
+  origin: Point,
+  cellU: number,
+  cellV: number,
+  bounds: Float64Array,
+  boundsOffset: number,
 ): void {
   const { pathIndex, spanIndex, t0, t1 } = columns;
+  const { columns: spans, nextCell, lastCell } = coverage;
   const count = typedArrayLength(pathIndex);
+  const pathCount = typedArrayLength(spans.offsets) - 1;
   for (let row = 0; row < count; row++) {
     const path = pathIndex[row]!;
     const span = spanIndex[row]!;
@@ -317,9 +348,43 @@ function validateSections(
         t1[row]! <= 1,
       'Invalid snapshot path section',
     );
+    const horizontal = spans.startV[span] === spans.endV[span];
+    const start = horizontal ? spans.startU[span]! : spans.startV[span]!;
+    const end = horizontal ? spans.endU[span]! : spans.endV[span]!;
+    const fixed = horizontal ? spans.startV[span]! : spans.startU[span]!;
+    const axisOrigin = horizontal ? origin.u : origin.v;
+    const fixedOrigin = horizontal ? origin.v : origin.u;
+    const cell = horizontal ? cellU : cellV;
+    const fixedCell = horizontal ? cellV : cellU;
+    check(
+      cell === nextCell[span] &&
+        cell <= lastCell[span]! &&
+        fixed >= boundary(fixedOrigin, fixedCell) &&
+        fixed < boundary(fixedOrigin, fixedCell + 1),
+      'Invalid snapshot path section owner',
+    );
+    const lo = Math.max(Math.min(start, end), boundary(axisOrigin, cell));
+    const hi = Math.min(Math.max(start, end), boundary(axisOrigin, cell + 1));
+    const axis = horizontal ? 0 : 1;
+    check(
+      t0[row] === pathParameter(start, end, start < end ? lo : hi) &&
+        t1[row] === pathParameter(start, end, start < end ? hi : lo) &&
+        bounds[boundsOffset + axis]! <= lo &&
+        hi <= bounds[boundsOffset + axis + 3]! &&
+        bounds[boundsOffset + 1 - axis]! <= fixed &&
+        fixed <= bounds[boundsOffset + 4 - axis]! &&
+        bounds[boundsOffset + 2] === 0,
+      'Invalid snapshot path section coverage',
+    );
+    nextCell[span] = cell + 1;
   }
 }
 
+function validatePathCoverage({ nextCell, lastCell }: PathCoverage): void {
+  for (let i = 0; i < nextCell.length; i++) {
+    check(nextCell[i] === lastCell[i]! + 1, 'Missing snapshot path section');
+  }
+}
 function validateGround(columns: GroundColumns, fragmentCount: number): void {
   const { fragmentIndex, minU, minV, maxU, maxV } = columns;
   const count = typedArrayLength(fragmentIndex);
@@ -546,6 +611,7 @@ export function validateSceneSnapshot(
   const chunkLandmarkBuffers: (ArrayBuffer | null)[] | null = collectTargets ? [] : null;
   const allChunkBounds = new Float64Array(chunkCount * 6);
   const chunkOrigins: Float64Array<ArrayBuffer>[] = [];
+  const chunkCells = new Float64Array(chunkCount * 2);
   const chunkNodes: (ObjectColumns | null)[] = [];
   const chunkLandmarks: (ObjectColumns | null)[] = [];
 
@@ -559,6 +625,8 @@ export function validateSceneSnapshot(
   };
   const cols = createObjectColumns();
   const checkedBuffers: ArrayBuffer[] = [];
+  const { u: gridU, v: gridV } = snapshot.origin;
+  const gridOrigin = { u: gridU, v: gridV };
   const corridorIds = snapshot.corridorIds;
   const edges = snapshot.edges;
   check(Array.isArray(corridorIds) && Array.isArray(edges), 'Invalid snapshot path metadata');
@@ -577,6 +645,8 @@ export function validateSceneSnapshot(
     const {
       geometryRevision: chunkRev,
       attributeRevision,
+      cellU,
+      cellV,
       origin,
       bounds,
       nodes,
@@ -590,8 +660,14 @@ export function validateSceneSnapshot(
       'Invalid or detached snapshot chunk origin',
     );
     readAttributeRevision(attributeRevision);
+    check(
+      Number.isSafeInteger(cellU) && Number.isSafeInteger(cellV),
+      'Invalid snapshot chunk cell',
+    );
     const originBuf = typedArrayBuffer(origin);
     chunkOrigins.push(origin);
+    chunkCells[i * 2] = cellU;
+    chunkCells[i * 2 + 1] = cellV;
     groundTables.push(readGeometryColumns(ground, 'ground', checkedBuffers));
     corridorTables.push(readGeometryColumns(corridors, 'section', checkedBuffers));
     edgeTables.push(readGeometryColumns(sections, 'section', checkedBuffers));
@@ -650,18 +726,38 @@ export function validateSceneSnapshot(
     assertBuffersAttached(chunkLandmarkBuffers!, 'Invalid or detached snapshot chunk');
   }
   assertBuffersAttached(checkedBuffers, 'Invalid or detached snapshot chunk');
-  validatePathSpans(corridorSpans, corridorCount, false);
-  validatePathSpans(edgeSpans, edgeCount, true);
+  const corridorCoverage = validatePathSpans(corridorSpans, corridorCount, false, gridOrigin);
+  const edgeCoverage = validatePathSpans(edgeSpans, edgeCount, true, gridOrigin);
   for (let i = 0; i < chunkCount; i++) {
     validateGround(groundTables[i]!, containerCount);
-    validateSections(corridorTables[i]!, corridorSpans, corridorCount);
-    validateSections(edgeTables[i]!, edgeSpans, edgeCount);
+    const cellU = chunkCells[i * 2]!;
+    const cellV = chunkCells[i * 2 + 1]!;
     const origin = chunkOrigins[i]!;
     check(
       Number.isFinite(origin[0]) && Number.isFinite(origin[1]) && origin[2] === 0,
       'Invalid or detached snapshot chunk origin',
     );
+    const corridors = corridorTables[i]!;
+    const edges = edgeTables[i]!;
+    if (typedArrayLength(corridors.spanIndex) || typedArrayLength(edges.spanIndex)) {
+      check(
+        origin[0] === boundary(gridOrigin.u, cellU) && origin[1] === boundary(gridOrigin.v, cellV),
+        'Invalid snapshot path chunk origin',
+      );
+      validateSections(
+        corridors,
+        corridorCoverage,
+        gridOrigin,
+        cellU,
+        cellV,
+        allChunkBounds,
+        i * 6,
+      );
+      validateSections(edges, edgeCoverage, gridOrigin, cellU, cellV, allChunkBounds, i * 6);
+    }
   }
+  validatePathCoverage(corridorCoverage);
+  validatePathCoverage(edgeCoverage);
 
   // Pass 2: validate row indices and bounds purely on captured native TypedArrays.
   const seenNodes = new Uint8Array(totalNodes);

@@ -9,7 +9,7 @@ import type { AssemblyRequest, AssemblyTint, CompiledWorldPack } from '../world/
 export const SCENE_BOX = 'runtime-box';
 const REPRESENTATIONS = ['full', 'coarse', 'plan'] as const;
 export type Representation = (typeof REPRESENTATIONS)[number];
-const PAGE_SIZE = 64;
+export const INSTANCE_PAGE_SIZE = 64;
 type AssemblyRender = ReturnType<typeof resolveAssemblyRender>;
 
 interface Page {
@@ -169,8 +169,8 @@ export function prepareInstances(
       return { record, request, u: col.u[row]!, v: col.v[row]!, z: col.baseZ[row]! };
     });
   });
-  for (let start = 0; start < rows.length; start += PAGE_SIZE) {
-    const source = rows.slice(start, start + PAGE_SIZE);
+  for (let start = 0; start < rows.length; start += INSTANCE_PAGE_SIZE) {
+    const source = rows.slice(start, start + INSTANCE_PAGE_SIZE);
     const full = source.map(({ request }) => resolveAssemblyRender(world, request));
     const fullRows = full.reduce((count, row) => count + row.maxBoxes, 0);
     const fullPage = makePage(prefix + ':full:' + start, fullRows, fallback);
@@ -219,7 +219,6 @@ export function prepareInstances(
         originU,
         originV,
         geometryRevision: 0,
-        attributeRevision: 0,
         volumes: [volumeFor(chunk, page, representation === 'plan')],
       });
     }

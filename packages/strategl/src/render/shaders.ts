@@ -9,6 +9,8 @@ export type VolumeUniform =
   | ViewUniform
   | 'u_depthScale'
   | 'u_depthShift'
+  | 'u_depthLift'
+  | 'u_assemblyRay'
   | 'u_albedo'
   | 'u_masks'
   | 'u_region'
@@ -108,7 +110,7 @@ void main() { outColor = u_color; }
   };
 }
 
-export function createVolumeShaders(): ShaderSource<VolumeUniform> {
+export function createVolumeShaders(assemblyDepth: boolean): ShaderSource<VolumeUniform> {
   const hHi = Math.fround(ISO_HEIGHT);
   const hLo = Math.fround(ISO_HEIGHT - hHi);
   return {
@@ -124,6 +126,7 @@ export function createVolumeShaders(): ShaderSource<VolumeUniform> {
       'u_accentTint',
       'u_outlineTint',
       'u_monochrome',
+      ...(assemblyDepth ? (['u_depthLift', 'u_assemblyRay'] as const) : []),
     ],
     vertex:
       HEADER +
@@ -151,6 +154,13 @@ out vec2 v_uv;
 flat out vec4 v_tintEmissive;
 flat out vec3 v_logScale;
 flat out vec4 v_region;
+${
+  assemblyDepth
+    ? `uniform vec2 u_depthLift;
+flat out vec2 v_depthPlane;
+flat out int v_faceAxis;`
+    : ''
+}
 
 const float H_HI = ${hHi};
 const float H_LO = ${hLo};
@@ -188,11 +198,6 @@ vec2 ddMul(vec2 a, vec2 b) {
 }
 
 void main() {
-  // Empty slots stay at their retained address and contribute no fragments.
-  if (a_scale.x == 0.0) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
-  }
   vec3 scaled = a_position * a_scale;
   vec3 scaledLow = mulError3(a_position, a_scale, scaled) + a_position * a_scaleLow;
   vec2 localU = ddAdd(vec2(a_anchor.x, a_anchorLow.x), vec2(scaled.x, scaledLow.x));
@@ -212,8 +217,15 @@ void main() {
   }
 
   vec2 depth = ddAdd(u_depthShift, localZ);
-  if (u_iso) {
+  ${
+    assemblyDepth
+      ? `// Along an isometric ray, Z increases towards the camera.
+  // Use one physical plane coordinate for all triangles in an Assembly face.
+  v_faceAxis = a_normal.z != 0.0 ? 2 : (a_normal.x != 0.0 ? 0 : 1);
+  v_depthPlane = v_faceAxis == 2 ? depth : ddAdd(v_faceAxis == 0 ? relU : relV, -u_depthLift);`
+      : `if (u_iso) {
     depth = ddAdd(depth, ddMul(ddAdd(localU, localV), vec2(H_HI, H_LO)));
+  }`
   }
   float clipDepth = (depth.x + depth.y) * u_depthScale;
   gl_Position = vec4(clipXY(projected), -clipDepth, 1.0);
@@ -239,6 +251,14 @@ in vec2 v_uv;
 flat in vec4 v_tintEmissive;
 flat in vec3 v_logScale;
 flat in vec4 v_region;
+${
+  assemblyDepth
+    ? `uniform vec4 u_assemblyRay;
+uniform float u_depthScale;
+flat in vec2 v_depthPlane;
+flat in int v_faceAxis;`
+    : ''
+}
 out vec4 outColor;
 
 vec3 transformedNormal(vec3 normal) {
@@ -253,6 +273,22 @@ vec3 transformedNormal(vec3 normal) {
 }
 
 void main() {
+  ${
+    assemblyDepth
+      ? `// Reconstruct ray height from the pixel center, independent
+  // of the box anchor and how its face was triangulated.
+  gl_FragDepth = gl_FragCoord.z;
+  if (u_iso) {
+    float depth = v_depthPlane.x + v_depthPlane.y;
+    if (v_faceAxis != 2) {
+      vec2 p = (gl_FragCoord.xy - u_assemblyRay.xy) * u_assemblyRay.zw;
+      float onPlane = p.y + (v_faceAxis == 0 ? 0.5 * p.x : -0.5 * p.x);
+      depth = ((v_depthPlane.x - onPlane) + v_depthPlane.y) / ${ISO_HEIGHT};
+    }
+    gl_FragDepth = 0.5 - 0.5 * u_depthScale * depth;
+  }`
+      : ''
+  }
   vec2 uv = mix(v_region.xy, v_region.zw, clamp(v_uv, 0.0, 1.0));
   vec3 base = texture(u_albedo, uv).rgb;
   vec2 mask = texture(u_masks, uv).rg;

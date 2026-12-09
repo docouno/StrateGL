@@ -190,6 +190,68 @@ test('picks the displayed camera when a pan is waiting for its frame', async ({ 
   expect(await selection(page)).not.toEqual(['test-0']);
 });
 
+test('uses canceled travel for tap classification without applying its camera delta', async ({
+  page,
+}) => {
+  await mountScene(page);
+  const { x, y } = await nodePoint(page);
+  const cancelAt = Math.round(x) + 24;
+  await page.evaluate((cancelAt) => {
+    window.addEventListener(
+      'pointermove',
+      (event) => {
+        if (event.buttons && event.clientX === cancelAt) {
+          event.preventDefault();
+        }
+      },
+      { capture: true },
+    );
+  }, cancelAt);
+  const startX = Math.round(x);
+  await page.mouse.move(startX, y);
+  await page.mouse.down();
+  await page.mouse.move(cancelAt, y);
+  expect((await nodePoint(page)).x).toBeCloseTo(x);
+  await page.mouse.move(cancelAt + 1, y);
+  expect((await nodePoint(page)).x).toBeCloseTo(x + 1);
+  await page.mouse.move(startX, y);
+  await page.mouse.up();
+  expect(await selection(page)).toEqual([]);
+});
+
+test('drops queued pointer notifications when a callback invalidates the displayed scene', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const scene = lab.layout.packScene(lab.scene());
+    const events: string[] = [];
+    function record(event: string) {
+      events.push(event);
+      lab.host.dataset['releaseEvents'] = JSON.stringify(events);
+    }
+    const engine = lab.mount({
+      scene,
+      viewMode: 'plan',
+      interaction: {
+        defaultSelection: ['test-0'],
+        onSelectionChange() {
+          record('selection');
+          engine.setScene(scene, { containerAccents: new Map() });
+        },
+        onBackgroundClick() {
+          record('background');
+        },
+      },
+    });
+  });
+  await rendered(page);
+  await page.mouse.click(2, 2);
+  expect(await selection(page)).toEqual([]);
+  await expect(page.locator('#host')).toHaveAttribute('data-release-events', '["selection"]');
+});
+
 for (const change of ['an isometric edit', 'a WorldPack replacement'] as const) {
   test(`picks the shown plan after ${change}`, async ({ page }) => {
     await mountScene(page);

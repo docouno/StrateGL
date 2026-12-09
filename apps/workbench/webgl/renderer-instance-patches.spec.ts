@@ -52,6 +52,7 @@ test('patches ordered instance streams transactionally and replays their latest 
     const updatedMaterial = pixel();
     backend.patchInstances('page', [{ batch: 0, offset: 1, geometry: new Float64Array(6) }]);
     const revealed = pixel();
+    const remaining = trace.instances.at(-1);
     const writes = trace.writes.map(({ path, bytes }) => [path, bytes]);
     const offsets = trace.bufferOffsets.slice();
     const allocations = trace.created.length + trace.deleted.length;
@@ -88,6 +89,7 @@ test('patches ordered instance streams transactionally and replays their latest 
       unchangedNeighbor,
       updatedMaterial,
       revealed,
+      remaining,
       writes,
       offsets,
       allocations,
@@ -103,12 +105,15 @@ test('patches ordered instance streams transactionally and replays their latest 
     unchangedNeighbor: [255, 0, 0, 255],
     updatedMaterial: [128, 128, 128, 255],
     revealed: [255, 0, 255, 255],
+    remaining: 2,
     writes: [
       ['bufferSubData', 16],
       ['bufferSubData', 16],
-      ['bufferSubData', 60],
+      ['bufferSubData', 120],
+      ['bufferSubData', 32],
+      ['bufferSubData', 32],
     ],
-    offsets: [16, 16, 60],
+    offsets: [16, 16, 0, 0, 0],
     allocations: 0,
     writesWhileLost: 0,
   });

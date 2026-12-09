@@ -403,7 +403,7 @@ export async function mountRenderer(
         };
       },
       chunk(volumes = [], originU = 0, originV = 0) {
-        return { originU, originV, geometryRevision: 0, attributeRevision: 0, volumes };
+        return { originU, originV, geometryRevision: 0, volumes };
       },
       line(segments, width = 8, color = [1, 1, 1, 1]) {
         return {

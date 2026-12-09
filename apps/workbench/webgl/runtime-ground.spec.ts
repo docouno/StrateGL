@@ -76,11 +76,18 @@ for (const dpr of [1, 2]) {
       });
       await rendered(page);
       const proof = await page.evaluate(() => {
-        const { engine, pixel } = window.runtimeLab;
+        const { engine, pixel, trace } = window.runtimeLab;
         const { frameId, visibleInstances, detail } = engine.getStats();
-        return { frameId, visibleInstances, detail, ring: pixel(3.25, 210), bg: pixel(15, 210) };
+        return {
+          frameId,
+          visibleInstances,
+          detail,
+          volumeDraws: trace.indexed.length,
+          ring: pixel(3.25, 210),
+          bg: pixel(15, 210),
+        };
       });
-      expect(proof).toMatchObject({ visibleInstances: 0, detail: 'full' });
+      expect(proof).toMatchObject({ visibleInstances: 0, detail: 'full', volumeDraws: 0 });
       expect(proof.ring[1]!).toBeGreaterThan(proof.bg[1]! + 60);
       await page.evaluate(() => {
         window.runtimeLab.engine.flyTo({ centerU: 320 / 7, centerV: 1.5, zoom: 7 }, 0);

@@ -12,6 +12,10 @@ export interface PathSegment extends PathSpanRow {
   readonly reverse: boolean;
 }
 
+export function pathParameter(start: number, end: number, position: number): number {
+  return position === start ? 0 : position === end ? 1 : (position - start) / (end - start);
+}
+
 /** One descriptor per input segment, even when it crosses billions of cells. */
 export function preparePath(points: readonly Point[], origin: Point, id: string): PathSegment[] {
   const segments: PathSegment[] = [];

@@ -420,7 +420,7 @@ export function prepareChunk(
   const bounds = validateChunk(source, templates, atlas);
   const volumes = source.volumes?.map((batch) => {
     if (!batch.bounds) {
-      return batch;
+      return { ...batch, attributes: batch.attributes.slice() };
     }
     return {
       ...batch,
@@ -433,20 +433,14 @@ export function prepareChunk(
   return { source: volumes ? { ...source, volumes } : source, bounds };
 }
 
-/** Geometry fields are owned by geometryRevision, even if a new descriptor supplies copies. */
-export function replaceAttributes(previous: RenderChunk, update: RenderChunk): RenderChunk {
-  const volumes = previous.volumes ?? [];
-  const next = update.volumes ?? [];
-  check(volumes.length === next.length, 'Attribute update must match retained volume batches');
-  return {
-    ...previous,
-    attributeRevision: update.attributeRevision,
-    volumes: volumes.map((batch, i) => {
-      const { attributes } = next[i]!;
-      checkVolumeAttributes(attributes, batch.geometry.length / INSTANCE_STRIDE);
-      return { ...batch, attributes: batch.bounds ? attributes.slice() : attributes };
-    }),
-  };
+export function instancePatchLength({ geometry, attributes, materials }: InstancePatch): number {
+  if (geometry !== undefined) {
+    return geometry.length / INSTANCE_STRIDE;
+  }
+  if (attributes !== undefined) {
+    return attributes.length / ATTRIBUTE_STRIDE;
+  }
+  return materials?.length ?? 0;
 }
 
 export function validateInstancePatches(
@@ -455,16 +449,12 @@ export function validateInstancePatches(
   templates: ReadonlyMap<ResourceId, TemplateData>,
   atlas: AtlasData | null,
 ): void {
-  for (const { batch, offset, geometry, attributes, materials } of updates) {
+  for (const update of updates) {
+    const { batch, offset, geometry, attributes, materials } = update;
     check(Number.isSafeInteger(batch) && batch >= 0, 'Invalid instance patch batch');
     const page = source.volumes?.[batch];
-    check(page?.bounds !== undefined, 'Expected a patchable instance page');
-    const count =
-      geometry !== undefined
-        ? geometry.length / INSTANCE_STRIDE
-        : attributes !== undefined
-          ? attributes.length / ATTRIBUTE_STRIDE
-          : (materials?.length ?? 0);
+    check(page !== undefined, 'Unknown instance batch');
+    const count = instancePatchLength(update);
     check(
       Number.isSafeInteger(offset) &&
         offset >= 0 &&
@@ -474,6 +464,7 @@ export function validateInstancePatches(
       'Invalid instance patch range',
     );
     if (geometry !== undefined) {
+      check(page.bounds !== undefined, 'Geometry patches require an instance envelope');
       const actual = getVolumeBounds(geometry, templates.get(page.template)!.bounds, true);
       checkEnvelope(actual, page.bounds);
     }
@@ -482,7 +473,7 @@ export function validateInstancePatches(
     }
     if (materials !== undefined) {
       check(
-        Array.isArray(materials) && typeof page.material !== 'string',
+        page.bounds !== undefined && Array.isArray(materials) && typeof page.material !== 'string',
         'Expected per-instance page materials',
       );
       checkVolumeMaterials(materials, count, atlas);

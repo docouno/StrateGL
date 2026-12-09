@@ -135,7 +135,6 @@ if (item) {
       originU: 0,
       originV: 0,
       geometryRevision: 0,
-      attributeRevision: 0,
       volumes: [batch],
     });
   }

@@ -4,6 +4,7 @@ import type {
   InstancePatch,
   PolylineBatch,
   RenderFrame,
+  RenderChunk,
   RenderPalette,
   RenderPaletteRole,
   RenderView,
@@ -16,6 +17,7 @@ import {
   INSTANCE_STRIDE,
   SEGMENT_STRIDE,
   VERTEX_STRIDE,
+  instancePatchLength,
   type AtlasData,
   type ChunkData,
   type ChunkOrigin,
@@ -73,8 +75,34 @@ interface VolumeMesh extends Mesh {
   material: ResourceId | readonly ResourceId[];
   regions: WebGLBuffer | null;
   template: TemplateMesh;
+  readonly slots: Uint32Array | null;
 }
 
+interface InstanceRows {
+  readonly first: number;
+  readonly end: number;
+  readonly slots: Uint32Array | null;
+}
+
+function denseOffset(slots: Uint32Array | null, row: number): number {
+  return slots ? slots[row]! : row;
+}
+
+function drawnRows({ first, end, slots }: InstanceRows): number {
+  return denseOffset(slots, end) - denseOffset(slots, first);
+}
+
+function activeSlot(slots: Uint32Array | null, row: number): boolean {
+  return slots === null || slots[row]! !== slots[row + 1]!;
+}
+
+function indexSlots(slots: Uint32Array, geometry: Float64Array): void {
+  let count = 0;
+  for (let row = 0; row < slots.length - 1; row++) {
+    count += Number(geometry[row * INSTANCE_STRIDE + 3] !== 0);
+    slots[row + 1] = count;
+  }
+}
 interface ChunkMesh {
   ground: GroundMesh[];
   lines: LineMesh[];
@@ -130,10 +158,18 @@ function packDirection(
   data[offset + 2] = vertical / scale;
 }
 
-function packVolumes(geometry: Float64Array): Float32Array {
-  const count = geometry.length / INSTANCE_STRIDE;
-  const packed = new Float32Array(count * VOLUME_INSTANCE_STRIDE);
-  for (let i = 0, j = 0; i < geometry.length; i += INSTANCE_STRIDE, j += VOLUME_INSTANCE_STRIDE) {
+function packVolumes(
+  geometry: Float64Array,
+  rows: InstanceRows,
+  capacity = drawnRows(rows),
+): Float32Array {
+  const packed = new Float32Array(capacity * VOLUME_INSTANCE_STRIDE);
+  let j = 0;
+  for (let row = rows.first; row < rows.end; row++) {
+    if (!activeSlot(rows.slots, row)) {
+      continue;
+    }
+    const i = row * INSTANCE_STRIDE;
     const u = geometry[i]!;
     const v = geometry[i + 1]!;
     const z = geometry[i + 2]!;
@@ -162,6 +198,7 @@ function packVolumes(geometry: Float64Array): Float32Array {
     packed[j + 12] = Math.log2(su || 1);
     packed[j + 13] = Math.log2(sv || 1);
     packed[j + 14] = Math.log2(sz || 1);
+    j += VOLUME_INSTANCE_STRIDE;
   }
   return packed;
 }
@@ -219,12 +256,15 @@ export class WebGLRenderer {
   private atlas: AtlasData | null = null;
   private attributeScratch: Float32Array | null = null;
 
-  constructor(private readonly gl: WebGL2RenderingContext) {
+  constructor(
+    private readonly gl: WebGL2RenderingContext,
+    private readonly assemblyDepth: boolean,
+  ) {
     this.resources = new GLResources(gl);
     try {
       this.ground = new GLProgram(this.resources, createGroundShaders());
       this.lines = new GLProgram(this.resources, createLineShaders());
-      this.volumes = new GLProgram(this.resources, createVolumeShaders());
+      this.volumes = new GLProgram(this.resources, createVolumeShaders(assemblyDepth));
       this.resolve = new GLProgram(this.resources, createResolveShaders());
       this.programs = [this.ground, this.lines, this.volumes, this.resolve] as const;
     } catch (error) {
@@ -366,7 +406,10 @@ export class WebGLRenderer {
         for (const mesh of chunk.volumes) {
           if (mesh.regions && typeof mesh.material !== 'string') {
             gl.bindBuffer(gl.ARRAY_BUFFER, mesh.regions);
-            gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.packRegions(mesh.material));
+            const rows = { first: 0, end: mesh.material.length, slots: mesh.slots };
+            if (drawnRows(rows) > 0) {
+              gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.packRegions(mesh.material, rows));
+            }
           }
         }
       }
@@ -387,26 +430,45 @@ export class WebGLRenderer {
     return buffer;
   }
 
-  private decodeAttributes(attributes: Float32Array): Float32Array {
-    if (!this.attributeScratch || this.attributeScratch.length < attributes.length) {
-      this.attributeScratch = new Float32Array(attributes.length);
+  private decodeAttributes(
+    attributes: Float32Array,
+    rows: InstanceRows,
+    capacity = drawnRows(rows),
+  ): Float32Array {
+    const length = capacity * ATTRIBUTE_STRIDE;
+    if (!this.attributeScratch || this.attributeScratch.length < length) {
+      this.attributeScratch = new Float32Array(length);
     }
-    const out = this.attributeScratch.subarray(0, attributes.length);
-    for (let i = 0; i < attributes.length; i += ATTRIBUTE_STRIDE) {
+    const out = this.attributeScratch.subarray(0, length);
+    let j = 0;
+    for (let row = rows.first; row < rows.end; row++) {
+      if (!activeSlot(rows.slots, row)) {
+        continue;
+      }
+      const i = row * ATTRIBUTE_STRIDE;
       const red = attributes[i]!;
-      out[i] = red < 0 ? red : srgbToLinear(red);
-      out[i + 1] = srgbToLinear(attributes[i + 1]!);
-      out[i + 2] = srgbToLinear(attributes[i + 2]!);
-      out[i + 3] = attributes[i + 3]!;
+      out[j] = red < 0 ? red : srgbToLinear(red);
+      out[j + 1] = srgbToLinear(attributes[i + 1]!);
+      out[j + 2] = srgbToLinear(attributes[i + 2]!);
+      out[j + 3] = attributes[i + 3]!;
+      j += ATTRIBUTE_STRIDE;
     }
     return out;
   }
 
-  private packRegions(materials: readonly ResourceId[]): Float32Array {
+  private packRegions(
+    materials: readonly ResourceId[],
+    rows: InstanceRows,
+    capacity = drawnRows(rows),
+  ): Float32Array {
     const regions = this.atlas!.uvRegions;
-    const packed = new Float32Array(materials.length * MATERIAL_STRIDE);
-    for (let i = 0; i < materials.length; i++) {
-      packed.set(regions.get(materials[i]!)!, i * MATERIAL_STRIDE);
+    const packed = new Float32Array(capacity * MATERIAL_STRIDE);
+    let offset = 0;
+    for (let row = rows.first; row < rows.end; row++) {
+      if (activeSlot(rows.slots, row)) {
+        packed.set(regions.get(materials[row]!)!, offset);
+        offset += MATERIAL_STRIDE;
+      }
     }
     return packed;
   }
@@ -531,8 +593,21 @@ export class WebGLRenderer {
       const axial = dz === 0 && (du === 0) !== (dv === 0);
       data[j + 23] = Number(t0 > 0) + 2 * Number(t1 < 1) + 4 * Number(axial);
     }
-    if (dynamic && previous?.retainedData && data.length <= previous.capacity) {
-      this.updateLineRange(previous, data, stride);
+    const count = data.length / stride;
+    const capacity = dynamic ? stride * Math.max(8, Math.ceil(count * 1.5)) : data.length;
+    if (dynamic && previous?.retainedData) {
+      if (data.length <= previous.capacity) {
+        this.updateLineRange(previous, data, stride);
+      } else {
+        const storage = new Float32Array(capacity);
+        storage.set(data);
+        const gl = this.gl;
+        gl.bindBuffer(gl.ARRAY_BUFFER, previous.buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, storage, gl.DYNAMIC_DRAW);
+        previous.capacity = capacity;
+        previous.count = count;
+        previous.retainedData = data;
+      }
       previous.source = source;
       previous.linearColor = prepareColor(source.color);
       return previous;
@@ -541,8 +616,6 @@ export class WebGLRenderer {
       this.resources.remove(previous.vao);
       this.resources.remove(previous.buffer);
     }
-    const count = data.length / stride;
-    const capacity = dynamic ? stride * Math.max(8, Math.ceil(count * 1.5)) : data.length;
     const storage = dynamic ? new Float32Array(capacity) : data;
     if (dynamic) {
       storage.set(data);
@@ -600,45 +673,61 @@ export class WebGLRenderer {
     }
   }
 
-  updateChunkAttributes(id: ResourceId, data: ChunkData): void {
-    const gl = this.gl;
-    const volumes = this.chunks.get(id)!.volumes;
-    const batches = data.source.volumes ?? EMPTY;
-    for (let i = 0; i < volumes.length; i++) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, volumes[i]!.attributes);
-      const attributes = this.decodeAttributes(batches[i]!.attributes);
-      gl.bufferSubData(gl.ARRAY_BUFFER, 0, attributes);
-      this.attributeUploadBytes += attributes.byteLength;
-    }
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
-    this.resources.check('Update volume attributes');
-  }
-
-  patchInstances(id: ResourceId, updates: readonly InstancePatch[]): void {
+  patchInstances(id: ResourceId, source: RenderChunk, updates: readonly InstancePatch[]): void {
     const { gl } = this;
     const volumes = this.chunks.get(id)!.volumes;
-    for (const { batch, offset, geometry, attributes, materials } of updates) {
+    const rebuilt = new Set<number>();
+    for (const update of updates) {
+      const { batch, offset, geometry, attributes, materials } = update;
+      if (rebuilt.has(batch)) {
+        continue;
+      }
       const mesh = volumes[batch]!;
-      if (geometry) {
+      const before = mesh.slots;
+      const data = source.volumes![batch]!;
+      let first = offset;
+      const end = offset + instancePatchLength(update);
+      let last = end;
+      if (geometry && before) {
+        for (let row = offset; row < end; row++) {
+          if (activeSlot(before, row) !== (data.geometry[row * INSTANCE_STRIDE + 3] !== 0)) {
+            // Staging stays at its logical slot. Repack this bounded page in
+            // the same order only when the dense GPU indices change.
+            indexSlots(before, data.geometry);
+            first = 0;
+            last = before.length - 1;
+            mesh.count = before[last]!;
+            rebuilt.add(batch);
+            break;
+          }
+        }
+      }
+      const rows = { first, end: last, slots: before };
+      if (drawnRows(rows) === 0) {
+        continue;
+      }
+      const start = denseOffset(before, first);
+      const topologyChanged = rebuilt.has(batch);
+      if (geometry || topologyChanged) {
         gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
         gl.bufferSubData(
           gl.ARRAY_BUFFER,
-          offset * VOLUME_INSTANCE_STRIDE * 4,
-          packVolumes(geometry),
+          start * VOLUME_INSTANCE_STRIDE * 4,
+          packVolumes(data.geometry, rows),
         );
       }
-      if (attributes) {
-        const packed = this.decodeAttributes(attributes);
+      if (attributes || topologyChanged) {
+        const packed = this.decodeAttributes(data.attributes, rows);
         gl.bindBuffer(gl.ARRAY_BUFFER, mesh.attributes);
-        gl.bufferSubData(gl.ARRAY_BUFFER, offset * ATTRIBUTE_STRIDE * 4, packed);
+        gl.bufferSubData(gl.ARRAY_BUFFER, start * ATTRIBUTE_STRIDE * 4, packed);
         this.attributeUploadBytes += packed.byteLength;
       }
-      if (materials) {
+      if ((materials || topologyChanged) && typeof data.material !== 'string') {
         gl.bindBuffer(gl.ARRAY_BUFFER, mesh.regions);
         gl.bufferSubData(
           gl.ARRAY_BUFFER,
-          offset * MATERIAL_STRIDE * 4,
-          this.packRegions(materials),
+          start * MATERIAL_STRIDE * 4,
+          this.packRegions(data.material, rows),
         );
       }
     }
@@ -671,8 +760,14 @@ export class WebGLRenderer {
       });
       const lines = (source.polylines ?? EMPTY).map((batch) => this.lineMesh(batch, source));
       const volumes = (source.volumes ?? EMPTY).map((batch) => {
+        const capacity = batch.geometry.length / INSTANCE_STRIDE;
+        const slots = batch.bounds ? new Uint32Array(capacity + 1) : null;
+        if (slots) {
+          indexSlots(slots, batch.geometry);
+        }
+        const rows = { first: 0, end: capacity, slots };
         const mesh = this.mesh(
-          packVolumes(batch.geometry),
+          packVolumes(batch.geometry, rows, capacity),
           VOLUME_INSTANCE_STRIDE,
           batch.bounds !== undefined,
         );
@@ -683,7 +778,7 @@ export class WebGLRenderer {
         this.attribute(7, 3, VOLUME_INSTANCE_STRIDE, 12, 1);
         const attributes = this.upload(
           gl.ARRAY_BUFFER,
-          this.decodeAttributes(batch.attributes),
+          this.decodeAttributes(batch.attributes, rows, capacity),
           gl.DYNAMIC_DRAW,
         );
         this.attribute(8, 4, ATTRIBUTE_STRIDE, 0, 1);
@@ -691,7 +786,7 @@ export class WebGLRenderer {
         if (typeof batch.material !== 'string') {
           regions = this.upload(
             gl.ARRAY_BUFFER,
-            this.packRegions(batch.material),
+            this.packRegions(batch.material, rows, capacity),
             batch.bounds ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW,
           );
           this.attribute(9, 4, MATERIAL_STRIDE, 0, 1);
@@ -700,6 +795,8 @@ export class WebGLRenderer {
         this.templateInputs(template);
         return {
           ...mesh,
+          count: drawnRows(rows),
+          slots,
           attributes,
           template,
           material: batch.material,
@@ -711,7 +808,7 @@ export class WebGLRenderer {
       uploaded =
         ground.some((mesh) => mesh.count > 0) ||
         lines.some((mesh) => mesh.count > 0) ||
-        volumes.some((mesh) => mesh.count > 0);
+        volumes.some((mesh) => (mesh.slots ? mesh.slots.length > 1 : mesh.count > 0));
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     this.resources.check('Update render chunk');
@@ -966,6 +1063,7 @@ export class WebGLRenderer {
     }
     const { gl, volumes } = this;
     const u = volumes.locations;
+    const nativeIso = iso && !this.assemblyDepth;
     let baseOriginU = 0;
     let baseOriginV = 0;
     let hasVolumes = false;
@@ -981,11 +1079,11 @@ export class WebGLRenderer {
         baseOriginV = source.originV;
         hasVolumes = true;
       }
-      const offset = iso
+      const offset = nativeIso
         ? ISO_HEIGHT * (source.originU - baseOriginU + (source.originV - baseOriginV))
         : 0;
-      const low = (iso ? ISO_HEIGHT * (bounds.minU + bounds.minV) : 0) + bounds.minZ;
-      const high = (iso ? ISO_HEIGHT * (bounds.maxU + bounds.maxV) : 0) + bounds.maxZ;
+      const low = (nativeIso ? ISO_HEIGHT * (bounds.minU + bounds.minV) : 0) + bounds.minZ;
+      const high = (nativeIso ? ISO_HEIGHT * (bounds.maxU + bounds.maxV) : 0) + bounds.maxZ;
       far = Math.min(far, offset + low);
       near = Math.max(near, offset + high);
     }
@@ -1002,6 +1100,19 @@ export class WebGLRenderer {
     gl.useProgram(volumes.program);
     this.view(u, w, h, zoom, iso);
     gl.uniform1f(u.u_depthScale, depthScale);
+    if (this.assemblyDepth && iso) {
+      const target = this.viewTarget;
+      gl.uniform4f(
+        u.u_assemblyRay,
+        target.x - target.cssOffsetX / target.cssPerPixelX,
+        target.y - target.cssOffsetY / target.cssPerPixelY,
+        target.cssPerPixelX / zoom,
+        -target.cssPerPixelY / zoom,
+      );
+      const lift = ISO_HEIGHT * center;
+      const liftHi = Math.fround(lift);
+      gl.uniform2f(u.u_depthLift, liftHi, lift - liftHi);
+    }
     const accent = this.linearPalette.accent;
     const outline = this.linearPalette.outline;
     gl.uniform3f(u.u_accentTint, accent[0], accent[1], accent[2]);
@@ -1025,7 +1136,7 @@ export class WebGLRenderer {
         continue;
       }
       this.origin(u, source.originU - centerU, source.originV - centerV);
-      const offset = iso
+      const offset = nativeIso
         ? ISO_HEIGHT * (source.originU - baseOriginU + (source.originV - baseOriginV))
         : 0;
       const shift = offset - center;

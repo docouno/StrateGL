@@ -234,7 +234,6 @@ export function prepareGround(
     originU,
     originV,
     geometryRevision: chunk.geometryRevision,
-    attributeRevision: chunk.attributeRevision,
     ground: rectangles.length ? [{ rectangles, color: 'field' }] : [],
     polylines,
   };

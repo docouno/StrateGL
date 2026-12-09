@@ -92,7 +92,6 @@ export interface RenderChunk {
   readonly originU: number;
   readonly originV: number;
   readonly geometryRevision: number;
-  readonly attributeRevision: number;
   readonly ground?: readonly GroundBatch[];
   readonly polylines?: readonly PolylineBatch[];
   readonly volumes?: readonly VolumeBatch[];
@@ -144,11 +143,11 @@ export type RenderBackendState = 'pending' | 'ready' | 'lost' | 'failed' | 'disp
 export interface RenderBackend {
   readonly state: RenderBackendState;
   readonly error: Error | null;
-  /** Registered data is borrowed read-only, except instance streams on a patchable page. */
   setTemplate(id: ResourceId, template: VolumeTemplate | null): void;
   setMaterialAtlas(atlas: MaterialAtlas | null): void;
+  /** Instance attributes and enveloped instance pages are copied. Other data is borrowed read-only. */
   setChunk(id: ResourceId, chunk: RenderChunk | null, options?: RenderChunkOptions): void;
-  /** Update ranges of fixed-capacity volume pages without rebuilding geometry buffers. */
+  /** Patch attribute ranges or update rows within a fixed geometry envelope. */
   patchInstances(id: ResourceId, updates: readonly InstancePatch[]): void;
   setOverlay(id: ResourceId, overlay: RenderOverlay | null): void;
   /** Returns true when the frame was submitted. */

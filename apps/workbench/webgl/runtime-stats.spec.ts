@@ -27,19 +27,20 @@ test('measures a continuous series and starts a fresh interval after idle', asyn
   await rendered(page, 2);
   const series = await page.evaluate(() => {
     const lab = window.runtimeLab;
-    const series = lab.frames.map(({ frameId, frameTimeMs, cpuFramePrepMs }) => ({
+    const series = lab.frames.map(({ frameId, frameTimeMs, cpuFramePrepMs, idle }) => ({
       frameId,
       frameTimeMs,
       cpuFramePrepMs,
+      idle,
     }));
     const first = lab.engine.getStats();
     const second = lab.engine.getStats();
     return { series, first, second };
   });
   expect(series.series).toEqual([
-    { frameId: 1, frameTimeMs: null, cpuFramePrepMs: 2 },
-    { frameId: 2, frameTimeMs: 17, cpuFramePrepMs: 2 },
-    { frameId: 3, frameTimeMs: 90, cpuFramePrepMs: 2 },
+    { frameId: 1, frameTimeMs: null, cpuFramePrepMs: 2, idle: false },
+    { frameId: 2, frameTimeMs: 17, cpuFramePrepMs: 2, idle: false },
+    { frameId: 3, frameTimeMs: 90, cpuFramePrepMs: 2, idle: false },
   ]);
   expect(series.first).toEqual(series.second);
   expect(series.second.idle).toBe(true);

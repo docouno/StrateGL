@@ -25,10 +25,13 @@ const cameraScratch: ReadCameraView = {
   widthCss: 0,
   heightCss: 0,
 };
-let sortScratch = new Uint32Array(0);
 let traversing = false;
 
-function sortChunkIndices(result: number[], chunkCount: number, reentrant: boolean): void {
+function ascending(a: number, b: number): number {
+  return a - b;
+}
+
+function sortChunkIndices(result: number[], chunkCount: number): void {
   const n = result.length;
   if (n <= 1) {
     return;
@@ -51,26 +54,7 @@ function sortChunkIndices(result: number[], chunkCount: number, reentrant: boole
     }
     return;
   }
-  let buf: Uint32Array;
-  if (reentrant) {
-    buf = new Uint32Array(n);
-  } else {
-    if (sortScratch.length < n) {
-      let cap = Math.max(RADIX_SORT_THRESHOLD, sortScratch.length);
-      while (cap < n) {
-        cap *= 2;
-      }
-      sortScratch = new Uint32Array(cap);
-    }
-    buf = sortScratch.subarray(0, n);
-  }
-  for (let i = 0; i < n; i++) {
-    buf[i] = result[i]!;
-  }
-  buf.sort();
-  for (let i = 0; i < n; i++) {
-    result[i] = buf[i]!;
-  }
+  result.sort(ascending);
 }
 
 export function queryFrustumChunks(
@@ -167,7 +151,7 @@ export function queryFrustumChunks(
         stack[2 * level + 1] = Math.min(child + SPATIAL_NODE_SIZE, levels[level]!);
       }
     }
-    sortChunkIndices(result, tree.chunkCount, wasTraversing);
+    sortChunkIndices(result, tree.chunkCount);
   } finally {
     traversing = wasTraversing;
   }

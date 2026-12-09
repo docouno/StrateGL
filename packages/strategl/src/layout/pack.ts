@@ -13,7 +13,7 @@ import {
   slices,
 } from './grid.js';
 import type { EdgeEnd, Node, PlacedScene, Port } from './model.js';
-import { packPathSpans, preparePath, type PathSegment } from './path.js';
+import { packPathSpans, pathParameter, preparePath, type PathSegment } from './path.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import {
   SNAPSHOT_VERSION,
@@ -275,13 +275,12 @@ export function packScene(
     for (const { horizontal, fixed, fixedCell, range, reverse } of segments) {
       const sourceStart = reverse ? range.max : range.min;
       const sourceEnd = reverse ? range.min : range.max;
-      const delta = sourceEnd - sourceStart;
       for (const part of slices(range, reverse)) {
         const chunk = horizontal ? chunkAt(part.index, fixedCell) : chunkAt(fixedCell, part.index);
         const start = reverse ? part.hi : part.lo;
         const end = reverse ? part.lo : part.hi;
-        const t0 = start === sourceStart ? 0 : (start - sourceStart) / delta;
-        const t1 = end === sourceEnd ? 1 : (end - sourceStart) / delta;
+        const t0 = pathParameter(sourceStart, sourceEnd, start);
+        const t1 = pathParameter(sourceStart, sourceEnd, end);
         if (!(0 <= t0 && t0 < t1 && t1 <= 1)) {
           throw new RangeError('Collapsed path section parameter');
         }

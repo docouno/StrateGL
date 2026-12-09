@@ -162,7 +162,6 @@ export function createHighlights(
           originU: source.origin[0]!,
           originV: source.origin[1]!,
           geometryRevision: 0,
-          attributeRevision: 0,
         });
       }
       let length = 0;

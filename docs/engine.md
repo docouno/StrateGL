@@ -1,6 +1,6 @@
 # Engine runtime
 
-Import `mount` from `strategl` and prepare a `SceneSnapshot` with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height.
+Import `mount` from `strategl` and prepare a `SceneSnapshot` with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height. Run this TypeScript example with a bundler such as Vite.
 
 ```html
 <div id="graph" style="width: 100%; height: 480px"></div>
@@ -35,7 +35,7 @@ The mount creates one focusable surface, a canvas and a virtual ARIA tree. It re
 
 Tap to select and Shift+tap to toggle. Drag to pan and pinch or scroll to zoom. Arrow keys pan, and `+` and `-` zoom. Shift+arrows, brackets, Home and End move the graph focus. Enter or Space selects the focused item, with Ctrl or Shift to toggle. Escape clears focus first and then selection. Hosts can supply controlled selection and hover independently and accept proposals with `engine.interaction.sync`. The [picking and focus guide](picking-and-focus.md) describes the event payloads and selection modes.
 
-Picking follows the last successfully presented camera and detail. After a shape, size or pack update makes that hit geometry unavailable, eligible releases wait for the next successful frame. After a snapshot replacement, zero-sized surface or context loss, a new tap can begin once the current scene has been presented. At a covered pixel center with distinct rendered depths, picking resolves the visible silhouette. WebGL quantizes depth to 24 bits. If two distinct physical depths quantize to the same value, the renderer keeps the first submitted fragment and CPU picking resolves the physically nearest surface. The CPU includes geometric boundaries, while rasterized coverage depends on the pixel center.
+Picking follows the last successfully presented camera and detail. After a shape, size or pack update makes that hit geometry unavailable, eligible releases wait for the next successful frame. After a snapshot replacement, zero-sized surface or context loss, a new tap can begin once the current scene has been presented. At a covered pixel center with distinct rendered depths, picking resolves the visible silhouette. Coplanar Assembly faces use the same depth at the pixel center and keep their stable submission order. WebGL quantizes depth to 24 bits. If two distinct physical depths quantize to the same value, the renderer keeps the first submitted fragment and CPU picking resolves the physically nearest surface. The CPU includes geometric boundaries, while rasterized coverage depends on the pixel center.
 
 ## Retained data and diagnostics
 
@@ -48,8 +48,8 @@ A scalar update looks up one source row and patches its retained instance ranges
 - `frameId` advances once per successful frame. `frameAtMs` is its start time on the window's monotonic clock. `frameTimeMs` is the interval between consecutive frames in an active series and is `null` on the first frame or when rendering resumes from idle.
 - `cpuFramePrepMs` covers camera and submission preparation. It excludes GPU submission, work done by setters outside the frame, and asynchronous context restore.
 - `chunkUploads` and `previewChunkUploads` count complete geometry registrations uploaded since the previous successful frame. `attributeUploadBytes` counts actual attribute range writes in the same interval. Initial upload and restore count toward the first successful frame of their context generation.
-- `visibleInstances` counts node and landmark envelopes in the main CSS frustum. `detail`, `viewMode`, and `dpr` describe the last successful frame. The drawing buffer respects GPU size limits while the camera and input retain the CSS viewport. `gpuRenderer` is available when the browser exposes renderer information.
-- `idle` means the ready engine has no pending or in-progress frame. Pass `onFrame(frameId)` for notifications on successful frames and `onStateChange(state)` to observe backend transitions, including a failure before the first frame.
+- `visibleInstances` counts node and landmark envelopes in the main CSS frustum. `detail` and `viewMode` describe the last successful frame. `dpr` reports the window's device pixel ratio at that frame. GPU size limits can reduce the backing buffer scale on either axis while the camera and input retain the CSS viewport. `gpuRenderer` is available when the browser exposes renderer information.
+- `idle` means the ready engine has no pending or in-progress frame. During `onFrame(frameId)` the successful frame is available, and the engine is still processing that frame. Use `onStateChange(state)` to observe backend transitions, including a failure before the first frame.
 
 ## Specimen previews
 

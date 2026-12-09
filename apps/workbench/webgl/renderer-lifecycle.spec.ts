@@ -23,11 +23,9 @@ test('restores current descriptors after real context loss', async ({ page }) =>
     await lostEvent;
     lab.reset();
     const lost = { state: backend.state, drew: backend.draw(lab.frame(camera, ['editable'])) };
-    backend.setChunk('editable', {
-      ...chunk,
-      attributeRevision: 1,
-      volumes: [lab.volume([], [0, 0, 1, 0])],
-    });
+    backend.patchInstances('editable', [
+      { batch: 0, offset: 0, attributes: new Float32Array([0, 0, 1, 0]) },
+    ]);
     backend.setChunk('removable', null);
     const lostWrites = lab.trace.writes.length;
     const restoredEvent = new Promise((resolve) =>

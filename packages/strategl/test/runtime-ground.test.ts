@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { packScene, type PlacedScene } from '../src/layout.js';
+import { buildSpatialIndex, packScene, type PlacedScene } from '../src/layout.js';
 import { prepareDecorations, prepareGround } from '../src/runtime/ground.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -113,5 +113,33 @@ describe('runtime ground preparation', () => {
     expect(lines[1]!.segments[2]).toBe(2 + 1 / 64);
     expect(lines[1]!.segments[0]).toBe(2 + Prisms.field.contact.radiusWorld);
     expect(lines[1]!.segments[1]).toBe(16);
+  });
+
+  it('rejects gaps, overlaps, and missing owners in packed path sections', () => {
+    const input = {
+      ...fieldScene(),
+      corridors: [
+        {
+          id: 'cut',
+          points: [
+            { u: origin.u + 2, v: origin.v + 2 },
+            { u: origin.u + 30, v: origin.v + 2 },
+          ],
+        },
+      ],
+    };
+    for (const cut of [0.25, 0.75]) {
+      const snapshot = structuredClone(packScene(input));
+      const first = snapshot.chunks.find(({ corridors }) => corridors.t0[0] === 0)!;
+      first.corridors.t1[0] = cut;
+      expect(() => buildSpatialIndex(snapshot)).toThrow('Invalid snapshot path section coverage');
+    }
+    const snapshot = packScene(input);
+    expect(() =>
+      buildSpatialIndex({
+        ...snapshot,
+        chunks: snapshot.chunks.filter(({ corridors }) => corridors.t1[0] !== 1),
+      }),
+    ).toThrow('Missing snapshot path section');
   });
 });

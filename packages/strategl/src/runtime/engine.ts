@@ -5,7 +5,7 @@ import {
   type AccessibilityOptions,
 } from '../interaction/accessibility.js';
 import {
-  createInteractionController,
+  createInteractionControllerWithLifetime,
   subscribeHighlightChanges,
   type InteractionController,
   type InteractionControllerOptions,
@@ -227,11 +227,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     invalidate,
     now: () => clock.now(),
   });
-  let controller: InteractionController | null = createInteractionController({
-    ...options.interaction,
-    snapshot,
-    invalidate,
-  });
+  let controller: InteractionController | null = createInteractionControllerWithLifetime(
+    { ...options.interaction, snapshot, invalidate },
+    () => !disposed,
+    canPick,
+  );
   let fit: Fit | null = autoFit(scene.bounds);
   const motion = view.matchMedia('(prefers-reduced-motion: reduce)');
   let resolution: MediaQueryList | undefined;
@@ -460,7 +460,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       shownShape = shapeRevision;
       shown = true;
       resetDetail = false;
-      preparing = false;
       if (animated) {
         invalidate();
       }
@@ -503,13 +502,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     fit = null;
   }
 
-  function publishScene(next: SceneBinding, changingPack: boolean): void {
-    const { scene: previous, backend: renderer } = active();
+  function publishScene(previous: SceneBinding, next: SceneBinding, changingPack: boolean): void {
     next.validateResources();
     const namespace = 'highlight:' + generation;
+    const { backend: renderer } = active();
     const nextHighlights = createHighlights(renderer, next.snapshot, next.world, namespace, debug);
+    check(scene === previous, 'Scene changed during preparation');
+    const replacingSnapshot = previous.snapshot !== next.snapshot;
+    check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
-      const replacingSnapshot = previous.snapshot !== next.snapshot;
       if (replacingSnapshot) {
         borrowed.add(next.snapshot);
         borrowed.delete(previous.snapshot);
@@ -632,7 +633,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         'scene:' + ++generation,
         sceneOptions?.containerAccents,
       );
-      publishScene(prepared, false);
+      publishScene(current, prepared, false);
     },
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();
@@ -654,6 +655,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const { scene: current } = active();
       const world = compileWorldPack(pack);
       publishScene(
+        current,
         prepareScene(current.snapshot, world, 'scene:' + ++generation, current.accents),
         true,
       );
@@ -732,9 +734,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     dispose: close,
   };
 
+  // Preparation can read host-supplied iterators. Check both owners again
+  // before acquiring either one.
+  check(!mounted.has(container), 'Container already has a mounted engine');
+  check(!borrowed.has(snapshot), 'Scene is already mounted');
+  mounted.add(container);
+  borrowed.add(snapshot);
   try {
-    mounted.add(container);
-    borrowed.add(snapshot);
     backend = createOwnedWebGL2Backend(canvas, { invalidate, onStateChange: notifyState });
     previews = createPreviews(backend);
     highlights = createHighlights(backend, snapshot, scene.world, 'highlight:0', debug);

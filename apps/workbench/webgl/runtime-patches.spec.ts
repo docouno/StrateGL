@@ -98,11 +98,13 @@ test('patches an interior instance with the same bounded range writes at 100 and
         duplicate,
         recorded: unbound?.key,
         writes: lab.trace.writes.length,
+        requests: lab.trace.requests,
         after: lab.engine.getStats().frameId,
         before,
       };
     });
-    expect(stable).toMatchObject({ duplicate: null, recorded: 'extra', writes: 0 });
+    expect(stable).toMatchObject({ duplicate: null, recorded: 'extra', writes: 0, requests: 0 });
+    expect(stable.after).toBe(stable.before);
   }
   expect(costs[0]).toEqual(costs[1]);
 });

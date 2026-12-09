@@ -257,20 +257,17 @@ test('renders Prisms 1x1 and 3x1 nodes with stage growth, distinct three-face sh
         detail: 'coarse',
         attributes: { metric: 1, lit: false },
       });
-      const drawAndSample = (
-        resolved: typeof stage1,
-        point: AssemblyPoint,
-        revision: number,
-        attrRevision = 0,
-      ) => {
+      const samplePoint = (point: AssemblyPoint) => {
+        const { x, y } = camera.project(point[0], point[1], point[2], { x: 0, y: 0 });
+        return lab.pixel(Math.floor(x), Math.floor(y));
+      };
+      const drawAndSample = (resolved: typeof stage1, point: AssemblyPoint, revision: number) => {
         backend.setChunk('wide', {
           ...lab.chunk(lab.assemblyVolumes(resolved, mode)),
           geometryRevision: revision,
-          attributeRevision: attrRevision,
         });
         backend.draw(lab.frame(camera, ['wide'], style.background));
-        const { x, y } = camera.project(point[0], point[1], point[2], { x: 0, y: 0 });
-        return lab.pixel(Math.floor(x), Math.floor(y));
+        return samplePoint(point);
       };
       const highTop = mode === 'plan' ? 0 : Math.fround(0.995);
       const origin = { u: 0, v: 0 };
@@ -320,9 +317,16 @@ test('renders Prisms 1x1 and 3x1 nodes with stage growth, distinct three-face sh
       const neighborU = mode === 'plan' ? 0.45 : 0.95;
       const stage1AtHigh = drawAndSample(stage1, [1.5, 0.5, highTop], rev++);
       const stage6AtHigh = drawAndSample(stage6Off, [1.5, 0.5, highTop], rev);
-      const stage6NeighborBefore = drawAndSample(stage6Off, [neighborU, 0.5, highTop], rev);
-      const stage6OnSignal = drawAndSample(stage6On, [1.5, 0.5, highTop], rev, 1);
-      const stage6NeighborAfter = drawAndSample(stage6On, [neighborU, 0.5, highTop], rev, 1);
+      const stage6NeighborBefore = samplePoint([neighborU, 0.5, highTop]);
+      backend.patchInstances(
+        'wide',
+        lab
+          .assemblyVolumes(stage6On, mode)
+          .map(({ attributes }, batch) => ({ batch, offset: 0, attributes })),
+      );
+      backend.draw(lab.frame(camera, ['wide'], style.background));
+      const stage6OnSignal = samplePoint([1.5, 0.5, highTop]);
+      const stage6NeighborAfter = samplePoint([neighborU, 0.5, highTop]);
       rev++;
       const coarseCenter = drawAndSample(coarse, [1.5, 0.5, highTop], rev++);
       wideChecks.push({
@@ -537,11 +541,12 @@ test('draws Prisms palettes, structural strokes, contacts and lit/off stability 
             );
             lab.reset();
             const on = world.resolve({ ...request, attributes: { lit: true } });
-            backend.setChunk('pack', {
-              ...lab.chunk(lab.assemblyVolumes(on, mode)),
-              geometryRevision: revision,
-              attributeRevision: 1,
-            });
+            backend.patchInstances(
+              'pack',
+              lab
+                .assemblyVolumes(on, mode)
+                .map(({ attributes }, batch) => ({ batch, offset: 0, attributes })),
+            );
             backend.draw(frame);
             const onSignal = read(signal);
             const adjacentAfter = read(adjacentTop);

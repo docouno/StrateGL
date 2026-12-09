@@ -18,7 +18,6 @@ import {
   prepareAtlas,
   prepareChunk,
   prepareTemplate,
-  replaceAttributes,
   validateInstancePatches,
 } from './descriptors.js';
 import { WebGLRenderer } from './webgl-renderer.js';
@@ -194,7 +193,7 @@ function createBackend(
         }
       }
       completionEnum = context.getExtension('KHR_parallel_shader_compile')?.COMPLETION_STATUS_KHR;
-      generation = new WebGLRenderer(context);
+      generation = new WebGLRenderer(context, ownsContext);
       renderer = generation;
     } catch (cause) {
       // Keep factory callbacks asynchronous even when allocation fails.
@@ -423,21 +422,15 @@ function createBackend(
         return;
       }
       checkRevision(source.geometryRevision);
-      checkRevision(source.attributeRevision);
       if (previous && previous.source.geometryRevision === source.geometryRevision) {
-        if (source.attributeRevision === previous.source.attributeRevision) {
-          return;
-        }
-        previous.source = replaceAttributes(previous.source, source);
-        updateGpu((active) => active.updateChunkAttributes(id, previous));
-      } else {
-        const chunk = {
-          ...prepareChunk(source, templates, atlas),
-          preview: registration?.preview ?? previous?.preview ?? false,
-        };
-        chunks.set(id, chunk);
-        updateGpu((active) => uploadChunk(active, id, chunk));
+        return;
       }
+      const chunk = {
+        ...prepareChunk(source, templates, atlas),
+        preview: registration?.preview ?? previous?.preview ?? false,
+      };
+      chunks.set(id, chunk);
+      updateGpu((active) => uploadChunk(active, id, chunk));
     },
 
     patchInstances(id, updates) {
@@ -450,7 +443,7 @@ function createBackend(
       }
       validateInstancePatches(owner.source, updates, templates, atlas);
       applyInstancePatches(owner.source, updates);
-      updateGpu((active) => active.patchInstances(id, updates));
+      updateGpu((active) => active.patchInstances(id, owner.source, updates));
     },
 
     setOverlay(id, overlay) {
