@@ -80,18 +80,11 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
       if (!ids) {
         throw new Error('Cannot open a transferred snapshot');
       }
-      const native = isTypedArray(ids as unknown, 'Uint32Array');
-      if (
-        !native &&
-        (typeof ids !== 'object' ||
-          Object.getPrototypeOf(ids) !== Uint32Array.prototype ||
-          Object.hasOwn(ids, Symbol.toStringTag) ||
-          ids[Symbol.toStringTag] !== 'Uint32Array')
-      ) {
+      if (!isTypedArray(ids as unknown, 'Uint32Array')) {
         throw new RangeError('Invalid snapshot entityIndex');
       }
-      checkedBuffers.push(readAttachedArrayBuffer(native ? typedArrayBuffer(ids) : ids.buffer));
-      const length = native ? typedArrayLength(ids) : ids.length;
+      checkedBuffers.push(readAttachedArrayBuffer(typedArrayBuffer(ids)));
+      const length = typedArrayLength(ids);
       const entities = snapshot[kind];
       for (let row = 0; row < length; row++) {
         const entityIndex = ids[row];

@@ -1270,7 +1270,7 @@ describe('spatial index', () => {
     Object.defineProperty(shadowedIds, 'length', { value: 1 });
     expect(() => openSnapshot(shadowedIdsSnap)).toThrow(RangeError);
 
-    // Forged plain objects, wrong TypedArray kinds, intermediate prototypes, and bare Proxies on entityIndex throw RangeError.
+    // Forged plain objects, wrong TypedArray kinds, intermediate prototypes, and Proxies on entityIndex throw RangeError.
     const badIdsBase = packScene(sampleScene());
     const badIdsChunk = badIdsBase.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
     const forgedProto = Object.create(Uint32Array.prototype, {
@@ -1281,6 +1281,23 @@ describe('spatial index', () => {
       new Float32Array([0.5]),
       new BigUint64Array([0n]),
       new Proxy(new Uint32Array([0]), {}),
+      new Proxy(new Uint32Array([0]), {
+        get: (target, key): unknown => Reflect.get(target, key, target),
+      }),
+      new Proxy(
+        {},
+        {
+          getPrototypeOf: () => Uint32Array.prototype,
+          get: (_target, key): unknown =>
+            key === Symbol.toStringTag
+              ? 'Uint32Array'
+              : key === 'buffer'
+                ? new ArrayBuffer(4)
+                : key === 'length'
+                  ? 1
+                  : 0,
+        },
+      ),
       Object.setPrototypeOf(new Float32Array([0.5]), forgedProto),
       Object.setPrototypeOf({ buffer: new ArrayBuffer(4), length: 1, 0: 0 }, forgedProto),
     ];
