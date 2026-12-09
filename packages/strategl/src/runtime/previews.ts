@@ -147,6 +147,41 @@ function copyRect(value: unknown, name: string): CssRect {
   return { x, y, width, height };
 }
 
+export function copySpecimenPreviews(input: readonly SpecimenPreview[]): SpecimenPreview[] {
+  const previews: SpecimenPreview[] = [];
+  const keys = new Set<string>();
+  forEachDense(input, 'specimen previews', (raw) => {
+    check(isPlainObject(raw), 'Invalid specimen preview');
+    const key = own(raw, 'key');
+    const specimenId = own(raw, 'specimenId');
+    const mode = own(raw, 'mode');
+    const theme = own(raw, 'theme');
+    const rawClip = own(raw, 'clipCss');
+    const rawDebug = own(raw, 'debug');
+    const monochrome = optionalBoolean(own(raw, 'monochrome'), 'preview monochrome flag');
+    const lit = optionalBoolean(own(raw, 'lit'), 'preview lit flag');
+    check(typeof key === 'string' && !keys.has(key), 'Invalid or duplicate preview key');
+    check(typeof specimenId === 'string', 'Invalid preview specimen ID');
+    check(mode === 'plan' || mode === 'isometric', 'Invalid preview mode');
+    check(theme === undefined || theme === 'dark' || theme === 'light', 'Invalid preview theme');
+    const rectCss = copyRect(own(raw, 'rectCss'), 'rectangle');
+    const clipCss = rawClip === undefined ? undefined : copyRect(rawClip, 'clip');
+    keys.add(key);
+    previews.push({
+      key,
+      specimenId,
+      mode,
+      rectCss,
+      ...(clipCss === undefined ? {} : { clipCss }),
+      ...(theme === undefined ? {} : { theme }),
+      ...(monochrome === undefined ? {} : { monochrome }),
+      ...(lit === undefined ? {} : { lit }),
+      ...(rawDebug === undefined ? {} : { debug: copyDebugFlags(rawDebug) }),
+    });
+  });
+  return previews;
+}
+
 function currentDebug(local: DebugFlags | undefined, inherited: DebugFlags): Required<DebugFlags> {
   return {
     footprint: local?.footprint ?? inherited.footprint ?? false,
@@ -269,35 +304,10 @@ export function createPreviews(backend: RenderBackend): Previews {
       : new Map(nextWorld.specimens.map((item) => [item.id, item]));
     const next = new Map<string, Preview>();
     const changes: Change[] = [];
-    forEachDense(input, 'specimen previews', (raw) => {
-      check(isPlainObject(raw), 'Invalid specimen preview');
-      const key = own(raw, 'key');
-      const specimenId = own(raw, 'specimenId');
-      const mode = own(raw, 'mode');
-      const theme = own(raw, 'theme');
-      const rawClip = own(raw, 'clipCss');
-      const rawDebug = own(raw, 'debug');
-      const monochrome = optionalBoolean(own(raw, 'monochrome'), 'preview monochrome flag');
-      const lit = optionalBoolean(own(raw, 'lit'), 'preview lit flag');
-      check(typeof key === 'string' && !next.has(key), 'Invalid or duplicate preview key');
-      check(typeof specimenId === 'string', 'Invalid preview specimen ID');
+    for (const options of input) {
+      const { key, specimenId, mode, rectCss, clipCss, theme, monochrome, lit } = options;
       const specimen = nextCatalog.get(specimenId);
       check(specimen !== undefined, `Unknown preview specimen: ${specimenId}`);
-      check(mode === 'plan' || mode === 'isometric', 'Invalid preview mode');
-      check(theme === undefined || theme === 'dark' || theme === 'light', 'Invalid preview theme');
-      const rectCss = copyRect(own(raw, 'rectCss'), 'rectangle');
-      const clipCss = rawClip === undefined ? undefined : copyRect(rawClip, 'clip');
-      const options: SpecimenPreview = {
-        key,
-        specimenId,
-        mode,
-        rectCss,
-        ...(clipCss === undefined ? {} : { clipCss }),
-        ...(theme === undefined ? {} : { theme }),
-        ...(monochrome === undefined ? {} : { monochrome }),
-        ...(lit === undefined ? {} : { lit }),
-        ...(rawDebug === undefined ? {} : { debug: copyDebugFlags(rawDebug) }),
-      };
 
       const old = sameWorld ? entries.get(key) : undefined;
       const id = old?.id ?? `preview:${nextId++}`;
@@ -358,7 +368,7 @@ export function createPreviews(backend: RenderBackend): Previews {
       } else if (instances) {
         changes.push({ preview, replaceChunk: false, instances });
       }
-    });
+    }
     const previous = entries;
     entries = next;
     ordered = [...next.values()];

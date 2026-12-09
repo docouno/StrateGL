@@ -26,12 +26,9 @@ const cameraScratch: ReadCameraView = {
   heightCss: 0,
 };
 let traversing = false;
+const sortBuffers: (Uint32Array | undefined)[] = [];
 
-function ascending(a: number, b: number): number {
-  return a - b;
-}
-
-function sortChunkIndices(result: number[], chunkCount: number): void {
+function sortChunkIndices(result: number[], chunkCount: number, reentrant: boolean): void {
   const n = result.length;
   if (n <= 1) {
     return;
@@ -54,7 +51,20 @@ function sortChunkIndices(result: number[], chunkCount: number): void {
     }
     return;
   }
-  result.sort(ascending);
+  const bucket = Math.ceil(Math.log2(n));
+  const scratch = reentrant
+    ? new Uint32Array(n)
+    : (sortBuffers[bucket] ??= new Uint32Array(2 ** bucket));
+  for (let i = 0; i < n; i++) {
+    scratch[i] = result[i]!;
+  }
+  // Sorting the retained typed array avoids allocating a view or JS sort
+  // storage on each query. A bucket keeps the sorted length below 2n.
+  scratch.fill(0xffffffff, n);
+  scratch.sort();
+  for (let i = 0; i < n; i++) {
+    result[i] = scratch[i]!;
+  }
 }
 
 export function queryFrustumChunks(
@@ -151,7 +161,8 @@ export function queryFrustumChunks(
         stack[2 * level + 1] = Math.min(child + SPATIAL_NODE_SIZE, levels[level]!);
       }
     }
-    sortChunkIndices(result, tree.chunkCount);
+    sortChunkIndices(result, tree.chunkCount, wasTraversing);
+    assertIndexAttached(tree);
   } finally {
     traversing = wasTraversing;
   }

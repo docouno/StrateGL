@@ -2,6 +2,55 @@ import { expect, test } from '@playwright/test';
 import type { SpecimenPreview } from 'strategl';
 import { rendered, runtimePage } from './runtime-fixture.js';
 
+test('resolves copied preview inputs against the pack active at publication', async ({ page }) => {
+  await runtimePage(page);
+  const firstFrame = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const original = lab.pack();
+    const assembly = 'replacement';
+    const nextPack = {
+      ...original,
+      assemblies: original.assemblies.map((entry) => ({ ...entry, id: assembly })),
+      node: { ...original.node, assembly },
+      landmarkFallback: { ...original.landmarkFallback, assembly },
+    };
+    const first = new Promise<number>((resolve) => {
+      lab.mount({
+        scene: lab.layout.packScene(lab.scene()),
+        worldPack: original,
+        onFrame: resolve,
+      });
+    });
+    const previous = await first;
+    const originalId = lab.engine.specimens[0]!.id;
+    try {
+      lab.engine.setPreviews([
+        {
+          key: 'preview',
+          specimenId: originalId,
+          mode: 'isometric',
+          get rectCss() {
+            lab.engine.setWorldPack(nextPack);
+            return { x: 10, y: 10, width: 120, height: 110 };
+          },
+        },
+      ]);
+      return { previous, rejected: false };
+    } catch (error) {
+      return {
+        previous,
+        rejected: error instanceof RangeError && error.message.includes('Unknown preview specimen'),
+      };
+    }
+  });
+  expect(firstFrame.rejected).toBe(true);
+  await rendered(page, firstFrame.previous);
+  expect(await page.evaluate(() => window.runtimeLab.engine.getStats())).toMatchObject({
+    state: 'ready',
+    previewChunkUploads: 0,
+  });
+});
+
 const twelveWindows = Array.from({ length: 12 }, (_, index) => ({
   x: 290 + (index % 4) * 86,
   y: 30 + Math.floor(index / 4) * 114,

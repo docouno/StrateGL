@@ -724,6 +724,11 @@ describe('spatial index', () => {
       );
       expect(partialExpected.length).toBeGreaterThanOrEqual(64);
       expect(partialExpected.length).toBeLessThan(snapshot.chunks.length);
+      Object.defineProperty(out, 'sort', {
+        value() {
+          throw new Error('The caller array sort is not part of the frustum query');
+        },
+      });
       expect(queryFrustumChunks(index, partialLarge, { out })).toBe(out);
       expect(out).toEqual(partialExpected);
     }

@@ -18,6 +18,7 @@ import {
   prepareAtlas,
   prepareChunk,
   prepareTemplate,
+  readInstancePatches,
   validateInstancePatches,
 } from './descriptors.js';
 import { WebGLRenderer } from './webgl-renderer.js';
@@ -434,16 +435,20 @@ function createBackend(
     },
 
     patchInstances(id, updates) {
-      if (!canUpdate() || updates.length === 0) {
+      if (!canUpdate()) {
+        return;
+      }
+      const ranges = readInstancePatches(updates);
+      if (!canUpdate() || ranges.length === 0) {
         return;
       }
       const owner = chunks.get(id);
       if (!owner) {
         throw new RangeError(`Unknown instance chunk: ${id}`);
       }
-      validateInstancePatches(owner.source, updates, templates, atlas);
-      applyInstancePatches(owner.source, updates);
-      updateGpu((active) => active.patchInstances(id, owner.source, updates));
+      validateInstancePatches(owner.source, ranges, templates, atlas);
+      applyInstancePatches(owner.source, ranges);
+      updateGpu((active) => active.patchInstances(id, owner.source, ranges));
     },
 
     setOverlay(id, overlay) {

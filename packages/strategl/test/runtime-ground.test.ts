@@ -142,4 +142,18 @@ describe('runtime ground preparation', () => {
       }),
     ).toThrow('Missing snapshot path section');
   });
+
+  it('rejects shifted or missing ground rectangles after transfer', () => {
+    const snapshot = structuredClone(packScene(fieldScene()));
+    const first = snapshot.chunks[0]!;
+    first.ground.minU[0] = 4;
+    expect(() => buildSpatialIndex(snapshot)).toThrow('Invalid snapshot ground rectangle coverage');
+    const unmodified = packScene(fieldScene());
+    expect(() =>
+      buildSpatialIndex({
+        ...unmodified,
+        chunks: unmodified.chunks.slice(0, -1),
+      }),
+    ).toThrow('Missing snapshot ground rectangle');
+  });
 });

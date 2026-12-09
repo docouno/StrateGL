@@ -48,6 +48,7 @@ import { attachRuntimeInput } from './input.js';
 import { SCENE_BOX } from './instances.js';
 import {
   copyDebugFlags,
+  copySpecimenPreviews,
   createPreviews,
   type DebugFlags,
   type SpecimenPreview,
@@ -289,12 +290,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     shownShape = -1;
     previews?.resetCommitted();
     input?.reset();
-    continuous = false;
   }
 
   function notifyState(state: RenderBackendState): void {
     if (state !== 'ready') {
       discardPresentation();
+      continuous = false;
       if (frameQueued) {
         loop.dispose();
         frameQueued = false;
@@ -313,16 +314,22 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
+  function flushStateNotification(): void {
+    if (stateNotification !== undefined) {
+      const state = stateNotification;
+      stateNotification = undefined;
+      onStateChange?.(state);
+    }
+  }
+
   function mutate<T>(fn: () => T): T {
     mutationDepth++;
     try {
       return fn();
     } finally {
       mutationDepth--;
-      if (mutationDepth === 0 && stateNotification !== undefined) {
-        const state = stateNotification;
-        stateNotification = undefined;
-        onStateChange?.(state);
+      if (mutationDepth === 0) {
+        flushStateNotification();
       }
     }
   }
@@ -352,6 +359,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     camera.resize(width, height);
     if (!width || !height) {
       discardPresentation();
+      continuous = false;
     }
     applyFit();
   }
@@ -703,9 +711,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return camera.project(u, v, z, out);
     },
     setPreviews(views) {
+      active();
+      const next = copySpecimenPreviews(views);
       const { scene: current } = active();
       mutate(() => {
-        previews!.set(views, current.world, debug);
+        previews!.set(next, current.world, debug);
         previewsDirty = true;
         invalidate();
       });
@@ -713,6 +723,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     setDebug(flags) {
       active();
       const next = copyDebugFlags(flags);
+      active();
       mutate(() => {
         highlights!.setDebug(next);
         previews!.setDebug(next);
@@ -731,7 +742,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         idle: state === 'ready' && !frameQueued && !preparing,
       });
     },
-    dispose: close,
+    dispose() {
+      if (!disposed) {
+        try {
+          // A resource failure can be queued while a scene observer requests
+          // disposal. Publish that state while its diagnostics are current.
+          flushStateNotification();
+        } finally {
+          close();
+        }
+      }
+    },
   };
 
   // Preparation can read host-supplied iterators. Check both owners again

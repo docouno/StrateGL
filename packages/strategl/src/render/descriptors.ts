@@ -12,7 +12,15 @@ import type {
   VolumeBatch,
   VolumeTemplate,
 } from './backend.js';
-import { check, isAttachedArrayBuffer, isTypedArray, typedArrayBuffer } from '../guards.js';
+import {
+  check,
+  forEachDense,
+  isAttachedArrayBuffer,
+  isPlainObject,
+  isTypedArray,
+  typedArrayBuffer,
+  typedArrayLength,
+} from '../guards.js';
 import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from './limits.js';
 
 export const GROUND_STRIDE = 4;
@@ -231,8 +239,9 @@ function checkVolumeAttributes(attributes: Float32Array, count: number): void {
     isTypedArray(attributes, 'Float32Array') && isAttachedArrayBuffer(typedArrayBuffer(attributes)),
     'Expected Float32 instance attributes',
   );
-  check(attributes.length === count * ATTRIBUTE_STRIDE, 'Invalid instance attribute count');
-  for (let i = 0; i < attributes.length; i += ATTRIBUTE_STRIDE) {
+  const length = typedArrayLength(attributes);
+  check(length === count * ATTRIBUTE_STRIDE, 'Invalid instance attribute count');
+  for (let i = 0; i < length; i += ATTRIBUTE_STRIDE) {
     const r = attributes[i]!;
     const g = attributes[i + 1]!;
     const b = attributes[i + 2]!;
@@ -256,7 +265,8 @@ function getVolumeBounds(
     isTypedArray(geometry, 'Float64Array') && isAttachedArrayBuffer(typedArrayBuffer(geometry)),
     'Expected Float64 instance geometry',
   );
-  check(geometry.length % INSTANCE_STRIDE === 0, 'Invalid instance geometry stride');
+  const length = typedArrayLength(geometry);
+  check(length % INSTANCE_STRIDE === 0, 'Invalid instance geometry stride');
   const bounds = emptyBounds();
   const {
     minU: tMinU,
@@ -268,7 +278,7 @@ function getVolumeBounds(
   } = templateBounds;
   // A page anchor can already include the physical offset of an authored part.
   const fitsAnchor = page ? fitsVolumeCoordinate : fitsVolumeExtent;
-  for (let i = 0; i < geometry.length; i += INSTANCE_STRIDE) {
+  for (let i = 0; i < length; i += INSTANCE_STRIDE) {
     const u = geometry[i]!;
     const v = geometry[i + 1]!;
     const z = geometry[i + 2]!;
@@ -435,12 +445,45 @@ export function prepareChunk(
 
 export function instancePatchLength({ geometry, attributes, materials }: InstancePatch): number {
   if (geometry !== undefined) {
-    return geometry.length / INSTANCE_STRIDE;
+    return typedArrayLength(geometry) / INSTANCE_STRIDE;
   }
   if (attributes !== undefined) {
-    return attributes.length / ATTRIBUTE_STRIDE;
+    return typedArrayLength(attributes) / ATTRIBUTE_STRIDE;
   }
   return materials?.length ?? 0;
+}
+
+export function readInstancePatches(input: readonly InstancePatch[]): InstancePatch[] {
+  const updates: InstancePatch[] = [];
+  forEachDense(input, 'instance patches', (raw) => {
+    check(isPlainObject(raw), 'Invalid instance patch');
+    const { batch, offset, geometry, attributes, materials } = raw as unknown as InstancePatch;
+    check(
+      geometry === undefined || isTypedArray(geometry, 'Float64Array'),
+      'Expected Float64 instance geometry',
+    );
+    check(
+      attributes === undefined || isTypedArray(attributes, 'Float32Array'),
+      'Expected Float32 instance attributes',
+    );
+    let materialRows: ResourceId[] | undefined;
+    if (materials !== undefined) {
+      const rows: ResourceId[] = [];
+      forEachDense(materials, 'instance materials', (value) => {
+        check(typeof value === 'string', 'Invalid instance material');
+        rows.push(value);
+      });
+      materialRows = rows;
+    }
+    updates.push({
+      batch,
+      offset,
+      ...(geometry === undefined ? {} : { geometry }),
+      ...(attributes === undefined ? {} : { attributes }),
+      ...(materialRows === undefined ? {} : { materials: materialRows }),
+    });
+  });
+  return updates;
 }
 
 export function validateInstancePatches(
@@ -460,7 +503,7 @@ export function validateInstancePatches(
         offset >= 0 &&
         Number.isSafeInteger(count) &&
         count > 0 &&
-        offset + count <= page.geometry.length / INSTANCE_STRIDE,
+        offset + count <= typedArrayLength(page.geometry) / INSTANCE_STRIDE,
       'Invalid instance patch range',
     );
     if (geometry !== undefined) {

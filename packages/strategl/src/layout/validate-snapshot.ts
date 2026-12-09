@@ -18,7 +18,7 @@ import {
   type PathSpanColumns,
   type SectionColumns,
 } from './columns.js';
-import { axisRange, boundary } from './grid.js';
+import { axisRange, boundary, groundAxisRange, local, type AxisRange } from './grid.js';
 import type { Point, SpatialFragment } from './model.js';
 import { pathParameter } from './path.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
@@ -274,6 +274,22 @@ interface PathCoverage {
   readonly lastCell: Float64Array;
 }
 
+interface GroundCoverage {
+  readonly u: AxisRange;
+  readonly v: AxisRange;
+  nextU: number;
+  nextV: number;
+}
+
+interface GeometryCell {
+  readonly u: number;
+  readonly v: number;
+  readonly minU: number;
+  readonly minV: number;
+  readonly maxU: number;
+  readonly maxV: number;
+}
+
 function validatePathSpans(
   columns: PathSpanColumns,
   pathCount: number,
@@ -326,9 +342,7 @@ function validatePathSpans(
 function validateSections(
   columns: SectionColumns,
   coverage: PathCoverage,
-  origin: Point,
-  cellU: number,
-  cellV: number,
+  cell: GeometryCell,
   bounds: Float64Array,
   boundsOffset: number,
 ): void {
@@ -352,19 +366,16 @@ function validateSections(
     const start = horizontal ? spans.startU[span]! : spans.startV[span]!;
     const end = horizontal ? spans.endU[span]! : spans.endV[span]!;
     const fixed = horizontal ? spans.startV[span]! : spans.startU[span]!;
-    const axisOrigin = horizontal ? origin.u : origin.v;
-    const fixedOrigin = horizontal ? origin.v : origin.u;
-    const cell = horizontal ? cellU : cellV;
-    const fixedCell = horizontal ? cellV : cellU;
+    const movingCell = horizontal ? cell.u : cell.v;
     check(
-      cell === nextCell[span] &&
-        cell <= lastCell[span]! &&
-        fixed >= boundary(fixedOrigin, fixedCell) &&
-        fixed < boundary(fixedOrigin, fixedCell + 1),
+      movingCell === nextCell[span] &&
+        movingCell <= lastCell[span]! &&
+        fixed >= (horizontal ? cell.minV : cell.minU) &&
+        fixed < (horizontal ? cell.maxV : cell.maxU),
       'Invalid snapshot path section owner',
     );
-    const lo = Math.max(Math.min(start, end), boundary(axisOrigin, cell));
-    const hi = Math.min(Math.max(start, end), boundary(axisOrigin, cell + 1));
+    const lo = Math.max(Math.min(start, end), horizontal ? cell.minU : cell.minV);
+    const hi = Math.min(Math.max(start, end), horizontal ? cell.maxU : cell.maxV);
     const axis = horizontal ? 0 : 1;
     check(
       t0[row] === pathParameter(start, end, start < end ? lo : hi) &&
@@ -376,7 +387,7 @@ function validateSections(
         bounds[boundsOffset + 2] === 0,
       'Invalid snapshot path section coverage',
     );
-    nextCell[span] = cell + 1;
+    nextCell[span] = movingCell + 1;
   }
 }
 
@@ -385,20 +396,47 @@ function validatePathCoverage({ nextCell, lastCell }: PathCoverage): void {
     check(nextCell[i] === lastCell[i]! + 1, 'Missing snapshot path section');
   }
 }
-function validateGround(columns: GroundColumns, fragmentCount: number): void {
+
+function validateGround(
+  columns: GroundColumns,
+  coverage: readonly GroundCoverage[],
+  cell: GeometryCell,
+  bounds: Float64Array,
+  boundsOffset: number,
+): void {
   const { fragmentIndex, minU, minV, maxU, maxV } = columns;
   const count = typedArrayLength(fragmentIndex);
   for (let row = 0; row < count; row++) {
+    const expected = coverage[fragmentIndex[row]!];
     check(
-      fragmentIndex[row]! < fragmentCount &&
-        Number.isFinite(minU[row]) &&
-        Number.isFinite(minV[row]) &&
-        Number.isFinite(maxU[row]) &&
-        Number.isFinite(maxV[row]) &&
-        minU[row]! < maxU[row]! &&
-        minV[row]! < maxV[row]!,
-      'Invalid snapshot ground rectangle',
+      expected !== undefined &&
+        cell.u === expected.nextU &&
+        cell.v === expected.nextV &&
+        cell.u <= expected.u.last,
+      'Invalid snapshot ground rectangle owner',
     );
+    const loU = Math.max(cell.minU, expected.u.min);
+    const loV = Math.max(cell.minV, expected.v.min);
+    const hiU = Math.min(cell.maxU, expected.u.max);
+    const hiV = Math.min(cell.maxV, expected.v.max);
+    check(
+      minU[row] === local(loU, cell.minU) &&
+        minV[row] === local(loV, cell.minV) &&
+        maxU[row] === local(hiU, cell.minU) &&
+        maxV[row] === local(hiV, cell.minV) &&
+        bounds[boundsOffset]! <= Math.min(loU, cell.minU + minU[row]!) &&
+        bounds[boundsOffset + 1]! <= Math.min(loV, cell.minV + minV[row]!) &&
+        Math.max(hiU, cell.minU + maxU[row]!) <= bounds[boundsOffset + 3]! &&
+        Math.max(hiV, cell.minV + maxV[row]!) <= bounds[boundsOffset + 4]! &&
+        bounds[boundsOffset + 2] === 0,
+      'Invalid snapshot ground rectangle coverage',
+    );
+    if (expected.nextV < expected.v.last) {
+      expected.nextV++;
+    } else {
+      expected.nextU++;
+      expected.nextV = expected.v.first;
+    }
   }
 }
 
@@ -420,6 +458,8 @@ export function validateSceneSnapshot(
       geometryRevision >= 0,
     'Invalid scene snapshot header',
   );
+  const { u: gridU, v: gridV } = snapshot.origin;
+  const gridOrigin = { u: gridU, v: gridV };
   const slots = collectTargets ? new Map<string, number>() : null;
   const ids = collectTargets ? null : new Set<string>();
   const containerSlots = slots ?? new Map<string, number>();
@@ -466,6 +506,7 @@ export function validateSceneSnapshot(
   const fragmentLogicalSlots = new Int32Array(containerCount);
   const hostSlotsByContainer = new Int32Array(containerCount);
   const fragmentBoxes = collectTargets ? null : new Float64Array(containerCount * 4);
+  const groundCoverage: GroundCoverage[] = [];
   let matchedPrimary = 0;
   forEachDense(snapshot.fragments, 'snapshot fragments', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot fragment');
@@ -504,6 +545,9 @@ export function validateSceneSnapshot(
     }
     const maxU = f64AddUp(u, spanU);
     const maxV = f64AddUp(v, spanV);
+    const rangeU = groundAxisRange(gridU, u, u + spanU);
+    const rangeV = groundAxisRange(gridV, v, v + spanV);
+    groundCoverage.push({ u: rangeU, v: rangeV, nextU: rangeU.first, nextV: rangeV.first });
     primaryFragments[logicalSlot] = i;
     fragmentLogicalSlots[i] = logicalSlot;
     hostSlotsByContainer[logicalSlot] = hostSlot;
@@ -625,8 +669,6 @@ export function validateSceneSnapshot(
   };
   const cols = createObjectColumns();
   const checkedBuffers: ArrayBuffer[] = [];
-  const { u: gridU, v: gridV } = snapshot.origin;
-  const gridOrigin = { u: gridU, v: gridV };
   const corridorIds = snapshot.corridorIds;
   const edges = snapshot.edges;
   check(Array.isArray(corridorIds) && Array.isArray(edges), 'Invalid snapshot path metadata');
@@ -729,7 +771,6 @@ export function validateSceneSnapshot(
   const corridorCoverage = validatePathSpans(corridorSpans, corridorCount, false, gridOrigin);
   const edgeCoverage = validatePathSpans(edgeSpans, edgeCount, true, gridOrigin);
   for (let i = 0; i < chunkCount; i++) {
-    validateGround(groundTables[i]!, containerCount);
     const cellU = chunkCells[i * 2]!;
     const cellV = chunkCells[i * 2 + 1]!;
     const origin = chunkOrigins[i]!;
@@ -739,22 +780,31 @@ export function validateSceneSnapshot(
     );
     const corridors = corridorTables[i]!;
     const edges = edgeTables[i]!;
-    if (typedArrayLength(corridors.spanIndex) || typedArrayLength(edges.spanIndex)) {
+    const ground = groundTables[i]!;
+    if (
+      typedArrayLength(ground.fragmentIndex) ||
+      typedArrayLength(corridors.spanIndex) ||
+      typedArrayLength(edges.spanIndex)
+    ) {
+      const cell = {
+        u: cellU,
+        v: cellV,
+        minU: boundary(gridU, cellU),
+        minV: boundary(gridV, cellV),
+        maxU: boundary(gridU, cellU + 1),
+        maxV: boundary(gridV, cellV + 1),
+      };
       check(
-        origin[0] === boundary(gridOrigin.u, cellU) && origin[1] === boundary(gridOrigin.v, cellV),
-        'Invalid snapshot path chunk origin',
+        origin[0] === cell.minU && origin[1] === cell.minV,
+        'Invalid snapshot geometry chunk origin',
       );
-      validateSections(
-        corridors,
-        corridorCoverage,
-        gridOrigin,
-        cellU,
-        cellV,
-        allChunkBounds,
-        i * 6,
-      );
-      validateSections(edges, edgeCoverage, gridOrigin, cellU, cellV, allChunkBounds, i * 6);
+      validateGround(ground, groundCoverage, cell, allChunkBounds, i * 6);
+      validateSections(corridors, corridorCoverage, cell, allChunkBounds, i * 6);
+      validateSections(edges, edgeCoverage, cell, allChunkBounds, i * 6);
     }
+  }
+  for (const { nextU, u } of groundCoverage) {
+    check(nextU === u.last + 1, 'Missing snapshot ground rectangle');
   }
   validatePathCoverage(corridorCoverage);
   validatePathCoverage(edgeCoverage);

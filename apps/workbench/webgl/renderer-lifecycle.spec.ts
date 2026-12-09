@@ -23,8 +23,21 @@ test('restores current descriptors after real context loss', async ({ page }) =>
     await lostEvent;
     lab.reset();
     const lost = { state: backend.state, drew: backend.draw(lab.frame(camera, ['editable'])) };
+    let reads = 0;
     backend.patchInstances('editable', [
-      { batch: 0, offset: 0, attributes: new Float32Array([0, 0, 1, 0]) },
+      {
+        batch: 0,
+        offset: 0,
+        get attributes() {
+          if (++reads === 1) {
+            backend.setChunk('editable', {
+              ...lab.chunk([lab.volume([-2, -1, 0, 2, 2, 1], [0, 1, 0, 0])]),
+              geometryRevision: 1,
+            });
+          }
+          return new Float32Array([0, 0, 1, 0]);
+        },
+      },
     ]);
     backend.setChunk('removable', null);
     const lostWrites = lab.trace.writes.length;
@@ -35,7 +48,7 @@ test('restores current descriptors after real context loss', async ({ page }) =>
     await new Promise(requestAnimationFrame);
     ext.restoreContext();
     await restoredEvent;
-    return { before, lost, lostWrites };
+    return { before, lost, lostWrites, reads };
   });
   expect(result).toEqual({
     before: [
@@ -44,6 +57,7 @@ test('restores current descriptors after real context loss', async ({ page }) =>
     ],
     lost: { state: 'lost', drew: false },
     lostWrites: 0,
+    reads: 1,
   });
   await expect.poll(() => page.evaluate(() => window.renderLab.backend.state)).toBe('ready');
   const recovered = await page.evaluate(() => {
