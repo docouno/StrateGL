@@ -1,6 +1,21 @@
 import { expect, test } from '@playwright/test';
 import { rendered, runtimePage } from './runtime-fixture.js';
 
+test('preserves the first automatic fit through an empty loading scene', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.host.style.display = 'none';
+    const engine = lab.mount({ scene: lab.layout.packScene(lab.scene(1_000_000, 1)) });
+    const empty = { ...lab.scene(0, 0), containers: [], fragments: [] };
+    engine.setScene(lab.layout.packScene(empty));
+    engine.setScene(lab.layout.packScene(lab.scene(1_000_000, 2)));
+    lab.host.style.removeProperty('display');
+  });
+  await rendered(page);
+  expect(await page.evaluate(() => window.runtimeLab.engine.getStats().visibleInstances)).toBe(2);
+});
+
 test('preserves the camera when reading a fit option disposes the engine', async ({ page }) => {
   await runtimePage(page);
   await page.evaluate(() => {

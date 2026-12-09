@@ -17,9 +17,11 @@ import {
   checkRevision,
   chunkBounds,
   prepareAtlas,
-  prepareChunk,
   prepareTemplate,
+  readChunk,
   readInstancePatches,
+  readPolylines,
+  validateChunk,
   validateInstancePatches,
 } from './descriptors.js';
 import { WebGLRenderer } from './webgl-renderer.js';
@@ -170,7 +172,7 @@ function createBackend(
   }
 
   function fail(cause: unknown): void {
-    if (context.isContextLost()) {
+    if (!canUpdate() || context.isContextLost()) {
       return;
     }
     releaseRenderer();
@@ -360,6 +362,9 @@ function createBackend(
         return;
       }
       const template = source && prepareTemplate(source);
+      if (!canUpdate()) {
+        return;
+      }
       const bounds = new Map<ChunkData, ChunkData['bounds']>();
       if (templates.has(id)) {
         for (const chunk of chunks.values()) {
@@ -387,6 +392,9 @@ function createBackend(
         return;
       }
       const next = source && prepareAtlas(source);
+      if (!canUpdate()) {
+        return;
+      }
       for (const chunk of chunks.values()) {
         for (const { material } of chunk.source.volumes ?? []) {
           if (typeof material === 'string') {
@@ -429,12 +437,17 @@ function createBackend(
       }
       checkRevision(geometryRevision);
       check(preview === undefined || typeof preview === 'boolean', 'Invalid preview flag');
+      if (chunks.get(id)?.source.geometryRevision === geometryRevision) {
+        return;
+      }
+      const prepared = readChunk(source, geometryRevision);
       const previous = chunks.get(id);
-      if (previous?.source.geometryRevision === geometryRevision) {
+      if (!canUpdate() || previous?.source.geometryRevision === geometryRevision) {
         return;
       }
       const chunk = {
-        ...prepareChunk(source, templates, atlas),
+        source: prepared,
+        bounds: validateChunk(prepared, templates, atlas),
         preview: preview ?? previous?.preview ?? false,
       };
       chunks.set(id, chunk);
@@ -468,9 +481,10 @@ function createBackend(
         }
         return;
       }
-      const { revision, dynamic, polylines } = overlay;
+      const { revision, dynamic } = overlay;
       checkRevision(revision);
       check(dynamic === undefined || typeof dynamic === 'boolean', 'Invalid overlay usage');
+      const polylines = readPolylines(overlay.polylines);
       checkLines(polylines);
       if (!canUpdate()) {
         return;
@@ -509,15 +523,19 @@ function createBackend(
           checkView(view);
         }
       }
+      const active = renderer;
+      if (state !== 'ready' || !active || context.isContextLost()) {
+        return false;
+      }
       try {
-        renderer.draw(frame, chunks);
-        if (context.isContextLost()) {
+        active.draw(frame, chunks);
+        if (renderer !== active || context.isContextLost()) {
           return false;
         }
         chunkUploads = pendingChunkUploads;
         previewChunkUploads = pendingPreviewUploads;
-        attributeUploadBytes = renderer.attributeUploadBytes;
-        pendingChunkUploads = pendingPreviewUploads = renderer.attributeUploadBytes = 0;
+        attributeUploadBytes = active.attributeUploadBytes;
+        pendingChunkUploads = pendingPreviewUploads = active.attributeUploadBytes = 0;
         return true;
       } catch (cause) {
         fail(cause);

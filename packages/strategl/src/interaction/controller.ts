@@ -285,7 +285,7 @@ function knownId(index: TargetIndex, id: string | null): string | null {
 }
 
 interface ListenerEntry {
-  readonly listener: () => void;
+  listener: (() => void) | undefined;
 }
 
 function createUnsubscribe(listeners: Set<ListenerEntry>, entry: ListenerEntry): () => void {
@@ -303,14 +303,14 @@ function createUnsubscribe(listeners: Set<ListenerEntry>, entry: ListenerEntry):
 export function createInteractionController(
   options: InteractionControllerOptions,
 ): InteractionController {
-  return createInteractionControllerWithLifetime(options, () => true);
+  return createInteractionControllerWithLifetime(options, () => true).controller;
 }
 
 export function createInteractionControllerWithLifetime(
   options: InteractionControllerOptions,
   isLive: () => boolean,
   isHitCurrent = () => true,
-): InteractionController {
+): { controller: InteractionController; clearListeners: () => void } {
   check(isPlainObject(options), 'Expected interaction controller options');
   const invalidate = own(options, 'invalidate');
   const onHoverChange = own(options, 'onHoverChange');
@@ -432,11 +432,11 @@ export function createInteractionControllerWithLifetime(
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
           if (listeners.size === 1) {
-            runDrained(listeners.values().next().value!.listener);
+            runDrained(listeners.values().next().value!.listener!);
           } else if (listeners.size > 1) {
             for (const entry of [...listeners]) {
               if (listeners.has(entry)) {
-                runDrained(entry.listener);
+                runDrained(entry.listener!);
               }
             }
           }
@@ -771,5 +771,14 @@ export function createInteractionControllerWithLifetime(
   };
   registerControllerIndex(controller, () => index);
   highlightListeners.set(controller, overlayListeners);
-  return controller;
+  return {
+    controller,
+    clearListeners() {
+      for (const entry of listeners) {
+        entry.listener = undefined;
+      }
+      listeners.clear();
+      overlayListeners.clear();
+    },
+  };
 }

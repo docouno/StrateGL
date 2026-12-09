@@ -537,17 +537,51 @@ test('rejects invalid resource changes before replacing active registrations', a
     } catch (error) {
       staleTemplateRejected = error instanceof RangeError;
     }
+    backend.setTemplate('batch-template', lab.box());
+    let batchReads = 0;
+    let nestedTemplateRejected = false;
+    const batch = chunk.volumes![0]!;
+    try {
+      backend.setChunk('stale-batch', {
+        ...chunk,
+        volumes: [
+          {
+            ...batch,
+            template: 'batch-template',
+            get attributes() {
+              if (++batchReads === 1) {
+                backend.setTemplate('batch-template', null);
+              }
+              return batch.attributes;
+            },
+          },
+        ],
+      });
+    } catch (error) {
+      nestedTemplateRejected = error instanceof RangeError;
+    }
     const drew = backend.draw(frame);
     const pixel = lab.pixel(64, 64);
     backend.setChunk('known', null);
     backend.setMaterialAtlas(null);
     backend.setTemplate('box', null);
-    return { rejected, mutationCalls, staleTemplateRejected, drew, pixel, state: backend.state };
+    return {
+      rejected,
+      mutationCalls,
+      staleTemplateRejected,
+      batchReads,
+      nestedTemplateRejected,
+      drew,
+      pixel,
+      state: backend.state,
+    };
   });
   expect(proof).toEqual({
     rejected: [true, true, true, true, true, true],
     mutationCalls: 0,
     staleTemplateRejected: true,
+    batchReads: 1,
+    nestedTemplateRejected: true,
     drew: true,
     pixel: [255, 0, 0, 255],
     state: 'ready',

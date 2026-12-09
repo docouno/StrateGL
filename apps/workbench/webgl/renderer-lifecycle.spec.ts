@@ -1,6 +1,36 @@
 import { expect, test } from '@playwright/test';
 import { mountRenderer } from './renderer-fixture.js';
 
+test('keeps disposal terminal when reading a frame window closes the backend', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { backend } = lab;
+    await lab.ready;
+    const drew = backend.draw({
+      ...lab.frame(lab.camera('plan', 32), []),
+      get views() {
+        backend.dispose();
+        return [];
+      },
+    });
+    return {
+      drew,
+      state: backend.state,
+      error: backend.error,
+      states: lab.states,
+      contextLost: lab.gl.isContextLost(),
+    };
+  });
+  expect(proof).toEqual({
+    drew: false,
+    state: 'disposed',
+    error: null,
+    states: ['ready', 'disposed'],
+    contextLost: false,
+  });
+});
+
 test('restores current descriptors after real context loss', async ({ page }) => {
   await mountRenderer(page);
   const result = await page.evaluate(async () => {

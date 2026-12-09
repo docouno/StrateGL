@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildSpatialIndex, packScene, type PlacedScene } from '../src/layout.js';
+import { buildSpatialIndex, getTransferList, packScene, type PlacedScene } from '../src/layout.js';
 import { sectionColumns } from '../src/layout/columns.js';
 import { prepareDecorations, prepareGround } from '../src/runtime/ground.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -35,6 +35,13 @@ function fieldScene(): PlacedScene {
 }
 
 describe('runtime ground preparation', () => {
+  it('rejects a transferred port detached from its owning face', () => {
+    const packed = packScene(sampleScene());
+    const received = structuredClone(packed, { transfer: getTransferList(packed) });
+    Reflect.set(received.landmarks[0]!.ports[0]!, 'u', 9);
+    expect(() => buildSpatialIndex(received)).toThrow('Invalid coordinates or side of port b/far');
+  });
+
   it('clips the field and the authored perimeter separately', () => {
     const snapshot = packScene(fieldScene());
     const getGround = (u: number, v: number) =>
@@ -112,15 +119,17 @@ describe('runtime ground preparation', () => {
     const snapshot = packScene(sampleScene());
     const noPorts = snapshot.chunks.find(({ nodes }) => nodes.entityIndex.length > 0)!;
     const raised = snapshot.chunks.find(({ landmarks }) => landmarks.entityIndex.length > 0)!;
+    const portTops = new Float64Array(1);
     expect(
-      prepareDecorations(snapshot, noPorts, world, 0, 1).overlay.polylines.map(
+      prepareDecorations(snapshot, noPorts, world, 0, 1, portTops).polylines.map(
         ({ color }) => color,
       ),
     ).toEqual(['outline']);
-    const lines = prepareDecorations(snapshot, raised, world, 0, 1).overlay.polylines;
+    const lines = prepareDecorations(snapshot, raised, world, 0, 1, portTops).polylines;
     expect(lines.map(({ color }) => color)).toEqual(['outline', 'contact']);
     expect(lines[0]!.segments[2]).toBe(2);
     expect(lines[1]!.segments[2]).toBe(2 + 1 / 64);
+    expect(portTops[0]).toBe(2 + 1 / 64);
     expect(lines[1]!.segments[0]).toBe(18 + Prisms.field.contact.radiusWorld);
     expect(lines[1]!.segments[1]).toBe(16);
   });

@@ -1,7 +1,7 @@
 import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { boundary } from '../layout/grid.js';
 import type { Point } from '../layout/model.js';
-import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
+import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { CompiledWorldPack, WorldFieldStyle } from '../world/types.js';
@@ -269,17 +269,10 @@ export function prepareDecorations(
   world: CompiledWorldPack,
   first: number,
   end: number,
-): { overlay: RenderOverlay; bounds: Bounds } {
+  portTops: Float64Array,
+): RenderOverlay {
   const field = world.fieldStyle({ mode: 'isometric' });
   const out = { outline: [], contact: [] };
-  const originU = chunk.origin[0]!;
-  const originV = chunk.origin[1]!;
-  let minU = Infinity;
-  let minV = Infinity;
-  let minZ = Infinity;
-  let maxU = -Infinity;
-  let maxV = -Infinity;
-  let maxHeightZ = -Infinity;
   let offset = 0;
   for (const kind of ['nodes', 'landmarks'] as const) {
     const columns = chunk[kind];
@@ -290,12 +283,12 @@ export function prepareDecorations(
       const z = columns.baseZ[row]!;
       const spanU = columns.spanU[row]!;
       const spanV = columns.spanV[row]!;
-      minU = Math.min(minU, u);
-      minV = Math.min(minV, v);
-      minZ = Math.min(minZ, z);
-      maxU = Math.max(maxU, u + spanU);
-      maxV = Math.max(maxV, v + spanV);
-      maxHeightZ = Math.max(maxHeightZ, z + columns.heightEnvelope[row]!);
+      const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
+      let top = z;
+      for (const port of ports) {
+        top = Math.max(top, z + port.z);
+      }
+      portTops[offset + row] = top;
       appendObjectDecor(
         out,
         {
@@ -303,7 +296,7 @@ export function prepareDecorations(
           v,
           z,
           footprint: [spanU, spanV],
-          ports: snapshot[kind][columns.entityIndex[row]!]!.ports,
+          ports,
         },
         'isometric',
         field.contact.radiusWorld,
@@ -312,17 +305,7 @@ export function prepareDecorations(
     }
     offset += columns.entityIndex.length;
   }
-  return {
-    overlay: { revision: 0, polylines: objectDecorBatches(out, field) },
-    bounds: {
-      minU: originU + minU,
-      minV: originV + minV,
-      minZ,
-      maxU: originU + maxU,
-      maxV: originV + maxV,
-      maxHeightZ,
-    },
-  };
+  return { revision: 0, polylines: objectDecorBatches(out, field) };
 }
 
 /** Conservative screen-space reach outside a chunk's structural bounds. */

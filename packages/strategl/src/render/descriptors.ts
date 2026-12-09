@@ -65,9 +65,10 @@ function emptyBounds(): VolumeBounds {
   };
 }
 
-function checkArray(array: ArrayLike<number>, stride: number, label: string): void {
-  check(array.length % stride === 0, `Invalid ${label} stride`);
-  for (let i = 0; i < array.length; i++) {
+function checkArray(array: Float32Array | Float64Array, stride: number, label: string): void {
+  const length = typedArrayLength(array);
+  check(length % stride === 0, `Invalid ${label} stride`);
+  for (let i = 0; i < length; i++) {
     check(Number.isFinite(array[i]), `Non-finite ${label} value`);
   }
 }
@@ -89,6 +90,14 @@ function checkPaint(color: SrgbColor | RenderPaletteRole): void {
   ) {
     checkColor(color);
   }
+}
+
+function readPaint(color: SrgbColor | RenderPaletteRole): SrgbColor | RenderPaletteRole {
+  if (typeof color === 'string') {
+    return color;
+  }
+  check(Array.isArray(color) && color.length === 4, 'Expected sRGB RGBA color tuple');
+  return [color[0], color[1], color[2], color[3]];
 }
 
 export function checkRevision(revision: number): void {
@@ -125,7 +134,7 @@ export function prepareTemplate(source: VolumeTemplate): TemplateData {
       'Expected a nonzero template normal and UV within [0,1]',
     );
   }
-  return { source, bounds };
+  return { source: { vertices, indices }, bounds };
 }
 
 export function prepareAtlas(source: MaterialAtlas): AtlasData {
@@ -167,19 +176,30 @@ export function prepareAtlas(source: MaterialAtlas): AtlasData {
       (y + h - 0.5) / height,
     ]);
   }
-  return { source, uvRegions };
+  return { source: { width, height, albedo, masks, materials: regions }, uvRegions };
 }
 
 function checkGround(batch: GroundBatch): void {
   checkPaint(batch.color);
   check(isTypedArray(batch.rectangles, 'Float32Array'), 'Expected Float32 ground rectangles');
   checkArray(batch.rectangles, GROUND_STRIDE, 'ground rectangle');
-  for (let i = 0; i < batch.rectangles.length; i += GROUND_STRIDE) {
+  const length = typedArrayLength(batch.rectangles);
+  for (let i = 0; i < length; i += GROUND_STRIDE) {
     check(
       batch.rectangles[i + 2]! > 0 && batch.rectangles[i + 3]! > 0,
       'Invalid ground dimensions',
     );
   }
+}
+
+export function readPolylines(batches: readonly PolylineBatch[]): PolylineBatch[] {
+  return batches.map(({ segments, width, widthUnit, color, dash }) => ({
+    segments,
+    width,
+    widthUnit,
+    color: readPaint(color),
+    ...(dash === undefined ? {} : { dash: { onCss: dash.onCss, offCss: dash.offCss } }),
+  }));
 }
 
 export function checkLines(batches: readonly PolylineBatch[]): void {
@@ -201,7 +221,8 @@ export function checkLines(batches: readonly PolylineBatch[]): void {
         'Invalid dash pattern',
       );
     }
-    for (let i = 0; i < segments.length; i += SEGMENT_STRIDE) {
+    const length = typedArrayLength(segments);
+    for (let i = 0; i < length; i += SEGMENT_STRIDE) {
       const prefix = segments[i + 12]!;
       const from = segments[i + 13]!;
       const to = segments[i + 14]!;
@@ -385,7 +406,7 @@ export function chunkBounds(
     }
     const geometry = getVolumeBounds(batch.geometry, template.bounds, batch.bounds !== undefined);
     const extent = batch.bounds === undefined ? geometry : checkEnvelope(geometry, batch.bounds);
-    if (batch.geometry.length === 0) {
+    if (typedArrayLength(batch.geometry) === 0) {
       continue;
     }
     bounds.minU = Math.min(bounds.minU, extent.minU);
@@ -410,32 +431,49 @@ export function validateChunk(
   checkLines(source.polylines ?? []);
   const bounds = chunkBounds(source, templates);
   for (const batch of source.volumes ?? []) {
-    const count = batch.geometry.length / INSTANCE_STRIDE;
+    const count = typedArrayLength(batch.geometry) / INSTANCE_STRIDE;
     checkVolumeMaterials(batch.material, count, atlas);
     checkVolumeAttributes(batch.attributes, count);
   }
   return bounds;
 }
 
-export function prepareChunk(
-  source: RenderChunk,
-  templates: ReadonlyMap<ResourceId, TemplateData>,
-  atlas: AtlasData | null,
-): ChunkData {
-  const bounds = validateChunk(source, templates, atlas);
-  const volumes = source.volumes?.map((batch) => {
-    if (!batch.bounds) {
-      return { ...batch, attributes: batch.attributes.slice() };
-    }
-    return {
-      ...batch,
-      bounds: { ...batch.bounds },
-      material: typeof batch.material === 'string' ? batch.material : [...batch.material],
-      geometry: batch.geometry.slice(),
-      attributes: batch.attributes.slice(),
-    };
-  });
-  return { source: volumes ? { ...source, volumes } : source, bounds };
+export function readChunk(source: RenderChunk, geometryRevision: number): RenderChunk {
+  const { originU, originV, ground, polylines, volumes } = source;
+  return {
+    originU,
+    originV,
+    geometryRevision,
+    ...(ground === undefined
+      ? {}
+      : {
+          ground: ground.map(({ rectangles, color }) => ({ rectangles, color: readPaint(color) })),
+        }),
+    ...(polylines === undefined ? {} : { polylines: readPolylines(polylines) }),
+    ...(volumes === undefined
+      ? {}
+      : {
+          volumes: volumes.map(({ template, geometry, attributes, material, bounds }) => {
+            check(
+              isTypedArray(attributes, 'Float32Array') &&
+                isAttachedArrayBuffer(typedArrayBuffer(attributes)),
+              'Expected Float32 instance attributes',
+            );
+            check(
+              isTypedArray(geometry, 'Float64Array') &&
+                isAttachedArrayBuffer(typedArrayBuffer(geometry)),
+              'Expected Float64 instance geometry',
+            );
+            return {
+              template,
+              geometry: bounds === undefined ? geometry : new Float64Array(geometry),
+              attributes: new Float32Array(attributes),
+              material: typeof material === 'string' ? material : [...material],
+              ...(bounds === undefined ? {} : { bounds: { ...bounds } }),
+            };
+          }),
+        }),
+  };
 }
 
 export function instancePatchLength({ geometry, attributes, materials }: InstancePatch): number {

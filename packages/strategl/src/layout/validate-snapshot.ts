@@ -20,10 +20,11 @@ import {
   type SectionColumns,
 } from './columns.js';
 import { axisRange, boundary, groundAxisRange, local, type AxisRange } from './grid.js';
-import type { Point, SpatialFragment } from './model.js';
+import type { Point, Port, SpatialFragment } from './model.js';
 import { pathParameter } from './path.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
 import { SNAPSHOT_VERSION, type Bounds, type Chunk, type SceneSnapshot } from './snapshot.js';
+import { indexPorts } from './validation.js';
 
 export type MutableBounds = { -readonly [K in keyof Bounds]: Bounds[K] };
 
@@ -175,10 +176,16 @@ function pushTableBuffers(
   );
 }
 
+interface SnapshotPorts {
+  readonly id: string;
+  readonly ports: readonly Port[];
+}
+
 function validateColumnRows(
   cols: ObjectColumns,
   count: number,
   entityContainerSlots: readonly number[],
+  entityPorts: ReadonlyMap<number, SnapshotPorts>,
   fragmentLogicalSlots: Int32Array,
   marked: Uint8Array,
   ou: number,
@@ -239,6 +246,16 @@ function validateColumnRows(
         (height === 0 || Math.fround(maxZ) > z),
       'Invalid snapshot object bounds',
     );
+    const authored = entityPorts.get(entityIndex);
+    if (authored) {
+      indexPorts(authored.ports, spanU, spanV, authored.id);
+      for (const port of authored.ports) {
+        check(
+          Math.fround(port.z) <= height && z + port.z <= boundMaxZ,
+          'Invalid snapshot port height',
+        );
+      }
+    }
     const groupedMaxU = ou + f64AddUp(u, spanU);
     const groupedMaxV = ov + f64AddUp(v, spanV);
     const localMaxZ = f64AddUp(z, height);
@@ -546,6 +563,10 @@ export function validateSceneSnapshot(
     }
     const maxU = f64AddUp(u, spanU);
     const maxV = f64AddUp(v, spanV);
+    const ports = (raw as unknown as SpatialFragment).ports;
+    if (ports !== undefined) {
+      indexPorts(ports, spanU, spanV, id);
+    }
     const rangeU = groundAxisRange(gridU, u, u + spanU);
     const rangeV = groundAxisRange(gridV, v, v + spanV);
     groundCoverage.push({ u: rangeU, v: rangeV, nextU: rangeU.first, nextV: rangeV.first });
@@ -584,7 +605,11 @@ export function validateSceneSnapshot(
     }
   }
 
-  function validateEntity(raw: unknown, outSlots: number[]): Record<string, unknown> {
+  function validateEntity(
+    raw: unknown,
+    outSlots: number[],
+    outPorts: Map<number, SnapshotPorts>,
+  ): Record<string, unknown> {
     check(isPlainObject(raw), 'Invalid snapshot entity');
     const id = readId(raw.id);
     const attributes = raw.attributes;
@@ -595,6 +620,17 @@ export function validateSceneSnapshot(
         'Invalid snapshot attribute value',
       );
       checkAttribute(key, value);
+    }
+    const ports = raw.ports;
+    check(Array.isArray(ports), 'Invalid snapshot port list');
+    if (ports.length > 0) {
+      const values: Port[] = [];
+      forEachDense(ports, 'snapshot ports', (port) => {
+        check(isPlainObject(port), 'Invalid snapshot port');
+        const { id, side, u, v, z } = port as unknown as Port;
+        values.push({ id, side, u, v, z });
+      });
+      outPorts.set(outSlots.length, { id, ports: values });
     }
     if (slots !== null) {
       const prevSize = slots.size;
@@ -623,12 +659,14 @@ export function validateSceneSnapshot(
     return raw;
   }
   const nodeContainerSlots: number[] = [];
+  const nodePorts = new Map<number, SnapshotPorts>();
   forEachDense(snapshot.nodes, 'snapshot nodes', (raw) => {
-    validateEntity(raw, nodeContainerSlots);
+    validateEntity(raw, nodeContainerSlots, nodePorts);
   });
   const landmarkContainerSlots: number[] = [];
+  const landmarkPorts = new Map<number, SnapshotPorts>();
   forEachDense(snapshot.landmarks, 'snapshot landmarks', (raw) => {
-    const entity = validateEntity(raw, landmarkContainerSlots);
+    const entity = validateEntity(raw, landmarkContainerSlots, landmarkPorts);
     readId(entity.kind);
   });
   if (slots === null) {
@@ -833,6 +871,7 @@ export function validateSceneSnapshot(
         nodeCols,
         chunkNodeCounts[i]!,
         nodeContainerSlots,
+        nodePorts,
         fragmentLogicalSlots,
         seenNodes,
         ou,
@@ -850,6 +889,7 @@ export function validateSceneSnapshot(
         landmarkCols,
         chunkLandmarkCounts[i]!,
         landmarkContainerSlots,
+        landmarkPorts,
         fragmentLogicalSlots,
         seenLandmarks,
         ou,

@@ -71,9 +71,14 @@ test('omits decoration pages outside the view when their fragment is still visib
         ...node,
         ports: [{ id: 'right', side: 'uMax', u: 1, v: 0.5, z: 0 }],
       })),
+      placements: input.placements.map((placement, row) => ({
+        ...placement,
+        u: row % 2 ? 14 : 0,
+        v: 6,
+      })),
     });
     const engine = lab.mount({ scene: snapshot, viewMode: 'plan' });
-    engine.flyTo({ centerU: 15.5, centerV: 15.5, zoom: 2500 }, 0);
+    engine.flyTo({ centerU: 7.5, centerV: 6.5, zoom: 2500 }, 0);
   });
   await rendered(page);
   const proof = await page.evaluate(() => {
@@ -88,6 +93,49 @@ test('omits decoration pages outside the view when their fragment is still visib
   expect(proof.volumeDraws).toBe(0);
   expect(proof.rows).toBeGreaterThan(0);
   expect(proof.rows).toBeLessThan(32);
+});
+
+test('culls contact rings using the authored port height', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const { Prisms } = lab.api;
+    const height = 100_000_003;
+    const input = lab.scene(0, 1);
+    const snapshot = lab.layout.packScene({
+      ...input,
+      nodes: [
+        {
+          ...input.nodes[0]!,
+          footprint: [2, 2],
+          ports: [{ id: 'raised', side: 'uMax', u: 2, v: 1, z: height }],
+        },
+      ],
+      placements: [{ ...input.placements[0]!, heightEnvelope: height }],
+    });
+    const engine = lab.mount({
+      scene: structuredClone(snapshot, { transfer: lab.layout.getTransferList(snapshot) }),
+      worldPack: {
+        ...Prisms,
+        palettes: { ...Prisms.palettes, dark: { ...Prisms.palettes.dark, contact: [0, 1, 0, 1] } },
+      },
+    });
+    const heightShift = Math.sqrt(1.5) * height;
+    engine.flyTo({ centerU: 3 - heightShift, centerV: 2 - heightShift, zoom: 400 }, 0);
+  });
+  await rendered(page);
+  const proof = await page.evaluate(() => {
+    const { engine, area } = window.runtimeLab;
+    const pixels = area(272, 162, 96, 96);
+    let green = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const channel = pixels[i + 1]!;
+      green += Number(channel >= 180 && channel > pixels[i]! + 30 && channel > pixels[i + 2]! + 30);
+    }
+    return { stats: engine.getStats(), green };
+  });
+  expect(proof.stats).toMatchObject({ visibleInstances: 0, detail: 'full', state: 'ready' });
+  expect(proof.green).toBeGreaterThan(30);
 });
 
 for (const dpr of [1, 2]) {

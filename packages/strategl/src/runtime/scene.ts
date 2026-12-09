@@ -6,7 +6,7 @@ import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import { checkLines, prepareAtlas, prepareTemplate, validateChunk } from '../render/descriptors.js';
-import type { CameraView, ViewportCamera } from '../viewport/camera.js';
+import type { CameraView } from '../viewport/camera.js';
 import { intersectsFrustum, upper } from '../viewport/geometry.js';
 import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
 import { prepareDecorations, prepareGround } from './ground.js';
@@ -22,6 +22,8 @@ import {
 } from './instances.js';
 
 const OBJECT_KINDS = ['nodes', 'landmarks'] as const;
+const SHOW_VOLUME = 1;
+const SHOW_DECOR = 2;
 
 function readAccents(snapshot: SceneSnapshot, input?: ReadonlyMap<string, string>) {
   const result = new Map<string, string>();
@@ -80,12 +82,11 @@ export interface SceneBinding {
   install(backend: RenderBackend): void;
   release(backend: RenderBackend): void;
   patch(backend: RenderBackend, id: string, key: string, value: Scalar): ScenePatch;
-  countVisible(camera: CameraView, chunks: readonly number[]): number;
+  countVisible(camera: CameraView, chunks: readonly number[], marginCss: number): number;
   append(
     chunkIndex: number,
-    camera: ViewportCamera,
+    mode: CameraView['mode'],
     detail: AssemblyDetail,
-    marginCss: number,
     out: string[],
     offset: number,
   ): number;
@@ -117,14 +118,18 @@ export function prepareScene(
       objectsById,
       (id, descriptor) => registrations.push({ id, chunk: descriptor }),
     );
+    const portTops = new Float64Array(
+      chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,
+    );
     const decor = pages.full.map((_, page) => {
       const first = page * INSTANCE_PAGE_SIZE;
-      const { overlay, bounds } = prepareDecorations(
+      const overlay = prepareDecorations(
         snapshot,
         chunk,
         world,
         first,
         first + INSTANCE_PAGE_SIZE,
+        portTops,
       );
       const id = prefix + ':decor:' + page;
       registrations.push({
@@ -136,9 +141,9 @@ export function prepareScene(
         },
         overlay,
       });
-      return { id, bounds };
+      return id;
     });
-    return { ground, pages, decor, visiblePages: new Uint8Array(pages.full.length) };
+    return { ground, pages, decor, portTops, visiblePages: new Uint8Array(pages.full.length) };
   });
 
   return {
@@ -191,16 +196,20 @@ export function prepareScene(
         visualChanged: updates.length > 0,
       };
     },
-    countVisible(camera: CameraView, chunks: readonly number[]) {
-      const planZoom = camera.mode === 'plan' ? camera.zoom : camera.zoom * 0.5;
+    countVisible(camera, chunks, marginCss) {
+      const { mode, centerU, centerV } = camera;
+      const planZoom = mode === 'plan' ? camera.zoom : camera.zoom * 0.5;
       const halfX = upper(camera.widthCss / 2 / planZoom);
       const halfY = upper(camera.heightCss / 2 / planZoom);
-      const diagonal = camera.mode === 'isometric' ? halfY + halfX / 2 : 0;
+      const diagonal = mode === 'isometric' ? halfY + halfX / 2 : 0;
+      const decorX = upper((camera.widthCss / 2 + marginCss) / planZoom);
+      const decorY = upper((camera.heightCss / 2 + marginCss) / planZoom);
+      const decorDiagonal = mode === 'isometric' ? decorY + decorX / 2 : 0;
       let count = 0;
       for (const index of chunks) {
         const chunk = snapshot.chunks[index]!;
         const { origin } = chunk;
-        const { visiblePages } = draw[index]!;
+        const { portTops, visiblePages } = draw[index]!;
         visiblePages.fill(0);
         let first = 0;
         for (const kind of OBJECT_KINDS) {
@@ -209,45 +218,71 @@ export function prepareScene(
             const u = columns.u[row]!;
             const v = columns.v[row]!;
             const z = columns.baseZ[row]!;
+            const minU = origin[0]! + u;
+            const minV = origin[1]! + v;
+            const maxU = origin[0]! + (u + columns.spanU[row]!);
+            const maxV = origin[1]! + (v + columns.spanV[row]!);
+            const ordinal = first + row;
+            const page = Math.floor(ordinal / INSTANCE_PAGE_SIZE);
+            let shown = visiblePages[page]!;
             if (
               intersectsFrustum(
-                camera.mode,
-                camera.centerU,
-                camera.centerV,
+                mode,
+                centerU,
+                centerV,
                 halfX,
                 halfY,
                 diagonal,
-                origin[0]! + u,
-                origin[1]! + v,
+                minU,
+                minV,
                 z,
-                origin[0]! + (u + columns.spanU[row]!),
-                origin[1]! + (v + columns.spanV[row]!),
+                maxU,
+                maxV,
                 z + columns.heightEnvelope[row]!,
               )
             ) {
               count++;
-              visiblePages[Math.floor((first + row) / INSTANCE_PAGE_SIZE)] = 1;
+              shown |= SHOW_VOLUME;
             }
+            if (
+              !(shown & SHOW_DECOR) &&
+              intersectsFrustum(
+                mode,
+                centerU,
+                centerV,
+                decorX,
+                decorY,
+                decorDiagonal,
+                minU,
+                minV,
+                z,
+                maxU,
+                maxV,
+                portTops[ordinal]!,
+              )
+            ) {
+              shown |= SHOW_DECOR;
+            }
+            visiblePages[page] = shown;
           }
           first += columns.entityIndex.length;
         }
       }
       return count;
     },
-    append(chunkIndex, camera, detail, marginCss, out, offset) {
+    append(chunkIndex, mode, detail, out, offset) {
       const chunk = draw[chunkIndex]!;
       out[offset++] = chunk.ground;
-      const pages = chunk.pages[camera.mode === 'plan' ? 'plan' : detail];
+      const pages = chunk.pages[mode === 'plan' ? 'plan' : detail];
       for (let i = 0; i < pages.length; i++) {
-        if (chunk.visiblePages[i]) {
+        if (chunk.visiblePages[i]! & SHOW_VOLUME) {
           out[offset++] = pages[i]!;
         }
       }
       if (detail === 'full') {
         for (let i = 0; i < chunk.decor.length; i++) {
-          const { id, bounds } = chunk.decor[i]!;
-          if (chunk.visiblePages[i] || camera.intersectsBounds(bounds, marginCss)) {
-            out[offset++] = id;
+          if (chunk.visiblePages[i]! & SHOW_DECOR) {
+            out[offset++] = chunk.decor[i]!;
           }
         }
       }

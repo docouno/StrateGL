@@ -131,7 +131,7 @@ export interface Engine {
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 type FrameStats = Omit<EngineStats, 'backend' | 'state' | 'error' | 'gpuRenderer' | 'idle'>;
 type Fit = {
-  readonly bounds: Bounds;
+  readonly bounds: Bounds | null;
   readonly options: Required<FitOptions>;
   readonly automatic: boolean;
 };
@@ -156,7 +156,7 @@ function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
 }
 
 export function mount(container: Surface, options: EngineOptions): Engine {
-  const view = container?.ownerDocument?.defaultView;
+  let view = container?.ownerDocument?.defaultView;
   check(
     view !== null && view !== undefined && container instanceof view.HTMLElement,
     'Expected an HTML mount container',
@@ -168,8 +168,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let theme = options.theme ?? 'dark';
   let monochrome = options.monochrome ?? false;
   let reducedMotion = options.reducedMotion ?? 'system';
-  const onFrame = options.onFrame;
-  const onStateChange = options.onStateChange;
+  let onFrame = options.onFrame;
+  let onStateChange = options.onStateChange;
   checkTheme(theme, monochrome);
   checkMotion(reducedMotion);
   check(onFrame === undefined || typeof onFrame === 'function', 'Invalid onFrame callback');
@@ -189,13 +189,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   surface.append(canvas);
   const lifecycle = new view.AbortController();
   const clock: FrameClock = {
-    now: () => view.performance.now(),
-    requestFrame: (fn) => view.requestAnimationFrame(fn),
-    cancelFrame: (id) => view.cancelAnimationFrame(id),
-    setTimer: (fn, delay) => view.setTimeout(fn, delay),
-    clearTimer: (id) => view.clearTimeout(id),
+    now: () => view!.performance.now(),
+    requestFrame: (fn) => view!.requestAnimationFrame(fn),
+    cancelFrame: (id) => view!.cancelAnimationFrame(id),
+    setTimer: (fn, delay) => view!.setTimeout(fn, delay),
+    clearTimer: (id) => view!.clearTimeout(id),
   };
 
+  let attachment: { container: Surface; surface: HTMLElement } | undefined;
   let disposed = false;
   let published = false;
   let backend: OwnedWebGL2Backend | null = null;
@@ -228,13 +229,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     invalidate,
     now: () => clock.now(),
   });
-  let controller: InteractionController | null = createInteractionControllerWithLifetime(
+  const interactionBinding = createInteractionControllerWithLifetime(
     { ...options.interaction, snapshot, invalidate },
     () => !disposed,
     canPick,
   );
+  let controller: InteractionController | null = interactionBinding.controller;
+  let clearListeners: (() => void) | undefined = interactionBinding.clearListeners;
   let fit: Fit | null = autoFit(scene.bounds);
-  const motion = view.matchMedia('(prefers-reduced-motion: reduce)');
+  let motion: MediaQueryList | null = view.matchMedia('(prefers-reduced-motion: reduce)');
   let resolution: MediaQueryList | undefined;
   const chunks: number[] = [];
   const drawIds: string[] = [];
@@ -310,15 +313,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (mutationDepth > 0) {
       stateNotification = state;
     } else {
-      onStateChange?.(state);
+      deliverState(state);
     }
+  }
+
+  function deliverState(state: RenderBackendState): void {
+    const observer = onStateChange;
+    if (state === 'disposed') {
+      onStateChange = undefined;
+    }
+    observer?.(state);
   }
 
   function flushStateNotification(): void {
     if (stateNotification !== undefined) {
       const state = stateNotification;
       stateNotification = undefined;
-      onStateChange?.(state);
+      deliverState(state);
     }
   }
 
@@ -334,14 +345,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function autoFit(bounds: Bounds | null): Fit | null {
-    return bounds && { bounds, options: { paddingCss: 8, durationMs: 0 }, automatic: true };
+  function autoFit(bounds: Bounds | null): Fit {
+    return { bounds, options: { paddingCss: 8, durationMs: 0 }, automatic: true };
   }
 
   function applyFit(): void {
-    if (fit && Math.min(camera.widthCss, camera.heightCss) > fit.options.paddingCss * 2) {
-      const current = fit;
-      camera.fitBounds(current.bounds, current.options);
+    if (fit?.bounds && Math.min(camera.widthCss, camera.heightCss) > fit.options.paddingCss * 2) {
+      camera.fitBounds(fit.bounds, fit.options);
       fit = null;
     }
   }
@@ -366,13 +376,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function applyMotion(): void {
-    camera.setReducedMotion(reducedMotion === 'system' ? motion.matches : reducedMotion);
+    camera.setReducedMotion(
+      reducedMotion === 'system' ? (motion?.matches ?? false) : reducedMotion,
+    );
   }
 
   function watchResolution(): void {
+    if (disposed || !view) {
+      return;
+    }
     resolution?.removeEventListener('change', watchResolution);
-    dpr = view!.devicePixelRatio || 1;
-    resolution = view!.matchMedia('(resolution: ' + dpr + 'dppx)');
+    dpr = view.devicePixelRatio || 1;
+    resolution = view.matchMedia('(resolution: ' + dpr + 'dppx)');
     resolution.addEventListener('change', watchResolution);
     invalidate();
   }
@@ -410,11 +425,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
       frustum.marginCss = strokeMarginCss(paint.style, camera, widthPx, heightPx);
       queryFrustumChunks(binding.index, camera, frustum);
-      const visible = binding.countVisible(camera, chunks);
+      const visible = binding.countVisible(camera, chunks, frustum.marginCss);
       const detail = chooseDetail(resetDetail ? 'full' : sample.detail, visible, pitch);
       let draws = 0;
       for (const index of chunks) {
-        draws = binding.append(index, camera, detail, frustum.marginCss, drawIds, draws);
+        draws = binding.append(index, camera.mode, detail, drawIds, draws);
         draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
       }
       drawIds.length = draws;
@@ -571,6 +586,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     accessibility = undefined;
     unsubscribe?.();
     unsubscribe = undefined;
+    clearListeners?.();
+    clearListeners = undefined;
     previews = undefined;
     highlights = undefined;
     if (scene) {
@@ -578,8 +595,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       scene = null;
     }
     controller = null;
-    mounted.delete(container);
-    surface.remove();
+    const attached = attachment;
+    attachment = undefined;
+    if (attached) {
+      mounted.delete(attached.container);
+      attached.surface.remove();
+    }
+    onFrame = undefined;
+    motion = null;
+    view = null;
+    fit = null;
+    chunks.length = drawIds.length = 0;
+    delete submission.views;
     const renderer = backend;
     terminalError = renderer?.error ?? null;
     backend = null;
@@ -763,6 +790,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   // before acquiring either one.
   check(!mounted.has(container), 'Container already has a mounted engine');
   check(!borrowed.has(snapshot), 'Scene is already mounted');
+  attachment = { container, surface };
   mounted.add(container);
   borrowed.add(snapshot);
   try {
