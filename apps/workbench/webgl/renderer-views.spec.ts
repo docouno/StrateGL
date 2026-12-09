@@ -45,13 +45,44 @@ test('validates resource IDs after capturing the main view and additional window
         return [card];
       },
     });
-    return { rejected, rejectedDraws, reads, drew, state: backend.state, error: backend.error };
+    let coerced = 0;
+    const channel = {
+      valueOf() {
+        coerced++;
+        return 0;
+      },
+    };
+    let invalidColorRejected = false;
+    try {
+      backend.draw({
+        ...frame,
+        chunks: ['card'],
+        background: [channel, 0, 0, 1] as unknown as SrgbColor,
+      });
+    } catch (error) {
+      invalidColorRejected = error instanceof RangeError;
+    }
+    const nextDraw = backend.draw({ ...frame, chunks: [] });
+    return {
+      rejected,
+      rejectedDraws,
+      reads,
+      drew,
+      invalidColorRejected,
+      coerced,
+      nextDraw,
+      state: backend.state,
+      error: backend.error,
+    };
   });
   expect(proof).toEqual({
     rejected: true,
     rejectedDraws: 0,
     reads: 1,
     drew: true,
+    invalidColorRejected: true,
+    coerced: 0,
+    nextDraw: true,
     state: 'ready',
     error: null,
   });

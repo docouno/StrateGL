@@ -548,7 +548,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       } else {
         discardPresentation();
         resetDetail = true;
-        fit = fit?.automatic ? autoFit(next.bounds) : null;
+        if (replacingSnapshot) {
+          fit = fit?.automatic ? autoFit(next.bounds) : null;
+        }
       }
       highlights!.dispose();
       highlights = nextHighlights;

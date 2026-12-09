@@ -1,6 +1,32 @@
 import { expect, test } from '@playwright/test';
 import { rendered, runtimePage } from './runtime-fixture.js';
 
+test('preserves a pending entity fit when updating the current snapshot accents', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const accepted = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.host.style.display = 'none';
+    const scene = lab.layout.packScene(lab.scene(1_000_000, 1));
+    const engine = lab.mount({ scene, viewMode: 'plan' });
+    const accepted = engine.flyToEntity('test-0', { paddingCss: 16, durationMs: 0 });
+    engine.setScene(scene, { containerAccents: new Map([['root', '#00ff00']]) });
+    lab.host.style.removeProperty('display');
+    return accepted;
+  });
+  expect(accepted).toBe(true);
+  await rendered(page);
+  const result = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    return {
+      visible: engine.getStats().visibleInstances,
+      center: engine.project(1_000_001.5, -999_998.5, 0, { x: 0, y: 0 }),
+    };
+  });
+  expect(result).toEqual({ visible: 1, center: { x: 320, y: 210 } });
+});
+
 test('preserves the first automatic fit through an empty loading scene', async ({ page }) => {
   await runtimePage(page);
   await page.evaluate(() => {
