@@ -69,50 +69,60 @@ for (const { name, hidden, width, height, bounds } of [
     width: 640,
     height: 420,
     bounds: [
-      { x: 250, y: 140 },
-      { x: 390, y: 280 },
+      { x: 130, y: 20 },
+      { x: 510, y: 400 },
     ],
   },
 ]) {
   test(`fits and updates the drawing buffer on ${name}`, async ({ page }) => {
     await runtimePage(page);
-    await page.evaluate(() => {
+    const submissions = await page.evaluateHandle(() => {
       const lab = window.runtimeLab;
-      lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+      const frames: { id: number; buffer: number[] }[] = [];
+      lab.mount({
+        scene: lab.layout.packScene(lab.scene()),
+        viewMode: 'plan',
+        onFrame(id) {
+          frames.push({ id, buffer: [lab.gl.drawingBufferWidth, lab.gl.drawingBufferHeight] });
+        },
+      });
+      return frames;
     });
     await rendered(page);
     const { accepted, frameId } = await page.evaluate(
-      ({ hidden, width, height }) => {
-        const { engine, host } = window.runtimeLab;
-        const { frameId } = engine.getStats();
-        Object.assign(host.style, {
-          display: hidden ? 'none' : '',
-          width: '200px',
-          height: '180px',
-        });
-        const accepted = engine.flyToEntity('test-0', { paddingCss: 20, durationMs: 0 });
-        Object.assign(host.style, { display: '', width: `${width}px`, height: `${height}px` });
-        return { accepted, frameId };
-      },
+      ({ hidden, width, height }) =>
+        new Promise<{ accepted: boolean; frameId: number }>((done) => {
+          setTimeout(() => {
+            const { engine, host } = window.runtimeLab;
+            const { frameId } = engine.getStats();
+            engine.setTheme('light');
+            Object.assign(host.style, {
+              display: hidden ? 'none' : '',
+              width: '200px',
+              height: '180px',
+            });
+            const accepted = engine.flyToEntity('test-0', { paddingCss: 20, durationMs: 0 });
+            Object.assign(host.style, { display: '', width: `${width}px`, height: `${height}px` });
+            done({ accepted, frameId });
+          });
+        }),
       { hidden, width, height },
     );
     expect(accepted).toBe(true);
     await rendered(page, frameId);
-    await expect
-      .poll(() =>
-        page.evaluate(() => {
-          const { engine, gl } = window.runtimeLab;
-          const { minU, minV, maxU, maxV } = engine.interaction.getTarget('test-0')!.bounds;
-          return {
-            bounds: [
-              engine.project(minU, minV, 0, { x: 0, y: 0 }),
-              engine.project(maxU, maxV, 0, { x: 0, y: 0 }),
-            ],
-            buffer: [gl.drawingBufferWidth, gl.drawingBufferHeight],
-          };
-        }),
-      )
-      .toEqual({ bounds, buffer: [width, height] });
+    const actual = await page.evaluate(async () => {
+      const { engine, ticks } = window.runtimeLab;
+      await ticks(4);
+      const { minU, minV, maxU, maxV } = engine.interaction.getTarget('test-0')!.bounds;
+      return [
+        engine.project(minU, minV, 0, { x: 0, y: 0 }),
+        engine.project(maxU, maxV, 0, { x: 0, y: 0 }),
+      ];
+    });
+    expect(actual).toEqual(bounds);
+    expect(
+      await submissions.evaluate((frames, after) => frames.filter(({ id }) => id > after), frameId),
+    ).toEqual([{ id: frameId + 1, buffer: [width, height] }]);
   });
 }
 
@@ -123,19 +133,128 @@ test('stops scheduling frames when a resized surface ends hidden after a fit', a
     lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
   });
   await rendered(page);
-  const requests = await page.evaluate(async () => {
+  const result = await page.evaluate(async () => {
     const lab = window.runtimeLab;
     const { engine, host } = lab;
-    Object.assign(host.style, { width: '200px', height: '180px' });
-    engine.flyToEntity('test-0', { paddingCss: 20, durationMs: 0 });
-    host.style.display = 'none';
+    const before = engine.getStats().frameId;
+    await new Promise<void>((done) => {
+      setTimeout(() => {
+        engine.setTheme('light');
+        Object.assign(host.style, { width: '200px', height: '180px' });
+        engine.flyToEntity('test-0', { paddingCss: 20, durationMs: 0 });
+        host.style.display = 'none';
+        done();
+      });
+    });
     await lab.ticks(4);
     lab.resetTrace();
     engine.panBy(1, 0);
     await lab.ticks(4);
-    return lab.trace.requests;
+    return { frames: engine.getStats().frameId - before, requests: lab.trace.requests };
   });
-  expect(requests).toBe(0);
+  expect(result).toEqual({ frames: 0, requests: 0 });
+});
+
+test('waits for padding to fit on a fractionally scaled host and avoids repeated draws', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    Object.assign(lab.host.style, {
+      width: '200px',
+      height: '180px',
+      transform: 'scale(1.3333333333, 1.2345644)',
+    });
+    lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+  });
+  await rendered(page);
+  const { frameId, earlyRequests } = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const { engine } = lab;
+    lab.resetTrace();
+    const { frameId } = engine.getStats();
+    engine.flyToEntity('test-0', { paddingCss: 90, durationMs: 0 });
+    await lab.ticks(4);
+    const earlyRequests = lab.trace.requests;
+    lab.host.style.height = '240px';
+    return { frameId, earlyRequests };
+  });
+  expect(earlyRequests).toBe(0);
+  await rendered(page, frameId);
+  const result = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const { engine } = lab;
+    const topLeft = engine.project(1, 1, 0, { x: 0, y: 0 });
+    const bottomRight = engine.project(2, 2, 0, { x: 0, y: 0 });
+    lab.resetTrace();
+    engine.flyToEntity('test-0', { paddingCss: 90, durationMs: 0 });
+    await lab.ticks(4);
+    return {
+      topLeft,
+      bottomRight,
+      repeatedRequests: lab.trace.requests,
+    };
+  });
+  expect(result).toEqual({
+    topLeft: { x: 90, y: 110 },
+    bottomRight: { x: 110, y: 130 },
+    repeatedRequests: 0,
+  });
+});
+
+test('uses the resized box for the first automatic fit after an empty scene', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const empty = { ...lab.scene(0, 0), containers: [], fragments: [] };
+    lab.mount({ scene: lab.layout.packScene(empty), viewMode: 'plan' });
+  });
+  await rendered(page);
+  const frameId = await page.evaluate(() => {
+    const { engine, host, layout, scene } = window.runtimeLab;
+    const { frameId } = engine.getStats();
+    Object.assign(host.style, { display: 'none', width: '200px', height: '180px' });
+    engine.setScene(layout.packScene(scene(1_000_000, 2)));
+    host.style.removeProperty('display');
+    return frameId;
+  });
+  await rendered(page, frameId);
+  const result = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    return {
+      corner: engine.project(1_000_000, -1_000_000, 0, { x: 0, y: 0 }),
+      visible: engine.getStats().visibleInstances,
+    };
+  });
+  expect(result).toEqual({ corner: { x: 18, y: 8 }, visible: 2 });
+});
+
+test('resolves an entity fit against a scene installed while reading fit options', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const accepted = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.host.style.display = 'none';
+    const engine = lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+    const accepted = engine.flyToEntity('test-0', {
+      get paddingCss() {
+        engine.setScene(lab.layout.packScene(lab.scene(1_000_000, 1)));
+        return 20;
+      },
+      durationMs: 0,
+    });
+    lab.host.style.removeProperty('display');
+    return accepted;
+  });
+  expect(accepted).toBe(true);
+  await rendered(page);
+  expect(
+    await page.evaluate(() =>
+      window.runtimeLab.engine.project(1_000_001.5, -999_998.5, 0, { x: 0, y: 0 }),
+    ),
+  ).toEqual({ x: 320, y: 210 });
 });
 
 test('preserves the camera when reading a fit option disposes the engine', async ({ page }) => {

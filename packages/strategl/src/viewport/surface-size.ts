@@ -1,16 +1,23 @@
+function matchesObservedSize(measured: number, observed: number): boolean {
+  // CSSOM rounds transform coefficients. Ignore that roundoff below a layout step.
+  return Math.abs(measured - observed) <= Math.min(1 / 128, observed * 1e-5);
+}
+
 /** Observe the physical CSS border box, independently of visual transforms. */
 export function observeSurfaceSize(
   surface: HTMLElement,
   view: Window & typeof globalThis,
   signal: AbortSignal,
-  resize: (width: number, height: number) => void,
+  resize: (width: number, height: number, confirmed: boolean) => void,
 ): () => void {
   let horizontal = true;
-  let observedWidth: number | undefined;
-  let observedHeight: number | undefined;
+  let observedWidth = 0;
+  let observedHeight = 0;
+  let awaitingObservation = false;
   const path: Node[] = [];
 
   function observeBox(): void {
+    awaitingObservation = true;
     boxes.unobserve(surface);
     boxes.observe(surface, { box: 'border-box' });
   }
@@ -92,12 +99,18 @@ export function observeSurfaceSize(
     }
     const width = sx > 0 ? rect.width / sx : surface.offsetWidth;
     const height = sy > 0 ? rect.height / sy : surface.offsetHeight;
-    if (width !== observedWidth || height !== observedHeight) {
+    const matches =
+      matchesObservedSize(width, observedWidth) && matchesObservedSize(height, observedHeight);
+    if (!matches && !awaitingObservation) {
       // The box can revert to its last reported size before the next layout.
       // Observe it again so that return is delivered after this synchronous update.
       observeBox();
     }
-    resize(width, height);
+    resize(
+      matches ? observedWidth : width,
+      matches ? observedHeight : height,
+      !awaitingObservation,
+    );
   }
 
   const boxes = new view.ResizeObserver((entries) => {
@@ -105,11 +118,12 @@ export function observeSurfaceSize(
     if (signal.aborted || !size) {
       return;
     }
+    awaitingObservation = false;
     syncPath();
     horizontal = view.getComputedStyle(surface).writingMode.startsWith('horizontal');
     observedWidth = horizontal ? size.inlineSize : size.blockSize;
     observedHeight = horizontal ? size.blockSize : size.inlineSize;
-    resize(observedWidth, observedHeight);
+    resize(observedWidth, observedHeight, !awaitingObservation);
   });
 
   // ResizeObserver compares logical sizes. A writing-mode change can swap
@@ -140,6 +154,7 @@ export function observeSurfaceSize(
     },
     { once: true },
   );
+  observeBox();
   refreshSize();
   return refreshSize;
 }

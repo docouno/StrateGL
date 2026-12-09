@@ -31,7 +31,7 @@ The mount creates one focusable surface, a canvas and a virtual ARIA tree. It re
 
 ## Camera and interaction
 
-`panBy` and `zoomAt` use local CSS pixels, as does `project`. `flyTo` takes a world center and a zoom. `fitBounds` frames world bounds and `flyToEntity` frames an ID from the current scene. Both use the current CSS border box and wait while it is too small. The reduced-motion preference follows the window by default. Use `setReducedMotion(true)`, `false`, or `'system'` to choose another policy.
+`panBy` and `zoomAt` use local CSS pixels, as does `project`. `flyTo` takes a world center and a zoom. `fitBounds` frames world bounds and `flyToEntity` frames an ID from the current scene. Both wait for a confirmed CSS border box with enough room. If the surface size is changing, the next confirmed size determines the fit. The reduced-motion preference follows the window by default. Use `setReducedMotion(true)`, `false`, or `'system'` to choose another policy.
 
 Tap to select and Shift+tap to toggle. Drag to pan and pinch or scroll to zoom. Arrow keys pan, and `+` and `-` zoom. Shift+arrows, brackets, Home and End move the graph focus. Enter or Space selects the focused item, with Ctrl or Shift to toggle. Escape clears focus first and then selection. Hosts can supply controlled selection and hover independently and accept proposals with `engine.interaction.sync`. The [picking and focus guide](picking-and-focus.md) describes the event payloads and selection modes.
 

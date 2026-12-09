@@ -147,6 +147,13 @@ function checkMotion(value: ReducedMotion): void {
   check(value === 'system' || typeof value === 'boolean', 'Invalid reduced motion preference');
 }
 
+function readFitOptions(options: FitOptions = {}): Required<FitOptions> {
+  return {
+    paddingCss: nonnegative(options.paddingCss ?? 0, 'paddingCss'),
+    durationMs: nonnegative(options.durationMs ?? 240, 'durationMs'),
+  };
+}
+
 function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
   backend.setMaterialAtlas(world.atlas);
   for (const [id, template] of world.templates) {
@@ -203,6 +210,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let input: ReturnType<typeof attachRuntimeInput> | undefined;
   let accessibility: AccessibilityHandle | undefined;
   let refreshSurfaceSize: (() => void) | undefined;
+  let awaitingSurfaceSize = false;
   let unsubscribe: (() => void) | undefined;
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
@@ -283,7 +291,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function invalidate(): void {
-    if (backend?.state === 'ready' && !disposed && camera.widthCss > 0 && camera.heightCss > 0) {
+    if (
+      !awaitingSurfaceSize &&
+      backend?.state === 'ready' &&
+      !disposed &&
+      camera.widthCss > 0 &&
+      camera.heightCss > 0
+    ) {
       frameQueued = true;
       loop.invalidate();
     }
@@ -357,23 +371,29 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function requestFit(bounds: Bounds, options: FitOptions = {}): void {
+  function requestFit(bounds: Bounds, options: Required<FitOptions>): void {
     const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     readBounds(bounds, next);
-    const paddingCss = nonnegative(options.paddingCss ?? 0, 'paddingCss');
-    const durationMs = nonnegative(options.durationMs ?? 240, 'durationMs');
     active();
-    fit = { bounds: next, options: { paddingCss, durationMs }, automatic: false };
+    fit = { bounds: next, options, automatic: false };
     refreshSurfaceSize?.();
   }
 
-  function resize(width: number, height: number): void {
-    camera.resize(width, height);
+  function resize(width: number, height: number, confirmed: boolean): void {
+    const wasAwaiting = awaitingSurfaceSize;
+    awaitingSurfaceSize = !confirmed;
     if (!width || !height) {
       discardPresentation();
       continuous = false;
     }
+    if (!confirmed) {
+      return;
+    }
+    camera.resize(width, height);
     applyFit();
+    if (wasAwaiting) {
+      invalidate();
+    }
   }
 
   function applyMotion(): void {
@@ -400,6 +420,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const binding = scene;
     const renderer = backend;
     if (
+      awaitingSurfaceSize ||
       !binding ||
       renderer?.state !== 'ready' ||
       renderer.contextLost ||
@@ -509,6 +530,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function canPick(): boolean {
     // Plan picking uses the snapshot footprint regardless of the pack or recipe.
     return (
+      !awaitingSurfaceSize &&
       presentedView() !== null &&
       (presented.mode === 'plan' || shownShape === shapeRevision) &&
       camera.widthCss === presented.widthCss &&
@@ -561,7 +583,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         registerPack(renderer, next.world);
       }
       next.install(renderer);
-      applyFit();
+      if (fit?.bounds) {
+        refreshSurfaceSize?.();
+      }
       invalidate();
       if (replacingSnapshot) {
         controller!.setScene(next.snapshot);
@@ -729,15 +753,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     fitBounds(bounds, options) {
       active();
-      requestFit(bounds, options);
+      requestFit(bounds, readFitOptions(options));
     },
     flyToEntity(id, options) {
+      active();
+      const settings = readFitOptions(options);
       active();
       const target = controller!.getTarget(id);
       if (!target) {
         return false;
       }
-      requestFit(target.bounds, options);
+      requestFit(target.bounds, settings);
       return true;
     },
     project(u, v, z, out) {
