@@ -467,7 +467,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       try {
         onFrame?.(sample.frameId);
       } finally {
-        if (scene === binding && presentedView()) {
+        if (presentedView()) {
           input?.presented(changed);
         }
       }
@@ -482,9 +482,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function canPick(): boolean {
+    // Plan picking uses the snapshot footprint regardless of the pack or recipe.
     return (
       presentedView() !== null &&
-      shownShape === shapeRevision &&
+      (presented.mode === 'plan' || shownShape === shapeRevision) &&
       camera.widthCss === presented.widthCss &&
       camera.heightCss === presented.heightCss
     );
@@ -638,8 +639,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return mutate(() => {
         const { patch, reshaped, visualChanged } = current.patch(renderer, id, key, value);
         if (reshaped.length > 0) {
-          const shownRepresentation = presented.mode === 'plan' ? 'plan' : sample.detail;
-          if (shown && reshaped.includes(shownRepresentation)) {
+          if (shown && presented.mode === 'isometric' && reshaped.includes(sample.detail)) {
             shapeRevision++;
           }
           highlights!.patch(id);

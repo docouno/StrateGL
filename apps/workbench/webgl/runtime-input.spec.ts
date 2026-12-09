@@ -190,23 +190,64 @@ test('picks the displayed camera when a pan is waiting for its frame', async ({ 
   expect(await selection(page)).not.toEqual(['test-0']);
 });
 
-test('picks the shown plan after editing only the isometric recipe', async ({ page }) => {
-  await mountScene(page);
-  const point = await nodePoint(page);
-  const displayed = await page.evaluate(() => {
-    const { engine, holdFrames } = window.runtimeLab;
-    holdFrames(true);
-    engine.patchAttribute('test-0', 'metric', 1);
-    engine.panBy(400, 0);
-    return engine.getStats().frameId;
+for (const change of ['an isometric edit', 'a WorldPack replacement'] as const) {
+  test(`picks the shown plan after ${change}`, async ({ page }) => {
+    await mountScene(page);
+    const point = await nodePoint(page);
+    const displayed = await page.evaluate((change) => {
+      const lab = window.runtimeLab;
+      const engine = lab.engine;
+      lab.holdFrames(true);
+      if (change === 'an isometric edit') {
+        engine.patchAttribute('test-0', 'metric', 1);
+      } else {
+        engine.setWorldPack(lab.api.Prisms);
+      }
+      engine.panBy(400, 0);
+      return engine.getStats().frameId;
+    }, change);
+    await page.mouse.click(point.x, point.y);
+    expect(await selection(page)).toEqual(['test-0']);
+    expect(await page.evaluate(() => window.runtimeLab.engine.getStats().frameId)).toBe(displayed);
+    await page.evaluate(() => window.runtimeLab.holdFrames(false));
+    await rendered(page, displayed);
+    await page.mouse.click(point.x, point.y);
+    expect(await selection(page)).not.toEqual(['test-0']);
   });
-  await page.mouse.click(point.x, point.y);
-  expect(await selection(page)).toEqual(['test-0']);
-  expect(await page.evaluate(() => window.runtimeLab.engine.getStats().frameId)).toBe(displayed);
+}
+
+test('delivers a waiting plan tap when onFrame replaces the WorldPack', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({
+      scene: lab.layout.packScene(lab.scene()),
+      viewMode: 'plan',
+      onFrame() {
+        if (lab.host.dataset.replacePack !== undefined) {
+          delete lab.host.dataset.replacePack;
+          lab.engine.setWorldPack(lab.pack());
+          lab.engine.panBy(400, 0);
+        }
+      },
+    });
+  });
+  await rendered(page);
+  const old = await nodePoint(page);
+  const displayed = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.holdFrames(true);
+    lab.host.style.width = '700px';
+    lab.host.dataset.replacePack = '';
+    return lab.engine.getStats().frameId;
+  });
+  await expect.poll(async () => (await nodePoint(page)).x).toBeCloseTo(old.x + 30);
+  const resized = await nodePoint(page);
+  await page.mouse.click(resized.x, resized.y);
+  expect(await selection(page)).toEqual([]);
   await page.evaluate(() => window.runtimeLab.holdFrames(false));
-  await rendered(page, displayed);
-  await page.mouse.click(point.x, point.y);
-  expect(await selection(page)).not.toEqual(['test-0']);
+  await rendered(page, displayed + 1);
+  expect(await selection(page)).toEqual(['test-0']);
 });
 
 for (const scenario of [
