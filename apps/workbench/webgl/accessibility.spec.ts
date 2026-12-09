@@ -913,8 +913,9 @@ test('keeps focus consistent when accessibility callbacks change state or DOM fo
 test('adapts focus metadata lookup across large/small scenes and handles reentrant snapshot or selection changes', async ({
   page,
 }) => {
-  // 1. Fresh 10,000-node scene BEFORE any keyboard keys: repeated container clicks stay cheap and
-  //    programmatic setFocus on a node immediately upgrades to FocusTraversal with exact ARIA metadata.
+  // 1. Fresh 10,000-node scene BEFORE any keyboard keys: repeated container clicks stay cheap, a
+  //    single programmatic setFocus uses zero-retention focusTargetInfo, and keyboard navigation
+  //    upgrades to FocusTraversal with identical ARIA metadata.
   await mount(page, { count: 10_000 });
   const largeProof = await page.evaluate(() => {
     const { controller } = window.focusFixture;
@@ -1109,7 +1110,57 @@ test('adapts focus metadata lookup across large/small scenes and handles reentra
     );
     reentrantA11y.dispose();
 
-    return { firstVisit, afterUpgradeVisit, focusOnA, focusOnB, deferredLives };
+    // 4. Post-dispose notification from a duck-typed controller iterating a listener snapshot must
+    //    be a no-op: restored aria-activedescendant is preserved and describeTarget is never called.
+    let describeAfterDispose = 0;
+    const postDisposeActive: Array<string | null> = [];
+    for (const targetFocus of [null, 'beta'] as const) {
+      let isDisposed = false;
+      const snapListeners = new Set<() => void>();
+      const snapProxy: InteractionController = Object.assign(
+        Object.create(proxyController) as InteractionController,
+        {
+          subscribe: (listener: () => void) => {
+            snapListeners.add(listener);
+            return () => snapListeners.delete(listener);
+          },
+        },
+      );
+      surface.setAttribute('aria-activedescendant', 'keep-me');
+      let postDisposeHandle: { dispose(): void } | null = null;
+      snapListeners.add(() => {
+        if (postDisposeHandle !== null) {
+          postDisposeHandle.dispose();
+          isDisposed = true;
+        }
+      });
+      postDisposeHandle = attachAccessibility(surface, {
+        controller: snapProxy,
+        camera,
+        describeTarget: (target) => {
+          if (isDisposed) {
+            describeAfterDispose++;
+          }
+          return target.id;
+        },
+      });
+      backing.setFocus(targetFocus);
+      for (const fn of [...snapListeners]) {
+        fn();
+      }
+      postDisposeActive.push(surface.getAttribute('aria-activedescendant'));
+      surface.removeAttribute('aria-activedescendant');
+    }
+
+    return {
+      firstVisit,
+      afterUpgradeVisit,
+      focusOnA,
+      focusOnB,
+      deferredLives,
+      postDisposeActive,
+      describeAfterDispose,
+    };
   });
 
   expect(smallProof.firstVisit).toMatchObject({
@@ -1124,4 +1175,6 @@ test('adapts focus metadata lookup across large/small scenes and handles reentra
   expect(smallProof.deferredLives).toContain(
     'Deselected Container root-beta, 1 item. 1 item selected.',
   );
+  expect(smallProof.postDisposeActive).toEqual(['keep-me', 'keep-me']);
+  expect(smallProof.describeAfterDispose).toBe(0);
 });

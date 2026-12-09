@@ -1421,6 +1421,298 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   ).toMatchObject({ kind: 'landmark', id: 's2', face: 'uMax' });
   expect(mutSnapCalls).toBe(3);
   expect(arrayReads).toEqual({ chunks: 1, fragments: 1, nodes: 1, landmarks: 1 });
+
+  // 16. Chunk-0 single-read for chunks[0] & origin, plus snapshot detach inside camera getter
+  //     before zero-viewport and background early returns.
+  const c0Base = packScene(placed([{ id: 'c0-only', u: 0, v: 0, height: 2 }]));
+  const c0Idx = buildSpatialIndex(c0Base);
+  const c0Raw = c0Base.chunks[0]!;
+  let c0SlotReads = 0;
+  let c0OriginReads = 0;
+  const c0ProxyChunk = {
+    ...c0Raw,
+    get origin() {
+      return ++c0OriginReads === 1 ? c0Raw.origin : (null as unknown as Float64Array<ArrayBuffer>);
+    },
+  };
+  const c0Chunks = [...c0Base.chunks];
+  Object.defineProperty(c0Chunks, 0, {
+    enumerable: true,
+    get() {
+      return ++c0SlotReads === 1 ? c0ProxyChunk : null;
+    },
+  });
+  expect(
+    pick({
+      snapshot: { ...c0Base, chunks: c0Chunks },
+      index: c0Idx,
+      camera: overlapCam,
+      world,
+      ...detachPt,
+    }),
+  ).toMatchObject({ kind: 'node', id: 'c0-only', face: 'top' });
+  expect({ c0SlotReads, c0OriginReads }).toEqual({ c0SlotReads: 1, c0OriginReads: 1 });
+
+  for (const zeroViewport of [true, false]) {
+    const camDetachSnap = packScene(placed([{ id: 'det', u: 0, v: 0, height: 2 }]));
+    const camDetachIdx = buildSpatialIndex(camDetachSnap);
+    const detachingCam = {
+      mode: 'isometric' as const,
+      centerU: 500,
+      centerV: 500,
+      zoom: 64,
+      widthCss: zeroViewport ? 0 : 400,
+      get heightCss() {
+        const bufs = getTransferList(camDetachSnap);
+        if (bufs.length > 0) {
+          structuredClone(camDetachSnap, { transfer: bufs });
+        }
+        return zeroViewport ? 0 : 300;
+      },
+    };
+    expect(() =>
+      pick({
+        snapshot: camDetachSnap,
+        index: camDetachIdx,
+        camera: detachingCam,
+        world,
+        xCss: 0,
+        yCss: 0,
+      }),
+    ).toThrow(RangeError);
+    expect(camDetachSnap.chunks[0]!.origin.buffer.byteLength).toBe(0);
+  }
+
+  // 17. Mutated object bounds (baseZ, spanU, u, heightEnvelope) and custom negative-Z silhouettes
+  //     reject cleanly instead of returning invalid worldPoint.z or degenerate plan hits.
+  const flatBase = packScene(placed([{ id: 'flat-n', u: 0, v: 0, height: 0 }]));
+  const flatIdx = buildSpatialIndex(flatBase);
+  const flatIsoCam = createViewportCamera({
+    mode: 'isometric',
+    centerU: 0.5,
+    centerV: 0.5,
+    zoom: 64,
+    widthCss: 400,
+    heightCss: 300,
+  });
+  const flatPlanCam = createViewportCamera({
+    mode: 'plan',
+    centerU: 0.5,
+    centerV: 0.5,
+    zoom: 64,
+    widthCss: 400,
+    heightCss: 300,
+  });
+  const negBaseZ = structuredClone(flatBase);
+  negBaseZ.chunks[0]!.nodes.baseZ[0] = -0.1;
+  expect(() =>
+    pick({
+      snapshot: negBaseZ,
+      index: flatIdx,
+      camera: flatIsoCam,
+      world,
+      ...projected(flatIsoCam, 0.5, 0.5, 0),
+    }),
+  ).toThrow(RangeError);
+
+  const negHeight = structuredClone(flatBase);
+  negHeight.chunks[0]!.nodes.heightEnvelope[0] = -1;
+  expect(() =>
+    pick({
+      snapshot: negHeight,
+      index: flatIdx,
+      camera: flatIsoCam,
+      world,
+      ...projected(flatIsoCam, 0.5, 0.5, 0),
+    }),
+  ).toThrow(RangeError);
+
+  const zeroSpan = structuredClone(flatBase);
+  zeroSpan.chunks[0]!.nodes.spanU[0] = 0;
+  expect(() =>
+    pick({
+      snapshot: zeroSpan,
+      index: flatIdx,
+      camera: flatPlanCam,
+      world,
+      ...projected(flatPlanCam, 0, 0.5, 0),
+    }),
+  ).toThrow(RangeError);
+
+  const nanU = structuredClone(flatBase);
+  nanU.chunks[0]!.nodes.u[0] = Number.NaN;
+  expect(() =>
+    pick({
+      snapshot: nanU,
+      index: flatIdx,
+      camera: flatPlanCam,
+      world,
+      ...projected(flatPlanCam, 0.5, 0.5, 0),
+    }),
+  ).toThrow(RangeError);
+
+  const negZWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      return {
+        ...world.resolve(request),
+        silhouette: {
+          type: 'boxes',
+          boxes: [{ min: [0, 0, -2], max: [1, 1, -0.25] }],
+        },
+      };
+    },
+  };
+  expect(() =>
+    pick({
+      snapshot: flatBase,
+      index: flatIdx,
+      camera: flatIsoCam,
+      world: negZWorld,
+      ...projected(flatIsoCam, 0.5, 0.5, -0.25),
+    }),
+  ).toThrow(RangeError);
+
+  // 18. Single-read landmark.kind in isometric and plan (misses never touch kind; reentrant
+  //     mutation inside a subsequent world.resolve() cannot alter the winning landmarkKind).
+  const lmSnapBase = packScene(
+    placed([
+      { id: 'lm-win', u: 0, v: 0, height: 2, landmarkKind: 'marker' },
+      { id: 'lm-next', u: 0, v: 0, height: 1, landmarkKind: 'marker' },
+    ]),
+  );
+  const lmIdx = buildSpatialIndex(lmSnapBase);
+  let lmKindReads = 0;
+  const lmMutatedList = lmSnapBase.landmarks.map((lm, idx) =>
+    idx !== 0
+      ? lm
+      : {
+          ...lm,
+          get kind() {
+            return ++lmKindReads === 1 ? 'marker' : 'mutated';
+          },
+        },
+  );
+  const lmMutatedSnap: SceneSnapshot = { ...lmSnapBase, landmarks: lmMutatedList };
+  let lmResolveCalls = 0;
+  const mutatingKindWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      if (++lmResolveCalls === 2) {
+        Object.defineProperty(lmMutatedList[0]!, 'kind', {
+          value: 'overwritten',
+          configurable: true,
+        });
+      }
+      return world.resolve(request);
+    },
+  };
+  expect(
+    pick({
+      snapshot: lmMutatedSnap,
+      index: lmIdx,
+      camera: overlapCam,
+      world: mutatingKindWorld,
+      ...detachPt,
+    }),
+  ).toMatchObject({ kind: 'landmark', id: 'lm-win', landmarkKind: 'marker' });
+  expect(lmKindReads).toBe(1);
+  expect(lmResolveCalls).toBe(2);
+
+  let planLmKindReads = 0;
+  const planLmBase = packScene(
+    placed([{ id: 'lm-plan', u: 0, v: 0, height: 2, landmarkKind: 'marker' }]),
+  );
+  const planLmIdx = buildSpatialIndex(planLmBase);
+  const planLmSnap: SceneSnapshot = {
+    ...planLmBase,
+    landmarks: [
+      {
+        ...planLmBase.landmarks[0]!,
+        get kind() {
+          return ++planLmKindReads === 1 ? 'marker' : 'mutated';
+        },
+      },
+    ],
+  };
+  // Border miss that enters resolveObject in plan mode does not touch landmark.kind; hit reads it once.
+  expect(
+    pick({
+      snapshot: planLmSnap,
+      index: planLmIdx,
+      camera: flatPlanCam,
+      world,
+      ...projected(flatPlanCam, 1 + 4 * Number.EPSILON, 0.5, 0),
+    }),
+  ).toMatchObject({ kind: 'container', id: 'root' });
+  expect(planLmKindReads).toBe(0);
+  expect(
+    pick({
+      snapshot: planLmSnap,
+      index: planLmIdx,
+      camera: flatPlanCam,
+      world,
+      ...projected(flatPlanCam, 0.5, 0.5, 0),
+    }),
+  ).toMatchObject({ kind: 'landmark', id: 'lm-plan', landmarkKind: 'marker' });
+  expect(planLmKindReads).toBe(1);
+
+  // 19. Cross-table TOCTOU barrier inside readCheckedChunk: detaching chunk.origin or chunk.nodes
+  //     (shared or multi-buffer) from a chunk.landmarks getter rejects the visited chunk.
+  for (const target of ['origin', 'nodes-shared', 'nodes-multi'] as const) {
+    const xBase = packScene(
+      placed([{ id: 'only-lm', u: 0, v: 0, height: 2, landmarkKind: 'marker' }]),
+    );
+    const xIdx = buildSpatialIndex(xBase);
+    const xChunk = xBase.chunks[0]!;
+    const xNodes =
+      target === 'nodes-multi'
+        ? {
+            entityIndex: new Uint32Array(xChunk.nodes.entityIndex),
+            fragmentIndex: new Uint32Array(xChunk.nodes.fragmentIndex),
+            u: new Float32Array(xChunk.nodes.u),
+            v: new Float32Array(xChunk.nodes.v),
+            baseZ: new Float32Array(xChunk.nodes.baseZ),
+            heightEnvelope: new Float32Array(xChunk.nodes.heightEnvelope),
+            spanU: new Uint32Array(xChunk.nodes.spanU),
+            spanV: new Uint32Array(xChunk.nodes.spanV),
+          }
+        : xChunk.nodes;
+    let xDetached = false;
+    const xSnap: SceneSnapshot = {
+      ...xBase,
+      chunks: [
+        {
+          ...xChunk,
+          nodes: xNodes,
+          get landmarks() {
+            const buf =
+              target === 'origin'
+                ? xChunk.origin.buffer
+                : target === 'nodes-multi'
+                  ? xNodes.u.buffer
+                  : xNodes.entityIndex.buffer;
+            if (!xDetached) {
+              xDetached = true;
+              structuredClone(buf, { transfer: [buf] });
+            }
+            return xChunk.landmarks;
+          },
+        },
+        ...xBase.chunks.slice(1),
+      ],
+    };
+    expect(() =>
+      pick({
+        snapshot: xSnap,
+        index: xIdx,
+        camera: overlapCam,
+        world,
+        ...detachPt,
+      }),
+    ).toThrow(new RangeError('Snapshot chunk has detached geometry'));
+    expect(xDetached).toBe(true);
+  }
 });
 
 it.each(['isometric', 'plan'] as const)(

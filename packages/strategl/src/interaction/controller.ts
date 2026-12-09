@@ -254,6 +254,18 @@ function knownId(index: TargetIndex, id: string | null): string | null {
   return id !== null && index.slots.has(id) ? id : null;
 }
 
+function createUnsubscribe(listeners: Set<() => void>, listener: () => void): () => void {
+  let activeListeners: Set<() => void> | null = listeners;
+  let activeListener: (() => void) | null = listener;
+  return () => {
+    if (activeListeners !== null && activeListener !== null) {
+      activeListeners.delete(activeListener);
+      activeListeners = null;
+      activeListener = null;
+    }
+  };
+}
+
 export function createInteractionController(
   options: InteractionControllerOptions,
 ): InteractionController {
@@ -689,9 +701,7 @@ export function createInteractionController(
     subscribe(listener) {
       check(typeof listener === 'function', 'Invalid interaction listener');
       listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
+      return createUnsubscribe(listeners, listener);
     },
   };
   registerControllerIndex(controller, () => index);

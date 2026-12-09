@@ -1,5 +1,16 @@
-import { check, isPlainObject, typedArrayLength } from '../guards.js';
-import { clearObjectColumns, createObjectColumns, readObjectColumns } from '../layout/columns.js';
+import {
+  check,
+  isAttachedArrayBuffer,
+  isPlainObject,
+  typedArrayBuffer,
+  typedArrayLength,
+} from '../guards.js';
+import {
+  clearObjectColumns,
+  createObjectColumns,
+  readObjectColumns,
+  type MutableObjectColumns,
+} from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { SpatialFragment } from '../layout/model.js';
 import type { Chunk, PackedLandmark, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
@@ -181,6 +192,8 @@ function createScratch() {
     localRay: new Float64Array(8),
     chunkOriginU: 0,
     chunkOriginV: 0,
+    chunk0: null as Chunk | null,
+    origin0: null as Float64Array<ArrayBuffer> | null,
     chunks: EMPTY_CHUNKS,
     fragments: EMPTY_FRAGMENTS,
     nodes: EMPTY_NODES,
@@ -195,10 +208,12 @@ function createScratch() {
     bestNodeCount: 0,
     bestFace: undefined as PickFace | undefined,
     bestEntity: null as PackedNode | PackedLandmark | null,
+    bestLandmarkKind: undefined as string | undefined,
     bestFragment: null as SpatialFragment | null,
     bestFragmentIndex: 0,
     hitFace: undefined as PickFace | undefined,
     hitEntity: null as PackedNode | PackedLandmark | null,
+    hitLandmarkKind: undefined as string | undefined,
     hitFragment: null as SpatialFragment | null,
     hitFragmentIndex: 0,
   };
@@ -223,9 +238,24 @@ function finite(value: number, name: string): number {
   return value;
 }
 
-function hasChunkOrigin(chunk: unknown): boolean {
+function readValidOrigin(chunk: unknown): Float64Array<ArrayBuffer> | null {
+  if (chunk === null || typeof chunk !== 'object' || !('origin' in chunk)) {
+    return null;
+  }
+  const origin = chunk.origin;
+  return hasValidOrigin(origin) ? origin : null;
+}
+
+function areColumnsAttached(columns: MutableObjectColumns): boolean {
   return (
-    chunk !== null && typeof chunk === 'object' && 'origin' in chunk && hasValidOrigin(chunk.origin)
+    isAttachedArrayBuffer(typedArrayBuffer(columns.entityIndex)) &&
+    isAttachedArrayBuffer(typedArrayBuffer(columns.fragmentIndex)) &&
+    isAttachedArrayBuffer(typedArrayBuffer(columns.u)) &&
+    isAttachedArrayBuffer(typedArrayBuffer(columns.v)) &&
+    isAttachedArrayBuffer(typedArrayBuffer(columns.baseZ)) &&
+    isAttachedArrayBuffer(typedArrayBuffer(columns.heightEnvelope)) &&
+    isAttachedArrayBuffer(typedArrayBuffer(columns.spanU)) &&
+    isAttachedArrayBuffer(typedArrayBuffer(columns.spanV))
   );
 }
 
@@ -236,11 +266,11 @@ function readCheckedChunk(
   landmarkCount: number,
   scratch: Scratch,
 ): void {
-  const chunk = scratch.chunks[ci];
+  const chunk = ci === 0 ? scratch.chunk0 : scratch.chunks[ci];
   if (chunk === null || typeof chunk !== 'object') {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
-  const origin = chunk.origin;
+  const origin = ci === 0 ? scratch.origin0 : chunk.origin;
   if (!hasValidOrigin(origin)) {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
@@ -256,6 +286,12 @@ function readCheckedChunk(
   const landmarkBuf = readObjectColumns(chunk.landmarks, landmarkCount, scratch.landmarkCols);
   if (landmarkBuf === false) {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
+  }
+  if (
+    !hasValidOrigin(origin) ||
+    !(nodeBuf !== null ? isAttachedArrayBuffer(nodeBuf) : areColumnsAttached(scratch.nodeCols))
+  ) {
+    throw new RangeError('Snapshot chunk has detached geometry');
   }
   scratch.chunkOriginU = originU;
   scratch.chunkOriginV = originV;
@@ -625,6 +661,7 @@ function scanChunk(
         scratch.bestNodeCount = nodeCount;
         scratch.bestFace = scratch.hitFace;
         scratch.bestEntity = scratch.hitEntity;
+        scratch.bestLandmarkKind = scratch.hitLandmarkKind;
         scratch.bestFragment = scratch.hitFragment;
         scratch.bestFragmentIndex = scratch.hitFragmentIndex;
       }
@@ -668,6 +705,18 @@ function resolveObject(
   const spanV = columns.spanV[row]!;
   const heightEnvelope = iso ? columns.heightEnvelope[row]! : 0;
   const baseZ = iso ? columns.baseZ[row]! : 0;
+  check(
+    Number.isFinite(u) &&
+      Number.isFinite(v) &&
+      spanU > 0 &&
+      spanV > 0 &&
+      (!iso ||
+        (Number.isFinite(baseZ) &&
+          baseZ >= 0 &&
+          Number.isFinite(heightEnvelope) &&
+          heightEnvelope >= 0)),
+    'Invalid snapshot object bounds',
+  );
   const node = isNode ? scratch.nodes[entityIndex] : undefined;
   const landmark = isNode ? undefined : scratch.landmarks[entityIndex];
   const entity = node ?? landmark;
@@ -680,8 +729,14 @@ function resolveObject(
   const localRay = scratch.localRay;
   if (!iso) {
     scratch.hitFace = undefined;
-    return inLocalRect(u, v, spanU, spanV, localRay, 0) ? 0 : MISS;
+    if (!inLocalRect(u, v, spanU, spanV, localRay, 0)) {
+      return MISS;
+    }
+    scratch.hitLandmarkKind = landmark !== undefined ? landmark.kind : undefined;
+    return 0;
   }
+  const landmarkKind = landmark !== undefined ? landmark.kind : undefined;
+  scratch.hitLandmarkKind = landmarkKind;
   const uHi = localRay[0]!;
   const uLo = localRay[1]!;
   const vHi = localRay[2]!;
@@ -691,7 +746,7 @@ function resolveObject(
     const view = scratch.silhouette;
     fastResolve(
       isNode,
-      landmark?.kind,
+      landmarkKind,
       spanU,
       spanV,
       heightEnvelope,
@@ -725,7 +780,7 @@ function resolveObject(
 
   const footprint = [spanU, spanV] as const;
   const source: AssemblySource = landmark
-    ? { type: 'landmark', kind: landmark.kind, footprint, heightEnvelope }
+    ? { type: 'landmark', kind: landmarkKind!, footprint, heightEnvelope }
     : { type: 'node', footprint, heightEnvelope };
   const { silhouette } = resolveWorld.call(world, {
     source,
@@ -800,7 +855,9 @@ function findFragment(tree: DecodedSpatialIndex, scratch: Scratch): number {
 }
 
 function worldPoint(u: number, v: number, z: number): Readonly<WorldPoint> {
-  return Object.freeze({ u: finite(u, 'hit u'), v: finite(v, 'hit v'), z: z === 0 ? 0 : z });
+  const hitZ = finite(z, 'hit z');
+  check(hitZ >= 0, 'Expected nonnegative hit z');
+  return Object.freeze({ u: finite(u, 'hit u'), v: finite(v, 'hit v'), z: hitZ === 0 ? 0 : hitZ });
 }
 
 function objectHit(tree: DecodedSpatialIndex, scratch: Scratch): PickResult {
@@ -837,7 +894,7 @@ function objectHit(tree: DecodedSpatialIndex, scratch: Scratch): PickResult {
           kind: 'landmark',
           id: entity.id,
           geometryRevision: tree.geometryRevision,
-          landmarkKind: (entity as PackedLandmark).kind,
+          landmarkKind: scratch.bestLandmarkKind!,
           containerId: entity.containerId,
           fragmentId,
           fragmentIndex,
@@ -870,10 +927,17 @@ export function pick(query: PickQuery): PickResult {
       Array.isArray(nodes) &&
       nodes.length === tree.nodeCount &&
       Array.isArray(landmarks) &&
-      landmarks.length === tree.entityCount - tree.nodeCount &&
-      (tree.chunkCount === 0 || hasChunkOrigin(chunks[0])),
+      landmarks.length === tree.entityCount - tree.nodeCount,
     'Snapshot does not match the spatial index or has been transferred',
   );
+  let chunk0: Chunk | null = null;
+  let origin0: Float64Array<ArrayBuffer> | null = null;
+  if (tree.chunkCount > 0) {
+    const raw = (chunks as readonly Chunk[])[0];
+    origin0 = readValidOrigin(raw);
+    check(origin0 !== null, 'Snapshot does not match the spatial index or has been transferred');
+    chunk0 = raw!;
+  }
   readCameraView(camera, cameraScratch);
   const { mode, centerU, centerV, planZoom, widthCss, heightCss } = cameraScratch;
   finite(xCss, 'xCss');
@@ -887,6 +951,10 @@ export function pick(query: PickQuery): PickResult {
     world !== null && typeof world === 'object' ? Reflect.get(world, 'resolve') : undefined;
   check(typeof resolveWorld === 'function', 'Expected a compiled WorldPack');
   assertIndexAttached(tree);
+  check(
+    origin0 === null || hasValidOrigin(origin0),
+    'Snapshot does not match the spatial index or has been transferred',
+  );
   if (widthCss === 0 || heightCss === 0) {
     return {
       kind: 'background',
@@ -904,6 +972,8 @@ export function pick(query: PickQuery): PickResult {
     scratchBusy = true;
   }
   try {
+    scratch.chunk0 = chunk0;
+    scratch.origin0 = origin0;
     scratch.chunks = chunks;
     scratch.fragments = fragments;
     scratch.nodes = nodes;
@@ -963,6 +1033,8 @@ export function pick(query: PickQuery): PickResult {
     };
   } finally {
     if (ownsScratch) {
+      scratch.chunk0 = null;
+      scratch.origin0 = null;
       scratch.chunks = EMPTY_CHUNKS;
       scratch.fragments = EMPTY_FRAGMENTS;
       scratch.nodes = EMPTY_NODES;
@@ -970,8 +1042,10 @@ export function pick(query: PickQuery): PickResult {
       clearObjectColumns(scratch.nodeCols);
       clearObjectColumns(scratch.landmarkCols);
       scratch.hitEntity = null;
+      scratch.hitLandmarkKind = undefined;
       scratch.hitFragment = null;
       scratch.bestEntity = null;
+      scratch.bestLandmarkKind = undefined;
       scratch.bestFragment = null;
       scratch.silhouette.shell = null;
       scratch.silhouette.boxes = EMPTY_BOXES;

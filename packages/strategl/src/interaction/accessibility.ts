@@ -63,8 +63,22 @@ const entryAttributes = [
 ] as const;
 const defaultName = 'Spatial graph';
 const LAZY_SCAN_ENTITY_LIMIT = 1024;
-const LAZY_SCAN_CHUNK_OVERHEAD = 64;
+const LAZY_SCAN_CHUNK_OVERHEAD = 16;
+const LAZY_SCAN_BUILD_FACTOR = 4;
 let nextTreeId = 0;
+
+function createAccessibilityHandle(cleanup: () => void): AccessibilityHandle {
+  let release: (() => void) | null = cleanup;
+  return {
+    dispose() {
+      const fn = release;
+      if (fn !== null) {
+        release = null;
+        fn();
+      }
+    },
+  };
+}
 
 function estimateFallbackScanWork(
   targetIndex: TargetIndex,
@@ -364,7 +378,7 @@ export function attachAccessibility(
     throw error;
   }
 
-  return { dispose };
+  return createAccessibilityHandle(dispose);
 
   function borrowAttribute(name: string, value: string): void {
     const prior = surface.getAttribute(name);
@@ -431,7 +445,8 @@ export function attachAccessibility(
     if (currentSnapshot === snapshot) {
       const totalTargets =
         targetIndex.containerCount + targetIndex.nodeCount + currentSnapshot.landmarks.length;
-      const remainingBudget = Math.max(LAZY_SCAN_ENTITY_LIMIT, totalTargets) - fallbackScanWork;
+      const remainingBudget =
+        Math.max(LAZY_SCAN_ENTITY_LIMIT, totalTargets * LAZY_SCAN_BUILD_FACTOR) - fallbackScanWork;
       const callWork = estimateFallbackScanWork(targetIndex, target, remainingBudget);
       if (callWork >= remainingBudget) {
         return table().info(targetId, selected);
@@ -533,6 +548,9 @@ export function attachAccessibility(
   }
 
   function refresh(notify: boolean): void {
+    if (disposed) {
+      return;
+    }
     // A description can synchronously change focus while the first render is
     // still in progress. Reconcile again after it completes.
     if (refreshing) {
@@ -754,6 +772,7 @@ export function attachAccessibility(
     selection = EMPTY_SELECTION;
     traversal = undefined;
     fallbackIndex = undefined;
+    focusedId = null;
     focusedTarget = null;
     selectedIds.clear();
     pending = null;
