@@ -1285,9 +1285,10 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   expect(multiResolveCalls).toBe(1);
   expect(multiNodes.u.buffer.byteLength).toBe(0);
 
-  // Container hit reads snapshot.fragments[i] once (captured in findFragment, not re-read in pick).
+  // Container hit reads snapshot.fragments and fragments[i] once (cached in scratch & findFragment).
   const floorBase = packScene(placed([{ id: 'corner', u: 0, v: 0, height: 2 }]));
   const floorIdx = buildSpatialIndex(floorBase);
+  let fragPropReads = 0;
   let fragSlotReads = 0;
   const singleFragList = [floorBase.fragments[0]!];
   Object.defineProperty(singleFragList, 0, {
@@ -1298,7 +1299,11 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
   });
   const singleFragSnap: SceneSnapshot = {
     ...floorBase,
-    fragments: singleFragList,
+    get fragments() {
+      return ++fragPropReads === 1
+        ? singleFragList
+        : (null as unknown as typeof floorBase.fragments);
+    },
   };
   const floorCam = createViewportCamera({
     mode: 'plan',
@@ -1317,6 +1322,7 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       ...projected(floorCam, 3, 3, 0),
     }),
   ).toMatchObject({ kind: 'container', id: 'root' });
+  expect(fragPropReads).toBe(1);
   expect(fragSlotReads).toBe(1);
 
   // Detaching chunk.nodes inside a snapshot.nodes[0] getter during resolveObject still uses the
@@ -1363,6 +1369,7 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     placed([
       { id: 's0', u: 0, v: 0, height: 2 },
       { id: 's1', u: 0, v: 0, height: 2 },
+      { id: 's2', u: 0, v: 0, height: 2, landmarkKind: 'marker' },
     ]),
   );
   const snapArrayIdx = buildSpatialIndex(snapArrayBase);
@@ -1411,8 +1418,8 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       world: nullingSnapWorld,
       ...detachPt,
     }),
-  ).toMatchObject({ kind: 'node', id: 's0', face: 'top' });
-  expect(mutSnapCalls).toBe(2);
+  ).toMatchObject({ kind: 'landmark', id: 's2', face: 'uMax' });
+  expect(mutSnapCalls).toBe(3);
   expect(arrayReads).toEqual({ chunks: 1, fragments: 1, nodes: 1, landmarks: 1 });
 });
 

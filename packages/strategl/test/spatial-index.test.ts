@@ -1072,6 +1072,106 @@ describe('spatial index', () => {
     expect(queryFrustumChunks(buildSpatialIndex(subnormalSnap), subnormalCam)).toEqual(
       expectedSubnormal,
     );
+
+    // Mixed subnormal-coordinate + normal-camera midpoint flip (+1 normal ULP) under > 1e307 parent.
+    const B = 2 ** -1022;
+    const U = 1024 * Number.MIN_VALUE;
+    const mixedPlanSnap: SceneSnapshot = {
+      ...base,
+      chunks: [
+        ...Array.from({ length: 15 }, () => ({
+          ...emptyTables,
+          bounds: {
+            minU: 4092 * Number.MIN_VALUE,
+            maxU: 4092 * Number.MIN_VALUE,
+            minV: 0,
+            maxV: 1,
+            minZ: 0,
+            maxHeightZ: 0,
+          },
+        })),
+        ...Array.from({ length: 2 }, () => ({
+          ...emptyTables,
+          bounds: {
+            minU: 2e307,
+            maxU: 2e307,
+            minV: 0,
+            maxV: 1,
+            minZ: 0,
+            maxHeightZ: 0,
+          },
+        })),
+      ],
+    };
+    const mixedPlanCam = createViewportCamera({
+      mode: 'plan',
+      centerU: -(2 ** 13 * B + 9 * 8 * U),
+      centerV: 0.5,
+      zoom: 1,
+      widthCss: 2 * (2 ** 13 * B - 30 * 4 * U),
+      heightCss: 2,
+    });
+    const expectedMixedPlan = mixedPlanSnap.chunks
+      .map((c, i) => (mixedPlanCam.intersectsBounds(c.bounds) ? i : -1))
+      .filter((i) => i >= 0);
+    expect(expectedMixedPlan).toEqual(Array.from({ length: 15 }, (_, i) => i));
+    expect(queryFrustumChunks(buildSpatialIndex(mixedPlanSnap), mixedPlanCam)).toEqual(
+      expectedMixedPlan,
+    );
+
+    // Pure subnormal isometric axis-3 (u0 / 2 + v0 / 2 - top <= halfY) rounding under > 1e307 parent.
+    const isoH = Math.sqrt(3 / 2);
+    let isoK = Math.floor(2 ** 48 / isoH / 2) * 2 - 20;
+    while (true) {
+      const frac = isoH * isoK - Math.floor(isoH * isoK);
+      if (frac > 0.451 && frac < 0.5) {
+        break;
+      }
+      isoK -= 2;
+    }
+    const isoDelta = 2 ** 48 - Math.floor(isoH * isoK);
+    const subnormalIsoSnap: SceneSnapshot = {
+      ...base,
+      chunks: [
+        ...Array.from({ length: 15 }, () => ({
+          ...emptyTables,
+          bounds: {
+            minU: (2 ** 51 - 4) * Number.MIN_VALUE,
+            maxU: (2 ** 51 - 4) * Number.MIN_VALUE,
+            minV: (2 ** 51 - 4) * Number.MIN_VALUE,
+            maxV: (2 ** 51 - 4) * Number.MIN_VALUE,
+            minZ: 0,
+            maxHeightZ: (8 * isoK + 4) * Number.MIN_VALUE,
+          },
+        })),
+        ...Array.from({ length: 2 }, () => ({
+          ...emptyTables,
+          bounds: {
+            minU: 2e307,
+            maxU: 2e307,
+            minV: 2e307,
+            maxV: 2e307,
+            minZ: 0,
+            maxHeightZ: 0,
+          },
+        })),
+      ],
+    };
+    const subnormalIsoCam = createViewportCamera({
+      mode: 'isometric',
+      centerU: 11 * Number.MIN_VALUE,
+      centerV: 11 * Number.MIN_VALUE,
+      zoom: 2,
+      widthCss: 2 ** 53 * Number.MIN_VALUE,
+      heightCss: 2 * (8 * isoDelta - 37) * Number.MIN_VALUE,
+    });
+    const expectedSubnormalIso = subnormalIsoSnap.chunks
+      .map((c, i) => (subnormalIsoCam.intersectsBounds(c.bounds) ? i : -1))
+      .filter((i) => i >= 0);
+    expect(expectedSubnormalIso).toEqual(Array.from({ length: 15 }, (_, i) => i));
+    expect(queryFrustumChunks(buildSpatialIndex(subnormalIsoSnap), subnormalIsoCam)).toEqual(
+      expectedSubnormalIso,
+    );
   });
 
   it('validates detached, sparse, forged, and getter-backed inputs in getTransferList and openSnapshot', () => {
