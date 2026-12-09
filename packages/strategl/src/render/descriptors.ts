@@ -250,7 +250,7 @@ function checkVolumeAttributes(attributes: Float32Array, count: number): void {
 function getVolumeBounds(
   geometry: Float64Array,
   templateBounds: VolumeBounds,
-  allowInactive: boolean,
+  page: boolean,
 ): VolumeBounds {
   check(
     isTypedArray(geometry, 'Float64Array') && isAttachedArrayBuffer(typedArrayBuffer(geometry)),
@@ -266,6 +266,8 @@ function getVolumeBounds(
     minZ: tMinZ,
     maxZ: tMaxZ,
   } = templateBounds;
+  // A page anchor can already include the physical offset of an authored part.
+  const fitsAnchor = page ? fitsVolumeCoordinate : fitsVolumeExtent;
   for (let i = 0; i < geometry.length; i += INSTANCE_STRIDE) {
     const u = geometry[i]!;
     const v = geometry[i + 1]!;
@@ -274,10 +276,10 @@ function getVolumeBounds(
     const sv = geometry[i + 4]!;
     const sz = geometry[i + 5]!;
     check(
-      fitsVolumeExtent(u) && fitsVolumeExtent(v) && fitsVolumeExtent(z),
+      fitsAnchor(u) && fitsAnchor(v) && fitsAnchor(z),
       'Instance anchor exceeds supported local range',
     );
-    if (allowInactive && su === 0 && sv === 0 && sz === 0) {
+    if (page && su === 0 && sv === 0 && sz === 0) {
       continue;
     }
     check(
@@ -286,7 +288,7 @@ function getVolumeBounds(
         fitsVolumeExtent(sv) &&
         Math.fround(sv) > 0 &&
         fitsVolumeExtent(sz) &&
-        (allowInactive ? sz >= 0 : Math.fround(sz) > 0),
+        (page ? sz >= 0 : Math.fround(sz) > 0),
       'Invalid instance scale',
     );
     const minU = u + tMinU * su;

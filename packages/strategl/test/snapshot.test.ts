@@ -271,6 +271,45 @@ it('changes one scalar and revision in place after transfer, preserving every sp
   deepStrictEqual(snapshot, expected);
 });
 
+it.each([NaN, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])(
+  'rejects invalid chunk attribute revision %s on attach and before any edit',
+  (value) => {
+    const snapshot = packScene(sampleScene());
+    const handle = openSnapshot(snapshot);
+    const chunk = snapshot.chunks.find((part) => part.nodes.entityIndex.length)!;
+    Object.defineProperty(chunk, 'attributeRevision', { value });
+    expect(() => buildSpatialIndex(snapshot)).toThrow(/attributeRevision/);
+    expect(() => openSnapshot(snapshot)).toThrow(/attributeRevision/);
+    expect(() => handle.patchAttribute('a', 'metric', 3)).toThrow(/attributeRevision/);
+    expect(chunk.attributeRevision).toBe(value);
+    expect(readAttribute(snapshot.nodes[0]!.attributes, 'metric')).toBe(2);
+  },
+);
+
+it('preserves the scalar when its owner chunk has a read-only revision', () => {
+  const snapshot = packScene(sampleScene());
+  const chunk = snapshot.chunks.find((part) => part.nodes.entityIndex.length)!;
+  Object.freeze(chunk);
+  const handle = openSnapshot(snapshot);
+  expect(handle.patchAttribute('a', 'metric', 2)).toBeNull();
+  expect(() => handle.patchAttribute('a', 'metric', 3)).toThrow(
+    /attributeRevision must be writable/,
+  );
+  expect(readAttribute(snapshot.nodes[0]!.attributes, 'metric')).toBe(2);
+  expect(chunk.attributeRevision).toBe(0);
+});
+
+it('accepts the last safe revision and preserves the scalar once exhausted', () => {
+  const snapshot = packScene(sampleScene());
+  const chunk = snapshot.chunks.find((part) => part.nodes.entityIndex.length)!;
+  Object.defineProperty(chunk, 'attributeRevision', { value: Number.MAX_SAFE_INTEGER - 1 });
+  const handle = openSnapshot(snapshot);
+  expect(handle.patchAttribute('a', 'metric', 3)?.attributeRevision).toBe(Number.MAX_SAFE_INTEGER);
+  expect(() => handle.patchAttribute('a', 'metric', 4)).toThrow(/attributeRevision exhausted/);
+  expect(readAttribute(snapshot.nodes[0]!.attributes, 'metric')).toBe(3);
+  expect(chunk.attributeRevision).toBe(Number.MAX_SAFE_INTEGER);
+});
+
 it('isolates input and sibling snapshots through attribute changes and structural repacking', () => {
   const s = sampleScene();
   const a = packScene(s);

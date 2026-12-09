@@ -35,6 +35,15 @@ export interface WebGL2Backend extends RenderBackend {
   readonly attributeUploadBytes: number;
 }
 
+export interface OwnedWebGL2Backend extends WebGL2Backend {
+  readonly contextLost: boolean;
+  resizeDrawingBuffer(
+    widthPx: number,
+    heightPx: number,
+    out: { width: number; height: number },
+  ): void;
+}
+
 export interface WebGL2BackendOptions {
   readonly invalidate?: () => void;
   readonly onStateChange?: (state: RenderBackendState) => void;
@@ -50,7 +59,7 @@ export function createWebGL2Backend(
 export function createOwnedWebGL2Backend(
   canvas: Canvas,
   options: WebGL2BackendOptions,
-): WebGL2Backend {
+): OwnedWebGL2Backend {
   return createBackend(canvas, options, true);
 }
 
@@ -85,7 +94,7 @@ function createBackend(
   canvas: Canvas,
   options: WebGL2BackendOptions,
   ownsContext: boolean,
-): WebGL2Backend {
+): OwnedWebGL2Backend {
   let gl: WebGL2RenderingContext | null;
   try {
     gl = canvas.getContext('webgl2', {
@@ -113,6 +122,8 @@ function createBackend(
   let chunkUploads = 0;
   let previewChunkUploads = 0;
   let attributeUploadBytes = 0;
+  let maxWidth = 0;
+  let maxHeight = 0;
   const templates = new Map<ResourceId, TemplateData>();
   const chunks = new Map<ResourceId, RegisteredChunk>();
   const overlays = new Map<ResourceId, OverlayData>();
@@ -210,6 +221,15 @@ function createBackend(
           return;
         }
         generation.finish();
+        if (ownsContext) {
+          const viewport: Int32Array = context.getParameter(
+            context.MAX_VIEWPORT_DIMS,
+          ) as Int32Array;
+          const texture = context.getParameter(context.MAX_TEXTURE_SIZE) as number;
+          const depth = context.getParameter(context.MAX_RENDERBUFFER_SIZE) as number;
+          maxWidth = Math.min(viewport[0]!, texture, depth);
+          maxHeight = Math.min(viewport[1]!, texture, depth);
+        }
         generation.setAtlas(atlas);
         for (const [id, template] of templates) {
           generation.setTemplate(id, template);
@@ -226,9 +246,12 @@ function createBackend(
       }
       if (!context.isContextLost()) {
         gpuRenderer = rendererName(context);
-        transition('ready');
-        if (renderer === generation && !context.isContextLost()) {
-          options.invalidate?.();
+        try {
+          transition('ready');
+        } finally {
+          if (renderer === generation && !context.isContextLost()) {
+            options.invalidate?.();
+          }
         }
       }
     }
@@ -247,8 +270,11 @@ function createBackend(
 
   function onRestored(): void {
     if (state === 'lost' && !context.isContextLost()) {
-      transition('pending');
-      start();
+      try {
+        transition('pending');
+      } finally {
+        start();
+      }
     }
   }
 
@@ -294,6 +320,21 @@ function createBackend(
   start();
 
   return {
+    get contextLost() {
+      return context.isContextLost();
+    },
+    resizeDrawingBuffer(widthPx, heightPx, out) {
+      const width = Math.min(maxWidth, widthPx);
+      const height = Math.min(maxHeight, heightPx);
+      if (canvas.width !== width) {
+        canvas.width = width;
+      }
+      if (canvas.height !== height) {
+        canvas.height = height;
+      }
+      out.width = context.drawingBufferWidth;
+      out.height = context.drawingBufferHeight;
+    },
     get state() {
       return state;
     },

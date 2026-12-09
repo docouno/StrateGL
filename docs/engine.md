@@ -48,12 +48,12 @@ A scalar update looks up one source row and patches its retained instance ranges
 - `frameId` advances once per successful frame. `frameAtMs` is its start time on the window's monotonic clock. `frameTimeMs` is the interval between consecutive frames in an active series and is `null` on the first frame or when rendering resumes from idle.
 - `cpuFramePrepMs` covers camera and submission preparation. It excludes GPU submission, work done by setters outside the frame, and asynchronous context restore.
 - `chunkUploads` and `previewChunkUploads` count complete geometry registrations uploaded since the previous successful frame. `attributeUploadBytes` counts actual attribute range writes in the same interval. Initial upload and restore count toward the first successful frame of their context generation.
-- `visibleInstances` counts node and landmark envelopes in the main CSS frustum. `detail`, `viewMode`, and `dpr` describe the last successful frame. `gpuRenderer` is available when the browser exposes renderer information.
+- `visibleInstances` counts node and landmark envelopes in the main CSS frustum. `detail`, `viewMode`, and `dpr` describe the last successful frame. The drawing buffer respects GPU size limits while the camera and input retain the CSS viewport. `gpuRenderer` is available when the browser exposes renderer information.
 - `idle` means the ready engine has no pending or in-progress frame. Pass `onFrame(frameId)` for notifications on successful frames and `onStateChange(state)` to observe backend transitions, including a failure before the first frame.
 
 ## Specimen previews
 
-Read `engine.specimens` and pass stable keys, specimen IDs, modes and local CSS rectangles to `setPreviews`:
+Use `engine.specimens` to look up IDs for `setPreviews`. A single call can show the same specimen in both modes.
 
 ```ts
 const specimen = engine.specimens[0];

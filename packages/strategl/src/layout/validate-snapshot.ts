@@ -76,6 +76,14 @@ export function hasValidOrigin(origin: unknown): origin is Float64Array<ArrayBuf
   );
 }
 
+export function readAttributeRevision(value: unknown): number {
+  check(
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0,
+    'Invalid snapshot attributeRevision',
+  );
+  return value;
+}
+
 export function readValidBounds(bounds: unknown, out: MutableBounds, message: string): void {
   if (bounds === null || typeof bounds !== 'object') {
     throw new RangeError(message);
@@ -568,6 +576,7 @@ export function validateSceneSnapshot(
   for (let i = 0; i < chunkCount; i++) {
     const {
       geometryRevision: chunkRev,
+      attributeRevision,
       origin,
       bounds,
       nodes,
@@ -580,6 +589,7 @@ export function validateSceneSnapshot(
       chunkRev === geometryRevision && hasValidOrigin(origin),
       'Invalid or detached snapshot chunk origin',
     );
+    readAttributeRevision(attributeRevision);
     const originBuf = typedArrayBuffer(origin);
     chunkOrigins.push(origin);
     groundTables.push(readGeometryColumns(ground, 'ground', checkedBuffers));

@@ -15,7 +15,11 @@ import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { RenderBackendState, RenderFrame } from '../render/backend.js';
-import { createOwnedWebGL2Backend, type WebGL2Backend } from '../render/webgl2.js';
+import {
+  createOwnedWebGL2Backend,
+  type OwnedWebGL2Backend,
+  type WebGL2Backend,
+} from '../render/webgl2.js';
 import {
   createViewportCamera,
   type CameraPose,
@@ -193,7 +197,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   let disposed = false;
   let published = false;
-  let backend: WebGL2Backend | null = null;
+  let backend: OwnedWebGL2Backend | null = null;
   let input: ReturnType<typeof attachRuntimeInput> | undefined;
   let accessibility: AccessibilityHandle | undefined;
   let unsubscribe: (() => void) | undefined;
@@ -234,6 +238,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   const chunks: number[] = [];
   const drawIds: string[] = [];
   const frustum = { out: chunks, marginCss: 0 };
+  const drawingBuffer = { width: 0, height: 0 };
   const presented: Mutable<CameraView> = {
     mode: camera.mode,
     centerU: 0,
@@ -261,10 +266,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     widthPx: 0,
     heightPx: 0,
     chunks: drawIds,
-    ...initialPaint,
+    background: initialPaint.background,
+    palette: initialPaint.palette,
   };
 
-  function active(): { scene: SceneBinding; backend: WebGL2Backend } {
+  function active(): { scene: SceneBinding; backend: OwnedWebGL2Backend } {
     if (disposed || !scene || !backend) {
       throw new Error('Engine is disposed');
     }
@@ -368,23 +374,32 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     frameQueued = false;
     const binding = scene;
     const renderer = backend;
-    if (!binding || renderer?.state !== 'ready' || !camera.widthCss || !camera.heightCss) {
+    if (
+      !binding ||
+      renderer?.state !== 'ready' ||
+      renderer.contextLost ||
+      !camera.widthCss ||
+      !camera.heightCss
+    ) {
       continuous = false;
       return;
     }
     preparing = true;
     try {
+      renderer.resizeDrawingBuffer(
+        Math.max(1, Math.round(camera.widthCss * dpr)),
+        Math.max(1, Math.round(camera.heightCss * dpr)),
+        drawingBuffer,
+      );
+      const { width: widthPx, height: heightPx } = drawingBuffer;
+      if (!widthPx || !heightPx) {
+        return;
+      }
+      const prepStart = clock.now();
       const animated = camera.advance(now);
-      const widthPx = Math.max(1, Math.round(camera.widthCss * dpr));
-      const heightPx = Math.max(1, Math.round(camera.heightCss * dpr));
       const pitch = camera.cellPitchCss(1);
-      const style = binding.world.fieldStyle({
-        mode: camera.mode,
-        theme,
-        monochrome,
-        cellPitchCss: pitch,
-      });
-      frustum.marginCss = strokeMarginCss(style, camera, widthPx, heightPx);
+      const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
+      frustum.marginCss = strokeMarginCss(paint.style, camera, widthPx, heightPx);
       queryFrustumChunks(binding.index, camera, frustum);
       const visible = binding.countVisible(camera, chunks);
       const detail = chooseDetail(resetDetail ? 'full' : sample.detail, visible, pitch);
@@ -393,7 +408,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         binding.append(index, camera.mode, detail, drawIds);
         highlights?.append(index, camera.mode, detail, drawIds);
       }
-      const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
       submission.background = paint.background;
       submission.palette = paint.palette;
       submission.widthPx = widthPx;
@@ -406,13 +420,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         theme,
         monochrome,
       );
-      const prepMs = clock.now() - now;
-      if (canvas.width !== widthPx) {
-        canvas.width = widthPx;
-      }
-      if (canvas.height !== heightPx) {
-        canvas.height = heightPx;
-      }
+      const prepMs = clock.now() - prepStart;
       if (!renderer.draw(submission)) {
         continuous = false;
         return;
@@ -456,9 +464,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (animated) {
         invalidate();
       }
-      onFrame?.(sample.frameId);
-      if (scene === binding && shown) {
-        input?.presented(changed);
+      try {
+        onFrame?.(sample.frameId);
+      } finally {
+        if (scene === binding && presentedView()) {
+          input?.presented(changed);
+        }
       }
     } finally {
       preparing = false;
@@ -466,9 +477,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
+  function presentedView(): CameraView | null {
+    return shown && backend?.state === 'ready' && !backend.contextLost ? presented : null;
+  }
+
   function canPick(): boolean {
     return (
-      shown &&
+      presentedView() !== null &&
       shownShape === shapeRevision &&
       camera.widthCss === presented.widthCss &&
       camera.heightCss === presented.heightCss
@@ -518,14 +533,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         registerPack(renderer, next.world);
       }
       next.install(renderer);
+      applyFit();
+      invalidate();
       if (replacingSnapshot) {
         controller!.setScene(next.snapshot);
       } else {
         highlights.sync(controller!.getHighlights());
-      }
-      if (scene === next) {
-        applyFit();
-        invalidate();
       }
     });
   }
@@ -757,7 +770,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       },
       {
         controller,
-        view: () => (shown ? presented : null),
+        view: presentedView,
         blocked: (x, y) => previews!.contains(x, y),
         canPick,
         resolve: (xCss, yCss) =>

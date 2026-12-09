@@ -1,6 +1,7 @@
 import type { ChannelMapping, Footprint, Scalar } from '../layout/model.js';
 import type { VolumeTemplate } from '../render/backend.js';
 import { fitsVolumeExtent } from '../render/limits.js';
+import type { ViewMode } from '../viewport/geometry.js';
 import { accentColor, checkedView, compileAppearance, tintColor } from './appearance.js';
 import { compileMaterials } from './atlas.js';
 import {
@@ -24,6 +25,7 @@ import type {
   AssemblyVariantRef,
   CompiledWorldPack,
   ResolvedAssembly,
+  WorldFieldStyle,
   WorldPack,
   WorldTheme,
 } from './types.js';
@@ -96,6 +98,12 @@ const renderResolvers = new WeakMap<
   {
     resolve(request: AssemblyRequest, edit?: AttributeEdit): AssemblyRenderData;
     accent(theme: WorldTheme, monochrome: boolean): AssemblyTint;
+    fieldStyle(
+      mode: ViewMode,
+      theme: WorldTheme,
+      monochrome: boolean,
+      pitch: number,
+    ): WorldFieldStyle;
   }
 >();
 
@@ -113,6 +121,16 @@ export function paletteAccent(
   monochrome: boolean,
 ): AssemblyTint {
   return renderResolvers.get(world)!.accent(theme, monochrome);
+}
+
+export function paletteFieldStyle(
+  world: CompiledWorldPack,
+  mode: ViewMode,
+  theme: WorldTheme,
+  monochrome: boolean,
+  pitch: number,
+): WorldFieldStyle {
+  return renderResolvers.get(world)!.fieldStyle(mode, theme, monochrome, pitch);
 }
 
 /** Internal zero-alloc silhouette resolver lookup for packs compiled by compileWorldPack(). */
@@ -481,6 +499,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       return capture.data!;
     },
     accent: appearance.defaultAccentTint,
+    fieldStyle: appearance.fieldStyleFor,
   });
 
   return compiled;

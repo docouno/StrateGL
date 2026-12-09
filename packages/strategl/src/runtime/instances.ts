@@ -1,4 +1,5 @@
 import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../render/backend.js';
+import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
 import type { Scalar } from '../layout/model.js';
 import type { Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { lower, upper } from '../viewport/geometry.js';
@@ -22,6 +23,11 @@ interface Address {
   readonly page: Page;
   readonly offset: number;
   readonly capacity: number;
+}
+
+interface InstanceEdit {
+  readonly page: Page;
+  readonly update: InstancePatch;
 }
 
 export interface ObjectEntry {
@@ -100,18 +106,26 @@ function representationRequest(request: AssemblyRequest, representation: Represe
 
 function volumeFor(chunk: Chunk, page: Page, plan: boolean): VolumeBatch {
   const { bounds, origin } = chunk;
+  function pageEdge(value: number, anchor: number, widen: (edge: number) => number): number {
+    const local = value - anchor;
+    if (!fitsVolumeCoordinate(local)) {
+      return local;
+    }
+    // Keep numeric padding within the coordinate domain of a valid edge.
+    return Math.max(-MAX_VOLUME_COORDINATE, Math.min(MAX_VOLUME_COORDINATE, widen(value) - anchor));
+  }
   return {
     template: plan ? 'rectangle' : SCENE_BOX,
     material: page.materials,
     geometry: page.geometry,
     attributes: page.attributes,
     bounds: {
-      minU: lower(bounds.minU) - origin[0]!,
-      minV: lower(bounds.minV) - origin[1]!,
-      maxU: upper(bounds.maxU) - origin[0]!,
-      maxV: upper(bounds.maxV) - origin[1]!,
-      minZ: plan ? 0 : lower(bounds.minZ),
-      maxHeightZ: plan ? 0 : upper(bounds.maxHeightZ),
+      minU: pageEdge(bounds.minU, origin[0]!, lower),
+      minV: pageEdge(bounds.minV, origin[1]!, lower),
+      maxU: pageEdge(bounds.maxU, origin[0]!, upper),
+      maxV: pageEdge(bounds.maxV, origin[1]!, upper),
+      minZ: plan ? 0 : pageEdge(bounds.minZ, 0, lower),
+      maxHeightZ: plan ? 0 : pageEdge(bounds.maxHeightZ, 0, upper),
     },
   };
 }
@@ -226,8 +240,8 @@ export function prepareInstanceEdits(
   target: ObjectEntry,
   key: string,
   value: Scalar,
-) {
-  const updates: Array<{ page: Page; update: InstancePatch }> = [];
+): InstanceEdit[] {
+  const updates: InstanceEdit[] = [];
   if (!target.mappedAttributes.has(key)) {
     return updates;
   }
@@ -269,7 +283,7 @@ export function prepareInstanceEdits(
 
 export function publishInstanceEdits(
   backend: RenderBackend,
-  updates: ReturnType<typeof prepareInstanceEdits>,
+  updates: readonly InstanceEdit[],
 ): void {
   for (const { page, update } of updates) {
     const { geometry, attributes, materials, offset } = update;

@@ -1,9 +1,9 @@
 import { check } from '../guards.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
-import { openSnapshot } from '../layout/handle.js';
+import { openSnapshot, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
-import { buildSpatialIndex } from '../layout/spatial-index.js';
+import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import { checkLines, prepareAtlas, prepareTemplate, validateChunk } from '../render/descriptors.js';
 import type { CameraView } from '../viewport/camera.js';
@@ -62,12 +62,32 @@ export function chooseDetail(
   return visible <= 2_000 && pitch >= 10 ? 'full' : 'coarse';
 }
 
+interface ScenePatch {
+  readonly patch: AttributePatch | null;
+  readonly shapeChanged: boolean;
+  readonly visualChanged: boolean;
+}
+
+export interface SceneBinding {
+  readonly snapshot: SceneSnapshot;
+  readonly world: CompiledWorldPack;
+  readonly index: SpatialIndex;
+  readonly bounds: Bounds | null;
+  readonly accents: ReadonlyMap<string, string>;
+  validateResources(): void;
+  install(backend: RenderBackend): void;
+  release(backend: RenderBackend): void;
+  patch(backend: RenderBackend, id: string, key: string, value: Scalar): ScenePatch;
+  countVisible(camera: CameraView, chunks: readonly number[]): number;
+  append(chunkIndex: number, mode: CameraView['mode'], detail: AssemblyDetail, out: string[]): void;
+}
+
 export function prepareScene(
   snapshot: SceneSnapshot,
   world: CompiledWorldPack,
   namespace: string,
   containerAccents?: ReadonlyMap<string, string>,
-) {
+): SceneBinding {
   const index = buildSpatialIndex(snapshot);
   const handle = openSnapshot(snapshot);
   const bounds = sceneBounds(snapshot);
@@ -204,5 +224,3 @@ export function prepareScene(
     },
   };
 }
-
-export type SceneBinding = ReturnType<typeof prepareScene>;

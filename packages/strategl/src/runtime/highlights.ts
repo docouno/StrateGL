@@ -211,6 +211,8 @@ export function createHighlights(
   function updateIso(entry: Entry, target: Exclude<HighlightTarget, { kind: 'container' }>): void {
     const { chunk, kind, row } = target.address;
     const { source, attributes, u, v, z, footprint } = placement(target);
+    const role = dominantRole(target);
+    const dashView = role === 'focused' ? 'isometric' : undefined;
     for (const detail of ['full', 'coarse'] as const) {
       const { stage, scale, silhouette } = world.resolve({
         source,
@@ -226,10 +228,10 @@ export function createHighlights(
       }
       const segments: number[] = [];
       if (silhouette.type === 'rectangle') {
-        addPolyline(segments, footprintPath(u, v, z, footprint[0], footprint[1]), true);
+        addPolyline(segments, footprintPath(u, v, z, footprint[0], footprint[1]), true, dashView);
       } else {
         for (const contour of traceSilhouette(silhouette.boxes, u, v, z)) {
-          addPolyline(segments, contour.points, contour.closed);
+          addPolyline(segments, contour.points, contour.closed, dashView);
         }
       }
       let piece: Piece;
@@ -238,7 +240,7 @@ export function createHighlights(
         piece.page.slots.set(piece.row, segments);
         dirty.add(piece.page);
       } else {
-        piece = write(chunk, kind, row, detail, dominantRole(target), segments);
+        piece = write(chunk, kind, row, detail, role, segments);
         entry.contours.push(piece);
       }
       entry.isoShapes.set(detail, { stage, height, flat, piece });
@@ -296,7 +298,12 @@ export function createHighlights(
       const { chunk, kind, row } = target.address;
       const { u, v, footprint } = placement(target);
       const segments: number[] = [];
-      addPolyline(segments, footprintPath(u, v, 0, footprint[0], footprint[1]), true);
+      addPolyline(
+        segments,
+        footprintPath(u, v, 0, footprint[0], footprint[1]),
+        true,
+        role === 'focused' ? 'plan' : undefined,
+      );
       entry.contours.push(write(chunk, kind, row, 'plan', role, segments));
       updateIso(entry, target);
     }

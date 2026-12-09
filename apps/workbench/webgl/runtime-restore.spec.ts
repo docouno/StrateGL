@@ -158,3 +158,72 @@ test('replays the latest scene and previews after real WebGL context loss', asyn
     draws: 0,
   });
 });
+
+test('cancels a held tap immediately when the WebGL context is lost', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+  });
+  await rendered(page);
+  const position = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const rect = lab.canvas.getBoundingClientRect();
+    const point = lab.engine.project(1.5, 1.5, 0, { x: 0, y: 0 });
+    return { clientX: rect.left + point.x, clientY: rect.top + point.y };
+  });
+  await page.mouse.move(position.clientX, position.clientY);
+  await page.mouse.down();
+  const immediate = await page.evaluate((point) => {
+    const lab = window.runtimeLab;
+    lab.gl.getExtension('WEBGL_lose_context')!.loseContext();
+    lab.canvas.dispatchEvent(
+      new PointerEvent('pointerup', {
+        ...point,
+        pointerId: 1,
+        pointerType: 'mouse',
+        button: 0,
+        bubbles: true,
+      }),
+    );
+    return {
+      contextLost: lab.gl.isContextLost(),
+      state: lab.engine.getStats().state,
+      selection: lab.engine.interaction.selection,
+    };
+  }, position);
+  expect(immediate).toEqual({ contextLost: true, state: 'ready', selection: [] });
+  await page.mouse.up();
+});
+
+test('continues readiness and restoration when state observers throw', async ({ page }) => {
+  await runtimePage(page);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({
+      scene: lab.layout.packScene(lab.scene()),
+      onStateChange(state) {
+        if (state === 'ready' || state === 'pending') {
+          throw new Error('test observer ' + state);
+        }
+      },
+    });
+  });
+  await rendered(page);
+  const before = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const frame = lab.engine.getStats().frameId;
+    const ext = lab.gl.getExtension('WEBGL_lose_context')!;
+    const lost = new Promise((done) =>
+      lab.canvas.addEventListener('webglcontextlost', done, { once: true }),
+    );
+    ext.loseContext();
+    await lost;
+    ext.restoreContext();
+    return frame;
+  });
+  await rendered(page, before);
+  expect(errors).toEqual(['test observer ready', 'test observer pending', 'test observer ready']);
+});

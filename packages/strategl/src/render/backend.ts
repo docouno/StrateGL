@@ -76,7 +76,8 @@ export interface GroundBatch {
 export interface PolylineBatch {
   /**
    * Per section: the original straight span's world start and end (u,v,z), incoming
-   * and outgoing directions (du,dv,dz), cumulative world steps at the original start,
+   * and outgoing directions (du,dv,dz), cumulative projected length at the original
+   * start in units of one projected ground-axis step,
    * and the visible interval [t0,t1] along the span. Use [0,1] for a complete span.
    * Adjacent sections share the same cut parameter. Zero directions denote path ends.
    */

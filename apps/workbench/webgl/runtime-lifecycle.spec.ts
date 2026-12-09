@@ -92,6 +92,7 @@ test('mounts a far scene, keeps template state transactional, and releases its p
     busy.style.cssText = 'width: 80px; height: 80px';
     const newScene = lab.layout.packScene(lab.scene(1_000_000, 2, 4));
     let wrongScene = false;
+    let wrongRevision = false;
     let wrongPack = false;
     let borrowed = false;
     let other: ReturnType<typeof lab.api.mount> | undefined;
@@ -99,6 +100,14 @@ test('mounts a far scene, keeps template state transactional, and releases its p
       engine.setScene({ ...newScene, chunks: [] });
     } catch {
       wrongScene = true;
+    }
+    try {
+      engine.setScene({
+        ...newScene,
+        chunks: [{ ...newScene.chunks[0]!, attributeRevision: -1 }, ...newScene.chunks.slice(1)],
+      });
+    } catch {
+      wrongRevision = true;
     }
     try {
       engine.setWorldPack({ ...lab.api.Prisms, assemblies: [] });
@@ -116,10 +125,18 @@ test('mounts a far scene, keeps template state transactional, and releases its p
     }
     const preserved = engine.interaction.getTarget('test-0')?.bounds.minU;
     engine.setScene(newScene);
-    return { wrongScene, wrongPack, borrowed, preserved, bound: newScene.geometryRevision };
+    return {
+      wrongScene,
+      wrongRevision,
+      wrongPack,
+      borrowed,
+      preserved,
+      bound: newScene.geometryRevision,
+    };
   });
   expect(result).toEqual({
     wrongScene: true,
+    wrongRevision: true,
     wrongPack: true,
     borrowed: true,
     preserved: 1_000_001,
@@ -225,4 +242,52 @@ test('reports backend failure before a frame and no frame after dispose during i
     canvas: true,
   });
   expect(proof.message).toBeTruthy();
+});
+
+test('submits the current scene when a host scene observer throws', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({ scene: lab.layout.packScene(lab.scene(0, 100)) });
+  });
+  await rendered(page);
+  const observed = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const engine = lab.engine;
+    const previous = engine.getStats().frameId;
+    engine.interaction.subscribe(() => {
+      throw new Error('test scene observer');
+    });
+    try {
+      engine.setScene(lab.layout.packScene(lab.scene(0, 2)));
+      return { previous, threw: false };
+    } catch (error) {
+      return { previous, threw: (error as Error).message === 'test scene observer' };
+    }
+  });
+  expect(observed.threw).toBe(true);
+  await rendered(page, observed.previous);
+  expect(await page.evaluate(() => window.runtimeLab.engine.getStats().visibleInstances)).toBe(2);
+});
+
+test('draws when the CSS surface is wider than the drawing buffer', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.host.style.width = '20000px';
+    lab.host.style.height = '20px';
+    lab.mount({ scene: lab.layout.packScene(lab.scene(0, 1)), viewMode: 'plan' });
+  });
+  await rendered(page);
+  const result = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    return {
+      css: lab.canvas.getBoundingClientRect().width,
+      buffer: lab.gl.drawingBufferWidth,
+      stats: lab.engine.getStats(),
+    };
+  });
+  expect(result.css).toBe(20000);
+  expect(result.buffer).toBeGreaterThan(0);
+  expect(result.stats).toMatchObject({ state: 'ready', idle: true, visibleInstances: 1 });
 });

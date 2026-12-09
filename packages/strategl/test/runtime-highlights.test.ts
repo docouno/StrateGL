@@ -6,7 +6,7 @@ import {
 import { openSnapshot, packScene } from '../src/layout.js';
 import type { RenderOverlay } from '../src/render/backend.js';
 import { createHighlights } from '../src/runtime/highlights.js';
-import { compileWorldPack, Prisms } from '../src/index.js';
+import { compileWorldPack, createViewportCamera, Prisms, type ViewMode } from '../src/index.js';
 import { sampleScene } from './scene-fixture.js';
 
 function editHighlightedEntity(count: number) {
@@ -73,8 +73,35 @@ function editHighlightedEntity(count: number) {
   controller.setFocus(id);
   expect(writes).toHaveLength(6);
   expect(writes.filter(([, overlay]) => overlay.polylines[0]!.dash !== undefined)).toHaveLength(3);
+  const overlays = new Map(writes);
+  for (const [mode, detail] of [
+    ['plan', 'full'],
+    ['isometric', 'full'],
+    ['isometric', 'coarse'],
+  ] as const) {
+    const pages: string[] = [];
+    highlights.append(indices[0]!, mode, detail, pages);
+    const focused = pages.flatMap((page) =>
+      (overlays.get(page)?.polylines ?? []).filter(({ dash }) => dash !== undefined),
+    );
+    expect(focused).toHaveLength(1);
+    expectContinuousPrefix(mode, focused[0]!.segments);
+  }
   unsubscribe();
   return changedIterations;
+}
+
+function expectContinuousPrefix(mode: ViewMode, segments: Float64Array): void {
+  const camera = createViewportCamera({ mode });
+  const pitch = camera.cellPitchCss();
+  let distance = 0;
+  for (let i = 0; i < segments.length; i += 15) {
+    const a = camera.project(segments[i]!, segments[i + 1]!, segments[i + 2]!, { x: 0, y: 0 });
+    const b = camera.project(segments[i + 3]!, segments[i + 4]!, segments[i + 5]!, { x: 0, y: 0 });
+    expect(segments[i + 12]! * pitch).toBeCloseTo(distance, 8);
+    distance += Math.hypot(b.x - a.x, b.y - a.y);
+  }
+  expect(distance).toBeGreaterThan(pitch);
 }
 
 test('publishes the same addressed contour pages for one stage edit in a small or large selection', () => {

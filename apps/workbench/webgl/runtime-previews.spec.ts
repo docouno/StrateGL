@@ -322,6 +322,77 @@ test('clears depth where overlapping windows are redrawn in painter order', asyn
   expect(found.colors.second).toEqual(unobstructed);
 });
 
+test('frames authored specimen heights that round up in the volume recipe', async ({ page }) => {
+  await runtimePage(page);
+  const views = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const fixture = lab.pack();
+    const assembly = fixture.assemblies[0]!;
+    const variant = assembly.variants[0]!;
+    const worldPack = {
+      ...fixture,
+      assemblies: [
+        {
+          ...assembly,
+          variants: [
+            { ...variant, sizes: variant.sizes.map((size) => ({ ...size, heightEnvelope: 8.1 })) },
+          ],
+        },
+      ],
+    };
+    const engine = lab.mount({ worldPack, scene: lab.layout.packScene(lab.scene()) });
+    const specimen = engine.specimens.find(({ stage }) => stage === 'tower')!;
+    const views = (['plan', 'isometric'] as const).map((mode, index): SpecimenPreview => ({
+      key: mode,
+      specimenId: specimen.id,
+      rectCss: { x: 290 + 150 * index, y: 80, width: 140, height: 170 },
+      mode,
+      theme: 'light',
+    }));
+    engine.setPreviews(views);
+    return views;
+  });
+  await rendered(page);
+
+  const sample = () =>
+    page.evaluate(() => {
+      const { engine, pixel, area } = window.runtimeLab;
+      return {
+        stats: engine.getStats(),
+        backgrounds: [pixel(292, 82), pixel(442, 82)],
+        models: [area(348, 137, 24, 55), area(498, 137, 24, 55)],
+      };
+    });
+  const before = await sample();
+  expect(before.stats.previewChunkUploads).toBe(2);
+  for (const [index, model] of before.models.entries()) {
+    expect(model.some((channel, i) => channel !== before.backgrounds[index]![i % 4])).toBe(true);
+  }
+
+  await page.evaluate((views) => {
+    const { engine } = window.runtimeLab;
+    const valid = views[0]!;
+    try {
+      engine.setPreviews([
+        { ...valid, theme: 'dark', lit: true },
+        { ...views[1]!, specimenId: 'missing' },
+      ]);
+      throw new Error('Expected the invalid preview batch to throw');
+    } catch (error) {
+      if (!(error instanceof RangeError)) {
+        throw error;
+      }
+    }
+    engine.panBy(1, 0);
+  }, views);
+  await rendered(page, before.stats.frameId);
+  const after = await sample();
+  expect(after.stats.previewChunkUploads).toBe(0);
+  expect(after.stats.attributeUploadBytes).toBe(0);
+  expect(after.backgrounds).toEqual(before.backgrounds);
+  expect(after.models).toEqual(before.models);
+});
+
 test('shows physical rings and independent diagnostics in both projection modes', async ({
   page,
 }) => {

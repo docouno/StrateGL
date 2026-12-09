@@ -1,4 +1,5 @@
 import { check, forEachDense, isPlainObject, own } from '../guards.js';
+import type { Bounds } from '../layout/snapshot.js';
 import type {
   InstancePatch,
   RenderBackend,
@@ -7,6 +8,15 @@ import type {
   RenderRect,
   RenderSubview,
 } from '../render/backend.js';
+import {
+  checkLines,
+  prepareAtlas,
+  prepareTemplate,
+  validateChunk,
+  validateInstancePatches,
+  type AtlasData,
+  type TemplateData,
+} from '../render/descriptors.js';
 import { createViewportCamera } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { resolveAssemblyRender } from '../world/compile.js';
@@ -59,6 +69,27 @@ interface Mask {
 }
 
 const PREVIEW_REGISTRATION = { preview: true } as const;
+
+interface PreviewResources {
+  readonly templates: ReadonlyMap<string, TemplateData>;
+  readonly atlas: AtlasData;
+}
+
+const validationResources = new WeakMap<CompiledWorldPack, PreviewResources>();
+
+function resourcesFor(world: CompiledWorldPack): PreviewResources {
+  let resources = validationResources.get(world);
+  if (!resources) {
+    resources = {
+      templates: new Map(
+        Array.from(world.templates, ([id, template]) => [id, prepareTemplate(template)]),
+      ),
+      atlas: prepareAtlas(world.atlas),
+    };
+    validationResources.set(world, resources);
+  }
+  return resources;
+}
 
 interface Previews {
   set(input: readonly SpecimenPreview[], world: CompiledWorldPack, debug: DebugFlags): void;
@@ -128,6 +159,22 @@ function hasSameDebug(a: Required<DebugFlags>, b: Required<DebugFlags>): boolean
   return a.footprint === b.footprint && a.ports === b.ports && a.origin === b.origin;
 }
 
+function specimenBounds(specimen: AssemblySpecimen, mode: ViewMode): Bounds {
+  const {
+    footprint: [maxU, maxV],
+    heightEnvelope,
+  } = specimen;
+  return {
+    minU: 0,
+    minV: 0,
+    minZ: 0,
+    maxU,
+    maxV,
+    // The volume recipe uses the Float32 envelope. Port heights retain authored precision.
+    maxHeightZ: mode === 'plan' ? 0 : Math.max(heightEnvelope, Math.fround(heightEnvelope)),
+  };
+}
+
 function prepareGeometry(
   world: CompiledWorldPack,
   specimen: AssemblySpecimen,
@@ -143,16 +190,8 @@ function prepareGeometry(
     source,
     view: { mode: options.mode },
   });
-  const [maxU, maxV] = specimen.footprint;
-  const bounds = {
-    minU: 0,
-    minV: 0,
-    minZ: 0,
-    maxU,
-    maxV,
-    maxHeightZ: options.mode === 'plan' ? 0 : specimen.heightEnvelope,
-  };
-  return {
+  const bounds = specimenBounds(specimen, options.mode);
+  const chunk: RenderChunk = {
     originU: 0,
     originV: 0,
     geometryRevision: revision,
@@ -165,6 +204,9 @@ function prepareGeometry(
       attributes: Float32Array.of(...tints[index]!, assembly.emissive),
     })),
   };
+  const { templates, atlas } = resourcesFor(world);
+  validateChunk(chunk, templates, atlas);
+  return chunk;
 }
 
 function prepareOverlay(
@@ -190,26 +232,18 @@ function prepareOverlay(
     true,
     preview.debug,
   );
-  return { revision, polylines: objectDecorBatches(decor, field) };
+  const polylines = objectDecorBatches(decor, field);
+  checkLines(polylines, preview.chunk);
+  return { revision, polylines };
 }
 
 function fitSpecimen(specimen: AssemblySpecimen, options: SpecimenPreview) {
   const { width: widthCss, height: heightCss } = options.rectCss;
   const camera = createViewportCamera({ mode: options.mode, widthCss, heightCss });
-  camera.fitBounds(
-    {
-      minU: 0,
-      minV: 0,
-      minZ: 0,
-      maxU: specimen.footprint[0],
-      maxV: specimen.footprint[1],
-      maxHeightZ: options.mode === 'plan' ? 0 : specimen.heightEnvelope,
-    },
-    {
-      paddingCss: Math.min(10, Math.min(widthCss, heightCss) / 4),
-      durationMs: 0,
-    },
-  );
+  camera.fitBounds(specimenBounds(specimen, options.mode), {
+    paddingCss: Math.min(10, Math.min(widthCss, heightCss) / 4),
+    durationMs: 0,
+  });
   return camera;
 }
 
@@ -275,7 +309,7 @@ export function createPreviews(backend: RenderBackend): Previews {
       const current = currentDebug(options.debug, debug);
       const renderTheme = theme ?? old?.theme ?? 'dark';
       const renderMonochrome = monochrome ?? old?.monochrome ?? false;
-      const paint =
+      const { background, palette } =
         old?.options.mode === mode &&
         old.theme === renderTheme &&
         old.monochrome === renderMonochrome
@@ -297,7 +331,8 @@ export function createPreviews(backend: RenderBackend): Previews {
         monochrome: renderMonochrome,
         view: {
           camera,
-          ...paint,
+          background,
+          palette,
           chunks: old?.view.chunks ?? [id],
           rectCss,
           ...(clipCss === undefined ? {} : { clipCss }),
@@ -311,6 +346,8 @@ export function createPreviews(backend: RenderBackend): Previews {
           offset: 0,
           attributes: Float32Array.of(attributes[0]!, attributes[1]!, attributes[2]!, lit ? 1 : 0),
         }));
+        const { templates, atlas } = resourcesFor(nextWorld);
+        validateInstancePatches(chunk, instances, templates, atlas);
       }
       if (!sameShape || !hasSameDebug(current, old.debug)) {
         changes.push({

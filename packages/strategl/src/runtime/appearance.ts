@@ -1,7 +1,15 @@
-import type { RenderPalette } from '../render/backend.js';
+import type { RenderPalette, SrgbColor } from '../render/backend.js';
 import type { ViewMode } from '../viewport/geometry.js';
-import { paletteAccent } from '../world/compile.js';
-import type { CompiledWorldPack, WorldTheme } from '../world/types.js';
+import { paletteAccent, paletteFieldStyle } from '../world/compile.js';
+import type { CompiledWorldPack, WorldFieldStyle, WorldTheme } from '../world/types.js';
+
+interface WorldPaint {
+  readonly style: WorldFieldStyle;
+  readonly background: SrgbColor;
+  readonly palette: RenderPalette;
+}
+
+const paints = new WeakMap<WorldFieldStyle, WorldPaint>();
 
 export function worldPalette(
   world: CompiledWorldPack,
@@ -9,8 +17,12 @@ export function worldPalette(
   theme: WorldTheme,
   monochrome: boolean,
   cellPitchCss = 0,
-) {
-  const style = world.fieldStyle({ mode, theme, monochrome, cellPitchCss });
+): WorldPaint {
+  const style = paletteFieldStyle(world, mode, theme, monochrome, cellPitchCss);
+  const existing = paints.get(style);
+  if (existing) {
+    return existing;
+  }
   const palette: RenderPalette = {
     field: style.field,
     outline: style.outline.color,
@@ -19,5 +31,7 @@ export function worldPalette(
     accent: [...paletteAccent(world, theme, monochrome), 1],
     monochrome,
   };
-  return { background: style.background, palette };
+  const paint = { style, background: style.background, palette };
+  paints.set(style, paint);
+  return paint;
 }

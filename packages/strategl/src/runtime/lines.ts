@@ -1,6 +1,6 @@
 import type { Footprint, Port } from '../layout/model.js';
 import type { PolylineBatch } from '../render/backend.js';
-import type { ViewMode } from '../viewport/geometry.js';
+import { ISO_HEIGHT, type ViewMode } from '../viewport/geometry.js';
 import type { AssemblyPoint, WorldFieldStyle } from '../world/types.js';
 
 export interface DebugFlags {
@@ -31,8 +31,13 @@ function samePoint(a: AssemblyPoint, b: AssemblyPoint): boolean {
   );
 }
 
-/** Append solid spans with their neighboring directions at joins. */
-export function addPolyline(out: number[], points: readonly AssemblyPoint[], closed = false): void {
+/** Append spans with their neighboring directions and, for dashed strokes, the path prefix. */
+export function addPolyline(
+  out: number[],
+  points: readonly AssemblyPoint[],
+  closed = false,
+  dashView?: ViewMode,
+): void {
   if (points.length < 2) {
     return;
   }
@@ -50,6 +55,7 @@ export function addPolyline(out: number[], points: readonly AssemblyPoint[], clo
     return;
   }
   const count = closed ? vertices.length : vertices.length - 1;
+  let prefix = 0;
   for (let i = 0; i < count; i++) {
     const start = vertices[i]!;
     const end = vertices[(i + 1) % vertices.length]!;
@@ -64,10 +70,21 @@ export function addPolyline(out: number[], points: readonly AssemblyPoint[], clo
       after[0] - end[0],
       after[1] - end[1],
       after[2] - end[2],
-      0,
+      prefix,
       0,
       1,
     );
+    if (dashView !== undefined) {
+      const du = end[0] - start[0];
+      const dv = end[1] - start[1];
+      const dz = end[2] - start[2];
+      // The backend converts this distance to CSS pixels with the pitch of
+      // one ground-axis step. Retained prefixes therefore work at any zoom.
+      prefix +=
+        dashView === 'isometric'
+          ? Math.hypot(du - dv, 0.5 * (du + dv) - ISO_HEIGHT * dz) / Math.sqrt(1.25)
+          : Math.hypot(du, dv);
+    }
   }
 }
 

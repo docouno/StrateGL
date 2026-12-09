@@ -78,6 +78,12 @@ export interface CompiledAppearance {
   readonly outlineTint: (theme: WorldTheme, monochrome: boolean) => AssemblyTint;
   readonly defaultAccentTint: (theme: WorldTheme, monochrome: boolean) => AssemblyTint;
   readonly fieldStyle: (view: WorldFieldView) => WorldFieldStyle;
+  readonly fieldStyleFor: (
+    mode: ViewMode,
+    theme: WorldTheme,
+    monochrome: boolean,
+    cellPitchCss: number,
+  ) => WorldFieldStyle;
 }
 
 function positiveFloat32(value: unknown, message: string): number {
@@ -149,11 +155,12 @@ export function compileAppearance(
   const hairlineWidth = positiveFloat32(own(hairline, 'widthCss'), strokeError);
   const contactWidth = positiveFloat32(own(contact, 'widthCss'), strokeError);
   const radiusWorld = positiveFloat32(own(contact, 'radiusWorld'), strokeError);
-  const minCellPitchCss = own(hairline, 'minCellPitchCss');
+  const rawMinPitch = own(hairline, 'minCellPitchCss');
   check(
-    typeof minCellPitchCss === 'number' && Number.isFinite(minCellPitchCss) && minCellPitchCss >= 0,
+    typeof rawMinPitch === 'number' && Number.isFinite(rawMinPitch) && rawMinPitch >= 0,
     `Invalid hairline minCellPitchCss in pack "${packId}"`,
   );
+  const minCellPitchCss = rawMinPitch;
   const modes = new Set<ViewMode>();
   forEachDense(own(hairline, 'modes'), `field.hairline.modes in pack "${packId}"`, (mode) => {
     check(
@@ -213,6 +220,16 @@ export function compileAppearance(
     return [make(false, false), make(false, true), make(true, false), make(true, true)];
   }
 
+  function fieldStyleFor(
+    mode: ViewMode,
+    theme: WorldTheme,
+    monochrome: boolean,
+    cellPitchCss: number,
+  ): WorldFieldStyle {
+    const showHairline = modes.has(mode) && cellPitchCss >= minCellPitchCss;
+    return styles[theme][(monochrome ? 2 : 0) + (showHairline ? 1 : 0)]!;
+  }
+
   return {
     outlineTint: (theme: WorldTheme, monochrome: boolean) =>
       outlineTints[theme][monochrome ? 1 : 0],
@@ -220,9 +237,8 @@ export function compileAppearance(
       defaultAccentTints[theme][monochrome ? 1 : 0],
     fieldStyle: (view: WorldFieldView): WorldFieldStyle => {
       const checked = checkedView(view, true);
-      const showHairline = modes.has(checked.mode) && checked.cellPitchCss >= minCellPitchCss;
-      const index = (checked.monochrome ? 2 : 0) + (showHairline ? 1 : 0);
-      return styles[checked.theme][index]!;
+      return fieldStyleFor(checked.mode, checked.theme, checked.monochrome, checked.cellPitchCss);
     },
+    fieldStyleFor,
   };
 }
