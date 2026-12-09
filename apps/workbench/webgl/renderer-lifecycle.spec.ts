@@ -16,7 +16,7 @@ test('keeps disposal terminal when reading a frame window closes the backend', a
         return [
           {
             camera,
-            background: [0, 0, 0, 1],
+            background: [0, 0, 0, 1] as const,
             chunks: ['card'],
             rectCss: { x: 0, y: 0, width: 64, height: 64 },
           },
@@ -52,7 +52,7 @@ test('makes no GPU submission after disposal while reading the camera', async ({
       ...frame,
       camera: {
         ...camera,
-        get mode() {
+        get mode(): 'plan' {
           backend.dispose();
           gl.clearColor(1, 0, 0, 1);
           gl.clear(gl.COLOR_BUFFER_BIT);
