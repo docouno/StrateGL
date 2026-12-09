@@ -221,6 +221,8 @@ test('continues readiness and restoration when state observers throw', async ({ 
     );
     ext.loseContext();
     await lost;
+    // Chromium permits restoration only after the loss event finishes dispatching.
+    await lab.ticks(1);
     ext.restoreContext();
     return frame;
   });
