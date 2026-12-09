@@ -1,18 +1,29 @@
+function matchesLayoutSize(cssSize: string, observed: number, offset: number): boolean {
+  if (observed === 0 && offset === 0) {
+    return true;
+  }
+  // CSSOM may round its serialization to six significant digits.
+  return (
+    cssSize.endsWith('px') &&
+    Math.abs(Number.parseFloat(cssSize) - observed) <= Math.max(1, observed) * 5e-6
+  );
+}
+
 /** Observe the physical CSS border box, independently of visual transforms. */
 export function observeSurfaceSize(
   surface: HTMLElement,
   view: Window & typeof globalThis,
   signal: AbortSignal,
   resize: (width: number, height: number) => void,
-): { refreshSize(this: void): void; sizeIsCurrent(this: void): boolean } {
+): { refreshSize(this: void): void; sizeIsCurrent(this: void, forFit?: boolean): boolean } {
   let horizontal = true;
   let awaitingObservation = false;
   const style = view.getComputedStyle(surface);
   let observedWidth = '';
   let observedHeight = '';
-  let visualWidth = 0;
-  let visualHeight = 0;
-  let wideBox = false;
+  let observedBoxWidth = 0;
+  let observedBoxHeight = 0;
+  let observationMatchesLayout = false;
   const path: Node[] = [];
 
   function observeBox(): void {
@@ -21,20 +32,19 @@ export function observeSurfaceSize(
     boxes.observe(surface, { box: 'border-box' });
   }
 
-  function sizeIsCurrent(): boolean {
+  function sizeIsCurrent(forFit = false): boolean {
     if (awaitingObservation || signal.aborted) {
       return false;
     }
-    if (style.width === observedWidth && style.height === observedHeight) {
-      // Some engines round the serialized CSS size of large or zoomed boxes.
-      // Check the visual box too in that case, without inverting its transform.
-      if (!wideBox && (surface.currentCSSZoom ?? 1) <= 1) {
-        return true;
-      }
-      const rect = surface.getBoundingClientRect();
-      if (rect.width === visualWidth && rect.height === visualHeight) {
-        return true;
-      }
+    if (
+      observationMatchesLayout &&
+      style.width === observedWidth &&
+      style.height === observedHeight &&
+      (!forFit ||
+        (Math.max(observedBoxWidth, observedBoxHeight) < 10_000 &&
+          (surface.currentCSSZoom ?? 1) === 1))
+    ) {
+      return true;
     }
     observeBox();
     return false;
@@ -115,10 +125,12 @@ export function observeSurfaceSize(
         break;
       }
     }
-    resize(
-      sx > 0 ? rect.width / sx : surface.offsetWidth,
-      sy > 0 ? rect.height / sy : surface.offsetHeight,
-    );
+    const width = sx > 0 ? rect.width / sx : surface.offsetWidth;
+    const height = sy > 0 ? rect.height / sy : surface.offsetHeight;
+    if (!awaitingObservation && (width !== observedBoxWidth || height !== observedBoxHeight)) {
+      observeBox();
+    }
+    resize(width, height);
   }
 
   const boxes = new view.ResizeObserver((entries) => {
@@ -129,15 +141,14 @@ export function observeSurfaceSize(
     awaitingObservation = false;
     syncPath();
     horizontal = style.writingMode.startsWith('horizontal');
-    const width = horizontal ? size.inlineSize : size.blockSize;
-    const height = horizontal ? size.blockSize : size.inlineSize;
+    observedBoxWidth = horizontal ? size.inlineSize : size.blockSize;
+    observedBoxHeight = horizontal ? size.blockSize : size.inlineSize;
     observedWidth = style.width;
     observedHeight = style.height;
-    const rect = surface.getBoundingClientRect();
-    visualWidth = rect.width;
-    visualHeight = rect.height;
-    wideBox = Math.max(width, height) >= 10_000;
-    resize(width, height);
+    observationMatchesLayout =
+      matchesLayoutSize(observedWidth, observedBoxWidth, surface.offsetWidth) &&
+      matchesLayoutSize(observedHeight, observedBoxHeight, surface.offsetHeight);
+    resize(observedBoxWidth, observedBoxHeight);
   });
 
   // ResizeObserver compares logical sizes. A writing-mode change can swap

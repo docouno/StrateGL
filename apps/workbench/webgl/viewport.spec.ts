@@ -61,6 +61,20 @@ async function pose(page: Page) {
   );
 }
 
+test('refresh restores the observed border box after a rounded transform estimate', async ({
+  page,
+}) => {
+  await mount(
+    page,
+    'plan',
+    '#host { transform: scale(1.1100049,1) } #surface { width: 3600.484375px }',
+  );
+  const width = () => page.evaluate(() => window.camera.widthCss);
+  await expect.poll(width).toBe(3600.484375);
+  await page.evaluate(() => window.refreshSize());
+  await expect.poll(width).toBe(3600.484375);
+});
+
 for (const mode of ['isometric', 'plan'] as const) {
   test(`tracks the wheel anchor, drag and focused screen axes in ${mode}`, async ({ page }) => {
     await mount(page, mode, '#host { transform: scale(2) }');

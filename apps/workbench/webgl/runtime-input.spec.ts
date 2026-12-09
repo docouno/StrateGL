@@ -359,42 +359,54 @@ test('delivers a waiting plan tap when onFrame replaces the WorldPack', async ({
   expect(await selection(page)).toEqual(['test-0']);
 });
 
-test('delays an isometric tap when onFrame changes the viewport size', async ({ page }) => {
-  await runtimePage(page);
-  await page.evaluate(() => {
-    const { layout, host, mount, api } = window.runtimeLab;
-    let resizeNextFrame = false;
-    const engine = mount({
-      scene: layout.packScene(layout.buildFlatScene({ nodeCount: 100 })),
-      viewMode: 'isometric',
-      onFrame() {
-        if (resizeNextFrame) {
-          resizeNextFrame = false;
-          Object.assign(host.style, { width: '200px', height: '180px' });
-        }
-      },
-      interaction: {
-        onBackgroundClick() {
-          host.dataset.background = 'clicked';
+for (const timing of ['during release', 'from onFrame'] as const) {
+  test(`preserves an isometric tap through a resize ${timing}`, async ({ page }) => {
+    await runtimePage(page);
+    await page.evaluate((timing) => {
+      const { layout, host, mount, api } = window.runtimeLab;
+      let resizeNextFrame = false;
+      function resize(): void {
+        Object.assign(host.style, { width: '200px', height: '180px' });
+      }
+      const engine = mount({
+        scene: layout.packScene(layout.buildFlatScene({ nodeCount: 100 })),
+        viewMode: 'isometric',
+        onFrame() {
+          if (resizeNextFrame) {
+            resizeNextFrame = false;
+            resize();
+          }
         },
-      },
-    });
-    const { minU, maxU, minV, maxV } = engine.interaction.getTarget('node-0')!.bounds;
-    engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 150 }, 0);
-    window.addEventListener(
-      'pointerup',
-      () => {
-        resizeNextFrame = true;
-        engine.setWorldPack(api.Prisms);
-      },
-      { capture: true, once: true },
-    );
+        interaction: {
+          onBackgroundClick() {
+            host.dataset.background = 'clicked';
+          },
+        },
+      });
+      const { minU, maxU, minV, maxV } = engine.interaction.getTarget('node-0')!.bounds;
+      engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 150 }, 0);
+      window.addEventListener(
+        'pointerup',
+        () => {
+          if (timing === 'during release') {
+            resize();
+          } else {
+            resizeNextFrame = true;
+          }
+          engine.setWorldPack(api.Prisms);
+        },
+        { capture: true, once: true },
+      );
+    }, timing);
+    await rendered(page);
+    await page.mouse.move(172, 80);
+    await page.mouse.down();
+    await page.mouse.move(175, 80);
+    await page.mouse.up();
+    await expect.poll(() => selection(page)).toEqual(['node-0']);
+    expect(await page.locator('#host').getAttribute('data-background')).toBeNull();
   });
-  await rendered(page);
-  await page.mouse.click(175, 80);
-  await expect.poll(() => selection(page)).toEqual(['node-0']);
-  expect(await page.locator('#host').getAttribute('data-background')).toBeNull();
-});
+}
 
 for (const scenario of [
   'in order',

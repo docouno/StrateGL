@@ -41,6 +41,8 @@ export function attachNavigation(
   const contacts: Contact[] = [];
   let startX = 0;
   let startY = 0;
+  let tapScaleX = 1;
+  let tapScaleY = 1;
   let panX = 0;
   let panY = 0;
   let dragging = false;
@@ -111,6 +113,8 @@ export function attachNavigation(
     if (!dragging) {
       startX = panX = x;
       startY = panY = y;
+      tapScaleX = camera.widthCss / rect.width;
+      tapScaleY = camera.heightCss / rect.height;
     }
     // Focus handlers may synchronously redirect focus or dispose the adapter.
     surface.focus({ preventScroll: true });
@@ -134,8 +138,8 @@ export function attachNavigation(
     }
   }
 
-  function exceedsRadius(x: number, y: number, sx: number, sy: number): boolean {
-    return Math.hypot((x - startX) * sx, (y - startY) * sy) > TAP_RADIUS_CSS;
+  function exceedsRadius(x: number, y: number): boolean {
+    return Math.hypot((x - startX) * tapScaleX, (y - startY) * tapScaleY) > TAP_RADIUS_CSS;
   }
 
   function move(event: PointerEvent): void {
@@ -165,8 +169,8 @@ export function attachNavigation(
     if (contacts.length === 1) {
       if (
         !dragging &&
-        (exceedsRadius(c.x, c.y, sx, sy) ||
-          event.getCoalescedEvents?.().some((e) => exceedsRadius(e.clientX, e.clientY, sx, sy)))
+        (exceedsRadius(c.x, c.y) ||
+          event.getCoalescedEvents?.().some((e) => exceedsRadius(e.clientX, e.clientY)))
       ) {
         tapAllowed = false;
         dragging = true;
@@ -248,7 +252,7 @@ export function attachNavigation(
     const usablePoint = usable(rect);
     const sx = camera.widthCss / rect.width;
     const sy = camera.heightCss / rect.height;
-    const crossed = usablePoint && !dragging && exceedsRadius(x, y, sx, sy);
+    const crossed = usablePoint && !dragging && exceedsRadius(x, y);
     const tap =
       tapAllowed &&
       !crossed &&

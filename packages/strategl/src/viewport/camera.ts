@@ -136,6 +136,17 @@ function lerp(from: number, to: number, t: number): number {
   return Math.sign(from) === Math.sign(to) ? from + (to - from) * t : (1 - t) * from + t * to;
 }
 
+function fitLift(bounds: Bounds): number {
+  return ISO_HEIGHT * lerp(bounds.minZ, bounds.maxHeightZ, 0.5);
+}
+
+/** A pending fit can be applied after switching to isometric view. */
+export function validateIsometricFitBounds(bounds: Bounds): void {
+  const lift = fitLift(bounds);
+  finite(lerp(bounds.minU, bounds.maxU, 0.5) - lift, 'centerU');
+  finite(lerp(bounds.minV, bounds.maxV, 0.5) - lift, 'centerV');
+}
+
 interface Flight {
   start: number;
   duration: number;
@@ -342,7 +353,7 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
         spanX === 0 && spanY === 0
           ? null
           : clampPlan(Math.min(spanX ? w / spanX : Infinity, spanY ? h / spanY : Infinity));
-      const lift = iso ? ISO_HEIGHT * lerp(minZ, maxHeightZ, 0.5) : 0;
+      const lift = iso ? fitLift(fitBoundsScratch) : 0;
       transitionTo(lerp(minU, maxU, 0.5) - lift, lerp(minV, maxV, 0.5) - lift, scale, durationMs);
     },
     setReducedMotion(reduce) {

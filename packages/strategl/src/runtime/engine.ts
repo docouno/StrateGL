@@ -22,6 +22,7 @@ import {
 } from '../render/webgl2.js';
 import {
   createViewportCamera,
+  validateIsometricFitBounds,
   type CameraPose,
   type CameraView,
   type FitOptions,
@@ -209,8 +210,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let backend: OwnedWebGL2Backend | null = null;
   let input: ReturnType<typeof attachRuntimeInput> | undefined;
   let accessibility: AccessibilityHandle | undefined;
-  let surfaceSizeIsCurrent: (() => boolean) | undefined;
+  let surfaceSizeIsCurrent: ((forFit?: boolean) => boolean) | undefined;
   let awaitingSurfaceSize = true;
+  let deferredSurfaceFrame = false;
   let unsubscribe: (() => void) | undefined;
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
@@ -291,15 +293,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function invalidate(): void {
-    if (
-      !awaitingSurfaceSize &&
-      backend?.state === 'ready' &&
-      !disposed &&
-      camera.widthCss > 0 &&
-      camera.heightCss > 0
-    ) {
+    if (backend?.state === 'ready' && !disposed && camera.widthCss > 0 && camera.heightCss > 0) {
       frameQueued = true;
-      loop.invalidate();
+      if (!awaitingSurfaceSize) {
+        loop.invalidate();
+      }
     }
   }
 
@@ -313,6 +311,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function notifyState(state: RenderBackendState): void {
     if (state !== 'ready') {
       discardPresentation();
+      deferredSurfaceFrame = false;
       continuous = false;
       if (frameQueued) {
         loop.dispose();
@@ -366,16 +365,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function applyFit(): void {
     if (fit?.bounds && Math.min(camera.widthCss, camera.heightCss) > fit.options.paddingCss * 2) {
-      camera.fitBounds(fit.bounds, fit.options);
+      const { bounds, options } = fit;
       fit = null;
+      camera.fitBounds(bounds, options);
     }
   }
 
-  function confirmSurfaceSize(): boolean {
+  function confirmSurfaceSize(forFit = false): boolean {
     if (awaitingSurfaceSize) {
       return false;
     }
-    if (surfaceSizeIsCurrent?.()) {
+    if (surfaceSizeIsCurrent?.(forFit)) {
       return true;
     }
     awaitingSurfaceSize = true;
@@ -386,22 +386,36 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     readBounds(bounds, next);
     active();
+    validateIsometricFitBounds(next);
     fit = { bounds: next, options, automatic: false };
-    if (confirmSurfaceSize()) {
+    if (confirmSurfaceSize(true)) {
       applyFit();
     }
   }
 
   function resize(width: number, height: number): void {
+    if (!surfaceSizeIsCurrent?.()) {
+      awaitingSurfaceSize = true;
+      return;
+    }
     const wasAwaiting = awaitingSurfaceSize;
-    awaitingSurfaceSize = false;
     camera.resize(width, height);
     if (!width || !height) {
       discardPresentation();
       continuous = false;
+      deferredSurfaceFrame = false;
+      frameQueued = false;
     }
-    applyFit();
-    if (wasAwaiting) {
+    try {
+      applyFit();
+    } finally {
+      awaitingSurfaceSize = false;
+    }
+    if (deferredSurfaceFrame) {
+      deferredSurfaceFrame = false;
+      // Complete the RAF that waited for layout in this rendering opportunity.
+      frame(clock.now());
+    } else if (wasAwaiting && frameQueued) {
       invalidate();
     }
   }
@@ -434,10 +448,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       renderer?.state !== 'ready' ||
       renderer.contextLost ||
       !camera.widthCss ||
-      !camera.heightCss ||
-      !confirmSurfaceSize()
+      !camera.heightCss
     ) {
       continuous = false;
+      return;
+    }
+    if (!confirmSurfaceSize()) {
+      deferredSurfaceFrame = true;
       return;
     }
     preparing = true;
@@ -593,7 +610,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         registerPack(renderer, next.world);
       }
       next.install(renderer);
-      if (fit?.bounds && confirmSurfaceSize()) {
+      if (fit?.bounds && confirmSurfaceSize(true)) {
         applyFit();
       }
       invalidate();
@@ -612,6 +629,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     disposed = true;
     loop.dispose();
     frameQueued = false;
+    deferredSurfaceFrame = false;
     lifecycle.abort();
     surfaceSizeIsCurrent = undefined;
     resolution?.removeEventListener('change', watchResolution);
@@ -811,7 +829,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         state,
         error: backend?.error ?? terminalError,
         gpuRenderer: backend?.gpuRenderer ?? null,
-        idle: state === 'ready' && !frameQueued && !preparing,
+        idle: state === 'ready' && !frameQueued && !deferredSurfaceFrame && !preparing,
       });
     },
     dispose() {

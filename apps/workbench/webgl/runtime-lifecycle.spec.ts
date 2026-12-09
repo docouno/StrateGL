@@ -187,6 +187,64 @@ test('uses the new CSS size in the first frame after a theme update and resize',
   expect(await submitted.evaluate((sizes) => sizes[1])).toEqual([200, 181]);
 });
 
+test('keeps presenting at the current size while the host layout animates', async ({ page }) => {
+  await runtimePage(page);
+  const submitted = await page.evaluateHandle(() => {
+    const lab = window.runtimeLab;
+    const samples: { css: number; backing: number }[] = [];
+    lab.mount({
+      scene: lab.layout.packScene(lab.scene()),
+      onFrame() {
+        const { width } = lab.canvas.getBoundingClientRect();
+        samples.push({ css: width, backing: lab.gl.drawingBufferWidth });
+      },
+    });
+    return samples;
+  });
+  await rendered(page);
+  await page.evaluate(async () => {
+    const { engine, host, ticks } = window.runtimeLab;
+    const animation = host.animate([{ width: '640px' }, { width: '320px' }], {
+      duration: 1000,
+      iterations: Infinity,
+      direction: 'alternate',
+    });
+    engine.setTheme('light');
+    await ticks(12);
+    animation.cancel();
+  });
+  const samples = await submitted.evaluate((values) => values.slice(1));
+  expect(new Set(samples.map(({ backing }) => backing)).size).toBeGreaterThan(2);
+  for (const { css, backing } of samples) {
+    expect(backing).toBe(Math.round(css));
+  }
+});
+
+test('a changing transform on a zoomed host leaves drawing available', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.host.style.zoom = '1.25';
+    lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+  });
+  await rendered(page);
+  const result = await page.evaluate(async () => {
+    const { engine, host, ticks, gl } = window.runtimeLab;
+    const before = engine.getStats().frameId;
+    const animation = host.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.5)' }], {
+      duration: 1200,
+      iterations: Infinity,
+    });
+    await ticks(3);
+    engine.setTheme('light');
+    await ticks(6);
+    const result = { frames: engine.getStats().frameId - before, width: gl.drawingBufferWidth };
+    animation.cancel();
+    return result;
+  });
+  expect(result).toEqual({ frames: 1, width: 640 });
+});
+
 test('waits for padding to fit on a fractionally scaled host and avoids repeated draws', async ({
   page,
 }) => {
@@ -298,6 +356,45 @@ test('uses the resized box for the first automatic fit after an empty scene', as
   expect(result).toEqual({ corner: { x: 18, y: 8 }, visible: 2 });
 });
 
+test('uses the latest size when a host observer adjusts the box before setting a fit', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry?.contentRect.width === 300) {
+        lab.host.style.width = '500px';
+        observer.disconnect();
+      }
+    });
+    observer.observe(lab.host);
+    lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+  });
+  await rendered(page);
+  const before = await page.evaluate(() => {
+    const { engine, host } = window.runtimeLab;
+    const { frameId } = engine.getStats();
+    host.style.width = '300px';
+    engine.fitBounds(
+      { minU: 0, minV: 0, minZ: 0, maxU: 1000, maxV: 1, maxHeightZ: 0 },
+      {
+        paddingCss: 20,
+        durationMs: 0,
+      },
+    );
+    return frameId;
+  });
+  await rendered(page, before);
+  const actual = await page.evaluate(() => {
+    const { engine, gl } = window.runtimeLab;
+    const left = engine.project(0, 0, 0, { x: 0, y: 0 }).x;
+    const right = engine.project(1000, 0, 0, { x: 0, y: 0 }).x;
+    return { span: right - left, width: gl.drawingBufferWidth };
+  });
+  expect(actual).toEqual({ span: 460, width: 500 });
+});
+
 test('resolves an entity fit against a scene installed while reading fit options', async ({
   page,
 }) => {
@@ -337,6 +434,35 @@ test('returns false for a missing fit target without reading options', async ({ 
     });
   });
   expect(accepted).toBe(false);
+});
+
+test('rejects an unrepresentable fit before deferring it on a hidden surface', async ({ page }) => {
+  await runtimePage(page);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const rejected = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.host.style.display = 'none';
+    const engine = lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'isometric' });
+    let rejected = false;
+    try {
+      engine.fitBounds({
+        minU: -1e308,
+        maxU: -1e308,
+        minV: -1e308,
+        maxV: -1e308,
+        minZ: 1e308,
+        maxHeightZ: 1e308,
+      });
+    } catch (error) {
+      rejected = error instanceof RangeError;
+    }
+    lab.host.style.removeProperty('display');
+    return rejected;
+  });
+  expect(rejected).toBe(true);
+  await rendered(page);
+  expect(errors).toEqual([]);
 });
 
 test('preserves the camera when reading a fit option disposes the engine', async ({ page }) => {
