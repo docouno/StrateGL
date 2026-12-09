@@ -273,20 +273,19 @@ test('drops queued pointer notifications when a callback invalidates the display
   await runtimePage(page);
   await page.evaluate(() => {
     const lab = window.runtimeLab;
-    const scene = lab.layout.packScene(lab.scene());
     const events: string[] = [];
     function record(event: string) {
       events.push(event);
       lab.host.dataset['releaseEvents'] = JSON.stringify(events);
     }
     const engine = lab.mount({
-      scene,
+      scene: lab.layout.packScene(lab.scene()),
       viewMode: 'plan',
       interaction: {
         defaultSelection: ['test-0'],
         onSelectionChange() {
           record('selection');
-          engine.setScene(scene, { containerAccents: new Map() });
+          engine.setScene(lab.layout.packScene(lab.scene(200)));
         },
         onBackgroundClick() {
           record('background');

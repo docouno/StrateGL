@@ -6,7 +6,14 @@ export function observeSurfaceSize(
   resize: (width: number, height: number) => void,
 ): () => void {
   let horizontal = true;
+  let observedWidth: number | undefined;
+  let observedHeight: number | undefined;
   const path: Node[] = [];
+
+  function observeBox(): void {
+    boxes.unobserve(surface);
+    boxes.observe(surface, { box: 'border-box' });
+  }
 
   function parent(node: Node): Node | null {
     if (node instanceof view.Element && node.assignedSlot) {
@@ -42,8 +49,7 @@ export function observeSurfaceSize(
     if (!surface.isConnected) {
       // Reinsertion can happen before the browser ever reports a zero size.
       // Start a new observation so an unchanged logical size is delivered too.
-      boxes.unobserve(surface);
-      boxes.observe(surface, { box: 'border-box' });
+      observeBox();
     }
   }
 
@@ -84,10 +90,14 @@ export function observeSurfaceSize(
         break;
       }
     }
-    resize(
-      sx > 0 ? rect.width / sx : surface.offsetWidth,
-      sy > 0 ? rect.height / sy : surface.offsetHeight,
-    );
+    const width = sx > 0 ? rect.width / sx : surface.offsetWidth;
+    const height = sy > 0 ? rect.height / sy : surface.offsetHeight;
+    if (width !== observedWidth || height !== observedHeight) {
+      // The box can revert to its last reported size before the next layout.
+      // Observe it again so that return is delivered after this synchronous update.
+      observeBox();
+    }
+    resize(width, height);
   }
 
   const boxes = new view.ResizeObserver((entries) => {
@@ -97,10 +107,9 @@ export function observeSurfaceSize(
     }
     syncPath();
     horizontal = view.getComputedStyle(surface).writingMode.startsWith('horizontal');
-    resize(
-      horizontal ? size.inlineSize : size.blockSize,
-      horizontal ? size.blockSize : size.inlineSize,
-    );
+    observedWidth = horizontal ? size.inlineSize : size.blockSize;
+    observedHeight = horizontal ? size.blockSize : size.inlineSize;
+    resize(observedWidth, observedHeight);
   });
 
   // ResizeObserver compares logical sizes. A writing-mode change can swap
@@ -122,9 +131,7 @@ export function observeSurfaceSize(
       }
     }
   });
-  refreshSize();
   view.addEventListener('resize', checkAxes, { signal });
-  boxes.observe(surface, { box: 'border-box' });
   signal.addEventListener(
     'abort',
     () => {
@@ -133,5 +140,6 @@ export function observeSurfaceSize(
     },
     { once: true },
   );
+  refreshSize();
   return refreshSize;
 }

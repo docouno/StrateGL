@@ -42,35 +42,100 @@ test('preserves the first automatic fit through an empty loading scene', async (
   expect(await page.evaluate(() => window.runtimeLab.engine.getStats().visibleInstances)).toBe(2);
 });
 
-test('fits a hidden scene against the current border box when it is revealed', async ({ page }) => {
+for (const { name, hidden, width, height, bounds } of [
+  {
+    name: 'reveal at a smaller size',
+    hidden: true,
+    width: 200,
+    height: 180,
+    bounds: [
+      { x: 30, y: 20 },
+      { x: 170, y: 160 },
+    ],
+  },
+  {
+    name: 'reveal at the previous size',
+    hidden: true,
+    width: 640,
+    height: 420,
+    bounds: [
+      { x: 130, y: 20 },
+      { x: 510, y: 400 },
+    ],
+  },
+  {
+    name: 'visible return to the previous size',
+    hidden: false,
+    width: 640,
+    height: 420,
+    bounds: [
+      { x: 250, y: 140 },
+      { x: 390, y: 280 },
+    ],
+  },
+]) {
+  test(`fits and updates the drawing buffer on ${name}`, async ({ page }) => {
+    await runtimePage(page);
+    await page.evaluate(() => {
+      const lab = window.runtimeLab;
+      lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+    });
+    await rendered(page);
+    const { accepted, frameId } = await page.evaluate(
+      ({ hidden, width, height }) => {
+        const { engine, host } = window.runtimeLab;
+        const { frameId } = engine.getStats();
+        Object.assign(host.style, {
+          display: hidden ? 'none' : '',
+          width: '200px',
+          height: '180px',
+        });
+        const accepted = engine.flyToEntity('test-0', { paddingCss: 20, durationMs: 0 });
+        Object.assign(host.style, { display: '', width: `${width}px`, height: `${height}px` });
+        return { accepted, frameId };
+      },
+      { hidden, width, height },
+    );
+    expect(accepted).toBe(true);
+    await rendered(page, frameId);
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const { engine, gl } = window.runtimeLab;
+          const { minU, minV, maxU, maxV } = engine.interaction.getTarget('test-0')!.bounds;
+          return {
+            bounds: [
+              engine.project(minU, minV, 0, { x: 0, y: 0 }),
+              engine.project(maxU, maxV, 0, { x: 0, y: 0 }),
+            ],
+            buffer: [gl.drawingBufferWidth, gl.drawingBufferHeight],
+          };
+        }),
+      )
+      .toEqual({ bounds, buffer: [width, height] });
+  });
+}
+
+test('stops scheduling frames when a resized surface ends hidden after a fit', async ({ page }) => {
   await runtimePage(page);
   await page.evaluate(() => {
     const lab = window.runtimeLab;
     lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
   });
   await rendered(page);
-  const { accepted, frameId } = await page.evaluate(() => {
-    const { engine, host } = window.runtimeLab;
-    const { frameId } = engine.getStats();
-    Object.assign(host.style, { display: 'none', width: '200px', height: '180px' });
-    const accepted = engine.flyToEntity('test-0', { paddingCss: 20, durationMs: 0 });
-    host.style.removeProperty('display');
-    return { accepted, frameId };
+  const requests = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const { engine, host } = lab;
+    Object.assign(host.style, { width: '200px', height: '180px' });
+    engine.flyToEntity('test-0', { paddingCss: 20, durationMs: 0 });
+    host.style.display = 'none';
+    await lab.ticks(4);
+    lab.resetTrace();
+    engine.panBy(1, 0);
+    await lab.ticks(4);
+    return lab.trace.requests;
   });
-  expect(accepted).toBe(true);
-  await rendered(page, frameId);
-  const bounds = await page.evaluate(() => {
-    const { engine } = window.runtimeLab;
-    const { minU, minV, maxU, maxV } = engine.interaction.getTarget('test-0')!.bounds;
-    return [
-      engine.project(minU, minV, 0, { x: 0, y: 0 }),
-      engine.project(maxU, maxV, 0, { x: 0, y: 0 }),
-    ];
-  });
-  expect(bounds).toEqual([
-    { x: 30, y: 20 },
-    { x: 170, y: 160 },
-  ]);
+  expect(requests).toBe(0);
 });
 
 test('preserves the camera when reading a fit option disposes the engine', async ({ page }) => {
