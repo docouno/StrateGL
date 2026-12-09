@@ -422,12 +422,13 @@ export function attachViewportNavigation(
   const navigation = attachNavigation(surface, camera, view);
   try {
     updateMotion();
-    const refreshSize = observeSurfaceSize(surface, view, abort.signal, (width, height) => {
+    const { refreshSize } = observeSurfaceSize(surface, view, abort.signal, (width, height) => {
       if (!width || !height) {
         navigation.reset();
       }
       camera.resize(width, height);
     });
+    refreshSize();
     media.addEventListener('change', updateMotion, { signal: abort.signal });
     return {
       refreshSize,

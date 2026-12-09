@@ -189,7 +189,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   const surface = doc.createElement('div');
   surface.tabIndex = 0;
   surface.style.cssText =
-    'position:relative;width:100%;height:100%;overflow:hidden;touch-action:none';
+    'position:relative;box-sizing:border-box;width:100%;height:100%;overflow:hidden;touch-action:none';
   const canvas = doc.createElement('canvas');
   canvas.style.cssText = 'display:block;width:100%;height:100%;touch-action:none';
   canvas.setAttribute('aria-hidden', 'true');
@@ -209,8 +209,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let backend: OwnedWebGL2Backend | null = null;
   let input: ReturnType<typeof attachRuntimeInput> | undefined;
   let accessibility: AccessibilityHandle | undefined;
-  let refreshSurfaceSize: (() => void) | undefined;
-  let awaitingSurfaceSize = false;
+  let surfaceSizeIsCurrent: (() => boolean) | undefined;
+  let awaitingSurfaceSize = true;
   let unsubscribe: (() => void) | undefined;
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
@@ -371,25 +371,35 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
+  function confirmSurfaceSize(): boolean {
+    if (awaitingSurfaceSize) {
+      return false;
+    }
+    if (surfaceSizeIsCurrent?.()) {
+      return true;
+    }
+    awaitingSurfaceSize = true;
+    return false;
+  }
+
   function requestFit(bounds: Bounds, options: Required<FitOptions>): void {
     const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     readBounds(bounds, next);
     active();
     fit = { bounds: next, options, automatic: false };
-    refreshSurfaceSize?.();
+    if (confirmSurfaceSize()) {
+      applyFit();
+    }
   }
 
-  function resize(width: number, height: number, confirmed: boolean): void {
+  function resize(width: number, height: number): void {
     const wasAwaiting = awaitingSurfaceSize;
-    awaitingSurfaceSize = !confirmed;
+    awaitingSurfaceSize = false;
+    camera.resize(width, height);
     if (!width || !height) {
       discardPresentation();
       continuous = false;
     }
-    if (!confirmed) {
-      return;
-    }
-    camera.resize(width, height);
     applyFit();
     if (wasAwaiting) {
       invalidate();
@@ -420,12 +430,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const binding = scene;
     const renderer = backend;
     if (
-      awaitingSurfaceSize ||
       !binding ||
       renderer?.state !== 'ready' ||
       renderer.contextLost ||
       !camera.widthCss ||
-      !camera.heightCss
+      !camera.heightCss ||
+      !confirmSurfaceSize()
     ) {
       continuous = false;
       return;
@@ -530,11 +540,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function canPick(): boolean {
     // Plan picking uses the snapshot footprint regardless of the pack or recipe.
     return (
-      !awaitingSurfaceSize &&
       presentedView() !== null &&
       (presented.mode === 'plan' || shownShape === shapeRevision) &&
       camera.widthCss === presented.widthCss &&
-      camera.heightCss === presented.heightCss
+      camera.heightCss === presented.heightCss &&
+      confirmSurfaceSize()
     );
   }
 
@@ -583,8 +593,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         registerPack(renderer, next.world);
       }
       next.install(renderer);
-      if (fit?.bounds) {
-        refreshSurfaceSize?.();
+      if (fit?.bounds && confirmSurfaceSize()) {
+        applyFit();
       }
       invalidate();
       if (replacingSnapshot) {
@@ -603,7 +613,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     loop.dispose();
     frameQueued = false;
     lifecycle.abort();
-    refreshSurfaceSize = undefined;
+    surfaceSizeIsCurrent = undefined;
     resolution?.removeEventListener('change', watchResolution);
     resolution = undefined;
     input?.dispose();
@@ -757,6 +767,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     flyToEntity(id, options) {
       active();
+      if (!controller!.getTarget(id)) {
+        return false;
+      }
       const settings = readFitOptions(options);
       active();
       const target = controller!.getTarget(id);
@@ -875,7 +888,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           }),
       },
     );
-    refreshSurfaceSize = observeSurfaceSize(surface, view, lifecycle.signal, resize);
+    ({ sizeIsCurrent: surfaceSizeIsCurrent } = observeSurfaceSize(
+      surface,
+      view,
+      lifecycle.signal,
+      resize,
+    ));
     motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });
     applyMotion();
     watchResolution();

@@ -58,6 +58,50 @@ const twelveWindows = Array.from({ length: 12 }, (_, index) => ({
   height: 100,
 }));
 
+test('uploads a queued preview on the first visible frame after a resize', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+  });
+  await rendered(page);
+  const hidden = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const { engine, host } = lab;
+    const before = engine.getStats().frameId;
+    lab.resetTrace();
+    await new Promise<void>((done) => {
+      setTimeout(() => {
+        engine.setPreviews([
+          {
+            key: 'preview',
+            specimenId: engine.specimens[0]!.id,
+            mode: 'isometric',
+            rectCss: { x: 10, y: 10, width: 120, height: 110 },
+          },
+        ]);
+        Object.assign(host.style, { display: 'none', width: '200px', height: '180px' });
+        done();
+      });
+    });
+    await lab.ticks(4);
+    const frameId = engine.getStats().frameId;
+    const resolves = lab.trace.resolves;
+    host.style.removeProperty('display');
+    return { before, frameId, resolves };
+  });
+  expect(hidden).toEqual({ before: hidden.frameId, frameId: hidden.frameId, resolves: 0 });
+  await rendered(page, hidden.frameId);
+  const shown = await page.evaluate(() => {
+    const { gl, engine } = window.runtimeLab;
+    return {
+      size: [gl.drawingBufferWidth, gl.drawingBufferHeight],
+      uploads: engine.getStats().previewChunkUploads,
+    };
+  });
+  expect(shown).toEqual({ size: [200, 180], uploads: 1 });
+});
+
 test('composites twelve distinct specimens in one resolve and retains them across a clip or palette change', async ({
   page,
 }) => {

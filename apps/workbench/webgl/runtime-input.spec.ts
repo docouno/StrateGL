@@ -359,6 +359,43 @@ test('delivers a waiting plan tap when onFrame replaces the WorldPack', async ({
   expect(await selection(page)).toEqual(['test-0']);
 });
 
+test('delays an isometric tap when onFrame changes the viewport size', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const { layout, host, mount, api } = window.runtimeLab;
+    let resizeNextFrame = false;
+    const engine = mount({
+      scene: layout.packScene(layout.buildFlatScene({ nodeCount: 100 })),
+      viewMode: 'isometric',
+      onFrame() {
+        if (resizeNextFrame) {
+          resizeNextFrame = false;
+          Object.assign(host.style, { width: '200px', height: '180px' });
+        }
+      },
+      interaction: {
+        onBackgroundClick() {
+          host.dataset.background = 'clicked';
+        },
+      },
+    });
+    const { minU, maxU, minV, maxV } = engine.interaction.getTarget('node-0')!.bounds;
+    engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 150 }, 0);
+    window.addEventListener(
+      'pointerup',
+      () => {
+        resizeNextFrame = true;
+        engine.setWorldPack(api.Prisms);
+      },
+      { capture: true, once: true },
+    );
+  });
+  await rendered(page);
+  await page.mouse.click(175, 80);
+  await expect.poll(() => selection(page)).toEqual(['node-0']);
+  expect(await page.locator('#host').getAttribute('data-background')).toBeNull();
+});
+
 for (const scenario of [
   'in order',
   'across reentrant replacement',

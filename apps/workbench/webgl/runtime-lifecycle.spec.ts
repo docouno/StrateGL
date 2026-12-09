@@ -155,6 +155,38 @@ test('stops scheduling frames when a resized surface ends hidden after a fit', a
   expect(result).toEqual({ frames: 0, requests: 0 });
 });
 
+test('uses the new CSS size in the first frame after a theme update and resize', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const submitted = await page.evaluateHandle(() => {
+    const lab = window.runtimeLab;
+    const buffers: number[][] = [];
+    lab.mount({
+      scene: lab.layout.packScene(lab.scene()),
+      onFrame() {
+        buffers.push([lab.gl.drawingBufferWidth, lab.gl.drawingBufferHeight]);
+      },
+    });
+    return buffers;
+  });
+  await rendered(page);
+  const before = await page.evaluate(
+    () =>
+      new Promise<number>((done) => {
+        setTimeout(() => {
+          const { engine, host } = window.runtimeLab;
+          const { frameId } = engine.getStats();
+          engine.setTheme('light');
+          Object.assign(host.style, { width: '200.25px', height: '180.75px' });
+          done(frameId);
+        });
+      }),
+  );
+  await rendered(page, before);
+  expect(await submitted.evaluate((sizes) => sizes[1])).toEqual([200, 181]);
+});
+
 test('waits for padding to fit on a fractionally scaled host and avoids repeated draws', async ({
   page,
 }) => {
@@ -201,6 +233,42 @@ test('waits for padding to fit on a fractionally scaled host and avoids repeated
     bottomRight: { x: 110, y: 130 },
     repeatedRequests: 0,
   });
+});
+
+test('distinguishes a fractional layout step from transform rounding before a fit', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    Object.assign(lab.host.style, {
+      width: '80px',
+      height: '3000px',
+      transform: 'scale(1,1.2345644)',
+    });
+    lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+  });
+  await rendered(page);
+  const before = await page.evaluate(() => {
+    const { engine, host } = window.runtimeLab;
+    const { frameId } = engine.getStats();
+    host.style.height = '2999.984375px';
+    engine.fitBounds(
+      { minU: 0, minV: 0, minZ: 0, maxU: 1, maxV: 1000, maxHeightZ: 0 },
+      {
+        paddingCss: 20,
+        durationMs: 0,
+      },
+    );
+    host.style.height = '600px';
+    return frameId;
+  });
+  await rendered(page, before);
+  const height = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    return engine.project(1, 1000, 0, { x: 0, y: 0 }).y - engine.project(0, 0, 0, { x: 0, y: 0 }).y;
+  });
+  expect(height).toBeCloseTo(560);
 });
 
 test('uses the resized box for the first automatic fit after an empty scene', async ({ page }) => {
@@ -255,6 +323,20 @@ test('resolves an entity fit against a scene installed while reading fit options
       window.runtimeLab.engine.project(1_000_001.5, -999_998.5, 0, { x: 0, y: 0 }),
     ),
   ).toEqual({ x: 320, y: 210 });
+});
+
+test('returns false for a missing fit target without reading options', async ({ page }) => {
+  await runtimePage(page);
+  const accepted = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const engine = lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+    return engine.flyToEntity('absent', {
+      get paddingCss() {
+        throw new Error('fit options were read for an absent target');
+      },
+    });
+  });
+  expect(accepted).toBe(false);
 });
 
 test('preserves the camera when reading a fit option disposes the engine', async ({ page }) => {

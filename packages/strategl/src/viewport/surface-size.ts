@@ -1,25 +1,43 @@
-function matchesObservedSize(measured: number, observed: number): boolean {
-  // CSSOM rounds transform coefficients. Ignore that roundoff below a layout step.
-  return Math.abs(measured - observed) <= Math.min(1 / 128, observed * 1e-5);
-}
-
 /** Observe the physical CSS border box, independently of visual transforms. */
 export function observeSurfaceSize(
   surface: HTMLElement,
   view: Window & typeof globalThis,
   signal: AbortSignal,
-  resize: (width: number, height: number, confirmed: boolean) => void,
-): () => void {
+  resize: (width: number, height: number) => void,
+): { refreshSize(): void; sizeIsCurrent(): boolean } {
   let horizontal = true;
-  let observedWidth = 0;
-  let observedHeight = 0;
   let awaitingObservation = false;
+  const style = view.getComputedStyle(surface);
+  let observedWidth = '';
+  let observedHeight = '';
+  let visualWidth = 0;
+  let visualHeight = 0;
+  let wideBox = false;
   const path: Node[] = [];
 
   function observeBox(): void {
     awaitingObservation = true;
     boxes.unobserve(surface);
     boxes.observe(surface, { box: 'border-box' });
+  }
+
+  function sizeIsCurrent(): boolean {
+    if (awaitingObservation || signal.aborted) {
+      return false;
+    }
+    if (style.width === observedWidth && style.height === observedHeight) {
+      // Some engines round the serialized CSS size of large or zoomed boxes.
+      // Check the visual box too in that case, without inverting its transform.
+      if (!wideBox && (surface.currentCSSZoom ?? 1) <= 1) {
+        return true;
+      }
+      const rect = surface.getBoundingClientRect();
+      if (rect.width === visualWidth && rect.height === visualHeight) {
+        return true;
+      }
+    }
+    observeBox();
+    return false;
   }
 
   function parent(node: Node): Node | null {
@@ -65,7 +83,7 @@ export function observeSurfaceSize(
       return;
     }
     syncPath();
-    horizontal = view.getComputedStyle(surface).writingMode.startsWith('horizontal');
+    horizontal = style.writingMode.startsWith('horizontal');
     const rect = surface.getBoundingClientRect();
     let sx = surface.currentCSSZoom ?? 1;
     let sy = sx;
@@ -97,19 +115,9 @@ export function observeSurfaceSize(
         break;
       }
     }
-    const width = sx > 0 ? rect.width / sx : surface.offsetWidth;
-    const height = sy > 0 ? rect.height / sy : surface.offsetHeight;
-    const matches =
-      matchesObservedSize(width, observedWidth) && matchesObservedSize(height, observedHeight);
-    if (!matches && !awaitingObservation) {
-      // The box can revert to its last reported size before the next layout.
-      // Observe it again so that return is delivered after this synchronous update.
-      observeBox();
-    }
     resize(
-      matches ? observedWidth : width,
-      matches ? observedHeight : height,
-      !awaitingObservation,
+      sx > 0 ? rect.width / sx : surface.offsetWidth,
+      sy > 0 ? rect.height / sy : surface.offsetHeight,
     );
   }
 
@@ -120,10 +128,16 @@ export function observeSurfaceSize(
     }
     awaitingObservation = false;
     syncPath();
-    horizontal = view.getComputedStyle(surface).writingMode.startsWith('horizontal');
-    observedWidth = horizontal ? size.inlineSize : size.blockSize;
-    observedHeight = horizontal ? size.blockSize : size.inlineSize;
-    resize(observedWidth, observedHeight, !awaitingObservation);
+    horizontal = style.writingMode.startsWith('horizontal');
+    const width = horizontal ? size.inlineSize : size.blockSize;
+    const height = horizontal ? size.blockSize : size.inlineSize;
+    observedWidth = style.width;
+    observedHeight = style.height;
+    const rect = surface.getBoundingClientRect();
+    visualWidth = rect.width;
+    visualHeight = rect.height;
+    wideBox = Math.max(width, height) >= 10_000;
+    resize(width, height);
   });
 
   // ResizeObserver compares logical sizes. A writing-mode change can swap
@@ -133,8 +147,8 @@ export function observeSurfaceSize(
       return;
     }
     syncPath();
-    if (view.getComputedStyle(surface).writingMode.startsWith('horizontal') !== horizontal) {
-      refreshSize();
+    if (!awaitingObservation && style.writingMode.startsWith('horizontal') !== horizontal) {
+      observeBox();
     }
   }
   const styles = new view.MutationObserver((records) => {
@@ -155,6 +169,5 @@ export function observeSurfaceSize(
     { once: true },
   );
   observeBox();
-  refreshSize();
-  return refreshSize;
+  return { refreshSize, sizeIsCurrent };
 }
