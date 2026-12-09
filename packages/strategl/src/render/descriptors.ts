@@ -80,7 +80,7 @@ function checkArray(array: Float32Array | Float64Array, stride: number, label: s
 export function checkColor(color: SrgbColor): void {
   check(Array.isArray(color) && color.length === 4, 'Expected sRGB RGBA color tuple');
   for (let i = 0; i < 4; i++) {
-    const channel = color[i];
+    const channel: unknown = color[i];
     check(
       typeof channel === 'number' && channel >= 0 && channel <= 1,
       'Expected sRGB and alpha channels in [0,1]',
