@@ -1,15 +1,30 @@
 import {
   compileWorldPack,
   createFrameLoop,
+  createInteractionController,
   createViewportCamera,
+  pick,
+  queryFrustumChunks,
   type AssemblyDetail,
   type AssemblyLocalBox,
   type AssemblyRole,
   type AssemblyScale,
+  type BackgroundClickEvent,
   type Bounds,
+  type CameraView,
+  type FocusAnnouncementEvent,
+  type FocusChangeEvent,
+  type FocusTargetInfo,
   type FrameClock,
+  type HighlightTarget,
+  type HoverChangeEvent,
+  type InteractionTarget,
+  type PickFace,
+  type PickResult,
   type RenderBackend,
   type RenderFrame,
+  type SelectionChangeEvent,
+  type SpatialIndex,
   type VolumeBatch,
   type WorldFieldConfig,
   type WorldFieldView,
@@ -17,11 +32,19 @@ import {
   type WorldTheme,
   Prisms,
 } from 'strategl';
+// @ts-expect-error Layout runtime functions must not leak into the root entry point even as types.
+import type { buildSpatialIndex as LeakedBuildSpatialIndex } from 'strategl';
+import { buildSpatialIndex, getTransferList, type SceneSnapshot } from 'strategl/layout';
+
+declare const leakedLayoutFn: LeakedBuildSpatialIndex;
+void leakedLayoutFn;
 
 declare const clock: FrameClock;
 const loop = createFrameLoop(() => {}, clock);
 const camera = createViewportCamera({ now: () => clock.now(), invalidate: loop.invalidate });
 declare const bounds: Bounds;
+// @ts-expect-error Bounds fields are readonly to match snapshot immutability.
+bounds.minU = 0;
 camera.fitBounds(bounds);
 loop.dispose();
 
@@ -34,6 +57,50 @@ const detail: AssemblyDetail = 'full';
 const field: WorldFieldConfig = Prisms.field;
 const declaration: WorldPack = { ...Prisms, field };
 const world = compileWorldPack(declaration);
+declare const snapshot: SceneSnapshot;
+// @ts-expect-error Chunk.attributeRevision is owned by SnapshotHandle and readonly to consumers.
+snapshot.chunks[0]!.attributeRevision = 1;
+const index: SpatialIndex = buildSpatialIndex(snapshot);
+const cameraView: CameraView = frame.camera;
+queryFrustumChunks(index, cameraView, { out: [] });
+getTransferList(snapshot);
+getTransferList(index);
+const result: PickResult = pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
+const revision: number = result.geometryRevision;
+// @ts-expect-error PickResult.worldPoint is readonly to match its frozen runtime object.
+result.worldPoint.u = 0;
+const face: PickFace | undefined =
+  result.kind === 'node' || result.kind === 'landmark' ? result.face : undefined;
+const controller = createInteractionController({
+  snapshot,
+  onHoverChange: (event: HoverChangeEvent) => {
+    void [event.previousId, event.previous, event.next, event.hit, event.source];
+  },
+  onSelectionChange: (event: SelectionChangeEvent) => {
+    void [event.previous, event.next, event.target, event.hit, event.mode, event.source];
+  },
+  onBackgroundClick: (event: BackgroundClickEvent) => {
+    void [event.worldPoint, event.previousSelection, event.clearRequested, event.source];
+  },
+  onFocusChange: (event: FocusChangeEvent) => {
+    if (event.next) {
+      camera.fitBounds(event.next.bounds);
+    }
+  },
+});
+controller.applyHoverHit(result);
+const subscribeUnbound: (listener: () => void) => () => void = controller.subscribe;
+const getHighlightsUnbound: () => readonly HighlightTarget[] = controller.getHighlights;
+const highlights: readonly HighlightTarget[] = getHighlightsUnbound();
+const unsubscribe = subscribeUnbound(() => {});
+unsubscribe();
+const target: InteractionTarget | null = controller.getTarget('node');
+if (target) {
+  camera.fitBounds(target.bounds);
+}
+declare const focusInfo: FocusTargetInfo;
+const announcement: FocusAnnouncementEvent = { type: 'focus', target: focusInfo };
+void [revision, face, highlights, target, announcement];
 const view: WorldFieldView = { mode: 'plan', theme, cellPitchCss: 24 };
 const style = world.fieldStyle(view);
 void style.contact.radiusWorld;

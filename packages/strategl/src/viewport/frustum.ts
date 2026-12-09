@@ -1,0 +1,175 @@
+import { check, isPlainObject } from '../guards.js';
+import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
+import {
+  assertIndexAttached,
+  decodeSpatialIndex,
+  ensureChunkTreeValid,
+  SPATIAL_NODE_SIZE,
+  type SpatialIndex,
+} from '../layout/spatial-index.js';
+import { readCameraView, type CameraView, type ReadCameraView } from './camera.js';
+import { intersectsFrustum, upper } from './geometry.js';
+
+export interface FrustumQueryOptions {
+  readonly marginCss?: number;
+  readonly out?: number[];
+}
+
+// Two counters per level, with at most eight levels for 32-bit node offsets.
+const counters = new Uint32Array(16);
+const cameraScratch: ReadCameraView = {
+  mode: 'isometric',
+  centerU: 0,
+  centerV: 0,
+  planZoom: 1,
+  widthCss: 0,
+  heightCss: 0,
+};
+let sortScratch = new Uint32Array(0);
+let traversing = false;
+
+function sortChunkIndices(result: number[], chunkCount: number, reentrant: boolean): void {
+  const n = result.length;
+  if (n <= 1) {
+    return;
+  }
+  if (n === chunkCount) {
+    for (let i = 0; i < n; i++) {
+      result[i] = i;
+    }
+    return;
+  }
+  if (n < RADIX_SORT_THRESHOLD) {
+    for (let i = 1; i < n; i++) {
+      const value = result[i]!;
+      let j = i - 1;
+      while (j >= 0 && result[j]! > value) {
+        result[j + 1] = result[j]!;
+        j--;
+      }
+      result[j + 1] = value;
+    }
+    return;
+  }
+  let buf: Uint32Array;
+  if (reentrant) {
+    buf = new Uint32Array(n);
+  } else {
+    if (sortScratch.length < n) {
+      let cap = Math.max(RADIX_SORT_THRESHOLD, sortScratch.length);
+      while (cap < n) {
+        cap *= 2;
+      }
+      sortScratch = new Uint32Array(cap);
+    }
+    buf = sortScratch.subarray(0, n);
+  }
+  for (let i = 0; i < n; i++) {
+    buf[i] = result[i]!;
+  }
+  buf.sort();
+  for (let i = 0; i < n; i++) {
+    result[i] = buf[i]!;
+  }
+}
+
+export function queryFrustumChunks(
+  index: SpatialIndex,
+  camera: CameraView,
+  options?: FrustumQueryOptions,
+): number[] {
+  const tree = decodeSpatialIndex(index);
+  ensureChunkTreeValid(tree);
+  readCameraView(camera, cameraScratch);
+  const { mode, centerU, centerV, planZoom, widthCss, heightCss } = cameraScratch;
+  let margin = 0;
+  let out: number[] | undefined;
+  if (options !== undefined) {
+    check(isPlainObject(options), 'Invalid frustum query options');
+    const rawMargin = options.marginCss;
+    const rawOut = options.out;
+    check(
+      rawMargin === undefined ||
+        (typeof rawMargin === 'number' && Number.isFinite(rawMargin) && rawMargin >= 0),
+      'Invalid frustum margin',
+    );
+    check(rawOut === undefined || Array.isArray(rawOut), 'Expected a frustum output array');
+    if (rawMargin !== undefined) {
+      margin = rawMargin;
+    }
+    out = rawOut;
+  }
+  assertIndexAttached(tree);
+  if (widthCss === 0 || heightCss === 0) {
+    const result = out ?? [];
+    result.length = 0;
+    return result;
+  }
+
+  const halfX = upper((widthCss / 2 + margin) / planZoom);
+  const halfY = upper((heightCss / 2 + margin) / planZoom);
+  const diagonal = mode === 'isometric' ? halfY + halfX / 2 : 0;
+  check(
+    Number.isFinite(halfX) && Number.isFinite(halfY) && Number.isFinite(diagonal),
+    'Frustum dimensions exceed Float64 range',
+  );
+
+  const result = out ?? [];
+  result.length = 0;
+  if (tree.chunkCount === 0) {
+    return result;
+  }
+  assertIndexAttached(tree);
+
+  const { chunkTreeBoxes: boxes, chunkTreeIndices: indices, chunkTreeLevels: levels } = tree;
+  const stack = traversing ? new Uint32Array(counters.length) : counters;
+  const wasTraversing = traversing;
+  traversing = true;
+  try {
+    let level = levels.length - 1;
+    const top = level;
+    stack[2 * level] = level > 0 ? levels[level - 1]! : 0;
+    stack[2 * level + 1] = levels[level]!;
+    while (level <= top) {
+      const cursor = 2 * level;
+      const node = stack[cursor]!;
+      if (node === stack[cursor + 1]) {
+        level++;
+        continue;
+      }
+      stack[cursor] = node + 1;
+      const offset = node * 6;
+      if (
+        !intersectsFrustum(
+          mode,
+          centerU,
+          centerV,
+          halfX,
+          halfY,
+          diagonal,
+          boxes[offset]!,
+          boxes[offset + 1]!,
+          boxes[offset + 2]!,
+          boxes[offset + 3]!,
+          boxes[offset + 4]!,
+          boxes[offset + 5]!,
+        )
+      ) {
+        continue;
+      }
+      const child = indices[node]!;
+      if (level === 0) {
+        result.push(child);
+        assertIndexAttached(tree);
+      } else {
+        level--;
+        stack[2 * level] = child;
+        stack[2 * level + 1] = Math.min(child + SPATIAL_NODE_SIZE, levels[level]!);
+      }
+    }
+    sortChunkIndices(result, tree.chunkCount, wasTraversing);
+  } finally {
+    traversing = wasTraversing;
+  }
+  return result;
+}

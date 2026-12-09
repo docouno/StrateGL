@@ -2,17 +2,48 @@ import metadata from '../package.json' with { type: 'json' };
 
 export const version: string = metadata.version;
 
-export type * from './layout.js';
+export type * from './layout/model.js';
+export type * from './layout/snapshot.js';
+export type { ObjectColumns, GroundColumns, SectionColumns } from './layout/columns.js';
+export type { FlatSceneOptions } from './layout/flat-scene.js';
+export type { PackOptions } from './layout/pack.js';
+export type { SpatialIndex } from './layout/spatial-index.js';
+export type { RowAddress, AttributePatch, SnapshotHandle } from './layout/handle.js';
 export type { ScreenPoint, WorldPoint, ViewMode } from './viewport/geometry.js';
 export {
   createViewportCamera,
   type CameraPose,
+  type CameraView,
   type FitOptions,
   type ViewportCamera,
   type ViewportCameraOptions,
 } from './viewport/camera.js';
+export { queryFrustumChunks, type FrustumQueryOptions } from './viewport/frustum.js';
 export { createFrameLoop, type FrameLoop, type FrameClock } from './viewport/frame-loop.js';
-export { attachViewportNavigation } from './viewport/navigation.js';
+export { attachViewportNavigation, type ViewportNavigationHandle } from './viewport/navigation.js';
+export { pick, type PickFace, type PickQuery, type PickResult } from './interaction/pick.js';
+export { createInteractionController } from './interaction/controller.js';
+export type {
+  BackgroundClickEvent,
+  ControlledInteractionState,
+  FocusChangeEvent,
+  HighlightRole,
+  HighlightTarget,
+  HoverChangeEvent,
+  InteractionController,
+  InteractionControllerOptions,
+  InteractionSource,
+  InteractionTarget,
+  SelectionChangeEvent,
+  SelectionMode,
+} from './interaction/controller.js';
+export {
+  attachAccessibility,
+  type AccessibilityHandle,
+  type AccessibilityOptions,
+  type FocusAnnouncementEvent,
+  type FocusTargetInfo,
+} from './interaction/accessibility.js';
 export type * from './render/backend.js';
 export {
   createWebGL2Backend,

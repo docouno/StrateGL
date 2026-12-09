@@ -6,14 +6,16 @@ import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
 import { axisRange, boundary, cellAt, checkOrigin, local, positiveEnd, slices } from './grid.js';
 import type { EdgeEnd, Node, PlacedScene, Port } from './model.js';
 import { preparePath, type PathSegment } from './path.js';
+import { f64AddUp, froundUp } from './round-bounds.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from './snapshot.js';
+import type { MutableBounds } from './validate-snapshot.js';
 import { indexScene, uint32 } from './validation.js';
 
 interface DraftChunk {
   cellU: number;
   cellV: number;
   origin: Float64Array<ArrayBuffer>;
-  bounds: Bounds;
+  bounds: MutableBounds;
   nodes: ObjectRow[];
   landmarks: ObjectRow[];
   ground: GroundRow[];
@@ -21,7 +23,7 @@ interface DraftChunk {
   edges: SectionRow[];
 }
 
-function emptyBounds(): Bounds {
+function emptyBounds(): MutableBounds {
   return {
     minU: Infinity,
     minV: Infinity,
@@ -32,7 +34,7 @@ function emptyBounds(): Bounds {
   };
 }
 
-function include(bounds: Bounds, u: number, v: number, z: number): void {
+function include(bounds: MutableBounds, u: number, v: number, z: number): void {
   bounds.minU = Math.min(bounds.minU, u);
   bounds.minV = Math.min(bounds.minV, v);
   bounds.minZ = Math.min(bounds.minZ, z);
@@ -41,7 +43,7 @@ function include(bounds: Bounds, u: number, v: number, z: number): void {
   bounds.maxHeightZ = Math.max(bounds.maxHeightZ, z);
 }
 
-function union(target: Bounds, source: Bounds): void {
+function union(target: MutableBounds, source: Bounds): void {
   include(target, source.minU, source.minV, source.minZ);
   include(target, source.maxU, source.maxV, source.maxHeightZ);
 }
@@ -155,11 +157,14 @@ export function packScene(
     if (p.heightEnvelope > 0 && !(localTop > baseZ)) {
       throw new Error(`Collapsed height of ${node.id}`);
     }
+    const localMaxZ = f64AddUp(baseZ, heightEnvelope);
+    froundUp(localMaxZ);
     const bounds = emptyBounds();
     include(bounds, p.u, p.v, p.baseZ);
     include(bounds, endU, endV, top);
     include(bounds, ou + u, ov + v, baseZ);
     include(bounds, ou + u + spanU, ov + v + spanV, baseZ + heightEnvelope);
+    include(bounds, ou + f64AddUp(u, spanU), ov + f64AddUp(v, spanV), localMaxZ);
     include(
       bounds,
       ou + Math.fround(u + Math.fround(spanU)),

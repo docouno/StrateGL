@@ -182,7 +182,7 @@ it('changes one scalar and revision in place after transfer, preserving every sp
       enumerable: true,
       writable: true,
     });
-    expected.chunks[index]!.attributeRevision++;
+    (expected.chunks[index]! as { attributeRevision: number }).attributeRevision++;
   });
   for (const [key, value] of [
     ['u', 1],
@@ -265,10 +265,18 @@ it.each([100, 10_000])(
       nodes: observe(snapshot.nodes, 'nodes'),
       landmarks: observe(snapshot.landmarks, 'landmarks'),
       chunks: observe(
-        snapshot.chunks.map((c) => ({
-          ...c,
-          nodes: { ...c.nodes, entityIndex: observe(c.nodes.entityIndex, 'row') },
-        })),
+        snapshot.chunks.map((c) => {
+          const observedRow = observe(c.nodes.entityIndex, 'row');
+          return {
+            ...c,
+            nodes: {
+              ...c.nodes,
+              get entityIndex() {
+                return armed ? observedRow : c.nodes.entityIndex;
+              },
+            },
+          };
+        }),
         'chunks',
       ),
     };

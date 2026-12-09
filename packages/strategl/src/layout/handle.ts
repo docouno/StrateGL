@@ -1,24 +1,48 @@
+import {
+  assertBuffersAttached,
+  check,
+  forEachDense,
+  isAttachedArrayBuffer,
+  isPlainObject,
+  isTypedArray,
+  isTypedArrayWithLength,
+  readAttachedArrayBuffer,
+  typedArrayBuffer,
+  typedArrayLength,
+} from '../guards.js';
 import { checkAttribute, readAttribute } from './attributes.js';
+import { collectTableBuffers } from './columns.js';
 import type { Scalar } from './model.js';
-import type { SceneSnapshot } from './snapshot.js';
+import type { Chunk, SceneSnapshot } from './snapshot.js';
+import { decodeSpatialIndex, type SpatialIndex } from './spatial-index.js';
+import { hasValidOrigin } from './validate-snapshot.js';
 
-export function getTransferList(snapshot: SceneSnapshot): ArrayBuffer[] {
-  const buffers = new Set<ArrayBuffer>();
-  for (const chunk of snapshot.chunks) {
-    buffers.add(chunk.origin.buffer);
-    for (const table of [
-      chunk.nodes,
-      chunk.landmarks,
-      chunk.ground,
-      chunk.corridors,
-      chunk.edges,
-    ]) {
-      for (const column of Object.values(table)) {
-        buffers.add(column.buffer);
-      }
-    }
+export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffer[] {
+  check(isPlainObject(value), 'Expected a SceneSnapshot or SpatialIndex');
+  if ('buffer' in value) {
+    const tree = decodeSpatialIndex(value as unknown as SpatialIndex);
+    return [tree.chunkTreeBoxes.buffer as ArrayBuffer];
   }
-  return [...buffers];
+  const chunks = value.chunks;
+  check(
+    value.schemaVersion === 1 && Array.isArray(chunks),
+    'Expected a SceneSnapshot or SpatialIndex',
+  );
+  const buffers = new Set<ArrayBuffer>();
+  forEachDense(chunks, 'snapshot chunks', (raw) => {
+    check(isPlainObject(raw), 'Invalid snapshot chunk');
+    const origin = raw.origin;
+    check(hasValidOrigin(origin), 'Invalid or detached snapshot chunk');
+    buffers.add(typedArrayBuffer(origin));
+    collectTableBuffers(raw.nodes, 'object', buffers);
+    collectTableBuffers(raw.landmarks, 'object', buffers);
+    collectTableBuffers(raw.ground, 'ground', buffers);
+    collectTableBuffers(raw.corridors, 'section', buffers);
+    collectTableBuffers(raw.edges, 'section', buffers);
+  });
+  const result = [...buffers];
+  assertBuffersAttached(result, 'Invalid or detached snapshot chunk');
+  return result;
 }
 
 export interface RowAddress {
@@ -37,21 +61,49 @@ export interface SnapshotHandle {
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
 }
 
-export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
-  if (snapshot.schemaVersion !== 1) {
-    throw new Error('Unsupported snapshot schemaVersion');
-  }
+function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress> {
   const addresses = new Map<string, RowAddress>();
-  snapshot.chunks.forEach((chunk, index) => {
-    if (!chunk.origin.byteLength) {
-      throw new Error('Cannot open a transferred snapshot');
+  const checkedBuffers: ArrayBuffer[] = [];
+  forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
+    check(isPlainObject(raw), 'Invalid snapshot chunk');
+    const chunk = raw as unknown as Chunk;
+    const origin = chunk.origin;
+    if (!isTypedArray(origin, 'Float64Array')) {
+      throw new RangeError('Invalid snapshot origin');
     }
+    if (typedArrayLength(origin) !== 3) {
+      throw new RangeError('Cannot open a transferred snapshot');
+    }
+    checkedBuffers.push(readAttachedArrayBuffer(typedArrayBuffer(origin)));
     for (const kind of ['nodes', 'landmarks'] as const) {
-      chunk[kind].entityIndex.forEach((entityIndex, row) => {
-        addresses.set(snapshot[kind][entityIndex]!.id, { chunk: index, kind, row });
-      });
+      const ids = chunk[kind]?.entityIndex;
+      if (!ids) {
+        throw new Error('Cannot open a transferred snapshot');
+      }
+      if (!isTypedArray(ids as unknown, 'Uint32Array')) {
+        throw new RangeError('Invalid snapshot entityIndex');
+      }
+      checkedBuffers.push(readAttachedArrayBuffer(typedArrayBuffer(ids)));
+      const length = typedArrayLength(ids);
+      const entities = snapshot[kind];
+      for (let row = 0; row < length; row++) {
+        const entityIndex = ids[row];
+        if (entityIndex === undefined) {
+          throw new RangeError('Cannot open a transferred snapshot');
+        }
+        addresses.set(entities[entityIndex]!.id, { chunk: index, kind, row });
+      }
     }
   });
+  assertBuffersAttached(checkedBuffers, 'Cannot open a transferred snapshot');
+  return addresses;
+}
+
+export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
+  if (!isPlainObject(snapshot) || snapshot.schemaVersion !== 1) {
+    throw new Error('Unsupported snapshot schemaVersion');
+  }
+  const addresses = buildSnapshotAddresses(snapshot);
   return {
     patchAttribute(id, key, value) {
       const address = addresses.get(id);
@@ -60,10 +112,17 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
       }
       checkAttribute(key, value);
       const chunk = snapshot.chunks[address.chunk]!;
-      if (!chunk.origin.byteLength) {
+      const origin = chunk.origin;
+      if (
+        !isTypedArrayWithLength(origin, 'Float64Array', 3) ||
+        !isAttachedArrayBuffer(typedArrayBuffer(origin))
+      ) {
         throw new Error('Cannot patch a transferred snapshot');
       }
-      const entityIndex = chunk[address.kind].entityIndex[address.row]!;
+      const entityIndex = chunk[address.kind].entityIndex[address.row];
+      if (entityIndex === undefined) {
+        throw new Error('Cannot patch a transferred snapshot');
+      }
       const attrs = snapshot[address.kind][entityIndex]!.attributes;
       if (readAttribute(attrs, key) === value) {
         return null;
@@ -78,7 +137,7 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
         enumerable: true,
         configurable: true,
       });
-      chunk.attributeRevision++;
+      (chunk as { attributeRevision: number }).attributeRevision++;
       return {
         ...address,
         key,

@@ -10,7 +10,8 @@ import type {
   VolumeBatch,
   VolumeTemplate,
 } from './backend.js';
-import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin, isTypedArray } from './limits.js';
+import { check, isTypedArray } from '../guards.js';
+import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from './limits.js';
 
 export const GROUND_STRIDE = 4;
 export const SEGMENT_STRIDE = 15;
@@ -58,46 +59,37 @@ function emptyBounds(): VolumeBounds {
   };
 }
 
-function requireCondition(condition: boolean, message: string): asserts condition {
-  if (!condition) {
-    throw new RangeError(message);
-  }
-}
-
 function checkArray(array: ArrayLike<number>, stride: number, label: string): void {
-  requireCondition(array.length % stride === 0, `Invalid ${label} stride`);
+  check(array.length % stride === 0, `Invalid ${label} stride`);
   for (let i = 0; i < array.length; i++) {
-    requireCondition(Number.isFinite(array[i]), `Non-finite ${label} value`);
+    check(Number.isFinite(array[i]), `Non-finite ${label} value`);
   }
 }
 
 export function checkColor(color: SrgbColor): void {
-  requireCondition(Array.isArray(color) && color.length === 4, 'Expected sRGB RGBA color tuple');
+  check(Array.isArray(color) && color.length === 4, 'Expected sRGB RGBA color tuple');
   for (let i = 0; i < 4; i++) {
-    requireCondition(color[i]! >= 0 && color[i]! <= 1, 'Expected sRGB and alpha channels in [0,1]');
+    check(color[i]! >= 0 && color[i]! <= 1, 'Expected sRGB and alpha channels in [0,1]');
   }
 }
 
 export function checkRevision(revision: number): void {
-  requireCondition(Number.isSafeInteger(revision) && revision >= 0, 'Invalid render revision');
+  check(Number.isSafeInteger(revision) && revision >= 0, 'Invalid render revision');
 }
 
 export function prepareTemplate(source: VolumeTemplate): TemplateData {
   const { vertices, indices } = source;
-  requireCondition(
-    isTypedArray(vertices, '[object Float32Array]'),
-    'Expected Float32 template vertices',
-  );
-  requireCondition(
-    isTypedArray(indices, '[object Uint16Array]') || isTypedArray(indices, '[object Uint32Array]'),
+  check(isTypedArray(vertices, 'Float32Array'), 'Expected Float32 template vertices');
+  check(
+    isTypedArray(indices, 'Uint16Array') || isTypedArray(indices, 'Uint32Array'),
     'Expected Uint16 or Uint32 template indices',
   );
   checkArray(vertices, VERTEX_STRIDE, 'template vertex');
-  requireCondition(indices.length > 0 && indices.length % 3 === 0, 'Expected indexed triangles');
+  check(indices.length > 0 && indices.length % 3 === 0, 'Expected indexed triangles');
   const bounds = emptyBounds();
   for (let i = 0; i < indices.length; i++) {
     const j = indices[i]! * VERTEX_STRIDE;
-    requireCondition(j < vertices.length, 'Index outside template vertices');
+    check(j < vertices.length, 'Index outside template vertices');
     bounds.minU = Math.min(bounds.minU, vertices[j]!);
     bounds.maxU = Math.max(bounds.maxU, vertices[j]!);
     bounds.minV = Math.min(bounds.minV, vertices[j + 1]!);
@@ -106,7 +98,7 @@ export function prepareTemplate(source: VolumeTemplate): TemplateData {
     bounds.maxZ = Math.max(bounds.maxZ, vertices[j + 2]!);
   }
   for (let i = 0; i < vertices.length; i += VERTEX_STRIDE) {
-    requireCondition(
+    check(
       (vertices[i + 3]! !== 0 || vertices[i + 4]! !== 0 || vertices[i + 5]! !== 0) &&
         vertices[i + 6]! >= 0 &&
         vertices[i + 6]! <= 1 &&
@@ -120,11 +112,11 @@ export function prepareTemplate(source: VolumeTemplate): TemplateData {
 
 export function prepareAtlas(source: MaterialAtlas): AtlasData {
   const { width, height, albedo, masks, materials: regions } = source;
-  requireCondition(
-    isTypedArray(albedo, '[object Uint8Array]') && isTypedArray(masks, '[object Uint8Array]'),
+  check(
+    isTypedArray(albedo, 'Uint8Array') && isTypedArray(masks, 'Uint8Array'),
     'Expected Uint8 material atlas buffers',
   );
-  requireCondition(
+  check(
     Number.isSafeInteger(width) &&
       width > 0 &&
       Number.isSafeInteger(height) &&
@@ -136,7 +128,7 @@ export function prepareAtlas(source: MaterialAtlas): AtlasData {
   const uvRegions = new Map<ResourceId, MaterialUvRect>();
   for (const region of regions) {
     const { id, x, y, width: w, height: h } = region;
-    requireCondition(
+    check(
       Number.isSafeInteger(x) &&
         x >= 0 &&
         Number.isSafeInteger(y) &&
@@ -162,13 +154,10 @@ export function prepareAtlas(source: MaterialAtlas): AtlasData {
 
 function checkGround(batch: GroundBatch): void {
   checkColor(batch.color);
-  requireCondition(
-    isTypedArray(batch.rectangles, '[object Float32Array]'),
-    'Expected Float32 ground rectangles',
-  );
+  check(isTypedArray(batch.rectangles, 'Float32Array'), 'Expected Float32 ground rectangles');
   checkArray(batch.rectangles, GROUND_STRIDE, 'ground rectangle');
   for (let i = 0; i < batch.rectangles.length; i += GROUND_STRIDE) {
-    requireCondition(
+    check(
       batch.rectangles[i + 2]! > 0 && batch.rectangles[i + 3]! > 0,
       'Invalid ground dimensions',
     );
@@ -177,20 +166,17 @@ function checkGround(batch: GroundBatch): void {
 
 export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigin): void {
   for (const { segments, width, widthUnit, color, dash } of batches) {
-    requireCondition(
-      isTypedArray(segments, '[object Float64Array]'),
-      'Expected Float64 line segments',
-    );
+    check(isTypedArray(segments, 'Float64Array'), 'Expected Float64 line segments');
     checkArray(segments, SEGMENT_STRIDE, 'line segment');
     checkColor(color);
-    requireCondition(
+    check(
       Number.isFinite(Math.fround(width)) &&
         Math.fround(width) > 0 &&
         (widthUnit === 'css' || widthUnit === 'world'),
       'Invalid line width',
     );
     if (dash) {
-      requireCondition(
+      check(
         Math.fround(dash.onCss) > 0 &&
           Math.fround(dash.offCss) > 0 &&
           Number.isFinite(Math.fround(dash.onCss + dash.offCss)),
@@ -201,8 +187,8 @@ export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigi
       const prefix = segments[i + 12]!;
       const from = segments[i + 13]!;
       const to = segments[i + 14]!;
-      requireCondition(prefix >= 0 && Number.isFinite(Math.fround(prefix)), 'Invalid path prefix');
-      requireCondition(from >= 0 && from < to && to <= 1, 'Invalid section interval');
+      check(prefix >= 0 && Number.isFinite(Math.fround(prefix)), 'Invalid path prefix');
+      check(from >= 0 && from < to && to <= 1, 'Invalid section interval');
       let nonzero = false;
       for (let axis = 0; axis < 3; axis++) {
         const start = segments[i + axis]!;
@@ -211,7 +197,7 @@ export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigi
         const startValue = axis === 2 ? ISO_HEIGHT * start : start - anchor;
         const endValue = axis === 2 ? ISO_HEIGHT * end : end - anchor;
         const difference = Math.fround(end - start);
-        requireCondition(
+        check(
           Number.isFinite(Math.fround(startValue)) &&
             Number.isFinite(Math.fround(endValue)) &&
             Number.isFinite(difference) &&
@@ -221,23 +207,17 @@ export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigi
         );
         nonzero ||= difference !== 0;
       }
-      requireCondition(nonzero, 'Expected a nonzero line span');
+      check(nonzero, 'Expected a nonzero line span');
     }
   }
 }
 
 function checkAttributes(batch: VolumeBatch, count: number): void {
   const { attributes } = batch;
-  requireCondition(
-    isTypedArray(attributes, '[object Float32Array]'),
-    'Expected Float32 instance attributes',
-  );
-  requireCondition(
-    attributes.length === count * ATTRIBUTE_STRIDE,
-    'Invalid instance attribute count',
-  );
+  check(isTypedArray(attributes, 'Float32Array'), 'Expected Float32 instance attributes');
+  check(attributes.length === count * ATTRIBUTE_STRIDE, 'Invalid instance attribute count');
   for (let i = 0; i < attributes.length; i += ATTRIBUTE_STRIDE) {
-    requireCondition(
+    check(
       attributes[i]! >= 0 &&
         attributes[i]! <= 1 &&
         attributes[i + 1]! >= 0 &&
@@ -271,11 +251,11 @@ function accumulateVolumeBounds(
     const su = geometry[i + 3]!;
     const sv = geometry[i + 4]!;
     const sz = geometry[i + 5]!;
-    requireCondition(
+    check(
       fitsVolumeExtent(u) && fitsVolumeExtent(v) && fitsVolumeExtent(z),
       'Instance anchor exceeds supported local range',
     );
-    requireCondition(
+    check(
       fitsVolumeExtent(su) &&
         Math.fround(su) > 0 &&
         fitsVolumeExtent(sv) &&
@@ -290,7 +270,7 @@ function accumulateVolumeBounds(
     const maxV = v + tMaxV * sv;
     const minZ = z + tMinZ * sz;
     const maxZ = z + tMaxZ * sz;
-    requireCondition(
+    check(
       fitsVolumeCoordinate(minU) &&
         fitsVolumeCoordinate(maxU) &&
         fitsVolumeCoordinate(minV) &&
@@ -346,10 +326,7 @@ export function prepareChunk(
   templates: ReadonlyMap<ResourceId, TemplateData>,
   atlas: AtlasData | null,
 ): ChunkData {
-  requireCondition(
-    fitsWorldOrigin(source.originU) && fitsWorldOrigin(source.originV),
-    'Invalid chunk origin',
-  );
+  check(fitsWorldOrigin(source.originU) && fitsWorldOrigin(source.originV), 'Invalid chunk origin');
   for (const ground of source.ground ?? []) {
     checkGround(ground);
   }
@@ -357,18 +334,12 @@ export function prepareChunk(
   const bounds = emptyBounds();
   let hasVolumes = false;
   for (const batch of source.volumes ?? []) {
-    requireCondition(
-      atlas?.uvRegions.has(batch.material) ?? false,
-      `Unknown material: ${batch.material}`,
-    );
+    check(atlas?.uvRegions.has(batch.material) ?? false, `Unknown material: ${batch.material}`);
     const template = templates.get(batch.template);
-    requireCondition(template !== undefined, `Unknown template: ${batch.template}`);
+    check(template !== undefined, `Unknown template: ${batch.template}`);
     const { geometry } = batch;
-    requireCondition(
-      isTypedArray(geometry, '[object Float64Array]'),
-      'Expected Float64 instance geometry',
-    );
-    requireCondition(geometry.length % INSTANCE_STRIDE === 0, 'Invalid instance geometry stride');
+    check(isTypedArray(geometry, 'Float64Array'), 'Expected Float64 instance geometry');
+    check(geometry.length % INSTANCE_STRIDE === 0, 'Invalid instance geometry stride');
     checkAttributes(batch, geometry.length / INSTANCE_STRIDE);
     if (accumulateVolumeBounds(bounds, geometry, template.bounds)) {
       hasVolumes = true;
@@ -381,10 +352,7 @@ export function prepareChunk(
 export function replaceAttributes(previous: RenderChunk, update: RenderChunk): RenderChunk {
   const volumes = previous.volumes ?? [];
   const next = update.volumes ?? [];
-  requireCondition(
-    volumes.length === next.length,
-    'Attribute update must match retained volume batches',
-  );
+  check(volumes.length === next.length, 'Attribute update must match retained volume batches');
   return {
     ...previous,
     attributeRevision: update.attributeRevision,

@@ -41,10 +41,12 @@ Indices, spans and sequence numbers are Uint32. Local geometry is Float32. Colum
 
 ## Transfer and updates
 
-Pass the snapshot and `getTransferList(snapshot)` to `structuredClone` or a worker's `postMessage`. The list includes each owned backing buffer once. Transfer detaches the sender's buffers. The canonical input remains usable for a new pack.
+Pass the snapshot and `getTransferList(snapshot)` to `structuredClone` or a worker's `postMessage`. The same `getTransferList()` helper also accepts a `SpatialIndex`. The list includes each owned backing buffer once. Transfer detaches the sender's buffers. The canonical input remains usable for a new pack.
 
 At the receiver, `openSnapshot(snapshot)` builds a local ID-to-row index once. `patchAttribute(id, key, value)` updates one raw string, finite number or boolean on a node or landmark. Expected work for a fixed-size key is constant in the scene size. A change returns `{ chunk, kind, row, key, geometryRevision, attributeRevision }`. Only the owning chunk's attribute revision advances. An equal value returns `null`; invalid targets, reserved structural keys and invalid values throw before mutation. The geometry buffers and bounds keep their identities. `ChannelMapping` declares how a visual pack may interpret an attribute as height, stage, color or indicator.
 
 Use `readAttribute(entity.attributes, mapping.attribute)` to read user-defined keys. It returns an own scalar value or `undefined` for an absent field. The same operation accepts optional edge metadata. For example, an absent `constructor` returns `undefined`, and an explicitly supplied `constructor: false` returns `false`.
 
 A structural edit, including a change to the envelope, requires packing the edited input with `packScene(scene, { geometryRevision: previous.geometryRevision + 1 })`. Each new snapshot starts its chunk attribute revisions at zero. Row addresses apply only to the snapshot that produced them.
+
+Use [the spatial index](picking-and-focus.md) to query visible chunks and pick scene entities. It transfers separately and can be reused across attribute patches.

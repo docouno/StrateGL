@@ -48,8 +48,38 @@ interface CompiledStage {
   readonly threshold: number;
   readonly boxes: readonly AssemblyBox[];
   readonly shell: AssemblyBox;
+  readonly coarseBoxes: readonly AssemblyBox[];
   readonly full: readonly TemplatePart[];
   readonly coarse: readonly TemplatePart[];
+}
+
+export interface SilhouetteView {
+  flat: boolean;
+  shell: AssemblyBox | null;
+  boxes: readonly AssemblyBox[];
+  scaleU: number;
+  scaleV: number;
+  scaleZ: number;
+}
+
+export type SilhouetteResolver = (
+  isNode: boolean,
+  landmarkKind: string | undefined,
+  spanU: number,
+  spanV: number,
+  heightEnvelope: number,
+  attributes: unknown,
+  coarse: boolean,
+  out: SilhouetteView,
+) => void;
+
+const fastSilhouettes = new WeakMap<CompiledWorldPack, SilhouetteResolver>();
+
+/** Internal zero-alloc silhouette resolver lookup for packs compiled by compileWorldPack(). */
+export function getFastSilhouetteResolver(
+  world: CompiledWorldPack,
+): SilhouetteResolver | undefined {
+  return fastSilhouettes.get(world);
 }
 
 interface CompiledVariant extends AssemblyVariantRef {
@@ -166,13 +196,15 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       return makePart(template, material);
     });
     const shell = enclosingBox(boxes, coarseMaterial);
+    const coarseBoxes = [shell];
     const template = resourceId(ref.assembly, ref.variant, stageId, 'coarse');
-    templates.set(template, boxTemplate([shell]));
+    templates.set(template, boxTemplate(coarseBoxes));
     return {
       id: stageId,
       threshold,
       boxes,
       shell,
+      coarseBoxes,
       full,
       coarse: [makePart(template, coarseMaterial)],
     };
@@ -388,8 +420,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     }
   }
   const frozenSpecimens = deepFreeze(specimens);
-
-  return Object.freeze({
+  const compiled: CompiledWorldPack = Object.freeze({
     id,
     atlas,
     templates,
@@ -397,6 +428,87 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     fieldStyle: appearance.fieldStyle,
     resolve,
   });
+  fastSilhouettes.set(compiled, resolveSilhouette);
+
+  return compiled;
+
+  function selectStage(
+    variant: CompiledVariant,
+    attributes: Record<string, unknown> | undefined,
+  ): CompiledStage {
+    const rawMetric =
+      attributes !== undefined && variant.stageAttr !== undefined
+        ? own(attributes, variant.stageAttr)
+        : undefined;
+    const metric = finiteAttribute(rawMetric);
+    let stage = variant.stages[0]!;
+    if (metric !== undefined) {
+      for (let i = variant.stages.length - 1; i >= 0; i--) {
+        if (variant.stages[i]!.threshold <= metric) {
+          stage = variant.stages[i]!;
+          break;
+        }
+      }
+    }
+    return stage;
+  }
+
+  function scaledHeightFor(
+    variant: CompiledVariant,
+    envelope: number,
+    attributes: Record<string, unknown> | undefined,
+  ): number {
+    const rawHeight =
+      attributes !== undefined && variant.heightAttr !== undefined
+        ? own(attributes, variant.heightAttr)
+        : undefined;
+    const height = finiteAttribute(rawHeight) ?? 1;
+    const clampedHeight = height <= 0 ? 0 : height >= 1 ? 1 : height;
+    return normZero(Math.fround(envelope * clampedHeight));
+  }
+
+  function resolveSilhouette(
+    isNode: boolean,
+    landmarkKind: string | undefined,
+    spanU: number,
+    spanV: number,
+    heightEnvelope: number,
+    rawAttributes: unknown,
+    coarse: boolean,
+    out: SilhouetteView,
+  ): void {
+    if (rawAttributes !== undefined && !isPlainObject(rawAttributes)) {
+      throw new RangeError('Invalid attributes record');
+    }
+    let variant: CompiledVariant;
+    if (isNode) {
+      variant = node;
+    } else {
+      if (typeof landmarkKind !== 'string' || landmarkKind.length === 0) {
+        throw new RangeError(`Invalid landmark kind "${formatValue(landmarkKind)}"`);
+      }
+      variant = landmarks.get(landmarkKind) ?? fallback;
+    }
+    if (
+      !Number.isInteger(spanU) ||
+      spanU <= 0 ||
+      spanU > 0xffffffff ||
+      !Number.isInteger(spanV) ||
+      spanV <= 0 ||
+      spanV > 0xffffffff
+    ) {
+      throw new RangeError(`Invalid footprint in ${variant.label}`);
+    }
+    const envelope = normZero(Math.fround(checkedEnvelope(heightEnvelope, variant.label)));
+    const stage = selectStage(variant, rawAttributes);
+    const scaledHeight = scaledHeightFor(variant, envelope, rawAttributes);
+    out.flat = scaledHeight === 0;
+    out.shell = !coarse && stage.boxes.length > 1 ? stage.shell : null;
+    out.boxes = coarse ? stage.coarseBoxes : stage.boxes;
+    out.scaleU = spanU;
+    out.scaleV = spanV;
+    out.scaleZ = scaledHeight;
+  }
 
   function resolve(rawRequest: AssemblyRequest): ResolvedAssembly {
     if (!isPlainObject(rawRequest)) {
@@ -459,29 +571,10 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     }
 
     if (stage === undefined) {
-      const rawMetric =
-        attributes !== undefined && variant.stageAttr !== undefined
-          ? own(attributes, variant.stageAttr)
-          : undefined;
-      const metric = finiteAttribute(rawMetric);
-      stage = variant.stages[0]!;
-      if (metric !== undefined) {
-        for (let i = variant.stages.length - 1; i >= 0; i--) {
-          if (variant.stages[i]!.threshold <= metric) {
-            stage = variant.stages[i]!;
-            break;
-          }
-        }
-      }
+      stage = selectStage(variant, attributes);
     }
 
-    const rawHeight =
-      attributes !== undefined && variant.heightAttr !== undefined
-        ? own(attributes, variant.heightAttr)
-        : undefined;
-    const height = finiteAttribute(rawHeight) ?? 1;
-    const clampedHeight = height <= 0 ? 0 : height >= 1 ? 1 : height;
-    const scaledHeight = normZero(Math.fround(envelope * clampedHeight));
+    const scaledHeight = scaledHeightFor(variant, envelope, attributes);
     const flat = view.mode === 'plan' || scaledHeight === 0;
     const scale: AssemblyScale = [footprint[0], footprint[1], flat ? 1 : scaledHeight];
     const coarse = detail === 'coarse';

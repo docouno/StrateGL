@@ -1,0 +1,798 @@
+import { check, isPlainObject } from '../guards.js';
+import type { SceneSnapshot } from '../layout/snapshot.js';
+import type { CameraView } from '../viewport/camera.js';
+import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
+import type { InteractionController, InteractionTarget } from './controller.js';
+import {
+  buildFocusTraversal,
+  focusTargetInfo,
+  type FocusTargetInfo,
+  type FocusTraversal,
+} from './focus-traversal.js';
+import {
+  buildTargetIndex,
+  findSingleSelectionDelta,
+  getControllerTargetIndex,
+  type SelectionDelta,
+  type TargetIndex,
+} from './target-index.js';
+
+export type { FocusTargetInfo } from './focus-traversal.js';
+
+export type FocusAnnouncementEvent =
+  | { readonly type: 'focus'; readonly target: FocusTargetInfo }
+  | {
+      readonly type: 'select';
+      readonly target: FocusTargetInfo;
+      readonly selected: boolean;
+      readonly selectionCount: number;
+    }
+  | { readonly type: 'selection-updated'; readonly selectionCount: number }
+  | { readonly type: 'focus-cleared' }
+  | { readonly type: 'selection-cleared' }
+  | { readonly type: 'empty' };
+
+export interface AccessibilityOptions {
+  readonly controller: InteractionController;
+  readonly camera: Pick<CameraView, 'mode' | 'centerU' | 'centerV'>;
+  /** Name used for the inner tree and an unlabelled surface. Defaults to "Spatial graph". */
+  readonly label?: string;
+  readonly describeTarget?: (target: FocusTargetInfo) => string;
+  /** Return an empty string to suppress the live announcement. */
+  readonly formatAnnouncement?: (event: FocusAnnouncementEvent) => string;
+}
+
+export interface AccessibilityHandle {
+  dispose(): void;
+}
+
+interface KeySelection {
+  readonly kind: 'replace' | 'toggle-off';
+  readonly targetId: string;
+}
+
+const activeSurfaces = /* @__PURE__ */ new WeakSet<HTMLElement>();
+const EMPTY_SELECTION: readonly string[] = /* @__PURE__ */ Object.freeze([]);
+const noop = (): void => {};
+const entryAttributes = [
+  'aria-label',
+  'aria-selected',
+  'aria-level',
+  'aria-posinset',
+  'aria-setsize',
+] as const;
+const defaultName = 'Spatial graph';
+const LAZY_SCAN_ENTITY_LIMIT = 1024;
+const LAZY_SCAN_CHUNK_OVERHEAD = 16;
+const LAZY_SCAN_BUILD_FACTOR = 4;
+let nextTreeId = 0;
+
+function createAccessibilityHandle(cleanup: () => void): AccessibilityHandle {
+  let release: (() => void) | null = cleanup;
+  return {
+    dispose() {
+      const fn = release;
+      if (fn !== null) {
+        release = null;
+        fn();
+      }
+    },
+  };
+}
+
+function estimateFallbackScanWork(
+  targetIndex: TargetIndex,
+  target: InteractionTarget,
+  budget: number,
+): number {
+  let work = targetIndex.containerCount;
+  if (target.kind === 'container' || work >= budget) {
+    return work;
+  }
+  const fi = target.fragmentIndex;
+  const fragEntities = targetIndex.fragmentEntityCounts[fi]!;
+  if (work + fragEntities >= budget) {
+    return work + fragEntities;
+  }
+  const minChunk = targetIndex.fragmentMinChunk[fi]!;
+  const maxChunk = targetIndex.fragmentMaxChunk[fi]!;
+  for (let ci = minChunk; ci <= maxChunk; ci++) {
+    work +=
+      LAZY_SCAN_CHUNK_OVERHEAD +
+      targetIndex.chunkNodeCounts[ci]! +
+      targetIndex.chunkLandmarkCounts[ci]!;
+    if (work >= budget) {
+      return work;
+    }
+  }
+  return work;
+}
+
+function validateOptions(options: AccessibilityOptions): void {
+  check(isPlainObject(options), 'Expected accessibility options');
+  const { controller, camera, label, describeTarget, formatAnnouncement } = options;
+  check(
+    Boolean(controller) &&
+      typeof controller.getTarget === 'function' &&
+      typeof controller.subscribe === 'function' &&
+      typeof controller.setFocus === 'function' &&
+      typeof controller.select === 'function' &&
+      typeof controller.clearSelection === 'function',
+    'Expected an interaction controller',
+  );
+  check(
+    Boolean(camera) &&
+      (camera.mode === 'isometric' || camera.mode === 'plan') &&
+      Number.isFinite(camera.centerU) &&
+      Number.isFinite(camera.centerV),
+    'Expected a valid focus camera',
+  );
+  check(
+    label === undefined || (typeof label === 'string' && label.trim().length > 0),
+    'Expected a nonempty accessibility label',
+  );
+  check(
+    (describeTarget === undefined || typeof describeTarget === 'function') &&
+      (formatAnnouncement === undefined || typeof formatAnnouncement === 'function'),
+    'Expected accessibility callbacks to be functions',
+  );
+}
+
+function defaultDescription(target: FocusTargetInfo): string {
+  switch (target.kind) {
+    case 'node':
+      return `Node ${target.id}, in ${target.containerId}`;
+    case 'landmark':
+      return `Landmark ${target.id} (${target.landmarkKind}), in ${target.containerId}`;
+    case 'container':
+      return `Container ${target.id}, ${itemCount(target.childCount)}`;
+  }
+}
+
+function itemCount(count: number): string {
+  return `${count} ${count === 1 ? 'item' : 'items'}`;
+}
+
+function defaultAnnouncement(
+  event: FocusAnnouncementEvent,
+  name: (target: FocusTargetInfo) => string,
+): string {
+  switch (event.type) {
+    case 'focus':
+      return '';
+    case 'select':
+      return `${event.selected ? 'Selected' : 'Deselected'} ${name(event.target)}. ${itemCount(event.selectionCount)} selected.`;
+    case 'selection-updated':
+      return `${itemCount(event.selectionCount)} selected.`;
+    case 'focus-cleared':
+      return 'Graph focus cleared.';
+    case 'selection-cleared':
+      return 'Selection cleared.';
+    case 'empty':
+      return 'No graph items.';
+  }
+}
+
+function setAttribute(element: HTMLElement, name: string, value: string): void {
+  if (element.getAttribute(name) !== value) {
+    element.setAttribute(name, value);
+  }
+}
+
+function hideEntry(entry: HTMLElement): void {
+  setAttribute(entry, 'aria-hidden', 'true');
+  for (const attr of entryAttributes) {
+    entry.removeAttribute(attr);
+  }
+}
+
+function createTreeId(surface: HTMLElement, view: NonNullable<Document['defaultView']>): string {
+  const root = surface.getRootNode();
+  const scope =
+    root instanceof view.Document || root instanceof view.DocumentFragment ? root : null;
+  let id: string;
+  do {
+    id = `strategl-a11y-${++nextTreeId}`;
+  } while (scope && (scope.getElementById(id + '-0') || scope.getElementById(id + '-1')));
+  return id;
+}
+
+function classifySelection(
+  previous: ReadonlySet<string> | null,
+  next: ReadonlySet<string>,
+  delta: SelectionDelta | undefined,
+  cleared: boolean,
+  intent: KeySelection | null,
+  info: (id: string, selected: boolean) => FocusTargetInfo | null,
+): FocusAnnouncementEvent | null {
+  if (next.size === 0) {
+    if (!cleared) {
+      return null;
+    }
+    if (delta !== undefined) {
+      const target = info(delta.id, false);
+      if (target) {
+        return { type: 'select', target, selected: false, selectionCount: 0 };
+      }
+    }
+    return { type: 'selection-cleared' };
+  }
+
+  if (intent?.kind === 'replace' && next.size === 1 && next.has(intent.targetId)) {
+    const target = info(intent.targetId, true);
+    if (target) {
+      return { type: 'select', target, selected: true, selectionCount: 1 };
+    }
+  }
+
+  if (delta !== undefined) {
+    const target = info(delta.id, delta.added);
+    return target
+      ? { type: 'select', target, selected: delta.added, selectionCount: next.size }
+      : { type: 'selection-updated', selectionCount: next.size };
+  }
+
+  const prev = previous!;
+  if (Math.abs(next.size - prev.size) > 1 && next.size !== 1) {
+    return { type: 'selection-updated', selectionCount: next.size };
+  }
+
+  let addedCount = 0;
+  let addedId = '';
+  for (const id of next) {
+    if (!prev.has(id)) {
+      addedId = id;
+      if (++addedCount > 1) {
+        return { type: 'selection-updated', selectionCount: next.size };
+      }
+    }
+  }
+  if (addedCount === 1 && next.size === 1) {
+    const target = info(addedId, true);
+    return target
+      ? { type: 'select', target, selected: true, selectionCount: 1 }
+      : { type: 'selection-updated', selectionCount: 1 };
+  }
+
+  let removedCount = 0;
+  let removedId = '';
+  for (const id of prev) {
+    if (!next.has(id)) {
+      removedId = id;
+      if (++removedCount > 1) {
+        return { type: 'selection-updated', selectionCount: next.size };
+      }
+    }
+  }
+
+  if (addedCount === 0 && removedCount === 0) {
+    return null;
+  }
+  if (addedCount === 1 && removedCount === 0) {
+    const target = info(addedId, true);
+    if (target) {
+      return { type: 'select', target, selected: true, selectionCount: next.size };
+    }
+  } else if (removedCount === 1 && addedCount === 0) {
+    const target = info(removedId, false);
+    if (target) {
+      return { type: 'select', target, selected: false, selectionCount: next.size };
+    }
+  }
+  return { type: 'selection-updated', selectionCount: next.size };
+}
+
+export function attachAccessibility(
+  surface: Surface,
+  options: AccessibilityOptions,
+): AccessibilityHandle {
+  validateOptions(options);
+  check(
+    surface !== null &&
+      typeof surface === 'object' &&
+      'ownerDocument' in surface &&
+      surface.ownerDocument !== null &&
+      typeof surface.ownerDocument === 'object',
+    'Expected an HTML element surface',
+  );
+  const doc = surface.ownerDocument;
+  const hostWindow = doc.defaultView;
+  if (!hostWindow) {
+    throw new Error('Accessibility requires a document with a window');
+  }
+  const view = hostWindow;
+  check(surface instanceof view.HTMLElement, 'Expected an HTML element surface');
+  check(!activeSurfaces.has(surface), 'Accessibility is already attached to this surface');
+
+  const { controller, camera, describeTarget, formatAnnouncement } = options;
+  const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
+  const displayName = (target: FocusTargetInfo): string => {
+    const label = describeTarget?.(target);
+    return label?.trim() ? label : defaultDescription(target);
+  };
+  const hostLabel = surface.getAttribute('aria-label')?.trim();
+  const hostLabelledBy = surface.getAttribute('aria-labelledby');
+  const label = options.label?.trim();
+
+  const root = doc.createElement('div');
+  root.setAttribute('data-strategl-a11y', 'root');
+  root.style.cssText =
+    'position:absolute;top:0;left:0;width:1px;height:1px;padding:0;margin:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0;pointer-events:none';
+  const tree = root.appendChild(doc.createElement('div'));
+  tree.setAttribute('role', 'tree');
+  tree.setAttribute('aria-multiselectable', 'true');
+  tree.setAttribute('aria-hidden', 'true');
+  if (hostLabelledBy?.trim() && label === undefined) {
+    tree.setAttribute('aria-labelledby', hostLabelledBy);
+  } else {
+    tree.setAttribute('aria-label', label ?? (hostLabel || defaultName));
+  }
+
+  const id = createTreeId(surface, view);
+  const entries = [createEntry(0), createEntry(1)] as const;
+  const lives = [createLiveSlot(), createLiveSlot()] as const;
+  let activeSlot: 0 | 1 = 1;
+  let activeSlotVisible = false;
+  let activeDomDirty = false;
+  let nextLiveSlot: 0 | 1 = 0;
+  let pending: KeySelection | null = null;
+  let disposed = false;
+  let unsubscribe: () => void = noop;
+  const abort = new view.AbortController();
+  const listenerOptions = { signal: abort.signal };
+  const borrowed: Array<readonly [string, string | null]> = [];
+
+  let snapshot: SceneSnapshot | undefined = controller.snapshot;
+  let selection: readonly string[] = controller.selection;
+  let selectedIds = new Set(selection);
+  let focusedId: string | null = null;
+  let focusedTarget: FocusTargetInfo | null = null;
+  let traversal: FocusTraversal | undefined;
+  let fallbackIndex: TargetIndex | undefined;
+  let fallbackScanWork = 0;
+  let refreshing = false;
+  let refreshPending = false;
+
+  activeSurfaces.add(surface);
+  try {
+    borrowed.push(['aria-activedescendant', surface.getAttribute('aria-activedescendant')]);
+    borrowAttribute('role', 'application');
+    if (!surface.hasAttribute('tabindex')) {
+      borrowAttribute('tabindex', '0');
+    }
+    if (!surface.hasAttribute('aria-roledescription')) {
+      borrowAttribute('aria-roledescription', 'spatial graph');
+    }
+    if (!hostLabel && !hostLabelledBy?.trim()) {
+      borrowAttribute('aria-label', label ?? defaultName);
+    }
+    surface.append(root);
+    const unsub = controller.subscribe(() => refresh(true));
+    check(typeof unsub === 'function', 'Expected an interaction controller');
+    unsubscribe = unsub;
+    refresh(false);
+    surface.addEventListener('keydown', resetKeyIntent, { ...listenerOptions, capture: true });
+    surface.addEventListener('keydown', keydown, listenerOptions);
+    surface.addEventListener('blur', resetIntent, listenerOptions);
+    surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+
+  return createAccessibilityHandle(dispose);
+
+  function borrowAttribute(name: string, value: string): void {
+    const prior = surface.getAttribute(name);
+    surface.setAttribute(name, value);
+    borrowed.push([name, prior]);
+  }
+
+  function createEntry(slot: number): HTMLElement {
+    const entry = tree.appendChild(doc.createElement('div'));
+    entry.id = id + '-' + slot;
+    entry.setAttribute('role', 'treeitem');
+    entry.setAttribute('aria-hidden', 'true');
+    return entry;
+  }
+
+  function createLiveSlot(): HTMLElement {
+    const region = root.appendChild(doc.createElement('div'));
+    region.setAttribute('role', 'status');
+    region.setAttribute('aria-live', 'polite');
+    region.setAttribute('aria-atomic', 'true');
+    return region;
+  }
+
+  function targetIndexFor(expectedSnapshot: SceneSnapshot): TargetIndex {
+    const live = getControllerTargetIndex(controller);
+    if (live !== null && live.snapshot === expectedSnapshot) {
+      return live;
+    }
+    if (fallbackIndex === undefined || fallbackIndex.snapshot !== expectedSnapshot) {
+      fallbackIndex = buildTargetIndex(expectedSnapshot);
+    }
+    return fallbackIndex;
+  }
+
+  function table(): FocusTraversal {
+    const currentSnapshot = controller.snapshot;
+    if (currentSnapshot !== snapshot) {
+      return buildFocusTraversal(targetIndexFor(currentSnapshot));
+    }
+    return (traversal ??= buildFocusTraversal(targetIndexFor(currentSnapshot)));
+  }
+
+  function resolveTargetInfo(
+    targetId: string,
+    selected: boolean,
+    resolvedTarget?: InteractionTarget,
+  ): FocusTargetInfo | null {
+    const currentSnapshot = controller.snapshot;
+    if (currentSnapshot === snapshot) {
+      if (focusedTarget !== null && focusedTarget.id === targetId) {
+        return focusedTarget.selected === selected
+          ? focusedTarget
+          : Object.freeze({ ...focusedTarget, selected });
+      }
+      if (traversal !== undefined) {
+        return traversal.info(targetId, selected);
+      }
+    }
+    const target = resolvedTarget ?? controller.getTarget(targetId);
+    if (target === null) {
+      return null;
+    }
+    const targetIndex = targetIndexFor(currentSnapshot);
+    if (currentSnapshot === snapshot) {
+      const totalTargets =
+        targetIndex.containerCount + targetIndex.nodeCount + currentSnapshot.landmarks.length;
+      const remainingBudget =
+        Math.max(LAZY_SCAN_ENTITY_LIMIT, totalTargets * LAZY_SCAN_BUILD_FACTOR) - fallbackScanWork;
+      const callWork = estimateFallbackScanWork(targetIndex, target, remainingBudget);
+      if (callWork >= remainingBudget) {
+        return table().info(targetId, selected);
+      }
+      fallbackScanWork += callWork;
+    }
+    return focusTargetInfo(targetIndex, target, selected);
+  }
+
+  function resolveAnnouncementInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
+    // Default node/landmark select announcements never read hierarchy counts or sibling positions,
+    // so skip focusTargetInfo() scanning on pointer-only clicks when no custom formatter is supplied.
+    if (!hasCustomFormatter) {
+      const target = controller.getTarget(targetId);
+      if (target === null) {
+        return null;
+      }
+      if (target.kind === 'node') {
+        return {
+          kind: 'node',
+          id: target.id,
+          containerId: target.containerId,
+          fragmentId: target.fragmentId,
+          selected,
+          level: 0,
+          posInSet: 0,
+          setSize: 0,
+          childCount: 0,
+        };
+      }
+      if (target.kind === 'landmark') {
+        return {
+          kind: 'landmark',
+          id: target.id,
+          landmarkKind: target.landmarkKind,
+          containerId: target.containerId,
+          fragmentId: target.fragmentId,
+          selected,
+          level: 0,
+          posInSet: 0,
+          setSize: 0,
+          childCount: 0,
+        };
+      }
+      return resolveTargetInfo(targetId, selected, target);
+    }
+    return resolveTargetInfo(targetId, selected);
+  }
+
+  function formatEvent(event: FocusAnnouncementEvent): string {
+    if (disposed || !surface.matches(':focus')) {
+      return '';
+    }
+    return formatAnnouncement ? formatAnnouncement(event) : defaultAnnouncement(event, displayName);
+  }
+
+  function publishLive(message: string): void {
+    if (message.length > 0 && !disposed && surface.matches(':focus')) {
+      lives[1 - nextLiveSlot]!.textContent = '';
+      lives[nextLiveSlot].textContent = message;
+      nextLiveSlot = nextLiveSlot === 0 ? 1 : 0;
+    }
+  }
+
+  function announce(event: FocusAnnouncementEvent): void {
+    publishLive(formatEvent(event));
+  }
+
+  function renderActive(target: FocusTargetInfo | null, changed: boolean): void {
+    if (!target) {
+      surface.removeAttribute('aria-activedescendant');
+      setAttribute(tree, 'aria-hidden', 'true');
+      hideEntry(entries[0]);
+      hideEntry(entries[1]);
+      activeSlotVisible = false;
+      return;
+    }
+    const name = displayName(target);
+    if (disposed) {
+      return;
+    }
+    const activate = changed || !activeSlotVisible;
+    // Publish the next ID while both slots are available to the browser.
+    const slot = activate ? (activeSlot === 0 ? 1 : 0) : activeSlot;
+    const entry = entries[slot];
+    setAttribute(entry, 'aria-label', name);
+    setAttribute(entry, 'aria-selected', String(target.selected));
+    setAttribute(entry, 'aria-level', String(target.level));
+    setAttribute(entry, 'aria-posinset', String(target.posInSet));
+    setAttribute(entry, 'aria-setsize', String(target.setSize));
+    if (activate) {
+      entry.removeAttribute('aria-hidden');
+      tree.removeAttribute('aria-hidden');
+      surface.setAttribute('aria-activedescendant', entry.id);
+      hideEntry(entries[activeSlot]);
+      activeSlot = slot;
+      activeSlotVisible = true;
+    }
+  }
+
+  function refresh(notify: boolean): void {
+    if (disposed) {
+      return;
+    }
+    // A description can synchronously change focus while the first render is
+    // still in progress. Reconcile again after it completes.
+    if (refreshing) {
+      refreshPending = true;
+      return;
+    }
+    refreshing = true;
+    try {
+      syncDom(notify);
+      while (refreshPending && !disposed) {
+        refreshPending = false;
+        syncDom(true);
+      }
+    } finally {
+      refreshing = false;
+      refreshPending = false;
+    }
+  }
+
+  function syncDom(notify: boolean): void {
+    const nextSnapshot = controller.snapshot;
+    const nextFocus = controller.focusedId;
+    const nextSelection = controller.selection;
+    const focusChanged = nextFocus !== focusedId;
+    const selectionChanged = nextSelection !== selection;
+    const sceneChanged = nextSnapshot !== snapshot;
+    if (notify && !activeDomDirty && !sceneChanged && !focusChanged && !selectionChanged) {
+      return;
+    }
+    const intent = sceneChanged ? null : pending;
+    if (sceneChanged) {
+      snapshot = nextSnapshot;
+      traversal = undefined;
+      fallbackIndex = undefined;
+      fallbackScanWork = 0;
+    }
+    if (sceneChanged || focusChanged) {
+      focusedTarget = null;
+      resetIntent();
+    }
+    let previousIds: ReadonlySet<string> | null = null;
+    let singleDelta: SelectionDelta | undefined;
+    let cleared = false;
+    if (selectionChanged) {
+      if (nextSelection.length === 0) {
+        cleared = selectedIds.size > 0;
+        if (
+          intent?.kind === 'toggle-off' &&
+          selectedIds.size === 1 &&
+          selectedIds.has(intent.targetId)
+        ) {
+          singleDelta = { id: intent.targetId, added: false };
+        }
+        selectedIds.clear();
+      } else {
+        const delta =
+          selectedIds.size === selection.length
+            ? findSingleSelectionDelta(selection, nextSelection)
+            : undefined;
+        if (delta !== undefined && delta.added !== selectedIds.has(delta.id)) {
+          if (delta.added) {
+            selectedIds.add(delta.id);
+          } else {
+            selectedIds.delete(delta.id);
+          }
+          singleDelta = delta;
+        } else {
+          previousIds = selectedIds;
+          selectedIds = new Set(nextSelection);
+        }
+      }
+      selection = nextSelection;
+      resetIntent();
+    }
+    activeDomDirty = true;
+    const target =
+      nextFocus === null ? null : resolveTargetInfo(nextFocus, selectedIds.has(nextFocus));
+    renderActive(target, focusChanged);
+    if (disposed) {
+      return;
+    }
+    activeDomDirty = false;
+    focusedTarget = target;
+    focusedId = nextFocus;
+    if (!notify || !surface.matches(':focus')) {
+      return;
+    }
+    const messages: string[] = [];
+    if (focusChanged) {
+      const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
+      if (msg.length > 0) {
+        messages.push(msg);
+      }
+    }
+    if (selectionChanged && !disposed && surface.matches(':focus')) {
+      const event = classifySelection(
+        previousIds,
+        selectedIds,
+        singleDelta,
+        cleared,
+        intent,
+        resolveAnnouncementInfo,
+      );
+      if (event !== null) {
+        const msg = formatEvent(event);
+        if (msg.length > 0) {
+          messages.push(msg);
+        }
+      }
+    }
+    if (messages.length > 0) {
+      publishLive(messages.join(' '));
+    }
+  }
+
+  function resetIntent(): void {
+    pending = null;
+  }
+
+  function resetKeyIntent(event: KeyboardEvent): void {
+    if (!event.repeat) {
+      pending = null;
+    }
+  }
+
+  function moveFocus(next: string | null): void {
+    if (next === null) {
+      announce({ type: 'empty' });
+    } else {
+      controller.setFocus(next, 'keyboard');
+    }
+  }
+
+  function keydown(event: KeyboardEvent): void {
+    if (!acceptsSurfaceKey(event, surface, view)) {
+      return;
+    }
+    const { key, shiftKey, ctrlKey, altKey, metaKey, repeat } = event;
+    const unmodified = !shiftKey && !ctrlKey && !altKey && !metaKey;
+    const currentFocus = controller.focusedId;
+    switch (key) {
+      case 'ArrowLeft':
+      case 'ArrowRight':
+      case 'ArrowUp':
+      case 'ArrowDown':
+        if (shiftKey && !ctrlKey && !altKey && !metaKey) {
+          event.preventDefault();
+          moveFocus(table().byDirection(currentFocus, key, camera));
+        }
+        break;
+      case '[':
+      case ']':
+        if (!metaKey && (!ctrlKey || altKey)) {
+          event.preventDefault();
+          moveFocus(table().byOrder(currentFocus, key));
+        }
+        break;
+      case 'Home':
+      case 'End':
+        if (unmodified) {
+          event.preventDefault();
+          moveFocus(table().byOrder(currentFocus, key));
+        }
+        break;
+      case 'Enter':
+      case ' ':
+        if (!altKey && !metaKey && currentFocus !== null) {
+          event.preventDefault();
+          if (!repeat) {
+            const toggle = ctrlKey || shiftKey;
+            const liveSelection = controller.selection;
+            const isSelected =
+              liveSelection === selection
+                ? selectedIds.has(currentFocus)
+                : liveSelection.includes(currentFocus);
+            if (!toggle) {
+              const soleSelected =
+                isSelected &&
+                (liveSelection === selection ? selectedIds.size === 1 : liveSelection.length === 1);
+              if (!soleSelected) {
+                pending = { kind: 'replace', targetId: currentFocus };
+              }
+            } else if (isSelected) {
+              pending = { kind: 'toggle-off', targetId: currentFocus };
+            }
+            try {
+              controller.select(currentFocus, toggle ? 'toggle' : 'replace', 'keyboard');
+            } catch (error) {
+              resetIntent();
+              throw error;
+            }
+          }
+        }
+        break;
+      case 'Escape':
+        if (unmodified && (currentFocus !== null || controller.selection.length > 0)) {
+          event.preventDefault();
+          if (!repeat) {
+            if (currentFocus !== null) {
+              controller.setFocus(null, 'keyboard');
+            } else {
+              controller.clearSelection('keyboard');
+            }
+          }
+        }
+        break;
+    }
+  }
+
+  function dispose(): void {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    const unsub = unsubscribe;
+    unsubscribe = noop;
+    try {
+      abort.abort();
+      unsub();
+    } finally {
+      snapshot = undefined;
+      selection = EMPTY_SELECTION;
+      traversal = undefined;
+      fallbackIndex = undefined;
+      focusedId = null;
+      focusedTarget = null;
+      selectedIds.clear();
+      pending = null;
+      surface.removeAttribute('aria-activedescendant');
+      root.remove();
+      for (let i = borrowed.length - 1; i >= 0; i--) {
+        const [attr, value] = borrowed[i]!;
+        if (value === null) {
+          surface.removeAttribute(attr);
+        } else {
+          surface.setAttribute(attr, value);
+        }
+      }
+      borrowed.length = 0;
+      activeSurfaces.delete(surface);
+    }
+  }
+}

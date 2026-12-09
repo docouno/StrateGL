@@ -2,12 +2,12 @@ import type { GroundColumns, ObjectColumns, SectionColumns } from './columns.js'
 import type { Attributes, Container, Edge, Point, Port, SpatialFragment } from './model.js';
 
 export interface Bounds {
-  minU: number;
-  minV: number;
-  minZ: number;
-  maxU: number;
-  maxV: number;
-  maxHeightZ: number;
+  readonly minU: number;
+  readonly minV: number;
+  readonly minZ: number;
+  readonly maxU: number;
+  readonly maxV: number;
+  readonly maxHeightZ: number;
 }
 
 export interface Chunk {
@@ -17,7 +17,7 @@ export interface Chunk {
   readonly origin: Float64Array<ArrayBuffer>;
   readonly bounds: Bounds;
   readonly geometryRevision: number;
-  attributeRevision: number;
+  readonly attributeRevision: number;
   readonly nodes: ObjectColumns;
   readonly landmarks: ObjectColumns;
   readonly ground: GroundColumns;

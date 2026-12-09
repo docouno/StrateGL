@@ -1,10 +1,11 @@
 import type { Bounds } from '../layout/snapshot.js';
+import type { MutableBounds } from '../layout/validate-snapshot.js';
 import { finite } from '../finite.js';
 import {
-  checkBounds,
   intersects,
   ISO_HEIGHT,
   nonnegative,
+  readBounds,
   type ScreenPoint,
   type ViewMode,
   type WorldPoint,
@@ -49,8 +50,65 @@ export interface ViewportCamera extends CameraPose {
   advance(nowMs: number): boolean;
 }
 
+export type CameraView = Pick<
+  ViewportCamera,
+  'mode' | 'centerU' | 'centerV' | 'zoom' | 'widthCss' | 'heightCss'
+>;
+
+export interface ReadCameraView {
+  mode: ViewMode;
+  centerU: number;
+  centerV: number;
+  planZoom: number;
+  widthCss: number;
+  heightCss: number;
+}
+
+/** Reads and validates a CameraView once into a reusable scratch record. */
+export function readCameraView(camera: CameraView, out: ReadCameraView): void {
+  if (camera === null || typeof camera !== 'object') {
+    throw new RangeError('Invalid camera view');
+  }
+  const mode = camera.mode;
+  const centerU = camera.centerU;
+  const centerV = camera.centerV;
+  const zoom = camera.zoom;
+  const widthCss = camera.widthCss;
+  const heightCss = camera.heightCss;
+  if (
+    (mode !== 'isometric' && mode !== 'plan') ||
+    !Number.isFinite(centerU) ||
+    !Number.isFinite(centerV) ||
+    !Number.isFinite(zoom) ||
+    !Number.isFinite(widthCss) ||
+    !Number.isFinite(heightCss) ||
+    widthCss < 0 ||
+    heightCss < 0
+  ) {
+    throw new RangeError('Invalid camera view');
+  }
+  const planZoom = mode === 'plan' ? zoom : zoom * 0.5;
+  if (!(planZoom > 0)) {
+    throw new RangeError('Expected positive camera scale');
+  }
+  out.mode = mode;
+  out.centerU = centerU;
+  out.centerV = centerV;
+  out.planZoom = planZoom;
+  out.widthCss = widthCss;
+  out.heightCss = heightCss;
+}
+
 const MIN_PLAN = 1 / 256;
 const MAX_PLAN = 4096;
+const fitBoundsScratch: MutableBounds = {
+  minU: 0,
+  minV: 0,
+  minZ: 0,
+  maxU: 0,
+  maxV: 0,
+  maxHeightZ: 0,
+};
 
 function clampPlan(scale: number): number {
   return Math.min(MAX_PLAN, Math.max(MIN_PLAN, scale));
@@ -266,7 +324,8 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       transitionTo(target.centerU, target.centerV, toPlan(target.zoom, mode), durationMs);
     },
     fitBounds(bounds, { paddingCss = 0, durationMs = 240 } = {}) {
-      checkBounds(bounds);
+      readBounds(bounds, fitBoundsScratch);
+      const { minU, minV, minZ, maxU, maxV, maxHeightZ } = fitBoundsScratch;
       nonnegative(paddingCss, 'paddingCss');
       nonnegative(durationMs, 'durationMs');
       const w = width - 2 * paddingCss,
@@ -274,22 +333,17 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       if (w <= 0 || h <= 0) {
         return;
       }
-      const du = bounds.maxU - bounds.minU,
-        dv = bounds.maxV - bounds.minV;
+      const du = maxU - minU,
+        dv = maxV - minV;
       const iso = mode === 'isometric';
       const spanX = iso ? du + dv : du;
-      const spanY = iso ? du / 2 + dv / 2 + ISO_HEIGHT * (bounds.maxHeightZ - bounds.minZ) : dv;
+      const spanY = iso ? du / 2 + dv / 2 + ISO_HEIGHT * (maxHeightZ - minZ) : dv;
       const scale =
         spanX === 0 && spanY === 0
           ? null
           : clampPlan(Math.min(spanX ? w / spanX : Infinity, spanY ? h / spanY : Infinity));
-      const lift = iso ? ISO_HEIGHT * lerp(bounds.minZ, bounds.maxHeightZ, 0.5) : 0;
-      transitionTo(
-        lerp(bounds.minU, bounds.maxU, 0.5) - lift,
-        lerp(bounds.minV, bounds.maxV, 0.5) - lift,
-        scale,
-        durationMs,
-      );
+      const lift = iso ? ISO_HEIGHT * lerp(minZ, maxHeightZ, 0.5) : 0;
+      transitionTo(lerp(minU, maxU, 0.5) - lift, lerp(minV, maxV, 0.5) - lift, scale, durationMs);
     },
     setReducedMotion(reduce) {
       reduced = reduce;

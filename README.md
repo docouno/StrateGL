@@ -2,10 +2,12 @@
 
 StrateGL is a TypeScript library for visualizing spatial graphs. This repository contains the library and its browser workbench.
 
-- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes the WorldPack compiler, Prisms theme, WebGL 2 backend, viewport camera, navigation, frame loop, package version and spatial types. `strategl/layout` builds and packs headless scenes, and `strategl/worker` defines the transport and fallback types.
+- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes the WorldPack compiler, Prisms theme, WebGL 2 backend, viewport and frame loop, CPU picking and accessible graph navigation. `strategl/layout` packs and indexes headless scenes, and `strategl/worker` defines the transport and fallback types.
 - [`apps/workbench`](apps/workbench) is a private React app that displays the library version through its public package export.
 
 See [World packs and Assembly](docs/world-packs.md) to render Prisms and author a pack. See [Render backend](docs/render-backend.md) for a first frame, retained resources, and context recovery. See [Viewport camera and frame loop](docs/viewport.md) for a browser example, projection units and input handling. See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
+
+See [Picking and focus](docs/picking-and-focus.md) to query visible chunks, resolve pointer hits, manage interaction state and add keyboard focus.
 
 ## Develop
 
@@ -26,7 +28,7 @@ Run the packaging command from a clean Git checkout. It writes the npm tarball a
 
 ## Browser smoke test
 
-After `make setup`, run `make test-webgl` to build the library and check the public viewport API, browser input, and WebGL 2 rendering, buffer residency, and context recovery in headless Chromium with SwiftShader. The first run pulls a separate pinned Playwright image. Test results are stored under `.artifacts/webgl/`.
+After `make setup`, run `make test-webgl` to build the library and check the public viewport API, keyboard and ARIA behavior, CPU picking against actual WebGL pixels, buffer residency, and context recovery in headless Chromium with SwiftShader. The first run pulls a separate pinned Playwright image. Test results are stored under `.artifacts/webgl/`.
 
 ## Open the workbench
 
