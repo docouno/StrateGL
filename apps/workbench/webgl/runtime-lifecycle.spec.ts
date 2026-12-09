@@ -331,7 +331,7 @@ test('returns false for a missing fit target without reading options', async ({ 
     const lab = window.runtimeLab;
     const engine = lab.mount({ scene: lab.layout.packScene(lab.scene()) });
     return engine.flyToEntity('absent', {
-      get paddingCss() {
+      get paddingCss(): number {
         throw new Error('fit options were read for an absent target');
       },
     });
