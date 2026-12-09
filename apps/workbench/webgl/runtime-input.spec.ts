@@ -190,16 +190,39 @@ test('picks the displayed camera when a pan is waiting for its frame', async ({ 
   expect(await selection(page)).not.toEqual(['test-0']);
 });
 
-for (const replaceScene of [false, true]) {
-  test(`reconciles deferred taps ${replaceScene ? 'across reentrant replacement' : 'in order'}`, async ({
-    page,
-  }) => {
+test('picks the shown plan after editing only the isometric recipe', async ({ page }) => {
+  await mountScene(page);
+  const point = await nodePoint(page);
+  const displayed = await page.evaluate(() => {
+    const { engine, holdFrames } = window.runtimeLab;
+    holdFrames(true);
+    engine.patchAttribute('test-0', 'metric', 1);
+    engine.panBy(400, 0);
+    return engine.getStats().frameId;
+  });
+  await page.mouse.click(point.x, point.y);
+  expect(await selection(page)).toEqual(['test-0']);
+  expect(await page.evaluate(() => window.runtimeLab.engine.getStats().frameId)).toBe(displayed);
+  await page.evaluate(() => window.runtimeLab.holdFrames(false));
+  await rendered(page, displayed);
+  await page.mouse.click(point.x, point.y);
+  expect(await selection(page)).not.toEqual(['test-0']);
+});
+
+for (const scenario of [
+  'in order',
+  'across reentrant replacement',
+  'after an observer throws',
+] as const) {
+  test(`reconciles deferred taps ${scenario}`, async ({ page }) => {
     await runtimePage(page);
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
     const selected: string[][] = [];
     await page.exposeFunction('recordRuntimeTap', (ids: string[]) => {
       selected.push(ids);
     });
-    await page.evaluate((replaceScene) => {
+    await page.evaluate((scenario) => {
       const lab = window.runtimeLab;
       const record = Reflect.get(window, 'recordRuntimeTap') as (
         ids: readonly string[],
@@ -211,14 +234,18 @@ for (const replaceScene of [false, true]) {
           onSelectionChange(event) {
             if (event.source === 'pointer') {
               record(event.next).catch((error: unknown) => reportError(error));
-              if (replaceScene && event.target?.id === 'test-0') {
-                lab.engine.setScene(lab.layout.packScene(lab.scene(0, 2, 1)));
+              if (event.target?.id === 'test-0') {
+                if (scenario === 'across reentrant replacement') {
+                  lab.engine.setScene(lab.layout.packScene(lab.scene(0, 2, 1)));
+                } else if (scenario === 'after an observer throws') {
+                  throw new Error('test tap observer');
+                }
               }
             }
           },
         },
       });
-    }, replaceScene);
+    }, scenario);
     await rendered(page);
     const before = await page.evaluate(() => {
       const { engine } = window.runtimeLab;
@@ -250,7 +277,10 @@ for (const replaceScene of [false, true]) {
     await page.evaluate(() => window.runtimeLab.holdFrames(false));
     await rendered(page, pending.frame);
     await page.evaluate(() => window.runtimeLab.ticks(2));
-    expect(selected).toEqual(replaceScene ? [['test-0']] : [['test-0'], ['test-1']]);
+    expect(selected).toEqual(
+      scenario === 'across reentrant replacement' ? [['test-0']] : [['test-0'], ['test-1']],
+    );
+    expect(errors).toEqual(scenario === 'after an observer throws' ? ['test tap observer'] : []);
   });
 }
 

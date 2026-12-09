@@ -636,9 +636,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();
       return mutate(() => {
-        const { patch, shapeChanged, visualChanged } = current.patch(renderer, id, key, value);
-        if (shapeChanged) {
-          shapeRevision++;
+        const { patch, reshaped, visualChanged } = current.patch(renderer, id, key, value);
+        if (reshaped.length > 0) {
+          const shownRepresentation = presented.mode === 'plan' ? 'plan' : sample.detail;
+          if (shown && reshaped.includes(shownRepresentation)) {
+            shapeRevision++;
+          }
           highlights!.patch(id);
         }
         if (visualChanged) {

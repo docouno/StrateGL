@@ -118,19 +118,29 @@ export function attachRuntimeInput(
       return;
     }
     draining = true;
+    let failed = false;
+    let firstError: unknown;
     try {
       while (!disposed && taps.length && options.canPick()) {
         // Remove the release before invoking a callback with reentrant input.
         const { x, y, toggle } = taps.shift()!;
         if (allowsPoint(x, y, surface.getBoundingClientRect())) {
-          controller.applyClickHit(
-            options.resolve(local.x, local.y),
-            toggle ? 'toggle' : 'replace',
-          );
+          const hit = options.resolve(local.x, local.y);
+          try {
+            controller.applyClickHit(hit, toggle ? 'toggle' : 'replace');
+          } catch (error) {
+            if (!failed) {
+              failed = true;
+              firstError = error;
+            }
+          }
         }
       }
     } finally {
       draining = false;
+    }
+    if (failed) {
+      throw firstError;
     }
   }
 
@@ -160,9 +170,12 @@ export function attachRuntimeInput(
     presented(changed = true) {
       if (!disposed) {
         navigation.recheck();
-        drain();
-        if (changed) {
-          refreshHover();
+        try {
+          drain();
+        } finally {
+          if (changed) {
+            refreshHover();
+          }
         }
       }
     },

@@ -17,6 +17,7 @@ import {
   prepareInstanceEdits,
   publishInstanceEdits,
   type ObjectEntry,
+  type Representation,
 } from './instances.js';
 
 const OBJECT_KINDS = ['nodes', 'landmarks'] as const;
@@ -64,7 +65,7 @@ export function chooseDetail(
 
 interface ScenePatch {
   readonly patch: AttributePatch | null;
-  readonly shapeChanged: boolean;
+  readonly reshaped: readonly Representation[];
   readonly visualChanged: boolean;
 }
 
@@ -162,14 +163,16 @@ export function prepareScene(
       check(target !== undefined, 'Unknown patch target: ' + id);
       checkAttribute(key, value);
       if (readAttribute(target.record.attributes, key) === value) {
-        return { patch: null, shapeChanged: false, visualChanged: false };
+        return { patch: null, reshaped: [], visualChanged: false };
       }
       const updates = prepareInstanceEdits(world, target, key, value);
       const patch = handle.patchAttribute(id, key, value);
       publishInstanceEdits(backend, updates);
       return {
         patch,
-        shapeChanged: updates.some(({ update }) => update.geometry !== undefined),
+        reshaped: updates
+          .filter(({ update }) => update.geometry !== undefined)
+          .map(({ representation }) => representation),
         visualChanged: updates.length > 0,
       };
     },

@@ -8,7 +8,7 @@ import type { AssemblyRequest, AssemblyTint, CompiledWorldPack } from '../world/
 
 export const SCENE_BOX = 'runtime-box';
 const REPRESENTATIONS = ['full', 'coarse', 'plan'] as const;
-type Representation = (typeof REPRESENTATIONS)[number];
+export type Representation = (typeof REPRESENTATIONS)[number];
 const PAGE_SIZE = 64;
 type AssemblyRender = ReturnType<typeof resolveAssemblyRender>;
 
@@ -28,6 +28,7 @@ interface Address {
 interface InstanceEdit {
   readonly page: Page;
   readonly update: InstancePatch;
+  readonly representation: Representation;
 }
 
 export interface ObjectEntry {
@@ -268,6 +269,7 @@ export function prepareInstanceEdits(
     if (geometry || attributes || materials) {
       updates.push({
         page,
+        representation,
         update: {
           batch: 0,
           offset,
