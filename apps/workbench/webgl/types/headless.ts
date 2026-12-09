@@ -3,7 +3,7 @@ import {
   createFrameLoop,
   createInteractionController,
   createViewportCamera,
-  mount,
+  type mount,
   pick,
   queryFrustumChunks,
   type AssemblyDetail,

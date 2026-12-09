@@ -149,7 +149,9 @@ test('composites twelve distinct specimens in one resolve and retains them acros
       }
     });
     await ticks(8);
-    for (let i = 0; i < 10; i++) engine.getStats();
+    for (let i = 0; i < 10; i++) {
+      engine.getStats();
+    }
     return {
       errors,
       stats: engine.getStats(),

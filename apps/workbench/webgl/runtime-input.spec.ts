@@ -210,7 +210,7 @@ for (const replaceScene of [false, true]) {
         interaction: {
           onSelectionChange(event) {
             if (event.source === 'pointer') {
-              void record(event.next);
+              record(event.next).catch((error: unknown) => reportError(error));
               if (replaceScene && event.target?.id === 'test-0') {
                 lab.engine.setScene(lab.layout.packScene(lab.scene(0, 2, 1)));
               }

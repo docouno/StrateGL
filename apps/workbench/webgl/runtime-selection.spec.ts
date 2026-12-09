@@ -18,7 +18,7 @@ test('only commits controlled selection accepted by the host and drops taps from
       interaction: {
         selection: [],
         onSelectionChange(event) {
-          void record(event.target?.id ?? 'background');
+          record(event.target?.id ?? 'background').catch((error: unknown) => reportError(error));
           if (event.target?.id === 'test-1') {
             lab.engine.interaction.sync({ selection: event.next });
           }
