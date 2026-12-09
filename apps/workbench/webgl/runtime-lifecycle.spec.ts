@@ -42,6 +42,37 @@ test('preserves the first automatic fit through an empty loading scene', async (
   expect(await page.evaluate(() => window.runtimeLab.engine.getStats().visibleInstances)).toBe(2);
 });
 
+test('fits a hidden scene against the current border box when it is revealed', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+  });
+  await rendered(page);
+  const { accepted, frameId } = await page.evaluate(() => {
+    const { engine, host } = window.runtimeLab;
+    const { frameId } = engine.getStats();
+    Object.assign(host.style, { display: 'none', width: '200px', height: '180px' });
+    const accepted = engine.flyToEntity('test-0', { paddingCss: 20, durationMs: 0 });
+    host.style.removeProperty('display');
+    return { accepted, frameId };
+  });
+  expect(accepted).toBe(true);
+  await rendered(page, frameId);
+  const bounds = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const { minU, minV, maxU, maxV } = engine.interaction.getTarget('test-0')!.bounds;
+    return [
+      engine.project(minU, minV, 0, { x: 0, y: 0 }),
+      engine.project(maxU, maxV, 0, { x: 0, y: 0 }),
+    ];
+  });
+  expect(bounds).toEqual([
+    { x: 30, y: 20 },
+    { x: 170, y: 160 },
+  ]);
+});
+
 test('preserves the camera when reading a fit option disposes the engine', async ({ page }) => {
   await runtimePage(page);
   await page.evaluate(() => {

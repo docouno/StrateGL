@@ -427,6 +427,45 @@ test('validates, retains and releases an overlay line batch', async ({ page }) =
   });
 });
 
+test('rejects non-number line widths and dashes before submission', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { backend } = lab;
+    await lab.ready;
+    const line = lab.line([[-1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]], 4).polylines[0]!;
+    const frame = lab.frame(lab.camera('plan', 12), ['line']);
+    let coercions = 0;
+    const boxed = {
+      valueOf() {
+        coercions++;
+        return 4;
+      },
+    } as unknown as number;
+    const chunk = lab.chunk();
+    backend.setChunk('line', { ...chunk, polylines: [line] });
+    const rejected = [
+      { width: boxed },
+      { dash: { onCss: boxed, offCss: 2 } },
+      { dash: { onCss: 2, offCss: boxed } },
+    ].map((style) => {
+      try {
+        backend.setChunk('line', {
+          ...chunk,
+          geometryRevision: 1,
+          polylines: [{ ...line, ...style }],
+        });
+        return false;
+      } catch (error) {
+        return error instanceof RangeError;
+      }
+    });
+    const drew = backend.draw(frame);
+    return { rejected, coercions, drew, state: backend.state };
+  });
+  expect(proof).toEqual({ rejected: [true, true, true], coercions: 0, drew: true, state: 'ready' });
+});
+
 test('covers an oblique cut exactly once across two chunk-local coordinate systems', async ({
   page,
 }) => {

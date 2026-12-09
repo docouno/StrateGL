@@ -29,6 +29,43 @@ async function hover(page: Page): Promise<string | null> {
   return page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId);
 }
 
+test('preserves a native tap and detail hysteresis when changing scene accents', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const updateAccents = await page.evaluateHandle(() => {
+    const lab = window.runtimeLab;
+    const scene = lab.layout.packScene(lab.scene());
+    const engine = lab.mount({ scene, viewMode: 'plan' });
+    return () => {
+      const { frameId } = engine.getStats();
+      engine.setScene(scene, { containerAccents: new Map([['root', '#00ff00']]) });
+      return frameId;
+    };
+  });
+  await rendered(page);
+  for (const zoom of [7, 9]) {
+    const before = await page.evaluate((zoom) => {
+      const { engine } = window.runtimeLab;
+      const { frameId } = engine.getStats();
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom }, 0);
+      return frameId;
+    }, zoom);
+    await rendered(page, before);
+  }
+  const detail = () => page.evaluate(() => window.runtimeLab.engine.getStats().detail);
+  expect(await detail()).toBe('coarse');
+
+  const point = await nodePoint(page);
+  await page.mouse.move(point.x, point.y);
+  await page.mouse.down();
+  await rendered(page, await updateAccents.evaluate((update) => update()));
+  await page.mouse.up();
+
+  expect(await selection(page)).toEqual(['test-0']);
+  expect(await detail()).toBe('coarse');
+});
+
 test.describe('scaled viewport at DPR 2', () => {
   test.use({ deviceScaleFactor: 2 });
   test('arbitrates a CSS tap, drag, and graph focus without duplicate selection', async ({

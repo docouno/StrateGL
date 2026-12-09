@@ -288,16 +288,20 @@ export function checkLines(batches: readonly PolylineBatch[]): void {
     checkArray(segments, SEGMENT_STRIDE, 'line segment');
     checkPaint(color);
     check(
-      Number.isFinite(Math.fround(width)) &&
+      typeof width === 'number' &&
+        Number.isFinite(Math.fround(width)) &&
         Math.fround(width) > 0 &&
         (widthUnit === 'css' || widthUnit === 'world'),
       'Invalid line width',
     );
     if (dash) {
+      const { onCss, offCss } = dash;
       check(
-        Math.fround(dash.onCss) > 0 &&
-          Math.fround(dash.offCss) > 0 &&
-          Number.isFinite(Math.fround(dash.onCss + dash.offCss)),
+        typeof onCss === 'number' &&
+          typeof offCss === 'number' &&
+          Math.fround(onCss) > 0 &&
+          Math.fround(offCss) > 0 &&
+          Number.isFinite(Math.fround(onCss + offCss)),
         'Invalid dash pattern',
       );
     }

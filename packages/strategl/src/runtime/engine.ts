@@ -202,6 +202,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let backend: OwnedWebGL2Backend | null = null;
   let input: ReturnType<typeof attachRuntimeInput> | undefined;
   let accessibility: AccessibilityHandle | undefined;
+  let refreshSurfaceSize: (() => void) | undefined;
   let unsubscribe: (() => void) | undefined;
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
@@ -363,7 +364,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const durationMs = nonnegative(options.durationMs ?? 240, 'durationMs');
     active();
     fit = { bounds: next, options: { paddingCss, durationMs }, automatic: false };
-    applyFit();
+    refreshSurfaceSize?.();
   }
 
   function resize(width: number, height: number): void {
@@ -545,12 +546,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         shownShape = -1;
         previews!.clear();
         previewsDirty = true;
-      } else {
+      } else if (replacingSnapshot) {
         discardPresentation();
         resetDetail = true;
-        if (replacingSnapshot) {
-          fit = fit?.automatic ? autoFit(next.bounds) : null;
-        }
+        fit = fit?.automatic ? autoFit(next.bounds) : null;
       }
       highlights!.dispose();
       highlights = nextHighlights;
@@ -580,6 +579,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     loop.dispose();
     frameQueued = false;
     lifecycle.abort();
+    refreshSurfaceSize = undefined;
     resolution?.removeEventListener('change', watchResolution);
     resolution = undefined;
     input?.dispose();
@@ -849,7 +849,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           }),
       },
     );
-    observeSurfaceSize(surface, view, lifecycle.signal, resize);
+    refreshSurfaceSize = observeSurfaceSize(surface, view, lifecycle.signal, resize);
     motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });
     applyMotion();
     watchResolution();
