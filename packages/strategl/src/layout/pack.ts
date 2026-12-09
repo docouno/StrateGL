@@ -3,11 +3,25 @@ import { checkChunkCount } from './chunk-count.js';
 import { copyAttributes } from './attributes.js';
 import { groundColumns, objectColumns, sectionColumns } from './columns.js';
 import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
-import { axisRange, boundary, cellAt, checkOrigin, local, positiveEnd, slices } from './grid.js';
+import {
+  boundary,
+  cellAt,
+  checkOrigin,
+  groundAxisRange,
+  local,
+  positiveEnd,
+  slices,
+} from './grid.js';
 import type { EdgeEnd, Node, PlacedScene, Port } from './model.js';
-import { preparePath, type PathSegment } from './path.js';
+import { packPathSpans, preparePath, type PathSegment } from './path.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
-import type { Bounds, Chunk, PackedNode, SceneSnapshot } from './snapshot.js';
+import {
+  SNAPSHOT_VERSION,
+  type Bounds,
+  type Chunk,
+  type PackedNode,
+  type SceneSnapshot,
+} from './snapshot.js';
 import type { MutableBounds } from './validate-snapshot.js';
 import { indexScene, uint32 } from './validation.js';
 
@@ -107,8 +121,8 @@ export function packScene(
 
   // Check all ranges and path ordinals before a large ground or path expands into cells.
   const ground = fragments.map((f) => {
-    const us = axisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
-    const vs = axisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
+    const us = groundAxisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
+    const vs = groundAxisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
     // A ground rectangle needs one distinct output chunk per covered cell.
     uint32((us.last - us.first + 1) * (vs.last - vs.first + 1), 'ground chunk count');
     return { us, vs };
@@ -133,6 +147,13 @@ export function packScene(
     ...(e.weight === undefined ? {} : { weight: e.weight }),
     ...(e.metadata === undefined ? {} : { metadata: copyAttributes(e.metadata, true) }),
   }));
+  const corridorPaths = new Array<readonly PathSegment[]>(scene.corridors.length);
+  const edgePaths = new Array<readonly PathSegment[]>(edges.length);
+  for (const { kind, pathIndex, segments } of paths) {
+    (kind === 'corridors' ? corridorPaths : edgePaths)[pathIndex] = segments;
+  }
+  const corridorSpans = packPathSpans(corridorPaths);
+  const edgeSpans = packPathSpans(edgePaths);
 
   function packObject(node: Node, entityIndex: number, kind: 'nodes' | 'landmarks'): PackedNode {
     const p = index.placements.get(node.id)!;
@@ -250,29 +271,25 @@ export function packScene(
     pathIndex: number,
     kind: 'edges' | 'corridors',
   ): void {
-    for (const { horizontal, fixed, fixedCell, range, reverse, firstSequence } of segments) {
-      let sequence = firstSequence;
+    let spanIndex = (kind === 'corridors' ? corridorSpans : edgeSpans).offsets[pathIndex]!;
+    for (const { horizontal, fixed, fixedCell, range, reverse } of segments) {
+      const sourceStart = reverse ? range.max : range.min;
+      const sourceEnd = reverse ? range.min : range.max;
+      const delta = sourceEnd - sourceStart;
       for (const part of slices(range, reverse)) {
         const chunk = horizontal ? chunkAt(part.index, fixedCell) : chunkAt(fixedCell, part.index);
         const start = reverse ? part.hi : part.lo;
         const end = reverse ? part.lo : part.hi;
-        const u0 = horizontal ? start : fixed;
-        const u1 = horizontal ? end : fixed;
-        const v0 = horizontal ? fixed : start;
-        const v1 = horizontal ? fixed : end;
-        const ou = chunk.origin[0]!;
-        const ov = chunk.origin[1]!;
-        const startU = local(u0, ou);
-        const startV = local(v0, ov);
-        const endU = local(u1, ou);
-        const endV = local(v1, ov);
-        chunk[kind].push({ pathIndex, sequence, startU, startV, endU, endV });
-        include(chunk.bounds, u0, v0, 0);
-        include(chunk.bounds, u1, v1, 0);
-        include(chunk.bounds, ou + startU, ov + startV, 0);
-        include(chunk.bounds, ou + endU, ov + endV, 0);
-        sequence++;
+        const t0 = start === sourceStart ? 0 : (start - sourceStart) / delta;
+        const t1 = end === sourceEnd ? 1 : (end - sourceStart) / delta;
+        if (!(0 <= t0 && t0 < t1 && t1 <= 1)) {
+          throw new RangeError('Collapsed path section parameter');
+        }
+        chunk[kind].push({ pathIndex, spanIndex, t0, t1 });
+        include(chunk.bounds, horizontal ? start : fixed, horizontal ? fixed : start, 0);
+        include(chunk.bounds, horizontal ? end : fixed, horizontal ? fixed : end, 0);
       }
+      spanIndex++;
     }
   }
   for (const path of paths) {
@@ -299,7 +316,7 @@ export function packScene(
       edges: c.edges.length ? sectionColumns(c.edges) : emptySections,
     }));
   return {
-    schemaVersion: 1,
+    schemaVersion: SNAPSHOT_VERSION,
     geometryRevision,
     origin: { u: origin.u, v: origin.v },
     chunks,
@@ -309,5 +326,7 @@ export function packScene(
     edges,
     containers: scene.containers.map(({ id, parentId }) => ({ id, parentId })),
     corridorIds: scene.corridors.map((c) => c.id),
+    corridorSpans,
+    edgeSpans,
   };
 }

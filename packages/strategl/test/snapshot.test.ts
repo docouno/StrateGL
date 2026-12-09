@@ -2,6 +2,7 @@ import { deepStrictEqual } from 'node:assert';
 import { expect, it } from 'vitest';
 import {
   buildFlatScene,
+  buildSpatialIndex,
   getTransferList,
   openSnapshot,
   packScene,
@@ -15,7 +16,7 @@ it('shares empty tables within a snapshot and keeps sibling transfers independen
   const scene = { ...base, fragments: [{ ...base.fragments[0]!, spanU: 128 }] };
   const a = packScene(scene);
   const b = packScene(scene);
-  const empty = a.chunks.filter((c) => !c.edges.sequence.length && !c.corridors.sequence.length);
+  const empty = a.chunks.filter((c) => !c.edges.spanIndex.length && !c.corridors.spanIndex.length);
   expect(empty.length).toBeGreaterThan(1);
   for (const c of empty) {
     expect(c.edges).toBe(empty[0]!.edges);
@@ -136,19 +137,89 @@ it('retains distinct kinds, chosen corner sides and ordered weighted ends across
   const paths = receiver.edges.slice(0, 2).map((_, i) =>
     receiver.chunks
       .flatMap((c) =>
-        Array.from(c.edges.sequence, (sequence, row) => ({
+        Array.from(c.edges.spanIndex, (spanIndex, row) => ({
           index: c.edges.pathIndex[row],
-          sequence,
+          span: spanIndex - receiver.edgeSpans.offsets[i]!,
           cell: [c.cellU, c.cellV],
-          coords: [c.edges.startU[row], c.edges.startV[row], c.edges.endU[row], c.edges.endV[row]],
+          t0: c.edges.t0[row],
+          t1: c.edges.t1[row],
         }))
           .filter((p) => p.index === i)
-          .map(({ sequence, cell, coords }) => ({ sequence, cell, coords })),
+          .map(({ span, cell, t0, t1 }) => ({ span, cell, t0, t1 })),
       )
-      .sort((a, b) => a.sequence - b.sequence),
+      .sort((a, b) => a.span - b.span || a.t0! - b.t0!),
   );
+  expect(Array.from(receiver.edgeSpans.offsets)).toEqual([0, 2, 4, 4]);
+  expect(Array.from(receiver.edgeSpans.distance)).toEqual([0, 1, 0, 1]);
   expect(paths[0]).toHaveLength(3);
   expect(paths[0]).toEqual(paths[1]);
+});
+
+it('preserves authored far-world turns and exact shared cut parameters through transfer', () => {
+  const u = 1_000_000 + 1 / 64;
+  const v = -1_000_000 + 3 / 64;
+  const source = packScene({
+    origin: { u: 1_000_000, v: -1_000_000 },
+    containers: [],
+    fragments: [],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+    placements: [],
+    routes: [],
+    corridors: [
+      {
+        id: 'turns',
+        points: [
+          { u, v },
+          { u: u + 50, v },
+          { u: u + 50, v: v + 3 },
+          { u: u - 31, v: v + 3 },
+        ],
+      },
+    ],
+  });
+  const snapshot = structuredClone(source, { transfer: getTransferList(source) });
+  expect(Array.from(snapshot.corridorSpans.offsets)).toEqual([0, 3]);
+  expect(Array.from(snapshot.corridorSpans.startU)).toEqual([u, u + 50, u + 50]);
+  expect(Array.from(snapshot.corridorSpans.startV)).toEqual([v, v, v + 3]);
+  expect(Array.from(snapshot.corridorSpans.endU)).toEqual([u + 50, u + 50, u - 31]);
+  expect(Array.from(snapshot.corridorSpans.endV)).toEqual([v, v + 3, v + 3]);
+  expect(Array.from(snapshot.corridorSpans.distance)).toEqual([0, 50, 53]);
+  for (const span of [0, 1, 2]) {
+    const intervals = snapshot.chunks
+      .flatMap(({ corridors }) =>
+        Array.from(corridors.spanIndex).flatMap((value, row) =>
+          value === span ? [{ from: corridors.t0[row]!, to: corridors.t1[row]! }] : [],
+        ),
+      )
+      .sort((a, b) => a.from - b.from);
+    expect(intervals[0]!.from).toBe(0);
+    expect(intervals.at(-1)!.to).toBe(1);
+    for (let i = 1; i < intervals.length; i++) {
+      expect(intervals[i]!.from).toBe(intervals[i - 1]!.to);
+    }
+  }
+  expect(buildSpatialIndex(snapshot).chunkCount).toBe(snapshot.chunks.length);
+});
+
+it('rejects invalid authored spans, intervals, and span ownership before indexing', () => {
+  const source = packScene(sampleScene());
+  const brokenSpan = structuredClone(source);
+  brokenSpan.edgeSpans.startV[1] = -1;
+  expect(() => buildSpatialIndex(brokenSpan)).toThrow(/source span/);
+  const badOffset = structuredClone(source);
+  badOffset.edgeSpans.offsets[1] = 3;
+  expect(() => buildSpatialIndex(badOffset)).toThrow(/path offsets/);
+  const badInterval = structuredClone(source);
+  badInterval.chunks.find((c) => c.edges.spanIndex.length)!.edges.t0[0] = NaN;
+  expect(() => buildSpatialIndex(badInterval)).toThrow(/path section/);
+  const badReference = structuredClone(source);
+  badReference.chunks.find((c) => c.edges.spanIndex.length)!.edges.spanIndex[0] = 2;
+  expect(() => buildSpatialIndex(badReference)).toThrow(/path section/);
+  expect(() =>
+    getTransferList({ ...source, schemaVersion: 1 } as unknown as SceneSnapshot),
+  ).toThrow(RangeError);
 });
 
 it('changes one scalar and revision in place after transfer, preserving every spatial column', () => {
@@ -235,7 +306,7 @@ it('isolates input and sibling snapshots through attribute changes and structura
     true,
   );
   expect(() => packScene(s, { geometryRevision: -1 })).toThrow(/geometryRevision/);
-  expect(() => openSnapshot({ ...a, schemaVersion: 2 } as unknown as SceneSnapshot)).toThrow(
+  expect(() => openSnapshot({ ...a, schemaVersion: 1 } as unknown as SceneSnapshot)).toThrow(
     /schemaVersion/,
   );
 });

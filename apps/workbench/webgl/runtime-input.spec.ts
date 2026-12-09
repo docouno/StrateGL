@@ -1,0 +1,326 @@
+import { expect, test, type Page } from '@playwright/test';
+import { rendered, runtimePage } from './runtime-fixture.js';
+
+async function mountScene(page: Page, mode: 'plan' | 'isometric' = 'plan'): Promise<void> {
+  await runtimePage(page);
+  await page.evaluate((viewMode) => {
+    const lab = window.runtimeLab;
+    lab.mount({
+      scene: lab.layout.packScene(lab.scene()),
+      viewMode,
+      worldPack: lab.pack(),
+    });
+  }, mode);
+  await rendered(page);
+}
+
+async function nodePoint(page: Page, z = 0): Promise<{ x: number; y: number }> {
+  return page.evaluate(
+    (height) => window.runtimeLab.engine.project(1.5, 1.5, height, { x: 0, y: 0 }),
+    z,
+  );
+}
+
+async function selection(page: Page): Promise<readonly string[]> {
+  return page.evaluate(() => window.runtimeLab.engine.interaction.selection);
+}
+
+async function hover(page: Page): Promise<string | null> {
+  return page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId);
+}
+
+test.describe('scaled viewport at DPR 2', () => {
+  test.use({ deviceScaleFactor: 2 });
+  test('arbitrates a CSS tap, drag, and graph focus without duplicate selection', async ({
+    page,
+  }) => {
+    await mountScene(page);
+    const point = await nodePoint(page);
+    await page.evaluate(() => {
+      Object.assign(window.runtimeLab.host.style, {
+        transform: 'scale(2, 1.5)',
+        transformOrigin: '0 0',
+      });
+    });
+    const x = point.x * 2;
+    const y = point.y * 1.5;
+    await page.mouse.move(x, y);
+    await expect.poll(() => hover(page)).toBe('test-0');
+    await page.mouse.down();
+    await page.mouse.move(x + 8, y, { steps: 4 });
+    await page.mouse.up();
+    expect(await selection(page)).toEqual(['test-0']);
+    expect(await nodePoint(page)).toEqual(point);
+
+    await page.keyboard.down('Shift');
+    await page.mouse.click(x, y);
+    await page.keyboard.up('Shift');
+    expect(await selection(page)).toEqual([]);
+
+    await page.mouse.down();
+    await page.mouse.move(x + 20, y);
+    expect((await nodePoint(page)).x).toBeCloseTo(point.x + 10);
+    await page.mouse.move(x, y);
+    await page.mouse.up();
+    expect(await selection(page)).toEqual([]);
+
+    await page.keyboard.press('ArrowRight');
+    expect((await nodePoint(page)).x).toBeCloseTo(point.x - 48);
+    await page.keyboard.press('Home');
+    const focused = await page.evaluate(() => window.runtimeLab.engine.interaction.focusedId);
+    expect(focused).not.toBeNull();
+    const before = await nodePoint(page);
+    await page.keyboard.press('Shift+ArrowRight');
+    expect(await nodePoint(page)).toEqual(before);
+    await page.keyboard.press('Enter');
+    expect(await selection(page)).toEqual([
+      await page.evaluate(() => window.runtimeLab.engine.interaction.focusedId),
+    ]);
+  });
+});
+
+test('selects by touch tap and suppresses selection for pinch and cancellation', async ({
+  page,
+}) => {
+  await mountScene(page);
+  const { x, y } = await nodePoint(page);
+  const projectNext = () =>
+    page.evaluate(() => window.runtimeLab.engine.project(2.5, 1.5, 0, { x: 0, y: 0 }));
+  const before = await projectNext();
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 });
+    const first = { id: 1, x, y };
+    const second = { id: 2, x: x + 24, y };
+
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [first] });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    expect(await selection(page)).toEqual(['test-0']);
+    await page.evaluate(() => window.runtimeLab.engine.interaction.clearSelection());
+
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [first, second],
+    });
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [first, { ...second, x: x + 46 }],
+    });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    expect(await selection(page)).toEqual([]);
+    // The stationary contact keeps its world point while pitch increases.
+    const after = await nodePoint(page);
+    expect(Math.abs(after.x - x)).toBeLessThan(1);
+    expect((await projectNext()).x - after.x).toBeGreaterThan(before.x - x);
+
+    await cdp.send('Input.dispatchTouchEvent', {
+      type: 'touchStart',
+      touchPoints: [{ id: 1, ...after }],
+    });
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+    expect(await selection(page)).toEqual([]);
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('switches running camera flights between explicit and system motion preferences', async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({
+      scene: lab.layout.packScene(lab.scene()),
+      viewMode: 'plan',
+      reducedMotion: false,
+    });
+  });
+  await rendered(page);
+
+  const start = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 60 }, 60_000);
+    return engine.getStats().frameId;
+  });
+  await rendered(page, start);
+  expect(await nodePoint(page)).not.toEqual({ x: 320, y: 210 });
+  await page.evaluate(() => window.runtimeLab.engine.setReducedMotion('system'));
+  expect(await nodePoint(page)).toEqual({ x: 320, y: 210 });
+  await expect.poll(() => page.evaluate(() => window.runtimeLab.engine.getStats().idle)).toBe(true);
+
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.evaluate(() => window.runtimeLab.ticks(2));
+  const next = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    engine.flyTo({ centerU: 3.5, centerV: 1.5, zoom: 60 }, 60_000);
+    return engine.getStats().frameId;
+  });
+  await rendered(page, next);
+  expect(await nodePoint(page)).not.toEqual({ x: 200, y: 210 });
+  await page.evaluate(() => window.runtimeLab.engine.setReducedMotion(true));
+  expect(await nodePoint(page)).toEqual({ x: 200, y: 210 });
+  await expect.poll(() => page.evaluate(() => window.runtimeLab.engine.getStats().idle)).toBe(true);
+});
+
+test('picks the displayed camera when a pan is waiting for its frame', async ({ page }) => {
+  await mountScene(page, 'isometric');
+  const before = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 80 }, 0);
+    return engine.getStats().frameId;
+  });
+  await rendered(page, before);
+  const point = await nodePoint(page, 1);
+  await page.mouse.move(point.x, point.y);
+  await expect.poll(() => hover(page)).toBe('test-0');
+  const displayed = await page.evaluate(() => {
+    const { engine, holdFrames } = window.runtimeLab;
+    holdFrames(true);
+    engine.panBy(120, 0);
+    return engine.getStats().frameId;
+  });
+  await page.mouse.click(point.x, point.y);
+  expect(await selection(page)).toEqual(['test-0']);
+  expect(await page.evaluate(() => window.runtimeLab.engine.getStats().frameId)).toBe(displayed);
+  await page.evaluate(() => window.runtimeLab.holdFrames(false));
+  await rendered(page, displayed);
+  await page.mouse.click(point.x, point.y);
+  expect(await selection(page)).not.toEqual(['test-0']);
+});
+
+for (const replaceScene of [false, true]) {
+  test(`reconciles deferred taps ${replaceScene ? 'across reentrant replacement' : 'in order'}`, async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    const selected: string[][] = [];
+    await page.exposeFunction('recordRuntimeTap', (ids: string[]) => {
+      selected.push(ids);
+    });
+    await page.evaluate((replaceScene) => {
+      const lab = window.runtimeLab;
+      const record = Reflect.get(window, 'recordRuntimeTap') as (
+        ids: readonly string[],
+      ) => Promise<void>;
+      lab.mount({
+        scene: lab.layout.packScene(lab.scene()),
+        worldPack: lab.pack(),
+        interaction: {
+          onSelectionChange(event) {
+            if (event.source === 'pointer') {
+              void record(event.next);
+              if (replaceScene && event.target?.id === 'test-0') {
+                lab.engine.setScene(lab.layout.packScene(lab.scene(0, 2, 1)));
+              }
+            }
+          },
+        },
+      });
+    }, replaceScene);
+    await rendered(page);
+    const before = await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 80 }, 0);
+      return engine.getStats().frameId;
+    });
+    await rendered(page, before);
+
+    const tower = await nodePoint(page, 2.95);
+    await page.mouse.move(tower.x, tower.y);
+    expect(await hover(page)).not.toBe('test-0');
+    const pending = await page.evaluate(() => {
+      const { engine, holdFrames } = window.runtimeLab;
+      holdFrames(true);
+      engine.patchAttribute('test-0', 'metric', 1);
+      return {
+        second: engine.project(3.5, 1.5, 1, { x: 0, y: 0 }),
+        frame: engine.getStats().frameId,
+      };
+    });
+    for (const { x, y } of [tower, pending.second]) {
+      await page.mouse.click(x, y);
+    }
+    expect(await selection(page)).toEqual([]);
+    expect(selected).toEqual([]);
+    expect(await page.evaluate(() => window.runtimeLab.engine.getStats().frameId)).toBe(
+      pending.frame,
+    );
+    await page.evaluate(() => window.runtimeLab.holdFrames(false));
+    await rendered(page, pending.frame);
+    await page.evaluate(() => window.runtimeLab.ticks(2));
+    expect(selected).toEqual(replaceScene ? [['test-0']] : [['test-0'], ['test-1']]);
+  });
+}
+
+test('uses the presented preview clip for stationary hover, native wheel, and tap eligibility', async ({
+  page,
+}) => {
+  await mountScene(page);
+  const { x, y } = await nodePoint(page);
+  async function setPreview(clip: 'outside' | 'inside' | null): Promise<void> {
+    const frame = await page.evaluate(
+      ({ x, y, clip }) => {
+        const { engine } = window.runtimeLab;
+        const id = engine.getStats().frameId;
+        engine.setPreviews(
+          clip === null
+            ? []
+            : [
+                {
+                  key: 'overlay',
+                  specimenId: engine.specimens[0]!.id,
+                  rectCss: { x: x - 20, y: y - 20, width: 40, height: 40 },
+                  clipCss:
+                    clip === 'inside'
+                      ? { x: x - 8, y: y - 8, width: 16, height: 16 }
+                      : { x: x - 20, y: y - 20, width: 8, height: 8 },
+                  mode: 'plan',
+                },
+              ],
+        );
+        return id;
+      },
+      { x, y, clip },
+    );
+    await rendered(page, frame);
+  }
+
+  await setPreview('outside');
+  await page.mouse.move(x, y);
+  await expect.poll(() => hover(page)).toBe('test-0');
+  await page.mouse.down();
+  await setPreview('inside');
+  await setPreview(null);
+  await page.mouse.up();
+  expect(await selection(page)).toEqual([]);
+  expect(await hover(page)).toBe('test-0');
+
+  await setPreview('inside');
+  expect(await hover(page)).toBeNull();
+  const wheel = await page.evaluate(
+    ({ x, y }) => {
+      const { canvas } = window.runtimeLab;
+      const event = new WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y,
+        deltaY: -120,
+      });
+      canvas.dispatchEvent(event);
+      return event.defaultPrevented;
+    },
+    { x, y },
+  );
+  expect(wheel).toBe(false);
+  await page.mouse.click(x, y);
+  expect(await selection(page)).toEqual([]);
+  expect(await nodePoint(page)).toEqual({ x, y });
+
+  await setPreview('outside');
+  await expect.poll(() => hover(page)).toBe('test-0');
+  await page.mouse.click(x, y);
+  expect(await selection(page)).toEqual(['test-0']);
+});

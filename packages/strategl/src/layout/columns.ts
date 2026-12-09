@@ -30,29 +30,43 @@ const groundSchema = {
 } as const;
 
 const sectionSchema = {
+  // Place double-width columns first so every view remains aligned.
+  t0: 'double',
+  t1: 'double',
   pathIndex: 'uint',
-  sequence: 'uint',
-  startU: 'float',
-  startV: 'float',
-  endU: 'float',
-  endV: 'float',
+  spanIndex: 'uint',
 } as const;
 
-type Schema = Record<string, 'uint' | 'float'>;
+const spanSchema = {
+  startU: 'double',
+  startV: 'double',
+  endU: 'double',
+  endV: 'double',
+  distance: 'double',
+} as const;
+
+type Schema = Record<string, 'uint' | 'float' | 'double'>;
 type Row<S extends Schema> = Record<keyof S, number>;
 type Columns<S extends Schema> = {
   readonly [K in keyof S]: S[K] extends 'uint'
     ? Uint32Array<ArrayBuffer>
-    : Float32Array<ArrayBuffer>;
+    : S[K] extends 'float'
+      ? Float32Array<ArrayBuffer>
+      : Float64Array<ArrayBuffer>;
 };
 
 export type ObjectColumns = Columns<typeof objectSchema>;
 export type MutableObjectColumns = { -readonly [K in keyof ObjectColumns]: ObjectColumns[K] };
 export type GroundColumns = Columns<typeof groundSchema>;
 export type SectionColumns = Columns<typeof sectionSchema>;
+export type PathSpanColumns = Columns<typeof spanSchema> & {
+  /** Half-open source span ranges indexed by path, with a final total. */
+  readonly offsets: Uint32Array<ArrayBuffer>;
+};
 export type ObjectRow = Row<typeof objectSchema>;
 export type GroundRow = Row<typeof groundSchema>;
 export type SectionRow = Row<typeof sectionSchema>;
+export type PathSpanRow = Row<typeof spanSchema>;
 
 const EMPTY_U32: Uint32Array<ArrayBuffer> = /* @__PURE__ */ new Uint32Array(0);
 const EMPTY_F32: Float32Array<ArrayBuffer> = /* @__PURE__ */ new Float32Array(0);
@@ -167,27 +181,33 @@ export function readObjectColumns(
   return shared ? firstBuf : null;
 }
 
-type ColumnField = readonly [key: string, tag: 'Uint32Array' | 'Float32Array'];
+const columnTypes = {
+  uint: Uint32Array,
+  float: Float32Array,
+  double: Float64Array,
+} as const;
+
+const columnTags = {
+  uint: 'Uint32Array',
+  float: 'Float32Array',
+  double: 'Float64Array',
+} as const;
+
+type ColumnField = readonly [key: string, tag: (typeof columnTags)[keyof typeof columnTags]];
+type TableKind = 'object' | 'ground' | 'section' | 'pathSpan';
 
 function schemaFields(schema: Schema): readonly ColumnField[] {
-  return Object.entries(schema).map(([key, type]) => [
-    key,
-    type === 'float' ? 'Float32Array' : 'Uint32Array',
-  ]);
+  return Object.entries(schema).map(([key, type]) => [key, columnTags[type]]);
 }
 
-const tableFields: Readonly<Record<'object' | 'ground' | 'section', readonly ColumnField[]>> =
-  /* @__PURE__ */ (() => ({
-    object: schemaFields(objectSchema),
-    ground: schemaFields(groundSchema),
-    section: schemaFields(sectionSchema),
-  }))();
+const tableFields: Readonly<Record<TableKind, readonly ColumnField[]>> = /* @__PURE__ */ (() => ({
+  object: schemaFields(objectSchema),
+  ground: schemaFields(groundSchema),
+  section: schemaFields(sectionSchema),
+  pathSpan: [['offsets', 'Uint32Array'], ...schemaFields(spanSchema)],
+}))();
 
-export function collectTableBuffers(
-  table: unknown,
-  kind: 'object' | 'ground' | 'section',
-  out: Set<ArrayBuffer>,
-): void {
+export function collectTableBuffers(table: unknown, kind: TableKind, out: Set<ArrayBuffer>): void {
   check(isPlainObject(table), 'Invalid or detached snapshot chunk');
   const fields = tableFields[kind];
   let firstBuf: ArrayBuffer | undefined;
@@ -203,14 +223,43 @@ export function collectTableBuffers(
   }
 }
 
+export function readGeometryColumns<T extends GroundColumns | SectionColumns | PathSpanColumns>(
+  table: T,
+  kind: 'ground' | 'section' | 'pathSpan',
+  out: ArrayBuffer[],
+): T {
+  check(isPlainObject(table), 'Invalid snapshot geometry table');
+  const views: Record<string, unknown> = {};
+  let length: number | undefined;
+  let previousBuffer: ArrayBuffer | undefined;
+  for (const [key, tag] of tableFields[kind]) {
+    const column = table[key as keyof T];
+    check(isTypedArray(column, tag), 'Invalid snapshot geometry column');
+    const size = typedArrayLength(column);
+    if (key !== 'offsets') {
+      length ??= size;
+      check(size === length, 'Inconsistent snapshot geometry column length');
+    }
+    const buffer = typedArrayBuffer(column);
+    if (buffer !== previousBuffer) {
+      out.push(readAttachedArrayBuffer(buffer));
+      previousBuffer = buffer;
+    }
+    views[key] = column;
+  }
+  return views as T;
+}
+
 function encode<S extends Schema>(schema: S, rows: readonly Row<S>[]): Columns<S> {
   const fields = Object.entries(schema);
-  const bytes = rows.length * Float32Array.BYTES_PER_ELEMENT;
-  const buffer = new ArrayBuffer(fields.length * bytes);
+  const rowBytes = fields.reduce((sum, [, type]) => sum + columnTypes[type].BYTES_PER_ELEMENT, 0);
+  const buffer = new ArrayBuffer(rows.length * rowBytes);
+  let offset = 0;
   return Object.fromEntries(
-    fields.map(([key, type], index) => {
-      const View = type === 'float' ? Float32Array : Uint32Array;
-      const column = new View(buffer, index * bytes, rows.length);
+    fields.map(([key, type]) => {
+      const View = columnTypes[type];
+      const column = new View(buffer, offset, rows.length);
+      offset += rows.length * View.BYTES_PER_ELEMENT;
       for (let row = 0; row < rows.length; row++) {
         column[row] = rows[row]![key]!;
       }
@@ -229,4 +278,11 @@ export function groundColumns(rows: GroundRow[]): GroundColumns {
 
 export function sectionColumns(rows: SectionRow[]): SectionColumns {
   return encode(sectionSchema, rows);
+}
+
+export function pathSpanColumns(
+  offsets: Uint32Array<ArrayBuffer>,
+  rows: PathSpanRow[],
+): PathSpanColumns {
+  return { offsets, ...encode(spanSchema, rows) };
 }

@@ -9,6 +9,13 @@ interface Contact {
   valid: boolean;
 }
 
+interface PointerNavigation {
+  allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean;
+  tap(x: number, y: number, toggle: boolean): void;
+  hover(x: number, y: number, accepted: boolean): void;
+  clearHover(): void;
+}
+
 interface Pinch {
   distance: number;
   zoom: number;
@@ -22,30 +29,28 @@ export interface ViewportNavigationHandle {
   dispose(): void;
 }
 
-export function attachViewportNavigation(
-  surface: Surface,
-  camera: ViewportCamera,
-): ViewportNavigationHandle {
-  const hostWindow = surface.ownerDocument.defaultView;
-  if (!hostWindow) {
-    throw new Error('Viewport requires a document with a window');
-  }
-  const view = hostWindow;
+const TAP_RADIUS_CSS = 4;
+
+export function attachNavigation(
+  surface: HTMLElement,
+  camera: Pick<ViewportCamera, 'widthCss' | 'heightCss' | 'zoom' | 'panBy' | 'zoomAt'>,
+  view: Window & typeof globalThis,
+  pointer?: PointerNavigation,
+): { reset(): void; recheck(): void; dispose(): void } {
   let disposed = false;
   const contacts: Contact[] = [];
+  let startX = 0;
+  let startY = 0;
+  let dragging = false;
+  let tapAllowed = false;
   let pinch: Pinch | null = null;
-  const media = view.matchMedia('(prefers-reduced-motion: reduce)');
   const abort = new view.AbortController();
   const options = { signal: abort.signal };
 
-  function updateMotion(): void {
-    if (!disposed) {
-      camera.setReducedMotion(media.matches);
-    }
-  }
-
   function resetBaselines(): void {
     pinch = null;
+    tapAllowed = false;
+    dragging = contacts.length > 0;
     for (const contact of contacts) {
       contact.valid = false;
     }
@@ -68,7 +73,21 @@ export function attachViewportNavigation(
     return -1;
   }
 
+  function containsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean {
+    return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+  }
+
+  function allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean {
+    return containsPoint(x, y, rect) && (pointer?.allowsPoint(x, y, rect) ?? true);
+  }
+
   function down(event: PointerEvent): void {
+    if (contactIndex(event.pointerId) >= 0) {
+      return;
+    }
+    if (contacts.length > 0 && event.pointerType === 'touch') {
+      tapAllowed = false;
+    }
     if (
       event.defaultPrevented ||
       event.button !== 0 ||
@@ -79,23 +98,51 @@ export function attachViewportNavigation(
     ) {
       return;
     }
-    if (contactIndex(event.pointerId) >= 0 || !usable(surface.getBoundingClientRect())) {
+    const rect = surface.getBoundingClientRect();
+    const { clientX: x, clientY: y } = event;
+    if (!usable(rect) || !allowsPoint(x, y, rect)) {
       return;
     }
     surface.setPointerCapture(event.pointerId);
     // Keep native text selection and drag-and-drop from taking over this pan.
     event.preventDefault();
-    contacts.push({ id: event.pointerId, x: event.clientX, y: event.clientY, valid: true });
+    contacts.push({ id: event.pointerId, x, y, valid: true });
+    tapAllowed = contacts.length === 1;
+    dragging = !tapAllowed;
+    if (tapAllowed) {
+      startX = x;
+      startY = y;
+    }
     // Focus handlers may synchronously redirect focus or dispose the adapter.
     surface.focus({ preventScroll: true });
-    if (contacts.length === 1) {
-      camera.panBy(0, 0);
+    if (contacts.length === 2) {
+      pointer?.clearHover();
     }
+  }
+
+  function reportHover(event: PointerEvent): void {
+    if (
+      !disposed &&
+      contacts.length === 0 &&
+      event.buttons === 0 &&
+      event.pointerType !== 'touch'
+    ) {
+      pointer?.hover(
+        event.clientX,
+        event.clientY,
+        !event.defaultPrevented && !pathHasControl(event.composedPath(), view),
+      );
+    }
+  }
+
+  function exceedsRadius(x: number, y: number, sx: number, sy: number): boolean {
+    return Math.hypot((x - startX) * sx, (y - startY) * sy) > TAP_RADIUS_CSS;
   }
 
   function move(event: PointerEvent): void {
     const index = contactIndex(event.pointerId);
     if (index < 0) {
+      reportHover(event);
       return;
     }
     const c = contacts[index]!;
@@ -118,6 +165,19 @@ export function attachViewportNavigation(
       sy = camera.heightCss / rect.height;
     const dx = (c.x - oldX) * sx,
       dy = (c.y - oldY) * sy;
+    if (contacts.length === 1 && !dragging) {
+      const crossed =
+        exceedsRadius(c.x, c.y, sx, sy) ||
+        event.getCoalescedEvents?.().some((e) => exceedsRadius(e.clientX, e.clientY, sx, sy));
+      if (!crossed) {
+        return;
+      }
+      tapAllowed = false;
+      dragging = true;
+      camera.panBy((c.x - startX) * sx, (c.y - startY) * sy);
+      pointer?.clearHover();
+      return;
+    }
     if (dx === 0 && dy === 0) {
       return;
     }
@@ -155,23 +215,70 @@ export function attachViewportNavigation(
     }
   }
 
-  function end(event: PointerEvent): void {
-    const index = contactIndex(event.pointerId);
-    if (index < 0) {
-      return;
-    }
+  function end(index: number, id: number): void {
     contacts.splice(index, 1);
+    tapAllowed = false;
+    dragging = contacts.length > 0;
     if (index < 2) {
       pinch = null;
     }
-    release(event.pointerId);
+    release(id);
+  }
+
+  function up(event: PointerEvent): void {
+    const index = contactIndex(event.pointerId);
+    if (index < 0) {
+      reportHover(event);
+      return;
+    }
+    const rect = surface.getBoundingClientRect();
+    const { clientX: x, clientY: y } = event;
+    const usablePoint = usable(rect);
+    const sx = camera.widthCss / rect.width;
+    const sy = camera.heightCss / rect.height;
+    const crossed = usablePoint && !dragging && exceedsRadius(x, y, sx, sy);
+    const tap =
+      tapAllowed &&
+      !crossed &&
+      usablePoint &&
+      !event.defaultPrevented &&
+      event.button === 0 &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !pathHasControl(event.composedPath(), view) &&
+      allowsPoint(x, y, rect);
+    // Clear the contact before capture release or any callback.
+    end(index, event.pointerId);
+    if (crossed && containsPoint(x, y, rect) && !event.defaultPrevented) {
+      camera.panBy((x - startX) * sx, (y - startY) * sy);
+    }
+    if (tap) {
+      pointer?.tap(x, y, event.shiftKey);
+    }
+    reportHover(event);
+  }
+
+  function cancel(event: PointerEvent): void {
+    const index = contactIndex(event.pointerId);
+    if (index >= 0) {
+      end(index, event.pointerId);
+      pointer?.clearHover();
+    }
   }
 
   function clearContacts(): void {
     pinch = null;
+    tapAllowed = false;
+    dragging = false;
     while (contacts.length) {
       release(contacts.pop()!.id);
     }
+  }
+
+  function blur(): void {
+    clearContacts();
+    pointer?.clearHover();
   }
 
   function wheel(event: WheelEvent): void {
@@ -185,7 +292,7 @@ export function attachViewportNavigation(
       return;
     }
     const rect = surface.getBoundingClientRect();
-    if (!usable(rect)) {
+    if (!usable(rect) || !allowsPoint(event.clientX, event.clientY, rect)) {
       return;
     }
     const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? camera.heightCss : 1;
@@ -237,25 +344,32 @@ export function attachViewportNavigation(
     event.preventDefault();
   }
 
-  updateMotion();
-  const refreshSize = observeSurfaceSize(surface, view, abort.signal, (w, h) => {
-    if (!w || !h) {
-      resetBaselines();
-    }
-    camera.resize(w, h);
-  });
-  media.addEventListener('change', updateMotion, options);
   surface.addEventListener('pointerdown', down, options);
   surface.addEventListener('pointermove', move, options);
-  surface.addEventListener('pointerup', end, options);
-  surface.addEventListener('pointercancel', end, options);
-  surface.addEventListener('lostpointercapture', end, options);
+  surface.addEventListener('pointerup', up, options);
+  surface.addEventListener('pointercancel', cancel, options);
+  surface.addEventListener('lostpointercapture', cancel, options);
+  surface.addEventListener(
+    'pointerleave',
+    (event) => {
+      if (contacts.length === 0 && event.pointerType !== 'touch') {
+        pointer?.clearHover();
+      }
+    },
+    options,
+  );
   surface.addEventListener('wheel', wheel, { ...options, passive: false });
   surface.addEventListener('keydown', key, options);
-  surface.addEventListener('blur', clearContacts, options);
-  view.addEventListener('blur', clearContacts, options);
+  surface.addEventListener('blur', blur, options);
+  view.addEventListener('blur', blur, options);
   return {
-    refreshSize,
+    reset: clearContacts,
+    recheck() {
+      if (tapAllowed) {
+        const contact = contacts[0]!;
+        tapAllowed = allowsPoint(contact.x, contact.y, surface.getBoundingClientRect());
+      }
+    },
     dispose() {
       if (disposed) {
         return;
@@ -265,4 +379,41 @@ export function attachViewportNavigation(
       clearContacts();
     },
   };
+}
+
+export function attachViewportNavigation(
+  surface: Surface,
+  camera: ViewportCamera,
+): ViewportNavigationHandle {
+  const view = surface.ownerDocument.defaultView;
+  if (!view) {
+    throw new Error('Viewport requires a document with a window');
+  }
+  const media = view.matchMedia('(prefers-reduced-motion: reduce)');
+  const abort = new view.AbortController();
+  function updateMotion(): void {
+    camera.setReducedMotion(media.matches);
+  }
+  const navigation = attachNavigation(surface, camera, view);
+  try {
+    updateMotion();
+    const refreshSize = observeSurfaceSize(surface, view, abort.signal, (width, height) => {
+      if (!width || !height) {
+        navigation.reset();
+      }
+      camera.resize(width, height);
+    });
+    media.addEventListener('change', updateMotion, { signal: abort.signal });
+    return {
+      refreshSize,
+      dispose() {
+        abort.abort();
+        navigation.dispose();
+      },
+    };
+  } catch (error) {
+    abort.abort();
+    navigation.dispose();
+    throw error;
+  }
 }

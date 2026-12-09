@@ -164,6 +164,22 @@ export interface InteractionController {
   subscribe(this: void, listener: () => void): () => void;
 }
 
+// A string removes that target. Null requests a rebuild after a wholesale change.
+type HighlightListener = (changes: readonly (HighlightTarget | string)[] | null) => void;
+const highlightListeners = /* @__PURE__ */ new WeakMap<
+  InteractionController,
+  Set<HighlightListener>
+>();
+
+export function subscribeHighlightChanges(
+  controller: InteractionController,
+  listener: HighlightListener,
+): () => void {
+  const listeners = highlightListeners.get(controller)!;
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
 const mintedSelections = /* @__PURE__ */ new WeakSet<readonly string[]>();
 const EMPTY_SELECTION: readonly string[] = /* @__PURE__ */ Object.freeze([]);
 const EMPTY_SELECTION_SET = /* @__PURE__ */ new Set<string>();
@@ -323,10 +339,12 @@ export function createInteractionController(
   let highlightRevision = 0;
 
   const listeners = new Set<ListenerEntry>();
+  const overlayListeners = new Set<HighlightListener>();
   const eventQueue: Array<() => void> = [];
   let draining = false;
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
+  let highlightChanges: readonly (HighlightTarget | string)[] | null | undefined;
   let drainFailed = false;
   let drainError: unknown;
   const bgPoint: WorldPoint = { u: 0, v: 0, z: 0 };
@@ -362,9 +380,16 @@ export function createInteractionController(
       // invalidate and subscribers (bounded against oscillating throwing listeners).
       while (
         (!drainFailed && head < eventQueue.length) ||
-        ((dirtyInvalidate || dirtySubscribe) && (!drainFailed || recoveryPasses++ < 8))
+        ((dirtyInvalidate || dirtySubscribe || highlightChanges !== undefined) &&
+          (!drainFailed || recoveryPasses++ < 8))
       ) {
-        if (dirtyInvalidate) {
+        if (highlightChanges !== undefined) {
+          const changes = highlightChanges;
+          highlightChanges = undefined;
+          for (const listener of overlayListeners) {
+            runDrained(() => listener(changes));
+          }
+        } else if (dirtyInvalidate) {
           dirtyInvalidate = false;
           if (invalidate !== undefined) {
             runDrained(invalidate);
@@ -391,6 +416,7 @@ export function createInteractionController(
       eventQueue.length = 0;
       dirtyInvalidate = false;
       dirtySubscribe = false;
+      highlightChanges = undefined;
       drainFailed = false;
       drainError = undefined;
       draining = false;
@@ -485,6 +511,9 @@ export function createInteractionController(
           : nextHighlightState!;
       highlightRevision++;
       dirtyInvalidate = true;
+    }
+    if (overlayListeners.size && (highlightsChanged || sceneChanged)) {
+      highlightChanges = highlightChanges === undefined ? (highlightPatch?.changes ?? null) : null;
     }
     dirtySubscribe = true;
   }
@@ -710,5 +739,6 @@ export function createInteractionController(
     },
   };
   registerControllerIndex(controller, () => index);
+  highlightListeners.set(controller, overlayListeners);
   return controller;
 }

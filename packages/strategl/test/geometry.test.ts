@@ -53,18 +53,27 @@ it.each([
 });
 
 function sections(snapshot: SceneSnapshot, index: number) {
+  const source = snapshot.corridorSpans;
   return snapshot.chunks
     .flatMap((c) =>
-      Array.from(c.corridors.sequence, (seq, row) => ({
-        seq,
-        path: c.corridors.pathIndex[row],
-        owner: c.cellU,
-        from: c.origin[0]! + c.corridors.startU[row]!,
-        to: c.origin[0]! + c.corridors.endU[row]!,
-      })),
+      Array.from(c.corridors.spanIndex, (span, row) => {
+        const start = source.startU[span]!;
+        const end = source.endU[span]!;
+        const t0 = c.corridors.t0[row]!;
+        const t1 = c.corridors.t1[row]!;
+        return {
+          span,
+          t0,
+          t1,
+          path: c.corridors.pathIndex[row],
+          owner: c.cellU,
+          from: t0 === 0 ? start : start + (end - start) * t0,
+          to: t1 === 1 ? end : start + (end - start) * t1,
+        };
+      }),
     )
     .filter((piece) => piece.path === index)
-    .sort((a, b) => a.seq - b.seq);
+    .sort((a, b) => a.span - b.span || a.t0 - b.t0);
 }
 
 it('splits ground and directed sections at the exact grid boundary for a fractional origin', () => {
@@ -120,6 +129,7 @@ it('splits ground and directed sections at the exact grid boundary for a fractio
     );
     for (let n = 1; n < pieces.length; n++) {
       expect(pieces[n - 1]!.to).toBeCloseTo(pieces[n]!.from, 12);
+      expect(pieces[n - 1]!.t1).toBe(pieces[n]!.t0);
     }
   }
   expect(
@@ -180,8 +190,43 @@ it('owns a single-ULP section by its interval in either direction', () => {
       ],
     })),
   });
-  expect(sections(snapshot, 0)).toEqual([{ seq: 0, path: 0, owner: 4, from: b, to: next }]);
-  expect(sections(snapshot, 1)).toEqual([{ seq: 0, path: 1, owner: 4, from: next, to: b }]);
+  expect(sections(snapshot, 0)).toEqual([
+    { span: 0, t0: 0, t1: 1, path: 0, owner: 4, from: b, to: next },
+  ]);
+  expect(sections(snapshot, 1)).toEqual([
+    { span: 1, t0: 0, t1: 1, path: 1, owner: 4, from: next, to: b },
+  ]);
+});
+
+it('preserves a path section too short for rounded local endpoints', () => {
+  const boundary = 1_000_016;
+  const start = boundary - 2 ** -33;
+  const end = boundary + 1 / 64;
+  expect(Math.fround(start - 1_000_000)).toBe(Math.fround(boundary - 1_000_000));
+  const snapshot = packScene({
+    origin: { u: 1_000_000, v: 0 },
+    containers: [],
+    placements: [],
+    fragments: [],
+    edges: [],
+    routes: [],
+    landmarks: [],
+    nodes: [],
+    corridors: [
+      {
+        id: 'precise',
+        points: [
+          { u: start, v: 0 },
+          { u: end, v: 0 },
+        ],
+      },
+    ],
+  });
+  const pieces = sections(snapshot, 0);
+  expect(pieces.map((piece) => piece.owner)).toEqual([0, 1]);
+  expect(pieces[0]).toMatchObject({ from: start, to: boundary });
+  expect(pieces[1]).toMatchObject({ from: boundary, to: end });
+  expect(pieces[0]!.t1).toBe(pieces[1]!.t0);
 });
 
 it('rejects impossible chunk counts before enumerating ground or path slices', () => {
@@ -234,7 +279,7 @@ it('includes the decoded height of a port on the upper edge in the owner and fra
   expect(snapshot.fragments[0]!.bounds.maxHeightZ).toBeGreaterThanOrEqual(portZ);
 });
 
-it('checks the last sequence of a whole path before expanding any ground or path', () => {
+it('checks the total sections of a whole path before expanding any ground or path', () => {
   const s = sampleScene();
   const enumerate = vi.spyOn(grid, 'slices').mockImplementation(() => {
     throw new Error('Started enumeration');
@@ -246,7 +291,7 @@ it('checks the last sequence of a whole path before expanding any ground or path
   ];
   const edge = { ...s.edges[0]!, source: { entityId: 'root' }, target: { entityId: 'b' } };
   expect(() => packScene({ ...s, edges: [edge], routes: [{ edgeId: edge.id, points }] })).toThrow(
-    /path sequence/,
+    /path section count/,
   );
   expect(() =>
     packScene({
@@ -262,7 +307,7 @@ it('checks the last sequence of a whole path before expanding any ground or path
         { id: 'too long', points },
       ],
     }),
-  ).toThrow(/path sequence/);
+  ).toThrow(/path section count/);
   expect(enumerate).not.toHaveBeenCalled();
 });
 

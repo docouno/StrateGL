@@ -58,12 +58,16 @@ export function sampleScene(): PlacedScene {
 
 /** Enumerate the schema independently of the production transfer-list collector. */
 export function views(snapshot: SceneSnapshot): Array<Float32Array | Uint32Array | Float64Array> {
-  return snapshot.chunks.flatMap((c) => [
-    c.origin,
-    ...Object.values(c.nodes),
-    ...Object.values(c.landmarks),
-    ...Object.values(c.ground),
-    ...Object.values(c.corridors),
-    ...Object.values(c.edges),
-  ]);
+  return [
+    ...Object.values(snapshot.corridorSpans),
+    ...Object.values(snapshot.edgeSpans),
+    ...snapshot.chunks.flatMap((c) => [
+      c.origin,
+      ...Object.values(c.nodes),
+      ...Object.values(c.landmarks),
+      ...Object.values(c.ground),
+      ...Object.values(c.corridors),
+      ...Object.values(c.edges),
+    ]),
+  ];
 }

@@ -1,0 +1,228 @@
+import { expect, test } from '@playwright/test';
+import { rendered, runtimePage } from './runtime-fixture.js';
+
+test('mounts a far scene, keeps template state transactional, and releases its private context', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const initial = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const scene = lab.layout.packScene(lab.scene(1_000_000));
+    lab.host.style.width = '0px';
+    lab.host.style.height = '0px';
+    lab.faults.noContext = true;
+    let failed = false;
+    try {
+      lab.mount({ scene });
+    } catch (error) {
+      failed = error instanceof lab.api.WebGL2Error;
+    }
+    const clean = lab.host.querySelector('canvas') === null;
+    lab.faults.noContext = false;
+    const engine = lab.mount({ scene });
+    let duplicate = false;
+    try {
+      lab.api.mount(lab.host, { scene: lab.layout.packScene(lab.scene()) });
+    } catch (error) {
+      duplicate = error instanceof RangeError;
+    }
+    return { failed, clean, duplicate, stats: engine.getStats() };
+  });
+  expect(initial).toMatchObject({
+    failed: true,
+    clean: true,
+    duplicate: true,
+    stats: {
+      backend: 'webgl2',
+      frameId: 0,
+      visibleInstances: 0,
+      frameAtMs: null,
+      frameTimeMs: null,
+    },
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.runtimeLab.engine.getStats().state))
+    .toBe('ready');
+  const smallFrame = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    lab.host.style.width = '12px';
+    lab.host.style.height = '12px';
+    await lab.ticks(3);
+    lab.host.style.removeProperty('width');
+    lab.host.style.removeProperty('height');
+    return lab.engine.getStats().frameId;
+  });
+  await rendered(page, smallFrame);
+  const mounted = await page.evaluate(() => {
+    const { engine, canvas } = window.runtimeLab;
+    return {
+      point: engine.project(1_000_001.5, -999_998.5, 0.25, { x: 0, y: 0 }),
+      size: [canvas.width, canvas.height],
+      stats: engine.getStats(),
+    };
+  });
+  expect(mounted.size).toEqual([640, 420]);
+  expect(mounted.point.x).toBeGreaterThan(0);
+  expect(mounted.point.y).toBeGreaterThan(0);
+  expect(mounted.point.x).toBeLessThan(640);
+  expect(mounted.point.y).toBeLessThan(420);
+  expect(mounted.stats).toMatchObject({
+    state: 'ready',
+    viewMode: 'isometric',
+    visibleInstances: 2,
+  });
+
+  const previous = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const before = engine.getStats().frameId;
+    engine.setViewMode('plan');
+    engine.flyTo({ centerU: 1_000_003, centerV: -999_998, zoom: 60 }, 0);
+    return before;
+  });
+  await rendered(page, previous);
+  const baseline = await page.evaluate(() => {
+    const { engine, pixel } = window.runtimeLab;
+    const a = engine.project(1_000_001.5, -999_998.5, 0, { x: 0, y: 0 });
+    return { id: engine.getStats().frameId, color: pixel(a.x, a.y), point: a };
+  });
+  const result = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    const engine = lab.engine;
+    const busy = document.body.appendChild(document.createElement('div'));
+    busy.style.cssText = 'width: 80px; height: 80px';
+    const newScene = lab.layout.packScene(lab.scene(1_000_000, 2, 4));
+    let wrongScene = false;
+    let wrongPack = false;
+    let borrowed = false;
+    let other: ReturnType<typeof lab.api.mount> | undefined;
+    try {
+      engine.setScene({ ...newScene, chunks: [] });
+    } catch {
+      wrongScene = true;
+    }
+    try {
+      engine.setWorldPack({ ...lab.api.Prisms, assemblies: [] });
+    } catch {
+      wrongPack = true;
+    }
+    try {
+      other = lab.api.mount(busy, { scene: newScene });
+      engine.setScene(newScene);
+    } catch {
+      borrowed = true;
+    } finally {
+      other?.dispose();
+      busy.remove();
+    }
+    const preserved = engine.interaction.getTarget('test-0')?.bounds.minU;
+    engine.setScene(newScene);
+    return { wrongScene, wrongPack, borrowed, preserved, bound: newScene.geometryRevision };
+  });
+  expect(result).toEqual({
+    wrongScene: true,
+    wrongPack: true,
+    borrowed: true,
+    preserved: 1_000_001,
+    bound: 0,
+  });
+  await rendered(page, baseline.id);
+  const replacement = await page.evaluate(({ x, y }) => {
+    const { engine, pixel } = window.runtimeLab;
+    const next = engine.project(1_000_005.5, -999_998.5, 0, { x: 0, y: 0 });
+    return { location: pixel(next.x, next.y), former: pixel(x, y), id: engine.getStats().frameId };
+  }, baseline.point);
+  expect(replacement.former).not.toEqual(baseline.color);
+  expect(replacement.location).toEqual(baseline.color);
+
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.engine.setScene(
+      lab.layout.packScene({ ...lab.scene(0, 0), fragments: [], containers: [] }),
+    );
+  });
+  await rendered(page, replacement.id);
+  await expect.poll(() => page.evaluate(() => window.runtimeLab.engine.getStats().idle)).toBe(true);
+  const disposed = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const engine = lab.engine;
+    const old = lab.gl;
+    const privateCanvas = lab.canvas;
+    const liveNeighbor = document.createElement('canvas').getContext('webgl2')!;
+    const loses = old.getExtension('WEBGL_lose_context') !== null;
+    const empty = engine.getStats();
+    engine.dispose();
+    engine.dispose();
+    let rejected = false;
+    try {
+      engine.panBy(1, 0);
+    } catch {
+      rejected = true;
+    }
+    await lab.ticks(3);
+    const remount = lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+    const check = {
+      empty: empty.visibleInstances === 0,
+      rejected,
+      removed: !privateCanvas.isConnected,
+      hostContent: lab.host.querySelector('#sentinel') !== null,
+      released: loses && old.isContextLost(),
+      neighbor: !liveNeighbor.isContextLost(),
+      state: engine.getStats().state,
+      notifications: lab.states.filter(({ event }) => event === 'disposed').length,
+    };
+    remount.dispose();
+    return check;
+  });
+  expect(disposed).toEqual({
+    empty: true,
+    rejected: true,
+    removed: true,
+    hostContent: true,
+    released: true,
+    neighbor: true,
+    state: 'disposed',
+    notifications: 1,
+  });
+});
+
+test('reports backend failure before a frame and no frame after dispose during initialization', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.faults.failLink = true;
+    lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+  });
+  await expect
+    .poll(() => page.evaluate(() => window.runtimeLab.engine.getStats().state))
+    .toBe('failed');
+  const proof = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const failed = lab.engine.getStats();
+    lab.engine.dispose();
+    lab.faults.failLink = false;
+    lab.faults.noRendererInfo = true;
+    const newEngine = lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+    newEngine.dispose();
+    await lab.ticks(4);
+    return {
+      failed: failed.frameId,
+      message: failed.error?.message,
+      frames: lab.frames.length,
+      states: lab.states.map(({ event, stats }) => [event, stats.state]),
+      canvas: lab.host.querySelector('canvas') === null,
+    };
+  });
+  expect(proof).toMatchObject({
+    failed: 0,
+    frames: 0,
+    states: [
+      ['failed', 'failed'],
+      ['disposed', 'disposed'],
+      ['disposed', 'disposed'],
+    ],
+    canvas: true,
+  });
+  expect(proof.message).toBeTruthy();
+});

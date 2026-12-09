@@ -1,0 +1,785 @@
+import { check } from '../guards.js';
+import {
+  attachAccessibility,
+  type AccessibilityHandle,
+  type AccessibilityOptions,
+} from '../interaction/accessibility.js';
+import {
+  createInteractionController,
+  subscribeHighlightChanges,
+  type InteractionController,
+  type InteractionControllerOptions,
+} from '../interaction/controller.js';
+import { pick } from '../interaction/pick.js';
+import type { AttributePatch } from '../layout/handle.js';
+import type { Scalar } from '../layout/model.js';
+import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
+import type { RenderBackendState, RenderFrame } from '../render/backend.js';
+import { createOwnedWebGL2Backend, type WebGL2Backend } from '../render/webgl2.js';
+import {
+  createViewportCamera,
+  type CameraPose,
+  type CameraView,
+  type FitOptions,
+} from '../viewport/camera.js';
+import { createFrameLoop, type FrameClock } from '../viewport/frame-loop.js';
+import { queryFrustumChunks } from '../viewport/frustum.js';
+import { nonnegative, readBounds, type ScreenPoint, type ViewMode } from '../viewport/geometry.js';
+import type { Surface } from '../viewport/surface-events.js';
+import { observeSurfaceSize } from '../viewport/surface-size.js';
+import { compileWorldPack } from '../world/compile.js';
+import { unitBoxTemplate } from '../world/geometry.js';
+import { Prisms } from '../world/prisms.js';
+import type {
+  AssemblyDetail,
+  AssemblySpecimen,
+  CompiledWorldPack,
+  WorldPack,
+  WorldTheme,
+} from '../world/types.js';
+import { worldPalette } from './appearance.js';
+import { strokeMarginCss } from './ground.js';
+import { createHighlights } from './highlights.js';
+import { attachRuntimeInput } from './input.js';
+import { SCENE_BOX } from './instances.js';
+import {
+  copyDebugFlags,
+  createPreviews,
+  type DebugFlags,
+  type SpecimenPreview,
+} from './previews.js';
+import { chooseDetail, prepareScene, type SceneBinding } from './scene.js';
+
+export type ReducedMotion = 'system' | boolean;
+
+export interface SceneOptions {
+  readonly containerAccents?: ReadonlyMap<string, string>;
+}
+
+export interface EngineOptions extends SceneOptions {
+  readonly scene: SceneSnapshot;
+  readonly worldPack?: WorldPack;
+  readonly viewMode?: ViewMode;
+  readonly theme?: WorldTheme;
+  readonly monochrome?: boolean;
+  readonly reducedMotion?: ReducedMotion;
+  readonly interaction?: Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'>;
+  readonly accessibility?: Omit<AccessibilityOptions, 'controller' | 'camera'>;
+  readonly onFrame?: (frameId: number) => void;
+  readonly onStateChange?: (state: RenderBackendState) => void;
+}
+
+export type EngineInteraction = Pick<
+  InteractionController,
+  | 'selection'
+  | 'hoveredId'
+  | 'focusedId'
+  | 'getTarget'
+  | 'select'
+  | 'clearSelection'
+  | 'setHover'
+  | 'setFocus'
+  | 'sync'
+  | 'subscribe'
+>;
+
+export interface EngineStats {
+  readonly backend: 'webgl2';
+  readonly state: RenderBackendState;
+  readonly error: Error | null;
+  readonly gpuRenderer: string | null;
+  readonly viewMode: ViewMode;
+  readonly detail: AssemblyDetail;
+  readonly visibleInstances: number;
+  readonly dpr: number;
+  readonly frameId: number;
+  readonly frameAtMs: number | null;
+  readonly frameTimeMs: number | null;
+  readonly cpuFramePrepMs: number | null;
+  readonly chunkUploads: number;
+  readonly previewChunkUploads: number;
+  readonly attributeUploadBytes: number;
+  readonly idle: boolean;
+}
+
+export interface Engine {
+  readonly interaction: EngineInteraction;
+  readonly specimens: readonly AssemblySpecimen[];
+  setScene(snapshot: SceneSnapshot, options?: SceneOptions): void;
+  patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
+  setWorldPack(pack: WorldPack): void;
+  setViewMode(mode: ViewMode): void;
+  setTheme(theme: WorldTheme, monochrome?: boolean): void;
+  setReducedMotion(value: ReducedMotion): void;
+  panBy(dxCss: number, dyCss: number): void;
+  zoomAt(xCss: number, yCss: number, factor: number): void;
+  flyTo(pose: CameraPose, durationMs?: number): void;
+  fitBounds(bounds: Bounds, options?: FitOptions): void;
+  flyToEntity(id: string, options?: FitOptions): boolean;
+  project(u: number, v: number, z: number, out: ScreenPoint): ScreenPoint;
+  setPreviews(views: readonly SpecimenPreview[]): void;
+  setDebug(flags: DebugFlags): void;
+  getStats(): EngineStats;
+  dispose(): void;
+}
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+type FrameStats = Omit<EngineStats, 'backend' | 'state' | 'error' | 'gpuRenderer' | 'idle'>;
+type Fit = {
+  readonly bounds: Bounds;
+  readonly options: Required<FitOptions>;
+  readonly automatic: boolean;
+};
+const mounted = new WeakSet<object>();
+const borrowed = new WeakSet<SceneSnapshot>();
+
+function checkTheme(theme: WorldTheme, monochrome: boolean): void {
+  check(theme === 'dark' || theme === 'light', 'Invalid world theme');
+  check(typeof monochrome === 'boolean', 'Invalid monochrome flag');
+}
+
+function checkMotion(value: ReducedMotion): void {
+  check(value === 'system' || typeof value === 'boolean', 'Invalid reduced motion preference');
+}
+
+function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
+  backend.setMaterialAtlas(world.atlas);
+  for (const [id, template] of world.templates) {
+    backend.setTemplate(id, template);
+  }
+  backend.setTemplate(SCENE_BOX, unitBoxTemplate());
+}
+
+export function mount(container: Surface, options: EngineOptions): Engine {
+  const view = container?.ownerDocument?.defaultView;
+  check(
+    view !== null && view !== undefined && container instanceof view.HTMLElement,
+    'Expected an HTML mount container',
+  );
+  check(!mounted.has(container), 'Container already has a mounted engine');
+  const snapshot = options.scene;
+  check(!borrowed.has(snapshot), 'Scene is already mounted');
+
+  let theme = options.theme ?? 'dark';
+  let monochrome = options.monochrome ?? false;
+  let reducedMotion = options.reducedMotion ?? 'system';
+  const onFrame = options.onFrame;
+  const onStateChange = options.onStateChange;
+  checkTheme(theme, monochrome);
+  checkMotion(reducedMotion);
+  check(onFrame === undefined || typeof onFrame === 'function', 'Invalid onFrame callback');
+  check(
+    onStateChange === undefined || typeof onStateChange === 'function',
+    'Invalid onStateChange callback',
+  );
+
+  const doc = container.ownerDocument;
+  const surface = doc.createElement('div');
+  surface.tabIndex = 0;
+  surface.style.cssText =
+    'position:relative;width:100%;height:100%;overflow:hidden;touch-action:none';
+  const canvas = doc.createElement('canvas');
+  canvas.style.cssText = 'display:block;width:100%;height:100%;touch-action:none';
+  canvas.setAttribute('aria-hidden', 'true');
+  surface.append(canvas);
+  const lifecycle = new view.AbortController();
+  const clock: FrameClock = {
+    now: () => view.performance.now(),
+    requestFrame: (fn) => view.requestAnimationFrame(fn),
+    cancelFrame: (id) => view.cancelAnimationFrame(id),
+    setTimer: (fn, delay) => view.setTimeout(fn, delay),
+    clearTimer: (id) => view.clearTimeout(id),
+  };
+
+  let disposed = false;
+  let published = false;
+  let backend: WebGL2Backend | null = null;
+  let input: ReturnType<typeof attachRuntimeInput> | undefined;
+  let accessibility: AccessibilityHandle | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let previews: ReturnType<typeof createPreviews> | undefined;
+  let highlights: ReturnType<typeof createHighlights> | undefined;
+  let generation = 0;
+  let scene: SceneBinding | null = prepareScene(
+    snapshot,
+    compileWorldPack(options.worldPack ?? Prisms),
+    'scene:0',
+    options.containerAccents,
+  );
+  let debug: DebugFlags = {};
+  let dpr = view.devicePixelRatio || 1;
+  let frameQueued = false;
+  let preparing = false;
+  let continuous = false;
+  let shapeRevision = 0;
+  let shownShape = -1;
+  let shown = false;
+  let resetDetail = true;
+  let mutationDepth = 0;
+  let stateNotification: RenderBackendState | undefined;
+  let loop = createFrameLoop(frame, clock);
+  const camera = createViewportCamera({
+    ...(options.viewMode === undefined ? {} : { mode: options.viewMode }),
+    invalidate,
+    now: () => clock.now(),
+  });
+  let controller: InteractionController | null = createInteractionController({
+    ...options.interaction,
+    snapshot,
+    invalidate,
+  });
+  let fit: Fit | null = autoFit(scene.bounds);
+  const motion = view.matchMedia('(prefers-reduced-motion: reduce)');
+  let resolution: MediaQueryList | undefined;
+  const chunks: number[] = [];
+  const drawIds: string[] = [];
+  const frustum = { out: chunks, marginCss: 0 };
+  const presented: Mutable<CameraView> = {
+    mode: camera.mode,
+    centerU: 0,
+    centerV: 0,
+    zoom: camera.zoom,
+    widthCss: 0,
+    heightCss: 0,
+  };
+  const sample: Mutable<FrameStats> = {
+    viewMode: camera.mode,
+    detail: 'full',
+    visibleInstances: 0,
+    dpr,
+    frameId: 0,
+    frameAtMs: null,
+    frameTimeMs: null,
+    cpuFramePrepMs: null,
+    chunkUploads: 0,
+    previewChunkUploads: 0,
+    attributeUploadBytes: 0,
+  };
+  const initialPaint = worldPalette(scene.world, camera.mode, theme, monochrome);
+  const submission: Mutable<RenderFrame> = {
+    camera,
+    widthPx: 0,
+    heightPx: 0,
+    chunks: drawIds,
+    ...initialPaint,
+  };
+
+  function active(): { scene: SceneBinding; backend: WebGL2Backend } {
+    if (disposed || !scene || !backend) {
+      throw new Error('Engine is disposed');
+    }
+    return { scene, backend };
+  }
+
+  function invalidate(): void {
+    if (backend?.state === 'ready' && !disposed && camera.widthCss > 0 && camera.heightCss > 0) {
+      frameQueued = true;
+      loop.invalidate();
+    }
+  }
+
+  function discardPresentation(): void {
+    shown = false;
+    shownShape = -1;
+    previews?.resetCommitted();
+    input?.reset();
+    continuous = false;
+  }
+
+  function notifyState(state: RenderBackendState): void {
+    if (state !== 'ready') {
+      discardPresentation();
+      if (frameQueued) {
+        loop.dispose();
+        frameQueued = false;
+        if (!disposed) {
+          loop = createFrameLoop(frame, clock);
+        }
+      }
+    }
+    if (!published) {
+      return;
+    }
+    if (mutationDepth > 0) {
+      stateNotification = state;
+    } else {
+      onStateChange?.(state);
+    }
+  }
+
+  function mutate<T>(fn: () => T): T {
+    mutationDepth++;
+    try {
+      return fn();
+    } finally {
+      mutationDepth--;
+      if (mutationDepth === 0 && stateNotification !== undefined) {
+        const state = stateNotification;
+        stateNotification = undefined;
+        onStateChange?.(state);
+      }
+    }
+  }
+
+  function autoFit(bounds: Bounds | null): Fit | null {
+    return bounds && { bounds, options: { paddingCss: 8, durationMs: 0 }, automatic: true };
+  }
+
+  function applyFit(): void {
+    if (fit && Math.min(camera.widthCss, camera.heightCss) > fit.options.paddingCss * 2) {
+      const current = fit;
+      camera.fitBounds(current.bounds, current.options);
+      fit = null;
+    }
+  }
+
+  function requestFit(bounds: Bounds, options: FitOptions = {}): void {
+    const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+    readBounds(bounds, next);
+    const paddingCss = nonnegative(options.paddingCss ?? 0, 'paddingCss');
+    const durationMs = nonnegative(options.durationMs ?? 240, 'durationMs');
+    fit = { bounds: next, options: { paddingCss, durationMs }, automatic: false };
+    applyFit();
+  }
+
+  function resize(width: number, height: number): void {
+    camera.resize(width, height);
+    if (!width || !height) {
+      discardPresentation();
+    }
+    applyFit();
+  }
+
+  function applyMotion(): void {
+    camera.setReducedMotion(reducedMotion === 'system' ? motion.matches : reducedMotion);
+  }
+
+  function watchResolution(): void {
+    resolution?.removeEventListener('change', watchResolution);
+    dpr = view!.devicePixelRatio || 1;
+    resolution = view!.matchMedia('(resolution: ' + dpr + 'dppx)');
+    resolution.addEventListener('change', watchResolution);
+    invalidate();
+  }
+
+  let previewsDirty = false;
+
+  function frame(now: number): void {
+    frameQueued = false;
+    const binding = scene;
+    const renderer = backend;
+    if (!binding || renderer?.state !== 'ready' || !camera.widthCss || !camera.heightCss) {
+      continuous = false;
+      return;
+    }
+    preparing = true;
+    try {
+      const animated = camera.advance(now);
+      const widthPx = Math.max(1, Math.round(camera.widthCss * dpr));
+      const heightPx = Math.max(1, Math.round(camera.heightCss * dpr));
+      const pitch = camera.cellPitchCss(1);
+      const style = binding.world.fieldStyle({
+        mode: camera.mode,
+        theme,
+        monochrome,
+        cellPitchCss: pitch,
+      });
+      frustum.marginCss = strokeMarginCss(style, camera, widthPx, heightPx);
+      queryFrustumChunks(binding.index, camera, frustum);
+      const visible = binding.countVisible(camera, chunks);
+      const detail = chooseDetail(resetDetail ? 'full' : sample.detail, visible, pitch);
+      drawIds.length = 0;
+      for (const index of chunks) {
+        binding.append(index, camera.mode, detail, drawIds);
+        highlights?.append(index, camera.mode, detail, drawIds);
+      }
+      const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
+      submission.background = paint.background;
+      submission.palette = paint.palette;
+      submission.widthPx = widthPx;
+      submission.heightPx = heightPx;
+      submission.views = previews!.collect(
+        camera.widthCss,
+        camera.heightCss,
+        widthPx,
+        heightPx,
+        theme,
+        monochrome,
+      );
+      const prepMs = clock.now() - now;
+      if (canvas.width !== widthPx) {
+        canvas.width = widthPx;
+      }
+      if (canvas.height !== heightPx) {
+        canvas.height = heightPx;
+      }
+      if (!renderer.draw(submission)) {
+        continuous = false;
+        return;
+      }
+
+      const changed =
+        !shown ||
+        shownShape !== shapeRevision ||
+        sample.detail !== detail ||
+        presented.mode !== camera.mode ||
+        presented.zoom !== camera.zoom ||
+        presented.centerU !== camera.centerU ||
+        presented.centerV !== camera.centerV ||
+        presented.widthCss !== camera.widthCss ||
+        presented.heightCss !== camera.heightCss ||
+        previewsDirty ||
+        sample.dpr !== dpr;
+      sample.frameTimeMs = continuous && sample.frameAtMs !== null ? now - sample.frameAtMs : null;
+      sample.frameId++;
+      sample.frameAtMs = now;
+      sample.cpuFramePrepMs = prepMs;
+      sample.viewMode = camera.mode;
+      sample.visibleInstances = visible;
+      sample.detail = detail;
+      sample.dpr = dpr;
+      sample.chunkUploads = renderer.chunkUploads;
+      sample.previewChunkUploads = renderer.previewChunkUploads;
+      sample.attributeUploadBytes = renderer.attributeUploadBytes;
+      presented.mode = camera.mode;
+      presented.centerU = camera.centerU;
+      presented.centerV = camera.centerV;
+      presented.zoom = camera.zoom;
+      presented.widthCss = camera.widthCss;
+      presented.heightCss = camera.heightCss;
+      previews!.commit();
+      previewsDirty = false;
+      shownShape = shapeRevision;
+      shown = true;
+      resetDetail = false;
+      preparing = false;
+      if (animated) {
+        invalidate();
+      }
+      onFrame?.(sample.frameId);
+      if (scene === binding && shown) {
+        input?.presented(changed);
+      }
+    } finally {
+      preparing = false;
+      continuous = frameQueued;
+    }
+  }
+
+  function canPick(): boolean {
+    return (
+      shown &&
+      shownShape === shapeRevision &&
+      camera.widthCss === presented.widthCss &&
+      camera.heightCss === presented.heightCss
+    );
+  }
+
+  function panBy(x: number, y: number): void {
+    active();
+    camera.panBy(x, y);
+    fit = null;
+  }
+
+  function zoomAt(x: number, y: number, factor: number): void {
+    active();
+    camera.zoomAt(x, y, factor);
+    fit = null;
+  }
+
+  function publishScene(next: SceneBinding, changingPack: boolean): void {
+    const { scene: previous, backend: renderer } = active();
+    next.validateResources();
+    const namespace = 'highlight:' + generation;
+    const nextHighlights = createHighlights(renderer, next.snapshot, next.world, namespace, debug);
+    mutate(() => {
+      const replacingSnapshot = previous.snapshot !== next.snapshot;
+      if (replacingSnapshot) {
+        borrowed.add(next.snapshot);
+        borrowed.delete(previous.snapshot);
+      }
+      scene = next;
+      if (changingPack) {
+        shownShape = -1;
+        previews!.clear();
+        previewsDirty = true;
+      } else {
+        discardPresentation();
+        resetDetail = true;
+        fit = fit?.automatic ? autoFit(next.bounds) : null;
+      }
+      highlights!.dispose();
+      highlights = nextHighlights;
+      previous.release(renderer);
+      if (changingPack) {
+        for (const id of previous.world.templates.keys()) {
+          renderer.setTemplate(id, null);
+        }
+        registerPack(renderer, next.world);
+      }
+      next.install(renderer);
+      if (replacingSnapshot) {
+        controller!.setScene(next.snapshot);
+      } else {
+        highlights.sync(controller!.getHighlights());
+      }
+      if (scene === next) {
+        applyFit();
+        invalidate();
+      }
+    });
+  }
+
+  function close(): void {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    loop.dispose();
+    frameQueued = false;
+    lifecycle.abort();
+    resolution?.removeEventListener('change', watchResolution);
+    resolution = undefined;
+    input?.dispose();
+    input = undefined;
+    accessibility?.dispose();
+    accessibility = undefined;
+    unsubscribe?.();
+    unsubscribe = undefined;
+    previews = undefined;
+    highlights = undefined;
+    if (scene) {
+      borrowed.delete(scene.snapshot);
+      scene = null;
+    }
+    controller = null;
+    mounted.delete(container);
+    surface.remove();
+    const renderer = backend;
+    terminalError = renderer?.error ?? null;
+    backend = null;
+    renderer?.dispose();
+  }
+
+  let terminalError: Error | null = null;
+  const interaction: EngineInteraction = {
+    get selection() {
+      return controller?.selection ?? [];
+    },
+    get hoveredId() {
+      return controller?.hoveredId ?? null;
+    },
+    get focusedId() {
+      return controller?.focusedId ?? null;
+    },
+    getTarget(id) {
+      return controller?.getTarget(id) ?? null;
+    },
+    select(id, mode, source) {
+      active();
+      controller!.select(id, mode, source);
+    },
+    clearSelection(source) {
+      active();
+      controller!.clearSelection(source);
+    },
+    setHover(id, source) {
+      active();
+      controller!.setHover(id, source);
+    },
+    setFocus(id, source) {
+      active();
+      controller!.setFocus(id, source);
+    },
+    sync(state) {
+      active();
+      controller!.sync(state);
+    },
+    subscribe(listener) {
+      active();
+      return controller!.subscribe(listener);
+    },
+  };
+
+  const engine: Engine = {
+    interaction,
+    get specimens() {
+      return scene?.world.specimens ?? [];
+    },
+    setScene(next, sceneOptions) {
+      const { scene: current } = active();
+      if (next === current.snapshot && sceneOptions === undefined) {
+        return;
+      }
+      check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
+      const prepared = prepareScene(
+        next,
+        current.world,
+        'scene:' + ++generation,
+        sceneOptions?.containerAccents,
+      );
+      publishScene(prepared, false);
+    },
+    patchAttribute(id, key, value) {
+      const { scene: current, backend: renderer } = active();
+      return mutate(() => {
+        const { patch, shapeChanged, visualChanged } = current.patch(renderer, id, key, value);
+        if (shapeChanged) {
+          shapeRevision++;
+          highlights!.patch(id);
+        }
+        if (visualChanged) {
+          invalidate();
+        }
+        return patch;
+      });
+    },
+    setWorldPack(pack) {
+      const { scene: current } = active();
+      const world = compileWorldPack(pack);
+      publishScene(
+        prepareScene(current.snapshot, world, 'scene:' + ++generation, current.accents),
+        true,
+      );
+    },
+    setViewMode(mode) {
+      active();
+      camera.setViewMode(mode);
+    },
+    setTheme(next, mono = false) {
+      active();
+      checkTheme(next, mono);
+      if (next !== theme || mono !== monochrome) {
+        theme = next;
+        monochrome = mono;
+        invalidate();
+      }
+    },
+    setReducedMotion(value) {
+      active();
+      checkMotion(value);
+      reducedMotion = value;
+      applyMotion();
+    },
+    panBy,
+    zoomAt,
+    flyTo(pose, durationMs) {
+      active();
+      camera.flyTo(pose, durationMs);
+      fit = null;
+    },
+    fitBounds(bounds, options) {
+      active();
+      requestFit(bounds, options);
+    },
+    flyToEntity(id, options) {
+      active();
+      const target = controller!.getTarget(id);
+      if (!target) {
+        return false;
+      }
+      requestFit(target.bounds, options);
+      return true;
+    },
+    project(u, v, z, out) {
+      return camera.project(u, v, z, out);
+    },
+    setPreviews(views) {
+      const { scene: current } = active();
+      mutate(() => {
+        previews!.set(views, current.world, debug);
+        previewsDirty = true;
+        invalidate();
+      });
+    },
+    setDebug(flags) {
+      active();
+      const next = copyDebugFlags(flags);
+      mutate(() => {
+        highlights!.setDebug(next);
+        previews!.setDebug(next);
+        debug = next;
+        invalidate();
+      });
+    },
+    getStats() {
+      const state = backend?.state ?? 'disposed';
+      return Object.freeze({
+        ...sample,
+        backend: 'webgl2',
+        state,
+        error: backend?.error ?? terminalError,
+        gpuRenderer: backend?.gpuRenderer ?? null,
+        idle: state === 'ready' && !frameQueued && !preparing,
+      });
+    },
+    dispose: close,
+  };
+
+  try {
+    mounted.add(container);
+    borrowed.add(snapshot);
+    backend = createOwnedWebGL2Backend(canvas, { invalidate, onStateChange: notifyState });
+    previews = createPreviews(backend);
+    highlights = createHighlights(backend, snapshot, scene.world, 'highlight:0', debug);
+    registerPack(backend, scene.world);
+    scene.install(backend);
+    highlights.sync(controller.getHighlights());
+    unsubscribe = subscribeHighlightChanges(controller, (changes) =>
+      mutate(() => {
+        if (changes) {
+          highlights?.apply(changes);
+        } else {
+          highlights?.sync(controller!.getHighlights());
+        }
+      }),
+    );
+    container.append(surface);
+    accessibility = attachAccessibility(surface, {
+      ...options.accessibility,
+      controller,
+      camera,
+    });
+    input = attachRuntimeInput(
+      surface,
+      {
+        get widthCss() {
+          return camera.widthCss;
+        },
+        get heightCss() {
+          return camera.heightCss;
+        },
+        get zoom() {
+          return camera.zoom;
+        },
+        panBy,
+        zoomAt,
+      },
+      {
+        controller,
+        view: () => (shown ? presented : null),
+        blocked: (x, y) => previews!.contains(x, y),
+        canPick,
+        resolve: (xCss, yCss) =>
+          pick({
+            snapshot: scene!.snapshot,
+            index: scene!.index,
+            world: scene!.world,
+            detail: sample.detail,
+            camera: presented,
+            xCss,
+            yCss,
+          }),
+      },
+    );
+    observeSurfaceSize(surface, view, lifecycle.signal, resize);
+    motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });
+    applyMotion();
+    watchResolution();
+  } catch (error) {
+    close();
+    throw error;
+  }
+  published = true;
+  return engine;
+}

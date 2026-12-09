@@ -1,9 +1,16 @@
-import type { RenderBackend, RenderBackendState, ResourceId } from './backend.js';
+import type {
+  RenderBackend,
+  RenderBackendState,
+  RenderRect,
+  RenderView,
+  ResourceId,
+} from './backend.js';
 import {
   type AtlasData,
   type ChunkData,
   type OverlayData,
   type TemplateData,
+  applyInstancePatches,
   checkColor,
   checkLines,
   checkRevision,
@@ -12,6 +19,7 @@ import {
   prepareChunk,
   prepareTemplate,
   replaceAttributes,
+  validateInstancePatches,
 } from './descriptors.js';
 import { WebGLRenderer } from './webgl-renderer.js';
 import { WebGL2Error } from './webgl-resources.js';
@@ -20,6 +28,11 @@ type Canvas = typeof globalThis extends { HTMLCanvasElement: { prototype: infer 
 
 export interface WebGL2Backend extends RenderBackend {
   readonly error: WebGL2Error | null;
+  readonly gpuRenderer: string | null;
+  /** Uploads accumulated through the last successful draw. */
+  readonly chunkUploads: number;
+  readonly previewChunkUploads: number;
+  readonly attributeUploadBytes: number;
 }
 
 export interface WebGL2BackendOptions {
@@ -30,6 +43,48 @@ export interface WebGL2BackendOptions {
 export function createWebGL2Backend(
   canvas: Canvas,
   options: WebGL2BackendOptions = {},
+): WebGL2Backend {
+  return createBackend(canvas, options, false);
+}
+
+export function createOwnedWebGL2Backend(
+  canvas: Canvas,
+  options: WebGL2BackendOptions,
+): WebGL2Backend {
+  return createBackend(canvas, options, true);
+}
+
+type RegisteredChunk = ChunkData & { readonly preview: boolean; view?: number };
+
+function checkRect(rect: RenderRect): void {
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    !Number.isFinite(rect.x + rect.width) ||
+    !Number.isFinite(rect.y + rect.height) ||
+    rect.width < 0 ||
+    rect.height < 0
+  ) {
+    throw new RangeError('Invalid subview rectangle');
+  }
+}
+
+function rendererName(gl: WebGL2RenderingContext): string | null {
+  try {
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    const name: unknown = info && gl.getParameter(info.UNMASKED_RENDERER_WEBGL);
+    return typeof name === 'string' ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+function createBackend(
+  canvas: Canvas,
+  options: WebGL2BackendOptions,
+  ownsContext: boolean,
 ): WebGL2Backend {
   let gl: WebGL2RenderingContext | null;
   try {
@@ -47,13 +102,19 @@ export function createWebGL2Backend(
   const context = gl;
   let state: RenderBackendState = context.isContextLost() ? 'lost' : 'pending';
   let error: WebGL2Error | null = null;
+  let gpuRenderer: string | null = null;
   let renderer: WebGLRenderer | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
-  let frameNumber = 0;
+  let viewNumber = 0;
   let epoch = 0;
   let atlas: AtlasData | null = null;
+  let pendingChunkUploads = 0;
+  let pendingPreviewUploads = 0;
+  let chunkUploads = 0;
+  let previewChunkUploads = 0;
+  let attributeUploadBytes = 0;
   const templates = new Map<ResourceId, TemplateData>();
-  const chunks = new Map<ResourceId, ChunkData & { frame?: number }>();
+  const chunks = new Map<ResourceId, RegisteredChunk>();
   const overlays = new Map<ResourceId, OverlayData>();
 
   function transition(next: RenderBackendState): void {
@@ -75,6 +136,18 @@ export function createWebGL2Backend(
     cancelPoll();
     renderer?.dispose();
     renderer = null;
+    gpuRenderer = null;
+    pendingChunkUploads = pendingPreviewUploads = 0;
+  }
+
+  function uploadChunk(active: WebGLRenderer, id: ResourceId, chunk: RegisteredChunk): void {
+    if (active.setChunk(id, chunk)) {
+      if (chunk.preview) {
+        pendingPreviewUploads++;
+      } else {
+        pendingChunkUploads++;
+      }
+    }
   }
 
   function clearDescriptors(): void {
@@ -142,7 +215,7 @@ export function createWebGL2Backend(
           generation.setTemplate(id, template);
         }
         for (const [id, chunk] of chunks) {
-          generation.setChunk(id, chunk);
+          uploadChunk(generation, id, chunk);
         }
         for (const [id, overlay] of overlays) {
           generation.setOverlay(id, overlay);
@@ -152,6 +225,7 @@ export function createWebGL2Backend(
         return;
       }
       if (!context.isContextLost()) {
+        gpuRenderer = rendererName(context);
         transition('ready');
         if (renderer === generation && !context.isContextLost()) {
           options.invalidate?.();
@@ -192,6 +266,29 @@ export function createWebGL2Backend(
     }
   }
 
+  function checkView(view: RenderView): void {
+    checkColor(view.background);
+    if (view.palette) {
+      const { accent, field, outline, contact, hairline } = view.palette;
+      checkColor(accent);
+      checkColor(field);
+      checkColor(outline);
+      checkColor(contact);
+      if (hairline !== null) {
+        checkColor(hairline);
+      }
+    }
+    viewNumber++;
+    for (let i = 0; i < view.chunks.length; i++) {
+      const id = view.chunks[i]!;
+      const chunk = chunks.get(id);
+      if (!chunk || chunk.view === viewNumber) {
+        throw new RangeError(`Unknown or duplicate view chunk: ${id}`);
+      }
+      chunk.view = viewNumber;
+    }
+  }
+
   canvas.addEventListener('webglcontextlost', onLost);
   canvas.addEventListener('webglcontextrestored', onRestored);
   start();
@@ -202,6 +299,18 @@ export function createWebGL2Backend(
     },
     get error() {
       return error;
+    },
+    get gpuRenderer() {
+      return gpuRenderer;
+    },
+    get chunkUploads() {
+      return chunkUploads;
+    },
+    get previewChunkUploads() {
+      return previewChunkUploads;
+    },
+    get attributeUploadBytes() {
+      return attributeUploadBytes;
     },
 
     setTemplate(id, source) {
@@ -237,9 +346,17 @@ export function createWebGL2Backend(
       }
       const next = source && prepareAtlas(source);
       for (const chunk of chunks.values()) {
-        for (const batch of chunk.source.volumes ?? []) {
-          if (!next?.uvRegions.has(batch.material)) {
-            throw new RangeError(`Material is still in use: ${batch.material}`);
+        for (const { material } of chunk.source.volumes ?? []) {
+          if (typeof material === 'string') {
+            if (!next?.uvRegions.has(material)) {
+              throw new RangeError(`Material is still in use: ${material}`);
+            }
+          } else {
+            for (const id of material) {
+              if (!next?.uvRegions.has(id)) {
+                throw new RangeError(`Material is still in use: ${id}`);
+              }
+            }
           }
         }
       }
@@ -247,7 +364,7 @@ export function createWebGL2Backend(
       updateGpu((active) => active.setAtlas(next));
     },
 
-    setChunk(id, source) {
+    setChunk(id, source, registration) {
       if (!canUpdate()) {
         return;
       }
@@ -273,10 +390,26 @@ export function createWebGL2Backend(
         previous.source = replaceAttributes(previous.source, source);
         updateGpu((active) => active.updateChunkAttributes(id, previous));
       } else {
-        const chunk = prepareChunk(source, templates, atlas);
+        const chunk = {
+          ...prepareChunk(source, templates, atlas),
+          preview: registration?.preview ?? previous?.preview ?? false,
+        };
         chunks.set(id, chunk);
-        updateGpu((active) => active.setChunk(id, chunk));
+        updateGpu((active) => uploadChunk(active, id, chunk));
       }
+    },
+
+    patchInstances(id, updates) {
+      if (!canUpdate() || updates.length === 0) {
+        return;
+      }
+      const owner = chunks.get(id);
+      if (!owner) {
+        throw new RangeError(`Unknown instance chunk: ${id}`);
+      }
+      validateInstancePatches(owner.source, updates, templates, atlas);
+      applyInstancePatches(owner.source, updates);
+      updateGpu((active) => active.patchInstances(id, updates));
     },
 
     setOverlay(id, overlay) {
@@ -294,6 +427,9 @@ export function createWebGL2Backend(
         throw new RangeError(`Unknown overlay chunk: ${id}`);
       }
       checkRevision(overlay.revision);
+      if (overlay.dynamic !== undefined && typeof overlay.dynamic !== 'boolean') {
+        throw new RangeError('Invalid overlay usage');
+      }
       if (overlay.revision === overlays.get(id)?.revision) {
         return;
       }
@@ -316,19 +452,28 @@ export function createWebGL2Backend(
       if (widthPx !== context.drawingBufferWidth || heightPx !== context.drawingBufferHeight) {
         throw new RangeError('Frame pixel dimensions must match the canvas drawing buffer');
       }
-      checkColor(frame.background);
-      frameNumber++;
-      for (let i = 0; i < frame.chunks.length; i++) {
-        const id = frame.chunks[i]!;
-        const chunk = chunks.get(id);
-        if (!chunk || chunk.frame === frameNumber) {
-          throw new RangeError(`Unknown or duplicate frame chunk: ${id}`);
+      checkView(frame);
+      const views = frame.views;
+      if (views) {
+        for (let i = 0; i < views.length; i++) {
+          const view = views[i]!;
+          checkRect(view.rectCss);
+          if (view.clipCss) {
+            checkRect(view.clipCss);
+          }
+          checkView(view);
         }
-        chunk.frame = frameNumber;
       }
       try {
         renderer.draw(frame, chunks);
-        return !context.isContextLost();
+        if (context.isContextLost()) {
+          return false;
+        }
+        chunkUploads = pendingChunkUploads;
+        previewChunkUploads = pendingPreviewUploads;
+        attributeUploadBytes = renderer.attributeUploadBytes;
+        pendingChunkUploads = pendingPreviewUploads = renderer.attributeUploadBytes = 0;
+        return true;
       } catch (cause) {
         fail(cause);
         return false;
@@ -343,6 +488,9 @@ export function createWebGL2Backend(
       canvas.removeEventListener('webglcontextrestored', onRestored);
       releaseRenderer();
       clearDescriptors();
+      if (ownsContext && !context.isContextLost()) {
+        context.getExtension('WEBGL_lose_context')?.loseContext();
+      }
       transition('disposed');
     },
   };

@@ -4,7 +4,12 @@ export const version: string = metadata.version;
 
 export type * from './layout/model.js';
 export type * from './layout/snapshot.js';
-export type { ObjectColumns, GroundColumns, SectionColumns } from './layout/columns.js';
+export type {
+  ObjectColumns,
+  GroundColumns,
+  PathSpanColumns,
+  SectionColumns,
+} from './layout/columns.js';
 export type { FlatSceneOptions } from './layout/flat-scene.js';
 export type { PackOptions } from './layout/pack.js';
 export type { SpatialIndex } from './layout/spatial-index.js';
@@ -54,3 +59,13 @@ export { WebGL2Error, type WebGL2DiagnosticCode } from './render/webgl-resources
 export type * from './world/types.js';
 export { compileWorldPack } from './world/compile.js';
 export { Prisms } from './world/prisms.js';
+export {
+  mount,
+  type Engine,
+  type EngineInteraction,
+  type EngineOptions,
+  type EngineStats,
+  type ReducedMotion,
+  type SceneOptions,
+} from './runtime/engine.js';
+export type { CssRect, DebugFlags, SpecimenPreview } from './runtime/previews.js';

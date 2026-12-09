@@ -1,0 +1,81 @@
+# Engine runtime
+
+Import `mount` from `strategl` and prepare a `SceneSnapshot` with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height.
+
+```html
+<div id="graph" style="width: 100%; height: 480px"></div>
+<script type="module" src="./graph.ts"></script>
+```
+
+```ts
+import { mount } from 'strategl';
+import { buildFlatScene, packScene } from 'strategl/layout';
+
+const scene = packScene(buildFlatScene({ nodeCount: 100 }));
+const engine = mount(document.querySelector<HTMLElement>('#graph')!, { scene });
+const id = scene.nodes[0]!.id;
+
+engine.patchAttribute(id, 'lit', true);
+engine.flyToEntity(id, { paddingCss: 20, durationMs: 0 });
+engine.setViewMode('plan');
+
+// Call during the host's unmount.
+export function dispose() {
+  engine.dispose();
+}
+```
+
+The mount creates one focusable surface, a canvas and a virtual ARIA tree. It renders Prisms by default and fits a nonempty scene when its surface has room. Call `setScene(next)` to install a snapshot at the current camera pose. Each mount borrows its snapshot exclusively until replacement or disposal. Prepare independent buffers and metadata for each mount. Keep the mounted snapshot attached and use `patchAttribute` as its sole writer. Mounting the same container or snapshot twice throws. After disposal, the container and snapshot can be used again.
+
+`setWorldPack` installs a declarative [WorldPack](world-packs.md) and updates the specimen catalog. `setTheme('light')` switches from the default dark theme. Pass `true` as the second argument for monochrome. `containerAccents` on mount or `setScene` copies a map of direct container IDs to colors. A valid mapped entity color takes precedence, followed by a valid container color and the theme accent. Lit is independent of the theme.
+
+## Camera and interaction
+
+`panBy` and `zoomAt` use local CSS pixels, as does `project`. `flyTo` takes a world center and a zoom. `fitBounds` frames world bounds and `flyToEntity` frames an ID from the current scene. A fit requested while the surface is too small waits for usable dimensions. The reduced-motion preference follows the window by default. Use `setReducedMotion(true)`, `false`, or `'system'` to choose another policy.
+
+Tap to select and Shift+tap to toggle. Drag to pan and pinch or scroll to zoom. Arrow keys pan, and `+` and `-` zoom. Shift+arrows, brackets, Home and End move the graph focus. Enter or Space selects the focused item, with Ctrl or Shift to toggle. Escape clears focus first and then selection. Hosts can supply controlled selection and hover independently and accept proposals with `engine.interaction.sync`. The [picking and focus guide](picking-and-focus.md) describes the event payloads and selection modes.
+
+Picking follows the last successfully presented camera and detail. After a shape, size or pack update makes that hit geometry unavailable, eligible releases wait for the next successful frame. After a snapshot replacement, zero-sized surface or context loss, a new tap can begin once the current scene has been presented. At a covered pixel center with distinct rendered depths, picking resolves the visible silhouette. WebGL quantizes depth to 24 bits. If two distinct physical depths quantize to the same value, the renderer keeps the first submitted fragment and CPU picking resolves the physically nearest surface. The CPU includes geometric boundaries, while rasterized coverage depends on the pixel center.
+
+## Retained data and diagnostics
+
+The same snapshot drives both projections. Full and Coarse geometry stay resident. The renderer enters Coarse above 2,500 visible nodes and landmarks or below an 8 CSS px cell pitch. It returns to Full at 2,000 or fewer visible objects and a pitch of at least 10 CSS px. Coarse uses a box shell of at most 12 triangles in isometric view. Plan uses a footprint quad throughout.
+
+A scalar update looks up one source row and patches its retained instance ranges, including any affected highlight. Its cost is bounded by the installed pack's recipe and the size of one local page. A changed scalar with no visual mapping updates only the snapshot. Theme changes apply per-view colors on draw. Replacing the scene or the pack prepares resources for the whole scene. The next frame after any visual change still performs its usual culling and draw. Context restoration uploads the current atlas and retained resources and resumes rendering.
+
+`getStats()` reads the last successful composite frame and the current backend state. It is safe to poll without starting the render loop.
+
+- `frameId` advances once per successful frame. `frameAtMs` is its start time on the window's monotonic clock. `frameTimeMs` is the interval between consecutive frames in an active series and is `null` on the first frame or when rendering resumes from idle.
+- `cpuFramePrepMs` covers camera and submission preparation. It excludes GPU submission, work done by setters outside the frame, and asynchronous context restore.
+- `chunkUploads` and `previewChunkUploads` count complete geometry registrations uploaded since the previous successful frame. `attributeUploadBytes` counts actual attribute range writes in the same interval. Initial upload and restore count toward the first successful frame of their context generation.
+- `visibleInstances` counts node and landmark envelopes in the main CSS frustum. `detail`, `viewMode`, and `dpr` describe the last successful frame. `gpuRenderer` is available when the browser exposes renderer information.
+- `idle` means the ready engine has no pending or in-progress frame. Pass `onFrame(frameId)` for notifications on successful frames and `onStateChange(state)` to observe backend transitions, including a failure before the first frame.
+
+## Specimen previews
+
+Read `engine.specimens` and pass stable keys, specimen IDs, modes and local CSS rectangles to `setPreviews`:
+
+```ts
+const specimen = engine.specimens[0];
+if (specimen) {
+  engine.setPreviews([
+    {
+      key: 'isometric',
+      specimenId: specimen.id,
+      mode: 'isometric',
+      rectCss: { x: 16, y: 16, width: 120, height: 100 },
+      lit: true,
+    },
+    {
+      key: 'plan',
+      specimenId: specimen.id,
+      mode: 'plan',
+      rectCss: { x: 16, y: 124, width: 120, height: 100 },
+    },
+  ]);
+}
+```
+
+Each window may specify a clip rectangle, theme, monochrome flag, lit state and debug flags. Windows render in array order with the last on top. Clipping preserves the original framing and only the visible area intercepts graph pointer input. Windows share the canvas, WebGL context, atlas and scheduler. Call `setPreviews([])` to close them. Switching the pack clears previews and makes the new catalog available immediately.
+
+Use `setDebug({ footprint: true, ports: true, origin: true })` for diagnostic marks on highlighted targets and previews. Each preview can override inherited flags. Ordinary Full footprint and port strokes remain available independently of diagnostic marks.

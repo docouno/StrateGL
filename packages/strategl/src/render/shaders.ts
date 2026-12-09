@@ -1,15 +1,27 @@
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type { ShaderSource } from './webgl-resources.js';
 
-export type ViewUniform = 'u_css' | 'u_origin' | 'u_originResidual' | 'u_zoom' | 'u_iso';
+export type ViewUniform =
+  'u_css' | 'u_origin' | 'u_originResidual' | 'u_zoom' | 'u_iso' | 'u_clipScale' | 'u_clipOffset';
 
 export type GroundUniform = ViewUniform | 'u_color';
 export type VolumeUniform =
-  ViewUniform | 'u_depthScale' | 'u_depthShift' | 'u_albedo' | 'u_masks' | 'u_region';
+  | ViewUniform
+  | 'u_depthScale'
+  | 'u_depthShift'
+  | 'u_albedo'
+  | 'u_masks'
+  | 'u_region'
+  | 'u_instanceRegion'
+  | 'u_accentTint'
+  | 'u_outlineTint'
+  | 'u_monochrome';
 export type LineUniform =
   | ViewUniform
   | 'u_width'
   | 'u_cssPerPixel'
+  | 'u_viewportOrigin'
+  | 'u_cssOffset'
   | 'u_dash'
   | 'u_dashPeriod'
   | 'u_phasePerStep'
@@ -22,6 +34,8 @@ const VIEW_UNIFORMS: readonly ViewUniform[] = [
   'u_originResidual',
   'u_zoom',
   'u_iso',
+  'u_clipScale',
+  'u_clipOffset',
 ];
 
 const HEADER = `#version 300 es
@@ -32,6 +46,8 @@ precision highp int;
 function projectionSnippet(): string {
   return `
 uniform vec2 u_css;
+uniform vec2 u_clipScale;
+uniform vec2 u_clipOffset;
 uniform vec2 u_origin;
 uniform vec2 u_originResidual;
 uniform float u_zoom;
@@ -59,7 +75,7 @@ vec2 projectPosition(vec3 p) {
 }
 
 vec2 clipXY(vec2 p) {
-  return p * vec2(2.0, -2.0) / u_css;
+  return p * u_clipScale + u_clipOffset;
 }
 
 vec2 quadCorner() {
@@ -97,7 +113,18 @@ export function createVolumeShaders(): ShaderSource<VolumeUniform> {
   const hLo = Math.fround(ISO_HEIGHT - hHi);
   return {
     name: 'volume',
-    uniforms: [...VIEW_UNIFORMS, 'u_depthScale', 'u_depthShift', 'u_albedo', 'u_masks', 'u_region'],
+    uniforms: [
+      ...VIEW_UNIFORMS,
+      'u_depthScale',
+      'u_depthShift',
+      'u_albedo',
+      'u_masks',
+      'u_region',
+      'u_instanceRegion',
+      'u_accentTint',
+      'u_outlineTint',
+      'u_monochrome',
+    ],
     vertex:
       HEADER +
       projectionSnippet() +
@@ -111,12 +138,19 @@ layout(location=5) in vec3 a_scale;
 layout(location=6) in vec3 a_scaleLow;
 layout(location=7) in vec3 a_logScale;
 layout(location=8) in vec4 a_tintEmissive;
+layout(location=9) in vec4 a_region;
+uniform vec3 u_accentTint;
+uniform vec3 u_outlineTint;
+uniform bool u_monochrome;
 uniform float u_depthScale;
 uniform vec2 u_depthShift;
+uniform vec4 u_region;
+uniform bool u_instanceRegion;
 out vec3 v_normal;
 out vec2 v_uv;
 flat out vec4 v_tintEmissive;
 flat out vec3 v_logScale;
+flat out vec4 v_region;
 
 const float H_HI = ${hHi};
 const float H_LO = ${hLo};
@@ -154,6 +188,11 @@ vec2 ddMul(vec2 a, vec2 b) {
 }
 
 void main() {
+  // Empty slots stay at their retained address and contribute no fragments.
+  if (a_scale.x == 0.0) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
   vec3 scaled = a_position * a_scale;
   vec3 scaledLow = mulError3(a_position, a_scale, scaled) + a_position * a_scaleLow;
   vec2 localU = ddAdd(vec2(a_anchor.x, a_anchorLow.x), vec2(scaled.x, scaledLow.x));
@@ -180,8 +219,13 @@ void main() {
   gl_Position = vec4(clipXY(projected), -clipDepth, 1.0);
   v_normal = a_normal;
   v_uv = a_uv;
-  v_tintEmissive = a_tintEmissive;
+  vec3 tint = a_tintEmissive.rgb;
+  if (tint.r == -1.0) tint = u_accentTint;
+  else if (tint.r == -2.0) tint = u_outlineTint;
+  if (u_monochrome) tint = vec3(dot(tint, vec3(0.2126, 0.7152, 0.0722)));
+  v_tintEmissive = vec4(tint, a_tintEmissive.a);
   v_logScale = a_logScale;
+  v_region = u_instanceRegion ? a_region : u_region;
 }
 `,
     fragment:
@@ -189,12 +233,12 @@ void main() {
       `
 uniform highp sampler2D u_albedo;
 uniform highp sampler2D u_masks;
-uniform vec4 u_region;
 uniform bool u_iso;
 in vec3 v_normal;
 in vec2 v_uv;
 flat in vec4 v_tintEmissive;
 flat in vec3 v_logScale;
+flat in vec4 v_region;
 out vec4 outColor;
 
 vec3 transformedNormal(vec3 normal) {
@@ -209,7 +253,7 @@ vec3 transformedNormal(vec3 normal) {
 }
 
 void main() {
-  vec2 uv = mix(u_region.xy, u_region.zw, clamp(v_uv, 0.0, 1.0));
+  vec2 uv = mix(v_region.xy, v_region.zw, clamp(v_uv, 0.0, 1.0));
   vec3 base = texture(u_albedo, uv).rgb;
   vec2 mask = texture(u_masks, uv).rg;
   vec3 tinted = mix(base, base * v_tintEmissive.rgb, mask.r);
@@ -237,6 +281,8 @@ vec2 divider(vec2 along, vec2 neighbor) {
       ...VIEW_UNIFORMS,
       'u_width',
       'u_cssPerPixel',
+      'u_viewportOrigin',
+      'u_cssOffset',
       'u_dash',
       'u_dashPeriod',
       'u_phasePerStep',
@@ -401,8 +447,9 @@ void main() {
       HEADER +
       lineGeometry +
       `
-uniform vec2 u_css;
 uniform vec2 u_cssPerPixel;
+uniform vec2 u_viewportOrigin;
+uniform vec2 u_cssOffset;
 uniform vec4 u_color;
 uniform float u_width;
 uniform vec2 u_dash;
@@ -431,7 +478,7 @@ void main() {
   float radius = 0.5 * u_width;
   // Both halves use the same pixel center and join position at the ownership
   // boundary. Interpolated offsets from two quads can disagree at the cut.
-  vec2 pixel = gl_FragCoord.xy * u_cssPerPixel - 0.5 * u_css;
+  vec2 pixel = (gl_FragCoord.xy - u_viewportOrigin) * u_cssPerPixel + u_cssOffset;
   pixel.y = -pixel.y;
   vec2 atReference = pixel - v_reference.xy;
   vec2 atRunStart = pixel - v_runStart;

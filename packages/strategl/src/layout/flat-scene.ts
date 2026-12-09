@@ -1,4 +1,4 @@
-import { axisRange, checkOrigin, positiveEnd } from './grid.js';
+import { axisRange, checkOrigin, groundAxisRange, positiveEnd } from './grid.js';
 import type { Corridor, Edge, EdgeRoute, Node, PlacedScene, Placement, Point } from './model.js';
 import { uint32 } from './validation.js';
 
@@ -22,8 +22,8 @@ export function buildFlatScene({
   const rows = Math.ceil(nodeCount / columns);
   const spanU = columns * 5 + 6;
   const spanV = rows * 4;
-  axisRange(origin.u, origin.u, positiveEnd(origin.u, spanU, 'ground width'));
-  axisRange(origin.v, origin.v, positiveEnd(origin.v, spanV, 'ground depth'));
+  groundAxisRange(origin.u, origin.u, positiveEnd(origin.u, spanU, 'ground width'));
+  groundAxisRange(origin.v, origin.v, positiveEnd(origin.v, spanV, 'ground depth'));
   const nodes: Node[] = [];
   const placements: Placement[] = [];
   const edges: Edge[] = [];

@@ -1,4 +1,4 @@
-import type { ChannelMapping, Footprint } from '../layout/model.js';
+import type { ChannelMapping, Footprint, Scalar } from '../layout/model.js';
 import type { VolumeTemplate } from '../render/backend.js';
 import { fitsVolumeExtent } from '../render/limits.js';
 import { accentColor, checkedView, compileAppearance, tintColor } from './appearance.js';
@@ -20,10 +20,12 @@ import type {
   AssemblyRole,
   AssemblyScale,
   AssemblySpecimen,
+  AssemblyTint,
   AssemblyVariantRef,
   CompiledWorldPack,
   ResolvedAssembly,
   WorldPack,
+  WorldTheme,
 } from './types.js';
 import {
   addId,
@@ -75,6 +77,44 @@ export type SilhouetteResolver = (
 
 const fastSilhouettes = new WeakMap<CompiledWorldPack, SilhouetteResolver>();
 
+interface AttributeEdit {
+  readonly key: string;
+  readonly value: Scalar;
+}
+
+interface AssemblyRenderData {
+  readonly assembly: ResolvedAssembly;
+  readonly tints: readonly AssemblyTint[];
+  readonly boxes: readonly AssemblyBox[];
+  readonly boxTints: readonly AssemblyTint[];
+  readonly maxBoxes: number;
+  readonly mappedAttributes: ReadonlySet<string>;
+}
+
+const renderResolvers = new WeakMap<
+  CompiledWorldPack,
+  {
+    resolve(request: AssemblyRequest, edit?: AttributeEdit): AssemblyRenderData;
+    accent(theme: WorldTheme, monochrome: boolean): AssemblyTint;
+  }
+>();
+
+export function resolveAssemblyRender(
+  world: CompiledWorldPack,
+  request: AssemblyRequest,
+  edit?: AttributeEdit,
+): AssemblyRenderData {
+  return renderResolvers.get(world)!.resolve(request, edit);
+}
+
+export function paletteAccent(
+  world: CompiledWorldPack,
+  theme: WorldTheme,
+  monochrome: boolean,
+): AssemblyTint {
+  return renderResolvers.get(world)!.accent(theme, monochrome);
+}
+
 /** Internal zero-alloc silhouette resolver lookup for packs compiled by compileWorldPack(). */
 export function getFastSilhouetteResolver(
   world: CompiledWorldPack,
@@ -93,6 +133,8 @@ interface CompiledVariant extends AssemblyVariantRef {
   readonly indicatorAttr: string | undefined;
   readonly stages: readonly CompiledStage[];
   readonly flat: readonly TemplatePart[];
+  readonly maxBoxes: number;
+  readonly mappedAttributes: ReadonlySet<string>;
 }
 
 const FLAT_TEMPLATE = 'rectangle';
@@ -307,6 +349,8 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       colorAttr: channels.get('color'),
       indicatorAttr: channels.get('indicator'),
       flat: [makePart(FLAT_TEMPLATE, planMaterial)],
+      maxBoxes: stages.reduce((max, stage) => Math.max(max, stage.boxes.length), 1),
+      mappedAttributes: new Set(channels.values()),
     };
   }
 
@@ -429,17 +473,24 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     resolve,
   });
   fastSilhouettes.set(compiled, resolveSilhouette);
+  renderResolvers.set(compiled, {
+    resolve(request, edit) {
+      const capture: { data?: AssemblyRenderData; edit?: AttributeEdit } =
+        edit === undefined ? {} : { edit };
+      resolve(request, capture);
+      return capture.data!;
+    },
+    accent: appearance.defaultAccentTint,
+  });
 
   return compiled;
 
   function selectStage(
     variant: CompiledVariant,
     attributes: Record<string, unknown> | undefined,
+    edit?: AttributeEdit,
   ): CompiledStage {
-    const rawMetric =
-      attributes !== undefined && variant.stageAttr !== undefined
-        ? own(attributes, variant.stageAttr)
-        : undefined;
+    const rawMetric = attribute(variant.stageAttr, attributes, edit);
     const metric = finiteAttribute(rawMetric);
     let stage = variant.stages[0]!;
     if (metric !== undefined) {
@@ -457,11 +508,9 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     variant: CompiledVariant,
     envelope: number,
     attributes: Record<string, unknown> | undefined,
+    edit?: AttributeEdit,
   ): number {
-    const rawHeight =
-      attributes !== undefined && variant.heightAttr !== undefined
-        ? own(attributes, variant.heightAttr)
-        : undefined;
+    const rawHeight = attribute(variant.heightAttr, attributes, edit);
     const height = finiteAttribute(rawHeight) ?? 1;
     const clampedHeight = height <= 0 ? 0 : height >= 1 ? 1 : height;
     return normZero(Math.fround(envelope * clampedHeight));
@@ -510,7 +559,21 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     out.scaleZ = scaledHeight;
   }
 
-  function resolve(rawRequest: AssemblyRequest): ResolvedAssembly {
+  function attribute(
+    key: string | undefined,
+    attributes: Record<string, unknown> | undefined,
+    edit?: AttributeEdit,
+  ): unknown {
+    if (key === undefined) {
+      return undefined;
+    }
+    return edit?.key === key ? edit.value : attributes && own(attributes, key);
+  }
+
+  function resolve(
+    rawRequest: AssemblyRequest,
+    capture?: { data?: AssemblyRenderData; edit?: AttributeEdit },
+  ): ResolvedAssembly {
     if (!isPlainObject(rawRequest)) {
       throw new RangeError('Expected an object for AssemblyRequest');
     }
@@ -570,19 +633,17 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       throw new RangeError(`Invalid assembly source type "${formatValue(sourceType)}"`);
     }
 
+    const edit = capture?.edit;
     if (stage === undefined) {
-      stage = selectStage(variant, attributes);
+      stage = selectStage(variant, attributes, edit);
     }
 
-    const scaledHeight = scaledHeightFor(variant, envelope, attributes);
+    const scaledHeight = scaledHeightFor(variant, envelope, attributes, edit);
     const flat = view.mode === 'plan' || scaledHeight === 0;
     const scale: AssemblyScale = [footprint[0], footprint[1], flat ? 1 : scaledHeight];
     const coarse = detail === 'coarse';
 
-    const mappedColor =
-      attributes !== undefined && variant.colorAttr !== undefined
-        ? own(attributes, variant.colorAttr)
-        : undefined;
+    const mappedColor = attribute(variant.colorAttr, attributes, edit);
     const overrideAccent = overrides !== undefined ? own(overrides, 'accent') : undefined;
     const resolvedAccentSrgb = accentColor(mappedColor) ?? accentColor(overrideAccent);
     const accent =
@@ -602,11 +663,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       };
     }
 
-    const indicator =
-      specimenLit ??
-      (attributes !== undefined &&
-        variant.indicatorAttr !== undefined &&
-        own(attributes, variant.indicatorAttr) === true);
+    const indicator = specimenLit ?? attribute(variant.indicatorAttr, attributes, edit) === true;
 
     let silhouette: ResolvedAssembly['silhouette'];
     if (flat) {
@@ -633,7 +690,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       silhouette = { type: 'boxes', boxes };
     }
 
-    return {
+    const assembly: ResolvedAssembly = {
       assembly: variant.assembly,
       variant: variant.variant,
       stage: stage.id,
@@ -645,5 +702,22 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       emissive: indicator ? 1 : 0,
       silhouette,
     };
+    if (capture) {
+      const instanceAccent: AssemblyTint =
+        resolvedAccentSrgb === undefined ? [-1, 0, 0] : tintColor(resolvedAccentSrgb, false);
+      const outline: AssemblyTint = [-2, 0, 0];
+      const boxes = flat ? [] : coarse ? stage.coarseBoxes : stage.boxes;
+      capture.data = {
+        assembly,
+        tints: templateParts.map((part) => (part.outline ? outline : instanceAccent)),
+        boxes,
+        boxTints: boxes.map((box) =>
+          outlineMaterials.has(box.material) ? outline : instanceAccent,
+        ),
+        maxBoxes: variant.maxBoxes,
+        mappedAttributes: variant.mappedAttributes,
+      };
+    }
+    return assembly;
   }
 }

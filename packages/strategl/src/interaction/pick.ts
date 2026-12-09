@@ -13,7 +13,13 @@ import {
 } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { SpatialFragment } from '../layout/model.js';
-import type { Chunk, PackedLandmark, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
+import {
+  SNAPSHOT_VERSION,
+  type Chunk,
+  type PackedLandmark,
+  type PackedNode,
+  type SceneSnapshot,
+} from '../layout/snapshot.js';
 import {
   assertIndexAttached,
   decodeSpatialIndex,
@@ -928,7 +934,7 @@ export function pick(query: PickQuery): PickResult {
   );
   const { schemaVersion, geometryRevision, chunks, fragments, nodes, landmarks } = snapshot;
   check(
-    schemaVersion === 1 &&
+    schemaVersion === SNAPSHOT_VERSION &&
       geometryRevision === tree.geometryRevision &&
       Array.isArray(chunks) &&
       chunks.length === tree.chunkCount &&

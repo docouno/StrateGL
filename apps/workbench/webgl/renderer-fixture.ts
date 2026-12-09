@@ -27,6 +27,7 @@ interface Write {
 
 interface Trace {
   writes: Write[];
+  bufferOffsets: number[];
   instances: number[];
   draws: number;
   created: number[];
@@ -96,6 +97,7 @@ export async function mountRenderer(
     const ids = new Map<unknown, number>();
     const trace: Trace = {
       writes: [],
+      bufferOffsets: [],
       instances: [],
       draws: 0,
       created: [],
@@ -159,6 +161,9 @@ export async function mountRenderer(
           target === gl.ARRAY_BUFFER ? gl.ARRAY_BUFFER_BINDING : gl.ELEMENT_ARRAY_BUFFER_BINDING,
         );
         const input = (name === 'bufferData' ? value : data) as ArrayBufferView | number;
+        if (name === 'bufferSubData') {
+          trace.bufferOffsets.push(value as number);
+        }
         trace.writes.push({
           path: name,
           handle: ids.get(handle) ?? -1,
@@ -268,6 +273,7 @@ export async function mountRenderer(
       },
       reset() {
         trace.writes.length =
+          trace.bufferOffsets.length =
           trace.instances.length =
           trace.created.length =
           trace.deleted.length =

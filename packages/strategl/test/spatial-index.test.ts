@@ -18,6 +18,7 @@ import {
   type SceneSnapshot,
   type SpatialIndex,
 } from '../src/layout.js';
+import { groundColumns } from '../src/layout/columns.js';
 import { f64AddUp, froundUp } from '../src/layout/round-bounds.js';
 import { decodeSpatialIndex } from '../src/layout/spatial-index.js';
 import { sampleScene } from './scene-fixture.js';
@@ -944,7 +945,7 @@ describe('spatial index', () => {
 
     // Extreme ±1e308 coordinates stay overflow-free in both intersectsBounds and queryFrustumChunks.
     const base = packScene(emptyScene());
-    const emptyTables = packScene({
+    const template = packScene({
       ...emptyScene(),
       containers: [{ id: 'root', parentId: null }],
       fragments: [
@@ -960,6 +961,7 @@ describe('spatial index', () => {
         },
       ],
     }).chunks[0]!;
+    const emptyTables = { ...template, ground: groundColumns([]) };
     const extremeA: SceneSnapshot = {
       ...base,
       chunks: [
@@ -1181,11 +1183,14 @@ describe('spatial index', () => {
     expect(() => getTransferList(snap)).toThrow(RangeError);
     expect(() => getTransferList({ chunks: [] } as unknown as SceneSnapshot)).toThrow(RangeError);
     expect(() =>
-      getTransferList({ schemaVersion: 1, chunks: Array(1) } as unknown as SceneSnapshot),
+      getTransferList({
+        ...packScene(sampleScene()),
+        chunks: new Array<SceneSnapshot['chunks'][number]>(1),
+      }),
     ).toThrow(RangeError);
     expect(() =>
       getTransferList({
-        schemaVersion: 1,
+        ...packScene(sampleScene()),
         chunks: [
           {
             origin: { buffer: 'bogus' },

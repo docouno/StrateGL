@@ -10,13 +10,17 @@ import {
 } from '../guards.js';
 import {
   createObjectColumns,
+  readGeometryColumns,
   readObjectColumns,
+  type GroundColumns,
   type MutableObjectColumns,
   type ObjectColumns,
+  type PathSpanColumns,
+  type SectionColumns,
 } from './columns.js';
 import type { SpatialFragment } from './model.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
-import type { Bounds, Chunk, SceneSnapshot } from './snapshot.js';
+import { SNAPSHOT_VERSION, type Bounds, type Chunk, type SceneSnapshot } from './snapshot.js';
 
 export type MutableBounds = { -readonly [K in keyof Bounds]: Bounds[K] };
 
@@ -254,6 +258,77 @@ function validateColumnRows(
   }
 }
 
+function validatePathSpans(columns: PathSpanColumns, pathCount: number, allowEmpty: boolean): void {
+  const { offsets, startU, startV, endU, endV, distance } = columns;
+  const total = typedArrayLength(startU);
+  check(
+    typedArrayLength(offsets) === pathCount + 1 && offsets[0] === 0 && offsets[pathCount] === total,
+    'Invalid snapshot path offsets',
+  );
+  for (let path = 0; path < pathCount; path++) {
+    const first = offsets[path]!;
+    const last = offsets[path + 1]!;
+    check(
+      first <= last && last <= total && (allowEmpty || first < last),
+      'Invalid snapshot path offsets',
+    );
+    let prefix = 0;
+    for (let i = first; i < last; i++) {
+      const du = endU[i]! - startU[i]!;
+      const dv = endV[i]! - startV[i]!;
+      check(
+        Number.isFinite(du) &&
+          Number.isFinite(dv) &&
+          (du === 0) !== (dv === 0) &&
+          (i === first || (startU[i] === endU[i - 1] && startV[i] === endV[i - 1])) &&
+          distance[i] === prefix,
+        'Invalid snapshot source span',
+      );
+      prefix += Math.abs(du) + Math.abs(dv);
+      check(Number.isFinite(prefix), 'Invalid snapshot path length');
+    }
+  }
+}
+
+function validateSections(
+  columns: SectionColumns,
+  spans: PathSpanColumns,
+  pathCount: number,
+): void {
+  const { pathIndex, spanIndex, t0, t1 } = columns;
+  const count = typedArrayLength(pathIndex);
+  for (let row = 0; row < count; row++) {
+    const path = pathIndex[row]!;
+    const span = spanIndex[row]!;
+    check(
+      path < pathCount &&
+        spans.offsets[path]! <= span &&
+        span < spans.offsets[path + 1]! &&
+        0 <= t0[row]! &&
+        t0[row]! < t1[row]! &&
+        t1[row]! <= 1,
+      'Invalid snapshot path section',
+    );
+  }
+}
+
+function validateGround(columns: GroundColumns, fragmentCount: number): void {
+  const { fragmentIndex, minU, minV, maxU, maxV } = columns;
+  const count = typedArrayLength(fragmentIndex);
+  for (let row = 0; row < count; row++) {
+    check(
+      fragmentIndex[row]! < fragmentCount &&
+        Number.isFinite(minU[row]) &&
+        Number.isFinite(minV[row]) &&
+        Number.isFinite(maxU[row]) &&
+        Number.isFinite(maxV[row]) &&
+        minU[row]! < maxU[row]! &&
+        minV[row]! < maxV[row]!,
+      'Invalid snapshot ground rectangle',
+    );
+  }
+}
+
 export function validateSceneSnapshot(snapshot: SceneSnapshot): ValidatedSnapshotStructure;
 export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
@@ -267,7 +342,9 @@ export function validateSceneSnapshot(
   const schemaVersion = snapshot.schemaVersion;
   const geometryRevision = snapshot.geometryRevision;
   check(
-    schemaVersion === 1 && Number.isSafeInteger(geometryRevision) && geometryRevision >= 0,
+    schemaVersion === SNAPSHOT_VERSION &&
+      Number.isSafeInteger(geometryRevision) &&
+      geometryRevision >= 0,
     'Invalid scene snapshot header',
   );
   const slots = collectTargets ? new Map<string, number>() : null;
@@ -474,6 +551,16 @@ export function validateSceneSnapshot(
   };
   const cols = createObjectColumns();
   const checkedBuffers: ArrayBuffer[] = [];
+  const corridorIds = snapshot.corridorIds;
+  const edges = snapshot.edges;
+  check(Array.isArray(corridorIds) && Array.isArray(edges), 'Invalid snapshot path metadata');
+  const corridorCount = corridorIds.length;
+  const edgeCount = edges.length;
+  const corridorSpans = readGeometryColumns(snapshot.corridorSpans, 'pathSpan', checkedBuffers);
+  const edgeSpans = readGeometryColumns(snapshot.edgeSpans, 'pathSpan', checkedBuffers);
+  const groundTables: GroundColumns[] = [];
+  const corridorTables: SectionColumns[] = [];
+  const edgeTables: SectionColumns[] = [];
   let nodeCount = 0;
   let landmarkCount = 0;
 
@@ -485,6 +572,9 @@ export function validateSceneSnapshot(
       bounds,
       nodes,
       landmarks,
+      ground,
+      corridors,
+      edges: sections,
     } = chunkList[i]! as unknown as Chunk;
     check(
       chunkRev === geometryRevision && hasValidOrigin(origin),
@@ -492,6 +582,9 @@ export function validateSceneSnapshot(
     );
     const originBuf = typedArrayBuffer(origin);
     chunkOrigins.push(origin);
+    groundTables.push(readGeometryColumns(ground, 'ground', checkedBuffers));
+    corridorTables.push(readGeometryColumns(corridors, 'section', checkedBuffers));
+    edgeTables.push(readGeometryColumns(sections, 'section', checkedBuffers));
     check(isPlainObject(bounds), 'Invalid snapshot chunk bounds');
     readValidBounds(bounds, chunkBounds, 'Invalid snapshot chunk bounds');
     const bo = i * 6;
@@ -547,7 +640,12 @@ export function validateSceneSnapshot(
     assertBuffersAttached(chunkLandmarkBuffers!, 'Invalid or detached snapshot chunk');
   }
   assertBuffersAttached(checkedBuffers, 'Invalid or detached snapshot chunk');
+  validatePathSpans(corridorSpans, corridorCount, false);
+  validatePathSpans(edgeSpans, edgeCount, true);
   for (let i = 0; i < chunkCount; i++) {
+    validateGround(groundTables[i]!, containerCount);
+    validateSections(corridorTables[i]!, corridorSpans, corridorCount);
+    validateSections(edgeTables[i]!, edgeSpans, edgeCount);
     const origin = chunkOrigins[i]!;
     check(
       Number.isFinite(origin[0]) && Number.isFinite(origin[1]) && origin[2] === 0,
