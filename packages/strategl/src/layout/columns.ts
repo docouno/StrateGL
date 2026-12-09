@@ -190,11 +190,16 @@ export function collectTableBuffers(
 ): void {
   check(isPlainObject(table), 'Invalid or detached snapshot chunk');
   const fields = tableFields[kind];
+  let firstBuf: ArrayBuffer | undefined;
   for (let i = 0; i < fields.length; i++) {
     const [key, tag] = fields[i]!;
     const column = table[key];
     check(isTypedArray(column, tag), 'Invalid or detached snapshot chunk');
-    out.add(readAttachedArrayBuffer(typedArrayBuffer(column)));
+    const buf = typedArrayBuffer(column);
+    if (buf !== firstBuf) {
+      out.add(readAttachedArrayBuffer(buf));
+      firstBuf ??= buf;
+    }
   }
 }
 

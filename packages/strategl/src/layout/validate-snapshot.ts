@@ -1,9 +1,8 @@
 import {
-  canCheckDetachedArrayBuffer,
+  assertBuffersAttached,
   check,
   forEachDense,
   isAttachedArrayBuffer,
-  isDetachedArrayBuffer,
   isPlainObject,
   isTypedArrayWithLength,
   typedArrayBuffer,
@@ -21,15 +20,6 @@ import type { Bounds, Chunk, SceneSnapshot } from './snapshot.js';
 
 export type MutableBounds = { -readonly [K in keyof Bounds]: Bounds[K] };
 
-export interface ValidatedObjectColumns {
-  readonly u: Float32Array<ArrayBuffer>;
-  readonly v: Float32Array<ArrayBuffer>;
-  readonly baseZ: Float32Array<ArrayBuffer>;
-  readonly heightEnvelope: Float32Array<ArrayBuffer>;
-  readonly spanU: Uint32Array<ArrayBuffer>;
-  readonly spanV: Uint32Array<ArrayBuffer>;
-}
-
 export interface ValidatedSnapshotStructure {
   readonly geometryRevision: number;
   readonly chunkCount: number;
@@ -41,8 +31,8 @@ export interface ValidatedSnapshotStructure {
   readonly chunkBounds: Float64Array;
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
-  readonly chunkNodes: readonly (ValidatedObjectColumns | null)[];
-  readonly chunkLandmarks: readonly (ValidatedObjectColumns | null)[];
+  readonly chunkNodes: readonly (ObjectColumns | null)[];
+  readonly chunkLandmarks: readonly (ObjectColumns | null)[];
 }
 
 export interface ValidatedTargetData {
@@ -68,12 +58,6 @@ interface TargetBuffers {
   readonly fragmentEntityCounts: Uint32Array;
   readonly fragmentMinChunk: Uint32Array;
   readonly fragmentMaxChunk: Uint32Array;
-}
-
-interface ColumnValidationOut {
-  count: number;
-  sharedBuffer: ArrayBuffer | null;
-  views: ValidatedObjectColumns | null;
 }
 
 const UNSET = 0xffffffff;
@@ -176,34 +160,20 @@ function pushTableBuffers(
   );
 }
 
-function assertBuffersAttached(buffers: readonly (ArrayBuffer | null)[]): void {
-  for (let i = 0; i < buffers.length; i++) {
-    const buf = buffers[i]!;
-    if (buf !== null) {
-      check(
-        canCheckDetachedArrayBuffer ? !isDetachedArrayBuffer(buf) : isAttachedArrayBuffer(buf),
-        'Invalid or detached snapshot chunk',
-      );
-    }
-  }
-}
-
-function validateColumns(
-  columns: ObjectColumns,
+function validateColumnRows(
+  cols: ObjectColumns,
+  count: number,
   entityContainerSlots: readonly number[],
   fragmentLogicalSlots: Int32Array,
   marked: Uint8Array,
   ou: number,
   ov: number,
-  bounds: Bounds,
+  allChunkBounds: Float64Array,
+  boundsOffset: number,
   chunkIndex: number,
   entityOffset: number,
   targets: TargetBuffers | null,
-  cols: MutableObjectColumns,
-  out: ColumnValidationOut,
 ): void {
-  const sharedBuffer = readObjectColumns(columns, null, cols);
-  check(sharedBuffer !== false, 'Invalid snapshot object columns');
   const {
     entityIndex: entityIds,
     fragmentIndex: fragmentIds,
@@ -214,7 +184,12 @@ function validateColumns(
     spanU: spanUCol,
     spanV: spanVCol,
   } = cols;
-  const count = typedArrayLength(entityIds);
+  const boundMinU = allChunkBounds[boundsOffset]!;
+  const boundMinV = allChunkBounds[boundsOffset + 1]!;
+  const boundMinZ = allChunkBounds[boundsOffset + 2]!;
+  const boundMaxU = allChunkBounds[boundsOffset + 3]!;
+  const boundMaxV = allChunkBounds[boundsOffset + 4]!;
+  const boundMaxZ = allChunkBounds[boundsOffset + 5]!;
   const entityCount = entityContainerSlots.length;
   const fragmentCount = fragmentLogicalSlots.length;
   for (let row = 0; row < count; row++) {
@@ -254,14 +229,14 @@ function validateColumns(
     const localMaxZ = f64AddUp(z, height);
     check(
       localMaxZ <= MAX_FLOAT32 &&
-        bounds.minU <= minU &&
-        maxU <= bounds.maxU &&
-        groupedMaxU <= bounds.maxU &&
-        bounds.minV <= minV &&
-        maxV <= bounds.maxV &&
-        groupedMaxV <= bounds.maxV &&
-        bounds.minZ <= z &&
-        localMaxZ <= bounds.maxHeightZ,
+        boundMinU <= minU &&
+        maxU <= boundMaxU &&
+        groupedMaxU <= boundMaxU &&
+        boundMinV <= minV &&
+        maxV <= boundMaxV &&
+        groupedMaxV <= boundMaxV &&
+        boundMinZ <= z &&
+        localMaxZ <= boundMaxZ,
       'Invalid snapshot object bounds',
     );
     marked[entityIndex] = 1;
@@ -277,19 +252,6 @@ function validateColumns(
       targets.fragmentMaxChunk[fragIndex] = chunkIndex;
     }
   }
-  out.count = count;
-  out.sharedBuffer = sharedBuffer;
-  out.views =
-    targets === null && count > 0
-      ? {
-          u: uCol,
-          v: vCol,
-          baseZ: baseZCol,
-          heightEnvelope: heightCol,
-          spanU: spanUCol,
-          spanV: spanVCol,
-        }
-      : null;
 }
 
 export function validateSceneSnapshot(snapshot: SceneSnapshot): ValidatedSnapshotStructure;
@@ -497,12 +459,11 @@ export function validateSceneSnapshot(
   const chunkOriginBuffers: ArrayBuffer[] | null = collectTargets ? [] : null;
   const chunkNodeBuffers: (ArrayBuffer | null)[] | null = collectTargets ? [] : null;
   const chunkLandmarkBuffers: (ArrayBuffer | null)[] | null = collectTargets ? [] : null;
-  const allChunkBounds = collectTargets ? null : new Float64Array(chunkCount * 6);
-  const chunkNodes: (ValidatedObjectColumns | null)[] | null = collectTargets ? null : [];
-  const chunkLandmarks: (ValidatedObjectColumns | null)[] | null = collectTargets ? null : [];
+  const allChunkBounds = new Float64Array(chunkCount * 6);
+  const chunkOrigins: Float64Array<ArrayBuffer>[] = [];
+  const chunkNodes: (ObjectColumns | null)[] = [];
+  const chunkLandmarks: (ObjectColumns | null)[] = [];
 
-  const seenNodes = new Uint8Array(totalNodes);
-  const seenLandmarks = new Uint8Array(totalLandmarks);
   const chunkBounds: MutableBounds = {
     minU: 0,
     minV: 0,
@@ -512,10 +473,11 @@ export function validateSceneSnapshot(
     maxHeightZ: 0,
   };
   const cols = createObjectColumns();
-  const colOut: ColumnValidationOut = { count: 0, sharedBuffer: null, views: null };
   const checkedBuffers: ArrayBuffer[] = [];
   let nodeCount = 0;
   let landmarkCount = 0;
+
+  // Pass 1: read all user-visible chunk properties, bounds, and column views once.
   for (let i = 0; i < chunkCount; i++) {
     const {
       geometryRevision: chunkRev,
@@ -529,83 +491,113 @@ export function validateSceneSnapshot(
       'Invalid or detached snapshot chunk origin',
     );
     const originBuf = typedArrayBuffer(origin);
-    const ou = origin[0]!;
-    const ov = origin[1]!;
+    chunkOrigins.push(origin);
     check(isPlainObject(bounds), 'Invalid snapshot chunk bounds');
     readValidBounds(bounds, chunkBounds, 'Invalid snapshot chunk bounds');
-    if (allChunkBounds !== null) {
-      const o = i * 6;
-      allChunkBounds[o] = chunkBounds.minU;
-      allChunkBounds[o + 1] = chunkBounds.minV;
-      allChunkBounds[o + 2] = chunkBounds.minZ;
-      allChunkBounds[o + 3] = chunkBounds.maxU;
-      allChunkBounds[o + 4] = chunkBounds.maxV;
-      allChunkBounds[o + 5] = chunkBounds.maxHeightZ;
-    }
-    validateColumns(
-      nodes,
-      nodeContainerSlots,
-      fragmentLogicalSlots,
-      seenNodes,
-      ou,
-      ov,
-      chunkBounds,
-      i,
-      0,
-      targets,
-      cols,
-      colOut,
-    );
-    chunkNodeCounts[i] = colOut.count;
-    nodeCount += colOut.count;
+    const bo = i * 6;
+    allChunkBounds[bo] = chunkBounds.minU;
+    allChunkBounds[bo + 1] = chunkBounds.minV;
+    allChunkBounds[bo + 2] = chunkBounds.minZ;
+    allChunkBounds[bo + 3] = chunkBounds.maxU;
+    allChunkBounds[bo + 4] = chunkBounds.maxV;
+    allChunkBounds[bo + 5] = chunkBounds.maxHeightZ;
+
+    const nodeShared = readObjectColumns(nodes, null, cols);
+    check(nodeShared !== false, 'Invalid snapshot object columns');
+    const chunkNodeCount = typedArrayLength(cols.entityIndex);
+    chunkNodeCounts[i] = chunkNodeCount;
+    nodeCount += chunkNodeCount;
+    chunkNodes.push(chunkNodeCount > 0 ? { ...cols } : null);
     if (chunkOriginBuffers !== null) {
       chunkOriginBuffers.push(originBuf);
-      chunkNodeBuffers!.push(colOut.sharedBuffer);
-      if (colOut.sharedBuffer === null) {
+      chunkNodeBuffers!.push(nodeShared);
+      if (nodeShared === null) {
         pushTableBuffers(null, cols, checkedBuffers);
       }
     } else {
-      chunkNodes!.push(colOut.views);
       checkedBuffers.push(originBuf);
-      pushTableBuffers(colOut.sharedBuffer, cols, checkedBuffers);
+      pushTableBuffers(nodeShared, cols, checkedBuffers);
     }
-    validateColumns(
-      landmarks,
-      landmarkContainerSlots,
-      fragmentLogicalSlots,
-      seenLandmarks,
-      ou,
-      ov,
-      chunkBounds,
-      i,
-      totalNodes,
-      targets,
-      cols,
-      colOut,
-    );
-    chunkLandmarkCounts[i] = colOut.count;
-    landmarkCount += colOut.count;
+
+    const landmarkShared = readObjectColumns(landmarks, null, cols);
+    check(landmarkShared !== false, 'Invalid snapshot object columns');
+    const chunkLandmarkCount = typedArrayLength(cols.entityIndex);
+    chunkLandmarkCounts[i] = chunkLandmarkCount;
+    landmarkCount += chunkLandmarkCount;
+    chunkLandmarks.push(chunkLandmarkCount > 0 ? { ...cols } : null);
     if (chunkLandmarkBuffers !== null) {
-      chunkLandmarkBuffers.push(colOut.sharedBuffer);
-      if (colOut.sharedBuffer === null) {
+      chunkLandmarkBuffers.push(landmarkShared);
+      if (landmarkShared === null) {
         pushTableBuffers(null, cols, checkedBuffers);
       }
     } else {
-      chunkLandmarks!.push(colOut.views);
-      pushTableBuffers(colOut.sharedBuffer, cols, checkedBuffers);
+      pushTableBuffers(landmarkShared, cols, checkedBuffers);
     }
   }
   check(
     nodeCount === totalNodes && landmarkCount === totalLandmarks,
     'Missing or detached snapshot object rows',
   );
-  // Re-verify all validated buffers after every user-visible getter on chunks and tables has run.
+
+  // Barrier: no user getters execute after Pass 1; re-verify attachment and finite origins
+  // before validating row values directly from native TypedArray views.
   if (chunkOriginBuffers !== null) {
-    assertBuffersAttached(chunkOriginBuffers);
-    assertBuffersAttached(chunkNodeBuffers!);
-    assertBuffersAttached(chunkLandmarkBuffers!);
+    assertBuffersAttached(chunkOriginBuffers, 'Invalid or detached snapshot chunk');
+    assertBuffersAttached(chunkNodeBuffers!, 'Invalid or detached snapshot chunk');
+    assertBuffersAttached(chunkLandmarkBuffers!, 'Invalid or detached snapshot chunk');
   }
-  assertBuffersAttached(checkedBuffers);
+  assertBuffersAttached(checkedBuffers, 'Invalid or detached snapshot chunk');
+  for (let i = 0; i < chunkCount; i++) {
+    const origin = chunkOrigins[i]!;
+    check(
+      Number.isFinite(origin[0]) && Number.isFinite(origin[1]) && origin[2] === 0,
+      'Invalid or detached snapshot chunk origin',
+    );
+  }
+
+  // Pass 2: validate row indices and bounds purely on captured native TypedArrays.
+  const seenNodes = new Uint8Array(totalNodes);
+  const seenLandmarks = new Uint8Array(totalLandmarks);
+  for (let i = 0; i < chunkCount; i++) {
+    const origin = chunkOrigins[i]!;
+    const ou = origin[0]!;
+    const ov = origin[1]!;
+    const bo = i * 6;
+    const nodeCols = chunkNodes[i]!;
+    if (nodeCols !== null) {
+      validateColumnRows(
+        nodeCols,
+        chunkNodeCounts[i]!,
+        nodeContainerSlots,
+        fragmentLogicalSlots,
+        seenNodes,
+        ou,
+        ov,
+        allChunkBounds,
+        bo,
+        i,
+        0,
+        targets,
+      );
+    }
+    const landmarkCols = chunkLandmarks[i]!;
+    if (landmarkCols !== null) {
+      validateColumnRows(
+        landmarkCols,
+        chunkLandmarkCounts[i]!,
+        landmarkContainerSlots,
+        fragmentLogicalSlots,
+        seenLandmarks,
+        ou,
+        ov,
+        allChunkBounds,
+        bo,
+        i,
+        totalNodes,
+        targets,
+      );
+    }
+  }
   if (targets !== null) {
     return {
       slots: slots!,
@@ -632,10 +624,10 @@ export function validateSceneSnapshot(
     landmarkCount: totalLandmarks,
     fragmentDepths: fragmentDepths!,
     fragmentBoxes: fragmentBoxes!,
-    chunkBounds: allChunkBounds!,
+    chunkBounds: allChunkBounds,
     chunkNodeCounts,
     chunkLandmarkCounts,
-    chunkNodes: chunkNodes!,
-    chunkLandmarks: chunkLandmarks!,
+    chunkNodes,
+    chunkLandmarks,
   };
 }

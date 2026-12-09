@@ -1027,6 +1027,51 @@ describe('spatial index', () => {
     expect(() =>
       queryFrustumChunks(buildSpatialIndex(extremeB), camOverflow, { marginCss: 1e308 }),
     ).toThrow(RangeError);
+
+    // Subnormal sibling chunks grouped under a > 1e307 parent retain R-tree monotonicity and
+    // match camera.intersectsBounds() identically.
+    const subnormalSnap: SceneSnapshot = {
+      ...base,
+      chunks: [
+        ...Array.from({ length: 15 }, () => ({
+          ...emptyTables,
+          bounds: {
+            minU: 5 * Number.MIN_VALUE,
+            maxU: 6 * Number.MIN_VALUE,
+            minV: 0,
+            maxV: 1,
+            minZ: 0,
+            maxHeightZ: 0,
+          },
+        })),
+        ...Array.from({ length: 2 }, () => ({
+          ...emptyTables,
+          bounds: {
+            minU: 2e307,
+            maxU: 2e307,
+            minV: 0,
+            maxV: 1,
+            minZ: 0,
+            maxHeightZ: 0,
+          },
+        })),
+      ],
+    };
+    const subnormalCam = createViewportCamera({
+      mode: 'plan',
+      centerU: 2 * Number.MIN_VALUE,
+      centerV: 0.5,
+      zoom: 1,
+      widthCss: 6 * Number.MIN_VALUE,
+      heightCss: 1,
+    });
+    const expectedSubnormal = subnormalSnap.chunks
+      .map((c, i) => (subnormalCam.intersectsBounds(c.bounds) ? i : -1))
+      .filter((i) => i >= 0);
+    expect(expectedSubnormal).toEqual(Array.from({ length: 15 }, (_, i) => i));
+    expect(queryFrustumChunks(buildSpatialIndex(subnormalSnap), subnormalCam)).toEqual(
+      expectedSubnormal,
+    );
   });
 
   it('validates detached, sparse, forged, and getter-backed inputs in getTransferList and openSnapshot', () => {
@@ -1160,7 +1205,7 @@ describe('spatial index', () => {
 
     // Shadowing .length on ALL 8 columns of a detached table unmasks intrinsic TypedArray.length,
     // and shadowing .length = 1 on an attached empty table still validates cleanly as 0 rows
-    // across both validateColumns (buildSpatialIndex) and hasObjectColumns (setScene -> assertAttached).
+    // across both buildSpatialIndex and readObjectColumns (setScene -> assertAttached / pick).
     const shadowedLenSnap = packScene(sampleScene());
     const shadowedChunk = shadowedLenSnap.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
     const origNodeLen = shadowedChunk.nodes.entityIndex.length;
@@ -1627,6 +1672,47 @@ describe('spatial index', () => {
         new RangeError('Invalid or detached snapshot chunk'),
       );
       expect(firstChunk.origin.buffer.byteLength).toBe(0);
+
+      // In-place TypedArray and origin mutation by a later chunk getter is caught after Pass 1.
+      const mutateColsSnap = packScene(sampleScene());
+      const mutatedNodeChunk = mutateColsSnap.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
+      const otherChunk = mutateColsSnap.chunks.find((c) => c !== mutatedNodeChunk)!;
+      const evilMutateCols: SceneSnapshot = {
+        ...mutateColsSnap,
+        chunks: [
+          mutatedNodeChunk,
+          {
+            ...otherChunk,
+            get origin() {
+              mutatedNodeChunk.nodes.heightEnvelope[0] = -10;
+              return otherChunk.origin;
+            },
+          },
+          ...mutateColsSnap.chunks.filter((c) => c !== mutatedNodeChunk && c !== otherChunk),
+        ],
+      };
+      expect(() => entry(evilMutateCols)).toThrow(new RangeError('Invalid snapshot object bounds'));
+
+      const mutateOriginSnap = packScene(sampleScene());
+      const origChunk0 = mutateOriginSnap.chunks[0]!;
+      const origChunk1 = mutateOriginSnap.chunks[1]!;
+      const evilMutateOrigin: SceneSnapshot = {
+        ...mutateOriginSnap,
+        chunks: [
+          origChunk0,
+          {
+            ...origChunk1,
+            get origin() {
+              origChunk0.origin[0] = Number.NaN;
+              return origChunk1.origin;
+            },
+          },
+          ...mutateOriginSnap.chunks.slice(2),
+        ],
+      };
+      expect(() => entry(evilMutateOrigin)).toThrow(
+        new RangeError('Invalid or detached snapshot chunk origin'),
+      );
     }
 
     // TOCTOU detach of earlier collected buffers in getTransferList(snapshot) and openSnapshot(snapshot).

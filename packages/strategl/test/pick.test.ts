@@ -1318,6 +1318,102 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     }),
   ).toMatchObject({ kind: 'container', id: 'root' });
   expect(fragSlotReads).toBe(1);
+
+  // Detaching chunk.nodes inside a snapshot.nodes[0] getter during resolveObject still uses the
+  // pre-detach coordinates captured immediately after the typedArrayLength guard (both plan and iso).
+  for (const mode of ['plan', 'isometric'] as const) {
+    const preReadBase = packScene(placed([{ id: 'n-pre', u: 0, v: 0, height: 2 }]));
+    const preReadIdx = buildSpatialIndex(preReadBase);
+    const preReadNodes = [preReadBase.nodes[0]!];
+    Object.defineProperty(preReadNodes, 0, {
+      enumerable: true,
+      get() {
+        const buf = preReadBase.chunks[0]!.nodes.entityIndex.buffer;
+        if (buf.byteLength > 0) {
+          structuredClone(buf, { transfer: [buf] });
+        }
+        return preReadBase.nodes[0]!;
+      },
+    });
+    const preReadSnap: SceneSnapshot = { ...preReadBase, nodes: preReadNodes };
+    const preReadCam = createViewportCamera({
+      mode,
+      centerU: 0.5,
+      centerV: 0.5,
+      zoom: 64,
+      widthCss: 400,
+      heightCss: 300,
+    });
+    const preReadPt = projected(preReadCam, 0.5, 0.5, mode === 'isometric' ? 0.72 : 0);
+    expect(
+      pick({
+        snapshot: preReadSnap,
+        index: preReadIdx,
+        camera: preReadCam,
+        world,
+        ...preReadPt,
+      }),
+    ).toMatchObject({ kind: 'node', id: 'n-pre' });
+    expect(preReadBase.chunks[0]!.nodes.entityIndex.buffer.byteLength).toBe(0);
+  }
+
+  // Snapshot array getters (chunks, fragments, nodes, landmarks) are read once and immune to
+  // reentrant nulling of snapshot properties inside custom world.resolve().
+  const snapArrayBase = packScene(
+    placed([
+      { id: 's0', u: 0, v: 0, height: 2 },
+      { id: 's1', u: 0, v: 0, height: 2 },
+    ]),
+  );
+  const snapArrayIdx = buildSpatialIndex(snapArrayBase);
+  const arrayReads = { chunks: 0, fragments: 0, nodes: 0, landmarks: 0 };
+  const mutableSnap: SceneSnapshot = {
+    ...snapArrayBase,
+    get chunks() {
+      return ++arrayReads.chunks === 1
+        ? snapArrayBase.chunks
+        : (null as unknown as typeof snapArrayBase.chunks);
+    },
+    get fragments() {
+      return ++arrayReads.fragments === 1
+        ? snapArrayBase.fragments
+        : (null as unknown as typeof snapArrayBase.fragments);
+    },
+    get nodes() {
+      return ++arrayReads.nodes === 1
+        ? snapArrayBase.nodes
+        : (null as unknown as typeof snapArrayBase.nodes);
+    },
+    get landmarks() {
+      return ++arrayReads.landmarks === 1
+        ? snapArrayBase.landmarks
+        : (null as unknown as typeof snapArrayBase.landmarks);
+    },
+  };
+  let mutSnapCalls = 0;
+  const nullingSnapWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      if (++mutSnapCalls === 1) {
+        Object.defineProperty(mutableSnap, 'chunks', { value: null, configurable: true });
+        Object.defineProperty(mutableSnap, 'fragments', { value: null, configurable: true });
+        Object.defineProperty(mutableSnap, 'nodes', { value: null, configurable: true });
+        Object.defineProperty(mutableSnap, 'landmarks', { value: null, configurable: true });
+      }
+      return world.resolve(request);
+    },
+  };
+  expect(
+    pick({
+      snapshot: mutableSnap,
+      index: snapArrayIdx,
+      camera: overlapCam,
+      world: nullingSnapWorld,
+      ...detachPt,
+    }),
+  ).toMatchObject({ kind: 'node', id: 's0', face: 'top' });
+  expect(mutSnapCalls).toBe(2);
+  expect(arrayReads).toEqual({ chunks: 1, fragments: 1, nodes: 1, landmarks: 1 });
 });
 
 it.each(['isometric', 'plan'] as const)(

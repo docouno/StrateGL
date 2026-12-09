@@ -91,8 +91,11 @@ export function intersects(
 }
 
 // Above 1e307, differences or ISO_HEIGHT * z can overflow Float64; scaling by 1/8 (exact power of 2)
-// keeps every SAT intermediate below 0.51 * Number.MAX_VALUE without mantissa rounding.
+// keeps every SAT intermediate below 0.51 * Number.MAX_VALUE without normal mantissa rounding.
 const SAFE_FRUSTUM_COORD = 1e307;
+// Scaling subnormals (< 2^-1019) by 0.125 loses up to 0.5 * MIN_VALUE per coordinate; adding 4 * MIN_VALUE
+// to half-extents is a bit-exact no-op on normal values while preserving R-tree monotonicity on subnormals.
+const SUBNORMAL_SLACK = 4 * Number.MIN_VALUE;
 
 export function intersectsFrustum(
   mode: ViewMode,
@@ -121,9 +124,9 @@ export function intersectsFrustum(
   ) {
     centerU *= 0.125;
     centerV *= 0.125;
-    halfX *= 0.125;
-    halfY *= 0.125;
-    diagonal *= 0.125;
+    halfX = halfX * 0.125 + SUBNORMAL_SLACK;
+    halfY = halfY * 0.125 + SUBNORMAL_SLACK;
+    diagonal = diagonal * 0.125 + SUBNORMAL_SLACK;
     minU *= 0.125;
     minV *= 0.125;
     minZ *= 0.125;

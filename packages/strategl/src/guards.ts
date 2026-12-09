@@ -149,3 +149,18 @@ export function readAttachedArrayBuffer(buffer: unknown): ArrayBuffer {
   check(isAttachedArrayBuffer(buffer), 'Invalid, detached, or resizable snapshot buffer');
   return buffer;
 }
+
+export function assertBuffersAttached(
+  buffers: readonly (ArrayBuffer | null)[],
+  message: string,
+): void {
+  for (let i = 0; i < buffers.length; i++) {
+    const buf = buffers[i]!;
+    if (buf !== null) {
+      check(
+        canCheckDetachedArrayBuffer ? !isDetachedArrayBuffer(buf) : isAttachedArrayBuffer(buf),
+        message,
+      );
+    }
+  }
+}

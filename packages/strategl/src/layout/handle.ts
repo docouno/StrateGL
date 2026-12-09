@@ -1,4 +1,5 @@
 import {
+  assertBuffersAttached,
   check,
   forEachDense,
   isAttachedArrayBuffer,
@@ -40,9 +41,7 @@ export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffe
     collectTableBuffers(raw.edges, 'section', buffers);
   });
   const result = [...buffers];
-  for (let i = 0; i < result.length; i++) {
-    readAttachedArrayBuffer(result[i]);
-  }
+  assertBuffersAttached(result, 'Invalid or detached snapshot chunk');
   return result;
 }
 
@@ -62,10 +61,7 @@ export interface SnapshotHandle {
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
 }
 
-export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
-  if (!isPlainObject(snapshot) || snapshot.schemaVersion !== 1) {
-    throw new Error('Unsupported snapshot schemaVersion');
-  }
+function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress> {
   const addresses = new Map<string, RowAddress>();
   const checkedBuffers: ArrayBuffer[] = [];
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
@@ -106,9 +102,15 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
       }
     }
   });
-  for (let i = 0; i < checkedBuffers.length; i++) {
-    readAttachedArrayBuffer(checkedBuffers[i]);
+  assertBuffersAttached(checkedBuffers, 'Cannot open a transferred snapshot');
+  return addresses;
+}
+
+export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
+  if (!isPlainObject(snapshot) || snapshot.schemaVersion !== 1) {
+    throw new Error('Unsupported snapshot schemaVersion');
   }
+  const addresses = buildSnapshotAddresses(snapshot);
   return {
     patchAttribute(id, key, value) {
       const address = addresses.get(id);

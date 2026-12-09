@@ -1,4 +1,5 @@
 import { arrayBufferByteLength, check, isPlainObject, isResizableArrayBuffer } from '../guards.js';
+import type { ObjectColumns } from './columns.js';
 import {
   packTree,
   RADIX_SORT_THRESHOLD,
@@ -9,7 +10,7 @@ import {
 } from './packed-tree.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import type { SceneSnapshot } from './snapshot.js';
-import { validateSceneSnapshot, type ValidatedObjectColumns } from './validate-snapshot.js';
+import { validateSceneSnapshot } from './validate-snapshot.js';
 
 export { SPATIAL_NODE_SIZE } from './packed-tree.js';
 
@@ -327,7 +328,7 @@ export function decodeSpatialIndex(index: SpatialIndex): DecodedSpatialIndex {
 }
 
 function writeObjectLeaves(
-  columns: ValidatedObjectColumns,
+  columns: ObjectColumns,
   count: number,
   start: number,
   leaves: Float32Array,
