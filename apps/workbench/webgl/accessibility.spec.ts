@@ -939,7 +939,7 @@ test('adapts focus metadata lookup across large/small scenes and handles reentra
       pos: entry?.getAttribute('aria-posinset'),
       size: entry?.getAttribute('aria-setsize'),
     };
-    // Verify exact parity once keyboard navigation runs on the same FocusTraversal table.
+    // Verify exact parity once keyboard navigation upgrades to FocusTraversal.
     surface.dispatchEvent(
       new KeyboardEvent('keydown', { key: ']', bubbles: true, cancelable: true }),
     );
@@ -1152,6 +1152,57 @@ test('adapts focus metadata lookup across large/small scenes and handles reentra
       surface.removeAttribute('aria-activedescendant');
     }
 
+    // 5. Non-function subscribe() return rejects cleanly, and a throwing unsubscribe() inside
+    //    dispose() still removes DOM, restores borrowed attributes, and releases activeSurfaces.
+    const badSubProxy: InteractionController = Object.assign(
+      Object.create(proxyController) as InteractionController,
+      { subscribe: () => null as unknown as () => void },
+    );
+    surface.setAttribute('role', 'region');
+    surface.setAttribute('aria-activedescendant', 'saved');
+    let badSubThrew = false;
+    try {
+      attachAccessibility(surface, { controller: badSubProxy, camera });
+    } catch (error) {
+      badSubThrew = error instanceof RangeError;
+    }
+    const afterBadSub = {
+      threw: badSubThrew,
+      nodes: surface.querySelectorAll('[data-strategl-a11y]').length,
+      role: surface.getAttribute('role'),
+      active: surface.getAttribute('aria-activedescendant'),
+    };
+
+    const throwingUnsubProxy: InteractionController = Object.assign(
+      Object.create(proxyController) as InteractionController,
+      {
+        subscribe: () => () => {
+          throw new Error('unsub boom');
+        },
+      },
+    );
+    const throwingHandle = attachAccessibility(surface, {
+      controller: throwingUnsubProxy,
+      camera,
+    });
+    let unsubError = '';
+    try {
+      throwingHandle.dispose();
+    } catch (error) {
+      unsubError = error instanceof Error ? error.message : String(error);
+    }
+    const afterThrowingUnsub = {
+      error: unsubError,
+      nodes: surface.querySelectorAll('[data-strategl-a11y]').length,
+      role: surface.getAttribute('role'),
+      active: surface.getAttribute('aria-activedescendant'),
+    };
+    // Verify surface was removed from activeSurfaces and can be re-attached cleanly.
+    const reattached = attachAccessibility(surface, { controller: proxyController, camera });
+    reattached.dispose();
+    surface.removeAttribute('role');
+    surface.removeAttribute('aria-activedescendant');
+
     return {
       firstVisit,
       afterUpgradeVisit,
@@ -1160,6 +1211,8 @@ test('adapts focus metadata lookup across large/small scenes and handles reentra
       deferredLives,
       postDisposeActive,
       describeAfterDispose,
+      afterBadSub,
+      afterThrowingUnsub,
     };
   });
 
@@ -1177,4 +1230,16 @@ test('adapts focus metadata lookup across large/small scenes and handles reentra
   );
   expect(smallProof.postDisposeActive).toEqual(['keep-me', 'keep-me']);
   expect(smallProof.describeAfterDispose).toBe(0);
+  expect(smallProof.afterBadSub).toEqual({
+    threw: true,
+    nodes: 0,
+    role: 'region',
+    active: 'saved',
+  });
+  expect(smallProof.afterThrowingUnsub).toEqual({
+    error: 'unsub boom',
+    nodes: 0,
+    role: 'region',
+    active: 'saved',
+  });
 });

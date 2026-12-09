@@ -567,6 +567,42 @@ it('keeps reentrant subscriber changes behind the already queued user event', ()
   ]);
   expect(secondListener).not.toHaveBeenCalled();
   expect(addedListener).toHaveBeenCalledTimes(1);
+
+  // Per-subscription tokens: unsubscribing is idempotent and removes only its own registration
+  // even when the same function is subscribed multiple times or re-subscribed later.
+  const subCtrl = createInteractionController({ snapshot: packScene(sampleScene()) });
+  const sharedFn = vi.fn();
+  const u1 = subCtrl.subscribe(sharedFn);
+  u1();
+  u1();
+  subCtrl.select('a');
+  expect(sharedFn).toHaveBeenCalledTimes(0);
+
+  const u2 = subCtrl.subscribe(sharedFn);
+  u1();
+  subCtrl.select('b');
+  expect(sharedFn).toHaveBeenCalledTimes(1);
+  u2();
+
+  const c1 = subCtrl.subscribe(sharedFn);
+  const c2 = subCtrl.subscribe(sharedFn);
+  c1();
+  subCtrl.select('a');
+  expect(sharedFn).toHaveBeenCalledTimes(2);
+  c2();
+  subCtrl.select('b');
+  expect(sharedFn).toHaveBeenCalledTimes(2);
+
+  const r1 = subCtrl.subscribe(sharedFn);
+  const r2 = subCtrl.subscribe(sharedFn);
+  r2();
+  const r3 = subCtrl.subscribe(sharedFn);
+  r1();
+  subCtrl.select('a');
+  expect(sharedFn).toHaveBeenCalledTimes(3);
+  r3();
+  subCtrl.select('b');
+  expect(sharedFn).toHaveBeenCalledTimes(3);
 });
 
 it('supports independent ownership for selection and hover at pointer rates', () => {

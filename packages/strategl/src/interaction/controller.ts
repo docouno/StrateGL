@@ -254,14 +254,18 @@ function knownId(index: TargetIndex, id: string | null): string | null {
   return id !== null && index.slots.has(id) ? id : null;
 }
 
-function createUnsubscribe(listeners: Set<() => void>, listener: () => void): () => void {
-  let activeListeners: Set<() => void> | null = listeners;
-  let activeListener: (() => void) | null = listener;
+interface ListenerEntry {
+  readonly listener: () => void;
+}
+
+function createUnsubscribe(listeners: Set<ListenerEntry>, entry: ListenerEntry): () => void {
+  let activeListeners: Set<ListenerEntry> | null = listeners;
+  let activeEntry: ListenerEntry | null = entry;
   return () => {
-    if (activeListeners !== null && activeListener !== null) {
-      activeListeners.delete(activeListener);
+    if (activeListeners !== null && activeEntry !== null) {
+      activeListeners.delete(activeEntry);
       activeListeners = null;
-      activeListener = null;
+      activeEntry = null;
     }
   };
 }
@@ -318,7 +322,7 @@ export function createInteractionController(
   let highlightState: HighlightState = buildHighlights(index, selection, hoveredId, focusedId);
   let highlightRevision = 0;
 
-  const listeners = new Set<() => void>();
+  const listeners = new Set<ListenerEntry>();
   const eventQueue: Array<() => void> = [];
   let draining = false;
   let dirtyInvalidate = false;
@@ -368,11 +372,11 @@ export function createInteractionController(
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
           if (listeners.size === 1) {
-            runDrained(listeners.values().next().value!);
+            runDrained(listeners.values().next().value!.listener);
           } else if (listeners.size > 1) {
-            for (const listener of [...listeners]) {
-              if (listeners.has(listener)) {
-                runDrained(listener);
+            for (const entry of [...listeners]) {
+              if (listeners.has(entry)) {
+                runDrained(entry.listener);
               }
             }
           }
@@ -700,8 +704,9 @@ export function createInteractionController(
     },
     subscribe(listener) {
       check(typeof listener === 'function', 'Invalid interaction listener');
-      listeners.add(listener);
-      return createUnsubscribe(listeners, listener);
+      const entry: ListenerEntry = { listener };
+      listeners.add(entry);
+      return createUnsubscribe(listeners, entry);
     },
   };
   registerControllerIndex(controller, () => index);

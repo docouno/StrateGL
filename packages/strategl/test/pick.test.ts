@@ -1483,8 +1483,38 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     expect(camDetachSnap.chunks[0]!.origin.buffer.byteLength).toBe(0);
   }
 
-  // 17. Mutated object bounds (baseZ, spanU, u, heightEnvelope) and custom negative-Z silhouettes
-  //     reject cleanly instead of returning invalid worldPoint.z or degenerate plan hits.
+  // Detaching the SpatialIndex itself inside camera.heightCss on a zero-viewport pick must throw
+  // before the zero-viewport early return.
+  const idxDetachSnap = packScene(placed([{ id: 'det-idx', u: 0, v: 0, height: 2 }]));
+  const idxDetachIndex = buildSpatialIndex(idxDetachSnap);
+  const detachingIdxCam = {
+    mode: 'isometric' as const,
+    centerU: 0,
+    centerV: 0,
+    zoom: 64,
+    widthCss: 0,
+    get heightCss() {
+      const bufs = getTransferList(idxDetachIndex);
+      if (bufs.length > 0) {
+        structuredClone(idxDetachIndex, { transfer: bufs });
+      }
+      return 0;
+    },
+  };
+  expect(() =>
+    pick({
+      snapshot: idxDetachSnap,
+      index: idxDetachIndex,
+      camera: detachingIdxCam,
+      world,
+      xCss: 0,
+      yCss: 0,
+    }),
+  ).toThrow(new RangeError('Detached spatial index'));
+  expect(idxDetachIndex.buffer.byteLength).toBe(0);
+
+  // 17. Mutated object/fragment bounds (baseZ, spanU, u, heightEnvelope) and custom negative-Z
+  //     silhouettes reject cleanly instead of returning invalid worldPoint.z or degenerate hits.
   const flatBase = packScene(placed([{ id: 'flat-n', u: 0, v: 0, height: 0 }]));
   const flatIdx = buildSpatialIndex(flatBase);
   const flatIsoCam = createViewportCamera({
@@ -1503,18 +1533,33 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     widthCss: 400,
     heightCss: 300,
   });
+  const flatIsoPt = projected(flatIsoCam, 0.5, 0.5, 0);
+  const flatPlanOriginPt = projected(flatPlanCam, 0, 0.5, 0);
+  const flatPlanMidPt = projected(flatPlanCam, 0.5, 0.5, 0);
+  const negZPt = projected(flatIsoCam, 0.5 + ISO_HEIGHT * 0.25, 0.5 + ISO_HEIGHT * 0.25, 0);
+
+  // baseZ = -2 would miss flatRectangleExit and silently hit container without resolveObject's guard.
   const negBaseZ = structuredClone(flatBase);
-  negBaseZ.chunks[0]!.nodes.baseZ[0] = -0.1;
+  negBaseZ.chunks[0]!.nodes.baseZ[0] = -2;
   expect(() =>
     pick({
       snapshot: negBaseZ,
       index: flatIdx,
       camera: flatIsoCam,
       world,
-      ...projected(flatIsoCam, 0.5, 0.5, 0),
+      ...flatIsoPt,
     }),
-  ).toThrow(RangeError);
+  ).toThrow(new RangeError('Invalid snapshot object bounds'));
 
+  // Spy custom world proves resolveObject rejects heightEnvelope < 0 before invoking world.resolve().
+  let negHeightResolveCalls = 0;
+  const spyWorld: CompiledWorldPack = {
+    ...world,
+    resolve(request) {
+      negHeightResolveCalls++;
+      return world.resolve(request);
+    },
+  };
   const negHeight = structuredClone(flatBase);
   negHeight.chunks[0]!.nodes.heightEnvelope[0] = -1;
   expect(() =>
@@ -1522,10 +1567,11 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       snapshot: negHeight,
       index: flatIdx,
       camera: flatIsoCam,
-      world,
-      ...projected(flatIsoCam, 0.5, 0.5, 0),
+      world: spyWorld,
+      ...flatIsoPt,
     }),
-  ).toThrow(RangeError);
+  ).toThrow(new RangeError('Invalid snapshot object bounds'));
+  expect(negHeightResolveCalls).toBe(0);
 
   const zeroSpan = structuredClone(flatBase);
   zeroSpan.chunks[0]!.nodes.spanU[0] = 0;
@@ -1535,9 +1581,9 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       index: flatIdx,
       camera: flatPlanCam,
       world,
-      ...projected(flatPlanCam, 0, 0.5, 0),
+      ...flatPlanOriginPt,
     }),
-  ).toThrow(RangeError);
+  ).toThrow(new RangeError('Invalid snapshot object bounds'));
 
   const nanU = structuredClone(flatBase);
   nanU.chunks[0]!.nodes.u[0] = Number.NaN;
@@ -1547,13 +1593,15 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       index: flatIdx,
       camera: flatPlanCam,
       world,
-      ...projected(flatPlanCam, 0.5, 0.5, 0),
+      ...flatPlanMidPt,
     }),
-  ).toThrow(RangeError);
+  ).toThrow(new RangeError('Invalid snapshot object bounds'));
 
+  let negZResolveCalls = 0;
   const negZWorld: CompiledWorldPack = {
     ...world,
     resolve(request) {
+      negZResolveCalls++;
       return {
         ...world.resolve(request),
         silhouette: {
@@ -1569,12 +1617,66 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
       index: flatIdx,
       camera: flatIsoCam,
       world: negZWorld,
-      ...projected(flatIsoCam, 0.5, 0.5, -0.25),
+      ...negZPt,
     }),
-  ).toThrow(RangeError);
+  ).toThrow(new RangeError('Expected nonnegative hit z'));
+  expect(negZResolveCalls).toBe(1);
 
-  // 18. Single-read landmark.kind in isometric and plan (misses never touch kind; reentrant
-  //     mutation inside a subsequent world.resolve() cannot alter the winning landmarkKind).
+  // Symmetric fragment bounds validation in findFragment() rejects zero/NaN/infinite/non-numeric fields.
+  const fragZeroPt = projected(flatPlanCam, 0, 2.5, 0);
+  const fragMidPt = projected(flatPlanCam, 2.5, 2.5, 0);
+  const badFragments: Array<[Partial<Record<'u' | 'spanU', unknown>>, typeof fragMidPt]> = [
+    [{ spanU: 0 }, fragZeroPt],
+    [{ u: Number.NaN }, fragMidPt],
+    [{ spanU: Number.POSITIVE_INFINITY }, fragMidPt],
+    [{ spanU: '10' }, fragMidPt],
+  ];
+  for (const [patch, pt] of badFragments) {
+    const badFragSnap: SceneSnapshot = {
+      ...flatBase,
+      fragments: [
+        { ...flatBase.fragments[0]!, ...(patch as Partial<SceneSnapshot['fragments'][0]>) },
+      ],
+    };
+    expect(() =>
+      pick({
+        snapshot: badFragSnap,
+        index: flatIdx,
+        camera: flatPlanCam,
+        world,
+        ...pt,
+      }),
+    ).toThrow(new RangeError('Invalid snapshot fragment bounds'));
+  }
+
+  // 18. Single-read landmark.kind on isometric fast-path, isometric slow-path (immune to reentrant
+  //     mutation in subsequent world.resolve()), and plan (misses never touch kind).
+  const fastLmBase = packScene(
+    placed([{ id: 'lm-fast', u: 0, v: 0, height: 2, landmarkKind: 'marker' }]),
+  );
+  const fastLmIdx = buildSpatialIndex(fastLmBase);
+  let fastLmKindReads = 0;
+  const fastLmSnap: SceneSnapshot = {
+    ...fastLmBase,
+    landmarks: [
+      {
+        ...fastLmBase.landmarks[0]!,
+        get kind() {
+          return ++fastLmKindReads === 1 ? 'marker' : 'mutated';
+        },
+      },
+    ],
+  };
+  expect(
+    pick({
+      snapshot: fastLmSnap,
+      index: fastLmIdx,
+      camera: overlapCam,
+      world,
+      ...detachPt,
+    }),
+  ).toMatchObject({ kind: 'landmark', id: 'lm-fast', landmarkKind: 'marker' });
+  expect(fastLmKindReads).toBe(1);
   const lmSnapBase = packScene(
     placed([
       { id: 'lm-win', u: 0, v: 0, height: 2, landmarkKind: 'marker' },

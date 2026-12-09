@@ -367,7 +367,9 @@ export function attachAccessibility(
       borrowAttribute('aria-label', label ?? defaultName);
     }
     surface.append(root);
-    unsubscribe = controller.subscribe(() => refresh(true));
+    const unsub = controller.subscribe(() => refresh(true));
+    check(typeof unsub === 'function', 'Expected an interaction controller');
+    unsubscribe = unsub;
     refresh(false);
     surface.addEventListener('keydown', resetKeyIntent, { ...listenerOptions, capture: true });
     surface.addEventListener('keydown', keydown, listenerOptions);
@@ -765,28 +767,32 @@ export function attachAccessibility(
       return;
     }
     disposed = true;
-    abort.abort();
-    unsubscribe();
+    const unsub = unsubscribe;
     unsubscribe = noop;
-    snapshot = undefined;
-    selection = EMPTY_SELECTION;
-    traversal = undefined;
-    fallbackIndex = undefined;
-    focusedId = null;
-    focusedTarget = null;
-    selectedIds.clear();
-    pending = null;
-    surface.removeAttribute('aria-activedescendant');
-    root.remove();
-    for (let i = borrowed.length - 1; i >= 0; i--) {
-      const [attr, value] = borrowed[i]!;
-      if (value === null) {
-        surface.removeAttribute(attr);
-      } else {
-        surface.setAttribute(attr, value);
+    try {
+      abort.abort();
+      unsub();
+    } finally {
+      snapshot = undefined;
+      selection = EMPTY_SELECTION;
+      traversal = undefined;
+      fallbackIndex = undefined;
+      focusedId = null;
+      focusedTarget = null;
+      selectedIds.clear();
+      pending = null;
+      surface.removeAttribute('aria-activedescendant');
+      root.remove();
+      for (let i = borrowed.length - 1; i >= 0; i--) {
+        const [attr, value] = borrowed[i]!;
+        if (value === null) {
+          surface.removeAttribute(attr);
+        } else {
+          surface.setAttribute(attr, value);
+        }
       }
+      borrowed.length = 0;
+      activeSurfaces.delete(surface);
     }
-    borrowed.length = 0;
-    activeSurfaces.delete(surface);
   }
 }

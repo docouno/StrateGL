@@ -843,9 +843,19 @@ function findFragment(tree: DecodedSpatialIndex, scratch: Scratch): number {
     }
     const fragment = scratch.fragments[index];
     check(isPlainObject(fragment), 'Invalid spatial index fragment reference');
-    setLocalAxis(scratch.localRay, 0, scratch.centerU, fragment.u, scratch.rayU);
-    setLocalAxis(scratch.localRay, 2, scratch.centerV, fragment.v, scratch.rayV);
-    if (inLocalRect(0, 0, fragment.spanU, fragment.spanV, scratch.localRay, 0)) {
+    const { u, v, spanU, spanV } = fragment;
+    check(
+      Number.isFinite(u) &&
+        Number.isFinite(v) &&
+        Number.isFinite(spanU) &&
+        Number.isFinite(spanV) &&
+        spanU > 0 &&
+        spanV > 0,
+      'Invalid snapshot fragment bounds',
+    );
+    setLocalAxis(scratch.localRay, 0, scratch.centerU, u, scratch.rayU);
+    setLocalAxis(scratch.localRay, 2, scratch.centerV, v, scratch.rayV);
+    if (inLocalRect(0, 0, spanU, spanV, scratch.localRay, 0)) {
       bestFragment = index;
       bestDepth = depth;
       scratch.bestFragment = fragment;
