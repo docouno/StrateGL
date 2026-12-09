@@ -4,7 +4,7 @@ export function observeSurfaceSize(
   view: Window & typeof globalThis,
   signal: AbortSignal,
   resize: (width: number, height: number) => void,
-): { refreshSize(): void; sizeIsCurrent(): boolean } {
+): { refreshSize(this: void): void; sizeIsCurrent(this: void): boolean } {
   let horizontal = true;
   let awaitingObservation = false;
   const style = view.getComputedStyle(surface);
