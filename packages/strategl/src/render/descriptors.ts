@@ -285,51 +285,58 @@ export function readPolylines(batches: readonly PolylineBatch[]): PolylineBatch[
 export function checkLines(batches: readonly PolylineBatch[]): void {
   for (const { segments, width, widthUnit, color, dash } of batches) {
     check(isTypedArray(segments, 'Float64Array'), 'Expected Float64 line segments');
-    checkArray(segments, SEGMENT_STRIDE, 'line segment');
-    checkPaint(color);
-    check(
-      typeof width === 'number' &&
-        Number.isFinite(Math.fround(width)) &&
-        Math.fround(width) > 0 &&
-        (widthUnit === 'css' || widthUnit === 'world'),
-      'Invalid line width',
-    );
-    if (dash) {
-      const { onCss, offCss } = dash;
-      check(
-        typeof onCss === 'number' &&
-          typeof offCss === 'number' &&
-          Math.fround(onCss) > 0 &&
-          Math.fround(offCss) > 0 &&
-          Number.isFinite(Math.fround(onCss + offCss)),
-        'Invalid dash pattern',
-      );
-    }
     const length = typedArrayLength(segments);
-    for (let i = 0; i < length; i += SEGMENT_STRIDE) {
-      const prefix = segments[i + 12]!;
-      const from = segments[i + 13]!;
-      const to = segments[i + 14]!;
-      check(prefix >= 0 && Number.isFinite(Math.fround(prefix)), 'Invalid path prefix');
-      check(from >= 0 && from < to && to <= 1, 'Invalid section interval');
-      let nonzero = false;
-      for (let axis = 0; axis < 3; axis++) {
-        const start = segments[i + axis]!;
-        const end = segments[i + axis + 3]!;
-        const startValue = axis === 2 ? ISO_HEIGHT * start : start;
-        const endValue = axis === 2 ? ISO_HEIGHT * end : end;
-        const difference = Math.fround(end - start);
+    check(length % SEGMENT_STRIDE === 0, 'Invalid line segment stride');
+    try {
+      checkPaint(color);
+      check(
+        typeof width === 'number' &&
+          Number.isFinite(Math.fround(width)) &&
+          Math.fround(width) > 0 &&
+          (widthUnit === 'css' || widthUnit === 'world'),
+        'Invalid line width',
+      );
+      if (dash) {
+        const { onCss, offCss } = dash;
         check(
-          Number.isFinite(Math.fround(startValue)) &&
-            Number.isFinite(Math.fround(endValue)) &&
-            Number.isFinite(difference) &&
-            Number.isFinite(Math.fround(segments[i + axis + 6]!)) &&
-            Number.isFinite(Math.fround(segments[i + axis + 9]!)),
-          'Line exceeds the local Float32 range',
+          typeof onCss === 'number' &&
+            typeof offCss === 'number' &&
+            Math.fround(onCss) > 0 &&
+            Math.fround(offCss) > 0 &&
+            Number.isFinite(Math.fround(onCss + offCss)),
+          'Invalid dash pattern',
         );
-        nonzero ||= difference !== 0;
       }
-      check(nonzero, 'Expected a nonzero line span');
+      for (let i = 0; i < length; i += SEGMENT_STRIDE) {
+        const prefix = segments[i + 12]!;
+        const from = segments[i + 13]!;
+        const to = segments[i + 14]!;
+        check(prefix >= 0 && Number.isFinite(Math.fround(prefix)), 'Invalid path prefix');
+        check(from >= 0 && from < to && to <= 1, 'Invalid section interval');
+        let nonzero = false;
+        for (let axis = 0; axis < 3; axis++) {
+          const start = segments[i + axis]!;
+          const end = segments[i + axis + 3]!;
+          const startValue = axis === 2 ? ISO_HEIGHT * start : start;
+          const endValue = axis === 2 ? ISO_HEIGHT * end : end;
+          const difference = Math.fround(end - start);
+          check(
+            Number.isFinite(Math.fround(startValue)) &&
+              Number.isFinite(Math.fround(endValue)) &&
+              Number.isFinite(difference) &&
+              Number.isFinite(Math.fround(segments[i + axis + 6]!)) &&
+              Number.isFinite(Math.fround(segments[i + axis + 9]!)),
+            'Line exceeds the local Float32 range',
+          );
+          nonzero ||= difference !== 0;
+        }
+        check(nonzero, 'Expected a nonzero line span');
+      }
+    } catch (error) {
+      // Range checks cover every word on valid input. Keep the more specific
+      // non-finite diagnostic when reporting a malformed batch.
+      checkArray(segments, SEGMENT_STRIDE, 'line segment');
+      throw error;
     }
   }
 }
