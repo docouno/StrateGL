@@ -62,8 +62,12 @@ export function addPolyline(
     const before = closed || i > 0 ? vertices[(i + vertices.length - 1) % vertices.length]! : start;
     const after = closed || i + 1 < count ? vertices[(i + 2) % vertices.length]! : end;
     out.push(
-      ...start,
-      ...end,
+      start[0],
+      start[1],
+      start[2],
+      end[0],
+      end[1],
+      end[2],
       start[0] - before[0],
       start[1] - before[1],
       start[2] - before[2],
