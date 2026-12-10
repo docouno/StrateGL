@@ -1,12 +1,13 @@
 import { readFile } from 'node:fs/promises';
 import { expect, test as base, type Page } from '@playwright/test';
-import type { RenderBackendState, SpecimenPreview } from 'strategl';
+import type { EngineStats, RenderBackendState, SpecimenPreview } from 'strategl';
 import type { WorkbenchObservation } from '../src/observations.js';
 
 type Frame = Extract<WorkbenchObservation, { type: 'frame' }>;
 type Scene = Extract<WorkbenchObservation, { type: 'scene' }>;
 
 interface AppTrace {
+  readStats?: () => EngineStats;
   frames: Frame[];
   states: RenderBackendState[];
   scene: Scene | null;
@@ -40,6 +41,9 @@ function observeApp(): void {
   window.appTrace = trace;
   window.__observeWorkbench = (event) => {
     switch (event.type) {
+      case 'mount':
+        trace.readStats = event.readStats;
+        break;
       case 'frame':
         trace.frames.push(event);
         break;
@@ -166,11 +170,17 @@ export async function openApp(page: Page, query = ''): Promise<void> {
 }
 
 export async function waitIdle(page: Page): Promise<void> {
-  await expect
-    .poll(() => page.evaluate(() => window.appTrace.frames.at(-1)?.stats.state))
-    .toBe('ready');
-  await expect(page.getByText(/^IDLE\s*0 FPS$/i).first()).toBeVisible();
   await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  const hud = page.getByRole('button', { name: 'Performance and state' });
+  // The HUD can still show the previous idle frame after a camera command.
+  await expect
+    .poll(() =>
+      hud.evaluate((button) => {
+        const stats = window.appTrace.readStats?.();
+        return stats?.idle && stats.frameId > 0 && button.textContent?.trim() === 'IDLE 0 FPS';
+      }),
+    )
+    .toBe(true);
   await checkGL(page);
 }
 

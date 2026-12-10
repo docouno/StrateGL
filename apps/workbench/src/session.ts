@@ -43,6 +43,7 @@ export function openSession(
   });
   const canvas = host.querySelector('canvas')!;
   const surface = canvas.parentElement!;
+  window.__observeWorkbench?.({ type: 'mount', readStats: () => engine.getStats() });
   hud.attach(engine, host);
   onState(engine.getStats().state);
   observeScene(initial.scene, prepared.placed);

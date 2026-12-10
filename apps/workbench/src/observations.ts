@@ -9,6 +9,7 @@ import type {
 import type { ScenePreset } from './settings.js';
 
 export type WorkbenchObservation =
+  | { type: 'mount'; readStats: () => EngineStats }
   | {
       type: 'scene';
       preset: ScenePreset;
