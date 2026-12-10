@@ -1,10 +1,12 @@
 # Hardware benchmark
 
-Run this gate on the reference laptop with its integrated GPU active and its display set to a known refresh rate. Run `make setup` in the checkout to measure. The Make target builds the Workbench, then runs the Playwright client in the pinned container. The visible Chromium window and GPU belong to the laptop. Linux Docker host networking provides access to its loopback debugging port.
+Run `make setup` on the machine you want to measure. Desktop and laptop GPUs, integrated or discrete, use the same thresholds. A passing result applies to the recorded machine and display settings. Use the same setup for before-and-after comparisons.
+
+The Make target builds the Workbench and runs the Playwright client in the pinned container. The visible Chromium window uses the host GPU. Linux Docker host networking provides access to Chromium's loopback debugging port.
 
 ## Prepare the display and Chromium
 
-Set the display scaling for DPR 2 and allow room for a 1280 × 720 CSS content area plus window borders. Keep display synchronization enabled, choose a fixed display mode, and keep the laptop's power settings stable. Start a dedicated Chromium with an empty profile on a free loopback port. Run this command in a separate terminal at the repository root, substituting the name of the installed Chromium executable as needed.
+Set the display scaling for DPR 2 and allow room for a 1280 × 720 CSS content area plus window borders. Keep display synchronization enabled, choose a fixed display mode and refresh rate, and keep power settings stable. Start a dedicated Chromium with an empty profile on a free loopback port. Run this command in a separate terminal at the repository root, substituting the name of the installed Chromium executable as needed.
 
 ```sh
 run_dir=".artifacts/8-visual-workbench-and-benchmarks"
@@ -19,15 +21,13 @@ Open `chrome://gpu` in this dedicated instance. Check WebGL hardware acceleratio
 
 ## Record the operator profile
 
-Create `.artifacts/8-visual-workbench-and-benchmarks/operator.json` before the run. Replace the example text and refresh rate with measurements from this machine. Set `deviceClass` to `"other"` on a desktop and `adapterClass` to `"other"` when a discrete GPU is active. A diagnostic profile can set `refreshHz` to `null` when the display has no known refresh rate. Keep `hardwareAccelerationConfirmed` false until the browser's hardware acceleration and active adapter are confirmed.
+Create `.artifacts/8-visual-workbench-and-benchmarks/operator.json` before the run. Replace the example text and refresh rate with this machine's details. Record the GPU that actually renders the scene. A diagnostic profile can set `refreshHz` to `null` when the display has no known refresh rate. Keep `hardwareAccelerationConfirmed` false until the browser's hardware acceleration and active adapter are confirmed.
 
 ```json
 {
-  "machine": "Laptop model",
+  "machine": "Machine model or workstation identifier",
   "cpu": "CPU model",
-  "integratedGpu": "Integrated GPU model",
-  "deviceClass": "laptop",
-  "adapterClass": "integrated",
+  "gpu": "Active GPU model",
   "hardwareAccelerationConfirmed": false,
   "expectedRenderer": "Exact renderer string",
   "displayMode": "2560 x 1600 at 200% scale",
@@ -44,7 +44,7 @@ make benchmark-workbench cdp=http://127.0.0.1:9222 \
 
 Keep the measurement window in the foreground until it closes. The command creates an isolated browser context, sizes the real window, serves the production build and clicks **Run benchmark**. **Cancel benchmark** ends the run and preserves completed samples. If the hardware and measurements qualify for evaluation, the CLI asks whether the initial physical mode and refresh rate persisted throughout the measurement. Answer `yes` or `no` in the terminal after observing the run. A reported change invalidates the run. EOF, an unattended run, or no answer within two minutes leaves the report unverified. A software diagnostic finishes without a prompt. If the browser never finishes, the CLI requests cancellation at 90 minutes and collects the partial report when the tab responds. Each invocation writes a fresh `report.json` in the printed directory under `.artifacts/8-visual-workbench-and-benchmarks/benchmark/`.
 
-- `pass` requires a confirmed laptop iGPU, matching unmasked renderer, DPR 2, 1280 × 720 CSS viewport, 2560 × 1440 drawing buffer, post-run display confirmation and all numeric gates. Only `pass` exits with status zero.
+- `pass` requires hardware acceleration on the recorded GPU, a matching unmasked renderer, DPR 2, a 1280 × 720 CSS viewport, a 2560 × 1440 drawing buffer, post-run display confirmation and all numeric gates. Only `pass` exits with status zero.
 - `fail` identifies measured thresholds missed on qualified hardware. All three fresh 10k warm initializations must take less than 150 ms. Each of five 120-command trajectories must independently reach a nearest-rank p95 of at most 16.6 ms on the raw submission intervals.
 - `unverified` preserves diagnostic measurements from a different or unconfirmed environment. `invalid` records interrupted runs, runtime faults and missing samples.
 

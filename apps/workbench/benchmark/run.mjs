@@ -68,7 +68,7 @@ async function prepareWindow(page) {
 
 async function readProfile(path) {
   const json = JSON.parse(await readFile(path, 'utf8'));
-  const strings = ['machine', 'cpu', 'integratedGpu', 'displayMode', 'expectedRenderer'];
+  const strings = ['machine', 'cpu', 'gpu', 'displayMode', 'expectedRenderer'];
   const profile = {};
   for (const key of strings) {
     if (typeof json[key] !== 'string') {
@@ -77,19 +77,13 @@ async function readProfile(path) {
     profile[key] = json[key].trim();
   }
   if (
-    !['laptop', 'other'].includes(json.deviceClass) ||
-    !['integrated', 'other'].includes(json.adapterClass) ||
     typeof json.hardwareAccelerationConfirmed !== 'boolean' ||
     (json.refreshHz !== null && (!Number.isFinite(json.refreshHz) || json.refreshHz <= 0))
   ) {
-    throw new Error(
-      'Invalid deviceClass, adapterClass, hardwareAccelerationConfirmed or refreshHz in the operator profile.',
-    );
+    throw new Error('Invalid hardwareAccelerationConfirmed or refreshHz in the operator profile.');
   }
   return {
     ...profile,
-    deviceClass: json.deviceClass,
-    adapterClass: json.adapterClass,
     hardwareAccelerationConfirmed: json.hardwareAccelerationConfirmed,
     refreshHz: json.refreshHz,
   };

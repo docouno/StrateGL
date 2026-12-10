@@ -98,9 +98,7 @@ export interface BenchmarkReport {
 export interface HardwareProfile {
   machine: string;
   cpu: string;
-  integratedGpu: string;
-  deviceClass: 'laptop' | 'other';
-  adapterClass: 'integrated' | 'other';
+  gpu: string;
   hardwareAccelerationConfirmed: boolean;
   expectedRenderer: string;
   displayMode: string;
@@ -206,13 +204,11 @@ export function evaluateHardware(
     qualifications.push('Active hardware renderer identity could not be verified');
   }
   if (
-    operator.deviceClass !== 'laptop' ||
-    operator.adapterClass !== 'integrated' ||
     operator.hardwareAccelerationConfirmed !== true ||
     ![
       operator.machine,
       operator.cpu,
-      operator.integratedGpu,
+      operator.gpu,
       operator.displayMode,
       operator.buildSha,
       operator.browserVersion,
@@ -222,7 +218,7 @@ export function evaluateHardware(
     !Number.isFinite(operator.refreshHz) ||
     operator.refreshHz <= 0
   ) {
-    qualifications.push('Reference laptop, integrated GPU or display profile is unconfirmed');
+    qualifications.push('Hardware acceleration, machine, display or build profile is unconfirmed');
   }
   if (qualifications.length) {
     return { status: 'unverified', reasons: qualifications, gates };

@@ -10,16 +10,14 @@ import {
   type HardwareProfile,
 } from './benchmark-report.js';
 
-const renderer = 'ANGLE (Intel, Intel Iris Xe Graphics)';
-const laptop: HardwareProfile = {
-  machine: 'Test notebook',
-  cpu: 'Test mobile CPU',
-  integratedGpu: 'Iris Xe',
-  deviceClass: 'laptop',
-  adapterClass: 'integrated',
+const renderer = 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3070)';
+const workstation: HardwareProfile = {
+  machine: 'Desktop workstation',
+  cpu: 'Desktop CPU',
+  gpu: 'GeForce RTX 3070',
   hardwareAccelerationConfirmed: true,
   expectedRenderer: renderer,
-  displayMode: 'Internal panel',
+  displayMode: '2560 x 1440 at 200% scale',
   refreshHz: 120,
   browserVersion: 'Chromium',
   os: 'Linux',
@@ -76,18 +74,27 @@ function diagnostic(): BenchmarkReport {
   };
 }
 
-it('gates each trajectory and every fresh warm initialization on unrounded measurements', () => {
+it('gates each trajectory and warm initialization on a discrete GPU using unrounded measurements', () => {
   const report = diagnostic();
-  expect(evaluateHardware(report, laptop).status).toBe('pass');
+  expect(evaluateHardware(report, workstation).status).toBe('pass');
   for (const sample of report.trajectories[1]!.samples) {
     sample.submissionIntervalMs = 16.61;
   }
-  expect(evaluateHardware(report, laptop)).toMatchObject({
+  expect(evaluateHardware(report, workstation)).toMatchObject({
     status: 'fail',
     reasons: [expect.stringContaining('isometric-zoom')],
   });
   report.warmInit[2]!.warmInitMs = 150;
-  expect(evaluateHardware(report, laptop).reasons).toHaveLength(2);
+  expect(evaluateHardware(report, workstation).reasons).toHaveLength(2);
+});
+
+it('accepts a measured integrated GPU under the same thresholds', () => {
+  const report = diagnostic();
+  const expectedRenderer = 'ANGLE (Intel, Intel Iris Xe Graphics)';
+  report.environment.renderer = expectedRenderer;
+  expect(
+    evaluateHardware(report, { ...workstation, gpu: 'Iris Xe', expectedRenderer }).status,
+  ).toBe('pass');
 });
 
 it.each<[string, (r: BenchmarkReport) => void]>([
@@ -118,22 +125,22 @@ it.each<[string, (r: BenchmarkReport) => void]>([
 ])('rejects invalid measurements: %s', (_name, mutate) => {
   const report = diagnostic();
   mutate(report);
-  expect(evaluateHardware(report, laptop).status).toBe('invalid');
+  expect(evaluateHardware(report, workstation).status).toBe('invalid');
 });
 
 it.each<[string, Partial<BenchmarkReport['environment']>, Partial<HardwareProfile>]>([
   ['low DPR', { dpr: 1 }, {}],
   ['clamped buffer', { backingWidth: 2559 }, {}],
   ['wrong adapter', {}, { expectedRenderer: 'Another GPU' }],
-  ['discrete laptop GPU', {}, { adapterClass: 'other' }],
+  ['missing GPU model', {}, { gpu: ' ' }],
   ['unconfirmed acceleration', {}, { hardwareAccelerationConfirmed: false }],
-  ['desktop', {}, { deviceClass: 'other' }],
+  ['unknown refresh rate', {}, { refreshHz: null }],
   ['software', { renderer: 'ANGLE SwiftShader' }, { expectedRenderer: 'ANGLE SwiftShader' }],
   ['unknown', { renderer: null }, {}],
 ])('records unqualified hardware: %s', (_name, environment, operator) => {
   const report = diagnostic();
   Object.assign(report.environment, environment);
-  expect(evaluateHardware(report, { ...laptop, ...operator }).status).toBe('unverified');
+  expect(evaluateHardware(report, { ...workstation, ...operator }).status).toBe('unverified');
 });
 
 async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stalled') {
