@@ -250,39 +250,36 @@ export function readGeometryColumns<T extends GroundColumns | SectionColumns | P
   return views as T;
 }
 
-function encode<S extends Schema>(schema: S, rows: readonly Row<S>[]): Columns<S> {
-  const fields = Object.entries(schema);
-  const rowBytes = fields.reduce((sum, [, type]) => sum + columnTypes[type].BYTES_PER_ELEMENT, 0);
-  const buffer = new ArrayBuffer(rows.length * rowBytes);
-  let offset = 0;
-  return Object.fromEntries(
-    fields.map(([key, type]) => {
-      const View = columnTypes[type];
+function encoder<S extends Schema>(schema: S) {
+  const fields = Object.entries(schema).map(([key, type]) => ({ key, View: columnTypes[type] }));
+  const rowBytes = fields.reduce((sum, { View }) => sum + View.BYTES_PER_ELEMENT, 0);
+  return (rows: readonly Row<S>[]): Columns<S> => {
+    const buffer = new ArrayBuffer(rows.length * rowBytes);
+    const columns: Record<string, ArrayBufferView> = {};
+    let offset = 0;
+    for (const { key, View } of fields) {
       const column = new View(buffer, offset, rows.length);
-      offset += rows.length * View.BYTES_PER_ELEMENT;
+      offset += column.byteLength;
       for (let row = 0; row < rows.length; row++) {
         column[row] = rows[row]![key]!;
       }
-      return [key, column];
-    }),
-  ) as Columns<S>;
+      columns[key] = column;
+    }
+    return columns as Columns<S>;
+  };
 }
 
-export function objectColumns(rows: ObjectRow[]): ObjectColumns {
-  return encode(objectSchema, rows);
-}
-
-export function groundColumns(rows: GroundRow[]): GroundColumns {
-  return encode(groundSchema, rows);
-}
-
-export function sectionColumns(rows: SectionRow[]): SectionColumns {
-  return encode(sectionSchema, rows);
-}
+export const objectColumns: (rows: ObjectRow[]) => ObjectColumns =
+  /* @__PURE__ */ encoder(objectSchema);
+export const groundColumns: (rows: GroundRow[]) => GroundColumns =
+  /* @__PURE__ */ encoder(groundSchema);
+export const sectionColumns: (rows: SectionRow[]) => SectionColumns =
+  /* @__PURE__ */ encoder(sectionSchema);
+const encodeSpans = /* @__PURE__ */ encoder(spanSchema);
 
 export function pathSpanColumns(
   offsets: Uint32Array<ArrayBuffer>,
   rows: PathSpanRow[],
 ): PathSpanColumns {
-  return { offsets, ...encode(spanSchema, rows) };
+  return { offsets, ...encodeSpans(rows) };
 }

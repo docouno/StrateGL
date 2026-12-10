@@ -10,7 +10,7 @@ import {
   groundAxisRange,
   local,
   positiveEnd,
-  slices,
+  forEachSlice,
 } from './grid.js';
 import type { EdgeEnd, Node, PlacedScene, Port } from './model.js';
 import { packPathSpans, pathParameter, preparePath, type PathSegment } from './path.js';
@@ -84,11 +84,16 @@ export function packScene(
   const origin = scene.origin;
   checkOrigin(origin);
   const index = indexScene(scene);
-  const drafts = new Map<string, DraftChunk>();
+  const drafts: DraftChunk[] = [];
+  const columns = new Map<number, Map<number, DraftChunk>>();
 
   function chunkAt(cellU: number, cellV: number): DraftChunk {
-    const key = `${cellU},${cellV}`;
-    let chunk = drafts.get(key);
+    let column = columns.get(cellU);
+    if (!column) {
+      column = new Map();
+      columns.set(cellU, column);
+    }
+    let chunk = column.get(cellV);
     if (!chunk) {
       chunk = {
         cellU,
@@ -101,7 +106,8 @@ export function packScene(
         corridors: [],
         edges: [],
       };
-      drafts.set(key, chunk);
+      column.set(cellV, chunk);
+      drafts.push(chunk);
     }
     return chunk;
   }
@@ -216,7 +222,7 @@ export function packScene(
   }));
 
   checkChunkCount((add) => {
-    for (const c of drafts.values()) {
+    for (const c of drafts) {
       add(c.cellU, c.cellU + 1, c.cellV, c.cellV + 1);
     }
     for (const { us, vs } of ground) {
@@ -235,22 +241,22 @@ export function packScene(
 
   ground.forEach(({ us, vs }, fragmentIndex) => {
     const f = fragments[fragmentIndex]!;
-    for (const u of slices(us)) {
-      for (const v of slices(vs)) {
-        const chunk = chunkAt(u.index, v.index);
+    forEachSlice(us, false, (cellU, loU, hiU) => {
+      forEachSlice(vs, false, (cellV, loV, hiV) => {
+        const chunk = chunkAt(cellU, cellV);
         const ou = chunk.origin[0]!;
         const ov = chunk.origin[1]!;
-        const minU = local(u.lo, ou);
-        const minV = local(v.lo, ov);
-        const maxU = local(u.hi, ou);
-        const maxV = local(v.hi, ov);
+        const minU = local(loU, ou);
+        const minV = local(loV, ov);
+        const maxU = local(hiU, ou);
+        const maxV = local(hiV, ov);
         chunk.ground.push({ fragmentIndex, minU, minV, maxU, maxV });
         for (const bounds of [chunk.bounds, f.bounds]) {
-          include(bounds, Math.min(u.lo, ou + minU), Math.min(v.lo, ov + minV), 0);
-          include(bounds, Math.max(u.hi, ou + maxU), Math.max(v.hi, ov + maxV), 0);
+          include(bounds, Math.min(loU, ou + minU), Math.min(loV, ov + minV), 0);
+          include(bounds, Math.max(hiU, ou + maxU), Math.max(hiV, ov + maxV), 0);
         }
-      }
-    }
+      });
+    });
     for (const port of f.ports) {
       const owner = chunkAt(us.first, vs.first);
       include(owner.bounds, f.u + port.u, f.v + port.v, port.z);
@@ -275,10 +281,10 @@ export function packScene(
     for (const { horizontal, fixed, fixedCell, range, reverse } of segments) {
       const sourceStart = reverse ? range.max : range.min;
       const sourceEnd = reverse ? range.min : range.max;
-      for (const part of slices(range, reverse)) {
-        const chunk = horizontal ? chunkAt(part.index, fixedCell) : chunkAt(fixedCell, part.index);
-        const start = reverse ? part.hi : part.lo;
-        const end = reverse ? part.lo : part.hi;
+      forEachSlice(range, reverse, (cell, lo, hi) => {
+        const chunk = horizontal ? chunkAt(cell, fixedCell) : chunkAt(fixedCell, cell);
+        const start = reverse ? hi : lo;
+        const end = reverse ? lo : hi;
         const t0 = pathParameter(sourceStart, sourceEnd, start);
         const t1 = pathParameter(sourceStart, sourceEnd, end);
         if (!(0 <= t0 && t0 < t1 && t1 <= 1)) {
@@ -287,7 +293,7 @@ export function packScene(
         chunk[kind].push({ pathIndex, spanIndex, t0, t1 });
         include(chunk.bounds, horizontal ? start : fixed, horizontal ? fixed : start, 0);
         include(chunk.bounds, horizontal ? end : fixed, horizontal ? fixed : end, 0);
-      }
+      });
       spanIndex++;
     }
   }
@@ -299,7 +305,7 @@ export function packScene(
   const emptyObjects = objectColumns([]);
   const emptyGround = groundColumns([]);
   const emptySections = sectionColumns([]);
-  const chunks: Chunk[] = Array.from(drafts.values())
+  const chunks: Chunk[] = drafts
     .sort((a, b) => a.cellU - b.cellU || a.cellV - b.cellV)
     .map((c) => ({
       cellU: c.cellU,

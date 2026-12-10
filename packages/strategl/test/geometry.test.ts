@@ -231,7 +231,7 @@ it('preserves a path section too short for rounded local endpoints', () => {
 
 it('rejects impossible chunk counts before enumerating ground or path slices', () => {
   const s = sampleScene();
-  const enumerate = vi.spyOn(grid, 'slices').mockImplementation(() => {
+  const enumerate = vi.spyOn(grid, 'forEachSlice').mockImplementation(() => {
     throw new Error('Started enumeration');
   });
   expect(() =>
@@ -281,7 +281,7 @@ it('includes the decoded height of a port on the upper edge in the owner and fra
 
 it('checks the total sections of a whole path before expanding any ground or path', () => {
   const s = sampleScene();
-  const enumerate = vi.spyOn(grid, 'slices').mockImplementation(() => {
+  const enumerate = vi.spyOn(grid, 'forEachSlice').mockImplementation(() => {
     throw new Error('Started enumeration');
   });
   const points = [
@@ -313,7 +313,7 @@ it('checks the total sections of a whole path before expanding any ground or pat
 
 it('counts distinct chunk owners when several valid ranges could overflow the output array', () => {
   const s = sampleScene();
-  const enumerate = vi.spyOn(grid, 'slices').mockImplementation(() => {
+  const enumerate = vi.spyOn(grid, 'forEachSlice').mockImplementation(() => {
     throw new Error('Started enumeration');
   });
   const half = 2 ** 35;

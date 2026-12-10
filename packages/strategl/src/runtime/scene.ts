@@ -9,7 +9,6 @@ import {
   checkRevision,
   prepareAtlas,
   prepareTemplate,
-  readChunk,
   validateChunk,
   type ChunkData,
 } from '../render/descriptors.js';
@@ -117,10 +116,9 @@ export function prepareScene(
   templates.set(SCENE_BOX, prepareTemplate(unitBoxTemplate()));
   const atlas = prepareAtlas(world.atlas);
   function register(id: string, chunk: RenderChunk, overlay?: RenderOverlay): void {
-    const revision = chunk.geometryRevision;
-    checkRevision(revision);
-    const source = readChunk(chunk, revision);
-    const data = { source, bounds: validateChunk(source, templates, atlas) };
+    // Runtime pages and their arrays are private to this binding and its owned backend.
+    checkRevision(chunk.geometryRevision);
+    const data = { source: chunk, bounds: validateChunk(chunk, templates, atlas) };
     if (overlay) {
       checkRevision(overlay.revision);
       registrations.push({ id, chunk: data, overlay });
