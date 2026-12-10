@@ -27,7 +27,9 @@ function layoutAxis(measured: number, units: number): number {
   // Recover the physical layout coordinate from the Float32 SVG length.
   const measuredUnits = measured * units;
   const nearest = Math.round(measuredUnits);
-  return Math.abs(nearest - measuredUnits) <= measuredUnits * 2 ** -22 ? nearest : measuredUnits;
+  // A collapsed SVG viewport can report a tiny positive length.
+  const tolerance = Math.max(1, measuredUnits) * 2 ** -22;
+  return Math.abs(nearest - measuredUnits) <= tolerance ? nearest : measuredUnits;
 }
 
 /** Measure the engine-owned drawing area in local CSS pixels. */

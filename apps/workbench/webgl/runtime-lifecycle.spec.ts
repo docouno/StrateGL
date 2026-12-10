@@ -273,6 +273,55 @@ for (const visibility of ['hidden', 'auto'] as const) {
   });
 }
 
+for (const axis of ['width', 'height'] as const) {
+  test(`stays idle when a collapsed SVG ${axis} reports a tiny positive length`, async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    await page.evaluate(() => {
+      const { layout, mount, scene } = window.runtimeLab;
+      mount({ scene: layout.packScene(scene()) });
+    });
+    await rendered(page);
+
+    const result = await page.evaluate(async (axis) => {
+      const { canvas, engine, gl, host, resetTrace, ticks, trace } = window.runtimeLab;
+      const length = host.querySelector('svg')![axis].baseVal;
+      const readLength = Object.getOwnPropertyDescriptor(SVGLength.prototype, 'value')!.get!;
+      Object.defineProperty(length, 'value', {
+        get() {
+          const value = readLength.call(length) as number;
+          return value === 0 ? Math.fround(1e-20) : value;
+        },
+      });
+      const snapshot = () => ({
+        frameId: engine.getStats().frameId,
+        idle: engine.getStats().idle,
+        backing: [gl.drawingBufferWidth, gl.drawingBufferHeight],
+      });
+      const before = snapshot();
+      host.style[axis] = '0px';
+      await ticks(8);
+      const collapsed = snapshot();
+      const cssSize = canvas.getBoundingClientRect()[axis];
+      resetTrace();
+      engine.setTheme('light');
+      await ticks(4);
+      const updated = snapshot();
+      const hiddenRequests = trace.requests;
+      host.style.removeProperty(axis);
+      await ticks(8);
+      return { before, collapsed, cssSize, updated, hiddenRequests, revealed: snapshot() };
+    }, axis);
+
+    expect(result.cssSize).toBe(0);
+    expect(result.collapsed).toEqual(result.before);
+    expect(result.updated).toEqual(result.before);
+    expect(result.hiddenRequests).toBe(0);
+    expect(result.revealed).toEqual({ ...result.before, frameId: result.before.frameId + 1 });
+  });
+}
+
 test('uses the new CSS size in the first frame after a theme update and resize', async ({
   page,
 }) => {
