@@ -17,6 +17,7 @@ test.describe('hardware viewport', () => {
     const app = await openBenchmarkFrame(page, 'https://workbench.test/?drawer=controls', {
       width: 1280,
       height: 720,
+      dpr: 2,
     });
     await expect(app.getByText('IDLE 0 FPS', { exact: true })).toBeVisible();
     const canvas = app.locator('canvas');
@@ -37,6 +38,24 @@ test.describe('hardware viewport', () => {
     await expect.poll(readSize).toEqual([1280, 720, 1280, 720, 2, 2560, 1440]);
     await page.setViewportSize({ width: 1018, height: 657 });
     await expect.poll(readSize).toEqual([1018, 657, 1018, 657, 2, 2036, 1314]);
+  });
+});
+
+test.describe('hardware display capacity', () => {
+  test.use({
+    viewport: { width: 1280, height: 720 },
+    screen: { width: 800, height: 450 },
+    deviceScaleFactor: 2,
+  });
+
+  test('rejects an oversized window before loading the production scene', async ({ page }) => {
+    const url = 'https://workbench.test/?drawer=controls';
+    const requests: string[] = [];
+    page.on('request', (request) => requests.push(request.url()));
+    await expect(
+      openBenchmarkFrame(page, url, { width: 1280, height: 720, dpr: 2 }),
+    ).rejects.toThrow('800 × 450 CSS at DPR 2');
+    expect(requests).not.toContain(url);
   });
 });
 

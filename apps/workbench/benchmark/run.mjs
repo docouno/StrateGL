@@ -9,11 +9,7 @@ import {
   openBenchmarkFrame,
   waitForReport,
 } from './driver.ts';
-import {
-  evaluateHardware,
-  hardwareViewport,
-  matchesHardwareViewport,
-} from '../src/benchmark-report.ts';
+import { evaluateHardware, hardwareViewport } from '../src/benchmark-report.ts';
 
 const [profilePath, outputPath] = argv.slice(2);
 const workbenchOrigin = 'https://workbench.test';
@@ -60,22 +56,6 @@ async function serveBuild(route) {
     failures.add(`Failed to serve ${file}: ${error.message}`);
     await route.abort().catch(() => {});
   }
-}
-
-async function prepareWindow(page) {
-  const { width, height } = hardwareViewport;
-  const session = await page.context().newCDPSession(page);
-  try {
-    // Playwright otherwise keeps document.hasFocus() true even after the operator switches windows.
-    await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
-    const { windowId } = await session.send('Browser.getWindowForTarget');
-    // Some compositors refuse programmatic resizing. The visible frame and
-    // framebuffer preflight below also work in a larger or fullscreen window.
-    await session.send('Browser.setContentsSize', { windowId, width, height }).catch(() => {});
-  } finally {
-    await session.detach();
-  }
-  await page.bringToFront();
 }
 
 async function readProfile(path) {
@@ -149,29 +129,12 @@ async function run() {
     }
   });
   page.on('requestfailed', (request) => failures.add(`Failed request: ${request.url()}`));
-  await prepareWindow(page);
   app = await openBenchmarkFrame(
     page,
     workbenchOrigin + '/?scene=prisms-100&drawer=controls',
     hardwareViewport,
+    process.stdin.isTTY ? 120_000 : 5000,
   );
-  await app.getByText('IDLE 0 FPS', { exact: true }).waitFor({ timeout: 30_000 });
-  const viewport = await app.locator('canvas').evaluate((canvas) => {
-    const rect = canvas.getBoundingClientRect();
-    const gl = canvas.getContext('webgl2');
-    return {
-      width: rect.width,
-      height: rect.height,
-      dpr: devicePixelRatio,
-      backingWidth: gl?.drawingBufferWidth,
-      backingHeight: gl?.drawingBufferHeight,
-    };
-  });
-  if (!matchesHardwareViewport(viewport)) {
-    throw new Error(
-      `Hardware viewport preflight failed: ${JSON.stringify(viewport)}. Expected 1280 × 720 CSS and 2560 × 1440 drawing buffer at DPR 2.`,
-    );
-  }
   operator.os = await page.evaluate(async () => {
     const platform = await navigator.userAgentData?.getHighEntropyValues([
       'platform',

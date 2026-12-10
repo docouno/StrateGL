@@ -130,6 +130,7 @@ it.each<[string, (r: BenchmarkReport) => void]>([
 
 it.each<[string, Partial<BenchmarkReport['environment']>, Partial<HardwareProfile>]>([
   ['low DPR', { dpr: 1 }, {}],
+  ['window larger than the display', { screenWidth: 800, screenHeight: 450 }, {}],
   ['clamped buffer', { backingWidth: 2559 }, {}],
   ['wrong adapter', {}, { expectedRenderer: 'Another GPU' }],
   ['missing GPU model', {}, { gpu: ' ' }],

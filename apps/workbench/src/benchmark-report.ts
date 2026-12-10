@@ -73,14 +73,11 @@ export interface BenchmarkEnvironment {
 
 export const hardwareViewport = { width: 1280, height: 720, dpr: 2 } as const;
 
-export function matchesHardwareViewport(
-  observed: Pick<
-    BenchmarkEnvironment,
-    'width' | 'height' | 'dpr' | 'backingWidth' | 'backingHeight'
-  >,
-): boolean {
+function matchesHardwareViewport(observed: BenchmarkEnvironment): boolean {
   const { width, height, dpr } = hardwareViewport;
   return (
+    observed.screenWidth >= width &&
+    observed.screenHeight >= height &&
     observed.width === width &&
     observed.height === height &&
     observed.dpr === dpr &&
@@ -202,7 +199,7 @@ export function evaluateHardware(
   const qualifications: string[] = [];
   if (!matchesHardwareViewport(environment)) {
     qualifications.push(
-      'Expected a 1280 × 720 CSS viewport and a 2560 × 1440 drawing buffer at DPR 2',
+      'Expected a display that fits a 1280 × 720 CSS viewport and a 2560 × 1440 drawing buffer at DPR 2',
     );
   }
   const renderer = environment.renderer?.trim();
