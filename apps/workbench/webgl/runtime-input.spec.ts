@@ -359,7 +359,7 @@ test('delivers a waiting plan tap when onFrame replaces the WorldPack', async ({
   expect(await selection(page)).toEqual(['test-0']);
 });
 
-for (const timing of ['during release', 'from onFrame'] as const) {
+for (const timing of ['during press', 'during release', 'from onFrame'] as const) {
   test(`preserves an isometric tap through a resize ${timing}`, async ({ page }) => {
     await runtimePage(page);
     await page.evaluate((timing) => {
@@ -385,12 +385,15 @@ for (const timing of ['during release', 'from onFrame'] as const) {
       });
       const { minU, maxU, minV, maxV } = engine.interaction.getTarget('node-0')!.bounds;
       engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 150 }, 0);
+      if (timing === 'during press') {
+        window.addEventListener('pointerdown', resize, { capture: true, once: true });
+      }
       window.addEventListener(
         'pointerup',
         () => {
           if (timing === 'during release') {
             resize();
-          } else {
+          } else if (timing === 'from onFrame') {
             resizeNextFrame = true;
           }
           engine.setWorldPack(api.Prisms);
@@ -401,6 +404,11 @@ for (const timing of ['during release', 'from onFrame'] as const) {
     await rendered(page);
     await page.mouse.move(172, 80);
     await page.mouse.down();
+    if (timing === 'during press') {
+      await expect
+        .poll(() => page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth))
+        .toBe(200);
+    }
     await page.mouse.move(175, 80);
     await page.mouse.up();
     await expect.poll(() => selection(page)).toEqual(['node-0']);

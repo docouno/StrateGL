@@ -386,7 +386,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     readBounds(bounds, next);
     active();
-    validateIsometricFitBounds(next);
+    if (camera.mode === 'isometric') {
+      validateIsometricFitBounds(next);
+    }
     fit = { bounds: next, options, automatic: false };
     if (confirmSurfaceSize(true)) {
       applyFit();
@@ -413,7 +415,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     if (deferredSurfaceFrame) {
       deferredSurfaceFrame = false;
-      // Complete the RAF that waited for layout in this rendering opportunity.
+      // Complete the RAF that waited for the settled size.
       frame(clock.now());
     } else if (wasAwaiting && frameQueued) {
       invalidate();
@@ -753,6 +755,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setViewMode(mode) {
       active();
+      if (mode === 'isometric' && fit?.bounds) {
+        validateIsometricFitBounds(fit.bounds);
+      }
       camera.setViewMode(mode);
     },
     setTheme(next, mono = false) {

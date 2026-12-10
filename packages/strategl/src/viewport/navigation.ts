@@ -113,8 +113,12 @@ export function attachNavigation(
     if (!dragging) {
       startX = panX = x;
       startY = panY = y;
-      tapScaleX = camera.widthCss / rect.width;
-      tapScaleY = camera.heightCss / rect.height;
+      const { offsetWidth, offsetHeight } = surface;
+      tapScaleX =
+        (offsetWidth === Math.round(camera.widthCss) ? camera.widthCss : offsetWidth) / rect.width;
+      tapScaleY =
+        (offsetHeight === Math.round(camera.heightCss) ? camera.heightCss : offsetHeight) /
+        rect.height;
     }
     // Focus handlers may synchronously redirect focus or dispose the adapter.
     surface.focus({ preventScroll: true });

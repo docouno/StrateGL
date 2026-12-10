@@ -1,12 +1,23 @@
-function matchesLayoutSize(cssSize: string, observed: number, offset: number): boolean {
+function matchesLayoutSize(
+  cssSize: string,
+  observed: number,
+  offset: number,
+  tolerance: number,
+): boolean {
   if (observed === 0 && offset === 0) {
     return true;
   }
-  // CSSOM may round its serialization to six significant digits.
-  return (
-    cssSize.endsWith('px') &&
-    Math.abs(Number.parseFloat(cssSize) - observed) <= Math.max(1, observed) * 5e-6
-  );
+  return cssSize.endsWith('px') && Math.abs(Number.parseFloat(cssSize) - observed) <= tolerance;
+}
+
+function layoutTolerance(size: number, zoom: number): number {
+  // CSSOM serialization and the observer's unzoomed layout use different rounding.
+  return Math.max(1, size) * 5e-6 + (zoom === 1 ? 0 : 1 / (32 * Math.min(1, zoom)));
+}
+
+function ambiguousDevicePixels(cssSize: string, tolerance: number, dpr: number): boolean {
+  const size = Number.parseFloat(cssSize);
+  return Math.round((size - tolerance) * dpr) !== Math.round((size + tolerance) * dpr);
 }
 
 /** Observe the physical CSS border box, independently of visual transforms. */
@@ -24,6 +35,12 @@ export function observeSurfaceSize(
   let observedBoxWidth = 0;
   let observedBoxHeight = 0;
   let observationMatchesLayout = false;
+  let observedDpr = 1;
+  let observedZoom = 1;
+  let needsFreshFitSize = false;
+  let backingSizeAmbiguous = false;
+  let measurementTask: number | null = null;
+  let publishingSize = false;
   const path: Node[] = [];
 
   function observeBox(): void {
@@ -33,21 +50,35 @@ export function observeSurfaceSize(
   }
 
   function sizeIsCurrent(forFit = false): boolean {
-    if (awaitingObservation || signal.aborted) {
+    if (awaitingObservation || measurementTask !== null || signal.aborted) {
       return false;
     }
     if (
       observationMatchesLayout &&
       style.width === observedWidth &&
       style.height === observedHeight &&
-      (!forFit ||
-        (Math.max(observedBoxWidth, observedBoxHeight) < 10_000 &&
-          (surface.currentCSSZoom ?? 1) === 1))
+      (view.devicePixelRatio || 1) === observedDpr &&
+      (surface.currentCSSZoom ?? 1) === observedZoom &&
+      (!forFit || !needsFreshFitSize) &&
+      (!backingSizeAmbiguous || publishingSize)
     ) {
       return true;
     }
     observeBox();
     return false;
+  }
+
+  function publishSize(): void {
+    measurementTask = null;
+    if (signal.aborted) {
+      return;
+    }
+    publishingSize = true;
+    try {
+      resize(observedBoxWidth, observedBoxHeight);
+    } finally {
+      publishingSize = false;
+    }
   }
 
   function parent(node: Node): Node | null {
@@ -145,10 +176,22 @@ export function observeSurfaceSize(
     observedBoxHeight = horizontal ? size.blockSize : size.inlineSize;
     observedWidth = style.width;
     observedHeight = style.height;
+    observedDpr = view.devicePixelRatio || 1;
+    observedZoom = surface.currentCSSZoom ?? 1;
+    const widthTolerance = layoutTolerance(observedBoxWidth, observedZoom);
+    const heightTolerance = layoutTolerance(observedBoxHeight, observedZoom);
     observationMatchesLayout =
-      matchesLayoutSize(observedWidth, observedBoxWidth, surface.offsetWidth) &&
-      matchesLayoutSize(observedHeight, observedBoxHeight, surface.offsetHeight);
-    resize(observedBoxWidth, observedBoxHeight);
+      matchesLayoutSize(observedWidth, observedBoxWidth, surface.offsetWidth, widthTolerance) &&
+      matchesLayoutSize(observedHeight, observedBoxHeight, surface.offsetHeight, heightTolerance);
+    needsFreshFitSize =
+      Math.max(observedBoxWidth, observedBoxHeight) >= 10_000 || observedZoom !== 1;
+    backingSizeAmbiguous =
+      needsFreshFitSize &&
+      (ambiguousDevicePixels(observedWidth, widthTolerance, observedDpr) ||
+        ambiguousDevicePixels(observedHeight, heightTolerance, observedDpr));
+    // Another observer may change layout during this delivery. Publish the last
+    // entry after the group completes, outside the browser's observer loop.
+    measurementTask ??= view.setTimeout(publishSize, 0);
   });
 
   // ResizeObserver compares logical sizes. A writing-mode change can swap
@@ -176,6 +219,10 @@ export function observeSurfaceSize(
     () => {
       boxes.disconnect();
       styles.disconnect();
+      if (measurementTask !== null) {
+        view.clearTimeout(measurementTask);
+        measurementTask = null;
+      }
     },
     { once: true },
   );

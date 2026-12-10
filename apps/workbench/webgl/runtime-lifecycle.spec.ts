@@ -245,6 +245,84 @@ test('a changing transform on a zoomed host leaves drawing available', async ({ 
   expect(result).toEqual({ frames: 1, width: 640 });
 });
 
+test('presents the first frame on a fractionally sized and zoomed host', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    Object.assign(lab.host.style, { zoom: '1.25', width: '301.231px', height: '109.764px' });
+    lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+  });
+  await rendered(page);
+  expect(
+    await page.evaluate(() => {
+      const { gl } = window.runtimeLab;
+      return [gl.drawingBufferWidth, gl.drawingBufferHeight];
+    }),
+  ).toEqual([301, 110]);
+});
+
+test('matches backing pixels on the first frame when zoom hides a fractional CSS resize', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const sizes = await page.evaluateHandle(() => {
+    const lab = window.runtimeLab;
+    Object.assign(lab.host.style, { zoom: '4', width: '3600.49609375px', height: '120px' });
+    const widths: number[] = [];
+    lab.mount({
+      scene: lab.layout.packScene(lab.scene()),
+      onFrame() {
+        widths.push(lab.gl.drawingBufferWidth);
+      },
+    });
+    return widths;
+  });
+  await rendered(page);
+  const before = await page.evaluate(() => {
+    const { engine, host } = window.runtimeLab;
+    const { frameId } = engine.getStats();
+    requestAnimationFrame(() => {
+      host.style.width = '3600.5px';
+    });
+    engine.setTheme('light');
+    return frameId;
+  });
+  await rendered(page, before);
+  expect(await sizes.evaluate((widths) => widths.slice(0, 2))).toEqual([3600, 3601]);
+});
+
+test('allows an onFrame resize without entering the browser observer delivery loop', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const active = await page.evaluateHandle(() => {
+    const lab = window.runtimeLab;
+    const errors: string[] = [];
+    window.addEventListener('error', ({ message }) => {
+      errors.push(message);
+    });
+    lab.mount({
+      scene: lab.layout.packScene(lab.scene()),
+      onFrame(id) {
+        if (id === 2) {
+          lab.host.style.height = '180px';
+        }
+      },
+    });
+    return errors;
+  });
+  await rendered(page);
+  await page.evaluate(() => {
+    const { host, engine } = window.runtimeLab;
+    requestAnimationFrame(() => {
+      host.style.width = '500px';
+    });
+    engine.setTheme('light');
+  });
+  await rendered(page, 2);
+  expect(await active.jsonValue()).toEqual([]);
+});
+
 test('waits for padding to fit on a fractionally scaled host and avoids repeated draws', async ({
   page,
 }) => {
@@ -395,6 +473,57 @@ test('uses the latest size when a host observer adjusts the box before setting a
   expect(actual).toEqual({ span: 460, width: 500 });
 });
 
+test.describe('wide viewport at reduced device density', () => {
+  test.use({ deviceScaleFactor: 0.1 });
+
+  test('keeps a fit pending when an earlier observer removes the remaining padding space', async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    await page.evaluate(() => {
+      const lab = window.runtimeLab;
+      Object.assign(lab.host.style, { width: '5200px', height: '5500px' });
+      const observer = new ResizeObserver(([entry]) => {
+        if (entry?.contentRect.width === 5000.015625) {
+          lab.host.style.width = '5000px';
+          observer.disconnect();
+        }
+      });
+      observer.observe(lab.host);
+      lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+    });
+    await rendered(page);
+    const before = await page.evaluate(() => {
+      const { engine, host } = window.runtimeLab;
+      const { frameId } = engine.getStats();
+      host.style.width = '5000.015625px';
+      engine.fitBounds(
+        { minU: 0, minV: 0, minZ: 0, maxU: 1000, maxV: 1, maxHeightZ: 0 },
+        {
+          paddingCss: 2500,
+          durationMs: 0,
+        },
+      );
+      return frameId;
+    });
+    await rendered(page, before);
+    const narrowed = await page.evaluate(() => {
+      const { engine, host } = window.runtimeLab;
+      const { frameId } = engine.getStats();
+      host.style.width = '5400px';
+      return frameId;
+    });
+    await rendered(page, narrowed);
+    const span = await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      return (
+        engine.project(1000, 0, 0, { x: 0, y: 0 }).x - engine.project(0, 0, 0, { x: 0, y: 0 }).x
+      );
+    });
+    expect(span).toBeCloseTo(400);
+  });
+});
+
 test('resolves an entity fit against a scene installed while reading fit options', async ({
   page,
 }) => {
@@ -463,6 +592,26 @@ test('rejects an unrepresentable fit before deferring it on a hidden surface', a
   expect(rejected).toBe(true);
   await rendered(page);
   expect(errors).toEqual([]);
+});
+
+test('keeps plan fits independent of the isometric height projection', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+  });
+  await rendered(page);
+  const center = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    engine.fitBounds(
+      { minU: 100, maxU: 130, minV: 24, maxV: 50, minZ: 1.5e308, maxHeightZ: 1.5e308 },
+      {
+        durationMs: 0,
+      },
+    );
+    return engine.project(115, 37, 0, { x: 0, y: 0 });
+  });
+  expect(center).toEqual({ x: 320, y: 210 });
 });
 
 test('preserves the camera when reading a fit option disposes the engine', async ({ page }) => {
