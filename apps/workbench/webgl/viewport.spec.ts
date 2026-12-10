@@ -151,6 +151,43 @@ test('uses the same current scale for pan with or without a final move event', a
   }
 });
 
+test('applies the release delta of a captured drag beyond the viewport', async ({ page }) => {
+  await mount(page, 'plan', '#host { transform: scaleX(4) } #surface { width: 80px }');
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const surfacePosition = () =>
+      page.evaluate(() => window.camera.project(0, 0, 0, { x: 0, y: 0 }).x);
+    const start = await surfacePosition();
+    await page.mouse.move(318, 80);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: 318,
+      y: 80,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: 338,
+      y: 80,
+      button: 'left',
+      buttons: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: 358,
+      y: 80,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+    expect(await surfacePosition()).toBeCloseTo(start + 10);
+  } finally {
+    await cdp.detach();
+  }
+});
+
 for (const mode of ['isometric', 'plan'] as const) {
   test(`tracks the wheel anchor, drag and focused screen axes in ${mode}`, async ({ page }) => {
     await mount(page, mode, '#host { transform: scale(2) }');

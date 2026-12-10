@@ -10,6 +10,7 @@ interface Contact {
 }
 
 interface PointerNavigation {
+  size(): { readonly width: number; readonly height: number };
   allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(x: number, y: number, toggle: boolean): void;
   hover(x: number, y: number, accepted: boolean): void;
@@ -31,12 +32,14 @@ export interface ViewportNavigationHandle {
 
 const TAP_RADIUS_CSS = 4;
 // Used CSS dimensions are serialized with limited precision.
-const TAP_RADIUS_ROUNDOFF = TAP_RADIUS_CSS * 5e-6;
+const CSS_SIZE_ROUNDOFF = 5e-6;
 
 function gestureSpan(resolved: number, observed: number, rounded: number): number {
   if (Math.round(resolved) === rounded) {
     // Keep the full ResizeObserver precision when the live CSS value agrees.
-    return Math.abs(resolved - observed) <= Math.max(1, observed) * 5e-6 ? observed : resolved;
+    return Math.abs(resolved - observed) <= Math.max(1, observed) * CSS_SIZE_ROUNDOFF
+      ? observed
+      : resolved;
   }
   return Math.round(observed) === rounded ? observed : rounded;
 }
@@ -54,11 +57,12 @@ export function attachNavigation(
   let startY = 0;
   let scaleX = 1;
   let scaleY = 1;
+  let approximateX = false;
+  let approximateY = false;
   let panX = 0;
   let panY = 0;
   let dragging = false;
   let tapAllowed = false;
-  let tapRadius = TAP_RADIUS_CSS;
   let pinch: Pinch | null = null;
   const abort = new view.AbortController();
   const options = { signal: abort.signal };
@@ -98,6 +102,12 @@ export function attachNavigation(
   }
 
   function updateScale(rect: DOMRectReadOnly): void {
+    if (pointer) {
+      const { width, height } = pointer.size();
+      scaleX = width / rect.width;
+      scaleY = height / rect.height;
+      return;
+    }
     let width = Number.parseFloat(style.width);
     let height = Number.parseFloat(style.height);
     if (style.boxSizing !== 'border-box') {
@@ -116,10 +126,8 @@ export function attachNavigation(
     const spanY = gestureSpan(height, camera.heightCss, surface.offsetHeight);
     scaleX = spanX / rect.width;
     scaleY = spanY / rect.height;
-    tapRadius =
-      spanX === camera.widthCss && spanY === camera.heightCss
-        ? TAP_RADIUS_CSS
-        : TAP_RADIUS_CSS + TAP_RADIUS_ROUNDOFF;
+    approximateX = spanX !== camera.widthCss;
+    approximateY = spanY !== camera.heightCss;
   }
 
   function down(event: PointerEvent): void {
@@ -174,7 +182,9 @@ export function attachNavigation(
   }
 
   function exceedsRadius(x: number, y: number): boolean {
-    return Math.hypot((x - startX) * scaleX, (y - startY) * scaleY) > tapRadius;
+    const dx = (x - startX) * scaleX * (approximateX ? 1 - CSS_SIZE_ROUNDOFF : 1);
+    const dy = (y - startY) * scaleY * (approximateY ? 1 - CSS_SIZE_ROUNDOFF : 1);
+    return Math.hypot(dx, dy) > TAP_RADIUS_CSS;
   }
 
   function move(event: PointerEvent): void {
@@ -305,9 +315,12 @@ export function attachNavigation(
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;
     const pan =
-      usablePoint && contacts.length === 1 && contacts[index]!.valid && (dragging || crossed);
+      usablePoint &&
+      contacts.length === 1 &&
+      contacts[index]!.valid &&
+      (dragging || (crossed && containsPoint(x, y, rect)));
     end(index, event.pointerId);
-    if (pan && (panDx || panDy) && containsPoint(x, y, rect) && !event.defaultPrevented) {
+    if (pan && (panDx || panDy) && !event.defaultPrevented) {
       camera.panBy(panDx, panDy);
     }
     if (tap) {
@@ -352,16 +365,24 @@ export function attachNavigation(
     if (!usable(rect) || !allowsPoint(event.clientX, event.clientY, rect)) {
       return;
     }
-    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? camera.heightCss : 1;
     if (!Number.isFinite(event.deltaY) || event.deltaY === 0) {
       return;
     }
+    const live = pointer?.size();
+    const width = camera.widthCss;
+    const height = camera.heightCss;
+    const fractionX = (event.clientX - rect.left) / rect.width;
+    const fractionY = (event.clientY - rect.top) / rect.height;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? (live?.height ?? height) : 1;
     const exponent = Math.max(-700, Math.min(700, -event.deltaY * unit * 0.002));
-    camera.zoomAt(
-      ((event.clientX - rect.left) * camera.widthCss) / rect.width,
-      ((event.clientY - rect.top) * camera.heightCss) / rect.height,
-      Math.exp(exponent),
-    );
+    camera.zoomAt(fractionX * width, fractionY * height, Math.exp(exponent));
+    if (live && (live.width !== width || live.height !== height)) {
+      // The visible frame stretches until the camera commits the new box.
+      camera.panBy(
+        (fractionX - 0.5) * (live.width - width),
+        (fractionY - 0.5) * (live.height - height),
+      );
+    }
     event.preventDefault();
   }
 

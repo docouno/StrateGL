@@ -269,10 +269,13 @@ test('presents the first frame while the host changes only its visual transform'
   expect(frameId).toBeGreaterThan(0);
 });
 
-test('presents the first frame on a fractionally sized and zoomed host', async ({ page }) => {
+test('presents a fractionally sized and zoomed host under host styles', async ({ page }) => {
   await runtimePage(page);
   await page.evaluate(() => {
     const lab = window.runtimeLab;
+    const styles = document.createElement('style');
+    styles.textContent = '#host > div { transition: all 150ms linear } svg { max-width: 24px }';
+    document.head.append(styles);
     Object.assign(lab.host.style, { zoom: '1.25', width: '301.231px', height: '109.764px' });
     lab.mount({ scene: lab.layout.packScene(lab.scene()) });
   });
@@ -283,6 +286,33 @@ test('presents the first frame on a fractionally sized and zoomed host', async (
       return [gl.drawingBufferWidth, gl.drawingBufferHeight];
     }),
   ).toEqual([301, 110]);
+});
+
+test('draws when an idle fractional resize crosses a backing-pixel boundary', async ({
+  browser,
+}) => {
+  const page = await browser.newPage({ deviceScaleFactor: 3 });
+  try {
+    await runtimePage(page);
+    await page.evaluate(() => {
+      const { host, layout, mount, scene } = window.runtimeLab;
+      Object.assign(host.style, {
+        width: '320.15625px',
+        height: '120px',
+        zoom: '4',
+        transform: 'scale(0.25)',
+      });
+      mount({ scene: layout.packScene(scene()) });
+    });
+    await rendered(page);
+    expect(await page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(960);
+    await page.evaluate(() => {
+      window.runtimeLab.host.style.width = '320.16796875px';
+    });
+    await expect.poll(() => page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(961);
+  } finally {
+    await page.close();
+  }
 });
 
 for (const reverted of [false, true]) {

@@ -4,8 +4,7 @@ export function observeSurfaceSize(
   view: Window & typeof globalThis,
   signal: AbortSignal,
   resize: (width: number, height: number) => void,
-  ownedBorderBox = false,
-): { refreshSize(this: void): void; sizeIsCurrent(this: void): boolean } {
+): { refreshSize(this: void): void } {
   let horizontal = true;
   let awaitingObservation = false;
   const style = view.getComputedStyle(surface);
@@ -15,9 +14,6 @@ export function observeSurfaceSize(
   let observedBoxHeight = 0;
   let observedOffsetWidth = 0;
   let observedOffsetHeight = 0;
-  let originWidth = -1;
-  let originHeight = -1;
-  let publishedOrigin = '';
   let measurementTask: number | null = null;
   const path: Node[] = [];
 
@@ -27,51 +23,12 @@ export function observeSurfaceSize(
     boxes.observe(surface, { box: 'border-box' });
   }
 
-  function sizeIsCurrent(): boolean {
-    if (awaitingObservation || measurementTask !== null || signal.aborted) {
-      return false;
-    }
-    if (style.perspectiveOrigin === publishedOrigin) {
-      return true;
-    }
-    observeBox();
-    return false;
-  }
-
-  function publishOwnedBox(): void {
-    const width = surface.offsetWidth;
-    const height = surface.offsetHeight;
-    if (width !== originWidth || height !== originHeight) {
-      originWidth = width;
-      originHeight = height;
-      // Resolve residuals in local CSS pixels to preserve fractions that large
-      // serialized dimensions lose. The owned surface has no CSS perspective.
-      surface.style.perspectiveOrigin = `calc(100% - ${width}px) calc(100% - ${height}px)`;
-    }
-    publishedOrigin = style.perspectiveOrigin;
-    const separator = publishedOrigin.indexOf(' ');
-    if (
-      separator < 0 ||
-      !publishedOrigin.startsWith('px ', separator - 2) ||
-      !publishedOrigin.endsWith('px')
-    ) {
-      resize(0, 0);
-      return;
-    }
-    resize(
-      Math.max(0, width + Number.parseFloat(publishedOrigin)),
-      Math.max(0, height + Number.parseFloat(publishedOrigin.slice(separator + 1))),
-    );
-  }
-
   function publishSize(): void {
     measurementTask = null;
     if (signal.aborted || awaitingObservation) {
       return;
     }
-    if (ownedBorderBox) {
-      publishOwnedBox();
-    } else if (
+    if (
       style.width === observedWidth &&
       style.height === observedHeight &&
       surface.offsetWidth === observedOffsetWidth &&
@@ -174,16 +131,13 @@ export function observeSurfaceSize(
     awaitingObservation = false;
     syncPath();
     horizontal = style.writingMode.startsWith('horizontal');
-    if (!ownedBorderBox) {
-      observedBoxWidth = horizontal ? size.inlineSize : size.blockSize;
-      observedBoxHeight = horizontal ? size.blockSize : size.inlineSize;
-      observedWidth = style.width;
-      observedHeight = style.height;
-      observedOffsetWidth = surface.offsetWidth;
-      observedOffsetHeight = surface.offsetHeight;
-    }
-    // A peer observer can still change layout during this delivery. Measure
-    // the owned surface after the group completes, outside the observer loop.
+    observedBoxWidth = horizontal ? size.inlineSize : size.blockSize;
+    observedBoxHeight = horizontal ? size.blockSize : size.inlineSize;
+    observedWidth = style.width;
+    observedHeight = style.height;
+    observedOffsetWidth = surface.offsetWidth;
+    observedOffsetHeight = surface.offsetHeight;
+    // Keep callbacks outside the observer delivery loop.
     measurementTask ??= view.setTimeout(publishSize, 0);
   });
 
@@ -220,5 +174,5 @@ export function observeSurfaceSize(
     { once: true },
   );
   observeBox();
-  return { refreshSize, sizeIsCurrent };
+  return { refreshSize };
 }

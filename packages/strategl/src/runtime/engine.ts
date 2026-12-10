@@ -31,7 +31,6 @@ import { createFrameLoop, type FrameClock } from '../viewport/frame-loop.js';
 import { queryFrustumChunks } from '../viewport/frustum.js';
 import { nonnegative, readBounds, type ScreenPoint, type ViewMode } from '../viewport/geometry.js';
 import type { Surface } from '../viewport/surface-events.js';
-import { observeSurfaceSize } from '../viewport/surface-size.js';
 import { compileWorldPack } from '../world/compile.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import { Prisms } from '../world/prisms.js';
@@ -46,6 +45,7 @@ import { worldPalette } from './appearance.js';
 import { strokeMarginCss } from './ground.js';
 import { createHighlights } from './highlights.js';
 import { attachRuntimeInput } from './input.js';
+import { observeRuntimeSurface } from './surface-size.js';
 import { SCENE_BOX } from './instances.js';
 import {
   copyDebugFlags,
@@ -400,10 +400,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function resize(width: number, height: number): void {
-    if (!surfaceSizeIsCurrent?.()) {
-      awaitingSurfaceSize = true;
-      return;
-    }
     const wasAwaiting = awaitingSurfaceSize;
     camera.resize(width, height);
     if (!width || !height) {
@@ -883,6 +879,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       controller,
       camera,
     });
+    const surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
+    surfaceSizeIsCurrent = surfaceSize.sizeIsCurrent;
     input = attachRuntimeInput(
       surface,
       {
@@ -900,6 +898,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       },
       {
         controller,
+        size: surfaceSize.readSize,
         view: presentedView,
         blocked: (x, y) => previews!.contains(x, y),
         canPick,
@@ -915,13 +914,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           }),
       },
     );
-    ({ sizeIsCurrent: surfaceSizeIsCurrent } = observeSurfaceSize(
-      surface,
-      view,
-      lifecycle.signal,
-      resize,
-      true,
-    ));
     motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });
     applyMotion();
     watchResolution();
