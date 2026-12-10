@@ -308,18 +308,22 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     input?.reset();
   }
 
+  function stopFrames(): void {
+    deferredSurfaceFrame = false;
+    continuous = false;
+    if (frameQueued) {
+      loop.dispose();
+      frameQueued = false;
+      if (!disposed) {
+        loop = createFrameLoop(frame, clock);
+      }
+    }
+  }
+
   function notifyState(state: RenderBackendState): void {
     if (state !== 'ready') {
       discardPresentation();
-      deferredSurfaceFrame = false;
-      continuous = false;
-      if (frameQueued) {
-        loop.dispose();
-        frameQueued = false;
-        if (!disposed) {
-          loop = createFrameLoop(frame, clock);
-        }
-      }
+      stopFrames();
     }
     if (!published) {
       return;
@@ -404,9 +408,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     camera.resize(width, height);
     if (!width || !height) {
       discardPresentation();
-      continuous = false;
-      deferredSurfaceFrame = false;
-      frameQueued = false;
+      stopFrames();
     }
     try {
       applyFit();

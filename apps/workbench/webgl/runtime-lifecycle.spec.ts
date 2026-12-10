@@ -245,6 +245,30 @@ test('a changing transform on a zoomed host leaves drawing available', async ({ 
   expect(result).toEqual({ frames: 1, width: 640 });
 });
 
+test('presents the first frame while the host changes only its visual transform', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const frameId = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    Object.assign(lab.host.style, { width: '320px', height: '200px' });
+    let turns = 0;
+    function animate(): void {
+      setTimeout(() => {
+        lab.host.style.transform = `scale(${1 + turns / 100})`;
+      });
+      if (++turns < 18) {
+        requestAnimationFrame(animate);
+      }
+    }
+    requestAnimationFrame(animate);
+    const engine = lab.mount({ scene: lab.layout.packScene(lab.scene()) });
+    await lab.ticks(12);
+    return engine.getStats().frameId;
+  });
+  expect(frameId).toBeGreaterThan(0);
+});
+
 test('presents the first frame on a fractionally sized and zoomed host', async ({ page }) => {
   await runtimePage(page);
   await page.evaluate(() => {
@@ -266,9 +290,12 @@ for (const reverted of [false, true]) {
     page,
   }) => {
     await runtimePage(page);
-    const sizes = await page.evaluateHandle(() => {
+    const sizes = await page.evaluateHandle((reverted) => {
       const lab = window.runtimeLab;
       Object.assign(lab.host.style, { zoom: '4', width: '3600.49609375px', height: '120px' });
+      if (reverted) {
+        lab.host.style.transform = 'translateX(250000px)';
+      }
       const widths: number[] = [];
       lab.mount({
         scene: lab.layout.packScene(lab.scene()),
@@ -277,7 +304,7 @@ for (const reverted of [false, true]) {
         },
       });
       return widths;
-    });
+    }, reverted);
     await rendered(page);
     const before = await page.evaluate((reverted) => {
       const { engine, host } = window.runtimeLab;

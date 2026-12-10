@@ -137,7 +137,7 @@ test.describe('scaled viewport at DPR 2', () => {
       window.addEventListener(
         'pointerdown',
         () => {
-          host.style.width = '200.75px';
+          host.style.width = '200.71875px';
         },
         {
           capture: true,
@@ -148,7 +148,7 @@ test.describe('scaled viewport at DPR 2', () => {
     await rendered(page);
     await page.mouse.move(199, 90);
     await page.mouse.down();
-    await expect.poll(() => page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(402);
+    await expect.poll(() => page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(401);
     await page.mouse.move(207, 90);
     await page.mouse.up();
     expect(await selection(page)).toEqual(['node-0']);

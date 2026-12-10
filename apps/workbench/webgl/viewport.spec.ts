@@ -104,6 +104,53 @@ test('a queued observation cannot roll back a newer synchronous refresh', async 
   expect(widths).toEqual([640, 300]);
 });
 
+test('uses the same current scale for pan with or without a final move event', async ({ page }) => {
+  await mount(page, 'plan', '#host { transform: scale(2) }');
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const surfacePosition = () =>
+      page.evaluate(() => window.camera.project(0, 0, 0, { x: 0, y: 0 }).x);
+    for (const move of [false, true]) {
+      const start = await page.evaluate(() => {
+        const host = document.querySelector<HTMLElement>('#host')!;
+        host.style.transform = 'scale(2)';
+        window.camera.flyTo({ centerU: 0, centerV: 0, zoom: 1 }, 0);
+        return window.camera.project(0, 0, 0, { x: 0, y: 0 }).x;
+      });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: 100,
+        y: 80,
+        button: 'left',
+        buttons: 1,
+        clickCount: 1,
+      });
+      await page.locator('#host').evaluate((host) => {
+        host.style.transform = 'scale(4)';
+      });
+      if (move) {
+        await cdp.send('Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: 124,
+          y: 80,
+          buttons: 1,
+        });
+      }
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: 124,
+        y: 80,
+        button: 'left',
+        buttons: 0,
+        clickCount: 1,
+      });
+      expect(await surfacePosition()).toBeCloseTo(start + 6);
+    }
+  } finally {
+    await cdp.detach();
+  }
+});
+
 for (const mode of ['isometric', 'plan'] as const) {
   test(`tracks the wheel anchor, drag and focused screen axes in ${mode}`, async ({ page }) => {
     await mount(page, mode, '#host { transform: scale(2) }');
