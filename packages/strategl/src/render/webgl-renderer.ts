@@ -780,11 +780,16 @@ export class WebGLRenderer {
         retainMesh(this.groundMeshes, batch, () => {
           const mesh = this.mesh(batch.rectangles, batch.rectangles.length / GROUND_STRIDE);
           this.attribute(0, 4, GROUND_STRIDE, 0, 1);
+          uploaded ||= mesh.count > 0;
           return { ...mesh, linearColor: prepareColor(batch.color) };
         }),
       );
       const lines = (source.polylines ?? EMPTY).map((batch) =>
-        retainMesh(this.chunkLineMeshes, batch, () => this.lineMesh(batch)),
+        retainMesh(this.chunkLineMeshes, batch, () => {
+          const mesh = this.lineMesh(batch);
+          uploaded ||= mesh.count > 0;
+          return mesh;
+        }),
       );
       const volumes = (source.volumes ?? EMPTY).map((batch) => {
         const capacity = batch.geometry.length / INSTANCE_STRIDE;
@@ -805,6 +810,7 @@ export class WebGLRenderer {
           this.packRegions(batch.material, rows, data.subarray(regionOffset));
         }
         const mesh = this.mesh(data, drawnRows(rows), true);
+        uploaded ||= data.byteLength > 0;
         this.attribute(3, 3, VOLUME_INSTANCE_STRIDE, 0, 1);
         this.attribute(4, 3, VOLUME_INSTANCE_STRIDE, 3, 1);
         this.attribute(5, 3, VOLUME_INSTANCE_STRIDE, 6, 1);
@@ -827,10 +833,6 @@ export class WebGLRenderer {
       });
       gl.bindVertexArray(null);
       this.chunks.set(id, { ground, lines, volumes });
-      uploaded =
-        ground.some((mesh) => mesh.count > 0) ||
-        lines.some((mesh) => mesh.count > 0) ||
-        volumes.some((mesh) => (mesh.slots ? mesh.slots.length > 1 : mesh.count > 0));
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     return uploaded;

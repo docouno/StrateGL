@@ -139,3 +139,40 @@ test('publishes the latched GPU failure before reentrant disposal', async ({ pag
     { event: 'disposed', state: 'disposed', error: expect.stringContaining('0x505') },
   ]);
 });
+
+test('counts only chunks that transfer geometry when field batches are shared', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const { Prisms } = lab.api;
+    const field = lab.scene(0, 0);
+    const previous = await new Promise<number>((resolve) => {
+      lab.mount({
+        scene: lab.layout.packScene(field),
+        worldPack: {
+          ...Prisms,
+          field: { ...Prisms.field, hairline: { ...Prisms.field.hairline, modes: [] } },
+        },
+        onFrame: resolve,
+      });
+    });
+    const scene = lab.layout.packScene({
+      ...field,
+      fragments: field.fragments.map((fragment) => ({ ...fragment, spanU: 96, spanV: 96 })),
+    });
+    lab.resetTrace();
+    lab.engine.setScene(scene);
+    const writes = lab.trace.writes.filter(
+      ({ method, bytes }) => method === 'bufferData' && bytes > 0,
+    );
+    return { previous, chunks: scene.chunks.length, transfers: writes.length };
+  });
+  await rendered(page, proof.previous);
+  // One shared field rectangle and a perimeter batch in each of the 20 border chunks.
+  // All 16 interior chunks use the already resident rectangle.
+  expect(proof.chunks).toBe(36);
+  expect(proof.transfers).toBe(21);
+  expect(await page.evaluate(() => window.runtimeLab.engine.getStats().chunkUploads)).toBe(20);
+});
