@@ -7,11 +7,17 @@ import { pathHasControl } from '../viewport/surface-events.js';
 interface RuntimeInputOptions {
   readonly controller: InteractionController;
   size(this: void): { readonly width: number; readonly height: number };
-  zoomAt(this: void, xFraction: number, yFraction: number, factor: number): void;
+  scale(this: void): { readonly x: number; readonly y: number } | null;
+  zoomAt(this: void, xCss: number, yCss: number, factor: number): void;
   view(): CameraView | null;
-  canPick(): boolean;
+  canPick(sizeConfirmed?: boolean): boolean;
   blocked(xCss: number, yCss: number): boolean;
   resolve(xCss: number, yCss: number): PickResult;
+  resolveHover(
+    xCss: number,
+    yCss: number,
+    needsHit: (id: string | null) => boolean,
+  ): PickResult | null;
 }
 
 interface Tap {
@@ -24,7 +30,7 @@ export function attachRuntimeInput(
   surface: HTMLElement,
   camera: Pick<ViewportCamera, 'widthCss' | 'heightCss' | 'zoom' | 'panBy' | 'zoomAt'>,
   options: RuntimeInputOptions,
-): { presented(changed?: boolean): void; reset(): void; dispose(): void } {
+): { presented(changed?: boolean, sizeConfirmed?: boolean): void; reset(): void; dispose(): void } {
   const hostWindow = surface.ownerDocument.defaultView;
   if (!hostWindow) {
     throw new Error('Viewport requires a document with a window');
@@ -91,9 +97,13 @@ export function attachRuntimeInput(
     );
   }
 
+  function needsHover(id: string | null): boolean {
+    return proposed !== id || (!controller.hoverControlled && controller.hoveredId !== id);
+  }
+
   function publishHover(hit: PickResult | null): void {
     const id = hit && hit.kind !== 'background' ? hit.id : null;
-    if (proposed === id && (controller.hoverControlled || controller.hoveredId === id)) {
+    if (!needsHover(id)) {
       return;
     }
     proposed = id;
@@ -104,14 +114,17 @@ export function attachRuntimeInput(
     }
   }
 
-  function refreshHover(): void {
+  function refreshHover(sizeConfirmed = false): void {
     if (disposed || !pointerKnown || !options.view()) {
       return;
     }
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
       publishHover(null);
-    } else if (options.canPick()) {
-      publishHover(options.resolve(local.x, local.y));
+    } else if (options.canPick(sizeConfirmed)) {
+      const hit = options.resolveHover(local.x, local.y, needsHover);
+      if (hit) {
+        publishHover(hit);
+      }
     }
   }
 
@@ -148,6 +161,7 @@ export function attachRuntimeInput(
 
   const navigation = attachNavigation(surface, camera, view, {
     size: options.size,
+    scale: options.scale,
     zoomAt: options.zoomAt,
     allowsPoint,
     tap(x, y, toggle) {
@@ -171,14 +185,15 @@ export function attachRuntimeInput(
   });
 
   return {
-    presented(changed = true) {
+    presented(changed = true, sizeConfirmed = false) {
       if (!disposed) {
+        const canReuseSize = sizeConfirmed && taps.length === 0;
         navigation.recheck();
         try {
           drain();
         } finally {
           if (changed) {
-            refreshHover();
+            refreshHover(canReuseSize);
           }
         }
       }

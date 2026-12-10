@@ -10,7 +10,7 @@ import {
   type InteractionController,
   type InteractionControllerOptions,
 } from '../interaction/controller.js';
-import { pick } from '../interaction/pick.js';
+import { pick, pickScene } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
@@ -213,7 +213,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let surfaceSizeIsCurrent: (() => boolean) | undefined;
   let awaitingSurfaceSize = true;
   let deferredSurfaceFrame = false;
-  let resizeAnchor: ScreenPoint | null = null;
+  let resizeAnchor: (ScreenPoint & { zoom: number }) | null = null;
   let unsubscribe: (() => void) | undefined;
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
@@ -377,9 +377,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function confirmSurfaceSize(): boolean {
-    if (awaitingSurfaceSize) {
-      return false;
-    }
     if (surfaceSizeIsCurrent?.()) {
       return true;
     }
@@ -404,8 +401,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function resize(width: number, height: number): void {
     const wasAwaiting = awaitingSurfaceSize;
     if (resizeAnchor && width && height) {
-      const dx = resizeAnchor.x * (width - camera.widthCss);
-      const dy = resizeAnchor.y * (height - camera.heightCss);
+      const scale = camera.zoom / resizeAnchor.zoom;
+      // The old displayed anchor stretches with the box. Rebase that initial
+      // point once, after all zooms and against the actual resulting size.
+      const dx = ((scale * resizeAnchor.x) / width - 0.5) * (width - camera.widthCss);
+      const dy = ((scale * resizeAnchor.y) / height - 0.5) * (height - camera.heightCss);
       if (dx || dy) {
         camera.panBy(dx, dy);
       }
@@ -553,7 +553,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         onFrame?.(sample.frameId);
       } finally {
         if (presentedView()) {
-          input?.presented(changed);
+          input?.presented(changed, onFrame === undefined);
         }
       }
     } finally {
@@ -566,14 +566,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return shown && backend?.state === 'ready' && !backend.contextLost ? presented : null;
   }
 
-  function canPick(): boolean {
+  function canPick(sizeConfirmed = false): boolean {
     // Plan picking uses the snapshot footprint regardless of the pack or recipe.
     return (
       presentedView() !== null &&
       (presented.mode === 'plan' || shownShape === shapeRevision) &&
       camera.widthCss === presented.widthCss &&
       camera.heightCss === presented.heightCss &&
-      confirmSurfaceSize()
+      (sizeConfirmed || confirmSurfaceSize())
     );
   }
 
@@ -594,19 +594,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     active();
     const resizing = !confirmSurfaceSize();
     const previousZoom = camera.zoom;
-    camera.zoomAt(x * camera.widthCss, y * camera.heightCss, factor);
+    camera.zoomAt(x, y, factor);
     fit = null;
-    if (!resizing) {
-      return;
-    }
-    // Compose zoom anchors in fractions of the size change. Apply the result
-    // once to the box that actually commits, including a return to the old box.
-    if (resizeAnchor) {
-      const scale = camera.zoom / previousZoom;
-      resizeAnchor.x = scale * resizeAnchor.x + (1 - scale) * (x - 0.5);
-      resizeAnchor.y = scale * resizeAnchor.y + (1 - scale) * (y - 0.5);
-    } else {
-      resizeAnchor = { x: x - 0.5, y: y - 0.5 };
+    if (resizing && !resizeAnchor && camera.zoom !== previousZoom) {
+      resizeAnchor = { x, y, zoom: previousZoom };
     }
   }
 
@@ -790,8 +781,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (mode === 'isometric' && fit?.bounds) {
         validateIsometricFitBounds(fit.bounds);
       }
+      const previousMode = camera.mode;
       camera.setViewMode(mode);
-      resizeAnchor = null;
+      if (camera.mode !== previousMode) {
+        resizeAnchor = null;
+      }
     },
     setTheme(next, mono = false) {
       active();
@@ -933,10 +927,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       {
         controller,
         size: surfaceSize.readSize,
+        scale: surfaceSize.readInputScale,
         zoomAt: zoomFromPointer,
         view: presentedView,
         blocked: (x, y) => previews!.contains(x, y),
         canPick,
+        resolveHover: (xCss, yCss, needsHit) =>
+          pickScene(scene!, presented, xCss, yCss, sample.detail, needsHit),
         resolve: (xCss, yCss) =>
           pick({
             snapshot: scene!.snapshot,

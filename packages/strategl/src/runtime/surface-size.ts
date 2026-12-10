@@ -22,13 +22,9 @@ function inheritedZoom(surface: HTMLElement, view: Window & typeof globalThis): 
   return Math.fround(zoom);
 }
 
-function layoutAxis(measured: number, zoom: number): number {
-  // SVG lengths are Float32. Recover the nearest physical layout unit before
-  // removing CSS zoom. Blink and WebKit use 1/64 px and Gecko uses 1/60 px.
-  const sixtyFourths = Math.round(measured * 64) / 64;
-  const sixtieths = Math.round(measured * 60) / 60;
-  const nearest =
-    Math.abs(sixtyFourths - measured) <= Math.abs(sixtieths - measured) ? sixtyFourths : sixtieths;
+function layoutAxis(measured: number, zoom: number, units: number): number {
+  // Recover the physical layout coordinate from the Float32 SVG length.
+  const nearest = Math.round(measured * units) / units;
   return (Math.abs(nearest - measured) <= measured * 2 ** -22 ? nearest : measured) / zoom;
 }
 
@@ -38,16 +34,21 @@ export function observeRuntimeSurface(
   view: Window & typeof globalThis,
   signal: AbortSignal,
   resize: (width: number, height: number) => void,
-): { readSize(this: void): Readonly<SurfaceSize>; sizeIsCurrent(this: void): boolean } {
+): {
+  readSize(this: void): Readonly<SurfaceSize>;
+  readInputScale(this: void): Readonly<{ x: number; y: number }> | null;
+  sizeIsCurrent(this: void): boolean;
+} {
   const document = surface.ownerDocument;
   const sensor = document.createElementNS(SVG_NS, 'svg');
   const reference = document.createElementNS(SVG_NS, 'svg');
   const unit = document.createElementNS(SVG_NS, 'rect');
   const size: SurfaceSize = { width: 0, height: 0 };
+  const inputScale = { x: 1, y: 1 };
   let measuredWidth = 0;
   let measuredHeight = 0;
   let measuredZoom = 0;
-  let measuredBasis = 0;
+  let units = 0;
   let width = 0;
   let height = 0;
   let awaitingObservation = true;
@@ -83,30 +84,44 @@ export function observeRuntimeSurface(
     // WebKit refreshes live SVG lengths when HTML layout is resolved.
     void surface.offsetWidth;
     if (!sensor.checkVisibility()) {
-      measuredWidth = measuredHeight = measuredZoom = measuredBasis = 0;
+      measuredWidth = measuredHeight = measuredZoom = 0;
       size.width = size.height = 0;
       return size;
     }
+    const currentZoom = surface.currentCSSZoom ?? 0;
+    if (!units) {
+      // Gecko resolves SVG percentage lengths in physical coordinates. Blink
+      // and WebKit return zoomed local coordinates. Disambiguate coincident
+      // bases by changing only the unit reference's zoom.
+      if (currentZoom === SENSOR_SCALE && basis.value === 1) {
+        reference.style.zoom = '0.5';
+        void surface.offsetWidth;
+      }
+      units = basis.value === 1 ? 64 : 60;
+    }
     const x = localWidth.value;
     const y = localHeight.value;
-    const unitScale = basis.value;
-    const currentZoom = surface.currentCSSZoom ?? 0;
-    if (
-      x !== measuredWidth ||
-      y !== measuredHeight ||
-      currentZoom !== measuredZoom ||
-      unitScale !== measuredBasis
-    ) {
+    if (x !== measuredWidth || y !== measuredHeight || currentZoom !== measuredZoom) {
       measuredWidth = x;
       measuredHeight = y;
       measuredZoom = currentZoom;
-      measuredBasis = unitScale;
       const zoom = currentZoom || inheritedZoom(surface, view);
-      const physicalScale = zoom / (unitScale * SENSOR_SCALE);
-      size.width = layoutAxis(x * physicalScale, zoom);
-      size.height = layoutAxis(y * physicalScale, zoom);
+      const physicalScale = units === 60 ? 1 : zoom / SENSOR_SCALE;
+      size.width = layoutAxis(x * physicalScale, zoom, units);
+      size.height = layoutAxis(y * physicalScale, zoom, units);
     }
     return size;
+  }
+
+  function readInputScale(): Readonly<{ x: number; y: number }> | null {
+    const matrix = sensor.getScreenCTM();
+    if (!matrix || !(matrix.a > 0) || !(matrix.d > 0)) {
+      return null;
+    }
+    const multiplier = units === 60 ? (surface.currentCSSZoom ?? 1) : SENSOR_SCALE;
+    inputScale.x = 1 / (matrix.a * multiplier);
+    inputScale.y = 1 / (matrix.d * multiplier);
+    return inputScale;
   }
 
   function publish(): void {
@@ -134,7 +149,13 @@ export function observeRuntimeSurface(
   }
 
   function sizeIsCurrent(): boolean {
-    if (awaitingObservation || task !== null || signal.aborted) {
+    if (task !== null || signal.aborted) {
+      return false;
+    }
+    if (awaitingObservation) {
+      if (!sensor.checkVisibility()) {
+        task = view.setTimeout(publish, 0);
+      }
       return false;
     }
     const measured = readSize();
@@ -160,5 +181,5 @@ export function observeRuntimeSurface(
     { once: true },
   );
   observe();
-  return { readSize, sizeIsCurrent };
+  return { readSize, readInputScale, sizeIsCurrent };
 }

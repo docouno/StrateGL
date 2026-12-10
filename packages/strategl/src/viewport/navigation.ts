@@ -11,7 +11,8 @@ interface Contact {
 
 interface PointerNavigation {
   size(): { readonly width: number; readonly height: number };
-  zoomAt(xFraction: number, yFraction: number, factor: number): void;
+  scale(): { readonly x: number; readonly y: number } | null;
+  zoomAt(xCss: number, yCss: number, factor: number): void;
   allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(x: number, y: number, toggle: boolean): void;
   hover(x: number, y: number, accepted: boolean): void;
@@ -104,9 +105,15 @@ export function attachNavigation(
 
   function updateScale(rect: DOMRectReadOnly): void {
     if (pointer) {
-      const { width, height } = pointer.size();
-      scaleX = width / rect.width;
-      scaleY = height / rect.height;
+      const scale = pointer.scale();
+      if (scale) {
+        scaleX = scale.x;
+        scaleY = scale.y;
+      } else {
+        const { width, height } = pointer.size();
+        scaleX = width / rect.width;
+        scaleY = height / rect.height;
+      }
       return;
     }
     let width = Number.parseFloat(style.width);
@@ -185,8 +192,7 @@ export function attachNavigation(
   function exceedsRadius(x: number, y: number): boolean {
     const dx = (x - startX) * scaleX * (approximateX ? 1 - CSS_SIZE_ROUNDOFF : 1);
     const dy = (y - startY) * scaleY * (approximateY ? 1 - CSS_SIZE_ROUNDOFF : 1);
-    // Both the layout size and client rectangle can pass through Float32.
-    return Math.hypot(dx, dy) > TAP_RADIUS_CSS * (1 + 2 ** -22);
+    return Math.hypot(dx, dy) > TAP_RADIUS_CSS;
   }
 
   function move(event: PointerEvent): void {
@@ -262,7 +268,7 @@ export function attachNavigation(
       const active = pinch;
       const factor = (pinch.zoom / camera.zoom) * (after / pinch.distance);
       if (pointer) {
-        pointer.zoomAt(midX / rect.width, midY / rect.height, factor);
+        pointer.zoomAt(midX * sx, midY * sy, factor);
       } else {
         camera.zoomAt(midX * sx, midY * sy, factor);
       }
@@ -375,8 +381,8 @@ export function attachNavigation(
     if (!Number.isFinite(event.deltaY) || event.deltaY === 0) {
       return;
     }
-    const fractionX = (event.clientX - rect.left) / rect.width;
-    const fractionY = (event.clientY - rect.top) / rect.height;
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
     const unit =
       event.deltaMode === 1
         ? 16
@@ -386,9 +392,14 @@ export function attachNavigation(
     const exponent = Math.max(-700, Math.min(700, -event.deltaY * unit * 0.002));
     const factor = Math.exp(exponent);
     if (pointer) {
-      pointer.zoomAt(fractionX, fractionY, factor);
+      updateScale(rect);
+      pointer.zoomAt(x * scaleX, y * scaleY, factor);
     } else {
-      camera.zoomAt(fractionX * camera.widthCss, fractionY * camera.heightCss, factor);
+      camera.zoomAt(
+        (x * camera.widthCss) / rect.width,
+        (y * camera.heightCss) / rect.height,
+        factor,
+      );
     }
     event.preventDefault();
   }

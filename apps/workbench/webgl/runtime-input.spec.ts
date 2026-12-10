@@ -332,7 +332,7 @@ for (const reverted of [false, true]) {
       const { engine, host, canvas } = window.runtimeLab;
       const { frameId } = engine.getStats();
       host.style.width = '640px';
-      for (const deltaY of [-100, 100]) {
+      for (const deltaY of reverted ? [-100] : [-100, -100]) {
         canvas.dispatchEvent(
           new WheelEvent('wheel', {
             clientX: 120,
@@ -343,6 +343,7 @@ for (const reverted of [false, true]) {
           }),
         );
       }
+      engine.setViewMode('plan');
       if (reverted) {
         host.style.width = '320px';
       }

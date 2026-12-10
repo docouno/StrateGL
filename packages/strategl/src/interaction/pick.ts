@@ -926,7 +926,18 @@ function objectHit(tree: DecodedSpatialIndex, scratch: Scratch): PickResult {
 /** Resolve one CSS-pixel point synchronously against the visible Assembly geometry. */
 export function pick(query: PickQuery): PickResult {
   check(isPlainObject(query), 'Expected a pick query object');
-  const { index, snapshot, camera, world, xCss, yCss, detail } = query;
+  return pickScene(query, query.camera, query.xCss, query.yCss, query.detail)!;
+}
+
+export function pickScene(
+  scene: Pick<PickQuery, 'snapshot' | 'index' | 'world'>,
+  camera: CameraView,
+  xCss: number,
+  yCss: number,
+  detail: AssemblyDetail | undefined,
+  needsHit?: (id: string | null) => boolean,
+): PickResult | null {
+  const { index, snapshot, world } = scene;
   const tree = decodeSpatialIndex(index);
   check(
     isPlainObject(snapshot),
@@ -972,6 +983,9 @@ export function pick(query: PickQuery): PickResult {
     'Snapshot does not match the spatial index or has been transferred',
   );
   if (widthCss === 0 || heightCss === 0) {
+    if (needsHit?.(null) === false) {
+      return null;
+    }
     return {
       kind: 'background',
       geometryRevision: tree.geometryRevision,
@@ -1028,11 +1042,17 @@ export function pick(query: PickQuery): PickResult {
       }
     }
     if (scratch.bestZ !== MISS) {
+      if (needsHit?.(scratch.bestEntity!.id) === false) {
+        return null;
+      }
       return objectHit(tree, scratch);
     }
     const fragmentIndex = findFragment(tree, scratch);
     if (fragmentIndex >= 0) {
       const fragment = scratch.bestFragment!;
+      if (needsHit?.(fragment.logicalContainerId) === false) {
+        return null;
+      }
       return {
         kind: 'container',
         id: fragment.logicalContainerId,
@@ -1041,6 +1061,9 @@ export function pick(query: PickQuery): PickResult {
         fragmentIndex,
         worldPoint: worldPoint(centerU + scratch.rayU, centerV + scratch.rayV, 0),
       };
+    }
+    if (needsHit?.(null) === false) {
+      return null;
     }
     return {
       kind: 'background',
