@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { buildSpatialIndex, getTransferList, packScene, type PlacedScene } from '../src/layout.js';
 import { sectionColumns } from '../src/layout/columns.js';
-import { createDecorationBuilder, prepareGround } from '../src/runtime/ground.js';
+import { createDecorationBuilder, createGroundBuilder } from '../src/runtime/ground.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { sampleScene } from './scene-fixture.js';
 
 const world = compileWorldPack(Prisms);
+const prepareGround = createGroundBuilder(world);
 const origin = { u: 1_000_000.125, v: -1_000_000.25 };
 
 function fieldScene(): PlacedScene {
@@ -48,12 +49,14 @@ describe('runtime ground preparation', () => {
       prepareGround(
         snapshot,
         snapshot.chunks.find(({ cellU, cellV }) => cellU === u && cellV === v)!,
-        world,
       );
     const corner = getGround(0, 0);
     const interior = getGround(1, 1);
     expect(interior.ground![0]!.rectangles).toEqual(new Float32Array([0, 0, 16, 16]));
     expect(interior.polylines!.map(({ color }) => color)).toEqual(['hairline']);
+    const neighbor = getGround(2, 1);
+    expect(neighbor.ground![0]).toBe(interior.ground![0]);
+    expect(neighbor.polylines![0]).not.toBe(interior.polylines![0]);
     const bottom = (u: number) =>
       getGround(u, 0).polylines!.find(({ color }) => color === 'outline')!.segments;
     const first = bottom(0);
@@ -81,7 +84,7 @@ describe('runtime ground preparation', () => {
       if (chunk.corridors.pathIndex.length === 0) {
         return [];
       }
-      const { polylines } = prepareGround(snapshot, chunk, world);
+      const { polylines } = prepareGround(snapshot, chunk);
       const segments = polylines!.at(-1)!.segments;
       return Array.from({ length: segments.length / 15 }, (_, i) => {
         const row = Array.from(segments.subarray(i * 15, (i + 1) * 15));

@@ -1,6 +1,7 @@
 import { srgbToLinear } from '../color.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
+  GroundBatch,
   InstancePatch,
   PolylineBatch,
   RenderOverlay,
@@ -47,9 +48,28 @@ const TRANSPARENT: SrgbColor = [0, 0, 0, 0];
 type LinearColor = [number, number, number, number];
 
 interface Mesh {
+  owners?: number;
   buffer: WebGLBuffer;
   vao: WebGLVertexArrayObject;
   count: number;
+}
+
+// The public backend captures fresh descriptors. Identity can be shared only
+// by scene-owned immutable batches within this renderer generation.
+function retainMesh<K extends object, T extends Mesh>(
+  cache: WeakMap<K, T>,
+  key: K,
+  create: () => T,
+): T {
+  const existing = cache.get(key);
+  if (existing?.owners) {
+    existing.owners++;
+    return existing;
+  }
+  const mesh = create();
+  mesh.owners = 1;
+  cache.set(key, mesh);
+  return mesh;
 }
 
 interface GroundMesh extends Mesh {
@@ -251,6 +271,8 @@ export class WebGLRenderer {
   private width = 0;
   private height = 0;
   private readonly templates = new Map<ResourceId, TemplateMesh>();
+  private readonly groundMeshes = new WeakMap<GroundBatch, GroundMesh>();
+  private readonly chunkLineMeshes = new WeakMap<PolylineBatch, LineMesh>();
   private readonly chunks = new Map<ResourceId, ChunkMesh>();
   private readonly overlays = new Map<ResourceId, OverlayMesh>();
   private readonly staticOverlays = new WeakMap<RenderOverlay, OverlayMesh>();
@@ -670,6 +692,9 @@ export class WebGLRenderer {
 
   private removeMeshes(meshes: readonly Mesh[]): void {
     for (const mesh of meshes) {
+      if (mesh.owners !== undefined && --mesh.owners > 0) {
+        continue;
+      }
       this.resources.remove(mesh.vao);
       this.resources.remove(mesh.buffer);
     }
@@ -751,12 +776,16 @@ export class WebGLRenderer {
     }
     if (data) {
       const { source } = data;
-      const ground = (source.ground ?? EMPTY).map((batch) => {
-        const mesh = this.mesh(batch.rectangles, batch.rectangles.length / GROUND_STRIDE);
-        this.attribute(0, 4, GROUND_STRIDE, 0, 1);
-        return { ...mesh, linearColor: prepareColor(batch.color) };
-      });
-      const lines = (source.polylines ?? EMPTY).map((batch) => this.lineMesh(batch));
+      const ground = (source.ground ?? EMPTY).map((batch) =>
+        retainMesh(this.groundMeshes, batch, () => {
+          const mesh = this.mesh(batch.rectangles, batch.rectangles.length / GROUND_STRIDE);
+          this.attribute(0, 4, GROUND_STRIDE, 0, 1);
+          return { ...mesh, linearColor: prepareColor(batch.color) };
+        }),
+      );
+      const lines = (source.polylines ?? EMPTY).map((batch) =>
+        retainMesh(this.chunkLineMeshes, batch, () => this.lineMesh(batch)),
+      );
       const volumes = (source.volumes ?? EMPTY).map((batch) => {
         const capacity = batch.geometry.length / INSTANCE_STRIDE;
         const slots = batch.bounds ? new Uint32Array(capacity + 1) : null;

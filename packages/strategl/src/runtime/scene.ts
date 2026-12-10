@@ -16,7 +16,7 @@ import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
 import { intersectsFrustum, upper } from '../viewport/geometry.js';
 import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
-import { createDecorationBuilder, prepareGround } from './ground.js';
+import { createDecorationBuilder, createGroundBuilder } from './ground.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import {
   INSTANCE_PAGE_SIZE,
@@ -127,11 +127,12 @@ export function prepareScene(
     }
   }
 
+  const prepareGround = createGroundBuilder(world);
   const prepareDecorations = createDecorationBuilder(world);
   const draw = snapshot.chunks.map((chunk, chunkIndex) => {
     const prefix = namespace + ':' + chunkIndex;
     const ground = prefix + ':ground';
-    register(ground, prepareGround(snapshot, chunk, world));
+    register(ground, prepareGround(snapshot, chunk));
     const pages = prepareInstances(snapshot, chunk, world, accents, prefix, objectsById, register);
     const portTops = new Float64Array(
       chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,

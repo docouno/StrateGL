@@ -3,7 +3,7 @@ import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
 import type { Point } from '../layout/model.js';
 import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
-import type { PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
+import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { CompiledWorldPack, WorldFieldStyle } from '../world/types.js';
 import {
@@ -213,56 +213,82 @@ function appendGuides(
   }
 }
 
+function sameRows(a: Float32Array | Float64Array, b: ArrayLike<number>): boolean {
+  for (let i = 0; i < a.length; i++) {
+    if (!Object.is(a[i], b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Shared Pass 1 geometry for both projections and all object detail levels. */
-export function prepareGround(
-  snapshot: SceneSnapshot,
-  chunk: Chunk,
-  world: CompiledWorldPack,
-): RenderChunk {
-  const originU = chunk.origin[0]!;
-  const originV = chunk.origin[1]!;
+export function createGroundBuilder(world: CompiledWorldPack) {
+  // Compare just the last batch of the same kind and length. A different shape
+  // replaces the candidate; the descriptors already registered stay immutable.
+  const fields = new Map<number, GroundBatch>();
+  const strokes = new Map<string, PolylineBatch>();
   const style = world.fieldStyle({ mode: 'isometric', cellPitchCss: largestPitch });
   const hairline =
     style.hairline ?? world.fieldStyle({ mode: 'plan', cellPitchCss: largestPitch }).hairline;
-  const { ground } = chunk;
-  const rectangles = new Float32Array(ground.fragmentIndex.length * 4);
-  const perimeter: number[] = [];
-  const guides: number[] = [];
-  for (let row = 0; row < ground.fragmentIndex.length; row++) {
-    const fragment = snapshot.fragments[ground.fragmentIndex[row]!]!;
-    const { rect, clip } = groundRects(snapshot.origin, chunk, fragment);
-    const i = row * 4;
-    rectangles[i] = ground.minU[row]!;
-    rectangles[i + 1] = ground.minV[row]!;
-    rectangles[i + 2] = ground.maxU[row]! - ground.minU[row]!;
-    rectangles[i + 3] = ground.maxV[row]! - ground.minV[row]!;
-    appendPerimeter(perimeter, chunk.origin, rect, clip);
+  return (snapshot: SceneSnapshot, chunk: Chunk): RenderChunk => {
+    const originU = chunk.origin[0]!;
+    const originV = chunk.origin[1]!;
+    const { ground } = chunk;
+    const rectangles = new Float32Array(ground.fragmentIndex.length * 4);
+    const perimeter: number[] = [];
+    const guides: number[] = [];
+    for (let row = 0; row < ground.fragmentIndex.length; row++) {
+      const fragment = snapshot.fragments[ground.fragmentIndex[row]!]!;
+      const { rect, clip } = groundRects(snapshot.origin, chunk, fragment);
+      const i = row * 4;
+      rectangles[i] = ground.minU[row]!;
+      rectangles[i + 1] = ground.minV[row]!;
+      rectangles[i + 2] = ground.maxU[row]! - ground.minU[row]!;
+      rectangles[i + 3] = ground.maxV[row]! - ground.minV[row]!;
+      appendPerimeter(perimeter, chunk.origin, rect, clip);
+      if (hairline) {
+        appendGuides(guides, chunk.origin, rect, clip);
+      }
+    }
+    const corridors: number[] = [];
+    const edges: number[] = [];
+    appendPaths(corridors, chunk.origin, chunk.corridors, snapshot.corridorSpans);
+    appendPaths(edges, chunk.origin, chunk.edges, snapshot.edgeSpans);
+    const polylines: PolylineBatch[] = [];
+    const append = (
+      rows: number[],
+      color: 'hairline' | 'outline' | 'contact',
+      width: number,
+    ): void => {
+      if (rows.length) {
+        const key = color + ':' + rows.length;
+        let batch = strokes.get(key);
+        if (!batch || batch.width !== width || !sameRows(batch.segments, rows)) {
+          batch = { segments: new Float64Array(rows), color, width, widthUnit: 'css' };
+          strokes.set(key, batch);
+        }
+        polylines.push(batch);
+      }
+    };
     if (hairline) {
-      appendGuides(guides, chunk.origin, rect, clip);
+      append(guides, 'hairline', hairline.widthCss);
     }
-  }
-  const corridors: number[] = [];
-  const edges: number[] = [];
-  appendPaths(corridors, chunk.origin, chunk.corridors, snapshot.corridorSpans);
-  appendPaths(edges, chunk.origin, chunk.edges, snapshot.edgeSpans);
-  const polylines: PolylineBatch[] = [];
-  const append = (rows: number[], color: PolylineBatch['color'], width: number): void => {
-    if (rows.length) {
-      polylines.push({ segments: new Float64Array(rows), color, width, widthUnit: 'css' });
+    append(perimeter, 'outline', style.outline.widthCss);
+    append(corridors, 'outline', style.outline.widthCss);
+    append(edges, 'contact', style.contact.widthCss);
+    let field = fields.get(rectangles.length);
+    if (rectangles.length && (!field || !sameRows(field.rectangles, rectangles))) {
+      field = { rectangles, color: 'field' };
+      fields.set(rectangles.length, field);
     }
-  };
-  if (hairline) {
-    append(guides, 'hairline', hairline.widthCss);
-  }
-  append(perimeter, 'outline', style.outline.widthCss);
-  append(corridors, 'outline', style.outline.widthCss);
-  append(edges, 'contact', style.contact.widthCss);
-  return {
-    originU,
-    originV,
-    geometryRevision: chunk.geometryRevision,
-    ground: rectangles.length ? [{ rectangles, color: 'field' }] : [],
-    polylines,
+    return {
+      originU,
+      originV,
+      geometryRevision: chunk.geometryRevision,
+      ground: field ? [field] : [],
+      polylines,
+    };
   };
 }
 
