@@ -296,7 +296,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function invalidate(): void {
     if (backend?.state === 'ready' && !disposed && camera.widthCss > 0 && camera.heightCss > 0) {
       frameQueued = true;
-      if (!awaitingSurfaceSize) {
+      if (!deferredSurfaceFrame) {
         loop.invalidate();
       }
     }

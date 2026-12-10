@@ -1,5 +1,6 @@
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const SENSOR_SCALE = 64;
+const layoutVisibility = { contentVisibilityAuto: true };
 
 interface SurfaceSize {
   width: number;
@@ -87,7 +88,7 @@ export function observeRuntimeSurface(
   function readSize(): Readonly<SurfaceSize> {
     // WebKit refreshes live SVG lengths when HTML layout is resolved.
     void surface.offsetWidth;
-    if (!sensor.checkVisibility()) {
+    if (!sensor.checkVisibility(layoutVisibility)) {
       measuredWidth = measuredHeight = measuredZoom = 0;
       size.width = size.height = 0;
       layout.width = layout.height = 0;
@@ -134,7 +135,7 @@ export function observeRuntimeSurface(
 
   function publish(): void {
     task = null;
-    if (awaitingObservation && sensor.checkVisibility()) {
+    if (awaitingObservation && sensor.checkVisibility(layoutVisibility)) {
       return;
     }
     const measured = readSize();

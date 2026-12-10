@@ -155,38 +155,57 @@ test('stops scheduling frames when a resized surface ends hidden after a fit', a
   expect(result).toEqual({ frames: 0, requests: 0 });
 });
 
-test('returns to idle when a later RAF skips the resized surface', async ({ page }) => {
-  await runtimePage(page);
-  await page.evaluate(() => {
-    const { host, layout, mount, scene } = window.runtimeLab;
-    host.style.width = '320px';
-    mount({ scene: layout.packScene(scene()) });
-  });
-  await rendered(page);
-  const { before, hidden } = await page.evaluate(async () => {
-    const { engine, host, ticks } = window.runtimeLab;
-    const before = engine.getStats().frameId;
-    requestAnimationFrame(() => {
-      host.style.width = '640px';
-    });
-    engine.setTheme('light');
-    requestAnimationFrame(() => {
-      host.style.contentVisibility = 'hidden';
-    });
-    await ticks(8);
-    const { frameId, idle } = engine.getStats();
-    return { before, hidden: { frameId, idle } };
-  });
-  expect(hidden).toEqual({ frameId: before, idle: true });
+for (const timing of ['during RAF', 'before RAF'] as const) {
+  for (const visibility of ['hidden', 'auto'] as const) {
+    test(`returns to idle when a resize ${timing} is followed by skipped ${visibility} layout`, async ({
+      page,
+    }) => {
+      await runtimePage(page);
+      await page.evaluate(() => {
+        const { host, layout, mount, scene } = window.runtimeLab;
+        host.style.width = '320px';
+        mount({ scene: layout.packScene(scene()) });
+      });
+      await rendered(page);
+      const { before, hidden } = await page.evaluate(
+        async ({ timing, visibility }) => {
+          const { engine, host, ticks } = window.runtimeLab;
+          const before = engine.getStats().frameId;
+          if (timing === 'before RAF') {
+            host.style.width = '640px';
+            engine.flyToEntity('test-0', { paddingCss: 20, durationMs: 0 });
+          } else {
+            requestAnimationFrame(() => {
+              host.style.width = '640px';
+            });
+          }
+          engine.setTheme('light');
+          requestAnimationFrame(() => {
+            if (visibility === 'auto') {
+              Object.assign(host.style, { position: 'absolute', top: '20000px' });
+            }
+            host.style.contentVisibility = visibility;
+          });
+          await ticks(8);
+          const { frameId, idle } = engine.getStats();
+          return { before, hidden: { frameId, idle } };
+        },
+        { timing, visibility },
+      );
+      expect(hidden).toEqual({ frameId: before, idle: true });
 
-  await page.evaluate(() => {
-    const { host } = window.runtimeLab;
-    host.style.width = '320px';
-    host.style.removeProperty('content-visibility');
-  });
-  await rendered(page, before);
-  expect(await page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(320);
-});
+      await page.evaluate(() => {
+        const { host } = window.runtimeLab;
+        host.style.width = '320px';
+        host.style.removeProperty('content-visibility');
+        host.style.removeProperty('position');
+        host.style.removeProperty('top');
+      });
+      await rendered(page, before);
+      expect(await page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(320);
+    });
+  }
+}
 
 test('uses the new CSS size in the first frame after a theme update and resize', async ({
   page,
