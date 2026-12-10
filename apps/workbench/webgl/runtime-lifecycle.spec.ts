@@ -287,10 +287,10 @@ for (const axis of ['width', 'height'] as const) {
     const result = await page.evaluate(async (axis) => {
       const { canvas, engine, gl, host, resetTrace, ticks, trace } = window.runtimeLab;
       const length = host.querySelector('svg')![axis].baseVal;
-      const readLength = Object.getOwnPropertyDescriptor(SVGLength.prototype, 'value')!.get!;
+      const lengthProperty = Object.getOwnPropertyDescriptor(SVGLength.prototype, 'value')!;
       Object.defineProperty(length, 'value', {
         get() {
-          const value = readLength.call(length) as number;
+          const value = lengthProperty.get!.call(length) as number;
           return value === 0 ? Math.fround(1e-20) : value;
         },
       });
