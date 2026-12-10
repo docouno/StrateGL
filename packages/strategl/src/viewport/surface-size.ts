@@ -20,13 +20,15 @@ function ambiguousDevicePixels(cssSize: string, tolerance: number, dpr: number):
   return Math.round((size - tolerance) * dpr) !== Math.round((size + tolerance) * dpr);
 }
 
+export type SurfaceSizeUse = 'draw' | 'fit' | 'pick';
+
 /** Observe the physical CSS border box, independently of visual transforms. */
 export function observeSurfaceSize(
   surface: HTMLElement,
   view: Window & typeof globalThis,
   signal: AbortSignal,
   resize: (width: number, height: number) => void,
-): { refreshSize(this: void): void; sizeIsCurrent(this: void, forFit?: boolean): boolean } {
+): { refreshSize(this: void): void; sizeIsCurrent(this: void, use?: SurfaceSizeUse): boolean } {
   let horizontal = true;
   let awaitingObservation = false;
   const style = view.getComputedStyle(surface);
@@ -34,13 +36,14 @@ export function observeSurfaceSize(
   let observedHeight = '';
   let observedBoxWidth = 0;
   let observedBoxHeight = 0;
+  let observedVisualWidth = 0;
+  let observedVisualHeight = 0;
   let observationMatchesLayout = false;
   let observedDpr = 1;
   let observedZoom = 1;
   let needsFreshFitSize = false;
   let backingSizeAmbiguous = false;
   let measurementTask: number | null = null;
-  let publishingSize = false;
   const path: Node[] = [];
 
   function observeBox(): void {
@@ -49,18 +52,26 @@ export function observeSurfaceSize(
     boxes.observe(surface, { box: 'border-box' });
   }
 
-  function sizeIsCurrent(forFit = false): boolean {
+  function matchesVisualSize(): boolean {
+    const rect = surface.getBoundingClientRect();
+    return rect.width === observedVisualWidth && rect.height === observedVisualHeight;
+  }
+
+  function matchesStyleSize(): boolean {
+    return style.width === observedWidth && style.height === observedHeight;
+  }
+
+  function sizeIsCurrent(use: SurfaceSizeUse = 'draw'): boolean {
     if (awaitingObservation || measurementTask !== null || signal.aborted) {
       return false;
     }
     if (
       observationMatchesLayout &&
-      style.width === observedWidth &&
-      style.height === observedHeight &&
+      matchesStyleSize() &&
       (view.devicePixelRatio || 1) === observedDpr &&
       (surface.currentCSSZoom ?? 1) === observedZoom &&
-      (!forFit || !needsFreshFitSize) &&
-      (!backingSizeAmbiguous || publishingSize)
+      (use !== 'fit' || !needsFreshFitSize) &&
+      (use !== 'draw' || !backingSizeAmbiguous || matchesVisualSize())
     ) {
       return true;
     }
@@ -70,15 +81,14 @@ export function observeSurfaceSize(
 
   function publishSize(): void {
     measurementTask = null;
-    if (signal.aborted) {
+    if (signal.aborted || awaitingObservation) {
       return;
     }
-    publishingSize = true;
-    try {
-      resize(observedBoxWidth, observedBoxHeight);
-    } finally {
-      publishingSize = false;
+    if (!matchesStyleSize() || !matchesVisualSize()) {
+      observeBox();
+      return;
     }
+    resize(observedBoxWidth, observedBoxHeight);
   }
 
   function parent(node: Node): Node | null {
@@ -176,6 +186,9 @@ export function observeSurfaceSize(
     observedBoxHeight = horizontal ? size.blockSize : size.inlineSize;
     observedWidth = style.width;
     observedHeight = style.height;
+    const visual = surface.getBoundingClientRect();
+    observedVisualWidth = visual.width;
+    observedVisualHeight = visual.height;
     observedDpr = view.devicePixelRatio || 1;
     observedZoom = surface.currentCSSZoom ?? 1;
     const widthTolerance = layoutTolerance(observedBoxWidth, observedZoom);

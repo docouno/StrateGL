@@ -261,35 +261,45 @@ test('presents the first frame on a fractionally sized and zoomed host', async (
   ).toEqual([301, 110]);
 });
 
-test('matches backing pixels on the first frame when zoom hides a fractional CSS resize', async ({
-  page,
-}) => {
-  await runtimePage(page);
-  const sizes = await page.evaluateHandle(() => {
-    const lab = window.runtimeLab;
-    Object.assign(lab.host.style, { zoom: '4', width: '3600.49609375px', height: '120px' });
-    const widths: number[] = [];
-    lab.mount({
-      scene: lab.layout.packScene(lab.scene()),
-      onFrame() {
-        widths.push(lab.gl.drawingBufferWidth);
-      },
+for (const reverted of [false, true]) {
+  test(`matches backing pixels when a fractional resize ${reverted ? 'reverts' : 'settles'}`, async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    const sizes = await page.evaluateHandle(() => {
+      const lab = window.runtimeLab;
+      Object.assign(lab.host.style, { zoom: '4', width: '3600.49609375px', height: '120px' });
+      const widths: number[] = [];
+      lab.mount({
+        scene: lab.layout.packScene(lab.scene()),
+        onFrame() {
+          widths.push(lab.gl.drawingBufferWidth);
+        },
+      });
+      return widths;
     });
-    return widths;
+    await rendered(page);
+    const before = await page.evaluate((reverted) => {
+      const { engine, host } = window.runtimeLab;
+      const { frameId } = engine.getStats();
+      requestAnimationFrame(() => {
+        host.style.width = '3600.5px';
+        if (reverted) {
+          setTimeout(() => {
+            host.style.width = '3600.49609375px';
+          });
+        }
+      });
+      engine.setTheme('light');
+      return frameId;
+    }, reverted);
+    await rendered(page, before);
+    expect(await sizes.evaluate((widths) => widths.slice(0, 2))).toEqual([
+      3600,
+      reverted ? 3600 : 3601,
+    ]);
   });
-  await rendered(page);
-  const before = await page.evaluate(() => {
-    const { engine, host } = window.runtimeLab;
-    const { frameId } = engine.getStats();
-    requestAnimationFrame(() => {
-      host.style.width = '3600.5px';
-    });
-    engine.setTheme('light');
-    return frameId;
-  });
-  await rendered(page, before);
-  expect(await sizes.evaluate((widths) => widths.slice(0, 2))).toEqual([3600, 3601]);
-});
+}
 
 test('allows an onFrame resize without entering the browser observer delivery loop', async ({
   page,

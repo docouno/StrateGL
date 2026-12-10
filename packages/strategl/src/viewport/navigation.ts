@@ -31,6 +31,14 @@ export interface ViewportNavigationHandle {
 
 const TAP_RADIUS_CSS = 4;
 
+function gestureSpan(resolved: number, observed: number, rounded: number): number {
+  if (Math.round(resolved) === rounded) {
+    // Keep the full ResizeObserver precision when the live CSS value agrees.
+    return Math.abs(resolved - observed) <= Math.max(1, observed) * 5e-6 ? observed : resolved;
+  }
+  return Math.round(observed) === rounded ? observed : rounded;
+}
+
 export function attachNavigation(
   surface: HTMLElement,
   camera: Pick<ViewportCamera, 'widthCss' | 'heightCss' | 'zoom' | 'panBy' | 'zoomAt'>,
@@ -113,12 +121,24 @@ export function attachNavigation(
     if (!dragging) {
       startX = panX = x;
       startY = panY = y;
+      const style = view.getComputedStyle(surface);
       const { offsetWidth, offsetHeight } = surface;
-      tapScaleX =
-        (offsetWidth === Math.round(camera.widthCss) ? camera.widthCss : offsetWidth) / rect.width;
-      tapScaleY =
-        (offsetHeight === Math.round(camera.heightCss) ? camera.heightCss : offsetHeight) /
-        rect.height;
+      let width = Number.parseFloat(style.width);
+      let height = Number.parseFloat(style.height);
+      if (style.boxSizing !== 'border-box') {
+        width +=
+          Number.parseFloat(style.paddingLeft) +
+          Number.parseFloat(style.paddingRight) +
+          Number.parseFloat(style.borderLeftWidth) +
+          Number.parseFloat(style.borderRightWidth);
+        height +=
+          Number.parseFloat(style.paddingTop) +
+          Number.parseFloat(style.paddingBottom) +
+          Number.parseFloat(style.borderTopWidth) +
+          Number.parseFloat(style.borderBottomWidth);
+      }
+      tapScaleX = gestureSpan(width, camera.widthCss, offsetWidth) / rect.width;
+      tapScaleY = gestureSpan(height, camera.heightCss, offsetHeight) / rect.height;
     }
     // Focus handlers may synchronously redirect focus or dispose the adapter.
     surface.focus({ preventScroll: true });
@@ -254,8 +274,6 @@ export function attachNavigation(
     const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
     const usablePoint = usable(rect);
-    const sx = camera.widthCss / rect.width;
-    const sy = camera.heightCss / rect.height;
     const crossed = usablePoint && !dragging && exceedsRadius(x, y);
     const tap =
       tapAllowed &&
@@ -269,8 +287,8 @@ export function attachNavigation(
       !pathHasControl(event.composedPath(), view) &&
       allowsPoint(x, y, rect);
     // Clear the contact before capture release or any callback.
-    const panDx = (x - panX) * sx;
-    const panDy = (y - panY) * sy;
+    const panDx = (x - panX) * tapScaleX;
+    const panDy = (y - panY) * tapScaleY;
     end(index, event.pointerId);
     if (crossed && containsPoint(x, y, rect) && !event.defaultPrevented) {
       camera.panBy(panDx, panDy);

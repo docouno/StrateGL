@@ -75,6 +75,35 @@ test('refresh restores the observed border box after a rounded transform estimat
   await expect.poll(width).toBe(3600.484375);
 });
 
+test('a queued observation cannot roll back a newer synchronous refresh', async ({ page }) => {
+  await mount(page, 'plan', '#surface { width: 640px }');
+  const widths = await page.evaluate(async () => {
+    const { attachViewportNavigation, createViewportCamera } = await import('strategl');
+    window.detachViewport();
+    const surface = document.querySelector<HTMLElement>('#surface')!;
+    const widths: number[] = [];
+    const camera = createViewportCamera({
+      invalidate() {
+        widths.push(camera.widthCss);
+      },
+    });
+    const nav = attachViewportNavigation(surface, camera);
+    requestAnimationFrame(() => {
+      surface.style.width = '200px';
+      setTimeout(() => {
+        surface.style.width = '300px';
+        nav.refreshSize();
+      });
+    });
+    for (let i = 0; i < 10; i++) {
+      await new Promise<void>((done) => requestAnimationFrame(() => done()));
+    }
+    nav.dispose();
+    return widths;
+  });
+  expect(widths).toEqual([640, 300]);
+});
+
 for (const mode of ['isometric', 'plan'] as const) {
   test(`tracks the wheel anchor, drag and focused screen axes in ${mode}`, async ({ page }) => {
     await mount(page, mode, '#host { transform: scale(2) }');

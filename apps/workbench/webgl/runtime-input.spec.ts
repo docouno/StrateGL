@@ -66,8 +66,94 @@ test('preserves a native tap and detail hysteresis when changing scene accents',
   expect(await detail()).toBe('coarse');
 });
 
+test('picks the displayed scene at a fractional size with CSS zoom', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    Object.assign(lab.host.style, { width: '300.5px', zoom: '1.25' });
+    lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+  });
+  await rendered(page);
+  const { x, y } = await nodePoint(page);
+  await page.mouse.move(x * 1.25, y * 1.25);
+  await expect.poll(() => hover(page)).toBe('test-0');
+  await page.mouse.down();
+  await page.mouse.up();
+  expect(await selection(page)).toEqual(['test-0']);
+});
+
+test('replays a tap when a transient resize returns to the displayed box before drawing', async ({
+  page,
+}) => {
+  await mountScene(page);
+  const { x, y } = await nodePoint(page);
+  await page.evaluate(() => {
+    const { host } = window.runtimeLab;
+    window.addEventListener(
+      'pointerup',
+      () => {
+        host.style.width = '700px';
+      },
+      {
+        capture: true,
+        once: true,
+      },
+    );
+    window.addEventListener(
+      'pointerup',
+      () => {
+        host.style.removeProperty('width');
+      },
+      {
+        once: true,
+      },
+    );
+  });
+  await page.mouse.click(x, y);
+  await expect.poll(() => selection(page)).toEqual(['test-0']);
+});
+
 test.describe('scaled viewport at DPR 2', () => {
   test.use({ deviceScaleFactor: 2 });
+
+  test('keeps exactly four CSS pixels within tap radius when press resizes the host', async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    await page.evaluate(() => {
+      const { layout, host, mount } = window.runtimeLab;
+      Object.assign(host.style, {
+        width: '390px',
+        height: '120px',
+        transformOrigin: '0 0',
+        transform: 'scale(2, 1.5)',
+      });
+      const engine = mount({
+        scene: layout.packScene(layout.buildFlatScene({ nodeCount: 100 })),
+        viewMode: 'plan',
+      });
+      const { minU, maxU, minV, maxV } = engine.interaction.getTarget('node-0')!.bounds;
+      engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 150 }, 0);
+      window.addEventListener(
+        'pointerdown',
+        () => {
+          host.style.width = '200.75px';
+        },
+        {
+          capture: true,
+          once: true,
+        },
+      );
+    });
+    await rendered(page);
+    await page.mouse.move(199, 90);
+    await page.mouse.down();
+    await expect.poll(() => page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(402);
+    await page.mouse.move(207, 90);
+    await page.mouse.up();
+    expect(await selection(page)).toEqual(['node-0']);
+  });
+
   test('arbitrates a CSS tap, drag, and graph focus without duplicate selection', async ({
     page,
   }) => {
