@@ -40,7 +40,10 @@ function setup() {
   function pointer(type: string) {
     host.dispatchEvent(new PointerEvent(type, { pointerId: 4, button: 0 }));
   }
-  return { monitor, frame, pointer };
+  function wheel(deltaY: number) {
+    host.dispatchEvent(new WheelEvent('wheel', { deltaY }));
+  }
+  return { monitor, frame, pointer, wheel };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -68,6 +71,32 @@ it('measures separate drag frames until input goes quiet, including while held',
   expect(monitor.snapshot().fps).toBe(100);
   pointer('pointerup');
   expect(monitor.snapshot().activity).toBe('idle');
+  monitor.detach();
+});
+
+it('expires wheel samples at a zoom limit while wheel events keep arriving', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const { monitor, frame, wheel } = setup();
+  wheel(-1);
+  await frame(10, null, true);
+  wheel(-1);
+  await frame(26, null, true);
+  expect(monitor.snapshot().fps).toBe(62.5);
+
+  for (let i = 0; i < 20; i++) {
+    vi.advanceTimersByTime(35);
+    wheel(-1);
+    if (i >= 3) {
+      expect(monitor.snapshot()).toMatchObject({ activity: 'idle', fps: 0, p95: null });
+    }
+  }
+
+  wheel(1);
+  await frame(726, null, true);
+  expect(monitor.snapshot()).toMatchObject({ activity: 'drawing', fps: null, p95: null });
+  wheel(1);
+  await frame(742, null, true);
+  expect(monitor.snapshot()).toMatchObject({ fps: 62.5, p95: 16 });
   monitor.detach();
 });
 

@@ -65,13 +65,18 @@ export function openSession(
         engine.setScene(prepared.snapshot);
         observeScene(settings.scene, prepared.placed);
       }
-      if (applied.mode !== settings.mode || restoreScene) {engine.setViewMode(settings.mode);}
+      if (applied.mode !== settings.mode || restoreScene) {
+        engine.setViewMode(settings.mode);
+      }
       if (applied.night !== settings.night || applied.mono !== settings.mono || restoreScene) {
         engine.setTheme(settings.night ? 'dark' : 'light', settings.mono);
       }
-      if (applied.motion !== settings.motion || restoreScene)
-        {engine.setReducedMotion(reducedMotion(settings));}
-      if (changed || action !== 'change') {fitScene(engine, prepared.snapshot);}
+      if (applied.motion !== settings.motion || restoreScene) {
+        engine.setReducedMotion(reducedMotion(settings));
+      }
+      if (changed || action !== 'change') {
+        fitScene(engine, prepared.snapshot);
+      }
       applied = settings;
     },
     subscribeFrame(listener: (time: number) => void) {

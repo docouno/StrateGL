@@ -1,8 +1,15 @@
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import { expect, imageColors, openApp, pixelDiff, test, waitIdle } from './app-fixture.js';
 
 function hud(page: Page) {
   return page.getByRole('button', { name: 'Performance and state' });
+}
+
+function exposedAtCenter(locator: Locator) {
+  return locator.evaluate((element) => {
+    const { x, y, width, height } = element.getBoundingClientRect();
+    return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+  });
 }
 
 function metric(page: Page, label: string) {
@@ -85,63 +92,74 @@ test('exposes an unavailable WebGL 2 context as a startup error', async ({ page 
       return Reflect.apply(original, this, args);
     } as typeof original;
   });
-  await page.goto('https://workbench.test/?scene=prisms-100');
-  await expect(page.getByRole('alert')).toContainText(/WebGL/i);
+  await page.setViewportSize({ width: 360, height: 720 });
+  await page.goto('https://workbench.test/?scene=prisms-100&drawer=controls');
+  const alert = page.getByRole('alert');
+  await expect(alert).toContainText(/WebGL/i);
+  expect(await exposedAtCenter(alert)).toBe(true);
+  await expect(hud(page)).toContainText('FAILED');
+  expect(await exposedAtCenter(hud(page))).toBe(true);
   await expect(page.getByText('IDLE 0 FPS', { exact: true })).toHaveCount(0);
   expect(await page.evaluate(() => window.appTrace.frames.length)).toBe(0);
 });
 
-test('restores the same WebGL surface, graph and specimen after a real context loss', async ({
-  page,
-}) => {
-  await openApp(page, '?scene=prisms-100&drawer=assets&motion=reduce');
-  await page.waitForFunction(() => window.appTrace.previews.length > 0);
-  await waitIdle(page);
-  const canvas = page.locator('canvas');
-  const original = await canvas.elementHandle();
-  const frame = await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.frameId);
-  const before = await page.screenshot();
-  const clip = await page.evaluate(() => {
-    const preview = window.appTrace.previews[0]!;
-    return preview.clipCss ?? preview.rectCss;
-  });
-  const tile = await page.screenshot({ clip });
-  expect(await imageColors(page, tile)).toBeGreaterThan(1);
+for (const width of [1280, 360]) {
+  test(`restores the same WebGL surface, graph and specimen after a real context loss at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 720 });
+    await openApp(page, '?scene=prisms-100&drawer=assets&motion=reduce');
+    await page.waitForFunction(() => window.appTrace.previews.length > 0);
+    await waitIdle(page);
+    const canvas = page.locator('canvas');
+    const original = await canvas.elementHandle();
+    const frame = await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.frameId);
+    const before = await page.screenshot();
+    const clip = await page.evaluate(() => {
+      const preview = window.appTrace.previews[0]!;
+      return preview.clipCss ?? preview.rectCss;
+    });
+    const tile = await page.screenshot({ clip });
+    expect(await imageColors(page, tile)).toBeGreaterThan(1);
 
-  const extension = await page.evaluateHandle(() => {
-    const [context] = window.appTrace.contexts;
-    return context!.getExtension('WEBGL_lose_context')!;
-  });
-  await extension.evaluate((ext) => ext.loseContext());
-  await expect(hud(page)).toContainText('CONTEXT LOST');
-  await expect(hud(page)).not.toContainText('IDLE');
-  expect(await page.evaluate(() => window.appTrace.losses)).toBe(1);
-  await extension.evaluate((ext) => ext.restoreContext());
-  await page.waitForFunction(
-    (previous) => (window.appTrace.frames.at(-1)?.stats.frameId ?? 0) > previous,
-    frame,
-  );
-  const restored = await page.evaluate(() => {
-    const trace = window.appTrace;
-    const [context] = trace.contexts;
-    trace.losses = 0;
-    const unexpected = trace.errors.filter((error) => error !== context!.CONTEXT_LOST_WEBGL);
-    trace.errors.length = 0;
-    return { states: trace.states, unexpected };
-  });
-  expect(restored.states.slice(-3)).toEqual(['lost', 'pending', 'ready']);
-  expect(restored.unexpected).toEqual([]);
-  await waitIdle(page);
-  expect(await original.evaluate((element) => element === document.querySelector('canvas'))).toBe(
-    true,
-  );
-  expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
-  expect(await pixelDiff(page, tile, await page.screenshot({ clip }))).toBe(0);
-  expect(await pixelDiff(page, before, await page.screenshot())).toBe(0);
+    const extension = await page.evaluateHandle(() => {
+      const [context] = window.appTrace.contexts;
+      return context!.getExtension('WEBGL_lose_context')!;
+    });
+    await extension.evaluate((ext) => ext.loseContext());
+    await expect(hud(page)).toContainText('CONTEXT LOST');
+    expect(await exposedAtCenter(hud(page))).toBe(true);
+    await expect(hud(page)).not.toContainText('IDLE');
+    expect(await page.evaluate(() => window.appTrace.losses)).toBe(1);
+    await extension.evaluate((ext) => ext.restoreContext());
+    await page.waitForFunction(
+      (previous) => (window.appTrace.frames.at(-1)?.stats.frameId ?? 0) > previous,
+      frame,
+    );
+    const restored = await page.evaluate(() => {
+      const trace = window.appTrace;
+      const [context] = trace.contexts;
+      trace.losses = 0;
+      const unexpected = trace.errors.filter((error) => error !== context!.CONTEXT_LOST_WEBGL);
+      trace.errors.length = 0;
+      return { states: trace.states, unexpected };
+    });
+    expect(restored.states.slice(-3)).toEqual(['lost', 'pending', 'ready']);
+    expect(restored.unexpected).toEqual([]);
+    await waitIdle(page);
+    expect(await original.evaluate((element) => element === document.querySelector('canvas'))).toBe(
+      true,
+    );
+    expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+    expect(await pixelDiff(page, tile, await page.screenshot({ clip }))).toBe(0);
+    expect(await pixelDiff(page, before, await page.screenshot())).toBe(0);
 
-  const focus = page.locator('[data-specimen] button:enabled').first();
-  await focus.click();
-  await waitIdle(page);
-  const afterFocus = await page.evaluate(() => window.appTrace.frames.at(-1)!);
-  expect(afterFocus.stats.visibleInstances).toBeLessThan(101);
-});
+    const focus = page.locator('[data-specimen] button:enabled').first();
+    await focus.click();
+    // The restored overview may still be the last idle frame when click returns.
+    await expect
+      .poll(() => page.evaluate(() => window.appTrace.frames.at(-1)!.stats.visibleInstances))
+      .toBeLessThan(101);
+    await waitIdle(page);
+  });
+}

@@ -46,7 +46,7 @@ export class PerfMonitor {
           return;
         }
         if (pointers.size === 0) {
-          this.endSeries();
+          this.resetSamples();
         }
         pointers.add(event.pointerId);
       },
@@ -169,17 +169,22 @@ export class PerfMonitor {
       return;
     }
     if (this.gesture !== gesture) {
-      this.endSeries();
+      this.resetSamples();
     }
     this.gesture = gesture;
     this.inputPending = true;
     this.released = false;
-    this.scheduleQuiet();
+    // Once armed, only a successful frame extends the deadline. The camera
+    // can keep receiving inputs at a zoom limit without requesting a frame.
+    if (this.timer === undefined) {
+      this.scheduleQuiet();
+    }
   }
 
   private scheduleQuiet(): void {
     window.clearTimeout(this.timer);
     this.timer = window.setTimeout(() => {
+      this.timer = undefined;
       if (this.source?.getStats().idle) {
         this.showIdle();
       }
@@ -189,6 +194,10 @@ export class PerfMonitor {
   private endSeries(): void {
     window.clearTimeout(this.timer);
     this.timer = undefined;
+    this.resetSamples();
+  }
+
+  private resetSamples(): void {
     this.intervals.length = 0;
     this.previousAt = null;
     this.gesture = null;
@@ -198,7 +207,10 @@ export class PerfMonitor {
 
   private showIdle(): void {
     this.endSeries();
-    this.publish(this.frameStats ? 'idle' : 'ready');
+    const activity = this.frameStats ? 'idle' : 'ready';
+    if (this.reading.activity !== activity || this.reading.frame !== this.frameStats) {
+      this.publish(activity);
+    }
   }
 
   private refresh(stats: EngineStats): void {
@@ -220,6 +232,7 @@ export class PerfMonitor {
       activity === 'drawing' &&
       this.reading.activity === activity &&
       this.reading.fps !== null &&
+      samples.length > 0 &&
       at - this.lastDisplayAt < 100
     ) {
       return;

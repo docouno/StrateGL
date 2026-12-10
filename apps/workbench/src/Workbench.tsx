@@ -255,9 +255,9 @@ export function Workbench() {
                 runButton={runButton}
                 ready={backend === 'ready'}
                 onChange={change}
-                onRun={() =>
-                  benchmark().catch((failure: unknown) => setError(errorMessage(failure)))
-                }
+                onRun={() => {
+                  benchmark().catch((failure: unknown) => setError(errorMessage(failure)));
+                }}
                 status={report?.summary ?? null}
                 download={report?.url ?? null}
               />

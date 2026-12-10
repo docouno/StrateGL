@@ -1,6 +1,8 @@
-import { readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readFile, rename, writeFile } from 'node:fs/promises';
 import process, { argv, env } from 'node:process';
 import { chromium } from '@playwright/test';
+import { buildDigest, confirmDisplay, displayVerdict, waitForReport } from './driver.ts';
 import { evaluateHardware } from '../src/benchmark-report.ts';
 
 const [profilePath, outputPath] = argv.slice(2);
@@ -8,6 +10,7 @@ const workbenchOrigin = 'https://workbench.test';
 const startedAt = new Date().toISOString();
 const failures = new Set();
 const unverified = [];
+const servedFiles = new Map();
 let browser;
 let context;
 let page;
@@ -38,7 +41,11 @@ async function serveBuild(route) {
   }
   const file = pathname === '/' ? '/index.html' : pathname;
   try {
-    await route.fulfill({ path: new URL(`../dist${file}`, import.meta.url).pathname });
+    const body = await readFile(new URL(`../dist${file}`, import.meta.url));
+    servedFiles.set(file, createHash('sha256').update(body).digest('hex'));
+    const contentType =
+      file === '/index.html' ? 'text/html' : file.endsWith('.js') ? 'text/javascript' : 'text/css';
+    await route.fulfill({ body, contentType });
   } catch (error) {
     failures.add(`Failed to serve ${file}: ${error.message}`);
     await route.abort().catch(() => {});
@@ -85,7 +92,6 @@ async function readProfile(path) {
     adapterClass: json.adapterClass,
     hardwareAccelerationConfirmed: json.hardwareAccelerationConfirmed,
     refreshHz: json.refreshHz,
-    buildSha: env.BENCHMARK_SHA,
   };
 }
 
@@ -123,9 +129,6 @@ async function run() {
   ) {
     throw new Error('Supply the loopback CDP endpoint of a dedicated local Chromium.');
   }
-  if (env.BENCHMARK_DIRTY !== '0') {
-    unverified.push('The working tree differs from the recorded build commit.');
-  }
 
   browser = await chromium.connectOverCDP(cdp.href, { noDefaults: true, timeout: 15_000 });
   operator.browserVersion = browser.version();
@@ -156,7 +159,8 @@ async function run() {
 
   await page.getByRole('button', { name: 'Run benchmark', exact: true }).click({ timeout: 30_000 });
   const download = page.getByRole('link', { name: 'Download report', exact: true });
-  await download.waitFor({ timeout: 600_000 });
+  const cancelButton = page.getByRole('button', { name: 'Cancel benchmark', exact: true });
+  await waitForReport(download, cancelButton, (message) => failures.add(message));
   report = await download.evaluate(async (link) => (await fetch(link.href)).json());
 }
 
@@ -173,6 +177,9 @@ try {
   process.off('SIGTERM', cancel);
 }
 
+if (operator && servedFiles.size > 0) {
+  operator.buildSha = buildDigest(servedFiles);
+}
 let verdict;
 try {
   verdict = report
@@ -187,7 +194,30 @@ const status = failures.size
     ? 'unverified'
     : verdict.status;
 const reasons = [...new Set([...verdict.reasons, ...failures, ...unverified])];
-const result = { startedAt, ...report, operator, chromiumGpu, ...verdict, status, reasons };
-await writeFile(outputPath, JSON.stringify(result, null, 2) + '\n');
-console.log([status.toUpperCase(), ...reasons].join('\n'));
-process.exitCode = status === 'pass' ? 0 : 1;
+const source = { commit: env.BENCHMARK_SHA, dirty: env.BENCHMARK_DIRTY !== '0' };
+const result = { startedAt, ...report, source, operator, chromiumGpu, ...verdict, status, reasons };
+
+async function save() {
+  const temp = outputPath + '.tmp';
+  await writeFile(temp, JSON.stringify(result, null, 2) + '\n');
+  await rename(temp, outputPath);
+}
+
+if (status === 'pass' || status === 'fail') {
+  // A refresh-only change is invisible to Web APIs. Keep every measurement if
+  // the terminal closes or the operator leaves before confirming the run.
+  Object.assign(result, displayVerdict(status, reasons, 'unconfirmed'));
+  await save();
+  if (process.stdin.isTTY) {
+    const confirmation = await confirmDisplay(
+      process.stdin,
+      process.stdout,
+      operator.displayMode,
+      operator.refreshHz,
+    );
+    Object.assign(result, displayVerdict(status, reasons, confirmation));
+  }
+}
+await save();
+console.log([result.status.toUpperCase(), ...result.reasons].join('\n'));
+process.exitCode = result.status === 'pass' ? 0 : 1;

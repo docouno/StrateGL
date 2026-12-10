@@ -136,7 +136,7 @@ it.each<[string, Partial<BenchmarkReport['environment']>, Partial<HardwareProfil
   expect(evaluateHardware(report, { ...laptop, ...operator }).status).toBe('unverified');
 });
 
-it('includes the last submission delay and detects a WebGL error after the last callback', async () => {
+async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stalled') {
   const canvas = document.createElement('canvas');
   canvas.width = window.innerWidth;
   canvas.height = window.innerHeight;
@@ -185,7 +185,7 @@ it('includes the last submission delay and detects a WebGL error after the last 
     }
     queued = true;
     const continuous = insideFrame;
-    queueMicrotask(() => {
+    const present = () => {
       queued = false;
       step = continuous ? step + 1 : 0;
       // Six slow submissions pass p95. Delaying the last draw adds a seventh
@@ -207,7 +207,12 @@ it('includes the last submission delay and detects a WebGL error after the last 
       onFrame?.(at);
       insideFrame = false;
       Object.assign(stats, { idle: !queued });
-    });
+    };
+    if (timing === 'post-submit-delay') {
+      queueMicrotask(present);
+    } else if (step !== 106) {
+      window.setTimeout(present, 3500);
+    }
   }
   const camera = createViewportCamera({
     widthCss: canvas.width,
@@ -249,7 +254,7 @@ it('includes the last submission delay and detects a WebGL error after the last 
     panBy: (...args) => camera.panBy(...args),
     project: (...args) => camera.project(...args),
   };
-  const report = await runBenchmark({
+  const report = runBenchmark({
     engine,
     canvas,
     subscribeFrame(fn) {
@@ -261,6 +266,14 @@ it('includes the last submission delay and detects a WebGL error after the last 
     subscribeState: () => () => {},
     signal: new AbortController().signal,
   });
+  if (timing === 'slow-then-stalled') {
+    await vi.runAllTimersAsync();
+  }
+  return { report: await report, silenceMs: performance.now() - at };
+}
+
+it('includes the last submission delay and detects a WebGL error after the last callback', async () => {
+  const { report } = await runSimulatedFrames('post-submit-delay');
   const series = report.trajectories[0]!;
   expect(report.status).toBe('invalid');
   expect(report.reasons).toEqual(['WebGL error 0x502']);
@@ -272,4 +285,22 @@ it('includes the last submission delay and detects a WebGL error after the last 
   intervals[119] = 16;
   expect(distribution(intervals)?.p95).toBeCloseTo(16, 8);
   expect(distribution(series.samples.map((sample) => sample.frameTimeMs))?.p95).toBe(16);
+});
+
+it('keeps slow frames past three minutes and times out only after submissions stop', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  try {
+    const { report, silenceMs } = await runSimulatedFrames('slow-then-stalled');
+    expect(silenceMs).toBe(180_000);
+    expect(report.status).toBe('invalid');
+    expect(report.reasons).toEqual(['Timed out waiting for the next benchmark frame']);
+    expect(report.trajectories[0]).toMatchObject({
+      name: 'isometric-pan',
+      sampleCount: 106,
+      frameMs: { p95: 3500 },
+    });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
 });

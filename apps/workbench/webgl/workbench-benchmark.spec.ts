@@ -31,14 +31,14 @@ test('runs the complete 10k benchmark from Controls and downloads its software d
   page,
 }) => {
   // Rendering all 600 trajectory frames in software may take several minutes.
-  test.setTimeout(20 * 60_000);
+  test.setTimeout(45 * 60_000);
   await openApp(page);
   await page.getByRole('button', { name: 'Controls', exact: true }).click();
   const initialUrl = page.url();
   await page.getByRole('button', { name: 'Run benchmark', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Cancel benchmark' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'Download report' })).toBeVisible({
-    timeout: 18 * 60_000,
+    timeout: 44 * 60_000,
   });
   const report = await downloadReport(page);
   expect(report.status, report.reasons.join(', ')).toBe('diagnostic');

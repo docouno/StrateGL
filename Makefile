@@ -37,7 +37,8 @@ benchmark-workbench:
 		results=$$(mktemp -d "$(CURDIR)/.artifacts/8-visual-workbench-and-benchmarks/benchmark/run.XXXXXXXX"); \
 		printf 'Hardware benchmark report: %s/report.json\n' "$$results"; \
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
-		docker run --rm --init --network host --user "$$(id -u):$$(id -g)" --env HOME=/tmp \
+		tty_flag=; if test -t 0; then tty_flag=-it; fi; \
+		docker run $$tty_flag --rm --init --network host --user "$$(id -u):$$(id -g)" --env HOME=/tmp \
 			--env BENCHMARK_CDP --env BENCHMARK_SHA="$$(git rev-parse HEAD)" --env BENCHMARK_DIRTY="$$dirty" \
 			--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench,dst=/workspace/apps/workbench,readonly" \

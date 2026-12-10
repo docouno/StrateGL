@@ -101,6 +101,8 @@ type Observe = (
   accept: (submittedAtMs: number, stats: EngineStats) => boolean,
 ) => Promise<void>;
 
+const frameTimeoutMs = 180_000;
+
 function observeFrames(
   context: BenchmarkContext,
   signal: AbortSignal,
@@ -116,13 +118,20 @@ function observeFrames(
       await new Promise<void>((resolve, reject) => {
         aborted = () => reject(asError(signal.reason));
         signal.addEventListener('abort', aborted, { once: true });
-        timer = window.setTimeout(
-          () => reject(new Error('Timed out waiting for benchmark frames')),
-          180_000,
-        );
+        let deadline = performance.now() + frameTimeoutMs;
+        function checkProgress() {
+          const remaining = deadline - performance.now();
+          if (remaining <= 0) {
+            reject(new Error('Timed out waiting for the next benchmark frame'));
+          } else {
+            timer = window.setTimeout(checkProgress, Math.ceil(remaining));
+          }
+        }
+        timer = window.setTimeout(checkProgress, frameTimeoutMs);
         unsubscribe = context.subscribeFrame((submittedAtMs) => {
           try {
             signal.throwIfAborted();
+            deadline = submittedAtMs + frameTimeoutMs;
             const stats = context.engine.getStats();
             checkEnvironment(environment, context.canvas, stats);
             checkInteraction(context.engine);

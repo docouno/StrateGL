@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { readFileSync, readdirSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import ts from 'typescript';
 import { expect, it } from 'vitest';
 import app from '../package.json';
@@ -15,8 +15,8 @@ const dependencies = new Set(Object.keys({ ...app.dependencies, ...app.devDepend
 
 function permitted(name: string, file: string): boolean {
   if (name.startsWith('./') || name.startsWith('../')) {
-    const path = relative(root, resolve(dirname(file), name));
-    return !path.startsWith('../') && !path.split('/').includes('node_modules');
+    const segments = relative(root, resolve(dirname(file), name)).split(sep);
+    return segments[0] !== '..' && !segments.includes('node_modules');
   }
   if (name === library.name || name.startsWith(library.name + '/')) {
     return entryPoints.has(name);
@@ -37,7 +37,11 @@ function violations(file: string, source: string): string[] {
       path = node.argument.literal;
     } else if (ts.isExternalModuleReference(node)) {
       path = node.expression;
-    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+    } else if (
+      ts.isCallExpression(node) &&
+      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+        (ts.isIdentifier(node.expression) && node.expression.text === 'require'))
+    ) {
       path = node.arguments[0];
     }
     if (path && (!ts.isStringLiteralLike(path) || !permitted(path.text, file))) {
@@ -84,4 +88,18 @@ it('rejects private imports, type imports, re-exports, aliases and dynamic path 
   expect(
     violations(file, "const route = { path: '../../packages/strategl/dist/index.mjs' };"),
   ).toEqual([]);
+});
+
+it('checks CommonJS requires against the same package and directory boundaries', () => {
+  const file = join(root, 'src', 'fixture.cjs');
+  for (const statement of [
+    "require('../../../packages/strategl/dist/layout.mjs');",
+    "require('../../workbench-extra/module.cjs');",
+    "require('../..');",
+    "require('strategl/dist/layout.mjs');",
+    'require(variable);',
+  ]) {
+    expect(violations(file, statement), statement).toHaveLength(1);
+  }
+  expect(violations(file, "require('strategl/layout'); require('./helpers.cjs');")).toEqual([]);
 });

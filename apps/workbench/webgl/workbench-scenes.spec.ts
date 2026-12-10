@@ -96,19 +96,31 @@ test('default 10k overview keeps the graph resident through camera commands @sna
   }));
   expect(marker.writes).toBeGreaterThan(0);
 
+  let presented = await sceneImage(page);
+  async function expectGraphMoved(command: string) {
+    const next = await sceneImage(page);
+    expect(await pixelDiff(page, presented, next), command).toBeGreaterThan(1000);
+    presented = next;
+  }
+
   for (const mode of ['isometric', 'plan'] as const) {
-    if (mode === 'plan') {
-      await page.getByRole('button', { name: 'Controls', exact: true }).click();
-      await page.getByRole('button', { name: 'Plan', exact: true }).click();
-      await page.getByRole('button', { name: 'Close panel' }).click();
-      await waitIdle(page);
-    }
     const start = await lastFrame(page);
     expect(start.stats.viewMode).toBe(mode);
     const pan = await keyFrame(page, 'ArrowRight');
     expect(pan.origin.x - start.origin.x).toBeCloseTo(-48, 5);
+    await expectGraphMoved(mode + ' pan');
     const zoom = await keyFrame(page, '=');
     expect(zoom.unit.x - zoom.origin.x).toBeCloseTo(1.25 * (pan.unit.x - pan.origin.x), 5);
+    await expectGraphMoved(mode + ' zoom');
+
+    const nextMode = mode === 'isometric' ? 'plan' : 'isometric';
+    await page.getByRole('button', { name: 'Controls', exact: true }).click();
+    const label = nextMode === 'plan' ? 'Plan' : 'Isometric';
+    await page.getByRole('button', { name: label, exact: true }).click();
+    await page.getByRole('button', { name: 'Close panel' }).click();
+    await expect.poll(async () => (await lastFrame(page)).stats.viewMode).toBe(nextMode);
+    await waitIdle(page);
+    await expectGraphMoved(mode + ' to ' + nextMode);
   }
   const motion = await page.evaluate(
     (marker) => ({
@@ -117,7 +129,7 @@ test('default 10k overview keeps the graph resident through camera commands @sna
     }),
     marker,
   );
-  expect(motion.frames.length).toBeGreaterThanOrEqual(5);
+  expect(motion.frames.length).toBeGreaterThanOrEqual(6);
   for (const frame of motion.frames) {
     expect(frame.stats.chunkUploads).toBe(0);
     expect(frame.stats.visibleInstances).toBeGreaterThan(0);
