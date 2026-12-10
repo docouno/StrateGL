@@ -56,6 +56,8 @@ export function observeRuntimeSurface(
   let units = 0;
   let width = 0;
   let height = 0;
+  let hasLayout = false;
+  let observedNonempty = false;
   let awaitingObservation = true;
   let task: number | null = null;
 
@@ -88,7 +90,8 @@ export function observeRuntimeSurface(
   function readSize(): Readonly<SurfaceSize> {
     // WebKit refreshes live SVG lengths when HTML layout is resolved.
     void surface.offsetWidth;
-    if (!sensor.checkVisibility(layoutVisibility)) {
+    hasLayout = sensor.checkVisibility(layoutVisibility);
+    if (!hasLayout) {
       measuredWidth = measuredHeight = measuredZoom = 0;
       size.width = size.height = 0;
       layout.width = layout.height = 0;
@@ -139,16 +142,23 @@ export function observeRuntimeSurface(
       return;
     }
     const measured = readSize();
+    if (!hasLayout && !awaitingObservation && observedNonempty) {
+      // The last delivery was visible. A reveal at that same size must be
+      // observable again even if the browser skipped the intervening layout.
+      observe();
+    }
     Object.assign(publishedLayout, layout);
     width = measured.width;
     height = measured.height;
     resize(width, height);
   }
 
-  const observer = new view.ResizeObserver(() => {
+  const observer = new view.ResizeObserver(([entry]) => {
     if (signal.aborted) {
       return;
     }
+    const box = entry?.borderBoxSize[0];
+    observedNonempty = box !== undefined && box.inlineSize > 0 && box.blockSize > 0;
     awaitingObservation = false;
     // Peers may still change layout during delivery. Read the live size once
     // the browser leaves the observer loop, before committing camera and GPU.

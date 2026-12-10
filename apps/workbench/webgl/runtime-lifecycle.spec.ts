@@ -207,6 +207,72 @@ for (const timing of ['during RAF', 'before RAF'] as const) {
   }
 }
 
+for (const visibility of ['hidden', 'auto'] as const) {
+  test(`renders at the observed size after a peer skips ${visibility} layout`, async ({ page }) => {
+    await runtimePage(page);
+    await page.evaluate(() => {
+      const { host, layout, mount, scene } = window.runtimeLab;
+      host.style.width = '320px';
+      mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+    });
+    await rendered(page);
+
+    const result = await page.evaluate(async (visibility) => {
+      const { engine, gl, host, ticks } = window.runtimeLab;
+      const before = engine.getStats().frameId;
+      const peer = document.createElement('div');
+      peer.style.width = '3px';
+      document.body.append(peer);
+      const observer = new ResizeObserver(([entry]) => {
+        if (entry?.contentRect.width === 5) {
+          if (visibility === 'auto') {
+            Object.assign(host.style, { position: 'absolute', top: '20000px' });
+          }
+          host.style.contentVisibility = visibility;
+          observer.disconnect();
+        }
+      });
+      observer.observe(peer);
+      await ticks(3);
+
+      host.style.width = '640px';
+      peer.style.width = '5px';
+      engine.fitBounds(
+        { minU: 0, minV: 0, minZ: 0, maxU: 1000, maxV: 1, maxHeightZ: 0 },
+        { durationMs: 0, paddingCss: 20 },
+      );
+      await ticks(8);
+      const skipped = { frameId: engine.getStats().frameId, idle: engine.getStats().idle };
+
+      if (visibility === 'auto') {
+        window.scrollTo(0, 19950);
+      } else {
+        host.style.removeProperty('content-visibility');
+      }
+      await ticks(12);
+      const min = engine.project(0, 0, 0, { x: 0, y: 0 });
+      const max = engine.project(1000, 0, 0, { x: 0, y: 0 });
+      return {
+        before,
+        skipped,
+        revealed: {
+          frameId: engine.getStats().frameId,
+          idle: engine.getStats().idle,
+          backing: [gl.drawingBufferWidth, gl.drawingBufferHeight],
+          fittedWidth: max.x - min.x,
+        },
+      };
+    }, visibility);
+    expect(result.skipped).toEqual({ frameId: result.before, idle: true });
+    expect(result.revealed).toEqual({
+      frameId: result.before + 1,
+      idle: true,
+      backing: [640, 420],
+      fittedWidth: 600,
+    });
+  });
+}
+
 test('uses the new CSS size in the first frame after a theme update and resize', async ({
   page,
 }) => {
