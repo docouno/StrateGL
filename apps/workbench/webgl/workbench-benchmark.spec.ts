@@ -3,6 +3,10 @@ import type { Page } from '@playwright/test';
 import type { BenchmarkReport } from '../src/benchmark-report.js';
 import { expect, openApp, test, waitIdle } from './app-fixture.js';
 
+// Creating the next software-rendered browser context can outlast the default
+// fixture budget after the 600-frame run. Apply the limit before page setup.
+test.describe.configure({ timeout: 3 * 60_000 });
+
 const profile = {
   seed: 0,
   nodes: 10000,
@@ -81,7 +85,6 @@ test('runs the complete 10k benchmark from Controls and downloads its software d
 test('enters the same benchmark profile from an inspected graph and restores it after cancellation', async ({
   page,
 }) => {
-  test.setTimeout(3 * 60_000);
   await openApp(
     page,
     '?scene=prisms-100&mode=plan&drawer=assets&night=0&mono=1&motion=allow&preview=plan&previewTheme=light&lit=1',
