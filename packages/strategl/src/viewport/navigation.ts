@@ -11,6 +11,7 @@ interface Contact {
 
 interface PointerNavigation {
   size(): { readonly width: number; readonly height: number };
+  zoomAt(xFraction: number, yFraction: number, factor: number): void;
   allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(x: number, y: number, toggle: boolean): void;
   hover(x: number, y: number, accepted: boolean): void;
@@ -184,7 +185,8 @@ export function attachNavigation(
   function exceedsRadius(x: number, y: number): boolean {
     const dx = (x - startX) * scaleX * (approximateX ? 1 - CSS_SIZE_ROUNDOFF : 1);
     const dy = (y - startY) * scaleY * (approximateY ? 1 - CSS_SIZE_ROUNDOFF : 1);
-    return Math.hypot(dx, dy) > TAP_RADIUS_CSS;
+    // Both the layout size and client rectangle can pass through Float32.
+    return Math.hypot(dx, dy) > TAP_RADIUS_CSS * (1 + 2 ** -22);
   }
 
   function move(event: PointerEvent): void {
@@ -252,13 +254,18 @@ export function attachNavigation(
       const before = Math.hypot((oldX - other.x) * sx, (oldY - other.y) * sy);
       pinch = { distance: before || after, zoom: camera.zoom, appliedZoom: camera.zoom, sx, sy };
     }
-    const midX = ((oldX - rect.left + (other.x - rect.left)) * sx) / 2;
-    const midY = ((oldY - rect.top + (other.y - rect.top)) * sy) / 2;
+    const midX = (oldX - rect.left + (other.x - rect.left)) / 2;
+    const midY = (oldY - rect.top + (other.y - rect.top)) / 2;
     // Pointer moves for the two contacts arrive separately. An intermediate
     // clamp or coincidence must not change the pair's reference scale.
     if (after > 0 && pinch.distance > 0) {
       const active = pinch;
-      camera.zoomAt(midX, midY, (pinch.zoom / camera.zoom) * (after / pinch.distance));
+      const factor = (pinch.zoom / camera.zoom) * (after / pinch.distance);
+      if (pointer) {
+        pointer.zoomAt(midX / rect.width, midY / rect.height, factor);
+      } else {
+        camera.zoomAt(midX * sx, midY * sy, factor);
+      }
       if (pinch !== active) {
         return;
       }
@@ -368,20 +375,20 @@ export function attachNavigation(
     if (!Number.isFinite(event.deltaY) || event.deltaY === 0) {
       return;
     }
-    const live = pointer?.size();
-    const width = camera.widthCss;
-    const height = camera.heightCss;
     const fractionX = (event.clientX - rect.left) / rect.width;
     const fractionY = (event.clientY - rect.top) / rect.height;
-    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? (live?.height ?? height) : 1;
+    const unit =
+      event.deltaMode === 1
+        ? 16
+        : event.deltaMode === 2
+          ? (pointer?.size().height ?? camera.heightCss)
+          : 1;
     const exponent = Math.max(-700, Math.min(700, -event.deltaY * unit * 0.002));
-    camera.zoomAt(fractionX * width, fractionY * height, Math.exp(exponent));
-    if (live && (live.width !== width || live.height !== height)) {
-      // The visible frame stretches until the camera commits the new box.
-      camera.panBy(
-        (fractionX - 0.5) * (live.width - width),
-        (fractionY - 0.5) * (live.height - height),
-      );
+    const factor = Math.exp(exponent);
+    if (pointer) {
+      pointer.zoomAt(fractionX, fractionY, factor);
+    } else {
+      camera.zoomAt(fractionX * camera.widthCss, fractionY * camera.heightCss, factor);
     }
     event.preventDefault();
   }

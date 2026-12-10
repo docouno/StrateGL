@@ -364,13 +364,13 @@ test('fits against the live size after a peer observer changes the layout', asyn
     await runtimePage(page);
     await page.evaluate(() => {
       const lab = window.runtimeLab;
-      Object.assign(lab.host.style, { zoom: '4', width: '3500px', height: '3700px' });
+      Object.assign(lab.host.style, { zoom: '4', width: '900px', height: '1100px' });
       lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
     });
     await rendered(page);
 
     const result = await page.evaluate(async () => {
-      const { engine, host, canvas, ticks } = window.runtimeLab;
+      const { engine, host, gl, ticks } = window.runtimeLab;
       const peer = document.createElement('div');
       const sibling = document.createElement('aside');
       sibling.append(peer);
@@ -378,30 +378,30 @@ test('fits against the live size after a peer observer changes the layout', asyn
       peer.style.width = '3px';
       const observer = new ResizeObserver(([entry]) => {
         if (entry?.contentRect.width === 5) {
-          host.style.width = '3600.24609375px';
+          host.style.width = '1000.24609375px';
           observer.disconnect();
         }
       });
       observer.observe(peer);
       await ticks(2);
       requestAnimationFrame(() => {
-        host.style.width = '3600.25px';
+        host.style.width = '1000.25px';
         peer.style.width = '5px';
         engine.fitBounds(
           { minU: 0, minV: 0, minZ: 0, maxU: 1000, maxV: 1, maxHeightZ: 0 },
-          { paddingCss: 1800.124, durationMs: 0 },
+          { paddingCss: 500.124, durationMs: 0 },
         );
       });
       engine.setTheme('light');
       await ticks(5);
-      const backing = canvas.width;
-      host.style.width = '3700px';
+      const backing = [gl.drawingBufferWidth, gl.drawingBufferHeight];
+      host.style.width = '1100px';
       await ticks(5);
       const width =
         engine.project(1000, 0, 0, { x: 0, y: 0 }).x - engine.project(0, 0, 0, { x: 0, y: 0 }).x;
       return { backing, width };
     });
-    expect(result.backing).toBe(7200);
+    expect(result.backing).toEqual([2000, 2200]);
     expect(result.width).toBeCloseTo(99.752);
   } finally {
     await page.close();

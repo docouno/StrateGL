@@ -213,6 +213,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let surfaceSizeIsCurrent: (() => boolean) | undefined;
   let awaitingSurfaceSize = true;
   let deferredSurfaceFrame = false;
+  let resizeAnchor: ScreenPoint | null = null;
   let unsubscribe: (() => void) | undefined;
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
@@ -393,6 +394,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (camera.mode === 'isometric') {
       validateIsometricFitBounds(next);
     }
+    resizeAnchor = null;
     fit = { bounds: next, options, automatic: false };
     if (confirmSurfaceSize()) {
       applyFit();
@@ -401,6 +403,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function resize(width: number, height: number): void {
     const wasAwaiting = awaitingSurfaceSize;
+    if (resizeAnchor && width && height) {
+      const dx = resizeAnchor.x * (width - camera.widthCss);
+      const dy = resizeAnchor.y * (height - camera.heightCss);
+      if (dx || dy) {
+        camera.panBy(dx, dy);
+      }
+    }
+    resizeAnchor = null;
     camera.resize(width, height);
     if (!width || !height) {
       discardPresentation();
@@ -455,6 +465,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       continuous = false;
       return;
     }
+    const prepStart = clock.now();
     if (!confirmSurfaceSize()) {
       deferredSurfaceFrame = true;
       return;
@@ -470,7 +481,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (!widthPx || !heightPx) {
         return;
       }
-      const prepStart = clock.now();
       const animated = camera.advance(now);
       const pitch = camera.cellPitchCss(1);
       const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
@@ -576,7 +586,28 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function zoomAt(x: number, y: number, factor: number): void {
     active();
     camera.zoomAt(x, y, factor);
+    resizeAnchor = null;
     fit = null;
+  }
+
+  function zoomFromPointer(x: number, y: number, factor: number): void {
+    active();
+    const resizing = !confirmSurfaceSize();
+    const previousZoom = camera.zoom;
+    camera.zoomAt(x * camera.widthCss, y * camera.heightCss, factor);
+    fit = null;
+    if (!resizing) {
+      return;
+    }
+    // Compose zoom anchors in fractions of the size change. Apply the result
+    // once to the box that actually commits, including a return to the old box.
+    if (resizeAnchor) {
+      const scale = camera.zoom / previousZoom;
+      resizeAnchor.x = scale * resizeAnchor.x + (1 - scale) * (x - 0.5);
+      resizeAnchor.y = scale * resizeAnchor.y + (1 - scale) * (y - 0.5);
+    } else {
+      resizeAnchor = { x: x - 0.5, y: y - 0.5 };
+    }
   }
 
   function publishScene(previous: SceneBinding, next: SceneBinding, changingPack: boolean): void {
@@ -661,6 +692,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     motion = null;
     view = null;
     fit = null;
+    resizeAnchor = null;
     chunks.length = drawIds.length = 0;
     delete submission.views;
     const renderer = backend;
@@ -759,6 +791,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         validateIsometricFitBounds(fit.bounds);
       }
       camera.setViewMode(mode);
+      resizeAnchor = null;
     },
     setTheme(next, mono = false) {
       active();
@@ -783,6 +816,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       active();
       camera.flyTo({ centerU, centerV, zoom }, durationMs);
       fit = null;
+      resizeAnchor = null;
     },
     fitBounds(bounds, options) {
       active();
@@ -899,6 +933,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       {
         controller,
         size: surfaceSize.readSize,
+        zoomAt: zoomFromPointer,
         view: presentedView,
         blocked: (x, y) => previews!.contains(x, y),
         canPick,

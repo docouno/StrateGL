@@ -6,18 +6,30 @@ interface SurfaceSize {
   height: number;
 }
 
-function layoutAxis(measured: number, css: string): number {
-  const resolved = Number.parseFloat(css);
-  // Some view matrices round one Float32 step away from an exact CSS length.
-  // Preserve that length at rounding boundaries without using rounded CSSOM values.
-  if (
-    css.endsWith('px') &&
-    Math.fround(resolved) === resolved &&
-    Math.abs(measured - resolved) <= measured * 2 ** -23
-  ) {
-    return resolved;
+function inheritedZoom(surface: HTMLElement, view: Window & typeof globalThis): number {
+  let zoom = 1;
+  let element: Element | null = surface;
+  while (element) {
+    zoom *= Math.fround(Number.parseFloat(view.getComputedStyle(element).zoom) || 1);
+    const parent: Node | null = element.assignedSlot ?? element.parentNode;
+    element =
+      parent instanceof view.ShadowRoot
+        ? parent.host
+        : parent instanceof view.Element
+          ? parent
+          : null;
   }
-  return measured;
+  return Math.fround(zoom);
+}
+
+function layoutAxis(measured: number, zoom: number): number {
+  // SVG lengths are Float32. Recover the nearest physical layout unit before
+  // removing CSS zoom. Blink and WebKit use 1/64 px and Gecko uses 1/60 px.
+  const sixtyFourths = Math.round(measured * 64) / 64;
+  const sixtieths = Math.round(measured * 60) / 60;
+  const nearest =
+    Math.abs(sixtyFourths - measured) <= Math.abs(sixtieths - measured) ? sixtyFourths : sixtieths;
+  return (Math.abs(nearest - measured) <= measured * 2 ** -22 ? nearest : measured) / zoom;
 }
 
 /** Measure the engine-owned drawing area in local CSS pixels. */
@@ -29,51 +41,70 @@ export function observeRuntimeSurface(
 ): { readSize(this: void): Readonly<SurfaceSize>; sizeIsCurrent(this: void): boolean } {
   const document = surface.ownerDocument;
   const sensor = document.createElementNS(SVG_NS, 'svg');
-  const local = document.createElementNS(SVG_NS, 'g');
-  const style = view.getComputedStyle(surface);
+  const reference = document.createElementNS(SVG_NS, 'svg');
+  const unit = document.createElementNS(SVG_NS, 'rect');
   const size: SurfaceSize = { width: 0, height: 0 };
   let measuredWidth = 0;
   let measuredHeight = 0;
+  let measuredZoom = 0;
+  let measuredBasis = 0;
   let width = 0;
   let height = 0;
   let awaitingObservation = true;
   let task: number | null = null;
 
-  // A smaller CSS zoom lets the observer see fractional changes that would
-  // otherwise leave its reported box unchanged. The SVG viewBox cancels the
-  // zoom in the local coordinate matrix, without using viewport transforms.
+  // Magnifying the observer's CSS coordinates exposes fractional changes that
+  // would otherwise remain in one delivery bucket. Cache the SVGLength handles
+  // so a stable frame reads scalar dimensions without allocating a DOM matrix.
   sensor.style.cssText =
     'all:initial;position:absolute;inset:0;display:block;width:100%;height:100%;' +
     'visibility:hidden;pointer-events:none';
-  local.style.cssText = 'all:initial;visibility:hidden;pointer-events:none';
   sensor.style.zoom = String(1 / SENSOR_SCALE);
-  sensor.setAttribute('viewBox', `0 0 ${SENSOR_SCALE} ${SENSOR_SCALE}`);
-  sensor.setAttribute('preserveAspectRatio', 'none');
+  sensor.setAttribute('width', '100%');
+  sensor.setAttribute('height', '100%');
   sensor.setAttribute('aria-hidden', 'true');
   sensor.setAttribute('focusable', 'false');
-  sensor.append(local);
+  reference.style.cssText = 'all:initial;width:1px;height:1px;visibility:hidden';
+  reference.setAttribute('viewBox', '0 0 1 1');
+  reference.setAttribute('width', '1');
+  reference.setAttribute('height', '1');
+  unit.setAttribute('width', '100%');
+  reference.append(unit);
+  sensor.append(reference);
   surface.append(sensor);
 
+  const localWidth = sensor.width.baseVal;
+  const localHeight = sensor.height.baseVal;
+  // A percentage of a unit viewport exposes the coordinate basis, including
+  // engines that return SVG lengths in zoomed units.
+  const basis = unit.width.baseVal;
+
   function readSize(): Readonly<SurfaceSize> {
-    if (!surface.checkVisibility()) {
-      measuredWidth = measuredHeight = 0;
+    // WebKit refreshes live SVG lengths when HTML layout is resolved.
+    void surface.offsetWidth;
+    if (!sensor.checkVisibility()) {
+      measuredWidth = measuredHeight = measuredZoom = measuredBasis = 0;
       size.width = size.height = 0;
       return size;
     }
-    const matrix = local.getCTM();
-    const x = matrix?.a ?? 0;
-    const y = matrix?.d ?? 0;
-    if (x !== measuredWidth || y !== measuredHeight || (x === 1 && y === 1)) {
+    const x = localWidth.value;
+    const y = localHeight.value;
+    const unitScale = basis.value;
+    const currentZoom = surface.currentCSSZoom ?? 0;
+    if (
+      x !== measuredWidth ||
+      y !== measuredHeight ||
+      currentZoom !== measuredZoom ||
+      unitScale !== measuredBasis
+    ) {
       measuredWidth = x;
       measuredHeight = y;
-      // A zero-size SVG viewport can expose an identity transform.
-      if (x === 1 && y === 1) {
-        size.width = Number.parseFloat(style.width);
-        size.height = Number.parseFloat(style.height);
-      } else {
-        size.width = layoutAxis(x, style.width);
-        size.height = layoutAxis(y, style.height);
-      }
+      measuredZoom = currentZoom;
+      measuredBasis = unitScale;
+      const zoom = currentZoom || inheritedZoom(surface, view);
+      const physicalScale = zoom / (unitScale * SENSOR_SCALE);
+      size.width = layoutAxis(x * physicalScale, zoom);
+      size.height = layoutAxis(y * physicalScale, zoom);
     }
     return size;
   }
@@ -111,6 +142,10 @@ export function observeRuntimeSurface(
       return true;
     }
     observe();
+    if (!measured.width || !measured.height) {
+      // A skipped subtree can suppress observer delivery until it is visible.
+      task ??= view.setTimeout(publish, 0);
+    }
     return false;
   }
 

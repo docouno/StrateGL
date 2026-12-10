@@ -316,6 +316,47 @@ test('switches running camera flights between explicit and system motion prefere
   await expect.poll(() => page.evaluate(() => window.runtimeLab.engine.getStats().idle)).toBe(true);
 });
 
+for (const reverted of [false, true]) {
+  test(`keeps the wheel anchor when the pending viewport ${reverted ? 'reverts' : 'settles'}`, async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    await page.evaluate(() => {
+      const { host, layout, mount, scene } = window.runtimeLab;
+      Object.assign(host.style, { width: '320px', height: '200px' });
+      const engine = mount({ scene: layout.packScene(scene()), viewMode: 'plan' });
+      engine.flyTo({ centerU: 0, centerV: 0, zoom: 100 }, 0);
+    });
+    await rendered(page);
+    const before = await page.evaluate((reverted) => {
+      const { engine, host, canvas } = window.runtimeLab;
+      const { frameId } = engine.getStats();
+      host.style.width = '640px';
+      for (const deltaY of [-100, 100]) {
+        canvas.dispatchEvent(
+          new WheelEvent('wheel', {
+            clientX: 120,
+            clientY: 100,
+            deltaY,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      }
+      if (reverted) {
+        host.style.width = '320px';
+      }
+      return frameId;
+    }, reverted);
+    await rendered(page, before);
+    const x = await page.evaluate(
+      (u) => window.runtimeLab.engine.project(u, 0, 0, { x: 0, y: 0 }).x,
+      reverted ? -0.4 : -1,
+    );
+    expect(x).toBeCloseTo(120, 8);
+  });
+}
+
 test('picks the displayed camera when a pan is waiting for its frame', async ({ page }) => {
   await mountScene(page, 'isometric');
   const before = await page.evaluate(() => {

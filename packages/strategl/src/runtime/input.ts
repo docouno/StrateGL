@@ -7,6 +7,7 @@ import { pathHasControl } from '../viewport/surface-events.js';
 interface RuntimeInputOptions {
   readonly controller: InteractionController;
   size(this: void): { readonly width: number; readonly height: number };
+  zoomAt(this: void, xFraction: number, yFraction: number, factor: number): void;
   view(): CameraView | null;
   canPick(): boolean;
   blocked(xCss: number, yCss: number): boolean;
@@ -147,6 +148,7 @@ export function attachRuntimeInput(
 
   const navigation = attachNavigation(surface, camera, view, {
     size: options.size,
+    zoomAt: options.zoomAt,
     allowsPoint,
     tap(x, y, toggle) {
       taps.push({ x, y, toggle });
