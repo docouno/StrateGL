@@ -162,7 +162,7 @@ function useInvalidBufferUsage(): void {
   // Pass an invalid usage to the browser so getError reports a real INVALID_ENUM.
   Object.defineProperty(gl, 'bufferData', {
     configurable: true,
-    value: new Proxy(gl.bufferData, {
+    value: new Proxy(gl.bufferData.bind(gl), {
       apply(call, self, args): void {
         args[2] = gl.TEXTURE_2D;
         Reflect.apply(call, self, args);
