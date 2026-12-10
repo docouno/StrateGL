@@ -42,6 +42,8 @@ export interface WebGL2Backend extends RenderBackend {
 export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
   batchSceneChunks(update: () => void): void;
+  /** Install a fresh engine-owned registration after the complete scene passed preflight. */
+  installSceneChunk(id: ResourceId, chunk: ChunkData, overlay?: RenderOverlay): void;
   resizeDrawingBuffer(
     widthPx: number,
     heightPx: number,
@@ -65,8 +67,8 @@ export function createOwnedWebGL2Backend(
   canvas: Canvas,
   options: WebGL2BackendOptions,
 ): OwnedWebGL2Backend {
-  const { backend, batchSceneChunks } = createBackend(canvas, options, true);
-  return Object.assign(backend, { batchSceneChunks });
+  const { backend, batchSceneChunks, installSceneChunk } = createBackend(canvas, options, true);
+  return Object.assign(backend, { batchSceneChunks, installSceneChunk });
 }
 
 type RegisteredChunk = ChunkData & { readonly preview: boolean; view?: number };
@@ -342,7 +344,27 @@ function createBackend(canvas: Canvas, options: WebGL2BackendOptions, ownsContex
     }
   }
 
-  const backend: Omit<OwnedWebGL2Backend, 'batchSceneChunks'> = {
+  function storeChunk(id: ResourceId, chunk: RegisteredChunk): void {
+    chunks.set(id, chunk);
+    updateGpu((active) => uploadChunk(active, id, chunk), 'Update render chunk');
+  }
+
+  function storeOverlay(id: ResourceId, overlay: RenderOverlay): void {
+    overlays.set(id, overlay);
+    updateGpu((active) => active.setOverlay(id, overlay), 'Update render overlay');
+  }
+
+  function installSceneChunk(id: ResourceId, data: ChunkData, overlay?: RenderOverlay): void {
+    if (!canUpdate()) {
+      return;
+    }
+    storeChunk(id, { ...data, preview: false });
+    if (overlay && canUpdate()) {
+      storeOverlay(id, overlay);
+    }
+  }
+
+  const backend: Omit<OwnedWebGL2Backend, 'batchSceneChunks' | 'installSceneChunk'> = {
     get contextLost() {
       return context.isContextLost();
     },
@@ -470,8 +492,7 @@ function createBackend(canvas: Canvas, options: WebGL2BackendOptions, ownsContex
         bounds: validateChunk(prepared, templates, atlas),
         preview: preview ?? previous?.preview ?? false,
       };
-      chunks.set(id, chunk);
-      updateGpu((active) => uploadChunk(active, id, chunk), 'Update render chunk');
+      storeChunk(id, chunk);
     },
 
     patchInstances(id, updates) {
@@ -516,8 +537,7 @@ function createBackend(canvas: Canvas, options: WebGL2BackendOptions, ownsContex
         return;
       }
       const data = { revision, polylines, ...(dynamic === undefined ? {} : { dynamic }) };
-      overlays.set(id, data);
-      updateGpu((active) => active.setOverlay(id, data), 'Update render overlay');
+      storeOverlay(id, data);
     },
 
     draw(input) {
@@ -580,5 +600,5 @@ function createBackend(canvas: Canvas, options: WebGL2BackendOptions, ownsContex
       transition('disposed');
     },
   };
-  return { backend, batchSceneChunks };
+  return { backend, batchSceneChunks, installSceneChunk };
 }

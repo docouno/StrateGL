@@ -5,7 +5,16 @@ import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
-import { checkLines, prepareAtlas, prepareTemplate, validateChunk } from '../render/descriptors.js';
+import {
+  checkLines,
+  checkRevision,
+  prepareAtlas,
+  prepareTemplate,
+  readChunk,
+  validateChunk,
+  type ChunkData,
+} from '../render/descriptors.js';
+import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
 import { intersectsFrustum, upper } from '../viewport/geometry.js';
 import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
@@ -78,8 +87,7 @@ export interface SceneBinding {
   readonly index: SpatialIndex;
   readonly bounds: Bounds | null;
   readonly accents: ReadonlyMap<string, string>;
-  validateResources(): void;
-  install(backend: RenderBackend): void;
+  install(backend: Pick<OwnedWebGL2Backend, 'installSceneChunk'>): void;
   release(backend: RenderBackend): void;
   patch(backend: RenderBackend, id: string, key: string, value: Scalar): ScenePatch;
   countVisible(camera: CameraView, chunks: readonly number[], marginCss: number): number;
@@ -103,21 +111,31 @@ export function prepareScene(
   const bounds = sceneBounds(snapshot);
   const accents = readAccents(snapshot, containerAccents);
   const objectsById = new Map<string, ObjectEntry>();
-  const registrations: Array<{ id: string; chunk: RenderChunk; overlay?: RenderOverlay }> = [];
+  const registrations: Array<{ id: string; chunk: ChunkData; overlay?: RenderOverlay }> = [];
+  const templates = new Map(
+    Array.from(world.templates, ([id, template]) => [id, prepareTemplate(template)]),
+  );
+  templates.set(SCENE_BOX, prepareTemplate(unitBoxTemplate()));
+  const atlas = prepareAtlas(world.atlas);
+  function register(id: string, chunk: RenderChunk, overlay?: RenderOverlay): void {
+    const revision = chunk.geometryRevision;
+    checkRevision(revision);
+    const source = readChunk(chunk, revision);
+    const data = { source, bounds: validateChunk(source, templates, atlas) };
+    if (overlay) {
+      checkRevision(overlay.revision);
+      checkLines(overlay.polylines);
+      registrations.push({ id, chunk: data, overlay });
+    } else {
+      registrations.push({ id, chunk: data });
+    }
+  }
 
   const draw = snapshot.chunks.map((chunk, chunkIndex) => {
     const prefix = namespace + ':' + chunkIndex;
     const ground = prefix + ':ground';
-    registrations.push({ id: ground, chunk: prepareGround(snapshot, chunk, world) });
-    const pages = prepareInstances(
-      snapshot,
-      chunk,
-      world,
-      accents,
-      prefix,
-      objectsById,
-      (id, descriptor) => registrations.push({ id, chunk: descriptor }),
-    );
+    register(ground, prepareGround(snapshot, chunk, world));
+    const pages = prepareInstances(snapshot, chunk, world, accents, prefix, objectsById, register);
     const portTops = new Float64Array(
       chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,
     );
@@ -132,15 +150,15 @@ export function prepareScene(
         portTops,
       );
       const id = prefix + ':decor:' + page;
-      registrations.push({
+      register(
         id,
-        chunk: {
+        {
           originU: chunk.origin[0]!,
           originV: chunk.origin[1]!,
           geometryRevision: 0,
         },
         overlay,
-      });
+      );
       return id;
     });
     return { ground, pages, decor, portTops, visiblePages: new Uint8Array(pages.full.length) };
@@ -152,25 +170,9 @@ export function prepareScene(
     index,
     bounds,
     accents,
-    validateResources() {
-      const templates = new Map(
-        Array.from(world.templates, ([id, template]) => [id, prepareTemplate(template)]),
-      );
-      templates.set(SCENE_BOX, prepareTemplate(unitBoxTemplate()));
-      const atlas = prepareAtlas(world.atlas);
-      for (const { chunk, overlay } of registrations) {
-        validateChunk(chunk, templates, atlas);
-        if (overlay) {
-          checkLines(overlay.polylines);
-        }
-      }
-    },
-    install(backend: RenderBackend) {
+    install(backend) {
       for (const { id, chunk, overlay } of registrations) {
-        backend.setChunk(id, chunk);
-        if (overlay) {
-          backend.setOverlay(id, overlay);
-        }
+        backend.installSceneChunk(id, chunk, overlay);
       }
     },
     release(backend: RenderBackend) {

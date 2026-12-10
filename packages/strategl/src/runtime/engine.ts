@@ -599,7 +599,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function publishScene(previous: SceneBinding, next: SceneBinding, changingPack: boolean): void {
-    next.validateResources();
     const namespace = 'highlight:' + generation;
     const { backend: renderer } = active();
     const nextHighlights = createHighlights(renderer, next.snapshot, next.world, namespace, debug);
