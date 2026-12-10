@@ -43,9 +43,9 @@ it.each([
   ['unknown\n', 'unconfirmed', 'unverified'],
 ])('records the post-run operator answer %j', async (answer, display, status) => {
   const input = new PassThrough();
-  const output = new PassThrough();
+  const output = new PassThrough({ encoding: 'utf8' });
   const response = confirmDisplay(input, output, 'native', 120);
-  expect(output.read().toString()).toContain('entire Workbench frame visible');
+  expect(output.read()).toContain('entire Workbench frame visible');
   input.end(answer);
   const confirmation = await response;
   expect(confirmation).toBe(display);
