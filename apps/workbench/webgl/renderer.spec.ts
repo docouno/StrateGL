@@ -98,7 +98,7 @@ test('retains the geometry and attributes of 10,000 instances across camera fram
       moved: first.some((p, i) => p !== last[i]),
       edits,
       allocations,
-      expectedAttributeHandle: firstBufferWrites[3]!.handle,
+      expectedInstanceHandle: firstBufferWrites[2]!.handle,
       changedBluePixels: changed.filter((value, i) => i % 4 === 2 && value === 255).length,
       reused,
       overlayWrites,
@@ -109,7 +109,7 @@ test('retains the geometry and attributes of 10,000 instances across camera fram
   });
 
   expect(proof.initialInstances).toEqual([5000, 5000]);
-  expect(proof.firstWrites.filter(({ path }) => path === 'bufferData')).toHaveLength(6);
+  expect(proof.firstWrites.filter(({ path }) => path === 'bufferData')).toHaveLength(4);
   expect(proof.firstWrites.reduce((sum, write) => sum + write.bytes, 0)).toBeGreaterThan(400_000);
   expect(proof.frames).toEqual(
     Array.from({ length: 6 }, () => ({
@@ -121,7 +121,7 @@ test('retains the geometry and attributes of 10,000 instances across camera fram
   expect(proof.preparationReads).toBe(0);
   expect(proof.moved).toBe(true);
   expect(proof.edits).toEqual([
-    { path: 'bufferSubData', handle: proof.expectedAttributeHandle, bytes: 80_000 },
+    { path: 'bufferSubData', handle: proof.expectedInstanceHandle, bytes: 80_000 },
   ]);
   expect(proof.allocations).toBe(0);
   expect(proof.changedBluePixels).toBeGreaterThan(3000);

@@ -60,6 +60,36 @@ test('measures a continuous series and starts a fresh interval after idle', asyn
   expect(resumed).toMatchObject({ frameId: 4, frameTimeMs: null, cpuFramePrepMs: 2, idle: true });
 });
 
+test('checks WebGL errors once per scene replacement across different chunk counts', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const replacements = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    await new Promise<number>((resolve) => {
+      lab.mount({ scene: lab.layout.packScene(lab.scene()), onFrame: resolve });
+    });
+    const getError = lab.gl.getError.bind(lab.gl);
+    let checks = 0;
+    lab.gl.getError = () => {
+      checks++;
+      return getError();
+    };
+    return [100, 400, 100].map((nodeCount) => {
+      const scene = lab.layout.packScene(lab.layout.buildFlatScene({ nodeCount }));
+      checks = 0;
+      lab.resetTrace();
+      lab.engine.setScene(scene);
+      return { checks, chunks: scene.chunks.length, uploads: lab.trace.writes.length };
+    });
+  });
+  expect(replacements.map(({ checks }) => checks)).toEqual([1, 1, 1]);
+  const [small, large] = replacements;
+  expect(small!.uploads).toBeGreaterThan(0);
+  expect(large!.uploads).toBeGreaterThan(small!.uploads);
+  expect(large!.chunks).toBeGreaterThan(small!.chunks);
+});
+
 test('publishes the latched GPU failure before reentrant disposal', async ({ page }) => {
   await runtimePage(page);
   const events = await page.evaluate(async () => {
@@ -108,4 +138,41 @@ test('publishes the latched GPU failure before reentrant disposal', async ({ pag
     { event: 'failed', state: 'failed', error: expect.stringContaining('0x505') },
     { event: 'disposed', state: 'disposed', error: expect.stringContaining('0x505') },
   ]);
+});
+
+test('counts only chunks that transfer geometry when field batches are shared', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const { Prisms } = lab.api;
+    const field = lab.scene(0, 0);
+    const previous = await new Promise<number>((resolve) => {
+      lab.mount({
+        scene: lab.layout.packScene(field),
+        worldPack: {
+          ...Prisms,
+          field: { ...Prisms.field, hairline: { ...Prisms.field.hairline, modes: [] } },
+        },
+        onFrame: resolve,
+      });
+    });
+    const scene = lab.layout.packScene({
+      ...field,
+      fragments: field.fragments.map((fragment) => ({ ...fragment, spanU: 96, spanV: 96 })),
+    });
+    lab.resetTrace();
+    lab.engine.setScene(scene);
+    const writes = lab.trace.writes.filter(
+      ({ method, bytes }) => method === 'bufferData' && bytes > 0,
+    );
+    return { previous, chunks: scene.chunks.length, transfers: writes.length };
+  });
+  await rendered(page, proof.previous);
+  // One shared field rectangle and a perimeter batch in each of the 20 border chunks.
+  // All 16 interior chunks use the already resident rectangle.
+  expect(proof.chunks).toBe(36);
+  expect(proof.transfers).toBe(21);
+  expect(await page.evaluate(() => window.runtimeLab.engine.getStats().chunkUploads)).toBe(20);
 });

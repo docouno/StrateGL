@@ -1,10 +1,277 @@
-import { version } from 'strategl';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
+import type { RenderBackendState } from 'strategl';
+import { Assets } from './Assets.js';
+import { runBenchmark } from './benchmark.js';
+import { Controls } from './Controls.js';
+import { PerfHud } from './PerfHud.js';
+import { PerfMonitor } from './perf-monitor.js';
+import { openSession, type WorkbenchSession } from './session.js';
+import { parseSettings, serializeSettings, type Settings } from './settings.js';
+
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function writeLocation(settings: Settings) {
+  history.replaceState(
+    history.state,
+    '',
+    location.pathname + serializeSettings(settings) + location.hash,
+  );
+}
 
 export function Workbench() {
+  const host = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const runButton = useRef<HTMLButtonElement>(null);
+  const [backend, setBackend] = useState<RenderBackendState>('pending');
+  const [settings, setSettings] = useState(() => parseSettings(location.search));
+  const latest = useRef(settings);
+  const [session, setSession] = useState<WorkbenchSession | null>(null);
+  const [hud] = useState(() => new PerfMonitor());
+  const [error, setError] = useState<string | null>(null);
+  const [running, setRunning] = useState(false);
+  const [report, setReport] = useState<{ url: string; summary: string } | null>(null);
+  const measurement = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    let owned: WorkbenchSession | null = null;
+    let active = true;
+    // A discarded StrictMode mount should never allocate a second 10k scene or GPU context.
+    queueMicrotask(() => {
+      if (!active || !host.current) {
+        return;
+      }
+      try {
+        owned = openSession(host.current, latest.current, hud, setBackend);
+        setSession(owned);
+      } catch (failure) {
+        hud.state('failed');
+        setError(errorMessage(failure));
+      }
+    });
+    return () => {
+      active = false;
+      measurement.current?.abort();
+      measurement.current = null;
+      owned?.dispose();
+    };
+  }, [hud]);
+
+  useEffect(
+    () => () => {
+      if (report) {
+        URL.revokeObjectURL(report.url);
+      }
+    },
+    [report],
+  );
+
+  const change = useCallback(
+    (patch: Partial<Settings>) => {
+      if (measurement.current) {
+        return;
+      }
+      const next = { ...latest.current, ...patch };
+      session?.apply(next);
+      latest.current = next;
+      setSettings(next);
+      writeLocation(next);
+    },
+    [session],
+  );
+
+  useEffect(() => {
+    function restoreLocation() {
+      measurement.current?.abort();
+      const next = parseSettings(location.search);
+      latest.current = next;
+      if (!measurement.current) {
+        session?.apply(next, 'navigate');
+      }
+      setSettings(next);
+    }
+    function shortcut(event: KeyboardEvent) {
+      const field = event.target;
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        measurement.current ||
+        (field instanceof HTMLElement &&
+          (field.isContentEditable || field.matches('input, select, textarea')))
+      ) {
+        return;
+      }
+      const drawer = latest.current.drawer;
+      if (event.key.toLowerCase() !== 'd' && !(event.key === 'Escape' && drawer !== 'closed')) {
+        return;
+      }
+      event.preventDefault();
+      change({ drawer: drawer === 'closed' ? 'assets' : 'closed' });
+      if (drawer !== 'closed') {
+        session?.surface.focus({ preventScroll: true });
+      }
+    }
+    window.addEventListener('popstate', restoreLocation);
+    window.addEventListener('keydown', shortcut);
+    return () => {
+      window.removeEventListener('popstate', restoreLocation);
+      window.removeEventListener('keydown', shortcut);
+    };
+  }, [change, session]);
+
+  function focusEntity(id: string) {
+    if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
+      return;
+    }
+    const rect = session.surface.getBoundingClientRect();
+    const cardPanel = panel.current?.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    if (
+      cardPanel &&
+      x >= cardPanel.left &&
+      x < cardPanel.right &&
+      y >= cardPanel.top &&
+      y < cardPanel.bottom
+    ) {
+      change({ drawer: 'closed' });
+      session.surface.focus({ preventScroll: true });
+    }
+  }
+
+  async function benchmark() {
+    if (!session || measurement.current) {
+      return;
+    }
+    const controller = new AbortController();
+    measurement.current = controller;
+    hud.setQuiet(true);
+    flushSync(() => {
+      setRunning(true);
+      setReport(null);
+    });
+    cancel.current?.focus({ preventScroll: true });
+    try {
+      const result = await runBenchmark({ ...session, signal: controller.signal });
+      if (measurement.current !== controller) {
+        return;
+      }
+      const url = URL.createObjectURL(
+        new Blob([JSON.stringify(result, null, 2) + '\n'], { type: 'application/json' }),
+      );
+      setReport({
+        url,
+        summary:
+          result.status === 'invalid'
+            ? 'Invalid run · ' + result.reasons.join(', ')
+            : 'Diagnostic run complete',
+      });
+    } catch (failure) {
+      if (measurement.current === controller) {
+        setError(errorMessage(failure));
+      }
+    } finally {
+      if (measurement.current === controller) {
+        measurement.current = null;
+        try {
+          session.apply(latest.current, 'restore');
+        } catch (failure) {
+          setError(errorMessage(failure));
+        } finally {
+          hud.setQuiet(false);
+          flushSync(() => setRunning(false));
+          runButton.current?.focus({ preventScroll: true });
+        }
+      }
+    }
+  }
+  const drawer = running ? 'closed' : settings.drawer;
   return (
-    <main>
-      <h1>StrateGL Workbench</h1>
-      <p>strategl {version}</p>
+    <main aria-label="StrateGL Workbench">
+      <div className="graph-host" ref={host} inert={running} />
+      <h1 className="brand">
+        <span className="brand-symbol" aria-hidden="true">
+          ◇
+        </span>
+        StrateGL<span className="brand-product">Workbench</span>
+      </h1>
+      {running ? (
+        <div className="run-state">
+          <span role="status">Benchmark running</span>
+          <button ref={cancel} onClick={() => measurement.current?.abort()}>
+            Cancel benchmark
+          </button>
+        </div>
+      ) : (
+        <aside
+          className={'panel ' + (drawer === 'closed' ? 'closed' : 'open')}
+          ref={panel}
+          aria-label="Workbench panel"
+        >
+          <nav aria-label="Workbench tools">
+            {(['assets', 'controls'] as const).map((tab) => (
+              <button
+                key={tab}
+                aria-expanded={drawer === tab}
+                onClick={() => change({ drawer: drawer === tab ? 'closed' : tab })}
+              >
+                {tab === 'assets' ? 'Assets' : 'Controls'}
+              </button>
+            ))}
+            {drawer !== 'closed' && (
+              <button
+                className="close"
+                aria-label="Close panel"
+                onClick={() => {
+                  change({ drawer: 'closed' });
+                  session?.surface.focus({ preventScroll: true });
+                }}
+              >
+                ×
+              </button>
+            )}
+          </nav>
+          {drawer === 'assets' && session && (
+            <Assets
+              engine={session.engine}
+              scene={session.scene}
+              surface={session.surface}
+              settings={settings}
+              onChange={change}
+              onFocusEntity={focusEntity}
+            />
+          )}
+          {drawer === 'controls' && (
+            <div className="controls-scroll">
+              <Controls
+                settings={settings}
+                runButton={runButton}
+                ready={backend === 'ready'}
+                onChange={change}
+                onRun={() => {
+                  benchmark().catch((failure: unknown) => setError(errorMessage(failure)));
+                }}
+                status={report?.summary ?? null}
+                download={report?.url ?? null}
+              />
+            </div>
+          )}
+        </aside>
+      )}
+      <PerfHud monitor={hud} />
+      {error && (
+        <div className="workbench-error" role="alert">
+          <strong>Workbench unavailable</strong>
+          <span>{error}</span>
+        </div>
+      )}
     </main>
   );
 }

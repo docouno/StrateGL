@@ -1038,6 +1038,38 @@ test('mounts a far scene, keeps template state transactional, and releases its p
     const busy = document.body.appendChild(document.createElement('div'));
     busy.style.cssText = 'width: 80px; height: 80px';
     const newScene = lab.layout.packScene(lab.scene(1_000_000, 2, 4));
+    // The first ground chunk fits the renderer; the second exceeds its origin limit.
+    const u = 2 ** 53 - 16;
+    const validLayout = lab.layout.packScene({
+      origin: { u, v: 0 },
+      containers: [{ id: 'root', parentId: null }],
+      fragments: [
+        {
+          fragmentId: 'root',
+          logicalContainerId: 'root',
+          spatialHostId: 'root',
+          role: 'primary',
+          u,
+          v: 0,
+          spanU: 48,
+          spanV: 16,
+        },
+      ],
+      nodes: [],
+      placements: [],
+      landmarks: [],
+      edges: [],
+      corridors: [],
+      routes: [],
+    });
+    let preflightError: string | null = null;
+    const writes = lab.trace.writes.length;
+    try {
+      engine.setScene(validLayout);
+    } catch (error) {
+      preflightError = error instanceof Error ? error.message : null;
+    }
+    const preflightWrites = lab.trace.writes.length - writes;
     let wrongScene = false;
     let wrongRevision = false;
     let missingAttributes = false;
@@ -1081,6 +1113,8 @@ test('mounts a far scene, keeps template state transactional, and releases its p
     const preserved = engine.interaction.getTarget('test-0')?.bounds.minU;
     engine.setScene(newScene);
     return {
+      preflightError,
+      preflightWrites,
       wrongScene,
       wrongRevision,
       missingAttributes,
@@ -1091,6 +1125,8 @@ test('mounts a far scene, keeps template state transactional, and releases its p
     };
   });
   expect(result).toEqual({
+    preflightError: 'Invalid chunk origin',
+    preflightWrites: 0,
     wrongScene: true,
     wrongRevision: true,
     missingAttributes: true,

@@ -1,12 +1,248 @@
 :root {
-  font-family: system-ui, sans-serif;
-  color-scheme: light dark;
+  color-scheme: dark;
+  font-family: Inter, 'Segoe UI', system-ui, sans-serif;
+  --text: #edf2f2;
+  --muted: #a7b3b8;
+  --panel: #192125;
+  --panel-raised: #242f34;
+  --stroke: #3c494d;
+  --accent: #9ee3c9;
+  --active: #2c443e;
+  color: var(--text);
+  background: #10191e;
 }
-
+* {
+  box-sizing: border-box;
+}
 body {
   margin: 0;
 }
-
 main {
-  padding: clamp(1.5rem, 5vw, 4rem);
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+.graph-host {
+  position: absolute;
+  inset: 0;
+}
+.brand {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 12px;
+  height: 38px;
+  border-radius: 8px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--stroke);
+  font-size: 15px;
+  font-weight: 680;
+  letter-spacing: -0.025em;
+  pointer-events: none;
+}
+.brand-symbol {
+  font-size: 24px;
+  color: var(--accent);
+  line-height: 1;
+}
+.brand-product {
+  padding-left: 9px;
+  border-left: 1px solid var(--stroke);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 450;
+  letter-spacing: 0.01em;
+}
+button,
+select {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+}
+button:focus-visible,
+select:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.panel,
+.run-state {
+  position: absolute;
+  z-index: 3;
+  top: 16px;
+  right: 16px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--stroke);
+  border-radius: 9px;
+  box-shadow: 0 4px 18px #0004;
+  overflow: hidden;
+  font-size: 13px;
+}
+.panel.open {
+  width: min(350px, calc(100vw - 32px));
+  bottom: 16px;
+}
+.panel nav {
+  display: flex;
+  flex: none;
+  align-items: stretch;
+  padding: 4px;
+  background: var(--panel);
+  gap: 4px;
+}
+.panel.open nav {
+  border-bottom: 1px solid var(--stroke);
+}
+.panel nav button,
+.choices button,
+.run-state button {
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  padding: 6px 12px;
+  color: var(--muted);
+  font-weight: 540;
+}
+.panel nav button:hover,
+.choices button:hover,
+.run-state button:hover {
+  color: var(--text);
+  background: var(--panel-raised);
+}
+.panel nav button[aria-expanded='true'],
+.choices button[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--active);
+}
+.panel nav .close {
+  margin-left: auto;
+  font-size: 18px;
+  padding: 2px 10px;
+}
+.controls-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--panel);
+  overscroll-behavior: contain;
+}
+.controls section {
+  padding: 18px;
+  border-bottom: 1px solid var(--stroke);
+}
+.controls h2 {
+  margin: 0 0 16px;
+  font-size: 15px;
+  font-weight: 620;
+}
+.controls label,
+.controls legend,
+.pack-name dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.controls label {
+  display: grid;
+  gap: 7px;
+}
+.controls select {
+  width: 100%;
+  padding: 9px;
+  color: var(--text);
+  background: var(--panel-raised);
+  border: 1px solid var(--stroke);
+  border-radius: 5px;
+  font-size: 13px;
+}
+.pack-name {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 14px 0 0;
+}
+.controls fieldset {
+  margin: 0 0 16px;
+  padding: 0;
+  border: 0;
+}
+.controls legend {
+  margin-bottom: 6px;
+  padding: 0;
+}
+.choices {
+  display: flex;
+  gap: 3px;
+  border: 1px solid var(--stroke);
+  border-radius: 5px;
+  padding: 3px;
+}
+.choices button {
+  flex: 1;
+  padding-inline: 5px;
+}
+.controls p {
+  margin: 10px 0;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.primary {
+  padding: 8px 12px;
+  color: #122a22;
+  background: var(--accent);
+  border: 0;
+  border-radius: 5px;
+  font-weight: 600;
+}
+.controls a {
+  color: var(--accent);
+}
+.workbench-error,
+.run-state {
+  background: var(--panel);
+  padding: 12px;
+}
+.workbench-error {
+  position: absolute;
+  z-index: 4;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+}
+.run-state {
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+}
+@media (max-width: 560px) {
+  .brand-product {
+    display: none;
+  }
+  .brand,
+  .panel,
+  .run-state {
+    top: 8px;
+  }
+  .brand {
+    left: 8px;
+  }
+  .panel,
+  .run-state {
+    right: 8px;
+  }
+  .panel.open {
+    width: min(350px, calc(100vw - 16px));
+    bottom: 8px;
+  }
 }

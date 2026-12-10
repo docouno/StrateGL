@@ -97,13 +97,12 @@ export function groundAxisRange(origin: number, min: number, max: number): AxisR
   return range;
 }
 
-export interface Slice {
-  readonly index: number;
-  readonly lo: number;
-  readonly hi: number;
-}
-
-export function* slices(range: AxisRange, reverse = false): Generator<Slice> {
+/** Visit intersected cells in path order without materializing intermediate sections. */
+export function forEachSlice(
+  range: AxisRange,
+  reverse: boolean,
+  visit: (cell: number, lo: number, hi: number) => void,
+): void {
   const { origin, first, last, min, max } = range;
   for (let i = reverse ? last : first; i >= first && i <= last; i += reverse ? -1 : 1) {
     const lo = Math.max(cellStart(origin, i), min);
@@ -111,6 +110,6 @@ export function* slices(range: AxisRange, reverse = false): Generator<Slice> {
     if (!(hi > lo)) {
       throw new Error('Chunk split failed to advance');
     }
-    yield { index: i, lo, hi };
+    visit(i, lo, hi);
   }
 }

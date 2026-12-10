@@ -1,0 +1,105 @@
+.perf-hud {
+  position: absolute;
+  z-index: 2;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  left: max(16px, env(safe-area-inset-left));
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  color: #eef2f6;
+  font:
+    12px/1.35 ui-monospace,
+    'SFMono-Regular',
+    Consolas,
+    monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.perf-hud-metrics,
+.perf-hud-toggle {
+  border: 1px solid #53606c;
+  background: #182129f5;
+  box-shadow: 0 2px 8px #03080c33;
+}
+
+.perf-hud-metrics {
+  padding: 14px 16px;
+  border-radius: 12px;
+}
+
+.perf-hud-metrics dl {
+  display: grid;
+  grid-template-columns: max-content max-content;
+  gap: 6px 24px;
+  margin: 0;
+}
+
+.perf-hud-metrics dt {
+  color: #b7c4ce;
+}
+
+.perf-hud-metrics dd {
+  margin: 0;
+  text-align: right;
+}
+
+.perf-hud-toggle {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 34px;
+  padding: 6px 12px;
+  border-radius: 18px;
+  color: inherit;
+  font: inherit;
+  letter-spacing: 0.015em;
+  cursor: pointer;
+}
+
+.perf-hud-toggle:hover {
+  background: #273642;
+}
+
+.perf-hud-toggle:focus-visible {
+  outline: 2px solid #8cc8ff;
+  outline-offset: 3px;
+}
+
+.perf-hud-indicator {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #a7b3bd;
+}
+
+.perf-hud[data-activity='idle'] .perf-hud-indicator {
+  background: #88dbac;
+}
+
+.perf-hud[data-activity='drawing'] .perf-hud-indicator {
+  background: #75c4ef;
+}
+
+.perf-hud[data-activity='lost'],
+.perf-hud[data-activity='failed'] {
+  z-index: 4;
+}
+
+.perf-hud[data-activity='lost'] .perf-hud-indicator,
+.perf-hud[data-activity='failed'] .perf-hud-indicator {
+  background: #ff9a85;
+}
+
+.perf-hud-arrow {
+  width: 6px;
+  height: 6px;
+  margin: 3px 1px 0 2px;
+  border-top: 1.5px solid currentColor;
+  border-left: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+
+.perf-hud-toggle[aria-expanded='true'] .perf-hud-arrow {
+  margin-top: -3px;
+  transform: rotate(225deg);
+}

@@ -85,13 +85,21 @@ interface AttributeEdit {
 }
 
 interface AssemblyRenderData {
-  readonly assembly: ResolvedAssembly;
-  readonly tints: readonly AssemblyTint[];
+  readonly footprint: Footprint;
+  readonly height: number;
   readonly boxes: readonly AssemblyBox[];
-  readonly boxTints: readonly AssemblyTint[];
+  readonly coarseBoxes: readonly AssemblyBox[];
+  readonly parts: readonly TemplatePart[];
+  readonly flatPart: TemplatePart;
+  readonly accent: AssemblyTint;
+  readonly outlineMaterials: ReadonlySet<string>;
+  readonly emissive: number;
   readonly maxBoxes: number;
   readonly mappedAttributes: ReadonlySet<string>;
 }
+
+export const OUTLINE_TINT: AssemblyTint = [-2, 0, 0];
+const DEFAULT_ACCENT_TINT: AssemblyTint = [-1, 0, 0];
 
 const renderResolvers = new WeakMap<
   CompiledWorldPack,
@@ -493,10 +501,23 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
   fastSilhouettes.set(compiled, resolveSilhouette);
   renderResolvers.set(compiled, {
     resolve(request, edit) {
-      const capture: { data?: AssemblyRenderData; edit?: AttributeEdit } =
-        edit === undefined ? {} : { edit };
-      resolve(request, capture);
-      return capture.data!;
+      const { variant, stage, footprint, height, color, emissive } = resolvePlacement(
+        request,
+        edit,
+      );
+      return {
+        footprint,
+        height,
+        boxes: stage.boxes,
+        coarseBoxes: stage.coarseBoxes,
+        parts: stage.full,
+        flatPart: variant.flat[0]!,
+        accent: color === undefined ? DEFAULT_ACCENT_TINT : tintColor(color, false),
+        outlineMaterials,
+        emissive,
+        maxBoxes: variant.maxBoxes,
+        mappedAttributes: variant.mappedAttributes,
+      };
     },
     accent: appearance.defaultAccentTint,
     fieldStyle: appearance.fieldStyleFor,
@@ -589,10 +610,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     return edit?.key === key ? edit.value : attributes && own(attributes, key);
   }
 
-  function resolve(
-    rawRequest: AssemblyRequest,
-    capture?: { data?: AssemblyRenderData; edit?: AttributeEdit },
-  ): ResolvedAssembly {
+  function resolvePlacement(rawRequest: AssemblyRequest, edit?: AttributeEdit) {
     if (!isPlainObject(rawRequest)) {
       throw new RangeError('Expected an object for AssemblyRequest');
     }
@@ -652,22 +670,27 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       throw new RangeError(`Invalid assembly source type "${formatValue(sourceType)}"`);
     }
 
-    const edit = capture?.edit;
     if (stage === undefined) {
       stage = selectStage(variant, attributes, edit);
     }
 
-    const scaledHeight = scaledHeightFor(variant, envelope, attributes, edit);
-    const flat = view.mode === 'plan' || scaledHeight === 0;
-    const scale: AssemblyScale = [footprint[0], footprint[1], flat ? 1 : scaledHeight];
-    const coarse = detail === 'coarse';
-
+    const height = scaledHeightFor(variant, envelope, attributes, edit);
     const mappedColor = attribute(variant.colorAttr, attributes, edit);
     const overrideAccent = overrides !== undefined ? own(overrides, 'accent') : undefined;
-    const resolvedAccentSrgb = accentColor(mappedColor) ?? accentColor(overrideAccent);
+    const color = accentColor(mappedColor) ?? accentColor(overrideAccent);
+    const indicator = specimenLit ?? attribute(variant.indicatorAttr, attributes, edit) === true;
+    return { variant, stage, footprint, height, color, emissive: indicator ? 1 : 0, view, detail };
+  }
+
+  function resolve(request: AssemblyRequest): ResolvedAssembly {
+    const { variant, stage, footprint, height, color, emissive, view, detail } =
+      resolvePlacement(request);
+    const flat = view.mode === 'plan' || height === 0;
+    const scale: AssemblyScale = [footprint[0], footprint[1], flat ? 1 : height];
+    const coarse = detail === 'coarse';
     const accent =
-      resolvedAccentSrgb !== undefined
-        ? tintColor(resolvedAccentSrgb, view.monochrome)
+      color !== undefined
+        ? tintColor(color, view.monochrome)
         : appearance.defaultAccentTint(view.theme, view.monochrome);
     const outlineTint = appearance.outlineTint(view.theme, view.monochrome);
 
@@ -681,8 +704,6 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
         tint: part.outline ? outlineTint : accent,
       };
     }
-
-    const indicator = specimenLit ?? attribute(variant.indicatorAttr, attributes, edit) === true;
 
     let silhouette: ResolvedAssembly['silhouette'];
     if (flat) {
@@ -709,7 +730,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       silhouette = { type: 'boxes', boxes };
     }
 
-    const assembly: ResolvedAssembly = {
+    return {
       assembly: variant.assembly,
       variant: variant.variant,
       stage: stage.id,
@@ -718,25 +739,8 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       scale,
       parts,
       accent,
-      emissive: indicator ? 1 : 0,
+      emissive,
       silhouette,
     };
-    if (capture) {
-      const instanceAccent: AssemblyTint =
-        resolvedAccentSrgb === undefined ? [-1, 0, 0] : tintColor(resolvedAccentSrgb, false);
-      const outline: AssemblyTint = [-2, 0, 0];
-      const boxes = flat ? [] : coarse ? stage.coarseBoxes : stage.boxes;
-      capture.data = {
-        assembly,
-        tints: templateParts.map((part) => (part.outline ? outline : instanceAccent)),
-        boxes,
-        boxTints: boxes.map((box) =>
-          outlineMaterials.has(box.material) ? outline : instanceAccent,
-        ),
-        maxBoxes: variant.maxBoxes,
-        mappedAttributes: variant.mappedAttributes,
-      };
-    }
-    return assembly;
   }
 }

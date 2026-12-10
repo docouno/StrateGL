@@ -95,6 +95,46 @@ test('omits decoration pages outside the view when their fragment is still visib
   expect(proof.rows).toBeLessThan(32);
 });
 
+test('shares immutable decoration pages and releases their meshes with the last owner', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    window.runtimeLab.mount({
+      scene: window.runtimeLab.layout.packScene(window.runtimeLab.scene()),
+    });
+  });
+  await rendered(page);
+  const proof = await page.evaluate(() => {
+    const { engine, layout, scene, resetTrace, trace, gl } = window.runtimeLab;
+    function replace(repeated: boolean) {
+      const input = scene(0, 2);
+      const snapshot = layout.packScene({
+        ...input,
+        fragments: input.fragments.map((fragment) => ({ ...fragment, spanU: 32 })),
+        nodes: input.nodes.map((node, i) => ({
+          ...node,
+          ports: [{ id: 'entry', side: 'vMin', u: repeated || i === 0 ? 0.25 : 0.75, v: 0, z: 0 }],
+        })),
+        placements: input.placements.map((placement, i) => ({ ...placement, u: 1 + 16 * i })),
+      });
+      resetTrace();
+      engine.setScene(snapshot);
+      return { created: trace.createdBuffers, deleted: trace.deletedBuffers };
+    }
+    const shared = replace(true);
+    const distinct = replace(false);
+    const again = replace(true);
+    return { shared, distinct, again, error: gl.getError() };
+  });
+  // Each page contains one outline mesh and one contact mesh.
+  expect(proof.distinct.created).toBe(proof.shared.created + 2);
+  expect(proof.distinct.deleted).toBe(proof.shared.created);
+  expect(proof.again.deleted).toBe(proof.distinct.created);
+  expect(proof.again.created).toBe(proof.shared.created);
+  expect(proof.error).toBe(0);
+});
+
 test('culls contact rings using the authored port height', async ({ page }) => {
   await runtimePage(page);
   await page.evaluate(() => {

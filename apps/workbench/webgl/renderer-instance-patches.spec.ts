@@ -113,7 +113,8 @@ test('patches ordered instance streams transactionally and replays their latest 
       ['bufferSubData', 32],
       ['bufferSubData', 32],
     ],
-    offsets: [16, 16, 0, 0, 0],
+    // Three reserved rows: geometry starts at 0, tint at 180 and atlas UVs at 228 bytes.
+    offsets: [196, 244, 0, 180, 228],
     allocations: 0,
     writesWhileLost: 0,
   });

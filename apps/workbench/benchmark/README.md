@@ -1,0 +1,51 @@
+# Hardware benchmark
+
+Run `make setup` on the machine you want to measure. Desktop and laptop GPUs, integrated or discrete, use the same thresholds. A passing result applies to the recorded machine and display settings. Use the same setup for before-and-after comparisons.
+
+The Make target builds the Workbench and runs the Playwright client in the pinned container. The visible Chromium window uses the host GPU. Linux Docker host networking provides access to Chromium's loopback debugging port.
+
+## Prepare the display and Chromium
+
+Use a display mode that fits 2560 × 1440 physical pixels and set the Chromium display scale to DPR 2. Keep display synchronization enabled, choose a fixed display mode and refresh rate, and keep power settings stable. Start a dedicated Chromium with an empty profile on a free loopback port. Run this command in a separate terminal at the repository root, substituting the name of the installed Chromium executable as needed.
+
+```sh
+run_dir=".artifacts/8-visual-workbench-and-benchmarks"
+mkdir -p "$run_dir"
+profile_dir=$(mktemp -d "$PWD/$run_dir/chromium.XXXXXXXX")
+chromium --user-data-dir="$profile_dir" \
+  --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 \
+  --no-first-run --no-default-browser-check about:blank
+```
+
+Open `chrome://gpu` in this dedicated instance. Check WebGL hardware acceleration and identify the active adapter, especially on laptops with switchable graphics. Record the exact unmasked WebGL renderer expected from that adapter, including any ANGLE wrapper. If needed, a diagnostic run on the verified adapter supplies the string in `environment.renderer`.
+
+## Record the operator profile
+
+Create `.artifacts/8-visual-workbench-and-benchmarks/operator.json` before the run. Replace the example text and refresh rate with this machine's details. Record the GPU that actually renders the scene. A diagnostic profile can set `refreshHz` to `null` when the display has no known refresh rate. Keep `hardwareAccelerationConfirmed` false until the browser's hardware acceleration and active adapter are confirmed.
+
+```json
+{
+  "machine": "Machine model or workstation identifier",
+  "cpu": "CPU model",
+  "gpu": "Active GPU model",
+  "hardwareAccelerationConfirmed": false,
+  "expectedRenderer": "Exact renderer string",
+  "displayMode": "2560 x 1600 at 200% scale",
+  "refreshHz": 120
+}
+```
+
+## Run and interpret the report
+
+```sh
+make benchmark-workbench cdp=http://127.0.0.1:9222 \
+  profile=.artifacts/8-visual-workbench-and-benchmarks/operator.json
+```
+
+Keep the measurement window in the foreground until it closes. The command creates an isolated browser context, opens the production build in a fully visible 1280 × 720 CSS frame and asks the compositor to place the dedicated window in fullscreen. If the desktop keeps Chromium’s toolbar visible, press F11 in the measurement window. An interactive run waits up to two minutes for the viewport to fit. The driver checks the reported screen size, actual canvas, WebGL drawing buffer and DPR before clicking **Run benchmark**. If the display cannot fit the workload, the command reports the observed size and exits before measuring. **Cancel benchmark** ends the run and preserves completed samples. If the hardware and measurements qualify for evaluation, the CLI asks whether the entire Workbench frame stayed visible on the display in the recorded physical mode and refresh rate throughout the measurement. Answer `yes` or `no` in the terminal after observing the run. A clipped or obscured frame, a changed display mode or a changed refresh rate invalidates the run. Only an affirmative answer records `entireFrameConfirmed: true`. EOF, an unattended run, or no answer within two minutes leaves the report unverified. A software diagnostic finishes without a prompt. If the browser never finishes, the CLI requests cancellation at 90 minutes and collects the partial report when the tab responds. Each invocation writes a fresh `report.json` in the printed directory under `.artifacts/8-visual-workbench-and-benchmarks/benchmark/`.
+
+- `pass` requires hardware acceleration on the recorded GPU, a matching unmasked renderer, DPR 2, a 1280 × 720 CSS viewport, a 2560 × 1440 drawing buffer, post-run display confirmation and all numeric gates. Only `pass` exits with status zero.
+- `fail` identifies measured thresholds missed on qualified hardware. All three fresh 10k warm initializations must take less than 150 ms. Each of five 120-command trajectories must independently reach a nearest-rank p95 of at most 16.6 ms on the raw submission intervals.
+- `unverified` preserves diagnostic measurements from a different or unconfirmed environment. `invalid` records interrupted runs, runtime faults and missing samples.
+
+The report records the source commit and worktree state. `operator.buildSha` identifies the bytes served to Chromium, including local edits. It is the SHA-256 of each sorted asset path (including the leading slash), a NUL byte, its lowercase SHA-256 hex digest and a newline, concatenated for all served files. It also includes the browser and OS, display settings, GPU observations and operator confirmation alongside the same measurements available from the UI download. Warm initialization covers fresh layout, packing, scene installation, fitting and submission of the first frame after shader warmup. Each trajectory records post-submission intervals, runtime frame intervals and CPU preparation times. These CPU-clock measurements include browser scheduling. GPU completion timestamps require a different measurement.

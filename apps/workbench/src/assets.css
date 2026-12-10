@@ -1,0 +1,171 @@
+.specimens {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  color: var(--text);
+}
+
+.specimen-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr) minmax(0, 1fr);
+  gap: 12px 8px;
+  padding: 14px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--stroke);
+}
+
+.specimen-options > label {
+  display: grid;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.specimen-options select {
+  min-width: 0;
+  width: 100%;
+  min-height: 30px;
+  padding-inline-start: 5px;
+  color: var(--text);
+  background: var(--panel-raised);
+  border: 1px solid var(--stroke);
+  border-radius: 4px;
+  font: inherit;
+}
+
+.specimen-debug {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  gap: 4px 14px;
+}
+
+.specimen-debug label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.specimen-debug input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.specimen-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--stroke) var(--panel);
+}
+
+.specimen-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  text-align: left;
+  color: var(--text);
+  font: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+}
+
+.specimen-card:enabled {
+  cursor: pointer;
+}
+
+.specimen-card:disabled {
+  color: var(--text);
+  opacity: 1;
+  cursor: default;
+}
+
+.specimen-heading,
+.specimen-identity,
+.specimen-action {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  padding: 0 14px;
+  background: var(--panel);
+}
+
+.specimen-heading {
+  width: 100%;
+  box-sizing: border-box;
+  padding-top: 13px;
+  font-size: 14px;
+}
+
+.specimen-heading > span {
+  color: var(--muted);
+  font: 12px monospace;
+}
+
+.specimen-identity {
+  width: 100%;
+  box-sizing: border-box;
+  padding-block: 4px 9px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.specimen-views {
+  display: flex;
+  width: 100%;
+}
+
+.specimen-view {
+  flex: 1;
+  min-width: 0;
+}
+
+.specimen-view + .specimen-view {
+  border-inline-start: 1px solid var(--stroke);
+}
+
+.specimen-caption {
+  display: block;
+  padding: 4px 14px;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--panel-raised);
+}
+
+.specimen-view [data-preview-mode] {
+  display: block;
+  height: 96px;
+}
+
+.specimen-action {
+  width: 100%;
+  box-sizing: border-box;
+  padding-block: 7px;
+  border-bottom: 1px solid var(--stroke);
+  color: var(--accent);
+  font-size: 11px;
+}
+
+.specimen-card:disabled .specimen-action {
+  color: var(--muted);
+}
+
+.specimen-card:enabled:hover .specimen-action {
+  text-decoration: underline;
+}
+
+.specimen-card:focus-visible,
+.specimen-list:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}

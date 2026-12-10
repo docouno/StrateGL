@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { buildSpatialIndex, getTransferList, packScene, type PlacedScene } from '../src/layout.js';
 import { sectionColumns } from '../src/layout/columns.js';
-import { prepareDecorations, prepareGround } from '../src/runtime/ground.js';
+import { createDecorationBuilder, createGroundBuilder } from '../src/runtime/ground.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { sampleScene } from './scene-fixture.js';
 
 const world = compileWorldPack(Prisms);
+const prepareGround = createGroundBuilder(world);
 const origin = { u: 1_000_000.125, v: -1_000_000.25 };
 
 function fieldScene(): PlacedScene {
@@ -48,12 +49,14 @@ describe('runtime ground preparation', () => {
       prepareGround(
         snapshot,
         snapshot.chunks.find(({ cellU, cellV }) => cellU === u && cellV === v)!,
-        world,
       );
     const corner = getGround(0, 0);
     const interior = getGround(1, 1);
     expect(interior.ground![0]!.rectangles).toEqual(new Float32Array([0, 0, 16, 16]));
     expect(interior.polylines!.map(({ color }) => color)).toEqual(['hairline']);
+    const neighbor = getGround(2, 1);
+    expect(neighbor.ground![0]).toBe(interior.ground![0]);
+    expect(neighbor.polylines![0]).not.toBe(interior.polylines![0]);
     const bottom = (u: number) =>
       getGround(u, 0).polylines!.find(({ color }) => color === 'outline')!.segments;
     const first = bottom(0);
@@ -81,7 +84,7 @@ describe('runtime ground preparation', () => {
       if (chunk.corridors.pathIndex.length === 0) {
         return [];
       }
-      const { polylines } = prepareGround(snapshot, chunk, world);
+      const { polylines } = prepareGround(snapshot, chunk);
       const segments = polylines!.at(-1)!.segments;
       return Array.from({ length: segments.length / 15 }, (_, i) => {
         const row = Array.from(segments.subarray(i * 15, (i + 1) * 15));
@@ -121,17 +124,35 @@ describe('runtime ground preparation', () => {
     const raised = snapshot.chunks.find(({ landmarks }) => landmarks.entityIndex.length > 0)!;
     const portTops = new Float64Array(1);
     expect(
-      prepareDecorations(snapshot, noPorts, world, 0, 1, portTops).polylines.map(
+      createDecorationBuilder(world)(snapshot, noPorts, 0, 1, portTops).polylines.map(
         ({ color }) => color,
       ),
     ).toEqual(['outline']);
-    const lines = prepareDecorations(snapshot, raised, world, 0, 1, portTops).polylines;
+    const lines = createDecorationBuilder(world)(snapshot, raised, 0, 1, portTops).polylines;
     expect(lines.map(({ color }) => color)).toEqual(['outline', 'contact']);
     expect(lines[0]!.segments[2]).toBe(2);
     expect(lines[1]!.segments[2]).toBe(2 + 1 / 64);
     expect(portTops[0]).toBe(2 + 1 / 64);
     expect(lines[1]!.segments[0]).toBe(18 + Prisms.field.contact.radiusWorld);
     expect(lines[1]!.segments[1]).toBe(16);
+  });
+
+  it('retains only noncollapsed segments in a subpixel contact ring', () => {
+    const snapshot = packScene(sampleScene());
+    const chunk = snapshot.chunks.find(({ landmarks }) => landmarks.entityIndex.length > 0)!;
+    const pack = compileWorldPack({
+      ...Prisms,
+      field: { ...Prisms.field, contact: { ...Prisms.field.contact, radiusWorld: 3e-15 } },
+    });
+    const ring = createDecorationBuilder(pack)(snapshot, chunk, 0, 1, new Float64Array(1))
+      .polylines[1]!;
+    expect(ring.segments.length).toBeGreaterThan(0);
+    expect(ring.segments.length).toBeLessThan(16 * 15);
+    for (let i = 0; i < ring.segments.length; i += 15) {
+      expect(
+        ring.segments[i] !== ring.segments[i + 3] || ring.segments[i + 1] !== ring.segments[i + 4],
+      ).toBe(true);
+    }
   });
 
   it('rejects gaps, overlaps, and missing owners in packed path sections', () => {

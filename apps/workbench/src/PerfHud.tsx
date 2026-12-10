@@ -1,0 +1,58 @@
+import { useId, useState, useSyncExternalStore } from 'react';
+import type { Activity, PerfMonitor } from './perf-monitor.js';
+import './hud.css';
+
+const label: Record<Activity, string> = {
+  pending: 'STARTING',
+  ready: 'STARTING',
+  disposed: 'STOPPED',
+  lost: 'CONTEXT LOST',
+  failed: 'FAILED',
+  idle: 'IDLE 0 FPS',
+  drawing: 'RENDERING',
+  measuring: 'MEASURING',
+};
+
+export function PerfHud({ monitor }: { monitor: PerfMonitor }) {
+  const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
+  const [expanded, setExpanded] = useState(false);
+  const panel = useId();
+  const statusId = useId();
+  const { activity, frame, fps, p95 } = reading;
+  const status = activity === 'drawing' && fps !== null ? `${fps.toFixed(1)} FPS` : label[activity];
+  return (
+    <div className="perf-hud" data-activity={activity}>
+      {expanded && (
+        <section id={panel} aria-label="Renderer metrics" className="perf-hud-metrics">
+          <dl>
+            <dt>Backend</dt>
+            <dd>{frame?.backend === 'webgl2' ? 'WebGL 2' : '—'}</dd>
+            <dt>Projection</dt>
+            <dd>{frame?.viewMode ?? '—'}</dd>
+            <dt>Visible instances</dt>
+            <dd>{frame?.visibleInstances.toLocaleString('en-US') ?? '—'}</dd>
+            <dt>Detail</dt>
+            <dd>{frame?.detail ?? '—'}</dd>
+            <dt>FPS</dt>
+            <dd>{fps === null ? '—' : fps === 0 ? '0' : fps.toFixed(1)}</dd>
+            <dt>p95 frame</dt>
+            <dd>{p95 === null ? '—' : `${p95.toFixed(1)} ms`}</dd>
+          </dl>
+        </section>
+      )}
+      <button
+        type="button"
+        className="perf-hud-toggle"
+        aria-label="Performance and state"
+        aria-expanded={expanded}
+        aria-describedby={statusId}
+        aria-controls={expanded ? panel : undefined}
+        onClick={() => setExpanded(!expanded)}
+      >
+        <span className="perf-hud-indicator" aria-hidden="true" />
+        <span id={statusId}>{status}</span>
+        <span className="perf-hud-arrow" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}

@@ -41,6 +41,9 @@ export interface WebGL2Backend extends RenderBackend {
 
 export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
+  batchSceneChunks(update: () => void): void;
+  /** Install a fresh engine-owned registration after the complete scene passed preflight. */
+  installSceneChunk(id: ResourceId, chunk: ChunkData, overlay?: RenderOverlay): void;
   resizeDrawingBuffer(
     widthPx: number,
     heightPx: number,
@@ -57,14 +60,15 @@ export function createWebGL2Backend(
   canvas: Canvas,
   options: WebGL2BackendOptions = {},
 ): WebGL2Backend {
-  return createBackend(canvas, options, false);
+  return createBackend(canvas, options, false).backend;
 }
 
 export function createOwnedWebGL2Backend(
   canvas: Canvas,
   options: WebGL2BackendOptions,
 ): OwnedWebGL2Backend {
-  return createBackend(canvas, options, true);
+  const { backend, batchSceneChunks, installSceneChunk } = createBackend(canvas, options, true);
+  return Object.assign(backend, { batchSceneChunks, installSceneChunk });
 }
 
 type RegisteredChunk = ChunkData & { readonly preview: boolean; view?: number };
@@ -94,11 +98,7 @@ function rendererName(gl: WebGL2RenderingContext): string | null {
   }
 }
 
-function createBackend(
-  canvas: Canvas,
-  options: WebGL2BackendOptions,
-  ownsContext: boolean,
-): OwnedWebGL2Backend {
+function createBackend(canvas: Canvas, options: WebGL2BackendOptions, ownsContext: boolean) {
   let gl: WebGL2RenderingContext | null;
   try {
     gl = canvas.getContext('webgl2', {
@@ -119,6 +119,7 @@ function createBackend(
   let renderer: WebGLRenderer | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let viewNumber = 0;
+  let batchingSceneChunks = false;
   let epoch = 0;
   let atlas: AtlasData | null = null;
   let pendingChunkUploads = 0;
@@ -244,6 +245,7 @@ function createBackend(
         for (const [id, overlay] of overlays) {
           generation.setOverlay(id, overlay);
         }
+        generation.resources.check('Upload retained scene chunks');
       } catch (cause) {
         fail(cause);
         return;
@@ -286,10 +288,13 @@ function createBackend(
     return state !== 'disposed' && state !== 'failed';
   }
 
-  function updateGpu(apply: (active: WebGLRenderer) => void): void {
+  function updateGpu(apply: (active: WebGLRenderer) => void, chunkOperation?: string): void {
     if (state === 'ready' && renderer && !context.isContextLost()) {
       try {
         apply(renderer);
+        if (chunkOperation && !batchingSceneChunks) {
+          renderer.resources.check(chunkOperation);
+        }
       } catch (cause) {
         fail(cause);
       }
@@ -323,7 +328,43 @@ function createBackend(
   canvas.addEventListener('webglcontextrestored', onRestored);
   start();
 
-  return {
+  function batchSceneChunks(update: () => void): void {
+    if (batchingSceneChunks || state !== 'ready') {
+      update();
+      return;
+    }
+    // WebGL retains errors until read. Check the synchronous replacement
+    // before notifying observers, without a round trip for each chunk.
+    batchingSceneChunks = true;
+    try {
+      update();
+    } finally {
+      batchingSceneChunks = false;
+      updateGpu((active) => active.resources.check('Replace scene chunks'));
+    }
+  }
+
+  function storeChunk(id: ResourceId, chunk: RegisteredChunk): void {
+    chunks.set(id, chunk);
+    updateGpu((active) => uploadChunk(active, id, chunk), 'Update render chunk');
+  }
+
+  function storeOverlay(id: ResourceId, overlay: RenderOverlay): void {
+    overlays.set(id, overlay);
+    updateGpu((active) => active.setOverlay(id, overlay), 'Update render overlay');
+  }
+
+  function installSceneChunk(id: ResourceId, data: ChunkData, overlay?: RenderOverlay): void {
+    if (!canUpdate()) {
+      return;
+    }
+    storeChunk(id, { ...data, preview: false });
+    if (overlay && canUpdate()) {
+      storeOverlay(id, overlay);
+    }
+  }
+
+  const backend: Omit<OwnedWebGL2Backend, 'batchSceneChunks' | 'installSceneChunk'> = {
     get contextLost() {
       return context.isContextLost();
     },
@@ -427,7 +468,7 @@ function createBackend(
               active.setOverlay(id, null);
             }
             active.setChunk(id, null);
-          });
+          }, 'Remove render chunk');
         }
         return;
       }
@@ -451,8 +492,7 @@ function createBackend(
         bounds: validateChunk(prepared, templates, atlas),
         preview: preview ?? previous?.preview ?? false,
       };
-      chunks.set(id, chunk);
-      updateGpu((active) => uploadChunk(active, id, chunk));
+      storeChunk(id, chunk);
     },
 
     patchInstances(id, updates) {
@@ -478,7 +518,7 @@ function createBackend(
       }
       if (!overlay) {
         if (overlays.delete(id)) {
-          updateGpu((active) => active.setOverlay(id, null));
+          updateGpu((active) => active.setOverlay(id, null), 'Remove render overlay');
         }
         return;
       }
@@ -497,8 +537,7 @@ function createBackend(
         return;
       }
       const data = { revision, polylines, ...(dynamic === undefined ? {} : { dynamic }) };
-      overlays.set(id, data);
-      updateGpu((active) => active.setOverlay(id, data));
+      storeOverlay(id, data);
     },
 
     draw(input) {
@@ -561,4 +600,5 @@ function createBackend(
       transition('disposed');
     },
   };
+  return { backend, batchSceneChunks, installSceneChunk };
 }

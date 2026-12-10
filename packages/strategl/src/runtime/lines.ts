@@ -1,5 +1,6 @@
 import type { Footprint, Port } from '../layout/model.js';
 import type { PolylineBatch } from '../render/backend.js';
+import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import { ISO_HEIGHT, type ViewMode } from '../viewport/geometry.js';
 import type { AssemblyPoint, WorldFieldStyle } from '../world/types.js';
 
@@ -9,9 +10,16 @@ export interface DebugFlags {
   readonly origin?: boolean;
 }
 
+interface SegmentBuffer {
+  readonly data: Float64Array;
+  length: number;
+}
+
+type SegmentOutput = number[] | SegmentBuffer;
+
 export interface ObjectDecorSegments {
-  readonly outline: number[];
-  readonly contact: number[];
+  readonly outline: SegmentOutput;
+  readonly contact: SegmentOutput;
 }
 
 export interface ObjectDecorPlacement {
@@ -33,7 +41,7 @@ function samePoint(a: AssemblyPoint, b: AssemblyPoint): boolean {
 
 /** Append spans with their neighboring directions and, for dashed strokes, the path prefix. */
 export function addPolyline(
-  out: number[],
+  out: SegmentOutput,
   points: readonly AssemblyPoint[],
   closed = false,
   dashView?: ViewMode,
@@ -55,25 +63,29 @@ export function addPolyline(
     return;
   }
   const count = closed ? vertices.length : vertices.length - 1;
+  const rows = Array.isArray(out) ? out : out.data;
+  let offset = out.length;
   let prefix = 0;
   for (let i = 0; i < count; i++) {
     const start = vertices[i]!;
     const end = vertices[(i + 1) % vertices.length]!;
     const before = closed || i > 0 ? vertices[(i + vertices.length - 1) % vertices.length]! : start;
     const after = closed || i + 1 < count ? vertices[(i + 2) % vertices.length]! : end;
-    out.push(
-      ...start,
-      ...end,
-      start[0] - before[0],
-      start[1] - before[1],
-      start[2] - before[2],
-      after[0] - end[0],
-      after[1] - end[1],
-      after[2] - end[2],
-      prefix,
-      0,
-      1,
-    );
+    rows[offset++] = start[0];
+    rows[offset++] = start[1];
+    rows[offset++] = start[2];
+    rows[offset++] = end[0];
+    rows[offset++] = end[1];
+    rows[offset++] = end[2];
+    rows[offset++] = start[0] - before[0];
+    rows[offset++] = start[1] - before[1];
+    rows[offset++] = start[2] - before[2];
+    rows[offset++] = after[0] - end[0];
+    rows[offset++] = after[1] - end[1];
+    rows[offset++] = after[2] - end[2];
+    rows[offset++] = prefix;
+    rows[offset++] = 0;
+    rows[offset++] = 1;
     if (dashView !== undefined) {
       const du = end[0] - start[0];
       const dv = end[1] - start[1];
@@ -85,6 +97,9 @@ export function addPolyline(
           ? Math.hypot(du - dv, 0.5 * (du + dv) - ISO_HEIGHT * dz) / Math.sqrt(1.25)
           : Math.hypot(du, dv);
     }
+  }
+  if (!Array.isArray(out)) {
+    out.length = offset;
   }
 }
 
@@ -103,7 +118,7 @@ export function footprintPath(
   ];
 }
 
-function addCross(out: number[], u: number, v: number, z: number, extent: number): void {
+function addCross(out: SegmentOutput, u: number, v: number, z: number, extent: number): void {
   addPolyline(out, [
     [u - extent, v, z],
     [u + extent, v, z],
@@ -190,6 +205,18 @@ export function appendObjectDecor(
   }
 }
 
+/** Reserve the maximum number of whole segments. Collapsed vertices use fewer rows. */
+export function allocateObjectDecor(objects: number, ports: number): ObjectDecorSegments {
+  return {
+    outline: { data: new Float64Array(objects * 4 * SEGMENT_STRIDE), length: 0 },
+    contact: { data: new Float64Array(ports * RING_POINTS.length * SEGMENT_STRIDE), length: 0 },
+  };
+}
+
+function segmentArray(out: SegmentOutput): Float64Array {
+  return Array.isArray(out) ? Float64Array.from(out) : out.data.subarray(0, out.length);
+}
+
 export function objectDecorBatches(
   out: ObjectDecorSegments,
   field: WorldFieldStyle,
@@ -200,7 +227,7 @@ export function objectDecorBatches(
       color: 'outline',
       widthUnit: 'css',
       width: field.outline.widthCss,
-      segments: Float64Array.from(out.outline),
+      segments: segmentArray(out.outline),
     });
   }
   if (out.contact.length > 0) {
@@ -208,7 +235,7 @@ export function objectDecorBatches(
       color: 'contact',
       widthUnit: 'css',
       width: field.contact.widthCss,
-      segments: Float64Array.from(out.contact),
+      segments: segmentArray(out.contact),
     });
   }
   return lines;

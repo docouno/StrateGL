@@ -1,0 +1,233 @@
+import { readFile } from 'node:fs/promises';
+import { expect, test as base, type Page } from '@playwright/test';
+import type { EngineStats, RenderBackendState, SpecimenPreview } from 'strategl';
+import type { WorkbenchObservation } from '../src/observations.js';
+
+type Frame = Extract<WorkbenchObservation, { type: 'frame' }>;
+type Scene = Extract<WorkbenchObservation, { type: 'scene' }>;
+
+interface AppTrace {
+  readStats?: () => EngineStats;
+  frames: Frame[];
+  states: RenderBackendState[];
+  scene: Scene | null;
+  previews: readonly SpecimenPreview[];
+  contexts: Set<WebGL2RenderingContext>;
+  losses: number;
+  errors: number[];
+  writes: number;
+  requests: number;
+}
+
+declare global {
+  interface Window {
+    appTrace: AppTrace;
+  }
+}
+
+// Installed before any application code. All counters belong to this page.
+function observeApp(): void {
+  const trace: AppTrace = {
+    frames: [],
+    states: [],
+    scene: null,
+    previews: [],
+    contexts: new Set(),
+    losses: 0,
+    errors: [],
+    writes: 0,
+    requests: 0,
+  };
+  window.appTrace = trace;
+  window.__observeWorkbench = (event) => {
+    switch (event.type) {
+      case 'mount':
+        trace.readStats = event.readStats;
+        break;
+      case 'frame':
+        trace.frames.push(event);
+        break;
+      case 'previews':
+        trace.previews = event.views;
+        break;
+      case 'scene':
+        trace.scene = event;
+        break;
+      case 'state':
+        trace.states.push(event.state);
+        break;
+    }
+  };
+
+  const request = window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame = (callback) => {
+    trace.requests++;
+    return request(callback);
+  };
+
+  // Include offscreen canvases so creating a second preview context cannot
+  // pass a test that only counts visible <canvas> elements.
+  for (const proto of [HTMLCanvasElement.prototype, OffscreenCanvas.prototype]) {
+    const native: unknown = Reflect.get(proto, 'getContext');
+    if (typeof native !== 'function') {
+      throw new Error('Canvas context factory missing');
+    }
+    Object.defineProperty(proto, 'getContext', {
+      configurable: true,
+      writable: true,
+      value(this: HTMLCanvasElement | OffscreenCanvas, ...args: unknown[]) {
+        const gl: unknown = Reflect.apply(native, this, args);
+        if (gl instanceof WebGL2RenderingContext && !trace.contexts.has(gl)) {
+          trace.contexts.add(gl);
+          this.addEventListener('webglcontextlost', () => trace.losses++);
+          const getError = gl.getError.bind(gl);
+          gl.getError = () => {
+            const error = getError();
+            if (error !== gl.NO_ERROR) {
+              trace.errors.push(error);
+              if (error !== gl.CONTEXT_LOST_WEBGL) {
+                // Keep failures visible across document reloads.
+                console.error('Workbench WebGL error', error);
+              }
+            }
+            return error;
+          };
+          for (const method of ['bufferData', 'bufferSubData'] as const) {
+            const write: unknown = Reflect.get(gl, method);
+            if (typeof write !== 'function') {
+              throw new Error('WebGL buffer method missing');
+            }
+            Object.defineProperty(gl, method, {
+              configurable: true,
+              value: (...params: unknown[]) => {
+                trace.writes++;
+                Reflect.apply(write, gl, params);
+              },
+            });
+          }
+        }
+        return gl;
+      },
+    });
+  }
+}
+
+export { expect };
+export const test = base.extend({
+  reducedMotion: 'reduce',
+  page: async ({ page }, use) => {
+    const failures: string[] = [];
+    page.on('pageerror', (error) => failures.push(error.message));
+    page.on('console', (message) => {
+      if (message.type() === 'error') {
+        failures.push(message.text());
+      }
+    });
+    page.on('requestfailed', (request) => {
+      failures.push(`${request.method()} ${request.url()} ${request.failure()?.errorText}`);
+    });
+    page.on('response', (response) => {
+      if (!response.ok()) {
+        failures.push(`${response.status()} ${response.url()}`);
+      }
+    });
+    await page.addInitScript(observeApp);
+    await page.route('https://workbench.test/**', async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      const mime =
+        path === '/' ? 'text/html' : path.endsWith('.js') ? 'text/javascript' : 'text/css';
+      if (path !== '/' && !/^\/assets\/[\w.-]+\.(js|css)$/.test(path)) {
+        await route.fulfill({ status: 404, body: 'Unknown asset' });
+        return;
+      }
+      await route.fulfill({
+        contentType: mime,
+        body: await readFile(path === '/' ? 'dist/index.html' : 'dist' + path),
+      });
+    });
+    await use(page);
+    if (!page.isClosed()) {
+      await checkGL(page);
+    }
+    expect(failures).toEqual([]);
+  },
+});
+
+async function checkGL(page: Page): Promise<void> {
+  const errors = await page.evaluate(() => {
+    const trace = window.appTrace;
+    for (const gl of trace.contexts) {
+      gl.getError();
+    }
+    return { errors: trace.errors, losses: trace.losses };
+  });
+  expect(errors).toEqual({ errors: [], losses: 0 });
+}
+
+export async function openApp(page: Page, query = ''): Promise<void> {
+  await page.goto('https://workbench.test/' + (query ? '?' + query.replace(/^\?/, '') : ''));
+  await waitIdle(page);
+}
+
+export async function waitIdle(page: Page): Promise<void> {
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  const hud = page.getByRole('button', { name: 'Performance and state' });
+  // The HUD can still show the previous idle frame after a camera command.
+  await expect
+    .poll(() =>
+      hud.evaluate((button) => {
+        const stats = window.appTrace.readStats?.();
+        return stats?.idle && stats.frameId > 0 && button.textContent?.trim() === 'IDLE 0 FPS';
+      }),
+    )
+    .toBe(true);
+  await checkGL(page);
+}
+
+export async function snapshot(page: Page, name: string): Promise<void> {
+  await waitIdle(page);
+  await expect(page).toHaveScreenshot(name);
+}
+
+// Decode Playwright's compositor image. Reading the live GL backbuffer after
+// presentation is unreliable with preserveDrawingBuffer disabled.
+async function imageStats(page: Page, first: Buffer, second?: Buffer): Promise<number> {
+  return page.evaluate(
+    async ([before, after]) => {
+      async function decode(encoded: string) {
+        const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+        const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+        const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d')!;
+        ctx.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        return ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height);
+      }
+      const a = await decode(before!);
+      const colors = new Uint32Array(a.data.buffer);
+      if (!after) {
+        return new Set(colors).size;
+      }
+      const b = await decode(after);
+      if (a.width !== b.width || a.height !== b.height) {
+        throw new Error('Image dimensions differ');
+      }
+      const other = new Uint32Array(b.data.buffer);
+      let difference = 0;
+      for (let i = 0; i < colors.length; i++) {
+        if (colors[i] !== other[i]) {
+          difference++;
+        }
+      }
+      return difference;
+    },
+    [first.toString('base64'), second?.toString('base64')],
+  );
+}
+
+export function pixelDiff(page: Page, first: Buffer, second: Buffer): Promise<number> {
+  return imageStats(page, first, second);
+}
+
+export function imageColors(page: Page, image: Buffer): Promise<number> {
+  return imageStats(page, image);
+}

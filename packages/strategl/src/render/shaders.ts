@@ -329,14 +329,14 @@ vec2 divider(vec2 along, vec2 neighbor) {
       projectionSnippet() +
       lineGeometry +
       `
-layout(location=0) in vec3 a_start;
-layout(location=1) in vec3 a_end;
+layout(location=0) in vec3 a_spanStart;
+layout(location=1) in vec3 a_spanEnd;
 layout(location=2) in vec3 a_prev;
 layout(location=3) in vec3 a_next;
 layout(location=4) in vec3 a_path; // prefix high/low words, two cut bits and the axial bit
 layout(location=5) in vec3 a_spanDirection;
-layout(location=6) in vec3 a_spanStart;
-layout(location=7) in vec3 a_spanEnd;
+layout(location=6) in vec3 a_cutStart;
+layout(location=7) in vec3 a_cutEnd;
 layout(location=8) in vec3 a_spanStartLow;
 layout(location=9) in vec3 a_spanEndLow;
 layout(location=10) in vec3 a_cutStartLow;
@@ -431,8 +431,6 @@ float joinExtent(vec2 cut, vec2 along, float radius) {
 }
 
 void main() {
-  vec2 sectionStart = projectPoint(linePoint(a_start, a_cutStartLow));
-  vec2 sectionEnd = projectPoint(linePoint(a_end, a_cutEndLow));
   v_direction = lineDirection(a_spanDirection);
   v_startDivider = divider(v_direction, lineDirection(a_prev));
   v_endDivider = divider(v_direction, lineDirection(a_next));
@@ -442,8 +440,11 @@ void main() {
   LinePoint last = linePoint(a_spanEnd, a_spanEndLow);
   v_runStart = projectPoint(first);
   v_runEnd = projectPoint(last);
+  int flags = int(a_path.z);
+  vec2 sectionStart = (flags & 1) != 0 ? projectPoint(linePoint(a_cutStart, a_cutStartLow)) : v_runStart;
+  vec2 sectionEnd = (flags & 2) != 0 ? projectPoint(linePoint(a_cutEnd, a_cutEndLow)) : v_runEnd;
   v_reference = vec3(sectionStart, 0.0);
-  bool axial = (int(a_path.z) & 4) != 0;
+  bool axial = (flags & 4) != 0;
   if (!axial && any(notEqual(v_runStart, v_runEnd)) && length(sectionStart) > length(u_css)) {
     v_reference.xy = cameraAnchor(first, last, v_runStart, v_runEnd);
   }
@@ -467,7 +468,7 @@ void main() {
   // Terminate both quads at the cut. Rasterization gives the shared edge one
   // owner when both sections use the same span direction.
   int sideBit = corner.x == 0.0 ? 1 : 2;
-  bool atCut = (int(a_path.z) & sideBit) != 0;
+  bool atCut = (flags & sideBit) != 0;
   float extension = atCut ? 0.0 : aa + joinExtent(cut, v_direction, radius);
   vec2 anchor = corner.x == 0.0 ? sectionStart : sectionEnd;
   // Keep the stroke width representable at offscreen quad corners.
