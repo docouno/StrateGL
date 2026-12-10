@@ -3,8 +3,8 @@ import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js
 import type { Scalar } from '../layout/model.js';
 import type { Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { lower, upper } from '../viewport/geometry.js';
-import { resolveAssemblyRender } from '../world/compile.js';
-import type { AssemblyRequest, AssemblyTint, CompiledWorldPack } from '../world/types.js';
+import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
+import type { AssemblyRequest, CompiledWorldPack } from '../world/types.js';
 
 export const SCENE_BOX = 'runtime-box';
 const REPRESENTATIONS = ['full', 'coarse', 'plan'] as const;
@@ -59,50 +59,57 @@ function encode(
   baseZ: number,
   data: AssemblyRender,
 ): void {
-  const { assembly, boxes, boxTints, tints } = data;
+  const {
+    footprint: [scaleU, scaleV],
+    height,
+    emissive,
+  } = data;
 
-  function write(index: number, geometry: number[], material: string, tint: AssemblyTint) {
-    page.geometry.set(geometry, index * 6);
-    page.attributes.set([...tint, assembly.emissive], index * 4);
+  function write(
+    index: number,
+    localU: number,
+    localV: number,
+    localZ: number,
+    spanU: number,
+    spanV: number,
+    spanZ: number,
+    material: string,
+  ) {
+    const g = index * 6;
+    page.geometry[g] = localU;
+    page.geometry[g + 1] = localV;
+    page.geometry[g + 2] = localZ;
+    page.geometry[g + 3] = spanU;
+    page.geometry[g + 4] = spanV;
+    page.geometry[g + 5] = spanZ;
+    const tint = data.outlineMaterials.has(material) ? OUTLINE_TINT : data.accent;
+    const a = index * 4;
+    page.attributes[a] = tint[0];
+    page.attributes[a + 1] = tint[1];
+    page.attributes[a + 2] = tint[2];
+    page.attributes[a + 3] = emissive;
     page.materials[index] = material;
   }
 
-  if (boxes.length === 0) {
-    const plan = representation === 'plan';
-    write(
-      offset,
-      [u, v, plan ? 0 : baseZ, assembly.footprint[0], assembly.footprint[1], plan ? 1 : 0],
-      assembly.parts[0]!.material,
-      tints[0]!,
-    );
+  const plan = representation === 'plan';
+  if (plan || height === 0) {
+    write(offset, u, v, plan ? 0 : baseZ, scaleU, scaleV, plan ? 1 : 0, data.flatPart.material);
     return;
   }
-  const [scaleU, scaleV, scaleZ] = assembly.scale;
+  const boxes = representation === 'coarse' ? data.coarseBoxes : data.boxes;
   for (let i = 0; i < boxes.length; i++) {
     const { min, max, material } = boxes[i]!;
     write(
       offset + i,
-      [
-        u + min[0] * scaleU,
-        v + min[1] * scaleV,
-        baseZ + min[2] * scaleZ,
-        (max[0] - min[0]) * scaleU,
-        (max[1] - min[1]) * scaleV,
-        (max[2] - min[2]) * scaleZ,
-      ],
+      u + min[0] * scaleU,
+      v + min[1] * scaleV,
+      baseZ + min[2] * height,
+      (max[0] - min[0]) * scaleU,
+      (max[1] - min[1]) * scaleV,
+      (max[2] - min[2]) * height,
       material,
-      boxTints[i]!,
     );
   }
-}
-
-function representationRequest(request: AssemblyRequest, representation: Representation) {
-  if (representation === 'full') {
-    return request;
-  }
-  return representation === 'plan'
-    ? { ...request, view: { mode: 'plan' as const } }
-    : { ...request, detail: 'coarse' as const };
 }
 
 function volumeFor(chunk: Chunk, page: Page, plan: boolean): VolumeBatch {
@@ -171,36 +178,20 @@ export function prepareInstances(
   });
   for (let start = 0; start < rows.length; start += INSTANCE_PAGE_SIZE) {
     const source = rows.slice(start, start + INSTANCE_PAGE_SIZE);
-    const full = source.map(({ request }) => resolveAssemblyRender(world, request));
-    const fullRows = full.reduce((count, row) => count + row.maxBoxes, 0);
+    const recipes = source.map(({ request }) => resolveAssemblyRender(world, request));
+    const fullRows = recipes.reduce((count, row) => count + row.maxBoxes, 0);
     const fullPage = makePage(prefix + ':full:' + start, fullRows, fallback);
     const coarsePage = makePage(prefix + ':coarse:' + start, source.length, fallback);
     const planPage = makePage(prefix + ':plan:' + start, source.length, fallback);
     let offset = 0;
     for (let row = 0; row < source.length; row++) {
       const entry = source[row]!;
-      const { record, request, u, v, z } = entry;
-      const fullAssembly = full[row]!;
-      const capacity = fullAssembly.maxBoxes;
-      encode(fullPage, offset, 'full', u, v, z, fullAssembly);
-      encode(
-        coarsePage,
-        row,
-        'coarse',
-        u,
-        v,
-        z,
-        resolveAssemblyRender(world, representationRequest(request, 'coarse')),
-      );
-      encode(
-        planPage,
-        row,
-        'plan',
-        u,
-        v,
-        z,
-        resolveAssemblyRender(world, representationRequest(request, 'plan')),
-      );
+      const { record, u, v, z } = entry;
+      const recipe = recipes[row]!;
+      const capacity = recipe.maxBoxes;
+      encode(fullPage, offset, 'full', u, v, z, recipe);
+      encode(coarsePage, row, 'coarse', u, v, z, recipe);
+      encode(planPage, row, 'plan', u, v, z, recipe);
       byId.set(record.id, {
         ...entry,
         addresses: [
@@ -208,7 +199,7 @@ export function prepareInstances(
           { page: coarsePage, offset: row, capacity: 1 },
           { page: planPage, offset: row, capacity: 1 },
         ],
-        mappedAttributes: fullAssembly.mappedAttributes,
+        mappedAttributes: recipe.mappedAttributes,
       });
       offset += capacity;
     }
@@ -246,15 +237,10 @@ export function prepareInstanceEdits(
     return updates;
   }
   const fallback = world.atlas.materials[0]!.id;
-  const edit = { key, value };
+  const resolved = resolveAssemblyRender(world, target.request, { key, value });
   for (const [i, representation] of REPRESENTATIONS.entries()) {
     const { page, offset, capacity } = target.addresses[i]!;
     const next = makePage(page.id, capacity, fallback);
-    const resolved = resolveAssemblyRender(
-      world,
-      representationRequest(target.request, representation),
-      edit,
-    );
     encode(next, 0, representation, target.u, target.v, target.z, resolved);
     const geometry = sameRange(page.geometry, offset * 6, next.geometry)
       ? undefined

@@ -19,7 +19,7 @@ import {
 } from '../render/descriptors.js';
 import { createViewportCamera } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
-import { resolveAssemblyRender } from '../world/compile.js';
+import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
 import type { AssemblySpecimen, CompiledWorldPack, WorldTheme } from '../world/types.js';
 import { worldPalette } from './appearance.js';
 import { appendObjectDecor, objectDecorBatches, type DebugFlags } from './lines.js';
@@ -221,21 +221,23 @@ function prepareGeometry(
     id: specimen.id,
     ...(options.lit === undefined ? {} : { lit: options.lit }),
   };
-  const { assembly, tints } = resolveAssemblyRender(world, {
+  const recipe = resolveAssemblyRender(world, {
     source,
     view: { mode: options.mode },
   });
+  const flat = options.mode === 'plan' || recipe.height === 0;
+  const parts = flat ? [recipe.flatPart] : recipe.parts;
   const bounds = specimenBounds(specimen, options.mode);
   const chunk: RenderChunk = {
     originU: 0,
     originV: 0,
     geometryRevision: revision,
-    volumes: assembly.parts.map(({ template, material }, index) => ({
+    volumes: parts.map(({ template, material, outline }) => ({
       template,
       material,
       bounds,
-      geometry: Float64Array.of(...assembly.origin, ...assembly.scale),
-      attributes: Float32Array.of(...tints[index]!, assembly.emissive),
+      geometry: Float64Array.of(0, 0, 0, ...recipe.footprint, flat ? 1 : recipe.height),
+      attributes: Float32Array.of(...(outline ? OUTLINE_TINT : recipe.accent), recipe.emissive),
     })),
   };
   const { templates, atlas } = resourcesFor(world);
