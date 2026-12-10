@@ -560,8 +560,8 @@ export class WebGLRenderer {
         }
       }
     }
-    // Static whole spans reuse their endpoints as both VAO inputs. A reserved
-    // dynamic mesh keeps the same layout when clipping changes.
+    // Whole spans need only their original endpoints. Dynamic meshes reserve
+    // space for clipped endpoints so later updates keep the same VAO layout.
     const stride = cutOffset ? LINE_STRIDE + CUT_POSITION_WORDS : LINE_STRIDE;
     const data = new Float32Array((rows.length / SEGMENT_STRIDE) * stride);
     for (let i = 0, j = 0; i < rows.length; i += SEGMENT_STRIDE, j += stride) {
@@ -622,18 +622,20 @@ export class WebGLRenderer {
       storage.set(data);
     }
     const mesh = this.mesh(storage, count, dynamic);
-    this.attribute(0, 3, stride, cutOffset, 1);
-    this.attribute(1, 3, stride, cutOffset + 3, 1);
+    this.attribute(0, 3, stride, 0, 1);
+    this.attribute(1, 3, stride, 3, 1);
     this.attribute(2, 3, stride, 15, 1);
     this.attribute(3, 3, stride, 18, 1);
     this.attribute(4, 3, stride, 21, 1);
     this.attribute(5, 3, stride, 12, 1);
-    this.attribute(6, 3, stride, 0, 1);
-    this.attribute(7, 3, stride, 3, 1);
     this.attribute(8, 3, stride, 6, 1);
     this.attribute(9, 3, stride, 9, 1);
-    this.attribute(10, 3, stride, cutOffset + 6, 1);
-    this.attribute(11, 3, stride, cutOffset + 9, 1);
+    if (cutOffset) {
+      this.attribute(6, 3, stride, cutOffset, 1);
+      this.attribute(7, 3, stride, cutOffset + 3, 1);
+      this.attribute(10, 3, stride, cutOffset + 6, 1);
+      this.attribute(11, 3, stride, cutOffset + 9, 1);
+    }
     return {
       ...mesh,
       source,
