@@ -70,9 +70,9 @@ interface TemplateMesh {
 }
 
 interface VolumeMesh extends Mesh {
-  attributes: WebGLBuffer;
+  attributeOffset: number;
   material: ResourceId | readonly ResourceId[];
-  regions: WebGLBuffer | null;
+  regionOffset: number;
   template: TemplateMesh;
   readonly slots: Uint32Array | null;
 }
@@ -158,9 +158,8 @@ function packDirection(
 function packVolumes(
   geometry: Float64Array,
   rows: InstanceRows,
-  capacity = drawnRows(rows),
+  packed = new Float32Array(drawnRows(rows) * VOLUME_INSTANCE_STRIDE),
 ): Float32Array {
-  const packed = new Float32Array(capacity * VOLUME_INSTANCE_STRIDE);
   let j = 0;
   for (let row = rows.first; row < rows.end; row++) {
     if (!activeSlot(rows.slots, row)) {
@@ -401,11 +400,15 @@ export class WebGLRenderer {
       gl.bindTexture(gl.TEXTURE_2D, null);
       for (const chunk of this.chunks.values()) {
         for (const mesh of chunk.volumes) {
-          if (mesh.regions && typeof mesh.material !== 'string') {
-            gl.bindBuffer(gl.ARRAY_BUFFER, mesh.regions);
+          if (typeof mesh.material !== 'string') {
+            gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
             const rows = { first: 0, end: mesh.material.length, slots: mesh.slots };
             if (drawnRows(rows) > 0) {
-              gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.packRegions(mesh.material, rows));
+              gl.bufferSubData(
+                gl.ARRAY_BUFFER,
+                4 * mesh.regionOffset,
+                this.packRegions(mesh.material, rows),
+              );
             }
           }
         }
@@ -430,13 +433,15 @@ export class WebGLRenderer {
   private decodeAttributes(
     attributes: Float32Array,
     rows: InstanceRows,
-    capacity = drawnRows(rows),
+    out?: Float32Array,
   ): Float32Array {
-    const length = capacity * ATTRIBUTE_STRIDE;
-    if (!this.attributeScratch || this.attributeScratch.length < length) {
-      this.attributeScratch = new Float32Array(length);
+    if (!out) {
+      const length = drawnRows(rows) * ATTRIBUTE_STRIDE;
+      if (!this.attributeScratch || this.attributeScratch.length < length) {
+        this.attributeScratch = new Float32Array(length);
+      }
+      out = this.attributeScratch.subarray(0, length);
     }
-    const out = this.attributeScratch.subarray(0, length);
     let j = 0;
     for (let row = rows.first; row < rows.end; row++) {
       if (!activeSlot(rows.slots, row)) {
@@ -456,10 +461,9 @@ export class WebGLRenderer {
   private packRegions(
     materials: readonly ResourceId[],
     rows: InstanceRows,
-    capacity = drawnRows(rows),
+    packed = new Float32Array(drawnRows(rows) * MATERIAL_STRIDE),
   ): Float32Array {
     const regions = this.atlas!.uvRegions;
-    const packed = new Float32Array(capacity * MATERIAL_STRIDE);
     let offset = 0;
     for (let row = rows.first; row < rows.end; row++) {
       if (activeSlot(rows.slots, row)) {
@@ -529,12 +533,12 @@ export class WebGLRenderer {
     this.attribute(2, 2, VERTEX_STRIDE, 6, 0);
   }
 
-  private mesh(data: Float32Array, stride: number, dynamic = false): Mesh {
+  private mesh(data: Float32Array, count: number, dynamic = false): Mesh {
     const gl = this.gl;
     const vao = this.resources.keep(gl.createVertexArray(), (v) => gl.deleteVertexArray(v));
     gl.bindVertexArray(vao);
     const buffer = this.upload(gl.ARRAY_BUFFER, data, dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW);
-    return { vao, buffer, count: data.length / stride };
+    return { vao, buffer, count };
   }
 
   private lineMesh(source: PolylineBatch, dynamic = false, previous?: LineMesh): LineMesh {
@@ -610,7 +614,7 @@ export class WebGLRenderer {
     if (dynamic) {
       storage.set(data);
     }
-    const mesh = this.mesh(storage, stride, dynamic);
+    const mesh = this.mesh(storage, count, dynamic);
     this.attribute(0, 3, stride, cutOffset, 1);
     this.attribute(1, 3, stride, cutOffset + 3, 1);
     this.attribute(2, 3, stride, 15, 1);
@@ -625,7 +629,6 @@ export class WebGLRenderer {
     this.attribute(11, 3, stride, cutOffset + 9, 1);
     return {
       ...mesh,
-      count,
       source,
       capacity,
       ...(dynamic ? { retainedData: data } : {}),
@@ -698,8 +701,8 @@ export class WebGLRenderer {
       }
       const start = denseOffset(before, first);
       const topologyChanged = rebuilt.has(batch);
+      gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
       if (geometry || topologyChanged) {
-        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
         gl.bufferSubData(
           gl.ARRAY_BUFFER,
           start * VOLUME_INSTANCE_STRIDE * 4,
@@ -708,15 +711,17 @@ export class WebGLRenderer {
       }
       if (attributes || topologyChanged) {
         const packed = this.decodeAttributes(data.attributes, rows);
-        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.attributes);
-        gl.bufferSubData(gl.ARRAY_BUFFER, start * ATTRIBUTE_STRIDE * 4, packed);
+        gl.bufferSubData(
+          gl.ARRAY_BUFFER,
+          (mesh.attributeOffset + start * ATTRIBUTE_STRIDE) * 4,
+          packed,
+        );
         this.attributeUploadBytes += packed.byteLength;
       }
       if ((materials || topologyChanged) && typeof data.material !== 'string') {
-        gl.bindBuffer(gl.ARRAY_BUFFER, mesh.regions);
         gl.bufferSubData(
           gl.ARRAY_BUFFER,
-          start * MATERIAL_STRIDE * 4,
+          (mesh.regionOffset + start * MATERIAL_STRIDE) * 4,
           this.packRegions(data.material, rows),
         );
       }
@@ -733,18 +738,12 @@ export class WebGLRenderer {
       this.removeMeshes(old.ground);
       this.removeMeshes(old.lines);
       this.removeMeshes(old.volumes);
-      for (const volume of old.volumes) {
-        this.resources.remove(volume.attributes);
-        if (volume.regions) {
-          this.resources.remove(volume.regions);
-        }
-      }
       this.chunks.delete(id);
     }
     if (data) {
       const { source } = data;
       const ground = (source.ground ?? EMPTY).map((batch) => {
-        const mesh = this.mesh(batch.rectangles, GROUND_STRIDE);
+        const mesh = this.mesh(batch.rectangles, batch.rectangles.length / GROUND_STRIDE);
         this.attribute(0, 4, GROUND_STRIDE, 0, 1);
         return { ...mesh, linearColor: prepareColor(batch.color) };
       });
@@ -756,41 +755,36 @@ export class WebGLRenderer {
           indexSlots(slots, batch.geometry);
         }
         const rows = { first: 0, end: capacity, slots };
-        const mesh = this.mesh(
-          packVolumes(batch.geometry, rows, capacity),
-          VOLUME_INSTANCE_STRIDE,
-          batch.bounds !== undefined,
-        );
+        // Contiguous streams share one allocation while remaining independently patchable.
+        const attributeOffset = capacity * VOLUME_INSTANCE_STRIDE;
+        const regionOffset = attributeOffset + capacity * ATTRIBUTE_STRIDE;
+        const perInstance = typeof batch.material !== 'string';
+        const words = regionOffset + (perInstance ? capacity * MATERIAL_STRIDE : 0);
+        const data = new Float32Array(words);
+        packVolumes(batch.geometry, rows, data);
+        this.decodeAttributes(batch.attributes, rows, data.subarray(attributeOffset, regionOffset));
+        if (perInstance) {
+          this.packRegions(batch.material, rows, data.subarray(regionOffset));
+        }
+        const mesh = this.mesh(data, drawnRows(rows), true);
         this.attribute(3, 3, VOLUME_INSTANCE_STRIDE, 0, 1);
         this.attribute(4, 3, VOLUME_INSTANCE_STRIDE, 3, 1);
         this.attribute(5, 3, VOLUME_INSTANCE_STRIDE, 6, 1);
         this.attribute(6, 3, VOLUME_INSTANCE_STRIDE, 9, 1);
         this.attribute(7, 3, VOLUME_INSTANCE_STRIDE, 12, 1);
-        const attributes = this.upload(
-          gl.ARRAY_BUFFER,
-          this.decodeAttributes(batch.attributes, rows, capacity),
-          gl.DYNAMIC_DRAW,
-        );
-        this.attribute(8, 4, ATTRIBUTE_STRIDE, 0, 1);
-        let regions: WebGLBuffer | null = null;
-        if (typeof batch.material !== 'string') {
-          regions = this.upload(
-            gl.ARRAY_BUFFER,
-            this.packRegions(batch.material, rows, capacity),
-            batch.bounds ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW,
-          );
-          this.attribute(9, 4, MATERIAL_STRIDE, 0, 1);
+        this.attribute(8, 4, ATTRIBUTE_STRIDE, attributeOffset, 1);
+        if (perInstance) {
+          this.attribute(9, 4, MATERIAL_STRIDE, regionOffset, 1);
         }
         const template = this.templates.get(batch.template)!;
         this.templateInputs(template);
         return {
           ...mesh,
-          count: drawnRows(rows),
           slots,
-          attributes,
+          attributeOffset,
           template,
           material: batch.material,
-          regions,
+          regionOffset,
         };
       });
       gl.bindVertexArray(null);
@@ -1135,7 +1129,7 @@ export class WebGLRenderer {
         if (mesh.count === 0) {
           continue;
         }
-        const perInstance = mesh.regions !== null;
+        const perInstance = typeof mesh.material !== 'string';
         if (perInstance !== lastPerInstance) {
           gl.uniform1i(u.u_instanceRegion, Number(perInstance));
           lastPerInstance = perInstance;
