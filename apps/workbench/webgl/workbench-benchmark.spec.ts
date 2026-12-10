@@ -1,11 +1,44 @@
 import { readFile } from 'node:fs/promises';
 import type { Page } from '@playwright/test';
+import { openBenchmarkFrame } from '../benchmark/driver.js';
 import type { BenchmarkReport } from '../src/benchmark-report.js';
 import { expect, openApp, test, waitIdle } from './app-fixture.js';
 
 // Creating the next software-rendered browser context can outlast the default
 // fixture budget after the 600-frame run. Apply the limit before page setup.
 test.describe.configure({ timeout: 3 * 60_000 });
+
+test.describe('hardware viewport', () => {
+  test.use({ viewport: { width: 1400, height: 800 }, deviceScaleFactor: 2 });
+
+  test('fits the production drawing surface inside a larger display and follows clipping', async ({
+    page,
+  }) => {
+    const app = await openBenchmarkFrame(page, 'https://workbench.test/?drawer=controls', {
+      width: 1280,
+      height: 720,
+    });
+    await expect(app.getByText('IDLE 0 FPS', { exact: true })).toBeVisible();
+    const canvas = app.locator('canvas');
+    const readSize = () =>
+      canvas.evaluate((el: HTMLCanvasElement) => {
+        const rect = el.getBoundingClientRect();
+        const gl = el.getContext('webgl2')!;
+        return [
+          innerWidth,
+          innerHeight,
+          rect.width,
+          rect.height,
+          devicePixelRatio,
+          gl.drawingBufferWidth,
+          gl.drawingBufferHeight,
+        ];
+      });
+    await expect.poll(readSize).toEqual([1280, 720, 1280, 720, 2, 2560, 1440]);
+    await page.setViewportSize({ width: 1018, height: 657 });
+    await expect.poll(readSize).toEqual([1018, 657, 1018, 657, 2, 2036, 1314]);
+  });
+});
 
 const profile = {
   seed: 0,

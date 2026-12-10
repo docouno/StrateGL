@@ -17,6 +17,7 @@ test-webgl update-workbench-snapshots:
 			--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/node_modules,dst=/workspace/apps/workbench/node_modules,readonly" \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/webgl,dst=/workspace/apps/workbench/webgl,readonly" \
+			--mount "type=bind,src=$(CURDIR)/apps/workbench/benchmark,dst=/workspace/apps/workbench/benchmark,readonly" \
 			$(snapshot_mount) \
 			--mount "type=bind,src=$(CURDIR)/apps/workbench/dist,dst=/workspace/apps/workbench/dist,readonly" \
 			--mount "type=bind,src=$(CURDIR)/packages/strategl/dist,dst=/workspace/packages/strategl/dist,readonly" \

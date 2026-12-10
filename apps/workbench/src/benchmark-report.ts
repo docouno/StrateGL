@@ -71,6 +71,24 @@ export interface BenchmarkEnvironment {
   colorDepth: number;
 }
 
+export const hardwareViewport = { width: 1280, height: 720, dpr: 2 } as const;
+
+export function matchesHardwareViewport(
+  observed: Pick<
+    BenchmarkEnvironment,
+    'width' | 'height' | 'dpr' | 'backingWidth' | 'backingHeight'
+  >,
+): boolean {
+  const { width, height, dpr } = hardwareViewport;
+  return (
+    observed.width === width &&
+    observed.height === height &&
+    observed.dpr === dpr &&
+    observed.backingWidth === width * dpr &&
+    observed.backingHeight === height * dpr
+  );
+}
+
 export const benchmarkProfile = {
   scene: 'prisms-10k',
   seed: 0,
@@ -182,13 +200,7 @@ export function evaluateHardware(
     });
   }
   const qualifications: string[] = [];
-  if (
-    environment.dpr !== 2 ||
-    environment.width !== 1280 ||
-    environment.height !== 720 ||
-    environment.backingWidth !== 2560 ||
-    environment.backingHeight !== 1440
-  ) {
+  if (!matchesHardwareViewport(environment)) {
     qualifications.push(
       'Expected a 1280 × 720 CSS viewport and a 2560 × 1440 drawing buffer at DPR 2',
     );

@@ -2,8 +2,18 @@ import { createHash } from 'node:crypto';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import process, { argv, env } from 'node:process';
 import { chromium } from '@playwright/test';
-import { buildDigest, confirmDisplay, displayVerdict, waitForReport } from './driver.ts';
-import { evaluateHardware } from '../src/benchmark-report.ts';
+import {
+  buildDigest,
+  confirmDisplay,
+  displayVerdict,
+  openBenchmarkFrame,
+  waitForReport,
+} from './driver.ts';
+import {
+  evaluateHardware,
+  hardwareViewport,
+  matchesHardwareViewport,
+} from '../src/benchmark-report.ts';
 
 const [profilePath, outputPath] = argv.slice(2);
 const workbenchOrigin = 'https://workbench.test';
@@ -13,7 +23,7 @@ const unverified = [];
 const servedFiles = new Map();
 let browser;
 let context;
-let page;
+let app;
 let operator;
 let report;
 let chromiumGpu;
@@ -22,7 +32,7 @@ let interrupted = false;
 function cancel() {
   interrupted = true;
   failures.add('The operator interrupted the benchmark.');
-  page
+  app
     ?.getByRole('button', { name: 'Cancel benchmark', exact: true })
     .click({ timeout: 2_000 })
     .catch(() => {});
@@ -53,13 +63,15 @@ async function serveBuild(route) {
 }
 
 async function prepareWindow(page) {
+  const { width, height } = hardwareViewport;
   const session = await page.context().newCDPSession(page);
   try {
     // Playwright otherwise keeps document.hasFocus() true even after the operator switches windows.
     await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
     const { windowId } = await session.send('Browser.getWindowForTarget');
-    // Size this window's actual client area. Chromium handles backing pixels at its display DPR.
-    await session.send('Browser.setContentsSize', { windowId, width: 1280, height: 720 });
+    // Some compositors refuse programmatic resizing. The visible frame and
+    // framebuffer preflight below also work in a larger or fullscreen window.
+    await session.send('Browser.setContentsSize', { windowId, width, height }).catch(() => {});
   } finally {
     await session.detach();
   }
@@ -129,7 +141,7 @@ async function run() {
   chromiumGpu = await inspectChromium();
   context = await browser.newContext({ viewport: null, serviceWorkers: 'block' });
   await context.route('**/*', serveBuild);
-  page = await context.newPage();
+  const page = await context.newPage();
   page.on('pageerror', (error) => failures.add(error.message));
   page.on('console', (message) => {
     if (message.type() === 'error') {
@@ -138,8 +150,28 @@ async function run() {
   });
   page.on('requestfailed', (request) => failures.add(`Failed request: ${request.url()}`));
   await prepareWindow(page);
-  await page.goto(`${workbenchOrigin}/?scene=prisms-100&drawer=controls`);
-  await page.getByText('IDLE 0 FPS', { exact: true }).waitFor({ timeout: 30_000 });
+  app = await openBenchmarkFrame(
+    page,
+    workbenchOrigin + '/?scene=prisms-100&drawer=controls',
+    hardwareViewport,
+  );
+  await app.getByText('IDLE 0 FPS', { exact: true }).waitFor({ timeout: 30_000 });
+  const viewport = await app.locator('canvas').evaluate((canvas) => {
+    const rect = canvas.getBoundingClientRect();
+    const gl = canvas.getContext('webgl2');
+    return {
+      width: rect.width,
+      height: rect.height,
+      dpr: devicePixelRatio,
+      backingWidth: gl?.drawingBufferWidth,
+      backingHeight: gl?.drawingBufferHeight,
+    };
+  });
+  if (!matchesHardwareViewport(viewport)) {
+    throw new Error(
+      `Hardware viewport preflight failed: ${JSON.stringify(viewport)}. Expected 1280 × 720 CSS and 2560 × 1440 drawing buffer at DPR 2.`,
+    );
+  }
   operator.os = await page.evaluate(async () => {
     const platform = await navigator.userAgentData?.getHighEntropyValues([
       'platform',
@@ -151,9 +183,9 @@ async function run() {
     throw new Error('Benchmark cancelled before the first measurement.');
   }
 
-  await page.getByRole('button', { name: 'Run benchmark', exact: true }).click({ timeout: 30_000 });
-  const download = page.getByRole('link', { name: 'Download report', exact: true });
-  const cancelButton = page.getByRole('button', { name: 'Cancel benchmark', exact: true });
+  await app.getByRole('button', { name: 'Run benchmark', exact: true }).click({ timeout: 30_000 });
+  const download = app.getByRole('link', { name: 'Download report', exact: true });
+  const cancelButton = app.getByRole('button', { name: 'Cancel benchmark', exact: true });
   await waitForReport(download, cancelButton, (message) => failures.add(message));
   report = await download.evaluate(async (link) => (await fetch(link.href)).json());
 }
