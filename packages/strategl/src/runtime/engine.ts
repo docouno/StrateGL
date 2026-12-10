@@ -210,7 +210,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let backend: OwnedWebGL2Backend | null = null;
   let input: ReturnType<typeof attachRuntimeInput> | undefined;
   let accessibility: AccessibilityHandle | undefined;
-  let surfaceSizeIsCurrent: (() => boolean) | undefined;
+  let surfaceSize: ReturnType<typeof observeRuntimeSurface> | undefined;
   let awaitingSurfaceSize = true;
   let deferredSurfaceFrame = false;
   let resizeAnchor: (ScreenPoint & { zoom: number }) | null = null;
@@ -377,7 +377,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function confirmSurfaceSize(): boolean {
-    if (surfaceSizeIsCurrent?.()) {
+    if (surfaceSize?.sizeIsCurrent()) {
       return true;
     }
     awaitingSurfaceSize = true;
@@ -472,11 +472,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     preparing = true;
     try {
-      renderer.resizeDrawingBuffer(
-        Math.max(1, Math.round(camera.widthCss * dpr)),
-        Math.max(1, Math.round(camera.heightCss * dpr)),
-        drawingBuffer,
-      );
+      surfaceSize!.writeBackingSize(dpr, drawingBuffer);
+      renderer.resizeDrawingBuffer(drawingBuffer.width, drawingBuffer.height, drawingBuffer);
       const { width: widthPx, height: heightPx } = drawingBuffer;
       if (!widthPx || !heightPx) {
         return;
@@ -655,7 +652,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     frameQueued = false;
     deferredSurfaceFrame = false;
     lifecycle.abort();
-    surfaceSizeIsCurrent = undefined;
+    surfaceSize = undefined;
     resolution?.removeEventListener('change', watchResolution);
     resolution = undefined;
     input?.dispose();
@@ -907,8 +904,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       controller,
       camera,
     });
-    const surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
-    surfaceSizeIsCurrent = surfaceSize.sizeIsCurrent;
+    surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
     input = attachRuntimeInput(
       surface,
       {

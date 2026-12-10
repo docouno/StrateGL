@@ -192,7 +192,8 @@ export function attachNavigation(
   function exceedsRadius(x: number, y: number): boolean {
     const dx = (x - startX) * scaleX * (approximateX ? 1 - CSS_SIZE_ROUNDOFF : 1);
     const dy = (y - startY) * scaleY * (approximateY ? 1 - CSS_SIZE_ROUNDOFF : 1);
-    return Math.hypot(dx, dy) > TAP_RADIUS_CSS;
+    // Treat a single binary64 rounding step in a diagonal length as a tie.
+    return Math.hypot(dx, dy) - TAP_RADIUS_CSS > TAP_RADIUS_CSS * Number.EPSILON;
   }
 
   function move(event: PointerEvent): void {

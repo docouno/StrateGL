@@ -155,6 +155,39 @@ test('stops scheduling frames when a resized surface ends hidden after a fit', a
   expect(result).toEqual({ frames: 0, requests: 0 });
 });
 
+test('returns to idle when a later RAF skips the resized surface', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const { host, layout, mount, scene } = window.runtimeLab;
+    host.style.width = '320px';
+    mount({ scene: layout.packScene(scene()) });
+  });
+  await rendered(page);
+  const { before, hidden } = await page.evaluate(async () => {
+    const { engine, host, ticks } = window.runtimeLab;
+    const before = engine.getStats().frameId;
+    requestAnimationFrame(() => {
+      host.style.width = '640px';
+    });
+    engine.setTheme('light');
+    requestAnimationFrame(() => {
+      host.style.contentVisibility = 'hidden';
+    });
+    await ticks(8);
+    const { frameId, idle } = engine.getStats();
+    return { before, hidden: { frameId, idle } };
+  });
+  expect(hidden).toEqual({ frameId: before, idle: true });
+
+  await page.evaluate(() => {
+    const { host } = window.runtimeLab;
+    host.style.width = '320px';
+    host.style.removeProperty('content-visibility');
+  });
+  await rendered(page, before);
+  expect(await page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(320);
+});
+
 test('uses the new CSS size in the first frame after a theme update and resize', async ({
   page,
 }) => {
@@ -310,6 +343,27 @@ test('draws when an idle fractional resize crosses a backing-pixel boundary', as
       window.runtimeLab.host.style.width = '320.16796875px';
     });
     await expect.poll(() => page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(961);
+  } finally {
+    await page.close();
+  }
+});
+
+test('rounds backing dimensions directly from physical layout units', async ({ browser }) => {
+  const page = await browser.newPage({ deviceScaleFactor: 2.75 });
+  try {
+    await runtimePage(page);
+    await page.evaluate(() => {
+      const { host, layout, mount, scene } = window.runtimeLab;
+      Object.assign(host.style, { width: '128.546px', height: '100px', zoom: '1.375' });
+      mount({ scene: layout.packScene(scene()) });
+    });
+    await rendered(page);
+    expect(
+      await page.evaluate(() => {
+        const { gl, canvas } = window.runtimeLab;
+        return [canvas.getBoundingClientRect().width, gl.drawingBufferWidth];
+      }),
+    ).toEqual([176.75, 354]);
   } finally {
     await page.close();
   }

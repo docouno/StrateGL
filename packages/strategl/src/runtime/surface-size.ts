@@ -22,10 +22,11 @@ function inheritedZoom(surface: HTMLElement, view: Window & typeof globalThis): 
   return Math.fround(zoom);
 }
 
-function layoutAxis(measured: number, zoom: number, units: number): number {
+function layoutAxis(measured: number, units: number): number {
   // Recover the physical layout coordinate from the Float32 SVG length.
-  const nearest = Math.round(measured * units) / units;
-  return (Math.abs(nearest - measured) <= measured * 2 ** -22 ? nearest : measured) / zoom;
+  const measuredUnits = measured * units;
+  const nearest = Math.round(measuredUnits);
+  return Math.abs(nearest - measuredUnits) <= measuredUnits * 2 ** -22 ? nearest : measuredUnits;
 }
 
 /** Measure the engine-owned drawing area in local CSS pixels. */
@@ -38,12 +39,15 @@ export function observeRuntimeSurface(
   readSize(this: void): Readonly<SurfaceSize>;
   readInputScale(this: void): Readonly<{ x: number; y: number }> | null;
   sizeIsCurrent(this: void): boolean;
+  writeBackingSize(this: void, dpr: number, out: SurfaceSize): void;
 } {
   const document = surface.ownerDocument;
   const sensor = document.createElementNS(SVG_NS, 'svg');
   const reference = document.createElementNS(SVG_NS, 'svg');
   const unit = document.createElementNS(SVG_NS, 'rect');
   const size: SurfaceSize = { width: 0, height: 0 };
+  const layout = { width: 0, height: 0, unitsPerCssPixel: 1 };
+  const publishedLayout = { ...layout };
   const inputScale = { x: 1, y: 1 };
   let measuredWidth = 0;
   let measuredHeight = 0;
@@ -86,6 +90,7 @@ export function observeRuntimeSurface(
     if (!sensor.checkVisibility()) {
       measuredWidth = measuredHeight = measuredZoom = 0;
       size.width = size.height = 0;
+      layout.width = layout.height = 0;
       return size;
     }
     const currentZoom = surface.currentCSSZoom ?? 0;
@@ -107,8 +112,11 @@ export function observeRuntimeSurface(
       measuredZoom = currentZoom;
       const zoom = currentZoom || inheritedZoom(surface, view);
       const physicalScale = units === 60 ? 1 : zoom / SENSOR_SCALE;
-      size.width = layoutAxis(x * physicalScale, zoom, units);
-      size.height = layoutAxis(y * physicalScale, zoom, units);
+      layout.width = layoutAxis(x * physicalScale, units);
+      layout.height = layoutAxis(y * physicalScale, units);
+      layout.unitsPerCssPixel = units * zoom;
+      size.width = layout.width / layout.unitsPerCssPixel;
+      size.height = layout.height / layout.unitsPerCssPixel;
     }
     return size;
   }
@@ -126,7 +134,11 @@ export function observeRuntimeSurface(
 
   function publish(): void {
     task = null;
+    if (awaitingObservation && sensor.checkVisibility()) {
+      return;
+    }
     const measured = readSize();
+    Object.assign(publishedLayout, layout);
     width = measured.width;
     height = measured.height;
     resize(width, height);
@@ -153,9 +165,7 @@ export function observeRuntimeSurface(
       return false;
     }
     if (awaitingObservation) {
-      if (!sensor.checkVisibility()) {
-        task = view.setTimeout(publish, 0);
-      }
+      task = view.setTimeout(publish, 0);
       return false;
     }
     const measured = readSize();
@@ -163,11 +173,16 @@ export function observeRuntimeSurface(
       return true;
     }
     observe();
-    if (!measured.width || !measured.height) {
-      // A skipped subtree can suppress observer delivery until it is visible.
-      task ??= view.setTimeout(publish, 0);
-    }
+    // A later RAF can hide the surface before the rearmed observer delivers.
+    // The task publishes zero for skipped layout and otherwise waits for RO.
+    task = view.setTimeout(publish, 0);
     return false;
+  }
+
+  function writeBackingSize(dpr: number, out: SurfaceSize): void {
+    const { width, height, unitsPerCssPixel } = publishedLayout;
+    out.width = Math.max(1, Math.round((width * dpr) / unitsPerCssPixel));
+    out.height = Math.max(1, Math.round((height * dpr) / unitsPerCssPixel));
   }
 
   signal.addEventListener(
@@ -181,5 +196,5 @@ export function observeRuntimeSurface(
     { once: true },
   );
   observe();
-  return { readSize, readInputScale, sizeIsCurrent };
+  return { readSize, readInputScale, sizeIsCurrent, writeBackingSize };
 }

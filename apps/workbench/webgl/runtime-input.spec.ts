@@ -172,6 +172,24 @@ test.describe('scaled viewport at DPR 2', () => {
     expect((await nodePoint(page)).x - before.x).toBeGreaterThan(4);
   });
 
+  test('keeps a diagonal movement of exactly four CSS pixels within tap radius', async ({
+    page,
+  }) => {
+    await mountScene(page);
+    await page.evaluate(() => {
+      const { engine, host } = window.runtimeLab;
+      engine.interaction.select('test-0');
+      Object.assign(host.style, { transform: 'scale(7.25)', transformOrigin: '0 0' });
+    });
+    const before = await nodePoint(page);
+    await page.mouse.move(100, 100);
+    await page.mouse.down();
+    await page.mouse.move(121, 120);
+    await page.mouse.up();
+    expect(await nodePoint(page)).toEqual(before);
+    expect(await selection(page)).not.toContain('test-0');
+  });
+
   test('arbitrates a CSS tap, drag, and graph focus without duplicate selection', async ({
     page,
   }) => {
