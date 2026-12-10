@@ -62,6 +62,12 @@ interface LineMesh extends GroundMesh {
   capacity: number;
 }
 
+interface OverlayMesh {
+  source: RenderOverlay;
+  lines: LineMesh[];
+  owners: number;
+}
+
 interface TemplateMesh {
   vertices: WebGLBuffer;
   indices: WebGLBuffer;
@@ -246,7 +252,8 @@ export class WebGLRenderer {
   private height = 0;
   private readonly templates = new Map<ResourceId, TemplateMesh>();
   private readonly chunks = new Map<ResourceId, ChunkMesh>();
-  private readonly overlays = new Map<ResourceId, LineMesh[]>();
+  private readonly overlays = new Map<ResourceId, OverlayMesh>();
+  private readonly staticOverlays = new WeakMap<RenderOverlay, OverlayMesh>();
   private albedo: WebGLTexture | null = null;
   private masks: WebGLTexture | null = null;
   private atlas: AtlasData | null = null;
@@ -800,16 +807,37 @@ export class WebGLRenderer {
 
   setOverlay(id: ResourceId, overlay: RenderOverlay | null): void {
     const old = this.overlays.get(id);
-    if (overlay) {
-      const next = overlay.polylines.map((batch, index) =>
-        this.lineMesh(batch, overlay.dynamic, old?.[index]),
-      );
-      if (old) {
-        this.removeMeshes(old.slice(next.length));
+    if (old?.source === overlay) {
+      return;
+    }
+    let reusable: LineMesh[] | undefined;
+    if (old && --old.owners === 0) {
+      this.staticOverlays.delete(old.source);
+      if (old.source.dynamic && overlay?.dynamic) {
+        reusable = old.lines;
+      } else {
+        this.removeMeshes(old.lines);
       }
-      this.overlays.set(id, next);
-    } else if (old) {
-      this.removeMeshes(old);
+    }
+    if (overlay) {
+      // Only engine-owned scene pages share descriptor identity. The public
+      // backend snapshots each registration into a separate descriptor.
+      let entry = this.staticOverlays.get(overlay);
+      if (!entry) {
+        const lines = overlay.polylines.map((batch, index) =>
+          this.lineMesh(batch, overlay.dynamic, reusable?.[index]),
+        );
+        if (reusable) {
+          this.removeMeshes(reusable.slice(lines.length));
+        }
+        entry = { source: overlay, lines, owners: 0 };
+        if (!overlay.dynamic) {
+          this.staticOverlays.set(overlay, entry);
+        }
+      }
+      entry.owners++;
+      this.overlays.set(id, entry);
+    } else {
       this.overlays.delete(id);
     }
     this.gl.bindVertexArray(null);
@@ -980,7 +1008,7 @@ export class WebGLRenderer {
     let active = false;
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i]!;
-      const meshes = (overlay ? this.overlays.get(id) : this.chunks.get(id)?.lines) ?? EMPTY;
+      const meshes = (overlay ? this.overlays.get(id)?.lines : this.chunks.get(id)?.lines) ?? EMPTY;
       if (meshes.length === 0) {
         continue;
       }

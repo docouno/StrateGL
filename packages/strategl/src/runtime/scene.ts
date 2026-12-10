@@ -6,7 +6,6 @@ import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
-  checkLines,
   checkRevision,
   prepareAtlas,
   prepareTemplate,
@@ -18,7 +17,7 @@ import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
 import { intersectsFrustum, upper } from '../viewport/geometry.js';
 import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
-import { prepareDecorations, prepareGround } from './ground.js';
+import { createDecorationBuilder, prepareGround } from './ground.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import {
   INSTANCE_PAGE_SIZE,
@@ -124,13 +123,13 @@ export function prepareScene(
     const data = { source, bounds: validateChunk(source, templates, atlas) };
     if (overlay) {
       checkRevision(overlay.revision);
-      checkLines(overlay.polylines);
       registrations.push({ id, chunk: data, overlay });
     } else {
       registrations.push({ id, chunk: data });
     }
   }
 
+  const prepareDecorations = createDecorationBuilder(world);
   const draw = snapshot.chunks.map((chunk, chunkIndex) => {
     const prefix = namespace + ':' + chunkIndex;
     const ground = prefix + ':ground';
@@ -144,7 +143,6 @@ export function prepareScene(
       const overlay = prepareDecorations(
         snapshot,
         chunk,
-        world,
         first,
         first + INSTANCE_PAGE_SIZE,
         portTops,

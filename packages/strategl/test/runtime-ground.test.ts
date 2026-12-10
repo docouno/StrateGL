@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildSpatialIndex, getTransferList, packScene, type PlacedScene } from '../src/layout.js';
 import { sectionColumns } from '../src/layout/columns.js';
-import { prepareDecorations, prepareGround } from '../src/runtime/ground.js';
+import { createDecorationBuilder, prepareGround } from '../src/runtime/ground.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { sampleScene } from './scene-fixture.js';
@@ -121,11 +121,11 @@ describe('runtime ground preparation', () => {
     const raised = snapshot.chunks.find(({ landmarks }) => landmarks.entityIndex.length > 0)!;
     const portTops = new Float64Array(1);
     expect(
-      prepareDecorations(snapshot, noPorts, world, 0, 1, portTops).polylines.map(
+      createDecorationBuilder(world)(snapshot, noPorts, 0, 1, portTops).polylines.map(
         ({ color }) => color,
       ),
     ).toEqual(['outline']);
-    const lines = prepareDecorations(snapshot, raised, world, 0, 1, portTops).polylines;
+    const lines = createDecorationBuilder(world)(snapshot, raised, 0, 1, portTops).polylines;
     expect(lines.map(({ color }) => color)).toEqual(['outline', 'contact']);
     expect(lines[0]!.segments[2]).toBe(2);
     expect(lines[1]!.segments[2]).toBe(2 + 1 / 64);
@@ -141,7 +141,8 @@ describe('runtime ground preparation', () => {
       ...Prisms,
       field: { ...Prisms.field, contact: { ...Prisms.field.contact, radiusWorld: 3e-15 } },
     });
-    const ring = prepareDecorations(snapshot, chunk, pack, 0, 1, new Float64Array(1)).polylines[1]!;
+    const ring = createDecorationBuilder(pack)(snapshot, chunk, 0, 1, new Float64Array(1))
+      .polylines[1]!;
     expect(ring.segments.length).toBeGreaterThan(0);
     expect(ring.segments.length).toBeLessThan(16 * 15);
     for (let i = 0; i < ring.segments.length; i += 15) {

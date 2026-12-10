@@ -1,4 +1,5 @@
 import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
+import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
 import type { Point } from '../layout/model.js';
 import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
@@ -265,47 +266,70 @@ export function prepareGround(
   };
 }
 
+/** A page's local geometry is independent of the chunk origin, entity IDs and attributes. */
+function decorationKey(objects: readonly ObjectDecorPlacement[]): string {
+  const values: number[] = [];
+  for (const { u, v, z, footprint, ports } of objects) {
+    values.push(u, v, z, footprint[0], footprint[1], ports.length);
+    for (const port of ports) {
+      values.push(port.u, port.v, port.z);
+    }
+  }
+  // Finite numbers round-trip through decimal strings; preserve the sign of zero as well.
+  return values.map((value) => (Object.is(value, -0) ? '-0' : value)).join(',');
+}
+
 /**
  * The ordinary Full-detail footprint and contact rings use physical snapshot
  * ports. These horizontal strokes are shared: the plan shader ignores Z.
  */
-export function prepareDecorations(
-  snapshot: SceneSnapshot,
-  chunk: Chunk,
-  world: CompiledWorldPack,
-  first: number,
-  end: number,
-  portTops: Float64Array,
-): RenderOverlay {
+export function createDecorationBuilder(world: CompiledWorldPack) {
   const field = world.fieldStyle({ mode: 'isometric' });
-  const objects: ObjectDecorPlacement[] = [];
-  let portCount = 0;
-  let offset = 0;
-  for (const kind of ['nodes', 'landmarks'] as const) {
-    const columns = chunk[kind];
-    const last = Math.min(end - offset, columns.entityIndex.length);
-    for (let row = Math.max(0, first - offset); row < last; row++) {
-      const u = columns.u[row]!;
-      const v = columns.v[row]!;
-      const z = columns.baseZ[row]!;
-      const spanU = columns.spanU[row]!;
-      const spanV = columns.spanV[row]!;
-      const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
-      let top = z;
-      for (const port of ports) {
-        top = Math.max(top, z + port.z);
+  const pages = new Map<string, RenderOverlay>();
+  return function prepareDecorations(
+    snapshot: SceneSnapshot,
+    chunk: Chunk,
+    first: number,
+    end: number,
+    portTops: Float64Array,
+  ): RenderOverlay {
+    const objects: ObjectDecorPlacement[] = [];
+    let portCount = 0;
+    let offset = 0;
+    for (const kind of ['nodes', 'landmarks'] as const) {
+      const columns = chunk[kind];
+      const last = Math.min(end - offset, columns.entityIndex.length);
+      for (let row = Math.max(0, first - offset); row < last; row++) {
+        const u = columns.u[row]!;
+        const v = columns.v[row]!;
+        const z = columns.baseZ[row]!;
+        const spanU = columns.spanU[row]!;
+        const spanV = columns.spanV[row]!;
+        const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
+        let top = z;
+        for (const port of ports) {
+          top = Math.max(top, z + port.z);
+        }
+        portTops[offset + row] = top;
+        objects.push({ u, v, z, footprint: [spanU, spanV], ports });
+        portCount += ports.length;
       }
-      portTops[offset + row] = top;
-      objects.push({ u, v, z, footprint: [spanU, spanV], ports });
-      portCount += ports.length;
+      offset += columns.entityIndex.length;
     }
-    offset += columns.entityIndex.length;
-  }
-  const out = allocateObjectDecor(objects.length, portCount);
-  for (const object of objects) {
-    appendObjectDecor(out, object, 'isometric', field.contact.radiusWorld, true);
-  }
-  return { revision: 0, polylines: objectDecorBatches(out, field) };
+    const key = decorationKey(objects);
+    const existing = pages.get(key);
+    if (existing) {
+      return existing;
+    }
+    const out = allocateObjectDecor(objects.length, portCount);
+    for (const object of objects) {
+      appendObjectDecor(out, object, 'isometric', field.contact.radiusWorld, true);
+    }
+    const overlay = { revision: 0, polylines: objectDecorBatches(out, field) };
+    checkLines(overlay.polylines);
+    pages.set(key, overlay);
+    return overlay;
+  };
 }
 
 /** Conservative screen-space reach outside a chunk's structural bounds. */
