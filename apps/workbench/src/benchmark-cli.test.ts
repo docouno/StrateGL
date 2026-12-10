@@ -43,11 +43,16 @@ it.each([
   ['unknown\n', 'unconfirmed', 'unverified'],
 ])('records the post-run operator answer %j', async (answer, display, status) => {
   const input = new PassThrough();
-  const response = confirmDisplay(input, new PassThrough(), 'native', 120);
+  const output = new PassThrough();
+  const response = confirmDisplay(input, output, 'native', 120);
+  expect(output.read().toString()).toContain('entire Workbench frame visible');
   input.end(answer);
   const confirmation = await response;
   expect(confirmation).toBe(display);
-  expect(displayVerdict('pass', [], confirmation).status).toBe(status);
+  expect(displayVerdict('pass', [], confirmation)).toMatchObject({
+    status,
+    entireFrameConfirmed: answer === 'yes\n',
+  });
   expect(displayVerdict('fail', ['missed threshold'], confirmation).reasons).toContain(
     'missed threshold',
   );

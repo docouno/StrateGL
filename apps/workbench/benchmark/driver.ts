@@ -51,19 +51,12 @@ export async function openBenchmarkFrame(
   const session = await page.context().newCDPSession(page);
   try {
     await session.send('Emulation.setFocusEmulationEnabled', { enabled: false });
-    if (
-      await page.evaluate(
-        ({ width, height }) => innerWidth < width || innerHeight < height,
-        viewport,
-      )
-    ) {
-      const { windowId } = await session.send('Browser.getWindowForTarget');
-      // Desktop compositors own window geometry. The operator can also use F11
-      // when the compositor declines the request or leaves the toolbar visible.
-      await session
-        .send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'fullscreen' } })
-        .catch(() => {});
-    }
+    const { windowId } = await session.send('Browser.getWindowForTarget');
+    // A window can have ample room while extending beyond a monitor edge.
+    // Ask the compositor to place the dedicated window on its display.
+    await session
+      .send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'fullscreen' } })
+      .catch(() => {});
   } finally {
     await session.detach();
   }
@@ -140,7 +133,7 @@ export async function confirmDisplay(
   reader.once('SIGINT', abort);
   try {
     const answer = await reader.question(
-      `Did the display remain in "${mode}" at ${hz} Hz throughout this run? [yes/no] `,
+      `Was the entire Workbench frame visible on the display in "${mode}" at ${hz} Hz throughout this run? [yes/no] `,
       { signal: AbortSignal.any([closed.signal, AbortSignal.timeout(120_000)]) },
     );
     switch (answer.trim().toLowerCase()) {
@@ -168,20 +161,30 @@ export function displayVerdict(
 ) {
   switch (confirmation) {
     case 'unchanged':
-      return { displayConfirmation: confirmation, status: measured, reasons };
+      return {
+        displayConfirmation: confirmation,
+        entireFrameConfirmed: true,
+        status: measured,
+        reasons,
+      };
     case 'changed':
       return {
         displayConfirmation: confirmation,
+        entireFrameConfirmed: false,
         status: 'invalid',
-        reasons: [...reasons, 'The operator reported a display mode or refresh rate change.'],
+        reasons: [
+          ...reasons,
+          'The operator could not confirm the entire frame stayed visible in the recorded display mode and refresh rate.',
+        ],
       };
     case 'unconfirmed':
       return {
         displayConfirmation: confirmation,
+        entireFrameConfirmed: false,
         status: 'unverified',
         reasons: [
           ...reasons,
-          'The physical display mode and refresh rate need post-run confirmation.',
+          'Full-frame visibility, display mode and refresh rate need post-run confirmation.',
         ],
       };
   }
