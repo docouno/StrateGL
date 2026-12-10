@@ -134,6 +134,23 @@ describe('runtime ground preparation', () => {
     expect(lines[1]!.segments[1]).toBe(16);
   });
 
+  it('retains only noncollapsed segments in a subpixel contact ring', () => {
+    const snapshot = packScene(sampleScene());
+    const chunk = snapshot.chunks.find(({ landmarks }) => landmarks.entityIndex.length > 0)!;
+    const pack = compileWorldPack({
+      ...Prisms,
+      field: { ...Prisms.field, contact: { ...Prisms.field.contact, radiusWorld: 3e-15 } },
+    });
+    const ring = prepareDecorations(snapshot, chunk, pack, 0, 1, new Float64Array(1)).polylines[1]!;
+    expect(ring.segments.length).toBeGreaterThan(0);
+    expect(ring.segments.length).toBeLessThan(16 * 15);
+    for (let i = 0; i < ring.segments.length; i += 15) {
+      expect(
+        ring.segments[i] !== ring.segments[i + 3] || ring.segments[i + 1] !== ring.segments[i + 4],
+      ).toBe(true);
+    }
+  });
+
   it('rejects gaps, overlaps, and missing owners in packed path sections', () => {
     const input = {
       ...fieldScene(),

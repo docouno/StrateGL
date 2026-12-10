@@ -5,7 +5,13 @@ import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js
 import type { PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { CompiledWorldPack, WorldFieldStyle } from '../world/types.js';
-import { appendObjectDecor, objectDecorBatches, objectDecorRadius } from './lines.js';
+import {
+  allocateObjectDecor,
+  type ObjectDecorPlacement,
+  appendObjectDecor,
+  objectDecorBatches,
+  objectDecorRadius,
+} from './lines.js';
 
 const noDirection: Point = { u: 0, v: 0 };
 const largestPitch = Number.MAX_VALUE;
@@ -272,7 +278,8 @@ export function prepareDecorations(
   portTops: Float64Array,
 ): RenderOverlay {
   const field = world.fieldStyle({ mode: 'isometric' });
-  const out = { outline: [], contact: [] };
+  const objects: ObjectDecorPlacement[] = [];
+  let portCount = 0;
   let offset = 0;
   for (const kind of ['nodes', 'landmarks'] as const) {
     const columns = chunk[kind];
@@ -289,21 +296,14 @@ export function prepareDecorations(
         top = Math.max(top, z + port.z);
       }
       portTops[offset + row] = top;
-      appendObjectDecor(
-        out,
-        {
-          u,
-          v,
-          z,
-          footprint: [spanU, spanV],
-          ports,
-        },
-        'isometric',
-        field.contact.radiusWorld,
-        true,
-      );
+      objects.push({ u, v, z, footprint: [spanU, spanV], ports });
+      portCount += ports.length;
     }
     offset += columns.entityIndex.length;
+  }
+  const out = allocateObjectDecor(objects.length, portCount);
+  for (const object of objects) {
+    appendObjectDecor(out, object, 'isometric', field.contact.radiusWorld, true);
   }
   return { revision: 0, polylines: objectDecorBatches(out, field) };
 }
