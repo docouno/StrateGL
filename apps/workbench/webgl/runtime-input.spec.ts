@@ -154,6 +154,24 @@ test.describe('scaled viewport at DPR 2', () => {
     expect(await selection(page)).toEqual(['node-0']);
   });
 
+  test('pans on a settled surface just beyond four CSS pixels', async ({ page }) => {
+    await mountScene(page);
+    await page.evaluate(() => {
+      Object.assign(window.runtimeLab.host.style, {
+        width: '320px',
+        transform: 'scaleX(1.999995)',
+        transformOrigin: '0 0',
+      });
+    });
+    await expect.poll(() => page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth)).toBe(640);
+    const before = await nodePoint(page);
+    await page.mouse.move(100, 100);
+    await page.mouse.down();
+    await page.mouse.move(108, 100);
+    await page.mouse.up();
+    expect((await nodePoint(page)).x - before.x).toBeGreaterThan(4);
+  });
+
   test('arbitrates a CSS tap, drag, and graph focus without duplicate selection', async ({
     page,
   }) => {

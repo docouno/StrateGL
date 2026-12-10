@@ -328,6 +328,56 @@ for (const reverted of [false, true]) {
   });
 }
 
+test('fits against the live size after a peer observer changes the layout', async ({ browser }) => {
+  const page = await browser.newPage({ deviceScaleFactor: 2 });
+  try {
+    await runtimePage(page);
+    await page.evaluate(() => {
+      const lab = window.runtimeLab;
+      Object.assign(lab.host.style, { zoom: '4', width: '3500px', height: '3700px' });
+      lab.mount({ scene: lab.layout.packScene(lab.scene()), viewMode: 'plan' });
+    });
+    await rendered(page);
+
+    const result = await page.evaluate(async () => {
+      const { engine, host, canvas, ticks } = window.runtimeLab;
+      const peer = document.createElement('div');
+      const sibling = document.createElement('aside');
+      sibling.append(peer);
+      host.after(sibling);
+      peer.style.width = '3px';
+      const observer = new ResizeObserver(([entry]) => {
+        if (entry?.contentRect.width === 5) {
+          host.style.width = '3600.24609375px';
+          observer.disconnect();
+        }
+      });
+      observer.observe(peer);
+      await ticks(2);
+      requestAnimationFrame(() => {
+        host.style.width = '3600.25px';
+        peer.style.width = '5px';
+        engine.fitBounds(
+          { minU: 0, minV: 0, minZ: 0, maxU: 1000, maxV: 1, maxHeightZ: 0 },
+          { paddingCss: 1800.124, durationMs: 0 },
+        );
+      });
+      engine.setTheme('light');
+      await ticks(5);
+      const backing = canvas.width;
+      host.style.width = '3700px';
+      await ticks(5);
+      const width =
+        engine.project(1000, 0, 0, { x: 0, y: 0 }).x - engine.project(0, 0, 0, { x: 0, y: 0 }).x;
+      return { backing, width };
+    });
+    expect(result.backing).toBe(7200);
+    expect(result.width).toBeCloseTo(99.752);
+  } finally {
+    await page.close();
+  }
+});
+
 test('allows an onFrame resize without entering the browser observer delivery loop', async ({
   page,
 }) => {

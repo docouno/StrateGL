@@ -110,7 +110,7 @@ test('uses the same current scale for pan with or without a final move event', a
   try {
     const surfacePosition = () =>
       page.evaluate(() => window.camera.project(0, 0, 0, { x: 0, y: 0 }).x);
-    for (const move of [false, true]) {
+    for (const move of [undefined, 120, 124]) {
       const start = await page.evaluate(() => {
         const host = document.querySelector<HTMLElement>('#host')!;
         host.style.transform = 'scale(2)';
@@ -128,10 +128,10 @@ test('uses the same current scale for pan with or without a final move event', a
       await page.locator('#host').evaluate((host) => {
         host.style.transform = 'scale(4)';
       });
-      if (move) {
+      if (move !== undefined) {
         await cdp.send('Input.dispatchMouseEvent', {
           type: 'mouseMoved',
-          x: 124,
+          x: move,
           y: 80,
           buttons: 1,
         });

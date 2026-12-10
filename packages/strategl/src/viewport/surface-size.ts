@@ -1,34 +1,11 @@
-function matchesLayoutSize(
-  cssSize: string,
-  observed: number,
-  offset: number,
-  tolerance: number,
-): boolean {
-  if (observed === 0 && offset === 0) {
-    return true;
-  }
-  return cssSize.endsWith('px') && Math.abs(Number.parseFloat(cssSize) - observed) <= tolerance;
-}
-
-function layoutTolerance(size: number, zoom: number): number {
-  // CSSOM serialization and the observer's unzoomed layout use different rounding.
-  return Math.max(1, size) * 5e-6 + (zoom === 1 ? 0 : 1 / (32 * Math.min(1, zoom)));
-}
-
-function ambiguousDevicePixels(cssSize: string, tolerance: number, dpr: number): boolean {
-  const size = Number.parseFloat(cssSize);
-  return Math.round((size - tolerance) * dpr) !== Math.round((size + tolerance) * dpr);
-}
-
-export type SurfaceSizeUse = 'draw' | 'fit' | 'pick';
-
 /** Observe the physical CSS border box, independently of visual transforms. */
 export function observeSurfaceSize(
   surface: HTMLElement,
   view: Window & typeof globalThis,
   signal: AbortSignal,
   resize: (width: number, height: number) => void,
-): { refreshSize(this: void): void; sizeIsCurrent(this: void, use?: SurfaceSizeUse): boolean } {
+  ownedBorderBox = false,
+): { refreshSize(this: void): void; sizeIsCurrent(this: void): boolean } {
   let horizontal = true;
   let awaitingObservation = false;
   const style = view.getComputedStyle(surface);
@@ -38,20 +15,10 @@ export function observeSurfaceSize(
   let observedBoxHeight = 0;
   let observedOffsetWidth = 0;
   let observedOffsetHeight = 0;
-  let publishedBoxWidth = 0;
-  let publishedBoxHeight = 0;
-  let publishedWidth = '';
-  let publishedHeight = '';
-  let confirmingWidth: number | null = null;
-  let confirmingHeight: number | null = null;
-  let observationMatchesLayout = false;
-  let observedDpr = 1;
-  let observedZoom = 1;
-  let needsFreshFitSize = false;
-  let backingSizeAmbiguous = false;
-  let offsetsMatchBacking = false;
+  let originWidth = -1;
+  let originHeight = -1;
+  let publishedOrigin = '';
   let measurementTask: number | null = null;
-  let publishingSize = false;
   const path: Node[] = [];
 
   function observeBox(): void {
@@ -60,35 +27,41 @@ export function observeSurfaceSize(
     boxes.observe(surface, { box: 'border-box' });
   }
 
-  function matchesOffsets(): boolean {
-    return (
-      surface.offsetWidth === observedOffsetWidth && surface.offsetHeight === observedOffsetHeight
-    );
-  }
-
-  function matchesStyleSize(): boolean {
-    return style.width === observedWidth && style.height === observedHeight;
-  }
-
-  function sizeIsCurrent(use: SurfaceSizeUse = 'draw'): boolean {
+  function sizeIsCurrent(): boolean {
     if (awaitingObservation || measurementTask !== null || signal.aborted) {
       return false;
     }
-    if (
-      observationMatchesLayout &&
-      matchesStyleSize() &&
-      (view.devicePixelRatio || 1) === observedDpr &&
-      (surface.currentCSSZoom ?? 1) === observedZoom &&
-      (use !== 'fit' || !needsFreshFitSize) &&
-      (use !== 'draw' ||
-        !backingSizeAmbiguous ||
-        publishingSize ||
-        (offsetsMatchBacking && matchesOffsets()))
-    ) {
+    if (style.perspectiveOrigin === publishedOrigin) {
       return true;
     }
     observeBox();
     return false;
+  }
+
+  function publishOwnedBox(): void {
+    const width = surface.offsetWidth;
+    const height = surface.offsetHeight;
+    if (width !== originWidth || height !== originHeight) {
+      originWidth = width;
+      originHeight = height;
+      // Resolve residuals in local CSS pixels to preserve fractions that large
+      // serialized dimensions lose. The owned surface has no CSS perspective.
+      surface.style.perspectiveOrigin = `calc(100% - ${width}px) calc(100% - ${height}px)`;
+    }
+    publishedOrigin = style.perspectiveOrigin;
+    const separator = publishedOrigin.indexOf(' ');
+    if (
+      separator < 0 ||
+      !publishedOrigin.startsWith('px ', separator - 2) ||
+      !publishedOrigin.endsWith('px')
+    ) {
+      resize(0, 0);
+      return;
+    }
+    resize(
+      Math.max(0, width + Number.parseFloat(publishedOrigin)),
+      Math.max(0, height + Number.parseFloat(publishedOrigin.slice(separator + 1))),
+    );
   }
 
   function publishSize(): void {
@@ -96,34 +69,17 @@ export function observeSurfaceSize(
     if (signal.aborted || awaitingObservation) {
       return;
     }
-    if (!matchesStyleSize() || !matchesOffsets()) {
-      observeBox();
-      return;
-    }
-    // Two fractional layout sizes can serialize to the same CSS value. A
-    // second delivery distinguishes a lasting change from a transient entry.
-    const aliasedWidth = observedWidth === publishedWidth && observedBoxWidth !== publishedBoxWidth;
-    const aliasedHeight =
-      observedHeight === publishedHeight && observedBoxHeight !== publishedBoxHeight;
-    if (
-      (aliasedWidth && observedBoxWidth !== confirmingWidth) ||
-      (aliasedHeight && observedBoxHeight !== confirmingHeight)
+    if (ownedBorderBox) {
+      publishOwnedBox();
+    } else if (
+      style.width === observedWidth &&
+      style.height === observedHeight &&
+      surface.offsetWidth === observedOffsetWidth &&
+      surface.offsetHeight === observedOffsetHeight
     ) {
-      confirmingWidth = aliasedWidth ? observedBoxWidth : null;
-      confirmingHeight = aliasedHeight ? observedBoxHeight : null;
-      observeBox();
-      return;
-    }
-    confirmingWidth = confirmingHeight = null;
-    publishedBoxWidth = observedBoxWidth;
-    publishedBoxHeight = observedBoxHeight;
-    publishedWidth = observedWidth;
-    publishedHeight = observedHeight;
-    publishingSize = true;
-    try {
       resize(observedBoxWidth, observedBoxHeight);
-    } finally {
-      publishingSize = false;
+    } else {
+      observeBox();
     }
   }
 
@@ -218,31 +174,16 @@ export function observeSurfaceSize(
     awaitingObservation = false;
     syncPath();
     horizontal = style.writingMode.startsWith('horizontal');
-    observedBoxWidth = horizontal ? size.inlineSize : size.blockSize;
-    observedBoxHeight = horizontal ? size.blockSize : size.inlineSize;
-    observedWidth = style.width;
-    observedHeight = style.height;
-    observedOffsetWidth = surface.offsetWidth;
-    observedOffsetHeight = surface.offsetHeight;
-    observedDpr = view.devicePixelRatio || 1;
-    observedZoom = surface.currentCSSZoom ?? 1;
-    const widthTolerance = layoutTolerance(observedBoxWidth, observedZoom);
-    const heightTolerance = layoutTolerance(observedBoxHeight, observedZoom);
-    observationMatchesLayout =
-      matchesLayoutSize(observedWidth, observedBoxWidth, observedOffsetWidth, widthTolerance) &&
-      matchesLayoutSize(observedHeight, observedBoxHeight, observedOffsetHeight, heightTolerance);
-    needsFreshFitSize =
-      Math.max(observedBoxWidth, observedBoxHeight) >= 10_000 || observedZoom !== 1;
-    backingSizeAmbiguous =
-      needsFreshFitSize &&
-      (ambiguousDevicePixels(observedWidth, widthTolerance, observedDpr) ||
-        ambiguousDevicePixels(observedHeight, heightTolerance, observedDpr));
-    offsetsMatchBacking =
-      observedDpr === 1 &&
-      observedOffsetWidth === Math.round(observedBoxWidth) &&
-      observedOffsetHeight === Math.round(observedBoxHeight);
-    // Another observer may change layout during this delivery. Publish the last
-    // entry after the group completes, outside the browser's observer loop.
+    if (!ownedBorderBox) {
+      observedBoxWidth = horizontal ? size.inlineSize : size.blockSize;
+      observedBoxHeight = horizontal ? size.blockSize : size.inlineSize;
+      observedWidth = style.width;
+      observedHeight = style.height;
+      observedOffsetWidth = surface.offsetWidth;
+      observedOffsetHeight = surface.offsetHeight;
+    }
+    // A peer observer can still change layout during this delivery. Measure
+    // the owned surface after the group completes, outside the observer loop.
     measurementTask ??= view.setTimeout(publishSize, 0);
   });
 

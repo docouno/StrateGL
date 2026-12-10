@@ -31,7 +31,7 @@ import { createFrameLoop, type FrameClock } from '../viewport/frame-loop.js';
 import { queryFrustumChunks } from '../viewport/frustum.js';
 import { nonnegative, readBounds, type ScreenPoint, type ViewMode } from '../viewport/geometry.js';
 import type { Surface } from '../viewport/surface-events.js';
-import { observeSurfaceSize, type SurfaceSizeUse } from '../viewport/surface-size.js';
+import { observeSurfaceSize } from '../viewport/surface-size.js';
 import { compileWorldPack } from '../world/compile.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import { Prisms } from '../world/prisms.js';
@@ -210,7 +210,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let backend: OwnedWebGL2Backend | null = null;
   let input: ReturnType<typeof attachRuntimeInput> | undefined;
   let accessibility: AccessibilityHandle | undefined;
-  let surfaceSizeIsCurrent: ((use?: SurfaceSizeUse) => boolean) | undefined;
+  let surfaceSizeIsCurrent: (() => boolean) | undefined;
   let awaitingSurfaceSize = true;
   let deferredSurfaceFrame = false;
   let unsubscribe: (() => void) | undefined;
@@ -375,11 +375,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function confirmSurfaceSize(use?: SurfaceSizeUse): boolean {
+  function confirmSurfaceSize(): boolean {
     if (awaitingSurfaceSize) {
       return false;
     }
-    if (surfaceSizeIsCurrent?.(use)) {
+    if (surfaceSizeIsCurrent?.()) {
       return true;
     }
     awaitingSurfaceSize = true;
@@ -394,7 +394,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       validateIsometricFitBounds(next);
     }
     fit = { bounds: next, options, automatic: false };
-    if (confirmSurfaceSize('fit')) {
+    if (confirmSurfaceSize()) {
       applyFit();
     }
   }
@@ -567,7 +567,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       (presented.mode === 'plan' || shownShape === shapeRevision) &&
       camera.widthCss === presented.widthCss &&
       camera.heightCss === presented.heightCss &&
-      confirmSurfaceSize('pick')
+      confirmSurfaceSize()
     );
   }
 
@@ -616,7 +616,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         registerPack(renderer, next.world);
       }
       next.install(renderer);
-      if (fit?.bounds && confirmSurfaceSize('fit')) {
+      if (fit?.bounds && confirmSurfaceSize()) {
         applyFit();
       }
       invalidate();
@@ -920,6 +920,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       view,
       lifecycle.signal,
       resize,
+      true,
     ));
     motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });
     applyMotion();

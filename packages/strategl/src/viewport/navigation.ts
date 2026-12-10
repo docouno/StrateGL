@@ -58,6 +58,7 @@ export function attachNavigation(
   let panY = 0;
   let dragging = false;
   let tapAllowed = false;
+  let tapRadius = TAP_RADIUS_CSS;
   let pinch: Pinch | null = null;
   const abort = new view.AbortController();
   const options = { signal: abort.signal };
@@ -111,8 +112,14 @@ export function attachNavigation(
         Number.parseFloat(style.borderTopWidth) +
         Number.parseFloat(style.borderBottomWidth);
     }
-    scaleX = gestureSpan(width, camera.widthCss, surface.offsetWidth) / rect.width;
-    scaleY = gestureSpan(height, camera.heightCss, surface.offsetHeight) / rect.height;
+    const spanX = gestureSpan(width, camera.widthCss, surface.offsetWidth);
+    const spanY = gestureSpan(height, camera.heightCss, surface.offsetHeight);
+    scaleX = spanX / rect.width;
+    scaleY = spanY / rect.height;
+    tapRadius =
+      spanX === camera.widthCss && spanY === camera.heightCss
+        ? TAP_RADIUS_CSS
+        : TAP_RADIUS_CSS + TAP_RADIUS_ROUNDOFF;
   }
 
   function down(event: PointerEvent): void {
@@ -167,10 +174,7 @@ export function attachNavigation(
   }
 
   function exceedsRadius(x: number, y: number): boolean {
-    return (
-      Math.hypot((x - startX) * scaleX, (y - startY) * scaleY) >
-      TAP_RADIUS_CSS + TAP_RADIUS_ROUNDOFF
-    );
+    return Math.hypot((x - startX) * scaleX, (y - startY) * scaleY) > tapRadius;
   }
 
   function move(event: PointerEvent): void {
@@ -300,8 +304,10 @@ export function attachNavigation(
     // Clear the contact before capture release or any callback.
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;
+    const pan =
+      usablePoint && contacts.length === 1 && contacts[index]!.valid && (dragging || crossed);
     end(index, event.pointerId);
-    if (crossed && containsPoint(x, y, rect) && !event.defaultPrevented) {
+    if (pan && (panDx || panDy) && containsPoint(x, y, rect) && !event.defaultPrevented) {
       camera.panBy(panDx, panDy);
     }
     if (tap) {
