@@ -623,14 +623,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       highlights!.dispose();
       highlights = nextHighlights;
-      previous.release(renderer);
-      if (changingPack) {
-        for (const id of previous.world.templates.keys()) {
-          renderer.setTemplate(id, null);
+      renderer.batchSceneChunks(() => {
+        previous.release(renderer);
+        if (changingPack) {
+          for (const id of previous.world.templates.keys()) {
+            renderer.setTemplate(id, null);
+          }
+          registerPack(renderer, next.world);
         }
-        registerPack(renderer, next.world);
-      }
-      next.install(renderer);
+        next.install(renderer);
+      });
       if (fit?.bounds && confirmSurfaceSize()) {
         applyFit();
       }

@@ -60,6 +60,36 @@ test('measures a continuous series and starts a fresh interval after idle', asyn
   expect(resumed).toMatchObject({ frameId: 4, frameTimeMs: null, cpuFramePrepMs: 2, idle: true });
 });
 
+test('checks WebGL errors once per scene replacement across different chunk counts', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const replacements = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    await new Promise<number>((resolve) => {
+      lab.mount({ scene: lab.layout.packScene(lab.scene()), onFrame: resolve });
+    });
+    const getError = lab.gl.getError.bind(lab.gl);
+    let checks = 0;
+    lab.gl.getError = () => {
+      checks++;
+      return getError();
+    };
+    return [100, 400, 100].map((nodeCount) => {
+      const scene = lab.layout.packScene(lab.layout.buildFlatScene({ nodeCount }));
+      checks = 0;
+      lab.resetTrace();
+      lab.engine.setScene(scene);
+      return { checks, chunks: scene.chunks.length, uploads: lab.trace.writes.length };
+    });
+  });
+  expect(replacements.map(({ checks }) => checks)).toEqual([1, 1, 1]);
+  const [small, large] = replacements;
+  expect(small!.uploads).toBeGreaterThan(0);
+  expect(large!.uploads).toBeGreaterThan(small!.uploads);
+  expect(large!.chunks).toBeGreaterThan(small!.chunks);
+});
+
 test('publishes the latched GPU failure before reentrant disposal', async ({ page }) => {
   await runtimePage(page);
   const events = await page.evaluate(async () => {

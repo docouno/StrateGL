@@ -801,7 +801,6 @@ export class WebGLRenderer {
         volumes.some((mesh) => (mesh.slots ? mesh.slots.length > 1 : mesh.count > 0));
     }
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
-    this.resources.check('Update render chunk');
     return uploaded;
   }
 
@@ -821,7 +820,6 @@ export class WebGLRenderer {
     }
     this.gl.bindVertexArray(null);
     this.gl.bindBuffer(this.gl.ARRAY_BUFFER, null);
-    this.resources.check('Update render overlay');
   }
 
   private target(width: number, height: number): void {

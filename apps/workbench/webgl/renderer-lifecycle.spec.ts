@@ -157,6 +157,72 @@ test('restores current descriptors after real context loss', async ({ page }) =>
   });
 });
 
+function useInvalidBufferUsage(): void {
+  const { gl } = window.renderLab;
+  // Pass an invalid usage to the browser so getError reports a real INVALID_ENUM.
+  Object.defineProperty(gl, 'bufferData', {
+    configurable: true,
+    value: new Proxy(gl.bufferData, {
+      apply(call, self, args): void {
+        args[2] = gl.TEXTURE_2D;
+        Reflect.apply(call, self, args);
+      },
+    }),
+  });
+}
+
+function uploadFloor() {
+  const lab = window.renderLab;
+  const { backend } = lab;
+  backend.setChunk('floor', {
+    ...lab.chunk(),
+    ground: [{ rectangles: new Float32Array([0, 0, 1, 1]), color: [1, 1, 1, 1] }],
+  });
+  return { state: backend.state, code: backend.error?.code, message: backend.error?.message };
+}
+
+test('reports a buffer upload error synchronously for a standalone setChunk', async ({ page }) => {
+  await mountRenderer(page);
+  await page.evaluate(() => window.renderLab.ready);
+  await page.evaluate(useInvalidBufferUsage);
+  expect(await page.evaluate(uploadFloor)).toEqual({
+    state: 'failed',
+    code: 'GPU_RESOURCE_FAILED',
+    message: expect.stringContaining('0x500'),
+  });
+});
+
+test('reports a retained buffer upload error before the restored backend becomes ready', async ({
+  page,
+}) => {
+  await mountRenderer(page);
+  await page.evaluate(() => window.renderLab.ready);
+  expect(await page.evaluate(uploadFloor)).toMatchObject({ state: 'ready' });
+  await page.evaluate(useInvalidBufferUsage);
+  await page.evaluate(async () => {
+    const { gl, canvas } = window.renderLab;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const lost = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    ext.loseContext();
+    await lost;
+    await new Promise(requestAnimationFrame);
+    ext.restoreContext();
+  });
+  await expect.poll(() => page.evaluate(() => window.renderLab.backend.state)).toBe('failed');
+  const failure = await page.evaluate(() => {
+    const { backend, states, invalidations } = window.renderLab;
+    return { states, invalidations, code: backend.error?.code, message: backend.error?.message };
+  });
+  expect(failure).toEqual({
+    states: ['ready', 'lost', 'pending', 'failed'],
+    invalidations: 1,
+    code: 'GPU_RESOURCE_FAILED',
+    message: expect.stringContaining('0x500'),
+  });
+});
+
 test('retains the registration origin of an overlay across owner moves and context loss', async ({
   page,
 }) => {
