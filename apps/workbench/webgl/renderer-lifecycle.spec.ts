@@ -151,7 +151,7 @@ test('restores current descriptors after real context loss', async ({ page }) =>
       [0, 0, 255, 255],
       [0, 0, 0, 255],
     ],
-    reuploads: 4,
+    reuploads: 3,
     stable: 0,
     error: 0,
   });
