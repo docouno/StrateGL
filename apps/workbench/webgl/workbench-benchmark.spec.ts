@@ -36,6 +36,18 @@ test.describe('hardware viewport', () => {
         ];
       });
     await expect.poll(readSize).toEqual([1280, 720, 1280, 720, 2, 2560, 1440]);
+    // The hardware driver requested fullscreen. Chromium only accepts window
+    // resize commands after the window returns to its normal state.
+    const session = await page.context().newCDPSession(page);
+    try {
+      const { windowId } = await session.send('Browser.getWindowForTarget');
+      await session.send('Browser.setWindowBounds', {
+        windowId,
+        bounds: { windowState: 'normal' },
+      });
+    } finally {
+      await session.detach();
+    }
     await page.setViewportSize({ width: 1018, height: 657 });
     await expect.poll(readSize).toEqual([1018, 657, 1018, 657, 2, 2036, 1314]);
   });
