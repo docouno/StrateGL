@@ -1,0 +1,63 @@
+import type {
+  Engine,
+  EngineStats,
+  PlacedScene,
+  RenderBackendState,
+  ScreenPoint,
+  SpecimenPreview,
+} from 'strategl';
+import type { ScenePreset } from './settings.js';
+
+export type WorkbenchObservation =
+  | {
+      type: 'scene';
+      preset: ScenePreset;
+      nodes: number;
+      edges: number;
+      origin: { u: number; v: number };
+    }
+  | { type: 'state'; state: RenderBackendState }
+  | { type: 'previews'; views: readonly SpecimenPreview[] }
+  | {
+      type: 'frame';
+      stats: EngineStats;
+      origin: ScreenPoint;
+      unit: ScreenPoint;
+      selection: readonly string[];
+      hoveredId: string | null;
+      focusedId: string | null;
+    };
+
+// Installed by the browser harness before mounting. Keep observation off the normal frame path.
+declare global {
+  interface Window {
+    __observeWorkbench?: (event: WorkbenchObservation) => void;
+  }
+}
+
+export function observeFrame(engine: Engine) {
+  window.__observeWorkbench?.({
+    type: 'frame',
+    stats: engine.getStats(),
+    origin: engine.project(0, 0, 0, { x: 0, y: 0 }),
+    unit: engine.project(1, 0, 0, { x: 0, y: 0 }),
+    selection: [...engine.interaction.selection],
+    hoveredId: engine.interaction.hoveredId,
+    focusedId: engine.interaction.focusedId,
+  });
+}
+
+export function observeScene(preset: ScenePreset, scene: PlacedScene) {
+  const first = scene.placements[0]!;
+  window.__observeWorkbench?.({
+    type: 'scene',
+    preset,
+    nodes: scene.nodes.length,
+    edges: scene.edges.length,
+    origin: { u: first.u, v: first.v },
+  });
+}
+
+export function observePreviews(views: readonly SpecimenPreview[]) {
+  window.__observeWorkbench?.({ type: 'previews', views });
+}

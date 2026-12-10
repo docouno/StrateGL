@@ -1,0 +1,147 @@
+import type { Page } from '@playwright/test';
+import { expect, imageColors, openApp, pixelDiff, test, waitIdle } from './app-fixture.js';
+
+function hud(page: Page) {
+  return page.getByRole('button', { name: 'Performance and state' });
+}
+
+function metric(page: Page, label: string) {
+  return page
+    .getByRole('region', { name: 'Renderer metrics' })
+    .getByText(label, { exact: true })
+    .locator('+ dd');
+}
+
+async function panTo(page: Page, x: number, y: number) {
+  const count = await page.evaluate(() => window.appTrace.frames.length);
+  await page.mouse.move(x, y);
+  await page.waitForFunction((previous) => window.appTrace.frames.length > previous, count, {
+    polling: 5,
+  });
+}
+
+async function expectQuiet(page: Page) {
+  await expect(hud(page)).toContainText('IDLE 0 FPS');
+  const stable = await page.evaluate(async () => {
+    const trace = window.appTrace;
+    const before = [trace.frames.at(-1)!.stats.frameId, trace.requests];
+    // An interval longer than the gesture quiet timeout detects a polling HUD.
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    return { before, after: [trace.frames.at(-1)!.stats.frameId, trace.requests] };
+  });
+  expect(stable.after).toEqual(stable.before);
+}
+
+test('reports separately awakened drag frames, then sleeps with the mouse held or released', async ({
+  page,
+}) => {
+  await openApp(page, '?scene=prisms-100');
+  await hud(page).click();
+  await expect(hud(page)).toHaveAttribute('aria-expanded', 'true');
+  await expect(metric(page, 'Visible instances')).toHaveText('101');
+  await page.mouse.move(260, 440);
+  await page.mouse.down();
+  const start = await page.evaluate(() => ({
+    count: window.appTrace.frames.length,
+    origin: window.appTrace.frames.at(-1)!.origin,
+  }));
+  // Each command waits for its own submitted frame. They form one pointer
+  // gesture even when the demand-driven renderer has already gone to sleep.
+  for (const x of [272, 284, 296, 308, 320, 332]) {
+    await panTo(page, x, 440);
+  }
+  const moving = await page.evaluate((from) => window.appTrace.frames.slice(from), start.count);
+  expect(moving.filter((frame) => frame.stats.frameTimeMs === null).length).toBeGreaterThan(1);
+  expect(moving.at(-1)!.origin.x - start.origin.x).toBeCloseTo(72, 2);
+  expect(moving.at(-1)!.origin.y).toBeCloseTo(start.origin.y, 2);
+  expect(Number(await metric(page, 'FPS').textContent())).toBeGreaterThan(0);
+  const p95 = await metric(page, 'p95 frame').textContent();
+  expect(p95).toMatch(/^\d+(?:\.\d+)?\s*ms$/);
+  expect(parseFloat(p95!)).toBeGreaterThan(0);
+  await expectQuiet(page);
+  await page.mouse.up();
+  await expectQuiet(page);
+
+  await page.mouse.down();
+  await panTo(page, 346, 440);
+  // A new gesture's first submitted frame is only a timing anchor.
+  expect(await metric(page, 'p95 frame').textContent()).toBe('—');
+  await panTo(page, 360, 440);
+  await expect(metric(page, 'p95 frame')).toHaveText(/^\d+(?:\.\d+)?\s*ms$/);
+  await page.mouse.up();
+  await expectQuiet(page);
+});
+
+test('exposes an unavailable WebGL 2 context as a startup error', async ({ page }) => {
+  await page.addInitScript(() => {
+    const original = Reflect.get(HTMLCanvasElement.prototype, 'getContext');
+    HTMLCanvasElement.prototype.getContext = function (
+      this: HTMLCanvasElement,
+      ...args: Parameters<typeof original>
+    ) {
+      if (args[0] === 'webgl2') {
+        return null;
+      }
+      return Reflect.apply(original, this, args);
+    } as typeof original;
+  });
+  await page.goto('https://workbench.test/?scene=prisms-100');
+  await expect(page.getByRole('alert')).toContainText(/WebGL/i);
+  await expect(page.getByText('IDLE 0 FPS', { exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => window.appTrace.frames.length)).toBe(0);
+});
+
+test('restores the same WebGL surface, graph and specimen after a real context loss', async ({
+  page,
+}) => {
+  await openApp(page, '?scene=prisms-100&drawer=assets&motion=reduce');
+  await page.waitForFunction(() => window.appTrace.previews.length > 0);
+  await waitIdle(page);
+  const canvas = page.locator('canvas');
+  const original = await canvas.elementHandle();
+  const frame = await page.evaluate(() => window.appTrace.frames.at(-1)!.stats.frameId);
+  const before = await page.screenshot();
+  const clip = await page.evaluate(() => {
+    const preview = window.appTrace.previews[0]!;
+    return preview.clipCss ?? preview.rectCss;
+  });
+  const tile = await page.screenshot({ clip });
+  expect(await imageColors(page, tile)).toBeGreaterThan(1);
+
+  const extension = await page.evaluateHandle(() => {
+    const [context] = window.appTrace.contexts;
+    return context!.getExtension('WEBGL_lose_context')!;
+  });
+  await extension.evaluate((ext) => ext.loseContext());
+  await expect(hud(page)).toContainText('CONTEXT LOST');
+  await expect(hud(page)).not.toContainText('IDLE');
+  expect(await page.evaluate(() => window.appTrace.losses)).toBe(1);
+  await extension.evaluate((ext) => ext.restoreContext());
+  await page.waitForFunction(
+    (previous) => (window.appTrace.frames.at(-1)?.stats.frameId ?? 0) > previous,
+    frame,
+  );
+  const restored = await page.evaluate(() => {
+    const trace = window.appTrace;
+    const [context] = trace.contexts;
+    trace.losses = 0;
+    const unexpected = trace.errors.filter((error) => error !== context!.CONTEXT_LOST_WEBGL);
+    trace.errors.length = 0;
+    return { states: trace.states, unexpected };
+  });
+  expect(restored.states.slice(-3)).toEqual(['lost', 'pending', 'ready']);
+  expect(restored.unexpected).toEqual([]);
+  await waitIdle(page);
+  expect(await original.evaluate((element) => element === document.querySelector('canvas'))).toBe(
+    true,
+  );
+  expect(await page.evaluate(() => window.appTrace.contexts.size)).toBe(1);
+  expect(await pixelDiff(page, tile, await page.screenshot({ clip }))).toBe(0);
+  expect(await pixelDiff(page, before, await page.screenshot())).toBe(0);
+
+  const focus = page.locator('[data-specimen] button:enabled').first();
+  await focus.click();
+  await waitIdle(page);
+  const afterFocus = await page.evaluate(() => window.appTrace.frames.at(-1)!);
+  expect(afterFocus.stats.visibleInstances).toBeLessThan(101);
+});

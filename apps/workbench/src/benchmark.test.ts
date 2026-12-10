@@ -1,0 +1,275 @@
+import { createViewportCamera, type Engine, type EngineStats } from 'strategl';
+import { expect, it, vi } from 'vitest';
+import { runBenchmark } from './benchmark.js';
+import {
+  benchmarkProfile,
+  distribution,
+  evaluateHardware,
+  trajectoryNames,
+  type BenchmarkReport,
+  type HardwareProfile,
+} from './benchmark-report.js';
+
+const renderer = 'ANGLE (Intel, Intel Iris Xe Graphics)';
+const laptop: HardwareProfile = {
+  machine: 'Test notebook',
+  cpu: 'Test mobile CPU',
+  integratedGpu: 'Iris Xe',
+  deviceClass: 'laptop',
+  adapterClass: 'integrated',
+  hardwareAccelerationConfirmed: true,
+  expectedRenderer: renderer,
+  displayMode: 'Internal panel',
+  refreshHz: 120,
+  browserVersion: 'Chromium',
+  os: 'Linux',
+  buildSha: '7ef3941',
+};
+
+function diagnostic(): BenchmarkReport {
+  return {
+    status: 'diagnostic',
+    reasons: [],
+    startedAt: '2026-01-01T10:00:00Z',
+    profile: benchmarkProfile,
+    environment: {
+      width: 1280,
+      height: 720,
+      backingWidth: 2560,
+      backingHeight: 1440,
+      dpr: 2,
+      renderer,
+      screenWidth: 1920,
+      screenHeight: 1080,
+      colorDepth: 24,
+      browser: 'Chromium',
+      platform: 'Linux',
+      visible: true,
+    },
+    warmInit: Array.from({ length: 3 }, () => ({
+      buildMs: 20,
+      packMs: 60,
+      setSceneMs: 46,
+      warmInitMs: 149.9,
+      visibleInstances: 10001,
+      chunkUploads: 400,
+    })),
+    trajectories: trajectoryNames.map((name) => {
+      const samples = Array.from({ length: 120 }, (_, i) => ({
+        frameId: i + 1,
+        submissionIntervalMs: 16.6,
+        frameTimeMs: 16,
+        cpuFramePrepMs: 1,
+        visibleInstances: 10001,
+        chunkUploads: 0,
+        detail: 'coarse' as const,
+        mode: 'isometric' as const,
+      }));
+      return {
+        name,
+        samples,
+        sampleCount: 120,
+        frameMs: distribution(samples.map((s) => s.submissionIntervalMs)),
+        cpuPrepMs: distribution(samples.map((s) => s.cpuFramePrepMs)),
+      };
+    }),
+  };
+}
+
+it('gates each trajectory and every fresh warm initialization on unrounded measurements', () => {
+  const report = diagnostic();
+  expect(evaluateHardware(report, laptop).status).toBe('pass');
+  for (const sample of report.trajectories[1]!.samples) {
+    sample.submissionIntervalMs = 16.61;
+  }
+  expect(evaluateHardware(report, laptop)).toMatchObject({
+    status: 'fail',
+    reasons: [expect.stringContaining('isometric-zoom')],
+  });
+  report.warmInit[2]!.warmInitMs = 150;
+  expect(evaluateHardware(report, laptop).reasons).toHaveLength(2);
+});
+
+it.each<[string, (r: BenchmarkReport) => void]>([
+  [
+    'missing sample',
+    (r) => {
+      r.trajectories[4]!.samples.pop();
+    },
+  ],
+  [
+    'unchanged warm snapshot',
+    (r) => {
+      r.warmInit[0]!.chunkUploads = 0;
+    },
+  ],
+  [
+    'hidden tab',
+    (r) => {
+      r.environment.visible = false;
+    },
+  ],
+  [
+    'incomplete initialization',
+    (r) => {
+      r.warmInit[0]!.warmInitMs = null;
+    },
+  ],
+])('rejects invalid measurements: %s', (_name, mutate) => {
+  const report = diagnostic();
+  mutate(report);
+  expect(evaluateHardware(report, laptop).status).toBe('invalid');
+});
+
+it.each<[string, Partial<BenchmarkReport['environment']>, Partial<HardwareProfile>]>([
+  ['low DPR', { dpr: 1 }, {}],
+  ['clamped buffer', { backingWidth: 2559 }, {}],
+  ['wrong adapter', {}, { expectedRenderer: 'Another GPU' }],
+  ['discrete laptop GPU', {}, { adapterClass: 'other' }],
+  ['unconfirmed acceleration', {}, { hardwareAccelerationConfirmed: false }],
+  ['desktop', {}, { deviceClass: 'other' }],
+  ['software', { renderer: 'ANGLE SwiftShader' }, { expectedRenderer: 'ANGLE SwiftShader' }],
+  ['unknown', { renderer: null }, {}],
+])('records unqualified hardware: %s', (_name, environment, operator) => {
+  const report = diagnostic();
+  Object.assign(report.environment, environment);
+  expect(evaluateHardware(report, { ...laptop, ...operator }).status).toBe('unverified');
+});
+
+it('includes the last submission delay and detects a WebGL error after the last callback', async () => {
+  const canvas = document.createElement('canvas');
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+  vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue(
+    new DOMRect(0, 0, canvas.width, canvas.height),
+  );
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+  let onFrame: ((at: number) => void) | null = null;
+  let queued = false;
+  let insideFrame = false;
+  let step = 0;
+  let at = performance.now();
+  let count = 0;
+  let uploads = 0;
+  const stats: EngineStats = {
+    backend: 'webgl2',
+    state: 'ready',
+    error: null,
+    gpuRenderer: renderer,
+    viewMode: 'isometric',
+    detail: 'coarse',
+    visibleInstances: 0,
+    dpr: 1,
+    frameId: 0,
+    frameAtMs: null,
+    frameTimeMs: null,
+    cpuFramePrepMs: 1,
+    chunkUploads: 0,
+    previewChunkUploads: 0,
+    attributeUploadBytes: 0,
+    idle: true,
+  };
+  const gpu = {
+    NO_ERROR: 0,
+    drawingBufferWidth: canvas.width,
+    drawingBufferHeight: canvas.height,
+    isContextLost: () => false,
+    getError: () => (step === 120 ? 0x502 : 0),
+  };
+  vi.spyOn(canvas, 'getContext').mockReturnValue(gpu as WebGL2RenderingContext);
+
+  function invalidate() {
+    if (queued) {
+      return;
+    }
+    queued = true;
+    const continuous = insideFrame;
+    queueMicrotask(() => {
+      queued = false;
+      step = continuous ? step + 1 : 0;
+      // Six slow submissions pass p95. Delaying the last draw adds a seventh
+      // missed submission without affecting the start-of-frame intervals.
+      at = Math.max(
+        performance.now() + 1,
+        at + ((step > 0 && step <= 6) || step === 120 ? 27 : 16),
+      );
+      Object.assign(stats, {
+        frameId: stats.frameId + 1,
+        viewMode: camera.mode,
+        visibleInstances: count,
+        chunkUploads: uploads,
+        frameTimeMs: continuous ? 16 : null,
+        idle: false,
+      });
+      uploads = 0;
+      insideFrame = true;
+      onFrame?.(at);
+      insideFrame = false;
+      Object.assign(stats, { idle: !queued });
+    });
+  }
+  const camera = createViewportCamera({
+    widthCss: canvas.width,
+    heightCss: canvas.height,
+    invalidate,
+  });
+  const engine: Engine = {
+    specimens: [],
+    patchAttribute: vi.fn(),
+    setWorldPack: vi.fn(),
+    flyTo: vi.fn(),
+    flyToEntity: vi.fn(),
+    dispose: vi.fn(),
+    zoomAt: (...args) => camera.zoomAt(...args),
+    interaction: {
+      getTarget: vi.fn(),
+      select: vi.fn(),
+      subscribe: vi.fn(),
+      sync: vi.fn(),
+      selection: [],
+      hoveredId: null,
+      focusedId: null,
+      clearSelection: vi.fn(),
+      setFocus: vi.fn(),
+      setHover: vi.fn(),
+    },
+    setScene(scene) {
+      count = scene.nodes.length + scene.landmarks.length;
+      uploads++;
+      invalidate();
+    },
+    setPreviews: vi.fn(),
+    setDebug: vi.fn(),
+    setTheme: vi.fn(),
+    setReducedMotion: vi.fn(),
+    getStats: () => stats,
+    setViewMode: (...args) => camera.setViewMode(...args),
+    fitBounds: (...args) => camera.fitBounds(...args),
+    panBy: (...args) => camera.panBy(...args),
+    project: (...args) => camera.project(...args),
+  };
+  const report = await runBenchmark({
+    engine,
+    canvas,
+    subscribeFrame(fn) {
+      onFrame = fn;
+      return () => {
+        onFrame = null;
+      };
+    },
+    subscribeState: () => () => {},
+    signal: new AbortController().signal,
+  });
+  const series = report.trajectories[0]!;
+  expect(report.status).toBe('invalid');
+  expect(report.reasons).toEqual(['WebGL error 0x502']);
+  expect(report.warmInit).toHaveLength(3);
+  expect(report.trajectories).toHaveLength(1);
+  expect(series.sampleCount).toBe(120);
+  expect(series.frameMs?.p95).toBeCloseTo(27, 8);
+  const intervals = series.samples.map((sample) => sample.submissionIntervalMs);
+  intervals[119] = 16;
+  expect(distribution(intervals)?.p95).toBeCloseTo(16, 8);
+  expect(distribution(series.samples.map((sample) => sample.frameTimeMs))?.p95).toBe(16);
+});

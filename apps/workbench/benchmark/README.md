@@ -1,0 +1,51 @@
+# Hardware benchmark
+
+Run this gate on the reference laptop with its integrated GPU active and its display set to a known refresh rate. Use a clean checkout and run `make setup`. The Make target builds the Workbench, then runs the Playwright client in the pinned container. The visible Chromium window and GPU belong to the laptop. Linux Docker host networking provides access to its loopback debugging port.
+
+## Prepare the display and Chromium
+
+Set the display scaling for DPR 2 and allow room for a 1280 × 720 CSS content area plus window borders. Keep display synchronization enabled, choose a fixed display mode, and keep the laptop's power settings stable. Start a dedicated Chromium with an empty profile on a free loopback port. Run this command in a separate terminal at the repository root, substituting the name of the installed Chromium executable as needed.
+
+```sh
+run_dir=".artifacts/8-visual-workbench-and-benchmarks"
+mkdir -p "$run_dir"
+profile_dir=$(mktemp -d "$PWD/$run_dir/chromium.XXXXXXXX")
+chromium --user-data-dir="$profile_dir" \
+  --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 \
+  --no-first-run --no-default-browser-check about:blank
+```
+
+Open `chrome://gpu` in this dedicated instance. Check WebGL hardware acceleration and identify the active adapter, especially on laptops with switchable graphics. Record the exact unmasked WebGL renderer expected from that adapter, including any ANGLE wrapper. If needed, a diagnostic run on the verified adapter supplies the string in `environment.renderer`.
+
+## Record the operator profile
+
+Create `.artifacts/8-visual-workbench-and-benchmarks/operator.json` before the run. Replace the example text and refresh rate with measurements from this machine. Set `deviceClass` to `"other"` on a desktop and `adapterClass` to `"other"` when a discrete GPU is active. A diagnostic profile can set `refreshHz` to `null` when the display has no known refresh rate. Keep `hardwareAccelerationConfirmed` false until the browser's hardware acceleration and active adapter are confirmed.
+
+```json
+{
+  "machine": "Laptop model",
+  "cpu": "CPU model",
+  "integratedGpu": "Integrated GPU model",
+  "deviceClass": "laptop",
+  "adapterClass": "integrated",
+  "hardwareAccelerationConfirmed": false,
+  "expectedRenderer": "Exact renderer string",
+  "displayMode": "2560 x 1600 at 200% scale",
+  "refreshHz": 120
+}
+```
+
+## Run and interpret the report
+
+```sh
+make benchmark-workbench cdp=http://127.0.0.1:9222 \
+  profile=.artifacts/8-visual-workbench-and-benchmarks/operator.json
+```
+
+Keep the measurement window in the foreground until it closes. The command creates an isolated browser context, sizes the real window, serves the production build and clicks **Run benchmark**. **Cancel benchmark** ends the run and preserves completed samples. Each invocation writes a fresh `report.json` in the printed directory under `.artifacts/8-visual-workbench-and-benchmarks/benchmark/`.
+
+- `pass` requires a confirmed laptop iGPU, matching unmasked renderer, DPR 2, 1280 × 720 CSS viewport, 2560 × 1440 drawing buffer, a reproducible build and all numeric gates. Only `pass` exits with status zero.
+- `fail` identifies measured thresholds missed on qualified hardware. All three fresh 10k warm initializations must take less than 150 ms. Each of five 120-command trajectories must independently reach a nearest-rank p95 of at most 16.6 ms on the raw submission intervals.
+- `unverified` preserves diagnostic measurements from a different or unconfirmed environment. `invalid` records interrupted runs, runtime faults and missing samples.
+
+The report includes the build commit, browser and OS, display settings, GPU observations and operator confirmation alongside the same measurements available from the UI download. Warm initialization covers fresh layout, packing, scene installation, fitting and submission of the first frame after shader warmup. Each trajectory records post-submission intervals, runtime frame intervals and CPU preparation times. These CPU-clock measurements include browser scheduling. GPU completion timestamps require a different measurement.

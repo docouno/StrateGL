@@ -1,0 +1,54 @@
+import { expect, it } from 'vitest';
+import { defaultSettings, parseSettings, serializeSettings } from './settings';
+
+it('opens a clean URL in the 10k overview with side-by-side previews and ports', () => {
+  expect(parseSettings('')).toMatchObject({
+    scene: 'prisms-10k',
+    pack: 'prisms',
+    mode: 'isometric',
+    drawer: 'closed',
+    night: true,
+    mono: false,
+    motion: 'system',
+    preview: 'both',
+    previewTheme: 'inherit',
+    lit: false,
+    debug: { footprint: false, ports: true, origin: false },
+  });
+  expect(serializeSettings(defaultSettings)).toBe('');
+});
+
+it('round trips every field and canonicalizes order independently of URL order', () => {
+  const query =
+    '?debug=origin,ports,footprint&lit=1&previewTheme=light&preview=plan&motion=allow&mono=1&night=0&drawer=assets&pack=prisms&mode=plan&scene=far-coords';
+  const settings = parseSettings(query);
+  expect(settings).toMatchObject({
+    scene: 'far-coords',
+    mode: 'plan',
+    drawer: 'assets',
+    night: false,
+    mono: true,
+    motion: 'allow',
+    preview: 'plan',
+    previewTheme: 'light',
+    lit: true,
+    debug: { footprint: true, ports: true, origin: true },
+  });
+  const result = serializeSettings(settings);
+  expect(result).toBe(
+    '?scene=far-coords&mode=plan&drawer=assets&night=0&mono=1&motion=allow&preview=plan&previewTheme=light&lit=1&debug=footprint%2Cports%2Corigin',
+  );
+  expect(parseSettings(result)).toEqual(settings);
+});
+
+it('defaults invalid and repeated fields independently and keeps the explicit empty overlay', () => {
+  expect(
+    parseSettings('?scene=far-coords&mode=plan&mode=plan&drawer=side&night=true&unused=1'),
+  ).toEqual({ ...defaultSettings, scene: 'far-coords' });
+  for (const debug of ['none,origin', 'origin,origin', 'bogus', '']) {
+    expect(parseSettings('?debug=' + debug).debug).toEqual(defaultSettings.debug);
+  }
+  const empty = parseSettings('?debug=none');
+  expect(empty.debug).toEqual({ footprint: false, ports: false, origin: false });
+  expect(serializeSettings(empty)).toBe('?debug=none');
+});
