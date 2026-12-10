@@ -97,14 +97,14 @@ const invalid: [string, Partial<PlacedScene>][] = [
     },
   ],
   [
-    'interval',
+    'nonzero',
     {
       corridors: [
         {
           id: 'line',
           points: [
             { u: 10, v: 0 },
-            { u: 10 + Number.EPSILON * 8, v: 0 },
+            { u: 10, v: 0 },
           ],
         },
       ],

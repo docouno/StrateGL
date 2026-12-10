@@ -1,4 +1,4 @@
-import { check, forEachDense, isPlainObject, own } from '../guards.js';
+import { check, isPlainObject, own } from '../guards.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
@@ -164,6 +164,22 @@ export interface InteractionController {
   subscribe(this: void, listener: () => void): () => void;
 }
 
+// A string removes that target. Null requests a rebuild after a wholesale change.
+type HighlightListener = (changes: readonly (HighlightTarget | string)[] | null) => void;
+const highlightListeners = /* @__PURE__ */ new WeakMap<
+  InteractionController,
+  Set<HighlightListener>
+>();
+
+export function subscribeHighlightChanges(
+  controller: InteractionController,
+  listener: HighlightListener,
+): () => void {
+  const listeners = highlightListeners.get(controller)!;
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
 const mintedSelections = /* @__PURE__ */ new WeakSet<readonly string[]>();
 const EMPTY_SELECTION: readonly string[] = /* @__PURE__ */ Object.freeze([]);
 const EMPTY_SELECTION_SET = /* @__PURE__ */ new Set<string>();
@@ -181,22 +197,36 @@ function mintSelection(ids: string[]): readonly string[] {
   return frozen;
 }
 
-function readSelection(input: unknown): {
+function readSelection(
+  input: unknown,
+  previous = EMPTY_SELECTION,
+): {
   readonly ids: readonly string[];
-  readonly set: Set<string>;
+  readonly set?: Set<string>;
 } {
-  if (Array.isArray(input) && input.length === 0) {
+  check(Array.isArray(input), 'Expected an array for selection');
+  const items: readonly unknown[] = input;
+  if (mintedSelections.has(input)) {
+    return { ids: input };
+  }
+  const length = items.length;
+  if (length === 0) {
     return EMPTY_PARSED_SELECTION;
   }
-  if (Array.isArray(input) && mintedSelections.has(input)) {
-    const ids = input as readonly string[];
-    return { ids, set: new Set(ids) };
-  }
-  const set = new Set<string>();
-  forEachDense(input, 'selection', (id) => {
+  let set: Set<string> | undefined;
+  for (let i = 0; i < length; i++) {
+    const id = items[i];
+    if (!set && i < previous.length && id === previous[i]) {
+      continue;
+    }
+    set ??= new Set(previous.slice(0, i));
     check(typeof id === 'string' && id.length > 0, 'Invalid selection ID');
     set.add(id);
-  });
+  }
+  if (!set && length === previous.length) {
+    return { ids: previous };
+  }
+  set ??= new Set(previous.slice(0, length));
   return { ids: mintSelection([...set]), set };
 }
 
@@ -255,7 +285,7 @@ function knownId(index: TargetIndex, id: string | null): string | null {
 }
 
 interface ListenerEntry {
-  readonly listener: () => void;
+  listener: (() => void) | undefined;
 }
 
 function createUnsubscribe(listeners: Set<ListenerEntry>, entry: ListenerEntry): () => void {
@@ -273,6 +303,14 @@ function createUnsubscribe(listeners: Set<ListenerEntry>, entry: ListenerEntry):
 export function createInteractionController(
   options: InteractionControllerOptions,
 ): InteractionController {
+  return createInteractionControllerWithLifetime(options, () => true).controller;
+}
+
+export function createInteractionControllerWithLifetime(
+  options: InteractionControllerOptions,
+  isLive: () => boolean,
+  isHitCurrent = () => true,
+): { controller: InteractionController; clearListeners: () => void } {
   check(isPlainObject(options), 'Expected interaction controller options');
   const invalidate = own(options, 'invalidate');
   const onHoverChange = own(options, 'onHoverChange');
@@ -303,7 +341,7 @@ export function createInteractionController(
   const parsedSelection =
     initialSelection === undefined ? EMPTY_PARSED_SELECTION : readSelection(initialSelection);
   let selection = parsedSelection.ids;
-  let selectionSet = parsedSelection.set;
+  let selectionSet = parsedSelection.set ?? new Set(selection);
   let hoveredId = initialHover === undefined ? null : initialHover;
   let focusedId: string | null = null;
   validateHover(hoveredId);
@@ -323,19 +361,33 @@ export function createInteractionController(
   let highlightRevision = 0;
 
   const listeners = new Set<ListenerEntry>();
+  const overlayListeners = new Set<HighlightListener>();
   const eventQueue: Array<() => void> = [];
   let draining = false;
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
+  let highlightChanges: readonly (HighlightTarget | string)[] | null | undefined;
   let drainFailed = false;
   let drainError: unknown;
   const bgPoint: WorldPoint = { u: 0, v: 0, z: 0 };
 
-  function enqueue<Event>(callback: (event: Event) => void, event: Event): void {
-    eventQueue.push(() => callback(event));
+  function enqueue<Event>(
+    callback: (event: Event) => void,
+    event: Event,
+    requiresPresentation = false,
+  ): void {
+    const targetIndex = index;
+    eventQueue.push(() => {
+      if (targetIndex === index && (!requiresPresentation || isHitCurrent())) {
+        callback(event);
+      }
+    });
   }
 
   function runDrained(fn: () => void): void {
+    if (!isLive()) {
+      return;
+    }
     try {
       fn();
     } catch (error) {
@@ -361,10 +413,18 @@ export function createInteractionController(
       // After an exception, drop remaining user callbacks but flush committed state to
       // invalidate and subscribers (bounded against oscillating throwing listeners).
       while (
-        (!drainFailed && head < eventQueue.length) ||
-        ((dirtyInvalidate || dirtySubscribe) && (!drainFailed || recoveryPasses++ < 8))
+        isLive() &&
+        ((!drainFailed && head < eventQueue.length) ||
+          ((dirtyInvalidate || dirtySubscribe || highlightChanges !== undefined) &&
+            (!drainFailed || recoveryPasses++ < 8)))
       ) {
-        if (dirtyInvalidate) {
+        if (highlightChanges !== undefined) {
+          const changes = highlightChanges;
+          highlightChanges = undefined;
+          for (const listener of overlayListeners) {
+            runDrained(() => listener(changes));
+          }
+        } else if (dirtyInvalidate) {
           dirtyInvalidate = false;
           if (invalidate !== undefined) {
             runDrained(invalidate);
@@ -372,11 +432,11 @@ export function createInteractionController(
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
           if (listeners.size === 1) {
-            runDrained(listeners.values().next().value!.listener);
+            runDrained(listeners.values().next().value!.listener!);
           } else if (listeners.size > 1) {
             for (const entry of [...listeners]) {
               if (listeners.has(entry)) {
-                runDrained(entry.listener);
+                runDrained(entry.listener!);
               }
             }
           }
@@ -391,6 +451,7 @@ export function createInteractionController(
       eventQueue.length = 0;
       dirtyInvalidate = false;
       dirtySubscribe = false;
+      highlightChanges = undefined;
       drainFailed = false;
       drainError = undefined;
       draining = false;
@@ -486,6 +547,9 @@ export function createInteractionController(
       highlightRevision++;
       dirtyInvalidate = true;
     }
+    if (overlayListeners.size && (highlightsChanged || sceneChanged)) {
+      highlightChanges = highlightChanges === undefined ? (highlightPatch?.changes ?? null) : null;
+    }
     dirtySubscribe = true;
   }
 
@@ -513,7 +577,7 @@ export function createInteractionController(
       commit(index, next, hoveredId, focusedId, undefined, knownDelta);
     }
     if (onSelectionChange !== undefined) {
-      enqueue(onSelectionChange, { previous, next, target, hit, mode, source });
+      enqueue(onSelectionChange, { previous, next, target, hit, mode, source }, hit !== null);
     }
   }
 
@@ -535,7 +599,7 @@ export function createInteractionController(
       next = hoveredTarget;
     }
     if (onHoverChange !== undefined) {
-      enqueue(onHoverChange, { previousId, previous, next, hit, source });
+      enqueue(onHoverChange, { previousId, previous, next, hit, source }, hit !== null);
     }
     drain();
   }
@@ -588,12 +652,11 @@ export function createInteractionController(
           changeSelection(null, mode, source, hit);
         }
         if (onBackgroundClick !== undefined && worldPoint !== null) {
-          enqueue(onBackgroundClick, {
-            worldPoint,
-            previousSelection,
-            clearRequested,
-            source,
-          });
+          enqueue(
+            onBackgroundClick,
+            { worldPoint, previousSelection, clearRequested, source },
+            true,
+          );
         }
       } else {
         changeSelection(targetId, mode, source, hit);
@@ -641,13 +704,10 @@ export function createInteractionController(
       check(syncedSelection === undefined || selectionControlled, 'Selection is uncontrolled');
       check(syncedHover === undefined || hoverControlled, 'Hover is uncontrolled');
       const nextSel =
-        syncedSelection === undefined ||
-        syncedSelection === selection ||
-        (Array.isArray(syncedSelection) && sameArray(selection, syncedSelection))
-          ? null
-          : Array.isArray(syncedSelection) && mintedSelections.has(syncedSelection)
-            ? { ids: syncedSelection, set: undefined }
-            : readSelection(syncedSelection);
+        syncedSelection === undefined ? null : readSelection(syncedSelection, selection);
+      if (!isLive()) {
+        return;
+      }
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
       commit(index, nextSel?.ids ?? selection, nextHover, focusedId, nextSel?.set);
@@ -710,5 +770,15 @@ export function createInteractionController(
     },
   };
   registerControllerIndex(controller, () => index);
-  return controller;
+  highlightListeners.set(controller, overlayListeners);
+  return {
+    controller,
+    clearListeners() {
+      for (const entry of listeners) {
+        entry.listener = undefined;
+      }
+      listeners.clear();
+      overlayListeners.clear();
+    },
+  };
 }

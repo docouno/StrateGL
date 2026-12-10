@@ -1,0 +1,213 @@
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const SENSOR_SCALE = 64;
+const layoutVisibility = { contentVisibilityAuto: true };
+
+interface SurfaceSize {
+  width: number;
+  height: number;
+}
+
+function inheritedZoom(surface: HTMLElement, view: Window & typeof globalThis): number {
+  let zoom = 1;
+  let element: Element | null = surface;
+  while (element) {
+    zoom *= Math.fround(Number.parseFloat(view.getComputedStyle(element).zoom) || 1);
+    const parent: Node | null = element.assignedSlot ?? element.parentNode;
+    element =
+      parent instanceof view.ShadowRoot
+        ? parent.host
+        : parent instanceof view.Element
+          ? parent
+          : null;
+  }
+  return Math.fround(zoom);
+}
+
+function layoutAxis(measured: number, units: number): number {
+  // Recover the physical layout coordinate from the Float32 SVG length.
+  const measuredUnits = measured * units;
+  const nearest = Math.round(measuredUnits);
+  // A collapsed SVG viewport can report a tiny positive length.
+  const tolerance = Math.max(1, measuredUnits) * 2 ** -22;
+  return Math.abs(nearest - measuredUnits) <= tolerance ? nearest : measuredUnits;
+}
+
+/** Measure the engine-owned drawing area in local CSS pixels. */
+export function observeRuntimeSurface(
+  surface: HTMLElement,
+  view: Window & typeof globalThis,
+  signal: AbortSignal,
+  resize: (width: number, height: number) => void,
+): {
+  readSize(this: void): Readonly<SurfaceSize>;
+  readInputScale(this: void): Readonly<{ x: number; y: number }> | null;
+  sizeIsCurrent(this: void): boolean;
+  writeBackingSize(this: void, dpr: number, out: SurfaceSize): void;
+} {
+  const document = surface.ownerDocument;
+  const sensor = document.createElementNS(SVG_NS, 'svg');
+  const reference = document.createElementNS(SVG_NS, 'svg');
+  const unit = document.createElementNS(SVG_NS, 'rect');
+  const size: SurfaceSize = { width: 0, height: 0 };
+  const layout = { width: 0, height: 0, unitsPerCssPixel: 1 };
+  const publishedLayout = { ...layout };
+  const inputScale = { x: 1, y: 1 };
+  let measuredWidth = 0;
+  let measuredHeight = 0;
+  let measuredZoom = 0;
+  let units = 0;
+  let width = 0;
+  let height = 0;
+  let hasLayout = false;
+  let observedNonempty = false;
+  let awaitingObservation = true;
+  let task: number | null = null;
+
+  // Magnifying the observer's CSS coordinates exposes fractional changes that
+  // would otherwise remain in one delivery bucket. Cache the SVGLength handles
+  // so a stable frame reads scalar dimensions without allocating a DOM matrix.
+  sensor.style.cssText =
+    'all:initial;position:absolute;inset:0;display:block;width:100%;height:100%;' +
+    'visibility:hidden;pointer-events:none';
+  sensor.style.zoom = String(1 / SENSOR_SCALE);
+  sensor.setAttribute('width', '100%');
+  sensor.setAttribute('height', '100%');
+  sensor.setAttribute('aria-hidden', 'true');
+  sensor.setAttribute('focusable', 'false');
+  reference.style.cssText = 'all:initial;width:1px;height:1px;visibility:hidden';
+  reference.setAttribute('viewBox', '0 0 1 1');
+  reference.setAttribute('width', '1');
+  reference.setAttribute('height', '1');
+  unit.setAttribute('width', '100%');
+  reference.append(unit);
+  sensor.append(reference);
+  surface.append(sensor);
+
+  const localWidth = sensor.width.baseVal;
+  const localHeight = sensor.height.baseVal;
+  // A percentage of a unit viewport exposes the coordinate basis, including
+  // engines that return SVG lengths in zoomed units.
+  const basis = unit.width.baseVal;
+
+  function readSize(): Readonly<SurfaceSize> {
+    // WebKit refreshes live SVG lengths when HTML layout is resolved.
+    void surface.offsetWidth;
+    hasLayout = sensor.checkVisibility(layoutVisibility);
+    if (!hasLayout) {
+      measuredWidth = measuredHeight = measuredZoom = 0;
+      size.width = size.height = 0;
+      layout.width = layout.height = 0;
+      return size;
+    }
+    const currentZoom = surface.currentCSSZoom ?? 0;
+    if (!units) {
+      // Gecko resolves SVG percentage lengths in physical coordinates. Blink
+      // and WebKit return zoomed local coordinates. Disambiguate coincident
+      // bases by changing only the unit reference's zoom.
+      if (currentZoom === SENSOR_SCALE && basis.value === 1) {
+        reference.style.zoom = '0.5';
+        void surface.offsetWidth;
+      }
+      units = basis.value === 1 ? 64 : 60;
+    }
+    const x = localWidth.value;
+    const y = localHeight.value;
+    if (x !== measuredWidth || y !== measuredHeight || currentZoom !== measuredZoom) {
+      measuredWidth = x;
+      measuredHeight = y;
+      measuredZoom = currentZoom;
+      const zoom = currentZoom || inheritedZoom(surface, view);
+      const physicalScale = units === 60 ? 1 : zoom / SENSOR_SCALE;
+      layout.width = layoutAxis(x * physicalScale, units);
+      layout.height = layoutAxis(y * physicalScale, units);
+      layout.unitsPerCssPixel = units * zoom;
+      size.width = layout.width / layout.unitsPerCssPixel;
+      size.height = layout.height / layout.unitsPerCssPixel;
+    }
+    return size;
+  }
+
+  function readInputScale(): Readonly<{ x: number; y: number }> | null {
+    const matrix = sensor.getScreenCTM();
+    if (!matrix || !(matrix.a > 0) || !(matrix.d > 0)) {
+      return null;
+    }
+    const multiplier = units === 60 ? (surface.currentCSSZoom ?? 1) : SENSOR_SCALE;
+    inputScale.x = 1 / (matrix.a * multiplier);
+    inputScale.y = 1 / (matrix.d * multiplier);
+    return inputScale;
+  }
+
+  function publish(): void {
+    task = null;
+    if (awaitingObservation && sensor.checkVisibility(layoutVisibility)) {
+      return;
+    }
+    const measured = readSize();
+    if (!hasLayout && !awaitingObservation && observedNonempty) {
+      // The last delivery was visible. A reveal at that same size must be
+      // observable again even if the browser skipped the intervening layout.
+      observe();
+    }
+    Object.assign(publishedLayout, layout);
+    width = measured.width;
+    height = measured.height;
+    resize(width, height);
+  }
+
+  const observer = new view.ResizeObserver(([entry]) => {
+    if (signal.aborted) {
+      return;
+    }
+    const box = entry?.borderBoxSize[0];
+    observedNonempty = box !== undefined && box.inlineSize > 0 && box.blockSize > 0;
+    awaitingObservation = false;
+    // Peers may still change layout during delivery. Read the live size once
+    // the browser leaves the observer loop, before committing camera and GPU.
+    task ??= view.setTimeout(publish, 0);
+  });
+
+  function observe(): void {
+    awaitingObservation = true;
+    observer.unobserve(sensor);
+    observer.observe(sensor, { box: 'border-box' });
+  }
+
+  function sizeIsCurrent(): boolean {
+    if (task !== null || signal.aborted) {
+      return false;
+    }
+    if (awaitingObservation) {
+      task = view.setTimeout(publish, 0);
+      return false;
+    }
+    const measured = readSize();
+    if (measured.width === width && measured.height === height) {
+      return true;
+    }
+    observe();
+    // A later RAF can hide the surface before the rearmed observer delivers.
+    // The task publishes zero for skipped layout and otherwise waits for RO.
+    task = view.setTimeout(publish, 0);
+    return false;
+  }
+
+  function writeBackingSize(dpr: number, out: SurfaceSize): void {
+    const { width, height, unitsPerCssPixel } = publishedLayout;
+    out.width = Math.max(1, Math.round((width * dpr) / unitsPerCssPixel));
+    out.height = Math.max(1, Math.round((height * dpr) / unitsPerCssPixel));
+  }
+
+  signal.addEventListener(
+    'abort',
+    () => {
+      observer.disconnect();
+      if (task !== null) {
+        view.clearTimeout(task);
+      }
+    },
+    { once: true },
+  );
+  observe();
+  return { readSize, readInputScale, sizeIsCurrent, writeBackingSize };
+}

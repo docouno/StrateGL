@@ -1,6 +1,70 @@
 import { expect, test } from '@playwright/test';
 import { mountRenderer } from './renderer-fixture.js';
 
+test('keeps disposal terminal when reading a frame window closes the backend', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { backend } = lab;
+    await lab.ready;
+    backend.setChunk('card', lab.chunk());
+    const camera = lab.camera('plan', 32);
+    const drew = backend.draw({
+      ...lab.frame(camera, []),
+      get views() {
+        backend.dispose();
+        return [
+          {
+            camera,
+            background: [0, 0, 0, 1] as const,
+            chunks: ['card'],
+            rectCss: { x: 0, y: 0, width: 64, height: 64 },
+          },
+        ];
+      },
+    });
+    return {
+      drew,
+      state: backend.state,
+      error: backend.error,
+      states: lab.states,
+      contextLost: lab.gl.isContextLost(),
+    };
+  });
+  expect(proof).toEqual({
+    drew: false,
+    state: 'disposed',
+    error: null,
+    states: ['ready', 'disposed'],
+    contextLost: false,
+  });
+});
+
+test('makes no GPU submission after disposal while reading the camera', async ({ page }) => {
+  await mountRenderer(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.renderLab;
+    const { backend, gl } = lab;
+    await lab.ready;
+    const camera = lab.camera('plan', 32);
+    const frame = lab.frame(camera, []);
+    const drew = backend.draw({
+      ...frame,
+      camera: {
+        ...camera,
+        get mode(): 'plan' {
+          backend.dispose();
+          gl.clearColor(1, 0, 0, 1);
+          gl.clear(gl.COLOR_BUFFER_BIT);
+          return 'plan';
+        },
+      },
+    });
+    return { drew, state: backend.state, pixel: lab.pixel(0, 0), error: gl.getError() };
+  });
+  expect(proof).toEqual({ drew: false, state: 'disposed', pixel: [255, 0, 0, 255], error: 0 });
+});
+
 test('restores current descriptors after real context loss', async ({ page }) => {
   await mountRenderer(page);
   const result = await page.evaluate(async () => {
@@ -23,11 +87,22 @@ test('restores current descriptors after real context loss', async ({ page }) =>
     await lostEvent;
     lab.reset();
     const lost = { state: backend.state, drew: backend.draw(lab.frame(camera, ['editable'])) };
-    backend.setChunk('editable', {
-      ...chunk,
-      attributeRevision: 1,
-      volumes: [lab.volume([], [0, 0, 1, 0])],
-    });
+    let reads = 0;
+    backend.patchInstances('editable', [
+      {
+        batch: 0,
+        offset: 0,
+        get attributes() {
+          if (++reads === 1) {
+            backend.setChunk('editable', {
+              ...lab.chunk([lab.volume([-2, -1, 0, 2, 2, 1], [0, 1, 0, 0])]),
+              geometryRevision: 1,
+            });
+          }
+          return new Float32Array([0, 0, 1, 0]);
+        },
+      },
+    ]);
     backend.setChunk('removable', null);
     const lostWrites = lab.trace.writes.length;
     const restoredEvent = new Promise((resolve) =>
@@ -37,7 +112,7 @@ test('restores current descriptors after real context loss', async ({ page }) =>
     await new Promise(requestAnimationFrame);
     ext.restoreContext();
     await restoredEvent;
-    return { before, lost, lostWrites };
+    return { before, lost, lostWrites, reads };
   });
   expect(result).toEqual({
     before: [
@@ -46,6 +121,7 @@ test('restores current descriptors after real context loss', async ({ page }) =>
     ],
     lost: { state: 'lost', drew: false },
     lostWrites: 0,
+    reads: 1,
   });
   await expect.poll(() => page.evaluate(() => window.renderLab.backend.state)).toBe('ready');
   const recovered = await page.evaluate(() => {
@@ -90,10 +166,7 @@ test('retains the registration origin of an overlay across owner moves and conte
     await lab.ready;
     lab.resize(32, 32);
     lab.backend.setChunk('owner', lab.chunk([], 1_000_000));
-    lab.backend.setOverlay(
-      'owner',
-      lab.line([[999_999, 0, 0, 1_000_001, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]]),
-    );
+    lab.backend.setOverlay('owner', lab.line([[-1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]]));
     lab.backend.draw(lab.frame(lab.camera('plan', 8, 1_000_000, 0), ['owner']));
     return lab.image();
   });

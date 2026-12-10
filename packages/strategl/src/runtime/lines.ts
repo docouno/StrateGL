@@ -1,0 +1,215 @@
+import type { Footprint, Port } from '../layout/model.js';
+import type { PolylineBatch } from '../render/backend.js';
+import { ISO_HEIGHT, type ViewMode } from '../viewport/geometry.js';
+import type { AssemblyPoint, WorldFieldStyle } from '../world/types.js';
+
+export interface DebugFlags {
+  readonly footprint?: boolean;
+  readonly ports?: boolean;
+  readonly origin?: boolean;
+}
+
+export interface ObjectDecorSegments {
+  readonly outline: number[];
+  readonly contact: number[];
+}
+
+export interface ObjectDecorPlacement {
+  readonly u: number;
+  readonly v: number;
+  readonly z: number;
+  readonly footprint: Footprint;
+  readonly ports: readonly Port[];
+  readonly origin?: AssemblyPoint;
+}
+
+function samePoint(a: AssemblyPoint, b: AssemblyPoint): boolean {
+  return (
+    Math.fround(a[0] - b[0]) === 0 &&
+    Math.fround(a[1] - b[1]) === 0 &&
+    Math.fround(a[2] - b[2]) === 0
+  );
+}
+
+/** Append spans with their neighboring directions and, for dashed strokes, the path prefix. */
+export function addPolyline(
+  out: number[],
+  points: readonly AssemblyPoint[],
+  closed = false,
+  dashView?: ViewMode,
+): void {
+  if (points.length < 2) {
+    return;
+  }
+  // An authored feature can collapse to one coordinate near the limits of Float64.
+  const vertices = [points[0]!];
+  for (let i = 1; i < points.length; i++) {
+    if (!samePoint(points[i]!, vertices[vertices.length - 1]!)) {
+      vertices.push(points[i]!);
+    }
+  }
+  if (closed && samePoint(vertices[0]!, vertices[vertices.length - 1]!)) {
+    vertices.pop();
+  }
+  if (vertices.length < 2) {
+    return;
+  }
+  const count = closed ? vertices.length : vertices.length - 1;
+  let prefix = 0;
+  for (let i = 0; i < count; i++) {
+    const start = vertices[i]!;
+    const end = vertices[(i + 1) % vertices.length]!;
+    const before = closed || i > 0 ? vertices[(i + vertices.length - 1) % vertices.length]! : start;
+    const after = closed || i + 1 < count ? vertices[(i + 2) % vertices.length]! : end;
+    out.push(
+      ...start,
+      ...end,
+      start[0] - before[0],
+      start[1] - before[1],
+      start[2] - before[2],
+      after[0] - end[0],
+      after[1] - end[1],
+      after[2] - end[2],
+      prefix,
+      0,
+      1,
+    );
+    if (dashView !== undefined) {
+      const du = end[0] - start[0];
+      const dv = end[1] - start[1];
+      const dz = end[2] - start[2];
+      // The backend converts this distance to CSS pixels with the pitch of
+      // one ground-axis step. Retained prefixes therefore work at any zoom.
+      prefix +=
+        dashView === 'isometric'
+          ? Math.hypot(du - dv, 0.5 * (du + dv) - ISO_HEIGHT * dz) / Math.sqrt(1.25)
+          : Math.hypot(du, dv);
+    }
+  }
+}
+
+export function footprintPath(
+  u: number,
+  v: number,
+  z: number,
+  spanU: number,
+  spanV: number,
+): AssemblyPoint[] {
+  return [
+    [u, v, z],
+    [u + spanU, v, z],
+    [u + spanU, v + spanV, z],
+    [u, v + spanV, z],
+  ];
+}
+
+function addCross(out: number[], u: number, v: number, z: number, extent: number): void {
+  addPolyline(out, [
+    [u - extent, v, z],
+    [u + extent, v, z],
+  ]);
+  addPolyline(out, [
+    [u, v - extent, z],
+    [u, v + extent, z],
+  ]);
+}
+
+const RING_POINTS = /* @__PURE__ */ Array.from({ length: 16 }, (_, index) => {
+  const angle = (index * Math.PI) / 8;
+  return [Math.cos(angle), Math.sin(angle)] as const;
+});
+const FOOTPRINT_TICK_REACH = 0.18;
+const ORIGIN_CROSS_REACH = 0.21;
+
+export function objectDecorRadius(radiusWorld: number): number {
+  return Math.max(radiusWorld, FOOTPRINT_TICK_REACH, ORIGIN_CROSS_REACH);
+}
+
+/** Append ordinary and diagnostic strokes without imposing their render pass. */
+export function appendObjectDecor(
+  out: ObjectDecorSegments,
+  object: ObjectDecorPlacement,
+  mode: ViewMode,
+  radiusWorld: number,
+  base: boolean,
+  debug?: DebugFlags,
+): void {
+  const {
+    u,
+    v,
+    footprint: [spanU, spanV],
+    ports,
+    origin,
+  } = object;
+  const z = mode === 'plan' ? 0 : object.z;
+  if (base) {
+    addPolyline(out.outline, footprintPath(u, v, z, spanU, spanV), true);
+  }
+  if (debug?.footprint) {
+    const gap = 0.035;
+    const reach = FOOTPRINT_TICK_REACH;
+    const midU = u + spanU / 2;
+    const midV = v + spanV / 2;
+    addPolyline(out.outline, [
+      [u - gap, midV, z],
+      [u - reach, midV, z],
+    ]);
+    addPolyline(out.outline, [
+      [u + spanU + gap, midV, z],
+      [u + spanU + reach, midV, z],
+    ]);
+    addPolyline(out.outline, [
+      [midU, v - gap, z],
+      [midU, v - reach, z],
+    ]);
+    addPolyline(out.outline, [
+      [midU, v + spanV + gap, z],
+      [midU, v + spanV + reach, z],
+    ]);
+  }
+  if (base || debug?.ports) {
+    for (const port of ports) {
+      const pu = u + port.u;
+      const pv = v + port.v;
+      const pz = mode === 'plan' ? 0 : z + port.z;
+      if (base) {
+        addPolyline(
+          out.contact,
+          RING_POINTS.map(([a, b]) => [pu + a * radiusWorld, pv + b * radiusWorld, pz]),
+          true,
+        );
+      }
+      if (debug?.ports) {
+        addCross(out.contact, pu, pv, pz, radiusWorld * 0.45);
+      }
+    }
+  }
+  if (debug?.origin) {
+    const [ou, ov, oz] = origin ?? [0, 0, 0];
+    addCross(out.contact, u + ou, v + ov, mode === 'plan' ? 0 : z + oz, ORIGIN_CROSS_REACH);
+  }
+}
+
+export function objectDecorBatches(
+  out: ObjectDecorSegments,
+  field: WorldFieldStyle,
+): PolylineBatch[] {
+  const lines: PolylineBatch[] = [];
+  if (out.outline.length > 0) {
+    lines.push({
+      color: 'outline',
+      widthUnit: 'css',
+      width: field.outline.widthCss,
+      segments: Float64Array.from(out.outline),
+    });
+  }
+  if (out.contact.length > 0) {
+    lines.push({
+      color: 'contact',
+      widthUnit: 'css',
+      width: field.contact.widthCss,
+      segments: Float64Array.from(out.contact),
+    });
+  }
+  return lines;
+}

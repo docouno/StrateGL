@@ -1,16 +1,29 @@
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
   GroundBatch,
+  InstancePatch,
   MaterialAtlas,
   PolylineBatch,
   RenderChunk,
-  RenderOverlay,
+  RenderFrame,
+  RenderPaletteRole,
+  RenderRect,
+  RenderView,
   ResourceId,
   SrgbColor,
   VolumeBatch,
   VolumeTemplate,
 } from './backend.js';
-import { check, isTypedArray } from '../guards.js';
+import {
+  check,
+  forEachDense,
+  isAttachedArrayBuffer,
+  isPlainObject,
+  isTypedArray,
+  typedArrayBuffer,
+  typedArrayLength,
+} from '../guards.js';
+import { readCameraView, type ReadCameraView } from '../viewport/camera.js';
 import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from './limits.js';
 
 export const GROUND_STRIDE = 4;
@@ -18,9 +31,6 @@ export const SEGMENT_STRIDE = 15;
 export const VERTEX_STRIDE = 8;
 export const INSTANCE_STRIDE = 6;
 export const ATTRIBUTE_STRIDE = 4;
-
-export type ChunkOrigin = Pick<RenderChunk, 'originU' | 'originV'>;
-export type OverlayData = RenderOverlay & ChunkOrigin;
 
 export interface VolumeBounds {
   minU: number;
@@ -59,9 +69,10 @@ function emptyBounds(): VolumeBounds {
   };
 }
 
-function checkArray(array: ArrayLike<number>, stride: number, label: string): void {
-  check(array.length % stride === 0, `Invalid ${label} stride`);
-  for (let i = 0; i < array.length; i++) {
+function checkArray(array: Float32Array | Float64Array, stride: number, label: string): void {
+  const length = typedArrayLength(array);
+  check(length % stride === 0, `Invalid ${label} stride`);
+  for (let i = 0; i < length; i++) {
     check(Number.isFinite(array[i]), `Non-finite ${label} value`);
   }
 }
@@ -69,8 +80,104 @@ function checkArray(array: ArrayLike<number>, stride: number, label: string): vo
 export function checkColor(color: SrgbColor): void {
   check(Array.isArray(color) && color.length === 4, 'Expected sRGB RGBA color tuple');
   for (let i = 0; i < 4; i++) {
-    check(color[i]! >= 0 && color[i]! <= 1, 'Expected sRGB and alpha channels in [0,1]');
+    const channel: unknown = color[i];
+    check(
+      typeof channel === 'number' && channel >= 0 && channel <= 1,
+      'Expected sRGB and alpha channels in [0,1]',
+    );
   }
+}
+
+function checkPaint(color: SrgbColor | RenderPaletteRole): void {
+  if (
+    color !== 'field' &&
+    color !== 'outline' &&
+    color !== 'hairline' &&
+    color !== 'contact' &&
+    color !== 'accent'
+  ) {
+    checkColor(color);
+  }
+}
+
+function readPaint(color: SrgbColor | RenderPaletteRole): SrgbColor | RenderPaletteRole {
+  if (typeof color === 'string') {
+    return color;
+  }
+  return readColor(color);
+}
+
+function readColor(color: SrgbColor): SrgbColor {
+  check(Array.isArray(color) && color.length === 4, 'Expected sRGB RGBA color tuple');
+  return [color[0], color[1], color[2], color[3]];
+}
+
+const frameCamera: ReadCameraView = {
+  mode: 'plan',
+  centerU: 0,
+  centerV: 0,
+  planZoom: 1,
+  widthCss: 0,
+  heightCss: 0,
+};
+
+function readView(view: RenderView): RenderView {
+  const { camera, background, chunks, palette } = view;
+  readCameraView(camera, frameCamera);
+  const { mode, centerU, centerV, planZoom, widthCss, heightCss } = frameCamera;
+  const captured = {
+    camera: {
+      mode,
+      centerU,
+      centerV,
+      zoom: mode === 'plan' ? planZoom : 2 * planZoom,
+      widthCss,
+      heightCss,
+    },
+    background: readColor(background),
+    chunks: [...chunks],
+  };
+  if (!palette) {
+    return captured;
+  }
+  const { field, outline, hairline, contact, accent, monochrome } = palette;
+  return {
+    ...captured,
+    palette: {
+      field: readColor(field),
+      outline: readColor(outline),
+      hairline: hairline === null ? null : readColor(hairline),
+      contact: readColor(contact),
+      accent: readColor(accent),
+      ...(monochrome === undefined ? {} : { monochrome }),
+    },
+  };
+}
+
+function readRect({ x, y, width, height }: RenderRect): RenderRect {
+  return { x, y, width, height };
+}
+
+export function readFrame(frame: RenderFrame): RenderFrame {
+  const { widthPx, heightPx, views } = frame;
+  const main = readView(frame);
+  return {
+    ...main,
+    widthPx,
+    heightPx,
+    ...(views === undefined
+      ? {}
+      : {
+          views: Array.from(views, (view) => {
+            const { rectCss, clipCss } = view;
+            return {
+              ...readView(view),
+              rectCss: readRect(rectCss),
+              ...(clipCss === undefined ? {} : { clipCss: readRect(clipCss) }),
+            };
+          }),
+        }),
+  };
 }
 
 export function checkRevision(revision: number): void {
@@ -107,7 +214,7 @@ export function prepareTemplate(source: VolumeTemplate): TemplateData {
       'Expected a nonzero template normal and UV within [0,1]',
     );
   }
-  return { source, bounds };
+  return { source: { vertices, indices }, bounds };
 }
 
 export function prepareAtlas(source: MaterialAtlas): AtlasData {
@@ -149,14 +256,15 @@ export function prepareAtlas(source: MaterialAtlas): AtlasData {
       (y + h - 0.5) / height,
     ]);
   }
-  return { source, uvRegions };
+  return { source: { width, height, albedo, masks, materials: regions }, uvRegions };
 }
 
 function checkGround(batch: GroundBatch): void {
-  checkColor(batch.color);
+  checkPaint(batch.color);
   check(isTypedArray(batch.rectangles, 'Float32Array'), 'Expected Float32 ground rectangles');
   checkArray(batch.rectangles, GROUND_STRIDE, 'ground rectangle');
-  for (let i = 0; i < batch.rectangles.length; i += GROUND_STRIDE) {
+  const length = typedArrayLength(batch.rectangles);
+  for (let i = 0; i < length; i += GROUND_STRIDE) {
     check(
       batch.rectangles[i + 2]! > 0 && batch.rectangles[i + 3]! > 0,
       'Invalid ground dimensions',
@@ -164,26 +272,41 @@ function checkGround(batch: GroundBatch): void {
   }
 }
 
-export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigin): void {
+export function readPolylines(batches: readonly PolylineBatch[]): PolylineBatch[] {
+  return batches.map(({ segments, width, widthUnit, color, dash }) => ({
+    segments,
+    width,
+    widthUnit,
+    color: readPaint(color),
+    ...(dash === undefined ? {} : { dash: { onCss: dash.onCss, offCss: dash.offCss } }),
+  }));
+}
+
+export function checkLines(batches: readonly PolylineBatch[]): void {
   for (const { segments, width, widthUnit, color, dash } of batches) {
     check(isTypedArray(segments, 'Float64Array'), 'Expected Float64 line segments');
     checkArray(segments, SEGMENT_STRIDE, 'line segment');
-    checkColor(color);
+    checkPaint(color);
     check(
-      Number.isFinite(Math.fround(width)) &&
+      typeof width === 'number' &&
+        Number.isFinite(Math.fround(width)) &&
         Math.fround(width) > 0 &&
         (widthUnit === 'css' || widthUnit === 'world'),
       'Invalid line width',
     );
     if (dash) {
+      const { onCss, offCss } = dash;
       check(
-        Math.fround(dash.onCss) > 0 &&
-          Math.fround(dash.offCss) > 0 &&
-          Number.isFinite(Math.fround(dash.onCss + dash.offCss)),
+        typeof onCss === 'number' &&
+          typeof offCss === 'number' &&
+          Math.fround(onCss) > 0 &&
+          Math.fround(offCss) > 0 &&
+          Number.isFinite(Math.fround(onCss + offCss)),
         'Invalid dash pattern',
       );
     }
-    for (let i = 0; i < segments.length; i += SEGMENT_STRIDE) {
+    const length = typedArrayLength(segments);
+    for (let i = 0; i < length; i += SEGMENT_STRIDE) {
       const prefix = segments[i + 12]!;
       const from = segments[i + 13]!;
       const to = segments[i + 14]!;
@@ -193,9 +316,8 @@ export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigi
       for (let axis = 0; axis < 3; axis++) {
         const start = segments[i + axis]!;
         const end = segments[i + axis + 3]!;
-        const anchor = axis === 0 ? origin.originU : origin.originV;
-        const startValue = axis === 2 ? ISO_HEIGHT * start : start - anchor;
-        const endValue = axis === 2 ? ISO_HEIGHT * end : end - anchor;
+        const startValue = axis === 2 ? ISO_HEIGHT * start : start;
+        const endValue = axis === 2 ? ISO_HEIGHT * end : end;
         const difference = Math.fround(end - start);
         check(
           Number.isFinite(Math.fround(startValue)) &&
@@ -212,18 +334,21 @@ export function checkLines(batches: readonly PolylineBatch[], origin: ChunkOrigi
   }
 }
 
-function checkAttributes(batch: VolumeBatch, count: number): void {
-  const { attributes } = batch;
-  check(isTypedArray(attributes, 'Float32Array'), 'Expected Float32 instance attributes');
-  check(attributes.length === count * ATTRIBUTE_STRIDE, 'Invalid instance attribute count');
-  for (let i = 0; i < attributes.length; i += ATTRIBUTE_STRIDE) {
+function checkVolumeAttributes(attributes: Float32Array, count: number): void {
+  check(
+    isTypedArray(attributes, 'Float32Array') && isAttachedArrayBuffer(typedArrayBuffer(attributes)),
+    'Expected Float32 instance attributes',
+  );
+  const length = typedArrayLength(attributes);
+  check(length === count * ATTRIBUTE_STRIDE, 'Invalid instance attribute count');
+  for (let i = 0; i < length; i += ATTRIBUTE_STRIDE) {
+    const r = attributes[i]!;
+    const g = attributes[i + 1]!;
+    const b = attributes[i + 2]!;
+    const literalTint = r >= 0 && r <= 1 && g >= 0 && g <= 1 && b >= 0 && b <= 1;
+    const paletteTint = (r === -1 || r === -2) && g === 0 && b === 0;
     check(
-      attributes[i]! >= 0 &&
-        attributes[i]! <= 1 &&
-        attributes[i + 1]! >= 0 &&
-        attributes[i + 1]! <= 1 &&
-        attributes[i + 2]! >= 0 &&
-        attributes[i + 2]! <= 1 &&
+      (literalTint || paletteTint) &&
         attributes[i + 3]! >= 0 &&
         Number.isFinite(Math.fround(attributes[i + 3]!)),
       'Invalid instance tint or emissive strength',
@@ -231,11 +356,18 @@ function checkAttributes(batch: VolumeBatch, count: number): void {
   }
 }
 
-function accumulateVolumeBounds(
-  bounds: VolumeBounds,
+function getVolumeBounds(
   geometry: Float64Array,
   templateBounds: VolumeBounds,
-): boolean {
+  page: boolean,
+): VolumeBounds {
+  check(
+    isTypedArray(geometry, 'Float64Array') && isAttachedArrayBuffer(typedArrayBuffer(geometry)),
+    'Expected Float64 instance geometry',
+  );
+  const length = typedArrayLength(geometry);
+  check(length % INSTANCE_STRIDE === 0, 'Invalid instance geometry stride');
+  const bounds = emptyBounds();
   const {
     minU: tMinU,
     maxU: tMaxU,
@@ -244,7 +376,9 @@ function accumulateVolumeBounds(
     minZ: tMinZ,
     maxZ: tMaxZ,
   } = templateBounds;
-  for (let i = 0; i < geometry.length; i += INSTANCE_STRIDE) {
+  // A page anchor can already include the physical offset of an authored part.
+  const fitsAnchor = page ? fitsVolumeCoordinate : fitsVolumeExtent;
+  for (let i = 0; i < length; i += INSTANCE_STRIDE) {
     const u = geometry[i]!;
     const v = geometry[i + 1]!;
     const z = geometry[i + 2]!;
@@ -252,16 +386,19 @@ function accumulateVolumeBounds(
     const sv = geometry[i + 4]!;
     const sz = geometry[i + 5]!;
     check(
-      fitsVolumeExtent(u) && fitsVolumeExtent(v) && fitsVolumeExtent(z),
+      fitsAnchor(u) && fitsAnchor(v) && fitsAnchor(z),
       'Instance anchor exceeds supported local range',
     );
+    if (page && su === 0 && sv === 0 && sz === 0) {
+      continue;
+    }
     check(
       fitsVolumeExtent(su) &&
         Math.fround(su) > 0 &&
         fitsVolumeExtent(sv) &&
         Math.fround(sv) > 0 &&
         fitsVolumeExtent(sz) &&
-        Math.fround(sz) > 0,
+        (page ? sz >= 0 : Math.fround(sz) > 0),
       'Invalid instance scale',
     );
     const minU = u + tMinU * su;
@@ -279,26 +416,64 @@ function accumulateVolumeBounds(
         fitsVolumeCoordinate(maxZ),
       'Scaled template or instance anchor exceeds supported local range',
     );
-    if (minU < bounds.minU) {
-      bounds.minU = minU;
-    }
-    if (maxU > bounds.maxU) {
-      bounds.maxU = maxU;
-    }
-    if (minV < bounds.minV) {
-      bounds.minV = minV;
-    }
-    if (maxV > bounds.maxV) {
-      bounds.maxV = maxV;
-    }
-    if (minZ < bounds.minZ) {
-      bounds.minZ = minZ;
-    }
-    if (maxZ > bounds.maxZ) {
-      bounds.maxZ = maxZ;
-    }
+    bounds.minU = Math.min(minU, bounds.minU);
+    bounds.maxU = Math.max(maxU, bounds.maxU);
+    bounds.minV = Math.min(minV, bounds.minV);
+    bounds.maxV = Math.max(maxV, bounds.maxV);
+    bounds.minZ = Math.min(minZ, bounds.minZ);
+    bounds.maxZ = Math.max(maxZ, bounds.maxZ);
   }
-  return geometry.length > 0;
+  return bounds;
+}
+
+function checkEnvelope(
+  bounds: VolumeBounds,
+  envelope: NonNullable<VolumeBatch['bounds']>,
+): VolumeBounds {
+  check(envelope !== null && typeof envelope === 'object', 'Invalid instance page envelope');
+  const { minU, maxU, minV, maxV, minZ, maxHeightZ: maxZ } = envelope;
+  check(
+    fitsVolumeCoordinate(minU) &&
+      fitsVolumeCoordinate(maxU) &&
+      minU <= maxU &&
+      fitsVolumeCoordinate(minV) &&
+      fitsVolumeCoordinate(maxV) &&
+      minV <= maxV &&
+      fitsVolumeCoordinate(minZ) &&
+      fitsVolumeCoordinate(maxZ) &&
+      minZ <= maxZ,
+    'Invalid instance page envelope',
+  );
+  check(
+    bounds.minU >= minU &&
+      bounds.maxU <= maxU &&
+      bounds.minV >= minV &&
+      bounds.maxV <= maxV &&
+      bounds.minZ >= minZ &&
+      bounds.maxZ <= maxZ,
+    'Instance geometry exceeds its page envelope',
+  );
+  return { minU, maxU, minV, maxV, minZ, maxZ };
+}
+
+export function checkVolumeMaterials(
+  materials: VolumeBatch['material'],
+  count: number,
+  atlas: AtlasData | null,
+): void {
+  const regions = atlas?.uvRegions;
+  if (typeof materials === 'string') {
+    check(regions?.has(materials) ?? false, `Unknown material: ${materials}`);
+    return;
+  }
+  check(Array.isArray(materials) && materials.length === count, 'Invalid instance material count');
+  for (let i = 0; i < count; i++) {
+    const material: unknown = materials[i];
+    check(
+      typeof material === 'string' && (regions?.has(material) ?? false),
+      'Unknown instance material',
+    );
+  }
 }
 
 export function chunkBounds(
@@ -307,58 +482,179 @@ export function chunkBounds(
   replacing?: { id: ResourceId; template: TemplateData },
 ): VolumeBounds | null {
   const bounds = emptyBounds();
-  let hasVolumes = false;
   for (const batch of source.volumes ?? []) {
     const template =
       replacing?.id === batch.template ? replacing.template : templates.get(batch.template);
     if (!template) {
       throw new RangeError(`Unknown template: ${batch.template}`);
     }
-    if (accumulateVolumeBounds(bounds, batch.geometry, template.bounds)) {
-      hasVolumes = true;
+    const geometry = getVolumeBounds(batch.geometry, template.bounds, batch.bounds !== undefined);
+    const extent = batch.bounds === undefined ? geometry : checkEnvelope(geometry, batch.bounds);
+    if (typedArrayLength(batch.geometry) === 0) {
+      continue;
     }
+    bounds.minU = Math.min(bounds.minU, extent.minU);
+    bounds.maxU = Math.max(bounds.maxU, extent.maxU);
+    bounds.minV = Math.min(bounds.minV, extent.minV);
+    bounds.maxV = Math.max(bounds.maxV, extent.maxV);
+    bounds.minZ = Math.min(bounds.minZ, extent.minZ);
+    bounds.maxZ = Math.max(bounds.maxZ, extent.maxZ);
   }
-  return hasVolumes ? bounds : null;
+  return bounds.minU === Infinity ? null : bounds;
 }
 
-export function prepareChunk(
+export function validateChunk(
   source: RenderChunk,
   templates: ReadonlyMap<ResourceId, TemplateData>,
   atlas: AtlasData | null,
-): ChunkData {
+): ChunkData['bounds'] {
   check(fitsWorldOrigin(source.originU) && fitsWorldOrigin(source.originV), 'Invalid chunk origin');
   for (const ground of source.ground ?? []) {
     checkGround(ground);
   }
-  checkLines(source.polylines ?? [], source);
-  const bounds = emptyBounds();
-  let hasVolumes = false;
+  checkLines(source.polylines ?? []);
+  const bounds = chunkBounds(source, templates);
   for (const batch of source.volumes ?? []) {
-    check(atlas?.uvRegions.has(batch.material) ?? false, `Unknown material: ${batch.material}`);
-    const template = templates.get(batch.template);
-    check(template !== undefined, `Unknown template: ${batch.template}`);
-    const { geometry } = batch;
-    check(isTypedArray(geometry, 'Float64Array'), 'Expected Float64 instance geometry');
-    check(geometry.length % INSTANCE_STRIDE === 0, 'Invalid instance geometry stride');
-    checkAttributes(batch, geometry.length / INSTANCE_STRIDE);
-    if (accumulateVolumeBounds(bounds, geometry, template.bounds)) {
-      hasVolumes = true;
-    }
+    const count = typedArrayLength(batch.geometry) / INSTANCE_STRIDE;
+    checkVolumeMaterials(batch.material, count, atlas);
+    checkVolumeAttributes(batch.attributes, count);
   }
-  return { source, bounds: hasVolumes ? bounds : null };
+  return bounds;
 }
 
-/** Geometry fields are owned by geometryRevision, even if a new descriptor supplies copies. */
-export function replaceAttributes(previous: RenderChunk, update: RenderChunk): RenderChunk {
-  const volumes = previous.volumes ?? [];
-  const next = update.volumes ?? [];
-  check(volumes.length === next.length, 'Attribute update must match retained volume batches');
+export function readChunk(source: RenderChunk, geometryRevision: number): RenderChunk {
+  const { originU, originV, ground, polylines, volumes } = source;
   return {
-    ...previous,
-    attributeRevision: update.attributeRevision,
-    volumes: volumes.map((batch, i) => {
-      checkAttributes(next[i]!, batch.geometry.length / INSTANCE_STRIDE);
-      return { ...batch, attributes: next[i]!.attributes };
-    }),
+    originU,
+    originV,
+    geometryRevision,
+    ...(ground === undefined
+      ? {}
+      : {
+          ground: ground.map(({ rectangles, color }) => ({ rectangles, color: readPaint(color) })),
+        }),
+    ...(polylines === undefined ? {} : { polylines: readPolylines(polylines) }),
+    ...(volumes === undefined
+      ? {}
+      : {
+          volumes: volumes.map(({ template, geometry, attributes, material, bounds }) => {
+            check(
+              isTypedArray(attributes, 'Float32Array') &&
+                isAttachedArrayBuffer(typedArrayBuffer(attributes)),
+              'Expected Float32 instance attributes',
+            );
+            check(
+              isTypedArray(geometry, 'Float64Array') &&
+                isAttachedArrayBuffer(typedArrayBuffer(geometry)),
+              'Expected Float64 instance geometry',
+            );
+            return {
+              template,
+              geometry: bounds === undefined ? geometry : new Float64Array(geometry),
+              attributes: new Float32Array(attributes),
+              material: typeof material === 'string' ? material : [...material],
+              ...(bounds === undefined ? {} : { bounds: { ...bounds } }),
+            };
+          }),
+        }),
   };
+}
+
+export function instancePatchLength({ geometry, attributes, materials }: InstancePatch): number {
+  if (geometry !== undefined) {
+    return typedArrayLength(geometry) / INSTANCE_STRIDE;
+  }
+  if (attributes !== undefined) {
+    return typedArrayLength(attributes) / ATTRIBUTE_STRIDE;
+  }
+  return materials?.length ?? 0;
+}
+
+export function readInstancePatches(input: readonly InstancePatch[]): InstancePatch[] {
+  const updates: InstancePatch[] = [];
+  forEachDense(input, 'instance patches', (raw) => {
+    check(isPlainObject(raw), 'Invalid instance patch');
+    const { batch, offset, geometry, attributes, materials } = raw as unknown as InstancePatch;
+    check(
+      geometry === undefined || isTypedArray(geometry, 'Float64Array'),
+      'Expected Float64 instance geometry',
+    );
+    check(
+      attributes === undefined || isTypedArray(attributes, 'Float32Array'),
+      'Expected Float32 instance attributes',
+    );
+    let materialRows: ResourceId[] | undefined;
+    if (materials !== undefined) {
+      const rows: ResourceId[] = [];
+      forEachDense(materials, 'instance materials', (value) => {
+        check(typeof value === 'string', 'Invalid instance material');
+        rows.push(value);
+      });
+      materialRows = rows;
+    }
+    updates.push({
+      batch,
+      offset,
+      ...(geometry === undefined ? {} : { geometry }),
+      ...(attributes === undefined ? {} : { attributes }),
+      ...(materialRows === undefined ? {} : { materials: materialRows }),
+    });
+  });
+  return updates;
+}
+
+export function validateInstancePatches(
+  source: RenderChunk,
+  updates: readonly InstancePatch[],
+  templates: ReadonlyMap<ResourceId, TemplateData>,
+  atlas: AtlasData | null,
+): void {
+  for (const update of updates) {
+    const { batch, offset, geometry, attributes, materials } = update;
+    check(Number.isSafeInteger(batch) && batch >= 0, 'Invalid instance patch batch');
+    const page = source.volumes?.[batch];
+    check(page !== undefined, 'Unknown instance batch');
+    const count = instancePatchLength(update);
+    check(
+      Number.isSafeInteger(offset) &&
+        offset >= 0 &&
+        Number.isSafeInteger(count) &&
+        count > 0 &&
+        offset + count <= typedArrayLength(page.geometry) / INSTANCE_STRIDE,
+      'Invalid instance patch range',
+    );
+    if (geometry !== undefined) {
+      check(page.bounds !== undefined, 'Geometry patches require an instance envelope');
+      const actual = getVolumeBounds(geometry, templates.get(page.template)!.bounds, true);
+      checkEnvelope(actual, page.bounds);
+    }
+    if (attributes !== undefined) {
+      checkVolumeAttributes(attributes, count);
+    }
+    if (materials !== undefined) {
+      check(
+        page.bounds !== undefined && Array.isArray(materials) && typeof page.material !== 'string',
+        'Expected per-instance page materials',
+      );
+      checkVolumeMaterials(materials, count, atlas);
+    }
+  }
+}
+
+export function applyInstancePatches(source: RenderChunk, updates: readonly InstancePatch[]): void {
+  for (const { batch, offset, geometry, attributes, materials } of updates) {
+    const page = source.volumes![batch]!;
+    if (geometry) {
+      page.geometry.set(geometry, offset * INSTANCE_STRIDE);
+    }
+    if (attributes) {
+      page.attributes.set(attributes, offset * ATTRIBUTE_STRIDE);
+    }
+    if (materials) {
+      const target = page.material as ResourceId[];
+      for (let i = 0; i < materials.length; i++) {
+        target[offset + i] = materials[i]!;
+      }
+    }
+  }
 }

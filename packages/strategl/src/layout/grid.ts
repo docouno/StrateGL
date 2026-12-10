@@ -79,7 +79,13 @@ export function axisRange(origin: number, min: number, max: number): AxisRange {
       cellStart(origin, last - distance);
     }
   }
-  // Check partial end cells before enumerating a potentially long interior.
+  return { origin, min, max, first, last };
+}
+
+export function groundAxisRange(origin: number, min: number, max: number): AxisRange {
+  const range = axisRange(origin, min, max);
+  // Ground stores Float32 endpoints. Check partial end cells before enumerating the interior.
+  const { first, last } = range;
   for (const index of [first, last]) {
     const start = cellStart(origin, index);
     const lo = Math.max(start, min);
@@ -88,7 +94,7 @@ export function axisRange(origin: number, min: number, max: number): AxisRange {
       throw new Error('Collapsed chunk-local interval');
     }
   }
-  return { origin, min, max, first, last };
+  return range;
 }
 
 export interface Slice {

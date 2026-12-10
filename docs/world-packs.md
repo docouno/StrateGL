@@ -49,7 +49,6 @@ backend.setChunk('specimen', {
   originU: 0,
   originV: 0,
   geometryRevision: 0,
-  attributeRevision: 0,
   ground: [{
     rectangles: new Float32Array([-1, -1, 5, 3]),
     color: style.field,
@@ -74,7 +73,7 @@ For a placed node pass `{ type: 'node', footprint, heightEnvelope }` as `source`
 - Full recipes use each box of the selected stage. Coarse recipes use a single enclosing box with 12 triangles. The local CPU silhouette (`AssemblyLocalBox` or footprint rectangle) matches the chosen recipe.
 - Plan recipes use the full footprint at world `z = 0`. An isometric instance with a zero effective height uses the same flat rectangle at its placement's `baseZ`. For flat recipes, `object.scale[2]` is `1` while the flat template lies at `z = 0`.
 - Positions are chunk-local in volume batches: pass `[localU, localV, baseZ, ...object.scale]` in isometric mode and `[localU, localV, 0, ...object.scale]` in plan mode. Use `part.tint` (not `object.accent`) together with `object.emissive` in `VolumeBatch.attributes` so structural materials keep their protected contrast. Add `baseZ` to a physical port's `z` in isometric mode and use `z = 0` in plan. Port coordinates, footprint, and origin are independent of growth and detail.
-- Group instance rows by template and material when submitting batches. A color or lit-state edit can update attributes in place via `attributeRevision`. A stage, representation, or scale change uses a new `geometryRevision`.
+- Group instance rows by template and material when submitting low-level batches. Use `patchInstances` for color and lit-state edits. A fixed instance envelope also supports geometry range updates within the registered template. Use a new `geometryRevision` to replace the registration. [Render backend](render-backend.md)
 - A pack's material IDs and template IDs identify resources for one active registration. Share those resources across its instances and retire its chunks before replacing it with another pack.
 
 Prisms supplies dark and light palettes and a `monochrome: true` view option. Its structural colors remain protected when an instance has a very dark or very light accent. A mapped `color` channel takes precedence over `appearance.accent`, followed by the palette's accent. Both color inputs accept `#RRGGBB`; invalid inputs fall through. Prisms reads `metric` for six stages and `lit` for the indicator.

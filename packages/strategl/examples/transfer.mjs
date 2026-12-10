@@ -9,6 +9,20 @@ import {
 const scene = buildFlatScene({ nodeCount: 10_000, seed: 42, origin: { u: 1e6, v: -1e6 } });
 const source = packScene(scene);
 const receiver = structuredClone(source, { transfer: getTransferList(source) });
+
+const section = receiver.chunks.find((chunk) => chunk.edges.spanIndex.length)?.edges;
+if (section) {
+  const spans = receiver.edgeSpans;
+  const span = section.spanIndex[0];
+  console.log({
+    edge: receiver.edges[section.pathIndex[0]].id,
+    start: [spans.startU[span], spans.startV[span]],
+    end: [spans.endU[span], spans.endV[span]],
+    distance: spans.distance[span],
+    visibleInterval: [section.t0[0], section.t1[0]],
+  });
+}
+
 const owner = openSnapshot(receiver);
 const change = owner.patchAttribute('node-9999', 'state', 'selected');
 

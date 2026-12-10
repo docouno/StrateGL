@@ -27,6 +27,7 @@ interface Write {
 
 interface Trace {
   writes: Write[];
+  bufferOffsets: number[];
   instances: number[];
   draws: number;
   created: number[];
@@ -57,6 +58,13 @@ interface Lab {
   path(points: readonly AssemblyPoint[], style: WorldStroke, closed?: boolean): PolylineBatch;
   chunk(volumes?: VolumeBatch[], originU?: number, originV?: number): RenderChunk;
   line(segments: number[][], width?: number, color?: SrgbColor): RenderOverlay;
+  anchoredLine(
+    segments: number[][],
+    originU: number,
+    originV: number,
+    width?: number,
+    color?: SrgbColor,
+  ): RenderOverlay;
   reset(): void;
   controls: { finish: boolean; tasks: Map<number, () => void>; disableFloat: boolean };
   programs: WebGLProgram[];
@@ -96,6 +104,7 @@ export async function mountRenderer(
     const ids = new Map<unknown, number>();
     const trace: Trace = {
       writes: [],
+      bufferOffsets: [],
       instances: [],
       draws: 0,
       created: [],
@@ -159,6 +168,9 @@ export async function mountRenderer(
           target === gl.ARRAY_BUFFER ? gl.ARRAY_BUFFER_BINDING : gl.ELEMENT_ARRAY_BUFFER_BINDING,
         );
         const input = (name === 'bufferData' ? value : data) as ArrayBufferView | number;
+        if (name === 'bufferSubData') {
+          trace.bufferOffsets.push(value as number);
+        }
         trace.writes.push({
           path: name,
           handle: ids.get(handle) ?? -1,
@@ -268,6 +280,7 @@ export async function mountRenderer(
       },
       reset() {
         trace.writes.length =
+          trace.bufferOffsets.length =
           trace.instances.length =
           trace.created.length =
           trace.deleted.length =
@@ -397,7 +410,7 @@ export async function mountRenderer(
         };
       },
       chunk(volumes = [], originU = 0, originV = 0) {
-        return { originU, originV, geometryRevision: 0, attributeRevision: 0, volumes };
+        return { originU, originV, geometryRevision: 0, volumes };
       },
       line(segments, width = 8, color = [1, 1, 1, 1]) {
         return {
@@ -411,6 +424,20 @@ export async function mountRenderer(
             },
           ],
         };
+      },
+      anchoredLine(segments, originU, originV, width, color) {
+        return lab.line(
+          segments.map(([u, v, z, endU, endV, ...rest]) => [
+            u! - originU,
+            v! - originV,
+            z!,
+            endU! - originU,
+            endV! - originV,
+            ...rest,
+          ]),
+          width,
+          color,
+        );
       },
     };
     window.renderLab = lab;

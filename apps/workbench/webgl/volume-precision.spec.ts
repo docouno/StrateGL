@@ -131,16 +131,13 @@ test('preserves Uint32 footprint edges, fractional scale, context restore, and a
           geometryRevision: 1,
         }),
       () =>
-        backend.setChunk('fractional', {
-          ...chunk,
-          attributeRevision: 1,
-          volumes: [
-            {
-              ...chunk.volumes![0]!,
-              attributes: new Float64Array([1, 1, 1, 0]) as unknown as Float32Array,
-            },
-          ],
-        }),
+        backend.patchInstances('fractional', [
+          {
+            batch: 0,
+            offset: 0,
+            attributes: new Float64Array([1, 1, 1, 0]) as unknown as Float32Array,
+          },
+        ]),
       () =>
         backend.setChunk('fractional', {
           ...chunk,

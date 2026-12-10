@@ -14,7 +14,6 @@ import {
   type Container,
   type PlacedScene,
   type Point,
-  type SceneSnapshot,
 } from '../src/layout.js';
 import { ISO_HEIGHT } from '../src/viewport/geometry.js';
 
@@ -163,6 +162,9 @@ describe('focus traversal', () => {
       for (let i = 0; i < chunk.landmarks.fragmentIndex.length; i++) {
         chunk.landmarks.fragmentIndex[i] = lastFrag - chunk.landmarks.fragmentIndex[i]!;
       }
+      for (let i = 0; i < chunk.ground.fragmentIndex.length; i++) {
+        chunk.ground.fragmentIndex[i] = lastFrag - chunk.ground.fragmentIndex[i]!;
+      }
     }
     const reorderedIndex = buildTargetIndex(reordered);
     const reorderedTable = buildFocusTraversal(reorderedIndex);
@@ -212,7 +214,8 @@ describe('focus traversal', () => {
         { ...tinyBase.fragments[1]!, u: 0, v: 0, spanU: 4e-200, spanV: 2e-200 },
       ],
     };
-    const tinyTable = buildFocusTraversal(buildTargetIndex(tinySnap));
+    // Exercise the distance kernel with coordinates smaller than the ground buffer can represent.
+    const tinyTable = buildFocusTraversal({ ...buildTargetIndex(tinyBase), snapshot: tinySnap });
     expect(
       tinyTable.byDirection(null, 'ArrowRight', {
         mode: 'plan',
@@ -243,7 +246,7 @@ describe('focus traversal', () => {
         bigBase.fragments[2]!,
       ],
     };
-    const bigTable = buildFocusTraversal(buildTargetIndex(bigSnap));
+    const bigTable = buildFocusTraversal({ ...buildTargetIndex(bigBase), snapshot: bigSnap });
     expect(
       bigTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 10, centerV: 1 }),
     ).toBe('first');
@@ -507,20 +510,11 @@ describe('focus traversal', () => {
       f64Specs.push({ id: `pad-${idx}`, u: (idx - 40) * 0.5, v: 10 - idx * 0.25 });
     }
     const f64Containers = f64Specs.map(({ id }) => ({ id, parentId: null }));
-    const f64Base = packScene({
+    const f64Snap = packScene({
       ...scene(f64Containers),
-      fragments: f64Containers.map((c, i) => fragment(c, i, 0, 2, 2)),
+      origin: { u: -8, v: -8 },
+      fragments: f64Containers.map((c, i) => fragment(c, f64Specs[i]!.u, f64Specs[i]!.v, 2, 2)),
     });
-    const f64Snap: SceneSnapshot = {
-      ...f64Base,
-      fragments: f64Base.fragments.map((f, i) => ({
-        ...f,
-        u: f64Specs[i]!.u,
-        v: f64Specs[i]!.v,
-        spanU: 2,
-        spanV: 2,
-      })),
-    };
     const f64Table = buildFocusTraversal(buildTargetIndex(f64Snap));
     const expectedF64Order = [...f64Specs]
       .sort((a, b) => a.v - b.v || a.u - b.u || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
@@ -593,7 +587,7 @@ describe('focus traversal', () => {
     placements.push(place('foreign-c62-right', 'ground-c-root', 119.5, 90, 1, 0));
     nodes.push({ id: 'foreign-c69-down', containerId: 'c-root' });
     placements.push(place('foreign-c69-down', 'ground-c-root', 89.5, 105.5, 1, 0));
-    const multiSnap: SceneSnapshot = packScene({
+    const multiSnap = packScene({
       ...scene(containers),
       fragments: fragmentsList,
       nodes,
@@ -827,7 +821,10 @@ describe('focus traversal', () => {
         spanV: 2e-200,
       })),
     };
-    const tinyManyTable = buildFocusTraversal(buildTargetIndex(tinyManySnap));
+    const tinyManyTable = buildFocusTraversal({
+      ...buildTargetIndex(tinyManyBase),
+      snapshot: tinyManySnap,
+    });
     expect(
       tinyManyTable.byDirection(null, 'ArrowRight', {
         mode: 'plan',
@@ -864,7 +861,10 @@ describe('focus traversal', () => {
         return { ...f, u: 0.9e-160, v: -1.1e-160, spanU: 2e-161, spanV: 2e-161 }; // center (+1e-160, -1e-160) -> Q3 Buckets 1..3
       }),
     };
-    const subManyTable = buildFocusTraversal(buildTargetIndex(subManySnap));
+    const subManyTable = buildFocusTraversal({
+      ...buildTargetIndex(subManyBase),
+      snapshot: subManySnap,
+    });
     expect(
       subManyTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 0, centerV: 0 }),
     ).toBe('s-0');
@@ -893,7 +893,10 @@ describe('focus traversal', () => {
         return { ...f, u: -1e308, v: 1e308 + (i + 1) * 1e296, spanU: 1e295, spanV: 1e295 }; // along < 0
       }),
     };
-    const nanManyTable = buildFocusTraversal(buildTargetIndex(nanManySnap));
+    const nanManyTable = buildFocusTraversal({
+      ...buildTargetIndex(nanManyBase),
+      snapshot: nanManySnap,
+    });
     expect(
       nanManyTable.byDirection('x-0', 'ArrowRight', { mode: 'isometric', centerU: 0, centerV: 0 }),
     ).toBe('x-17');
@@ -917,7 +920,10 @@ describe('focus traversal', () => {
               : { ...f, u: 1e200, v: 0, spanU: 1e190, spanV: 2 },
       ),
     };
-    const bigManyTable = buildFocusTraversal(buildTargetIndex(bigManySnap));
+    const bigManyTable = buildFocusTraversal({
+      ...buildTargetIndex(bigManyBase),
+      snapshot: bigManySnap,
+    });
     expect(
       bigManyTable.byDirection(null, 'ArrowRight', { mode: 'plan', centerU: 10, centerV: 1 }),
     ).toBe('b-0');

@@ -1,6 +1,11 @@
 export type * from './layout/model.js';
 export type * from './layout/snapshot.js';
-export type { ObjectColumns, GroundColumns, SectionColumns } from './layout/columns.js';
+export type {
+  ObjectColumns,
+  GroundColumns,
+  PathSpanColumns,
+  SectionColumns,
+} from './layout/columns.js';
 export { buildFlatScene, type FlatSceneOptions } from './layout/flat-scene.js';
 export { packScene, type PackOptions } from './layout/pack.js';
 export { buildSpatialIndex, type SpatialIndex } from './layout/spatial-index.js';

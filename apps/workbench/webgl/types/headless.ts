@@ -3,6 +3,7 @@ import {
   createFrameLoop,
   createInteractionController,
   createViewportCamera,
+  type mount,
   pick,
   queryFrustumChunks,
   type AssemblyDetail,
@@ -65,6 +66,10 @@ const cameraView: CameraView = frame.camera;
 queryFrustumChunks(index, cameraView, { out: [] });
 getTransferList(snapshot);
 getTransferList(index);
+
+declare const runtime: ReturnType<typeof mount>;
+const frameId: number = runtime.getStats().frameId;
+void frameId;
 const result: PickResult = pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
 const revision: number = result.geometryRevision;
 // @ts-expect-error PickResult.worldPoint is readonly to match its frozen runtime object.
@@ -130,7 +135,6 @@ if (item) {
       originU: 0,
       originV: 0,
       geometryRevision: 0,
-      attributeRevision: 0,
       volumes: [batch],
     });
   }

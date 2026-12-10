@@ -61,6 +61,133 @@ async function pose(page: Page) {
   );
 }
 
+test('refresh restores the observed border box after a rounded transform estimate', async ({
+  page,
+}) => {
+  await mount(
+    page,
+    'plan',
+    '#host { transform: scale(1.1100049,1) } #surface { width: 3600.484375px }',
+  );
+  const width = () => page.evaluate(() => window.camera.widthCss);
+  await expect.poll(width).toBe(3600.484375);
+  await page.evaluate(() => window.refreshSize());
+  await expect.poll(width).toBe(3600.484375);
+});
+
+test('a queued observation cannot roll back a newer synchronous refresh', async ({ page }) => {
+  await mount(page, 'plan', '#surface { width: 640px }');
+  const widths = await page.evaluate(async () => {
+    const { attachViewportNavigation, createViewportCamera } = await import('strategl');
+    window.detachViewport();
+    const surface = document.querySelector<HTMLElement>('#surface')!;
+    const widths: number[] = [];
+    const camera = createViewportCamera({
+      invalidate() {
+        widths.push(camera.widthCss);
+      },
+    });
+    const nav = attachViewportNavigation(surface, camera);
+    requestAnimationFrame(() => {
+      surface.style.width = '200px';
+      setTimeout(() => {
+        surface.style.width = '300px';
+        nav.refreshSize();
+      });
+    });
+    for (let i = 0; i < 10; i++) {
+      await new Promise<void>((done) => requestAnimationFrame(() => done()));
+    }
+    nav.dispose();
+    return widths;
+  });
+  expect(widths).toEqual([640, 300]);
+});
+
+test('uses the same current scale for pan with or without a final move event', async ({ page }) => {
+  await mount(page, 'plan', '#host { transform: scale(2) }');
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const surfacePosition = () =>
+      page.evaluate(() => window.camera.project(0, 0, 0, { x: 0, y: 0 }).x);
+    for (const move of [undefined, 120, 124]) {
+      const start = await page.evaluate(() => {
+        const host = document.querySelector<HTMLElement>('#host')!;
+        host.style.transform = 'scale(2)';
+        window.camera.flyTo({ centerU: 0, centerV: 0, zoom: 1 }, 0);
+        return window.camera.project(0, 0, 0, { x: 0, y: 0 }).x;
+      });
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mousePressed',
+        x: 100,
+        y: 80,
+        button: 'left',
+        buttons: 1,
+        clickCount: 1,
+      });
+      await page.locator('#host').evaluate((host) => {
+        host.style.transform = 'scale(4)';
+      });
+      if (move !== undefined) {
+        await cdp.send('Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: move,
+          y: 80,
+          buttons: 1,
+        });
+      }
+      await cdp.send('Input.dispatchMouseEvent', {
+        type: 'mouseReleased',
+        x: 124,
+        y: 80,
+        button: 'left',
+        buttons: 0,
+        clickCount: 1,
+      });
+      expect(await surfacePosition()).toBeCloseTo(start + 6);
+    }
+  } finally {
+    await cdp.detach();
+  }
+});
+
+test('applies the release delta of a captured drag beyond the viewport', async ({ page }) => {
+  await mount(page, 'plan', '#host { transform: scaleX(4) } #surface { width: 80px }');
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const surfacePosition = () =>
+      page.evaluate(() => window.camera.project(0, 0, 0, { x: 0, y: 0 }).x);
+    const start = await surfacePosition();
+    await page.mouse.move(318, 80);
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: 318,
+      y: 80,
+      button: 'left',
+      buttons: 1,
+      clickCount: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: 338,
+      y: 80,
+      button: 'left',
+      buttons: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: 358,
+      y: 80,
+      button: 'left',
+      buttons: 0,
+      clickCount: 1,
+    });
+    expect(await surfacePosition()).toBeCloseTo(start + 10);
+  } finally {
+    await cdp.detach();
+  }
+});
+
 for (const mode of ['isometric', 'plan'] as const) {
   test(`tracks the wheel anchor, drag and focused screen axes in ${mode}`, async ({ page }) => {
     await mount(page, mode, '#host { transform: scale(2) }');

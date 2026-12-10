@@ -172,6 +172,10 @@ export function boxTemplate(boxes: readonly AssemblyBox[], flat = false): Volume
   return Object.freeze({ vertices, indices });
 }
 
+export function unitBoxTemplate(): VolumeTemplate {
+  return boxTemplate([{ min: ASSEMBLY_ORIGIN, max: [1, 1, 1], material: '' }]);
+}
+
 export function scalePoint(point: AssemblyPoint, scale: AssemblyScale): AssemblyPoint {
   return [point[0] * scale[0], point[1] * scale[1], point[2] * scale[2]];
 }

@@ -19,7 +19,7 @@ World coordinates use binary64 numbers. The global plan axes `u` and `v` have eq
 
 ## Chunk ownership and precision
 
-The grid has a side of 16 world units. On either axis the boundary at index `i` is `scene.origin[axis] + i * 16`. A point on a boundary belongs to the cell on its positive side. Each node or landmark lives entirely in the chunk containing its lower corner. Its footprint and ports can extend beyond that cell. Ground rectangles and path segments split at interior grid boundaries. A piece belongs to the cell containing its lower endpoint on each varying axis. Sequence numbers preserve the original direction across chunks.
+The grid has a side of 16 world units. On either axis the boundary at index `i` is `scene.origin[axis] + i * 16`. A point on a boundary belongs to the cell on its positive side. Each node or landmark lives entirely in the chunk containing its lower corner. Its footprint and ports can extend beyond that cell. Ground rectangles and path spans split at interior grid boundaries. A piece belongs to the cell containing its lower endpoint on each varying axis. The source span index and increasing subinterval preserve traversal order even for a span that runs toward lower world coordinates.
 
 Packing materializes the entire input's geometry in memory. A ground rectangle produces one row per covered grid cell, and every path segment produces one row per cell it crosses. Overlapping inputs contribute separate rows even when they share a chunk. Custom producers accepting external data should bound this expansion before packing. The format's integer limits check representability, while available memory depends on the host.
 
@@ -29,15 +29,17 @@ A chunk stores a `Float64Array` origin in `[u, v, z]` order, with z origin 0. It
 
 ## Reading the snapshot
 
-Schema version 1 is a structured-cloneable DTO for exchanging data within the same package version. Chunks are sorted by numeric `(cellU, cellV)`. Rows within a table follow input order. For identical ordered inputs, metadata and column bytes are deterministic on the same platform.
+Schema version 2 is a structured-cloneable DTO for exchanging data within the same package version. Chunks are sorted by numeric `(cellU, cellV)`. Rows within a table follow input order. For identical ordered inputs, metadata and column bytes are deterministic on the same platform.
 
 | Chunk table | One row represents | Columns |
 | --- | --- | --- |
 | `nodes`, `landmarks` | A whole object | `entityIndex` into the corresponding metadata table, `fragmentIndex`, local `u, v, baseZ, heightEnvelope`, integer `spanU, spanV` |
 | `ground` | A clipped ground rectangle | `fragmentIndex`, local `minU, minV, maxU, maxV` |
-| `corridors`, `edges` | A clipped line section | `pathIndex` into `corridorIds` or `edges`, zero-based `sequence` within the path, local `startU, startV, endU, endV` |
+| `corridors`, `edges` | A clipped line section | `pathIndex` into `corridorIds` or `edges`, `spanIndex` into `corridorSpans` or `edgeSpans`, binary64 interval `t0, t1` |
 
-Indices, spans and sequence numbers are Uint32. Local geometry is Float32. Column views of a table share a backing buffer. Empty tables with the same columns can share views within one snapshot. Separate packs own separate buffers. Metadata retains logical IDs, parent and fragment assignments, landmark kinds, raw attributes, port definitions and edge semantics. The arrays and bounds belong to the snapshot. Treat them as read-only and use the owner handle for mutations.
+The source span tables store world-space `startU, startV, endU, endV` and the accumulated world distance at each span's start in Float64. Absolute route points have the precision of world-space Float64 coordinates. At `2^52`, adding a port offset of `0.25` to a world coordinate rounds away the offset, while the port drawn in chunk-local coordinates retains it. The half-open range for each path is `[offsets[pathIndex], offsets[pathIndex + 1])`. An unrouted edge has an empty range. A complete span uses `[0, 1]` and sections meeting at a chunk boundary share the same parameter there. Adjacent spans within the path provide the directions at joins. For a closed path, the first and last spans meet at the repeated endpoint. Index construction checks that ground rectangles and path sections match their owning cells and cover their source geometry without omissions or duplicate sections.
+
+Indices, footprint spans and path offsets use Uint32. Object and ground local geometry uses Float32. Chunk column views share a backing buffer per table. Source span columns share a buffer separate from their path offsets. Empty chunk tables with the same columns can share views within one snapshot. Separate packs own separate buffers. Metadata retains logical IDs, parent and fragment assignments, landmark kinds, raw attributes, port definitions and edge semantics. The arrays and bounds belong to the snapshot. Treat them as read-only and use the owner handle for mutations.
 
 ## Transfer and updates
 

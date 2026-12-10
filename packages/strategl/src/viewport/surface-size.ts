@@ -4,9 +4,41 @@ export function observeSurfaceSize(
   view: Window & typeof globalThis,
   signal: AbortSignal,
   resize: (width: number, height: number) => void,
-): () => void {
+): { refreshSize(this: void): void } {
   let horizontal = true;
+  let awaitingObservation = false;
+  const style = view.getComputedStyle(surface);
+  let observedWidth = '';
+  let observedHeight = '';
+  let observedBoxWidth = 0;
+  let observedBoxHeight = 0;
+  let observedOffsetWidth = 0;
+  let observedOffsetHeight = 0;
+  let measurementTask: number | null = null;
   const path: Node[] = [];
+
+  function observeBox(): void {
+    awaitingObservation = true;
+    boxes.unobserve(surface);
+    boxes.observe(surface, { box: 'border-box' });
+  }
+
+  function publishSize(): void {
+    measurementTask = null;
+    if (signal.aborted || awaitingObservation) {
+      return;
+    }
+    if (
+      style.width === observedWidth &&
+      style.height === observedHeight &&
+      surface.offsetWidth === observedOffsetWidth &&
+      surface.offsetHeight === observedOffsetHeight
+    ) {
+      resize(observedBoxWidth, observedBoxHeight);
+    } else {
+      observeBox();
+    }
+  }
 
   function parent(node: Node): Node | null {
     if (node instanceof view.Element && node.assignedSlot) {
@@ -42,8 +74,7 @@ export function observeSurfaceSize(
     if (!surface.isConnected) {
       // Reinsertion can happen before the browser ever reports a zero size.
       // Start a new observation so an unchanged logical size is delivered too.
-      boxes.unobserve(surface);
-      boxes.observe(surface, { box: 'border-box' });
+      observeBox();
     }
   }
 
@@ -52,7 +83,7 @@ export function observeSurfaceSize(
       return;
     }
     syncPath();
-    horizontal = view.getComputedStyle(surface).writingMode.startsWith('horizontal');
+    horizontal = style.writingMode.startsWith('horizontal');
     const rect = surface.getBoundingClientRect();
     let sx = surface.currentCSSZoom ?? 1;
     let sy = sx;
@@ -84,10 +115,12 @@ export function observeSurfaceSize(
         break;
       }
     }
-    resize(
-      sx > 0 ? rect.width / sx : surface.offsetWidth,
-      sy > 0 ? rect.height / sy : surface.offsetHeight,
-    );
+    const width = sx > 0 ? rect.width / sx : surface.offsetWidth;
+    const height = sy > 0 ? rect.height / sy : surface.offsetHeight;
+    if (!awaitingObservation && (width !== observedBoxWidth || height !== observedBoxHeight)) {
+      observeBox();
+    }
+    resize(width, height);
   }
 
   const boxes = new view.ResizeObserver((entries) => {
@@ -95,12 +128,17 @@ export function observeSurfaceSize(
     if (signal.aborted || !size) {
       return;
     }
+    awaitingObservation = false;
     syncPath();
-    horizontal = view.getComputedStyle(surface).writingMode.startsWith('horizontal');
-    resize(
-      horizontal ? size.inlineSize : size.blockSize,
-      horizontal ? size.blockSize : size.inlineSize,
-    );
+    horizontal = style.writingMode.startsWith('horizontal');
+    observedBoxWidth = horizontal ? size.inlineSize : size.blockSize;
+    observedBoxHeight = horizontal ? size.blockSize : size.inlineSize;
+    observedWidth = style.width;
+    observedHeight = style.height;
+    observedOffsetWidth = surface.offsetWidth;
+    observedOffsetHeight = surface.offsetHeight;
+    // Keep callbacks outside the observer delivery loop.
+    measurementTask ??= view.setTimeout(publishSize, 0);
   });
 
   // ResizeObserver compares logical sizes. A writing-mode change can swap
@@ -110,8 +148,8 @@ export function observeSurfaceSize(
       return;
     }
     syncPath();
-    if (view.getComputedStyle(surface).writingMode.startsWith('horizontal') !== horizontal) {
-      refreshSize();
+    if (!awaitingObservation && style.writingMode.startsWith('horizontal') !== horizontal) {
+      observeBox();
     }
   }
   const styles = new view.MutationObserver((records) => {
@@ -122,16 +160,19 @@ export function observeSurfaceSize(
       }
     }
   });
-  refreshSize();
   view.addEventListener('resize', checkAxes, { signal });
-  boxes.observe(surface, { box: 'border-box' });
   signal.addEventListener(
     'abort',
     () => {
       boxes.disconnect();
       styles.disconnect();
+      if (measurementTask !== null) {
+        view.clearTimeout(measurementTask);
+        measurementTask = null;
+      }
     },
     { once: true },
   );
-  return refreshSize;
+  observeBox();
+  return { refreshSize };
 }

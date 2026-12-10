@@ -1,0 +1,361 @@
+import { expect, test } from '@playwright/test';
+import { rendered, runtimePage } from './runtime-fixture.js';
+
+test('patches an interior instance with the same bounded range writes at 100 and 10k rows', async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const costs: number[][] = [];
+  for (const count of [100, 10_000]) {
+    await runtimePage(page);
+    const sizes = await page.evaluate((count) => {
+      const lab = window.runtimeLab;
+      const scene = lab.layout.packScene(lab.scene(0, count));
+      lab.mount({ scene, worldPack: lab.pack(), viewMode: 'plan' });
+      return scene.chunks.map(({ nodes }) => nodes.entityIndex.length);
+    }, count);
+    expect(sizes).toEqual([count]);
+    await rendered(page);
+    let id = await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 60 }, 0);
+      return engine.getStats().frameId;
+    });
+    await rendered(page, id);
+    const baseline = await page.evaluate(() => {
+      const lab = window.runtimeLab;
+      const a = lab.engine.project(3.5, 1.5, 0, { x: 0, y: 0 });
+      const b = lab.engine.project(1.5, 1.5, 0, { x: 0, y: 0 });
+      return { a, b, target: lab.pixel(a.x, a.y), neighbor: lab.pixel(b.x, b.y) };
+    });
+
+    id = await page.evaluate(() => {
+      const lab = window.runtimeLab;
+      lab.resetTrace();
+      lab.engine.patchAttribute('test-1', 'color', '#00a020');
+      return lab.engine.getStats().frameId;
+    });
+    await rendered(page, id);
+    const recolored = await page.evaluate(({ a, b }) => {
+      const lab = window.runtimeLab;
+      return {
+        target: lab.pixel(a.x, a.y),
+        neighbor: lab.pixel(b.x, b.y),
+        stats: lab.engine.getStats(),
+        writes: lab.trace.writes.slice(),
+        created: lab.trace.createdBuffers,
+        deleted: lab.trace.deletedBuffers,
+        atlas: lab.trace.atlasUploads,
+      };
+    }, baseline);
+    expect(recolored.target).not.toEqual(baseline.target);
+    expect(recolored.target[1]!).toBeGreaterThan(recolored.target[0]!);
+    expect(recolored.neighbor).toEqual(baseline.neighbor);
+    expect(recolored.writes.some(({ offset }) => offset > 0)).toBe(true);
+    expect(recolored.writes.every(({ method }) => method === 'bufferSubData')).toBe(true);
+    const colorBytes = recolored.writes.reduce((sum, write) => sum + write.bytes, 0);
+    expect(colorBytes).toBeGreaterThan(0);
+    expect(recolored.stats.attributeUploadBytes).toBe(colorBytes);
+    expect(recolored.stats.chunkUploads).toBe(0);
+    expect(recolored).toMatchObject({ created: 0, deleted: 0, atlas: 0 });
+
+    id = await page.evaluate(() => {
+      const lab = window.runtimeLab;
+      lab.resetTrace();
+      lab.engine.patchAttribute('test-1', 'lit', true);
+      return lab.engine.getStats().frameId;
+    });
+    await rendered(page, id);
+    const lit = await page.evaluate(({ a, b }) => {
+      const lab = window.runtimeLab;
+      return {
+        target: lab.pixel(a.x, a.y),
+        neighbor: lab.pixel(b.x, b.y),
+        stats: lab.engine.getStats(),
+        writes: lab.trace.writes.slice(),
+      };
+    }, baseline);
+    expect(lit.target).not.toEqual(recolored.target);
+    expect(lit.neighbor).toEqual(baseline.neighbor);
+    expect(lit.stats.chunkUploads).toBe(0);
+    expect(lit.writes.every(({ method }) => method === 'bufferSubData')).toBe(true);
+    expect(
+      lit.writes.every(({ buffer }) => recolored.writes.some((x) => x.buffer === buffer)),
+    ).toBe(true);
+    expect(lit.stats.attributeUploadBytes).toBe(
+      lit.writes.reduce((sum, write) => sum + write.bytes, 0),
+    );
+    costs.push([colorBytes, lit.stats.attributeUploadBytes]);
+
+    const stable = await page.evaluate(async () => {
+      const lab = window.runtimeLab;
+      lab.resetTrace();
+      const before = lab.engine.getStats().frameId;
+      const duplicate = lab.engine.patchAttribute('test-1', 'lit', true);
+      const unbound = lab.engine.patchAttribute('test-1', 'extra', 42);
+      await lab.ticks(3);
+      return {
+        duplicate,
+        recorded: unbound?.key,
+        writes: lab.trace.writes.length,
+        requests: lab.trace.requests,
+        after: lab.engine.getStats().frameId,
+        before,
+      };
+    });
+    expect(stable).toMatchObject({ duplicate: null, recorded: 'extra', writes: 0, requests: 0 });
+    expect(stable.after).toBe(stable.before);
+  }
+  expect(costs[0]).toEqual(costs[1]);
+});
+
+test('reuses resident resources across a stage, zero-height and palette switch', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.mount({ scene: lab.layout.packScene(lab.scene(-1_000_000)), worldPack: lab.pack() });
+  });
+  await rendered(page);
+  let id = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    engine.flyTo({ centerU: -999_997, centerV: 1_000_001, zoom: 70 }, 0);
+    return engine.getStats().frameId;
+  });
+  await rendered(page, id);
+  const points = await page.evaluate(() => {
+    const { engine, pixel } = window.runtimeLab;
+    const top = engine.project(-999_996.5, 1_000_001.5, 3, { x: 0, y: 0 });
+    const nearby = engine.project(-999_998.5, 1_000_001.5, 1.05, { x: 0, y: 0 });
+    return { top, nearby, before: pixel(top.x, top.y), unchanged: pixel(nearby.x, nearby.y) };
+  });
+  id = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.resetTrace();
+    lab.engine.patchAttribute('test-1', 'metric', 1);
+    return lab.engine.getStats().frameId;
+  });
+  await rendered(page, id);
+  const tower = await page.evaluate(({ top, nearby }) => {
+    const lab = window.runtimeLab;
+    return {
+      top: lab.pixel(top.x, top.y),
+      neighbor: lab.pixel(nearby.x, nearby.y),
+      stats: lab.engine.getStats(),
+      chunks: lab.trace.writes.filter(({ method }) => method === 'bufferData').length,
+      ranges: lab.trace.writes.filter(({ method }) => method === 'bufferSubData').length,
+    };
+  }, points);
+  expect(tower.top).not.toEqual(points.before);
+  expect(tower.neighbor).toEqual(points.unchanged);
+  expect(tower.stats.chunkUploads).toBe(0);
+  expect(tower.chunks).toBe(0);
+  expect(tower.ranges).toBeGreaterThan(0);
+
+  id = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.engine.patchAttribute('test-1', 'height', 0);
+    return lab.engine.getStats().frameId;
+  });
+  await rendered(page, id);
+  expect(await page.evaluate(({ x, y }) => window.runtimeLab.pixel(x, y), points.top)).toEqual(
+    points.before,
+  );
+
+  id = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.engine.patchAttribute('test-1', 'height', 1);
+    return lab.engine.getStats().frameId;
+  });
+  await rendered(page, id);
+  expect(await page.evaluate(({ x, y }) => window.runtimeLab.pixel(x, y), points.top)).toEqual(
+    tower.top,
+  );
+
+  id = await page.evaluate(() => {
+    const lab = window.runtimeLab;
+    lab.resetTrace();
+    lab.engine.setTheme('light', true);
+    return lab.engine.getStats().frameId;
+  });
+  await rendered(page, id);
+  const newTheme = await page.evaluate(({ x, y }) => {
+    const lab = window.runtimeLab;
+    return {
+      pixel: lab.pixel(x, y),
+      writes: lab.trace.writes.length,
+      atlas: lab.trace.atlasUploads,
+      stats: lab.engine.getStats(),
+    };
+  }, points.top);
+  expect(newTheme.pixel[0]).toBe(newTheme.pixel[1]);
+  expect(newTheme.pixel[1]).toBe(newTheme.pixel[2]);
+  expect(newTheme.pixel).not.toEqual(tower.top);
+  expect(newTheme).toMatchObject({
+    writes: 0,
+    atlas: 0,
+    stats: { chunkUploads: 0, attributeUploadBytes: 0 },
+  });
+});
+
+test('updates selected silhouette ranges with bounded writes in a 5000-target selection', async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  const allWrites: number[][] = [];
+  for (const selectionSize of [1, 5_000]) {
+    await runtimePage(page);
+    await page.evaluate((size) => {
+      const lab = window.runtimeLab;
+      const placed = lab.scene(0, 5_000);
+      const scene = lab.layout.packScene({
+        ...placed,
+        nodes: placed.nodes.map((node) =>
+          node.id === 'test-1' ? { ...node, attributes: { ...node.attributes, metric: 1 } } : node,
+        ),
+      });
+      lab.mount({
+        scene,
+        worldPack: lab.pack(),
+        interaction: {
+          defaultSelection: size === 1 ? ['test-1'] : placed.nodes.map(({ id }) => id),
+        },
+      });
+    }, selectionSize);
+    await rendered(page);
+    let id = await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      engine.flyTo({ centerU: 3.5, centerV: 1.5, zoom: 70 }, 0);
+      return engine.getStats().frameId;
+    });
+    await rendered(page, id);
+    const probe = await page.evaluate(() => {
+      const { engine, area } = window.runtimeLab;
+      const p = engine.project(3.2, 1.2, 3, { x: 0, y: 0 });
+      const region = { x: p.x - 4, y: p.y - 4, width: 8, height: 8 };
+      return { ...region, before: area(region.x, region.y, region.width, region.height) };
+    });
+    id = await page.evaluate(() => {
+      const lab = window.runtimeLab;
+      lab.resetTrace();
+      lab.engine.patchAttribute('test-1', 'height', 0.6);
+      return lab.engine.getStats().frameId;
+    });
+    await rendered(page, id);
+    const proof = await page.evaluate(({ x, y, width, height }) => {
+      const { engine, area, trace } = window.runtimeLab;
+      return {
+        after: area(x, y, width, height),
+        selection: engine.interaction.selection.length,
+        methods: trace.writes.map(({ method }) => method),
+        bytes: trace.writes.map(({ bytes }) => bytes),
+        created: trace.createdBuffers,
+        deleted: trace.deletedBuffers,
+        stats: engine.getStats(),
+      };
+    }, probe);
+    expect(proof.selection).toBe(selectionSize);
+    expect(proof.after).not.toEqual(probe.before);
+    expect(proof.methods.length).toBeGreaterThan(0);
+    expect(proof.methods.every((method) => method === 'bufferSubData')).toBe(true);
+    expect(proof).toMatchObject({ created: 0, deleted: 0, stats: { chunkUploads: 0 } });
+    allWrites.push(proof.bytes);
+  }
+  expect(allWrites[0]).toEqual(allWrites[1]);
+});
+
+test('resolves ordered mapped and direct container accents with transactional rebinding', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const proof = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const base = lab.scene(0, 3);
+    const containers = [
+      { id: 'root', parentId: null },
+      { id: 'child', parentId: 'root' },
+      { id: 'grandchild', parentId: 'child' },
+    ];
+    const scene = lab.layout.packScene({
+      ...base,
+      containers,
+      fragments: containers.map(({ id, parentId }, index) => ({
+        ...base.fragments[0]!,
+        fragmentId: id,
+        logicalContainerId: id,
+        spatialHostId: parentId ?? id,
+        u: index * 4,
+        spanU: 4,
+        spanV: 4,
+      })),
+      nodes: base.nodes.map((node, index) => ({
+        ...node,
+        containerId: containers[index]!.id,
+        attributes: { color: index === 1 ? '#d00000' : 'invalid' },
+      })),
+      placements: base.placements.map((placement, index) => ({
+        ...placement,
+        u: index * 4 + 1,
+        v: 1,
+        fragmentId: containers[index]!.id,
+      })),
+    });
+    const accents = new Map([
+      ['root', '#00d000'],
+      ['child', '#0000d0'],
+    ]);
+    let accept = () => {};
+    function next(): Promise<void> {
+      return new Promise((resolve) => {
+        accept = resolve;
+      });
+    }
+    const first = next();
+    const engine = lab.mount({
+      scene,
+      viewMode: 'plan',
+      worldPack: lab.pack(),
+      containerAccents: accents,
+      onFrame: () => accept(),
+    });
+    await first;
+    const sample = (index: number) => {
+      const { x, y } = engine.project(index * 4 + 1.5, 1.5, 0, { x: 0, y: 0 });
+      return lab.pixel(x, y);
+    };
+    const mapped = sample(1);
+    const root = sample(0);
+    const palette = sample(2);
+    const patch = next();
+    accents.set('child', '#d000d0');
+    engine.patchAttribute('test-1', 'color', 'also invalid');
+    await patch;
+    const copied = sample(1);
+
+    let rejected = false;
+    try {
+      engine.setScene(scene, { containerAccents: new Map([['unknown', '#ffffff']]) });
+    } catch {
+      rejected = true;
+    }
+    const rebound = next();
+    engine.setScene(scene, { containerAccents: accents });
+    await rebound;
+    const reapplied = sample(1);
+
+    const reset = next();
+    engine.setScene(scene, {});
+    await reset;
+    return { mapped, root, palette, copied, rejected, reapplied, cleared: sample(1) };
+  });
+  expect(proof.mapped.slice(1, 3)).toEqual([0, 0]);
+  expect(proof.root[1]).toBeGreaterThan(100);
+  expect(proof.copied.slice(0, 2)).toEqual([0, 0]);
+  expect(proof.copied[2]).toBeGreaterThan(100);
+  expect(proof.reapplied[0]).toBeGreaterThan(100);
+  expect(proof.reapplied[2]).toBeGreaterThan(100);
+  expect(proof.palette).not.toEqual(proof.root);
+  expect(proof.cleared).toEqual(proof.palette);
+  expect(proof.rejected).toBe(true);
+});

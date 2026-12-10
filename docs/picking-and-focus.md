@@ -45,7 +45,7 @@ Use `subscribe()` to observe committed state, including scene replacement. `getH
 
 ## Keyboard and accessibility
 
-In a browser, use both adapters on the same focusable wrapper around the canvas.
+When composing a browser surface directly, use both adapters on the same focusable wrapper around the canvas. The engine's `mount` handles this wiring for you. [Engine runtime](engine.md)
 
 ```ts
 import { attachAccessibility, attachViewportNavigation } from 'strategl';

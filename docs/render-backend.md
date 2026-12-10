@@ -70,7 +70,6 @@ backend.setChunk('specimen', {
   originU: origin,
   originV: origin,
   geometryRevision: 0,
-  attributeRevision: 0,
   ground: [{
     rectangles: new Float32Array([-3, -3, 6, 6]),
     color: [0.15, 0.2, 0.26, 1],
@@ -83,7 +82,7 @@ backend.setChunk('specimen', {
   }],
   polylines: [{
     segments: new Float64Array([
-      origin - 2.5, origin + 1.5, 0, origin + 2.5, origin + 1.5, 0,
+      -2.5, 1.5, 0, 2.5, 1.5, 0,
       0, 0, 0, 0, 0, 0, 0, 0, 1,
     ]),
     width: 4,
@@ -103,13 +102,17 @@ function dispose() {
 
 The example shows the faces visible from the fixed dimetric view. Supply the complete mesh if it will be used in other views. To resize a live surface, update the canvas backing dimensions, the camera's physical CSS dimensions, and the frame's pixel dimensions together, then invalidate. The frame dimensions must match the WebGL drawing buffer. A zero-sized viewport skips drawing.
 
+`RenderFrame.views` can display additional windows on the same canvas. Each window supplies a camera, background, chunk list and `rectCss` measured in surface-local CSS pixels from the top left. The camera fits the full rectangle. An optional `clipCss` crops the window in those same coordinates. The standalone backend reads the frame description before checking resource IDs or issuing WebGL commands. Each window clears color and depth inside its visible area before submitting its passes. Windows later in the list cover earlier ones. The renderer resolves the shared linear framebuffer to the canvas once.
+
 ## Retained data
 
-- Chunk origins are world-space JavaScript numbers within `[-2^53 + 1, 2^53 - 1]`. Ground rectangles use chunk-local `Float32` positions. Volume instances use chunk-local `Float64` geometry rows with local anchors and positive scales up to `2^32` (and scaled local coordinates within `[-2^33, 2^33]`). WebGL packs compact double-single `Float32` words during chunk upload and projects them relative to the chunk origin without retaining a duplicate packed buffer on the CPU. The volume depth interval comes from the submitted bounds and is independent of camera translation. Polyline endpoints use world-space `Float64` coordinates. Dimensions and heights use world units.
-- A volume row contains six `Float64` values in order `(u, v, baseZ, scaleU, scaleV, scaleZ)`. Scale factors must be positive (`Math.fround(scale) > 0`) and within the supported local range. The matching `Float32Array` attribute row contains sRGB tint in `[0, 1]` and a finite nonnegative linear emissive strength (decoded to linear RGB on upload). A batch uses one template and one atlas region. The producer selects templates for the view and supplies complete footprints even when they extend into another chunk.
-- Keep submitted descriptors and typed arrays readable and immutable while registered. Register shared resources before their chunks. Replacement of a template or material atlas takes effect for all dependent registrations, including hidden ones. Remove dependent chunks before removing a referenced template or material.
-- Change `geometryRevision` to replace a chunk's geometry and attributes. An attribute-only change uses the same geometry revision and the same volume batch and row order. Only `attributeRevision` and the attribute arrays are read from that update. Revisions identify versions within one registration. Omit a chunk ID from the frame to hide it temporarily, or call `setChunk(id, null)` to release it and its overlay. A subsequent registration can reuse the ID and revisions.
-- Use `setOverlay(id, { revision, polylines })` for chunk-local outlines and highlighted routes. It updates a separate GPU stream. Remove it with `setOverlay(id, null)`. Invalidate the host's frame loop after scene edits.
+- Chunk origins are world-space JavaScript numbers within `[-2^53 + 1, 2^53 - 1]`. Ground rectangles use chunk-local `Float32` positions. Volume instances use chunk-local `Float64` geometry rows with local anchors and positive scales up to `2^32` (and scaled local coordinates within `[-2^33, 2^33]`). WebGL packs compact double-single `Float32` words during chunk upload and projects them relative to the chunk origin without retaining a duplicate packed buffer on the CPU. The volume depth interval comes from the submitted bounds and is independent of camera translation. Polyline endpoints use `Float64` positions relative to the chunk origin in U and V. Dimensions and heights use world units.
+- A volume row contains six `Float64` values in order `(u, v, baseZ, scaleU, scaleV, scaleZ)`. Scale factors are positive (`Math.fround(scale) > 0`) and within the supported local range. The matching `Float32Array` attribute row contains sRGB tint and a finite nonnegative linear emissive strength. Use `(-1, 0, 0)` for the view palette's accent and `(-2, 0, 0)` for its outline. Each batch uses a single template and either one atlas material or one material per row. The latter preserves row order across material changes, including at a depth tie.
+- Use `patchInstances(id, updates)` to write ranges in a registered volume batch. Each entry supplies a `batch` index, a starting row `offset`, and one or more of `attributes`, `geometry` and `materials` with the same nonempty row range. Attributes can change in any batch. Geometry changes require a fixed `VolumeBatch.bounds` envelope, and material changes require that same envelope and per-row materials.
+- In an envelope, U/V coordinates are relative to the chunk origin and Z coordinates are in world space. Page anchors can include an authored part's physical offset and share the `[-2^33, 2^33]` scaled coordinate range. Scales stay within `2^32`. A page allows zero Z scale for flat geometry. Rows with all three scales zero reserve addresses without drawing. Adding or removing active rows can repack that page's GPU streams in the original row order. A patch retains the buffer objects and updates the restore source.
+- Registration reads descriptor fields and copies instance attributes, per-row material IDs and enveloped instance geometry. Keep borrowed template, atlas, ground, line and unenveloped instance geometry arrays attached and immutable until release. Register shared resources before their chunks. Replacement of a template or material atlas takes effect for all dependent registrations, including hidden ones. Remove dependent chunks before removing a referenced template or material.
+- Change `geometryRevision` to replace a chunk registration. Omit a chunk ID from the frame to hide it temporarily, or call `setChunk(id, null)` to release it and its overlay. A subsequent registration can reuse the ID and revision.
+- Use `setOverlay(id, { revision, polylines })` for chunk-local outlines and highlighted routes. It updates a separate GPU stream. With `dynamic: true`, the renderer retains buffers by batch index and updates the changed range when the existing capacity can hold it. Each revision's segment count determines how much it draws. Remove the overlay with `setOverlay(id, null)`. Invalidate the host's frame loop after scene edits.
 
 ## Lines and material pixels
 
@@ -117,21 +120,25 @@ Each `PolylineBatch.segments` row is 15 `Float64` values in traversal order:
 
 | Offset | Values |
 | --- | --- |
-| 0–5 | Original straight span's world start `(u, v, z)` and end `(u, v, z)` |
+| 0–5 | Original straight span's start and end `(u, v, z)` in the owning chunk's coordinates |
 | 6–11 | Incoming direction at the start and outgoing direction at the end, three world components each |
-| 12 | Cumulative path length in world steps at the original start |
+| 12 | Cumulative projected path length at the original start, measured in projected ground-axis steps |
 | 13–14 | Visible interval `[t0, t1]` along the original span, with `0 <= t0 < t1 <= 1` |
 
-Use `[0, 1]` for a complete span. When a chunk boundary cuts it at `t = 0.75`, write the same original endpoints, neighbor directions and prefix into both chunks. The first chunk uses `[0, 0.75]` and the second uses `[0.75, 1]`. Compute the split parameter once so either chunk can draw its part independently. The backend computes the cut positions during registration and uploads coordinates relative to the owning chunk. An overlay moves with its owner, including after context restoration.
+Use `[0, 1]` for a complete span. When a chunk boundary cuts it at `t = 0.75`, express the original endpoints relative to each chunk's origin and keep the neighbor directions and prefix the same. The first chunk uses `[0, 0.75]` and the second uses `[0.75, 1]`. Compute the split parameter once so either chunk can draw its part independently. Build generated detail such as port rings directly in chunk-local coordinates to preserve fractional offsets. The backend computes the cut positions during registration. An overlay moves with its owner, including after context restoration.
 
 At each turn, get the incoming and outgoing directions from the adjoining original spans. Use zero directions at true path ends and fill in both neighbors at the closing join of an outline. Exactly reversing or vanishing projected neighbors produce butt ends. Self-crossings composite in submission order.
 
-Positive line widths clamp to at least one CSS pixel. World widths use the camera's cell pitch. Dash lengths are CSS pixels. For a dashed path made of axis-aligned ground segments, count world steps along the entire path, including earlier chunks. Both dash lengths must be positive. Line antialiasing uses the actual backing-pixels-per-CSS-pixel ratios.
+Positive line widths clamp to at least one CSS pixel. World widths use the camera's cell pitch. Dash lengths are CSS pixels. For a dashed path, sum the lengths of its projected spans before the current span and divide by the projected length of one ground-axis step. A path made of axis-aligned ground segments can count world steps directly, including earlier chunks, in either projection. Other paths need a prefix for the projection they use. Both dash lengths must be positive. Line antialiasing uses the actual backing-pixels-per-CSS-pixel ratios.
 
 The shared atlas contains tightly packed RGBA8 sRGB albedo and RG8 linear tint and emissive masks at the same dimensions. Row zero corresponds to texture coordinate `t=0`. Template UVs are normalized within their material rectangle and sampled between texel centers. Mask R interpolates between base and base × tint in linear RGB. Mask G scales emissive strength. Isometric faces receive fixed Lambert lighting, and plan uses the unlit tint and emissive result. Volumes are opaque. Ground and lines blend with premultiplied linear alpha. The default canvas receives premultiplied sRGB. For a canvas initialized before the factory call, the resolve respects its existing alpha mode. Initialization changes an explicitly configured sRGB drawing buffer to RGBA8 so the resolve encodes the output once. A straight-alpha canvas receives straight sRGB, and an opaque canvas composites against black in linear space before encoding to sRGB.
+
+Each view can supply a palette. Ground and line colors accept explicit sRGB tuples or palette roles. A null hairline color hides hairline batches. Volume tint triplets `(-1, 0, 0)` and `(-2, 0, 0)` select the view's accent and outline colors. Enabling monochrome converts instance tints to linear luminance. Palette roles default to white in a view without a palette. Changing a view palette changes the uniforms used for drawing and keeps the existing instance buffers.
 
 ## Readiness and recovery
 
 Give the backend exclusive use of the canvas's WebGL 2 drawing state. Before handing over an existing context, finish any active queries or transform feedback. Initialization consumes pending WebGL errors so subsequent diagnostics describe the backend's own operations. The factory returns in `pending` or `lost` if the canvas already has a lost context. It throws a `WebGL2Error` with code `WEBGL2_UNAVAILABLE` when it cannot acquire a context. The first transition to `ready` calls the host's `invalidate` callback. The backend uses the browser's nonblocking program-completion query when available. [KHR_parallel_shader_compile](https://registry.khronos.org/webgl/extensions/KHR_parallel_shader_compile/)
 
 During `lost` and restoration `pending`, the backend accepts descriptor updates. `draw` returns false until the current generation is ready. Observe `state` or `onStateChange` for progress and read `error` after a transition to `failed`. Program link failures report `PROGRAM_LINK_FAILED` and the program name. Allocation and framebuffer failures report `GPU_RESOURCE_FAILED`. Call `dispose()` to release resources, including while initialization or restoration is pending.
+
+The WebGL backend exposes `chunkUploads`, `previewChunkUploads` and `attributeUploadBytes` from the last successful draw interval. Counts include transfers made before submission, such as context recovery. A registration passed to `setChunk` with `{ preview: true }` counts towards preview uploads. `gpuRenderer` is read once per ready context generation and is null when the browser withholds the device name.

@@ -1,0 +1,954 @@
+import { check } from '../guards.js';
+import {
+  attachAccessibility,
+  type AccessibilityHandle,
+  type AccessibilityOptions,
+} from '../interaction/accessibility.js';
+import {
+  createInteractionControllerWithLifetime,
+  subscribeHighlightChanges,
+  type InteractionController,
+  type InteractionControllerOptions,
+} from '../interaction/controller.js';
+import { pick, pickScene } from '../interaction/pick.js';
+import type { AttributePatch } from '../layout/handle.js';
+import type { Scalar } from '../layout/model.js';
+import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
+import type { RenderBackendState, RenderFrame } from '../render/backend.js';
+import {
+  createOwnedWebGL2Backend,
+  type OwnedWebGL2Backend,
+  type WebGL2Backend,
+} from '../render/webgl2.js';
+import {
+  createViewportCamera,
+  validateIsometricFitBounds,
+  type CameraPose,
+  type CameraView,
+  type FitOptions,
+} from '../viewport/camera.js';
+import { createFrameLoop, type FrameClock } from '../viewport/frame-loop.js';
+import { queryFrustumChunks } from '../viewport/frustum.js';
+import { nonnegative, readBounds, type ScreenPoint, type ViewMode } from '../viewport/geometry.js';
+import type { Surface } from '../viewport/surface-events.js';
+import { compileWorldPack } from '../world/compile.js';
+import { unitBoxTemplate } from '../world/geometry.js';
+import { Prisms } from '../world/prisms.js';
+import type {
+  AssemblyDetail,
+  AssemblySpecimen,
+  CompiledWorldPack,
+  WorldPack,
+  WorldTheme,
+} from '../world/types.js';
+import { worldPalette } from './appearance.js';
+import { strokeMarginCss } from './ground.js';
+import { createHighlights } from './highlights.js';
+import { attachRuntimeInput } from './input.js';
+import { observeRuntimeSurface } from './surface-size.js';
+import { SCENE_BOX } from './instances.js';
+import {
+  copyDebugFlags,
+  copySpecimenPreviews,
+  createPreviews,
+  type DebugFlags,
+  type SpecimenPreview,
+} from './previews.js';
+import { chooseDetail, prepareScene, type SceneBinding } from './scene.js';
+
+export type ReducedMotion = 'system' | boolean;
+
+export interface SceneOptions {
+  readonly containerAccents?: ReadonlyMap<string, string>;
+}
+
+export interface EngineOptions extends SceneOptions {
+  readonly scene: SceneSnapshot;
+  readonly worldPack?: WorldPack;
+  readonly viewMode?: ViewMode;
+  readonly theme?: WorldTheme;
+  readonly monochrome?: boolean;
+  readonly reducedMotion?: ReducedMotion;
+  readonly interaction?: Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'>;
+  readonly accessibility?: Omit<AccessibilityOptions, 'controller' | 'camera'>;
+  readonly onFrame?: (frameId: number) => void;
+  readonly onStateChange?: (state: RenderBackendState) => void;
+}
+
+export type EngineInteraction = Pick<
+  InteractionController,
+  | 'selection'
+  | 'hoveredId'
+  | 'focusedId'
+  | 'getTarget'
+  | 'select'
+  | 'clearSelection'
+  | 'setHover'
+  | 'setFocus'
+  | 'sync'
+  | 'subscribe'
+>;
+
+export interface EngineStats {
+  readonly backend: 'webgl2';
+  readonly state: RenderBackendState;
+  readonly error: Error | null;
+  readonly gpuRenderer: string | null;
+  readonly viewMode: ViewMode;
+  readonly detail: AssemblyDetail;
+  readonly visibleInstances: number;
+  readonly dpr: number;
+  readonly frameId: number;
+  readonly frameAtMs: number | null;
+  readonly frameTimeMs: number | null;
+  readonly cpuFramePrepMs: number | null;
+  readonly chunkUploads: number;
+  readonly previewChunkUploads: number;
+  readonly attributeUploadBytes: number;
+  readonly idle: boolean;
+}
+
+export interface Engine {
+  readonly interaction: EngineInteraction;
+  readonly specimens: readonly AssemblySpecimen[];
+  setScene(snapshot: SceneSnapshot, options?: SceneOptions): void;
+  patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
+  setWorldPack(pack: WorldPack): void;
+  setViewMode(mode: ViewMode): void;
+  setTheme(theme: WorldTheme, monochrome?: boolean): void;
+  setReducedMotion(value: ReducedMotion): void;
+  panBy(dxCss: number, dyCss: number): void;
+  zoomAt(xCss: number, yCss: number, factor: number): void;
+  flyTo(pose: CameraPose, durationMs?: number): void;
+  fitBounds(bounds: Bounds, options?: FitOptions): void;
+  flyToEntity(id: string, options?: FitOptions): boolean;
+  project(u: number, v: number, z: number, out: ScreenPoint): ScreenPoint;
+  setPreviews(views: readonly SpecimenPreview[]): void;
+  setDebug(flags: DebugFlags): void;
+  getStats(): EngineStats;
+  dispose(): void;
+}
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+type FrameStats = Omit<EngineStats, 'backend' | 'state' | 'error' | 'gpuRenderer' | 'idle'>;
+type Fit = {
+  readonly bounds: Bounds | null;
+  readonly options: Required<FitOptions>;
+  readonly automatic: boolean;
+};
+const mounted = new WeakSet<object>();
+const borrowed = new WeakSet<SceneSnapshot>();
+
+function checkTheme(theme: WorldTheme, monochrome: boolean): void {
+  check(theme === 'dark' || theme === 'light', 'Invalid world theme');
+  check(typeof monochrome === 'boolean', 'Invalid monochrome flag');
+}
+
+function checkMotion(value: ReducedMotion): void {
+  check(value === 'system' || typeof value === 'boolean', 'Invalid reduced motion preference');
+}
+
+function readFitOptions(options: FitOptions = {}): Required<FitOptions> {
+  return {
+    paddingCss: nonnegative(options.paddingCss ?? 0, 'paddingCss'),
+    durationMs: nonnegative(options.durationMs ?? 240, 'durationMs'),
+  };
+}
+
+function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
+  backend.setMaterialAtlas(world.atlas);
+  for (const [id, template] of world.templates) {
+    backend.setTemplate(id, template);
+  }
+  backend.setTemplate(SCENE_BOX, unitBoxTemplate());
+}
+
+export function mount(container: Surface, options: EngineOptions): Engine {
+  let view = container?.ownerDocument?.defaultView;
+  check(
+    view !== null && view !== undefined && container instanceof view.HTMLElement,
+    'Expected an HTML mount container',
+  );
+  check(!mounted.has(container), 'Container already has a mounted engine');
+  const snapshot = options.scene;
+  check(!borrowed.has(snapshot), 'Scene is already mounted');
+
+  let theme = options.theme ?? 'dark';
+  let monochrome = options.monochrome ?? false;
+  let reducedMotion = options.reducedMotion ?? 'system';
+  let onFrame = options.onFrame;
+  let onStateChange = options.onStateChange;
+  checkTheme(theme, monochrome);
+  checkMotion(reducedMotion);
+  check(onFrame === undefined || typeof onFrame === 'function', 'Invalid onFrame callback');
+  check(
+    onStateChange === undefined || typeof onStateChange === 'function',
+    'Invalid onStateChange callback',
+  );
+
+  const doc = container.ownerDocument;
+  const surface = doc.createElement('div');
+  surface.tabIndex = 0;
+  surface.style.cssText =
+    'position:relative;box-sizing:border-box;width:100%;height:100%;overflow:hidden;touch-action:none';
+  const canvas = doc.createElement('canvas');
+  canvas.style.cssText = 'display:block;width:100%;height:100%;touch-action:none';
+  canvas.setAttribute('aria-hidden', 'true');
+  surface.append(canvas);
+  const lifecycle = new view.AbortController();
+  const clock: FrameClock = {
+    now: () => view!.performance.now(),
+    requestFrame: (fn) => view!.requestAnimationFrame(fn),
+    cancelFrame: (id) => view!.cancelAnimationFrame(id),
+    setTimer: (fn, delay) => view!.setTimeout(fn, delay),
+    clearTimer: (id) => view!.clearTimeout(id),
+  };
+
+  let attachment: { container: Surface; surface: HTMLElement } | undefined;
+  let disposed = false;
+  let published = false;
+  let backend: OwnedWebGL2Backend | null = null;
+  let input: ReturnType<typeof attachRuntimeInput> | undefined;
+  let accessibility: AccessibilityHandle | undefined;
+  let surfaceSize: ReturnType<typeof observeRuntimeSurface> | undefined;
+  let awaitingSurfaceSize = true;
+  let deferredSurfaceFrame = false;
+  let resizeAnchor: (ScreenPoint & { zoom: number }) | null = null;
+  let unsubscribe: (() => void) | undefined;
+  let previews: ReturnType<typeof createPreviews> | undefined;
+  let highlights: ReturnType<typeof createHighlights> | undefined;
+  let generation = 0;
+  let scene: SceneBinding | null = prepareScene(
+    snapshot,
+    compileWorldPack(options.worldPack ?? Prisms),
+    'scene:0',
+    options.containerAccents,
+  );
+  let debug: DebugFlags = {};
+  let dpr = view.devicePixelRatio || 1;
+  let frameQueued = false;
+  let preparing = false;
+  let continuous = false;
+  let shapeRevision = 0;
+  let shownShape = -1;
+  let shown = false;
+  let resetDetail = true;
+  let mutationDepth = 0;
+  let stateNotification: RenderBackendState | undefined;
+  let loop = createFrameLoop(frame, clock);
+  const camera = createViewportCamera({
+    ...(options.viewMode === undefined ? {} : { mode: options.viewMode }),
+    invalidate,
+    now: () => clock.now(),
+  });
+  const interactionBinding = createInteractionControllerWithLifetime(
+    { ...options.interaction, snapshot, invalidate },
+    () => !disposed,
+    canPick,
+  );
+  let controller: InteractionController | null = interactionBinding.controller;
+  let clearListeners: (() => void) | undefined = interactionBinding.clearListeners;
+  let fit: Fit | null = autoFit(scene.bounds);
+  let motion: MediaQueryList | null = view.matchMedia('(prefers-reduced-motion: reduce)');
+  let resolution: MediaQueryList | undefined;
+  const chunks: number[] = [];
+  const drawIds: string[] = [];
+  const frustum = { out: chunks, marginCss: 0 };
+  const drawingBuffer = { width: 0, height: 0 };
+  const presented: Mutable<CameraView> = {
+    mode: camera.mode,
+    centerU: 0,
+    centerV: 0,
+    zoom: camera.zoom,
+    widthCss: 0,
+    heightCss: 0,
+  };
+  const sample: Mutable<FrameStats> = {
+    viewMode: camera.mode,
+    detail: 'full',
+    visibleInstances: 0,
+    dpr,
+    frameId: 0,
+    frameAtMs: null,
+    frameTimeMs: null,
+    cpuFramePrepMs: null,
+    chunkUploads: 0,
+    previewChunkUploads: 0,
+    attributeUploadBytes: 0,
+  };
+  const initialPaint = worldPalette(scene.world, camera.mode, theme, monochrome);
+  const submission: Mutable<RenderFrame> = {
+    camera,
+    widthPx: 0,
+    heightPx: 0,
+    chunks: drawIds,
+    background: initialPaint.background,
+    palette: initialPaint.palette,
+  };
+
+  function active(): { scene: SceneBinding; backend: OwnedWebGL2Backend } {
+    if (disposed || !scene || !backend) {
+      throw new Error('Engine is disposed');
+    }
+    return { scene, backend };
+  }
+
+  function invalidate(): void {
+    if (backend?.state === 'ready' && !disposed && camera.widthCss > 0 && camera.heightCss > 0) {
+      frameQueued = true;
+      if (!deferredSurfaceFrame) {
+        loop.invalidate();
+      }
+    }
+  }
+
+  function discardPresentation(): void {
+    shown = false;
+    shownShape = -1;
+    previews?.resetCommitted();
+    input?.reset();
+  }
+
+  function stopFrames(): void {
+    deferredSurfaceFrame = false;
+    continuous = false;
+    if (frameQueued) {
+      loop.dispose();
+      frameQueued = false;
+      if (!disposed) {
+        loop = createFrameLoop(frame, clock);
+      }
+    }
+  }
+
+  function notifyState(state: RenderBackendState): void {
+    if (state !== 'ready') {
+      discardPresentation();
+      stopFrames();
+    }
+    if (!published) {
+      return;
+    }
+    if (mutationDepth > 0) {
+      stateNotification = state;
+    } else {
+      deliverState(state);
+    }
+  }
+
+  function deliverState(state: RenderBackendState): void {
+    const observer = onStateChange;
+    if (state === 'disposed') {
+      onStateChange = undefined;
+    }
+    observer?.(state);
+  }
+
+  function flushStateNotification(): void {
+    if (stateNotification !== undefined) {
+      const state = stateNotification;
+      stateNotification = undefined;
+      deliverState(state);
+    }
+  }
+
+  function mutate<T>(fn: () => T): T {
+    mutationDepth++;
+    try {
+      return fn();
+    } finally {
+      mutationDepth--;
+      if (mutationDepth === 0) {
+        flushStateNotification();
+      }
+    }
+  }
+
+  function autoFit(bounds: Bounds | null): Fit {
+    return { bounds, options: { paddingCss: 8, durationMs: 0 }, automatic: true };
+  }
+
+  function applyFit(): void {
+    if (fit?.bounds && Math.min(camera.widthCss, camera.heightCss) > fit.options.paddingCss * 2) {
+      const { bounds, options } = fit;
+      fit = null;
+      camera.fitBounds(bounds, options);
+    }
+  }
+
+  function confirmSurfaceSize(): boolean {
+    if (surfaceSize?.sizeIsCurrent()) {
+      return true;
+    }
+    awaitingSurfaceSize = true;
+    return false;
+  }
+
+  function requestFit(bounds: Bounds, options: Required<FitOptions>): void {
+    const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+    readBounds(bounds, next);
+    active();
+    if (camera.mode === 'isometric') {
+      validateIsometricFitBounds(next);
+    }
+    resizeAnchor = null;
+    fit = { bounds: next, options, automatic: false };
+    if (confirmSurfaceSize()) {
+      applyFit();
+    }
+  }
+
+  function resize(width: number, height: number): void {
+    const wasAwaiting = awaitingSurfaceSize;
+    if (resizeAnchor && width && height) {
+      const scale = camera.zoom / resizeAnchor.zoom;
+      // The old displayed anchor stretches with the box. Rebase that initial
+      // point once, after all zooms and against the actual resulting size.
+      const dx = ((scale * resizeAnchor.x) / width - 0.5) * (width - camera.widthCss);
+      const dy = ((scale * resizeAnchor.y) / height - 0.5) * (height - camera.heightCss);
+      if (dx || dy) {
+        camera.panBy(dx, dy);
+      }
+    }
+    resizeAnchor = null;
+    camera.resize(width, height);
+    if (!width || !height) {
+      discardPresentation();
+      stopFrames();
+    }
+    try {
+      applyFit();
+    } finally {
+      awaitingSurfaceSize = false;
+    }
+    if (deferredSurfaceFrame) {
+      deferredSurfaceFrame = false;
+      // Complete the RAF that waited for the settled size.
+      frame(clock.now());
+    } else if (wasAwaiting && frameQueued) {
+      invalidate();
+    } else if (wasAwaiting && presentedView()) {
+      input?.presented();
+    }
+  }
+
+  function applyMotion(): void {
+    camera.setReducedMotion(
+      reducedMotion === 'system' ? (motion?.matches ?? false) : reducedMotion,
+    );
+  }
+
+  function watchResolution(): void {
+    if (disposed || !view) {
+      return;
+    }
+    resolution?.removeEventListener('change', watchResolution);
+    dpr = view.devicePixelRatio || 1;
+    resolution = view.matchMedia('(resolution: ' + dpr + 'dppx)');
+    resolution.addEventListener('change', watchResolution);
+    invalidate();
+  }
+
+  let previewsDirty = false;
+
+  function frame(now: number): void {
+    frameQueued = false;
+    const binding = scene;
+    const renderer = backend;
+    if (
+      !binding ||
+      renderer?.state !== 'ready' ||
+      renderer.contextLost ||
+      !camera.widthCss ||
+      !camera.heightCss
+    ) {
+      continuous = false;
+      return;
+    }
+    const prepStart = clock.now();
+    if (!confirmSurfaceSize()) {
+      deferredSurfaceFrame = true;
+      return;
+    }
+    preparing = true;
+    try {
+      surfaceSize!.writeBackingSize(dpr, drawingBuffer);
+      renderer.resizeDrawingBuffer(drawingBuffer.width, drawingBuffer.height, drawingBuffer);
+      const { width: widthPx, height: heightPx } = drawingBuffer;
+      if (!widthPx || !heightPx) {
+        return;
+      }
+      const animated = camera.advance(now);
+      const pitch = camera.cellPitchCss(1);
+      const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
+      frustum.marginCss = strokeMarginCss(paint.style, camera, widthPx, heightPx);
+      queryFrustumChunks(binding.index, camera, frustum);
+      const visible = binding.countVisible(camera, chunks, frustum.marginCss);
+      const detail = chooseDetail(resetDetail ? 'full' : sample.detail, visible, pitch);
+      let draws = 0;
+      for (const index of chunks) {
+        draws = binding.append(index, camera.mode, detail, drawIds, draws);
+        draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
+      }
+      drawIds.length = draws;
+      submission.background = paint.background;
+      submission.palette = paint.palette;
+      submission.widthPx = widthPx;
+      submission.heightPx = heightPx;
+      submission.views = previews!.collect(
+        camera.widthCss,
+        camera.heightCss,
+        widthPx,
+        heightPx,
+        theme,
+        monochrome,
+      );
+      const prepMs = clock.now() - prepStart;
+      if (!renderer.draw(submission)) {
+        continuous = false;
+        return;
+      }
+
+      const changed =
+        !shown ||
+        shownShape !== shapeRevision ||
+        sample.detail !== detail ||
+        presented.mode !== camera.mode ||
+        presented.zoom !== camera.zoom ||
+        presented.centerU !== camera.centerU ||
+        presented.centerV !== camera.centerV ||
+        presented.widthCss !== camera.widthCss ||
+        presented.heightCss !== camera.heightCss ||
+        previewsDirty ||
+        sample.dpr !== dpr;
+      sample.frameTimeMs = continuous && sample.frameAtMs !== null ? now - sample.frameAtMs : null;
+      sample.frameId++;
+      sample.frameAtMs = now;
+      sample.cpuFramePrepMs = prepMs;
+      sample.viewMode = camera.mode;
+      sample.visibleInstances = visible;
+      sample.detail = detail;
+      sample.dpr = dpr;
+      sample.chunkUploads = renderer.chunkUploads;
+      sample.previewChunkUploads = renderer.previewChunkUploads;
+      sample.attributeUploadBytes = renderer.attributeUploadBytes;
+      presented.mode = camera.mode;
+      presented.centerU = camera.centerU;
+      presented.centerV = camera.centerV;
+      presented.zoom = camera.zoom;
+      presented.widthCss = camera.widthCss;
+      presented.heightCss = camera.heightCss;
+      previews!.commit();
+      previewsDirty = false;
+      shownShape = shapeRevision;
+      shown = true;
+      resetDetail = false;
+      if (animated) {
+        invalidate();
+      }
+      try {
+        onFrame?.(sample.frameId);
+      } finally {
+        if (presentedView()) {
+          input?.presented(changed, onFrame === undefined);
+        }
+      }
+    } finally {
+      preparing = false;
+      continuous = frameQueued;
+    }
+  }
+
+  function presentedView(): CameraView | null {
+    return shown && backend?.state === 'ready' && !backend.contextLost ? presented : null;
+  }
+
+  function canPick(sizeConfirmed = false): boolean {
+    // Plan picking uses the snapshot footprint regardless of the pack or recipe.
+    return (
+      presentedView() !== null &&
+      (presented.mode === 'plan' || shownShape === shapeRevision) &&
+      camera.widthCss === presented.widthCss &&
+      camera.heightCss === presented.heightCss &&
+      (sizeConfirmed || confirmSurfaceSize())
+    );
+  }
+
+  function panBy(x: number, y: number): void {
+    active();
+    camera.panBy(x, y);
+    fit = null;
+  }
+
+  function zoomAt(x: number, y: number, factor: number): void {
+    active();
+    camera.zoomAt(x, y, factor);
+    resizeAnchor = null;
+    fit = null;
+  }
+
+  function zoomFromPointer(x: number, y: number, factor: number): void {
+    active();
+    const resizing = !confirmSurfaceSize();
+    const previousZoom = camera.zoom;
+    camera.zoomAt(x, y, factor);
+    fit = null;
+    if (resizing && !resizeAnchor && camera.zoom !== previousZoom) {
+      resizeAnchor = { x, y, zoom: previousZoom };
+    }
+  }
+
+  function publishScene(previous: SceneBinding, next: SceneBinding, changingPack: boolean): void {
+    next.validateResources();
+    const namespace = 'highlight:' + generation;
+    const { backend: renderer } = active();
+    const nextHighlights = createHighlights(renderer, next.snapshot, next.world, namespace, debug);
+    check(scene === previous, 'Scene changed during preparation');
+    const replacingSnapshot = previous.snapshot !== next.snapshot;
+    check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
+    mutate(() => {
+      if (replacingSnapshot) {
+        borrowed.add(next.snapshot);
+        borrowed.delete(previous.snapshot);
+      }
+      scene = next;
+      if (changingPack) {
+        shownShape = -1;
+        previews!.clear();
+        previewsDirty = true;
+      } else if (replacingSnapshot) {
+        discardPresentation();
+        resetDetail = true;
+        fit = fit?.automatic ? autoFit(next.bounds) : null;
+      }
+      highlights!.dispose();
+      highlights = nextHighlights;
+      previous.release(renderer);
+      if (changingPack) {
+        for (const id of previous.world.templates.keys()) {
+          renderer.setTemplate(id, null);
+        }
+        registerPack(renderer, next.world);
+      }
+      next.install(renderer);
+      if (fit?.bounds && confirmSurfaceSize()) {
+        applyFit();
+      }
+      invalidate();
+      if (replacingSnapshot) {
+        controller!.setScene(next.snapshot);
+      } else {
+        highlights.sync(controller!.getHighlights());
+      }
+    });
+  }
+
+  function close(): void {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    loop.dispose();
+    frameQueued = false;
+    deferredSurfaceFrame = false;
+    lifecycle.abort();
+    surfaceSize = undefined;
+    resolution?.removeEventListener('change', watchResolution);
+    resolution = undefined;
+    input?.dispose();
+    input = undefined;
+    accessibility?.dispose();
+    accessibility = undefined;
+    unsubscribe?.();
+    unsubscribe = undefined;
+    clearListeners?.();
+    clearListeners = undefined;
+    previews = undefined;
+    highlights = undefined;
+    if (scene) {
+      borrowed.delete(scene.snapshot);
+      scene = null;
+    }
+    controller = null;
+    const attached = attachment;
+    attachment = undefined;
+    if (attached) {
+      mounted.delete(attached.container);
+      attached.surface.remove();
+    }
+    onFrame = undefined;
+    motion = null;
+    view = null;
+    fit = null;
+    resizeAnchor = null;
+    chunks.length = drawIds.length = 0;
+    delete submission.views;
+    const renderer = backend;
+    terminalError = renderer?.error ?? null;
+    backend = null;
+    renderer?.dispose();
+  }
+
+  let terminalError: Error | null = null;
+  const interaction: EngineInteraction = {
+    get selection() {
+      return controller?.selection ?? [];
+    },
+    get hoveredId() {
+      return controller?.hoveredId ?? null;
+    },
+    get focusedId() {
+      return controller?.focusedId ?? null;
+    },
+    getTarget(id) {
+      return controller?.getTarget(id) ?? null;
+    },
+    select(id, mode, source) {
+      active();
+      controller!.select(id, mode, source);
+    },
+    clearSelection(source) {
+      active();
+      controller!.clearSelection(source);
+    },
+    setHover(id, source) {
+      active();
+      controller!.setHover(id, source);
+    },
+    setFocus(id, source) {
+      active();
+      controller!.setFocus(id, source);
+    },
+    sync(state) {
+      active();
+      controller!.sync(state);
+    },
+    subscribe(listener) {
+      active();
+      return controller!.subscribe(listener);
+    },
+  };
+
+  const engine: Engine = {
+    interaction,
+    get specimens() {
+      return scene?.world.specimens ?? [];
+    },
+    setScene(next, sceneOptions) {
+      const { scene: current } = active();
+      if (next === current.snapshot && sceneOptions === undefined) {
+        return;
+      }
+      check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
+      const prepared = prepareScene(
+        next,
+        current.world,
+        'scene:' + ++generation,
+        sceneOptions?.containerAccents,
+      );
+      publishScene(current, prepared, false);
+    },
+    patchAttribute(id, key, value) {
+      const { scene: current, backend: renderer } = active();
+      return mutate(() => {
+        const { patch, reshaped, visualChanged } = current.patch(renderer, id, key, value);
+        if (reshaped.length > 0) {
+          if (shown && presented.mode === 'isometric' && reshaped.includes(sample.detail)) {
+            shapeRevision++;
+          }
+          highlights!.patch(id);
+        }
+        if (visualChanged) {
+          invalidate();
+        }
+        return patch;
+      });
+    },
+    setWorldPack(pack) {
+      const { scene: current } = active();
+      const world = compileWorldPack(pack);
+      publishScene(
+        current,
+        prepareScene(current.snapshot, world, 'scene:' + ++generation, current.accents),
+        true,
+      );
+    },
+    setViewMode(mode) {
+      active();
+      if (mode === 'isometric' && fit?.bounds) {
+        validateIsometricFitBounds(fit.bounds);
+      }
+      const previousMode = camera.mode;
+      camera.setViewMode(mode);
+      if (camera.mode !== previousMode) {
+        resizeAnchor = null;
+      }
+    },
+    setTheme(next, mono = false) {
+      active();
+      checkTheme(next, mono);
+      if (next !== theme || mono !== monochrome) {
+        theme = next;
+        monochrome = mono;
+        invalidate();
+      }
+    },
+    setReducedMotion(value) {
+      active();
+      checkMotion(value);
+      reducedMotion = value;
+      applyMotion();
+    },
+    panBy,
+    zoomAt,
+    flyTo(pose, durationMs) {
+      active();
+      const { centerU, centerV, zoom } = pose;
+      active();
+      camera.flyTo({ centerU, centerV, zoom }, durationMs);
+      fit = null;
+      resizeAnchor = null;
+    },
+    fitBounds(bounds, options) {
+      active();
+      requestFit(bounds, readFitOptions(options));
+    },
+    flyToEntity(id, options) {
+      active();
+      if (!controller!.getTarget(id)) {
+        return false;
+      }
+      const settings = readFitOptions(options);
+      active();
+      const target = controller!.getTarget(id);
+      if (!target) {
+        return false;
+      }
+      requestFit(target.bounds, settings);
+      return true;
+    },
+    project(u, v, z, out) {
+      return camera.project(u, v, z, out);
+    },
+    setPreviews(views) {
+      active();
+      const next = copySpecimenPreviews(views);
+      const { scene: current } = active();
+      mutate(() => {
+        previews!.set(next, current.world, debug);
+        previewsDirty = true;
+        invalidate();
+      });
+    },
+    setDebug(flags) {
+      active();
+      const next = copyDebugFlags(flags);
+      active();
+      mutate(() => {
+        highlights!.setDebug(next);
+        previews!.setDebug(next);
+        debug = next;
+        invalidate();
+      });
+    },
+    getStats() {
+      const state = backend?.state ?? 'disposed';
+      return Object.freeze({
+        ...sample,
+        backend: 'webgl2',
+        state,
+        error: backend?.error ?? terminalError,
+        gpuRenderer: backend?.gpuRenderer ?? null,
+        idle: state === 'ready' && !frameQueued && !deferredSurfaceFrame && !preparing,
+      });
+    },
+    dispose() {
+      if (!disposed) {
+        try {
+          // A resource failure can be queued while a scene observer requests
+          // disposal. Publish that state while its diagnostics are current.
+          flushStateNotification();
+        } finally {
+          close();
+        }
+      }
+    },
+  };
+
+  // Preparation can read host-supplied iterators. Check both owners again
+  // before acquiring either one.
+  check(!mounted.has(container), 'Container already has a mounted engine');
+  check(!borrowed.has(snapshot), 'Scene is already mounted');
+  attachment = { container, surface };
+  mounted.add(container);
+  borrowed.add(snapshot);
+  try {
+    backend = createOwnedWebGL2Backend(canvas, { invalidate, onStateChange: notifyState });
+    previews = createPreviews(backend);
+    highlights = createHighlights(backend, snapshot, scene.world, 'highlight:0', debug);
+    registerPack(backend, scene.world);
+    scene.install(backend);
+    highlights.sync(controller.getHighlights());
+    unsubscribe = subscribeHighlightChanges(controller, (changes) =>
+      mutate(() => {
+        if (changes) {
+          highlights?.apply(changes);
+        } else {
+          highlights?.sync(controller!.getHighlights());
+        }
+      }),
+    );
+    container.append(surface);
+    accessibility = attachAccessibility(surface, {
+      ...options.accessibility,
+      controller,
+      camera,
+    });
+    surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
+    input = attachRuntimeInput(
+      surface,
+      {
+        get widthCss() {
+          return camera.widthCss;
+        },
+        get heightCss() {
+          return camera.heightCss;
+        },
+        get zoom() {
+          return camera.zoom;
+        },
+        panBy,
+        zoomAt,
+      },
+      {
+        controller,
+        size: surfaceSize.readSize,
+        scale: surfaceSize.readInputScale,
+        zoomAt: zoomFromPointer,
+        view: presentedView,
+        blocked: (x, y) => previews!.contains(x, y),
+        canPick,
+        resolveHover: (xCss, yCss, needsHit) =>
+          pickScene(scene!, presented, xCss, yCss, sample.detail, needsHit),
+        resolve: (xCss, yCss) =>
+          pick({
+            snapshot: scene!.snapshot,
+            index: scene!.index,
+            world: scene!.world,
+            detail: sample.detail,
+            camera: presented,
+            xCss,
+            yCss,
+          }),
+      },
+    );
+    motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });
+    applyMotion();
+    watchResolution();
+  } catch (error) {
+    close();
+    throw error;
+  }
+  published = true;
+  return engine;
+}

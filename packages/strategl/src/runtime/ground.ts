@@ -1,0 +1,327 @@
+import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
+import { boundary } from '../layout/grid.js';
+import type { Point } from '../layout/model.js';
+import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
+import type { PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
+import type { CameraView } from '../viewport/camera.js';
+import type { CompiledWorldPack, WorldFieldStyle } from '../world/types.js';
+import { appendObjectDecor, objectDecorBatches, objectDecorRadius } from './lines.js';
+
+const noDirection: Point = { u: 0, v: 0 };
+const largestPitch = Number.MAX_VALUE;
+
+function direction(a: Point, b: Point): Point {
+  return { u: b.u - a.u, v: b.v - a.v };
+}
+
+function appendSection(
+  out: number[],
+  origin: Float64Array,
+  start: Point,
+  end: Point,
+  incoming: Point,
+  outgoing: Point,
+  distance: number,
+  t0: number,
+  t1: number,
+): void {
+  out.push(
+    start.u - origin[0]!,
+    start.v - origin[1]!,
+    0,
+    end.u - origin[0]!,
+    end.v - origin[1]!,
+    0,
+    incoming.u,
+    incoming.v,
+    0,
+    outgoing.u,
+    outgoing.v,
+    0,
+    distance,
+    t0,
+    t1,
+  );
+}
+
+function appendPaths(
+  out: number[],
+  origin: Float64Array,
+  sections: SectionColumns,
+  spans: PathSpanColumns,
+): void {
+  const { offsets, startU, startV, endU, endV, distance } = spans;
+  const spanDirection = (i: number): Point => ({
+    u: endU[i]! - startU[i]!,
+    v: endV[i]! - startV[i]!,
+  });
+  for (let row = 0; row < sections.spanIndex.length; row++) {
+    const path = sections.pathIndex[row]!;
+    const i = sections.spanIndex[row]!;
+    const first = offsets[path]!;
+    const last = offsets[path + 1]! - 1;
+    const closed = startU[first] === endU[last] && startV[first] === endV[last];
+    appendSection(
+      out,
+      origin,
+      { u: startU[i]!, v: startV[i]! },
+      { u: endU[i]!, v: endV[i]! },
+      i > first ? spanDirection(i - 1) : closed ? spanDirection(last) : noDirection,
+      i < last ? spanDirection(i + 1) : closed ? spanDirection(first) : noDirection,
+      distance[i]!,
+      sections.t0[row]!,
+      sections.t1[row]!,
+    );
+  }
+}
+
+interface GroundRect {
+  readonly minU: number;
+  readonly minV: number;
+  readonly maxU: number;
+  readonly maxV: number;
+}
+
+function groundRects(
+  origin: Point,
+  chunk: Chunk,
+  fragment: PackedFragment,
+): { rect: GroundRect; clip: GroundRect } {
+  const rect = {
+    minU: fragment.u,
+    minV: fragment.v,
+    maxU: fragment.u + fragment.spanU,
+    maxV: fragment.v + fragment.spanV,
+  };
+  const clip = {
+    minU: Math.max(rect.minU, chunk.origin[0]!),
+    minV: Math.max(rect.minV, chunk.origin[1]!),
+    maxU: Math.min(rect.maxU, boundary(origin.u, chunk.cellU + 1)),
+    maxV: Math.min(rect.maxV, boundary(origin.v, chunk.cellV + 1)),
+  };
+  return { rect, clip };
+}
+
+export function appendFragmentPerimeter(
+  out: number[],
+  origin: Point,
+  chunk: Chunk,
+  fragment: PackedFragment,
+): void {
+  const { rect, clip } = groundRects(origin, chunk, fragment);
+  appendPerimeter(out, chunk.origin, rect, clip);
+}
+
+function appendPerimeter(
+  out: number[],
+  origin: Float64Array,
+  rect: GroundRect,
+  clip: GroundRect,
+): void {
+  const corners: readonly Point[] = [
+    { u: rect.minU, v: rect.minV },
+    { u: rect.maxU, v: rect.minV },
+    { u: rect.maxU, v: rect.maxV },
+    { u: rect.minU, v: rect.maxV },
+  ];
+  const spanU = rect.maxU - rect.minU;
+  const spanV = rect.maxV - rect.minV;
+  const edges = [
+    [clip.minV === rect.minV, clip.minU - rect.minU, clip.maxU - rect.minU, spanU],
+    [clip.maxU === rect.maxU, clip.minV - rect.minV, clip.maxV - rect.minV, spanV],
+    [clip.maxV === rect.maxV, rect.maxU - clip.maxU, rect.maxU - clip.minU, spanU],
+    [clip.minU === rect.minU, rect.maxV - clip.maxV, rect.maxV - clip.minV, spanV],
+  ] as const;
+  let distance = 0;
+  for (let i = 0; i < edges.length; i++) {
+    const [ownsEdge, from, to, length] = edges[i]!;
+    if (ownsEdge) {
+      const start = corners[i]!;
+      const end = corners[(i + 1) % 4]!;
+      appendSection(
+        out,
+        origin,
+        start,
+        end,
+        direction(corners[(i + 3) % 4]!, start),
+        direction(end, corners[(i + 2) % 4]!),
+        distance,
+        from / length,
+        to / length,
+      );
+    }
+    distance += length;
+  }
+}
+
+function appendGuides(
+  out: number[],
+  origin: Float64Array,
+  rect: GroundRect,
+  clip: GroundRect,
+): void {
+  const spanU = rect.maxU - rect.minU;
+  const spanV = rect.maxV - rect.minV;
+  const v0 = (clip.minV - rect.minV) / spanV;
+  const v1 = (clip.maxV - rect.minV) / spanV;
+  const u0 = (clip.minU - rect.minU) / spanU;
+  const u1 = (clip.maxU - rect.minU) / spanU;
+  // Keep the grid aligned to the fragment's origin. The half-open chunk
+  // interval gives a guide on a shared boundary to one chunk only.
+  let previous = rect.minU;
+  for (let i = Math.max(1, Math.ceil(clip.minU - rect.minU)); i < clip.maxU - rect.minU; i++) {
+    const u = rect.minU + i;
+    if (u > previous && u >= clip.minU && u < clip.maxU) {
+      appendSection(
+        out,
+        origin,
+        { u, v: rect.minV },
+        { u, v: rect.maxV },
+        noDirection,
+        noDirection,
+        0,
+        v0,
+        v1,
+      );
+      previous = u;
+    }
+  }
+  previous = rect.minV;
+  for (let i = Math.max(1, Math.ceil(clip.minV - rect.minV)); i < clip.maxV - rect.minV; i++) {
+    const v = rect.minV + i;
+    if (v > previous && v >= clip.minV && v < clip.maxV) {
+      appendSection(
+        out,
+        origin,
+        { u: rect.minU, v },
+        { u: rect.maxU, v },
+        noDirection,
+        noDirection,
+        0,
+        u0,
+        u1,
+      );
+      previous = v;
+    }
+  }
+}
+
+/** Shared Pass 1 geometry for both projections and all object detail levels. */
+export function prepareGround(
+  snapshot: SceneSnapshot,
+  chunk: Chunk,
+  world: CompiledWorldPack,
+): RenderChunk {
+  const originU = chunk.origin[0]!;
+  const originV = chunk.origin[1]!;
+  const style = world.fieldStyle({ mode: 'isometric', cellPitchCss: largestPitch });
+  const hairline =
+    style.hairline ?? world.fieldStyle({ mode: 'plan', cellPitchCss: largestPitch }).hairline;
+  const { ground } = chunk;
+  const rectangles = new Float32Array(ground.fragmentIndex.length * 4);
+  const perimeter: number[] = [];
+  const guides: number[] = [];
+  for (let row = 0; row < ground.fragmentIndex.length; row++) {
+    const fragment = snapshot.fragments[ground.fragmentIndex[row]!]!;
+    const { rect, clip } = groundRects(snapshot.origin, chunk, fragment);
+    const i = row * 4;
+    rectangles[i] = ground.minU[row]!;
+    rectangles[i + 1] = ground.minV[row]!;
+    rectangles[i + 2] = ground.maxU[row]! - ground.minU[row]!;
+    rectangles[i + 3] = ground.maxV[row]! - ground.minV[row]!;
+    appendPerimeter(perimeter, chunk.origin, rect, clip);
+    if (hairline) {
+      appendGuides(guides, chunk.origin, rect, clip);
+    }
+  }
+  const corridors: number[] = [];
+  const edges: number[] = [];
+  appendPaths(corridors, chunk.origin, chunk.corridors, snapshot.corridorSpans);
+  appendPaths(edges, chunk.origin, chunk.edges, snapshot.edgeSpans);
+  const polylines: PolylineBatch[] = [];
+  const append = (rows: number[], color: PolylineBatch['color'], width: number): void => {
+    if (rows.length) {
+      polylines.push({ segments: new Float64Array(rows), color, width, widthUnit: 'css' });
+    }
+  };
+  if (hairline) {
+    append(guides, 'hairline', hairline.widthCss);
+  }
+  append(perimeter, 'outline', style.outline.widthCss);
+  append(corridors, 'outline', style.outline.widthCss);
+  append(edges, 'contact', style.contact.widthCss);
+  return {
+    originU,
+    originV,
+    geometryRevision: chunk.geometryRevision,
+    ground: rectangles.length ? [{ rectangles, color: 'field' }] : [],
+    polylines,
+  };
+}
+
+/**
+ * The ordinary Full-detail footprint and contact rings use physical snapshot
+ * ports. These horizontal strokes are shared: the plan shader ignores Z.
+ */
+export function prepareDecorations(
+  snapshot: SceneSnapshot,
+  chunk: Chunk,
+  world: CompiledWorldPack,
+  first: number,
+  end: number,
+  portTops: Float64Array,
+): RenderOverlay {
+  const field = world.fieldStyle({ mode: 'isometric' });
+  const out = { outline: [], contact: [] };
+  let offset = 0;
+  for (const kind of ['nodes', 'landmarks'] as const) {
+    const columns = chunk[kind];
+    const last = Math.min(end - offset, columns.entityIndex.length);
+    for (let row = Math.max(0, first - offset); row < last; row++) {
+      const u = columns.u[row]!;
+      const v = columns.v[row]!;
+      const z = columns.baseZ[row]!;
+      const spanU = columns.spanU[row]!;
+      const spanV = columns.spanV[row]!;
+      const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
+      let top = z;
+      for (const port of ports) {
+        top = Math.max(top, z + port.z);
+      }
+      portTops[offset + row] = top;
+      appendObjectDecor(
+        out,
+        {
+          u,
+          v,
+          z,
+          footprint: [spanU, spanV],
+          ports,
+        },
+        'isometric',
+        field.contact.radiusWorld,
+        true,
+      );
+    }
+    offset += columns.entityIndex.length;
+  }
+  return { revision: 0, polylines: objectDecorBatches(out, field) };
+}
+
+/** Conservative screen-space reach outside a chunk's structural bounds. */
+export function strokeMarginCss(
+  style: WorldFieldStyle,
+  camera: CameraView,
+  widthPx: number,
+  heightPx: number,
+): number {
+  const aa = Math.hypot(camera.widthCss / widthPx, camera.heightCss / heightPx);
+  const halfWidth =
+    Math.max(4, style.outline.widthCss, style.contact.widthCss, style.hairline?.widthCss ?? 0) / 2;
+  // For orthogonal world paths the projected turn's half-angle tangent is
+  // at most 2. Bevel joins and the AA extension fit an axis-aligned margin
+  // of 3 radii plus one extra AA pixel, where the radius includes AA.
+  const stroke = 3 * halfWidth + 4 * aa;
+  const projection = camera.mode === 'plan' ? camera.zoom : camera.zoom / Math.SQRT2;
+  return stroke + projection * objectDecorRadius(style.contact.radiusWorld);
+}

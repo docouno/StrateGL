@@ -1,17 +1,29 @@
-import type { RenderBackend, RenderBackendState, ResourceId } from './backend.js';
+import { check } from '../guards.js';
+import type {
+  RenderBackend,
+  RenderBackendState,
+  RenderOverlay,
+  RenderRect,
+  RenderView,
+  ResourceId,
+} from './backend.js';
 import {
   type AtlasData,
   type ChunkData,
-  type OverlayData,
   type TemplateData,
+  applyInstancePatches,
   checkColor,
   checkLines,
   checkRevision,
   chunkBounds,
   prepareAtlas,
-  prepareChunk,
   prepareTemplate,
-  replaceAttributes,
+  readChunk,
+  readFrame,
+  readInstancePatches,
+  readPolylines,
+  validateChunk,
+  validateInstancePatches,
 } from './descriptors.js';
 import { WebGLRenderer } from './webgl-renderer.js';
 import { WebGL2Error } from './webgl-resources.js';
@@ -20,6 +32,20 @@ type Canvas = typeof globalThis extends { HTMLCanvasElement: { prototype: infer 
 
 export interface WebGL2Backend extends RenderBackend {
   readonly error: WebGL2Error | null;
+  readonly gpuRenderer: string | null;
+  /** Uploads accumulated through the last successful draw. */
+  readonly chunkUploads: number;
+  readonly previewChunkUploads: number;
+  readonly attributeUploadBytes: number;
+}
+
+export interface OwnedWebGL2Backend extends WebGL2Backend {
+  readonly contextLost: boolean;
+  resizeDrawingBuffer(
+    widthPx: number,
+    heightPx: number,
+    out: { width: number; height: number },
+  ): void;
 }
 
 export interface WebGL2BackendOptions {
@@ -31,6 +57,48 @@ export function createWebGL2Backend(
   canvas: Canvas,
   options: WebGL2BackendOptions = {},
 ): WebGL2Backend {
+  return createBackend(canvas, options, false);
+}
+
+export function createOwnedWebGL2Backend(
+  canvas: Canvas,
+  options: WebGL2BackendOptions,
+): OwnedWebGL2Backend {
+  return createBackend(canvas, options, true);
+}
+
+type RegisteredChunk = ChunkData & { readonly preview: boolean; view?: number };
+
+function checkRect(rect: RenderRect): void {
+  if (
+    !Number.isFinite(rect.x) ||
+    !Number.isFinite(rect.y) ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    !Number.isFinite(rect.x + rect.width) ||
+    !Number.isFinite(rect.y + rect.height) ||
+    rect.width < 0 ||
+    rect.height < 0
+  ) {
+    throw new RangeError('Invalid subview rectangle');
+  }
+}
+
+function rendererName(gl: WebGL2RenderingContext): string | null {
+  try {
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    const name: unknown = info && gl.getParameter(info.UNMASKED_RENDERER_WEBGL);
+    return typeof name === 'string' ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+function createBackend(
+  canvas: Canvas,
+  options: WebGL2BackendOptions,
+  ownsContext: boolean,
+): OwnedWebGL2Backend {
   let gl: WebGL2RenderingContext | null;
   try {
     gl = canvas.getContext('webgl2', {
@@ -47,14 +115,22 @@ export function createWebGL2Backend(
   const context = gl;
   let state: RenderBackendState = context.isContextLost() ? 'lost' : 'pending';
   let error: WebGL2Error | null = null;
+  let gpuRenderer: string | null = null;
   let renderer: WebGLRenderer | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
-  let frameNumber = 0;
+  let viewNumber = 0;
   let epoch = 0;
   let atlas: AtlasData | null = null;
+  let pendingChunkUploads = 0;
+  let pendingPreviewUploads = 0;
+  let chunkUploads = 0;
+  let previewChunkUploads = 0;
+  let attributeUploadBytes = 0;
+  let maxWidth = 0;
+  let maxHeight = 0;
   const templates = new Map<ResourceId, TemplateData>();
-  const chunks = new Map<ResourceId, ChunkData & { frame?: number }>();
-  const overlays = new Map<ResourceId, OverlayData>();
+  const chunks = new Map<ResourceId, RegisteredChunk>();
+  const overlays = new Map<ResourceId, RenderOverlay>();
 
   function transition(next: RenderBackendState): void {
     if (next !== state) {
@@ -75,6 +151,18 @@ export function createWebGL2Backend(
     cancelPoll();
     renderer?.dispose();
     renderer = null;
+    gpuRenderer = null;
+    pendingChunkUploads = pendingPreviewUploads = 0;
+  }
+
+  function uploadChunk(active: WebGLRenderer, id: ResourceId, chunk: RegisteredChunk): void {
+    if (active.setChunk(id, chunk)) {
+      if (chunk.preview) {
+        pendingPreviewUploads++;
+      } else {
+        pendingChunkUploads++;
+      }
+    }
   }
 
   function clearDescriptors(): void {
@@ -85,7 +173,7 @@ export function createWebGL2Backend(
   }
 
   function fail(cause: unknown): void {
-    if (context.isContextLost()) {
+    if (!canUpdate() || context.isContextLost()) {
       return;
     }
     releaseRenderer();
@@ -110,7 +198,7 @@ export function createWebGL2Backend(
         }
       }
       completionEnum = context.getExtension('KHR_parallel_shader_compile')?.COMPLETION_STATUS_KHR;
-      generation = new WebGLRenderer(context);
+      generation = new WebGLRenderer(context, ownsContext);
       renderer = generation;
     } catch (cause) {
       // Keep factory callbacks asynchronous even when allocation fails.
@@ -137,12 +225,21 @@ export function createWebGL2Backend(
           return;
         }
         generation.finish();
+        if (ownsContext) {
+          const viewport: Int32Array = context.getParameter(
+            context.MAX_VIEWPORT_DIMS,
+          ) as Int32Array;
+          const texture = context.getParameter(context.MAX_TEXTURE_SIZE) as number;
+          const depth = context.getParameter(context.MAX_RENDERBUFFER_SIZE) as number;
+          maxWidth = Math.min(viewport[0]!, texture, depth);
+          maxHeight = Math.min(viewport[1]!, texture, depth);
+        }
         generation.setAtlas(atlas);
         for (const [id, template] of templates) {
           generation.setTemplate(id, template);
         }
         for (const [id, chunk] of chunks) {
-          generation.setChunk(id, chunk);
+          uploadChunk(generation, id, chunk);
         }
         for (const [id, overlay] of overlays) {
           generation.setOverlay(id, overlay);
@@ -152,9 +249,13 @@ export function createWebGL2Backend(
         return;
       }
       if (!context.isContextLost()) {
-        transition('ready');
-        if (renderer === generation && !context.isContextLost()) {
-          options.invalidate?.();
+        gpuRenderer = rendererName(context);
+        try {
+          transition('ready');
+        } finally {
+          if (renderer === generation && !context.isContextLost()) {
+            options.invalidate?.();
+          }
         }
       }
     }
@@ -173,8 +274,11 @@ export function createWebGL2Backend(
 
   function onRestored(): void {
     if (state === 'lost' && !context.isContextLost()) {
-      transition('pending');
-      start();
+      try {
+        transition('pending');
+      } finally {
+        start();
+      }
     }
   }
 
@@ -192,16 +296,66 @@ export function createWebGL2Backend(
     }
   }
 
+  function checkView(view: RenderView): void {
+    checkColor(view.background);
+    if (view.palette) {
+      const { accent, field, outline, contact, hairline } = view.palette;
+      checkColor(accent);
+      checkColor(field);
+      checkColor(outline);
+      checkColor(contact);
+      if (hairline !== null) {
+        checkColor(hairline);
+      }
+    }
+    viewNumber++;
+    for (let i = 0; i < view.chunks.length; i++) {
+      const id = view.chunks[i]!;
+      const chunk = chunks.get(id);
+      if (!chunk || chunk.view === viewNumber) {
+        throw new RangeError(`Unknown or duplicate view chunk: ${id}`);
+      }
+      chunk.view = viewNumber;
+    }
+  }
+
   canvas.addEventListener('webglcontextlost', onLost);
   canvas.addEventListener('webglcontextrestored', onRestored);
   start();
 
   return {
+    get contextLost() {
+      return context.isContextLost();
+    },
+    resizeDrawingBuffer(widthPx, heightPx, out) {
+      const width = Math.min(maxWidth, widthPx);
+      const height = Math.min(maxHeight, heightPx);
+      if (canvas.width !== width) {
+        canvas.width = width;
+      }
+      if (canvas.height !== height) {
+        canvas.height = height;
+      }
+      out.width = context.drawingBufferWidth;
+      out.height = context.drawingBufferHeight;
+    },
     get state() {
       return state;
     },
     get error() {
       return error;
+    },
+    get gpuRenderer() {
+      return gpuRenderer;
+    },
+    get chunkUploads() {
+      return chunkUploads;
+    },
+    get previewChunkUploads() {
+      return previewChunkUploads;
+    },
+    get attributeUploadBytes() {
+      return attributeUploadBytes;
     },
 
     setTemplate(id, source) {
@@ -209,6 +363,9 @@ export function createWebGL2Backend(
         return;
       }
       const template = source && prepareTemplate(source);
+      if (!canUpdate()) {
+        return;
+      }
       const bounds = new Map<ChunkData, ChunkData['bounds']>();
       if (templates.has(id)) {
         for (const chunk of chunks.values()) {
@@ -236,10 +393,21 @@ export function createWebGL2Backend(
         return;
       }
       const next = source && prepareAtlas(source);
+      if (!canUpdate()) {
+        return;
+      }
       for (const chunk of chunks.values()) {
-        for (const batch of chunk.source.volumes ?? []) {
-          if (!next?.uvRegions.has(batch.material)) {
-            throw new RangeError(`Material is still in use: ${batch.material}`);
+        for (const { material } of chunk.source.volumes ?? []) {
+          if (typeof material === 'string') {
+            if (!next?.uvRegions.has(material)) {
+              throw new RangeError(`Material is still in use: ${material}`);
+            }
+          } else {
+            for (const id of material) {
+              if (!next?.uvRegions.has(id)) {
+                throw new RangeError(`Material is still in use: ${id}`);
+              }
+            }
           }
         }
       }
@@ -247,11 +415,10 @@ export function createWebGL2Backend(
       updateGpu((active) => active.setAtlas(next));
     },
 
-    setChunk(id, source) {
+    setChunk(id, source, registration) {
       if (!canUpdate()) {
         return;
       }
-      const previous = chunks.get(id);
       if (!source) {
         if (chunks.delete(id)) {
           const hadOverlay = overlays.delete(id);
@@ -264,19 +431,45 @@ export function createWebGL2Backend(
         }
         return;
       }
-      checkRevision(source.geometryRevision);
-      checkRevision(source.attributeRevision);
-      if (previous && previous.source.geometryRevision === source.geometryRevision) {
-        if (source.attributeRevision === previous.source.attributeRevision) {
-          return;
-        }
-        previous.source = replaceAttributes(previous.source, source);
-        updateGpu((active) => active.updateChunkAttributes(id, previous));
-      } else {
-        const chunk = prepareChunk(source, templates, atlas);
-        chunks.set(id, chunk);
-        updateGpu((active) => active.setChunk(id, chunk));
+      const { geometryRevision } = source;
+      const preview = registration?.preview;
+      if (!canUpdate()) {
+        return;
       }
+      checkRevision(geometryRevision);
+      check(preview === undefined || typeof preview === 'boolean', 'Invalid preview flag');
+      if (chunks.get(id)?.source.geometryRevision === geometryRevision) {
+        return;
+      }
+      const prepared = readChunk(source, geometryRevision);
+      const previous = chunks.get(id);
+      if (!canUpdate() || previous?.source.geometryRevision === geometryRevision) {
+        return;
+      }
+      const chunk = {
+        source: prepared,
+        bounds: validateChunk(prepared, templates, atlas),
+        preview: preview ?? previous?.preview ?? false,
+      };
+      chunks.set(id, chunk);
+      updateGpu((active) => uploadChunk(active, id, chunk));
+    },
+
+    patchInstances(id, updates) {
+      if (!canUpdate()) {
+        return;
+      }
+      const ranges = readInstancePatches(updates);
+      if (!canUpdate() || ranges.length === 0) {
+        return;
+      }
+      const owner = chunks.get(id);
+      if (!owner) {
+        throw new RangeError(`Unknown instance chunk: ${id}`);
+      }
+      validateInstancePatches(owner.source, ranges, templates, atlas);
+      applyInstancePatches(owner.source, ranges);
+      updateGpu((active) => active.patchInstances(id, owner.source, ranges));
     },
 
     setOverlay(id, overlay) {
@@ -289,24 +482,34 @@ export function createWebGL2Backend(
         }
         return;
       }
-      const owner = chunks.get(id);
-      if (!owner) {
-        throw new RangeError(`Unknown overlay chunk: ${id}`);
-      }
-      checkRevision(overlay.revision);
-      if (overlay.revision === overlays.get(id)?.revision) {
+      const { revision, dynamic } = overlay;
+      checkRevision(revision);
+      check(dynamic === undefined || typeof dynamic === 'boolean', 'Invalid overlay usage');
+      const polylines = readPolylines(overlay.polylines);
+      checkLines(polylines);
+      if (!canUpdate()) {
         return;
       }
-      const { originU, originV } = owner.source;
-      checkLines(overlay.polylines, owner.source);
-      // An existing overlay stays in the chart in which its geometry was registered.
-      const data: OverlayData = { ...overlay, originU, originV };
+      if (!chunks.has(id)) {
+        throw new RangeError(`Unknown overlay chunk: ${id}`);
+      }
+      if (revision === overlays.get(id)?.revision) {
+        return;
+      }
+      const data = { revision, polylines, ...(dynamic === undefined ? {} : { dynamic }) };
       overlays.set(id, data);
       updateGpu((active) => active.setOverlay(id, data));
     },
 
-    draw(frame) {
+    draw(input) {
       if (state !== 'ready' || !renderer || context.isContextLost()) {
+        return false;
+      }
+      // The engine supplies its own reusable frame. Standalone callers can
+      // execute callbacks while their frame and view properties are read.
+      const frame = ownsContext ? input : readFrame(input);
+      const active = renderer;
+      if (state !== 'ready' || !active || context.isContextLost()) {
         return false;
       }
       const { widthPx, heightPx, camera } = frame;
@@ -316,19 +519,28 @@ export function createWebGL2Backend(
       if (widthPx !== context.drawingBufferWidth || heightPx !== context.drawingBufferHeight) {
         throw new RangeError('Frame pixel dimensions must match the canvas drawing buffer');
       }
-      checkColor(frame.background);
-      frameNumber++;
-      for (let i = 0; i < frame.chunks.length; i++) {
-        const id = frame.chunks[i]!;
-        const chunk = chunks.get(id);
-        if (!chunk || chunk.frame === frameNumber) {
-          throw new RangeError(`Unknown or duplicate frame chunk: ${id}`);
+      checkView(frame);
+      const views = frame.views;
+      if (views) {
+        for (let i = 0; i < views.length; i++) {
+          const view = views[i]!;
+          checkRect(view.rectCss);
+          if (view.clipCss) {
+            checkRect(view.clipCss);
+          }
+          checkView(view);
         }
-        chunk.frame = frameNumber;
       }
       try {
-        renderer.draw(frame, chunks);
-        return !context.isContextLost();
+        active.draw(frame, chunks);
+        if (renderer !== active || context.isContextLost()) {
+          return false;
+        }
+        chunkUploads = pendingChunkUploads;
+        previewChunkUploads = pendingPreviewUploads;
+        attributeUploadBytes = active.attributeUploadBytes;
+        pendingChunkUploads = pendingPreviewUploads = active.attributeUploadBytes = 0;
+        return true;
       } catch (cause) {
         fail(cause);
         return false;
@@ -343,6 +555,9 @@ export function createWebGL2Backend(
       canvas.removeEventListener('webglcontextrestored', onRestored);
       releaseRenderer();
       clearDescriptors();
+      if (ownsContext && !context.isContextLost()) {
+        context.getExtension('WEBGL_lose_context')?.loseContext();
+      }
       transition('disposed');
     },
   };

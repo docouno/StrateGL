@@ -25,8 +25,8 @@ const cameraScratch: ReadCameraView = {
   widthCss: 0,
   heightCss: 0,
 };
-let sortScratch = new Uint32Array(0);
 let traversing = false;
+const sortBuffers: (Uint32Array | undefined)[] = [];
 
 function sortChunkIndices(result: number[], chunkCount: number, reentrant: boolean): void {
   const n = result.length;
@@ -51,25 +51,19 @@ function sortChunkIndices(result: number[], chunkCount: number, reentrant: boole
     }
     return;
   }
-  let buf: Uint32Array;
-  if (reentrant) {
-    buf = new Uint32Array(n);
-  } else {
-    if (sortScratch.length < n) {
-      let cap = Math.max(RADIX_SORT_THRESHOLD, sortScratch.length);
-      while (cap < n) {
-        cap *= 2;
-      }
-      sortScratch = new Uint32Array(cap);
-    }
-    buf = sortScratch.subarray(0, n);
-  }
+  const bucket = Math.ceil(Math.log2(n));
+  const scratch = reentrant
+    ? new Uint32Array(n)
+    : (sortBuffers[bucket] ??= new Uint32Array(2 ** bucket));
   for (let i = 0; i < n; i++) {
-    buf[i] = result[i]!;
+    scratch[i] = result[i]!;
   }
-  buf.sort();
+  // Sorting the retained typed array avoids allocating a view or JS sort
+  // storage on each query. A bucket keeps the sorted length below 2n.
+  scratch.fill(0xffffffff, n);
+  scratch.sort();
   for (let i = 0; i < n; i++) {
-    result[i] = buf[i]!;
+    result[i] = scratch[i]!;
   }
 }
 
@@ -115,8 +109,8 @@ export function queryFrustumChunks(
   );
 
   const result = out ?? [];
-  result.length = 0;
   if (tree.chunkCount === 0) {
+    result.length = 0;
     return result;
   }
   assertIndexAttached(tree);
@@ -126,6 +120,7 @@ export function queryFrustumChunks(
   const wasTraversing = traversing;
   traversing = true;
   try {
+    let count = 0;
     let level = levels.length - 1;
     const top = level;
     stack[2 * level] = level > 0 ? levels[level - 1]! : 0;
@@ -159,7 +154,7 @@ export function queryFrustumChunks(
       }
       const child = indices[node]!;
       if (level === 0) {
-        result.push(child);
+        result[count++] = child;
         assertIndexAttached(tree);
       } else {
         level--;
@@ -167,7 +162,9 @@ export function queryFrustumChunks(
         stack[2 * level + 1] = Math.min(child + SPATIAL_NODE_SIZE, levels[level]!);
       }
     }
+    result.length = count;
     sortChunkIndices(result, tree.chunkCount, wasTraversing);
+    assertIndexAttached(tree);
   } finally {
     traversing = wasTraversing;
   }

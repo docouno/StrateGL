@@ -13,9 +13,9 @@ import {
 import { checkAttribute, readAttribute } from './attributes.js';
 import { collectTableBuffers } from './columns.js';
 import type { Scalar } from './model.js';
-import type { Chunk, SceneSnapshot } from './snapshot.js';
+import { SNAPSHOT_VERSION, type Chunk, type SceneSnapshot } from './snapshot.js';
 import { decodeSpatialIndex, type SpatialIndex } from './spatial-index.js';
-import { hasValidOrigin } from './validate-snapshot.js';
+import { hasValidOrigin, readAttributeRevision } from './validate-snapshot.js';
 
 export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffer[] {
   check(isPlainObject(value), 'Expected a SceneSnapshot or SpatialIndex');
@@ -25,10 +25,12 @@ export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffe
   }
   const chunks = value.chunks;
   check(
-    value.schemaVersion === 1 && Array.isArray(chunks),
+    value.schemaVersion === SNAPSHOT_VERSION && Array.isArray(chunks),
     'Expected a SceneSnapshot or SpatialIndex',
   );
   const buffers = new Set<ArrayBuffer>();
+  collectTableBuffers(value.corridorSpans, 'pathSpan', buffers);
+  collectTableBuffers(value.edgeSpans, 'pathSpan', buffers);
   forEachDense(chunks, 'snapshot chunks', (raw) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     const origin = raw.origin;
@@ -67,6 +69,7 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     const chunk = raw as unknown as Chunk;
+    readAttributeRevision(chunk.attributeRevision);
     const origin = chunk.origin;
     if (!isTypedArray(origin, 'Float64Array')) {
       throw new RangeError('Invalid snapshot origin');
@@ -100,10 +103,14 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
 }
 
 export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
-  if (!isPlainObject(snapshot) || snapshot.schemaVersion !== 1) {
+  if (!isPlainObject(snapshot) || snapshot.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
   const addresses = buildSnapshotAddresses(snapshot);
+  const pathBuffers = new Set<ArrayBuffer>();
+  collectTableBuffers(snapshot.corridorSpans, 'pathSpan', pathBuffers);
+  collectTableBuffers(snapshot.edgeSpans, 'pathSpan', pathBuffers);
+  assertBuffersAttached([...pathBuffers], 'Cannot open a transferred snapshot');
   return {
     patchAttribute(id, key, value) {
       const address = addresses.get(id);
@@ -127,9 +134,12 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
       if (readAttribute(attrs, key) === value) {
         return null;
       }
-      if (chunk.attributeRevision === Number.MAX_SAFE_INTEGER) {
-        throw new Error('attributeRevision exhausted');
-      }
+      const { geometryRevision } = chunk;
+      const revision = Object.getOwnPropertyDescriptor(chunk, 'attributeRevision');
+      check(revision?.writable === true, 'Snapshot attributeRevision must be writable');
+      const current = readAttributeRevision(revision.value);
+      check(current < Number.MAX_SAFE_INTEGER, 'Snapshot attributeRevision exhausted');
+      const attributeRevision = current + 1;
       // Define an own data property even for keys such as "__proto__" after structured clone.
       Object.defineProperty(attrs, key, {
         value,
@@ -137,12 +147,12 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
         enumerable: true,
         configurable: true,
       });
-      (chunk as { attributeRevision: number }).attributeRevision++;
+      Object.defineProperty(chunk, 'attributeRevision', { value: attributeRevision });
       return {
         ...address,
         key,
-        geometryRevision: chunk.geometryRevision,
-        attributeRevision: chunk.attributeRevision,
+        geometryRevision,
+        attributeRevision,
       };
     },
   };

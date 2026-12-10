@@ -67,15 +67,13 @@ test('retains the geometry and attributes of 10,000 instances across camera fram
     for (let i = 0; i < attributes.length; i += 4) {
       attributes[i + 2] = 1;
     }
-    const edited = { ...lab.volume([], []), attributes };
-    backend.setChunk('0', { ...lab.chunk([edited]), attributeRevision: 1 });
+    backend.patchInstances('0', [{ batch: 0, offset: 0, attributes }]);
     backend.draw(frame);
     const changed = lab.image();
     const edits = trace.writes.slice();
     const allocations = trace.created.length + trace.deleted.length;
 
     lab.reset();
-    backend.setChunk('0', { ...lab.chunk([edited]), attributeRevision: 1 });
     backend.draw(lab.frame(camera, ['1']));
     backend.draw(frame);
     const reused = trace.writes.length;
@@ -507,7 +505,10 @@ test('rejects invalid resource changes before replacing active registrations', a
           geometryRevision: 1,
           volumes: [{ ...chunk.volumes![0]!, template: 'unknown' }],
         }),
-      () => backend.setChunk('known', { ...chunk, attributeRevision: 1, volumes: [] }),
+      () =>
+        backend.patchInstances('known', [
+          { batch: 1, offset: 0, attributes: new Float32Array([1, 0, 0, 0]) },
+        ]),
       () => backend.setOverlay('unknown', lab.line([])),
       () => backend.draw({ ...frame, chunks: ['known', 'known'] }),
     ].map((change) => {
@@ -520,16 +521,67 @@ test('rejects invalid resource changes before replacing active registrations', a
     });
     const mutationCalls =
       lab.trace.writes.length + lab.trace.created.length + lab.trace.deleted.length;
+    backend.setTemplate('unused', lab.box());
+    let staleTemplateRejected = false;
+    try {
+      backend.setChunk(
+        'stale',
+        { ...chunk, volumes: [{ ...chunk.volumes![0]!, template: 'unused' }] },
+        {
+          get preview() {
+            backend.setTemplate('unused', null);
+            return true;
+          },
+        },
+      );
+    } catch (error) {
+      staleTemplateRejected = error instanceof RangeError;
+    }
+    backend.setTemplate('batch-template', lab.box());
+    let batchReads = 0;
+    let nestedTemplateRejected = false;
+    const batch = chunk.volumes![0]!;
+    try {
+      backend.setChunk('stale-batch', {
+        ...chunk,
+        volumes: [
+          {
+            ...batch,
+            template: 'batch-template',
+            get attributes() {
+              if (++batchReads === 1) {
+                backend.setTemplate('batch-template', null);
+              }
+              return batch.attributes;
+            },
+          },
+        ],
+      });
+    } catch (error) {
+      nestedTemplateRejected = error instanceof RangeError;
+    }
     const drew = backend.draw(frame);
     const pixel = lab.pixel(64, 64);
     backend.setChunk('known', null);
     backend.setMaterialAtlas(null);
     backend.setTemplate('box', null);
-    return { rejected, mutationCalls, drew, pixel, state: backend.state };
+    return {
+      rejected,
+      mutationCalls,
+      staleTemplateRejected,
+      batchReads,
+      nestedTemplateRejected,
+      drew,
+      pixel,
+      state: backend.state,
+    };
   });
   expect(proof).toEqual({
     rejected: [true, true, true, true, true, true],
     mutationCalls: 0,
+    staleTemplateRejected: true,
+    batchReads: 1,
+    nestedTemplateRejected: true,
     drew: true,
     pixel: [255, 0, 0, 255],
     state: 'ready',

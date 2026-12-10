@@ -44,6 +44,7 @@ export interface HighlightState {
 
 export interface HighlightPatch {
   readonly targets: readonly HighlightTarget[];
+  readonly changes: readonly (HighlightTarget | string)[];
   readonly chunkKey: number;
   readonly chunkDelta: number;
 }
@@ -519,6 +520,7 @@ export function patchHighlights(
   }
 
   let merged: HighlightTarget[] | null = null;
+  const changes: (HighlightTarget | string)[] = [];
   const candidates = [
     prevHover !== nextHover ? prevHover : null,
     prevHover !== nextHover ? nextHover : null,
@@ -547,8 +549,10 @@ export function patchHighlights(
     const pos = lowerBoundHighlight(merged, index, slot);
     if (newMask === 0) {
       merged.splice(pos, 1);
+      changes.push(id);
     } else {
       const item = highlightFor(index, id, slot, newMask, false);
+      changes.push(item);
       if (oldMask !== 0) {
         merged[pos] = item;
       } else {
@@ -561,6 +565,7 @@ export function patchHighlights(
   }
   return {
     targets: merged.length === 0 ? EMPTY_HIGHLIGHTS : Object.freeze(merged),
+    changes,
     chunkKey,
     chunkDelta,
   };
