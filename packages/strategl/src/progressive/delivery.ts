@@ -23,6 +23,7 @@ import { cellStats, createGrid, gridHeight, support } from '../layout/summary-gr
 import { Prisms } from '../world/prisms.js';
 import type { WorldPack } from '../world/types.js';
 import { measureHeights, objectAt, type Heights } from './heights.js';
+import { coverageChecksum } from './validate-grid.js';
 import { packedNode } from './wire.js';
 
 export { validateDelivery } from './validate-delivery.js';
@@ -34,6 +35,8 @@ export interface OverviewDelivery {
   readonly peak: PackedNode | PackedLandmark | null;
   /** Ranks grouped by center cell, independent of slot order. */
   readonly members: Uint32Array<ArrayBuffer>;
+  /** Detects accidental changes to planned coverage and cell membership. */
+  readonly coverageChecksum: number;
 }
 
 export interface CompleteDelivery {
@@ -124,6 +127,7 @@ function* prepareOverview(
 
   const cells: SummaryCell[] = [];
   const members = new Uint32Array(count);
+  const checksum = coverageChecksum(members, spanU, spanV, extent);
   let at = 0;
   // The slot and member lists have no pairwise correspondence. Only the
   // promoted object has to be identified among the ordered support runs.
@@ -148,6 +152,10 @@ function* prepareOverview(
     }
     slots.sort((a, b) => a.v - b.v || a.u - b.u);
     const offset = peak ? slots.findIndex((slot) => slot.u === peak.u && slot.v === peak.v) : -1;
+    for (const slot of slots) {
+      checksum.slot(slot.u - u, slot.v - v, slot.spanU, slot.spanV);
+    }
+    checksum.cell(at - slots.length, slots.length, offset);
     cells.push(cellStats(support(fragment, draft, slots, maximum), heightsInCell, offset));
   }
   check(at === count && !!peak === !!count, 'Incomplete graph overview');
@@ -179,6 +187,7 @@ function* prepareOverview(
     root,
     peak: record,
     members,
+    coverageChecksum: checksum.value(),
     overviewIndex: yield* buildOverviewIndexSteps([root], 0),
   };
 }

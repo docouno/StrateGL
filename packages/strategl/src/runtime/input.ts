@@ -1,6 +1,6 @@
 import type { InteractionController } from '../interaction/controller.js';
 import type { PickResult } from '../interaction/pick.js';
-import { getControllerTargetIndex } from '../interaction/target-index.js';
+import { getControllerTargetIndex, isResident } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { attachNavigation } from '../viewport/navigation.js';
 import { pathHasControl } from '../viewport/surface-events.js';
@@ -175,9 +175,10 @@ export function attachRuntimeInput(
   }
 
   function deferHover(known: boolean, x = 0, y = 0): void {
-    // No pointer input crosses the first frame of a new installation.
-    // During a temporary interruption keep just the latest point or exit.
-    if (getControllerTargetIndex(controller)?.view === null) {
+    // A new graph starts without a pointer. Explicit scenes retain the
+    // pointer across replacements, including a move or exit before draw.
+    const index = getControllerTargetIndex(controller);
+    if (index?.view === null && !isResident(index.snapshot)) {
       return;
     }
     pointerKnown = known;
@@ -251,6 +252,7 @@ export function attachRuntimeInput(
   }
 
   const navigation = attachNavigation<Press>(surface, camera, view, {
+    canNavigate: () => options.view() !== null,
     size: options.size,
     scale: options.scale,
     zoomAt: options.zoomAt,

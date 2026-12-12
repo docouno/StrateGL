@@ -203,6 +203,33 @@ it('reports the previous hover with its actual address when a new frame changes 
 });
 
 it.each([
+  { clear: 'selection', selection: [], hover: 'tower', roles: ['hovered'] },
+  { clear: 'hover', selection: ['tower'], hover: null, roles: ['selected'] },
+  { clear: 'both', selection: [], hover: null, roles: [] },
+])('cancels the local $clear default during loading', ({ clear, selection, hover, roles }) => {
+  const onHoverChange = vi.fn();
+  const onSelectionChange = vi.fn();
+  const { controller, stage } = fixture({
+    defaultSelection: ['tower'],
+    defaultHover: 'tower',
+    onHoverChange,
+    onSelectionChange,
+  });
+  if (clear !== 'hover') {
+    controller.clearSelection();
+  }
+  if (clear !== 'selection') {
+    controller.setHover(null);
+  }
+  stage().draw();
+  expect(controller.selection).toEqual(selection);
+  expect(controller.hoveredId).toBe(hover);
+  expect(controller.getHighlights()).toMatchObject(roles.length ? [{ id: 'tower', roles }] : []);
+  expect(onHoverChange).not.toHaveBeenCalled();
+  expect(onSelectionChange).not.toHaveBeenCalled();
+});
+
+it.each([
   { update: { selection: [] }, selection: [], hover: 'tower', roles: ['hovered'] },
   { update: { hover: null }, selection: ['tower'], hover: null, roles: ['selected'] },
   { update: { selection: [], hover: null }, selection: [], hover: null, roles: [] },
@@ -217,6 +244,8 @@ it.each([
   });
   expect(() => controller.sync({ installation, selection: [], hover: 'tower' })).toThrow();
   expect(() => controller.sync({ installation, selection: ['tower'], hover: null })).toThrow();
+  controller.clearSelection();
+  controller.setHover(null);
   controller.sync({ installation, ...update });
   expect(controller.getHighlights()).toEqual([]);
   stage().draw();
@@ -259,8 +288,16 @@ it('limits initial and controlled IDs to this installation, including after a ge
   second.draw();
   expect(controller.selection).toEqual([]);
   expect(() => controller.sync({ installation, selection: ['R'] })).toThrow();
-  controller.sync({ installation: next, selection: ['R'] });
+  class Confirmation {
+    get installation() {
+      return next;
+    }
+    readonly selection = ['R'];
+    readonly hover = 'tower';
+  }
+  controller.sync(new Confirmation());
   expect(controller.selection).toEqual(['R']);
+  expect(controller.hoveredId).toBe('tower');
   presentation.clear(null);
   presentation.reset(false);
   if (second.delivery.phase !== 'complete') {
@@ -268,9 +305,44 @@ it('limits initial and controlled IDs to this installation, including after a ge
   }
   controller.setScene(second.delivery.snapshot);
   expect(() => controller.sync({ installation: next, selection: ['R'] })).toThrow();
+  expect(() => controller.sync(new Confirmation())).toThrow();
+  expect(controller.selection).toEqual([]);
+  expect(controller.hoveredId).toBeNull();
   controller.sync({ selection: ['tower'] });
   expect(controller.selection).toEqual(['tower']);
 });
+
+it.each([true, false])(
+  'discards a scene whose target getter starts another graph, revoked=%s',
+  (revoke) => {
+    const { controller, presentation, stage } = fixture({ selection: [] });
+    stage().draw();
+    const { delivery } = stage();
+    if (delivery.phase !== 'complete') {
+      throw new Error('Expected resident graph');
+    }
+    presentation.clear(null);
+    const installation = token();
+    const record = delivery.snapshot.nodes[0]!;
+    const id = record.id;
+    Object.defineProperty(record, 'id', {
+      configurable: true,
+      get() {
+        Object.defineProperty(record, 'id', { value: id });
+        presentation.clear(installation);
+        if (revoke) {
+          presentation.clear(null);
+        }
+        return id;
+      },
+    });
+    controller.setScene(delivery.snapshot);
+    expect(controller.getTarget(id)).toBeNull();
+    const state = revoke ? { selection: [id] } : { installation, selection: [id] };
+    expect(() => controller.sync(state)).toThrow();
+    expect(controller.selection).toEqual([]);
+  },
+);
 
 it('clears a pending return, accessibility and queued events synchronously during notification', () => {
   const onSelectionChange = vi.fn();

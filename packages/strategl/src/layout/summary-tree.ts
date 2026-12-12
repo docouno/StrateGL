@@ -7,7 +7,7 @@ import { sortSummary } from './summary-sort.js';
 import { readValidBounds } from './validate-snapshot.js';
 
 export const SUMMARY_TILE_SIZE = 16;
-const CAPACITY = SUMMARY_TILE_SIZE * SUMMARY_TILE_SIZE;
+export const SUMMARY_TILE_CAPACITY: number = SUMMARY_TILE_SIZE * SUMMARY_TILE_SIZE;
 
 interface Part {
   kind: SummaryRegion['kind'];
@@ -114,7 +114,7 @@ function* partition<T>(
   position: (item: T) => { u: number; v: number },
   make: (items: T[]) => Part,
 ): Generator<void, Part> {
-  if (entries.length <= CAPACITY) {
+  if (entries.length <= SUMMARY_TILE_CAPACITY) {
     return make(entries);
   }
   const { fragmentIndex } = owner;
@@ -217,8 +217,8 @@ function* subdivide(snapshot: SceneSnapshot, owner: Part, rows: SummaryPeak[]): 
   }
   yield* checkDisjoint(rows, descendants);
   // Tiles are ordered separately. Sort only within each terminal tile, where
-  // disjoint integer lower corners limit the number of items to CAPACITY.
-  if (!children.length && rows.length <= CAPACITY) {
+  // disjoint integer lower corners limit the number of items to the tile capacity.
+  if (!children.length && rows.length <= SUMMARY_TILE_CAPACITY) {
     owner.rows = orderedRanks(rows);
     owner.extent = rows.length ? SLOT_PITCH : 0;
     return;
@@ -228,7 +228,7 @@ function* subdivide(snapshot: SceneSnapshot, owner: Part, rows: SummaryPeak[]): 
     const y = primary(b);
     return x.v - y.v || x.u - y.u || byId(x.logicalContainerId, y.logicalContainerId);
   }
-  if (children.length > CAPACITY) {
+  if (children.length > SUMMARY_TILE_CAPACITY) {
     const group = yield* partition(owner, fragments, 'group', children, primary, (items) =>
       items.length === 1
         ? items[0]!

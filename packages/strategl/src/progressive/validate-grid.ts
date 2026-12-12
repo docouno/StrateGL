@@ -7,9 +7,50 @@ import { objectAt, type GraphObjects, type Heights } from './heights.js';
 interface Membership {
   rankAt(ordinal: number, u: number, v: number, spanU: number, spanV: number): number;
   /** A root overview carries unordered member ranks, not final addresses. */
-  readonly unordered: boolean;
+  readonly unordered?: Uint32Array;
   /** Previous delivery, only when checking the final root. */
   readonly acceptedMembers?: Uint32Array;
+}
+
+/** Detect accidental changes between the planned slots and the decoded runs.
+ * Mix both words of each safe integer, since a local offset can exceed 32 bits.
+ * Only the set of members is fixed within a cell, so sort a cell-sized scratch
+ * list independently of the physical order of its occupied slots. */
+export function coverageChecksum(
+  members: Uint32Array,
+  width: number,
+  depth: number,
+  extent: number,
+) {
+  let hash = 0x811c9dc5;
+  function add(value: number): void {
+    hash = Math.imul(hash ^ value, 0x01000193);
+    hash = Math.imul(hash ^ Math.floor(value / 2 ** 32), 0x01000193);
+  }
+  add(width);
+  add(depth);
+  add(extent);
+  const ranks: number[] = [];
+  return {
+    slot(u: number, v: number, spanU: number, spanV: number): void {
+      add(u);
+      add(v);
+      add(spanU);
+      add(spanV);
+    },
+    cell(start: number, count: number, peakOffset: number): void {
+      add(count);
+      add(peakOffset + 1);
+      ranks.length = 0;
+      for (let i = 0; i < count; i++) {
+        ranks.push(members[start + i]!);
+      }
+      for (const rank of ranks.sort((a, b) => a - b)) {
+        add(rank);
+      }
+    },
+    value: (): number => hash >>> 0,
+  };
 }
 
 /** Decode the occupied rectangles independently of the index. One byte
@@ -19,14 +60,15 @@ export function* validateGrid(
   input: GraphObjects,
   heights: Heights,
   membership: Membership,
-): Generator<void> {
+): Generator<void, number | undefined> {
   const { fragment, cells, peak } = region;
   const { spanU: width, spanV: depth } = fragment;
   const stride = Math.ceil(width / CELL_WIDTH);
   const flat = region.kind === 'primary' && input.containers.length === 1;
   const unitGrid = flat && region.occupiedArea === region.count;
   const columns = (width - 1) / SLOT_PITCH;
-  const { acceptedMembers } = membership;
+  const { acceptedMembers, unordered } = membership;
+  const checksum = unordered && coverageChecksum(unordered, width, depth, region.extent);
   const allowed = acceptedMembers && new Uint8Array(heights.values.length);
   check(
     Array.isArray(region.cells) && cells.length <= stride * Math.ceil(depth / CELL_WIDTH),
@@ -184,6 +226,7 @@ export function* validateGrid(
         );
         previousU = u;
         previousV = v;
+        checksum?.slot(u, v, w, h);
         cover(u, v, w, h);
         minU = Math.min(minU, u);
         minV = Math.min(minV, v);
@@ -198,7 +241,7 @@ export function* validateGrid(
         }
         const { heightEnvelope = 1, footprint } = objectAt(input, rank);
         maximum = Math.max(maximum, Math.fround(heightEnvelope));
-        if (membership.unordered && (w !== 1 || h !== 1)) {
+        if (unordered && (w !== 1 || h !== 1)) {
           recordShape(w, h, 1);
         }
         if (peak && peak.u === worldU && peak.v === worldV) {
@@ -208,7 +251,7 @@ export function* validateGrid(
         }
         winner ||= rank === peak?.rank;
         values.push(heights.values[rank]!);
-        if (membership.unordered && footprint && (footprint[0] !== 1 || footprint[1] !== 1)) {
+        if (unordered && footprint && (footprint[0] !== 1 || footprint[1] !== 1)) {
           // Check the multiset of non-unit shapes independently of order.
           recordShape(footprint[0], footprint[1], -1);
         }
@@ -237,6 +280,7 @@ export function* validateGrid(
         cell.blockHeight === stats.blockHeight,
       'Invalid summary cell heights',
     );
+    checksum?.cell(ordinal - count, count, peakOffset);
     area += cell.occupiedArea;
   }
   for (let i = 0; i < cells.length; i++) {
@@ -256,4 +300,5 @@ export function* validateGrid(
       region.meanHeight === (ordinal ? region.heightSum / ordinal : 0),
     'Invalid summary totals',
   );
+  return checksum?.value();
 }

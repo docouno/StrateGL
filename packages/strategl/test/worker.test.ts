@@ -1,3 +1,7 @@
+import { getEventListeners } from 'node:events';
+import { Prisms } from '../src/world/prisms.js';
+import { Opening } from '../src/progressive/open.js';
+import type { GraphState } from '../src/progressive/source.js';
 import { setImmediate } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { isAttachedArrayBuffer } from '../src/guards.js';
@@ -594,24 +598,33 @@ it('closes a worker cancelled inside the factory before sending data', () => {
   expect(channel.terminate).toHaveBeenCalledOnce();
 });
 
-it.each([1, 2, 3])('clears the timeout on reentrant abort in worker listener %i', (index) => {
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const controller = new AbortController();
-  const channel = new Channel();
-  const register = channel.addEventListener.bind(channel);
-  let count = 0;
-  const add = vi.spyOn(channel, 'addEventListener').mockImplementation((...args) => {
-    register(...args);
-    if (++count === index) {
-      controller.abort();
+it.each([1, 2, 3].flatMap((index) => [true, false].map((before) => ({ index, before }))))(
+  'clears timer and listeners on reentrant abort at listener $index (before add: $before)',
+  ({ index, before }) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const controller = new AbortController();
+    const channel = new Channel();
+    const register = channel.addEventListener.bind(channel);
+    let count = 0;
+    const add = vi.spyOn(channel, 'addEventListener').mockImplementation((...args) => {
+      if (++count === index && before) {
+        controller.abort();
+      }
+      register(...args);
+      if (count === index && !before) {
+        controller.abort();
+      }
+    });
+    const result = open(channel.factory, { signal: controller.signal });
+    expect(result.events).toEqual([]);
+    expect(add).toHaveBeenCalledTimes(index);
+    for (const name of ['message', 'error', 'messageerror']) {
+      expect(getEventListeners(channel, name)).toHaveLength(0);
     }
-  });
-  const result = open(channel.factory, { signal: controller.signal });
-  expect(result.events).toEqual([]);
-  expect(add).toHaveBeenCalledTimes(index);
-  expect(channel.terminate).toHaveBeenCalledOnce();
-  expect(vi.getTimerCount()).toBe(0);
-});
+    expect(channel.terminate).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
 
 it('finishes after an external signal fails to remove its listener', async () => {
   const controller = new AbortController();
@@ -640,3 +653,116 @@ it('stops a queued final when the overview callback fails', async () => {
   expect(result.events).toEqual(['worker', 'failed']);
   expect(channel.terminate).toHaveBeenCalledOnce();
 });
+
+it('captures the same declared channels before computing or posting a pack', async () => {
+  const pack = Object.assign(structuredClone(Prisms), { debug: () => 'host only' });
+  Object.defineProperty(pack.assemblies[0]!.variants[0]!, 'channels', { enumerable: false });
+  const graph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [
+      { id: 'a', containerId: 'root', heightEnvelope: 2, attributes: { metric: 0 } },
+      { id: 'b', containerId: 'root', heightEnvelope: 1, attributes: { metric: 1 } },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const channel = new Channel();
+  const options = { input: graph, worldPack: pack };
+  const local = open(undefined, options);
+  const remote = open(channel.factory, options);
+  channel.emit();
+  const { first, last } = responses(await channel.sent.promise);
+  channel.emit(first);
+  channel.emit(last);
+  expect(await remote.done).toBe('ok');
+  expect(await local.done).toBe('ok');
+  expect(remote.events).toEqual(['worker', 'overview', 'complete']);
+  expect(remote.results[0]).toMatchObject({ root: { peak: { id: 'b' } } });
+  expect(remote.results).toEqual(local.results);
+});
+
+it.each(['missing', 'throwing', 'handshake'])(
+  'releases an unusable worker and falls back once on %s startup behavior',
+  async (kind) => {
+    const channel = new Channel();
+    if (kind === 'handshake') {
+      const add = channel.addEventListener.bind(channel);
+      vi.spyOn(channel, 'addEventListener').mockImplementation((...args) => {
+        add(...args);
+        channel.emit({});
+        throw new Error('Already rejected');
+      });
+    } else {
+      Object.defineProperty(channel, 'postMessage', {
+        get() {
+          if (kind === 'throwing') {
+            throw new Error('Unavailable');
+          }
+          return undefined;
+        },
+      });
+    }
+    const job = open(channel.factory);
+    expect(await job.done).toBe('ok');
+    expect(job.events).toEqual(['main', 'overview', 'complete']);
+    job.transport.dispose();
+    expect(channel.terminate).toHaveBeenCalledOnce();
+    expect(getEventListeners(channel, 'message')).toHaveLength(0);
+  },
+);
+
+it('stops when the host aborts before the listener is attached', () => {
+  const host = new AbortController();
+  const add = host.signal.addEventListener.bind(host.signal);
+  vi.spyOn(host.signal, 'addEventListener').mockImplementation((...args) => {
+    host.abort();
+    add(...args);
+  });
+  const factory = vi.fn(new Channel().factory);
+  const result = open(factory, { signal: host.signal });
+  expect(factory).not.toHaveBeenCalled();
+  expect(result.events).toEqual([]);
+  expect(getEventListeners(host.signal, 'abort')).toHaveLength(0);
+});
+
+it.each(['stop', 'abort', 'throw'])(
+  'does not launch or leak an opening interrupted during signal registration (%s)',
+  (kind) => {
+    const host = new AbortController();
+    const events: GraphState[] = [];
+    const workerFactory = vi.fn(new Channel().factory);
+    const opening = new Opening(
+      { input, signal: host.signal },
+      { input, version, signal: host.signal, workerFactory },
+      Prisms,
+      (event) => events.push(event),
+      vi.fn(),
+      vi.fn(),
+      vi.fn(),
+    );
+    const add = host.signal.addEventListener.bind(host.signal);
+    if (kind === 'throw') {
+      Object.defineProperty(host.signal, 'aborted', {
+        get() {
+          throw new Error('Unreadable signal');
+        },
+      });
+    } else {
+      vi.spyOn(host.signal, 'addEventListener').mockImplementation((...args) => {
+        if (kind === 'stop') {
+          opening.stop();
+        } else {
+          host.abort();
+        }
+        add(...args);
+      });
+    }
+    opening.start();
+    expect(workerFactory).not.toHaveBeenCalled();
+    expect(opening.work.signal.aborted).toBe(true);
+    expect(getEventListeners(host.signal, 'abort')).toHaveLength(0);
+    expect(events.map((event) => event.stage)).toEqual(
+      kind === 'stop' ? [] : [kind === 'throw' ? 'failed' : 'cancelled'],
+    );
+  },
+);

@@ -26,7 +26,9 @@ export function Workbench() {
   const panel = useRef<HTMLElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
   const runButton = useRef<HTMLButtonElement>(null);
+  const controlsButton = useRef<HTMLButtonElement>(null);
   const [backend, setBackend] = useState<RenderBackendState>('pending');
+  const failed = backend === 'failed';
   const [graph, setGraph] = useState<GraphState | null>(null);
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
@@ -85,6 +87,11 @@ export function Workbench() {
     [session],
   );
 
+  const returnFocus = useCallback(() => {
+    const target = failed ? controlsButton.current : session?.surface;
+    target?.focus({ preventScroll: true });
+  }, [failed, session]);
+
   useEffect(() => {
     function restoreLocation() {
       measurement.current?.abort();
@@ -115,9 +122,9 @@ export function Workbench() {
         return;
       }
       event.preventDefault();
-      change({ drawer: drawer === 'closed' ? 'assets' : 'closed' });
+      change({ drawer: drawer === 'closed' ? (failed ? 'controls' : 'assets') : 'closed' });
       if (drawer !== 'closed') {
-        session?.surface.focus({ preventScroll: true });
+        returnFocus();
       }
     }
     // D can open the drawer while the graph keeps DOM focus. Give the
@@ -136,7 +143,7 @@ export function Workbench() {
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
-  }, [change, session]);
+  }, [change, failed, returnFocus, session]);
 
   function focusEntity(id: string) {
     if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
@@ -205,11 +212,11 @@ export function Workbench() {
           }
           setRunning(false);
         });
-        runButton.current?.focus({ preventScroll: true });
+        const run = session.engine.getStats().state === 'ready' ? runButton.current : null;
+        (run ?? controlsButton.current)?.focus({ preventScroll: true });
       }
     }
   }
-  const failed = backend === 'failed';
   const drawer = running || (failed && settings.drawer === 'assets') ? 'closed' : settings.drawer;
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
@@ -238,6 +245,7 @@ export function Workbench() {
             {(['assets', 'controls'] as const).map((tab) => (
               <button
                 key={tab}
+                ref={tab === 'controls' ? controlsButton : undefined}
                 disabled={failed && tab === 'assets'}
                 aria-expanded={drawer === tab}
                 onClick={() => change({ drawer: drawer === tab ? 'closed' : tab })}
@@ -251,7 +259,7 @@ export function Workbench() {
                 aria-label="Close panel"
                 onClick={() => {
                   change({ drawer: 'closed' });
-                  session?.surface.focus({ preventScroll: true });
+                  returnFocus();
                 }}
               >
                 ×

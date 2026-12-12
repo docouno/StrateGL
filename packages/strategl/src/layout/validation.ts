@@ -42,6 +42,25 @@ export interface ReadSignal {
   throwIfAborted(): void;
 }
 
+/** A getter can revoke the graph before the next field is touched. */
+export function afterRead<T>(value: T, signal?: ReadSignal): T {
+  signal?.throwIfAborted();
+  return value;
+}
+
+export function readRow<T>(
+  rows: readonly T[],
+  index: number,
+  name: string,
+  signal?: ReadSignal,
+): T {
+  const row = Object.hasOwn(rows, index) ? afterRead(rows[index], signal) : undefined;
+  if (!row || typeof row !== 'object') {
+    throw new RangeError(`Invalid row: ${name}[${index}]`);
+  }
+  return row;
+}
+
 export function* visitRows<T>(
   table: readonly T[],
   name: string,
@@ -52,16 +71,13 @@ export function* visitRows<T>(
   if (!Array.isArray(table)) {
     throw new RangeError(`Invalid table: ${name}`);
   }
-  const count = table.length;
+  const count = afterRead(table.length, signal);
   for (let i = 0; i < count; i++) {
     if (i && !(i % 2048)) {
       yield;
+      signal?.throwIfAborted();
     }
-    const row = Object.hasOwn(table, i) ? (table[i] as T | undefined) : undefined;
-    if (row === null || typeof row !== 'object') {
-      throw new RangeError(`Invalid row: ${name}[${i}]`);
-    }
-    visit(row, i);
+    visit(readRow<T>(table, i, name, signal), i);
     signal?.throwIfAborted();
   }
 }
@@ -80,6 +96,7 @@ export function readPorts(
   owner: string,
   signal?: ReadSignal,
 ): readonly Port[] | undefined {
+  signal?.throwIfAborted();
   if (ports === undefined) {
     return undefined;
   }
@@ -87,7 +104,9 @@ export function readPorts(
   forEachRow(
     ports,
     `ports of ${owner}`,
-    ({ id, side, u, v, z }) => {
+    (port) => {
+      const id = afterRead(port.id, signal);
+      const { side, u, v, z } = port;
       rows.push({ id, side, u, v, z });
     },
     signal,
@@ -185,6 +204,7 @@ export function readFootprint(
   footprint: Footprint | undefined,
   id: string,
   out: { spanU: number; spanV: number },
+  signal?: ReadSignal,
 ): void {
   if (footprint === undefined) {
     out.spanU = 1;
@@ -194,11 +214,12 @@ export function readFootprint(
   if (!Array.isArray(footprint) || footprint.length !== 2) {
     throw new Error(`Invalid footprint of ${id}`);
   }
-  const spanU: unknown = Object.hasOwn(footprint, 0) ? footprint[0] : undefined;
+  signal?.throwIfAborted();
+  const spanU: unknown = Object.hasOwn(footprint, 0) ? afterRead(footprint[0], signal) : undefined;
   if (!isPhysicalSpan(spanU)) {
     throw new Error(`Invalid footprint spanU of ${id}`);
   }
-  const spanV: unknown = Object.hasOwn(footprint, 1) ? footprint[1] : undefined;
+  const spanV: unknown = Object.hasOwn(footprint, 1) ? afterRead(footprint[1], signal) : undefined;
   if (!isPhysicalSpan(spanV)) {
     throw new Error(`Invalid footprint spanV of ${id}`);
   }

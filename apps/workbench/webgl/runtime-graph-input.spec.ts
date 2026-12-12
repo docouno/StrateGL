@@ -1,0 +1,131 @@
+import { expect, test, type Page } from '@playwright/test';
+import { rendered, runtimePage } from './runtime-fixture.js';
+
+async function open(page: Page, kind: 'graph' | 'scene') {
+  await runtimePage(page);
+  const lab = await page.evaluateHandle((kind) => {
+    const { layout, mount } = window.runtimeLab;
+    const input = (id: string) => ({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id, containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    });
+    const scene = (id: string) => layout.packScene(layout.layoutGraph(input(id)).scene);
+    const graph = (id: string) => ({
+      input: input(id),
+      version: { source: id, view: 'v', data: 'd', access: 'a', layout: 'l' },
+    });
+    const options = { lod: { maxInstances: 4096 } };
+    const changes: (string | null)[] = [];
+    const engine = mount({
+      ...options,
+      ...(kind === 'scene' ? { scene: scene('A') } : { graph: graph('A') }),
+      viewMode: 'plan',
+      interaction: { onHoverChange: (event) => changes.push(event.next?.id ?? null) },
+    });
+    const surface = window.runtimeLab.canvas.parentElement!;
+    function move(id: string) {
+      const { minU, maxU, minV, maxV } = engine.interaction.getTarget(id)!.bounds;
+      const { x, y } = engine.project((minU + maxU) / 2, (minV + maxV) / 2, 0, { x: 0, y: 0 });
+      return new PointerEvent('pointermove', { pointerType: 'mouse', clientX: x, clientY: y });
+    }
+    return { changes, engine, graph, scene, options, surface, move };
+  }, kind);
+  await rendered(page);
+  return lab;
+}
+
+test('remembers a pointer exit between explicit scenes and ignores moves before a graph opens', async ({
+  page,
+}) => {
+  const lab = await open(page, 'scene');
+  const before = await lab.evaluate(({ engine, scene, options, surface, move }) => {
+    surface.dispatchEvent(move('A'));
+    engine.setScene(scene('B'), options);
+    surface.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }));
+    return engine.getStats().frameId;
+  });
+  await rendered(page, before);
+  expect(await lab.evaluate(({ changes }) => changes)).toEqual(['A', null]);
+  const next = await lab.evaluate(({ engine, graph, options, surface, move }) => {
+    const event = move('B');
+    engine.setGraph(graph('C'), options);
+    surface.dispatchEvent(event);
+    return engine.getStats().frameId;
+  });
+  await rendered(page, next);
+  expect(await lab.evaluate(({ engine }) => engine.interaction.hoveredId)).toBeNull();
+  await lab.evaluate(({ surface, move }) => surface.dispatchEvent(move('C')));
+  expect(await lab.evaluate(({ changes }) => changes)).toEqual(['A', null, 'C']);
+});
+
+test('blocks native navigation from context loss until the graph is presented again', async ({
+  page,
+}) => {
+  await open(page, 'graph');
+  await page.mouse.move(160, 160);
+  await page.mouse.down();
+  const loss = await page.evaluate(async () => {
+    const { canvas, engine, gl, ticks } = window.runtimeLab;
+    const surface = canvas.parentElement!;
+    const point = () => engine.project(0, 0, 0, { x: 0, y: 0 });
+    const before = point();
+    const frameId = engine.getStats().frameId;
+    const captured = surface.hasPointerCapture(1);
+    const extension = gl.getExtension('WEBGL_lose_context')!;
+    const lost = new Promise<void>((resolve) =>
+      canvas.addEventListener('webglcontextlost', () => resolve(), { once: true }),
+    );
+    extension.loseContext();
+    // The drag still has capture in the gap before webglcontextlost is dispatched.
+    for (const type of ['pointermove', 'pointerup']) {
+      surface.dispatchEvent(
+        new PointerEvent(type, {
+          pointerId: 1,
+          pointerType: 'mouse',
+          clientX: 240,
+          clientY: 200,
+          buttons: type === 'pointermove' ? 1 : 0,
+        }),
+      );
+    }
+    const immediate = point();
+    await lost;
+    const key = new KeyboardEvent('keydown', { key: 'ArrowRight', cancelable: true });
+    const wheel = new WheelEvent('wheel', {
+      clientX: 200,
+      clientY: 200,
+      deltaY: 100,
+      cancelable: true,
+    });
+    surface.dispatchEvent(key);
+    surface.dispatchEvent(wheel);
+    const during = point();
+    engine.panBy(5, 0);
+    const requested = point();
+    await ticks(1);
+    extension.restoreContext();
+    return {
+      before,
+      immediate,
+      during,
+      requested,
+      frameId,
+      captured,
+      consumed: key.defaultPrevented || wheel.defaultPrevented,
+    };
+  });
+  await page.mouse.up();
+  expect(loss.captured).toBe(true);
+  expect(loss.immediate).toEqual(loss.before);
+  expect(loss.during).toEqual(loss.before);
+  expect(loss.consumed).toBe(false);
+  expect(loss.requested.x).toBeCloseTo(loss.before.x + 5);
+  await rendered(page, loss.frameId);
+  const origin = () =>
+    page.evaluate(() => window.runtimeLab.engine.project(0, 0, 0, { x: 0, y: 0 }));
+  expect(await origin()).toEqual(loss.requested);
+  await page.keyboard.press('ArrowRight');
+  expect((await origin()).x).toBeCloseTo(loss.requested.x - 48);
+});

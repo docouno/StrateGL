@@ -9,7 +9,7 @@ import {
   groundAxisRange,
   local,
   positiveEnd,
-  forEachSlice,
+  readSlice,
 } from './grid.js';
 import type { EdgeEnd, PlacedScene } from './model.js';
 import { packPathSpans, pathParameter, preparePath, type PathSegment } from './path.js';
@@ -237,10 +237,19 @@ export function* packSceneSteps(
     }
   });
 
-  ground.forEach(({ us, vs }, fragmentIndex) => {
+  // A single fragment can cover many cells, and nested fragments can share all their cells.
+  const uSlice = { lo: 0, hi: 0 };
+  const vSlice = { lo: 0, hi: 0 };
+  let groundRows = 0;
+  for (let fragmentIndex = 0; fragmentIndex < ground.length; fragmentIndex++) {
+    const { us, vs } = ground[fragmentIndex]!;
     const f = fragments[fragmentIndex]!;
-    forEachSlice(us, false, (cellU, loU, hiU) => {
-      forEachSlice(vs, false, (cellV, loV, hiV) => {
+    for (let cellU = us.first; cellU <= us.last; cellU++) {
+      readSlice(us, cellU, uSlice);
+      const { lo: loU, hi: hiU } = uSlice;
+      for (let cellV = vs.first; cellV <= vs.last; cellV++) {
+        readSlice(vs, cellV, vSlice);
+        const { lo: loV, hi: hiV } = vSlice;
         const chunk = chunkAt(cellU, cellV);
         const ou = chunk.origin[0]!;
         const ov = chunk.origin[1]!;
@@ -249,18 +258,25 @@ export function* packSceneSteps(
         const maxU = local(hiU, ou);
         const maxV = local(hiV, ov);
         chunk.ground.push({ fragmentIndex, minU, minV, maxU, maxV });
-        for (const bounds of [chunk.bounds, f.bounds]) {
-          include(bounds, Math.min(loU, ou + minU), Math.min(loV, ov + minV), 0);
-          include(bounds, Math.max(hiU, ou + maxU), Math.max(hiV, ov + maxV), 0);
+        const lowU = Math.min(loU, ou + minU);
+        const lowV = Math.min(loV, ov + minV);
+        const highU = Math.max(hiU, ou + maxU);
+        const highV = Math.max(hiV, ov + maxV);
+        include(chunk.bounds, lowU, lowV, 0);
+        include(chunk.bounds, highU, highV, 0);
+        include(f.bounds, lowU, lowV, 0);
+        include(f.bounds, highU, highV, 0);
+        if (!(++groundRows % 512)) {
+          yield;
         }
-      });
-    });
+      }
+    }
     for (const port of f.ports) {
       const owner = chunkAt(us.first, vs.first);
       include(owner.bounds, f.u + port.u, f.v + port.v, port.z);
       include(f.bounds, f.u + port.u, f.v + port.v, port.z);
     }
-  });
+  }
 
   // Merge children after their own contents and descendants have contributed.
   for (const id of index.parentFirst.reverse()) {
@@ -276,13 +292,17 @@ export function* packSceneSteps(
     kind: 'edges' | 'corridors',
   ): void {
     let spanIndex = (kind === 'corridors' ? corridorSpans : edgeSpans).offsets[pathIndex]!;
+    const slice = { lo: 0, hi: 0 };
     for (const { horizontal, fixed, fixedCell, range, reverse } of segments) {
       const sourceStart = reverse ? range.max : range.min;
       const sourceEnd = reverse ? range.min : range.max;
-      forEachSlice(range, reverse, (cell, lo, hi) => {
+      const { first, last } = range;
+      const step = reverse ? -1 : 1;
+      for (let cell = reverse ? last : first; cell >= first && cell <= last; cell += step) {
+        readSlice(range, cell, slice);
         const chunk = horizontal ? chunkAt(cell, fixedCell) : chunkAt(fixedCell, cell);
-        const start = reverse ? hi : lo;
-        const end = reverse ? lo : hi;
+        const start = reverse ? slice.hi : slice.lo;
+        const end = reverse ? slice.lo : slice.hi;
         const t0 = pathParameter(sourceStart, sourceEnd, start);
         const t1 = pathParameter(sourceStart, sourceEnd, end);
         if (!(0 <= t0 && t0 < t1 && t1 <= 1)) {
@@ -291,7 +311,7 @@ export function* packSceneSteps(
         chunk[kind].push({ pathIndex, spanIndex, t0, t1 });
         include(chunk.bounds, horizontal ? start : fixed, horizontal ? fixed : start, 0);
         include(chunk.bounds, horizontal ? end : fixed, horizontal ? fixed : end, 0);
-      });
+      }
       spanIndex++;
     }
   }

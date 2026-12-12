@@ -2,6 +2,7 @@
 import { expect, it } from 'vitest';
 import { matchesOpening, openingReference } from '../benchmark/open-coverage.js';
 import { measurePresentation } from '../benchmark/open-trace.js';
+import { matchesTransport } from '../benchmark/open-transport.js';
 
 function event(name: string, ts: number, ph = 'I', args = {}, dur = 0) {
   return { name, ts: ts * 1000, pid: 3, tid: 4, ph, args, dur: dur * 1000 };
@@ -64,12 +65,17 @@ const fixture = {
   sha256: '3e3a8583daa07fc14fa97df40252c725afe0618c38e2efebef6911f034b4864c',
 };
 
+function ground(id: string) {
+  return { hit: { kind: 'container', id, fragmentId: 'p:' + id } };
+}
+
 it('requires the complete visible opening for the exact graph and projection', () => {
   const expected = openingReference(fixture, 'plan');
   const sample = {
     stage: 'overview',
     surface: { visible: true },
     probed: true,
+    ground: ground('c0'),
     root: { minU: 0, minV: 0, minZ: 0, maxU: 467, maxV: 492, maxHeightZ: 0 },
     target: {
       bounds: { minU: 401, minV: 19, minZ: 0, maxU: 404, maxV: 21, maxHeightZ: 32 },
@@ -85,6 +91,9 @@ it('requires the complete visible opening for the exact graph and projection', (
     { stats: { ...sample.stats, submittedInstances: 13506 } },
     { stats: { ...sample.stats, visibleInstances: 2 } },
     { root: { ...sample.root, maxU: 100 } },
+    { ground: { hit: null } },
+    { ground: { hit: { ...sample.ground.hit, kind: 'node' } } },
+    { ground: { hit: { ...sample.ground.hit, fragmentId: 'p:c1' } } },
     { surface: { visible: false } },
     { probed: false },
     { stage: 'ready' },
@@ -93,7 +102,103 @@ it('requires the complete visible opening for the exact graph and projection', (
   }
   const ready = { ...sample, stage: 'ready', target: { ...sample.target, address: { row: 5 } } };
   expect(matchesOpening(ready, expected)).toBe(true);
+  expect(matchesOpening({ ...ready, ground: ground('c1') }, expected)).toBe(false);
   expect(matchesOpening(ready, { ...expected, readyRows: 13506 })).toBe(false);
+});
+
+it('requires the root in overview and its coincident child in ready for both Zipf layouts', () => {
+  for (const [n, sha256] of [
+    [50000, '8e7306c2a2a45d38d0c96ed9c4c1400c3cf8e0f743afd6dcbf1cd83eb23c36ac'],
+    [100000, 'f0b71ae2ef264e380a0635d7abab1573623c4a0c1b7de61bf797082df2c26541'],
+  ] as const) {
+    for (const mode of ['plan', 'isometric'] as const) {
+      const expected = openingReference({ shape: 'zipf', n, sha256 }, mode);
+      const [maxU, maxV] = expected.root;
+      const [minU, minV, w, h, maxHeightZ] = expected.peak;
+      const bounds = { minU, minV, minZ: 0, maxU: minU + w, maxV: minV + h, maxHeightZ };
+      for (const stage of ['overview', 'ready']) {
+        const ready = stage === 'ready';
+        const sample = {
+          stage,
+          surface: { visible: true },
+          probed: true,
+          root: { minU: 0, minV: 0, minZ: 0, maxU, maxV, maxHeightZ: 0 },
+          target: { bounds, address: ready ? { row: 1 } : null },
+          stats: {
+            detail: 'summary' as const,
+            visibleInstances: ready ? expected.readyVisible : 1,
+            submittedInstances: ready ? expected.readyRows : expected.overviewRows,
+          },
+        };
+        expect(matchesOpening({ ...sample, ground: ground('c0') }, expected)).toBe(!ready);
+        expect(matchesOpening({ ...sample, ground: ground('c1') }, expected)).toBe(ready);
+        expect(matchesOpening({ ...sample, ground: ground('c2') }, expected)).toBe(false);
+        expect(matchesOpening(sample, expected)).toBe(false);
+      }
+    }
+  }
+});
+
+const worker = { stage: 'loading', installation: 1, execution: 'worker', at: 10.1 };
+const main = { ...worker, execution: 'main', reason: 'Layout worker unavailable' };
+const timeout = { ...main, reason: 'Layout worker startup timed out', at: 1005 };
+const overview = { ...worker, stage: 'overview', execution: 'main', at: 1200 };
+const ready = { ...overview, stage: 'ready', at: 1300 };
+
+it('requires a one-second Worker startup timeout before switching to main', () => {
+  const options = { execution: 'main', failure: 'timeout' } as const;
+  // The timer can run while the Worker registers listeners before reporting loading.
+  // Chromium may expose 999.9 ms since handoff with a fractional rounding error.
+  const t0 = 5.100000381469727;
+  const page = { t0, states: [worker, timeout, overview, ready] };
+  expect(matchesTransport(page, options)).toBe(true);
+  expect(matchesTransport({ ...page, t0: NaN }, options)).toBe(false);
+  expect(
+    matchesTransport({ t0: 0, states: [worker, { ...timeout, at: 1020 }, ready] }, options),
+  ).toBe(true);
+  for (const states of [
+    [main, overview, ready],
+    [worker, { ...timeout, reason: main.reason }, ready],
+    [worker, { ...timeout, at: 1004.9 }, ready],
+    [worker, { ...timeout, at: NaN }, ready],
+    [worker, { ...timeout, installation: 2 }, ready],
+    [timeout, worker, ready],
+    [worker, overview, timeout, ready],
+    [worker, timeout, { ...ready, at: 900 }],
+    [worker, timeout, timeout, ready],
+  ]) {
+    expect(matchesTransport({ t0, states }, options)).toBe(false);
+  }
+});
+
+it('keeps ordinary Worker, startup fallback and retry paths distinct', () => {
+  const fallback = { t0: 0, states: [main, overview, ready] };
+  const delayed = { t0: 0, states: [worker, timeout, ready] };
+  for (const options of [
+    { execution: 'main' },
+    { execution: 'main', failure: 'factory' },
+  ] as const) {
+    expect(matchesTransport(fallback, options)).toBe(true);
+    expect(matchesTransport(delayed, options)).toBe(false);
+  }
+  const workerReady = { ...ready, execution: 'worker' };
+  const direct = { t0: 0, states: [worker, workerReady] };
+  expect(matchesTransport(direct, { execution: 'worker' })).toBe(true);
+  expect(matchesTransport(fallback, { execution: 'worker' })).toBe(false);
+  const recovery = { execution: 'worker', failure: 'recovery' } as const;
+  const lost = { ...worker, stage: 'failed', reason: 'Layout worker lost after transfer', at: 50 };
+  const retry = { ...worker, installation: 2, at: 60 };
+  const done = { ...workerReady, installation: 2 };
+  expect(matchesTransport({ t0: 0, states: [worker, lost, retry, done] }, recovery)).toBe(true);
+  for (const states of [
+    direct.states,
+    [worker, { ...lost, reason: main.reason }, retry, done],
+    [worker, lost, worker, workerReady],
+    [worker, lost, retry, workerReady],
+    [worker, lost, retry, done, done],
+  ]) {
+    expect(matchesTransport({ t0: 0, states }, recovery)).toBe(false);
+  }
 });
 
 function trace(t2: number, first = 240) {

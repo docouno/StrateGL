@@ -11,12 +11,9 @@ import type {
 import { validateSpatialIndex } from '../layout/spatial-index.js';
 import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
 import { checkGridBox } from '../layout/summary-grid.js';
+import { SUMMARY_TILE_CAPACITY, SUMMARY_TILE_SIZE } from '../layout/summary-tree.js';
 import { checkPort } from '../layout/validation.js';
-import {
-  provideValidatedTargets,
-  validateSnapshotSteps,
-  type ValidatedTargetData,
-} from '../layout/validate-snapshot.js';
+import { validateSnapshotSteps, type ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { Prisms } from '../world/prisms.js';
 import type { WorldPack } from '../world/types.js';
 import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './delivery.js';
@@ -227,8 +224,8 @@ function* validateOverview(
   }
   const seen = new Uint8Array(count);
   let direct = false;
-  yield* validateGrid(root, input, heights, {
-    unordered: true,
+  const checksum = yield* validateGrid(root, input, heights, {
+    unordered: members,
     rankAt(ordinal) {
       const rank = members[ordinal]!;
       check(rank < count && !seen[rank], 'Invalid overview rank');
@@ -238,6 +235,7 @@ function* validateOverview(
     },
   });
   checkOverviewExtent(root, order, direct, layout);
+  check(checksum === delivery.coverageChecksum, 'Invalid overview coverage checksum');
   yield* validateOverviewIndexSteps(delivery.overviewIndex, [root], 0);
 }
 
@@ -316,6 +314,127 @@ function* sameRoot(a: SummaryRegion, b: SummaryRegion): Generator<void, void> {
   }
 }
 
+function inTile(region: SummaryRegion, u: number, v: number): boolean {
+  return (
+    Math.floor((u - region.fragment.u) / SUMMARY_TILE_SIZE) === region.tileU &&
+    Math.floor((v - region.fragment.v) / SUMMARY_TILE_SIZE) === region.tileV
+  );
+}
+
+/** A nonterminal square has two to four distinct quadrants in scan order.
+ * Singleton levels are elided. Find the smallest shared square using the
+ * already checked child anchors, even when the primary absorbed this split. */
+function checkTileBranch(
+  region: SummaryRegion,
+  regions: readonly SummaryRegion[],
+  kind: 'direct' | 'group',
+): void {
+  const { fragment, children } = region;
+  check(children.length >= 2 && children.length <= 4, 'Invalid summary tile split');
+  const anchors = [];
+  let level = 1;
+  let side = SUMMARY_TILE_SIZE * 2;
+  let tileU = 0;
+  let tileV = 0;
+  for (const index of children) {
+    const child = regions[index]!;
+    const primary = child.kind === 'primary';
+    check(child.kind === kind || (primary && kind === 'group'), 'Invalid summary tile type');
+    const step = SUMMARY_TILE_SIZE * 2 ** child.level;
+    const u = primary ? child.fragment.u - fragment.u : child.tileU * step;
+    const v = primary ? child.fragment.v - fragment.v : child.tileV * step;
+    check(u >= 0 && u < fragment.spanU && v >= 0 && v < fragment.spanV, 'Invalid tile anchor');
+    if (!anchors.length) {
+      tileU = Math.floor(u / side);
+      tileV = Math.floor(v / side);
+    }
+    while (Math.floor(u / side) !== tileU || Math.floor(v / side) !== tileV) {
+      side *= 2;
+      level++;
+      tileU = Math.floor(tileU / 2);
+      tileV = Math.floor(tileV / 2);
+    }
+    anchors.push({ u, v, level: child.level });
+  }
+  check(
+    region.kind === 'primary' ||
+      (region.level === level && region.tileU === tileU && region.tileV === tileV),
+    'Invalid summary tile level or coordinates',
+  );
+  let previous = -1;
+  for (const anchor of anchors) {
+    const column = Math.floor(anchor.u / (side / 2)) % 2;
+    const row = Math.floor(anchor.v / (side / 2)) % 2;
+    const quadrant = 2 * row + column;
+    check(anchor.level < level && quadrant > previous, 'Invalid summary tile quadrant');
+    previous = quadrant;
+  }
+}
+
+/** Check the subdivision of one primary or technical part. Only direct
+ * terminals of a subdivided row set need a tile check on each object. */
+function checkPartition(
+  region: SummaryRegion,
+  regions: readonly SummaryRegion[],
+  primaryCount: number,
+): boolean {
+  const { kind, level, rows, children } = region;
+  const primary = kind === 'primary';
+  if (kind === 'direct' && rows.length) {
+    check(level === 0 && rows.length <= SUMMARY_TILE_CAPACITY, 'Invalid direct tile');
+    const parent = regions[region.parent]!;
+    if (parent.kind === 'primary' && regions[parent.children[0]!]!.kind !== 'direct') {
+      // A small direct set beside child containers has no spatial subdivision.
+      check(region.tileU === 0 && region.tileV === 0, 'Invalid unsplit direct tile');
+      return false;
+    }
+    return true;
+  }
+  if (primary && !primaryCount && region.count <= SUMMARY_TILE_CAPACITY) {
+    check(!children.length, 'Unexpected direct tiles');
+    return false;
+  }
+  const mixed = primary && primaryCount > 0 && regions[children.at(-1)!]!.kind === 'direct';
+  if (mixed) {
+    const direct = regions[children.at(-1)!]!;
+    const split = direct.count > SUMMARY_TILE_CAPACITY;
+    check(split === direct.level > 0, 'Invalid mixed direct tile size');
+  }
+  if (
+    (primary && primaryCount > 0 && primaryCount <= SUMMARY_TILE_CAPACITY) ||
+    (kind === 'group' && level === 0)
+  ) {
+    check(
+      children.length === primaryCount + Number(mixed) &&
+        (primary || (primaryCount >= 2 && primaryCount <= SUMMARY_TILE_CAPACITY)),
+      'Invalid summary tile occupancy',
+    );
+    let previousU = -Infinity;
+    let previousV = -Infinity;
+    for (let i = 0; i < primaryCount; i++) {
+      const child = regions[children[i]!]!;
+      const { u, v } = child.fragment;
+      check(
+        child.kind === 'primary' &&
+          (primary || inTile(region, u, v)) &&
+          (v > previousV || (v === previousV && u > previousU)),
+        'Invalid summary tile member',
+      );
+      previousU = u;
+      previousV = v;
+    }
+  } else if (mixed) {
+    check(
+      children.length === 2 && regions[children[0]!]!.kind === 'group',
+      'Invalid mixed summary tiles',
+    );
+  } else {
+    const branch = primary ? (primaryCount ? 'group' : 'direct') : kind;
+    checkTileBranch(region, regions, branch);
+  }
+  return false;
+}
+
 function* validateHierarchy(
   delivery: CompleteDelivery,
   input: LayoutGraph,
@@ -330,6 +449,7 @@ function* validateHierarchy(
   check(
     model.root === 0 &&
       Array.isArray(model.regions) &&
+      regions.length <= 2 * (fragments.length + n) &&
       regions[0]!.end === regions.length &&
       isTypedArrayWithLength(regionByRank, 'Int32Array', n) &&
       isAttachedArrayBuffer(regionByRank.buffer) &&
@@ -342,6 +462,7 @@ function* validateHierarchy(
   const ranks = new Map<number, number>();
   const leafRanks = new Uint8Array(n);
   const visited = new Int32Array(n);
+  const primaryCounts = new Uint32Array(regions.length);
   let rows = 0;
   let primaries = 0;
   for (let i = regions.length - 1; i >= 0; i--) {
@@ -371,6 +492,8 @@ function* validateHierarchy(
         region.tileV >= 0 &&
         Array.isArray(region.children) &&
         Array.isArray(regions[i]!.rows) &&
+        children.length <= SUMMARY_TILE_CAPACITY + 1 &&
+        region.rows.length <= SUMMARY_TILE_CAPACITY &&
         (!children.length || !region.rows.length) &&
         Number.isSafeInteger(region.end) &&
         region.end > i &&
@@ -411,6 +534,7 @@ function* validateHierarchy(
           bounds.maxHeightZ >= child.bounds.maxHeightZ,
         'Invalid summary subtree',
       );
+      primaryCounts[i]! += ground ? 1 : primaryCounts[childIndex]!;
       next = child.end;
       count += child.count;
       extent = Math.max(
@@ -421,6 +545,7 @@ function* validateHierarchy(
         promote(child.peak.rank);
       }
     }
+    const tiledRows = checkPartition(region, regions, primaryCounts[i]!);
     let previousU = -Infinity;
     let previousV = -Infinity;
     for (const rank of region.rows) {
@@ -445,6 +570,7 @@ function* validateHierarchy(
       const columns = chunk[table];
       const u = chunk.origin[0]! + columns.u[row]!,
         v = chunk.origin[1]! + columns.v[row]!;
+      check(!tiledRows || inTile(region, u, v), 'Invalid direct tile member');
       check(v > previousV || (v === previousV && u > previousU), 'Invalid summary row order');
       previousU = u;
       previousV = v;
@@ -498,7 +624,6 @@ function* validateHierarchy(
       );
     }
     yield* validateGrid(region, input, heights, {
-      unordered: false,
       ...(i === 0 && overview ? { acceptedMembers: overview.members } : {}),
       rankAt(_ordinal, u, v, w, h) {
         const rank = ranks.get(location(u, v));
@@ -528,7 +653,7 @@ export function* validateDelivery(
   layout: LayoutOptions,
   pack: WorldPack = Prisms,
   overview?: OverviewDelivery,
-): Generator<void, void> {
+): Generator<void, ValidatedTargetData | undefined> {
   check(delivery.phase === 'overview' || delivery.phase === 'complete', 'Invalid graph phase');
   const heights = yield* measureHeights(input, pack);
   const order = primaryOrder(input);
@@ -565,5 +690,5 @@ export function* validateDelivery(
   yield* validateSpatialIndex(index, structure);
   yield* validateHierarchy(delivery, input, heights, targets!, overview);
   yield* validateOverviewIndexSteps(overviewIndex, model.regions, 0);
-  provideValidatedTargets(snapshot, targets!);
+  return targets!;
 }

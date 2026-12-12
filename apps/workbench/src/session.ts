@@ -17,6 +17,7 @@ export function openSession(
 ) {
   let grant = 1;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial.scene, grant);
+  let graphStage: GraphState['stage'] | null = null;
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let active = true;
@@ -50,6 +51,7 @@ export function openSession(
       if (state.stage === 'loading' || state.stage === 'revoked') {
         hud.clearFrame();
       }
+      graphStage = state.stage;
       window.__observeWorkbench?.({
         type: 'graph',
         stage: state.stage,
@@ -59,6 +61,15 @@ export function openSession(
     },
     onStateChange(state) {
       if (active) {
+        if (state === 'failed') {
+          prepared = null;
+          // A benchmark replaces the graph with an explicit scene. Only a
+          // still mounted graph can report its own terminal failure.
+          if (graphStage && graphStage !== 'failed') {
+            graphStage = null;
+            onGraph(null);
+          }
+        }
         window.__observeWorkbench?.({ type: 'state', state });
         stateListener?.(state);
         hud.state(state);
@@ -129,8 +140,19 @@ export function openSession(
         if ('graph' in prepared) {
           engine.setGraph(prepared.graph, prepared.options);
         } else {
-          engine.setScene(prepared.snapshot, prepared.options);
+          graphStage = null;
           onGraph(null);
+          try {
+            engine.setScene(prepared.snapshot, prepared.options);
+          } catch (error) {
+            if (engine.getStats().state !== 'failed') {
+              throw error;
+            }
+            return;
+          }
+          if (!prepared) {
+            return;
+          }
           observeScene(settings.scene, prepared);
         }
       }
@@ -143,7 +165,18 @@ export function openSession(
       if (applied.motion !== settings.motion || restoreScene) {
         engine.setReducedMotion(reducedMotion(settings));
       }
-      if (changed || action !== 'change') {
+      if (action === 'navigate' && !changed && prepared && 'graph' in prepared) {
+        // A pending first frame still owns its automatic fit. After that,
+        // combine the ground footprint and peak envelope without reopening.
+        const root = engine.interaction.getTarget(prepared.rootId);
+        const peak = engine.interaction.getTarget(prepared.peakId);
+        if (root && peak) {
+          engine.fitBounds(
+            { ...root.bounds, maxHeightZ: peak.bounds.maxHeightZ },
+            { paddingCss: 8, durationMs: 0 },
+          );
+        }
+      } else if (changed || action !== 'change') {
         resetView(settings);
       }
       applied = settings;

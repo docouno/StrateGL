@@ -33,6 +33,7 @@ async function start(page: Page, controlled = false, revokeOnReady = false) {
         version: { source: 'db', view: 'filter', data: 'v1', access: 'private', layout: 'grid' },
       };
       const states: GraphState[] = [];
+      const hooks: { onGraphState?: (event: GraphState) => void } = {};
       let snapshot: GraphSnapshot | undefined;
       let installation: GraphInstallation;
       let worker: Worker;
@@ -46,6 +47,7 @@ async function start(page: Page, controlled = false, revokeOnReady = false) {
         if (revokeOnReady && event.stage === 'ready') {
           lab.engine.revokeGraph();
         }
+        hooks.onGraphState?.(event);
       };
       const arm = () => {
         worker = new Worker('/layout-worker.mjs', { type: 'module' });
@@ -109,6 +111,7 @@ async function start(page: Page, controlled = false, revokeOnReady = false) {
           return release;
         },
         states,
+        hooks,
         clicks,
         before,
         abort,
@@ -408,9 +411,16 @@ test('revocation beats context replay and release of the original worker respons
 
 test('withdraws an overview and its targets on a terminal upload failure', async ({ page }) => {
   const handle = await overview(page);
-  await handle.evaluate(({ engine, release }) => {
+  const updates = await handle.evaluateHandle(({ engine, release, hooks }) => {
     const { gl } = window.runtimeLab;
     engine.interaction.select('summit');
+    const updates: string[][] = [];
+    engine.interaction.subscribe(() => updates.push([...engine.interaction.selection]));
+    hooks.onGraphState = (event) => {
+      if (event.stage === 'failed') {
+        throw new Error('test failure observer');
+      }
+    };
     let writes = 0;
     Object.defineProperty(gl, 'bufferData', {
       value: new Proxy(gl.bufferData.bind(gl), {
@@ -423,10 +433,44 @@ test('withdraws an overview and its targets on a terminal upload failure', async
       }),
     });
     release!();
+    return updates;
   });
   await expect.poll(() => handle.evaluate(({ engine }) => engine.getStats().state)).toBe('failed');
   expect(await page.evaluate(cleared)).toEqual(empty);
   expect(await handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('failed');
+  expect(await updates.evaluate((updates) => updates.at(-1))).toEqual([]);
+  expect(await page.evaluate(() => window.runtimeLab.states.at(-1)?.event)).toBe('failed');
+  await expect(
+    handle.evaluate(({ engine }) => {
+      const lab = window.runtimeLab;
+      engine.setScene(lab.layout.packScene(lab.scene()));
+    }),
+  ).rejects.toThrow('Render backend failed');
+  expect(await handle.evaluate(({ engine }) => engine.interaction.getTarget('test-0'))).toBeNull();
+});
+
+test('keeps graph targets cleared if the replacing scene fails to upload', async ({ page }) => {
+  const handle = await overview(page);
+  const result = await handle.evaluate(({ engine }) => {
+    const lab = window.runtimeLab;
+    const next = lab.layout.packScene(lab.scene());
+    engine.interaction.select('summit');
+    const updates: string[][] = [];
+    engine.interaction.subscribe(() => updates.push([...engine.interaction.selection]));
+    Object.defineProperty(lab.gl, 'bufferData', {
+      value() {
+        throw new Error('Injected replacement failure');
+      },
+    });
+    engine.setScene(next);
+    return {
+      state: engine.getStats().state,
+      target: engine.interaction.getTarget('test-0'),
+      updates,
+    };
+  });
+  expect(result).toEqual({ state: 'failed', target: null, updates: [[]] });
+  expect(await page.evaluate(cleared)).toEqual(empty);
 });
 
 test('revocation from the ready callback suppresses the frame and cache callbacks', async ({
@@ -624,6 +668,120 @@ test('revocation invalidates preparation even when no graph is installed yet', a
   expect(await handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('revoked');
 });
 
+for (const stage of ['revoked', 'cancelled'] as const) {
+  test('stops reading accented containers and cache data when ' + stage, async ({ page }) => {
+    const handle = await overview(page);
+    const result = await handle.evaluate(({ engine, source, options }, stage) => {
+      const reads: string[] = [];
+      const abort = new AbortController();
+      const containers = source.input.containers.map(({ id, parentId }) => ({
+        parentId,
+        get id() {
+          reads.push(id);
+          if (stage === 'revoked') {
+            engine.revokeGraph();
+          } else {
+            abort.abort();
+          }
+          return id;
+        },
+      }));
+      try {
+        engine.setGraph(
+          {
+            ...source,
+            input: { ...source.input, containers },
+            signal: abort.signal,
+            get initialSnapshot(): GraphSnapshot {
+              reads.push('snapshot');
+              return {} as GraphSnapshot;
+            },
+          },
+          { ...options, containerAccents: new Map([['inner', '#ffffff']]) },
+        );
+        return { reads, rejected: false };
+      } catch (error) {
+        return { reads, rejected: error instanceof RangeError };
+      }
+    }, stage);
+    expect(result).toEqual({ reads: ['root'], rejected: stage === 'revoked' });
+    await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe(stage);
+    expect(await page.evaluate(cleared)).toEqual(empty);
+  });
+}
+
+test('publishes one reset when the worker repeats the revocation during teardown', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  const result = await handle.evaluate(({ engine, worker, states }) => {
+    engine.interaction.select('summit');
+    const updates: string[][] = [];
+    engine.interaction.subscribe(() => updates.push([...engine.interaction.selection]));
+    const terminate = worker.terminate.bind(worker);
+    worker.terminate = () => {
+      terminate();
+      engine.revokeGraph();
+    };
+    engine.revokeGraph();
+    return { updates, revoked: states.filter((event) => event.stage === 'revoked').length };
+  });
+  expect(result).toEqual({ updates: [[]], revoked: 1 });
+  expect(await page.evaluate(cleared)).toEqual(empty);
+});
+
+for (const revoke of [true, false]) {
+  test(
+    'discards a scene when an ID getter installs a ' + (revoke ? 'revoked' : 'live') + ' graph',
+    async ({ page }) => {
+      const handle = await overview(page, true);
+      const during = await handle.evaluate(({ engine, source, options, hooks }, revoke) => {
+        const lab = window.runtimeLab;
+        const { interaction } = engine;
+        const next = lab.layout.packScene(lab.scene());
+        const { id } = next.nodes[0]!;
+        let replaced = false;
+        hooks.onGraphState = ({ stage, installation }) => {
+          if (stage === 'loading') {
+            try {
+              interaction.sync({ installation, selection: [id] });
+            } catch (error) {
+              if (!(error instanceof RangeError)) {
+                throw error;
+              }
+            }
+          }
+        };
+        Object.defineProperty(next.nodes[0]!, 'id', {
+          get() {
+            if (!replaced && !interaction.getTarget('summit')) {
+              replaced = true;
+              engine.setGraph(source, options);
+              if (revoke) {
+                engine.revokeGraph();
+              }
+            }
+            return id;
+          },
+        });
+        try {
+          engine.setScene(next);
+        } catch (error) {
+          if (!(error instanceof RangeError)) {
+            throw error;
+          }
+        }
+        return { replaced, target: interaction.getTarget(id) };
+      }, revoke);
+      expect(during).toEqual({ replaced: true, target: null });
+      await expect
+        .poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage))
+        .toBe(revoke ? 'revoked' : 'ready');
+      expect(await handle.evaluate(({ engine }) => engine.interaction.selection)).toEqual([]);
+    },
+  );
+}
+
 for (const action of ['setGraph', 'revokeGraph', 'setScene'] as const) {
   test(
     action + ' clears targets before worker teardown and preserves any nested installation',
@@ -793,4 +951,40 @@ test('fits a tall graph in the mode selected between preparation and the first f
   });
   expect(top.y).toBeGreaterThanOrEqual(7.99);
   expect(top.y).toBeLessThan(420);
+});
+
+test('follows a pending initial fit but preserves an explicit graph pose on scene replacement', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  const result = await handle.evaluate(async ({ engine, source, options }) => {
+    const lab = window.runtimeLab;
+    const point = (u: number, v: number) => engine.project(u, v, 0, { x: 0, y: 0 });
+    const pose = () => [point(0, 0), point(1, 1)];
+    engine.flyTo({ centerU: 3, centerV: 4, zoom: 15 }, 0);
+    const before = pose();
+    engine.setScene(lab.layout.packScene(lab.scene()));
+    await lab.ticks(2);
+    const after = pose();
+    engine.setGraph(source, options);
+    engine.setScene(lab.layout.packScene(lab.scene(10_000)));
+    await lab.ticks(2);
+    return { before, after, centered: point(10_008, -9_992) };
+  });
+  expect(result.after).toEqual(result.before);
+  expect(result.centered).toEqual({ x: 320, y: 210 });
+});
+
+test('captures only declared world pack data on mount and replacement', async ({ page }) => {
+  await runtimePage(page);
+  const result = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const scene = lab.layout.packScene(lab.scene());
+    const worldPack = { ...lab.api.Prisms, debug: () => 'host method' };
+    const engine = lab.mount({ scene, worldPack });
+    engine.setWorldPack({ ...worldPack, id: 'alternate' });
+    await lab.ticks(2);
+    return engine.interaction.getTarget('test-0')?.id;
+  });
+  expect(result).toBe('test-0');
 });

@@ -185,3 +185,7 @@ if (item) {
     });
   }
 }
+
+export function cachedParts(value: GraphSnapshot) {
+  return [value.result, value.result.model, value.result.overviewIndex] as const;
+}

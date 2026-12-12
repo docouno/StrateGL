@@ -53,7 +53,7 @@ export function Controls({
         </dl>
         {graph && (
           <div className="choices graph-actions">
-            <button disabled={graph.stage === 'revoked'} onClick={onRevoke}>
+            <button disabled={failed || graph.stage === 'revoked'} onClick={onRevoke}>
               Revoke access
             </button>
             <button disabled={backend !== 'ready'} onClick={onReopen}>

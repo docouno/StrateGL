@@ -65,7 +65,7 @@ export default defineConfig({
             )
           );
         }
-        if (id.endsWith('/src/worker.ts')) {
+        if (id.endsWith('/src/transport.ts')) {
           code = inject(
             code,
             'worker.postMessage(job, transfers.slice());',

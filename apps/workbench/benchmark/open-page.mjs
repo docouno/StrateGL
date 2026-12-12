@@ -12,7 +12,7 @@ export async function initialize({ execution, hash, failure }) {
   window.input = JSON.parse(new TextDecoder().decode(bytes));
 }
 
-export function start({ hash, execution, viewMode, maxInstances, peak, recovery, failure }) {
+export function start({ hash, viewMode, maxInstances, peak, recovery, failure }) {
   const host = document.querySelector('main');
   const version = {
     source: 'fixture',
@@ -22,17 +22,23 @@ export function start({ hash, execution, viewMode, maxInstances, peak, recovery,
     layout: 'prisms',
   };
   const graph = { input: window.input, version };
+  const report = (window.report = { states: [], frames: [], errors: [], longTasks: [] });
+  const errors = report.errors;
   if (failure === 'timeout') {
-    graph.workerFactory = () =>
-      new Worker(URL.createObjectURL(new Blob([''], { type: 'text/javascript' })));
+    graph.workerFactory = () => {
+      try {
+        return new Worker(URL.createObjectURL(new Blob([''], { type: 'text/javascript' })));
+      } catch (error) {
+        errors.push('Could not create the silent Worker: ' + String(error));
+        throw error;
+      }
+    };
   } else if (failure === 'factory') {
     graph.workerFactory = () => {
       throw new Error('Rejected factory');
     };
   }
   const lod = { maxInstances };
-  const report = (window.report = { states: [], frames: [], errors: [], longTasks: [] });
-  const errors = report.errors;
   const finish = Promise.withResolvers();
   let measuring = true;
   const done = () => {
@@ -41,7 +47,7 @@ export function start({ hash, execution, viewMode, maxInstances, peak, recovery,
     longTasks.disconnect();
     finish.resolve(report);
   };
-  const installations = new Set();
+  const installations = new Map();
   let retried = false;
   let hit;
 
@@ -56,12 +62,14 @@ export function start({ hash, execution, viewMode, maxInstances, peak, recovery,
   }
 
   function onGraphState({ installation, ...event }) {
-    installations.add(installation);
     const at = performance.now();
+    if (!installations.has(installation)) {
+      installations.set(installation, installations.size + 1);
+    }
     window.phase = event.stage;
     report.states.push({
       ...event,
-      installation: installations.size,
+      installation: installations.get(installation),
       at,
       gl: window.glStorage?.(),
     });
@@ -72,9 +80,6 @@ export function start({ hash, execution, viewMode, maxInstances, peak, recovery,
       errors.push(event.reason || event.stage);
       done();
     } else if (event.stage === 'ready') {
-      if (event.execution !== execution || installations.size !== (recovery ? 2 : 1)) {
-        errors.push('Unexpected transport or installation');
-      }
       // Allow the compositor to report the final submission. This time is
       // outside all successful presentation timestamps.
       setTimeout(done, 500);
@@ -132,8 +137,9 @@ export function start({ hash, execution, viewMode, maxInstances, peak, recovery,
       stats.requiredInstances === null &&
       stats.submittedInstances <= maxInstances &&
       covered &&
-      ground?.hit?.id === 'c0' &&
-      tower?.hit?.id === peak;
+      ground?.hit?.kind === 'container' &&
+      tower?.hit?.kind === 'node' &&
+      tower.hit.id === peak;
     const surface = {
       visible:
         !document.hidden &&
@@ -159,7 +165,7 @@ export function start({ hash, execution, viewMode, maxInstances, peak, recovery,
     report.frames.push({
       frameId,
       stage: window.phase,
-      installation: installations.size,
+      installation: report.states.at(-1)?.installation,
       stats,
       surface,
       root,

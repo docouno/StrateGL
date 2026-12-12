@@ -9,6 +9,7 @@ import { buildDigest, confirmDisplay, displayVerdict } from './driver.ts';
 import { trackStorage } from './gl-memory.mjs';
 import { openingReference, matchesOpening } from './open-coverage.ts';
 import { measurePresentation } from './open-trace.ts';
+import { matchesTransport } from './open-transport.ts';
 import { initialize, start } from './open-page.mjs';
 import { loseFirstWorker, observeTransfers, processPeaks, sampleHeap } from './open-memory.mjs';
 
@@ -223,6 +224,9 @@ async function measure({ expected, ...options }, memory) {
       clearTimeout(deadline);
     }
     result.errors.push(...result.page.errors);
+    if (!matchesTransport(result.page, options)) {
+      result.errors.push('Unexpected transport path, installation, reason or startup delay.');
+    }
     if (!result.page.frames.length) {
       result.errors.push('No successful submission.');
     }

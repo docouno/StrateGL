@@ -10,6 +10,7 @@ interface Contact {
 }
 
 interface PointerNavigation<Press> {
+  canNavigate(): boolean;
   size(): { readonly width: number; readonly height: number };
   scale(): { readonly x: number; readonly y: number } | null;
   zoomAt(xCss: number, yCss: number, factor: number): void;
@@ -82,7 +83,13 @@ export function attachNavigation<Press>(
   }
 
   function usable(rect: DOMRect): boolean {
-    if (rect.width > 0 && rect.height > 0 && camera.widthCss > 0 && camera.heightCss > 0) {
+    if (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      camera.widthCss > 0 &&
+      camera.heightCss > 0 &&
+      (!pointer || pointer.canNavigate())
+    ) {
       return true;
     }
     resetBaselines();
@@ -448,7 +455,8 @@ export function attachNavigation<Press>(
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
-      (event.shiftKey && event.key !== '+')
+      (event.shiftKey && event.key !== '+') ||
+      (pointer && !pointer.canNavigate())
     ) {
       return;
     }

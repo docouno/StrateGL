@@ -9,20 +9,20 @@ export interface CellTable {
 const STRIDE = 15;
 
 /** Cloning thousands of tiny buffers dominates the first delivery. Transfer
- * one row table and one contiguous run table, preserving Float64 endpoints. */
+ * one row table and one contiguous run table. The last column holds the
+ * exclusive run end or -(first row + 1) for a shared run view. */
 export function encodeCells(cells: readonly SummaryCell[]): CellTable {
   const values = new Float64Array(cells.length * STRIDE);
+  const owners = new Map<Float64Array, number>();
   let length = 0;
-  for (const cell of cells) {
-    length += cell.runs.length;
-  }
-  const runs = new Float64Array(length);
-  let i = 0,
-    end = 0;
-  for (const cell of cells) {
+  let i = 0;
+  for (const [row, cell] of cells.entries()) {
     const { bounds } = cell;
-    runs.set(cell.runs, end);
-    end += cell.runs.length;
+    const owner = owners.get(cell.runs);
+    if (owner === undefined) {
+      owners.set(cell.runs, row);
+      length += cell.runs.length;
+    }
     values[i++] = cell.u;
     values[i++] = cell.v;
     values[i++] = cell.spanU;
@@ -37,7 +37,13 @@ export function encodeCells(cells: readonly SummaryCell[]): CellTable {
     values[i++] = cell.heightSum;
     values[i++] = cell.blockHeight;
     values[i++] = cell.peakOffset;
-    values[i++] = end;
+    values[i++] = owner === undefined ? length : -(owner + 1);
+  }
+  const runs = new Float64Array(length);
+  let start = 0;
+  for (const view of owners.keys()) {
+    runs.set(view, start);
+    start += view.length;
   }
   return { values, runs };
 }
@@ -65,10 +71,31 @@ export function* decodeCells({ values, runs }: CellTable): Generator<void, Summa
       heightSum = values[i + 11]!,
       peakOffset = values[i + 13]!;
     const end = values[i + 14]!;
-    check(
-      Number.isSafeInteger(end) && end >= start && end <= runs.length && end % RUN_STRIDE === 0,
-      'Invalid summary run range',
-    );
+    let view: Float64Array<ArrayBuffer>;
+    if (end < 0) {
+      const owner = -end - 1;
+      const offset = owner * STRIDE;
+      check(
+        Number.isSafeInteger(end) && owner < cells.length && values[offset + 14]! >= 0,
+        'Invalid summary run reference',
+      );
+      // Only block height and peak offset can differ between variants.
+      // Identical local runs at different world origins must stay separate.
+      for (let k = 0; k < 12; k++) {
+        check(values[i + k] === values[offset + k], 'Mismatched summary run support');
+      }
+      view = cells[owner]!.runs;
+    } else {
+      check(
+        Number.isSafeInteger(end) &&
+          end <= runs.length &&
+          end % RUN_STRIDE === 0 &&
+          (count === 0 ? end === start : end > start && end - start <= count * RUN_STRIDE),
+        'Invalid summary run range',
+      );
+      view = runs.subarray(start, end);
+      start = end;
+    }
     cells.push({
       u: values[i]!,
       v: values[i + 1]!,
@@ -90,9 +117,8 @@ export function* decodeCells({ values, runs }: CellTable): Generator<void, Summa
       blockHeight: values[i + 12]!,
       blockCount: peakOffset < 0 ? count : count - 1,
       peakOffset,
-      runs: runs.subarray(start, end),
+      runs: view,
     });
-    start = end;
   }
   check(start === runs.length, 'Unexpected summary runs');
   return cells;

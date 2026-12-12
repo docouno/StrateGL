@@ -140,11 +140,26 @@ function fitLift(bounds: Bounds): number {
   return ISO_HEIGHT * lerp(bounds.minZ, bounds.maxHeightZ, 0.5);
 }
 
+function fitCenter(min: number, max: number, lift: number): number {
+  const mid = lerp(min, max, 0.5);
+  // Include any half-step lost to midpoint rounding before applying the height shift.
+  const residual = (max - mid - (mid - min)) / 2;
+  return mid + (residual - lift);
+}
+
+function fitAxisScale(size: number, radius: number): number {
+  // Subtracting two overflowing isometric offsets can produce NaN.
+  if (!Number.isFinite(radius)) {
+    return MIN_PLAN;
+  }
+  return radius === 0 ? Infinity : size / 2 / radius;
+}
+
 /** A pending fit can be applied after switching to isometric view. */
 export function validateIsometricFitBounds(bounds: Bounds): void {
   const lift = fitLift(bounds);
-  finite(lerp(bounds.minU, bounds.maxU, 0.5) - lift, 'centerU');
-  finite(lerp(bounds.minV, bounds.maxV, 0.5) - lift, 'centerV');
+  finite(fitCenter(bounds.minU, bounds.maxU, lift), 'centerU');
+  finite(fitCenter(bounds.minV, bounds.maxV, lift), 'centerV');
 }
 
 interface Flight {
@@ -344,17 +359,27 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       if (w <= 0 || h <= 0) {
         return;
       }
-      const du = maxU - minU,
-        dv = maxV - minV;
       const iso = mode === 'isometric';
-      const spanX = iso ? du + dv : du;
-      const spanY = iso ? du / 2 + dv / 2 + ISO_HEIGHT * (maxHeightZ - minZ) : dv;
-      const scale =
-        spanX === 0 && spanY === 0
-          ? null
-          : clampPlan(Math.min(spanX ? w / spanX : Infinity, spanY ? h / spanY : Infinity));
       const lift = iso ? fitLift(fitBoundsScratch) : 0;
-      transitionTo(lerp(minU, maxU, 0.5) - lift, lerp(minV, maxV, 0.5) - lift, scale, durationMs);
+      const u = fitCenter(minU, maxU, lift);
+      const v = fitCenter(minV, maxV, lift);
+      if (minU === maxU && minV === maxV && (!iso || minZ === maxHeightZ)) {
+        transitionTo(u, v, null, durationMs);
+        return;
+      }
+
+      // The representable center can be off by half a cell at large origins.
+      // Fit the farther edge on each projected axis relative to that actual pose.
+      const u0 = minU - u,
+        u1 = maxU - u;
+      const v0 = minV - v,
+        v1 = maxV - v;
+      const radiusX = iso ? Math.max(v1 - u0, u1 - v0) : Math.max(-u0, u1);
+      const radiusY = iso
+        ? Math.max(ISO_HEIGHT * maxHeightZ - (u0 / 2 + v0 / 2), u1 / 2 + v1 / 2 - ISO_HEIGHT * minZ)
+        : Math.max(-v0, v1);
+      const scale = clampPlan(Math.min(fitAxisScale(w, radiusX), fitAxisScale(h, radiusY)));
+      transitionTo(u, v, scale, durationMs);
     },
     setReducedMotion(reduce) {
       reduced = reduce;

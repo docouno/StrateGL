@@ -1,6 +1,14 @@
 import { copyAttributes } from './attributes.js';
 import type { Attributes, Edge, EdgeEnd, LayoutGraph, Node } from './model.js';
-import { checkId, portNames, uint32, unique, type ReadSignal } from './validation.js';
+import {
+  afterRead,
+  checkId,
+  portNames,
+  readRow,
+  uint32,
+  unique,
+  type ReadSignal,
+} from './validation.js';
 
 const DIRECTED = 1;
 const WEIGHTED = 2;
@@ -76,14 +84,6 @@ class Ranks {
   }
 }
 
-function row<T>(rows: readonly T[], i: number, name: string): T {
-  const item = Object.hasOwn(rows, i) ? rows[i] : undefined;
-  if (!item || typeof item !== 'object') {
-    throw new Error(`Invalid row: ${name}[${i}]`);
-  }
-  return item;
-}
-
 /** Validate IDs and references once, before the worker takes ownership. */
 export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator<void, GraphEdges> {
   const { nodes, landmarks, containers, edges } = graph;
@@ -105,7 +105,7 @@ export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator
       if ((i & 2047) === 2047) {
         yield;
       }
-      const { id, ports: names } = row<Pick<Node, 'id' | 'ports'>>(rows, i, key);
+      const { id, ports: names } = readRow<Pick<Node, 'id' | 'ports'>>(rows, i, key);
       ranks.add(id, start + i, key === 'containers' ? 'container.id' : 'entity ID');
       if (names !== undefined) {
         ports.set(start + i, portNames(names, id));
@@ -123,7 +123,8 @@ export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator
     if (!end || typeof end !== 'object') {
       throw new Error(`Invalid edge endpoint ${field} of ${id}`);
     }
-    const { entityId, portId } = end;
+    const entityId = afterRead(end.entityId, signal);
+    const portId = afterRead(end.portId, signal);
     const rank = ranks.get(entityId);
     if (rank === undefined || (portId !== undefined && !ports.get(rank)?.has(portId))) {
       throw new Error(`Unknown edge endpoint ${field} of ${id}`);
@@ -132,7 +133,7 @@ export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator
     return portId;
   }
 
-  const size = edges.length;
+  const size = afterRead(edges.length, signal);
   const ids = new Array<string>(size);
   const from = new Uint32Array(size);
   const to = new Uint32Array(size);
@@ -143,8 +144,11 @@ export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator
   for (let i = 0; i < size; i++) {
     if ((i & 2047) === 2047) {
       yield;
+      signal?.throwIfAborted();
     }
-    const { id, directed, source, target, weight, metadata } = row(edges, i, 'edges');
+    const edge = readRow(edges, i, 'edges', signal);
+    const id = afterRead(edge.id, signal);
+    const { directed, source, target, weight, metadata } = edge;
     signal?.throwIfAborted();
     seen.add(id, i, 'edge.id');
     if (typeof directed !== 'boolean') {
@@ -162,10 +166,9 @@ export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator
       details.set(i, {
         sourcePortId,
         targetPortId,
-        metadata: metadata === undefined ? undefined : copyAttributes(metadata, true),
+        metadata: metadata === undefined ? undefined : copyAttributes(metadata, true, signal),
       });
     }
-    signal?.throwIfAborted();
   }
   return { from, to, weights, rows: { ids, flags, details } };
 }

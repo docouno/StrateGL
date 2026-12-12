@@ -470,19 +470,6 @@ export function validateSceneSnapshot(
   return targets ?? structure;
 }
 
-// A private graph delivery is validated once. Its controller consumes the
-// resulting slot table before the first frame; public snapshots never use it.
-const validated = new WeakMap<SceneSnapshot, ValidatedTargetData>();
-export function provideValidatedTargets(snapshot: SceneSnapshot, data: ValidatedTargetData): void {
-  validated.set(snapshot, data);
-}
-
-export function takeValidatedTargets(snapshot: SceneSnapshot): ValidatedTargetData | undefined {
-  const targets = validated.get(snapshot);
-  validated.delete(snapshot);
-  return targets;
-}
-
 export function* validateSnapshotSteps(
   snapshot: SceneSnapshot,
   collectTargets = false,

@@ -80,6 +80,10 @@ export function prepareSource(scene: ScenePreset, access: number) {
   };
   return {
     graph,
+    // Both presets put the root and the peak with the tallest envelope first.
+    // These two targets are available as soon as the overview is presented.
+    rootId: graph.input.containers[0]!.id,
+    peakId: graph.input.nodes[0]!.id,
     specimenSource: large ? flatSpecimens(graph.input) : graph.input,
     options: { lod: { maxInstances: large ? flatPreset.maxInstances : 48_000 } },
   };

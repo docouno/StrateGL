@@ -3,7 +3,6 @@ import { layoutGraph, packScene, type LayoutGraph, type LayoutOptions } from '..
 import { encodeEdges } from '../src/layout/edges.js';
 import { drain } from '../src/layout/steps.js';
 import { buildSummaries } from '../src/layout/summary.js';
-import { takeValidatedTargets } from '../src/layout/validate-snapshot.js';
 import {
   produceGraph,
   validateDelivery,
@@ -34,12 +33,15 @@ function deliveries(graph: LayoutGraph, pack = Prisms, layout: LayoutOptions = {
       expect(overview).toBeUndefined();
       overview = delivery;
       expect('snapshot' in delivery).toBe(false);
-      drain<void>(validateDelivery(delivery, graph, layout, pack));
+      drain(validateDelivery(delivery, graph, layout, pack));
     } else {
       expect(overview).toBeDefined();
       expect(received.phase === 'complete' && !('nodes' in received.snapshot)).toBe(true);
       complete = delivery;
-      drain<void>(validateDelivery(delivery, graph, layout, pack, overview));
+      const targets = drain(validateDelivery(delivery, graph, layout, pack, overview));
+      expect(targets?.slots.size).toBe(
+        graph.containers.length + graph.nodes.length + graph.landmarks.length,
+      );
     }
   }
   expect(complete).toBeDefined();
@@ -76,10 +78,6 @@ function compare(graph: LayoutGraph, pack = Prisms, layout: LayoutOptions = {}) 
     peak: root.peak && { ...root.peak, address: null },
   });
   expect(complete.model.regions).toEqual(model.regions);
-  expect(takeValidatedTargets(complete.snapshot)?.slots.size).toBe(
-    graph.containers.length + graph.nodes.length + graph.landmarks.length,
-  );
-  expect(takeValidatedTargets(complete.snapshot)).toBeUndefined();
   return overview.root;
 }
 
@@ -98,13 +96,13 @@ it('keeps the unit pitch and the clear lane across adjacent overview cells', () 
   const { runs } = overview.root.cells[0]!;
   expect([...runs]).toEqual([1, 1, 1, 1, 2, 2]);
   runs[4] = 1;
-  expect(() => drain<void>(validateDelivery(overview, graph, {}))).toThrow(/run/);
+  expect(() => drain(validateDelivery(overview, graph, {}))).toThrow(/run/);
 
   const partial = unitGraph(4);
   const tail = deliveries(partial).overview;
   expect(tail.root.cells[0]!.runs[6]).toBe(5);
   tail.root.cells[0]!.runs[6] = 3;
-  expect(() => drain<void>(validateDelivery(tail, partial, {}))).toThrow(/unit slot/);
+  expect(() => drain(validateDelivery(tail, partial, {}))).toThrow(/unit slot/);
 
   const branches: LayoutGraph = {
     ...graph,
@@ -120,7 +118,7 @@ it('keeps the unit pitch and the clear lane across adjacent overview cells', () 
   expect(first!.peakOffset).toBe(-1);
   expect(second!.runs[1]).toBe(8);
   first!.runs[1] = 7;
-  expect(() => drain<void>(validateDelivery(split, branches, layout))).toThrow(/support/);
+  expect(() => drain(validateDelivery(split, branches, layout))).toThrow(/support/);
 
   // The tall shelf neighbor votes in another cell, so these two wide
   // supports legitimately share a run with a longer step.
@@ -133,6 +131,31 @@ it('keeps the unit pitch and the clear lane across adjacent overview cells', () 
     ],
   };
   expect(deliveries(shelf).overview.root.cells[0]!.runs[4]).toBe(5);
+});
+
+it('rejects shifts into reserve slots before accepting a nested or mixed overview', () => {
+  const wrapped: LayoutGraph = {
+    ...unitGraph(10),
+    containers: [
+      { id: 'W', parentId: null },
+      { id: 'R', parentId: 'W' },
+    ],
+  };
+  const unary = deliveries(wrapped).overview;
+  const runs = unary.root.cells[0]!.runs;
+  expect([...runs.slice(12)]).toEqual([1, 5, 1, 1, 2, 2]);
+  runs[16] = 3;
+  expect(() => drain(validateDelivery(unary, wrapped, {}))).toThrow(/coverage checksum/);
+
+  const mixed: LayoutGraph = {
+    ...unitGraph(4),
+    landmarks: [{ id: 'z', containerId: 'R', kind: 'L', footprint: [2, 1] }],
+  };
+  const shelf = deliveries(mixed).overview;
+  const tail = shelf.root.cells[0]!.runs;
+  expect(tail[12]).toBe(5);
+  tail[12] = 3;
+  expect(() => drain(validateDelivery(shelf, mixed, {}))).toThrow(/coverage checksum/);
 });
 
 it('checks the types and metrics used by the first presentation', () => {
@@ -149,13 +172,13 @@ it('checks the types and metrics used by the first presentation', () => {
   ]) {
     const invalid = structuredClone(overview);
     Object.assign(invalid.root, change);
-    expect(() => drain<void>(validateDelivery(invalid, graph, {}))).toThrow();
+    expect(() => drain(validateDelivery(invalid, graph, {}))).toThrow();
   }
   const nested = summaryGraph();
   const branch = deliveries(nested).overview;
   for (const extent of [0, 3.5, branch.root.fragment.spanU + branch.root.fragment.spanV]) {
     Object.assign(branch.root, { extent });
-    expect(() => drain<void>(validateDelivery(branch, nested, {}))).toThrow(/extent/);
+    expect(() => drain(validateDelivery(branch, nested, {}))).toThrow(/extent/);
   }
 
   const unary = {
@@ -167,7 +190,7 @@ it('checks the types and metrics used by the first presentation', () => {
   };
   const wrapper = deliveries(unary).overview;
   Object.assign(wrapper.root, { extent: 3 });
-  expect(() => drain<void>(validateDelivery(wrapper, unary, {}))).toThrow(/extent/);
+  expect(() => drain(validateDelivery(wrapper, unary, {}))).toThrow(/extent/);
 });
 
 it('keeps the accepted set of ranks per cell and checks physical row order', () => {
@@ -182,10 +205,11 @@ it('keeps the accepted set of ranks per cell and checks physical row order', () 
   ] as const) {
     const { members } = value;
     [members[1], members[other]] = [members[other]!, members[1]!];
-    drain<void>(validateDelivery(value, graph, {}));
   }
-  drain<void>(validateDelivery(complete, graph, {}, Prisms, within));
-  expect(() => drain<void>(validateDelivery(complete, graph, {}, Prisms, across))).toThrow(
+  drain(validateDelivery(within, graph, {}));
+  expect(() => drain(validateDelivery(across, graph, {}))).toThrow(/coverage checksum/);
+  drain(validateDelivery(complete, graph, {}, Prisms, within));
+  expect(() => drain(validateDelivery(complete, graph, {}, Prisms, across))).toThrow(
     /cell membership/,
   );
 
@@ -196,15 +220,63 @@ it('keeps the accepted set of ranks per cell and checks physical row order', () 
   const ids = wire.snapshot.chunks[0]!.nodes.entityIndex;
   [ids[1], ids[16]] = [ids[16]!, ids[1]!];
   const reordered = drain(fromWire(wire, graph));
-  expect(() => drain<void>(validateDelivery(reordered, graph, {}))).toThrow(/row order/);
+  expect(() => drain(validateDelivery(reordered, graph, {}))).toThrow(/row order/);
   const root = wire.model.regions[0]!;
   Object.assign(root, {
     rows: root.rows.map((rank) => (rank === 1 ? 16 : rank === 16 ? 1 : rank)),
   });
   const swapped = drain(fromWire(wire, graph));
-  expect(() => drain<void>(validateDelivery(swapped, graph, {}, Prisms, overview))).toThrow(
+  expect(() => drain(validateDelivery(swapped, graph, {}, Prisms, overview))).toThrow(
     /cell membership/,
   );
+});
+
+it('checks terminal and parent tiles before exposing a completed hierarchy', () => {
+  const flat = unitGraph(257);
+  const { complete, overview } = deliveries(flat);
+  const leaf = complete.model.regions[2]!;
+  expect(leaf).toMatchObject({ kind: 'direct', level: 0, tileU: 0, tileV: 0 });
+  Object.assign(leaf, { level: 1 });
+  expect(() => drain(validateDelivery(complete, flat, {}, Prisms, overview))).toThrow(/tile/);
+
+  const graph: LayoutGraph = {
+    ...flat,
+    containers: [
+      ...flat.containers,
+      ...Array.from({ length: 257 }, (_, i) => ({ id: 'c' + i, parentId: 'R' })),
+    ],
+  };
+  const layout = { origin: { u: 2 ** 48 + 11, v: -513 } };
+  const mixed = deliveries(graph, Prisms, layout).complete;
+  for (const kind of ['direct', 'group']) {
+    for (const terminal of [true, false]) {
+      const part = mixed.model.regions.find(
+        (p) => p.kind === kind && (p.level === 0) === terminal,
+      )!;
+      for (const key of ['level', 'tileU', 'tileV'] as const) {
+        const value = part[key];
+        Object.assign(part, { [key]: value + 1 });
+        expect(() => drain(validateDelivery(mixed, graph, layout))).toThrow(/tile/);
+        Object.assign(part, { [key]: value });
+      }
+    }
+  }
+});
+
+it('keeps unsplit direct rows in a mixed owner even if they span several squares', () => {
+  const graph: LayoutGraph = {
+    ...unitGraph(256),
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+    ],
+  };
+  const { complete } = deliveries(graph);
+  const direct = complete.model.regions.at(-1)!;
+  expect(direct).toMatchObject({ kind: 'direct', level: 0, count: 256 });
+  expect(direct.bounds.maxU - direct.bounds.minU).toBeGreaterThan(16);
+  Object.assign(direct, { tileV: 1 });
+  expect(() => drain(validateDelivery(complete, graph, {}))).toThrow(/tile/);
 });
 
 it('delivers an empty primary, a mixed tree with exact ports, and an offset wide leaf', () => {
@@ -298,7 +370,7 @@ it('checks support, totals, promotion, addresses and index references before pub
   function rejectOverview(change: (value: OverviewDelivery) => void) {
     const value = structuredClone(overview);
     change(value);
-    expect(() => drain<void>(validateDelivery(value, graph, {}))).toThrow();
+    expect(() => drain(validateDelivery(value, graph, {}))).toThrow();
   }
   rejectOverview(({ root }) => {
     Object.assign(root, { cells: root.cells.slice(1) });
@@ -330,7 +402,7 @@ it('checks support, totals, promotion, addresses and index references before pub
   function rejectComplete(change: (value: CompleteDelivery) => void) {
     const value = structuredClone(complete);
     change(value);
-    expect(() => drain<void>(validateDelivery(value, graph, {}))).toThrow();
+    expect(() => drain(validateDelivery(value, graph, {}))).toThrow();
   }
   rejectComplete(({ model }) => {
     model.regionByRank[0] = 0;
@@ -348,12 +420,12 @@ it('checks support, totals, promotion, addresses and index references before pub
     structuredClone(index.buffer, { transfer: [index.buffer] });
   });
   const shifted = deliveries(graph, Prisms, { origin: { u: 1, v: 1 } }).complete;
-  expect(() =>
-    drain<void>(validateDelivery({ ...complete, index: shifted.index }, graph, {})),
-  ).toThrow(/spatial index/i);
+  expect(() => drain(validateDelivery({ ...complete, index: shifted.index }, graph, {}))).toThrow(
+    /spatial index/i,
+  );
   const current = structuredClone(overview);
   Object.assign(current.root.peak!, { u: 0 });
-  expect(() => drain<void>(validateDelivery(complete, graph, {}, Prisms, current))).toThrow(
+  expect(() => drain(validateDelivery(complete, graph, {}, Prisms, current))).toThrow(
     /root changed/i,
   );
 });

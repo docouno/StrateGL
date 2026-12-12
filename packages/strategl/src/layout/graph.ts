@@ -2,6 +2,7 @@ import { copyAttributes } from './attributes.js';
 import { decodeEdges, encodeEdges, type GraphEdges } from './edges.js';
 import type { Container, LayoutGraph, LayoutLeaf } from './model.js';
 import {
+  afterRead,
   checkId,
   indexPorts,
   visitRows,
@@ -31,6 +32,7 @@ export function* captureGraph(
 
 /** Capture named fields and indexed values once, before placement or transfer. */
 export function* readGraph(input: LayoutGraph, signal?: ReadSignal): Generator<void, GraphInput> {
+  signal?.throwIfAborted();
   const captured = captures.get(input);
   if (captured) {
     return captured;
@@ -41,27 +43,34 @@ export function* readGraph(input: LayoutGraph, signal?: ReadSignal): Generator<v
   yield* visitRows(
     input.containers,
     'containers',
-    ({ id, parentId, ports: source }) => {
+    (row) => {
+      const id = afterRead(row.id, signal);
       checkId(id, 'container.id');
-      const ports = readPorts(source, id, signal);
+      const parentId = afterRead(row.parentId, signal);
+      const ports = readPorts(row.ports, id, signal);
       containers.push(ports ? { id, parentId, ports } : { id, parentId });
     },
     signal,
   );
   const size = { spanU: 1, spanV: 1 };
   function read(input: LayoutGraph['nodes'][number]): LayoutGraph['nodes'][number] {
-    const { id, containerId } = input;
+    const id = afterRead(input.id, signal);
     checkId(id, 'object.id');
+    const containerId = afterRead(input.containerId, signal);
     const ports = readPorts(input.ports, id, signal);
-    const { footprint, attributes, heightEnvelope } = input;
-    readFootprint(footprint, id, size);
+    const footprint = afterRead(input.footprint, signal);
+    const attributes = afterRead(input.attributes, signal);
+    const heightEnvelope = afterRead(input.heightEnvelope, signal);
+    readFootprint(footprint, id, size, signal);
     return {
       id,
       containerId,
       ...(footprint === undefined ? {} : { footprint: [size.spanU, size.spanV] as const }),
       ...(ports === undefined ? {} : { ports }),
       ...(heightEnvelope === undefined ? {} : { heightEnvelope }),
-      ...(attributes === undefined ? {} : { attributes: copyAttributes(attributes) }),
+      ...(attributes === undefined
+        ? {}
+        : { attributes: copyAttributes(attributes, false, signal) }),
     };
   }
   yield* visitRows(input.nodes, 'nodes', (node) => nodes.push(read(node)), signal);

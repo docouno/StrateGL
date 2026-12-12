@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import * as grid from '../src/layout/grid.js';
+import { packSceneSteps } from '../src/layout/pack.js';
 import { packScene, type SceneSnapshot } from '../src/layout.js';
 import { sampleScene } from './scene-fixture.js';
 
@@ -229,9 +230,59 @@ it('preserves a path section too short for rounded local endpoints', () => {
   expect(pieces[0]!.t1).toBe(pieces[1]!.t0);
 });
 
+it.each([
+  [1, 2049, 1],
+  [2049, 1, 1],
+  [4, 4, 129],
+])('pauses while expanding %s by %s ground cells, fragment count %s', (width, depth, count) => {
+  const containers = Array.from({ length: count }, (_, i) => ({
+    id: String(i),
+    parentId: i ? String(i - 1) : null,
+  }));
+  const { origin, fragments } = sampleScene();
+  const steps = packSceneSteps({
+    origin,
+    containers,
+    fragments: containers.map(({ id, parentId }) => ({
+      ...fragments[0]!,
+      fragmentId: id,
+      logicalContainerId: id,
+      spatialHostId: parentId ?? id,
+      spanU: width * 16 - 1,
+      spanV: depth * 16 - 2,
+    })),
+    nodes: [],
+    placements: [],
+    landmarks: [],
+    edges: [],
+    routes: [],
+    corridors: [],
+  });
+  // Only count steps that convert ground coordinates, excluding later column writes.
+  const coordinates = vi.spyOn(grid, 'local');
+  let batches = 0;
+  let result = steps.next();
+  while (!result.done) {
+    if (coordinates.mock.calls.length) {
+      batches++;
+    }
+    coordinates.mockClear();
+    result = steps.next();
+  }
+  expect(batches).toBeGreaterThan(1);
+  expect(result.value.chunks).toHaveLength(width * depth);
+  const last = result.value.chunks.at(-1)!.ground;
+  expect(last.fragmentIndex).toHaveLength(count);
+  expect([last.fragmentIndex.at(-1), last.maxU.at(-1), last.maxV.at(-1)]).toEqual([
+    count - 1,
+    15,
+    14,
+  ]);
+});
+
 it('rejects impossible chunk counts before enumerating ground or path slices', () => {
   const s = sampleScene();
-  const enumerate = vi.spyOn(grid, 'forEachSlice').mockImplementation(() => {
+  const enumerate = vi.spyOn(grid, 'readSlice').mockImplementation(() => {
     throw new Error('Started enumeration');
   });
   expect(() =>
@@ -281,7 +332,7 @@ it('includes the decoded height of a port on the upper edge in the owner and fra
 
 it('checks the total sections of a whole path before expanding any ground or path', () => {
   const s = sampleScene();
-  const enumerate = vi.spyOn(grid, 'forEachSlice').mockImplementation(() => {
+  const enumerate = vi.spyOn(grid, 'readSlice').mockImplementation(() => {
     throw new Error('Started enumeration');
   });
   const points = [
@@ -313,7 +364,7 @@ it('checks the total sections of a whole path before expanding any ground or pat
 
 it('counts distinct chunk owners when several valid ranges could overflow the output array', () => {
   const s = sampleScene();
-  const enumerate = vi.spyOn(grid, 'forEachSlice').mockImplementation(() => {
+  const enumerate = vi.spyOn(grid, 'readSlice').mockImplementation(() => {
     throw new Error('Started enumeration');
   });
   const half = 2 ** 35;

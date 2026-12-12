@@ -11,7 +11,6 @@ import type { SummaryPeak } from '../layout/summary.js';
 import type { OverviewDelivery } from '../progressive/delivery.js';
 import {
   hasValidOrigin,
-  takeValidatedTargets,
   validateSceneSnapshot,
   type ValidatedTargetData,
 } from '../layout/validate-snapshot.js';
@@ -140,8 +139,10 @@ export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
 }
 
 /** Only an engine-owned delivery stays private from validation to installation. */
-export function buildGraphTargets(snapshot: SceneSnapshot): TargetIndex {
-  const targets = takeValidatedTargets(snapshot);
+export function buildGraphTargets(
+  snapshot: SceneSnapshot,
+  targets: ValidatedTargetData | undefined,
+): TargetIndex {
   check(targets !== undefined, 'Missing validated graph targets');
   return { snapshot, view: null, ...targets };
 }

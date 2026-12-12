@@ -17,6 +17,7 @@ import { runSteps } from '../progressive/steps.js';
 import {
   buildOverviewTargets,
   buildGraphTargets,
+  buildTargetIndex,
   getControllerTargetIndex,
   type TargetIndex,
 } from '../interaction/target-index.js';
@@ -25,6 +26,7 @@ import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
+import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { RenderBackendState, RenderFrame } from '../render/backend.js';
 import {
   createOwnedWebGL2Backend,
@@ -42,6 +44,7 @@ import { createFrameLoop, type FrameClock } from '../viewport/frame-loop.js';
 import { queryFrustumChunks } from '../viewport/frustum.js';
 import { nonnegative, readBounds, type ScreenPoint, type ViewMode } from '../viewport/geometry.js';
 import type { Surface } from '../viewport/surface-events.js';
+import { captureWorldPack } from '../world/capture.js';
 import { compileWorldPack } from '../world/compile.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import { Prisms } from '../world/prisms.js';
@@ -268,6 +271,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
   let generation = 0;
+  let revocation = 0;
   let pressed: PressGeometry | undefined;
   let debug: DebugFlags = {};
   let dpr = view.devicePixelRatio || 1;
@@ -297,7 +301,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   );
   // Reading interaction options can mount, edit and release the candidate.
   // Resolve its recipes and summaries only after those reads finish.
-  let pack = structuredClone(options.worldPack ?? Prisms);
+  let pack = captureWorldPack(options.worldPack ?? Prisms);
   let world = compileWorldPack(pack);
   let scene: SceneBinding | null =
     snapshot === undefined
@@ -373,8 +377,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return backend;
   }
 
+  function installationBackend(): OwnedWebGL2Backend {
+    const renderer = active();
+    check(renderer.state !== 'failed', 'Render backend failed');
+    return renderer;
+  }
+
   function editable(): ResidentBinding {
-    active();
+    installationBackend();
     check(!opening && scene?.snapshot !== undefined, 'Expected a placed scene');
     return scene;
   }
@@ -422,19 +432,27 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     if (opening && state !== 'ready') {
       canvas.style.visibility = 'hidden';
-      if (state === 'failed') {
-        const failed = opening;
-        clearGraph(failed);
-        failed.fail('Render backend failed', true);
-      }
     }
     if (!published) {
       return;
     }
-    if (mutationDepth > 0) {
-      stateNotification = state;
-    } else {
-      deliverState(state);
+    // Latch the backend state before a graph observer can throw or dispose.
+    stateNotification = state;
+    try {
+      if (opening && state === 'failed') {
+        const failed = opening;
+        if (clearGraph(failed)) {
+          try {
+            failed.fail('Render backend failed', true);
+          } finally {
+            presentation?.flush();
+          }
+        }
+      }
+    } finally {
+      if (mutationDepth === 0) {
+        flushStateNotification();
+      }
     }
   }
 
@@ -900,7 +918,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function clearGraph(previous: Opening | undefined, next?: Opening): boolean {
+  function clearGraph(
+    previous: Opening | undefined,
+    next?: Opening,
+    nextFit: Fit | null = null,
+  ): boolean {
     canvas.style.visibility = 'hidden';
     const revision = ++generation;
     dropPending();
@@ -908,7 +930,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     stopFrames();
     input?.reset(true);
     camera.panBy(0, 0);
-    fit = null;
+    fit = nextFit;
     resizeAnchor = null;
     lodFrame = undefined;
     regions = selection = undefined;
@@ -938,24 +960,57 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function setGraph(source: GraphSource, options: GraphOptions): void {
-    const renderer = active();
-    check(renderer.state !== 'failed', 'Render backend failed');
+    installationBackend();
     const before = generation;
+    const revoked = revocation;
+    function checkSource(): void {
+      check(
+        !disposed && generation === before && revocation === revoked,
+        'Source changed during preparation',
+      );
+    }
     const maxInstances = options?.lod?.maxInstances;
+    checkSource();
     check(Number.isSafeInteger(maxInstances) && maxInstances > 0, 'Invalid graph instance budget');
-    const { containerAccents } = options;
-    check(containerAccents !== null, 'Invalid container accents');
-    const accents = new Map(containerAccents);
     const graphInput = source.input;
-    if (accents.size) {
-      const ids = new Set(graphInput.containers.map(({ id }) => id));
-      for (const [id, color] of accents) {
-        check(ids.has(id) && typeof color === 'string', 'Invalid container accent');
+    checkSource();
+    const signal = source.signal;
+    checkSource();
+    const { containerAccents } = options;
+    checkSource();
+    check(containerAccents !== null, 'Invalid container accents');
+    const accents = new Map<string, string>();
+    function cancelled(): boolean {
+      const aborted = signal?.aborted;
+      checkSource();
+      return !!aborted;
+    }
+    if (containerAccents !== undefined && !cancelled()) {
+      for (const [id, color] of containerAccents) {
+        if (cancelled()) {
+          break;
+        }
+        check(typeof color === 'string', 'Invalid container accent');
+        accents.set(id, color);
       }
     }
+    if (accents.size && !cancelled()) {
+      const missing = new Set(accents.keys());
+      for (const { id } of graphInput.containers) {
+        if (cancelled()) {
+          break;
+        }
+        missing.delete(id);
+        if (!missing.size) {
+          break;
+        }
+      }
+      check(!missing.size || cancelled(), 'Invalid container accent');
+    }
 
+    checkSource();
     const job = new Opening(
-      graphInput,
+      { input: graphInput, signal },
       source,
       pack,
       (event) => {
@@ -963,9 +1018,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           onGraphState?.(event);
         }
       },
-      (delivery) => {
+      (delivery, validated) => {
         if (opening === job && !job.work.signal.aborted) {
-          stageDelivery(job, delivery, accents, { maxInstances });
+          stageDelivery(job, delivery, accents, { maxInstances }, validated);
         }
       },
       () => {
@@ -973,14 +1028,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           dropPending();
         }
       },
+      checkSource,
     );
-    check(!disposed && generation === before, 'Source changed during preparation');
+    checkSource();
+    installationBackend();
     const previous = opening;
     opening = job;
-    if (!clearGraph(previous, job)) {
+    if (!clearGraph(previous, job, autoFit(null))) {
       return;
     }
-    fit = autoFit(null);
     // Allow mount to return its handle before any host callback or factory.
     queueMicrotask(() => {
       if (opening === job && !disposed) {
@@ -995,6 +1051,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     delivery: GraphDelivery,
     accents: ReadonlyMap<string, string>,
     lod: GraphOptions['lod'],
+    validated?: ValidatedTargetData,
   ): void {
     const renderer = active();
     const id = ++generation;
@@ -1012,7 +1069,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         try {
           const targets =
             delivery.phase === 'complete'
-              ? buildGraphTargets(delivery.snapshot)
+              ? buildGraphTargets(delivery.snapshot, validated)
               : buildOverviewTargets(delivery);
           const overlay = createHighlights(
             renderer,
@@ -1055,21 +1112,28 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function publishScene(
     previous: ResidentBinding | null,
     next: ResidentBinding,
-    changingPack: boolean,
+    declaration?: WorldPack,
   ): void {
-    const namespace = 'highlight:' + generation;
-    const renderer = active();
+    const revision = generation;
+    const renderer = installationBackend();
+    const replacingSnapshot = previous?.snapshot !== next.snapshot;
+    const replacingRegions = !!previous?.lod !== !!next.lod;
+    // Both the target index and the overlay read caller-owned records. A
+    // getter can replace the source even if the engine is still blank.
+    const targets = replacingSnapshot ? buildTargetIndex(next.snapshot) : undefined;
     const nextHighlights = createHighlights(
       renderer,
       next.snapshot,
       next.world,
-      namespace,
+      'highlight:' + revision,
       debug,
       !!next.lod,
     );
-    check(scene === previous, 'Scene changed during preparation');
-    const replacingSnapshot = previous?.snapshot !== next.snapshot;
-    const replacingRegions = !!previous?.lod !== !!next.lod;
+    check(
+      !disposed && generation === revision && scene === previous && !opening,
+      'Scene changed during preparation',
+    );
+    installationBackend();
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
       if (replacingSnapshot) {
@@ -1081,7 +1145,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       scene = next;
       world = next.world;
       lodFrame = undefined;
-      if (changingPack) {
+      if (declaration) {
+        pack = declaration;
         preservePress(previous!);
         // Ordinary plan footprints are independent of recipes. A summary
         // can change its promoted ID even when every footprint stays flat.
@@ -1104,7 +1169,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       highlights = nextHighlights;
       renderer.batchSceneChunks(() => {
         previous?.release(renderer);
-        if (changingPack) {
+        if (declaration) {
           for (const id of previous!.world.templates.keys()) {
             renderer.setTemplate(id, null);
           }
@@ -1112,6 +1177,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         next.install(renderer);
       });
+      if (scene !== next) {
+        return;
+      }
+      // When leaving graph mode the old job is already gone. A terminal
+      // upload failure must leave the cleared catalog empty.
+      if (!previous && renderer.state === 'failed') {
+        clearGraph(undefined);
+        presentation?.flush();
+        return;
+      }
       if (fit?.bounds && confirmSurfaceSize()) {
         applyFit();
       }
@@ -1119,7 +1194,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (!replacingSnapshot) {
         highlights.sync(controller!.getHighlights());
       }
-      if (replacingSnapshot || replacingRegions) {
+      if (targets) {
+        presentation!.setScene(targets);
+      } else if (replacingRegions) {
         controller!.setScene(next.snapshot);
       }
     });
@@ -1234,8 +1311,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       active();
       const previous = opening;
       if (!previous) {
-        // Also invalidate a setGraph still reading options or a cache getter.
-        generation++;
+        // Cancel a setGraph reading host data without superseding a revoke
+        // that is already stopping its worker and still owes a notification.
+        revocation++;
         return;
       }
       opening = undefined;
@@ -1250,7 +1328,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
     },
     setScene(next, sceneOptions) {
-      active();
+      installationBackend();
       const previous = opening;
       const current = previous ? null : scene;
       const before = generation;
@@ -1274,18 +1352,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         !disposed && before === generation && opening === previous,
         'Scene changed during preparation',
       );
+      installationBackend();
       generation++;
       if (previous) {
         opening = undefined;
-        if (!clearGraph(previous)) {
+        if (!clearGraph(previous, undefined, fit?.automatic ? autoFit(null) : null)) {
           return;
         }
-        fit = autoFit(null);
       }
       if (current && current.snapshot === undefined) {
         throw new Error('Expected a placed scene');
       }
-      publishScene(current, prepared, false);
+      publishScene(current, prepared);
     },
     patchAttribute(id, key, value) {
       const current = editable();
@@ -1325,7 +1403,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setWorldPack(value) {
       const current = editable();
-      const declaration = structuredClone(value);
+      const declaration = captureWorldPack(value);
       const nextWorld = compileWorldPack(declaration);
       const next = prepareScene(
         current.snapshot,
@@ -1335,8 +1413,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         current.lod ? { maxInstances: current.lod.budget } : undefined,
       );
       check(scene === current, 'Scene changed during preparation');
-      pack = declaration;
-      publishScene(current, next, true);
+      publishScene(current, next, declaration);
     },
     setViewMode(mode) {
       active();

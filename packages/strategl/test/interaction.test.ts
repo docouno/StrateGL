@@ -140,6 +140,56 @@ it('rejects stale hits (including clones) after scene replacement with a new geo
   expect(onBackgroundClick).not.toHaveBeenCalled();
 });
 
+it.each(['applyHoverHit', 'applyClickHit'] as const)(
+  'rejects %s if reading the hit replaces the scene',
+  (method) => {
+    const controller = createInteractionController({ snapshot: packScene(sampleScene()) });
+    const replacement = packScene(withoutNode(sampleScene(), 'a'));
+    const hit = hitFor(controller, 'a');
+    Object.defineProperty(hit, 'worldPoint', {
+      get() {
+        controller.setScene(replacement);
+        return worldPoint;
+      },
+    });
+    expect(() => controller[method](hit)).toThrow();
+    expect(controller.snapshot).toBe(replacement);
+    expect(controller.selection).toEqual([]);
+    expect(controller.hoveredId).toBeNull();
+  },
+);
+
+it.each(['selection', 'bounds'])(
+  'rejects a stale sync if reading %s replaces the scene',
+  (field) => {
+    const snapshot = packScene(sampleScene());
+    const replacement = packScene(withoutNode(sampleScene(), 'a'));
+    const controller = createInteractionController({ snapshot, selection: [] });
+    const chunks = snapshot.chunks;
+    if (field === 'bounds') {
+      Object.defineProperty(snapshot, 'chunks', {
+        get() {
+          controller.setScene(replacement);
+          return chunks;
+        },
+      });
+    }
+    expect(() =>
+      controller.sync({
+        get selection() {
+          if (field === 'selection') {
+            controller.setScene(replacement);
+          }
+          return ['a'];
+        },
+      }),
+    ).toThrow();
+    expect(controller.snapshot).toBe(replacement);
+    expect(controller.selection).toEqual([]);
+    expect(controller.getHighlights()).toEqual([]);
+  },
+);
+
 it('applies uncontrolled hover, selection modes, container hits, clearSelection and background clicks in order', () => {
   const order: string[] = [];
   const onHoverChange = vi.fn<(event: HoverChangeEvent) => void>();
