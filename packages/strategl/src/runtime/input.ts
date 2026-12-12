@@ -261,9 +261,9 @@ export function attachRuntimeInput(
       return pointerKnown && (hoverDeferred || proposed === undefined);
     },
     retryHover(id) {
-      // An earlier callback invalidated the frame before the host received
-      // this proposal. Re-pick the current point on the next usable view.
-      if (pointerKnown && proposed === id) {
+      // A cancelled blur can lose a null proposal after the pointer is
+      // forgotten. Allow a fresh proposal on the next move or usable view.
+      if (proposed === id) {
         proposed = undefined;
       }
     },

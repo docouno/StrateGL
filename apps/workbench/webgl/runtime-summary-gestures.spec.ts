@@ -376,6 +376,71 @@ test('retries an undelivered hover on the next move after a focus observer throw
   expect(await notifications()).toHaveLength(1);
 });
 
+test('cancels the pending region proposal on blur even when hover is already null', async ({
+  page,
+}) => {
+  await summaryPage(page, { pitch: 12, center: 'n3', controlled: true });
+  await page.getByRole('application').focus();
+  await page.mouse.move(320, 210);
+  await page.evaluate(() => {
+    window.runtimeLab.engine.interaction.setFocus('n3');
+    window.summaryLab.observeFocus = () => document.getElementById('sentinel')!.focus();
+  });
+  await showPitch(page, 5, 'n3');
+  await expect(page.locator('#sentinel')).toBeFocused();
+  await page.mouse.move(60, 210);
+  await showPitch(page, 4.7, 'n3');
+  expect(
+    await page.evaluate(() => window.summaryLab.events.hover.map((event) => event.next?.id)),
+  ).toEqual(['n3']);
+  expect(await hover(page)).toBeNull();
+});
+
+test('reports one reset when collapse and blur both clear a controlled target', async ({
+  page,
+}) => {
+  await summaryPage(page, { pitch: 12, center: 'n3', controlled: true });
+  await page.getByRole('application').focus();
+  await page.evaluate(() => {
+    const { interaction } = window.runtimeLab.engine;
+    interaction.sync({ hover: 'n3' });
+    interaction.setFocus('n3');
+    window.summaryLab.observeFocus = () => document.getElementById('sentinel')!.focus();
+  });
+  await showPitch(page, 5, 'n3');
+  await expect(page.locator('#sentinel')).toBeFocused();
+  expect(await page.evaluate(() => window.summaryLab.events.hover)).toMatchObject([
+    { previousId: 'n3', next: null },
+  ]);
+});
+
+test('retries a cancelled blur when the pointer returns over the background', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await summaryPage(page, { pitch: 12, center: 'n12', controlled: true });
+  await page.getByRole('application').focus();
+  await page.mouse.move(320, 210);
+  await page.evaluate(() => {
+    const { interaction } = window.runtimeLab.engine;
+    interaction.sync({ hover: 'n12' });
+    interaction.setFocus('n3');
+    window.summaryLab.events.hover.length = 0;
+    window.summaryLab.observeFocus = () => {
+      delete window.summaryLab.observeFocus;
+      document.getElementById('sentinel')!.focus();
+      throw new Error('one-off observer failure');
+    };
+  });
+  await showPitch(page, 5, 'n12');
+  await expect.poll(() => errors).toEqual(['one-off observer failure']);
+  expect(await page.evaluate(() => window.summaryLab.events.hover)).toEqual([]);
+  await page.mouse.move(60, 210);
+  await page.mouse.move(61, 210);
+  expect(await page.evaluate(() => window.summaryLab.events.hover)).toMatchObject([
+    { previousId: 'n12', next: null, source: 'pointer' },
+  ]);
+});
+
 test('drops the pending hover notification when the focus observer disposes the engine', async ({
   page,
 }) => {

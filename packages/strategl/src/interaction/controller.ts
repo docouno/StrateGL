@@ -410,6 +410,7 @@ export function createInteractionControllerWithLifetime(
   const overlayListeners = new Set<HighlightListener>();
   const accessibilityListeners = new Set<() => void>();
   const eventQueue: Array<() => void> = [];
+  let pendingHoverProposal: HoverChangeEvent | undefined;
   let draining = false;
   let dirtyInvalidate = false;
   let dirtySubscribe = false;
@@ -423,7 +424,6 @@ export function createInteractionControllerWithLifetime(
     event: Event,
     requiresPresentation = false,
     onStale?: (event: Event) => void,
-    onCancel?: (event: Event) => void,
   ): void {
     const targetIndex = index;
     const scene = generation;
@@ -431,9 +431,7 @@ export function createInteractionControllerWithLifetime(
       if (scene !== generation || targetIndex !== index) {
         return;
       }
-      if (drainFailed) {
-        onCancel?.(event);
-      } else if (requiresPresentation && !isHitCurrent()) {
+      if (requiresPresentation && !isHitCurrent()) {
         onStale?.(event);
       } else {
         callback(event);
@@ -514,15 +512,14 @@ export function createInteractionControllerWithLifetime(
         }
       }
       if (drainFailed) {
-        // Release undelivered proposals without calling any host handlers.
-        // The next pointer move must be able to propose the same target.
-        while (head < eventQueue.length) {
-          eventQueue[head++]!();
+        if (pendingHoverProposal?.source === 'pointer') {
+          onStaleHover?.(pendingHoverProposal);
         }
         throw drainError;
       }
     } finally {
       eventQueue.length = 0;
+      pendingHoverProposal = undefined;
       dirtyInvalidate = false;
       dirtySubscribe = false;
       highlightChanges = undefined;
@@ -701,7 +698,10 @@ export function createInteractionControllerWithLifetime(
 
   function recoverHover(event: HoverChangeEvent): void {
     if (hoverControlled) {
-      onStaleHover?.(event);
+      if (pendingHoverProposal === event) {
+        pendingHoverProposal = undefined;
+        onStaleHover?.(event);
+      }
     } else if (hoveredTarget === event.next) {
       // The logical change was already committed. Its hit belonged to the
       // presentation invalidated by an earlier observer.
@@ -709,11 +709,38 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
+  function deliverHoverProposal(event: HoverChangeEvent): void {
+    if (pendingHoverProposal === event) {
+      pendingHoverProposal = undefined;
+      onHoverChange?.(event);
+    }
+  }
+
+  function enqueueHover(event: HoverChangeEvent): void {
+    // The frame can propose a reset for a hidden target without a pointer.
+    // A blur during publication supersedes that reset as well as a hit.
+    const proposal = hoverControlled && (event.source === 'pointer' || event.source === 'scene');
+    if (proposal) {
+      pendingHoverProposal = event;
+    }
+    enqueue(
+      proposal ? deliverHoverProposal : onHoverChange!,
+      event,
+      event.hit !== null,
+      recoverHover,
+    );
+  }
+
   function changeHover(
     nextId: string | null,
     hit: PickResult | null,
     source: InteractionSource,
   ): void {
+    // A newer pointer position or blur supersedes an undelivered proposal,
+    // even if the host already holds the new value and needs no callback.
+    if (source === 'pointer') {
+      pendingHoverProposal = undefined;
+    }
     if (nextId === hoveredId) {
       if (hit && nextId !== displayedHover) {
         commit(index, selection, nextId, focusedId, { refreshHover: true });
@@ -731,13 +758,7 @@ export function createInteractionControllerWithLifetime(
       next = hoveredTarget;
     }
     if (onHoverChange !== undefined) {
-      enqueue(
-        onHoverChange,
-        { previousId, previous, next, hit, source },
-        hit !== null,
-        recoverHover,
-        hoverControlled && source === 'pointer' ? onStaleHover : undefined,
-      );
+      enqueueHover({ previousId, previous, next, hit, source });
     }
     drain();
   }
@@ -751,6 +772,7 @@ export function createInteractionControllerWithLifetime(
   const presentation: InteractionPresentation = {
     reset(wait) {
       generation++;
+      pendingHoverProposal = undefined;
       restoreId = null;
       prepared = undefined;
       index.view = wait ? null : undefined;
@@ -819,19 +841,13 @@ export function createInteractionControllerWithLifetime(
         enqueue(onFocusChange, { previous: previousFocus, next: focusedTarget, source: 'scene' });
       }
       if (previousHoverId !== frame.proposal && onHoverChange !== undefined) {
-        enqueue(
-          onHoverChange,
-          {
-            previousId: previousHoverId,
-            previous: previousHover,
-            next: hoverControlled ? targetFor(index, frame.proposal) : hoveredTarget,
-            hit: frame.hit ?? null,
-            source: frame.hit === undefined ? 'scene' : 'pointer',
-          },
-          frame.hit !== null && frame.hit !== undefined,
-          recoverHover,
-          hoverControlled && frame.hit !== undefined ? onStaleHover : undefined,
-        );
+        enqueueHover({
+          previousId: previousHoverId,
+          previous: previousHover,
+          next: hoverControlled ? targetFor(index, frame.proposal) : hoveredTarget,
+          hit: frame.hit ?? null,
+          source: frame.hit === undefined ? 'scene' : 'pointer',
+        });
       }
     },
     flush: drain,
@@ -967,6 +983,7 @@ export function createInteractionControllerWithLifetime(
         nextIndex.view = null;
       }
       restoreId = null;
+      pendingHoverProposal = undefined;
       const previousSelection = selection;
       const previousHoverId = hoveredId;
       const previousHover = hoveredTarget;
