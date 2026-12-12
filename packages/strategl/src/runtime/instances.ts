@@ -237,37 +237,79 @@ export function groupRegionRows(rows: PreparedRow[], regions: Int32Array): Uint3
     return order.sort((a, b) => region(a) - region(b));
   }
 
-  // Preserve the entire outside sequence. Move each summary member as far
-  // right as the next member of its region or a competing outside row permits.
-  const before = new Uint32Array(rows.length);
-  const limit = new Map<number, number>();
-  for (let i = rows.length - 1; i >= 0; i--) {
+  // Keep the outside sequence fixed. Each member can be placed in any
+  // gap after its last earlier overlap and before its first later overlap.
+  const outside: number[] = [];
+  const members = new Map<number, number[]>();
+  for (let i = 0; i < rows.length; i++) {
     const owner = region(i);
     if (owner < 0) {
-      before[i] = i;
-      continue;
-    }
-    const { u, v, recipe } = rows[i]!;
-    const [spanU, spanV] = recipe.footprint;
-    let end = limit.get(owner) ?? rows.length;
-    for (let j = i + 1; j < end; j++) {
-      if (region(j) >= 0) {
-        continue;
-      }
-      const other = rows[j]!;
-      const du = other.u - u;
-      const dv = other.v - v;
-      const [width, depth] = other.recipe.footprint;
-      if (du < spanU && dv < spanV && du > -width && dv > -depth) {
-        end = j;
+      outside.push(i);
+    } else {
+      const group = members.get(owner);
+      if (group) {
+        group.push(i);
+      } else {
+        members.set(owner, [i]);
       }
     }
-    limit.set(owner, end);
-    before[i] = end;
   }
-  // An outside row follows all regions assigned to its position.
-  const priority = (i: number) => (region(i) < 0 ? regions.length : region(i));
-  return order.sort((a, b) => before[a]! - before[b]! || priority(a) - priority(b));
+
+  const gaps = new Map<number, number[]>();
+  for (const group of members.values()) {
+    let first = 0;
+    let lo = 0;
+    let hi = outside.length;
+    function flush(end: number) {
+      const slot = lo === 0 ? 0 : hi;
+      const batch = gaps.get(slot) ?? [];
+      for (let k = first; k < end; k++) {
+        batch.push(group[k]!);
+      }
+      gaps.set(slot, batch);
+      first = end;
+    }
+    for (let k = 0; k < group.length; k++) {
+      const i = group[k]!;
+      const { u, v, recipe } = rows[i]!;
+      const [spanU, spanV] = recipe.footprint;
+      let after = 0;
+      let before = outside.length;
+      for (let j = 0; j < outside.length; j++) {
+        const other = rows[outside[j]!]!;
+        const du = other.u - u;
+        const dv = other.v - v;
+        const [width, depth] = other.recipe.footprint;
+        if (du < spanU && dv < spanV && du > -width && dv > -depth) {
+          if (outside[j]! > i) {
+            before = j;
+            break;
+          }
+          after = j + 1;
+        }
+      }
+      // Members are in source order. Only a later lower bound can force a split.
+      if (after > hi) {
+        flush(k);
+        hi = outside.length;
+      }
+      lo = Math.max(lo, after);
+      hi = Math.min(hi, before);
+    }
+    flush(group.length);
+  }
+  let position = 0;
+  for (let i = 0; i <= outside.length; i++) {
+    const batch = gaps.get(i);
+    if (batch) {
+      order.set(batch, position);
+      position += batch.length;
+    }
+    if (i < outside.length) {
+      order[position++] = outside[i]!;
+    }
+  }
+  return order;
 }
 
 export function prepareInstances(

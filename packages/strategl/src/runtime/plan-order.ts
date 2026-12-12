@@ -1,4 +1,5 @@
 import { boundary } from '../layout/grid.js';
+import { f64AddUp } from '../layout/round-bounds.js';
 import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import {
   decodeSpatialIndex,
@@ -31,6 +32,9 @@ function sweepChunk(tree: DecodedSpatialIndex, ci: number, chunk: Chunk, importe
   const count = rowCount(chunk);
   const keys = new Uint32Array(count);
   const maxima = new Uint32Array(levels[top]! - count);
+  // The resident Float32 tree also covers rounded GPU endpoints. Retain
+  // tighter bounds for active rows so a subpixel gap can prune a whole stack.
+  const active = new Float64Array(4 * maxima.length);
   const parents = new Uint32Array(top === base ? 0 : count);
   for (let i = 0; i < parents.length; i++) {
     parents[indices[offset + i]!] = Math.floor(i / SPATIAL_NODE_SIZE);
@@ -39,16 +43,35 @@ function sweepChunk(tree: DecodedSpatialIndex, ci: number, chunk: Chunk, importe
   let highest = 0;
   let involved = false;
 
-  function publish(row: number, rank: number, prior: number) {
+  function publish(
+    row: number,
+    rank: number,
+    prior: number,
+    u: number,
+    v: number,
+    spanU: number,
+    spanV: number,
+  ) {
     // Zero denotes an unseen row. Even a displaced key is at most rank + 1.
     highest = imported ? imported[row]! : Math.max(highest || rank + 1, prior + 1);
     keys[row] = highest;
     involved ||= prior > 0;
+    const right = f64AddUp(u, spanU);
+    const back = f64AddUp(v, spanV);
     let group = parents[row]!;
     for (let level = base + 1; level <= top; level++) {
       const index = levels[level - 1]! - count + group;
-      if (maxima[index] === highest) {
-        break;
+      const i = 4 * index;
+      if (maxima[index]) {
+        active[i] = Math.min(active[i]!, u);
+        active[i + 1] = Math.min(active[i + 1]!, v);
+        active[i + 2] = Math.max(active[i + 2]!, right);
+        active[i + 3] = Math.max(active[i + 3]!, back);
+      } else {
+        active[i] = u;
+        active[i + 1] = v;
+        active[i + 2] = right;
+        active[i + 3] = back;
       }
       maxima[index] = highest;
       group = Math.floor(group / SPATIAL_NODE_SIZE);
@@ -92,12 +115,15 @@ function sweepChunk(tree: DecodedSpatialIndex, ci: number, chunk: Chunk, importe
           if (key <= upper) {
             continue;
           }
-          const i = (offset + node) * 6;
+          const leaf = level === base;
+          const bounds = leaf ? boxes : active;
+          const i = leaf ? (offset + node) * 6 : 4 * (node - count);
+          const endAt = i + (leaf ? 3 : 2);
           if (
-            boxes[i]! - u >= spanU ||
-            boxes[i + 1]! - v >= spanV ||
-            boxes[i + 3]! <= u ||
-            boxes[i + 4]! <= v
+            bounds[i]! - u >= spanU ||
+            bounds[i + 1]! - v >= spanV ||
+            bounds[endAt]! <= u ||
+            bounds[endAt + 1]! <= v
           ) {
             continue;
           }
@@ -293,7 +319,7 @@ export function orderedPlanChunks(
       );
       prior = Math.max(prior, key);
     }
-    sweeps.get(ci)!.publish(ordinal, rank, prior);
+    sweeps.get(ci)!.publish(ordinal, rank, prior, u, v, spanU, spanV);
   }
   for (const sweep of sweeps.values()) {
     sweep.finish(orders);

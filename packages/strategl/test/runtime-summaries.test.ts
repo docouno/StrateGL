@@ -442,6 +442,21 @@ it.each([false, true])(
   },
 );
 
+it.each([1.35, 1.55])('prunes decimal seams inside rounded index bounds at width %f', (width) => {
+  const count = 1024;
+  const left: [number, number, number, number][] = [];
+  const right: [number, number, number, number][] = [];
+  for (let i = 0; i < count; i++) {
+    left.push([15.25, 1 + i / count, width, 1]);
+    right.push([15.25 + width, 1 + i / count, 1, 1]);
+  }
+  const scene = placed([...left, right[0]!, [15, 0, 2, 1], ...right.slice(1)]);
+  const { runs, accesses } = measureOrder(scene, 0);
+  expect(runs).toEqual([]);
+  // Only the bucket containing the unrelated overhang can require leaf checks.
+  expect(accesses).toBeLessThan(count * 18);
+});
+
 it('submits whole pages through a chain of one-way overlaps', () => {
   const rows: [number, number, number, number][] = [];
   for (let i = 0; i < 64; i++) {
@@ -695,5 +710,49 @@ it('keeps region batches independent of overlaps in the outside sequence', () =>
         }
       }
     }
+  }
+});
+
+it('submits overlapping grid layers in batches in either source order', () => {
+  const count = 256;
+  const base = placed(
+    Array.from({ length: count * 2 }, (_, i) => [i % 16, Math.floor((i % count) / 16), 1, 1]),
+  );
+  const root = { ...base.fragments[0]!, u: 0, v: 0, spanU: 16, spanV: 16 };
+  const inside = base.nodes.slice(0, count).map((node) => ({ ...node, containerId: 'A' }));
+  const outside = base.nodes
+    .slice(count)
+    .map((node) => ({ ...node, footprint: [0.75, 1] as const }));
+  const scene = {
+    ...base,
+    containers: [...base.containers, { id: 'A', parentId: 'R' }],
+    fragments: [root, { ...root, logicalContainerId: 'A', fragmentId: 'p:A' }],
+    placements: base.placements.map((row, i) =>
+      i < count ? { ...row, fragmentId: 'p:A' } : { ...row, u: row.u + 0.125, baseZ: 2 },
+    ),
+  };
+  const paired = inside.flatMap((node, i) => [node, outside[i]!]);
+  for (const nodes of [
+    [...inside, ...outside],
+    [...outside, ...inside],
+    paired,
+    [...paired].reverse(),
+  ]) {
+    const { frame, pages } = prepare({ ...scene, nodes }, ['A']);
+    expect(pages.size).toBe(43);
+    for (const mode of ['plan', 'isometric'] as const) {
+      const open = frame({ ...whole, mode }, [1]);
+      expect(open.visible).toBe(2 * count);
+      expect(new Set(open.volumes.map((row) => row.id)).size).toBe(8);
+      expect(frame({ ...whole, mode }, [0]).visible).toBe(count + 1);
+    }
+    const plan = frame(whole, [1]);
+    const firstInside = nodes[0]!.containerId === 'A';
+    expect(
+      plan.volumes.slice(0, count).every((row) => Number.isInteger(row.u) === firstInside),
+    ).toBe(true);
+    expect(plan.volumes.slice(count).every((row) => Number.isInteger(row.u) !== firstInside)).toBe(
+      true,
+    );
   }
 });
