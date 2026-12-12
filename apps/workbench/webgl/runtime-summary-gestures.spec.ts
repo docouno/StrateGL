@@ -414,32 +414,74 @@ test('reports one reset when collapse and blur both clear a controlled target', 
   ]);
 });
 
-test('retries a cancelled blur when the pointer returns over the background', async ({ page }) => {
-  const errors: string[] = [];
-  page.on('pageerror', (error) => errors.push(error.message));
-  await summaryPage(page, { pitch: 12, center: 'n12', controlled: true });
-  await page.getByRole('application').focus();
-  await page.mouse.move(320, 210);
-  await page.evaluate(() => {
-    const { interaction } = window.runtimeLab.engine;
-    interaction.sync({ hover: 'n12' });
-    interaction.setFocus('n3');
-    window.summaryLab.events.hover.length = 0;
-    window.summaryLab.observeFocus = () => {
-      delete window.summaryLab.observeFocus;
-      document.getElementById('sentinel')!.focus();
-      throw new Error('one-off observer failure');
-    };
+for (const reset of ['pointer', 'scene'] as const) {
+  test(`retries a cancelled ${reset} reset on the next move over the background`, async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    const center = reset === 'pointer' ? 'n12' : 'n3';
+    page.on('pageerror', (error) => errors.push(error.message));
+    await summaryPage(page, { pitch: 12, center, controlled: true });
+    await page.getByRole('application').focus();
+    if (reset === 'pointer') {
+      await page.mouse.move(320, 210);
+    } else {
+      await page.locator('#sentinel').focus();
+    }
+    await page.evaluate(
+      ({ reset, center }) => {
+        const { interaction } = window.runtimeLab.engine;
+        interaction.sync({ hover: center });
+        interaction.setFocus('n3');
+        window.summaryLab.events.hover.length = 0;
+        window.summaryLab.observeFocus = () => {
+          delete window.summaryLab.observeFocus;
+          if (reset === 'pointer') {
+            document.getElementById('sentinel')!.focus();
+          }
+          throw new Error('one-off observer failure');
+        };
+      },
+      { reset, center },
+    );
+    await showPitch(page, 5, center);
+    await expect.poll(() => errors).toEqual(['one-off observer failure']);
+    expect(await page.evaluate(() => window.summaryLab.events.hover)).toEqual([]);
+    await page.mouse.move(60, 210);
+    await page.mouse.move(61, 210);
+    expect(await page.evaluate(() => window.summaryLab.events.hover)).toMatchObject([
+      { previousId: center, next: null, source: 'pointer' },
+    ]);
   });
-  await showPitch(page, 5, 'n12');
-  await expect.poll(() => errors).toEqual(['one-off observer failure']);
-  expect(await page.evaluate(() => window.summaryLab.events.hover)).toEqual([]);
-  await page.mouse.move(60, 210);
-  await page.mouse.move(61, 210);
-  expect(await page.evaluate(() => window.summaryLab.events.hover)).toMatchObject([
-    { previousId: 'n12', next: null, source: 'pointer' },
-  ]);
-});
+}
+
+for (const replacement of [null, 'n12']) {
+  test(`rechecks the pointer after a focus callback proposes ${replacement}`, async ({ page }) => {
+    await summaryPage(page, { pitch: 12, center: 'n3', controlled: true });
+    await page.mouse.move(320, 210);
+    await page.evaluate((id) => {
+      const { interaction } = window.runtimeLab.engine;
+      interaction.sync({ hover: 'n3' });
+      interaction.setFocus('n3');
+      window.summaryLab.events.hover.length = 0;
+      window.summaryLab.observeFocus = () => {
+        delete window.summaryLab.observeFocus;
+        interaction.setHover(id, 'pointer');
+      };
+    }, replacement);
+    const proposals = () =>
+      page.evaluate(() => window.summaryLab.events.hover.map((e) => e.next?.id ?? null));
+    await showPitch(page, 5, 'n3');
+    expect(await proposals()).toEqual([replacement]);
+    await page.evaluate(
+      (hover) => window.runtimeLab.engine.interaction.sync({ hover }),
+      replacement,
+    );
+    await page.mouse.move(321, 210);
+    await page.mouse.move(322, 210);
+    expect(await proposals()).toEqual([replacement, 'A']);
+  });
+}
 
 test('drops the pending hover notification when the focus observer disposes the engine', async ({
   page,

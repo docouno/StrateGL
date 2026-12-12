@@ -346,7 +346,7 @@ export function createInteractionControllerWithLifetime(
   options: InteractionControllerOptions,
   isLive: () => boolean,
   isHitCurrent = () => true,
-  onStaleHover?: (event: HoverChangeEvent) => void,
+  recordHover?: (id: string | null | undefined) => void,
 ): {
   controller: InteractionController;
   presentation: InteractionPresentation;
@@ -512,8 +512,8 @@ export function createInteractionControllerWithLifetime(
         }
       }
       if (drainFailed) {
-        if (pendingHoverProposal?.source === 'pointer') {
-          onStaleHover?.(pendingHoverProposal);
+        if (pendingHoverProposal) {
+          recordHover?.(undefined);
         }
         throw drainError;
       }
@@ -700,7 +700,7 @@ export function createInteractionControllerWithLifetime(
     if (hoverControlled) {
       if (pendingHoverProposal === event) {
         pendingHoverProposal = undefined;
-        onStaleHover?.(event);
+        recordHover?.(undefined);
       }
     } else if (hoveredTarget === event.next) {
       // The logical change was already committed. Its hit belonged to the
@@ -740,6 +740,7 @@ export function createInteractionControllerWithLifetime(
     // even if the host already holds the new value and needs no callback.
     if (source === 'pointer') {
       pendingHoverProposal = undefined;
+      recordHover?.(nextId);
     }
     if (nextId === hoveredId) {
       if (hit && nextId !== displayedHover) {
@@ -837,6 +838,9 @@ export function createInteractionControllerWithLifetime(
       }
       restoreId = frame.restore;
       commit(index, selection, frame.hover, frame.focus, { frame });
+      if (frame.hit !== undefined || previousHoverId !== frame.proposal) {
+        recordHover?.(frame.proposal);
+      }
       if (previousFocusId !== focusedId && onFocusChange !== undefined) {
         enqueue(onFocusChange, { previous: previousFocus, next: focusedTarget, source: 'scene' });
       }

@@ -46,9 +46,9 @@ type Hover = PickResult | null | undefined;
 interface RuntimeInput {
   readonly trackingPress: boolean;
   readonly hoverPending: boolean;
-  retryHover(id: string | null): void;
+  recordHover(id: string | null | undefined): void;
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
-  commit(hover: Hover): void;
+  commit(): void;
   flush(refresh?: boolean): void;
   reset(): void;
   dispose(): void;
@@ -145,7 +145,6 @@ export function attachRuntimeInput(
     if (!needsHover(id)) {
       return;
     }
-    proposed = id;
     if (hit === null) {
       controller.setHover(null, 'pointer');
     } else {
@@ -260,12 +259,10 @@ export function attachRuntimeInput(
     get hoverPending() {
       return pointerKnown && (hoverDeferred || proposed === undefined);
     },
-    retryHover(id) {
-      // A cancelled blur can lose a null proposal after the pointer is
-      // forgotten. Allow a fresh proposal on the next move or usable view.
-      if (proposed === id) {
-        proposed = undefined;
-      }
+    recordHover(id) {
+      // Frames, native events and setHover(..., 'pointer') all update the
+      // same proposal. Undefined releases a cancelled hit or reset.
+      proposed = id;
     },
     prepareHover(candidate, detail, visibilityChanged) {
       if (!pointerKnown) {
@@ -279,11 +276,8 @@ export function attachRuntimeInput(
       const needsHit = visibilityChanged ? undefined : needsHover;
       return options.resolveCandidate(local.x, local.y, detail, needsHit) ?? undefined;
     },
-    commit(hover: Hover): void {
+    commit(): void {
       hoverDeferred = false;
-      if (hover !== undefined) {
-        proposed = targetId(hover);
-      }
       navigation.recheck();
       if (taps.length) {
         const rect = surface.getBoundingClientRect();

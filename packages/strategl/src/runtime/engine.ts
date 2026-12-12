@@ -244,7 +244,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     { ...options.interaction, snapshot, invalidate },
     () => !disposed,
     canPick,
-    (event) => input?.retryHover(event.next?.id ?? null),
+    (id) => input?.recordHover(id),
   );
   // Reading interaction options can mount, edit and release the candidate.
   // Resolve its recipes and summaries only after those reads finish.
@@ -585,7 +585,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       regions = candidate;
       pressed = undefined;
       presentation!.commit();
-      input!.commit(hover);
+      input!.commit();
       resetDetail = false;
       if (animated) {
         invalidate();
