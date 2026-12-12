@@ -2,7 +2,9 @@ import { check } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { openSnapshot, type AttributePatch } from '../layout/handle.js';
-import type { Scalar } from '../layout/model.js';
+import { checkRouting } from './routing.js';
+import { prepareRouteIndex, type RouteIndex } from '../layout/route-index.js';
+import type { GraphLayout, Scalar } from '../layout/model.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSummaries } from '../layout/summary.js';
 import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
@@ -88,6 +90,7 @@ interface ScenePatch {
 }
 
 export interface SceneBinding {
+  readonly routing: RouteIndex | undefined;
   readonly snapshot: SceneSnapshot;
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
@@ -119,6 +122,7 @@ export function prepareScene(
   namespace: string,
   containerAccents?: ReadonlyMap<string, string>,
   lod?: { readonly maxInstances: number },
+  layout?: GraphLayout,
 ): SceneBinding {
   // Host getters and iterators can patch or transfer the candidate snapshot.
   // Finish reading them before validation and recipe resolution.
@@ -129,8 +133,12 @@ export function prepareScene(
   );
   check(containerAccents !== null, 'Invalid container accents');
   const accents = new Map(containerAccents);
+  const routing = layout === undefined ? undefined : prepareRouteIndex(layout);
   const index = buildSpatialIndex(snapshot);
   const handle = openSnapshot(snapshot);
+  if (layout && routing) {
+    checkRouting(snapshot, layout, routing);
+  }
   const bounds = sceneBounds(snapshot);
   if (accents.size) {
     const ids = new Set(snapshot.containers.map(({ id }) => id));
@@ -253,6 +261,7 @@ export function prepareScene(
     prepareSummaryPages(model, world, snapshot.geometryRevision, namespace, objectsById, register);
 
   return {
+    routing,
     snapshot,
     world,
     index,

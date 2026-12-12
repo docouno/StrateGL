@@ -1,7 +1,8 @@
 import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
-import type { Point } from '../layout/model.js';
+import { forEachSection, preparePath } from '../layout/path.js';
+import type { EdgeRoute, Point } from '../layout/model.js';
 import type { SummaryModel } from '../layout/summary.js';
 import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
@@ -81,6 +82,53 @@ function appendPaths(
       sections.t1[row]!,
     );
   }
+}
+
+interface RouteCell {
+  readonly origin: Float64Array;
+  readonly rows: number[];
+}
+
+/** One requested path. Its pages need no resident ground at the same address. */
+export function routeSections(
+  route: EdgeRoute,
+  origin: Point,
+  budget: number,
+): { cost: number; cells: Map<string, RouteCell> } {
+  const { points } = route;
+  const spans = preparePath(points, origin, route.edgeId);
+  let cost = 0;
+  for (const { range } of spans) {
+    cost += range.last - range.first + 1;
+  }
+  const cells = new Map<string, RouteCell>();
+  if (cost > budget) {
+    return { cost, cells };
+  }
+  const last = points.length - 1;
+  const closed = points[0]!.u === points[last]!.u && points[0]!.v === points[last]!.v;
+  for (let i = 0; i < spans.length; i++) {
+    const start = points[i]!;
+    const end = points[i + 1]!;
+    const prev = i > 0 ? points[i - 1] : closed ? points[last - 1] : undefined;
+    const next = i + 1 < last ? points[i + 2] : closed ? points[1] : undefined;
+    const incoming = prev ? direction(prev, start) : noDirection;
+    const outgoing = next ? direction(end, next) : noDirection;
+    const span = spans[i]!;
+    forEachSection(span, (u, v, _from, _to, t0, t1) => {
+      const key = u + ':' + v;
+      let cell = cells.get(key);
+      if (!cell) {
+        cell = {
+          origin: new Float64Array([boundary(origin.u, u), boundary(origin.v, v)]),
+          rows: [],
+        };
+        cells.set(key, cell);
+      }
+      appendSection(cell.rows, cell.origin, start, end, incoming, outgoing, span.distance, t0, t1);
+    });
+  }
+  return { cost, cells };
 }
 
 interface GroundRect {

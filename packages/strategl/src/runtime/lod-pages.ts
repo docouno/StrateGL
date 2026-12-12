@@ -1,3 +1,4 @@
+import type { RequestedEdge } from './routing.js';
 import { check } from '../guards.js';
 import type { InteractionPresentation } from '../interaction/controller.js';
 import { idAtSlot, type TargetIndex } from '../interaction/target-index.js';
@@ -530,7 +531,7 @@ export function createLodFrame(
       activeCost = choice.cost;
       return views.prepare(camera, choice, shown);
     },
-    append(view: RegionView, out: string[]): number | null {
+    append(view: RegionView, out: string[], edge?: RequestedEdge): number | null {
       rowsB = 0;
       const double = !!step?.weightB;
       const a = !double || blend.active === 'a';
@@ -553,6 +554,9 @@ export function createLodFrame(
         count === activeCost && count <= budget && (!double || secondary <= otherCost),
         'Inconsistent mandatory instance count',
       );
+      if (edge) {
+        count += edge.append(index, camera, lines, budget - count, view);
+      }
       for (const layer of OPTIONAL) {
         if (layer === 'grid') {
           const cost = total(mainGrid);

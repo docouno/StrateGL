@@ -14,7 +14,9 @@ import { getControllerTargetIndex } from '../interaction/target-index.js';
 import { SUMMARY } from '../layout/detail.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
-import type { Scalar } from '../layout/model.js';
+import { routeEdge } from '../layout/edge-router.js';
+import { prepareHighlight, type RequestedEdge, type EdgeHighlight } from './routing.js';
+import type { GraphLayout, Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { RenderBackendState, RenderFrame } from '../render/backend.js';
 import {
@@ -65,6 +67,8 @@ import { chooseDetail, prepareScene, type SceneBinding } from './scene.js';
 export type ReducedMotion = 'system' | boolean;
 
 export interface SceneOptions {
+  /** Enable on-demand routes on the grid that produced this snapshot. */
+  readonly routing?: GraphLayout;
   /** Adapt a grid scene recursively within a hard main-view instance limit. */
   readonly lod?: { readonly maxInstances: number };
   readonly containerAccents?: ReadonlyMap<string, string>;
@@ -104,6 +108,8 @@ export interface EngineStats {
   readonly gpuRenderer: string | null;
   readonly viewMode: ViewMode;
   readonly detail: FrameDetail;
+  /** Admission in the last presented frame, independent of selection and focus. */
+  readonly edgeHighlight: EdgeHighlight | null;
   /** Present only when two complete main views were composited. */
   readonly detailTransition: {
     readonly weightB: number;
@@ -132,6 +138,7 @@ export interface Engine {
   readonly interaction: EngineInteraction;
   readonly specimens: readonly AssemblySpecimen[];
   setScene(snapshot: SceneSnapshot, options?: SceneOptions): void;
+  highlightEdge(edgeId: string | null): void;
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
   setWorldPack(pack: WorldPack): void;
   setViewMode(mode: ViewMode): void;
@@ -239,6 +246,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let resizeAnchor: (ScreenPoint & { zoom: number }) | null = null;
   let unsubscribe: (() => void) | undefined;
   let previews: ReturnType<typeof createPreviews> | undefined;
+  let requested: RequestedEdge | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
   let generation = 0;
   let pressed: PressGeometry | undefined;
@@ -276,6 +284,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     'scene:0',
     options.containerAccents,
     options.lod,
+    options.routing,
   );
   if (scene.overview) {
     interactionBinding.presentation.reset(true);
@@ -303,8 +312,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     widthCss: 0,
     heightCss: 0,
   };
+  const edgeStats: Mutable<EdgeHighlight> = { edgeId: '', status: 'hidden' };
   const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
   const sample: Mutable<FrameStats> = {
+    edgeHighlight: null,
     detailTransition: null,
     viewMode: camera.mode,
     detail: scene.lod ? 'empty' : 'full',
@@ -602,9 +613,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           return;
         }
       }
+      const edge = requested;
       let expected: number | undefined;
       if (candidate) {
-        const rows = lodFrame!.append(candidate, drawIds);
+        const rows = lodFrame!.append(candidate, drawIds, edge);
         if (rows === null || scene !== binding) {
           return;
         }
@@ -615,6 +627,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
         }
         drawIds.length = draws;
+        edge?.append(getControllerTargetIndex(controller!)!, camera, drawIds, Infinity);
       }
       const prepMs = clock.now() - prepStart;
       const blend = lodFrame?.blend;
@@ -638,6 +651,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         transitionStats.submittedB = submittedB;
         transitionStats.submittedA = renderer.submittedInstances - submittedB;
       }
+      sample.edgeHighlight = edge ? Object.assign(edgeStats, edge.candidate) : null;
       sample.detailTransition = blend ? transitionStats : null;
       sample.submittedInstances = renderer.submittedInstances;
       sample.requiredInstances = selection?.requiredInstances ?? null;
@@ -785,6 +799,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       highlights!.dispose();
       highlights = nextHighlights;
       renderer.batchSceneChunks(() => {
+        if (!changingPack) {
+          requested?.release(renderer);
+          requested = undefined;
+        }
         previous.release(renderer);
         if (changingPack) {
           for (const id of previous.world.templates.keys()) {
@@ -830,6 +848,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     clearListeners = undefined;
     previews = undefined;
     highlights = undefined;
+    requested = undefined;
     if (scene) {
       borrowed.delete(scene.snapshot);
       scene = null;
@@ -904,12 +923,36 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     get specimens() {
       return scene?.world.specimens ?? [];
     },
+    highlightEdge(edgeId) {
+      const { scene: current, backend: renderer } = active();
+      if ((requested?.candidate.edgeId ?? null) === edgeId) {
+        return;
+      }
+      check(edgeId === null || !!current.routing, 'Scene has no routing layout');
+      const next =
+        edgeId === null
+          ? undefined
+          : prepareHighlight(
+              routeEdge(current.routing!, edgeId),
+              current.snapshot,
+              current.lod?.budget ?? Infinity,
+            );
+      mutate(() => {
+        renderer.batchSceneChunks(() => {
+          requested?.release(renderer);
+          next?.install(renderer);
+          requested = next;
+        });
+        invalidate();
+      });
+    },
     setScene(next, sceneOptions) {
       const { scene: current } = active();
       if (
         next === current.snapshot &&
         sceneOptions === undefined &&
         !current.overview &&
+        !current.routing &&
         !current.accents.size
       ) {
         return;
@@ -921,6 +964,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         'scene:' + ++generation,
         sceneOptions?.containerAccents,
         sceneOptions?.lod,
+        sceneOptions?.routing,
       );
       publishScene(current, prepared, false);
     },
@@ -964,13 +1008,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const world = compileWorldPack(pack);
       publishScene(
         current,
-        prepareScene(
-          current.snapshot,
-          world,
-          'scene:' + ++generation,
-          current.accents,
-          current.lod ? { maxInstances: current.lod.budget } : undefined,
-        ),
+        {
+          ...prepareScene(
+            current.snapshot,
+            world,
+            'scene:' + ++generation,
+            current.accents,
+            current.lod ? { maxInstances: current.lod.budget } : undefined,
+          ),
+          routing: current.routing,
+        },
         true,
       );
     },
@@ -1057,6 +1104,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const state = backend?.state ?? 'disposed';
       return Object.freeze({
         ...sample,
+        edgeHighlight: sample.edgeHighlight && Object.freeze({ ...sample.edgeHighlight }),
         detailTransition: sample.detailTransition && Object.freeze({ ...sample.detailTransition }),
         backend: 'webgl2',
         state,

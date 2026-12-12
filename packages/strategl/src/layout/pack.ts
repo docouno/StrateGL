@@ -11,7 +11,7 @@ import {
   forEachSlice,
 } from './grid.js';
 import type { EdgeEnd, PlacedScene } from './model.js';
-import { packPathSpans, pathParameter, preparePath, type PathSegment } from './path.js';
+import { forEachSection, packPathSpans, preparePath, type PathSegment } from './path.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import {
   SNAPSHOT_VERSION,
@@ -265,18 +265,10 @@ export function packScene(
     kind: 'edges' | 'corridors',
   ): void {
     let spanIndex = (kind === 'corridors' ? corridorSpans : edgeSpans).offsets[pathIndex]!;
-    for (const { horizontal, fixed, fixedCell, range, reverse } of segments) {
-      const sourceStart = reverse ? range.max : range.min;
-      const sourceEnd = reverse ? range.min : range.max;
-      forEachSlice(range, reverse, (cell, lo, hi) => {
-        const chunk = horizontal ? chunkAt(cell, fixedCell) : chunkAt(fixedCell, cell);
-        const start = reverse ? hi : lo;
-        const end = reverse ? lo : hi;
-        const t0 = pathParameter(sourceStart, sourceEnd, start);
-        const t1 = pathParameter(sourceStart, sourceEnd, end);
-        if (!(0 <= t0 && t0 < t1 && t1 <= 1)) {
-          throw new RangeError('Collapsed path section parameter');
-        }
+    for (const segment of segments) {
+      const { horizontal, fixed } = segment;
+      forEachSection(segment, (cellU, cellV, start, end, t0, t1) => {
+        const chunk = chunkAt(cellU, cellV);
         chunk[kind].push({ pathIndex, spanIndex, t0, t1 });
         include(chunk.bounds, horizontal ? start : fixed, horizontal ? fixed : start, 0);
         include(chunk.bounds, horizontal ? end : fixed, horizontal ? fixed : end, 0);

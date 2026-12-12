@@ -1,0 +1,160 @@
+import { expect, it } from 'vitest';
+import { compileWorldPack, Prisms } from '../src/index.js';
+import {
+  layoutGraph,
+  packScene,
+  type EdgeRoute,
+  type PlacedScene,
+  type SceneSnapshot,
+} from '../src/layout.js';
+import { createGroundBuilder, routeSections } from '../src/runtime/ground.js';
+import { prepareScene } from '../src/runtime/scene.js';
+
+const world = compileWorldPack(Prisms);
+const edge = { id: 'a-b', source: { entityId: 'a' }, target: { entityId: 'b' }, directed: true };
+const layout = layoutGraph({
+  containers: [
+    { id: 'root', parentId: null },
+    { id: 'child', parentId: 'root' },
+  ],
+  nodes: [
+    {
+      id: 'a',
+      containerId: 'child',
+      heightEnvelope: 2.1,
+      ports: [{ id: 'out', side: 'uMin', u: 0, v: 0, z: 1 }],
+    },
+    { id: 'b', containerId: 'child' },
+  ],
+  landmarks: [{ id: 'c', containerId: 'root', kind: 'marker', footprint: [2, 2] }],
+  edges: [
+    { ...edge, source: { entityId: 'a', portId: 'out' } },
+    { ...edge, id: 'other' },
+  ],
+});
+const { scene } = layout;
+
+it('binds only the physical layout that produced the snapshot, ignoring scalar changes', () => {
+  const bind = (s: SceneSnapshot) => prepareScene(s, world, 'test', undefined, undefined, layout);
+  const a = scene.nodes[0]!;
+  const b = scene.nodes[1]!;
+  const p = a.ports![0]!;
+  const ab = scene.edges[0]!;
+  const accepted = packScene({
+    ...scene,
+    nodes: [{ ...a, attributes: { value: 1 } }, b],
+    edges: [{ ...ab, weight: 0 }, scene.edges[1]!],
+  });
+  expect(bind(accepted).routing).toBeDefined();
+  const reject = (patch: Partial<PlacedScene>) =>
+    expect(() => bind(packScene({ ...scene, ...patch }))).toThrow(/Routing layout/);
+  reject({ origin: { u: -3, v: 1 } });
+  reject({ nodes: [{ ...a, ports: [{ ...p, side: 'vMin' }] }, b] });
+  reject({ nodes: [{ ...a, ports: [{ ...p, z: 0 }] }, b] });
+  reject({ nodes: [a, { ...b, footprint: [2, 1] }] });
+  reject({ landmarks: [{ ...scene.landmarks[0]!, kind: 'other' }] });
+  reject({ edges: [{ ...ab, source: ab.target, target: ab.source }, scene.edges[1]!] });
+  reject({ edges: [{ ...ab, directed: false }, scene.edges[1]!] });
+  reject({ edges: [edge, scene.edges[1]!] });
+  reject({
+    corridors: [
+      {
+        id: 'k',
+        points: [
+          { u: 0, v: 0 },
+          { u: 0, v: 1 },
+        ],
+      },
+    ],
+  });
+  reject({
+    routes: [
+      {
+        edgeId: 'other',
+        points: [
+          { u: 0, v: 0 },
+          { u: 0, v: 1 },
+        ],
+      },
+    ],
+  });
+  for (const delta of [{ baseZ: 1 }, { heightEnvelope: 3 }, { u: 1 }]) {
+    reject({
+      placements: scene.placements.map((row) =>
+        row.entityId === 'a' ? { ...row, ...delta } : row,
+      ),
+    });
+  }
+  expect(() => bind({ ...accepted, edges: [ab, ab] })).toThrow(/Routing layout/);
+  expect(() =>
+    bind({ ...accepted, containers: accepted.containers.map((c) => ({ ...c, parentId: null })) }),
+  ).toThrow();
+});
+
+it.each([-1_000_000, -19, 0, 1_000_000])(
+  'matches packed sections, turns, directions and closure at origin %i',
+  (offset) => {
+    const origin = { u: offset, v: -offset };
+    const build = createGroundBuilder(world);
+    const points = [
+      [16, 0],
+      [16, 80],
+      [48, 80],
+      [48, 16],
+      [-1, 16],
+      [-1, 0],
+      [16, 0],
+    ].map(([u, v]) => ({ u: u! + origin.u, v: v! + origin.v }));
+    for (const path of [points, points.slice(0, 4), points.toReversed()]) {
+      const route = { edgeId: 'other', points: path };
+      const packed = packScene({ ...scene, origin, routes: [route] });
+      const { cells, cost } = routeSections(route, origin, Infinity);
+      const intervals = new Map<number, number[][]>();
+      let rows = 0;
+      for (const chunk of packed.chunks) {
+        const count = chunk.edges.t0.length;
+        if (!count) {
+          continue;
+        }
+        const cell = cells.get(chunk.cellU + ':' + chunk.cellV)!;
+        expect(cell.rows).toEqual(
+          Array.from(
+            build(packed, chunk).polylines!.find((line) => line.color === 'contact')!.segments,
+          ),
+        );
+        rows += count;
+        for (let i = 0; i < cell.rows.length; i += 15) {
+          const distance = cell.rows[i + 12]!;
+          const group = intervals.get(distance) ?? [];
+          group.push([cell.rows[i + 13]!, cell.rows[i + 14]!]);
+          intervals.set(distance, group);
+        }
+      }
+      expect(rows).toBe(cost);
+      expect(intervals.size).toBe(path.length - 1);
+      for (const sections of intervals.values()) {
+        let last = 0;
+        for (const [lo, hi] of sections.sort((a, b) => a[0]! - b[0]!)) {
+          expect(lo).toBe(last);
+          expect(hi).toBeGreaterThan(last);
+          last = hi!;
+        }
+        expect(last).toBe(1);
+      }
+      expect(routeSections(route, origin, cost - 1).cells.size).toBe(0);
+    }
+  },
+);
+
+it('prices a long route before materializing any page', () => {
+  const route: EdgeRoute = {
+    edgeId: 'long',
+    points: [
+      { u: 0, v: 0 },
+      { u: 2 ** 34, v: 0 },
+    ],
+  };
+  const { cost, cells } = routeSections(route, { u: 0, v: 0 }, 64_000);
+  expect(cost).toBe(2 ** 30);
+  expect(cells.size).toBe(0);
+});
