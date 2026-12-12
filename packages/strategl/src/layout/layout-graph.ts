@@ -34,7 +34,7 @@ function validateOptions(options: LayoutOptions): Point {
   return { u: origin.u, v: origin.v };
 }
 
-/** Lay out a single tree. The result can borrow immutable ports and edge ends. */
+/** Lay out a single tree. The result can borrow immutable edge ends. */
 export function layoutGraph(graph: LayoutGraph, options: LayoutOptions = {}): GraphLayout {
   const origin = validateOptions(options);
   const { order, objects, containers, nodes, landmarks, edges } = prepareGraph(graph);

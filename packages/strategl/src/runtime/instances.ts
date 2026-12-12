@@ -1,6 +1,7 @@
 import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../render/backend.js';
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
+import { areDisjoint } from '../layout/summary-grid.js';
 import { lower, upper } from '../viewport/geometry.js';
 import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
 import type { AssemblyRequest, CompiledWorldPack } from '../world/types.js';
@@ -210,6 +211,39 @@ export function prepareRows(
       };
     });
   });
+}
+
+// Keep one stable row permutation for volume pages, decoration and culling.
+// Summary subtrees already have disjoint footprints. Mixed chunks can also
+// contain arbitrary placements, so prove separation before reordering them.
+export function groupRegionRows(rows: PreparedRow[], regions: Int32Array): Uint32Array | undefined {
+  const region = (i: number) => regions[rows[i]!.fragment]!;
+  let mixed = false;
+  let grouped = true;
+  let previous = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const owner = region(i);
+    mixed ||= owner < 0;
+    grouped &&= previous <= owner;
+    previous = owner;
+  }
+  if (grouped) {
+    return;
+  }
+  if (mixed) {
+    const boxes = rows.map(({ u, v, recipe }) => {
+      const [spanU, spanV] = recipe.footprint;
+      return { u, v, spanU, spanV };
+    });
+    if (!areDisjoint(boxes)) {
+      return;
+    }
+  }
+  const order = new Uint32Array(rows.length);
+  for (let i = 0; i < order.length; i++) {
+    order[i] = i;
+  }
+  return order.sort((a, b) => region(a) - region(b));
 }
 
 export function prepareInstances(

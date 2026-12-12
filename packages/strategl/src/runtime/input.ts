@@ -27,6 +27,7 @@ interface Press {
   readonly generation: number;
   readonly kind: PickResult['kind'];
   readonly changed: (id: string | null) => boolean;
+  pending?: number[];
 }
 
 interface Tap {
@@ -171,12 +172,33 @@ export function attachRuntimeInput(
     return { generation, kind: hit.kind, changed: (next) => next !== id };
   }
 
+  function matchesPress(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean {
+    return allowsPoint(x, y, rect) && options.resolve(local.x, local.y, press.changed) === null;
+  }
+
   function checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean {
-    return (
-      press.generation === generation &&
-      allowsPoint(x, y, rect) &&
-      (!options.canResolve() || options.resolve(local.x, local.y, press.changed) === null)
-    );
+    if (press.generation !== generation) {
+      return false;
+    }
+    if (!options.canResolve()) {
+      if (!allowsPoint(x, y, rect)) {
+        return false;
+      }
+      // Keep client coordinates until the next frame can test the whole path
+      // against its displayed geometry, even if the pointer has been released.
+      (press.pending ??= []).push(x, y);
+      return true;
+    }
+    const pending = press.pending;
+    if (pending) {
+      for (let i = 0; i < pending.length; i += 2) {
+        if (!matchesPress(press, pending[i]!, pending[i + 1]!, rect)) {
+          return false;
+        }
+      }
+      pending.length = 0;
+    }
+    return matchesPress(press, x, y, rect);
   }
 
   function drain(): void {

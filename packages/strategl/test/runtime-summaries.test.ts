@@ -466,4 +466,65 @@ it('batches overlapping strips with disjoint rank ranges in either source order'
     expect(new Set(volumes.map((row) => row.id)).size).toBe(32);
     expect(volumes[0]!.u).toBe(order === nodes ? 15.25 : 16.5);
   }
+  // An unrelated first row in the second chunk interleaves its rank range
+  // with the first chunk, without requiring any cuts inside the left strip.
+  const extra = { ...nodes[0]!, id: 'outside', footprint: [1, 1] as const };
+  const { frame } = prepare({
+    ...scene,
+    nodes: [extra, ...nodes],
+    placements: [{ ...scene.placements[0]!, entityId: extra.id, u: 20 }, ...scene.placements],
+  });
+  const { volumes } = frame(whole);
+  expect(new Set(volumes.map((row) => row.id)).size).toBeLessThanOrEqual(34);
+  expect(volumes.filter(({ u }) => u !== 20).map(({ u }) => u)).toEqual([
+    ...Array<number>(count).fill(15.25),
+    ...Array<number>(count).fill(16.5),
+  ]);
+});
+
+it('batches interleaved regions and keeps culling, decor and patches on their source rows', () => {
+  const base = placed(
+    Array.from({ length: 256 }, (_, i) => [
+      (i % 2 ? 0 : 8) + ((i >> 1) % 8),
+      Math.floor(i / 16),
+      1,
+      i === 255 || i === 0 ? 2 : 1,
+    ]),
+  );
+  const root = { ...base.fragments[0]!, u: 0, v: 0, spanU: 16, spanV: 16 };
+  const regions = ['A', 'B'];
+  const scene: PlacedScene = {
+    ...base,
+    containers: [...base.containers, ...regions.map((id) => ({ id, parentId: 'R' }))],
+    fragments: [
+      root,
+      ...regions.map((id, i) => ({
+        ...root,
+        fragmentId: 'p:' + id,
+        logicalContainerId: id,
+        u: i * 8,
+        spanU: 8,
+      })),
+    ],
+    nodes: base.nodes.map((node, i) => ({ ...node, containerId: i % 2 ? 'A' : 'B' })),
+    placements: base.placements.map((row, i) => ({ ...row, fragmentId: i % 2 ? 'p:A' : 'p:B' })),
+  };
+  for (const ids of [regions, ['A']]) {
+    const { frame, pages, patch, writes } = prepare(scene, ids);
+    const plan = frame(whole, [1, 1]);
+    expect(plan.visible).toBe(256);
+    expect(new Set(plan.volumes.map(({ id }) => id)).size).toBe(4);
+    expect([...pages.keys()].filter((id) => id.includes(':decor:'))).toHaveLength(4);
+    const partial = frame(whole, [0, 1]);
+    expect(partial.visible).toBe(129);
+    expect(partial.decor.reduce((n, p) => n + p.segments.length / (15 * 4), 0)).toBe(128);
+    const narrow = { ...whole, centerU: 7.5, centerV: 15.5, widthCss: 1, heightCss: 1 };
+    expect(frame(narrow, [0, 1]).visible).toBe(1);
+    patch('255', 'lit', true);
+    expect(writes).toContain(plan.volumes.find(({ u, v }) => u === 7 && v === 15)!.id);
+    patch('255', 'metric', 0);
+    expect(frame(narrow, [0, 1]).visible).toBe(0);
+    expect(frame(narrow, [1, 1]).visible).toBe(1);
+    expect(frame(whole, [0, 1]).visible).toBe(129);
+  }
 });

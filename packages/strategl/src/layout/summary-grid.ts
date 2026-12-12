@@ -65,9 +65,9 @@ function prefix(tree: Int32Array, end: number): number {
 }
 
 /** Sweep half-open rectangles in O(n log n), independent of empty space and aspect ratio. */
-export function checkDisjoint(boxes: readonly Box[]): void {
+export function areDisjoint(boxes: readonly Box[]): boolean {
   if (boxes.length < 2) {
-    return;
+    return true;
   }
   const cuts = new Set<number>();
   const edges = [];
@@ -86,11 +86,18 @@ export function checkDisjoint(boxes: readonly Box[]): void {
     const hi = rank.get(end)!;
     if (delta > 0) {
       // Active intervals starting before hi, less those already ending at or before lo.
-      check(prefix(starts, hi) === prefix(ends, lo + 1), 'Overlapping summary geometry');
+      if (prefix(starts, hi) !== prefix(ends, lo + 1)) {
+        return false;
+      }
     }
     add(starts, lo, delta);
     add(ends, hi, delta);
   }
+  return true;
+}
+
+export function checkDisjoint(boxes: readonly Box[]): void {
+  check(areDisjoint(boxes), 'Overlapping summary geometry');
 }
 
 interface CellDraft extends Box {

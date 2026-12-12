@@ -343,29 +343,29 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
     first: number,
     end: number,
     portTops: Float64Array,
+    ordinals?: Uint32Array,
   ): RenderOverlay {
     const objects: ObjectDecorPlacement[] = [];
     let portCount = 0;
-    let offset = 0;
-    for (const kind of ['nodes', 'landmarks'] as const) {
+    const nodeCount = chunk.nodes.entityIndex.length;
+    for (let i = first; i < end; i++) {
+      const ordinal = ordinals?.[i] ?? i;
+      const kind = ordinal < nodeCount ? 'nodes' : 'landmarks';
+      const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
       const columns = chunk[kind];
-      const last = Math.min(end - offset, columns.entityIndex.length);
-      for (let row = Math.max(0, first - offset); row < last; row++) {
-        const u = columns.u[row]!;
-        const v = columns.v[row]!;
-        const z = columns.baseZ[row]!;
-        const spanU = columns.spanU[row]!;
-        const spanV = columns.spanV[row]!;
-        const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
-        let top = z;
-        for (const port of ports) {
-          top = Math.max(top, z + port.z);
-        }
-        portTops[offset + row] = top;
-        objects.push({ u, v, z, footprint: [spanU, spanV], ports });
-        portCount += ports.length;
+      const u = columns.u[row]!;
+      const v = columns.v[row]!;
+      const z = columns.baseZ[row]!;
+      const spanU = columns.spanU[row]!;
+      const spanV = columns.spanV[row]!;
+      const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
+      let top = z;
+      for (const port of ports) {
+        top = Math.max(top, z + port.z);
       }
-      offset += columns.entityIndex.length;
+      portTops[ordinal] = top;
+      objects.push({ u, v, z, footprint: [spanU, spanV], ports });
+      portCount += ports.length;
     }
     const key = decorationKey(objects);
     const existing = pages.get(key);

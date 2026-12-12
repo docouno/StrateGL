@@ -69,9 +69,9 @@ function overlaps(
 }
 
 /**
- * Each cross-chunk overlap has a protruding object. Cut both chunks' plan
- * runs at that object's source rank. Sorting runs by first rank then puts
- * every competitor on the correct side, regardless of unrelated rows.
+ * Each cross-chunk overlap has a protruding object. Split the neighbor at
+ * that object's rank and the source after the neighbor's preceding rank.
+ * This orders every competitor without cutting consecutive ranks apart.
  */
 export function orderedPlanChunks(
   snapshot: SceneSnapshot,
@@ -124,17 +124,23 @@ export function orderedPlanChunks(
   }
   // Keep one marker per possible row boundary, even when many protrusions
   // or neighboring chunks require the same cut.
-  function split(ci: number, rank: number) {
+  function split(ci: number, rank: number): number {
     if (unsorted.has(ci)) {
-      return;
+      // The neighbor already emits consecutive runs. The protrusion just
+      // needs to start its own run of consecutive ranks.
+      return rank;
     }
     const chunk = snapshot.chunks[ci]!;
     const count = rowCount(chunk);
     if (!orders.has(ci)) {
       orders.set(ci, whole);
     }
-    if (rank <= rankAt(chunk, 0, nodes) || rank > rankAt(chunk, count - 1, nodes)) {
-      return;
+    if (rank <= rankAt(chunk, 0, nodes)) {
+      return 0;
+    }
+    const last = rankAt(chunk, count - 1, nodes);
+    if (rank > last) {
+      return last + 1;
     }
     let low = 1;
     let high = count - 1;
@@ -152,6 +158,7 @@ export function orderedPlanChunks(
       orders.set(ci, cuts);
     }
     cuts[low] = 1;
+    return rankAt(chunk, low - 1, nodes) + 1;
   }
   const tree = decodeSpatialIndex(index);
   const options = { out: [] as number[] };
@@ -168,9 +175,16 @@ export function orderedPlanChunks(
     const ov = chunk.origin[1]!;
     const width = boundary(snapshot.origin.u, chunk.cellU + 1) - ou;
     const depth = boundary(snapshot.origin.v, chunk.cellV + 1) - ov;
+    let previous = -1;
+    let runStart = 0;
     for (const kind of KINDS) {
       const rows = chunk[kind];
       for (let i = 0; i < rows.entityIndex.length; i++) {
+        const rank = rows.entityIndex[i]! + (kind === 'nodes' ? 0 : nodes);
+        if (rank !== previous + 1) {
+          runStart = rank;
+        }
+        previous = rank;
         const u = rows.u[i]!;
         const v = rows.v[i]!;
         const spanU = rows.spanU[i]!;
@@ -178,7 +192,6 @@ export function orderedPlanChunks(
         if (u >= 0 && v >= 0 && u + spanU <= width && v + spanV <= depth) {
           continue;
         }
-        const rank = rows.entityIndex[i]! + (kind === 'nodes' ? 0 : snapshot.nodes.length);
         query.centerU = ou + (u + spanU / 2);
         query.centerV = ov + (v + spanV / 2);
         query.widthCss = spanU;
@@ -191,16 +204,8 @@ export function orderedPlanChunks(
           const localU = ou - target.origin[0]! + u;
           const localV = ov - target.origin[1]! + v;
           if (overlaps(tree, other, target, localU, localV, spanU, spanV)) {
-            split(other, rank);
-            // No break before a protrusion that precedes the entire neighbor.
-            // Those following it can all share the same break after its last row.
-            if (unsorted.has(other)) {
-              split(ci, rank);
-            } else {
-              const first = rankAt(target, 0, nodes);
-              const last = rankAt(target, rowCount(target) - 1, nodes);
-              split(ci, rank < first ? 0 : Math.min(rank, last + 1));
-            }
+            const after = split(other, rank);
+            split(ci, Math.min(after, runStart));
           }
         }
       }

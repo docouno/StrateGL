@@ -654,7 +654,18 @@ export function createInteractionControllerWithLifetime(
       commit(index, next, hoveredId, focusedId, { knownDelta });
     }
     if (onSelectionChange !== undefined) {
-      enqueue(onSelectionChange, { previous, next, target, hit, mode, source }, hit !== null);
+      enqueue(
+        onSelectionChange,
+        { previous, next, target, hit, mode, source },
+        hit !== null,
+        recoverSelection,
+      );
+    }
+  }
+
+  function recoverSelection(event: SelectionChangeEvent): void {
+    if (!selectionControlled && selection === event.next) {
+      onSelectionChange?.({ ...event, hit: null, source: 'scene' });
     }
   }
 

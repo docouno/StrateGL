@@ -24,7 +24,7 @@ export function uint32(value: number, field: string): number {
   return value;
 }
 
-/** Array#forEach skips holes, which would leave unaddressable rows in the snapshot. */
+/** Tables are dense. A hole must not silently skip a row or pick up an inherited value. */
 export function forEachRow<T>(
   table: readonly T[],
   name: string,
@@ -33,8 +33,9 @@ export function forEachRow<T>(
   if (!Array.isArray(table)) {
     throw new Error(`Invalid table: ${name}`);
   }
-  for (let i = 0; i < table.length; i++) {
-    const row = table[i] as T | undefined;
+  const count = table.length;
+  for (let i = 0; i < count; i++) {
+    const row = Object.hasOwn(table, i) ? (table[i] as T | undefined) : undefined;
     if (row === null || typeof row !== 'object') {
       throw new Error(`Invalid row: ${name}[${i}]`);
     }
@@ -48,6 +49,21 @@ export function unique<T>(map: Map<string, T>, id: string, value: T, field: stri
     throw new Error(`Duplicate ${field}: ${id}`);
   }
   map.set(id, value);
+}
+
+/** Capture the rows before a later input getter can change a port used by a route. */
+export function readPorts(
+  ports: readonly Port[] | undefined,
+  owner: string,
+): readonly Port[] | undefined {
+  if (ports === undefined) {
+    return undefined;
+  }
+  const rows: Port[] = [];
+  forEachRow(ports, `ports of ${owner}`, ({ id, side, u, v, z }) => {
+    rows.push({ id, side, u, v, z });
+  });
+  return rows;
 }
 
 export function indexPorts(
@@ -195,12 +211,23 @@ export interface SceneIndex {
   readonly parentFirst: string[];
   readonly primary: Map<string, number>;
   readonly placements: Map<string, PlacedScene['placements'][number]>;
+  readonly ports: Map<string, readonly Port[]>;
   readonly edgeIndices: Map<string, number>;
 }
 
 export function indexScene(scene: PlacedScene): SceneIndex {
   const containers = new Map<string, Container>();
   const owners = new Map<string, Map<string, Port>>();
+  const ports: SceneIndex['ports'] = new Map();
+  const emptyNames = new Map<string, Port>();
+  function addOwner(id: string, input: readonly Port[] | undefined): readonly Port[] | undefined {
+    const rows = readPorts(input, id);
+    unique(owners, id, rows?.length ? portNames(rows, id) : emptyNames, 'entity ID');
+    if (rows?.length) {
+      ports.set(id, rows);
+    }
+    return rows;
+  }
   forEachRow(scene.containers, 'containers', (c) => {
     unique(containers, c.id, c, 'container.id');
   });
@@ -218,7 +245,10 @@ export function indexScene(scene: PlacedScene): SceneIndex {
       throw new Error(`Invalid primary fragment or host: ${f.fragmentId}`);
     }
     unique(primary, container.id, index, 'primary of container');
-    owners.set(container.id, indexPorts(f.ports, f.spanU, f.spanV, f.fragmentId));
+    const rows = addOwner(container.id, f.ports);
+    for (const port of rows ?? []) {
+      checkPort(port, f.spanU, f.spanV, f.fragmentId);
+    }
   });
   for (const id of containers.keys()) {
     if (!primary.has(id)) {
@@ -232,7 +262,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
       throw new Error(`Unknown container for ${node.id}`);
     }
     // packObject checks port coordinates against the same spans it writes to the chunk.
-    unique(owners, node.id, portNames(node.ports, node.id), 'entity ID');
+    addOwner(node.id, node.ports);
     objects.set(node.id, node);
   }
   forEachRow(scene.nodes, 'nodes', addObject);
@@ -289,11 +319,12 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     }
     corridors.add(c.id);
   });
-  return { parentFirst, primary, placements, edgeIndices };
+  return { parentFirst, primary, placements, ports, edgeIndices };
 }
 
 export function verticalExtent(
-  node: Node,
+  id: string,
+  ports: readonly Port[] | undefined,
   base: number,
   height: number,
 ): {
@@ -306,17 +337,17 @@ export function verticalExtent(
   finite(height, 'heightEnvelope');
   const top = finite(base + height, 'object top');
   if (base < 0 || height < 0 || (height > 0 && top <= base)) {
-    throw new Error(`Invalid vertical extent (heightEnvelope) of ${node.id}`);
+    throw new Error(`Invalid vertical extent (heightEnvelope) of ${id}`);
   }
   const baseZ = finite(Math.fround(base), 'chunk-local coordinate');
   const heightEnvelope = finite(Math.fround(height), 'heightEnvelope');
   const localTop = finite(Math.fround(baseZ + heightEnvelope), 'local top');
   if (height > 0 && !(localTop > baseZ)) {
-    throw new Error(`Collapsed height of ${node.id}`);
+    throw new Error(`Collapsed height of ${id}`);
   }
-  for (const port of node.ports ?? []) {
+  for (const port of ports ?? []) {
     if (port.z > height) {
-      throw new Error(`Port above heightEnvelope: ${node.id}/${port.id}`);
+      throw new Error(`Port above heightEnvelope: ${id}/${port.id}`);
     }
   }
   return { top, baseZ, heightEnvelope, localTop };

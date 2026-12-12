@@ -8,6 +8,7 @@ import {
   indexPorts,
   portNames,
   readFootprint,
+  readPorts,
   unique,
   verticalExtent,
 } from './validation.js';
@@ -89,14 +90,16 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
   const groups = new Map<string, Group>();
   const owners = new Map<string, Map<string, Port>>();
   const containers: Container[] = [];
-  forEachRow(graph.containers, 'containers', (container) => {
-    const { id, parentId, ports } = container;
+  forEachRow(graph.containers, 'containers', (input) => {
+    const { id, parentId } = input;
     checkId(id, 'container.id');
+    const ports = readPorts(input.ports, id);
+    const container = { id, parentId };
     unique(
       groups,
       id,
       {
-        container,
+        container: ports === undefined ? container : { ...container, ports },
         children: [],
         items: [],
         fragmentId: 'p:' + id,
@@ -110,14 +113,16 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
     );
     // Container port coordinates can only be checked after packing the children.
     owners.set(id, portNames(ports, id));
-    containers.push({ id, parentId });
+    containers.push(container);
   });
 
   const objects = new Map<string, Item>();
   const size = { spanU: 1, spanV: 1 };
   function addObject(input: LayoutGraph['nodes'][number]): Node {
-    const { id, containerId, footprint, heightEnvelope = 1, attributes, ports } = input;
+    const { id, containerId } = input;
     checkId(id, 'object.id');
+    const ports = readPorts(input.ports, id);
+    const { footprint, heightEnvelope = 1, attributes } = input;
     const owner = groups.get(containerId);
     if (!owner) {
       throw new Error(`Unknown container for ${id}`);
@@ -128,7 +133,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
       throw new Error(`Expected an integer grid footprint for ${id}`);
     }
     unique(owners, id, indexPorts(ports, spanU, spanV, id), 'entity ID');
-    verticalExtent(input, 0, heightEnvelope);
+    verticalExtent(id, ports, 0, heightEnvelope);
     const item: Item = {
       id,
       heightEnvelope,

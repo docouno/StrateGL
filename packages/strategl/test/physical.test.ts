@@ -210,6 +210,94 @@ it.each(['layout', 'pack'] as const)(
   },
 );
 
+it('keeps the packed port at the checked route end when a footprint getter moves the input', () => {
+  const input = scene();
+  const left = input.nodes[0]!;
+  const port = { ...left.ports![0]! };
+  const node = {
+    ...left,
+    ports: [port],
+    get footprint() {
+      port.v = 0.75;
+      return left.footprint!;
+    },
+  };
+  const { snapshot } = transfer({ ...input, nodes: [node, input.nodes[1]!] });
+  const end = snapshot.nodes[0]!.ports[0]!;
+  expect(port.v).toBe(0.75);
+  expect(end).toEqual(left.ports![0]);
+  expect(snapshot.edgeSpans.endV[0]).toBe(input.placements[0]!.v + end.v);
+});
+
+it.each(['layout', 'pack'] as const)(
+  'captures each indexed port and its fields once during %s',
+  (step) => {
+    const input = scene();
+    const reads = { list: 0, row: 0, id: 0, side: 0, u: 0, v: 0, z: 0 };
+    const original = { id: 'end', side: 'uMax', u: 1, v: 0.5, z: 1 } as const;
+    const port = { ...original };
+    for (const key of ['id', 'side', 'u', 'v', 'z'] as const) {
+      Object.defineProperty(port, key, {
+        get() {
+          reads[key]++;
+          return key === 'z' && reads.z > 1 ? 2 : original[key];
+        },
+      });
+    }
+    const ports = [port];
+    Object.defineProperty(ports, 0, {
+      get() {
+        reads.row++;
+        return port;
+      },
+    });
+    const node = {
+      id: 'left',
+      containerId: 'root',
+      get ports() {
+        reads.list++;
+        return ports;
+      },
+    };
+    const ground = { id: 'corner', side: 'uMin', u: 0, v: 0, z: 0 } as const;
+    const primary = { get: vi.fn(() => [ground]) };
+    const source = {
+      ...input,
+      containers: [Object.defineProperty({ ...input.containers[0]! }, 'ports', primary)],
+      fragments: [Object.defineProperty({ ...input.fragments[0]! }, 'ports', primary)],
+      nodes: [node, input.nodes[1]!],
+      routes: [],
+    };
+    const placed = step === 'layout' ? layoutGraph(source).scene : source;
+    const { snapshot } = transfer(placed);
+    expect(snapshot.nodes[0]!.ports).toEqual([original]);
+    expect(snapshot.fragments[0]!.ports).toEqual([ground]);
+    expect(primary.get).toHaveBeenCalledOnce();
+    expect(reads).toEqual({ list: 1, row: 1, id: 1, side: 1, u: 1, v: 1, z: 1 });
+  },
+);
+
+it('checks the height of indexed ports even when the input iterator hides them', () => {
+  const input = scene();
+  const ports = [{ id: 'end', side: 'uMax', u: 1, v: 0.5, z: 2 } as const];
+  Object.defineProperty(ports, Symbol.iterator, { value: () => [].values() });
+  const node = { id: 'left', containerId: 'root', ports };
+  const source = { ...input, nodes: [node, input.nodes[1]!], routes: [] };
+  expect(() => packScene(source)).toThrow(/heightEnvelope/);
+  expect(() => layoutGraph(source)).toThrow(/heightEnvelope/);
+});
+
+it('rejects an inherited row in the port table', () => {
+  const input = scene();
+  const left = input.nodes[0]!;
+  const ports = [...left.ports!];
+  Reflect.deleteProperty(ports, 0);
+  Object.setPrototypeOf(ports, left.ports!);
+  expect(() => packScene({ ...input, nodes: [{ ...left, ports }, input.nodes[1]!] })).toThrow(
+    /ports of left/,
+  );
+});
+
 it('rejects fractional grid slots, out-of-bounds ports and collapsed physical extents', () => {
   const input = scene();
   expect(() => layoutGraph(input)).toThrow(/integer grid footprint/);

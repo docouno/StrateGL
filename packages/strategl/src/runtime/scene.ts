@@ -23,6 +23,7 @@ import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
 import { createDecorationBuilder, createGroundBuilder, groundRanges } from './ground.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import {
+  groupRegionRows,
   prepareRows,
   type PlanRun,
   SCENE_BOX,
@@ -168,22 +169,26 @@ export function prepareScene(
       register(id, prepareGround(snapshot, chunk, rows));
       return { id, region };
     });
+    const source = rows?.[chunkIndex] ?? resolveRows(chunk);
+    const cuts = conflicts.get(chunkIndex);
+    const ordinals =
+      model && !cuts?.length ? groupRegionRows(source, model.regionByFragment) : undefined;
     const pages = prepareInstances(
-      rows?.[chunkIndex] ?? resolveRows(chunk),
+      ordinals ? Array.from(ordinals, (i) => source[i]!) : source,
       chunk,
       world.atlas.materials[0]!.id,
       prefix,
       objectsById,
       register,
       model?.regionByFragment,
-      conflicts.get(chunkIndex),
+      cuts,
       ordered,
     );
     const portTops = new Float64Array(
       chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,
     );
     const decor = pages.map(({ first, end }, page) => {
-      const overlay = prepareDecorations(snapshot, chunk, first, end, portTops);
+      const overlay = prepareDecorations(snapshot, chunk, first, end, portTops, ordinals);
       const id = prefix + ':decor:' + page;
       register(
         id,
@@ -196,7 +201,7 @@ export function prepareScene(
       );
       return id;
     });
-    return { ground, pages, decor, portTops };
+    return { ground, pages, decor, portTops, ordinals };
   });
   ordered.sort((a, b) => a.minRank - b.minRank);
   ordered.forEach((page, i) => {
@@ -274,7 +279,7 @@ export function prepareScene(
       for (const index of chunks) {
         const chunk = snapshot.chunks[index]!;
         const { origin } = chunk;
-        const { portTops, pages } = draw[index]!;
+        const { portTops, pages, ordinals } = draw[index]!;
         const nodeCount = chunk.nodes.entityIndex.length;
         for (const page of pages) {
           page.visible = 0;
@@ -282,21 +287,25 @@ export function prepareScene(
           let first = page.first;
           let end = page.end;
           if (collapsed) {
-            // The one exact peak takes its original position in submission
-            // order. Skip the rest of the hidden page before frustum tests.
+            // Each page contains a single region in ascending source order.
+            // Its first and last ordinals suffice to locate that region's peak.
             const address = model!.regions[page.region]!.peak!.address;
             if (address.chunk !== index) {
               continue;
             }
             const ordinal = address.row + (address.kind === 'nodes' ? 0 : nodeCount);
-            if (ordinal < first || ordinal >= end) {
+            if (
+              ordinal < (ordinals?.[first] ?? first) ||
+              ordinal > (ordinals?.[end - 1] ?? end - 1)
+            ) {
               continue;
             }
             first = ordinal;
             end = first + 1;
           }
           let shown = 0;
-          for (let ordinal = first; ordinal < end; ordinal++) {
+          for (let position = first; position < end; position++) {
+            const ordinal = ordinals && !collapsed ? ordinals[position]! : position;
             const columns = ordinal < nodeCount ? chunk.nodes : chunk.landmarks;
             const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
             const u = columns.u[row]!;

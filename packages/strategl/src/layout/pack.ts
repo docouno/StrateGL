@@ -11,7 +11,7 @@ import {
   positiveEnd,
   forEachSlice,
 } from './grid.js';
-import type { EdgeEnd, Node, PlacedScene, Port } from './model.js';
+import type { EdgeEnd, Node, PlacedScene } from './model.js';
 import { packPathSpans, pathParameter, preparePath, type PathSegment } from './path.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import {
@@ -66,10 +66,6 @@ function include(bounds: MutableBounds, u: number, v: number, z: number): void {
 function union(target: MutableBounds, source: Bounds): void {
   include(target, source.minU, source.minV, source.minZ);
   include(target, source.maxU, source.maxV, source.maxHeightZ);
-}
-
-function copyPorts(ports: readonly Port[] = []): Port[] {
-  return ports.map(({ id, side, u, v, z }) => ({ id, side, u, v, z }));
 }
 
 function copyEnd({ entityId, portId }: EdgeEnd): EdgeEnd {
@@ -127,7 +123,7 @@ export function packScene(
     v: f.v,
     spanU: f.spanU,
     spanV: f.spanV,
-    ports: copyPorts(f.ports),
+    ports: index.ports.get(f.logicalContainerId) ?? [],
     bounds: emptyBounds(),
   }));
 
@@ -171,12 +167,14 @@ export function packScene(
   function packObject(node: Node, entityIndex: number, kind: 'nodes' | 'landmarks'): PackedNode {
     const p = index.placements.get(node.id)!;
     const fragmentIndex = index.primary.get(node.containerId)!;
+    const ports = index.ports.get(node.id) ?? [];
     readFootprint(node.footprint, node.id, size);
     const { spanU, spanV } = size;
     const endU = positiveEnd(p.u, spanU, 'footprint width');
     const endV = positiveEnd(p.v, spanV, 'footprint depth');
     const { top, baseZ, heightEnvelope, localTop } = verticalExtent(
-      node,
+      node.id,
+      ports,
       p.baseZ,
       p.heightEnvelope,
     );
@@ -202,7 +200,6 @@ export function packScene(
       ov + Math.fround(v + Math.fround(spanV)),
       localTop,
     );
-    const ports = copyPorts(node.ports);
     for (const port of ports) {
       checkPort(port, spanU, spanV, node.id);
       include(bounds, p.u + port.u, p.v + port.v, p.baseZ + port.z);

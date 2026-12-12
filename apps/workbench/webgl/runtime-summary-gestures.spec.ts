@@ -83,6 +83,48 @@ test('crossing a peak boundary and returning inside the tap radius cancels the g
   expect(await activations(page)).toEqual({ selection: [], background: 0 });
 });
 
+for (const { center, region, released } of [
+  { center: 'n0', region: 'A', released: true },
+  { center: 'n12', region: 'B', released: false },
+]) {
+  for (const distance of [1, 3]) {
+    test(`rechecks a ${released ? 'released' : 'held'} press after ${distance}px of deferred movement`, async ({
+      page,
+    }) => {
+      await summaryPage(page, { center });
+      await page.evaluate(() => {
+        window.runtimeLab.host.style.transform = 'translateX(40px)';
+      });
+      await page.mouse.move(360 + distance, 210);
+      expect(await hover(page)).toBe(distance === 1 ? center : region);
+      await page.mouse.move(360, 210);
+      await page.mouse.down();
+      await page.evaluate((center) => {
+        const { engine, api, holdFrames } = window.runtimeLab;
+        holdFrames(true);
+        if (center === 'n0') {
+          engine.setWorldPack(api.Prisms);
+        } else {
+          engine.patchAttribute('n0', 'metric', 0);
+        }
+      }, center);
+      await page.mouse.move(360 + distance, 210);
+      await page.mouse.move(360, 210);
+      if (released) {
+        await page.mouse.up();
+      }
+      await resume(page);
+      if (!released) {
+        await page.mouse.up();
+      }
+      expect(await activations(page)).toEqual({
+        selection: distance === 1 ? [center] : [],
+        background: 0,
+      });
+    });
+  }
+}
+
 test('uses the held mouse position when a peak shrinks under the pointer', async ({ page }) => {
   await summaryPage(page, { pitch: 12, center: 'n0' });
   await page.mouse.move(320, 210);
@@ -166,6 +208,40 @@ test('reports the stationary pointer target if a rejected hover remains in the h
   expect(await proposals()).toEqual(['n12', 'n12']);
   expect(await hover(page)).toBe('n3');
 });
+
+for (const supersede of [false, true]) {
+  test(`reports only the current selection when a subscriber invalidates the hit and ${supersede ? 'replaces' : 'keeps'} the selection`, async ({
+    page,
+  }) => {
+    await summaryPage(page, { center: 'n0' });
+    await page.evaluate((supersede) => {
+      const { engine, holdFrames } = window.runtimeLab;
+      const stop = engine.interaction.subscribe(() => {
+        if (engine.interaction.selection[0] === 'n0') {
+          stop();
+          holdFrames(true);
+          engine.patchAttribute('n0', 'metric', 0);
+          if (supersede) {
+            engine.interaction.select('n12');
+          }
+        }
+      });
+    }, supersede);
+    await page.mouse.click(320, 210);
+    await resume(page);
+    const id = supersede ? 'n12' : 'n0';
+    const source = supersede ? 'programmatic' : 'scene';
+    expect(
+      await page.evaluate(() => ({
+        selection: window.runtimeLab.engine.interaction.selection,
+        events: window.summaryLab.events.selection,
+      })),
+    ).toMatchObject({
+      selection: [id],
+      events: [{ next: [id], target: { id }, hit: null, source }],
+    });
+  });
+}
 
 for (const controlled of [true, false]) {
   test(`reports ${controlled ? 'controlled' : 'local'} hover once when the focus observer invalidates its frame`, async ({
