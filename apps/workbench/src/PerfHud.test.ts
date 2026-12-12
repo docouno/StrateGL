@@ -17,6 +17,7 @@ function setup() {
     detail: 'full',
     visibleInstances: 100,
     submittedInstances: 150,
+    detailTransition: null,
     requiredInstances: null,
     deferredExpansions: 0,
     dpr: 1,
@@ -37,13 +38,19 @@ function setup() {
     idle: boolean,
     maxInstances: number | null = null,
     requiredInstances: number | null = null,
+    detailTransition: EngineStats['detailTransition'] = null,
   ) {
     current = {
       ...current,
       requiredInstances,
+      detailTransition,
       detail: requiredInstances === null ? stats.detail : 'empty',
       visibleInstances: requiredInstances === null ? stats.visibleInstances : 0,
-      submittedInstances: requiredInstances === null ? stats.submittedInstances : 0,
+      submittedInstances: detailTransition
+        ? detailTransition.submittedA + detailTransition.submittedB
+        : requiredInstances === null
+          ? stats.submittedInstances
+          : 0,
       frameId: current.frameId + 1,
       frameAtMs: at,
       frameTimeMs: interval,
@@ -156,6 +163,31 @@ it('announces an unsupported budget without opening the HUD and clears it on rec
   expect(screen.getByRole('button').getAttribute('aria-expanded')).toBe('false');
   await act(() => frame(20, null, true, 158));
   expect(screen.queryByRole('status')).toBeNull();
+  hud.unmount();
+  monitor.detach();
+});
+
+it('shows per-view costs and ownership changes inside one HUD sampling interval', async () => {
+  const { monitor, frame } = setup();
+  const hud = render(createElement(PerfHud, { monitor }));
+  act(() => screen.getByRole('button').click());
+  const metric = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
+  await act(() => frame(10, null, false, 154));
+  await act(() => frame(26, 16, false, 154));
+
+  const counts = { submittedA: 120, submittedB: 150 };
+  await act(() => frame(42, 16, false, 154, null, { ...counts, active: 'a', weightB: 0.45 }));
+  expect(metric('Limit per view')).toBe('154');
+  expect(metric('Total submitted')).toBe('270');
+  expect(metric('View A (active)')).toBe('120');
+  expect(metric('View B')).toBe('150');
+  expect(screen.queryByRole('status')).toBeNull();
+
+  await act(() => frame(58, 16, false, 154, null, { ...counts, active: 'b', weightB: 0.55 }));
+  expect(metric('View B (active)')).toBe('150');
+  await act(() => frame(74, 16, false, 154));
+  expect(screen.queryByText('View B (active)')).toBeNull();
+  expect(metric('Submitted instances')).toBe('150');
   hud.unmount();
   monitor.detach();
 });

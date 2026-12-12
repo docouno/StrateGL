@@ -108,7 +108,7 @@ function prepare(scene: PlacedScene, lod = false) {
         highlights,
         { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
       );
-      const view = lod.prepare(0);
+      const view = lod.prepare(0, 0, true);
       visible = view.visibleInstances;
       expect(lod.append(view, ids)).toBeLessThanOrEqual(budget);
     } else {
@@ -354,6 +354,45 @@ function placed(values: readonly [number, number, number, number][]): PlacedScen
   };
 }
 
+it('keeps depth local to each volume page while allowing a taller peak after a patch', () => {
+  const scene = placed(
+    Array.from({ length: 65 }, (_, i) => [1 + (i % 9), 1 + Math.floor(i / 9), 1, i === 64 ? 4 : 3]),
+  );
+  const { binding, pages, patch } = prepare(
+    {
+      ...scene,
+      fragments: [
+        {
+          ...scene.fragments[0]!,
+          u: 0,
+          v: 0,
+          ports: [{ id: 'high', side: 'uMin', u: 0, v: 1, z: 2 ** 30 }],
+        },
+      ],
+      nodes: scene.nodes.map((node, i) =>
+        i === 64 ? { ...node, attributes: { metric: 0 } } : node,
+      ),
+    },
+    true,
+  );
+  const { detail, summary } = binding.lod!;
+  const root = summary.overview.model.regions[0]!;
+  expect(root.bounds.maxHeightZ).toBe(2 ** 30);
+  const top = (id: string) => pages.get(id)!.volumes![0]!.bounds!.maxHeightZ;
+  expect(detail[0]!.map((page) => top(page.plan))).toEqual([0, 0]);
+  for (const level of ['coarse', 'full'] as const) {
+    expect(detail[0]!.map((page) => top(page[level]))).toEqual([
+      expect.closeTo(3),
+      expect.closeTo(4),
+    ]);
+  }
+  expect(top(summary.peakPage(0, 'isometric'))).toBeCloseTo(4);
+  expect(top(summary.blocks[0]![0]!.isometric)).toBeCloseTo(4);
+  expect(root.peak!.id).toBe('0');
+  patch('64', 'metric', 1);
+  expect(root.peak!.id).toBe('64');
+});
+
 it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit field', (size) => {
   const scene = placed([]);
   const { snapshot, binding } = prepare(
@@ -405,7 +444,7 @@ it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit f
   function show(center: number, margin = 0) {
     camera.flyTo({ centerU: center, centerV: center, zoom: 1 }, 0);
     reads.mockClear();
-    const count = lod.append(lod.prepare(margin), []);
+    const count = lod.append(lod.prepare(margin, 0, true), []);
     expect(count).toBe(lod.selection.cost);
     expect(reads.mock.calls.length).toBeLessThan(128);
     return count;

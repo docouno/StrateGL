@@ -44,10 +44,21 @@ const engine = mount(document.createElement('div'), {
 engine.setScene(scene, { lod: { maxInstances: 64_000 } });
 const diagnostics: {
   readonly submittedInstances: number;
+  readonly detailTransition: {
+    readonly weightB: number;
+    readonly active: 'a' | 'b';
+    readonly submittedA: number;
+    readonly submittedB: number;
+  } | null;
   readonly requiredInstances: number | null;
   readonly deferredExpansions: number;
   readonly detail: 'empty' | 'summary' | 'coarse' | 'full' | 'mixed';
 } = engine.getStats();
+const transition = engine.getStats().detailTransition;
+if (transition) {
+  // @ts-expect-error The published blend is immutable.
+  transition.active = 'b';
+}
 void diagnostics;
 // @ts-expect-error A scene budget requires an instance limit.
 engine.setScene(scene, { lod: {} });

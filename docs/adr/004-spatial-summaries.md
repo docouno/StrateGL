@@ -41,6 +41,6 @@ The sentinel test excludes leakage from hidden surfaces and the 0.75 alpha dip *
 
 ## Scope of the decision
 
-Use these results to groom summary generation, retained chunk ownership and camera-driven selection. Keep the comparison factory experimental. A production transition needs rules for retargeting a fade, handling newly visible chunks and choosing the active pick/focus frontier. The live comparison restarts from the previous target on rapid changes. The timing sweep isolates a single transition with warmed resident data. Revisit the choice if representative integrated GPUs miss the 16.6 ms target, the spare attachment strains memory, or real layouts and sprite silhouettes break the continuity seen here.
+Use these results to groom summary generation, retained chunk ownership and camera-driven selection. Keep the comparison factory experimental. The [mounted engine](../spatial-summaries.md#interrupting-a-transition) now handles retargeting, newly visible areas and interaction ownership. See [Workbench](../workbench.md#transition-measurements) for separate runtime measurements. The live comparison restarts from the previous target on rapid changes. The timing sweep isolates a single transition with warmed resident data. Revisit the choice if representative integrated GPUs miss the 16.6 ms target, the spare attachment strains memory, or real layouts and sprite silhouettes break the continuity seen here.
 
 [Protocol](lod/protocol.md) · [Measurements, tests and reproduction](lod/evidence.md) · [Per-frame samples](lod/timings.json)

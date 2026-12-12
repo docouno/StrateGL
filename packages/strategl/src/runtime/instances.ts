@@ -3,7 +3,7 @@ import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { lower, upper } from '../viewport/geometry.js';
 import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
-import type { AssemblyRequest, CompiledWorldPack } from '../world/types.js';
+import type { AssemblyRequest, AssemblySelection, CompiledWorldPack } from '../world/types.js';
 
 export const SCENE_BOX = 'runtime-box';
 const REPRESENTATIONS = ['full', 'coarse', 'plan'] as const;
@@ -48,7 +48,7 @@ export interface InstancePage {
 export interface ObjectEntry {
   readonly region: number;
   readonly record: PackedNode;
-  readonly request: AssemblyRequest;
+  readonly request: AssemblyRequest & { readonly source: AssemblySelection };
   readonly u: number;
   readonly v: number;
   readonly z: number;
@@ -187,7 +187,7 @@ export function prepareRows(
             }
           : { type: 'node' as const, footprint, heightEnvelope };
       const accent = accents.get(record.containerId);
-      const request: AssemblyRequest = {
+      const request: ObjectEntry['request'] = {
         source,
         view: { mode: 'isometric' },
         attributes: record.attributes,
@@ -249,12 +249,12 @@ export function prepareInstances(
   const originU = chunk.origin[0]!;
   const originV = chunk.origin[1]!;
   const pages: InstancePage[] = [];
-  function install(page: Page, plan: boolean) {
+  function install(page: Page, plan: boolean, bounds: Bounds) {
     register(page.id, {
       originU,
       originV,
       geometryRevision: 0,
-      volumes: [volumeFor(chunk.bounds, originU, originV, page, plan)],
+      volumes: [volumeFor(bounds, originU, originV, page, plan)],
     });
   }
 
@@ -281,9 +281,17 @@ export function prepareInstances(
       end++;
     }
     let fullRows = 0;
+    let maxHeightZ = 0;
     for (let i = start; i < end; i++) {
-      fullRows += rows[i]!.recipe.maxBoxes;
+      const row = rows[i]!;
+      fullRows += row.recipe.maxBoxes;
+      if (regionByRank) {
+        maxHeightZ = Math.max(maxHeightZ, row.request.source.heightEnvelope);
+      }
     }
+    // Grid objects are grounded. Ports and unrelated pages sharing this
+    // chunk may extend much higher and must not consume depth precision.
+    const bounds = regionByRank ? { ...chunk.bounds, minZ: 0, maxHeightZ } : chunk.bounds;
     const fullPage = makePage(prefix + ':full:' + start, fullRows, fallback);
     const coarsePage = makePage(prefix + ':coarse:' + start, end - start, fallback);
     let plan: string | PlanRun[] = order ? [] : '';
@@ -314,7 +322,7 @@ export function prepareInstances(
         });
         offset += capacity;
       }
-      install(planPage, true);
+      install(planPage, true, bounds);
       if (typeof plan === 'string') {
         plan = planPage.id;
       } else {
@@ -327,8 +335,8 @@ export function prepareInstances(
       }
       first = next;
     }
-    install(fullPage, false);
-    install(coarsePage, false);
+    install(fullPage, false, bounds);
+    install(coarsePage, false, bounds);
     pages.push({
       first: start,
       end,

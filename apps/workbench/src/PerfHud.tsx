@@ -19,6 +19,7 @@ export function PerfHud({ monitor }: { monitor: PerfMonitor }) {
   const panel = useId();
   const statusId = useId();
   const { activity, maxInstances, frame, fps, p95 } = reading;
+  const blend = frame?.detailTransition;
   const status = activity === 'drawing' && fps !== null ? `${fps.toFixed(1)} FPS` : label[activity];
   return (
     <div className="perf-hud" data-activity={activity}>
@@ -37,11 +38,19 @@ export function PerfHud({ monitor }: { monitor: PerfMonitor }) {
             <dd>{frame?.viewMode ?? '—'}</dd>
             <dt>Visible instances</dt>
             <dd>{frame?.visibleInstances.toLocaleString('en-US') ?? '—'}</dd>
-            <dt>Submitted instances</dt>
+            <dt>{blend ? 'Total submitted' : 'Submitted instances'}</dt>
             <dd>{frame?.submittedInstances.toLocaleString('en-US') ?? '—'}</dd>
+            {blend && (
+              <>
+                <dt>View A{blend.active === 'a' && ' (active)'}</dt>
+                <dd>{blend.submittedA.toLocaleString('en-US')}</dd>
+                <dt>View B{blend.active === 'b' && ' (active)'}</dt>
+                <dd>{blend.submittedB.toLocaleString('en-US')}</dd>
+              </>
+            )}
             {maxInstances !== null && (
               <>
-                <dt>Instance limit</dt>
+                <dt>Limit per view</dt>
                 <dd>{maxInstances.toLocaleString('en-US')}</dd>
                 <dt>Deferred expansions</dt>
                 <dd>{frame?.deferredExpansions.toLocaleString('en-US') ?? '—'}</dd>

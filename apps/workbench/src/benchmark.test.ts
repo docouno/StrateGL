@@ -51,6 +51,7 @@ function diagnostic(): BenchmarkReport {
       warmInitMs: 149.9,
       visibleInstances: 10001,
       submittedInstances: 10001,
+      detailTransition: null,
       deferredExpansions: 0,
       requiredInstances: null,
       chunkUploads: 400,
@@ -63,6 +64,7 @@ function diagnostic(): BenchmarkReport {
         cpuFramePrepMs: 1,
         visibleInstances: 10001,
         submittedInstances: 10001,
+        detailTransition: null,
         deferredExpansions: 0,
         requiredInstances: null,
         chunkUploads: 0,
@@ -165,6 +167,7 @@ it.each<[string, Partial<BenchmarkReport['environment']>, Partial<HardwareProfil
 async function runSimulatedFrames(
   timing: 'post-submit-delay' | 'slow-then-stalled',
   firstDetail: EngineStats['detail'] = 'coarse',
+  blend: EngineStats['detailTransition'] = null,
 ) {
   const canvas = document.createElement('canvas');
   canvas.width = window.innerWidth;
@@ -190,6 +193,7 @@ async function runSimulatedFrames(
     detail: 'coarse',
     visibleInstances: 0,
     submittedInstances: 0,
+    detailTransition: null,
     deferredExpansions: 0,
     requiredInstances: null,
     dpr: 1,
@@ -230,6 +234,7 @@ async function runSimulatedFrames(
         frameId: stats.frameId + 1,
         viewMode: camera.mode,
         detail: step === 1 ? firstDetail : 'coarse',
+        detailTransition: step === 1 ? blend : null,
         visibleInstances: count,
         submittedInstances: count,
         chunkUploads: uploads,
@@ -319,6 +324,19 @@ it.each(['mixed', 'summary', 'empty'] as const)(
     expect(evaluateHardware(recorded, workstation).status).toBe('invalid');
   },
 );
+
+it('rejects blended submissions in the direct benchmark and its report', async () => {
+  const blend = { weightB: 0.25, active: 'a', submittedA: 10001, submittedB: 10001 } as const;
+  const { report } = await runSimulatedFrames('post-submit-delay', 'coarse', blend);
+  expect(report.status).toBe('invalid');
+  expect(report.reasons).toEqual(['Unexpected detail transition']);
+
+  const recorded = diagnostic();
+  const sample = recorded.trajectories[1]!.samples[0]!;
+  sample.detailTransition = blend;
+  sample.submittedInstances = blend.submittedA + blend.submittedB;
+  expect(evaluateHardware(recorded, workstation).status).toBe('invalid');
+});
 
 it('includes the last submission delay and detects a WebGL error after the last callback', async () => {
   const { report } = await runSimulatedFrames('post-submit-delay');

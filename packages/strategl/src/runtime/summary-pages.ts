@@ -100,12 +100,19 @@ export function prepareSummaryPages(
     const { u, v } = region.fragment;
     const data = resolveAssemblyRender(world, objects.get(region.peak.id)!.request);
     const pair = peakPages(prefix + i, region, region.peak, data);
+    // A patch can promote any member. Cell heights cover all candidates
+    // and exclude the ports included in the region's visibility bounds.
+    let maxHeightZ = 0;
+    for (const cell of region.cells) {
+      maxHeightZ = Math.max(maxHeightZ, cell.bounds.maxHeightZ);
+    }
+    const bounds = { ...region.bounds, maxHeightZ };
     for (const page of [pair.plan, pair.isometric]) {
       register(page.id, {
         originU: u,
         originV: v,
         geometryRevision,
-        volumes: [volumeFor(region.bounds, u, v, page, page === pair.plan)],
+        volumes: [volumeFor(bounds, u, v, page, page === pair.plan)],
       });
     }
     peaks.push(pair);

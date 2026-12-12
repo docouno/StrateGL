@@ -8,13 +8,15 @@ Run `make setup`, then `make up app=workbench headless=1`. Open the URL from `ma
 
 **Controls** selects the preset, projection, color and motion preference. The two small-scene presets at the origin and at (+1,000,000, −1,000,000) use the same graph with matching sub-cell offsets. Multi-footprint presents a 1×1 node, a 3×1 node, and a 3×2 landmark. Press D to toggle the drawer or Escape to close it.
 
-Expand **Performance and state** to compare the last presented detail, exact visible objects, submitted instances, the main-view limit and deferred expansions. An unsupported budget shows both the required and available instance counts. FPS and p95 use up to 60 frame intervals from the current movement. A held drag that stops moving returns to **IDLE 0 FPS**. The first frame after a pause starts a new sample window.
+Expand **Performance and state** to compare the last presented detail, exact visible objects, submitted instances, the per-view limit and deferred expansions. During a blend the HUD shows the total submitted, the two view counts and which one controls interaction. An unsupported budget shows both the required and available instance counts. FPS and p95 use up to 60 frame intervals from the current movement. A held drag that stops moving returns to **IDLE 0 FPS**. The first frame after a pause starts a new sample window.
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
 ## Selectable spatial summaries
 
-Open `/?scene=lod-regions&mode=plan&motion=reduce`. The two regions start as summaries at a pitch of 2 CSS pixels per world unit. At 1280 × 720, focus the surface and press Home and then `]` to focus L. Zoom in about twice over the center. L opens while R keeps its peak. Select an ordinary object in L. Press Escape once to clear focus, then pan slightly right. L retains its detail. Press End to focus the right peak. R opens and the left selection stays stored. Repeat with `mode=isometric`.
+Open `/?scene=lod-regions&mode=plan&motion=allow&debug=none` with Prisms. Reverse a zoom before and after the midpoint. Watch the active side and submitted rows in **Performance and state**. A blend can exceed 154 rows in total while each view stays within the limit. Once settled the HUD returns to **IDLE 0 FPS**. Choose **Reduce** under **Reduced motion** for immediate changes or load `/?scene=lod-regions&mode=plan&motion=reduce`.
+
+The two regions start as summaries at a pitch of 2 CSS pixels per world unit. At 1280 × 720, focus the surface and press Home and then `]` to focus L. Zoom in about twice over the center. L opens while R keeps its peak. Select an ordinary object in L. Press Escape once to clear focus, then pan slightly right. L retains its detail. Press End to focus the right peak. R opens and the left selection stays stored. Repeat with `mode=isometric`.
 
 | Preset | Instance limit | What to inspect |
 | --- | ---: | --- |

@@ -64,7 +64,7 @@ function reaches(pitch: number, threshold: number): boolean {
 
 // Walk through technical parts only. A primary contributes its whole footprint,
 // even if only one corner intersects. A set of objects contributes one slot pitch.
-function visibleExtent(
+export function visibleExtent(
   index: TargetIndex,
   regions: readonly SummaryRegion[],
   root: number,

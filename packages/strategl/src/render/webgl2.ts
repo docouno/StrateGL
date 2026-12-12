@@ -28,8 +28,10 @@ import {
   validateChunk,
   validateInstancePatches,
 } from './descriptors.js';
-import { WebGLRenderer } from './webgl-renderer.js';
+import { WebGLRenderer, type DetailBlend } from './webgl-renderer.js';
 import { WebGL2Error } from './webgl-resources.js';
+
+export type { DetailBlend };
 
 type Canvas = typeof globalThis extends { HTMLCanvasElement: { prototype: infer E } } ? E : never;
 
@@ -46,6 +48,9 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
   /** Main view only, committed with the last successful draw. */
   readonly submittedInstances: number;
+  /** Rows of the second view included in submittedInstances, zero for single views. */
+  readonly submittedB: number;
+  draw(frame: RenderFrame, blend?: DetailBlend): boolean;
   /** Price a resident chunk with its overlay before submitting the frame. */
   instanceCount(id: ResourceId, frame: RenderFrame): number;
   batchSceneChunks(update: () => void): void;
@@ -153,6 +158,7 @@ function createBackend(
   let previewChunkUploads = 0;
   let attributeUploadBytes = 0;
   let submittedInstances = 0;
+  let submittedB = 0;
   let maxWidth = 0;
   let maxHeight = 0;
   const templates = new Map<ResourceId, TemplateData>();
@@ -327,7 +333,11 @@ function createBackend(
     }
   }
 
-  function checkView(view: RenderView): void {
+  function checkView(
+    view: RenderView,
+    ids = view.chunks,
+    highlights?: readonly ResourceId[],
+  ): void {
     checkColor(view.background);
     if (view.palette) {
       const { accent, field, outline, contact, hairline } = view.palette;
@@ -340,8 +350,15 @@ function createBackend(
       }
     }
     viewNumber++;
-    for (let i = 0; i < view.chunks.length; i++) {
-      const id = view.chunks[i]!;
+    checkIds(ids);
+    if (highlights) {
+      checkIds(highlights);
+    }
+  }
+
+  function checkIds(ids: readonly ResourceId[]): void {
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!;
       const chunk = chunks.get(id);
       if (!chunk || chunk.view === viewNumber) {
         throw new RangeError(`Unknown or duplicate view chunk: ${id}`);
@@ -396,6 +413,9 @@ function createBackend(
     },
     get submittedInstances() {
       return submittedInstances;
+    },
+    get submittedB() {
+      return submittedB;
     },
     instanceCount(id, frame) {
       return state === 'ready' ? renderer!.instanceCount(id, frame.palette) : 0;
@@ -572,8 +592,8 @@ function createBackend(
       storeOverlay(id, data);
     },
 
-    draw(input) {
-      return submit(input);
+    draw(input, blend) {
+      return submit(input, undefined, ownsContext ? blend : undefined);
     },
 
     dispose() {
@@ -590,7 +610,7 @@ function createBackend(
       transition('disposed');
     },
   };
-  function submit(input: RenderFrame, transition?: LodTransition): boolean {
+  function submit(input: RenderFrame, transition?: LodTransition, blend?: DetailBlend): boolean {
     if (state !== 'ready' || !renderer || context.isContextLost()) {
       return false;
     }
@@ -608,7 +628,11 @@ function createBackend(
     if (widthPx !== context.drawingBufferWidth || heightPx !== context.drawingBufferHeight) {
       throw new RangeError('Frame pixel dimensions must match the canvas drawing buffer');
     }
-    checkView(frame);
+    checkView(frame, frame.chunks, blend?.active === 'a' ? blend.highlights : undefined);
+    if (blend) {
+      check(blend.weightB > 0 && blend.weightB < 1, 'Expected an interior detail weight');
+      checkView(frame, blend.chunksB, blend.active === 'b' ? blend.highlights : undefined);
+    }
     if (transition) {
       if (
         frame.views?.length ||
@@ -622,7 +646,7 @@ function createBackend(
       if (transition.clipCss) {
         checkRect(transition.clipCss);
       }
-      checkView({ ...frame, chunks: transition.next });
+      checkView(frame, transition.next);
     }
     const views = frame.views;
     if (views) {
@@ -636,11 +660,12 @@ function createBackend(
       }
     }
     try {
-      const submitted = active.draw(frame, chunks, transition);
+      const submitted = active.draw(frame, chunks, transition, blend);
       if (renderer !== active || context.isContextLost()) {
         return false;
       }
       submittedInstances = submitted;
+      submittedB = active.submittedB;
       chunkUploads = pendingChunkUploads;
       previewChunkUploads = pendingPreviewUploads;
       attributeUploadBytes = active.attributeUploadBytes;

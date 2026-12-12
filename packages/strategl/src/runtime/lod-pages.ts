@@ -12,9 +12,10 @@ import type { Bounds, Chunk } from '../layout/snapshot.js';
 import type { SummaryModel } from '../layout/summary.js';
 import type { RenderFrame } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
-import type { OwnedWebGL2Backend } from '../render/webgl2.js';
+import type { DetailBlend, OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { ViewportCamera } from '../viewport/camera.js';
-import { queryFrustumLeaves } from '../viewport/frustum.js';
+import { queryFrustumLeaves, sortIndices } from '../viewport/frustum.js';
+import { createDetailTransition, type Cut } from './detail-transition.js';
 import type { GroundContour, RuntimeHighlights } from './highlights.js';
 import type { InstancePage } from './instances.js';
 import { createRegionView, type RegionView } from './region-view.js';
@@ -146,7 +147,16 @@ export function createLodFrame(
   const selector = createSelector(index, model);
   const views = createRegionView(index, summary.overview);
   const blocks: string[] = [];
-  const guides: string[] = [];
+  const transition = createDetailTransition(index, model);
+  const mainGrid: string[] = [];
+  const otherGrid: string[] = [];
+  const otherParts: number[] = [];
+  const blend = {
+    chunksB: [] as string[],
+    highlights: [] as string[],
+    weightB: 0,
+    active: 'a' as 'a' | 'b',
+  };
   const blockTrees = summary.blocks.map(indexPages);
   let pass = 0;
   let stroke = 0;
@@ -343,7 +353,13 @@ export function createLodFrame(
     }
     return renderer.instanceCount(id, frame);
   }
-  function visit(part: number, level: number, margin: number, out?: string[]): number {
+  function visit(
+    part: number,
+    level: number,
+    margin: number,
+    out?: string[],
+    guides?: string[],
+  ): number {
     let count = 0;
     if (fields[part]) {
       const price = field(part);
@@ -352,7 +368,7 @@ export function createLodFrame(
         for (const page of price.visible) {
           out.push(page.id);
           if (page.grid) {
-            guides.push(page.grid);
+            guides!.push(page.grid);
           }
         }
       }
@@ -410,63 +426,160 @@ export function createLodFrame(
     return renderer.state === 'ready' && !renderer.contextLost;
   }
   let choice: Selection;
+  let step: ReturnType<typeof transition.prepare>;
+  let activeCost = 0;
+  let otherCost = 0;
+  let rowsB = 0;
+
+  // A retained cut can now be too expensive, even at the same camera.
+  // Reserve its projected focus as if it were about to take control.
+  function mandatory(cut: Cut): number {
+    if (cut === choice) {
+      return choice.cost;
+    }
+    let count = 0;
+    for (const i of cut.active) {
+      count += prices.cost(i, cut.level[i]!, false);
+    }
+    if (origin !== null && index.slots.has(origin)) {
+      let i = model.root;
+      while (next[i]! >= 0 && cut.level[next[i]!]) {
+        i = next[i]!;
+      }
+      const state = cut.level[i]!;
+      const id = focused && presentsObject(i, state) ? origin : regions[i]!.id;
+      count += focusOutline(id, state, 0);
+    }
+    return count;
+  }
+
+  function collect(cut: Pick<Cut, 'level' | 'active'>, out: string[], grid: string[]) {
+    out.length = blocks.length = grid.length = 0;
+    let parts = cut.active;
+    if (cut === choice) {
+      // Only a new destination can still be in selection priority order.
+      otherParts.length = parts.length;
+      for (let i = 0; i < parts.length; i++) {
+        otherParts[i] = parts[i]!;
+      }
+      sortIndices(otherParts, regions.length);
+      parts = otherParts;
+    }
+    for (const i of parts) {
+      visit(i, cut.level[i]!, 0, out, grid);
+    }
+    for (const id of blocks) {
+      out.push(id);
+    }
+  }
+
+  function prepend(out: string[], grid: string[]) {
+    out.length += grid.length;
+    out.copyWithin(grid.length, 0, out.length - grid.length);
+    for (let i = 0; i < grid.length; i++) {
+      out[i] = grid[i]!;
+    }
+  }
+
   return {
     get selection(): Selection {
       return choice;
     },
-    prepare(marginCss: number, previous?: Selection, shown?: RegionView): RegionView {
+    get blend(): DetailBlend | undefined {
+      return step?.weightB ? blend : undefined;
+    },
+    get expectedB() {
+      return rowsB;
+    },
+    reset() {
+      transition.reset();
+    },
+    commit() {
+      transition.commit(choice, step);
+      return !!step;
+    },
+    prepare(
+      marginCss: number,
+      now: number,
+      reduced: boolean,
+      previous?: Selection,
+      shown?: RegionView,
+    ): RegionView {
       pass++;
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();
       choice = selector.select(camera, budget, interaction.intent, prices, previous);
+      step = transition.prepare(camera, choice, now, reduced);
+      if (step) {
+        const costA = mandatory(step.a);
+        const costB = mandatory(step.b);
+        if (costA <= budget && costB <= budget) {
+          const a = step.active === 'a';
+          activeCost = a ? costA : costB;
+          otherCost = a ? costB : costA;
+          blend.weightB = step.weightB;
+          blend.active = step.active;
+          return views.prepare(camera, a ? step.a : step.b, shown);
+        }
+        step = undefined;
+      }
+      activeCost = choice.cost;
       return views.prepare(camera, choice, shown);
     },
     append(view: RegionView, out: string[]): number | null {
-      out.length = blocks.length = guides.length = 0;
-      if (choice.requiredInstances !== null) {
-        return 0;
+      rowsB = 0;
+      const double = !!step?.weightB;
+      const a = !double || blend.active === 'a';
+      const main = a ? out : blend.chunksB;
+      const other = a ? blend.chunksB : out;
+      const lines = double ? blend.highlights : main;
+      if (double) {
+        lines.length = 0;
+        collect(a ? step!.b : step!.a, other, otherGrid);
       }
-      for (const i of view.active) {
-        visit(i, view.level[i]!, 0, out);
-      }
-      for (const id of blocks) {
-        out.push(id);
-      }
-      highlights.appendLod(view, camera.mode, visibleGround, 'mandatory', out, out.length);
+      collect(view, main, mainGrid);
+      highlights.appendLod(view, camera.mode, visibleGround, 'mandatory', lines, lines.length);
       // A lazy contour upload can fail or lose the context before draw().
       if (!ready()) {
         return null;
       }
-      let count = total(out);
-      check(count === choice.cost && count <= budget, 'Inconsistent mandatory instance count');
+      let count = total(main) + (double ? total(lines) : 0);
+      let secondary = double ? total(other) : 0;
+      check(
+        count === activeCost && count <= budget && (!double || secondary <= otherCost),
+        'Inconsistent mandatory instance count',
+      );
       for (const layer of OPTIONAL) {
-        const start = out.length;
         if (layer === 'grid') {
-          const cost = total(guides);
-          if (cost && count + cost <= budget) {
-            // Reserve grid rows after hover but draw them under every perimeter.
-            out.length += guides.length;
-            out.copyWithin(guides.length, 0, start);
-            for (let i = 0; i < guides.length; i++) {
-              out[i] = guides[i]!;
+          const cost = total(mainGrid);
+          const extra = double ? total(otherGrid) : 0;
+          if (count + cost <= budget && (!double || otherCost + extra <= budget)) {
+            if (cost) {
+              prepend(main, mainGrid);
+              count += cost;
             }
-            count += cost;
+            if (extra) {
+              prepend(other, otherGrid);
+              secondary += extra;
+            }
           }
           continue;
         }
-        highlights.appendLod(view, camera.mode, visibleGround, layer, out, start);
+        const start = lines.length;
+        highlights.appendLod(view, camera.mode, visibleGround, layer, lines, start);
         if (!ready()) {
           return null;
         }
-        const cost = total(out, start);
+        const cost = total(lines, start);
         if (count + cost > budget) {
-          out.length = start;
+          lines.length = start;
         } else {
           count += cost;
         }
       }
-      return count;
+      rowsB = a ? secondary : count;
+      return count + secondary;
     },
   };
 }

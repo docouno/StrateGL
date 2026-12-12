@@ -35,7 +35,7 @@ export function openSession(
     onFrame() {
       const submittedAt = performance.now();
       if (active) {
-        observeFrame(engine);
+        observeFrame(engine, submittedAt);
         frameListener?.(submittedAt);
         hud.frame(prepared.options.lod?.maxInstances ?? null);
       }

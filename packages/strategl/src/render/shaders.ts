@@ -575,6 +575,34 @@ void main() {
   };
 }
 
+const fullscreenVertex =
+  HEADER +
+  `
+void main() {
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+`;
+
+// The destination already holds A. Let fixed-function blending interpolate
+// premultiplied RGBA before highlights, specimen views and the canvas resolve.
+export function createBlendShaders(): ShaderSource<'u_linear'> {
+  return {
+    name: 'blend',
+    uniforms: ['u_linear'],
+    vertex: fullscreenVertex,
+    fragment:
+      HEADER +
+      `
+uniform highp sampler2D u_linear;
+out vec4 outColor;
+void main() {
+  outColor = texelFetch(u_linear, ivec2(gl_FragCoord.xy), 0);
+}
+`,
+  };
+}
+
 export function createResolveShaders(lod = false): ShaderSource<ResolveUniform> {
   return {
     name: 'resolve',
@@ -584,14 +612,7 @@ export function createResolveShaders(lod = false): ShaderSource<ResolveUniform> 
       'u_alpha',
       'u_premultiply',
     ],
-    vertex:
-      HEADER +
-      `
-void main() {
-  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}
-`,
+    vertex: fullscreenVertex,
     fragment:
       HEADER +
       `
