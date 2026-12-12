@@ -410,7 +410,7 @@ test('drops interrupted announcements before describing a replacement scene', as
   await mount(page, { count: 101, controlled: true });
   await page.evaluate(async () => {
     const { attachAccessibility } = await import('strategl');
-    const { controller, camera, handle, setScene } = window.focusFixture;
+    const { controller, camera, handle } = window.focusFixture;
     const surface = document.getElementById('graph')!;
     handle.dispose();
     controller.sync({ selection: ['node-1', 'node-2'] });
@@ -428,7 +428,7 @@ test('drops interrupted announcements before describing a replacement scene', as
           return '';
         }
         if (controller.getTarget('node-100')) {
-          setScene(100);
+          window.focusFixture.setScene(100);
         }
         return 'Selected ' + event.target.id;
       },
