@@ -34,6 +34,7 @@ it('requires a separated physical layout with intact slots and safe lanes', () =
   for (const placements of [
     [{ ...first!, u: second!.u }, second!, site!],
     [{ ...first!, u: 2 }, second!, site!],
+    [first!, { ...second!, v: second!.v + 2 }, site!],
     [{ ...first!, baseZ: 1 }, second!, site!],
     [first!, second!, { ...site!, v: 2 }],
     [first!, second!, { ...site!, u: 0 }],
@@ -90,7 +91,7 @@ it('reads one edge, two owners, two ports and only the two chains below the LCA'
     target: { entityId: 'b', portId: 'p' },
     directed: true,
   };
-  const index = prepareRouteIndex(
+  const { routing: index } = prepareRouteIndex(
     layoutGraph({
       containers: [
         root,
@@ -108,6 +109,7 @@ it('reads one edge, two owners, two ports and only the two chains below the LCA'
       landmarks: [],
       edges: [edge, { ...edge, id: 'other', target: { entityId: 'c' } }],
     }),
+    'borrow',
   );
   const reads: string[] = [];
   function watch<T>(map: ReadonlyMap<string, T>, allowed: string[]) {

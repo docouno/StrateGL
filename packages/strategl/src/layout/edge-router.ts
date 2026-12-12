@@ -1,3 +1,4 @@
+import { pointAt } from '../segment.js';
 import { check } from '../guards.js';
 import { axisRange, boundary, type AxisRange } from './grid.js';
 import type { Edge, EdgeEnd, EdgeRoute, GraphLayout, Point, Port } from './model.js';
@@ -21,8 +22,14 @@ interface Branch {
   readonly left: number;
 }
 
-function lost(base: number, offset: number, size: number) {
-  return offset > 0 && offset < size && !(base + offset > base && base + offset < base + size);
+function lost(base: number, offset: number) {
+  if (Number.isInteger(offset)) {
+    return false;
+  }
+  // An interior port can round onto a different interior position too.
+  // Allow one Float32 step within a unit interval for decimal offsets.
+  const actual = base + offset - base;
+  return Number.isInteger(actual) || Math.abs(actual - offset) > 2 ** -24;
 }
 
 /** Leave on the declared normal, then follow the item's own clearance
@@ -33,7 +40,7 @@ function exit(owner: Endpoint, end: EdgeEnd): Branch | undefined {
   const side = port?.side ?? 'vMin';
   const u = port?.u ?? spanU / 2;
   const v = port?.v ?? 0;
-  if (lost(x, u, spanU) || lost(y, v, spanV)) {
+  if (lost(x, u) || lost(y, v)) {
     return;
   }
   const start = { u: x + u, v: y + v };
@@ -154,30 +161,38 @@ function join(a: Branch, b: Branch): Point[] | undefined {
   }
 }
 
-function ordered(start: number, end: number, first: number, last: number) {
+/** Both words of an endpoint are stored separately. A nonzero direction
+ * alone does not ensure the cut endpoints survive that conversion. */
+function distinct(a: number, b: number) {
+  const hi = Math.fround(a);
+  return (
+    Math.fround(b - a) > 0 && (hi !== Math.fround(b) || Math.fround(a - hi) !== Math.fround(b - hi))
+  );
+}
+
+function cuts(start: number, end: number, from: number, to: number, first: number, last: number) {
   const a = pathParameter(start, end, first);
   const b = pathParameter(start, end, last);
-  return a > 0 && b < 1 && (first === last || a < b);
+  if (!(a > 0 && b < 1 && (first === last || a < b))) {
+    return false;
+  }
+  const left = pointAt(start - from, end - from, a);
+  const right = pointAt(start - to, end - to, b);
+  return start < end
+    ? distinct(start - from, left) && distinct(right, end - to)
+    : distinct(left, start - from) && distinct(end - to, right);
 }
 
 /** At most Uint32 cells. Full interior slices are 16 units apart, so
  * only the two partial ends can collapse. Check both path orientations. */
 function representable({ origin, min, max, first, last }: AxisRange): boolean {
   const lo = boundary(origin, first);
-  const hi = boundary(origin, last);
-  if (!(Math.fround(max - lo - (min - lo)) > 0 && Math.fround(max - hi - (min - hi)) > 0)) {
-    return false;
-  }
   if (first === last) {
-    return true;
+    return distinct(min - lo, max - lo);
   }
   const next = boundary(origin, first + 1);
-  return (
-    Math.fround(next - lo - (min - lo)) > 0 &&
-    Math.fround(max - hi) > 0 &&
-    ordered(min, max, next, hi) &&
-    ordered(max, min, hi, next)
-  );
+  const hi = boundary(origin, last);
+  return cuts(min, max, lo, hi, next, hi) && cuts(max, min, hi, lo, hi, next);
 }
 
 function drawable(points: Point[], origin: Point): boolean {
@@ -208,6 +223,6 @@ export function routeEdge(index: RouteIndex, edgeId: string): EdgeRouteResult {
 
 /** Prepare an immutable layout once, then expand only the two requested branches. */
 export function createEdgeRouter(layout: GraphLayout): EdgeRouter {
-  const index = prepareRouteIndex(layout);
+  const { routing: index } = prepareRouteIndex(layout, 'borrow');
   return { route: (id) => routeEdge(index, id) };
 }

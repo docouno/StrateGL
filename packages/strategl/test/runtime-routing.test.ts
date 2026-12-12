@@ -91,6 +91,43 @@ it('binds only the physical layout that produced the snapshot, ignoring scalar c
   ).toThrow();
 });
 
+it('checks physical rows and static paths even with shadowed iterators and lengths', () => {
+  const bind = (s: SceneSnapshot) => prepareScene(s, world, 'test', undefined, undefined, layout);
+  const reversed = packScene({
+    ...scene,
+    edges: scene.edges.map((e) => ({ ...e, directed: false })),
+  });
+  const shifted = () =>
+    packScene({
+      ...scene,
+      placements: scene.placements.map((row) => ({ ...row, u: row.u + 1 })),
+    });
+  const hidden = shifted();
+  const truncated = shifted();
+  const path = packScene({
+    ...scene,
+    routes: [
+      {
+        edgeId: 'other',
+        points: [
+          { u: 0, v: 0 },
+          { u: 0, v: 1 },
+        ],
+      },
+    ],
+  });
+  Object.defineProperty(reversed.edges, Symbol.iterator, { value: () => [].values() });
+  Object.defineProperty(hidden.chunks, Symbol.iterator, { value: () => [].values() });
+  for (const chunk of truncated.chunks) {
+    Object.defineProperty(chunk.nodes.entityIndex, 'length', { value: 0 });
+    Object.defineProperty(chunk.landmarks.entityIndex, 'length', { value: 0 });
+  }
+  Object.defineProperty(path.edgeSpans.startU, 'length', { value: 0 });
+  for (const invalid of [reversed, hidden, truncated, path]) {
+    expect(() => bind(invalid)).toThrow(/Routing layout/);
+  }
+});
+
 it.each([-1_000_000, -19, 0, 1_000_000])(
   'matches packed sections, turns, directions and closure at origin %i',
   (offset) => {

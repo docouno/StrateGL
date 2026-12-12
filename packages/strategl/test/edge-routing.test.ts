@@ -265,6 +265,7 @@ it('keeps parallel edges and shared branches distinct on a frozen mixed layout',
   }
   freeze(layout);
   const router = createEdgeRouter(layout);
+  expect(router.route(first.id).edge).toBe(layout.scene.edges[0]);
   const original = checkBothWays(layout, router, first);
   const before = structuredClone(original);
   const branch = checkBothWays(layout, router, second);
@@ -445,4 +446,63 @@ it('blocks a loop whose distinct world endpoints coincide in their only chunk', 
   for (const candidate of [loop, reverse(loop)]) {
     expect(router.route(candidate.id)).toStrictEqual({ status: 'blocked', edge: candidate });
   }
+});
+
+function north(id: string, u: number): Port {
+  return { id, u, v: 0, z: 0, side: 'vMin' };
+}
+
+function checkPorts(nodes: LayoutGraph['nodes'], u: number, valid: Edge[], blocked: Edge[]) {
+  const edges = [...valid, ...blocked];
+  const layout = layoutGraph(
+    { containers: [root], nodes, landmarks: [], edges: [...edges, ...edges.map(reverse)] },
+    { ...tight, origin: { u, v: 0 } },
+  );
+  const router = createEdgeRouter(layout);
+  for (const e of valid) {
+    checkBothWays(layout, router, e);
+  }
+  for (const e of [...blocked, ...blocked.map(reverse)]) {
+    expect(router.route(e.id)).toStrictEqual({ status: 'blocked', edge: e });
+  }
+}
+
+it('keeps decimal ports but blocks an offset rounded to another interior exit', () => {
+  const half = edge('half', 'a', 'b', 'half');
+  const decimal = edge('decimal', 'a', 'b', 'decimal');
+  const nodes = [{ ...a, ports: [north('half', 0.5), north('decimal', 0.7)] }, b];
+  checkPorts(nodes, 1_000_000, [half, decimal], []);
+  checkPorts(nodes, 2 ** 51, [half], [decimal]);
+  checkPorts(
+    [
+      { ...a, footprint: [3, 4], ports: [north('half', 0.5), north('one', 1)] },
+      { ...b, footprint: [3, 4], ports: [north('one', 1)] },
+    ],
+    2 ** 52,
+    [edge('one', 'a', 'b', 'one', 'one')],
+    [edge('half', 'a', 'b', 'half', 'one'), edge('center', 'a', 'b', undefined, 'one')],
+  );
+});
+
+it('checks the actual local cut when the reverse parameter is just below one', () => {
+  checkPorts(
+    [
+      { id: 'z', containerId: 'r', footprint: [13, 62] },
+      { ...a, footprint: [1, 61], ports: [north('near', 0.999999999999999)] },
+      { ...b, footprint: [3, 60], ports: [north('far', 2.8)] },
+    ],
+    -15,
+    [],
+    [edge('cut', 'a', 'b', 'near', 'far')],
+  );
+});
+
+it('distinguishes a loop only if the packed endpoint words differ', () => {
+  const ports = [north('a', 0.1), north('b', 0.1000000000000003), north('c', 0.1000000000000005)];
+  checkPorts(
+    [{ ...a, ports }],
+    0,
+    [edge('visible', 'a', 'a', 'a', 'c')],
+    [edge('collapsed', 'a', 'a', 'a', 'b')],
+  );
 });

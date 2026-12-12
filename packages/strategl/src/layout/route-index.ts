@@ -11,6 +11,7 @@ import {
   uint32,
   unique,
   verticalExtent,
+  type SceneIndex,
 } from './validation.js';
 
 /** Physical ancestry only. The two offsets encode the link in the parent's
@@ -24,6 +25,7 @@ export interface Region extends Point {
 
 export interface Endpoint extends Box {
   readonly region: Region;
+  readonly heightEnvelope: number;
   readonly container: boolean;
   readonly ports: ReadonlyMap<string, Port> | undefined;
 }
@@ -107,7 +109,7 @@ function checkLeaf(leaf: LayoutLeaf, items: Box[]) {
     check(grid !== null, 'Missing routing grid');
     const x = (item.u - grid.u) / SLOT_PITCH;
     const y = (item.v - grid.v) / SLOT_PITCH;
-    const slot = y * grid.columns + x;
+    const slot = y * grid.columns + (y % 2 === 0 ? x : grid.columns - 1 - x);
     check(
       Number.isInteger(x) &&
         Number.isInteger(y) &&
@@ -115,6 +117,7 @@ function checkLeaf(leaf: LayoutLeaf, items: Box[]) {
         x < grid.columns &&
         y >= 0 &&
         y < grid.rows &&
+        slot < grid.occupied &&
         !occupied.has(slot),
       'Invalid routing slot',
     );
@@ -131,7 +134,13 @@ function checkLeaf(leaf: LayoutLeaf, items: Box[]) {
 
 /** Validate the occupied rectangles once. Keep no raster, adjacency lists
  * or sibling collections on the query path. */
-export function prepareRouteIndex({ scene, leaves }: GraphLayout): RouteIndex {
+export function prepareRouteIndex(
+  { scene, leaves }: GraphLayout,
+  edgeOwnership: 'borrow' | 'capture',
+): {
+  routing: RouteIndex;
+  source: SceneIndex;
+} {
   check(
     Array.isArray(scene.routes) &&
       !scene.routes.length &&
@@ -177,6 +186,7 @@ export function prepareRouteIndex({ scene, leaves }: GraphLayout): RouteIndex {
       spanU: box.spanU,
       spanV: box.spanV,
       region: primary,
+      heightEnvelope: 0,
       container: true,
       ports: index.ports.get(id),
     });
@@ -208,10 +218,12 @@ export function prepareRouteIndex({ scene, leaves }: GraphLayout): RouteIndex {
     const { id, containerId, ports } = index.nodes[i] ?? index.landmarks[i - index.nodes.length]!;
     const place = index.placements.get(id)!;
     const group = leafRegions.get(containerId);
-    check(!!group && place.baseZ === 0, 'Expected a grounded object in a leaf');
+    const { u, v, baseZ, heightEnvelope } = place;
+    check(!!group && baseZ === 0, 'Expected a grounded object in a leaf');
     const item = {
-      u: place.u,
-      v: place.v,
+      u,
+      v,
+      heightEnvelope: verticalExtent(id, ports, baseZ, heightEnvelope).heightEnvelope,
       spanU: 1,
       spanV: 1,
       region: group,
@@ -220,7 +232,6 @@ export function prepareRouteIndex({ scene, leaves }: GraphLayout): RouteIndex {
     };
     readFootprint(index.sources[i]!.footprint, id, item);
     checkBox(item);
-    verticalExtent(id, ports, place.baseZ, place.heightEnvelope);
     for (const port of ports) {
       checkPort(port, item.spanU, item.spanV, id);
     }
@@ -232,10 +243,14 @@ export function prepareRouteIndex({ scene, leaves }: GraphLayout): RouteIndex {
     check(objects.length > 0 || !children.get(id)!.length, 'Empty mixed block');
     checkLeaf(leaf, objects);
   }
+  // A standalone query can return the immutable layout's own records.
+  // Frame submission must never invoke host getters after installation.
+  const rows = edgeOwnership === 'borrow' ? scene.edges : index.edges;
   const edges = new Map<string, Edge>();
   for (const [id, i] of index.edgeIndices) {
     check((index.edges[i]!.weight ?? 0) >= 0, 'Invalid routing weight');
-    edges.set(id, scene.edges[i]!);
+    edges.set(id, rows[i]!);
   }
-  return { origin: { u, v }, edges, ends };
+  const routing: RouteIndex = { origin: { u, v }, edges, ends };
+  return { routing, source: index };
 }

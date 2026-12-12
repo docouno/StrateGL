@@ -1,9 +1,10 @@
-import { check } from '../guards.js';
+import { check, typedArrayLength } from '../guards.js';
 import type { TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, OPEN } from '../layout/detail.js';
 import type { EdgeRouteResult } from '../layout/edge-router.js';
-import type { EdgeEnd, GraphLayout, Port } from '../layout/model.js';
+import type { EdgeEnd, Port } from '../layout/model.js';
 import type { RouteIndex } from '../layout/route-index.js';
+import { forEachRow, type SceneIndex } from '../layout/validation.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
@@ -19,14 +20,14 @@ function sameEnd(a: EdgeEnd, b: EdgeEnd) {
  * alone cannot distinguish two placements of the same graph. */
 export function checkRouting(
   snapshot: SceneSnapshot,
-  { scene }: GraphLayout,
+  scene: SceneIndex,
   index: RouteIndex,
-): void {
+): RouteIndex {
   const mismatch = 'Routing layout does not match the scene';
   check(
     index.origin.u === snapshot.origin.u &&
       index.origin.v === snapshot.origin.v &&
-      !snapshot.edgeSpans.startU.length &&
+      !typedArrayLength(snapshot.edgeSpans.startU) &&
       !snapshot.corridorIds.length &&
       scene.containers.length === snapshot.containers.length &&
       scene.nodes.length === snapshot.nodes.length &&
@@ -37,24 +38,23 @@ export function checkRouting(
   function checkPorts(id: string, ports: readonly Port[]) {
     const expected = index.ends.get(id)?.ports;
     check((expected?.size ?? 0) === ports.length, mismatch);
-    for (const port of ports) {
+    forEachRow(ports, 'ports', (port) => {
       const p = expected?.get(port.id);
       check(
         !!p && p.u === port.u && p.v === port.v && p.z === port.z && p.side === port.side,
         mismatch,
       );
-    }
+    });
   }
   const parents = new Map(scene.containers.map((c) => [c.id, c.parentId]));
-  for (const { id, parentId } of snapshot.containers) {
+  forEachRow(snapshot.containers, 'containers', ({ id, parentId }) => {
     check(parents.get(id) === parentId, mismatch);
-  }
-  const fragments = new Map(scene.fragments.map((f) => [f.fragmentId, f]));
-  for (const f of snapshot.fragments) {
-    const box = fragments.get(f.fragmentId);
+  });
+  forEachRow(snapshot.fragments, 'fragments', (f) => {
+    const box = scene.fragments[scene.primary.get(f.logicalContainerId)!];
     check(
       !!box &&
-        box.logicalContainerId === f.logicalContainerId &&
+        box.fragmentId === f.fragmentId &&
         box.spatialHostId === f.spatialHostId &&
         box.u === f.u &&
         box.v === f.v &&
@@ -63,11 +63,10 @@ export function checkRouting(
       mismatch,
     );
     checkPorts(f.logicalContainerId, f.ports ?? []);
-  }
-  const heights = new Map(scene.placements.map((p) => [p.entityId, Math.fround(p.heightEnvelope)]));
+  });
   for (const kind of ['nodes', 'landmarks'] as const) {
     const owners = new Map(scene[kind].map((n) => [n.id, n]));
-    for (const n of snapshot[kind]) {
+    forEachRow(snapshot[kind], kind, (n) => {
       const owner = owners.get(n.id);
       check(
         !!owner &&
@@ -76,10 +75,11 @@ export function checkRouting(
         mismatch,
       );
       checkPorts(n.id, n.ports);
-    }
-    for (const chunk of snapshot.chunks) {
+    });
+    forEachRow(snapshot.chunks, 'chunks', (chunk) => {
       const columns = chunk[kind];
-      for (let i = 0; i < columns.entityIndex.length; i++) {
+      const count = typedArrayLength(columns.entityIndex);
+      for (let i = 0; i < count; i++) {
         const { id } = snapshot[kind][columns.entityIndex[i]!]!;
         const box = index.ends.get(id)!;
         check(
@@ -88,14 +88,14 @@ export function checkRouting(
             box.spanU === columns.spanU[i] &&
             box.spanV === columns.spanV[i] &&
             columns.baseZ[i] === 0 &&
-            heights.get(id) === columns.heightEnvelope[i],
+            box.heightEnvelope === columns.heightEnvelope[i],
           mismatch,
         );
       }
-    }
+    });
   }
   const seen = new Set<string>();
-  for (const edge of snapshot.edges) {
+  forEachRow(snapshot.edges, 'edges', (edge) => {
     check(!seen.has(edge.id), mismatch);
     seen.add(edge.id);
     const other = index.edges.get(edge.id);
@@ -106,7 +106,8 @@ export function checkRouting(
         sameEnd(edge.target, other.target),
       mismatch,
     );
-  }
+  });
+  return index;
 }
 
 function revealed(id: string, index: TargetIndex, camera: CameraView, view?: RegionView) {

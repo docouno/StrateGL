@@ -133,12 +133,10 @@ export function prepareScene(
   );
   check(containerAccents !== null, 'Invalid container accents');
   const accents = new Map(containerAccents);
-  const routing = layout === undefined ? undefined : prepareRouteIndex(layout);
+  const prepared = layout === undefined ? undefined : prepareRouteIndex(layout, 'capture');
   const index = buildSpatialIndex(snapshot);
   const handle = openSnapshot(snapshot);
-  if (layout && routing) {
-    checkRouting(snapshot, layout, routing);
-  }
+  const routing = prepared && checkRouting(snapshot, prepared.source, prepared.routing);
   const bounds = sceneBounds(snapshot);
   if (accents.size) {
     const ids = new Set(snapshot.containers.map(({ id }) => id));
