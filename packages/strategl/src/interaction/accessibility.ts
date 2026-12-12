@@ -341,7 +341,7 @@ export function attachAccessibility(
   let activeSlotVisible = false;
   let activeDomDirty = false;
   let activeViewDirty = false;
-  let retryFocusAnnouncement = false;
+  let pendingAnnouncement: { focus: boolean; selection: FocusAnnouncementEvent | null } | undefined;
   let nextLiveSlot: 0 | 1 = 0;
   let pending: KeySelection | null = null;
   let disposed = false;
@@ -620,7 +620,7 @@ export function attachAccessibility(
     if (
       notify &&
       !activeDomDirty &&
-      !retryFocusAnnouncement &&
+      !pendingAnnouncement &&
       !sceneChanged &&
       !viewChanged &&
       !focusChanged &&
@@ -643,6 +643,7 @@ export function attachAccessibility(
       // interrupted by sync() still owes the new view its own active slot.
       activeViewDirty ||= viewChanged;
       targets = nextTargets;
+      pendingAnnouncement = undefined;
       lives[0].textContent = '';
       lives[1].textContent = '';
     }
@@ -720,38 +721,41 @@ export function attachAccessibility(
     activeDomDirty = false;
     focusedTarget = target;
     focusedId = nextFocus;
-    const retry = retryFocusAnnouncement && !sceneChanged && !viewChanged;
-    retryFocusAnnouncement = false;
+    const retry = pendingAnnouncement;
+    pendingAnnouncement = undefined;
     if (!notify || !surface.matches(':focus') || nextTargets === null) {
       return;
     }
+    const selectionEvent = selectionChanged
+      ? classifySelection(
+          previousIds,
+          selectedIds,
+          singleDelta,
+          cleared,
+          intent,
+          resolveAnnouncementInfo,
+        )
+      : null;
     const messages: string[] = [];
-    if (focusUpdated || retry) {
+    if (focusUpdated || retry?.focus) {
       const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
       if (msg.length > 0) {
         messages.push(msg);
       }
     }
-    if (selectionChanged && stillCurrent(nextFocus, nextSelection) && surface.matches(':focus')) {
-      const event = classifySelection(
-        previousIds,
-        selectedIds,
-        singleDelta,
-        cleared,
-        intent,
-        resolveAnnouncementInfo,
-      );
-      if (event !== null) {
-        const msg = formatEvent(event);
-        if (msg.length > 0) {
-          messages.push(msg);
-        }
+    const event = selectionEvent ?? retry?.selection;
+    if (event && stillCurrent(nextFocus, nextSelection)) {
+      const msg = formatEvent(event);
+      if (msg.length > 0) {
+        messages.push(msg);
       }
     }
     if (!stillCurrent(nextFocus, nextSelection)) {
-      // Either formatter can supersede the entire announcement. Reformat
-      // focus once, so a mutating formatter cannot schedule its own retries.
-      retryFocusAnnouncement = focusUpdated;
+      // Reordering a controlled selection has no delta of its own. Retry
+      // interrupted events once, unless a newer event replaces them.
+      if (focusUpdated || selectionEvent) {
+        pendingAnnouncement = { focus: focusUpdated, selection: selectionEvent };
+      }
     } else if (messages.length > 0) {
       publishLive(messages.join(' '));
     }

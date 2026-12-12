@@ -530,6 +530,55 @@ for (const action of ['setFocus', 'sync'] as const) {
   });
 }
 
+test('announces a peak toggle when the formatter normalizes selection order', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate((graph) => {
+    const { layout, mount } = window.runtimeLab;
+    const engine = mount({
+      scene: layout.packScene(layout.layoutGraph(graph).scene),
+      summaryRegions: ['A', 'B'],
+      viewMode: 'plan',
+      interaction: {
+        selection: ['n0', 'n2', 'n3'],
+        onSelectionChange: ({ next }) => engine.interaction.sync({ selection: next }),
+      },
+      accessibility: {
+        formatAnnouncement(event) {
+          if (event.type !== 'select' || event.target.kind !== 'node') {
+            return '';
+          }
+          if (event.selected && engine.interaction.selection[0] !== 'n0') {
+            engine.interaction.sync({ selection: ['n0', 'n2', 'n3'] });
+            return 'stale';
+          }
+          return (
+            (event.selected ? 'Selected ' : 'Deselected ') +
+            event.target.id +
+            ' in ' +
+            event.target.containerId
+          );
+        },
+      },
+    });
+    engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+  }, summaryGraph());
+  await rendered(page);
+  await page.getByRole('application').focus();
+  await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('n0'));
+  await page.keyboard.press('Shift+Enter');
+  expect(await state(page)).toMatchObject({
+    selection: ['n2', 'n3'],
+    active: { selected: 'false' },
+    live: 'Deselected n0 in A',
+  });
+  await page.keyboard.press('Shift+Enter');
+  expect(await state(page)).toMatchObject({
+    selection: ['n0', 'n2', 'n3'],
+    active: { selected: 'true' },
+    live: 'Selected n0 in A',
+  });
+});
+
 for (const callback of ['describeTarget', 'focus', 'select'] as const) {
   test(`announces the reparented peak after sync in ${callback}`, async ({ page }) => {
     await runtimePage(page);

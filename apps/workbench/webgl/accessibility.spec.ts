@@ -406,6 +406,44 @@ test('updates metadata and announces only committed controlled selection', async
   expect((await current(page)).lives).toEqual([...empty.lives].reverse());
 });
 
+test('drops interrupted announcements before describing a replacement scene', async ({ page }) => {
+  await mount(page, { count: 101, controlled: true });
+  await page.evaluate(async () => {
+    const { attachAccessibility } = await import('strategl');
+    const { controller, camera, handle, setScene } = window.focusFixture;
+    const surface = document.getElementById('graph')!;
+    handle.dispose();
+    controller.sync({ selection: ['node-1', 'node-2'] });
+    window.focusFixture.handle = attachAccessibility(surface, {
+      controller,
+      camera,
+      describeTarget(target) {
+        if (controller.getTarget('node-100') === null) {
+          controller.sync({ selection: ['node-100', 'node-2', 'node-1'] });
+        }
+        return target.id;
+      },
+      formatAnnouncement(event) {
+        if (event.type !== 'select') {
+          return '';
+        }
+        if (controller.getTarget('node-100')) {
+          setScene(100);
+        }
+        return 'Selected ' + event.target.id;
+      },
+    });
+    surface.focus();
+    controller.setFocus('node-0');
+    controller.sync({ selection: ['node-1', 'node-2', 'node-100'] });
+  });
+  expect(await current(page)).toMatchObject({
+    label: 'node-0',
+    selection: ['node-100', 'node-2', 'node-1'],
+    lives: ['', ''],
+  });
+});
+
 test('supports an embedded shadow surface, protects editors and restores borrowed attributes', async ({
   page,
 }) => {
