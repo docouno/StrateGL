@@ -1,4 +1,3 @@
-import type { TargetIndex } from '../interaction/target-index.js';
 import type { RenderView } from '../render/backend.js';
 import { LABEL_STRIDE, type LabelBatches } from '../render/label-batch.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
@@ -9,7 +8,7 @@ import type { AssemblyDetail } from '../world/types.js';
 import { measureLabel, writeGlyphs, type Glyph, type LabelMetrics } from './font.js';
 import { createGrid } from './grid.js';
 import { createOcclusion, type Band } from './occlusion.js';
-import { bindOwners, type MapLabel, type Owner, type Owners, type Position } from './owners.js';
+import { bindOwners, type OwnerSources, type Owner, type Owners, type Position } from './owners.js';
 
 const GAP = 2;
 const ENTER = 2;
@@ -78,15 +77,13 @@ interface Labels extends Owners {
 }
 
 export function prepareLabels(
-  labels: readonly MapLabel[],
+  sources: OwnerSources | undefined,
   scene: SceneBinding,
-  index: TargetIndex,
-  previous?: Owners,
 ): Labels | undefined {
-  if (!labels.length) {
+  if (!sources) {
     return;
   }
-  const binding = bindOwners(labels, scene, index, previous);
+  const binding = bindOwners(sources, scene);
   const grid = createGrid();
   const occlusion = binding.byKind.corridor.size ? createOcclusion() : undefined;
   const batches: { -readonly [K in keyof LabelBatches]: LabelBatches[K] } = {
@@ -106,24 +103,18 @@ export function prepareLabels(
   let shownCount = shown.length;
   let pending: Accepted[] = [];
   let count = 0;
-  let left = 0,
-    top = 0,
-    right = 0,
-    bottom = 0;
-  let ux = 0,
-    uy = 0,
-    vx = 0,
-    vy = 0;
+  const box = { left: 0, top: 0, right: 0, bottom: 0 };
+  const axes = { ux: 0, uy: 0, vx: 0, vy: 0 };
   let width = 0,
     height = 0;
 
   function fits(gap: number): boolean {
     return (
-      left >= gap &&
-      right <= width - gap &&
-      top >= gap &&
-      bottom <= height - gap &&
-      !grid.some(left - gap, top - gap, right + gap, bottom + gap)
+      box.left >= gap &&
+      box.right <= width - gap &&
+      box.top >= gap &&
+      box.bottom <= height - gap &&
+      !grid.some(box.left - gap, box.top - gap, box.right + gap, box.bottom + gap)
     );
   }
 
@@ -144,18 +135,18 @@ export function prepareLabels(
     if ((metrics.right + gap / em) * s > halfLength) {
       return false;
     }
-    ux = iso || !vertical ? s : 0;
-    uy = iso ? (vertical ? -s / 2 : s / 2) : vertical ? -s : 0;
-    vx = vertical ? s : iso ? -s : 0;
-    vy = iso ? s / 2 : vertical ? 0 : s;
-    const dx = metrics.right * ux;
-    const dy = metrics.right * uy;
-    const ex = metrics.bottom * vx;
-    const ey = metrics.bottom * vy;
-    left = owner.x - Math.abs(dx) - Math.abs(ex);
-    right = owner.x + Math.abs(dx) + Math.abs(ex);
-    top = owner.y - Math.abs(dy) - Math.abs(ey);
-    bottom = owner.y + Math.abs(dy) + Math.abs(ey);
+    axes.ux = iso || !vertical ? s : 0;
+    axes.uy = iso ? (vertical ? -s / 2 : s / 2) : vertical ? -s : 0;
+    axes.vx = vertical ? s : iso ? -s : 0;
+    axes.vy = iso ? s / 2 : vertical ? 0 : s;
+    const dx = metrics.right * axes.ux;
+    const dy = metrics.right * axes.uy;
+    const ex = metrics.bottom * axes.vx;
+    const ey = metrics.bottom * axes.vy;
+    box.left = owner.x - Math.abs(dx) - Math.abs(ex);
+    box.right = owner.x + Math.abs(dx) + Math.abs(ex);
+    box.top = owner.y - Math.abs(dy) - Math.abs(ey);
+    box.bottom = owner.y + Math.abs(dy) + Math.abs(ey);
     if (!fits(gap)) {
       return false;
     }
@@ -176,16 +167,18 @@ export function prepareLabels(
   ): boolean {
     const half = metrics.right * em + 4;
     const h = metrics.bottom * em * 2 + 2;
-    left = owner.x - half;
-    right = owner.x + half;
-    top = side === 'above' ? owner.y - 8 - h : owner.y - 4;
-    bottom = side === 'above' ? owner.y + 4 : owner.y + 8 + h;
-    ux = vy = em;
-    uy = vx = 0;
+    box.left = owner.x - half;
+    box.right = owner.x + half;
+    box.top = side === 'above' ? owner.y - 8 - h : owner.y - 4;
+    box.bottom = side === 'above' ? owner.y + 4 : owner.y + 8 + h;
+    axes.ux = axes.vy = em;
+    axes.uy = axes.vx = 0;
     return fits(GAP + (owner.shown === side ? 0 : ENTER));
   }
 
   function emit(owner: Owner, metrics: LabelMetrics, pos: Position): void {
+    const { left, top, right, bottom } = box;
+    const { ux, uy, vx, vy } = axes;
     const { x, y } = owner;
     const flat = pos === 'ground';
     let row = flat ? batches.groundCount : batches.screenCount;
@@ -250,12 +243,13 @@ export function prepareLabels(
         const m = previews.masks[i]!;
         grid.add(m.left, m.top, m.right, m.bottom, -1);
       }
-      binding.collect(camera, chunks, detail, view);
+      const visibleCount = binding.collect(camera, chunks, detail, view);
       const quota = width * height * AREA_SHARE;
       let area = 0;
       let prepared = false;
       try {
-        for (const rank of binding.visible) {
+        for (let i = 0; i < visibleCount; i++) {
+          const rank = binding.visible[i]!;
           const owner = binding.owners[rank]!;
           const { kind, text } = owner.label;
           if (owner.metrics === undefined) {
@@ -293,7 +287,7 @@ export function prepareLabels(
               continue;
             }
           }
-          area += (right - left + 2 * GAP) * (bottom - top + 2 * GAP);
+          area += (box.right - box.left + 2 * GAP) * (box.bottom - box.top + 2 * GAP);
           if (count && area > quota * (owner.shown ? 1 : 0.98)) {
             break;
           }

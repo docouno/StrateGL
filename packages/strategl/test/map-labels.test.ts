@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { compileWorldPack, Prisms, type MapLabel } from '../src/index.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
-import { bindOwners, copyLabels, longestRun } from '../src/labels/owners.js';
+import { bindOwners, copyLabels, longestRun, readOwners } from '../src/labels/owners.js';
 import { measureLabel } from '../src/labels/font.js';
 import { prepareLabels } from '../src/labels/placement.js';
 import { createOcclusion } from '../src/labels/occlusion.js';
@@ -47,7 +47,7 @@ it('reads each name once, preserves spaces and sorts literal, kind-scoped keys',
     { ...road, kind: 'container', id: 'P' },
   ]);
   raw.id = 'mark';
-  const binding = bindOwners(labels, direct, targets);
+  const binding = bindOwners(readOwners(labels, targets, false)!, direct);
   expect(reads).toBe(1);
   expect(binding.byKind.node.get('same')!.label.text).toBe(' A  B ');
   expect(labels.map((l) => l.kind)).toEqual(['container', 'corridor', 'landmark', 'node']);
@@ -63,7 +63,9 @@ it('reads each name once, preserves spaces and sorts literal, kind-scoped keys',
     { ...node, id: 'mark' },
     { ...road, id: 'P' },
   ]) {
-    expect(() => bindOwners(copyLabels([node, item as MapLabel]), direct, targets)).toThrow();
+    expect(() =>
+      bindOwners(readOwners(copyLabels([node, item as MapLabel]), targets, false)!, direct),
+    ).toThrow();
   }
 });
 
@@ -139,16 +141,18 @@ it('rejects ambiguous corridor identities in received snapshots', () => {
   });
   for (const corridorIds of [['same', 'same'], ['same', ''], new Array<string>(2)]) {
     const received = { ...snapshot, corridorIds };
-    expect(() =>
-      prepareLabels([road], prepareScene(received, world, 'map'), buildTargetIndex(received)),
-    ).toThrow(/corridor ID/);
+    expect(() => readOwners([road], buildTargetIndex(received), false)).toThrow(/corridor ID/);
   }
 });
 
 it('keeps ground and title anchors inside their last cell at large origins', () => {
   for (const mode of ['plan', 'isometric'] as const) {
     for (const vertical of [false, true]) {
-      for (const base of [0, 2 ** 52]) {
+      for (const [base, span] of [
+        [0, 1],
+        [2 ** 52, 1],
+        [2 ** 52, 1.5],
+      ] as const) {
         const point = (along: number) =>
           vertical ? { u: 0, v: base + along } : { u: base + along, v: 0 };
         const snapshot = packScene({
@@ -161,8 +165,8 @@ it('keeps ground and title anchors inside their last cell at large origins', () 
               spatialHostId: 'P',
               role: 'primary',
               ...point(15),
-              spanU: 1,
-              spanV: 1,
+              spanU: vertical ? 1 : span,
+              spanV: vertical ? span : 1,
             },
           ],
           nodes: [],
@@ -184,7 +188,11 @@ it('keeps ground and title anchors inside their last cell at large origins', () 
           heightCss: 420,
         });
         for (const name of [road, { ...road, kind: 'container' as const, id: 'P' }]) {
-          const labels = prepareLabels([name], binding, index)!;
+          const labels = prepareLabels(readOwners([name], index, false), binding)!;
+          if (name.kind === 'container') {
+            // The ground ends at the representable seam, even for span 1.5.
+            expect(labels.owners[0]).toMatchObject({ du: 0.5, dv: 0.5 });
+          }
           const batch = labels.prepare(
             { visitPages() {} },
             { camera, background: [0, 0, 0, 1], chunks: [] },
@@ -210,7 +218,7 @@ it('uses the last successful placement for entry and return thresholds', () => {
     widthCss: 400,
     heightCss: 200,
   });
-  const labels = prepareLabels([road], direct, targets)!;
+  const labels = prepareLabels(readOwners([road], targets, false), direct)!;
   const half = measureLabel('Way')!.right * 16;
   const frame = { camera, background: [0, 0, 0, 1] as const, chunks: [] };
   const chunks = scene.chunks.map((_, i) => i);
@@ -322,16 +330,19 @@ it('never promotes a technical group or a summary peak to a named target', () =>
     { ...node, id: 'P', kind: 'container' },
     ...snapshot.nodes.map(({ id }) => ({ ...node, id })),
   ]);
-  const binding = bindOwners(labels, scene, index);
+  const binding = bindOwners(readOwners(labels, index, true)!, scene);
   const view = createRegionView(index, overview).prepare(camera, {
     level,
     active: Array.from(level.keys()),
     requiredInstances: null,
   });
   const hidden = prepareLabels(
-    labels.map((l) => ({ ...l, text: 'W'.repeat(512) })),
+    readOwners(
+      labels.map((l) => ({ ...l, text: 'W'.repeat(512) })),
+      index,
+      true,
+    ),
     scene,
-    index,
   )!;
   const frame = { camera, background: [0, 0, 0, 1] as const, chunks: [] };
   for (const budget of [0, 2, 10000]) {
@@ -351,11 +362,17 @@ it('never promotes a technical group or a summary peak to a named target', () =>
   }
   expect(hidden.owners.some((o) => o.metrics?.count === 512)).toBe(true);
   expect(hidden.owners.some((o) => o.metrics && 'glyphs' in o.metrics)).toBe(false);
-  binding.collect(camera, [], 'full', view);
-  const ids = binding.visible.map((rank) => binding.owners[rank]!.label.id);
+  const count = binding.collect(camera, [], 'full', view);
+  const ids = binding.visible.slice(0, count).map((rank) => binding.owners[rank]!.label.id);
   const exact = leaves
     .slice(0, 2)
     .flatMap((i) => overview.model.regions[i]!.rows.map((rank) => snapshot.nodes[rank]!.id));
   expect(ids).toEqual(exact.sort());
+  expect(binding.collect(camera, [], 'full')).toBe(0);
+  expect(binding.visible.length).toBe(count);
+  expect(binding.collect(camera, [], 'full', view)).toBe(count);
+  expect(binding.visible.slice(0, count).map((rank) => binding.owners[rank]!.label.id)).toEqual(
+    ids,
+  );
   expect(view.targets.visible(overview.model.regions[leaves[2]!]!.peak!.id)).toBe(true);
 });

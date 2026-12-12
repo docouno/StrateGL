@@ -115,7 +115,7 @@ export type Position = 'above' | 'below' | 'ground';
 
 export interface Owner extends Anchor {
   readonly label: MapLabel;
-  readonly object?: ObjectEntry;
+  object?: ObjectEntry;
   x: number;
   y: number;
   metrics?: LabelMetrics | null;
@@ -133,15 +133,35 @@ function top(entry: ObjectEntry, full: boolean): number {
   return z;
 }
 
-/** One sparse list per contributing chunk or adaptive part. The list positions
- * are priority ranks for this binding only. History belongs to (kind, id). */
-export function bindOwners(
+export interface OwnerSources {
+  readonly labels: readonly MapLabel[];
+  readonly owners: Owner[];
+  readonly byKind: Owners['byKind'];
+  readonly pages: Map<number, number[]>;
+  readonly index: TargetIndex;
+}
+
+function add(pages: Map<number, number[]>, page: number, rank: number): void {
+  const list = pages.get(page);
+  if (list) {
+    list.push(rank);
+  } else {
+    pages.set(page, [rank]);
+  }
+}
+
+/** Finish all host reads before the scene validates buffers and builds pages.
+ * A snapshot getter can transfer a buffer or patch the candidate in place. */
+export function readOwners(
   labels: readonly MapLabel[],
-  scene: SceneBinding,
   index: TargetIndex,
+  adaptive: boolean,
   previous?: Owners,
-): Owners {
-  const { snapshot, overview, objectsById } = scene;
+): OwnerSources | undefined {
+  if (!labels.length) {
+    return;
+  }
+  const { snapshot } = index;
   const byKind = {
     node: new Map<string, Owner>(),
     landmark: new Map<string, Owner>(),
@@ -159,14 +179,6 @@ export function bindOwners(
     }
   }
 
-  function add(page: number, rank: number): void {
-    const list = pages.get(page);
-    if (list) {
-      list.push(rank);
-    } else {
-      pages.set(page, [rank]);
-    }
-  }
   const ground = new Map<number, Map<number, number[]>>();
   for (const label of labels) {
     const { kind, id, text } = label;
@@ -184,36 +196,29 @@ export function bindOwners(
     let owner: Owner;
     const rank = owners.length;
     if (kind === 'node' || kind === 'landmark') {
-      const object = objectsById.get(id);
-      check(object?.request.source.type === kind, 'Unknown object label owner');
-      const chunk = index.entityChunks[index.slots.get(id)! - index.containerCount]!;
+      const slot = index.slots.get(id);
+      check(slot !== undefined && slot >= index.containerCount, 'Unknown object label owner');
+      const chunk = index.entityChunks[slot - index.containerCount]!;
       const { origin } = snapshot.chunks[chunk]!;
-      const [width, height] = object.request.source.footprint;
-      owner = {
-        ...base,
-        object,
-        u: origin[0]!,
-        v: origin[1]!,
-        du: object.u + width / 2,
-        dv: object.v + height / 2,
-      };
-      add(overview ? object.region : chunk, rank);
+      owner = { ...base, u: origin[0]!, v: origin[1]!, du: 0, dv: 0 };
+      if (!adaptive) {
+        add(pages, chunk, rank);
+      }
     } else {
       if (kind === 'container') {
         const slot = index.slots.get(id);
         check(slot !== undefined && slot < index.containerCount, 'Unknown container label owner');
         const fi = index.primaryFragments[slot]!;
         const { u, v, spanU, spanV } = snapshot.fragments[fi]!;
-        owner = { ...base, u, v, du: spanU / 2, dv: spanV / 2 };
-        if (overview) {
-          add(overview.model.regionByFragment[fi]!, rank);
-        }
+        // The ground ends at the representable world endpoint. At large
+        // origins its width may differ from the requested fractional span.
+        owner = { ...base, u, v, du: (u + spanU - u) / 2, dv: (v + spanV - v) / 2 };
       } else {
         const path = corridors.get(id);
         check(path !== undefined, 'Unknown corridor label owner');
         owner = { ...base, ...longestRun(snapshot.corridorSpans, path) };
       }
-      if (!overview) {
+      if (!adaptive) {
         const a = anchorCell(owner.u, owner.du, snapshot.origin.u);
         const b = anchorCell(owner.v, owner.dv, snapshot.origin.v);
         let column = ground.get(a);
@@ -237,10 +242,37 @@ export function bindOwners(
       const list = ground.get(cellU)?.get(cellV);
       if (list) {
         for (const rank of list) {
-          add(i, rank);
+          add(pages, i, rank);
         }
       }
     });
+  }
+
+  return { labels, owners, byKind, pages, index };
+}
+
+/** Resolve only from prepared data. Page entries are ranks in this binding,
+ * while history belongs to (kind, id) across label changes. */
+export function bindOwners(sources: OwnerSources, scene: SceneBinding): Owners {
+  const { labels, owners, byKind, pages, index } = sources;
+  const { overview, objectsById } = scene;
+  for (let rank = 0; rank < owners.length; rank++) {
+    const owner = owners[rank]!;
+    const { kind, id } = owner.label;
+    if (kind === 'node' || kind === 'landmark') {
+      const object = objectsById.get(id);
+      check(object?.request.source.type === kind, 'Unknown object label owner');
+      const [width, height] = object.request.source.footprint;
+      owner.object = object;
+      owner.du = object.u + width / 2;
+      owner.dv = object.v + height / 2;
+      if (overview) {
+        add(pages, object.region, rank);
+      }
+    } else if (overview) {
+      const fi = index.primaryFragments[index.slots.get(id)!]!;
+      add(pages, overview.model.regionByFragment[fi]!, rank);
+    }
   }
 
   const visible: number[] = [];
@@ -257,7 +289,7 @@ export function bindOwners(
     ) {
       const iso = camera.mode === 'isometric';
       const scale = iso ? camera.zoom / 2 : camera.zoom;
-      const { widthCss, heightCss } = camera;
+      const { widthCss, heightCss, centerU, centerV } = camera;
       let count = 0;
       for (const page of view ? view.active : chunks) {
         const list = pages.get(page);
@@ -277,8 +309,8 @@ export function bindOwners(
           ) {
             continue;
           }
-          const a = owner.u - camera.centerU + owner.du;
-          const b = owner.v - camera.centerV + owner.dv;
+          const a = owner.u - centerU + owner.du;
+          const b = owner.v - centerV + owner.dv;
           const x = widthCss / 2 + scale * (iso ? a - b : a);
           if (x < 0 || x >= widthCss) {
             continue;
@@ -293,8 +325,8 @@ export function bindOwners(
           visible[count++] = rank;
         }
       }
-      visible.length = count;
-      sortIndices(visible, owners.length);
+      sortIndices(visible, owners.length, count);
+      return count;
     },
   };
 }
@@ -308,6 +340,6 @@ export interface Owners {
     chunks: readonly number[],
     detail: AssemblyDetail,
     view?: RegionView,
-  ): void;
+  ): number;
   readonly byKind: Record<MapLabel['kind'], ReadonlyMap<string, Owner>>;
 }

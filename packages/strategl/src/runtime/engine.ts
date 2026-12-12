@@ -10,7 +10,7 @@ import {
   type InteractionController,
   type InteractionControllerOptions,
 } from '../interaction/controller.js';
-import { copyLabels, type MapLabel } from '../labels/owners.js';
+import { copyLabels, readOwners, type MapLabel } from '../labels/owners.js';
 import { prepareLabels } from '../labels/placement.js';
 import {
   assertAttached,
@@ -299,19 +299,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     (id) => input?.recordHover(id),
     () => presentedView() !== null,
   );
-  // Reading interaction options can mount, edit and release the candidate.
-  // Resolve its recipes and summaries only after those reads finish.
-  let scene: SceneBinding | null = prepareScene(
-    snapshot,
-    compileWorldPack(options.worldPack ?? Prisms),
-    'scene:0',
-    readSceneStyle(options.containerAccents, options.lod),
-  );
-  let labels = prepareLabels(
+  // Resolve recipes only after host options and label anchors have been read.
+  const initialWorld = compileWorldPack(options.worldPack ?? Prisms);
+  const initialStyle = readSceneStyle(options.containerAccents, options.lod);
+  const sources = readOwners(
     names,
-    scene,
     getControllerTargetIndex(interactionBinding.controller)!,
+    initialStyle.budget !== undefined,
   );
+  let scene: SceneBinding | null = prepareScene(snapshot, initialWorld, 'scene:0', initialStyle);
+  let labels = prepareLabels(sources, scene);
   let replaceTargets: typeof interactionBinding.replaceTargets | undefined =
     interactionBinding.replaceTargets;
   if (scene.overview) {
@@ -796,8 +793,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     const index = getControllerTargetIndex(controller!)!;
+    const sources = readOwners(names, index, !!current.overview, labels);
     assertAttached(index);
-    const next = prepareLabels(names, current, index, labels);
+    const next = prepareLabels(sources, current);
     checkRevision(before);
     labels = next;
     sceneRevision++;
@@ -806,17 +804,28 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function publishScene(
     previous: SceneBinding,
-    next: SceneBinding,
-    changingPack: boolean,
+    snapshot: SceneSnapshot,
+    style: ReturnType<typeof readSceneStyle>,
     names: readonly MapLabel[],
     before: number,
+    pack?: CompiledWorldPack,
   ): void {
     checkRevision(before);
-    const replacingSnapshot = previous.snapshot !== next.snapshot;
+    const changingPack = pack !== undefined;
+    const replacingSnapshot = previous.snapshot !== snapshot;
+    check(!replacingSnapshot || !borrowed.has(snapshot), 'Scene is already mounted');
     const targets = replacingSnapshot
-      ? buildTargetIndex(next.snapshot)
+      ? buildTargetIndex(snapshot)
       : getControllerTargetIndex(controller!)!;
-    const nextLabels = prepareLabels(names, next, targets, replacingSnapshot ? undefined : labels);
+    const sources = readOwners(
+      names,
+      targets,
+      style.budget !== undefined,
+      replacingSnapshot ? undefined : labels,
+    );
+    checkRevision(before);
+    const next = prepareScene(snapshot, pack ?? previous.world, 'scene:' + ++generation, style);
+    const nextLabels = prepareLabels(sources, next);
     const namespace = 'highlight:' + generation;
     const { backend: renderer } = active();
     const nextHighlights = createHighlights(
@@ -993,10 +1002,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         replaceLabels(current, names, before);
         return;
       }
-      checkRevision(before);
-      check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
-      const prepared = prepareScene(next, current.world, 'scene:' + ++generation, style);
-      publishScene(current, prepared, false, names, before);
+      publishScene(current, next, style, names, before);
     },
     setLabels(input) {
       const { scene: current } = active();
@@ -1044,13 +1050,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const world = compileWorldPack(pack);
       publishScene(
         current,
-        prepareScene(current.snapshot, world, 'scene:' + ++generation, {
-          accents: current.accents,
-          budget: current.lod?.budget,
-        }),
-        true,
+        current.snapshot,
+        { accents: current.accents, budget: current.lod?.budget },
         labels?.labels ?? [],
         before,
+        world,
       );
     },
     setViewMode(mode) {

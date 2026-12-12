@@ -270,6 +270,91 @@ test('checks for reentrant changes through the last snapshot read', async ({ pag
   });
 });
 
+test('reads corridor keys before validating buffers and resolving geometry', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  const fixture = await page.evaluateHandle(() => {
+    const { layout, mount, scene } = window.runtimeLab;
+    const data = {
+      ...scene(),
+      corridors: [
+        {
+          id: 'road',
+          points: [
+            { u: 0, v: 0 },
+            { u: 15, v: 0 },
+          ],
+        },
+      ],
+    };
+    const labels = [{ kind: 'corridor', id: 'road', text: 'Way', priority: 1 }] as const;
+    function candidate(onRead: () => void) {
+      const packed = layout.packScene(data);
+      const corridorIds = ['road'];
+      Object.defineProperty(corridorIds, 0, {
+        get() {
+          onRead();
+          return 'road';
+        },
+      });
+      return { ...packed, corridorIds };
+    }
+    const transferred = candidate(() => {
+      structuredClone(0, { transfer: [transferred.chunks[0]!.origin.buffer] });
+    });
+    let update = false;
+    const current = candidate(() => {
+      if (update) {
+        update = false;
+        engine.patchAttribute('test-0', 'metric', 1);
+      }
+    });
+    const engine = mount({ scene: current, viewMode: 'isometric', labels });
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 80 }, 0);
+    return {
+      transferred,
+      labels,
+      trigger: () => {
+        update = true;
+      },
+    };
+  });
+  await startFrames(page);
+  const result = await fixture.evaluate(({ transferred, labels, trigger }) => {
+    const { engine, area, step } = window.runtimeLab;
+    const pixels = () => area(260, 60, 120, 160);
+    const before = pixels();
+    trigger();
+    engine.setWorldPack(window.runtimeLab.api.Prisms);
+    step();
+    const patched = pixels();
+    const repeat = engine.patchAttribute('test-0', 'metric', 1);
+    engine.setWorldPack(window.runtimeLab.api.Prisms);
+    step();
+    const refreshed = pixels();
+    let rejected = false;
+    try {
+      engine.setScene(transferred, { labels });
+    } catch {
+      rejected = true;
+    }
+    return {
+      changed: before.some((v, i) => v !== patched[i]),
+      stable: patched.every((v, i) => v === refreshed[i]),
+      repeat,
+      rejected,
+      retained: engine.interaction.getTarget('test-0')?.id,
+    };
+  });
+  await fixture.dispose();
+  expect(result).toEqual({
+    changed: true,
+    stable: true,
+    repeat: null,
+    rejected: true,
+    retained: 'test-0',
+  });
+});
+
 for (const noFloat of [false, true]) {
   test(`restores only current text after losing the ${noFloat ? 'RGBA8' : 'float'} target before commit`, async ({
     page,
