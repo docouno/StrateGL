@@ -447,17 +447,51 @@ it.each([1.35, 1.55])('prunes decimal seams inside rounded index bounds at width
   expect(runs).toEqual([]);
 });
 
-it.each([0, 0.2, 1_000_000.2])('prunes touching stacks at scene origin %f', (u) => {
+it.each([
+  [0, 15.25, 1.25],
+  [0.2, 15.25, 1.25],
+  [1_000_000.2, 15.25, 1.25],
+  [0, 1e-10, 16.4999999999],
+])('prunes touching stacks at scene origin %f and local start %f', (u, start, width) => {
   const count = 1024;
   const left: [number, number, number, number][] = [];
   const right: [number, number, number, number][] = [];
   for (let i = 0; i < count; i++) {
-    left.push([u + 15.25, i / count, 1.25, 1]);
+    left.push([u + start, i / count, width, 1]);
     right.push([u + 16.5, i / count, 1, 1]);
   }
   const scene = placed([...right, ...left, [u + 20, 0, 1, 1]]);
   const fragments = [{ ...scene.fragments[0]!, u, v: 0, spanU: 32, spanV: 16 }];
   const { runs } = measureOrder({ ...scene, origin: { u, v: 0 }, fragments });
+  expect(runs).toEqual([]);
+});
+
+it.each([false, true])('prunes strips spanning many chunks, transposed=%s', (transpose) => {
+  const count = 1024;
+  const span = 16 * count;
+  const rows: [number, number, number, number][] = [];
+  for (let i = 0; i < count; i++) {
+    rows.push([16.7, i / count, 1, span - 1]);
+  }
+  for (let i = 0; i < count; i++) {
+    rows.push([15.45, 16 * i, 1.25, 1]);
+  }
+  rows.push([20.2, 0, 1, 1]);
+  const origin = transpose ? { u: 0, v: 0.2 } : { u: 0.2, v: 0 };
+  const scene = placed(rows.map(([u, v]) => (transpose ? [v, u, 1, 1] : [u, v, 1, 1])));
+  const nodes = scene.nodes.map((node, i) => {
+    const [, , w, h] = rows[i]!;
+    return { ...node, footprint: transpose ? ([h, w] as const) : ([w, h] as const) };
+  });
+  const fragments = [
+    {
+      ...scene.fragments[0]!,
+      ...origin,
+      spanU: transpose ? span : 32,
+      spanV: transpose ? 32 : span,
+    },
+  ];
+  const { runs } = measureOrder({ ...scene, origin, nodes, fragments });
   expect(runs).toEqual([]);
 });
 
