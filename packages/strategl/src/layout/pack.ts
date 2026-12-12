@@ -165,7 +165,11 @@ export function packScene(
       heightEnvelope: height,
     } = index.placements.get(id)!;
     const row = kind === 'nodes' ? entityIndex : index.nodes.length + entityIndex;
-    readFootprint(index.sources[row]!.footprint, id, size);
+    const source = index.sources[row]!;
+    if (source.id !== id) {
+      throw new Error(`Changed source identity for ${id}`);
+    }
+    readFootprint(source.footprint, id, size);
     const { spanU, spanV } = size;
     const endU = positiveEnd(worldU, spanU, 'footprint width');
     const endV = positiveEnd(worldV, spanV, 'footprint depth');

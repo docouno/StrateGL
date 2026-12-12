@@ -291,6 +291,27 @@ it.each(['nodes', 'landmarks'] as const)(
   },
 );
 
+it.each(['nodes', 'landmarks'] as const)(
+  'rejects a reused %s record with different dimensions',
+  (kind) => {
+    const input = scene();
+    const shared = {};
+    const records = input.nodes.map((node, i) => ({
+      ...node,
+      kind: 'fixture',
+      footprint: i ? [1.5, 0.75] : [0.5, 1],
+    }));
+    const rows = records.slice();
+    records.forEach((record, i) => {
+      Object.defineProperty(rows, i, { get: () => Object.assign(shared, record) });
+    });
+    const source = { ...input, nodes: [], landmarks: [] };
+    Object.defineProperty(source, kind, { value: rows });
+    // Reusing the final width would incorrectly accept the first port.
+    expect(() => packScene(source)).toThrow('Changed source identity for left');
+  },
+);
+
 it('retains the checked owners and metadata when an earlier footprint edits another row', () => {
   const input = scene();
   const child = { id: 'child', parentId: 'root' };
