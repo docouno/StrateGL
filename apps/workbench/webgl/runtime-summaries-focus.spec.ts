@@ -758,6 +758,61 @@ for (const callback of ['describeTarget', 'focus', 'select'] as const) {
   });
 }
 
+for (const controlled of [false, true]) {
+  test(`announces the next ${controlled ? 'controlled' : 'local'} toggle after a failed description`, async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await runtimePage(page);
+    await page.evaluate(
+      ({ graph, controlled }) => {
+        const { layout, mount } = window.runtimeLab;
+        let fail = true;
+        const engine = mount({
+          scene: layout.packScene(layout.layoutGraph(graph).scene),
+          summaryRegions: ['A', 'B'],
+          viewMode: 'plan',
+          interaction: controlled
+            ? {
+                selection: [],
+                onSelectionChange({ next }) {
+                  engine.interaction.sync({ selection: next });
+                },
+              }
+            : {},
+          accessibility: {
+            describeTarget(target) {
+              if (fail && target.selected) {
+                fail = false;
+                throw new Error('one-off description failure');
+              }
+              return target.id;
+            },
+          },
+        });
+        engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+      },
+      { graph: summaryGraph(), controlled },
+    );
+    await rendered(page);
+    await page.getByRole('application').focus();
+    await page.keyboard.press('End');
+    await page.keyboard.press('Enter');
+    await expect.poll(() => errors).toEqual(['one-off description failure']);
+    expect(await state(page)).toMatchObject({
+      selection: ['n0'],
+      active: { label: 'Node n0, in A', selected: 'true' },
+    });
+    await page.keyboard.press('Shift+Enter');
+    expect(await state(page)).toMatchObject({
+      selection: [],
+      active: { label: 'n0', selected: 'false' },
+      live: 'Deselected n0. 0 items selected.',
+    });
+  });
+}
+
 for (const action of ['replaces the scene', 'throws'] as const) {
   test(`keeps ARIA current when describeTarget ${action} during collapse`, async ({ page }) => {
     await runtimePage(page);

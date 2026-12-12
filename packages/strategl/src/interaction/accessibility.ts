@@ -693,14 +693,16 @@ export function attachAccessibility(
     const target = nextFocus === null ? null : resolveTargetInfo(nextFocus, selected);
     const focusUpdated = focusChanged || (activeViewDirty && target !== null);
     let name = '';
+    let descriptionFailure: { error: unknown } | undefined;
     if (target) {
       try {
         name = displayName(target);
       } catch (error) {
-        if (stillCurrent(nextFocus, nextSelection)) {
-          renderActive(target, focusUpdated, defaultDescription(target));
+        if (!stillCurrent(nextFocus, nextSelection)) {
+          throw error;
         }
-        throw error;
+        descriptionFailure = { error };
+        name = defaultDescription(target);
       }
     }
     if (!stillCurrent(nextFocus, nextSelection)) {
@@ -727,11 +729,18 @@ export function attachAccessibility(
     if (selectionChanged || focusChanged) {
       resetIntent();
     }
-    activeDomDirty = false;
     focusedTarget = target;
     focusedId = nextFocus;
     const retry = pendingAnnouncement;
     pendingAnnouncement = undefined;
+    if (descriptionFailure) {
+      // The fallback entry already reflects this selection. Retry its label
+      // on refresh and compare the next action with the state just shown.
+      lives[0].textContent = '';
+      lives[1].textContent = '';
+      throw descriptionFailure.error;
+    }
+    activeDomDirty = false;
     if (!notify || !surface.matches(':focus') || nextTargets === null) {
       return;
     }
