@@ -35,7 +35,7 @@ engine.patchAttribute('n0', 'metric', 1);
 
 ## Scene contract
 
-Pass a positive safe integer on each installation, for example `engine.setScene(snapshot, { lod: { maxInstances: 32_000 } })`. The engine copies the limit. Updating the limit or container accents on the same snapshot keeps the last successful expansion order, selection and focus intent. A different snapshot or switching between adaptive and direct rendering resets expansion history and pending focus restoration. Omitting `lod` selects [direct rendering](engine.md#retained-data-and-diagnostics).
+Supply either a local snapshot or a [precomputed overview](precomputed-maps.md). The following installation rules apply to snapshots. Pass a positive safe integer on each installation, for example `engine.setScene(snapshot, { lod: { maxInstances: 32_000 } })`. The engine copies the limit. Updating the limit or container accents on the same snapshot keeps the last successful expansion order, selection and focus intent. A different snapshot or switching between adaptive and direct rendering resets expansion history and pending focus restoration. Omitting `lod` selects [direct rendering](engine.md#retained-data-and-diagnostics).
 
 Use the integer grid produced by [layoutGraph](graph-layout.md) with a single root. Direct objects start at ground level. Their footprints and child primaries must fit their parent with disjoint interiors. Logical parents and spatial hosts must agree. Empty regions, unary chains and edges without routes are valid. Invalid limits, unsupported layouts, explicit corridors and routed edges throw before replacing the current scene.
 
@@ -75,15 +75,16 @@ When even the root costs too much, the main view clears. `engine.getStats().requ
 
 ## What the overview preserves
 
-Large sibling sets and direct leaves above 256 entries are partitioned by lower footprint corner into occupied squares relative to the primary. The bottom side is 16 world units and doubles at each level. Groups use the full bounds of their members, including overhangs. They introduce no application IDs or selectable ground. A landmark spanning a boundary remains a single object in its original slot.
+Sets of more than eight child regions and leaves with more than 256 direct objects are partitioned by lower footprint corner into occupied squares relative to the primary. The bottom side is 16 world units and doubles at each level. Groups use the full bounds of their members, including overhangs. They introduce no application IDs or selectable ground. A landmark spanning a boundary remains a single object in its original slot. When overhangs would cause groups to overlap, shelf gaps provide separating cuts. In a mixed container, groups above, below, left and right of the direct block stay separate from it. Manually positioned snapshots retain exact supports where cuts are impossible.
 
 Each nonempty summarized part promotes its tallest object, breaking ties by smallest ID in JavaScript string order. The peak retains its original position, owner, footprint and ID. It uses its Coarse shell in isometric view. In plan it wins over the block beneath it. Clicking a block selects the nearest presented container. Several parts of that container can promote distinct objects. [Selection, focus and announcements](picking-and-focus.md#mounted-summaries) follow the same frame.
 
 The summary counts each node and landmark once, including the peak. Density divides occupied area by the full primary area, including reserved space. Mean height divides the sum of [resolved heights](world-packs.md) by object count. Empty regions have zero density and mean height. Culling uses the full height envelope, including descendants and ports.
 
-The renderer groups objects by footprint center in an 8 × 8 world-unit grid anchored at the region corner. Edge cells are clipped. Exact intersections contribute area to each cell they touch. Each object casts one height vote in its center cell. Prisms tints blocks by cell density and mean height. The renderer uses the pack's first material for blocks, so custom materials need a tint mask to show this variation.
+Cells count each object at its footprint center. A center on an internal boundary belongs to the cell with the larger coordinate. Exact intersections contribute occupied area to every cell the footprint touches. Edge cells use their clipped area. Prisms tints blocks by cell density and mean height. Custom materials need a tint mask on the first material to show this variation.
 
-Blocks use the mean height of the remaining group after promotion, drawn only over its occupied footprints. Free slots and real gaps stay open. Rows of repeated rectangles share a coverage record. One instanced mesh can draw two to four unit supports at two-unit spacing. The mesh contains separate boxes or quads. In isometric view it excludes the peak footprint. A plan cell with residual members can have a base under its peak. This saves instance rows while preserving the number of triangles.
+- **Near.** A part with at most 256 objects fitting within 16 × 16 cells of the primary's eight-unit grid preserves individual footprints and gaps. Runs compress repeated rectangles. An instanced mesh can draw two to four unit supports at two-unit spacing. A plan cell with residual members can have a base under its peak.
+- **Far.** The grid begins at the part's corner. The square step is `max(8, ceil(max(spanU, spanV) / 16))`. The renderer bounds the occupied intersections within each cell, excluding the peak, so small gaps inside the block can merge. It cuts out the peak footprint, leaving up to four rectangles. A block uses the mean height of nonpeak objects centered in its cell. If only intersections remain it averages the intersecting nonpeak objects. The CPU tests the same supports. Outer margins, empty cells and gaps between displayed physical regions stay open.
 
 An edit within the envelope updates the affected group and the chain of ancestor totals through bounded reductions. A change of peak can also affect a second group. The placement, geometry revision, detail index and overview index stay fixed. Only the source chunk's attribute revision advances.
 
@@ -106,21 +107,18 @@ Run `make test-webgl` for the [neighbor comparison](../apps/workbench/webgl/runt
 | Focus on R, left selection hidden | 4 | 136 / 138 | 65 | 1 |
 | Three neighbors, all three levels, limits 494 / 634 | 10 | 472 / 612 | 129 | 2 |
 | 100k, direct rendering | 0.8 | 101,932 / 101,932 | 100,000 | 0 |
-| 100k, limit 32,000 | 0.8 | 26,933 / 26,935 | 1 | 0 |
+| 100k, limit 32,000 | 0.8 | 2,174 / 2,174 | 1 | 0 |
 
-The smaller scenes use a 1280 × 720 viewport. The 100k scene uses 1440 × 900 centered at (332.5, 332.5). At that pose direct rendering makes 3,524 instanced calls in each projection, with 203,864 / 1,203,864 triangles. The overview makes 3,525 / 3,526 calls with 203,866 / 1,203,864 triangles. The extra plan quad is the promoted object over a base. The instance reduction alone implies no GPU timing guarantee. At (332.5, 300) and pitch 3 the same budget shows both Coarse and summarized parts. See `flat-costs.json` in the Playwright output for the full series.
+The smaller scenes use a 1280 × 720 viewport. The 100k scene uses 1440 × 900 centered at (332.5, 332.5). At that pose direct rendering makes 3,524 instanced calls in each projection, with 203,864 / 1,203,864 triangles. The overview makes 1,933 calls per projection with 4,348 / 6,768 triangles. The instance reduction alone implies no GPU timing guarantee. At (332.5, 300) and pitch 3 the same budget shows both Coarse and summarized parts. See `flat-costs.json` in the Playwright output for the full series.
 
 ## Worker probe
 
-Run `make setup` and `make test-transfer`. The command builds private test entries and starts a dedicated Worker in Chromium. The Worker lays out the [36-node fixture](../packages/strategl/test/summary-fixture.ts) once. A single client asks for the overview, follows its link to B, then asks the same producer for A and reuses the original overview. Each reply owns its buffers. The client validates and queries the received index without rebuilding a tree. The probe checks sender detachment, invalid sections, an index from another part and a stale dataset. This is a transport experiment. The mounted engine uses a local snapshot.
+Run `make test-transfer` after setup. A Chromium Worker builds the [36-node fixture](../packages/strategl/test/summary-fixture.ts) once using the [public pyramid format](precomputed-maps.md). A single client opens the root, follows B, then A and then B again. Each reply transfers one independent buffer. The original overview remains usable. The receiver builds zero indexes.
 
-| Payload | Data bytes | Index bytes | Total bytes | Unique buffers |
-| --- | ---: | ---: | ---: | ---: |
-| Complete snapshot and detail index | 1,744 | 1,632 | 3,376 | 18 |
-| Overview with two peaks | 672 | 544 | 1,216 | 5 |
-| A with 12 nodes | 636 | 680 | 1,316 | 13 |
-| B with 24 nodes | 1,012 | 928 | 1,940 | 10 |
+| Part | Bytes including index | Records | Index bytes |
+| --- | ---: | ---: | ---: |
+| Root with A and B summaries | 5,564 | 206 | 844 |
+| B with 24 exact objects | 6,236 | 207 | 1,732 |
+| A with A1 and A2 summaries | 3,392 | 125 | 424 |
 
-Each total counts distinct backing `ArrayBuffer` lengths once. Strings, object records, scalar statistics and other structured-clone metadata are excluded. The full snapshot is a separate control. Its two binary64 span columns use 16 bytes per object. Run `make test package=strategl` for the grid, path, numerical and patch checks and `make test-webgl` for pixel and interaction checks.
-
-The transfer fixture has three accessible primaries, four groups and 14 coverage runs. With both regions in view, plan covers 36 supports and two peaks. Isometric covers 34 supports and two peaks. These are footprint counts before GPU packing. The client picks n0 and n12 in overview, A at n3's position, and the root between regions. Detailed A resolves n0, n3 and n10 across two chunks. B resolves n12 and n15. The checks run in both projections.
+The opening including the root descriptor costs 5,634 bytes and 212 records with the probe's version strings. In both projections B resolves n12 and n15. A resolves n0 and the ground of A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.
