@@ -7,6 +7,7 @@ export type {
   SectionColumns,
 } from './layout/columns.js';
 export { layoutGraph } from './layout/layout-graph.js';
+export { createEdgeRouter, type EdgeRouter, type EdgeRouteResult } from './layout/edge-router.js';
 export { buildFlatScene, type FlatSceneOptions } from './layout/flat-scene.js';
 export { packScene, type PackOptions } from './layout/pack.js';
 export { buildSpatialIndex, type SpatialIndex } from './layout/spatial-index.js';
