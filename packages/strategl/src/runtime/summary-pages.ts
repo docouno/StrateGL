@@ -1,4 +1,5 @@
 import type { PressGeometry } from '../interaction/pick.js';
+import type { Point } from '../layout/model.js';
 import { buildOverviewIndex, type OverviewIndex } from '../layout/overview-index.js';
 import type { SummaryModel, SummaryPeak, SummaryRegion, SummaryTree } from '../layout/summary.js';
 import type { RenderChunk } from '../render/backend.js';
@@ -27,24 +28,34 @@ export interface Overview<T extends SummaryTree = SummaryTree> {
 }
 
 interface PeakPages {
-  readonly owner: SummaryRegion;
+  readonly origin: Point;
   readonly plan: Page;
   readonly isometric: Page;
 }
 
 function peakPages(
   prefix: string,
-  owner: SummaryRegion,
+  origin: Point,
   peak: SummaryPeak,
   data: AssemblyRender,
 ): PeakPages {
-  const u = peak.u - owner.fragment.u;
-  const v = peak.v - owner.fragment.v;
+  const u = peak.u - origin.u;
+  const v = peak.v - origin.v;
   const plan = makePage(prefix + ':plan', 1, data.flatPart.material);
   const isometric = makePage(prefix + ':coarse', 1, data.flatPart.material);
   encode(plan, 0, 'plan', u, v, 0, data);
   encode(isometric, 0, 'coarse', u, v, 0, data);
-  return { owner, plan, isometric };
+  return { origin, plan, isometric };
+}
+
+// A patch can promote any member. Cell heights cover all candidates
+// and exclude the ports included in the region's visibility bounds.
+function promotionBounds(region: SummaryRegion) {
+  let maxHeightZ = 0;
+  for (const cell of region.cells) {
+    maxHeightZ = Math.max(maxHeightZ, cell.bounds.maxHeightZ);
+  }
+  return { ...region.bounds, maxHeightZ };
 }
 
 export interface SummaryPageChange {
@@ -78,7 +89,8 @@ function createPages<T extends SummaryTree>(
   register: (id: string, chunk: RenderChunk) => void,
 ) {
   const { regions } = model;
-  const index = 'part' in source ? source.part.index : buildOverviewIndex(regions);
+  const precomputed = 'part' in source;
+  const index = precomputed ? source.part.index : buildOverviewIndex(regions);
   const silhouettes: (AssemblySilhouette | null)[] = [];
   const prefix = namespace + ':region:';
   const blocks = prepareBlocks(
@@ -87,7 +99,7 @@ function createPages<T extends SummaryTree>(
     geometryRevision,
     prefix,
     register,
-    !('part' in source),
+    !precomputed,
   );
   const peaks: (PeakPages | null)[] = [];
   for (const [i, region] of regions.entries()) {
@@ -102,31 +114,24 @@ function createPages<T extends SummaryTree>(
       silhouettes.push(silhouettes[parent]!);
       continue;
     }
-    const { u, v } = region.fragment;
-    const data =
-      'part' in source
-        ? source.recipes[region.peak.rank]!
-        : resolveAssemblyRender(world, source.get(region.peak.id)!.request);
-    const pair = peakPages(prefix + i, region, region.peak, data);
-    // A patch can promote any member. Cell heights cover all candidates
-    // and exclude the ports included in the region's visibility bounds.
-    let maxHeightZ = 0;
-    for (const cell of region.cells) {
-      maxHeightZ = Math.max(maxHeightZ, cell.bounds.maxHeightZ);
-    }
-    const bounds = { ...region.bounds, maxHeightZ };
+    // An immutable winner has its own exact anchor even when the primary
+    // spans billions of units. Editable pages retain their promotion range.
+    const origin = precomputed ? region.peak : region.fragment;
+    const data = precomputed
+      ? source.recipes[region.peak.rank]!
+      : resolveAssemblyRender(world, source.get(region.peak.id)!.request);
+    const pair = peakPages(prefix + i, origin, region.peak, data);
+    const bounds = precomputed ? source.chunks[region.peak.rank]!.bounds : promotionBounds(region);
     for (const page of [pair.plan, pair.isometric]) {
       register(page.id, {
-        originU: u,
-        originV: v,
+        originU: origin.u,
+        originV: origin.v,
         geometryRevision,
-        volumes: [volumeFor(bounds, u, v, page, page === pair.plan)],
+        volumes: [volumeFor(bounds, origin.u, origin.v, page, page === pair.plan)],
       });
     }
     peaks.push(pair);
-    silhouettes.push(
-      'part' in source ? source.silhouettes[region.peak.rank]! : coarseSilhouette(data),
-    );
+    silhouettes.push(precomputed ? source.silhouettes[region.peak.rank]! : coarseSilhouette(data));
   }
 
   const pages: SummaryPages<T> = {
@@ -185,7 +190,7 @@ export function prepareSummaryPages(
         if ((peak.id !== current.id || peak.id === id) && !nextShapes.has(pair)) {
           const data =
             peak.id === id ? resolved : resolveAssemblyRender(world, objects.get(peak.id)!.request);
-          const next = peakPages(prefix, pair.owner, peak, data);
+          const next = peakPages(prefix, pair.origin, peak, data);
           diffPage(updates, pair.isometric, next.isometric, 'coarse');
           diffPage(updates, pair.plan, next.plan, 'plan');
           nextShapes.set(pair, coarseSilhouette(data));

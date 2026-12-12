@@ -322,10 +322,10 @@ function reference(scene: PlacedScene, model: SummaryModel, heights: readonly nu
     }
     function visit(part: Part, parent: number) {
       const i = part.address;
-      const extent = measure(part);
-      if (part.kind === 'primary' ? !intersects(camera, part) : !extent) {
+      if (!intersects(camera, part)) {
         return;
       }
+      const extent = measure(part);
       active.add(i);
       const owner = slots.get(part.id)!;
       if (part.kind === 'primary') {

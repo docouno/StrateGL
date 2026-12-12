@@ -3,8 +3,8 @@ import type { Box } from './graph.js';
 import { portalLink } from './layout-graph.js';
 import type { LayoutLeaf, Point } from './model.js';
 import type { PyramidEntry, PyramidObject, PyramidPart, PyramidSummary } from './pyramid.js';
-import { validatePyramidCells } from './pyramid-cells.js';
-import { samePyramidValue } from './pyramid-format.js';
+import { validateFarExpansion, validatePyramidCells } from './pyramid-cells.js';
+import { checkChildSize, samePyramidValue } from './pyramid-format.js';
 import { SLOT_PITCH } from './shelves.js';
 import type { Bounds } from './snapshot.js';
 import { buildStaticGrid, checkDisjoint, checkGridBox } from './summary-grid.js';
@@ -150,13 +150,15 @@ function checkObject(s: PyramidSummary, row: PyramidObject, local: boolean): voi
   }
 }
 
-function checkEntry(entry: PyramidEntry, exact = false): void {
+function checkEntry(entry: PyramidEntry, exact = false): Box[] {
   const { summary: s, childCount: n, firstTerminal, endTerminal } = entry;
   const { kind, fragment, bounds, count, peak, heightSum, occupiedArea } = s;
   const length = endTerminal - firstTerminal;
   check(
     n <= (kind === 'direct' || s.leaf ? 4 : MAX_PRIMARY_CHILDREN + Number(kind === 'primary')) &&
-      (n ? length >= n : length === 1 && count <= MAX_ROWS) &&
+      (n ? length >= n : length === 1) &&
+      count <= length * MAX_ROWS &&
+      entry.ref.partId + (n ? length : 0) <= 0xffffffff &&
       (kind === 'primary' || n !== 1) &&
       (kind !== 'group' || n > 0) &&
       (kind !== 'direct' || count > 0),
@@ -206,16 +208,16 @@ function checkEntry(entry: PyramidEntry, exact = false): void {
   );
   if (peak) {
     checkObject(s, peak, !n || !!s.leaf);
-    if (s.leaf && !exact) {
-      checkSlot(s.leaf, peak);
-    }
   }
-  if (!exact) {
-    validatePyramidCells(s);
+  if (exact) {
+    return [];
   }
+  const supports = validatePyramidCells(s);
+  checkSlots(s, supports);
+  return supports;
 }
 
-function checkSlot(leaf: LayoutLeaf, row: PyramidObject): void {
+function checkSlot(leaf: LayoutLeaf, row: Box): void {
   const { grid } = leaf;
   check(
     row.u > leaf.u &&
@@ -243,6 +245,26 @@ function checkSlot(leaf: LayoutLeaf, row: PyramidObject): void {
   );
 }
 
+function checkSlots(s: PyramidSummary, rows: readonly Box[]): void {
+  const { leaf, count, occupiedArea } = s;
+  if (!leaf) {
+    return;
+  }
+  let units = 0;
+  for (const row of rows) {
+    checkSlot(leaf, row);
+    units += Number(row.spanU === 1 && row.spanV === 1);
+  }
+  const occupied = leaf.grid?.occupied ?? 0;
+  // Every remaining non-unit site contributes at least two square units.
+  check(
+    units <= occupied &&
+      occupied - units <= count - rows.length &&
+      (occupied === count ? occupiedArea === count : occupiedArea >= 2 * count - occupied),
+    'Invalid pyramid occupied slots',
+  );
+}
+
 /** A technical part has no padding. Its area and density refer to its members' hull. */
 function checkHull(s: PyramidSummary, members: readonly Box[]): void {
   if (s.kind === 'primary') {
@@ -261,7 +283,6 @@ function checkHull(s: PyramidSummary, members: readonly Box[]): void {
 function checkTerminal(part: PyramidPart): void {
   const { summary: s, objects: rows } = part;
   check(rows.length === s.count, 'Invalid pyramid terminal object count');
-  let units = 0;
   let previous: PyramidObject | undefined;
   for (const row of rows) {
     checkObject(s, row, true);
@@ -269,15 +290,9 @@ function checkTerminal(part: PyramidPart): void {
       !previous || previous.v < row.v || (previous.v === row.v && previous.u < row.u),
       'Invalid pyramid object order',
     );
-    if (s.leaf) {
-      checkSlot(s.leaf, row);
-      units += Number(row.spanU === 1 && row.spanV === 1);
-    }
     previous = row;
   }
-  if (s.leaf) {
-    check(units === (s.leaf.grid?.occupied ?? 0), 'Invalid pyramid occupied slots');
-  }
+  checkSlots(s, rows);
   checkDisjoint(rows);
   checkHull(s, rows);
   // A terminal exposes every member, so all grid fields are locally provable.
@@ -285,7 +300,7 @@ function checkTerminal(part: PyramidPart): void {
   check(samePyramidValue(s.cells, cells), 'Pyramid grid does not match exact objects');
 }
 
-function checkChildren(part: PyramidPart, owners: Set<string>): void {
+function checkChildren(part: PyramidPart, owners: Set<string>, supports: Box[]): void {
   const { summary: s, children } = part;
   let first = part.firstTerminal;
   let nextId = part.ref.partId + 1;
@@ -293,6 +308,7 @@ function checkChildren(part: PyramidPart, owners: Set<string>): void {
   let extent = 0;
   const rectangles: Box[] = [];
   const physical: Box[] = [];
+  const known: Box[] = [];
   const mixed = s.kind === 'primary' && !s.leaf;
   for (const child of children) {
     const { summary: c, ref, childCount, firstTerminal, endTerminal } = child;
@@ -306,7 +322,8 @@ function checkChildren(part: PyramidPart, owners: Set<string>): void {
     // Preorder IDs: hidden internal nodes can increase the next sibling's ID.
     fixedId = childCount === 0;
     nextId = ref.partId + 1 + (fixedId ? 0 : endTerminal - firstTerminal);
-    checkEntry(child);
+    known.push(...checkEntry(child));
+    checkChildSize(child, part.worldPackId);
     checkGridBox(box(c.bounds), box(s.bounds));
     check(c.bounds.maxHeightZ <= s.bounds.maxHeightZ, 'Pyramid bounds exclude a child');
     if (c.kind === 'primary') {
@@ -364,11 +381,30 @@ function checkChildren(part: PyramidPart, owners: Set<string>): void {
       (children.length <= MAX_PRIMARY_CHILDREN || children.at(-1)!.summary.kind === 'direct'),
     'Incomplete pyramid coverage',
   );
+  if (children.length === 1) {
+    check(
+      samePyramidValue(s.cells, children[0]!.summary.cells),
+      'Pyramid grid differs from its single child',
+    );
+  } else if (s.cells[0]?.far) {
+    checkSlots(s, known);
+    validateFarExpansion(s, known);
+  } else {
+    // A near parent fits the same 16-by-16 limit for every contained child.
+    // Different physical anchors can still put a footprint in a different cell.
+    const order = (a: Box, b: Box) => a.v - b.v || a.u - b.u;
+    supports.sort(order);
+    known.sort(order);
+    check(
+      known.length === supports.length && supports.every((row, i) => sameBox(row, known[i]!)),
+      'Pyramid supports differ from child footprints',
+    );
+  }
 }
 
 /** Only local records and immediate children are read. Sizes and scalar types have
  * already been checked by the packet decoder. Never allocate by a global rank. */
-export function validatePyramidPart(part: PyramidPart): void {
+export function validatePyramidPart(part: PyramidPart, rootCount: number): void {
   const { summary: s, objects, children, childCount } = part;
   check(
     childCount === children.length &&
@@ -381,13 +417,13 @@ export function validatePyramidPart(part: PyramidPart): void {
         : part.parentPartId < part.ref.partId && (s.kind !== 'primary' || s.parentId !== null)),
     'Invalid pyramid part header',
   );
-  checkEntry(part, childCount === 0);
+  const supports = checkEntry(part, childCount === 0);
   const owners = new Set([s.id]);
   if (s.parentId !== null) {
     owners.add(s.parentId);
   }
   if (childCount) {
-    checkChildren(part, owners);
+    checkChildren(part, owners, supports);
   } else {
     checkTerminal(part);
   }
@@ -400,6 +436,7 @@ export function validatePyramidPart(part: PyramidPart): void {
   let area = 0;
   const contributions: { heightSum: number; peak: PyramidObject | null }[] = [];
   function add(row: PyramidObject): void {
+    check(row.rank < rootCount, 'Pyramid rank outside the source table');
     check(!ids.has(row.id) && !ranks.has(row.rank), 'Duplicate pyramid object');
     ids.add(row.id);
     ranks.add(row.rank);

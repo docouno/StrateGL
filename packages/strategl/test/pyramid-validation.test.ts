@@ -157,7 +157,36 @@ it('validates exact rows, grid occupancy and the full promoted record', () => {
   }, /summary does not match/);
 });
 
-it('rejects far supports outside the cell even with a matching leaf index', () => {
+it('matches near supports to the exposed leaf grid and the complete child cut', () => {
+  const graph = {
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+    ],
+    nodes: ['a', 'b'].map((id) => ({ id, containerId: 'A' })),
+    landmarks: [],
+    edges: [],
+  };
+  const unary = probe(graph);
+  unary(({ summary }) => {
+    // Both footprints remain disjoint, inside the cell and equal in area.
+    expect([...summary.cells[0]!.runs]).toEqual([1, 1, 1, 1, 2, 2]);
+    summary.cells[0]!.runs[4] = 1;
+  }, /grid differs/);
+  unary(({ children }) => {
+    children[0]!.summary.cells[0]!.runs[4] = 1;
+  }, /occupied grid/);
+  const siblings = probe({
+    ...graph,
+    containers: [...graph.containers, { id: 'B', parentId: 'R' }],
+  });
+  siblings(({ summary }) => {
+    const cell = summary.cells.find((c) => c.count === 2)!;
+    cell.runs[4] = 1;
+  }, /supports differ/);
+});
+
+it('rejects far supports outside the cell or inconsistent with the exposed children', () => {
   const reject = probe({
     containers: [{ id: 'R', parentId: null }],
     nodes: Array.from({ length: 270 }, (_, i) => ({ id: 'n' + i, containerId: 'R' })),
@@ -176,6 +205,43 @@ it('rejects far supports outside the cell even with a matching leaf index', () =
   reject(({ children }) => {
     Object.assign(children[0]!.summary, { tileU: 0xffffffff });
   }, /tile address/);
+  for (const width of [4, 8]) {
+    reject(({ summary }) => {
+      const { runs } = summary.cells[1]!;
+      expect([...runs]).toEqual([9, 1, 7, 7, 0, 1]);
+      if (width === 8) {
+        runs[0] = 8;
+      }
+      runs[2] = width;
+    }, /blocks contradict/);
+  }
+  reject(({ children }) => {
+    // This technical branch has no grid of its own. Its parent owns the slots.
+    children[0]!.summary.cells[0]!.runs[4] = 1;
+  }, /occupied grid/);
+});
+
+it('retains the known child footprint next to a far sibling with hidden members', () => {
+  const reject = probe({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'B', parentId: 'R' },
+    ],
+    nodes: Array.from({ length: 271 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: i < 270 ? 'A' : 'B',
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ summary, children }) => {
+    expect(children[0]!.summary.cells[0]!.far).toBe(true);
+    const { u, v } = children[1]!.summary.peak!;
+    const cell = summary.cells.find((c) => c.runs[0] === u && c.runs[1] === v)!;
+    expect(cell.occupiedArea).toBe(1);
+    cell.runs[0] = u + 1;
+  }, /blocks contradict/);
 });
 
 it('keeps global node ranks before landmark ranks in compact entity tables', () => {

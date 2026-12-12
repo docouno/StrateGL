@@ -181,6 +181,13 @@ export function paletteFieldStyle(
   return renderResolvers.get(world)!.fieldStyle(mode, theme, monochrome, pitch);
 }
 
+export function readAssemblyResolver(world: CompiledWorldPack): CompiledWorldPack['resolve'] {
+  const resolve: unknown =
+    world !== null && typeof world === 'object' ? Reflect.get(world, 'resolve') : undefined;
+  check(typeof resolve === 'function', 'Expected a compiled WorldPack');
+  return resolve as CompiledWorldPack['resolve'];
+}
+
 /** Internal zero-alloc silhouette resolver lookup for packs compiled by compileWorldPack(). */
 export function getFastSilhouetteResolver(
   world: CompiledWorldPack,

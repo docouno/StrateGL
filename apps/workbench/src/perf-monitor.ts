@@ -225,9 +225,12 @@ export class PerfMonitor {
 
   private showIdle(): void {
     this.endSeries();
-    const activity = this.frameStats ? 'idle' : 'ready';
-    if (this.reading.activity !== activity || this.reading.frame !== this.frameStats) {
-      this.publish(activity);
+    // The backend can be idle while the map is still loading or has failed.
+    if (!this.frameStats) {
+      return;
+    }
+    if (this.reading.activity !== 'idle' || this.reading.frame !== this.frameStats) {
+      this.publish('idle');
     }
   }
 

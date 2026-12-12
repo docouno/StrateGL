@@ -46,13 +46,14 @@ import { isPhysicalSpan } from '../layout/validation.js';
 import { fitsVolumeExtent } from '../render/limits.js';
 import {
   assertPyramidAttached,
-  createPyramidView,
-  type PyramidView,
+  createPyramidPickView,
+  type PyramidPickView,
 } from '../runtime/pyramid-view.js';
 import { readCameraView, type CameraView, type ReadCameraView } from '../viewport/camera.js';
 import { ISO_HEIGHT, lower, upper, type WorldPoint } from '../viewport/geometry.js';
 import {
   getFastSilhouetteResolver,
+  readAssemblyResolver,
   type SilhouetteResolver,
   type SilhouetteView,
 } from '../world/compile.js';
@@ -484,7 +485,7 @@ function collectCandidates(
   scratch: Scratch,
   overview?: PickOverview,
   depths?: Uint32Array,
-  pyramid?: PyramidView,
+  pyramid?: PyramidPickView,
 ): void {
   const detail = 'chunkCount' in tree;
   const levels = detail ? tree.chunkTreeLevels : tree.levels;
@@ -811,7 +812,7 @@ function blockExit(cell: SummaryCell, iso: boolean, scratch: Scratch): number {
 }
 
 function scanOverview(
-  query: PickOverview | PyramidView,
+  query: PickOverview | PyramidPickView,
   iso: boolean,
   scratch: Scratch,
   mounted?: PickOverview,
@@ -1280,13 +1281,14 @@ function volumeHit(geometryRevision: number, scratch: Scratch): PickResult {
 /** Resolve one CSS-pixel point against a snapshot or one complete expansion of an open part. */
 export function pick(query: PickQuery): PickResult {
   check(typeof query === 'object' && query !== null, 'Expected a pick query object');
-  if (query.part !== undefined) {
+  const part = query.part;
+  if (part !== undefined) {
     check(
       !('index' in query || 'snapshot' in query || 'detail' in query),
       'A pyramid pick uses the supplied part and its own index',
     );
-    const view = createPyramidView(query.part, query.world);
-    return pickPyramid(view, query.camera, query.xCss, query.yCss)!;
+    const { world, camera, xCss, yCss } = query;
+    return pickPyramid({ opened: part, world }, camera, xCss, yCss)!;
   }
   return pickSnapshot(query, query.camera, query.xCss, query.yCss, query.detail)!;
 }
@@ -1294,7 +1296,7 @@ export function pick(query: PickQuery): PickResult {
 type SnapshotSource = SnapshotQuery & { readonly world: CompiledWorldPack };
 
 export function pickScene(
-  scene: SnapshotSource | { readonly snapshot: PyramidView },
+  scene: SnapshotSource | { readonly snapshot: PyramidPickView },
   camera: CameraView,
   xCss: number,
   yCss: number,
@@ -1361,9 +1363,7 @@ function pickSnapshot(
     'Invalid Assembly detail',
   );
   const resolvedDetail: AssemblyDetail = detail ?? 'full';
-  const resolveWorld: unknown =
-    world !== null && typeof world === 'object' ? Reflect.get(world, 'resolve') : undefined;
-  check(typeof resolveWorld === 'function', 'Expected a compiled WorldPack');
+  const resolveWorld = readAssemblyResolver(world);
   assertIndexAttached(tree);
   check(
     origin0 === null || hasValidOrigin(origin0),
@@ -1402,7 +1402,7 @@ function pickSnapshot(
       scanChunk(
         tree,
         world,
-        resolveWorld as CompiledWorldPack['resolve'],
+        resolveWorld,
         resolvedDetail,
         fastResolve,
         scratch,
@@ -1483,18 +1483,20 @@ function releaseScratch(scratch: Scratch): void {
 }
 
 function pickPyramid(
-  view: PyramidView,
+  source: PyramidPickView | { readonly opened: PyramidPart; readonly world: CompiledWorldPack },
   camera: CameraView,
   xCss: number,
   yCss: number,
   needsHit?: (id: string | null) => boolean,
   presented?: PickOverview,
 ): PickResult | null {
-  const { version, partId } = view.part.ref;
   readCameraView(camera, cameraScratch);
   const { mode, centerU, centerV, planZoom, widthCss, heightCss } = cameraScratch;
   finite(xCss, 'xCss');
   finite(yCss, 'yCss');
+  // A host resolver can reenter pick or move the camera.
+  const view = 'opened' in source ? createPyramidPickView(source.opened, source.world) : source;
+  const { version, partId } = view.part.ref;
   if (!widthCss || !heightCss) {
     assertPyramidAttached(view);
     return needsHit?.(null) === false

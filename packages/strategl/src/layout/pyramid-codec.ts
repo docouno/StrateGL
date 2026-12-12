@@ -18,7 +18,7 @@ export { encodePyramidPart } from './pyramid-write.js';
 const opened = /* @__PURE__ */ new WeakMap<PyramidPart, PyramidPart>();
 const verified = /* @__PURE__ */ new WeakMap<
   PyramidEntry,
-  { entry: PyramidEntry; worldPackId: string }
+  { entry: PyramidEntry; worldPackId: string; rootCount: number }
 >();
 
 /** Runtime and picking use the exact checked slices without rebuilding or copying the tree. */
@@ -49,11 +49,11 @@ function publicSummary(summary: PyramidSummary): PyramidSummary {
   });
 }
 
-function expose(part: PyramidPart): PyramidPart {
+function expose(part: PyramidPart, rootCount: number): PyramidPart {
   const { worldPackId, index } = part;
   const children = part.children.map((entry) => {
     const child = Object.freeze({ ...entry, summary: publicSummary(entry.summary) });
-    verified.set(child, { entry, worldPackId });
+    verified.set(child, { entry, worldPackId, rootCount });
     return child;
   });
   const result = Object.freeze({
@@ -116,6 +116,7 @@ export function openPyramidPart(
       'Expected pyramid root',
     );
   }
-  validatePyramidPart(part);
-  return expose(part);
+  const rootCount = child?.rootCount ?? part.summary.count;
+  validatePyramidPart(part, rootCount);
+  return expose(part, rootCount);
 }

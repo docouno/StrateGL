@@ -97,3 +97,34 @@ export function presentation(events: Event[], phase: string, frameId: number) {
     sequence,
   };
 }
+
+interface MemoryEvent {
+  name: string;
+  ts: number;
+  pid: number;
+  args?: { dumps?: { process_totals?: { peak_resident_set_size?: string } } };
+}
+
+// Chromium may reset its RSS high-water counter after each dump. Keep
+// readings for the measured renderer inside each explicitly marked phase.
+export function memoryWindow(events: MemoryEvent[], phase: string) {
+  const pid = events.find((e) => e.name === 'initial:start')?.pid;
+  const mark = (suffix: string) =>
+    events.find((e) => e.pid === pid && e.name === 'memory:' + phase + ':' + suffix)?.ts;
+  const startUs = mark('start');
+  const endUs = mark('end');
+  if (startUs === undefined || endUs === undefined || endUs <= startUs) {
+    throw new Error('Missing memory boundaries for ' + phase);
+  }
+  let rendererPeakRssBytes = 0;
+  for (const event of events) {
+    const peak = event.args?.dumps?.process_totals?.peak_resident_set_size;
+    if (peak && event.pid === pid && event.ts >= startUs && event.ts <= endUs) {
+      rendererPeakRssBytes = Math.max(rendererPeakRssBytes, parseInt(peak, 16));
+    }
+  }
+  if (!(rendererPeakRssBytes > 0)) {
+    throw new Error('Missing renderer memory dump for ' + phase);
+  }
+  return { startUs, endUs, rendererPeakRssBytes };
+}

@@ -57,3 +57,23 @@ it('does not consume a late response from a supplier that ignored cancellation',
   expect(result.fail).not.toHaveBeenCalled();
   expect(bytes.byteLength).toBe(root.byteLength);
 });
+
+it('reads a supplier getter once and keeps its receiver', async () => {
+  const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+  const version = { source: 's', view: 'v', data: '1', layout: 'l', access: 'a' };
+  const root = buildLayoutPyramid(summaryGraph(), { version, limits }, () => {});
+  let reads = 0;
+  const source: PyramidSource = {
+    root,
+    get loadChildren() {
+      reads++;
+      return function (this: PyramidSource) {
+        expect(this).toBe(source);
+        return Promise.resolve(new ArrayBuffer(0));
+      };
+    },
+  };
+  const request = captureSource({ limits, source });
+  await request.read(root, new AbortController().signal);
+  expect(reads).toBe(1);
+});

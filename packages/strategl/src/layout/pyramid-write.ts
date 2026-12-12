@@ -10,17 +10,14 @@ import type {
   PyramidVersion,
 } from './pyramid.js';
 import {
-  align,
   checkBudget,
-  DATA_START,
   DIRECTORY_ROW,
   FORMAT,
   HEADER,
-  indexRecords,
   keys,
   kinds,
   MAGIC,
-  REF_RECORDS,
+  PyramidPlan,
   sections,
   sides,
   tableBytes,
@@ -34,102 +31,6 @@ import { uint32 } from './validation.js';
 
 type Part = Omit<PyramidPart, 'ref' | 'index'>;
 
-// Count all variable rows and UTF-16 code units first. The first allocation
-// sized like the packet is the final, independently transferable buffer.
-class Plan {
-  readonly strings = new Map<string, number>();
-  stringBytes = 0;
-  copies = 0;
-  readonly rows: Record<Table, number> = {
-    strings: 0,
-    entries: 0,
-    summaries: 0,
-    fragments: 0,
-    portals: 0,
-    points: 0,
-    leaves: 0,
-    grids: 0,
-    objects: 0,
-    attributes: 0,
-    ports: 0,
-    cells: 0,
-    runs: 0,
-    indexRef: REF_RECORDS,
-    index: 0,
-  };
-
-  add(value: string) {
-    if (!this.strings.has(value)) {
-      this.strings.set(value, ++this.rows.strings);
-      this.stringBytes += 4 + value.length * 2;
-    }
-  }
-
-  ports(ports: readonly Port[]) {
-    this.rows.ports += ports.length;
-    for (const port of ports) {
-      this.add(port.id);
-    }
-  }
-
-  object(row: PyramidObject) {
-    this.rows.objects++;
-    this.add(row.id);
-    this.add(row.containerId);
-    this.add(row.fragmentId);
-    if (row.landmarkKind !== undefined) {
-      this.add(row.landmarkKind);
-    }
-    this.ports(row.ports);
-    for (const name of Object.keys(row.attributes)) {
-      this.rows.attributes++;
-      this.add(name);
-      const value = row.attributes[name];
-      if (typeof value === 'string') {
-        this.add(value);
-      }
-    }
-  }
-
-  summary({ fragment, parentId, portalLink, leaf, peak, cells }: PyramidSummary) {
-    this.rows.entries++;
-    this.rows.summaries++;
-    this.rows.fragments++;
-    if (parentId !== null) {
-      this.add(parentId);
-    }
-    this.add(fragment.fragmentId);
-    this.add(fragment.logicalContainerId);
-    this.add(fragment.spatialHostId);
-    if (fragment.ports) {
-      this.ports(fragment.ports);
-    }
-    if (portalLink) {
-      this.rows.portals++;
-      this.rows.points += portalLink.points.length;
-      this.add(portalLink.childId);
-      this.add(portalLink.parentId);
-    }
-    if (leaf) {
-      this.rows.leaves++;
-      if (leaf.grid) {
-        this.rows.grids++;
-      }
-      this.add(leaf.id);
-    }
-    if (peak) {
-      this.object(peak);
-    }
-    this.rows.cells += cells.length;
-    for (const { runs } of cells) {
-      this.rows.runs += runs.length / 6;
-      for (let i = 5; i < runs.length; i += 6) {
-        this.copies += runs[i]!;
-      }
-    }
-  }
-}
-
 class Writer {
   readonly data: DataView<ArrayBuffer>;
   readonly buffer: ArrayBuffer;
@@ -137,7 +38,7 @@ class Writer {
   readonly cursor: Record<Table, number>;
 
   constructor(
-    readonly plan: Plan,
+    readonly plan: PyramidPlan,
     version: PyramidVersion,
     partId: number,
     limits: PyramidLimits,
@@ -145,16 +46,8 @@ class Writer {
     leaves: number,
   ) {
     const { rows, copies, stringBytes } = plan;
-    const offsets = (this.cursor = { ...rows });
-    let byteLength = DATA_START;
-    let recordCount = 1 + tables.length + copies;
-    for (const table of tables) {
-      offsets[table] = align(byteLength);
-      recordCount += rows[table];
-      byteLength =
-        offsets[table] +
-        (table === 'strings' ? stringBytes : tableBytes(table, rows[table], version, leaves));
-    }
+    const { offsets, byteLength, recordCount } = plan.measure(version, leaves);
+    this.cursor = offsets;
     this.ref = Object.freeze({ version, partId, byteLength, recordCount });
     checkBudget(this.ref, limits, root);
     this.buffer = new ArrayBuffer(byteLength);
@@ -390,12 +283,7 @@ export function encodePyramidPart(
   limits: PyramidLimits,
 ): { ref: PyramidRef; buffer: ArrayBuffer } {
   check(F64_LO_WORD === 0, 'Pyramid indexes require little-endian arrays');
-  const plan = new Plan();
-  for (const key of keys) {
-    plan.add(version[key]);
-  }
-  plan.add(part.worldPackId);
-  plan.summary(part.summary);
+  const plan = new PyramidPlan(version, part.worldPackId, part.summary);
   const regions = [part.summary];
   for (const { summary } of part.children) {
     regions.push(summary);
@@ -405,7 +293,6 @@ export function encodePyramidPart(
     plan.object(object);
   }
   const leaves = overviewLeafCount(regions, part.objects);
-  plan.rows.index = indexRecords(leaves);
   const writer = new Writer(plan, version, partId, limits, part.parentPartId === null, leaves);
   writer.header(part.worldPackId, part.objects.length, leaves);
   writer.entry(writer.ref, part);

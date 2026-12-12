@@ -11,7 +11,13 @@ import type {
   SceneSnapshot,
 } from '../layout/snapshot.js';
 import type { SummaryTree, SummaryRegion } from '../layout/summary.js';
-import { coarseSilhouette, placementRequest, resolveAssemblyRender } from '../world/compile.js';
+import {
+  coarseSilhouette,
+  getFastSilhouetteResolver,
+  placementRequest,
+  readAssemblyResolver,
+  resolveAssemblyRender,
+} from '../world/compile.js';
 import type { AssemblySilhouette, CompiledWorldPack } from '../world/types.js';
 import type { AssemblyRender } from './instances.js';
 
@@ -23,45 +29,38 @@ type ObjectChunk = Pick<
 
 /** Only loaded primaries and unique promoted or terminal objects have slots.
  * Local ranks index these arrays. Source ranks stay on the original records. */
-export interface PyramidView {
+export interface PyramidPickView {
   readonly part: PyramidPart;
   readonly world: CompiledWorldPack;
-  readonly geometryRevision: number;
   readonly model: SummaryTree;
+  readonly objects: readonly PyramidObject[];
+  readonly addresses: readonly PyramidAddress[];
+  readonly silhouettes: readonly AssemblySilhouette[];
+}
+
+export interface PyramidView extends PyramidPickView {
+  readonly geometryRevision: number;
   readonly containers: readonly Container[];
   readonly fragments: readonly PackedFragment[];
   readonly nodes: readonly PackedNode[];
   readonly landmarks: readonly PackedLandmark[];
   readonly chunks: readonly ObjectChunk[];
-  readonly objects: readonly PyramidObject[];
   readonly ranks: ReadonlyMap<string, number>;
-  readonly addresses: readonly PyramidAddress[];
   readonly recipes: readonly AssemblyRender[];
-  readonly silhouettes: readonly AssemblySilhouette[];
 }
 
-const views = new WeakMap<PyramidPart, PyramidView>();
+const views = new WeakMap<PyramidPart, PyramidPickView>();
 const known = new WeakSet<PyramidView>();
 
 export function isPyramidView(data: SceneData): data is PyramidView {
   return known.has(data as PyramidView);
 }
 
-export function assertPyramidAttached(view: PyramidView): void {
+export function assertPyramidAttached(view: PyramidPickView): void {
   check(isAttachedArrayBuffer(view.part.index.boxes.buffer), 'Detached pyramid index');
 }
 
-export function createPyramidView(opened: PyramidPart, world: CompiledWorldPack): PyramidView {
-  const part = readPyramidPart(opened);
-  check(
-    world !== null && typeof world === 'object' && typeof world.resolve === 'function',
-    'Expected a compiled WorldPack',
-  );
-  const existing = views.get(opened);
-  if (existing?.world === world) {
-    return existing;
-  }
-  check(part.worldPackId === world.id, 'Pyramid WorldPack mismatch');
+function collectRows(part: PyramidPart) {
   const summaries = [part.summary, ...part.children.map((entry) => entry.summary)];
   const containers: Container[] = [];
   const fragments: PackedFragment[] = [];
@@ -84,61 +83,21 @@ export function createPyramidView(opened: PyramidPart, world: CompiledWorldPack)
     entries.set(object.id, { object, region: 0, row });
   }
 
-  const nodes: PackedNode[] = [];
-  const landmarks: PackedLandmark[] = [];
   const ranks = new Map<string, number>();
   const objects: PyramidObject[] = [];
-  const chunks: ObjectChunk[] = [];
   const addresses: PyramidAddress[] = [];
-  const recipes: AssemblyRender[] = [];
-  const silhouettes: AssemblySilhouette[] = [];
   const regionByRank = new Int32Array(entries.size);
-  const empty = createObjectColumns();
-  const geometryRevision = part.ref.partId;
   // Assign stable local slots in entity order, even when both summaries
   // promote the same row. Its public address belongs to the loaded part.
   const ordered = [...entries.values()].sort((a, b) => a.object.rank - b.object.rank);
   for (const [rank, { object, region, row }] of ordered.entries()) {
-    const { id, containerId, u, v, spanU, spanV, heightEnvelope, landmarkKind, attributes, ports } =
-      object;
-    const recipe = resolveAssemblyRender(
-      world,
-      placementRequest(landmarkKind, [spanU, spanV], heightEnvelope, attributes),
-    );
-    check(recipe.actualHeight === object.height, 'Pyramid assembly height mismatch');
-    recipes.push(recipe);
-    silhouettes.push(coarseSilhouette(recipe));
-    ranks.set(id, rank);
+    ranks.set(object.id, rank);
     regionByRank[rank] = region;
     objects.push(object);
-    const kind = landmarkKind === undefined ? 'nodes' : 'landmarks';
-    const entityIndex =
-      landmarkKind === undefined
-        ? nodes.push({ id, containerId, attributes, ports }) - 1
-        : landmarks.push({ id, containerId, attributes, ports, kind: landmarkKind }) - 1;
+    const kind = object.landmarkKind === undefined ? 'nodes' : 'landmarks';
     addresses.push(
       Object.freeze({ version: part.ref.version, partId: part.ref.partId, row, kind }),
     );
-    const fragmentIndex = owners.get(summaries[region]!.id)!;
-    // Every anchor is the exact lower corner, independent of world magnitude.
-    const columns = objectColumns([
-      { entityIndex, fragmentIndex, u: 0, v: 0, baseZ: 0, spanU, spanV, heightEnvelope },
-    ]);
-    chunks.push({
-      origin: new Float64Array([u, v, 0]),
-      bounds: {
-        minU: u,
-        minV: v,
-        minZ: 0,
-        maxU: u + spanU,
-        maxV: v + spanV,
-        maxHeightZ: heightEnvelope,
-      },
-      nodes: kind === 'nodes' ? columns : empty,
-      landmarks: kind === 'landmarks' ? columns : empty,
-      geometryRevision,
-      attributeRevision: 0,
-    });
   }
 
   const regions = summaries.map((summary, i): SummaryRegion => {
@@ -168,23 +127,103 @@ export function createPyramidView(opened: PyramidPart, world: CompiledWorldPack)
     regionByFragment: Int32Array.from(primaries),
     regionByRank,
   };
+  return { part, model, containers, fragments, objects, ranks, addresses };
+}
+
+function request({ landmarkKind, spanU, spanV, heightEnvelope, attributes }: PyramidObject) {
+  return placementRequest(landmarkKind, [spanU, spanV], heightEnvelope, attributes);
+}
+
+/** Standalone picking needs only the public Coarse silhouette, including for
+ * a host-supplied resolver. Height is physical even when picking in plan. */
+export function createPyramidPickView(
+  opened: PyramidPart,
+  world: CompiledWorldPack,
+): PyramidPickView {
+  const part = readPyramidPart(opened);
+  const existing = views.get(opened);
+  if (existing && existing.world === world) {
+    return existing;
+  }
+  const resolve = readAssemblyResolver(world);
+  check(part.worldPackId === world.id, 'Pyramid WorldPack mismatch');
+  const rows = collectRows(part);
+  const silhouettes = rows.objects.map((object) => {
+    const { silhouette } = resolve.call(world, {
+      ...request(object),
+      detail: 'coarse',
+    });
+    const height =
+      silhouette.type === 'rectangle'
+        ? 0
+        : silhouette.boxes.reduce((top, box) => Math.max(top, box.max[2]), -Infinity);
+    check(height === object.height, 'Pyramid assembly height mismatch');
+    return silhouette;
+  });
+  const result = { ...rows, world, silhouettes };
+  // Only the library compiler guarantees a stable resolver across calls.
+  if (getFastSilhouetteResolver(world)) {
+    views.set(opened, result);
+  }
+  return result;
+}
+
+export function createPyramidView(opened: PyramidPart, world: CompiledWorldPack): PyramidView {
+  const part = readPyramidPart(opened);
+  check(part.worldPackId === world.id, 'Pyramid WorldPack mismatch');
+  const rows = collectRows(part);
+  const { model, addresses } = rows;
+  const nodes: PackedNode[] = [];
+  const landmarks: PackedLandmark[] = [];
+  const chunks: ObjectChunk[] = [];
+  const recipes: AssemblyRender[] = [];
+  const silhouettes: AssemblySilhouette[] = [];
+  const empty = createObjectColumns();
+  const geometryRevision = part.ref.partId;
+  for (const [rank, object] of rows.objects.entries()) {
+    const { id, containerId, u, v, spanU, spanV, heightEnvelope, landmarkKind, attributes, ports } =
+      object;
+    const recipe = resolveAssemblyRender(world, request(object));
+    check(recipe.actualHeight === object.height, 'Pyramid assembly height mismatch');
+    recipes.push(recipe);
+    silhouettes.push(coarseSilhouette(recipe));
+    const entityIndex =
+      landmarkKind === undefined
+        ? nodes.push({ id, containerId, attributes, ports }) - 1
+        : landmarks.push({ id, containerId, attributes, ports, kind: landmarkKind }) - 1;
+    const { kind } = addresses[rank]!;
+    const fragmentIndex = model.regions[model.regionByRank[rank]!]!.fragmentIndex;
+    // Every anchor is the exact lower corner, independent of world magnitude.
+    const columns = objectColumns([
+      { entityIndex, fragmentIndex, u: 0, v: 0, baseZ: 0, spanU, spanV, heightEnvelope },
+    ]);
+    chunks.push({
+      origin: new Float64Array([u, v, 0]),
+      bounds: {
+        minU: u,
+        minV: v,
+        minZ: 0,
+        maxU: u + spanU,
+        maxV: v + spanV,
+        maxHeightZ: heightEnvelope,
+      },
+      nodes: kind === 'nodes' ? columns : empty,
+      landmarks: kind === 'landmarks' ? columns : empty,
+      geometryRevision,
+      attributeRevision: 0,
+    });
+  }
+
   const result = {
-    part,
+    ...rows,
     world,
     geometryRevision,
-    model,
-    containers,
-    fragments,
     nodes,
     landmarks,
     chunks,
-    objects,
-    ranks,
-    addresses,
     recipes,
     silhouettes,
   };
   known.add(result);
-  views.set(opened, result);
   return result;
 }

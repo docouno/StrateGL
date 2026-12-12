@@ -119,6 +119,90 @@ it('checks per-part budgets and rejects non-positive, fractional and oversized l
   }
 });
 
+it('rejects impossible sizes in both the root descriptor and advertised children', () => {
+  const { root, expected, buffer } = fixture();
+  const invalid = [{ byteLength: 1 }, { recordCount: 1 }, { byteLength: root.byteLength - 1 }];
+  for (const change of invalid) {
+    const ref = { ...root, ...change };
+    expect(() => openPyramidPart(buffer, { kind: 'root', ref }, limits)).toThrow(/reference size/);
+    expect(buffer.byteLength).toBe(root.byteLength);
+  }
+  const original = new DataView(buffer);
+  const child = original.getUint32(68, true) + 32;
+  for (const [offset, value] of [
+    [4, 1],
+    [4, 512],
+    [4, 1024],
+    [4, original.getUint32(child + 4, true) - 1],
+    [8, 1],
+    [8, 16],
+    [8, 40],
+  ] as const) {
+    const damaged = buffer.slice(0);
+    new DataView(damaged).setUint32(child + offset, value, true);
+    expect(() => openPyramidPart(damaged, expected, limits)).toThrow(/reference size/);
+  }
+});
+
+it('counts distinct version strings in the minimum packet size', () => {
+  const word = 'prisms';
+  const version = { source: word, view: 'p:' + word, data: word, access: word, layout: word };
+  const graph = { ...terminal, containers: [{ id: word, parentId: null }], nodes: [] };
+  const packets: ArrayBuffer[] = [];
+  const ref = buildLayoutPyramid(
+    graph,
+    { version, limits, layout: { minFreeSlots: 0 } },
+    (_, bytes) => packets.push(bytes),
+  );
+  const buffer = packets[0]!;
+  for (const change of [{ byteLength: ref.byteLength - 4 }, { recordCount: ref.recordCount - 1 }]) {
+    const expected = { kind: 'root', ref: { ...ref, ...change } } as const;
+    expect(() => openPyramidPart(buffer, expected, limits)).toThrow(/reference size/);
+  }
+  expect(openPyramidPart(buffer, { kind: 'root', ref }, limits).summary.count).toBe(0);
+});
+
+it('checks terminal capacity even when parent and child intervals agree', () => {
+  const { buffer, expected } = fixture({
+    ...terminal,
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+    ],
+    nodes: Array.from({ length: 1025 }, (_, i) => ({ id: 'n' + i, containerId: 'A' })),
+  });
+  const view = new DataView(buffer);
+  const entry = view.getUint32(68, true);
+  view.setUint32(entry + 24, 2, true);
+  view.setUint32(entry + 32 + 24, 2, true);
+  expect(() => openPyramidPart(buffer, expected, limits)).toThrow(/terminal interval/);
+});
+
+it('bounds exact and promoted ranks by the root count through every verified level', () => {
+  function corrupt(bytes: ArrayBuffer, expected: PyramidExpectation, rank: number) {
+    const damaged = bytes.slice(0);
+    const view = new DataView(damaged);
+    // Skip the part peak. Change a non-peak exact row or the first child peak.
+    const objects = view.getUint32(56 + 8 * 12, true);
+    const row = view.getUint32(48, true) ? 2 : 1;
+    view.setUint32(objects + row * 96 + 16, rank, true);
+    expect(() => openPyramidPart(damaged, expected, limits)).toThrow(/rank outside/);
+  }
+  const small = fixture({ ...terminal, nodes: terminal.nodes.slice(0, 3) });
+  corrupt(small.buffer, small.expected, 0xffffffff);
+  const { buffer, buffers, expected } = fixture();
+  corrupt(buffer, expected, 36);
+  const root = openPyramidPart(buffer, expected, limits);
+  const a = root.children.find((child) => child.summary.id === 'A')!;
+  const parent = openPyramidPart(buffers.get(a.ref.partId)!, { kind: 'child', entry: a }, limits);
+  const entry = parent.children.find((child) => child.summary.id === 'A2')!;
+  const child = { kind: 'child', entry } as const;
+  const bytes = buffers.get(entry.ref.partId)!;
+  corrupt(bytes, child, root.summary.count);
+  const part = openPyramidPart(bytes, child, limits);
+  expect(part.objects.every((row) => row.rank >= part.summary.count)).toBe(true);
+});
+
 it('preserves UTF-16 code units, signed zero, own attribute names, landmarks and ports', () => {
   const id = '🌘\ud800' + 'x'.repeat(4096) + '\udc00';
   const attributes = {

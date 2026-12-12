@@ -5,8 +5,10 @@ import {
   openPyramidPart,
   packScene,
   type LayoutGraph,
+  type LayoutOptions,
 } from '../src/layout.js';
 import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
+import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -19,9 +21,9 @@ const limits = { maxRecords: 32_768, maxBytes: 2_097_152 };
 const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
 const layout = { origin: { u: 1_000_000, v: -1_000_000 } };
 
-function prepare(graph: LayoutGraph) {
+function prepare(graph: LayoutGraph, options: LayoutOptions = layout) {
   let payload: ArrayBuffer | undefined;
-  const ref = buildLayoutPyramid(graph, { limits, version, layout }, (_, buffer) => {
+  const ref = buildLayoutPyramid(graph, { limits, version, layout: options }, (_, buffer) => {
     payload = buffer;
   });
   const part = openPyramidPart(payload!, { kind: 'root', ref }, limits);
@@ -164,3 +166,81 @@ it('keeps an empty root selectable and charges a constant field cost', () => {
   expect(draw.view.targets.visible('R')).toBe(true);
   expect(draw.view.visibleInstances).toBe(0);
 });
+
+it.each([
+  [16_777_215, 1],
+  [16_777_217, 1],
+  [1, 16_777_215],
+  [1, 16_777_217],
+] as const)('keeps the field and outline aligned around a %i by %i site', (w, h) => {
+  const remote = prepare(
+    { ...flat(0), nodes: [{ id: 'n', containerId: 'R', footprint: [w, h] }] },
+    { ...layout, minFreeSlots: 0 },
+  );
+  const { minU, minV, maxU, maxV } = remote.binding.bounds;
+  const camera = createViewportCamera({
+    mode: 'plan',
+    widthCss: 320,
+    heightCss: 240,
+    centerU: maxU - 0.5,
+    centerV: maxV - 0.5,
+    zoom: 1024,
+  });
+  const { ids, count } = remote.replay(camera, 2, 6)();
+  expect(count).toBe(6);
+  expect(remote.replay(camera, 2, 5)().choice.requiredInstances).toBe(6);
+  expect(remote.groundAt(ids, minU + 0.5, minV + 0.5)).toEqual(new Set(['R']));
+  expect(remote.groundAt(ids, maxU - 0.5, maxV - 0.5)).toEqual(new Set(['R']));
+  expect(remote.groundAt(ids, maxU + 0.5, maxV - 0.5).size).toBe(0);
+  expect(remote.groundAt(ids, maxU - 0.5, maxV + 0.5).size).toBe(0);
+  const field = remote.binding.lod.ground[0]![0]!;
+  const edges = field.perimeter!;
+  expect(edges).toHaveLength(4 * SEGMENT_STRIDE);
+  expect(field.originU + edges[0]!).toBe(minU);
+  expect(field.originV + edges[1]!).toBe(minV);
+  expect(field.originU + edges[3]!).toBe(maxU);
+  expect(field.originV + edges[SEGMENT_STRIDE + 4]!).toBe(maxV);
+});
+
+it.each(['plan', 'isometric'] as const)(
+  'positions the %s peak and both blocks across gaps larger than a local page',
+  (mode) => {
+    const graph: LayoutGraph = {
+      ...flat(0),
+      containers: [
+        { id: 'R', parentId: null },
+        { id: 'A', parentId: 'R' },
+        { id: 'B', parentId: 'R' },
+        { id: 'C', parentId: 'R' },
+      ],
+      nodes: [
+        { id: 'c', containerId: 'A' },
+        { id: 'b', containerId: 'B' },
+        { id: 'a', containerId: 'C' },
+      ],
+    };
+    const options = { ...layout, gap: 2 ** 33 };
+    const { placements } = layoutGraph(graph, options).scene;
+    expect(placements[2]!.u - placements[0]!.u).toBeGreaterThan(options.gap);
+    const remote = prepare(graph, options);
+    const camera = createViewportCamera({ mode, widthCss: 640, heightCss: 420 });
+    const draw = remote.replay(camera, 1);
+    for (const { u, v, entityId } of placements) {
+      camera.flyTo({ centerU: u, centerV: v, zoom: 0.5 }, 0);
+      const { choice, view, ids } = draw();
+      expect(choice.level[0]).toBe(SUMMARY);
+      expect(view.targets.visible(entityId)).toBe(entityId === 'a');
+      const volumes = ids
+        .map((id) => remote.pages.get(id)!)
+        .filter((page) => page.volumes !== undefined);
+      expect(volumes).toHaveLength(1);
+      const { originU, originV, volumes: batches } = volumes[0]!;
+      const { geometry } = batches![0]!;
+      expect(geometry).toHaveLength(6);
+      expect(originU + geometry[0]!).toBe(u);
+      expect(originV + geometry[1]!).toBe(v);
+      expect(geometry[3]).toBe(1);
+      expect(geometry[4]).toBe(1);
+    }
+  },
+);

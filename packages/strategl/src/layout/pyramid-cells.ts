@@ -148,12 +148,13 @@ function checkSupports(
   );
   if (far) {
     const peakArea = intersection(peak!, cell);
+    const residualArea = c.occupiedArea - peakArea;
     check(
       (!peakArea || bounds.maxHeightZ >= peak!.heightEnvelope) &&
-        c.occupiedArea >= peakArea &&
-        c.occupiedArea <= area + peakArea &&
+        c.blockCount <= residualArea &&
+        residualArea <= area &&
         items > 0 === c.blockCount > 0 &&
-        items > 0 === c.occupiedArea > peakArea,
+        items > 0 === residualArea > 0,
       'Invalid pyramid residual coverage',
     );
     exact.length = start;
@@ -165,12 +166,13 @@ function checkSupports(
   }
 }
 
-/** Audit only the cells transmitted at this level. Hidden members remain host-owned. */
-export function validatePyramidCells(s: PyramidSummary): void {
+/** Return the actual footprints exposed by this grid. Far blocks can bridge gaps,
+ * so only their separately encoded peak is an exact member. */
+export function validatePyramidCells(s: PyramidSummary): Box[] {
   const { fragment, bounds, cells, peak } = s;
   check(cells.length <= 256 && cells.length > 0 === !!peak, 'Invalid pyramid grid size');
   if (!peak) {
-    return;
+    return [];
   }
   const grid = gridFor(fragment, bounds, s.count, false);
   const exact: Box[] = [];
@@ -235,5 +237,117 @@ export function validatePyramidCells(s: PyramidSummary): void {
       }
       check(covered === c.occupiedArea, 'Inconsistent pyramid support area');
     }
+    return exact;
   }
+  return [peak];
+}
+
+interface Coverage {
+  area: number;
+  centers: number;
+  contacts: number;
+  minU: number;
+  minV: number;
+  maxU: number;
+  maxV: number;
+}
+
+/** Project only known child footprints onto the parent's bounded far grid.
+ * The work follows the supplied rectangles and the cells they actually touch. */
+export function validateFarExpansion(s: PyramidSummary, members: readonly Box[]): void {
+  const { fragment, bounds, cells } = s;
+  const peak = s.peak!;
+  const { step, spanU } = gridFor(fragment, bounds, s.count, false);
+  const { minU, minV } = bounds;
+  const columns = Math.ceil(spanU / step);
+  const seen = new Map<number, Coverage>();
+  for (const row of members) {
+    const u = row.u - minU;
+    const v = row.v - minV;
+    const promoted = row.u === peak.u && row.v === peak.v;
+    const cx = Math.floor((u + row.spanU / 2) / step);
+    const cy = Math.floor((v + row.spanV / 2) / step);
+    for (let y = Math.floor(v / step); y * step < v + row.spanV; y++) {
+      for (let x = Math.floor(u / step); x * step < u + row.spanU; x++) {
+        const key = y * columns + x;
+        let part = seen.get(key);
+        if (!part) {
+          part = {
+            area: 0,
+            centers: 0,
+            contacts: 0,
+            minU: Infinity,
+            minV: Infinity,
+            maxU: -Infinity,
+            maxV: -Infinity,
+          };
+          seen.set(key, part);
+        }
+        const left = Math.max(u, x * step);
+        const top = Math.max(v, y * step);
+        const right = Math.min(u + row.spanU, (x + 1) * step);
+        const bottom = Math.min(v + row.spanV, (y + 1) * step);
+        part.area += (right - left) * (bottom - top);
+        part.centers += Number(x === cx && y === cy);
+        if (!promoted) {
+          part.contacts++;
+          part.minU = Math.min(part.minU, left);
+          part.minV = Math.min(part.minV, top);
+          part.maxU = Math.max(part.maxU, right);
+          part.maxV = Math.max(part.maxV, bottom);
+        }
+      }
+    }
+  }
+  for (const cell of cells) {
+    const { bounds: b, runs } = cell;
+    const key = ((b.minV - minV) / step) * columns + (b.minU - minU) / step;
+    const part = seen.get(key);
+    if (!part) {
+      continue;
+    }
+    seen.delete(key);
+    const complete = part.area === cell.occupiedArea;
+    const promoted = hasCenter(
+      { u: b.minU, v: b.minV, spanU: cell.spanU, spanV: cell.spanV },
+      peak,
+    );
+    check(
+      part.area <= cell.occupiedArea &&
+        part.centers <= cell.count &&
+        (!complete || part.centers === cell.count) &&
+        (cell.count > Number(promoted) ||
+          (complete ? part.contacts === cell.blockCount : part.contacts <= cell.blockCount)),
+      'Pyramid cell totals contradict child footprints',
+    );
+    if (!part.contacts) {
+      continue;
+    }
+    // The non-peak hull can only grow with hidden members. Once every occupied
+    // unit is accounted for, the runs must cover exactly this hull minus the peak.
+    const hull = {
+      u: minU + part.minU,
+      v: minV + part.minV,
+      spanU: part.maxU - part.minU,
+      spanV: part.maxV - part.minV,
+    };
+    let covered = 0;
+    let area = 0;
+    for (let i = 0; i < runs.length; i += RUN_STRIDE) {
+      const box = {
+        u: fragment.u + runs[i]!,
+        v: fragment.v + runs[i + 1]!,
+        spanU: runs[i + 2]!,
+        spanV: runs[i + 3]!,
+      };
+      covered += intersection(box, hull);
+      area += box.spanU * box.spanV;
+    }
+    check(
+      covered === hull.spanU * hull.spanV - intersection(hull, peak) &&
+        (!complete || area === covered),
+      'Pyramid blocks contradict child footprints',
+    );
+  }
+  check(!seen.size, 'Missing pyramid cell for a child footprint');
 }

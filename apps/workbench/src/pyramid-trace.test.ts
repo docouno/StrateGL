@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { expect, it } from 'vitest';
-import { presentation } from '../benchmark/pyramid-trace.js';
+import { memoryWindow, presentation } from '../benchmark/pyramid-trace.js';
 
 const thread = { pid: 3, tid: 4, ph: 'I' };
 const animation = { ...thread, id2: { local: '0x1' }, args: { id: 'measured' } };
@@ -56,4 +56,34 @@ it('declines unlinked and incomplete compositor frames', () => {
   ]) {
     expect(presentation([...drawn, shown, compositor(change)], 'initial', 5)).toBeNull();
   }
+});
+
+it('separates renderer high-water readings by phase and rejects missing dumps', () => {
+  const mark = (name: string, ts: number) => ({ name, ts, pid: 3 });
+  const dump = (pid: number, ts: number, bytes: number) => ({
+    name: 'periodic_interval',
+    ts,
+    pid,
+    args: { dumps: { process_totals: { peak_resident_set_size: bytes.toString(16) } } },
+  });
+  const events = [
+    mark('memory:initial:start', 1),
+    mark('initial:start', 2),
+    dump(9, 3, 10_000),
+    dump(3, 4, 420),
+    mark('memory:initial:end', 5),
+    dump(3, 6, 8_000),
+    mark('memory:replacement:start', 7),
+    dump(3, 8, 630),
+    mark('memory:replacement:end', 9),
+  ];
+  expect(memoryWindow(events, 'initial').rendererPeakRssBytes).toBe(420);
+  expect(memoryWindow(events, 'replacement').rendererPeakRssBytes).toBe(630);
+  expect(() =>
+    memoryWindow(
+      events.filter((e) => e.ts !== 4),
+      'initial',
+    ),
+  ).toThrow(/dump/);
+  expect(() => memoryWindow(events, 'revokeAndDispose')).toThrow(/boundaries/);
 });

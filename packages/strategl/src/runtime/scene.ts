@@ -236,7 +236,9 @@ export function preparePyramidScene(
     storage: 'pyramid',
     snapshot,
     world,
-    bounds: root.bounds,
+    // The highest submitted object bounds every summary block. Authored
+    // ports still participate in culling through the original region bounds.
+    bounds: { ...root.bounds, maxHeightZ: root.peak?.height ?? 0 },
     accents: new Map(),
     lod: pages.finish(summary),
     overview: summary.overview,

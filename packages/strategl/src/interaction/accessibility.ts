@@ -1,7 +1,7 @@
 import { check, isPlainObject } from '../guards.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
-import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
+import { acceptsSurfaceKey, type Surface, type SurfaceKeys } from '../viewport/surface-events.js';
 import {
   acceptsKeyboardInput,
   awaitingFocus,
@@ -311,6 +311,7 @@ export function attachAccessibility(
 export function attachRuntimeAccessibility(
   surface: Surface,
   options: RuntimeAccessibilityOptions,
+  keys?: SurfaceKeys,
 ): AccessibilityHandle {
   validateOptions(options);
   check(
@@ -830,7 +831,7 @@ export function attachRuntimeAccessibility(
 
   function keydown(event: KeyboardEvent): void {
     if (
-      !acceptsSurfaceKey(event, surface, view) ||
+      !acceptsSurfaceKey(event, surface, view, keys) ||
       !acceptsKeyboardInput(controller) ||
       getControllerTargetIndex(controller)?.view === null
     ) {

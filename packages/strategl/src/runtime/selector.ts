@@ -69,7 +69,6 @@ export function visibleExtent(
   regions: readonly SummaryRegion[],
   root: number,
   camera: CameraView,
-  margin = 0,
   retained?: Uint32Array,
 ): number {
   const part = regions[root]!;
@@ -82,13 +81,13 @@ export function visibleExtent(
     }
     if (i !== root && child.kind === 'primary') {
       const extent = Math.max(child.fragment.spanU, child.fragment.spanV);
-      if (extent > best && intersects(camera, child.bounds, margin)) {
+      if (extent > best && intersects(camera, child.bounds)) {
         best = extent;
       }
-    } else if (child.extent > best && intersects(camera, child.bounds, margin)) {
+    } else if (child.extent > best && intersects(camera, child.bounds)) {
       // In the hysteresis band an open group can have only closed children.
       // A new focus path needs an eligible terminal, even in a fully visible group.
-      if ((!retained || !child.children.length) && contains(camera, child.bounds, margin)) {
+      if ((!retained || !child.children.length) && contains(camera, child.bounds)) {
         best = child.extent;
       } else if (child.children.length) {
         i++;
@@ -96,12 +95,12 @@ export function visibleExtent(
       } else if (!child.rows.length && child.kind === 'direct' && child.peak) {
         // A visible promoted object witnesses a slot pitch in a partially
         // loaded direct branch. A group alone cannot prove a primary's size.
-        if (visibleContent(index, camera, child.peak.rank, margin)) {
+        if (visibleContent(index, camera, child.peak.rank, 0)) {
           best = SLOT_PITCH;
         }
       } else {
         for (const rank of child.rows) {
-          if (visibleContent(index, camera, rank, margin)) {
+          if (visibleContent(index, camera, rank, 0)) {
             best = SLOT_PITCH;
             break;
           }
@@ -111,21 +110,6 @@ export function visibleExtent(
     i = child.end;
   }
   return best;
-}
-
-/** A witness for one branch can open a whole cut. Include every intersecting
- * sibling even if its own descendants aren't available to measure. */
-export function partVisible(
-  index: TargetIndex,
-  regions: readonly SummaryRegion[],
-  i: number,
-  camera: CameraView,
-  margin = 0,
-): boolean {
-  const part = regions[i]!;
-  return part.kind === 'primary' || index.storage === 'pyramid'
-    ? intersects(camera, part.bounds, margin)
-    : visibleExtent(index, regions, i, camera, margin) > 0;
 }
 
 function distance(camera: CameraView, part: SummaryRegion): number {
@@ -195,7 +179,7 @@ function focusRegion(
     let nearest = Infinity;
     for (const j of regions[i]!.children) {
       const child = regions[j]!;
-      if (!visibleExtent(index, regions, j, camera, 0, retained)) {
+      if (!visibleExtent(index, regions, j, camera, retained)) {
         continue;
       }
       if (j <= old && old < child.end) {
@@ -339,7 +323,7 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
     let rejected = 0;
 
     function inBand(i: number): boolean {
-      return partVisible(index, regions, i, camera, margin);
+      return intersects(camera, regions[i]!.bounds, margin);
     }
 
     // Only the focus outline can depend on the rest of the candidate. Keep
@@ -371,9 +355,11 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
       bandCost[i] = prices.cost(i, next, true);
       let change = localCost[i] - old;
       let withBand = bandCost[i] - wide;
+      // One witness opens the whole cut. A sibling's block can bridge a gap
+      // or rise above a short member even when no source row is in view.
       for (const j of part.children) {
         result.visited++;
-        visible[j] = Number(partVisible(index, regions, j, camera));
+        visible[j] = Number(intersects(camera, regions[j]!.bounds));
         if (visible[j]) {
           localCost[j] = prices.cost(j, SUMMARY, false);
           change += localCost[j];

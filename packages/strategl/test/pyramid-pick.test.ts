@@ -16,6 +16,7 @@ import { preparePyramidScene, prepareScene } from '../src/runtime/scene.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
+import type { CompiledWorldPack } from '../src/world/types.js';
 import { summaryGraph } from './summary-fixture.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
@@ -149,6 +150,57 @@ it.each(['plan', 'isometric'] as const)(
     expect(reads).toEqual([part.ref.partId, b.ref.partId, a.ref.partId]);
   },
 );
+
+it.each(['plan', 'isometric'] as const)(
+  'uses the public Coarse resolver for wrapped peaks and terminal objects in %s',
+  (mode) => {
+    const { part, child } = serve(summaryGraph());
+    const terminal = child(part.children.find(({ summary }) => summary.id === 'B')!);
+    const camera = createViewportCamera({ mode, widthCss: 800, heightCss: 600 });
+    const wrapped: CompiledWorldPack = {
+      ...world,
+      resolve(request) {
+        expect(this).toBe(wrapped);
+        expect(request.detail).toBe('coarse');
+        expect(request.view.mode).toBe('isometric');
+        camera.panBy(100, 100);
+        return world.resolve(request);
+      },
+    };
+    for (const [packet, id, u, v, z] of [
+      [part, 'n0', 4.5, 19.5, 3.98],
+      [terminal, 'n15', 9.5, 3.5, 0.36],
+    ] as const) {
+      camera.fitBounds(packet.summary.bounds, { durationMs: 0 });
+      const query = { part: packet, ...screen(camera, u, v, z) };
+      const expected = pick({ ...query, world });
+      expect(expected).toMatchObject({ kind: 'node', id });
+      expect(pick({ ...query, world: { ...world } })).toEqual(expected);
+      expect(pick({ ...query, world: wrapped })).toEqual(expected);
+    }
+  },
+);
+
+it('checks physical heights even when the public resolver changes under the same ID', () => {
+  const { part } = serve({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: [],
+    landmarks: [{ id: 'flat', kind: 'marker', containerId: 'R', heightEnvelope: 0 }],
+    edges: [],
+  });
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 800, heightCss: 600 });
+  const wrapped: CompiledWorldPack = { ...world };
+  const query = { part, world: wrapped, ...screen(camera, 1.5, 1.5) };
+  expect(pick(query)).toMatchObject({ kind: 'landmark', id: 'flat' });
+  wrapped.resolve = (request) => {
+    const { source } = request;
+    if (source.type !== 'landmark') {
+      throw new Error('Expected a landmark');
+    }
+    return world.resolve({ ...request, source: { ...source, heightEnvelope: 1 } });
+  };
+  expect(() => pick(query)).toThrow(/assembly height mismatch/);
+});
 
 it('picks the owner only within the independently opened technical bounds', () => {
   const origin = { u: -1_000_000, v: 1_000_000 };

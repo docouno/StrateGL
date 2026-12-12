@@ -95,6 +95,10 @@ export async function serve(dir, host) {
     io,
     originals,
     requests,
+    copyRoot(phase) {
+      const bytes = files.get('/' + phase + '/' + host[phase].root.partId);
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length);
+    },
     close() {
       server.close();
       server.closeAllConnections();

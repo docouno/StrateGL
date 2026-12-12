@@ -4,7 +4,8 @@ import { gzipSync } from 'node:zlib';
 import process from 'node:process';
 import { hardwareViewport } from '../src/benchmark-report.ts';
 import { trackStorage } from './gl-memory.mjs';
-import { presentation } from './pyramid-trace.ts';
+import { memoryWindow, presentation } from './pyramid-trace.ts';
+import { blockSamples, checkCapture, clientRecords } from './pyramid-proof.ts';
 
 async function open(page, url, hardware) {
   await page.goto(url);
@@ -46,7 +47,7 @@ async function record(browser, memory) {
     for (const event of value) {
       if (
         names.has(event.name) ||
-        /^(initial|replacement):/.test(event.name) ||
+        /^(initial|replacement|memory):/.test(event.name) ||
         event.args?.dumps?.process_totals
       ) {
         events.push(event);
@@ -70,67 +71,110 @@ async function record(browser, memory) {
   };
 }
 
-function sampleMemory(client) {
+// Keep the interval and the phase boundaries on the same Node clock. A slow
+// renderer can delay a reply. Never queue more probes behind that reply or
+// attribute it to a later phase.
+async function measureMemory(page, client, trace, phase, action) {
   const samples = [];
+  const startMs = performance.now();
+  await page.evaluate((name) => {
+    window.glStorage(true);
+    performance.mark('memory:' + name + ':start');
+  }, phase);
   async function sample() {
+    const requestedMs = performance.now();
     const clientBytes = await client.send('Runtime.getHeapUsage');
     const providerBytes = process.memoryUsage();
-    samples.push({ atMs: performance.now(), clientBytes, providerBytes });
+    samples.push({ requestedMs, atMs: performance.now(), clientBytes, providerBytes });
   }
-  const timer = setInterval(() => sample().catch(() => {}), 10);
+  await sample();
+  let pending;
+  let error;
+  const timer = setInterval(() => {
+    if (!pending && !error) {
+      pending = sample()
+        .catch((cause) => {
+          error = cause;
+        })
+        .finally(() => {
+          pending = undefined;
+        });
+    }
+  }, 10);
+  let value;
+  try {
+    value = await action();
+  } finally {
+    clearInterval(timer);
+    await pending;
+  }
+  if (error) {
+    throw error;
+  }
+  await sample();
+  const endMs = performance.now();
+  const providerHighWaterRssKiB = process.resourceUsage().maxRSS;
+  assert.ok((await trace.dump()).success);
+  const gl = await page.evaluate((name) => {
+    performance.mark('memory:' + name + ':end');
+    return window.glStorage();
+  }, phase);
+  const peak = (key) =>
+    Object.fromEntries(
+      Object.keys(samples[0][key]).map((name) => [
+        name,
+        Math.max(...samples.map((s) => s[key][name])),
+      ]),
+    );
   return {
-    sample,
-    stop() {
-      clearInterval(timer);
-      const peak = (key) =>
-        Object.fromEntries(
-          Object.keys(samples[0]?.[key] ?? {}).map((name) => [
-            name,
-            Math.max(...samples.map((s) => s[key][name])),
-          ]),
-        );
-      return {
-        samples,
-        clientSampledPeakBytes: peak('clientBytes'),
-        providerSampledPeakBytes: peak('providerBytes'),
-        providerHighWaterRssKiB: process.resourceUsage().maxRSS,
-      };
+    value,
+    storage: {
+      startMs,
+      endMs,
+      samples,
+      gl,
+      providerHighWaterRssKiB,
+      clientSampledPeakBytes: peak('clientBytes'),
+      providerSampledPeakBytes: peak('providerBytes'),
     },
   };
 }
 
-async function screenshot(page, path, point) {
-  const png = await page.screenshot({ path, clip: { x: 0, y: 0, width: 1280, height: 720 } });
-  // Inspect the compositor capture, without touching the map's WebGL buffer.
-  const rgb = await page.evaluate(
-    async ({ capture, point }) => {
+async function checkScreenshot(page, png, proof, part) {
+  const blocks = blockSamples(part, proof.corners, proof.pitch >= 6);
+  // Decode the saved compositor capture after timing. This never touches
+  // the map's WebGL buffer or requests more data from the supplier.
+  const pixels = await page.evaluate(
+    async ({ capture, point, blocks, dpr }) => {
       const data = Uint8Array.fromBase64(capture);
       const decoder = new ImageDecoder({ type: 'image/png', data });
       const { image } = await decoder.decode();
-      const rect = {
-        x: Math.floor(point.x * devicePixelRatio),
-        y: Math.floor(point.y * devicePixelRatio),
-        width: 1,
-        height: 1,
-      };
-      const rgba = new Uint8Array(4);
-      await image.copyTo(rgba, { format: 'RGBA', rect });
-      image.close();
-      decoder.close();
-      return [...rgba.subarray(0, 3)];
+      try {
+        const { codedWidth: width, codedHeight: height } = image;
+        const rgba = new Uint8Array(width * height * 4);
+        await image.copyTo(rgba, { format: 'RGBA' });
+        function rgb({ x, y }) {
+          const u = Math.floor(x * dpr);
+          const v = Math.floor(y * dpr);
+          if (u < 0 || v < 0 || u >= width || v >= height) {
+            throw new Error('Sample outside the captured frame');
+          }
+          const offset = 4 * (v * width + u);
+          return [...rgba.subarray(offset, offset + 3)];
+        }
+        return { peak: rgb(point), blocks: blocks.map((points) => points.map(rgb)) };
+      } finally {
+        image.close();
+        decoder.close();
+      }
     },
-    { capture: png.toString('base64'), point },
+    { capture: png.toString('base64'), point: proof.point, blocks, dpr: proof.stats.dpr },
   );
-  // A Prisms peak is neutral at the indicator, turquoise on a plan face,
-  // or near-white on a coarse roof. The summary blocks have a blue tint.
-  const [red, green, blue] = rgb;
-  const neutral = Math.min(...rgb) >= 110 && Math.max(...rgb) - Math.min(...rgb) < 20;
-  const accent = green > 140 && green > red + 40 && green >= blue;
-  assert.ok(neutral || accent, 'No visible peak at ' + JSON.stringify({ point, rgb }));
-  return rgb;
+  proof.point.rgb = pixels.peak;
+  proof.blockCoverage = checkCapture(proof.stats.viewMode, pixels.peak, pixels.blocks);
 }
 
-async function examine(page, client, proof, data, path, maxInstances) {
+async function examine(page, client, proof, data, capture, maxInstances) {
   const { click, root, overview } = data;
   assert.equal(proof.reads, 1);
   assert.deepEqual(proof.viewport, [1280, 720, 2, 2560, 1440]);
@@ -163,7 +207,9 @@ async function examine(page, client, proof, data, path, maxInstances) {
   const x = center(check.screenPoint.x);
   const y = center(check.screenPoint.y);
   assert.ok(x >= 0 && y >= 0 && x < 1280 && y < 720);
-  const rgb = path ? await screenshot(page, path, { x, y }) : undefined;
+  if (capture) {
+    await capture();
+  }
   // Do not move the mouse first. A hover or resize could replace the frame
   // being tested. Native pointerdown and the confirmed click must agree.
   await Promise.all(
@@ -193,7 +239,7 @@ async function examine(page, client, proof, data, path, maxInstances) {
   assert.equal(result.hit?.partId, root.partId);
   assert.deepEqual(result.hit?.version, root.version);
   await page.waitForFunction(() => window.trial.stats().idle);
-  return { ...proof, corners: check.corners, pitch: check.pitch, point: { x, y, rgb }, ...result };
+  return { ...proof, corners: check.corners, pitch: check.pitch, point: { x, y }, ...result };
 }
 
 export async function trial(browser, provider, host, hardware, mode, memory, path) {
@@ -206,7 +252,8 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
   const result = { mode, memory, phases: {} };
   const faults = [];
   provider.requests.length = 0;
-  let trace, sampler;
+  const captures = new Map();
+  let trace;
   try {
     const page = await context.newPage();
     page.on('pageerror', (error) => faults.push(error.message));
@@ -223,47 +270,57 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
     });
     trace = await record(browser, memory);
     if (memory) {
-      sampler = sampleMemory(client);
+      result.storage = {
+        clock:
+          'Node monotonic milliseconds for samples and boundaries, trace microseconds for renderer dumps',
+        phases: {},
+      };
     }
-    await sampler?.sample();
-    for (const phase of ['initial', 'replacement']) {
-      const proof = await page.evaluate(
-        async ({ phase, options }) => {
-          performance.mark(phase + ':start');
-          if (phase === 'initial') {
-            return (await import('./client.mjs')).start(options);
-          }
-          return window.trial.replace();
-        },
-        { phase, options: { mode, limits, maxInstances } },
-      );
-      if (memory) {
-        await sampler.sample();
-        proof.gl = await page.evaluate(() => window.glStorage());
-        assert.ok((await trace.dump()).success);
+    function run(name, action) {
+      if (!memory) {
+        return action();
       }
-      result.phases[phase] = await examine(
-        page,
-        client,
-        proof,
-        host[phase],
-        memory ? null : path + '-' + phase + '.png',
-        maxInstances,
+      return measureMemory(page, client, trace, name, action).then(({ value, storage }) => {
+        result.storage.phases[name] = storage;
+        return value;
+      });
+    }
+    for (const phase of ['initial', 'replacement']) {
+      const proof = await run(phase, () =>
+        page.evaluate(
+          async ({ phase, options }) => {
+            performance.mark(phase + ':start');
+            if (phase === 'initial') {
+              return (await import('./client.mjs')).start(options);
+            }
+            return window.trial.replace();
+          },
+          { phase, options: { mode, limits, maxInstances } },
+        ),
+      );
+      const capture = async () => {
+        const png = await page.screenshot({
+          path: path + '-' + phase + '.png',
+          clip: { x: 0, y: 0, width: 1280, height: 720 },
+        });
+        captures.set(phase, png);
+      };
+      result.phases[phase] = await run(phase + 'Check', () =>
+        examine(page, client, proof, host[phase], memory ? null : capture, maxInstances),
       );
     }
-    result.revocation = await page.evaluate(
-      (id) => window.trial.revoke(id),
-      host.replacement.click.id,
+    result.revocation = await run('revokeAndDispose', () =>
+      page.evaluate((id) => window.trial.revoke(id), host.replacement.click.id),
     );
     assert.ok(result.revocation.cleared && !result.revocation.interrupted);
     assert.deepEqual(result.revocation.requests, [host.initial.root, host.replacement.root]);
-    await sampler?.sample();
-    result.storage = sampler?.stop();
-    sampler = null;
     const events = await trace.stop();
     trace = null;
     await writeFile(path + '.json.gz', gzipSync(JSON.stringify({ traceEvents: events })));
     result.requests = [...provider.requests];
+    // Offline reference only. Reopen a private copy of the root after the browser
+    // has finished and all process and transfer measurements are complete.
+    const { openPyramidPart } = await import('strategl/layout');
     const expected = [];
     for (const [phase, proof] of Object.entries(result.phases)) {
       const { root, start } = host[phase];
@@ -279,21 +336,36 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
       proof.marksUs = marks;
       proof.transferMs = (marks.received - marks.request) / 1000;
       proof.presentation = presentation(events, phase, proof.frameId);
+      const packet = provider.copyRoot(phase);
+      const part = openPyramidPart(packet, { kind: 'root', ref: root }, limits);
+      if (memory) {
+        const storage = result.storage.phases[phase];
+        storage.records = clientRecords(part, proof.stats.chunkUploads);
+        assert.equal(
+          storage.records.index.levels + storage.records.index.nodes + storage.records.index.leaves,
+          host[phase].sections.index.recordCount,
+        );
+        storage.payloadBytes = {
+          providerOriginals: provider.originals,
+          transferred: start.byteLength,
+          descriptor: start.byteLength - root.byteLength,
+          packet: root.byteLength,
+          sharedIndex: host[phase].sections.index.byteLength,
+        };
+      } else {
+        await checkScreenshot(page, captures.get(phase), proof, part);
+      }
     }
     assert.deepEqual(result.requests, expected);
     if (memory) {
-      const renderer = events.find((e) => e.name === 'initial:start')?.pid;
-      const peaks = events
-        .filter((e) => e.pid === renderer && e.args?.dumps?.process_totals)
-        .map((e) => parseInt(e.args.dumps.process_totals.peak_resident_set_size, 16));
-      result.storage.rendererPeakRssBytes = Math.max(...peaks);
-      assert.ok(result.storage.rendererPeakRssBytes > 0);
+      for (const [phase, storage] of Object.entries(result.storage.phases)) {
+        Object.assign(storage, memoryWindow(events, phase));
+      }
       assert.equal(result.revocation.disposed.bytes, 0);
     }
     assert.deepEqual(faults, []);
     return result;
   } finally {
-    sampler?.stop();
     await trace?.stop().catch(() => {});
     await context.close();
   }

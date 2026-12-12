@@ -1,7 +1,15 @@
 import { check, isPlainObject } from '../guards.js';
-import { overviewByteLength } from './overview-index.js';
+import type { Port } from './model.js';
+import { overviewByteLength, overviewLeafCount } from './overview-index.js';
 import { treeLevelCount, treeNodeCount } from './packed-tree.js';
-import type { PyramidLimits, PyramidRef, PyramidVersion } from './pyramid.js';
+import type {
+  PyramidEntry,
+  PyramidLimits,
+  PyramidObject,
+  PyramidRef,
+  PyramidSummary,
+  PyramidVersion,
+} from './pyramid.js';
 import { checkId, uint32 } from './validation.js';
 
 export const MAGIC = 0x50594c53;
@@ -82,6 +90,33 @@ export function checkBudget(ref: PyramidRef, limits: PyramidLimits, root: boolea
   }
 }
 
+/** Reject an impossible address even when the packet it names is still on the host. */
+function checkPyramidRef(ref: PyramidRef, limits: PyramidLimits, root: boolean): void {
+  checkBudget(ref, limits, root);
+  const words = new Set(keys.map((key) => ref.version[key]));
+  let dictionary = 0;
+  for (const word of words) {
+    dictionary += 4 + 2 * word.length;
+  }
+  // The logical ID and its "p:" fragment ID require two distinct strings.
+  // Each part has an entry, summary, fragment and at least a leaf, object or child.
+  const bytes =
+    align(DATA_START) +
+    align(Math.max(dictionary, 16)) +
+    sections.entries +
+    sections.summaries +
+    sections.fragments +
+    sections.leaves +
+    align(refBytes(ref.version)) +
+    overviewByteLength(1);
+  const records = 1 + tables.length + Math.max(words.size, 2) + 4 + REF_RECORDS + indexRecords(1);
+  // The final index ends in Uint32 references and has no trailing padding.
+  check(
+    ref.byteLength % 4 === 0 && ref.byteLength >= bytes && ref.recordCount >= records,
+    'Invalid pyramid reference size',
+  );
+}
+
 export function snapshotPyramidRef(
   value: PyramidRef,
   limits: PyramidLimits,
@@ -90,12 +125,10 @@ export function snapshotPyramidRef(
   const { partId, byteLength, recordCount } = value;
   const version = snapshotPyramidVersion(value.version);
   uint32(partId, 'partId');
-  check(
-    uint32(byteLength, 'byteLength') > 0 && uint32(recordCount, 'recordCount') > 0,
-    'Invalid pyramid ref',
-  );
+  uint32(byteLength, 'byteLength');
+  uint32(recordCount, 'recordCount');
   const ref = { version, partId, byteLength, recordCount };
-  checkBudget(ref, limits, root);
+  checkPyramidRef(ref, limits, root);
   return Object.freeze(ref);
 }
 
@@ -146,5 +179,151 @@ export function samePyramidValue(a: unknown, b: unknown): boolean {
         Object.hasOwn(b, key) &&
         samePyramidValue((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]),
     )
+  );
+}
+
+// Count all variable rows and UTF-16 code units first. The first allocation
+// sized like the packet is the final, independently transferable buffer.
+export class PyramidPlan {
+  readonly strings: Map<string, number> = new Map();
+  stringBytes: number = 0;
+  copies: number = 0;
+  readonly rows: Record<Table, number> = {
+    strings: 0,
+    entries: 0,
+    summaries: 0,
+    fragments: 0,
+    portals: 0,
+    points: 0,
+    leaves: 0,
+    grids: 0,
+    objects: 0,
+    attributes: 0,
+    ports: 0,
+    cells: 0,
+    runs: 0,
+    indexRef: REF_RECORDS,
+    index: 0,
+  };
+
+  constructor(version: PyramidVersion, worldPackId: string, summary: PyramidSummary) {
+    for (const key of keys) {
+      this.add(version[key]);
+    }
+    this.add(worldPackId);
+    this.summary(summary);
+  }
+
+  private add(value: string) {
+    if (!this.strings.has(value)) {
+      this.strings.set(value, ++this.rows.strings);
+      this.stringBytes += 4 + value.length * 2;
+    }
+  }
+
+  private ports(ports: readonly Port[]) {
+    this.rows.ports += ports.length;
+    for (const port of ports) {
+      this.add(port.id);
+    }
+  }
+
+  object(row: PyramidObject): void {
+    this.rows.objects++;
+    this.add(row.id);
+    this.add(row.containerId);
+    this.add(row.fragmentId);
+    if (row.landmarkKind !== undefined) {
+      this.add(row.landmarkKind);
+    }
+    this.ports(row.ports);
+    for (const name of Object.keys(row.attributes)) {
+      this.rows.attributes++;
+      this.add(name);
+      const value = row.attributes[name];
+      if (typeof value === 'string') {
+        this.add(value);
+      }
+    }
+  }
+
+  summary({ fragment, parentId, portalLink, leaf, peak, cells }: PyramidSummary): void {
+    this.rows.entries++;
+    this.rows.summaries++;
+    this.rows.fragments++;
+    if (parentId !== null) {
+      this.add(parentId);
+    }
+    this.add(fragment.fragmentId);
+    this.add(fragment.logicalContainerId);
+    this.add(fragment.spatialHostId);
+    if (fragment.ports) {
+      this.ports(fragment.ports);
+    }
+    if (portalLink) {
+      this.rows.portals++;
+      this.rows.points += portalLink.points.length;
+      this.add(portalLink.childId);
+      this.add(portalLink.parentId);
+    }
+    if (leaf) {
+      this.rows.leaves++;
+      if (leaf.grid) {
+        this.rows.grids++;
+      }
+      this.add(leaf.id);
+    }
+    if (peak) {
+      this.object(peak);
+    }
+    this.rows.cells += cells.length;
+    for (const { runs } of cells) {
+      this.rows.runs += runs.length / 6;
+      for (let i = 5; i < runs.length; i += 6) {
+        this.copies += runs[i]!;
+      }
+    }
+  }
+
+  measure(
+    version: PyramidVersion,
+    leaves: number,
+  ): { offsets: Record<Table, number>; byteLength: number; recordCount: number } {
+    const { rows, copies, stringBytes } = this;
+    rows.index = indexRecords(leaves);
+    const offsets = { ...rows };
+    let byteLength = DATA_START;
+    let recordCount = 1 + tables.length + copies;
+    for (const table of tables) {
+      offsets[table] = align(byteLength);
+      recordCount += rows[table];
+      byteLength =
+        offsets[table] +
+        (table === 'strings' ? stringBytes : tableBytes(table, rows[table], version, leaves));
+    }
+    return { offsets, byteLength, recordCount };
+  }
+}
+
+// A child's own summary is known verbatim. Account for it with the writer's
+// table plan. Only the mandatory rows of unseen descendants can be charged.
+export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
+  const { ref, summary, childCount } = child;
+  const plan = new PyramidPlan(ref.version, worldPackId, summary);
+  const exact = childCount ? 0 : summary.count;
+  plan.rows.entries += childCount;
+  plan.rows.summaries += childCount;
+  plan.rows.fragments += childCount;
+  if (exact) {
+    plan.object(summary.peak!);
+    plan.rows.objects += exact - 1;
+  }
+  const leaves = overviewLeafCount([summary], []) + childCount + exact;
+  const { recordCount, byteLength } = plan.measure(ref.version, leaves);
+  check(
+    ref.recordCount >= recordCount &&
+      ref.byteLength >= byteLength &&
+      (ref.byteLength - byteLength) % (childCount ? 4 : 8) === 0,
+    'Invalid pyramid child reference size',
   );
 }

@@ -29,18 +29,22 @@ interface Part {
   level: number;
   tileU: number;
   tileV: number;
+  /** Physical edges for partitioning, area and grid placement. */
   bounds: Bounds;
+  /** A packed ground edge can round outside its physical rectangle. */
+  cullingBounds?: Bounds;
   extent: number;
   exact: boolean;
 }
 
-function union(children: Part[]): Bounds {
+function union(children: Part[], culling = false): Bounds {
   let minU = Infinity;
   let minV = Infinity;
   let maxU = -Infinity;
   let maxV = -Infinity;
   let maxHeightZ = 0;
-  for (const { bounds } of children) {
+  for (const child of children) {
+    const bounds = culling ? (child.cullingBounds ?? child.bounds) : child.bounds;
     minU = Math.min(minU, bounds.minU);
     minV = Math.min(minV, bounds.minV);
     maxU = Math.max(maxU, bounds.maxU);
@@ -138,7 +142,7 @@ function subdivide(source: Source, owner: Part, rows: Row[]): void {
   checkDisjoint([...rows, ...descendants]);
 
   function branch(kind: 'group' | 'direct', items: Part[]): Part {
-    return {
+    const result: Part = {
       kind,
       fragmentIndex,
       children: items,
@@ -150,6 +154,10 @@ function subdivide(source: Source, owner: Part, rows: Row[]): void {
       extent: maxExtent(items, fragments),
       exact: false,
     };
+    if (items.some((item) => item.cullingBounds)) {
+      result.cullingBounds = union(items, true);
+    }
+    return result;
   }
   const group = (items: Part[]) => branch('group', items);
   const groupChildren = (items: Part[]) =>
@@ -242,6 +250,16 @@ export function buildSummaryTree(source: Source, direct: Row[][]): SummaryTree {
       bounds: fragment.bounds,
       exact: false,
     };
+    const { bounds, u, v, spanU, spanV } = fragment;
+    if (
+      bounds.minU !== u ||
+      bounds.minV !== v ||
+      bounds.maxU !== u + spanU ||
+      bounds.maxV !== v + spanV
+    ) {
+      part.cullingBounds = bounds;
+      part.bounds = { ...bounds, minU: u, minV: v, maxU: u + spanU, maxV: v + spanV };
+    }
     byId.set(fragment.logicalContainerId, part);
     return part;
   });

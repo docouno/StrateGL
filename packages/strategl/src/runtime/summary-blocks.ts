@@ -1,3 +1,4 @@
+import type { Point } from '../layout/model.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
 import type { Bounds } from '../layout/snapshot.js';
 import {
@@ -9,6 +10,7 @@ import {
 import { SUMMARY_TILE_SIZE } from '../layout/summary-partition.js';
 import { FAR_GRID_SIDE } from '../layout/summary-grid.js';
 import type { RenderChunk, VolumeTemplate } from '../render/backend.js';
+import { MAX_VOLUME_EXTENT } from '../render/limits.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { boxTemplate } from '../world/geometry.js';
 import { diffPage, makePage, volumeFor, type InstanceEdit, type Page } from './instances.js';
@@ -49,6 +51,7 @@ export interface BlockPage {
 }
 
 interface Tile extends BlockPage {
+  readonly anchor: Point;
   readonly batches: Readonly<Record<ViewMode, readonly Batch[]>>;
 }
 
@@ -60,6 +63,7 @@ function runSize(runs: Float64Array, i: number): number {
 function encodeBlocks(
   id: string,
   cells: readonly SummaryCell[],
+  anchor: Point,
   material: string,
   mode: ViewMode,
   promotable: boolean,
@@ -112,8 +116,8 @@ function encodeBlocks(
     const color = [0.42 + 0.13 * density, 0.44 + 0.07 * tone, 0.6 + 0.1 * density, 0];
     let row = 0;
     for (let i = 0; i < runs.length; i += RUN_STRIDE) {
-      const u = runs[i]!;
-      const v = runs[i + 1]!;
+      const u = runs[i]! - anchor.u;
+      const v = runs[i + 1]! - anchor.v;
       const spanU = runs[i + 2]!;
       const spanV = runs[i + 3]!;
       const step = runs[i + 4]!;
@@ -166,14 +170,18 @@ interface Group {
 function groupTiles(regions: readonly SummaryRegion[], mutable: boolean): Group[] {
   const matching = new Map<Float64Array, Group[]>();
   const groups: Group[] = [];
-  for (const [region, { cells }] of regions.entries()) {
+  for (const [region, { cells, bounds }] of regions.entries()) {
+    // A grid axis spans less than 2^36 units, so its 16-way split fits
+    // each far cell in 2^32 units. Avoid batching across a larger gap.
+    const farBatch =
+      Math.max(bounds.maxU - bounds.minU, bounds.maxV - bounds.minV) > MAX_VOLUME_EXTENT ? 1 : 64;
     const tiles = new Map<string, number[]>();
     for (const [index, cell] of cells.entries()) {
       if (mutable ? cell.far || cell.count : cell.blockCount) {
         // A far cell can cover many physical tiles. Batch its short, ordered
         // runs instead of creating one draw call per occupied cell.
         const key = cell.far
-          ? 'far:' + Math.floor(index / 64)
+          ? 'far:' + Math.floor(index / farBatch)
           : Math.floor(cell.v / SUMMARY_TILE_SIZE) + ':' + Math.floor(cell.u / SUMMARY_TILE_SIZE);
         const indices = tiles.get(key);
         if (indices) {
@@ -231,7 +239,6 @@ export function prepareBlocks(
     promotable: boolean,
     reusePlan?: Tile,
   ): Tile {
-    const { u, v } = region.fragment;
     const bounds: Bounds = {
       minU: Math.min(...cells.map((c) => c.bounds.minU)),
       minV: Math.min(...cells.map((c) => c.bounds.minV)),
@@ -240,15 +247,19 @@ export function prepareBlocks(
       maxV: Math.max(...cells.map((c) => c.bounds.maxV)),
       maxHeightZ: Math.max(...cells.map((c) => c.bounds.maxHeightZ)),
     };
+    // Runs are relative to the primary. Retain the same page-local offset
+    // when an editable grid changes its winner.
+    const { minU: originU, minV: originV } = bounds;
+    const anchor = { u: originU - region.fragment.u, v: originV - region.fragment.v };
     function create(mode: ViewMode): readonly Batch[] {
       const id = prefix + 'block:' + serial++;
-      const batches = encodeBlocks(id, cells, material, mode, promotable, mutable);
+      const batches = encodeBlocks(id, cells, anchor, material, mode, promotable, mutable);
       register(id, {
-        originU: u,
-        originV: v,
+        originU,
+        originV,
         geometryRevision,
         volumes: batches.map(({ copies, page }) => {
-          const volume = volumeFor(bounds, u, v, page, mode === 'plan');
+          const volume = volumeFor(bounds, originU, originV, page, mode === 'plan');
           return {
             ...volume,
             material,
@@ -262,6 +273,7 @@ export function prepareBlocks(
     const isometric = create('isometric');
     return {
       bounds,
+      anchor,
       plan: plan[0]!.page.id,
       isometric: isometric[0]!.page.id,
       batches: { plan, isometric },
@@ -323,7 +335,15 @@ export function prepareBlocks(
             continue;
           }
           touched.add(id);
-          const batches = encodeBlocks(id, next, material, mode, tile === binding.promoted, true);
+          const batches = encodeBlocks(
+            id,
+            next,
+            tile.anchor,
+            material,
+            mode,
+            tile === binding.promoted,
+            true,
+          );
           for (const [i, batch] of batches.entries()) {
             diffPage(
               updates,

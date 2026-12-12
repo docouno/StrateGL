@@ -2,7 +2,7 @@ import type { TargetIndex } from '../interaction/target-index.js';
 import { HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
 import type { SummaryTree } from '../layout/summary.js';
 import type { CameraView } from '../viewport/camera.js';
-import { partVisible, visibleExtent, type Selection } from './selector.js';
+import { visibleExtent, type Selection } from './selector.js';
 import { intersects } from './visibility.js';
 
 const DURATION = 180;
@@ -54,22 +54,13 @@ function refresh(
     const desired = goal.level[i]!;
     let state = old.level[i] || desired || SUMMARY;
     // The selector already proved visibility for every part in its cut.
-    // For an open primary the footprint can outlive its last visible child.
     if (!desired && !intersects(camera, part.bounds)) {
       i = part.end;
       continue;
     }
-    const primary = part.kind === 'primary';
-    if (
-      primary &&
-      state !== SUMMARY &&
-      desired <= SUMMARY &&
-      !visibleExtent(index, regions, i, camera)
-    ) {
+    // Both a field and a summary block can outlive the last visible child.
+    if (state !== SUMMARY && desired <= SUMMARY && !visibleExtent(index, regions, i, camera)) {
       state = SUMMARY;
-    } else if (!primary && !desired && !partVisible(index, regions, i, camera)) {
-      i = part.end;
-      continue;
     }
     level[i] = state;
     active.push(i);

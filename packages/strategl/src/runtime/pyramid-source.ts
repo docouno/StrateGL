@@ -36,8 +36,9 @@ export function captureSource(input: PyramidScene): RootRequest {
   const limits = snapshotPyramidLimits(input.limits);
   const source = input.source;
   const ref = snapshotPyramidRef(source.root, limits, true);
-  check(typeof source.loadChildren === 'function', 'Missing pyramid supplier');
-  return { limits, ref, read: source.loadChildren.bind(source) };
+  const read: unknown = Reflect.get(source, 'loadChildren');
+  check(typeof read === 'function', 'Missing pyramid supplier');
+  return { limits, ref, read: (read as PyramidSource['loadChildren']).bind(source) };
 }
 
 /** One operation per installation, even on an A → B → A switch. Detach

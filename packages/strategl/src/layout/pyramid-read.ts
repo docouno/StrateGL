@@ -443,7 +443,6 @@ class Reader {
       byteLength: this.u(at + 4),
       recordCount: this.u(at + 8),
     });
-    check(ref.byteLength > 0 && ref.recordCount > 0, 'Invalid pyramid child reference');
     checkBudget(ref, this.limits, false);
     const parentPartId = this.flag(at + 16) ? this.u(at + 12) : null;
     if (parentPartId === null) {

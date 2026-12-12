@@ -275,12 +275,10 @@ export function buildSummaries(
             shared,
           );
     grids[i] = grid;
-    const area =
-      part.kind === 'primary'
-        ? fragment.spanU * fragment.spanV
-        : (bounds.maxU - bounds.minU) * (bounds.maxV - bounds.minV);
+    const area = (bounds.maxU - bounds.minU) * (bounds.maxV - bounds.minV);
     regions[i] = {
       ...part,
+      bounds: part.cullingBounds ?? bounds,
       id: fragment.logicalContainerId,
       fragment,
       end,

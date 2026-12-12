@@ -294,6 +294,36 @@ it('counts local centers once and divides only area across clipped cells and chu
   expect(model.regions[0]!.cells[0]!.blockCount).toBe(2);
 });
 
+it('keeps the physical grid when packing widens a primary at the near threshold', () => {
+  const { scene } = layoutGraph(flat(3));
+  const positions = [
+    [3, 1],
+    [19, 1],
+    [20, 3],
+  ] as const;
+  function region(originU: number) {
+    const snapshot = packScene({
+      ...scene,
+      origin: { u: originU, v: 0 },
+      fragments: [{ ...scene.fragments[0]!, spanU: 128, spanV: 5 }],
+      placements: scene.placements.map((row, i) => ({
+        ...row,
+        u: positions[i]![0],
+        v: positions[i]![1],
+      })),
+    });
+    return summarize(snapshot, [7, 2, 4]).regions[0]!;
+  }
+  const aligned = region(2);
+  const widened = region(2 + 2 ** -23);
+  expect(widened.bounds.maxU).toBeGreaterThan(128);
+  expect(widened.bounds).toBe(widened.fragment.bounds);
+  expect(widened.density).toBe(3 / (128 * 5));
+  expect(widened.cells).toEqual(aligned.cells);
+  expect(widened.cells.every((cell) => !cell.far)).toBe(true);
+  expect(supports(widened, true)).toEqual(['19,1,1,1', '20,3,1,1']);
+});
+
 it('retains a tiny residual, re-elects a neighbor within one group and breaks zero ties by ID', () => {
   const snapshot = packScene(layoutGraph(flat(2, 2 ** 32)).scene);
   const tiny = 9.95e-8;
