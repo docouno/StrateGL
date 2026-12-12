@@ -71,6 +71,7 @@ const defaultName = 'Spatial graph';
 const LAZY_SCAN_ENTITY_LIMIT = 1024;
 const LAZY_SCAN_CHUNK_OVERHEAD = 16;
 const LAZY_SCAN_BUILD_FACTOR = 4;
+const MAX_ANNOUNCEMENT_PASSES = 8;
 let nextTreeId = 0;
 
 function createAccessibilityHandle(cleanup: () => void): AccessibilityHandle {
@@ -341,7 +342,13 @@ export function attachAccessibility(
   let activeSlotVisible = false;
   let activeDomDirty = false;
   let activeViewDirty = false;
-  let pendingAnnouncement: { focus: boolean; selection: FocusAnnouncementEvent | null } | undefined;
+  let pendingAnnouncement:
+    | {
+        focus: boolean;
+        selection: FocusAnnouncementEvent | null;
+        passes: number;
+      }
+    | undefined;
   let nextLiveSlot: 0 | 1 = 0;
   let pending: KeySelection | null = null;
   let disposed = false;
@@ -644,12 +651,12 @@ export function attachAccessibility(
       activeViewDirty ||= viewChanged;
       targets = nextTargets;
       pendingAnnouncement = undefined;
+      resetIntent();
       lives[0].textContent = '';
       lives[1].textContent = '';
     }
     if (sceneChanged || viewChanged || focusChanged) {
       focusedTarget = null;
-      resetIntent();
     }
     let previousIds: ReadonlySet<string> | null = null;
     let nextIds = selectedIds;
@@ -716,6 +723,8 @@ export function attachAccessibility(
         selectedIds = nextIds;
       }
       selection = nextSelection;
+    }
+    if (selectionChanged || focusChanged) {
       resetIntent();
     }
     activeDomDirty = false;
@@ -724,6 +733,14 @@ export function attachAccessibility(
     const retry = pendingAnnouncement;
     pendingAnnouncement = undefined;
     if (!notify || !surface.matches(':focus') || nextTargets === null) {
+      return;
+    }
+    const passes = retry?.passes ?? 0;
+    if (passes >= MAX_ANNOUNCEMENT_PASSES) {
+      // An oscillating host formatter must not block input or leave a stale
+      // message behind. The active item already reflects the latest state.
+      lives[0].textContent = '';
+      lives[1].textContent = '';
       return;
     }
     const selectionEvent = selectionChanged
@@ -752,12 +769,9 @@ export function attachAccessibility(
       }
     }
     if (!stillCurrent(nextFocus, nextSelection)) {
-      // The live region publishes both events together. Carry the entire
-      // message across a new focus or selection change. Reordering alone
-      // has no delta and must not keep scheduling its own retries.
-      if (focusUpdated || selectionEvent) {
-        pendingAnnouncement = { focus: announceFocus, selection: event };
-      }
+      // Keep the entire message until both formatters see the same state.
+      // Sorting a controlled selection has no membership delta of its own.
+      pendingAnnouncement = { focus: announceFocus, selection: event, passes: passes + 1 };
     } else if (messages.length > 0) {
       publishLive(messages.join(' '));
     }

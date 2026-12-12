@@ -530,10 +530,8 @@ for (const action of ['setFocus', 'sync'] as const) {
   });
 }
 
-for (const source of ['select', 'focus'] as const) {
-  test(`announces a peak toggle when the ${source} formatter normalizes selection order`, async ({
-    page,
-  }) => {
+for (const source of ['select', 'focus', 'sort before focus', 'both formatters'] as const) {
+  test(`announces a peak toggle through selection normalization in ${source}`, async ({ page }) => {
     await runtimePage(page);
     await page.evaluate(
       ({ graph, source }) => {
@@ -543,24 +541,35 @@ for (const source of ['select', 'focus'] as const) {
           summaryRegions: ['A', 'B'],
           viewMode: 'plan',
           interaction: {
-            selection: ['n0', 'n2', 'n3'],
+            selection: source === 'both formatters' ? ['n0', 'n3', 'n2'] : ['n0', 'n2', 'n3'],
             onSelectionChange: ({ next }) => engine.interaction.sync({ selection: next }),
           },
           accessibility: {
             formatAnnouncement(event) {
+              const { interaction } = engine;
+              if (event.type === 'focus' && event.target.selected && source === 'both formatters') {
+                interaction.sync({
+                  selection: ['n0', ...interaction.selection.filter((id) => id !== 'n0')],
+                });
+              }
+              const sortOn = source === 'sort before focus' ? 'select' : source;
               if (
-                event.type === source &&
+                event.type === sortOn &&
                 event.target.selected &&
-                engine.interaction.selection[0] !== 'n0'
+                interaction.selection[0] !== 'n0'
               ) {
-                engine.interaction.sync({ selection: ['n0', 'n2', 'n3'] });
+                interaction.sync({ selection: ['n0', 'n2', 'n3'] });
                 return 'stale';
               }
               if (event.type !== 'select' || event.target.kind !== 'node') {
                 return '';
               }
-              if (source === 'focus' && event.selected) {
-                engine.interaction.setFocus(event.target.id);
+              if (source !== 'select' && event.selected) {
+                if (source === 'both formatters' && interaction.focusedId === event.target.id) {
+                  interaction.sync({ selection: [...interaction.selection].sort() });
+                } else {
+                  interaction.setFocus(event.target.id);
+                }
               }
               return (
                 (event.selected ? 'Selected ' : 'Deselected ') +
@@ -590,7 +599,7 @@ for (const source of ['select', 'focus'] as const) {
     }
     await toggle();
     expect(await state(page)).toMatchObject({
-      selection: ['n2', 'n3'],
+      selection: source === 'both formatters' ? ['n3', 'n2'] : ['n2', 'n3'],
       active: { selected: 'false' },
       live: 'Deselected n0 in A',
     });
@@ -603,6 +612,86 @@ for (const source of ['select', 'focus'] as const) {
     });
   });
 }
+
+test('preserves Enter intent when describing the new focus redirects it', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate((graph) => {
+    const { layout, mount } = window.runtimeLab;
+    const engine = mount({
+      scene: layout.packScene(layout.layoutGraph(graph).scene),
+      viewMode: 'plan',
+      summaryRegions: ['A', 'B'],
+      interaction: {
+        selection: ['n0', 'n12'],
+        onSelectionChange: ({ next }) => {
+          engine.interaction.sync({ selection: next });
+          engine.interaction.setFocus('A');
+        },
+      },
+      accessibility: {
+        describeTarget(target) {
+          if (target.id === 'A') {
+            engine.interaction.setFocus('n0');
+          }
+          return target.id;
+        },
+      },
+    });
+    engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+  }, summaryGraph());
+  await rendered(page);
+  await page.getByRole('application').focus();
+  await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('n0'));
+  await page.keyboard.press('Enter');
+  expect(await state(page)).toMatchObject({
+    selection: ['n0'],
+    focusedId: 'n0',
+    active: { selected: 'true' },
+    live: 'Selected n0. 1 item selected.',
+  });
+});
+
+test('stops an oscillating formatter without leaving stale speech or blocking input', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const calls = await page.evaluateHandle((graph) => {
+    const { layout, mount } = window.runtimeLab;
+    let attempts = 0;
+    const engine = mount({
+      scene: layout.packScene(layout.layoutGraph(graph).scene),
+      viewMode: 'plan',
+      summaryRegions: ['A', 'B'],
+      interaction: {
+        selection: ['n0', 'n12'],
+        onSelectionChange: ({ next }) => engine.interaction.sync({ selection: next }),
+      },
+      accessibility: {
+        formatAnnouncement(event) {
+          if (event.type !== 'select') {
+            return '';
+          }
+          if (event.selected && event.selectionCount === 2 && ++attempts <= 32) {
+            engine.interaction.sync({ selection: [...engine.interaction.selection].reverse() });
+          }
+          return event.selected ? 'Selected' : 'Deselected';
+        },
+      },
+    });
+    engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+    return () => attempts;
+  }, summaryGraph());
+  await rendered(page);
+  await page.getByRole('application').focus();
+  await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('n0'));
+  await page.keyboard.press('Shift+Enter');
+  expect((await state(page)).live).toBe('Deselected');
+  await page.keyboard.press('Shift+Enter');
+  expect(await calls.evaluate((read) => read())).toBeLessThan(32);
+  expect(await state(page)).toMatchObject({ active: { selected: 'true' }, live: '' });
+  await page.keyboard.press('Enter');
+  expect(await state(page)).toMatchObject({ selection: ['n0'], live: 'Selected' });
+});
 
 for (const callback of ['describeTarget', 'focus', 'select'] as const) {
   test(`announces the reparented peak after sync in ${callback}`, async ({ page }) => {
