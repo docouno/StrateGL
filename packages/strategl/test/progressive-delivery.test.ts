@@ -128,7 +128,7 @@ it('delivers an empty primary, a mixed tree with exact ports, and an offset wide
     containerId: 'R',
     heightEnvelope: 1 + i / 128,
     attributes: { metric: i / 300 },
-    footprint: i % 11 ? [1, 1] : [3, 1],
+    footprint: [i % 11 ? 1 : 3, 1] as const,
   }));
   compare({ ...base, nodes, containers });
 });

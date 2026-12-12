@@ -23,7 +23,7 @@ function message(error: unknown): string {
 export class Opening {
   readonly installation = Object.freeze({}) as GraphInstallation;
   readonly version: GraphVersion;
-  readonly work = new AbortController();
+  readonly work: AbortController = new AbortController();
   private execution: Update['execution'];
   private completed = false;
   private source: GraphSource | undefined;
