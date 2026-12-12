@@ -423,6 +423,7 @@ export function createInteractionControllerWithLifetime(
     event: Event,
     requiresPresentation = false,
     onStale?: (event: Event) => void,
+    onCancel?: (event: Event) => void,
   ): void {
     const targetIndex = index;
     const scene = generation;
@@ -430,7 +431,9 @@ export function createInteractionControllerWithLifetime(
       if (scene !== generation || targetIndex !== index) {
         return;
       }
-      if (requiresPresentation && !isHitCurrent()) {
+      if (drainFailed) {
+        onCancel?.(event);
+      } else if (requiresPresentation && !isHitCurrent()) {
         onStale?.(event);
       } else {
         callback(event);
@@ -448,7 +451,6 @@ export function createInteractionControllerWithLifetime(
       if (!drainFailed) {
         drainFailed = true;
         drainError = error;
-        eventQueue.length = 0;
       }
     }
   }
@@ -512,6 +514,11 @@ export function createInteractionControllerWithLifetime(
         }
       }
       if (drainFailed) {
+        // Release undelivered proposals without calling any host handlers.
+        // The next pointer move must be able to propose the same target.
+        while (head < eventQueue.length) {
+          eventQueue[head++]!();
+        }
         throw drainError;
       }
     } finally {
@@ -729,6 +736,7 @@ export function createInteractionControllerWithLifetime(
         { previousId, previous, next, hit, source },
         hit !== null,
         recoverHover,
+        hoverControlled && source === 'pointer' ? onStaleHover : undefined,
       );
     }
     drain();
@@ -822,6 +830,7 @@ export function createInteractionControllerWithLifetime(
           },
           frame.hit !== null && frame.hit !== undefined,
           recoverHover,
+          hoverControlled && frame.hit !== undefined ? onStaleHover : undefined,
         );
       }
     },

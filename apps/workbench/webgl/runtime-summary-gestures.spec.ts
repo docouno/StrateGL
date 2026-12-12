@@ -346,6 +346,36 @@ for (const controlled of [true, false]) {
   });
 }
 
+test('retries an undelivered hover on the next move after a focus observer throws', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await summaryPage(page, { pitch: 12, center: 'n3', controlled: true });
+  await page.mouse.move(320, 210);
+  await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    engine.interaction.sync({ hover: 'n3' });
+    engine.interaction.setFocus('n3');
+    window.summaryLab.events.hover.length = 0;
+    window.summaryLab.observeFocus = () => {
+      delete window.summaryLab.observeFocus;
+      throw new Error('one-off observer failure');
+    };
+  });
+  const notifications = () => page.evaluate(() => window.summaryLab.events.hover);
+  await showPitch(page, 5, 'n3');
+  await expect.poll(() => errors).toEqual(['one-off observer failure']);
+  expect(await notifications()).toEqual([]);
+  await page.mouse.move(321, 210);
+  expect(await notifications()).toMatchObject([
+    { previousId: 'n3', next: { id: 'A' }, hit: { kind: 'container', id: 'A' }, source: 'pointer' },
+  ]);
+  await page.mouse.move(322, 210);
+  await showPitch(page, 4.7, 'n3');
+  expect(await notifications()).toHaveLength(1);
+});
+
 test('drops the pending hover notification when the focus observer disposes the engine', async ({
   page,
 }) => {
