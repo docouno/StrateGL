@@ -6,7 +6,7 @@ import type { PreviewMask } from '../runtime/previews.js';
 import type { RegionView } from '../runtime/region-view.js';
 import type { SceneBinding } from '../runtime/scene.js';
 import type { AssemblyDetail } from '../world/types.js';
-import { measureLabel, type LabelMetrics } from './font.js';
+import { measureLabel, writeGlyphs, type Glyph, type LabelMetrics } from './font.js';
 import { createGrid } from './grid.js';
 import { createOcclusion, type Band } from './occlusion.js';
 import { bindOwners, type MapLabel, type Owner, type Owners, type Position } from './owners.js';
@@ -96,12 +96,14 @@ export function prepareLabels(
     screenCount: 0,
   };
   const band: Band = { x: 0, y: 0, ux: 0, uy: 0, vx: 0, vy: 0 };
+  const glyphs: Glyph[] = [];
   let shown: Accepted[] = [];
   for (const owner of binding.owners) {
     if (owner.shown) {
       shown.push({ owner, position: owner.shown });
     }
   }
+  let shownCount = shown.length;
   let pending: Accepted[] = [];
   let count = 0;
   let left = 0,
@@ -187,7 +189,7 @@ export function prepareLabels(
     const { x, y } = owner;
     const flat = pos === 'ground';
     let row = flat ? batches.groundCount : batches.screenCount;
-    const end = row + metrics.glyphs.length + (flat ? 0 : 2);
+    const end = row + metrics.count + (flat ? 0 : 2);
     let centerY = y;
     let data: Float32Array;
     if (flat) {
@@ -204,7 +206,9 @@ export function prepareLabels(
       quad(data, row++, x - 4, edge, 8, 0, 0, sign * 12, 2);
       quad(data, row++, left, y0, right - left, 0, 0, y1 - y0, 1);
     }
-    for (const g of metrics.glyphs) {
+    writeGlyphs(metrics, glyphs);
+    for (let i = 0; i < metrics.count; i++) {
+      const g = glyphs[i]!;
       const w = g.right - g.left;
       const h = g.bottom - g.top;
       quad(
@@ -237,6 +241,10 @@ export function prepareLabels(
       width = camera.widthCss;
       height = camera.heightCss;
       count = batches.groundCount = batches.screenCount = 0;
+      // An adaptive view has only screen labels (pointer, plaque and ink).
+      if (budget < (view ? 3 : 1)) {
+        return batches;
+      }
       grid.reset(width, height);
       for (let i = 0; i < previews.maskCount; i++) {
         const m = previews.masks[i]!;
@@ -254,7 +262,7 @@ export function prepareLabels(
             owner.metrics = measureLabel(text) ?? null;
           }
           const metrics = owner.metrics;
-          if (!metrics || metrics.glyphs.length > budget) {
+          if (!metrics || metrics.count > budget) {
             continue;
           }
           const em = kind === 'container' ? 18 : 16;
@@ -272,7 +280,7 @@ export function prepareLabels(
             }
           }
           if (!position) {
-            if (metrics.glyphs.length + 2 > budget) {
+            if (metrics.count + 2 > budget) {
               continue;
             }
             const first = owner.shown === 'below' ? 'below' : 'above';
@@ -289,9 +297,9 @@ export function prepareLabels(
           if (count && area > quota * (owner.shown ? 1 : 0.98)) {
             break;
           }
-          budget -= metrics.glyphs.length + (position === 'ground' ? 0 : 2);
+          budget -= metrics.count + (position === 'ground' ? 0 : 2);
           emit(owner, metrics, position);
-          if (!budget) {
+          if (budget < (view ? 3 : 1)) {
             break;
           }
         }
@@ -303,12 +311,13 @@ export function prepareLabels(
       return batches;
     },
     commit() {
-      for (const entry of shown) {
-        entry.owner.shown = undefined;
+      for (let i = 0; i < shownCount; i++) {
+        shown[i]!.owner.shown = undefined;
       }
-      pending.length = count;
-      for (const entry of pending) {
-        entry.owner.shown = entry.position;
+      shownCount = count;
+      for (let i = 0; i < count; i++) {
+        const { owner, position } = pending[i]!;
+        owner.shown = position;
       }
       const old = shown;
       shown = pending;

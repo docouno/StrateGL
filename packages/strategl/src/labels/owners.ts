@@ -2,8 +2,8 @@ import { check, isPlainObject } from '../guards.js';
 import type { TargetIndex } from '../interaction/target-index.js';
 import type { PathSpanColumns } from '../layout/columns.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
-import { cellAt } from '../layout/grid.js';
-import { forEachRow } from '../layout/validation.js';
+import { boundary, cellAt } from '../layout/grid.js';
+import { forEachRow, unique } from '../layout/validation.js';
 import { INSTANCE_STRIDE } from '../render/descriptors.js';
 import type { ObjectEntry } from '../runtime/instances.js';
 import type { RegionView } from '../runtime/region-view.js';
@@ -48,32 +48,51 @@ interface Anchor {
   dv: number;
 }
 
+function anchorCell(base: number, offset: number, origin: number): number {
+  const cell = cellAt(base + offset, origin);
+  // Adding a half slot at a large origin can round up to the next seam.
+  // Compare the residual in local coordinates. Exact seams belong on the right.
+  return boundary(origin, cell) - base > offset ? cell - 1 : cell;
+}
+
+function continues(spans: PathSpanColumns, a: number, b: number): boolean {
+  const { startU, startV, endU, endV } = spans;
+  return (
+    Math.sign(endU[a]! - startU[a]!) === Math.sign(endU[b]! - startU[b]!) &&
+    Math.sign(endV[a]! - startV[a]!) === Math.sign(endV[b]! - startV[b]!)
+  );
+}
+
 // Merge only forward continuations. Compare canonical endpoints, so reversing
 // a path or cutting it at a chunk seam cannot move its single anchor.
 export function longestRun(spans: PathSpanColumns, index: number): Anchor {
+  const first = spans.offsets[index]!;
   const end = spans.offsets[index + 1]!;
+  check(end > first, 'Empty corridor');
+  // Start a closed path at a turn, even if its first point splits a run.
+  let start = first;
+  if (spans.startU[first] === spans.endU[end - 1] && spans.startV[first] === spans.endV[end - 1]) {
+    while (start + 1 < end && continues(spans, start, end - 1)) {
+      start++;
+    }
+  }
+  const count = end - first;
+  const row = (i: number) => (i < end ? i : i - count);
   let length = 0;
   let u = 0;
   let v = 0;
   let du = 0;
   let dv = 0;
-  for (let i = spans.offsets[index]!; i < end;) {
-    const startU = spans.startU[i]!;
-    const startV = spans.startV[i]!;
-    let endU = spans.endU[i]!;
-    let endV = spans.endV[i]!;
-    const stepU = Math.sign(endU - startU);
-    const stepV = Math.sign(endV - startV);
-    i++;
-    while (
-      i < end &&
-      Math.sign(spans.endU[i]! - endU) === stepU &&
-      Math.sign(spans.endV[i]! - endV) === stepV
-    ) {
-      endU = spans.endU[i]!;
-      endV = spans.endV[i]!;
+  for (let i = start; i < start + count;) {
+    const from = row(i++);
+    while (i < start + count && continues(spans, from, row(i))) {
       i++;
     }
+    const to = row(i - 1);
+    const startU = spans.startU[from]!;
+    const startV = spans.startV[from]!;
+    const endU = spans.endU[to]!;
+    const endV = spans.endV[to]!;
     const a = Math.min(startU, endU);
     const b = Math.min(startV, endV);
     const w = Math.abs(endU - startU);
@@ -133,7 +152,11 @@ export function bindOwners(
   const pages = new Map<number, number[]>();
   const corridors = new Map<string, number>();
   if (labels.some((l) => l.kind === 'corridor')) {
-    snapshot.corridorIds.forEach((id, i) => corridors.set(id, i));
+    const ids = snapshot.corridorIds;
+    for (let i = 0; i < ids.length; i++) {
+      check(Object.hasOwn(ids, i), 'Missing corridor ID');
+      unique(corridors, ids[i]!, i, 'corridor ID');
+    }
   }
 
   function add(page: number, rank: number): void {
@@ -191,8 +214,8 @@ export function bindOwners(
         owner = { ...base, ...longestRun(snapshot.corridorSpans, path) };
       }
       if (!overview) {
-        const a = cellAt(owner.u + owner.du, snapshot.origin.u);
-        const b = cellAt(owner.v + owner.dv, snapshot.origin.v);
+        const a = anchorCell(owner.u, owner.du, snapshot.origin.u);
+        const b = anchorCell(owner.v, owner.dv, snapshot.origin.v);
         let column = ground.get(a);
         if (!column) {
           column = new Map<number, number[]>();

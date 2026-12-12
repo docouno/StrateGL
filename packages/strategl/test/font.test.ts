@@ -7,6 +7,8 @@ import {
   FONT_WIDTH,
   fontPixels,
   measureLabel,
+  writeGlyphs,
+  type Glyph,
 } from '../src/labels/font.js';
 
 it('decodes the linear MSDF once and only when requested', () => {
@@ -39,11 +41,13 @@ it('bounds every printable ASCII glyph and keeps texel padding between all UV re
   }
   const text = Array.from({ length: 95 }, (_, i) => String.fromCharCode(i + 32)).join('');
   const m = measureLabel(text)!;
-  expect(m.glyphs).toHaveLength(94);
+  const glyphs: Glyph[] = [];
+  writeGlyphs(m, glyphs);
+  expect(glyphs).toHaveLength(94);
   expect(m.left).toBeCloseTo(-m.right);
   expect(m.top).toBe(-m.bottom);
   let minGap = Infinity;
-  for (const [i, g] of m.glyphs.entries()) {
+  for (const [i, g] of glyphs.entries()) {
     expect(g.left).toBeGreaterThanOrEqual(m.left);
     expect(g.right).toBeLessThanOrEqual(m.right);
     expect(g.top).toBeGreaterThanOrEqual(m.top);
@@ -57,7 +61,7 @@ it('bounds every printable ASCII glyph and keeps texel padding between all UV re
     expect((g.right - g.left) * 24).toBeCloseTo((g.u1 - g.u0) * FONT_WIDTH, 4);
     expect((g.bottom - g.top) * 24).toBeCloseTo((g.v1 - g.v0) * FONT_HEIGHT, 4);
     for (let j = 0; j < i; j++) {
-      const other = m.glyphs[j]!;
+      const other = glyphs[j]!;
       const gap = Math.max(
         (g.u0 - other.u1) * FONT_WIDTH,
         (other.u0 - g.u1) * FONT_WIDTH,
@@ -74,19 +78,26 @@ it('uses GPOS kerning, preserves outer spaces and includes the field overhang', 
   const av = measureLabel('AV')!;
   expect(av.right - av.left).toBeCloseTo(0.13933333 + 0.639 - 0.04 + 0.7375, 6);
   const padded = measureLabel(' AV ')!;
-  expect(padded.glyphs).toHaveLength(2);
+  expect(padded.count).toBe(2);
   expect(padded.right - padded.left).toBeCloseTo(0.26 + 0.639 - 0.04 + 0.6 + 0.26, 6);
   const spaced = measureLabel('A V')!;
-  expect(spaced.glyphs).toHaveLength(2);
+  expect(spaced.count).toBe(2);
   expect(spaced.right - av.right).toBeCloseTo((0.26 + 0.04) / 2, 6);
   const descender = measureLabel('g')!;
   expect(descender.bottom).toBe(av.bottom);
-  expect(descender.glyphs[0]!.bottom).toBeGreaterThan(av.glyphs[0]!.bottom);
+  const glyphs: Glyph[] = [];
+  writeGlyphs(av, glyphs);
+  const a = glyphs[0]!;
+  const bottom = a.bottom;
+  writeGlyphs(descender, glyphs);
+  expect(glyphs[0]).toBe(a);
+  expect(a.bottom).toBeGreaterThan(bottom);
+  expect(glyphs).toHaveLength(2);
 });
 
 it('omits unsupported strings as a whole and preserves long lines', () => {
   for (const text of ['', '  ', 'a\tb', 'a\n', 'x\x7f', 'naïve', 'e\u0301', 'A🌍B']) {
     expect(measureLabel(text)).toBeUndefined();
   }
-  expect(measureLabel('abc '.repeat(1000))!.glyphs).toHaveLength(3000);
+  expect(measureLabel('abc '.repeat(1000))!.count).toBe(3000);
 });

@@ -110,6 +110,97 @@ it('chooses a single canonical run at bends and seams without merging a reversal
   }
 });
 
+it('merges a straight run split across the closure of a path', () => {
+  const ring = [
+    [5, 0],
+    [10, 0],
+    [10, 3],
+    [4, 3],
+    [4, 4],
+    [0, 4],
+    [0, 0],
+  ].map(([u, v]) => ({ u: u!, v: v! }));
+  for (let i = 0; i < ring.length; i++) {
+    const loop = [...ring.slice(i), ...ring.slice(0, i + 1)];
+    for (const points of [loop, loop.slice().reverse()]) {
+      const snapshot = packScene({ ...input, corridors: [{ id: 'c', points }] });
+      expect(longestRun(snapshot.corridorSpans, 0)).toEqual({ u: 0, v: 0, du: 5, dv: 0 });
+    }
+  }
+});
+
+it('rejects ambiguous corridor identities in received snapshots', () => {
+  const snapshot = packScene({
+    ...input,
+    corridors: [
+      { id: 'same', points: path },
+      { id: 'other', points: path.slice(0, 2) },
+    ],
+  });
+  for (const corridorIds of [['same', 'same'], ['same', ''], new Array<string>(2)]) {
+    const received = { ...snapshot, corridorIds };
+    expect(() =>
+      prepareLabels([road], prepareScene(received, world, 'map'), buildTargetIndex(received)),
+    ).toThrow(/corridor ID/);
+  }
+});
+
+it('keeps ground and title anchors inside their last cell at large origins', () => {
+  for (const mode of ['plan', 'isometric'] as const) {
+    for (const vertical of [false, true]) {
+      for (const base of [0, 2 ** 52]) {
+        const point = (along: number) =>
+          vertical ? { u: 0, v: base + along } : { u: base + along, v: 0 };
+        const snapshot = packScene({
+          origin: point(0),
+          containers: input.containers,
+          fragments: [
+            {
+              fragmentId: 'P',
+              logicalContainerId: 'P',
+              spatialHostId: 'P',
+              role: 'primary',
+              ...point(15),
+              spanU: 1,
+              spanV: 1,
+            },
+          ],
+          nodes: [],
+          landmarks: [],
+          placements: [],
+          edges: [],
+          routes: [],
+          corridors: [{ id: 'same', points: [point(15), point(16)] }],
+        });
+        expect(snapshot.chunks).toHaveLength(1);
+        const binding = prepareScene(snapshot, world, 'map');
+        const index = buildTargetIndex(snapshot);
+        const camera = createViewportCamera({
+          mode,
+          centerU: point(15).u,
+          centerV: point(15).v,
+          zoom: mode === 'plan' ? 128 : 256,
+          widthCss: 640,
+          heightCss: 420,
+        });
+        for (const name of [road, { ...road, kind: 'container' as const, id: 'P' }]) {
+          const labels = prepareLabels([name], binding, index)!;
+          const batch = labels.prepare(
+            { visitPages() {} },
+            { camera, background: [0, 0, 0, 1], chunks: [] },
+            { masks: [], maskCount: 0 },
+            [0],
+            'full',
+            undefined,
+            Infinity,
+          );
+          expect([batch.groundCount, batch.screenCount]).toEqual(name === road ? [3, 0] : [0, 5]);
+        }
+      }
+    }
+  }
+});
+
 it('uses the last successful placement for entry and return thresholds', () => {
   const camera = createViewportCamera({
     mode: 'plan',
@@ -237,6 +328,29 @@ it('never promotes a technical group or a summary peak to a named target', () =>
     active: Array.from(level.keys()),
     requiredInstances: null,
   });
+  const hidden = prepareLabels(
+    labels.map((l) => ({ ...l, text: 'W'.repeat(512) })),
+    scene,
+    index,
+  )!;
+  const frame = { camera, background: [0, 0, 0, 1] as const, chunks: [] };
+  for (const budget of [0, 2, 10000]) {
+    const batch = hidden.prepare(
+      { visitPages() {} },
+      frame,
+      { masks: [], maskCount: 0 },
+      [],
+      'full',
+      view,
+      budget,
+    );
+    expect(batch.groundCount + batch.screenCount).toBe(0);
+    if (budget < 3) {
+      expect(hidden.owners.every((o) => o.metrics === undefined)).toBe(true);
+    }
+  }
+  expect(hidden.owners.some((o) => o.metrics?.count === 512)).toBe(true);
+  expect(hidden.owners.some((o) => o.metrics && 'glyphs' in o.metrics)).toBe(false);
   binding.collect(camera, [], 'full', view);
   const ids = binding.visible.map((rank) => binding.owners[rank]!.label.id);
   const exact = leaves

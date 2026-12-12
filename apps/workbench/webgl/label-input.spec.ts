@@ -201,6 +201,75 @@ test('rejects stale reads when label getters replace the scene or text, or dispo
   });
 });
 
+test('checks for reentrant changes through the last snapshot read', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  const result = await page.evaluate(() => {
+    const { layout, mount, scene } = window.runtimeLab;
+    const node = { kind: 'node', id: 'test-0', text: 'Gate', priority: 1 } as const;
+    const street = { kind: 'corridor', id: 'road', text: 'Way', priority: 2 } as const;
+    const packed = layout.packScene({
+      ...scene(),
+      corridors: [
+        {
+          id: 'road',
+          points: [
+            { u: 0, v: 0 },
+            { u: 15, v: 0 },
+          ],
+        },
+      ],
+    });
+    const second = layout.packScene(scene(0, 2, 1));
+    let nested: (() => void) | undefined;
+    const first = {
+      ...packed,
+      get corridorIds() {
+        const change = nested;
+        nested = undefined;
+        change?.();
+        return packed.corridorIds;
+      },
+    };
+    const engine = mount({ scene: first });
+    function attempt(change: () => void) {
+      try {
+        change();
+        return false;
+      } catch (error) {
+        return error instanceof Error && error.message === 'Scene changed during preparation';
+      }
+    }
+    const cleared = attempt(() =>
+      engine.setScene(second, {
+        get labels() {
+          engine.setLabels([node]);
+          engine.setLabels([]);
+          return [node];
+        },
+      }),
+    );
+    nested = () => engine.setScene(second);
+    const replaced = attempt(() => engine.setLabels([street]));
+    const minU = engine.interaction.getTarget(node.id)!.bounds.minU;
+    nested = () => engine.setLabels([node]);
+    const renamed = attempt(() => engine.setScene(first, { labels: [street] }));
+    const retained = engine.interaction.getTarget(node.id)!.bounds.minU;
+    engine.setScene(first);
+    nested = () => engine.dispose();
+    const disposed = attempt(() => engine.setLabels([street]));
+    return { cleared, replaced, minU, renamed, retained, disposed, state: engine.getStats().state };
+  });
+  expect(result).toEqual({
+    cleared: true,
+    replaced: true,
+    minU: 2,
+    renamed: true,
+    retained: 2,
+    disposed: true,
+    state: 'disposed',
+  });
+});
+
 for (const noFloat of [false, true]) {
   test(`restores only current text after losing the ${noFloat ? 'RGBA8' : 'float'} target before commit`, async ({
     page,

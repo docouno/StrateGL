@@ -268,6 +268,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
   let generation = 0;
+  // Host getters can replace the scene or set and clear names while we read
+  // a snapshot. Count successful publications, including a return to empty.
+  let sceneRevision = 0;
   let pressed: PressGeometry | undefined;
   let debug: DebugFlags = {};
   let dpr = view.devicePixelRatio || 1;
@@ -783,13 +786,21 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function replaceLabels(current: SceneBinding, names: readonly MapLabel[]): void {
+  function checkRevision(before: number): void {
+    check(!disposed && before === sceneRevision, 'Scene changed during preparation');
+  }
+
+  function replaceLabels(current: SceneBinding, names: readonly MapLabel[], before: number): void {
+    checkRevision(before);
     if (!names.length && !labels) {
       return;
     }
     const index = getControllerTargetIndex(controller!)!;
     assertAttached(index);
-    labels = prepareLabels(names, current, index, labels);
+    const next = prepareLabels(names, current, index, labels);
+    checkRevision(before);
+    labels = next;
+    sceneRevision++;
     invalidate();
   }
 
@@ -798,8 +809,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     next: SceneBinding,
     changingPack: boolean,
     names: readonly MapLabel[],
+    before: number,
   ): void {
-    check(scene === previous, 'Scene changed during preparation');
+    checkRevision(before);
     const replacingSnapshot = previous.snapshot !== next.snapshot;
     const targets = replacingSnapshot
       ? buildTargetIndex(next.snapshot)
@@ -815,7 +827,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       debug,
       !!next.lod,
     );
-    check(scene === previous, 'Scene changed during preparation');
+    checkRevision(before);
     const replacingRegions = !!previous.lod !== !!next.lod;
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
@@ -825,6 +837,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       scene = next;
       labels = nextLabels;
+      sceneRevision++;
       lodFrame = undefined;
       if (changingPack) {
         preservePress(previous);
@@ -973,24 +986,22 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setScene(next, sceneOptions) {
       const { scene: current } = active();
-      const before = labels;
+      const before = sceneRevision;
       const names = sceneLabels(sceneOptions);
       const style = readSceneStyle(sceneOptions?.containerAccents, sceneOptions?.lod);
-      check(scene === current && labels === before, 'Scene changed during preparation');
       if (next === current.snapshot && sameStyle(current, style)) {
-        replaceLabels(current, names);
+        replaceLabels(current, names, before);
         return;
       }
+      checkRevision(before);
       check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
       const prepared = prepareScene(next, current.world, 'scene:' + ++generation, style);
-      publishScene(current, prepared, false, names);
+      publishScene(current, prepared, false, names, before);
     },
     setLabels(input) {
       const { scene: current } = active();
-      const before = labels;
-      const names = copyLabels(input);
-      check(scene === current && labels === before, 'Scene changed during preparation');
-      replaceLabels(current, names);
+      const before = sceneRevision;
+      replaceLabels(current, copyLabels(input), before);
     },
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();
@@ -1029,6 +1040,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setWorldPack(pack) {
       const { scene: current } = active();
+      const before = sceneRevision;
       const world = compileWorldPack(pack);
       publishScene(
         current,
@@ -1038,6 +1050,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }),
         true,
         labels?.labels ?? [],
+        before,
       );
     },
     setViewMode(mode) {
