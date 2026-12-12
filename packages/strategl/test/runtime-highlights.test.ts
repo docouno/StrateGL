@@ -149,7 +149,7 @@ function lodHighlights(snapshot: SceneSnapshot) {
   function cost(id: string, detail: 'coarse' | 'full' = 'coarse') {
     return highlights.objectCost(id, detail, camera.mode, index);
   }
-  function show(ids: string[], layer: 'mandatory' | 'hover' | 'debug' = 'mandatory', margin = 0) {
+  function show(ids: string[], layer: 'mandatory' | 'hover' | 'debug' = 'mandatory') {
     const view = {
       targets: {
         slots: ids.map((id) => index.slots.get(id)!),
@@ -160,7 +160,9 @@ function lodHighlights(snapshot: SceneSnapshot) {
       detailAt: (rank: number): 'full' | 'coarse' => (rank === 0 ? 'full' : 'coarse'),
     };
     const pages: string[] = [];
-    expect(highlights.appendLod(view, camera, margin, layer, pages, 0)).toEqual(pages.length);
+    expect(highlights.appendLod(view, camera.mode, () => [], layer, pages, 0)).toEqual(
+      pages.length,
+    );
     const lines = pages.flatMap((id) => overlays.get(id)!.polylines);
     const rows = lines.reduce((total, batch) => total + batch.segments.length / 15, 0);
     return { rows, pages, lines };
@@ -230,28 +232,4 @@ test('prices pending and resident object outlines at their displayed detail with
   expect(show(visible, 'debug').rows).toBe(8);
   highlights.dispose();
   expect(overlays.size).toBe(0);
-});
-
-test('appends clipped ground pieces including the closed CSS margin', () => {
-  const scene = sampleScene();
-  const snapshot = packScene({
-    ...scene,
-    fragments: [{ ...scene.fragments[0]!, spanU: 48, spanV: 48 }],
-    nodes: [],
-    landmarks: [],
-    edges: [],
-    routes: [],
-    placements: [],
-  });
-  const { camera, controller, highlights, show, writes } = lodHighlights(snapshot);
-  Object.assign(camera, { mode: 'plan', widthCss: 4, heightCss: 4 });
-  expect(writes).toHaveLength(0);
-  controller.setFocus('root');
-  highlights.sync(controller.getHighlights());
-  expect(show(['root']).rows).toBe(2);
-  writes.length = 0;
-  camera.centerU = camera.centerV = 24;
-  expect(show(['root']).rows).toBe(0);
-  expect(show(['root'], 'mandatory', 6).rows).toBe(12);
-  expect(writes).toHaveLength(0);
 });

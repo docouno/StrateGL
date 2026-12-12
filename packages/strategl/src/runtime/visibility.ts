@@ -21,7 +21,12 @@ function intersectsLocal(
   z1: number,
 ): boolean {
   const { mode, zoom, widthCss, heightCss } = camera;
-  if (widthCss === 0 || heightCss === 0) {
+  if (
+    widthCss === 0 ||
+    heightCss === 0 ||
+    widthCss / 2 + margin < 0 ||
+    heightCss / 2 + margin < 0
+  ) {
     return false;
   }
   const scale = mode === 'plan' ? zoom : zoom / 2;
@@ -72,19 +77,31 @@ export function rowVisible(
   row: number,
   marginCss = 0,
 ): boolean {
-  const u = chunk.origin[0]! - camera.centerU + columns.u[row]!;
-  const v = chunk.origin[1]! - camera.centerV + columns.v[row]!;
+  // Both grid endpoints are validated safe integers. Subtract the center
+  // once per endpoint, exactly as for page bounds. Adding local offsets to
+  // a rounded camera delta can otherwise lose a contact near world zero.
+  const { centerU, centerV } = camera;
+  const u = chunk.origin[0]! + columns.u[row]!;
+  const v = chunk.origin[1]! + columns.v[row]!;
   const z = columns.baseZ[row]!;
   return intersectsLocal(
     camera,
     marginCss,
-    u,
-    v,
+    u - centerU,
+    v - centerV,
     z,
-    u + columns.spanU[row]!,
-    v + columns.spanV[row]!,
+    u + columns.spanU[row]! - centerU,
+    v + columns.spanV[row]! - centerV,
     z + columns.heightEnvelope[row]!,
   );
+}
+
+// Preserve the low bits of a fractional port at a large grid origin.
+function portDelta(base: number, offset: number, center: number): number {
+  const end = base + offset;
+  const added = end - base;
+  const error = base - (end - added) + (offset - added);
+  return end - center + error;
 }
 
 export function visibleRank(
@@ -119,8 +136,8 @@ export function visibleContent(
     const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
     const row = index.entityRows[rank]!;
     if (port.z > columns.heightEnvelope[row]!) {
-      const u = chunk.origin[0]! - camera.centerU + columns.u[row]! + port.u;
-      const v = chunk.origin[1]! - camera.centerV + columns.v[row]! + port.v;
+      const u = portDelta(chunk.origin[0]! + columns.u[row]!, port.u, camera.centerU);
+      const v = portDelta(chunk.origin[1]! + columns.v[row]!, port.v, camera.centerV);
       const z = columns.baseZ[row]! + port.z;
       if (intersectsLocal(camera, margin, u, v, z, u, v, z)) {
         return true;

@@ -4,10 +4,9 @@ import type {
   InteractionTarget,
 } from '../interaction/controller.js';
 import { idAtSlot, targetFor, type TargetIndex } from '../interaction/target-index.js';
-import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
+import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
-import type { CameraView } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import type {
   AssemblyDetail,
@@ -16,11 +15,10 @@ import type {
   CompiledWorldPack,
   WorldFieldStyle,
 } from '../world/types.js';
-import { appendFragmentPerimeter, groundBounds } from './ground.js';
+import { appendFragmentPerimeter } from './ground.js';
 import { addPolyline, appendObjectDecor, footprintPath, type DebugFlags } from './lines.js';
 import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
-import { intersects } from './visibility.js';
 
 const PAGE_SIZE = 32;
 const LAYERS = ['debugOutline', 'debugContact', 'hovered', 'selected', 'focused'] as const;
@@ -30,17 +28,23 @@ type Variant = 'container' | 'plan' | 'full' | 'coarse' | 'isometric';
 type LodLayer = 'mandatory' | 'hover' | 'debug';
 type LodView = Pick<RegionView, 'targets' | 'detailAt'>;
 
+export interface GroundContour {
+  readonly chunk: number;
+  readonly perimeter: Float64Array | undefined;
+}
+
+type VisibleGround = (fragment: number) => readonly GroundContour[];
+
 interface GroundPiece {
   readonly chunk: number;
   readonly row: number;
-  readonly bounds: Bounds;
   segments?: number[];
 }
 
 interface Page {
   readonly id: ResourceId;
   readonly chunk: number;
-  readonly slots: Map<number, readonly number[]>;
+  readonly slots: Map<number, ArrayLike<number>>;
   readonly siblings: Map<string, Page>;
   readonly group: string;
   readonly key: string;
@@ -52,12 +56,12 @@ interface Page {
 interface Piece {
   readonly page: Page;
   readonly row: number;
-  readonly bounds?: Bounds;
 }
 
 interface Entry {
   target: HighlightTarget;
   readonly contours: Piece[];
+  ground?: Map<number, ResourceId>;
   readonly decorations: Piece[];
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
 }
@@ -84,8 +88,8 @@ export interface RuntimeHighlights {
   objectCost(id: string, detail: AssemblyDetail, mode: ViewMode, index: TargetIndex): number;
   appendLod(
     view: LodView,
-    camera: CameraView,
-    marginCss: number,
+    mode: ViewMode,
+    visibleGround: VisibleGround,
     layer: LodLayer,
     out: ResourceId[],
     offset: number,
@@ -132,18 +136,14 @@ export function createHighlights(
   const targets = lod ? new Map<string, HighlightTarget>() : undefined;
   const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
   const chunkPages = snapshot.chunks.map(() => new Map<string, Map<string, Page>>());
-  const fragmentRows = snapshot.fragments.map(() => [] as GroundPiece[]);
   const dirty = new Set<Page>();
-  for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-    const fragments = snapshot.chunks[ci]!.ground.fragmentIndex;
-    for (let row = 0; row < fragments.length; row++) {
-      const index = fragments[row]!;
-      const chunk = snapshot.chunks[ci]!;
-      fragmentRows[index]!.push({
-        chunk: ci,
-        row,
-        bounds: lod ? groundBounds(snapshot, chunk, snapshot.fragments[index]!) : chunk.bounds,
-      });
+  const fragmentRows = lod ? undefined : snapshot.fragments.map(() => [] as GroundPiece[]);
+  if (fragmentRows) {
+    for (let ci = 0; ci < snapshot.chunks.length; ci++) {
+      const fragments = snapshot.chunks[ci]!.ground.fragmentIndex;
+      for (let row = 0; row < fragments.length; row++) {
+        fragmentRows[fragments[row]!]!.push({ chunk: ci, row });
+      }
     }
   }
 
@@ -166,7 +166,7 @@ export function createHighlights(
     row: number,
     variant: Variant,
     layer: Layer,
-    segments: readonly number[],
+    segments: ArrayLike<number>,
   ): Piece {
     const groups = chunkPages[chunk]!;
     const group = variant + layer;
@@ -347,6 +347,7 @@ export function createHighlights(
     if (entry) {
       remove(entry.contours);
       entry.isoShapes.clear();
+      entry.ground?.clear();
       entry.target = target;
     } else {
       entry = { target, contours: [], decorations: [], isoShapes: new Map() };
@@ -356,15 +357,16 @@ export function createHighlights(
     }
     const role = dominantRole(target);
     if (target.kind === 'container') {
+      if (!fragmentRows) {
+        return entry;
+      }
       for (const fragmentIndex of target.fragmentIndices) {
         for (const piece of fragmentRows[fragmentIndex]!) {
           const segments = perimeter(piece, fragmentIndex);
           if (segments.length > 0) {
-            const { chunk, row, bounds } = piece;
-            entry.contours.push({
-              ...write(chunk, 'ground', row, 'container', role, segments),
-              bounds,
-            });
+            entry.contours.push(
+              write(piece.chunk, 'ground', piece.row, 'container', role, segments),
+            );
           }
         }
       }
@@ -410,8 +412,8 @@ export function createHighlights(
   function appendTarget(
     target: HighlightTarget,
     view: LodView,
-    camera: CameraView,
-    marginCss: number,
+    mode: ViewMode,
+    visibleGround: VisibleGround,
     layer: LodLayer,
     out: ResourceId[],
     offset: number,
@@ -420,18 +422,46 @@ export function createHighlights(
       return offset;
     }
     const entry = entries.get(target.id) ?? upsert(target);
-    let variant: Variant = camera.mode;
     if (target.kind === 'container') {
-      variant = 'container';
-    } else if (layer !== 'debug' && camera.mode === 'isometric') {
+      if (layer === 'debug') {
+        return offset;
+      }
+      // A grid container has one primary. Share its clipped field segments
+      // and upload a contour only when its chunk first enters the view.
+      const fragment = target.fragmentIndices[0]!;
+      const pages = (entry.ground ??= new Map<number, ResourceId>());
+      for (const { chunk, perimeter } of visibleGround(fragment)) {
+        if (!perimeter) {
+          continue;
+        }
+        let id = pages.get(chunk);
+        if (id === undefined) {
+          const piece = write(
+            chunk,
+            'ground',
+            fragment,
+            'container',
+            dominantRole(target),
+            perimeter,
+          );
+          entry.contours.push(piece);
+          id = piece.page.id;
+          pages.set(chunk, id);
+        }
+        out[offset++] = id;
+      }
+      return offset;
+    }
+    let variant: Variant = mode;
+    if (layer !== 'debug' && mode === 'isometric') {
       const { chunk, kind, row } = target.address;
       const rank =
         snapshot.chunks[chunk]![kind].entityIndex[row]! +
         (kind === 'landmarks' ? snapshot.nodes.length : 0);
       variant = view.detailAt(rank)!;
     }
-    for (const { page, bounds } of layer === 'debug' ? entry.decorations : entry.contours) {
-      if (page.variant === variant && (!bounds || intersects(camera, bounds, marginCss))) {
+    for (const { page } of layer === 'debug' ? entry.decorations : entry.contours) {
+      if (page.variant === variant) {
         out[offset++] = page.id;
       }
     }
@@ -526,7 +556,7 @@ export function createHighlights(
       }
       return count;
     },
-    appendLod(view, camera, marginCss, layer, out, offset) {
+    appendLod(view, mode, visibleGround, layer, out, offset) {
       if (
         !targets?.size ||
         (layer === 'debug' && !(debug.ports || debug.footprint || debug.origin))
@@ -539,13 +569,13 @@ export function createHighlights(
         for (let i = 0; i < slots.length; i++) {
           const target = targets.get(idAtSlot(snapshot, slots[i]!));
           if (target) {
-            offset = appendTarget(target, view, camera, marginCss, layer, out, offset);
+            offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
           }
         }
       } else {
         for (const target of targets.values()) {
           if (view.targets.visible(target.id)) {
-            offset = appendTarget(target, view, camera, marginCss, layer, out, offset);
+            offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
           }
         }
       }

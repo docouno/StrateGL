@@ -1,17 +1,14 @@
 import { expect, it } from 'vitest';
 import { layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
-import { prepareScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
-import { compileWorldPack } from '../src/world/compile.js';
-import { Prisms } from '../src/world/prisms.js';
+import { drawProbe } from './lod-draws.js';
 import { coverage } from './lod-reference.js';
-
-const world = compileWorldPack(Prisms);
 
 function sample(graph: LayoutGraph, origin = 0) {
   const { scene } = layoutGraph(graph, { origin: { u: origin, v: origin } });
   const snapshot = packScene(scene);
-  const binding = prepareScene(snapshot, world, 'sample', undefined, { maxInstances: 1_000_000 });
+  const probe = drawProbe(snapshot);
+  const { binding } = probe;
   // Only the first and last node stages and the fixed landmark occur here.
   const heights = scene.placements.map(({ heightEnvelope }, rank) => {
     const node = scene.nodes[rank];
@@ -23,7 +20,7 @@ function sample(graph: LayoutGraph, origin = 0) {
     binding.patch({ patchInstances() {} }, 'tower', 'metric', metric);
     rows[0]!.height = rows[0]!.top * Math.fround(metric ? 0.995 : 0.36);
   }
-  return { frame, rows, patch, scene };
+  return { frame, rows, patch, scene, probe };
 }
 
 const modes = ['plan', 'isometric'] as const;
@@ -68,7 +65,7 @@ it.each(modes)(
   'tracks the owner, promoted address and clipped supports across patches in %s',
   (mode) => {
     const children = Array.from({ length: 257 }, (_, i) => ({ id: 'c' + i, parentId: 'P' }));
-    const { frame, rows, patch, scene } = sample(
+    const { frame, rows, patch, scene, probe } = sample(
       {
         containers: [...children, { id: 'P', parentId: null }],
         nodes: [
@@ -122,17 +119,27 @@ it.each(modes)(
         }),
       );
       expect(edge.view.targets.visible('tower')).toBe(true);
-      const gap = frame(
-        createViewportCamera({
-          mode,
-          widthCss: 2,
-          heightCss: 2,
-          zoom: 32,
-          centerU: empty.u,
-          centerV: empty.v,
-        }),
-      );
-      expect(gap.view.targets.visible('c256')).toBe(true);
+      const gap = createViewportCamera({
+        mode,
+        widthCss: 2,
+        heightCss: 2,
+        zoom: 32,
+        centerU: empty.u,
+        centerV: empty.v,
+      });
+      expect(frame(gap).view.targets.visible('c256')).toBe(true);
+      const drawn = probe.replay(gap, 1)();
+      const owners = scene.fragments
+        .filter(
+          (f) =>
+            f.u <= gap.centerU &&
+            f.u + f.spanU >= gap.centerU &&
+            f.v <= gap.centerV &&
+            f.v + f.spanV >= gap.centerV,
+        )
+        .map((f) => f.logicalContainerId);
+      expect(owners.sort()).toEqual(['P', 'c256']);
+      expect(probe.groundAt(drawn.ids, gap.centerU, gap.centerV)).toEqual(new Set(owners));
       const outside = frame(
         createViewportCamera({
           mode,
@@ -147,3 +154,41 @@ it.each(modes)(
     }
   },
 );
+
+it.each(modes)('agrees on the visible target and volume at a closed chunk edge in %s', (mode) => {
+  const { scene } = layoutGraph(
+    {
+      containers: [{ id: 'P', parentId: null }],
+      nodes: Array.from({ length: 50 }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'P',
+        heightEnvelope: 1,
+      })),
+      landmarks: [],
+      edges: [],
+    },
+    { origin: { u: -16, v: 0 } },
+  );
+  // n7 ends at u=0. Repacking the same placement one unit over moves that
+  // edge from the end of one chunk to the interior of a different chunk.
+  for (const u of [-16, -15]) {
+    const probe = drawProbe(packScene({ ...scene, origin: { u, v: 0 } }));
+    const camera = createViewportCamera({
+      mode,
+      widthCss: mode === 'plan' ? 800 : 400,
+      heightCss: 600,
+    });
+    const draw = probe.replay(camera, 1);
+    for (const [centerU, zoom, expected] of [
+      [0.1, 4000, 1],
+      [0.1 - Number.EPSILON, 4000, 1],
+      [0.125 + 4 * Number.EPSILON, 3200, 0],
+    ] as const) {
+      camera.flyTo({ centerU, centerV: mode === 'plan' ? 1.5 : 1, zoom }, 0);
+      const shown = draw();
+      expect(shown.view.visibleInstances).toBe(expected);
+      expect(shown.view.targets.visible('n7')).toBe(Boolean(expected));
+      expect(probe.decode(camera, shown).get('-1,1')?.objects ?? 0).toBe(expected);
+    }
+  }
+});

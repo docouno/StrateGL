@@ -9,6 +9,7 @@ import {
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { orderedPlanChunks } from '../src/runtime/plan-order.js';
 import { prepareScene } from '../src/runtime/scene.js';
+import { createInteractionController } from '../src/interaction/controller.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
@@ -353,53 +354,73 @@ function placed(values: readonly [number, number, number, number][]): PlacedScen
   };
 }
 
-it('prices a clipped container focus through the field index on pan', () => {
+it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit field', (size) => {
   const scene = placed([]);
   const { snapshot, binding } = prepare(
     {
       ...scene,
-      fragments: [{ ...scene.fragments[0]!, u: 0, v: 0, spanU: 665, spanV: 665 }],
+      fragments: [{ ...scene.fragments[0]!, u: 0, v: 0, spanU: size, spanV: size }],
     },
     true,
   );
-  expect(snapshot.chunks).toHaveLength(1764);
+  expect(snapshot.chunks).toHaveLength(size === 48 ? 9 : 1764);
   const camera = createViewportCamera({
     ...whole,
     widthCss: 4,
     heightCss: 4,
-    centerU: 8,
-    centerV: 8,
+    centerU: 24,
+    centerV: 24,
     zoom: 1,
   });
   const reads = vi.spyOn(camera, 'centerU', 'get');
+  const controller = createInteractionController({ snapshot });
+  const costs = new Map<string, number>();
+  let uploads = 0;
   const highlights = createHighlights(
-    { setChunk() {}, setOverlay() {} },
+    {
+      setChunk() {},
+      setOverlay(id, overlay) {
+        uploads++;
+        costs.set(id, overlay!.polylines[0]!.segments.length / 15);
+      },
+    },
     snapshot,
     world,
-    'test',
+    'highlight',
     {},
     true,
   );
+  controller.setFocus('R');
+  highlights.sync(controller.getHighlights());
   // Isolate the mandatory contour from the field's own draw price.
   const lod = createLodFrame(
     binding.lod!,
     buildTargetIndex(snapshot),
-    { instanceCount: () => 0, state: 'ready', contextLost: false },
+    { instanceCount: (id) => costs.get(id) ?? 0, state: 'ready', contextLost: false },
     { camera, widthPx: 4, heightPx: 4, background: [0, 0, 0, 1], chunks: [] },
     camera,
     highlights,
     { intent: { id: 'R', revision: 1 }, focusOrigin: 'R', selected: new Set<string>() },
   );
-  lod.prepare(0);
-  expect(lod.selection.cost).toBe(2);
-  camera.flyTo({ centerU: 24, centerV: 24, zoom: 1 }, 0);
-  reads.mockClear();
-  lod.prepare(0);
-  expect(lod.selection.cost).toBe(0);
-  expect(reads.mock.calls.length).toBeLessThan(128);
-  // A closed margin of six touches the first three chunks on each near side.
-  lod.prepare(6);
-  expect(lod.selection.cost).toBe(6);
+  function show(center: number, margin = 0) {
+    camera.flyTo({ centerU: center, centerV: center, zoom: 1 }, 0);
+    reads.mockClear();
+    const count = lod.append(lod.prepare(margin), []);
+    expect(count).toBe(lod.selection.cost);
+    expect(reads.mock.calls.length).toBeLessThan(128);
+    return count;
+  }
+  expect(show(24)).toBe(0);
+  expect(uploads).toBe(0);
+  expect(show(8)).toBe(2);
+  expect(uploads).toBe(1);
+  expect(show(24)).toBe(0);
+  // A closed margin of six touches all nine nearby chunks.
+  expect(show(24, 6)).toBe(size === 48 ? 12 : 6);
+  expect(uploads).toBe(size === 48 ? 8 : 5);
+  uploads = 0;
+  expect(show(8)).toBe(2);
+  expect(uploads).toBe(0);
 });
 
 it('retains the top of a mean-height block when its low source chunk and ground are outside the frustum', () => {

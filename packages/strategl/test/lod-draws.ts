@@ -23,7 +23,7 @@ export interface DrawnSupport {
 
 // Decode only pages actually admitted to the main view. The flat fixture uses
 // unit footprints, so each repeated box must land on a different placement.
-export function flatProbe(snapshot: SceneSnapshot) {
+export function drawProbe(snapshot: SceneSnapshot) {
   const world = compileWorldPack(Prisms);
   const binding = prepareScene(snapshot, world, 'flat', undefined, { maxInstances: 32_000 });
   const index = buildTargetIndex(snapshot);
@@ -132,5 +132,30 @@ export function flatProbe(snapshot: SceneSnapshot) {
     return drawn;
   }
 
-  return { binding, index, replay, decode };
+  // Test the submitted rectangles themselves. A visible address alone
+  // cannot establish coverage of an empty field or its open ancestors.
+  function groundAt(ids: readonly string[], u: number, v: number) {
+    const submitted = new Set(ids);
+    const owners = new Set<string>();
+    const { ground, summary } = binding.lod!;
+    for (const [part, fields] of ground.entries()) {
+      for (const { id } of fields) {
+        if (!submitted.has(id)) {
+          continue;
+        }
+        const { originU, originV, ground: batches } = pages.get(id)!;
+        for (const { rectangles } of batches ?? []) {
+          for (let i = 0; i < rectangles.length; i += 4) {
+            const x = originU + rectangles[i]!;
+            const y = originV + rectangles[i + 1]!;
+            if (x <= u && u <= x + rectangles[i + 2]! && y <= v && v <= y + rectangles[i + 3]!) {
+              owners.add(summary.overview.model.regions[part]!.id);
+            }
+          }
+        }
+      }
+    }
+    return owners;
+  }
+  return { binding, index, replay, decode, groundAt };
 }

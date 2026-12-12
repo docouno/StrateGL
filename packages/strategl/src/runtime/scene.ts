@@ -11,7 +11,6 @@ import {
   checkRevision,
   prepareAtlas,
   prepareTemplate,
-  SEGMENT_STRIDE,
   validateChunk,
   validateInstancePatches,
   type ChunkData,
@@ -197,8 +196,13 @@ export function prepareScene(
         }
         // Each grid ground page owns a single clipped fragment and no routes.
         const polylines = page.polylines!.filter((line) => line.color !== 'hairline');
-        const perimeter = (polylines[0]?.segments.length ?? 0) / SEGMENT_STRIDE;
-        lodPages.addGround(region, { id, bounds, grid, perimeter });
+        lodPages.addGround(region, {
+          id,
+          bounds,
+          grid,
+          chunk: chunkIndex,
+          perimeter: polylines[0]?.segments,
+        });
         register(id, { ...page, polylines });
       } else {
         register(id, page);

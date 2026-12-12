@@ -183,6 +183,41 @@ it.each([1, 257])('admits a raised port without exposing the rounded volume for 
   expect(frame.focusRegion).toBe(-1);
 });
 
+it('retains the fractional offset of a raised port beyond the grid precision at 2^50', () => {
+  const height = 100_000_003;
+  const { scene } = layoutGraph(
+    {
+      ...flat(0),
+      nodes: [
+        {
+          id: 'raised',
+          containerId: 'P',
+          footprint: [2, 2],
+          heightEnvelope: height,
+          ports: [{ id: 'port', side: 'uMax', u: 2, v: 1.0625, z: height }],
+        },
+      ],
+    },
+    { origin: { u: 2 ** 50, v: 2 ** 50 } },
+  );
+  const { select, index } = prepare(scene);
+  const { u, v } = scene.placements[0]!;
+  const lift = Math.sqrt(1.5) * height;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 20,
+    heightCss: 420,
+    zoom: 400,
+    centerU: u + 2 - lift,
+    centerV: v + 1 - lift,
+  });
+  // The port projects 0.0625 * 200 = 12.5 CSS pixels left of center.
+  expect(select(camera, 100, automatic, equal).level[0]).toBe(SUMMARY);
+  camera.resize(25, 420);
+  expect(select(camera, 100, automatic, equal).level[0]).toBe(FULL);
+  expect(visibleRank(index, camera, 0)).toBe(false);
+});
+
 it.each(['plan', 'isometric'] as const)(
   'keeps both lower boundaries closed to reversals in %s',
   (mode) => {

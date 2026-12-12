@@ -368,3 +368,97 @@ for (const { focus, owner, maxInstances, centerU, zoom = 8, visible = 1, coarse 
     }
   });
 }
+
+// When focus leaves the viewport, a longer ancestor outline must not evict
+// the fully visible neighbor during a fraction-of-a-pixel pan.
+for (const { container, maxInstances, expanded } of [
+  { container: false, maxInstances: 127, expanded: false },
+  { container: false, maxInstances: 128, expanded: true },
+  { container: true, maxInstances: 116, expanded: false },
+  { container: true, maxInstances: 128, expanded: true },
+]) {
+  const focus = container ? 'L' : 'l0';
+  test(`reserves the fallback when ${focus} exits at budget ${maxInstances}`, async ({ page }) => {
+    await runtimePage(page);
+    const centerU = container ? 73 : 28.975;
+    const centerV = container ? 1.025 : 9;
+    await page.evaluate(
+      ({ container, centerU, centerV, maxInstances }) => {
+        const { host, layout, mount } = window.runtimeLab;
+        host.style.width = container ? '640px' : '200px';
+        host.style.height = container ? '200px' : '100px';
+        const group = (id: string, count: number) =>
+          Array.from({ length: count }, (_, i) => ({
+            id: id.toLowerCase() + i,
+            containerId: id,
+            heightEnvelope: 1,
+          }));
+        const { scene } = layout.layoutGraph({
+          containers: [
+            { id: 'P', parentId: null },
+            ...(container ? ['L', 'R', 'H'] : ['L', 'R']).map((id) => ({ id, parentId: 'P' })),
+          ],
+          nodes: [
+            ...group('L', container ? 0 : 64),
+            ...group('R', 20),
+            ...(container
+              ? [{ id: 'h', containerId: 'H', footprint: [140, 1] as const, heightEnvelope: 1 }]
+              : []),
+          ],
+          edges: [],
+          landmarks: [],
+        });
+        const engine = mount({
+          scene: layout.packScene(scene),
+          viewMode: 'plan',
+          lod: { maxInstances },
+        });
+        engine.flyTo({ centerU, centerV, zoom: 2 }, 0);
+      },
+      { container, centerU, centerV, maxInstances },
+    );
+    await rendered(page);
+    await rendered(
+      page,
+      await page.evaluate((id) => {
+        const { engine } = window.runtimeLab;
+        engine.interaction.setFocus(id);
+        return engine.getStats().frameId;
+      }, focus),
+    );
+    for (const shift of [0, 0.05, 0]) {
+      const previous = await page.evaluate(
+        (pose) => {
+          const { engine } = window.runtimeLab;
+          engine.flyTo(pose, 0);
+          return engine.getStats().frameId;
+        },
+        {
+          centerU: centerU + (container ? 0 : shift),
+          centerV: centerV - (container ? shift : 0),
+          zoom: 4,
+        },
+      );
+      await rendered(page, previous);
+      const frame = await page.evaluate(() => {
+        const { engine, submissions } = window.runtimeLab;
+        const { visibleInstances, submittedInstances, deferredExpansions } = engine.getStats();
+        return {
+          focus: engine.interaction.focusedId,
+          visibleInstances,
+          submittedInstances,
+          deferredExpansions,
+          actual: submissions.at(-1)!.instances,
+        };
+      });
+      const left = container ? 1 : shift ? 57 : 64;
+      expect(frame).toMatchObject({
+        focus: shift ? (container ? 'P' : 'L') : focus,
+        visibleInstances: left + (expanded ? 20 : 1),
+        deferredExpansions: expanded ? 0 : 1,
+        submittedInstances: frame.actual,
+      });
+      expect(frame.actual).toBeLessThanOrEqual(maxInstances);
+    }
+  });
+}

@@ -11,21 +11,21 @@ import {
 import type { Bounds, Chunk } from '../layout/snapshot.js';
 import type { SummaryModel } from '../layout/summary.js';
 import type { RenderFrame } from '../render/backend.js';
+import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { ViewportCamera } from '../viewport/camera.js';
 import { queryFrustumLeaves } from '../viewport/frustum.js';
-import type { RuntimeHighlights } from './highlights.js';
+import type { GroundContour, RuntimeHighlights } from './highlights.js';
 import type { InstancePage } from './instances.js';
 import { createRegionView, type RegionView } from './region-view.js';
 import { createSelector, type Selection } from './selector.js';
 import type { SummaryPages } from './summary-pages.js';
 import { intersects, reserveMargin, visibleRank } from './visibility.js';
 
-interface GroundPage {
+interface GroundPage extends GroundContour {
   readonly id: string;
   readonly bounds: Bounds;
   readonly grid: string | undefined;
-  readonly perimeter: number;
 }
 
 interface DetailPage {
@@ -210,18 +210,23 @@ export function createLodFrame(
         const page = surfaces[patches ? patches[i]! : i]!;
         if (intersects(camera, page.bounds, stroke + band)) {
           const cost = renderer.instanceCount(page.id, frame);
+          const perimeter = (page.perimeter?.length ?? 0) / SEGMENT_STRIDE;
           price.wide += cost;
-          price.widePerimeter += page.perimeter;
+          price.widePerimeter += perimeter;
           if (intersects(camera, page.bounds, stroke)) {
             price.visible[count++] = page;
             price.cost += cost;
-            price.perimeter += page.perimeter;
+            price.perimeter += perimeter;
           }
         }
       }
       price.visible.length = count;
     }
     return price;
+  }
+
+  function visibleGround(fragment: number) {
+    return field(model.regionByFragment[fragment]!).visible;
   }
 
   function outline(id: string, level: number, margin: number) {
@@ -232,8 +237,8 @@ export function createLodFrame(
     }
     return highlights.objectCost(id, level === FULL ? 'full' : 'coarse', camera.mode, index);
   }
-  const accepted = { cost: 0, reserve: 0 };
-  const proposal = { cost: 0, reserve: 0 };
+  const accepted = { cost: 0, reserve: 0, fallback: 0 };
+  const proposal = { cost: 0, reserve: 0, fallback: 0 };
   function focusOutline(id: string, state: number, margin: number): number {
     return interaction.selected.has(id) ? 0 : outline(id, state, margin);
   }
@@ -249,6 +254,7 @@ export function createLodFrame(
 
   function focusCost(level: Uint8Array, changed: number, inBand: (i: number) => boolean) {
     pending = cursor;
+    proposal.fallback = accepted.fallback;
     if (origin === null || !index.slots.has(origin)) {
       proposal.cost = proposal.reserve = 0;
     } else if (changed !== cursor) {
@@ -263,9 +269,22 @@ export function createLodFrame(
       const exact = focused && presentsObject(pending, state);
       const id = exact ? origin : regions[pending]!.id;
       proposal.cost = focusOutline(id, state, 0);
-      // The current perimeter can grow before the child, then its peak,
-      // enters. Only one focus contour is drawn at any point in the band.
-      let wide = exact ? proposal.cost : focusOutline(id, state, band);
+      // At the edge the target can leave or return. Carry the largest
+      // fallback on the active path up to the nearest primary that cannot
+      // leave during this pan. Technical parts keep their logical owner.
+      const owner = regions[pending]!;
+      if (pending === model.root || (pending !== cursor && owner.kind === 'primary')) {
+        const perimeter = focusOutline(owner.id, state, band);
+        proposal.fallback =
+          pending === model.root || intersects(camera, owner.bounds, -band)
+            ? perimeter
+            : Math.max(accepted.fallback, perimeter);
+      }
+      let wide =
+        exact && visibleRank(index, camera, rank, -band)
+          ? proposal.cost
+          : Math.max(proposal.cost, proposal.fallback);
+      // A child and then its peak can enter under an already open parent.
       const incoming = pending === cursor && state === OPEN && child >= 0 && inBand(child);
       if (incoming) {
         wide = Math.max(wide, focusOutline(regions[child]!.id, SUMMARY, band));
@@ -377,6 +396,7 @@ export function createLodFrame(
       cursor = pending;
       accepted.cost = proposal.cost;
       accepted.reserve = proposal.reserve;
+      accepted.fallback = proposal.fallback;
     },
   };
   function total(ids: readonly string[], start = 0): number {
@@ -413,7 +433,7 @@ export function createLodFrame(
       for (const id of blocks) {
         out.push(id);
       }
-      highlights.appendLod(view, camera, stroke, 'mandatory', out, out.length);
+      highlights.appendLod(view, camera.mode, visibleGround, 'mandatory', out, out.length);
       // A lazy contour upload can fail or lose the context before draw().
       if (!ready()) {
         return null;
@@ -435,7 +455,7 @@ export function createLodFrame(
           }
           continue;
         }
-        highlights.appendLod(view, camera, stroke, layer, out, start);
+        highlights.appendLod(view, camera.mode, visibleGround, layer, out, start);
         if (!ready()) {
           return null;
         }

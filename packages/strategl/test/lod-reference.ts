@@ -11,7 +11,7 @@ import {
   type CameraView,
   type ViewportCamera,
 } from '../src/viewport/camera.js';
-import { flatProbe, type DrawnSupport } from './lod-draws.js';
+import { drawProbe, type DrawnSupport } from './lod-draws.js';
 
 interface Box {
   u: number;
@@ -428,7 +428,7 @@ export function checkFlatCoverage(
   snapshot: SceneSnapshot,
   model: SummaryModel,
 ) {
-  const { binding, index, replay, decode } = flatProbe(snapshot);
+  const { binding, index, replay, decode } = drawProbe(snapshot);
   const heights = scene.placements.map(
     (p) => Math.fround(p.entityId === 'n0' ? 0.995 : 0.36) * p.heightEnvelope,
   );
