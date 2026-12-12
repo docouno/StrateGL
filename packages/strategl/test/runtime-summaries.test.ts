@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   buildFlatScene,
   buildSpatialIndex,
@@ -9,7 +9,12 @@ import {
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { orderedPlanChunks } from '../src/runtime/plan-order.js';
 import { prepareScene } from '../src/runtime/scene.js';
-import type { CameraView } from '../src/viewport/camera.js';
+import { createInteractionController } from '../src/interaction/controller.js';
+import { buildTargetIndex } from '../src/interaction/target-index.js';
+import { createHighlights } from '../src/runtime/highlights.js';
+import { createLodFrame } from '../src/runtime/lod-pages.js';
+import { summaryTemplates } from '../src/runtime/summary-pages.js';
+import { createViewportCamera, type CameraView } from '../src/viewport/camera.js';
 import { queryFrustumChunks } from '../src/viewport/frustum.js';
 import { ISO_HEIGHT } from '../src/viewport/geometry.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -26,9 +31,15 @@ const whole: CameraView = {
   heightCss: 720,
 };
 
-function prepare(scene: PlacedScene, regions?: string[]) {
+function prepare(scene: PlacedScene, lod = false) {
   const snapshot = packScene(scene);
-  const binding = prepareScene(snapshot, world, 'test', undefined, regions);
+  const binding = prepareScene(
+    snapshot,
+    world,
+    'test',
+    undefined,
+    lod ? { maxInstances: 1_000_000 } : undefined,
+  );
   const pages = new Map<string, RenderChunk>();
   const overlays = new Map<string, RenderOverlay>();
   binding.install({
@@ -52,12 +63,58 @@ function prepare(scene: PlacedScene, regions?: string[]) {
       value,
     );
   }
-  function frame(camera: CameraView, open: number[] = []) {
+  const templates = summaryTemplates();
+  function frame(camera: CameraView, budget = 1_000_000) {
     const chunks = queryFrustumChunks(binding.index, camera);
-    const expanded = new Uint8Array(open);
-    const visible = binding.countVisible(camera, chunks, 0, expanded);
     const ids: string[] = [];
-    ids.length = binding.append(chunks, camera.mode, 'full', ids, expanded);
+    let visible: number;
+    if (binding.lod) {
+      function instanceCount(id: string) {
+        const chunk = pages.get(id)!;
+        let count = 0;
+        for (const batch of chunk.ground ?? []) {
+          count += batch.rectangles.length / 4;
+        }
+        for (const batch of [...(chunk.polylines ?? []), ...(overlays.get(id)?.polylines ?? [])]) {
+          count += batch.segments.length / 15;
+        }
+        for (const batch of chunk.volumes ?? []) {
+          for (let i = 3; i < batch.geometry.length; i += 6) {
+            count += Number(batch.geometry[i]! > 0);
+          }
+        }
+        return count;
+      }
+      const highlights = createHighlights(
+        { setChunk() {}, setOverlay() {} },
+        snapshot,
+        world,
+        'test',
+        {},
+        true,
+      );
+      const lod = createLodFrame(
+        { ...binding.lod, budget },
+        buildTargetIndex(snapshot),
+        { instanceCount, state: 'ready', contextLost: false },
+        {
+          camera,
+          widthPx: camera.widthCss,
+          heightPx: camera.heightCss,
+          background: [0, 0, 0, 1],
+          chunks: ids,
+        },
+        createViewportCamera(camera),
+        highlights,
+        { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
+      );
+      const view = lod.prepare(0);
+      visible = view.visibleInstances;
+      expect(lod.append(view, ids)).toBeLessThanOrEqual(budget);
+    } else {
+      visible = binding.countVisible(camera, chunks, 0);
+      ids.length = binding.append(chunks, camera.mode, 'full', ids);
+    }
     expect(new Set(ids).size).toBe(ids.length);
     const decor = ids.flatMap((id) => overlays.get(id)?.polylines ?? []);
     const ground = ids.reduce(
@@ -67,16 +124,20 @@ function prepare(scene: PlacedScene, regions?: string[]) {
     const volumes = ids.flatMap((id) => {
       const { originU, originV, volumes } = pages.get(id)!;
       const rows = [];
-      for (const { geometry, attributes } of volumes ?? []) {
+      for (const { geometry, attributes, template } of volumes ?? []) {
+        const copies =
+          (templates.get(template)?.indices.length ?? 0) / (camera.mode === 'plan' ? 6 : 36) || 1;
         for (let i = 0; i < geometry.length; i += 6) {
           if (geometry[i + 3]) {
-            rows.push({
-              id,
-              u: originU + geometry[i]!,
-              v: originV + geometry[i + 1]!,
-              height: geometry[i + 5]!,
-              color: Array.from(attributes.slice((i / 6) * 4, (i / 6) * 4 + 3)),
-            });
+            for (let j = 0; j < copies; j++) {
+              rows.push({
+                id,
+                u: originU + geometry[i]! + 2 * j,
+                v: originV + geometry[i + 1]!,
+                height: geometry[i + 5]!,
+                color: Array.from(attributes.slice((i / 6) * 4, (i / 6) * 4 + 3)),
+              });
+            }
           }
         }
       }
@@ -89,31 +150,28 @@ function prepare(scene: PlacedScene, regions?: string[]) {
 
 it('partitions ground, decor and exact pages even when both branches occupy the same chunk', () => {
   const { scene } = layoutGraph(summaryGraph());
-  const ids = ['B', 'A'];
-  const { binding, snapshot, frame } = prepare({ ...scene, origin: { u: 0, v: 9 } }, ids);
-  ids.length = 0;
-  expect(binding.summaryRegions).toEqual(['A', 'B']);
+  const { snapshot, frame } = prepare({ ...scene, origin: { u: 0, v: 9 } }, true);
   expect(
     snapshot.chunks.some(
       ({ nodes }) =>
         nodes.entityIndex.some((i) => i < 12) && nodes.entityIndex.some((i) => i >= 12),
     ),
   ).toBe(true);
-  const closed = frame(whole, [0, 0]);
-  const openA = frame(whole, [1, 0]);
-  const open = frame(whole, [1, 1]);
-  expect([closed.visible, openA.visible, open.visible]).toEqual([2, 13, 36]);
+  const closed = frame({ ...whole, zoom: 0.55 });
+  const intermediate = frame({ ...whole, zoom: 1.9 });
+  const open = frame({ ...whole, zoom: 11 });
+  expect([closed.visible, intermediate.visible, open.visible]).toEqual([2, 3, 36]);
   const hiddenGround = snapshot.chunks.reduce(
     (count, chunk) => count + chunk.ground.fragmentIndex.filter((i) => i === 2 || i === 3).length,
     0,
   );
   expect(hiddenGround).toBeGreaterThan(0);
   expect(closed.ground).toBe(open.ground - hiddenGround);
-  expect(openA.ground).toBe(open.ground);
+  expect(intermediate.ground).toBe(open.ground);
   expect(closed.decor).toEqual([]);
   const outlines = (shown: typeof closed) =>
     shown.decor.reduce((n, p) => n + p.segments.length / (15 * 4), 0);
-  expect(outlines(openA)).toBe(12);
+  expect(outlines(intermediate)).toBe(0);
   expect(outlines(open)).toBe(36);
   // One plan base under each peak. The exact pages take the equal-depth tie.
   expect(closed.volumes).toHaveLength(38);
@@ -123,7 +181,7 @@ it('partitions ground, decor and exact pages even when both branches occupy the 
     const base = closed.volumes.slice(2).find((row) => row.u === peak.u && row.v === peak.v)!;
     expect(base.color).not.toEqual(peak.color);
   }
-  const iso = frame({ ...whole, mode: 'isometric' }, [0, 0]);
+  const iso = frame({ ...whole, mode: 'isometric', zoom: 1 });
   expect(support(iso.volumes)).toEqual(support(open.volumes));
   expect(
     iso.volumes
@@ -131,14 +189,14 @@ it('partitions ground, decor and exact pages even when both branches occupy the 
       .map((row) => row.height)
       .sort(),
   ).toEqual([expect.closeTo(2.985), expect.closeTo(3.98)]);
-  expect(frame(whole, [0, 0])).toEqual(closed);
+  expect(frame({ ...whole, zoom: 0.55 })).toEqual(closed);
 });
 
 it('patches just the changed groups and peak and keeps the neighboring pages and indexes resident', () => {
   const { scene } = layoutGraph(summaryGraph());
   const { binding, snapshot, pages, writes, patch, frame } = prepare(
     { ...scene, origin: { u: 0, v: 9 } },
-    ['A', 'B'],
+    true,
   );
   const overview = binding.overview!;
   const detail = binding.index;
@@ -147,8 +205,10 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
   const overviewBuffer = index.boxes.buffer;
   const detailBytes = new Uint8Array(detailBuffer).slice();
   const overviewBytes = new Uint8Array(overviewBuffer).slice();
-  const before = frame(whole, [0, 0]);
-  const neighbor = overview.model.regions[1]!;
+  const before = frame({ ...whole, zoom: 0.55 });
+  const b = overview.model.regions.findIndex((region) => region.id === 'B');
+  const a = overview.model.regions.findIndex((region) => region.id === 'A');
+  const neighbor = overview.model.regions[b]!;
   const clone = structuredClone(neighbor);
   function verifyPatch(metric: number) {
     expect(binding.index).toBe(detail);
@@ -160,7 +220,7 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
       expect(section.buffer).toBe(overviewBuffer);
     }
     expect(new Uint8Array(overviewBuffer)).toEqual(overviewBytes);
-    expect(overview.model.regions[1]).toBe(neighbor);
+    expect(overview.model.regions[b]).toBe(neighbor);
     expect(neighbor).toEqual(clone);
     expect(snapshot.nodes[0]!.attributes['metric']).toBe(metric);
 
@@ -176,7 +236,7 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
     for (const [i, fragment] of scene.fragments.entries()) {
       const { u, v, spanU, spanV } = fragment;
       const rows = inside(u, v, spanU, spanV);
-      const total = overview.model.totals[i]!;
+      const total = overview.model.regions[overview.model.regionByFragment[i]!]!;
       const highest = Math.max(...rows.map((p) => p.height));
       const winner = rows
         .filter((p) => p.height === highest)
@@ -190,7 +250,7 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
       expect(total.peak?.id).toBe(winner);
       expect(total.peak?.height).toBeCloseTo(highest, 6);
     }
-    const region = overview.model.regions[0]!;
+    const region = overview.model.regions[a]!;
     const leader = metric === 1 ? 'n0' : 'n9';
     expect(region.peak?.id).toBe(leader);
     expect(region.cells).toHaveLength(2);
@@ -209,18 +269,15 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
     }
   }
   const neighborPages = new Set(
-    frame(whole, [1, 1])
-      .volumes.filter((row) => row.v < 14)
+    [...before.volumes, ...frame({ ...whole, zoom: 11 }).volumes]
+      .filter((row) => row.v < 14)
       .map((row) => row.id),
   );
   const saved = structuredClone(pages);
   const revisions = snapshot.chunks.map((c) => c.attributeRevision);
   const change = patch('n0', 'metric', 0);
-  expect(change).toMatchObject({
-    changedRegion: 0,
-    leaderChange: ['n0', 'n9'],
-    patch: { geometryRevision: 0, attributeRevision: 1 },
-  });
+  expect(change.changes).toContainEqual({ regionIndex: a, leaderChange: ['n0', 'n9'] });
+  expect(change.patch).toMatchObject({ geometryRevision: 0, attributeRevision: 1 });
   verifyPatch(0);
   expect(snapshot.chunks.map((c) => c.attributeRevision)).toEqual(
     revisions.map((revision, i) => revision + Number(i === change.patch!.chunk)),
@@ -228,14 +285,13 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
   expect(writes.length).toBeGreaterThan(0);
   for (const page of writes) {
     expect(neighborPages.has(page)).toBe(false);
-    expect(page).not.toContain(':region:1:');
   }
   for (const [id, page] of pages) {
     if (!writes.includes(id)) {
       expect(page).toEqual(saved.get(id));
     }
   }
-  const changed = frame(whole, [0, 0]);
+  const changed = frame({ ...whole, zoom: 0.55 });
   const expected = scene.placements.find((row) => row.entityId === 'n9')!;
   expect(changed.volumes.slice(0, 2)).toContainEqual(
     expect.objectContaining({ u: expected.u, v: expected.v }),
@@ -245,13 +301,20 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
   expect(() => patch('n0', 'metric', NaN)).toThrow();
   expect(() => patch('unknown', 'metric', 0)).toThrow();
   expect(writes).toEqual([]);
-  expect(frame(whole, [0, 0])).toEqual(changed);
-  expect(patch('n0', 'metric', 1).leaderChange).toEqual(['n9', 'n0']);
+  expect(frame({ ...whole, zoom: 0.55 })).toEqual(changed);
+  expect(patch('n0', 'metric', 1).changes).toContainEqual({
+    regionIndex: a,
+    leaderChange: ['n9', 'n0'],
+  });
   verifyPatch(1);
-  expect(frame(whole, [0, 0])).toEqual(before);
-  const stable = overview.model.regions[0]!.cells.slice();
-  expect(patch('n0', 'lit', true)).toMatchObject({ changedRegion: -1, visualChanged: true });
-  stable.forEach((cell, i) => expect(overview.model.regions[0]!.cells[i]).toBe(cell));
+  expect(frame({ ...whole, zoom: 0.55 })).toEqual(before);
+  const stable = overview.model.regions[a]!.cells.slice();
+  expect(patch('n0', 'lit', true)).toMatchObject({
+    visualChanged: true,
+    changes: [],
+    reshaped: [],
+  });
+  stable.forEach((cell, i) => expect(overview.model.regions[a]!.cells[i]).toBe(cell));
 });
 
 function placed(values: readonly [number, number, number, number][]): PlacedScene {
@@ -291,6 +354,75 @@ function placed(values: readonly [number, number, number, number][]): PlacedScen
   };
 }
 
+it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit field', (size) => {
+  const scene = placed([]);
+  const { snapshot, binding } = prepare(
+    {
+      ...scene,
+      fragments: [{ ...scene.fragments[0]!, u: 0, v: 0, spanU: size, spanV: size }],
+    },
+    true,
+  );
+  expect(snapshot.chunks).toHaveLength(size === 48 ? 9 : 1764);
+  const camera = createViewportCamera({
+    ...whole,
+    widthCss: 4,
+    heightCss: 4,
+    centerU: 24,
+    centerV: 24,
+    zoom: 1,
+  });
+  const reads = vi.spyOn(camera, 'centerU', 'get');
+  const controller = createInteractionController({ snapshot });
+  const costs = new Map<string, number>();
+  let uploads = 0;
+  const highlights = createHighlights(
+    {
+      setChunk() {},
+      setOverlay(id, overlay) {
+        uploads++;
+        costs.set(id, overlay!.polylines[0]!.segments.length / 15);
+      },
+    },
+    snapshot,
+    world,
+    'highlight',
+    {},
+    true,
+  );
+  controller.setFocus('R');
+  highlights.sync(controller.getHighlights());
+  // Isolate the mandatory contour from the field's own draw price.
+  const lod = createLodFrame(
+    binding.lod!,
+    buildTargetIndex(snapshot),
+    { instanceCount: (id) => costs.get(id) ?? 0, state: 'ready', contextLost: false },
+    { camera, widthPx: 4, heightPx: 4, background: [0, 0, 0, 1], chunks: [] },
+    camera,
+    highlights,
+    { intent: { id: 'R', revision: 1 }, focusOrigin: 'R', selected: new Set<string>() },
+  );
+  function show(center: number, margin = 0) {
+    camera.flyTo({ centerU: center, centerV: center, zoom: 1 }, 0);
+    reads.mockClear();
+    const count = lod.append(lod.prepare(margin), []);
+    expect(count).toBe(lod.selection.cost);
+    expect(reads.mock.calls.length).toBeLessThan(128);
+    return count;
+  }
+  expect(show(24)).toBe(0);
+  expect(uploads).toBe(0);
+  expect(show(8)).toBe(2);
+  expect(uploads).toBe(1);
+  expect(show(24)).toBe(0);
+  // A closed margin of six touches all nine nearby chunks.
+  expect(show(24, 6)).toBe(size === 48 ? 12 : 6);
+  expect(uploads).toBe(size === 48 ? 8 : 5);
+  uploads = 0;
+  expect(show(8)).toBe(2);
+  expect(uploads).toBe(0);
+});
+
 it('retains the top of a mean-height block when its low source chunk and ground are outside the frustum', () => {
   const { frame, patch, snapshot } = prepare(
     placed([
@@ -298,16 +430,20 @@ it('retains the top of a mean-height block when its low source chunk and ground 
       [17, 17, 1, 30],
       [25, 25, 1, 40],
     ]),
-    ['R'],
+    true,
   );
   const low = snapshot.chunks.findIndex((chunk) => chunk.nodes.entityIndex.includes(0));
   for (const height of [0.995, 0.36]) {
     const expected = (0.995 + height * 30) / 2;
     const center = 15.5 - ISO_HEIGHT * expected;
-    const view = frame(
-      { mode: 'isometric', widthCss: 2, heightCss: 2, zoom: 20, centerU: center, centerV: center },
-      [0],
-    );
+    const view = frame({
+      mode: 'isometric',
+      widthCss: 0.2,
+      heightCss: 0.2,
+      zoom: 2,
+      centerU: center,
+      centerV: center,
+    });
     expect(view.chunks).not.toContain(low);
     const block = view.volumes.find((row) => row.u === 15 && row.v === 15);
     expect(block?.height).toBeCloseTo(expected);
@@ -340,9 +476,9 @@ it('never commits a prepared peak change if the source revision cannot advance',
       [11, 11, 1, 4],
       [12, 11, 1, 3],
     ]),
-    ['R'],
+    true,
   );
-  const before = frame(whole, [0]);
+  const before = frame({ ...whole, zoom: 1 });
   const region = binding.overview!.model.regions[0]!;
   const aggregate = structuredClone(region);
   Object.freeze(snapshot.chunks[region.peak!.address.chunk]);
@@ -350,7 +486,7 @@ it('never commits a prepared peak change if the source revision cannot advance',
   expect(snapshot.nodes[0]!.attributes['metric']).toBe(1);
   expect(writes).toEqual([]);
   expect(region).toEqual(aggregate);
-  expect(frame(whole, [0])).toEqual(before);
+  expect(frame({ ...whole, zoom: 1 })).toEqual(before);
 });
 
 it('draws the flat peak and residual support once each in the isometric view', () => {
@@ -359,10 +495,10 @@ it('draws the flat peak and residual support once each in the isometric view', (
       [13, 11, 1, 0],
       [11, 11, 1, 0],
     ]),
-    ['R'],
+    true,
   );
   expect(binding.overview!.silhouettes).toEqual([{ type: 'rectangle', footprint: [1, 1] }]);
-  const iso = frame({ ...whole, mode: 'isometric' }, [0]);
+  const iso = frame({ ...whole, mode: 'isometric', zoom: 1 });
   expect(iso.visible).toBe(1);
   expect(iso.volumes.map(({ u, height }) => [u, height])).toEqual([
     [13, 0],
@@ -734,160 +870,49 @@ it('batches interleaved regions and keeps culling, decor and patches on their so
     nodes: base.nodes.map((node, i) => ({ ...node, containerId: i % 2 ? 'A' : 'B' })),
     placements: base.placements.map((row, i) => ({ ...row, fragmentId: i % 2 ? 'p:A' : 'p:B' })),
   };
-  for (const ids of [regions, ['A']]) {
-    const { frame, pages, patch, writes } = prepare(scene, ids);
-    const plan = frame(whole, [1, 1]);
-    expect(plan.visible).toBe(256);
-    expect(new Set(plan.volumes.map(({ id }) => id)).size).toBe(4);
-    expect([...pages.keys()].filter((id) => id.includes(':decor:'))).toHaveLength(4);
-    const partial = frame(whole, [0, 1]);
-    expect(partial.visible).toBe(129);
-    expect(partial.decor.reduce((n, p) => n + p.segments.length / (15 * 4), 0)).toBe(128);
-    const narrow = { ...whole, centerU: 7.5, centerV: 15.5, widthCss: 1, heightCss: 1 };
-    expect(frame(narrow, [0, 1]).visible).toBe(1);
-    patch('255', 'lit', true);
-    expect(writes).toContain(plan.volumes.find(({ u, v }) => u === 7 && v === 15)!.id);
-    patch('255', 'metric', 0);
-    expect(frame(narrow, [0, 1]).visible).toBe(0);
-    expect(frame(narrow, [1, 1]).visible).toBe(1);
-    expect(frame(whole, [0, 1]).visible).toBe(129);
-  }
+  const { frame, pages, patch, writes } = prepare(scene, true);
+  const plan = frame({ ...whole, zoom: 11 });
+  expect(plan.visible).toBe(256);
+  expect(new Set(plan.volumes.map(({ id }) => id)).size).toBe(4);
+  expect([...pages.keys()].filter((id) => id.includes(':decor:'))).toHaveLength(4);
+  const partial = frame({ ...whole, zoom: 11 }, 850);
+  expect(partial.visible).toBe(256);
+  expect(partial.decor.reduce((n, p) => n + p.segments.length / (15 * 4), 0)).toBe(128);
+  const narrow = { ...whole, centerU: 7.5, centerV: 15.5, widthCss: 1, heightCss: 1 };
+  expect(frame({ ...narrow, zoom: 1 }).visible).toBe(1);
+  patch('255', 'lit', true);
+  expect(writes).toContain(plan.volumes.find(({ u, v }) => u === 7 && v === 15)!.id);
+  patch('255', 'metric', 0);
+  expect(frame({ ...narrow, zoom: 1 }).visible).toBe(0);
+  expect(frame(narrow).visible).toBe(1);
+  expect(frame({ ...whole, zoom: 1 }).visible).toBe(2);
 });
 
-it('keeps region batches independent of overlaps in the outside sequence', () => {
-  const pairs: [number, number, number, number][] = [];
-  for (let i = 0; i < 112; i++) {
-    const v = Math.floor(i / 7);
-    pairs.push([8 + (i % 7), v, 1, 1], [i % 7, v, 1, 1]);
-  }
-  for (const u of [16.5, 15.5, 8.5]) {
-    const source = placed([...pairs, [u, 0, 1, 1], [15, 0, 2, 1]]);
-    const root = { ...source.fragments[0]!, u: 0, v: 0, spanU: 32, spanV: 16 };
-    const regions = ['A', 'B'];
-    const nodes = source.nodes.map((node, i) => ({
-      ...node,
-      containerId: i >= pairs.length ? 'R' : i % 2 ? 'A' : 'B',
-    }));
-    const scene = {
-      ...source,
-      containers: [...source.containers, ...regions.map((id) => ({ id, parentId: 'R' }))],
-      fragments: [
-        root,
-        ...regions.map((id, i) => ({
-          ...root,
-          fragmentId: 'p:' + id,
-          logicalContainerId: id,
-          u: i * 8,
-          spanU: 7,
-        })),
-      ],
-      nodes: [
-        ...nodes.slice(0, 2),
-        nodes[pairs.length]!,
-        ...nodes.slice(2, pairs.length),
-        nodes.at(-1)!,
-      ],
-      placements: source.placements.map((row, i) => ({
-        ...row,
-        fragmentId: 'p:' + nodes[i]!.containerId,
-      })),
-    };
-    const { frame, pages } = prepare(scene, regions);
-    expect(pages.size).toBeLessThan(50);
-    for (const mode of ['plan', 'isometric'] as const) {
-      const view = frame({ ...whole, mode }, [1, 1]);
-      expect(view.visible).toBe(226);
-      expect(new Set(view.volumes.map((row) => row.id)).size).toBeLessThanOrEqual(8);
-      expect(frame({ ...whole, mode }, [0, 0]).visible).toBe(4);
-      if (mode === 'plan') {
-        const first = view.volumes.findIndex((row) => row.u === u);
-        expect(first).toBeGreaterThanOrEqual(0);
-        if (u === 8.5) {
-          expect(first).toBeGreaterThan(
-            view.volumes.findIndex((row) => row.u === 8 && row.v === 0),
-          );
-          expect(first).toBeLessThan(view.volumes.findIndex((row) => row.u === 9 && row.v === 0));
-        } else {
-          expect(first).toBeLessThan(view.volumes.findIndex((row) => row.u === 15));
-        }
-      }
-    }
-  }
-});
-
-it('batches overlapping grid layers even when the winning side alternates', () => {
-  const count = 256;
-  const base = placed(
-    Array.from({ length: count * 2 }, (_, i) => [i % 16, Math.floor((i % count) / 16), 1, 1]),
-  );
-  const root = { ...base.fragments[0]!, u: 0, v: 0, spanU: 16, spanV: 16 };
-  const inside = base.nodes.slice(0, count).map((node) => ({ ...node, containerId: 'A' }));
-  const outside = base.nodes
-    .slice(count)
-    .map((node) => ({ ...node, footprint: [0.75, 1] as const }));
-  const scene = {
-    ...base,
-    containers: [...base.containers, { id: 'A', parentId: 'R' }],
-    fragments: [root, { ...root, logicalContainerId: 'A', fragmentId: 'p:A' }],
-    placements: base.placements.map((row, i) =>
-      i < count ? { ...row, fragmentId: 'p:A' } : { ...row, u: row.u + 0.125, baseZ: 2 },
-    ),
-  };
-  // Every even outside row also reaches the next member. Separate
-  // pairs have no reason to serialize each other.
-  const shifted = outside.map((node) => ({ ...node, footprint: [0.5, 1] as const }));
-  const chains = prepare(
-    {
-      ...scene,
-      nodes: inside.flatMap((node, i) => [node, shifted[i]!]),
-      placements: scene.placements.map((row, i) =>
-        i < count ? row : { ...row, u: Math.floor(row.u) + (i % 2 ? 0.375 : 0.75) },
-      ),
-    },
-    ['A'],
-  );
-  expect(chains.pages.size).toBe(43);
-  for (const mode of ['plan', 'isometric'] as const) {
-    const open = chains.frame({ ...whole, mode }, [1]);
-    expect(new Set(open.volumes.map(({ id }) => id)).size).toBe(8);
-    expect(chains.frame({ ...whole, mode }, [0]).visible).toBe(count + 1);
-  }
-  const submitted = chains.frame(whole, [1]).volumes.map(({ u, v }) => u + 16 * v);
-  for (let i = 0; i < count; i += 2) {
-    const positions = [i, i + 0.75, i + 1, i + 1.375].map((x) => submitted.indexOf(x));
-    expect(positions).toEqual([...positions].sort((a, b) => a - b));
-  }
-
-  const paired = inside.flatMap((node, i) => [node, outside[i]!]);
-  for (const nodes of [
-    [...inside, ...outside],
-    [...outside, ...inside],
-    paired,
-    [...paired].reverse(),
-    inside.flatMap((node, i) => (i % 2 ? [outside[i]!, node] : [node, outside[i]!])),
+it('rejects nongrid data only with a budget, before a page can be installed', () => {
+  const overlap = placed([
+    [11, 11, 1, 1],
+    [11.5, 11, 1, 1],
+  ]);
+  expect(() => prepare(overlap, true)).toThrow();
+  expect(prepare(overlap).frame(whole).visible).toBe(2);
+  const snapshot = packScene(layoutGraph(summaryGraph()).scene);
+  for (const lod of [
+    null,
+    {},
+    ...[0, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].map((maxInstances) => ({
+      maxInstances,
+    })),
   ]) {
-    const { frame, pages, patch } = prepare({ ...scene, nodes }, ['A']);
-    expect(pages.size).toBe(43);
-    for (const mode of ['plan', 'isometric'] as const) {
-      const open = frame({ ...whole, mode }, [1]);
-      expect(open.visible).toBe(2 * count);
-      expect(new Set(open.volumes.map((row) => row.id)).size).toBe(8);
-      expect(frame({ ...whole, mode }, [0]).visible).toBe(count + 1);
-    }
-    const plan = frame(whole, [1]);
-    const order = plan.volumes.map(({ u, v }) => u + 16 * v);
-    for (let i = 0; i < count; i++) {
-      const firstInside = nodes.indexOf(inside[i]!) < nodes.indexOf(outside[i]!);
-      expect(order.indexOf(i) < order.indexOf(i + 0.125)).toBe(firstInside);
-    }
-    // Move the peak across groups with overlapping source-rank ranges.
-    expect(patch('0', 'metric', 0).leaderChange).toEqual(['0', '1']);
-    const collapsed = frame(whole, [0]);
-    expect(collapsed.visible).toBe(count + 1);
-    const exact = collapsed.volumes.slice(0, count + 1);
-    const peak = exact.findIndex(({ u }) => Number.isInteger(u));
-    expect(exact[peak]).toMatchObject({ u: 1, v: 0 });
-    const rival = exact.findIndex(({ u, v }) => u === 1.125 && v === 0);
-    expect(peak < rival).toBe(nodes.indexOf(inside[1]!) < nodes.indexOf(outside[1]!));
+    expect(() =>
+      prepareScene(snapshot, world, 'test', undefined, lod as { maxInstances: number }),
+    ).toThrow(/maxInstances/);
   }
+  let reads = 0;
+  const binding = prepareScene(snapshot, world, 'test', undefined, {
+    get maxInstances() {
+      return ++reads;
+    },
+  });
+  expect(binding.lod?.budget).toBe(1);
+  expect(reads).toBe(1);
 });

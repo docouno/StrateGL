@@ -43,10 +43,10 @@ test('exposes keyboard targets only at presentation boundaries', async ({ page }
     holdFrames(true);
     const engine = mount({
       scene: layout.packScene(layout.layoutGraph(graph).scene),
-      summaryRegions: ['A', 'B'],
+      lod: { maxInstances: 48_000 },
       viewMode: 'plan',
     });
-    engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+    engine.flyTo({ centerU: 11, centerV: 14, zoom: 0.5 }, 0);
     engine.interaction.select('n2');
   }, summaryGraph());
   await page.getByRole('application').focus();
@@ -72,8 +72,8 @@ test('exposes keyboard targets only at presentation boundaries', async ({ page }
 test('revises traversal, positions and directions without unloading any rows', async ({ page }) => {
   await summaryPage(page, { format: true });
   await page.getByRole('application').focus();
-  for (const [i, pitch] of [5, 12, 5].entries()) {
-    const closed = pitch === 5;
+  for (const [i, pitch] of [0.5, 12, 0.5].entries()) {
+    const closed = pitch === 0.5;
     if (i > 0) {
       await showPitch(page, pitch);
     }
@@ -83,14 +83,19 @@ test('revises traversal, positions and directions without unloading any rows', a
       const { focusedId, active } = await state(page);
       ids.push(focusedId);
       if (focusedId === 'B') {
-        expect(active).toMatchObject({ label: 'B children 1', size: 2, pos: 1 });
+        expect(active).toMatchObject({ label: 'B children ' + (closed ? 1 : 24), size: 2, pos: 1 });
       } else if (focusedId === 'n12') {
-        expect(active).toMatchObject({ label: 'n12 in B', level: 3, pos: 1, size: 1 });
+        expect(active).toMatchObject({
+          label: 'n12 in B',
+          level: 3,
+          pos: 1,
+          size: closed ? 1 : 24,
+        });
       } else if (focusedId === 'A') {
         expect(active?.label).toBe(closed ? 'A children 1' : 'A children 2');
       }
     }
-    expect(ids).toEqual(['R', 'B', 'n12', 'A', closed ? 'n0' : 'n11']);
+    expect(ids).toEqual(['R', 'B', 'n12', closed ? 'A' : 'n13', closed ? 'n0' : 'n11']);
     if (closed) {
       await page.keyboard.press('Shift+ArrowUp');
       expect(['R', 'B', 'n12']).toContain((await state(page)).focusedId);
@@ -113,6 +118,8 @@ for (const kind of ['node', 'landmark'] as const) {
     const id = landmark ? 'marker' : 'n0';
     await summaryPage(page, {
       format: true,
+      pitch: 0.2,
+      center: id,
       graph: landmark
         ? {
             ...graph,
@@ -124,24 +131,23 @@ for (const kind of ['node', 'landmark'] as const) {
     });
     await page.getByRole('application').focus();
     await page.evaluate((id) => window.runtimeLab.engine.interaction.setFocus(id), id);
-    for (const [i, pitch] of [5, 12, 5].entries()) {
+    for (const [i, pitch] of [0.2, 0.5, 2, 12, 2, 0.5, 0.2].entries()) {
       if (i > 0) {
-        await showPitch(page, pitch);
+        await showPitch(page, pitch, id);
       }
-      const closed = pitch === 5;
-      const owner = closed ? 'A' : 'A1';
+      const owner = pitch === 0.2 ? 'R' : pitch === 0.5 ? 'A' : 'A1';
       const label = id + ' in ' + owner;
-      const size = closed ? 1 : landmark ? 10 : 9;
-      const level = closed ? 3 : 4;
+      const size = pitch === 12 ? (landmark ? 10 : 9) : 1;
+      const level = pitch === 0.2 ? 2 : pitch === 0.5 ? 3 : 4;
       const info = { id, kind, containerId: owner, fragmentId: 'p:' + owner, setSize: size, level };
       const target = { id, kind, containerId: 'A1', fragmentId: 'p:A1' };
       const before = await state(page);
       expect(before).toMatchObject({
         focusedId: id,
-        active: { label, size, level, ...(landmark && !closed ? {} : { pos: 1 }) },
+        active: { label, size, level, ...(landmark && pitch === 12 ? {} : { pos: 1 }) },
       });
       expect(before.labels.filter(Boolean)).toEqual([label]);
-      if (closed) {
+      if (owner !== 'A1') {
         expect(before.live).not.toContain('A1');
       }
       for (const source of ['keyboard', 'pointer']) {
@@ -186,7 +192,7 @@ test('keeps hidden selection structural and clears stale default names while blu
   await click(page, 'n2');
   expect((await state(page)).live).toContain('Node n2');
   await page.locator('#sentinel').focus();
-  await showPitch(page, 5);
+  await showPitch(page, 0.5);
   const closed = await state(page);
   expect(closed).toMatchObject({
     focusedId: 'A',
@@ -217,9 +223,47 @@ test('keeps hidden selection structural and clears stale default names while blu
     ],
     selections: 2,
   });
-  await showPitch(page, 5);
+  await showPitch(page, 0.5);
   await click(page, 'n0');
   expect((await state(page)).live).toContain('Node n0, in A.');
+});
+
+test('restores focus through visible ancestors and excludes offscreen resident rows', async ({
+  page,
+}) => {
+  await summaryPage(page, { pitch: 12, center: 'n3', format: true });
+  await page.getByRole('application').focus();
+  await page.evaluate(() => {
+    const { interaction } = window.runtimeLab.engine;
+    interaction.select('n3');
+    interaction.setFocus('n3');
+  });
+  for (const [pitch, expected] of [
+    [0.2, 'R'],
+    [0.5, 'A'],
+    [2, 'A1'],
+    [12, 'n3'],
+  ] as const) {
+    await showPitch(page, pitch, 'n3');
+    expect(await state(page)).toMatchObject({ focusedId: expected, selection: ['n3'] });
+  }
+  await showPitch(page, 80, 'n12');
+  expect(await state(page)).toMatchObject({
+    focusedId: 'R',
+    selection: ['n3'],
+    active: { label: 'R children 1' },
+  });
+  await expect(
+    page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('n3')),
+  ).rejects.toThrow();
+  await showPitch(page, 12, 'n3');
+  expect(await state(page)).toMatchObject({ focusedId: 'n3', active: { selected: 'true' } });
+  await showPitch(page, 80, 'n12');
+  await page.keyboard.press('End');
+  const end = (await state(page)).focusedId;
+  expect(end).toBe('n21');
+  await showPitch(page, 12, 'n3');
+  expect(await state(page)).toMatchObject({ focusedId: end, selection: ['n3'] });
 });
 
 for (const controlled of [false, true]) {
@@ -230,6 +274,7 @@ for (const controlled of [false, true]) {
     await page.getByRole('application').focus();
     for (const [action, expected] of [
       ['none', 'n3'],
+      ['confirm ancestor', 'A'],
       ['[', 'n12'],
       ['Escape', null],
       ['Enter', 'A'],
@@ -254,10 +299,12 @@ for (const controlled of [false, true]) {
         },
         { controlled, initial },
       );
-      await showPitch(page, 5);
+      await showPitch(page, 0.5);
       expect(await state(page)).toMatchObject({ focusedId: 'A', selection: [initial] });
       switch (action) {
         case 'none':
+          break;
+        case 'confirm ancestor':
           await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('A'));
           break;
         case 'clear':
@@ -279,7 +326,7 @@ for (const controlled of [false, true]) {
               const { engine } = window.runtimeLab;
               const { frameId } = engine.getStats();
               engine.setScene(structuredClone(window.summaryLab.scene), {
-                summaryRegions: ['A', 'B'],
+                lod: { maxInstances: 48_000 },
               });
               return frameId;
             }),
@@ -323,7 +370,7 @@ test('publishes the new tree before callbacks and drops old hits after reentrant
         });
         engine.setScene(layout.packScene(scene()));
       };
-      window.summaryLab.pose(5, 'n3');
+      window.summaryLab.pose(0.5, 'n3');
     });
   });
   expect(published).toEqual({ focus: 'A', hover: 'A', label: 'Container A, 1 item', visible: 2 });
@@ -334,7 +381,7 @@ test('publishes the new tree before callbacks and drops old hits after reentrant
   ).not.toContain('A');
 });
 
-test('rebuilds traversal only when the region partition of the same snapshot changes', async ({
+test('keeps hidden rows out of keyboard traversal after zoom, edits and budget changes', async ({
   page,
 }) => {
   await runtimePage(page);
@@ -364,17 +411,20 @@ test('rebuilds traversal only when the region partition of the same snapshot cha
       return reads >= nodes.length;
     }
     const changes = {
-      grouped: () => engine.setScene(scene, { summaryRegions: ['A', 'B'] }),
+      grouped: () => {
+        engine.setScene(scene, { lod: { maxInstances: 48_000 } });
+        engine.flyTo({ centerU: 11, centerV: 14, zoom: 0.1 }, 0);
+      },
       expanded: () => engine.flyTo({ centerU: 11, centerV: 14, zoom: 80 }, 0),
-      collapsed: () => engine.flyTo({ centerU: 11, centerV: 14, zoom: 1 }, 0),
+      collapsed: () => engine.flyTo({ centerU: 11, centerV: 14, zoom: 0.1 }, 0),
       promoted: () => engine.patchAttribute('n0', 'metric', 0),
-      regrouped: () => engine.setScene(scene, { summaryRegions: ['R'] }),
+      rebudgeted: () => engine.setScene(scene, { lod: { maxInstances: 64_000 } }),
     };
     return { home, changes };
   }, summaryGraph());
   await rendered(page);
   const builds: Record<string, boolean> = { ordinary: await probe.evaluate(({ home }) => home()) };
-  for (const step of ['grouped', 'expanded', 'collapsed', 'promoted', 'regrouped'] as const) {
+  for (const step of ['grouped', 'expanded', 'collapsed', 'promoted', 'rebudgeted'] as const) {
     const before = await probe.evaluate(({ changes }, step) => {
       const { frameId } = window.runtimeLab.engine.getStats();
       changes[step]();
@@ -385,11 +435,11 @@ test('rebuilds traversal only when the region partition of the same snapshot cha
   }
   expect(builds).toEqual({
     ordinary: true,
-    grouped: true,
+    grouped: false,
     expanded: false,
     collapsed: false,
     promoted: false,
-    regrouped: true,
+    rebudgeted: false,
   });
 });
 
@@ -404,8 +454,8 @@ test('refreshes a warm traversal when a focus listener reinstalls the same snaps
     const { engine } = window.runtimeLab;
     window.summaryLab.observeFocus = () => {
       delete window.summaryLab.observeFocus;
-      engine.setScene(structuredClone(scene), { summaryRegions: ['A', 'B'] });
-      engine.setScene(scene, { summaryRegions: ['A', 'B'] });
+      engine.setScene(structuredClone(scene), { lod: { maxInstances: 48_000 } });
+      engine.setScene(scene, { lod: { maxInstances: 48_000 } });
     };
   });
   await page.keyboard.press(']');
@@ -433,7 +483,7 @@ test('publishes the collapsed tree after a nested selection sync in describeTarg
     let synced = false;
     const engine = mount({
       scene: layout.packScene(layout.layoutGraph(graph).scene),
-      summaryRegions: ['A', 'B'],
+      lod: { maxInstances: 48_000 },
       viewMode: 'plan',
       interaction: {
         selection: ['n2'],
@@ -472,7 +522,7 @@ test('publishes the collapsed tree after a nested selection sync in describeTarg
         observations.push(readActive());
       });
       const { frameId } = engine.getStats();
-      engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+      engine.flyTo({ centerU: 11, centerV: 14, zoom: 0.5 }, 0);
       return frameId;
     }
     return { collapse, events, observations };
@@ -521,7 +571,7 @@ for (const action of ['setFocus', 'sync'] as const) {
       interaction.subscribe(() => seen.push(read()));
       return seen;
     }, action);
-    await showPitch(page, 5);
+    await showPitch(page, 0.5);
     expect(await observations.jsonValue()).toEqual([
       action === 'setFocus'
         ? { focusedId: 'B', selection: ['n2', 'n3'], label: 'B children 1', selected: 'false' }
@@ -538,7 +588,7 @@ for (const source of ['select', 'focus', 'sort before focus', 'both formatters']
         const { layout, mount } = window.runtimeLab;
         const engine = mount({
           scene: layout.packScene(layout.layoutGraph(graph).scene),
-          summaryRegions: ['A', 'B'],
+          lod: { maxInstances: 48_000 },
           viewMode: 'plan',
           interaction: {
             selection: source === 'both formatters' ? ['n0', 'n3', 'n2'] : ['n0', 'n2', 'n3'],
@@ -580,7 +630,7 @@ for (const source of ['select', 'focus', 'sort before focus', 'both formatters']
             },
           },
         });
-        engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+        engine.flyTo({ centerU: 11, centerV: 14, zoom: 0.5 }, 0);
       },
       { graph: summaryGraph(), source },
     );
@@ -620,7 +670,7 @@ test('preserves Enter intent when describing the new focus redirects it', async 
     const engine = mount({
       scene: layout.packScene(layout.layoutGraph(graph).scene),
       viewMode: 'plan',
-      summaryRegions: ['A', 'B'],
+      lod: { maxInstances: 48_000 },
       interaction: {
         selection: ['n0', 'n12'],
         onSelectionChange: ({ next }) => {
@@ -637,7 +687,7 @@ test('preserves Enter intent when describing the new focus redirects it', async 
         },
       },
     });
-    engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+    engine.flyTo({ centerU: 11, centerV: 14, zoom: 0.5 }, 0);
   }, summaryGraph());
   await rendered(page);
   await page.getByRole('application').focus();
@@ -661,7 +711,7 @@ test('stops an oscillating formatter without leaving stale speech or blocking in
     const engine = mount({
       scene: layout.packScene(layout.layoutGraph(graph).scene),
       viewMode: 'plan',
-      summaryRegions: ['A', 'B'],
+      lod: { maxInstances: 48_000 },
       interaction: {
         selection: ['n0', 'n12'],
         onSelectionChange: ({ next }) => engine.interaction.sync({ selection: next }),
@@ -678,7 +728,7 @@ test('stops an oscillating formatter without leaving stale speech or blocking in
         },
       },
     });
-    engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+    engine.flyTo({ centerU: 11, centerV: 14, zoom: 0.5 }, 0);
     return () => attempts;
   }, summaryGraph());
   await rendered(page);
@@ -722,7 +772,7 @@ for (const callback of ['describeTarget', 'focus', 'select'] as const) {
         }
         const engine = mount({
           scene: layout.packScene(layout.layoutGraph(graph).scene),
-          summaryRegions: ['A', 'B'],
+          lod: { maxInstances: 48_000 },
           viewMode: 'plan',
           interaction: { selection: ['n2', 'n3'] },
           accessibility: {
@@ -744,7 +794,7 @@ for (const callback of ['describeTarget', 'focus', 'select'] as const) {
     const before = await page.evaluate(() => {
       const { engine } = window.runtimeLab;
       const { frameId } = engine.getStats();
-      engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+      engine.flyTo({ centerU: 11, centerV: 14, zoom: 0.5 }, 0);
       return frameId;
     });
     await rendered(page, before);
@@ -771,7 +821,7 @@ for (const controlled of [false, true]) {
         let fail = true;
         const engine = mount({
           scene: layout.packScene(layout.layoutGraph(graph).scene),
-          summaryRegions: ['A', 'B'],
+          lod: { maxInstances: 48_000 },
           viewMode: 'plan',
           interaction: controlled
             ? {
@@ -791,7 +841,7 @@ for (const controlled of [false, true]) {
             },
           },
         });
-        engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+        engine.flyTo({ centerU: 11, centerV: 14, zoom: 0.5 }, 0);
       },
       { graph: summaryGraph(), controlled },
     );
@@ -827,7 +877,7 @@ for (const action of ['replaces the scene', 'throws'] as const) {
         });
         const engine = mount({
           scene: layout.packScene(layout.layoutGraph(graph).scene),
-          summaryRegions: ['A', 'B'],
+          lod: { maxInstances: 48_000 },
           viewMode: 'plan',
           accessibility: {
             describeTarget(target) {
@@ -857,7 +907,7 @@ for (const action of ['replaces the scene', 'throws'] as const) {
     const before = await page.evaluate(() => {
       const { engine } = window.runtimeLab;
       engine.interaction.setFocus('n3');
-      engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+      engine.flyTo({ centerU: 11, centerV: 14, zoom: 0.5 }, 0);
       return engine.getStats().frameId;
     });
     await rendered(page, before);

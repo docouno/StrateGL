@@ -16,6 +16,8 @@ import { rendered, runtimePage } from './runtime-fixture.js';
 
 interface SummaryOptions {
   mode?: ViewMode;
+  maxInstances?: number;
+  fullWindow?: boolean;
   pitch?: number;
   center?: string;
   controlled?: boolean;
@@ -48,8 +50,21 @@ declare global {
 export async function summaryPage(page: Page, options: SummaryOptions = {}): Promise<void> {
   await runtimePage(page);
   await page.evaluate(
-    ({ mode = 'plan', pitch = 5, center, graph, controlled, format }) => {
-      const { layout, mount } = window.runtimeLab;
+    ({
+      mode = 'plan',
+      pitch = 0.5,
+      maxInstances = 48_000,
+      center,
+      graph,
+      controlled,
+      format,
+      fullWindow,
+    }) => {
+      const { layout, mount, host } = window.runtimeLab;
+      if (fullWindow) {
+        host.style.width = '100vw';
+        host.style.height = '100vh';
+      }
       const scene = layout.packScene(layout.layoutGraph(graph).scene);
       const events: SummaryLab['events'] = {
         selection: [],
@@ -66,7 +81,7 @@ export async function summaryPage(page: Page, options: SummaryOptions = {}): Pro
       }
       const engine = mount({
         scene,
-        summaryRegions: ['A', 'B'],
+        lod: { maxInstances },
         viewMode: mode,
         interaction: {
           ...(controlled && { selection: [], hover: null }),

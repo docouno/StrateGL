@@ -37,7 +37,7 @@ export function openSession(
       if (active) {
         observeFrame(engine);
         frameListener?.(submittedAt);
-        hud.frame();
+        hud.frame(prepared.options.lod?.maxInstances ?? null);
       }
     },
     onStateChange(state) {
@@ -52,32 +52,22 @@ export function openSession(
   const canvas = host.querySelector('canvas')!;
   const surface = canvas.parentElement!;
 
-  function resetView(mode: Settings['mode']) {
-    if (!prepared.options.summaryRegions) {
+  function resetView({ mode, scene }: Settings) {
+    if (scene !== 'lod-regions') {
       fitScene(engine, prepared.snapshot);
       return;
     }
-    // Center the root on the ground and cap the initial cell pitch at five CSS pixels.
-    const { u, v, spanU, spanV, bounds } = prepared.snapshot.fragments[0]!;
-    const iso = mode === 'isometric';
-    const width = iso ? spanU + spanV : spanU;
-    const height = iso ? width / 2 + 2 * Math.sqrt(1.5) * bounds.maxHeightZ : spanV;
-    const scale = Math.min(
-      iso ? 5 / Math.sqrt(1.25) : 5,
-      Math.max(1, surface.clientWidth) / width,
-      Math.max(1, surface.clientHeight) / height,
-    );
-    engine.flyTo(
-      { centerU: u + spanU / 2, centerV: v + spanV / 2, zoom: iso ? 2 * scale : scale },
-      0,
-    );
+    // Begin with two summaries, before either neighbor has earned priority.
+    const { u, v, spanU, spanV } = prepared.snapshot.fragments[0]!;
+    const zoom = mode === 'plan' ? 2 : 4 / Math.sqrt(1.25);
+    engine.flyTo({ centerU: u + spanU / 2, centerV: v + spanV / 2, zoom }, 0);
   }
 
   window.__observeWorkbench?.({ type: 'mount', readStats: () => engine.getStats() });
   hud.attach(engine, host);
   onState(engine.getStats().state);
-  observeScene(initial.scene, prepared.placed);
-  resetView(initial.mode);
+  observeScene(initial.scene, prepared);
+  resetView(initial);
   let applied = initial;
   return {
     engine,
@@ -91,10 +81,14 @@ export function openSession(
       const changed = applied.scene !== settings.scene;
       if (changed) {
         prepared = preparePreset(settings.scene);
+        // Presets have independent ID spaces, even when they reuse an ID.
+        engine.interaction.clearSelection();
+        engine.interaction.setFocus(null);
+        engine.interaction.setHover(null);
       }
       if (changed || restoreScene) {
         engine.setScene(prepared.snapshot, prepared.options);
-        observeScene(settings.scene, prepared.placed);
+        observeScene(settings.scene, prepared);
       }
       if (applied.mode !== settings.mode || restoreScene) {
         engine.setViewMode(settings.mode);
@@ -106,7 +100,7 @@ export function openSession(
         engine.setReducedMotion(reducedMotion(settings));
       }
       if (changed || action !== 'change') {
-        resetView(settings.mode);
+        resetView(settings);
       }
       applied = settings;
     },

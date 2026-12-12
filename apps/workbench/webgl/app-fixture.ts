@@ -267,3 +267,42 @@ export function pixelDiff(page: Page, first: Buffer, second: Buffer): Promise<nu
 export function imageColors(page: Page, image: Buffer): Promise<number> {
   return imageStats(page, image);
 }
+
+export function frame(page: Page) {
+  return page.evaluate(() => window.appTrace.frames.at(-1)!);
+}
+
+// Recover the camera basis from two CSS samples and project layout points independently.
+export function projection({ stats, unit, origin }: Frame) {
+  const scale = unit.x - origin.x;
+  const iso = stats.viewMode === 'isometric';
+  return {
+    pitch: Math.hypot(scale, unit.y - origin.y),
+    project(this: void, u: number, v: number, z = 0) {
+      return {
+        x: origin.x + scale * (iso ? u - v : u),
+        y: origin.y + scale * (iso ? (u + v) / 2 - Math.sqrt(1.5) * z : v),
+      };
+    },
+  };
+}
+
+export async function zoomTo(page: Page, pitch: number) {
+  const previous = await frame(page);
+  const before = projection(previous);
+  const { width, height } = page.viewportSize()!;
+  const delta = Math.round(500 * Math.log(before.pitch / pitch));
+  await page.mouse.move(width / 2, height / 2);
+  // Chromium converts the synthetic wheel delta from device to CSS pixels.
+  await page.mouse.wheel(0, delta * previous.stats.dpr);
+  await expect.poll(() => page.evaluate(() => window.appTrace.wheelDelta)).toBe(delta);
+  const ratio = Math.exp(-delta * 0.002);
+  await expect
+    .poll(async () => projection(await frame(page)).pitch)
+    .toBeCloseTo(before.pitch * ratio, 3);
+  await waitIdle(page);
+  const next = await frame(page);
+  expect(next.origin.x - width / 2).toBeCloseTo((previous.origin.x - width / 2) * ratio);
+  expect(next.origin.y - height / 2).toBeCloseTo((previous.origin.y - height / 2) * ratio);
+  return next;
+}

@@ -11,7 +11,7 @@ See the [runnable example](../packages/strategl/examples/transfer.mjs). Import o
 
 ## Placed input
 
-For a tree without positions, use [nested graph layout](graph-layout.md) and pass `layoutGraph(graph).scene` to `packScene`. The separate leaf grid descriptions stay with the caller.
+For a tree without positions, use [nested graph layout](graph-layout.md) and pass `layoutGraph(graph).scene` to `packScene`. The separate leaf grid descriptions stay with the caller. The mounted [local detail pyramid](spatial-summaries.md) uses the packed fragment indices and original row addresses. Its technical groups, resident pages and camera history live outside the snapshot.
 
 `packScene(scene)` accepts ordered tables of containers, nodes, landmarks and edges, plus their explicitly supplied geometry. A container names its parent, with `null` at a root. Container, node and landmark IDs share one namespace. Edge, fragment and corridor IDs each have their own namespace. A node or landmark belongs to a container and has one placement in its primary fragment. Each primary names its logical container and its spatial host (the parent, or itself at a root). Input can contain any finite nesting depth and direct leaves alongside child containers.
 

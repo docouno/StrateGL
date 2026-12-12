@@ -122,6 +122,8 @@ test('runs the complete 10k benchmark from Controls and downloads its software d
   expect(report.warmInit).toHaveLength(3);
   for (const warm of report.warmInit) {
     expect(warm.chunkUploads).toBeGreaterThan(0);
+    expect(warm.submittedInstances).toBeGreaterThan(warm.visibleInstances);
+    expect(warm).toMatchObject({ requiredInstances: null, deferredExpansions: 0 });
     expect(warm.buildMs).toBeGreaterThan(0);
     expect(warm.packMs).toBeGreaterThan(0);
     expect(warm.setSceneMs).toBeGreaterThan(0);
@@ -133,7 +135,15 @@ test('runs the complete 10k benchmark from Controls and downloads its software d
   for (const trajectory of report.trajectories) {
     expect(trajectory.sampleCount).toBe(120);
     expect(trajectory.samples).toHaveLength(120);
-    expect(trajectory.samples.every((sample) => sample.chunkUploads === 0)).toBe(true);
+    expect(
+      trajectory.samples.every(
+        (sample) =>
+          sample.chunkUploads === 0 &&
+          sample.submittedInstances >= sample.visibleInstances &&
+          sample.requiredInstances === null &&
+          sample.deferredExpansions === 0,
+      ),
+    ).toBe(true);
     expect(trajectory.frameMs!.p50).toBeGreaterThan(0);
     for (const summary of [trajectory.frameMs, trajectory.cpuPrepMs]) {
       expect(summary!.p95).toBeGreaterThanOrEqual(summary!.p50);

@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { buildTargetIndex } from '../src/interaction/target-index.js';
 import {
   layoutGraph,
   packScene,
@@ -7,6 +8,10 @@ import {
   type SceneSnapshot,
 } from '../src/layout.js';
 import { buildSummaries, RUN_STRIDE, type SummaryRegion } from '../src/layout/summary.js';
+import { createSelector } from '../src/runtime/selector.js';
+import { createViewportCamera } from '../src/viewport/camera.js';
+import { checkFlatBlocks } from './block-pages.js';
+import { checkFlatCoverage } from './lod-reference.js';
 import { summaryGraph } from './summary-fixture.js';
 
 const root = { id: 'R', parentId: null };
@@ -27,7 +32,6 @@ function flat(count: number, heightEnvelope = 8): LayoutGraph {
 function summarize(snapshot: SceneSnapshot, heights: readonly number[]) {
   return buildSummaries(
     snapshot,
-    ['R'],
     ({ chunk, kind, row }) => heights[snapshot.chunks[chunk]![kind].entityIndex[row]!]!,
   );
 }
@@ -68,18 +72,13 @@ it('matches direct source counts, coverage and heights throughout a two-region r
     ['A2', 14, 18, 5, 5],
     ['B', 2, 2, 13, 11],
   ]);
-  const ids = ['B', 'A'];
   const heights: number[] = scene.nodes.map((_, i) =>
     i === 0 ? 3.98 : i === 9 || i === 12 ? 2.985 : 0.36,
   );
-  const model = buildSummaries(
-    snapshot,
-    ids,
-    ({ chunk, kind, row }) => heights[snapshot.chunks[chunk]![kind].entityIndex[row]!]!,
-  );
-  ids.length = 0;
-  expect([...model.regionByFragment]).toEqual([-1, 0, 0, 0, 1]);
-  const a = model.regions[0]!;
+  const model = summarize(snapshot, heights);
+  expect(model.regions.map(({ id }) => id)).toEqual(['R', 'B', 'A', 'A1', 'A2']);
+  expect([...model.regionByFragment]).toEqual([0, 2, 3, 4, 1]);
+  const a = model.regions[2]!;
   const b = model.regions[1]!;
   expect(a).toMatchObject({
     id: 'A',
@@ -90,7 +89,7 @@ it('matches direct source counts, coverage and heights throughout a two-region r
   });
   expect(b).toMatchObject({
     id: 'B',
-    extent: 1,
+    extent: 2,
     count: 24,
     density: 24 / 143,
     peak: { id: 'n12' },
@@ -109,7 +108,7 @@ it('matches direct source counts, coverage and heights throughout a two-region r
       [12, 36],
     ] as const;
     for (const [i, [lo, hi]] of ranges.entries()) {
-      const t = model.totals[i]!;
+      const t = model.regions[model.regionByFragment[i]!]!;
       const values = heights.slice(lo, hi);
       const sum = values.reduce((n, h) => n + h, 0);
       expect(t.count).toBe(hi - lo);
@@ -120,7 +119,8 @@ it('matches direct source counts, coverage and heights throughout a two-region r
       expect(t.peak!.height).toBe(Math.max(...values));
     }
     for (const region of model.regions) {
-      const rows = region === a ? scene.placements.slice(0, 12) : scene.placements.slice(12);
+      const [lo, hi] = ranges[region.fragmentIndex]!;
+      const rows = scene.placements.slice(lo, hi);
       const peak = region.peak!;
       const { chunk, kind, row } = peak.address;
       expect(snapshot.chunks[chunk]![kind].entityIndex[row]).toBe(peak.rank);
@@ -164,8 +164,10 @@ it('matches direct source counts, coverage and heights throughout a two-region r
     [3.98, 'n0'],
   ] as const) {
     const patch = model.preparePatch('n0', height)!;
-    expect(patch.peak!.id).toBe(winner);
-    expect(patch.cells).toHaveLength(a.peak!.id === winner ? 1 : 2);
+    expect(patch.changes.map((change) => change.regionIndex)).toEqual([3, 2, 0]);
+    const change = patch.changes[1]!;
+    expect(change.peak.id).toBe(winner);
+    expect(change.cells).toHaveLength(a.peak!.id === winner ? 1 : 2);
     verify();
     patch.commit();
     heights[0] = height;
@@ -180,8 +182,8 @@ it('matches direct source counts, coverage and heights throughout a two-region r
 
 it('distinguishes equal peaks and weights by object across uneven, unary and empty groups', () => {
   const scene = layoutGraph(flat(3)).scene;
-  expect(summarize(packScene(scene), [7, 1, 1]).totals[0]!.meanHeight).toBe(3);
-  expect(summarize(packScene(scene), [7, 5, 6]).totals[0]!.meanHeight).toBe(6);
+  expect(summarize(packScene(scene), [7, 1, 1]).regions[0]!.meanHeight).toBe(3);
+  expect(summarize(packScene(scene), [7, 5, 6]).regions[0]!.meanHeight).toBe(6);
   const graph = flat(4);
   const { scene: tree } = layoutGraph({
     ...graph,
@@ -194,21 +196,21 @@ it('distinguishes equal peaks and weights by object across uneven, unary and emp
   });
   const result = summarize(packScene(tree), [7, 1, 1, 1]);
   for (const i of [0, 1]) {
-    expect(result.totals[i]).toMatchObject({
+    expect(result.regions[result.regionByFragment[i]!]).toMatchObject({
       count: 4,
       occupiedArea: 4,
       meanHeight: 2.5,
       peak: { id: 'n0' },
     });
   }
-  expect(result.totals[4]).toMatchObject({
+  expect(result.regions[result.regionByFragment[4]!]).toMatchObject({
     count: 0,
     occupiedArea: 0,
     meanHeight: 0,
     density: 0,
     peak: null,
   });
-  const empty = buildSummaries(packScene(tree), ['empty'], () => 0).regions[0]!;
+  const empty = result.regions[result.regionByFragment[4]!]!;
   expect(empty).toMatchObject({ peak: null, cells: [] });
 });
 
@@ -222,7 +224,7 @@ it('includes a direct landmark once and retains descendant and port bounds', () 
     nodes: [{ id: 'b:R', containerId: 'child' }],
     landmarks: [{ id: 'm', kind: 'mark', containerId: 'R', footprint: [3, 2], heightEnvelope: 4 }],
   });
-  const result = buildSummaries(packScene(scene), ['R'], ({ kind }) => (kind === 'nodes' ? 1 : 3));
+  const result = buildSummaries(packScene(scene), ({ kind }) => (kind === 'nodes' ? 1 : 3));
   const region = result.regions[0]!;
   expect(region).toMatchObject({
     count: 2,
@@ -238,7 +240,8 @@ it('includes a direct landmark once and retains descendant and port bounds', () 
       address: { kind: 'landmarks' },
     },
   });
-  expect(region.cells.every((cell) => cell.bounds.maxHeightZ === 22)).toBe(true);
+  expect(Math.max(...region.cells.map((cell) => cell.bounds.maxHeightZ))).toBe(4);
+  expect(result.regions[result.regionByFragment[1]!]!.bounds.maxHeightZ).toBe(22);
   result.preparePatch('m', 0)!.commit();
   expect(region.peak!.id).toBe('b:R');
 });
@@ -297,8 +300,8 @@ it('retains a tiny residual, re-elects a neighbor within one group and breaks ze
   const region = model.regions[0]!;
   expect(region.cells[0]!.blockHeight).toBe(tiny);
   const patch = model.preparePatch('n0', 0)!;
-  expect(patch.cells).toEqual([0]);
-  expect(patch.nextCells[0]!.blockHeight).toBe(0);
+  expect(patch.changes[0]!.cells).toEqual([0]);
+  expect(patch.changes[0]!.nextCells[0]!.blockHeight).toBe(0);
   patch.commit();
   expect(region.peak!.id).toBe('n1');
   model.preparePatch('n1', 0)!.commit();
@@ -315,7 +318,7 @@ it('preserves reductions and support under reordering of the source tables at fi
   };
   function result(input: PlacedScene) {
     const snapshot = packScene(input);
-    return buildSummaries(snapshot, ['R'], ({ chunk, row }) => {
+    return buildSummaries(snapshot, ({ chunk, row }) => {
       const node = snapshot.nodes[snapshot.chunks[chunk]!.nodes.entityIndex[row]!]!;
       return node.id === 'n2' || node.id === 'n10' ? 2 ** 32 : 1e-7;
     }).regions[0]!;
@@ -329,9 +332,9 @@ it('preserves reductions and support under reordering of the source tables at fi
 
 it('updates a bounded reduction path for a wide leaf and iterates through deep wrappers', () => {
   const wide = packScene(layoutGraph(flat(4096)).scene);
-  const model = buildSummaries(wide, ['R'], () => 1);
+  const model = buildSummaries(wide, () => 1);
   const patch = model.preparePatch('n0', 0)!;
-  expect(patch.visited).toBeLessThan(100);
+  expect(patch.visited).toBeLessThan(150);
   patch.commit();
   expect(model.regions[0]!.peak!.id).toBe('n1');
   const count = 10000;
@@ -343,48 +346,46 @@ it('updates a bounded reduction path for a wide leaf and iterates through deep w
     })),
     nodes: [{ id: 'deep', containerId: String(count - 1) }],
   });
-  const wrappers = buildSummaries(packScene(deep.scene), ['0'], () => 1);
-  wrappers.preparePatch('deep', 0)!.commit();
+  const snapshot = packScene(deep.scene);
+  const wrappers = buildSummaries(snapshot, () => 1);
+  expect(wrappers.regions).toHaveLength(count);
+  const shared = wrappers.regions[0]!.cells;
+  expect(wrappers.regions.every((part) => part.cells === shared && part.end === count)).toBe(true);
+  const change = wrappers.preparePatch('deep', 0)!;
+  expect(change.changes).toHaveLength(count);
+  expect(change.visited).toBe(count + 2);
+  change.commit();
   expect(wrappers.regions[0]).toMatchObject({ count: 1, peak: { id: 'deep', height: 0 } });
+  const selector = createSelector(buildTargetIndex(snapshot), wrappers);
+  const selected = selector.select(
+    createViewportCamera({ mode: 'plan', widthCss: 64, heightCss: 64, zoom: 3 }),
+    100_000,
+    { id: null, revision: 0 },
+    { cost: () => 1 },
+  );
+  expect(selected.active).toHaveLength(count);
 });
 
 it('rejects invalid regions and inconsistent ownership, while accepting edges without routes', () => {
   const { scene } = layoutGraph(summaryGraph());
   const edge = { id: 'e', source: { entityId: 'n0' }, target: { entityId: 'n1' }, directed: false };
   const snapshot = packScene({ ...scene, edges: [edge] });
-  const model = buildSummaries(snapshot, ['A'], () => 1);
-  const a = model.regions[0]!;
+  const model = buildSummaries(snapshot, () => 1);
+  const a = model.regions[model.regionByFragment[1]!]!;
   expect(a.count).toBe(12);
-  const outside = model.preparePatch('n12', 3)!;
-  expect(outside).toMatchObject({ regionIndex: -1, cells: [], peak: null });
-  outside.commit();
-  expect(model.totals[0]!.peak!.id).toBe('n12');
+  const patch = model.preparePatch('n12', 3)!;
+  expect(patch.changes.map((change) => change.regionIndex)).toEqual([1, 0]);
+  patch.commit();
+  expect(model.regions[0]!.peak!.id).toBe('n12');
   expect(a.peak!.id).toBe('n0');
-  for (const ids of [null, new Array<string>(1), ['b:A'], ['n0'], ['A', 'A'], ['A2', 'A']]) {
-    expect(() => buildSummaries(snapshot, ids as string[], () => 1)).toThrow(/summary/i);
-  }
-  const hole = new Array<string>(1);
-  const inherited = ['A'];
-  let reads = 0;
-  Object.defineProperty(inherited, 0, {
-    get() {
-      reads++;
-      return 'A';
-    },
-  });
-  Object.setPrototypeOf(hole, inherited);
-  expect(() => buildSummaries(snapshot, hole, () => 1)).toThrow(/summary/i);
-  expect(reads).toBe(0);
   const fragments = snapshot.fragments.map((f) =>
     f.logicalContainerId === 'A1' ? { ...f, spatialHostId: 'B' } : f,
   );
-  expect(() => buildSummaries({ ...snapshot, fragments }, ['A', 'A1'], () => 1)).toThrow(
-    /ownership/,
-  );
+  expect(() => buildSummaries({ ...snapshot, fragments }, () => 1)).toThrow(/ownership/);
   const narrow = snapshot.fragments.map((f) =>
     f.logicalContainerId === 'A' ? { ...f, bounds: { ...f.bounds, maxHeightZ: 3 } } : f,
   );
-  expect(() => buildSummaries({ ...snapshot, fragments: narrow }, ['A'], () => 1)).toThrow(
+  expect(() => buildSummaries({ ...snapshot, fragments: narrow }, () => 1)).toThrow(
     /bounds exclude a descendant/,
   );
   const points = [
@@ -395,7 +396,7 @@ it('rejects invalid regions and inconsistent ownership, while accepting edges wi
     { ...scene, edges: [edge], routes: [{ edgeId: 'e', points }] },
     { ...scene, corridors: [{ id: 'p', points }] },
   ]) {
-    expect(() => buildSummaries(packScene(withPath), ['A'], () => 1)).toThrow(/corridors/);
+    expect(() => buildSummaries(packScene(withPath), () => 1)).toThrow(/corridors/);
   }
 });
 
@@ -406,8 +407,8 @@ it('checks containment, integer grid and disjoint interiors, allowing a shared b
   });
   const [first, second] = scene.placements;
   const [outer, left, right] = scene.fragments;
-  const make = (input: Partial<PlacedScene>, ids = ['R']) =>
-    buildSummaries(packScene({ ...scene, ...input }), ids, () => 1);
+  const make = (input: Partial<PlacedScene>) =>
+    buildSummaries(packScene({ ...scene, ...input }), () => 1);
   const replace = (change: Partial<PlacedScene['placements'][number]>) =>
     make({ placements: [{ ...first!, ...change }, second!] });
   expect(() => replace({ baseZ: 1 })).toThrow(/grounded/);
@@ -421,8 +422,141 @@ it('checks containment, integer grid and disjoint interiors, allowing a shared b
   expect(() => make({ fragments: [outer!, { ...left!, u: outer!.spanU }, right!] })).toThrow(
     /outside/,
   );
-  for (const ids of [['R'], ['left', 'right']]) {
-    const overlap = { ...right!, u: left!.u, v: left!.v };
-    expect(() => make({ fragments: [outer!, left!, overlap] }, ids)).toThrow(/Overlapping/);
+  const overlap = { ...right!, u: left!.u, v: left!.v };
+  expect(() => make({ fragments: [outer!, left!, overlap] })).toThrow(/Overlapping/);
+});
+
+it('partitions only wide lists and keeps crossing landmarks whole across chunk boundaries', () => {
+  const small = buildSummaries(packScene(layoutGraph(flat(256)).scene), () => 1);
+  expect(small.regions).toHaveLength(1);
+  expect(small.regions[0]!.rows).toHaveLength(256);
+  const { scene } = layoutGraph({
+    ...flat(256),
+    landmarks: [{ id: 'm', kind: 'mark', containerId: 'R', footprint: [3, 2], heightEnvelope: 9 }],
+  });
+  const shifted = {
+    ...scene,
+    placements: scene.placements.map((row) => (row.entityId === 'm' ? { ...row, u: 15 } : row)),
+  };
+  const make = (origin: number) =>
+    buildSummaries(packScene({ ...shifted, origin: { u: origin, v: origin } }), ({ kind }) =>
+      kind === 'landmarks' ? 9 : 1,
+    );
+  const first = make(0);
+  const second = make(9);
+  expect(first.regions[0]!.peak!.address).not.toEqual(second.regions[0]!.peak!.address);
+  const parts = (model: typeof first) =>
+    model.regions.map(({ rows, parent, level, tileU, tileV, count, cells, bounds }) => ({
+      rows,
+      parent,
+      level,
+      tileU,
+      tileV,
+      count,
+      cells,
+      bounds,
+    }));
+  expect(parts(second)).toEqual(parts(first));
+  expect(first.regions[0]!.children.length).toBeGreaterThan(1);
+  expect(first.regions.flatMap((part) => part.rows).sort((a, b) => a - b)).toEqual(
+    Array.from({ length: 257 }, (_, i) => i),
+  );
+  const leaf = first.regions[first.regionByRank[256]!]!;
+  expect(leaf).toMatchObject({
+    kind: 'direct',
+    tileU: 0,
+    level: 0,
+    bounds: { maxU: 18, maxHeightZ: 9 },
+    peak: { id: 'm', rank: 256, u: 15, containerId: 'R', fragmentId: 'p:R' },
+  });
+  expect(supports(leaf, false)).toContain('15,1,3,2');
+  expect(supports(leaf, true)).not.toContain('15,1,3,2');
+});
+
+it('bounds broad primary groups and separates a mixed owner’s direct objects', () => {
+  for (const n of [256, 257]) {
+    const children = Array.from({ length: n }, (_, i) => ({ id: 'c' + i, parentId: 'R' }));
+    const { scene } = layoutGraph({
+      ...flat(1),
+      containers: [root, ...children],
+      landmarks: [{ id: 'b:R', kind: 'mark', containerId: 'R', footprint: [3, 2] }],
+    });
+    const model = buildSummaries(packScene(scene), () => 1);
+    const top = model.regions[0]!;
+    expect(top.children.length).toBe(n === 256 ? 257 : 2);
+    expect(model.regions.filter((part) => part.kind === 'primary')).toHaveLength(n + 1);
+    expect(model.regions[model.regionByRank[0]!]).toMatchObject({
+      kind: 'direct',
+      id: 'R',
+      count: 2,
+      extent: 2,
+      parent: 0,
+      occupiedArea: 7,
+      peak: { id: 'b:R', containerId: 'R', fragmentId: 'p:R' },
+    });
+    expect(model.regionByRank[0]).toBe(model.regionByRank[1]);
+    for (const [index, part] of model.regions.entries()) {
+      if (part.kind === 'group') {
+        expect(part.count).toBe(0);
+        expect(part.children.length).toBeGreaterThan(1);
+        expect(part.children.length).toBeLessThanOrEqual(part.level ? 4 : 256);
+      }
+      for (const child of part.children) {
+        expect(model.regions[child]!.parent).toBe(index);
+        expect(model.regions[child]!.end).toBeLessThanOrEqual(part.end);
+      }
+    }
   }
 });
+
+it(
+  'shares coverage across a 100k pyramid and patches only one bounded path',
+  { timeout: 30_000 },
+  () => {
+    const { scene } = layoutGraph({
+      ...flat(0),
+      nodes: Array.from({ length: 100_000 }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'R',
+        heightEnvelope: i === 0 ? 4 : 1,
+        attributes: { metric: i === 0 ? 1 : 0 },
+      })),
+    });
+    const snapshot = packScene(scene);
+    // Keep only one pyramid alive alongside the independent source traversal.
+    const model = checkFlatCoverage(scene, snapshot);
+    const root = model.regions[0]!;
+    checkFlatBlocks(scene, model);
+    expect(snapshot.chunks).toHaveLength(1764);
+    expect(root).toMatchObject({ count: 100_000, occupiedArea: 100_000, peak: { id: 'n0' } });
+    expect(root.cells.reduce((n, cell) => n + cell.runs.length / RUN_STRIDE, 0)).toBe(25_000);
+    const support = new Set(root.cells.map(({ runs }) => runs));
+    expect(model.regions.every((part) => part.cells.every(({ runs }) => support.has(runs)))).toBe(
+      true,
+    );
+    const path = [];
+    for (let i = model.regionByRank[0]!; i >= 0; i = model.regions[i]!.parent) {
+      path.push(i);
+    }
+    expect(path.length).toBeGreaterThan(4);
+    const neighbor = model.regions[model.regionByRank[99999]!]!;
+    const before = structuredClone(neighbor);
+    const oldBounds = model.regions.map((part) => part.bounds);
+    for (const [height, winner] of [
+      [0, 'n1'],
+      [Math.fround(0.995) * 4, 'n0'],
+    ] as const) {
+      const patch = model.preparePatch('n0', height)!;
+      expect(patch.visited).toBeLessThan(250);
+      expect(patch.changes.map((change) => change.regionIndex)).toEqual(path);
+      expect(root.peak!.id).not.toBe(winner);
+      patch.commit();
+      expect(root.peak!.id).toBe(winner);
+      expect(neighbor).toEqual(before);
+      expect(model.regions.every((part, i) => part.bounds === oldBounds[i])).toBe(true);
+      expect(model.regions.every((part) => part.cells.every(({ runs }) => support.has(runs)))).toBe(
+        true,
+      );
+    }
+  },
+);

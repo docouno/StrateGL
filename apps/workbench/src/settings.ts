@@ -1,15 +1,20 @@
 import type { DebugFlags, ViewMode, WorldTheme } from 'strategl';
 
-const scenes = [
-  'prisms-100',
-  'prisms-10k',
-  'multi-footprint',
-  'nested-graph',
-  'spatial-summaries',
-  'far-coords',
-] as const;
+export const sceneLabels = {
+  'prisms-100': 'Prisms 100',
+  'prisms-10k': 'Prisms 10k',
+  'multi-footprint': 'Multi-footprint · 1×1 / 3×1 / 3×2',
+  'nested-graph': 'Nested graph',
+  'spatial-summaries': 'Spatial summaries',
+  'lod-regions': 'LOD · Neighboring regions',
+  'lod-uneven': 'LOD · Uneven branches',
+  'lod-deep': 'LOD · 64 levels',
+  'lod-flat-100k': 'LOD · Flat 100k',
+  'far-coords': 'Far coordinates · ±1e6',
+};
+export type ScenePreset = keyof typeof sceneLabels;
+const scenes = Object.keys(sceneLabels) as ScenePreset[];
 const debugKeys = ['footprint', 'ports', 'origin'] as const;
-export type ScenePreset = (typeof scenes)[number];
 
 export interface Settings {
   readonly scene: ScenePreset;

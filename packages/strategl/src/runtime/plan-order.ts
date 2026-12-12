@@ -19,10 +19,9 @@ interface OrderVisits {
   rows: number;
 }
 
-// A temporary sweep orders intersecting footprints. Each row has a batch
-// (chunk in plan, or region membership inside a mixed chunk). Submit layers
-// in order, then batches in order, then rows in their original order.
-export function overlapOrder(
+// A temporary sweep orders intersecting footprints in direct scenes.
+// Submit layers in order, then chunks, then rows in their original order.
+function overlapOrder(
   count: number,
   batches: number,
   visits?: OrderVisits,

@@ -13,6 +13,7 @@ import {
   patchHighlights,
   registerControllerIndex,
   requireTarget,
+  resolveVisibleFocus,
   sameArray,
   sameHighlights,
   targetFor,
@@ -171,6 +172,8 @@ type HighlightListener = (changes: readonly (HighlightTarget | string)[] | null)
 interface ControllerObservers {
   readonly highlights: Set<HighlightListener>;
   readonly accessibility: Set<() => void>;
+  hasPresentation(): boolean;
+  awaitingFocus(): boolean;
 }
 const observers = /* @__PURE__ */ new WeakMap<InteractionController, ControllerObservers>();
 
@@ -181,6 +184,14 @@ export function subscribeHighlightChanges(
   const listeners = observers.get(controller)!.highlights;
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+export function acceptsKeyboardInput(controller: InteractionController): boolean {
+  return observers.get(controller)?.hasPresentation() ?? true;
+}
+
+export function awaitingFocus(controller: InteractionController): boolean {
+  return observers.get(controller)?.awaitingFocus() ?? false;
 }
 
 export function subscribeAccessibility(
@@ -338,7 +349,12 @@ interface PreparedInteraction {
   readonly patch: HighlightPatch | null;
 }
 
-interface InteractionPresentation {
+export interface InteractionPresentation {
+  /** A repeated command on the same target must choose its path again. */
+  readonly intent: { readonly id: string | null; readonly revision: number };
+  /** A fallback can carry a focus contour without claiming expansion priority. */
+  readonly focusOrigin: string | null;
+  readonly selected: ReadonlySet<string>;
   reset(waitForFrame: boolean): void;
   prepare(
     view: TargetView | undefined,
@@ -353,6 +369,7 @@ export function createInteractionControllerWithLifetime(
   isLive: () => boolean,
   isHitCurrent = () => true,
   recordHover?: (id: string | null | undefined) => void,
+  hasPresentation = () => true,
 ): {
   controller: InteractionController;
   presentation: InteractionPresentation;
@@ -396,6 +413,7 @@ export function createInteractionControllerWithLifetime(
   let index = buildTargetIndex(options.snapshot);
   let generation = 0;
   let restoreId: string | null = null;
+  let intent = { id: null as string | null, revision: 0 };
   let prepared: PreparedInteraction | undefined;
   // A controlled host can retain a hidden ID. Only a fresh hit can revive its stale overlay.
   let displayedHover = hoveredId;
@@ -666,8 +684,16 @@ export function createInteractionControllerWithLifetime(
     source: InteractionSource,
     hit: PickResult | null,
   ): void {
-    if (id !== restoreId) {
+    // Only clearSelection() has neither a target ID nor a hit. Even a
+    // declined proposal or a click on empty background counts as activation.
+    const activated = id !== null || hit !== null;
+    if (
+      activated &&
+      ((restoreId !== null && id !== restoreId) || (intent.id !== null && id !== intent.id))
+    ) {
       restoreId = null;
+      intent = { id: null, revision: intent.revision + 1 };
+      dirtyInvalidate = true;
     }
     const previous = selection;
     const next = id === null ? EMPTY_SELECTION : selectId(selection, selectionSet, id, mode);
@@ -741,7 +767,9 @@ export function createInteractionControllerWithLifetime(
     source: InteractionSource,
   ): void {
     const suppressed = nextId === hoveredId && nextId !== displayedHover;
-    if (replacesHoverProposal(source)) {
+    if (pendingHoverProposal || replacesHoverProposal(source)) {
+      // A host override during focus publication also supersedes the
+      // pointer hit queued by that frame.
       pendingHoverProposal = undefined;
       // Repeating a retained ID without a hit must leave the next real hit
       // eligible to restore its overlay after the region reopens.
@@ -770,13 +798,26 @@ export function createInteractionControllerWithLifetime(
   }
 
   function requirePresented(id: string | null): void {
-    check(id === null || isPresented(index.view, id), 'Interaction target is not visible');
+    check(
+      id === null || (isPresented(index.view, id) && (!index.view || hasPresentation())),
+      'Interaction target is not visible',
+    );
   }
 
   // Keep the focus return, controlled hover suppression and overlay delta speculative
   // until the renderer accepts the frame. The next prepare supersedes a failed draw.
   const presentation: InteractionPresentation = {
+    get intent() {
+      return intent;
+    },
+    get focusOrigin() {
+      return restoreId ?? focusedId;
+    },
+    get selected() {
+      return selectionSet;
+    },
     reset(wait) {
+      intent = { id: null, revision: intent.revision + 1 };
       generation++;
       pendingHoverProposal = undefined;
       restoreId = null;
@@ -790,15 +831,9 @@ export function createInteractionControllerWithLifetime(
         return null;
       }
 
-      let focus = focusedId;
-      let restore = restoreId;
-      if (restore !== null && isPresented(view, restore)) {
-        focus = restore;
-        restore = null;
-      } else if (focus !== null && !isPresented(view, focus)) {
-        restore ??= focus;
-        focus = view?.collapsedAncestor(focus) ?? null;
-      }
+      const origin = restoreId ?? focusedId;
+      const focus = resolveVisibleFocus(index, view, origin);
+      const restore = focus === origin ? null : origin;
 
       const hidden =
         hoveredId !== null && index.slots.has(hoveredId) && !isPresented(view, hoveredId);
@@ -949,16 +984,22 @@ export function createInteractionControllerWithLifetime(
         requireTarget(index, id);
         requirePresented(id);
       }
-      if (id === null || id !== focusedId) {
-        restoreId = null;
-      }
-      if (id === focusedId) {
+      const changed = id !== focusedId;
+      const explicit = index.view && (id !== null || restoreId !== null || intent.id !== null);
+      if (!changed && !explicit) {
         return;
       }
-      const previous = focusedTarget;
-      commit(index, selection, hoveredId, id);
-      if (onFocusChange !== undefined) {
-        enqueue(onFocusChange, { previous, next: focusedTarget, source });
+      if (changed) {
+        const previous = focusedTarget;
+        commit(index, selection, hoveredId, id);
+        if (onFocusChange !== undefined) {
+          enqueue(onFocusChange, { previous, next: focusedTarget, source });
+        }
+      }
+      restoreId = null;
+      if (explicit) {
+        intent = { id, revision: intent.revision + 1 };
+        dirtyInvalidate = true;
       }
       drain();
     },
@@ -975,9 +1016,14 @@ export function createInteractionControllerWithLifetime(
       }
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
+      const changedHover = nextHover !== hoveredId;
       commit(index, nextSel?.ids ?? selection, nextHover, focusedId, {
         nextSelectionSet: nextSel?.set,
       });
+      if (changedHover && pendingHoverProposal) {
+        pendingHoverProposal = undefined;
+        recordHover?.(nextHover);
+      }
       drain();
     },
     setScene(snapshot) {
@@ -992,6 +1038,7 @@ export function createInteractionControllerWithLifetime(
         nextIndex.view = null;
       }
       restoreId = null;
+      intent = { id: null, revision: intent.revision + 1 };
       pendingHoverProposal = undefined;
       const previousSelection = selection;
       const previousHoverId = hoveredId;
@@ -1046,6 +1093,8 @@ export function createInteractionControllerWithLifetime(
   observers.set(controller, {
     highlights: overlayListeners,
     accessibility: accessibilityListeners,
+    hasPresentation,
+    awaitingFocus: () => restoreId !== null,
   });
   return {
     controller,

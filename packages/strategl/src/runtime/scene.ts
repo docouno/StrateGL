@@ -4,7 +4,7 @@ import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { openSnapshot, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
-import { buildSummaries, forEachSummaryRegion } from '../layout/summary.js';
+import { buildSummaries } from '../layout/summary.js';
 import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
@@ -21,7 +21,12 @@ import { sortIndices } from '../viewport/frustum.js';
 import { intersectsFrustum, upper } from '../viewport/geometry.js';
 import { resolveAssemblyRender } from '../world/compile.js';
 import type { AssemblyDetail, CompiledWorldPack } from '../world/types.js';
-import { createDecorationBuilder, createGroundBuilder, groundRanges } from './ground.js';
+import {
+  createDecorationBuilder,
+  createGroundBuilder,
+  groundBounds,
+  groundRanges,
+} from './ground.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import {
   groupRegionRows,
@@ -34,12 +39,17 @@ import {
   type ObjectEntry,
   type Representation,
 } from './instances.js';
+import { createLodPages, type LodPages } from './lod-pages.js';
 import { orderedPlanChunks } from './plan-order.js';
-import { prepareSummaryPages, type Overview } from './summary-pages.js';
+import {
+  prepareSummaryPages,
+  summaryTemplates,
+  type Overview,
+  type SummaryPageChange,
+} from './summary-pages.js';
 
 const SHOW_VOLUME = 1;
 const SHOW_DECOR = 2;
-const SHOW_PEAK = 4;
 
 function sceneBounds(snapshot: SceneSnapshot): Bounds | null {
   let minU = Infinity;
@@ -74,15 +84,14 @@ interface ScenePatch {
   readonly patch: AttributePatch | null;
   readonly reshaped: readonly Representation[];
   readonly visualChanged: boolean;
-  readonly changedRegion: number;
-  readonly leaderChange?: readonly [string, string];
+  readonly changes: readonly SummaryPageChange[];
 }
 
 export interface SceneBinding {
   readonly snapshot: SceneSnapshot;
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
-  readonly summaryRegions: readonly string[];
+  readonly lod: LodPages | undefined;
   readonly overview: Overview | undefined;
   readonly bounds: Bounds | null;
   readonly accents: ReadonlyMap<string, string>;
@@ -95,18 +104,12 @@ export interface SceneBinding {
     value: Scalar,
     press?: PressGeometry,
   ): ScenePatch;
-  countVisible(
-    camera: CameraView,
-    chunks: readonly number[],
-    marginCss: number,
-    expanded: Uint8Array,
-  ): number;
+  countVisible(camera: CameraView, chunks: readonly number[], marginCss: number): number;
   append(
     chunks: readonly number[],
     mode: CameraView['mode'],
     detail: AssemblyDetail,
     out: string[],
-    expanded: Uint8Array,
   ): number;
 }
 
@@ -115,12 +118,15 @@ export function prepareScene(
   world: CompiledWorldPack,
   namespace: string,
   containerAccents?: ReadonlyMap<string, string>,
-  summaryRegions: readonly string[] = [],
+  lod?: { readonly maxInstances: number },
 ): SceneBinding {
   // Host getters and iterators can patch or transfer the candidate snapshot.
   // Finish reading them before validation and recipe resolution.
-  const regions: string[] = [];
-  forEachSummaryRegion(summaryRegions, (id) => regions.push(id));
+  const budget = lod?.maxInstances;
+  check(
+    lod === undefined || (typeof budget === 'number' && Number.isSafeInteger(budget) && budget > 0),
+    'Expected a positive safe integer for lod.maxInstances',
+  );
   check(containerAccents !== null, 'Invalid container accents');
   const accents = new Map(containerAccents);
   const index = buildSpatialIndex(snapshot);
@@ -138,6 +144,11 @@ export function prepareScene(
     Array.from(world.templates, ([id, template]) => [id, prepareTemplate(template)]),
   );
   templates.set(SCENE_BOX, prepareTemplate(unitBoxTemplate()));
+  if (budget !== undefined) {
+    for (const [id, template] of summaryTemplates()) {
+      templates.set(id, prepareTemplate(template));
+    }
+  }
   const atlas = prepareAtlas(world.atlas);
   function register(id: string, chunk: RenderChunk, overlay?: RenderOverlay): void {
     // Runtime pages and their arrays are private to this binding and its owned backend.
@@ -152,28 +163,55 @@ export function prepareScene(
   }
 
   const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents);
-  const rows = regions.length ? snapshot.chunks.map(resolveRows) : undefined;
+  const rows = budget !== undefined ? snapshot.chunks.map(resolveRows) : undefined;
   const model =
     rows &&
-    buildSummaries(snapshot, regions, ({ chunk, kind, row }) => {
+    buildSummaries(snapshot, ({ chunk, kind, row }) => {
       const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
       return rows[chunk]![first + row]!.recipe.actualHeight;
     });
-  const conflicts = orderedPlanChunks(snapshot, index);
+  const conflicts = model ? undefined : orderedPlanChunks(snapshot, index);
   const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];
   const prepareGround = createGroundBuilder(world);
   const prepareDecorations = createDecorationBuilder(world);
+  const lodPages = model && createLodPages(model, budget!);
   const draw = snapshot.chunks.map((chunk, chunkIndex) => {
     const prefix = namespace + ':' + chunkIndex;
     const ground = groundRanges(chunk, model).map(({ region, rows }) => {
       const id = prefix + ':ground:' + region;
-      register(id, prepareGround(snapshot, chunk, rows));
+      const page = prepareGround(snapshot, chunk, rows);
+      if (lodPages) {
+        const fragment = model.regions[region]!.fragment;
+        const bounds = groundBounds(snapshot, chunk, fragment);
+        const guides = page.polylines!.filter((line) => line.color === 'hairline');
+        const grid = guides.length ? id + ':grid' : undefined;
+        if (grid) {
+          register(grid, {
+            originU: page.originU,
+            originV: page.originV,
+            geometryRevision: page.geometryRevision,
+            polylines: guides,
+          });
+        }
+        // Each grid ground page owns a single clipped fragment and no routes.
+        const polylines = page.polylines!.filter((line) => line.color !== 'hairline');
+        lodPages.addGround(region, {
+          id,
+          bounds,
+          grid,
+          chunk: chunkIndex,
+          perimeter: polylines[0]?.segments,
+        });
+        register(id, { ...page, polylines });
+      } else {
+        register(id, page);
+      }
       return { id, region };
     });
     const source = rows?.[chunkIndex] ?? resolveRows(chunk);
-    const keys = conflicts.get(chunkIndex);
-    const ordinals = groupRegionRows(source, chunk, model?.regionByFragment, keys);
+    const keys = conflicts?.get(chunkIndex);
+    const ordinals = groupRegionRows(source, model?.regionByRank, keys);
     const pages = prepareInstances(
       ordinals ? Array.from(ordinals, (i) => source[i]!) : source,
       chunk,
@@ -181,7 +219,7 @@ export function prepareScene(
       prefix,
       objectsById,
       register,
-      model?.regionByFragment,
+      model?.regionByRank,
       ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
       ordered,
     );
@@ -200,6 +238,7 @@ export function prepareScene(
         },
         overlay,
       );
+      lodPages?.addDetail(chunk, pages[page]!, id, ordinals, portTops);
       return id;
     });
     return { ground, pages, decor, portTops, ordinals };
@@ -217,7 +256,7 @@ export function prepareScene(
     snapshot,
     world,
     index,
-    summaryRegions: model?.regions.map((region) => region.id) ?? [],
+    lod: summary && lodPages!.finish(summary),
     overview: summary?.overview,
     bounds,
     accents,
@@ -242,7 +281,7 @@ export function prepareScene(
       check(target !== undefined, 'Unknown patch target: ' + id);
       checkAttribute(key, value);
       if (readAttribute(target.record.attributes, key) === value) {
-        return { patch: null, reshaped: [], visualChanged: false, changedRegion: -1 };
+        return { patch: null, reshaped: [], visualChanged: false, changes: [] };
       }
       const resolved = target.mappedAttributes.has(key)
         ? resolveAssemblyRender(world, target.request, { key, value })
@@ -268,18 +307,16 @@ export function prepareScene(
         press.attributes.set(id, { ...target.record.attributes });
       }
       const patch = handle.patchAttribute(id, key, value);
-      edit?.commit(edit.changed ? press : undefined);
+      edit?.commit(press);
       publishInstanceEdits(backend, updates);
       return {
         patch,
         reshaped,
-        visualChanged: updates.length > 0 || !!edit?.leaderChange,
-        changedRegion: edit?.changed ? target.region : -1,
-        ...(edit?.leaderChange && { leaderChange: edit.leaderChange }),
+        visualChanged: updates.length > 0 || !!edit?.changes.length,
+        changes: edit?.changes ?? [],
       };
     },
-    countVisible(camera, chunks, marginCss, expanded) {
-      summary?.cull(camera, expanded);
+    countVisible(camera, chunks, marginCss) {
       const { mode, centerU, centerV } = camera;
       const planZoom = mode === 'plan' ? camera.zoom : camera.zoom * 0.5;
       const halfX = upper(camera.widthCss / 2 / planZoom);
@@ -296,25 +333,10 @@ export function prepareScene(
         const nodeCount = chunk.nodes.entityIndex.length;
         for (const page of pages) {
           page.visible = 0;
-          const collapsed = page.region >= 0 && !expanded[page.region];
-          let first = page.first;
-          let end = page.end;
-          if (collapsed) {
-            // Grouping disjoint members can interleave the source ranges
-            // of two pages. Use the same exact address as instance edits.
-            const { id, address } = model!.regions[page.region]!.peak!;
-            if (
-              address.chunk !== index ||
-              objectsById.get(id)!.addresses[0].page.id !== page.full
-            ) {
-              continue;
-            }
-            first = address.row + (address.kind === 'nodes' ? 0 : nodeCount);
-            end = first + 1;
-          }
+          const { first, end } = page;
           let shown = 0;
           for (let position = first; position < end; position++) {
-            const ordinal = ordinals && !collapsed ? ordinals[position]! : position;
+            const ordinal = ordinals ? ordinals[position]! : position;
             const columns = ordinal < nodeCount ? chunk.nodes : chunk.landmarks;
             const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
             const u = columns.u[row]!;
@@ -341,10 +363,9 @@ export function prepareScene(
               )
             ) {
               count++;
-              shown |= collapsed ? SHOW_PEAK : SHOW_VOLUME;
+              shown |= SHOW_VOLUME;
             }
             if (
-              !collapsed &&
               !(shown & SHOW_DECOR) &&
               intersectsFrustum(
                 mode,
@@ -369,34 +390,24 @@ export function prepareScene(
       }
       return count;
     },
-    append(chunks, mode, detail, out, expanded) {
+    append(chunks, mode, detail, out) {
       let offset = 0;
       let orderCount = 0;
       for (const index of chunks) {
         const { ground, pages, decor } = draw[index]!;
         for (const entry of ground) {
-          if (entry.region < 0 || expanded[entry.region]) {
-            out[offset++] = entry.id;
-          }
+          out[offset++] = entry.id;
         }
         for (let i = 0; i < pages.length; i++) {
           const page = pages[i]!;
-          if (page.visible & (SHOW_VOLUME | SHOW_PEAK)) {
-            const peak =
-              page.visible & SHOW_PEAK ? summary!.peakPage(page.region, mode) : undefined;
+          if (page.visible & SHOW_VOLUME) {
             if (mode === 'isometric') {
-              out[offset++] = peak ?? page[detail];
+              out[offset++] = page[detail];
             } else if (typeof page.plan === 'string') {
-              out[offset++] = peak ?? page.plan;
+              out[offset++] = page.plan;
             } else {
-              const source = peak
-                ? objectsById.get(model!.regions[page.region]!.peak!.id)!.addresses[2].page.id
-                : undefined;
               for (const run of page.plan) {
-                if (source === undefined || run.id === source) {
-                  run.drawId = peak ?? run.id;
-                  visibleOrder[orderCount++] = run.order;
-                }
+                visibleOrder[orderCount++] = run.order;
               }
             }
           }
@@ -409,10 +420,10 @@ export function prepareScene(
         visibleOrder.length = orderCount;
         sortIndices(visibleOrder, ordered.length);
         for (const order of visibleOrder) {
-          out[offset++] = ordered[order]!.drawId;
+          out[offset++] = ordered[order]!.id;
         }
       }
-      return summary ? summary.appendBlocks(mode, expanded, out, offset) : offset;
+      return offset;
     },
   };
 }

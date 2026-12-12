@@ -10,6 +10,8 @@ import {
   type InteractionController,
   type InteractionControllerOptions,
 } from '../interaction/controller.js';
+import { getControllerTargetIndex } from '../interaction/target-index.js';
+import { SUMMARY } from '../layout/detail.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -54,14 +56,17 @@ import {
   type DebugFlags,
   type SpecimenPreview,
 } from './previews.js';
-import { chooseRegions, NO_REGIONS, type RegionView } from './region-view.js';
+import type { FrameDetail, RegionView } from './region-view.js';
+import type { Selection } from './selector.js';
+import { createLodFrame } from './lod-pages.js';
+import { summaryTemplates } from './summary-pages.js';
 import { chooseDetail, prepareScene, type SceneBinding } from './scene.js';
 
 export type ReducedMotion = 'system' | boolean;
 
 export interface SceneOptions {
-  /** Disjoint grid container IDs eligible for independent zoom-driven summaries. */
-  readonly summaryRegions?: readonly string[];
+  /** Adapt a grid scene recursively within a hard main-view instance limit. */
+  readonly lod?: { readonly maxInstances: number };
   readonly containerAccents?: ReadonlyMap<string, string>;
 }
 
@@ -98,7 +103,12 @@ export interface EngineStats {
   readonly error: Error | null;
   readonly gpuRenderer: string | null;
   readonly viewMode: ViewMode;
-  readonly detail: AssemblyDetail;
+  readonly detail: FrameDetail;
+  /** All instanced rows submitted by the main view, including overlays. */
+  readonly submittedInstances: number;
+  readonly deferredExpansions: number;
+  /** Minimum root coverage when it exceeds the budget. */
+  readonly requiredInstances: number | null;
   readonly visibleInstances: number;
   readonly dpr: number;
   readonly frameId: number;
@@ -164,6 +174,9 @@ function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
     backend.setTemplate(id, template);
   }
   backend.setTemplate(SCENE_BOX, unitBoxTemplate());
+  for (const [id, template] of summaryTemplates()) {
+    backend.setTemplate(id, template);
+  }
 }
 
 export function mount(container: Surface, options: EngineOptions): Engine {
@@ -230,7 +243,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let shapeRevision = 0;
   let shownShape = -1;
   let shown = false;
-  let resetDetail = true;
+  let directDetail: AssemblyDetail = 'full';
   let mutationDepth = 0;
   let stateNotification: RenderBackendState | undefined;
   let loop = createFrameLoop(frame, clock);
@@ -245,6 +258,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     () => !disposed,
     canPick,
     (id) => input?.recordHover(id),
+    () => presentedView() !== null,
   );
   // Reading interaction options can mount, edit and release the candidate.
   // Resolve its recipes and summaries only after those reads finish.
@@ -253,13 +267,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     compileWorldPack(options.worldPack ?? Prisms),
     'scene:0',
     options.containerAccents,
-    options.summaryRegions,
+    options.lod,
   );
   if (scene.overview) {
     interactionBinding.presentation.reset(true);
   }
   let presentation: typeof interactionBinding.presentation | undefined =
     interactionBinding.presentation;
+  let lodFrame: ReturnType<typeof createLodFrame> | undefined;
+  let selection: Selection | undefined;
   let regions: RegionView | undefined;
   let candidate: RegionView | undefined;
   let controller: InteractionController | null = interactionBinding.controller;
@@ -281,7 +297,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   };
   const sample: Mutable<FrameStats> = {
     viewMode: camera.mode,
-    detail: 'full',
+    detail: scene.lod ? 'empty' : 'full',
+    submittedInstances: 0,
+    deferredExpansions: 0,
+    requiredInstances: null,
     visibleInstances: 0,
     dpr,
     frameId: 0,
@@ -499,12 +518,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const animated = camera.advance(now);
       const pitch = camera.cellPitchCss(1);
       const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
-      frustum.marginCss = strokeMarginCss(paint.style, camera, widthPx, heightPx);
-      queryFrustumChunks(binding.index, camera, frustum);
-      candidate = chooseRegions(binding.overview, controller!, camera, regions);
-      const expanded = candidate?.expanded ?? NO_REGIONS;
-      const visible = binding.countVisible(camera, chunks, frustum.marginCss, expanded);
-      const detail = chooseDetail(resetDetail ? 'full' : sample.detail, visible, pitch);
       submission.background = paint.background;
       submission.palette = paint.palette;
       submission.widthPx = widthPx;
@@ -517,12 +530,34 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         theme,
         monochrome,
       );
+      let visible: number;
+      let detail: AssemblyDetail;
+      if (binding.lod) {
+        const margin = strokeMarginCss(paint.style, camera, camera.widthCss, camera.heightCss);
+        lodFrame ??= createLodFrame(
+          binding.lod,
+          getControllerTargetIndex(controller!)!,
+          renderer,
+          submission,
+          camera,
+          highlights!,
+          presentation!,
+        );
+        candidate = lodFrame.prepare(margin, selection, regions);
+        visible = candidate.visibleInstances;
+        detail = 'coarse';
+      } else {
+        frustum.marginCss = strokeMarginCss(paint.style, camera, widthPx, heightPx);
+        queryFrustumChunks(binding.index, camera, frustum);
+        visible = binding.countVisible(camera, chunks, frustum.marginCss);
+        detail = chooseDetail(directDetail, visible, pitch);
+      }
       const compositionChanged = regions?.targets !== candidate?.targets;
       const changed =
         compositionChanged ||
         !shown ||
         shownShape !== shapeRevision ||
-        sample.detail !== detail ||
+        (candidate ? candidate.detailChanged : directDetail !== detail) ||
         presented.mode !== camera.mode ||
         presented.zoom !== camera.zoom ||
         presented.centerU !== camera.centerU ||
@@ -545,29 +580,46 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (updates) {
         stagedHighlights = true;
         highlights!.apply(updates);
-        if (scene !== binding || renderer.state !== 'ready') {
+        if (scene !== binding || renderer.state !== 'ready' || renderer.contextLost) {
           return;
         }
       }
-      let draws = binding.append(chunks, camera.mode, detail, drawIds, expanded);
-      for (const index of chunks) {
-        draws = highlights!.append(index, camera.mode, detail, drawIds, draws, expanded);
+      let expected: number | undefined;
+      if (candidate) {
+        const rows = lodFrame!.append(candidate, drawIds);
+        if (rows === null || scene !== binding) {
+          return;
+        }
+        expected = rows;
+      } else {
+        let draws = binding.append(chunks, camera.mode, detail, drawIds);
+        for (const index of chunks) {
+          draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
+        }
+        drawIds.length = draws;
       }
-      drawIds.length = draws;
       const prepMs = clock.now() - prepStart;
       if (!renderer.draw(submission)) {
         continuous = false;
         return;
       }
 
+      check(
+        expected === undefined || expected === renderer.submittedInstances,
+        'Unexpected main view submission',
+      );
       stagedHighlights = false;
+      selection = lodFrame?.selection;
+      sample.submittedInstances = renderer.submittedInstances;
+      sample.requiredInstances = selection?.requiredInstances ?? null;
+      sample.deferredExpansions = selection?.deferredExpansions ?? 0;
       sample.frameTimeMs = continuous && sample.frameAtMs !== null ? now - sample.frameAtMs : null;
       sample.frameId++;
       sample.frameAtMs = now;
       sample.cpuFramePrepMs = prepMs;
       sample.viewMode = camera.mode;
       sample.visibleInstances = visible;
-      sample.detail = detail;
+      sample.detail = candidate?.detail ?? detail;
       sample.dpr = dpr;
       sample.chunkUploads = renderer.chunkUploads;
       sample.previewChunkUploads = renderer.previewChunkUploads;
@@ -584,9 +636,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       shown = true;
       regions = candidate;
       pressed = undefined;
+      directDetail = detail;
       presentation!.commit();
       input!.commit();
-      resetDetail = false;
       if (animated) {
         invalidate();
       }
@@ -669,13 +721,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       next.world,
       namespace,
       debug,
-      next.overview?.model,
+      !!next.lod,
     );
     check(scene === previous, 'Scene changed during preparation');
     const replacingSnapshot = previous.snapshot !== next.snapshot;
-    const replacingRegions =
-      previous.summaryRegions.length !== next.summaryRegions.length ||
-      previous.summaryRegions.some((id, i) => id !== next.summaryRegions[i]);
+    const replacingRegions = !!previous.lod !== !!next.lod;
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
       if (replacingSnapshot) {
@@ -683,6 +733,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         borrowed.delete(previous.snapshot);
       }
       scene = next;
+      lodFrame = undefined;
       if (changingPack) {
         preservePress(previous);
         // Ordinary plan footprints are independent of recipes. A summary
@@ -695,9 +746,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       } else if (replacingSnapshot || replacingRegions) {
         discardPresentation();
         regions = undefined;
-        presentation!.reset(replacingRegions || !!next.overview);
+        selection = undefined;
+        directDetail = 'full';
+        presentation!.reset(!!next.overview);
         if (replacingSnapshot) {
-          resetDetail = true;
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
@@ -754,6 +806,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       scene = null;
     }
     controller = null;
+    lodFrame = undefined;
+    selection = undefined;
     regions = undefined;
     candidate = undefined;
     presentation = undefined;
@@ -837,33 +891,40 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         current.world,
         'scene:' + ++generation,
         sceneOptions?.containerAccents,
-        sceneOptions?.summaryRegions,
+        sceneOptions?.lod,
       );
       publishScene(current, prepared, false);
     },
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();
       return mutate(() => {
-        const { patch, reshaped, visualChanged, changedRegion, leaderChange } = current.patch(
+        const { patch, reshaped, visualChanged, changes } = current.patch(
           renderer,
           id,
           key,
           value,
           preservePress(current),
         );
-        const changedOverview = changedRegion >= 0 && !regions?.expanded[changedRegion];
-        if (
-          shown &&
-          ((changedOverview && leaderChange) ||
-            (presented.mode === 'isometric' &&
-              (changedOverview || reshaped.includes(sample.detail))))
-        ) {
+        const changedSummary = changes.some(
+          (change) =>
+            regions?.level[change.regionIndex] === SUMMARY &&
+            (change.leaderChange || presented.mode === 'isometric'),
+        );
+        if (shown && changedSummary) {
           shapeRevision++;
+        } else if (shown && presented.mode === 'isometric' && reshaped.length) {
+          const index = getControllerTargetIndex(controller!)!;
+          const detail = regions
+            ? regions.detailAt(index.slots.get(id)! - index.containerCount)
+            : directDetail;
+          if (detail && reshaped.includes(detail)) {
+            shapeRevision++;
+          }
         }
-        if (reshaped.length > 0 || leaderChange) {
-          highlights!.patch(id, leaderChange);
+        if (reshaped.length > 0) {
+          highlights!.patch(id);
         }
-        if (visualChanged || changedOverview) {
+        if (visualChanged || changedSummary) {
           invalidate();
         }
         return patch;
@@ -879,7 +940,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           world,
           'scene:' + ++generation,
           current.accents,
-          current.summaryRegions,
+          current.lod ? { maxInstances: current.lod.budget } : undefined,
         ),
         true,
       );
@@ -1002,7 +1063,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       scene.world,
       'highlight:0',
       debug,
-      scene.overview?.model,
+      !!scene.lod,
     );
     registerPack(backend, scene.world);
     scene.install(backend);
@@ -1048,9 +1109,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         canResolve,
         canPick,
         resolve: (xCss, yCss, needsHit) =>
-          pickScene(scene!, presented, xCss, yCss, sample.detail, needsHit, regions),
+          pickScene(scene!, presented, xCss, yCss, directDetail, needsHit, regions),
         resolvePress: (xCss, yCss, needsHit) =>
-          pickScene(scene!, presented, xCss, yCss, sample.detail, needsHit, regions, pressed),
+          pickScene(scene!, presented, xCss, yCss, directDetail, needsHit, regions, pressed),
         resolveCandidate: (xCss, yCss, detail, needsHit) =>
           pickScene(scene!, camera, xCss, yCss, detail, needsHit, candidate),
       },

@@ -32,7 +32,7 @@ test('accepts a tap on the visible detail before the requested collapse is shown
   await summaryPage(page, { pitch: 12, center: 'n3' });
   await page.evaluate(() => {
     window.runtimeLab.holdFrames(true);
-    window.summaryLab.pose(5, 'n3');
+    window.summaryLab.pose(0.5, 'n3');
   });
   await page.mouse.click(320, 210);
   expect(await activations(page)).toEqual({ selection: ['n3'], background: 0 });
@@ -51,7 +51,7 @@ for (const center of ['n0', 'n3']) {
     expect(await hover(page)).toBe(center);
     await page.evaluate((id) => {
       window.runtimeLab.holdFrames(true);
-      window.summaryLab.pose(5, id);
+      window.summaryLab.pose(0.5, id);
     }, center);
     await page.mouse.down();
     await resume(page);
@@ -70,12 +70,12 @@ test('crossing a peak boundary and returning inside the tap radius cancels the g
   page,
 }) => {
   await summaryPage(page, { center: 'n0' });
-  await page.mouse.move(323, 210);
+  await page.mouse.move(320.35, 210);
   expect(await hover(page)).toBe('A');
   await page.mouse.move(320, 210);
   expect(await hover(page)).toBe('n0');
   await page.mouse.down();
-  await page.mouse.move(323, 210);
+  await page.mouse.move(320.35, 210);
   expect(await hover(page)).toBe('A');
   await page.mouse.move(320, 210);
   expect(await hover(page)).toBe('n0');
@@ -88,7 +88,7 @@ for (const { center, region, released } of [
   { center: 'n12', region: 'B', released: true },
   { center: 'n12', region: 'B', released: false },
 ]) {
-  for (const distance of [1, 3]) {
+  for (const distance of [0.225, 0.35]) {
     test(`checks ${distance}px of travel on ${center} before zoom with the button ${released ? 'released' : 'held'}`, async ({
       page,
     }) => {
@@ -97,7 +97,7 @@ for (const { center, region, released } of [
         window.runtimeLab.host.style.transform = 'translateX(40px)';
       });
       await page.mouse.move(360 + distance, 210);
-      expect(await hover(page)).toBe(distance === 1 ? center : region);
+      expect(await hover(page)).toBe(distance < 0.25 ? center : region);
       await page.mouse.move(360, 210);
       await page.mouse.down();
       await page.evaluate((center) => {
@@ -116,7 +116,7 @@ for (const { center, region, released } of [
       }
       // Replaying the same trip after zoom would invert both decisions.
       await page.evaluate(
-        ({ distance, center }) => window.summaryLab.pose(distance === 1 ? 1.5 : 12, center),
+        ({ distance, center }) => window.summaryLab.pose(distance < 0.25 ? 0.4 : 12, center),
         { distance, center },
       );
       await resume(page);
@@ -124,7 +124,7 @@ for (const { center, region, released } of [
         await page.mouse.up();
       }
       expect(await activations(page)).toEqual({
-        selection: distance === 1 ? [center] : [],
+        selection: distance < 0.25 ? [center] : [],
         background: 0,
       });
     });
@@ -136,7 +136,7 @@ for (const mode of ['plan', 'isometric'] as const) {
     page,
   }) => {
     // The edit replaces the plan peak and lowers the detailed isometric tower.
-    await summaryPage(page, { mode, center: 'n0', pitch: mode === 'plan' ? 5 : 12 });
+    await summaryPage(page, { mode, center: 'n0', pitch: mode === 'plan' ? 0.5 : 12 });
     const { x, y } = await page.evaluate(() => window.summaryLab.point('n0', 3.5));
     await page.mouse.move(x, y);
     expect(await hover(page)).toBe('n0');
@@ -146,7 +146,7 @@ for (const mode of ['plan', 'isometric'] as const) {
       holdFrames(true);
       engine.patchAttribute('n0', 'metric', 0);
     });
-    await page.mouse.move(x + 1, y);
+    await page.mouse.move(x + (mode === 'plan' ? 0.1 : 1), y);
     await page.mouse.up();
     expect(await activations(page)).toEqual({ selection: [], background: 0 });
     await page.evaluate(() => {
@@ -172,7 +172,7 @@ for (const pointer of ['free', 'held', 'controlled']) {
     });
     const center = () => page.evaluate(() => window.summaryLab.point('n0').x);
     await expect.poll(center).toBeCloseTo(321);
-    await page.mouse.move(controlled ? 321 : 324, 210);
+    await page.mouse.move(controlled ? 320.1 : 320.35, 210);
     await page.evaluate(() => {
       window.runtimeLab.host.style.width = '640px';
     });
@@ -193,9 +193,9 @@ test('uses the held mouse position when a peak shrinks under the pointer', async
   await summaryPage(page, { pitch: 12, center: 'n0' });
   await page.mouse.move(320, 210);
   await page.mouse.down();
-  await page.mouse.move(323, 210);
+  await page.mouse.move(320.35, 210);
   expect(await hover(page)).toBe('n0');
-  await showPitch(page, 5, 'n0');
+  await showPitch(page, 0.5, 'n0');
   expect(await hover(page)).toBe('A');
   await page.mouse.up();
   expect(await activations(page)).toEqual({ selection: [], background: 0 });
@@ -211,7 +211,7 @@ test('recovers the stationary mouse on press after the surface lost focus', asyn
     page.evaluate(() => window.summaryLab.events.hover.map((e) => e.next?.id ?? null));
   expect(await proposals()).toEqual(['n3', null]);
   await page.mouse.down();
-  await showPitch(page, 5, 'n3');
+  await showPitch(page, 0.5, 'n3');
   expect(await proposals()).toEqual(['n3', null, 'A']);
   await page.mouse.up();
   expect(await activations(page)).toEqual({ selection: [], background: 0 });
@@ -231,7 +231,7 @@ test('does not restore the pointer after a focus handler cancels the press', asy
   await page.mouse.down();
   await expect(page.locator('#sentinel')).toBeFocused();
   expect(await hover(page)).toBeNull();
-  await showPitch(page, 5, 'n3');
+  await showPitch(page, 0.5, 'n3');
   expect(await hover(page)).toBeNull();
   await page.mouse.up();
   expect(await activations(page)).toEqual({ selection: [], background: 0 });
@@ -268,7 +268,7 @@ test('reports the stationary pointer target if a rejected hover remains in the h
   expect(await proposals()).toEqual(['n12']);
   await showPitch(page, 11, 'n12');
   expect(await proposals()).toEqual(['n12']);
-  await showPitch(page, 5, 'n12');
+  await showPitch(page, 0.5, 'n12');
   expect(await proposals()).toEqual(['n12', 'n12']);
   expect(await hover(page)).toBe('n3');
 });
@@ -327,7 +327,7 @@ for (const controlled of [true, false]) {
       };
     }, controlled);
     const notifications = () => page.evaluate(() => window.summaryLab.events.hover);
-    await showPitch(page, 5, 'n3');
+    await showPitch(page, 0.5, 'n3');
     const change = { previousId: 'n3', next: { id: 'A' } };
     if (controlled) {
       expect(await notifications()).toEqual([]);
@@ -340,7 +340,7 @@ for (const controlled of [true, false]) {
         { ...change, hit: { kind: 'container', id: 'A' }, source: 'pointer' },
       ]);
     }
-    await showPitch(page, 4, 'n3');
+    await showPitch(page, 0.45, 'n3');
     expect(await notifications()).toHaveLength(1);
     expect(await hover(page)).toBe(controlled ? 'n3' : 'A');
   });
@@ -364,15 +364,15 @@ test('retries an undelivered hover on the next move after a focus observer throw
     };
   });
   const notifications = () => page.evaluate(() => window.summaryLab.events.hover);
-  await showPitch(page, 5, 'n3');
+  await showPitch(page, 0.5, 'n3');
   await expect.poll(() => errors).toEqual(['one-off observer failure']);
   expect(await notifications()).toEqual([]);
-  await page.mouse.move(321, 210);
+  await page.mouse.move(320.1, 210);
   expect(await notifications()).toMatchObject([
     { previousId: 'n3', next: { id: 'A' }, hit: { kind: 'container', id: 'A' }, source: 'pointer' },
   ]);
-  await page.mouse.move(322, 210);
-  await showPitch(page, 4.7, 'n3');
+  await page.mouse.move(320.2, 210);
+  await showPitch(page, 0.47, 'n3');
   expect(await notifications()).toHaveLength(1);
 });
 
@@ -386,10 +386,10 @@ test('cancels the pending region proposal on blur even when hover is already nul
     window.runtimeLab.engine.interaction.setFocus('n3');
     window.summaryLab.observeFocus = () => document.getElementById('sentinel')!.focus();
   });
-  await showPitch(page, 5, 'n3');
+  await showPitch(page, 0.5, 'n3');
   await expect(page.locator('#sentinel')).toBeFocused();
   await page.mouse.move(60, 210);
-  await showPitch(page, 4.7, 'n3');
+  await showPitch(page, 0.47, 'n3');
   expect(
     await page.evaluate(() => window.summaryLab.events.hover.map((event) => event.next?.id)),
   ).toEqual(['n3']);
@@ -407,7 +407,7 @@ test('reports one reset when collapse and blur both clear a controlled target', 
     interaction.setFocus('n3');
     window.summaryLab.observeFocus = () => document.getElementById('sentinel')!.focus();
   });
-  await showPitch(page, 5, 'n3');
+  await showPitch(page, 0.5, 'n3');
   await expect(page.locator('#sentinel')).toBeFocused();
   expect(await page.evaluate(() => window.summaryLab.events.hover)).toMatchObject([
     { previousId: 'n3', next: null },
@@ -444,7 +444,7 @@ for (const reset of ['pointer', 'scene'] as const) {
       },
       { reset, center },
     );
-    await showPitch(page, 5, center);
+    await showPitch(page, 0.5, center);
     await expect.poll(() => errors).toEqual(['one-off observer failure']);
     expect(await page.evaluate(() => window.summaryLab.events.hover)).toEqual([]);
     await page.mouse.move(60, 210);
@@ -469,7 +469,7 @@ for (const source of ['pointer', 'scene'] as const) {
     await rendered(page, frame);
     const highlighted = await pixels();
     expect(highlighted).not.toEqual(detail);
-    await showPitch(page, 5, 'n3');
+    await showPitch(page, 0.5, 'n3');
     await showPitch(page, 12, 'n3');
     const reopened = await page.evaluate(async (source) => {
       const { engine, ticks } = window.runtimeLab;
@@ -508,14 +508,14 @@ for (const source of ['pointer', 'scene'] as const) {
       );
       const proposals = () =>
         page.evaluate(() => window.summaryLab.events.hover.map((e) => e.next?.id ?? null));
-      await showPitch(page, 5, 'n3');
+      await showPitch(page, 0.5, 'n3');
       expect(await proposals()).toEqual([replacement]);
       await page.evaluate(
         (hover) => window.runtimeLab.engine.interaction.sync({ hover }),
         replacement,
       );
-      await page.mouse.move(321, 210);
-      await page.mouse.move(322, 210);
+      await page.mouse.move(320.1, 210);
+      await page.mouse.move(320.2, 210);
       expect(await proposals()).toEqual([replacement, 'A']);
     });
   }
@@ -531,7 +531,7 @@ test('drops the pending hover notification when the focus observer disposes the 
     engine.interaction.setFocus('n3');
     window.summaryLab.events.hover.length = 0;
     window.summaryLab.observeFocus = () => engine.dispose();
-    window.summaryLab.pose(5, 'n3');
+    window.summaryLab.pose(0.5, 'n3');
   });
   await expect
     .poll(() => page.evaluate(() => window.runtimeLab.engine.getStats().state))
@@ -539,21 +539,21 @@ test('drops the pending hover notification when the focus observer disposes the 
   expect(await page.evaluate(() => window.summaryLab.events.hover)).toEqual([]);
 });
 
-test('preserves a press across reordered regions and drops it across a replacement', async ({
+test('preserves a press across budget changes and drops it on disabling local detail', async ({
   page,
 }) => {
   await summaryPage(page, { center: 'n0', controlled: true });
   await page.mouse.move(320, 210);
-  for (const summaryRegions of [['B', 'A'], ['A']]) {
+  for (const enabled of [true, false]) {
     await page.mouse.down();
-    const frame = await page.evaluate((summaryRegions) => {
+    const frame = await page.evaluate((enabled) => {
       const { engine } = window.runtimeLab;
       engine.setScene(window.summaryLab.scene, {
-        summaryRegions,
+        ...(enabled && { lod: { maxInstances: 64_000 } }),
         containerAccents: new Map([['A', '#00ff00']]),
       });
       return engine.getStats().frameId;
-    }, summaryRegions);
+    }, enabled);
     await rendered(page, frame);
     await page.mouse.up();
     expect(await activations(page)).toEqual({ selection: ['n0'], background: 0 });
@@ -581,7 +581,7 @@ for (const changePeak of [true, false]) {
   test(`checks a deferred release through two resizes with a ${changePeak ? 'changing' : 'stable'} peak`, async ({
     page,
   }) => {
-    await summaryPage(page, { center: 'n0' });
+    await summaryPage(page, { center: 'n0', pitch: 5, maxInstances: 50 });
     await page.mouse.move(320, 210);
     await page.mouse.down();
     await page.evaluate(() => {
@@ -621,3 +621,28 @@ for (const changePeak of [true, false]) {
     });
   });
 }
+
+test('keeps a new press valid while a peak tint awaits its frame', async ({ page }) => {
+  await summaryPage(page, {
+    graph: {
+      containers: [{ id: 'R', parentId: null }],
+      nodes: [{ id: 'n0', containerId: 'R' }],
+      edges: [],
+      landmarks: [],
+    },
+    mode: 'isometric',
+    pitch: 2,
+    center: 'n0',
+  });
+  await page.mouse.move(320, 210);
+  expect(await hover(page)).toBe('n0');
+  await page.evaluate(() => {
+    const { engine, holdFrames } = window.runtimeLab;
+    holdFrames(true);
+    engine.patchAttribute('n0', 'lit', true);
+  });
+  await page.mouse.down();
+  await resume(page);
+  await page.mouse.up();
+  expect(await activations(page)).toEqual({ selection: ['n0'], background: 0 });
+});

@@ -8,17 +8,25 @@ Run `make setup`, then `make up app=workbench headless=1`. Open the URL from `ma
 
 **Controls** selects the preset, projection, color and motion preference. The two small-scene presets at the origin and at (+1,000,000, −1,000,000) use the same graph with matching sub-cell offsets. Multi-footprint presents a 1×1 node, a 3×1 node, and a 3×2 landmark. Press D to toggle the drawer or Escape to close it.
 
-The performance pill expands to show the last presented view, instance count and Full or Coarse detail. FPS and p95 use up to 60 frame intervals from the current movement. A held drag that stops moving returns to **IDLE 0 FPS**. The first frame after a pause starts a new sample window.
+Expand **Performance and state** to compare the last presented detail, exact visible objects, submitted instances, the main-view limit and deferred expansions. An unsupported budget shows both the required and available instance counts. FPS and p95 use up to 60 frame intervals from the current movement. A held drag that stops moving returns to **IDLE 0 FPS**. The first frame after a pause starts a new sample window.
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
 ## Selectable spatial summaries
 
-Open `/?scene=spatial-summaries&mode=plan&motion=reduce` or change `mode` to `isometric`. The two regions start at a pitch of up to 5 CSS pixels. In plan, A lies below B. The gap belongs to the root. Hover a muted block to outline its region. Click either bright peak to select the original object.
+Open `/?scene=lod-regions&mode=plan&motion=reduce`. The two regions start as summaries at a pitch of 2 CSS pixels per world unit. At 1280 × 720, focus the surface and press Home and then `]` to focus L. Zoom in about twice over the center. L opens while R keeps its peak. Select an ordinary object in L. Press Escape once to clear focus, then pan slightly right. L retains its detail. Press End to focus the right peak. R opens and the left selection stays stored. Repeat with `mode=isometric`.
 
-Zoom in about twice near A. The HUD count rises from 2 to 13 as A reveals its 12 objects and B keeps one peak. Select an ordinary object in A and focus another with the bracket keys. Zoom back out. Focus moves to A and the selection remains stored. Zooming in restores focus unless you intervened, for example by pressing Enter to select A. [Summary rules and measurements](spatial-summaries.md)
+| Preset | Instance limit | What to inspect |
+| --- | ---: | --- |
+| `spatial-summaries` | 48,000 | Zoom out from the 36 objects to see the peaks in A1, A2 and B, then A and B, then the root. Zoom in to restore focus. |
+| `lod-regions` | 154 | Two equally sized leaves compete for room. One opens at a time. |
+| `lod-uneven` | 48,000 | Pan from a 9,000-object region to its one-object neighbor. The hidden region drops out of the expansion measure. |
+| `lod-deep` | 48,000 | Follow 64 nested containers with extra siblings at every eighth level. |
+| `lod-flat-100k` | 32,000 | At 1440 × 900, zoom to a pitch just above 3 near the center, pick an object, pan across group boundaries and return to the overview. |
 
-Opening and closing a drawer preserves the camera and pending focus restoration. An Assets action can frame a resident object inside a closed region. Choosing a different specimen clears graph focus and cancels restoration while preserving the selection. Returning from a benchmark restores the overview.
+The neighboring pair starts centered on the root. The other presets fit the root with 24 CSS pixels of padding. See [summary rules and measurements](spatial-summaries.md).
+
+Switching to a different scene preset clears focus, selection and hover so a reused ID cannot highlight an unrelated object. Opening and closing a drawer preserves the camera and pending focus restoration. An Assets action can frame a resident object inside a closed region. Choosing a different specimen clears graph focus and cancels restoration while preserving the selection. Returning from a benchmark restores the overview.
 
 ## Reproduce a view
 
@@ -26,7 +34,7 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `spatial-summaries`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `mode` | `isometric`, `plan` | `isometric` |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |

@@ -2,13 +2,14 @@ import { check, isAttachedArrayBuffer, isTypedArrayWithLength } from '../guards.
 import {
   packTree,
   RADIX_SORT_THRESHOLD,
+  SPATIAL_NODE_SIZE,
   treeLevelCount,
   treeNodeCount,
   validatePackedTree,
   type PackedTree,
 } from './packed-tree.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
-import type { SummaryRegion } from './summary.js';
+import type { SummaryShape } from './summary.js';
 
 /** One immutable buffer per overview. Peaks and block heights can change in place. */
 export interface OverviewIndex extends PackedTree {
@@ -21,7 +22,7 @@ export interface OverviewIndex extends PackedTree {
   readonly refs: Uint32Array<ArrayBuffer>;
 }
 
-function leafCount(regions: readonly SummaryRegion[], ground: readonly PackedFragment[]): number {
+function leafCount(regions: readonly SummaryShape[], ground: readonly PackedFragment[]): number {
   let total = ground.length + regions.length;
   for (const { cells } of regions) {
     for (const cell of cells) {
@@ -34,7 +35,7 @@ function leafCount(regions: readonly SummaryRegion[], ground: readonly PackedFra
 }
 
 function forEachLeaf(
-  regions: readonly SummaryRegion[],
+  regions: readonly SummaryShape[],
   ground: readonly PackedFragment[],
   visit: (leaf: number, region: number, row: number, bounds: Bounds) => void,
 ): void {
@@ -54,9 +55,9 @@ function forEachLeaf(
   }
 }
 
-/** Mounted scenes keep ground in the detail index. A self-contained overview supplies its own. */
+/** In a mounted scene each primary's peak entry also encloses its ground. */
 export function buildOverviewIndex(
-  regions: readonly SummaryRegion[],
+  regions: readonly SummaryShape[],
   geometryRevision: number,
   ground: readonly PackedFragment[] = [],
 ): OverviewIndex {
@@ -102,10 +103,40 @@ export function buildOverviewIndex(
   return index;
 }
 
+/** Inclusive part range per internal node of a resident overview. Spatial
+ * neighbors can be distant in preorder, so a range is only a rejection test. */
+export function buildPartRanges({ indices, levels, refs }: OverviewIndex): Uint32Array {
+  const leaves = levels[0] ?? 0;
+  const ranges = new Uint32Array(2 * (indices.length - leaves));
+  for (let level = 1; level < levels.length; level++) {
+    const end = levels[level - 1]!;
+    for (let node = end; node < levels[level]!; node++) {
+      const start = indices[node]!;
+      const stop = Math.min(end, start + SPATIAL_NODE_SIZE);
+      let first = Infinity;
+      let last = -1;
+      for (let child = start; child < stop; child++) {
+        if (child < leaves) {
+          const part = refs[2 * indices[child]!]! - 1;
+          first = Math.min(first, part);
+          last = Math.max(last, part);
+        } else {
+          const offset = 2 * (child - leaves);
+          first = Math.min(first, ranges[offset]!);
+          last = Math.max(last, ranges[offset + 1]!);
+        }
+      }
+      ranges[2 * (node - leaves)] = first;
+      ranges[2 * (node - leaves) + 1] = last;
+    }
+  }
+  return ranges;
+}
+
 /** Validate the received permutation and its correspondence to these records without repacking. */
 export function validateOverviewIndex(
   index: OverviewIndex,
-  regions: readonly SummaryRegion[],
+  regions: readonly SummaryShape[],
   geometryRevision: number,
   ground: readonly PackedFragment[] = [],
 ): void {

@@ -1,5 +1,8 @@
+import { act, render, screen } from '@testing-library/react';
+import { createElement } from 'react';
 import type { EngineStats } from 'strategl';
 import { afterEach, expect, it, vi } from 'vitest';
+import { PerfHud } from './PerfHud';
 import { PerfMonitor } from './perf-monitor.js';
 
 function setup() {
@@ -13,6 +16,9 @@ function setup() {
     viewMode: 'plan',
     detail: 'full',
     visibleInstances: 100,
+    submittedInstances: 150,
+    requiredInstances: null,
+    deferredExpansions: 0,
     dpr: 1,
     frameId: 0,
     frameAtMs: null,
@@ -25,15 +31,25 @@ function setup() {
   };
   let current = stats;
   monitor.attach({ getStats: () => current }, host);
-  async function frame(at: number, interval: number | null, idle: boolean) {
+  async function frame(
+    at: number,
+    interval: number | null,
+    idle: boolean,
+    maxInstances: number | null = null,
+    requiredInstances: number | null = null,
+  ) {
     current = {
       ...current,
+      requiredInstances,
+      detail: requiredInstances === null ? stats.detail : 'empty',
+      visibleInstances: requiredInstances === null ? stats.visibleInstances : 0,
+      submittedInstances: requiredInstances === null ? stats.submittedInstances : 0,
       frameId: current.frameId + 1,
       frameAtMs: at,
       frameTimeMs: interval,
       idle: false,
     };
-    monitor.frame();
+    monitor.frame(maxInstances);
     current = { ...current, idle };
     await Promise.resolve();
   }
@@ -128,4 +144,31 @@ it('ignores a queued idle update after context loss or detach', async () => {
   monitor.detach();
   await restored;
   expect(monitor.snapshot()).toMatchObject({ activity: 'disposed', frame: null });
+});
+
+it('announces an unsupported budget without opening the HUD and clears it on recovery', async () => {
+  const { monitor, frame } = setup();
+  const hud = render(createElement(PerfHud, { monitor }));
+  await act(() => frame(10, null, true, 154, 158));
+  expect(screen.getByRole('status').textContent).toBe(
+    'Overview needs 158 instances. Limit is 154.',
+  );
+  expect(screen.getByRole('button').getAttribute('aria-expanded')).toBe('false');
+  await act(() => frame(20, null, true, 158));
+  expect(screen.queryByRole('status')).toBeNull();
+  hud.unmount();
+  monitor.detach();
+});
+
+it('keeps the preset limit off benchmark frames during scene restoration', async () => {
+  const { monitor, frame } = setup();
+  await frame(10, null, true, 154);
+  expect(monitor.snapshot().maxInstances).toBe(154);
+  monitor.setQuiet(true);
+  await frame(20, null, true);
+  monitor.setQuiet(false);
+  expect(monitor.snapshot().maxInstances).toBeNull();
+  await frame(30, null, true, 32_000);
+  expect(monitor.snapshot().maxInstances).toBe(32_000);
+  monitor.detach();
 });

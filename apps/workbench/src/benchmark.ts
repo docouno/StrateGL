@@ -4,6 +4,7 @@ import { buildPreset, fitScene } from './scenes.js';
 import {
   benchmarkProfile,
   distribution,
+  isAssemblyDetail,
   stepCount,
   trajectoryNames,
   type BenchmarkEnvironment,
@@ -199,6 +200,9 @@ async function warmInitialization(engine: Engine, observe: Observe, record: Warm
       record.warmInitMs = at - start;
       record.chunkUploads = stats.chunkUploads;
       record.visibleInstances = stats.visibleInstances;
+      record.submittedInstances = stats.submittedInstances;
+      record.deferredExpansions = stats.deferredExpansions;
+      record.requiredInstances = stats.requiredInstances;
       requireCondition(
         snapshot.nodes.length === benchmarkProfile.nodes &&
           snapshot.edges.length === benchmarkProfile.edges &&
@@ -264,6 +268,7 @@ async function measureTrajectory(
         stats.visibleInstances > 0 && stats.viewMode === modeAt(name, step),
         `Unexpected scene or projection at ${name} step ${step}`,
       );
+      requireCondition(isAssemblyDetail(stats.detail), `Unexpected detail at ${name} step ${step}`);
       engine.project(0, 0, 0, point);
       engine.project(20, 0, 0, second);
       const distance = Math.hypot(second.x - point.x, second.y - point.y);
@@ -296,6 +301,9 @@ async function measureTrajectory(
           frameTimeMs: stats.frameTimeMs,
           cpuFramePrepMs: stats.cpuFramePrepMs,
           visibleInstances: stats.visibleInstances,
+          submittedInstances: stats.submittedInstances,
+          deferredExpansions: stats.deferredExpansions,
+          requiredInstances: stats.requiredInstances,
           chunkUploads: stats.chunkUploads,
           detail: stats.detail,
           mode: stats.viewMode,
@@ -426,6 +434,9 @@ export async function runBenchmark(context: BenchmarkContext): Promise<Benchmark
         warmInitMs: null,
         chunkUploads: 0,
         visibleInstances: 0,
+        submittedInstances: 0,
+        deferredExpansions: 0,
+        requiredInstances: null,
       };
       report.warmInit.push(record);
       snapshot = await warmInitialization(engine, observe, record);

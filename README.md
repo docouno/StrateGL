@@ -7,7 +7,7 @@ StrateGL is a TypeScript library for visualizing spatial graphs. This repository
 
 For a hierarchy without coordinates, start with [nested graph layout](docs/graph-layout.md) and the [Node example](packages/strategl/examples/nested-graph.mjs). Open `/?scene=nested-graph&mode=plan` in Workbench to try it.
 
-Open `/?scene=spatial-summaries&mode=plan&motion=reduce` to [explore two neighboring regions](docs/workbench.md#selectable-spatial-summaries). Zoom into the lower region and back to switch between selectable summaries and individual objects.
+Try [adaptive detail](docs/spatial-summaries.md) with `/?scene=lod-regions&mode=plan&motion=reduce`. Zoom in, then move focus between the [two neighboring regions](docs/workbench.md#selectable-spatial-summaries). The focused region gets detail while the other stays on the map. Use `scene=lod-flat-100k` for a single large leaf.
 
 Use the [engine runtime guide](docs/engine.md) to mount a graph, navigate, and render live specimen previews. See [World packs and Assembly](docs/world-packs.md) to render Prisms and author a pack. See [Render backend](docs/render-backend.md) for a first frame, retained resources, and context recovery. See [Viewport camera and frame loop](docs/viewport.md) for a browser example, projection units and input handling. See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
 

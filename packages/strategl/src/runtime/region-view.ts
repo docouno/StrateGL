@@ -1,89 +1,174 @@
-import type { InteractionController } from '../interaction/controller.js';
-import {
-  getControllerTargetIndex,
-  regionForSlot,
-  type TargetView,
-} from '../interaction/target-index.js';
-import type { ViewportCamera } from '../viewport/camera.js';
-import type { SceneBinding } from './scene.js';
+import type { PickOverview } from '../interaction/pick.js';
+import type { TargetIndex, TargetView } from '../interaction/target-index.js';
+import { buildPartRanges } from '../layout/overview-index.js';
+import { sortIndices } from '../viewport/frustum.js';
+import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
+import type { CameraView } from '../viewport/camera.js';
+import type { AssemblyDetail } from '../world/types.js';
+import type { Selection } from './selector.js';
+import type { Overview } from './summary-pages.js';
+import { contains, visibleRank } from './visibility.js';
 
-export const NO_REGIONS: Uint8Array = /* @__PURE__ */ new Uint8Array();
+export type FrameDetail = AssemblyDetail | 'empty' | 'summary' | 'mixed';
 
-type Overview = NonNullable<SceneBinding['overview']>;
-
-export interface RegionView extends Overview {
+export interface RegionView extends PickOverview {
   readonly targets: TargetView;
-  readonly expanded: Uint8Array;
+  readonly visibleInstances: number;
+  readonly detail: FrameDetail;
+  readonly detailChanged: boolean;
 }
 
-const OPEN = 69;
-const CLOSE = 58.65;
-
-/** Only a successful draw may supply the previous state for hysteresis. */
-export function chooseRegions(
-  overview: Overview | undefined,
-  controller: InteractionController,
-  camera: Pick<ViewportCamera, 'cellPitchCss'>,
-  previous?: RegionView,
-): RegionView | undefined {
-  if (!overview) {
-    return undefined;
-  }
-  const { regions, regionByFragment } = overview.model;
-  let expanded: Uint8Array | undefined;
-  for (let i = 0; i < regions.length; i++) {
-    const region = regions[i]!;
-    const wasOpen = previous?.expanded[i];
-    const open = Number(camera.cellPitchCss(region.extent) >= (wasOpen ? CLOSE : OPEN));
-    if (
-      open !== wasOpen ||
-      (!open && previous?.targets.peak(region.id) !== (region.peak?.id ?? null))
-    ) {
-      expanded ??= previous?.expanded.slice() ?? new Uint8Array(regions.length);
-      expanded[i] = open;
-    }
-  }
-  if (!expanded) {
-    return previous && previous.model !== overview.model ? { ...previous, ...overview } : previous;
-  }
-
-  const targets = targetView(
-    controller,
-    expanded,
-    regionByFragment,
-    regions.map((r) => r.id),
-    regions.map((r) => r.peak?.id ?? null),
-  );
-  return { ...overview, expanded, targets };
-}
-
-function targetView(
-  controller: InteractionController,
-  expanded: Uint8Array,
-  regionByFragment: Int32Array,
-  ids: string[],
-  peaks: (string | null)[],
-): TargetView {
-  // Capture identity separately from mutable heights. An unpresented patch
-  // must not change the keyboard tree or resurrect a previously hidden ID.
-  const index = getControllerTargetIndex(controller)!;
-  function regionOf(id: string): number {
-    const slot = index.slots.get(id);
-    return slot === undefined ? -1 : regionForSlot(index, regionByFragment, slot);
-  }
+function targetBuffer(index: TargetIndex) {
+  const slots: number[] = [];
+  let count = 0;
+  const parents = new Int32Array(index.slots.size).fill(-2);
   return {
-    regionByFragment,
-    visible(id) {
-      const i = regionOf(id);
-      return i < 0 ? index.slots.has(id) : !!expanded[i] || ids[i] === id || peaks[i] === id;
+    slots,
+    unsupported: false,
+    visible(id: string) {
+      const slot = index.slots.get(id);
+      return slot !== undefined && parents[slot] !== -2;
     },
-    peak(id) {
-      const i = regionOf(id);
-      return i >= 0 && !expanded[i] && ids[i] === id ? peaks[i] : undefined;
+    parent(slot: number) {
+      return parents[slot]!;
     },
-    collapsedAncestor(id) {
-      const i = regionOf(id);
-      return i >= 0 && !expanded[i] && ids[i] !== id ? ids[i] : undefined;
+    reset(unsupported: boolean) {
+      for (let i = 0; i < count; i++) {
+        parents[slots[i]!] = -2;
+      }
+      count = 0;
+      this.unsupported = unsupported;
+    },
+    add(slot: number, parent: number) {
+      slots[count++] = slot;
+      parents[slot] = parent;
+    },
+    finish(other?: TargetView): TargetView {
+      // Truncate only the unused tail. Clearing and regrowing this array
+      // on every pan would allocate storage for every visible object.
+      slots.length = count;
+      if (!other || other.unsupported !== this.unsupported || count !== other.slots.length) {
+        return this;
+      }
+      for (let i = 0; i < count; i++) {
+        const slot = slots[i]!;
+        if (other.parent(slot) !== parents[slot]) {
+          return this;
+        }
+      }
+      return other;
+    },
+  };
+}
+
+/** Targets and geometry have separate lifetimes. A change of detail can keep
+ * every keyboard address and parent, even when the hit silhouettes change. */
+export function createRegionView(index: TargetIndex, overview: Overview) {
+  const { regions } = overview.model;
+  const partRanges = buildPartRanges(overview.index);
+  const { containerCount, snapshot } = index;
+  const first = targetBuffer(index);
+  const second = targetBuffer(index);
+  function buffer() {
+    const owners = new Int32Array(index.entityRows.length).fill(-1);
+    const ranks: number[] = [];
+    const detailChunks = new Uint8Array(snapshot.chunks.length);
+    return {
+      ...overview,
+      partRanges,
+      active: [] as number[],
+      level: new Uint8Array() as Uint8Array,
+      targets: first as TargetView,
+      visibleInstances: 0,
+      detail: 'empty' as FrameDetail,
+      detailChanged: false,
+      detailChunks,
+      ownerAt(rank: number) {
+        return owners[rank]!;
+      },
+      detailAt(rank: number) {
+        const part = owners[rank]!;
+        return part < 0 ? undefined : this.level[part] === FULL ? 'full' : 'coarse';
+      },
+      clear() {
+        for (let i = 0; i < this.visibleInstances; i++) {
+          const rank = ranks[i]!;
+          owners[rank] = -1;
+          detailChunks[index.entityChunks[rank]!] = 0;
+        }
+        this.visibleInstances = 0;
+      },
+      add(rank: number, part: number) {
+        owners[rank] = part;
+        ranks[this.visibleInstances++] = rank;
+        if (this.level[part] !== SUMMARY) {
+          detailChunks[index.entityChunks[rank]!] = 1;
+        }
+      },
+    };
+  }
+  const front = buffer();
+  const back = buffer();
+  return {
+    prepare(
+      camera: CameraView,
+      selection: Pick<Selection, 'level' | 'active' | 'requiredInstances'>,
+      previous?: RegionView,
+    ): RegionView {
+      const view = previous === front ? back : front;
+      const targets = previous?.targets === first ? second : first;
+      targets.reset(selection.requiredInstances !== null);
+      view.clear();
+      view.level = selection.level;
+      let mask = 0;
+      view.detailChanged = false;
+      // Share this order with picking, including speculative hover before drawing.
+      const { active } = view;
+      active.length = selection.active.length;
+      for (let i = 0; i < active.length; i++) {
+        active[i] = selection.active[i]!;
+      }
+      sortIndices(active, regions.length);
+      for (const part of active) {
+        const region = regions[part]!;
+        view.detailChanged ||= previous?.level[part] !== selection.level[part];
+        const owner = index.slots.get(region.id)!;
+        if (region.kind === 'primary') {
+          const parentId = snapshot.containers[owner]!.parentId;
+          targets.add(owner, parentId === null ? -1 : index.slots.get(parentId)!);
+        }
+        const level = view.level[part]!;
+        if (level === SUMMARY) {
+          mask |= 1;
+          const rank = region.peak?.rank;
+          if (rank !== undefined && visibleRank(index, camera, rank)) {
+            targets.add(containerCount + rank, owner);
+            view.add(rank, part);
+          }
+        } else if (level === COARSE || level === FULL) {
+          mask |= level === COARSE ? 2 : 4;
+          const whole = contains(camera, region.bounds);
+          for (let i = 0; i < region.rows.length; i++) {
+            const rank = region.rows[i]!;
+            if (whole || visibleRank(index, camera, rank)) {
+              targets.add(containerCount + rank, owner);
+              view.add(rank, part);
+            }
+          }
+        }
+      }
+      view.detail =
+        mask === 0
+          ? 'empty'
+          : mask === 1
+            ? 'summary'
+            : mask === 2
+              ? 'coarse'
+              : mask === 4
+                ? 'full'
+                : 'mixed';
+      view.targets = targets.finish(previous?.targets);
+      return view;
     },
   };
 }

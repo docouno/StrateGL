@@ -1,16 +1,23 @@
-import type { HighlightRole, HighlightTarget } from '../interaction/controller.js';
-import type { SummaryModel } from '../layout/summary.js';
+import type {
+  HighlightRole,
+  HighlightTarget,
+  InteractionTarget,
+} from '../interaction/controller.js';
+import { idAtSlot, targetFor, type TargetIndex } from '../interaction/target-index.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
+import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import type {
   AssemblyDetail,
+  AssemblySilhouette,
   AssemblySource,
   CompiledWorldPack,
   WorldFieldStyle,
 } from '../world/types.js';
 import { appendFragmentPerimeter } from './ground.js';
 import { addPolyline, appendObjectDecor, footprintPath, type DebugFlags } from './lines.js';
+import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
 
 const PAGE_SIZE = 32;
@@ -18,17 +25,30 @@ const LAYERS = ['debugOutline', 'debugContact', 'hovered', 'selected', 'focused'
 
 type Layer = (typeof LAYERS)[number];
 type Variant = 'container' | 'plan' | 'full' | 'coarse' | 'isometric';
+type LodLayer = 'mandatory' | 'hover' | 'debug';
+type LodView = Pick<RegionView, 'targets' | 'detailAt'>;
+
+export interface GroundContour {
+  readonly chunk: number;
+  readonly perimeter: Float64Array | undefined;
+}
+
+type VisibleGround = (fragment: number) => readonly GroundContour[];
+
+interface GroundPiece {
+  readonly chunk: number;
+  readonly row: number;
+  segments?: number[];
+}
 
 interface Page {
   readonly id: ResourceId;
   readonly chunk: number;
-  readonly slots: Map<number, readonly number[]>;
+  readonly slots: Map<number, ArrayLike<number>>;
   readonly siblings: Map<string, Page>;
   readonly group: string;
   readonly key: string;
   readonly layer: Layer;
-  readonly region: number;
-  readonly promoted: boolean;
   readonly variant: Variant;
   revision: number;
 }
@@ -41,6 +61,7 @@ interface Piece {
 interface Entry {
   target: HighlightTarget;
   readonly contours: Piece[];
+  ground?: Map<number, ResourceId>;
   readonly decorations: Piece[];
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
 }
@@ -55,7 +76,7 @@ interface IsoShape {
 export interface RuntimeHighlights {
   sync(targets: readonly HighlightTarget[]): void;
   apply(changes: readonly (HighlightTarget | string)[]): void;
-  patch(id: string, leaderChange?: readonly [string | null, string | null]): void;
+  patch(id: string): void;
   setDebug(flags: DebugFlags): void;
   append(
     chunk: number,
@@ -63,7 +84,15 @@ export interface RuntimeHighlights {
     detail: AssemblyDetail,
     out: ResourceId[],
     offset: number,
-    expanded: Uint8Array,
+  ): number;
+  objectCost(id: string, detail: AssemblyDetail, mode: ViewMode, index: TargetIndex): number;
+  appendLod(
+    view: LodView,
+    mode: ViewMode,
+    visibleGround: VisibleGround,
+    layer: LodLayer,
+    out: ResourceId[],
+    offset: number,
   ): number;
   dispose(): void;
 }
@@ -97,20 +126,38 @@ export function createHighlights(
   world: CompiledWorldPack,
   namespace: string,
   initialDebug: DebugFlags,
-  summaries?: SummaryModel,
+  lod = false,
 ): RuntimeHighlights {
   let debug = initialDebug;
   let nextPageId = 0;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
+  // Hidden selections need no GPU resources until they first enter a view.
+  const targets = lod ? new Map<string, HighlightTarget>() : undefined;
+  const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
   const chunkPages = snapshot.chunks.map(() => new Map<string, Map<string, Page>>());
-  const fragmentRows = snapshot.fragments.map(() => [] as { chunk: number; row: number }[]);
   const dirty = new Set<Page>();
-  for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-    const fragments = snapshot.chunks[ci]!.ground.fragmentIndex;
-    for (let row = 0; row < fragments.length; row++) {
-      fragmentRows[fragments[row]!]!.push({ chunk: ci, row });
+  const fragmentRows = lod ? undefined : snapshot.fragments.map(() => [] as GroundPiece[]);
+  if (fragmentRows) {
+    for (let ci = 0; ci < snapshot.chunks.length; ci++) {
+      const fragments = snapshot.chunks[ci]!.ground.fragmentIndex;
+      for (let row = 0; row < fragments.length; row++) {
+        fragmentRows[fragments[row]!]!.push({ chunk: ci, row });
+      }
     }
+  }
+
+  function perimeter(piece: GroundPiece, fragmentIndex: number): number[] {
+    if (!piece.segments) {
+      piece.segments = [];
+      appendFragmentPerimeter(
+        piece.segments,
+        snapshot.origin,
+        snapshot.chunks[piece.chunk]!,
+        snapshot.fragments[fragmentIndex]!,
+      );
+    }
+    return piece.segments;
   }
 
   function write(
@@ -119,7 +166,7 @@ export function createHighlights(
     row: number,
     variant: Variant,
     layer: Layer,
-    segments: readonly number[],
+    segments: ArrayLike<number>,
   ): Piece {
     const groups = chunkPages[chunk]!;
     const group = variant + layer;
@@ -128,27 +175,9 @@ export function createHighlights(
       siblings = new Map();
       groups.set(group, siblings);
     }
-    // A physical page can contain several independent regions, a peak
-    // and ordinary details. Never hide or reveal them as one batch.
-    let region = -1;
-    let promoted = false;
-    if (summaries) {
-      const source = snapshot.chunks[chunk]!;
-      const column =
-        kind === 'ground' ? source.ground : kind === 'nodes' ? source.nodes : source.landmarks;
-      const fragment = column.fragmentIndex[row]!;
-      region = summaries.regionByFragment[fragment]!;
-      if (region >= 0) {
-        const owner = summaries.regions[region]!;
-        if (kind === 'ground' && fragment === owner.fragmentIndex) {
-          region = -1;
-        } else {
-          const address = owner.peak?.address;
-          promoted = address?.kind === kind && address.row === row && address.chunk === chunk;
-        }
-      }
-    }
-    const key = kind + Math.floor(row / PAGE_SIZE) + ':' + region + (promoted ? ':peak' : '');
+    // A single LOD target can leave a chunk or become its only promoted object.
+    // Keep its contour addressable without repacking adjacent selections on pan.
+    const key = kind + (lod ? row : Math.floor(row / PAGE_SIZE));
     let page = siblings.get(key);
     if (!page) {
       page = {
@@ -157,8 +186,6 @@ export function createHighlights(
         key,
         group,
         layer,
-        region,
-        promoted,
         variant,
         siblings,
         slots: new Map(),
@@ -220,7 +247,7 @@ export function createHighlights(
     dirty.clear();
   }
 
-  function placement(target: Exclude<HighlightTarget, { kind: 'container' }>) {
+  function placement(target: Exclude<HighlightTarget | InteractionTarget, { kind: 'container' }>) {
     const { chunk, kind, row } = target.address;
     const owner = snapshot.chunks[chunk]!;
     const columns = owner[kind];
@@ -242,15 +269,32 @@ export function createHighlights(
     };
   }
 
+  function isoSegments(
+    object: ReturnType<typeof placement>,
+    silhouette: AssemblySilhouette,
+    dashed: boolean,
+  ): number[] {
+    const { u, v, z, footprint } = object;
+    const dashView = dashed ? 'isometric' : undefined;
+    const segments: number[] = [];
+    if (silhouette.type === 'rectangle') {
+      addPolyline(segments, footprintPath(u, v, z, footprint[0], footprint[1]), true, dashView);
+    } else {
+      for (const contour of traceSilhouette(silhouette.boxes, u, v, z)) {
+        addPolyline(segments, contour.points, contour.closed, dashView);
+      }
+    }
+    return segments;
+  }
+
   function updateIso(entry: Entry, target: Exclude<HighlightTarget, { kind: 'container' }>): void {
     const { chunk, kind, row } = target.address;
-    const { source, attributes, u, v, z, footprint } = placement(target);
+    const object = placement(target);
     const role = dominantRole(target);
-    const dashView = role === 'focused' ? 'isometric' : undefined;
     for (const detail of ['full', 'coarse'] as const) {
       const { stage, scale, silhouette } = world.resolve({
-        source,
-        attributes,
+        source: object.source,
+        attributes: object.attributes,
         view: { mode: 'isometric' },
         detail,
       });
@@ -260,14 +304,7 @@ export function createHighlights(
       if (previous?.stage === stage && previous.height === height && previous.flat === flat) {
         continue;
       }
-      const segments: number[] = [];
-      if (silhouette.type === 'rectangle') {
-        addPolyline(segments, footprintPath(u, v, z, footprint[0], footprint[1]), true, dashView);
-      } else {
-        for (const contour of traceSilhouette(silhouette.boxes, u, v, z)) {
-          addPolyline(segments, contour.points, contour.closed, dashView);
-        }
-      }
+      const segments = isoSegments(object, silhouette, role === 'focused');
       let piece: Piece;
       if (previous) {
         piece = previous.piece;
@@ -301,30 +338,35 @@ export function createHighlights(
     }
   }
 
-  function upsert(target: HighlightTarget): void {
+  function upsert(target: HighlightTarget): Entry {
     let entry = entries.get(target.id);
     if (entry && dominantRole(entry.target) === dominantRole(target)) {
       entry.target = target;
-      return;
+      return entry;
     }
     if (entry) {
       remove(entry.contours);
       entry.isoShapes.clear();
+      entry.ground?.clear();
       entry.target = target;
     } else {
       entry = { target, contours: [], decorations: [], isoShapes: new Map() };
       entries.set(target.id, entry);
+      forgetEstimate(target.id);
       updateDebug(entry);
     }
     const role = dominantRole(target);
     if (target.kind === 'container') {
+      if (!fragmentRows) {
+        return entry;
+      }
       for (const fragmentIndex of target.fragmentIndices) {
-        const fragment = snapshot.fragments[fragmentIndex]!;
-        for (const { chunk, row } of fragmentRows[fragmentIndex]!) {
-          const segments: number[] = [];
-          appendFragmentPerimeter(segments, snapshot.origin, snapshot.chunks[chunk]!, fragment);
+        for (const piece of fragmentRows[fragmentIndex]!) {
+          const segments = perimeter(piece, fragmentIndex);
           if (segments.length > 0) {
-            entry.contours.push(write(chunk, 'ground', row, 'container', role, segments));
+            entry.contours.push(
+              write(piece.chunk, 'ground', piece.row, 'container', role, segments),
+            );
           }
         }
       }
@@ -341,9 +383,24 @@ export function createHighlights(
       entry.contours.push(write(chunk, kind, row, 'plan', role, segments));
       updateIso(entry, target);
     }
+    return entry;
+  }
+
+  function register(target: HighlightTarget): void {
+    targets?.set(target.id, target);
+    if (!targets || entries.has(target.id)) {
+      upsert(target);
+    }
+  }
+
+  function forgetEstimate(id: string): void {
+    estimates.coarse.delete(id);
+    estimates.full.delete(id);
   }
 
   function drop(id: string): void {
+    targets?.delete(id);
+    forgetEstimate(id);
     const entry = entries.get(id);
     if (entry) {
       remove(entry.contours);
@@ -352,16 +409,75 @@ export function createHighlights(
     }
   }
 
+  function appendTarget(
+    target: HighlightTarget,
+    view: LodView,
+    mode: ViewMode,
+    visibleGround: VisibleGround,
+    layer: LodLayer,
+    out: ResourceId[],
+    offset: number,
+  ): number {
+    if (layer !== 'debug' && (layer === 'hover') !== (dominantRole(target) === 'hovered')) {
+      return offset;
+    }
+    const entry = entries.get(target.id) ?? upsert(target);
+    if (target.kind === 'container') {
+      if (layer === 'debug') {
+        return offset;
+      }
+      // A grid container has one primary. Share its clipped field segments
+      // and upload a contour only when its chunk first enters the view.
+      const fragment = target.fragmentIndices[0]!;
+      const pages = (entry.ground ??= new Map<number, ResourceId>());
+      for (const { chunk, perimeter } of visibleGround(fragment)) {
+        if (!perimeter) {
+          continue;
+        }
+        let id = pages.get(chunk);
+        if (id === undefined) {
+          const piece = write(
+            chunk,
+            'ground',
+            fragment,
+            'container',
+            dominantRole(target),
+            perimeter,
+          );
+          entry.contours.push(piece);
+          id = piece.page.id;
+          pages.set(chunk, id);
+        }
+        out[offset++] = id;
+      }
+      return offset;
+    }
+    let variant: Variant = mode;
+    if (layer !== 'debug' && mode === 'isometric') {
+      const { chunk, kind, row } = target.address;
+      const rank =
+        snapshot.chunks[chunk]![kind].entityIndex[row]! +
+        (kind === 'landmarks' ? snapshot.nodes.length : 0);
+      variant = view.detailAt(rank)!;
+    }
+    for (const { page } of layer === 'debug' ? entry.decorations : entry.contours) {
+      if (page.variant === variant) {
+        out[offset++] = page.id;
+      }
+    }
+    return offset;
+  }
+
   return {
-    sync(targets: readonly HighlightTarget[]): void {
-      const next = new Set(targets.map((target) => target.id));
-      for (const id of entries.keys()) {
+    sync(incoming: readonly HighlightTarget[]): void {
+      const next = new Set(incoming.map((target) => target.id));
+      for (const id of (targets ?? entries).keys()) {
         if (!next.has(id)) {
           drop(id);
         }
       }
-      for (const target of targets) {
-        upsert(target);
+      for (const target of incoming) {
+        register(target);
       }
       flush();
     },
@@ -370,23 +486,13 @@ export function createHighlights(
         if (typeof change === 'string') {
           drop(change);
         } else {
-          upsert(change);
+          register(change);
         }
       }
       flush();
     },
-    patch(id, leaderChange) {
-      if (leaderChange) {
-        for (const changed of leaderChange) {
-          const entry = changed !== null ? entries.get(changed) : undefined;
-          if (entry) {
-            drop(entry.target.id);
-            upsert(entry.target);
-          }
-        }
-        flush();
-        return;
-      }
+    patch(id) {
+      forgetEstimate(id);
       const entry = entries.get(id);
       if (entry && entry.target.kind !== 'container') {
         updateIso(entry, entry.target);
@@ -400,7 +506,7 @@ export function createHighlights(
       }
       flush();
     },
-    append(chunk, mode, detail, out, offset, expanded) {
+    append(chunk, mode, detail, out, offset) {
       const groups = chunkPages[chunk]!;
       if (groups.size === 0) {
         return offset;
@@ -410,14 +516,7 @@ export function createHighlights(
         const pages = groups.get(group);
         if (pages) {
           for (const page of pages.values()) {
-            const collapsed = page.region >= 0 && !expanded[page.region];
-            if (collapsed && !page.promoted) {
-              continue;
-            }
-            if (
-              (page.variant === 'full' || page.variant === 'coarse') &&
-              page.variant !== (collapsed ? 'coarse' : detail)
-            ) {
+            if ((page.variant === 'full' || page.variant === 'coarse') && page.variant !== detail) {
               continue;
             }
             out[offset++] = page.id;
@@ -426,10 +525,72 @@ export function createHighlights(
       }
       return offset;
     },
+    objectCost(id, detail, mode, index) {
+      // The pack's outline is opaque. Focus only adds dashes, never segments.
+      if (mode === 'plan') {
+        // Grid footprints have positive, integer sides.
+        return 4;
+      }
+      const piece = entries.get(id)?.isoShapes.get(detail)?.piece;
+      if (piece) {
+        return piece.page.slots.get(piece.row)!.length / SEGMENT_STRIDE;
+      }
+      const costs = estimates[detail];
+      let count = costs.get(id);
+      if (count === undefined) {
+        // The target may be a pending focus return or a selection in a
+        // deferred branch. Resolve its contour without touching the backend.
+        const target = targets?.get(id) ?? targetFor(index, id)!;
+        if (target.kind === 'container') {
+          throw new Error('Expected an object highlight');
+        }
+        const object = placement(target);
+        const { silhouette } = world.resolve({
+          source: object.source,
+          attributes: object.attributes,
+          view: { mode: 'isometric' },
+          detail,
+        });
+        count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
+        costs.set(id, count);
+      }
+      return count;
+    },
+    appendLod(view, mode, visibleGround, layer, out, offset) {
+      if (
+        !targets?.size ||
+        (layer === 'debug' && !(debug.ports || debug.footprint || debug.origin))
+      ) {
+        return offset;
+      }
+      // Iterate the smaller set. A collapsed region can hide a large selection.
+      const { slots } = view.targets;
+      if (slots.length < targets.size) {
+        for (let i = 0; i < slots.length; i++) {
+          const target = targets.get(idAtSlot(snapshot, slots[i]!));
+          if (target) {
+            offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
+          }
+        }
+      } else {
+        for (const target of targets.values()) {
+          if (view.targets.visible(target.id)) {
+            offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
+          }
+        }
+      }
+      if (dirty.size) {
+        flush();
+      }
+      return offset;
+    },
     dispose(): void {
       for (const id of entries.keys()) {
         drop(id);
       }
+      targets?.clear();
+      estimates.coarse.clear();
+      estimates.full.clear();
       flush();
     },
   };

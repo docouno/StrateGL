@@ -62,7 +62,7 @@ function checkOverview({ data, index }: Overview) {
   validateOverviewIndex(index, regions, geometryRevision, ground);
   check(
     ground.map((f) => f.logicalContainerId).join() === 'R,A,B' &&
-      links.join() === 'A,B' &&
+      links.join() === 'B,A' &&
       regions.length === 2 &&
       silhouettes.length === 2,
     'Wrong overview roots',
@@ -70,14 +70,16 @@ function checkOverview({ data, index }: Overview) {
   check(
     JSON.stringify(data)
       .match(/"n\d+"/g)
-      ?.join() === '"n0","n12"',
+      ?.join() === '"n12","n0"',
     'Leaked detail rows',
   );
   for (const [i, region] of regions.entries()) {
     check(
       region.id === links[i] &&
-        region.count === (i === 0 ? 12 : 24) &&
-        region.fragment === ground[i + 1] &&
+        region.count === (i === 0 ? 24 : 12) &&
+        region.kind === 'primary' &&
+        !('rows' in region || 'parent' in region || 'children' in region || 'end' in region) &&
+        region.fragment === ground.find((f) => f.logicalContainerId === region.id) &&
         silhouettes[i]?.type === 'boxes',
       'Invalid overview link',
     );

@@ -7,6 +7,7 @@ import type {
   SelectionChangeEvent,
   SpecimenPreview,
 } from 'strategl';
+import type { preparePreset } from './scenes.js';
 import type { ScenePreset } from './settings.js';
 
 export type WorkbenchObservation =
@@ -16,6 +17,7 @@ export type WorkbenchObservation =
       type: 'scene';
       preset: ScenePreset;
       nested?: PlacedScene;
+      maxInstances: number | null;
       nodes: number;
       edges: number;
       origin: { u: number; v: number };
@@ -51,12 +53,18 @@ export function observeFrame(engine: Engine) {
   });
 }
 
-export function observeScene(preset: ScenePreset, scene: PlacedScene) {
+export function observeScene(
+  preset: ScenePreset,
+  { placed: scene, options }: ReturnType<typeof preparePreset>,
+) {
   const first = scene.placements[0]!;
   window.__observeWorkbench?.({
     type: 'scene',
     preset,
-    ...(preset === 'nested-graph' || preset === 'spatial-summaries' ? { nested: scene } : {}),
+    ...(preset === 'nested-graph' || (options.lod && preset !== 'lod-flat-100k')
+      ? { nested: scene }
+      : {}),
+    maxInstances: options.lod?.maxInstances ?? null,
     nodes: scene.nodes.length,
     edges: scene.edges.length,
     origin: { u: first.u, v: first.v },

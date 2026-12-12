@@ -5,6 +5,7 @@ type Source = Pick<Engine, 'getStats'>;
 
 interface Reading {
   activity: Activity;
+  maxInstances: number | null;
   frame: EngineStats | null;
   fps: number | null;
   p95: number | null;
@@ -13,7 +14,14 @@ interface Reading {
 const quietMs = 120;
 
 export class PerfMonitor {
-  private reading: Reading = { activity: 'pending', frame: null, fps: null, p95: null };
+  private reading: Reading = {
+    activity: 'pending',
+    maxInstances: null,
+    frame: null,
+    fps: null,
+    p95: null,
+  };
+  private maxInstances: number | null = null;
   private frameStats: EngineStats | null = null;
   private source: Source | null = null;
   private inputs: AbortController | null = null;
@@ -109,6 +117,7 @@ export class PerfMonitor {
   state(state: RenderBackendState): void {
     this.endSeries();
     this.frameStats = null;
+    this.maxInstances = null;
     this.publish(state);
   }
 
@@ -118,13 +127,17 @@ export class PerfMonitor {
     if (this.source) {
       const stats = this.source.getStats();
       if (stats.state === 'ready' && stats.frameId > 0) {
+        // Frames submitted while quiet belong to the unbounded benchmark.
+        if (stats.frameId !== this.frameStats?.frameId) {
+          this.maxInstances = null;
+        }
         this.frameStats = stats;
       }
       this.refresh(stats);
     }
   }
 
-  frame(): void {
+  frame(maxInstances: number | null): void {
     const source = this.source;
     if (!source || this.quiet) {
       return;
@@ -149,6 +162,7 @@ export class PerfMonitor {
       }
     }
     this.previousAt = at;
+    this.maxInstances = maxInstances;
     this.frameStats = stats;
     this.inputPending = false;
     if (this.gesture) {
@@ -244,7 +258,7 @@ export class PerfMonitor {
       ? [...samples].sort((a, b) => a - b)[Math.ceil(samples.length * 0.95) - 1]!
       : null;
     this.lastDisplayAt = at;
-    this.reading = { activity, frame: this.frameStats, fps, p95 };
+    this.reading = { activity, maxInstances: this.maxInstances, frame: this.frameStats, fps, p95 };
     for (const fn of this.subscribers) {
       fn();
     }

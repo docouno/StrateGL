@@ -1,5 +1,6 @@
 import type { InteractionController } from '../interaction/controller.js';
 import type { PickResult } from '../interaction/pick.js';
+import { getControllerTargetIndex } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { attachNavigation } from '../viewport/navigation.js';
 import { pathHasControl } from '../viewport/surface-events.js';
@@ -29,6 +30,8 @@ interface RuntimeInputOptions {
 }
 
 interface Press {
+  readonly x: number;
+  readonly y: number;
   readonly generation: number;
   readonly kind: PickResult['kind'];
   readonly changed: (id: string | null) => boolean;
@@ -171,23 +174,34 @@ export function attachRuntimeInput(
     }
   }
 
-  function startTap(): Press | null {
-    if (!options.canResolve()) {
+  function startTap(x: number, y: number): Press | null {
+    if (!options.canResolve() || getControllerTargetIndex(controller)?.view?.unsupported) {
       return null;
     }
     const hit = options.resolve(local.x, local.y)!;
     const id = targetId(hit);
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
     // materializing hits while the same target stays under a held pointer.
-    return { generation, kind: hit.kind, changed: (next) => next !== id };
+    return { generation, x, y, kind: hit.kind, changed: (next) => next !== id };
   }
 
   function checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean {
-    return (
-      press.generation === generation &&
-      allowsPoint(x, y, rect) &&
-      options.resolvePress(local.x, local.y, press.changed) === null
-    );
+    if (
+      press.generation !== generation ||
+      getControllerTargetIndex(controller)?.view?.unsupported
+    ) {
+      return false;
+    }
+    // A small move can leave the pointer on its original target even as
+    // the next frame changes what is under the point where it went down.
+    return matches(x, y) && ((x === press.x && y === press.y) || matches(press.x, press.y));
+
+    function matches(clientX: number, clientY: number): boolean {
+      return (
+        allowsPoint(clientX, clientY, rect) &&
+        options.resolvePress(local.x, local.y, press.changed) === null
+      );
+    }
   }
 
   function drain(): void {

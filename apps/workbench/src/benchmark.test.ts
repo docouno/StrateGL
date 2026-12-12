@@ -50,6 +50,9 @@ function diagnostic(): BenchmarkReport {
       setSceneMs: 46,
       warmInitMs: 149.9,
       visibleInstances: 10001,
+      submittedInstances: 10001,
+      deferredExpansions: 0,
+      requiredInstances: null,
       chunkUploads: 400,
     })),
     trajectories: trajectoryNames.map((name) => {
@@ -59,6 +62,9 @@ function diagnostic(): BenchmarkReport {
         frameTimeMs: 16,
         cpuFramePrepMs: 1,
         visibleInstances: 10001,
+        submittedInstances: 10001,
+        deferredExpansions: 0,
+        requiredInstances: null,
         chunkUploads: 0,
         detail: 'coarse' as const,
         mode: 'isometric' as const,
@@ -111,6 +117,18 @@ it.each<[string, (r: BenchmarkReport) => void]>([
     },
   ],
   [
+    'missing instance submissions',
+    (r) => {
+      r.trajectories[1]!.samples[0]!.submittedInstances = 0;
+    },
+  ],
+  [
+    'unexpected LOD limit',
+    (r) => {
+      r.warmInit[0]!.requiredInstances = 123;
+    },
+  ],
+  [
     'hidden tab',
     (r) => {
       r.environment.visible = false;
@@ -144,7 +162,10 @@ it.each<[string, Partial<BenchmarkReport['environment']>, Partial<HardwareProfil
   expect(evaluateHardware(report, { ...workstation, ...operator }).status).toBe('unverified');
 });
 
-async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stalled') {
+async function runSimulatedFrames(
+  timing: 'post-submit-delay' | 'slow-then-stalled',
+  firstDetail: EngineStats['detail'] = 'coarse',
+) {
   const canvas = document.createElement('canvas');
   canvas.width = window.innerWidth;
   canvas.height = window.innerHeight;
@@ -168,6 +189,9 @@ async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stall
     viewMode: 'isometric',
     detail: 'coarse',
     visibleInstances: 0,
+    submittedInstances: 0,
+    deferredExpansions: 0,
+    requiredInstances: null,
     dpr: 1,
     frameId: 0,
     frameAtMs: null,
@@ -205,7 +229,9 @@ async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stall
       Object.assign(stats, {
         frameId: stats.frameId + 1,
         viewMode: camera.mode,
+        detail: step === 1 ? firstDetail : 'coarse',
         visibleInstances: count,
+        submittedInstances: count,
         chunkUploads: uploads,
         frameTimeMs: continuous ? 16 : null,
         idle: false,
@@ -279,6 +305,20 @@ async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stall
   }
   return { report: await report, silenceMs: performance.now() - at };
 }
+
+it.each(['mixed', 'summary', 'empty'] as const)(
+  'rejects %s detail during measurement and in a recorded 10k trajectory',
+  async (detail) => {
+    const { report } = await runSimulatedFrames('post-submit-delay', detail);
+    expect(report.status).toBe('invalid');
+    expect(report.reasons).toEqual(['Unexpected detail at isometric-pan step 1']);
+    expect(report.trajectories[0]!.sampleCount).toBe(0);
+
+    const recorded = diagnostic();
+    Object.assign(recorded.trajectories[1]!.samples[0]!, { detail });
+    expect(evaluateHardware(recorded, workstation).status).toBe('invalid');
+  },
+);
 
 it('includes the last submission delay and detects a WebGL error after the last callback', async () => {
   const { report } = await runSimulatedFrames('post-submit-delay');

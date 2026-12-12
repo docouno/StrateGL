@@ -1,5 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import {
+  acceptsKeyboardInput,
+  awaitingFocus,
   createInteractionControllerWithLifetime,
   type FocusChangeEvent,
   type HoverChangeEvent,
@@ -12,14 +14,17 @@ import {
 } from '../src/interaction/focus-traversal.js';
 import {
   buildTargetIndex,
+  idAtSlot,
   targetFor,
+  type TargetIndex,
   getControllerTargetIndex,
   type TargetView,
 } from '../src/interaction/target-index.js';
 import { layoutGraph, packScene } from '../src/layout.js';
+import { COARSE, FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { buildOverviewIndex } from '../src/layout/overview-index.js';
 import { buildSummaries } from '../src/layout/summary.js';
-import { chooseRegions, type RegionView } from '../src/runtime/region-view.js';
+import { createRegionView } from '../src/runtime/region-view.js';
 import { summaryGraph } from './summary-fixture.js';
 
 function snapshot(landmark = false) {
@@ -27,27 +32,29 @@ function snapshot(landmark = false) {
   return packScene(layoutGraph({ ...summaryGraph(), landmarks }).scene);
 }
 
-function view(peakA?: string): TargetView {
-  function collapsedAncestor(id: string) {
-    if (id === 'R' || id === 'A' || id === 'B') {
-      return undefined;
-    }
-    if (id.startsWith('n') && Number(id.slice(1)) >= 12) {
-      return 'B';
-    }
-    return peakA === undefined ? undefined : 'A';
-  }
+const camera = {
+  mode: 'plan' as const,
+  centerU: 0,
+  centerV: 0,
+  zoom: 1,
+  widthCss: 1280,
+  heightCss: 720,
+};
+
+function overview(index: TargetIndex) {
+  const snapshot = index.snapshot;
+  const model = buildSummaries(
+    snapshot,
+    ({ chunk, kind, row }) => snapshot.chunks[chunk]![kind].heightEnvelope[row]!,
+  );
   return {
-    regionByFragment: Int32Array.of(-1, 0, 0, 0, 1),
-    collapsedAncestor,
-    peak: (id) => (id === 'A' ? peakA : id === 'B' ? 'n12' : undefined),
-    visible: (id) => collapsedAncestor(id) === undefined || id === peakA || id === 'n12',
+    model,
+    index: buildOverviewIndex(model.regions, snapshot.geometryRevision),
+    silhouettes: [],
   };
 }
-const closed = view('n0');
-const open = view();
 
-it('prunes hidden subtrees of the resident spatial index after a peak change', () => {
+it('indexes only the presented rows when many parts of one leaf show different peaks', () => {
   const index = buildTargetIndex(
     packScene(
       layoutGraph({
@@ -58,139 +65,63 @@ it('prunes hidden subtrees of the resident spatial index after a peak change', (
       }).scene,
     ),
   );
-  const regionByFragment = Int32Array.of(0);
-  index.view = {
-    regionByFragment,
-    visible: () => true,
-    peak: () => undefined,
-    collapsedAncestor: () => undefined,
-  };
-  const table = buildFocusTraversal(index);
-  const camera = { mode: 'plan' as const, centerU: 120, centerV: 120 };
-  expect(table.byDirection('n0', 'ArrowRight', camera)).not.toBe('n0');
-  for (const promoted of ['n0', 'n4095', 'n0']) {
-    let queries = 0;
-    index.view = {
-      regionByFragment,
-      visible: (id) => id === 'R' || id === promoted,
-      peak: (id) => (id === 'R' ? promoted : undefined),
-      collapsedAncestor(id) {
-        queries++;
-        return id === 'R' ? undefined : 'R';
-      },
-    };
-    const info = focusTargetInfo(index, targetFor(index, promoted)!, false);
-    expect(info).toMatchObject({ containerId: 'R', level: 2, posInSet: 1, setSize: 1 });
-    expect(info).toEqual(table.info(promoted, false));
-    expect(table.byOrder(null, 'End')).toBe(promoted);
-    expect(table.byDirection(null, 'ArrowRight', camera)).toBe(promoted);
-    expect(table.byDirection(promoted, 'ArrowRight', camera)).toBe(promoted);
-    expect(queries).toBeLessThan(200);
-  }
-});
-
-it('prunes interleaved strips within one region and across two adjacent regions', () => {
-  // C quantizes both rows to the same Hilbert ordinate. Ungrouped buckets
-  // straddle the peak of R or mix hidden descendants of both A and B.
-  const width = 2048;
-  const containers = [
-    { id: 'R', parentId: null },
-    { id: 'A', parentId: 'R' },
-    { id: 'B', parentId: 'R' },
-    ...Array.from({ length: 2 * width }, (_, i) => ({
-      id: 'c' + i,
-      parentId: i < width ? 'A' : 'B',
-    })),
-    { id: 'C', parentId: null },
-  ];
-  const fragments = containers.map(({ id, parentId }, i) => ({
-    fragmentId: 'p:' + id,
-    logicalContainerId: id,
-    spatialHostId: parentId ?? id,
-    role: 'primary' as const,
-    u: i < 3 ? 0 : (i - 3) % width,
-    v: id === 'C' ? 65536 : id === 'B' || parentId === 'B' ? 1 : 0,
-    spanU: i < 3 ? width : 1,
-    spanV: id === 'R' ? 2 : 1,
-  }));
-  const leaves = fragments.slice(3);
-  const scene = packScene({
-    origin: { u: 0, v: 0 },
-    containers,
-    fragments,
-    nodes: leaves.map(({ logicalContainerId }, i) => ({
-      id: 'n' + i,
-      containerId: logicalContainerId,
-    })),
-    placements: leaves.map(({ fragmentId, u, v }, i) => ({
-      entityId: 'n' + i,
-      fragmentId,
-      u,
-      v,
-      baseZ: 0,
-      heightEnvelope: 1,
-    })),
-    landmarks: [],
-    corridors: [],
-    routes: [],
-    edges: [],
-  });
-  const { controller, presentation } = createInteractionControllerWithLifetime(
-    { snapshot: scene },
-    () => true,
+  const data = overview(index);
+  const { regions } = data.model;
+  const views = createRegionView(index, data);
+  const level = Uint8Array.from(regions, (region) => (region.children.length ? OPEN : SUMMARY));
+  const active = regions.map((_, i) => i);
+  const exact = level.indexOf(SUMMARY);
+  level[exact] = COARSE;
+  const visible = views.prepare(camera, { level, active, requiredInstances: null });
+  index.view = visible.targets;
+  const expected = regions.flatMap((region, i) =>
+    i === exact
+      ? region.rows.map((rank) => index.snapshot.nodes[rank]!.id)
+      : level[i] === SUMMARY
+        ? [region.peak!.id]
+        : [],
   );
-  const index = getControllerTargetIndex(controller)!;
-  const camera = { mode: 'plan' as const, centerU: 900, centerV: 1.5 };
-  for (const split of [false, true]) {
-    presentation.reset(true);
-    controller.setScene(scene);
-    const model = buildSummaries(scene, split ? ['A', 'B'] : ['R'], () => 0.25);
-    model.preparePatch('n2048', 0.5)!.commit();
-    const overview = {
-      model,
-      index: buildOverviewIndex(model.regions, scene.geometryRevision),
-      silhouettes: [],
-    };
-    let regions: RegionView | undefined;
-    function show(pitch: number) {
-      regions = chooseRegions(overview, controller, { cellPitchCss: () => pitch }, regions)!;
-      presentation.prepare(regions.targets, undefined);
-      presentation.commit();
-      presentation.flush();
+  expect(expected.length).toBeGreaterThan(64);
+  expect(expected.length).toBeLessThan(256);
+  const points = expected.map((id) => {
+    const { bounds } = targetFor(index, id)!;
+    return { id, u: bounds.minU, v: bounds.minV };
+  });
+  points.sort((a, b) => a.v - b.v || a.u - b.u);
+  const sorted = ['R', ...points.map(({ id }) => id)];
+  const parent = vi.spyOn(index.view, 'parent');
+  const table = buildFocusTraversal(index);
+  expect(parent.mock.calls.length).toBeLessThan(3 * sorted.length);
+  expect(step(table)).toEqual(sorted);
+  expect(step(table, true)).toEqual([...sorted].reverse());
+  for (const [i, id] of sorted.entries()) {
+    const info = table.info(id, false);
+    expect(info).toEqual(focusTargetInfo(index, targetFor(index, id)!, false));
+    if (i > 0) {
+      expect(info).toMatchObject({
+        containerId: 'R',
+        level: 2,
+        setSize: expected.length,
+        posInSet: i,
+      });
     }
-
-    show(100);
-    const table = buildFocusTraversal(index);
-    const right = (id: string | null) => table.byDirection(id, 'ArrowRight', camera);
-    expect(right('n0')).toBe('n1');
-    expect(right('n2048')).toBe('n2049');
-    for (const height of [0.25, 1, 0.25]) {
-      model.preparePatch('n4095', height)?.commit();
-      show(1);
-      const peak = height === 1 ? 'n4095' : 'n2048';
-      const owner = split ? 'B' : 'R';
-      expect(index.view!.peak(owner)).toBe(peak);
-      const ancestors = vi.spyOn(index.view!, 'collapsedAncestor');
-      const visibility = vi.spyOn(index.view!, 'visible');
-      function expectRight(from: string | null, to: string) {
-        ancestors.mockClear();
-        visibility.mockClear();
-        expect(right(from)).toBe(to);
-        expect(ancestors.mock.calls.length + visibility.mock.calls.length).toBeLessThan(256);
-      }
-      if (split) {
-        expectRight('n0', height === 1 ? 'n4095' : 'n0');
-      }
-      expectRight(peak, peak);
-      expectRight(null, split && height === 1 ? 'n0' : peak);
-      expectRight(owner, peak);
-      ancestors.mockRestore();
-      visibility.mockRestore();
-    }
-    show(100);
-    expect(right('n0')).toBe('n1');
-    expect(right('n2048')).toBe('n2049');
   }
+  expect(table.byDirection(null, 'ArrowRight', camera)).toBe(sorted[1]);
+  expect(table.byDirection(sorted[1]!, 'ArrowRight', camera)).toBe(sorted[2]);
+  const full = level.slice();
+  full[exact] = FULL;
+  const finer = views.prepare(camera, { level: full, active, requiredInstances: null }, visible);
+  expect(finer.targets).toBe(index.view);
+  expect(finer.detailAt(regions[exact]!.rows[0]!)).toBe('full');
+  const sparse = views.prepare(
+    { ...camera, centerU: 70, widthCss: 10 },
+    { level: full, active, requiredInstances: null },
+    finer,
+  );
+  expect(sparse.targets).not.toBe(index.view);
+  index.view = sparse.targets;
+  const ids = Array.from(index.view.slots, (slot) => idAtSlot(index.snapshot, slot));
+  expect(step(buildFocusTraversal(index))).toEqual(sorted.filter((id) => ids.includes(id)));
 });
 
 function hit(controller: InteractionController, id: string) {
@@ -205,7 +136,7 @@ function hit(controller: InteractionController, id: string) {
   };
 }
 
-function fixture(controlled = false, landmark = false) {
+function fixture(controlled = false, landmark = false, hasPresentation = () => true) {
   const focus = vi.fn<(event: FocusChangeEvent) => void>();
   const hover = vi.fn<(event: HoverChangeEvent) => void>();
   const selection = vi.fn();
@@ -220,21 +151,53 @@ function fixture(controlled = false, landmark = false) {
       invalidate,
     },
     () => true,
+    undefined,
+    undefined,
+    hasPresentation,
   );
   presentation.reset(true);
   const index = getControllerTargetIndex(controller)!;
+  const data = overview(index);
+  function frame(states: Record<string, number>, requiredInstances: number | null = null) {
+    const level = Uint8Array.from(data.model.regions, (region) => states[region.id] ?? 0);
+    const active = data.model.regions.map((_, i) => i).filter((i) => level[i]);
+    return createRegionView(index, data).prepare(camera, { level, active, requiredInstances })
+      .targets;
+  }
+  const root = frame({ R: SUMMARY });
+  const closed = frame({ R: OPEN, A: SUMMARY, B: SUMMARY });
+  const partial = frame({ R: OPEN, A: OPEN, A1: SUMMARY, A2: SUMMARY, B: SUMMARY });
+  const open = frame({ R: OPEN, A: OPEN, A1: COARSE, A2: COARSE, B: SUMMARY });
+  const empty = frame({});
+  const unsupported = frame({}, 1);
+
   function show(next: TargetView | undefined, target?: string) {
     presentation.prepare(next, target ? hit(controller, target) : undefined);
     presentation.commit();
     presentation.flush();
   }
-  return { controller, presentation, focus, selection, hover, invalidate, show, index };
+  return {
+    controller,
+    presentation,
+    focus,
+    selection,
+    hover,
+    invalidate,
+    show,
+    index,
+    root,
+    closed,
+    partial,
+    open,
+    empty,
+    unsupported,
+  };
 }
 
 function step(table: FocusTraversal, backwards = false) {
   const result = [];
   let current = table.byOrder(null, backwards ? 'End' : 'Home');
-  while (current !== null && result.length < 50) {
+  while (current !== null && result.length < 8192) {
     result.push(current);
     const next = table.byOrder(current, backwards ? '[' : ']');
     if (next === current) {
@@ -246,12 +209,12 @@ function step(table: FocusTraversal, backwards = false) {
 }
 
 it('skips resident hidden branches and updates accessible owners on both cold and warm paths', () => {
-  const { index, controller, show } = fixture();
+  const { index, controller, show, open, closed, root, partial } = fixture();
   expect(() => controller.setFocus('A')).toThrow(RangeError);
   expect(() => controller.setHover('A')).toThrow(RangeError);
-  const table = buildFocusTraversal(index);
-  expect(table.byOrder(null, 'Home')).toBeNull();
+  expect(buildFocusTraversal(index).byOrder(null, 'Home')).toBeNull();
   show(open);
+  const table = buildFocusTraversal(index);
   expect(table.byOrder(null, 'End')).toBe('n11');
   expect(table.info('n0', false)).toMatchObject({
     containerId: 'A1',
@@ -260,9 +223,11 @@ it('skips resident hidden branches and updates accessible owners on both cold an
     posInSet: 1,
     setSize: 9,
   });
-  show(closed);
   const expected = ['R', 'B', 'n12', 'A', 'n0'];
-  for (const active of [table, buildFocusTraversal(index)]) {
+  for (const before of [open, root]) {
+    show(before);
+    show(closed);
+    const active = buildFocusTraversal(index);
     expect(step(active)).toEqual(expected);
     expect(step(active, true)).toEqual([...expected].reverse());
     expect(active.info('A', false)?.childCount).toBe(1);
@@ -287,7 +252,7 @@ it('skips resident hidden branches and updates accessible owners on both cold an
   }
   controller.setFocus('n0');
   controller.select('n0');
-  expect(table.info('n0', true)).toMatchObject({
+  expect(buildFocusTraversal(index).info('n0', true)).toMatchObject({
     containerId: 'A',
     fragmentId: 'p:A',
     level: 3,
@@ -296,17 +261,40 @@ it('skips resident hidden branches and updates accessible owners on both cold an
     selected: true,
   });
   expect(controller.getTarget('n0')).toMatchObject({ containerId: 'A1', fragmentId: 'p:A1' });
-  show(open);
-  expect(table.info('n0', true)).toMatchObject({ containerId: 'A1', level: 4, setSize: 9 });
+  for (const [frame, owner, level, setSize] of [
+    [root, 'R', 2, 1],
+    [closed, 'A', 3, 1],
+    [partial, 'A1', 4, 1],
+    [open, 'A1', 4, 9],
+  ] as const) {
+    show(frame);
+    expect(controller.focusedId).toBe('n0');
+    expect(buildFocusTraversal(index).info('n0', true)).toMatchObject({
+      containerId: owner,
+      level,
+      setSize,
+    });
+  }
 });
 
 it('promotes a landmark and changes focus only when its ID becomes hidden', () => {
-  const { index, controller, show, focus } = fixture(false, true);
-  const table = buildFocusTraversal(index);
+  const { index, controller, show, focus, open, closed } = fixture(false, true);
   show(open);
   controller.setFocus('l');
-  const promoted = view('l');
+  const data = overview(index);
+  data.model.preparePatch('n0', 0)!.commit();
+  data.model.preparePatch('n9', 0)!.commit();
+  const level = Uint8Array.from(data.model.regions, (region) =>
+    region.id === 'R' ? OPEN : region.id === 'A' || region.id === 'B' ? SUMMARY : 0,
+  );
+  const active = data.model.regions.map((_, i) => i).filter((i) => level[i]);
+  const promoted = createRegionView(index, data).prepare(camera, {
+    level,
+    active,
+    requiredInstances: null,
+  }).targets;
   show(promoted);
+  const table = buildFocusTraversal(index);
   const actual = controller.getTarget('l')!;
   expect(actual).toMatchObject({ kind: 'landmark', containerId: 'A1', fragmentId: 'p:A1' });
   expect(table.info('l', false)).toEqual(focusTargetInfo(index, actual, false));
@@ -327,7 +315,8 @@ it('promotes a landmark and changes focus only when its ID becomes hidden', () =
 });
 
 it('stages focus and hover together, drops failed candidates and delivers after publication', () => {
-  const { controller, presentation, focus, selection, hover, invalidate, show } = fixture();
+  const { controller, presentation, focus, selection, hover, invalidate, show, open, closed } =
+    fixture();
   show(open);
   controller.select('n2');
   controller.setFocus('n3');
@@ -381,10 +370,55 @@ it('stages focus and hover together, drops failed candidates and delivers after 
 });
 
 it.each([true, false])(
+  'distinguishes clearing selection from background activation during focus return, controlled=%s',
+  (controlled) => {
+    const { controller, presentation, invalidate, show, open, closed } = fixture(controlled);
+    show(open);
+    if (!controlled) {
+      controller.select('n2');
+    }
+    controller.setFocus('n3');
+    const intent = presentation.intent;
+    show(closed);
+    expect(controller.focusedId).toBe('A');
+    controller.clearSelection();
+    if (controlled) {
+      controller.sync({ selection: [] });
+    }
+    expect(controller.selection).toEqual([]);
+    invalidate.mockClear();
+    controller.clearSelection();
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(presentation.intent).toBe(intent);
+    show(open);
+    expect(controller.focusedId).toBe('n3');
+
+    show(closed);
+    controller.applyClickHit({
+      kind: 'background',
+      geometryRevision: controller.snapshot.geometryRevision,
+      worldPoint: { u: 0, v: 0, z: 0 },
+    });
+    expect(awaitingFocus(controller)).toBe(false);
+    show(open);
+    expect(controller.focusedId).toBe('A');
+  },
+);
+
+it.each([true, false])(
   'cancels restoration on interventions even when selection is unchanged or rejected, controlled=%s',
   (controlled) => {
-    for (const action of ['move', 'clear', 'enter', 'select', 'background', 'scene', 'regions']) {
-      const { controller, presentation, show } = fixture(controlled);
+    for (const action of [
+      'move',
+      'clear',
+      'confirm',
+      'enter',
+      'select',
+      'background',
+      'scene',
+      'disable',
+    ]) {
+      const { controller, presentation, show, open, closed } = fixture(controlled);
       show(open);
       if (controlled) {
         controller.sync({ selection: ['A'] });
@@ -401,6 +435,9 @@ it.each([true, false])(
         case 'clear':
           controller.setFocus(null);
           break;
+        case 'confirm':
+          controller.setFocus('A');
+          break;
         case 'enter':
           controller.select('A', 'replace', 'keyboard');
           break;
@@ -415,7 +452,7 @@ it.each([true, false])(
           });
           break;
         case 'scene':
-        case 'regions':
+        case 'disable':
           presentation.reset(true);
           controller.setScene(action === 'scene' ? snapshot() : controller.snapshot);
           expect(() => controller.setFocus('A')).toThrow(RangeError);
@@ -429,14 +466,13 @@ it.each([true, false])(
 );
 
 it('keeps controlled state, suppresses stale hover and allows a fresh hit to restore it', () => {
-  const { controller, show, hover } = fixture(true);
+  const { controller, show, hover, closed, open } = fixture(true);
   show(open);
   controller.setFocus('n3');
   show(closed);
   expect(hover.mock.lastCall?.[0]).toMatchObject({ previousId: 'n3', next: null, source: 'scene' });
   expect(controller.hoveredId).toBe('n3');
   controller.sync({ selection: ['n4'] });
-  controller.setFocus('A');
   show(open);
   expect(controller.selection).toEqual(['n4']);
   expect(controller.focusedId).toBe('n3');
@@ -449,3 +485,113 @@ it('keeps controlled state, suppresses stale hover and allows a fresh hit to res
   show(open, 'n3');
   expect(roles()).toEqual(['hovered', 'focused']);
 });
+
+it('resolves every fallback from the same origin and expires it on a repeated command', () => {
+  const {
+    controller,
+    presentation,
+    show,
+    open,
+    partial,
+    root,
+    closed,
+    empty,
+    unsupported,
+    focus,
+    invalidate,
+  } = fixture();
+  show(open);
+  controller.setFocus('n3');
+  const intent = presentation.intent;
+  expect(intent.id).toBe('n3');
+  for (const [view, expected] of [
+    [root, 'R'],
+    [empty, null],
+    [closed, 'A'],
+    [partial, 'A1'],
+    [unsupported, null],
+    [partial, 'A1'],
+    [open, 'n3'],
+  ] as const) {
+    show(view);
+    expect(controller.focusedId).toBe(expected);
+    expect(awaitingFocus(controller)).toBe(expected !== 'n3');
+    expect(presentation.intent).toBe(intent);
+    expect(presentation.focusOrigin).toBe('n3');
+  }
+  show(closed);
+  focus.mockClear();
+  invalidate.mockClear();
+  controller.setFocus('A', 'keyboard');
+  expect(presentation.intent.id).toBe('A');
+  expect(presentation.intent.revision).toBeGreaterThan(intent.revision);
+  expect(awaitingFocus(controller)).toBe(false);
+  expect(invalidate).toHaveBeenCalledOnce();
+  const confirmed = presentation.intent;
+  controller.setFocus('A');
+  expect(presentation.intent.revision).toBeGreaterThan(confirmed.revision);
+  expect(invalidate).toHaveBeenCalledTimes(2);
+  show(open);
+  expect(controller.focusedId).toBe('A');
+  expect(focus).not.toHaveBeenCalled();
+});
+
+it('cancels a pending return at null without a focus event or a selection change', () => {
+  const { controller, presentation, show, unsupported, root, focus, invalidate } = fixture();
+  show(root);
+  controller.select('n2');
+  controller.setFocus('R');
+  show(unsupported);
+  expect(controller.focusedId).toBeNull();
+  expect(awaitingFocus(controller)).toBe(true);
+  expect(presentation.focusOrigin).toBe('R');
+  show(unsupported);
+  expect(presentation.focusOrigin).toBe('R');
+  focus.mockClear();
+  invalidate.mockClear();
+  controller.setFocus(null);
+  expect(invalidate).toHaveBeenCalledOnce();
+  expect(presentation.focusOrigin).toBeNull();
+  expect(presentation.intent.id).toBeNull();
+  expect(awaitingFocus(controller)).toBe(false);
+  show(root);
+  expect(focus).not.toHaveBeenCalled();
+  expect(controller.selection).toEqual(['n2']);
+});
+
+it('keeps focus addressable for recovery but refuses input without an image', () => {
+  let ready = true;
+  const { controller, presentation, show, open } = fixture(false, false, () => ready);
+  show(open);
+  controller.setFocus('n2');
+  const intent = presentation.intent;
+  ready = false;
+  expect(acceptsKeyboardInput(controller)).toBe(false);
+  expect(() => controller.setHover('A')).toThrow(RangeError);
+  expect(() => controller.setFocus('A')).toThrow(RangeError);
+  ready = true;
+  expect(acceptsKeyboardInput(controller)).toBe(true);
+  expect(controller.focusedId).toBe('n2');
+  expect(presentation.intent).toBe(intent);
+});
+
+it.each(['hover', 'sync'])(
+  'drops a controlled pointer proposal superseded by %s in a focus observer',
+  (source) => {
+    const { controller, open, closed, show, focus, hover } = fixture(true);
+    show(open);
+    controller.setFocus('n3');
+    focus.mockImplementationOnce(() => {
+      if (source === 'sync') {
+        controller.sync({ hover: 'n12' });
+      } else {
+        controller.setHover('n12');
+      }
+    });
+    show(closed, 'n0');
+    expect(hover.mock.calls.map(([event]) => event.next?.id)).toEqual(
+      source === 'sync' ? [] : ['n12'],
+    );
+    expect(controller.hoveredId).toBe(source === 'sync' ? 'n12' : 'n3');
+  },
+);

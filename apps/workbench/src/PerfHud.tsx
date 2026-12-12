@@ -18,10 +18,16 @@ export function PerfHud({ monitor }: { monitor: PerfMonitor }) {
   const [expanded, setExpanded] = useState(false);
   const panel = useId();
   const statusId = useId();
-  const { activity, frame, fps, p95 } = reading;
+  const { activity, maxInstances, frame, fps, p95 } = reading;
   const status = activity === 'drawing' && fps !== null ? `${fps.toFixed(1)} FPS` : label[activity];
   return (
     <div className="perf-hud" data-activity={activity}>
+      {frame && maxInstances !== null && frame.requiredInstances !== null && (
+        <div className="perf-hud-budget" role="status">
+          Overview needs {frame.requiredInstances.toLocaleString('en-US')} instances. Limit is{' '}
+          {maxInstances.toLocaleString('en-US')}.
+        </div>
+      )}
       {expanded && (
         <section id={panel} aria-label="Renderer metrics" className="perf-hud-metrics">
           <dl>
@@ -31,6 +37,16 @@ export function PerfHud({ monitor }: { monitor: PerfMonitor }) {
             <dd>{frame?.viewMode ?? '—'}</dd>
             <dt>Visible instances</dt>
             <dd>{frame?.visibleInstances.toLocaleString('en-US') ?? '—'}</dd>
+            <dt>Submitted instances</dt>
+            <dd>{frame?.submittedInstances.toLocaleString('en-US') ?? '—'}</dd>
+            {maxInstances !== null && (
+              <>
+                <dt>Instance limit</dt>
+                <dd>{maxInstances.toLocaleString('en-US')}</dd>
+                <dt>Deferred expansions</dt>
+                <dd>{frame?.deferredExpansions.toLocaleString('en-US') ?? '—'}</dd>
+              </>
+            )}
             <dt>Detail</dt>
             <dd>{frame?.detail ?? '—'}</dd>
             <dt>FPS</dt>

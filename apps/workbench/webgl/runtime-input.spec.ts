@@ -770,3 +770,41 @@ test('uses the presented preview clip for stationary hover, native wheel, and ta
   await page.mouse.click(x, y);
   expect(await selection(page)).toEqual(['test-0']);
 });
+
+for (const initial of [10, 24]) {
+  test(
+    'rechecks a direct press using the displayed detail at zoom ' + initial,
+    async ({ page }) => {
+      await runtimePage(page);
+      await page.evaluate(() => {
+        const lab = window.runtimeLab;
+        lab.mount({ scene: lab.layout.packScene(lab.scene(0, 1)), viewMode: 'isometric' });
+      });
+      await rendered(page);
+      async function pose(center: number, zoom: number) {
+        const previous = await page.evaluate(
+          ({ center, zoom }) => {
+            const { engine } = window.runtimeLab;
+            const { frameId } = engine.getStats();
+            engine.flyTo({ centerU: center, centerV: center, zoom }, 0);
+            return frameId;
+          },
+          { center, zoom },
+        );
+        await rendered(page, previous);
+        expect(await page.evaluate(() => window.runtimeLab.engine.getStats().detail)).toBe(
+          zoom === 10 ? 'coarse' : 'full',
+        );
+      }
+      await pose(1.5, initial);
+      const { x, y } = await nodePoint(page);
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      // At this point the Coarse shell still covers the center, while the Full shape misses.
+      await pose(-0.2, initial === 10 ? 24 : 10);
+      await pose(1.5, initial);
+      await page.mouse.up();
+      expect(await selection(page)).toEqual(initial === 10 ? [] : ['test-0']);
+    },
+  );
+}

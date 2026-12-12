@@ -1,0 +1,313 @@
+import { check } from '../guards.js';
+import { SLOT_PITCH } from './shelves.js';
+import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
+import type { SummaryPeak, SummaryRegion } from './summary.js';
+import { checkDisjoint, checkGridBox } from './summary-grid.js';
+import { readValidBounds } from './validate-snapshot.js';
+
+export const SUMMARY_TILE_SIZE = 16;
+const CAPACITY = SUMMARY_TILE_SIZE * SUMMARY_TILE_SIZE;
+
+interface Part {
+  kind: SummaryRegion['kind'];
+  fragmentIndex: number;
+  children: Part[];
+  rows: number[];
+  level: number;
+  tileU: number;
+  tileV: number;
+  bounds: Bounds;
+  extent: number;
+}
+
+function union(children: Part[]): Bounds {
+  let minU = Infinity;
+  let minV = Infinity;
+  let maxU = -Infinity;
+  let maxV = -Infinity;
+  let maxHeightZ = 0;
+  for (const { bounds } of children) {
+    minU = Math.min(minU, bounds.minU);
+    minV = Math.min(minV, bounds.minV);
+    maxU = Math.max(maxU, bounds.maxU);
+    maxV = Math.max(maxV, bounds.maxV);
+    maxHeightZ = Math.max(maxHeightZ, bounds.maxHeightZ);
+  }
+  return { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
+}
+
+function rowBounds(snapshot: SceneSnapshot, rows: SummaryPeak[]): Bounds {
+  let minU = Infinity;
+  let minV = Infinity;
+  let maxU = -Infinity;
+  let maxV = -Infinity;
+  let maxHeightZ = 0;
+  for (const row of rows) {
+    minU = Math.min(minU, row.u);
+    minV = Math.min(minV, row.v);
+    maxU = Math.max(maxU, row.u + row.spanU);
+    maxV = Math.max(maxV, row.v + row.spanV);
+    maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
+    const { kind } = row.address;
+    const entity = kind === 'nodes' ? row.rank : row.rank - snapshot.nodes.length;
+    for (const port of snapshot[kind][entity]!.ports) {
+      maxHeightZ = Math.max(maxHeightZ, port.z);
+    }
+  }
+  return { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
+}
+
+function maxExtent(children: Part[], fragments: readonly PackedFragment[]): number {
+  let extent = 0;
+  for (const child of children) {
+    if (child.kind === 'primary') {
+      const fragment = fragments[child.fragmentIndex]!;
+      extent = Math.max(extent, fragment.spanU, fragment.spanV);
+    } else {
+      extent = Math.max(extent, child.extent);
+    }
+  }
+  return extent;
+}
+
+interface Tile<T> {
+  tileU: number;
+  tileV: number;
+  items: T[];
+}
+
+/** Occupied squares only. Coordinates come from lower corners, never the chunk grid. */
+function buckets<T>(
+  fragment: PackedFragment,
+  side: number,
+  entries: T[],
+  position: (entry: T) => { u: number; v: number },
+): Tile<T>[] {
+  const columns = Math.ceil(fragment.spanU / side);
+  const tiles = new Map<number, Tile<T>>();
+  for (const entry of entries) {
+    const { u, v } = position(entry);
+    const tileU = Math.floor((u - fragment.u) / side);
+    const tileV = Math.floor((v - fragment.v) / side);
+    const key = tileV * columns + tileU;
+    let tile = tiles.get(key);
+    if (!tile) {
+      tiles.set(key, (tile = { tileU, tileV, items: [] }));
+    }
+    tile.items.push(entry);
+  }
+  return [...tiles.values()].sort((a, b) => a.tileV - b.tileV || a.tileU - b.tileU);
+}
+
+function partition<T>(
+  owner: Part,
+  fragments: readonly PackedFragment[],
+  kind: 'direct' | 'group',
+  entries: T[],
+  position: (item: T) => { u: number; v: number },
+  make: (items: T[]) => Part,
+): Part {
+  if (entries.length <= CAPACITY) {
+    return make(entries);
+  }
+  const { fragmentIndex } = owner;
+  const fragment = fragments[fragmentIndex]!;
+  let side = SUMMARY_TILE_SIZE;
+  let parts = buckets(fragment, side, entries, position).map(({ items, tileU, tileV }) => {
+    const part = make(items);
+    if (part.kind !== 'primary') {
+      part.tileU = tileU;
+      part.tileV = tileV;
+    }
+    return part;
+  });
+  // Each higher square has at most four occupied children. A skipped
+  // level never changes a child's original footprint or logical owner.
+  for (let level = 1; parts.length > 1; level++) {
+    side *= 2;
+    parts = buckets(fragment, side, parts, (part) => {
+      if (part.kind === 'primary') {
+        return fragments[part.fragmentIndex]!;
+      }
+      const step = SUMMARY_TILE_SIZE * 2 ** part.level;
+      return { u: fragment.u + part.tileU * step, v: fragment.v + part.tileV * step };
+    }).map(({ items, tileU, tileV }) =>
+      items.length === 1
+        ? items[0]!
+        : {
+            kind,
+            fragmentIndex,
+            children: items,
+            rows: [],
+            tileU,
+            tileV,
+            level,
+            extent: maxExtent(items, fragments),
+            bounds: union(items),
+          },
+    );
+  }
+  return parts[0]!;
+}
+
+function checkPrimary(fragment: PackedFragment): void {
+  checkGridBox(fragment);
+  const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+  readValidBounds(fragment.bounds, bounds, 'Invalid summary bounds');
+  check(
+    bounds.minU <= fragment.u &&
+      bounds.minV <= fragment.v &&
+      bounds.minZ === 0 &&
+      bounds.maxU >= fragment.u + fragment.spanU &&
+      bounds.maxV >= fragment.v + fragment.spanV,
+    'Summary bounds exclude the primary fragment',
+  );
+  for (const port of fragment.ports ?? []) {
+    check(port.z <= bounds.maxHeightZ, 'Summary bounds exclude a port');
+  }
+}
+
+function byId(a: string, b: string): number {
+  return a < b ? -1 : a === b ? 0 : 1;
+}
+
+function subdivide(snapshot: SceneSnapshot, owner: Part, rows: SummaryPeak[]): void {
+  const { fragments } = snapshot;
+  const { children, fragmentIndex } = owner;
+  const fragment = fragments[fragmentIndex]!;
+  const primary = (part: Part) => fragments[part.fragmentIndex]!;
+  const descendants = children.map(primary);
+  for (const child of descendants) {
+    checkGridBox(child, fragment);
+    check(
+      child.bounds.maxHeightZ <= fragment.bounds.maxHeightZ,
+      'Summary bounds exclude a descendant',
+    );
+  }
+  checkDisjoint([...rows, ...descendants]);
+  rows.sort((a, b) => a.v - b.v || a.u - b.u || byId(a.id, b.id));
+  if (!children.length && rows.length <= CAPACITY) {
+    owner.rows = rows.map((row) => row.rank);
+    owner.extent = rows.length ? SLOT_PITCH : 0;
+    return;
+  }
+  children.sort((a, b) => {
+    const x = primary(a);
+    const y = primary(b);
+    return x.v - y.v || x.u - y.u || byId(x.logicalContainerId, y.logicalContainerId);
+  });
+  if (children.length > CAPACITY) {
+    const group = partition(owner, fragments, 'group', children, primary, (items) =>
+      items.length === 1
+        ? items[0]!
+        : {
+            kind: 'group',
+            fragmentIndex,
+            children: items,
+            rows: [],
+            level: 0,
+            tileU: 0,
+            tileV: 0,
+            bounds: union(items),
+            extent: maxExtent(items, fragments),
+          },
+    );
+    owner.children = rows.length ? [group] : group.children;
+  }
+  if (rows.length) {
+    const direct = partition(
+      owner,
+      fragments,
+      'direct',
+      rows,
+      (row) => row,
+      (items) => ({
+        kind: 'direct',
+        fragmentIndex,
+        children: [],
+        rows: items.map((item) => item.rank),
+        level: 0,
+        tileU: 0,
+        tileV: 0,
+        bounds: rowBounds(snapshot, items),
+        extent: SLOT_PITCH,
+      }),
+    );
+    if (children.length) {
+      owner.children.push(direct);
+    } else {
+      owner.children = direct.children;
+    }
+  }
+  owner.extent = maxExtent(owner.children, fragments);
+}
+
+interface SummaryTree {
+  order: (Omit<Part, 'children'> & { children: number[]; parent: number })[];
+  regionByFragment: Int32Array;
+  regionByRank: Int32Array;
+}
+
+export function buildSummaryTree(snapshot: SceneSnapshot, direct: SummaryPeak[][]): SummaryTree {
+  const { fragments } = snapshot;
+  const byId = new Map<string, Part>();
+  const parts: Part[] = fragments.map((fragment, fragmentIndex) => {
+    checkPrimary(fragment);
+    const part: Part = {
+      kind: 'primary',
+      fragmentIndex,
+      children: [],
+      rows: [],
+      level: 0,
+      tileU: 0,
+      tileV: 0,
+      extent: 0,
+      bounds: fragment.bounds,
+    };
+    byId.set(fragment.logicalContainerId, part);
+    return part;
+  });
+  let root: Part | undefined;
+  for (const { id, parentId } of snapshot.containers) {
+    const part = byId.get(id)!;
+    check(
+      fragments[part.fragmentIndex]!.spatialHostId === (parentId ?? id),
+      'Expected summary ownership to match the spatial host',
+    );
+    if (parentId === null) {
+      check(!root, 'Expected one summary root');
+      root = part;
+    } else {
+      byId.get(parentId)!.children.push(part);
+    }
+  }
+  check(root !== undefined, 'Missing summary root');
+  for (const owner of parts) {
+    subdivide(snapshot, owner, direct[owner.fragmentIndex]!);
+  }
+  const order: SummaryTree['order'] = [];
+  const regionByFragment = new Int32Array(fragments.length);
+  const regionByRank = new Int32Array(snapshot.nodes.length + snapshot.landmarks.length);
+  let primaryCount = 0;
+  const pending = [{ part: root, parent: -1 }];
+  while (pending.length) {
+    const { part, parent } = pending.pop()!;
+    const index = order.length;
+    order.push({ ...part, children: [], parent });
+    if (parent >= 0) {
+      order[parent]!.children.push(index);
+    }
+    if (part.kind === 'primary') {
+      regionByFragment[part.fragmentIndex] = index;
+      primaryCount++;
+    }
+    for (const rank of part.rows) {
+      regionByRank[rank] = index;
+    }
+    for (let i = part.children.length - 1; i >= 0; i--) {
+      pending.push({ part: part.children[i]!, parent: index });
+    }
+  }
+  check(primaryCount === fragments.length, 'Invalid summary hierarchy');
+  return { order, regionByFragment, regionByRank };
+}
