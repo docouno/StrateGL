@@ -249,6 +249,12 @@ function validateHover(id: unknown): asserts id is string | null {
   check(id === null || (typeof id === 'string' && id.length > 0), 'Invalid hover ID');
 }
 
+// Scene transitions can reset a hidden hover even without a pointer.
+// Both sources supersede any proposal still waiting for delivery.
+function replacesHoverProposal(source: InteractionSource): boolean {
+  return source === 'pointer' || source === 'scene';
+}
+
 function validateSource(source: InteractionSource): void {
   check(
     source === 'pointer' ||
@@ -717,9 +723,7 @@ export function createInteractionControllerWithLifetime(
   }
 
   function enqueueHover(event: HoverChangeEvent): void {
-    // The frame can propose a reset for a hidden target without a pointer.
-    // A blur during publication supersedes that reset as well as a hit.
-    const proposal = hoverControlled && (event.source === 'pointer' || event.source === 'scene');
+    const proposal = hoverControlled && replacesHoverProposal(event.source);
     if (proposal) {
       pendingHoverProposal = event;
     }
@@ -736,14 +740,15 @@ export function createInteractionControllerWithLifetime(
     hit: PickResult | null,
     source: InteractionSource,
   ): void {
-    // A newer pointer position or blur supersedes an undelivered proposal,
-    // even if the host already holds the new value and needs no callback.
-    if (source === 'pointer') {
+    const suppressed = nextId === hoveredId && nextId !== displayedHover;
+    if (replacesHoverProposal(source)) {
       pendingHoverProposal = undefined;
-      recordHover?.(nextId);
+      // Repeating a retained ID without a hit must leave the next real hit
+      // eligible to restore its overlay after the region reopens.
+      recordHover?.(suppressed && !hit ? undefined : nextId);
     }
     if (nextId === hoveredId) {
-      if (hit && nextId !== displayedHover) {
+      if (hit && suppressed) {
         commit(index, selection, nextId, focusedId, { refreshHover: true });
         drain();
       }

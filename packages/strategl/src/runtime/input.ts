@@ -260,8 +260,8 @@ export function attachRuntimeInput(
       return pointerKnown && (hoverDeferred || proposed === undefined);
     },
     recordHover(id) {
-      // Frames, native events and setHover(..., 'pointer') all update the
-      // same proposal. Undefined releases a cancelled hit or reset.
+      // Frames, native events and callbacks share the last proposal.
+      // Undefined requests a fresh hit on the next pointer check.
       proposed = id;
     },
     prepareHover(candidate, detail, visibilityChanged) {

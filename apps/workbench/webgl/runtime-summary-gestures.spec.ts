@@ -455,32 +455,70 @@ for (const reset of ['pointer', 'scene'] as const) {
   });
 }
 
-for (const replacement of [null, 'n12']) {
-  test(`rechecks the pointer after a focus callback proposes ${replacement}`, async ({ page }) => {
+for (const source of ['pointer', 'scene'] as const) {
+  test(`waits for a real hit after a retained ${source} hover is repeated`, async ({ page }) => {
     await summaryPage(page, { pitch: 12, center: 'n3', controlled: true });
-    await page.mouse.move(320, 210);
-    await page.evaluate((id) => {
-      const { interaction } = window.runtimeLab.engine;
-      interaction.sync({ hover: 'n3' });
-      interaction.setFocus('n3');
-      window.summaryLab.events.hover.length = 0;
-      window.summaryLab.observeFocus = () => {
-        delete window.summaryLab.observeFocus;
-        interaction.setHover(id, 'pointer');
-      };
-    }, replacement);
-    const proposals = () =>
-      page.evaluate(() => window.summaryLab.events.hover.map((e) => e.next?.id ?? null));
+    const pixels = () => page.evaluate(() => window.runtimeLab.area(303, 193, 34, 34));
+    const detail = await pixels();
+    const frame = await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      const { frameId } = engine.getStats();
+      engine.interaction.sync({ hover: 'n3' });
+      return frameId;
+    });
+    await rendered(page, frame);
+    const highlighted = await pixels();
+    expect(highlighted).not.toEqual(detail);
     await showPitch(page, 5, 'n3');
-    expect(await proposals()).toEqual([replacement]);
-    await page.evaluate(
-      (hover) => window.runtimeLab.engine.interaction.sync({ hover }),
-      replacement,
-    );
-    await page.mouse.move(321, 210);
-    await page.mouse.move(322, 210);
-    expect(await proposals()).toEqual([replacement, 'A']);
+    await showPitch(page, 12, 'n3');
+    const reopened = await page.evaluate(async (source) => {
+      const { engine, ticks } = window.runtimeLab;
+      engine.interaction.setHover('n3', source);
+      await ticks(2);
+      return engine.getStats().frameId;
+    }, source);
+    expect(await pixels()).toEqual(detail);
+    await page.mouse.move(320, 210);
+    await rendered(page, reopened);
+    expect(await pixels()).toEqual(highlighted);
+    expect(await hover(page)).toBe('n3');
+    expect(await page.evaluate(() => window.summaryLab.events.hover.map((e) => e.next))).toEqual([
+      null,
+    ]);
   });
+
+  for (const replacement of [null, 'n12']) {
+    test(`rechecks the pointer after a focus callback proposes ${replacement} via ${source}`, async ({
+      page,
+    }) => {
+      await summaryPage(page, { pitch: 12, center: 'n3', controlled: true });
+      await page.mouse.move(320, 210);
+      await page.evaluate(
+        ({ id, source }) => {
+          const { interaction } = window.runtimeLab.engine;
+          interaction.sync({ hover: 'n3' });
+          interaction.setFocus('n3');
+          window.summaryLab.events.hover.length = 0;
+          window.summaryLab.observeFocus = () => {
+            delete window.summaryLab.observeFocus;
+            interaction.setHover(id, source);
+          };
+        },
+        { id: replacement, source },
+      );
+      const proposals = () =>
+        page.evaluate(() => window.summaryLab.events.hover.map((e) => e.next?.id ?? null));
+      await showPitch(page, 5, 'n3');
+      expect(await proposals()).toEqual([replacement]);
+      await page.evaluate(
+        (hover) => window.runtimeLab.engine.interaction.sync({ hover }),
+        replacement,
+      );
+      await page.mouse.move(321, 210);
+      await page.mouse.move(322, 210);
+      expect(await proposals()).toEqual([replacement, 'A']);
+    });
+  }
 }
 
 test('drops the pending hover notification when the focus observer disposes the engine', async ({
