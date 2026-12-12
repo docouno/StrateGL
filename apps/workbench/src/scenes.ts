@@ -1,4 +1,10 @@
-import { compileWorldPack, Prisms, type AssemblySpecimen, type Engine } from 'strategl';
+import {
+  compileWorldPack,
+  Prisms,
+  type AssemblySpecimen,
+  type Engine,
+  type SceneOptions,
+} from 'strategl';
 import {
   buildFlatScene,
   layoutGraph,
@@ -47,6 +53,29 @@ function multiFootprint(): PlacedScene {
 }
 
 export function buildPreset(scene: ScenePreset): PlacedScene {
+  if (scene === 'spatial-summaries') {
+    return layoutGraph({
+      containers: [
+        { id: 'R', parentId: null },
+        { id: 'A', parentId: 'R' },
+        { id: 'A1', parentId: 'A' },
+        { id: 'A2', parentId: 'A' },
+        { id: 'B', parentId: 'R' },
+      ],
+      nodes: Array.from({ length: 36 }, (_, i) => {
+        const tall = i === 0 || i === 9 || i === 12;
+        return {
+          id: 'n' + i,
+          containerId: i < 9 ? 'A1' : i < 12 ? 'A2' : 'B',
+          footprint: [1, 1] as const,
+          heightEnvelope: i === 0 ? 4 : tall ? 3 : 1,
+          attributes: { metric: tall ? 1 : 0 },
+        };
+      }),
+      landmarks: [],
+      edges: [],
+    }).scene;
+  }
   if (scene === 'nested-graph') {
     const node = (id: string, containerId: string, width = 1): Node => ({
       id,
@@ -88,7 +117,8 @@ export function buildPreset(scene: ScenePreset): PlacedScene {
 
 export function preparePreset(scene: ScenePreset) {
   const placed = buildPreset(scene);
-  return { placed, snapshot: packScene(placed) };
+  const options: SceneOptions = scene === 'spatial-summaries' ? { summaryRegions: ['A', 'B'] } : {};
+  return { placed, snapshot: packScene(placed), options };
 }
 
 export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnapshot): void {

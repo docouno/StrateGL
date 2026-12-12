@@ -78,6 +78,9 @@ const field: WorldFieldConfig = Prisms.field;
 const declaration: WorldPack = { ...Prisms, field };
 const world = compileWorldPack(declaration);
 declare const snapshot: SceneSnapshot;
+const schema: 3 = snapshot.schemaVersion;
+const widths: Float64Array = snapshot.chunks[0]!.nodes.spanU;
+void [schema, widths];
 // @ts-expect-error Chunk.attributeRevision is owned by SnapshotHandle and readonly to consumers.
 snapshot.chunks[0]!.attributeRevision = 1;
 const index: SpatialIndex = buildSpatialIndex(snapshot);

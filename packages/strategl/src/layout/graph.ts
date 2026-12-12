@@ -5,8 +5,10 @@ import {
   checkId,
   forEachRow,
   indexEdges,
-  indexObject,
+  indexPorts,
   portNames,
+  readFootprint,
+  readPorts,
   unique,
   verticalExtent,
 } from './validation.js';
@@ -88,14 +90,16 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
   const groups = new Map<string, Group>();
   const owners = new Map<string, Map<string, Port>>();
   const containers: Container[] = [];
-  forEachRow(graph.containers, 'containers', (container) => {
-    const { id, parentId, ports } = container;
+  forEachRow(graph.containers, 'containers', (input) => {
+    const { id, parentId } = input;
     checkId(id, 'container.id');
+    const ports = readPorts(input.ports, id);
+    const container = { id, parentId };
     unique(
       groups,
       id,
       {
-        container,
+        container: ports === undefined ? container : { ...container, ports },
         children: [],
         items: [],
         fragmentId: 'p:' + id,
@@ -109,19 +113,27 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
     );
     // Container port coordinates can only be checked after packing the children.
     owners.set(id, portNames(ports, id));
-    containers.push({ id, parentId });
+    containers.push(container);
   });
 
   const objects = new Map<string, Item>();
+  const size = { spanU: 1, spanV: 1 };
   function addObject(input: LayoutGraph['nodes'][number]): Node {
-    const { id, containerId, footprint, heightEnvelope = 1, attributes, ports } = input;
+    const { id, containerId } = input;
     checkId(id, 'object.id');
+    const ports = readPorts(input.ports, id);
+    const { footprint, heightEnvelope = 1, attributes } = input;
     const owner = groups.get(containerId);
     if (!owner) {
       throw new Error(`Unknown container for ${id}`);
     }
-    const [spanU, spanV] = indexObject(input, owners);
-    verticalExtent(input, 0, heightEnvelope);
+    readFootprint(footprint, id, size);
+    const { spanU, spanV } = size;
+    if (!Number.isInteger(spanU) || !Number.isInteger(spanV)) {
+      throw new Error(`Expected an integer grid footprint for ${id}`);
+    }
+    unique(owners, id, indexPorts(ports, spanU, spanV, id), 'entity ID');
+    verticalExtent(id, ports, 0, heightEnvelope);
     const item: Item = {
       id,
       heightEnvelope,
@@ -138,7 +150,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
     return {
       id,
       containerId,
-      ...(footprint === undefined ? {} : { footprint }),
+      ...(footprint === undefined ? {} : { footprint: [spanU, spanV] as const }),
       ...(ports === undefined ? {} : { ports }),
       ...(attributes === undefined ? {} : { attributes: copyAttributes(attributes) }),
     };
@@ -147,13 +159,14 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
   const landmarks: Landmark[] = [];
   forEachRow(graph.nodes, 'nodes', (node) => nodes.push(addObject(node)));
   forEachRow(graph.landmarks, 'landmarks', (landmark) => {
-    checkId(landmark.kind, 'landmark.kind');
-    landmarks.push({ ...addObject(landmark), kind: landmark.kind });
+    const { kind } = landmark;
+    checkId(kind, 'landmark.kind');
+    landmarks.push({ ...addObject(landmark), kind });
   });
   const order = preorder(groups);
   const edges: Edge[] = [];
   indexEdges(graph.edges, owners, (edge) => {
-    const { id, source, target, directed, weight, metadata } = edge;
+    const { id, source, target, weight } = edge;
     if (weight !== undefined && weight < 0) {
       throw new Error(`Negative edge weight: ${id}`);
     }
@@ -163,14 +176,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
       a.neighbors.push({ to: b.localIndex, weight: weight ?? 1 });
       b.neighbors.push({ to: a.localIndex, weight: weight ?? 1 });
     }
-    edges.push({
-      id,
-      source,
-      target,
-      directed,
-      ...(weight === undefined ? {} : { weight }),
-      ...(metadata === undefined ? {} : { metadata: copyAttributes(metadata, true) }),
-    });
+    edges.push(edge);
   });
   return { order, objects, containers, nodes, landmarks, edges };
 }

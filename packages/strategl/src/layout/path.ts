@@ -21,23 +21,26 @@ export function preparePath(points: readonly Point[], origin: Point, id: string)
   const segments: PathSegment[] = [];
   let sections = 0;
   let distance = 0;
+  let startU = 0;
+  let startV = 0;
   forEachRow(points, `points of ${id}`, (point, i) => {
-    finite(point.u, 'path point.u');
-    finite(point.v, 'path point.v');
+    const endU = finite(point.u, 'path point.u');
+    const endV = finite(point.v, 'path point.v');
     if (i === 0) {
+      startU = endU;
+      startV = endV;
       return;
     }
-    const previous = points[i - 1]!;
-    const horizontal = previous.v === point.v;
-    if (horizontal === (previous.u === point.u)) {
+    const horizontal = startV === endV;
+    if (horizontal === (startU === endU)) {
       throw new Error(`Expected nonzero orthogonal segment: ${id}`);
     }
     const axis = horizontal ? 'u' : 'v';
     const fixedAxis = horizontal ? 'v' : 'u';
-    const start = previous[axis];
-    const end = point[axis];
+    const start = horizontal ? startU : startV;
+    const end = horizontal ? endU : endV;
     const range = axisRange(origin[axis], Math.min(start, end), Math.max(start, end));
-    const fixed = point[fixedAxis];
+    const fixed = horizontal ? endV : endU;
     const lastSection = uint32(sections + (range.last - range.first), 'path section count');
     segments.push({
       horizontal,
@@ -45,12 +48,14 @@ export function preparePath(points: readonly Point[], origin: Point, id: string)
       fixedCell: cellAt(fixed, origin[fixedAxis]),
       range,
       reverse: start > end,
-      startU: previous.u,
-      startV: previous.v,
-      endU: point.u,
-      endV: point.v,
+      startU,
+      startV,
+      endU,
+      endV,
       distance,
     });
+    startU = endU;
+    startV = endV;
     sections = lastSection + 1;
     distance = finite(distance + Math.abs(end - start), 'path length');
   });

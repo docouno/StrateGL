@@ -9,12 +9,15 @@ interface Contact {
   valid: boolean;
 }
 
-interface PointerNavigation {
+interface PointerNavigation<Press> {
   size(): { readonly width: number; readonly height: number };
   scale(): { readonly x: number; readonly y: number } | null;
   zoomAt(xCss: number, yCss: number, factor: number): void;
   allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean;
-  tap(x: number, y: number, toggle: boolean): void;
+  /** Capture the accepted point immediately after allowsPoint. */
+  startTap(): Press | null;
+  checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
+  tap(press: Press, x: number, y: number, toggle: boolean): void;
   hover(x: number, y: number, accepted: boolean): void;
   clearHover(): void;
 }
@@ -46,12 +49,12 @@ function gestureSpan(resolved: number, observed: number, rounded: number): numbe
   return Math.round(observed) === rounded ? observed : rounded;
 }
 
-export function attachNavigation(
+export function attachNavigation<Press>(
   surface: HTMLElement,
   camera: Pick<ViewportCamera, 'widthCss' | 'heightCss' | 'zoom' | 'panBy' | 'zoomAt'>,
   view: Window & typeof globalThis,
-  pointer?: PointerNavigation,
-): { reset(): void; recheck(): void; dispose(): void } {
+  pointer?: PointerNavigation<Press>,
+): { readonly trackingPress: boolean; reset(): void; recheck(): void; dispose(): void } {
   let disposed = false;
   const contacts: Contact[] = [];
   const style = view.getComputedStyle(surface);
@@ -64,14 +67,14 @@ export function attachNavigation(
   let panX = 0;
   let panY = 0;
   let dragging = false;
-  let tapAllowed = false;
+  let press: Press | null = null;
   let pinch: Pinch | null = null;
   const abort = new view.AbortController();
   const options = { signal: abort.signal };
 
   function resetBaselines(): void {
     pinch = null;
-    tapAllowed = false;
+    press = null;
     dragging = contacts.length > 0;
     for (const contact of contacts) {
       contact.valid = false;
@@ -157,12 +160,17 @@ export function attachNavigation(
     if (!usable(rect) || !allowsPoint(x, y, rect)) {
       return;
     }
+    const tap =
+      pointer && contacts.length === 0 && (event.pointerType !== 'touch' || event.isPrimary)
+        ? pointer.startTap()
+        : null;
     surface.setPointerCapture(event.pointerId);
     // Keep native text selection and drag-and-drop from taking over this pan.
     event.preventDefault();
-    contacts.push({ id: event.pointerId, x, y, valid: true });
+    const contact = { id: event.pointerId, x, y, valid: true };
+    contacts.push(contact);
     dragging = contacts.length > 1;
-    tapAllowed = !dragging && (event.pointerType !== 'touch' || event.isPrimary);
+    press = tap;
     if (!dragging) {
       startX = panX = x;
       startY = panY = y;
@@ -171,14 +179,16 @@ export function attachNavigation(
     surface.focus({ preventScroll: true });
     if (contacts.length === 2) {
       pointer?.clearHover();
+    } else if (contacts[0] === contact && !dragging && event.pointerType !== 'touch') {
+      // The mouse can press without moving after blur cleared its position.
+      pointer?.hover(contact.x, contact.y, true);
     }
   }
 
-  function reportHover(event: PointerEvent): void {
+  function reportHover(event: PointerEvent, held = false): void {
     if (
       !disposed &&
-      contacts.length === 0 &&
-      event.buttons === 0 &&
+      (held || (contacts.length === 0 && event.buttons === 0)) &&
       event.pointerType !== 'touch'
     ) {
       pointer?.hover(
@@ -194,6 +204,21 @@ export function attachNavigation(
     const dy = (y - startY) * scaleY * (approximateY ? 1 - CSS_SIZE_ROUNDOFF : 1);
     // Treat a single binary64 rounding step in a diagonal length as a tie.
     return Math.hypot(dx, dy) - TAP_RADIUS_CSS > TAP_RADIUS_CSS * Number.EPSILON;
+  }
+
+  function checkTap(x: number, y: number, rect: DOMRectReadOnly): void {
+    if (press !== null && !pointer!.checkTap(press, x, y, rect)) {
+      press = null;
+    }
+  }
+
+  function trackTravel(x: number, y: number, rect: DOMRectReadOnly): void {
+    if (exceedsRadius(x, y)) {
+      press = null;
+      dragging = true;
+    } else {
+      checkTap(x, y, rect);
+    }
   }
 
   function move(event: PointerEvent): void {
@@ -222,13 +247,20 @@ export function attachNavigation(
     const sx = scaleX,
       sy = scaleY;
     if (contacts.length === 1) {
-      if (
-        !dragging &&
-        (exceedsRadius(c.x, c.y) ||
-          event.getCoalescedEvents?.().some((e) => exceedsRadius(e.clientX, e.clientY)))
-      ) {
-        tapAllowed = false;
-        dragging = true;
+      if (!dragging) {
+        trackTravel(c.x, c.y, rect);
+        // A short trip across a target boundary and back still cancels a tap.
+        const samples = !dragging && event.getCoalescedEvents?.();
+        if (samples) {
+          for (const { clientX, clientY } of samples) {
+            if (clientX !== c.x || clientY !== c.y) {
+              trackTravel(clientX, clientY, rect);
+              if (dragging) {
+                break;
+              }
+            }
+          }
+        }
       }
       if (event.defaultPrevented) {
         // A consumed move still counts as travel for tap classification.
@@ -240,6 +272,9 @@ export function attachNavigation(
         panX = c.x;
         panY = c.y;
         pointer?.clearHover();
+      }
+      if (!dragging) {
+        reportHover(event, true);
       }
       return;
     }
@@ -289,7 +324,7 @@ export function attachNavigation(
 
   function end(index: number, id: number): void {
     contacts.splice(index, 1);
-    tapAllowed = false;
+    press = null;
     dragging = contacts.length > 0;
     if (contacts.length === 1) {
       panX = contacts[0]!.x;
@@ -315,7 +350,7 @@ export function attachNavigation(
     }
     const crossed = usablePoint && !dragging && exceedsRadius(x, y);
     const tap =
-      tapAllowed &&
+      press !== null &&
       !crossed &&
       usablePoint &&
       !event.defaultPrevented &&
@@ -324,7 +359,9 @@ export function attachNavigation(
       !event.ctrlKey &&
       !event.metaKey &&
       !pathHasControl(event.composedPath(), view) &&
-      allowsPoint(x, y, rect);
+      pointer!.checkTap(press, x, y, rect)
+        ? press
+        : null;
     // Clear the contact before capture release or any callback.
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;
@@ -337,8 +374,8 @@ export function attachNavigation(
     if (pan && (panDx || panDy) && !event.defaultPrevented) {
       camera.panBy(panDx, panDy);
     }
-    if (tap) {
-      pointer?.tap(x, y, event.shiftKey);
+    if (tap !== null) {
+      pointer!.tap(tap, x, y, event.shiftKey);
     }
     reportHover(event);
   }
@@ -353,7 +390,7 @@ export function attachNavigation(
 
   function clearContacts(): void {
     pinch = null;
-    tapAllowed = false;
+    press = null;
     dragging = false;
     while (contacts.length) {
       release(contacts.pop()!.id);
@@ -463,19 +500,26 @@ export function attachNavigation(
     view.addEventListener(
       'pointerdown',
       (event) => {
-        if (tapAllowed && event.pointerType === 'touch' && contacts[0]?.id !== event.pointerId) {
-          tapAllowed = false;
+        if (
+          press !== null &&
+          event.pointerType === 'touch' &&
+          contacts[0]?.id !== event.pointerId
+        ) {
+          press = null;
         }
       },
       { ...options, capture: true, passive: true },
     );
   }
   return {
+    get trackingPress() {
+      return press !== null;
+    },
     reset: clearContacts,
     recheck() {
-      if (tapAllowed) {
+      if (press !== null) {
         const contact = contacts[0]!;
-        tapAllowed = allowsPoint(contact.x, contact.y, surface.getBoundingClientRect());
+        checkTap(contact.x, contact.y, surface.getBoundingClientRect());
       }
     },
     dispose() {

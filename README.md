@@ -7,6 +7,8 @@ StrateGL is a TypeScript library for visualizing spatial graphs. This repository
 
 For a hierarchy without coordinates, start with [nested graph layout](docs/graph-layout.md) and the [Node example](packages/strategl/examples/nested-graph.mjs). Open `/?scene=nested-graph&mode=plan` in Workbench to try it.
 
+Open `/?scene=spatial-summaries&mode=plan&motion=reduce` to [explore two neighboring regions](docs/workbench.md#selectable-spatial-summaries). Zoom into the lower region and back to switch between selectable summaries and individual objects.
+
 Use the [engine runtime guide](docs/engine.md) to mount a graph, navigate, and render live specimen previews. See [World packs and Assembly](docs/world-packs.md) to render Prisms and author a pack. See [Render backend](docs/render-backend.md) for a first frame, retained resources, and context recovery. See [Viewport camera and frame loop](docs/viewport.md) for a browser example, projection units and input handling. See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
 
 See [Picking and focus](docs/picking-and-focus.md) to query visible chunks, resolve pointer hits, manage interaction state and add keyboard focus.
@@ -33,6 +35,8 @@ Run the packaging command from a clean Git checkout. It writes the npm tarball a
 ## Browser verification
 
 After `make setup`, run `make test-webgl`. It builds the Workbench and library, then runs the engine suites and the visual regressions against the production app in pinned Chromium with SwiftShader. The first run pulls a separate Playwright image. Results are stored under `.artifacts/webgl/`. See the [Workbench guide](docs/workbench.md) for snapshot updates and the hardware benchmark.
+
+Run `make test-transfer` to [measure overview and branch transfers](docs/spatial-summaries.md#worker-probe) and exercise CPU picking in Chromium.
 
 ## Open the workbench
 

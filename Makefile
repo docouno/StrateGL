@@ -47,3 +47,19 @@ benchmark-workbench:
 			--mount "type=bind,src=$$results,dst=/results" \
 			--workdir /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" \
 			node benchmark/run.mjs /operator.json /results/report.json
+
+.PHONY: test-transfer
+test-transfer:
+	@mkdir -p .artifacts/20-selectable-spatial-summaries/transfer
+	@printf 'Source tree: %s\n' "$$(git rev-parse HEAD^{tree})"
+	@test -z "$$(git status --porcelain)" || echo 'Working tree has local changes'
+	@docker run --rm --init --network none --shm-size=256m \
+		--user "$$(id -u):$$(id -g)" --env HOME=/tmp \
+		--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
+		--mount "type=bind,src=$(CURDIR)/apps/workbench/node_modules,dst=/workspace/tests/transfer/node_modules,readonly" \
+		--mount "type=bind,src=$(CURDIR)/packages/strategl/transfer/run.mjs,dst=/workspace/tests/transfer/run.mjs,readonly" \
+		--mount "type=bind,src=$(CURDIR)/.artifacts/20-selectable-spatial-summaries/transfer,dst=/probe" \
+		--mount "type=bind,src=$(CURDIR)/packages/strategl,dst=/workspace/packages/strategl,readonly" \
+		--workdir /workspace/packages/strategl "$(PLAYWRIGHT_IMAGE)" \
+		sh -ec 'node node_modules/tsdown/dist/run.mjs --config transfer/tsdown.config.mjs && \
+			node /workspace/tests/transfer/run.mjs'

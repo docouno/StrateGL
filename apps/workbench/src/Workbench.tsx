@@ -118,9 +118,19 @@ export function Workbench() {
         session?.surface.focus({ preventScroll: true });
       }
     }
+    // D can open the drawer while the graph keeps DOM focus. Give the
+    // drawer first use of Escape before the surface clears graph focus.
+    function graphEscape(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        shortcut(event);
+      }
+    }
+    const graph = host.current;
+    graph?.addEventListener('keydown', graphEscape, true);
     window.addEventListener('popstate', restoreLocation);
     window.addEventListener('keydown', shortcut);
     return () => {
+      graph?.removeEventListener('keydown', graphEscape, true);
       window.removeEventListener('popstate', restoreLocation);
       window.removeEventListener('keydown', shortcut);
     };
@@ -129,6 +139,10 @@ export function Workbench() {
   function focusEntity(id: string) {
     if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
       return;
+    }
+    // Choosing another specimen cancels any pending return to a hidden graph target.
+    if (session.engine.interaction.focusedId !== id) {
+      session.engine.interaction.setFocus(null);
     }
     const rect = session.surface.getBoundingClientRect();
     const cardPanel = panel.current?.getBoundingClientRect();

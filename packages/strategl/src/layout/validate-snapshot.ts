@@ -24,7 +24,7 @@ import type { Point, Port, SpatialFragment } from './model.js';
 import { pathParameter } from './path.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
 import { SNAPSHOT_VERSION, type Bounds, type Chunk, type SceneSnapshot } from './snapshot.js';
-import { indexPorts } from './validation.js';
+import { indexPorts, isDistinctSpan } from './validation.js';
 
 export type MutableBounds = { -readonly [K in keyof Bounds]: Bounds[K] };
 
@@ -237,10 +237,8 @@ function validateColumnRows(
     const maxZ = z + height;
     check(
       Number.isFinite(maxZ) &&
-        maxU > minU &&
-        maxV > minV &&
-        ou + (u + spanU) > minU &&
-        ov + (v + spanV) > minV &&
+        isDistinctSpan(ou, u, spanU) &&
+        isDistinctSpan(ov, v, spanV) &&
         z >= 0 &&
         height >= 0 &&
         (height === 0 || Math.fround(maxZ) > z),

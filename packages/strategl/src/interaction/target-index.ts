@@ -20,8 +20,39 @@ import type {
   InteractionTarget,
 } from './controller.js';
 
+/** Its identity changes only when the set of presented targets changes. */
+export interface TargetView {
+  /** Static region membership, including expanded regions. -1 outside. */
+  readonly regionByFragment: Int32Array;
+  visible(id: string): boolean;
+  /** Undefined for open branches, null for a closed region without any entities. */
+  peak(regionId: string): string | null | undefined;
+  /** Also returns the closed region for its promoted entity. */
+  collapsedAncestor(id: string): string | undefined;
+}
+
 export interface TargetIndex extends ValidatedTargetData {
   readonly snapshot: SceneSnapshot;
+  /** Undefined exposes the entire snapshot. Null waits for the first frame. */
+  view: TargetView | null | undefined;
+}
+
+export function regionForSlot(
+  index: TargetIndex,
+  regionByFragment: Int32Array,
+  slot: number,
+): number {
+  const offset = slot - index.containerCount;
+  if (offset < 0) {
+    return regionByFragment[index.primaryFragments[slot]!]!;
+  }
+  const chunk = index.snapshot.chunks[index.entityChunks[offset]!]!;
+  const columns = offset < index.nodeCount ? chunk.nodes : chunk.landmarks;
+  return regionByFragment[columns.fragmentIndex[index.entityRows[offset]!]!]!;
+}
+
+export function isPresented(view: TargetIndex['view'], id: string): boolean {
+  return view === undefined || (view !== null && view.visible(id));
 }
 
 const controllerIndices = /* @__PURE__ */ new WeakMap<InteractionController, () => TargetIndex>();
@@ -73,6 +104,7 @@ const ROLES_BY_MASK: readonly (readonly HighlightRole[])[] = /* @__PURE__ */ (()
 export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
   return {
     snapshot,
+    view: undefined,
     ...validateSceneSnapshot(snapshot, true),
   };
 }

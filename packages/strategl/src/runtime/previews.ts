@@ -105,7 +105,7 @@ interface Previews {
   ): readonly RenderSubview[];
   commit(): void;
   resetCommitted(): void;
-  contains(x: number, y: number): boolean;
+  contains(x: number, y: number, candidate?: boolean): boolean;
 }
 
 function optionalBoolean(value: unknown, name: string): boolean | undefined {
@@ -483,9 +483,11 @@ export function createPreviews(backend: RenderBackend): Previews {
     resetCommitted(): void {
       committedCount = 0;
     },
-    contains(x: number, y: number): boolean {
-      for (let i = 0; i < committedCount; i++) {
-        const { left, top, right, bottom } = committed[i]!;
+    contains(x: number, y: number, candidate = false): boolean {
+      const active = candidate ? masks : committed;
+      const count = candidate ? views.length : committedCount;
+      for (let i = 0; i < count; i++) {
+        const { left, top, right, bottom } = active[i]!;
         if (x >= left && x < right && y >= top && y < bottom) {
           return true;
         }

@@ -11,7 +11,12 @@ import {
   queryNearest,
   type FocusSpatialTree,
 } from './focus-spatial.js';
-import { assertChunkAttached, type TargetIndex } from './target-index.js';
+import {
+  assertChunkAttached,
+  isPresented,
+  regionForSlot,
+  type TargetIndex,
+} from './target-index.js';
 
 export type FocusTargetInfo =
   | {
@@ -87,13 +92,13 @@ function makeEntityInfo(
   posInSet: number,
   setSize: number,
 ): FocusTargetInfo {
-  const fragmentId = snapshot.fragments[fragmentIndex]!.fragmentId;
+  const { fragmentId, logicalContainerId: containerId } = snapshot.fragments[fragmentIndex]!;
   if (isNode) {
     const node = snapshot.nodes[recordIndex]!;
     return Object.freeze({
       kind: 'node',
       id: node.id,
-      containerId: node.containerId,
+      containerId,
       fragmentId,
       selected,
       level,
@@ -107,7 +112,7 @@ function makeEntityInfo(
     kind: 'landmark',
     id: landmark.id,
     landmarkKind: landmark.kind,
-    containerId: landmark.containerId,
+    containerId,
     fragmentId,
     selected,
     level,
@@ -153,6 +158,11 @@ function containerDepth(index: TargetIndex, parentId: string | null): number {
   return level;
 }
 
+function visibleChildCount(index: TargetIndex, id: string, count: number): number {
+  const peak = index.view?.peak(id);
+  return peak === undefined ? count : peak === null ? 0 : 1;
+}
+
 /**
  * Computes exact tree metadata for one already-resolved target without building
  * the full FocusTraversal table. Uses TargetIndex fragment counts and chunk ranges
@@ -163,7 +173,10 @@ export function focusTargetInfo(
   index: TargetIndex,
   target: InteractionTarget,
   selected: boolean,
-): FocusTargetInfo {
+): FocusTargetInfo | null {
+  if (!isPresented(index.view, target.id)) {
+    return null;
+  }
   const { snapshot } = index;
 
   if (target.kind === 'container') {
@@ -205,7 +218,7 @@ export function focusTargetInfo(
       level: containerDepth(index, parentId),
       posInSet: parentDirectEntities + beforeContainers + 1,
       setSize: parentDirectEntities + siblingContainers,
-      childCount: childEntities + childContainers,
+      childCount: visibleChildCount(index, target.id, childEntities + childContainers),
     });
   }
 
@@ -213,6 +226,21 @@ export function focusTargetInfo(
   const targetChunk = snapshot.chunks[target.address.chunk]!;
   const targetColumns = targetChunk[target.address.kind];
   const targetRow = target.address.row;
+  const recordIndex = targetColumns.entityIndex[targetRow]!;
+  const region = index.view?.collapsedAncestor(target.id);
+  if (region !== undefined) {
+    const owner = index.slots.get(region)!;
+    return makeEntityInfo(
+      snapshot,
+      target.kind === 'node',
+      recordIndex,
+      index.primaryFragments[owner]!,
+      selected,
+      containerDepth(index, snapshot.containers[owner]!.parentId) + 1,
+      1,
+      1,
+    );
+  }
   const targetU = targetChunk.origin[0]! + targetColumns.u[targetRow]!;
   const targetV = targetChunk.origin[1]! + targetColumns.v[targetRow]!;
   const targetFragIndex = target.fragmentIndex;
@@ -249,7 +277,6 @@ export function focusTargetInfo(
   const level = containerDepth(index, containerParentId) + 1;
   const posInSet = beforeEntities + 1;
   const setSize = directEntities + childContainers;
-  const recordIndex = targetColumns.entityIndex[targetRow]!;
   return makeEntityInfo(
     snapshot,
     target.kind === 'node',
@@ -453,19 +480,22 @@ interface FocusPreorderTables {
 
 /** Build from a validated TargetIndex (shared with InteractionController). */
 export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
-  // Build pre-order tables and entityTree in nested scopes so V8 Ignition releases
-  // build scratch and entityOrders before building containerTree.
-  const { tables, entityTree } = buildPreorderAndEntityTree(index);
-  const containerTree = buildFocusSpatialTree(tables.containerEntries, tables.centers);
-  return createFocusTraversal(index, tables, entityTree, containerTree);
-}
-
-function buildPreorderAndEntityTree(index: TargetIndex): {
-  readonly tables: FocusPreorderTables;
-  readonly entityTree: FocusSpatialTree;
-} {
   const { tables, entityOrders } = buildFocusPreorder(index);
-  return { tables, entityTree: buildFocusSpatialTree(entityOrders, tables.centers) };
+  const regions = index.view?.regionByFragment;
+  const regionAt =
+    regions && ((order: number) => regionForSlot(index, regions, tables.slotByOrder[order]!));
+  const entityTree = buildFocusSpatialTree(entityOrders, tables.centers, regionAt);
+  // Reuse the sort input for the inverse permutation. Small flat trees use
+  // the input directly and have no internal buckets to prune.
+  const leafByEntity = regions && entityTree.leafOrder !== entityOrders ? entityOrders : undefined;
+  if (leafByEntity) {
+    for (let i = 0; i < entityTree.leafOrder.length; i++) {
+      const slot = tables.slotByOrder[entityTree.leafOrder[i]!]!;
+      leafByEntity[slot - index.containerCount] = i;
+    }
+  }
+  const containerTree = buildFocusSpatialTree(tables.containerEntries, tables.centers, regionAt);
+  return createFocusTraversal(index, tables, entityTree, containerTree, leafByEntity);
 }
 
 interface SortedBranchMembers {
@@ -802,6 +832,7 @@ function createFocusTraversal(
   }: FocusPreorderTables,
   entityTree: FocusSpatialTree,
   containerTree: FocusSpatialTree,
+  leafByEntity: Uint32Array | undefined,
 ): FocusTraversal {
   const { snapshot, containerCount, nodeCount } = index;
   const landmarkBase = containerCount + nodeCount;
@@ -820,7 +851,7 @@ function createFocusTraversal(
 
   function info(id: string, selected: boolean): FocusTargetInfo | null {
     const slot = index.slots.get(id);
-    if (slot === undefined) {
+    if (slot === undefined || !isPresented(index.view, id)) {
       return null;
     }
     if (slot < containerCount) {
@@ -838,36 +869,90 @@ function createFocusTraversal(
         level: containerLevels[slot]!,
         posInSet: containerPosInSets[slot]!,
         setSize: containerSetSizes[slot]!,
-        childCount: childCounts[slot]!,
+        childCount: visibleChildCount(index, id, childCounts[slot]!),
       });
     }
     const order = orderBySlot[slot]!;
-    const parentEntry = findParentContainerOrder(containerEntries, order);
+    const region = index.view?.collapsedAncestor(id);
+    const parentEntry =
+      region === undefined
+        ? findParentContainerOrder(containerEntries, order)
+        : orderBySlot[index.slots.get(region)!]!;
     const parentCi = slotByOrder[parentEntry]!;
     const entityOffset = slot - containerCount;
     const chunkIndex = index.entityChunks[entityOffset]!;
     assertChunkAttached(index, chunkIndex);
-    const chunk = snapshot.chunks[chunkIndex]!;
     const isNode = slot < landmarkBase;
-    const fragmentIndex =
-      chunk[isNode ? 'nodes' : 'landmarks'].fragmentIndex[index.entityRows[entityOffset]!]!;
     return makeEntityInfo(
       snapshot,
       isNode,
       isNode ? entityOffset : slot - landmarkBase,
-      fragmentIndex,
+      index.primaryFragments[parentCi]!,
       selected,
       containerLevels[parentCi]! + 1,
-      order - parentEntry,
-      childCounts[parentCi]!,
+      region === undefined ? order - parentEntry : 1,
+      region === undefined ? childCounts[parentCi]! : 1,
     );
   }
 
+  // Every region is a disjoint preorder interval. Its only visible entries
+  // when closed are the root and (if present) one exact entity. Skip the
+  // other entries in one jump without rebuilding neighboring branches.
+  function visibleOrder(order: number, forward: boolean): number {
+    const region = index.view?.collapsedAncestor(idAt(order));
+    if (region === undefined) {
+      return order;
+    }
+    const slot = index.slots.get(region)!;
+    const peak = index.view!.peak(region);
+    if (peak !== undefined && peak !== null) {
+      const promoted = orderBySlot[index.slots.get(peak)!]!;
+      if (forward ? promoted >= order : promoted <= order) {
+        return promoted;
+      }
+    }
+    return forward ? subtreeEnds[slot]! : orderBySlot[slot]!;
+  }
+
+  function visibleRange(
+    min: number,
+    max: number,
+    tree: FocusSpatialTree,
+    leafStart: number,
+    leafEnd: number,
+  ): boolean {
+    const view = index.view!;
+    const region = view.collapsedAncestor(idAt(min));
+    if (region === undefined || max >= subtreeEnds[index.slots.get(region)!]!) {
+      return true;
+    }
+    // Inside a closed subtree there are no visible child containers. Entity
+    // buckets may all straddle the peak's preorder rank, but only one owns it.
+    if (tree === containerTree) {
+      return false;
+    }
+    const peak = view.peak(region);
+    if (peak === undefined || peak === null) {
+      return false;
+    }
+    const slot = index.slots.get(peak)!;
+    const order = orderBySlot[slot]!;
+    if (order < min || order > max) {
+      return false;
+    }
+    if (!leafByEntity) {
+      return true;
+    }
+    const leaf = leafByEntity[slot - containerCount]!;
+    return leaf >= leafStart && leaf < leafEnd;
+  }
+
   function byOrder(current: string | null, key: FocusOrderKey): string | null {
-    if (count === 0) {
+    if (count === 0 || index.view === null) {
       return null;
     }
-    const slot = current === null ? undefined : index.slots.get(current);
+    const slot =
+      current === null || !isPresented(index.view, current) ? undefined : index.slots.get(current);
     const order = slot === undefined ? undefined : orderBySlot[slot];
     const last = count - 1;
     let next: number;
@@ -885,7 +970,10 @@ function createFocusTraversal(
         next = order === undefined ? last : Math.max(0, order - 1);
         break;
     }
-    return idAt(next);
+    if (index.view) {
+      next = visibleOrder(next, key === ']' || key === 'Home');
+    }
+    return next < count ? idAt(next) : current;
   }
 
   function byDirection(
@@ -893,15 +981,27 @@ function createFocusTraversal(
     key: FocusDirection,
     camera: FocusCamera,
   ): string | null {
-    if (count === 0) {
+    if (count === 0 || index.view === null) {
       return null;
     }
-    const slot = current === null ? undefined : index.slots.get(current);
+    const slot =
+      current === null || !isPresented(index.view, current) ? undefined : index.slots.get(current);
     const order = slot === undefined ? undefined : orderBySlot[slot];
     const iso = camera.mode === 'isometric';
+    const include = index.view ? visibleRange : undefined;
     if (order === undefined) {
       const tree = entityTree.leafOrder.length > 0 ? entityTree : containerTree;
-      const match = queryNearest(tree, centers, camera.centerU, camera.centerV, 0, iso, 0, count);
+      const match = queryNearest(
+        tree,
+        centers,
+        camera.centerU,
+        camera.centerV,
+        0,
+        iso,
+        0,
+        count,
+        include,
+      );
       return match >= 0 ? idAt(match) : null;
     }
 
@@ -924,6 +1024,7 @@ function createFocusTraversal(
       weight,
       0,
       count,
+      include,
     );
     if (match >= 0) {
       return idAt(match);
@@ -944,11 +1045,12 @@ function createFocusTraversal(
       weight,
       order + 1,
       end,
+      include,
     );
     if (child >= 0) {
       return idAt(child);
     }
-    const fallback = queryNearest(entityTree, centers, u, v, z, iso, order + 1, end);
+    const fallback = queryNearest(entityTree, centers, u, v, z, iso, order + 1, end, include);
     return fallback >= 0 ? idAt(fallback) : current;
   }
 }

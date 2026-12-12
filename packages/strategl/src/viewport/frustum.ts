@@ -1,4 +1,5 @@
 import { check, isPlainObject } from '../guards.js';
+import type { OverviewIndex } from '../layout/overview-index.js';
 import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
 import {
   assertIndexAttached,
@@ -6,6 +7,7 @@ import {
   ensureChunkTreeValid,
   SPATIAL_NODE_SIZE,
   type SpatialIndex,
+  type DecodedSpatialIndex,
 } from '../layout/spatial-index.js';
 import { readCameraView, type CameraView, type ReadCameraView } from './camera.js';
 import { intersectsFrustum, upper } from './geometry.js';
@@ -28,12 +30,12 @@ const cameraScratch: ReadCameraView = {
 let traversing = false;
 const sortBuffers: (Uint32Array | undefined)[] = [];
 
-function sortChunkIndices(result: number[], chunkCount: number, reentrant: boolean): void {
+export function sortIndices(result: number[], total: number, reentrant = false): void {
   const n = result.length;
   if (n <= 1) {
     return;
   }
-  if (n === chunkCount) {
+  if (n === total) {
     for (let i = 0; i < n; i++) {
       result[i] = i;
     }
@@ -74,6 +76,16 @@ export function queryFrustumChunks(
 ): number[] {
   const tree = decodeSpatialIndex(index);
   ensureChunkTreeValid(tree);
+  return queryFrustumLeaves(tree, camera, options);
+}
+
+/** Same closed-volume traversal for the resident chunk tree and the local overview. */
+export function queryFrustumLeaves(
+  tree: DecodedSpatialIndex | OverviewIndex,
+  camera: CameraView,
+  options?: FrustumQueryOptions,
+): number[] {
+  const detail = 'chunkCount' in tree;
   readCameraView(camera, cameraScratch);
   const { mode, centerU, centerV, planZoom, widthCss, heightCss } = cameraScratch;
   let margin = 0;
@@ -93,7 +105,9 @@ export function queryFrustumChunks(
     }
     out = rawOut;
   }
-  assertIndexAttached(tree);
+  if (detail) {
+    assertIndexAttached(tree);
+  }
   if (widthCss === 0 || heightCss === 0) {
     const result = out ?? [];
     result.length = 0;
@@ -109,13 +123,14 @@ export function queryFrustumChunks(
   );
 
   const result = out ?? [];
-  if (tree.chunkCount === 0) {
+  const total = detail ? tree.chunkCount : tree.refs.length / 2;
+  if (total === 0) {
     result.length = 0;
     return result;
   }
-  assertIndexAttached(tree);
-
-  const { chunkTreeBoxes: boxes, chunkTreeIndices: indices, chunkTreeLevels: levels } = tree;
+  const boxes = detail ? tree.chunkTreeBoxes : tree.boxes;
+  const indices = detail ? tree.chunkTreeIndices : tree.indices;
+  const levels = detail ? tree.chunkTreeLevels : tree.levels;
   const stack = traversing ? new Uint32Array(counters.length) : counters;
   const wasTraversing = traversing;
   traversing = true;
@@ -155,7 +170,9 @@ export function queryFrustumChunks(
       const child = indices[node]!;
       if (level === 0) {
         result[count++] = child;
-        assertIndexAttached(tree);
+        if (detail) {
+          assertIndexAttached(tree);
+        }
       } else {
         level--;
         stack[2 * level] = child;
@@ -163,8 +180,10 @@ export function queryFrustumChunks(
       }
     }
     result.length = count;
-    sortChunkIndices(result, tree.chunkCount, wasTraversing);
-    assertIndexAttached(tree);
+    sortIndices(result, total, wasTraversing);
+    if (detail) {
+      assertIndexAttached(tree);
+    }
   } finally {
     traversing = wasTraversing;
   }

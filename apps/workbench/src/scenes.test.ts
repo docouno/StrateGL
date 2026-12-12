@@ -15,6 +15,45 @@ it('builds the 10k workload with reproducible ordered nodes, routes and a separa
   expect(first.landmarks.map((landmark) => landmark.id)).toEqual(['landmark']);
 });
 
+it('keeps the two summary regions on the nested grid with all 36 detail rows resident', () => {
+  const { placed, snapshot, options } = preparePreset('spatial-summaries');
+  expect(options.summaryRegions).toEqual(['A', 'B']);
+  expect(
+    snapshot.fragments.map(({ logicalContainerId, u, v, spanU, spanV }) => [
+      logicalContainerId,
+      u,
+      v,
+      spanU,
+      spanV,
+    ]),
+  ).toEqual([
+    ['R', 0, 0, 22, 28],
+    ['A', 2, 17, 18, 9],
+    ['A1', 3, 18, 9, 7],
+    ['A2', 14, 18, 5, 5],
+    ['B', 2, 2, 13, 11],
+  ]);
+  expect(snapshot.nodes.map((node) => node.id)).toEqual(
+    Array.from({ length: 36 }, (_, i) => 'n' + i),
+  );
+  expect(
+    ['A1', 'A2', 'B'].map((id) => snapshot.nodes.filter((node) => node.containerId === id).length),
+  ).toEqual([9, 3, 24]);
+  expect(
+    snapshot.nodes.filter((node) => node.attributes.metric === 1).map((node) => node.id),
+  ).toEqual(['n0', 'n9', 'n12']);
+  expect(
+    placed.placements
+      .filter((p) => p.heightEnvelope !== 1)
+      .map((p) => [p.entityId, p.heightEnvelope]),
+  ).toEqual([
+    ['n0', 4],
+    ['n9', 3],
+    ['n12', 3],
+  ]);
+  expect([...specimenTargets(placed).values()]).toEqual(['n0', 'n1']);
+});
+
 it('translates all placed geometry and fits the physical bounds of the active preset', () => {
   const near = preparePreset('prisms-100');
   const far = preparePreset('far-coords');

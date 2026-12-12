@@ -1,0 +1,153 @@
+import { check, isAttachedArrayBuffer, isTypedArrayWithLength } from '../guards.js';
+import {
+  packTree,
+  RADIX_SORT_THRESHOLD,
+  treeLevelCount,
+  treeNodeCount,
+  validatePackedTree,
+  type PackedTree,
+} from './packed-tree.js';
+import type { Bounds, PackedFragment } from './snapshot.js';
+import type { SummaryRegion } from './summary.js';
+
+/** One immutable buffer per overview. Peaks and block heights can change in place. */
+export interface OverviewIndex extends PackedTree {
+  readonly geometryRevision: number;
+  readonly dimensions: 3;
+  readonly boxes: Float64Array<ArrayBuffer>;
+  readonly indices: Uint32Array<ArrayBuffer>;
+  readonly levels: Uint32Array<ArrayBuffer>;
+  /** Pairs [region + 1, cell + 1]. Zero region denotes [0, ground index], zero cell a peak. */
+  readonly refs: Uint32Array<ArrayBuffer>;
+}
+
+function leafCount(regions: readonly SummaryRegion[], ground: readonly PackedFragment[]): number {
+  let total = ground.length + regions.length;
+  for (const { cells } of regions) {
+    for (const cell of cells) {
+      if (cell.count > 0) {
+        total++;
+      }
+    }
+  }
+  return total;
+}
+
+function forEachLeaf(
+  regions: readonly SummaryRegion[],
+  ground: readonly PackedFragment[],
+  visit: (leaf: number, region: number, row: number, bounds: Bounds) => void,
+): void {
+  let leaf = 0;
+  for (let i = 0; i < regions.length; i++) {
+    const { bounds, cells } = regions[i]!;
+    visit(leaf++, i + 1, 0, bounds);
+    for (let j = 0; j < cells.length; j++) {
+      const cell = cells[j]!;
+      if (cell.count > 0) {
+        visit(leaf++, i + 1, j + 1, cell.bounds);
+      }
+    }
+  }
+  for (let i = 0; i < ground.length; i++) {
+    visit(leaf++, 0, i, ground[i]!.bounds);
+  }
+}
+
+/** Mounted scenes keep ground in the detail index. A self-contained overview supplies its own. */
+export function buildOverviewIndex(
+  regions: readonly SummaryRegion[],
+  geometryRevision: number,
+  ground: readonly PackedFragment[] = [],
+): OverviewIndex {
+  const count = leafCount(regions, ground);
+  const nodes = treeNodeCount(count);
+  const levels = treeLevelCount(count);
+  check(nodes <= 0xffffffff, 'Too many overview entries');
+  const buffer = new ArrayBuffer(nodes * 48 + (nodes + levels + count * 2) * 4);
+  const boxes = new Float64Array(buffer, 0, nodes * 6);
+  const indices = new Uint32Array(buffer, boxes.byteLength, nodes);
+  const levelEnds = new Uint32Array(buffer, indices.byteOffset + indices.byteLength, levels);
+  const refs = new Uint32Array(buffer, levelEnds.byteOffset + levelEnds.byteLength);
+  const index: OverviewIndex = {
+    geometryRevision,
+    dimensions: 3,
+    boxes,
+    indices,
+    levels: levelEnds,
+    refs,
+  };
+  const leaves = new Float64Array(count * 6);
+  forEachLeaf(regions, ground, (i, region, row, bounds) => {
+    refs[i * 2] = region;
+    refs[i * 2 + 1] = row;
+    leaves[i * 6] = bounds.minU;
+    leaves[i * 6 + 1] = bounds.minV;
+    leaves[i * 6 + 2] = bounds.minZ;
+    leaves[i * 6 + 3] = bounds.maxU;
+    leaves[i * 6 + 4] = bounds.maxV;
+    leaves[i * 6 + 5] = bounds.maxHeightZ;
+  });
+  const radix = count >= RADIX_SORT_THRESHOLD;
+  packTree(
+    index,
+    0,
+    0,
+    count,
+    leaves,
+    new Uint32Array(count),
+    new Uint32Array(radix ? count : 0),
+    new Uint32Array(radix ? 256 : 0),
+  );
+  return index;
+}
+
+/** Validate the received permutation and its correspondence to these records without repacking. */
+export function validateOverviewIndex(
+  index: OverviewIndex,
+  regions: readonly SummaryRegion[],
+  geometryRevision: number,
+  ground: readonly PackedFragment[] = [],
+): void {
+  const { boxes, indices, levels, refs } = index;
+  const count = leafCount(regions, ground);
+  const nodes = treeNodeCount(count);
+  const levelCount = treeLevelCount(count);
+  check(
+    index.geometryRevision === geometryRevision &&
+      index.dimensions === 3 &&
+      isTypedArrayWithLength(boxes, 'Float64Array', nodes * 6) &&
+      isTypedArrayWithLength(indices, 'Uint32Array', nodes) &&
+      isTypedArrayWithLength(levels, 'Uint32Array', levelCount) &&
+      isTypedArrayWithLength(refs, 'Uint32Array', count * 2) &&
+      isAttachedArrayBuffer(boxes.buffer) &&
+      boxes.buffer === indices.buffer &&
+      boxes.buffer === levels.buffer &&
+      boxes.buffer === refs.buffer &&
+      boxes.byteOffset === 0 &&
+      indices.byteOffset === boxes.byteLength &&
+      levels.byteOffset === indices.byteOffset + indices.byteLength &&
+      refs.byteOffset === levels.byteOffset + levels.byteLength &&
+      refs.byteOffset + refs.byteLength === boxes.buffer.byteLength,
+    'Invalid overview index sections',
+  );
+  validatePackedTree(index, count, 0, nodes, 0, levelCount);
+  const position = new Uint32Array(count);
+  for (let i = 0; i < count; i++) {
+    position[indices[i]!] = i;
+  }
+  forEachLeaf(regions, ground, (i, region, row, bounds) => {
+    const offset = position[i]! * 6;
+    check(
+      refs[i * 2] === region &&
+        refs[i * 2 + 1] === row &&
+        boxes[offset] === bounds.minU &&
+        boxes[offset + 1] === bounds.minV &&
+        boxes[offset + 2] === bounds.minZ &&
+        boxes[offset + 3] === bounds.maxU &&
+        boxes[offset + 4] === bounds.maxV &&
+        boxes[offset + 5] === bounds.maxHeightZ,
+      'Overview index does not match the supplied geometry',
+    );
+  });
+}

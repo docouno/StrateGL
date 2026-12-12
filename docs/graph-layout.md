@@ -40,7 +40,7 @@ Each `LayoutLeaf` describes the space for one container's direct objects. A chil
 
 ## Spacing and free cells
 
-All corners and spans use absolute world units with equal scale on both axes. Coordinates identify lower corners. The grid uses integer units.
+All corners and spans use absolute world units with equal scale on both axes. Coordinates identify lower corners. The grid uses integer units. Use [explicit placements](spatial-snapshots.md#placed-input) for fractional object sizes. To display a grid subtree as a [selectable summary](spatial-summaries.md), pass its logical container ID in `summaryRegions` when mounting the packed scene. The engine reads the packed footprints and primary fragments directly.
 
 | LayoutOptions field | Default | Meaning |
 | --- | --- | --- |
@@ -67,6 +67,6 @@ const v = grid.v + 2 * row;
 
 Only links between distinct direct objects of the same leaf influence placement. Each contributes in both directions. Omitted weights contribute 1 and zero weights contribute nothing. A local interval of more than eight objects is ordered by breadth-first traversal and split at the lowest weighted conductance among prefixes leaving at least one third of the objects on each side. Conductance divides the crossing weight by the smaller sum of incident weights on either side. The first minimum wins. An empty cut has exactly zero crossing weight. Nonempty sums use binary64 arithmetic. When all denominators vanish the split is at the midpoint. The two sides repeat this process independently. Smaller intervals keep their current order. The resulting order is preserved within each size class. Changing a weight can move objects, but an individual edge has no guarantee of moving its endpoints closer.
 
-The same ordered inputs and settings reproduce the geometry and physical IDs on the same platform. Changes to order, topology, dimensions or weights can move objects. The function leaves its input untouched and can share nested footprints, ports and edge ends with the result. Keep those values immutable while using it.
+The same ordered inputs and settings reproduce the geometry and physical IDs on the same platform. Changes to order, topology, dimensions or weights can move objects. The function leaves its input untouched and can share edge ends with the result. Keep those values immutable while using it.
 
 Validation fails synchronously on bad references, invalid geometry, non-finite weight sums, unsafe integer extents or an unrepresentable chunk count. Layout measures subtrees iteratively and stores grid dimensions without allocating empty cells. Packing expands every primary into all intersecting chunks, including coincident wrappers. Budget memory for that separate step.

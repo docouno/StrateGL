@@ -61,7 +61,7 @@ const invalid: [string, Partial<PlacedScene>][] = [
   ['placement', { placements: [{ ...p, fragmentId: 'other' }] }],
   ['footprint', { nodes: [{ ...node, footprint: [1, 0] }] }],
   ['spanU', { nodes: [{ ...node, footprint: [2 ** 32, 1] }] }],
-  ['spanV', { nodes: [{ ...node, footprint: [1, 0.5] }] }],
+  ['spanV', { nodes: [{ ...node, footprint: [1, NaN] }] }],
   ['endpoint', { edges: [{ ...edge, source: { entityId: 'a', portId: 'door' } }] }],
   ['endpoint', { edges: [{ ...edge, target: { entityId: 'other' } }] }],
   ['weight', { edges: [{ ...edge, weight: Infinity }] }],

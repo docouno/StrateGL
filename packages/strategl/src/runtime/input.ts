@@ -3,6 +3,7 @@ import type { PickResult } from '../interaction/pick.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { attachNavigation } from '../viewport/navigation.js';
 import { pathHasControl } from '../viewport/surface-events.js';
+import type { AssemblyDetail } from '../world/types.js';
 
 interface RuntimeInputOptions {
   readonly controller: InteractionController;
@@ -10,27 +11,58 @@ interface RuntimeInputOptions {
   scale(this: void): { readonly x: number; readonly y: number } | null;
   zoomAt(this: void, xCss: number, yCss: number, factor: number): void;
   view(): CameraView | null;
-  canPick(sizeConfirmed?: boolean): boolean;
-  blocked(xCss: number, yCss: number): boolean;
-  resolve(xCss: number, yCss: number): PickResult;
-  resolveHover(
+  canResolve(): boolean;
+  canPick(): boolean;
+  blocked(xCss: number, yCss: number, candidate: boolean): boolean;
+  resolve(xCss: number, yCss: number, needsHit?: (id: string | null) => boolean): PickResult | null;
+  resolvePress(
     xCss: number,
     yCss: number,
     needsHit: (id: string | null) => boolean,
   ): PickResult | null;
+  resolveCandidate(
+    xCss: number,
+    yCss: number,
+    detail: AssemblyDetail,
+    needsHit?: (id: string | null) => boolean,
+  ): PickResult | null;
+}
+
+interface Press {
+  readonly generation: number;
+  readonly kind: PickResult['kind'];
+  readonly changed: (id: string | null) => boolean;
 }
 
 interface Tap {
+  readonly press: Press;
   readonly x: number;
   readonly y: number;
   readonly toggle: boolean;
+}
+
+type Hover = PickResult | null | undefined;
+
+interface RuntimeInput {
+  readonly trackingPress: boolean;
+  readonly hoverPending: boolean;
+  recordHover(id: string | null | undefined): void;
+  prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
+  commit(): void;
+  flush(refresh?: boolean): void;
+  reset(): void;
+  dispose(): void;
+}
+
+function targetId(hit: PickResult | null): string | null {
+  return hit && hit.kind !== 'background' ? hit.id : null;
 }
 
 export function attachRuntimeInput(
   surface: HTMLElement,
   camera: Pick<ViewportCamera, 'widthCss' | 'heightCss' | 'zoom' | 'panBy' | 'zoomAt'>,
   options: RuntimeInputOptions,
-): { presented(changed?: boolean, sizeConfirmed?: boolean): void; reset(): void; dispose(): void } {
+): RuntimeInput {
   const hostWindow = surface.ownerDocument.defaultView;
   if (!hostWindow) {
     throw new Error('Viewport requires a document with a window');
@@ -41,10 +73,12 @@ export function attachRuntimeInput(
   const local = { x: 0, y: 0 };
   const elements: EventTarget[] = [];
   let disposed = false;
+  let generation = 0;
   let draining = false;
   let pointerKnown = false;
   let pointerX = 0;
   let pointerY = 0;
+  let hoverDeferred = false;
   let proposed: string | null | undefined;
 
   function surfaceOwnsPoint(x: number, y: number): boolean {
@@ -79,8 +113,13 @@ export function attachRuntimeInput(
     return accepted;
   }
 
-  function allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean {
-    const displayed = options.view();
+  function allowsPoint(
+    x: number,
+    y: number,
+    rect: DOMRectReadOnly,
+    candidate?: CameraView,
+  ): boolean {
+    const displayed = candidate ?? options.view();
     if (!displayed || rect.width <= 0 || rect.height <= 0) {
       return false;
     }
@@ -92,7 +131,7 @@ export function attachRuntimeInput(
       local.y >= 0 &&
       local.x < widthCss &&
       local.y < heightCss &&
-      !options.blocked(local.x, local.y) &&
+      !options.blocked(local.x, local.y, candidate !== undefined) &&
       surfaceOwnsPoint(x, y)
     );
   }
@@ -102,11 +141,10 @@ export function attachRuntimeInput(
   }
 
   function publishHover(hit: PickResult | null): void {
-    const id = hit && hit.kind !== 'background' ? hit.id : null;
+    const id = targetId(hit);
     if (!needsHover(id)) {
       return;
     }
-    proposed = id;
     if (hit === null) {
       controller.setHover(null, 'pointer');
     } else {
@@ -114,18 +152,42 @@ export function attachRuntimeInput(
     }
   }
 
-  function refreshHover(sizeConfirmed = false): void {
+  function refreshHover(): void {
     if (disposed || !pointerKnown || !options.view()) {
       return;
     }
+    hoverDeferred = false;
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
       publishHover(null);
-    } else if (options.canPick(sizeConfirmed)) {
-      const hit = options.resolveHover(local.x, local.y, needsHover);
+    } else if (options.canPick()) {
+      const hit = options.resolve(local.x, local.y, needsHover);
       if (hit) {
         publishHover(hit);
       }
+    } else {
+      // The surface can return to its original size before the next frame.
+      // Keep the last proposal so a stable controlled hit stays silent.
+      hoverDeferred = true;
     }
+  }
+
+  function startTap(): Press | null {
+    if (!options.canResolve()) {
+      return null;
+    }
+    const hit = options.resolve(local.x, local.y)!;
+    const id = targetId(hit);
+    // IDs are unique across kinds in one scene. Reuse this predicate to skip
+    // materializing hits while the same target stays under a held pointer.
+    return { generation, kind: hit.kind, changed: (next) => next !== id };
+  }
+
+  function checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean {
+    return (
+      press.generation === generation &&
+      allowsPoint(x, y, rect) &&
+      options.resolvePress(local.x, local.y, press.changed) === null
+    );
   }
 
   function drain(): void {
@@ -138,9 +200,12 @@ export function attachRuntimeInput(
     try {
       while (!disposed && taps.length && options.canPick()) {
         // Remove the release before invoking a callback with reentrant input.
-        const { x, y, toggle } = taps.shift()!;
-        if (allowsPoint(x, y, surface.getBoundingClientRect())) {
-          const hit = options.resolve(local.x, local.y);
+        const { press, x, y, toggle } = taps.shift()!;
+        if (press.generation === generation && allowsPoint(x, y, surface.getBoundingClientRect())) {
+          const hit = options.resolve(local.x, local.y)!;
+          if (hit.kind !== press.kind || press.changed(targetId(hit))) {
+            continue;
+          }
           try {
             controller.applyClickHit(hit, toggle ? 'toggle' : 'replace');
           } catch (error) {
@@ -159,13 +224,15 @@ export function attachRuntimeInput(
     }
   }
 
-  const navigation = attachNavigation(surface, camera, view, {
+  const navigation = attachNavigation<Press>(surface, camera, view, {
     size: options.size,
     scale: options.scale,
     zoomAt: options.zoomAt,
     allowsPoint,
-    tap(x, y, toggle) {
-      taps.push({ x, y, toggle });
+    startTap,
+    checkTap,
+    tap(press, x, y, toggle) {
+      taps.push({ press, x, y, toggle });
       drain();
     },
     hover(x, y, accepted) {
@@ -175,6 +242,7 @@ export function attachRuntimeInput(
       if (accepted) {
         refreshHover();
       } else {
+        hoverDeferred = false;
         publishHover(null);
       }
     },
@@ -185,20 +253,54 @@ export function attachRuntimeInput(
   });
 
   return {
-    presented(changed = true, sizeConfirmed = false) {
-      if (!disposed) {
-        const canReuseSize = sizeConfirmed && taps.length === 0;
-        navigation.recheck();
-        try {
-          drain();
-        } finally {
-          if (changed) {
-            refreshHover(canReuseSize);
+    get trackingPress() {
+      return navigation.trackingPress;
+    },
+    get hoverPending() {
+      return pointerKnown && (hoverDeferred || proposed === undefined);
+    },
+    recordHover(id) {
+      // Frames, native events and callbacks share the last proposal.
+      // Undefined requests a fresh hit on the next pointer check.
+      proposed = id;
+    },
+    prepareHover(candidate, detail, visibilityChanged) {
+      if (!pointerKnown) {
+        return undefined;
+      }
+      if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {
+        return visibilityChanged || needsHover(null) ? null : undefined;
+      }
+      // Recheck the pointer when the controlled target becomes hidden or returns,
+      // even if the host declined the last proposal at this point.
+      const needsHit = visibilityChanged ? undefined : needsHover;
+      return options.resolveCandidate(local.x, local.y, detail, needsHit) ?? undefined;
+    },
+    commit(): void {
+      hoverDeferred = false;
+      navigation.recheck();
+      if (taps.length) {
+        const rect = surface.getBoundingClientRect();
+        let kept = 0;
+        for (const tap of taps) {
+          if (checkTap(tap.press, tap.x, tap.y, rect)) {
+            taps[kept++] = tap;
           }
+        }
+        taps.length = kept;
+      }
+    },
+    flush(refresh = false): void {
+      try {
+        drain();
+      } finally {
+        if (refresh) {
+          refreshHover();
         }
       }
     },
     reset() {
+      generation++;
       taps.length = 0;
       proposed = undefined;
       navigation.reset();

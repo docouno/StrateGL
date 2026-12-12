@@ -16,7 +16,8 @@ interface AppTrace {
     source: string;
     kind: string;
     id: string;
-    containerId: string;
+    containerId?: string;
+    z?: number;
     fragmentId: string;
   } | null;
   previews: readonly SpecimenPreview[];
@@ -25,6 +26,7 @@ interface AppTrace {
   errors: number[];
   writes: number;
   requests: number;
+  wheelDelta?: number;
 }
 
 declare global {
@@ -49,6 +51,13 @@ function observeApp(): void {
     requests: 0,
   };
   window.appTrace = trace;
+  window.addEventListener(
+    'wheel',
+    (event) => {
+      trace.wheelDelta = event.deltaY;
+    },
+    { capture: true, passive: true },
+  );
   window.__observeWorkbench = (event) => {
     switch (event.type) {
       case 'mount':
@@ -63,13 +72,15 @@ function observeApp(): void {
       case 'selection': {
         const { source, hit } = event.event;
         trace.lastHit =
-          hit?.kind === 'node' || hit?.kind === 'landmark'
+          hit && hit.kind !== 'background'
             ? {
                 source,
                 kind: hit.kind,
                 id: hit.id,
-                containerId: hit.containerId,
                 fragmentId: hit.fragmentId,
+                ...(hit.kind === 'container'
+                  ? { z: hit.worldPoint.z }
+                  : { containerId: hit.containerId }),
               }
             : null;
         break;

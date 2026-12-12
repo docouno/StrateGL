@@ -418,9 +418,9 @@ describe('spatial index', () => {
     }
 
     for (const fakeSpan of [
-      Object.defineProperty(new Float32Array([1.5]), Symbol.toStringTag, { value: 'Uint32Array' }),
-      Object.setPrototypeOf(new Float32Array([1.5]), Uint32Array.prototype),
-      new Proxy(new Uint32Array([1]), {}),
+      Object.defineProperty(new Float32Array([1.5]), Symbol.toStringTag, { value: 'Float64Array' }),
+      Object.setPrototypeOf(new Float32Array([1.5]), Float64Array.prototype),
+      new Proxy(new Float64Array([1]), {}),
     ]) {
       const spoofedSpan = structuredClone(source);
       const nodeChunk = spoofedSpan.chunks.find((chunk) => chunk.nodes.spanU.length > 0)!;
@@ -907,8 +907,8 @@ describe('spatial index', () => {
             v: new Float32Array([0]),
             baseZ: new Float32Array([0]),
             heightEnvelope: new Float32Array([1]),
-            spanU: new Uint32Array([1]),
-            spanV: new Uint32Array([1]),
+            spanU: new Float64Array([1]),
+            spanV: new Float64Array([1]),
           },
         },
         ...exactSnap.chunks.slice(1),

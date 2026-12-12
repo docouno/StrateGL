@@ -2,7 +2,11 @@ import { check, isPlainObject } from '../guards.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
 import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
-import type { InteractionController, InteractionTarget } from './controller.js';
+import {
+  subscribeAccessibility,
+  type InteractionController,
+  type InteractionTarget,
+} from './controller.js';
 import {
   buildFocusTraversal,
   focusTargetInfo,
@@ -13,6 +17,8 @@ import {
   buildTargetIndex,
   findSingleSelectionDelta,
   getControllerTargetIndex,
+  isPresented,
+  sameArray,
   type SelectionDelta,
   type TargetIndex,
 } from './target-index.js';
@@ -65,6 +71,7 @@ const defaultName = 'Spatial graph';
 const LAZY_SCAN_ENTITY_LIMIT = 1024;
 const LAZY_SCAN_CHUNK_OVERHEAD = 16;
 const LAZY_SCAN_BUILD_FACTOR = 4;
+const MAX_ANNOUNCEMENT_PASSES = 8;
 let nextTreeId = 0;
 
 function createAccessibilityHandle(cleanup: () => void): AccessibilityHandle {
@@ -334,6 +341,14 @@ export function attachAccessibility(
   let activeSlot: 0 | 1 = 1;
   let activeSlotVisible = false;
   let activeDomDirty = false;
+  let activeViewDirty = false;
+  let pendingAnnouncement:
+    | {
+        focus: boolean;
+        selection: FocusAnnouncementEvent | null;
+        passes: number;
+      }
+    | undefined;
   let nextLiveSlot: 0 | 1 = 0;
   let pending: KeySelection | null = null;
   let disposed = false;
@@ -343,6 +358,8 @@ export function attachAccessibility(
   const borrowed: Array<readonly [string, string | null]> = [];
 
   let snapshot: SceneSnapshot | undefined = controller.snapshot;
+  let index = getControllerTargetIndex(controller);
+  let targets = index?.view;
   let selection: readonly string[] = controller.selection;
   let selectedIds = new Set(selection);
   let focusedId: string | null = null;
@@ -367,7 +384,7 @@ export function attachAccessibility(
       borrowAttribute('aria-label', label ?? defaultName);
     }
     surface.append(root);
-    const unsub = controller.subscribe(() => refresh(true));
+    const unsub = subscribeAccessibility(controller, () => refresh(true));
     check(typeof unsub === 'function', 'Expected an interaction controller');
     unsubscribe = unsub;
     refresh(false);
@@ -416,8 +433,10 @@ export function attachAccessibility(
   }
 
   function table(): FocusTraversal {
+    // A listener can install another scene and put the original snapshot
+    // back before the next refresh. Traversal belongs to a specific index.
     const currentSnapshot = controller.snapshot;
-    if (currentSnapshot !== snapshot) {
+    if (currentSnapshot !== snapshot || getControllerTargetIndex(controller) !== index) {
       return buildFocusTraversal(targetIndexFor(currentSnapshot));
     }
     return (traversal ??= buildFocusTraversal(targetIndexFor(currentSnapshot)));
@@ -429,7 +448,12 @@ export function attachAccessibility(
     resolvedTarget?: InteractionTarget,
   ): FocusTargetInfo | null {
     const currentSnapshot = controller.snapshot;
-    if (currentSnapshot === snapshot) {
+    const currentIndex = getControllerTargetIndex(controller);
+    const currentView = currentIndex?.view;
+    if (!isPresented(currentView, targetId)) {
+      return null;
+    }
+    if (currentSnapshot === snapshot && currentIndex === index && currentView === targets) {
       if (focusedTarget !== null && focusedTarget.id === targetId) {
         return focusedTarget.selected === selected
           ? focusedTarget
@@ -444,7 +468,7 @@ export function attachAccessibility(
       return null;
     }
     const targetIndex = targetIndexFor(currentSnapshot);
-    if (currentSnapshot === snapshot) {
+    if (currentSnapshot === snapshot && currentView?.collapsedAncestor(targetId) === undefined) {
       const totalTargets =
         targetIndex.containerCount + targetIndex.nodeCount + currentSnapshot.landmarks.length;
       const remainingBudget =
@@ -459,9 +483,13 @@ export function attachAccessibility(
   }
 
   function resolveAnnouncementInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
+    const currentView = getControllerTargetIndex(controller)?.view;
+    if (!isPresented(currentView, targetId)) {
+      return null;
+    }
     // Default node/landmark select announcements never read hierarchy counts or sibling positions,
     // so skip focusTargetInfo() scanning on pointer-only clicks when no custom formatter is supplied.
-    if (!hasCustomFormatter) {
+    if (!hasCustomFormatter && currentView?.collapsedAncestor(targetId) === undefined) {
       const target = controller.getTarget(targetId);
       if (target === null) {
         return null;
@@ -517,17 +545,13 @@ export function attachAccessibility(
     publishLive(formatEvent(event));
   }
 
-  function renderActive(target: FocusTargetInfo | null, changed: boolean): void {
+  function renderActive(target: FocusTargetInfo | null, changed: boolean, name: string): void {
     if (!target) {
       surface.removeAttribute('aria-activedescendant');
       setAttribute(tree, 'aria-hidden', 'true');
       hideEntry(entries[0]);
       hideEntry(entries[1]);
       activeSlotVisible = false;
-      return;
-    }
-    const name = displayName(target);
-    if (disposed) {
       return;
     }
     const activate = changed || !activeSlotVisible;
@@ -572,28 +596,70 @@ export function attachAccessibility(
     }
   }
 
+  // The built-in controller keeps the array identity until selection changes.
+  // External controllers may return a copy on every read.
+  function sameSelection(a: readonly string[], b: readonly string[]): boolean {
+    return index === null ? sameArray(a, b) : a === b;
+  }
+
+  // Host callbacks can synchronously replace the scene or change the interaction.
+  function stillCurrent(focus: string | null, selected: readonly string[]): boolean {
+    return (
+      !disposed &&
+      controller.snapshot === snapshot &&
+      getControllerTargetIndex(controller) === index &&
+      index?.view === targets &&
+      controller.focusedId === focus &&
+      sameSelection(controller.selection, selected)
+    );
+  }
+
   function syncDom(notify: boolean): void {
     const nextSnapshot = controller.snapshot;
+    const nextIndex = getControllerTargetIndex(controller);
+    const nextTargets = nextIndex?.view;
     const nextFocus = controller.focusedId;
     const nextSelection = controller.selection;
     const focusChanged = nextFocus !== focusedId;
-    const selectionChanged = nextSelection !== selection;
-    const sceneChanged = nextSnapshot !== snapshot;
-    if (notify && !activeDomDirty && !sceneChanged && !focusChanged && !selectionChanged) {
+    const selectionChanged = !sameSelection(nextSelection, selection);
+    const sceneChanged = nextSnapshot !== snapshot || nextIndex !== index;
+    const viewChanged = nextTargets !== targets;
+    if (
+      notify &&
+      !activeDomDirty &&
+      !pendingAnnouncement &&
+      !sceneChanged &&
+      !viewChanged &&
+      !focusChanged &&
+      !selectionChanged
+    ) {
       return;
     }
-    const intent = sceneChanged ? null : pending;
-    if (sceneChanged) {
+    const intent = sceneChanged || viewChanged ? null : pending;
+    // Replacing summary regions on the same snapshot withdraws its view
+    // before publishing a different static partition for spatial traversal.
+    if (sceneChanged || (viewChanged && nextTargets === null)) {
       snapshot = nextSnapshot;
+      index = nextIndex;
       traversal = undefined;
       fallbackIndex = undefined;
       fallbackScanWork = 0;
     }
-    if (sceneChanged || focusChanged) {
-      focusedTarget = null;
+    if (sceneChanged || viewChanged) {
+      // The lookup cache switches views before calling the host. A description
+      // interrupted by sync() still owes the new view its own active slot.
+      activeViewDirty ||= viewChanged;
+      targets = nextTargets;
+      pendingAnnouncement = undefined;
       resetIntent();
+      lives[0].textContent = '';
+      lives[1].textContent = '';
+    }
+    if (sceneChanged || viewChanged || focusChanged) {
+      focusedTarget = null;
     }
     let previousIds: ReadonlySet<string> | null = null;
+    let nextIds = selectedIds;
     let singleDelta: SelectionDelta | undefined;
     let cleared = false;
     if (selectionChanged) {
@@ -606,64 +672,116 @@ export function attachAccessibility(
         ) {
           singleDelta = { id: intent.targetId, added: false };
         }
-        selectedIds.clear();
       } else {
         const delta =
           selectedIds.size === selection.length
             ? findSingleSelectionDelta(selection, nextSelection)
             : undefined;
         if (delta !== undefined && delta.added !== selectedIds.has(delta.id)) {
-          if (delta.added) {
-            selectedIds.add(delta.id);
-          } else {
-            selectedIds.delete(delta.id);
-          }
           singleDelta = delta;
         } else {
           previousIds = selectedIds;
-          selectedIds = new Set(nextSelection);
+          nextIds = new Set(nextSelection);
         }
       }
-      selection = nextSelection;
-      resetIntent();
     }
     activeDomDirty = true;
-    const target =
-      nextFocus === null ? null : resolveTargetInfo(nextFocus, selectedIds.has(nextFocus));
-    renderActive(target, focusChanged);
-    if (disposed) {
+    const selected =
+      nextFocus !== null &&
+      nextSelection.length > 0 &&
+      (singleDelta?.id === nextFocus ? singleDelta.added : nextIds.has(nextFocus));
+    const target = nextFocus === null ? null : resolveTargetInfo(nextFocus, selected);
+    const focusUpdated = focusChanged || (activeViewDirty && target !== null);
+    let name = '';
+    let descriptionFailure: { error: unknown } | undefined;
+    if (target) {
+      try {
+        name = displayName(target);
+      } catch (error) {
+        if (!stillCurrent(nextFocus, nextSelection)) {
+          throw error;
+        }
+        descriptionFailure = { error };
+        name = defaultDescription(target);
+      }
+    }
+    if (!stillCurrent(nextFocus, nextSelection)) {
       return;
     }
-    activeDomDirty = false;
+    renderActive(target, focusUpdated, name);
+    activeViewDirty = false;
+    // Commit the selection delta only after the description is accepted.
+    // A reentrant replacement must resolve pending announcements on its own index.
+    if (selectionChanged) {
+      if (nextSelection.length === 0) {
+        selectedIds.clear();
+      } else if (singleDelta) {
+        if (singleDelta.added) {
+          selectedIds.add(singleDelta.id);
+        } else {
+          selectedIds.delete(singleDelta.id);
+        }
+      } else {
+        selectedIds = nextIds;
+      }
+      selection = nextSelection;
+    }
+    if (selectionChanged || focusChanged) {
+      resetIntent();
+    }
     focusedTarget = target;
     focusedId = nextFocus;
-    if (!notify || !surface.matches(':focus')) {
+    const retry = pendingAnnouncement;
+    pendingAnnouncement = undefined;
+    if (descriptionFailure) {
+      // The fallback entry already reflects this selection. Retry its label
+      // on refresh and compare the next action with the state just shown.
+      lives[0].textContent = '';
+      lives[1].textContent = '';
+      throw descriptionFailure.error;
+    }
+    activeDomDirty = false;
+    if (!notify || !surface.matches(':focus') || nextTargets === null) {
       return;
     }
+    const passes = retry?.passes ?? 0;
+    if (passes >= MAX_ANNOUNCEMENT_PASSES) {
+      // An oscillating host formatter must not block input or leave a stale
+      // message behind. The active item already reflects the latest state.
+      lives[0].textContent = '';
+      lives[1].textContent = '';
+      return;
+    }
+    const selectionEvent = selectionChanged
+      ? classifySelection(
+          previousIds,
+          selectedIds,
+          singleDelta,
+          cleared,
+          intent,
+          resolveAnnouncementInfo,
+        )
+      : null;
+    const announceFocus = focusUpdated || retry?.focus === true;
+    const event = selectionEvent ?? retry?.selection ?? null;
     const messages: string[] = [];
-    if (focusChanged) {
+    if (announceFocus) {
       const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
       if (msg.length > 0) {
         messages.push(msg);
       }
     }
-    if (selectionChanged && !disposed && surface.matches(':focus')) {
-      const event = classifySelection(
-        previousIds,
-        selectedIds,
-        singleDelta,
-        cleared,
-        intent,
-        resolveAnnouncementInfo,
-      );
-      if (event !== null) {
-        const msg = formatEvent(event);
-        if (msg.length > 0) {
-          messages.push(msg);
-        }
+    if (event && stillCurrent(nextFocus, nextSelection)) {
+      const msg = formatEvent(event);
+      if (msg.length > 0) {
+        messages.push(msg);
       }
     }
-    if (messages.length > 0) {
+    if (!stillCurrent(nextFocus, nextSelection)) {
+      // Keep the entire message until both formatters see the same state.
+      // Sorting a controlled selection has no membership delta of its own.
+      pendingAnnouncement = { focus: announceFocus, selection: event, passes: passes + 1 };
+    } else if (messages.length > 0) {
       publishLive(messages.join(' '));
     }
   }
@@ -687,7 +805,10 @@ export function attachAccessibility(
   }
 
   function keydown(event: KeyboardEvent): void {
-    if (!acceptsSurfaceKey(event, surface, view)) {
+    if (
+      !acceptsSurfaceKey(event, surface, view) ||
+      getControllerTargetIndex(controller)?.view === null
+    ) {
       return;
     }
     const { key, shiftKey, ctrlKey, altKey, metaKey, repeat } = event;
@@ -774,6 +895,8 @@ export function attachAccessibility(
       unsub();
     } finally {
       snapshot = undefined;
+      index = null;
+      targets = undefined;
       selection = EMPTY_SELECTION;
       traversal = undefined;
       fallbackIndex = undefined;

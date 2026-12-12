@@ -240,6 +240,55 @@ test('virtualizes a 10,000-node graph and keeps camera and focus keys independen
   await expect(surface).toBeFocused();
 });
 
+test('preserves active metadata and keyboard intent when a controller returns selection copies', async ({
+  page,
+}) => {
+  await mount(page, { controlled: true });
+  await page.evaluate(async () => {
+    const { attachAccessibility } = await import('strategl');
+    const fixture = window.focusFixture;
+    fixture.handle.dispose();
+    const controller = new Proxy(fixture.controller, {
+      get(target, key): unknown {
+        return key === 'selection' ? [...target.selection] : Reflect.get(target, key);
+      },
+    });
+    fixture.handle = attachAccessibility(document.getElementById('graph')!, {
+      controller,
+      camera: fixture.camera,
+    });
+  });
+  await page.locator('#graph').focus();
+  await page.keyboard.press('Home');
+  const first = await current(page);
+  expect(first).toMatchObject({
+    focus: 'root',
+    label: 'Container root, 101 items',
+    selected: 'false',
+  });
+  await page.keyboard.press('Enter');
+  expect(await page.evaluate(() => window.focusFixture.requests)).toEqual([['root']]);
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['root'] }));
+  const selected = await current(page);
+  expect(selected).toMatchObject({
+    activeId: first.activeId,
+    selection: ['root'],
+    selected: 'true',
+  });
+  expect(selected.lives).toContain('Selected Container root, 101 items. 1 item selected.');
+
+  await page.keyboard.press('Shift+Space');
+  await page.evaluate(() => {
+    const { controller } = window.focusFixture;
+    // An unrelated notification must leave the pending toggle intact.
+    controller.setHover('node-0');
+    controller.sync({ selection: [] });
+  });
+  expect((await current(page)).lives).toContain(
+    'Deselected Container root, 101 items. 0 items selected.',
+  );
+});
+
 test('updates metadata and announces only committed controlled selection', async ({ page }) => {
   await mount(page, { controlled: true });
   const surface = page.locator('#graph');
@@ -355,6 +404,44 @@ test('updates metadata and announces only committed controlled selection', async
   expect(empty.lives).toContain('No graph items.');
   await page.keyboard.press('Shift+ArrowLeft');
   expect((await current(page)).lives).toEqual([...empty.lives].reverse());
+});
+
+test('drops interrupted announcements before describing a replacement scene', async ({ page }) => {
+  await mount(page, { count: 101, controlled: true });
+  await page.evaluate(async () => {
+    const { attachAccessibility } = await import('strategl');
+    const { controller, camera, handle } = window.focusFixture;
+    const surface = document.getElementById('graph')!;
+    handle.dispose();
+    controller.sync({ selection: ['node-1', 'node-2'] });
+    window.focusFixture.handle = attachAccessibility(surface, {
+      controller,
+      camera,
+      describeTarget(target) {
+        if (controller.getTarget('node-100') === null) {
+          controller.sync({ selection: ['node-100', 'node-2', 'node-1'] });
+        }
+        return target.id;
+      },
+      formatAnnouncement(event) {
+        if (event.type !== 'select') {
+          return '';
+        }
+        if (controller.getTarget('node-100')) {
+          window.focusFixture.setScene(100);
+        }
+        return 'Selected ' + event.target.id;
+      },
+    });
+    surface.focus();
+    controller.setFocus('node-0');
+    controller.sync({ selection: ['node-1', 'node-2', 'node-100'] });
+  });
+  expect(await current(page)).toMatchObject({
+    label: 'node-0',
+    selection: ['node-100', 'node-2', 'node-1'],
+    lives: ['', ''],
+  });
 });
 
 test('supports an embedded shadow surface, protects editors and restores borrowed attributes', async ({
