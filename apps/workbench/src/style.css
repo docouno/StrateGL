@@ -177,6 +177,9 @@ a:focus-visible {
   margin-bottom: 6px;
   padding: 0;
 }
+.controls label + fieldset {
+  margin-top: 16px;
+}
 .choices {
   display: flex;
   gap: 3px;

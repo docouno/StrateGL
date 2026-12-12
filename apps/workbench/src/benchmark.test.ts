@@ -194,6 +194,7 @@ async function runSimulatedFrames(
     visibleInstances: 0,
     submittedInstances: 0,
     detailTransition: null,
+    edgeHighlight: null,
     deferredExpansions: 0,
     requiredInstances: null,
     dpr: 1,
@@ -260,6 +261,7 @@ async function runSimulatedFrames(
   });
   const engine: Engine = {
     specimens: [],
+    highlightEdge: vi.fn(),
     patchAttribute: vi.fn(),
     setWorldPack: vi.fn(),
     flyTo: vi.fn(),

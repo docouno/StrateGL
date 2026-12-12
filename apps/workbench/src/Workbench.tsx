@@ -266,6 +266,8 @@ export function Workbench() {
             <div className="controls-scroll">
               <Controls
                 settings={settings}
+                session={session}
+                monitor={hud}
                 runButton={runButton}
                 ready={backend === 'ready'}
                 onChange={change}

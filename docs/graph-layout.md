@@ -32,11 +32,35 @@ Open [Workbench](workbench.md) at `/?scene=nested-graph&mode=plan` to inspect th
 
 - `containers` describes one tree. Set exactly one `parentId` to `null`. Parents may follow children. A container can have `ports`, direct objects, children or no contents.
 - `nodes` and `landmarks` specify `id`, `containerId` and optional `footprint`, `heightEnvelope`, `ports` and `attributes`. A landmark also needs a nonempty `kind`. A footprint defaults to `[1, 1]` and accepts two positive Uint32 spans. The height defaults to 1 and must be finite and nonnegative. It must remain finite when rounded to Float32, and a positive height must stay positive. All placements have `baseZ: 0`. Check [world pack](world-packs.md) support for the sizes you intend to display.
-- `edges` specify `id`, `source`, `target`, a boolean `directed` and optional `weight` and `metadata`. Weights must be finite and nonnegative. Metadata is a record whose values are strings, finite numbers or booleans. Each end names an `entityId` and optionally a `portId` on that entity. [Local ports](spatial-snapshots.md#placed-input) must fit the actual face and object height. Container ports are checked against the computed primary rectangle. The layout preserves loops, parallel edges, direction, weights and endpoints. It leaves `routes` and `corridors` empty, so the example has no drawn edge path.
+- `edges` specify `id`, `source`, `target`, a boolean `directed` and optional `weight` and `metadata`. Weights must be finite and nonnegative. Metadata is a record whose values are strings, finite numbers or booleans. Each end names an `entityId` and optionally a `portId` on that entity. [Local ports](spatial-snapshots.md#placed-input) must fit the actual face and object height. Container ports are checked against the computed primary rectangle. The layout preserves loops, parallel edges, direction, weights and endpoints. It leaves `routes` and `corridors` empty. Request an individual path when needed.
 
 The four scene tables retain input order. Placements follow nodes then landmarks. Fragments follow tree preorder, visiting siblings in table order. Each container has one primary with ID `p:` followed by its ID. A single child without direct siblings shares the exact bounds of its parent. Both primaries keep their identity.
 
 Each `LayoutLeaf` describes the space for one container's direct objects. A childless container gets its whole primary, even when empty. A mixed container gets a separate block with ID `b:` followed by the container ID, packed alongside its children. Composite containers with only child containers have no leaf. Leaves follow their owners' preorder. Join using `logicalContainerId` and `containerId`. Physical IDs live in their own namespace and can match user IDs. The generated block creates no entity, ground fragment, edge endpoint or interaction target. [Picking](picking-and-focus.md) a direct node returns its original ID, owner and primary.
+
+## Route one edge
+
+Pass the complete result of `layoutGraph`, including `leaves`, to `createEdgeRouter`. Keep that layout and its borrowed records immutable. The [Node example](../packages/strategl/examples/nested-graph.mjs) routes the edge from the direct block to its sibling.
+
+```js
+import { createEdgeRouter } from 'strategl/layout';
+
+const router = createEdgeRouter(layout);
+const result = router.route('cross');
+if (result.status === 'routed') {
+  console.log(result.route.edgeId, result.route.points);
+} else {
+  console.log('Blocked', result.edge.id);
+}
+```
+
+Both results carry the original edge, including its direction, named ports, weight and metadata. The points are absolute ground coordinates in source-to-target order, even for an undirected edge. Each call produces an independent answer. An unknown ID throws. The factory checks physical ownership, addresses, integer footprints, spacing and occupied slots. It rejects layouts with supplied paths. Use [explicit scene paths](spatial-snapshots.md#placed-input) for custom geometry.
+
+The first step leaves the source along its port's outward normal. The last step approaches the target from outside. A corner uses its named side. A raised port uses its plan position. An unnamed end uses the midpoint of the minimum-v side. Each object reaches the clear lane above its shelf. The router can go straight across this lane or use a clear column between rows. For separate regions it follows parent links to the lowest common physical ancestor. Each transit boundary has one portal half a unit from the left on its minimum-v edge. Coincident wrappers share the crossing. An addressed container uses its own exit through all coincident boundaries.
+
+The router folds collinear runs and returns `blocked` without points if no usable path remains. Examples include an enclosing container connected to its descendant, a loop using the same entrance twice and a path that loses a required offset or a nonzero chunk section to rounding. Different ports on one object can form a loop. Edges can overlap and cross. A single portal can produce long detours even between nearby objects.
+
+Preparation takes linear space and at most O(N log N) time for the input records, including ports and edges. A request looks up one edge and two owners. It walks only their branches up to the meeting point. With h traversed links and s returned segments, expected query time and temporary space are O(1 + h + s). The headless check uses only the extreme cells of each segment. [Rendering](engine.md#highlight-one-edge) adds work proportional to the number of submitted sections. See [measurements and ADR 03 controls](edge-routing-measurements.md).
 
 ## Spacing and free cells
 

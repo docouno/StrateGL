@@ -2,10 +2,12 @@
 
 StrateGL is a TypeScript library for visualizing spatial graphs. This repository contains the library and its browser workbench.
 
-- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes a browser engine with the Prisms theme, a WorldPack compiler, a WebGL 2 renderer, CPU picking, and accessible navigation. `strategl/layout` lays out nested graphs, packs scenes and builds spatial indexes, and `strategl/worker` defines the transport and fallback types.
+- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes a browser engine with the Prisms theme, a WorldPack compiler, a WebGL 2 renderer, CPU picking, and accessible navigation. `strategl/layout` lays out nested graphs, routes individual edges, packs scenes and builds spatial indexes, and `strategl/worker` defines the transport and fallback types.
 - [`apps/workbench`](apps/workbench) is a full-screen visual workbench for exploring Prisms scenes, inspecting the specimen catalog, and measuring the public engine.
 
 For a hierarchy without coordinates, start with [nested graph layout](docs/graph-layout.md) and the [Node example](packages/strategl/examples/nested-graph.mjs). Open `/?scene=nested-graph&mode=plan` in Workbench to try it.
+
+Trace an edge through [shared corridors](docs/graph-layout.md#route-one-edge) at `/?scene=shared-corridors&drawer=controls`. Switch between A and B to follow the same exit to different entrances. See the [measurements](docs/edge-routing-measurements.md) for path lengths and query costs.
 
 Try [adaptive detail](docs/spatial-summaries.md) with `/?scene=lod-regions&mode=plan&motion=allow`. Zoom in, reverse partway, then move focus between the [two neighboring regions](docs/workbench.md#selectable-spatial-summaries). The focused region gets detail while the other stays on the map. Use `scene=lod-flat-100k` for a single large leaf.
 

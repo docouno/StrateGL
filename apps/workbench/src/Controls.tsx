@@ -1,8 +1,50 @@
-import type { Ref } from 'react';
+import { useSyncExternalStore, type Ref } from 'react';
+import type { EdgeEnd } from 'strategl/layout';
+import type { PerfMonitor } from './perf-monitor.js';
+import type { WorkbenchSession } from './session.js';
 import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
+
+function endpoint({ entityId, portId }: EdgeEnd) {
+  return portId ? entityId + '.' + portId : entityId;
+}
+
+function EdgeControls({ session, monitor }: { session: WorkbenchSession; monitor: PerfMonitor }) {
+  const highlight = useSyncExternalStore(
+    monitor.subscribe,
+    () => monitor.snapshot().frame?.edgeHighlight ?? null,
+  );
+  const edges = session.scene.edges;
+  const current = edges.find((edge) => edge.id === highlight?.edgeId);
+  return (
+    <fieldset>
+      <legend>Highlight edge</legend>
+      <div className="choices">
+        <button aria-pressed={!current} onClick={() => session.engine.highlightEdge(null)}>
+          Off
+        </button>
+        {edges.map(({ id }) => (
+          <button
+            key={id}
+            aria-pressed={current?.id === id}
+            onClick={() => session.engine.highlightEdge(id)}
+          >
+            {id}
+          </button>
+        ))}
+      </div>
+      <p role="status">
+        {current && highlight
+          ? `${current.id} · ${endpoint(current.source)} → ${endpoint(current.target)} · ${highlight.status}`
+          : 'Choose an edge to trace its route.'}
+      </p>
+    </fieldset>
+  );
+}
 
 export function Controls({
   settings,
+  session,
+  monitor,
   onChange,
   onRun,
   download,
@@ -11,6 +53,8 @@ export function Controls({
   ready,
 }: {
   settings: Settings;
+  session: WorkbenchSession | null;
+  monitor: PerfMonitor;
   onChange: (patch: Partial<Settings>) => void;
   runButton: Ref<HTMLButtonElement>;
   ready: boolean;
@@ -36,6 +80,9 @@ export function Controls({
             ))}
           </select>
         </label>
+        {settings.scene === 'shared-corridors' && session && (
+          <EdgeControls session={session} monitor={monitor} />
+        )}
         <dl className="pack-name">
           <dt>World pack</dt>
           <dd>Prisms</dd>

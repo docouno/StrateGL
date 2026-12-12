@@ -37,7 +37,7 @@ engine.patchAttribute('n0', 'metric', 1);
 
 Pass a positive safe integer on each installation, for example `engine.setScene(snapshot, { lod: { maxInstances: 32_000 } })`. The engine copies the limit. Updating the limit or container accents on the same snapshot keeps the last successful expansion order, selection and focus intent. A different snapshot or switching between adaptive and direct rendering resets expansion history and pending focus restoration. Omitting `lod` selects [direct rendering](engine.md#retained-data-and-diagnostics).
 
-Use the integer grid produced by [layoutGraph](graph-layout.md) with a single root. Direct objects start at ground level. Their footprints and child primaries must fit their parent with disjoint interiors. Logical parents and spatial hosts must agree. Empty regions, unary chains and edges without routes are valid. Invalid limits, unsupported layouts, explicit corridors and routed edges throw before replacing the current scene.
+Use the integer grid produced by [layoutGraph](graph-layout.md) with a single root. Direct objects start at ground level. Their footprints and child primaries must fit their parent with disjoint interiors. Logical parents and spatial hosts must agree. Empty regions, unary chains and edges without routes are valid. Invalid limits, unsupported layouts, explicit corridors and static edge paths throw before replacing the current scene.
 
 ## Choosing detail
 
@@ -67,9 +67,11 @@ Installing a scene or pack, changing projection, losing the graphics context or 
 
 ## Budget and recovery
 
-The limit counts actual main-view instance rows, including complete intersecting pages, ground, outlines, supports, peaks, assemblies, Full decorations and selection or focus contours. Remaining capacity admits whole optional layers in order of hover, guides and diagnostic marks. Specimen windows have separate submissions. Changing a selection or a peak can change the price at the same zoom.
+The limit counts actual main-view instance rows, including complete intersecting pages, ground, outlines, supports, peaks, assemblies, Full decorations and selection or focus contours. Remaining capacity admits whole optional layers in order of the requested edge, hover, guides and diagnostic marks. Specimen windows have separate submissions. Changing a selection or a peak can change the price at the same zoom.
 
 The engine reprices both sides before drawing, including space for selection and the visible representative of the original focus on each. Hover and diagnostics apply only to the active side. Guides appear on both sides when they fit on both. If a needed old view becomes too expensive, the latest complete choice replaces it immediately. Use [frame statistics](engine.md#retained-data-and-diagnostics) to distinguish the total from each side's cost.
+
+A [requested edge](engine.md#highlight-one-edge) needs both endpoints in the active view. A node or landmark must be visible in a Coarse or Full part. A promoted peak alone is insufficient. A container needs its own visible open, Coarse or Full primary. The route has no influence on detail selection. Each chunk section costs one instance, including sections clipped by the viewport. A transition charges the active side once and draws the line after mixing. For example, with 31 mandatory rows and nine sections, a cap of 40 shows the line and 39 omits it entirely.
 
 When even the root costs too much, the main view clears. `engine.getStats().requiredInstances` gives the minimum for the current pose and mandatory highlights. The backend remains ready and the frame loop can idle. No object or background can be activated in this state. Move the camera, increase the limit with `setScene`, or press Escape to cancel pending focus and its contour. A successful view at exactly the minimum is supported.
 

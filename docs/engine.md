@@ -31,6 +31,36 @@ The mount creates one focusable surface, a canvas and a virtual ARIA tree. It re
 
 Pass `lod: { maxInstances: 32_000 }` on mount or in the second argument to `setScene` to enable [adaptive detail](spatial-summaries.md) for a grid layout. Theme, projection and pack changes keep the limit. The limit covers each complete main view across all passes. An [interrupted transition](spatial-summaries.md#interrupting-a-transition) can submit two such views in a frame. Invalid limits and unsupported layouts throw before replacing the displayed scene.
 
+## Highlight one edge
+
+Provide the [grid layout](graph-layout.md#route-one-edge) alongside its packed snapshot to enable routing. The engine builds its index once at installation. The same API works with direct rendering and adaptive detail.
+
+```js
+import { mount } from 'strategl';
+import { layoutGraph, packScene } from 'strategl/layout';
+
+const layout = layoutGraph(graph);
+const engine = mount(host, {
+  scene: packScene(layout.scene),
+  routing: layout,
+  lod: { maxInstances: 32_000 },
+});
+engine.highlightEdge('cross');
+```
+
+Use a known edge ID from the installed graph. Requesting the same ID again does nothing. Pass `null` to clear the request. Setting an unknown ID or requesting an edge without routing throws synchronously and preserves any previous request. The last request before a frame wins. A successful `setScene` clears the request even for the same snapshot. Supply `routing` again for the new installation. A mismatch in origins, hierarchy, geometry, ports or edge identities and directions fails before replacement. Scalar attribute edits, camera changes, themes and `setWorldPack` preserve the request.
+
+Read `engine.getStats().edgeHighlight` after a successful frame. It is `null` before the first frame and for a frame with no request. Otherwise it reports `{ edgeId, status }` for that frame.
+
+| Status | Meaning |
+| --- | --- |
+| `blocked` | No valid route. Any previous line has been removed. |
+| `hidden` | An endpoint is offscreen, unavailable or still summarized in the active view. |
+| `budget` | Both ends are revealed but the whole line cannot fit after mandatory content. |
+| `shown` | The active view admits every section. Normal viewport clipping still applies. |
+
+A hidden or over-budget path reappears automatically once eligible. The line uses the palette accent at 3 CSS pixels and overlays occluding volumes. It leaves camera, focus, selection and picking unchanged. The engine retains only the current route's pages and reuses them on camera movement. Changing the ID may upload those pages. It leaves scene geometry and attributes intact. Context loss keeps the last successful statistics until the next successful draw. Check `state` before interpreting them.
+
 ## Camera and interaction
 
 `panBy` and `zoomAt` use local CSS pixels, as does `project`. `flyTo` takes a world center and a zoom. `fitBounds` frames world bounds and `flyToEntity` frames an ID from the current scene. Both wait for a confirmed CSS border box with enough room. If the surface size is changing, the next confirmed size determines the fit. The runtime measures the resolved layout size before visual transforms. Place decorative borders and padding on the host. The reduced-motion preference follows the window by default. Use `setReducedMotion(true)`, `false`, or `'system'` to choose another policy. The preference applies to camera flights and adaptive detail. With motion enabled, even a zero-duration camera move can start a detail transition. Enabling reduced motion during a transition presents the current destination on the next frame. Re-enabling motion affects future changes.

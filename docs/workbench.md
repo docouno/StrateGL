@@ -12,6 +12,12 @@ Expand **Performance and state** to compare the last presented detail, exact vis
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
+## Shared corridors
+
+Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select an object. Under **Highlight edge**, choose **A** to follow `tower.west` through the common corridor to `hall.west`. Switch to **B** for the corner entrance `depot.corner`. The two lines share a stretch across the chunk boundary at v = 16. The old branch disappears and the camera and selection stay put. Try both Plan and Isometric.
+
+Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. The control reports [the last presented frame](engine.md#highlight-one-edge). The choice is local to this scene installation.
+
 ## Selectable spatial summaries
 
 Open `/?scene=lod-regions&mode=plan&motion=allow&debug=none` with Prisms. Reverse a zoom before and after the midpoint. Watch the active side and submitted rows in **Performance and state**. A blend can exceed 154 rows in total while each view stays within the limit. Once settled the HUD returns to **IDLE 0 FPS**. Choose **Reduce** under **Reduced motion** for immediate changes or load `/?scene=lod-regions&mode=plan&motion=reduce`.
@@ -36,7 +42,7 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `shared-corridors`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `mode` | `isometric`, `plan` | `isometric` |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |

@@ -9,6 +9,7 @@ import {
   buildFlatScene,
   layoutGraph,
   packScene,
+  type GraphLayout,
   type Landmark,
   type Node,
   type PlacedScene,
@@ -53,7 +54,53 @@ function multiFootprint(): PlacedScene {
   };
 }
 
-export function buildPreset(scene: ScenePreset): PlacedScene {
+function sharedCorridors(): GraphLayout {
+  const source = { entityId: 'tower', portId: 'west' };
+  return layoutGraph(
+    {
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'upper', parentId: 'root' },
+        { id: 'lower', parentId: 'root' },
+      ],
+      nodes: [
+        { id: 'block', containerId: 'upper', footprint: [6, 4], heightEnvelope: 2 },
+        { id: 'court', containerId: 'upper', footprint: [4, 4] },
+        {
+          id: 'tower',
+          containerId: 'upper',
+          footprint: [4, 3],
+          heightEnvelope: 4,
+          attributes: { metric: 1 },
+          ports: [{ id: 'west', side: 'uMin', u: 0, v: 1.5, z: 0 }],
+        },
+        { id: 'annex', containerId: 'upper', footprint: [4, 3] },
+        { id: 'gate', containerId: 'lower', footprint: [4, 2] },
+        {
+          id: 'hall',
+          containerId: 'lower',
+          footprint: [2, 2],
+          ports: [{ id: 'west', side: 'uMin', u: 0, v: 1, z: 0 }],
+        },
+        {
+          id: 'depot',
+          containerId: 'lower',
+          footprint: [2, 2],
+          ports: [{ id: 'corner', side: 'uMax', u: 2, v: 0, z: 0 }],
+        },
+      ],
+      landmarks: [],
+      edges: [
+        { id: 'A', directed: true, source, target: { entityId: 'hall', portId: 'west' } },
+        { id: 'B', directed: true, source, target: { entityId: 'depot', portId: 'corner' } },
+        { id: 'Blocked', directed: true, source: { entityId: 'root' }, target: source },
+      ],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+}
+
+export function buildPreset(scene: Exclude<ScenePreset, 'shared-corridors'>): PlacedScene {
   const preset = lodPresets[scene];
   if (preset) {
     return layoutGraph(preset.graph()).scene;
@@ -97,7 +144,19 @@ export function buildPreset(scene: ScenePreset): PlacedScene {
   });
 }
 
-export function preparePreset(scene: ScenePreset) {
+export function preparePreset(scene: ScenePreset): {
+  placed: PlacedScene;
+  snapshot: SceneSnapshot;
+  options: SceneOptions;
+} {
+  if (scene === 'shared-corridors') {
+    const routing = sharedCorridors();
+    return {
+      placed: routing.scene,
+      snapshot: packScene(routing.scene),
+      options: { routing, lod: { maxInstances: 512 } },
+    };
+  }
   const placed = buildPreset(scene);
   const preset = lodPresets[scene];
   const options: SceneOptions = preset ? { lod: { maxInstances: preset.maxInstances } } : {};

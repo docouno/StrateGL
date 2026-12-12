@@ -12,6 +12,7 @@ interface AppTrace {
   states: RenderBackendState[];
   scene: Scene | null;
   sceneChanges: number;
+  selectionChanges: number;
   lastHit: {
     source: string;
     kind: string;
@@ -42,6 +43,7 @@ function observeApp(): void {
     states: [],
     scene: null,
     sceneChanges: 0,
+    selectionChanges: 0,
     lastHit: null,
     previews: [],
     contexts: new Set(),
@@ -70,6 +72,7 @@ function observeApp(): void {
         trace.previews = event.views;
         break;
       case 'selection': {
+        trace.selectionChanges++;
         const { source, hit } = event.event;
         trace.lastHit =
           hit && hit.kind !== 'background'

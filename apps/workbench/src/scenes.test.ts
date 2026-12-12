@@ -1,4 +1,5 @@
 import { compileWorldPack, Prisms } from 'strategl';
+import { createEdgeRouter } from 'strategl/layout';
 import { expect, it, vi } from 'vitest';
 import { buildPreset, fitScene, preparePreset, specimenTargets } from './scenes';
 
@@ -52,6 +53,29 @@ it('enables local detail over the entire nested grid and keeps all 36 rows resid
     ['n12', 3],
   ]);
   expect([...specimenTargets(placed).values()]).toEqual(['n0', 'n1']);
+});
+
+it('retains the routed layout and leaves its adaptive snapshot free of static paths', () => {
+  const { placed, snapshot, options } = preparePreset('shared-corridors');
+  expect(options.routing?.scene).toBe(placed);
+  expect(options.lod).toEqual({ maxInstances: 512 });
+  expect(placed.routes).toEqual([]);
+  expect(snapshot.edgeSpans.startU).toHaveLength(0);
+  expect(snapshot.edges.map(({ id }) => id)).toEqual(['A', 'B', 'Blocked']);
+  const router = createEdgeRouter(options.routing!);
+  for (const id of ['A', 'B']) {
+    const result = router.route(id);
+    expect(result.status).toBe('routed');
+    if (result.status === 'routed') {
+      expect(result.route.points).toEqual(
+        expect.arrayContaining([
+          { u: 0.5, v: 1.5 },
+          { u: 0.5, v: 20.5 },
+        ]),
+      );
+    }
+  }
+  expect(router.route('Blocked').status).toBe('blocked');
 });
 
 it('translates all placed geometry and fits the physical bounds of the active preset', () => {

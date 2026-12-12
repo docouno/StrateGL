@@ -18,6 +18,7 @@ function setup() {
     visibleInstances: 100,
     submittedInstances: 150,
     detailTransition: null,
+    edgeHighlight: null,
     requiredInstances: null,
     deferredExpansions: 0,
     dpr: 1,
@@ -39,11 +40,13 @@ function setup() {
     maxInstances: number | null = null,
     requiredInstances: number | null = null,
     detailTransition: EngineStats['detailTransition'] = null,
+    edgeHighlight: EngineStats['edgeHighlight'] = null,
   ) {
     current = {
       ...current,
       requiredInstances,
       detailTransition,
+      edgeHighlight,
       detail: requiredInstances === null ? stats.detail : 'empty',
       visibleInstances: requiredInstances === null ? stats.visibleInstances : 0,
       submittedInstances: detailTransition
@@ -189,6 +192,24 @@ it('shows per-view costs and ownership changes inside one HUD sampling interval'
   expect(screen.queryByText('View B (active)')).toBeNull();
   expect(metric('Submitted instances')).toBe('150');
   hud.unmount();
+  monitor.detach();
+});
+
+it('publishes route and visibility changes between performance samples', async () => {
+  const { monitor, frame } = setup();
+  await frame(10, null, false);
+  await frame(26, 16, false);
+  let time = 26;
+  for (const edgeHighlight of [
+    { edgeId: 'A', status: 'shown' },
+    { edgeId: 'B', status: 'shown' },
+    { edgeId: 'B', status: 'hidden' },
+    null,
+  ] as const) {
+    time += 16;
+    await frame(time, 16, false, 512, null, null, edgeHighlight);
+    expect(monitor.snapshot().frame?.edgeHighlight).toEqual(edgeHighlight);
+  }
   monitor.detach();
 });
 
