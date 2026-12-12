@@ -10,7 +10,7 @@ make exec command='node packages/strategl/examples/route-quality.mjs'
 make exec command='node packages/strategl/examples/route-cost.mjs'
 ```
 
-The three Node commands print JSON Lines. We measured the router built on `dc79884` with Node 24.22.1 on Linux x86-64 (kernel 7.0.0-42) under an eight-CPU quota and a 16 GiB limit.
+The three Node commands print JSON Lines. We measured the routing changes on top of `dc79884` with Node 24.22.1 on Linux x86-64 (kernel 7.0.0-42). The host shared an eight-CPU quota and a 16 GiB limit with other workloads.
 
 ## Route lengths and segments
 
@@ -44,7 +44,7 @@ The probe checks both endpoints, then hashes the ordered points of every route a
 
 ## Cost of one request
 
-Each row runs in a fresh Node process, sequentially. Every graph has a node in each of two leaves and opposite directed edges between them.
+The tables report the first of two runs. Each row runs in a fresh Node process, sequentially. Every graph has a node in each of two leaves and opposite directed edges between them.
 
 - **Depth** counts levels on each side below the common root. Each non-root branch has an empty side leaf. The unary case replaces those forks with wrappers of identical size. Links count the two physical chains up to the common ancestor. The zero column counts links with coincident portals.
 - **Unrelated** keeps those leaves under a fixed common parent and adds a separate subtree with the stated number of nodes and ring edges. The probe checks identical route points after removing the common translation.
@@ -54,21 +54,21 @@ Input creation, layout, router construction and first request are single elapsed
 
 | Series | Links / zero | Points | Batch | Input ms | Layout ms | Router ms | First ms | Warm median / p95 µs | Read µs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| depth 1 | 2 / 0 | 8 | 512 | 0.19 | 1.94 | 1.32 | 0.60 | 1.27 / 1.70 | 0.032 |
-| depth 8 | 16 / 0 | 38 | 64 | 0.18 | 5.14 | 3.20 | 1.10 | 6.08 / 10.83 | 0.086 |
-| depth 64 | 128 / 0 | 262 | 8 | 0.39 | 7.25 | 3.69 | 1.64 | 37.75 / 73.10 | 0.492 |
-| depth 512 | 1,024 / 0 | 2,054 | 8 | 1.61 | 47.35 | 52.65 | 16.49 | 344.13 / 1094.77 | 3.505 |
-| unary 20,000 | 40,000 / 39,998 | 8 | 4 | 17.26 | 130.07 | 217.37 | 2.03 | 134.08 / 181.01 | 0.210 |
-| unrelated 0 | 2 / 0 | 10 | 512 | 0.21 | 2.03 | 1.41 | 0.67 | 1.54 / 2.25 | 0.036 |
-| unrelated 1,000 | 2 / 0 | 10 | 512 | 1.96 | 17.12 | 8.87 | 0.77 | 1.79 / 2.42 | 0.054 |
-| unrelated 10,000 | 2 / 0 | 10 | 512 | 9.05 | 66.15 | 32.94 | 0.85 | 1.41 / 1.82 | 0.035 |
-| unrelated 100,000 | 2 / 0 | 10 | 512 | 62.55 | 494.90 | 296.92 | 0.89 | 1.72 / 4.71 | 0.035 |
-| siblings 100,000 | 2 / 0 | 8 | 512 | 29.99 | 355.76 | 751.24 | 0.79 | 1.13 / 1.66 | 0.032 |
-| degree 100,000 | 2 / 0 | 8 | 512 | 39.88 | 72.84 | 133.19 | 0.88 | 1.56 / 4.42 | 0.053 |
+| depth 1 | 2 / 0 | 8 | 512 | 0.17 | 1.96 | 2.07 | 0.74 | 1.30 / 1.89 | 0.032 |
+| depth 8 | 16 / 0 | 38 | 64 | 0.20 | 3.49 | 3.95 | 1.02 | 5.90 / 10.38 | 0.089 |
+| depth 64 | 128 / 0 | 262 | 8 | 0.62 | 10.33 | 3.86 | 3.50 | 44.85 / 87.05 | 0.762 |
+| depth 512 | 1,024 / 0 | 2,054 | 8 | 1.71 | 16.68 | 15.00 | 4.90 | 292.96 / 406.89 | 3.682 |
+| unary 20,000 | 40,000 / 39,998 | 8 | 4 | 13.13 | 101.11 | 130.83 | 2.99 | 224.57 / 277.47 | 0.251 |
+| unrelated 0 | 2 / 0 | 10 | 512 | 0.16 | 2.06 | 1.32 | 0.70 | 1.59 / 2.00 | 0.056 |
+| unrelated 1,000 | 2 / 0 | 10 | 512 | 1.68 | 15.26 | 6.06 | 0.66 | 1.53 / 1.92 | 0.035 |
+| unrelated 10,000 | 2 / 0 | 10 | 512 | 12.07 | 76.11 | 36.27 | 0.82 | 1.53 / 2.23 | 0.059 |
+| unrelated 100,000 | 2 / 0 | 10 | 512 | 51.37 | 487.69 | 376.41 | 1.01 | 1.98 / 5.56 | 0.087 |
+| siblings 100,000 | 2 / 0 | 8 | 512 | 36.81 | 487.63 | 1108.57 | 36.92 | 1.15 / 1.90 | 0.060 |
+| degree 100,000 | 2 / 0 | 8 | 512 | 47.60 | 66.09 | 139.48 | 1.12 | 1.15 / 2.43 | 0.032 |
 
-Increasing depth increases both the number of links traversed and the result size. Unary wrappers still cost a visit even when the path stays at eight points. Adding 100,000 unrelated nodes and edges increases setup cost while preserving all ten points. Across two runs the median for the unrelated series ranged from 1.53 to 2.35 µs. At depth 512 the second run measured 311.78 µs median and 491.43 µs p95. The independent [index access test](../packages/strategl/test/route-index.test.ts) checks which records are read.
+Increasing depth increases both the number of links traversed and the result size. Unary wrappers still cost a visit even when the path stays at eight points. Adding 100,000 unrelated nodes and edges increases setup cost while preserving all ten points. Across two runs the median for the unrelated series ranged from 1.53 to 1.98 µs. At depth 512 the second run measured 287.94 µs median and 553.67 µs p95. The independent [index access test](../packages/strategl/test/route-index.test.ts) checks which records are read.
 
-A cold sample includes JIT, allocation and scheduling effects. Across both runs of the unrelated series the first request took 0.71–1.21 ms. At depth 512 the first request took 30.07 ms and 5.19 ms respectively. To repeat a single timing cell, run `make exec command='node packages/strategl/examples/route-cost.mjs unrelated 10000'`.
+A cold sample includes JIT, allocation and scheduling effects. Across both runs of the unrelated series the first request took 0.66–2.36 ms. At depth 512 the first request took 4.90 ms in the first run and 9.57 ms in the repeat. With 100,000 siblings the first request varied from 36.92 ms to 0.80 ms while the warm medians were 1.15 and 1.10 µs. To repeat a single timing cell, run `make exec command='node packages/strategl/examples/route-cost.mjs unrelated 10000'`.
 
 ## Memory
 
@@ -76,27 +76,27 @@ A second process repeats each row with explicit garbage collection at the phase 
 
 | Series | Containers | Nodes | Edges | After layout | After router | After warm | Heap change | Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| depth 1 | 3 | 2 | 2 | 4.68 | 4.71 | 4.85 | +0.03 | 62.5 |
-| depth 8 | 31 | 2 | 2 | 4.72 | 4.76 | 4.96 | +0.05 | 63.0 |
-| depth 64 | 255 | 2 | 2 | 4.83 | 4.97 | 5.11 | +0.15 | 62.6 |
-| depth 512 | 2,047 | 2 | 2 | 5.46 | 5.98 | 6.14 | +0.52 | 80.0 |
-| unary 20,000 | 40,001 | 2 | 2 | 15.36 | 23.31 | 23.42 | +7.95 | 181.6 |
-| unrelated 0 | 5 | 2 | 2 | 4.68 | 4.71 | 4.86 | +0.03 | 61.9 |
-| unrelated 1,000 | 5 | 1,002 | 1,002 | 5.69 | 5.69 | 5.82 | -0.00 | 70.3 |
-| unrelated 10,000 | 5 | 10,002 | 10,002 | 10.20 | 13.30 | 13.42 | +3.10 | 110.8 |
-| unrelated 100,000 | 5 | 100,002 | 100,002 | 59.59 | 88.05 | 88.20 | +28.46 | 383.3 |
-| siblings 100,000 | 100,003 | 2 | 2 | 43.37 | 62.25 | 62.38 | +18.88 | 350.0 |
-| degree 100,000 | 3 | 2 | 100,002 | 33.15 | 49.68 | 49.80 | +16.53 | 173.4 |
+| depth 1 | 3 | 2 | 2 | 4.68 | 4.71 | 4.86 | +0.03 | 61.6 |
+| depth 8 | 31 | 2 | 2 | 4.70 | 4.82 | 4.96 | +0.12 | 62.0 |
+| depth 64 | 255 | 2 | 2 | 4.83 | 4.96 | 5.11 | +0.14 | 63.1 |
+| depth 512 | 2,047 | 2 | 2 | 5.45 | 5.98 | 6.15 | +0.53 | 79.1 |
+| unary 20,000 | 40,001 | 2 | 2 | 15.54 | 23.31 | 23.42 | +7.77 | 159.0 |
+| unrelated 0 | 5 | 2 | 2 | 4.68 | 4.71 | 4.86 | +0.03 | 61.6 |
+| unrelated 1,000 | 5 | 1,002 | 1,002 | 5.69 | 5.56 | 5.70 | -0.13 | 69.6 |
+| unrelated 10,000 | 5 | 10,002 | 10,002 | 10.20 | 12.00 | 12.13 | +1.80 | 110.8 |
+| unrelated 100,000 | 5 | 100,002 | 100,002 | 59.59 | 75.08 | 75.23 | +15.48 | 385.9 |
+| siblings 100,000 | 100,003 | 2 | 2 | 43.37 | 62.24 | 62.38 | +18.88 | 349.7 |
+| degree 100,000 | 3 | 2 | 100,002 | 33.15 | 36.71 | 36.84 | +3.56 | 176.5 |
 
-Small heap differences can even be negative as the collector frees earlier allocations. The second run gave +15.49 MiB at 100,000 unrelated nodes and +3.56 MiB for 100,000 parallel edges. The standalone router retains JavaScript records and maps and borrows immutable layout edges. A mounted engine captures validated endpoints so subsequent frames cannot call application getters. This probe excludes the mounted engine's memory. The routing index has no numeric buffers for links or results. For 100,000 unrelated nodes, process array buffers stayed at 137,499 bytes after collection across layout, router and query samples in the first run. In the repeat, 800,000 bytes were released between layout and router samples. The separate ADR experiment serialized 279,264 bytes for the original graph and 29,552 bytes for the aligned graph.
+Small heap differences are sensitive to collection of earlier allocations. The second run gave +15.49 MiB at 100,000 unrelated nodes and +3.56 MiB for 100,000 parallel edges. The standalone router retains JavaScript records and maps and borrows immutable layout edges. A mounted engine captures validated endpoints so subsequent frames cannot call application getters for routing. This probe excludes the mounted engine's memory. The routing index has no numeric buffers for links or results. For 100,000 unrelated nodes the process reported 1,037,499, 137,499, 137,499 bytes in array buffers after collection at layout, router and warm phases respectively. The repeat gave 137,499 bytes at all three phases. The separate ADR experiment serialized 279,264 bytes for the original graph and 29,552 bytes for the aligned graph.
 
 The JSON reports all phase samples for both runs. For example, the timing run with 100,000 unrelated nodes gave the following process readings. Array buffers are included in external memory. RSS includes heap and native allocations. These columns overlap and sampling can miss transient allocations.
 
 | Phase | Heap used MiB | External bytes | Array buffer bytes | RSS MiB |
 |---|---:|---:|---:|---:|
-| base | 5.14 | 2,173,590 | 229,759 | 48.68 |
-| input | 34.15 | 2,144,421 | 137,535 | 102.68 |
-| layout | 159.78 | 3,444,385 | 1,437,499 | 312.75 |
-| router | 193.88 | 3,444,385 | 1,437,499 | 371.00 |
-| first | 193.91 | 3,444,385 | 1,437,499 | 371.00 |
-| warm | 150.34 | 3,444,385 | 137,499 | 345.23 |
+| base | 5.14 | 2,173,629 | 229,798 | 48.69 |
+| input | 34.12 | 2,144,421 | 137,535 | 102.58 |
+| layout | 167.89 | 3,444,385 | 1,437,499 | 313.47 |
+| router | 118.02 | 3,444,385 | 137,499 | 346.09 |
+| first | 118.05 | 3,444,385 | 137,499 | 346.09 |
+| warm | 118.44 | 2,144,385 | 137,499 | 348.59 |
