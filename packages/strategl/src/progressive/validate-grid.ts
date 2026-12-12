@@ -1,4 +1,5 @@
 import { check, isAttachedArrayBuffer, isTypedArray } from '../guards.js';
+import { SLOT_PITCH } from '../layout/shelves.js';
 import type { SummaryRegion } from '../layout/summary.js';
 import { cellStats, CELL_WIDTH, gridHeight, RUN_STRIDE } from '../layout/summary-grid.js';
 import { objectAt, type GraphObjects, type Heights } from './heights.js';
@@ -7,6 +8,8 @@ interface Membership {
   rankAt(ordinal: number, u: number, v: number, spanU: number, spanV: number): number;
   /** A root overview carries unordered member ranks, not final addresses. */
   readonly unordered: boolean;
+  /** Previous delivery, only when checking the final root. */
+  readonly acceptedMembers?: Uint32Array;
 }
 
 /** Decode the occupied rectangles independently of the index. One byte
@@ -20,6 +23,11 @@ export function* validateGrid(
   const { fragment, cells, peak } = region;
   const { spanU: width, spanV: depth } = fragment;
   const stride = Math.ceil(width / CELL_WIDTH);
+  const flat = region.kind === 'primary' && input.containers.length === 1;
+  const unitGrid = flat && region.occupiedArea === region.count;
+  const columns = (width - 1) / SLOT_PITCH;
+  const { acceptedMembers } = membership;
+  const allowed = acceptedMembers && new Uint8Array(heights.values.length);
   check(
     Array.isArray(region.cells) && cells.length <= stride * Math.ceil(depth / CELL_WIDTH),
     'Invalid summary grid',
@@ -27,10 +35,15 @@ export function* validateGrid(
   const indices = new Map<number, number>();
   let last = -1;
   for (let i = 0; i < cells.length; i++) {
+    if (i && !(i % 2048)) {
+      yield;
+    }
     const { u, v, spanU, spanV, occupiedArea, density } = cells[i]!;
     const key = (v / CELL_WIDTH) * stride + u / CELL_WIDTH;
     check(
-      u >= 0 &&
+      Number.isSafeInteger(u) &&
+        Number.isSafeInteger(v) &&
+        u >= 0 &&
         v >= 0 &&
         u % CELL_WIDTH === 0 &&
         v % CELL_WIDTH === 0 &&
@@ -49,24 +62,35 @@ export function* validateGrid(
   }
   const masks = new Uint8Array(cells.length * CELL_WIDTH);
   const areas = new Uint8Array(cells.length);
+  // The root includes all objects. Test their one-unit lanes against
+  // earlier footprints, but record only the occupied area.
+  const lane = region.parent === -1 && !unitGrid ? 1 : 0;
   function cover(u: number, v: number, w: number, h: number): void {
     const endU = u + w,
       endV = v + h;
-    for (let y = Math.floor(v / CELL_WIDTH); y * CELL_WIDTH < endV; y++) {
-      for (let x = Math.floor(u / CELL_WIDTH); x * CELL_WIDTH < endU; x++) {
+    for (let y = Math.floor((v - lane) / CELL_WIDTH); y * CELL_WIDTH < endV + lane; y++) {
+      for (let x = Math.floor((u - lane) / CELL_WIDTH); x * CELL_WIDTH < endU + lane; x++) {
         const index = indices.get(y * stride + x);
-        check(index !== undefined, 'Missing summary support');
         const left = x * CELL_WIDTH,
           top = y * CELL_WIDTH;
         const lo = Math.max(0, u - left),
-          hi = Math.min(CELL_WIDTH, endU - left);
-        const mask = (1 << hi) - (1 << lo);
-        for (let i = Math.max(v - top, 0); i < Math.min(CELL_WIDTH, endV - top); i++) {
-          const at = index * CELL_WIDTH + i;
-          check(!(masks[at]! & mask), 'Overlapping summary support');
-          masks[at]! |= mask;
-          areas[index]! += hi - lo;
+          hi = Math.min(CELL_WIDTH, endU - left),
+          from = Math.max(0, v - top),
+          to = Math.min(CELL_WIDTH, endV - top);
+        if (index === undefined) {
+          check(lo === hi || from === to, 'Missing summary support');
+          continue;
         }
+        const mask = (1 << hi) - (1 << lo);
+        const clearance = (1 << (hi + lane)) - (1 << Math.max(0, lo - lane));
+        for (let i = Math.max(0, from - lane); i < Math.min(CELL_WIDTH, to + lane); i++) {
+          const at = index * CELL_WIDTH + i;
+          check(!(masks[at]! & clearance), 'Overlapping summary support or lane');
+          if (i >= from && i < to) {
+            masks[at]! |= mask;
+          }
+        }
+        areas[index]! += (hi - lo) * (to - from);
       }
     }
   }
@@ -81,7 +105,7 @@ export function* validateGrid(
     shapes.set(key, (shapes.get(key) ?? 0) + delta);
   }
   for (let i = 0; i < cells.length; i++) {
-    if (i && !(i % 256)) {
+    if (i && !(i % 64)) {
       yield;
     }
     const cell = cells[i]!;
@@ -107,6 +131,11 @@ export function* validateGrid(
     let winner = false;
     values.length = 0;
     shapes.clear();
+    if (allowed && acceptedMembers) {
+      for (let j = 0; j < count; j++) {
+        allowed[acceptedMembers[ordinal + j]!] = 1;
+      }
+    }
     for (let j = 0; j < runs.length; j += RUN_STRIDE) {
       const start = runs[j]!,
         v = runs[j + 1]!,
@@ -114,26 +143,39 @@ export function* validateGrid(
         h = runs[j + 3]!,
         step = runs[j + 4]!,
         copies = runs[j + 5]!;
+      const fixedPitch = flat && w === 1 && h === 1;
       check(
         Number.isSafeInteger(copies) &&
           copies > 0 &&
           copies + values.length <= count &&
           Number.isSafeInteger(step) &&
-          (copies === 1 ? step === 0 : step >= w) &&
+          (copies === 1 ? step === 0 : fixedPitch ? step === SLOT_PITCH : step > w) &&
           Number.isSafeInteger(start) &&
           Number.isSafeInteger(v) &&
-          start >= 0 &&
-          v >= 0 &&
+          start > 0 &&
+          v > 0 &&
           Number.isSafeInteger(w) &&
           Number.isSafeInteger(h) &&
           w > 0 &&
           h > 0 &&
-          start + (copies - 1) * step + w <= width &&
-          v + h <= depth,
+          start + (copies - 1) * step + w < width &&
+          v + h < depth,
         'Invalid summary run',
       );
       for (let n = 0; n < copies; n++) {
         const u = start + n * step;
+        if (unitGrid) {
+          const column = (u - 1) / SLOT_PITCH;
+          const row = (v - 1) / SLOT_PITCH;
+          const slot = row * columns + (row % 2 ? columns - column - 1 : column);
+          check(
+            Number.isInteger(columns) &&
+              Number.isInteger(column) &&
+              Number.isInteger(row) &&
+              slot < region.count,
+            'Invalid unit slot',
+          );
+        }
         check(
           (v > previousV || (v === previousV && u > previousU)) &&
             Math.floor((u + w / 2) / CELL_WIDTH) * CELL_WIDTH === cell.u &&
@@ -150,6 +192,10 @@ export function* validateGrid(
         const worldU = fragment.u + u,
           worldV = fragment.v + v;
         const rank = membership.rankAt(ordinal++, worldU, worldV, w, h);
+        if (allowed) {
+          check(allowed[rank] === 1, 'Graph cell membership changed');
+          allowed[rank] = 0;
+        }
         const { heightEnvelope = 1, footprint } = objectAt(input, rank);
         maximum = Math.max(maximum, Math.fround(heightEnvelope));
         if (membership.unordered && (w !== 1 || h !== 1)) {

@@ -2,6 +2,7 @@ import { check } from '../guards.js';
 import type { Box } from './graph.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
 import type { SummaryPeak } from './summary.js';
+import { sortSummary } from './summary-sort.js';
 
 export const CELL_WIDTH = 8;
 export const RUN_STRIDE = 6;
@@ -93,39 +94,58 @@ function prefix(tree: Int32Array, end: number): number {
 }
 
 /** Sweep half-open rectangles in O(n log n), independent of empty space and aspect ratio. */
-function areDisjoint(boxes: readonly Box[]): boolean {
-  if (boxes.length < 2) {
-    return true;
+export function* checkDisjoint(rows: readonly Box[], children: readonly Box[]): Generator<void> {
+  if (rows.length + children.length < 2) {
+    return;
   }
-  const cuts = new Set<number>();
-  const edges = [];
-  for (const { u, v, spanU, spanV } of boxes) {
-    const end = v + spanV;
-    cuts.add(v);
-    cuts.add(end);
-    edges.push({ u, v, end, delta: 1 }, { u: u + spanU, v, end, delta: -1 });
+  const cuts: number[] = [];
+  const rank = new Map<number, number>();
+  function cut(v: number): void {
+    if (!rank.has(v)) {
+      rank.set(v, 0);
+      cuts.push(v);
+    }
   }
-  const rank = new Map([...cuts].sort((a, b) => a - b).map((v, i) => [v, i]));
+  const edges = new Array<{ u: number; v: number; end: number; delta: number }>(
+    (rows.length + children.length) * 2,
+  );
+  let at = 0;
+  for (const boxes of [rows, children]) {
+    for (const { u, v, spanU, spanV } of boxes) {
+      const end = v + spanV;
+      cut(v);
+      cut(end);
+      edges[at++] = { u, v, end, delta: 1 };
+      edges[at++] = { u: u + spanU, v, end, delta: -1 };
+      if (at % 2048 === 0) {
+        yield;
+      }
+    }
+  }
+  const ordered = yield* sortSummary(cuts, (a, b) => a - b);
+  for (let i = 0; i < ordered.length; i++) {
+    if (i && i % 2048 === 0) {
+      yield;
+    }
+    rank.set(ordered[i]!, i);
+  }
   const starts = new Int32Array(rank.size + 1);
   const ends = new Int32Array(rank.size + 1);
-  edges.sort((a, b) => a.u - b.u || a.delta - b.delta);
-  for (const { v, end, delta } of edges) {
+  const events = yield* sortSummary(edges, (a, b) => a.u - b.u || a.delta - b.delta);
+  for (let i = 0; i < events.length; i++) {
+    if (i && i % 2048 === 0) {
+      yield;
+    }
+    const { v, end, delta } = events[i]!;
     const lo = rank.get(v)!;
     const hi = rank.get(end)!;
     if (delta > 0) {
       // Active intervals starting before hi, less those already ending at or before lo.
-      if (prefix(starts, hi) !== prefix(ends, lo + 1)) {
-        return false;
-      }
+      check(prefix(starts, hi) === prefix(ends, lo + 1), 'Overlapping summary geometry');
     }
     add(starts, lo, delta);
     add(ends, hi, delta);
   }
-  return true;
-}
-
-export function checkDisjoint(boxes: readonly Box[]): void {
-  check(areDisjoint(boxes), 'Overlapping summary geometry');
 }
 
 interface CellDraft<T> extends Box {
@@ -231,9 +251,10 @@ export function cellStats(geometry: Support, values: number[], peakOffset: numbe
 
 export function createGrid<T>(fragment: PackedFragment): {
   cover(box: Box): CellDraft<T>;
-  ordered(): CellDraft<T>[];
+  ordered(): Generator<void, CellDraft<T>[]>;
 } {
   const drafts = new Map<number, CellDraft<T>>();
+  const cells: CellDraft<T>[] = [];
   const columns = Math.ceil(fragment.spanU / CELL_WIDTH);
   function cell(x: number, y: number): CellDraft<T> {
     const key = y * columns + x;
@@ -250,6 +271,7 @@ export function createGrid<T>(fragment: PackedFragment): {
         group: [],
       };
       drafts.set(key, entry);
+      cells.push(entry);
     }
     return entry;
   }
@@ -272,18 +294,20 @@ export function createGrid<T>(fragment: PackedFragment): {
       Math.floor((dv + spanV / 2) / CELL_WIDTH),
     );
   }
-  return { cover, ordered: () => [...drafts.values()].sort((a, b) => a.v - b.v || a.u - b.u) };
+  return { cover, ordered: () => sortSummary(cells, (a, b) => a.v - b.v || a.u - b.u) };
 }
 
 export function* buildGrid(
   fragment: PackedFragment,
   members: readonly GridMember[],
+  start: number,
+  end: number,
   peak: SummaryPeak | null,
   shared: Map<GridMember, SharedCell>,
 ): Generator<void, { groups: GridMember[][]; cells: SummaryCell[] }> {
   const grid = createGrid<GridMember>(fragment);
-  for (let i = 0; i < members.length; i++) {
-    if (i && !(i % 2048)) {
+  for (let i = start; i < end; i++) {
+    if (i > start && (i - start) % 1024 === 0) {
       yield;
     }
     const member = members[i]!;
@@ -291,7 +315,7 @@ export function* buildGrid(
   }
   const groups: GridMember[][] = [];
   const cells: SummaryCell[] = [];
-  for (const draft of grid.ordered()) {
+  for (const draft of yield* grid.ordered()) {
     if (cells.length && !(cells.length % 256)) {
       yield;
     }

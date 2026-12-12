@@ -1,6 +1,6 @@
 import { mount, type GraphState, type RenderBackendState } from 'strategl';
 import { observeFrame, observeScene } from './observations.js';
-import { fitScene, prepareSource } from './scenes.js';
+import { fitScene, prepareSource, type SpecimenSource } from './scenes.js';
 import type { Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
 
@@ -99,8 +99,8 @@ export function openSession(
     engine,
     canvas,
     surface,
-    get scene() {
-      return prepared && ('placed' in prepared ? prepared.placed : prepared.graph.input);
+    get specimenSource(): SpecimenSource | null {
+      return prepared?.specimenSource ?? null;
     },
     revoke() {
       if (prepared && 'graph' in prepared) {
@@ -109,6 +109,10 @@ export function openSession(
       }
     },
     apply(settings: Settings, action: 'change' | 'navigate' | 'restore' | 'reopen' = 'change') {
+      // History and benchmark cleanup can bypass the disabled controls.
+      if (!active || engine.getStats().state === 'failed') {
+        return;
+      }
       const restoreScene = action === 'restore';
       const changed = applied.scene !== settings.scene;
       if (changed || action === 'reopen') {

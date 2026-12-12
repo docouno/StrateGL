@@ -1,7 +1,8 @@
-import { check, isAttachedArrayBuffer, isPlainObject } from '../guards.js';
+import { check, isAttachedArrayBuffer, isPlainObject, typedArrayLength } from '../guards.js';
 import type { WorldPack } from '../world/types.js';
 import type { CompleteDelivery } from './delivery.js';
 import { sameVersion, type GraphSnapshot, type GraphSource, type GraphVersion } from './source.js';
+import { runSteps } from './steps.js';
 
 const FORMAT = 'strategl.graph.1';
 const PAGE_BYTES = 256 * 1024;
@@ -89,6 +90,7 @@ async function digest(value: unknown, signal: AbortSignal): Promise<string> {
   const hashes = new Uint8Array(blocks.length * 32);
   blocks.forEach((block, i) => hashes.set(block, i * 32));
   const result = new Uint8Array(await crypto.subtle.digest('SHA-256', hashes));
+  signal.throwIfAborted();
   return Array.from(result, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
@@ -110,6 +112,66 @@ export function fingerprint(
   );
 }
 
+/** A published delivery is immutable. Preserve shared fragments, cells and
+ * column buffers while copying it into the host's ownership in bounded steps. */
+function* copyDelivery(result: CompleteDelivery): Generator<void, CompleteDelivery> {
+  const copies = new WeakMap<object, object>();
+  let visited = 0;
+  function* copy(value: unknown): Generator<void, unknown> {
+    if (++visited % 1024 === 0) {
+      yield;
+    }
+    if (value === null || typeof value !== 'object') {
+      return value;
+    }
+    const known = copies.get(value);
+    if (known) {
+      return known;
+    }
+    if (Array.isArray(value)) {
+      const rows = new Array<unknown>(value.length);
+      copies.set(value, rows);
+      for (let i = 0; i < rows.length; i++) {
+        rows[i] = yield* copy(value[i]);
+      }
+      return rows;
+    }
+    if (value instanceof ArrayBuffer) {
+      const source = new Uint8Array(value);
+      const bytes = new Uint8Array(source.length);
+      copies.set(value, bytes.buffer);
+      for (let i = 0; i < source.length; i += PAGE_BYTES) {
+        bytes.set(source.subarray(i, i + PAGE_BYTES), i);
+        yield;
+      }
+      return bytes.buffer;
+    }
+    if (ArrayBuffer.isView(value)) {
+      const buffer = yield* copy(value.buffer);
+      check(isAttachedArrayBuffer(buffer), 'Invalid graph cache buffer');
+      const View = value.constructor as new (
+        buffer: ArrayBuffer,
+        offset: number,
+        length: number,
+      ) => ArrayBufferView;
+      const view = new View(buffer, value.byteOffset, typedArrayLength(value));
+      copies.set(value, view);
+      return view;
+    }
+    check(isPlainObject(value), 'Unsupported graph cache input');
+    const fields = { ...value };
+    copies.set(value, fields);
+    for (const key of Object.keys(fields)) {
+      const field = fields[key];
+      if (field && typeof field === 'object') {
+        fields[key] = yield* copy(field);
+      }
+    }
+    return fields;
+  }
+  return (yield* copy(result)) as CompleteDelivery;
+}
+
 export async function saveSnapshot(
   version: GraphVersion,
   fingerprint: string,
@@ -117,7 +179,19 @@ export async function saveSnapshot(
   signal: AbortSignal,
 ): Promise<GraphSnapshot> {
   signal.throwIfAborted();
-  const copy = structuredClone({ format: FORMAT, version, fingerprint, result } as const);
+  const context = { format: FORMAT, version: { ...version }, fingerprint } as const;
+  // runSteps starts in a new task, leaving the ready frame free to finish.
+  // Cancellation stops the generator without calling either completion handler.
+  let cancel: () => void;
+  const delivery = await new Promise<CompleteDelivery>((resolve, reject) => {
+    cancel = () => {
+      const reason: unknown = signal.reason;
+      reject(reason instanceof Error ? reason : new Error('Graph snapshot cancelled'));
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    runSteps(copyDelivery(result), resolve, reject, signal);
+  }).finally(() => signal.removeEventListener('abort', cancel));
+  const copy = { ...context, result: delivery };
   const checksum = await digest(copy, signal);
   return { ...copy, checksum };
 }

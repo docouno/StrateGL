@@ -83,6 +83,130 @@ function compare(graph: LayoutGraph, pack = Prisms, layout: LayoutOptions = {}) 
   return overview.root;
 }
 
+function unitGraph(count: number): LayoutGraph {
+  return {
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: count }, (_, i) => ({ id: 'n' + i, containerId: 'R' })),
+    landmarks: [],
+    edges: [],
+  };
+}
+
+it('keeps the unit pitch and the clear lane across adjacent overview cells', () => {
+  const graph = unitGraph(2);
+  const { overview } = deliveries(graph);
+  const { runs } = overview.root.cells[0]!;
+  expect([...runs]).toEqual([1, 1, 1, 1, 2, 2]);
+  runs[4] = 1;
+  expect(() => drain<void>(validateDelivery(overview, graph, {}))).toThrow(/run/);
+
+  const partial = unitGraph(4);
+  const tail = deliveries(partial).overview;
+  expect(tail.root.cells[0]!.runs[6]).toBe(5);
+  tail.root.cells[0]!.runs[6] = 3;
+  expect(() => drain<void>(validateDelivery(tail, partial, {}))).toThrow(/unit slot/);
+
+  const branches: LayoutGraph = {
+    ...graph,
+    containers: [...graph.containers, { id: 'A', parentId: 'R' }, { id: 'B', parentId: 'R' }],
+    nodes: [
+      { id: 'z', containerId: 'A' },
+      { id: 'a', containerId: 'B' },
+    ],
+  };
+  const layout = { gap: 2, padding: 2 };
+  const split = deliveries(branches, Prisms, layout).overview;
+  const [first, second] = split.root.cells;
+  expect(first!.peakOffset).toBe(-1);
+  expect(second!.runs[1]).toBe(8);
+  first!.runs[1] = 7;
+  expect(() => drain<void>(validateDelivery(split, branches, layout))).toThrow(/support/);
+
+  // The tall shelf neighbor votes in another cell, so these two wide
+  // supports legitimately share a run with a longer step.
+  const shelf: LayoutGraph = {
+    ...unitGraph(3),
+    nodes: [
+      { id: 'a', containerId: 'R', footprint: [2, 1] },
+      { id: 'b', containerId: 'R', footprint: [1, 16] },
+      { id: 'c', containerId: 'R', footprint: [2, 1] },
+    ],
+  };
+  expect(deliveries(shelf).overview.root.cells[0]!.runs[4]).toBe(5);
+});
+
+it('checks the types and metrics used by the first presentation', () => {
+  const graph = unitGraph(2);
+  const { overview } = deliveries(graph);
+  for (const change of [
+    { level: 1 },
+    { tileU: 1 },
+    { tileV: -1 },
+    { extent: 3 },
+    { children: { length: 0 } },
+    { rows: new Uint32Array() },
+    { peak: { ...overview.root.peak!, fragmentIndex: '0' } },
+  ]) {
+    const invalid = structuredClone(overview);
+    Object.assign(invalid.root, change);
+    expect(() => drain<void>(validateDelivery(invalid, graph, {}))).toThrow();
+  }
+  const nested = summaryGraph();
+  const branch = deliveries(nested).overview;
+  for (const extent of [0, 3.5, branch.root.fragment.spanU + branch.root.fragment.spanV]) {
+    Object.assign(branch.root, { extent });
+    expect(() => drain<void>(validateDelivery(branch, nested, {}))).toThrow(/extent/);
+  }
+
+  const unary = {
+    ...graph,
+    containers: [
+      { id: 'W', parentId: null },
+      { id: 'R', parentId: 'W' },
+    ],
+  };
+  const wrapper = deliveries(unary).overview;
+  Object.assign(wrapper.root, { extent: 3 });
+  expect(() => drain<void>(validateDelivery(wrapper, unary, {}))).toThrow(/extent/);
+});
+
+it('keeps the accepted set of ranks per cell and checks physical row order', () => {
+  const graph = unitGraph(34);
+  const { overview, complete } = deliveries(graph);
+  expect(overview.root.cells[0]!.count).toBe(16);
+  const within = structuredClone(overview);
+  const across = structuredClone(overview);
+  for (const [value, other] of [
+    [within, 2],
+    [across, 16],
+  ] as const) {
+    const { members } = value;
+    [members[1], members[other]] = [members[other]!, members[1]!];
+    drain<void>(validateDelivery(value, graph, {}));
+  }
+  drain<void>(validateDelivery(complete, graph, {}, Prisms, within));
+  expect(() => drain<void>(validateDelivery(complete, graph, {}, Prisms, across))).toThrow(
+    /cell membership/,
+  );
+
+  const wire = structuredClone(toWire(complete));
+  if (wire.phase !== 'complete') {
+    throw new Error('Expected the complete wire table');
+  }
+  const ids = wire.snapshot.chunks[0]!.nodes.entityIndex;
+  [ids[1], ids[16]] = [ids[16]!, ids[1]!];
+  const reordered = drain(fromWire(wire, graph));
+  expect(() => drain<void>(validateDelivery(reordered, graph, {}))).toThrow(/row order/);
+  const root = wire.model.regions[0]!;
+  Object.assign(root, {
+    rows: root.rows.map((rank) => (rank === 1 ? 16 : rank === 16 ? 1 : rank)),
+  });
+  const swapped = drain(fromWire(wire, graph));
+  expect(() => drain<void>(validateDelivery(swapped, graph, {}, Prisms, overview))).toThrow(
+    /cell membership/,
+  );
+});
+
 it('delivers an empty primary, a mixed tree with exact ports, and an offset wide leaf', () => {
   const base = summaryGraph();
   const containers = [{ id: 'R', parentId: null }];

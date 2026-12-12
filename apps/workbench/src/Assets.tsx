@@ -1,14 +1,13 @@
 import { useLayoutEffect, useRef } from 'react';
 import type { AssemblyRole, Engine, SpecimenPreview, ViewMode } from 'strategl';
-import type { LayoutGraph, PlacedScene } from 'strategl/layout';
 import { observePreviews } from './observations.js';
-import { specimenTargets } from './scenes.js';
+import { specimenTargets, type SpecimenSource } from './scenes.js';
 import type { Settings } from './settings.js';
 import './assets.css';
 
 interface AssetsProps {
   engine: Engine;
-  scene: PlacedScene | LayoutGraph;
+  scene: SpecimenSource;
   surface: HTMLElement;
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;
@@ -33,7 +32,8 @@ function title(id: string): string {
 }
 
 function publish(engine: Engine, views: SpecimenPreview[]): void {
-  if (engine.getStats().state === 'disposed') {
+  const { state } = engine.getStats();
+  if (state === 'disposed' || state === 'failed') {
     return;
   }
   engine.setPreviews(views);

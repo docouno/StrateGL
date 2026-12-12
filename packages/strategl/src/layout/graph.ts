@@ -1,32 +1,58 @@
 import { copyAttributes } from './attributes.js';
-import type { GraphEdges } from './edges.js';
+import { decodeEdges, encodeEdges, type GraphEdges } from './edges.js';
 import type { Container, LayoutGraph, LayoutLeaf } from './model.js';
 import {
   checkId,
   indexPorts,
-  forEachRow,
+  visitRows,
   readPorts,
   portNames,
   readFootprint,
   verticalExtent,
+  type ReadSignal,
 } from './validation.js';
 
-/** Capture the synchronous caller's values before resolving link indices or
- * reading geometry. Indexed ports and footprints may be backed by getters. */
-export function readGraph(input: LayoutGraph): LayoutGraph {
+// A cache miss can reuse its private input columns. Never cache caller-owned graphs.
+const captures = new WeakMap<LayoutGraph, GraphInput>();
+
+/** Snapshot consumers also need the named edge records for the input digest. */
+export function* captureGraph(
+  input: LayoutGraph,
+  signal: ReadSignal,
+): Generator<void, LayoutGraph> {
+  if (captures.has(input)) {
+    return input;
+  }
+  const graph = yield* readGraph(input, signal);
+  const copy = { ...graph, edges: yield* decodeEdges(graph.edges, graph) };
+  captures.set(copy, graph);
+  return copy;
+}
+
+/** Capture named fields and indexed values once, before placement or transfer. */
+export function* readGraph(input: LayoutGraph, signal?: ReadSignal): Generator<void, GraphInput> {
+  const captured = captures.get(input);
+  if (captured) {
+    return captured;
+  }
   const containers: LayoutGraph['containers'][number][] = [];
   const nodes: LayoutGraph['nodes'][number][] = [];
   const landmarks: LayoutGraph['landmarks'][number][] = [];
-  forEachRow(input.containers, 'containers', ({ id, parentId, ports: source }) => {
-    checkId(id, 'container.id');
-    const ports = readPorts(source, id);
-    containers.push(ports ? { id, parentId, ports } : { id, parentId });
-  });
+  yield* visitRows(
+    input.containers,
+    'containers',
+    ({ id, parentId, ports: source }) => {
+      checkId(id, 'container.id');
+      const ports = readPorts(source, id, signal);
+      containers.push(ports ? { id, parentId, ports } : { id, parentId });
+    },
+    signal,
+  );
   const size = { spanU: 1, spanV: 1 };
   function read(input: LayoutGraph['nodes'][number]): LayoutGraph['nodes'][number] {
     const { id, containerId } = input;
     checkId(id, 'object.id');
-    const ports = readPorts(input.ports, id);
+    const ports = readPorts(input.ports, id, signal);
     const { footprint, attributes, heightEnvelope } = input;
     readFootprint(footprint, id, size);
     return {
@@ -38,11 +64,16 @@ export function readGraph(input: LayoutGraph): LayoutGraph {
       ...(attributes === undefined ? {} : { attributes: copyAttributes(attributes) }),
     };
   }
-  forEachRow(input.nodes, 'nodes', (node) => nodes.push(read(node)));
-  forEachRow(input.landmarks, 'landmarks', (row) =>
-    landmarks.push({ ...read(row), kind: row.kind }),
+  yield* visitRows(input.nodes, 'nodes', (node) => nodes.push(read(node)), signal);
+  yield* visitRows(
+    input.landmarks,
+    'landmarks',
+    (row) => landmarks.push({ ...read(row), kind: row.kind }),
+    signal,
   );
-  return { containers, nodes, landmarks, edges: input.edges };
+  const tables = { containers, nodes, landmarks };
+  const edges = yield* encodeEdges({ ...tables, edges: input.edges }, signal);
+  return { ...tables, edges };
 }
 
 /** The edge encoder checks dense tables, unique IDs and link references once. */
@@ -165,7 +196,7 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
     if (landmark >= 0) {
       checkId(graph.landmarks[landmark]!.kind, 'landmark.kind');
     }
-    const { id, containerId, footprint, heightEnvelope = 1, attributes, ports } = input;
+    const { id, containerId, footprint, heightEnvelope = 1, ports } = input;
     const owner = groups.get(containerId);
     if (!owner) {
       throw new Error(`Unknown container for ${id}`);
@@ -178,9 +209,6 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
       indexPorts(ports, size.spanU, size.spanV, id);
     }
     verticalExtent(id, ports, 0, heightEnvelope);
-    if (attributes !== undefined) {
-      copyAttributes(attributes);
-    }
     spanU[rank] = size.spanU;
     spanV[rank] = size.spanV;
     owner.members.push(rank);

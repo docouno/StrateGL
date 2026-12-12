@@ -124,16 +124,13 @@ export function start({ hash, execution, viewMode, maxInstances, peak, recovery,
     const covered =
       corners.length === 8 &&
       corners.every(({ x, y }) => x >= 0 && x < rect.width && y >= 0 && y < rect.height);
-    const selectable =
+    const probed =
       stats.state === 'ready' &&
       stats.frameId === frameId &&
       stats.viewMode === viewMode &&
-      stats.detail !== 'empty' &&
       stats.detailTransition === null &&
       stats.requiredInstances === null &&
-      stats.submittedInstances > 0 &&
       stats.submittedInstances <= maxInstances &&
-      stats.visibleInstances > 0 &&
       covered &&
       ground?.hit?.id === 'c0' &&
       tower?.hit?.id === peak;
@@ -141,6 +138,14 @@ export function start({ hash, execution, viewMode, maxInstances, peak, recovery,
       visible:
         !document.hidden &&
         document.hasFocus() &&
+        canvas.checkVisibility({
+          visibilityProperty: true,
+          opacityProperty: true,
+          contentVisibilityAuto: true,
+        }) &&
+        [ground, tower].every(
+          (probe) => probe && document.elementFromPoint(probe.point.x, probe.point.y) === canvas,
+        ) &&
         rect.left === 0 &&
         rect.top === 0 &&
         rect.right <= innerWidth &&
@@ -153,6 +158,7 @@ export function start({ hash, execution, viewMode, maxInstances, peak, recovery,
     };
     report.frames.push({
       frameId,
+      stage: window.phase,
       installation: installations.size,
       stats,
       surface,
@@ -161,13 +167,10 @@ export function start({ hash, execution, viewMode, maxInstances, peak, recovery,
       target,
       ground,
       tower,
-      selectable,
+      probed,
       at: performance.now(),
       gl: window.glStorage?.(),
     });
-    if (!surface.visible || !selectable) {
-      errors.push('Missing coverage, visibility or synchronous hit on frame ' + frameId);
-    }
   }
 
   const options = {

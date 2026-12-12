@@ -174,6 +174,180 @@ it('deduplicates backing buffers across subarrays and sections', () => {
   ).toEqual([bytes.buffer]);
 });
 
+it.each(['main', 'worker'])('captures input fields once on %s', async (path) => {
+  const channel = new Channel();
+  const names = { table: 0, id: 0, port: 0 };
+  class First {
+    get id() {
+      names.id++;
+      return 'a';
+    }
+    get containerId() {
+      return 'leaf';
+    }
+    readonly heightEnvelope = 3;
+    readonly attributes = Object.defineProperty({}, 'metric', { value: 1 });
+  }
+  const nodes = [new First(), input.nodes[1], input.nodes[2]];
+  const graph = {
+    ...input,
+    get nodes() {
+      names.table++;
+      return nodes;
+    },
+    edges: [
+      input.edges[0],
+      {
+        ...input.edges[1],
+        target: {
+          entityId: 'd',
+          get portId() {
+            names.port++;
+            return 'entry';
+          },
+        },
+      },
+    ],
+  };
+  const result = open(path === 'worker' ? channel.factory : undefined, { input: graph });
+  if (path === 'worker') {
+    channel.emit();
+    const { first, last } = responses(await channel.sent.promise);
+    channel.emit(first);
+    channel.emit(last);
+  }
+  expect(await result.done).toBe('ok');
+  expect(names).toEqual({ table: 1, id: 1, port: 1 });
+  expect(result.results[1]).toMatchObject({ snapshot: packScene(layoutGraph(graph).scene) });
+});
+
+it('preserves inherited layout options and ignores unrelated fields during transfer', async () => {
+  class Options {
+    get minFreeSlots() {
+      return 100;
+    }
+    readonly origin = {
+      get u() {
+        return 12;
+      },
+      v: -4,
+    };
+    readonly extra = () => 'unused';
+  }
+  const channel = new Channel();
+  const result = open(channel.factory, { layout: new Options() });
+  channel.emit();
+  const job = await channel.sent.promise;
+  expect(job.layout).toMatchObject({ minFreeSlots: 100, origin: { u: 12, v: -4 } });
+  const { first, last } = responses(job);
+  channel.emit(first);
+  channel.emit(last);
+  expect(await result.done).toBe('ok');
+  expect(result.events).toEqual(['worker', 'overview', 'complete']);
+  expect(result.results[1]).toMatchObject({
+    snapshot: packScene(layoutGraph(input, new Options()).scene),
+  });
+});
+
+it('rejects invalid indexed ports before overview even if the iterator hides them', async () => {
+  const ports = [{ ...input.landmarks[0].ports[0], z: 2 }];
+  Object.defineProperty(ports, Symbol.iterator, { value: () => [][Symbol.iterator]() });
+  const graph = { ...input, landmarks: [{ ...input.landmarks[0], ports }] };
+  const result = open(undefined, { input: graph });
+  expect(await result.done).toMatch(/heightEnvelope/);
+  expect(result.events).toEqual(['main', 'failed']);
+});
+
+it('routes errors from input getters to the failure callback', async () => {
+  const graph = {
+    ...input,
+    get nodes(): never {
+      throw new Error('Unreadable nodes');
+    },
+  };
+  const result = open(undefined, { input: graph });
+  expect(await result.done).toBe('Unreadable nodes');
+  expect(result.events).toEqual(['main', 'failed']);
+});
+
+it.each(['fallback', 'complete', 'error'])(
+  'isolates throwing worker cleanup during %s',
+  async (mode) => {
+    const channel = new Channel();
+    function broken(): never {
+      throw new Error('Cleanup failed');
+    }
+    const remove = vi.spyOn(channel, 'removeEventListener').mockImplementation(broken);
+    channel.terminate.mockImplementation(broken);
+    const result = open(channel.factory);
+    if (mode === 'fallback') {
+      channel.dispatchEvent(new Event('error'));
+    } else {
+      channel.emit();
+      const { first, last } = responses(await channel.sent.promise);
+      channel.emit(first);
+      await result.first;
+      if (mode === 'error') {
+        channel.dispatchEvent(new Event('error'));
+      } else {
+        channel.emit(last);
+      }
+    }
+    const reason = await result.done;
+    channel.emit();
+    channel.dispatchEvent(new Event('error'));
+    result.transport.dispose();
+    expect(remove).toHaveBeenCalledTimes(3);
+    expect(channel.terminate).toHaveBeenCalledOnce();
+    expect(reason).toBe(mode === 'error' ? 'Layout worker lost after transfer' : 'ok');
+    expect(result.events).toEqual([
+      'worker',
+      ...(mode === 'fallback' ? ['main'] : []),
+      'overview',
+      mode === 'error' ? 'failed' : 'complete',
+    ]);
+  },
+);
+
+it.each(['nodes', 'edges', 'ports'])(
+  'stops reading %s at the row that aborts the run',
+  async (key) => {
+    const controller = new AbortController();
+    const stopped = deferred<void>();
+    const channel = new Channel();
+    let reads = 0;
+    function rows<T extends object>(row: T) {
+      return Array.from({ length: 5000 }, (_, i) => ({
+        ...row,
+        get id() {
+          reads++;
+          if (i === 0) {
+            controller.abort();
+            stopped.resolve();
+          }
+          return 'row' + i;
+        },
+      }));
+    }
+    const graph = {
+      ...input,
+      nodes: key === 'nodes' ? rows(input.nodes[0]) : input.nodes,
+      edges: key === 'edges' ? rows(input.edges[0]) : input.edges,
+      landmarks:
+        key === 'ports'
+          ? [{ ...input.landmarks[0], ports: rows(input.landmarks[0].ports[0]) }]
+          : input.landmarks,
+    };
+    const result = open(channel.factory, { input: graph, signal: controller.signal });
+    channel.emit();
+    await stopped.promise;
+    await setImmediate();
+    expect(reads).toBe(1);
+    expect(result.events).toEqual(['worker']);
+    expect(channel.terminate).toHaveBeenCalledOnce();
+  },
+);
+
 it.each(['factory', 'missing', 'error', 'messageerror', 'protocol', 'timeout', 'post'])(
   'falls back exactly once on startup failure (%s)',
   async (mode) => {
@@ -418,6 +592,37 @@ it('closes a worker cancelled inside the factory before sending data', () => {
   channel.emit();
   expect(job.events).toEqual([]);
   expect(channel.terminate).toHaveBeenCalledOnce();
+});
+
+it.each([1, 2, 3])('clears the timeout on reentrant abort in worker listener %i', (index) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const controller = new AbortController();
+  const channel = new Channel();
+  const register = channel.addEventListener.bind(channel);
+  let count = 0;
+  const add = vi.spyOn(channel, 'addEventListener').mockImplementation((...args) => {
+    register(...args);
+    if (++count === index) {
+      controller.abort();
+    }
+  });
+  const result = open(channel.factory, { signal: controller.signal });
+  expect(result.events).toEqual([]);
+  expect(add).toHaveBeenCalledTimes(index);
+  expect(channel.terminate).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('finishes after an external signal fails to remove its listener', async () => {
+  const controller = new AbortController();
+  const remove = vi.spyOn(controller.signal, 'removeEventListener').mockImplementation(() => {
+    throw new Error('Unsubscribe failed');
+  });
+  const result = open(undefined, { signal: controller.signal });
+  expect(await result.done).toBe('ok');
+  expect(remove).toHaveBeenCalledOnce();
+  controller.abort();
+  expect(result.events).toEqual(['main', 'overview', 'complete']);
 });
 
 it('stops a queued final when the overview callback fails', async () => {

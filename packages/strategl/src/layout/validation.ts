@@ -32,15 +32,23 @@ export function forEachRow<T>(
   table: readonly T[],
   name: string,
   visit: (row: T, index: number) => void,
+  signal?: ReadSignal,
 ): void {
-  drain(visitRows(table, name, visit));
+  drain(visitRows(table, name, visit, signal));
+}
+
+/** A getter on an input row may cancel the operation synchronously. */
+export interface ReadSignal {
+  throwIfAborted(): void;
 }
 
 export function* visitRows<T>(
   table: readonly T[],
   name: string,
   visit: (row: T, index: number) => void,
+  signal?: ReadSignal,
 ): Generator<void> {
+  signal?.throwIfAborted();
   if (!Array.isArray(table)) {
     throw new RangeError(`Invalid table: ${name}`);
   }
@@ -54,6 +62,7 @@ export function* visitRows<T>(
       throw new RangeError(`Invalid row: ${name}[${i}]`);
     }
     visit(row, i);
+    signal?.throwIfAborted();
   }
 }
 
@@ -69,14 +78,20 @@ export function unique<T>(map: Map<string, T>, id: string, value: T, field: stri
 export function readPorts(
   ports: readonly Port[] | undefined,
   owner: string,
+  signal?: ReadSignal,
 ): readonly Port[] | undefined {
   if (ports === undefined) {
     return undefined;
   }
   const rows: Port[] = [];
-  forEachRow(ports, `ports of ${owner}`, ({ id, side, u, v, z }) => {
-    rows.push({ id, side, u, v, z });
-  });
+  forEachRow(
+    ports,
+    `ports of ${owner}`,
+    ({ id, side, u, v, z }) => {
+      rows.push({ id, side, u, v, z });
+    },
+    signal,
+  );
   return rows;
 }
 

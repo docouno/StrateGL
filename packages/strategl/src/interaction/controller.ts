@@ -1126,6 +1126,16 @@ export function createInteractionControllerWithLifetime(
         if (nextHover !== null) {
           requireTarget(index, nextHover);
         }
+        // A clear can supersede an initial value even while the public state
+        // is still empty. Preserve any field omitted by this sync.
+        if (initial) {
+          if (nextSel) {
+            initial.selection = nextSel.ids;
+          }
+          if (syncedHover !== undefined) {
+            initial.hover = nextHover;
+          }
+        }
       }
       const changedHover = nextHover !== hoveredId;
       commit(index, nextSel?.ids ?? selection, nextHover, focusedId, {

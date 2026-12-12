@@ -40,11 +40,8 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   expect(serializeSettings(settings)).toBe('?scene=nested-graph');
   const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn());
   const result = vi.mocked(layoutGraph).mock.results[0]!.value as ReturnType<typeof layoutGraph>;
-  const scene = session.scene;
-  if (!scene || !('placements' in scene)) {
-    throw new Error('Expected an explicitly placed scene');
-  }
-  expect(scene).toBe(result.scene);
+  const scene = result.scene;
+  expect(session.specimenSource).toBe(scene);
   expect(scene.placements.map((p) => p.entityId)).toEqual(['direct', 'inside', 'peer', 'marker']);
   expect([...specimenTargets(scene).values()]).toEqual(['direct', 'inside', 'marker']);
   expect(result.leaves[0]).toMatchObject({ id: 'b:root', spanU: 5, spanV: 6 });
@@ -59,7 +56,7 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   const before = structuredClone(scene.placements);
   session.apply({ ...settings, mode: 'plan' });
   session.apply(settings);
-  expect(session.scene).toBe(scene);
+  expect(session.specimenSource).toBe(scene);
   expect(scene.placements).toEqual(before);
   expect(engine.setViewMode.mock.calls).toEqual([['plan'], ['isometric']]);
   expect(engine.setScene).not.toHaveBeenCalled();
@@ -76,7 +73,7 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   expect(engine.interaction.setFocus.mock.calls).toEqual([[null], [null]]);
   expect(engine.interaction.setHover.mock.calls).toEqual([[null], [null]]);
   expect(layoutGraph).toHaveBeenCalledTimes(2);
-  expect(session.scene).toEqual(scene);
+  expect(session.specimenSource).toEqual(scene);
   session.dispose();
 });
 
@@ -94,14 +91,17 @@ it.each(['progressive-mixed', 'progressive-100k'])(
       throw new Error('Expected a graph');
     }
     const { graph } = source;
-    expect(session.scene).toBe(graph.input);
+    const specimens = session.specimenSource!;
     expect(graph.version).toMatchObject({ view: preset, access: '1' });
     expect(source).not.toHaveProperty('scene');
     if (preset === 'progressive-100k') {
       expect(graph.input.nodes).toHaveLength(100_000);
+      expect(specimens.nodes).toEqual(graph.input.nodes.slice(0, 2));
+      expect([...specimenTargets(specimens).values()]).toEqual(['n0', 'n1']);
       expect(graph.workerFactory).toBeTypeOf('function');
       expect(source.lod.maxInstances).toBe(32_000);
     } else {
+      expect(specimens).toBe(graph.input);
       expect(graph.workerFactory).toBeUndefined();
       expect(graph.input.edges[0]?.source.portId).toBe('entry');
       expect([...specimenTargets(graph.input).values()]).toContain('tower');
@@ -112,7 +112,7 @@ it.each(['progressive-mixed', 'progressive-100k'])(
     session.revoke();
     session.revoke();
     expect(engine.revokeGraph).toHaveBeenCalledOnce();
-    expect(session.scene).toBeNull();
+    expect(session.specimenSource).toBeNull();
     session.apply(settings, 'navigate');
     session.apply(settings, 'restore');
     expect(engine.setGraph).not.toHaveBeenCalled();
@@ -121,7 +121,7 @@ it.each(['progressive-mixed', 'progressive-100k'])(
       expect.objectContaining({ version: { ...graph.version, access: '2' } }),
       { lod: source.lod },
     );
-    expect(session.scene).not.toBe(graph.input);
+    expect(session.specimenSource).not.toBe(specimens);
     expect(layoutGraph).not.toHaveBeenCalled();
     expect(packScene).not.toHaveBeenCalled();
     expect(engine.fitBounds).not.toHaveBeenCalled();

@@ -145,9 +145,9 @@ function checkOverview({ data, index }: Overview) {
     }
     expect('n0', 'A1', 4.5, 19.5, 3.98);
     expect('n12', 'B', 3.5, 3.5, 2.985);
-    expect('A', 'A', 10.5, 19.5, 0.885); // n3 is part of a five-object group with n9.
+    expect('A', 'A', 10.5, 19.5, 0.885); // n6 is part of a five-object group with n9.
     expect('B', 'B', 9.5, 3.5, 0.36);
-    expect('A', 'A', 7.5, 19.5, 0); // Gap between n1 and n2.
+    expect('A', 'A', 7.5, 19.5, 0); // Gap between n1 and n5.
     expect('R', 'R', 5, 15, 0);
     if (mode === 'isometric') {
       expect('A', 'A', 7, 19.5, 0.18); // uMax of the n1 support.
@@ -179,7 +179,7 @@ function checkDetail(part: Detail, before: Delivery['before']) {
   const after = detailHits(part);
   check(JSON.stringify(after) === JSON.stringify(before), 'Pick changed in transit');
   const ids = after.map((hit) => hit.kind === 'node' && hit.id);
-  const expected = id === 'A' ? 'n0,n3,n10,n0,n3,n10' : 'n12,n15,n12,n15';
+  const expected = id === 'A' ? 'n0,n6,n10,n0,n6,n10' : 'n12,n21,n12,n21';
   check(ids.join() === expected, 'Wrong detail IDs');
   const chunks = tree.validatedEntityChunks.filter(Boolean).length;
   check(tree.chunkTreeValidated && chunks === tree.chunkCount, 'Did not visit the received index');

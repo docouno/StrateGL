@@ -110,11 +110,11 @@ Run `make test-webgl` for the [neighbor comparison](../apps/workbench/webgl/runt
 | Same scene, A1, A2 and B | 2.4 | 54 / 58 | 3 | 0 |
 | Same scene, Coarse | 5 | 74 / 74 | 36 | 0 |
 | Same scene, Full | 11.25 | 218 / 290 | 36 | 0 |
-| Two neighbors, limit 154 | 2 | 88 / 92 | 2 | 0 |
-| One open, no highlights | 4 | 128 / 130 | 65 | 1 |
-| One open, left selection visible | 4 | 132 / 136 | 65 | 1 |
-| Focus on R, left selection hidden | 4 | 136 / 138 | 65 | 1 |
-| Three neighbors, all three levels, limits 494 / 634 | 10 | 472 / 612 | 129 | 2 |
+| Two neighbors, limit 154 | 2 | 92 / 96 | 2 | 0 |
+| One open, no highlights | 4 | 130 / 132 | 65 | 1 |
+| One open, left selection visible | 4 | 134 / 138 | 65 | 1 |
+| Focus on R, left selection hidden | 4 | 138 / 140 | 65 | 1 |
+| Three neighbors, all three levels, limits 494 / 634 | 10 | 474 / 614 | 129 | 2 |
 | 100k, direct rendering | 0.8 | 101,932 / 101,932 | 100,000 | 0 |
 | 100k, limit 32,000 | 0.8 | 26,933 / 26,935 | 1 | 0 |
 
@@ -133,4 +133,4 @@ Run `make setup` and `make test-transfer`. The command builds private test entri
 
 Each total counts distinct backing `ArrayBuffer` lengths once. Strings, object records, scalar statistics and other structured-clone metadata are excluded. The full snapshot is a separate control. Its two binary64 span columns use 16 bytes per object. Run `make test package=strategl` for the grid, path, numerical and patch checks and `make test-webgl` for pixel and interaction checks.
 
-The transfer fixture has three accessible primaries, four groups and 14 coverage runs. With both regions in view, plan covers 36 supports and two peaks. Isometric covers 34 supports and two peaks. These are footprint counts before GPU packing. The client picks n0 and n12 in overview, A at n3's position, and the root between regions. Detailed A resolves n0, n3 and n10 across two chunks. B resolves n12 and n15. The checks run in both projections.
+The transfer fixture has three accessible primaries, four groups and 14 coverage runs. With both regions in view, plan covers 36 supports and two peaks. Isometric covers 34 supports and two peaks. These are footprint counts before GPU packing. The client picks n0 and n12 in overview, A at n6's position, and the root between regions. Detailed A resolves n0, n6 and n10 across two chunks. B resolves n12 and n21. The checks run in both projections.

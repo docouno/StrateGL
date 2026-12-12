@@ -90,6 +90,79 @@ test('opens the 100k preset through the application Worker module', async ({ pag
     kind: 'node',
     containerId: 'R',
   });
+  await page.getByRole('button', { name: 'Assets', exact: true }).click();
+  await expect(page.locator('article button:enabled')).toHaveCount(2);
+  await expect(page.locator('article[data-stage="stage-6"] button:enabled')).toHaveCount(1);
+  await waitIdle(page);
+});
+
+test('keeps keyboard focus while restoring a graph after benchmark cancellation', async ({
+  page,
+}) => {
+  await page.goto('https://workbench.test/?scene=progressive-mixed&drawer=controls&motion=reduce');
+  await graphReady(page, 'worker');
+  // Hold only the second delivery so the disabled state is observable even on fast machines.
+  const pending = await page.evaluateHandle(() => {
+    let resume: (() => boolean) | undefined;
+    window.Worker = class extends Worker {
+      constructor(...args: ConstructorParameters<typeof Worker>) {
+        super(...args);
+        this.addEventListener(
+          'message',
+          (event) => {
+            const data = event.data as { delivery?: { phase: string } };
+            if (!resume && data.delivery?.phase === 'complete') {
+              event.stopImmediatePropagation();
+              resume = () => this.dispatchEvent(new MessageEvent('message', { data }));
+            }
+          },
+          { capture: true },
+        );
+      }
+    };
+    return () => resume?.();
+  });
+  const run = page.getByRole('button', { name: 'Run benchmark' });
+  await run.press('Enter');
+  await expect(page.getByRole('button', { name: 'Cancel benchmark' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.perf-hud-graph')).toHaveText('Graph overview · Worker');
+  await expect(run).toBeDisabled();
+  await expect(run).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(run).toBeFocused();
+  await expect.poll(() => pending.evaluate((release) => release())).toBe(true);
+  await graphReady(page, 'worker');
+  await expect(run).toBeEnabled();
+  await expect(run).toBeFocused();
+});
+
+test('stops scene changes and history restores after a terminal render failure', async ({
+  page,
+}) => {
+  await page.goto('https://workbench.test/?scene=progressive-mixed&drawer=controls&motion=reduce');
+  await graphReady(page, 'worker');
+  await page.evaluate(() => {
+    const [gl] = window.appTrace.contexts;
+    Object.defineProperty(gl!, 'bufferData', {
+      value() {
+        throw new Error('Injected upload failure');
+      },
+    });
+  });
+  const reopen = page.getByRole('button', { name: 'Reopen graph' });
+  await reopen.click();
+  await expect(page.getByRole('alert')).toContainText('Reload');
+  await expect(page.getByLabel('Scene preset')).toBeDisabled();
+  await expect(reopen).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Run benchmark' })).toBeDisabled();
+  await page.evaluate(() => {
+    history.pushState(null, '', '?scene=progressive-100k&drawer=controls');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await expect(page.getByLabel('Scene preset')).toHaveValue('progressive-100k');
+  expect(await page.evaluate(() => window.appTrace.readStats!().state)).toBe('failed');
+  expect(await page.evaluate(() => window.appTrace.graph.at(-1)?.stage)).toBe('failed');
 });
 
 test('reports automatic main-thread execution when Workers are unavailable', async ({ page }) => {

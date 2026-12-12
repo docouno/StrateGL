@@ -174,6 +174,18 @@ export function attachRuntimeInput(
     }
   }
 
+  function deferHover(known: boolean, x = 0, y = 0): void {
+    // No pointer input crosses the first frame of a new installation.
+    // During a temporary interruption keep just the latest point or exit.
+    if (getControllerTargetIndex(controller)?.view === null) {
+      return;
+    }
+    pointerKnown = known;
+    pointerX = x;
+    pointerY = y;
+    hoverDeferred = true;
+  }
+
   function startTap(x: number, y: number): Press | null {
     if (!options.canResolve() || getControllerTargetIndex(controller)?.view?.unsupported) {
       return null;
@@ -251,6 +263,7 @@ export function attachRuntimeInput(
     },
     hover(x, y, accepted) {
       if (!options.view()) {
+        deferHover(accepted, x, y);
         return;
       }
       pointerKnown = true;
@@ -264,10 +277,13 @@ export function attachRuntimeInput(
       }
     },
     clearHover() {
-      pointerKnown = false;
-      if (options.view()) {
-        publishHover(null);
+      if (!options.view()) {
+        deferHover(false);
+        return;
       }
+      pointerKnown = false;
+      hoverDeferred = false;
+      publishHover(null);
     },
   });
 
@@ -276,7 +292,7 @@ export function attachRuntimeInput(
       return navigation.trackingPress;
     },
     get hoverPending() {
-      return pointerKnown && (hoverDeferred || proposed === undefined);
+      return hoverDeferred || (pointerKnown && proposed === undefined);
     },
     recordHover(id) {
       // Frames, native events and callbacks share the last proposal.
@@ -285,7 +301,7 @@ export function attachRuntimeInput(
     },
     prepareHover(candidate, detail, visibilityChanged) {
       if (!pointerKnown) {
-        return undefined;
+        return hoverDeferred ? null : undefined;
       }
       if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {
         return visibilityChanged || needsHover(null) ? null : undefined;

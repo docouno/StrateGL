@@ -1,8 +1,7 @@
-import { copyAttributes } from '../layout/attributes.js';
 import type { GraphEdges } from '../layout/edges.js';
 import type { GraphInput } from '../layout/graph.js';
 import type { Attributes, LayoutGraph, Port } from '../layout/model.js';
-import { checkId, readFootprint, readPorts } from '../layout/validation.js';
+import { checkId } from '../layout/validation.js';
 
 /** The worker only needs each ID once. References are source table offsets. */
 export interface GraphColumns {
@@ -18,10 +17,12 @@ export interface GraphColumns {
   readonly attributes: Map<number, Attributes>;
 }
 
-export function* encodeInput(
-  { nodes, landmarks, containers }: LayoutGraph,
-  edges: GraphEdges,
-): Generator<void, GraphColumns> {
+export function* encodeInput({
+  nodes,
+  landmarks,
+  containers,
+  edges,
+}: GraphInput): Generator<void, GraphColumns> {
   const size = nodes.length + landmarks.length;
   const containerIds = new Array<string>(containers.length);
   const parents = new Uint32Array(containers.length);
@@ -35,7 +36,7 @@ export function* encodeInput(
     containerIds[i] = row.id;
     ranks.set(row.id, i);
     if (row.ports !== undefined) {
-      ports.set(size + i, readPorts(row.ports, row.id)!);
+      ports.set(size + i, row.ports);
     }
   }
   function owner(id: string): number {
@@ -58,21 +59,19 @@ export function* encodeInput(
   const heights = new Float64Array(size);
   const kinds = new Array<string>(landmarks.length);
   const attributes = new Map<number, Attributes>();
-  const box = { spanU: 0, spanV: 0 };
   for (let i = 0; i < size; i++) {
     if ((i & 2047) === 2047) {
       yield;
     }
     const row = i < nodes.length ? nodes[i]! : landmarks[i - nodes.length]!;
     const { id, containerId, footprint, heightEnvelope = 1 } = row;
-    readFootprint(footprint, id, box);
     if (!Number.isFinite(heightEnvelope)) {
       throw new Error('Invalid heightEnvelope: ' + id);
     }
     ids[i] = id;
     owners[i] = owner(containerId);
-    spans[2 * i] = box.spanU;
-    spans[2 * i + 1] = box.spanV;
+    spans[2 * i] = footprint?.[0] ?? 1;
+    spans[2 * i + 1] = footprint?.[1] ?? 1;
     heights[i] = heightEnvelope;
     if (i >= nodes.length) {
       const { kind } = landmarks[i - nodes.length]!;
@@ -80,14 +79,15 @@ export function* encodeInput(
       kinds[i - nodes.length] = kind;
     }
     if (row.ports !== undefined) {
-      ports.set(i, readPorts(row.ports, id)!);
+      ports.set(i, row.ports);
     }
     if (row.attributes !== undefined) {
-      attributes.set(i, copyAttributes(row.attributes));
+      attributes.set(i, row.attributes);
     }
   }
   return {
-    edges: { from: edges.from, to: edges.to, weights: edges.weights },
+    // Keep the receiver's checked ranks for reconstructing edge rows after transfer.
+    edges: { from: edges.from.slice(), to: edges.to.slice(), weights: edges.weights.slice() },
     containers: containerIds,
     parents,
     ids,

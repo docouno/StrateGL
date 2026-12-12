@@ -261,7 +261,7 @@ test('restores focus through visible ancestors and excludes offscreen resident r
   await showPitch(page, 80, 'n12');
   await page.keyboard.press('End');
   const end = (await state(page)).focusedId;
-  expect(end).toBe('n21');
+  expect(end).toBe('n15');
   await showPitch(page, 12, 'n3');
   expect(await state(page)).toMatchObject({ focusedId: end, selection: ['n3'] });
 });

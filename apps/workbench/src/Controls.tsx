@@ -1,5 +1,5 @@
 import type { Ref } from 'react';
-import type { GraphState } from 'strategl';
+import type { GraphState, RenderBackendState } from 'strategl';
 import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 export function Controls({
@@ -9,7 +9,7 @@ export function Controls({
   download,
   status,
   runButton,
-  ready,
+  backend,
   graph,
   onRevoke,
   onReopen,
@@ -17,7 +17,7 @@ export function Controls({
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;
   runButton: Ref<HTMLButtonElement>;
-  ready: boolean;
+  backend: RenderBackendState;
   graph: GraphState | null;
   onRevoke: () => void;
   onReopen: () => void;
@@ -26,6 +26,9 @@ export function Controls({
   status: string | null;
 }) {
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
+  const failed = backend === 'failed';
+  const canRun = backend === 'ready' && (!graph || graph.stage === 'ready');
+  const preparing = graph?.stage === 'loading' || graph?.stage === 'overview';
   return (
     <div className="controls">
       <section>
@@ -33,6 +36,7 @@ export function Controls({
         <label>
           Scene preset
           <select
+            disabled={failed}
             value={settings.scene}
             onChange={(e) => onChange({ scene: e.target.value as ScenePreset })}
           >
@@ -52,7 +56,7 @@ export function Controls({
             <button disabled={graph.stage === 'revoked'} onClick={onRevoke}>
               Revoke access
             </button>
-            <button disabled={!ready} onClick={onReopen}>
+            <button disabled={backend !== 'ready'} onClick={onReopen}>
               Reopen graph
             </button>
           </div>
@@ -60,7 +64,7 @@ export function Controls({
       </section>
       <section>
         <h2>Viewport</h2>
-        <fieldset>
+        <fieldset disabled={failed}>
           <legend>Projection</legend>
           <div className="choices">
             {(['isometric', 'plan'] as const).map((mode) => (
@@ -74,7 +78,7 @@ export function Controls({
             ))}
           </div>
         </fieldset>
-        <fieldset>
+        <fieldset disabled={failed}>
           <legend>Color</legend>
           <div className="choices">
             {(['Dark', 'Light', 'Monochrome'] as const).map((option) => (
@@ -97,6 +101,7 @@ export function Controls({
         <label>
           Reduced motion
           <select
+            disabled={failed}
             value={settings.motion}
             onChange={(e) => onChange({ motion: e.target.value as Settings['motion'] })}
           >
@@ -109,11 +114,13 @@ export function Controls({
       <section>
         <h2>Benchmark</h2>
         <p>Measure warm initialization and five camera trajectories on Prisms 10k.</p>
+        {/* Keep the return target focusable while the previous graph opens again. */}
         <button
           className="primary"
           ref={runButton}
-          disabled={!ready || (graph !== null && graph.stage !== 'ready')}
-          onClick={onRun}
+          disabled={!canRun && !preparing}
+          aria-disabled={preparing || undefined}
+          onClick={canRun ? onRun : undefined}
         >
           Run benchmark
         </button>

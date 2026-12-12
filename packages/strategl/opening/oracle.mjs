@@ -7,10 +7,11 @@ export function reference({ scene }, world) {
   const { fragments, nodes, placements } = scene;
   const root = fragments[0];
   const owners = new Map(fragments.map((fragment, i) => [fragment.fragmentId, i]));
+  const containers = new Map(fragments.map((fragment, i) => [fragment.logicalContainerId, i]));
+  const ceilings = fragments.map(() => 0);
   const cells = new Map();
   const positions = [];
   let winner;
-  let ceiling = 0;
   let area = 0;
   function cell(x, y) {
     const u = Math.floor(x / 8) * 8;
@@ -36,7 +37,7 @@ export function reference({ scene }, world) {
     });
     const height = Math.max(...silhouette.boxes.map((box) => box.max[2]));
     positions.push([id, containerId, fragmentId, fragmentIndex, u, v, w, h, heightEnvelope]);
-    ceiling = Math.max(ceiling, heightEnvelope);
+    ceilings[fragmentIndex] = Math.max(ceilings[fragmentIndex], heightEnvelope);
     if (!winner || height > winner.height || (height === winner.height && id < winner.id)) {
       winner = {
         rank,
@@ -65,7 +66,23 @@ export function reference({ scene }, world) {
     area += w * h;
   }
 
+  // The fixtures have no ports. Propagate direct object envelopes to their
+  // ancestors, including empty primaries and mixed direct/child ownership.
+  for (let i = fragments.length - 1; i > 0; i--) {
+    const parent = containers.get(fragments[i].spatialHostId);
+    assert.ok(parent < i);
+    ceilings[parent] = Math.max(ceilings[parent], ceilings[i]);
+  }
+  const bounds = fragments.map(({ u, v, spanU, spanV }, i) => [
+    u,
+    v,
+    0,
+    u + spanU,
+    v + spanV,
+    ceilings[i],
+  ]);
   let sum = 0;
+  const membership = [];
   const grid = [...cells.values()]
     .sort((a, b) => a.v - b.v || a.u - b.u)
     .map(({ u, v, occupied, rows }) => {
@@ -86,6 +103,8 @@ export function reference({ scene }, world) {
         root.v + Math.max(v + h, ...rows.map((row) => row.y + row.h)),
         Math.max(0, ...rows.map((row) => row.heightEnvelope)),
       ];
+      // Placements are in source order. Record the ranks before sorting by slot.
+      membership.push([u, v, rows.map((row) => row.rank)]);
       rows.sort((a, b) => a.y - b.y || a.x - b.x);
       return [
         u,
@@ -107,10 +126,23 @@ export function reference({ scene }, world) {
   const sha = (data) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
   return {
     positions: sha(positions),
+    primaries: sha(
+      fragments.map((f) => [
+        f.fragmentId,
+        f.logicalContainerId,
+        f.spatialHostId,
+        f.role,
+        f.u,
+        f.v,
+        f.spanU,
+        f.spanV,
+      ]),
+    ),
+    primaryBounds: sha(bounds),
     root: {
       id: root.logicalContainerId,
       fragmentId: root.fragmentId,
-      bounds: [root.u, root.v, 0, root.u + root.spanU, root.v + root.spanV, ceiling],
+      bounds: bounds[0],
       count: nodes.length,
       area,
       density: area / (root.spanU * root.spanV),
@@ -119,6 +151,7 @@ export function reference({ scene }, world) {
       winner,
       cells: grid.length,
       grid: sha(grid),
+      membership: sha(membership),
     },
   };
 }

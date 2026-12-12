@@ -1,6 +1,6 @@
-import { check, isAttachedArrayBuffer, isTypedArrayWithLength } from '../guards.js';
+import { check, isAttachedArrayBuffer, isPlainObject, isTypedArrayWithLength } from '../guards.js';
 import type { Attributes, LayoutGraph, LayoutOptions, Port } from '../layout/model.js';
-import { validateOverviewIndex } from '../layout/overview-index.js';
+import { validateOverviewIndexSteps } from '../layout/overview-index.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
 import type {
   PackedFragment,
@@ -11,6 +11,7 @@ import type {
 import { validateSpatialIndex } from '../layout/spatial-index.js';
 import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
 import { checkGridBox } from '../layout/summary-grid.js';
+import { checkPort } from '../layout/validation.js';
 import {
   provideValidatedTargets,
   validateSnapshotSteps,
@@ -29,7 +30,7 @@ function sameAttributes(
   if (a === b) {
     return true;
   }
-  if (!a || typeof a !== 'object' || Array.isArray(a)) {
+  if (!isPlainObject(a)) {
     return false;
   }
   const keys = Object.keys(a);
@@ -40,15 +41,24 @@ function sameAttributes(
 }
 
 function samePorts(a: readonly Port[] | undefined, b: readonly Port[] | undefined): boolean {
-  return (
-    a !== undefined &&
-    Array.isArray(a) &&
-    a.length === (b?.length ?? 0) &&
-    a.every(({ id, u, v, z, side }, i) => {
-      const port = b![i]!;
-      return id === port.id && u === port.u && v === port.v && z === port.z && side === port.side;
-    })
-  );
+  if (a === undefined || !Array.isArray(a) || a.length !== (b?.length ?? 0)) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    const port: unknown = a[i];
+    const expected = b![i]!;
+    if (
+      !isPlainObject(port) ||
+      port.id !== expected.id ||
+      port.u !== expected.u ||
+      port.v !== expected.v ||
+      port.z !== expected.z ||
+      port.side !== expected.side
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function checkRecord(input: LayoutGraph, rank: number, record: PackedNode | PackedLandmark): void {
@@ -58,6 +68,7 @@ function checkRecord(input: LayoutGraph, rank: number, record: PackedNode | Pack
     record.id === id &&
       record.containerId === containerId &&
       (mark ? 'kind' in record && record.kind === mark.kind : !('kind' in record)) &&
+      record.attributes !== undefined &&
       sameAttributes(record.attributes, attributes) &&
       samePorts(record.ports, ports),
     'Invalid graph object',
@@ -129,8 +140,8 @@ function checkFragment(
       fragment.spatialHostId === (container.parentId ?? container.id) &&
       fragment.fragmentId === 'p:' + container.id &&
       samePorts(fragment.ports, container.ports) &&
-      spanU > 0 &&
-      spanV > 0 &&
+      spanU >= 3 &&
+      spanV >= 3 &&
       Number.isSafeInteger(spanU * spanV) &&
       bounds.minU === u &&
       bounds.minV === v &&
@@ -142,8 +153,44 @@ function checkFragment(
     'Invalid graph fragment',
   );
   for (const port of container.ports ?? []) {
+    checkPort(port, spanU, spanV, container.id);
     check(port.z <= bounds.maxHeightZ, 'Invalid graph port bound');
   }
+}
+
+/** A leaf or unary wrapper determines the exact metric. Branches expose
+ * only their outer box until the complete delivery supplies child spans. */
+function checkOverviewExtent(
+  root: SummaryRegion,
+  order: LayoutGraph['containers'],
+  direct: boolean,
+  layout: LayoutOptions,
+): void {
+  const { extent, fragment } = root;
+  if (order.length === 1) {
+    check(extent === (root.count ? SLOT_PITCH : 0), 'Invalid overview extent');
+    return;
+  }
+  let children = 0;
+  for (const row of order) {
+    if (row.parentId === root.id) {
+      children++;
+    }
+  }
+  const side = Math.max(fragment.spanU, fragment.spanV);
+  if (children === 1 && !direct) {
+    check(extent === side, 'Invalid overview extent');
+    return;
+  }
+  const inside = side - 2 * (layout.padding ?? 2);
+  const gap = layout.gap ?? 4;
+  check(
+    Number.isSafeInteger(extent) &&
+      extent >= 3 &&
+      extent <= inside &&
+      (direct || inside <= children * extent + (children - 1) * gap),
+    'Invalid overview extent',
+  );
 }
 
 function* validateOverview(
@@ -151,12 +198,15 @@ function* validateOverview(
   input: LayoutGraph,
   heights: Heights,
   order: LayoutGraph['containers'],
+  layout: LayoutOptions,
 ): Generator<void, void> {
   const { root, members, peak: record } = delivery;
   const { peak, count } = root;
   check(
     root.end === 1 &&
+      Array.isArray(root.rows) &&
       root.rows.length === 0 &&
+      Array.isArray(root.children) &&
       root.children.length === 0 &&
       isTypedArrayWithLength(members, 'Uint32Array', count) &&
       isAttachedArrayBuffer(members.buffer),
@@ -166,25 +216,29 @@ function* validateOverview(
     check(
       record !== null &&
         peak.address === null &&
+        Number.isSafeInteger(peak.fragmentIndex) &&
         order[peak.fragmentIndex]?.id === peak.containerId,
       'Invalid overview peak',
     );
     checkPeak(input, heights, peak, peak.fragmentIndex, heights.peakRank);
     checkRecord(input, peak.rank, record);
   } else {
-    check(record === null, 'Unexpected promoted object');
+    check(peak === null && record === null, 'Unexpected promoted object');
   }
   const seen = new Uint8Array(count);
+  let direct = false;
   yield* validateGrid(root, input, heights, {
     unordered: true,
     rankAt(ordinal) {
       const rank = members[ordinal]!;
       check(rank < count && !seen[rank], 'Invalid overview rank');
       seen[rank] = 1;
+      direct ||= objectAt(input, rank).containerId === root.id;
       return rank;
     },
   });
-  validateOverviewIndex(delivery.overviewIndex, [root], 0);
+  checkOverviewExtent(root, order, direct, layout);
+  yield* validateOverviewIndexSteps(delivery.overviewIndex, [root], 0);
 }
 
 function* matchSource(
@@ -229,7 +283,7 @@ function* matchSource(
   }
 }
 
-function sameRoot(a: SummaryRegion, b: SummaryRegion): void {
+function* sameRoot(a: SummaryRegion, b: SummaryRegion): Generator<void, void> {
   check(
     a.fragment.spanU === b.fragment.spanU &&
       a.fragment.spanV === b.fragment.spanV &&
@@ -241,6 +295,9 @@ function sameRoot(a: SummaryRegion, b: SummaryRegion): void {
     'Graph root changed',
   );
   for (let i = 0; i < a.cells.length; i++) {
+    if (i && !(i % 256)) {
+      yield;
+    }
     const x = a.cells[i]!,
       y = b.cells[i]!;
     check(
@@ -264,6 +321,7 @@ function* validateHierarchy(
   input: LayoutGraph,
   heights: Heights,
   targets: ValidatedTargetData,
+  overview?: OverviewDelivery,
 ): Generator<void, void> {
   const { model, snapshot } = delivery;
   const { regions, regionByRank, regionByFragment } = model;
@@ -287,17 +345,23 @@ function* validateHierarchy(
   let rows = 0;
   let primaries = 0;
   for (let i = regions.length - 1; i >= 0; i--) {
-    if (!(i % 64)) {
+    // Each region also visits its rows and the supports of every child.
+    if (!(i % 8)) {
       yield;
     }
     const region = regions[i]!;
     const { fragmentIndex, fragment, kind, children, bounds, peak } = region;
     const primary = kind === 'primary';
     check(
-      fragment === fragments[fragmentIndex] &&
+      Number.isSafeInteger(fragmentIndex) &&
+        fragment === fragments[fragmentIndex] &&
         region.id === fragment.logicalContainerId &&
         (primary
-          ? regionByFragment[fragmentIndex] === i && bounds === fragment.bounds
+          ? regionByFragment[fragmentIndex] === i &&
+            bounds === fragment.bounds &&
+            region.level === 0 &&
+            region.tileU === 0 &&
+            region.tileV === 0
           : kind === 'direct' || kind === 'group') &&
         Number.isSafeInteger(region.level) &&
         region.level >= 0 &&
@@ -357,6 +421,8 @@ function* validateHierarchy(
         promote(child.peak.rank);
       }
     }
+    let previousU = -Infinity;
+    let previousV = -Infinity;
     for (const rank of region.rows) {
       check(
         Number.isSafeInteger(rank) &&
@@ -379,6 +445,9 @@ function* validateHierarchy(
       const columns = chunk[table];
       const u = chunk.origin[0]! + columns.u[row]!,
         v = chunk.origin[1]! + columns.v[row]!;
+      check(v > previousV || (v === previousV && u > previousU), 'Invalid summary row order');
+      previousU = u;
+      previousV = v;
       const { heightEnvelope = 1, footprint } = objectAt(input, rank);
       check(
         columns.fragmentIndex[row] === fragmentIndex &&
@@ -430,6 +499,7 @@ function* validateHierarchy(
     }
     yield* validateGrid(region, input, heights, {
       unordered: false,
+      ...(i === 0 && overview ? { acceptedMembers: overview.members } : {}),
       rankAt(_ordinal, u, v, w, h) {
         const rank = ranks.get(location(u, v));
         check(
@@ -469,6 +539,9 @@ export function* validateDelivery(
     root.kind === 'primary' &&
       root.id === order[0]!.id &&
       root.parent === -1 &&
+      root.level === 0 &&
+      root.tileU === 0 &&
+      root.tileV === 0 &&
       root.fragmentIndex === 0 &&
       root.fragment.u === origin.u &&
       root.fragment.v === origin.v &&
@@ -479,18 +552,18 @@ export function* validateDelivery(
     'Invalid graph root',
   );
   if (delivery.phase === 'overview') {
-    yield* validateOverview(delivery, input, heights, order);
+    yield* validateOverview(delivery, input, heights, order, layout);
     return;
   }
   const { snapshot, model, index, overviewIndex } = delivery;
   if (overview) {
-    sameRoot(overview.root, root);
+    yield* sameRoot(overview.root, root);
   }
   check(snapshot.origin.u === origin.u && snapshot.origin.v === origin.v, 'Invalid graph origin');
   yield* matchSource(snapshot, input, order);
   const { structure, targets } = yield* validateSnapshotSteps(snapshot, true);
   yield* validateSpatialIndex(index, structure);
-  yield* validateHierarchy(delivery, input, heights, targets!);
-  validateOverviewIndex(overviewIndex, model.regions, 0);
+  yield* validateHierarchy(delivery, input, heights, targets!, overview);
+  yield* validateOverviewIndexSteps(overviewIndex, model.regions, 0);
   provideValidatedTargets(snapshot, targets!);
 }

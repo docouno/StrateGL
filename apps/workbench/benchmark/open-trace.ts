@@ -73,7 +73,8 @@ export function measurePresentation(
           main.filter((e) => e.name === name && e.ph === 'X' && contains(e, active)),
           name,
         );
-      const surface = during('FireAnimationFrame').args.data?.frame;
+      const callback = during('FireAnimationFrame');
+      const surface = callback.args.data?.frame;
       const task = during('ProxyMain::BeginMainFrame');
       one(
         main.filter(
@@ -180,12 +181,18 @@ export function measurePresentation(
         events.filter((e) => e.name === 'Display::FrameDisplayed' && e.ts === display),
         'display feedback',
       );
-      if (!(active >= start.ts && display >= draw.ts && display < end)) {
+      if (!(
+        callback.ts >= start.ts &&
+        contains(task, callback.ts) &&
+        display >= draw.ts &&
+        display < end
+      )) {
         throw new Error('Incomplete presentation interval.');
       }
       return {
         frameId,
         selectable,
+        callbackStart: callback.ts,
         active,
         display,
         surface,
@@ -199,7 +206,9 @@ export function measurePresentation(
     });
     const intervals = samples.map((s, i) => {
       const next = samples[i + 1];
-      const activeUntil = next?.active ?? end;
+      // The next draw commits its targets inside the callback, before
+      // onFrame marks them. Only the time before that callback is certain.
+      const activeUntil = next?.callbackStart ?? end;
       const visibleUntil = next?.display ?? end;
       if (
         s.active >= activeUntil ||
@@ -212,10 +221,19 @@ export function measurePresentation(
       return { ...s, activeUntil, visibleUntil };
     });
     const first = intervals.find(
-      (s) => s.selectable && s.display < Math.min(s.activeUntil, s.visibleUntil),
+      (s, i) =>
+        s.selectable && s.display < s.visibleUntil && s.display < (intervals[i + 1]?.active ?? end),
     );
     if (!first) {
       throw new Error('No confirmed overlap of visibility and CPU picking.');
+    }
+    if (first.display >= first.activeUntil) {
+      return {
+        t0: start.ts,
+        intervals,
+        status: 'unverified',
+        reason: 'Display during an unobserved target change.',
+      };
     }
     const durationMs = (first.display - start.ts) / 1000;
     return {

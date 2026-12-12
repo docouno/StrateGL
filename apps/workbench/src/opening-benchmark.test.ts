@@ -1,28 +1,35 @@
 // @vitest-environment node
 import { expect, it } from 'vitest';
+import { matchesOpening, openingReference } from '../benchmark/open-coverage.js';
 import { measurePresentation } from '../benchmark/open-trace.js';
 
 function event(name: string, ts: number, ph = 'I', args = {}, dur = 0) {
   return { name, ts: ts * 1000, pid: 3, tid: 4, ph, args, dur: dur * 1000 };
 }
 
-function frame(id: number, active: number, displayed: number) {
+function frame(id: number, active: number, displayed: number, callbackStart = active - 1) {
   const begin = { sequence_number: id, source_id: 17 };
   const main_frame_id = '98357181919001014' + id;
   return [
     event('open/frame/' + id, active),
-    event('AnimationFrame', active - 1, 'b', {
+    event('AnimationFrame', callbackStart, 'b', {
       id: 'a' + id,
       animation_frame_timing_info: { begin_frame_id: begin },
     }),
     event(
       'ProxyMain::BeginMainFrame',
-      active - 1,
+      callbackStart,
       'X',
       { begin_frame_id: id, main_frame_pipeline: { main_frame_id } },
-      3,
+      active - callbackStart + 2,
     ),
-    event('FireAnimationFrame', active - 1, 'X', { data: { frame: 'page' } }, 2),
+    event(
+      'FireAnimationFrame',
+      callbackStart,
+      'X',
+      { data: { frame: 'page' } },
+      active - callbackStart + 1,
+    ),
     event('DrawingBuffer::prepareMailbox', active + 1, 'X'),
     event(
       'MainFrame.Draw',
@@ -51,6 +58,44 @@ const frames = [
   { frameId: 2, selectable: true },
 ];
 
+const fixture = {
+  shape: 'flat',
+  n: 50000,
+  sha256: '3e3a8583daa07fc14fa97df40252c725afe0618c38e2efebef6911f034b4864c',
+};
+
+it('requires the complete visible opening for the exact graph and projection', () => {
+  const expected = openingReference(fixture, 'plan');
+  const sample = {
+    stage: 'overview',
+    surface: { visible: true },
+    probed: true,
+    root: { minU: 0, minV: 0, minZ: 0, maxU: 467, maxV: 492, maxHeightZ: 0 },
+    target: {
+      bounds: { minU: 401, minV: 19, minZ: 0, maxU: 404, maxV: 21, maxHeightZ: 32 },
+      address: null,
+    },
+    stats: { detail: 'summary' as const, visibleInstances: 1, submittedInstances: 13505 },
+  };
+  expect(matchesOpening(sample, expected)).toBe(true);
+  expect(matchesOpening(sample, openingReference(fixture, 'isometric'))).toBe(false);
+  expect(() => openingReference({ ...fixture, sha256: 'different' }, 'plan')).toThrow();
+  for (const change of [
+    { stats: { ...sample.stats, submittedInstances: 2 } },
+    { stats: { ...sample.stats, submittedInstances: 13506 } },
+    { stats: { ...sample.stats, visibleInstances: 2 } },
+    { root: { ...sample.root, maxU: 100 } },
+    { surface: { visible: false } },
+    { probed: false },
+    { stage: 'ready' },
+  ]) {
+    expect(matchesOpening({ ...sample, ...change }, expected)).toBe(false);
+  }
+  const ready = { ...sample, stage: 'ready', target: { ...sample.target, address: { row: 5 } } };
+  expect(matchesOpening(ready, expected)).toBe(true);
+  expect(matchesOpening(ready, { ...expected, readyRows: 13506 })).toBe(false);
+});
+
 function trace(t2: number, first = 240) {
   return [
     event('open/start', 0),
@@ -72,6 +117,34 @@ it('skips the visible frame whose targets have already changed', () => {
     frameId: 1,
     status: 'pass',
   });
+});
+
+it('treats a display during the next draw as ambiguous until its target mark', () => {
+  const delayed = (first: number) =>
+    measurePresentation(
+      [
+        event('open/start', 0),
+        ...frame(1, 220, first),
+        ...frame(2, 242, 257, 235),
+        event('open/end', 300),
+      ],
+      frames,
+      false,
+    );
+  expect(delayed(240)).toMatchObject({
+    status: 'unverified',
+    intervals: [{ activeUntil: 235000, display: 240000 }, { active: 242000 }],
+  });
+  expect(delayed(235).status).toBe('unverified');
+  expect(delayed(234)).toMatchObject({
+    durationMs: 234,
+    intervals: [
+      { activeUntil: 235000, visibleUntil: 257000 },
+      { callbackStart: 235000, active: 242000 },
+    ],
+    status: 'pass',
+  });
+  expect(delayed(242)).toMatchObject({ durationMs: 257, status: 'fail' });
 });
 
 it('requires a selectable frame strictly before 250 ms', () => {

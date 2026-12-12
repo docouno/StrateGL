@@ -1,4 +1,4 @@
-import { encodeEdges, decodeEdges } from './edges.js';
+import { decodeEdges } from './edges.js';
 import { readGraph, prepareGraph, type Box, type GraphInput } from './graph.js';
 import { groundAxisRange } from './grid.js';
 import type {
@@ -25,7 +25,8 @@ import {
 import { measure, safeInteger, SLOT_PITCH } from './shelves.js';
 import { checkPort, uint32 } from './validation.js';
 
-function validateOptions(options: LayoutOptions): Point {
+/** Read inherited options and getters exactly once before validating or cloning. */
+export function captureLayout(options: LayoutOptions = {}): LayoutOptions & { origin: Point } {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('Invalid layout options');
   }
@@ -33,8 +34,9 @@ function validateOptions(options: LayoutOptions): Point {
   if (!origin) {
     throw new Error('Invalid origin');
   }
-  safeInteger(origin.u, 'origin.u');
-  safeInteger(origin.v, 'origin.v');
+  const { u, v } = origin;
+  safeInteger(u, 'origin.u');
+  safeInteger(v, 'origin.v');
   if (gap !== undefined) {
     safeInteger(gap, 'gap', 1);
   }
@@ -45,7 +47,13 @@ function validateOptions(options: LayoutOptions): Point {
   if (!Number.isFinite(reserveRatio) || reserveRatio < 0) {
     throw new Error('Invalid reserveRatio');
   }
-  return { u: origin.u, v: origin.v };
+  return {
+    origin: { u, v },
+    minFreeSlots,
+    reserveRatio,
+    ...(gap === undefined ? {} : { gap }),
+    ...(padding === undefined ? {} : { padding }),
+  };
 }
 
 export interface PlacementPlan {
@@ -119,7 +127,8 @@ export function* planLayout(
   options: LayoutOptions = {},
   peakRank = -1,
 ): Generator<void, PlacementPlan> {
-  const origin = validateOptions(options);
+  const layout = captureLayout(options);
+  const { origin } = layout;
   const prepared = yield* prepareGraph(graph);
   const { order, owners, containers } = prepared;
   const links = yield* localLinks(owners, graph.edges);
@@ -128,7 +137,7 @@ export function* planLayout(
     if (i && i % 512 === 0) {
       yield;
     }
-    yield* measure(order[i]!, prepared, options);
+    yield* measure(order[i]!, prepared, layout);
   }
 
   // Every offset is nonnegative and every rectangle lies inside this primary.
@@ -251,8 +260,7 @@ export function* finishLayout(plan: PlacementPlan): Generator<void, GraphLayout>
 
 /** Exhaust the same two stages used for progressive opening. */
 export function layoutGraph(input: LayoutGraph, options: LayoutOptions = {}): GraphLayout {
-  const graph = readGraph(input);
-  const edges = drain(encodeEdges(graph));
-  const plan = drain(planLayout({ ...graph, edges }, options));
+  const graph = drain(readGraph(input));
+  const plan = drain(planLayout(graph, options));
   return drain(finishLayout(plan));
 }

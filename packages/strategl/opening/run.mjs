@@ -57,7 +57,9 @@ async function run(input, version, mode, path, expected) {
         if (current === 'failed') {
           throw new Error(globalThis.states.at(-1).reason);
         }
-        return current === wanted && globalThis.engine.getStats().idle;
+        return (
+          current === wanted && globalThis.opening.log.held && globalThis.engine.getStats().idle
+        );
       },
       stage,
       { timeout: 55_000 },
@@ -99,7 +101,7 @@ async function run(input, version, mode, path, expected) {
     assert.equal(worker, path !== 'main');
     assert.equal(trees, 1);
     const early = await page.evaluate(() => globalThis.inspect());
-    assert.deepEqual(early.root, expected.root);
+    assert.deepEqual(early, { root: expected.root, primaries: expected.primaries });
     const coverage = await page.evaluate(
       async (mode) => (await import('/browser.mjs')).coverage(mode),
       mode,
@@ -185,6 +187,20 @@ async function run(input, version, mode, path, expected) {
       assert.ok(state.same);
       assert.deepEqual(state.key, version);
     }
+    // Drop the previous cut as well as the highlights. A zoomed-in part
+    // can otherwise remain expanded inside the selector's hysteresis band.
+    await page.mouse.move(-1, -1);
+    await page.evaluate(() => {
+      const { engine, opening } = globalThis;
+      engine.interaction.clearSelection();
+      engine.interaction.setFocus(null);
+      engine.interaction.setHover(null);
+      const { maxU, maxV } = opening.deliveries.overview.root.bounds;
+      engine.flyTo({ centerU: maxU + 1024, centerV: maxV + 1024, zoom: 10 }, 0);
+    });
+    const outside = await wait('ready');
+    assert.equal(outside.stats.submittedInstances, 0);
+    assert.equal(outside.stats.visibleInstances, 0);
     await page.evaluate(() =>
       globalThis.engine.fitBounds(globalThis.opening.deliveries.overview.root.bounds, {
         paddingCss: 8,
@@ -193,6 +209,12 @@ async function run(input, version, mode, path, expected) {
     );
     const returned = await wait('ready');
     assert.deepEqual(returned.pose, initial.pose);
+    assert.deepEqual(returned.selection, []);
+    assert.equal(returned.hover, null);
+    assert.equal(returned.focus, null);
+    assert.equal(returned.stats.requiredInstances, null);
+    assert.equal(returned.stats.detailTransition, null);
+    assert.ok(returned.stats.submittedInstances > 0);
     assert.deepEqual(await page.evaluate(() => globalThis.inspect()), expected);
     assert.deepEqual(errors, []);
     return {
@@ -207,6 +229,9 @@ async function run(input, version, mode, path, expected) {
       pixel,
       overviewRows: initial.stats.submittedInstances,
       focusedRows: final.stats.submittedInstances,
+      readyRows: returned.stats.submittedInstances,
+      readyVisible: returned.stats.visibleInstances,
+      readyDetail: returned.stats.detail,
       execution: final.states.at(-1).execution,
       clientIndexBuilds: final.trees,
       ...final.log,

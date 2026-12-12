@@ -136,11 +136,14 @@ const ROLES_BY_MASK: readonly (readonly HighlightRole[])[] = /* @__PURE__ */ (()
   ]))();
 
 export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
-  return {
-    snapshot,
-    view: undefined,
-    ...(takeValidatedTargets(snapshot) ?? validateSceneSnapshot(snapshot, true)),
-  };
+  return { snapshot, view: undefined, ...validateSceneSnapshot(snapshot, true) };
+}
+
+/** Only an engine-owned delivery stays private from validation to installation. */
+export function buildGraphTargets(snapshot: SceneSnapshot): TargetIndex {
+  const targets = takeValidatedTargets(snapshot);
+  check(targets !== undefined, 'Missing validated graph targets');
+  return { snapshot, view: null, ...targets };
 }
 
 const EMPTY_ROWS = /* @__PURE__ */ new Uint32Array();

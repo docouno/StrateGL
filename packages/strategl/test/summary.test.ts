@@ -7,7 +7,13 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from '../src/layout.js';
-import { buildSummaries, RUN_STRIDE, type SummaryRegion } from '../src/layout/summary.js';
+import {
+  buildSummaries,
+  prepareSummaries,
+  RUN_STRIDE,
+  type SummaryRegion,
+} from '../src/layout/summary.js';
+import { sortSummary } from '../src/layout/summary-sort.js';
 import { createSelector } from '../src/runtime/selector.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { checkFlatBlocks } from './block-pages.js';
@@ -426,6 +432,50 @@ it('checks containment, integer grid and disjoint interiors, allowing a shared b
   expect(() => make({ fragments: [outer!, left!, overlap] })).toThrow(/Overlapping/);
 });
 
+it('yields during a wide sibling sweep before reporting overlapping interiors', () => {
+  const { scene } = layoutGraph(flat(4097));
+  const first = scene.placements[0]!;
+  const snapshot = packScene({
+    ...scene,
+    placements: scene.placements.map((row, i) =>
+      i === 4096 ? { ...row, u: first.u, v: first.v } : row,
+    ),
+  });
+  let scanned = 0;
+  const steps = prepareSummaries(snapshot, () => {
+    scanned++;
+    return 1;
+  });
+  let pauses = 0;
+  expect(() => {
+    while (!steps.next().done) {
+      if (scanned === snapshot.nodes.length) {
+        pauses++;
+      }
+    }
+  }).toThrow(/Overlapping/);
+  expect(pauses).toBeGreaterThan(1);
+});
+
+it('bounds comparisons per step and preserves ties across uneven runs', () => {
+  const items = Array.from({ length: 32_771 }, (_, index) => ({ index, key: (index * 37) % 73 }));
+  const expected = items.slice().sort((a, b) => a.key - b.key);
+  let comparisons = 0;
+  const steps = sortSummary(items, (a, b) => {
+    comparisons++;
+    return a.key - b.key;
+  });
+  for (;;) {
+    comparisons = 0;
+    const result = steps.next();
+    expect(comparisons).toBeLessThan(16_384);
+    if (result.done) {
+      expect(result.value).toEqual(expected);
+      break;
+    }
+  }
+});
+
 it('partitions only wide lists and keeps crossing landmarks whole across chunk boundaries', () => {
   const small = buildSummaries(packScene(layoutGraph(flat(256)).scene), () => 1);
   expect(small.regions).toHaveLength(1);
@@ -461,6 +511,12 @@ it('partitions only wide lists and keeps crossing landmarks whole across chunk b
   expect(first.regions.flatMap((part) => part.rows).sort((a, b) => a - b)).toEqual(
     Array.from({ length: 257 }, (_, i) => i),
   );
+  const places = new Map(shifted.placements.map((row) => [row.entityId, row]));
+  const byRank = [...shifted.nodes, ...shifted.landmarks].map(({ id }) => places.get(id)!);
+  for (const { rows } of first.regions) {
+    const positions = rows.map((rank) => byRank[rank]!);
+    expect(positions).toEqual(positions.toSorted((a, b) => a.v - b.v || a.u - b.u));
+  }
   const leaf = first.regions[first.regionByRank[256]!]!;
   expect(leaf).toMatchObject({
     kind: 'direct',
@@ -500,6 +556,10 @@ it('bounds broad primary groups and separates a mixed owner’s direct objects',
         expect(part.count).toBe(0);
         expect(part.children.length).toBeGreaterThan(1);
         expect(part.children.length).toBeLessThanOrEqual(part.level ? 4 : 256);
+        if (part.level === 0) {
+          const positions = part.children.map((child) => model.regions[child]!.fragment);
+          expect(positions).toEqual(positions.toSorted((a, b) => a.v - b.v || a.u - b.u));
+        }
       }
       for (const child of part.children) {
         expect(model.regions[child]!.parent).toBe(index);

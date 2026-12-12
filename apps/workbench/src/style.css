@@ -191,7 +191,9 @@ a:focus-visible {
 .graph-actions {
   margin-top: 12px;
 }
-.controls button:disabled {
+.panel nav button:disabled,
+.controls button:disabled,
+.controls button[aria-disabled='true'] {
   cursor: default;
   opacity: 0.55;
 }

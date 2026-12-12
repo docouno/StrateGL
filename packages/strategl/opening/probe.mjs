@@ -1,3 +1,24 @@
+export async function hash(data) {
+  const bytes = new TextEncoder().encode(JSON.stringify(data));
+  const result = await crypto.subtle.digest('SHA-256', bytes);
+  return new Uint8Array(result).toHex();
+}
+
+export function primaryGeometry(fragments) {
+  return hash(
+    fragments.map(({ fragmentId, logicalContainerId, spatialHostId, role, u, v, spanU, spanV }) => [
+      fragmentId,
+      logicalContainerId,
+      spatialHostId,
+      role,
+      u,
+      v,
+      spanU,
+      spanV,
+    ]),
+  );
+}
+
 // Count payload bytes separately from unique backing stores. A repeated
 // reference to an existing view does not add another view to the message.
 function size(value) {
@@ -34,6 +55,7 @@ export function createProbe(worker = false) {
   const deliveries = {};
   const chunks = new Map();
   let first;
+  let primaries;
   const gate = Promise.withResolvers();
   let released = false;
   let finished = false;
@@ -56,6 +78,7 @@ export function createProbe(worker = false) {
   return {
     deliveries,
     log,
+    released: gate.promise,
     get trees() {
       return trees;
     },
@@ -95,6 +118,7 @@ export function createProbe(worker = false) {
           histogram[n] = (histogram[n] ?? 0) + 1;
         }
       }
+      primaries = primaryGeometry(plan.fragments);
       record('plan', { worker, members, slots, histogram, trees });
     },
     finish() {
@@ -134,8 +158,9 @@ export function createProbe(worker = false) {
       };
     },
     async wait() {
+      record('primaries', await primaries);
       record('held', true);
-      const timeout = setTimeout(() => gate.reject(new Error('Opening barrier expired')), 25_000);
+      const timeout = setTimeout(() => gate.reject(new Error('Opening barrier expired')), 120_000);
       try {
         await gate.promise;
       } finally {

@@ -167,8 +167,9 @@ export function* prepareSummaries(
     'Summary regions do not support corridors or routed edges',
   );
   const byId = new Map<string, Leaf>();
-  const direct = fragments.map((): SummaryPeak[] => []);
+  const direct = new Array<SummaryPeak[]>(fragments.length);
   const leaves = new Array<Leaf>(snapshot.nodes.length + snapshot.landmarks.length);
+  let scanned = 0;
   for (const [index, chunk] of snapshot.chunks.entries()) {
     if (!(index % 32)) {
       yield;
@@ -176,6 +177,9 @@ export function* prepareSummaries(
     for (const kind of ['nodes', 'landmarks'] as const) {
       const columns = chunk[kind];
       for (let row = 0; row < columns.entityIndex.length; row++) {
+        if (++scanned % 512 === 0) {
+          yield;
+        }
         const entity = columns.entityIndex[row]!;
         const { id, containerId, ports } = snapshot[kind][entity]!;
         const fragmentIndex = columns.fragmentIndex[row]!;
@@ -216,16 +220,19 @@ export function* prepareSummaries(
           'Summary bounds exclude a height envelope',
         );
         for (const port of ports) {
+          if (++scanned % 512 === 0) {
+            yield;
+          }
           check(port.z <= fragment.bounds.maxHeightZ, 'Summary bounds exclude a port');
         }
-        direct[fragmentIndex]!.push(peak);
+        (direct[fragmentIndex] ??= []).push(peak);
         byId.set(id, leaf);
         leaves[peak.rank] = leaf;
       }
     }
   }
 
-  const { order, regionByFragment, regionByRank } = buildSummaryTree(snapshot, direct);
+  const { order, regionByFragment, regionByRank } = yield* buildSummaryTree(snapshot, direct);
   const regions = new Array<SummaryRegion>(order.length);
   const branches = new Array<Reduction>(order.length);
   const grids = new Array<{ groups: GridMember[][]; cells: SummaryCell[] }>(order.length);
@@ -234,16 +241,19 @@ export function* prepareSummaries(
   // tree and the sparse cells retain references to the same mutable leaves.
   const offsets = [0];
   const members: Leaf[] = [];
+  scanned = 0;
   for (const { rows } of order) {
+    scanned += 1 + rows.length;
+    if (scanned >= 2048) {
+      scanned = 0;
+      yield;
+    }
     for (const rank of rows) {
       members.push(leaves[rank]!);
     }
     offsets.push(members.length);
   }
   for (let i = order.length - 1; i >= 0; i--) {
-    if (!(i % 16)) {
-      yield;
-    }
     const part = order[i]!;
     const { rows, children, fragmentIndex, bounds } = part;
     const fragment = fragments[fragmentIndex]!;
@@ -253,6 +263,9 @@ export function* prepareSummaries(
     branches[i] = branch;
     branch.regionIndex = i;
     const { peak, count, occupiedArea } = branch;
+    if (count >= 1024 || i % 16 === 0) {
+      yield;
+    }
     const end = children.length ? regions[children.at(-1)!]!.end : i + 1;
     const only = children.length === 1 ? regions[children[0]!]!.fragment : undefined;
     // Equal unary frames have exactly the same members, grid and peak.
@@ -263,7 +276,7 @@ export function* prepareSummaries(
       only.spanU === fragment.spanU &&
       only.spanV === fragment.spanV
         ? grids[children[0]!]!
-        : yield* buildGrid(fragment, members.slice(offsets[i], offsets[end]), peak, shared);
+        : yield* buildGrid(fragment, members, offsets[i]!, offsets[end]!, peak, shared);
     grids[i] = grid;
     // The first delivery has no child hierarchy yet. Both roots reduce
     // the same ordered grid, regardless of how its members were placed.

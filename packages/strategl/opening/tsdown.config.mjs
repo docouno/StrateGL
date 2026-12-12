@@ -25,7 +25,7 @@ export default defineConfig({
         if (id.endsWith('/layout/overview-index.ts') || id.endsWith('/layout/spatial-index.ts')) {
           return inject(
             code,
-            /export function\*? build(?:OverviewIndex|SpatialIndexSteps)\([^)]*\)[^{]*\{/,
+            /export function\* build(?:Overview|Spatial)IndexSteps\([^)]*\)[^{]*\{/,
             '$& globalThis.opening?.countTree();',
           );
         }
@@ -80,6 +80,14 @@ export default defineConfig({
             code,
             'function accept(result: GraphDelivery): void {',
             '$& globalThis.opening.capture(result);',
+          );
+          // A slow software GPU can spend the entire reply timeout drawing
+          // test gestures while the producer is forbidden to send that reply.
+          // Arm the unchanged final deadline when the test lets it run again.
+          code = inject(
+            code,
+            /else if \(phase === 'complete'\) \{\s*waitForResult\(\);/,
+            "else if (phase === 'complete') { globalThis.opening.released.then(() => { if (!signal.aborted && phase === 'complete') waitForResult(); });",
           );
           return inject(
             code,

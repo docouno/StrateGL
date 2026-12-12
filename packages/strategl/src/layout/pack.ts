@@ -212,7 +212,7 @@ export function* packSceneSteps(
   }
   for (const kind of ['nodes', 'landmarks'] as const) {
     for (let i = 0; i < index[kind].length; i++) {
-      if (!(i % 2048)) {
+      if (!(i % 512)) {
         yield;
       }
       packObject(index[kind][i]!, i, kind);

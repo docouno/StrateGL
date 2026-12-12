@@ -1,6 +1,7 @@
 import { check, isAttachedArrayBuffer, isTypedArrayWithLength } from '../guards.js';
 import {
-  packTree,
+  INDEX_BATCH,
+  packTreeSteps,
   RADIX_SORT_THRESHOLD,
   SPATIAL_NODE_SIZE,
   treeLevelCount,
@@ -9,6 +10,7 @@ import {
   type PackedTree,
 } from './packed-tree.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
+import { drain } from './steps.js';
 import type { SummaryShape } from './summary.js';
 
 /** One immutable buffer per overview. Peaks and block heights can change in place. */
@@ -22,46 +24,59 @@ export interface OverviewIndex extends PackedTree {
   readonly refs: Uint32Array<ArrayBuffer>;
 }
 
-function leafCount(regions: readonly SummaryShape[], ground: readonly PackedFragment[]): number {
-  let total = ground.length + regions.length;
-  for (const { cells } of regions) {
-    for (const cell of cells) {
-      if (cell.count > 0) {
-        total++;
-      }
-    }
-  }
-  return total;
-}
-
-function forEachLeaf(
+/** Count or visit in reference order. Empty cells also consume the traversal budget. */
+function* visitLeaves(
   regions: readonly SummaryShape[],
   ground: readonly PackedFragment[],
-  visit: (leaf: number, region: number, row: number, bounds: Bounds) => void,
-): void {
+  visit?: (leaf: number, region: number, row: number, bounds: Bounds) => void,
+): Generator<void, number> {
   let leaf = 0;
+  let scanned = 0;
   for (let i = 0; i < regions.length; i++) {
+    if (!(++scanned % INDEX_BATCH)) {
+      yield;
+    }
     const { bounds, cells } = regions[i]!;
-    visit(leaf++, i + 1, 0, bounds);
+    visit?.(leaf, i + 1, 0, bounds);
+    leaf++;
     for (let j = 0; j < cells.length; j++) {
+      if (!(++scanned % INDEX_BATCH)) {
+        yield;
+      }
       const cell = cells[j]!;
       if (cell.count > 0) {
-        visit(leaf++, i + 1, j + 1, cell.bounds);
+        visit?.(leaf, i + 1, j + 1, cell.bounds);
+        leaf++;
       }
     }
   }
+  if (!visit) {
+    return leaf + ground.length;
+  }
   for (let i = 0; i < ground.length; i++) {
+    if (!(++scanned % INDEX_BATCH)) {
+      yield;
+    }
     visit(leaf++, 0, i, ground[i]!.bounds);
   }
+  return leaf;
 }
 
-/** In a mounted scene each primary's peak entry also encloses its ground. */
 export function buildOverviewIndex(
   regions: readonly SummaryShape[],
   geometryRevision: number,
   ground: readonly PackedFragment[] = [],
 ): OverviewIndex {
-  const count = leafCount(regions, ground);
+  return drain(buildOverviewIndexSteps(regions, geometryRevision, ground));
+}
+
+/** In a mounted scene each primary's peak entry also encloses its ground. */
+export function* buildOverviewIndexSteps(
+  regions: readonly SummaryShape[],
+  geometryRevision: number,
+  ground: readonly PackedFragment[] = [],
+): Generator<void, OverviewIndex> {
+  const count = yield* visitLeaves(regions, ground);
   const nodes = treeNodeCount(count);
   const levels = treeLevelCount(count);
   check(nodes <= 0xffffffff, 'Too many overview entries');
@@ -79,7 +94,7 @@ export function buildOverviewIndex(
     refs,
   };
   const leaves = new Float64Array(count * 6);
-  forEachLeaf(regions, ground, (i, region, row, bounds) => {
+  yield* visitLeaves(regions, ground, (i, region, row, bounds) => {
     refs[i * 2] = region;
     refs[i * 2 + 1] = row;
     leaves[i * 6] = bounds.minU;
@@ -90,7 +105,7 @@ export function buildOverviewIndex(
     leaves[i * 6 + 5] = bounds.maxHeightZ;
   });
   const radix = count >= RADIX_SORT_THRESHOLD;
-  packTree(
+  yield* packTreeSteps(
     index,
     0,
     0,
@@ -133,15 +148,24 @@ export function buildPartRanges({ indices, levels, refs }: OverviewIndex): Uint3
   return ranges;
 }
 
-/** Validate the received permutation and its correspondence to these records without repacking. */
 export function validateOverviewIndex(
   index: OverviewIndex,
   regions: readonly SummaryShape[],
   geometryRevision: number,
   ground: readonly PackedFragment[] = [],
 ): void {
+  drain(validateOverviewIndexSteps(index, regions, geometryRevision, ground));
+}
+
+/** Validate the received permutation and its correspondence to these records without repacking. */
+export function* validateOverviewIndexSteps(
+  index: OverviewIndex,
+  regions: readonly SummaryShape[],
+  geometryRevision: number,
+  ground: readonly PackedFragment[] = [],
+): Generator<void, void> {
   const { boxes, indices, levels, refs } = index;
-  const count = leafCount(regions, ground);
+  const count = yield* visitLeaves(regions, ground);
   const nodes = treeNodeCount(count);
   const levelCount = treeLevelCount(count);
   check(
@@ -162,12 +186,15 @@ export function validateOverviewIndex(
       refs.byteOffset + refs.byteLength === boxes.buffer.byteLength,
     'Invalid overview index sections',
   );
-  validatePackedTree(index, count, 0, nodes, 0, levelCount);
+  yield* validatePackedTree(index, count, 0, nodes, 0, levelCount);
   const position = new Uint32Array(count);
   for (let i = 0; i < count; i++) {
+    if (i && !(i % INDEX_BATCH)) {
+      yield;
+    }
     position[indices[i]!] = i;
   }
-  forEachLeaf(regions, ground, (i, region, row, bounds) => {
+  yield* visitLeaves(regions, ground, (i, region, row, bounds) => {
     const offset = position[i]! * 6;
     check(
       refs[i * 2] === region &&

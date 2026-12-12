@@ -1,4 +1,4 @@
-import type { Container, LayoutGraph } from 'strategl/layout';
+import type { Container, LayoutGraph, PlacedScene } from 'strategl/layout';
 import type { PlacedPreset } from './settings.js';
 
 type GraphNode = LayoutGraph['nodes'][number];
@@ -90,6 +90,15 @@ function flat(): LayoutGraph {
     nodes: Array.from({ length: 100_000 }, (_, i) => node('n' + i, 'R', i === 0 ? 4 : 1)),
     landmarks: [],
     edges: [],
+  };
+}
+
+// Only n0 differs from its siblings. The layout keeps placement rows in input order.
+export function flatSpecimens(scene: LayoutGraph | PlacedScene) {
+  return {
+    nodes: scene.nodes.slice(0, 2),
+    landmarks: scene.landmarks,
+    ...('placements' in scene && { placements: scene.placements.slice(0, 2) }),
   };
 }
 

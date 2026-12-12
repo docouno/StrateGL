@@ -15,7 +15,7 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from 'strategl/layout';
-import { flatPreset, lodPresets } from './lod-presets.js';
+import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
 import type { PlacedPreset, ScenePreset } from './settings.js';
 
 function mixedGraph(): LayoutGraph {
@@ -78,7 +78,11 @@ export function prepareSource(scene: ScenePreset, access: number) {
         new Worker(new URL('./layout.worker.ts', import.meta.url), { type: 'module' }),
     }),
   };
-  return { graph, options: { lod: { maxInstances: large ? flatPreset.maxInstances : 48_000 } } };
+  return {
+    graph,
+    specimenSource: large ? flatSpecimens(graph.input) : graph.input,
+    options: { lod: { maxInstances: large ? flatPreset.maxInstances : 48_000 } },
+  };
 }
 
 function multiFootprint(): PlacedScene {
@@ -165,7 +169,8 @@ export function preparePreset(scene: PlacedPreset) {
   const placed = buildPreset(scene);
   const preset = lodPresets[scene];
   const options: SceneOptions = preset ? { lod: { maxInstances: preset.maxInstances } } : {};
-  return { placed, snapshot: packScene(placed), options };
+  const specimenSource = preset === flatPreset ? flatSpecimens(placed) : placed;
+  return { placed, snapshot: packScene(placed), options, specimenSource };
 }
 
 export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnapshot): void {
@@ -173,20 +178,21 @@ export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnaps
 }
 
 let compiled: ReturnType<typeof compileWorldPack> | undefined;
-const targetCache = new WeakMap<PlacedScene | LayoutGraph, ReadonlyMap<string, string>>();
+export type SpecimenSource = Pick<LayoutGraph, 'nodes' | 'landmarks'> &
+  Partial<Pick<PlacedScene, 'placements'>>;
+const targetCache = new WeakMap<SpecimenSource, ReadonlyMap<string, string>>();
 
 /** Resolve the first live entity for each catalog entry only when opening Assets. */
-export function specimenTargets(scene: PlacedScene | LayoutGraph): ReadonlyMap<string, string> {
+export function specimenTargets(scene: SpecimenSource): ReadonlyMap<string, string> {
   const cached = targetCache.get(scene);
   if (cached) {
     return cached;
   }
   const world = (compiled ??= compileWorldPack(Prisms));
   const result = new Map<string, string>();
-  const heights =
-    'placements' in scene
-      ? new Map(scene.placements.map((p) => [p.entityId, p.heightEnvelope]))
-      : null;
+  const heights = scene.placements
+    ? new Map(scene.placements.map((p) => [p.entityId, p.heightEnvelope]))
+    : null;
 
   function match(
     entity: LayoutGraph['nodes'][number],

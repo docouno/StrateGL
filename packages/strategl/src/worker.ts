@@ -1,5 +1,7 @@
 import { check, isAttachedArrayBuffer } from './guards.js';
-import { encodeEdges, type GraphEdges } from './layout/edges.js';
+import { decodeEdges, type GraphEdges } from './layout/edges.js';
+import { readGraph, type GraphInput } from './layout/graph.js';
+import { captureLayout } from './layout/layout-graph.js';
 import type { LayoutGraph, LayoutOptions } from './layout/model.js';
 import {
   produceGraph,
@@ -22,6 +24,7 @@ import { Prisms } from './world/prisms.js';
 import type { WorldPack } from './world/types.js';
 
 export { installLayoutWorker } from './worker/install.js';
+export type { OverviewDelivery, CompleteDelivery } from './progressive/delivery.js';
 
 export interface WorkerRun {
   readonly input: LayoutGraph;
@@ -42,6 +45,15 @@ export interface WorkerTransport {
 }
 
 let sequence = 0;
+
+/** A host cleanup failure must not block other releases or the terminal callback. */
+function release(cleanup: () => void): void {
+  try {
+    cleanup();
+  } catch {
+    // The channel is already inactive. Late events are ignored.
+  }
+}
 
 /** Each run owns its dedicated worker, timeout, cancellation and pending tasks. */
 export function createWorkerTransport(
@@ -67,7 +79,9 @@ function start(
   workerFactory?: GraphSource['workerFactory'],
 ): void {
   const { signal } = controller;
-  const { input, signal: external, layout = {}, worldPack = Prisms } = request;
+  const { signal: external, worldPack = Prisms } = request;
+  let input: GraphInput;
+  let layout: LayoutOptions;
   const version = copyVersion(request.version);
   const attempt = ++sequence;
   let worker: Worker | undefined;
@@ -88,10 +102,10 @@ function start(
     const active = worker;
     worker = undefined;
     if (active) {
-      active.removeEventListener('message', receive);
-      active.removeEventListener('error', lost);
-      active.removeEventListener('messageerror', lost);
-      active.terminate();
+      release(() => active.removeEventListener('message', receive));
+      release(() => active.removeEventListener('error', lost));
+      release(() => active.removeEventListener('messageerror', lost));
+      release(() => active.terminate());
     }
   }
 
@@ -99,8 +113,8 @@ function start(
     controller.abort();
   }
   function stop(): void {
-    external?.removeEventListener('abort', abort);
     closeWorker();
+    release(() => external?.removeEventListener('abort', abort));
   }
 
   function fail(error: unknown): void {
@@ -140,10 +154,17 @@ function start(
     }
   }
 
+  // Only the final delivery consumes individual edge records.
+  function* source(phase: GraphDelivery['phase']): Generator<void, LayoutGraph> {
+    const edges = phase === 'complete' ? yield* decodeEdges(input.edges, input) : [];
+    return { ...input, edges };
+  }
+
   function verify(delivery: WireDelivery): void {
     function* read(): Generator<void, GraphDelivery> {
-      const result = yield* fromWire(delivery, input);
-      yield* validateDelivery(result, input, layout, worldPack, overview);
+      const graph = yield* source(delivery.phase);
+      const result = yield* fromWire(delivery, graph);
+      yield* validateDelivery(result, graph, layout, worldPack, overview);
       return result;
     }
     runSteps(read(), accept, fail, signal);
@@ -221,7 +242,8 @@ function start(
           throw new Error('Missing layout result');
         }
         if (value) {
-          yield* validateDelivery(value, input, layout, worldPack, overview);
+          const graph = yield* source(value.phase);
+          yield* validateDelivery(value, graph, layout, worldPack, overview);
           return value;
         }
         yield;
@@ -294,17 +316,26 @@ function start(
   }
 
   function* prepare(): Generator<void, NonNullable<typeof prepared>> {
-    const edges = yield* encodeEdges(input);
-    const columns = worker ? yield* encodeInput(input, edges) : undefined;
-    return { edges, columns };
+    input = yield* readGraph(request.input, signal);
+    const columns = worker ? yield* encodeInput(input) : undefined;
+    return { edges: input.edges, columns };
   }
 
   if (external?.aborted || signal.aborted) {
     abort();
     return;
   }
-  external?.addEventListener('abort', abort, { once: true });
   signal.addEventListener('abort', stop, { once: true });
+  try {
+    external?.addEventListener('abort', abort, { once: true });
+    layout = captureLayout(request.layout);
+  } catch (error) {
+    fail(error);
+    return;
+  }
+  if (signal.aborted) {
+    return;
+  }
   try {
     const candidate =
       workerFactory !== undefined
@@ -318,14 +349,15 @@ function start(
       'Invalid worker factory result',
     );
     if (signal.aborted) {
-      candidate.terminate();
+      release(() => candidate.terminate());
       return;
     }
     worker = candidate;
-    worker.addEventListener('message', receive);
-    worker.addEventListener('error', lost);
-    worker.addEventListener('messageerror', lost);
+    // A custom worker can synchronously abort or report readiness during registration.
     timer = setTimeout(() => fallback('Layout worker startup timed out'), 1_000);
+    worker.addEventListener('message', receive);
+    worker?.addEventListener('error', lost);
+    worker?.addEventListener('messageerror', lost);
   } catch {
     fallback('Layout worker unavailable');
   }

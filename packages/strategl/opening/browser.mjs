@@ -1,11 +1,5 @@
 import { mount } from './index.mjs';
-import { createProbe } from './probe.mjs';
-
-async function hash(data) {
-  const bytes = new TextEncoder().encode(JSON.stringify(data));
-  const result = await crypto.subtle.digest('SHA-256', bytes);
-  return new Uint8Array(result).toHex();
-}
+import { createProbe, hash, primaryGeometry } from './probe.mjs';
 
 function box({ minU, minV, minZ, maxU, maxV, maxHeightZ }) {
   return [minU, minV, minZ, maxU, maxV, maxHeightZ];
@@ -37,7 +31,21 @@ function unpack(cell) {
   ];
 }
 
-async function rootData(root) {
+function overviewMembers({ root, members }) {
+  // The pending slot order is independent of the order of the ranks.
+  let start = 0;
+  const groups = root.cells.map(({ u, v, count }) => {
+    const ranks = members.slice(start, start + count);
+    start += count;
+    return [u, v, Array.from(ranks.sort())];
+  });
+  if (start !== members.length) {
+    throw new Error('Unaccounted overview members');
+  }
+  return groups;
+}
+
+async function rootData(root, members) {
   const winner = { ...root.peak };
   delete winner.address;
   return {
@@ -52,35 +60,64 @@ async function rootData(root) {
     winner,
     cells: root.cells.length,
     grid: await hash(root.cells.map(unpack)),
+    membership: await hash(members),
   };
 }
 
 export async function inspect() {
   const { overview, complete } = globalThis.opening.deliveries;
   if (!complete) {
-    return { root: await rootData(overview.root) };
+    return {
+      primaries: globalThis.opening.log.primaries,
+      root: await rootData(overview.root, overviewMembers(overview)),
+    };
   }
   const { model, snapshot } = complete;
+  const root = model.regions[model.root];
+  const groups = root.cells.map(({ u, v }) => [u, v, []]);
+  const byCell = new Map(groups.map(([u, v, ranks]) => [v * root.fragment.spanU + u, ranks]));
   const rows = new Array(snapshot.nodes.length);
   for (const { nodes, origin } of snapshot.chunks) {
     for (let i = 0; i < nodes.entityIndex.length; i++) {
       const rank = nodes.entityIndex[i];
       const { id, containerId } = snapshot.nodes[rank];
       const fragment = nodes.fragmentIndex[i];
+      const u = origin[0] + nodes.u[i];
+      const v = origin[1] + nodes.v[i];
+      const x = Math.floor((u - root.fragment.u + nodes.spanU[i] / 2) / 8) * 8;
+      const y = Math.floor((v - root.fragment.v + nodes.spanV[i] / 2) / 8) * 8;
+      byCell.get(y * root.fragment.spanU + x).push(rank);
       rows[rank] = [
         id,
         containerId,
         snapshot.fragments[fragment].fragmentId,
         fragment,
-        origin[0] + nodes.u[i],
-        origin[1] + nodes.v[i],
+        u,
+        v,
         nodes.spanU[i],
         nodes.spanV[i],
         nodes.heightEnvelope[i],
       ];
     }
   }
-  return { root: await rootData(model.regions[model.root]), positions: await hash(rows) };
+  for (const [, , ranks] of groups) {
+    ranks.sort((a, b) => a - b);
+  }
+  const regions = snapshot.fragments.map((_, i) => model.regions[model.regionByFragment[i]]);
+  const primaries = await primaryGeometry(snapshot.fragments);
+  if (primaries !== (await primaryGeometry(regions.map((region) => region.fragment)))) {
+    throw new Error('Mismatched resident primary geometry');
+  }
+  const primaryBounds = await hash(snapshot.fragments.map((fragment) => box(fragment.bounds)));
+  if (primaryBounds !== (await hash(regions.map((region) => box(region.bounds))))) {
+    throw new Error('Mismatched resident primary bounds');
+  }
+  return {
+    root: await rootData(root, groups),
+    positions: await hash(rows),
+    primaries,
+    primaryBounds,
+  };
 }
 
 export async function open(path, version, mode) {

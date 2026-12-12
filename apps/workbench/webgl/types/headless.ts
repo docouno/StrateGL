@@ -13,10 +13,12 @@ import {
   type BackgroundClickEvent,
   type Bounds,
   type CameraView,
+  type CompleteDelivery,
   type FocusAnnouncementEvent,
   type FocusChangeEvent,
   type FocusTargetInfo,
   type FrameClock,
+  type GraphSnapshot,
   type GraphSource,
   type GraphVersion,
   type HighlightTarget,
@@ -50,7 +52,14 @@ import {
   packScene,
   type SceneSnapshot,
 } from 'strategl/layout';
-import { createWorkerTransport, installLayoutWorker, type WorkerTransport } from 'strategl/worker';
+import {
+  createWorkerTransport,
+  installLayoutWorker,
+  type CompleteDelivery as WorkerCompletion,
+  type OverviewDelivery,
+  type WorkerRun,
+  type WorkerTransport,
+} from 'strategl/worker';
 
 declare const leakedGraph: LeakedGraphFunction;
 declare const input: LayoutGraph;
@@ -62,8 +71,13 @@ void [leakedGraph, leaves, packScene(layout.scene)];
 // All three entry points are importable with only the ECMAScript library.
 declare const version: GraphVersion;
 const graph: GraphSource = { input, version, layout: options };
+declare const cache: GraphSnapshot;
+declare const overview: Parameters<WorkerRun['onOverview']>[0];
+const preview: OverviewDelivery = overview;
+const restored: CompleteDelivery = cache.result;
+const completion: WorkerCompletion = restored;
 const transport: WorkerTransport = createWorkerTransport();
-void [graph, installLayoutWorker];
+void [graph, installLayoutWorker, preview, completion];
 transport.dispose();
 
 declare const leakedLayoutFn: LeakedBuildSpatialIndex;

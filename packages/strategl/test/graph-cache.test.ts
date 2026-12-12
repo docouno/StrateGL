@@ -1,10 +1,11 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { Prisms } from '../src/index.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import { drain } from '../src/layout/steps.js';
 import { fingerprint, saveSnapshot, verifySnapshot } from '../src/progressive/cache.js';
 import { produceGraph } from '../src/progressive/delivery.js';
 import type { GraphSource } from '../src/progressive/source.js';
+import { transferList } from '../src/worker/protocol.js';
 
 const version = { source: 'host', view: 'active', data: '4', access: '7', layout: 'grid' };
 const input = {
@@ -42,6 +43,84 @@ function result() {
   }
   throw new Error('Missing complete graph');
 }
+
+it('can revoke a save before any delivery data is read, even after the frame microtasks', async () => {
+  const owner = new AbortController();
+  const artifact = result();
+  const read = vi.fn(() => artifact.snapshot);
+  const saving = saveSnapshot(
+    version,
+    'key',
+    {
+      ...artifact,
+      get snapshot() {
+        return read();
+      },
+    },
+    owner.signal,
+  );
+  await Promise.resolve();
+  owner.abort();
+  await expect(saving).rejects.toBe(owner.signal.reason);
+  expect(read).not.toHaveBeenCalled();
+});
+
+it('stops copying a large table between tasks when its owner is revoked', async () => {
+  const artifact = result();
+  const owner = new AbortController();
+  const reason = new Error('Revoked during save');
+  const row = artifact.snapshot.nodes[0]!;
+  const nodes = Array.from({ length: 10_000 }, () => row);
+  const last = vi.fn(() => row);
+  Object.defineProperty(nodes, 0, {
+    get() {
+      queueMicrotask(() => owner.abort(reason));
+      return row;
+    },
+  });
+  Object.defineProperty(nodes, nodes.length - 1, { get: last });
+  // Exhaust the task budget at each yield, independent of CPU speed.
+  let time = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => (time += 50));
+  const saving = saveSnapshot(
+    version,
+    'key',
+    { ...artifact, snapshot: { ...artifact.snapshot, nodes } },
+    owner.signal,
+  );
+  await expect(saving).rejects.toBe(reason);
+  expect(last).not.toHaveBeenCalled();
+});
+
+it('preserves shared fragments and column views while giving the host independent buffers', async () => {
+  const artifact = result();
+  const saved = await saveSnapshot(version, 'key', artifact, signal);
+  const { snapshot, overviewIndex, model } = saved.result;
+  expect(saved.version).not.toBe(version);
+  expect(saved.result).toEqual(artifact);
+  expect(snapshot.nodes[0]!.attributes).not.toBe(artifact.snapshot.nodes[0]!.attributes);
+  expect(model.regions[0]!.fragment).toBe(snapshot.fragments[0]);
+  expect(overviewIndex.refs.buffer).toBe(overviewIndex.boxes.buffer);
+  expect(overviewIndex.refs.byteOffset).toBe(artifact.overviewIndex.refs.byteOffset);
+  const transfer = transferList(saved.result);
+  expect(transfer).toHaveLength(transferList(artifact).length);
+  const received = structuredClone(saved, { transfer });
+  expect(received.result).toEqual(artifact);
+});
+
+it('copies a multi-page index through its final partial page and rejects detached buffers', async () => {
+  const artifact = result();
+  const bytes = new Uint8Array(512 * 1024 + 8);
+  bytes[0] = 3;
+  bytes[256 * 1024] = 5;
+  bytes[bytes.length - 1] = 7;
+  const delivery = { ...artifact, index: { ...artifact.index, buffer: bytes.buffer } };
+  const saved = await saveSnapshot(version, 'key', delivery, signal);
+  const copy = new Uint8Array(saved.result.index.buffer);
+  structuredClone(bytes, { transfer: [bytes.buffer] });
+  expect([copy[0], copy[256 * 1024], copy.at(-1)]).toEqual([3, 5, 7]);
+  await expect(saveSnapshot(version, 'key', delivery, signal)).rejects.toThrow();
+});
 
 it('authenticates the exact ordered input, world declaration and typed data of a cloned snapshot', async () => {
   const artifact = result();

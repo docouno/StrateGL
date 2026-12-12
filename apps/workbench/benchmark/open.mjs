@@ -7,6 +7,7 @@ import { chromium } from '@playwright/test';
 import { hardwareViewport } from '../src/benchmark-report.ts';
 import { buildDigest, confirmDisplay, displayVerdict } from './driver.ts';
 import { trackStorage } from './gl-memory.mjs';
+import { openingReference, matchesOpening } from './open-coverage.ts';
 import { measurePresentation } from './open-trace.ts';
 import { initialize, start } from './open-page.mjs';
 import { loseFirstWorker, observeTransfers, processPeaks, sampleHeap } from './open-memory.mjs';
@@ -168,7 +169,7 @@ async function prepare(page, session) {
   );
 }
 
-async function measure(options, memory) {
+async function measure({ expected, ...options }, memory) {
   const { id, fixture, recovery, execution } = options;
   const trace = id.replaceAll('/', '-') + (memory ? '-memory' : '') + '.json.gz';
   const context = await browser.newContext({
@@ -224,6 +225,16 @@ async function measure(options, memory) {
     result.errors.push(...result.page.errors);
     if (!result.page.frames.length) {
       result.errors.push('No successful submission.');
+    }
+    // Keep the reference geometry out of the measured page. Check each
+    // submission independently, including a direct first draw of ready.
+    for (const frame of result.page.frames) {
+      frame.selectable = matchesOpening(frame, expected);
+      if (!frame.selectable) {
+        result.errors.push(
+          'Missing coverage, visibility or synchronous hit on frame ' + frame.frameId,
+        );
+      }
     }
     if (memory) {
       await sampleHeap(tab, result.samples);
@@ -373,6 +384,7 @@ async function run() {
           const options = {
             id,
             fixture,
+            expected: openingReference(fixture, viewMode),
             hash: fixture.sha256,
             maxInstances,
             peak,

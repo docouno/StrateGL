@@ -73,6 +73,7 @@ export {
 } from './runtime/engine.js';
 export type { CssRect, DebugFlags, SpecimenPreview } from './runtime/previews.js';
 export type { LodTransition } from './render/lod-pass.js';
+export type { CompleteDelivery } from './progressive/delivery.js';
 export type {
   GraphInstallation,
   GraphSnapshot,

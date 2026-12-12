@@ -1,6 +1,6 @@
 import { copyAttributes } from './attributes.js';
 import type { Attributes, Edge, EdgeEnd, LayoutGraph, Node } from './model.js';
-import { checkId, portNames, uint32, unique } from './validation.js';
+import { checkId, portNames, uint32, unique, type ReadSignal } from './validation.js';
 
 const DIRECTED = 1;
 const WEIGHTED = 2;
@@ -21,6 +21,7 @@ export interface GraphEdges {
     readonly ids: string[];
     readonly flags: Uint8Array<ArrayBuffer>;
     readonly details: Map<number, Detail>;
+    decoded?: Edge[];
   };
 }
 
@@ -84,8 +85,9 @@ function row<T>(rows: readonly T[], i: number, name: string): T {
 }
 
 /** Validate IDs and references once, before the worker takes ownership. */
-export function* encodeEdges(graph: LayoutGraph): Generator<void, GraphEdges> {
+export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator<void, GraphEdges> {
   const { nodes, landmarks, containers, edges } = graph;
+  signal?.throwIfAborted();
   const tables = { nodes, landmarks, containers, edges };
   for (const key of ['nodes', 'landmarks', 'containers', 'edges'] as const) {
     if (!Array.isArray(tables[key])) {
@@ -111,15 +113,23 @@ export function* encodeEdges(graph: LayoutGraph): Generator<void, GraphEdges> {
     }
   }
 
-  function endpoint(end: EdgeEnd, id: string, field: string): number {
+  function endpoint(
+    end: EdgeEnd,
+    id: string,
+    field: string,
+    column: Uint32Array,
+    index: number,
+  ): string | undefined {
     if (!end || typeof end !== 'object') {
       throw new Error(`Invalid edge endpoint ${field} of ${id}`);
     }
-    const rank = ranks.get(end.entityId);
-    if (rank === undefined || (end.portId !== undefined && !ports.get(rank)?.has(end.portId))) {
+    const { entityId, portId } = end;
+    const rank = ranks.get(entityId);
+    if (rank === undefined || (portId !== undefined && !ports.get(rank)?.has(portId))) {
       throw new Error(`Unknown edge endpoint ${field} of ${id}`);
     }
-    return rank;
+    column[index] = rank;
+    return portId;
   }
 
   const size = edges.length;
@@ -135,6 +145,7 @@ export function* encodeEdges(graph: LayoutGraph): Generator<void, GraphEdges> {
       yield;
     }
     const { id, directed, source, target, weight, metadata } = row(edges, i, 'edges');
+    signal?.throwIfAborted();
     seen.add(id, i, 'edge.id');
     if (typeof directed !== 'boolean') {
       throw new Error('Invalid directed flag: ' + id);
@@ -143,17 +154,18 @@ export function* encodeEdges(graph: LayoutGraph): Generator<void, GraphEdges> {
       throw new Error('Invalid edge weight: ' + id);
     }
 
-    from[i] = endpoint(source, id, 'source');
-    to[i] = endpoint(target, id, 'target');
+    const sourcePortId = endpoint(source, id, 'source', from, i);
+    const targetPortId = endpoint(target, id, 'target', to, i);
     weights[i] = weight ?? 1;
     flags[i] = (directed ? DIRECTED : 0) | (weight === undefined ? 0 : WEIGHTED);
-    if (source.portId !== undefined || target.portId !== undefined || metadata !== undefined) {
+    if (sourcePortId !== undefined || targetPortId !== undefined || metadata !== undefined) {
       details.set(i, {
-        sourcePortId: source.portId,
-        targetPortId: target.portId,
+        sourcePortId,
+        targetPortId,
         metadata: metadata === undefined ? undefined : copyAttributes(metadata, true),
       });
     }
+    signal?.throwIfAborted();
   }
   return { from, to, weights, rows: { ids, flags, details } };
 }
@@ -165,6 +177,10 @@ export function* decodeEdges(
   if (!rows) {
     // The worker does not need edge metadata. The receiver has the original rows.
     return [];
+  }
+  // Layout, cache and delivery validation share one private set of edge records.
+  if (rows.decoded) {
+    return rows.decoded;
   }
   const { ids, flags, details } = rows;
   function endpoint(rank: number, portId?: string): EdgeEnd {
@@ -193,5 +209,6 @@ export function* decodeEdges(
       ...(detail?.metadata === undefined ? {} : { metadata: detail.metadata }),
     };
   }
+  rows.decoded = edges;
   return edges;
 }

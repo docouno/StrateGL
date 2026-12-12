@@ -2,7 +2,7 @@ import { check } from '../guards.js';
 import type { Box, GraphInput } from '../layout/graph.js';
 import { planLayout, finishLayout, type PlacementPlan } from '../layout/layout-graph.js';
 import type { LayoutOptions } from '../layout/model.js';
-import { buildOverviewIndex, type OverviewIndex } from '../layout/overview-index.js';
+import { buildOverviewIndexSteps, type OverviewIndex } from '../layout/overview-index.js';
 import { packSceneSteps } from '../layout/pack.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
 import type {
@@ -70,6 +70,9 @@ function* prepareOverview(
   let occupiedArea = 0;
   let extent = 0;
   for (let i = 1; i < plan.fragments.length; i++) {
+    if (!(i % 2048)) {
+      yield;
+    }
     const child = plan.fragments[i]!;
     if (child.spatialHostId === id) {
       extent = Math.max(extent, child.spanU, child.spanV);
@@ -126,7 +129,7 @@ function* prepareOverview(
   // promoted object has to be identified among the ordered support runs.
   const slots: Box[] = [];
   const heightsInCell: number[] = [];
-  for (const draft of grid.ordered()) {
+  for (const draft of yield* grid.ordered()) {
     if (cells.length && !(cells.length % 256)) {
       yield;
     }
@@ -176,7 +179,7 @@ function* prepareOverview(
     root,
     peak: record,
     members,
-    overviewIndex: buildOverviewIndex([root], 0),
+    overviewIndex: yield* buildOverviewIndexSteps([root], 0),
   };
 }
 
@@ -207,7 +210,7 @@ export function* produceGraph(
     snapshot,
     index,
     model: { regions, root, regionByFragment, regionByRank },
-    overviewIndex: buildOverviewIndex(regions, snapshot.geometryRevision),
+    overviewIndex: yield* buildOverviewIndexSteps(regions, snapshot.geometryRevision),
   };
   yield complete;
 }

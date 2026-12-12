@@ -3,7 +3,7 @@ import { pathSpanColumns } from '../layout/columns.js';
 import type { SummaryCell, SummaryRegion, SummaryHierarchy } from '../layout/summary.js';
 import { encodeCells, decodeCells, type CellTable } from './wire-cells.js';
 import { copyAttributes } from '../layout/attributes.js';
-import type { Edge, EdgeEnd, LayoutGraph, Node } from '../layout/model.js';
+import type { LayoutGraph, Node } from '../layout/model.js';
 import type { PackedLandmark, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { readPorts } from '../layout/validation.js';
 import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './delivery.js';
@@ -68,10 +68,6 @@ export function packedNode({ id, containerId, ports, attributes }: Node): Packed
   };
 }
 
-function endpoint({ entityId, portId }: EdgeEnd): EdgeEnd {
-  return portId === undefined ? { entityId } : { entityId, portId };
-}
-
 export function* fromWire(
   delivery: WireDelivery,
   input: LayoutGraph,
@@ -102,7 +98,8 @@ export function* fromWire(
   const containers = input.containers.map(({ id, parentId }) => ({ id, parentId }));
   const nodes: PackedNode[] = [];
   const landmarks: PackedLandmark[] = [];
-  const edges: Edge[] = [];
+  // The receiver decoded these private rows from the same ranks used for placement.
+  const { edges } = input;
   for (const node of input.nodes) {
     nodes.push(packedNode(node));
     if (!(nodes.length % 2048)) {
@@ -112,19 +109,6 @@ export function* fromWire(
   for (const mark of input.landmarks) {
     landmarks.push({ ...packedNode(mark), kind: mark.kind });
     if (!(landmarks.length % 2048)) {
-      yield;
-    }
-  }
-  for (const { id, source, target, directed, weight, metadata } of input.edges) {
-    edges.push({
-      id,
-      source: endpoint(source),
-      target: endpoint(target),
-      directed,
-      ...(weight === undefined ? {} : { weight }),
-      ...(metadata === undefined ? {} : { metadata: copyAttributes(metadata, true) }),
-    });
-    if (!(edges.length % 2048)) {
       yield;
     }
   }

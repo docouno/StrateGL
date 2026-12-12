@@ -38,6 +38,7 @@ async function start(page: Page, controlled = false, revokeOnReady = false) {
       let worker: Worker;
       let release: (() => void) | undefined;
       let stopped = 0;
+      const clicks: string[] = [];
       const abort = new AbortController();
       const record = (event: GraphState) => {
         states.push(event);
@@ -78,7 +79,14 @@ async function start(page: Page, controlled = false, revokeOnReady = false) {
         onGraphState: record,
         accessibility: { describeTarget: (target) => 'visible-' + target.id },
         viewMode: 'plan',
-        ...(controlled ? { interaction: { selection: [], hover: null } } : {}),
+        interaction: {
+          ...(controlled ? { selection: [], hover: null } : {}),
+          onSelectionChange(event) {
+            if (event.source === 'pointer' && event.target) {
+              clicks.push(event.target.id);
+            }
+          },
+        },
       });
       engine.setTheme('light');
       engine.setViewMode('isometric');
@@ -101,6 +109,7 @@ async function start(page: Page, controlled = false, revokeOnReady = false) {
           return release;
         },
         states,
+        clicks,
         before,
         abort,
         source,
@@ -157,7 +166,7 @@ test('keeps the active projection, focus, selection and a held press across the 
   const old = await handle.evaluate(({ engine, before }) => {
     const { interaction } = engine;
     const target = interaction.getTarget('summit')!;
-    interaction.select('summit');
+    interaction.select('root');
     interaction.setFocus('summit');
     const { minU, minV, maxU, maxV } = target.bounds;
     engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 36 }, 0);
@@ -186,8 +195,9 @@ test('keeps the active projection, focus, selection and a held press across the 
   await page.mouse.down();
   await handle.evaluate(({ release }) => release!());
   await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('ready');
+  expect(await handle.evaluate(({ engine }) => engine.interaction.selection)).toEqual(['root']);
   await page.mouse.up();
-  const next = await handle.evaluate(({ engine, stopped }) => {
+  const next = await handle.evaluate(({ engine, stopped, clicks }) => {
     const { interaction } = engine;
     const target = interaction.getTarget('summit')!;
     const { minU, minV, maxU, maxV } = target.bounds;
@@ -198,6 +208,7 @@ test('keeps the active projection, focus, selection and a held press across the 
       focus: interaction.focusedId,
       hover: interaction.hoveredId,
       stopped,
+      clicks,
     };
   });
   expect(next).toMatchObject({
@@ -207,6 +218,7 @@ test('keeps the active projection, focus, selection and a held press across the 
     focus: 'summit',
     hover: 'summit',
     stopped: 1,
+    clicks: ['summit'],
   });
 });
 
@@ -558,4 +570,227 @@ test('reports an impossible budget and accepts an authorized replacement after a
     hover: null,
     active: false,
   });
+});
+
+test('rejects invalid scene and graph options without withdrawing the displayed graph', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  await handle.evaluate(({ engine }) => engine.interaction.select('summit'));
+  await expect(
+    handle.evaluate(({ engine }) => {
+      const { layout, scene } = window.runtimeLab;
+      engine.setScene(layout.packScene(scene()), { lod: { maxInstances: 0 } });
+    }),
+  ).rejects.toThrow();
+  await expect(
+    handle.evaluate(({ engine, source, options }) => {
+      engine.setGraph(source, { ...options, containerAccents: null! });
+    }),
+  ).rejects.toThrow();
+  await expect(
+    handle.evaluate(({ engine, source, options }) => {
+      engine.setGraph({ ...source, signal: null! }, options);
+    }),
+  ).rejects.toThrow();
+  expect(await page.evaluate(cleared)).toMatchObject({
+    hidden: 'visible',
+    selection: ['summit'],
+    target: { id: 'summit' },
+  });
+  await handle.evaluate(({ release }) => release!());
+  await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('ready');
+});
+
+test('revocation invalidates preparation even when no graph is installed yet', async ({ page }) => {
+  const handle = await overview(page);
+  await handle.evaluate(({ engine }) => engine.revokeGraph());
+  await expect(
+    handle.evaluate(({ engine, source, options }) => {
+      engine.setGraph(
+        {
+          ...source,
+          get initialSnapshot(): GraphSnapshot {
+            engine.revokeGraph();
+            return {} as GraphSnapshot;
+          },
+        },
+        options,
+      );
+    }),
+  ).rejects.toThrow('Source changed');
+  await page.evaluate(() => window.runtimeLab.ticks(3));
+  expect(await page.evaluate(cleared)).toEqual(empty);
+  expect(await handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('revoked');
+});
+
+for (const action of ['setGraph', 'revokeGraph', 'setScene'] as const) {
+  test(
+    action + ' clears targets before worker teardown and preserves any nested installation',
+    async ({ page }) => {
+      const handle = await overview(page, true);
+      const during = await handle.evaluate(
+        ({ engine, installation, options, source, worker }, action) => {
+          const { interaction } = engine;
+          const lab = window.runtimeLab;
+          lab.canvas.parentElement!.focus();
+          interaction.sync({ installation, selection: ['summit'], hover: 'summit' });
+          interaction.setFocus('summit');
+          const terminate = worker.terminate.bind(worker);
+          let result;
+          worker.terminate = () => {
+            terminate();
+            let accepted = false;
+            try {
+              interaction.sync({ installation, selection: [] });
+              accepted = true;
+            } catch {
+              // The old installation must already be inaccessible.
+            }
+            result = {
+              accepted,
+              selected: interaction.selection,
+              focus: interaction.focusedId,
+              target: interaction.getTarget('summit'),
+              label: lab.host.outerHTML.includes('summit'),
+            };
+            engine.setGraph(
+              { ...source, version: { ...source.version, access: 'nested' } },
+              options,
+            );
+          };
+          if (action === 'setGraph') {
+            engine.setGraph(source, options);
+          } else if (action === 'setScene') {
+            engine.setScene(lab.layout.packScene(lab.scene()));
+          } else {
+            engine.revokeGraph();
+          }
+          return result;
+        },
+        action,
+      );
+      expect(during).toEqual({
+        accepted: false,
+        selected: [],
+        focus: null,
+        target: null,
+        label: false,
+      });
+      await expect
+        .poll(() => handle.evaluate(({ states }) => states.at(-1)))
+        .toMatchObject({
+          stage: 'ready',
+          version: { access: 'nested' },
+        });
+      expect(
+        await handle.evaluate(({ engine, installation }) => {
+          engine.interaction.sync({ installation, selection: ['summit'] });
+          return engine.interaction.selection;
+        }),
+      ).toEqual(['summit']);
+    },
+  );
+}
+
+test('loads, publishes and saves independently of observers throwing after commit', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  await handle.evaluate(({ release }) => release!());
+  await expect.poll(() => handle.evaluate((state) => !!state.snapshot)).toBe(true);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const result = await handle.evaluateHandle(({ engine, snapshot, source, options }) => {
+    engine.dispose();
+    const seen: string[] = [];
+    let saved = false;
+    const lab = window.runtimeLab;
+    const next = lab.mount({
+      ...options,
+      graph: {
+        ...source,
+        initialSnapshot: snapshot!,
+        onSnapshot() {
+          saved = true;
+        },
+      },
+      onFrame() {
+        seen.push('frame');
+      },
+      onGraphState(event) {
+        seen.push(event.stage);
+        if (event.stage === 'ready') {
+          throw new Error('test ready');
+        }
+      },
+    });
+    const unsubscribe = next.interaction.subscribe(() => {
+      if (next.interaction.getTarget('summit')) {
+        unsubscribe();
+        throw new Error('test subscriber');
+      }
+    });
+    return {
+      seen,
+      get saved() {
+        return saved;
+      },
+    };
+  });
+  await expect.poll(() => result.evaluate((r) => r.saved)).toBe(true);
+  expect((await result.evaluate((r) => r.seen)).slice(0, 3)).toEqual(['loading', 'ready', 'frame']);
+  await expect.poll(() => errors).toEqual(['test subscriber']);
+  expect(
+    await handle.evaluate(async ({ source, options, snapshot }) => {
+      const lab = window.runtimeLab;
+      lab.engine.dispose();
+      return new Promise<string | undefined>((resolve) =>
+        lab.mount({
+          ...options,
+          graph: { ...source, initialSnapshot: snapshot! },
+          onGraphState(event) {
+            if (event.stage === 'loading') {
+              throw new Error('test loading');
+            }
+            if (event.stage === 'failed') {
+              resolve(event.reason);
+            }
+          },
+        }),
+      );
+    }),
+  ).toBe('test loading');
+});
+
+test('fits a tall graph in the mode selected between preparation and the first frame', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  await handle.evaluate(({ engine, source, options }) => {
+    const lab = window.runtimeLab;
+    lab.holdFrames(true);
+    engine.setGraph(
+      {
+        ...source,
+        input: {
+          ...source.input,
+          landmarks: [{ ...source.input.landmarks[0]!, heightEnvelope: 100 }],
+        },
+      },
+      options,
+    );
+  });
+  await expect.poll(() => handle.evaluate(({ engine }) => engine.getStats().idle)).toBe(false);
+  await handle.evaluate(({ engine }) => {
+    engine.setViewMode('isometric');
+    window.runtimeLab.holdFrames(false);
+  });
+  await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('ready');
+  const top = await handle.evaluate(({ engine }) => {
+    const { minU, minV, maxHeightZ } = engine.interaction.getTarget('summit')!.bounds;
+    return engine.project(minU, minV, maxHeightZ, { x: 0, y: 0 });
+  });
+  expect(top.y).toBeGreaterThanOrEqual(7.99);
+  expect(top.y).toBeLessThan(420);
 });

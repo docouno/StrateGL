@@ -1,7 +1,8 @@
 import { arrayBufferByteLength, check, isPlainObject, isResizableArrayBuffer } from '../guards.js';
 import type { ObjectColumns } from './columns.js';
 import {
-  packTree,
+  INDEX_BATCH,
+  packTreeSteps,
   RADIX_SORT_THRESHOLD,
   SPATIAL_NODE_SIZE,
   treeLevelCount,
@@ -228,10 +229,13 @@ export function assertIndexAttached(tree: DecodedSpatialIndex): void {
 }
 
 export function ensureChunkTreeValid(tree: DecodedSpatialIndex): void {
-  if (tree.chunkTreeValidated) {
-    return;
+  if (!tree.chunkTreeValidated) {
+    drain(validateChunkTree(tree));
   }
-  validatePackedTree(
+}
+
+function* validateChunkTree(tree: DecodedSpatialIndex): Generator<void, void> {
+  yield* validatePackedTree(
     {
       dimensions: 3,
       boxes: tree.chunkTreeBoxes,
@@ -248,13 +252,19 @@ export function ensureChunkTreeValid(tree: DecodedSpatialIndex): void {
 }
 
 export function ensureFragmentTreeValid(tree: DecodedSpatialIndex): void {
-  if (tree.fragmentTreeValidated) {
-    return;
+  if (!tree.fragmentTreeValidated) {
+    drain(validateFragmentTree(tree));
   }
-  for (const depth of tree.fragmentDepths) {
-    check(depth < tree.fragmentCount, 'Invalid spatial index fragment depth');
+}
+
+function* validateFragmentTree(tree: DecodedSpatialIndex): Generator<void, void> {
+  for (let i = 0; i < tree.fragmentDepths.length; i++) {
+    if (i && !(i % INDEX_BATCH)) {
+      yield;
+    }
+    check(tree.fragmentDepths[i]! < tree.fragmentCount, 'Invalid spatial index fragment depth');
   }
-  validatePackedTree(
+  yield* validatePackedTree(
     {
       dimensions: 2,
       boxes: tree.fragmentTreeBoxes,
@@ -272,13 +282,20 @@ export function ensureFragmentTreeValid(tree: DecodedSpatialIndex): void {
 
 export function ensureEntityChunkValid(tree: DecodedSpatialIndex, ci: number): void {
   const validated = tree.validatedEntityChunks;
-  if (validated === null || validated[ci] === 1) {
-    return;
+  if (validated !== null && !validated[ci]) {
+    drain(validateEntityChunk(tree, ci, validated));
   }
+}
+
+function* validateEntityChunk(
+  tree: DecodedSpatialIndex,
+  ci: number,
+  validated: Uint8Array,
+): Generator<void, void> {
   const leafCount = tree.chunkNodeCounts[ci]! + tree.chunkLandmarkCounts[ci]!;
   const nodeStart = tree.chunkEntityNodeOffsets[ci]!;
   const levelStart = tree.chunkEntityLevelOffsets[ci]!;
-  validatePackedTree(
+  yield* validatePackedTree(
     {
       dimensions: 3,
       boxes: tree.entityTreeBoxes,
@@ -328,12 +345,12 @@ export function decodeSpatialIndex(index: SpatialIndex): DecodedSpatialIndex {
   return result;
 }
 
-function writeObjectLeaves(
+function* writeObjectLeaves(
   columns: ObjectColumns,
   count: number,
   start: number,
   leaves: Float32Array,
-): void {
+): Generator<void, void> {
   const {
     u: us,
     v: vs,
@@ -343,6 +360,9 @@ function writeObjectLeaves(
     heightEnvelope: heights,
   } = columns;
   for (let i = 0; i < count; i++) {
+    if (i && !(i % INDEX_BATCH)) {
+      yield;
+    }
     const offset = (start + i) * 6;
     const u = us[i]!;
     const v = vs[i]!;
@@ -384,6 +404,9 @@ export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void
   let entityNodes = 0;
   let entityLevels = 0;
   for (let ci = 0; ci < chunkCount; ci++) {
+    if (ci && !(ci % INDEX_BATCH)) {
+      yield;
+    }
     const leaves = chunkNodeCounts[ci]! + chunkLandmarkCounts[ci]!;
     entityNodes += treeNodeCount(leaves);
     entityLevels += treeLevelCount(leaves);
@@ -429,7 +452,7 @@ export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void
   const sortScratch = new Uint32Array(largestTree >= RADIX_SORT_THRESHOLD ? largestTree : 0);
   const radixCounts = new Uint32Array(largestTree >= RADIX_SORT_THRESHOLD ? 256 : 0);
 
-  packTree(
+  yield* packTreeSteps(
     {
       dimensions: 3,
       boxes: views.chunkTreeBoxes,
@@ -445,7 +468,7 @@ export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void
     radixCounts,
   );
 
-  packTree(
+  yield* packTreeSteps(
     {
       dimensions: 2,
       boxes: views.fragmentTreeBoxes,
@@ -471,22 +494,30 @@ export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void
   };
   let nodeOffset = 0;
   let levelOffset = 0;
+  let pending = 0;
   for (let ci = 0; ci < chunkCount; ci++) {
-    if (!(ci % 128)) {
+    if (!(ci % 128) || pending >= INDEX_BATCH) {
       yield;
+      pending = 0;
     }
     const nodeCount = chunkNodeCounts[ci]!;
     const landmarkCount = chunkLandmarkCounts[ci]!;
     views.chunkNodeCounts[ci] = nodeCount;
     views.chunkLandmarkCounts[ci] = landmarkCount;
     const count = nodeCount + landmarkCount;
+    pending += count;
     if (nodeCount > 0) {
-      writeObjectLeaves(validatedChunkNodes[ci]!, nodeCount, 0, entityLeaves);
+      yield* writeObjectLeaves(validatedChunkNodes[ci]!, nodeCount, 0, entityLeaves);
     }
     if (landmarkCount > 0) {
-      writeObjectLeaves(validatedChunkLandmarks[ci]!, landmarkCount, nodeCount, entityLeaves);
+      yield* writeObjectLeaves(
+        validatedChunkLandmarks[ci]!,
+        landmarkCount,
+        nodeCount,
+        entityLeaves,
+      );
     }
-    packTree(
+    yield* packTreeSteps(
       entities,
       nodeOffset,
       levelOffset,
@@ -521,15 +552,18 @@ export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void
   });
 }
 
-function matchLeaves(
+function* matchLeaves(
   boxes: Float32Array | Float64Array,
   indices: Uint32Array,
   first: number,
   count: number,
   stride: number,
   expected: Float32Array | Float64Array,
-): void {
+): Generator<void, void> {
   for (let i = first; i < first + count; i++) {
+    if (i !== first && !((i - first) % INDEX_BATCH)) {
+      yield;
+    }
     const row = indices[i]! * stride;
     for (let j = 0; j < stride; j++) {
       check(
@@ -556,10 +590,21 @@ export function* validateSpatialIndex(
       tree.entityCount === nodeCount + landmarkCount,
     'Spatial index does not match supplied snapshot',
   );
-  ensureChunkTreeValid(tree);
-  ensureFragmentTreeValid(tree);
-  matchLeaves(tree.chunkTreeBoxes, tree.chunkTreeIndices, 0, chunkCount, 6, actual.chunkBounds);
-  matchLeaves(
+  if (!tree.chunkTreeValidated) {
+    yield* validateChunkTree(tree);
+  }
+  if (!tree.fragmentTreeValidated) {
+    yield* validateFragmentTree(tree);
+  }
+  yield* matchLeaves(
+    tree.chunkTreeBoxes,
+    tree.chunkTreeIndices,
+    0,
+    chunkCount,
+    6,
+    actual.chunkBounds,
+  );
+  yield* matchLeaves(
     tree.fragmentTreeBoxes,
     tree.fragmentTreeIndices,
     0,
@@ -568,12 +613,17 @@ export function* validateSpatialIndex(
     actual.fragmentBoxes,
   );
   for (let i = 0; i < fragmentCount; i++) {
+    if (i && !(i % INDEX_BATCH)) {
+      yield;
+    }
     check(tree.fragmentDepths[i] === actual.fragmentDepths[i], 'Invalid fragment depth');
   }
   let leaves = new Float32Array(0);
+  let pending = 0;
   for (let i = 0; i < chunkCount; i++) {
-    if (!(i % 128)) {
+    if (!(i % 128) || pending >= INDEX_BATCH) {
       yield;
+      pending = 0;
     }
     const nodes = actual.chunkNodeCounts[i]!;
     const marks = actual.chunkLandmarkCounts[i]!;
@@ -581,17 +631,21 @@ export function* validateSpatialIndex(
       tree.chunkNodeCounts[i] === nodes && tree.chunkLandmarkCounts[i] === marks,
       'Invalid spatial index rows',
     );
-    ensureEntityChunkValid(tree, i);
+    pending += nodes + marks;
+    const validated = tree.validatedEntityChunks;
+    if (validated !== null && !validated[i]) {
+      yield* validateEntityChunk(tree, i, validated);
+    }
     if (leaves.length < (nodes + marks) * 6) {
       leaves = new Float32Array((nodes + marks) * 6);
     }
     if (nodes) {
-      writeObjectLeaves(actual.chunkNodes[i]!, nodes, 0, leaves);
+      yield* writeObjectLeaves(actual.chunkNodes[i]!, nodes, 0, leaves);
     }
     if (marks) {
-      writeObjectLeaves(actual.chunkLandmarks[i]!, marks, nodes, leaves);
+      yield* writeObjectLeaves(actual.chunkLandmarks[i]!, marks, nodes, leaves);
     }
-    matchLeaves(
+    yield* matchLeaves(
       tree.entityTreeBoxes,
       tree.entityTreeIndices,
       tree.chunkEntityNodeOffsets[i]!,

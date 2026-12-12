@@ -202,6 +202,31 @@ it('reports the previous hover with its actual address when a new frame changes 
   expect(onHoverChange.mock.lastCall?.[0]).toMatchObject({ previous, next: { id: 'R' } });
 });
 
+it.each([
+  { update: { selection: [] }, selection: [], hover: 'tower', roles: ['hovered'] },
+  { update: { hover: null }, selection: ['tower'], hover: null, roles: ['selected'] },
+  { update: { selection: [], hover: null }, selection: [], hover: null, roles: [] },
+])('keeps the loading sync $update on the first frame', ({ update, selection, hover, roles }) => {
+  const onHoverChange = vi.fn();
+  const onSelectionChange = vi.fn();
+  const { controller, installation, stage } = fixture({
+    selection: ['tower'],
+    hover: 'tower',
+    onHoverChange,
+    onSelectionChange,
+  });
+  expect(() => controller.sync({ installation, selection: [], hover: 'tower' })).toThrow();
+  expect(() => controller.sync({ installation, selection: ['tower'], hover: null })).toThrow();
+  controller.sync({ installation, ...update });
+  expect(controller.getHighlights()).toEqual([]);
+  stage().draw();
+  expect(controller.selection).toEqual(selection);
+  expect(controller.hoveredId).toBe(hover);
+  expect(controller.getHighlights()).toMatchObject(roles.length ? [{ id: 'tower', roles }] : []);
+  expect(onHoverChange).not.toHaveBeenCalled();
+  expect(onSelectionChange).not.toHaveBeenCalled();
+});
+
 it('limits initial and controlled IDs to this installation, including after a getter replaces it', () => {
   const { controller, presentation, stage, installation } = fixture({
     selection: ['tower', 'n1'],

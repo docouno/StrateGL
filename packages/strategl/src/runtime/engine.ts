@@ -16,7 +16,7 @@ import { Opening } from '../progressive/open.js';
 import { runSteps } from '../progressive/steps.js';
 import {
   buildOverviewTargets,
-  buildTargetIndex,
+  buildGraphTargets,
   getControllerTargetIndex,
   type TargetIndex,
 } from '../interaction/target-index.js';
@@ -473,7 +473,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function applyFit(): void {
     if (fit?.bounds && Math.min(camera.widthCss, camera.heightCss) > fit.options.paddingCss * 2) {
       const { bounds, options } = fit;
-      fit = null;
+      // Keep the first graph fit live until a draw commits. A resize or mode
+      // switch during context loss may invalidate the pose we just computed.
+      if (!fit.automatic || !opening || scene) {
+        fit = null;
+      }
       camera.fitBounds(bounds, options);
     }
   }
@@ -720,6 +724,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const previous = scene;
       const oldHighlights = highlights;
       if (replacement) {
+        if (
+          fit?.automatic &&
+          Math.min(camera.widthCss, camera.heightCss) > fit.options.paddingCss * 2
+        ) {
+          fit = null;
+        }
         scene = binding;
         highlights = overlay;
         pending = undefined;
@@ -777,18 +787,37 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (animated || lodFrame?.transitioning) {
         invalidate();
       }
+      // All of these observe a committed frame. A throwing observer must not
+      // suppress the ready notification or leave other consumers waiting.
+      let failure: { error: unknown } | undefined;
       try {
         presentation!.flush();
-        if (scene === binding && owner === opening) {
-          announce?.();
+      } catch (error) {
+        failure = { error };
+      }
+      if (announce && scene === binding && owner === opening) {
+        try {
+          announce();
+        } catch (error) {
+          failure ??= { error };
         }
+      }
+      try {
         if (scene === binding && presentedView()) {
           onFrame?.(sample.frameId);
         }
-      } finally {
+      } catch (error) {
+        failure ??= { error };
+      }
+      try {
         if (presentedView()) {
           input?.flush();
         }
+      } catch (error) {
+        failure ??= { error };
+      }
+      if (failure) {
+        throw failure.error;
       }
     } catch (error) {
       if (!replacement || pending !== replacement || opening !== owner) {
@@ -871,10 +900,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function clearGraph(previous: Opening | undefined, next?: Opening): void {
+  function clearGraph(previous: Opening | undefined, next?: Opening): boolean {
     canvas.style.visibility = 'hidden';
-    ++generation;
-    previous?.stop();
+    const revision = ++generation;
     dropPending();
     discardPresentation();
     stopFrames();
@@ -903,6 +931,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       overlay?.dispose();
       former?.release(renderer);
     });
+    // User-supplied workers can synchronously mount a new source in terminate().
+    // At that point no old targets, installation or GPU pages may remain.
+    previous?.stop();
+    return generation === revision && !disposed;
   }
 
   function setGraph(source: GraphSource, options: GraphOptions): void {
@@ -911,15 +943,19 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const before = generation;
     const maxInstances = options?.lod?.maxInstances;
     check(Number.isSafeInteger(maxInstances) && maxInstances > 0, 'Invalid graph instance budget');
-    const accents = new Map(options.containerAccents);
+    const { containerAccents } = options;
+    check(containerAccents !== null, 'Invalid container accents');
+    const accents = new Map(containerAccents);
+    const graphInput = source.input;
     if (accents.size) {
-      const ids = new Set(source.input.containers.map(({ id }) => id));
+      const ids = new Set(graphInput.containers.map(({ id }) => id));
       for (const [id, color] of accents) {
         check(ids.has(id) && typeof color === 'string', 'Invalid container accent');
       }
     }
 
     const job = new Opening(
+      graphInput,
       source,
       pack,
       (event) => {
@@ -941,8 +977,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     check(!disposed && generation === before, 'Source changed during preparation');
     const previous = opening;
     opening = job;
-    clearGraph(previous, job);
-    if (opening !== job || disposed) {
+    if (!clearGraph(previous, job)) {
       return;
     }
     fit = autoFit(null);
@@ -977,7 +1012,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         try {
           const targets =
             delivery.phase === 'complete'
-              ? buildTargetIndex(delivery.snapshot)
+              ? buildGraphTargets(delivery.snapshot)
               : buildOverviewTargets(delivery);
           const overlay = createHighlights(
             renderer,
@@ -1095,7 +1130,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     disposed = true;
-    opening?.stop();
+    const previous = opening;
     opening = undefined;
     onGraphState = undefined;
     pending = undefined;
@@ -1145,6 +1180,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const renderer = backend;
     terminalError = renderer?.error ?? null;
     backend = null;
+    previous?.stop();
     renderer?.dispose();
   }
 
@@ -1197,23 +1233,27 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     revokeGraph() {
       active();
       const previous = opening;
-      if (previous) {
-        opening = undefined;
-        clearGraph(previous);
-        onGraphState?.({ stage: 'revoked', installation: previous.installation });
-        presentation?.flush();
+      if (!previous) {
+        // Also invalidate a setGraph still reading options or a cache getter.
+        generation++;
+        return;
+      }
+      opening = undefined;
+      if (clearGraph(previous)) {
+        try {
+          onGraphState?.({ stage: 'revoked', installation: previous.installation });
+        } finally {
+          if (!opening) {
+            presentation?.flush();
+          }
+        }
       }
     },
     setScene(next, sceneOptions) {
       active();
       const previous = opening;
-      if (previous) {
-        opening = undefined;
-        clearGraph(previous);
-        fit = autoFit(null);
-      }
-      const current = scene;
-      const revision = ++generation;
+      const current = previous ? null : scene;
+      const before = generation;
       if (
         next === current?.snapshot &&
         sceneOptions === undefined &&
@@ -1226,11 +1266,22 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const prepared = prepareScene(
         next,
         world,
-        'scene:' + revision,
+        'scene:' + (before + 1),
         sceneOptions?.containerAccents,
         sceneOptions?.lod,
       );
-      check(revision === generation && !opening, 'Scene changed during preparation');
+      check(
+        !disposed && before === generation && opening === previous,
+        'Scene changed during preparation',
+      );
+      generation++;
+      if (previous) {
+        opening = undefined;
+        if (!clearGraph(previous)) {
+          return;
+        }
+        fit = autoFit(null);
+      }
       if (current && current.snapshot === undefined) {
         throw new Error('Expected a placed scene');
       }
@@ -1297,6 +1348,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (camera.mode !== previousMode) {
         lodFrame?.reset();
         resizeAnchor = null;
+        if (opening && !scene && fit?.automatic && fit.bounds && confirmSurfaceSize()) {
+          applyFit();
+        }
       }
     },
     setTheme(next, mono = false) {

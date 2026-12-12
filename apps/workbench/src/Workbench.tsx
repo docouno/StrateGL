@@ -50,6 +50,7 @@ export function Workbench() {
         setSession(owned);
       } catch (failure) {
         hud.state('failed');
+        setBackend('failed');
         setError(errorMessage(failure));
       }
     });
@@ -196,21 +197,24 @@ export function Workbench() {
       if (measurement.current === controller) {
         measurement.current = null;
         hud.setQuiet(false);
-        try {
-          session.apply(latest.current, 'restore');
-        } catch (failure) {
-          setError(errorMessage(failure));
-        } finally {
-          flushSync(() => setRunning(false));
-          runButton.current?.focus({ preventScroll: true });
-        }
+        flushSync(() => {
+          try {
+            session.apply(latest.current, 'restore');
+          } catch (failure) {
+            setError(errorMessage(failure));
+          }
+          setRunning(false);
+        });
+        runButton.current?.focus({ preventScroll: true });
       }
     }
   }
-  const drawer = running ? 'closed' : settings.drawer;
+  const failed = backend === 'failed';
+  const drawer = running || (failed && settings.drawer === 'assets') ? 'closed' : settings.drawer;
+  const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
     <main aria-label="StrateGL Workbench">
-      <div className="graph-host" ref={host} inert={running} />
+      <div className="graph-host" ref={host} inert={running || failed} />
       <h1 className="brand">
         <span className="brand-symbol" aria-hidden="true">
           ◇
@@ -234,6 +238,7 @@ export function Workbench() {
             {(['assets', 'controls'] as const).map((tab) => (
               <button
                 key={tab}
+                disabled={failed && tab === 'assets'}
                 aria-expanded={drawer === tab}
                 onClick={() => change({ drawer: drawer === tab ? 'closed' : tab })}
               >
@@ -255,10 +260,10 @@ export function Workbench() {
           </nav>
           {drawer === 'assets' &&
             session &&
-            (session.scene && (!graph || graph.stage === 'ready') ? (
+            (session.specimenSource && (!graph || graph.stage === 'ready') ? (
               <Assets
                 engine={session.engine}
-                scene={session.scene}
+                scene={session.specimenSource}
                 surface={session.surface}
                 settings={settings}
                 onChange={change}
@@ -278,7 +283,7 @@ export function Workbench() {
               <Controls
                 settings={settings}
                 runButton={runButton}
-                ready={backend === 'ready'}
+                backend={backend}
                 graph={graph}
                 onRevoke={() => session?.revoke()}
                 onReopen={() => session?.apply(latest.current, 'reopen')}
@@ -294,10 +299,10 @@ export function Workbench() {
         </aside>
       )}
       <PerfHud monitor={hud} graph={running ? null : graph} />
-      {error && (
+      {message && (
         <div className="workbench-error" role="alert">
           <strong>Workbench unavailable</strong>
-          <span>{error}</span>
+          <span>{message}</span>
         </div>
       )}
     </main>
