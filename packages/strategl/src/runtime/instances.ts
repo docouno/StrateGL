@@ -1,7 +1,6 @@
 import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../render/backend.js';
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
-import { areDisjoint } from '../layout/summary-grid.js';
 import { lower, upper } from '../viewport/geometry.js';
 import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
 import type { AssemblyRequest, CompiledWorldPack } from '../world/types.js';
@@ -214,8 +213,8 @@ export function prepareRows(
 }
 
 // Keep one stable row permutation for volume pages, decoration and culling.
-// Summary subtrees already have disjoint footprints. Mixed chunks can also
-// contain arbitrary placements, so prove separation before reordering them.
+// Summary members occupy disjoint integer grid slots, so a chunk can own
+// at most one per grid position. Outside placements have no such restriction.
 export function groupRegionRows(rows: PreparedRow[], regions: Int32Array): Uint32Array | undefined {
   const region = (i: number) => regions[rows[i]!.fragment]!;
   let mixed = false;
@@ -230,20 +229,45 @@ export function groupRegionRows(rows: PreparedRow[], regions: Int32Array): Uint3
   if (grouped) {
     return;
   }
-  if (mixed) {
-    const boxes = rows.map(({ u, v, recipe }) => {
-      const [spanU, spanV] = recipe.footprint;
-      return { u, v, spanU, spanV };
-    });
-    if (!areDisjoint(boxes)) {
-      return;
-    }
-  }
   const order = new Uint32Array(rows.length);
   for (let i = 0; i < order.length; i++) {
     order[i] = i;
   }
-  return order.sort((a, b) => region(a) - region(b));
+  if (!mixed) {
+    return order.sort((a, b) => region(a) - region(b));
+  }
+
+  // Preserve the entire outside sequence. Move each summary member as far
+  // right as the next member of its region or a competing outside row permits.
+  const before = new Uint32Array(rows.length);
+  const limit = new Map<number, number>();
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const owner = region(i);
+    if (owner < 0) {
+      before[i] = i;
+      continue;
+    }
+    const { u, v, recipe } = rows[i]!;
+    const [spanU, spanV] = recipe.footprint;
+    let end = limit.get(owner) ?? rows.length;
+    for (let j = i + 1; j < end; j++) {
+      if (region(j) >= 0) {
+        continue;
+      }
+      const other = rows[j]!;
+      const du = other.u - u;
+      const dv = other.v - v;
+      const [width, depth] = other.recipe.footprint;
+      if (du < spanU && dv < spanV && du > -width && dv > -depth) {
+        end = j;
+      }
+    }
+    limit.set(owner, end);
+    before[i] = end;
+  }
+  // An outside row follows all regions assigned to its position.
+  const priority = (i: number) => (region(i) < 0 ? regions.length : region(i));
+  return order.sort((a, b) => before[a]! - before[b]! || priority(a) - priority(b));
 }
 
 export function prepareInstances(
@@ -333,7 +357,7 @@ export function prepareInstances(
           id: planPage.id,
           minRank: rows[first]!.rank,
           maxRank: rows[next - 1]!.rank,
-          order: order?.[first] ?? rows[first]!.rank,
+          order: order?.[first] ?? rows[0]!.rank,
           drawId: planPage.id,
         };
         plan.push(run);

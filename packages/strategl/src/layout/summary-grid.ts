@@ -65,7 +65,7 @@ function prefix(tree: Int32Array, end: number): number {
 }
 
 /** Sweep half-open rectangles in O(n log n), independent of empty space and aspect ratio. */
-export function areDisjoint(boxes: readonly Box[]): boolean {
+function areDisjoint(boxes: readonly Box[]): boolean {
   if (boxes.length < 2) {
     return true;
   }

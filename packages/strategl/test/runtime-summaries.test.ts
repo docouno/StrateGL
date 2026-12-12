@@ -370,6 +370,22 @@ it('draws the flat peak and residual support once each in the isometric view', (
   ]);
 });
 
+function measureOrder(scene: PlacedScene, targetRank: number) {
+  const snapshot = structuredClone(packScene(scene));
+  const index = buildSpatialIndex(snapshot);
+  const target = snapshot.chunks.find((c) => c.nodes.entityIndex.includes(targetRank))!.nodes;
+  const original = target.u;
+  let accesses = 0;
+  Object.defineProperty(target, 'u', {
+    get() {
+      accesses++;
+      return original;
+    },
+  });
+  const orders = orderedPlanChunks(snapshot, index);
+  return { accesses, runs: [...orders.values()].map((keys) => new Set(keys).size) };
+}
+
 it('prunes disjoint strips in the adjacent entity tree even when ground fills the chunk', () => {
   const count = 1024;
   const scene = placed(
@@ -380,74 +396,69 @@ it('prunes disjoint strips in the adjacent entity tree even when ground fills th
       1,
     ]),
   );
-  const snapshot = structuredClone(
-    packScene({
-      ...scene,
-      nodes: scene.nodes.map((node) => ({ ...node, footprint: [node.footprint![0], 1 / count] })),
-    }),
-  );
-  const index = buildSpatialIndex(snapshot);
-  const target = snapshot.chunks.find((c) => c.nodes.entityIndex.includes(1))!.nodes;
-  const original = target.u;
-  let accesses = 0;
-  Object.defineProperty(target, 'u', {
-    get() {
-      accesses++;
-      return original;
-    },
-  });
-  expect(orderedPlanChunks(snapshot, index).size).toBe(0);
+  const nodes = scene.nodes.map((node) => ({
+    ...node,
+    footprint: [node.footprint![0], 1 / count] as const,
+  }));
+  const { runs, accesses } = measureOrder({ ...scene, nodes }, 1);
+  expect(runs).toEqual([]);
   expect(accesses).toBeLessThan(count * 2);
 });
 
-it('resolves dense overlapping stacks from their adjacent source ranks', () => {
+it.each([false, true])('resolves interleaved stacks with extra unrelated rows=%s', (extra) => {
   const count = 512;
-  const snapshot = structuredClone(
-    packScene(
-      placed(Array.from({ length: 2 * count }, (_, i) => [i % 2 ? 16.5 : 15.25, 11, 1.5, 1])),
-    ),
-  );
-  const index = buildSpatialIndex(snapshot);
-  const target = snapshot.chunks.find((c) => c.nodes.entityIndex.includes(1))!.nodes;
-  const original = target.u;
-  let accesses = 0;
-  Object.defineProperty(target, 'u', {
-    get() {
-      accesses++;
-      return original;
-    },
-  });
-  const orders = orderedPlanChunks(snapshot, index);
-  expect([...orders.values()].map((keys) => new Set(keys).size)).toEqual([count, count]);
-  // A bounded descent for each stack entry, including edge buckets.
+  const rows: [number, number, number, number][] = [];
+  for (let i = 0; i < count; i++) {
+    rows.push([15.25, 0, 1.5, 1], [extra ? 16.5 + (0.2 * i) / count : 16.5, 0, 1.5, 1]);
+    if (extra) {
+      rows.push([20, 0, 1, 1]);
+    }
+  }
+  const { runs, accesses } = measureOrder(placed(rows), 1);
+  expect(runs).toEqual([count, count]);
   expect(accesses).toBeLessThan(count * 4);
 });
 
-it('skips an unrelated rank before two dense opposing stacks', () => {
-  const count = 1024;
-  const scene = placed([
-    [20, 11, 1, 1],
-    ...Array.from({ length: 2 * count }, (_, i): [number, number, number, number] => [
-      i < count ? 15.25 : 16.5,
+it.each([false, true])(
+  'skips unrelated ranks around dense stacks, reversed centers=%s',
+  (reversed) => {
+    const count = 1024;
+    const left = Array.from({ length: count }, (): [number, number, number, number] => [
+      15.25, 11, 1.5, 1,
+    ]);
+    const right = left.map((_, i): [number, number, number, number] => [
+      reversed ? 16.5 - (0.25 * i) / count : 16.5,
       11,
-      1.5,
       1,
-    ]),
-  ]);
-  const snapshot = structuredClone(packScene(scene));
-  const index = buildSpatialIndex(snapshot);
-  const target = snapshot.chunks.find((c) => c.nodes.entityIndex.includes(0))!.nodes;
-  const original = target.u;
-  let accesses = 0;
-  Object.defineProperty(target, 'u', {
-    get() {
-      accesses++;
-      return original;
-    },
-  });
-  const orders = orderedPlanChunks(snapshot, index);
-  expect([...orders.values()].map((keys) => new Set(keys).size)).toEqual([1, 1]);
-  expect(accesses).toBeLessThan(count * 4);
+      1,
+    ]);
+    if (reversed) {
+      right.unshift([19, 11, 1, 1]);
+    }
+    const scene = placed([[20, 11, 1, 1], ...left, ...right]);
+    const { runs, accesses } = measureOrder(scene, 0);
+    expect(runs).toEqual([1, 1]);
+    expect(accesses).toBeLessThan(count * 4);
+  },
+);
+
+it('submits whole pages through a chain of one-way overlaps', () => {
+  const rows: [number, number, number, number][] = [];
+  for (let i = 0; i < 64; i++) {
+    rows.push([15, i, 2, 1], [16, i, 17, 1], [32, i, 1, 1]);
+  }
+  for (const reverse of [false, true]) {
+    const source = placed(reverse ? [...rows].reverse() : rows);
+    const fragments = [{ ...source.fragments[0]!, u: 0, v: 0, spanU: 48, spanV: 64 }];
+    const { frame } = prepare({ ...source, fragments });
+    const { visible, volumes } = frame(whole);
+    expect(visible).toBe(192);
+    expect(new Set(volumes.map((row) => row.id)).size).toBe(12);
+    for (let i = 0; i < 64; i++) {
+      const strip = volumes.filter((row) => row.v === i);
+      expect(strip.map((row) => row.u)).toEqual(reverse ? [32, 16, 15] : [15, 16, 32]);
+    }
+  }
 });
 
 it('limits source-order splits to plan runs straddling a conflict', () => {
@@ -623,5 +634,66 @@ it('batches interleaved regions and keeps culling, decor and patches on their so
     expect(frame(narrow, [0, 1]).visible).toBe(0);
     expect(frame(narrow, [1, 1]).visible).toBe(1);
     expect(frame(whole, [0, 1]).visible).toBe(129);
+  }
+});
+
+it('keeps region batches independent of overlaps in the outside sequence', () => {
+  const pairs: [number, number, number, number][] = [];
+  for (let i = 0; i < 112; i++) {
+    const v = Math.floor(i / 7);
+    pairs.push([8 + (i % 7), v, 1, 1], [i % 7, v, 1, 1]);
+  }
+  for (const u of [16.5, 15.5, 8.5]) {
+    const source = placed([...pairs, [u, 0, 1, 1], [15, 0, 2, 1]]);
+    const root = { ...source.fragments[0]!, u: 0, v: 0, spanU: 32, spanV: 16 };
+    const regions = ['A', 'B'];
+    const nodes = source.nodes.map((node, i) => ({
+      ...node,
+      containerId: i >= pairs.length ? 'R' : i % 2 ? 'A' : 'B',
+    }));
+    const scene = {
+      ...source,
+      containers: [...source.containers, ...regions.map((id) => ({ id, parentId: 'R' }))],
+      fragments: [
+        root,
+        ...regions.map((id, i) => ({
+          ...root,
+          fragmentId: 'p:' + id,
+          logicalContainerId: id,
+          u: i * 8,
+          spanU: 7,
+        })),
+      ],
+      nodes: [
+        ...nodes.slice(0, 2),
+        nodes[pairs.length]!,
+        ...nodes.slice(2, pairs.length),
+        nodes.at(-1)!,
+      ],
+      placements: source.placements.map((row, i) => ({
+        ...row,
+        fragmentId: 'p:' + nodes[i]!.containerId,
+      })),
+    };
+    const { frame, pages } = prepare(scene, regions);
+    expect(pages.size).toBeLessThan(50);
+    for (const mode of ['plan', 'isometric'] as const) {
+      const view = frame({ ...whole, mode }, [1, 1]);
+      expect(view.visible).toBe(226);
+      expect(new Set(view.volumes.map((row) => row.id)).size).toBeLessThanOrEqual(8);
+      expect(frame({ ...whole, mode }, [0, 0]).visible).toBe(4);
+      if (mode === 'plan') {
+        const first = view.volumes.findIndex((row) => row.u === u);
+        expect(first).toBeGreaterThanOrEqual(0);
+        if (u === 8.5) {
+          expect(first).toBeGreaterThan(
+            view.volumes.findIndex((row) => row.u === 8 && row.v === 0),
+          );
+          expect(first).toBeLessThan(view.volumes.findIndex((row) => row.u === 9 && row.v === 0));
+        } else {
+          expect(first).toBeLessThan(view.volumes.findIndex((row) => row.u === 15));
+        }
+      }
+    }
   }
 });

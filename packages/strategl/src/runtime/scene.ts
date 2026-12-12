@@ -173,8 +173,7 @@ export function prepareScene(
     });
     const source = rows?.[chunkIndex] ?? resolveRows(chunk);
     const keys = conflicts.get(chunkIndex);
-    const ordinals =
-      model && !keys?.length ? groupRegionRows(source, model.regionByFragment) : undefined;
+    const ordinals = model && groupRegionRows(source, model.regionByFragment);
     const pages = prepareInstances(
       ordinals ? Array.from(ordinals, (i) => source[i]!) : source,
       chunk,
@@ -183,7 +182,7 @@ export function prepareScene(
       objectsById,
       register,
       model?.regionByFragment,
-      keys,
+      ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
       ordered,
     );
     const portTops = new Float64Array(
