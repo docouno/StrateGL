@@ -1,5 +1,4 @@
 import { checkChunkCount } from './chunk-count.js';
-import { copyAttributes } from './attributes.js';
 import { groundColumns, objectColumns, sectionColumns } from './columns.js';
 import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
 import {
@@ -23,7 +22,10 @@ import {
 } from './snapshot.js';
 import type { MutableBounds } from './validate-snapshot.js';
 import {
+  checkId,
   checkPort,
+  emptyBounds,
+  forEachRow,
   indexScene,
   isDistinctSpan,
   readFootprint,
@@ -43,17 +45,6 @@ interface DraftChunk {
   edges: SectionRow[];
 }
 
-function emptyBounds(): MutableBounds {
-  return {
-    minU: Infinity,
-    minV: Infinity,
-    minZ: Infinity,
-    maxU: -Infinity,
-    maxV: -Infinity,
-    maxHeightZ: -Infinity,
-  };
-}
-
 function include(bounds: MutableBounds, u: number, v: number, z: number): void {
   bounds.minU = Math.min(bounds.minU, u);
   bounds.minV = Math.min(bounds.minV, v);
@@ -68,10 +59,6 @@ function union(target: MutableBounds, source: Bounds): void {
   include(target, source.maxU, source.maxV, source.maxHeightZ);
 }
 
-function copyEnd({ entityId, portId }: EdgeEnd): EdgeEnd {
-  return portId === undefined ? { entityId } : { entityId, portId };
-}
-
 export interface PackOptions {
   readonly geometryRevision?: number;
 }
@@ -83,7 +70,8 @@ export function packScene(
   if (!Number.isSafeInteger(geometryRevision) || geometryRevision < 0) {
     throw new Error('Invalid geometryRevision');
   }
-  const origin = scene.origin;
+  const { u: gridU, v: gridV } = scene.origin;
+  const origin = { u: gridU, v: gridV };
   checkOrigin(origin);
   const index = indexScene(scene);
   const drafts: DraftChunk[] = [];
@@ -114,22 +102,7 @@ export function packScene(
     return chunk;
   }
 
-  const fragments = scene.fragments.map((f) => {
-    const { logicalContainerId } = f;
-    const { u, v } = index.routedOwnerOrigins.get(logicalContainerId) ?? f;
-    return {
-      fragmentId: f.fragmentId,
-      role: f.role,
-      logicalContainerId,
-      spatialHostId: f.spatialHostId,
-      u,
-      v,
-      spanU: f.spanU,
-      spanV: f.spanV,
-      ports: index.ports.get(logicalContainerId) ?? [],
-      bounds: emptyBounds(),
-    };
-  });
+  const { fragments, edges } = index;
 
   // Check all ranges and path ordinals before a large ground or path expands into cells.
   const ground = fragments.map((f) => {
@@ -139,44 +112,64 @@ export function packScene(
     uint32((us.last - us.first + 1) * (vs.last - vs.first + 1), 'ground chunk count');
     return { us, vs };
   });
-  const paths = [
-    ...scene.corridors.map((c, pathIndex) => ({
-      kind: 'corridors' as const,
-      pathIndex,
-      segments: preparePath(c.points, origin, c.id),
-    })),
-    ...scene.routes.map((r) => ({
-      kind: 'edges' as const,
-      pathIndex: index.edgeIndices.get(r.edgeId)!,
-      segments: preparePath(r.points, origin, r.edgeId),
-    })),
-  ];
-  const edges = scene.edges.map((e) => ({
-    id: e.id,
-    directed: e.directed,
-    source: copyEnd(e.source),
-    target: copyEnd(e.target),
-    ...(e.weight === undefined ? {} : { weight: e.weight }),
-    ...(e.metadata === undefined ? {} : { metadata: copyAttributes(e.metadata, true) }),
-  }));
-  const corridorPaths = new Array<readonly PathSegment[]>(scene.corridors.length);
-  const edgePaths = new Array<readonly PathSegment[]>(edges.length);
-  for (const { kind, pathIndex, segments } of paths) {
-    (kind === 'corridors' ? corridorPaths : edgePaths)[pathIndex] = segments;
+  function checkRouteEnd(id: string, end: EdgeEnd, u: number, v: number): void {
+    const { entityId, portId } = end;
+    if (portId === undefined) {
+      return;
+    }
+    const port = index.ports.get(entityId)?.get(portId);
+    const base = index.placements.get(entityId) ?? fragments[index.primary.get(entityId)!]!;
+    if (!port || u !== base.u + port.u || v !== base.v + port.v) {
+      throw new Error(`Route ${id} misses port ${entityId}/${portId}`);
+    }
   }
+  const paths: { kind: 'corridors' | 'edges'; pathIndex: number; segments: PathSegment[] }[] = [];
+  const corridorIds = new Set<string>();
+  const corridorPaths: PathSegment[][] = [];
+  const edgePaths = new Array<readonly PathSegment[]>(edges.length);
+  forEachRow(scene.corridors, 'corridors', ({ id, points }, pathIndex) => {
+    checkId(id, 'corridor.id');
+    if (corridorIds.has(id)) {
+      throw new Error(`Duplicate corridor: ${id}`);
+    }
+    corridorIds.add(id);
+    const segments = preparePath(points, origin, id);
+    corridorPaths.push(segments);
+    paths.push({ kind: 'corridors', pathIndex, segments });
+  });
+  forEachRow(scene.routes, 'routes', ({ edgeId, points }) => {
+    const pathIndex = index.edgeIndices.get(edgeId);
+    if (pathIndex === undefined || edgePaths[pathIndex] !== undefined) {
+      throw new Error(`Invalid route: ${edgeId}`);
+    }
+    const edge = edges[pathIndex]!;
+    const segments = preparePath(points, origin, edgeId);
+    const first = segments[0]!;
+    const last = segments[segments.length - 1]!;
+    checkRouteEnd(edgeId, edge.source, first.startU, first.startV);
+    checkRouteEnd(edgeId, edge.target, last.endU, last.endV);
+    edgePaths[pathIndex] = segments;
+    paths.push({ kind: 'edges', pathIndex, segments });
+  });
   const corridorSpans = packPathSpans(corridorPaths);
   const edgeSpans = packPathSpans(edgePaths);
 
   const size = { spanU: 1, spanV: 1 };
-  function packObject(node: Node, entityIndex: number, kind: 'nodes' | 'landmarks'): PackedNode {
-    const { id, containerId } = node;
-    const p = index.placements.get(id)!;
+  function packObject(
+    node: PackedNode,
+    source: Node,
+    entityIndex: number,
+    kind: 'nodes' | 'landmarks',
+  ): void {
+    const { id, containerId, ports } = node;
     const fragmentIndex = index.primary.get(containerId)!;
-    const ports = index.ports.get(id) ?? [];
-    const checkedOrigin = ports.length ? index.routedOwnerOrigins.get(id) : undefined;
-    const { u: worldU, v: worldV } = checkedOrigin ?? p;
-    const { baseZ: worldZ, heightEnvelope: height } = p;
-    readFootprint(node.footprint, id, size);
+    const {
+      u: worldU,
+      v: worldV,
+      baseZ: worldZ,
+      heightEnvelope: height,
+    } = index.placements.get(id)!;
+    readFootprint(source.footprint, id, size);
     const { spanU, spanV } = size;
     const endU = positiveEnd(worldU, spanU, 'footprint width');
     const endV = positiveEnd(worldV, spanV, 'footprint depth');
@@ -211,18 +204,10 @@ export function packScene(
     union(chunk.bounds, bounds);
     union(fragments[fragmentIndex]!.bounds, bounds);
     chunk[kind].push({ entityIndex, fragmentIndex, u, v, baseZ, heightEnvelope, spanU, spanV });
-    return {
-      id,
-      containerId,
-      ports,
-      attributes: copyAttributes(node.attributes),
-    };
   }
-  const nodes = scene.nodes.map((node, i) => packObject(node, i, 'nodes'));
-  const landmarks = scene.landmarks.map((landmark, i) => ({
-    ...packObject(landmark, i, 'landmarks'),
-    kind: landmark.kind,
-  }));
+  const { nodes, landmarks } = scene;
+  index.nodes.forEach((node, i) => packObject(node, nodes[i]!, i, 'nodes'));
+  index.landmarks.forEach((mark, i) => packObject(mark, landmarks[i]!, i, 'landmarks'));
 
   checkChunkCount((add) => {
     for (const c of drafts) {
@@ -326,14 +311,14 @@ export function packScene(
   return {
     schemaVersion: SNAPSHOT_VERSION,
     geometryRevision,
-    origin: { u: origin.u, v: origin.v },
+    origin,
     chunks,
     fragments,
-    nodes,
-    landmarks,
+    nodes: index.nodes,
+    landmarks: index.landmarks,
     edges,
-    containers: scene.containers.map(({ id, parentId }) => ({ id, parentId })),
-    corridorIds: scene.corridors.map((c) => c.id),
+    containers: index.containers,
+    corridorIds: [...corridorIds],
     corridorSpans,
     edgeSpans,
   };

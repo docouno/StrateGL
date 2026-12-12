@@ -159,13 +159,14 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
   const landmarks: Landmark[] = [];
   forEachRow(graph.nodes, 'nodes', (node) => nodes.push(addObject(node)));
   forEachRow(graph.landmarks, 'landmarks', (landmark) => {
-    checkId(landmark.kind, 'landmark.kind');
-    landmarks.push({ ...addObject(landmark), kind: landmark.kind });
+    const { kind } = landmark;
+    checkId(kind, 'landmark.kind');
+    landmarks.push({ ...addObject(landmark), kind });
   });
   const order = preorder(groups);
   const edges: Edge[] = [];
   indexEdges(graph.edges, owners, (edge) => {
-    const { id, source, target, directed, weight, metadata } = edge;
+    const { id, source, target, weight } = edge;
     if (weight !== undefined && weight < 0) {
       throw new Error(`Negative edge weight: ${id}`);
     }
@@ -175,14 +176,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
       a.neighbors.push({ to: b.localIndex, weight: weight ?? 1 });
       b.neighbors.push({ to: a.localIndex, weight: weight ?? 1 });
     }
-    edges.push({
-      id,
-      source,
-      target,
-      directed,
-      ...(weight === undefined ? {} : { weight }),
-      ...(metadata === undefined ? {} : { metadata: copyAttributes(metadata, true) }),
-    });
+    edges.push(edge);
   });
   return { order, objects, containers, nodes, landmarks, edges };
 }

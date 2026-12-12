@@ -268,6 +268,104 @@ it.each([1.5, 2])('keeps the checked identity and position when reading a width 
   ]);
 });
 
+it('retains the checked owners and metadata when an earlier footprint edits another row', () => {
+  const input = scene();
+  const child = { id: 'child', parentId: 'root' };
+  const floor = {
+    ...input.fragments[0]!,
+    fragmentId: 'nested',
+    logicalContainerId: 'child',
+    u: 16,
+    spanU: 16,
+  };
+  const right = { id: 'right', containerId: 'child', attributes: { metric: 1 } };
+  const marker = { id: 'marker', containerId: 'child', kind: 'fixture' };
+  const placement = { ...input.placements[1]!, fragmentId: 'nested' };
+  const corridor = { id: 'lane', points: input.routes[0]!.points };
+  const left = {
+    ...input.nodes[0]!,
+    get footprint() {
+      right.containerId = 'root';
+      right.attributes.metric = 2;
+      marker.containerId = 'root';
+      marker.kind = 'edited';
+      child.id = 'changed';
+      corridor.id = 'changed';
+      return [1.5, 0.75] as const;
+    },
+  };
+  const { snapshot } = transfer({
+    ...input,
+    containers: [input.containers[0]!, child],
+    fragments: [input.fragments[0]!, floor],
+    nodes: [left, right],
+    landmarks: [marker],
+    placements: [input.placements[0]!, placement, { ...placement, entityId: 'marker', u: 19 }],
+    corridors: [corridor],
+  });
+  expect(snapshot.containers[1]!.id).toBe('child');
+  expect(snapshot.nodes[1]).toMatchObject({ containerId: 'child', attributes: { metric: 1 } });
+  expect(snapshot.landmarks[0]).toMatchObject({ containerId: 'child', kind: 'fixture' });
+  expect(snapshot.chunks[1]!.nodes.fragmentIndex[0]).toBe(1);
+  expect(snapshot.chunks[1]!.landmarks.fragmentIndex[0]).toBe(1);
+  expect(snapshot.corridorIds).toEqual(['lane']);
+});
+
+it('uses the original grid for ground and objects if a footprint moves the input origin', () => {
+  const input = scene();
+  const origin = { u: 0, v: 0 };
+  const left = {
+    ...input.nodes[0]!,
+    get footprint() {
+      origin.u = 1;
+      return [1.5, 0.75] as const;
+    },
+  };
+  const { snapshot } = transfer({ ...input, origin, nodes: [left, input.nodes[1]!] });
+  expect(origin.u).toBe(1);
+  expect(snapshot.origin).toEqual({ u: 0, v: 0 });
+  expect(snapshot.chunks[0]!.origin[0]).toBe(0);
+  expect(snapshot.chunks[0]!.ground.minU[0]).toBe(0);
+  expect(snapshot.chunks[1]!.origin[0]).toBe(16);
+});
+
+it('checks the exact fractional endpoint written to the prepared route', () => {
+  const input = scene();
+  const [start, end] = input.routes[0]!.points;
+  const reads = { target: 0, points: 0, u: 0, v: 0 };
+  const edge = {
+    ...input.edges[0]!,
+    get target() {
+      return ++reads.target === 1 ? input.edges[0]!.target : { entityId: 'right' };
+    },
+  };
+  const target = {
+    get u() {
+      return ++reads.u === 1 ? end!.u : 12;
+    },
+    get v() {
+      reads.v++;
+      return end!.v;
+    },
+  };
+  const route = {
+    edgeId: 'path',
+    get points() {
+      return [start!, ++reads.points === 1 ? target : { u: 15, v: end!.v }];
+    },
+  };
+  const { snapshot } = transfer({ ...input, edges: [edge], routes: [route] });
+  expect(reads).toEqual({ target: 1, points: 1, u: 1, v: 1 });
+  expect(snapshot.edges[0]!.target).toEqual(input.edges[0]!.target);
+  expect([snapshot.edgeSpans.endU[0], snapshot.edgeSpans.endV[0]]).toEqual([16.75, 2.375]);
+
+  const points = [start!, { u: 15, v: end!.v }];
+  Object.defineProperty(points, 'at', { value: () => end });
+  expect(() => packScene({ ...input, routes: [{ edgeId: 'path', points }] })).toThrow(
+    'Route path misses port left/end',
+  );
+});
+
 it('reads each routed origin once across two routes from a primary fragment to a node', () => {
   const input = scene();
   const read = vi.fn((value: number) => value);
