@@ -127,17 +127,9 @@ export function createOcclusion(): {
   // Center relative to viewport center and support radii of the entire band.
   // In isometric view the edge normals of both shapes are x, y+x/2, y-x/2.
   // Also reject disjoint y intervals before testing the diagonals.
-  let x = 0,
-    y = 0,
-    gap = 0;
-  let rx = 0,
-    ry = 0,
-    ru = 0,
-    rv = 0;
+  const query = { x: 0, y: 0, rx: 0, ry: 0, ru: 0, rv: 0, gap: 0 };
+  const box = { left: 0, top: 0, right: 0, bottom: 0 };
   let band: Band;
-  function support(a: number, b: number): number {
-    return (Math.abs(band.ux * a + band.uy * b) + Math.abs(band.vx * a + band.vy * b)) / 2;
-  }
 
   function blocks(id: number): boolean {
     const page = pages[id]!;
@@ -145,6 +137,7 @@ export function createOcclusion(): {
     if (page.radius) {
       return strokeBlocks(page, rows);
     }
+    const { x, y, rx, ry, ru, rv } = query;
     for (let i = 0; i < rows.length; i += INSTANCE_STRIDE) {
       if (!rows[i + 3]) {
         continue; // inactive slot, distinct from a zero-height surface
@@ -176,6 +169,8 @@ export function createOcclusion(): {
   }
 
   function strokeBlocks(page: Page, rows: Float64Array): boolean {
+    const { x, y, rx, ry, ru, rv, gap } = query;
+    const { ux, uy, vx, vy } = band;
     const r = page.radius;
     for (let i = 0; i < rows.length; i += SEGMENT_STRIDE) {
       const t0 = rows[i + 13]!,
@@ -206,7 +201,8 @@ export function createOcclusion(): {
         continue;
       }
       // Final separating axis is normal to the segment itself.
-      if (Math.abs(dy * ex - dx * ey) <= support(-ey, ex) + (gap + r) * Math.hypot(ex, ey)) {
+      const support = (Math.abs(uy * ex - ux * ey) + Math.abs(vy * ex - vx * ey)) / 2;
+      if (Math.abs(dy * ex - dx * ey) <= support + (gap + r) * Math.hypot(ex, ey)) {
         return true;
       }
     }
@@ -234,18 +230,23 @@ export function createOcclusion(): {
       grid.reset(camera.widthCss, camera.heightCss);
       renderer.visitPages(frame.chunks, visit);
     },
-    clear(area, gapCss) {
+    clear(area, gap) {
       band = area;
-      gap = gapCss;
-      const cx = band.x + (band.ux + band.vx) / 2;
-      const cy = band.y + (band.uy + band.vy) / 2;
-      x = cx - midX;
-      y = cy - midY;
-      rx = support(1, 0) + gap;
-      ry = support(0, 1) + gap;
-      ru = support(0.5, 1) + DIAGONAL * gap;
-      rv = support(-0.5, 1) + DIAGONAL * gap;
-      return !grid.some(cx - rx, cy - ry, cx + rx, cy + ry, blocks);
+      const { x, y, ux, uy, vx, vy } = band;
+      const cx = x + (ux + vx) / 2;
+      const cy = y + (uy + vy) / 2;
+      query.gap = gap;
+      query.x = cx - midX;
+      query.y = cy - midY;
+      query.rx = (Math.abs(ux) + Math.abs(vx)) / 2 + gap;
+      query.ry = (Math.abs(uy) + Math.abs(vy)) / 2 + gap;
+      query.ru = (Math.abs(uy + ux / 2) + Math.abs(vy + vx / 2)) / 2 + DIAGONAL * gap;
+      query.rv = (Math.abs(uy - ux / 2) + Math.abs(vy - vx / 2)) / 2 + DIAGONAL * gap;
+      box.left = cx - query.rx;
+      box.top = cy - query.ry;
+      box.right = cx + query.rx;
+      box.bottom = cy + query.ry;
+      return !grid.some(box, 0, blocks);
     },
     reset,
   };

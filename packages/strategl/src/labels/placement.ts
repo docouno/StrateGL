@@ -114,7 +114,7 @@ export function prepareLabels(
       box.right <= width - gap &&
       box.top >= gap &&
       box.bottom <= height - gap &&
-      !grid.some(box.left - gap, box.top - gap, box.right + gap, box.bottom + gap)
+      !grid.some(box, gap)
     );
   }
 

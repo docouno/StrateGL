@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { compileWorldPack, Prisms, type MapLabel } from '../src/index.js';
+import { compileWorldPack, Prisms, queryFrustumChunks, type MapLabel } from '../src/index.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { bindOwners, copyLabels, longestRun, readOwners } from '../src/labels/owners.js';
 import { measureLabel } from '../src/labels/font.js';
@@ -142,6 +142,48 @@ it('rejects ambiguous corridor identities in received snapshots', () => {
   for (const corridorIds of [['same', 'same'], ['same', ''], new Array<string>(2)]) {
     const received = { ...snapshot, corridorIds };
     expect(() => readOwners([road], buildTargetIndex(received), false)).toThrow(/corridor ID/);
+  }
+});
+
+it('visits a ground anchor once when two visible chunks share a cell', () => {
+  const base = {
+    ...input,
+    nodes: [],
+    landmarks: [],
+    placements: [],
+    fragments: [{ ...input.fragments[0]!, u: 0, v: 0, spanU: 12, spanV: 12 }],
+    corridors: ['near', 'far'].map((id, i) => ({
+      id,
+      points: [2, 10].map((u) => ({ u: u + 32 * i, v: 2 })),
+    })),
+  };
+  const ground = packScene({ ...base, corridors: [] });
+  const paths = packScene({ ...base, containers: [], fragments: [] });
+  const snapshot = {
+    ...ground,
+    corridorIds: paths.corridorIds,
+    corridorSpans: paths.corridorSpans,
+    chunks: [...ground.chunks, ...paths.chunks],
+  };
+  const binding = prepareScene(snapshot, world, 'map');
+  const names: MapLabel[] = [
+    { ...road, id: 'far', text: 'FAR' },
+    { kind: 'container', id: 'P', text: 'HERE', priority: 1 },
+  ];
+  const labels = bindOwners(readOwners(names, buildTargetIndex(snapshot), false)!, binding);
+  for (const centerU of [38, 6, 6, 38]) {
+    const camera = createViewportCamera({
+      mode: 'plan',
+      centerU,
+      centerV: 6,
+      zoom: 32,
+      widthCss: 640,
+      heightCss: 420,
+    });
+    const chunks = queryFrustumChunks(binding.index, camera);
+    expect(chunks).toEqual(centerU === 38 ? [2] : [0, 1]);
+    const count = labels.collect(camera, chunks, 'full');
+    expect(labels.visible.slice(0, count)).toEqual(centerU === 38 ? [0] : [1]);
   }
 });
 

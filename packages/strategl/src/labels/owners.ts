@@ -133,21 +133,31 @@ function top(entry: ObjectEntry, full: boolean): number {
   return z;
 }
 
+interface GroundCell {
+  readonly ranks: number[];
+  visited: number;
+}
+
+interface Page {
+  readonly ranks: number[];
+  ground?: GroundCell;
+}
+
 export interface OwnerSources {
   readonly labels: readonly MapLabel[];
   readonly owners: Owner[];
   readonly byKind: Owners['byKind'];
-  readonly pages: Map<number, number[]>;
+  readonly pages: Map<number, Page>;
   readonly index: TargetIndex;
 }
 
-function add(pages: Map<number, number[]>, page: number, rank: number): void {
-  const list = pages.get(page);
-  if (list) {
-    list.push(rank);
-  } else {
-    pages.set(page, [rank]);
+function pageAt(pages: Map<number, Page>, index: number): Page {
+  let page = pages.get(index);
+  if (!page) {
+    page = { ranks: [] };
+    pages.set(index, page);
   }
+  return page;
 }
 
 /** Finish all host reads before the scene validates buffers and builds pages.
@@ -169,7 +179,7 @@ export function readOwners(
     corridor: new Map<string, Owner>(),
   };
   const owners: Owner[] = [];
-  const pages = new Map<number, number[]>();
+  const pages = new Map<number, Page>();
   const corridors = new Map<string, number>();
   if (labels.some((l) => l.kind === 'corridor')) {
     const ids = snapshot.corridorIds;
@@ -179,7 +189,7 @@ export function readOwners(
     }
   }
 
-  const ground = new Map<number, Map<number, number[]>>();
+  const ground = new Map<number, Map<number, GroundCell>>();
   for (const label of labels) {
     const { kind, id, text } = label;
     const table = byKind[kind];
@@ -202,7 +212,7 @@ export function readOwners(
       const { origin } = snapshot.chunks[chunk]!;
       owner = { ...base, u: origin[0]!, v: origin[1]!, du: 0, dv: 0 };
       if (!adaptive) {
-        add(pages, chunk, rank);
+        pageAt(pages, chunk).ranks.push(rank);
       }
     } else {
       if (kind === 'container') {
@@ -223,14 +233,14 @@ export function readOwners(
         const b = anchorCell(owner.v, owner.dv, snapshot.origin.v);
         let column = ground.get(a);
         if (!column) {
-          column = new Map<number, number[]>();
+          column = new Map<number, GroundCell>();
           ground.set(a, column);
         }
-        const list = column.get(b);
-        if (list) {
-          list.push(rank);
+        const cell = column.get(b);
+        if (cell) {
+          cell.ranks.push(rank);
         } else {
-          column.set(b, [rank]);
+          column.set(b, { ranks: [rank], visited: 0 });
         }
       }
     }
@@ -239,11 +249,9 @@ export function readOwners(
   }
   if (ground.size) {
     snapshot.chunks.forEach(({ cellU, cellV }, i) => {
-      const list = ground.get(cellU)?.get(cellV);
-      if (list) {
-        for (const rank of list) {
-          add(pages, i, rank);
-        }
+      const cell = ground.get(cellU)?.get(cellV);
+      if (cell) {
+        pageAt(pages, i).ground = cell;
       }
     });
   }
@@ -267,15 +275,16 @@ export function bindOwners(sources: OwnerSources, scene: SceneBinding): Owners {
       owner.du = object.u + width / 2;
       owner.dv = object.v + height / 2;
       if (overview) {
-        add(pages, object.region, rank);
+        pageAt(pages, object.region).ranks.push(rank);
       }
     } else if (overview) {
       const fi = index.primaryFragments[index.slots.get(id)!]!;
-      add(pages, overview.model.regionByFragment[fi]!, rank);
+      pageAt(pages, overview.model.regionByFragment[fi]!).ranks.push(rank);
     }
   }
 
   const visible: number[] = [];
+  let query = 0;
   return {
     labels,
     byKind,
@@ -291,13 +300,23 @@ export function bindOwners(sources: OwnerSources, scene: SceneBinding): Owners {
       const scale = iso ? camera.zoom / 2 : camera.zoom;
       const { widthCss, heightCss, centerU, centerV } = camera;
       let count = 0;
+      query++;
       for (const page of view ? view.active : chunks) {
         const list = pages.get(page);
         if (!list) {
           continue;
         }
         const level = view?.level[page];
-        for (const rank of list) {
+        // A received snapshot can split one cell across chunks. Its ground
+        // anchors are shared, while objects belong to individual chunks.
+        const { ranks, ground } = list;
+        let size = ranks.length;
+        if (ground && ground.visited !== query) {
+          ground.visited = query;
+          size += ground.ranks.length;
+        }
+        for (let i = 0; i < size; i++) {
+          const rank = i < ranks.length ? ranks[i]! : ground!.ranks[i - ranks.length]!;
           const owner = owners[rank]!;
           const { object } = owner;
           // A promoted peak is pickable but still part of the summary.

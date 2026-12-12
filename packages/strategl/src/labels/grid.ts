@@ -1,8 +1,11 @@
-interface Entry {
+interface Rect {
   left: number;
   top: number;
   right: number;
   bottom: number;
+}
+
+interface Entry extends Rect {
   id: number;
   visited: number;
 }
@@ -29,11 +32,11 @@ export function createGrid() {
   let y0 = 0;
   let width = 0;
 
-  function range(left: number, top: number, right: number, bottom: number): number {
-    x0 = Math.min(columns - 1, Math.max(0, Math.floor(left * scale)));
-    y0 = Math.min(rows - 1, Math.max(0, Math.floor(top * scale)));
-    const x1 = Math.min(columns - 1, Math.max(0, Math.floor(right * scale)));
-    const y1 = Math.min(rows - 1, Math.max(0, Math.floor(bottom * scale)));
+  function range({ left, top, right, bottom }: Rect, gap: number): number {
+    x0 = Math.min(columns - 1, Math.max(0, Math.floor((left - gap) * scale)));
+    y0 = Math.min(rows - 1, Math.max(0, Math.floor((top - gap) * scale)));
+    const x1 = Math.min(columns - 1, Math.max(0, Math.floor((right + gap) * scale)));
+    const y1 = Math.min(rows - 1, Math.max(0, Math.floor((bottom + gap) * scale)));
     width = x1 - x0 + 1;
     return width * (y1 - y0 + 1);
   }
@@ -70,7 +73,7 @@ export function createGrid() {
       item.bottom = bottom;
       item.id = id;
       item.visited = 0;
-      const cells = range(left, top, right, bottom);
+      const cells = range(item, 0);
       if (cells > MAX_CELLS) {
         link(0, row);
         return;
@@ -79,15 +82,13 @@ export function createGrid() {
         link(cellAt(j), row);
       }
     },
-    some(
-      left: number,
-      top: number,
-      right: number,
-      bottom: number,
-      test?: (id: number) => boolean,
-    ): boolean {
+    some(rect: Rect, gap: number, test?: (id: number) => boolean): boolean {
       query++;
-      const cells = range(left, top, right, bottom);
+      const cells = range(rect, gap);
+      const left = rect.left - gap;
+      const top = rect.top - gap;
+      const right = rect.right + gap;
+      const bottom = rect.bottom + gap;
       for (let j = -1; j < cells; j++) {
         const cell = j < 0 ? 0 : cellAt(j);
         for (let i = heads[cell]!; i >= 0; i = links[i + 1]!) {
