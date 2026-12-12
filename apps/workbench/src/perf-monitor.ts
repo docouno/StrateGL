@@ -121,6 +121,10 @@ export class PerfMonitor {
     this.publish(state);
   }
 
+  clearFrame(): void {
+    this.state(this.source?.getStats().state ?? 'pending');
+  }
+
   setQuiet(quiet: boolean): void {
     this.quiet = quiet;
     this.endSeries();

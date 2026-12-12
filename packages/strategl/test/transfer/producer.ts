@@ -55,7 +55,7 @@ function overview(): Overview {
   // Send exactly the frontier after expanding the root once.
   const regions = root.children.map((index) => regionShape(model.regions[index]!));
   const ground = source.fragments.filter((f) => ['R', ...links].includes(f.logicalContainerId));
-  const silhouettes = regions.map(({ peak }) => peak && coarseSilhouette(shape(peak.address)));
+  const silhouettes = regions.map(({ peak }) => peak && coarseSilhouette(shape(peak.address!)));
   return {
     id: 'overview',
     data: { ground, regions, silhouettes, links },

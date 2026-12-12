@@ -1,4 +1,5 @@
 import type { Ref } from 'react';
+import type { GraphState } from 'strategl';
 import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 export function Controls({
@@ -9,11 +10,17 @@ export function Controls({
   status,
   runButton,
   ready,
+  graph,
+  onRevoke,
+  onReopen,
 }: {
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;
   runButton: Ref<HTMLButtonElement>;
   ready: boolean;
+  graph: GraphState | null;
+  onRevoke: () => void;
+  onReopen: () => void;
   onRun: () => void;
   download: string | null;
   status: string | null;
@@ -40,6 +47,16 @@ export function Controls({
           <dt>World pack</dt>
           <dd>Prisms</dd>
         </dl>
+        {graph && (
+          <div className="choices graph-actions">
+            <button disabled={graph.stage === 'revoked'} onClick={onRevoke}>
+              Revoke access
+            </button>
+            <button disabled={!ready} onClick={onReopen}>
+              Reopen graph
+            </button>
+          </div>
+        )}
       </section>
       <section>
         <h2>Viewport</h2>
@@ -92,7 +109,12 @@ export function Controls({
       <section>
         <h2>Benchmark</h2>
         <p>Measure warm initialization and five camera trajectories on Prisms 10k.</p>
-        <button className="primary" ref={runButton} disabled={!ready} onClick={onRun}>
+        <button
+          className="primary"
+          ref={runButton}
+          disabled={!ready || (graph !== null && graph.stage !== 'ready')}
+          onClick={onRun}
+        >
           Run benchmark
         </button>
         {status && <p role="status">{status}</p>}

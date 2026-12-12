@@ -1,6 +1,60 @@
 # Engine runtime
 
-Import `mount` from `strategl` and prepare a `SceneSnapshot` with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height. Run this TypeScript example with a bundler such as Vite.
+Import `mount` from `strategl`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height. Run the TypeScript examples with a bundler such as Vite.
+
+## Opening an in-memory graph
+
+Choose exactly one source per mount. Use `graph` for [a hierarchy with no positions](graph-layout.md). A graph requires a positive safe integer `lod.maxInstances`. The client supplies immutable records and five nonempty host keys. Each key identifies the state that authorized this particular input.
+
+```ts
+import { mount, type GraphVersion, type LayoutGraph } from 'strategl';
+
+export function open(host: HTMLElement, input: LayoutGraph, version: GraphVersion) {
+  const options = { lod: { maxInstances: 64_000 } };
+  const engine = mount(host, {
+    ...options,
+    graph: { input, version },
+    onGraphState(event) {
+      if (event.stage === 'revoked') return;
+      if (event.reason) console.warn(event.execution, event.reason);
+      if (event.stage === 'overview' || event.stage === 'ready') {
+        console.info(event.stage, engine.getStats().frameId);
+      }
+    },
+  });
+  return {
+    replace(input: LayoutGraph, version: GraphVersion) {
+      engine.setGraph({ input, version }, options);
+    },
+    revoke() { engine.revokeGraph(); },
+    dispose() { engine.dispose(); },
+  };
+}
+```
+
+| Key | Change it when |
+| --- | --- |
+| `source` | Switching to another origin of graph records |
+| `view` | Changing the logical query or filter |
+| `data` | Changing any row, attribute, edge or table order |
+| `access` | Changing permissions or the authorized audience |
+| `layout` | Changing the layout algorithm, options or height mapping |
+
+The [layout worker](worker.md) starts after mount returns. You can already set the camera, theme or projection. These changes keep the same keys. The initial fit uses the first complete root bounds once the surface has room. Explicit motion cancels the fit. Until the first successful frame, there are no pick targets or background taps.
+
+`onGraphState` reports the installation token, copied version and execution path (`worker`, `main` or `snapshot`). Keep the token with [controlled interaction proposals](picking-and-focus.md). A new installation always gets a fresh token, including retries with identical keys.
+
+- `loading` also reports a change of execution path. A rejected cache or unavailable worker supplies a diagnostic in `reason`.
+- `overview` publishes the root, its covered cells, promoted object and matching CPU index. Pan and zoom continue to use that level while more positions are being assigned. An object without a resident detail row has `address: null`.
+- `ready` publishes a complete hierarchy with local detail available. If ready in time for the first frame, it can replace the overview immediately. The installed model determines readiness. Check `getStats().detail` and `requiredInstances` for actual coverage at the chosen pose and budget. Frame callbacks mark successful submission. Use the [opening benchmark](opening-benchmark.md) for time to display.
+- `cancelled` follows a work signal abort before completion. `failed` reports an error. An already published, authorized overview can remain usable. A worker lost after transfer needs new authorized input through `setGraph`. A terminal WebGL failure clears the view and requires a new mount.
+- `revokeGraph()` hides the canvas and clears both pending and displayed graph state synchronously. The `revoked` event contains just the stage and installation token. Discard any host-side cached data, selection, names and pending work at the same time. Only an explicit replacement can show data again.
+
+Each `setGraph` supplies the whole source and options, including optional `containerAccents`. Keep the input unchanged until completion or cancellation. Use a fresh installation for changed data. Graph installations reject `patchAttribute` and `setWorldPack`. To switch the graph's pack, dispose and mount again with the new declaration and layout key. Call `setScene` to replace the graph with a separately prepared scene on the same surface. Context restoration and stale replies cannot reinstall a revoked graph.
+
+See [graph snapshots](spatial-snapshots.md#caching-a-completed-graph) for opt-in caching, [worker configuration](worker.md) for custom factories and [the functional matrix](opening-matrix.md) for the placement barrier.
+
+## Mounting a placed scene
 
 ```html
 <div id="graph" style="width: 100%; height: 480px"></div>

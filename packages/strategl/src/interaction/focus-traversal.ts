@@ -2,7 +2,6 @@ import { check } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
 import { F64_HI_WORD, F64_LO_WORD } from '../layout/round-bounds.js';
-import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { InteractionTarget } from './controller.js';
 import {
@@ -19,6 +18,7 @@ import {
   logicalParentId,
   type TargetView,
   type TargetIndex,
+  type TargetCatalog,
 } from './target-index.js';
 
 export type FocusTargetInfo =
@@ -86,7 +86,7 @@ function isFragmentBefore(
 }
 
 function makeEntityInfo(
-  snapshot: SceneSnapshot,
+  snapshot: TargetCatalog,
   isNode: boolean,
   recordIndex: number,
   fragmentIndex: number,
@@ -311,6 +311,7 @@ export function focusTargetInfo(
     });
   }
 
+  check(target.address !== null, 'Expected a resident target');
   assertChunkAttached(index, target.address.chunk);
   const targetChunk = snapshot.chunks[target.address.chunk]!;
   const targetColumns = targetChunk[target.address.kind];
@@ -669,6 +670,12 @@ function sortBranchMembers(index: TargetIndex, slots: FocusSlots): SortedBranchM
   const eV = new Float64Array(objectCount);
   let lastChunk = -1;
   for (let i = 0; i < objectCount; i++) {
+    const parent = slots.parent(containerCount + i);
+    branchEntities[branchEntityCursors[parent]!++] = i;
+    // The compact overview contains at most one object, so it has no sort peers.
+    if (index.peak) {
+      continue;
+    }
     const rank = slots.resident(containerCount + i) - index.containerCount;
     const ci = index.entityChunks[rank]!;
     if (index.view && ci !== lastChunk) {
@@ -682,8 +689,6 @@ function sortBranchMembers(index: TargetIndex, slots: FocusSlots): SortedBranchM
     const v = chunk.origin[1]! + columns.v[row]!;
     eU[i] = u === 0 ? 0 : u;
     eV[i] = v === 0 ? 0 : v;
-    const parent = slots.parent(containerCount + i);
-    branchEntities[branchEntityCursors[parent]!++] = i;
   }
 
   const sortScratch = new Uint32Array(maxSlice >= RADIX_SORT_THRESHOLD ? maxSlice : 0);
@@ -810,11 +815,16 @@ function buildFocusPreorder(
 
     for (let i = eStart; i < eEnd; i++) {
       const slot = branchEntities[i]!;
+      entityOrders[writtenEntities++] = written;
+      if (index.peak) {
+        const { u, v, spanU, spanV, heightEnvelope } = index.peak;
+        writeEntry(containerCount + slot, u + spanU * 0.5, v + spanV * 0.5, heightEnvelope * 0.5);
+        continue;
+      }
       const rank = slots.resident(containerCount + slot) - index.containerCount;
       const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
       const row = index.entityRows[rank]!;
       const cols = rank < nodeCount ? chunk.nodes : chunk.landmarks;
-      entityOrders[writtenEntities++] = written;
       writeEntry(
         containerCount + slot,
         chunk.origin[0]! + cols.u[row]! + cols.spanU[row]! * 0.5,
@@ -946,7 +956,9 @@ function createFocusTraversal(
     const parentEntry = findParentContainerOrder(containerEntries, order);
     const parentCi = slotByOrder[parentEntry]!;
     const rank = resident - index.containerCount;
-    assertChunkAttached(index, index.entityChunks[rank]!);
+    if (!index.peak) {
+      assertChunkAttached(index, index.entityChunks[rank]!);
+    }
     return makeEntityInfo(
       snapshot,
       rank < nodeCount,

@@ -67,10 +67,11 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
   const { regions } = overview.model;
   const partRanges = buildPartRanges(overview.index);
   const { containerCount, snapshot } = index;
+  const peak = index.peak;
   const first = targetBuffer(index);
   const second = targetBuffer(index);
   function buffer() {
-    const owners = new Int32Array(index.entityRows.length).fill(-1);
+    const owners = new Int32Array(peak ? 1 : index.entityRows.length).fill(-1);
     const ranks: number[] = [];
     const detailChunks = new Uint8Array(snapshot.chunks.length);
     return {
@@ -84,17 +85,19 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       detailChanged: false,
       detailChunks,
       ownerAt(rank: number) {
-        return owners[rank]!;
+        return peak ? (rank === peak.rank ? owners[0]! : -1) : owners[rank]!;
       },
       detailAt(rank: number) {
-        const part = owners[rank]!;
+        const part = this.ownerAt(rank);
         return part < 0 ? undefined : this.level[part] === FULL ? 'full' : 'coarse';
       },
       clear() {
         for (let i = 0; i < this.visibleInstances; i++) {
           const rank = ranks[i]!;
           owners[rank] = -1;
-          detailChunks[index.entityChunks[rank]!] = 0;
+          if (!peak) {
+            detailChunks[index.entityChunks[rank]!] = 0;
+          }
         }
         this.visibleInstances = 0;
       },
@@ -142,8 +145,10 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
           mask |= 1;
           const rank = region.peak?.rank;
           if (rank !== undefined && visibleRank(index, camera, rank)) {
-            targets.add(containerCount + rank, owner);
-            view.add(rank, part);
+            // The first delivery names the source rank but owns just one object slot.
+            const row = peak ? 0 : rank;
+            targets.add(containerCount + row, owner);
+            view.add(row, part);
           }
         } else if (level === COARSE || level === FULL) {
           mask |= level === COARSE ? 2 : 4;

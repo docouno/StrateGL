@@ -1,6 +1,7 @@
 import { expect } from 'vitest';
 import type { PlacedScene } from '../src/layout.js';
 import type { SummaryModel } from '../src/layout/summary.js';
+import { drain } from '../src/layout/steps.js';
 import type { RenderChunk } from '../src/render/backend.js';
 import {
   prepareAtlas,
@@ -24,15 +25,18 @@ templates.set(SCENE_BOX, prepareTemplate(unitBoxTemplate()));
 
 export function blockPages(model: SummaryModel) {
   const chunks = new Map<string, RenderChunk>();
-  const blocks = prepareBlocks(
-    model.regions,
-    world.atlas.materials[0]!.id,
-    0,
-    'test',
-    (id, chunk) => {
-      validateChunk(chunk, templates, atlas);
-      chunks.set(id, chunk);
-    },
+  const blocks = drain(
+    prepareBlocks(
+      model.regions,
+      world.atlas.materials[0]!.id,
+      0,
+      'test',
+      (id, chunk) => {
+        validateChunk(chunk, templates, atlas);
+        chunks.set(id, chunk);
+      },
+      true,
+    ),
   );
 
   const { pages } = blocks;

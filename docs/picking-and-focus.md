@@ -45,9 +45,48 @@ During a [detail transition](spatial-summaries.md#interrupting-a-transition), on
 
 A hidden selection stays selected without an overlay. `select()`, `getTarget()` and `flyToEntity()` still address resident IDs. `setFocus()` and `setHover()` reject hidden targets. When focus becomes hidden it moves to the nearest accessible ancestor with source `'scene'`. The engine restores the original ID once it becomes accessible again. Moving or explicitly clearing focus, activating another target, clearing on background, replacing the snapshot or disabling adaptive detail cancels restoration. Explicitly confirming the fallback container also cancels the pending return. When no ancestor remains available, focus becomes empty. Escape or `setFocus(null)` cancels a pending return even then, without clearing the selection. Activation counts even if the controlled host declines the proposal or the item is already selected. Blur alone preserves the pending return.
 
+## Opening an in-memory graph
+
+Before the first successful frame, there is no target, background click or active descendant. The first overview exposes only the root primary and its promoted node or landmark. For other IDs, `interaction.getTarget(id)` returns `null`, `engine.flyToEntity(id)` returns `false`, and `select`, `setFocus` and `setHover` reject the request. You can pick the root and peak, use Home and End, select with Enter and change the camera while placement continues.
+
+An object's `address` in `PickResult`, `InteractionTarget` and `HighlightTarget` is `RowAddress | null`. A promoted object in the initial overview has no detail row yet. Its ID, real owner, primary fragment index, bounds and silhouette are already final. Keyboard navigation and ARIA place it under the visible root. On a successful detail frame, the row becomes available without a second selection event. Read the current address with `getTarget(id)`. Store IDs within the current installation when you need stable references.
+
+### Controlled graph interaction
+
+Capture the exact `installation` object from `onGraphState` when handling a proposal. Pass it to `sync` when accepting that proposal, including in an asynchronous callback. For example, a host with a controlled selection can use this pattern.
+
+```ts
+import { mount, type GraphInstallation } from 'strategl';
+
+let current: GraphInstallation | undefined;
+const engine = mount(container, {
+  graph,
+  lod: { maxInstances: 100_000 },
+  onGraphState(event) {
+    current = event.stage === 'revoked' ? undefined : event.installation;
+  },
+  interaction: {
+    selection: [],
+    onSelectionChange({ next }) {
+      const installation = current;
+      if (!installation) return;
+      void confirmSelection(next).then((accepted) => {
+        if (accepted && current === installation) {
+          engine.interaction.sync({ installation, selection: next });
+        }
+      });
+    },
+  },
+});
+```
+
+The same rule applies to `sync({ installation, hover })`. Each `setGraph` starts a new installation, even with identical IDs and versions. Missing or stale tokens and IDs absent from the current catalog are rejected. Only the first installation uses the mount's initial values, limited to IDs present on its first delivery. Explicit scenes reject graph tokens. Clear the host's pending confirmations, selection, names and saved snapshots whenever access is revoked. Invalidate pending confirmations when switching to an explicit scene or disposing the engine as well.
+
+`revokeGraph()` synchronously clears the engine's graph, highlights, held and pending gestures, hover, selection, focus and pending focus return. Both live regions and hidden tree entries lose their labels even when the surface lacks DOM focus. Cancelling unfinished work can preserve a previously displayed authorized overview.
+
 ## Interaction state
 
-Omit `selection` or `hover` to let the controller own that field. Use `defaultSelection` and `defaultHover` to supply initial values. Passing `selection`, `hover` (including `hover: null`), or both makes each supplied field independently controlled. A controlled interaction emits proposed changes through `onSelectionChange` (`event.next` is `readonly string[]`, alongside `previous`, `target`, `hit`, `mode` and `source`) or `onHoverChange` (`event.next` is `InteractionTarget | null`, alongside `previousId`, `previous`, `hit` and `source`). Apply accepted changes through `interaction.sync({ selection: event.next })` or `interaction.sync({ hover: event.next?.id ?? null })`, which updates state without echoing the proposal callback. Background clicks emit `onBackgroundClick` with `worldPoint`, `previousSelection`, `clearRequested` and `source`. Selection is an ordered set of IDs and supports `replace`, `toggle`, `add` and `remove`. Programmatic selection, hover and focus use `select()`, `clearSelection()`, `setHover()` (for example `setHover(null, 'pointer')` on `pointerleave`) and `setFocus()`. Pointer routing and distinguishing clicks from drags belong to the host.
+Omit `selection` or `hover` to let the controller own that field. Use `defaultSelection` and `defaultHover` to supply initial values. Passing `selection`, `hover` (including `hover: null`), or both makes each supplied field independently controlled. A controlled interaction emits proposed changes through `onSelectionChange` (`event.next` is `readonly string[]`, alongside `previous`, `target`, `hit`, `mode` and `source`) or `onHoverChange` (`event.next` is `InteractionTarget | null`, alongside `previousId`, `previous`, `hit` and `source`). For standalone controllers and explicit scenes, apply accepted changes through `interaction.sync({ selection: event.next })` or `interaction.sync({ hover: event.next?.id ?? null })`, which updates state without echoing the proposal callback. Background clicks emit `onBackgroundClick` with `worldPoint`, `previousSelection`, `clearRequested` and `source`. Selection is an ordered set of IDs and supports `replace`, `toggle`, `add` and `remove`. Programmatic selection, hover and focus use `select()`, `clearSelection()`, `setHover()` (for example `setHover(null, 'pointer')` on `pointerleave`) and `setFocus()`. Pointer routing and distinguishing clicks from drags belong to the host.
 
 When a mounted engine owns selection or hover, a subscriber can change the displayed shape after the engine commits a change and before the application receives its event. If the change is still current in the same scene, the callback receives the committed state with `hit: null` and `source: 'scene'`. This prevents a stale hit from reaching the application.
 

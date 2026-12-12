@@ -1,15 +1,19 @@
 import { check, isPlainObject, own } from '../guards.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
+import type { GraphInstallation } from '../progressive/source.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type { PickResult } from './pick.js';
 import {
   applyHighlightPatch,
   assertAttached,
   buildHighlights,
+  buildOverviewTargets,
   buildTargetIndex,
   findSingleSelectionDelta,
+  getControllerTargetIndex,
   isPresented,
+  isResident,
   patchHighlights,
   registerControllerIndex,
   requireTarget,
@@ -36,7 +40,8 @@ export type InteractionTarget =
       readonly containerId: string;
       readonly fragmentId: string;
       readonly fragmentIndex: number;
-      readonly address: RowAddress;
+      /** Null while only the promoted object is available. */
+      readonly address: RowAddress | null;
       /** World bounds of the static height envelope. */
       readonly bounds: Bounds;
     }
@@ -47,7 +52,8 @@ export type InteractionTarget =
       readonly containerId: string;
       readonly fragmentId: string;
       readonly fragmentIndex: number;
-      readonly address: RowAddress;
+      /** Null while only the promoted object is available. */
+      readonly address: RowAddress | null;
       /** World bounds of the static height envelope. */
       readonly bounds: Bounds;
     }
@@ -100,7 +106,8 @@ export type HighlightTarget =
       /** A nonempty subset in selected, hovered, focused order. */
       readonly roles: readonly HighlightRole[];
       readonly fragmentIndex: number;
-      readonly address: RowAddress;
+      /** Null while only the promoted object is available. */
+      readonly address: RowAddress | null;
       /** World bounds of the static height envelope. */
       readonly bounds: Bounds;
     }
@@ -111,7 +118,8 @@ export type HighlightTarget =
       /** A nonempty subset in selected, hovered, focused order. */
       readonly roles: readonly HighlightRole[];
       readonly fragmentIndex: number;
-      readonly address: RowAddress;
+      /** Null while only the promoted object is available. */
+      readonly address: RowAddress | null;
       /** World bounds of the static height envelope. */
       readonly bounds: Bounds;
     }
@@ -126,6 +134,8 @@ export type HighlightTarget =
     };
 
 export interface ControlledInteractionState {
+  /** Required for a graph. Capture the installation with the proposal. */
+  readonly installation?: GraphInstallation;
   readonly selection?: readonly string[];
   readonly hover?: string | null;
 }
@@ -171,7 +181,7 @@ export interface InteractionController {
 type HighlightListener = (changes: readonly (HighlightTarget | string)[] | null) => void;
 interface ControllerObservers {
   readonly highlights: Set<HighlightListener>;
-  readonly accessibility: Set<() => void>;
+  readonly accessibility: Set<AccessibilityListener>;
   hasPresentation(): boolean;
   awaitingFocus(): boolean;
 }
@@ -194,13 +204,15 @@ export function awaitingFocus(controller: InteractionController): boolean {
   return observers.get(controller)?.awaitingFocus() ?? false;
 }
 
+type AccessibilityListener = (clear?: boolean) => void;
+
 export function subscribeAccessibility(
   controller: InteractionController,
-  refresh: () => void,
+  refresh: AccessibilityListener,
 ): () => void {
   const listeners = observers.get(controller)?.accessibility;
   if (!listeners) {
-    return controller.subscribe(refresh);
+    return controller.subscribe(() => refresh());
   }
   listeners.add(refresh);
   return () => listeners.delete(refresh);
@@ -335,7 +347,18 @@ function createUnsubscribe(listeners: Set<ListenerEntry>, entry: ListenerEntry):
 export function createInteractionController(
   options: InteractionControllerOptions,
 ): InteractionController {
-  return createInteractionControllerWithLifetime(options, () => true).controller;
+  const controller = createInteractionControllerWithLifetime(options, () => true).controller;
+  check(isResident(getControllerTargetIndex(controller)!.snapshot), 'Expected a scene snapshot');
+  return controller;
+}
+
+interface StagedTargets {
+  readonly index: TargetIndex;
+  readonly selection: readonly string[];
+  readonly selected: Set<string>;
+  readonly hover: string | null;
+  readonly displayedHover: string | null;
+  readonly highlights: HighlightState;
 }
 
 interface PreparedInteraction {
@@ -356,6 +379,11 @@ export interface InteractionPresentation {
   readonly focusOrigin: string | null;
   readonly selected: ReadonlySet<string>;
   reset(waitForFrame: boolean): void;
+  /** Invalidate an installation synchronously, including any queued user events. */
+  clear(installation: GraphInstallation | null): void;
+  /** Rebind the current IDs to a candidate without publishing their new addresses. */
+  stage(targets: TargetIndex): readonly HighlightTarget[];
+  discard(): void;
   prepare(
     view: TargetView | undefined,
     hover?: PickResult | null,
@@ -365,7 +393,9 @@ export interface InteractionPresentation {
 }
 
 export function createInteractionControllerWithLifetime(
-  options: InteractionControllerOptions,
+  options: Omit<InteractionControllerOptions, 'snapshot'> & {
+    readonly snapshot: SceneSnapshot | null;
+  },
   isLive: () => boolean,
   isHitCurrent = () => true,
   recordHover?: (id: string | null | undefined) => void,
@@ -410,7 +440,16 @@ export function createInteractionControllerWithLifetime(
   let focusedId: string | null = null;
   validateHover(hoveredId);
 
-  let index = buildTargetIndex(options.snapshot);
+  const snapshot = options.snapshot;
+  let index = snapshot === null ? buildOverviewTargets() : buildTargetIndex(snapshot);
+  let installation: GraphInstallation | null = null;
+  let staged: StagedTargets | undefined;
+  let initial = snapshot === null ? { selection, hover: hoveredId } : undefined;
+  if (initial) {
+    selection = EMPTY_SELECTION;
+    selectionSet = EMPTY_SELECTION_SET;
+    hoveredId = null;
+  }
   let generation = 0;
   let restoreId: string | null = null;
   let intent = { id: null as string | null, revision: 0 };
@@ -432,7 +471,7 @@ export function createInteractionControllerWithLifetime(
 
   const listeners = new Set<ListenerEntry>();
   const overlayListeners = new Set<HighlightListener>();
-  const accessibilityListeners = new Set<() => void>();
+  const accessibilityListeners = new Set<AccessibilityListener>();
   const eventQueue: Array<() => void> = [];
   let pendingHoverProposal: HoverChangeEvent | undefined;
   let draining = false;
@@ -601,7 +640,12 @@ export function createInteractionControllerWithLifetime(
     let nextHighlightState: HighlightState | null = null;
     let highlightPatch: HighlightPatch | null = null;
     let highlightsChanged: boolean;
-    if (frame) {
+    if (frame && staged) {
+      nextHighlightState = frame.patch
+        ? applyHighlightPatch(staged.highlights, frame.patch)
+        : staged.highlights;
+      highlightsChanged = !sameHighlights(highlightState.targets, nextHighlightState.targets);
+    } else if (frame) {
       highlightPatch = frame.patch;
       highlightsChanged = highlightPatch !== null;
     } else if (!sceneChanged && (!selectionChanged || selectionDelta !== undefined)) {
@@ -814,47 +858,88 @@ export function createInteractionControllerWithLifetime(
       return restoreId ?? focusedId;
     },
     get selected() {
-      return selectionSet;
+      return staged?.selected ?? selectionSet;
+    },
+    clear(token) {
+      if (installation !== null || token === null) {
+        initial = undefined;
+      }
+      installation = token;
+      presentation.reset(true);
+      commit(buildOverviewTargets(), EMPTY_SELECTION, null, null);
+      // A graph boundary drops the old overlay with its binding. No former
+      // address or name may survive until drain(), even inside a formatter.
+      highlightChanges = undefined;
+      dirtyInvalidate = false;
+      for (const refresh of accessibilityListeners) {
+        refresh(true);
+      }
+    },
+    stage(next) {
+      check(installation !== null, 'No active graph');
+      const ids = initial
+        ? mintSelection(initial.selection.filter((id) => next.slots.has(id)))
+        : selection;
+      const selected = initial ? new Set(ids) : selectionSet;
+      const hover = initial ? knownId(next, initial.hover) : hoveredId;
+      const display = initial ? hover : displayedHover;
+      const highlights = buildHighlights(next, ids, display, focusedId);
+      staged = {
+        index: next,
+        selection: ids,
+        selected,
+        hover,
+        displayedHover: display,
+        highlights,
+      };
+      return highlights.targets;
+    },
+    discard() {
+      prepared = undefined;
+      staged = undefined;
     },
     reset(wait) {
       intent = { id: null, revision: intent.revision + 1 };
       generation++;
       pendingHoverProposal = undefined;
       restoreId = null;
-      prepared = undefined;
+      presentation.discard();
       index.view = wait ? null : undefined;
       dirtySubscribe = true;
     },
     prepare(view, hit) {
       prepared = undefined;
-      if (view === index.view && hit === undefined) {
+      if (!staged && view === index.view && hit === undefined) {
         return null;
       }
 
+      const next = staged?.index ?? index;
+      const currentHover = staged ? staged.hover : hoveredId;
+      const currentDisplay = staged ? staged.displayedHover : displayedHover;
       const origin = restoreId ?? focusedId;
-      const focus = resolveVisibleFocus(index, view, origin);
+      const focus = resolveVisibleFocus(next, view, origin);
       const restore = focus === origin ? null : origin;
 
       const hidden =
-        hoveredId !== null && index.slots.has(hoveredId) && !isPresented(view, hoveredId);
-      let proposal = hoveredId;
+        currentHover !== null && next.slots.has(currentHover) && !isPresented(view, currentHover);
+      let proposal = currentHover;
       if (hit !== undefined) {
         proposal = hit && hit.kind !== 'background' ? hit.id : null;
-      } else if (hidden && displayedHover !== null) {
+      } else if (hidden && currentDisplay !== null) {
         proposal = null;
       }
-      const hover = hoverControlled ? hoveredId : proposal;
+      const hover = hoverControlled ? currentHover : proposal;
       const verified = hit && hit.kind !== 'background' && hit.id === hover;
-      const suppressed = hoverControlled && (hidden || (displayedHover === null && !verified));
+      const suppressed = hoverControlled && (hidden || (currentDisplay === null && !verified));
       const display = suppressed ? null : hover;
       const patch =
-        focus === focusedId && display === displayedHover
+        focus === focusedId && display === currentDisplay
           ? null
           : patchHighlights(
-              index,
-              highlightState,
-              selectionSet,
-              displayedHover,
+              next,
+              staged?.highlights ?? highlightState,
+              staged?.selected ?? selectionSet,
+              currentDisplay,
               display,
               focusedId,
               focus,
@@ -870,14 +955,21 @@ export function createInteractionControllerWithLifetime(
       prepared = undefined;
       const previousFocus = focusedTarget;
       const previousFocusId = focusedId;
-      const previousHover = hoveredTarget;
-      const previousHoverId = hoveredId;
-      if (index.view !== frame.view) {
-        index.view = frame.view;
+      const next = staged?.index ?? index;
+      const previousHoverId = staged ? staged.hover : hoveredId;
+      const previousHover =
+        initial && staged && onHoverChange ? targetFor(next, previousHoverId) : hoveredTarget;
+      if (next.view !== frame.view) {
+        next.view = frame.view;
         dirtySubscribe = true;
       }
       restoreId = frame.restore;
-      commit(index, selection, frame.hover, frame.focus, { frame });
+      commit(next, staged?.selection ?? selection, frame.hover, frame.focus, {
+        frame,
+        nextSelectionSet: staged?.selected,
+      });
+      staged = undefined;
+      initial = undefined;
       if (frame.hit !== undefined || previousHoverId !== frame.proposal) {
         recordHover?.(frame.proposal);
       }
@@ -899,7 +991,9 @@ export function createInteractionControllerWithLifetime(
 
   const controller: InteractionController = {
     get snapshot() {
-      return index.snapshot;
+      const snapshot = index.snapshot;
+      check(isResident(snapshot), 'Expected a resident scene snapshot');
+      return snapshot;
     },
     get selection() {
       return selection;
@@ -1004,7 +1098,13 @@ export function createInteractionControllerWithLifetime(
       drain();
     },
     sync(state) {
+      const owner = generation;
       check(isPlainObject(state), 'Expected controlled interaction state');
+      const token = own(state, 'installation');
+      check(
+        installation ? token === installation : token === undefined && isResident(index.snapshot),
+        'Invalid interaction installation',
+      );
       const syncedSelection = own(state, 'selection');
       const syncedHover = own(state, 'hover');
       check(syncedSelection === undefined || selectionControlled, 'Selection is uncontrolled');
@@ -1014,8 +1114,19 @@ export function createInteractionControllerWithLifetime(
       if (!isLive()) {
         return;
       }
+      check(owner === generation, 'Interaction installation changed');
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
+      if (installation) {
+        if (nextSel) {
+          for (const id of nextSel.ids) {
+            requireTarget(index, id);
+          }
+        }
+        if (nextHover !== null) {
+          requireTarget(index, nextHover);
+        }
+      }
       const changedHover = nextHover !== hoveredId;
       commit(index, nextSel?.ids ?? selection, nextHover, focusedId, {
         nextSelectionSet: nextSel?.set,
@@ -1101,7 +1212,8 @@ export function createInteractionControllerWithLifetime(
     presentation,
     clearListeners() {
       restoreId = null;
-      prepared = undefined;
+      initial = undefined;
+      presentation.discard();
       for (const entry of listeners) {
         entry.listener = undefined;
       }

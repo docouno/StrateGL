@@ -10,7 +10,16 @@ import {
   type InteractionController,
   type InteractionControllerOptions,
 } from '../interaction/controller.js';
-import { getControllerTargetIndex } from '../interaction/target-index.js';
+import type { GraphSource, GraphState } from '../progressive/source.js';
+import type { GraphDelivery, CompleteDelivery } from '../progressive/delivery.js';
+import { Opening } from '../progressive/open.js';
+import { runSteps } from '../progressive/steps.js';
+import {
+  buildOverviewTargets,
+  buildTargetIndex,
+  getControllerTargetIndex,
+  type TargetIndex,
+} from '../interaction/target-index.js';
 import { SUMMARY } from '../layout/detail.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
@@ -60,7 +69,13 @@ import type { FrameDetail, RegionView } from './region-view.js';
 import type { Selection } from './selector.js';
 import { createLodFrame } from './lod-pages.js';
 import { summaryTemplates } from './summary-pages.js';
-import { chooseDetail, prepareScene, type SceneBinding } from './scene.js';
+import {
+  chooseDetail,
+  prepareGraphScene,
+  prepareScene,
+  type ResidentBinding,
+  type SceneBinding,
+} from './scene.js';
 
 export type ReducedMotion = 'system' | boolean;
 
@@ -70,8 +85,15 @@ export interface SceneOptions {
   readonly containerAccents?: ReadonlyMap<string, string>;
 }
 
-export interface EngineOptions extends SceneOptions {
-  readonly scene: SceneSnapshot;
+export interface GraphOptions extends SceneOptions {
+  readonly lod: { readonly maxInstances: number };
+}
+
+export type EngineOptions = (
+  | (SceneOptions & { readonly scene: SceneSnapshot; readonly graph?: never })
+  | (GraphOptions & { readonly graph: GraphSource; readonly scene?: never })
+) & {
+  readonly onGraphState?: (state: GraphState) => void;
   readonly worldPack?: WorldPack;
   readonly viewMode?: ViewMode;
   readonly theme?: WorldTheme;
@@ -81,7 +103,7 @@ export interface EngineOptions extends SceneOptions {
   readonly accessibility?: Omit<AccessibilityOptions, 'controller' | 'camera'>;
   readonly onFrame?: (frameId: number) => void;
   readonly onStateChange?: (state: RenderBackendState) => void;
-}
+};
 
 export type EngineInteraction = Pick<
   InteractionController,
@@ -131,6 +153,8 @@ export interface EngineStats {
 export interface Engine {
   readonly interaction: EngineInteraction;
   readonly specimens: readonly AssemblySpecimen[];
+  setGraph(source: GraphSource, options: GraphOptions): void;
+  revokeGraph(): void;
   setScene(snapshot: SceneSnapshot, options?: SceneOptions): void;
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
   setWorldPack(pack: WorldPack): void;
@@ -193,8 +217,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     'Expected an HTML mount container',
   );
   check(!mounted.has(container), 'Container already has a mounted engine');
-  const snapshot = options.scene;
-  check(!borrowed.has(snapshot), 'Scene is already mounted');
+  const { scene: snapshot, graph } = options;
+  check((snapshot === undefined) !== (graph === undefined), 'Expected exactly one scene or graph');
+  let onGraphState = options.onGraphState;
+  check(onGraphState === undefined || typeof onGraphState === 'function', 'Invalid graph observer');
+  check(snapshot === undefined || !borrowed.has(snapshot), 'Scene is already mounted');
 
   let theme = options.theme ?? 'dark';
   let monochrome = options.monochrome ?? false;
@@ -262,7 +289,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     now: () => clock.now(),
   });
   const interactionBinding = createInteractionControllerWithLifetime(
-    { ...options.interaction, snapshot, invalidate },
+    { ...options.interaction, snapshot: snapshot ?? null, invalidate },
     () => !disposed,
     canPick,
     (id) => input?.recordHover(id),
@@ -270,14 +297,22 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   );
   // Reading interaction options can mount, edit and release the candidate.
   // Resolve its recipes and summaries only after those reads finish.
-  let scene: SceneBinding | null = prepareScene(
-    snapshot,
-    compileWorldPack(options.worldPack ?? Prisms),
-    'scene:0',
-    options.containerAccents,
-    options.lod,
-  );
-  if (scene.overview) {
+  let pack = structuredClone(options.worldPack ?? Prisms);
+  let world = compileWorldPack(pack);
+  let scene: SceneBinding | null =
+    snapshot === undefined
+      ? null
+      : prepareScene(snapshot, world, 'scene:0', options.containerAccents, options.lod);
+  let opening: Opening | undefined;
+  let pending:
+    | {
+        readonly binding: SceneBinding;
+        readonly targets: TargetIndex;
+        readonly highlights: ReturnType<typeof createHighlights>;
+        readonly result: CompleteDelivery | undefined;
+      }
+    | undefined;
+  if (scene?.overview) {
     interactionBinding.presentation.reset(true);
   }
   let presentation: typeof interactionBinding.presentation | undefined =
@@ -288,7 +323,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let candidate: RegionView | undefined;
   let controller: InteractionController | null = interactionBinding.controller;
   let clearListeners: (() => void) | undefined = interactionBinding.clearListeners;
-  let fit: Fit | null = autoFit(scene.bounds);
+  let fit: Fit | null = autoFit(scene?.bounds ?? null);
   let motion: MediaQueryList | null = view.matchMedia('(prefers-reduced-motion: reduce)');
   let resolution: MediaQueryList | undefined;
   const chunks: number[] = [];
@@ -307,7 +342,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   const sample: Mutable<FrameStats> = {
     detailTransition: null,
     viewMode: camera.mode,
-    detail: scene.lod ? 'empty' : 'full',
+    detail: !scene || scene.lod ? 'empty' : 'full',
     submittedInstances: 0,
     deferredExpansions: 0,
     requiredInstances: null,
@@ -321,7 +356,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     previewChunkUploads: 0,
     attributeUploadBytes: 0,
   };
-  const initialPaint = worldPalette(scene.world, camera.mode, theme, monochrome);
+  const initialPaint = worldPalette(world, camera.mode, theme, monochrome);
   const submission: Mutable<RenderFrame> = {
     camera,
     widthPx: 0,
@@ -331,15 +366,27 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     palette: initialPaint.palette,
   };
 
-  function active(): { scene: SceneBinding; backend: OwnedWebGL2Backend } {
-    if (disposed || !scene || !backend) {
+  function active(): OwnedWebGL2Backend {
+    if (disposed || !backend) {
       throw new Error('Engine is disposed');
     }
-    return { scene, backend };
+    return backend;
+  }
+
+  function editable(): ResidentBinding {
+    active();
+    check(!opening && scene?.snapshot !== undefined, 'Expected a placed scene');
+    return scene;
   }
 
   function invalidate(): void {
-    if (backend?.state === 'ready' && !disposed && camera.widthCss > 0 && camera.heightCss > 0) {
+    if (
+      (pending || scene) &&
+      backend?.state === 'ready' &&
+      !disposed &&
+      camera.widthCss > 0 &&
+      camera.heightCss > 0
+    ) {
       frameQueued = true;
       if (!deferredSurfaceFrame) {
         loop.invalidate();
@@ -372,6 +419,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (state !== 'ready') {
       discardPresentation();
       stopFrames();
+    }
+    if (opening && state !== 'ready') {
+      canvas.style.visibility = 'hidden';
+      if (state === 'failed') {
+        const failed = opening;
+        clearGraph(failed);
+        failed.fail('Render backend failed', true);
+      }
     }
     if (!published) {
       return;
@@ -462,6 +517,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (!width || !height) {
       discardPresentation();
       stopFrames();
+      if (opening) {
+        canvas.style.visibility = 'hidden';
+      }
     }
     try {
       applyFit();
@@ -507,7 +565,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function frame(now: number): void {
     frameQueued = false;
-    const binding = scene;
+    const replacement = pending;
+    const binding = replacement?.binding ?? scene;
+    const overlay = replacement?.highlights ?? highlights;
+    const owner = opening;
     const renderer = backend;
     if (
       !binding ||
@@ -525,6 +586,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     let stagedHighlights = false;
+    let preparedLod = replacement ? undefined : lodFrame;
     preparing = true;
     try {
       surfaceSize!.writeBackingSize(dpr, drawingBuffer);
@@ -552,20 +614,34 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       let detail: AssemblyDetail;
       if (binding.lod) {
         const margin = strokeMarginCss(paint.style, camera, camera.widthCss, camera.heightCss);
-        lodFrame ??= createLodFrame(
+        if (replacement) {
+          overlay!.sync(presentation!.stage(replacement.targets));
+        }
+        if (owner !== opening || (pending?.binding ?? scene) !== binding) {
+          return;
+        }
+        preparedLod ??= createLodFrame(
           binding.lod,
-          getControllerTargetIndex(controller!)!,
+          replacement?.targets ?? getControllerTargetIndex(controller!)!,
           renderer,
           submission,
           camera,
-          highlights!,
+          overlay!,
           presentation!,
+          !!replacement && shown && regions?.detail === 'summary',
         );
-        candidate = lodFrame.prepare(margin, now, reduce, selection, regions);
+        candidate = preparedLod.prepare(
+          margin,
+          now,
+          reduce,
+          replacement ? undefined : selection,
+          replacement ? undefined : regions,
+        );
         visible = candidate.visibleInstances;
         detail = 'coarse';
       } else {
         frustum.marginCss = strokeMarginCss(paint.style, camera, widthPx, heightPx);
+        check(binding.index !== undefined, 'Missing resident index');
         queryFrustumChunks(binding.index, camera, frustum);
         visible = binding.countVisible(camera, chunks, frustum.marginCss);
         detail = chooseDetail(directDetail, visible, pitch);
@@ -597,19 +673,24 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const updates = presentation!.prepare(candidate?.targets, hover);
       if (updates) {
         stagedHighlights = true;
-        highlights!.apply(updates);
-        if (scene !== binding || renderer.state !== 'ready' || renderer.contextLost) {
+        overlay!.apply(updates);
+        if (
+          (pending?.binding ?? scene) !== binding ||
+          renderer.state !== 'ready' ||
+          renderer.contextLost
+        ) {
           return;
         }
       }
       let expected: number | undefined;
       if (candidate) {
-        const rows = lodFrame!.append(candidate, drawIds);
-        if (rows === null || scene !== binding) {
+        const rows = preparedLod!.append(candidate, drawIds);
+        if (rows === null || (pending?.binding ?? scene) !== binding) {
           return;
         }
         expected = rows;
       } else {
+        check(binding.snapshot !== undefined, 'Missing resident scene');
         let draws = binding.append(chunks, camera.mode, detail, drawIds);
         for (const index of chunks) {
           draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
@@ -617,19 +698,33 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         drawIds.length = draws;
       }
       const prepMs = clock.now() - prepStart;
-      const blend = lodFrame?.blend;
+      if (owner !== opening || (pending?.binding ?? scene) !== binding) {
+        return;
+      }
+      const blend = preparedLod?.blend;
       if (!renderer.draw(submission, blend)) {
         continuous = false;
         return;
       }
 
+      if (owner !== opening || (pending?.binding ?? scene) !== binding || renderer.contextLost) {
+        return;
+      }
       const submittedB = blend?.submittedB ?? 0;
       check(
         expected === undefined ||
-          (expected === renderer.submittedInstances && lodFrame!.expectedB === submittedB),
+          (expected === renderer.submittedInstances && preparedLod!.expectedB === submittedB),
         'Unexpected main view submission',
       );
       stagedHighlights = false;
+      const previous = scene;
+      const oldHighlights = highlights;
+      if (replacement) {
+        scene = binding;
+        highlights = overlay;
+        pending = undefined;
+      }
+      lodFrame = preparedLod;
       lodFrame?.commit();
       selection = lodFrame?.selection;
       if (blend) {
@@ -668,11 +763,25 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       directDetail = detail;
       presentation!.commit();
       input!.commit();
+      const announce = replacement && owner!.published(replacement.result);
+      if (replacement) {
+        renderer.batchSceneChunks(() => {
+          oldHighlights?.dispose();
+          previous?.release(renderer);
+        });
+      }
+      if (owner !== opening || scene !== binding || !presentedView()) {
+        return;
+      }
+      canvas.style.visibility = '';
       if (animated || lodFrame?.transitioning) {
         invalidate();
       }
       try {
         presentation!.flush();
+        if (scene === binding && owner === opening) {
+          announce?.();
+        }
         if (scene === binding && presentedView()) {
           onFrame?.(sample.frameId);
         }
@@ -681,7 +790,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           input?.flush();
         }
       }
+    } catch (error) {
+      if (!replacement || pending !== replacement || opening !== owner) {
+        throw error;
+      }
+      owner!.fail(error instanceof Error ? error.message : 'Frame preparation failed');
     } finally {
+      if (replacement && replacement === pending) {
+        presentation?.discard();
+      }
       candidate = undefined;
       preparing = false;
       continuous = frameQueued;
@@ -741,9 +858,172 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function publishScene(previous: SceneBinding, next: SceneBinding, changingPack: boolean): void {
+  function dropPending(): void {
+    const next = pending;
+    pending = undefined;
+    if (next && backend) {
+      presentation?.discard();
+      const renderer = backend;
+      renderer.batchSceneChunks(() => {
+        next.highlights.dispose();
+        next.binding.release(renderer);
+      });
+    }
+  }
+
+  function clearGraph(previous: Opening | undefined, next?: Opening): void {
+    canvas.style.visibility = 'hidden';
+    ++generation;
+    previous?.stop();
+    dropPending();
+    discardPresentation();
+    stopFrames();
+    input?.reset(true);
+    camera.panBy(0, 0);
+    fit = null;
+    resizeAnchor = null;
+    lodFrame = undefined;
+    regions = selection = undefined;
+    candidate = undefined;
+    chunks.length = drawIds.length = 0;
+    sample.detail = 'empty';
+    sample.detailTransition = null;
+    sample.submittedInstances = sample.visibleInstances = sample.deferredExpansions = 0;
+    sample.requiredInstances = null;
+    const former = scene;
+    const overlay = highlights;
+    highlights = undefined;
+    scene = null;
+    presentation?.clear(next?.installation ?? null);
+    if (former?.snapshot) {
+      borrowed.delete(former.snapshot);
+    }
+    const renderer = backend;
+    renderer?.batchSceneChunks(() => {
+      overlay?.dispose();
+      former?.release(renderer);
+    });
+  }
+
+  function setGraph(source: GraphSource, options: GraphOptions): void {
+    const renderer = active();
+    check(renderer.state !== 'failed', 'Render backend failed');
+    const before = generation;
+    const maxInstances = options?.lod?.maxInstances;
+    check(Number.isSafeInteger(maxInstances) && maxInstances > 0, 'Invalid graph instance budget');
+    const accents = new Map(options.containerAccents);
+    if (accents.size) {
+      const ids = new Set(source.input.containers.map(({ id }) => id));
+      for (const [id, color] of accents) {
+        check(ids.has(id) && typeof color === 'string', 'Invalid container accent');
+      }
+    }
+
+    const job = new Opening(
+      source,
+      pack,
+      (event) => {
+        if (opening === job && !disposed) {
+          onGraphState?.(event);
+        }
+      },
+      (delivery) => {
+        if (opening === job && !job.work.signal.aborted) {
+          stageDelivery(job, delivery, accents, { maxInstances });
+        }
+      },
+      () => {
+        if (opening === job) {
+          dropPending();
+        }
+      },
+    );
+    check(!disposed && generation === before, 'Source changed during preparation');
+    const previous = opening;
+    opening = job;
+    clearGraph(previous, job);
+    if (opening !== job || disposed) {
+      return;
+    }
+    fit = autoFit(null);
+    // Allow mount to return its handle before any host callback or factory.
+    queueMicrotask(() => {
+      if (opening === job && !disposed) {
+        job.start();
+      }
+    });
+    presentation!.flush();
+  }
+
+  function stageDelivery(
+    job: Opening,
+    delivery: GraphDelivery,
+    accents: ReadonlyMap<string, string>,
+    lod: GraphOptions['lod'],
+  ): void {
+    const renderer = active();
+    const id = ++generation;
+    const { signal } = job.work;
+    const fail = (error: unknown) =>
+      job.fail(error instanceof Error ? error.message : 'Graph preparation failed');
+    runSteps(
+      prepareGraphScene(delivery, world, 'scene:' + id, accents, lod, renderer),
+      (binding) => {
+        // A tiny final delivery may overtake an overview that is still uploading.
+        if (opening !== job || signal.aborted || pending?.result || scene?.snapshot) {
+          renderer.batchSceneChunks(() => binding.release(renderer));
+          return;
+        }
+        try {
+          const targets =
+            delivery.phase === 'complete'
+              ? buildTargetIndex(delivery.snapshot)
+              : buildOverviewTargets(delivery);
+          const overlay = createHighlights(
+            renderer,
+            targets.snapshot,
+            world,
+            'highlight:' + id,
+            debug,
+            true,
+          );
+          dropPending();
+          if (signal.aborted || opening !== job) {
+            renderer.batchSceneChunks(() => binding.release(renderer));
+            return;
+          }
+          pending = {
+            binding,
+            targets,
+            highlights: overlay,
+            result: delivery.phase === 'complete' ? delivery : undefined,
+          };
+          if (fit?.automatic && !fit.bounds) {
+            fit = autoFit(binding.bounds);
+            if (confirmSurfaceSize()) {
+              applyFit();
+            }
+          }
+          invalidate();
+        } catch (error) {
+          if (pending?.binding !== binding) {
+            renderer.batchSceneChunks(() => binding.release(renderer));
+          }
+          fail(error);
+        }
+      },
+      fail,
+      signal,
+    );
+  }
+
+  function publishScene(
+    previous: ResidentBinding | null,
+    next: ResidentBinding,
+    changingPack: boolean,
+  ): void {
     const namespace = 'highlight:' + generation;
-    const { backend: renderer } = active();
+    const renderer = active();
     const nextHighlights = createHighlights(
       renderer,
       next.snapshot,
@@ -753,18 +1033,21 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       !!next.lod,
     );
     check(scene === previous, 'Scene changed during preparation');
-    const replacingSnapshot = previous.snapshot !== next.snapshot;
-    const replacingRegions = !!previous.lod !== !!next.lod;
+    const replacingSnapshot = previous?.snapshot !== next.snapshot;
+    const replacingRegions = !!previous?.lod !== !!next.lod;
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
       if (replacingSnapshot) {
         borrowed.add(next.snapshot);
-        borrowed.delete(previous.snapshot);
+        if (previous) {
+          borrowed.delete(previous.snapshot);
+        }
       }
       scene = next;
+      world = next.world;
       lodFrame = undefined;
       if (changingPack) {
-        preservePress(previous);
+        preservePress(previous!);
         // Ordinary plan footprints are independent of recipes. A summary
         // can change its promoted ID even when every footprint stays flat.
         if (presented.mode === 'isometric' || next.overview) {
@@ -782,12 +1065,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
-      highlights!.dispose();
+      highlights?.dispose();
       highlights = nextHighlights;
       renderer.batchSceneChunks(() => {
-        previous.release(renderer);
+        previous?.release(renderer);
         if (changingPack) {
-          for (const id of previous.world.templates.keys()) {
+          for (const id of previous!.world.templates.keys()) {
             renderer.setTemplate(id, null);
           }
           registerPack(renderer, next.world);
@@ -812,6 +1095,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     disposed = true;
+    opening?.stop();
+    opening = undefined;
+    onGraphState = undefined;
+    pending = undefined;
     pressed = undefined;
     loop.dispose();
     frameQueued = false;
@@ -831,7 +1118,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     previews = undefined;
     highlights = undefined;
     if (scene) {
-      borrowed.delete(scene.snapshot);
+      if (scene.snapshot) {
+        borrowed.delete(scene.snapshot);
+      }
       scene = null;
     }
     controller = null;
@@ -902,30 +1191,54 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   const engine: Engine = {
     interaction,
     get specimens() {
-      return scene?.world.specimens ?? [];
+      return disposed ? [] : world.specimens;
+    },
+    setGraph,
+    revokeGraph() {
+      active();
+      const previous = opening;
+      if (previous) {
+        opening = undefined;
+        clearGraph(previous);
+        onGraphState?.({ stage: 'revoked', installation: previous.installation });
+        presentation?.flush();
+      }
     },
     setScene(next, sceneOptions) {
-      const { scene: current } = active();
+      active();
+      const previous = opening;
+      if (previous) {
+        opening = undefined;
+        clearGraph(previous);
+        fit = autoFit(null);
+      }
+      const current = scene;
+      const revision = ++generation;
       if (
-        next === current.snapshot &&
+        next === current?.snapshot &&
         sceneOptions === undefined &&
         !current.overview &&
         !current.accents.size
       ) {
         return;
       }
-      check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
+      check(next === current?.snapshot || !borrowed.has(next), 'Scene is already mounted');
       const prepared = prepareScene(
         next,
-        current.world,
-        'scene:' + ++generation,
+        world,
+        'scene:' + revision,
         sceneOptions?.containerAccents,
         sceneOptions?.lod,
       );
+      check(revision === generation && !opening, 'Scene changed during preparation');
+      if (current && current.snapshot === undefined) {
+        throw new Error('Expected a placed scene');
+      }
       publishScene(current, prepared, false);
     },
     patchAttribute(id, key, value) {
-      const { scene: current, backend: renderer } = active();
+      const current = editable();
+      const renderer = active();
       return mutate(() => {
         const { patch, reshaped, visualChanged, changes } = current.patch(
           renderer,
@@ -959,20 +1272,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return patch;
       });
     },
-    setWorldPack(pack) {
-      const { scene: current } = active();
-      const world = compileWorldPack(pack);
-      publishScene(
-        current,
-        prepareScene(
-          current.snapshot,
-          world,
-          'scene:' + ++generation,
-          current.accents,
-          current.lod ? { maxInstances: current.lod.budget } : undefined,
-        ),
-        true,
+    setWorldPack(value) {
+      const current = editable();
+      const declaration = structuredClone(value);
+      const nextWorld = compileWorldPack(declaration);
+      const next = prepareScene(
+        current.snapshot,
+        nextWorld,
+        'scene:' + ++generation,
+        current.accents,
+        current.lod ? { maxInstances: current.lod.budget } : undefined,
       );
+      check(scene === current, 'Scene changed during preparation');
+      pack = declaration;
+      publishScene(current, next, true);
     },
     setViewMode(mode) {
       active();
@@ -1035,9 +1348,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     setPreviews(views) {
       active();
       const next = copySpecimenPreviews(views);
-      const { scene: current } = active();
+      active();
       mutate(() => {
-        previews!.set(next, current.world, debug);
+        previews!.set(next, world, debug);
         previewsDirty = true;
         invalidate();
       });
@@ -1047,7 +1360,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const next = copyDebugFlags(flags);
       active();
       mutate(() => {
-        highlights!.setDebug(next);
+        highlights?.setDebug(next);
+        pending?.highlights.setDebug(next);
         previews!.setDebug(next);
         debug = next;
         invalidate();
@@ -1081,24 +1395,21 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   // Preparation can read host-supplied iterators. Check both owners again
   // before acquiring either one.
   check(!mounted.has(container), 'Container already has a mounted engine');
-  check(!borrowed.has(snapshot), 'Scene is already mounted');
+  check(snapshot === undefined || !borrowed.has(snapshot), 'Scene is already mounted');
   attachment = { container, surface };
   mounted.add(container);
-  borrowed.add(snapshot);
+  if (snapshot) {
+    borrowed.add(snapshot);
+  }
   try {
     backend = createOwnedWebGL2Backend(canvas, { invalidate, onStateChange: notifyState });
     previews = createPreviews(backend);
-    highlights = createHighlights(
-      backend,
-      snapshot,
-      scene.world,
-      'highlight:0',
-      debug,
-      !!scene.lod,
-    );
-    registerPack(backend, scene.world);
-    scene.install(backend);
-    highlights.sync(controller.getHighlights());
+    registerPack(backend, world);
+    if (scene && snapshot) {
+      highlights = createHighlights(backend, snapshot, world, 'highlight:0', debug, !!scene.lod);
+      scene.install(backend);
+      highlights.sync(controller.getHighlights());
+    }
     unsubscribe = subscribeHighlightChanges(controller, (changes) =>
       mutate(() => {
         if (changes) {
@@ -1144,12 +1455,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         resolvePress: (xCss, yCss, needsHit) =>
           pickScene(scene!, presented, xCss, yCss, directDetail, needsHit, regions, pressed),
         resolveCandidate: (xCss, yCss, detail, needsHit) =>
-          pickScene(scene!, camera, xCss, yCss, detail, needsHit, candidate),
+          pickScene(pending?.binding ?? scene!, camera, xCss, yCss, detail, needsHit, candidate),
       },
     );
     motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });
     applyMotion();
     watchResolution();
+    if (graph !== undefined) {
+      setGraph(graph, options);
+    }
   } catch (error) {
     close();
     throw error;

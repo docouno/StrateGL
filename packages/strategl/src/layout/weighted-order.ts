@@ -1,113 +1,186 @@
 import { finite } from '../finite.js';
+import type { GraphEdges } from './edges.js';
+import type { Box, Group } from './graph.js';
+import { uint32 } from './validation.js';
 
-export interface Vertex {
-  readonly neighbors: { to: number; weight: number }[];
+export interface Adjacency {
+  readonly offsets: Uint32Array;
+  readonly peers: Uint32Array;
+  readonly weights: Float64Array;
 }
 
-/** Indices refer to a single leaf, including its multi-cell objects. */
-export function weightedOrder<T extends Vertex>(items: T[]): T[] {
-  const count = items.length;
-  if (!items.some((item) => item.neighbors.length)) {
-    return items;
+/** One undirected CSR for all leaves. Preserve parallel links and direction in the source. */
+export function* localLinks(
+  owners: Group[],
+  { from, to, weights }: GraphEdges,
+): Generator<void, Adjacency> {
+  const count = owners.length;
+  const offsets = new Uint32Array(count + 1);
+  function local(a: number, b: number, i: number): boolean {
+    return a < count && b < count && a !== b && owners[a] === owners[b] && weights[i] !== 0;
   }
-  if (count <= 8) {
-    // Even terminal leaves must reject an unrepresentable volume.
+  for (let i = 0; i < from.length; i++) {
+    if (i && i % 8192 === 0) {
+      yield;
+    }
+    const a = from[i]!;
+    const b = to[i]!;
+    if (local(a, b, i)) {
+      offsets[a]!++;
+      offsets[b]!++;
+    }
+  }
+  let end = 0;
+  for (let i = 0; i <= count; i++) {
+    end += offsets[i]!;
+    offsets[i] = end;
+  }
+  const peers = new Uint32Array(uint32(end, 'local link count'));
+  const arcs = new Float64Array(end);
+  // Fill backwards so contributions accumulate in input order.
+  for (let i = from.length - 1; i >= 0; i--) {
+    if (i && i % 8192 === 0) {
+      yield;
+    }
+    const a = from[i]!;
+    const b = to[i]!;
+    if (local(a, b, i)) {
+      const first = --offsets[a]!;
+      const second = --offsets[b]!;
+      peers[first] = b;
+      peers[second] = a;
+      arcs[first] = arcs[second] = weights[i]!;
+    }
+  }
+  return { offsets, peers, weights: arcs };
+}
+
+/** Walk the strongest remaining link to choose cell membership. */
+export function* weightedOrder(
+  groups: Group[],
+  { offsets, peers, weights }: Adjacency,
+): Generator<void> {
+  if (!peers.length) {
+    return;
+  }
+  const used = new Uint8Array(offsets.length);
+  const links = new Float64Array(offsets.length);
+  let work = 0;
+  for (const group of groups) {
+    const { members } = group;
+    if (members.length < 2) {
+      continue;
+    }
+    const order: number[] = [];
     let volume = 0;
-    for (const item of items) {
-      for (const arc of item.neighbors) {
-        volume += arc.weight;
+    for (const seed of members) {
+      let rank = seed;
+      while (rank >= 0 && !used[rank]) {
+        if (++work % 8192 === 0) {
+          yield;
+        }
+        order.push(rank);
+        used[rank] = 1;
+        let next = -1;
+        let best = 0;
+        const start = offsets[rank]!;
+        const end = offsets[rank + 1]!;
+        for (let i = start; i < end; i++) {
+          if (++work % 8192 === 0) {
+            yield;
+          }
+          const peer = peers[i]!;
+          const weight = weights[i]!;
+          volume += weight;
+          if (!used[peer]) {
+            const total = links[peer]! + weight;
+            links[peer] = total;
+            if (total > best || (total === best && peer < next)) {
+              best = total;
+              next = peer;
+            }
+          }
+        }
+        for (let i = start; i < end; i++) {
+          links[peers[i]!] = 0;
+        }
+        rank = next;
       }
     }
     finite(volume, 'leaf weight sum');
-    return items;
+    group.members = order;
   }
-  const order = items.map((_, i) => i);
-  const position = order.slice();
-  const queue = new Uint32Array(count);
-  const seen = new Uint8Array(count);
-  const degree = new Float64Array(count);
+}
 
-  function breadthFirst(lo: number, hi: number): number {
-    let end = lo;
-    let seed = lo;
-    let volume = 0;
-    for (let p = lo; p < hi; p++) {
-      if (p === end) {
-        while (seen[order[seed]!]) {
-          seed++;
-        }
-        const start = order[seed]!;
-        seen[start] = 1;
-        queue[end++] = start;
-      }
-      const i = queue[p]!;
-      let sum = 0;
-      for (const { to, weight } of items[i]!.neighbors) {
-        const q = position[to]!;
-        if (q < lo || q >= hi) {
-          continue;
-        }
-        sum += weight;
-        if (!seen[to]) {
-          seen[to] = 1;
-          queue[end++] = to;
-        }
-      }
-      degree[i] = sum;
-      volume += sum;
-    }
-    for (let p = lo; p < hi; p++) {
-      const i = queue[p]!;
-      order[p] = i;
-      position[i] = p;
-      seen[i] = 0;
-    }
-    return finite(volume, 'leaf weight sum');
-  }
+export interface SlotGroup {
+  readonly members: number[];
+  readonly slots: Box[];
+}
 
-  // Each side has at least a third of the vertices, so stack depth is logarithmic
-  // in the size of this leaf and independent of the container tree.
-  function split(lo: number, hi: number): void {
-    if (hi - lo <= 8) {
-      return;
-    }
-    const volume = breadthFirst(lo, hi);
-    const minSide = Math.ceil((hi - lo) / 3);
-    let middle = Math.floor((lo + hi) / 2);
-    let best = Infinity;
-    let crossing = 0;
-    let cut = 0;
-    let left = 0;
-    for (let p = lo; p < hi - minSide; p++) {
-      const i = order[p]!;
-      left += degree[i]!;
-      // Each edge enters the cut at its first endpoint and leaves at its second.
-      for (const { to, weight } of items[i]!.neighbors) {
-        const q = position[to]!;
-        if (q >= lo && q < hi) {
-          const delta = q < p ? -1 : 1;
-          crossing += delta;
-          cut += delta * weight;
-        }
+/**
+ * At most 4 × 4 units. Start with the strongest internal degree, then
+ * favor links to nearby assigned slots. Read no neighboring positions.
+ */
+export function* assignSlots(
+  { members, slots }: SlotGroup,
+  { offsets, peers, weights }: Adjacency,
+): Generator<void, number[]> {
+  const n = members.length;
+  const links = new Float64Array(n * n);
+  const degree = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const rank = members[i]!;
+    const end = offsets[rank + 1]!;
+    for (let p = offsets[rank]!; p < end; p++) {
+      if (p && p % 8192 === 0) {
+        yield;
       }
-      finite(cut, 'cut weight');
-      // Adding and subtracting decimal weights can leave a residue even
-      // between disconnected components. An empty cut is exactly zero.
-      if (crossing === 0) {
-        cut = 0;
-      }
-      const smaller = Math.min(left, volume - left);
-      if (p + 1 >= lo + minSide && smaller > 0) {
-        const score = Math.max(0, cut) / smaller;
-        if (score < best) {
-          best = score;
-          middle = p + 1;
-        }
+      const j = members.indexOf(peers[p]!);
+      if (j >= 0) {
+        links[i * n + j]! += weights[p]!;
+        degree[i]! += weights[p]!;
       }
     }
-    split(lo, middle);
-    split(middle, hi);
   }
-  split(0, count);
-  return order.map((i) => items[i]!);
+  // Snake inside this occupied cell. The support list is in geometric
+  // order, so only a change of row reverses the visiting direction.
+  const visit: number[] = [];
+  let reverse = false;
+  for (let start = 0; start < n;) {
+    let end = start + 1;
+    while (end < n && slots[start]!.v === slots[end]!.v) {
+      end++;
+    }
+    for (let i = 0; i < end - start; i++) {
+      visit.push(reverse ? end - i - 1 : start + i);
+    }
+    start = end;
+    reverse = !reverse;
+  }
+  const order: number[] = [];
+  const assigned = new Array<number>(n);
+  for (const position of visit) {
+    const slot = slots[position]!;
+    let best = -1;
+    let chosen = -1;
+    for (let i = 0; i < n; i++) {
+      if (degree[i]! < 0) {
+        continue;
+      }
+      let score = order.length ? 0 : degree[i]!;
+      for (let j = 0; j < order.length; j++) {
+        const other = slots[visit[j]!]!;
+        const distance = Math.abs(slot.u - other.u) + Math.abs(slot.v - other.v);
+        score += links[i * n + order[j]!]! / distance;
+      }
+      if (score > best || (score === best && members[i]! < members[chosen]!)) {
+        best = score;
+        chosen = i;
+      }
+    }
+    order.push(chosen);
+    degree[chosen] = -1;
+    assigned[position] = members[chosen]!;
+  }
+  return assigned;
 }

@@ -1,0 +1,197 @@
+import { copyAttributes } from './attributes.js';
+import type { Attributes, Edge, EdgeEnd, LayoutGraph, Node } from './model.js';
+import { checkId, portNames, uint32, unique } from './validation.js';
+
+const DIRECTED = 1;
+const WEIGHTED = 2;
+
+interface Detail {
+  readonly metadata: Attributes | undefined;
+  readonly sourcePortId: string | undefined;
+  readonly targetPortId: string | undefined;
+}
+
+/** Endpoints refer to nodes, landmarks and then containers, all in source order. */
+export interface GraphEdges {
+  readonly from: Uint32Array<ArrayBuffer>;
+  readonly to: Uint32Array<ArrayBuffer>;
+  readonly weights: Float64Array<ArrayBuffer>;
+  /** Only the owner of the source rows materializes them at the end. */
+  readonly rows?: {
+    readonly ids: string[];
+    readonly flags: Uint8Array<ArrayBuffer>;
+    readonly details: Map<number, Detail>;
+  };
+}
+
+/** Fixed-size tables keep four-byte ranks instead of two large string maps.
+ * Compare full IDs even on a hash match. Spill unusually long probe chains. */
+class Ranks {
+  private readonly slots: Uint32Array;
+  private readonly spill = new Map<string, number>();
+  constructor(readonly ids: string[]) {
+    this.slots = new Uint32Array(2 ** Math.ceil(Math.log2(Math.max(1, ids.length * 2))));
+  }
+
+  private slot(id: string): number {
+    let hash = 2166136261;
+    for (let i = 0; i < id.length; i++) {
+      hash = Math.imul(hash ^ id.charCodeAt(i), 16777619);
+    }
+    const mask = this.slots.length - 1;
+    for (let i = 0; i < 16; i++) {
+      const index = (hash + i) & mask;
+      const value = this.slots[index]!;
+      if (!value || this.ids[value - 1] === id) {
+        return index;
+      }
+    }
+    return -1;
+  }
+
+  get(id: string): number | undefined {
+    if (typeof id !== 'string') {
+      return undefined;
+    }
+    const slot = this.slot(id);
+    if (slot < 0) {
+      return this.spill.get(id);
+    }
+    const value = this.slots[slot]!;
+    return value ? value - 1 : undefined;
+  }
+
+  add(id: string, rank: number, field: string): void {
+    checkId(id, field);
+    const slot = this.slot(id);
+    if (slot < 0) {
+      unique(this.spill, id, rank, field);
+    } else if (this.slots[slot]) {
+      throw new Error('Duplicate ' + field + ': ' + id);
+    } else {
+      this.slots[slot] = rank + 1;
+    }
+    this.ids[rank] = id;
+  }
+}
+
+function row<T>(rows: readonly T[], i: number, name: string): T {
+  const item = Object.hasOwn(rows, i) ? rows[i] : undefined;
+  if (!item || typeof item !== 'object') {
+    throw new Error(`Invalid row: ${name}[${i}]`);
+  }
+  return item;
+}
+
+/** Validate IDs and references once, before the worker takes ownership. */
+export function* encodeEdges(graph: LayoutGraph): Generator<void, GraphEdges> {
+  const { nodes, landmarks, containers, edges } = graph;
+  const tables = { nodes, landmarks, containers, edges };
+  for (const key of ['nodes', 'landmarks', 'containers', 'edges'] as const) {
+    if (!Array.isArray(tables[key])) {
+      throw new Error('Invalid table: ' + key);
+    }
+  }
+  uint32(nodes.length + landmarks.length + containers.length, 'entity count');
+  const ranks = new Ranks(new Array<string>(nodes.length + landmarks.length + containers.length));
+  const ports = new Map<number, ReturnType<typeof portNames>>();
+  for (const key of ['containers', 'nodes', 'landmarks'] as const) {
+    const rows = tables[key];
+    const start =
+      key === 'containers' ? nodes.length + landmarks.length : key === 'nodes' ? 0 : nodes.length;
+    for (let i = 0; i < rows.length; i++) {
+      if ((i & 2047) === 2047) {
+        yield;
+      }
+      const { id, ports: names } = row<Pick<Node, 'id' | 'ports'>>(rows, i, key);
+      ranks.add(id, start + i, key === 'containers' ? 'container.id' : 'entity ID');
+      if (names !== undefined) {
+        ports.set(start + i, portNames(names, id));
+      }
+    }
+  }
+
+  function endpoint(end: EdgeEnd, id: string, field: string): number {
+    if (!end || typeof end !== 'object') {
+      throw new Error(`Invalid edge endpoint ${field} of ${id}`);
+    }
+    const rank = ranks.get(end.entityId);
+    if (rank === undefined || (end.portId !== undefined && !ports.get(rank)?.has(end.portId))) {
+      throw new Error(`Unknown edge endpoint ${field} of ${id}`);
+    }
+    return rank;
+  }
+
+  const size = edges.length;
+  const ids = new Array<string>(size);
+  const from = new Uint32Array(size);
+  const to = new Uint32Array(size);
+  const flags = new Uint8Array(size);
+  const weights = new Float64Array(size);
+  const details = new Map<number, Detail>();
+  const seen = new Ranks(ids);
+  for (let i = 0; i < size; i++) {
+    if ((i & 2047) === 2047) {
+      yield;
+    }
+    const { id, directed, source, target, weight, metadata } = row(edges, i, 'edges');
+    seen.add(id, i, 'edge.id');
+    if (typeof directed !== 'boolean') {
+      throw new Error('Invalid directed flag: ' + id);
+    }
+    if (weight !== undefined && (!Number.isFinite(weight) || weight < 0)) {
+      throw new Error('Invalid edge weight: ' + id);
+    }
+
+    from[i] = endpoint(source, id, 'source');
+    to[i] = endpoint(target, id, 'target');
+    weights[i] = weight ?? 1;
+    flags[i] = (directed ? DIRECTED : 0) | (weight === undefined ? 0 : WEIGHTED);
+    if (source.portId !== undefined || target.portId !== undefined || metadata !== undefined) {
+      details.set(i, {
+        sourcePortId: source.portId,
+        targetPortId: target.portId,
+        metadata: metadata === undefined ? undefined : copyAttributes(metadata, true),
+      });
+    }
+  }
+  return { from, to, weights, rows: { ids, flags, details } };
+}
+
+export function* decodeEdges(
+  { rows, from, to, weights }: GraphEdges,
+  { nodes, landmarks, containers }: Omit<LayoutGraph, 'edges'>,
+): Generator<void, Edge[]> {
+  if (!rows) {
+    // The worker does not need edge metadata. The receiver has the original rows.
+    return [];
+  }
+  const { ids, flags, details } = rows;
+  function endpoint(rank: number, portId?: string): EdgeEnd {
+    const i = rank - nodes.length;
+    const entityId = (
+      i < 0
+        ? nodes[rank]!
+        : i < landmarks.length
+          ? landmarks[i]!
+          : containers[i - landmarks.length]!
+    ).id;
+    return portId === undefined ? { entityId } : { entityId, portId };
+  }
+  const edges = new Array<Edge>(ids.length);
+  for (let i = 0; i < edges.length; i++) {
+    if ((i & 2047) === 2047) {
+      yield;
+    }
+    const detail = details.get(i);
+    edges[i] = {
+      id: ids[i]!,
+      source: endpoint(from[i]!, detail?.sourcePortId),
+      target: endpoint(to[i]!, detail?.targetPortId),
+      directed: !!(flags[i]! & DIRECTED),
+      ...(flags[i]! & WEIGHTED ? { weight: weights[i]! } : {}),
+      ...(detail?.metadata === undefined ? {} : { metadata: detail.metadata }),
+    };
+  }
+  return edges;
+}

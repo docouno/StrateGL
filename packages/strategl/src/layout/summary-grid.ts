@@ -3,7 +3,7 @@ import type { Box } from './graph.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
 import type { SummaryPeak } from './summary.js';
 
-const WIDTH = 8;
+export const CELL_WIDTH = 8;
 export const RUN_STRIDE = 6;
 
 export interface SummaryCell extends Readonly<Box> {
@@ -40,8 +40,8 @@ export function memberCell(
   member: SummaryPeak,
 ): number {
   // Match the sorted sparse grid. Use the same origin-relative midpoint as construction.
-  const u = Math.floor((member.u - fragment.u + member.spanU / 2) / WIDTH) * WIDTH;
-  const v = Math.floor((member.v - fragment.v + member.spanV / 2) / WIDTH) * WIDTH;
+  const u = Math.floor((member.u - fragment.u + member.spanU / 2) / CELL_WIDTH) * CELL_WIDTH;
+  const v = Math.floor((member.v - fragment.v + member.spanV / 2) / CELL_WIDTH) * CELL_WIDTH;
   let lo = 0;
   let hi = cells.length;
   while (lo < hi) {
@@ -128,19 +128,19 @@ export function checkDisjoint(boxes: readonly Box[]): void {
   check(areDisjoint(boxes), 'Overlapping summary geometry');
 }
 
-interface CellDraft extends Box {
+interface CellDraft<T> extends Box {
   occupiedArea: number;
-  group: GridMember[];
+  group: T[];
 }
 
-function coverage(fragment: PackedFragment, group: GridMember[]): Float64Array<ArrayBuffer> {
+function coverage(fragment: PackedFragment, group: readonly Box[]): Float64Array<ArrayBuffer> {
   const runs: number[] = [];
   for (let i = 0; i < group.length;) {
-    const { u, v, spanU, spanV } = group[i]!.peak;
+    const { u, v, spanU, spanV } = group[i]!;
     let count = 1;
     let step = 0;
     while (i + count < group.length) {
-      const next = group[i + count]!.peak;
+      const next = group[i + count]!;
       if (next.v !== v || next.spanU !== spanU || next.spanV !== spanV) {
         break;
       }
@@ -159,21 +159,24 @@ function coverage(fragment: PackedFragment, group: GridMember[]): Float64Array<A
 
 type Support = Pick<SummaryCell, keyof Box | 'bounds' | 'runs' | 'occupiedArea' | 'density'>;
 
-function support(fragment: PackedFragment, draft: CellDraft): Support {
-  const { u, v, spanU, spanV, group, occupiedArea } = draft;
+export function support(
+  fragment: PackedFragment,
+  draft: CellDraft<unknown>,
+  slots: readonly Box[],
+  maxHeightZ: number,
+): Support {
+  const { u, v, spanU, spanV, occupiedArea } = draft;
   let minU = fragment.u + u;
   let minV = fragment.v + v;
   let maxU = minU + spanU;
   let maxV = minV + spanV;
   // A block cannot grow above its own members. A tall neighbor or a port
   // on the owning primary must not widen every block page in isometric view.
-  let maxHeightZ = 0;
-  for (const { peak } of group) {
+  for (const peak of slots) {
     minU = Math.min(minU, peak.u);
     minV = Math.min(minV, peak.v);
     maxU = Math.max(maxU, peak.u + peak.spanU);
     maxV = Math.max(maxV, peak.v + peak.spanV);
-    maxHeightZ = Math.max(maxHeightZ, peak.heightEnvelope);
   }
   return {
     u,
@@ -183,7 +186,7 @@ function support(fragment: PackedFragment, draft: CellDraft): Support {
     occupiedArea,
     density: occupiedArea / (spanU * spanV),
     bounds: { minU, minV, minZ: 0, maxU, maxV, maxHeightZ },
-    runs: coverage(fragment, group),
+    runs: coverage(fragment, slots),
   };
 }
 
@@ -193,22 +196,28 @@ export function measureCell(
   peak: SummaryPeak | null,
   replacement?: SummaryPeak,
 ): SummaryCell {
-  let heightSum = 0;
-  let blockSum = 0;
-  let peakOffset = -1;
-  for (let i = 0; i < group.length; i++) {
-    const current = group[i]!.peak;
-    const item = replacement?.id === current.id ? replacement : current;
-    heightSum += item.height;
-    if (item.id === peak?.id) {
-      peakOffset = i;
-    } else {
-      // Subtraction from heightSum would erase small neighbors of a tall peak.
-      blockSum += item.height;
-    }
-  }
-  const count = group.length;
+  const values = group.map(({ peak: current }) =>
+    replacement?.id === current.id ? replacement.height : current.height,
+  );
+  const peakOffset = group.findIndex(({ peak: current }) => current.id === peak?.id);
+  return cellStats(geometry, values, peakOffset);
+}
+
+export function gridHeight(cells: readonly SummaryCell[]): number {
+  return cells.reduce((sum, cell) => sum + cell.heightSum, 0);
+}
+
+/** Physical slot order is unknown at the first reduction. Fold smaller
+ * heights first and leave the maximum out of the residual when promoted. */
+export function cellStats(geometry: Support, values: number[], peakOffset: number): SummaryCell {
+  values.sort((a, b) => a - b);
+  const count = values.length;
   const blockCount = peakOffset < 0 ? count : count - 1;
+  let blockSum = 0;
+  for (let i = 0; i < blockCount; i++) {
+    blockSum += values[i]!;
+  }
+  const heightSum = peakOffset < 0 ? blockSum : blockSum + values[blockCount]!;
   return {
     ...geometry,
     count,
@@ -220,25 +229,23 @@ export function measureCell(
   };
 }
 
-export function buildGrid(
-  fragment: PackedFragment,
-  members: readonly GridMember[],
-  peak: SummaryPeak | null,
-  shared: Map<GridMember, SharedCell>,
-): { groups: GridMember[][]; cells: SummaryCell[] } {
-  const drafts = new Map<number, CellDraft>();
-  const columns = Math.ceil(fragment.spanU / WIDTH);
-  function cell(x: number, y: number): CellDraft {
+export function createGrid<T>(fragment: PackedFragment): {
+  cover(box: Box): CellDraft<T>;
+  ordered(): CellDraft<T>[];
+} {
+  const drafts = new Map<number, CellDraft<T>>();
+  const columns = Math.ceil(fragment.spanU / CELL_WIDTH);
+  function cell(x: number, y: number): CellDraft<T> {
     const key = y * columns + x;
     let entry = drafts.get(key);
     if (!entry) {
-      const u = x * WIDTH;
-      const v = y * WIDTH;
+      const u = x * CELL_WIDTH;
+      const v = y * CELL_WIDTH;
       entry = {
         u,
         v,
-        spanU: Math.min(WIDTH, fragment.spanU - u),
-        spanV: Math.min(WIDTH, fragment.spanV - v),
+        spanU: Math.min(CELL_WIDTH, fragment.spanU - u),
+        spanV: Math.min(CELL_WIDTH, fragment.spanV - v),
         occupiedArea: 0,
         group: [],
       };
@@ -246,14 +253,13 @@ export function buildGrid(
     }
     return entry;
   }
-  for (const member of members) {
-    const { u, v, spanU, spanV } = member.peak;
+  function cover({ u, v, spanU, spanV }: Box): CellDraft<T> {
     const du = u - fragment.u;
     const dv = v - fragment.v;
     const endU = du + spanU;
     const endV = dv + spanV;
-    for (let y = Math.floor(dv / WIDTH); y * WIDTH < endV; y++) {
-      for (let x = Math.floor(du / WIDTH); x * WIDTH < endU; x++) {
+    for (let y = Math.floor(dv / CELL_WIDTH); y * CELL_WIDTH < endV; y++) {
+      for (let x = Math.floor(du / CELL_WIDTH); x * CELL_WIDTH < endU; x++) {
         const part = cell(x, y);
         const w = Math.min(endU, part.u + part.spanU) - Math.max(du, part.u);
         const h = Math.min(endV, part.v + part.spanV) - Math.max(dv, part.v);
@@ -261,13 +267,34 @@ export function buildGrid(
       }
     }
     // Subtract the origin before adding a half-span to retain sub-unit precision.
-    cell(Math.floor((du + spanU / 2) / WIDTH), Math.floor((dv + spanV / 2) / WIDTH)).group.push(
-      member,
+    return cell(
+      Math.floor((du + spanU / 2) / CELL_WIDTH),
+      Math.floor((dv + spanV / 2) / CELL_WIDTH),
     );
+  }
+  return { cover, ordered: () => [...drafts.values()].sort((a, b) => a.v - b.v || a.u - b.u) };
+}
+
+export function* buildGrid(
+  fragment: PackedFragment,
+  members: readonly GridMember[],
+  peak: SummaryPeak | null,
+  shared: Map<GridMember, SharedCell>,
+): Generator<void, { groups: GridMember[][]; cells: SummaryCell[] }> {
+  const grid = createGrid<GridMember>(fragment);
+  for (let i = 0; i < members.length; i++) {
+    if (i && !(i % 2048)) {
+      yield;
+    }
+    const member = members[i]!;
+    grid.cover(member.peak).group.push(member);
   }
   const groups: GridMember[][] = [];
   const cells: SummaryCell[] = [];
-  for (const draft of [...drafts.values()].sort((a, b) => a.v - b.v || a.u - b.u)) {
+  for (const draft of grid.ordered()) {
+    if (cells.length && !(cells.length % 256)) {
+      yield;
+    }
     const group = draft.group;
     group.sort((a, b) => a.peak.v - b.peak.v || a.peak.u - b.peak.u);
     const first = group[0];
@@ -285,7 +312,12 @@ export function buildGrid(
         offset === match.cell.peakOffset ? match.cell : measureCell(match.cell, group, peak),
       );
     } else {
-      const cell = measureCell(support(fragment, draft), group, peak);
+      const slots = group.map(({ peak }) => peak);
+      let maxHeightZ = 0;
+      for (const slot of slots) {
+        maxHeightZ = Math.max(maxHeightZ, slot.heightEnvelope);
+      }
+      const cell = measureCell(support(fragment, draft, slots, maxHeightZ), group, peak);
       if (first) {
         shared.set(first, { fragment, group, cell });
       }

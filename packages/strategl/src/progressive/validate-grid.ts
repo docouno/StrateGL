@@ -1,0 +1,213 @@
+import { check, isAttachedArrayBuffer, isTypedArray } from '../guards.js';
+import type { SummaryRegion } from '../layout/summary.js';
+import { cellStats, CELL_WIDTH, gridHeight, RUN_STRIDE } from '../layout/summary-grid.js';
+import { objectAt, type GraphObjects, type Heights } from './heights.js';
+
+interface Membership {
+  rankAt(ordinal: number, u: number, v: number, spanU: number, spanV: number): number;
+  /** A root overview carries unordered member ranks, not final addresses. */
+  readonly unordered: boolean;
+}
+
+/** Decode the occupied rectangles independently of the index. One byte
+ * per clipped row detects duplicate coverage, including across grid seams. */
+export function* validateGrid(
+  region: SummaryRegion,
+  input: GraphObjects,
+  heights: Heights,
+  membership: Membership,
+): Generator<void> {
+  const { fragment, cells, peak } = region;
+  const { spanU: width, spanV: depth } = fragment;
+  const stride = Math.ceil(width / CELL_WIDTH);
+  check(
+    Array.isArray(region.cells) && cells.length <= stride * Math.ceil(depth / CELL_WIDTH),
+    'Invalid summary grid',
+  );
+  const indices = new Map<number, number>();
+  let last = -1;
+  for (let i = 0; i < cells.length; i++) {
+    const { u, v, spanU, spanV, occupiedArea, density } = cells[i]!;
+    const key = (v / CELL_WIDTH) * stride + u / CELL_WIDTH;
+    check(
+      u >= 0 &&
+        v >= 0 &&
+        u % CELL_WIDTH === 0 &&
+        v % CELL_WIDTH === 0 &&
+        key > last &&
+        spanU === Math.min(CELL_WIDTH, width - u) &&
+        spanV === Math.min(CELL_WIDTH, depth - v) &&
+        occupiedArea > 0 &&
+        occupiedArea <= spanU * spanV &&
+        spanU > 0 &&
+        spanV > 0 &&
+        density === occupiedArea / (spanU * spanV),
+      'Invalid summary grid cell',
+    );
+    indices.set(key, i);
+    last = key;
+  }
+  const masks = new Uint8Array(cells.length * CELL_WIDTH);
+  const areas = new Uint8Array(cells.length);
+  function cover(u: number, v: number, w: number, h: number): void {
+    const endU = u + w,
+      endV = v + h;
+    for (let y = Math.floor(v / CELL_WIDTH); y * CELL_WIDTH < endV; y++) {
+      for (let x = Math.floor(u / CELL_WIDTH); x * CELL_WIDTH < endU; x++) {
+        const index = indices.get(y * stride + x);
+        check(index !== undefined, 'Missing summary support');
+        const left = x * CELL_WIDTH,
+          top = y * CELL_WIDTH;
+        const lo = Math.max(0, u - left),
+          hi = Math.min(CELL_WIDTH, endU - left);
+        const mask = (1 << hi) - (1 << lo);
+        for (let i = Math.max(v - top, 0); i < Math.min(CELL_WIDTH, endV - top); i++) {
+          const at = index * CELL_WIDTH + i;
+          check(!(masks[at]! & mask), 'Overlapping summary support');
+          masks[at]! |= mask;
+          areas[index]! += hi - lo;
+        }
+      }
+    }
+  }
+
+  let ordinal = 0;
+  let area = 0;
+  let selected = false;
+  const values: number[] = [];
+  const shapes = new Map<number, number>();
+  function recordShape(w: number, h: number, delta: number): void {
+    const key = w * (depth + 1) + h;
+    shapes.set(key, (shapes.get(key) ?? 0) + delta);
+  }
+  for (let i = 0; i < cells.length; i++) {
+    if (i && !(i % 256)) {
+      yield;
+    }
+    const cell = cells[i]!;
+    const { runs, count, bounds } = cell;
+    check(
+      Number.isSafeInteger(count) &&
+        count >= 0 &&
+        count <= CELL_WIDTH * CELL_WIDTH &&
+        isTypedArray(runs, 'Float64Array') &&
+        isAttachedArrayBuffer(runs.buffer) &&
+        runs.length % RUN_STRIDE === 0 &&
+        runs.length <= count * RUN_STRIDE,
+      'Invalid summary runs',
+    );
+    let minU = cell.u,
+      minV = cell.v,
+      maxU = minU + cell.spanU,
+      maxV = minV + cell.spanV;
+    let previousU = -1,
+      previousV = -1;
+    let maximum = 0;
+    let peakOffset = -1;
+    let winner = false;
+    values.length = 0;
+    shapes.clear();
+    for (let j = 0; j < runs.length; j += RUN_STRIDE) {
+      const start = runs[j]!,
+        v = runs[j + 1]!,
+        w = runs[j + 2]!,
+        h = runs[j + 3]!,
+        step = runs[j + 4]!,
+        copies = runs[j + 5]!;
+      check(
+        Number.isSafeInteger(copies) &&
+          copies > 0 &&
+          copies + values.length <= count &&
+          Number.isSafeInteger(step) &&
+          (copies === 1 ? step === 0 : step >= w) &&
+          Number.isSafeInteger(start) &&
+          Number.isSafeInteger(v) &&
+          start >= 0 &&
+          v >= 0 &&
+          Number.isSafeInteger(w) &&
+          Number.isSafeInteger(h) &&
+          w > 0 &&
+          h > 0 &&
+          start + (copies - 1) * step + w <= width &&
+          v + h <= depth,
+        'Invalid summary run',
+      );
+      for (let n = 0; n < copies; n++) {
+        const u = start + n * step;
+        check(
+          (v > previousV || (v === previousV && u > previousU)) &&
+            Math.floor((u + w / 2) / CELL_WIDTH) * CELL_WIDTH === cell.u &&
+            Math.floor((v + h / 2) / CELL_WIDTH) * CELL_WIDTH === cell.v,
+          'Invalid summary slot',
+        );
+        previousU = u;
+        previousV = v;
+        cover(u, v, w, h);
+        minU = Math.min(minU, u);
+        minV = Math.min(minV, v);
+        maxU = Math.max(maxU, u + w);
+        maxV = Math.max(maxV, v + h);
+        const worldU = fragment.u + u,
+          worldV = fragment.v + v;
+        const rank = membership.rankAt(ordinal++, worldU, worldV, w, h);
+        const { heightEnvelope = 1, footprint } = objectAt(input, rank);
+        maximum = Math.max(maximum, Math.fround(heightEnvelope));
+        if (membership.unordered && (w !== 1 || h !== 1)) {
+          recordShape(w, h, 1);
+        }
+        if (peak && peak.u === worldU && peak.v === worldV) {
+          check(w === peak.spanU && h === peak.spanV, 'Invalid promoted support');
+          peakOffset = values.length;
+          selected = true;
+        }
+        winner ||= rank === peak?.rank;
+        values.push(heights.values[rank]!);
+        if (membership.unordered && footprint && (footprint[0] !== 1 || footprint[1] !== 1)) {
+          // Check the multiset of non-unit shapes independently of order.
+          recordShape(footprint[0], footprint[1], -1);
+        }
+      }
+    }
+    for (const delta of shapes.values()) {
+      check(delta === 0, 'Invalid summary footprint');
+    }
+    check(
+      values.length === count &&
+        winner === peakOffset >= 0 &&
+        bounds.minU === fragment.u + minU &&
+        bounds.minV === fragment.v + minV &&
+        bounds.maxU === fragment.u + maxU &&
+        bounds.maxV === fragment.v + maxV &&
+        bounds.minZ === 0 &&
+        bounds.maxHeightZ === maximum,
+      'Invalid summary cell bounds',
+    );
+    const stats = cellStats(cell, values, peakOffset);
+    check(
+      cell.peakOffset === peakOffset &&
+        cell.heightSum === stats.heightSum &&
+        cell.meanHeight === stats.meanHeight &&
+        cell.blockCount === stats.blockCount &&
+        cell.blockHeight === stats.blockHeight,
+      'Invalid summary cell heights',
+    );
+    area += cell.occupiedArea;
+  }
+  for (let i = 0; i < cells.length; i++) {
+    check(areas[i] === cells[i]!.occupiedArea, 'Invalid summary coverage');
+  }
+  const bounds = region.bounds;
+  const denominator =
+    region.kind === 'primary'
+      ? width * depth
+      : (bounds.maxU - bounds.minU) * (bounds.maxV - bounds.minV);
+  check(
+    ordinal === region.count &&
+      selected === (peak !== null) &&
+      area === region.occupiedArea &&
+      region.density === area / denominator &&
+      region.heightSum === gridHeight(cells) &&
+      region.meanHeight === (ordinal ? region.heightSum / ordinal : 0),
+    'Invalid summary totals',
+  );
+}

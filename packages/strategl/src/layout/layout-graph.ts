@@ -1,4 +1,5 @@
-import { prepareGraph } from './graph.js';
+import { encodeEdges, decodeEdges } from './edges.js';
+import { readGraph, prepareGraph, type Box, type GraphInput } from './graph.js';
 import { groundAxisRange } from './grid.js';
 import type {
   GraphLayout,
@@ -6,9 +7,22 @@ import type {
   LayoutLeaf,
   LayoutOptions,
   Point,
+  Container,
+  Node,
+  Landmark,
+  Placement,
   SpatialFragment,
 } from './model.js';
-import { measure, safeInteger } from './shelves.js';
+import { CELL_WIDTH } from './summary-grid.js';
+import { drain } from './steps.js';
+import {
+  assignSlots,
+  localLinks,
+  weightedOrder,
+  type Adjacency,
+  type SlotGroup,
+} from './weighted-order.js';
+import { measure, safeInteger, SLOT_PITCH } from './shelves.js';
 import { checkPort, uint32 } from './validation.js';
 
 function validateOptions(options: LayoutOptions): Point {
@@ -34,12 +48,87 @@ function validateOptions(options: LayoutOptions): Point {
   return { u: origin.u, v: origin.v };
 }
 
-/** Lay out a single tree. The result can borrow immutable edge ends. */
-export function layoutGraph(graph: LayoutGraph, options: LayoutOptions = {}): GraphLayout {
+export interface PlacementPlan {
+  readonly graph: GraphInput;
+  readonly origin: Point;
+  readonly containers: Container[];
+  readonly fragments: SpatialFragment[];
+  readonly leaves: LayoutLeaf[];
+  readonly groups: SlotGroup[];
+  readonly links: Adjacency;
+}
+
+/**
+ * Enumerate occupied slots only. A cell can straddle leaves, so partition
+ * each leaf separately, anchored at the published root rather than the leaf.
+ */
+function* groupUnits(
+  grid: NonNullable<LayoutLeaf['grid']>,
+  units: number[],
+  root: Box,
+  peakRank: number,
+  links: Adjacency,
+  groups: SlotGroup[],
+): Generator<void> {
+  const cells = new Map<number, Box[]>();
+  const stride = Math.ceil(root.spanU / CELL_WIDTH);
+  for (let i = 0; i < units.length; i++) {
+    if (i && i % 2048 === 0) {
+      yield;
+    }
+    const row = Math.floor(i / grid.columns);
+    const column = i % grid.columns;
+    // Enumerate the support in geometric order. A partial odd row occupies
+    // the right side of the grid regardless of its eventual occupants.
+    const inset = row % 2 ? Math.max(0, (row + 1) * grid.columns - units.length) : 0;
+    const u = grid.u + SLOT_PITCH * (column + inset);
+    const v = grid.v + SLOT_PITCH * row;
+    const key =
+      Math.floor((v - root.v) / CELL_WIDTH) * stride + Math.floor((u - root.u) / CELL_WIDTH);
+    let cell = cells.get(key);
+    if (!cell) {
+      cell = [];
+      cells.set(key, cell);
+    }
+    cell.push({ u, v, spanU: 1, spanV: 1 });
+  }
+  let first = 0;
+  let processed = 0;
+  for (const slots of cells.values()) {
+    if (++processed % 1024 === 0) {
+      yield;
+    }
+    const members = units.slice(first, first + slots.length);
+    first += slots.length;
+    const group = { members, slots };
+    if (slots.length > 1 && members.includes(peakRank)) {
+      // Only scheduling depends on which object wins promotion.
+      const assigned = yield* assignSlots(group, links);
+      for (let i = 0; i < assigned.length; i++) {
+        groups.push({ members: [assigned[i]!], slots: [slots[i]!] });
+      }
+    } else {
+      groups.push(group);
+    }
+  }
+}
+
+/** At this boundary only singleton groups identify the occupant of a slot. */
+export function* planLayout(
+  graph: GraphInput,
+  options: LayoutOptions = {},
+  peakRank = -1,
+): Generator<void, PlacementPlan> {
   const origin = validateOptions(options);
-  const { order, objects, containers, nodes, landmarks, edges } = prepareGraph(graph);
+  const prepared = yield* prepareGraph(graph);
+  const { order, owners, containers } = prepared;
+  const links = yield* localLinks(owners, graph.edges);
+  yield* weightedOrder(order, links);
   for (let i = order.length - 1; i >= 0; i--) {
-    measure(order[i]!, options);
+    if (i && i % 512 === 0) {
+      yield;
+    }
+    yield* measure(order[i]!, prepared, options);
   }
 
   // Every offset is nonnegative and every rectangle lies inside this primary.
@@ -55,7 +144,11 @@ export function layoutGraph(graph: LayoutGraph, options: LayoutOptions = {}): Gr
 
   const fragments: SpatialFragment[] = [];
   const leaves: LayoutLeaf[] = [];
+  const groups: SlotGroup[] = [];
   for (const group of order) {
+    if (fragments.length && fragments.length % 512 === 0) {
+      yield;
+    }
     const { container, children, leaf, fragmentId, u, v, spanU, spanV } = group;
     const { id, parentId, ports } = container;
     for (const port of ports ?? []) {
@@ -79,7 +172,8 @@ export function layoutGraph(graph: LayoutGraph, options: LayoutOptions = {}): Gr
     if (leaf) {
       const lu = u + leaf.u;
       const lv = v + leaf.v;
-      const { grid } = leaf;
+      const { sites, units } = leaf;
+      const grid = leaf.grid && { ...leaf.grid, u: lu + leaf.grid.u, v: lv + leaf.grid.v };
       leaves.push({
         id: children.length ? 'b:' + id : fragmentId,
         logicalContainerId: id,
@@ -87,22 +181,58 @@ export function layoutGraph(graph: LayoutGraph, options: LayoutOptions = {}): Gr
         v: lv,
         spanU: leaf.spanU,
         spanV: leaf.spanV,
-        grid: grid && { ...grid, u: lu + grid.u, v: lv + grid.v },
+        grid,
       });
-      for (const item of group.items) {
-        item.u += lu;
-        item.v += lv;
+      for (let i = 0; i < sites.length; i++) {
+        if (i && i % 2048 === 0) {
+          yield;
+        }
+        const site = sites[i]!;
+        site.u += lu;
+        site.v += lv;
+        groups.push({ members: [site.rank], slots: [site] });
+      }
+      if (grid && units.length) {
+        yield* groupUnits(grid, units, root, peakRank, links, groups);
       }
     }
   }
-  const placements = Array.from(objects.values(), ({ id, fragmentId, u, v, heightEnvelope }) => ({
-    entityId: id,
-    fragmentId,
-    u,
-    v,
-    baseZ: 0,
-    heightEnvelope,
-  }));
+  return { graph, origin, containers, fragments, leaves, groups, links };
+}
+
+export function* finishLayout(plan: PlacementPlan): Generator<void, GraphLayout> {
+  const { graph, origin, containers, fragments, leaves, groups, links } = plan;
+  const n = graph.nodes.length;
+  const nodes = new Array<Node>(n);
+  const landmarks = new Array<Landmark>(graph.landmarks.length);
+  const placements = new Array<Placement>(n + landmarks.length);
+  let count = 0;
+  for (const group of groups) {
+    if (++count % 128 === 0) {
+      yield;
+    }
+    const order = group.members.length === 1 ? group.members : yield* assignSlots(group, links);
+    for (let i = 0; i < order.length; i++) {
+      const rank = order[i]!;
+      const { u, v } = group.slots[i]!;
+      const source = rank < n ? graph.nodes[rank]! : graph.landmarks[rank - n]!;
+      const { heightEnvelope = 1, ...node } = source;
+      if (rank < n) {
+        nodes[rank] = node;
+      } else {
+        landmarks[rank - n] = { ...node, kind: graph.landmarks[rank - n]!.kind };
+      }
+      placements[rank] = {
+        entityId: node.id,
+        fragmentId: 'p:' + node.containerId,
+        u,
+        v,
+        baseZ: 0,
+        heightEnvelope,
+      };
+    }
+  }
+  const edges = yield* decodeEdges(graph.edges, graph);
   return {
     scene: {
       origin,
@@ -117,4 +247,12 @@ export function layoutGraph(graph: LayoutGraph, options: LayoutOptions = {}): Gr
     },
     leaves,
   };
+}
+
+/** Exhaust the same two stages used for progressive opening. */
+export function layoutGraph(input: LayoutGraph, options: LayoutOptions = {}): GraphLayout {
+  const graph = readGraph(input);
+  const edges = drain(encodeEdges(graph));
+  const plan = drain(planLayout({ ...graph, edges }, options));
+  return drain(finishLayout(plan));
 }

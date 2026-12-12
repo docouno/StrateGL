@@ -10,7 +10,8 @@ import {
 } from './packed-tree.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import type { SceneSnapshot } from './snapshot.js';
-import { validateSceneSnapshot } from './validate-snapshot.js';
+import { drain } from './steps.js';
+import { validateSnapshotSteps, type ValidatedSnapshotStructure } from './validate-snapshot.js';
 
 export { SPATIAL_NODE_SIZE } from './packed-tree.js';
 
@@ -356,6 +357,10 @@ function writeObjectLeaves(
 }
 
 export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
+  return drain(buildSpatialIndexSteps(snapshot));
+}
+
+export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void, SpatialIndex> {
   const {
     geometryRevision,
     chunkCount,
@@ -369,7 +374,7 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
     chunkLandmarkCounts,
     chunkNodes: validatedChunkNodes,
     chunkLandmarks: validatedChunkLandmarks,
-  } = validateSceneSnapshot(snapshot);
+  } = (yield* validateSnapshotSteps(snapshot)).structure;
   const entityCount = totalNodeCount + totalLandmarkCount;
   const chunkNodes = treeNodeCount(chunkCount);
   const chunkLevels = treeLevelCount(chunkCount);
@@ -467,6 +472,9 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
   let nodeOffset = 0;
   let levelOffset = 0;
   for (let ci = 0; ci < chunkCount; ci++) {
+    if (!(ci % 128)) {
+      yield;
+    }
     const nodeCount = chunkNodeCounts[ci]!;
     const landmarkCount = chunkLandmarkCounts[ci]!;
     views.chunkNodeCounts[ci] = nodeCount;
@@ -511,4 +519,85 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
     entityCount,
     buffer,
   });
+}
+
+function matchLeaves(
+  boxes: Float32Array | Float64Array,
+  indices: Uint32Array,
+  first: number,
+  count: number,
+  stride: number,
+  expected: Float32Array | Float64Array,
+): void {
+  for (let i = first; i < first + count; i++) {
+    const row = indices[i]! * stride;
+    for (let j = 0; j < stride; j++) {
+      check(
+        boxes[i * stride + j] === expected[row + j],
+        'Spatial index does not match supplied geometry',
+      );
+    }
+  }
+}
+
+/** Validate bounds at the referenced rows. A valid tree of the same size
+ * and revision may belong to a different placement. Never rebuild it. */
+export function* validateSpatialIndex(
+  index: SpatialIndex,
+  actual: ValidatedSnapshotStructure,
+): Generator<void> {
+  const tree = decodeSpatialIndex(index);
+  const { chunkCount, fragmentCount, geometryRevision, nodeCount, landmarkCount } = actual;
+  check(
+    tree.geometryRevision === geometryRevision &&
+      tree.chunkCount === chunkCount &&
+      tree.fragmentCount === fragmentCount &&
+      tree.nodeCount === nodeCount &&
+      tree.entityCount === nodeCount + landmarkCount,
+    'Spatial index does not match supplied snapshot',
+  );
+  ensureChunkTreeValid(tree);
+  ensureFragmentTreeValid(tree);
+  matchLeaves(tree.chunkTreeBoxes, tree.chunkTreeIndices, 0, chunkCount, 6, actual.chunkBounds);
+  matchLeaves(
+    tree.fragmentTreeBoxes,
+    tree.fragmentTreeIndices,
+    0,
+    fragmentCount,
+    4,
+    actual.fragmentBoxes,
+  );
+  for (let i = 0; i < fragmentCount; i++) {
+    check(tree.fragmentDepths[i] === actual.fragmentDepths[i], 'Invalid fragment depth');
+  }
+  let leaves = new Float32Array(0);
+  for (let i = 0; i < chunkCount; i++) {
+    if (!(i % 128)) {
+      yield;
+    }
+    const nodes = actual.chunkNodeCounts[i]!;
+    const marks = actual.chunkLandmarkCounts[i]!;
+    check(
+      tree.chunkNodeCounts[i] === nodes && tree.chunkLandmarkCounts[i] === marks,
+      'Invalid spatial index rows',
+    );
+    ensureEntityChunkValid(tree, i);
+    if (leaves.length < (nodes + marks) * 6) {
+      leaves = new Float32Array((nodes + marks) * 6);
+    }
+    if (nodes) {
+      writeObjectLeaves(actual.chunkNodes[i]!, nodes, 0, leaves);
+    }
+    if (marks) {
+      writeObjectLeaves(actual.chunkLandmarks[i]!, marks, nodes, leaves);
+    }
+    matchLeaves(
+      tree.entityTreeBoxes,
+      tree.entityTreeIndices,
+      tree.chunkEntityNodeOffsets[i]!,
+      nodes + marks,
+      6,
+      leaves,
+    );
+  }
 }

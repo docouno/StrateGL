@@ -13,6 +13,8 @@ import { boxTemplate } from '../world/geometry.js';
 import { diffPage, makePage, volumeFor, type InstanceEdit, type Page } from './instances.js';
 
 const MAX_COPIES = 4;
+/** The immutable root can span several layout tiles per render page. */
+export const GRAPH_ROOT_PAGE_SIZE: number = 4 * SUMMARY_TILE_SIZE;
 
 function template(mode: ViewMode, copies: number): string {
   return 'runtime-run:' + mode + ':' + copies;
@@ -145,15 +147,22 @@ interface Group {
 
 // Group by support identity, never by the current height or elected peak.
 // A shared tile can occur only on a single path through the pyramid.
-function groupTiles(regions: readonly SummaryRegion[]): Group[] {
+function* groupTiles(
+  regions: readonly SummaryRegion[],
+  editable: boolean,
+): Generator<void, Group[]> {
   const matching = new Map<Float64Array, Group[]>();
   const groups: Group[] = [];
+  let work = 0;
   for (const [region, { cells }] of regions.entries()) {
+    const side = !editable && region === 0 ? GRAPH_ROOT_PAGE_SIZE : SUMMARY_TILE_SIZE;
     const tiles = new Map<string, number[]>();
     for (const [index, cell] of cells.entries()) {
+      if (++work % 1024 === 0) {
+        yield;
+      }
       if (cell.count) {
-        const key =
-          Math.floor(cell.v / SUMMARY_TILE_SIZE) + ':' + Math.floor(cell.u / SUMMARY_TILE_SIZE);
+        const key = Math.floor(cell.v / side) + ':' + Math.floor(cell.u / side);
         const indices = tiles.get(key);
         if (indices) {
           indices.push(index);
@@ -164,6 +173,9 @@ function groupTiles(regions: readonly SummaryRegion[]): Group[] {
     }
     let offset = 0;
     for (const indices of tiles.values()) {
+      if (++work % 1024 === 0) {
+        yield;
+      }
       const key = cells[indices[0]!]!.runs;
       const candidates = matching.get(key) ?? [];
       let group = candidates.find(
@@ -192,15 +204,16 @@ interface BlockPages {
   prepareEdit(changes: readonly SummaryChange[], updates: InstanceEdit[]): () => void;
 }
 
-export function prepareBlocks(
+export function* prepareBlocks(
   regions: readonly SummaryRegion[],
   material: string,
   geometryRevision: number,
   prefix: string,
   register: (id: string, chunk: RenderChunk) => void,
-): BlockPages {
+  editable: boolean,
+): Generator<void, BlockPages> {
   const pages = regions.map((): BlockPage[] => []);
-  const byCell = regions.map((): Binding[] => []);
+  const byCell = editable ? regions.map((): Binding[] => []) : undefined;
   let serial = 0;
 
   function install(
@@ -246,12 +259,16 @@ export function prepareBlocks(
     };
   }
 
-  for (const { cells, placements } of groupTiles(regions)) {
+  const groups = yield* groupTiles(regions, editable);
+  for (const [i, { cells, placements }] of groups.entries()) {
+    if (i % 8 === 0) {
+      yield;
+    }
     const region = regions[placements[0]!.region]!;
     // The full tile and the tile minus its winner cover every ancestor.
     // Equal populations on one path always elect the same winner.
     const shared = placements.some((p) => regions[p.region]!.count !== region.count);
-    const ordinary = install(region, cells, !shared);
+    const ordinary = install(region, cells, !shared && (editable || cells.some(hasPeak)));
     let promoted = ordinary;
     if (shared) {
       const current = placements.find((p) =>
@@ -261,18 +278,22 @@ export function prepareBlocks(
         ? current.indices.map((i) => regions[current.region]!.cells[i]!)
         : cells;
       // The plan uses a base under the peak unless that cell contains only the peak.
-      promoted = install(
-        region,
-        variant,
-        true,
-        cells.every((cell) => cell.count > 1) ? ordinary : undefined,
-      );
+      if (editable || current) {
+        promoted = install(
+          region,
+          variant,
+          true,
+          cells.every((cell) => cell.count > 1) ? ordinary : undefined,
+        );
+      }
     }
     for (const placement of placements) {
       const { region, indices, offset } = placement;
-      const binding = { ...placement, ordinary, promoted };
-      for (const i of indices) {
-        byCell[region]![i] = binding;
+      if (byCell) {
+        const binding = { ...placement, ordinary, promoted };
+        for (const i of indices) {
+          byCell[region]![i] = binding;
+        }
       }
       pages[region]![offset] = indices.some((i) => hasPeak(regions[region]!.cells[i]!))
         ? promoted
@@ -285,7 +306,7 @@ export function prepareBlocks(
     const touched = new Set<string>();
     for (const { regionIndex, cells, nextCells } of changes) {
       for (const index of cells) {
-        const binding = byCell[regionIndex]![index]!;
+        const binding = byCell![regionIndex]![index]!;
         if (remap.has(binding)) {
           continue;
         }

@@ -56,3 +56,11 @@ Use `readAttribute(entity.attributes, mapping.attribute)` to read user-defined k
 A structural edit, including a change to the envelope, requires packing the edited input with `packScene(scene, { geometryRevision: previous.geometryRevision + 1 })`. Each new snapshot starts its chunk attribute revisions at zero. Row addresses apply only to the snapshot that produced them.
 
 Use [the spatial index](picking-and-focus.md) to query visible chunks and pick scene entities. It transfers separately and can be reused across attribute patches.
+
+## Caching a completed graph
+
+A [progressive graph installation](engine.md#opening-an-in-memory-graph) can reuse its complete geometry, summary hierarchy and matching indices. Supply `onSnapshot(snapshot)` on the graph source to receive a private, structured-cloneable `GraphSnapshot` after a successful `ready` frame. Keep that copy under the same authorization as the input. Supply it as `initialSnapshot` along with the entire current input and version to reuse it. The engine copies the snapshot on receipt. The host can transfer or discard its own buffers independently.
+
+The only accepted graph format is `strategl.graph.1`. Its five version fields must match the new installation. A fingerprint covers the complete ordered input, normalized layout options and declarative world pack. A checksum binds that fingerprint and version to the result, including index metadata and typed bytes. The browser computes SHA-256 over fixed-capacity pages of typed, length-delimited values, then hashes the ordered page digests. Object keys are sorted, strings retain their UTF-16 code units and numbers retain binary64 precision. The engine also checks the scene and index structure, spatial references, coverage and aggregates. Reading the cache has a validation and copying cost. Skipping both options avoids the hashing and cache copies.
+
+On a mismatch, a detached buffer or unavailable Web Crypto, the engine discards the cached result and reports a reason while computing from the authorized input. Successful reuse reports `execution: 'snapshot'` and starts no worker. The checksum detects accidental substitution or damage in a trusted cache. The host authorizes the input, changes the keys and deletes stale copies on revocation. Never relabel an old result with new permissions.

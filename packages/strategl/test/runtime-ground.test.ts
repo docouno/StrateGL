@@ -46,10 +46,10 @@ describe('runtime ground preparation', () => {
   it('clips the field and the authored perimeter separately', () => {
     const snapshot = packScene(fieldScene());
     const getGround = (u: number, v: number) =>
-      prepareGround(
+      prepareGround({
         snapshot,
-        snapshot.chunks.find(({ cellU, cellV }) => cellU === u && cellV === v)!,
-      );
+        chunk: snapshot.chunks.find(({ cellU, cellV }) => cellU === u && cellV === v)!,
+      });
     const corner = getGround(0, 0);
     const interior = getGround(1, 1);
     expect(interior.ground![0]!.rectangles).toEqual(new Float32Array([0, 0, 16, 16]));
@@ -84,7 +84,7 @@ describe('runtime ground preparation', () => {
       if (chunk.corridors.pathIndex.length === 0) {
         return [];
       }
-      const { polylines } = prepareGround(snapshot, chunk);
+      const { polylines } = prepareGround({ snapshot, chunk });
       const segments = polylines!.at(-1)!.segments;
       return Array.from({ length: segments.length / 15 }, (_, i) => {
         const row = Array.from(segments.subarray(i * 15, (i + 1) * 15));

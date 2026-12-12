@@ -1,6 +1,6 @@
-import { mount, type RenderBackendState } from 'strategl';
+import { mount, type GraphState, type RenderBackendState } from 'strategl';
 import { observeFrame, observeScene } from './observations.js';
-import { fitScene, preparePreset } from './scenes.js';
+import { fitScene, prepareSource } from './scenes.js';
 import type { Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
 
@@ -13,14 +13,17 @@ export function openSession(
   initial: Settings,
   hud: PerfMonitor,
   onState: (state: RenderBackendState) => void,
+  onGraph: (state: GraphState | null) => void,
 ) {
-  let prepared = preparePreset(initial.scene);
+  let grant = 1;
+  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial.scene, grant);
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let active = true;
   const engine = mount(host, {
-    scene: prepared.snapshot,
-    ...prepared.options,
+    ...('graph' in prepared
+      ? { graph: prepared.graph, ...prepared.options }
+      : { scene: prepared.snapshot, ...prepared.options }),
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {
@@ -37,8 +40,22 @@ export function openSession(
       if (active) {
         observeFrame(engine, submittedAt);
         frameListener?.(submittedAt);
-        hud.frame(prepared.options.lod?.maxInstances ?? null);
+        hud.frame(prepared?.options.lod?.maxInstances ?? null);
       }
+    },
+    onGraphState(state) {
+      if (!active) {
+        return;
+      }
+      if (state.stage === 'loading' || state.stage === 'revoked') {
+        hud.clearFrame();
+      }
+      window.__observeWorkbench?.({
+        type: 'graph',
+        stage: state.stage,
+        execution: state.stage === 'revoked' ? null : state.execution,
+      });
+      onGraph(state);
     },
     onStateChange(state) {
       if (active) {
@@ -53,6 +70,9 @@ export function openSession(
   const surface = canvas.parentElement!;
 
   function resetView({ mode, scene }: Settings) {
+    if (!prepared || 'graph' in prepared) {
+      return;
+    }
     if (scene !== 'lod-regions') {
       fitScene(engine, prepared.snapshot);
       return;
@@ -63,10 +83,16 @@ export function openSession(
     engine.flyTo({ centerU: u + spanU / 2, centerV: v + spanV / 2, zoom }, 0);
   }
 
-  window.__observeWorkbench?.({ type: 'mount', readStats: () => engine.getStats() });
+  window.__observeWorkbench?.({
+    type: 'mount',
+    readStats: () => engine.getStats(),
+    readTarget: (id) => engine.interaction.getTarget(id),
+  });
   hud.attach(engine, host);
   onState(engine.getStats().state);
-  observeScene(initial.scene, prepared);
+  if ('placed' in prepared) {
+    observeScene(initial.scene, prepared);
+  }
   resetView(initial);
   let applied = initial;
   return {
@@ -74,21 +100,35 @@ export function openSession(
     canvas,
     surface,
     get scene() {
-      return prepared.placed;
+      return prepared && ('placed' in prepared ? prepared.placed : prepared.graph.input);
     },
-    apply(settings: Settings, action: 'change' | 'navigate' | 'restore' = 'change') {
+    revoke() {
+      if (prepared && 'graph' in prepared) {
+        prepared = null;
+        engine.revokeGraph();
+      }
+    },
+    apply(settings: Settings, action: 'change' | 'navigate' | 'restore' | 'reopen' = 'change') {
       const restoreScene = action === 'restore';
       const changed = applied.scene !== settings.scene;
-      if (changed) {
-        prepared = preparePreset(settings.scene);
-        // Presets have independent ID spaces, even when they reuse an ID.
-        engine.interaction.clearSelection();
-        engine.interaction.setFocus(null);
-        engine.interaction.setHover(null);
+      if (changed || action === 'reopen') {
+        const next = prepareSource(settings.scene, ++grant);
+        if (prepared && 'placed' in prepared && 'placed' in next) {
+          // Explicit scenes can share IDs. These presets have independent ID spaces.
+          engine.interaction.clearSelection();
+          engine.interaction.setFocus(null);
+          engine.interaction.setHover(null);
+        }
+        prepared = next;
       }
-      if (changed || restoreScene) {
-        engine.setScene(prepared.snapshot, prepared.options);
-        observeScene(settings.scene, prepared);
+      if (prepared && (changed || restoreScene || action === 'reopen')) {
+        if ('graph' in prepared) {
+          engine.setGraph(prepared.graph, prepared.options);
+        } else {
+          engine.setScene(prepared.snapshot, prepared.options);
+          onGraph(null);
+          observeScene(settings.scene, prepared);
+        }
       }
       if (applied.mode !== settings.mode || restoreScene) {
         engine.setViewMode(settings.mode);

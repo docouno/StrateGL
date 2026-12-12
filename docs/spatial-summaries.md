@@ -39,6 +39,16 @@ Pass a positive safe integer on each installation, for example `engine.setScene(
 
 Use the integer grid produced by [layoutGraph](graph-layout.md) with a single root. Direct objects start at ground level. Their footprints and child primaries must fit their parent with disjoint interiors. Logical parents and spatial hosts must agree. Empty regions, unary chains and edges without routes are valid. Invalid limits, unsupported layouts, explicit corridors and routed edges throw before replacing the current scene.
 
+## Progressive opening
+
+When [mounting a graph](engine.md), supply `lod.maxInstances` with the graph. The first delivery covers the entire root with its final ground, support runs, cell statistics, promoted object and picking index. A zoom or pan during layout keeps that summary at the new pose. The root and its visible peak are the only interaction targets at this stage. The peak already has its final ID, owner, primary fragment and footprint. Its detail address is `null`.
+
+Both deliveries group the root field and its blocks into 64 × 64 world-unit render pages. This reduces setup work and draw calls for the full overview while keeping the same cells and exact support geometry. A page at the viewport edge can include offscreen rows, which still count toward the instance limit. Child regions and explicitly placed scenes keep their smaller pages.
+
+The engine prepares the complete hierarchy and pages in batches while the overview remains interactive. On a successful handoff, the peak acquires its detail address. The last displayed root becomes the starting level for a transition toward the current camera's choice. If detail is ready before the first draw, the engine can show that choice immediately. A valid initial graph snapshot also starts with the full hierarchy available.
+
+The graph owns an immutable version of its attributes and layout. Supply a new graph version through `setGraph` to change them. The in-place attribute edits below apply to explicitly placed scenes.
+
 ## Choosing detail
 
 The engine begins with the root summary and its ground. A step replaces a summary with **all** its visible children or all visible Coarse objects in a terminal part. Open containers retain their ground. Coarse objects can then acquire Full geometry and decoration together. A single frame can contain all three levels. A proposed replacement that exceeds the limit leaves the previous representation in place.
@@ -71,7 +81,7 @@ The limit counts actual main-view instance rows, including complete intersecting
 
 The engine reprices both sides before drawing, including space for selection and the visible representative of the original focus on each. Hover and diagnostics apply only to the active side. Guides appear on both sides when they fit on both. If a needed old view becomes too expensive, the latest complete choice replaces it immediately. Use [frame statistics](engine.md#retained-data-and-diagnostics) to distinguish the total from each side's cost.
 
-When even the root costs too much, the main view clears. `engine.getStats().requiredInstances` gives the minimum for the current pose and mandatory highlights. The backend remains ready and the frame loop can idle. No object or background can be activated in this state. Move the camera, increase the limit with `setScene`, or press Escape to cancel pending focus and its contour. A successful view at exactly the minimum is supported.
+When even the root costs too much, the main view clears. `engine.getStats().requiredInstances` gives the minimum for the current pose and mandatory highlights. The backend remains ready and the frame loop can idle. No object or background can be activated in this state. Move the camera, reinstall the source with a higher limit, or press Escape to cancel pending focus and its contour. A successful view at exactly the minimum is supported.
 
 ## What the overview preserves
 
@@ -112,7 +122,7 @@ The smaller scenes use a 1280 × 720 viewport. The 100k scene uses 1440 × 900 c
 
 ## Worker probe
 
-Run `make setup` and `make test-transfer`. The command builds private test entries and starts a dedicated Worker in Chromium. The Worker lays out the [36-node fixture](../packages/strategl/test/summary-fixture.ts) once. A single client asks for the overview, follows its link to B, then asks the same producer for A and reuses the original overview. Each reply owns its buffers. The client validates and queries the received index without rebuilding a tree. The probe checks sender detachment, invalid sections, an index from another part and a stale dataset. This is a transport experiment. The mounted engine uses a local snapshot.
+Run `make setup` and `make test-transfer`. The command builds private test entries and starts a dedicated Worker in Chromium. The Worker lays out the [36-node fixture](../packages/strategl/test/summary-fixture.ts) once. A single client asks for the overview, follows its link to B, then asks the same producer for A and reuses the original overview. Each reply owns its buffers. The client validates and queries the received index without rebuilding a tree. The probe checks sender detachment, invalid sections, an index from another part and a stale dataset. This experiment measures requests for individual parts. The [mounted graph](#progressive-opening) receives the whole root and the complete hierarchy in two deliveries.
 
 | Payload | Data bytes | Index bytes | Total bytes | Unique buffers |
 | --- | ---: | ---: | ---: | ---: |

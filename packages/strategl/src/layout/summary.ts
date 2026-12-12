@@ -2,9 +2,11 @@ import { check } from '../guards.js';
 import type { RowAddress } from './handle.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
+import { drain } from './steps.js';
 import { buildSummaryTree } from './summary-tree.js';
 import {
   buildGrid,
+  gridHeight,
   memberCell,
   type SharedCell,
   checkGridBox,
@@ -17,7 +19,7 @@ export { RUN_STRIDE, type SummaryCell } from './summary-grid.js';
 
 export interface SummaryPeak {
   readonly id: string;
-  readonly address: RowAddress;
+  readonly address: RowAddress | null;
   readonly containerId: string;
   readonly fragmentId: string;
   readonly fragmentIndex: number;
@@ -75,13 +77,16 @@ export interface SummaryPatch {
   commit(): void;
 }
 
-export interface SummaryModel {
+export interface SummaryHierarchy {
   readonly regions: readonly SummaryRegion[];
   readonly root: number;
   /** Primary part for each fragment. */
   readonly regionByFragment: Int32Array;
   /** Terminal part for each source rank, nodes first. */
   readonly regionByRank: Int32Array;
+}
+
+export interface SummaryModel extends SummaryHierarchy {
   preparePatch(id: string, height: number): SummaryPatch | null;
 }
 
@@ -149,6 +154,13 @@ export function buildSummaries(
   snapshot: SceneSnapshot,
   height: (address: RowAddress) => number,
 ): SummaryModel {
+  return drain(prepareSummaries(snapshot, height));
+}
+
+export function* prepareSummaries(
+  snapshot: SceneSnapshot,
+  height: (address: RowAddress) => number,
+): Generator<void, SummaryModel> {
   const { fragments } = snapshot;
   check(
     !snapshot.corridorIds.length && !snapshot.edgeSpans.startU.length,
@@ -157,7 +169,10 @@ export function buildSummaries(
   const byId = new Map<string, Leaf>();
   const direct = fragments.map((): SummaryPeak[] => []);
   const leaves = new Array<Leaf>(snapshot.nodes.length + snapshot.landmarks.length);
-  snapshot.chunks.forEach((chunk, index) => {
+  for (const [index, chunk] of snapshot.chunks.entries()) {
+    if (!(index % 32)) {
+      yield;
+    }
     for (const kind of ['nodes', 'landmarks'] as const) {
       const columns = chunk[kind];
       for (let row = 0; row < columns.entityIndex.length; row++) {
@@ -208,12 +223,12 @@ export function buildSummaries(
         leaves[peak.rank] = leaf;
       }
     }
-  });
+  }
 
   const { order, regionByFragment, regionByRank } = buildSummaryTree(snapshot, direct);
   const regions = new Array<SummaryRegion>(order.length);
   const branches = new Array<Reduction>(order.length);
-  const grids = new Array<ReturnType<typeof buildGrid>>(order.length);
+  const grids = new Array<{ groups: GridMember[][]; cells: SummaryCell[] }>(order.length);
   const shared = new Map<GridMember, SharedCell>();
   // Each subtree owns a contiguous interval of this one list. The reduction
   // tree and the sparse cells retain references to the same mutable leaves.
@@ -226,6 +241,9 @@ export function buildSummaries(
     offsets.push(members.length);
   }
   for (let i = order.length - 1; i >= 0; i--) {
+    if (!(i % 16)) {
+      yield;
+    }
     const part = order[i]!;
     const { rows, children, fragmentIndex, bounds } = part;
     const fragment = fragments[fragmentIndex]!;
@@ -234,7 +252,7 @@ export function buildSummaries(
     );
     branches[i] = branch;
     branch.regionIndex = i;
-    const { peak, count, heightSum, occupiedArea } = branch;
+    const { peak, count, occupiedArea } = branch;
     const end = children.length ? regions[children.at(-1)!]!.end : i + 1;
     const only = children.length === 1 ? regions[children[0]!]!.fragment : undefined;
     // Equal unary frames have exactly the same members, grid and peak.
@@ -245,8 +263,11 @@ export function buildSummaries(
       only.spanU === fragment.spanU &&
       only.spanV === fragment.spanV
         ? grids[children[0]!]!
-        : buildGrid(fragment, members.slice(offsets[i], offsets[end]), peak, shared);
+        : yield* buildGrid(fragment, members.slice(offsets[i], offsets[end]), peak, shared);
     grids[i] = grid;
+    // The first delivery has no child hierarchy yet. Both roots reduce
+    // the same ordered grid, regardless of how its members were placed.
+    const heightSum = gridHeight(grid.cells);
     const area =
       part.kind === 'primary'
         ? fragment.spanU * fragment.spanV

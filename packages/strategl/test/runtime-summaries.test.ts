@@ -520,7 +520,7 @@ it('never commits a prepared peak change if the source revision cannot advance',
   const before = frame({ ...whole, zoom: 1 });
   const region = binding.overview!.model.regions[0]!;
   const aggregate = structuredClone(region);
-  Object.freeze(snapshot.chunks[region.peak!.address.chunk]);
+  Object.freeze(snapshot.chunks[region.peak!.address!.chunk]);
   expect(() => patch('0', 'metric', 0)).toThrow(/attributeRevision/);
   expect(snapshot.nodes[0]!.attributes['metric']).toBe(1);
   expect(writes).toEqual([]);

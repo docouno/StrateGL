@@ -1,3 +1,4 @@
+import { drain } from './steps.js';
 import { finite } from '../finite.js';
 import { copyAttributes } from './attributes.js';
 import type {
@@ -32,14 +33,25 @@ export function forEachRow<T>(
   name: string,
   visit: (row: T, index: number) => void,
 ): void {
+  drain(visitRows(table, name, visit));
+}
+
+export function* visitRows<T>(
+  table: readonly T[],
+  name: string,
+  visit: (row: T, index: number) => void,
+): Generator<void> {
   if (!Array.isArray(table)) {
-    throw new Error(`Invalid table: ${name}`);
+    throw new RangeError(`Invalid table: ${name}`);
   }
   const count = table.length;
   for (let i = 0; i < count; i++) {
+    if (i && !(i % 2048)) {
+      yield;
+    }
     const row = Object.hasOwn(table, i) ? (table[i] as T | undefined) : undefined;
     if (row === null || typeof row !== 'object') {
-      throw new Error(`Invalid row: ${name}[${i}]`);
+      throw new RangeError(`Invalid row: ${name}[${i}]`);
     }
     visit(row, i);
   }
@@ -179,11 +191,11 @@ export function readFootprint(
   out.spanV = spanV;
 }
 
-export function indexEdges(
+function* indexEdges(
   edges: readonly Edge[],
   owners: Owners,
   visit: (edge: Edge) => void,
-): Map<string, number> {
+): Generator<void, Map<string, number>> {
   function checkEnd(end: EdgeEnd, edgeId: string, field: 'source' | 'target'): EdgeEnd {
     if (!end || typeof end !== 'object') {
       throw new Error(`Invalid edge endpoint ${field} of ${edgeId}`);
@@ -196,7 +208,7 @@ export function indexEdges(
     return portId === undefined ? { entityId } : { entityId, portId };
   }
   const edgeIndices = new Map<string, number>();
-  forEachRow(edges, 'edges', ({ id, source, target, directed, weight, metadata }, index) => {
+  yield* visitRows(edges, 'edges', ({ id, source, target, directed, weight, metadata }, index) => {
     unique(edgeIndices, id, index, 'edge.id');
     if (typeof directed !== 'boolean') {
       throw new Error(`Invalid directed flag: ${id}`);
@@ -241,7 +253,7 @@ export interface SceneIndex {
   readonly edgeIndices: Map<string, number>;
 }
 
-export function indexScene(scene: PlacedScene): SceneIndex {
+export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
   const containers = new Map<string, Container>();
   const owners = new Map<string, Map<string, Port>>();
   const ports: Owners = new Map();
@@ -255,14 +267,14 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     }
     return rows;
   }
-  forEachRow(scene.containers, 'containers', ({ id, parentId }) => {
+  yield* visitRows(scene.containers, 'containers', ({ id, parentId }) => {
     unique(containers, id, { id, parentId }, 'container.id');
   });
   const parentFirst = parentOrder(containers);
   const primary = new Map<string, number>();
   const fragmentOwners = new Map<string, string>();
   const fragments: SceneIndex['fragments'] = [];
-  forEachRow(scene.fragments, 'fragments', (f, index) => {
+  yield* visitRows(scene.fragments, 'fragments', (f, index) => {
     const { fragmentId, logicalContainerId, role, spatialHostId, u, v, spanU, spanV } = f;
     unique(fragmentOwners, fragmentId, logicalContainerId, 'fragmentId');
     const container = containers.get(logicalContainerId);
@@ -313,14 +325,14 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   }
   const nodes: PackedNode[] = [];
   const landmarks: PackedLandmark[] = [];
-  forEachRow(scene.nodes, 'nodes', (node) => nodes.push(addObject(node)));
-  forEachRow(scene.landmarks, 'landmarks', (landmark) => {
+  yield* visitRows(scene.nodes, 'nodes', (node) => nodes.push(addObject(node)));
+  yield* visitRows(scene.landmarks, 'landmarks', (landmark) => {
     const { kind } = landmark;
     checkId(kind, 'landmark.kind');
     landmarks.push({ ...addObject(landmark), kind });
   });
   const placements: SceneIndex['placements'] = new Map();
-  forEachRow(scene.placements, 'placements', (p) => {
+  yield* visitRows(scene.placements, 'placements', (p) => {
     const { entityId, fragmentId } = p;
     const containerId = objects.get(entityId);
     if (containerId === undefined || fragmentOwners.get(fragmentId) !== containerId) {
@@ -339,7 +351,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   }
 
   const edges: Edge[] = [];
-  const edgeIndices = indexEdges(scene.edges, owners, (edge) => edges.push(edge));
+  const edgeIndices = yield* indexEdges(scene.edges, owners, (edge) => edges.push(edge));
   return {
     containers: [...containers.values()],
     sources,

@@ -2,11 +2,12 @@ import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
 import type { Point } from '../layout/model.js';
-import type { SummaryModel } from '../layout/summary.js';
+import type { SummaryHierarchy } from '../layout/summary.js';
 import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { CompiledWorldPack, WorldFieldStyle } from '../world/types.js';
+import { GRAPH_ROOT_PAGE_SIZE } from './summary-blocks.js';
 import {
   allocateObjectDecor,
   type ObjectDecorPlacement,
@@ -90,6 +91,33 @@ interface GroundRect {
   readonly maxV: number;
 }
 
+type GroundFrame = Pick<Chunk, 'origin' | 'bounds' | 'geometryRevision'>;
+
+/** Both graph deliveries draw the same ground pages. Their anchors and
+ * clipping are independent of the smaller detail chunks. */
+export function* rootFrames(
+  root: PackedFragment,
+  geometryRevision: number,
+): Generator<GroundFrame> {
+  const side = GRAPH_ROOT_PAGE_SIZE;
+  const endU = root.u + root.spanU;
+  const endV = root.v + root.spanV;
+  for (let v = root.v; v < endV; v += side) {
+    for (let u = root.u; u < endU; u += side) {
+      const origin = new Float64Array([u, v, 0]);
+      const bounds = {
+        minU: u,
+        minV: v,
+        minZ: 0,
+        maxU: Math.min(endU, u + side),
+        maxV: Math.min(endV, v + side),
+        maxHeightZ: 0,
+      };
+      yield { origin, bounds, geometryRevision };
+    }
+  }
+}
+
 function groundRects(
   origin: Point,
   chunk: Chunk,
@@ -110,12 +138,8 @@ function groundRects(
   return { rect, clip };
 }
 
-export function groundBounds(
-  snapshot: SceneSnapshot,
-  chunk: Chunk,
-  fragment: PackedFragment,
-): Bounds {
-  return { ...groundRects(snapshot.origin, chunk, fragment).clip, minZ: 0, maxHeightZ: 0 };
+export function groundBounds(origin: Point, chunk: Chunk, fragment: PackedFragment): Bounds {
+  return { ...groundRects(origin, chunk, fragment).clip, minZ: 0, maxHeightZ: 0 };
 }
 
 export function appendFragmentPerimeter(
@@ -232,18 +256,26 @@ function sameRows(a: Float32Array | Float64Array, b: ArrayLike<number>): boolean
 }
 
 /** Region fields remain visible while their descendants switch with the detail pages. */
-export function groundRanges(
+export function* groundRanges(
   chunk: Chunk,
-  model: SummaryModel | undefined,
-): Array<{ region: number; rows: number[] | undefined }> {
+  model: SummaryHierarchy | undefined,
+  graphRoot: number | undefined,
+): Generator<{ region: number; rows: number[] | undefined }> {
   if (!model) {
-    return [{ region: -1, rows: undefined }];
+    yield { region: -1, rows: undefined };
+    return;
   }
-  return Array.from(chunk.ground.fragmentIndex, (fragment, row) => ({
-    region: model.regionByFragment[fragment]!,
-    rows: [row],
-  }));
+  for (const [row, fragment] of chunk.ground.fragmentIndex.entries()) {
+    const region = model.regionByFragment[fragment]!;
+    if (region !== graphRoot) {
+      yield { region, rows: [row] };
+    }
+  }
 }
+
+type GroundSource =
+  | { snapshot: SceneSnapshot; chunk: Chunk; rows?: readonly number[] | undefined }
+  | { root: PackedFragment; chunk: GroundFrame };
 
 /** Shared Pass 1 geometry for both projections and all object detail levels. */
 export function createGroundBuilder(world: CompiledWorldPack) {
@@ -254,23 +286,33 @@ export function createGroundBuilder(world: CompiledWorldPack) {
   const style = world.fieldStyle({ mode: 'isometric', cellPitchCss: largestPitch });
   const hairline =
     style.hairline ?? world.fieldStyle({ mode: 'plan', cellPitchCss: largestPitch }).hairline;
-  return (snapshot: SceneSnapshot, chunk: Chunk, rows?: readonly number[]): RenderChunk => {
+  return (source: GroundSource): RenderChunk => {
+    const { chunk } = source;
     const originU = chunk.origin[0]!;
     const originV = chunk.origin[1]!;
-    const { ground } = chunk;
-    const count = rows?.length ?? ground.fragmentIndex.length;
+    const count =
+      'root' in source ? 1 : (source.rows?.length ?? source.chunk.ground.fragmentIndex.length);
     const rectangles = new Float32Array(count * 4);
     const perimeter: number[] = [];
     const guides: number[] = [];
     for (let j = 0; j < count; j++) {
-      const row = rows?.[j] ?? j;
-      const fragment = snapshot.fragments[ground.fragmentIndex[row]!]!;
-      const { rect, clip } = groundRects(snapshot.origin, chunk, fragment);
       const i = j * 4;
-      rectangles[i] = ground.minU[row]!;
-      rectangles[i + 1] = ground.minV[row]!;
-      rectangles[i + 2] = ground.maxU[row]! - ground.minU[row]!;
-      rectangles[i + 3] = ground.maxV[row]! - ground.minV[row]!;
+      let geometry;
+      if ('root' in source) {
+        geometry = { rect: source.root.bounds, clip: chunk.bounds };
+        rectangles[2] = geometry.clip.maxU - originU;
+        rectangles[3] = geometry.clip.maxV - originV;
+      } else {
+        const row = source.rows?.[j] ?? j;
+        const { ground } = source.chunk;
+        const fragment = source.snapshot.fragments[ground.fragmentIndex[row]!]!;
+        geometry = groundRects(source.snapshot.origin, source.chunk, fragment);
+        rectangles[i] = ground.minU[row]!;
+        rectangles[i + 1] = ground.minV[row]!;
+        rectangles[i + 2] = ground.maxU[row]! - ground.minU[row]!;
+        rectangles[i + 3] = ground.maxV[row]! - ground.minV[row]!;
+      }
+      const { rect, clip } = geometry;
       appendPerimeter(perimeter, chunk.origin, rect, clip);
       if (hairline) {
         appendGuides(guides, chunk.origin, rect, clip);
@@ -278,8 +320,10 @@ export function createGroundBuilder(world: CompiledWorldPack) {
     }
     const corridors: number[] = [];
     const edges: number[] = [];
-    appendPaths(corridors, chunk.origin, chunk.corridors, snapshot.corridorSpans);
-    appendPaths(edges, chunk.origin, chunk.edges, snapshot.edgeSpans);
+    if ('snapshot' in source) {
+      appendPaths(corridors, chunk.origin, source.chunk.corridors, source.snapshot.corridorSpans);
+      appendPaths(edges, chunk.origin, source.chunk.edges, source.snapshot.edgeSpans);
+    }
     const polylines: PolylineBatch[] = [];
     const append = (
       rows: number[],

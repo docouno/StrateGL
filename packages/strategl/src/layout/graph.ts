@@ -1,17 +1,54 @@
-import type { Vertex } from './weighted-order.js';
 import { copyAttributes } from './attributes.js';
-import type { Container, Edge, Landmark, LayoutGraph, LayoutLeaf, Node, Port } from './model.js';
+import type { GraphEdges } from './edges.js';
+import type { Container, LayoutGraph, LayoutLeaf } from './model.js';
 import {
   checkId,
-  forEachRow,
-  indexEdges,
   indexPorts,
+  forEachRow,
+  readPorts,
   portNames,
   readFootprint,
-  readPorts,
-  unique,
   verticalExtent,
 } from './validation.js';
+
+/** Capture the synchronous caller's values before resolving link indices or
+ * reading geometry. Indexed ports and footprints may be backed by getters. */
+export function readGraph(input: LayoutGraph): LayoutGraph {
+  const containers: LayoutGraph['containers'][number][] = [];
+  const nodes: LayoutGraph['nodes'][number][] = [];
+  const landmarks: LayoutGraph['landmarks'][number][] = [];
+  forEachRow(input.containers, 'containers', ({ id, parentId, ports: source }) => {
+    checkId(id, 'container.id');
+    const ports = readPorts(source, id);
+    containers.push(ports ? { id, parentId, ports } : { id, parentId });
+  });
+  const size = { spanU: 1, spanV: 1 };
+  function read(input: LayoutGraph['nodes'][number]): LayoutGraph['nodes'][number] {
+    const { id, containerId } = input;
+    checkId(id, 'object.id');
+    const ports = readPorts(input.ports, id);
+    const { footprint, attributes, heightEnvelope } = input;
+    readFootprint(footprint, id, size);
+    return {
+      id,
+      containerId,
+      ...(footprint === undefined ? {} : { footprint: [size.spanU, size.spanV] as const }),
+      ...(ports === undefined ? {} : { ports }),
+      ...(heightEnvelope === undefined ? {} : { heightEnvelope }),
+      ...(attributes === undefined ? {} : { attributes: copyAttributes(attributes) }),
+    };
+  }
+  forEachRow(input.nodes, 'nodes', (node) => nodes.push(read(node)));
+  forEachRow(input.landmarks, 'landmarks', (row) =>
+    landmarks.push({ ...read(row), kind: row.kind }),
+  );
+  return { containers, nodes, landmarks, edges: input.edges };
+}
+
+/** The edge encoder checks dense tables, unique IDs and link references once. */
+export interface GraphInput extends Omit<LayoutGraph, 'edges'> {
+  readonly edges: GraphEdges;
+}
 
 export interface Box {
   u: number;
@@ -20,26 +57,27 @@ export interface Box {
   spanV: number;
 }
 
-export interface Item extends Box, Vertex {
-  readonly fragmentId: string;
-  readonly localIndex: number;
-  readonly id: string;
-  readonly heightEnvelope: number;
+export interface Site extends Box {
+  readonly rank: number;
 }
 
 export interface Group extends Box {
   readonly container: LayoutGraph['containers'][number];
   readonly children: Group[];
-  readonly items: Item[];
+  members: number[];
   readonly fragmentId: string;
   nested: boolean;
-  leaf?: Box & { grid: LayoutLeaf['grid'] };
+  leaf?: Box & { grid: LayoutLeaf['grid']; sites: Site[]; units: number[] };
 }
 
 /** Child order follows the table even when a parent comes after its children. */
-function preorder(groups: Map<string, Group>): Group[] {
+function* preorder(groups: Map<string, Group>): Generator<void, Group[]> {
   let root: Group | undefined;
+  let visited = 0;
   for (const group of groups.values()) {
+    if (++visited % 2048 === 0) {
+      yield;
+    }
     const { parentId } = group.container;
     if (parentId === null) {
       if (root) {
@@ -62,121 +100,91 @@ function preorder(groups: Map<string, Group>): Group[] {
   while (pending.length) {
     const group = pending.pop()!;
     order.push(group);
+    if (order.length % 2048 === 0) {
+      yield;
+    }
     // Unary wrappers do not count as a branch for the spacing profile.
-    const nested = group.nested || group.children.length > 1 || group.items.length > 0;
+    const nested = group.nested || group.children.length > 1 || group.members.length > 0;
     for (let i = group.children.length - 1; i >= 0; i--) {
       const child = group.children[i]!;
       child.nested = nested;
       pending.push(child);
     }
   }
-  // With one parent per non-root and no missing references, only cycles can disconnect rows.
   if (order.length !== groups.size) {
     throw new Error('Cycle in containers');
   }
   return order;
 }
 
-interface PreparedGraph {
+export interface PreparedGraph {
   order: Group[];
-  objects: Map<string, Item>;
+  owners: Group[];
   containers: Container[];
-  nodes: Node[];
-  landmarks: Landmark[];
-  edges: Edge[];
+  spanU: Uint32Array;
+  spanV: Uint32Array;
 }
 
-export function prepareGraph(graph: LayoutGraph): PreparedGraph {
+export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph> {
   const groups = new Map<string, Group>();
-  const owners = new Map<string, Map<string, Port>>();
   const containers: Container[] = [];
-  forEachRow(graph.containers, 'containers', (input) => {
-    const { id, parentId } = input;
-    checkId(id, 'container.id');
-    const ports = readPorts(input.ports, id);
-    const container = { id, parentId };
-    unique(
-      groups,
-      id,
-      {
-        container: ports === undefined ? container : { ...container, ports },
-        children: [],
-        items: [],
-        fragmentId: 'p:' + id,
-        nested: false,
-        u: 0,
-        v: 0,
-        spanU: 0,
-        spanV: 0,
-      },
-      'container.id',
-    );
-    // Container port coordinates can only be checked after packing the children.
-    owners.set(id, portNames(ports, id));
-    containers.push(container);
-  });
+  for (const container of graph.containers) {
+    const { id, parentId, ports } = container;
+    // Container port coordinates are checked after packing the children.
+    if (ports !== undefined) {
+      portNames(ports, id);
+    }
+    groups.set(id, {
+      container,
+      children: [],
+      members: [],
+      fragmentId: 'p:' + id,
+      nested: false,
+      u: 0,
+      v: 0,
+      spanU: 0,
+      spanV: 0,
+    });
+    containers.push({ id, parentId });
+    if (containers.length % 2048 === 0) {
+      yield;
+    }
+  }
 
-  const objects = new Map<string, Item>();
   const size = { spanU: 1, spanV: 1 };
-  function addObject(input: LayoutGraph['nodes'][number]): Node {
-    const { id, containerId } = input;
-    checkId(id, 'object.id');
-    const ports = readPorts(input.ports, id);
-    const { footprint, heightEnvelope = 1, attributes } = input;
+  const n = graph.nodes.length + graph.landmarks.length;
+  const spanU = new Uint32Array(n);
+  const spanV = new Uint32Array(n);
+  const owners = new Array<Group>(n);
+  for (let rank = 0; rank < n; rank++) {
+    if (rank && rank % 2048 === 0) {
+      yield;
+    }
+    const landmark = rank - graph.nodes.length;
+    const input = landmark < 0 ? graph.nodes[rank]! : graph.landmarks[landmark]!;
+    if (landmark >= 0) {
+      checkId(graph.landmarks[landmark]!.kind, 'landmark.kind');
+    }
+    const { id, containerId, footprint, heightEnvelope = 1, attributes, ports } = input;
     const owner = groups.get(containerId);
     if (!owner) {
       throw new Error(`Unknown container for ${id}`);
     }
     readFootprint(footprint, id, size);
-    const { spanU, spanV } = size;
-    if (!Number.isInteger(spanU) || !Number.isInteger(spanV)) {
+    if (!Number.isInteger(size.spanU) || !Number.isInteger(size.spanV)) {
       throw new Error(`Expected an integer grid footprint for ${id}`);
     }
-    unique(owners, id, indexPorts(ports, spanU, spanV, id), 'entity ID');
+    if (ports !== undefined) {
+      indexPorts(ports, size.spanU, size.spanV, id);
+    }
     verticalExtent(id, ports, 0, heightEnvelope);
-    const item: Item = {
-      id,
-      heightEnvelope,
-      u: 0,
-      v: 0,
-      spanU,
-      spanV,
-      fragmentId: owner.fragmentId,
-      localIndex: owner.items.length,
-      neighbors: [],
-    };
-    owner.items.push(item);
-    objects.set(id, item);
-    return {
-      id,
-      containerId,
-      ...(footprint === undefined ? {} : { footprint: [spanU, spanV] as const }),
-      ...(ports === undefined ? {} : { ports }),
-      ...(attributes === undefined ? {} : { attributes: copyAttributes(attributes) }),
-    };
+    if (attributes !== undefined) {
+      copyAttributes(attributes);
+    }
+    spanU[rank] = size.spanU;
+    spanV[rank] = size.spanV;
+    owner.members.push(rank);
+    owners[rank] = owner;
   }
-  const nodes: Node[] = [];
-  const landmarks: Landmark[] = [];
-  forEachRow(graph.nodes, 'nodes', (node) => nodes.push(addObject(node)));
-  forEachRow(graph.landmarks, 'landmarks', (landmark) => {
-    const { kind } = landmark;
-    checkId(kind, 'landmark.kind');
-    landmarks.push({ ...addObject(landmark), kind });
-  });
-  const order = preorder(groups);
-  const edges: Edge[] = [];
-  indexEdges(graph.edges, owners, (edge) => {
-    const { id, source, target, weight } = edge;
-    if (weight !== undefined && weight < 0) {
-      throw new Error(`Negative edge weight: ${id}`);
-    }
-    const a = objects.get(source.entityId);
-    const b = objects.get(target.entityId);
-    if (a && b && a !== b && a.fragmentId === b.fragmentId && weight !== 0) {
-      a.neighbors.push({ to: b.localIndex, weight: weight ?? 1 });
-      b.neighbors.push({ to: a.localIndex, weight: weight ?? 1 });
-    }
-    edges.push(edge);
-  });
-  return { order, objects, containers, nodes, landmarks, edges };
+  return { order: yield* preorder(groups), owners, containers, spanU, spanV };
 }

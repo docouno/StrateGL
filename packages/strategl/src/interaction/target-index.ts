@@ -7,8 +7,11 @@ import {
 import { readObjectColumns, type ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
+import type { SummaryPeak } from '../layout/summary.js';
+import type { OverviewDelivery } from '../progressive/delivery.js';
 import {
   hasValidOrigin,
+  takeValidatedTargets,
   validateSceneSnapshot,
   type ValidatedTargetData,
 } from '../layout/validate-snapshot.js';
@@ -30,13 +33,24 @@ export interface TargetView {
   parent(slot: number): number;
 }
 
+export type TargetCatalog = Pick<
+  SceneSnapshot,
+  'origin' | 'geometryRevision' | 'containers' | 'fragments' | 'nodes' | 'landmarks' | 'chunks'
+>;
+
+export function isResident(catalog: TargetCatalog): catalog is SceneSnapshot {
+  return 'schemaVersion' in catalog;
+}
+
 export interface TargetIndex extends ValidatedTargetData {
-  readonly snapshot: SceneSnapshot;
+  readonly snapshot: TargetCatalog;
+  /** Present only in a compact catalog without addressable detail. */
+  readonly peak?: SummaryPeak;
   /** Undefined exposes the entire snapshot. Null waits for the first frame. */
   view: TargetView | null | undefined;
 }
 
-export function idAtSlot(snapshot: SceneSnapshot, slot: number): string {
+export function idAtSlot(snapshot: TargetCatalog, slot: number): string {
   const rank = slot - snapshot.containers.length;
   const nodeCount = snapshot.nodes.length;
   return rank < 0
@@ -46,7 +60,7 @@ export function idAtSlot(snapshot: SceneSnapshot, slot: number): string {
       : snapshot.landmarks[rank - nodeCount]!.id;
 }
 
-export function logicalParentId(snapshot: SceneSnapshot, slot: number): string | null {
+export function logicalParentId(snapshot: TargetCatalog, slot: number): string | null {
   const rank = slot - snapshot.containers.length;
   const nodeCount = snapshot.nodes.length;
   return rank < 0
@@ -63,7 +77,10 @@ export function resolveVisibleFocus(
   id: string | null,
 ): string | null {
   while (id !== null && view && !view.visible(id)) {
-    id = logicalParentId(index.snapshot, index.slots.get(id)!);
+    id =
+      index.peak?.id === id
+        ? index.snapshot.containers[0]!.id
+        : logicalParentId(index.snapshot, index.slots.get(id)!);
   }
   return id;
 }
@@ -122,7 +139,52 @@ export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
   return {
     snapshot,
     view: undefined,
-    ...validateSceneSnapshot(snapshot, true),
+    ...(takeValidatedTargets(snapshot) ?? validateSceneSnapshot(snapshot, true)),
+  };
+}
+
+const EMPTY_ROWS = /* @__PURE__ */ new Uint32Array();
+
+/** Only the published primary and peak have slots. The physical rank and
+ * owning primary on the peak are independent of this compact display order. */
+export function buildOverviewTargets(delivery?: OverviewDelivery): TargetIndex {
+  const root = delivery?.root;
+  const peak = root?.peak;
+  const object = delivery?.peak;
+  const slots = new Map<string, number>();
+  if (root) {
+    slots.set(root.id, 0);
+  }
+  if (peak) {
+    slots.set(peak.id, 1);
+  }
+  const nodes = object && !('kind' in object) ? [object] : [];
+  return {
+    snapshot: {
+      origin: root ? { u: root.fragment.u, v: root.fragment.v } : { u: 0, v: 0 },
+      geometryRevision: delivery?.overviewIndex.geometryRevision ?? 0,
+      containers: root ? [{ id: root.id, parentId: null }] : [],
+      fragments: root ? [root.fragment] : [],
+      nodes,
+      landmarks: object && 'kind' in object ? [object] : [],
+      chunks: [],
+    },
+    view: null,
+    ...(peak && { peak }),
+    slots,
+    containerCount: root ? 1 : 0,
+    nodeCount: nodes.length,
+    primaryFragments: root ? Uint32Array.of(0) : EMPTY_ROWS,
+    entityChunks: EMPTY_ROWS,
+    entityRows: EMPTY_ROWS,
+    chunkNodeCounts: EMPTY_ROWS,
+    chunkLandmarkCounts: EMPTY_ROWS,
+    chunkOriginBuffers: [],
+    chunkNodeBuffers: [],
+    chunkLandmarkBuffers: [],
+    fragmentEntityCounts: EMPTY_ROWS,
+    fragmentMinChunk: EMPTY_ROWS,
+    fragmentMaxChunk: EMPTY_ROWS,
   };
 }
 
@@ -185,6 +247,9 @@ function assertTableAttached(index: TargetIndex, ci: number, isLandmark: boolean
 }
 
 function assertSlotAttached(index: TargetIndex, slot: number): void {
+  if (index.peak) {
+    return;
+  }
   assertTableAttached(
     index,
     index.entityChunks[slot - index.containerCount]!,
@@ -228,7 +293,7 @@ export function requireTarget(index: TargetIndex, id: string): void {
   }
 }
 
-function containerBounds(snapshot: SceneSnapshot, fragmentIndex: number): Bounds {
+function containerBounds(snapshot: TargetCatalog, fragmentIndex: number): Bounds {
   const f = snapshot.fragments[fragmentIndex]!;
   return Object.freeze({
     minU: f.u,
@@ -256,6 +321,33 @@ function entityBounds(chunk: Chunk, columns: ObjectColumns, row: number): Bounds
   });
 }
 
+function peakTarget(peak: SummaryPeak) {
+  const {
+    id,
+    fragmentId,
+    fragmentIndex,
+    containerId,
+    u,
+    v,
+    spanU,
+    spanV,
+    heightEnvelope,
+    landmarkKind,
+  } = peak;
+  const bounds = Object.freeze({
+    minU: u,
+    minV: v,
+    minZ: 0,
+    maxU: u + spanU,
+    maxV: v + spanV,
+    maxHeightZ: heightEnvelope,
+  });
+  const object = { id, fragmentId, fragmentIndex, containerId, bounds, address: null };
+  return landmarkKind === undefined
+    ? Object.freeze({ kind: 'node' as const, ...object })
+    : Object.freeze({ kind: 'landmark' as const, ...object, landmarkKind });
+}
+
 export function targetFor(index: TargetIndex, id: string | null): InteractionTarget | null {
   if (id === null) {
     return null;
@@ -277,6 +369,9 @@ export function targetFor(index: TargetIndex, id: string | null): InteractionTar
     });
   }
 
+  if (index.peak) {
+    return peakTarget(index.peak);
+  }
   assertSlotAttached(index, slot);
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
@@ -372,10 +467,22 @@ export function validateHit(
   const face = hit.face;
   check(
     (nodeMatch || landmarkMatch) &&
-      isPlainObject(address) &&
       (face === undefined || face === 'top' || face === 'uMax' || face === 'vMax'),
     'Invalid pick entity, address, or face',
   );
+  if (index.peak) {
+    const { fragmentIndex, fragmentId, containerId, landmarkKind } = index.peak;
+    check(
+      address === null &&
+        hit.fragmentIndex === fragmentIndex &&
+        hit.fragmentId === fragmentId &&
+        hit.containerId === containerId &&
+        (kind === 'node' || hit.landmarkKind === landmarkKind),
+      'Pick result does not match the promoted object',
+    );
+    return id;
+  }
+  check(isPlainObject(address), 'Invalid pick entity, address, or face');
   assertSlotAttached(index, slot);
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
@@ -414,6 +521,9 @@ function highlightFor(
       fragmentIndices: Object.freeze([fi]),
       bounds: containerBounds(index.snapshot, fi),
     });
+  }
+  if (index.peak) {
+    return Object.freeze({ ...peakTarget(index.peak), roles });
   }
   if (checkAttached) {
     assertSlotAttached(index, slot);
@@ -475,7 +585,7 @@ export function buildHighlights(
       mask |= 4;
       sawFocus = true;
     }
-    if (isContainerSlot(index, slot)) {
+    if (isContainerSlot(index, slot) || index.peak) {
       result.push(highlightFor(index, id, slot, mask, false));
       continue;
     }
@@ -534,7 +644,7 @@ export function patchHighlights(
   let chunkDelta = 0;
   if (selectionDelta !== undefined) {
     const deltaSlot = index.slots.get(selectionDelta.id);
-    if (deltaSlot !== undefined && !isContainerSlot(index, deltaSlot)) {
+    if (!index.peak && deltaSlot !== undefined && !isContainerSlot(index, deltaSlot)) {
       chunkKey = chunkTableKey(
         index.entityChunks[deltaSlot - index.containerCount]!,
         deltaSlot >= index.containerCount + index.nodeCount,
@@ -656,6 +766,9 @@ function compareSlotToHighlight(index: TargetIndex, slot: number, item: Highligh
   if (item.kind === 'container') {
     return -1;
   }
+  if (item.address === null) {
+    return 0;
+  }
   const entityOffset = slot - index.containerCount;
   const isLandmark = slot >= index.containerCount + index.nodeCount ? 1 : 0;
   return (
@@ -692,6 +805,9 @@ function compareHighlights(a: HighlightTarget, b: HighlightTarget): number {
   }
   if (b.kind === 'container') {
     return -1;
+  }
+  if (!a.address || !b.address) {
+    return 0;
   }
   return (
     a.address.chunk - b.address.chunk ||
@@ -751,9 +867,9 @@ export function sameHighlights(
       }
       return (
         left.fragmentIndex === right.fragmentIndex &&
-        left.address.chunk === right.address.chunk &&
-        left.address.kind === right.address.kind &&
-        left.address.row === right.address.row &&
+        left.address?.chunk === right.address?.chunk &&
+        left.address?.kind === right.address?.kind &&
+        left.address?.row === right.address?.row &&
         (left.kind === 'node' ||
           (right.kind === 'landmark' && left.landmarkKind === right.landmarkKind))
       );

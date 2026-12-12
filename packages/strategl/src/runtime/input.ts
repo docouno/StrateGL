@@ -53,7 +53,7 @@ interface RuntimeInput {
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
   commit(): void;
   flush(refresh?: boolean): void;
-  reset(): void;
+  reset(clearPointer?: boolean): void;
   dispose(): void;
 }
 
@@ -250,6 +250,9 @@ export function attachRuntimeInput(
       drain();
     },
     hover(x, y, accepted) {
+      if (!options.view()) {
+        return;
+      }
       pointerKnown = true;
       pointerX = x;
       pointerY = y;
@@ -262,7 +265,9 @@ export function attachRuntimeInput(
     },
     clearHover() {
       pointerKnown = false;
-      publishHover(null);
+      if (options.view()) {
+        publishHover(null);
+      }
     },
   });
 
@@ -313,8 +318,12 @@ export function attachRuntimeInput(
         }
       }
     },
-    reset() {
+    reset(clearPointer = false) {
       generation++;
+      if (clearPointer) {
+        pointerKnown = false;
+        hoverDeferred = false;
+      }
       taps.length = 0;
       proposed = undefined;
       navigation.reset();

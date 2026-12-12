@@ -63,9 +63,13 @@ const invalid: [string, unknown][] = [
   ],
   [
     'cycle',
-    { containers: [root, { id: 'x', parentId: 'y' }, { id: 'y', parentId: 'x' }], landmarks: [] },
+    {
+      containers: [root, { id: 'x', parentId: 'y' }, { id: 'y', parentId: 'x' }],
+      landmarks: [],
+      edges: [],
+    },
   ],
-  ['parent', { containers: [{ ...root, parentId: 'missing' }], landmarks: [] }],
+  ['parent', { containers: [{ ...root, parentId: 'missing' }], landmarks: [], edges: [] }],
   ['container.id', { containers: [root, root] }],
   ['ID', { nodes: [{ ...node, id: '' }] }],
   ['entity ID', { nodes: [{ ...node, id: 'r' }] }],
@@ -115,7 +119,7 @@ it('reports the offending field without coercing malformed input from JavaScript
   const value = { toString: null };
   const invalidFields: [string, unknown][] = [
     ['container.id', { containers: [{ ...root, id: value }] }],
-    ['parent', { containers: [{ ...root, parentId: value }], landmarks: [] }],
+    ['parent', { containers: [{ ...root, parentId: value }], landmarks: [], edges: [] }],
     ['id', { nodes: [{ ...node, id: value }] }],
     ['spanU', { nodes: [{ ...node, footprint: [value, 1] }] }],
     ['port', { nodes: [{ ...node, ports: [{ ...port, z: value }] }] }],

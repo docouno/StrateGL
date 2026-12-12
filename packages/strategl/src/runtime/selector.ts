@@ -1,7 +1,7 @@
 import type { TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
-import type { SummaryModel, SummaryRegion } from '../layout/summary.js';
+import type { SummaryHierarchy, SummaryRegion } from '../layout/summary.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { contains, intersects, reserveMargin, visibleContent, visibleRank } from './visibility.js';
 
@@ -128,7 +128,7 @@ function byKey(a: SummaryRegion, b: SummaryRegion): number {
 // budget change temporarily prevents reaching the chosen terminal part.
 function focusRegion(
   index: TargetIndex,
-  model: SummaryModel,
+  model: SummaryHierarchy,
   camera: ViewportCamera,
   focus: Focus,
   previous?: Selection,
@@ -139,7 +139,7 @@ function focusRegion(
   }
   const rank = slot - index.containerCount;
   if (rank >= 0) {
-    return visibleRank(index, camera, rank, 0) ? model.regionByRank[rank]! : -1;
+    return visibleRank(index, camera, index.peak?.rank ?? rank) ? model.regionByRank[rank]! : -1;
   }
   const { regions } = model;
   const primary = model.regionByFragment[index.primaryFragments[slot]!]!;
@@ -271,7 +271,7 @@ export interface Selector {
   ): Selection;
 }
 
-export function createSelector(index: TargetIndex, model: SummaryModel): Selector {
+export function createSelector(index: TargetIndex, model: SummaryHierarchy): Selector {
   const { root, regions } = model;
   const size = regions.length;
   const a = buffer(size);
@@ -383,9 +383,10 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
       return result;
     }
     prices.accept?.(root);
-    // A distant overview has no candidate to reserve space for. Avoid
-    // pricing every summary page a second time at the wider margin.
+    // The first delivery has the final extent but no replacement pages.
+    // A distant or unexpandable root has no candidate to reserve space for.
     if (
+      (!regions[root]!.children.length && !regions[root]!.rows.length) ||
       !reaches(
         camera.cellPitchCss(regions[root]!.extent),
         summaryThreshold(previous?.openOrder[root]),

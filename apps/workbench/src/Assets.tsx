@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import type { AssemblyRole, Engine, SpecimenPreview, ViewMode } from 'strategl';
-import type { PlacedScene } from 'strategl/layout';
+import type { LayoutGraph, PlacedScene } from 'strategl/layout';
 import { observePreviews } from './observations.js';
 import { specimenTargets } from './scenes.js';
 import type { Settings } from './settings.js';
@@ -8,7 +8,7 @@ import './assets.css';
 
 interface AssetsProps {
   engine: Engine;
-  scene: PlacedScene;
+  scene: PlacedScene | LayoutGraph;
   surface: HTMLElement;
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;

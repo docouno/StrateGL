@@ -66,9 +66,17 @@ export {
   type Engine,
   type EngineInteraction,
   type EngineOptions,
+  type GraphOptions,
   type EngineStats,
   type ReducedMotion,
   type SceneOptions,
 } from './runtime/engine.js';
 export type { CssRect, DebugFlags, SpecimenPreview } from './runtime/previews.js';
 export type { LodTransition } from './render/lod-pass.js';
+export type {
+  GraphInstallation,
+  GraphSnapshot,
+  GraphSource,
+  GraphState,
+  GraphVersion,
+} from './progressive/source.js';

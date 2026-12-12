@@ -1,0 +1,93 @@
+import { defineConfig } from 'tsdown';
+
+// Only the probe bundle suspends the producer. Keep the two continuations
+// at their real delivery boundaries, after ownership has changed hands.
+function inject(code, pattern, replacement) {
+  const result = code.replace(pattern, replacement);
+  if (result === code) {
+    throw new Error('Opening probe cannot find ' + pattern);
+  }
+  return result;
+}
+
+export default defineConfig({
+  entry: ['../src/index.ts', '../src/layout.ts', '../src/worker.ts', '../src/layout-worker.mts'],
+  outDir: '/probe/bundle',
+  platform: 'browser',
+  target: 'es2023',
+  outExtensions: () => ({ js: '.mjs' }),
+  dts: false,
+  clean: true,
+  plugins: [
+    {
+      name: 'observe-opening',
+      transform(code, id) {
+        if (id.endsWith('/layout/overview-index.ts') || id.endsWith('/layout/spatial-index.ts')) {
+          return inject(
+            code,
+            /export function\*? build(?:OverviewIndex|SpatialIndexSteps)\([^)]*\)[^{]*\{/,
+            '$& globalThis.opening?.countTree();',
+          );
+        }
+        if (id.endsWith('/render/webgl2.ts')) {
+          return inject(
+            code,
+            'storeChunk(id, { ...data, preview: false });',
+            'globalThis.opening.register(id, data.source); $&',
+          );
+        }
+        if (id.endsWith('/runtime/engine.ts')) {
+          return inject(
+            code,
+            'previews!.commit();',
+            'globalThis.opening.submit(submission.chunks); $&',
+          );
+        }
+        if (id.endsWith('/layout/layout-graph.ts')) {
+          return inject(
+            code,
+            /export function\* finishLayout\([^{]*\{/,
+            '$& globalThis.opening?.finish();',
+          );
+        }
+        if (id.endsWith('/progressive/delivery.ts')) {
+          return inject(code, 'yield overview;', 'globalThis.opening.plan(plan); yield overview;');
+        }
+        if (id.endsWith('/worker/install.ts')) {
+          code = inject(code, 'installed = true;', '$& globalThis.opening = createProbe(true);');
+          code = inject(code, '(event: MessageEvent<Job>)', 'async $&');
+          return (
+            "import {createProbe} from '../../opening/probe.mjs';\n" +
+            inject(
+              code,
+              /scope\.postMessage\(\{ \.\.\.context, delivery \},\s*transferList\(delivery\)\);/,
+              'globalThis.opening.send(scope, { ...context, delivery }, transferList(delivery)); if (delivery.phase === "overview") await globalThis.opening.wait();',
+            )
+          );
+        }
+        if (id.endsWith('/src/worker.ts')) {
+          code = inject(
+            code,
+            'worker.postMessage(job, transfers.slice());',
+            'globalThis.opening.send(worker, job, transfers);',
+          );
+          code = inject(
+            code,
+            'function local(edges: GraphEdges): void {',
+            '$& globalThis.opening.local(edges);',
+          );
+          code = inject(
+            code,
+            'function accept(result: GraphDelivery): void {',
+            '$& globalThis.opening.capture(result);',
+          );
+          return inject(
+            code,
+            /if \(result.phase === 'overview' && !signal\.aborted\) \{\s*runSteps\(next\(\), publish, fail, signal\);/,
+            "if (result.phase === 'overview' && !signal.aborted) { globalThis.opening.wait().then(() => runSteps(next(), publish, fail, signal));",
+          );
+        }
+      },
+    },
+  ],
+});

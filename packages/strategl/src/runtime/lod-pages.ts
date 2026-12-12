@@ -9,8 +9,8 @@ import {
   treeNodeCount,
 } from '../layout/packed-tree.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
-import type { SummaryModel } from '../layout/summary.js';
-import type { RenderFrame } from '../render/backend.js';
+import type { SummaryHierarchy } from '../layout/summary.js';
+import type { RenderChunk, RenderFrame } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { DetailBlend, OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { ViewportCamera } from '../viewport/camera.js';
@@ -46,12 +46,36 @@ export interface LodPages {
 
 /** Every page has a single activation condition. Shared summary pages occur
  * only on ancestor paths, so they cannot coexist in a complete cut. */
-export function createLodPages(model: SummaryModel, budget: number) {
+export function createLodPages(
+  model: SummaryHierarchy,
+  budget: number,
+  register: (id: string, page: RenderChunk) => void,
+) {
   const ground = model.regions.map((): GroundPage[] => []);
   const detail = model.regions.map((): DetailPage[] => []);
   return {
-    addGround(part: number, page: GroundPage): void {
-      ground[part]!.push(page);
+    addGround(
+      part: number,
+      id: string,
+      chunk: number,
+      origin: Float64Array,
+      bounds: Bounds,
+      page: RenderChunk,
+    ): void {
+      const guides = page.polylines!.filter((line) => line.color === 'hairline');
+      const grid = guides.length ? id + ':grid' : undefined;
+      if (grid) {
+        register(grid, {
+          originU: page.originU,
+          originV: page.originV,
+          geometryRevision: page.geometryRevision,
+          polylines: guides,
+        });
+      }
+      // Each grid ground page owns a single clipped fragment and no routes.
+      const polylines = page.polylines!.filter((line) => line.color !== 'hairline');
+      ground[part]!.push({ id, bounds, grid, chunk, origin, perimeter: polylines[0]?.segments });
+      register(id, { ...page, polylines });
     },
     addDetail(
       chunk: Chunk,
@@ -140,6 +164,7 @@ export function createLodFrame(
   camera: ViewportCamera,
   highlights: RuntimeHighlights,
   interaction: Pick<InteractionPresentation, 'intent' | 'focusOrigin' | 'selected'>,
+  fromOverview = false,
 ) {
   const { summary, ground, detail, budget } = pages;
   const { model } = summary.overview;
@@ -148,6 +173,13 @@ export function createLodFrame(
   const views = createRegionView(index, summary.overview);
   const blocks: string[] = [];
   const transition = createDetailTransition(index, model);
+  if (fromOverview) {
+    // Rebind the successful summary by its identity in the new model.
+    // Neither target slots nor part ordinals survive the handoff.
+    const level = new Uint8Array(regions.length);
+    level[model.root] = SUMMARY;
+    transition.commit({ level, active: [model.root], requiredInstances: null }, undefined);
+  }
   const mainGrid: string[] = [];
   const otherGrid: string[] = [];
   const otherParts: number[] = [];
@@ -178,11 +210,12 @@ export function createLodFrame(
       origin = id;
       const slot = id === null ? undefined : index.slots.get(id);
       if (slot !== undefined) {
-        rank = slot - index.containerCount;
+        const row = slot - index.containerCount;
+        rank = row < 0 ? -1 : (index.peak?.rank ?? row);
         let part =
           rank < 0
             ? model.regionByFragment[index.primaryFragments[slot]!]!
-            : model.regionByRank[rank]!;
+            : model.regionByRank[row]!;
         next[part] = -1;
         while (part !== model.root) {
           const parent = regions[part]!.parent;

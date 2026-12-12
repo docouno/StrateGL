@@ -1,5 +1,5 @@
 import type { Container, LayoutGraph } from 'strategl/layout';
-import type { ScenePreset } from './settings.js';
+import type { PlacedPreset } from './settings.js';
 
 type GraphNode = LayoutGraph['nodes'][number];
 
@@ -97,11 +97,13 @@ interface LodPreset {
   maxInstances: number;
 }
 
+export const flatPreset: LodPreset = { graph: flat, maxInstances: 32_000 };
+
 // The two tight budgets expose competition between siblings and within a single large leaf.
-export const lodPresets: Partial<Record<ScenePreset, LodPreset>> = {
+export const lodPresets: Partial<Record<PlacedPreset, LodPreset>> = {
   'spatial-summaries': { graph: summaries, maxInstances: 48_000 },
   'lod-regions': { graph: neighbors, maxInstances: 154 },
   'lod-uneven': { graph: uneven, maxInstances: 48_000 },
   'lod-deep': { graph: deep, maxInstances: 48_000 },
-  'lod-flat-100k': { graph: flat, maxInstances: 32_000 },
+  'lod-flat-100k': flatPreset,
 };

@@ -1,6 +1,7 @@
 import type {
   Engine,
   EngineStats,
+  GraphState,
   PlacedScene,
   RenderBackendState,
   ScreenPoint,
@@ -12,7 +13,12 @@ import type { ScenePreset } from './settings.js';
 
 export type WorkbenchObservation =
   | { type: 'selection'; event: SelectionChangeEvent }
-  | { type: 'mount'; readStats: () => EngineStats }
+  | { type: 'mount'; readStats: () => EngineStats; readTarget: Engine['interaction']['getTarget'] }
+  | {
+      type: 'graph';
+      stage: GraphState['stage'];
+      execution: Exclude<GraphState, { stage: 'revoked' }>['execution'] | null;
+    }
   | {
       type: 'scene';
       preset: ScenePreset;

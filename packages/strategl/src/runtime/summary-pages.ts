@@ -1,9 +1,14 @@
 import type { PressGeometry } from '../interaction/pick.js';
-import { buildOverviewIndex, type OverviewIndex } from '../layout/overview-index.js';
-import type { SummaryModel, SummaryPeak, SummaryRegion } from '../layout/summary.js';
+import type { OverviewIndex } from '../layout/overview-index.js';
+import type {
+  SummaryHierarchy,
+  SummaryModel,
+  SummaryPeak,
+  SummaryRegion,
+} from '../layout/summary.js';
 import type { RenderChunk } from '../render/backend.js';
 import type { ViewMode } from '../viewport/geometry.js';
-import { coarseSilhouette, resolveAssemblyRender } from '../world/compile.js';
+import { coarseSilhouette } from '../world/compile.js';
 import type { AssemblySilhouette, CompiledWorldPack } from '../world/types.js';
 import {
   diffPage,
@@ -20,7 +25,7 @@ import { prepareBlocks, type BlockPage } from './summary-blocks.js';
 export { summaryTemplates } from './summary-blocks.js';
 
 export interface Overview {
-  readonly model: SummaryModel;
+  readonly model: SummaryHierarchy;
   readonly index: OverviewIndex;
   readonly silhouettes: readonly (AssemblySilhouette | null)[];
 }
@@ -65,27 +70,32 @@ export interface SummaryPages {
   };
 }
 
-export function prepareSummaryPages(
-  model: SummaryModel,
+export function* prepareSummaryPages(
+  model: SummaryHierarchy,
   world: CompiledWorldPack,
-  geometryRevision: number,
+  index: OverviewIndex,
   namespace: string,
-  objects: ReadonlyMap<string, ObjectEntry>,
+  resolve: (peak: SummaryPeak) => AssemblyRender,
   register: (id: string, chunk: RenderChunk) => void,
-): SummaryPages {
+  preparePatch?: SummaryModel['preparePatch'],
+): Generator<void, SummaryPages> {
   const { regions } = model;
-  const index = buildOverviewIndex(regions, geometryRevision);
+  const { geometryRevision } = index;
   const silhouettes: (AssemblySilhouette | null)[] = [];
   const prefix = namespace + ':region:';
-  const blocks = prepareBlocks(
+  const blocks = yield* prepareBlocks(
     regions,
     world.atlas.materials[0]!.id,
     geometryRevision,
     prefix,
     register,
+    !!preparePatch,
   );
   const peaks: (PeakPages | null)[] = [];
   for (const [i, region] of regions.entries()) {
+    if (i % 64 === 0) {
+      yield;
+    }
     if (!region.peak) {
       peaks.push(null);
       silhouettes.push(null);
@@ -98,7 +108,7 @@ export function prepareSummaryPages(
       continue;
     }
     const { u, v } = region.fragment;
-    const data = resolveAssemblyRender(world, objects.get(region.peak.id)!.request);
+    const data = resolve(region.peak);
     const pair = peakPages(prefix + i, region, region.peak, data);
     // A patch can promote any member. Cell heights cover all candidates
     // and exclude the ports included in the region's visibility bounds.
@@ -127,7 +137,7 @@ export function prepareSummaryPages(
     },
     prepareEdit(target, resolved, updates) {
       const id = target.record.id;
-      const patch = model.preparePatch(id, resolved.actualHeight);
+      const patch = preparePatch!(id, resolved.actualHeight);
       const first = updates.length;
       const changes: SummaryPageChange[] = [];
       const nextShapes = new Map<PeakPages, AssemblySilhouette>();
@@ -140,8 +150,7 @@ export function prepareSummaryPages(
           changes.push({ regionIndex });
         }
         if ((peak.id !== current.id || peak.id === id) && !nextShapes.has(pair)) {
-          const data =
-            peak.id === id ? resolved : resolveAssemblyRender(world, objects.get(peak.id)!.request);
+          const data = peak.id === id ? resolved : resolve(peak);
           const next = peakPages(prefix, pair.owner, peak, data);
           diffPage(updates, pair.isometric, next.isometric, 'coarse');
           diffPage(updates, pair.plan, next.plan, 'plan');

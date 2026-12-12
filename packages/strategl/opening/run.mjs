@@ -1,0 +1,282 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { chromium } from '@playwright/test';
+import { reference } from './oracle.mjs';
+
+const root = await import('/probe/bundle/index.mjs');
+const { layoutGraph } = await import('/probe/bundle/layout.mjs');
+await import('/probe/bundle/worker.mjs');
+const world = root.compileWorldPack(root.Prisms);
+const fixtures = JSON.parse(await readFile('/inputs/manifest.json', 'utf8'));
+const filter = new RegExp(process.env.OPENING_CASES ?? '');
+const scripts = new Map();
+for (const name of await readdir('/probe/bundle')) {
+  scripts.set(name, await readFile('/probe/bundle/' + name));
+}
+for (const name of ['browser.mjs', 'probe.mjs']) {
+  scripts.set(name, await readFile(new URL(name, import.meta.url)));
+}
+scripts.set(
+  'custom.mjs',
+  'import { installLayoutWorker } from "./worker.mjs"; installLayoutWorker();',
+);
+const cases = [];
+const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader'] });
+const viewport = { width: 1280, height: 720 };
+
+async function run(input, version, mode, path, expected) {
+  const page = await browser.newPage({ viewport, deviceScaleFactor: path === 'custom' ? 2 : 1 });
+  const errors = [];
+  const workers = [];
+  page.on('pageerror', (error) => {
+    errors.push(error.message);
+    console.error(error);
+  });
+  page.on('worker', (worker) => workers.push(new URL(worker.url()).pathname));
+  await page.route('https://opening.test/**', (route) => {
+    const file = new URL(route.request().url()).pathname.slice(1);
+    if (!file) {
+      return route.fulfill({
+        contentType: 'text/html',
+        body: '<!doctype html><style>body,html{width:100%;height:100%;margin:0}</style>',
+      });
+    }
+    if (file === 'input.json') {
+      return route.fulfill({ contentType: 'application/json', body: input });
+    }
+    if (!scripts.has(file)) {
+      return route.abort();
+    }
+    return route.fulfill({ contentType: 'text/javascript', body: scripts.get(file) });
+  });
+  async function wait(stage) {
+    await page.waitForFunction(
+      (wanted) => {
+        const current = globalThis.states.at(-1)?.stage;
+        if (current === 'failed') {
+          throw new Error(globalThis.states.at(-1).reason);
+        }
+        return current === wanted && globalThis.engine.getStats().idle;
+      },
+      stage,
+      { timeout: 55_000 },
+    );
+    return page.evaluate(() => globalThis.check());
+  }
+  try {
+    await page.goto('https://opening.test/');
+    await page.evaluate(
+      async (args) => (await import('/browser.mjs')).open(...args),
+      [path, version, mode],
+    );
+    const initial = await wait('overview');
+    assert.equal(initial.states.at(-1).execution, path === 'main' ? 'main' : 'worker');
+    assert.deepEqual(
+      workers,
+      path === 'main' ? [] : [path === 'worker' ? '/layout-worker.mjs' : '/custom.mjs'],
+    );
+    assert.equal(initial.stats.dpr, path === 'custom' ? 2 : 1);
+    assert.equal(initial.stats.detail, 'summary');
+    assert.equal(initial.stats.viewMode, mode);
+    assert.equal(initial.stats.requiredInstances, null);
+    const { winner, id } = expected.root;
+    assert.equal(initial.peak.id, winner.id);
+    assert.equal(initial.peak.address, null);
+    assert.equal(initial.root.id, id);
+    assert.equal(initial.hidden, null);
+    assert.equal(
+      await page.evaluate(() => {
+        const { peak } = globalThis.opening.deliveries.overview.root;
+        return globalThis.engine.flyToEntity(peak.id === 'n0' ? 'n1' : 'n0');
+      }),
+      false,
+    );
+    assert.equal(initial.log.held, true);
+    assert.equal(initial.log.resumed, undefined);
+    const { members, slots, worker, trees } = initial.log.plan;
+    assert.ok(members > 1 && members === slots);
+    assert.equal(worker, path !== 'main');
+    assert.equal(trees, 1);
+    const early = await page.evaluate(() => globalThis.inspect());
+    assert.deepEqual(early.root, expected.root);
+    const coverage = await page.evaluate(
+      async (mode) => (await import('/browser.mjs')).coverage(mode),
+      mode,
+    );
+    assert.equal(coverage.supports, expected.root.count);
+
+    // Probe a hidden member on the opposite side, then navigate to the winner.
+    const point = await page.evaluate(() => {
+      const { root } = globalThis.opening.deliveries.overview;
+      const { u, v, spanU } = root.fragment;
+      const cells = root.peak.u < u + spanU / 2 ? [...root.cells].reverse() : root.cells;
+      const { runs } = cells.find((cell) => cell.count && cell.peakOffset === -1);
+      return globalThis.point(u + runs[0] + 0.5, v + runs[1] + 0.5);
+    });
+    await page.mouse.click(point.x, point.y);
+    const region = await wait('overview');
+    assert.deepEqual(region.selection, [id]);
+    assert.equal(region.hover, id);
+    await page.getByRole('application').focus();
+    await page.keyboard.press('End');
+    await page.keyboard.press('Enter');
+    const key = await wait('overview');
+    assert.equal(key.focus, winner.id);
+    assert.ok(key.active.includes(winner.id));
+    assert.deepEqual(key.selection, [winner.id]);
+    await page.keyboard.press('Home');
+    await page.keyboard.press('Enter');
+    assert.equal((await wait('overview')).focus, id);
+    await page.evaluate(
+      ({ winner, mode }) => {
+        const lift = mode === 'plan' ? 0 : winner.height * Math.sqrt(1.5);
+        const { engine } = globalThis;
+        engine.flyTo(
+          {
+            centerU: winner.u + winner.spanU / 2 - lift,
+            centerV: winner.v + winner.spanV / 2 - lift,
+            zoom: mode === 'plan' ? 10 : 20,
+          },
+          0,
+        );
+        engine.zoomAt(640, 360, 3);
+        engine.panBy(12, 8);
+      },
+      { winner, mode },
+    );
+    await wait('overview');
+    await page.mouse.click(652, 368);
+    await page.keyboard.press('End');
+    const moved = await wait('overview');
+    assert.equal(moved.peak.id, winner.id);
+    assert.equal(moved.focus, winner.id);
+    assert.equal(moved.hover, winner.id);
+    assert.deepEqual(moved.selection, [winner.id]);
+    assert.deepEqual(moved.events, [
+      ['pointer', id],
+      ['keyboard', winner.id],
+      ['keyboard', id],
+      ['pointer', winner.id],
+    ]);
+    assert.equal(moved.log.resumed, undefined);
+    const pixel = await topPixel(page);
+    await page.evaluate(() => globalThis.opening.release());
+    const final = await wait('ready');
+    assert.deepEqual(final.pose, moved.pose);
+    assert.equal(final.focus, winner.id);
+    assert.deepEqual(final.peak.bounds, moved.peak.bounds);
+    assert.deepEqual(final.selection, [winner.id]);
+    assert.ok(final.peak.address);
+    assert.deepEqual(final.events, moved.events);
+    assert.equal(final.log.resumed, true);
+    assert.equal(final.trees, worker ? 0 : 3);
+    if (worker) {
+      assert.equal(final.log.complete.trees, 3);
+      for (const stage of ['input', 'overview', 'complete']) {
+        const { transferred, detached, transfers, copied } = final.log[stage];
+        assert.ok(transferred > 0 && detached === transfers, stage);
+        if (stage !== 'input') {
+          assert.equal(copied, 0);
+        }
+      }
+    }
+    for (const state of final.states) {
+      assert.ok(state.same);
+      assert.deepEqual(state.key, version);
+    }
+    await page.evaluate(() =>
+      globalThis.engine.fitBounds(globalThis.opening.deliveries.overview.root.bounds, {
+        paddingCss: 8,
+        durationMs: 0,
+      }),
+    );
+    const returned = await wait('ready');
+    assert.deepEqual(returned.pose, initial.pose);
+    assert.deepEqual(await page.evaluate(() => globalThis.inspect()), expected);
+    assert.deepEqual(errors, []);
+    return {
+      version,
+      mode,
+      path,
+      dpr: initial.stats.dpr,
+      viewport,
+      pose: initial.pose,
+      expected,
+      coverage,
+      pixel,
+      overviewRows: initial.stats.submittedInstances,
+      focusedRows: final.stats.submittedInstances,
+      execution: final.states.at(-1).execution,
+      clientIndexBuilds: final.trees,
+      ...final.log,
+    };
+  } finally {
+    await page
+      .evaluate(() => {
+        globalThis.opening?.release();
+        globalThis.engine?.dispose();
+      })
+      .catch(() => {});
+    await page.close();
+  }
+}
+
+// Decode a small compositor screenshot independently of CPU picking.
+async function topPixel(page) {
+  const png = await page.screenshot({ clip: { x: 650, y: 366, width: 4, height: 4 } });
+  const rgb = await page.evaluate(async (encoded) => {
+    const file = new Blob([Uint8Array.fromBase64(encoded)], { type: 'image/png' });
+    const bitmap = await globalThis.createImageBitmap(file);
+    const ctx = new globalThis.OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+    ctx.drawImage(bitmap, 0, 0);
+    const pixel = ctx.getImageData(bitmap.width / 2, bitmap.height / 2, 1, 1).data;
+    bitmap.close();
+    return Array.from(pixel).slice(0, 3);
+  }, png.toString('base64'));
+  assert.ok(Math.max(...rgb) > 60, 'Expected a visible peak above the dark field');
+  return rgb;
+}
+
+try {
+  for (const fixture of fixtures) {
+    const name = fixture.file.replace(/\.json$/, '');
+    let input;
+    let expected;
+    for (const mode of ['plan', 'isometric']) {
+      for (const path of ['worker', 'custom', 'main']) {
+        const key = [name, mode, path].join('/');
+        if (!filter.test(key)) {
+          continue;
+        }
+        console.log('Opening', key);
+        if (!expected) {
+          input = await readFile('/inputs/' + fixture.file);
+          assert.equal(createHash('sha256').update(input).digest('hex'), fixture.sha256);
+          expected = reference(layoutGraph(JSON.parse(input)), world);
+        }
+        const version = {
+          source: name,
+          view: 'root',
+          data: fixture.sha256,
+          access: 'all',
+          layout: 'prisms',
+        };
+        const report = await run(input, version, mode, path, expected);
+        cases.push(report);
+        await writeFile('/probe/report.json', JSON.stringify(cases, null, 2));
+        console.log(
+          'Passed',
+          key,
+          report.overviewRows,
+          'rows,',
+          report.plan.members,
+          'pending IDs',
+        );
+      }
+    }
+  }
+  assert.ok(cases.length, 'No matching opening cases');
+} finally {
+  await browser.close();
+}

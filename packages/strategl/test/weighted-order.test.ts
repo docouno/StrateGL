@@ -1,7 +1,9 @@
 import { expect, it } from 'vitest';
 import { layoutGraph, packScene, type Edge, type LayoutGraph } from '../src/layout.js';
 import { prepareGraph } from '../src/layout/graph.js';
-import { weightedOrder } from '../src/layout/weighted-order.js';
+import { encodeEdges } from '../src/layout/edges.js';
+import { drain } from '../src/layout/steps.js';
+import { localLinks, weightedOrder } from '../src/layout/weighted-order.js';
 
 type Link = readonly [from: number, to: number, weight?: number];
 
@@ -20,65 +22,39 @@ function leaf(n: number, links: Link[]): LayoutGraph {
   };
 }
 
-// Slow reference for small inputs. Rebuild every prefix cut from the original edges.
+// Slow independent reference: sum all original edges for each remaining
+// candidate. The lowest unused rank starts a new path when none is linked.
 function reference(ids: number[], links: Link[]): number[] {
-  if (ids.length <= 8) {
-    return ids;
-  }
-  const local = links.filter(
-    ([a, b, w]) => w !== 0 && a !== b && ids.includes(a) && ids.includes(b),
-  );
-  const queue = new Set<number>();
-  for (const id of ids) {
-    if (queue.has(id)) {
-      continue;
-    }
-    const component = [id];
-    queue.add(id);
-    for (const x of component) {
-      for (const [a, b] of local) {
-        if (x !== a && x !== b) {
-          continue;
-        }
-        const next = x === a ? b : a;
-        if (!queue.has(next)) {
-          component.push(next);
-          queue.add(next);
+  const available = new Set(ids);
+  const walk: number[] = [];
+  while (available.size) {
+    const current = walk.at(-1);
+    let next = -1;
+    let best = -1;
+    for (const candidate of available) {
+      let total = 0;
+      for (const [a, b, w = 1] of links) {
+        if ((a === current && b === candidate) || (a === candidate && b === current)) {
+          total += w;
         }
       }
-    }
-  }
-  const bfs = [...queue];
-  let best = Infinity;
-  let split = Math.floor(ids.length / 2);
-  for (let k = Math.ceil(ids.length / 3); k <= Math.floor((2 * ids.length) / 3); k++) {
-    const prefix = new Set(bfs.slice(0, k));
-    let cut = 0,
-      left = 0,
-      right = 0;
-    for (const [a, b, w = 1] of local) {
-      if (prefix.has(a) !== prefix.has(b)) {
-        cut += w;
-      }
-      for (const x of [a, b]) {
-        if (prefix.has(x)) {
-          left += w;
-        } else {
-          right += w;
-        }
+      if (total > best) {
+        next = candidate;
+        best = total;
       }
     }
-    const score = cut / Math.min(left, right);
-    if (score < best) {
-      best = score;
-      split = k;
-    }
+    walk.push(next);
+    available.delete(next);
   }
-  return [...reference(bfs.slice(0, split), local), ...reference(bfs.slice(split), local)];
+  return walk;
 }
 
 function order(graph: LayoutGraph): number[] {
-  return weightedOrder(prepareGraph(graph).order[0]!.items).map((item) => Number(item.id));
+  const edges = drain(encodeEdges(graph));
+  const { order, owners } = drain(prepareGraph({ ...graph, edges }));
+  drain(weightedOrder(order, drain(localLinks(owners, edges))));
+  const rows = [...graph.nodes, ...graph.landmarks];
+  return order[0]!.members.map((rank) => Number(rows[rank]!.id));
 }
 
 function fork(weak: number): LayoutGraph {
@@ -92,15 +68,30 @@ function fork(weak: number): LayoutGraph {
   );
 }
 
-it('moves the first split from 6 to 8 when only weights change', () => {
-  const a = fork(6),
-    b = fork(8);
-  expect(order(a)).toEqual([0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 7, 9, 11, 13, 15]);
-  expect(order(b)).toEqual(b.nodes.map((_, i) => i));
-  expect(order(a)).not.toEqual(order({ ...a, edges: a.edges.map((e) => ({ ...e, weight: 1 })) }));
+it('combines parallel links in both directions and breaks ties by source rank', () => {
+  expect(
+    order(
+      leaf(5, [
+        [0, 2, 1.5],
+        [1, 0, 1],
+        [0, 1, 1],
+        [2, 0, 0.5],
+      ]),
+    ),
+  ).toEqual([0, 1, 2, 3, 4]);
+  expect(
+    order(
+      leaf(5, [
+        [0, 2, 1.5],
+        [1, 0, 1],
+        [0, 1, 1],
+        [2, 0, 0.75],
+      ]),
+    ),
+  ).toEqual([0, 2, 1, 3, 4]);
 });
 
-it.each([8, 9, 16, 25, 37, 66])('matches exhaustive cuts on %i vertices', (n) => {
+it.each([8, 9, 16, 25, 37, 66])('matches exhaustive candidate scoring on %i vertices', (n) => {
   const ids = Array.from({ length: n }, (_, i) => i);
   const links: Link[] = [
     [0, n - 1, 512.25],
@@ -133,7 +124,7 @@ it.each([8, 9, 16, 25, 37, 66])('matches exhaustive cuts on %i vertices', (n) =>
   }
 });
 
-it('ignores external, container, self and zero links even during BFS', () => {
+it('ignores external, container, self and zero links during traversal and slot assignment', () => {
   const base = fork(6);
   const extra: Edge[] = ['root', 'outside', '0', '15'].map((entityId, i) => ({
     id: 'extra' + i,
@@ -166,51 +157,50 @@ it.each([2, 10])('rejects overflow on %i vertices', (n) => {
 });
 
 it('changes physical slots by weight alone without reordering any table', () => {
-  const a = fork(6),
-    b = fork(8);
+  const a = leaf(7, [
+    [0, 1, 3],
+    [0, 6, 2],
+    [0, 2, 1],
+  ]);
+  const b = leaf(7, [
+    [0, 1, 1],
+    [0, 6, 2],
+    [0, 2, 1],
+  ]);
   const first = layoutGraph(a),
     second = layoutGraph(b);
   expect(layoutGraph(a)).toEqual(first);
   expect(first.leaves).toEqual(second.leaves);
   expect(first.leaves[0]).toMatchObject({
-    spanU: 11,
-    spanV: 9,
-    grid: { columns: 5, rows: 4, occupied: 16 },
+    spanU: 7,
+    spanV: 7,
+    grid: { columns: 3, rows: 3, occupied: 7 },
   });
-  for (const [input, layout, u, v, distance] of [
-    [a, first, 3, 5, 8],
-    [b, second, 5, 3, 4],
+  for (const [input, layout, neighbor] of [
+    [a, first, 1],
+    [b, second, 6],
   ] as const) {
     const { placements, edges, nodes } = layout.scene;
     expect(nodes).toEqual(input.nodes);
     expect(edges).toEqual(input.edges);
     expect(packScene(layout.scene).edges).toEqual(input.edges);
     expect(placements.map((p) => p.entityId)).toEqual(nodes.map((n) => n.id));
-    const five = placements.find((p) => p.entityId === '5')!;
-    const seven = placements.find((p) => p.entityId === '7')!;
-    expect(five).toMatchObject({ u: 9, v: 3 });
-    expect(seven).toMatchObject({ u, v });
-    expect(Math.abs(five.u - seven.u) + Math.abs(five.v - seven.v)).toBe(distance);
+    expect(placements[0]).toMatchObject({ u: 1, v: 1 });
+    expect(placements[neighbor]).toMatchObject({ u: 3, v: 1 });
   }
 });
 
-it('keeps the first empty cut after a component of decimal-weight edges', () => {
+it('starts a new walk after decimal-weight edges without carrying residual scores', () => {
   const links: Link[] = [
     ...Array.from({ length: 9 }, (_, i): Link => [0, i + 1, 0.1]),
     [10, 11, 2],
     ...Array.from({ length: 13 }, (_, i): Link => [Math.max(12, i + 11), i + 13, 1]),
   ];
   const graph = leaf(26, links);
-  // Both k=10 and k=12 cut no edges. The earlier cut leaves the next two
-  // components together for the next sweep and changes the slot of node 18.
   const expected = reference(
     graph.nodes.map((_, i) => i),
     links,
   );
-  expect(expected.indexOf(18)).toBe(22);
   expect(order(graph)).toEqual(expected);
-  expect(layoutGraph(graph).scene.placements.find((p) => p.entityId === '18')).toMatchObject({
-    u: 3,
-    v: 7,
-  });
+  expect(expected.slice(10, 14)).toEqual([10, 11, 12, 13]);
 });

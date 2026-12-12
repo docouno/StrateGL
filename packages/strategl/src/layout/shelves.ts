@@ -1,6 +1,5 @@
-import type { Box, Group, Item } from './graph.js';
+import type { Box, Group, PreparedGraph, Site } from './graph.js';
 import type { LayoutOptions } from './model.js';
-import { weightedOrder } from './weighted-order.js';
 
 export const SLOT_PITCH = 2;
 
@@ -70,17 +69,24 @@ function packChildren(boxes: Box[], gap: number, padding: number): Size {
   };
 }
 
-function packLeaf(
-  items: Item[],
+function* packLeaf(
+  members: number[],
+  { spanU, spanV }: PreparedGraph,
   { minFreeSlots = 1, reserveRatio = 0.1 }: LayoutOptions,
-): NonNullable<Group['leaf']> {
-  const sites: Item[] = [];
-  const units: Item[] = [];
-  for (const item of weightedOrder(items)) {
-    (item.spanU === 1 && item.spanV === 1 ? units : sites).push(item);
+): Generator<void, NonNullable<Group['leaf']>> {
+  const sites: Site[] = [];
+  const units: number[] = [];
+  for (let i = 0; i < members.length; i++) {
+    if (i && i % 4096 === 0) {
+      yield;
+    }
+    const rank = members[i]!;
+    if (spanU[rank] === 1 && spanV[rank] === 1) {
+      units.push(rank);
+    } else {
+      sites.push({ rank, spanU: spanU[rank]!, spanV: spanV[rank]!, u: 0, v: 0 });
+    }
   }
-  const { widest, side } = widthEstimate(sites, 1);
-  const band = shelves(sites, 1, Math.max(widest, Math.ceil(side)), 1);
 
   const occupied = units.length;
   const reserve = Math.max(minFreeSlots, Math.ceil(occupied * reserveRatio));
@@ -88,16 +94,13 @@ function packLeaf(
   const columns = Math.ceil(Math.sqrt(capacity));
   const rows = columns === 0 ? 0 : Math.ceil(capacity / columns);
   safeInteger(rows * columns, 'grid slots');
+  const { widest, side } = widthEstimate(sites, 1);
+  // Fill the width already reserved by unit rows before adding another shelf.
+  const band = shelves(sites, 1, Math.max(widest, Math.ceil(side), SLOT_PITCH * columns - 1), 1);
   const top = band.spanV === 0 ? 1 : band.spanV + SLOT_PITCH;
-  for (let i = 0; i < occupied; i++) {
-    const row = Math.floor(i / columns);
-    const column = i % columns;
-    const item = units[i]!;
-    item.u = 1 + SLOT_PITCH * (row % 2 === 0 ? column : columns - 1 - column);
-    item.v = top + SLOT_PITCH * row;
-  }
-
   return {
+    sites,
+    units,
     u: 0,
     v: 0,
     spanU: safeInteger(2 + Math.max(1, band.spanU, SLOT_PITCH * columns - 1), 'leaf width'),
@@ -106,11 +109,15 @@ function packLeaf(
   };
 }
 
-export function measure(group: Group, options: LayoutOptions): void {
+export function* measure(
+  group: Group,
+  graph: PreparedGraph,
+  options: LayoutOptions,
+): Generator<void> {
   // Sort a private list so the traversal and identity tables retain input order.
   const boxes: Box[] = group.children.slice();
-  if (boxes.length === 0 || group.items.length > 0) {
-    group.leaf = packLeaf(group.items, options);
+  if (boxes.length === 0 || group.members.length > 0) {
+    group.leaf = yield* packLeaf(group.members, graph, options);
     boxes.push(group.leaf);
   }
   const size =

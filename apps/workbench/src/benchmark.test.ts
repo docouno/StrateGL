@@ -260,6 +260,8 @@ async function runSimulatedFrames(
   });
   const engine: Engine = {
     specimens: [],
+    setGraph: vi.fn(),
+    revokeGraph: vi.fn(),
     patchAttribute: vi.fn(),
     setWorldPack: vi.fn(),
     flyTo: vi.fn(),

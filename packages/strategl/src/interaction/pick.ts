@@ -18,7 +18,7 @@ import type { OverviewIndex } from '../layout/overview-index.js';
 import {
   RUN_STRIDE,
   type SummaryCell,
-  type SummaryModel,
+  type SummaryHierarchy,
   type SummaryPeak,
   type SummaryRegion,
   type SummaryShape,
@@ -69,7 +69,8 @@ export type PickResult =
       readonly containerId: string;
       readonly fragmentId: string;
       readonly fragmentIndex: number;
-      readonly address: RowAddress;
+      /** Null while only the promoted object is available. */
+      readonly address: RowAddress | null;
       readonly worldPoint: Readonly<WorldPoint>;
       /** Present for 3D box hits in isometric mode; omitted in plan mode and for flat shapes. */
       readonly face?: PickFace;
@@ -82,7 +83,8 @@ export type PickResult =
       readonly containerId: string;
       readonly fragmentId: string;
       readonly fragmentIndex: number;
-      readonly address: RowAddress;
+      /** Null while only the promoted object is available. */
+      readonly address: RowAddress | null;
       readonly worldPoint: Readonly<WorldPoint>;
       /** Present for 3D box hits in isometric mode; omitted in plan mode and for flat shapes. */
       readonly face?: PickFace;
@@ -112,7 +114,7 @@ export interface PickQuery {
 }
 
 export interface PickOverview {
-  readonly model: SummaryModel;
+  readonly model: SummaryHierarchy;
   readonly index: OverviewIndex;
   readonly level: Uint8Array;
   /** Presented parts in preorder and inclusive ranges of the overview tree. */
@@ -463,7 +465,7 @@ function onGround(fragment: SpatialFragment, scratch: Scratch): boolean {
 function considerGround(
   view: PickOverview,
   owner: number,
-  depths: Uint32Array,
+  depths: Uint32Array | undefined,
   scratch: Scratch,
 ): void {
   const region = view.model.regions[owner]!;
@@ -472,7 +474,7 @@ function considerGround(
   }
   const { fragmentIndex, fragment } = region;
   const previous = scratch.bestGround;
-  if (previous >= 0) {
+  if (previous >= 0 && depths) {
     const depth = depths[fragmentIndex]!;
     const best = depths[previous]!;
     if (depth < best || (depth === best && owner < view.model.regionByFragment[previous]!)) {
@@ -561,7 +563,7 @@ function collectCandidates(
           continue;
         }
         if (tree.refs[2 * index + 1] === 0 && scratch.bestZ === MISS) {
-          considerGround(overview, owner, depths!, scratch);
+          considerGround(overview, owner, depths, scratch);
         }
         if (state !== SUMMARY) {
           continue;
@@ -1239,12 +1241,13 @@ function volumeHit(geometryRevision: number, scratch: Scratch): PickResult {
   const ci = scratch.bestChunk;
   const oi = scratch.bestObject;
   const nodes = scratch.bestNodeCount;
-  const kind = peak ? peak.address.kind : oi < nodes ? 'nodes' : 'landmarks';
-  const row = peak ? peak.address.row : kind === 'nodes' ? oi : oi - nodes;
+  const kind = (peak ? peak.landmarkKind === undefined : oi < nodes) ? 'nodes' : 'landmarks';
   const fragmentIndex = peak ? peak.fragmentIndex : scratch.bestFragmentIndex;
   const fragmentId = peak ? peak.fragmentId : scratch.bestFragment!.fragmentId;
   const entity = peak ?? scratch.bestEntity!;
-  const address = Object.freeze({ chunk: peak ? peak.address.chunk : ci, kind, row });
+  const address = peak
+    ? peak.address && Object.freeze({ ...peak.address })
+    : Object.freeze({ chunk: ci, kind, row: kind === 'nodes' ? oi : oi - nodes });
   const face = scratch.bestFace;
   const hit: PickResult =
     kind === 'nodes'
@@ -1282,7 +1285,11 @@ export function pick(query: PickQuery): PickResult {
 }
 
 export function pickScene(
-  scene: Pick<PickQuery, 'snapshot' | 'index' | 'world'>,
+  scene: {
+    readonly snapshot: SceneSnapshot | undefined;
+    readonly index: SpatialIndex | undefined;
+    readonly world: CompiledWorldPack;
+  },
   camera: CameraView,
   xCss: number,
   yCss: number,
@@ -1293,32 +1300,43 @@ export function pickScene(
 ): PickResult | null {
   const { index, snapshot } = scene;
   const world = press?.world ?? scene.world;
-  const tree = decodeSpatialIndex(index);
-  check(
-    isPlainObject(snapshot),
-    'Snapshot does not match the spatial index or has been transferred',
-  );
-  const { schemaVersion, geometryRevision, chunks, fragments, nodes, landmarks } = snapshot;
-  check(
-    schemaVersion === SNAPSHOT_VERSION &&
-      geometryRevision === tree.geometryRevision &&
-      Array.isArray(chunks) &&
-      chunks.length === tree.chunkCount &&
-      Array.isArray(fragments) &&
-      fragments.length === tree.fragmentCount &&
-      Array.isArray(nodes) &&
-      nodes.length === tree.nodeCount &&
-      Array.isArray(landmarks) &&
-      landmarks.length === tree.entityCount - tree.nodeCount,
-    'Snapshot does not match the spatial index or has been transferred',
-  );
+  const tree = index === undefined ? undefined : decodeSpatialIndex(index);
   let chunk0: Chunk | null = null;
   let origin0: Float64Array<ArrayBuffer> | null = null;
-  if (tree.chunkCount > 0) {
-    const raw = (chunks as readonly Chunk[])[0];
-    origin0 = readValidOrigin(raw);
-    check(origin0 !== null, 'Snapshot does not match the spatial index or has been transferred');
-    chunk0 = raw!;
+  let revision: number;
+  check(
+    !tree || isPlainObject(snapshot),
+    'Snapshot does not match the spatial index or has been transferred',
+  );
+  const chunks = snapshot?.chunks;
+  const fragments = snapshot?.fragments;
+  const nodes = snapshot?.nodes;
+  const landmarks = snapshot?.landmarks;
+  if (tree) {
+    const { schemaVersion, geometryRevision } = snapshot!;
+    check(
+      schemaVersion === SNAPSHOT_VERSION &&
+        geometryRevision === tree.geometryRevision &&
+        Array.isArray(chunks) &&
+        chunks.length === tree.chunkCount &&
+        Array.isArray(fragments) &&
+        fragments.length === tree.fragmentCount &&
+        Array.isArray(nodes) &&
+        nodes.length === tree.nodeCount &&
+        Array.isArray(landmarks) &&
+        landmarks.length === tree.entityCount - tree.nodeCount,
+      'Snapshot does not match the spatial index or has been transferred',
+    );
+    if (tree.chunkCount > 0) {
+      const raw = (chunks as readonly Chunk[])[0];
+      origin0 = readValidOrigin(raw);
+      check(origin0 !== null, 'Snapshot does not match the spatial index or has been transferred');
+      chunk0 = raw!;
+    }
+    revision = tree.geometryRevision;
+  } else {
+    check(snapshot === undefined && overview !== undefined, 'Expected a scene or overview');
+    revision = overview.index.geometryRevision;
   }
   readCameraView(camera, cameraScratch);
   const { mode, centerU, centerV, planZoom, widthCss, heightCss } = cameraScratch;
@@ -1332,7 +1350,9 @@ export function pickScene(
   const resolveWorld: unknown =
     world !== null && typeof world === 'object' ? Reflect.get(world, 'resolve') : undefined;
   check(typeof resolveWorld === 'function', 'Expected a compiled WorldPack');
-  assertIndexAttached(tree);
+  if (tree) {
+    assertIndexAttached(tree);
+  }
   check(
     origin0 === null || hasValidOrigin(origin0),
     'Snapshot does not match the spatial index or has been transferred',
@@ -1343,7 +1363,7 @@ export function pickScene(
     }
     return {
       kind: 'background',
-      geometryRevision: tree.geometryRevision,
+      geometryRevision: revision,
       worldPoint: worldPoint(centerU, centerV, 0),
     };
   }
@@ -1359,39 +1379,43 @@ export function pickScene(
   try {
     scratch.chunk0 = chunk0;
     scratch.origin0 = origin0;
-    scratch.chunks = chunks;
-    scratch.fragments = fragments;
-    scratch.nodes = nodes;
-    scratch.landmarks = landmarks;
+    scratch.chunks = chunks ?? EMPTY_CHUNKS;
+    scratch.fragments = fragments ?? EMPTY_FRAGMENTS;
+    scratch.nodes = nodes ?? EMPTY_NODES;
+    scratch.landmarks = landmarks ?? EMPTY_LANDMARKS;
     setRay(scratch, centerU, centerV, dx, dy, iso);
 
-    const fastResolve = getFastSilhouetteResolver(world);
-    ensureChunkTreeValid(tree);
-    collectCandidates(tree, iso, scratch, overview);
-    const candidates = scratch.candidates;
-    while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
-      scanChunk(
-        tree,
-        world,
-        resolveWorld as CompiledWorldPack['resolve'],
-        resolvedDetail,
-        fastResolve,
-        scratch,
-        candidates.pop(),
-        iso,
-        overview,
-        press,
-      );
+    if (tree) {
+      const fastResolve = getFastSilhouetteResolver(world);
+      ensureChunkTreeValid(tree);
+      collectCandidates(tree, iso, scratch, overview);
+      const candidates = scratch.candidates;
+      while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
+        scanChunk(
+          tree,
+          world,
+          resolveWorld as CompiledWorldPack['resolve'],
+          resolvedDetail,
+          fastResolve,
+          scratch,
+          candidates.pop(),
+          iso,
+          overview,
+          press,
+        );
+      }
     }
     if (overview) {
-      ensureFragmentTreeValid(tree);
-      scanOverview(overview, iso, scratch, undefined, press, tree.fragmentDepths);
+      if (tree) {
+        ensureFragmentTreeValid(tree);
+      }
+      scanOverview(overview, iso, scratch, undefined, press, tree?.fragmentDepths);
     }
     if (scratch.bestZ !== MISS) {
       const winner = scratch.bestBlock ?? scratch.bestPeak ?? scratch.bestEntity!;
-      return needsHit?.(winner.id) === false ? null : volumeHit(tree.geometryRevision, scratch);
+      return needsHit?.(winner.id) === false ? null : volumeHit(revision, scratch);
     }
-    const fragmentIndex = overview ? scratch.bestGround : findFragment(tree, scratch);
+    const fragmentIndex = overview ? scratch.bestGround : findFragment(tree!, scratch);
     if (fragmentIndex >= 0) {
       const fragment = scratch.bestFragment!;
       if (needsHit?.(fragment.logicalContainerId) === false) {
@@ -1400,7 +1424,7 @@ export function pickScene(
       return {
         kind: 'container',
         id: fragment.logicalContainerId,
-        geometryRevision: tree.geometryRevision,
+        geometryRevision: revision,
         fragmentId: fragment.fragmentId,
         fragmentIndex,
         worldPoint: worldPoint(centerU + scratch.rayU, centerV + scratch.rayV, 0),
@@ -1411,7 +1435,7 @@ export function pickScene(
     }
     return {
       kind: 'background',
-      geometryRevision: tree.geometryRevision,
+      geometryRevision: revision,
       worldPoint: worldPoint(centerU + scratch.rayU, centerV + scratch.rayV, 0),
     };
   } finally {
@@ -1463,7 +1487,7 @@ export function pickOverview(
   const peak = scratch.bestPeak;
   if (peak) {
     return {
-      kind: peak.address.kind === 'nodes' ? 'node' : 'landmark',
+      kind: peak.landmarkKind === undefined ? 'node' : 'landmark',
       id: peak.id,
       containerId: peak.containerId,
       fragmentId: peak.fragmentId,

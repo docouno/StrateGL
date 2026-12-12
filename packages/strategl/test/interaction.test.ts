@@ -1177,7 +1177,7 @@ it('rejects detached target reads and commits while preserving the previous stat
   const controller = createInteractionController({ snapshot, defaultSelection: ['b'] });
   const a = hitFor(controller, 'a');
   const b = controller.getTarget('b');
-  if (b?.kind !== 'landmark') {
+  if (b?.kind !== 'landmark' || !b.address) {
     throw new Error('Missing fixture landmark');
   }
   const previous = controller.selection;
@@ -1211,7 +1211,12 @@ it('rejects detached target reads and commits while preserving the previous stat
   sameChunkCtrl.sync({ selection: ['a', 'x'] });
   const aTarget = sameChunkCtrl.getTarget('a');
   const xTarget = sameChunkCtrl.getTarget('x');
-  if (aTarget?.kind !== 'node' || xTarget?.kind !== 'node') {
+  if (
+    aTarget?.kind !== 'node' ||
+    !aTarget.address ||
+    xTarget?.kind !== 'node' ||
+    !xTarget.address
+  ) {
     throw new Error('Missing fixture nodes');
   }
   expect(aTarget.address.chunk).toBe(xTarget.address.chunk);
@@ -1224,7 +1229,7 @@ it('rejects detached target reads and commits while preserving the previous stat
   const addedSoleCtrl = createInteractionController({ snapshot: addedSoleSnap });
   addedSoleCtrl.select('b', 'add');
   const bAdded = addedSoleCtrl.getTarget('b');
-  if (bAdded?.kind !== 'landmark') {
+  if (bAdded?.kind !== 'landmark' || !bAdded.address) {
     throw new Error('Missing fixture landmark');
   }
   const bAddedBuf = addedSoleSnap.chunks[bAdded.address.chunk]!.landmarks.entityIndex.buffer;
@@ -1249,7 +1254,12 @@ it('rejects detached target reads and commits while preserving the previous stat
   });
   const mixedNode = mixedCtrl.getTarget('a');
   const mixedLm = mixedCtrl.getTarget('lm-same');
-  if (mixedNode?.kind !== 'node' || mixedLm?.kind !== 'landmark') {
+  if (
+    mixedNode?.kind !== 'node' ||
+    !mixedNode.address ||
+    mixedLm?.kind !== 'landmark' ||
+    !mixedLm.address
+  ) {
     throw new Error('Missing mixed-chunk entities');
   }
   expect(mixedNode.address.chunk).toBe(mixedLm.address.chunk);
@@ -1266,7 +1276,7 @@ it('rejects detached target reads and commits while preserving the previous stat
     selection: ['a', 'b'],
   });
   const bTarget = crossChunkCtrl.getTarget('b');
-  if (bTarget?.kind !== 'landmark') {
+  if (bTarget?.kind !== 'landmark' || !bTarget.address) {
     throw new Error('Missing fixture landmark');
   }
   const bBuf = crossChunkSnap.chunks[bTarget.address.chunk]!.landmarks.entityIndex.buffer;
@@ -1281,7 +1291,7 @@ it('rejects detached target reads and commits while preserving the previous stat
     selection: ['b'],
   });
   const bSingle = detachedSingleCtrl.getTarget('b');
-  if (bSingle?.kind !== 'landmark') {
+  if (bSingle?.kind !== 'landmark' || !bSingle.address) {
     throw new Error('Missing fixture landmark');
   }
   const bSingleBuf = detachedSingleSnap.chunks[bSingle.address.chunk]!.landmarks.entityIndex.buffer;

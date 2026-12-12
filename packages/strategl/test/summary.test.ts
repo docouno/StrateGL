@@ -122,7 +122,7 @@ it('matches direct source counts, coverage and heights throughout a two-region r
       const [lo, hi] = ranges[region.fragmentIndex]!;
       const rows = scene.placements.slice(lo, hi);
       const peak = region.peak!;
-      const { chunk, kind, row } = peak.address;
+      const { chunk, kind, row } = peak.address!;
       expect(snapshot.chunks[chunk]![kind].entityIndex[row]).toBe(peak.rank);
       expect(peak).toMatchObject({
         u: scene.placements[peak.rank]!.u,

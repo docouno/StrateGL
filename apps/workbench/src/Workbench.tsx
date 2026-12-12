@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import type { RenderBackendState } from 'strategl';
+import type { GraphState, RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
 import { runBenchmark } from './benchmark.js';
 import { Controls } from './Controls.js';
@@ -27,6 +27,7 @@ export function Workbench() {
   const cancel = useRef<HTMLButtonElement>(null);
   const runButton = useRef<HTMLButtonElement>(null);
   const [backend, setBackend] = useState<RenderBackendState>('pending');
+  const [graph, setGraph] = useState<GraphState | null>(null);
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
@@ -45,7 +46,7 @@ export function Workbench() {
         return;
       }
       try {
-        owned = openSession(host.current, latest.current, hud, setBackend);
+        owned = openSession(host.current, latest.current, hud, setBackend, setGraph);
         setSession(owned);
       } catch (failure) {
         hud.state('failed');
@@ -194,12 +195,12 @@ export function Workbench() {
     } finally {
       if (measurement.current === controller) {
         measurement.current = null;
+        hud.setQuiet(false);
         try {
           session.apply(latest.current, 'restore');
         } catch (failure) {
           setError(errorMessage(failure));
         } finally {
-          hud.setQuiet(false);
           flushSync(() => setRunning(false));
           runButton.current?.focus({ preventScroll: true });
         }
@@ -252,22 +253,35 @@ export function Workbench() {
               </button>
             )}
           </nav>
-          {drawer === 'assets' && session && (
-            <Assets
-              engine={session.engine}
-              scene={session.scene}
-              surface={session.surface}
-              settings={settings}
-              onChange={change}
-              onFocusEntity={focusEntity}
-            />
-          )}
+          {drawer === 'assets' &&
+            session &&
+            (session.scene && (!graph || graph.stage === 'ready') ? (
+              <Assets
+                engine={session.engine}
+                scene={session.scene}
+                surface={session.surface}
+                settings={settings}
+                onChange={change}
+                onFocusEntity={focusEntity}
+              />
+            ) : (
+              <div className="controls-scroll">
+                <p className="assets-wait">
+                  {graph?.stage === 'overview' || graph?.stage === 'loading'
+                    ? 'Specimens will appear when the graph is ready.'
+                    : 'Reopen the graph in Controls to inspect specimens.'}
+                </p>
+              </div>
+            ))}
           {drawer === 'controls' && (
             <div className="controls-scroll">
               <Controls
                 settings={settings}
                 runButton={runButton}
                 ready={backend === 'ready'}
+                graph={graph}
+                onRevoke={() => session?.revoke()}
+                onReopen={() => session?.apply(latest.current, 'reopen')}
                 onChange={change}
                 onRun={() => {
                   benchmark().catch((failure: unknown) => setError(errorMessage(failure)));
@@ -279,7 +293,7 @@ export function Workbench() {
           )}
         </aside>
       )}
-      <PerfHud monitor={hud} />
+      <PerfHud monitor={hud} graph={running ? null : graph} />
       {error && (
         <div className="workbench-error" role="alert">
           <strong>Workbench unavailable</strong>

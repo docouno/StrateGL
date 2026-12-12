@@ -1,0 +1,242 @@
+import { mount } from './index.mjs';
+import { createProbe } from './probe.mjs';
+
+async function hash(data) {
+  const bytes = new TextEncoder().encode(JSON.stringify(data));
+  const result = await crypto.subtle.digest('SHA-256', bytes);
+  return new Uint8Array(result).toHex();
+}
+
+function box({ minU, minV, minZ, maxU, maxV, maxHeightZ }) {
+  return [minU, minV, minZ, maxU, maxV, maxHeightZ];
+}
+
+function unpack(cell) {
+  const slots = [];
+  const { runs } = cell;
+  for (let i = 0; i < runs.length; i += 6) {
+    for (let j = 0; j < runs[i + 5]; j++) {
+      slots.push([runs[i] + j * runs[i + 4], runs[i + 1], runs[i + 2], runs[i + 3]]);
+    }
+  }
+  return [
+    cell.u,
+    cell.v,
+    cell.spanU,
+    cell.spanV,
+    cell.occupiedArea,
+    cell.density,
+    cell.count,
+    cell.heightSum,
+    cell.meanHeight,
+    cell.blockCount,
+    cell.blockHeight,
+    cell.peakOffset,
+    box(cell.bounds),
+    slots,
+  ];
+}
+
+async function rootData(root) {
+  const winner = { ...root.peak };
+  delete winner.address;
+  return {
+    id: root.id,
+    fragmentId: root.fragment.fragmentId,
+    bounds: box(root.bounds),
+    count: root.count,
+    area: root.occupiedArea,
+    density: root.density,
+    sum: root.heightSum,
+    mean: root.meanHeight,
+    winner,
+    cells: root.cells.length,
+    grid: await hash(root.cells.map(unpack)),
+  };
+}
+
+export async function inspect() {
+  const { overview, complete } = globalThis.opening.deliveries;
+  if (!complete) {
+    return { root: await rootData(overview.root) };
+  }
+  const { model, snapshot } = complete;
+  const rows = new Array(snapshot.nodes.length);
+  for (const { nodes, origin } of snapshot.chunks) {
+    for (let i = 0; i < nodes.entityIndex.length; i++) {
+      const rank = nodes.entityIndex[i];
+      const { id, containerId } = snapshot.nodes[rank];
+      const fragment = nodes.fragmentIndex[i];
+      rows[rank] = [
+        id,
+        containerId,
+        snapshot.fragments[fragment].fragmentId,
+        fragment,
+        origin[0] + nodes.u[i],
+        origin[1] + nodes.v[i],
+        nodes.spanU[i],
+        nodes.spanV[i],
+        nodes.heightEnvelope[i],
+      ];
+    }
+  }
+  return { root: await rootData(model.regions[model.root]), positions: await hash(rows) };
+}
+
+export async function open(path, version, mode) {
+  const input = await (await fetch('/input.json')).json();
+  const states = [];
+  const events = [];
+  const probe = (globalThis.opening = createProbe());
+  const graph = { input, version };
+  if (path === 'custom') {
+    graph.workerFactory = () => new globalThis.Worker('/custom.mjs', { type: 'module' });
+  } else if (path === 'main') {
+    graph.workerFactory = () => {
+      throw new Error('Worker unavailable');
+    };
+  }
+  let installation;
+  const engine = mount(globalThis.document.body, {
+    graph,
+    viewMode: mode,
+    lod: { maxInstances: 200_000 },
+    reducedMotion: true,
+    onGraphState({ stage, version: key, execution, installation: token, reason }) {
+      installation ??= token;
+      states.push({ stage, key, execution, reason, same: token === installation });
+    },
+    interaction: {
+      onSelectionChange({ target, source }) {
+        events.push([source, target?.id]);
+      },
+    },
+  });
+  const point = (u, v, z = 0) => engine.project(u, v, z, {});
+  const pose = () => [point(0, 0), point(100, 50), point(0, 0, 10)];
+  const check = () => {
+    const { interaction } = engine;
+    const { root } = probe.deliveries.overview;
+    const { peak } = root;
+    const hidden = input.nodes.find(({ id }) => id !== peak.id).id;
+    const active = globalThis.document
+      .querySelector('[aria-activedescendant]')
+      ?.getAttribute('aria-activedescendant');
+    return {
+      states,
+      events,
+      log: probe.log,
+      trees: probe.trees,
+      pose: pose(),
+      selection: interaction.selection,
+      focus: interaction.focusedId,
+      hover: interaction.hoveredId,
+      active: active
+        ? globalThis.document.getElementById(active)?.getAttribute('aria-label')
+        : null,
+      peak: interaction.getTarget(peak.id),
+      root: interaction.getTarget(root.id),
+      hidden: interaction.getTarget(hidden),
+      stats: engine.getStats(),
+    };
+  };
+  Object.assign(globalThis, { states, engine, inspect, check, point });
+}
+
+// Compare the actual submitted support, after culling and run compression,
+// with all published slots. The oracle checks those slots against Node.
+export function coverage(mode) {
+  const {
+    first,
+    deliveries: {
+      overview: { root },
+    },
+  } = globalThis.opening;
+  const { fragment, peak } = root;
+  for (const u of [root.bounds.minU, root.bounds.maxU]) {
+    for (const v of [root.bounds.minV, root.bounds.maxV]) {
+      for (const z of [0, root.bounds.maxHeightZ]) {
+        const { x, y } = globalThis.point(u, v, z);
+        if (!(x > 0 && x < globalThis.innerWidth && y > 0 && y < globalThis.innerHeight)) {
+          throw new Error('Initial camera clips the root');
+        }
+      }
+    }
+  }
+  const expected = new Map();
+  const ground = Array.from({ length: fragment.spanV }, () => []);
+  for (const cell of root.cells) {
+    const slots = unpack(cell).at(-1);
+    for (const [i, [u, v, width, height]] of slots.entries()) {
+      const winner = i === cell.peakOffset;
+      const key = v * fragment.spanU + u;
+      if (expected.has(key)) {
+        throw new Error('Duplicate support');
+      }
+      expected.set(key, {
+        width,
+        height,
+        z: mode === 'plan' ? 1 : winner ? peak.height : cell.blockHeight,
+        copies: mode === 'plan' && winner && cell.blockCount ? 2 : 1,
+      });
+    }
+  }
+
+  for (const chunk of first) {
+    const x = chunk.originU - fragment.u;
+    const y = chunk.originV - fragment.v;
+    for (const { rectangles: r } of chunk.ground ?? []) {
+      for (let i = 0; i < r.length; i += 4) {
+        for (let j = 0; j < r[i + 3]; j++) {
+          ground[y + r[i + 1] + j].push([x + r[i], x + r[i] + r[i + 2]]);
+        }
+      }
+    }
+    for (const { template, geometry: g } of chunk.volumes ?? []) {
+      const n = template.startsWith('runtime-run:') ? Number(template.split(':').at(-1)) : 1;
+      for (let i = 0; i < g.length; i += 6) {
+        if (!g[i + 3]) {
+          continue;
+        }
+        for (let copy = 0; copy < n; copy++) {
+          const u = x + g[i] + copy * 2;
+          const v = y + g[i + 1];
+          const target = expected.get(v * fragment.spanU + u);
+          if (
+            u < 0 ||
+            v < 0 ||
+            u + g[i + 3] > fragment.spanU ||
+            v + g[i + 4] > fragment.spanV ||
+            !target ||
+            target.width !== g[i + 3] ||
+            target.height !== g[i + 4] ||
+            target.z !== g[i + 5] ||
+            g[i + 2] !== 0 ||
+            !target.copies
+          ) {
+            throw new Error('Unexpected submitted support at ' + [u, v]);
+          }
+          target.copies--;
+        }
+      }
+    }
+  }
+  for (const line of ground) {
+    let edge = 0;
+    for (const [start, end] of line.sort(([a], [b]) => a - b)) {
+      if (edge !== start) {
+        throw new Error('Ground overlap or gap');
+      }
+      edge = end;
+    }
+    if (edge !== fragment.spanU) {
+      throw new Error('Missing ground');
+    }
+  }
+  for (const item of expected.values()) {
+    if (item.copies) {
+      throw new Error('Missing visible support');
+    }
+  }
+  return { supports: expected.size, groundRows: ground.length, pages: first.length };
+}

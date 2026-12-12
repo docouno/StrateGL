@@ -153,9 +153,19 @@ it('ignores a queued idle update after context loss or detach', async () => {
   expect(monitor.snapshot()).toMatchObject({ activity: 'disposed', frame: null });
 });
 
+it('drops the previous graph metrics immediately when access is revoked', async () => {
+  const { monitor, frame } = setup();
+  await frame(10, null, true, 154, 158);
+  const pending = frame(20, null, true, 154, 160);
+  monitor.clearFrame();
+  await pending;
+  expect(monitor.snapshot()).toMatchObject({ frame: null, maxInstances: null, activity: 'ready' });
+  monitor.detach();
+});
+
 it('announces an unsupported budget without opening the HUD and clears it on recovery', async () => {
   const { monitor, frame } = setup();
-  const hud = render(createElement(PerfHud, { monitor }));
+  const hud = render(createElement(PerfHud, { monitor, graph: null }));
   await act(() => frame(10, null, true, 154, 158));
   expect(screen.getByRole('status').textContent).toBe(
     'Overview needs 158 instances. Limit is 154.',
@@ -169,7 +179,7 @@ it('announces an unsupported budget without opening the HUD and clears it on rec
 
 it('shows per-view costs and ownership changes inside one HUD sampling interval', async () => {
   const { monitor, frame } = setup();
-  const hud = render(createElement(PerfHud, { monitor }));
+  const hud = render(createElement(PerfHud, { monitor, graph: null }));
   act(() => screen.getByRole('button').click());
   const metric = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
   await act(() => frame(10, null, false, 154));

@@ -1,3 +1,4 @@
+import { drain } from './steps.js';
 import { checkChunkCount } from './chunk-count.js';
 import { groundColumns, objectColumns, sectionColumns } from './columns.js';
 import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
@@ -63,17 +64,21 @@ export interface PackOptions {
   readonly geometryRevision?: number;
 }
 
-export function packScene(
+export function packScene(scene: PlacedScene, options?: PackOptions): SceneSnapshot {
+  return drain(packSceneSteps(scene, options));
+}
+
+export function* packSceneSteps(
   scene: PlacedScene,
   { geometryRevision = 0 }: PackOptions = {},
-): SceneSnapshot {
+): Generator<void, SceneSnapshot> {
   if (!Number.isSafeInteger(geometryRevision) || geometryRevision < 0) {
     throw new Error('Invalid geometryRevision');
   }
   const { u: gridU, v: gridV } = scene.origin;
   const origin = { u: gridU, v: gridV };
   checkOrigin(origin);
-  const index = indexScene(scene);
+  const index = yield* indexScene(scene);
   const drafts: DraftChunk[] = [];
   const columns = new Map<number, Map<number, DraftChunk>>();
 
@@ -205,8 +210,14 @@ export function packScene(
     union(fragments[fragmentIndex]!.bounds, bounds);
     chunk[kind].push({ entityIndex, fragmentIndex, u, v, baseZ, heightEnvelope, spanU, spanV });
   }
-  index.nodes.forEach((node, i) => packObject(node, i, 'nodes'));
-  index.landmarks.forEach((mark, i) => packObject(mark, i, 'landmarks'));
+  for (const kind of ['nodes', 'landmarks'] as const) {
+    for (let i = 0; i < index[kind].length; i++) {
+      if (!(i % 2048)) {
+        yield;
+      }
+      packObject(index[kind][i]!, i, kind);
+    }
+  }
 
   checkChunkCount((add) => {
     for (const c of drafts) {
@@ -292,9 +303,12 @@ export function packScene(
   const emptyObjects = objectColumns([]);
   const emptyGround = groundColumns([]);
   const emptySections = sectionColumns([]);
-  const chunks: Chunk[] = drafts
-    .sort((a, b) => a.cellU - b.cellU || a.cellV - b.cellV)
-    .map((c) => ({
+  const chunks: Chunk[] = [];
+  for (const c of drafts.sort((a, b) => a.cellU - b.cellU || a.cellV - b.cellV)) {
+    if (!(chunks.length % 64)) {
+      yield;
+    }
+    chunks.push({
       cellU: c.cellU,
       cellV: c.cellV,
       origin: c.origin,
@@ -306,7 +320,8 @@ export function packScene(
       ground: c.ground.length ? groundColumns(c.ground) : emptyGround,
       corridors: c.corridors.length ? sectionColumns(c.corridors) : emptySections,
       edges: c.edges.length ? sectionColumns(c.edges) : emptySections,
-    }));
+    });
+  }
   return {
     schemaVersion: SNAPSHOT_VERSION,
     geometryRevision,

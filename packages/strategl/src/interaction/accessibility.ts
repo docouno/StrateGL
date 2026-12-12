@@ -1,5 +1,4 @@
 import { check, isPlainObject } from '../guards.js';
-import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
 import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
 import {
@@ -22,6 +21,7 @@ import {
   isPresented,
   sameArray,
   type SelectionDelta,
+  type TargetCatalog,
   type TargetIndex,
 } from './target-index.js';
 
@@ -359,8 +359,9 @@ export function attachAccessibility(
   const listenerOptions = { signal: abort.signal };
   const borrowed: Array<readonly [string, string | null]> = [];
 
-  let snapshot: SceneSnapshot | undefined = controller.snapshot;
   let index = getControllerTargetIndex(controller);
+  let snapshot: TargetCatalog | undefined = index?.snapshot ?? controller.snapshot;
+  let revision = 0;
   let targets = index?.view;
   let selection: readonly string[] = controller.selection;
   let selectedIds = new Set(selection);
@@ -386,7 +387,9 @@ export function attachAccessibility(
       borrowAttribute('aria-label', label ?? defaultName);
     }
     surface.append(root);
-    const unsub = subscribeAccessibility(controller, () => refresh(true));
+    const unsub = subscribeAccessibility(controller, (clear) =>
+      clear ? resetGraph() : refresh(true),
+    );
     check(typeof unsub === 'function', 'Expected an interaction controller');
     unsubscribe = unsub;
     refresh(false);
@@ -423,13 +426,13 @@ export function attachAccessibility(
     return region;
   }
 
-  function targetIndexFor(expectedSnapshot: SceneSnapshot): TargetIndex {
+  function targetIndexFor(expectedSnapshot: TargetCatalog): TargetIndex {
     const live = getControllerTargetIndex(controller);
     if (live !== null && live.snapshot === expectedSnapshot) {
       return live;
     }
     if (fallbackIndex === undefined || fallbackIndex.snapshot !== expectedSnapshot) {
-      fallbackIndex = buildTargetIndex(expectedSnapshot);
+      fallbackIndex = buildTargetIndex(controller.snapshot);
     }
     return fallbackIndex;
   }
@@ -437,7 +440,7 @@ export function attachAccessibility(
   function table(): FocusTraversal {
     // A listener can install another scene and put the original snapshot
     // back before the next refresh. Traversal belongs to a specific index.
-    const currentSnapshot = controller.snapshot;
+    const currentSnapshot = getControllerTargetIndex(controller)?.snapshot ?? controller.snapshot;
     if (
       currentSnapshot !== snapshot ||
       getControllerTargetIndex(controller) !== index ||
@@ -453,7 +456,7 @@ export function attachAccessibility(
     selected: boolean,
     resolvedTarget?: InteractionTarget,
   ): FocusTargetInfo | null {
-    const currentSnapshot = controller.snapshot;
+    const currentSnapshot = getControllerTargetIndex(controller)?.snapshot ?? controller.snapshot;
     const currentIndex = getControllerTargetIndex(controller);
     const currentView = currentIndex?.view;
     if (!isPresented(currentView, targetId)) {
@@ -548,7 +551,34 @@ export function attachAccessibility(
   }
 
   function announce(event: FocusAnnouncementEvent): void {
-    publishLive(formatEvent(event));
+    const owner = revision;
+    const message = formatEvent(event);
+    if (revision === owner) {
+      publishLive(message);
+    }
+  }
+
+  // Revocation can happen inside a description or formatter, before refresh
+  // is allowed to recurse. Remove both the DOM and its source immediately.
+  function resetGraph(): void {
+    revision++;
+    index = getControllerTargetIndex(controller);
+    snapshot = index?.snapshot;
+    targets = index?.view;
+    traversal = undefined;
+    fallbackIndex = undefined;
+    fallbackScanWork = 0;
+    focusedId = null;
+    focusedTarget = null;
+    pendingAnnouncement = undefined;
+    pending = null;
+    selection = disposed ? EMPTY_SELECTION : controller.selection;
+    selectedIds.clear();
+    activeDomDirty = false;
+    activeViewDirty = false;
+    lives[0].textContent = '';
+    lives[1].textContent = '';
+    renderActive(null, true, '');
   }
 
   function renderActive(target: FocusTargetInfo | null, changed: boolean, name: string): void {
@@ -612,7 +642,7 @@ export function attachAccessibility(
   function stillCurrent(focus: string | null, selected: readonly string[]): boolean {
     return (
       !disposed &&
-      controller.snapshot === snapshot &&
+      (getControllerTargetIndex(controller)?.snapshot ?? controller.snapshot) === snapshot &&
       getControllerTargetIndex(controller) === index &&
       index?.view === targets &&
       controller.focusedId === focus &&
@@ -621,8 +651,9 @@ export function attachAccessibility(
   }
 
   function syncDom(notify: boolean): void {
-    const nextSnapshot = controller.snapshot;
+    const owner = revision;
     const nextIndex = getControllerTargetIndex(controller);
+    const nextSnapshot = nextIndex?.snapshot ?? controller.snapshot;
     const nextTargets = nextIndex?.view;
     const nextFocus = controller.focusedId;
     const nextSelection = controller.selection;
@@ -702,14 +733,14 @@ export function attachAccessibility(
       try {
         name = displayName(target);
       } catch (error) {
-        if (!stillCurrent(nextFocus, nextSelection)) {
+        if (owner !== revision || !stillCurrent(nextFocus, nextSelection)) {
           throw error;
         }
         descriptionFailure = { error };
         name = defaultDescription(target);
       }
     }
-    if (!stillCurrent(nextFocus, nextSelection)) {
+    if (owner !== revision || !stillCurrent(nextFocus, nextSelection)) {
       return;
     }
     renderActive(target, focusUpdated, name);
@@ -775,11 +806,17 @@ export function attachAccessibility(
         messages.push(msg);
       }
     }
+    if (owner !== revision) {
+      return;
+    }
     if (event && stillCurrent(nextFocus, nextSelection)) {
       const msg = formatEvent(event);
       if (msg.length > 0) {
         messages.push(msg);
       }
+    }
+    if (owner !== revision || disposed) {
+      return;
     }
     if (!stillCurrent(nextFocus, nextSelection)) {
       // Keep the entire message until both formatters see the same state.
@@ -901,17 +938,11 @@ export function attachAccessibility(
       abort.abort();
       unsub();
     } finally {
+      resetGraph();
       snapshot = undefined;
       index = null;
       targets = undefined;
       selection = EMPTY_SELECTION;
-      traversal = undefined;
-      fallbackIndex = undefined;
-      focusedId = null;
-      focusedTarget = null;
-      selectedIds.clear();
-      pending = null;
-      surface.removeAttribute('aria-activedescendant');
       root.remove();
       for (let i = borrowed.length - 1; i >= 0; i--) {
         const [attr, value] = borrowed[i]!;

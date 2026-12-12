@@ -17,6 +17,8 @@ import {
   type FocusChangeEvent,
   type FocusTargetInfo,
   type FrameClock,
+  type GraphSource,
+  type GraphVersion,
   type HighlightTarget,
   type LayoutGraph,
   type LayoutLeaf,
@@ -48,6 +50,7 @@ import {
   packScene,
   type SceneSnapshot,
 } from 'strategl/layout';
+import { createWorkerTransport, installLayoutWorker, type WorkerTransport } from 'strategl/worker';
 
 declare const leakedGraph: LeakedGraphFunction;
 declare const input: LayoutGraph;
@@ -55,6 +58,13 @@ declare const options: LayoutOptions;
 const layout: GraphLayout = layoutGraph(input, options);
 const leaves: readonly LayoutLeaf[] = layout.leaves;
 void [leakedGraph, leaves, packScene(layout.scene)];
+
+// All three entry points are importable with only the ECMAScript library.
+declare const version: GraphVersion;
+const graph: GraphSource = { input, version, layout: options };
+const transport: WorkerTransport = createWorkerTransport();
+void [graph, installLayoutWorker];
+transport.dispose();
 
 declare const leakedLayoutFn: LeakedBuildSpatialIndex;
 void leakedLayoutFn;

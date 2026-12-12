@@ -1,6 +1,6 @@
 import type { TargetIndex } from '../interaction/target-index.js';
 import { HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
-import type { SummaryModel } from '../layout/summary.js';
+import type { SummaryHierarchy } from '../layout/summary.js';
 import type { CameraView } from '../viewport/camera.js';
 import { visibleExtent, type Selection } from './selector.js';
 import { intersects } from './visibility.js';
@@ -33,7 +33,7 @@ function buffer(size: number): CutBuffer {
 // visible child follows the selector, or gets a summary under a closed goal.
 function refresh(
   index: TargetIndex,
-  model: SummaryModel,
+  model: SummaryHierarchy,
   camera: CameraView,
   old: Cut,
   goal: Cut,
@@ -114,7 +114,10 @@ interface DetailTransition {
 
 /** Only the last submitted pair advances time. The selector owns the goal
  * until the next successful draw, including while a third cut is pending. */
-export function createDetailTransition(index: TargetIndex, model: SummaryModel): DetailTransition {
+export function createDetailTransition(
+  index: TargetIndex,
+  model: SummaryHierarchy,
+): DetailTransition {
   let buffers: [Pair, Pair] | undefined;
   let shown: Pair | undefined;
   let settled: Cut | undefined;

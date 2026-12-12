@@ -165,6 +165,27 @@ interface PreparedRow extends Pick<ObjectEntry, 'record' | 'request' | 'u' | 'v'
   recipe: AssemblyRender;
 }
 
+export function assemblyRequest(
+  record: PackedNode,
+  landmarkKind: string | undefined,
+  spanU: number,
+  spanV: number,
+  heightEnvelope: number,
+  accents: ReadonlyMap<string, string>,
+): ObjectEntry['request'] {
+  const footprint = [spanU, spanV] as const;
+  const accent = accents.get(record.containerId);
+  return {
+    source:
+      landmarkKind === undefined
+        ? { type: 'node', footprint, heightEnvelope }
+        : { type: 'landmark', kind: landmarkKind, footprint, heightEnvelope },
+    view: { mode: 'isometric' },
+    attributes: record.attributes,
+    ...(accent === undefined ? {} : { appearance: { accent } }),
+  };
+}
+
 export function prepareRows(
   snapshot: SceneSnapshot,
   chunk: Chunk,
@@ -175,24 +196,14 @@ export function prepareRows(
     const col = chunk[kind];
     return Array.from(col.entityIndex, (index, row) => {
       const record = snapshot[kind][index]!;
-      const footprint = [col.spanU[row]!, col.spanV[row]!] as const;
-      const heightEnvelope = col.heightEnvelope[row]!;
-      const source =
-        kind === 'landmarks'
-          ? {
-              type: 'landmark' as const,
-              kind: snapshot.landmarks[index]!.kind,
-              footprint,
-              heightEnvelope,
-            }
-          : { type: 'node' as const, footprint, heightEnvelope };
-      const accent = accents.get(record.containerId);
-      const request: ObjectEntry['request'] = {
-        source,
-        view: { mode: 'isometric' },
-        attributes: record.attributes,
-        ...(accent === undefined ? {} : { appearance: { accent } }),
-      };
+      const request = assemblyRequest(
+        record,
+        kind === 'landmarks' ? snapshot.landmarks[index]!.kind : undefined,
+        col.spanU[row]!,
+        col.spanV[row]!,
+        col.heightEnvelope[row]!,
+        accents,
+      );
       const rank = kind === 'nodes' ? index : snapshot.nodes.length + index;
       return {
         rank,
@@ -240,7 +251,7 @@ export function prepareInstances(
   chunk: Chunk,
   fallback: string,
   prefix: string,
-  byId: Map<string, ObjectEntry>,
+  byId: Map<string, ObjectEntry> | undefined,
   register: (id: string, descriptor: RenderChunk) => void,
   regionByRank: Int32Array | undefined,
   order: Uint32Array | undefined,
@@ -306,7 +317,7 @@ export function prepareInstances(
         encode(fullPage, offset, 'full', u, v, z, recipe);
         encode(coarsePage, i - start, 'coarse', u, v, z, recipe);
         encode(planPage, i - first, 'plan', u, v, z, recipe);
-        byId.set(record.id, {
+        byId?.set(record.id, {
           region,
           record,
           request,

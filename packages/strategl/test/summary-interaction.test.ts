@@ -14,6 +14,7 @@ import {
 } from '../src/interaction/focus-traversal.js';
 import {
   buildTargetIndex,
+  isResident,
   idAtSlot,
   targetFor,
   type TargetIndex,
@@ -43,6 +44,9 @@ const camera = {
 
 function overview(index: TargetIndex) {
   const snapshot = index.snapshot;
+  if (!isResident(snapshot)) {
+    throw new Error('Expected resident fixture');
+  }
   const model = buildSummaries(
     snapshot,
     ({ chunk, kind, row }) => snapshot.chunks[chunk]![kind].heightEnvelope[row]!,

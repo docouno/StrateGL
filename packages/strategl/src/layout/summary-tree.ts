@@ -48,7 +48,7 @@ function rowBounds(snapshot: SceneSnapshot, rows: SummaryPeak[]): Bounds {
     maxU = Math.max(maxU, row.u + row.spanU);
     maxV = Math.max(maxV, row.v + row.spanV);
     maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
-    const { kind } = row.address;
+    const kind = row.rank < snapshot.nodes.length ? 'nodes' : 'landmarks';
     const entity = kind === 'nodes' ? row.rank : row.rank - snapshot.nodes.length;
     for (const port of snapshot[kind][entity]!.ports) {
       maxHeightZ = Math.max(maxHeightZ, port.z);

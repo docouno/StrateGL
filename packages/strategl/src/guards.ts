@@ -73,6 +73,7 @@ const arrayBufferDetachedGetter = /* @__PURE__ */ (() =>
   intrinsicGetter<ArrayBuffer, boolean>(ArrayBuffer.prototype, 'detached'))();
 
 interface TypedArrayTagMap {
+  Int32Array: Int32Array;
   Uint8Array: Uint8Array;
   Uint16Array: Uint16Array;
   Uint32Array: Uint32Array;
