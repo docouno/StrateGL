@@ -31,6 +31,7 @@ function summaries(): LayoutGraph {
 }
 
 function neighbors(): LayoutGraph {
+  // Five wide nodes span two shelves, so the two leaves sit side by side.
   return {
     containers: [
       { id: 'P', parentId: null },
@@ -39,7 +40,7 @@ function neighbors(): LayoutGraph {
     ],
     nodes: ['L', 'R'].flatMap((owner) =>
       Array.from({ length: 64 }, (_, i) =>
-        node(owner.toLowerCase() + i, owner, i === 0 ? 4 : 1, i >= 61 ? 3 : 1),
+        node(owner.toLowerCase() + i, owner, i === 0 ? 4 : 1, i >= 59 ? 3 : 1),
       ),
     ),
     landmarks: [],

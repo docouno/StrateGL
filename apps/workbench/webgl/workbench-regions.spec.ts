@@ -89,7 +89,7 @@ async function neighbors(page: Page, mode: ViewMode) {
     deferredExpansions: 1,
   });
   result.push(record(left, 154));
-  const { x, y } = await pointAt(page, 5.5, 9.5, 'l1');
+  const { x, y } = await pointAt(page, 5.5, 7.5, 'l1');
   await page.mouse.click(x, y);
   await expect.poll(async () => (await frame(page)).selection).toEqual(['l1']);
   expect((await key(page, 'Escape')).focusedId).toBeNull();
@@ -98,12 +98,12 @@ async function neighbors(page: Page, mode: ViewMode) {
   const pan = await key(page, 'ArrowRight');
   const { project } = projection(pan);
   const distance = (u: number) => {
-    const center = project(u, 13.5);
+    const center = project(u, 12.5);
     return Math.hypot(center.x - 640, center.y - 360);
   };
   expect(distance(34.5)).toBeLessThan(distance(11.5));
-  await pointAt(page, 28.5, 9.5, 'R');
-  await pointAt(page, 5.5, 9.5, 'l1');
+  await pointAt(page, 28.5, 7.5, 'R');
+  await pointAt(page, 5.5, 7.5, 'l1');
   result.push(record(await frame(page), 154));
 
   // The last reachable target in R is its peak. Keyboard focus can reclaim the budget.
@@ -115,7 +115,7 @@ async function neighbors(page: Page, mode: ViewMode) {
     stats: { detail: 'mixed', visibleInstances: 65, deferredExpansions: 1 },
   });
   result.push(record(right, 154));
-  await pointAt(page, 28.5, 9.5, 'r1');
+  await pointAt(page, 28.5, 7.5, 'r1');
 
   await page.getByRole('button', { name: 'Performance and state' }).click();
   await waitIdle(page);
@@ -250,8 +250,8 @@ async function flat(page: Page, mode: ViewMode) {
   expect(mixed.stats.visibleInstances).toBeGreaterThan(1_000);
   expect(mixed.stats.deferredExpansions).toBeGreaterThan(0);
   result.push(record(mixed, 32_000));
-  // The even row 166 runs left to right on a 332-column grid.
-  const id = 'n' + (166 * 332 + 166);
+  // Cell (41, 41) on an 83-cell row. Its third row runs left to right.
+  const id = 'n' + ((41 * 83 + 41) * 16 + 2 * 4 + 2);
   const { x, y } = await pointAt(page, 333.5, 333.5, id);
   await page.mouse.click(x, y);
   await expect.poll(async () => (await frame(page)).selection).toEqual([id]);

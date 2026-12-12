@@ -108,10 +108,10 @@ it('lays out equal neighbors with a shared budget and two individually addressab
   const { placed, options } = preparePreset('lod-regions');
   expect(options.lod?.maxInstances).toBe(154);
   expect(placed.fragments.slice(1)).toMatchObject([
-    { logicalContainerId: 'L', u: 2, v: 2, spanU: 19, spanV: 23 },
-    { logicalContainerId: 'R', u: 25, v: 2, spanU: 19, spanV: 23 },
+    { logicalContainerId: 'L', u: 2, v: 2, spanU: 19, spanV: 21 },
+    { logicalContainerId: 'R', u: 25, v: 2, spanU: 19, spanV: 21 },
   ]);
-  expect(placed.nodes.filter((n) => n.footprint![0] === 3)).toHaveLength(6);
+  expect(placed.nodes.filter((n) => n.footprint![0] === 3)).toHaveLength(10);
   expect(placed.placements.filter((p) => p.heightEnvelope === 4).map((p) => p.entityId)).toEqual([
     'l0',
     'r0',
