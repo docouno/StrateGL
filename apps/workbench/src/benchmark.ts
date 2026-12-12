@@ -136,6 +136,7 @@ function observeFrames(
             const stats = context.engine.getStats();
             checkEnvironment(environment, context.canvas, stats);
             checkInteraction(context.engine);
+            requireCondition(stats.detailTransition === null, 'Unexpected detail transition');
             // The first warm-up frame may publish uploads requested before the run.
             if (warmed) {
               requireCondition(stats.previewChunkUploads === 0, 'Unexpected specimen upload');
@@ -201,6 +202,7 @@ async function warmInitialization(engine: Engine, observe: Observe, record: Warm
       record.chunkUploads = stats.chunkUploads;
       record.visibleInstances = stats.visibleInstances;
       record.submittedInstances = stats.submittedInstances;
+      record.detailTransition = stats.detailTransition;
       record.deferredExpansions = stats.deferredExpansions;
       record.requiredInstances = stats.requiredInstances;
       requireCondition(
@@ -302,6 +304,7 @@ async function measureTrajectory(
           cpuFramePrepMs: stats.cpuFramePrepMs,
           visibleInstances: stats.visibleInstances,
           submittedInstances: stats.submittedInstances,
+          detailTransition: stats.detailTransition,
           deferredExpansions: stats.deferredExpansions,
           requiredInstances: stats.requiredInstances,
           chunkUploads: stats.chunkUploads,
@@ -435,6 +438,7 @@ export async function runBenchmark(context: BenchmarkContext): Promise<Benchmark
         chunkUploads: 0,
         visibleInstances: 0,
         submittedInstances: 0,
+        detailTransition: null,
         deferredExpansions: 0,
         requiredInstances: null,
       };

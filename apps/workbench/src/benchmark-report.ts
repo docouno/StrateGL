@@ -1,4 +1,4 @@
-import type { AssemblyDetail, ViewMode } from 'strategl';
+import type { AssemblyDetail, EngineStats, ViewMode } from 'strategl';
 
 export const trajectoryNames = [
   'isometric-pan',
@@ -13,6 +13,7 @@ export const stepCount = 120;
 interface InstanceCounts {
   visibleInstances: number;
   submittedInstances: number;
+  detailTransition: EngineStats['detailTransition'];
   deferredExpansions: number;
   requiredInstances: number | null;
 }
@@ -22,6 +23,7 @@ function validCounts(sample: InstanceCounts): boolean {
   return (
     Number.isSafeInteger(sample.submittedInstances) &&
     sample.submittedInstances >= sample.visibleInstances &&
+    sample.detailTransition === null &&
     sample.deferredExpansions === 0 &&
     sample.requiredInstances === null
   );

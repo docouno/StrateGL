@@ -9,6 +9,7 @@ function record(sample: Frame, limit: number) {
   const { stats, hoveredId, focusedId, selection } = sample;
   const { visibleInstances, detail, submittedInstances, deferredExpansions } = stats;
   expect(stats.requiredInstances).toBeNull();
+  expect(stats.detailTransition).toBeNull();
   expect(submittedInstances).toBeGreaterThan(0);
   expect(submittedInstances).toBeLessThanOrEqual(limit);
   return {
@@ -120,7 +121,7 @@ async function neighbors(page: Page, mode: ViewMode) {
   await waitIdle(page);
   const metrics = page.getByRole('region', { name: 'Renderer metrics' });
   const metric = (name: string) => metrics.getByText(name, { exact: true }).locator('+ dd');
-  await expect(metric('Instance limit')).toHaveText('154');
+  await expect(metric('Limit per view')).toHaveText('154');
   await expect(metric('Deferred expansions')).toHaveText('1');
   await expect(metric('Submitted instances')).toHaveText(
     String((await frame(page)).stats.submittedInstances),
@@ -295,4 +296,63 @@ for (const mode of ['plan', 'isometric'] as const) {
       expect(second).toEqual(first);
     });
   }
+}
+
+for (const dpr of [1, 2]) {
+  test.describe(`motion at DPR ${dpr}`, () => {
+    test.use({ deviceScaleFactor: dpr });
+    for (const mode of ['plan', 'isometric']) {
+      test(`reverses a wheel zoom in the neighboring regions in ${mode}`, async ({ page }) => {
+        await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
+        await openApp(page, `scene=lod-regions&motion=allow&mode=${mode}&debug=none`);
+        await key(page, 'Home');
+        expect((await key(page, ']')).focusedId).toBe('L');
+        await page.clock.pauseAt(new Date('2030-01-01T01:00:00Z'));
+
+        const surface = page.getByRole('application');
+        async function zoom(factor: number) {
+          await surface.dispatchEvent('wheel', {
+            clientX: 640,
+            clientY: 360,
+            deltaY: -500 * Math.log(factor),
+          });
+          await page.clock.fastForward(16);
+        }
+
+        for (const elapsed of [45, 135]) {
+          await zoom(2);
+          await page.clock.fastForward(elapsed);
+          const outward = await frame(page);
+          expect(projection(outward).pitch).toBeCloseTo(4);
+          const blend = outward.stats.detailTransition!;
+          expect(blend).toMatchObject({
+            weightB: elapsed / 180,
+            active: elapsed === 45 ? 'a' : 'b',
+          });
+          expect(outward.stats.visibleInstances).toBe(elapsed === 45 ? 2 : 65);
+          expect(outward.submittedAtMs).toBeGreaterThanOrEqual(outward.stats.frameAtMs!);
+          expect(blend.submittedA).toBeLessThanOrEqual(154);
+          expect(blend.submittedB).toBeLessThanOrEqual(154);
+          expect(outward.stats.submittedInstances).toBe(blend.submittedA + blend.submittedB);
+          expect(outward.stats.submittedInstances).toBeGreaterThan(154);
+
+          await zoom(0.5);
+          const reversed = await frame(page);
+          expect(projection(reversed).pitch).toBeCloseTo(2);
+          expect(reversed.stats.detailTransition).toMatchObject({
+            weightB: blend.weightB,
+            active: blend.active,
+          });
+          await page.clock.fastForward(elapsed);
+          expect((await frame(page)).stats).toMatchObject({
+            detailTransition: null,
+            detail: 'summary',
+            visibleInstances: 2,
+          });
+        }
+        await page.clock.runFor(160);
+        await waitIdle(page);
+      });
+    }
+  });
 }

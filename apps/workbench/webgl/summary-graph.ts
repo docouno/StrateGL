@@ -31,3 +31,22 @@ export function summaryGraph(): LayoutGraph {
     edges: [],
   };
 }
+
+// Same grid inputs as the regions preset. Build them here so the probe can
+// also add a third participant without a private runtime inspection hook.
+export function neighbors(owners: string[]): LayoutGraph {
+  return {
+    containers: [{ id: 'P', parentId: null }, ...owners.map((id) => ({ id, parentId: 'P' }))],
+    nodes: owners.flatMap((containerId) =>
+      Array.from({ length: 64 }, (_, i) => ({
+        id: containerId.toLowerCase() + i,
+        containerId,
+        footprint: [i < 61 ? 1 : 3, 1] as const,
+        heightEnvelope: i === 0 ? 4 : 1,
+        attributes: { metric: Number(i === 0) },
+      })),
+    ),
+    landmarks: [],
+    edges: [],
+  };
+}

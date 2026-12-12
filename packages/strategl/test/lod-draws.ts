@@ -86,21 +86,29 @@ export function drawProbe(snapshot: SceneSnapshot) {
     );
     let last: Selection | undefined;
     let shown: RegionView | undefined;
-    return function draw() {
+    return function draw(now?: number, accepted = true) {
       const margin = strokeMarginCss(paint.style, camera, camera.widthCss, camera.heightCss);
-      const view = lod.prepare(margin, last, shown);
+      const view = lod.prepare(margin, now ?? 0, now === undefined, last, shown);
       const count = lod.append(view, ids);
-      expect(count).toBeLessThanOrEqual(budget);
+      const { blend, expectedB } = lod;
+      expect(count! - expectedB).toBeLessThanOrEqual(budget);
+      expect(expectedB).toBeLessThanOrEqual(budget);
+      if (blend) {
+        expect(new Set(blend.chunksB).size).toBe(blend.chunksB.length);
+      }
       expect(new Set(ids).size).toBe(ids.length);
       const previous = last;
-      last = lod.selection;
-      shown = view;
-      return { choice: last, view, previous, ids, count };
+      if (accepted) {
+        last = lod.selection;
+        shown = view;
+        lod.commit();
+      }
+      return { choice: lod.selection, view, previous, ids, count, blend };
     };
   }
   function decode(
     camera: ViewportCamera,
-    { choice, ids }: { choice: Selection; ids: readonly string[] },
+    { choice, ids }: { choice: Pick<Selection, 'active'>; ids: readonly string[] },
   ) {
     const blocks = new Set<string>();
     for (const i of choice.active) {

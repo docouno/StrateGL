@@ -1,6 +1,6 @@
 # Selectable spatial summaries
 
-Use `lod.maxInstances` to let neighboring regions of a grid scene show different levels of detail within one rendering budget. Try the [two-region Workbench scene](workbench.md#selectable-spatial-summaries) or mount your own layout.
+Use `lod.maxInstances` to let neighboring regions of a grid scene show different levels of detail under a per-view rendering limit. Try the [two-region Workbench scene](workbench.md#selectable-spatial-summaries) or mount your own layout.
 
 ```ts
 import { mount } from 'strategl';
@@ -55,9 +55,21 @@ The queue tries the explicit focus path first, then retained steps in their last
 
 New steps that increase cost reserve space for incoming coverage in a band of `1 + 0.011 * max(widthCss, heightCss)` CSS pixels, with a floor of 2% of the limit rounded up. Retained and focused steps can use the reserve. A cheaper replacement can make a deferred step feasible in the same frame.
 
+## Interrupting a transition
+
+With motion enabled, the first complete view appears immediately. A change of levels then takes 180 ms from A to B. Each side can contain a different combination of summaries, Coarse and Full objects. The selector remembers its last successful decision for hysteresis, even while the screen still shows mostly A.
+
+Reverse a zoom a quarter of the way through and the next frame still shows 25% B, with 45 ms left to return to A. View B keeps its name when the direction reverses. If a pan or another zoom calls for a third combination, the engine first finishes the side that currently controls interaction. It then heads to the latest eligible combination, carrying over any unused frame time. This adds at most 90 ms of travel. At equal weights the previously active side keeps control.
+
+Both views follow the current camera. Under an open parent, a newly visible child enters at the selector's current level or as a summary if the destination has closed that parent. A closed parent already covers the incoming area. When only a primary's empty field remains visible it keeps its ground and address. A pan that leaves both cuts identical ends the blend. Level changes can still trigger a transition when all IDs stay the same.
+
+Installing a scene or pack, changing projection, losing the graphics context or shrinking the surface to zero ends the pair. The next usable frame shows the latest choice immediately. A nonzero resize, a theme change or an attribute edit updates both sides together. With reduced motion all switches happen in one view. The frame loop stops once movement and pending changes finish.
+
 ## Budget and recovery
 
 The limit counts actual main-view instance rows, including complete intersecting pages, ground, outlines, supports, peaks, assemblies, Full decorations and selection or focus contours. Remaining capacity admits whole optional layers in order of hover, guides and diagnostic marks. Specimen windows have separate submissions. Changing a selection or a peak can change the price at the same zoom.
+
+The engine reprices both sides before drawing, including space for selection and the visible representative of the original focus on each. Hover and diagnostics apply only to the active side. Guides appear on both sides when they fit on both. If a needed old view becomes too expensive, the latest complete choice replaces it immediately. Use [frame statistics](engine.md#retained-data-and-diagnostics) to distinguish the total from each side's cost.
 
 When even the root costs too much, the main view clears. `engine.getStats().requiredInstances` gives the minimum for the current pose and mandatory highlights. The backend remains ready and the frame loop can idle. No object or background can be activated in this state. Move the camera, increase the limit with `setScene`, or press Escape to cancel pending focus and its contour. A successful view at exactly the minimum is supported.
 

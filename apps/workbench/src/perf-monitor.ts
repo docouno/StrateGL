@@ -245,6 +245,8 @@ export class PerfMonitor {
     if (
       activity === 'drawing' &&
       this.reading.activity === activity &&
+      // A reversal can start and finish inside one HUD sampling interval.
+      this.reading.frame?.detailTransition?.active === this.frameStats?.detailTransition?.active &&
       this.reading.fps !== null &&
       samples.length > 0 &&
       at - this.lastDisplayAt < 100

@@ -17,6 +17,7 @@ export type WorkbenchObservation =
       type: 'scene';
       preset: ScenePreset;
       nested?: PlacedScene;
+      /** Per-view limit. A blended frame submits both views. */
       maxInstances: number | null;
       nodes: number;
       edges: number;
@@ -26,6 +27,7 @@ export type WorkbenchObservation =
   | { type: 'previews'; views: readonly SpecimenPreview[] }
   | {
       type: 'frame';
+      submittedAtMs: number;
       stats: EngineStats;
       origin: ScreenPoint;
       unit: ScreenPoint;
@@ -41,9 +43,10 @@ declare global {
   }
 }
 
-export function observeFrame(engine: Engine) {
+export function observeFrame(engine: Engine, submittedAtMs: number) {
   window.__observeWorkbench?.({
     type: 'frame',
+    submittedAtMs,
     stats: engine.getStats(),
     origin: engine.project(0, 0, 0, { x: 0, y: 0 }),
     unit: engine.project(1, 0, 0, { x: 0, y: 0 }),

@@ -266,10 +266,10 @@ function reference(scene: PlacedScene, model: SummaryModel, heights: readonly nu
 
   function verify(
     camera: ViewportCamera,
-    choice: Selection,
+    choice: Pick<Selection, 'active' | 'level'>,
     view: RegionView,
     history: Selection | undefined,
-    unlimited: boolean,
+    unlimited: boolean | 'retained',
     drawn?: Map<string, DrawnSupport>,
   ) {
     const active = new Set<number>();
@@ -312,7 +312,13 @@ function reference(scene: PlacedScene, model: SummaryModel, heights: readonly nu
       const maximum = !open ? SUMMARY : part.children.length ? OPEN : full ? FULL : COARSE;
       // With unlimited space the direct traversal predicts the entire cut.
       // Under pressure, decode each admitted replacement and check its coverage.
-      if (unlimited) {
+      if (unlimited === 'retained') {
+        expect(
+          level === SUMMARY ||
+            (extent &&
+              (part.children.length ? level === OPEN : level === FULL || level === COARSE)),
+        ).toBeTruthy();
+      } else if (unlimited) {
         expect(level).toBe(maximum);
       } else {
         expect(
@@ -521,6 +527,55 @@ export function checkFlatCoverage(scene: PlacedScene, snapshot: SceneSnapshot): 
     const far = frame();
     expect(far.choice.visited).toBe(1);
     expect(far.view.visibleInstances).toBe(1);
+
+    // Price and decode both submitted lists during a real zoom. The stationary
+    // selector sees the same successful inputs, independent of the displayed cut.
+    const moving = replay(camera, 1);
+    const discrete = replay(camera, 1);
+    moving(0);
+    discrete();
+    camera.flyTo({ centerU: 332.5, centerV: 300, zoom }, 0);
+    moving(1);
+    discrete();
+    const mixed = moving(46);
+    const exact = discrete();
+    expect(mixed.blend?.weightB).toBe(0.25);
+    expect(mixed.choice.level).toEqual(exact.choice.level);
+    verify(
+      camera,
+      mixed.view,
+      mixed.view,
+      undefined,
+      'retained',
+      decode(camera, { choice: mixed.view, ids: mixed.ids }),
+    );
+    verify(
+      camera,
+      exact.choice,
+      exact.view,
+      exact.previous,
+      false,
+      decode(camera, { choice: exact.choice, ids: mixed.blend!.chunksB }),
+    );
+    for (const u of [336.1, 335.9, 665]) {
+      camera.flyTo({ centerU: u, centerV: 300, zoom }, 0);
+      const shown = moving(u === 665 ? 135 : 90);
+      const next = discrete();
+      expect(shown.choice.level).toEqual(next.choice.level);
+      expect(shown.choice.openOrder).toEqual(next.choice.openOrder);
+      const ids = shown.blend?.active === 'b' ? shown.blend.chunksB : shown.ids;
+      verify(
+        camera,
+        shown.view,
+        shown.view,
+        undefined,
+        'retained',
+        decode(camera, { choice: shown.view, ids }),
+      );
+    }
+    const final = moving(500);
+    expect(final.blend).toBeUndefined();
+    expect(final.ids).toEqual(discrete().ids);
   }
   return model;
 }

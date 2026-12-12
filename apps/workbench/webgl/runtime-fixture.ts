@@ -51,6 +51,7 @@ interface RuntimeLab {
   area(this: void, xCss: number, yCss: number, widthCss: number, heightCss: number): number[];
   resetTrace(this: void): void;
   holdFrames(this: void, hold: boolean): void;
+  step(this: void, ms?: number): ReturnType<Engine['getStats']>;
   ticks(this: void, count: number): Promise<void>;
   scene(this: void, offset?: number, count?: number, shift?: number): Layout.PlacedScene;
   pack(this: void): StrateGL.WorldPack;
@@ -62,7 +63,7 @@ declare global {
   }
 }
 
-export async function runtimePage(page: Page): Promise<void> {
+export async function runtimePage(page: Page, { manual = false } = {}): Promise<void> {
   await page.route('https://runtime.test/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (/^\/[\w-]+\.mjs$/.test(path)) {
@@ -82,7 +83,7 @@ export async function runtimePage(page: Page): Promise<void> {
     });
   });
   await page.goto('https://runtime.test/');
-  await page.evaluate(async () => {
+  async function initialize(manual: boolean) {
     const api = await import('strategl');
     const layout = await import('strategl/layout');
     const host = document.querySelector<HTMLDivElement>('#host')!;
@@ -93,6 +94,11 @@ export async function runtimePage(page: Page): Promise<void> {
     const suspended = new Map<number, FrameRequestCallback>();
     const resumed = new Map<number, number>();
     let holdingFrames = false;
+    let time = 0;
+    let manualId = 0;
+    if (manual) {
+      Object.defineProperty(performance, 'now', { value: () => time });
+    }
     const faults = { noContext: false, noRendererInfo: false, failLink: false };
     const trace: Trace = {
       writes: [],
@@ -118,6 +124,10 @@ export async function runtimePage(page: Page): Promise<void> {
     let heightCss = 0;
     window.requestAnimationFrame = (callback) => {
       trace.requests++;
+      if (manual) {
+        suspended.set(++manualId, callback);
+        return manualId;
+      }
       const id = frame((time) => {
         if (holdingFrames) {
           suspended.set(id, callback);
@@ -129,6 +139,9 @@ export async function runtimePage(page: Page): Promise<void> {
     };
     window.cancelAnimationFrame = (id) => {
       suspended.delete(id);
+      if (manual) {
+        return;
+      }
       const replacement = resumed.get(id);
       resumed.delete(id);
       cancelFrame(replacement ?? id);
@@ -364,6 +377,9 @@ export async function runtimePage(page: Page): Promise<void> {
             0;
       },
       holdFrames(hold) {
+        if (manual) {
+          throw new Error('Use step() for manual frames');
+        }
         holdingFrames = hold;
         if (!hold) {
           for (const [id, callback] of suspended) {
@@ -377,6 +393,19 @@ export async function runtimePage(page: Page): Promise<void> {
           }
           suspended.clear();
         }
+      },
+      step(ms = 0) {
+        if (!manual) {
+          throw new Error('Enable manual frames before mounting');
+        }
+        time += ms;
+        // Defer new requests to the next tick, honoring cancellations within this one.
+        for (const [id, callback] of [...suspended]) {
+          if (suspended.delete(id)) {
+            callback(time);
+          }
+        }
+        return engine.getStats();
       },
       async ticks(count) {
         for (let i = 0; i < count; i++) {
@@ -482,21 +511,35 @@ export async function runtimePage(page: Page): Promise<void> {
       },
     };
     window.runtimeLab = lab;
-  });
+  }
+  await page.evaluate(initialize, manual);
 }
 
 /** Wait for the next successful frame (or any published frame when no ID is supplied). */
 export async function rendered(page: Page, after = 0): Promise<void> {
+  await waitForFrame(page, after, false);
+}
+
+/** Drive manual frames through asynchronous resize and shader setup without advancing time. */
+export async function startFrames(page: Page, after = 0): Promise<void> {
+  await waitForFrame(page, after, true);
+}
+
+async function waitForFrame(page: Page, after: number, manual: boolean): Promise<void> {
   await expect
     .poll(
       () =>
-        page.evaluate((id) => {
-          const stats = window.runtimeLab.engine.getStats();
-          if (stats.state === 'failed') {
-            throw new Error(stats.error?.message ?? 'Runtime backend failed');
-          }
-          return stats.frameId > id;
-        }, after),
+        page.evaluate(
+          ({ after, manual }) => {
+            const lab = window.runtimeLab;
+            const stats = manual ? lab.step() : lab.engine.getStats();
+            if (stats.state === 'failed') {
+              throw new Error(stats.error?.message ?? 'Runtime backend failed');
+            }
+            return stats.frameId > after;
+          },
+          { after, manual },
+        ),
       { timeout: 20_000 },
     )
     .toBe(true);

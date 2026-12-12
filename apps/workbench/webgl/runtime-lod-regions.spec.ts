@@ -1,27 +1,9 @@
 import { writeFile } from 'node:fs/promises';
 import { expect, test, type Page } from '@playwright/test';
-import type { LayoutGraph, ViewMode } from 'strategl';
+import type { ViewMode } from 'strategl';
 import { rendered, runtimePage } from './runtime-fixture.js';
 import { showPitch, summaryPage } from './runtime-summaries-fixture.js';
-
-// Same grid inputs as the regions preset. Build them here so the probe can
-// also add a third participant without a private runtime inspection hook.
-function neighbors(owners: string[]): LayoutGraph {
-  return {
-    containers: [{ id: 'P', parentId: null }, ...owners.map((id) => ({ id, parentId: 'P' }))],
-    nodes: owners.flatMap((containerId) =>
-      Array.from({ length: 64 }, (_, i) => ({
-        id: containerId.toLowerCase() + i,
-        containerId,
-        footprint: [i < 61 ? 1 : 3, 1] as const,
-        heightEnvelope: i === 0 ? 4 : 1,
-        attributes: { metric: Number(i === 0) },
-      })),
-    ),
-    landmarks: [],
-    edges: [],
-  };
-}
+import { neighbors } from './summary-graph.js';
 
 async function displayed(page: Page) {
   return page.evaluate(() => {

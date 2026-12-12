@@ -12,9 +12,10 @@ import type {
   ViewMode,
 } from 'strategl';
 import { summaryGraph } from './summary-graph.js';
-import { rendered, runtimePage } from './runtime-fixture.js';
+import { rendered, runtimePage, startFrames } from './runtime-fixture.js';
 
 interface SummaryOptions {
+  manual?: boolean;
   mode?: ViewMode;
   maxInstances?: number;
   fullWindow?: boolean;
@@ -48,9 +49,10 @@ declare global {
 }
 
 export async function summaryPage(page: Page, options: SummaryOptions = {}): Promise<void> {
-  await runtimePage(page);
+  await runtimePage(page, options);
   await page.evaluate(
     ({
+      manual,
       mode = 'plan',
       pitch = 0.5,
       maxInstances = 48_000,
@@ -83,6 +85,7 @@ export async function summaryPage(page: Page, options: SummaryOptions = {}): Pro
         scene,
         lod: { maxInstances },
         viewMode: mode,
+        reducedMotion: !manual,
         interaction: {
           ...(controlled && { selection: [], hover: null }),
           onSelectionChange: (event) => events.selection.push(event),
@@ -127,7 +130,7 @@ export async function summaryPage(page: Page, options: SummaryOptions = {}): Pro
     },
     { ...options, graph: options.graph ?? summaryGraph() },
   );
-  await rendered(page);
+  await (options.manual ? startFrames(page) : rendered(page));
 }
 
 export async function showPitch(page: Page, pitch: number, center = 'R'): Promise<void> {

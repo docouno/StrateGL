@@ -104,7 +104,14 @@ export interface EngineStats {
   readonly gpuRenderer: string | null;
   readonly viewMode: ViewMode;
   readonly detail: FrameDetail;
-  /** All instanced rows submitted by the main view, including overlays. */
+  /** Present only when two complete main views were composited. */
+  readonly detailTransition: {
+    readonly weightB: number;
+    readonly active: 'a' | 'b';
+    readonly submittedA: number;
+    readonly submittedB: number;
+  } | null;
+  /** Sum of both main views, including interactive overlays once. */
   readonly submittedInstances: number;
   readonly deferredExpansions: number;
   /** Minimum root coverage when it exceeds the budget. */
@@ -240,6 +247,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let frameQueued = false;
   let preparing = false;
   let continuous = false;
+  let reduce = false;
   let shapeRevision = 0;
   let shownShape = -1;
   let shown = false;
@@ -295,7 +303,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     widthCss: 0,
     heightCss: 0,
   };
+  const transitionStats = { weightB: 0, active: 'a' as 'a' | 'b', submittedA: 0, submittedB: 0 };
   const sample: Mutable<FrameStats> = {
+    detailTransition: null,
     viewMode: camera.mode,
     detail: scene.lod ? 'empty' : 'full',
     submittedInstances: 0,
@@ -339,6 +349,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function discardPresentation(): void {
     shown = false;
+    lodFrame?.reset();
     pressed = undefined;
     shownShape = -1;
     previews?.resetCommitted();
@@ -469,9 +480,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function applyMotion(): void {
-    camera.setReducedMotion(
-      reducedMotion === 'system' ? (motion?.matches ?? false) : reducedMotion,
-    );
+    const next = reducedMotion === 'system' ? (motion?.matches ?? false) : reducedMotion;
+    if (next !== reduce) {
+      reduce = next;
+      camera.setReducedMotion(reduce);
+      if (reduce && lodFrame?.transitioning) {
+        // A second preference change before the next RAF must not revive the blend.
+        lodFrame.reset();
+        invalidate();
+      }
+    }
   }
 
   function watchResolution(): void {
@@ -543,7 +561,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           highlights!,
           presentation!,
         );
-        candidate = lodFrame.prepare(margin, selection, regions);
+        candidate = lodFrame.prepare(margin, now, reduce, selection, regions);
         visible = candidate.visibleInstances;
         detail = 'coarse';
       } else {
@@ -599,17 +617,28 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         drawIds.length = draws;
       }
       const prepMs = clock.now() - prepStart;
-      if (!renderer.draw(submission)) {
+      const blend = lodFrame?.blend;
+      if (!renderer.draw(submission, blend)) {
         continuous = false;
         return;
       }
 
+      const submittedB = blend?.submittedB ?? 0;
       check(
-        expected === undefined || expected === renderer.submittedInstances,
+        expected === undefined ||
+          (expected === renderer.submittedInstances && lodFrame!.expectedB === submittedB),
         'Unexpected main view submission',
       );
       stagedHighlights = false;
+      lodFrame?.commit();
       selection = lodFrame?.selection;
+      if (blend) {
+        transitionStats.active = blend.active;
+        transitionStats.weightB = blend.weightB;
+        transitionStats.submittedB = submittedB;
+        transitionStats.submittedA = renderer.submittedInstances - submittedB;
+      }
+      sample.detailTransition = blend ? transitionStats : null;
       sample.submittedInstances = renderer.submittedInstances;
       sample.requiredInstances = selection?.requiredInstances ?? null;
       sample.deferredExpansions = selection?.deferredExpansions ?? 0;
@@ -639,7 +668,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       directDetail = detail;
       presentation!.commit();
       input!.commit();
-      if (animated) {
+      if (animated || lodFrame?.transitioning) {
         invalidate();
       }
       try {
@@ -953,6 +982,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const previousMode = camera.mode;
       camera.setViewMode(mode);
       if (camera.mode !== previousMode) {
+        lodFrame?.reset();
         resizeAnchor = null;
       }
     },
@@ -1027,6 +1057,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const state = backend?.state ?? 'disposed';
       return Object.freeze({
         ...sample,
+        detailTransition: sample.detailTransition && Object.freeze({ ...sample.detailTransition }),
         backend: 'webgl2',
         state,
         error: backend?.error ?? terminalError,

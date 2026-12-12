@@ -26,6 +26,7 @@ import {
   type TemplateData,
 } from './descriptors.js';
 import {
+  createBlendShaders,
   createGroundShaders,
   createLineShaders,
   createResolveShaders,
@@ -47,6 +48,21 @@ const PALETTE_ROLES = ['field', 'outline', 'hairline', 'contact', 'accent'] as c
 const WHITE: SrgbColor = [1, 1, 1, 1];
 const TRANSPARENT: SrgbColor = [0, 0, 0, 0];
 type LinearColor = [number, number, number, number];
+
+/** Only the mounted engine owns both resident cuts and their interactive overlays. */
+export interface DetailBlend {
+  readonly chunksB: readonly ResourceId[];
+  readonly weightB: number;
+  readonly active: 'a' | 'b';
+  readonly highlights: readonly ResourceId[];
+  /** Output for the engine to read only after a successful draw. */
+  submittedB: number;
+}
+
+interface ColorTarget {
+  readonly framebuffer: WebGLFramebuffer;
+  readonly color: WebGLTexture;
+}
 
 interface Mesh {
   owners?: number;
@@ -289,12 +305,15 @@ export class WebGLRenderer {
   private readonly volumes: GLProgram<VolumeUniform>;
   private readonly lod?: LodPass;
   private readonly bayer?: GLProgram<VolumeUniform>;
+  private readonly blend?: GLProgram<'u_linear'>;
   private readonly resolve: GLProgram<ResolveUniform>;
   private readonly programs;
   private resolveVao!: WebGLVertexArrayObject;
-  private framebuffer!: WebGLFramebuffer;
-  private color!: WebGLTexture;
+  private main!: ColorTarget;
+  private spare?: ColorTarget;
+  private spareReady = false;
   private depth!: WebGLRenderbuffer;
+  private readonly depthRange = { originU: 0, originV: 0, far: Infinity, near: -Infinity };
   private linearFormat = 0;
   private width = 0;
   private height = 0;
@@ -320,8 +339,10 @@ export class WebGLRenderer {
       this.lines = new GLProgram(this.resources, createLineShaders());
       this.volumes = new GLProgram(this.resources, createVolumeShaders(assemblyDepth));
       if (experimentalLod) {
-        this.lod = new LodPass(this.resources);
+        this.lod = new LodPass(gl);
         this.bayer = new GLProgram(this.resources, createVolumeShaders(false, true));
+      } else if (assemblyDepth) {
+        this.blend = new GLProgram(this.resources, createBlendShaders());
       }
       this.resolve = new GLProgram(this.resources, createResolveShaders(experimentalLod));
       this.programs = [
@@ -330,6 +351,7 @@ export class WebGLRenderer {
         this.volumes,
         this.resolve,
         ...(this.bayer ? [this.bayer] : []),
+        ...(this.blend ? [this.blend] : []),
       ] as const;
     } catch (error) {
       this.resources.dispose();
@@ -409,6 +431,10 @@ export class WebGLRenderer {
       gl.uniform1i(this.bayer.locations.u_albedo, 0);
       gl.uniform1i(this.bayer.locations.u_masks, 1);
     }
+    if (this.blend) {
+      gl.useProgram(this.blend.program);
+      gl.uniform1i(this.blend.locations.u_linear, 0);
+    }
     gl.useProgram(this.volumes.program);
     gl.uniform1i(this.volumes.locations.u_albedo, 0);
     gl.uniform1i(this.volumes.locations.u_masks, 1);
@@ -425,8 +451,7 @@ export class WebGLRenderer {
     // Both formats blend in linear space. Encoding the 8-bit target in sRGB
     // preserves dark colors that would be rounded away in a linear RGBA8 target.
     this.linearFormat = gl.getExtension('EXT_color_buffer_float') ? gl.RGBA16F : gl.SRGB8_ALPHA8;
-    this.framebuffer = resources.keep(gl.createFramebuffer(), (f) => gl.deleteFramebuffer(f));
-    this.color = this.texture(gl.NEAREST);
+    this.main = this.colorTarget();
     this.depth = resources.keep(gl.createRenderbuffer(), (r) => gl.deleteRenderbuffer(r));
     resources.check('Initialize renderer');
   }
@@ -921,14 +946,19 @@ export class WebGLRenderer {
     this.gl.bindBuffer(this.gl.ARRAY_BUFFER, null);
   }
 
-  private target(width: number, height: number): void {
+  private colorTarget(): ColorTarget {
     const { gl, resources } = this;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.framebuffer);
-    if (this.width === width && this.height === height) {
-      return;
-    }
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.color);
+    return {
+      framebuffer: resources.keep(gl.createFramebuffer(), (f) => gl.deleteFramebuffer(f)),
+      color: this.texture(gl.NEAREST),
+    };
+  }
+
+  private resizeColor(target: ColorTarget, width: number, height: number): void {
+    const { gl, resources } = this;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, target.color);
     gl.texImage2D(
       gl.TEXTURE_2D,
       0,
@@ -940,18 +970,40 @@ export class WebGLRenderer {
       this.linearFormat === gl.RGBA16F ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE,
       null,
     );
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.color, 0);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target.color, 0);
     gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.bindRenderbuffer(gl.RENDERBUFFER, this.depth);
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.depth);
-    gl.bindRenderbuffer(gl.RENDERBUFFER, null);
     resources.check('Resize render target');
     if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       throw new WebGL2Error('GPU_RESOURCE_FAILED', 'Linear framebuffer is incomplete');
     }
-    this.width = width;
-    this.height = height;
+  }
+
+  private target(width: number, height: number): void {
+    const { gl } = this;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
+    if (this.width !== width || this.height !== height) {
+      gl.bindRenderbuffer(gl.RENDERBUFFER, this.depth);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      this.resizeColor(this.main, width, height);
+      this.width = width;
+      this.height = height;
+      // Recheck the second FBO after any change to the shared depth storage,
+      // even if intervening single frames returned to the original dimensions.
+      this.spareReady = false;
+    }
+  }
+
+  private secondTarget(): WebGLTexture {
+    const { gl } = this;
+    const target = (this.spare ??= this.colorTarget());
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+    if (!this.spareReady) {
+      this.resizeColor(target, this.width, this.height);
+      this.spareReady = true;
+    }
+    return target.color;
   }
 
   private view(
@@ -1151,6 +1203,41 @@ export class WebGLRenderer {
     return submitted;
   }
 
+  // Both complete views share one normalization. A different depth origin or
+  // scale could reverse a near tie on a neighbour that never changed detail.
+  private prepareView(
+    view: RenderView,
+    chunks: ReadonlyMap<ResourceId, ChunkData>,
+    ids = view.chunks,
+    next: readonly ResourceId[] = EMPTY,
+  ): void {
+    this.setPalette(view.palette);
+    const nativeIso = view.camera.mode === 'isometric' && !this.assemblyDepth;
+    const range = this.depthRange;
+    let far = Infinity;
+    let near = -Infinity;
+    for (let i = 0, n = ids.length + next.length; i < n; i++) {
+      const id = i < ids.length ? ids[i]! : next[i - ids.length]!;
+      const { source, bounds } = chunks.get(id)!;
+      if (!bounds) {
+        continue;
+      }
+      if (far === Infinity) {
+        range.originU = source.originU;
+        range.originV = source.originV;
+      }
+      const offset = nativeIso
+        ? ISO_HEIGHT * (source.originU - range.originU + (source.originV - range.originV))
+        : 0;
+      const low = (nativeIso ? ISO_HEIGHT * (bounds.minU + bounds.minV) : 0) + bounds.minZ;
+      const high = (nativeIso ? ISO_HEIGHT * (bounds.maxU + bounds.maxV) : 0) + bounds.maxZ;
+      far = Math.min(far, offset + low);
+      near = Math.max(near, offset + high);
+    }
+    range.far = far;
+    range.near = near;
+  }
+
   private volumePass(
     ids: readonly ResourceId[],
     chunks: ReadonlyMap<ResourceId, ChunkData>,
@@ -1160,9 +1247,9 @@ export class WebGLRenderer {
     h: number,
     zoom: number,
     iso: boolean,
-    depthIds: readonly ResourceId[],
   ): number {
-    if (!this.atlas) {
+    const { far, near, originU, originV } = this.depthRange;
+    if (!this.atlas || far === Infinity) {
       return 0;
     }
     const { gl } = this;
@@ -1170,32 +1257,6 @@ export class WebGLRenderer {
     const volumes = dither ? this.bayer! : this.volumes;
     const u = volumes.locations;
     const nativeIso = iso && !this.assemblyDepth;
-    let baseOriginU = 0;
-    let baseOriginV = 0;
-    let hasVolumes = false;
-    let far = Infinity;
-    let near = -Infinity;
-    for (let i = 0; i < depthIds.length; i++) {
-      const { source, bounds } = chunks.get(depthIds[i]!)!;
-      if (!bounds) {
-        continue;
-      }
-      if (!hasVolumes) {
-        baseOriginU = source.originU;
-        baseOriginV = source.originV;
-        hasVolumes = true;
-      }
-      const offset = nativeIso
-        ? ISO_HEIGHT * (source.originU - baseOriginU + (source.originV - baseOriginV))
-        : 0;
-      const low = (nativeIso ? ISO_HEIGHT * (bounds.minU + bounds.minV) : 0) + bounds.minZ;
-      const high = (nativeIso ? ISO_HEIGHT * (bounds.maxU + bounds.maxV) : 0) + bounds.maxZ;
-      far = Math.min(far, offset + low);
-      near = Math.max(near, offset + high);
-    }
-    if (!hasVolumes) {
-      return 0;
-    }
     const center = 0.5 * (far + near);
     // Keep an interior margin so a rounded extreme never clips an outer face.
     const depthScale = 1.98 / Math.max(near - far, 1);
@@ -1245,7 +1306,7 @@ export class WebGLRenderer {
       }
       this.origin(u, source.originU - centerU, source.originV - centerV);
       const offset = nativeIso
-        ? ISO_HEIGHT * (source.originU - baseOriginU + (source.originV - baseOriginV))
+        ? ISO_HEIGHT * (source.originU - originU + (source.originV - originV))
         : 0;
       const shift = offset - center;
       const shiftHi = Math.fround(shift);
@@ -1282,15 +1343,14 @@ export class WebGLRenderer {
   private drawView(
     view: RenderView,
     chunks: ReadonlyMap<ResourceId, ChunkData>,
-    depthIds = view.chunks,
+    ids = view.chunks,
   ): number {
     const { gl } = this;
-    const { background, chunks: ids } = view;
+    const { background } = view;
     const { centerU, centerV, widthCss: w, heightCss: h, mode, zoom } = view.camera;
     const iso = mode === 'isometric';
     const scale = iso ? zoom / 2 : zoom;
 
-    this.setPalette(view.palette);
     gl.depthMask(true);
     const a = background[3];
     gl.clearColor(
@@ -1304,15 +1364,34 @@ export class WebGLRenderer {
     // All ground comes before any corridor, including across chunk boundaries.
     let submitted = this.groundPass(ids, chunks, centerU, centerV, w, h, scale, iso);
     submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, false);
-    submitted += this.volumePass(ids, chunks, centerU, centerV, w, h, scale, iso, depthIds);
+    submitted += this.volumePass(ids, chunks, centerU, centerV, w, h, scale, iso);
     submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, true);
     return submitted;
+  }
+
+  private blendViews(colorB: WebGLTexture, weightB: number): void {
+    const { gl } = this;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.main.framebuffer);
+    gl.disable(gl.DEPTH_TEST);
+    gl.depthMask(false);
+    gl.enable(gl.BLEND);
+    gl.blendColor(0, 0, 0, weightB);
+    gl.blendFunc(gl.CONSTANT_ALPHA, gl.ONE_MINUS_CONSTANT_ALPHA);
+    gl.useProgram(this.blend!.program);
+    gl.bindVertexArray(this.resolveVao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, colorB);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    gl.blendColor(0, 0, 0, 0);
   }
 
   draw(
     frame: RenderFrame,
     chunks: ReadonlyMap<ResourceId, ChunkData>,
     transition?: LodTransition,
+    blend?: DetailBlend,
   ): number {
     const { gl, resolve } = this;
     const { widthPx, heightPx } = frame;
@@ -1331,29 +1410,38 @@ export class WebGLRenderer {
       widthCss / widthPx,
       heightCss / heightPx,
     );
-    const ids = this.lod?.begin(frame.chunks, transition);
-    // Independently normalizing the depth interval can flip near ties even
-    // outside the damaged region. Keep both scale and reference origin fixed.
-    const depthIds =
-      transition?.method === 'composite' ? [...frame.chunks, ...transition.next] : ids;
-    const submitted = this.drawView(
-      ids && ids !== frame.chunks ? { ...frame, chunks: ids } : frame,
-      chunks,
-      depthIds,
-    );
-    if (this.lod && transition?.method === 'composite') {
-      const r = transition.clipCss;
-      this.lod.second(
-        widthPx,
-        heightPx,
-        this.linearFormat,
-        this.depth,
-        r
-          ? { x: r.x * ratioX, y: r.y * ratioY, width: r.width * ratioX, height: r.height * ratioY }
-          : { x: 0, y: 0, width: widthPx, height: heightPx },
-        transition.progress,
-        () => this.drawView({ ...frame, chunks: transition.next }, chunks, depthIds),
+    const ids = this.lod?.begin(frame.chunks, transition) ?? frame.chunks;
+    const next = blend?.chunksB ?? (transition?.method === 'composite' ? transition.next : EMPTY);
+    this.prepareView(frame, chunks, ids, next);
+    gl.disable(gl.SCISSOR_TEST);
+    let submitted = this.drawView(frame, chunks, ids);
+    if (blend) {
+      const colorB = this.secondTarget();
+      const rowsB = this.drawView(frame, chunks, next);
+      this.blendViews(colorB, blend.weightB);
+      const { centerU, centerV, zoom, mode } = frame.camera;
+      const iso = mode === 'isometric';
+      const highlights = this.linePass(
+        blend.highlights,
+        chunks,
+        centerU,
+        centerV,
+        widthCss,
+        heightCss,
+        iso ? zoom / 2 : zoom,
+        iso,
+        true,
       );
+      submitted += rowsB + highlights;
+      blend.submittedB = rowsB + (blend.active === 'b' ? highlights : 0);
+    } else if (
+      this.lod &&
+      transition?.method === 'composite' &&
+      this.lod.scissor(widthPx, heightPx, ratioX, ratioY, transition)
+    ) {
+      this.secondTarget();
+      this.drawView(frame, chunks, next);
+      gl.disable(gl.SCISSOR_TEST);
     }
 
     const views = frame.views ?? EMPTY;
@@ -1406,6 +1494,7 @@ export class WebGLRenderer {
         : camera.heightCss / rect.height / ratioY;
       this.viewport(x0, y0, clipWidth, clipHeight, centerX, centerY, cssPerPixelX, cssPerPixelY);
       gl.scissor(x0, y0, clipWidth, clipHeight);
+      this.prepareView(view, chunks);
       this.drawView(view, chunks);
     }
 
@@ -1419,9 +1508,9 @@ export class WebGLRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindVertexArray(this.resolveVao);
     gl.useProgram(resolve.program);
-    this.lod?.resolve(resolve.locations, this.color);
+    this.lod?.resolve(resolve.locations, this.spare?.color ?? this.main.color);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.color);
+    gl.bindTexture(gl.TEXTURE_2D, this.main.color);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE1);

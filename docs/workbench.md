@@ -8,13 +8,15 @@ Run `make setup`, then `make up app=workbench headless=1`. Open the URL from `ma
 
 **Controls** selects the preset, projection, color and motion preference. The two small-scene presets at the origin and at (+1,000,000, −1,000,000) use the same graph with matching sub-cell offsets. Multi-footprint presents a 1×1 node, a 3×1 node, and a 3×2 landmark. Press D to toggle the drawer or Escape to close it.
 
-Expand **Performance and state** to compare the last presented detail, exact visible objects, submitted instances, the main-view limit and deferred expansions. An unsupported budget shows both the required and available instance counts. FPS and p95 use up to 60 frame intervals from the current movement. A held drag that stops moving returns to **IDLE 0 FPS**. The first frame after a pause starts a new sample window.
+Expand **Performance and state** to compare the last presented detail, exact visible objects, submitted instances, the per-view limit and deferred expansions. During a blend the HUD shows the total submitted, the two view counts and which one controls interaction. An unsupported budget shows both the required and available instance counts. FPS and p95 use up to 60 frame intervals from the current movement. A held drag that stops moving returns to **IDLE 0 FPS**. The first frame after a pause starts a new sample window.
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
 ## Selectable spatial summaries
 
-Open `/?scene=lod-regions&mode=plan&motion=reduce`. The two regions start as summaries at a pitch of 2 CSS pixels per world unit. At 1280 × 720, focus the surface and press Home and then `]` to focus L. Zoom in about twice over the center. L opens while R keeps its peak. Select an ordinary object in L. Press Escape once to clear focus, then pan slightly right. L retains its detail. Press End to focus the right peak. R opens and the left selection stays stored. Repeat with `mode=isometric`.
+Open `/?scene=lod-regions&mode=plan&motion=allow&debug=none` with Prisms. Reverse a zoom before and after the midpoint. Watch the active side and submitted rows in **Performance and state**. A blend can exceed 154 rows in total while each view stays within the limit. Once settled the HUD returns to **IDLE 0 FPS**. Choose **Reduce** under **Reduced motion** for immediate changes or load `/?scene=lod-regions&mode=plan&motion=reduce`.
+
+The two regions start as summaries at a pitch of 2 CSS pixels per world unit. At 1280 × 720, focus the surface and press Home and then `]` to focus L. Zoom in about twice over the center. L opens while R keeps its peak. Select an ordinary object in L. Press Escape once to clear focus, then pan slightly right. L retains its detail. Press End to focus the right peak. R opens and the left selection stays stored. Repeat with `mode=isometric`.
 
 | Preset | Instance limit | What to inspect |
 | --- | ---: | --- |
@@ -60,3 +62,22 @@ For an intentional visual change, run `make update-workbench-snapshots`, inspect
 A warm initialization spans main-thread graph construction, snapshot packing, scene installation with buffer upload, camera fit and submission of the first frame. Each trajectory reports p50, p95 and maximum intervals between successive successful draw submissions. It also reports CPU frame preparation, runtime frame-start intervals, upload counts and detail level. Submission timing includes main-thread work and scheduling. GPU completion is asynchronous.
 
 The headless suite validates the runner and its invariants. At DPR 2, all three warm runs must finish under 150 ms and p95 must be at most 16.6 ms in **each** pan, zoom and projection-switch series. Run the [hardware benchmark](../apps/workbench/benchmark/README.md) on a desktop or laptop to verify those thresholds for its active GPU and record the machine and display profile.
+
+## Transition measurements
+
+Run `make benchmark-detail detail_width=640` for the [timing and memory protocol](../apps/workbench/benchmark/README.md#local-detail-transitions) and raw JSON. This sample used build `589263d`, Chromium 156.0.8078.80 with ANGLE SwiftShader, 640 × 360 CSS and backing pixels, DPR 1, dark Prisms and no debug overlays. The 10k Controls benchmark uses reduced motion and stays separate.
+
+Each row covers all successful frames after warmup, from the first command through idle. The second frame count is the reduced-motion control. Each interval starts at a mixed frame and ends at the next continuous frame. The two nearest-rank p95 values use the engine and submission callback clocks, respectively. A, B and total are independent maxima in submitted rows across mixed frames.
+
+| Scene | View | Frames allow / reduce | Interruptions | Intervals | p95 ms frame / submission | Max A / B / total | Peak GL bytes | Sampled JS heap MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| lod-regions | plan | 134 / 22 | 4 | 104 | 40.5 / 40.6 | 140 / 140 / 268 | 4,599,872 | 8.3 |
+| lod-regions | isometric | 126 / 22 | 4 | 96 | 40.6 / 40.8 | 144 / 144 / 274 | 4,599,872 | 8.4 |
+| spatial-summaries | plan | 221 / 24 | 4 | 181 | 24.3 / 24.6 | 218 / 218 / 292 | 4,477,864 | 7.3 |
+| spatial-summaries | isometric | 214 / 24 | 4 | 174 | 41.8 / 41.9 | 290 / 290 / 364 | 4,477,864 | 7.4 |
+| lod-flat-100k | plan | 16 / 8 | 0 | 6 | 178.7 / 178.0 | 1,927 / 7,303 / 9,230 | 65,008,544 | 254.7 |
+| lod-flat-100k | isometric | 12 / 8 | 0 | 2 | 316.4 / 313.7 | 2,616 / 9,960 / 12,576 | 65,008,544 | 298.4 |
+
+The 100k pan is a coverage and budget check. The single overview submitted up to 26,933 rows in plan and 26,935 in isometric. The mixed sample sizes are too small to characterize latency. At 1280 × 720 the four main timing runs captured 267 intervals with p95 between 76.0 and 107.2 ms. The 100k isometric memory replay missed every mixed frame after warmup at that size, so the runner rejected the series. The table uses a complete repeat at 640 × 360. None of these timings establish hardware frame rates. Each side stayed within its cap of 154, 48,000 or 32,000 rows, respectively. Warm replays recorded zero chunk uploads and zero attribute upload bytes.
+
+Separate replays tracked simultaneous logical GL storage with three bytes per D24 pixel. Peak growth over a warm single view was 1,845,504 bytes for the neighbors and 1,843,200 elsewhere. The extra RGBA16F color alone accounted for 1,843,200 bytes. Repetition after warmup did not increase the peak. The transition controller adds four level arrays with one byte per region in each, totaling 12, 20 and 8,588 bytes across the respective scenes. JS lists, the page and the recorder contribute to the observed heap peak sampled via `performance.memory.usedJSHeapSize` at each successful frame. These peaks have distinct scopes and cannot be added to estimate VRAM or RSS.
