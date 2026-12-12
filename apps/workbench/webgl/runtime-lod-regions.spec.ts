@@ -272,88 +272,99 @@ for (const dpr of [1, 2]) {
   });
 }
 
-for (const returning of [false, true]) {
-  test(
-    'reserves the incoming ' +
-      (returning ? 'restored node' : 'container outline') +
-      ' before opening a branch',
-    async ({ page }) => {
-      await runtimePage(page);
-      const maxInstances = returning ? 26 : 69;
-      await page.evaluate(
-        ({ returning, maxInstances }) => {
-          const { host, layout, mount } = window.runtimeLab;
-          host.style.width = host.style.height = '100px';
-          const owner = returning ? 'P' : 'L';
-          const { scene } = layout.layoutGraph({
-            containers: returning
+// A 0.2 CSS px pan can grow the fallback perimeter before the requested
+// object enters, including when it stays just outside the other axis.
+for (const { focus, owner, maxInstances, centerU, zoom = 8, visible = 1, coarse } of [
+  { focus: 'P', owner: 'L', maxInstances: 69, centerU: -5, zoom: 2 },
+  { focus: 'n3', owner: 'P', maxInstances: 26, centerU: 7.5, zoom: 4 },
+  { focus: 'n0', owner: 'P', maxInstances: 62, centerU: 0, visible: 0 },
+  { focus: 'n6', owner: 'P', maxInstances: 62, centerU: 7.5 },
+  { focus: 'n6', owner: 'P', maxInstances: 64, centerU: 7.5, visible: 38, coarse: true },
+  { focus: 'n6', owner: 'L', maxInstances: 70, centerU: 13.5 },
+  { focus: 'n6', owner: 'L', maxInstances: 72, centerU: 13.5, visible: 38, coarse: true },
+]) {
+  test(`reserves the incoming outline for ${owner}/${focus} at budget ${maxInstances}`, async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    await page.evaluate(
+      ({ owner, focus, centerU, zoom, maxInstances }) => {
+        const { host, layout, mount } = window.runtimeLab;
+        host.style.width = host.style.height = '100px';
+        const { scene } = layout.layoutGraph({
+          containers:
+            owner === 'P'
               ? [{ id: 'P', parentId: null }]
               : [
                   { id: 'P', parentId: null },
                   { id: 'L', parentId: 'P' },
                 ],
-            nodes: Array.from({ length: returning ? 16 : 50 }, (_, i) => ({
-              id: 'n' + i,
-              containerId: owner,
-              heightEnvelope: 1,
-            })),
-            edges: [],
-            landmarks: [],
-          });
-          const engine = mount({
-            scene: layout.packScene(scene),
-            viewMode: 'plan',
-            lod: { maxInstances },
-          });
-          engine.flyTo({ centerU: returning ? 7.5 : -5, centerV: 5, zoom: returning ? 4 : 2 }, 0);
-        },
-        { returning, maxInstances },
-      );
-      await rendered(page);
-      const previous = await page.evaluate((returning) => {
+          nodes: Array.from({ length: focus === 'n3' ? 16 : 50 }, (_, i) => ({
+            id: 'n' + i,
+            containerId: owner,
+            heightEnvelope: 1,
+          })),
+          edges: [],
+          landmarks: [],
+        });
+        const engine = mount({
+          scene: layout.packScene(scene),
+          viewMode: 'plan',
+          lod: { maxInstances },
+        });
+        engine.flyTo({ centerU, centerV: 5, zoom }, 0);
+      },
+      { owner, focus, centerU, zoom, maxInstances },
+    );
+    await rendered(page);
+    const previous = await page.evaluate(
+      ({ focus, centerU }) => {
         const { engine } = window.runtimeLab;
-        if (returning) {
+        if (focus === 'n3') {
           engine.interaction.select('P');
-          engine.interaction.setFocus('n3');
-          engine.flyTo({ centerU: 7.5, centerV: 5, zoom: 2 }, 0);
-        } else {
-          engine.interaction.setFocus('P');
         }
+        engine.interaction.setFocus(focus);
+        engine.flyTo({ centerU, centerV: 5, zoom: 2 }, 0);
         return engine.getStats().frameId;
-      }, returning);
-      await rendered(page, previous);
-      // A 0.2 CSS px pan brings the original target or the next chunk
-      // of the parent perimeter into view. Neither case can afford Coarse.
-      const start = returning ? -5.525 : 0.35;
-      for (const u of [start, start + 0.05, start]) {
-        const before = await page.evaluate((centerU) => {
+      },
+      { focus, centerU },
+    );
+    await rendered(page, previous);
+    const start = focus === 'n3' ? -5.525 : 0.35;
+    for (const u of [start, start + 0.05, start]) {
+      const before = await page.evaluate(
+        (pose) => {
           const { engine } = window.runtimeLab;
-          engine.flyTo({ centerU, centerV: 5, zoom: 4 }, 0);
+          engine.flyTo(pose, 0);
           return engine.getStats().frameId;
-        }, u);
-        await rendered(page, before);
-        const frame = await page.evaluate(() => {
-          const { engine, submissions } = window.runtimeLab;
-          const { detail, visibleInstances, deferredExpansions, submittedInstances } =
-            engine.getStats();
-          return {
-            detail,
-            visibleInstances,
-            deferredExpansions,
-            submittedInstances,
-            focus: engine.interaction.focusedId,
-            actual: submissions.at(-1)!.instances,
-          };
-        });
-        expect(frame).toMatchObject({
-          detail: 'summary',
-          visibleInstances: 1,
-          deferredExpansions: 1,
-          focus: 'P',
-          submittedInstances: frame.actual,
-        });
-        expect(frame.actual).toBeLessThanOrEqual(maxInstances);
+        },
+        { centerU: u, centerV: focus === 'n0' ? 14.525 : 5, zoom: 4 },
+      );
+      await rendered(page, before);
+      const frame = await page.evaluate(() => {
+        const { engine, submissions } = window.runtimeLab;
+        const { detail, visibleInstances, deferredExpansions, submittedInstances } =
+          engine.getStats();
+        return {
+          detail,
+          visibleInstances,
+          deferredExpansions,
+          submittedInstances,
+          focus: engine.interaction.focusedId,
+          actual: submissions.at(-1)!.instances,
+        };
+      });
+      expect(frame).toMatchObject({
+        detail: coarse ? 'coarse' : 'summary',
+        visibleInstances: visible,
+        deferredExpansions: coarse ? 0 : 1,
+        focus: focus === 'P' ? 'P' : owner,
+        submittedInstances: frame.actual,
+      });
+      expect(frame.actual).toBeLessThanOrEqual(maxInstances);
+      if (coarse && u > start) {
+        expect(frame.actual).toBe(maxInstances);
       }
-    },
-  );
+    }
+  });
 }

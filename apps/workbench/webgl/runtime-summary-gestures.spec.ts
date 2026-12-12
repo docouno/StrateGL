@@ -621,3 +621,28 @@ for (const changePeak of [true, false]) {
     });
   });
 }
+
+test('keeps a new press valid while a peak tint awaits its frame', async ({ page }) => {
+  await summaryPage(page, {
+    graph: {
+      containers: [{ id: 'R', parentId: null }],
+      nodes: [{ id: 'n0', containerId: 'R' }],
+      edges: [],
+      landmarks: [],
+    },
+    mode: 'isometric',
+    pitch: 2,
+    center: 'n0',
+  });
+  await page.mouse.move(320, 210);
+  expect(await hover(page)).toBe('n0');
+  await page.evaluate(() => {
+    const { engine, holdFrames } = window.runtimeLab;
+    holdFrames(true);
+    engine.patchAttribute('n0', 'lit', true);
+  });
+  await page.mouse.down();
+  await resume(page);
+  await page.mouse.up();
+  expect(await activations(page)).toEqual({ selection: ['n0'], background: 0 });
+});

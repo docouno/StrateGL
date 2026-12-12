@@ -81,13 +81,7 @@ export interface RuntimeHighlights {
     out: ResourceId[],
     offset: number,
   ): number;
-  cost(
-    id: string,
-    detail: AssemblyDetail,
-    camera: CameraView,
-    marginCss: number,
-    index: TargetIndex,
-  ): number;
+  objectCost(id: string, detail: AssemblyDetail, mode: ViewMode, index: TargetIndex): number;
   appendLod(
     view: LodView,
     camera: CameraView,
@@ -501,20 +495,9 @@ export function createHighlights(
       }
       return offset;
     },
-    cost(id, detail, camera, marginCss, index) {
+    objectCost(id, detail, mode, index) {
       // The pack's outline is opaque. Focus only adds dashes, never segments.
-      const slot = index.slots.get(id)!;
-      if (slot < index.containerCount) {
-        const fragmentIndex = index.primaryFragments[slot]!;
-        let rows = 0;
-        for (const piece of fragmentRows[fragmentIndex]!) {
-          if (intersects(camera, piece.bounds, marginCss)) {
-            rows += perimeter(piece, fragmentIndex).length / SEGMENT_STRIDE;
-          }
-        }
-        return rows;
-      }
-      if (camera.mode === 'plan') {
+      if (mode === 'plan') {
         // Grid footprints have positive, integer sides.
         return 4;
       }

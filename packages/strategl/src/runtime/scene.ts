@@ -11,6 +11,7 @@ import {
   checkRevision,
   prepareAtlas,
   prepareTemplate,
+  SEGMENT_STRIDE,
   validateChunk,
   validateInstancePatches,
   type ChunkData,
@@ -194,11 +195,11 @@ export function prepareScene(
             polylines: guides,
           });
         }
-        lodPages.addGround(region, id, bounds, grid);
-        register(id, {
-          ...page,
-          polylines: page.polylines!.filter((line) => line.color !== 'hairline'),
-        });
+        // Each grid ground page owns a single clipped fragment and no routes.
+        const polylines = page.polylines!.filter((line) => line.color !== 'hairline');
+        const perimeter = (polylines[0]?.segments.length ?? 0) / SEGMENT_STRIDE;
+        lodPages.addGround(region, { id, bounds, grid, perimeter });
+        register(id, { ...page, polylines });
       } else {
         register(id, page);
       }
@@ -307,7 +308,7 @@ export function prepareScene(
       return {
         patch,
         reshaped,
-        visualChanged: updates.length > 0 || !!edit?.changed,
+        visualChanged: updates.length > 0 || !!edit?.changes.length,
         changes: edit?.changes ?? [],
       };
     },

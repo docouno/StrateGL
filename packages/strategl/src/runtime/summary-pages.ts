@@ -61,7 +61,6 @@ export interface SummaryPages {
     updates: InstanceEdit[],
   ): {
     changes: readonly SummaryPageChange[];
-    changed: boolean;
     commit(press?: PressGeometry): void;
   };
 }
@@ -162,12 +161,12 @@ export function prepareSummaryPages(
         changes.some((change) => change.leaderChange) ||
         updates.some(({ update }, k) => k >= first && !!update.geometry);
       return {
-        changes,
-        changed,
+        // A tint update still writes a page but never changes the hit surface.
+        changes: changed ? changes : [],
         commit(press) {
           for (const [k, { regionIndex: i }] of changes.entries()) {
             const region = regions[i]!;
-            if (press) {
+            if (press && changed) {
               let displayed = press.regions.get(region);
               if (!displayed) {
                 displayed = { peak: region.peak!, silhouette: silhouettes[i]!, cells: new Map() };

@@ -25,6 +25,7 @@ interface GroundPage {
   readonly id: string;
   readonly bounds: Bounds;
   readonly grid: string | undefined;
+  readonly perimeter: number;
 }
 
 interface DetailPage {
@@ -48,8 +49,8 @@ export function createLodPages(model: SummaryModel, budget: number) {
   const ground = model.regions.map((): GroundPage[] => []);
   const detail = model.regions.map((): DetailPage[] => []);
   return {
-    addGround(part: number, id: string, bounds: Bounds, grid: string | undefined): void {
-      ground[part]!.push({ id, bounds, grid });
+    addGround(part: number, page: GroundPage): void {
+      ground[part]!.push(page);
     },
     addDetail(
       chunk: Chunk,
@@ -146,7 +147,6 @@ export function createLodFrame(
   const views = createRegionView(index, summary.overview);
   const blocks: string[] = [];
   const guides: string[] = [];
-  const groundTrees = ground.map(indexPages);
   const blockTrees = summary.blocks.map(indexPages);
   let pass = 0;
   let stroke = 0;
@@ -183,19 +183,68 @@ export function createLodFrame(
     focused = id !== null && index.slots.has(id) && rank >= 0 && visibleRank(index, camera, rank);
   }
 
+  // The field and its highlight have identical clipping. Charge both from
+  // the same pages once per primary, even on a deep technical focus path.
+  const fields = ground.map((pages) =>
+    pages.length
+      ? {
+          query: indexPages(pages),
+          visible: [] as GroundPage[],
+          pass: -1,
+          cost: 0,
+          wide: 0,
+          perimeter: 0,
+          widePerimeter: 0,
+        }
+      : undefined,
+  );
+  function field(part: number) {
+    const price = fields[part]!;
+    if (price.pass !== pass) {
+      price.pass = pass;
+      price.cost = price.wide = price.perimeter = price.widePerimeter = 0;
+      const surfaces = ground[part]!;
+      const patches = price.query?.(camera, pass, stroke + band);
+      let count = 0;
+      for (let i = 0, n = patches?.length ?? surfaces.length; i < n; i++) {
+        const page = surfaces[patches ? patches[i]! : i]!;
+        if (intersects(camera, page.bounds, stroke + band)) {
+          const cost = renderer.instanceCount(page.id, frame);
+          price.wide += cost;
+          price.widePerimeter += page.perimeter;
+          if (intersects(camera, page.bounds, stroke)) {
+            price.visible[count++] = page;
+            price.cost += cost;
+            price.perimeter += page.perimeter;
+          }
+        }
+      }
+      price.visible.length = count;
+    }
+    return price;
+  }
+
   function outline(id: string, level: number, margin: number) {
-    return highlights.cost(id, level === FULL ? 'full' : 'coarse', camera, margin, index);
+    const slot = index.slots.get(id)!;
+    if (slot < index.containerCount) {
+      const price = field(model.regionByFragment[index.primaryFragments[slot]!]!);
+      return margin ? price.widePerimeter : price.perimeter;
+    }
+    return highlights.objectCost(id, level === FULL ? 'full' : 'coarse', camera.mode, index);
   }
   const accepted = { cost: 0, reserve: 0 };
   const proposal = { cost: 0, reserve: 0 };
-  function focusOutline(part: number, state: number, margin: number): number {
-    const region = regions[part]!;
-    const object =
+  function focusOutline(id: string, state: number, margin: number): number {
+    return interaction.selected.has(id) ? 0 : outline(id, state, margin);
+  }
+
+  function presentsObject(part: number, state: number) {
+    return (
       rank >= 0 &&
-      (state === COARSE || state === FULL || (state === SUMMARY && region.peak?.rank === rank)) &&
-      (focused || (margin > 0 && visibleRank(index, camera, rank, margin)));
-    const id = object ? origin! : region.id;
-    return interaction.selected.has(id) ? 0 : outline(id, state, stroke + margin);
+      (state === COARSE ||
+        state === FULL ||
+        (state === SUMMARY && regions[part]!.peak?.rank === rank))
+    );
   }
 
   function focusCost(level: Uint8Array, changed: number, inBand: (i: number) => boolean) {
@@ -211,13 +260,24 @@ export function createLodFrame(
         pending = child;
       }
       const state = level[pending]!;
-      proposal.cost = focusOutline(pending, state, 0);
-      // The next address may enter under an already open parent. At the
-      // border a newly covered branch only has its minimum summary.
+      const exact = focused && presentsObject(pending, state);
+      const id = exact ? origin : regions[pending]!.id;
+      proposal.cost = focusOutline(id, state, 0);
+      // The current perimeter can grow before the child, then its peak,
+      // enters. Only one focus contour is drawn at any point in the band.
+      let wide = exact ? proposal.cost : focusOutline(id, state, band);
       const incoming = pending === cursor && state === OPEN && child >= 0 && inBand(child);
-      const wide = incoming
-        ? focusOutline(child, SUMMARY, band)
-        : focusOutline(pending, state, band);
+      if (incoming) {
+        wide = Math.max(wide, focusOutline(regions[child]!.id, SUMMARY, band));
+      }
+      const future = incoming ? SUMMARY : state;
+      if (
+        !exact &&
+        presentsObject(incoming ? child : pending, future) &&
+        visibleRank(index, camera, rank, band)
+      ) {
+        wide = Math.max(wide, focusOutline(origin, future, band));
+      }
       proposal.reserve = Math.max(0, wide - proposal.cost);
     }
     return proposal;
@@ -230,13 +290,11 @@ export function createLodFrame(
       return 0;
     }
     let cost =
-      region.kind === 'primary' && selected.has(region.id)
-        ? outline(region.id, level, stroke + margin)
-        : 0;
+      region.kind === 'primary' && selected.has(region.id) ? outline(region.id, level, margin) : 0;
     if (level === SUMMARY) {
       const peak = region.peak;
       if (peak && selected.has(peak.id) && visibleRank(index, camera, peak.rank, margin)) {
-        cost += outline(peak.id, COARSE, stroke + margin);
+        cost += outline(peak.id, COARSE, margin);
       }
     } else if (level !== OPEN && selected.size < region.rows.length) {
       for (const id of selected) {
@@ -244,7 +302,7 @@ export function createLodFrame(
         if (slot !== undefined && slot >= index.containerCount) {
           const rank = slot - index.containerCount;
           if (model.regionByRank[rank] === part && visibleRank(index, camera, rank, margin)) {
-            cost += outline(id, level, stroke + margin);
+            cost += outline(id, level, margin);
           }
         }
       }
@@ -252,7 +310,7 @@ export function createLodFrame(
       for (const rank of region.rows) {
         const id = idAtSlot(index.snapshot, index.containerCount + rank);
         if (selected.has(id) && visibleRank(index, camera, rank, margin)) {
-          cost += outline(id, level, stroke + margin);
+          cost += outline(id, level, margin);
         }
       }
     }
@@ -268,14 +326,15 @@ export function createLodFrame(
   }
   function visit(part: number, level: number, margin: number, out?: string[]): number {
     let count = 0;
-    const surfaces = ground[part]!;
-    const patches = groundTrees[part]?.(camera, pass, stroke + band);
-    for (let i = 0, n = patches?.length ?? surfaces.length; i < n; i++) {
-      const page = surfaces[patches ? patches[i]! : i]!;
-      if (intersects(camera, page.bounds, stroke + margin)) {
-        count += submit(page.id, out);
-        if (out && page.grid) {
-          guides.push(page.grid);
+    if (fields[part]) {
+      const price = field(part);
+      count = margin ? price.wide : price.cost;
+      if (out) {
+        for (const page of price.visible) {
+          out.push(page.id);
+          if (page.grid) {
+            guides.push(page.grid);
+          }
         }
       }
     }

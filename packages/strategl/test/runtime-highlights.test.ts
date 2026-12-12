@@ -146,8 +146,8 @@ function lodHighlights(snapshot: SceneSnapshot) {
     heightCss: 100,
     zoom: 1,
   } satisfies CameraView;
-  function cost(id: string, detail: 'coarse' | 'full' = 'coarse', margin = 0) {
-    return highlights.cost(id, detail, camera, margin, index);
+  function cost(id: string, detail: 'coarse' | 'full' = 'coarse') {
+    return highlights.objectCost(id, detail, camera.mode, index);
   }
   function show(ids: string[], layer: 'mandatory' | 'hover' | 'debug' = 'mandatory', margin = 0) {
     const view = {
@@ -232,7 +232,7 @@ test('prices pending and resident object outlines at their displayed detail with
   expect(overlays.size).toBe(0);
 });
 
-test('counts and appends the same clipped ground pieces including the closed CSS margin', () => {
+test('appends clipped ground pieces including the closed CSS margin', () => {
   const scene = sampleScene();
   const snapshot = packScene({
     ...scene,
@@ -243,18 +243,15 @@ test('counts and appends the same clipped ground pieces including the closed CSS
     routes: [],
     placements: [],
   });
-  const { camera, controller, highlights, cost, show, writes } = lodHighlights(snapshot);
+  const { camera, controller, highlights, show, writes } = lodHighlights(snapshot);
   Object.assign(camera, { mode: 'plan', widthCss: 4, heightCss: 4 });
-  expect(cost('root')).toBe(2);
   expect(writes).toHaveLength(0);
   controller.setFocus('root');
   highlights.sync(controller.getHighlights());
   expect(show(['root']).rows).toBe(2);
   writes.length = 0;
   camera.centerU = camera.centerV = 24;
-  expect(cost('root')).toBe(0);
   expect(show(['root']).rows).toBe(0);
-  expect(cost('root', 'coarse', 6)).toBe(12);
   expect(show(['root'], 'mandatory', 6).rows).toBe(12);
   expect(writes).toHaveLength(0);
 });

@@ -910,13 +910,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             regions?.level[change.regionIndex] === SUMMARY &&
             (change.leaderChange || presented.mode === 'isometric'),
         );
-        if (
-          shown &&
-          (changedSummary ||
-            (presented.mode === 'isometric' &&
-              (regions ? reshaped.length > 0 : reshaped.includes(directDetail))))
-        ) {
+        if (shown && changedSummary) {
           shapeRevision++;
+        } else if (shown && presented.mode === 'isometric' && reshaped.length) {
+          const index = getControllerTargetIndex(controller!)!;
+          const detail = regions
+            ? regions.detailAt(index.slots.get(id)! - index.containerCount)
+            : directDetail;
+          if (detail && reshaped.includes(detail)) {
+            shapeRevision++;
+          }
         }
         if (reshaped.length > 0) {
           highlights!.patch(id);

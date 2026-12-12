@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   buildFlatScene,
   buildSpatialIndex,
@@ -308,7 +308,11 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
   verifyPatch(1);
   expect(frame({ ...whole, zoom: 0.55 })).toEqual(before);
   const stable = overview.model.regions[a]!.cells.slice();
-  expect(patch('n0', 'lit', true)).toMatchObject({ visualChanged: true });
+  expect(patch('n0', 'lit', true)).toMatchObject({
+    visualChanged: true,
+    changes: [],
+    reshaped: [],
+  });
   stable.forEach((cell, i) => expect(overview.model.regions[a]!.cells[i]).toBe(cell));
 });
 
@@ -348,6 +352,55 @@ function placed(values: readonly [number, number, number, number][]): PlacedScen
     routes: [],
   };
 }
+
+it('prices a clipped container focus through the field index on pan', () => {
+  const scene = placed([]);
+  const { snapshot, binding } = prepare(
+    {
+      ...scene,
+      fragments: [{ ...scene.fragments[0]!, u: 0, v: 0, spanU: 665, spanV: 665 }],
+    },
+    true,
+  );
+  expect(snapshot.chunks).toHaveLength(1764);
+  const camera = createViewportCamera({
+    ...whole,
+    widthCss: 4,
+    heightCss: 4,
+    centerU: 8,
+    centerV: 8,
+    zoom: 1,
+  });
+  const reads = vi.spyOn(camera, 'centerU', 'get');
+  const highlights = createHighlights(
+    { setChunk() {}, setOverlay() {} },
+    snapshot,
+    world,
+    'test',
+    {},
+    true,
+  );
+  // Isolate the mandatory contour from the field's own draw price.
+  const lod = createLodFrame(
+    binding.lod!,
+    buildTargetIndex(snapshot),
+    { instanceCount: () => 0, state: 'ready', contextLost: false },
+    { camera, widthPx: 4, heightPx: 4, background: [0, 0, 0, 1], chunks: [] },
+    camera,
+    highlights,
+    { intent: { id: 'R', revision: 1 }, focusOrigin: 'R', selected: new Set<string>() },
+  );
+  lod.prepare(0);
+  expect(lod.selection.cost).toBe(2);
+  camera.flyTo({ centerU: 24, centerV: 24, zoom: 1 }, 0);
+  reads.mockClear();
+  lod.prepare(0);
+  expect(lod.selection.cost).toBe(0);
+  expect(reads.mock.calls.length).toBeLessThan(128);
+  // A closed margin of six touches the first three chunks on each near side.
+  lod.prepare(6);
+  expect(lod.selection.cost).toBe(6);
+});
 
 it('retains the top of a mean-height block when its low source chunk and ground are outside the frustum', () => {
   const { frame, patch, snapshot } = prepare(
