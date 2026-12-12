@@ -193,3 +193,24 @@ it('changes physical slots by weight alone without reordering any table', () => 
     expect(Math.abs(five.u - seven.u) + Math.abs(five.v - seven.v)).toBe(distance);
   }
 });
+
+it('keeps the first empty cut after a component of decimal-weight edges', () => {
+  const links: Link[] = [
+    ...Array.from({ length: 9 }, (_, i): Link => [0, i + 1, 0.1]),
+    [10, 11, 2],
+    ...Array.from({ length: 13 }, (_, i): Link => [Math.max(12, i + 11), i + 13, 1]),
+  ];
+  const graph = leaf(26, links);
+  // Both k=10 and k=12 cut no edges. The earlier cut leaves the next two
+  // components together for the next sweep and changes the slot of node 18.
+  const expected = reference(
+    graph.nodes.map((_, i) => i),
+    links,
+  );
+  expect(expected.indexOf(18)).toBe(22);
+  expect(order(graph)).toEqual(expected);
+  expect(layoutGraph(graph).scene.placements.find((p) => p.entityId === '18')).toMatchObject({
+    u: 3,
+    v: 7,
+  });
+});

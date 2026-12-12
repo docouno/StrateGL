@@ -110,3 +110,19 @@ it.each(['containers', 'nodes', 'landmarks', 'edges'])('requires a dense %s tabl
     expect(() => layoutGraph({ ...graph, [key]: rows })).toThrow(key);
   }
 });
+
+it('reports the offending field without coercing malformed input from JavaScript', () => {
+  const value = { toString: null };
+  const invalidFields: [string, unknown][] = [
+    ['container.id', { containers: [{ ...root, id: value }] }],
+    ['parent', { containers: [{ ...root, parentId: value }], landmarks: [] }],
+    ['id', { nodes: [{ ...node, id: value }] }],
+    ['spanU', { nodes: [{ ...node, footprint: [value, 1] }] }],
+    ['port', { nodes: [{ ...node, ports: [{ ...port, z: value }] }] }],
+    ['source', { edges: [{ ...edge, source: { entityId: value } }] }],
+    ['target', { edges: [{ ...edge, target: { ...edge.target, portId: value } }] }],
+  ];
+  for (const [field, patch] of invalidFields) {
+    expect(() => layoutGraph(Object.assign({}, graph, patch))).toThrow(new RegExp(field, 'i'));
+  }
+});

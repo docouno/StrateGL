@@ -75,6 +75,7 @@ export function weightedOrder<T extends Vertex>(items: T[]): T[] {
     const minSide = Math.ceil((hi - lo) / 3);
     let middle = Math.floor((lo + hi) / 2);
     let best = Infinity;
+    let crossing = 0;
     let cut = 0;
     let left = 0;
     for (let p = lo; p < hi - minSide; p++) {
@@ -84,10 +85,17 @@ export function weightedOrder<T extends Vertex>(items: T[]): T[] {
       for (const { to, weight } of items[i]!.neighbors) {
         const q = position[to]!;
         if (q >= lo && q < hi) {
-          cut += q < p ? -weight : weight;
+          const delta = q < p ? -1 : 1;
+          crossing += delta;
+          cut += delta * weight;
         }
       }
       finite(cut, 'cut weight');
+      // Adding and subtracting decimal weights can leave a residue even
+      // between disconnected components. An empty cut is exactly zero.
+      if (crossing === 0) {
+        cut = 0;
+      }
       const smaller = Math.min(left, volume - left);
       if (p + 1 >= lo + minSide && smaller > 0) {
         const score = Math.max(0, cut) / smaller;

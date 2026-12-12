@@ -47,7 +47,7 @@ function preorder(groups: Map<string, Group>): Group[] {
     } else {
       const parent = groups.get(parentId);
       if (!parent) {
-        throw new Error(`Unknown parent container: ${parentId}`);
+        throw new Error(`Unknown parent container for ${group.container.id}`);
       }
       parent.children.push(group);
     }
@@ -90,6 +90,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
   const containers: Container[] = [];
   forEachRow(graph.containers, 'containers', (container) => {
     const { id, parentId, ports } = container;
+    checkId(id, 'container.id');
     unique(
       groups,
       id,
@@ -114,6 +115,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
   const objects = new Map<string, Item>();
   function addObject(input: LayoutGraph['nodes'][number]): Node {
     const { id, containerId, footprint, heightEnvelope = 1, attributes, ports } = input;
+    checkId(id, 'object.id');
     const owner = groups.get(containerId);
     if (!owner) {
       throw new Error(`Unknown container for ${id}`);

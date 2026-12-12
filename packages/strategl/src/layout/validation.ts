@@ -19,7 +19,7 @@ export function checkId(id: string, field: string): void {
 
 export function uint32(value: number, field: string): number {
   if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-    throw new Error(`Invalid Uint32 ${field}: ${value}`);
+    throw new Error(`Invalid Uint32 ${field}`);
   }
   return value;
 }
@@ -85,8 +85,8 @@ export function checkPort(p: Port, u: number, v: number, owner: string): void {
     !onFace ||
     !Number.isFinite(p.u) ||
     !Number.isFinite(p.v) ||
-    !(p.u >= 0 && p.u <= u && p.v >= 0 && p.v <= v && p.z >= 0) ||
-    !Number.isFinite(p.z)
+    !Number.isFinite(p.z) ||
+    !(p.u >= 0 && p.u <= u && p.v >= 0 && p.v <= v && p.z >= 0)
   ) {
     throw new Error(`Invalid coordinates or side of port ${owner}/${p.id}`);
   }
@@ -139,20 +139,20 @@ export function indexEdges(
   owners: Owners,
   visit?: (edge: Edge) => void,
 ): Map<string, number> {
-  function checkEnd(end: EdgeEnd): void {
+  function checkEnd(end: EdgeEnd, edgeId: string, field: 'source' | 'target'): void {
     if (!end || typeof end !== 'object') {
-      throw new Error('Invalid edge endpoint');
+      throw new Error(`Invalid edge endpoint ${field} of ${edgeId}`);
     }
     const ports = owners.get(end.entityId);
     if (!ports || (end.portId !== undefined && !ports.has(end.portId))) {
-      throw new Error(`Unknown edge endpoint: ${end.entityId}/${end.portId ?? ''}`);
+      throw new Error(`Unknown edge endpoint ${field} of ${edgeId}`);
     }
   }
   const edgeIndices = new Map<string, number>();
   forEachRow(edges, 'edges', (edge, index) => {
     unique(edgeIndices, edge.id, index, 'edge.id');
-    checkEnd(edge.source);
-    checkEnd(edge.target);
+    checkEnd(edge.source, edge.id, 'source');
+    checkEnd(edge.target, edge.id, 'target');
     if (typeof edge.directed !== 'boolean') {
       throw new Error(`Invalid directed flag: ${edge.id}`);
     }
