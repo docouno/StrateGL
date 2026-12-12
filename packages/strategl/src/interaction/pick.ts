@@ -45,7 +45,14 @@ import { hasValidOrigin } from '../layout/validate-snapshot.js';
 import { isPhysicalSpan } from '../layout/validation.js';
 import { fitsVolumeExtent } from '../render/limits.js';
 import { readCameraView, type CameraView, type ReadCameraView } from '../viewport/camera.js';
-import { ISO_HEIGHT, lower, upper, type WorldPoint } from '../viewport/geometry.js';
+import {
+  ISO_HEIGHT,
+  includesPoint,
+  sweptExit,
+  lower,
+  upper,
+  type WorldPoint,
+} from '../viewport/geometry.js';
 import {
   getFastSilhouetteResolver,
   type SilhouetteResolver,
@@ -379,44 +386,6 @@ function readCheckedChunk(
   scratch.chunkOriginV = originV;
   scratch.nodeColsShared = nodeBuf !== null;
   scratch.landmarkColsShared = landmarkBuf !== null;
-}
-
-function includesPoint(
-  minU: number,
-  minV: number,
-  maxU: number,
-  maxV: number,
-  uLo: number,
-  uHi: number,
-  vLo: number,
-  vHi: number,
-): boolean {
-  return lower(minU) <= uHi && uLo <= upper(maxU) && lower(minV) <= vHi && vLo <= upper(maxV);
-}
-
-function sweptExit(
-  minU: number,
-  minV: number,
-  minZ: number,
-  maxU: number,
-  maxV: number,
-  maxZ: number,
-  uLo: number,
-  uHi: number,
-  vLo: number,
-  vHi: number,
-): number {
-  // Both axes have the same positive slope. Intersect their widened intervals
-  // before division, then clip to the vertical range of the box.
-  const exit = Math.min(
-    upper(maxZ),
-    upper(Math.min(upper(maxU) - uLo, upper(maxV) - vLo) / ISO_HEIGHT),
-  );
-  if (exit < lower(minZ)) {
-    return MISS;
-  }
-  const enter = lower(Math.max(lower(minU) - uHi, lower(minV) - vHi) / ISO_HEIGHT);
-  return enter <= exit ? exit : MISS;
 }
 
 function pushRange(

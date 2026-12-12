@@ -9,6 +9,7 @@ export const SCENE_BOX = 'runtime-box';
 const REPRESENTATIONS = ['full', 'coarse', 'plan'] as const;
 export type Representation = (typeof REPRESENTATIONS)[number];
 const INSTANCE_PAGE_SIZE = 64;
+export const PORTS_PER_PAGE = 512;
 export type AssemblyRender = ReturnType<typeof resolveAssemblyRender>;
 
 export interface Page {
@@ -38,6 +39,7 @@ export interface PlanRun {
 export interface InstancePage {
   readonly first: number;
   readonly end: number;
+  readonly portCount: number;
   readonly region: number;
   readonly full: string;
   readonly coarse: string;
@@ -269,7 +271,7 @@ export function prepareInstances(
     });
   }
 
-  // Split only plan batches. The same 64 source rows continue to share their
+  // Split only plan batches. A page's source rows continue to share their
   // isometric pages, decorations and culling decisions.
   function runEnd(first: number, end: number): number {
     if (!order?.length) {
@@ -283,12 +285,19 @@ export function prepareInstances(
   }
   for (let start = 0; start < rows.length;) {
     const region = regionByRank?.[rows[start]!.rank] ?? -1;
+    // Keep an object whole even when its contact rings exceed the page budget.
+    let portCount = rows[start]!.record.ports.length;
     let end = start + 1;
     while (
       end < rows.length &&
       end - start < INSTANCE_PAGE_SIZE &&
       (regionByRank?.[rows[end]!.rank] ?? -1) === region
     ) {
+      const count = rows[end]!.record.ports.length;
+      if (portCount + count > PORTS_PER_PAGE) {
+        break;
+      }
+      portCount += count;
       end++;
     }
     let fullRows = 0;
@@ -351,6 +360,7 @@ export function prepareInstances(
     pages.push({
       first: start,
       end,
+      portCount,
       region,
       full: fullPage.id,
       coarse: coarsePage.id,

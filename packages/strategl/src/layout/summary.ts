@@ -6,7 +6,7 @@ import { drain } from './steps.js';
 import { buildSummaryTree } from './summary-tree.js';
 import {
   buildGrid,
-  gridHeight,
+  type SummaryGrid,
   memberCell,
   type SharedCell,
   checkGridBox,
@@ -235,7 +235,7 @@ export function* prepareSummaries(
   const { order, regionByFragment, regionByRank } = yield* buildSummaryTree(snapshot, direct);
   const regions = new Array<SummaryRegion>(order.length);
   const branches = new Array<Reduction>(order.length);
-  const grids = new Array<{ groups: GridMember[][]; cells: SummaryCell[] }>(order.length);
+  const grids = new Array<SummaryGrid>(order.length);
   const shared = new Map<GridMember, SharedCell>();
   // Each subtree owns a contiguous interval of this one list. The reduction
   // tree and the sparse cells retain references to the same mutable leaves.
@@ -280,7 +280,7 @@ export function* prepareSummaries(
     grids[i] = grid;
     // The first delivery has no child hierarchy yet. Both roots reduce
     // the same ordered grid, regardless of how its members were placed.
-    const heightSum = gridHeight(grid.cells);
+    const { heightSum } = grid;
     const area =
       part.kind === 'primary'
         ? fragment.spanU * fragment.spanV

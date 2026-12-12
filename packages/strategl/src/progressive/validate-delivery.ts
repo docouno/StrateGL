@@ -41,6 +41,9 @@ function samePorts(a: readonly Port[] | undefined, b: readonly Port[] | undefine
   if (a === undefined || !Array.isArray(a) || a.length !== (b?.length ?? 0)) {
     return false;
   }
+  if (a === b) {
+    return true;
+  }
   for (let i = 0; i < a.length; i++) {
     const port: unknown = a[i];
     const expected = b![i]!;
@@ -97,9 +100,13 @@ function checkPeak(
 
 /** The peak may belong to a hidden branch. Verify its true fragment ordinal
  * from the input table alone, without reproducing placements. */
-function primaryOrder(input: LayoutGraph): LayoutGraph['containers'] {
+function* primaryOrder(input: LayoutGraph): Generator<void, LayoutGraph['containers']> {
   const children = new Map<string | null, LayoutGraph['containers'][number][]>();
+  let work = 0;
   for (const container of input.containers) {
+    if (++work % 2048 === 0) {
+      yield;
+    }
     let list = children.get(container.parentId);
     if (!list) {
       children.set(container.parentId, (list = []));
@@ -111,12 +118,18 @@ function primaryOrder(input: LayoutGraph): LayoutGraph['containers'] {
   const pending = [roots[0]!];
   const order = [];
   while (pending.length) {
+    if (++work % 2048 === 0) {
+      yield;
+    }
     const row = pending.pop()!;
     order.push(row);
     check(order.length <= input.containers.length, 'Invalid graph tree');
     const list = children.get(row.id);
     if (list) {
       for (let j = list.length - 1; j >= 0; j--) {
+        if (++work % 2048 === 0) {
+          yield;
+        }
         pending.push(list[j]!);
       }
     }
@@ -157,20 +170,23 @@ function checkFragment(
 
 /** A leaf or unary wrapper determines the exact metric. Branches expose
  * only their outer box until the complete delivery supplies child spans. */
-function checkOverviewExtent(
+function* checkOverviewExtent(
   root: SummaryRegion,
   order: LayoutGraph['containers'],
   direct: boolean,
   layout: LayoutOptions,
-): void {
+): Generator<void> {
   const { extent, fragment } = root;
   if (order.length === 1) {
     check(extent === (root.count ? SLOT_PITCH : 0), 'Invalid overview extent');
     return;
   }
   let children = 0;
-  for (const row of order) {
-    if (row.parentId === root.id) {
+  for (let i = 0; i < order.length; i++) {
+    if (i && i % 2048 === 0) {
+      yield;
+    }
+    if (order[i]!.parentId === root.id) {
       children++;
     }
   }
@@ -234,7 +250,7 @@ function* validateOverview(
       return rank;
     },
   });
-  checkOverviewExtent(root, order, direct, layout);
+  yield* checkOverviewExtent(root, order, direct, layout);
   check(checksum === delivery.coverageChecksum, 'Invalid overview coverage checksum');
   yield* validateOverviewIndexSteps(delivery.overviewIndex, [root], 0);
 }
@@ -255,7 +271,13 @@ function* matchSource(
       snapshot.edges.length === input.edges.length,
     'Invalid graph snapshot',
   );
+  let work = 0;
   for (let i = 0; i < order.length; i++) {
+    work += 1 + (order[i]!.ports?.length ?? 0);
+    if (work >= 2048) {
+      yield;
+      work = 0;
+    }
     const { id, parentId } = input.containers[i]!;
     const container = snapshot.containers[i]!;
     check(container.id === id && container.parentId === parentId, 'Invalid graph owner');
@@ -656,7 +678,7 @@ export function* validateDelivery(
 ): Generator<void, ValidatedTargetData | undefined> {
   check(delivery.phase === 'overview' || delivery.phase === 'complete', 'Invalid graph phase');
   const heights = yield* measureHeights(input, pack);
-  const order = primaryOrder(input);
+  const order = yield* primaryOrder(input);
   const root = delivery.phase === 'overview' ? delivery.root : delivery.model.regions[0]!;
   checkFragment(root.fragment, order[0]!);
   const origin = layout.origin ?? { u: 0, v: 0 };

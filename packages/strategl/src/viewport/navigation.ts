@@ -15,8 +15,8 @@ interface PointerNavigation<Press> {
   scale(): { readonly x: number; readonly y: number } | null;
   zoomAt(xCss: number, yCss: number, factor: number): void;
   allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean;
-  /** Capture the accepted point immediately after allowsPoint. */
-  startTap(x: number, y: number): Press | null;
+  /** A null press still allows a drag. Undefined cancels the entire contact. */
+  startTap(x: number, y: number): Press | null | undefined;
   checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(press: Press, x: number, y: number, toggle: boolean): void;
   hover(x: number, y: number, accepted: boolean): void;
@@ -171,6 +171,9 @@ export function attachNavigation<Press>(
       pointer && contacts.length === 0 && (event.pointerType !== 'touch' || event.isPrimary)
         ? pointer.startTap(x, y)
         : null;
+    if (tap === undefined) {
+      return;
+    }
     surface.setPointerCapture(event.pointerId);
     // Keep native text selection and drag-and-drop from taking over this pan.
     event.preventDefault();
@@ -214,7 +217,8 @@ export function attachNavigation<Press>(
   }
 
   function checkTap(x: number, y: number, rect: DOMRectReadOnly): void {
-    if (press !== null && !pointer!.checkTap(press, x, y, rect)) {
+    const current = press;
+    if (current !== null && !pointer!.checkTap(current, x, y, rect) && press === current) {
       press = null;
     }
   }
@@ -267,6 +271,9 @@ export function attachNavigation<Press>(
               }
             }
           }
+        }
+        if (contacts[0] !== c) {
+          return;
         }
       }
       if (event.defaultPrevented) {
@@ -349,6 +356,7 @@ export function attachNavigation<Press>(
       reportHover(event);
       return;
     }
+    const contact = contacts[index];
     const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
     const usablePoint = usable(rect);
@@ -369,6 +377,9 @@ export function attachNavigation<Press>(
       pointer!.checkTap(press, x, y, rect)
         ? press
         : null;
+    if (contacts[index] !== contact) {
+      return;
+    }
     // Clear the contact before capture release or any callback.
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;

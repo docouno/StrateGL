@@ -4,11 +4,13 @@ import { encodeEdges } from '../src/layout/edges.js';
 import { drain } from '../src/layout/steps.js';
 import type { SummaryRegion } from '../src/layout/summary.js';
 import { cellStats } from '../src/layout/summary-grid.js';
+import { fingerprint, saveSnapshot, verifySnapshot } from '../src/progressive/cache.js';
 import { produceGraph } from '../src/progressive/delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
 import { decodeCells, encodeCells } from '../src/progressive/wire-cells.js';
 import { prepareBlocks } from '../src/runtime/summary-blocks.js';
 import { transferList } from '../src/worker/protocol.js';
+import { Prisms } from '../src/world/prisms.js';
 
 function registrations(regions: readonly SummaryRegion[]) {
   let uploads = 0;
@@ -31,6 +33,15 @@ function registrations(regions: readonly SummaryRegion[]) {
   return { uploads, bytes, pages };
 }
 
+function complete(graph: LayoutGraph) {
+  const input = { ...graph, edges: drain(encodeEdges(graph)) };
+  const result = Array.from(produceGraph(input, {})).at(-1);
+  if (!result || result.phase !== 'complete') {
+    throw new Error('Missing complete graph');
+  }
+  return result;
+}
+
 it('retains the same block pages and upload budget after a worker transfer', () => {
   const graph: LayoutGraph = {
     containers: [{ id: 'R', parentId: null }],
@@ -38,15 +49,61 @@ it('retains the same block pages and upload budget after a worker transfer', () 
     landmarks: [],
     edges: [],
   };
-  const input = { ...graph, edges: drain(encodeEdges(graph)) };
-  const result = Array.from(produceGraph(input, {})).at(-1);
-  if (!result || result.phase !== 'complete') {
-    throw new Error('Missing complete graph');
-  }
+  const result = complete(graph);
   const direct = registrations(result.model.regions);
   const wire = toWire(result);
   const received = drain(fromWire(structuredClone(wire, { transfer: transferList(wire) }), graph));
   expect(received.phase === 'complete' && registrations(received.model.regions)).toEqual(direct);
+});
+
+// X and Y have byte-identical local runs at different world origins.
+// The unary wrapper Y and its child Z legitimately share a single view.
+const siblings: LayoutGraph = {
+  containers: [
+    { id: 'R', parentId: null },
+    { id: 'X', parentId: 'R' },
+    { id: 'Y', parentId: 'R' },
+    { id: 'Z', parentId: 'Y' },
+  ],
+  nodes: Array.from({ length: 8 }, (_, i) => ({ id: 'n' + i, containerId: i < 4 ? 'X' : 'Z' })),
+  landmarks: [],
+  edges: [],
+};
+
+it('keeps block pages at their world origins even when local runs share a view', () => {
+  const { regions } = complete(siblings).model;
+  const before = registrations(regions);
+  expect(before.pages[1]).not.toEqual(before.pages[2]);
+  expect(before.pages[2]).toEqual(before.pages[3]);
+  const x = regions[1]!.cells[0]!;
+  const y = regions[2]!.cells[0]!;
+  expect(x.runs).toEqual(y.runs);
+  Object.assign(y, { runs: x.runs });
+  expect(registrations(regions)).toEqual(before);
+});
+
+it('binds cached run references to their original table across a structured transfer', async () => {
+  const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+  const source = { version, input: siblings };
+  const { signal } = new AbortController();
+  const key = await fingerprint(source, Prisms, signal);
+  const saved = await saveSnapshot(version, key, complete(siblings), signal);
+  const copy = structuredClone(saved, { transfer: transferList(saved.result) });
+  await verifySnapshot(copy, source, Prisms, signal);
+  const { regions } = copy.result.model;
+  const x = regions[1]!.cells[0]!;
+  const y = regions[2]!.cells[0]!;
+  const z = regions[3]!.cells[0]!;
+  expect(x.runs).not.toBe(y.runs);
+  expect(y.runs).toBe(z.runs);
+  // Both X and Y occur before Z. The identity of the referenced view matters.
+  for (const runs of [x.runs, z.runs.subarray()]) {
+    Object.assign(regions[3]!, { cells: [{ ...z, runs }] });
+    await expect(verifySnapshot(copy, source, Prisms, signal)).rejects.toThrow(/checksum/);
+  }
+  Object.assign(regions[3]!, { cells: [z] });
+  Object.assign(y, { runs: x.runs });
+  await expect(verifySnapshot(copy, source, Prisms, signal)).rejects.toThrow(/checksum/);
 });
 
 function cell(origin: number) {

@@ -145,6 +145,20 @@ interface Group {
   readonly placements: Placement[];
 }
 
+// Runs are fragment-local. A shared view alone cannot identify a world-space page.
+function sameSupport(a: SummaryCell, b: SummaryCell): boolean {
+  return (
+    a === b ||
+    (a.runs === b.runs &&
+      a.density === b.density &&
+      a.bounds.minU === b.bounds.minU &&
+      a.bounds.minV === b.bounds.minV &&
+      a.bounds.maxU === b.bounds.maxU &&
+      a.bounds.maxV === b.bounds.maxV &&
+      a.bounds.maxHeightZ === b.bounds.maxHeightZ)
+  );
+}
+
 // Group by support identity, never by the current height or elected peak.
 // A shared tile can occur only on a single path through the pyramid.
 function* groupTiles(
@@ -181,7 +195,7 @@ function* groupTiles(
       let group = candidates.find(
         (item) =>
           item.cells.length === indices.length &&
-          item.cells.every((cell, j) => cell.runs === cells[indices[j]!]!.runs),
+          item.cells.every((cell, j) => sameSupport(cell, cells[indices[j]!]!)),
       );
       if (!group) {
         group = { cells: indices.map((i) => cells[i]!), placements: [] };

@@ -1,28 +1,26 @@
-/** A host signal can cancel or replace its operation during registration. */
+/** A host listener can stop dispatch of the original abort event. Observe
+ * cancellation on a private dependent signal for this operation instead. */
 export function listenForAbort(
   source: AbortSignal | undefined,
   abort: () => void,
   lifetime: AbortSignal,
-): void {
-  if (!source || lifetime.aborted) {
+): (() => void) | undefined {
+  if (source === undefined || lifetime.aborted) {
     return;
   }
-  if (source.aborted) {
-    abort();
-    return;
-  }
+  const dependent = AbortSignal.any([source]);
   if (lifetime.aborted) {
     return;
   }
-  try {
-    source.addEventListener('abort', abort, { once: true });
-  } finally {
-    if (lifetime.aborted) {
-      // The old owner's cleanup may have run before the actual registration.
-      source.removeEventListener('abort', abort);
-    }
-  }
-  if (!lifetime.aborted && source.aborted) {
+  if (dependent.aborted) {
     abort();
+    return;
   }
+  function release(): void {
+    dependent.removeEventListener('abort', abort);
+    lifetime.removeEventListener('abort', release);
+  }
+  dependent.addEventListener('abort', abort, { once: true });
+  lifetime.addEventListener('abort', release, { once: true });
+  return release;
 }

@@ -23,18 +23,29 @@ import {
   type SlotGroup,
 } from './weighted-order.js';
 import { measure, safeInteger, SLOT_PITCH } from './shelves.js';
-import { checkPort, uint32 } from './validation.js';
+import { afterRead, checkPort, uint32, type ReadSignal } from './validation.js';
 
 /** Read inherited options and getters exactly once before validating or cloning. */
-export function captureLayout(options: LayoutOptions = {}): LayoutOptions & { origin: Point } {
+export function captureLayout(
+  options: LayoutOptions = {},
+  signal?: ReadSignal,
+): LayoutOptions & { origin: Point } {
+  signal?.throwIfAborted();
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw new Error('Invalid layout options');
   }
-  const { origin = { u: 0, v: 0 }, gap, padding, minFreeSlots = 1, reserveRatio = 0.1 } = options;
-  if (!origin) {
+  const origin = afterRead(options.origin, signal);
+  const gap = afterRead(options.gap, signal);
+  const padding = afterRead(options.padding, signal);
+  const slots = afterRead(options.minFreeSlots, signal);
+  const ratio = afterRead(options.reserveRatio, signal);
+  const minFreeSlots = slots === undefined ? 1 : slots;
+  const reserveRatio = ratio === undefined ? 0.1 : ratio;
+  if (origin === null) {
     throw new Error('Invalid origin');
   }
-  const { u, v } = origin;
+  const u = origin === undefined ? 0 : afterRead(origin.u, signal);
+  const v = origin === undefined ? 0 : afterRead(origin.v, signal);
   safeInteger(u, 'origin.u');
   safeInteger(v, 'origin.v');
   if (gap !== undefined) {

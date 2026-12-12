@@ -1,9 +1,10 @@
 import { isTypedArray, typedArrayLength } from '../guards.js';
+import { afterRead, tableSize, type ReadSignal } from '../layout/validation.js';
 import type { SrgbColor } from '../render/backend.js';
 import type { AssemblyVariant, AssemblyVariantRef, WorldPack, WorldPalette } from './types.js';
-import { check, forEachDense, isPlainObject, own } from './validate.js';
+import { check, isPlainObject } from './validate.js';
 
-type Capture<T> = (value: T) => T;
+type Capture<T> = (value: T, signal?: ReadSignal) => T;
 type Readers<T> = { [K in keyof T]-?: Capture<NonNullable<T[K]>> };
 
 // Named fields are own properties, regardless of enumerability. Make the
@@ -11,14 +12,17 @@ type Readers<T> = { [K in keyof T]-?: Capture<NonNullable<T[K]>> };
 // (IDs, dimensions, references, thresholds, etc.) to compileWorldPack.
 function fields<T extends object>(readers: Readers<NoInfer<T>>): Capture<T> {
   const keys = Object.keys(readers) as (keyof T)[];
-  return (source) => {
-    check(isPlainObject(source), 'Expected a WorldPack object');
+  return (source, signal) => {
+    check(afterRead(isPlainObject(source), signal), 'Expected a WorldPack object');
     const result = {} as T;
     for (const key of keys) {
-      const value = own(source, key);
+      if (!afterRead(Object.hasOwn(source, key), signal)) {
+        continue;
+      }
+      const value = afterRead(source[key], signal);
       if (value !== undefined) {
         check(value !== null, 'Invalid WorldPack field');
-        result[key] = readers[key](value);
+        result[key] = readers[key](value, signal);
       }
     }
     return result;
@@ -26,9 +30,12 @@ function fields<T extends object>(readers: Readers<NoInfer<T>>): Capture<T> {
 }
 
 function rows<T>(read: Capture<T>): Capture<readonly T[]> {
-  return (source) => {
+  return (source, signal) => {
+    const count = tableSize(source, 'WorldPack', signal);
     const result: T[] = [];
-    forEachDense(source, 'WorldPack', (row) => result.push(read(row as T)));
+    for (let i = 0; i < count; i++) {
+      result.push(read(afterRead(source[i]!, signal), signal));
+    }
     return result;
   };
 }
@@ -43,23 +50,27 @@ function scalar<T extends number | string>(value: T): T {
 }
 
 function tuple<T extends readonly number[]>(length: T['length'], requireOwn = true): Capture<T> {
-  return (value) => {
-    check(Array.isArray(value) && value.length === length, 'Invalid WorldPack tuple');
+  return (value, signal) => {
+    check(tableSize(value, 'WorldPack tuple', signal) === length, 'Invalid WorldPack tuple');
     const result: number[] = [];
-    forEachDense(value, 'WorldPack tuple', (item, index) => {
+    for (let index = 0; index < length; index++) {
+      const item = afterRead(value[index], signal);
       check(
-        (!requireOwn || Object.hasOwn(value, index)) && typeof item === 'number',
+        (!requireOwn || afterRead(Object.hasOwn(value, index), signal)) && typeof item === 'number',
         'Invalid WorldPack tuple',
       );
       result.push(item);
-    });
+    }
     return result as unknown as T;
   };
 }
 
-function bytes(value: Uint8Array): Uint8Array {
+function bytes(value: Uint8Array, signal?: ReadSignal): Uint8Array {
   const length = isTypedArray(value, 'Uint8Array') ? typedArrayLength(value) : 0;
-  check(length > 0 && value.length === length, 'Invalid material tile byte array');
+  check(
+    length > 0 && afterRead(value.length, signal) === length,
+    'Invalid material tile byte array',
+  );
   return new Uint8Array(value);
 }
 
@@ -106,14 +117,21 @@ const declaration = fields<WorldPack>({
   assemblies: records({ id: scalar, variants }),
   node: reference,
   landmarkFallback: reference,
-  landmarks(source) {
+  landmarks(source, signal) {
     // Only the landmark dictionary uses enumerable keys in the compiler.
-    check(isPlainObject(source), 'Invalid landmarks map');
-    return Object.fromEntries(Object.keys(source).map((kind) => [kind, reference(source[kind]!)]));
+    check(afterRead(isPlainObject(source), signal), 'Invalid landmarks map');
+    const entries: [string, AssemblyVariantRef][] = [];
+    for (const kind of afterRead(Object.getOwnPropertyNames(source), signal)) {
+      if (afterRead(Object.prototype.propertyIsEnumerable.call(source, kind), signal)) {
+        entries.push([kind, reference(afterRead(source[kind]!, signal), signal)]);
+      }
+    }
+    return Object.fromEntries(entries);
   },
 });
 
 /** Own the declarative input before compilation, fingerprinting or transfer. */
-export function captureWorldPack(pack: WorldPack): WorldPack {
-  return declaration(pack);
+export function captureWorldPack(pack: WorldPack, signal?: ReadSignal): WorldPack {
+  signal?.throwIfAborted();
+  return declaration(pack, signal);
 }

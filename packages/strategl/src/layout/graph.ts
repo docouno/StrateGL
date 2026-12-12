@@ -1,13 +1,16 @@
-import { copyAttributes } from './attributes.js';
+import { copyAttributeSteps } from './attributes.js';
 import { decodeEdges, encodeEdges, type GraphEdges } from './edges.js';
 import type { Container, LayoutGraph, LayoutLeaf } from './model.js';
 import {
   afterRead,
   checkId,
-  indexPorts,
+  indexPortSteps,
+  ReadBudget,
+  readPortSteps,
+  readRow,
+  tableSize,
   visitRows,
-  readPorts,
-  portNames,
+  portNameSteps,
   readFootprint,
   verticalExtent,
   type ReadSignal,
@@ -21,6 +24,7 @@ export function* captureGraph(
   input: LayoutGraph,
   signal: ReadSignal,
 ): Generator<void, LayoutGraph> {
+  signal.throwIfAborted();
   if (captures.has(input)) {
     return input;
   }
@@ -40,48 +44,68 @@ export function* readGraph(input: LayoutGraph, signal?: ReadSignal): Generator<v
   const containers: LayoutGraph['containers'][number][] = [];
   const nodes: LayoutGraph['nodes'][number][] = [];
   const landmarks: LayoutGraph['landmarks'][number][] = [];
+  const budget = new ReadBudget(signal);
   yield* visitRows(
     input.containers,
     'containers',
-    (row) => {
+    function* (row) {
       const id = afterRead(row.id, signal);
       checkId(id, 'container.id');
       const parentId = afterRead(row.parentId, signal);
-      const ports = readPorts(row.ports, id, signal);
-      containers.push(ports ? { id, parentId, ports } : { id, parentId });
+      const ports = afterRead(row.ports, signal);
+      containers.push(
+        ports === undefined
+          ? { id, parentId }
+          : { id, parentId, ports: yield* readPortSteps(ports, id, budget) },
+      );
     },
-    signal,
+    budget,
   );
   const size = { spanU: 1, spanV: 1 };
-  function read(input: LayoutGraph['nodes'][number]): LayoutGraph['nodes'][number] {
-    const id = afterRead(input.id, signal);
-    checkId(id, 'object.id');
-    const containerId = afterRead(input.containerId, signal);
-    const ports = readPorts(input.ports, id, signal);
-    const footprint = afterRead(input.footprint, signal);
-    const attributes = afterRead(input.attributes, signal);
-    const heightEnvelope = afterRead(input.heightEnvelope, signal);
-    readFootprint(footprint, id, size, signal);
-    return {
-      id,
-      containerId,
-      ...(footprint === undefined ? {} : { footprint: [size.spanU, size.spanV] as const }),
-      ...(ports === undefined ? {} : { ports }),
-      ...(heightEnvelope === undefined ? {} : { heightEnvelope }),
-      ...(attributes === undefined
-        ? {}
-        : { attributes: copyAttributes(attributes, false, signal) }),
-    };
+  type ObjectRow = LayoutGraph['nodes'][number];
+  // Keep the flat case in one loop. Only optional tables need nested generators.
+  function* readObjects<T extends ObjectRow>(
+    rows: readonly T[],
+    name: string,
+    append: (record: ObjectRow, row: T) => void,
+  ): Generator<void> {
+    const count = tableSize(rows, name, signal);
+    for (let i = 0; i < count; i++) {
+      if (budget.spent()) {
+        yield;
+        signal?.throwIfAborted();
+      }
+      const row = readRow(rows, i, name, signal);
+      const id = afterRead(row.id, signal);
+      checkId(id, 'object.id');
+      const containerId = afterRead(row.containerId, signal);
+      const source = afterRead(row.ports, signal);
+      const ports = source === undefined ? undefined : yield* readPortSteps(source, id, budget);
+      const footprint = afterRead(row.footprint, signal);
+      const attributes = afterRead(row.attributes, signal);
+      const heightEnvelope = afterRead(row.heightEnvelope, signal);
+      readFootprint(footprint, id, size, signal);
+      append(
+        {
+          id,
+          containerId,
+          ...(footprint === undefined ? {} : { footprint: [size.spanU, size.spanV] as const }),
+          ...(ports === undefined ? {} : { ports }),
+          ...(heightEnvelope === undefined ? {} : { heightEnvelope }),
+          ...(attributes === undefined
+            ? {}
+            : { attributes: yield* copyAttributeSteps(attributes, false, budget) }),
+        },
+        row,
+      );
+    }
   }
-  yield* visitRows(input.nodes, 'nodes', (node) => nodes.push(read(node)), signal);
-  yield* visitRows(
-    input.landmarks,
-    'landmarks',
-    (row) => landmarks.push({ ...read(row), kind: row.kind }),
-    signal,
+  yield* readObjects(input.nodes, 'nodes', (copy) => nodes.push(copy));
+  yield* readObjects(input.landmarks, 'landmarks', (copy, row) =>
+    landmarks.push({ ...copy, kind: afterRead(row.kind, signal) }),
   );
   const tables = { containers, nodes, landmarks };
-  const edges = yield* encodeEdges({ ...tables, edges: input.edges }, signal);
+  const edges = yield* encodeEdges({ ...tables, edges: afterRead(input.edges, signal) }, budget);
   return { ...tables, edges };
 }
 
@@ -166,13 +190,14 @@ export interface PreparedGraph {
 }
 
 export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph> {
+  const budget = new ReadBudget();
   const groups = new Map<string, Group>();
   const containers: Container[] = [];
   for (const container of graph.containers) {
     const { id, parentId, ports } = container;
     // Container port coordinates are checked after packing the children.
     if (ports !== undefined) {
-      portNames(ports, id);
+      yield* portNameSteps(ports, id, budget);
     }
     groups.set(id, {
       container,
@@ -186,7 +211,7 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
       spanV: 0,
     });
     containers.push({ id, parentId });
-    if (containers.length % 2048 === 0) {
+    if (budget.spent()) {
       yield;
     }
   }
@@ -197,7 +222,7 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
   const spanV = new Uint32Array(n);
   const owners = new Array<Group>(n);
   for (let rank = 0; rank < n; rank++) {
-    if (rank && rank % 2048 === 0) {
+    if (budget.spent()) {
       yield;
     }
     const landmark = rank - graph.nodes.length;
@@ -214,10 +239,10 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
     if (!Number.isInteger(size.spanU) || !Number.isInteger(size.spanV)) {
       throw new Error(`Expected an integer grid footprint for ${id}`);
     }
+    verticalExtent(id, undefined, 0, heightEnvelope);
     if (ports !== undefined) {
-      indexPorts(ports, size.spanU, size.spanV, id);
+      yield* indexPortSteps(ports, size.spanU, size.spanV, id, budget, heightEnvelope);
     }
-    verticalExtent(id, ports, 0, heightEnvelope);
     spanU[rank] = size.spanU;
     spanV[rank] = size.spanV;
     owner.members.push(rank);

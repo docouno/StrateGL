@@ -14,6 +14,7 @@ import {
   checkRevision,
   prepareAtlas,
   prepareTemplate,
+  SEGMENT_STRIDE,
   validateChunk,
   validateInstancePatches,
   type ChunkData,
@@ -35,6 +36,7 @@ import { unitBoxTemplate } from '../world/geometry.js';
 import {
   assemblyRequest,
   groupRegionRows,
+  PORTS_PER_PAGE,
   prepareRows,
   type PlanRun,
   SCENE_BOX,
@@ -56,6 +58,7 @@ import {
 
 const SHOW_VOLUME = 1;
 const SHOW_DECOR = 2;
+const OVERLAY_SEGMENTS_PER_BATCH = 8_192;
 
 function sceneBounds(snapshot: SceneSnapshot): Bounds | null {
   let minU = Infinity;
@@ -174,11 +177,21 @@ export function* prepareGraphScene(
   try {
     while (count < registrations.size) {
       backend.batchSceneChunks(() => {
+        let segments = 0;
         for (let i = 0; i < 128 && count < registrations.size; i++) {
           const [id, { chunk, overlay }] = pages.next().value!;
           count++;
           backend.installSceneChunk(id, chunk, overlay);
-          if (backend.state === 'failed' || backend.state === 'disposed') {
+          if (overlay) {
+            for (const line of overlay.polylines) {
+              segments += line.segments.length / SEGMENT_STRIDE;
+            }
+          }
+          if (
+            segments >= OVERLAY_SEGMENTS_PER_BATCH ||
+            backend.state === 'failed' ||
+            backend.state === 'disposed'
+          ) {
             break;
           }
         }
@@ -363,6 +376,8 @@ function* bind(
   for (const [chunkIndex, chunk] of snapshot.chunks.entries()) {
     const prefix = namespace + ':' + chunkIndex;
     const ground: DrawChunk['ground'] = [];
+    // A chain of nested containers can put thousands of fields in one chunk.
+    let fields = 0;
     for (const { region, rows } of groundRanges(
       chunk,
       model,
@@ -384,6 +399,9 @@ function* bind(
         register(id, page);
         ground.push({ id });
       }
+      if (++fields % 64 === 0) {
+        yield;
+      }
     }
     const resolved = rows?.[chunkIndex] ?? resolveRows(chunk);
     const keys = conflicts?.get(chunkIndex);
@@ -402,9 +420,18 @@ function* bind(
     const portTops = new Float64Array(
       chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,
     );
-    const decor = pages.map(({ first, end }, page) => {
+    const decor: string[] = [];
+    let ports = 0;
+    for (const page of pages) {
+      // Start a heavy page in a fresh slice, including a single large object.
+      if (ports + page.portCount >= PORTS_PER_PAGE) {
+        yield;
+        ports = 0;
+      }
+      ports += page.portCount;
+      const { first, end } = page;
       const overlay = prepareDecorations(snapshot, chunk, first, end, portTops, ordinals);
-      const id = prefix + ':decor:' + page;
+      const id = prefix + ':decor:' + decor.length;
       register(
         id,
         {
@@ -414,9 +441,9 @@ function* bind(
         },
         overlay,
       );
-      lodPages?.addDetail(chunk, pages[page]!, id, ordinals, portTops);
-      return id;
-    });
+      lodPages?.addDetail(chunk, page, id, ordinals, portTops);
+      decor.push(id);
+    }
     if (!lodPages) {
       draw.push({ ground, pages, decor, portTops, ordinals });
     }

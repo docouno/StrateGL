@@ -26,7 +26,10 @@ test-webgl update-workbench-snapshots:
 			--mount "type=bind,src=$(CURDIR)/packages/strategl/package.json,dst=/workspace/packages/strategl/package.json,readonly" \
 			--mount "type=bind,src=$$results,dst=/test-results" \
 			--workdir /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" \
-			sh -ec 'node node_modules/typescript/bin/tsc -p webgl/types --noEmit false --declaration --emitDeclarationOnly --outDir /test-results/declarations && \
+			sh -ec 'emit_declarations() { node node_modules/typescript/bin/tsc --noEmit false --declaration --emitDeclarationOnly "$$@"; }; \
+				emit_declarations -p webgl/types --outDir /test-results/declarations && \
+				emit_declarations -p webgl/types/tsconfig.worker.json --outDir /test-results/declarations/bundler && \
+				emit_declarations -p webgl/types/tsconfig.worker.json --module NodeNext --moduleResolution NodeNext --outDir /test-results/declarations/nodenext && \
 				node node_modules/typescript/bin/tsc -p webgl/types/tsconfig.browser.json && \
 				node node_modules/@playwright/test/cli.js test --config webgl/playwright.config.ts --output /test-results/output $(snapshot_options) $(WEBGL_OPTIONS)'
 

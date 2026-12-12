@@ -173,6 +173,12 @@ it('authenticates the exact ordered input, world declaration and typed data of a
     bytes[0] = bytes[0]! + 1;
     await expect(verifySnapshot(changed, source, Prisms, signal)).rejects.toThrow(/checksum/);
   }
+  const split = structuredClone(saved);
+  const { refs } = split.result.overviewIndex;
+  Object.assign(split.result.overviewIndex, {
+    refs: new Uint32Array(refs.buffer.slice(0), refs.byteOffset, refs.length),
+  });
+  await expect(verifySnapshot(split, source, Prisms, signal)).rejects.toThrow(/checksum/);
   await verifySnapshot(saved, source, Prisms, signal);
 });
 

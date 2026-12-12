@@ -1,13 +1,13 @@
-import { copyAttributes } from './attributes.js';
-import type { Attributes, Edge, EdgeEnd, LayoutGraph, Node } from './model.js';
+import { copyAttributeSteps } from './attributes.js';
+import type { Attributes, Edge, EdgeEnd, LayoutGraph, Node, Port } from './model.js';
 import {
   afterRead,
   checkId,
-  portNames,
+  portNameSteps,
+  ReadBudget,
   readRow,
   uint32,
   unique,
-  type ReadSignal,
 } from './validation.js';
 
 const DIRECTED = 1;
@@ -85,9 +85,13 @@ class Ranks {
 }
 
 /** Validate IDs and references once, before the worker takes ownership. */
-export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator<void, GraphEdges> {
-  const { nodes, landmarks, containers, edges } = graph;
+export function* encodeEdges(
+  graph: LayoutGraph,
+  budget: ReadBudget = new ReadBudget(),
+): Generator<void, GraphEdges> {
+  const { signal } = budget;
   signal?.throwIfAborted();
+  const { nodes, landmarks, containers, edges } = graph;
   const tables = { nodes, landmarks, containers, edges };
   for (const key of ['nodes', 'landmarks', 'containers', 'edges'] as const) {
     if (!Array.isArray(tables[key])) {
@@ -96,19 +100,20 @@ export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator
   }
   uint32(nodes.length + landmarks.length + containers.length, 'entity count');
   const ranks = new Ranks(new Array<string>(nodes.length + landmarks.length + containers.length));
-  const ports = new Map<number, ReturnType<typeof portNames>>();
+  const ports = new Map<number, Map<string, Port>>();
   for (const key of ['containers', 'nodes', 'landmarks'] as const) {
     const rows = tables[key];
     const start =
       key === 'containers' ? nodes.length + landmarks.length : key === 'nodes' ? 0 : nodes.length;
     for (let i = 0; i < rows.length; i++) {
-      if ((i & 2047) === 2047) {
+      if (budget.spent()) {
         yield;
+        signal?.throwIfAborted();
       }
       const { id, ports: names } = readRow<Pick<Node, 'id' | 'ports'>>(rows, i, key);
       ranks.add(id, start + i, key === 'containers' ? 'container.id' : 'entity ID');
       if (names !== undefined) {
-        ports.set(start + i, portNames(names, id));
+        ports.set(start + i, yield* portNameSteps(names, id, budget));
       }
     }
   }
@@ -142,14 +147,17 @@ export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator
   const details = new Map<number, Detail>();
   const seen = new Ranks(ids);
   for (let i = 0; i < size; i++) {
-    if ((i & 2047) === 2047) {
+    if (budget.spent()) {
       yield;
       signal?.throwIfAborted();
     }
     const edge = readRow(edges, i, 'edges', signal);
     const id = afterRead(edge.id, signal);
-    const { directed, source, target, weight, metadata } = edge;
-    signal?.throwIfAborted();
+    const directed = afterRead(edge.directed, signal);
+    const source = afterRead(edge.source, signal);
+    const target = afterRead(edge.target, signal);
+    const weight = afterRead(edge.weight, signal);
+    const metadata = afterRead(edge.metadata, signal);
     seen.add(id, i, 'edge.id');
     if (typeof directed !== 'boolean') {
       throw new Error('Invalid directed flag: ' + id);
@@ -166,7 +174,8 @@ export function* encodeEdges(graph: LayoutGraph, signal?: ReadSignal): Generator
       details.set(i, {
         sourcePortId,
         targetPortId,
-        metadata: metadata === undefined ? undefined : copyAttributes(metadata, true, signal),
+        metadata:
+          metadata === undefined ? undefined : yield* copyAttributeSteps(metadata, true, budget),
       });
     }
   }

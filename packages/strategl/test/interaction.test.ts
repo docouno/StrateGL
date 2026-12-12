@@ -335,6 +335,46 @@ it('applies uncontrolled hover, selection modes, container hits, clearSelection 
   });
 });
 
+it.each(['prototype', 'own'])('reads %s interaction options once by name', (kind) => {
+  const snapshot = packScene(sampleScene());
+  const fields = {
+    snapshot,
+    defaultSelection: ['a'],
+    defaultHover: 'b',
+    invalidate: vi.fn(),
+    onSelectionChange: vi.fn(),
+    onHoverChange: vi.fn(),
+    onFocusChange: vi.fn(),
+    onBackgroundClick: vi.fn(),
+  };
+  class Options {
+    declare readonly snapshot: SceneSnapshot;
+  }
+  const options = new Options();
+  const source = kind === 'prototype' ? Options.prototype : options;
+  const reads: string[] = [];
+  for (const [key, value] of Object.entries(fields)) {
+    Object.defineProperty(source, key, {
+      get() {
+        reads.push(key);
+        return value;
+      },
+    });
+  }
+  const controller = createInteractionController(options);
+  expect(controller.selection).toEqual(['a']);
+  expect(controller.hoveredId).toBe('b');
+  controller.setFocus('a');
+  controller.setHover(null);
+  controller.applyClickHit(backgroundFor(snapshot));
+  expect(fields.invalidate).toHaveBeenCalledTimes(3);
+  expect(fields.onSelectionChange).toHaveBeenCalledOnce();
+  expect(fields.onHoverChange).toHaveBeenCalledOnce();
+  expect(fields.onFocusChange).toHaveBeenCalledOnce();
+  expect(fields.onBackgroundClick).toHaveBeenCalledOnce();
+  expect(reads.sort()).toEqual(Object.keys(fields).sort());
+});
+
 it('treats controlled changes as requests and observes invisible changes without invalidating', () => {
   const onSelectionChange = vi.fn<(event: SelectionChangeEvent) => void>();
   const onHoverChange = vi.fn<(event: HoverChangeEvent) => void>();

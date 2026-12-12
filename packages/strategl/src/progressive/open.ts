@@ -1,6 +1,7 @@
 import { check } from '../guards.js';
 import { captureGraph } from '../layout/graph.js';
 import { captureLayout } from '../layout/layout-graph.js';
+import { afterRead } from '../layout/validation.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { runTransport } from '../transport.js';
 import { listenForAbort } from './abort.js';
@@ -28,6 +29,8 @@ export class Opening {
   readonly installation = Object.freeze({}) as GraphInstallation;
   readonly version: GraphVersion;
   readonly work: AbortController = new AbortController();
+  private readonly transport = new AbortController();
+  private unsubscribe: (() => void) | undefined;
   private execution: Update['execution'];
   private completed = false;
   private source: GraphSource | undefined;
@@ -44,39 +47,61 @@ export class Opening {
     private readonly discard: () => void,
     assertCurrent: () => void,
   ) {
-    const { version, layout, onSnapshot, workerFactory } = value;
     check(!!input && typeof input === 'object', 'Missing graph input');
     check(
-      onSnapshot === undefined || typeof onSnapshot === 'function',
-      'Invalid snapshot callback',
-    );
-    const aborted = signal?.aborted;
-    check(
       signal === undefined ||
-        (typeof aborted === 'boolean' &&
-          typeof signal.addEventListener === 'function' &&
-          typeof signal.removeEventListener === 'function'),
+        (typeof signal?.aborted === 'boolean' && typeof signal.throwIfAborted === 'function'),
       'Invalid graph abort signal',
     );
-    this.version = copyVersion(version);
-    this.source = {
-      version: this.version,
-      input,
-      ...(layout === undefined ? {} : { layout: captureLayout(layout) }),
-      ...(onSnapshot === undefined ? {} : { onSnapshot }),
-      ...(workerFactory === undefined ? {} : { workerFactory }),
-      ...(signal === undefined ? {} : { signal }),
+    assertCurrent();
+    // Even an already cancelled installation reports its own version.
+    const owner = { throwIfAborted: assertCurrent };
+    this.version = copyVersion(afterRead(value.version, owner), owner);
+    this.source = { input, version: this.version, ...(signal && { signal }) };
+    this.execution = 'worker';
+    const guard = {
+      throwIfAborted() {
+        assertCurrent();
+        signal?.throwIfAborted();
+      },
     };
-    assertCurrent();
-    const initialSnapshot = aborted ? undefined : value.initialSnapshot;
-    this.execution = initialSnapshot === undefined ? 'worker' : 'snapshot';
-    assertCurrent();
-    if (initialSnapshot !== undefined && !signal?.aborted) {
+    try {
+      guard.throwIfAborted();
+      const layout = afterRead(value.layout, guard);
+      const onSnapshot = afterRead(value.onSnapshot, guard);
+      const workerFactory = afterRead(value.workerFactory, guard);
+      check(
+        onSnapshot === undefined || typeof onSnapshot === 'function',
+        'Invalid snapshot callback',
+      );
+      this.source = {
+        ...this.source,
+        ...(layout === undefined ? {} : { layout: captureLayout(layout, guard) }),
+        ...(onSnapshot === undefined ? {} : { onSnapshot }),
+        ...(workerFactory === undefined ? {} : { workerFactory }),
+      };
+      const cache = afterRead(value.initialSnapshot, guard);
+      if (cache !== undefined) {
+        this.execution = 'snapshot';
+        try {
+          // Read the envelope before cloning the data. A host getter can
+          // replace the installation and release the remaining fields.
+          this.snapshot = structuredClone({
+            format: afterRead(cache.format, guard),
+            version: afterRead(cache.version, guard),
+            fingerprint: afterRead(cache.fingerprint, guard),
+            result: afterRead(cache.result, guard),
+            checksum: afterRead(cache.checksum, guard),
+          });
+        } catch {
+          guard.throwIfAborted();
+          this.cacheError = 'Unreadable graph snapshot';
+        }
+      }
+    } catch (error) {
       assertCurrent();
-      try {
-        this.snapshot = structuredClone(initialSnapshot);
-      } catch {
-        this.cacheError = 'Unreadable graph snapshot';
+      if (!signal?.aborted) {
+        throw error;
       }
     }
   }
@@ -97,7 +122,7 @@ export class Opening {
       return;
     }
     try {
-      listenForAbort(source.signal, this.cancel, this.work.signal);
+      this.unsubscribe = listenForAbort(source.signal, this.cancel, this.work.signal);
       if (this.work.signal.aborted) {
         return;
       }
@@ -158,7 +183,6 @@ export class Opening {
       {
         input: source.input,
         version: this.version,
-        signal: this.work.signal,
         ...(source.layout === undefined ? {} : { layout: source.layout }),
         onStart: (execution, reason) => {
           this.execution = execution;
@@ -169,6 +193,7 @@ export class Opening {
         onError: (reason) => this.fail(reason),
       },
       {
+        controller: this.transport,
         workerFactory: source.workerFactory,
         worldPack: this.pack,
         onComplete: (delivery, targets) => {
@@ -197,14 +222,10 @@ export class Opening {
   }
 
   private release(): void {
-    const signal = this.source?.signal;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
     this.source = undefined;
     this.snapshot = undefined;
-    try {
-      signal?.removeEventListener('abort', this.cancel);
-    } catch {
-      // A broken external signal cannot prevent cancellation of owned work.
-    }
   }
 
   /** Seal the completed delivery before external frame subscribers run. */
@@ -250,7 +271,6 @@ export class Opening {
       return;
     }
     this.stop();
-    this.discard();
     this.notify('cancelled');
   };
 
@@ -259,12 +279,21 @@ export class Opening {
       return;
     }
     this.stop();
-    this.discard();
     this.notify('failed', reason);
   }
 
   stop(): void {
+    if (this.work.signal.aborted) {
+      return;
+    }
+    // Unwind staged uploads and the pending binding before terminate() can
+    // install another scene with a different set of templates.
     this.work.abort();
     this.release();
+    try {
+      this.discard();
+    } finally {
+      this.transport.abort();
+    }
   }
 }

@@ -39,9 +39,16 @@ export function* measureHeights(input: GraphObjects, pack: WorldPack): Generator
   let maximum = 0;
   let tallest = -1;
   let winner = '';
+  let work = 0;
   for (const { ports } of input.containers) {
+    if (++work % 2048 === 0) {
+      yield;
+    }
     if (ports) {
       for (const port of ports) {
+        if (++work % 2048 === 0) {
+          yield;
+        }
         maximum = Math.max(maximum, port.z);
       }
     }

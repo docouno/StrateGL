@@ -1,6 +1,6 @@
 import type { Attributes, Scalar } from './model.js';
 import type { PackedAttributes } from './snapshot.js';
-import type { ReadSignal } from './validation.js';
+import type { ReadBudget } from './validation.js';
 
 /** Read an own scalar field from node attributes or optional edge metadata. */
 export function readAttribute(
@@ -52,21 +52,31 @@ function checkScalar(key: string, value: Scalar): void {
   }
 }
 
-export function copyAttributes(
-  input: Attributes = {},
-  metadata = false,
-  signal?: ReadSignal,
-): Record<string, Scalar> {
+export function* copyAttributeSteps(
+  input: Attributes,
+  metadata: boolean,
+  budget: ReadBudget,
+): Generator<void, Record<string, Scalar>> {
+  const { signal } = budget;
   signal?.throwIfAborted();
-  if (Object.prototype.toString.call(input) !== '[object Object]') {
+  const tag = Object.prototype.toString.call(input);
+  signal?.throwIfAborted();
+  if (tag !== '[object Object]') {
     throw new Error(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
   }
+  const keys = Object.getOwnPropertyNames(input);
   signal?.throwIfAborted();
   // Match Object.entries: a previous getter can change a later key's
   // enumerability. Read one value at a time so cancellation stops the copy.
   const copy: Record<string, Scalar> = {};
-  for (const key of Object.getOwnPropertyNames(input)) {
-    if (!Object.prototype.propertyIsEnumerable.call(input, key)) {
+  for (const key of keys) {
+    if (budget.spent()) {
+      yield;
+      signal?.throwIfAborted();
+    }
+    const enumerable = Object.prototype.propertyIsEnumerable.call(input, key);
+    signal?.throwIfAborted();
+    if (!enumerable) {
       continue;
     }
     const value = input[key]!;

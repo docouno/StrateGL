@@ -27,6 +27,7 @@ import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
+import { readRow } from '../layout/validation.js';
 import type { RenderBackendState, RenderFrame } from '../render/backend.js';
 import {
   createOwnedWebGL2Backend,
@@ -293,7 +294,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     now: () => clock.now(),
   });
   const interactionBinding = createInteractionControllerWithLifetime(
-    { ...options.interaction, snapshot: snapshot ?? null, invalidate },
+    { interaction: options.interaction, snapshot: snapshot ?? null, invalidate },
     () => !disposed,
     canPick,
     (id) => input?.recordHover(id),
@@ -308,6 +309,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       ? null
       : prepareScene(snapshot, world, 'scene:0', options.containerAccents, options.lod);
   let opening: Opening | undefined;
+  let graphNotification: (() => void) | undefined;
   let pending:
     | {
         readonly binding: SceneBinding;
@@ -468,7 +470,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (stateNotification !== undefined) {
       const state = stateNotification;
       stateNotification = undefined;
-      deliverState(state);
+      // A placed scene can fail on its first draw or during restoration.
+      // Retire it before the state callback, then flush the empty selection.
+      const cleared = state === 'failed' && !opening && scene && clearGraph(undefined);
+      try {
+        deliverState(state);
+      } finally {
+        if (cleared) {
+          presentation?.flush();
+        }
+      }
     }
   }
 
@@ -791,8 +802,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       directDetail = detail;
       presentation!.commit();
       input!.commit();
-      const announce = replacement && owner!.published(replacement.result);
       if (replacement) {
+        // Keep the notification across context loss until this binding is
+        // visible. A new installation always clears it with the old scene.
+        graphNotification = owner!.published(replacement.result);
         renderer.batchSceneChunks(() => {
           oldHighlights?.dispose();
           previous?.release(renderer);
@@ -813,7 +826,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       } catch (error) {
         failure = { error };
       }
-      if (announce && scene === binding && owner === opening) {
+      if (graphNotification && scene === binding && owner === opening && presentedView()) {
+        const announce = graphNotification;
+        graphNotification = undefined;
         try {
           announce();
         } catch (error) {
@@ -925,6 +940,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   ): boolean {
     canvas.style.visibility = 'hidden';
     const revision = ++generation;
+    graphNotification = undefined;
     dropPending();
     discardPresentation();
     stopFrames();
@@ -996,11 +1012,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     if (accents.size && !cancelled()) {
       const missing = new Set(accents.keys());
-      for (const { id } of graphInput.containers) {
+      const containers = graphInput.containers;
+      const count = cancelled() ? 0 : containers.length;
+      for (let i = 0; i < count && !cancelled(); i++) {
+        const row = readRow(containers, i, 'containers');
         if (cancelled()) {
           break;
         }
-        missing.delete(id);
+        missing.delete(row.id);
         if (!missing.size) {
           break;
         }
@@ -1210,6 +1229,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const previous = opening;
     opening = undefined;
     onGraphState = undefined;
+    graphNotification = undefined;
     pending = undefined;
     pressed = undefined;
     loop.dispose();

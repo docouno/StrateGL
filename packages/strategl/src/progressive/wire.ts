@@ -2,10 +2,10 @@ import { check } from '../guards.js';
 import { pathSpanColumns } from '../layout/columns.js';
 import type { SummaryCell, SummaryRegion, SummaryHierarchy } from '../layout/summary.js';
 import { encodeCells, decodeCells, type CellTable } from './wire-cells.js';
-import { copyAttributes } from '../layout/attributes.js';
-import type { LayoutGraph, Node } from '../layout/model.js';
+import { copyAttributeSteps } from '../layout/attributes.js';
+import type { Container, LayoutGraph, Node } from '../layout/model.js';
 import type { PackedLandmark, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
-import { readPorts } from '../layout/validation.js';
+import { ReadBudget, readPortSteps } from '../layout/validation.js';
 import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './delivery.js';
 
 interface WireOverview extends Omit<OverviewDelivery, 'root'> {
@@ -59,13 +59,33 @@ export function toWire(delivery: GraphDelivery): WireDelivery {
   };
 }
 
-export function packedNode({ id, containerId, ports, attributes }: Node): PackedNode {
+/** The overview can be published while placement still uses the input. */
+export function* copyPeak({
+  id,
+  containerId,
+  ports,
+  attributes,
+}: Node): Generator<void, PackedNode> {
+  const budget = new ReadBudget();
   return {
     id,
     containerId,
-    ports: readPorts(ports, id) ?? [],
-    attributes: attributes === undefined ? {} : copyAttributes(attributes),
+    ports: ports === undefined ? [] : yield* readPortSteps(ports, id, budget),
+    attributes:
+      attributes === undefined ? {} : yield* copyAttributeSteps(attributes, false, budget),
   };
+}
+
+/** Detail keeps the receiver's private fields, never the caller's records. */
+function capturedNode({ id, containerId, ports = [], attributes = {} }: Node): PackedNode {
+  return { id, containerId, ports, attributes };
+}
+
+/** Only the receiver needs individual edges. Layout does not route them yet. */
+export function edgeTables(
+  edges: LayoutGraph['edges'],
+): Pick<SceneSnapshot, 'edges' | 'edgeSpans'> {
+  return { edges, edgeSpans: pathSpanColumns(new Uint32Array(edges.length + 1), []) };
 }
 
 export function* fromWire(
@@ -78,44 +98,53 @@ export function* fromWire(
   }
   const { root, regionByRank, regionByFragment } = delivery.model;
   const cells = yield* decodeCells(delivery.model.cells);
+  const budget = new ReadBudget();
   const regions: SummaryRegion[] = [];
   for (const region of delivery.model.regions) {
     if (regions.length && !(regions.length % 256)) {
       yield;
     }
-    regions.push({
-      ...region,
-      cells: region.cells.map((index) => {
-        check(
-          Number.isSafeInteger(index) && index >= 0 && index < cells.length,
-          'Invalid summary cell rank',
-        );
-        return cells[index]!;
-      }),
-    });
+    check(Array.isArray(region.cells), 'Invalid summary cell ranks');
+    const ranks: readonly number[] = region.cells;
+    const references = new Array<SummaryCell>(ranks.length);
+    for (let i = 0; i < ranks.length; i++) {
+      if (budget.spent()) {
+        yield;
+      }
+      const index = ranks[i]!;
+      check(
+        Number.isSafeInteger(index) && index >= 0 && index < cells.length,
+        'Invalid summary cell rank',
+      );
+      references[i] = cells[index]!;
+    }
+    regions.push({ ...region, cells: references });
   }
   const model = { root, regionByRank, regionByFragment, regions };
-  const containers = input.containers.map(({ id, parentId }) => ({ id, parentId }));
+  const containers: Container[] = [];
   const nodes: PackedNode[] = [];
   const landmarks: PackedLandmark[] = [];
-  // The receiver decoded these private rows from the same ranks used for placement.
-  const { edges } = input;
+  for (const { id, parentId } of input.containers) {
+    containers.push({ id, parentId });
+    if (budget.spent()) {
+      yield;
+    }
+  }
   for (const node of input.nodes) {
-    nodes.push(packedNode(node));
-    if (!(nodes.length % 2048)) {
+    nodes.push(capturedNode(node));
+    if (budget.spent()) {
       yield;
     }
   }
   for (const mark of input.landmarks) {
-    landmarks.push({ ...packedNode(mark), kind: mark.kind });
-    if (!(landmarks.length % 2048)) {
+    landmarks.push({ ...capturedNode(mark), kind: mark.kind });
+    if (budget.spent()) {
       yield;
     }
   }
-  const edgeSpans = pathSpanColumns(new Uint32Array(edges.length + 1), []);
   return {
     ...delivery,
     model,
-    snapshot: { ...delivery.snapshot, containers, nodes, landmarks, edges, edgeSpans },
+    snapshot: { ...delivery.snapshot, containers, nodes, landmarks, ...edgeTables(input.edges) },
   };
 }

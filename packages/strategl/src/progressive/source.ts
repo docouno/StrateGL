@@ -1,5 +1,6 @@
 import { check } from '../guards.js';
 import type { LayoutGraph, LayoutOptions } from '../layout/model.js';
+import { afterRead, type ReadSignal } from '../layout/validation.js';
 import type { CompleteDelivery } from './delivery.js';
 
 /** Opaque host keys. Change the corresponding key whenever the authorized input changes. */
@@ -11,9 +12,15 @@ export interface GraphVersion {
   readonly layout: string;
 }
 
-export function copyVersion(value: GraphVersion): GraphVersion {
-  const { source, view, data, access, layout } = value;
-  const version = { source, view, data, access, layout };
+export function copyVersion(value: GraphVersion, signal?: ReadSignal): GraphVersion {
+  signal?.throwIfAborted();
+  const version = {
+    source: afterRead(value.source, signal),
+    view: afterRead(value.view, signal),
+    data: afterRead(value.data, signal),
+    access: afterRead(value.access, signal),
+    layout: afterRead(value.layout, signal),
+  };
   for (const key of Object.values(version)) {
     check(typeof key === 'string' && key.length > 0, 'Invalid graph version');
   }

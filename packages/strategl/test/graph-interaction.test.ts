@@ -29,7 +29,10 @@ function token(): GraphInstallation {
   return Object.freeze({}) as GraphInstallation;
 }
 
-function fixture(options: Omit<InteractionControllerOptions, 'snapshot'> = {}, landmark = true) {
+function fixture(
+  options: Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'> = {},
+  landmark = true,
+) {
   const graph: LayoutGraph = {
     ...summaryGraph(),
     landmarks: landmark
@@ -40,7 +43,7 @@ function fixture(options: Omit<InteractionControllerOptions, 'snapshot'> = {}, l
   const world = compileWorldPack(Prisms);
   const camera = createViewportCamera({ mode: 'plan', widthCss: 800, heightCss: 600, zoom: 4 });
   const { controller, presentation } = createInteractionControllerWithLifetime(
-    { ...options, snapshot: null },
+    { interaction: options, snapshot: null },
     () => true,
   );
   const installation = token();
@@ -292,8 +295,12 @@ it('limits initial and controlled IDs to this installation, including after a ge
     get installation() {
       return next;
     }
-    readonly selection = ['R'];
-    readonly hover = 'tower';
+    get selection() {
+      return ['R'];
+    }
+    get hover() {
+      return 'tower';
+    }
   }
   controller.sync(new Confirmation());
   expect(controller.selection).toEqual(['R']);
@@ -311,6 +318,50 @@ it('limits initial and controlled IDs to this installation, including after a ge
   controller.sync({ selection: ['tower'] });
   expect(controller.selection).toEqual(['tower']);
 });
+
+it.each(['installation', 'selection', 'hover', 'length', '0'])(
+  'stops reading a confirmation when %s revokes its graph',
+  (field) => {
+    const { controller, installation, presentation, stage } = fixture({
+      selection: ['tower'],
+      hover: 'tower',
+    });
+    stage().draw();
+    const reads: string[] = [];
+    function read(name: string) {
+      reads.push(name);
+      if (field === name) {
+        presentation.clear(null);
+      }
+    }
+    const ids = new Proxy(['R', 'tower'], {
+      get(target, key, receiver): unknown {
+        read(String(key));
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    expect(() =>
+      controller.sync({
+        get installation() {
+          read('installation');
+          return installation;
+        },
+        get selection() {
+          read('selection');
+          return ids;
+        },
+        get hover() {
+          read('hover');
+          return null;
+        },
+      }),
+    ).toThrow(RangeError);
+    expect(reads.at(-1)).toBe(field);
+    expect(controller.selection).toEqual([]);
+    expect(controller.hoveredId).toBeNull();
+    expect(controller.getTarget('tower')).toBeNull();
+  },
+);
 
 it.each([true, false])(
   'discards a scene whose target getter starts another graph, revoked=%s',

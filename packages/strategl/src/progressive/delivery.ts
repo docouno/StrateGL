@@ -19,12 +19,12 @@ import {
   type SummaryPeak,
   type SummaryRegion,
 } from '../layout/summary.js';
-import { cellStats, createGrid, gridHeight, support } from '../layout/summary-grid.js';
+import { cellStats, createGrid, support } from '../layout/summary-grid.js';
 import { Prisms } from '../world/prisms.js';
 import type { WorldPack } from '../world/types.js';
 import { measureHeights, objectAt, type Heights } from './heights.js';
 import { coverageChecksum } from './validate-grid.js';
-import { packedNode } from './wire.js';
+import { copyPeak } from './wire.js';
 
 export { validateDelivery } from './validate-delivery.js';
 
@@ -72,6 +72,8 @@ function* prepareOverview(
   let record: PackedNode | PackedLandmark | null = null;
   let occupiedArea = 0;
   let extent = 0;
+  const peakOwner = peakRank < 0 ? undefined : objectAt(input, peakRank).containerId;
+  let fragmentIndex = 0;
   for (let i = 1; i < plan.fragments.length; i++) {
     if (!(i % 2048)) {
       yield;
@@ -80,19 +82,22 @@ function* prepareOverview(
     if (child.spatialHostId === id) {
       extent = Math.max(extent, child.spanU, child.spanV);
     }
-  }
-  let visited = 0;
-  for (const group of plan.groups) {
-    if (++visited % 1024 === 0) {
-      yield;
+    if (child.logicalContainerId === peakOwner) {
+      fragmentIndex = i;
     }
+  }
+  for (const group of plan.groups) {
     const first = group.slots[0]!;
-    const cell = grid.cover(first);
+    const cell = grid.center(first);
     cell.group.push(group);
-    occupiedArea += first.spanU * first.spanV;
-    for (let i = 1; i < group.slots.length; i++) {
+    for (let i = 0; i < group.slots.length; i++) {
       const slot = group.slots[i]!;
-      check(grid.cover(slot) === cell, 'Unresolved slots cross an overview cell');
+      while (!grid.cover(slot)) {
+        yield;
+      }
+      if (i) {
+        check(grid.center(slot) === cell, 'Unresolved slots cross an overview cell');
+      }
       occupiedArea += slot.spanU * slot.spanV;
     }
     const row = objectAt(input, group.members[0]!);
@@ -101,12 +106,10 @@ function* prepareOverview(
     }
     if (group.members[0] === peakRank) {
       check(group.members.length === 1, 'Unresolved graph peak');
-      const fragmentIndex = plan.fragments.findIndex(
-        (f) => f.logicalContainerId === row.containerId,
-      );
       const owner = plan.fragments[fragmentIndex]!;
       const landmark = input.landmarks[peakRank - input.nodes.length];
-      record = landmark ? { ...packedNode(row), kind: landmark.kind } : packedNode(row);
+      const copy = yield* copyPeak(row);
+      record = landmark ? { ...copy, kind: landmark.kind } : copy;
       peak = {
         id: row.id,
         address: null,
@@ -129,6 +132,7 @@ function* prepareOverview(
   const members = new Uint32Array(count);
   const checksum = coverageChecksum(members, spanU, spanV, extent);
   let at = 0;
+  let heightSum = 0;
   // The slot and member lists have no pairwise correspondence. Only the
   // promoted object has to be identified among the ordered support runs.
   const slots: Box[] = [];
@@ -156,10 +160,11 @@ function* prepareOverview(
       checksum.slot(slot.u - u, slot.v - v, slot.spanU, slot.spanV);
     }
     checksum.cell(at - slots.length, slots.length, offset);
-    cells.push(cellStats(support(fragment, draft, slots, maximum), heightsInCell, offset));
+    const cell = cellStats(support(fragment, draft, slots, maximum), heightsInCell, offset);
+    cells.push(cell);
+    heightSum += cell.heightSum;
   }
   check(at === count && !!peak === !!count, 'Incomplete graph overview');
-  const heightSum = gridHeight(cells);
   const root: SummaryRegion = {
     id,
     kind: 'primary',

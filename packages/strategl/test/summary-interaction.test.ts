@@ -148,10 +148,12 @@ function fixture(controlled = false, landmark = false, hasPresentation = () => t
   const { controller, presentation } = createInteractionControllerWithLifetime(
     {
       snapshot: snapshot(landmark),
-      ...(controlled && { selection: ['n2'], hover: 'n3' }),
-      onFocusChange: focus,
-      onHoverChange: hover,
-      onSelectionChange: selection,
+      interaction: {
+        ...(controlled && { selection: ['n2'], hover: 'n3' }),
+        onFocusChange: focus,
+        onHoverChange: hover,
+        onSelectionChange: selection,
+      },
       invalidate,
     },
     () => true,

@@ -90,6 +90,45 @@ function unitGraph(count: number): LayoutGraph {
   };
 }
 
+it('yields during primary ordering even when a deep hierarchy contains just one node', () => {
+  let reads = 0;
+  const graph = {
+    ...unitGraph(1),
+    containers: Array.from({ length: 5000 }, (_, i) => ({
+      id: i ? String(i) : 'R',
+      get parentId() {
+        reads++;
+        return i > 1 ? String(i - 1) : i ? 'R' : null;
+      },
+    })),
+  };
+  const { overview } = deliveries(graph);
+  reads = 0;
+  const steps = validateDelivery(overview, graph, {});
+  let max = 0;
+  for (;;) {
+    const before = reads;
+    const { done } = steps.next();
+    max = Math.max(max, reads - before);
+    if (done) {
+      break;
+    }
+  }
+  expect(reads).toBeGreaterThanOrEqual(graph.containers.length);
+  expect(max).toBeLessThan(graph.containers.length);
+});
+
+it('rejects overview indices carrying chunkCount in both delivery phases', () => {
+  const graph = unitGraph(4);
+  const { overview, complete } = deliveries(graph);
+  for (const delivery of [overview, complete]) {
+    for (const chunkCount of [0, undefined]) {
+      Object.assign(delivery.overviewIndex, { chunkCount });
+      expect(() => drain(validateDelivery(delivery, graph, {}))).toThrow(/overview index/);
+    }
+  }
+});
+
 it('keeps the unit pitch and the clear lane across adjacent overview cells', () => {
   const graph = unitGraph(2);
   const { overview } = deliveries(graph);

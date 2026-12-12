@@ -14,6 +14,7 @@ async function digest(value: unknown, signal: AbortSignal): Promise<string> {
   const bytes = new DataView(page.buffer);
   let offset = 0;
   const blocks: Uint8Array[] = [];
+  const tables = new Map<ArrayBufferView | ArrayBuffer, number>();
 
   function* write(input: unknown, depth = 0): Generator<void> {
     check(depth < 64, 'Invalid graph cache structure');
@@ -48,14 +49,27 @@ async function digest(value: unknown, signal: AbortSignal): Promise<string> {
         yield* write(input[i], depth + 1);
       }
     } else if (ArrayBuffer.isView(input) || input instanceof ArrayBuffer) {
-      const view = ArrayBuffer.isView(input);
-      const buffer = view ? input.buffer : input;
-      check(isAttachedArrayBuffer(buffer), 'Invalid graph cache buffer');
+      // Run views identify shared summary supports. Bind both view and buffer
+      // references by first occurrence, independent of cloned object identity.
+      const previous = tables.get(input);
+      if (previous !== undefined) {
+        page[offset++] = 9;
+        bytes.setUint32(offset, previous);
+        offset += 4;
+        return;
+      }
+      tables.set(input, tables.size);
       page[offset++] = 7;
       yield* write(Object.prototype.toString.call(input));
-      yield* write(view ? input.byteOffset : 0);
+      if (ArrayBuffer.isView(input)) {
+        yield* write(input.byteOffset);
+        yield* write(input.byteLength);
+        yield* write(input.buffer, depth + 1);
+        return;
+      }
+      check(isAttachedArrayBuffer(input), 'Invalid graph cache buffer');
       yield* write(input.byteLength);
-      const source = new Uint8Array(buffer, view ? input.byteOffset : 0, input.byteLength);
+      const source = new Uint8Array(input);
       for (let i = 0; i < source.length;) {
         if (offset === PAGE_BYTES) {
           yield;

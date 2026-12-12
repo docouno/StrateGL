@@ -169,7 +169,9 @@ export function* validateOverviewIndexSteps(
   const nodes = treeNodeCount(count);
   const levelCount = treeLevelCount(count);
   check(
-    index.geometryRevision === geometryRevision &&
+    // Both picking and frustum traversal use this property to select the chunk tree.
+    !('chunkCount' in index) &&
+      index.geometryRevision === geometryRevision &&
       index.dimensions === 3 &&
       isTypedArrayWithLength(boxes, 'Float64Array', nodes * 6) &&
       isTypedArrayWithLength(indices, 'Uint32Array', nodes) &&

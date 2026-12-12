@@ -163,8 +163,9 @@ export function attachRuntimeInput(
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
       publishHover(null);
     } else if (options.canPick()) {
+      const owner = generation;
       const hit = options.resolve(local.x, local.y, needsHover);
-      if (hit) {
+      if (owner === generation && hit) {
         publishHover(hit);
       }
     } else {
@@ -187,11 +188,16 @@ export function attachRuntimeInput(
     hoverDeferred = true;
   }
 
-  function startTap(x: number, y: number): Press | null {
+  function startTap(x: number, y: number): Press | null | undefined {
     if (!options.canResolve() || getControllerTargetIndex(controller)?.view?.unsupported) {
       return null;
     }
+    // Reading a scene record during a pick can synchronously replace the scene.
+    const owner = generation;
     const hit = options.resolve(local.x, local.y)!;
+    if (owner !== generation) {
+      return undefined;
+    }
     const id = targetId(hit);
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
     // materializing hits while the same target stays under a held pointer.
@@ -212,7 +218,8 @@ export function attachRuntimeInput(
     function matches(clientX: number, clientY: number): boolean {
       return (
         allowsPoint(clientX, clientY, rect) &&
-        options.resolvePress(local.x, local.y, press.changed) === null
+        options.resolvePress(local.x, local.y, press.changed) === null &&
+        press.generation === generation
       );
     }
   }
@@ -230,7 +237,11 @@ export function attachRuntimeInput(
         const { press, x, y, toggle } = taps.shift()!;
         if (press.generation === generation && allowsPoint(x, y, surface.getBoundingClientRect())) {
           const hit = options.resolve(local.x, local.y)!;
-          if (hit.kind !== press.kind || press.changed(targetId(hit))) {
+          if (
+            press.generation !== generation ||
+            hit.kind !== press.kind ||
+            press.changed(targetId(hit))
+          ) {
             continue;
           }
           try {
@@ -311,7 +322,9 @@ export function attachRuntimeInput(
       // Recheck the pointer when the controlled target becomes hidden or returns,
       // even if the host declined the last proposal at this point.
       const needsHit = visibilityChanged ? undefined : needsHover;
-      return options.resolveCandidate(local.x, local.y, detail, needsHit) ?? undefined;
+      const owner = generation;
+      const hit = options.resolveCandidate(local.x, local.y, detail, needsHit);
+      return owner === generation && hit ? hit : undefined;
     },
     commit(): void {
       hoverDeferred = false;
@@ -322,6 +335,9 @@ export function attachRuntimeInput(
         for (const tap of taps) {
           if (checkTap(tap.press, tap.x, tap.y, rect)) {
             taps[kept++] = tap;
+          } else if (tap.press.generation !== generation) {
+            // A reset already emptied the queue, including earlier kept taps.
+            return;
           }
         }
         taps.length = kept;
@@ -349,6 +365,7 @@ export function attachRuntimeInput(
     dispose() {
       if (!disposed) {
         disposed = true;
+        generation++;
         taps.length = 0;
         navigation.dispose();
       }

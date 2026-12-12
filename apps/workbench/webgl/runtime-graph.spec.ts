@@ -409,6 +409,114 @@ test('revocation beats context replay and release of the original worker respons
   expect(await handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('revoked');
 });
 
+test('announces the final frame once after context loss while releasing overview pages', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  const interruption = await handle.evaluate(async (state) => {
+    const { gl, canvas } = window.runtimeLab;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    const before = state.engine.getStats().frameId;
+    const lost = new Promise<void>((done) =>
+      canvas.addEventListener('webglcontextlost', () => done(), { once: true }),
+    );
+    const release = gl.deleteBuffer.bind(gl);
+    Object.defineProperty(gl, 'deleteBuffer', {
+      value(buffer: WebGLBuffer | null) {
+        release(buffer);
+        if (state.engine.getStats().frameId > before) {
+          Object.defineProperty(gl, 'deleteBuffer', { value: release });
+          ext.loseContext();
+        }
+      },
+    });
+    state.release!();
+    await lost;
+    const result = { stage: state.states.at(-1)?.stage, saved: !!state.snapshot };
+    // Let the browser finish dispatching the cancelable loss event.
+    await window.runtimeLab.ticks(1);
+    ext.restoreContext();
+    return result;
+  });
+  expect(interruption).toEqual({ stage: 'overview', saved: false });
+  await expect.poll(() => handle.evaluate((state) => !!state.snapshot)).toBe(true);
+  await handle.evaluate(({ engine }) => engine.panBy(1, 0));
+  await page.evaluate(() => window.runtimeLab.ticks(3));
+  expect(await handle.evaluate(({ states }) => states.map((event) => event.stage))).toEqual([
+    'loading',
+    'overview',
+    'ready',
+  ]);
+  expect(
+    await handle.evaluate(({ engine }) => engine.interaction.getTarget('summit')),
+  ).toMatchObject({
+    kind: 'landmark',
+    address: { kind: 'landmarks' },
+  });
+});
+
+test('unwinds staged uploads before a terminating worker replaces the scene and pack', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  const result = await handle.evaluate(({ engine, source, options }) => {
+    const { api, gl, layout, scene } = window.runtimeLab;
+    const next = layout.packScene(scene());
+    const before = engine.getStats().frameId;
+    return new Promise<number>((resolve, reject) => {
+      engine.setGraph(
+        {
+          ...source,
+          workerFactory() {
+            const worker = new Worker('/layout-worker.mjs', { type: 'module' });
+            worker.addEventListener('message', (event) => {
+              const data = event.data as { delivery?: { phase: string } };
+              if (data.delivery?.phase === 'complete') {
+                event.stopImmediatePropagation();
+              }
+            });
+            const terminate = worker.terminate.bind(worker);
+            worker.terminate = () => {
+              terminate();
+              try {
+                engine.setScene(next);
+                engine.setWorldPack({ ...api.Prisms, id: 'alternate' });
+                resolve(before);
+              } catch (error) {
+                reject(error instanceof Error ? error : new Error('Replacement failed'));
+              }
+            };
+            return worker;
+          },
+        },
+        options,
+      );
+      const upload = gl.bufferData.bind(gl);
+      Object.defineProperty(gl, 'bufferData', {
+        value: new Proxy(upload, {
+          apply(target, receiver, args: unknown[]) {
+            Object.defineProperty(gl, 'bufferData', { value: upload });
+            Reflect.apply(target, receiver, args);
+            // Force a task boundary between upload and publication.
+            const now = performance.now.bind(performance);
+            performance.now = () => now() + 10;
+            queueMicrotask(() => {
+              performance.now = now;
+              engine.revokeGraph();
+            });
+          },
+        }),
+      });
+    });
+  });
+  await expect
+    .poll(() => handle.evaluate(({ engine }) => engine.getStats().frameId))
+    .toBeGreaterThan(result);
+  expect(await page.evaluate(() => getComputedStyle(window.runtimeLab.canvas).visibility)).toBe(
+    'visible',
+  );
+});
+
 test('withdraws an overview and its targets on a terminal upload failure', async ({ page }) => {
   const handle = await overview(page);
   const updates = await handle.evaluateHandle(({ engine, release, hooks }) => {
@@ -448,6 +556,47 @@ test('withdraws an overview and its targets on a terminal upload failure', async
   ).rejects.toThrow('Render backend failed');
   expect(await handle.evaluate(({ engine }) => engine.interaction.getTarget('test-0'))).toBeNull();
 });
+
+for (const stage of ['draw', 'restore'] as const) {
+  test('withdraws a replacing scene on a terminal failure during ' + stage, async ({ page }) => {
+    const handle = await overview(page);
+    await handle.evaluate(async ({ engine }, stage) => {
+      const { gl, canvas, scene, layout } = window.runtimeLab;
+      const next = layout.packScene(scene());
+      function fail(): never {
+        throw new Error('Injected replacement failure');
+      }
+      if (stage === 'restore') {
+        const ext = gl.getExtension('WEBGL_lose_context')!;
+        const lost = new Promise<void>((done) =>
+          canvas.addEventListener('webglcontextlost', () => done(), { once: true }),
+        );
+        ext.loseContext();
+        await lost;
+        engine.setScene(next);
+        Object.defineProperty(gl, 'bufferData', { value: fail });
+        await window.runtimeLab.ticks(1);
+        ext.restoreContext();
+      } else {
+        engine.setScene(next);
+        Object.defineProperty(gl, 'drawElementsInstanced', { value: fail });
+      }
+    }, stage);
+    await expect
+      .poll(() => handle.evaluate(({ engine }) => engine.getStats().state))
+      .toBe('failed');
+    expect(await page.evaluate(cleared)).toEqual(empty);
+    expect(
+      await handle.evaluate(({ engine }) => engine.interaction.getTarget('test-0')),
+    ).toBeNull();
+    await expect(
+      handle.evaluate(({ engine }) => engine.interaction.select('test-0')),
+    ).rejects.toThrow();
+    await expect(
+      handle.evaluate(({ engine }) => engine.interaction.setFocus('test-0')),
+    ).rejects.toThrow();
+  });
+}
 
 test('keeps graph targets cleared if the replacing scene fails to upload', async ({ page }) => {
   const handle = await overview(page);
@@ -709,6 +858,91 @@ for (const stage of ['revoked', 'cancelled'] as const) {
     expect(await page.evaluate(cleared)).toEqual(empty);
   });
 }
+
+test('reads accented containers by index and stops before a cancelled cache lookup', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  await handle.evaluate(({ engine, source, options }) => {
+    const containers = source.input.containers.slice();
+    Object.defineProperty(containers, Symbol.iterator, { value: () => [][Symbol.iterator]() });
+    engine.setGraph(
+      { ...source, input: { ...source.input, containers } },
+      { ...options, containerAccents: new Map([['root', '#ffffff']]) },
+    );
+  });
+  await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('ready');
+  for (const field of ['version', 'layout'] as const) {
+    const count = await handle.evaluate(({ engine, source, states, options }, field) => {
+      const abort = new AbortController();
+      const count = states.length;
+      engine.setGraph(
+        {
+          ...source,
+          signal: abort.signal,
+          version: {
+            ...source.version,
+            get source() {
+              if (field === 'version') {
+                abort.abort();
+              }
+              return 'replacement';
+            },
+          },
+          layout: {
+            get origin() {
+              if (field === 'layout') {
+                abort.abort();
+              }
+              return { u: 1, v: 2 };
+            },
+          },
+          get initialSnapshot(): GraphSnapshot {
+            throw new Error('Already released');
+          },
+        },
+        options,
+      );
+      return count;
+    }, field);
+    await expect
+      .poll(() =>
+        handle.evaluate(
+          ({ states }, count) => states.slice(count).map((event) => event.stage),
+          count,
+        ),
+      )
+      .toEqual(['cancelled']);
+    expect(await page.evaluate(cleared)).toEqual(empty);
+  }
+});
+
+test('releasing a cache from its first getter stops reading the envelope', async ({ page }) => {
+  const handle = await overview(page);
+  const reads = await handle.evaluate(({ engine, source, options }) => {
+    const reads: string[] = [];
+    const initialSnapshot = {
+      get format() {
+        engine.revokeGraph();
+        return 'strategl.graph.1' as const;
+      },
+      get version() {
+        reads.push('version');
+        return source.version;
+      },
+    } as GraphSnapshot;
+    try {
+      engine.setGraph({ ...source, initialSnapshot }, options);
+    } catch (error) {
+      if (!(error instanceof RangeError)) {
+        throw error;
+      }
+    }
+    return reads;
+  });
+  expect(reads).toEqual([]);
+  expect(await page.evaluate(cleared)).toEqual(empty);
+});
 
 test('publishes one reset when the worker repeats the revocation during teardown', async ({
   page,

@@ -21,11 +21,12 @@ export function runSteps<T>(
   function stop(): void {
     signal.removeEventListener('abort', cancel);
     port1.onmessage = null;
+    port2.onmessage = null;
     port1.close();
     port2.close();
   }
   signal.addEventListener('abort', cancel);
-  port1.onmessage = () => {
+  function run(this: MessagePort): void {
     const until = performance.now() + 5;
     do {
       if (signal.aborted) {
@@ -54,7 +55,11 @@ export function runSteps<T>(
         return;
       }
     } while (performance.now() < until);
-    port2.postMessage(null);
-  };
+    // Alternate receivers. Some hosts drain a single port's pending messages
+    // before servicing another port or a timer that can cancel this work.
+    this.postMessage(null);
+  }
+  port1.onmessage = run;
+  port2.onmessage = run;
   port2.postMessage(null);
 }

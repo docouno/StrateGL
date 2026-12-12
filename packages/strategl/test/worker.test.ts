@@ -6,6 +6,9 @@ import { setImmediate } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { isAttachedArrayBuffer } from '../src/guards.js';
 import { layoutGraph, packScene } from '../src/layout.js';
+import { captureGraph } from '../src/layout/graph.js';
+import { drain } from '../src/layout/steps.js';
+import { listenForAbort } from '../src/progressive/abort.js';
 import { produceGraph, type GraphDelivery } from '../src/progressive/delivery.js';
 import { runSteps } from '../src/progressive/steps.js';
 import { toWire } from '../src/progressive/wire.js';
@@ -100,8 +103,8 @@ function open(factory?: () => Worker, overrides?: Partial<WorkerRun>) {
       events.push('failed');
       done.resolve(reason);
     },
-    ...overrides,
   };
+  Object.defineProperties(request, Object.getOwnPropertyDescriptors(overrides ?? {}));
   const transport = createWorkerTransport(factory);
   transport.run(request);
   return { events, results, transport, request, first: received.promise, done: done.promise };
@@ -176,6 +179,22 @@ it('deduplicates backing buffers across subarrays and sections', () => {
   expect(
     transferList([bytes.subarray(0, 5), { index: bytes.buffer, data: bytes.subarray(5) }]),
   ).toEqual([bytes.buffer]);
+});
+
+it.each(['main', 'fallback'])('attaches the captured edge table once on %s', async (path) => {
+  const graph = drain(captureGraph(input, new AbortController().signal));
+  const channel = new Channel();
+  channel.failPost = 'before';
+  const job = open(path === 'fallback' ? channel.factory : undefined, { input: graph });
+  channel.emit();
+  expect(await job.done).toBe('ok');
+  const result = job.results[1];
+  expect(result?.phase).toBe('complete');
+  if (result?.phase === 'complete') {
+    expect(result.snapshot.edges).toBe(graph.edges);
+    expect(result.snapshot.edges).not.toBe(input.edges);
+    expect(result.snapshot).toEqual(packScene(layoutGraph(input).scene));
+  }
 });
 
 it.each(['main', 'worker'])('captures input fields once on %s', async (path) => {
@@ -626,14 +645,14 @@ it.each([1, 2, 3].flatMap((index) => [true, false].map((before) => ({ index, bef
   },
 );
 
-it('finishes after an external signal fails to remove its listener', async () => {
+it('keeps subscriptions private and releases them on completion', async () => {
   const controller = new AbortController();
-  const remove = vi.spyOn(controller.signal, 'removeEventListener').mockImplementation(() => {
-    throw new Error('Unsubscribe failed');
-  });
+  const add = vi.spyOn(controller.signal, 'addEventListener');
+  const remove = vi.spyOn(controller.signal, 'removeEventListener');
   const result = open(undefined, { signal: controller.signal });
   expect(await result.done).toBe('ok');
-  expect(remove).toHaveBeenCalledOnce();
+  expect(add).not.toHaveBeenCalled();
+  expect(remove).not.toHaveBeenCalled();
   controller.abort();
   expect(result.events).toEqual(['main', 'overview', 'complete']);
 });
@@ -711,58 +730,306 @@ it.each(['missing', 'throwing', 'handshake'])(
   },
 );
 
-it('stops when the host aborts before the listener is attached', () => {
-  const host = new AbortController();
-  const add = host.signal.addEventListener.bind(host.signal);
-  vi.spyOn(host.signal, 'addEventListener').mockImplementation((...args) => {
-    host.abort();
-    add(...args);
-  });
-  const factory = vi.fn(new Channel().factory);
-  const result = open(factory, { signal: host.signal });
-  expect(factory).not.toHaveBeenCalled();
-  expect(result.events).toEqual([]);
-  expect(getEventListeners(host.signal, 'abort')).toHaveLength(0);
-});
-
-it.each(['stop', 'abort', 'throw'])(
-  'does not launch or leak an opening interrupted during signal registration (%s)',
+it.each(['release', 'abort'])(
+  'detaches cancellation when the operation ends through %s',
   (kind) => {
     const host = new AbortController();
-    const events: GraphState[] = [];
-    const workerFactory = vi.fn(new Channel().factory);
-    const opening = new Opening(
-      { input, signal: host.signal },
-      { input, version, signal: host.signal, workerFactory },
-      Prisms,
-      (event) => events.push(event),
-      vi.fn(),
-      vi.fn(),
-      vi.fn(),
-    );
-    const add = host.signal.addEventListener.bind(host.signal);
-    if (kind === 'throw') {
-      Object.defineProperty(host.signal, 'aborted', {
-        get() {
-          throw new Error('Unreadable signal');
+    const lifetime = new AbortController();
+    const cancel = vi.fn();
+    const release = listenForAbort(host.signal, cancel, lifetime.signal);
+    if (kind === 'release') {
+      release?.();
+    } else {
+      lifetime.abort();
+    }
+    host.abort();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(host.signal, 'abort')).toHaveLength(0);
+  },
+);
+
+it('cancels a loading opening even if a host listener suppresses the abort event', () => {
+  const host = new AbortController();
+  host.signal.addEventListener('abort', (event) => event.stopImmediatePropagation(), {
+    once: true,
+  });
+  const events: GraphState['stage'][] = [];
+  const channel = new Channel();
+  const receive = vi.fn();
+  const opening = new Opening(
+    { input, signal: host.signal },
+    { input, version, signal: host.signal, workerFactory: channel.factory },
+    Prisms,
+    ({ stage }) => {
+      events.push(stage);
+      if (stage === 'loading') {
+        host.abort();
+      }
+    },
+    receive,
+    vi.fn(),
+    vi.fn(),
+  );
+  opening.start();
+  channel.emit();
+  expect(events).toEqual(['loading', 'cancelled']);
+  expect(channel.terminate).toHaveBeenCalledOnce();
+  expect(receive).not.toHaveBeenCalled();
+  expect(getEventListeners(host.signal, 'abort')).toHaveLength(0);
+  expect(getEventListeners(opening.work.signal, 'abort')).toHaveLength(0);
+});
+
+it('stops local work despite an earlier listener suppressing the abort event', async () => {
+  const host = new AbortController();
+  host.signal.addEventListener('abort', (event) => event.stopImmediatePropagation());
+  const read = vi.fn(() => input);
+  const result = open(undefined, {
+    signal: host.signal,
+    get input() {
+      return read();
+    },
+    onStart: () => host.abort(),
+  });
+  await setImmediate();
+  expect(read).not.toHaveBeenCalled();
+  expect(result.events).toEqual([]);
+});
+
+it('rejects a handshake dispatched by an earlier host abort listener', async () => {
+  const host = new AbortController();
+  const channel = new Channel();
+  const post = vi.spyOn(channel, 'postMessage');
+  const stopped = deferred<void>();
+  host.signal.addEventListener('abort', () => channel.emit());
+  const job = open(channel.factory, {
+    signal: host.signal,
+    get input() {
+      queueMicrotask(() => {
+        host.abort();
+        stopped.resolve();
+      });
+      return input;
+    },
+  });
+  await stopped.promise;
+  expect(channel.terminate).toHaveBeenCalledOnce();
+  expect(post.mock.calls.length).toBe(0);
+  expect(job.events).toEqual(['worker']);
+});
+
+it.each(['error', 'duplicate'])('cancels the queued send after a startup %s', async (failure) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const channel = new Channel();
+  const job = open(channel.factory, {
+    get input() {
+      queueMicrotask(() => {
+        channel.emit();
+        if (failure === 'error') {
+          channel.dispatchEvent(new Event('error'));
+        } else {
+          channel.emit();
+        }
+      });
+      return input;
+    },
+  });
+  expect(await job.done).toBe('ok');
+  expect(channel.detached).toHaveLength(0);
+  expect(channel.terminate).toHaveBeenCalledOnce();
+  expect(job.events).toEqual(['worker', 'main', 'overview', 'complete']);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('abandons a worker response when its echoed version cancels the operation', async () => {
+  const channel = new Channel();
+  const host = new AbortController();
+  const job = open(channel.factory, { signal: host.signal });
+  channel.emit();
+  const { format, attempt } = await channel.sent.promise;
+  const late = vi.fn();
+  channel.emit({
+    format,
+    attempt,
+    version: {
+      ...version,
+      get source() {
+        host.abort();
+        return version.source;
+      },
+      get view() {
+        late();
+        return version.view;
+      },
+    },
+    get delivery() {
+      late();
+      return undefined;
+    },
+  });
+  expect(channel.terminate).toHaveBeenCalledOnce();
+  expect(late).not.toHaveBeenCalled();
+  expect(job.events).toEqual(['worker']);
+});
+
+it.each([1, 2])('reads postMessage once and honors cancellation on access %i', async (at) => {
+  const host = new AbortController();
+  const channel = new Channel();
+  const post = vi.spyOn(channel, 'postMessage');
+  const read = vi.fn(() => {
+    if (read.mock.calls.length === at) {
+      host.abort();
+    }
+    return post;
+  });
+  Object.defineProperty(channel, 'postMessage', { get: read });
+  const result = open(channel.factory, { signal: host.signal });
+  channel.emit();
+  if (at === 2) {
+    const { first, last } = responses(await channel.sent.promise);
+    channel.emit(first);
+    channel.emit(last);
+    expect(await result.done).toBe('ok');
+  }
+  expect(read).toHaveBeenCalledOnce();
+  expect(post).toHaveBeenCalledTimes(at === 1 ? 0 : 1);
+  expect(channel.terminate).toHaveBeenCalledOnce();
+  expect(result.events).toEqual(at === 1 ? [] : ['worker', 'overview', 'complete']);
+});
+
+it.each(['signal', 'version', 'layout', 'worldPack'])('reports unreadable %s', async (key) => {
+  const request = Object.defineProperty({}, key, {
+    get() {
+      throw new Error('Unreadable ' + key);
+    },
+  });
+  const factory = vi.fn(new Channel().factory);
+  const job = open(factory, request);
+  expect(await job.done).toBe('Unreadable ' + key);
+  expect(factory).not.toHaveBeenCalled();
+});
+
+it.each([
+  'request.version',
+  'version.source',
+  'request.layout',
+  'layout.origin',
+  'origin.u',
+  'request.worldPack',
+  'pack.id',
+  'color.0',
+  'assemblies.0',
+  'landmarks.first',
+  'reference.assembly',
+])('stops capturing the request on cancellation in %s', (stop) => {
+  const host = new AbortController();
+  const late: string[] = [];
+  function watch<T extends object>(name: string, value: T): T {
+    for (const [key, item] of Object.entries(value)) {
+      const field = name + '.' + key;
+      Object.defineProperty(value, key, {
+        get(): unknown {
+          if (host.signal.aborted) {
+            late.push(field);
+          }
+          if (field === stop) {
+            host.abort();
+          }
+          return item;
         },
       });
-    } else {
-      vi.spyOn(host.signal, 'addEventListener').mockImplementation((...args) => {
-        if (kind === 'stop') {
-          opening.stop();
-        } else {
+    }
+    return value;
+  }
+  const pack = structuredClone(Prisms);
+  watch('color', pack.palettes.dark.background);
+  watch('assemblies', pack.assemblies);
+  const landmarks = watch('landmarks', {
+    first: watch('reference', { ...pack.node }),
+    second: pack.node,
+  });
+  const factory = vi.fn(new Channel().factory);
+  const job = open(
+    factory,
+    watch('request', {
+      signal: host.signal,
+      version: watch('version', { ...version }),
+      layout: watch('layout', { origin: watch('origin', { u: 1, v: 2 }), gap: 3 }),
+      worldPack: watch('pack', { ...pack, landmarks }),
+    }),
+  );
+  expect(host.signal.aborted).toBe(true);
+  expect(late).toEqual([]);
+  expect(factory).not.toHaveBeenCalled();
+  expect(job.events).toEqual([]);
+});
+
+it.each(['onStart', 'onOverview', 'onComplete', 'onError'])(
+  'skips %s when its getter cancels the run',
+  async (field) => {
+    const host = new AbortController();
+    const stopped = deferred<void>();
+    const notify = vi.fn();
+    const request = Object.defineProperty(
+      { signal: host.signal, version: field === 'onError' ? { ...version, view: '' } : version },
+      field,
+      {
+        get() {
           host.abort();
-        }
-        add(...args);
+          stopped.resolve();
+          return notify;
+        },
+      },
+    );
+    const job = open(undefined, request);
+    await stopped.promise;
+    await setImmediate();
+    expect(notify).not.toHaveBeenCalled();
+    expect(job.events).not.toContain('complete');
+    expect(job.events).not.toContain('failed');
+  },
+);
+
+it.each(['pack', 'landmarks', 'assemblies'])(
+  'stops between checking the %s structure and reading its first record',
+  (target) => {
+    const host = new AbortController();
+    const late: PropertyKey[] = [];
+    function watch<T extends object>(row: T): T {
+      return new Proxy(row, {
+        getOwnPropertyDescriptor(source, key) {
+          if (host.signal.aborted) {
+            late.push(key);
+          }
+          host.abort();
+          return Reflect.getOwnPropertyDescriptor(source, key);
+        },
+        get(source, key) {
+          if (host.signal.aborted) {
+            late.push(key);
+          }
+          if (key === 'length') {
+            host.abort();
+          }
+          return Reflect.get(source, key);
+        },
       });
     }
-    opening.start();
-    expect(workerFactory).not.toHaveBeenCalled();
-    expect(opening.work.signal.aborted).toBe(true);
-    expect(getEventListeners(host.signal, 'abort')).toHaveLength(0);
-    expect(events.map((event) => event.stage)).toEqual(
-      kind === 'stop' ? [] : [kind === 'throw' ? 'failed' : 'cancelled'],
-    );
+    const pack = structuredClone(Prisms);
+    const landmarks = { first: pack.node, second: pack.node };
+    const worldPack =
+      target === 'pack'
+        ? watch(pack)
+        : {
+            ...pack,
+            landmarks: target === 'landmarks' ? watch(landmarks) : landmarks,
+            assemblies: target === 'assemblies' ? watch(pack.assemblies) : pack.assemblies,
+          };
+    const factory = vi.fn(new Channel().factory);
+    const job = open(factory, { worldPack, signal: host.signal });
+    expect(host.signal.aborted).toBe(true);
+    expect(late).toEqual([]);
+    expect(factory).not.toHaveBeenCalled();
+    expect(job.events).toEqual([]);
   },
 );

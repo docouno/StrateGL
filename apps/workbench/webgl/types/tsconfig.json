@@ -9,5 +9,5 @@
     "skipLibCheck": false,
     "noEmit": true
   },
-  "files": ["headless.ts", "worker.ts"]
+  "files": ["headless.ts"]
 }

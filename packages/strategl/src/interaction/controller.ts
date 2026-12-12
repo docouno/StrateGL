@@ -1,6 +1,7 @@
-import { check, isPlainObject, own } from '../guards.js';
+import { check, isPlainObject } from '../guards.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
+import { afterRead, type ReadSignal } from '../layout/validation.js';
 import type { GraphInstallation } from '../progressive/source.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type { PickResult } from './pick.js';
@@ -11,7 +12,6 @@ import {
   buildOverviewTargets,
   buildTargetIndex,
   findSingleSelectionDelta,
-  getControllerTargetIndex,
   isPresented,
   isResident,
   patchHighlights,
@@ -237,6 +237,7 @@ function mintSelection(ids: string[]): readonly string[] {
 
 function readSelection(
   input: unknown,
+  signal: ReadSignal,
   previous = EMPTY_SELECTION,
 ): {
   readonly ids: readonly string[];
@@ -247,13 +248,14 @@ function readSelection(
   if (mintedSelections.has(input)) {
     return { ids: input };
   }
-  const length = items.length;
+  const length = afterRead(items.length, signal);
   if (length === 0) {
     return EMPTY_PARSED_SELECTION;
   }
   let set: Set<string> | undefined;
   for (let i = 0; i < length; i++) {
     const id = items[i];
+    signal.throwIfAborted();
     if (!set && i < previous.length && id === previous[i]) {
       continue;
     }
@@ -347,9 +349,15 @@ function createUnsubscribe(listeners: Set<ListenerEntry>, entry: ListenerEntry):
 export function createInteractionController(
   options: InteractionControllerOptions,
 ): InteractionController {
-  const controller = createInteractionControllerWithLifetime(options, () => true).controller;
-  check(isResident(getControllerTargetIndex(controller)!.snapshot), 'Expected a scene snapshot');
-  return controller;
+  const snapshot = options?.snapshot;
+  check(
+    typeof snapshot === 'object' && snapshot !== null && isResident(snapshot),
+    'Expected a scene snapshot',
+  );
+  return createInteractionControllerWithLifetime(
+    { interaction: options, snapshot, invalidate: options.invalidate },
+    () => true,
+  ).controller;
 }
 
 interface StagedTargets {
@@ -395,8 +403,14 @@ export interface InteractionPresentation {
 }
 
 export function createInteractionControllerWithLifetime(
-  options: Omit<InteractionControllerOptions, 'snapshot'> & {
+  {
+    interaction: options = {},
+    snapshot,
+    invalidate,
+  }: {
+    readonly interaction: Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'> | undefined;
     readonly snapshot: SceneSnapshot | null;
+    readonly invalidate?: (() => void) | undefined;
   },
   isLive: () => boolean,
   isHitCurrent = () => true,
@@ -407,12 +421,24 @@ export function createInteractionControllerWithLifetime(
   presentation: InteractionPresentation;
   clearListeners: () => void;
 } {
-  check(isPlainObject(options), 'Expected interaction controller options');
-  const invalidate = own(options, 'invalidate');
-  const onHoverChange = own(options, 'onHoverChange');
-  const onSelectionChange = own(options, 'onSelectionChange');
-  const onBackgroundClick = own(options, 'onBackgroundClick');
-  const onFocusChange = own(options, 'onFocusChange');
+  let generation = 0;
+  function assertCurrent(owner: number): void {
+    if (!isLive() || owner !== generation) {
+      throw new RangeError('Interaction installation changed');
+    }
+  }
+
+  function guardReads(): ReadSignal {
+    const owner = generation;
+    return { throwIfAborted: () => assertCurrent(owner) };
+  }
+
+  const setup = guardReads();
+  check(afterRead(isPlainObject(options), setup), 'Expected interaction controller options');
+  const onHoverChange = afterRead(options.onHoverChange, setup);
+  const onSelectionChange = afterRead(options.onSelectionChange, setup);
+  const onBackgroundClick = afterRead(options.onBackgroundClick, setup);
+  const onFocusChange = afterRead(options.onFocusChange, setup);
   for (const callback of [
     invalidate,
     onHoverChange,
@@ -423,10 +449,10 @@ export function createInteractionControllerWithLifetime(
     check(callback === undefined || typeof callback === 'function', 'Invalid interaction callback');
   }
 
-  const ownedSelection = own(options, 'selection');
-  const defaultSelection = own(options, 'defaultSelection');
-  const ownedHover = own(options, 'hover');
-  const defaultHover = own(options, 'defaultHover');
+  const ownedSelection = afterRead(options.selection, setup);
+  const defaultSelection = afterRead(options.defaultSelection, setup);
+  const ownedHover = afterRead(options.hover, setup);
+  const defaultHover = afterRead(options.defaultHover, setup);
   const selectionControlled = ownedSelection !== undefined;
   const hoverControlled = ownedHover !== undefined;
   check(!selectionControlled || defaultSelection === undefined, 'Conflicting selection options');
@@ -435,14 +461,15 @@ export function createInteractionControllerWithLifetime(
   const initialSelection = ownedSelection !== undefined ? ownedSelection : defaultSelection;
   const initialHover = ownedHover !== undefined ? ownedHover : defaultHover;
   const parsedSelection =
-    initialSelection === undefined ? EMPTY_PARSED_SELECTION : readSelection(initialSelection);
+    initialSelection === undefined
+      ? EMPTY_PARSED_SELECTION
+      : readSelection(initialSelection, setup);
   let selection = parsedSelection.ids;
   let selectionSet = parsedSelection.set ?? new Set(selection);
   let hoveredId = initialHover === undefined ? null : initialHover;
   let focusedId: string | null = null;
   validateHover(hoveredId);
 
-  const snapshot = options.snapshot;
   let index = snapshot === null ? buildOverviewTargets() : buildTargetIndex(snapshot);
   let installation: GraphInstallation | null = null;
   let staged: StagedTargets | undefined;
@@ -452,7 +479,6 @@ export function createInteractionControllerWithLifetime(
     selectionSet = EMPTY_SELECTION_SET;
     hoveredId = null;
   }
-  let generation = 0;
   let restoreId: string | null = null;
   let intent = { id: null as string | null, revision: 0 };
   let prepared: PreparedInteraction | undefined;
@@ -483,10 +509,6 @@ export function createInteractionControllerWithLifetime(
   let drainFailed = false;
   let drainError: unknown;
   const bgPoint: WorldPoint = { u: 0, v: 0, z: 0 };
-
-  function assertCurrent(owner: number): void {
-    check(isLive() && owner === generation, 'Interaction installation changed');
-  }
 
   function currentTarget(id: string | null): InteractionTarget | null {
     const owner = generation;
@@ -1183,25 +1205,20 @@ export function createInteractionControllerWithLifetime(
       drain();
     },
     sync(state) {
-      const owner = generation;
-      check(isPlainObject(state), 'Expected controlled interaction state');
-      // A confirmation can expose its installation through a prototype getter.
-      const token = state.installation;
-      assertCurrent(owner);
+      const signal = guardReads();
+      check(afterRead(isPlainObject(state), signal), 'Expected controlled interaction state');
+      const token = afterRead(state.installation, signal);
       check(
         installation ? token === installation : token === undefined && isResident(index.snapshot),
         'Invalid interaction installation',
       );
-      const syncedSelection = own(state, 'selection');
-      const syncedHover = own(state, 'hover');
+      signal.throwIfAborted();
+      const syncedSelection = afterRead(state.selection, signal);
+      const syncedHover = afterRead(state.hover, signal);
       check(syncedSelection === undefined || selectionControlled, 'Selection is uncontrolled');
       check(syncedHover === undefined || hoverControlled, 'Hover is uncontrolled');
       const nextSel =
-        syncedSelection === undefined ? null : readSelection(syncedSelection, selection);
-      if (!isLive()) {
-        return;
-      }
-      assertCurrent(owner);
+        syncedSelection === undefined ? null : readSelection(syncedSelection, signal, selection);
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
       if (installation) {

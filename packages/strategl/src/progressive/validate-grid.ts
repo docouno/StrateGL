@@ -1,7 +1,7 @@
 import { check, isAttachedArrayBuffer, isTypedArray } from '../guards.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
 import type { SummaryRegion } from '../layout/summary.js';
-import { cellStats, CELL_WIDTH, gridHeight, RUN_STRIDE } from '../layout/summary-grid.js';
+import { cellStats, CELL_WIDTH, createCellWalk, RUN_STRIDE } from '../layout/summary-grid.js';
 import { objectAt, type GraphObjects, type Heights } from './heights.js';
 
 interface Membership {
@@ -107,38 +107,33 @@ export function* validateGrid(
   // The root includes all objects. Test their one-unit lanes against
   // earlier footprints, but record only the occupied area.
   const lane = region.parent === -1 && !unitGrid ? 1 : 0;
-  function cover(u: number, v: number, w: number, h: number): void {
-    const endU = u + w,
-      endV = v + h;
-    for (let y = Math.floor((v - lane) / CELL_WIDTH); y * CELL_WIDTH < endV + lane; y++) {
-      for (let x = Math.floor((u - lane) / CELL_WIDTH); x * CELL_WIDTH < endU + lane; x++) {
-        const index = indices.get(y * stride + x);
-        const left = x * CELL_WIDTH,
-          top = y * CELL_WIDTH;
-        const lo = Math.max(0, u - left),
-          hi = Math.min(CELL_WIDTH, endU - left),
-          from = Math.max(0, v - top),
-          to = Math.min(CELL_WIDTH, endV - top);
-        if (index === undefined) {
-          check(lo === hi || from === to, 'Missing summary support');
-          continue;
-        }
-        const mask = (1 << hi) - (1 << lo);
-        const clearance = (1 << (hi + lane)) - (1 << Math.max(0, lo - lane));
-        for (let i = Math.max(0, from - lane); i < Math.min(CELL_WIDTH, to + lane); i++) {
-          const at = index * CELL_WIDTH + i;
-          check(!(masks[at]! & clearance), 'Overlapping summary support or lane');
-          if (i >= from && i < to) {
-            masks[at]! |= mask;
-          }
-        }
-        areas[index]! += (hi - lo) * (to - from);
+  const cover = createCellWalk((x, y, u, v, endU, endV) => {
+    const index = indices.get(y * stride + x);
+    const left = x * CELL_WIDTH,
+      top = y * CELL_WIDTH;
+    const lo = Math.max(0, u - left),
+      hi = Math.min(CELL_WIDTH, endU - left),
+      from = Math.max(0, v - top),
+      to = Math.min(CELL_WIDTH, endV - top);
+    if (index === undefined) {
+      check(lo === hi || from === to, 'Missing summary support');
+      return;
+    }
+    const mask = (1 << hi) - (1 << lo);
+    const clearance = (1 << (hi + lane)) - (1 << Math.max(0, lo - lane));
+    for (let i = Math.max(0, from - lane); i < Math.min(CELL_WIDTH, to + lane); i++) {
+      const at = index * CELL_WIDTH + i;
+      check(!(masks[at]! & clearance), 'Overlapping summary support or lane');
+      if (i >= from && i < to) {
+        masks[at]! |= mask;
       }
     }
-  }
+    areas[index]! += (hi - lo) * (to - from);
+  }, lane);
 
   let ordinal = 0;
   let area = 0;
+  let heightSum = 0;
   let selected = false;
   const values: number[] = [];
   const shapes = new Map<number, number>();
@@ -227,7 +222,9 @@ export function* validateGrid(
         previousU = u;
         previousV = v;
         checksum?.slot(u, v, w, h);
-        cover(u, v, w, h);
+        while (!cover(u, v, w, h)) {
+          yield;
+        }
         minU = Math.min(minU, u);
         minV = Math.min(minV, v);
         maxU = Math.max(maxU, u + w);
@@ -282,8 +279,12 @@ export function* validateGrid(
     );
     checksum?.cell(ordinal - count, count, peakOffset);
     area += cell.occupiedArea;
+    heightSum += stats.heightSum;
   }
   for (let i = 0; i < cells.length; i++) {
+    if (i && !(i % 2048)) {
+      yield;
+    }
     check(areas[i] === cells[i]!.occupiedArea, 'Invalid summary coverage');
   }
   const bounds = region.bounds;
@@ -296,7 +297,7 @@ export function* validateGrid(
       selected === (peak !== null) &&
       area === region.occupiedArea &&
       region.density === area / denominator &&
-      region.heightSum === gridHeight(cells) &&
+      region.heightSum === heightSum &&
       region.meanHeight === (ordinal ? region.heightSum / ordinal : 0),
     'Invalid summary totals',
   );
