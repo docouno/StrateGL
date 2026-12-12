@@ -1,12 +1,7 @@
 import { boundary } from '../layout/grid.js';
 import { f64AddUp } from '../layout/round-bounds.js';
 import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
-import {
-  decodeSpatialIndex,
-  SPATIAL_NODE_SIZE,
-  type DecodedSpatialIndex,
-  type SpatialIndex,
-} from '../layout/spatial-index.js';
+import type { SpatialIndex } from '../layout/spatial-index.js';
 import { queryFrustumChunks } from '../viewport/frustum.js';
 
 function rowCount(chunk: Chunk) {
@@ -20,24 +15,58 @@ function rankAt(chunk: Chunk, row: number, nodes: number) {
     : nodes + chunk.landmarks.entityIndex[row - count]!;
 }
 
-// Sweep in source order. A row can share its chunk's current submission
-// key unless an earlier, overlapping row in another chunk must precede it.
-// Keep the highest key seen under each internal node of the existing tree.
-// The annotations and the inverse leaf positions live only during preparation.
-function sweepChunk(tree: DecodedSpatialIndex, ci: number, chunk: Chunk, imported?: Uint32Array) {
-  const offset = tree.chunkEntityNodeOffsets[ci]!;
-  const base = tree.chunkEntityLevelOffsets[ci]!;
-  const top = tree.chunkEntityLevelOffsets[ci + 1]! - 1;
-  const { entityTreeLevels: levels, entityTreeBoxes: boxes, entityTreeIndices: indices } = tree;
+// Center sorting can mix wide and tall footprints in every bucket even
+// when none intersects a query. Partition on the four edges in turn.
+// Only chunks participating in the source-order sweep need this scratch.
+function partition(chunk: Chunk, buckets: number, parents: Uint32Array) {
+  const count = parents.length;
+  const rows = new Uint32Array(count);
+  const edges = new Float64Array(count * 4);
+  let row = 0;
+  for (const { entityIndex, u, v, spanU, spanV } of [chunk.nodes, chunk.landmarks]) {
+    for (let i = 0; i < entityIndex.length; i++) {
+      rows[row] = row;
+      edges[row] = u[i]! + spanU[i]!;
+      edges[count + row] = v[i]! + spanV[i]!;
+      edges[2 * count + row] = u[i]!;
+      edges[3 * count + row] = v[i]!;
+      row++;
+    }
+  }
+  function split(node: number, first: number, end: number, axis: number) {
+    if (node >= buckets) {
+      for (let i = first; i < end; i++) {
+        parents[rows[i]!] = node;
+      }
+      return;
+    }
+    const offset = axis * count;
+    rows.subarray(first, end).sort((a, b) => edges[offset + a]! - edges[offset + b]!);
+    const mid = Math.floor((first + end) / 2);
+    split(2 * node, first, mid, (axis + 1) % 4);
+    split(2 * node + 1, mid, end, (axis + 1) % 4);
+  }
+  split(1, 0, count, 0);
+}
+
+// A row can share its chunk's current submission key unless an earlier,
+// overlapping row in another chunk must precede it. Track active bounds
+// and the highest key under each node of a temporary binary tree.
+function sweepChunk(ci: number, chunk: Chunk, imported?: Uint32Array) {
   const count = rowCount(chunk);
   const keys = new Uint32Array(count);
-  const maxima = new Uint32Array(levels[top]! - count);
-  // The resident Float32 tree also covers rounded GPU endpoints. Retain
-  // tighter bounds for active rows so a subpixel gap can prune a whole stack.
-  const active = new Float64Array(4 * maxima.length);
-  const parents = new Uint32Array(top === base ? 0 : count);
-  for (let i = 0; i < parents.length; i++) {
-    parents[indices[offset + i]!] = Math.floor(i / SPATIAL_NODE_SIZE);
+  let buckets = 1;
+  while (buckets * 8 < count) {
+    buckets *= 2;
+  }
+  const maxima = new Uint32Array(2 * buckets);
+  const bounds = new Float64Array(4 * maxima.length);
+  const heads = new Uint32Array(buckets);
+  const links = new Uint32Array(count);
+  if (buckets > 1) {
+    partition(chunk, buckets, links);
+  } else {
+    links.fill(1);
   }
   const required = new Set<number>();
   let highest = 0;
@@ -58,98 +87,67 @@ function sweepChunk(tree: DecodedSpatialIndex, ci: number, chunk: Chunk, importe
     involved ||= prior > 0;
     const right = f64AddUp(u, spanU);
     const back = f64AddUp(v, spanV);
-    let group = parents[row]!;
-    for (let level = base + 1; level <= top; level++) {
-      const index = levels[level - 1]! - count + group;
-      const i = 4 * index;
-      if (maxima[index]) {
-        active[i] = Math.min(active[i]!, u);
-        active[i + 1] = Math.min(active[i + 1]!, v);
-        active[i + 2] = Math.max(active[i + 2]!, right);
-        active[i + 3] = Math.max(active[i + 3]!, back);
+    // Each row is published once. Its bucket address can now hold the
+    // preceding row in that bucket, newest (highest key) first.
+    const leaf = links[row]!;
+    links[row] = heads[leaf - buckets]!;
+    heads[leaf - buckets] = row + 1;
+    for (let node = leaf; node; node >>>= 1) {
+      const i = 4 * node;
+      if (maxima[node]) {
+        bounds[i] = Math.min(bounds[i]!, u);
+        bounds[i + 1] = Math.min(bounds[i + 1]!, v);
+        bounds[i + 2] = Math.max(bounds[i + 2]!, right);
+        bounds[i + 3] = Math.max(bounds[i + 3]!, back);
       } else {
-        active[i] = u;
-        active[i + 1] = v;
-        active[i + 2] = right;
-        active[i + 3] = back;
+        bounds[i] = u;
+        bounds[i + 1] = v;
+        bounds[i + 2] = right;
+        bounds[i + 3] = back;
       }
-      maxima[index] = highest;
-      group = Math.floor(group / SPATIAL_NODE_SIZE);
+      maxima[node] = highest;
     }
   }
 
   function predecessor(u: number, v: number, spanU: number, spanV: number): number {
-    if (!highest) {
-      return 0;
-    }
     let best = 0;
-    function inspect(child: number) {
-      const key = keys[child]!;
-      if (key <= best) {
+    function visit(node: number) {
+      const i = node * 4;
+      if (
+        maxima[node]! <= best ||
+        bounds[i]! - u >= spanU ||
+        bounds[i + 1]! - v >= spanV ||
+        bounds[i + 2]! <= u ||
+        bounds[i + 3]! <= v
+      ) {
+        return;
+      }
+      if (node < buckets) {
+        const left = 2 * node;
+        const right = left + 1;
+        const leftFirst = maxima[left]! >= maxima[right]!;
+        visit(leftFirst ? left : right);
+        visit(leftFirst ? right : left);
         return;
       }
       const n = chunk.nodes.entityIndex.length;
-      const rows = child < n ? chunk.nodes : chunk.landmarks;
-      const row = child < n ? child : child - n;
-      const du = rows.u[row]! - u;
-      const dv = rows.v[row]! - v;
-      // The outward-rounded index boxes are only a broad phase.
-      if (du < spanU && dv < spanV && du > -rows.spanU[row]! && dv > -rows.spanV[row]!) {
-        best = key;
+      for (let child = heads[node - buckets]! - 1; child >= 0; child = links[child]! - 1) {
+        const key = keys[child]!;
+        if (key <= best) {
+          break;
+        }
+        const rows = child < n ? chunk.nodes : chunk.landmarks;
+        const row = child < n ? child : child - n;
+        const du = rows.u[row]! - u;
+        const dv = rows.v[row]! - v;
+        if (du < spanU && dv < spanV && du > -rows.spanU[row]! && dv > -rows.spanV[row]!) {
+          best = key;
+          break;
+        }
       }
     }
 
-    function visit(level: number, start: number) {
-      const end = Math.min(start + SPATIAL_NODE_SIZE, levels[level]!);
-      // Best first within each 16-way bucket. A hit matching the upper
-      // bound settles the entire bucket regardless of Hilbert orientation.
-      let visited = 0;
-      while (best < highest) {
-        let candidate = -1;
-        let upper = best;
-        for (let node = start; node < end; node++) {
-          if (visited & (1 << (node - start))) {
-            continue;
-          }
-          const key = level === base ? keys[indices[offset + node]!]! : maxima[node - count]!;
-          if (key <= upper) {
-            continue;
-          }
-          const leaf = level === base;
-          const bounds = leaf ? boxes : active;
-          const i = leaf ? (offset + node) * 6 : 4 * (node - count);
-          const endAt = i + (leaf ? 3 : 2);
-          if (
-            bounds[i]! - u >= spanU ||
-            bounds[i + 1]! - v >= spanV ||
-            bounds[endAt]! <= u ||
-            bounds[endAt + 1]! <= v
-          ) {
-            continue;
-          }
-          candidate = node;
-          upper = key;
-          if (upper === highest) {
-            break;
-          }
-        }
-        if (candidate < 0) {
-          return;
-        }
-        const child = indices[offset + candidate]!;
-        if (level === base) {
-          inspect(child);
-        } else {
-          visit(level - 1, child);
-        }
-        if (best === upper) {
-          return;
-        }
-        visited |= 1 << (candidate - start);
-      }
-    }
-
-    visit(top, top === base ? 0 : levels[top - 1]!);
+    visit(1);
     if (best) {
       required.add(best);
     }
@@ -278,12 +276,11 @@ export function orderedPlanChunks(
     return orders;
   }
 
-  const tree = decodeSpatialIndex(index);
   const locations = new Uint32Array(index.entityCount * 2);
   const sweeps = new Map<number, ReturnType<typeof sweepChunk>>();
   for (const ci of candidates) {
     const chunk = snapshot.chunks[ci]!;
-    sweeps.set(ci, sweepChunk(tree, ci, chunk, orders.get(ci)));
+    sweeps.set(ci, sweepChunk(ci, chunk, orders.get(ci)));
     for (let row = 0; row < rowCount(chunk); row++) {
       const offset = 2 * rankAt(chunk, row, nodes);
       locations[offset] = ci + 1;

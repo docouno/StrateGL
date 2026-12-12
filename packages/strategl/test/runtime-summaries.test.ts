@@ -457,6 +457,27 @@ it.each([1.35, 1.55])('prunes decimal seams inside rounded index bounds at width
   expect(accesses).toBeLessThan(count * 18);
 });
 
+it('separates wide and tall stacks with coincident centers and no overlapping rival', () => {
+  const count = 1024;
+  const left: [number, number, number, number][] = [];
+  const right: [number, number, number, number][] = [];
+  for (let i = 0; i < count; i++) {
+    const d = Math.floor(i / 2) / (8 * count);
+    // Each narrow footprint ends at the left edge of the rival.
+    // The wider footprint at the same center ends below it.
+    left.push(i % 2 ? [15, 0.25 + d, 2.05, 1] : [15.25, d, 1.55, 1]);
+    right.push([16.8, 0.875 + i / (16 * count), 1, 1]);
+  }
+  const scene = placed([...left, right[0]!, [15, 0, 2, 1], ...right.slice(1)]);
+  const nodes = scene.nodes.map((node, i) => {
+    const height = i === count + 1 ? 0.25 : i < count && i % 2 ? 0.5 : 1;
+    return { ...node, footprint: [node.footprint![0], height] as const };
+  });
+  const { runs, accesses } = measureOrder({ ...scene, nodes }, 0);
+  expect(runs).toEqual([]);
+  expect(accesses).toBeLessThan(4 * count);
+});
+
 it('submits whole pages through a chain of one-way overlaps', () => {
   const rows: [number, number, number, number][] = [];
   for (let i = 0; i < 64; i++) {
@@ -713,7 +734,7 @@ it('keeps region batches independent of overlaps in the outside sequence', () =>
   }
 });
 
-it('submits overlapping grid layers in batches in either source order', () => {
+it('batches overlapping grid layers even when the winning side alternates', () => {
   const count = 256;
   const base = placed(
     Array.from({ length: count * 2 }, (_, i) => [i % 16, Math.floor((i % count) / 16), 1, 1]),
@@ -737,8 +758,9 @@ it('submits overlapping grid layers in batches in either source order', () => {
     [...outside, ...inside],
     paired,
     [...paired].reverse(),
+    inside.flatMap((node, i) => (i % 2 ? [outside[i]!, node] : [node, outside[i]!])),
   ]) {
-    const { frame, pages } = prepare({ ...scene, nodes }, ['A']);
+    const { frame, pages, patch } = prepare({ ...scene, nodes }, ['A']);
     expect(pages.size).toBe(43);
     for (const mode of ['plan', 'isometric'] as const) {
       const open = frame({ ...whole, mode }, [1]);
@@ -747,12 +769,19 @@ it('submits overlapping grid layers in batches in either source order', () => {
       expect(frame({ ...whole, mode }, [0]).visible).toBe(count + 1);
     }
     const plan = frame(whole, [1]);
-    const firstInside = nodes[0]!.containerId === 'A';
-    expect(
-      plan.volumes.slice(0, count).every((row) => Number.isInteger(row.u) === firstInside),
-    ).toBe(true);
-    expect(plan.volumes.slice(count).every((row) => Number.isInteger(row.u) !== firstInside)).toBe(
-      true,
-    );
+    const order = plan.volumes.map(({ u, v }) => u + 16 * v);
+    for (let i = 0; i < count; i++) {
+      const firstInside = nodes.indexOf(inside[i]!) < nodes.indexOf(outside[i]!);
+      expect(order.indexOf(i) < order.indexOf(i + 0.125)).toBe(firstInside);
+    }
+    // Move the peak across groups with overlapping source-rank ranges.
+    expect(patch('0', 'metric', 0).leaderChange).toEqual(['0', '1']);
+    const collapsed = frame(whole, [0]);
+    expect(collapsed.visible).toBe(count + 1);
+    const exact = collapsed.volumes.slice(0, count + 1);
+    const peak = exact.findIndex(({ u }) => Number.isInteger(u));
+    expect(exact[peak]).toMatchObject({ u: 1, v: 0 });
+    const rival = exact.findIndex(({ u, v }) => u === 1.125 && v === 0);
+    expect(peak < rival).toBe(nodes.indexOf(inside[1]!) < nodes.indexOf(outside[1]!));
   }
 });

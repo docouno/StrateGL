@@ -300,20 +300,16 @@ export function prepareScene(
           let first = page.first;
           let end = page.end;
           if (collapsed) {
-            // Each page contains a single region in ascending source order.
-            // Its first and last ordinals suffice to locate that region's peak.
-            const address = model!.regions[page.region]!.peak!.address;
-            if (address.chunk !== index) {
-              continue;
-            }
-            const ordinal = address.row + (address.kind === 'nodes' ? 0 : nodeCount);
+            // Grouping disjoint members can interleave the source ranges
+            // of two pages. Use the same exact address as instance edits.
+            const { id, address } = model!.regions[page.region]!.peak!;
             if (
-              ordinal < (ordinals?.[first] ?? first) ||
-              ordinal > (ordinals?.[end - 1] ?? end - 1)
+              address.chunk !== index ||
+              objectsById.get(id)!.addresses[0].page.id !== page.full
             ) {
               continue;
             }
-            first = ordinal;
+            first = address.row + (address.kind === 'nodes' ? 0 : nodeCount);
             end = first + 1;
           }
           let shown = 0;
@@ -393,9 +389,11 @@ export function prepareScene(
             } else if (typeof page.plan === 'string') {
               out[offset++] = peak ?? page.plan;
             } else {
-              const rank = peak ? model!.regions[page.region]!.peak!.rank : undefined;
+              const source = peak
+                ? objectsById.get(model!.regions[page.region]!.peak!.id)!.addresses[2].page.id
+                : undefined;
               for (const run of page.plan) {
-                if (rank === undefined || (rank >= run.minRank && rank <= run.maxRank)) {
+                if (source === undefined || run.id === source) {
                   run.drawId = peak ?? run.id;
                   visibleOrder[orderCount++] = run.order;
                 }

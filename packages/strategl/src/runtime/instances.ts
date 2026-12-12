@@ -32,8 +32,6 @@ export interface InstanceEdit {
 
 export interface PlanRun {
   readonly id: string;
-  readonly minRank: number;
-  readonly maxRank: number;
   order: number;
   drawId: string;
 }
@@ -55,7 +53,7 @@ export interface ObjectEntry {
   readonly u: number;
   readonly v: number;
   readonly z: number;
-  readonly addresses: readonly [Address, Address, Address];
+  readonly addresses: readonly [full: Address, coarse: Address, plan: Address];
   readonly mappedAttributes: ReadonlySet<string>;
 }
 
@@ -230,85 +228,65 @@ export function groupRegionRows(rows: PreparedRow[], regions: Int32Array): Uint3
     return;
   }
   const order = new Uint32Array(rows.length);
-  for (let i = 0; i < order.length; i++) {
-    order[i] = i;
-  }
   if (!mixed) {
+    for (let i = 0; i < order.length; i++) {
+      order[i] = i;
+    }
     return order.sort((a, b) => region(a) - region(b));
   }
 
   // Keep the outside sequence fixed. Each member can be placed in any
   // gap after its last earlier overlap and before its first later overlap.
   const outside: number[] = [];
-  const members = new Map<number, number[]>();
+  const members: { row: number; after: number; before: number }[] = [];
   for (let i = 0; i < rows.length; i++) {
-    const owner = region(i);
-    if (owner < 0) {
+    if (region(i) < 0) {
       outside.push(i);
-    } else {
-      const group = members.get(owner);
-      if (group) {
-        group.push(i);
-      } else {
-        members.set(owner, [i]);
+    }
+  }
+  for (let row = 0; row < rows.length; row++) {
+    if (region(row) < 0) {
+      continue;
+    }
+    const { u, v, recipe } = rows[row]!;
+    const [spanU, spanV] = recipe.footprint;
+    let after = 0;
+    let before = outside.length;
+    for (let j = 0; j < outside.length; j++) {
+      const other = rows[outside[j]!]!;
+      const du = other.u - u;
+      const dv = other.v - v;
+      const [width, depth] = other.recipe.footprint;
+      if (du < spanU && dv < spanV && du > -width && dv > -depth) {
+        if (outside[j]! > row) {
+          before = j;
+          break;
+        }
+        after = j + 1;
       }
     }
+    members.push({ row, after, before });
   }
 
-  const gaps = new Map<number, number[]>();
-  for (const group of members.values()) {
-    let first = 0;
-    let lo = 0;
-    let hi = outside.length;
-    function flush(end: number) {
-      const slot = lo === 0 ? 0 : hi;
-      const batch = gaps.get(slot) ?? [];
-      for (let k = first; k < end; k++) {
-        batch.push(group[k]!);
-      }
-      gaps.set(slot, batch);
-      first = end;
-    }
-    for (let k = 0; k < group.length; k++) {
-      const i = group[k]!;
-      const { u, v, recipe } = rows[i]!;
-      const [spanU, spanV] = recipe.footprint;
-      let after = 0;
-      let before = outside.length;
-      for (let j = 0; j < outside.length; j++) {
-        const other = rows[outside[j]!]!;
-        const du = other.u - u;
-        const dv = other.v - v;
-        const [width, depth] = other.recipe.footprint;
-        if (du < spanU && dv < spanV && du > -width && dv > -depth) {
-          if (outside[j]! > i) {
-            before = j;
-            break;
-          }
-          after = j + 1;
-        }
-      }
-      // Members are in source order. Only a later lower bound can force a split.
-      if (after > hi) {
-        flush(k);
-        hi = outside.length;
-      }
-      lo = Math.max(lo, after);
-      hi = Math.min(hi, before);
-    }
-    flush(group.length);
-  }
+  // Disjoint members can change places. Taking the earliest closing gap
+  // covers every interval that can share it and minimizes outside splits.
+  members.sort((a, b) => a.before - b.before);
   let position = 0;
-  for (let i = 0; i <= outside.length; i++) {
-    const batch = gaps.get(i);
-    if (batch) {
-      order.set(batch, position);
-      position += batch.length;
-    }
-    if (i < outside.length) {
-      order[position++] = outside[i]!;
+  let gap = 0;
+  function advance(end: number) {
+    while (gap < end) {
+      order[position++] = outside[gap++]!;
     }
   }
+  for (let i = 0; i < members.length;) {
+    advance(members[i]!.before);
+    const first = position;
+    while (i < members.length && members[i]!.after <= gap) {
+      order[position++] = members[i++]!.row;
+    }
+    order.subarray(first, position).sort((a, b) => region(a) - region(b) || a - b);
+  }
+  advance(outside.length);
   return order;
 }
 
@@ -397,8 +375,6 @@ export function prepareInstances(
       } else {
         const run = {
           id: planPage.id,
-          minRank: rows[first]!.rank,
-          maxRank: rows[next - 1]!.rank,
           order: order?.[first] ?? rows[0]!.rank,
           drawId: planPage.id,
         };
