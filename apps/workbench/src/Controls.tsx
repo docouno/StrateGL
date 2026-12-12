@@ -32,6 +32,7 @@ export function Controls({
             <option value="prisms-100">Prisms 100</option>
             <option value="prisms-10k">Prisms 10k</option>
             <option value="multi-footprint">Multi-footprint · 1×1 / 3×1 / 3×2</option>
+            <option value="nested-graph">Nested graph</option>
             <option value="far-coords">Far coordinates · ±1e6</option>
           </select>
         </label>

@@ -20,6 +20,13 @@ export function openSession(
   let active = true;
   const engine = mount(host, {
     scene: prepared.snapshot,
+    ...(window.__observeWorkbench && {
+      interaction: {
+        onSelectionChange(event) {
+          window.__observeWorkbench?.({ type: 'selection', event });
+        },
+      },
+    }),
     theme: initial.night ? 'dark' : 'light',
     monochrome: initial.mono,
     viewMode: initial.mode,

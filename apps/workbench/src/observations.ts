@@ -4,15 +4,18 @@ import type {
   PlacedScene,
   RenderBackendState,
   ScreenPoint,
+  SelectionChangeEvent,
   SpecimenPreview,
 } from 'strategl';
 import type { ScenePreset } from './settings.js';
 
 export type WorkbenchObservation =
+  | { type: 'selection'; event: SelectionChangeEvent }
   | { type: 'mount'; readStats: () => EngineStats }
   | {
       type: 'scene';
       preset: ScenePreset;
+      nested?: PlacedScene;
       nodes: number;
       edges: number;
       origin: { u: number; v: number };
@@ -53,6 +56,7 @@ export function observeScene(preset: ScenePreset, scene: PlacedScene) {
   window.__observeWorkbench?.({
     type: 'scene',
     preset,
+    ...(preset === 'nested-graph' ? { nested: scene } : {}),
     nodes: scene.nodes.length,
     edges: scene.edges.length,
     origin: { u: first.u, v: first.v },

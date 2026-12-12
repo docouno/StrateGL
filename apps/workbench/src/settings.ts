@@ -1,6 +1,12 @@
 import type { DebugFlags, ViewMode, WorldTheme } from 'strategl';
 
-const scenes = ['prisms-100', 'prisms-10k', 'multi-footprint', 'far-coords'] as const;
+const scenes = [
+  'prisms-100',
+  'prisms-10k',
+  'multi-footprint',
+  'nested-graph',
+  'far-coords',
+] as const;
 const debugKeys = ['footprint', 'ports', 'origin'] as const;
 export type ScenePreset = (typeof scenes)[number];
 

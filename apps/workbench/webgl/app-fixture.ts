@@ -11,6 +11,14 @@ interface AppTrace {
   frames: Frame[];
   states: RenderBackendState[];
   scene: Scene | null;
+  sceneChanges: number;
+  lastHit: {
+    source: string;
+    kind: string;
+    id: string;
+    containerId: string;
+    fragmentId: string;
+  } | null;
   previews: readonly SpecimenPreview[];
   contexts: Set<WebGL2RenderingContext>;
   losses: number;
@@ -31,6 +39,8 @@ function observeApp(): void {
     frames: [],
     states: [],
     scene: null,
+    sceneChanges: 0,
+    lastHit: null,
     previews: [],
     contexts: new Set(),
     losses: 0,
@@ -50,7 +60,22 @@ function observeApp(): void {
       case 'previews':
         trace.previews = event.views;
         break;
+      case 'selection': {
+        const { source, hit } = event.event;
+        trace.lastHit =
+          hit?.kind === 'node' || hit?.kind === 'landmark'
+            ? {
+                source,
+                kind: hit.kind,
+                id: hit.id,
+                containerId: hit.containerId,
+                fragmentId: hit.fragmentId,
+              }
+            : null;
+        break;
+      }
       case 'scene':
+        trace.sceneChanges++;
         trace.scene = event;
         break;
       case 'state':
