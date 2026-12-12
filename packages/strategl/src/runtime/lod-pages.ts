@@ -488,13 +488,13 @@ export function createLodFrame(
     get blend(): DetailBlend | undefined {
       return step?.weightB ? blend : undefined;
     },
-    get expectedB() {
+    get expectedB(): number {
       return rowsB;
     },
-    reset() {
+    reset(): void {
       transition.reset();
     },
-    commit() {
+    commit(): boolean {
       transition.commit(choice, step);
       return !!step;
     },

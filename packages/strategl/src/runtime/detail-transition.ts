@@ -73,27 +73,46 @@ function refresh(
   return same(out, goal) ? goal : out;
 }
 
-function pair(size: number) {
+interface Pair {
+  left: ReturnType<typeof buffer>;
+  right: ReturnType<typeof buffer>;
+  a: Cut;
+  b: Cut;
+  at: number;
+  elapsed: number;
+  forward: boolean;
+  weightB: number;
+  active: 'a' | 'b';
+}
+
+function pair(size: number): Pair {
   const left = buffer(size);
   const right = buffer(size);
   return {
     left,
     right,
-    a: left as Cut,
-    b: right as Cut,
+    a: left,
+    b: right,
     at: 0,
     elapsed: 0,
     forward: true,
     weightB: 0,
-    active: 'a' as 'a' | 'b',
+    active: 'a',
   };
 }
 
-type Pair = ReturnType<typeof pair>;
+interface DetailTransition {
+  prepare(camera: CameraView, goal: Cut, now: number, reduced: boolean): Pair | undefined;
+  commit(goal: Cut, step: Pair | undefined): void;
+  reset(): void;
+}
 
 /** Only the last submitted pair advances time. The selector owns the goal
  * until the next successful draw, including while a third cut is pending. */
-export function createDetailTransition(index: TargetIndex, model: SummaryModel) {
+export function createDetailTransition(
+  index: TargetIndex,
+  model: SummaryModel,
+): DetailTransition {
   let buffers: [Pair, Pair] | undefined;
   let shown: Pair | undefined;
   let settled: Cut | undefined;
