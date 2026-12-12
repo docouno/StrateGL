@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import type { Edge, LayoutGraph } from '../src/layout.js';
+import { layoutGraph, packScene, type Edge, type LayoutGraph } from '../src/layout.js';
 import { prepareGraph } from '../src/layout/graph.js';
 import { weightedOrder } from '../src/layout/weighted-order.js';
 
@@ -149,7 +149,9 @@ it('ignores external, container, self and zero links even during BFS', () => {
     edges: [...extra, ...base.edges],
   };
   expect(order(mixed)).toEqual(order(base));
-  expect(prepareGraph(mixed).edges).toEqual(mixed.edges);
+  const { scene } = layoutGraph(mixed);
+  expect(scene.placements).toEqual(layoutGraph({ ...mixed, edges: base.edges }).scene.placements);
+  expect(packScene(scene).edges).toEqual(mixed.edges);
 });
 
 it.each([2, 10])('rejects overflow on %i vertices', (n) => {
@@ -161,4 +163,33 @@ it.each([2, 10])('rejects overflow on %i vertices', (n) => {
       ]),
     ),
   ).toThrow('weight');
+});
+
+it('changes physical slots by weight alone without reordering any table', () => {
+  const a = fork(6),
+    b = fork(8);
+  const first = layoutGraph(a),
+    second = layoutGraph(b);
+  expect(layoutGraph(a)).toEqual(first);
+  expect(first.leaves).toEqual(second.leaves);
+  expect(first.leaves[0]).toMatchObject({
+    spanU: 11,
+    spanV: 9,
+    grid: { columns: 5, rows: 4, occupied: 16 },
+  });
+  for (const [input, layout, u, v, distance] of [
+    [a, first, 3, 5, 8],
+    [b, second, 5, 3, 4],
+  ] as const) {
+    const { placements, edges, nodes } = layout.scene;
+    expect(nodes).toEqual(input.nodes);
+    expect(edges).toEqual(input.edges);
+    expect(packScene(layout.scene).edges).toEqual(input.edges);
+    expect(placements.map((p) => p.entityId)).toEqual(nodes.map((n) => n.id));
+    const five = placements.find((p) => p.entityId === '5')!;
+    const seven = placements.find((p) => p.entityId === '7')!;
+    expect(five).toMatchObject({ u: 9, v: 3 });
+    expect(seven).toMatchObject({ u, v });
+    expect(Math.abs(five.u - seven.u) + Math.abs(five.v - seven.v)).toBe(distance);
+  }
 });

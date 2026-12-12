@@ -1,6 +1,5 @@
 import { expect, it } from 'vitest';
-import type { LayoutGraph } from '../src/layout.js';
-import { prepareGraph } from '../src/layout/graph.js';
+import { layoutGraph, packScene, buildSpatialIndex, type LayoutGraph } from '../src/layout.js';
 
 const port = { id: 'p', side: 'vMin', u: 1, v: 0, z: 1 } as const;
 const root = { id: 'r', parentId: null };
@@ -30,9 +29,9 @@ it('separates input table order from preorder and keeps physical names out of th
     Object.freeze(rows);
     rows.forEach(Object.freeze);
   }
-  const result = prepareGraph(Object.freeze(graph));
+  const { scene: result, leaves } = layoutGraph(Object.freeze(graph));
   expect(graph).toEqual(before);
-  expect(result.order.map((g) => g.fragmentId)).toEqual([
+  expect(result.fragments.map((g) => g.fragmentId)).toEqual([
     'p:r',
     'p:second',
     'p:__proto__',
@@ -42,7 +41,18 @@ it('separates input table order from preorder and keeps physical names out of th
   expect(result.nodes).toEqual([node]);
   expect(result.landmarks).toEqual([marker]);
   expect(result.edges).toEqual(graph.edges);
-  expect(result.order[0]!.items[0]).toMatchObject({ id: node.id, heightEnvelope: 3 });
+  expect(result.placements[0]).toMatchObject({
+    entityId: node.id,
+    heightEnvelope: 3,
+    fragmentId: 'p:r',
+  });
+  expect(leaves.map((l) => l.id)).toEqual(['b:r', 'p:second', 'b:__proto__', 'p:deep:child']);
+  const packed = packScene(result);
+  expect(buildSpatialIndex(packed).entityCount).toBe(2);
+  expect(packed.nodes[0]).toMatchObject(node);
+  expect(packed.landmarks[0]).toMatchObject(marker);
+  expect(packed.fragments[0]!.ports).toEqual([port]);
+  expect(packed.edges).toEqual(graph.edges);
 });
 
 const invalid: [string, unknown][] = [
@@ -92,11 +102,11 @@ const invalid: [string, unknown][] = [
   ]),
 ];
 it.each(invalid)('rejects invalid %s in an unplaced graph', (field, patch) => {
-  expect(() => prepareGraph(Object.assign({}, graph, patch))).toThrow(new RegExp(field, 'i'));
+  expect(() => layoutGraph(Object.assign({}, graph, patch))).toThrow(new RegExp(field, 'i'));
 });
 
 it.each(['containers', 'nodes', 'landmarks', 'edges'])('requires a dense %s table', (key) => {
   for (const rows of [null, new Array(1)]) {
-    expect(() => prepareGraph({ ...graph, [key]: rows })).toThrow(key);
+    expect(() => layoutGraph({ ...graph, [key]: rows })).toThrow(key);
   }
 });
