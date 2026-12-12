@@ -736,14 +736,15 @@ export function attachAccessibility(
           resolveAnnouncementInfo,
         )
       : null;
+    const announceFocus = focusUpdated || retry?.focus === true;
+    const event = selectionEvent ?? retry?.selection ?? null;
     const messages: string[] = [];
-    if (focusUpdated || retry?.focus) {
+    if (announceFocus) {
       const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
       if (msg.length > 0) {
         messages.push(msg);
       }
     }
-    const event = selectionEvent ?? retry?.selection;
     if (event && stillCurrent(nextFocus, nextSelection)) {
       const msg = formatEvent(event);
       if (msg.length > 0) {
@@ -751,10 +752,11 @@ export function attachAccessibility(
       }
     }
     if (!stillCurrent(nextFocus, nextSelection)) {
-      // Reordering a controlled selection has no delta of its own. Retry
-      // interrupted events once, unless a newer event replaces them.
+      // The live region publishes both events together. Carry the entire
+      // message across a new focus or selection change. Reordering alone
+      // has no delta and must not keep scheduling its own retries.
       if (focusUpdated || selectionEvent) {
-        pendingAnnouncement = { focus: focusUpdated, selection: selectionEvent };
+        pendingAnnouncement = { focus: announceFocus, selection: event };
       }
     } else if (messages.length > 0) {
       publishLive(messages.join(' '));
