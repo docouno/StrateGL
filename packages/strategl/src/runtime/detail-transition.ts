@@ -21,8 +21,12 @@ function same(a: Cut, b: Cut): boolean {
   return true;
 }
 
-function buffer(size: number) {
-  return { level: new Uint8Array(size), active: [] as number[], requiredInstances: null };
+interface CutBuffer extends Cut {
+  active: number[];
+}
+
+function buffer(size: number): CutBuffer {
+  return { level: new Uint8Array(size), active: [], requiredInstances: null };
 }
 
 // Walk in preorder. Closed and offscreen subtrees take one step. A newly
@@ -33,7 +37,7 @@ function refresh(
   camera: CameraView,
   old: Cut,
   goal: Cut,
-  out: ReturnType<typeof buffer>,
+  out: CutBuffer,
 ): Cut {
   // A matching goal is already clipped and priced for the current viewport.
   if (same(old, goal)) {
@@ -74,8 +78,8 @@ function refresh(
 }
 
 interface Pair {
-  left: ReturnType<typeof buffer>;
-  right: ReturnType<typeof buffer>;
+  left: CutBuffer;
+  right: CutBuffer;
   a: Cut;
   b: Cut;
   at: number;
