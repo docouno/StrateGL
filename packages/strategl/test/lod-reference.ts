@@ -35,27 +35,40 @@ interface Part extends Box {
   address: number;
 }
 
-// Clip the projected silhouette horizontally. The roof's highest point
-// and the floor's lowest point each move half a pixel per pixel clipped.
+function outward(value: number): number {
+  return value + Math.abs(value) * (8 * Number.EPSILON);
+}
+
+function reaches(pitch: number, threshold: number): boolean {
+  return pitch >= threshold * (1 - 4 * Number.EPSILON);
+}
+
 function intersects(camera: CameraView, box: Box): boolean {
-  const x = box.u - camera.centerU;
-  const y = box.v - camera.centerV;
-  // A rounded left edge plus the span can lose an exact right-edge contact.
-  const right = box.u + box.spanU - camera.centerU;
-  const back = box.v + box.spanV - camera.centerV;
+  if (camera.widthCss === 0 || camera.heightCss === 0) {
+    return false;
+  }
+  // Allow for subtraction and projection separately, only on local values.
+  // Adding a span to a rounded left edge can lose an exact right-edge contact.
+  const x = -outward(outward(camera.centerU - box.u));
+  const y = -outward(outward(camera.centerV - box.v));
+  const right = outward(outward(box.u + box.spanU - camera.centerU));
+  const back = outward(outward(box.v + box.spanV - camera.centerV));
+  const scale = camera.mode === 'plan' ? 2 * camera.zoom : camera.zoom;
+  const w = outward(camera.widthCss / scale);
+  const h = outward(camera.heightCss / scale);
   if (camera.mode === 'plan') {
-    const w = camera.widthCss / (2 * camera.zoom);
-    const h = camera.heightCss / (2 * camera.zoom);
     return x <= w && y <= h && right >= -w && back >= -h;
   }
-  const w = camera.widthCss / camera.zoom;
-  const h = camera.heightCss / camera.zoom;
   if (x - back > w || right - y < -w) {
     return false;
   }
-  const roof = (x + y + Math.max(0, Math.abs(x - y) - w)) / 2 - Math.sqrt(1.5) * box.top;
-  const floor = (right + back - Math.max(0, Math.abs(right - back) - w)) / 2;
-  return roof <= h + 1e-10 && floor >= -h - 1e-10;
+  // Clip the projected silhouette horizontally. Each extremum moves half
+  // a pixel vertically per pixel clipped along its sloping edge.
+  const near = Math.max(x, y);
+  const far = Math.min(right, back);
+  const roof = (near + Math.max(Math.min(x, y), near - w)) / 2;
+  const floor = (far + Math.min(Math.max(right, back), far + w)) / 2;
+  return roof - outward(Math.sqrt(1.5) * box.top) <= h && floor >= -h;
 }
 
 function envelope(boxes: Box[]): Box {
@@ -294,8 +307,8 @@ function reference(scene: PlacedScene, model: SummaryModel, heights: readonly nu
       const level = choice.level[i]!;
       const last = history?.level[i] ?? HIDDEN;
       const pitch = camera.zoom * (camera.mode === 'plan' ? 1 : Math.sqrt(1.25) / 2);
-      const open = extent * pitch >= (last > SUMMARY ? 5.1 : 6);
-      const full = pitch >= (last === FULL ? 8 : 10);
+      const open = reaches(extent * pitch, last > SUMMARY ? 5.1 : 6);
+      const full = reaches(pitch, last === FULL ? 8 : 10);
       const maximum = !open ? SUMMARY : part.children.length ? OPEN : full ? FULL : COARSE;
       // With unlimited space the direct traversal predicts the entire cut.
       // Under pressure, decode each admitted replacement and check its coverage.

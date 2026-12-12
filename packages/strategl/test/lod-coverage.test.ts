@@ -182,17 +182,63 @@ it.each(modes)('agrees on the visible target and volume at a closed chunk edge i
       heightCss: 600,
     });
     const draw = probe.replay(camera, 1);
-    for (const [centerU, zoom, expected] of [
-      [0.1, 4000, 1],
-      [0.1 - Number.EPSILON, 4000, 1],
-      [0.125 + 4 * Number.EPSILON, 3200, 0],
-    ] as const) {
-      camera.flyTo({ centerU, centerV: mode === 'plan' ? 1.5 : 1, zoom }, 0);
+    function check(centerU: number, centerV: number, zoom: number, expected: number) {
+      camera.flyTo({ centerU, centerV, zoom }, 0);
       const shown = draw();
       expect(frame(camera).view.visibleInstances).toBe(expected);
       expect(shown.view.visibleInstances).toBe(expected);
       expect(shown.view.targets.visible('n7')).toBe(Boolean(expected));
       expect(probe.decode(camera, shown).get('-1,1')?.objects ?? 0).toBe(expected);
     }
+    const v = mode === 'plan' ? 1.5 : 1;
+    check(0.1, v, 4000, 1);
+    check(0.1 - Number.EPSILON, v, 4000, 1);
+    check(0.125 + 4 * Number.EPSILON, v, 3200, 0);
+    if (mode === 'isometric') {
+      // Approach a horizontal contact, then a vertical contact on a clipped edge.
+      check(-0.38251, 0.4925, 3200, 1);
+      check(-0.3825, 0.4925, 3200, 1);
+      check(-0.38249, 0.4925, 3200, 0);
+      check(0.15, 2.15 - 1e-11, 4000, 1);
+      check(0.15, 2.15, 4000, 1);
+      check(0.15, 2.15 + 1e-11, 4000, 0);
+    }
+    // A collapsed viewport is empty even when centered inside the object.
+    camera.resize(400, 0);
+    check(-0.5, 1.5, 4000, 0);
+    camera.resize(0, 600);
+    check(-0.5, 1.5, 4000, 0);
+  }
+});
+
+it.each(modes)('includes rounded opening and retention thresholds in %s', (mode) => {
+  // Extents of 47 and 21 round just below 6 after projection.
+  const { scene, probe, frame } = sample({
+    containers: [
+      { id: 'P', parentId: null },
+      { id: 'Q', parentId: 'P' },
+    ],
+    nodes: Array.from({ length: mode === 'plan' ? 450 : 90 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'Q',
+      heightEnvelope: 1,
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  const child = scene.fragments[1]!;
+  const extent = Math.max(child.spanU, child.spanV);
+  const camera = createViewportCamera({ mode, widthCss: 1280, heightCss: 720 });
+  const draw = probe.replay(camera, 1);
+  for (const [pitch, expected] of [
+    [6 - 1e-10, false],
+    [6, true],
+    [5.1, true],
+    [5.1 - 1e-10, false],
+  ] as const) {
+    const zoom = mode === 'plan' ? pitch / extent : (2 * pitch) / extent / Math.sqrt(1.25);
+    camera.flyTo({ centerU: 10, centerV: 10, zoom }, 0);
+    expect(frame(camera).view.targets.visible('Q')).toBe(expected);
+    expect(draw().view.targets.visible('Q')).toBe(expected);
   }
 });
