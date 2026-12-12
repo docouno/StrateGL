@@ -67,7 +67,10 @@ function overlaps(
  * runs at that object's source rank. Sorting runs by first rank then puts
  * every competitor on the correct side, regardless of unrelated rows.
  */
-export function orderedPlanChunks(snapshot: SceneSnapshot, index: SpatialIndex) {
+export function orderedPlanChunks(
+  snapshot: SceneSnapshot,
+  index: SpatialIndex,
+): Map<number, PlanOrder> {
   const tree = decodeSpatialIndex(index);
   const orders = new Map<number, PlanOrder>();
   function order(i: number): PlanOrder {
