@@ -58,22 +58,25 @@ async function tracePixels(
           const dx = end.x - start.x;
           const dy = end.y - start.y;
           const length = Math.hypot(dx, dy) * dpr;
-          // Sample every half device pixel, including both sides of each turn.
-          for (let step = 0; step <= length; step += 0.5) {
-            if ((j === 1 && step < 1) || (j === path.length - 1 && length - step < 1)) {
-              continue;
-            }
+          // Sample half a device pixel inside each flat cap. Its nearest pixel
+          // can straddle the endpoint, particularly in isometric projection.
+          const first = j === 1 ? 0.5 : 0;
+          const last = j === path.length - 1 ? length - 0.5 : length;
+          for (let step = first; ; step = Math.min(step + 0.5, last)) {
             const p = { x: start.x + (dx * step) / length, y: start.y + (dy * step) / length };
             const rgb = color(image, p);
-            // A bevel can partially cover the center sample. Require at least half the
-            // stroke in linear light there, and a solid center everywhere else.
+            const atCap = (j === 1 && step < 1) || (j === path.length - 1 && length - step < 1);
             const atTurn = step < 1 || length - step < 1;
+            const coverage = atCap ? 0.3 : 0.5;
             if (
               atTurn
-                ? distance(rgb) > 0.5 * distance(color(off!, p)) + 0.01
+                ? distance(rgb) > (1 - coverage) * distance(color(off!, p)) + 0.01
                 : accent.some((v, k) => Math.abs(rgb[k]! - v) > 22)
             ) {
               gaps.push(p);
+            }
+            if (step === last) {
+              break;
             }
           }
         }
@@ -119,6 +122,39 @@ test('follows route visibility across zoom and resets on preset installation', a
     'aria-pressed',
     'true',
   );
+});
+
+test('does not announce Off while the context is lost', async ({ page }) => {
+  await openApp(page, 'scene=shared-corridors&drawer=controls');
+  const controls = page.getByRole('group', { name: 'Highlight edge' });
+  const a = controls.getByRole('button', { name: 'A', exact: true });
+  const status = controls.getByRole('status');
+  await a.click();
+  await expect(status).toContainText('shown');
+  const extension = await page.evaluateHandle(() => {
+    const [context] = window.appTrace.contexts;
+    return context!.getExtension('WEBGL_lose_context')!;
+  });
+  await extension.evaluate((ext) => ext.loseContext());
+  await expect(status).toHaveText('Waiting for a frame.');
+  await expect(controls.getByRole('button', { name: 'Off' })).toHaveAttribute(
+    'aria-pressed',
+    'false',
+  );
+  await extension.evaluate((ext) => ext.restoreContext());
+  await expect(a).toHaveAttribute('aria-pressed', 'true');
+  await expect(status).toContainText('shown');
+  const lost = await page.evaluate(() => {
+    const trace = window.appTrace;
+    const [context] = trace.contexts;
+    const unexpected = trace.errors.filter((error) => error !== context!.CONTEXT_LOST_WEBGL);
+    const losses = trace.losses;
+    trace.losses = 0;
+    trace.errors.length = 0;
+    return { losses, unexpected };
+  });
+  expect(lost).toEqual({ losses: 1, unexpected: [] });
+  await waitIdle(page);
 });
 
 for (const dpr of [1, 2]) {
@@ -204,13 +240,16 @@ for (const dpr of [1, 2]) {
           const label = 'A · tower.west → hall.west · shown';
           const a = await choose('A', label);
           await page.screenshot({ path: info.outputPath('A.png') });
-          const b = await choose('B', 'B · tower.west → depot.corner · shown');
+          const labelB = 'B · tower.west → depot.corner · shown';
+          const b = await choose('B', labelB);
           await page.screenshot({ path: info.outputPath('B.png') });
           for (const result of await tracePixels(page, off, a, b, paths, seam, overlap)) {
             expect(result.gaps).toEqual([]);
             expect(result.visible).toEqual([true, true, true]);
             expect(result.otherTip).toEqual(result.offTip);
           }
+          await choose('Off', 'Choose an edge to trace its route.');
+          expect(await pixelDiff(page, b, await choose('B', labelB))).toBe(0);
           // The highlight overlays the tower in isometric without owning a hit.
           for (const [p, target] of [
             [seam, 'root'],

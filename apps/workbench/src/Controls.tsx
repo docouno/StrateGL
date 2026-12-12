@@ -11,7 +11,7 @@ function endpoint({ entityId, portId }: EdgeEnd) {
 function EdgeControls({ session, monitor }: { session: WorkbenchSession; monitor: PerfMonitor }) {
   const highlight = useSyncExternalStore(
     monitor.subscribe,
-    () => monitor.snapshot().frame?.edgeHighlight ?? null,
+    () => monitor.snapshot().frame?.edgeHighlight,
   );
   const edges = session.scene.edges;
   const current = edges.find((edge) => edge.id === highlight?.edgeId);
@@ -19,7 +19,10 @@ function EdgeControls({ session, monitor }: { session: WorkbenchSession; monitor
     <fieldset>
       <legend>Highlight edge</legend>
       <div className="choices">
-        <button aria-pressed={!current} onClick={() => session.engine.highlightEdge(null)}>
+        <button
+          aria-pressed={highlight === null}
+          onClick={() => session.engine.highlightEdge(null)}
+        >
           Off
         </button>
         {edges.map(({ id }) => (
@@ -33,9 +36,11 @@ function EdgeControls({ session, monitor }: { session: WorkbenchSession; monitor
         ))}
       </div>
       <p role="status">
-        {current && highlight
-          ? `${current.id} · ${endpoint(current.source)} → ${endpoint(current.target)} · ${highlight.status}`
-          : 'Choose an edge to trace its route.'}
+        {highlight === undefined
+          ? 'Waiting for a frame.'
+          : current && highlight
+            ? `${current.id} · ${endpoint(current.source)} → ${endpoint(current.target)} · ${highlight.status}`
+            : 'Choose an edge to trace its route.'}
       </p>
     </fieldset>
   );

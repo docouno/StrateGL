@@ -407,6 +407,85 @@ test('publishes the latest request and keeps it only for the matching installati
   expect(proof.shiftedPixel).toEqual(proof.repacked.center);
 });
 
+for (const adaptive of [false, true]) {
+  test(
+    'captures routing before validating and publishing a scene, adaptive=' + adaptive,
+    async ({ page }) => {
+      const fixture = await openEdges(page, 'plan', adaptive);
+      const result = await fixture.evaluate(({ scene, routing, pose, sample }, adaptive) => {
+        const { engine, layout } = window.runtimeLab;
+        const options = adaptive ? { lod: { maxInstances: 100 } } : {};
+        let reads = 0;
+        let armed = false;
+        const first = routing.scene.edges[0]!;
+        const guarded = {
+          ...first,
+          get source() {
+            if (armed) {
+              throw new Error('Read an external edge after scene installation');
+            }
+            return first.source;
+          },
+        };
+        engine.setScene(scene, {
+          ...options,
+          routing: {
+            ...routing,
+            get scene() {
+              if (++reads > 1) {
+                throw new Error('Reopened the layout');
+              }
+              return { ...routing.scene, edges: [guarded, ...routing.scene.edges.slice(1)] };
+            },
+          },
+        });
+        armed = true;
+        engine.interaction.select('b');
+        engine.highlightEdge('objects');
+        const shown = sample();
+        const next = layout.packScene(routing.scene);
+        let rejected = false;
+        try {
+          engine.setScene(next, {
+            ...options,
+            routing: {
+              ...routing,
+              get leaves() {
+                const buffer = next.edgeSpans.offsets.buffer;
+                structuredClone(buffer, { transfer: [buffer] });
+                return routing.leaves;
+              },
+            },
+          });
+        } catch (error) {
+          rejected = error instanceof RangeError;
+        }
+        engine.patchAttribute('a', 'metric', 1);
+        pose(5);
+        return {
+          reads,
+          rejected,
+          shown,
+          moved: sample(),
+          selection: engine.interaction.selection,
+          active: scene.nodes[0]!.attributes['metric'],
+          candidate: next.nodes[0]!.attributes['metric'] ?? null,
+        };
+      }, adaptive);
+      const on = { center: accent, edgeHighlight: { edgeId: 'objects', status: 'shown' } };
+      expect(result).toMatchObject({
+        reads: 1,
+        rejected: true,
+        active: 1,
+        candidate: null,
+        selection: ['b'],
+        shown: on,
+        moved: on,
+      });
+    },
+  );
+}
+
 test('removes a previous route when a nonzero port offset collapses in chunk coordinates', async ({
   page,
 }) => {
