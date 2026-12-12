@@ -447,6 +447,20 @@ it.each([1.35, 1.55])('prunes decimal seams inside rounded index bounds at width
   expect(runs).toEqual([]);
 });
 
+it.each([0, 0.2, 1_000_000.2])('prunes touching stacks at scene origin %f', (u) => {
+  const count = 1024;
+  const left: [number, number, number, number][] = [];
+  const right: [number, number, number, number][] = [];
+  for (let i = 0; i < count; i++) {
+    left.push([u + 15.25, i / count, 1.25, 1]);
+    right.push([u + 16.5, i / count, 1, 1]);
+  }
+  const scene = placed([...right, ...left, [u + 20, 0, 1, 1]]);
+  const fragments = [{ ...scene.fragments[0]!, u, v: 0, spanU: 32, spanV: 16 }];
+  const { runs } = measureOrder({ ...scene, origin: { u, v: 0 }, fragments });
+  expect(runs).toEqual([]);
+});
+
 it('separates wide and tall stacks with coincident centers and no overlapping rival', () => {
   const count = 1024;
   const left: [number, number, number, number][] = [];

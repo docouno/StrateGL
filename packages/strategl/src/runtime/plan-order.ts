@@ -72,14 +72,21 @@ export function overlapOrder(
   const links = new Uint32Array(count);
   const maxima = new Float64Array(2 * buckets);
   const bounds = new Float64Array(4 * maxima.length);
+  const anchors = new Array<Chunk['origin'] | undefined>(maxima.length);
   const keys = new Float64Array(count);
 
   // Coincident centers can hide disjoint wide and tall stacks. Partition
   // on the four edges in turn, retaining only the bucket of each row.
   function partition(rows: Uint32Array, node: number, axis: number) {
     if (node >= buckets) {
+      const first = origins[batch[rows[0]!]!]!;
+      let common = true;
       for (const row of rows) {
         links[row] = node;
+        common &&= origins[batch[row]!] === first;
+      }
+      if (common) {
+        anchors[node] = first;
       }
       return;
     }
@@ -87,6 +94,9 @@ export function overlapOrder(
     const mid = Math.floor(rows.length / 2);
     partition(rows.subarray(0, mid), 2 * node, (axis + 1) % 4);
     partition(rows.subarray(mid), 2 * node + 1, (axis + 1) % 4);
+    if (anchors[2 * node] === anchors[2 * node + 1]) {
+      anchors[node] = anchors[2 * node];
+    }
   }
 
   function publish(row: number, key: number) {
@@ -97,17 +107,30 @@ export function overlapOrder(
     links[row] = heads[leaf - buckets]!;
     heads[leaf - buckets] = row + 1;
     const from = row * 4;
+    // Outward rounding in world space can make touching stacks appear to
+    // overlap. Keep exact local starts up to the first mixed subtree.
+    let u = local[from]!;
+    let v = local[from + 1]!;
+    let right = f64AddUp(u, local[from + 2]!);
+    let back = f64AddUp(v, local[from + 3]!);
     for (let node = leaf; node; node >>>= 1) {
+      if (!anchors[node]) {
+        u = boxes[from]!;
+        v = boxes[from + 1]!;
+        right = boxes[from + 2]!;
+        back = boxes[from + 3]!;
+      }
       const i = 4 * node;
       if (maxima[node]) {
-        bounds[i] = Math.min(bounds[i]!, boxes[from]!);
-        bounds[i + 1] = Math.min(bounds[i + 1]!, boxes[from + 1]!);
-        bounds[i + 2] = Math.max(bounds[i + 2]!, boxes[from + 2]!);
-        bounds[i + 3] = Math.max(bounds[i + 3]!, boxes[from + 3]!);
+        bounds[i] = Math.min(bounds[i]!, u);
+        bounds[i + 1] = Math.min(bounds[i + 1]!, v);
+        bounds[i + 2] = Math.max(bounds[i + 2]!, right);
+        bounds[i + 3] = Math.max(bounds[i + 3]!, back);
       } else {
-        for (let d = 0; d < 4; d++) {
-          bounds[i + d] = boxes[from + d]!;
-        }
+        bounds[i] = u;
+        bounds[i + 1] = v;
+        bounds[i + 2] = right;
+        bounds[i + 3] = back;
       }
       maxima[node] = Math.max(maxima[node]!, key);
     }
@@ -121,9 +144,23 @@ export function overlapOrder(
       if (visits) {
         visits.nodes++;
       }
+      if (maxima[node]! <= best) {
+        return;
+      }
       const i = node * 4;
-      if (
-        maxima[node]! <= best ||
+      const anchor = anchors[node];
+      if (anchor) {
+        const u = origin[0]! - anchor[0]! + local[at]!;
+        const v = origin[1]! - anchor[1]! + local[at + 1]!;
+        if (
+          bounds[i]! - u >= local[at + 2]! ||
+          bounds[i + 1]! - v >= local[at + 3]! ||
+          bounds[i + 2]! <= u ||
+          bounds[i + 3]! <= v
+        ) {
+          return;
+        }
+      } else if (
         bounds[i]! >= boxes[at + 2]! ||
         bounds[i + 1]! >= boxes[at + 3]! ||
         bounds[i + 2]! <= boxes[at]! ||
@@ -147,17 +184,16 @@ export function overlapOrder(
         if (key <= best) {
           continue;
         }
-        // Only the broad phase uses world coordinates. Compare the spans
-        // in a common local frame even when the scene origin is large.
+        // Use the child's local frame, as in the subtree test above.
         const j = 4 * child;
         const other = origins[batch[child]!]!;
-        const du = local[at]! - (other[0]! - origin[0]! + local[j]!);
-        const dv = local[at + 1]! - (other[1]! - origin[1]! + local[j + 1]!);
+        const du = local[j]! - (origin[0]! - other[0]! + local[at]!);
+        const dv = local[j + 1]! - (origin[1]! - other[1]! + local[at + 1]!);
         if (
-          du < local[j + 2]! &&
-          dv < local[j + 3]! &&
-          du > -local[at + 2]! &&
-          dv > -local[at + 3]!
+          du < local[at + 2]! &&
+          dv < local[at + 3]! &&
+          du > -local[j + 2]! &&
+          dv > -local[j + 3]!
         ) {
           best = key;
           if (best === maxima[node]) {
