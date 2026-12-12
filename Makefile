@@ -65,7 +65,7 @@ test-transfer:
 			node /workspace/tests/transfer/run.mjs'
 
 .PHONY: benchmark-detail
-benchmark-detail: export DETAIL_WIDTH := $(or $(detail_width),1280)
+benchmark-detail: export DETAIL_WIDTH := $(or $(detail_width),640)
 benchmark-detail: export DETAIL_DPR := $(or $(detail_dpr),1)
 benchmark-detail:
 	@$(MAKE) --no-print-directory build app=workbench

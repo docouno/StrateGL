@@ -65,19 +65,19 @@ The headless suite validates the runner and its invariants. At DPR 2, all three 
 
 ## Transition measurements
 
-Run `make benchmark-detail` for the [timing and memory protocol](../apps/workbench/benchmark/README.md#local-detail-transitions) and raw JSON. This sample used build `37c9292`, Chromium 156.0.8078.80 with ANGLE SwiftShader, 1280 × 720 CSS and backing pixels, DPR 1, dark Prisms and no debug overlays. The 10k Controls benchmark uses reduced motion and stays separate.
+Run `make benchmark-detail detail_width=640` for the [timing and memory protocol](../apps/workbench/benchmark/README.md#local-detail-transitions) and raw JSON. This sample used build `589263d`, Chromium 156.0.8078.80 with ANGLE SwiftShader, 640 × 360 CSS and backing pixels, DPR 1, dark Prisms and no debug overlays. The 10k Controls benchmark uses reduced motion and stays separate.
 
-Each row covers all successful frames after warmup, from the first command through idle. The second frame count is the reduced-motion control. Each interval starts at a mixed frame and ends at the next continuous frame. The two nearest-rank p95 values use the engine and submission callback clocks, respectively. A, B and total are independent maxima in submitted rows during the motion run.
+Each row covers all successful frames after warmup, from the first command through idle. The second frame count is the reduced-motion control. Each interval starts at a mixed frame and ends at the next continuous frame. The two nearest-rank p95 values use the engine and submission callback clocks, respectively. A, B and total are independent maxima in submitted rows across mixed frames.
 
 | Scene | View | Frames allow / reduce | Interruptions | Intervals | p95 ms frame / submission | Max A / B / total | Peak GL bytes | Sampled JS heap MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| lod-regions | plan | 78 / 22 | 4 | 48 | 113.0 / 112.0 | 140 / 140 / 268 | 17,732,672 | 8.3 |
-| lod-regions | isometric | 74 / 22 | 4 | 44 | 103.5 / 104.0 | 144 / 144 / 274 | 17,732,672 | 8.3 |
-| spatial-summaries | plan | 114 / 24 | 4 | 74 | 103.6 / 103.5 | 218 / 218 / 292 | 17,610,664 | 7.1 |
-| spatial-summaries | isometric | 118 / 24 | 4 | 78 | 100.0 / 100.0 | 290 / 290 / 364 | 17,610,664 | 7.2 |
-| lod-flat-100k | plan | 13 / 8 | 0 | 3 | 710.9 / 710.6 | 7,360 / 28,096 / 35,456 | 78,141,344 | 259.9 |
-| lod-flat-100k | isometric | 19 / 12 | 0 | 1 | 815.4 / 815.4 | 30,969 / 31,359 / 62,328 | 78,141,344 | 262.0 |
+| lod-regions | plan | 134 / 22 | 4 | 104 | 40.5 / 40.6 | 140 / 140 / 268 | 4,599,872 | 8.3 |
+| lod-regions | isometric | 126 / 22 | 4 | 96 | 40.6 / 40.8 | 144 / 144 / 274 | 4,599,872 | 8.4 |
+| spatial-summaries | plan | 221 / 24 | 4 | 181 | 24.3 / 24.6 | 218 / 218 / 292 | 4,477,864 | 7.3 |
+| spatial-summaries | isometric | 214 / 24 | 4 | 174 | 41.8 / 41.9 | 290 / 290 / 364 | 4,477,864 | 7.4 |
+| lod-flat-100k | plan | 16 / 8 | 0 | 6 | 178.7 / 178.0 | 1,927 / 7,303 / 9,230 | 65,008,544 | 254.7 |
+| lod-flat-100k | isometric | 12 / 8 | 0 | 2 | 316.4 / 313.7 | 2,616 / 9,960 / 12,576 | 65,008,544 | 298.4 |
 
-The 100k pan is a coverage and budget check. SwiftShader often skipped straight to the end of the 180 ms transition. Its one and three intervals only describe the observed samples. None of these timings establish hardware frame rates. Each side stayed within its cap of 154, 48,000 or 32,000 rows, respectively. Warm replays recorded zero chunk uploads and zero attribute upload bytes.
+The 100k pan is a coverage and budget check. The single overview submitted up to 26,933 rows in plan and 26,935 in isometric. The mixed sample sizes are too small to characterize latency. At 1280 × 720 the four main timing runs captured 267 intervals with p95 between 76.0 and 107.2 ms. The 100k isometric memory replay missed every mixed frame after warmup at that size, so the runner rejected the series. The table uses a complete repeat at 640 × 360. None of these timings establish hardware frame rates. Each side stayed within its cap of 154, 48,000 or 32,000 rows, respectively. Warm replays recorded zero chunk uploads and zero attribute upload bytes.
 
-Separate replays tracked simultaneous logical GL storage with three bytes per D24 pixel. Peak growth over a warm single view was 7,375,104 bytes for the neighbors and 7,372,800 elsewhere. The extra RGBA16F color alone accounted for 7,372,800 bytes. Repetition after warmup did not increase the peak. The transition controller adds four level arrays with one byte per region in each, totaling 12, 20 and 8,588 bytes across the respective scenes. JS lists, the page and the recorder contribute to the observed heap peak sampled via `performance.memory.usedJSHeapSize` at each successful frame. These peaks have distinct scopes and cannot be added to estimate VRAM or RSS.
+Separate replays tracked simultaneous logical GL storage with three bytes per D24 pixel. Peak growth over a warm single view was 1,845,504 bytes for the neighbors and 1,843,200 elsewhere. The extra RGBA16F color alone accounted for 1,843,200 bytes. Repetition after warmup did not increase the peak. The transition controller adds four level arrays with one byte per region in each, totaling 12, 20 and 8,588 bytes across the respective scenes. JS lists, the page and the recorder contribute to the observed heap peak sampled via `performance.memory.usedJSHeapSize` at each successful frame. These peaks have distinct scopes and cannot be added to estimate VRAM or RSS.
