@@ -424,16 +424,13 @@ function reference(scene: PlacedScene, model: SummaryModel, heights: readonly nu
   return { rows, verify };
 }
 
-export function checkFlatCoverage(
-  scene: PlacedScene,
-  snapshot: SceneSnapshot,
-  model: SummaryModel,
-) {
+export function checkFlatCoverage(scene: PlacedScene, snapshot: SceneSnapshot): SummaryModel {
   const { binding, index, replay, decode } = drawProbe(snapshot);
+  const { model } = binding.overview!;
   const heights = scene.placements.map(
     (p) => Math.fround(p.entityId === 'n0' ? 0.995 : 0.36) * p.heightEnvelope,
   );
-  const { rows, verify } = reference(scene, binding.overview!.model, heights);
+  const { rows, verify } = reference(scene, model, heights);
   const { select } = createSelector(index, model);
   const prices = {
     cost(_part: number, level: number) {
@@ -512,4 +509,5 @@ export function checkFlatCoverage(
     expect(far.choice.visited).toBe(1);
     expect(far.view.visibleInstances).toBe(1);
   }
+  return model;
 }

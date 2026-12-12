@@ -513,21 +513,19 @@ it(
   'shares coverage across a 100k pyramid and patches only one bounded path',
   { timeout: 30_000 },
   () => {
-    const graph = flat(100_000, 1);
     const { scene } = layoutGraph({
-      ...graph,
-      nodes: graph.nodes.map((node, i) => ({
-        ...node,
+      ...flat(0),
+      nodes: Array.from({ length: 100_000 }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'R',
         heightEnvelope: i === 0 ? 4 : 1,
         attributes: { metric: i === 0 ? 1 : 0 },
       })),
     });
     const snapshot = packScene(scene);
-    const model = buildSummaries(snapshot, ({ chunk, row }) =>
-      snapshot.chunks[chunk]!.nodes.entityIndex[row] === 0 ? 3.98 : 0.36,
-    );
+    // Keep only one pyramid alive alongside the independent source traversal.
+    const model = checkFlatCoverage(scene, snapshot);
     const root = model.regions[0]!;
-    checkFlatCoverage(scene, snapshot, model);
     checkFlatBlocks(scene, model);
     expect(snapshot.chunks).toHaveLength(1764);
     expect(root).toMatchObject({ count: 100_000, occupiedArea: 100_000, peak: { id: 'n0' } });
@@ -546,7 +544,7 @@ it(
     const oldBounds = model.regions.map((part) => part.bounds);
     for (const [height, winner] of [
       [0, 'n1'],
-      [3.98, 'n0'],
+      [Math.fround(0.995) * 4, 'n0'],
     ] as const) {
       const patch = model.preparePatch('n0', height)!;
       expect(patch.visited).toBeLessThan(250);

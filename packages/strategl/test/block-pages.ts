@@ -144,7 +144,7 @@ export function checkFlatBlocks(scene: PlacedScene, model: SummaryModel) {
   expect(patch('n0', 0.5).length).toBeLessThan(12);
   verify('isometric', 50_000);
   verify('plan', 50_000);
-  patch('n0', 3.98);
-  patch('n50000', 0.36);
+  patch('n0', Math.fround(0.995) * 4);
+  patch('n50000', Math.fround(0.36));
   verify('isometric', 0);
 }
