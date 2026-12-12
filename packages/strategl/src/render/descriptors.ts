@@ -154,7 +154,7 @@ function readView(view: RenderView): RenderView {
   };
 }
 
-function readRect({ x, y, width, height }: RenderRect): RenderRect {
+export function readRect({ x, y, width, height }: RenderRect): RenderRect {
   return { x, y, width, height };
 }
 

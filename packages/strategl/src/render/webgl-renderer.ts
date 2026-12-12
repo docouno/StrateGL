@@ -1,3 +1,4 @@
+import { LodPass, type LodTransition } from './lod-pass.js';
 import { srgbToLinear } from '../color.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type {
@@ -261,6 +262,8 @@ export class WebGLRenderer {
   private readonly ground: GLProgram<GroundUniform>;
   private readonly lines: GLProgram<LineUniform>;
   private readonly volumes: GLProgram<VolumeUniform>;
+  private readonly lod?: LodPass;
+  private readonly bayer?: GLProgram<VolumeUniform>;
   private readonly resolve: GLProgram<ResolveUniform>;
   private readonly programs;
   private resolveVao!: WebGLVertexArrayObject;
@@ -284,14 +287,25 @@ export class WebGLRenderer {
   constructor(
     private readonly gl: WebGL2RenderingContext,
     private readonly assemblyDepth: boolean,
+    experimentalLod = false,
   ) {
     this.resources = new GLResources(gl);
     try {
       this.ground = new GLProgram(this.resources, createGroundShaders());
       this.lines = new GLProgram(this.resources, createLineShaders());
       this.volumes = new GLProgram(this.resources, createVolumeShaders(assemblyDepth));
-      this.resolve = new GLProgram(this.resources, createResolveShaders());
-      this.programs = [this.ground, this.lines, this.volumes, this.resolve] as const;
+      if (experimentalLod) {
+        this.lod = new LodPass(this.resources);
+        this.bayer = new GLProgram(this.resources, createVolumeShaders(false, true));
+      }
+      this.resolve = new GLProgram(this.resources, createResolveShaders(experimentalLod));
+      this.programs = [
+        this.ground,
+        this.lines,
+        this.volumes,
+        this.resolve,
+        ...(this.bayer ? [this.bayer] : []),
+      ] as const;
     } catch (error) {
       this.resources.dispose();
       throw error;
@@ -365,6 +379,11 @@ export class WebGLRenderer {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
 
+    if (this.bayer) {
+      gl.useProgram(this.bayer.program);
+      gl.uniform1i(this.bayer.locations.u_albedo, 0);
+      gl.uniform1i(this.bayer.locations.u_masks, 1);
+    }
     gl.useProgram(this.volumes.program);
     gl.uniform1i(this.volumes.locations.u_albedo, 0);
     gl.uniform1i(this.volumes.locations.u_masks, 1);
@@ -1100,11 +1119,14 @@ export class WebGLRenderer {
     h: number,
     zoom: number,
     iso: boolean,
+    depthIds: readonly ResourceId[],
   ): void {
     if (!this.atlas) {
       return;
     }
-    const { gl, volumes } = this;
+    const { gl } = this;
+    const dither = this.lod?.dithering ? this.lod : undefined;
+    const volumes = dither ? this.bayer! : this.volumes;
     const u = volumes.locations;
     const nativeIso = iso && !this.assemblyDepth;
     let baseOriginU = 0;
@@ -1112,8 +1134,8 @@ export class WebGLRenderer {
     let hasVolumes = false;
     let far = Infinity;
     let near = -Infinity;
-    for (let i = 0; i < ids.length; i++) {
-      const { source, bounds } = chunks.get(ids[i]!)!;
+    for (let i = 0; i < depthIds.length; i++) {
+      const { source, bounds } = chunks.get(depthIds[i]!)!;
       if (!bounds) {
         continue;
       }
@@ -1170,6 +1192,7 @@ export class WebGLRenderer {
     let lastPerInstance: boolean | undefined;
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i]!;
+      dither?.mask(id, u.u_mask);
       const meshes = this.chunks.get(id)!.volumes;
       if (meshes.length === 0) {
         continue;
@@ -1212,7 +1235,11 @@ export class WebGLRenderer {
     }
   }
 
-  private drawView(view: RenderView, chunks: ReadonlyMap<ResourceId, ChunkData>): void {
+  private drawView(
+    view: RenderView,
+    chunks: ReadonlyMap<ResourceId, ChunkData>,
+    depthIds = view.chunks,
+  ): void {
     const { gl } = this;
     const { background, chunks: ids } = view;
     const { centerU, centerV, widthCss: w, heightCss: h, mode, zoom } = view.camera;
@@ -1233,11 +1260,15 @@ export class WebGLRenderer {
     // All ground comes before any corridor, including across chunk boundaries.
     this.groundPass(ids, chunks, centerU, centerV, w, h, scale, iso);
     this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, false);
-    this.volumePass(ids, chunks, centerU, centerV, w, h, scale, iso);
+    this.volumePass(ids, chunks, centerU, centerV, w, h, scale, iso, depthIds);
     this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, true);
   }
 
-  draw(frame: RenderFrame, chunks: ReadonlyMap<ResourceId, ChunkData>): void {
+  draw(
+    frame: RenderFrame,
+    chunks: ReadonlyMap<ResourceId, ChunkData>,
+    transition?: LodTransition,
+  ): void {
     const { gl, resolve } = this;
     const { widthPx, heightPx } = frame;
     const { widthCss, heightCss } = frame.camera;
@@ -1255,7 +1286,30 @@ export class WebGLRenderer {
       widthCss / widthPx,
       heightCss / heightPx,
     );
-    this.drawView(frame, chunks);
+    const ids = this.lod?.begin(frame.chunks, transition);
+    // Independently normalizing the depth interval can flip near ties even
+    // outside the damaged region. Keep both scale and reference origin fixed.
+    const depthIds =
+      transition?.method === 'composite' ? [...frame.chunks, ...transition.next] : ids;
+    this.drawView(
+      ids && ids !== frame.chunks ? { ...frame, chunks: ids } : frame,
+      chunks,
+      depthIds,
+    );
+    if (this.lod && transition?.method === 'composite') {
+      const r = transition.clipCss;
+      this.lod.second(
+        widthPx,
+        heightPx,
+        this.linearFormat,
+        this.depth,
+        r
+          ? { x: r.x * ratioX, y: r.y * ratioY, width: r.width * ratioX, height: r.height * ratioY }
+          : { x: 0, y: 0, width: widthPx, height: heightPx },
+        transition.progress,
+        () => this.drawView({ ...frame, chunks: transition.next }, chunks, depthIds),
+      );
+    }
 
     const views = frame.views ?? EMPTY;
     if (views.length) {
@@ -1320,6 +1374,7 @@ export class WebGLRenderer {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindVertexArray(this.resolveVao);
     gl.useProgram(resolve.program);
+    this.lod?.resolve(resolve.locations, this.color);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.color);
     gl.drawArrays(gl.TRIANGLES, 0, 3);

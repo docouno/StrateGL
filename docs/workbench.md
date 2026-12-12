@@ -8,6 +8,8 @@ Run `make setup`, then `make up app=workbench headless=1`. Open the URL from `ma
 
 The performance pill expands to show the last presented view, instance count and Full or Coarse detail. FPS and p95 use up to 60 frame intervals from the current movement. A held drag that stops moving returns to **IDLE 0 FPS**. The first frame after a pause starts a new sample window.
 
+For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
+
 ## Reproduce a view
 
 Copy the address bar to share the controls and the preset's initial framing. For example, open `/?scene=prisms-100&mode=plan&night=0&drawer=assets&previewTheme=light` to see the small scene in plan with the light gallery. Free camera movement, scroll position and pill expansion are local to the current view.

@@ -7,6 +7,7 @@ export type ViewUniform =
 export type GroundUniform = ViewUniform | 'u_color';
 export type VolumeUniform =
   | ViewUniform
+  | 'u_mask'
   | 'u_depthScale'
   | 'u_depthShift'
   | 'u_depthLift'
@@ -28,7 +29,8 @@ export type LineUniform =
   | 'u_dashPeriod'
   | 'u_phasePerStep'
   | 'u_color';
-export type ResolveUniform = 'u_linear' | 'u_alpha' | 'u_premultiply';
+export type ResolveUniform =
+  'u_next' | 'u_clip' | 'u_progress' | 'u_linear' | 'u_alpha' | 'u_premultiply';
 
 const VIEW_UNIFORMS: readonly ViewUniform[] = [
   'u_css',
@@ -110,13 +112,17 @@ void main() { outColor = u_color; }
   };
 }
 
-export function createVolumeShaders(assemblyDepth: boolean): ShaderSource<VolumeUniform> {
+export function createVolumeShaders(
+  assemblyDepth: boolean,
+  bayer = false,
+): ShaderSource<VolumeUniform> {
   const hHi = Math.fround(ISO_HEIGHT);
   const hLo = Math.fround(ISO_HEIGHT - hHi);
   return {
     name: 'volume',
     uniforms: [
       ...VIEW_UNIFORMS,
+      ...(bayer ? (['u_mask'] as const) : []),
       'u_depthScale',
       'u_depthShift',
       'u_albedo',
@@ -243,6 +249,7 @@ void main() {
     fragment:
       HEADER +
       `
+${bayer ? 'uniform vec2 u_mask;' : ''}
 uniform highp sampler2D u_albedo;
 uniform highp sampler2D u_masks;
 uniform bool u_iso;
@@ -287,6 +294,15 @@ void main() {
     }
     gl_FragDepth = 0.5 - 0.5 * u_depthScale * depth;
   }`
+      : ''
+  }
+  ${
+    bayer
+      ? `// One complementary decision for every overlapping surface of an endpoint.
+  const int ranks[16] = int[16](0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
+  ivec2 pixel = ivec2(gl_FragCoord.xy) & 3;
+  bool incoming = float(ranks[pixel.y*4+pixel.x])+0.5 < u_mask.y*16.0;
+  if (u_mask.x != 0.0 && incoming != (u_mask.x > 0.0)) discard;`
       : ''
   }
   vec2 uv = mix(v_region.xy, v_region.zw, clamp(v_uv, 0.0, 1.0));
@@ -559,10 +575,15 @@ void main() {
   };
 }
 
-export function createResolveShaders(): ShaderSource<ResolveUniform> {
+export function createResolveShaders(lod = false): ShaderSource<ResolveUniform> {
   return {
     name: 'resolve',
-    uniforms: ['u_linear', 'u_alpha', 'u_premultiply'],
+    uniforms: [
+      ...(lod ? (['u_next', 'u_clip', 'u_progress'] as const) : []),
+      'u_linear',
+      'u_alpha',
+      'u_premultiply',
+    ],
     vertex:
       HEADER +
       `
@@ -579,12 +600,27 @@ vec3 encodeSrgb(vec3 rgb) {
     greaterThan(rgb, vec3(0.0031308)));
 }
 
+${
+  lod
+    ? `uniform highp sampler2D u_next;
+uniform vec4 u_clip;
+uniform float u_progress;`
+    : ''
+}
 uniform highp sampler2D u_linear;
 uniform bool u_alpha;
 uniform bool u_premultiply;
 out vec4 outColor;
 void main() {
   vec4 c = texelFetch(u_linear, ivec2(gl_FragCoord.xy), 0);
+  ${
+    lod
+      ? `if (u_progress > 0.0 && all(greaterThanEqual(gl_FragCoord.xy,u_clip.xy))
+      && all(lessThan(gl_FragCoord.xy,u_clip.zw))) {
+    c = mix(c, texelFetch(u_next, ivec2(gl_FragCoord.xy), 0), u_progress);
+  }`
+      : ''
+  }
   if (!u_alpha) {
     outColor = vec4(encodeSrgb(clamp(c.rgb, 0.0, 1.0)), 1.0);
   } else if (c.a > 0.0) {

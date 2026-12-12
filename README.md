@@ -9,7 +9,7 @@ Start with the [engine runtime guide](docs/engine.md) to mount a graph, navigate
 
 See [Picking and focus](docs/picking-and-focus.md) to query visible chunks, resolve pointer hits, manage interaction state and add keyboard focus.
 
-See the [recursive packing and routing study](docs/adr/003-recursive-packing.md) for the M1 proposal and reproducible headless benchmarks.
+The M1 studies cover [recursive packing and routing](docs/adr/003-recursive-packing.md) and [spatial summaries and LOD transitions](docs/adr/004-spatial-summaries.md). Open `/?spike=lod` in Workbench for the side-by-side comparison.
 
 ## Develop
 

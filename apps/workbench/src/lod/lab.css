@@ -1,0 +1,85 @@
+.lod-lab {
+  display: flex;
+  flex-direction: column;
+  font-size: 13px;
+}
+.lod-lab :is(header, .lod-side, label) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lod-lab header,
+.lod-side {
+  background: #192125;
+  padding: 10px 14px;
+  gap: 16px;
+  border-bottom: 1px solid #3c494d;
+}
+.lod-lab label,
+.lod-lab small {
+  color: #bac8ca;
+}
+.lod-lab a,
+.lod-lab output {
+  color: #9ee3c9;
+  font-variant-numeric: tabular-nums;
+}
+/* Reserve identical space before either panel reports its first row count. */
+.lod-side output {
+  width: min(300px, 100%);
+  min-height: 1lh;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lod-lab input {
+  accent-color: #9ee3c9;
+  width: 98px;
+}
+.lod-lab input[type='checkbox'] {
+  width: auto;
+}
+.lod-lab :is(button, select) {
+  border-radius: 5px;
+  border: 1px solid #52616a;
+  padding: 5px;
+  background: #242f34;
+  color: white;
+}
+.lod-lab article {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  gap: 1px;
+}
+.lod-lab section {
+  display: flex;
+  flex: 1;
+  flex-direction: column-reverse;
+  min-width: 0;
+  min-height: 0;
+}
+.lod-lab canvas {
+  display: block;
+  width: 100%;
+  height: 0;
+  flex: 1;
+  touch-action: none;
+  cursor: grab;
+}
+.lod-lab canvas:active {
+  cursor: grabbing;
+}
+.lod-single :is(header, .lod-side) {
+  display: none;
+}
+@media (max-width: 780px) {
+  .lod-lab article {
+    flex-direction: column;
+  }
+  .lod-lab :is(header, .lod-side) {
+    gap: 6px;
+    padding: 5px;
+  }
+}
