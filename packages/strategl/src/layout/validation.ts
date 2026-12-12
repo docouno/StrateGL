@@ -264,7 +264,11 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   return { parentFirst, primary, placements, edgeIndices };
 }
 
-export function verticalExtent(node: Node, base: number, height: number): {
+export function verticalExtent(
+  node: Node,
+  base: number,
+  height: number,
+): {
   top: number;
   baseZ: number;
   heightEnvelope: number;

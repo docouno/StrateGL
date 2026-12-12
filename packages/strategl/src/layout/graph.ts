@@ -1,3 +1,4 @@
+import type { Vertex } from './weighted-order.js';
 import { copyAttributes } from './attributes.js';
 import type { Container, Edge, Landmark, LayoutGraph, LayoutLeaf, Node, Port } from './model.js';
 import {
@@ -17,7 +18,9 @@ export interface Box {
   spanV: number;
 }
 
-export interface Item extends Box {
+export interface Item extends Box, Vertex {
+  readonly fragmentId: string;
+  readonly localIndex: number;
   readonly id: string;
   readonly heightEnvelope: number;
 }
@@ -117,7 +120,17 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
     }
     const [spanU, spanV] = indexObject(input, owners);
     verticalExtent(input, 0, heightEnvelope);
-    const item = { id, heightEnvelope, u: 0, v: 0, spanU, spanV };
+    const item: Item = {
+      id,
+      heightEnvelope,
+      u: 0,
+      v: 0,
+      spanU,
+      spanV,
+      fragmentId: owner.fragmentId,
+      localIndex: owner.items.length,
+      neighbors: [],
+    };
     owner.items.push(item);
     objects.set(id, item);
     return {
@@ -141,6 +154,12 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
     const { id, source, target, directed, weight, metadata } = edge;
     if (weight !== undefined && weight < 0) {
       throw new Error(`Negative edge weight: ${id}`);
+    }
+    const a = objects.get(source.entityId);
+    const b = objects.get(target.entityId);
+    if (a && b && a !== b && a.fragmentId === b.fragmentId && weight !== 0) {
+      a.neighbors.push({ to: b.localIndex, weight: weight ?? 1 });
+      b.neighbors.push({ to: a.localIndex, weight: weight ?? 1 });
     }
     edges.push({
       id,
