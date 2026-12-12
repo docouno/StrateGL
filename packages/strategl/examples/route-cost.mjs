@@ -107,7 +107,8 @@ function cell(series, size) {
   const placed = stage('layout', () => layoutGraph(graph));
   const router = stage('router', () => createEdgeRouter(placed));
   stage('first', () => consume(router.route('ab')));
-  const batchSize = series === 'unary' ? 4 : series === 'depth' ? Math.max(8, 512 / size) : 512;
+  const batchSize =
+    series === 'unary' ? 4 : series === 'depth' ? Math.max(8, Math.ceil(512 / size)) : 512;
   const warm = batches((id) => router.route(id), batchSize);
   sample('warm');
   const maxRSSKiB = process.resourceUsage().maxRSS;
@@ -128,6 +129,14 @@ function cell(series, size) {
   console.log(JSON.stringify({ counts, relative, batchSize, ms, warm, read, memory, maxRSSKiB }));
 }
 
+const matrixSizes = {
+  depth: [1, 8, 64, 512],
+  unary: [20_000],
+  unrelated: [0, 1_000, 10_000, 100_000],
+  siblings: [100_000],
+  degree: [100_000],
+};
+
 function matrix() {
   console.log(
     JSON.stringify({
@@ -138,13 +147,7 @@ function matrix() {
     }),
   );
   let baseline;
-  for (const [series, sizes] of Object.entries({
-    depth: [1, 8, 64, 512],
-    unary: [20_000],
-    unrelated: [0, 1_000, 10_000, 100_000],
-    siblings: [100_000],
-    degree: [100_000],
-  })) {
+  for (const [series, sizes] of Object.entries(matrixSizes)) {
     for (const size of sizes) {
       function run(...flags) {
         return JSON.parse(
@@ -183,5 +186,15 @@ function matrix() {
 if (process.argv.length === 2) {
   matrix();
 } else {
-  cell(process.argv[2], Number(process.argv[3]));
+  const [, , series, rawSize] = process.argv;
+  const size = Number(rawSize);
+  assert(
+    process.argv.length === 4 && Object.hasOwn(matrixSizes, series),
+    'Expected a series and size',
+  );
+  assert(
+    rawSize.trim() && Number.isSafeInteger(size) && size >= (series === 'unrelated' ? 0 : 1),
+    'Expected a positive integer size (zero is allowed for unrelated)',
+  );
+  cell(series, size);
 }
