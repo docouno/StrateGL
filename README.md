@@ -9,6 +9,8 @@ Start with the [engine runtime guide](docs/engine.md) to mount a graph, navigate
 
 See [Picking and focus](docs/picking-and-focus.md) to query visible chunks, resolve pointer hits, manage interaction state and add keyboard focus.
 
+See the [recursive packing and routing study](docs/adr/003-recursive-packing.md) for the M1 proposal and reproducible headless benchmarks.
+
 ## Develop
 
 Use Linux (x86-64 or ARM64) with a POSIX shell, GNU coreutils, `awk`, and `grep`. Install Git, GNU Make, `curl`, and system CA certificates. Use a local Docker Engine with Docker Compose 5.0 or later.
