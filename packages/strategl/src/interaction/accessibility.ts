@@ -340,6 +340,8 @@ export function attachAccessibility(
   let activeSlot: 0 | 1 = 1;
   let activeSlotVisible = false;
   let activeDomDirty = false;
+  let activeViewDirty = false;
+  let retryFocusAnnouncement = false;
   let nextLiveSlot: 0 | 1 = 0;
   let pending: KeySelection | null = null;
   let disposed = false;
@@ -618,6 +620,7 @@ export function attachAccessibility(
     if (
       notify &&
       !activeDomDirty &&
+      !retryFocusAnnouncement &&
       !sceneChanged &&
       !viewChanged &&
       !focusChanged &&
@@ -636,6 +639,9 @@ export function attachAccessibility(
       fallbackScanWork = 0;
     }
     if (sceneChanged || viewChanged) {
+      // The lookup cache switches views before calling the host. A description
+      // interrupted by sync() still owes the new view its own active slot.
+      activeViewDirty ||= viewChanged;
       targets = nextTargets;
       lives[0].textContent = '';
       lives[1].textContent = '';
@@ -677,13 +683,14 @@ export function attachAccessibility(
       nextSelection.length > 0 &&
       (singleDelta?.id === nextFocus ? singleDelta.added : nextIds.has(nextFocus));
     const target = nextFocus === null ? null : resolveTargetInfo(nextFocus, selected);
+    const focusUpdated = focusChanged || (activeViewDirty && target !== null);
     let name = '';
     if (target) {
       try {
         name = displayName(target);
       } catch (error) {
         if (stillCurrent(nextFocus, nextSelection)) {
-          renderActive(target, focusChanged || viewChanged, defaultDescription(target));
+          renderActive(target, focusUpdated, defaultDescription(target));
         }
         throw error;
       }
@@ -691,7 +698,8 @@ export function attachAccessibility(
     if (!stillCurrent(nextFocus, nextSelection)) {
       return;
     }
-    renderActive(target, focusChanged || viewChanged, name);
+    renderActive(target, focusUpdated, name);
+    activeViewDirty = false;
     // Commit the selection delta only after the description is accepted.
     // A reentrant replacement must resolve pending announcements on its own index.
     if (selectionChanged) {
@@ -712,20 +720,19 @@ export function attachAccessibility(
     activeDomDirty = false;
     focusedTarget = target;
     focusedId = nextFocus;
+    const retry = retryFocusAnnouncement && !sceneChanged && !viewChanged;
+    retryFocusAnnouncement = false;
     if (!notify || !surface.matches(':focus') || nextTargets === null) {
       return;
     }
     const messages: string[] = [];
-    if (focusChanged || (viewChanged && target !== null)) {
+    if (focusUpdated || retry) {
       const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
-      if (!stillCurrent(nextFocus, nextSelection)) {
-        return;
-      }
       if (msg.length > 0) {
         messages.push(msg);
       }
     }
-    if (selectionChanged && !disposed && surface.matches(':focus')) {
+    if (selectionChanged && stillCurrent(nextFocus, nextSelection) && surface.matches(':focus')) {
       const event = classifySelection(
         previousIds,
         selectedIds,
@@ -741,7 +748,11 @@ export function attachAccessibility(
         }
       }
     }
-    if (messages.length > 0 && stillCurrent(nextFocus, nextSelection)) {
+    if (!stillCurrent(nextFocus, nextSelection)) {
+      // Either formatter can supersede the entire announcement. Reformat
+      // focus once, so a mutating formatter cannot schedule its own retries.
+      retryFocusAnnouncement = focusUpdated;
+    } else if (messages.length > 0) {
       publishLive(messages.join(' '));
     }
   }

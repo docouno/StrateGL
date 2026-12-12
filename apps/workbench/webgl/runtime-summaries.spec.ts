@@ -5,8 +5,8 @@ import { summaryGraph } from './summary-graph.js';
 
 test('resolves peaks after a temporary owner edits the scene during mount', async ({ page }) => {
   await runtimePage(page);
-  await page.evaluate(async (graph) => {
-    const { layout, api, mount, ticks } = window.runtimeLab;
+  await page.evaluate((graph) => {
+    const { layout, api, mount } = window.runtimeLab;
     const scene = layout.packScene(layout.layoutGraph(graph).scene);
     const other = document.createElement('div');
     document.body.append(other);
@@ -26,8 +26,8 @@ test('resolves peaks after a temporary owner edits the scene during mount', asyn
     });
     const { minU, maxU, minV, maxV } = engine.interaction.getTarget('n0')!.bounds;
     engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 5 }, 0);
-    await ticks(4);
   }, summaryGraph());
+  await rendered(page);
   await page.mouse.move(320, 210);
   expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe('A');
 });

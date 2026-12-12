@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { FocusTargetInfo } from 'strategl';
 import { summaryGraph } from './summary-graph.js';
 import { rendered, runtimePage } from './runtime-fixture.js';
 import { showPitch, summaryPage } from './runtime-summaries-fixture.js';
@@ -337,8 +338,8 @@ test('rebuilds traversal only when the region partition of the same snapshot cha
   page,
 }) => {
   await runtimePage(page);
-  const builds = await page.evaluate(async (graph) => {
-    const { host, layout, mount, ticks } = window.runtimeLab;
+  const probe = await page.evaluateHandle((graph) => {
+    const { host, layout, mount } = window.runtimeLab;
     const nodes = [
       ...graph.nodes,
       ...Array.from({ length: 64 }, (_, i) => ({ id: 'extra' + i, containerId: 'A1' })),
@@ -357,25 +358,31 @@ test('rebuilds traversal only when the region partition of the same snapshot cha
     surface.focus();
     // Building traversal reads each entity's coordinates. A warm Home
     // targets the root without visiting any entity rows.
-    async function home() {
-      await ticks(2);
+    function home() {
       reads = 0;
       surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', cancelable: true }));
       return reads >= nodes.length;
     }
-    const ordinary = await home();
-    engine.setScene(scene, { summaryRegions: ['A', 'B'] });
-    const grouped = await home();
-    engine.flyTo({ centerU: 11, centerV: 14, zoom: 80 }, 0);
-    const expanded = await home();
-    engine.flyTo({ centerU: 11, centerV: 14, zoom: 1 }, 0);
-    const collapsed = await home();
-    engine.patchAttribute('n0', 'metric', 0);
-    const promoted = await home();
-    engine.setScene(scene, { summaryRegions: ['R'] });
-    const regrouped = await home();
-    return { ordinary, grouped, expanded, collapsed, promoted, regrouped };
+    const changes = {
+      grouped: () => engine.setScene(scene, { summaryRegions: ['A', 'B'] }),
+      expanded: () => engine.flyTo({ centerU: 11, centerV: 14, zoom: 80 }, 0),
+      collapsed: () => engine.flyTo({ centerU: 11, centerV: 14, zoom: 1 }, 0),
+      promoted: () => engine.patchAttribute('n0', 'metric', 0),
+      regrouped: () => engine.setScene(scene, { summaryRegions: ['R'] }),
+    };
+    return { home, changes };
   }, summaryGraph());
+  await rendered(page);
+  const builds: Record<string, boolean> = { ordinary: await probe.evaluate(({ home }) => home()) };
+  for (const step of ['grouped', 'expanded', 'collapsed', 'promoted', 'regrouped'] as const) {
+    const before = await probe.evaluate(({ changes }, step) => {
+      const { frameId } = window.runtimeLab.engine.getStats();
+      changes[step]();
+      return frameId;
+    }, step);
+    await rendered(page, before);
+    builds[step] = await probe.evaluate(({ home }) => home());
+  }
   expect(builds).toEqual({
     ordinary: true,
     grouped: true,
@@ -420,8 +427,8 @@ test('publishes the collapsed tree after a nested selection sync in describeTarg
   page,
 }) => {
   await runtimePage(page);
-  const result = await page.evaluate(async (graph) => {
-    const { host, layout, mount, ticks } = window.runtimeLab;
+  const probe = await page.evaluateHandle((graph) => {
+    const { host, layout, mount } = window.runtimeLab;
     const events: string[] = [];
     let synced = false;
     const engine = mount({
@@ -444,10 +451,7 @@ test('publishes the collapsed tree after a nested selection sync in describeTarg
       },
     });
     engine.flyTo({ centerU: 11, centerV: 14, zoom: 12 }, 0);
-    await ticks(2);
     const surface = host.querySelector<HTMLElement>('[role="application"]')!;
-    surface.focus();
-    engine.interaction.setFocus('n3');
     function readActive() {
       const { focusedId, selection } = engine.interaction;
       const active = document.getElementById(surface.getAttribute('aria-activedescendant')!);
@@ -460,19 +464,136 @@ test('publishes the collapsed tree after a nested selection sync in describeTarg
       };
     }
     const observations: ReturnType<typeof readActive>[] = [];
-    engine.interaction.subscribe(() => {
-      events.push('subscribe');
-      observations.push(readActive());
-    });
-    engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
-    await ticks(2);
-    return { events, observations };
+    function collapse() {
+      surface.focus();
+      engine.interaction.setFocus('n3');
+      engine.interaction.subscribe(() => {
+        events.push('subscribe');
+        observations.push(readActive());
+      });
+      const { frameId } = engine.getStats();
+      engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+      return frameId;
+    }
+    return { collapse, events, observations };
   }, summaryGraph());
+  await rendered(page);
+  await rendered(page, await probe.evaluate(({ collapse }) => collapse()));
+  const result = await probe.evaluate(({ events, observations }) => ({ events, observations }));
   expect(result).toEqual({
     events: ['programmatic n3', 'subscribe', 'scene A'],
     observations: [{ focusedId: 'A', selection: ['A'], label: 'A', level: '2', selected: 'true' }],
   });
 });
+
+for (const action of ['setFocus', 'sync'] as const) {
+  test(`updates ARIA between subscribers when the first calls ${action} on collapse`, async ({
+    page,
+  }) => {
+    await summaryPage(page, { pitch: 12, controlled: true, format: true });
+    await page.getByRole('application').focus();
+    const observations = await page.evaluateHandle((action) => {
+      const { engine, host } = window.runtimeLab;
+      const { interaction } = engine;
+      const surface = host.querySelector('[role="application"]')!;
+      interaction.sync({ selection: ['n2', 'n3'] });
+      interaction.setFocus('n3');
+      const unsubscribe = interaction.subscribe(() => {
+        if (interaction.focusedId === 'A') {
+          unsubscribe();
+          if (action === 'setFocus') {
+            interaction.setFocus('B');
+          } else {
+            interaction.sync({ selection: ['A'] });
+          }
+        }
+      });
+      function read() {
+        const active = document.getElementById(surface.getAttribute('aria-activedescendant')!);
+        return {
+          focusedId: interaction.focusedId,
+          selection: interaction.selection,
+          label: active?.getAttribute('aria-label'),
+          selected: active?.getAttribute('aria-selected'),
+        };
+      }
+      const seen: ReturnType<typeof read>[] = [];
+      interaction.subscribe(() => seen.push(read()));
+      return seen;
+    }, action);
+    await showPitch(page, 5);
+    expect(await observations.jsonValue()).toEqual([
+      action === 'setFocus'
+        ? { focusedId: 'B', selection: ['n2', 'n3'], label: 'B children 1', selected: 'false' }
+        : { focusedId: 'A', selection: ['A'], label: 'A children 1', selected: 'true' },
+    ]);
+  });
+}
+
+for (const callback of ['describeTarget', 'focus', 'select'] as const) {
+  test(`announces the reparented peak after sync in ${callback}`, async ({ page }) => {
+    await runtimePage(page);
+    await page.evaluate(
+      ({ graph, callback }) => {
+        const { layout, mount } = window.runtimeLab;
+        let synced = false;
+        function label(target: FocusTargetInfo, source: typeof callback): string {
+          if (target.kind !== 'node') {
+            return target.id;
+          }
+          if (!synced && target.id === 'n0' && target.containerId === 'A') {
+            if (callback === source) {
+              synced = true;
+              engine.interaction.sync({ selection: ['n3', 'n2'] });
+              return 'stale';
+            }
+            // Prepare both messages, then supersede them in the selection formatter.
+            if (callback === 'select' && source === 'describeTarget' && !target.selected) {
+              engine.interaction.sync({ selection: ['n2', 'n3', 'n0'] });
+            }
+          }
+          if (source === 'select') {
+            return '';
+          }
+          return target.id + ' in ' + target.containerId + (target.selected ? ' selected' : '');
+        }
+        const engine = mount({
+          scene: layout.packScene(layout.layoutGraph(graph).scene),
+          summaryRegions: ['A', 'B'],
+          viewMode: 'plan',
+          interaction: { selection: ['n2', 'n3'] },
+          accessibility: {
+            describeTarget: (target) => label(target, 'describeTarget'),
+            formatAnnouncement: (event) =>
+              'target' in event ? label(event.target, event.type) : '',
+          },
+        });
+        engine.flyTo({ centerU: 11, centerV: 14, zoom: 12 }, 0);
+      },
+      { graph: summaryGraph(), callback },
+    );
+    await rendered(page);
+    const surface = page.getByRole('application');
+    await surface.focus();
+    await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('n0'));
+    const prior = await surface.getAttribute('aria-activedescendant');
+    expect((await state(page)).live).toBe('n0 in A1');
+    const before = await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      const { frameId } = engine.getStats();
+      engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+      return frameId;
+    });
+    await rendered(page, before);
+    expect(await surface.getAttribute('aria-activedescendant')).not.toBe(prior);
+    expect(await state(page)).toMatchObject({
+      focusedId: 'n0',
+      selection: ['n3', 'n2'],
+      active: { label: 'n0 in A', level: 3, pos: 1, size: 1, selected: 'false' },
+      live: 'n0 in A',
+    });
+  });
+}
 
 for (const action of ['replaces the scene', 'throws'] as const) {
   test(`keeps ARIA current when describeTarget ${action} during collapse`, async ({ page }) => {

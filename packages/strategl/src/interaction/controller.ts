@@ -499,6 +499,11 @@ export function createInteractionControllerWithLifetime(
             for (const entry of [...listeners]) {
               if (listeners.has(entry)) {
                 runDrained(entry.listener!);
+                // A host listener can also change the active descendant.
+                // Refresh the tree before the next listener reads the new state.
+                if (dirtySubscribe && accessibilityListeners.size > 0) {
+                  break;
+                }
               }
             }
           }
