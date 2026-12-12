@@ -2,6 +2,9 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: '.',
+  // Load the shipped ESM directly. Mixed static and dynamic imports can otherwise
+  // reuse Playwright's CommonJS transform of the same workspace bundle.
+  build: { external: ['**/packages/strategl/dist/**'] },
   workers: 1,
   updateSnapshots: 'none',
   snapshotPathTemplate: '{testDir}/baselines/{arg}{ext}',
