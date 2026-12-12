@@ -2,10 +2,12 @@
 
 StrateGL is a TypeScript library for visualizing spatial graphs. This repository contains the library and its browser workbench.
 
-- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes a browser engine with the Prisms theme, a WorldPack compiler, a WebGL 2 renderer, CPU picking, and accessible navigation. `strategl/layout` packs and indexes headless scenes, and `strategl/worker` defines the transport and fallback types.
+- [`packages/strategl`](packages/strategl) is the `strategl` ESM package. Its three entry points are safe to import in Node. `strategl` exposes a browser engine with the Prisms theme, a WorldPack compiler, a WebGL 2 renderer, CPU picking, and accessible navigation. `strategl/layout` lays out nested graphs, packs scenes and builds spatial indexes, and `strategl/worker` defines the transport and fallback types.
 - [`apps/workbench`](apps/workbench) is a full-screen visual workbench for exploring Prisms scenes, inspecting the specimen catalog, and measuring the public engine.
 
-Start with the [engine runtime guide](docs/engine.md) to mount a graph, navigate, and render live specimen previews. See [World packs and Assembly](docs/world-packs.md) to render Prisms and author a pack. See [Render backend](docs/render-backend.md) for a first frame, retained resources, and context recovery. See [Viewport camera and frame loop](docs/viewport.md) for a browser example, projection units and input handling. See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
+For a hierarchy without coordinates, start with [nested graph layout](docs/graph-layout.md) and the [Node example](packages/strategl/examples/nested-graph.mjs). Open `/?scene=nested-graph&mode=plan` in Workbench to try it.
+
+Use the [engine runtime guide](docs/engine.md) to mount a graph, navigate, and render live specimen previews. See [World packs and Assembly](docs/world-packs.md) to render Prisms and author a pack. See [Render backend](docs/render-backend.md) for a first frame, retained resources, and context recovery. See [Viewport camera and frame loop](docs/viewport.md) for a browser example, projection units and input handling. See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
 
 See [Picking and focus](docs/picking-and-focus.md) to query visible chunks, resolve pointer hits, manage interaction state and add keyboard focus.
 

@@ -18,6 +18,10 @@ import {
   type FocusTargetInfo,
   type FrameClock,
   type HighlightTarget,
+  type LayoutGraph,
+  type LayoutLeaf,
+  type LayoutOptions,
+  type GraphLayout,
   type HoverChangeEvent,
   type InteractionTarget,
   type PickFace,
@@ -35,7 +39,22 @@ import {
 } from 'strategl';
 // @ts-expect-error Layout runtime functions must not leak into the root entry point even as types.
 import type { buildSpatialIndex as LeakedBuildSpatialIndex } from 'strategl';
-import { buildSpatialIndex, getTransferList, type SceneSnapshot } from 'strategl/layout';
+// @ts-expect-error Graph layout is available only through the headless subpath.
+import type { layoutGraph as LeakedGraphFunction } from 'strategl';
+import {
+  buildSpatialIndex,
+  getTransferList,
+  layoutGraph,
+  packScene,
+  type SceneSnapshot,
+} from 'strategl/layout';
+
+declare const leakedGraph: LeakedGraphFunction;
+declare const input: LayoutGraph;
+declare const options: LayoutOptions;
+const layout: GraphLayout = layoutGraph(input, options);
+const leaves: readonly LayoutLeaf[] = layout.leaves;
+void [leakedGraph, leaves, packScene(layout.scene)];
 
 declare const leakedLayoutFn: LeakedBuildSpatialIndex;
 void leakedLayoutFn;

@@ -88,3 +88,39 @@ export interface PlacedScene {
   readonly corridors: readonly Corridor[];
   readonly routes: readonly EdgeRoute[];
 }
+
+/** One rooted tree. Object footprints and ports are local, with no world positions. */
+export interface LayoutGraph {
+  readonly containers: readonly (Container & { readonly ports?: readonly Port[] })[];
+  readonly nodes: readonly (Node & { readonly heightEnvelope?: number })[];
+  readonly landmarks: readonly (Landmark & { readonly heightEnvelope?: number })[];
+  readonly edges: readonly Edge[];
+}
+
+export interface LayoutOptions {
+  readonly origin?: Point;
+  readonly gap?: number;
+  readonly padding?: number;
+  readonly reserveRatio?: number;
+  readonly minFreeSlots?: number;
+}
+
+/** Physical space for one owner's direct objects, including any unused grid slots. */
+export interface LayoutLeaf extends Point {
+  readonly id: string;
+  readonly logicalContainerId: string;
+  readonly spanU: number;
+  readonly spanV: number;
+  readonly grid:
+    | (Point & {
+        readonly columns: number;
+        readonly rows: number;
+        readonly occupied: number;
+      })
+    | null;
+}
+
+export interface GraphLayout {
+  readonly scene: PlacedScene;
+  readonly leaves: readonly LayoutLeaf[];
+}

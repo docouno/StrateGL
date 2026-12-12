@@ -1,6 +1,7 @@
 import { compileWorldPack, Prisms, type AssemblySpecimen, type Engine } from 'strategl';
 import {
   buildFlatScene,
+  layoutGraph,
   packScene,
   type Landmark,
   type Node,
@@ -46,6 +47,35 @@ function multiFootprint(): PlacedScene {
 }
 
 export function buildPreset(scene: ScenePreset): PlacedScene {
+  if (scene === 'nested-graph') {
+    const node = (id: string, containerId: string, width = 1): Node => ({
+      id,
+      containerId,
+      footprint: [width, 1],
+      attributes: { metric: 0 },
+      ports: [{ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }],
+    });
+    return layoutGraph({
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'wrap', parentId: 'root' },
+        { id: 'other', parentId: 'root' },
+        { id: 'inner', parentId: 'wrap' },
+      ],
+      nodes: [node('direct', 'root'), node('inside', 'inner', 3), node('peer', 'other')],
+      landmarks: [{ id: 'marker', containerId: 'root', kind: 'fixture', footprint: [3, 2] }],
+      edges: [
+        {
+          id: 'cross',
+          directed: true,
+          weight: 2.5,
+          metadata: { label: 'sample' },
+          source: { entityId: 'direct', portId: 'entry' },
+          target: { entityId: 'peer', portId: 'entry' },
+        },
+      ],
+    }).scene;
+  }
   if (scene === 'multi-footprint') {
     return multiFootprint();
   }

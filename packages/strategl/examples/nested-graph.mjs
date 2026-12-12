@@ -1,0 +1,49 @@
+import { buildSpatialIndex, layoutGraph, packScene } from 'strategl/layout';
+
+function node(id, containerId, width = 1) {
+  return {
+    id,
+    containerId,
+    footprint: [width, 1],
+    attributes: { metric: 0 },
+    ports: [{ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }],
+  };
+}
+
+const { scene, leaves } = layoutGraph({
+  containers: [
+    { id: 'root', parentId: null },
+    { id: 'wrap', parentId: 'root' },
+    { id: 'other', parentId: 'root' },
+    { id: 'inner', parentId: 'wrap' },
+  ],
+  nodes: [node('direct', 'root'), node('inside', 'inner', 3), node('peer', 'other')],
+  landmarks: [{ id: 'marker', containerId: 'root', kind: 'fixture', footprint: [3, 2] }],
+  edges: [
+    {
+      id: 'cross',
+      directed: true,
+      source: { entityId: 'direct', portId: 'entry' },
+      target: { entityId: 'peer', portId: 'entry' },
+      weight: 2.5,
+      metadata: { label: 'sample' },
+    },
+  ],
+});
+
+const direct = scene.nodes.find((item) => item.id === 'direct');
+const placement = scene.placements.find((item) => item.entityId === direct.id);
+const leaf = leaves.find((item) => item.logicalContainerId === direct.containerId);
+const { grid } = leaf;
+const snapshot = packScene(scene);
+const index = buildSpatialIndex(snapshot);
+console.log({
+  owner: direct.containerId,
+  placement,
+  leaf: leaf.id,
+  grid,
+  freeSlots: grid ? grid.columns * grid.rows - grid.occupied : 0,
+  edge: snapshot.edges[0],
+  fragments: index.fragmentCount,
+  objects: index.entityCount,
+});

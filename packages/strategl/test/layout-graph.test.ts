@@ -1,0 +1,221 @@
+import { expect, it } from 'vitest';
+import {
+  compileWorldPack,
+  createInteractionController,
+  createViewportCamera,
+  pick,
+  Prisms,
+} from '../src/index.js';
+import {
+  buildSpatialIndex,
+  layoutGraph,
+  packScene,
+  type LayoutGraph,
+  type LayoutOptions,
+  type Footprint,
+} from '../src/layout.js';
+
+const root = { id: 'root', parentId: null };
+function flat(count = 0, sizes: Footprint[] = []): LayoutGraph {
+  return {
+    containers: [root],
+    nodes: Array.from({ length: count }, (_, i) => ({ id: String(i), containerId: root.id })),
+    landmarks: sizes.map((footprint, i) => ({
+      id: 'm' + i,
+      kind: 'marker',
+      containerId: root.id,
+      footprint,
+    })),
+    edges: [],
+  };
+}
+const noReserve = { reserveRatio: 0, minFreeSlots: 0 };
+const port = { id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 } as const;
+const nested: LayoutGraph = {
+  containers: [
+    root,
+    { id: 'wrap', parentId: 'root' },
+    { id: 'other', parentId: 'root' },
+    { id: 'inner', parentId: 'wrap' },
+  ],
+  nodes: [
+    { id: 'direct', containerId: 'root' },
+    { id: 'inside', containerId: 'inner', footprint: [3, 1] as const },
+    { id: 'peer', containerId: 'other' },
+  ].map((node) => ({ ...node, ports: [port], attributes: { metric: 0 } })),
+  landmarks: [{ id: 'marker', kind: 'fixture', containerId: 'root', footprint: [3, 2] }],
+  edges: [
+    {
+      id: 'cross',
+      source: { entityId: 'direct', portId: 'entry' },
+      target: { entityId: 'peer', portId: 'entry' },
+      directed: true,
+      weight: 2.5,
+      metadata: { label: 'sample' },
+    },
+  ],
+};
+
+it('packs and picks original entities and deepest ground through both projections', () => {
+  const { scene, leaves } = layoutGraph(nested);
+  const block = leaves[0]!;
+  expect(block).toMatchObject({
+    id: 'b:root',
+    logicalContainerId: 'root',
+    spanU: 5,
+    spanV: 6,
+    grid: { u: block.u + 1, v: block.v + 4, columns: 2, rows: 1, occupied: 1 },
+  });
+  expect(leaves.map((l) => l.id)).toEqual(['b:root', 'p:inner', 'p:other']);
+  expect(scene.placements[0]).toMatchObject({ entityId: 'direct', u: block.u + 1, v: block.v + 4 });
+  expect(scene.placements[3]).toMatchObject({ entityId: 'marker', u: block.u + 1, v: block.v + 1 });
+  expect(scene.corridors).toEqual([]);
+  expect(scene.routes).toEqual([]);
+  const snapshot = packScene(scene);
+  const index = buildSpatialIndex(snapshot);
+  const world = compileWorldPack(Prisms);
+  const controller = createInteractionController({ snapshot });
+  expect(controller.getTarget('b:root')).toBeNull();
+  expect(index).toMatchObject({ entityCount: 4, fragmentCount: 4 });
+  expect(snapshot.edges).toEqual(nested.edges);
+  expect([...snapshot.edgeSpans.offsets]).toEqual([0, 0]);
+  for (const mode of ['plan', 'isometric'] as const) {
+    const camera = createViewportCamera({
+      mode,
+      centerU: 8,
+      centerV: 8,
+      widthCss: 1200,
+      heightCss: 900,
+      zoom: 32,
+    });
+    function at(u: number, v: number, z = 0) {
+      const { x, y } = camera.project(u, v, mode === 'plan' ? 0 : z, { x: 0, y: 0 });
+      return pick({ snapshot, index, world, camera, xCss: x, yCss: y });
+    }
+    for (const placed of scene.placements) {
+      const node = [...nested.nodes, ...nested.landmarks].find((n) => n.id === placed.entityId)!;
+      const [w, h] = node.footprint ?? [1, 1];
+      const marker = node.id === 'marker';
+      const target = {
+        kind: marker ? 'landmark' : 'node',
+        id: node.id,
+        containerId: node.containerId,
+        fragmentId: 'p:' + node.containerId,
+      };
+      expect(controller.getTarget(node.id)).toMatchObject(target);
+      expect(at(placed.u + w / 2, placed.v + h / 2, marker ? 0.61 : 0.36)).toMatchObject(target);
+    }
+    expect(at(block.u + 3.5, block.v + 4.5)).toMatchObject({ kind: 'container', id: 'root' });
+    const inner = leaves[1]!;
+    expect(at(inner.u + 1.5, inner.v + 3.5)).toMatchObject({ kind: 'container', id: 'inner' });
+  }
+});
+
+it('reserves only grid cells and omits the grid if no cells are requested', () => {
+  expect(layoutGraph(flat()).leaves[0]).toMatchObject({
+    spanU: 3,
+    spanV: 3,
+    grid: { columns: 1, rows: 1, occupied: 0 },
+  });
+  expect(layoutGraph(flat(), noReserve).leaves[0]).toMatchObject({
+    spanU: 3,
+    spanV: 3,
+    grid: null,
+  });
+  const site = flat(0, [[3, 2]]);
+  expect(layoutGraph(site).leaves[0]).toMatchObject({
+    spanU: 5,
+    spanV: 6,
+    grid: { u: 1, v: 4, occupied: 0 },
+  });
+  expect(layoutGraph(site, noReserve).leaves[0]).toMatchObject({ spanU: 5, spanV: 4, grid: null });
+  expect(layoutGraph(flat(12)).leaves[0]).toMatchObject({
+    spanU: 9,
+    spanV: 9,
+    grid: { columns: 4, rows: 4, occupied: 12 },
+  });
+  expect(layoutGraph(flat(12), noReserve).leaves[0]!.grid).toMatchObject({ columns: 4, rows: 3 });
+  expect(layoutGraph(flat(12), { reserveRatio: 1 }).leaves[0]!.grid).toMatchObject({
+    columns: 5,
+    rows: 5,
+  });
+  expect(layoutGraph(flat(1), { minFreeSlots: 5 }).leaves[0]!.grid).toMatchObject({
+    columns: 3,
+    rows: 2,
+  });
+  expect(layoutGraph(nested, noReserve).leaves[0]!.grid?.columns).toBe(1);
+});
+
+it('checks container ports against final dimensions and permits unnamed container endpoints', () => {
+  const base = flat();
+  const graph = {
+    ...base,
+    containers: [{ ...root, ports: [{ ...port, side: 'uMax' as const, u: 3 }] }],
+    edges: [
+      {
+        id: 'self',
+        source: { entityId: 'root', portId: 'entry' },
+        target: { entityId: 'root' },
+        directed: true,
+      },
+    ],
+  };
+  const first = layoutGraph(graph);
+  expect(packScene(first.scene).edges).toEqual(graph.edges);
+  expect(() => layoutGraph(graph, { minFreeSlots: 2 })).toThrow('root/entry');
+  expect(layoutGraph(graph)).toEqual(first);
+});
+
+it('keeps 10,000 wrappers coincident and leaves the first branching profile unchanged', () => {
+  const wrappers = Array.from({ length: 10000 }, (_, i) => ({
+    id: 'w' + i,
+    parentId: i ? 'w' + (i - 1) : null,
+  }));
+  const graph = {
+    ...nested,
+    containers: [
+      { ...root, parentId: 'w9999' },
+      ...nested.containers.slice(1),
+      ...wrappers.reverse(),
+    ],
+  };
+  for (const options of [{}, { padding: 6, gap: 7 }]) {
+    const result = layoutGraph(graph, options);
+    const base = layoutGraph(nested, options);
+    const { spanU, spanV } = base.scene.fragments[0]!;
+    expect(result.scene.fragments).toHaveLength(10004);
+    expect(new Set(result.scene.fragments.map((f) => f.fragmentId)).size).toBe(10004);
+    expect(
+      result.scene.fragments
+        .slice(0, 10001)
+        .every((f) => f.u === 0 && f.v === 0 && f.spanU === spanU && f.spanV === spanV),
+    ).toBe(true);
+    expect(result.leaves).toEqual(base.leaves);
+    expect(result.scene.placements).toEqual(base.scene.placements);
+  }
+});
+
+it('rejects unsafe dimensions and chunk counts before allocating any cells', () => {
+  const invalid: [string, unknown][] = [
+    ['options', null],
+    ['origin', { origin: null }],
+    ['origin.u', { origin: { u: 0.5, v: 2 } }],
+    ['world v', { origin: { u: 0, v: Number.MAX_SAFE_INTEGER } }],
+    ['gap', { gap: 0 }],
+    ['padding', { padding: null }],
+    ['padding', { padding: 1.5 }],
+    ['minFreeSlots', { minFreeSlots: -1 }],
+    ['minFreeSlots', { minFreeSlots: 0.1 }],
+    ['reserveRatio', { reserveRatio: NaN }],
+    ['reserveRatio', { reserveRatio: null }],
+    ['reserveRatio', { reserveRatio: -1 }],
+    ['capacity', { reserveRatio: Number.MAX_VALUE }],
+    ['width', { padding: Number.MAX_SAFE_INTEGER }],
+    ['chunk count', { minFreeSlots: 1e12 }],
+  ];
+  for (const [field, options] of invalid) {
+    expect(() => layoutGraph(nested, options as LayoutOptions)).toThrow(field);
+  }
+  expect(() => layoutGraph(flat(0, [[2 ** 30, 2 ** 30]]))).toThrow('chunk count');
+  expect(layoutGraph(flat(0, [[0xffff_ffff, 1]])).leaves[0]!.spanU).toBe(0x1_0000_0001);
+});
