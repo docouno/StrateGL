@@ -2,6 +2,8 @@
 
 Run `make setup`, then `make up app=workbench headless=1`. Open the URL from `make info`. The default scene has 10,000 nodes, 9,900 routed edges and a landmark, with the camera fitted to the root fragment. Drag to pan, scroll to zoom, or focus the graph and use the arrow and zoom keys.
 
+**Nested graph** uses the [headless layout example](graph-layout.md). Open `/?scene=nested-graph&mode=plan&motion=reduce` or choose it under **Controls**. Select the small node directly below the 3×2 marker in plan view. Zoom and switch to isometric. The selection stays on `direct` in `root`. The weighted link to `peer` is present in the data without a drawn route.
+
 **Assets** displays the Prisms catalog on the same WebGL 2 canvas as the graph. The initial comparison shows isometric and plan projections with physical ports. Scroll to compare growth stages, footprints and the landmark fallback. Choose a preview theme or switch on emissive materials, footprint outlines, ports and origins. Activate a card to frame its first matching instance in the scene. When a preset lacks an instance, the card explains why its action is unavailable. The drawer closes if it covers the destination at the center of the viewport.
 
 **Controls** selects the preset, projection, color and motion preference. The two small-scene presets at the origin and at (+1,000,000, −1,000,000) use the same graph with matching sub-cell offsets. Multi-footprint presents a 1×1 node, a 3×1 node, and a 3×2 landmark. Press D to toggle the drawer or Escape to close it.
@@ -16,7 +18,7 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `far-coords` | `prisms-10k` |
 | `mode` | `isometric`, `plan` | `isometric` |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |
