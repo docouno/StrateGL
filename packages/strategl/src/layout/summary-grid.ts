@@ -25,7 +25,35 @@ export interface SummaryCell extends Readonly<Box> {
 /** Kept only in the resident model. */
 export interface GridMember {
   peak: SummaryPeak;
-  cell: number;
+}
+
+/** Repeated cells on a path share one coverage buffer until a grid or membership changes. */
+export interface SharedCell {
+  fragment: PackedFragment;
+  group: GridMember[];
+  cell: SummaryCell;
+}
+
+export function memberCell(
+  cells: readonly SummaryCell[],
+  fragment: PackedFragment,
+  member: SummaryPeak,
+): number {
+  // Match the sorted sparse grid. Use the same origin-relative midpoint as construction.
+  const u = Math.floor((member.u - fragment.u + member.spanU / 2) / WIDTH) * WIDTH;
+  const v = Math.floor((member.v - fragment.v + member.spanV / 2) / WIDTH) * WIDTH;
+  let lo = 0;
+  let hi = cells.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const cell = cells[mid]!;
+    if (cell.v < v || (cell.v === v && cell.u < u)) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
 }
 
 export function checkGridBox(box: Box, parent?: Box): void {
@@ -107,7 +135,6 @@ interface CellDraft extends Box {
 
 function coverage(fragment: PackedFragment, group: GridMember[]): Float64Array<ArrayBuffer> {
   const runs: number[] = [];
-  group.sort((a, b) => a.peak.v - b.peak.v || a.peak.u - b.peak.u);
   for (let i = 0; i < group.length;) {
     const { u, v, spanU, spanV } = group[i]!.peak;
     let count = 1;
@@ -138,11 +165,15 @@ function support(fragment: PackedFragment, draft: CellDraft): Support {
   let minV = fragment.v + v;
   let maxU = minU + spanU;
   let maxV = minV + spanV;
+  // A block cannot grow above its own members. A tall neighbor or a port
+  // on the owning primary must not widen every block page in isometric view.
+  let maxHeightZ = 0;
   for (const { peak } of group) {
     minU = Math.min(minU, peak.u);
     minV = Math.min(minV, peak.v);
     maxU = Math.max(maxU, peak.u + peak.spanU);
     maxV = Math.max(maxV, peak.v + peak.spanV);
+    maxHeightZ = Math.max(maxHeightZ, peak.heightEnvelope);
   }
   return {
     u,
@@ -151,7 +182,7 @@ function support(fragment: PackedFragment, draft: CellDraft): Support {
     spanV,
     occupiedArea,
     density: occupiedArea / (spanU * spanV),
-    bounds: { minU, minV, minZ: 0, maxU, maxV, maxHeightZ: fragment.bounds.maxHeightZ },
+    bounds: { minU, minV, minZ: 0, maxU, maxV, maxHeightZ },
     runs: coverage(fragment, group),
   };
 }
@@ -193,6 +224,7 @@ export function buildGrid(
   fragment: PackedFragment,
   members: readonly GridMember[],
   peak: SummaryPeak | null,
+  shared: Map<GridMember, SharedCell>,
 ): { groups: GridMember[][]; cells: SummaryCell[] } {
   const drafts = new Map<number, CellDraft>();
   const columns = Math.ceil(fragment.spanU / WIDTH);
@@ -236,11 +268,30 @@ export function buildGrid(
   const groups: GridMember[][] = [];
   const cells: SummaryCell[] = [];
   for (const draft of [...drafts.values()].sort((a, b) => a.v - b.v || a.u - b.u)) {
-    for (const member of draft.group) {
-      member.cell = cells.length;
+    const group = draft.group;
+    group.sort((a, b) => a.peak.v - b.peak.v || a.peak.u - b.peak.u);
+    const first = group[0];
+    const match = first && shared.get(first);
+    if (
+      match &&
+      match.fragment === fragment &&
+      match.cell.occupiedArea === draft.occupiedArea &&
+      match.group.length === group.length &&
+      match.group.every((member, i) => member === group[i])
+    ) {
+      groups.push(match.group);
+      const offset = group.findIndex((member) => member.peak === peak);
+      cells.push(
+        offset === match.cell.peakOffset ? match.cell : measureCell(match.cell, group, peak),
+      );
+    } else {
+      const cell = measureCell(support(fragment, draft), group, peak);
+      if (first) {
+        shared.set(first, { fragment, group, cell });
+      }
+      groups.push(group);
+      cells.push(cell);
     }
-    groups.push(draft.group);
-    cells.push(measureCell(support(fragment, draft), draft.group, peak));
   }
   return { groups, cells };
 }

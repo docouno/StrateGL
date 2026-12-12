@@ -52,3 +52,11 @@ it('defaults invalid and repeated fields independently and keeps the explicit em
   expect(empty.debug).toEqual({ footprint: false, ports: false, origin: false });
   expect(serializeSettings(empty)).toBe('?debug=none');
 });
+
+it.each(['spatial-summaries', 'lod-regions', 'lod-uneven', 'lod-deep', 'lod-flat-100k'])(
+  'round trips the LOD preset %s',
+  (scene) => {
+    const query = '?scene=' + scene + '&mode=plan&motion=reduce';
+    expect(serializeSettings(parseSettings(query))).toBe(query);
+  },
+);

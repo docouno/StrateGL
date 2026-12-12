@@ -12,7 +12,7 @@ test('resolves peaks after a temporary owner edits the scene during mount', asyn
     document.body.append(other);
     const engine = mount({
       scene,
-      summaryRegions: ['A', 'B'],
+      lod: { maxInstances: 48_000 },
       viewMode: 'plan',
       interaction: {
         get defaultSelection() {
@@ -25,7 +25,7 @@ test('resolves peaks after a temporary owner edits the scene during mount', asyn
       },
     });
     const { minU, maxU, minV, maxV } = engine.interaction.getTarget('n0')!.bounds;
-    engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 5 }, 0);
+    engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 0.5 }, 0);
   }, summaryGraph());
   await rendered(page);
   await page.mouse.move(320, 210);
@@ -36,29 +36,35 @@ for (const mode of ['plan', 'isometric'] as const) {
   test(`keeps both sides of the region hysteresis band resident in ${mode}`, async ({ page }) => {
     await summaryPage(page, { mode });
     await page.evaluate(() => window.runtimeLab.resetTrace());
-    for (const [extent, visible] of [
-      [68.99, 2],
-      [69, 13],
-      [58.65, 13],
-      [58.64, 2],
-      [108, 13],
-      [45, 2],
-    ] as const) {
-      await showPitch(page, extent / 9);
+    const steps = [
+      [0.2, 1, 'summary'],
+      [0.5, 2, 'summary'],
+      [6 / 9, 3, 'summary'],
+      [2.99, 3, 'summary'],
+      [3, 36, 'coarse'],
+      [2.55, 36, 'coarse'],
+      [2.549, 3, 'summary'],
+      [5, 36, 'coarse'],
+      [9.99, 36, 'coarse'],
+      [10, 36, 'full'],
+      [8, 36, 'full'],
+      [7.999, 36, 'coarse'],
+      [11.25, 36, 'full'],
+      [5.1 / 9, 3, 'summary'],
+      [5.09 / 9, 2, 'summary'],
+    ] as const;
+    for (const [pitch, visible, detail] of steps) {
+      await showPitch(page, pitch);
       const { stats, submitted } = await page.evaluate(() => {
-        const { engine, trace } = window.runtimeLab;
-        return {
-          stats: engine.getStats(),
-          submitted: trace.indexed.splice(0).reduce((sum, draw) => sum + draw.instances, 0),
-        };
+        const { engine, submissions } = window.runtimeLab;
+        return { stats: engine.getStats(), submitted: submissions.at(-1)!.instances };
       });
-      // One base under each promoted object in plan. In isometric mode,
-      // inactive slots vanish from the draw and full nodes use three boxes.
-      const expected = mode === 'plan' ? (visible === 2 ? 38 : 37) : extent === 108 ? 60 : 36;
-      expect(submitted).toBe(expected);
-      expect(stats, 'child extent ' + extent).toMatchObject({
+      expect(stats, 'CSS pitch ' + pitch).toMatchObject({
         visibleInstances: visible,
-        detail: extent === 108 ? 'full' : 'coarse',
+        submittedInstances: submitted,
+        deferredExpansions: 0,
+        requiredInstances: null,
+        detail,
         chunkUploads: 0,
       });
     }
@@ -74,12 +80,19 @@ for (const mode of ['plan', 'isometric'] as const) {
         draws: trace.resolves,
       };
     });
-    expect(proof).toEqual({ stable: true, idle: true, writes: 0, reads: 6, draws: 6 });
+    expect(proof).toEqual({
+      stable: true,
+      idle: true,
+      writes: 0,
+      reads: steps.length,
+      draws: steps.length,
+    });
   });
 }
 
 test('replaces the promoted node, hover, focus and pixels in the same frame', async ({ page }) => {
-  await summaryPage(page);
+  // Enough room for A and B including either focus outline, not for A's children.
+  await summaryPage(page, { pitch: 5, maxInstances: 50 });
   await page.getByRole('application').focus();
   const point = await page.evaluate(() => {
     window.runtimeLab.engine.interaction.setFocus('n0');
@@ -192,7 +205,7 @@ test('withholds hidden controlled overlays and proposes the stationary pointer t
     }),
   );
   expect(await pixels()).not.toEqual(detail);
-  await showPitch(page, 5, 'n3');
+  await showPitch(page, 0.5, 'n3');
   expect(await pixels()).toEqual(overview);
   expect(
     await page.evaluate(() => {
@@ -224,7 +237,7 @@ test('recovers the last successful region choice and latest height after a rejec
   page,
 }) => {
   await summaryPage(page, { pitch: 12 });
-  await showPitch(page, 7);
+  await showPitch(page, 2.8);
   const failed = await page.evaluate(async () => {
     const { gl, canvas, engine, ticks } = window.runtimeLab;
     const { interaction } = engine;
@@ -246,10 +259,10 @@ test('recovers the last successful region choice and latest height after a rejec
         ext.loseContext();
       },
     });
-    window.summaryLab.pose(5);
+    window.summaryLab.pose(2);
     await lost;
     engine.patchAttribute('n0', 'metric', 0);
-    window.summaryLab.pose(7);
+    window.summaryLab.pose(2.8);
     await ticks(2);
     const result = {
       before,
@@ -262,7 +275,7 @@ test('recovers the last successful region choice and latest height after a rejec
     return result;
   });
   expect(failed).toMatchObject({
-    stats: { state: 'lost', frameId: failed.before, visibleInstances: 13 },
+    stats: { state: 'lost', frameId: failed.before, visibleInstances: 36 },
     focus: 'n3',
     changes: 1,
   });
@@ -270,7 +283,7 @@ test('recovers the last successful region choice and latest height after a rejec
   expect(await page.evaluate(() => window.runtimeLab.engine.getStats())).toMatchObject({
     frameId: failed.before + 1,
     state: 'ready',
-    visibleInstances: 13,
+    visibleInstances: 36,
   });
   expect(
     await page.evaluate(() => {
@@ -278,7 +291,7 @@ test('recovers the last successful region choice and latest height after a rejec
       return window.runtimeLab.area(x - 5, y - 5, 10, 10);
     }),
   ).toEqual(failed.outline);
-  await showPitch(page, 5);
+  await showPitch(page, 0.5);
   const { x, y } = await page.evaluate(() => window.summaryLab.point('n9'));
   await page.mouse.click(x, y);
   expect(await page.evaluate(() => window.summaryLab.events.selection.at(-1))).toMatchObject({
@@ -298,9 +311,25 @@ test('picks the exposed top and side of a block above a culled source chunk', as
   await page.evaluate((mean) => {
     const { scene, layout, mount, host } = window.runtimeLab;
     const input = scene(0, 3);
+    // Empty fields under each camera make the complete replacement exceed the
+    // budget even at the close zoom needed to distinguish a side from a top.
+    const empty = Array.from({ length: 32 }, (_, i) => ({
+      fragmentId: 'field' + i,
+      logicalContainerId: 'empty' + i,
+      spatialHostId: 'root',
+      role: 'primary' as const,
+      u: (i < 16 ? -2 : 12) + (i % 4),
+      v: (i < 16 ? -15 : 4) + Math.floor((i % 16) / 4),
+      spanU: 1,
+      spanV: 1,
+    }));
     const snapshot = layout.packScene({
       ...input,
-      fragments: [{ ...input.fragments[0]!, u: 14, spanU: 8 }],
+      containers: [
+        ...input.containers,
+        ...empty.map((f) => ({ id: f.logicalContainerId, parentId: 'root' })),
+      ],
+      fragments: [{ ...input.fragments[0]!, u: -10, v: -24, spanU: 32, spanV: 40 }, ...empty],
       nodes: input.nodes.map((node) => ({ ...node, attributes: { metric: 1 } })),
       placements: input.placements.map((p, i) => ({
         ...p,
@@ -311,7 +340,7 @@ test('picks the exposed top and side of a block above a culled source chunk', as
     });
     const engine = mount({
       scene: snapshot,
-      summaryRegions: ['root'],
+      lod: { maxInstances: 48 },
       viewMode: 'isometric',
       interaction: {
         onSelectionChange: ({ hit }) => {
@@ -405,22 +434,24 @@ test('picks the exposed top and side of a block above a culled source chunk', as
   });
 });
 
-test('captures region IDs once before resolving the replacement recipes', async ({ page }) => {
+test('captures the instance limit once before resolving the replacement recipes', async ({
+  page,
+}) => {
   await summaryPage(page, { center: 'n0' });
   const proof = await page.evaluate(() => {
     const { engine } = window.runtimeLab;
     const { scene, point } = window.summaryLab;
-    const summaryRegions = ['A', 'B'];
+    const lod = { maxInstances: 48_000 };
     let reads = 0;
-    Object.defineProperty(summaryRegions, 0, {
+    Object.defineProperty(lod, 'maxInstances', {
       get() {
         reads++;
         engine.patchAttribute('n0', 'metric', 0);
-        return 'A';
+        return 64_000;
       },
     });
     const { frameId } = engine.getStats();
-    engine.setScene(scene, { summaryRegions });
+    engine.setScene(scene, { lod });
     return { reads, frameId, next: point('n9'), repeat: engine.patchAttribute('n0', 'metric', 0) };
   });
   expect(proof).toMatchObject({ reads: 1, repeat: null });
@@ -432,23 +463,23 @@ test('captures region IDs once before resolving the replacement recipes', async 
   await expect.poll(hover).toBe('n9');
 });
 
-for (const option of ['summaryRegions', 'containerAccents'] as const) {
+for (const option of ['lod', 'containerAccents'] as const) {
   test(`keeps the active scene if ${option} detaches the replacement`, async ({ page }) => {
     await summaryPage(page, { center: 'n9' });
     const proof = await page.evaluate((option) => {
       const { engine } = window.runtimeLab;
       const { scene } = window.summaryLab;
       const next = structuredClone(scene);
-      const summaryRegions = ['A', 'B'];
+      const lod = { maxInstances: 48_000 };
       function detach() {
         const { buffer } = next.edgeSpans.offsets;
         structuredClone(buffer, { transfer: [buffer] });
       }
-      if (option === 'summaryRegions') {
-        Object.defineProperty(summaryRegions, 0, {
+      if (option === 'lod') {
+        Object.defineProperty(lod, 'maxInstances', {
           get() {
             detach();
-            return 'A';
+            return 64_000;
           },
         });
       }
@@ -462,7 +493,7 @@ for (const option of ['summaryRegions', 'containerAccents'] as const) {
       }
       let rejected = false;
       try {
-        engine.setScene(next, { summaryRegions, containerAccents: new Accents() });
+        engine.setScene(next, { lod, containerAccents: new Accents() });
       } catch (error) {
         rejected = error instanceof RangeError;
       }
@@ -484,47 +515,43 @@ for (const option of ['summaryRegions', 'containerAccents'] as const) {
   });
 }
 
-test('validates replacement options atomically and reuses a copied list across pack changes', async ({
+test('validates replacement options atomically and reuses a copied budget across pack changes', async ({
   page,
 }) => {
   await summaryPage(page, { pitch: 12 });
   await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('n3'));
-  await showPitch(page, 5);
+  await showPitch(page, 0.5);
   const proof = await page.evaluate(() => {
     const { engine } = window.runtimeLab;
     const { scene } = window.summaryLab;
-    const inherited = new Array<string>(1);
-    Object.setPrototypeOf(inherited, ['A']);
     const invalid = [
       null,
-      new Array<string>(2),
-      inherited,
-      ['A', 'A'],
-      ['A', 'A2'],
-      ['n0'],
-      ['unknown'],
+      {},
+      ...[0, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '12'].map((maxInstances) => ({
+        maxInstances,
+      })),
     ];
-    return invalid.map((list) => {
+    return invalid.map((lod) => {
       try {
-        engine.setScene(scene, { summaryRegions: list as string[] });
+        engine.setScene(scene, { lod: lod as { maxInstances: number } });
         return false;
       } catch {
         return true;
       }
     });
   });
-  expect(proof).toEqual([true, true, true, true, true, true, true]);
+  expect(proof).toEqual(Array(9).fill(true));
   await rendered(
     page,
     await page.evaluate(() => {
       const { engine, api } = window.runtimeLab;
       const { frameId } = engine.getStats();
-      const summaryRegions = ['B', 'A'];
+      const lod = { maxInstances: 48_000 };
       engine.setScene(window.summaryLab.scene, {
-        summaryRegions,
+        lod,
         containerAccents: new Map([['A1', '#00ff00']]),
       });
-      summaryRegions.length = 0;
+      lod.maxInstances = 1;
       engine.setWorldPack(api.Prisms);
       engine.setTheme('light', true);
       return frameId;
@@ -533,7 +560,7 @@ test('validates replacement options atomically and reuses a copied list across p
   expect(await page.evaluate(() => window.runtimeLab.engine.getStats().visibleInstances)).toBe(2);
   await showPitch(page, 12);
   expect(await page.evaluate(() => window.runtimeLab.engine.interaction.focusedId)).toBe('n3');
-  await showPitch(page, 5);
+  await showPitch(page, 0.5);
   await rendered(
     page,
     await page.evaluate(() => {

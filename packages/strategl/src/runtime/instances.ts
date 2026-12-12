@@ -3,7 +3,6 @@ import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { lower, upper } from '../viewport/geometry.js';
 import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
-import { overlapOrder } from './plan-order.js';
 import type { AssemblyRequest, CompiledWorldPack } from '../world/types.js';
 
 export const SCENE_BOX = 'runtime-box';
@@ -34,7 +33,6 @@ export interface InstanceEdit {
 export interface PlanRun {
   readonly id: string;
   order: number;
-  drawId: string;
 }
 
 export interface InstancePage {
@@ -164,7 +162,6 @@ export function volumeFor(
 
 interface PreparedRow extends Pick<ObjectEntry, 'record' | 'request' | 'u' | 'v' | 'z'> {
   rank: number;
-  fragment: number;
   recipe: AssemblyRender;
 }
 
@@ -199,7 +196,6 @@ export function prepareRows(
       const rank = kind === 'nodes' ? index : snapshot.nodes.length + index;
       return {
         rank,
-        fragment: col.fragmentIndex[row]!,
         recipe: resolveAssemblyRender(world, request),
         record,
         request,
@@ -212,52 +208,31 @@ export function prepareRows(
 }
 
 // Keep one permutation for volumes, decor, culling and patch addresses.
-// Disjoint members can move freely. An outside row may overlap either
-// another outside row or a member, so enforce both kinds of precedence.
+// Grid members never overlap. Preserve source order within each part.
+// For direct scenes only reorder already rank-sorted rows by their plan layer.
 export function groupRegionRows(
   rows: PreparedRow[],
-  chunk: Chunk,
   regions: Int32Array | undefined,
   plan: Uint32Array | undefined,
 ): Uint32Array | undefined {
   if (!regions && !plan?.length) {
     return;
   }
-  const owner = (i: number) => regions?.[rows[i]!.fragment] ?? -1;
-  let mixed = false;
+  const key = (i: number) => (regions ? regions[rows[i]!.rank]! : plan![i]!);
   let grouped = true;
-  let sorted = true;
-  let planSorted = true;
-  for (let i = 0; i < rows.length; i++) {
-    mixed ||= owner(i) < 0;
-    if (i) {
-      grouped &&= owner(i - 1) <= owner(i);
-      sorted &&= rows[i - 1]!.rank < rows[i]!.rank;
-      planSorted &&= !plan?.length || plan[i - 1]! <= plan[i]!;
+  for (let i = 1; i < rows.length; i++) {
+    if (!regions && rows[i - 1]!.rank > rows[i]!.rank) {
+      return;
     }
+    grouped &&= key(i - 1) <= key(i);
   }
-  if (grouped && (planSorted || !sorted)) {
-    return;
-  }
-  const order = new Uint32Array(rows.length);
-  const sweep = mixed && !grouped ? overlapOrder(rows.length, 2) : undefined;
-  for (let i = 0; i < order.length; i++) {
-    order[i] = i;
-    if (sweep) {
-      const { u, v, recipe } = rows[i]!;
-      const [width, depth] = recipe.footprint;
-      sweep.put(i, owner(i) < 0 ? 0 : 1, chunk.origin, u, v, width, depth);
+  if (!grouped) {
+    const order = new Uint32Array(rows.length);
+    for (let i = 0; i < order.length; i++) {
+      order[i] = i;
     }
+    return order.sort((a, b) => key(a) - key(b));
   }
-  const local = sweep?.resolve();
-  // Imported rows may have a different isometric order. Their plan
-  // layers are submitted separately, preserving the original volume ties.
-  return order.sort(
-    (a, b) =>
-      (local ? local[a]! - local[b]! : 0) ||
-      owner(a) - owner(b) ||
-      (sorted && plan?.length ? plan[a]! - plan[b]! : 0),
-  );
 }
 
 export function prepareInstances(
@@ -267,7 +242,7 @@ export function prepareInstances(
   prefix: string,
   byId: Map<string, ObjectEntry>,
   register: (id: string, descriptor: RenderChunk) => void,
-  regionByFragment: Int32Array | undefined,
+  regionByRank: Int32Array | undefined,
   order: Uint32Array | undefined,
   ordered: PlanRun[],
 ): InstancePage[] {
@@ -296,12 +271,12 @@ export function prepareInstances(
     return i;
   }
   for (let start = 0; start < rows.length;) {
-    const region = regionByFragment?.[rows[start]!.fragment] ?? -1;
+    const region = regionByRank?.[rows[start]!.rank] ?? -1;
     let end = start + 1;
     while (
       end < rows.length &&
       end - start < INSTANCE_PAGE_SIZE &&
-      (regionByFragment?.[rows[end]!.fragment] ?? -1) === region
+      (regionByRank?.[rows[end]!.rank] ?? -1) === region
     ) {
       end++;
     }
@@ -346,7 +321,6 @@ export function prepareInstances(
         const run = {
           id: planPage.id,
           order: order?.[first] ?? rows[0]!.rank,
-          drawId: planPage.id,
         };
         plan.push(run);
         ordered.push(run);
@@ -400,6 +374,7 @@ export function diffPage(
   next: Page,
   representation: Representation,
   offset = 0,
+  batch = 0,
 ): void {
   const geometry = sameRange(page.geometry, offset * 6, next.geometry) ? undefined : next.geometry;
   const attributes = sameRange(page.attributes, offset * 4, next.attributes)
@@ -411,7 +386,7 @@ export function diffPage(
       page,
       representation,
       update: {
-        batch: 0,
+        batch,
         offset,
         ...(geometry && { geometry }),
         ...(attributes && { attributes }),

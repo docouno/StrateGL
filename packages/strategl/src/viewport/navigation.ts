@@ -15,7 +15,7 @@ interface PointerNavigation<Press> {
   zoomAt(xCss: number, yCss: number, factor: number): void;
   allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean;
   /** Capture the accepted point immediately after allowsPoint. */
-  startTap(): Press | null;
+  startTap(x: number, y: number): Press | null;
   checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(press: Press, x: number, y: number, toggle: boolean): void;
   hover(x: number, y: number, accepted: boolean): void;
@@ -162,7 +162,7 @@ export function attachNavigation<Press>(
     }
     const tap =
       pointer && contacts.length === 0 && (event.pointerType !== 'touch' || event.isPrimary)
-        ? pointer.startTap()
+        ? pointer.startTap(x, y)
         : null;
     surface.setPointerCapture(event.pointerId);
     // Keep native text selection and drag-and-drop from taking over this pan.

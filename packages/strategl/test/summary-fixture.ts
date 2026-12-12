@@ -1,4 +1,27 @@
 import type { LayoutGraph } from '../src/layout.js';
+import type { SummaryRegion, SummaryShape } from '../src/layout/summary.js';
+
+/** Send only the overview, keeping resident child links and source rows at the producer. */
+export function regionShape(part: SummaryRegion): SummaryShape {
+  return {
+    count: part.count,
+    occupiedArea: part.occupiedArea,
+    density: part.density,
+    heightSum: part.heightSum,
+    meanHeight: part.meanHeight,
+    peak: part.peak,
+    bounds: part.bounds,
+    id: part.id,
+    fragment: part.fragment,
+    fragmentIndex: part.fragmentIndex,
+    kind: part.kind,
+    level: part.level,
+    tileU: part.tileU,
+    tileV: part.tileV,
+    extent: part.extent,
+    cells: part.cells,
+  };
+}
 
 export function summaryGraph(): LayoutGraph {
   return {

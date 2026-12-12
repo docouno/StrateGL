@@ -2,7 +2,7 @@ import { check, isAttachedArrayBuffer, typedArrayBuffer } from '../../src/guards
 import { pick } from '../../src/interaction/pick.js';
 import type { PackedFragment, SceneSnapshot, SpatialIndex } from '../../src/layout.js';
 import type { OverviewIndex } from '../../src/layout/overview-index.js';
-import { RUN_STRIDE, type SummaryRegion } from '../../src/layout/summary.js';
+import { RUN_STRIDE, type SummaryShape } from '../../src/layout/summary.js';
 import type { ViewMode } from '../../src/viewport/geometry.js';
 import { compileWorldPack } from '../../src/world/compile.js';
 import { Prisms } from '../../src/world/prisms.js';
@@ -16,7 +16,7 @@ export interface Overview {
   id: 'overview';
   data: {
     ground: readonly PackedFragment[];
-    regions: readonly SummaryRegion[];
+    regions: readonly SummaryShape[];
     silhouettes: readonly (AssemblySilhouette | null)[];
     links: readonly ('A' | 'B')[];
   };

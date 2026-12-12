@@ -1,89 +1,159 @@
-import type { InteractionController } from '../interaction/controller.js';
-import {
-  getControllerTargetIndex,
-  regionForSlot,
-  type TargetView,
-} from '../interaction/target-index.js';
-import type { ViewportCamera } from '../viewport/camera.js';
-import type { SceneBinding } from './scene.js';
+import type { PickOverview } from '../interaction/pick.js';
+import type { TargetIndex, TargetView } from '../interaction/target-index.js';
+import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
+import type { CameraView } from '../viewport/camera.js';
+import type { AssemblyDetail } from '../world/types.js';
+import type { Selection } from './selector.js';
+import type { Overview } from './summary-pages.js';
+import { contains, visibleRank } from './visibility.js';
 
-export const NO_REGIONS: Uint8Array = /* @__PURE__ */ new Uint8Array();
+export type FrameDetail = AssemblyDetail | 'empty' | 'summary' | 'mixed';
 
-type Overview = NonNullable<SceneBinding['overview']>;
-
-export interface RegionView extends Overview {
+export interface RegionView extends PickOverview {
   readonly targets: TargetView;
-  readonly expanded: Uint8Array;
+  readonly visibleInstances: number;
+  readonly detail: FrameDetail;
+  readonly detailChanged: boolean;
 }
 
-const OPEN = 69;
-const CLOSE = 58.65;
-
-/** Only a successful draw may supply the previous state for hysteresis. */
-export function chooseRegions(
-  overview: Overview | undefined,
-  controller: InteractionController,
-  camera: Pick<ViewportCamera, 'cellPitchCss'>,
-  previous?: RegionView,
-): RegionView | undefined {
-  if (!overview) {
-    return undefined;
-  }
-  const { regions, regionByFragment } = overview.model;
-  let expanded: Uint8Array | undefined;
-  for (let i = 0; i < regions.length; i++) {
-    const region = regions[i]!;
-    const wasOpen = previous?.expanded[i];
-    const open = Number(camera.cellPitchCss(region.extent) >= (wasOpen ? CLOSE : OPEN));
-    if (
-      open !== wasOpen ||
-      (!open && previous?.targets.peak(region.id) !== (region.peak?.id ?? null))
-    ) {
-      expanded ??= previous?.expanded.slice() ?? new Uint8Array(regions.length);
-      expanded[i] = open;
-    }
-  }
-  if (!expanded) {
-    return previous && previous.model !== overview.model ? { ...previous, ...overview } : previous;
-  }
-
-  const targets = targetView(
-    controller,
-    expanded,
-    regionByFragment,
-    regions.map((r) => r.id),
-    regions.map((r) => r.peak?.id ?? null),
-  );
-  return { ...overview, expanded, targets };
-}
-
-function targetView(
-  controller: InteractionController,
-  expanded: Uint8Array,
-  regionByFragment: Int32Array,
-  ids: string[],
-  peaks: (string | null)[],
-): TargetView {
-  // Capture identity separately from mutable heights. An unpresented patch
-  // must not change the keyboard tree or resurrect a previously hidden ID.
-  const index = getControllerTargetIndex(controller)!;
-  function regionOf(id: string): number {
-    const slot = index.slots.get(id);
-    return slot === undefined ? -1 : regionForSlot(index, regionByFragment, slot);
-  }
+function targetBuffer(index: TargetIndex) {
+  const slots: number[] = [];
+  const parents = new Int32Array(index.slots.size).fill(-2);
   return {
-    regionByFragment,
-    visible(id) {
-      const i = regionOf(id);
-      return i < 0 ? index.slots.has(id) : !!expanded[i] || ids[i] === id || peaks[i] === id;
+    slots,
+    unsupported: false,
+    visible(id: string) {
+      const slot = index.slots.get(id);
+      return slot !== undefined && parents[slot] !== -2;
     },
-    peak(id) {
-      const i = regionOf(id);
-      return i >= 0 && !expanded[i] && ids[i] === id ? peaks[i] : undefined;
+    parent(slot: number) {
+      return parents[slot]!;
     },
-    collapsedAncestor(id) {
-      const i = regionOf(id);
-      return i >= 0 && !expanded[i] && ids[i] !== id ? ids[i] : undefined;
+    reset(unsupported: boolean) {
+      for (const slot of slots) {
+        parents[slot] = -2;
+      }
+      slots.length = 0;
+      this.unsupported = unsupported;
+    },
+    add(slot: number, parent: number) {
+      slots.push(slot);
+      parents[slot] = parent;
+    },
+    matches(other: TargetView) {
+      if (other.unsupported !== this.unsupported || slots.length !== other.slots.length) {
+        return false;
+      }
+      for (const slot of slots) {
+        if (other.parent(slot) !== parents[slot]) {
+          return false;
+        }
+      }
+      return true;
+    },
+  };
+}
+
+/** Targets and geometry have separate lifetimes. A change of detail can keep
+ * every keyboard address and parent, even when the hit silhouettes change. */
+export function createRegionView(index: TargetIndex, overview: Overview) {
+  const { regions } = overview.model;
+  const { containerCount, snapshot } = index;
+  const first = targetBuffer(index);
+  const second = targetBuffer(index);
+  function buffer() {
+    const owners = new Int32Array(index.entityRows.length).fill(-1);
+    const ranks: number[] = [];
+    const detailChunks = new Uint8Array(snapshot.chunks.length);
+    return {
+      ...overview,
+      level: new Uint8Array() as Uint8Array,
+      targets: first as TargetView,
+      visibleInstances: 0,
+      detail: 'empty' as FrameDetail,
+      detailChanged: false,
+      detailChunks,
+      ownerAt(rank: number) {
+        return owners[rank]!;
+      },
+      detailAt(rank: number) {
+        const part = owners[rank]!;
+        return part < 0 ? undefined : this.level[part] === FULL ? 'full' : 'coarse';
+      },
+      clear() {
+        for (const rank of ranks) {
+          owners[rank] = -1;
+          detailChunks[index.entityChunks[rank]!] = 0;
+        }
+        ranks.length = 0;
+      },
+      add(rank: number, part: number) {
+        owners[rank] = part;
+        ranks.push(rank);
+        if (this.level[part] !== SUMMARY) {
+          detailChunks[index.entityChunks[rank]!] = 1;
+        }
+      },
+    } satisfies RegionView & { clear(): void; add(rank: number, part: number): void };
+  }
+  const front = buffer();
+  const back = buffer();
+  return {
+    prepare(
+      camera: CameraView,
+      selection: Pick<Selection, 'level' | 'active' | 'requiredInstances'>,
+      previous?: RegionView,
+    ): RegionView {
+      const view = previous === front ? back : front;
+      const targets = previous?.targets === first ? second : first;
+      targets.reset(selection.requiredInstances !== null);
+      view.clear();
+      view.level = selection.level;
+      let count = 0;
+      let mask = 0;
+      view.detailChanged = false;
+      for (const part of selection.active) {
+        const region = regions[part]!;
+        view.detailChanged ||= previous?.level[part] !== selection.level[part];
+        const owner = index.slots.get(region.id)!;
+        if (region.kind === 'primary') {
+          const parentId = snapshot.containers[owner]!.parentId;
+          targets.add(owner, parentId === null ? -1 : index.slots.get(parentId)!);
+        }
+        const level = view.level[part]!;
+        if (level === SUMMARY) {
+          mask |= 1;
+          const rank = region.peak?.rank;
+          if (rank !== undefined && visibleRank(index, camera, rank)) {
+            targets.add(containerCount + rank, owner);
+            view.add(rank, part);
+            count++;
+          }
+        } else if (level === COARSE || level === FULL) {
+          mask |= level === COARSE ? 2 : 4;
+          const whole = contains(camera, region.bounds);
+          for (const rank of region.rows) {
+            if (whole || visibleRank(index, camera, rank)) {
+              targets.add(containerCount + rank, owner);
+              view.add(rank, part);
+              count++;
+            }
+          }
+        }
+      }
+      view.visibleInstances = count;
+      view.detail =
+        mask === 0
+          ? 'empty'
+          : mask === 1
+            ? 'summary'
+            : mask === 2
+              ? 'coarse'
+              : mask === 4
+                ? 'full'
+                : 'mixed';
+      view.targets = previous && targets.matches(previous.targets) ? previous.targets : targets;
+      return view;
     },
   };
 }

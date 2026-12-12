@@ -3,7 +3,7 @@ import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
 import type { Point } from '../layout/model.js';
 import type { SummaryModel } from '../layout/summary.js';
-import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
+import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { CompiledWorldPack, WorldFieldStyle } from '../world/types.js';
@@ -108,6 +108,14 @@ function groundRects(
     maxV: Math.min(rect.maxV, boundary(origin.v, chunk.cellV + 1)),
   };
   return { rect, clip };
+}
+
+export function groundBounds(
+  snapshot: SceneSnapshot,
+  chunk: Chunk,
+  fragment: PackedFragment,
+): Bounds {
+  return { ...groundRects(snapshot.origin, chunk, fragment).clip, minZ: 0, maxHeightZ: 0 };
 }
 
 export function appendFragmentPerimeter(
@@ -231,18 +239,10 @@ export function groundRanges(
   if (!model) {
     return [{ region: -1, rows: undefined }];
   }
-  const groups = new Map<number, number[]>();
-  chunk.ground.fragmentIndex.forEach((fragment, row) => {
-    const owner = model.regionByFragment[fragment]!;
-    const region = owner < 0 || model.regions[owner]!.fragmentIndex === fragment ? -1 : owner;
-    let group = groups.get(region);
-    if (!group) {
-      group = [];
-      groups.set(region, group);
-    }
-    group.push(row);
-  });
-  return Array.from(groups, ([region, rows]) => ({ region, rows }));
+  return Array.from(chunk.ground.fragmentIndex, (fragment, row) => ({
+    region: model.regionByFragment[fragment]!,
+    rows: [row],
+  }));
 }
 
 /** Shared Pass 1 geometry for both projections and all object detail levels. */

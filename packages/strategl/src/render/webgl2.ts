@@ -44,6 +44,10 @@ export interface WebGL2Backend extends RenderBackend {
 
 export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
+  /** Main view only, committed with the last successful draw. */
+  readonly submittedInstances: number;
+  /** Price a resident chunk with its overlay before submitting the frame. */
+  instanceCount(id: ResourceId, frame: RenderFrame): number;
   batchSceneChunks(update: () => void): void;
   /** Install a fresh engine-owned registration after the complete scene passed preflight. */
   installSceneChunk(id: ResourceId, chunk: ChunkData, overlay?: RenderOverlay): void;
@@ -148,6 +152,7 @@ function createBackend(
   let chunkUploads = 0;
   let previewChunkUploads = 0;
   let attributeUploadBytes = 0;
+  let submittedInstances = 0;
   let maxWidth = 0;
   let maxHeight = 0;
   const templates = new Map<ResourceId, TemplateData>();
@@ -389,6 +394,12 @@ function createBackend(
     get contextLost() {
       return context.isContextLost();
     },
+    get submittedInstances() {
+      return submittedInstances;
+    },
+    instanceCount(id, frame) {
+      return state === 'ready' ? renderer!.instanceCount(id, frame.palette) : 0;
+    },
     resizeDrawingBuffer(widthPx, heightPx, out) {
       const width = Math.min(maxWidth, widthPx);
       const height = Math.min(maxHeight, heightPx);
@@ -625,10 +636,11 @@ function createBackend(
       }
     }
     try {
-      active.draw(frame, chunks, transition);
+      const submitted = active.draw(frame, chunks, transition);
       if (renderer !== active || context.isContextLost()) {
         return false;
       }
+      submittedInstances = submitted;
       chunkUploads = pendingChunkUploads;
       previewChunkUploads = pendingPreviewUploads;
       attributeUploadBytes = active.attributeUploadBytes;

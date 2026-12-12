@@ -10,7 +10,7 @@ import {
 import { buildOverviewIndex } from '../../src/layout/overview-index.js';
 import { buildSummaries } from '../../src/layout/summary.js';
 import { coarseSilhouette, resolveAssemblyRender } from '../../src/world/compile.js';
-import { summaryGraph } from '../summary-fixture.js';
+import { regionShape, summaryGraph } from '../summary-fixture.js';
 import {
   buffers,
   builds,
@@ -32,7 +32,7 @@ import {
 const { scene } = layoutGraph(summaryGraph());
 const source = packScene(scene, { geometryRevision });
 const retained = getTransferList(source);
-const links = ['A', 'B'] as const;
+const links = ['B', 'A'] as const;
 
 function shape({ chunk, kind, row }: RowAddress) {
   check(kind === 'nodes', 'Unexpected landmark');
@@ -50,7 +50,10 @@ function shape({ chunk, kind, row }: RowAddress) {
 }
 
 function overview(): Overview {
-  const { regions } = buildSummaries(source, links, (address) => shape(address).actualHeight);
+  const model = buildSummaries(source, (address) => shape(address).actualHeight);
+  const root = model.regions[model.root]!;
+  // Send exactly the frontier after expanding the root once.
+  const regions = root.children.map((index) => regionShape(model.regions[index]!));
   const ground = source.fragments.filter((f) => ['R', ...links].includes(f.logicalContainerId));
   const silhouettes = regions.map(({ peak }) => peak && coarseSilhouette(shape(peak.address)));
   return {
@@ -156,6 +159,8 @@ self.onmessage = ({ data: request }: MessageEvent<Request>) => {
   const confirmation = { id, detached: transfer.length, builds: builds() };
   // Measure the full control separately after the last request.
   const control =
-    id === 'B' ? measureBuffers({ data: source, index: buildSpatialIndex(source) }) : undefined;
+    id === links.at(-1)
+      ? measureBuffers({ data: source, index: buildSpatialIndex(source) })
+      : undefined;
   self.postMessage({ ...confirmation, control });
 };

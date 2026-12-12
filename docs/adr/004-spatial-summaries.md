@@ -2,7 +2,7 @@
 
 **Recommended for M1** · [Issue #10](https://github.com/docouno/StrateGL/issues/10) · 12 December 2026
 
-Use **instanced massing blocks** in both projections and **one pooled full-viewport color target** for a short linear cross-fade. Start at **69 CSS pixels** across the longer footprint axis, collapse below **58.65** and budget **64,000 visible instances per endpoint**. These are starting values for this fixture. The opt-in experiment leaves the mounted engine's Full/Coarse policy in place.
+Use **instanced massing blocks** in both projections and **one pooled full-viewport color target** for a short linear cross-fade. Start at **69 CSS pixels** across the longer footprint axis, collapse below **58.65** and budget **64,000 visible instances per endpoint**. These are starting values for this fixture. The [mounted grid measurements](../spatial-summaries.md#grid-measurements) use the visible child extent or slot pitch and account for every main-view pass. The transition experiment remains separate.
 
 Compare the two formats in [Workbench](../workbench.md) at `/?spike=lod`. See [the measurements and reproduction steps](lod/evidence.md) for all 64 cases and [ADR 03](003-recursive-packing.md) for the corresponding layout study.
 

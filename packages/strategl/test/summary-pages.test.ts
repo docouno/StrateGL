@@ -1,0 +1,149 @@
+import { expect, it } from 'vitest';
+import { layoutGraph, packScene } from '../src/layout.js';
+import { buildSummaries } from '../src/layout/summary.js';
+import { summaryTemplates } from '../src/runtime/summary-pages.js';
+import { compileWorldPack } from '../src/world/compile.js';
+import { unitBoxTemplate } from '../src/world/geometry.js';
+import { Prisms } from '../src/world/prisms.js';
+import { blockPages } from './block-pages.js';
+
+it('preserves per-box winding, normals and material UVs in every repeated mesh', () => {
+  const box = unitBoxTemplate();
+  const flat = compileWorldPack(Prisms).templates.get('rectangle')!;
+  const templates = summaryTemplates();
+  expect(templates.size).toBe(6);
+  for (const [id, { vertices, indices }] of templates) {
+    const source = id.includes('plan') ? flat : box;
+    const copies = vertices.length / source.vertices.length;
+    expect(copies).toBe(Number(id.at(-1)));
+    expect(indices.length).toBe(copies * source.indices.length);
+    for (let i = 0; i < copies; i++) {
+      const expected = source.vertices.slice();
+      for (let j = 0; j < expected.length; j += 8) {
+        expected[j] = expected[j]! + i * 2;
+      }
+      const start = i * expected.length;
+      expect(vertices.subarray(start, start + expected.length)).toEqual(expected);
+      const first = i * source.indices.length;
+      expect(indices.subarray(first, first + source.indices.length)).toEqual(
+        source.indices.map((index) => index + start / 8),
+      );
+    }
+  }
+});
+
+it('matches every block to its source footprint after partial changes of height and winner', () => {
+  const origin = { u: 2 ** 50 + 3, v: -(2 ** 50) + 2 };
+  const { scene } = layoutGraph(
+    {
+      containers: [{ id: 'R', parentId: null }],
+      nodes: Array.from({ length: 271 }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'R',
+        heightEnvelope: 5,
+        footprint: i === 270 ? [3, 2] : [1, 1],
+      })),
+      edges: [],
+      landmarks: [],
+    },
+    { origin },
+  );
+  const snapshot = packScene(scene);
+  const model = buildSummaries(snapshot, () => 0);
+  const { scan, patch } = blockPages(model);
+  const heights = new Float64Array(scene.nodes.length);
+  const placements = new Map(scene.placements.map((p) => [p.entityId, p]));
+  const source = scene.nodes.map(({ id, footprint }, i) => {
+    const [w, h] = footprint!;
+    const { u, v } = placements.get(id)!;
+    const cell = [
+      Math.floor((u - origin.u + w / 2) / 8),
+      Math.floor((v - origin.v + h / 2) / 8),
+    ].join(',');
+    return { id, i, cell, key: [u, v, w, h].join(',') };
+  });
+
+  function verify() {
+    for (const [i, region] of model.regions.entries()) {
+      const members = source.filter(({ i: rank }) => {
+        const owner = model.regionByRank[rank]!;
+        return owner >= i && owner < region.end;
+      });
+      const peak = members.reduce((best, row) => {
+        const delta = heights[row.i]! - heights[best.i]!;
+        return delta > 0 || (delta === 0 && row.id < best.id) ? row : best;
+      });
+      for (const mode of ['plan', 'isometric'] as const) {
+        const expected = new Map<string, number>();
+        for (const row of members) {
+          const rest = members.filter((other) => other !== peak && other.cell === row.cell);
+          if (!rest.length || (mode === 'isometric' && row === peak)) {
+            continue;
+          }
+          const sum = rest.reduce((total, other) => total + heights[other.i]!, 0);
+          expected.set(row.key, mode === 'plan' ? 0 : sum / rest.length);
+        }
+        const actual = new Map<string, number>();
+        scan(i, mode, (u, v, w, h, height) => {
+          const key = [u, v, w, h].join(',');
+          if (actual.has(key)) {
+            throw new Error('Duplicate support at ' + key);
+          }
+          actual.set(key, height);
+        });
+        expect(actual).toEqual(expected);
+      }
+    }
+  }
+
+  verify();
+  for (const [rank, height] of [
+    [270, 2],
+    [1, 3.25],
+    [2, 4],
+    [20, 1.5],
+    [170, 5],
+    [170, 0],
+    [2, 0],
+    [1, 0],
+    [270, 0],
+  ] as const) {
+    heights[rank] = height;
+    patch('n' + rank, height);
+    verify();
+  }
+});
+
+it('keeps off-pitch rows separate and omits the base under an isolated peak', () => {
+  const { scene } = layoutGraph({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: 7 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      heightEnvelope: 2,
+    })),
+    edges: [],
+    landmarks: [],
+  });
+  const snapshot = packScene({
+    ...scene,
+    fragments: [{ ...scene.fragments[0]!, spanU: 12 }],
+    placements: scene.placements.map((row, i) => ({ ...row, u: i === 6 ? 9 : i + 1, v: 1 })),
+  });
+  const model = buildSummaries(snapshot, ({ chunk, row }) =>
+    snapshot.chunks[chunk]!.nodes.entityIndex[row] === 6 ? 1 : 0,
+  );
+  const { scan, patch } = blockPages(model);
+  function positions(mode: 'plan' | 'isometric') {
+    const result: number[] = [];
+    const { instances } = scan(0, mode, (u) => result.push(u));
+    expect(instances).toBe(result.length);
+    return result;
+  }
+
+  expect(positions('plan')).toEqual([1, 2, 3, 4, 5, 6]);
+  expect(positions('isometric')).toEqual([1, 2, 3, 4, 5, 6]);
+  patch('n2', 2);
+  expect(positions('plan')).toEqual([1, 2, 3, 4, 5, 6, 9]);
+  expect(positions('isometric')).toEqual([1, 2, 4, 5, 6, 9]);
+});

@@ -13,6 +13,12 @@ interface BufferWrite {
   readonly bytes: number;
 }
 
+interface Submission {
+  calls: number;
+  triangles: number;
+  instances: number;
+}
+
 interface Trace {
   writes: BufferWrite[];
   createdBuffers: number;
@@ -36,6 +42,7 @@ interface RuntimeLab {
   readonly canvas: HTMLCanvasElement;
   readonly engine: Engine;
   readonly trace: Trace;
+  readonly submissions: Submission[];
   readonly frames: ReturnType<Engine['getStats']>[];
   readonly states: { event: string; stats: ReturnType<Engine['getStats']> }[];
   readonly faults: { noContext: boolean; noRendererInfo: boolean; failLink: boolean };
@@ -100,6 +107,7 @@ export async function runtimePage(page: Page): Promise<void> {
       requests: 0,
       rendererInfoQueries: 0,
     };
+    let submission: Submission = { calls: 0, triangles: 0, instances: 0 };
     let engine: Engine;
     let activeContext: WebGL2RenderingContext;
     let activeCanvas: HTMLCanvasElement;
@@ -189,12 +197,22 @@ export async function runtimePage(page: Page): Promise<void> {
           return next();
         });
       }
+      function record(mode: number, count: number, instances: number): void {
+        if (mode !== gl.TRIANGLES && mode !== gl.TRIANGLE_STRIP) {
+          throw new Error('Unexpected primitive in an instanced draw');
+        }
+        submission.instances += instances;
+        submission.triangles += instances * (mode === gl.TRIANGLES ? count / 3 : count - 2);
+        submission.calls++;
+      }
       wrap('drawElementsInstanced', (args, next) => {
+        record(args[0] as number, args[1] as number, args[4] as number);
         trace.draws++;
         trace.indexed.push({ count: args[1] as number, instances: args[4] as number });
         return next();
       });
       wrap('drawArraysInstanced', (args, next) => {
+        record(args[0] as number, args[2] as number, args[3] as number);
         trace.draws++;
         trace.instancedRows += args[3] as number;
         return next();
@@ -275,6 +293,7 @@ export async function runtimePage(page: Page): Promise<void> {
       faults,
       trace,
       frames: [],
+      submissions: [],
       states: [],
       get engine() {
         return engine;
@@ -305,9 +324,14 @@ export async function runtimePage(page: Page): Promise<void> {
               throw new Error('onFrame received a frame before its stats were published');
             }
             lab.frames.push(stats);
+            lab.submissions.push(submission);
+            submission = { calls: 0, triangles: 0, instances: 0 };
             options.onFrame?.(id);
           },
           onStateChange(state) {
+            if (state !== 'ready') {
+              submission = { calls: 0, triangles: 0, instances: 0 };
+            }
             lab.states.push({ event: state, stats: engine.getStats() });
             options.onStateChange?.(state);
           },

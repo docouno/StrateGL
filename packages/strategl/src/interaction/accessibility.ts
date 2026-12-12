@@ -3,6 +3,8 @@ import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
 import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
 import {
+  acceptsKeyboardInput,
+  awaitingFocus,
   subscribeAccessibility,
   type InteractionController,
   type InteractionTarget,
@@ -436,7 +438,11 @@ export function attachAccessibility(
     // A listener can install another scene and put the original snapshot
     // back before the next refresh. Traversal belongs to a specific index.
     const currentSnapshot = controller.snapshot;
-    if (currentSnapshot !== snapshot || getControllerTargetIndex(controller) !== index) {
+    if (
+      currentSnapshot !== snapshot ||
+      getControllerTargetIndex(controller) !== index ||
+      index?.view !== targets
+    ) {
       return buildFocusTraversal(targetIndexFor(currentSnapshot));
     }
     return (traversal ??= buildFocusTraversal(targetIndexFor(currentSnapshot)));
@@ -468,7 +474,7 @@ export function attachAccessibility(
       return null;
     }
     const targetIndex = targetIndexFor(currentSnapshot);
-    if (currentSnapshot === snapshot && currentView?.collapsedAncestor(targetId) === undefined) {
+    if (currentSnapshot === snapshot && currentView === undefined) {
       const totalTargets =
         targetIndex.containerCount + targetIndex.nodeCount + currentSnapshot.landmarks.length;
       const remainingBudget =
@@ -489,7 +495,7 @@ export function attachAccessibility(
     }
     // Default node/landmark select announcements never read hierarchy counts or sibling positions,
     // so skip focusTargetInfo() scanning on pointer-only clicks when no custom formatter is supplied.
-    if (!hasCustomFormatter && currentView?.collapsedAncestor(targetId) === undefined) {
+    if (!hasCustomFormatter && currentView === undefined) {
       const target = controller.getTarget(targetId);
       if (target === null) {
         return null;
@@ -636,16 +642,14 @@ export function attachAccessibility(
       return;
     }
     const intent = sceneChanged || viewChanged ? null : pending;
-    // Replacing summary regions on the same snapshot withdraws its view
-    // before publishing a different static partition for spatial traversal.
-    if (sceneChanged || (viewChanged && nextTargets === null)) {
+    // A compact traversal belongs to the shown hierarchy. Build one only
+    // on demand and share it across frames with the same accessible set.
+    if (sceneChanged || viewChanged) {
       snapshot = nextSnapshot;
       index = nextIndex;
       traversal = undefined;
       fallbackIndex = undefined;
       fallbackScanWork = 0;
-    }
-    if (sceneChanged || viewChanged) {
       // The lookup cache switches views before calling the host. A description
       // interrupted by sync() still owes the new view its own active slot.
       activeViewDirty ||= viewChanged;
@@ -807,6 +811,7 @@ export function attachAccessibility(
   function keydown(event: KeyboardEvent): void {
     if (
       !acceptsSurfaceKey(event, surface, view) ||
+      !acceptsKeyboardInput(controller) ||
       getControllerTargetIndex(controller)?.view === null
     ) {
       return;
@@ -868,11 +873,12 @@ export function attachAccessibility(
           }
         }
         break;
-      case 'Escape':
-        if (unmodified && (currentFocus !== null || controller.selection.length > 0)) {
+      case 'Escape': {
+        const clearFocus = currentFocus !== null || awaitingFocus(controller);
+        if (unmodified && (clearFocus || controller.selection.length > 0)) {
           event.preventDefault();
           if (!repeat) {
-            if (currentFocus !== null) {
+            if (clearFocus) {
               controller.setFocus(null, 'keyboard');
             } else {
               controller.clearSelection('keyboard');
@@ -880,6 +886,7 @@ export function attachAccessibility(
           }
         }
         break;
+      }
     }
   }
 

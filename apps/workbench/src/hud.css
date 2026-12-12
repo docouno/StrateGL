@@ -15,6 +15,7 @@
   font-variant-numeric: tabular-nums;
 }
 
+.perf-hud-budget,
 .perf-hud-metrics,
 .perf-hud-toggle {
   border: 1px solid #53606c;
@@ -22,7 +23,16 @@
   box-shadow: 0 2px 8px #03080c33;
 }
 
+.perf-hud-budget {
+  max-width: min(32ch, calc(100vw - 32px));
+  padding: 10px 14px;
+  color: #ffce99;
+  border-radius: 12px;
+}
+
 .perf-hud-metrics {
+  max-height: calc(100vh - 80px);
+  overflow: auto;
   padding: 14px 16px;
   border-radius: 12px;
 }

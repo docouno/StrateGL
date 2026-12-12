@@ -199,6 +199,9 @@ async function warmInitialization(engine: Engine, observe: Observe, record: Warm
       record.warmInitMs = at - start;
       record.chunkUploads = stats.chunkUploads;
       record.visibleInstances = stats.visibleInstances;
+      record.submittedInstances = stats.submittedInstances;
+      record.deferredExpansions = stats.deferredExpansions;
+      record.requiredInstances = stats.requiredInstances;
       requireCondition(
         snapshot.nodes.length === benchmarkProfile.nodes &&
           snapshot.edges.length === benchmarkProfile.edges &&
@@ -296,6 +299,9 @@ async function measureTrajectory(
           frameTimeMs: stats.frameTimeMs,
           cpuFramePrepMs: stats.cpuFramePrepMs,
           visibleInstances: stats.visibleInstances,
+          submittedInstances: stats.submittedInstances,
+          deferredExpansions: stats.deferredExpansions,
+          requiredInstances: stats.requiredInstances,
           chunkUploads: stats.chunkUploads,
           detail: stats.detail,
           mode: stats.viewMode,
@@ -426,6 +432,9 @@ export async function runBenchmark(context: BenchmarkContext): Promise<Benchmark
         warmInitMs: null,
         chunkUploads: 0,
         visibleInstances: 0,
+        submittedInstances: 0,
+        deferredExpansions: 0,
+        requiredInstances: null,
       };
       report.warmInit.push(record);
       snapshot = await warmInitialization(engine, observe, record);

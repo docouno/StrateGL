@@ -14,6 +14,7 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from 'strategl/layout';
+import { lodPresets } from './lod-presets.js';
 import type { ScenePreset } from './settings';
 
 function multiFootprint(): PlacedScene {
@@ -53,28 +54,9 @@ function multiFootprint(): PlacedScene {
 }
 
 export function buildPreset(scene: ScenePreset): PlacedScene {
-  if (scene === 'spatial-summaries') {
-    return layoutGraph({
-      containers: [
-        { id: 'R', parentId: null },
-        { id: 'A', parentId: 'R' },
-        { id: 'A1', parentId: 'A' },
-        { id: 'A2', parentId: 'A' },
-        { id: 'B', parentId: 'R' },
-      ],
-      nodes: Array.from({ length: 36 }, (_, i) => {
-        const tall = i === 0 || i === 9 || i === 12;
-        return {
-          id: 'n' + i,
-          containerId: i < 9 ? 'A1' : i < 12 ? 'A2' : 'B',
-          footprint: [1, 1] as const,
-          heightEnvelope: i === 0 ? 4 : tall ? 3 : 1,
-          attributes: { metric: tall ? 1 : 0 },
-        };
-      }),
-      landmarks: [],
-      edges: [],
-    }).scene;
+  const preset = lodPresets[scene];
+  if (preset) {
+    return layoutGraph(preset.graph()).scene;
   }
   if (scene === 'nested-graph') {
     const node = (id: string, containerId: string, width = 1): Node => ({
@@ -117,7 +99,8 @@ export function buildPreset(scene: ScenePreset): PlacedScene {
 
 export function preparePreset(scene: ScenePreset) {
   const placed = buildPreset(scene);
-  const options: SceneOptions = scene === 'spatial-summaries' ? { summaryRegions: ['A', 'B'] } : {};
+  const preset = lodPresets[scene];
+  const options: SceneOptions = preset ? { lod: { maxInstances: preset.maxInstances } } : {};
   return { placed, snapshot: packScene(placed), options };
 }
 

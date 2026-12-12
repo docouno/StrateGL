@@ -234,6 +234,31 @@ function prepareColor(color: SrgbColor | RenderPaletteRole): SrgbColor | RenderP
   return typeof color === 'string' ? color : premultiply(color);
 }
 
+// Converting the palette to linear RGB preserves alpha. Use the same rule
+// for the frame being priced and the converted palette used by the pass.
+function colorFor(color: SrgbColor | RenderPaletteRole, palette?: RenderPalette): SrgbColor {
+  if (typeof color !== 'string') {
+    return color;
+  }
+  return palette ? (palette[color] ?? TRANSPARENT) : WHITE;
+}
+
+function lineColor(mesh: LineMesh, palette?: RenderPalette): SrgbColor | null {
+  const color = colorFor(mesh.linearColor, palette);
+  return mesh.count === 0 || color[3] === 0 ? null : color;
+}
+
+function lineInstances(lines: readonly LineMesh[], palette?: RenderPalette): number {
+  let count = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const mesh = lines[i]!;
+    if (lineColor(mesh, palette)) {
+      count += mesh.count;
+    }
+  }
+  return count;
+}
+
 export class WebGLRenderer {
   readonly resources: GLResources;
   attributeUploadBytes = 0;
@@ -973,7 +998,7 @@ export class WebGLRenderer {
     this.monochrome = palette?.monochrome ?? false;
     for (let i = 0; i < PALETTE_ROLES.length; i++) {
       const role = PALETTE_ROLES[i]!;
-      const color = palette ? (palette[role] ?? TRANSPARENT) : WHITE;
+      const color = colorFor(role, palette);
       const target = this.linearPalette[role];
       const a = color[3];
       target[0] = srgbToLinear(color[0]) * a;
@@ -983,8 +1008,18 @@ export class WebGLRenderer {
     }
   }
 
-  private colorFor(color: SrgbColor | RenderPaletteRole): SrgbColor {
-    return typeof color === 'string' ? this.linearPalette[color] : color;
+  /** Mesh counts already reflect dense packing, patches and overlay revisions. */
+  instanceCount(id: ResourceId, palette?: RenderPalette): number {
+    const { ground, lines, volumes } = this.chunks.get(id)!;
+    let count = lineInstances(lines, palette);
+    for (let i = 0; i < ground.length; i++) {
+      count += ground[i]!.count;
+    }
+    for (let i = 0; i < volumes.length; i++) {
+      count += volumes[i]!.count;
+    }
+    const overlay = this.overlays.get(id);
+    return overlay ? count + lineInstances(overlay.lines, palette) : count;
   }
 
   private origin(u: ViewUniforms, du: number, dv: number): void {
@@ -1003,9 +1038,10 @@ export class WebGLRenderer {
     h: number,
     zoom: number,
     iso: boolean,
-  ): void {
+  ): number {
     const { gl, ground } = this;
     const u = ground.locations;
+    let submitted = 0;
     let active = false;
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i]!;
@@ -1032,12 +1068,14 @@ export class WebGLRenderer {
           this.origin(u, source.originU - centerU, source.originV - centerV);
           originSent = true;
         }
-        const c = this.colorFor(mesh.linearColor);
+        const c = colorFor(mesh.linearColor, this.linearPalette);
         gl.uniform4f(u.u_color, c[0], c[1], c[2], c[3]);
         gl.bindVertexArray(mesh.vao);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, mesh.count);
+        submitted += mesh.count;
       }
     }
+    return submitted;
   }
 
   private linePass(
@@ -1050,12 +1088,13 @@ export class WebGLRenderer {
     zoom: number,
     iso: boolean,
     overlay: boolean,
-  ): void {
+  ): number {
     if (overlay && this.overlays.size === 0) {
-      return;
+      return 0;
     }
     const { gl, lines } = this;
     const u = lines.locations;
+    let submitted = 0;
     const pitch = zoom * (iso ? Math.sqrt(1.25) : 1);
     let active = false;
     for (let i = 0; i < ids.length; i++) {
@@ -1068,8 +1107,8 @@ export class WebGLRenderer {
       let originSent = false;
       for (let j = 0; j < meshes.length; j++) {
         const mesh = meshes[j]!;
-        const c = this.colorFor(mesh.linearColor);
-        if (mesh.count === 0 || c[3] === 0) {
+        const c = lineColor(mesh, this.linearPalette);
+        if (!c) {
           continue;
         }
         if (!active) {
@@ -1106,8 +1145,10 @@ export class WebGLRenderer {
         }
         gl.bindVertexArray(mesh.vao);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, mesh.count);
+        submitted += mesh.count;
       }
     }
+    return submitted;
   }
 
   private volumePass(
@@ -1120,9 +1161,9 @@ export class WebGLRenderer {
     zoom: number,
     iso: boolean,
     depthIds: readonly ResourceId[],
-  ): void {
+  ): number {
     if (!this.atlas) {
-      return;
+      return 0;
     }
     const { gl } = this;
     const dither = this.lod?.dithering ? this.lod : undefined;
@@ -1153,7 +1194,7 @@ export class WebGLRenderer {
       near = Math.max(near, offset + high);
     }
     if (!hasVolumes) {
-      return;
+      return 0;
     }
     const center = 0.5 * (far + near);
     // Keep an interior margin so a rounded extreme never clips an outer face.
@@ -1190,6 +1231,7 @@ export class WebGLRenderer {
 
     let lastMaterial: ResourceId | null = null;
     let lastPerInstance: boolean | undefined;
+    let submitted = 0;
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i]!;
       dither?.mask(id, u.u_mask);
@@ -1231,15 +1273,17 @@ export class WebGLRenderer {
           0,
           mesh.count,
         );
+        submitted += mesh.count;
       }
     }
+    return submitted;
   }
 
   private drawView(
     view: RenderView,
     chunks: ReadonlyMap<ResourceId, ChunkData>,
     depthIds = view.chunks,
-  ): void {
+  ): number {
     const { gl } = this;
     const { background, chunks: ids } = view;
     const { centerU, centerV, widthCss: w, heightCss: h, mode, zoom } = view.camera;
@@ -1258,17 +1302,18 @@ export class WebGLRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     // All ground comes before any corridor, including across chunk boundaries.
-    this.groundPass(ids, chunks, centerU, centerV, w, h, scale, iso);
-    this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, false);
-    this.volumePass(ids, chunks, centerU, centerV, w, h, scale, iso, depthIds);
-    this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, true);
+    let submitted = this.groundPass(ids, chunks, centerU, centerV, w, h, scale, iso);
+    submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, false);
+    submitted += this.volumePass(ids, chunks, centerU, centerV, w, h, scale, iso, depthIds);
+    submitted += this.linePass(ids, chunks, centerU, centerV, w, h, scale, iso, true);
+    return submitted;
   }
 
   draw(
     frame: RenderFrame,
     chunks: ReadonlyMap<ResourceId, ChunkData>,
     transition?: LodTransition,
-  ): void {
+  ): number {
     const { gl, resolve } = this;
     const { widthPx, heightPx } = frame;
     const { widthCss, heightCss } = frame.camera;
@@ -1291,7 +1336,7 @@ export class WebGLRenderer {
     // outside the damaged region. Keep both scale and reference origin fixed.
     const depthIds =
       transition?.method === 'composite' ? [...frame.chunks, ...transition.next] : ids;
-    this.drawView(
+    const submitted = this.drawView(
       ids && ids !== frame.chunks ? { ...frame, chunks: ids } : frame,
       chunks,
       depthIds,
@@ -1382,6 +1427,7 @@ export class WebGLRenderer {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, null);
     gl.activeTexture(gl.TEXTURE0);
+    return submitted;
   }
 
   dispose(): void {

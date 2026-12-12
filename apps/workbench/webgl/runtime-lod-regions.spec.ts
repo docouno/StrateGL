@@ -1,0 +1,273 @@
+import { writeFile } from 'node:fs/promises';
+import { expect, test, type Page } from '@playwright/test';
+import type { LayoutGraph, ViewMode } from 'strategl';
+import { rendered } from './runtime-fixture.js';
+import { showPitch, summaryPage } from './runtime-summaries-fixture.js';
+
+// Same grid inputs as the regions preset. Build them here so the probe can
+// also add a third participant without a private runtime inspection hook.
+function neighbors(owners: string[]): LayoutGraph {
+  return {
+    containers: [{ id: 'P', parentId: null }, ...owners.map((id) => ({ id, parentId: 'P' }))],
+    nodes: owners.flatMap((containerId) =>
+      Array.from({ length: 64 }, (_, i) => ({
+        id: containerId.toLowerCase() + i,
+        containerId,
+        footprint: [i < 61 ? 1 : 3, 1] as const,
+        heightEnvelope: i === 0 ? 4 : 1,
+        attributes: { metric: Number(i === 0) },
+      })),
+    ),
+    landmarks: [],
+    edges: [],
+  };
+}
+
+async function displayed(page: Page) {
+  return page.evaluate(() => {
+    const { engine, submissions } = window.runtimeLab;
+    const { interaction } = engine;
+    const { visibleInstances, deferredExpansions, submittedInstances, detail, dpr } =
+      engine.getStats();
+    const ids = [];
+    // Probe the public acceptance boundary, including every hidden sibling.
+    for (const { id } of window.summaryLab.scene.nodes) {
+      try {
+        interaction.setHover(id);
+        ids.push(id);
+      } catch (error) {
+        if (!(error instanceof RangeError)) {
+          throw error;
+        }
+      }
+    }
+    interaction.setHover(null);
+    return {
+      ids,
+      visibleInstances,
+      deferredExpansions,
+      submittedInstances,
+      detail,
+      dpr,
+      actual: submissions.at(-1)!.instances,
+      selection: interaction.selection,
+      focused: interaction.focusedId,
+    };
+  });
+}
+
+function ids(owner: string) {
+  return Array.from({ length: 64 }, (_, i) => owner + i);
+}
+
+async function expectBudget(page: Page, limit: number) {
+  const actual = await page.evaluate(() => {
+    const { frames, submissions } = window.runtimeLab;
+    return frames.map((stats, index) => {
+      const row = submissions[index]!;
+      return [stats.submittedInstances, row.instances];
+    });
+  });
+  for (const [stats, instances] of actual) {
+    expect(instances).toBe(stats);
+    expect(instances).toBeLessThanOrEqual(limit);
+  }
+}
+
+async function competition(page: Page, mode: ViewMode, dpr: number) {
+  const maxInstances = 154;
+  await summaryPage(page, {
+    mode,
+    pitch: 2,
+    center: 'P',
+    graph: neighbors(['L', 'R']),
+    fullWindow: true,
+    maxInstances,
+  });
+  // All three ground layers cost 40 rows. Each summary adds a single
+  // promoted object plus 23 runs in plan, or 25 after splitting the peak run.
+  const summary = mode === 'plan' ? 24 : 26;
+  const oneOpen = 40 + summary + 64;
+  const first = await displayed(page);
+  expect(first).toMatchObject({
+    ids: ['l0', 'r0'],
+    actual: 40 + 2 * summary,
+    visibleInstances: 2,
+    deferredExpansions: 0,
+    detail: 'summary',
+    dpr,
+  });
+  await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('L'));
+  await showPitch(page, 4, 'P');
+  const left = {
+    ids: [...ids('l'), 'r0'],
+    detail: 'mixed',
+    visibleInstances: 65,
+    deferredExpansions: 1,
+  };
+  const right = { ...left, ids: ['l0', ...ids('r')] };
+  expect(await displayed(page)).toMatchObject({ ...left, focused: 'L' });
+  await rendered(
+    page,
+    await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      engine.interaction.select('l1');
+      engine.interaction.setFocus(null);
+      return engine.getStats().frameId;
+    }),
+  );
+  const selected = await displayed(page);
+  expect(selected).toMatchObject({ ...left, selection: ['l1'], focused: null });
+  expect(selected.actual).toBe(oneOpen + (mode === 'plan' ? 4 : 6));
+  // Move a fraction of a CSS pixel across the bisector. Verify the signed
+  // displacement from projected centers independently of the selector.
+  const shift = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const { point } = window.summaryLab;
+    const distance = (id: string) => {
+      const { x, y } = point(id);
+      return Math.hypot(x - innerWidth / 2, y - innerHeight / 2);
+    };
+    engine.panBy(-0.2, 0);
+    return { before: engine.getStats().frameId, left: distance('L'), right: distance('R') };
+  });
+  expect(shift.right).toBeLessThan(shift.left);
+  await rendered(page, shift.before);
+  expect(await displayed(page)).toMatchObject({
+    ...left,
+    selection: ['l1'],
+    focused: null,
+    actual: selected.actual,
+  });
+  await rendered(
+    page,
+    await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      engine.interaction.setFocus('R');
+      return engine.getStats().frameId;
+    }),
+  );
+  const moved = await displayed(page);
+  expect(moved).toMatchObject({ ...right, selection: ['l1'], focused: 'R' });
+  const point = await page.evaluate(() => window.summaryLab.point('l1', 0.36));
+  await page.mouse.click(point.x, point.y);
+  expect(await page.evaluate(() => window.summaryLab.events.selection.at(-1)?.hit)).toMatchObject({
+    id: 'L',
+    kind: 'container',
+    fragmentId: 'p:L',
+  });
+  await page.mouse.move(10, 10);
+  // A fresh snapshot keeps the logical selection while clearing expansion history.
+  await rendered(
+    page,
+    await page.evaluate((maxInstances) => {
+      const { engine } = window.runtimeLab;
+      engine.interaction.select('l1');
+      engine.interaction.setFocus(null);
+      engine.setScene(structuredClone(window.summaryLab.scene), { lod: { maxInstances } });
+      return engine.getStats().frameId;
+    }, maxInstances),
+  );
+  const cold = await displayed(page);
+  expect(cold).toMatchObject({ ...right, selection: ['l1'], focused: null });
+  expect(cold.actual).toBe(oneOpen);
+  expect(moved.actual - cold.actual).toBe(8);
+  // The right side no longer fits once it must show every selected outline.
+  const expensive = ids('r').slice(1);
+  await rendered(
+    page,
+    await page.evaluate((ids) => {
+      const { engine } = window.runtimeLab;
+      for (const id of ids) {
+        engine.interaction.select(id, 'add');
+      }
+      engine.interaction.setFocus('R');
+      return engine.getStats().frameId;
+    }, expensive),
+  );
+  expect(await displayed(page)).toMatchObject({
+    ...left,
+    selection: ['l1', ...expensive],
+    focused: 'R',
+    actual: selected.actual + 8,
+  });
+  await writeFile(
+    test.info().outputPath('neighbors.json'),
+    JSON.stringify({ first, selected, moved, cold }, null, 2),
+  );
+  await expectBudget(page, maxInstances);
+}
+
+async function threeLevels(page: Page, mode: ViewMode, dpr: number) {
+  const maxInstances = mode === 'plan' ? 494 : 634;
+  await summaryPage(page, {
+    mode,
+    pitch: 2,
+    center: 'P',
+    graph: neighbors(['L', 'R', 'T']),
+    fullWindow: true,
+    maxInstances,
+  });
+  await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('l0'));
+  await showPitch(page, 10, 'P');
+  const mixed = await displayed(page);
+  expect(mixed).toMatchObject({
+    detail: 'mixed',
+    visibleInstances: 129,
+    actual: mode === 'plan' ? 472 : 612,
+    deferredExpansions: 2,
+    focused: 'l0',
+    dpr,
+  });
+  await writeFile(test.info().outputPath('mixed.json'), JSON.stringify(mixed, null, 2));
+  // The center leaf R wins the next step after the focused path to L.
+  expect(mixed.ids).toEqual([...ids('l'), ...ids('r'), 't0']);
+  // Probe the exposed base of the detailed prism, then the same local
+  // coordinates on a coarse box. Only the latter reaches the full height.
+  for (const id of ['l61', 'r61']) {
+    const point = await page.evaluate((id) => {
+      const { engine } = window.runtimeLab;
+      const { minU, minV } = engine.interaction.getTarget(id)!.bounds;
+      return engine.project(minU + 0.06, minV + 0.18, 0.18, { x: 0, y: 0 });
+    }, id);
+    await page.mouse.click(point.x, point.y);
+    const hit = await page.evaluate(() => window.summaryLab.events.selection.at(-1)?.hit);
+    expect(hit).toMatchObject({ kind: 'node', id });
+    if (mode === 'isometric' && hit && hit.kind === 'node') {
+      expect(hit.worldPoint.z).toBeCloseTo(id === 'l61' ? 0.18 : 0.36, 4);
+    }
+  }
+  await expectBudget(page, maxInstances);
+  await rendered(
+    page,
+    await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      engine.setScene(window.summaryLab.scene, { lod: { maxInstances: 48_000 } });
+      return engine.getStats().frameId;
+    }),
+  );
+  expect(await displayed(page)).toMatchObject({
+    ids: [...ids('l'), ...ids('r'), ...ids('t')],
+    detail: 'full',
+    visibleInstances: 192,
+    deferredExpansions: 0,
+  });
+  await expectBudget(page, 48_000);
+}
+
+for (const dpr of [1, 2]) {
+  test.describe('local detail at DPR ' + dpr, () => {
+    test.use({ deviceScaleFactor: dpr });
+    for (const mode of ['plan', 'isometric'] as const) {
+      test(
+        'keeps the affordable neighbor until explicit focus moves in ' + mode,
+        async ({ page }) => {
+          await competition(page, mode, dpr);
+        },
+      );
+      test('draws and picks three simultaneous levels in ' + mode, async ({ page }) => {
+        await threeLevels(page, mode, dpr);
+      });
+    }
+  });
+}

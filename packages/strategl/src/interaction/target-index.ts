@@ -20,15 +20,14 @@ import type {
   InteractionTarget,
 } from './controller.js';
 
-/** Its identity changes only when the set of presented targets changes. */
+/** Changes identity with the presented targets or their accessible parents. */
 export interface TargetView {
-  /** Static region membership, including expanded regions. -1 outside. */
-  readonly regionByFragment: Int32Array;
+  /** Resident slots, each listed once, in no particular order. */
+  readonly slots: ArrayLike<number>;
+  readonly unsupported: boolean;
   visible(id: string): boolean;
-  /** Undefined for open branches, null for a closed region without any entities. */
-  peak(regionId: string): string | null | undefined;
-  /** Also returns the closed region for its promoted entity. */
-  collapsedAncestor(id: string): string | undefined;
+  /** Presented container slot, or -1 at the root. */
+  parent(slot: number): number;
 }
 
 export interface TargetIndex extends ValidatedTargetData {
@@ -37,18 +36,36 @@ export interface TargetIndex extends ValidatedTargetData {
   view: TargetView | null | undefined;
 }
 
-export function regionForSlot(
+export function idAtSlot(snapshot: SceneSnapshot, slot: number): string {
+  const rank = slot - snapshot.containers.length;
+  const nodeCount = snapshot.nodes.length;
+  return rank < 0
+    ? snapshot.containers[slot]!.id
+    : rank < nodeCount
+      ? snapshot.nodes[rank]!.id
+      : snapshot.landmarks[rank - nodeCount]!.id;
+}
+
+export function logicalParentId(snapshot: SceneSnapshot, slot: number): string | null {
+  const rank = slot - snapshot.containers.length;
+  const nodeCount = snapshot.nodes.length;
+  return rank < 0
+    ? snapshot.containers[slot]!.parentId
+    : rank < nodeCount
+      ? snapshot.nodes[rank]!.containerId
+      : snapshot.landmarks[rank - nodeCount]!.containerId;
+}
+
+/** Resolve each frame from the original logical address, including a partial return. */
+export function resolveVisibleFocus(
   index: TargetIndex,
-  regionByFragment: Int32Array,
-  slot: number,
-): number {
-  const offset = slot - index.containerCount;
-  if (offset < 0) {
-    return regionByFragment[index.primaryFragments[slot]!]!;
+  view: TargetView | undefined,
+  id: string | null,
+): string | null {
+  while (id !== null && view && !view.visible(id)) {
+    id = logicalParentId(index.snapshot, index.slots.get(id)!);
   }
-  const chunk = index.snapshot.chunks[index.entityChunks[offset]!]!;
-  const columns = offset < index.nodeCount ? chunk.nodes : chunk.landmarks;
-  return regionByFragment[columns.fragmentIndex[index.entityRows[offset]!]!]!;
+  return id;
 }
 
 export function isPresented(view: TargetIndex['view'], id: string): boolean {

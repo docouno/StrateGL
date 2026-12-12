@@ -12,9 +12,12 @@ import {
   type FocusSpatialTree,
 } from './focus-spatial.js';
 import {
+  assertAttached,
   assertChunkAttached,
   isPresented,
-  regionForSlot,
+  idAtSlot,
+  logicalParentId,
+  type TargetView,
   type TargetIndex,
 } from './target-index.js';
 
@@ -158,9 +161,92 @@ function containerDepth(index: TargetIndex, parentId: string | null): number {
   return level;
 }
 
-function visibleChildCount(index: TargetIndex, id: string, count: number): number {
-  const peak = index.view?.peak(id);
-  return peak === undefined ? count : peak === null ? 0 : 1;
+// A focused item can need fresh ARIA metadata on every pan. Count only
+// presented siblings here. Sorting and spatial search stay lazy until a key.
+function presentedInfo(
+  index: TargetIndex,
+  view: TargetView,
+  target: InteractionTarget,
+  selected: boolean,
+): FocusTargetInfo {
+  const { snapshot, containerCount, nodeCount } = index;
+  const slot = index.slots.get(target.id)!;
+  const parent = view.parent(slot);
+  const container = target.kind === 'container';
+  let childCount = 0;
+  let posInSet = 1;
+  let setSize = 0;
+  let level = 1;
+  for (let ancestor = parent; ancestor >= 0; ancestor = view.parent(ancestor)) {
+    level++;
+  }
+  for (let i = 0; i < view.slots.length; i++) {
+    const sibling = view.slots[i]!;
+    const owner = view.parent(sibling);
+    if (owner === slot) {
+      childCount++;
+    }
+    if (owner !== parent) {
+      continue;
+    }
+    setSize++;
+    if (sibling === slot) {
+      continue;
+    }
+    if (sibling < containerCount) {
+      if (
+        container &&
+        isFragmentBefore(
+          snapshot.fragments[index.primaryFragments[sibling]!]!,
+          snapshot.containers[sibling]!.id,
+          snapshot.fragments[index.primaryFragments[slot]!]!,
+          target.id,
+        )
+      ) {
+        posInSet++;
+      }
+    } else if (container) {
+      posInSet++;
+    } else {
+      const rank = sibling - containerCount;
+      const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
+      const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
+      const row = index.entityRows[rank]!;
+      const v = chunk.origin[1]! + columns.v[row]!;
+      const u = chunk.origin[0]! + columns.u[row]!;
+      if (
+        v < target.bounds.minV ||
+        (v === target.bounds.minV &&
+          (u < target.bounds.minU ||
+            (u === target.bounds.minU && idAtSlot(snapshot, sibling) < target.id)))
+      ) {
+        posInSet++;
+      }
+    }
+  }
+  if (container) {
+    return Object.freeze({
+      kind: 'container',
+      id: target.id,
+      parentId: target.parentId,
+      selected,
+      level,
+      posInSet,
+      setSize,
+      childCount,
+    });
+  }
+  const rank = slot - containerCount;
+  return makeEntityInfo(
+    snapshot,
+    rank < nodeCount,
+    rank < nodeCount ? rank : rank - nodeCount,
+    index.primaryFragments[parent]!,
+    selected,
+    level,
+    posInSet,
+    setSize,
+  );
 }
 
 /**
@@ -176,6 +262,9 @@ export function focusTargetInfo(
 ): FocusTargetInfo | null {
   if (!isPresented(index.view, target.id)) {
     return null;
+  }
+  if (index.view) {
+    return presentedInfo(index, index.view, target, selected);
   }
   const { snapshot } = index;
 
@@ -218,7 +307,7 @@ export function focusTargetInfo(
       level: containerDepth(index, parentId),
       posInSet: parentDirectEntities + beforeContainers + 1,
       setSize: parentDirectEntities + siblingContainers,
-      childCount: visibleChildCount(index, target.id, childEntities + childContainers),
+      childCount: childEntities + childContainers,
     });
   }
 
@@ -227,20 +316,6 @@ export function focusTargetInfo(
   const targetColumns = targetChunk[target.address.kind];
   const targetRow = target.address.row;
   const recordIndex = targetColumns.entityIndex[targetRow]!;
-  const region = index.view?.collapsedAncestor(target.id);
-  if (region !== undefined) {
-    const owner = index.slots.get(region)!;
-    return makeEntityInfo(
-      snapshot,
-      target.kind === 'node',
-      recordIndex,
-      index.primaryFragments[owner]!,
-      selected,
-      containerDepth(index, snapshot.containers[owner]!.parentId) + 1,
-      1,
-      1,
-    );
-  }
   const targetU = targetChunk.origin[0]! + targetColumns.u[targetRow]!;
   const targetV = targetChunk.origin[1]! + targetColumns.v[targetRow]!;
   const targetFragIndex = target.fragmentIndex;
@@ -478,24 +553,61 @@ interface FocusPreorderTables {
   readonly subtreeHasEntities: Uint8Array;
 }
 
-/** Build from a validated TargetIndex (shared with InteractionController). */
-export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
-  const { tables, entityOrders } = buildFocusPreorder(index);
-  const regions = index.view?.regionByFragment;
-  const regionAt =
-    regions && ((order: number) => regionForSlot(index, regions, tables.slotByOrder[order]!));
-  const entityTree = buildFocusSpatialTree(entityOrders, tables.centers, regionAt);
-  // Reuse the sort input for the inverse permutation. Small flat trees use
-  // the input directly and have no internal buckets to prune.
-  const leafByEntity = regions && entityTree.leafOrder !== entityOrders ? entityOrders : undefined;
-  if (leafByEntity) {
-    for (let i = 0; i < entityTree.leafOrder.length; i++) {
-      const slot = tables.slotByOrder[entityTree.leafOrder[i]!]!;
-      leafByEntity[slot - index.containerCount] = i;
-    }
+/** Dense indices keep lookup and spatial tables proportional to the displayed set. */
+interface FocusSlots {
+  readonly count: number;
+  readonly containerCount: number;
+  resident(local: number): number;
+  local(resident: number): number | undefined;
+  parent(local: number): number;
+}
+
+function focusSlots(index: TargetIndex): FocusSlots {
+  const { snapshot, view } = index;
+  if (view === undefined) {
+    // The full scene already numbers containers first.
+    assertAttached(index);
+    return {
+      count: index.slots.size,
+      containerCount: index.containerCount,
+      resident: (slot) => slot,
+      local: (slot) => slot,
+      parent(slot) {
+        const id = logicalParentId(snapshot, slot);
+        return id === null ? -1 : index.slots.get(id)!;
+      },
+    };
   }
-  const containerTree = buildFocusSpatialTree(tables.containerEntries, tables.centers, regionAt);
-  return createFocusTraversal(index, tables, entityTree, containerTree, leafByEntity);
+  const count = view?.slots.length ?? 0;
+  const resident = new Uint32Array(count);
+  const local = new Map<number, number>();
+  let containerCount = 0;
+  let end = count;
+  for (let i = 0; i < count; i++) {
+    const slot = view!.slots[i]!;
+    const position = slot < index.containerCount ? containerCount++ : --end;
+    resident[position] = slot;
+    local.set(slot, position);
+  }
+  return {
+    count,
+    containerCount,
+    resident: (position) => resident[position]!,
+    local: (slot) => local.get(slot),
+    parent(position) {
+      const parent = view!.parent(resident[position]!);
+      return parent < 0 ? -1 : local.get(parent)!;
+    },
+  };
+}
+
+/** Build only on navigation. Camera changes with the same view reuse both trees. */
+export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
+  const slots = focusSlots(index);
+  const { tables, entityOrders } = buildFocusPreorder(index, slots);
+  const entityTree = buildFocusSpatialTree(entityOrders, tables.centers);
+  const containerTree = buildFocusSpatialTree(tables.containerEntries, tables.centers);
+  return createFocusTraversal(index, slots, tables, entityTree, containerTree);
 }
 
 interface SortedBranchMembers {
@@ -511,87 +623,68 @@ interface SortedBranchMembers {
  * temporary sort key and scratch typed arrays become GC-eligible before DFS allocates
  * the retained preorder tables.
  */
-function sortBranchMembers(index: TargetIndex): SortedBranchMembers {
-  const { snapshot, containerCount, nodeCount } = index;
-  const objectCount = nodeCount + snapshot.landmarks.length;
-
-  // Map every primary fragment to its container slot and prefix-sum CSR entity ranges.
-  const branchByFragment = new Uint32Array(containerCount);
+function sortBranchMembers(index: TargetIndex, slots: FocusSlots): SortedBranchMembers {
+  const { snapshot, nodeCount } = index;
+  const { count, containerCount } = slots;
+  const objectCount = count - containerCount;
   const branchEntityStarts = new Uint32Array(containerCount + 1);
-  let maxSlice = 0;
-  for (let ci = 0; ci < containerCount; ci++) {
-    const fi = index.primaryFragments[ci]!;
-    branchByFragment[fi] = ci;
-    const cnt = index.fragmentEntityCounts[fi]!;
-    if (cnt > maxSlice) {
-      maxSlice = cnt;
-    }
-    branchEntityStarts[ci + 1] = branchEntityStarts[ci]! + cnt;
-  }
-  const branchEntityCursors = branchEntityStarts.slice(0, containerCount);
-  const branchEntities = new Uint32Array(objectCount);
-
-  // Build CSR child-container lists and root list without per-container JS arrays.
-  const childContainerCounts = new Uint32Array(containerCount);
-  let rootCount = 0;
-  for (let ci = 0; ci < containerCount; ci++) {
-    const parentId = snapshot.containers[ci]!.parentId;
-    if (parentId === null) {
-      rootCount++;
-    } else {
-      childContainerCounts[index.slots.get(parentId)!]!++;
-    }
-  }
-  let needsContainerSort = rootCount > 1;
-  if (rootCount > maxSlice) {
-    maxSlice = rootCount;
-  }
   const childContainerStarts = new Uint32Array(containerCount + 1);
+  let rootCount = 0;
+  for (let slot = 0; slot < count; slot++) {
+    const parent = slots.parent(slot);
+    if (parent < 0) {
+      rootCount++;
+    } else if (slot < containerCount) {
+      childContainerStarts[parent + 1]!++;
+    } else {
+      branchEntityStarts[parent + 1]!++;
+    }
+  }
+
+  let maxSlice = rootCount;
+  let needsContainerSort = rootCount > 1;
   for (let ci = 0; ci < containerCount; ci++) {
-    const cnt = childContainerCounts[ci]!;
-    if (cnt > 1) {
-      needsContainerSort = true;
-    }
-    if (cnt > maxSlice) {
-      maxSlice = cnt;
-    }
-    childContainerStarts[ci + 1] = childContainerStarts[ci]! + cnt;
+    const children = childContainerStarts[ci + 1]!;
+    needsContainerSort ||= children > 1;
+    maxSlice = Math.max(maxSlice, children, branchEntityStarts[ci + 1]!);
+    childContainerStarts[ci + 1]! += childContainerStarts[ci]!;
+    branchEntityStarts[ci + 1]! += branchEntityStarts[ci]!;
   }
   const childContainerCursors = childContainerStarts.slice(0, containerCount);
   const childContainers = new Uint32Array(containerCount - rootCount);
   const roots = new Uint32Array(rootCount);
   let rootCursor = 0;
   for (let ci = 0; ci < containerCount; ci++) {
-    const parentId = snapshot.containers[ci]!.parentId;
-    if (parentId === null) {
+    const parent = slots.parent(ci);
+    if (parent < 0) {
       roots[rootCursor++] = ci;
     } else {
-      const parentCi = index.slots.get(parentId)!;
-      childContainers[childContainerCursors[parentCi]!++] = ci;
+      childContainers[childContainerCursors[parent]!++] = ci;
     }
   }
 
-  // Flat scratch columns for entity sort keys; centers are computed directly during DFS.
+  const branchEntityCursors = branchEntityStarts.slice(0, containerCount);
+  const branchEntities = new Uint32Array(objectCount);
   const eU = new Float64Array(objectCount);
   const eV = new Float64Array(objectCount);
-  let collected = 0;
-
-  for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-    assertChunkAttached(index, ci);
+  let lastChunk = -1;
+  for (let i = 0; i < objectCount; i++) {
+    const rank = slots.resident(containerCount + i) - index.containerCount;
+    const ci = index.entityChunks[rank]!;
+    if (index.view && ci !== lastChunk) {
+      assertChunkAttached(index, ci);
+      lastChunk = ci;
+    }
     const chunk = snapshot.chunks[ci]!;
-    const ou = chunk.origin[0]!;
-    const ov = chunk.origin[1]!;
-    collectRows(chunk.nodes, index.chunkNodeCounts[ci]!, 0, snapshot.nodes, ou, ov);
-    collectRows(
-      chunk.landmarks,
-      index.chunkLandmarkCounts[ci]!,
-      nodeCount,
-      snapshot.landmarks,
-      ou,
-      ov,
-    );
+    const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
+    const row = index.entityRows[rank]!;
+    const u = chunk.origin[0]! + columns.u[row]!;
+    const v = chunk.origin[1]! + columns.v[row]!;
+    eU[i] = u === 0 ? 0 : u;
+    eV[i] = v === 0 ? 0 : v;
+    const parent = slots.parent(containerCount + i);
+    branchEntities[branchEntityCursors[parent]!++] = i;
   }
-  check(collected === objectCount, 'Unexpected scene entity count');
 
   const sortScratch = new Uint32Array(maxSlice >= RADIX_SORT_THRESHOLD ? maxSlice : 0);
   const radixCounts = new Uint32Array(maxSlice >= RADIX_SORT_THRESHOLD ? 256 : 0);
@@ -600,13 +693,13 @@ function sortBranchMembers(index: TargetIndex): SortedBranchMembers {
     const cU = new Float64Array(containerCount);
     const cV = new Float64Array(containerCount);
     for (let ci = 0; ci < containerCount; ci++) {
-      const frag = snapshot.fragments[index.primaryFragments[ci]!]!;
+      const frag = snapshot.fragments[index.primaryFragments[slots.resident(ci)]!]!;
       cU[ci] = frag.u === 0 ? 0 : frag.u;
       cV[ci] = frag.v === 0 ? 0 : frag.v;
     }
     const cUBits = new Uint32Array(cU.buffer);
     const cVBits = new Uint32Array(cV.buffer);
-    const containerIdOf = (ci: number): string => snapshot.containers[ci]!.id;
+    const containerIdOf = (ci: number): string => snapshot.containers[slots.resident(ci)]!.id;
     sortByCoordPair(roots, cU, cV, cUBits, cVBits, containerIdOf, sortScratch, radixCounts);
     for (let ci = 0; ci < containerCount; ci++) {
       const cStart = childContainerStarts[ci]!;
@@ -629,7 +722,7 @@ function sortBranchMembers(index: TargetIndex): SortedBranchMembers {
   const eUBits = new Uint32Array(eU.buffer);
   const eVBits = new Uint32Array(eV.buffer);
   const entityIdOf = (slot: number): string =>
-    slot < nodeCount ? snapshot.nodes[slot]!.id : snapshot.landmarks[slot - nodeCount]!.id;
+    idAtSlot(snapshot, slots.resident(containerCount + slot));
   for (let ci = 0; ci < containerCount; ci++) {
     const eStart = branchEntityStarts[ci]!;
     const eEnd = branchEntityStarts[ci + 1]!;
@@ -648,43 +741,20 @@ function sortBranchMembers(index: TargetIndex): SortedBranchMembers {
   }
 
   return { roots, childContainerStarts, childContainers, branchEntityStarts, branchEntities };
-
-  function collectRows(
-    columns: ObjectColumns,
-    rowCount: number,
-    slotOffset: number,
-    table: readonly unknown[],
-    ou: number,
-    ov: number,
-  ): void {
-    for (let row = 0; row < rowCount; row++) {
-      const recordIdx = columns.entityIndex[row]!;
-      const fragIdx = columns.fragmentIndex[row]!;
-      check(
-        table[recordIdx] !== undefined && snapshot.fragments[fragIdx] !== undefined,
-        'Invalid scene entity or fragment index',
-      );
-      const slot = slotOffset + recordIdx;
-      collected++;
-      const u = ou + columns.u[row]!;
-      const v = ov + columns.v[row]!;
-      eU[slot] = u === 0 ? 0 : u;
-      eV[slot] = v === 0 ? 0 : v;
-      const branchCi = branchByFragment[fragIdx]!;
-      branchEntities[branchEntityCursors[branchCi]!++] = slot;
-    }
-  }
 }
 
-function buildFocusPreorder(index: TargetIndex): {
+function buildFocusPreorder(
+  index: TargetIndex,
+  slots: FocusSlots,
+): {
   readonly tables: FocusPreorderTables;
   readonly entityOrders: Uint32Array;
 } {
   const { roots, childContainerStarts, childContainers, branchEntityStarts, branchEntities } =
-    sortBranchMembers(index);
-  const { snapshot, containerCount, nodeCount } = index;
-  const objectCount = nodeCount + snapshot.landmarks.length;
-  const count = objectCount + containerCount;
+    sortBranchMembers(index, slots);
+  const { snapshot, nodeCount } = index;
+  const { count, containerCount } = slots;
+  const objectCount = count - containerCount;
 
   // Compact retained arrays: bidirectional slot/order permutation + centers + O(C) metadata.
   const orderBySlot = new Uint32Array(count);
@@ -723,7 +793,7 @@ function buildFocusPreorder(index: TargetIndex): {
 
     openBranches.push(ci);
     openEntityStarts.push(writtenEntities);
-    const fragment = snapshot.fragments[index.primaryFragments[ci]!]!;
+    const fragment = snapshot.fragments[index.primaryFragments[slots.resident(ci)]!]!;
     const eStart = branchEntityStarts[ci]!;
     const eEnd = branchEntityStarts[ci + 1]!;
     const cStart = childContainerStarts[ci]!;
@@ -740,9 +810,10 @@ function buildFocusPreorder(index: TargetIndex): {
 
     for (let i = eStart; i < eEnd; i++) {
       const slot = branchEntities[i]!;
-      const chunk = snapshot.chunks[index.entityChunks[slot]!]!;
-      const row = index.entityRows[slot]!;
-      const cols = slot < nodeCount ? chunk.nodes : chunk.landmarks;
+      const rank = slots.resident(containerCount + slot) - index.containerCount;
+      const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
+      const row = index.entityRows[rank]!;
+      const cols = rank < nodeCount ? chunk.nodes : chunk.landmarks;
       entityOrders[writtenEntities++] = written;
       writeEntry(
         containerCount + slot,
@@ -818,6 +889,7 @@ function findParentContainerOrder(containerEntries: Uint32Array, idx: number): n
 
 function createFocusTraversal(
   index: TargetIndex,
+  slots: FocusSlots,
   {
     orderBySlot,
     slotByOrder,
@@ -832,33 +904,31 @@ function createFocusTraversal(
   }: FocusPreorderTables,
   entityTree: FocusSpatialTree,
   containerTree: FocusSpatialTree,
-  leafByEntity: Uint32Array | undefined,
 ): FocusTraversal {
-  const { snapshot, containerCount, nodeCount } = index;
-  const landmarkBase = containerCount + nodeCount;
-  const count = slotByOrder.length;
+  const { snapshot, nodeCount } = index;
+  const { containerCount, count } = slots;
   return { info, byOrder, byDirection };
 
   function idAt(order: number): string {
-    const slot = slotByOrder[order]!;
-    if (slot < containerCount) {
-      return snapshot.containers[slot]!.id;
-    }
-    return slot < landmarkBase
-      ? snapshot.nodes[slot - containerCount]!.id
-      : snapshot.landmarks[slot - landmarkBase]!.id;
+    return idAtSlot(snapshot, slots.resident(slotByOrder[order]!));
+  }
+
+  function slotOf(id: string | null): number | undefined {
+    const resident = id === null ? undefined : index.slots.get(id);
+    return resident === undefined ? undefined : slots.local(resident);
   }
 
   function info(id: string, selected: boolean): FocusTargetInfo | null {
-    const slot = index.slots.get(id);
-    if (slot === undefined || !isPresented(index.view, id)) {
+    const slot = slotOf(id);
+    if (slot === undefined) {
       return null;
     }
+    const resident = slots.resident(slot);
     if (slot < containerCount) {
-      const container = snapshot.containers[slot]!;
+      const container = snapshot.containers[resident]!;
       assertContainerAttached(
         index,
-        index.primaryFragments[slot]!,
+        index.primaryFragments[resident]!,
         parentFragmentOf(index, container.parentId),
       );
       return Object.freeze({
@@ -869,90 +939,31 @@ function createFocusTraversal(
         level: containerLevels[slot]!,
         posInSet: containerPosInSets[slot]!,
         setSize: containerSetSizes[slot]!,
-        childCount: visibleChildCount(index, id, childCounts[slot]!),
+        childCount: childCounts[slot]!,
       });
     }
     const order = orderBySlot[slot]!;
-    const region = index.view?.collapsedAncestor(id);
-    const parentEntry =
-      region === undefined
-        ? findParentContainerOrder(containerEntries, order)
-        : orderBySlot[index.slots.get(region)!]!;
+    const parentEntry = findParentContainerOrder(containerEntries, order);
     const parentCi = slotByOrder[parentEntry]!;
-    const entityOffset = slot - containerCount;
-    const chunkIndex = index.entityChunks[entityOffset]!;
-    assertChunkAttached(index, chunkIndex);
-    const isNode = slot < landmarkBase;
+    const rank = resident - index.containerCount;
+    assertChunkAttached(index, index.entityChunks[rank]!);
     return makeEntityInfo(
       snapshot,
-      isNode,
-      isNode ? entityOffset : slot - landmarkBase,
-      index.primaryFragments[parentCi]!,
+      rank < nodeCount,
+      rank < nodeCount ? rank : rank - nodeCount,
+      index.primaryFragments[slots.resident(parentCi)]!,
       selected,
       containerLevels[parentCi]! + 1,
-      region === undefined ? order - parentEntry : 1,
-      region === undefined ? childCounts[parentCi]! : 1,
+      order - parentEntry,
+      childCounts[parentCi]!,
     );
   }
 
-  // Every region is a disjoint preorder interval. Its only visible entries
-  // when closed are the root and (if present) one exact entity. Skip the
-  // other entries in one jump without rebuilding neighboring branches.
-  function visibleOrder(order: number, forward: boolean): number {
-    const region = index.view?.collapsedAncestor(idAt(order));
-    if (region === undefined) {
-      return order;
-    }
-    const slot = index.slots.get(region)!;
-    const peak = index.view!.peak(region);
-    if (peak !== undefined && peak !== null) {
-      const promoted = orderBySlot[index.slots.get(peak)!]!;
-      if (forward ? promoted >= order : promoted <= order) {
-        return promoted;
-      }
-    }
-    return forward ? subtreeEnds[slot]! : orderBySlot[slot]!;
-  }
-
-  function visibleRange(
-    min: number,
-    max: number,
-    tree: FocusSpatialTree,
-    leafStart: number,
-    leafEnd: number,
-  ): boolean {
-    const view = index.view!;
-    const region = view.collapsedAncestor(idAt(min));
-    if (region === undefined || max >= subtreeEnds[index.slots.get(region)!]!) {
-      return true;
-    }
-    // Inside a closed subtree there are no visible child containers. Entity
-    // buckets may all straddle the peak's preorder rank, but only one owns it.
-    if (tree === containerTree) {
-      return false;
-    }
-    const peak = view.peak(region);
-    if (peak === undefined || peak === null) {
-      return false;
-    }
-    const slot = index.slots.get(peak)!;
-    const order = orderBySlot[slot]!;
-    if (order < min || order > max) {
-      return false;
-    }
-    if (!leafByEntity) {
-      return true;
-    }
-    const leaf = leafByEntity[slot - containerCount]!;
-    return leaf >= leafStart && leaf < leafEnd;
-  }
-
   function byOrder(current: string | null, key: FocusOrderKey): string | null {
-    if (count === 0 || index.view === null) {
+    if (count === 0) {
       return null;
     }
-    const slot =
-      current === null || !isPresented(index.view, current) ? undefined : index.slots.get(current);
+    const slot = slotOf(current);
     const order = slot === undefined ? undefined : orderBySlot[slot];
     const last = count - 1;
     let next: number;
@@ -970,10 +981,7 @@ function createFocusTraversal(
         next = order === undefined ? last : Math.max(0, order - 1);
         break;
     }
-    if (index.view) {
-      next = visibleOrder(next, key === ']' || key === 'Home');
-    }
-    return next < count ? idAt(next) : current;
+    return idAt(next);
   }
 
   function byDirection(
@@ -981,27 +989,15 @@ function createFocusTraversal(
     key: FocusDirection,
     camera: FocusCamera,
   ): string | null {
-    if (count === 0 || index.view === null) {
+    if (count === 0) {
       return null;
     }
-    const slot =
-      current === null || !isPresented(index.view, current) ? undefined : index.slots.get(current);
+    const slot = slotOf(current);
     const order = slot === undefined ? undefined : orderBySlot[slot];
     const iso = camera.mode === 'isometric';
-    const include = index.view ? visibleRange : undefined;
     if (order === undefined) {
       const tree = entityTree.leafOrder.length > 0 ? entityTree : containerTree;
-      const match = queryNearest(
-        tree,
-        centers,
-        camera.centerU,
-        camera.centerV,
-        0,
-        iso,
-        0,
-        count,
-        include,
-      );
+      const match = queryNearest(tree, centers, camera.centerU, camera.centerV, 0, iso, 0, count);
       return match >= 0 ? idAt(match) : null;
     }
 
@@ -1024,7 +1020,6 @@ function createFocusTraversal(
       weight,
       0,
       count,
-      include,
     );
     if (match >= 0) {
       return idAt(match);
@@ -1045,12 +1040,11 @@ function createFocusTraversal(
       weight,
       order + 1,
       end,
-      include,
     );
     if (child >= 0) {
       return idAt(child);
     }
-    const fallback = queryNearest(entityTree, centers, u, v, z, iso, order + 1, end, include);
+    const fallback = queryNearest(entityTree, centers, u, v, z, iso, order + 1, end);
     return fallback >= 0 ? idAt(fallback) : current;
   }
 }

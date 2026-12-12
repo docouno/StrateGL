@@ -15,9 +15,9 @@ it('builds the 10k workload with reproducible ordered nodes, routes and a separa
   expect(first.landmarks.map((landmark) => landmark.id)).toEqual(['landmark']);
 });
 
-it('keeps the two summary regions on the nested grid with all 36 detail rows resident', () => {
+it('enables local detail over the entire nested grid and keeps all 36 rows resident', () => {
   const { placed, snapshot, options } = preparePreset('spatial-summaries');
-  expect(options.summaryRegions).toEqual(['A', 'B']);
+  expect(options).toEqual({ lod: { maxInstances: 48_000 } });
   expect(
     snapshot.fragments.map(({ logicalContainerId, u, v, spanU, spanV }) => [
       logicalContainerId,
@@ -103,3 +103,42 @@ it('matches growth, footprint and fallback to the first live entity for each pre
   )!;
   expect(flatTargets.get(item.id)).toBe(first.id);
 });
+
+it('lays out equal neighbors with a shared budget and two individually addressable peaks', () => {
+  const { placed, options } = preparePreset('lod-regions');
+  expect(options.lod?.maxInstances).toBe(154);
+  expect(placed.fragments.slice(1)).toMatchObject([
+    { logicalContainerId: 'L', u: 2, v: 2, spanU: 19, spanV: 23 },
+    { logicalContainerId: 'R', u: 25, v: 2, spanU: 19, spanV: 23 },
+  ]);
+  expect(placed.nodes.filter((n) => n.footprint![0] === 3)).toHaveLength(6);
+  expect(placed.placements.filter((p) => p.heightEnvelope === 4).map((p) => p.entityId)).toEqual([
+    'l0',
+    'r0',
+  ]);
+});
+
+it('preserves the small neighbor and branches at every eighth level', () => {
+  const { placed, options } = preparePreset('lod-uneven');
+  expect(options.lod?.maxInstances).toBe(48_000);
+  expect(placed.fragments.slice(1)).toMatchObject([
+    { logicalContainerId: 'H', u: 2, v: 2, spanU: 201, spanV: 199 },
+    { logicalContainerId: 'S', u: 2, v: 205, spanU: 5, spanV: 3 },
+  ]);
+  const deep = buildPreset('lod-deep');
+  expect(deep.containers).toHaveLength(64 + 8);
+  expect(deep.nodes.filter((n) => n.containerId === 'c63')).toHaveLength(9);
+  for (let i = 8; i <= 64; i += 8) {
+    expect(deep.containers).toContainEqual({ id: 's' + i, parentId: 'c' + (i - 2) });
+    expect(deep.nodes.filter((n) => n.containerId === 's' + i)).toHaveLength(4);
+  }
+});
+
+it('packs the complete 100k grid under a smaller submission limit', () => {
+  const { snapshot, options } = preparePreset('lod-flat-100k');
+  expect(options.lod?.maxInstances).toBe(32_000);
+  expect(snapshot.chunks).toHaveLength(1764);
+  expect(snapshot.fragments).toMatchObject([{ logicalContainerId: 'R', spanU: 665, spanV: 665 }]);
+  expect(snapshot.nodes).toHaveLength(100_000);
+  expect(snapshot.nodes.every((n, i) => n.containerId === 'R' && n.id === 'n' + i)).toBe(true);
+}, 30_000);

@@ -8,7 +8,7 @@ import {
   type PackedTree,
 } from './packed-tree.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
-import type { SummaryRegion } from './summary.js';
+import type { SummaryShape } from './summary.js';
 
 /** One immutable buffer per overview. Peaks and block heights can change in place. */
 export interface OverviewIndex extends PackedTree {
@@ -21,7 +21,7 @@ export interface OverviewIndex extends PackedTree {
   readonly refs: Uint32Array<ArrayBuffer>;
 }
 
-function leafCount(regions: readonly SummaryRegion[], ground: readonly PackedFragment[]): number {
+function leafCount(regions: readonly SummaryShape[], ground: readonly PackedFragment[]): number {
   let total = ground.length + regions.length;
   for (const { cells } of regions) {
     for (const cell of cells) {
@@ -34,7 +34,7 @@ function leafCount(regions: readonly SummaryRegion[], ground: readonly PackedFra
 }
 
 function forEachLeaf(
-  regions: readonly SummaryRegion[],
+  regions: readonly SummaryShape[],
   ground: readonly PackedFragment[],
   visit: (leaf: number, region: number, row: number, bounds: Bounds) => void,
 ): void {
@@ -56,7 +56,7 @@ function forEachLeaf(
 
 /** Mounted scenes keep ground in the detail index. A self-contained overview supplies its own. */
 export function buildOverviewIndex(
-  regions: readonly SummaryRegion[],
+  regions: readonly SummaryShape[],
   geometryRevision: number,
   ground: readonly PackedFragment[] = [],
 ): OverviewIndex {
@@ -105,7 +105,7 @@ export function buildOverviewIndex(
 /** Validate the received permutation and its correspondence to these records without repacking. */
 export function validateOverviewIndex(
   index: OverviewIndex,
-  regions: readonly SummaryRegion[],
+  regions: readonly SummaryShape[],
   geometryRevision: number,
   ground: readonly PackedFragment[] = [],
 ): void {

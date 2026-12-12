@@ -50,6 +50,9 @@ function diagnostic(): BenchmarkReport {
       setSceneMs: 46,
       warmInitMs: 149.9,
       visibleInstances: 10001,
+      submittedInstances: 10001,
+      deferredExpansions: 0,
+      requiredInstances: null,
       chunkUploads: 400,
     })),
     trajectories: trajectoryNames.map((name) => {
@@ -59,6 +62,9 @@ function diagnostic(): BenchmarkReport {
         frameTimeMs: 16,
         cpuFramePrepMs: 1,
         visibleInstances: 10001,
+        submittedInstances: 10001,
+        deferredExpansions: 0,
+        requiredInstances: null,
         chunkUploads: 0,
         detail: 'coarse' as const,
         mode: 'isometric' as const,
@@ -108,6 +114,18 @@ it.each<[string, (r: BenchmarkReport) => void]>([
     'unchanged warm snapshot',
     (r) => {
       r.warmInit[0]!.chunkUploads = 0;
+    },
+  ],
+  [
+    'missing instance submissions',
+    (r) => {
+      r.trajectories[1]!.samples[0]!.submittedInstances = 0;
+    },
+  ],
+  [
+    'unexpected LOD limit',
+    (r) => {
+      r.warmInit[0]!.requiredInstances = 123;
     },
   ],
   [
@@ -168,6 +186,9 @@ async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stall
     viewMode: 'isometric',
     detail: 'coarse',
     visibleInstances: 0,
+    submittedInstances: 0,
+    deferredExpansions: 0,
+    requiredInstances: null,
     dpr: 1,
     frameId: 0,
     frameAtMs: null,
@@ -206,6 +227,7 @@ async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stall
         frameId: stats.frameId + 1,
         viewMode: camera.mode,
         visibleInstances: count,
+        submittedInstances: count,
         chunkUploads: uploads,
         frameTimeMs: continuous ? 16 : null,
         idle: false,

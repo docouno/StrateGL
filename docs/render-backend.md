@@ -2,6 +2,10 @@
 
 The `strategl` entry point exports the domain-level `RenderBackend` contract and the browser factory `createWebGL2Backend(canvas, options)`. The host supplies prepared render data and orders the active chunk IDs. The backend runs ground and decals, depth-tested volumes, and overlays in that order. The library entry points can be imported in Node.
 
+## Main-view instance accounting
+
+The [mounted engine](spatial-summaries.md) prices each retained page using its active mesh counts and current palette. The submitted total sums the instance argument of every instanced draw across all three passes of the main view. Empty volume slots with zero width and fully transparent lines cost zero. A flat instance with positive width counts. Fullscreen resolves and preview windows are separate. A page crossing the viewport boundary costs all its submitted rows. A single row can reference a mesh with several disconnected supports, so triangles, draw calls, exact visible objects and submitted rows measure different work.
+
 ## First frame
 
 This browser module assumes a `<canvas>` and a bundler or import map that resolves `strategl`. It submits an indexed wedge, a ground rectangle, and a dashed route. The camera and backend share one demand-driven frame loop.

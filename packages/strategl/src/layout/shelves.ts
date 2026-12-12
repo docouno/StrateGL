@@ -2,6 +2,8 @@ import type { Box, Group, Item } from './graph.js';
 import type { LayoutOptions } from './model.js';
 import { weightedOrder } from './weighted-order.js';
 
+export const SLOT_PITCH = 2;
+
 type Size = Pick<Box, 'spanU' | 'spanV'>;
 
 export function safeInteger(
@@ -86,20 +88,20 @@ function packLeaf(
   const columns = Math.ceil(Math.sqrt(capacity));
   const rows = columns === 0 ? 0 : Math.ceil(capacity / columns);
   safeInteger(rows * columns, 'grid slots');
-  const top = band.spanV === 0 ? 1 : band.spanV + 2;
+  const top = band.spanV === 0 ? 1 : band.spanV + SLOT_PITCH;
   for (let i = 0; i < occupied; i++) {
     const row = Math.floor(i / columns);
     const column = i % columns;
     const item = units[i]!;
-    item.u = 1 + 2 * (row % 2 === 0 ? column : columns - 1 - column);
-    item.v = top + 2 * row;
+    item.u = 1 + SLOT_PITCH * (row % 2 === 0 ? column : columns - 1 - column);
+    item.v = top + SLOT_PITCH * row;
   }
 
   return {
     u: 0,
     v: 0,
-    spanU: safeInteger(2 + Math.max(1, band.spanU, 2 * columns - 1), 'leaf width'),
-    spanV: safeInteger(rows ? top + 2 * rows : 2 + Math.max(1, band.spanV), 'leaf depth'),
+    spanU: safeInteger(2 + Math.max(1, band.spanU, SLOT_PITCH * columns - 1), 'leaf width'),
+    spanV: safeInteger(rows ? top + SLOT_PITCH * rows : 2 + Math.max(1, band.spanV), 'leaf depth'),
     grid: capacity ? { u: 1, v: top, columns, rows, occupied } : null,
   };
 }

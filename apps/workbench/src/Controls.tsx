@@ -1,5 +1,5 @@
 import type { Ref } from 'react';
-import type { Settings, ScenePreset } from './settings.js';
+import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
 export function Controls({
   settings,
@@ -29,12 +29,11 @@ export function Controls({
             value={settings.scene}
             onChange={(e) => onChange({ scene: e.target.value as ScenePreset })}
           >
-            <option value="prisms-100">Prisms 100</option>
-            <option value="prisms-10k">Prisms 10k</option>
-            <option value="multi-footprint">Multi-footprint · 1×1 / 3×1 / 3×2</option>
-            <option value="nested-graph">Nested graph</option>
-            <option value="spatial-summaries">Spatial summaries</option>
-            <option value="far-coords">Far coordinates · ±1e6</option>
+            {Object.entries(sceneLabels).map(([scene, label]) => (
+              <option value={scene} key={scene}>
+                {label}
+              </option>
+            ))}
           </select>
         </label>
         <dl className="pack-name">

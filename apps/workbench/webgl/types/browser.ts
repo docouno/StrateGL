@@ -38,12 +38,21 @@ declare const scene: SceneSnapshot;
 const engine = mount(document.createElement('div'), {
   scene,
   containerAccents: new Map([['root', '#123456']]),
-  summaryRegions: ['root'] as const,
+  lod: { maxInstances: 48_000 },
   onFrame: (frame: number) => void frame,
 });
-engine.setScene(scene, { summaryRegions: ['first', 'second'] });
-// @ts-expect-error Summary regions use logical container IDs.
-engine.setScene(scene, { summaryRegions: [0] });
+engine.setScene(scene, { lod: { maxInstances: 64_000 } });
+const diagnostics: {
+  readonly submittedInstances: number;
+  readonly requiredInstances: number | null;
+  readonly deferredExpansions: number;
+  readonly detail: 'empty' | 'summary' | 'coarse' | 'full' | 'mixed';
+} = engine.getStats();
+void diagnostics;
+// @ts-expect-error A scene budget requires an instance limit.
+engine.setScene(scene, { lod: {} });
+// @ts-expect-error Thresholds are internal.
+engine.setScene(scene, { lod: { maxInstances: 10, threshold: 1 } });
 engine.patchAttribute('node', 'lit', true);
 engine.setReducedMotion('system');
 engine.setPreviews([

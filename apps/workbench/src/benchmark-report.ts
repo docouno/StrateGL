@@ -1,4 +1,4 @@
-import type { AssemblyDetail, ViewMode } from 'strategl';
+import type { EngineStats, ViewMode } from 'strategl';
 
 export const trajectoryNames = [
   'isometric-pan',
@@ -10,23 +10,38 @@ export const trajectoryNames = [
 export type TrajectoryName = (typeof trajectoryNames)[number];
 export const stepCount = 120;
 
-export interface WarmInit {
+interface InstanceCounts {
+  visibleInstances: number;
+  submittedInstances: number;
+  deferredExpansions: number;
+  requiredInstances: number | null;
+}
+
+// This benchmark measures a direct scene with no LOD limit.
+function validCounts(sample: InstanceCounts): boolean {
+  return (
+    Number.isSafeInteger(sample.submittedInstances) &&
+    sample.submittedInstances >= sample.visibleInstances &&
+    sample.deferredExpansions === 0 &&
+    sample.requiredInstances === null
+  );
+}
+
+export interface WarmInit extends InstanceCounts {
   buildMs: number | null;
   packMs: number | null;
   setSceneMs: number | null;
   warmInitMs: number | null;
   chunkUploads: number;
-  visibleInstances: number;
 }
 
-export interface FrameSample {
+export interface FrameSample extends InstanceCounts {
   frameId: number;
   submissionIntervalMs: number;
   frameTimeMs: number;
   cpuFramePrepMs: number;
-  visibleInstances: number;
   chunkUploads: number;
-  detail: AssemblyDetail;
+  detail: EngineStats['detail'];
   mode: ViewMode;
 }
 
@@ -153,6 +168,7 @@ export function evaluateHardware(
         !Number.isFinite(run.warmInitMs) ||
         !(run.warmInitMs! > 0) ||
         run.chunkUploads <= 0 ||
+        !validCounts(run) ||
         run.visibleInstances !== benchmarkProfile.nodes + benchmarkProfile.landmarks,
     )
   ) {
@@ -182,6 +198,7 @@ export function evaluateHardware(
           !Number.isFinite(s.cpuFramePrepMs) ||
           s.cpuFramePrepMs < 0 ||
           s.chunkUploads !== 0 ||
+          !validCounts(s) ||
           s.visibleInstances <= 0,
       )
     ) {

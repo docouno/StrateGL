@@ -1,13 +1,24 @@
 import { expect, it, vi } from 'vitest';
-import { pick, pickOverview, pickScene, type PickOverview } from '../src/interaction/pick.js';
+import { pick, pickOverview, pickScene, type PressGeometry } from '../src/interaction/pick.js';
+import { buildTargetIndex } from '../src/interaction/target-index.js';
+import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
+import { layoutGraph } from '../src/layout/layout-graph.js';
 import { buildOverviewIndex, validateOverviewIndex } from '../src/layout/overview-index.js';
 import { packScene } from '../src/layout/pack.js';
 import { buildSpatialIndex } from '../src/layout/spatial-index.js';
 import { buildSummaries } from '../src/layout/summary.js';
+import { createRegionView } from '../src/runtime/region-view.js';
+import { prepareScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import type { AssemblySilhouette } from '../src/world/types.js';
+import { regionShape, summaryGraph } from './summary-fixture.js';
+
+function selection(level: Uint8Array) {
+  const active = Array.from(level.keys()).filter((i) => level[i] !== HIDDEN);
+  return { level, active, requiredInstances: null };
+}
 
 function setup(width = 0) {
   const containers = [
@@ -67,29 +78,37 @@ function setup(width = 0) {
   const scene = { snapshot, index, world };
   const model = buildSummaries(
     snapshot,
-    ['B', 'A'],
     ({ chunk, kind, row }) => snapshot.chunks[chunk]![kind].heightEnvelope[row]!,
   );
-  const { regions } = model;
+  const { regions, regionByFragment } = model;
   const { geometryRevision } = snapshot;
-  const silhouettes: AssemblySilhouette[] = [
-    { type: 'boxes', boxes: [{ min: [0, 0, 0], max: [3, 2, 4] }] },
-    { type: 'rectangle', footprint: [1, 1] },
-  ];
-  const expanded = new Uint8Array(2);
-  const view: PickOverview = {
+  const silhouettes = regions.map(({ peak }): AssemblySilhouette =>
+    peak!.height
+      ? {
+          type: 'boxes',
+          boxes: [{ min: [0, 0, 0], max: [peak!.spanU, peak!.spanV, peak!.height] }],
+        }
+      : { type: 'rectangle', footprint: [1, 1] },
+  );
+  const level = new Uint8Array(regions.length);
+  const a = regionByFragment[1]!;
+  const child = regionByFragment[2]!;
+  level[model.root] = OPEN;
+  level[a] = SUMMARY;
+  level[regionByFragment[3]!] = SUMMARY;
+  const overview = {
     model,
     index: buildOverviewIndex(regions, geometryRevision),
-    expanded,
     silhouettes,
   };
+  const presentation = createRegionView(buildTargetIndex(snapshot), overview);
   const camera = createViewportCamera({
     mode: 'plan',
-    centerU: 16,
+    centerU: 26,
     centerV: 4,
-    widthCss: 800,
+    widthCss: 960,
     heightCss: 600,
-    zoom: 32,
+    zoom: 16,
   });
   const at = (u: number, v: number, z = 0) => {
     const { x, y } = camera.project(u, v, z, { x: 0, y: 0 });
@@ -97,13 +116,14 @@ function setup(width = 0) {
   };
   const hit = (u: number, v: number, z = 0, needsHit?: (id: string | null) => boolean) => {
     const { xCss, yCss } = at(u, v, z);
+    const view = presentation.prepare(camera, selection(level));
     return pickScene(scene, camera, xCss, yCss, 'full', needsHit, view);
   };
-  return { scene, view, expanded, camera, at, hit, silhouettes };
+  return { scene, overview, level, a, child, camera, at, hit, silhouettes };
 }
 
 it('filters hidden leaves and fragments before choosing the winner on shared pages and edges', () => {
-  const { scene, expanded, camera, at, hit } = setup();
+  const { scene, level, a, child, camera, at, hit } = setup();
   const region = { kind: 'container', id: 'A', fragmentId: 'p:A', fragmentIndex: 1 };
   const peak = {
     kind: 'landmark',
@@ -125,10 +145,47 @@ it('filters hidden leaves and fragments before choosing the winner on shared pag
   expect(needsHit).toHaveBeenLastCalledWith('A');
   expect(hit(16, 3.25, 0, needsHit)).toBeNull();
   expect(needsHit).toHaveBeenLastCalledWith('tower');
-  expanded[0] = 1;
+  level[a] = OPEN;
+  level[child] = SUMMARY;
+  expect(hit(17, 4)).toMatchObject(peak);
+  expect(hit(15, 3.5)).toMatchObject({ kind: 'container', id: 'child' });
+  level[child] = COARSE;
   expect(hit(16, 3.25)).toMatchObject({ id: 'low' });
+  const chunk = scene.snapshot.chunks.findIndex((entry) => entry.landmarks.entityIndex.includes(0));
+  expect(chunk).toBeGreaterThan(0);
+  expect(hit(17, 4)).toMatchObject({
+    ...peak,
+    address: { kind: 'landmarks', row: 0, chunk },
+  });
   expect(hit(15, 8)).toMatchObject({ id: 'child' });
   expect(hit(42.5, 3.5)).toMatchObject({ id: 'other' });
+});
+
+it('skips closed detail trees and rejects clipped rows beside an active row', () => {
+  const { scene, overview, level, a, child, camera, at } = setup();
+  const index = buildTargetIndex(scene.snapshot);
+  const presentation = createRegionView(index, overview);
+  const closed = presentation.prepare(camera, selection(level));
+  const ownerAt = vi.spyOn(closed, 'ownerAt');
+  const low = at(15, 3.5);
+  expect(pickScene(scene, camera, low.xCss, low.yCss, 'full', undefined, closed)).toMatchObject({
+    id: 'A',
+  });
+  expect(ownerAt).not.toHaveBeenCalledWith(0);
+
+  level[a] = OPEN;
+  level[child] = FULL;
+  level[overview.model.regionByFragment[3]!] = HIDDEN;
+  camera.flyTo({ centerU: 17, centerV: 4, zoom: 32 }, 0);
+  camera.resize(32, 32);
+  const clipped = presentation.prepare(camera, selection(level), closed);
+  const high = at(19.5, 3.5);
+  expect(clipped.targets.visible('tower')).toBe(true);
+  expect(clipped.targets.visible('high')).toBe(false);
+  expect(pick({ ...scene, camera, ...high })).toMatchObject({ id: 'high' });
+  expect(pickScene(scene, camera, high.xCss, high.yCss, 'full', undefined, clipped)).toMatchObject({
+    id: 'child',
+  });
 });
 
 it('uses the block mean beyond a low envelope, sides outside the footprint and exact peak depth', () => {
@@ -150,14 +207,14 @@ it('uses the block mean beyond a low envelope, sides outside the footprint and e
 });
 
 it('omits the promoted support in isometric view and reuses the index after a peak change', () => {
-  const { hit, camera, view, silhouettes, scene } = setup();
-  const { index, model } = view;
+  const { hit, camera, overview, a, silhouettes, scene } = setup();
+  const { index, model } = overview;
   camera.setViewMode('isometric');
   // Through the empty part of the footprint a ray must reach the ground.
-  silhouettes[0] = { type: 'boxes', boxes: [{ min: [0, 0, 0], max: [0.5, 0.5, 4] }] };
+  silhouettes[a] = { type: 'boxes', boxes: [{ min: [0, 0, 0], max: [0.5, 0.5, 4] }] };
   expect(hit(18.5, 4.5, 2)).toMatchObject({ id: 'A', worldPoint: { z: 0 } });
   model.preparePatch('tower', 0)!.commit();
-  silhouettes[0] = { type: 'boxes', boxes: [{ min: [0, 0, 0], max: [1, 1, 3] }] };
+  silhouettes[a] = { type: 'boxes', boxes: [{ min: [0, 0, 0], max: [1, 1, 3] }] };
   validateOverviewIndex(index, model.regions, scene.snapshot.geometryRevision);
   expect(hit(18.5, 4.5, 0.5)).toMatchObject({ id: 'A', worldPoint: { z: 0.5 } });
   expect(hit(19.5, 3.5, 3)).toMatchObject({ id: 'high', face: 'top' });
@@ -167,14 +224,15 @@ it('omits the promoted support in isometric view and reuses the index after a pe
 });
 
 it('queries transferred runs and a multi-level overview tree without a resident snapshot', () => {
-  const { scene, view, camera, at, silhouettes } = setup(80);
-  const { regions } = view.model;
+  const { scene, overview, level, camera, at } = setup(80);
+  const closed = (_: unknown, i: number) => level[i] === SUMMARY;
+  const regions = overview.model.regions.filter(closed).map(regionShape);
+  const silhouettes = overview.silhouettes.filter(closed);
   const { geometryRevision } = scene.snapshot;
   const ground = scene.snapshot.fragments.filter((f) => f.logicalContainerId !== 'child');
   const index = buildOverviewIndex(regions, geometryRevision, ground);
   const transfer = [
-    index.boxes.buffer,
-    ...regions.flatMap((r) => r.cells.map((c) => c.runs.buffer)),
+    ...new Set([index.boxes.buffer, ...regions.flatMap((r) => r.cells.map((c) => c.runs.buffer))]),
   ];
   const query = structuredClone(
     { ground, index, geometryRevision, regions, silhouettes },
@@ -209,4 +267,176 @@ it('queries transferred runs and a multi-level overview tree without a resident 
   expect(() =>
     validateOverviewIndex(query.index, query.regions, geometryRevision, ground),
   ).toThrow();
+});
+
+it('breaks exact ties by the submission order of each view, including promoted rows', () => {
+  const snapshot = packScene({
+    origin: { u: 0, v: 0 },
+    containers: [
+      { id: 'P', parentId: null },
+      { id: 'L', parentId: 'P' },
+      { id: 'R', parentId: 'P' },
+    ],
+    fragments: ['P', 'R', 'L'].map((id) => ({
+      logicalContainerId: id,
+      fragmentId: 'p:' + id,
+      role: 'primary',
+      spatialHostId: 'P',
+      u: id === 'R' ? 8 : 0,
+      v: 0,
+      spanU: id === 'P' ? 16 : 8,
+      spanV: 4,
+    })),
+    nodes: [{ id: 'right', containerId: 'R' }],
+    landmarks: [{ id: 'left', containerId: 'L', kind: 'marker', footprint: [3, 2] }],
+    placements: [
+      { entityId: 'right', fragmentId: 'p:R', u: 8, v: 1, baseZ: 0, heightEnvelope: 0 },
+      { entityId: 'left', fragmentId: 'p:L', u: 5, v: 1, baseZ: 0, heightEnvelope: 0 },
+    ],
+    edges: [],
+    corridors: [],
+    routes: [],
+  });
+  const scene = prepareScene(snapshot, compileWorldPack(Prisms), 'ties', undefined, {
+    maxInstances: 100,
+  });
+  const overview = scene.overview!;
+  const presentation = createRegionView(buildTargetIndex(snapshot), overview);
+  const camera = createViewportCamera({ widthCss: 600, heightCss: 400, centerU: 8, centerV: 1.5 });
+  // Both objects share a chunk. A node precedes a landmark in the source,
+  // while the left region submits first in isometric view.
+  for (const [left, right] of [
+    [SUMMARY, COARSE],
+    [COARSE, SUMMARY],
+    [FULL, FULL],
+    [SUMMARY, SUMMARY],
+  ] as const) {
+    const level = Uint8Array.of(OPEN, left, right);
+    for (const mode of ['plan', 'isometric'] as const) {
+      camera.setViewMode(mode);
+      const view = presentation.prepare(camera, selection(level));
+      expect(pickScene(scene, camera, 300, 200, 'full', undefined, view)).toMatchObject({
+        id: mode === 'plan' ? 'right' : 'left',
+      });
+      // The last ground in spatial order wins despite reversed fragment indices.
+      const { x, y } = camera.project(8, 3.5, 0, { x: 0, y: 0 });
+      expect(pickScene(scene, camera, x, y, 'full', undefined, view)).toMatchObject({
+        kind: 'container',
+        id: 'R',
+      });
+    }
+  }
+});
+
+it('uses independent shells, assemblies and summary supports within one logical leaf', () => {
+  const { scene } = layoutGraph({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: 257 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      heightEnvelope: 1,
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  const snapshot = packScene({ ...scene, origin: { u: 8, v: 8 } });
+  const binding = prepareScene(snapshot, compileWorldPack(Prisms), 'parts', undefined, {
+    maxInstances: 5000,
+  });
+  const overview = binding.overview!;
+  const { regions } = overview.model;
+  const level = new Uint8Array(regions.length).fill(OPEN);
+  const groups = regions.flatMap((r, i) => {
+    if (!r.rows.length) {
+      return [];
+    }
+    level[i] = SUMMARY;
+    return r.rows.length >= 2 ? [i] : [];
+  });
+  expect(groups.length).toBeGreaterThanOrEqual(3);
+  level[groups[0]!] = COARSE;
+  level[groups[1]!] = FULL;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 1024,
+    heightCss: 1024,
+    centerU: 16,
+    centerV: 16,
+    zoom: 24,
+  });
+  const view = createRegionView(buildTargetIndex(snapshot), overview).prepare(
+    camera,
+    selection(level),
+  );
+  expect(view.detail).toBe('mixed');
+  const points = new Map(scene.placements.map((p) => [p.entityId, p]));
+  for (const part of groups.slice(0, 3)) {
+    const region = regions[part]!;
+    const object = snapshot.nodes[region.rows.find((rank) => rank !== region.peak!.rank)!]!;
+    const { u, v } = points.get(object.id)!;
+    const { x, y } = camera.project(u + 0.02, v + 0.5, 0.18, { x: 0, y: 0 });
+    const query = { ...binding, camera, xCss: x, yCss: y };
+    const coarse = pick({ ...query, detail: 'coarse' });
+    const full = pick({ ...query, detail: 'full' });
+    expect(coarse.worldPoint.z).toBeGreaterThan(full.worldPoint.z);
+    const hit = pickScene(
+      binding,
+      camera,
+      x,
+      y,
+      level[part] === FULL ? 'coarse' : 'full',
+      undefined,
+      view,
+    );
+    if (level[part] === SUMMARY) {
+      expect(hit).toMatchObject({
+        kind: 'container',
+        id: 'R',
+        worldPoint: { z: coarse.worldPoint.z },
+      });
+      const peak = region.peak!;
+      const point = camera.project(peak.u + 0.5, peak.v + 0.5, peak.height, { x: 0, y: 0 });
+      expect(pickScene(binding, camera, point.x, point.y, 'full', undefined, view)).toMatchObject({
+        id: peak.id,
+        containerId: 'R',
+        address: peak.address,
+      });
+    } else {
+      expect(hit).toEqual(level[part] === FULL ? full : coarse);
+    }
+  }
+});
+
+it('retains the pressed peak through a patch replacing it at multiple depths', () => {
+  const { scene } = layoutGraph(summaryGraph());
+  const snapshot = packScene(scene);
+  const world = compileWorldPack(Prisms);
+  const binding = prepareScene(snapshot, world, 'press', undefined, { maxInstances: 1000 });
+  const overview = binding.overview!;
+  const presentation = createRegionView(buildTargetIndex(snapshot), overview);
+  const camera = createViewportCamera({
+    mode: 'plan',
+    widthCss: 1280,
+    heightCss: 720,
+    centerU: 11,
+    centerV: 14,
+    zoom: 5,
+  });
+  const level = new Uint8Array(overview.model.regions.length);
+  const { root, regions } = overview.model;
+  level[root] = OPEN;
+  for (const i of regions[root]!.children) {
+    level[i] = SUMMARY;
+  }
+  const displayed = presentation.prepare(camera, selection(level));
+  const peak = regions[root]!.peak!;
+  const { x, y } = camera.project(peak.u + 0.5, peak.v + 0.5, 0, { x: 0, y: 0 });
+  const before = pickScene(binding, camera, x, y, 'full', undefined, displayed);
+  expect(before).toMatchObject({ id: 'n0', containerId: 'A1' });
+  const press: PressGeometry = { world, attributes: new Map(), regions: new Map() };
+  binding.patch({ patchInstances: vi.fn() }, 'n0', 'metric', 0, press);
+  expect(regions[root]!.peak!.id).not.toBe('n0');
+  const next = presentation.prepare(camera, selection(level), displayed);
+  expect(pickScene(binding, camera, x, y, 'full', undefined, next)).toMatchObject({ id: 'A' });
+  expect(pickScene(binding, camera, x, y, 'full', undefined, displayed, press)).toEqual(before);
 });
