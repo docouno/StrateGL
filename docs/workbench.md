@@ -18,7 +18,7 @@ Open `/?scene=spatial-summaries&mode=plan&motion=reduce` or change `mode` to `is
 
 Zoom in about twice near A. The HUD count rises from 2 to 13 as A reveals its 12 objects and B keeps one peak. Select an ordinary object in A and focus another with the bracket keys. Zoom back out. Focus moves to A and the selection remains stored. Zooming in restores focus unless you intervened, for example by pressing Enter to select A. [Summary rules and measurements](spatial-summaries.md)
 
-Opening and closing a drawer preserves the camera. An Assets action can frame a resident object inside a closed region. Returning from a benchmark restores the overview.
+Opening and closing a drawer preserves the camera and pending focus restoration. An Assets action can frame a resident object inside a closed region. Choosing a different specimen clears graph focus and cancels restoration while preserving the selection. Returning from a benchmark restores the overview.
 
 ## Reproduce a view
 

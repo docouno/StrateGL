@@ -24,7 +24,7 @@ import { createDecorationBuilder, createGroundBuilder, groundRanges } from './gr
 import { unitBoxTemplate } from '../world/geometry.js';
 import {
   prepareRows,
-  type InstancePage,
+  type PlanRun,
   SCENE_BOX,
   prepareInstances,
   prepareInstanceEdits,
@@ -151,15 +151,18 @@ export function prepareScene(
 
   check(Array.isArray(summaryRegions), 'Expected an array of summary regions');
   const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents);
-  const rows = summaryRegions.length ? snapshot.chunks.map(resolveRows) : undefined;
-  const model =
-    rows &&
-    buildSummaries(snapshot, summaryRegions, ({ chunk, kind, row }) => {
-      const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
-      return rows[chunk]![first + row]!.recipe.actualHeight;
-    });
+  let rows: ReturnType<typeof resolveRows>[] | undefined;
+  const model = summaryRegions.length
+    ? buildSummaries(snapshot, summaryRegions, ({ chunk, kind, row }) => {
+        // Capture recipes only after the producer has copied all region IDs.
+        // A host getter can patch the same snapshot during setScene.
+        rows ??= snapshot.chunks.map(resolveRows);
+        const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
+        return rows[chunk]![first + row]!.recipe.actualHeight;
+      })
+    : undefined;
   const conflicts = orderedPlanChunks(snapshot, index);
-  const ordered: InstancePage[] = [];
+  const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];
   const prepareGround = createGroundBuilder(world);
   const prepareDecorations = createDecorationBuilder(world);
@@ -178,7 +181,8 @@ export function prepareScene(
       objectsById,
       register,
       model?.regionByFragment,
-      conflicts[chunkIndex] ? ordered : undefined,
+      conflicts.get(chunkIndex),
+      ordered,
     );
     const portTops = new Float64Array(
       chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,
@@ -199,7 +203,7 @@ export function prepareScene(
     });
     return { ground, pages, decor, portTops };
   });
-  ordered.sort((a, b) => a.order - b.order);
+  ordered.sort((a, b) => a.minRank - b.minRank);
   ordered.forEach((page, i) => {
     page.order = i;
   });
@@ -355,7 +359,6 @@ export function prepareScene(
     append(chunks, mode, detail, out, expanded) {
       let offset = 0;
       let orderCount = 0;
-      const representation = mode === 'plan' ? 'plan' : detail;
       for (const index of chunks) {
         const { ground, pages, decor } = draw[index]!;
         for (const entry of ground) {
@@ -366,13 +369,20 @@ export function prepareScene(
         for (let i = 0; i < pages.length; i++) {
           const page = pages[i]!;
           if (page.visible & (SHOW_VOLUME | SHOW_PEAK)) {
-            if (mode === 'plan' && page.order >= 0) {
-              visibleOrder[orderCount++] = page.order;
+            const peak =
+              page.visible & SHOW_PEAK ? summary!.peakPage(page.region, mode) : undefined;
+            if (mode === 'isometric') {
+              out[offset++] = peak ?? page[detail];
+            } else if (typeof page.plan === 'string') {
+              out[offset++] = peak ?? page.plan;
             } else {
-              out[offset++] =
-                page.visible & SHOW_PEAK
-                  ? summary!.peakPage(page.region, mode)
-                  : page[representation];
+              const rank = peak ? model!.regions[page.region]!.peak!.rank : undefined;
+              for (const run of page.plan) {
+                if (rank === undefined || (rank >= run.minRank && rank <= run.maxRank)) {
+                  run.drawId = peak ?? run.id;
+                  visibleOrder[orderCount++] = run.order;
+                }
+              }
             }
           }
           if (detail === 'full' && page.visible & SHOW_DECOR) {
@@ -384,9 +394,7 @@ export function prepareScene(
         visibleOrder.length = orderCount;
         sortIndices(visibleOrder, ordered.length);
         for (const order of visibleOrder) {
-          const page = ordered[order]!;
-          out[offset++] =
-            page.visible & SHOW_PEAK ? summary!.peakPage(page.region, mode) : page.plan;
+          out[offset++] = ordered[order]!.drawId;
         }
       }
       return summary ? summary.appendBlocks(mode, expanded, out, offset) : offset;

@@ -1,4 +1,4 @@
-import { check, forEachDense } from '../guards.js';
+import { check, own } from '../guards.js';
 import type { RowAddress } from './handle.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
@@ -126,11 +126,14 @@ function reduce(children: Reduction[]): Reduction {
 function hierarchy({ fragments, containers }: SceneSnapshot, ids: readonly string[]) {
   const byId = new Map(fragments.map((f, index) => [f.logicalContainerId, index]));
   const requested = new Set<string>();
-  forEachDense(ids, 'summaryRegions', (id) => {
+  check(Array.isArray(ids), 'Expected an array of summary regions');
+  const length = ids.length;
+  for (let i = 0; i < length; i++) {
+    const id: unknown = own(ids, i);
     check(typeof id === 'string' && byId.has(id), 'Expected a container ID in summaryRegions');
     check(!requested.has(id), 'Duplicate summary region');
     requested.add(id);
-  });
+  }
   const selected = [...requested].sort().map((id) => byId.get(id)!);
   const regionByFragment = new Int32Array(fragments.length).fill(-1);
   selected.forEach((index, region) => {

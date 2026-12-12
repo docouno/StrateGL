@@ -173,14 +173,23 @@ test('preserves the overview on drawer changes and flies to a hidden specimen on
   await page.setViewportSize({ width: 360, height: 720 });
   await openApp(page, query + 'plan');
   const assets = page.getByRole('button', { name: 'Assets', exact: true });
-  // An accidental reset to the initial pose must be observable.
-  const before = camera(await wheel(page, -100));
+  const surface = page.getByRole('application');
+  const near = camera(await wheel(page, -400));
+  await click(page, near.top(2), 'n2');
+  await surface.press('End');
+  await expect.poll(async () => (await frame(page)).focusedId).toBe('n11');
+  const overview = await wheel(page, 300);
+  expect(overview.focusedId).toBe('A');
+  const before = camera(overview);
   await assets.click();
   await page.getByRole('button', { name: 'Close panel' }).click();
   await waitIdle(page);
   const after = camera(await frame(page));
   expect(after.pitch).toBe(before.pitch);
   expect(after.root).toEqual(before.root);
+  // Simply inspecting the drawer keeps the pending keyboard return intact.
+  expect((await wheel(page, -300)).focusedId).toBe('n11');
+  expect((await wheel(page, 300)).focusedId).toBe('A');
 
   await assets.click();
   const target = page.locator('article[data-stage="stage-1"][data-footprint="1x1"] button');
@@ -190,13 +199,19 @@ test('preserves the overview on drawer changes and flies to a hidden specimen on
   ).toBe(true);
   await target.press('Enter');
   await expect(assets).toHaveAttribute('aria-expanded', 'false');
-  await expect(page.getByRole('application')).toBeFocused();
+  await expect(surface).toBeFocused();
   await waitIdle(page);
-  const destination = camera(await frame(page)).top(1);
+  const arrived = await frame(page);
+  expect(arrived).toMatchObject({ focusedId: null, selection: ['n2'] });
+  expect(await surface.getAttribute('aria-activedescendant')).toBeNull();
+  const destination = camera(arrived).top(1);
   expect(destination.x).toBeCloseTo(180);
   expect(destination.y).toBeCloseTo(360);
   await page.mouse.move(180, 360);
   await expect.poll(async () => (await frame(page)).hoveredId).toBe('n1');
+  await page.keyboard.press('Enter');
+  await waitIdle(page);
+  expect((await frame(page)).selection).toEqual(['n2']);
 });
 
 test('enters the overview from Controls, history and benchmark cancellation', async ({ page }) => {

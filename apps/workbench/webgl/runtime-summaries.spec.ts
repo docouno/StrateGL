@@ -375,6 +375,33 @@ test('picks the exposed top and side of a block above a culled source chunk', as
   });
 });
 
+test('captures region IDs once before resolving the replacement recipes', async ({ page }) => {
+  await summaryPage(page, { center: 'n0' });
+  const proof = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    const { scene, point } = window.summaryLab;
+    const summaryRegions = ['A', 'B'];
+    let reads = 0;
+    Object.defineProperty(summaryRegions, 0, {
+      get() {
+        reads++;
+        engine.patchAttribute('n0', 'metric', 0);
+        return 'A';
+      },
+    });
+    const { frameId } = engine.getStats();
+    engine.setScene(scene, { summaryRegions });
+    return { reads, frameId, next: point('n9'), repeat: engine.patchAttribute('n0', 'metric', 0) };
+  });
+  expect(proof).toMatchObject({ reads: 1, repeat: null });
+  await rendered(page, proof.frameId);
+  const hover = () => page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId);
+  await page.mouse.move(320, 210);
+  await expect.poll(hover).toBe('A');
+  await page.mouse.move(proof.next.x, proof.next.y);
+  await expect.poll(hover).toBe('n9');
+});
+
 test('validates replacement options atomically and reuses a copied list across pack changes', async ({
   page,
 }) => {
@@ -384,7 +411,17 @@ test('validates replacement options atomically and reuses a copied list across p
   const proof = await page.evaluate(() => {
     const { engine } = window.runtimeLab;
     const { scene } = window.summaryLab;
-    const invalid = [null, new Array<string>(2), ['A', 'A'], ['A', 'A2'], ['n0'], ['unknown']];
+    const inherited = new Array<string>(1);
+    Object.setPrototypeOf(inherited, ['A']);
+    const invalid = [
+      null,
+      new Array<string>(2),
+      inherited,
+      ['A', 'A'],
+      ['A', 'A2'],
+      ['n0'],
+      ['unknown'],
+    ];
     return invalid.map((list) => {
       try {
         engine.setScene(scene, { summaryRegions: list as string[] });
@@ -394,7 +431,7 @@ test('validates replacement options atomically and reuses a copied list across p
       }
     });
   });
-  expect(proof).toEqual([true, true, true, true, true, true]);
+  expect(proof).toEqual([true, true, true, true, true, true, true]);
   await rendered(
     page,
     await page.evaluate(() => {

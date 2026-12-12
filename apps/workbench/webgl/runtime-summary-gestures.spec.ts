@@ -76,7 +76,21 @@ test('crossing a peak boundary and returning inside the tap radius cancels the g
   expect(await hover(page)).toBe('n0');
   await page.mouse.down();
   await page.mouse.move(323, 210);
+  expect(await hover(page)).toBe('A');
   await page.mouse.move(320, 210);
+  expect(await hover(page)).toBe('n0');
+  await page.mouse.up();
+  expect(await activations(page)).toEqual({ selection: [], background: 0 });
+});
+
+test('uses the held mouse position when a peak shrinks under the pointer', async ({ page }) => {
+  await summaryPage(page, { pitch: 12, center: 'n0' });
+  await page.mouse.move(320, 210);
+  await page.mouse.down();
+  await page.mouse.move(323, 210);
+  expect(await hover(page)).toBe('n0');
+  await showPitch(page, 5, 'n0');
+  expect(await hover(page)).toBe('A');
   await page.mouse.up();
   expect(await activations(page)).toEqual({ selection: [], background: 0 });
 });
@@ -114,6 +128,32 @@ test('reports the stationary pointer target if a rejected hover remains in the h
   expect(await proposals()).toEqual(['n12']);
   await showPitch(page, 5, 'n12');
   expect(await proposals()).toEqual(['n12', 'n12']);
+  expect(await hover(page)).toBe('n3');
+});
+
+test('retries a controlled hover once when the focus observer invalidates its frame', async ({
+  page,
+}) => {
+  await summaryPage(page, { pitch: 12, center: 'n3', controlled: true });
+  await page.mouse.move(320, 210);
+  await page.evaluate(() => {
+    const { engine, api, holdFrames } = window.runtimeLab;
+    engine.interaction.sync({ hover: 'n3' });
+    engine.interaction.setFocus('n3');
+    window.summaryLab.events.hover.length = 0;
+    window.summaryLab.observeFocus = () => {
+      delete window.summaryLab.observeFocus;
+      holdFrames(true);
+      engine.setWorldPack(api.Prisms);
+    };
+  });
+  const proposals = () => page.evaluate(() => window.summaryLab.events.hover.map((e) => e.hit));
+  await showPitch(page, 5, 'n3');
+  expect(await proposals()).toEqual([]);
+  await resume(page);
+  expect(await proposals()).toMatchObject([{ kind: 'container', id: 'A' }]);
+  await showPitch(page, 4, 'n3');
+  expect(await proposals()).toHaveLength(1);
   expect(await hover(page)).toBe('n3');
 });
 

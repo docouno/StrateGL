@@ -250,6 +250,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     () => !disposed,
     canPick,
     !!scene.overview,
+    (event) => input?.retryHover(event.next?.id ?? null),
   );
   let presentation: typeof interactionBinding.presentation | undefined =
     interactionBinding.presentation;
@@ -529,7 +530,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         controlledId !== null &&
         (regions?.targets.visible(controlledId) ?? true) !==
           (candidate?.targets.visible(controlledId) ?? true);
-      const hover = changed ? input!.prepareHover(camera, detail, recheckHover) : undefined;
+      const hover =
+        changed || input!.hoverPending
+          ? input!.prepareHover(camera, detail, recheckHover)
+          : undefined;
       const updates = presentation!.prepare(candidate?.targets, hover);
       if (updates) {
         stagedHighlights = true;

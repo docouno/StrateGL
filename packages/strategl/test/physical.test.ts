@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { pick } from '../src/interaction/pick.js';
 import {
   buildSpatialIndex,
@@ -9,6 +9,7 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from '../src/layout.js';
+import { prepareScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { coarseSilhouette, compileWorldPack, resolveAssemblyRender } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -196,6 +197,64 @@ it('rejects fractional grid slots, out-of-bounds ports and collapsed physical ex
     snapshot.chunks[0]!.nodes.spanU[0] = span;
     expect(() => buildSpatialIndex(snapshot)).toThrow(/object bounds/);
   }
+});
+
+function singleNode(originU: number, u: number, width: number) {
+  const input = scene();
+  return packScene({
+    ...input,
+    origin: { u: originU, v: 0 },
+    fragments: [{ ...input.fragments[0]!, u: originU, spanU: 0.9 }],
+    nodes: [{ id: 'left', containerId: 'root', footprint: [width, 1], attributes: { metric: 1 } }],
+    placements: [{ ...input.placements[0]!, u }],
+    edges: [],
+    routes: [],
+  });
+}
+
+it('keeps a scaled part at a zero world edge inside its local page on install and stage edits', () => {
+  const snapshot = singleNode(-0.9, -0.4, 0.4);
+  expect(snapshot.chunks[0]!.bounds.maxU).toBe(0);
+  const assembly = Prisms.assemblies[0]!;
+  const pack = compileWorldPack({
+    ...Prisms,
+    landmarkFallback: Prisms.node,
+    assemblies: [
+      {
+        id: assembly.id,
+        variants: [
+          {
+            ...assembly.variants[0]!,
+            stages: [
+              {
+                id: 'base',
+                threshold: 0,
+                boxes: [{ min: [0, 0, 0], max: [1, 1, 1], material: 'accent' }],
+              },
+              {
+                id: 'inset',
+                threshold: 1,
+                boxes: [{ min: [0.2, 0, 0], max: [1, 1, 1], material: 'accent' }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  // The inset offset plus its scaled width rounds up from 0.9 to 0.9000000000000001.
+  const binding = prepareScene(snapshot, pack, 'fractional');
+  const backend = { patchInstances: vi.fn() };
+  expect(binding.patch(backend, 'left', 'metric', 0).patch?.attributeRevision).toBe(1);
+  backend.patchInstances.mockClear();
+  expect(binding.patch(backend, 'left', 'metric', 1).patch?.attributeRevision).toBe(2);
+  expect(backend.patchInstances).toHaveBeenCalled();
+});
+
+it('rejects a collapsed Prisms part at render preparation after the footprint survives indexing', () => {
+  const snapshot = singleNode(0, 0, 2 ** -149);
+  expect(buildSpatialIndex(snapshot).entityCount).toBe(1);
+  expect(() => prepareScene(snapshot, world, 'tiny')).toThrow(/Invalid instance scale/);
 });
 
 it('measures the visible shell with the same mapped stage and scale as the renderer', () => {

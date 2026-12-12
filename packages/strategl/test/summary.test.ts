@@ -363,6 +363,18 @@ it('rejects invalid regions and inconsistent ownership, while accepting edges wi
   for (const ids of [null, new Array<string>(1), ['b:A'], ['n0'], ['A', 'A'], ['A2', 'A']]) {
     expect(() => buildSummaries(snapshot, ids as string[], () => 1)).toThrow(/summary/i);
   }
+  const hole = new Array<string>(1);
+  const inherited = ['A'];
+  let reads = 0;
+  Object.defineProperty(inherited, 0, {
+    get() {
+      reads++;
+      return 'A';
+    },
+  });
+  Object.setPrototypeOf(hole, inherited);
+  expect(() => buildSummaries(snapshot, hole, () => 1)).toThrow(/summary/i);
+  expect(reads).toBe(0);
   const fragments = snapshot.fragments.map((f) =>
     f.logicalContainerId === 'A1' ? { ...f, spatialHostId: 'B' } : f,
   );

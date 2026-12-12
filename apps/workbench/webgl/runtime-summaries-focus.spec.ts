@@ -332,3 +332,101 @@ test('publishes the new tree before callbacks and drops old hits after reentrant
     await page.evaluate(() => window.summaryLab.events.hover.map((event) => event.next?.id)),
   ).not.toContain('A');
 });
+
+test('refreshes a warm traversal when a focus listener reinstalls the same snapshot', async ({
+  page,
+}) => {
+  await summaryPage(page);
+  await page.getByRole('application').focus();
+  await page.keyboard.press('Home');
+  await page.evaluate(() => {
+    const { scene } = window.summaryLab;
+    const { engine } = window.runtimeLab;
+    window.summaryLab.observeFocus = () => {
+      delete window.summaryLab.observeFocus;
+      engine.setScene(structuredClone(scene), { summaryRegions: ['A', 'B'] });
+      engine.setScene(scene, { summaryRegions: ['A', 'B'] });
+    };
+  });
+  await page.keyboard.press(']');
+  expect(await page.evaluate(() => window.summaryLab.observeFocus === undefined)).toBe(true);
+  await expect
+    .poll(() => state(page))
+    .toMatchObject({
+      focusedId: 'B',
+      active: { label: 'Container B, 1 item' },
+    });
+  await page.keyboard.press('End');
+  expect(await state(page)).toMatchObject({
+    focusedId: 'n0',
+    active: { label: 'Node n0, in A', level: 3, size: 1 },
+  });
+});
+
+for (const action of ['replaces the scene', 'throws'] as const) {
+  test(`keeps ARIA current when describeTarget ${action} during collapse`, async ({ page }) => {
+    await runtimePage(page);
+    await page.evaluate(
+      ({ graph, action }) => {
+        const { host, layout, mount, scene } = window.runtimeLab;
+        window.addEventListener('error', (event) => {
+          if (event.message.includes('Region description failed')) {
+            host.dataset.caught = 'true';
+            event.preventDefault();
+          }
+        });
+        const engine = mount({
+          scene: layout.packScene(layout.layoutGraph(graph).scene),
+          summaryRegions: ['A', 'B'],
+          viewMode: 'plan',
+          accessibility: {
+            describeTarget(target) {
+              if (target.id === 'A' && host.dataset.described === undefined) {
+                host.dataset.described = target.id;
+                if (action === 'throws') {
+                  throw new Error('Region description failed');
+                }
+                engine.setScene(layout.packScene(scene()));
+              }
+              return target.id;
+            },
+            formatAnnouncement(event) {
+              if (event.type === 'focus' && event.target.id === 'A') {
+                host.dataset.stale = event.target.id;
+              }
+              return event.type === 'focus' ? event.target.id : '';
+            },
+          },
+        });
+        engine.flyTo({ centerU: 11, centerV: 14, zoom: 12 }, 0);
+      },
+      { graph: summaryGraph(), action },
+    );
+    await rendered(page);
+    await page.getByRole('application').focus();
+    const before = await page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      engine.interaction.setFocus('n3');
+      engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+      return engine.getStats().frameId;
+    });
+    await rendered(page, before);
+    const host = page.locator('#host');
+    await expect(host).toHaveAttribute('data-described', 'A');
+    expect(await host.getAttribute('data-stale')).toBeNull();
+    const after = await state(page);
+    expect(after.labels).not.toContain('n3');
+    expect(after.live).toBe('');
+    if (action === 'replaces the scene') {
+      expect(after).toMatchObject({ focusedId: null, active: null });
+    } else {
+      await expect(host).toHaveAttribute('data-caught', 'true');
+      expect(after).toMatchObject({ focusedId: 'A', active: { label: 'Container A, 1 item' } });
+      await page.keyboard.press('Enter');
+      expect(await state(page)).toMatchObject({
+        selection: ['A'],
+        active: { label: 'A', selected: 'true' },
+      });
+    }
+  });
+}

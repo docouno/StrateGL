@@ -1,6 +1,13 @@
 import { expect, it } from 'vitest';
-import { buildFlatScene, layoutGraph, packScene, type PlacedScene } from '../src/layout.js';
+import {
+  buildFlatScene,
+  buildSpatialIndex,
+  layoutGraph,
+  packScene,
+  type PlacedScene,
+} from '../src/layout.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
+import { orderedPlanChunks } from '../src/runtime/plan-order.js';
 import { prepareScene } from '../src/runtime/scene.js';
 import type { CameraView } from '../src/viewport/camera.js';
 import { queryFrustumChunks } from '../src/viewport/frustum.js';
@@ -135,9 +142,72 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
   );
   const overview = binding.overview!;
   const detail = binding.index;
+  const index = overview.index;
+  const detailBuffer = detail.buffer;
+  const overviewBuffer = index.boxes.buffer;
+  const detailBytes = new Uint8Array(detailBuffer).slice();
+  const overviewBytes = new Uint8Array(overviewBuffer).slice();
   const before = frame(whole, [0, 0]);
   const neighbor = overview.model.regions[1]!;
   const clone = structuredClone(neighbor);
+  function verifyPatch(metric: number) {
+    expect(binding.index).toBe(detail);
+    expect(detail.buffer).toBe(detailBuffer);
+    expect(new Uint8Array(detail.buffer)).toEqual(detailBytes);
+    expect(binding.overview).toBe(overview);
+    expect(overview.index).toBe(index);
+    for (const section of [index.boxes, index.indices, index.levels, index.refs]) {
+      expect(section.buffer).toBe(overviewBuffer);
+    }
+    expect(new Uint8Array(overviewBuffer)).toEqual(overviewBytes);
+    expect(overview.model.regions[1]).toBe(neighbor);
+    expect(neighbor).toEqual(clone);
+    expect(snapshot.nodes[0]!.attributes['metric']).toBe(metric);
+
+    // The fixture uses only the first and last Prisms stages. Measure from
+    // source placements without reading the resolved recipes or cached totals.
+    const source = scene.placements.map(({ entityId: id, u, v, heightEnvelope }) => {
+      const tall = id === 'n0' ? metric === 1 : id === 'n9' || id === 'n12';
+      return { id, u, v, height: heightEnvelope * Math.fround(tall ? 0.995 : 0.36) };
+    });
+    const sum = (rows: typeof source) => rows.reduce((total, row) => total + row.height, 0);
+    const inside = (u: number, v: number, spanU: number, spanV: number) =>
+      source.filter((p) => p.u >= u && p.u < u + spanU && p.v >= v && p.v < v + spanV);
+    for (const [i, fragment] of scene.fragments.entries()) {
+      const { u, v, spanU, spanV } = fragment;
+      const rows = inside(u, v, spanU, spanV);
+      const total = overview.model.totals[i]!;
+      const highest = Math.max(...rows.map((p) => p.height));
+      const winner = rows
+        .filter((p) => p.height === highest)
+        .map((p) => p.id)
+        .sort()[0]!;
+      expect(total.count).toBe(rows.length);
+      expect(total.occupiedArea).toBe(rows.length);
+      expect(total.density).toBeCloseTo(rows.length / (spanU * spanV), 6);
+      expect(total.heightSum).toBeCloseTo(sum(rows), 6);
+      expect(total.meanHeight).toBeCloseTo(sum(rows) / rows.length, 6);
+      expect(total.peak?.id).toBe(winner);
+      expect(total.peak?.height).toBeCloseTo(highest, 6);
+    }
+    const region = overview.model.regions[0]!;
+    const leader = metric === 1 ? 'n0' : 'n9';
+    expect(region.peak?.id).toBe(leader);
+    expect(region.cells).toHaveLength(2);
+    for (const cell of region.cells) {
+      const u = region.fragment.u + cell.u;
+      const v = region.fragment.v + cell.v;
+      const group = inside(u, v, cell.spanU, cell.spanV);
+      const rest = group.filter((p) => p.id !== leader);
+      expect(cell.count).toBe(group.length);
+      expect(cell.occupiedArea).toBe(group.length);
+      expect(cell.density).toBeCloseTo(group.length / (cell.spanU * cell.spanV), 6);
+      expect(cell.heightSum).toBeCloseTo(sum(group), 6);
+      expect(cell.meanHeight).toBeCloseTo(sum(group) / group.length, 6);
+      expect(cell.blockCount).toBe(rest.length);
+      expect(cell.blockHeight).toBeCloseTo(rest.length ? sum(rest) / rest.length : 0, 6);
+    }
+  }
   const neighborPages = new Set(
     frame(whole, [1, 1])
       .volumes.filter((row) => row.v < 14)
@@ -151,10 +221,7 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
     leaderChange: ['n0', 'n9'],
     patch: { geometryRevision: 0, attributeRevision: 1 },
   });
-  expect(binding.index).toBe(detail);
-  expect(binding.overview).toBe(overview);
-  expect(overview.model.regions[1]).toBe(neighbor);
-  expect(neighbor).toEqual(clone);
+  verifyPatch(0);
   expect(snapshot.chunks.map((c) => c.attributeRevision)).toEqual(
     revisions.map((revision, i) => revision + Number(i === change.patch!.chunk)),
   );
@@ -180,6 +247,7 @@ it('patches just the changed groups and peak and keeps the neighboring pages and
   expect(writes).toEqual([]);
   expect(frame(whole, [0, 0])).toEqual(changed);
   expect(patch('n0', 'metric', 1).leaderChange).toEqual(['n9', 'n0']);
+  verifyPatch(1);
   expect(frame(whole, [0, 0])).toEqual(before);
   const stable = overview.model.regions[0]!.cells.slice();
   expect(patch('n0', 'lit', true)).toMatchObject({ changedRegion: -1, visualChanged: true });
@@ -300,4 +368,63 @@ it('draws the flat peak and residual support once each in the isometric view', (
     [13, 0],
     [11, 0],
   ]);
+});
+
+it('prunes disjoint strips in the adjacent entity tree even when ground fills the chunk', () => {
+  const count = 1024;
+  const scene = placed(
+    Array.from({ length: 2 * count }, (_, i) => [
+      i % 2 ? 17 : 15.25,
+      11 + Math.floor(i / 2) / count,
+      i % 2 ? 1 : 1.5,
+      1,
+    ]),
+  );
+  const snapshot = structuredClone(
+    packScene({
+      ...scene,
+      nodes: scene.nodes.map((node) => ({ ...node, footprint: [node.footprint![0], 1 / count] })),
+    }),
+  );
+  const index = buildSpatialIndex(snapshot);
+  const target = snapshot.chunks.find((c) => c.nodes.entityIndex.includes(1))!.nodes;
+  const original = target.u;
+  let accesses = 0;
+  Object.defineProperty(target, 'u', {
+    get() {
+      accesses++;
+      return original;
+    },
+  });
+  expect(orderedPlanChunks(snapshot, index).size).toBe(0);
+  expect(accesses).toBeLessThan(count * 2);
+});
+
+it('limits source-order splits to plan runs straddling a conflict', () => {
+  function preparePairs(conflict: boolean) {
+    const scene = placed(
+      Array.from({ length: 256 }, (_, i) => {
+        const pair = Math.floor(i / 2);
+        const u = i % 2 ? pair % 8 : 16 + (pair % 8);
+        return [i === 1 ? (conflict ? 15 : 14) : u, Math.floor(pair / 8), i === 1 ? 2 : 1, 0];
+      }),
+    );
+    return prepare({
+      ...scene,
+      fragments: [{ ...scene.fragments[0]!, u: 0, v: 0, spanU: 32, spanV: 16 }],
+    });
+  }
+  const ordinary = preparePairs(false);
+  const crossing = preparePairs(true);
+  const iso = { ...whole, mode: 'isometric' as const };
+  const pageIds = (f: ReturnType<typeof crossing.frame>) => new Set(f.volumes.map((row) => row.id));
+  expect(ordinary.pages.size).toBe(18);
+  expect(crossing.pages.size).toBe(ordinary.pages.size + 1);
+  expect(pageIds(crossing.frame(iso))).toEqual(pageIds(ordinary.frame(iso)));
+  const plan = crossing.frame(whole);
+  expect(pageIds(plan).size).toBe(5);
+  expect(plan.volumes.slice(0, 2).map((row) => row.u)).toEqual([16, 15]);
+  // The target lies in the second plan run and must keep its own patch address.
+  expect(crossing.patch('2', 'lit', true).patch).not.toBeNull();
+  expect(crossing.writes).toContain(plan.volumes.find((row) => row.u === 17)!.id);
 });

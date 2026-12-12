@@ -77,6 +77,73 @@ it('prunes hidden subtrees of the resident spatial index after a peak change', (
   }
 });
 
+it('prunes interleaved Hilbert buckets even when their preorder ranges bracket the peak', () => {
+  // The distant sibling quantizes both rows of A to the same Hilbert ordinate.
+  // Every spatial bucket then mixes descendants before and after the peak.
+  const width = 2048;
+  const containers = [
+    { id: 'A', parentId: null },
+    ...Array.from({ length: 2 * width }, (_, i) => ({ id: 'c' + i, parentId: 'A' })),
+    { id: 'B', parentId: null },
+  ];
+  const fragments = containers.map(({ id, parentId }, i) => ({
+    fragmentId: 'p:' + id,
+    logicalContainerId: id,
+    spatialHostId: parentId ?? id,
+    role: 'primary' as const,
+    u: parentId ? (i - 1) % width : 0,
+    v: parentId ? Math.floor((i - 1) / width) : id === 'B' ? 65536 : 0,
+    spanU: id === 'A' ? width : 1,
+    spanV: id === 'A' ? 2 : 1,
+  }));
+  const leaves = fragments.slice(1);
+  const index = buildTargetIndex(
+    packScene({
+      origin: { u: 0, v: 0 },
+      containers,
+      fragments,
+      nodes: leaves.map(({ logicalContainerId }, i) => ({
+        id: 'n' + i,
+        containerId: logicalContainerId,
+      })),
+      placements: leaves.map(({ fragmentId, u, v }, i) => ({
+        entityId: 'n' + i,
+        fragmentId,
+        u,
+        v,
+        baseZ: 0,
+        heightEnvelope: 1,
+      })),
+      landmarks: [],
+      corridors: [],
+      routes: [],
+      edges: [],
+    }),
+  );
+  const table = buildFocusTraversal(index);
+  const camera = { mode: 'plan' as const, centerU: 900, centerV: 1 };
+  expect(table.byDirection('n2048', 'ArrowRight', camera)).toBe('n2049');
+  for (const peak of ['n2048', 'n4095', 'n2048']) {
+    let queries = 0;
+    index.view = {
+      visible(id) {
+        queries++;
+        return id === 'A' || id === 'B' || id === peak || id === 'n4096';
+      },
+      peak: (id) => (id === 'A' ? peak : undefined),
+      collapsedAncestor(id) {
+        queries++;
+        return id === 'A' || id === 'B' || id === 'n4096' ? undefined : 'A';
+      },
+    };
+    for (const current of [peak, null, 'A']) {
+      queries = 0;
+      expect(table.byDirection(current, 'ArrowRight', camera)).toBe(peak);
+      expect(queries).toBeLessThan(256);
+    }
+  }
+});
+
 function hit(controller: InteractionController, id: string) {
   const target = controller.getTarget(id);
   if (target?.kind !== 'node') {

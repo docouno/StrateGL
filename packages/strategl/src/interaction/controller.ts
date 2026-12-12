@@ -334,6 +334,7 @@ export function createInteractionControllerWithLifetime(
   isLive: () => boolean,
   isHitCurrent = () => true,
   waitForFrame = false,
+  onStaleHover?: (event: HoverChangeEvent) => void,
 ): {
   controller: InteractionController;
   presentation: InteractionPresentation;
@@ -411,15 +412,17 @@ export function createInteractionControllerWithLifetime(
     callback: (event: Event) => void,
     event: Event,
     requiresPresentation = false,
+    onStale?: (event: Event) => void,
   ): void {
     const targetIndex = index;
     const scene = generation;
     eventQueue.push(() => {
-      if (
-        scene === generation &&
-        targetIndex === index &&
-        (!requiresPresentation || isHitCurrent())
-      ) {
+      if (scene !== generation || targetIndex !== index) {
+        return;
+      }
+      if (requiresPresentation && !isHitCurrent()) {
+        onStale?.(event);
+      } else {
         callback(event);
       }
     });
@@ -677,7 +680,12 @@ export function createInteractionControllerWithLifetime(
       next = hoveredTarget;
     }
     if (onHoverChange !== undefined) {
-      enqueue(onHoverChange, { previousId, previous, next, hit, source }, hit !== null);
+      enqueue(
+        onHoverChange,
+        { previousId, previous, next, hit, source },
+        hit !== null,
+        hoverControlled ? onStaleHover : undefined,
+      );
     }
     drain();
   }
@@ -769,6 +777,7 @@ export function createInteractionControllerWithLifetime(
             source: frame.hit === undefined ? 'scene' : 'pointer',
           },
           frame.hit !== null && frame.hit !== undefined,
+          hoverControlled ? onStaleHover : undefined,
         );
       }
     },

@@ -130,6 +130,10 @@ export function Workbench() {
     if (!session?.engine.flyToEntity(id, { paddingCss: 32, durationMs: 240 })) {
       return;
     }
+    // Choosing another specimen cancels any pending return to a hidden graph target.
+    if (session.engine.interaction.focusedId !== id) {
+      session.engine.interaction.setFocus(null);
+    }
     const rect = session.surface.getBoundingClientRect();
     const cardPanel = panel.current?.getBoundingClientRect();
     const x = rect.left + rect.width / 2;

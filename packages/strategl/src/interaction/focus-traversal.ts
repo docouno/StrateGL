@@ -475,19 +475,19 @@ interface FocusPreorderTables {
 
 /** Build from a validated TargetIndex (shared with InteractionController). */
 export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
-  // Build pre-order tables and entityTree in nested scopes so V8 Ignition releases
-  // build scratch and entityOrders before building containerTree.
-  const { tables, entityTree } = buildPreorderAndEntityTree(index);
-  const containerTree = buildFocusSpatialTree(tables.containerEntries, tables.centers);
-  return createFocusTraversal(index, tables, entityTree, containerTree);
-}
-
-function buildPreorderAndEntityTree(index: TargetIndex): {
-  readonly tables: FocusPreorderTables;
-  readonly entityTree: FocusSpatialTree;
-} {
   const { tables, entityOrders } = buildFocusPreorder(index);
-  return { tables, entityTree: buildFocusSpatialTree(entityOrders, tables.centers) };
+  const entityTree = buildFocusSpatialTree(entityOrders, tables.centers);
+  // Reuse the sort input for the inverse permutation. Small flat trees use
+  // the input directly and have no internal buckets to prune.
+  const leafByEntity = entityTree.leafOrder === entityOrders ? undefined : entityOrders;
+  if (leafByEntity) {
+    for (let i = 0; i < entityTree.leafOrder.length; i++) {
+      const slot = tables.slotByOrder[entityTree.leafOrder[i]!]!;
+      leafByEntity[slot - index.containerCount] = i;
+    }
+  }
+  const containerTree = buildFocusSpatialTree(tables.containerEntries, tables.centers);
+  return createFocusTraversal(index, tables, entityTree, containerTree, leafByEntity);
 }
 
 interface SortedBranchMembers {
@@ -824,6 +824,7 @@ function createFocusTraversal(
   }: FocusPreorderTables,
   entityTree: FocusSpatialTree,
   containerTree: FocusSpatialTree,
+  leafByEntity: Uint32Array | undefined,
 ): FocusTraversal {
   const { snapshot, containerCount, nodeCount } = index;
   const landmarkBase = containerCount + nodeCount;
@@ -905,8 +906,37 @@ function createFocusTraversal(
     return forward ? subtreeEnds[slot]! : orderBySlot[slot]!;
   }
 
-  function visibleRange(min: number, max: number): boolean {
-    return visibleOrder(min, true) <= max;
+  function visibleRange(
+    min: number,
+    max: number,
+    tree: FocusSpatialTree,
+    leafStart: number,
+    leafEnd: number,
+  ): boolean {
+    const view = index.view!;
+    const region = view.collapsedAncestor(idAt(min));
+    if (region === undefined || max >= subtreeEnds[index.slots.get(region)!]!) {
+      return true;
+    }
+    // Inside a closed subtree there are no visible child containers. Entity
+    // buckets may all straddle the peak's preorder rank, but only one owns it.
+    if (tree === containerTree) {
+      return false;
+    }
+    const peak = view.peak(region);
+    if (peak === undefined || peak === null) {
+      return false;
+    }
+    const slot = index.slots.get(peak)!;
+    const order = orderBySlot[slot]!;
+    if (order < min || order > max) {
+      return false;
+    }
+    if (!leafByEntity) {
+      return true;
+    }
+    const leaf = leafByEntity[slot - containerCount]!;
+    return leaf >= leafStart && leaf < leafEnd;
   }
 
   function byOrder(current: string | null, key: FocusOrderKey): string | null {

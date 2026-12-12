@@ -20,7 +20,15 @@ export interface FocusSpatialTree {
   readonly levelBounds: Uint32Array;
 }
 
-type IncludeRange = (first: number, last: number) => boolean;
+// Preorder extrema only bound a bucket's contents. Its half-open Hilbert
+// interval identifies exactly which leaves belong to it.
+type IncludeRange = (
+  first: number,
+  last: number,
+  tree: FocusSpatialTree,
+  leafStart: number,
+  leafEnd: number,
+) => boolean;
 
 class SearchHeap {
   size = 0;
@@ -325,6 +333,27 @@ export function buildFocusSpatialTree(
   return { leafOrder, nodeBoxes, nodeOrderRanges, levelBounds };
 }
 
+function includesNode(
+  tree: FocusSpatialTree,
+  node: number,
+  lvl: number,
+  start: number,
+  end: number,
+  include: IncludeRange | undefined,
+): boolean {
+  const first = Math.max(start, tree.nodeOrderRanges[node * 2]!);
+  const last = Math.min(end - 1, tree.nodeOrderRanges[node * 2 + 1]!);
+  if (first > last) {
+    return false;
+  }
+  if (!include) {
+    return true;
+  }
+  const width = SPATIAL_NODE_SIZE ** (lvl + 1);
+  const leafStart = (node - tree.levelBounds[lvl]!) * width;
+  return include(first, last, tree, leafStart, leafStart + width);
+}
+
 function enqueueDirectionNode(
   tree: FocusSpatialTree,
   node: number,
@@ -343,13 +372,10 @@ function enqueueDirectionNode(
   bestScore: number,
   include: IncludeRange | undefined,
 ): void {
-  const { nodeBoxes, nodeOrderRanges } = tree;
-  const first = Math.max(start, nodeOrderRanges[node * 2]!);
-  const last = Math.min(end - 1, nodeOrderRanges[node * 2 + 1]!);
-  if (first > last || (include && !include(first, last))) {
+  if (!includesNode(tree, node, lvl, start, end, include)) {
     return;
   }
-  if (!projectNodeBox(nodeBoxes, node, u, v, z, iso)) {
+  if (!projectNodeBox(tree.nodeBoxes, node, u, v, z, iso)) {
     sharedHeap.push(node, lvl, 1, 0);
     return;
   }
@@ -392,14 +418,11 @@ function enqueueNearestNode(
   bestRadius: number,
   include: IncludeRange | undefined,
 ): void {
-  const { nodeBoxes, nodeOrderRanges } = tree;
-  const first = Math.max(start, nodeOrderRanges[node * 2]!);
-  const last = Math.min(end - 1, nodeOrderRanges[node * 2 + 1]!);
-  if (first > last || (include && !include(first, last))) {
+  if (!includesNode(tree, node, lvl, start, end, include)) {
     return;
   }
   let minDist = 0;
-  if (projectNodeBox(nodeBoxes, node, u, v, z, iso)) {
+  if (projectNodeBox(tree.nodeBoxes, node, u, v, z, iso)) {
     const sxLo = projectedBox[0]!;
     const sxHi = projectedBox[1]!;
     const syLo = projectedBox[2]!;
@@ -515,7 +538,7 @@ export function queryDirection(
       }
       for (let cursor = first; cursor < limit; cursor++) {
         const i = leafOrder[cursor]!;
-        if (i < start || i >= end || (include && !include(i, i))) {
+        if (i < start || i >= end || (include && !include(i, i, tree, cursor, cursor + 1))) {
           continue;
         }
         const base = i * 3;
@@ -644,7 +667,7 @@ export function queryNearest(
       }
       for (let cursor = first; cursor < limit; cursor++) {
         const i = leafOrder[cursor]!;
-        if (i < start || i >= end || (include && !include(i, i))) {
+        if (i < start || i >= end || (include && !include(i, i, tree, cursor, cursor + 1))) {
           continue;
         }
         const base = i * 3;

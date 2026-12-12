@@ -344,7 +344,8 @@ export function attachAccessibility(
   const borrowed: Array<readonly [string, string | null]> = [];
 
   let snapshot: SceneSnapshot | undefined = controller.snapshot;
-  let targets = getControllerTargetIndex(controller)?.view;
+  let index = getControllerTargetIndex(controller);
+  let targets = index?.view;
   let selection: readonly string[] = controller.selection;
   let selectedIds = new Set(selection);
   let focusedId: string | null = null;
@@ -418,10 +419,10 @@ export function attachAccessibility(
   }
 
   function table(): FocusTraversal {
-    // The preorder and spatial trees stay resident. Each query consults the
-    // current view on the controller's shared index.
+    // A listener can install another scene and put the original snapshot
+    // back before the next refresh. Traversal belongs to a specific index.
     const currentSnapshot = controller.snapshot;
-    if (currentSnapshot !== snapshot) {
+    if (currentSnapshot !== snapshot || getControllerTargetIndex(controller) !== index) {
       return buildFocusTraversal(targetIndexFor(currentSnapshot));
     }
     return (traversal ??= buildFocusTraversal(targetIndexFor(currentSnapshot)));
@@ -433,11 +434,12 @@ export function attachAccessibility(
     resolvedTarget?: InteractionTarget,
   ): FocusTargetInfo | null {
     const currentSnapshot = controller.snapshot;
-    const currentView = getControllerTargetIndex(controller)?.view;
+    const currentIndex = getControllerTargetIndex(controller);
+    const currentView = currentIndex?.view;
     if (!isPresented(currentView, targetId)) {
       return null;
     }
-    if (currentSnapshot === snapshot && currentView === targets) {
+    if (currentSnapshot === snapshot && currentIndex === index && currentView === targets) {
       if (focusedTarget !== null && focusedTarget.id === targetId) {
         return focusedTarget.selected === selected
           ? focusedTarget
@@ -529,17 +531,13 @@ export function attachAccessibility(
     publishLive(formatEvent(event));
   }
 
-  function renderActive(target: FocusTargetInfo | null, changed: boolean): void {
+  function renderActive(target: FocusTargetInfo | null, changed: boolean, name: string): void {
     if (!target) {
       surface.removeAttribute('aria-activedescendant');
       setAttribute(tree, 'aria-hidden', 'true');
       hideEntry(entries[0]);
       hideEntry(entries[1]);
       activeSlotVisible = false;
-      return;
-    }
-    const name = displayName(target);
-    if (disposed) {
       return;
     }
     const activate = changed || !activeSlotVisible;
@@ -584,14 +582,27 @@ export function attachAccessibility(
     }
   }
 
+  // Host callbacks can synchronously replace the scene or change the interaction.
+  function stillCurrent(focus: string | null, selected: readonly string[]): boolean {
+    return (
+      !disposed &&
+      controller.snapshot === snapshot &&
+      getControllerTargetIndex(controller) === index &&
+      index?.view === targets &&
+      controller.focusedId === focus &&
+      controller.selection === selected
+    );
+  }
+
   function syncDom(notify: boolean): void {
     const nextSnapshot = controller.snapshot;
-    const nextTargets = getControllerTargetIndex(controller)?.view;
+    const nextIndex = getControllerTargetIndex(controller);
+    const nextTargets = nextIndex?.view;
     const nextFocus = controller.focusedId;
     const nextSelection = controller.selection;
     const focusChanged = nextFocus !== focusedId;
     const selectionChanged = nextSelection !== selection;
-    const sceneChanged = nextSnapshot !== snapshot;
+    const sceneChanged = nextSnapshot !== snapshot || nextIndex !== index;
     const viewChanged = nextTargets !== targets;
     if (
       notify &&
@@ -606,11 +617,12 @@ export function attachAccessibility(
     const intent = sceneChanged || viewChanged ? null : pending;
     if (sceneChanged) {
       snapshot = nextSnapshot;
+      index = nextIndex;
       traversal = undefined;
       fallbackIndex = undefined;
       fallbackScanWork = 0;
     }
-    if (viewChanged) {
+    if (sceneChanged || viewChanged) {
       targets = nextTargets;
       lives[0].textContent = '';
       lives[1].textContent = '';
@@ -620,6 +632,7 @@ export function attachAccessibility(
       resetIntent();
     }
     let previousIds: ReadonlySet<string> | null = null;
+    let nextIds = selectedIds;
     let singleDelta: SelectionDelta | undefined;
     let cleared = false;
     if (selectionChanged) {
@@ -632,33 +645,56 @@ export function attachAccessibility(
         ) {
           singleDelta = { id: intent.targetId, added: false };
         }
-        selectedIds.clear();
       } else {
         const delta =
           selectedIds.size === selection.length
             ? findSingleSelectionDelta(selection, nextSelection)
             : undefined;
         if (delta !== undefined && delta.added !== selectedIds.has(delta.id)) {
-          if (delta.added) {
-            selectedIds.add(delta.id);
-          } else {
-            selectedIds.delete(delta.id);
-          }
           singleDelta = delta;
         } else {
           previousIds = selectedIds;
-          selectedIds = new Set(nextSelection);
+          nextIds = new Set(nextSelection);
         }
+      }
+    }
+    activeDomDirty = true;
+    const selected =
+      nextFocus !== null &&
+      nextSelection.length > 0 &&
+      (singleDelta?.id === nextFocus ? singleDelta.added : nextIds.has(nextFocus));
+    const target = nextFocus === null ? null : resolveTargetInfo(nextFocus, selected);
+    let name = '';
+    if (target) {
+      try {
+        name = displayName(target);
+      } catch (error) {
+        if (stillCurrent(nextFocus, nextSelection)) {
+          renderActive(target, focusChanged || viewChanged, defaultDescription(target));
+        }
+        throw error;
+      }
+    }
+    if (!stillCurrent(nextFocus, nextSelection)) {
+      return;
+    }
+    renderActive(target, focusChanged || viewChanged, name);
+    // Commit the selection delta only after the description is accepted.
+    // A reentrant replacement must resolve pending announcements on its own index.
+    if (selectionChanged) {
+      if (nextSelection.length === 0) {
+        selectedIds.clear();
+      } else if (singleDelta) {
+        if (singleDelta.added) {
+          selectedIds.add(singleDelta.id);
+        } else {
+          selectedIds.delete(singleDelta.id);
+        }
+      } else {
+        selectedIds = nextIds;
       }
       selection = nextSelection;
       resetIntent();
-    }
-    activeDomDirty = true;
-    const target =
-      nextFocus === null ? null : resolveTargetInfo(nextFocus, selectedIds.has(nextFocus));
-    renderActive(target, focusChanged || viewChanged);
-    if (disposed) {
-      return;
     }
     activeDomDirty = false;
     focusedTarget = target;
@@ -669,6 +705,9 @@ export function attachAccessibility(
     const messages: string[] = [];
     if (focusChanged || (viewChanged && target !== null)) {
       const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
+      if (!stillCurrent(nextFocus, nextSelection)) {
+        return;
+      }
       if (msg.length > 0) {
         messages.push(msg);
       }
@@ -689,7 +728,7 @@ export function attachAccessibility(
         }
       }
     }
-    if (messages.length > 0) {
+    if (messages.length > 0 && stillCurrent(nextFocus, nextSelection)) {
       publishLive(messages.join(' '));
     }
   }
@@ -803,6 +842,7 @@ export function attachAccessibility(
       unsub();
     } finally {
       snapshot = undefined;
+      index = null;
       targets = undefined;
       selection = EMPTY_SELECTION;
       traversal = undefined;

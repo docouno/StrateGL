@@ -181,11 +181,10 @@ export function attachNavigation<Press>(
     }
   }
 
-  function reportHover(event: PointerEvent): void {
+  function reportHover(event: PointerEvent, held = false): void {
     if (
       !disposed &&
-      contacts.length === 0 &&
-      event.buttons === 0 &&
+      (held || (contacts.length === 0 && event.buttons === 0)) &&
       event.pointerType !== 'touch'
     ) {
       pointer?.hover(
@@ -269,6 +268,9 @@ export function attachNavigation<Press>(
         panX = c.x;
         panY = c.y;
         pointer?.clearHover();
+      }
+      if (!dragging) {
+        reportHover(event, true);
       }
       return;
     }

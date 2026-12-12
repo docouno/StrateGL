@@ -39,6 +39,8 @@ interface Tap {
 type Hover = PickResult | null | undefined;
 
 interface RuntimeInput {
+  readonly hoverPending: boolean;
+  retryHover(id: string | null): void;
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
   commit(hover: Hover): void;
   flush(refresh?: boolean): void;
@@ -239,6 +241,16 @@ export function attachRuntimeInput(
   });
 
   return {
+    get hoverPending() {
+      return pointerKnown && proposed === undefined;
+    },
+    retryHover(id) {
+      // An earlier callback invalidated the frame before the host received
+      // this proposal. Re-pick the current point on the next usable view.
+      if (pointerKnown && proposed === id) {
+        proposed = undefined;
+      }
+    },
     prepareHover(candidate, detail, visibilityChanged) {
       if (!pointerKnown) {
         return undefined;
