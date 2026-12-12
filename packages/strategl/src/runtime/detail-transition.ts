@@ -106,6 +106,7 @@ function pair(size: number): Pair {
 }
 
 interface DetailTransition {
+  readonly running: boolean;
   prepare(camera: CameraView, goal: Cut, now: number, reduced: boolean): Pair | undefined;
   commit(goal: Cut, step: Pair | undefined): void;
   reset(): void;
@@ -169,6 +170,10 @@ export function createDetailTransition(index: TargetIndex, model: SummaryModel):
 
   return {
     prepare,
+    get running() {
+      // A committed pair at weight zero has started but still draws one view.
+      return shown !== undefined;
+    },
     commit(goal: Cut, step: Pair | undefined) {
       settled = goal;
       shown = step;

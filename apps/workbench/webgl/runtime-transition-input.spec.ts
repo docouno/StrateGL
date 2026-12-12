@@ -361,23 +361,39 @@ test('a media change settles immediately and a motion override takes precedence'
   await expectIdle(page);
 });
 
-test('stops the current blend even if motion resumes before the next frame', async ({ page }) => {
+test('a brief motion restriction cancels only a started transition', async ({ page }) => {
   await summaryPage(page, { manual: true, center: 'n3' });
+  function toggle() {
+    return page.evaluate(() => {
+      const { engine } = window.runtimeLab;
+      engine.setReducedMotion(true);
+      engine.setReducedMotion(false);
+      return engine.getStats().idle;
+    });
+  }
+
+  // No animation is running. A new request before the next RAF still animates.
+  const idle = await toggle();
   await step(page, 0, 12);
   expect((await step(page, 45)).detailTransition?.weightB).toBe(0.25);
-  await page.evaluate(() => {
-    const { engine } = window.runtimeLab;
-    engine.setReducedMotion(true);
-    engine.setReducedMotion(false);
-  });
+  expect(idle).toBe(true);
+  await toggle();
   expect(await step(page, 45)).toMatchObject({
     detail: 'full',
     detailTransition: null,
     idle: true,
   });
   await expectIdle(page);
-  await step(page, 0, 0.5);
-  expect((await step(page, 45)).detailTransition?.weightB).toBe(0.25);
+
+  // The return has started, even though its first weight is still zero.
+  expect(await step(page, 0, 0.5)).toMatchObject({ detailTransition: null, idle: false });
+  await toggle();
+  expect(await step(page, 45)).toMatchObject({
+    detail: 'summary',
+    detailTransition: null,
+    idle: true,
+  });
+  await expectIdle(page);
 });
 
 test('rechecks a stationary pointer when the same object changes silhouette', async ({ page }) => {

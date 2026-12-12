@@ -495,9 +495,11 @@ export function createLodFrame(
     reset(): void {
       transition.reset();
     },
-    commit(): boolean {
+    get transitioning(): boolean {
+      return transition.running;
+    },
+    commit(): void {
       transition.commit(choice, step);
-      return !!step;
     },
     prepare(
       marginCss: number,

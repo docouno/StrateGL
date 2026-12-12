@@ -484,7 +484,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (next !== reduce) {
       reduce = next;
       camera.setReducedMotion(reduce);
-      if (reduce && lodFrame) {
+      if (reduce && lodFrame?.transitioning) {
         // A second preference change before the next RAF must not revive the blend.
         lodFrame.reset();
         invalidate();
@@ -630,7 +630,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         'Unexpected main view submission',
       );
       stagedHighlights = false;
-      const transitioning = lodFrame?.commit();
+      lodFrame?.commit();
       selection = lodFrame?.selection;
       if (blend) {
         transitionStats.active = blend.active;
@@ -668,7 +668,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       directDetail = detail;
       presentation!.commit();
       input!.commit();
-      if (animated || transitioning) {
+      if (animated || lodFrame?.transitioning) {
         invalidate();
       }
       try {
