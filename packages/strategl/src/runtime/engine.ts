@@ -485,6 +485,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       reduce = next;
       camera.setReducedMotion(reduce);
       if (reduce && lodFrame) {
+        // A second preference change before the next RAF must not revive the blend.
+        lodFrame.reset();
         invalidate();
       }
     }
@@ -621,9 +623,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
 
+      const submittedB = blend?.submittedB ?? 0;
       check(
         expected === undefined ||
-          (expected === renderer.submittedInstances && lodFrame!.expectedB === renderer.submittedB),
+          (expected === renderer.submittedInstances && lodFrame!.expectedB === submittedB),
         'Unexpected main view submission',
       );
       stagedHighlights = false;
@@ -632,8 +635,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (blend) {
         transitionStats.active = blend.active;
         transitionStats.weightB = blend.weightB;
-        transitionStats.submittedB = renderer.submittedB;
-        transitionStats.submittedA = renderer.submittedInstances - renderer.submittedB;
+        transitionStats.submittedB = submittedB;
+        transitionStats.submittedA = renderer.submittedInstances - submittedB;
       }
       sample.detailTransition = blend ? transitionStats : null;
       sample.submittedInstances = renderer.submittedInstances;

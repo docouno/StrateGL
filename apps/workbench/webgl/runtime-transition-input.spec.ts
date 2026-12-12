@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { runtimePage, startFrames } from './runtime-fixture.js';
 import { summaryPage } from './runtime-summaries-fixture.js';
 import { neighbors } from './summary-graph.js';
 
@@ -358,4 +359,56 @@ test('a media change settles immediately and a motion override takes precedence'
   await page.evaluate(() => window.runtimeLab.engine.setReducedMotion(true));
   expect(await step(page, 1)).toMatchObject({ detail: 'full', detailTransition: null });
   await expectIdle(page);
+});
+
+test('stops the current blend even if motion resumes before the next frame', async ({ page }) => {
+  await summaryPage(page, { manual: true, center: 'n3' });
+  await step(page, 0, 12);
+  expect((await step(page, 45)).detailTransition?.weightB).toBe(0.25);
+  await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    engine.setReducedMotion(true);
+    engine.setReducedMotion(false);
+  });
+  expect(await step(page, 45)).toMatchObject({
+    detail: 'full',
+    detailTransition: null,
+    idle: true,
+  });
+  await expectIdle(page);
+  await step(page, 0, 0.5);
+  expect((await step(page, 45)).detailTransition?.weightB).toBe(0.25);
+});
+
+test('rechecks a stationary pointer when the same object changes silhouette', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { layout, scene, mount } = window.runtimeLab;
+    const engine = mount({
+      scene: layout.packScene(scene(0, 1)),
+      viewMode: 'isometric',
+      lod: { maxInstances: 100 },
+      reducedMotion: false,
+    });
+    engine.flyTo({ centerU: -0.2, centerV: -0.2, zoom: 10 }, 0);
+  });
+  await startFrames(page);
+  await page.evaluate(() => {
+    window.runtimeLab.engine.flyTo({ centerU: -0.2, centerV: -0.2, zoom: 24 }, 0);
+  });
+  await step(page, 0);
+  // Only the coarse shell covers the center at this fixed camera position.
+  await page.mouse.move(320, 210);
+  expect(await step(page, 90)).toMatchObject({
+    detail: 'coarse',
+    detailTransition: { weightB: 0.5, active: 'a' },
+    visibleInstances: 1,
+    hoveredId: 'test-0',
+  });
+  expect(await step(page, 1)).toMatchObject({
+    detail: 'full',
+    detailTransition: { active: 'b' },
+    visibleInstances: 1,
+    hoveredId: null,
+  });
 });

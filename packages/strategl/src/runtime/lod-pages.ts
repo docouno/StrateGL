@@ -156,6 +156,7 @@ export function createLodFrame(
     highlights: [] as string[],
     weightB: 0,
     active: 'a' as 'a' | 'b',
+    submittedB: 0,
   };
   const blockTrees = summary.blocks.map(indexPages);
   let pass = 0;

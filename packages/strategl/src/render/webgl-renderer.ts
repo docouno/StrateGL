@@ -55,6 +55,8 @@ export interface DetailBlend {
   readonly weightB: number;
   readonly active: 'a' | 'b';
   readonly highlights: readonly ResourceId[];
+  /** Output for the engine to read only after a successful draw. */
+  submittedB: number;
 }
 
 interface ColorTarget {
@@ -276,7 +278,6 @@ function lineInstances(lines: readonly LineMesh[], palette?: RenderPalette): num
 export class WebGLRenderer {
   readonly resources: GLResources;
   attributeUploadBytes = 0;
-  submittedB = 0;
   private readonly linearPalette: Record<RenderPaletteRole, LinearColor> = {
     field: [1, 1, 1, 1],
     outline: [1, 1, 1, 1],
@@ -1414,10 +1415,9 @@ export class WebGLRenderer {
     this.prepareView(frame, chunks, ids, next);
     gl.disable(gl.SCISSOR_TEST);
     let submitted = this.drawView(frame, chunks, ids);
-    this.submittedB = 0;
     if (blend) {
       const colorB = this.secondTarget();
-      this.submittedB = this.drawView(frame, chunks, next);
+      const rowsB = this.drawView(frame, chunks, next);
       this.blendViews(colorB, blend.weightB);
       const { centerU, centerV, zoom, mode } = frame.camera;
       const iso = mode === 'isometric';
@@ -1432,10 +1432,8 @@ export class WebGLRenderer {
         iso,
         true,
       );
-      submitted += this.submittedB + highlights;
-      if (blend.active === 'b') {
-        this.submittedB += highlights;
-      }
+      submitted += rowsB + highlights;
+      blend.submittedB = rowsB + (blend.active === 'b' ? highlights : 0);
     } else if (
       this.lod &&
       transition?.method === 'composite' &&

@@ -48,8 +48,6 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
   /** Main view only, committed with the last successful draw. */
   readonly submittedInstances: number;
-  /** Rows of the second view included in submittedInstances, zero for single views. */
-  readonly submittedB: number;
   draw(frame: RenderFrame, blend?: DetailBlend): boolean;
   /** Price a resident chunk with its overlay before submitting the frame. */
   instanceCount(id: ResourceId, frame: RenderFrame): number;
@@ -158,7 +156,6 @@ function createBackend(
   let previewChunkUploads = 0;
   let attributeUploadBytes = 0;
   let submittedInstances = 0;
-  let submittedB = 0;
   let maxWidth = 0;
   let maxHeight = 0;
   const templates = new Map<ResourceId, TemplateData>();
@@ -414,9 +411,6 @@ function createBackend(
     get submittedInstances() {
       return submittedInstances;
     },
-    get submittedB() {
-      return submittedB;
-    },
     instanceCount(id, frame) {
       return state === 'ready' ? renderer!.instanceCount(id, frame.palette) : 0;
     },
@@ -665,7 +659,6 @@ function createBackend(
         return false;
       }
       submittedInstances = submitted;
-      submittedB = active.submittedB;
       chunkUploads = pendingChunkUploads;
       previewChunkUploads = pendingPreviewUploads;
       attributeUploadBytes = active.attributeUploadBytes;
