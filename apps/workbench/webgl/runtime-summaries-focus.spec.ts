@@ -416,6 +416,64 @@ test('refreshes a warm traversal when a focus listener reinstalls the same snaps
   });
 });
 
+test('publishes the collapsed tree after a nested selection sync in describeTarget', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const result = await page.evaluate(async (graph) => {
+    const { host, layout, mount, ticks } = window.runtimeLab;
+    const events: string[] = [];
+    let synced = false;
+    const engine = mount({
+      scene: layout.packScene(layout.layoutGraph(graph).scene),
+      summaryRegions: ['A', 'B'],
+      viewMode: 'plan',
+      interaction: {
+        selection: ['n2'],
+        onFocusChange: ({ source, next }) => events.push(source + ' ' + next?.id),
+        onSelectionChange: () => events.push('selection'),
+      },
+      accessibility: {
+        describeTarget(target) {
+          if (!synced && target.id === 'A') {
+            synced = true;
+            engine.interaction.sync({ selection: ['A'] });
+          }
+          return target.id;
+        },
+      },
+    });
+    engine.flyTo({ centerU: 11, centerV: 14, zoom: 12 }, 0);
+    await ticks(2);
+    const surface = host.querySelector<HTMLElement>('[role="application"]')!;
+    surface.focus();
+    engine.interaction.setFocus('n3');
+    function readActive() {
+      const { focusedId, selection } = engine.interaction;
+      const active = document.getElementById(surface.getAttribute('aria-activedescendant')!);
+      return {
+        focusedId,
+        selection,
+        label: active?.getAttribute('aria-label'),
+        level: active?.getAttribute('aria-level'),
+        selected: active?.getAttribute('aria-selected'),
+      };
+    }
+    const observations: ReturnType<typeof readActive>[] = [];
+    engine.interaction.subscribe(() => {
+      events.push('subscribe');
+      observations.push(readActive());
+    });
+    engine.flyTo({ centerU: 11, centerV: 14, zoom: 5 }, 0);
+    await ticks(2);
+    return { events, observations };
+  }, summaryGraph());
+  expect(result).toEqual({
+    events: ['programmatic n3', 'subscribe', 'scene A'],
+    observations: [{ focusedId: 'A', selection: ['A'], label: 'A', level: '2', selected: 'true' }],
+  });
+});
+
 for (const action of ['replaces the scene', 'throws'] as const) {
   test(`keeps ARIA current when describeTarget ${action} during collapse`, async ({ page }) => {
     await runtimePage(page);

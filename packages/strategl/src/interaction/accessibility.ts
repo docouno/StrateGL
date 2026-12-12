@@ -2,7 +2,11 @@ import { check, isPlainObject } from '../guards.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { CameraView } from '../viewport/camera.js';
 import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
-import type { InteractionController, InteractionTarget } from './controller.js';
+import {
+  subscribeAccessibility,
+  type InteractionController,
+  type InteractionTarget,
+} from './controller.js';
 import {
   buildFocusTraversal,
   focusTargetInfo,
@@ -371,7 +375,7 @@ export function attachAccessibility(
       borrowAttribute('aria-label', label ?? defaultName);
     }
     surface.append(root);
-    const unsub = controller.subscribe(() => refresh(true));
+    const unsub = subscribeAccessibility(controller, () => refresh(true));
     check(typeof unsub === 'function', 'Expected an interaction controller');
     unsubscribe = unsub;
     refresh(false);

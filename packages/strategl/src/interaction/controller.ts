@@ -168,18 +168,31 @@ export interface InteractionController {
 
 // A string removes that target. Null requests a rebuild after a wholesale change.
 type HighlightListener = (changes: readonly (HighlightTarget | string)[] | null) => void;
-const highlightListeners = /* @__PURE__ */ new WeakMap<
-  InteractionController,
-  Set<HighlightListener>
->();
+interface ControllerObservers {
+  readonly highlights: Set<HighlightListener>;
+  readonly accessibility: Set<() => void>;
+}
+const observers = /* @__PURE__ */ new WeakMap<InteractionController, ControllerObservers>();
 
 export function subscribeHighlightChanges(
   controller: InteractionController,
   listener: HighlightListener,
 ): () => void {
-  const listeners = highlightListeners.get(controller)!;
+  const listeners = observers.get(controller)!.highlights;
   listeners.add(listener);
   return () => listeners.delete(listener);
+}
+
+export function subscribeAccessibility(
+  controller: InteractionController,
+  refresh: () => void,
+): () => void {
+  const listeners = observers.get(controller)?.accessibility;
+  if (!listeners) {
+    return controller.subscribe(refresh);
+  }
+  listeners.add(refresh);
+  return () => listeners.delete(refresh);
 }
 
 const mintedSelections = /* @__PURE__ */ new WeakSet<readonly string[]>();
@@ -395,6 +408,7 @@ export function createInteractionControllerWithLifetime(
 
   const listeners = new Set<ListenerEntry>();
   const overlayListeners = new Set<HighlightListener>();
+  const accessibilityListeners = new Set<() => void>();
   const eventQueue: Array<() => void> = [];
   let draining = false;
   let dirtyInvalidate = false;
@@ -471,6 +485,14 @@ export function createInteractionControllerWithLifetime(
           }
         } else if (dirtySubscribe) {
           dirtySubscribe = false;
+          for (const refresh of accessibilityListeners) {
+            runDrained(refresh);
+          }
+          // A description or announcement can commit a newer state. Finish
+          // publishing its highlights and ARIA tree before notifying the host.
+          if (dirtySubscribe) {
+            continue;
+          }
           if (listeners.size === 1) {
             runDrained(listeners.values().next().value!.listener!);
           } else if (listeners.size > 1) {
@@ -981,7 +1003,10 @@ export function createInteractionControllerWithLifetime(
     },
   };
   registerControllerIndex(controller, () => index);
-  highlightListeners.set(controller, overlayListeners);
+  observers.set(controller, {
+    highlights: overlayListeners,
+    accessibility: accessibilityListeners,
+  });
   return {
     controller,
     presentation,
@@ -993,6 +1018,7 @@ export function createInteractionControllerWithLifetime(
       }
       listeners.clear();
       overlayListeners.clear();
+      accessibilityListeners.clear();
     },
   };
 }
