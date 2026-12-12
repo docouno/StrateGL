@@ -173,7 +173,7 @@ export function prepareScene(
     });
     const source = rows?.[chunkIndex] ?? resolveRows(chunk);
     const keys = conflicts.get(chunkIndex);
-    const ordinals = model && groupRegionRows(source, model.regionByFragment);
+    const ordinals = groupRegionRows(source, chunk, model?.regionByFragment, keys);
     const pages = prepareInstances(
       ordinals ? Array.from(ordinals, (i) => source[i]!) : source,
       chunk,

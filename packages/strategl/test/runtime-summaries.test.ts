@@ -370,23 +370,18 @@ it('draws the flat peak and residual support once each in the isometric view', (
   ]);
 });
 
-function measureOrder(scene: PlacedScene, targetRank: number) {
-  const snapshot = structuredClone(packScene(scene));
+function measureOrder(scene: PlacedScene) {
+  const snapshot = packScene(scene);
   const index = buildSpatialIndex(snapshot);
-  const target = snapshot.chunks.find((c) => c.nodes.entityIndex.includes(targetRank))!.nodes;
-  const original = target.u;
-  let accesses = 0;
-  Object.defineProperty(target, 'u', {
-    get() {
-      accesses++;
-      return original;
-    },
-  });
-  const orders = orderedPlanChunks(snapshot, index);
-  return { accesses, runs: [...orders.values()].map((keys) => new Set(keys).size) };
+  const visits = { nodes: 0, rows: 0 };
+  const orders = orderedPlanChunks(snapshot, index, visits);
+  // Count both internal bounds and candidate pairs, including cached columns.
+  expect(visits.nodes).toBeLessThan(64 * index.entityCount);
+  expect(visits.rows).toBeLessThan(16 * index.entityCount);
+  return { visits, runs: [...orders.values()].map((keys) => new Set(keys).size) };
 }
 
-it('prunes disjoint strips in the adjacent entity tree even when ground fills the chunk', () => {
+it('prunes disjoint strips even when ground fills the neighboring chunk', () => {
   const count = 1024;
   const scene = placed(
     Array.from({ length: 2 * count }, (_, i) => [
@@ -400,9 +395,8 @@ it('prunes disjoint strips in the adjacent entity tree even when ground fills th
     ...node,
     footprint: [node.footprint![0], 1 / count] as const,
   }));
-  const { runs, accesses } = measureOrder({ ...scene, nodes }, 1);
+  const { runs } = measureOrder({ ...scene, nodes });
   expect(runs).toEqual([]);
-  expect(accesses).toBeLessThan(count * 2);
 });
 
 it.each([false, true])('resolves interleaved stacks with extra unrelated rows=%s', (extra) => {
@@ -414,9 +408,8 @@ it.each([false, true])('resolves interleaved stacks with extra unrelated rows=%s
       rows.push([20, 0, 1, 1]);
     }
   }
-  const { runs, accesses } = measureOrder(placed(rows), 1);
+  const { runs } = measureOrder(placed(rows));
   expect(runs).toEqual([count, count]);
-  expect(accesses).toBeLessThan(count * 4);
 });
 
 it.each([false, true])(
@@ -436,9 +429,8 @@ it.each([false, true])(
       right.unshift([19, 11, 1, 1]);
     }
     const scene = placed([[20, 11, 1, 1], ...left, ...right]);
-    const { runs, accesses } = measureOrder(scene, 0);
+    const { runs } = measureOrder(scene);
     expect(runs).toEqual([1, 1]);
-    expect(accesses).toBeLessThan(count * 4);
   },
 );
 
@@ -451,10 +443,8 @@ it.each([1.35, 1.55])('prunes decimal seams inside rounded index bounds at width
     right.push([15.25 + width, 1 + i / count, 1, 1]);
   }
   const scene = placed([...left, right[0]!, [15, 0, 2, 1], ...right.slice(1)]);
-  const { runs, accesses } = measureOrder(scene, 0);
+  const { runs } = measureOrder(scene);
   expect(runs).toEqual([]);
-  // Only the bucket containing the unrelated overhang can require leaf checks.
-  expect(accesses).toBeLessThan(count * 18);
 });
 
 it('separates wide and tall stacks with coincident centers and no overlapping rival', () => {
@@ -473,9 +463,8 @@ it('separates wide and tall stacks with coincident centers and no overlapping ri
     const height = i === count + 1 ? 0.25 : i < count && i % 2 ? 0.5 : 1;
     return { ...node, footprint: [node.footprint![0], height] as const };
   });
-  const { runs, accesses } = measureOrder({ ...scene, nodes }, 0);
+  const { runs } = measureOrder({ ...scene, nodes });
   expect(runs).toEqual([]);
-  expect(accesses).toBeLessThan(4 * count);
 });
 
 it('submits whole pages through a chain of one-way overlaps', () => {
@@ -549,6 +538,27 @@ it('bounds plan cuts by row count for footprints crossing every later chunk', ()
   }
 });
 
+it('avoids enumerating all chunk pairs for long disjoint overhangs', () => {
+  const count = 1024;
+  const scene = placed([
+    ...Array.from({ length: count }, (_, i): [number, number, number, number] => [
+      16 * i,
+      i / count,
+      16 * (count - i),
+      0,
+    ]),
+    [0, 1, 1, 0],
+  ]);
+  const fragments = [{ ...scene.fragments[0]!, u: 0, v: 0, spanU: count * 16, spanV: 2 }];
+  const nodes = scene.nodes.map((node, i) => ({
+    ...node,
+    footprint: [node.footprint![0], i === count ? 1 : 0.5 / count] as const,
+  }));
+  const { visits, runs } = measureOrder({ ...scene, nodes, fragments });
+  expect(runs).toEqual([]);
+  expect(visits.nodes).toBeGreaterThan(0);
+});
+
 it('batches overlapping strips with disjoint rank ranges in either source order', () => {
   const count = 1024;
   const scene = placed(
@@ -590,6 +600,23 @@ it('batches overlapping strips with disjoint rank ranges in either source order'
     expect(new Set(plan.volumes.map(({ id }) => id)).size).toBe(32);
     expect(plan.volumes[0]!.u).toBe(order === alternating ? 15.25 : 16.5);
   }
+  const staggered = nodes
+    .slice(0, count)
+    .flatMap((left, i) => (i % 2 ? [nodes[i + count]!, left] : [left, nodes[i + count]!]));
+  const crossing = prepare({ ...scene, nodes: staggered });
+  const plan = crossing.frame(whole);
+  expect(new Set(plan.volumes.map(({ id }) => id)).size).toBe(32);
+  const firstInStrip = new Map<number, number>();
+  for (const { u, v } of plan.volumes) {
+    if (!firstInStrip.has(v)) {
+      firstInStrip.set(v, u);
+    }
+  }
+  for (let i = 0; i < count; i++) {
+    expect(firstInStrip.get(11 + i / count)).toBe(i % 2 ? 16.5 : 15.25);
+  }
+  const iso = crossing.frame({ ...whole, mode: 'isometric' });
+  expect(new Set(iso.volumes.map(({ id }) => id)).size).toBe(32);
   const remote = [
     { ...extra, id: 'right' },
     { ...extra, id: 'left', footprint: [1.5, 1] as const },
@@ -608,8 +635,14 @@ it('batches overlapping strips with disjoint rank ranges in either source order'
     fragments: [{ ...scene.fragments[0]!, spanU: 48 }],
   }).frame(whole);
   expect(new Set(combined.volumes.map(({ id }) => id)).size).toBe(34);
-  expect(combined.volumes[0]!.u).toBe(15.25);
-  expect(combined.volumes.slice(-2).map(({ u }) => u)).toEqual([48.5, 47.25]);
+  // Independent groups may be submitted in either order. Check the
+  // winner of every strip and both objects of the distant conflict.
+  const positions = combined.volumes.map(({ u }) => u);
+  expect(positions.filter((u) => u < 32)).toEqual([
+    ...Array<number>(count).fill(15.25),
+    ...Array<number>(count).fill(16.5),
+  ]);
+  expect(positions.filter((u) => u >= 32)).toEqual([48.5, 47.25]);
   const mixed = nodes.slice(0, count).flatMap((node, i) => [node, unrelated[i]!]);
   const placements = [
     ...scene.placements,
@@ -752,6 +785,31 @@ it('batches overlapping grid layers even when the winning side alternates', () =
       i < count ? { ...row, fragmentId: 'p:A' } : { ...row, u: row.u + 0.125, baseZ: 2 },
     ),
   };
+  // Every even outside row also reaches the next member. Separate
+  // pairs have no reason to serialize each other.
+  const shifted = outside.map((node) => ({ ...node, footprint: [0.5, 1] as const }));
+  const chains = prepare(
+    {
+      ...scene,
+      nodes: inside.flatMap((node, i) => [node, shifted[i]!]),
+      placements: scene.placements.map((row, i) =>
+        i < count ? row : { ...row, u: Math.floor(row.u) + (i % 2 ? 0.375 : 0.75) },
+      ),
+    },
+    ['A'],
+  );
+  expect(chains.pages.size).toBe(43);
+  for (const mode of ['plan', 'isometric'] as const) {
+    const open = chains.frame({ ...whole, mode }, [1]);
+    expect(new Set(open.volumes.map(({ id }) => id)).size).toBe(8);
+    expect(chains.frame({ ...whole, mode }, [0]).visible).toBe(count + 1);
+  }
+  const submitted = chains.frame(whole, [1]).volumes.map(({ u, v }) => u + 16 * v);
+  for (let i = 0; i < count; i += 2) {
+    const positions = [i, i + 0.75, i + 1, i + 1.375].map((x) => submitted.indexOf(x));
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+  }
+
   const paired = inside.flatMap((node, i) => [node, outside[i]!]);
   for (const nodes of [
     [...inside, ...outside],

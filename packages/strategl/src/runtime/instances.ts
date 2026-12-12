@@ -3,6 +3,7 @@ import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { lower, upper } from '../viewport/geometry.js';
 import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
+import { overlapOrder } from './plan-order.js';
 import type { AssemblyRequest, CompiledWorldPack } from '../world/types.js';
 
 export const SCENE_BOX = 'runtime-box';
@@ -210,84 +211,53 @@ export function prepareRows(
   });
 }
 
-// Keep one stable row permutation for volume pages, decoration and culling.
-// Summary members occupy disjoint integer grid slots, so a chunk can own
-// at most one per grid position. Outside placements have no such restriction.
-export function groupRegionRows(rows: PreparedRow[], regions: Int32Array): Uint32Array | undefined {
-  const region = (i: number) => regions[rows[i]!.fragment]!;
+// Keep one permutation for volumes, decor, culling and patch addresses.
+// Disjoint members can move freely. An outside row may overlap either
+// another outside row or a member, so enforce both kinds of precedence.
+export function groupRegionRows(
+  rows: PreparedRow[],
+  chunk: Chunk,
+  regions: Int32Array | undefined,
+  plan: Uint32Array | undefined,
+): Uint32Array | undefined {
+  if (!regions && !plan?.length) {
+    return;
+  }
+  const owner = (i: number) => regions?.[rows[i]!.fragment] ?? -1;
   let mixed = false;
   let grouped = true;
-  let previous = -1;
+  let sorted = true;
+  let planSorted = true;
   for (let i = 0; i < rows.length; i++) {
-    const owner = region(i);
-    mixed ||= owner < 0;
-    grouped &&= previous <= owner;
-    previous = owner;
+    mixed ||= owner(i) < 0;
+    if (i) {
+      grouped &&= owner(i - 1) <= owner(i);
+      sorted &&= rows[i - 1]!.rank < rows[i]!.rank;
+      planSorted &&= !plan?.length || plan[i - 1]! <= plan[i]!;
+    }
   }
-  if (grouped) {
+  if (grouped && (planSorted || !sorted)) {
     return;
   }
   const order = new Uint32Array(rows.length);
-  if (!mixed) {
-    for (let i = 0; i < order.length; i++) {
-      order[i] = i;
-    }
-    return order.sort((a, b) => region(a) - region(b));
-  }
-
-  // Keep the outside sequence fixed. Each member can be placed in any
-  // gap after its last earlier overlap and before its first later overlap.
-  const outside: number[] = [];
-  const members: { row: number; after: number; before: number }[] = [];
-  for (let i = 0; i < rows.length; i++) {
-    if (region(i) < 0) {
-      outside.push(i);
+  const sweep = mixed && !grouped ? overlapOrder(rows.length, 2) : undefined;
+  for (let i = 0; i < order.length; i++) {
+    order[i] = i;
+    if (sweep) {
+      const { u, v, recipe } = rows[i]!;
+      const [width, depth] = recipe.footprint;
+      sweep.put(i, owner(i) < 0 ? 0 : 1, chunk.origin, u, v, width, depth);
     }
   }
-  for (let row = 0; row < rows.length; row++) {
-    if (region(row) < 0) {
-      continue;
-    }
-    const { u, v, recipe } = rows[row]!;
-    const [spanU, spanV] = recipe.footprint;
-    let after = 0;
-    let before = outside.length;
-    for (let j = 0; j < outside.length; j++) {
-      const other = rows[outside[j]!]!;
-      const du = other.u - u;
-      const dv = other.v - v;
-      const [width, depth] = other.recipe.footprint;
-      if (du < spanU && dv < spanV && du > -width && dv > -depth) {
-        if (outside[j]! > row) {
-          before = j;
-          break;
-        }
-        after = j + 1;
-      }
-    }
-    members.push({ row, after, before });
-  }
-
-  // Disjoint members can change places. Taking the earliest closing gap
-  // covers every interval that can share it and minimizes outside splits.
-  members.sort((a, b) => a.before - b.before);
-  let position = 0;
-  let gap = 0;
-  function advance(end: number) {
-    while (gap < end) {
-      order[position++] = outside[gap++]!;
-    }
-  }
-  for (let i = 0; i < members.length;) {
-    advance(members[i]!.before);
-    const first = position;
-    while (i < members.length && members[i]!.after <= gap) {
-      order[position++] = members[i++]!.row;
-    }
-    order.subarray(first, position).sort((a, b) => region(a) - region(b) || a - b);
-  }
-  advance(outside.length);
-  return order;
+  const local = sweep?.resolve();
+  // Imported rows may have a different isometric order. Their plan
+  // layers are submitted separately, preserving the original volume ties.
+  return order.sort(
+    (a, b) =>
+      (local ? local[a]! - local[b]! : 0) ||
+      owner(a) - owner(b) ||
+      (sorted && plan?.length ? plan[a]! - plan[b]! : 0),
+  );
 }
 
 export function prepareInstances(

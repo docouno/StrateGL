@@ -2,7 +2,6 @@ import { boundary } from '../layout/grid.js';
 import { f64AddUp } from '../layout/round-bounds.js';
 import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import type { SpatialIndex } from '../layout/spatial-index.js';
-import { queryFrustumChunks } from '../viewport/frustum.js';
 
 function rowCount(chunk: Chunk) {
   return chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length;
@@ -15,110 +14,120 @@ function rankAt(chunk: Chunk, row: number, nodes: number) {
     : nodes + chunk.landmarks.entityIndex[row - count]!;
 }
 
-// Center sorting can mix wide and tall footprints in every bucket even
-// when none intersects a query. Partition on the four edges in turn.
-// Only chunks participating in the source-order sweep need this scratch.
-function partition(chunk: Chunk, buckets: number, parents: Uint32Array) {
-  const count = parents.length;
-  const rows = new Uint32Array(count);
-  const edges = new Float64Array(count * 4);
-  let row = 0;
-  for (const { entityIndex, u, v, spanU, spanV } of [chunk.nodes, chunk.landmarks]) {
-    for (let i = 0; i < entityIndex.length; i++) {
-      rows[row] = row;
-      edges[row] = u[i]! + spanU[i]!;
-      edges[count + row] = v[i]! + spanV[i]!;
-      edges[2 * count + row] = u[i]!;
-      edges[3 * count + row] = v[i]!;
-      row++;
-    }
-  }
-  function split(node: number, first: number, end: number, axis: number) {
-    if (node >= buckets) {
-      for (let i = first; i < end; i++) {
-        parents[rows[i]!] = node;
-      }
-      return;
-    }
-    const offset = axis * count;
-    rows.subarray(first, end).sort((a, b) => edges[offset + a]! - edges[offset + b]!);
-    const mid = Math.floor((first + end) / 2);
-    split(2 * node, first, mid, (axis + 1) % 4);
-    split(2 * node + 1, mid, end, (axis + 1) % 4);
-  }
-  split(1, 0, count, 0);
+interface OrderVisits {
+  nodes: number;
+  rows: number;
 }
 
-// A row can share its chunk's current submission key unless an earlier,
-// overlapping row in another chunk must precede it. Track active bounds
-// and the highest key under each node of a temporary binary tree.
-function sweepChunk(ci: number, chunk: Chunk, imported?: Uint32Array) {
-  const count = rowCount(chunk);
-  const keys = new Uint32Array(count);
+// A temporary sweep orders intersecting footprints. Each row has a batch
+// (chunk in plan, or region membership inside a mixed chunk). Submit layers
+// in order, then batches in order, then rows in their original order.
+export function overlapOrder(
+  count: number,
+  batches: number,
+  visits?: OrderVisits,
+): {
+  put(
+    rank: number,
+    group: number,
+    origin: Chunk['origin'],
+    u: number,
+    v: number,
+    width: number,
+    depth: number,
+  ): void;
+  resolve(unordered?: ReadonlySet<number>): Uint32Array | undefined;
+} {
+  const batch = new Uint32Array(count);
+  const local = new Float64Array(count * 4);
+  const boxes = new Float64Array(count * 4);
+  const origins = new Array<Chunk['origin']>(batches);
+  function put(
+    rank: number,
+    group: number,
+    origin: Chunk['origin'],
+    u: number,
+    v: number,
+    width: number,
+    depth: number,
+  ) {
+    origins[group] = origin;
+    batch[rank] = group;
+    const i = 4 * rank;
+    local[i] = u;
+    local[i + 1] = v;
+    local[i + 2] = width;
+    local[i + 3] = depth;
+    boxes[i] = -f64AddUp(-origin[0]!, -u);
+    boxes[i + 1] = -f64AddUp(-origin[1]!, -v);
+    boxes[i + 2] = f64AddUp(origin[0]!, f64AddUp(u, width));
+    boxes[i + 3] = f64AddUp(origin[1]!, f64AddUp(v, depth));
+  }
+
   let buckets = 1;
   while (buckets * 8 < count) {
     buckets *= 2;
   }
-  const maxima = new Uint32Array(2 * buckets);
-  const bounds = new Float64Array(4 * maxima.length);
   const heads = new Uint32Array(buckets);
   const links = new Uint32Array(count);
-  if (buckets > 1) {
-    partition(chunk, buckets, links);
-  } else {
-    links.fill(1);
-  }
-  const required = new Set<number>();
-  let highest = 0;
-  let involved = false;
+  const maxima = new Float64Array(2 * buckets);
+  const bounds = new Float64Array(4 * maxima.length);
+  const keys = new Float64Array(count);
 
-  function publish(
-    row: number,
-    rank: number,
-    prior: number,
-    u: number,
-    v: number,
-    spanU: number,
-    spanV: number,
-  ) {
-    // Zero denotes an unseen row. Even a displaced key is at most rank + 1.
-    highest = imported ? imported[row]! : Math.max(highest || rank + 1, prior + 1);
-    keys[row] = highest;
-    involved ||= prior > 0;
-    const right = f64AddUp(u, spanU);
-    const back = f64AddUp(v, spanV);
+  // Coincident centers can hide disjoint wide and tall stacks. Partition
+  // on the four edges in turn, retaining only the bucket of each row.
+  function partition(rows: Uint32Array, node: number, axis: number) {
+    if (node >= buckets) {
+      for (const row of rows) {
+        links[row] = node;
+      }
+      return;
+    }
+    rows.sort((a, b) => boxes[4 * a + axis]! - boxes[4 * b + axis]!);
+    const mid = Math.floor(rows.length / 2);
+    partition(rows.subarray(0, mid), 2 * node, (axis + 1) % 4);
+    partition(rows.subarray(mid), 2 * node + 1, (axis + 1) % 4);
+  }
+
+  function publish(row: number, key: number) {
+    keys[row] = key;
     // Each row is published once. Its bucket address can now hold the
-    // preceding row in that bucket, newest (highest key) first.
+    // previous active row of that bucket.
     const leaf = links[row]!;
     links[row] = heads[leaf - buckets]!;
     heads[leaf - buckets] = row + 1;
+    const from = row * 4;
     for (let node = leaf; node; node >>>= 1) {
       const i = 4 * node;
       if (maxima[node]) {
-        bounds[i] = Math.min(bounds[i]!, u);
-        bounds[i + 1] = Math.min(bounds[i + 1]!, v);
-        bounds[i + 2] = Math.max(bounds[i + 2]!, right);
-        bounds[i + 3] = Math.max(bounds[i + 3]!, back);
+        bounds[i] = Math.min(bounds[i]!, boxes[from]!);
+        bounds[i + 1] = Math.min(bounds[i + 1]!, boxes[from + 1]!);
+        bounds[i + 2] = Math.max(bounds[i + 2]!, boxes[from + 2]!);
+        bounds[i + 3] = Math.max(bounds[i + 3]!, boxes[from + 3]!);
       } else {
-        bounds[i] = u;
-        bounds[i + 1] = v;
-        bounds[i + 2] = right;
-        bounds[i + 3] = back;
+        for (let d = 0; d < 4; d++) {
+          bounds[i + d] = boxes[from + d]!;
+        }
       }
-      maxima[node] = highest;
+      maxima[node] = Math.max(maxima[node]!, key);
     }
   }
 
-  function predecessor(u: number, v: number, spanU: number, spanV: number): number {
+  function successor(row: number) {
+    const at = row * 4;
+    const origin = origins[batch[row]!]!;
     let best = 0;
     function visit(node: number) {
+      if (visits) {
+        visits.nodes++;
+      }
       const i = node * 4;
       if (
         maxima[node]! <= best ||
-        bounds[i]! - u >= spanU ||
-        bounds[i + 1]! - v >= spanV ||
-        bounds[i + 2]! <= u ||
-        bounds[i + 3]! <= v
+        bounds[i]! >= boxes[at + 2]! ||
+        bounds[i + 1]! >= boxes[at + 3]! ||
+        bounds[i + 2]! <= boxes[at]! ||
+        bounds[i + 3]! <= boxes[at + 1]!
       ) {
         return;
       }
@@ -130,59 +139,82 @@ function sweepChunk(ci: number, chunk: Chunk, imported?: Uint32Array) {
         visit(leftFirst ? right : left);
         return;
       }
-      const n = chunk.nodes.entityIndex.length;
       for (let child = heads[node - buckets]! - 1; child >= 0; child = links[child]! - 1) {
+        if (visits) {
+          visits.rows++;
+        }
         const key = keys[child]!;
         if (key <= best) {
-          break;
+          continue;
         }
-        const rows = child < n ? chunk.nodes : chunk.landmarks;
-        const row = child < n ? child : child - n;
-        const du = rows.u[row]! - u;
-        const dv = rows.v[row]! - v;
-        if (du < spanU && dv < spanV && du > -rows.spanU[row]! && dv > -rows.spanV[row]!) {
+        // Only the broad phase uses world coordinates. Compare the spans
+        // in a common local frame even when the scene origin is large.
+        const j = 4 * child;
+        const other = origins[batch[child]!]!;
+        const du = local[at]! - (other[0]! - origin[0]! + local[j]!);
+        const dv = local[at + 1]! - (other[1]! - origin[1]! + local[j + 1]!);
+        if (
+          du < local[j + 2]! &&
+          dv < local[j + 3]! &&
+          du > -local[at + 2]! &&
+          dv > -local[at + 3]!
+        ) {
           best = key;
-          break;
+          if (best === maxima[node]) {
+            break;
+          }
         }
       }
     }
-
     visit(1);
-    if (best) {
-      required.add(best);
-    }
     return best;
   }
 
-  function finish(orders: Map<number, Uint32Array>) {
-    if (imported || (!involved && !required.size)) {
-      return;
+  function resolve(unordered?: ReadonlySet<number>) {
+    const rows = new Uint32Array(count);
+    for (let i = 0; i < count; i++) {
+      rows[i] = i;
     }
-    // Unconstrained prefixes can move up to the next required key.
-    // Every earlier rival was bounded by the maximum recorded for its query.
-    for (let i = count - 2; i >= 0; i--) {
-      if (!required.has(keys[i]!)) {
-        keys[i] = keys[i + 1]!;
+    partition(rows, 1, 2);
+    // Work back from the last submission. Larger keys draw earlier. A
+    // batch can use the same layer as its earliest overlapping successor
+    // if their natural order already satisfies the constraint.
+    let conflict = false;
+    for (let rank = count - 1; rank >= 0; rank--) {
+      const next = successor(rank);
+      const group = batch[rank]!;
+      const priority = batches - group;
+      let layer = 0;
+      if (next) {
+        layer = Math.floor((next - 1) / batches);
+        const rival = next - layer * batches;
+        if (priority < rival || (priority === rival && unordered?.has(group))) {
+          layer++;
+        }
+        conflict ||= priority !== rival || !!unordered?.has(group);
       }
+      publish(rank, layer * batches + priority);
+      rows[rank] = count - layer;
     }
-    orders.set(ci, keys);
+    return conflict ? rows : undefined;
   }
-  return { publish, predecessor, finish };
+  return { put, resolve };
 }
 
 export function orderedPlanChunks(
   snapshot: SceneSnapshot,
   index: SpatialIndex,
+  visits?: OrderVisits,
 ): Map<number, Uint32Array> {
   const nodes = snapshot.nodes.length;
   const orders = new Map<number, Uint32Array>();
   let contiguous = true;
   let next = 0;
   let natural = true;
+  const unordered = new Set<number>();
   snapshot.chunks.forEach((chunk, ci) => {
     const count = rowCount(chunk);
     let previous = -1;
-    let sorted = true;
     for (let i = 0; i < count; i++) {
       const rank = rankAt(chunk, i, nodes);
       if (rank !== next++) {
@@ -190,22 +222,11 @@ export function orderedPlanChunks(
       }
       if (i && rank !== previous + 1) {
         contiguous = false;
-        sorted &&= rank > previous;
+        if (rank < previous) {
+          unordered.add(ci);
+        }
       }
       previous = rank;
-    }
-    if (!sorted) {
-      // Keep consecutive imported ranks together even in an unordered table.
-      const keys = new Uint32Array(count);
-      let start = 0;
-      for (let i = 0; i < count; i++) {
-        const rank = rankAt(chunk, i, nodes);
-        if (!i || rank !== rankAt(chunk, i - 1, nodes) + 1) {
-          start = rank + 1;
-        }
-        keys[i] = start;
-      }
-      orders.set(ci, keys);
     }
   });
   if (contiguous) {
@@ -220,106 +241,91 @@ export function orderedPlanChunks(
     return orders;
   }
 
-  const options = { out: [] as number[] };
-  const query = {
-    mode: 'plan' as const,
-    zoom: 1,
-    centerU: 0,
-    centerV: 0,
-    widthCss: 0,
-    heightCss: 0,
-  };
-  function neighbors(chunk: Chunk, u: number, v: number, spanU: number, spanV: number) {
-    query.centerU = chunk.origin[0]! + (u + spanU / 2);
-    query.centerV = chunk.origin[1]! + (v + spanV / 2);
-    query.widthCss = spanU;
-    query.heightCss = spanV;
-    return queryFrustumChunks(index, query, options);
-  }
-
-  // At least one of two competing footprints leaves its own cell. Restrict
-  // the sweep to those chunks and the cells reached by their overhangs.
-  const candidates = new Set<number>();
-  snapshot.chunks.forEach((chunk, ci) => {
-    const width = boundary(snapshot.origin.u, chunk.cellU + 1) - chunk.origin[0]!;
-    const depth = boundary(snapshot.origin.v, chunk.cellV + 1) - chunk.origin[1]!;
-    let left = Infinity;
-    let right = -Infinity;
-    let front = Infinity;
-    let back = -Infinity;
+  // With ordered columns, rows in separate grid cells can only compete
+  // when at least one extends beyond its cell.
+  let left = Infinity;
+  let right = -Infinity;
+  let front = Infinity;
+  let back = -Infinity;
+  for (const chunk of snapshot.chunks) {
+    const ou = chunk.origin[0]!;
+    const ov = chunk.origin[1]!;
+    const width = boundary(snapshot.origin.u, chunk.cellU + 1) - ou;
+    const depth = boundary(snapshot.origin.v, chunk.cellV + 1) - ov;
     for (const { entityIndex, u, v, spanU, spanV } of [chunk.nodes, chunk.landmarks]) {
       for (let i = 0; i < entityIndex.length; i++) {
         const x = u[i]!;
         const y = v[i]!;
-        const endX = x + spanU[i]!;
-        const endY = y + spanV[i]!;
-        if (x >= 0 && y >= 0 && endX <= width && endY <= depth) {
+        if (x >= 0 && y >= 0 && spanU[i]! <= width - x && spanV[i]! <= depth - y) {
           continue;
         }
-        left = Math.min(left, x);
-        right = Math.max(right, endX);
-        front = Math.min(front, y);
-        back = Math.max(back, endY);
+        left = Math.min(left, -f64AddUp(-ou, -x));
+        right = Math.max(right, f64AddUp(ou, f64AddUp(x, spanU[i]!)));
+        front = Math.min(front, -f64AddUp(-ov, -y));
+        back = Math.max(back, f64AddUp(ov, f64AddUp(y, spanV[i]!)));
       }
     }
-    if (left === Infinity) {
-      return;
-    }
-    for (const other of neighbors(chunk, left, front, right - left, back - front)) {
-      if (other !== ci && rowCount(snapshot.chunks[other]!)) {
-        candidates.add(ci);
-        candidates.add(other);
-      }
-    }
-  });
-  if (!candidates.size) {
+  }
+  if (left === Infinity && !unordered.size) {
     return orders;
   }
 
-  const locations = new Uint32Array(index.entityCount * 2);
-  const sweeps = new Map<number, ReturnType<typeof sweepChunk>>();
-  for (const ci of candidates) {
-    const chunk = snapshot.chunks[ci]!;
-    sweeps.set(ci, sweepChunk(ci, chunk, orders.get(ci)));
-    for (let row = 0; row < rowCount(chunk); row++) {
-      const offset = 2 * rankAt(chunk, row, nodes);
-      locations[offset] = ci + 1;
-      locations[offset + 1] = row;
+  // Include all rows of a participating chunk. Intra-chunk overlaps can
+  // carry an ordering constraint beyond the overhang itself. One union
+  // query avoids enumerating chunk pairs when many long strips coincide.
+  const chunks: number[] = [];
+  let count = 0;
+  snapshot.chunks.forEach((chunk, ci) => {
+    const { minU, maxU, minV, maxV } = chunk.bounds;
+    if (
+      rowCount(chunk) &&
+      (unordered.has(ci) || (minU < right && minV < back && maxU > left && maxV > front))
+    ) {
+      chunks.push(ci);
+      count += rowCount(chunk);
     }
+  });
+  if (chunks.length < 2 && !unordered.size) {
+    return orders;
   }
-  for (let rank = 0; rank < index.entityCount; rank++) {
-    const ci = locations[2 * rank]! - 1;
-    if (ci < 0) {
-      continue;
-    }
-    const chunk = snapshot.chunks[ci]!;
-    const ordinal = locations[2 * rank + 1]!;
-    const n = chunk.nodes.entityIndex.length;
-    const columns = ordinal < n ? chunk.nodes : chunk.landmarks;
-    const row = ordinal < n ? ordinal : ordinal - n;
-    const u = columns.u[row]!;
-    const v = columns.v[row]!;
-    const spanU = columns.spanU[row]!;
-    const spanV = columns.spanV[row]!;
-    let prior = 0;
-    for (const other of neighbors(chunk, u, v, spanU, spanV)) {
-      const sweep = sweeps.get(other);
-      if (!sweep || other === ci) {
-        continue;
+
+  const subset = count < index.entityCount ? new Uint32Array(index.entityCount) : undefined;
+  if (subset) {
+    for (const ci of chunks) {
+      const chunk = snapshot.chunks[ci]!;
+      for (let i = 0; i < rowCount(chunk); i++) {
+        subset[rankAt(chunk, i, nodes)] = 1;
       }
-      const target = snapshot.chunks[other]!;
-      const key = sweep.predecessor(
-        chunk.origin[0]! - target.origin[0]! + u,
-        chunk.origin[1]! - target.origin[1]! + v,
-        spanU,
-        spanV,
-      );
-      prior = Math.max(prior, key);
     }
-    sweeps.get(ci)!.publish(ordinal, rank, prior, u, v, spanU, spanV);
+    let position = 0;
+    for (let i = 0; i < subset.length; i++) {
+      if (subset[i]) {
+        subset[i] = position++;
+      }
+    }
   }
-  for (const sweep of sweeps.values()) {
-    sweep.finish(orders);
+  const sweep = overlapOrder(count, snapshot.chunks.length, visits);
+  for (const ci of chunks) {
+    const chunk = snapshot.chunks[ci]!;
+    let ordinal = 0;
+    for (const { entityIndex, u, v, spanU, spanV } of [chunk.nodes, chunk.landmarks]) {
+      for (let i = 0; i < entityIndex.length; i++) {
+        const rank = rankAt(chunk, ordinal++, nodes);
+        sweep.put(subset?.[rank] ?? rank, ci, chunk.origin, u[i]!, v[i]!, spanU[i]!, spanV[i]!);
+      }
+    }
+  }
+  const layers = sweep.resolve(unordered);
+  if (layers) {
+    for (const ci of chunks) {
+      const chunk = snapshot.chunks[ci]!;
+      const order = new Uint32Array(rowCount(chunk));
+      for (let i = 0; i < order.length; i++) {
+        const rank = rankAt(chunk, i, nodes);
+        order[i] = layers[subset?.[rank] ?? rank]!;
+      }
+      orders.set(ci, order);
+    }
   }
   return orders;
 }
