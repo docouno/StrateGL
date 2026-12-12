@@ -1,7 +1,8 @@
 import { writeFile } from 'node:fs/promises';
 import { argv, env } from 'node:process';
 import { chromium } from '@playwright/test';
-import { buildDigest, serveBuild } from './driver.ts';
+import { buildDigest } from './driver.ts';
+import { serveBuild } from './serve-build.mjs';
 import { trackStorage } from './gl-memory.mjs';
 
 function observe() {
