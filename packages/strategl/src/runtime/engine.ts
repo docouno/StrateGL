@@ -499,10 +499,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     check(!disposed && backend !== null, 'Engine is disposed');
   }
 
-  function active(): { scene: SceneBinding; backend: OwnedWebGL2Backend } {
+  function active(): { scene: SceneBinding; backend: OwnedWebGL2Backend; token: number } {
     alive();
     check(scene !== null && backend !== null, 'Engine has no active scene');
-    return { scene, backend };
+    return { scene, backend, token: lifetime };
   }
 
   function invalidate(): void {
@@ -604,11 +604,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return false;
   }
 
-  function requestFit(owner: SceneBinding, bounds: Bounds, options: Required<FitOptions>): void {
+  function requestFit(token: number, bounds: Bounds, options: Required<FitOptions>): void {
     const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     readBounds(bounds, next);
     alive();
-    if (scene !== owner) {
+    if (token !== lifetime) {
       return;
     }
     if (camera.mode === 'isometric') {
@@ -900,7 +900,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       pressed = undefined;
       directDetail = detail;
       presentation!.commit();
-      input!.commit();
+      const committedInput = input!;
+      committedInput.commit();
       const { canvas } = attachment!;
       if (canvas.style.visibility) {
         canvas.style.visibility = '';
@@ -922,8 +923,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           onFrame?.(sample.frameId);
         }
       } finally {
-        if (scene === binding && presentedView()) {
-          input?.flush();
+        // A local pack change can keep a tap on the displayed footprint.
+        // A different installation has a separate input queue.
+        if (input === committedInput && presentedView()) {
+          committedInput.flush();
         }
       }
     } finally {
@@ -1484,10 +1487,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     panBy,
     zoomAt,
     flyTo(pose, durationMs) {
-      const { scene: current } = active();
+      const { token } = active();
       const { centerU, centerV, zoom } = pose;
       alive();
-      if (scene !== current) {
+      if (token !== lifetime) {
         return;
       }
       camera.flyTo({ centerU, centerV, zoom }, durationMs);
@@ -1495,8 +1498,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       resizeAnchor = null;
     },
     fitBounds(bounds, options) {
-      const { scene: current } = active();
-      requestFit(current, bounds, readFitOptions(options));
+      const { token } = active();
+      requestFit(token, bounds, readFitOptions(options));
     },
     flyToEntity(id, options) {
       alive();
@@ -1515,30 +1518,30 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (!target) {
         return false;
       }
-      requestFit(scene, target.bounds, settings);
+      requestFit(token, target.bounds, settings);
       return true;
     },
     project(u, v, z, out) {
       return camera.project(u, v, z, out);
     },
     setPreviews(views) {
-      const { scene: current } = active();
+      const { token } = active();
       const next = copySpecimenPreviews(views);
       alive();
-      if (scene !== current) {
+      if (token !== lifetime) {
         return;
       }
       mutate(() => {
-        previews!.set(next, current.world, debug);
+        previews!.set(next, world, debug);
         previewsDirty = true;
         invalidate();
       });
     },
     setDebug(flags) {
-      const { scene: current } = active();
+      const { token } = active();
       const next = copyDebugFlags(flags);
       alive();
-      if (scene !== current) {
+      if (token !== lifetime) {
         return;
       }
       mutate(() => {
