@@ -71,7 +71,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       targets: first as TargetView,
       visibleInstances: 0,
       detail: 'empty' as FrameDetail,
-      detailChanged: false,
+      detailChanged: false as boolean,
       detailChunks,
       ownerAt(rank: number) {
         return owners[rank]!;
