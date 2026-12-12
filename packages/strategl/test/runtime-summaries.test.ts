@@ -318,7 +318,7 @@ it('retains the top of a mean-height block when its low source chunk and ground 
 it('submits interleaved plan ranks in source order while keeping isometric chunk order', () => {
   const { frame } = prepare(
     placed([
-      [11, 11, 1, 0],
+      [11, 11, 6, 0],
       [16.25, 11, 1, 0],
       [15.25, 11, 3, 0],
     ]),
@@ -418,10 +418,35 @@ it('resolves dense overlapping stacks from their adjacent source ranks', () => {
     },
   });
   const orders = orderedPlanChunks(snapshot, index);
-  expect([...orders.values()].map((cuts) => cuts.reduce((n, cut) => n + cut, 0))).toEqual([
-    count - 1,
-    count - 1,
+  expect([...orders.values()].map((keys) => new Set(keys).size)).toEqual([count, count]);
+  // A bounded descent for each stack entry, including edge buckets.
+  expect(accesses).toBeLessThan(count * 4);
+});
+
+it('skips an unrelated rank before two dense opposing stacks', () => {
+  const count = 1024;
+  const scene = placed([
+    [20, 11, 1, 1],
+    ...Array.from({ length: 2 * count }, (_, i): [number, number, number, number] => [
+      i < count ? 15.25 : 16.5,
+      11,
+      1.5,
+      1,
+    ]),
   ]);
+  const snapshot = structuredClone(packScene(scene));
+  const index = buildSpatialIndex(snapshot);
+  const target = snapshot.chunks.find((c) => c.nodes.entityIndex.includes(0))!.nodes;
+  const original = target.u;
+  let accesses = 0;
+  Object.defineProperty(target, 'u', {
+    get() {
+      accesses++;
+      return original;
+    },
+  });
+  const orders = orderedPlanChunks(snapshot, index);
+  expect([...orders.values()].map((keys) => new Set(keys).size)).toEqual([1, 1]);
   expect(accesses).toBeLessThan(count * 4);
 });
 
@@ -512,6 +537,32 @@ it('batches overlapping strips with disjoint rank ranges in either source order'
     ...Array<number>(count).fill(16.5),
   ]);
   const unrelated = nodes.slice(0, count).map((node) => ({ ...node, id: 'outside-' + node.id }));
+  const alternating = nodes.slice(0, count).flatMap((left, i) => [left, nodes[i + count]!]);
+  for (const order of [alternating, [...alternating].reverse()]) {
+    const plan = prepare({ ...scene, nodes: order }).frame(whole);
+    expect(new Set(plan.volumes.map(({ id }) => id)).size).toBe(32);
+    expect(plan.volumes[0]!.u).toBe(order === alternating ? 15.25 : 16.5);
+  }
+  const remote = [
+    { ...extra, id: 'right' },
+    { ...extra, id: 'left', footprint: [1.5, 1] as const },
+  ];
+  const combined = prepare({
+    ...scene,
+    nodes: [...alternating, ...remote],
+    placements: [
+      ...scene.placements,
+      ...remote.map(({ id }, i) => ({
+        ...scene.placements[0]!,
+        entityId: id,
+        u: i ? 47.25 : 48.5,
+      })),
+    ],
+    fragments: [{ ...scene.fragments[0]!, spanU: 48 }],
+  }).frame(whole);
+  expect(new Set(combined.volumes.map(({ id }) => id)).size).toBe(34);
+  expect(combined.volumes[0]!.u).toBe(15.25);
+  expect(combined.volumes.slice(-2).map(({ u }) => u)).toEqual([48.5, 47.25]);
   const mixed = nodes.slice(0, count).flatMap((node, i) => [node, unrelated[i]!]);
   const placements = [
     ...scene.placements,

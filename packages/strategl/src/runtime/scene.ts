@@ -172,9 +172,9 @@ export function prepareScene(
       return { id, region };
     });
     const source = rows?.[chunkIndex] ?? resolveRows(chunk);
-    const cuts = conflicts.get(chunkIndex);
+    const keys = conflicts.get(chunkIndex);
     const ordinals =
-      model && !cuts?.length ? groupRegionRows(source, model.regionByFragment) : undefined;
+      model && !keys?.length ? groupRegionRows(source, model.regionByFragment) : undefined;
     const pages = prepareInstances(
       ordinals ? Array.from(ordinals, (i) => source[i]!) : source,
       chunk,
@@ -183,7 +183,7 @@ export function prepareScene(
       objectsById,
       register,
       model?.regionByFragment,
-      cuts,
+      keys,
       ordered,
     );
     const portTops = new Float64Array(
@@ -205,7 +205,8 @@ export function prepareScene(
     });
     return { ground, pages, decor, portTops, ordinals };
   });
-  ordered.sort((a, b) => a.minRank - b.minRank);
+  // Stable sorting also preserves the original order of pages sharing a key.
+  ordered.sort((a, b) => a.order - b.order);
   ordered.forEach((page, i) => {
     page.order = i;
   });

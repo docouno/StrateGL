@@ -254,7 +254,7 @@ export function prepareInstances(
   byId: Map<string, ObjectEntry>,
   register: (id: string, descriptor: RenderChunk) => void,
   regionByFragment: Int32Array | undefined,
-  order: Uint8Array | undefined,
+  order: Uint32Array | undefined,
   ordered: PlanRun[],
 ): InstancePage[] {
   const originU = chunk.origin[0]!;
@@ -276,7 +276,7 @@ export function prepareInstances(
       return end;
     }
     let i = first + 1;
-    while (i < end && !order[i]) {
+    while (i < end && order[i] === order[first]) {
       i++;
     }
     return i;
@@ -333,7 +333,7 @@ export function prepareInstances(
           id: planPage.id,
           minRank: rows[first]!.rank,
           maxRank: rows[next - 1]!.rank,
-          order: 0,
+          order: order?.[first] ?? rows[first]!.rank,
           drawId: planPage.id,
         };
         plan.push(run);
