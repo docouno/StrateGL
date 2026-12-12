@@ -2,6 +2,7 @@ import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
 import type { Point } from '../layout/model.js';
+import type { SummaryModel } from '../layout/summary.js';
 import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
@@ -222,6 +223,28 @@ function sameRows(a: Float32Array | Float64Array, b: ArrayLike<number>): boolean
   return true;
 }
 
+/** Region fields remain visible while their descendants switch with the detail pages. */
+export function groundRanges(
+  chunk: Chunk,
+  model: SummaryModel | undefined,
+): Array<{ region: number; rows: number[] | undefined }> {
+  if (!model) {
+    return [{ region: -1, rows: undefined }];
+  }
+  const groups = new Map<number, number[]>();
+  chunk.ground.fragmentIndex.forEach((fragment, row) => {
+    const owner = model.regionByFragment[fragment]!;
+    const region = owner < 0 || model.regions[owner]!.fragmentIndex === fragment ? -1 : owner;
+    let group = groups.get(region);
+    if (!group) {
+      group = [];
+      groups.set(region, group);
+    }
+    group.push(row);
+  });
+  return Array.from(groups, ([region, rows]) => ({ region, rows }));
+}
+
 /** Shared Pass 1 geometry for both projections and all object detail levels. */
 export function createGroundBuilder(world: CompiledWorldPack) {
   // Compare just the last batch of the same kind and length. A different shape
@@ -231,17 +254,19 @@ export function createGroundBuilder(world: CompiledWorldPack) {
   const style = world.fieldStyle({ mode: 'isometric', cellPitchCss: largestPitch });
   const hairline =
     style.hairline ?? world.fieldStyle({ mode: 'plan', cellPitchCss: largestPitch }).hairline;
-  return (snapshot: SceneSnapshot, chunk: Chunk): RenderChunk => {
+  return (snapshot: SceneSnapshot, chunk: Chunk, rows?: readonly number[]): RenderChunk => {
     const originU = chunk.origin[0]!;
     const originV = chunk.origin[1]!;
     const { ground } = chunk;
-    const rectangles = new Float32Array(ground.fragmentIndex.length * 4);
+    const count = rows?.length ?? ground.fragmentIndex.length;
+    const rectangles = new Float32Array(count * 4);
     const perimeter: number[] = [];
     const guides: number[] = [];
-    for (let row = 0; row < ground.fragmentIndex.length; row++) {
+    for (let j = 0; j < count; j++) {
+      const row = rows?.[j] ?? j;
       const fragment = snapshot.fragments[ground.fragmentIndex[row]!]!;
       const { rect, clip } = groundRects(snapshot.origin, chunk, fragment);
-      const i = row * 4;
+      const i = j * 4;
       rectangles[i] = ground.minU[row]!;
       rectangles[i + 1] = ground.minV[row]!;
       rectangles[i + 2] = ground.maxU[row]! - ground.minU[row]!;

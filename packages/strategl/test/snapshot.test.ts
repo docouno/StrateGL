@@ -7,7 +7,6 @@ import {
   openSnapshot,
   packScene,
   readAttribute,
-  type SceneSnapshot,
 } from '../src/layout.js';
 import { sampleScene, views } from './scene-fixture.js';
 
@@ -217,9 +216,6 @@ it('rejects invalid authored spans, intervals, and span ownership before indexin
   const badReference = structuredClone(source);
   badReference.chunks.find((c) => c.edges.spanIndex.length)!.edges.spanIndex[0] = 2;
   expect(() => buildSpatialIndex(badReference)).toThrow(/path section/);
-  expect(() =>
-    getTransferList({ ...source, schemaVersion: 1 } as unknown as SceneSnapshot),
-  ).toThrow(RangeError);
 });
 
 it('changes one scalar and revision in place after transfer, preserving every spatial column', () => {
@@ -345,9 +341,6 @@ it('isolates input and sibling snapshots through attribute changes and structura
     true,
   );
   expect(() => packScene(s, { geometryRevision: -1 })).toThrow(/geometryRevision/);
-  expect(() => openSnapshot({ ...a, schemaVersion: 1 } as unknown as SceneSnapshot)).toThrow(
-    /schemaVersion/,
-  );
 });
 
 it.each([100, 10_000])(

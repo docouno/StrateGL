@@ -120,17 +120,32 @@ function parentOrder(containers: Map<string, Container>): string[] {
 
 type Owners = Map<string, Map<string, Port>>;
 
-export function indexObject(node: Node, owners: Owners): Footprint {
+export function isPhysicalSpan(value: unknown): value is number {
+  return typeof value === 'number' && Math.fround(value) > 0 && value <= 0xffff_ffff;
+}
+
+/** Both local GPU endpoints and either order of world-space addition must resolve the interval. */
+export function isDistinctSpan(origin: number, local: number, span: number): boolean {
+  const start = origin + local;
+  return (
+    isPhysicalSpan(span) &&
+    Math.fround(local + Math.fround(span)) > local &&
+    start + span > start &&
+    origin + (local + span) > start
+  );
+}
+
+export function objectFootprint(node: Node): Footprint {
   const { footprint = [1, 1] } = node;
-  if (
-    !Array.isArray(footprint) ||
-    footprint.length !== 2 ||
-    !uint32(footprint[0], 'spanU') ||
-    !uint32(footprint[1], 'spanV')
-  ) {
+  if (!Array.isArray(footprint) || footprint.length !== 2) {
     throw new Error(`Invalid footprint of ${node.id}`);
   }
-  unique(owners, node.id, indexPorts(node.ports, footprint[0], footprint[1], node.id), 'entity ID');
+  if (!Object.hasOwn(footprint, 0) || !isPhysicalSpan(footprint[0])) {
+    throw new Error(`Invalid footprint spanU of ${node.id}`);
+  }
+  if (!Object.hasOwn(footprint, 1) || !isPhysicalSpan(footprint[1])) {
+    throw new Error(`Invalid footprint spanV of ${node.id}`);
+  }
   return footprint;
 }
 
@@ -204,7 +219,8 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     if (!containers.has(node.containerId)) {
       throw new Error(`Unknown container for ${node.id}`);
     }
-    indexObject(node, owners);
+    const [spanU, spanV] = objectFootprint(node);
+    unique(owners, node.id, indexPorts(node.ports, spanU, spanV, node.id), 'entity ID');
     objects.set(node.id, node);
   }
   forEachRow(scene.nodes, 'nodes', addObject);

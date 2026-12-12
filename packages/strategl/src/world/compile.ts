@@ -20,6 +20,7 @@ import type {
   AssemblyRequest,
   AssemblyRole,
   AssemblyScale,
+  AssemblySilhouette,
   AssemblySpecimen,
   AssemblyTint,
   AssemblyVariantRef,
@@ -87,6 +88,8 @@ interface AttributeEdit {
 interface AssemblyRenderData {
   readonly footprint: Footprint;
   readonly height: number;
+  /** Top of the scaled coarse shell relative to the placement base. */
+  readonly actualHeight: number;
   readonly boxes: readonly AssemblyBox[];
   readonly coarseBoxes: readonly AssemblyBox[];
   readonly parts: readonly TemplatePart[];
@@ -121,6 +124,22 @@ export function resolveAssemblyRender(
   edit?: AttributeEdit,
 ): AssemblyRenderData {
   return renderResolvers.get(world)!.resolve(request, edit);
+}
+
+function scaledSilhouette(boxes: readonly AssemblyBox[], scale: AssemblyScale): AssemblySilhouette {
+  const scaled = new Array<AssemblyLocalBox>(boxes.length);
+  for (let i = 0; i < boxes.length; i++) {
+    const box = boxes[i]!;
+    scaled[i] = { min: scalePoint(box.min, scale), max: scalePoint(box.max, scale) };
+  }
+  return { type: 'boxes', boxes: scaled };
+}
+
+export function coarseSilhouette(data: AssemblyRenderData): AssemblySilhouette {
+  const { footprint, height, coarseBoxes } = data;
+  return height === 0
+    ? { type: 'rectangle', footprint }
+    : scaledSilhouette(coarseBoxes, [footprint[0], footprint[1], height]);
 }
 
 export function paletteAccent(
@@ -300,6 +319,10 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     forEachDense(rawSizes, `${context} sizes`, (rawSize, index) => {
       const size = checkObject(rawSize, `${context} size ${index}`);
       const footprint: Footprint = Object.freeze(copyFootprint(own(size, 'footprint'), context));
+      check(
+        Number.isInteger(footprint[0]) && Number.isInteger(footprint[1]),
+        `Expected an integer specimen footprint in ${context}`,
+      );
       const key = `${footprint[0]}×${footprint[1]}`;
       addId(sizeIds, key, context);
       const specimenLabel = `specimen "${ref.assembly}/${ref.variant}/${key}"`;
@@ -508,6 +531,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       return {
         footprint,
         height,
+        actualHeight: stage.shell.max[2] * height,
         boxes: stage.boxes,
         coarseBoxes: stage.coarseBoxes,
         parts: stage.full,
@@ -578,19 +602,9 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       }
       variant = landmarks.get(landmarkKind) ?? fallback;
     }
-    if (
-      !Number.isInteger(spanU) ||
-      spanU <= 0 ||
-      spanU > 0xffffffff ||
-      !Number.isInteger(spanV) ||
-      spanV <= 0 ||
-      spanV > 0xffffffff
-    ) {
-      throw new RangeError(`Invalid footprint in ${variant.label}`);
-    }
-    const envelope = normZero(Math.fround(checkedEnvelope(heightEnvelope, variant.label)));
+    // The picker already validated both spans and the Float32 height column.
     const stage = selectStage(variant, rawAttributes);
-    const scaledHeight = scaledHeightFor(variant, envelope, rawAttributes);
+    const scaledHeight = scaledHeightFor(variant, heightEnvelope, rawAttributes);
     out.flat = scaledHeight === 0;
     out.shell = !coarse && stage.boxes.length > 1 ? stage.shell : null;
     out.boxes = coarse ? stage.coarseBoxes : stage.boxes;
@@ -705,30 +719,9 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       };
     }
 
-    let silhouette: ResolvedAssembly['silhouette'];
-    if (flat) {
-      silhouette = { type: 'rectangle', footprint };
-    } else if (coarse) {
-      silhouette = {
-        type: 'boxes',
-        boxes: [
-          {
-            min: scalePoint(stage.shell.min, scale),
-            max: scalePoint(stage.shell.max, scale),
-          },
-        ],
-      };
-    } else {
-      const boxes: AssemblyLocalBox[] = new Array<AssemblyLocalBox>(stage.boxes.length);
-      for (let i = 0; i < stage.boxes.length; i++) {
-        const box = stage.boxes[i]!;
-        boxes[i] = {
-          min: scalePoint(box.min, scale),
-          max: scalePoint(box.max, scale),
-        };
-      }
-      silhouette = { type: 'boxes', boxes };
-    }
+    const silhouette: AssemblySilhouette = flat
+      ? { type: 'rectangle', footprint }
+      : scaledSilhouette(coarse ? stage.coarseBoxes : stage.boxes, scale);
 
     return {
       assembly: variant.assembly,

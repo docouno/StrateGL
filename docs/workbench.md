@@ -12,13 +12,21 @@ The performance pill expands to show the last presented view, instance count and
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
+## Selectable spatial summaries
+
+Open `/?scene=spatial-summaries&mode=plan&motion=reduce` or change `mode` to `isometric`. The two regions start at a pitch of up to 5 CSS pixels. In plan, A lies below B. The gap belongs to the root. Hover a muted block to outline its region. Click either bright peak to select the original object.
+
+Zoom in about twice near A. The HUD count rises from 2 to 13 as A reveals its 12 objects and B keeps one peak. Select an ordinary object in A and focus another with the bracket keys. Zoom back out. Focus moves to A and the selection remains stored. Zooming in restores focus unless you intervened, for example by pressing Enter to select A. [Summary rules and measurements](spatial-summaries.md)
+
+Opening and closing a drawer preserves the camera. An Assets action can frame a resident object inside a closed region. Returning from a benchmark restores the overview.
+
 ## Reproduce a view
 
 Copy the address bar to share the controls and the preset's initial framing. For example, open `/?scene=prisms-100&mode=plan&night=0&drawer=assets&previewTheme=light` to see the small scene in plan with the light gallery. Free camera movement, scroll position and pill expansion are local to the current view.
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `spatial-summaries`, `far-coords` | `prisms-10k` |
 | `mode` | `isometric`, `plan` | `isometric` |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |

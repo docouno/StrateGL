@@ -38,8 +38,12 @@ declare const scene: SceneSnapshot;
 const engine = mount(document.createElement('div'), {
   scene,
   containerAccents: new Map([['root', '#123456']]),
+  summaryRegions: ['root'] as const,
   onFrame: (frame: number) => void frame,
 });
+engine.setScene(scene, { summaryRegions: ['first', 'second'] });
+// @ts-expect-error Summary regions use logical container IDs.
+engine.setScene(scene, { summaryRegions: [0] });
 engine.patchAttribute('node', 'lit', true);
 engine.setReducedMotion('system');
 engine.setPreviews([

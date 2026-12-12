@@ -40,7 +40,7 @@ Each `LayoutLeaf` describes the space for one container's direct objects. A chil
 
 ## Spacing and free cells
 
-All corners and spans use absolute world units with equal scale on both axes. Coordinates identify lower corners. The grid uses integer units.
+All corners and spans use absolute world units with equal scale on both axes. Coordinates identify lower corners. The grid uses integer units. Use [explicit placements](spatial-snapshots.md#placed-input) for fractional object sizes. To display a grid subtree as a [selectable summary](spatial-summaries.md), pass its logical container ID in `summaryRegions` when mounting the packed scene. The engine reads the packed footprints and primary fragments directly.
 
 | LayoutOptions field | Default | Meaning |
 | --- | --- | --- |

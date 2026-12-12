@@ -1,5 +1,6 @@
 export type Scalar = string | number | boolean;
 export type Attributes = Readonly<Record<string, Scalar>>;
+/** Positive world dimensions. Grid layout requires integer spans. */
 export type Footprint = readonly [spanU: number, spanV: number];
 
 export interface Point {

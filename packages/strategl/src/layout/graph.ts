@@ -5,7 +5,8 @@ import {
   checkId,
   forEachRow,
   indexEdges,
-  indexObject,
+  indexPorts,
+  objectFootprint,
   portNames,
   unique,
   verticalExtent,
@@ -120,7 +121,11 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
     if (!owner) {
       throw new Error(`Unknown container for ${id}`);
     }
-    const [spanU, spanV] = indexObject(input, owners);
+    const [spanU, spanV] = objectFootprint(input);
+    if (!Number.isInteger(spanU) || !Number.isInteger(spanV)) {
+      throw new Error(`Expected an integer grid footprint for ${id}`);
+    }
+    unique(owners, id, indexPorts(ports, spanU, spanV, id), 'entity ID');
     verticalExtent(input, 0, heightEnvelope);
     const item: Item = {
       id,

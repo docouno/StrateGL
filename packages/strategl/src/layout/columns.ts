@@ -17,8 +17,8 @@ const objectSchema = {
   v: 'float',
   baseZ: 'float',
   heightEnvelope: 'float',
-  spanU: 'uint',
-  spanV: 'uint',
+  spanU: 'double',
+  spanV: 'double',
 } as const;
 
 const groundSchema = {
@@ -70,6 +70,7 @@ export type PathSpanRow = Row<typeof spanSchema>;
 
 const EMPTY_U32: Uint32Array<ArrayBuffer> = /* @__PURE__ */ new Uint32Array(0);
 const EMPTY_F32: Float32Array<ArrayBuffer> = /* @__PURE__ */ new Float32Array(0);
+const EMPTY_F64: Float64Array<ArrayBuffer> = /* @__PURE__ */ new Float64Array(0);
 
 export function createObjectColumns(): MutableObjectColumns {
   return {
@@ -79,8 +80,8 @@ export function createObjectColumns(): MutableObjectColumns {
     v: EMPTY_F32,
     baseZ: EMPTY_F32,
     heightEnvelope: EMPTY_F32,
-    spanU: EMPTY_U32,
-    spanV: EMPTY_U32,
+    spanU: EMPTY_F64,
+    spanV: EMPTY_F64,
   };
 }
 
@@ -91,8 +92,8 @@ export function clearObjectColumns(cols: MutableObjectColumns): void {
   cols.v = EMPTY_F32;
   cols.baseZ = EMPTY_F32;
   cols.heightEnvelope = EMPTY_F32;
-  cols.spanU = EMPTY_U32;
-  cols.spanV = EMPTY_U32;
+  cols.spanU = EMPTY_F64;
+  cols.spanV = EMPTY_F64;
 }
 
 /**
@@ -129,8 +130,8 @@ export function readObjectColumns(
       isTypedArrayWithLength(v, 'Float32Array', rows) &&
       isTypedArrayWithLength(baseZ, 'Float32Array', rows) &&
       isTypedArrayWithLength(heightEnvelope, 'Float32Array', rows) &&
-      isTypedArrayWithLength(spanU, 'Uint32Array', rows) &&
-      isTypedArrayWithLength(spanV, 'Uint32Array', rows)
+      isTypedArrayWithLength(spanU, 'Float64Array', rows) &&
+      isTypedArrayWithLength(spanV, 'Float64Array', rows)
     )
   ) {
     return false;

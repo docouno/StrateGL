@@ -20,6 +20,8 @@ export interface FocusSpatialTree {
   readonly levelBounds: Uint32Array;
 }
 
+type IncludeRange = (first: number, last: number) => boolean;
+
 class SearchHeap {
   size = 0;
   nodes = new Uint32Array(256);
@@ -339,9 +341,12 @@ function enqueueDirectionNode(
   best: number,
   bestCone: boolean,
   bestScore: number,
+  include: IncludeRange | undefined,
 ): void {
   const { nodeBoxes, nodeOrderRanges } = tree;
-  if (nodeOrderRanges[node * 2 + 1]! < start || nodeOrderRanges[node * 2]! >= end) {
+  const first = Math.max(start, nodeOrderRanges[node * 2]!);
+  const last = Math.min(end - 1, nodeOrderRanges[node * 2 + 1]!);
+  if (first > last || (include && !include(first, last))) {
     return;
   }
   if (!projectNodeBox(nodeBoxes, node, u, v, z, iso)) {
@@ -385,9 +390,12 @@ function enqueueNearestNode(
   end: number,
   best: number,
   bestRadius: number,
+  include: IncludeRange | undefined,
 ): void {
   const { nodeBoxes, nodeOrderRanges } = tree;
-  if (nodeOrderRanges[node * 2 + 1]! < start || nodeOrderRanges[node * 2]! >= end) {
+  const first = Math.max(start, nodeOrderRanges[node * 2]!);
+  const last = Math.min(end - 1, nodeOrderRanges[node * 2 + 1]!);
+  if (first > last || (include && !include(first, last))) {
     return;
   }
   let minDist = 0;
@@ -418,6 +426,7 @@ export function queryDirection(
   weight: number,
   start: number,
   end: number,
+  include?: IncludeRange,
 ): number {
   const { leafOrder, levelBounds } = tree;
   const n = leafOrder.length;
@@ -451,6 +460,7 @@ export function queryDirection(
         best,
         bestCone,
         bestScore,
+        include,
       );
     }
     for (;;) {
@@ -495,6 +505,7 @@ export function queryDirection(
               best,
               bestCone,
               bestScore,
+              include,
             );
           }
         }
@@ -504,7 +515,7 @@ export function queryDirection(
       }
       for (let cursor = first; cursor < limit; cursor++) {
         const i = leafOrder[cursor]!;
-        if (i < start || i >= end) {
+        if (i < start || i >= end || (include && !include(i, i))) {
           continue;
         }
         const base = i * 3;
@@ -557,6 +568,7 @@ export function queryNearest(
   iso: boolean,
   start: number,
   end: number,
+  include?: IncludeRange,
 ): number {
   const { leafOrder, levelBounds } = tree;
   const n = leafOrder.length;
@@ -573,7 +585,20 @@ export function queryNearest(
   try {
     if (!flat) {
       const top = levelBounds.length - 2;
-      enqueueNearestNode(tree, levelBounds[top]!, top, u, v, z, iso, start, end, best, bestRadius);
+      enqueueNearestNode(
+        tree,
+        levelBounds[top]!,
+        top,
+        u,
+        v,
+        z,
+        iso,
+        start,
+        end,
+        best,
+        bestRadius,
+        include,
+      );
     }
     for (;;) {
       let first = 0;
@@ -597,7 +622,20 @@ export function queryNearest(
           const childFirst = childBase + localIdx * SPATIAL_NODE_SIZE;
           const childLimit = Math.min(levelBounds[lvl]!, childFirst + SPATIAL_NODE_SIZE);
           for (let child = childFirst; child < childLimit; child++) {
-            enqueueNearestNode(tree, child, lvl - 1, u, v, z, iso, start, end, best, bestRadius);
+            enqueueNearestNode(
+              tree,
+              child,
+              lvl - 1,
+              u,
+              v,
+              z,
+              iso,
+              start,
+              end,
+              best,
+              bestRadius,
+              include,
+            );
           }
         }
         if (limit < 0) {
@@ -606,7 +644,7 @@ export function queryNearest(
       }
       for (let cursor = first; cursor < limit; cursor++) {
         const i = leafOrder[cursor]!;
-        if (i < start || i >= end) {
+        if (i < start || i >= end || (include && !include(i, i))) {
           continue;
         }
         const base = i * 3;

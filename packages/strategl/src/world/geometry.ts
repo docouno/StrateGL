@@ -1,5 +1,5 @@
 import type { Footprint, Port } from '../layout/model.js';
-import { indexPorts } from '../layout/validation.js';
+import { indexPorts, isPhysicalSpan } from '../layout/validation.js';
 import type { VolumeTemplate } from '../render/backend.js';
 import type { AssemblyBox, AssemblyPoint, AssemblyScale } from './types.js';
 import { check, checkObject, forEachDense, normZero, own } from './validate.js';
@@ -29,16 +29,7 @@ export function copyFootprint(footprint: unknown, context: string): Footprint {
   }
   const u: unknown = footprint[0];
   const v: unknown = footprint[1];
-  if (
-    typeof u !== 'number' ||
-    typeof v !== 'number' ||
-    !Number.isInteger(u) ||
-    u <= 0 ||
-    u > 0xffffffff ||
-    !Number.isInteger(v) ||
-    v <= 0 ||
-    v > 0xffffffff
-  ) {
+  if (!isPhysicalSpan(u) || !isPhysicalSpan(v)) {
     throw new RangeError(`Invalid footprint in ${context}`);
   }
   return [u, v];

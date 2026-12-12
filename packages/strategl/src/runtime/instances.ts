@@ -1,7 +1,6 @@
 import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../render/backend.js';
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
-import type { Scalar } from '../layout/model.js';
-import type { Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
+import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { lower, upper } from '../viewport/geometry.js';
 import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
 import type { AssemblyRequest, CompiledWorldPack } from '../world/types.js';
@@ -9,10 +8,10 @@ import type { AssemblyRequest, CompiledWorldPack } from '../world/types.js';
 export const SCENE_BOX = 'runtime-box';
 const REPRESENTATIONS = ['full', 'coarse', 'plan'] as const;
 export type Representation = (typeof REPRESENTATIONS)[number];
-export const INSTANCE_PAGE_SIZE = 64;
-type AssemblyRender = ReturnType<typeof resolveAssemblyRender>;
+const INSTANCE_PAGE_SIZE = 64;
+export type AssemblyRender = ReturnType<typeof resolveAssemblyRender>;
 
-interface Page {
+export interface Page {
   readonly id: string;
   readonly geometry: Float64Array;
   readonly attributes: Float32Array;
@@ -25,13 +24,25 @@ interface Address {
   readonly capacity: number;
 }
 
-interface InstanceEdit {
+export interface InstanceEdit {
   readonly page: Page;
   readonly update: InstancePatch;
   readonly representation: Representation;
 }
 
+export interface InstancePage {
+  readonly first: number;
+  readonly end: number;
+  readonly region: number;
+  readonly full: string;
+  readonly coarse: string;
+  readonly plan: string;
+  order: number;
+  visible: number;
+}
+
 export interface ObjectEntry {
+  readonly region: number;
   readonly record: PackedNode;
   readonly request: AssemblyRequest;
   readonly u: number;
@@ -41,7 +52,7 @@ export interface ObjectEntry {
   readonly mappedAttributes: ReadonlySet<string>;
 }
 
-function makePage(id: string, rows: number, fallback: string): Page {
+export function makePage(id: string, rows: number, fallback: string): Page {
   return {
     id,
     geometry: new Float64Array(rows * 6),
@@ -50,7 +61,7 @@ function makePage(id: string, rows: number, fallback: string): Page {
   };
 }
 
-function encode(
+export function encode(
   page: Page,
   offset: number,
   representation: Representation,
@@ -112,8 +123,13 @@ function encode(
   }
 }
 
-function volumeFor(chunk: Chunk, page: Page, plan: boolean): VolumeBatch {
-  const { bounds, origin } = chunk;
+export function volumeFor(
+  bounds: Bounds,
+  originU: number,
+  originV: number,
+  page: Page,
+  plan: boolean,
+): VolumeBatch {
   function pageEdge(value: number, anchor: number, widen: (edge: number) => number): number {
     const local = value - anchor;
     if (!fitsVolumeCoordinate(local)) {
@@ -128,30 +144,29 @@ function volumeFor(chunk: Chunk, page: Page, plan: boolean): VolumeBatch {
     geometry: page.geometry,
     attributes: page.attributes,
     bounds: {
-      minU: pageEdge(bounds.minU, origin[0]!, lower),
-      minV: pageEdge(bounds.minV, origin[1]!, lower),
-      maxU: pageEdge(bounds.maxU, origin[0]!, upper),
-      maxV: pageEdge(bounds.maxV, origin[1]!, upper),
+      minU: pageEdge(bounds.minU, originU, lower),
+      minV: pageEdge(bounds.minV, originV, lower),
+      maxU: pageEdge(bounds.maxU, originU, upper),
+      maxV: pageEdge(bounds.maxV, originV, upper),
       minZ: plan ? 0 : pageEdge(bounds.minZ, 0, lower),
       maxHeightZ: plan ? 0 : pageEdge(bounds.maxHeightZ, 0, upper),
     },
   };
 }
 
-export function prepareInstances(
+interface PreparedRow extends Pick<ObjectEntry, 'record' | 'request' | 'u' | 'v' | 'z'> {
+  rank: number;
+  fragment: number;
+  recipe: AssemblyRender;
+}
+
+export function prepareRows(
   snapshot: SceneSnapshot,
   chunk: Chunk,
   world: CompiledWorldPack,
   accents: ReadonlyMap<string, string>,
-  prefix: string,
-  byId: Map<string, ObjectEntry>,
-  register: (id: string, descriptor: RenderChunk) => void,
-): Record<Representation, string[]> {
-  const originU = chunk.origin[0]!;
-  const originV = chunk.origin[1]!;
-  const fallback = world.atlas.materials[0]!.id;
-  const pages: Record<Representation, string[]> = { full: [], coarse: [], plan: [] };
-  const rows = (['nodes', 'landmarks'] as const).flatMap((kind) => {
+): PreparedRow[] {
+  return (['nodes', 'landmarks'] as const).flatMap((kind) => {
     const col = chunk[kind];
     return Array.from(col.entityIndex, (index, row) => {
       const record = snapshot[kind][index]!;
@@ -173,27 +188,65 @@ export function prepareInstances(
         attributes: record.attributes,
         ...(accent === undefined ? {} : { appearance: { accent } }),
       };
-      return { record, request, u: col.u[row]!, v: col.v[row]!, z: col.baseZ[row]! };
+      const rank = kind === 'nodes' ? index : snapshot.nodes.length + index;
+      return {
+        rank,
+        fragment: col.fragmentIndex[row]!,
+        recipe: resolveAssemblyRender(world, request),
+        record,
+        request,
+        u: col.u[row]!,
+        v: col.v[row]!,
+        z: col.baseZ[row]!,
+      };
     });
   });
-  for (let start = 0; start < rows.length; start += INSTANCE_PAGE_SIZE) {
-    const source = rows.slice(start, start + INSTANCE_PAGE_SIZE);
-    const recipes = source.map(({ request }) => resolveAssemblyRender(world, request));
-    const fullRows = recipes.reduce((count, row) => count + row.maxBoxes, 0);
+}
+
+export function prepareInstances(
+  rows: PreparedRow[],
+  chunk: Chunk,
+  fallback: string,
+  prefix: string,
+  byId: Map<string, ObjectEntry>,
+  register: (id: string, descriptor: RenderChunk) => void,
+  regionByFragment: Int32Array | undefined,
+  ordered: InstancePage[] | undefined,
+): InstancePage[] {
+  const originU = chunk.origin[0]!;
+  const originV = chunk.origin[1]!;
+  const pages: InstancePage[] = [];
+  for (let start = 0; start < rows.length;) {
+    const region = regionByFragment?.[rows[start]!.fragment] ?? -1;
+    let end = start + 1;
+    while (
+      end < rows.length &&
+      end - start < INSTANCE_PAGE_SIZE &&
+      (regionByFragment?.[rows[end]!.fragment] ?? -1) === region &&
+      (!ordered || rows[end]!.rank === rows[end - 1]!.rank + 1)
+    ) {
+      end++;
+    }
+    const source = rows.slice(start, end);
+    const fullRows = source.reduce((count, row) => count + row.recipe.maxBoxes, 0);
     const fullPage = makePage(prefix + ':full:' + start, fullRows, fallback);
     const coarsePage = makePage(prefix + ':coarse:' + start, source.length, fallback);
     const planPage = makePage(prefix + ':plan:' + start, source.length, fallback);
     let offset = 0;
     for (let row = 0; row < source.length; row++) {
       const entry = source[row]!;
-      const { record, u, v, z } = entry;
-      const recipe = recipes[row]!;
+      const { record, request, u, v, z, recipe } = entry;
       const capacity = recipe.maxBoxes;
       encode(fullPage, offset, 'full', u, v, z, recipe);
       encode(coarsePage, row, 'coarse', u, v, z, recipe);
       encode(planPage, row, 'plan', u, v, z, recipe);
       byId.set(record.id, {
-        ...entry,
+        region,
+        record,
+        request,
+        u,
+        v,
+        z,
         addresses: [
           { page: fullPage, offset, capacity },
           { page: coarsePage, offset: row, capacity: 1 },
@@ -203,14 +256,25 @@ export function prepareInstances(
       });
       offset += capacity;
     }
-    for (const [i, page] of [fullPage, coarsePage, planPage].entries()) {
-      const representation = REPRESENTATIONS[i]!;
-      pages[representation].push(page.id);
+    const descriptor: InstancePage = {
+      first: start,
+      end,
+      region,
+      full: fullPage.id,
+      coarse: coarsePage.id,
+      plan: planPage.id,
+      order: ordered ? source[0]!.rank : -1,
+      visible: 0,
+    };
+    pages.push(descriptor);
+    ordered?.push(descriptor);
+    start = end;
+    for (const page of [fullPage, coarsePage, planPage]) {
       register(page.id, {
         originU,
         originV,
         geometryRevision: 0,
-        volumes: [volumeFor(chunk, page, representation === 'plan')],
+        volumes: [volumeFor(chunk.bounds, originU, originV, page, page === planPage)],
       });
     }
   }
@@ -229,47 +293,48 @@ function sameRange<T>(a: ArrayLike<T>, offset: number, b: ArrayLike<T>): boolean
 export function prepareInstanceEdits(
   world: CompiledWorldPack,
   target: ObjectEntry,
-  key: string,
-  value: Scalar,
+  resolved: AssemblyRender,
 ): InstanceEdit[] {
   const updates: InstanceEdit[] = [];
-  if (!target.mappedAttributes.has(key)) {
-    return updates;
-  }
   const fallback = world.atlas.materials[0]!.id;
-  const resolved = resolveAssemblyRender(world, target.request, { key, value });
   for (const [i, representation] of REPRESENTATIONS.entries()) {
     const { page, offset, capacity } = target.addresses[i]!;
     const next = makePage(page.id, capacity, fallback);
     encode(next, 0, representation, target.u, target.v, target.z, resolved);
-    const geometry = sameRange(page.geometry, offset * 6, next.geometry)
-      ? undefined
-      : next.geometry;
-    const attributes = sameRange(page.attributes, offset * 4, next.attributes)
-      ? undefined
-      : next.attributes;
-    const materials = sameRange(page.materials, offset, next.materials)
-      ? undefined
-      : next.materials;
-    if (geometry || attributes || materials) {
-      updates.push({
-        page,
-        representation,
-        update: {
-          batch: 0,
-          offset,
-          ...(geometry && { geometry }),
-          ...(attributes && { attributes }),
-          ...(materials && { materials }),
-        },
-      });
-    }
+    diffPage(updates, page, next, representation, offset);
   }
   return updates;
 }
 
+export function diffPage(
+  updates: InstanceEdit[],
+  page: Page,
+  next: Page,
+  representation: Representation,
+  offset = 0,
+): void {
+  const geometry = sameRange(page.geometry, offset * 6, next.geometry) ? undefined : next.geometry;
+  const attributes = sameRange(page.attributes, offset * 4, next.attributes)
+    ? undefined
+    : next.attributes;
+  const materials = sameRange(page.materials, offset, next.materials) ? undefined : next.materials;
+  if (geometry || attributes || materials) {
+    updates.push({
+      page,
+      representation,
+      update: {
+        batch: 0,
+        offset,
+        ...(geometry && { geometry }),
+        ...(attributes && { attributes }),
+        ...(materials && { materials }),
+      },
+    });
+  }
+}
+
 export function publishInstanceEdits(
-  backend: RenderBackend,
+  backend: Pick<RenderBackend, 'patchInstances'>,
   updates: readonly InstanceEdit[],
 ): void {
   for (const { page, update } of updates) {

@@ -487,6 +487,9 @@ it('rejects invalid declarations, atlas inputs, and runtime resolve/fieldStyle a
   expect(() => compile({ sizes: [{ footprint: [1, 1], heightEnvelope: 1e-50 }] })).toThrow(
     /envelope.*1×1/,
   );
+  expect(() => compile({ sizes: [{ footprint: [1.5, 1], heightEnvelope: 1 }] })).toThrow(
+    /footprint/,
+  );
   expect(() => compile({ sizes: [{ footprint: [0xffffffff + 1, 1], heightEnvelope: 1 }] })).toThrow(
     /footprint/,
   );

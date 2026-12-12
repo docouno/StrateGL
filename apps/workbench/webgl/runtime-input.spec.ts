@@ -82,36 +82,35 @@ test('picks the displayed scene at a fractional size with CSS zoom', async ({ pa
   expect(await selection(page)).toEqual(['test-0']);
 });
 
-test('replays a tap when a transient resize returns to the displayed box before drawing', async ({
-  page,
-}) => {
-  await mountScene(page);
-  const { x, y } = await nodePoint(page);
-  await page.evaluate(() => {
-    const { host } = window.runtimeLab;
-    window.addEventListener(
-      'pointerup',
-      () => {
-        host.style.width = '700px';
-      },
-      {
-        capture: true,
-        once: true,
-      },
-    );
-    window.addEventListener(
-      'pointerup',
-      () => {
-        host.style.removeProperty('width');
-      },
-      {
-        once: true,
-      },
-    );
+for (const width of [680, 320]) {
+  test(`checks the displayed target during a transient resize to ${width}px`, async ({ page }) => {
+    await mountScene(page);
+    const { x, y } = await nodePoint(page);
+    await page.evaluate((width) => {
+      const { engine, host } = window.runtimeLab;
+      engine.interaction.select('test-1');
+      window.addEventListener(
+        'pointerup',
+        () => {
+          host.style.width = width + 'px';
+        },
+        { capture: true, once: true },
+      );
+      window.addEventListener(
+        'pointerup',
+        () => {
+          host.style.removeProperty('width');
+        },
+        { once: true },
+      );
+    }, width);
+    await page.mouse.click(x, y);
+    await page.evaluate(() => window.runtimeLab.ticks(3));
+    // At half width the displayed canvas has moved test-0 out from under
+    // the pointer, even though no frame will ever use that size.
+    expect(await selection(page)).toEqual(width === 680 ? ['test-0'] : ['test-1']);
   });
-  await page.mouse.click(x, y);
-  await expect.poll(() => selection(page)).toEqual(['test-0']);
-});
+}
 
 test.describe('scaled viewport at DPR 2', () => {
   test.use({ deviceScaleFactor: 2 });
@@ -489,13 +488,18 @@ for (const change of ['an isometric edit', 'a WorldPack replacement'] as const) 
   });
 }
 
-test('delivers a waiting plan tap when onFrame replaces the WorldPack', async ({ page }) => {
+test('delivers only stable plan taps when onFrame replaces the WorldPack', async ({ page }) => {
   await runtimePage(page);
   await page.evaluate(() => {
     const lab = window.runtimeLab;
     lab.mount({
       scene: lab.layout.packScene(lab.scene()),
       viewMode: 'plan',
+      interaction: {
+        onSelectionChange(event) {
+          lab.host.dataset.mode = event.mode;
+        },
+      },
       onFrame() {
         if (lab.host.dataset.replacePack !== undefined) {
           delete lab.host.dataset.replacePack;
@@ -516,11 +520,18 @@ test('delivers a waiting plan tap when onFrame replaces the WorldPack', async ({
   });
   await expect.poll(async () => (await nodePoint(page)).x).toBeCloseTo(old.x + 30);
   const resized = await nodePoint(page);
+  // The stretched and the newly rendered footprints overlap at this midpoint.
+  // The new center still lies outside the stretched footprint before drawing.
+  const stretched = (old.x * 700) / 640;
+  await page.mouse.click((stretched + resized.x) / 2, resized.y);
+  await page.keyboard.down('Shift');
   await page.mouse.click(resized.x, resized.y);
+  await page.keyboard.up('Shift');
   expect(await selection(page)).toEqual([]);
   await page.evaluate(() => window.runtimeLab.holdFrames(false));
   await rendered(page, displayed + 1);
   expect(await selection(page)).toEqual(['test-0']);
+  await expect(page.locator('#host')).toHaveAttribute('data-mode', 'replace');
 });
 
 for (const timing of ['during press', 'during release', 'from onFrame'] as const) {
@@ -528,6 +539,7 @@ for (const timing of ['during press', 'during release', 'from onFrame'] as const
     await runtimePage(page);
     await page.evaluate((timing) => {
       const { layout, host, mount, api } = window.runtimeLab;
+      Object.assign(host.style, { width: '220px', height: '180px' });
       let resizeNextFrame = false;
       function resize(): void {
         Object.assign(host.style, { width: '200px', height: '180px' });
@@ -566,19 +578,50 @@ for (const timing of ['during press', 'during release', 'from onFrame'] as const
       );
     }, timing);
     await rendered(page);
-    await page.mouse.move(172, 80);
+    await page.mouse.move(106, 80);
+    expect(await hover(page)).toBe('node-0');
     await page.mouse.down();
     if (timing === 'during press') {
       await expect
         .poll(() => page.evaluate(() => window.runtimeLab.gl.drawingBufferWidth))
         .toBe(200);
     }
-    await page.mouse.move(175, 80);
+    await page.mouse.move(109, 80);
     await page.mouse.up();
     await expect.poll(() => selection(page)).toEqual(['node-0']);
     expect(await page.locator('#host').getAttribute('data-background')).toBeNull();
   });
 }
+
+test('never assigns a press to a new tower while the shown silhouette is unavailable', async ({
+  page,
+}) => {
+  await mountScene(page, 'isometric');
+  const before = await page.evaluate(() => {
+    const { engine } = window.runtimeLab;
+    engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 80 }, 0);
+    return engine.getStats().frameId;
+  });
+  await rendered(page, before);
+  const tower = await nodePoint(page, 2.95);
+  await page.mouse.move(tower.x, tower.y);
+  expect(await hover(page)).not.toBe('test-0');
+  const displayed = await page.evaluate(() => {
+    const { engine, holdFrames } = window.runtimeLab;
+    holdFrames(true);
+    engine.interaction.select('test-1');
+    engine.patchAttribute('test-0', 'metric', 1);
+    return engine.getStats().frameId;
+  });
+  await page.mouse.click(tower.x, tower.y);
+  expect(await selection(page)).toEqual(['test-1']);
+  await page.evaluate(() => window.runtimeLab.holdFrames(false));
+  await rendered(page, displayed);
+  await expect.poll(() => hover(page)).toBe('test-0');
+  expect(await selection(page)).toEqual(['test-1']);
+  await page.mouse.click(tower.x, tower.y);
+  expect(await selection(page)).toEqual(['test-0']);
+});
 
 for (const scenario of [
   'in order',
@@ -625,19 +668,21 @@ for (const scenario of [
     });
     await rendered(page, before);
 
-    const tower = await nodePoint(page, 2.95);
-    await page.mouse.move(tower.x, tower.y);
-    expect(await hover(page)).not.toBe('test-0');
+    const first = await nodePoint(page, 0.5);
+    await page.mouse.move(first.x, first.y);
+    expect(await hover(page)).toBe('test-0');
     const pending = await page.evaluate(() => {
-      const { engine, holdFrames } = window.runtimeLab;
+      const { engine, holdFrames, host } = window.runtimeLab;
       holdFrames(true);
-      engine.patchAttribute('test-0', 'metric', 1);
+      // The canvas stretches slightly. Both addresses stay valid while
+      // dispatch waits for the next presentation at the settled size.
+      host.style.width = '642px';
       return {
-        second: engine.project(3.5, 1.5, 1, { x: 0, y: 0 }),
+        second: engine.project(3.5, 1.5, 0.5, { x: 0, y: 0 }),
         frame: engine.getStats().frameId,
       };
     });
-    for (const { x, y } of [tower, pending.second]) {
+    for (const { x, y } of [first, pending.second]) {
       await page.mouse.click(x, y);
     }
     expect(await selection(page)).toEqual([]);

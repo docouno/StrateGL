@@ -10,7 +10,7 @@ import {
   type InteractionController,
   type InteractionControllerOptions,
 } from '../interaction/controller.js';
-import { pick, pickScene } from '../interaction/pick.js';
+import { pickScene } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
@@ -54,11 +54,14 @@ import {
   type DebugFlags,
   type SpecimenPreview,
 } from './previews.js';
+import { chooseRegions, NO_REGIONS, type RegionView } from './region-view.js';
 import { chooseDetail, prepareScene, type SceneBinding } from './scene.js';
 
 export type ReducedMotion = 'system' | boolean;
 
 export interface SceneOptions {
+  /** Disjoint grid container IDs eligible for independent zoom-driven summaries. */
+  readonly summaryRegions?: readonly string[];
   readonly containerAccents?: ReadonlyMap<string, string>;
 }
 
@@ -223,6 +226,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     compileWorldPack(options.worldPack ?? Prisms),
     'scene:0',
     options.containerAccents,
+    options.summaryRegions,
   );
   let debug: DebugFlags = {};
   let dpr = view.devicePixelRatio || 1;
@@ -245,7 +249,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     { ...options.interaction, snapshot, invalidate },
     () => !disposed,
     canPick,
+    !!scene.overview,
   );
+  let presentation: typeof interactionBinding.presentation | undefined =
+    interactionBinding.presentation;
+  let regions: RegionView | undefined;
+  let candidate: RegionView | undefined;
   let controller: InteractionController | null = interactionBinding.controller;
   let clearListeners: (() => void) | undefined = interactionBinding.clearListeners;
   let fit: Fit | null = autoFit(scene.bounds);
@@ -428,7 +437,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     } else if (wasAwaiting && frameQueued) {
       invalidate();
     } else if (wasAwaiting && presentedView()) {
-      input?.presented();
+      input?.flush(true);
     }
   }
 
@@ -470,6 +479,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       deferredSurfaceFrame = true;
       return;
     }
+    let stagedHighlights = false;
     preparing = true;
     try {
       surfaceSize!.writeBackingSize(dpr, drawingBuffer);
@@ -483,14 +493,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
       frustum.marginCss = strokeMarginCss(paint.style, camera, widthPx, heightPx);
       queryFrustumChunks(binding.index, camera, frustum);
-      const visible = binding.countVisible(camera, chunks, frustum.marginCss);
+      candidate = chooseRegions(binding.overview, controller!, camera, regions);
+      const expanded = candidate?.expanded ?? NO_REGIONS;
+      const visible = binding.countVisible(camera, chunks, frustum.marginCss, expanded);
       const detail = chooseDetail(resetDetail ? 'full' : sample.detail, visible, pitch);
-      let draws = 0;
-      for (const index of chunks) {
-        draws = binding.append(index, camera.mode, detail, drawIds, draws);
-        draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
-      }
-      drawIds.length = draws;
       submission.background = paint.background;
       submission.palette = paint.palette;
       submission.widthPx = widthPx;
@@ -503,13 +509,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         theme,
         monochrome,
       );
-      const prepMs = clock.now() - prepStart;
-      if (!renderer.draw(submission)) {
-        continuous = false;
-        return;
-      }
-
+      const compositionChanged = regions?.targets !== candidate?.targets;
       const changed =
+        compositionChanged ||
         !shown ||
         shownShape !== shapeRevision ||
         sample.detail !== detail ||
@@ -521,6 +523,33 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         presented.heightCss !== camera.heightCss ||
         previewsDirty ||
         sample.dpr !== dpr;
+      const controlledId =
+        compositionChanged && controller!.hoverControlled ? controller!.hoveredId : null;
+      const recheckHover =
+        controlledId !== null &&
+        (regions?.targets.visible(controlledId) ?? true) !==
+          (candidate?.targets.visible(controlledId) ?? true);
+      const hover = changed ? input!.prepareHover(camera, detail, recheckHover) : undefined;
+      const updates = presentation!.prepare(candidate?.targets, hover);
+      if (updates) {
+        stagedHighlights = true;
+        highlights!.apply(updates);
+        if (scene !== binding || renderer.state !== 'ready') {
+          return;
+        }
+      }
+      let draws = binding.append(chunks, camera.mode, detail, drawIds, expanded);
+      for (const index of chunks) {
+        draws = highlights!.append(index, camera.mode, detail, drawIds, draws, expanded);
+      }
+      drawIds.length = draws;
+      const prepMs = clock.now() - prepStart;
+      if (!renderer.draw(submission)) {
+        continuous = false;
+        return;
+      }
+
+      stagedHighlights = false;
       sample.frameTimeMs = continuous && sample.frameAtMs !== null ? now - sample.frameAtMs : null;
       sample.frameId++;
       sample.frameAtMs = now;
@@ -542,20 +571,32 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       previewsDirty = false;
       shownShape = shapeRevision;
       shown = true;
+      regions = candidate;
+      presentation!.commit();
+      input!.commit(hover);
       resetDetail = false;
       if (animated) {
         invalidate();
       }
       try {
-        onFrame?.(sample.frameId);
+        presentation!.flush();
+        if (scene === binding && presentedView()) {
+          onFrame?.(sample.frameId);
+        }
       } finally {
         if (presentedView()) {
-          input?.presented(changed, onFrame === undefined);
+          input?.flush();
         }
       }
     } finally {
+      candidate = undefined;
       preparing = false;
       continuous = frameQueued;
+      if (stagedHighlights && scene === binding) {
+        // The backend retains overlay descriptors through context loss.
+        // Roll them back together with the uncommitted interaction state.
+        highlights!.sync(controller!.getHighlights());
+      }
     }
   }
 
@@ -563,14 +604,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return shown && backend?.state === 'ready' && !backend.contextLost ? presented : null;
   }
 
-  function canPick(sizeConfirmed = false): boolean {
-    // Plan picking uses the snapshot footprint regardless of the pack or recipe.
+  function canResolve(): boolean {
+    return presentedView() !== null && shownShape === shapeRevision;
+  }
+
+  function canPick(): boolean {
     return (
-      presentedView() !== null &&
-      (presented.mode === 'plan' || shownShape === shapeRevision) &&
+      canResolve() &&
       camera.widthCss === presented.widthCss &&
       camera.heightCss === presented.heightCss &&
-      (sizeConfirmed || confirmSurfaceSize())
+      confirmSurfaceSize()
     );
   }
 
@@ -601,9 +644,19 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function publishScene(previous: SceneBinding, next: SceneBinding, changingPack: boolean): void {
     const namespace = 'highlight:' + generation;
     const { backend: renderer } = active();
-    const nextHighlights = createHighlights(renderer, next.snapshot, next.world, namespace, debug);
+    const nextHighlights = createHighlights(
+      renderer,
+      next.snapshot,
+      next.world,
+      namespace,
+      debug,
+      next.overview?.model,
+    );
     check(scene === previous, 'Scene changed during preparation');
     const replacingSnapshot = previous.snapshot !== next.snapshot;
+    const replacingRegions =
+      previous.summaryRegions.length !== next.summaryRegions.length ||
+      previous.summaryRegions.some((id, i) => id !== next.summaryRegions[i]);
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
       if (replacingSnapshot) {
@@ -612,13 +665,21 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       scene = next;
       if (changingPack) {
-        shownShape = -1;
+        // Ordinary plan footprints are independent of recipes. A summary
+        // can change its promoted ID even when every footprint stays flat.
+        if (presented.mode === 'isometric' || next.overview) {
+          shownShape = -1;
+        }
         previews!.clear();
         previewsDirty = true;
-      } else if (replacingSnapshot) {
+      } else if (replacingSnapshot || replacingRegions) {
         discardPresentation();
-        resetDetail = true;
-        fit = fit?.automatic ? autoFit(next.bounds) : null;
+        regions = undefined;
+        presentation!.reset(replacingRegions || !!next.overview);
+        if (replacingSnapshot) {
+          resetDetail = true;
+          fit = fit?.automatic ? autoFit(next.bounds) : null;
+        }
       }
       highlights!.dispose();
       highlights = nextHighlights;
@@ -636,10 +697,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         applyFit();
       }
       invalidate();
-      if (replacingSnapshot) {
-        controller!.setScene(next.snapshot);
-      } else {
+      if (!replacingSnapshot) {
         highlights.sync(controller!.getHighlights());
+      }
+      if (replacingSnapshot || replacingRegions) {
+        controller!.setScene(next.snapshot);
       }
     });
   }
@@ -671,6 +733,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       scene = null;
     }
     controller = null;
+    regions = undefined;
+    candidate = undefined;
+    presentation = undefined;
     const attached = attachment;
     attachment = undefined;
     if (attached) {
@@ -737,7 +802,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setScene(next, sceneOptions) {
       const { scene: current } = active();
-      if (next === current.snapshot && sceneOptions === undefined) {
+      if (
+        next === current.snapshot &&
+        sceneOptions === undefined &&
+        !current.overview &&
+        !current.accents.size
+      ) {
         return;
       }
       check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
@@ -746,20 +816,32 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         current.world,
         'scene:' + ++generation,
         sceneOptions?.containerAccents,
+        sceneOptions?.summaryRegions,
       );
       publishScene(current, prepared, false);
     },
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();
       return mutate(() => {
-        const { patch, reshaped, visualChanged } = current.patch(renderer, id, key, value);
-        if (reshaped.length > 0) {
-          if (shown && presented.mode === 'isometric' && reshaped.includes(sample.detail)) {
-            shapeRevision++;
-          }
-          highlights!.patch(id);
+        const { patch, reshaped, visualChanged, changedRegion, leaderChange } = current.patch(
+          renderer,
+          id,
+          key,
+          value,
+        );
+        const changedOverview = changedRegion >= 0 && !regions?.expanded[changedRegion];
+        if (
+          shown &&
+          ((changedOverview && leaderChange) ||
+            (presented.mode === 'isometric' &&
+              (changedOverview || reshaped.includes(sample.detail))))
+        ) {
+          shapeRevision++;
         }
-        if (visualChanged) {
+        if (reshaped.length > 0 || leaderChange) {
+          highlights!.patch(id, leaderChange);
+        }
+        if (visualChanged || changedOverview) {
           invalidate();
         }
         return patch;
@@ -770,7 +852,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const world = compileWorldPack(pack);
       publishScene(
         current,
-        prepareScene(current.snapshot, world, 'scene:' + ++generation, current.accents),
+        prepareScene(
+          current.snapshot,
+          world,
+          'scene:' + ++generation,
+          current.accents,
+          current.summaryRegions,
+        ),
         true,
       );
     },
@@ -886,7 +974,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   try {
     backend = createOwnedWebGL2Backend(canvas, { invalidate, onStateChange: notifyState });
     previews = createPreviews(backend);
-    highlights = createHighlights(backend, snapshot, scene.world, 'highlight:0', debug);
+    highlights = createHighlights(
+      backend,
+      snapshot,
+      scene.world,
+      'highlight:0',
+      debug,
+      scene.overview?.model,
+    );
     registerPack(backend, scene.world);
     scene.install(backend);
     highlights.sync(controller.getHighlights());
@@ -903,7 +998,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     accessibility = attachAccessibility(surface, {
       ...options.accessibility,
       controller,
-      camera,
+      camera: presented,
     });
     surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
     input = attachRuntimeInput(
@@ -927,20 +1022,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         scale: surfaceSize.readInputScale,
         zoomAt: zoomFromPointer,
         view: presentedView,
-        blocked: (x, y) => previews!.contains(x, y),
+        blocked: (x, y, pending) => previews!.contains(x, y, pending),
+        canResolve,
         canPick,
-        resolveHover: (xCss, yCss, needsHit) =>
-          pickScene(scene!, presented, xCss, yCss, sample.detail, needsHit),
-        resolve: (xCss, yCss) =>
-          pick({
-            snapshot: scene!.snapshot,
-            index: scene!.index,
-            world: scene!.world,
-            detail: sample.detail,
-            camera: presented,
-            xCss,
-            yCss,
-          }),
+        resolve: (xCss, yCss, needsHit) =>
+          pickScene(scene!, presented, xCss, yCss, sample.detail, needsHit, regions),
+        resolveCandidate: (xCss, yCss, detail, needsHit) =>
+          pickScene(scene!, camera, xCss, yCss, detail, needsHit, candidate),
       },
     );
     motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });

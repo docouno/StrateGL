@@ -47,7 +47,7 @@ export interface PackedFragment extends SpatialFragment {
   readonly bounds: Bounds;
 }
 
-export const SNAPSHOT_VERSION = 2;
+export const SNAPSHOT_VERSION = 3;
 
 export interface SceneSnapshot {
   readonly schemaVersion: typeof SNAPSHOT_VERSION;

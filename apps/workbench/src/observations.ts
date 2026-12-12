@@ -56,7 +56,7 @@ export function observeScene(preset: ScenePreset, scene: PlacedScene) {
   window.__observeWorkbench?.({
     type: 'scene',
     preset,
-    ...(preset === 'nested-graph' ? { nested: scene } : {}),
+    ...(preset === 'nested-graph' || preset === 'spatial-summaries' ? { nested: scene } : {}),
     nodes: scene.nodes.length,
     edges: scene.edges.length,
     origin: { u: first.u, v: first.v },

@@ -1275,8 +1275,8 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
     v: new Float32Array(multiNodeChunk.nodes.v),
     baseZ: new Float32Array(multiNodeChunk.nodes.baseZ),
     heightEnvelope: new Float32Array(multiNodeChunk.nodes.heightEnvelope),
-    spanU: new Uint32Array(multiNodeChunk.nodes.spanU),
-    spanV: new Uint32Array(multiNodeChunk.nodes.spanV),
+    spanU: new Float64Array(multiNodeChunk.nodes.spanU),
+    spanV: new Float64Array(multiNodeChunk.nodes.spanV),
   };
   const multiBufSnap: SceneSnapshot = {
     ...multiBufBase,
@@ -1796,8 +1796,8 @@ it('maintains spatial index soundness and edge parity under origin-span cancella
             v: new Float32Array(xChunk.nodes.v),
             baseZ: new Float32Array(xChunk.nodes.baseZ),
             heightEnvelope: new Float32Array(xChunk.nodes.heightEnvelope),
-            spanU: new Uint32Array(xChunk.nodes.spanU),
-            spanV: new Uint32Array(xChunk.nodes.spanV),
+            spanU: new Float64Array(xChunk.nodes.spanU),
+            spanV: new Float64Array(xChunk.nodes.spanV),
           }
         : xChunk.nodes;
     let xDetached = false;
@@ -1942,7 +1942,7 @@ it('uses exact fragment extents and the deepest spatial host before background',
 });
 
 it.each(['isometric', 'plan'] as const)(
-  'orders depth ties in %s by chunk, table, and original row even when losers visit first',
+  'orders depth ties in %s by submission order even when losers visit first',
   (mode) => {
     // Larger envelopes force neighbor/landmark/second to pop ahead of first on the
     // isometric depth heap/stack while attributes keep all actual tops at z = 1.
@@ -1966,6 +1966,29 @@ it.each(['isometric', 'plan'] as const)(
     expect(hit).toMatchObject({ kind: 'node', id: 'first', address: { row: 0, kind: 'nodes' } });
   },
 );
+
+it.each([0, 1.5])('preserves plan rank across chunk boundaries after moving by %s', (shift) => {
+  const upper: Item = { id: 'upper', u: 14.75 + shift, v: 1 };
+  const lower: Item = { id: 'lower', u: 13.75 + shift, v: 1, footprint: [3, 1] };
+  for (const items of [
+    [upper, lower],
+    [lower, upper],
+    [{ ...lower, landmarkKind: 'base' }, upper],
+  ]) {
+    const { camera, world, snapshot, index } = fixture(placed(items), 'plan');
+    const scene = structuredClone(
+      { snapshot, index },
+      {
+        transfer: [...getTransferList(snapshot), ...getTransferList(index)],
+      },
+    );
+    const target = projected(camera, 15.25 + shift, 1.5, 0);
+    expect(pick({ ...scene, ...target, camera, world })).toMatchObject({
+      kind: 'node',
+      id: items[0]!.landmarkKind ? 'upper' : items[0]!.id,
+    });
+  }
+});
 
 it('traverses multi-level fragment trees (>= 17 fragments) and breaks equal-depth ties by highest index', () => {
   const containers = [

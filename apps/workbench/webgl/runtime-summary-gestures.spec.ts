@@ -1,0 +1,201 @@
+import { expect, test, type Page } from '@playwright/test';
+import { rendered } from './runtime-fixture.js';
+import { showPitch, summaryPage } from './runtime-summaries-fixture.js';
+
+async function activations(page: Page) {
+  return page.evaluate(() => {
+    const { selection, background } = window.summaryLab.events;
+    return {
+      selection: selection.map(({ target }) => target?.id),
+      background: background.length,
+    };
+  });
+}
+
+async function hover(page: Page) {
+  return page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId);
+}
+
+async function resume(page: Page): Promise<void> {
+  const frame = await page.evaluate(() => {
+    const { engine, holdFrames } = window.runtimeLab;
+    const { frameId } = engine.getStats();
+    holdFrames(false);
+    return frameId;
+  });
+  await rendered(page, frame);
+}
+
+test('accepts a tap on the visible detail before the requested collapse is shown', async ({
+  page,
+}) => {
+  await summaryPage(page, { pitch: 12, center: 'n3' });
+  await page.evaluate(() => {
+    window.runtimeLab.holdFrames(true);
+    window.summaryLab.pose(5, 'n3');
+  });
+  await page.mouse.click(320, 210);
+  expect(await activations(page)).toEqual({ selection: ['n3'], background: 0 });
+  await resume(page);
+  expect(await hover(page)).toBe('A');
+  await page.mouse.click(320, 210);
+  expect(await activations(page)).toEqual({ selection: ['n3', 'A'], background: 0 });
+});
+
+for (const center of ['n0', 'n3']) {
+  test(`tracks the address of ${center} while zoom crosses the threshold twice`, async ({
+    page,
+  }) => {
+    await summaryPage(page, { pitch: 12, center });
+    await page.mouse.move(320, 210);
+    expect(await hover(page)).toBe(center);
+    await page.evaluate((id) => {
+      window.runtimeLab.holdFrames(true);
+      window.summaryLab.pose(5, id);
+    }, center);
+    await page.mouse.down();
+    await resume(page);
+    expect(await hover(page)).toBe(center === 'n0' ? 'n0' : 'A');
+    await showPitch(page, 12, center);
+    expect(await hover(page)).toBe(center);
+    await page.mouse.up();
+    expect(await activations(page)).toEqual({
+      selection: center === 'n0' ? ['n0'] : [],
+      background: 0,
+    });
+  });
+}
+
+test('crossing a peak boundary and returning inside the tap radius cancels the gesture', async ({
+  page,
+}) => {
+  await summaryPage(page, { center: 'n0' });
+  await page.mouse.move(323, 210);
+  expect(await hover(page)).toBe('A');
+  await page.mouse.move(320, 210);
+  expect(await hover(page)).toBe('n0');
+  await page.mouse.down();
+  await page.mouse.move(323, 210);
+  await page.mouse.move(320, 210);
+  await page.mouse.up();
+  expect(await activations(page)).toEqual({ selection: [], background: 0 });
+});
+
+test('cancels a background press if a visible peak crosses it before release', async ({ page }) => {
+  await summaryPage(page, { center: 'n0' });
+  await page.mouse.move(60, 210);
+  expect(await hover(page)).toBeNull();
+  await page.mouse.down();
+  for (const delta of [-260, 260]) {
+    const frame = await page.evaluate((dx) => {
+      const { engine } = window.runtimeLab;
+      engine.panBy(dx, 0);
+      return engine.getStats().frameId;
+    }, delta);
+    await rendered(page, frame);
+    expect(await hover(page)).toBe(delta < 0 ? 'n0' : null);
+  }
+  await page.mouse.up();
+  expect(await activations(page)).toEqual({ selection: [], background: 0 });
+  await page.mouse.click(60, 210);
+  expect(await activations(page)).toEqual({ selection: [], background: 1 });
+});
+
+test('reports the stationary pointer target if a rejected hover remains in the host model', async ({
+  page,
+}) => {
+  await summaryPage(page, { pitch: 12, center: 'n12', controlled: true });
+  await page.evaluate(() => window.runtimeLab.engine.interaction.sync({ hover: 'n3' }));
+  await page.mouse.move(320, 210);
+  const proposals = () =>
+    page.evaluate(() => window.summaryLab.events.hover.map((e) => e.next?.id ?? null));
+  expect(await proposals()).toEqual(['n12']);
+  await showPitch(page, 11, 'n12');
+  expect(await proposals()).toEqual(['n12']);
+  await showPitch(page, 5, 'n12');
+  expect(await proposals()).toEqual(['n12', 'n12']);
+  expect(await hover(page)).toBe('n3');
+});
+
+test('preserves a press across reordered regions and drops it across a replacement', async ({
+  page,
+}) => {
+  await summaryPage(page, { center: 'n0', controlled: true });
+  await page.mouse.move(320, 210);
+  for (const summaryRegions of [['B', 'A'], ['A']]) {
+    await page.mouse.down();
+    const frame = await page.evaluate((summaryRegions) => {
+      const { engine } = window.runtimeLab;
+      engine.setScene(window.summaryLab.scene, {
+        summaryRegions,
+        containerAccents: new Map([['A', '#00ff00']]),
+      });
+      return engine.getStats().frameId;
+    }, summaryRegions);
+    await rendered(page, frame);
+    await page.mouse.up();
+    expect(await activations(page)).toEqual({ selection: ['n0'], background: 0 });
+  }
+});
+
+test('replacing the plan peak cancels a held tap even when the peak returns', async ({ page }) => {
+  await summaryPage(page, { center: 'n0' });
+  await page.mouse.move(320, 210);
+  await page.mouse.down();
+  for (const metric of [0, 1]) {
+    const frame = await page.evaluate((value) => {
+      const { engine } = window.runtimeLab;
+      engine.patchAttribute('n0', 'metric', value);
+      return engine.getStats().frameId;
+    }, metric);
+    await rendered(page, frame);
+    expect(await hover(page)).toBe(metric === 0 ? 'A' : 'n0');
+  }
+  await page.mouse.up();
+  expect(await activations(page)).toEqual({ selection: [], background: 0 });
+});
+
+for (const changePeak of [true, false]) {
+  test(`checks a deferred release through two resizes with a ${changePeak ? 'changing' : 'stable'} peak`, async ({
+    page,
+  }) => {
+    await summaryPage(page, { center: 'n0' });
+    await page.mouse.move(320, 210);
+    await page.mouse.down();
+    await page.evaluate(() => {
+      const { holdFrames, host } = window.runtimeLab;
+      holdFrames(true);
+      host.style.width = '642px';
+    });
+    await page.mouse.up();
+    expect(await activations(page)).toEqual({ selection: [], background: 0 });
+
+    // The first presented frame is immediately superseded from its observer.
+    // The release must keep its original identity until final dispatch.
+    const first = await page.evaluate((change) => {
+      const { engine, host, holdFrames } = window.runtimeLab;
+      const { frameId } = engine.getStats();
+      window.summaryLab.observe = () => {
+        delete window.summaryLab.observe;
+        host.style.width = '640px';
+        if (change) {
+          engine.patchAttribute('n0', 'metric', 1);
+        }
+      };
+      if (change) {
+        engine.patchAttribute('n0', 'metric', 0);
+      }
+      holdFrames(false);
+      return frameId;
+    }, changePeak);
+    await rendered(page, first + 1);
+    expect(await hover(page)).toBe('n0');
+    expect(
+      await page.evaluate(() => window.summaryLab.events.hover.map((e) => e.next?.id)),
+    ).toEqual(changePeak ? ['n0', 'A', 'n0'] : ['n0']);
+    expect(await activations(page)).toEqual({
+      selection: changePeak ? [] : ['n0'],
+      background: 0,
+    });
+  });
+}

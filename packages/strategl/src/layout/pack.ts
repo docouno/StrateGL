@@ -22,7 +22,7 @@ import {
   type SceneSnapshot,
 } from './snapshot.js';
 import type { MutableBounds } from './validate-snapshot.js';
-import { indexScene, uint32, verticalExtent } from './validation.js';
+import { indexScene, isDistinctSpan, uint32, verticalExtent } from './validation.js';
 
 interface DraftChunk {
   cellU: number;
@@ -176,6 +176,9 @@ export function packScene(
     const ov = chunk.origin[1]!;
     const u = local(p.u, ou);
     const v = local(p.v, ov);
+    if (!isDistinctSpan(ou, u, spanU) || !isDistinctSpan(ov, v, spanV)) {
+      throw new RangeError(`Collapsed footprint of ${node.id}`);
+    }
     const localMaxZ = f64AddUp(baseZ, heightEnvelope);
     froundUp(localMaxZ);
     const bounds = emptyBounds();

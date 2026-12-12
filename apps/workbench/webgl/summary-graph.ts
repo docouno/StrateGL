@@ -1,0 +1,33 @@
+import type { LayoutGraph } from 'strategl/layout';
+
+/** Reconstruct the expected graph independently of the bundled Workbench. */
+export function summaryGraph(): LayoutGraph {
+  const nodes: LayoutGraph['nodes'][number][] = [];
+  for (const [containerId, count, peak] of [
+    ['A1', 9, 4],
+    ['A2', 3, 3],
+    ['B', 24, 3],
+  ] as const) {
+    for (let i = 0; i < count; i++) {
+      nodes.push({
+        id: 'n' + nodes.length,
+        containerId,
+        footprint: [1, 1],
+        heightEnvelope: i === 0 ? peak : 1,
+        attributes: { metric: i === 0 ? 1 : 0 },
+      });
+    }
+  }
+  return {
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'A1', parentId: 'A' },
+      { id: 'A2', parentId: 'A' },
+      { id: 'B', parentId: 'R' },
+    ],
+    nodes,
+    landmarks: [],
+    edges: [],
+  };
+}

@@ -1,4 +1,5 @@
 import type { HighlightRole, HighlightTarget } from '../interaction/controller.js';
+import type { SummaryModel } from '../layout/summary.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
 import type { ViewMode } from '../viewport/geometry.js';
@@ -26,6 +27,9 @@ interface Page {
   readonly group: string;
   readonly key: string;
   readonly layer: Layer;
+  readonly region: number;
+  readonly promoted: boolean;
+  readonly variant: Variant;
   revision: number;
 }
 
@@ -51,7 +55,7 @@ interface IsoShape {
 export interface RuntimeHighlights {
   sync(targets: readonly HighlightTarget[]): void;
   apply(changes: readonly (HighlightTarget | string)[]): void;
-  patch(id: string): void;
+  patch(id: string, leaderChange?: readonly [string | null, string | null]): void;
   setDebug(flags: DebugFlags): void;
   append(
     chunk: number,
@@ -59,6 +63,7 @@ export interface RuntimeHighlights {
     detail: AssemblyDetail,
     out: ResourceId[],
     offset: number,
+    expanded: Uint8Array,
   ): number;
   dispose(): void;
 }
@@ -92,6 +97,7 @@ export function createHighlights(
   world: CompiledWorldPack,
   namespace: string,
   initialDebug: DebugFlags,
+  summaries?: SummaryModel,
 ): RuntimeHighlights {
   let debug = initialDebug;
   let nextPageId = 0;
@@ -122,7 +128,27 @@ export function createHighlights(
       siblings = new Map();
       groups.set(group, siblings);
     }
-    const key = kind + Math.floor(row / PAGE_SIZE);
+    // A physical page can contain several independent regions, a peak
+    // and ordinary details. Never hide or reveal them as one batch.
+    let region = -1;
+    let promoted = false;
+    if (summaries) {
+      const source = snapshot.chunks[chunk]!;
+      const column =
+        kind === 'ground' ? source.ground : kind === 'nodes' ? source.nodes : source.landmarks;
+      const fragment = column.fragmentIndex[row]!;
+      region = summaries.regionByFragment[fragment]!;
+      if (region >= 0) {
+        const owner = summaries.regions[region]!;
+        if (kind === 'ground' && fragment === owner.fragmentIndex) {
+          region = -1;
+        } else {
+          const address = owner.peak?.address;
+          promoted = address?.kind === kind && address.row === row && address.chunk === chunk;
+        }
+      }
+    }
+    const key = kind + Math.floor(row / PAGE_SIZE) + ':' + region + (promoted ? ':peak' : '');
     let page = siblings.get(key);
     if (!page) {
       page = {
@@ -131,6 +157,9 @@ export function createHighlights(
         key,
         group,
         layer,
+        region,
+        promoted,
+        variant,
         siblings,
         slots: new Map(),
         revision: 0,
@@ -346,7 +375,18 @@ export function createHighlights(
       }
       flush();
     },
-    patch(id: string): void {
+    patch(id, leaderChange) {
+      if (leaderChange) {
+        for (const changed of leaderChange) {
+          const entry = changed !== null ? entries.get(changed) : undefined;
+          if (entry) {
+            drop(entry.target.id);
+            upsert(entry.target);
+          }
+        }
+        flush();
+        return;
+      }
       const entry = entries.get(id);
       if (entry && entry.target.kind !== 'container') {
         updateIso(entry, entry.target);
@@ -360,17 +400,26 @@ export function createHighlights(
       }
       flush();
     },
-    append(chunk, mode, detail, out, offset) {
+    append(chunk, mode, detail, out, offset, expanded) {
       const groups = chunkPages[chunk]!;
       if (groups.size === 0) {
         return offset;
       }
-      const variantGroups =
-        mode === 'plan' ? PLAN_GROUPS : detail === 'full' ? FULL_GROUPS : COARSE_GROUPS;
+      const variantGroups = mode === 'plan' ? PLAN_GROUPS : ISO_GROUPS;
       for (const group of variantGroups) {
         const pages = groups.get(group);
         if (pages) {
           for (const page of pages.values()) {
+            const collapsed = page.region >= 0 && !expanded[page.region];
+            if (collapsed && !page.promoted) {
+              continue;
+            }
+            if (
+              (page.variant === 'full' || page.variant === 'coarse') &&
+              page.variant !== (collapsed ? 'coarse' : detail)
+            ) {
+              continue;
+            }
             out[offset++] = page.id;
           }
         }
@@ -391,13 +440,9 @@ const PLAN_GROUPS = /* @__PURE__ */ LAYERS.flatMap((layer) => [
   'container' + layer,
   'plan' + layer,
 ]);
-const FULL_GROUPS = /* @__PURE__ */ LAYERS.flatMap((layer) => [
+const ISO_GROUPS = /* @__PURE__ */ LAYERS.flatMap((layer) => [
   'container' + layer,
   'full' + layer,
-  'isometric' + layer,
-]);
-const COARSE_GROUPS = /* @__PURE__ */ LAYERS.flatMap((layer) => [
-  'container' + layer,
   'coarse' + layer,
   'isometric' + layer,
 ]);

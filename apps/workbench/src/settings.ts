@@ -5,6 +5,7 @@ const scenes = [
   'prisms-10k',
   'multi-footprint',
   'nested-graph',
+  'spatial-summaries',
   'far-coords',
 ] as const;
 const debugKeys = ['footprint', 'ports', 'origin'] as const;

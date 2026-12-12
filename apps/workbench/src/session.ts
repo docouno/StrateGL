@@ -20,6 +20,7 @@ export function openSession(
   let active = true;
   const engine = mount(host, {
     scene: prepared.snapshot,
+    ...prepared.options,
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {
@@ -50,11 +51,33 @@ export function openSession(
   });
   const canvas = host.querySelector('canvas')!;
   const surface = canvas.parentElement!;
+
+  function resetView(mode: Settings['mode']) {
+    if (!prepared.options.summaryRegions) {
+      fitScene(engine, prepared.snapshot);
+      return;
+    }
+    // Center the root on the ground and cap the initial cell pitch at five CSS pixels.
+    const { u, v, spanU, spanV, bounds } = prepared.snapshot.fragments[0]!;
+    const iso = mode === 'isometric';
+    const width = iso ? spanU + spanV : spanU;
+    const height = iso ? width / 2 + 2 * Math.sqrt(1.5) * bounds.maxHeightZ : spanV;
+    const scale = Math.min(
+      iso ? 5 / Math.sqrt(1.25) : 5,
+      Math.max(1, surface.clientWidth) / width,
+      Math.max(1, surface.clientHeight) / height,
+    );
+    engine.flyTo(
+      { centerU: u + spanU / 2, centerV: v + spanV / 2, zoom: iso ? 2 * scale : scale },
+      0,
+    );
+  }
+
   window.__observeWorkbench?.({ type: 'mount', readStats: () => engine.getStats() });
   hud.attach(engine, host);
   onState(engine.getStats().state);
   observeScene(initial.scene, prepared.placed);
-  fitScene(engine, prepared.snapshot);
+  resetView(initial.mode);
   let applied = initial;
   return {
     engine,
@@ -70,7 +93,7 @@ export function openSession(
         prepared = preparePreset(settings.scene);
       }
       if (changed || restoreScene) {
-        engine.setScene(prepared.snapshot);
+        engine.setScene(prepared.snapshot, prepared.options);
         observeScene(settings.scene, prepared.placed);
       }
       if (applied.mode !== settings.mode || restoreScene) {
@@ -83,7 +106,7 @@ export function openSession(
         engine.setReducedMotion(reducedMotion(settings));
       }
       if (changed || action !== 'change') {
-        fitScene(engine, prepared.snapshot);
+        resetView(settings.mode);
       }
       applied = settings;
     },
