@@ -146,7 +146,23 @@ async function exercise({ motion, repetitions }) {
       await sequence(0.25);
     }
   }
-  await cycle();
+  // A slow frame can skip the entire transition, including the lazy color allocation.
+  function mixedSince(start) {
+    let count = 0;
+    for (let i = start; i < frames.length; i++) {
+      if (frames[i].stats.detailTransition) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  const warmStart = frames.length;
+  let warmRounds = 0;
+  do {
+    await cycle();
+    warmRounds++;
+  } while (motion === 'allow' && warmRounds < 5 && !mixedSince(warmStart));
   const warm = window.glStorage?.(true);
   const warmFrames = frames.length;
   interruptions = 0;
@@ -156,9 +172,7 @@ async function exercise({ motion, repetitions }) {
     const start = frames.length;
     await cycle();
     rounds++;
-    for (let i = start; i < frames.length; i++) {
-      mixed += Number(Boolean(frames[i].stats.detailTransition));
-    }
+    mixed += mixedSince(start);
   } while (repetitions ? rounds < repetitions : rounds < 2 || (mixed < minimum && rounds < 5));
 
   const replay = window.glStorage?.();
@@ -179,6 +193,7 @@ async function exercise({ motion, repetitions }) {
     minimum,
     interruptions,
     singleFrames,
+    warmStart,
     warmFrames,
     storage,
   };
@@ -186,6 +201,14 @@ async function exercise({ motion, repetitions }) {
 
 function summarize(run) {
   const { frames, scene, warmFrames, motion, storage } = run;
+  if (
+    motion === 'allow' &&
+    !frames.slice(run.warmStart, warmFrames).some((f) => f.stats.detailTransition)
+  ) {
+    throw new Error(
+      `${scene.preset} ${run.profile.mode} no mixed warmup frame, try a smaller detail_width`,
+    );
+  }
   const times = [];
   const submissions = [];
   let maxSubmitted = 0;
