@@ -171,8 +171,11 @@ it.each(modes)('agrees on the visible target and volume at a closed chunk edge i
   );
   // n7 ends at u=0. Repacking the same placement one unit over moves that
   // edge from the end of one chunk to the interior of a different chunk.
+  const heights = scene.placements.map(() => Math.fround(0.36));
   for (const u of [-16, -15]) {
-    const probe = drawProbe(packScene({ ...scene, origin: { u, v: 0 } }));
+    const snapshot = packScene({ ...scene, origin: { u, v: 0 } });
+    const probe = drawProbe(snapshot);
+    const { frame } = coverage(scene, snapshot, probe.binding.overview!, heights);
     const camera = createViewportCamera({
       mode,
       widthCss: mode === 'plan' ? 800 : 400,
@@ -186,6 +189,7 @@ it.each(modes)('agrees on the visible target and volume at a closed chunk edge i
     ] as const) {
       camera.flyTo({ centerU, centerV: mode === 'plan' ? 1.5 : 1, zoom }, 0);
       const shown = draw();
+      expect(frame(camera).view.visibleInstances).toBe(expected);
       expect(shown.view.visibleInstances).toBe(expected);
       expect(shown.view.targets.visible('n7')).toBe(Boolean(expected));
       expect(probe.decode(camera, shown).get('-1,1')?.objects ?? 0).toBe(expected);

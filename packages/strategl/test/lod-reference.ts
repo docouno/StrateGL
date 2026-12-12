@@ -40,8 +40,9 @@ interface Part extends Box {
 function intersects(camera: CameraView, box: Box): boolean {
   const x = box.u - camera.centerU;
   const y = box.v - camera.centerV;
-  const right = x + box.spanU;
-  const back = y + box.spanV;
+  // A rounded left edge plus the span can lose an exact right-edge contact.
+  const right = box.u + box.spanU - camera.centerU;
+  const back = box.v + box.spanV - camera.centerV;
   if (camera.mode === 'plan') {
     const w = camera.widthCss / (2 * camera.zoom);
     const h = camera.heightCss / (2 * camera.zoom);
