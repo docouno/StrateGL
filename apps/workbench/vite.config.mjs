@@ -1,8 +1,55 @@
+import { createRequire } from 'node:module';
 import { devkitWorkspaceSource } from '@docouno/env/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
+import { lodPresets } from './src/lod-presets.ts';
+import { overviewFile, overviewLimits } from './src/precomputed.ts';
+
+// Keep just the last emission (the root). No descendant is served to this preset.
+function overview() {
+  let root;
+  let bytes;
+  let dev;
+  function build({ buildLayoutPyramid }) {
+    const graph = lodPresets['spatial-summaries'].graph();
+    const version = { source: 'workbench', view: 'prisms', data: '1', access: 'all', layout: '1' };
+    root = buildLayoutPyramid(graph, { limits: overviewLimits, version }, (_, buffer) => {
+      bytes = new Uint8Array(buffer);
+    });
+  }
+  return {
+    name: 'precomputed-map',
+    configureServer(server) {
+      dev = server;
+      server.middlewares.use('/' + overviewFile, (_, response) => {
+        response.setHeader('Content-Type', 'application/octet-stream');
+        response.end(bytes);
+      });
+    },
+    buildStart() {
+      if (!dev) {
+        // Resolve dist only for production. A fresh dev checkout runs the workspace source.
+        build(createRequire(import.meta.url)('strategl/layout'));
+        this.emitFile({ type: 'asset', fileName: overviewFile, source: bytes });
+      }
+    },
+    async transformIndexHtml() {
+      if (dev) {
+        build(await dev.ssrLoadModule('strategl/layout'));
+      }
+      return [
+        {
+          tag: 'script',
+          attrs: { id: 'precomputed-root', type: 'application/json' },
+          children: JSON.stringify(root),
+        },
+      ];
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [devkitWorkspaceSource(), react()],
+  plugins: [devkitWorkspaceSource(), react(), overview()],
   cacheDir: 'node_modules/.cache/devkit-vite',
   resolve: { dedupe: ['react', 'react-dom'] },
   server: {

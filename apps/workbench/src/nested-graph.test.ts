@@ -30,22 +30,25 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   host.append(document.createElement('canvas'));
   const settings = parseSettings('?scene=nested-graph');
   expect(serializeSettings(settings)).toBe('?scene=nested-graph');
-  const session = openSession(host, settings, new PerfMonitor(), vi.fn());
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn(), vi.fn());
   const result = vi.mocked(layoutGraph).mock.results[0]!.value as ReturnType<typeof layoutGraph>;
-  const scene = session.scene;
+  const scene = session.scene!;
   expect(scene).toBe(result.scene);
   expect(scene.placements.map((p) => p.entityId)).toEqual(['direct', 'inside', 'peer', 'marker']);
   expect([...specimenTargets(scene).values()]).toEqual(['direct', 'inside', 'marker']);
   expect(result.leaves[0]).toMatchObject({ id: 'b:root', spanU: 5, spanV: 6 });
   const snapshot = vi.mocked(runtime.mount).mock.calls[0]![1].scene;
   expect(snapshot).toBe(vi.mocked(packScene).mock.results[0]!.value);
+  if ('source' in snapshot) {
+    throw new Error('Expected local snapshot');
+  }
   expect(snapshot.edges).toEqual(scene.edges);
   expect(snapshot.nodes[0]).toMatchObject({ id: 'direct', containerId: 'root' });
   const before = structuredClone(scene.placements);
   session.apply({ ...settings, mode: 'plan' });
   session.apply(settings);
   expect(session.scene).toBe(scene);
-  expect(session.scene.placements).toEqual(before);
+  expect(session.scene!.placements).toEqual(before);
   expect(engine.setViewMode.mock.calls).toEqual([['plan'], ['isometric']]);
   expect(engine.setScene).not.toHaveBeenCalled();
   expect(engine.interaction.clearSelection).not.toHaveBeenCalled();

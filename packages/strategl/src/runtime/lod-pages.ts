@@ -9,7 +9,7 @@ import {
   treeNodeCount,
 } from '../layout/packed-tree.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
-import type { SummaryModel } from '../layout/summary.js';
+import type { SummaryTree } from '../layout/summary.js';
 import type { RenderFrame } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { DetailBlend, OwnedWebGL2Backend } from '../render/webgl2.js';
@@ -33,8 +33,7 @@ interface DetailPage {
   readonly bounds: Bounds;
   readonly plan: string;
   readonly coarse: string;
-  readonly full: string;
-  readonly decor: string;
+  readonly full?: { readonly volume: string; readonly decor: string };
 }
 
 export interface LodPages {
@@ -46,12 +45,15 @@ export interface LodPages {
 
 /** Every page has a single activation condition. Shared summary pages occur
  * only on ancestor paths, so they cannot coexist in a complete cut. */
-export function createLodPages(model: SummaryModel, budget: number) {
+export function createLodPages(model: SummaryTree, budget: number) {
   const ground = model.regions.map((): GroundPage[] => []);
   const detail = model.regions.map((): DetailPage[] => []);
   return {
     addGround(part: number, page: GroundPage): void {
       ground[part]!.push(page);
+    },
+    addTerminal(part: number, page: DetailPage): void {
+      detail[part]!.push(page);
     },
     addDetail(
       chunk: Chunk,
@@ -81,7 +83,7 @@ export function createLodPages(model: SummaryModel, budget: number) {
         maxHeightZ = Math.max(maxHeightZ, columns.heightEnvelope[row]!, portTops[ordinal]!);
       }
       const bounds = { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
-      detail[region]!.push({ bounds, plan, coarse, full, decor });
+      detail[region]!.push({ bounds, plan, coarse, full: { volume: full, decor } });
     },
     finish(summary: SummaryPages): LodPages {
       return { budget, summary, ground, detail };
@@ -391,12 +393,12 @@ export function createLodFrame(
       for (const page of detail[part]!) {
         if (intersects(camera, page.bounds, margin)) {
           count += submit(
-            camera.mode === 'plan' ? page.plan : level === FULL ? page.full : page.coarse,
+            camera.mode === 'plan' ? page.plan : level === FULL ? page.full!.volume : page.coarse,
             out,
           );
         }
         if (level === FULL && intersects(camera, page.bounds, stroke + margin)) {
-          count += submit(page.decor, out);
+          count += submit(page.full!.decor, out);
         }
       }
     }

@@ -1,5 +1,6 @@
 import { mount, type RenderBackendState } from 'strategl';
 import { observeFrame, observeScene } from './observations.js';
+import { precomputedScene } from './precomputed.js';
 import { fitScene, preparePreset } from './scenes.js';
 import type { Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
@@ -8,19 +9,28 @@ function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
 }
 
+function prepare(scene: Settings['scene']) {
+  if (scene === 'precomputed') {
+    return { placed: null, source: precomputedScene(), options: { lod: { maxInstances: 32_000 } } };
+  }
+  return preparePreset(scene);
+}
+
 export function openSession(
   host: HTMLElement,
   initial: Settings,
   hud: PerfMonitor,
   onState: (state: RenderBackendState) => void,
+  onMapReady: (ready: boolean) => void,
 ) {
-  let prepared = preparePreset(initial.scene);
+  let prepared = prepare(initial.scene);
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let active = true;
   const engine = mount(host, {
-    scene: prepared.snapshot,
-    ...prepared.options,
+    ...(prepared.placed
+      ? { scene: prepared.snapshot, ...prepared.options }
+      : { scene: prepared.source, ...prepared.options }),
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {
@@ -40,6 +50,14 @@ export function openSession(
         hud.frame(prepared.options.lod?.maxInstances ?? null);
       }
     },
+    onPyramidStateChange({ state }) {
+      if (active) {
+        onMapReady(state === 'ready');
+      }
+      if (active && state !== 'ready') {
+        hud.state(state === 'loading' ? 'loading' : 'unavailable');
+      }
+    },
     onStateChange(state) {
       if (active) {
         window.__observeWorkbench?.({ type: 'state', state });
@@ -53,6 +71,10 @@ export function openSession(
   const surface = canvas.parentElement!;
 
   function resetView({ mode, scene }: Settings) {
+    // Source scenes fit themselves after the root has been validated.
+    if (!prepared.placed) {
+      return;
+    }
     if (scene !== 'lod-regions') {
       fitScene(engine, prepared.snapshot);
       return;
@@ -66,7 +88,9 @@ export function openSession(
   window.__observeWorkbench?.({ type: 'mount', readStats: () => engine.getStats() });
   hud.attach(engine, host);
   onState(engine.getStats().state);
-  observeScene(initial.scene, prepared);
+  if (prepared.placed) {
+    observeScene(initial.scene, prepared);
+  }
   resetView(initial);
   let applied = initial;
   return {
@@ -80,15 +104,22 @@ export function openSession(
       const restoreScene = action === 'restore';
       const changed = applied.scene !== settings.scene;
       if (changed) {
-        prepared = preparePreset(settings.scene);
-        // Presets have independent ID spaces, even when they reuse an ID.
-        engine.interaction.clearSelection();
-        engine.interaction.setFocus(null);
-        engine.interaction.setHover(null);
+        const next = prepare(settings.scene);
+        // Local presets have independent IDs. Switching sources already clears all interaction.
+        if (prepared.placed && next.placed) {
+          engine.interaction.clearSelection();
+          engine.interaction.setFocus(null);
+          engine.interaction.setHover(null);
+        }
+        prepared = next;
       }
       if (changed || restoreScene) {
-        engine.setScene(prepared.snapshot, prepared.options);
-        observeScene(settings.scene, prepared);
+        if (prepared.placed) {
+          engine.setScene(prepared.snapshot, prepared.options);
+          observeScene(settings.scene, prepared);
+        } else {
+          engine.setScene(prepared.source, prepared.options);
+        }
       }
       if (applied.mode !== settings.mode || restoreScene) {
         engine.setViewMode(settings.mode);

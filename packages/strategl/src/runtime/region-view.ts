@@ -135,7 +135,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
         const owner = index.slots.get(region.id)!;
         if (region.kind === 'primary') {
           const parentId = snapshot.containers[owner]!.parentId;
-          targets.add(owner, parentId === null ? -1 : index.slots.get(parentId)!);
+          targets.add(owner, parentId === null ? -1 : (index.slots.get(parentId) ?? -1));
         }
         const level = view.level[part]!;
         if (level === SUMMARY) {

@@ -7,6 +7,7 @@ import {
   awaitingFocus,
   subscribeAccessibility,
   type InteractionController,
+  type ActiveController,
   type InteractionTarget,
 } from './controller.js';
 import {
@@ -95,7 +96,12 @@ function estimateFallbackScanWork(
   budget: number,
 ): number {
   let work = targetIndex.containerCount;
-  if (target.kind === 'container' || work >= budget) {
+  if (
+    target.kind === 'container' ||
+    work >= budget ||
+    target.storage !== 'snapshot' ||
+    targetIndex.storage !== 'snapshot'
+  ) {
     return work;
   }
   const fi = target.fragmentIndex;
@@ -117,7 +123,11 @@ function estimateFallbackScanWork(
   return work;
 }
 
-function validateOptions(options: AccessibilityOptions): void {
+type RuntimeAccessibilityOptions = Omit<AccessibilityOptions, 'controller'> & {
+  readonly controller: ActiveController;
+};
+
+function validateOptions(options: RuntimeAccessibilityOptions): void {
   check(isPlainObject(options), 'Expected accessibility options');
   const { controller, camera, label, describeTarget, formatAnnouncement } = options;
   check(
@@ -295,6 +305,13 @@ export function attachAccessibility(
   surface: Surface,
   options: AccessibilityOptions,
 ): AccessibilityHandle {
+  return attachRuntimeAccessibility(surface, options);
+}
+
+export function attachRuntimeAccessibility(
+  surface: Surface,
+  options: RuntimeAccessibilityOptions,
+): AccessibilityHandle {
   validateOptions(options);
   check(
     surface !== null &&
@@ -359,7 +376,7 @@ export function attachAccessibility(
   const listenerOptions = { signal: abort.signal };
   const borrowed: Array<readonly [string, string | null]> = [];
 
-  let snapshot: SceneSnapshot | undefined = controller.snapshot;
+  let snapshot: SceneSnapshot | null | undefined = controller.snapshot;
   let index = getControllerTargetIndex(controller);
   let targets = index?.view;
   let selection: readonly string[] = controller.selection;
@@ -423,11 +440,12 @@ export function attachAccessibility(
     return region;
   }
 
-  function targetIndexFor(expectedSnapshot: SceneSnapshot): TargetIndex {
+  function targetIndexFor(expectedSnapshot: SceneSnapshot | null): TargetIndex {
     const live = getControllerTargetIndex(controller);
-    if (live !== null && live.snapshot === expectedSnapshot) {
+    if (live !== null && (live.storage === 'pyramid' || live.snapshot === expectedSnapshot)) {
       return live;
     }
+    check(expectedSnapshot !== null, 'Expected a snapshot for an external controller');
     if (fallbackIndex === undefined || fallbackIndex.snapshot !== expectedSnapshot) {
       fallbackIndex = buildTargetIndex(expectedSnapshot);
     }
@@ -474,7 +492,7 @@ export function attachAccessibility(
       return null;
     }
     const targetIndex = targetIndexFor(currentSnapshot);
-    if (currentSnapshot === snapshot && currentView === undefined) {
+    if (currentSnapshot !== null && currentSnapshot === snapshot && currentView === undefined) {
       const totalTargets =
         targetIndex.containerCount + targetIndex.nodeCount + currentSnapshot.landmarks.length;
       const remainingBudget =
@@ -784,7 +802,9 @@ export function attachAccessibility(
     if (!stillCurrent(nextFocus, nextSelection)) {
       // Keep the entire message until both formatters see the same state.
       // Sorting a controlled selection has no membership delta of its own.
-      pendingAnnouncement = { focus: announceFocus, selection: event, passes: passes + 1 };
+      if (!disposed) {
+        pendingAnnouncement = { focus: announceFocus, selection: event, passes: passes + 1 };
+      }
     } else if (messages.length > 0) {
       publishLive(messages.join(' '));
     }
@@ -911,6 +931,11 @@ export function attachAccessibility(
       focusedTarget = null;
       selectedIds.clear();
       pending = null;
+      pendingAnnouncement = undefined;
+      lives[0].textContent = '';
+      lives[1].textContent = '';
+      hideEntry(entries[0]);
+      hideEntry(entries[1]);
       surface.removeAttribute('aria-activedescendant');
       root.remove();
       for (let i = borrowed.length - 1; i >= 0; i--) {

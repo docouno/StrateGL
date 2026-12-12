@@ -1,5 +1,7 @@
 import { check, isPlainObject, own } from '../guards.js';
 import type { RowAddress } from '../layout/handle.js';
+import type { PyramidAddress, PyramidVersion } from '../layout/pyramid.js';
+import { isPyramidView, type SceneData } from '../runtime/pyramid-view.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type { PickResult } from './pick.js';
@@ -7,6 +9,7 @@ import {
   applyHighlightPatch,
   assertAttached,
   buildHighlights,
+  buildPyramidTargetIndex,
   buildTargetIndex,
   findSingleSelectionDelta,
   isPresented,
@@ -29,37 +32,39 @@ export type SelectionMode = 'replace' | 'toggle' | 'add' | 'remove';
 export type HighlightRole = 'selected' | 'hovered' | 'focused';
 export type InteractionSource = 'pointer' | 'keyboard' | 'programmatic' | 'scene';
 
-export type InteractionTarget =
-  | {
-      readonly kind: 'node';
-      readonly id: string;
-      readonly containerId: string;
-      readonly fragmentId: string;
-      readonly fragmentIndex: number;
-      readonly address: RowAddress;
-      /** World bounds of the static height envelope. */
-      readonly bounds: Bounds;
-    }
-  | {
-      readonly kind: 'landmark';
-      readonly id: string;
-      readonly landmarkKind: string;
-      readonly containerId: string;
-      readonly fragmentId: string;
-      readonly fragmentIndex: number;
-      readonly address: RowAddress;
-      /** World bounds of the static height envelope. */
-      readonly bounds: Bounds;
-    }
-  | {
-      readonly kind: 'container';
-      readonly id: string;
-      readonly parentId: string | null;
-      readonly fragmentIds: readonly string[];
-      readonly fragmentIndices: readonly number[];
-      /** Ground bounds covering the container's fragments at z = 0. */
-      readonly bounds: Bounds;
-    };
+interface TargetBounds {
+  readonly id: string;
+  /** Static height envelope for objects, ground at z = 0 for containers. */
+  readonly bounds: Bounds;
+}
+
+interface PyramidLocation {
+  readonly storage: 'pyramid';
+  readonly version: PyramidVersion;
+  readonly partId: number;
+}
+
+type ObjectLocation = (
+  { readonly kind: 'node' } | { readonly kind: 'landmark'; readonly landmarkKind: string }
+) &
+  (
+    | { readonly storage: 'snapshot'; readonly fragmentIndex: number; readonly address: RowAddress }
+    | (PyramidLocation & { readonly fragmentId: string; readonly address: PyramidAddress })
+  );
+
+type ContainerLocation = { readonly kind: 'container' } & (
+  | { readonly storage: 'snapshot'; readonly fragmentIndices: readonly number[] }
+  | (PyramidLocation & { readonly fragmentIds: readonly string[] })
+);
+
+export type InteractionTarget = TargetBounds &
+  (
+    | (ObjectLocation & { readonly containerId: string; readonly fragmentId: string })
+    | (ContainerLocation & {
+        readonly parentId: string | null;
+        readonly fragmentIds: readonly string[];
+      })
+  );
 
 export interface HoverChangeEvent {
   /** Previous hovered ID; remains set even when a controlled ID is absent from the scene. */
@@ -93,37 +98,11 @@ export interface FocusChangeEvent {
   readonly source: InteractionSource;
 }
 
-export type HighlightTarget =
-  | {
-      readonly kind: 'node';
-      readonly id: string;
-      /** A nonempty subset in selected, hovered, focused order. */
-      readonly roles: readonly HighlightRole[];
-      readonly fragmentIndex: number;
-      readonly address: RowAddress;
-      /** World bounds of the static height envelope. */
-      readonly bounds: Bounds;
-    }
-  | {
-      readonly kind: 'landmark';
-      readonly id: string;
-      readonly landmarkKind: string;
-      /** A nonempty subset in selected, hovered, focused order. */
-      readonly roles: readonly HighlightRole[];
-      readonly fragmentIndex: number;
-      readonly address: RowAddress;
-      /** World bounds of the static height envelope. */
-      readonly bounds: Bounds;
-    }
-  | {
-      readonly kind: 'container';
-      readonly id: string;
-      /** A nonempty subset in selected, hovered, focused order. */
-      readonly roles: readonly HighlightRole[];
-      readonly fragmentIndices: readonly number[];
-      /** Ground bounds covering the container's fragments at z = 0. */
-      readonly bounds: Bounds;
-    };
+export type HighlightTarget = TargetBounds &
+  (ObjectLocation | ContainerLocation) & {
+    /** A nonempty subset in selected, hovered, focused order. */
+    readonly roles: readonly HighlightRole[];
+  };
 
 export interface ControlledInteractionState {
   readonly selection?: readonly string[];
@@ -145,8 +124,14 @@ export interface InteractionControllerOptions {
   readonly onFocusChange?: (event: FocusChangeEvent) => void;
 }
 
-export interface InteractionController {
+export interface InteractionController extends ActiveController {
   readonly snapshot: SceneSnapshot;
+  getTarget(id: string): Extract<InteractionTarget, { storage: 'snapshot' }> | null;
+  getHighlights(this: void): readonly Extract<HighlightTarget, { storage: 'snapshot' }>[];
+}
+
+export interface ActiveController {
+  readonly snapshot: SceneSnapshot | null;
   readonly selection: readonly string[];
   readonly hoveredId: string | null;
   readonly focusedId: string | null;
@@ -175,10 +160,10 @@ interface ControllerObservers {
   hasPresentation(): boolean;
   awaitingFocus(): boolean;
 }
-const observers = /* @__PURE__ */ new WeakMap<InteractionController, ControllerObservers>();
+const observers = /* @__PURE__ */ new WeakMap<ActiveController, ControllerObservers>();
 
 export function subscribeHighlightChanges(
-  controller: InteractionController,
+  controller: ActiveController,
   listener: HighlightListener,
 ): () => void {
   const listeners = observers.get(controller)!.highlights;
@@ -186,16 +171,16 @@ export function subscribeHighlightChanges(
   return () => listeners.delete(listener);
 }
 
-export function acceptsKeyboardInput(controller: InteractionController): boolean {
+export function acceptsKeyboardInput(controller: ActiveController): boolean {
   return observers.get(controller)?.hasPresentation() ?? true;
 }
 
-export function awaitingFocus(controller: InteractionController): boolean {
+export function awaitingFocus(controller: ActiveController): boolean {
   return observers.get(controller)?.awaitingFocus() ?? false;
 }
 
 export function subscribeAccessibility(
-  controller: InteractionController,
+  controller: ActiveController,
   refresh: () => void,
 ): () => void {
   const listeners = observers.get(controller)?.accessibility;
@@ -335,7 +320,13 @@ function createUnsubscribe(listeners: Set<ListenerEntry>, entry: ListenerEntry):
 export function createInteractionController(
   options: InteractionControllerOptions,
 ): InteractionController {
-  return createInteractionControllerWithLifetime(options, () => true).controller;
+  const { controller } = createInteractionControllerWithLifetime(options, () => true);
+  check(isSnapshotController(controller), 'Expected a scene snapshot');
+  return controller;
+}
+
+function isSnapshotController(controller: ActiveController): controller is InteractionController {
+  return controller.snapshot !== null;
 }
 
 interface PreparedInteraction {
@@ -365,13 +356,13 @@ export interface InteractionPresentation {
 }
 
 export function createInteractionControllerWithLifetime(
-  options: InteractionControllerOptions,
+  options: Omit<InteractionControllerOptions, 'snapshot'> & { readonly snapshot: SceneData },
   isLive: () => boolean,
   isHitCurrent = () => true,
   recordHover?: (id: string | null | undefined) => void,
   hasPresentation = () => true,
 ): {
-  controller: InteractionController;
+  controller: ActiveController;
   presentation: InteractionPresentation;
   clearListeners: () => void;
 } {
@@ -410,7 +401,16 @@ export function createInteractionControllerWithLifetime(
   let focusedId: string | null = null;
   validateHover(hoveredId);
 
-  let index = buildTargetIndex(options.snapshot);
+  const initial = options.snapshot;
+  let index: TargetIndex = isPyramidView(initial)
+    ? buildPyramidTargetIndex(initial)
+    : buildTargetIndex(initial);
+  if (index.storage === 'pyramid') {
+    check(
+      selection.length === 0 && hoveredId === null,
+      'Expected empty initial pyramid interaction',
+    );
+  }
   let generation = 0;
   let restoreId: string | null = null;
   let intent = { id: null as string | null, revision: 0 };
@@ -897,9 +897,9 @@ export function createInteractionControllerWithLifetime(
     flush: drain,
   };
 
-  const controller: InteractionController = {
+  const controller: ActiveController = {
     get snapshot() {
-      return index.snapshot;
+      return index.storage === 'snapshot' ? index.snapshot : null;
     },
     get selection() {
       return selection;
@@ -1016,6 +1016,17 @@ export function createInteractionControllerWithLifetime(
       }
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
+      if (index.storage === 'pyramid') {
+        if (nextSel) {
+          for (const id of nextSel.ids) {
+            requireTarget(index, id);
+          }
+        }
+        if (syncedHover !== undefined && nextHover !== null) {
+          requireTarget(index, nextHover);
+          requirePresented(nextHover);
+        }
+      }
       const changedHover = nextHover !== hoveredId;
       commit(index, nextSel?.ids ?? selection, nextHover, focusedId, {
         nextSelectionSet: nextSel?.set,
@@ -1027,6 +1038,7 @@ export function createInteractionControllerWithLifetime(
       drain();
     },
     setScene(snapshot) {
+      check(index.storage === 'snapshot', 'Cannot replace a pyramid controller snapshot');
       if (snapshot === index.snapshot) {
         assertAttached(index);
         drain();

@@ -1,4 +1,4 @@
-import { prepareGraph } from './graph.js';
+import { prepareGraph, type Group } from './graph.js';
 import { groundAxisRange } from './grid.js';
 import type {
   GraphLayout,
@@ -6,6 +6,7 @@ import type {
   LayoutLeaf,
   LayoutOptions,
   Point,
+  PortalLink,
   SpatialFragment,
 } from './model.js';
 import { measure, safeInteger } from './shelves.js';
@@ -34,10 +35,14 @@ function validateOptions(options: LayoutOptions): Point {
   return { u: origin.u, v: origin.v };
 }
 
-/** Lay out a single tree. The result can borrow immutable edge ends. */
-export function layoutGraph(graph: LayoutGraph, options: LayoutOptions = {}): GraphLayout {
+/** Measure shelves and place all objects before either output is materialized. */
+export function placeGraph(
+  graph: LayoutGraph,
+  options: LayoutOptions = {},
+): ReturnType<typeof prepareGraph> & { origin: Point } {
   const origin = validateOptions(options);
-  const { order, objects, containers, nodes, landmarks, edges } = prepareGraph(graph);
+  const prepared = prepareGraph(graph);
+  const { order } = prepared;
   for (let i = order.length - 1; i >= 0; i--) {
     measure(order[i]!, options);
   }
@@ -53,45 +58,92 @@ export function layoutGraph(graph: LayoutGraph, options: LayoutOptions = {}): Gr
   const vs = groundAxisRange(root.v, root.v, endV);
   uint32((us.last + 1) * (vs.last + 1), 'ground chunk count');
 
-  const fragments: SpatialFragment[] = [];
-  const leaves: LayoutLeaf[] = [];
   for (const group of order) {
-    const { container, children, leaf, fragmentId, u, v, spanU, spanV } = group;
-    const { id, parentId, ports } = container;
-    for (const port of ports ?? []) {
-      checkPort(port, spanU, spanV, id);
+    const { container, children, leaf, u, v, spanU, spanV } = group;
+    for (const port of container.ports ?? []) {
+      checkPort(port, spanU, spanV, container.id);
     }
-    fragments.push({
-      fragmentId,
-      logicalContainerId: id,
-      spatialHostId: parentId ?? id,
-      role: 'primary',
-      u,
-      v,
-      spanU,
-      spanV,
-      ...(ports === undefined ? {} : { ports }),
-    });
     for (const child of children) {
       child.u += u;
       child.v += v;
     }
     if (leaf) {
-      const lu = u + leaf.u;
-      const lv = v + leaf.v;
-      const { grid } = leaf;
-      leaves.push({
-        id: children.length ? 'b:' + id : fragmentId,
-        logicalContainerId: id,
-        u: lu,
-        v: lv,
-        spanU: leaf.spanU,
-        spanV: leaf.spanV,
-        grid: grid && { ...grid, u: lu + grid.u, v: lv + grid.v },
-      });
+      leaf.u += u;
+      leaf.v += v;
       for (const item of group.items) {
-        item.u += lu;
-        item.v += lv;
+        item.u += leaf.u;
+        item.v += leaf.v;
+      }
+    }
+  }
+  return { ...prepared, origin };
+}
+
+export function primaryOf(group: Group): SpatialFragment {
+  const { container, fragmentId, u, v, spanU, spanV } = group;
+  const { id, parentId, ports } = container;
+  return {
+    fragmentId,
+    logicalContainerId: id,
+    spatialHostId: parentId ?? id,
+    role: 'primary',
+    u,
+    v,
+    spanU,
+    spanV,
+    ...(ports === undefined ? {} : { ports }),
+  };
+}
+
+export function leafOf(group: Group): LayoutLeaf | null {
+  const { container, children, leaf, fragmentId } = group;
+  if (!leaf) {
+    return null;
+  }
+  const { u, v, spanU, spanV, grid } = leaf;
+  return {
+    id: children.length ? 'b:' + container.id : fragmentId,
+    logicalContainerId: container.id,
+    u,
+    v,
+    spanU,
+    spanV,
+    grid: grid && { ...grid, u: u + grid.u, v: v + grid.v },
+  };
+}
+
+/** A lane above the shelf and the parent's left inset are always free. */
+export function portalLink(childId: string, parentId: string, u: number, v: number): PortalLink {
+  const top = { u: 0.5, v: 0 };
+  return {
+    childId,
+    parentId,
+    points:
+      u === 0 && v === 0
+        ? [top]
+        : [{ u: u + 0.5, v }, { u: u + 0.5, v: v - 0.5 }, { u: 0.5, v: v - 0.5 }, top],
+  };
+}
+
+/** Lay out a single tree. The result can borrow immutable edge ends. */
+export function layoutGraph(graph: LayoutGraph, options?: LayoutOptions): GraphLayout {
+  const { order, objects, containers, nodes, landmarks, edges, origin } = placeGraph(
+    graph,
+    options,
+  );
+  const fragments = order.map(primaryOf);
+  const leaves: LayoutLeaf[] = [];
+  const portalLinks: PortalLink[] = [];
+  for (const group of order) {
+    const { fragmentId, u, v, children } = group;
+    for (const child of children) {
+      portalLinks.push(portalLink(child.fragmentId, fragmentId, child.u - u, child.v - v));
+    }
+    const leaf = leafOf(group);
+    if (leaf) {
+      leaves.push(leaf);
+      if (children.length) {
+        portalLinks.push(portalLink(leaf.id, fragmentId, leaf.u - u, leaf.v - v));
       }
     }
   }
@@ -116,5 +168,6 @@ export function layoutGraph(graph: LayoutGraph, options: LayoutOptions = {}): Gr
       routes: [],
     },
     leaves,
+    portalLinks,
   };
 }

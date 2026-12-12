@@ -1,5 +1,6 @@
 import type { Engine, EngineStats, RenderBackendState } from 'strategl';
-export type Activity = RenderBackendState | 'idle' | 'drawing' | 'measuring';
+type Status = RenderBackendState | 'loading' | 'unavailable';
+export type Activity = Status | 'idle' | 'drawing' | 'measuring';
 type Gesture = 'pointer' | 'wheel' | 'key';
 type Source = Pick<Engine, 'getStats'>;
 
@@ -114,11 +115,14 @@ export class PerfMonitor {
     this.state('disposed');
   }
 
-  state(state: RenderBackendState): void {
+  state(state: Status): void {
     this.endSeries();
     this.frameStats = null;
     this.maxInstances = null;
-    this.publish(state);
+    const map = state === 'ready' ? this.source?.getStats().pyramid : null;
+    this.publish(
+      map?.state === 'loading' ? 'loading' : map?.state === 'error' ? 'unavailable' : state,
+    );
   }
 
   setQuiet(quiet: boolean): void {
@@ -228,7 +232,11 @@ export class PerfMonitor {
   }
 
   private refresh(stats: EngineStats): void {
-    if (stats.state !== 'ready' || !this.frameStats) {
+    if (stats.state !== 'ready') {
+      this.publish(stats.state);
+    } else if (stats.pyramid?.state === 'loading' || stats.pyramid?.state === 'error') {
+      this.state(stats.pyramid.state === 'loading' ? 'loading' : 'unavailable');
+    } else if (!this.frameStats) {
       this.publish(stats.state);
     } else if (this.quiet) {
       this.publish('measuring');

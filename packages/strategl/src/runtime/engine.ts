@@ -1,13 +1,13 @@
 import { check } from '../guards.js';
 import {
-  attachAccessibility,
+  attachRuntimeAccessibility,
   type AccessibilityHandle,
   type AccessibilityOptions,
 } from '../interaction/accessibility.js';
 import {
   createInteractionControllerWithLifetime,
   subscribeHighlightChanges,
-  type InteractionController,
+  type ActiveController,
   type InteractionControllerOptions,
 } from '../interaction/controller.js';
 import { getControllerTargetIndex } from '../interaction/target-index.js';
@@ -60,8 +60,26 @@ import type { FrameDetail, RegionView } from './region-view.js';
 import type { Selection } from './selector.js';
 import { createLodFrame } from './lod-pages.js';
 import { summaryTemplates } from './summary-pages.js';
-import { chooseDetail, prepareScene, type SceneBinding } from './scene.js';
+import {
+  chooseDetail,
+  prepareScene,
+  preparePyramidScene,
+  checkLodBudget,
+  type SceneBinding,
+  type SnapshotBinding,
+} from './scene.js';
 
+import {
+  captureSource,
+  isSource,
+  requestRoot,
+  type PyramidScene,
+  type PyramidState,
+} from './pyramid-source.js';
+import { assertPyramidAttached, type SceneData } from './pyramid-view.js';
+import { intersects } from './visibility.js';
+
+export type { PyramidScene, PyramidState } from './pyramid-source.js';
 export type ReducedMotion = 'system' | boolean;
 
 export interface SceneOptions {
@@ -70,8 +88,24 @@ export interface SceneOptions {
   readonly containerAccents?: ReadonlyMap<string, string>;
 }
 
-export interface EngineOptions extends SceneOptions {
-  readonly scene: SceneSnapshot;
+interface PyramidSceneOptions {
+  readonly lod?: { readonly maxInstances: number };
+  readonly containerAccents?: never;
+}
+
+type SceneChange =
+  | [scene: SceneSnapshot, options?: SceneOptions]
+  | [scene: PyramidScene, options?: PyramidSceneOptions]
+  | [scene: null];
+
+export type EngineOptions = (
+  | (SceneOptions & { readonly scene: SceneSnapshot })
+  | (PyramidSceneOptions & {
+      readonly scene: PyramidScene;
+      readonly lod: { readonly maxInstances: number };
+    })
+) & {
+  readonly onPyramidStateChange?: (state: PyramidState) => void;
   readonly worldPack?: WorldPack;
   readonly viewMode?: ViewMode;
   readonly theme?: WorldTheme;
@@ -81,10 +115,10 @@ export interface EngineOptions extends SceneOptions {
   readonly accessibility?: Omit<AccessibilityOptions, 'controller' | 'camera'>;
   readonly onFrame?: (frameId: number) => void;
   readonly onStateChange?: (state: RenderBackendState) => void;
-}
+};
 
 export type EngineInteraction = Pick<
-  InteractionController,
+  ActiveController,
   | 'selection'
   | 'hoveredId'
   | 'focusedId'
@@ -98,6 +132,7 @@ export type EngineInteraction = Pick<
 >;
 
 export interface EngineStats {
+  readonly pyramid: PyramidState | null;
   readonly backend: 'webgl2';
   readonly state: RenderBackendState;
   readonly error: Error | null;
@@ -131,7 +166,7 @@ export interface EngineStats {
 export interface Engine {
   readonly interaction: EngineInteraction;
   readonly specimens: readonly AssemblySpecimen[];
-  setScene(snapshot: SceneSnapshot, options?: SceneOptions): void;
+  setScene(...args: SceneChange): void;
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
   setWorldPack(pack: WorldPack): void;
   setViewMode(mode: ViewMode): void;
@@ -150,7 +185,10 @@ export interface Engine {
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
-type FrameStats = Omit<EngineStats, 'backend' | 'state' | 'error' | 'gpuRenderer' | 'idle'>;
+type FrameStats = Omit<
+  EngineStats,
+  'pyramid' | 'backend' | 'state' | 'error' | 'gpuRenderer' | 'idle'
+>;
 type Fit = {
   readonly bounds: Bounds | null;
   readonly options: Required<FitOptions>;
@@ -186,6 +224,14 @@ function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
   }
 }
 
+function sourceBudget(options?: SceneOptions, previous?: number): number {
+  check(options?.containerAccents === undefined, 'Pyramid scenes do not accept containerAccents');
+  const lod = options?.lod;
+  const budget = lod === undefined ? previous : lod?.maxInstances;
+  checkLodBudget(budget);
+  return budget;
+}
+
 export function mount(container: Surface, options: EngineOptions): Engine {
   let view = container?.ownerDocument?.defaultView;
   check(
@@ -193,8 +239,38 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     'Expected an HTML mount container',
   );
   check(!mounted.has(container), 'Container already has a mounted engine');
-  const snapshot = options.scene;
-  check(!borrowed.has(snapshot), 'Scene is already mounted');
+  const initial = options.scene;
+  const snapshot = isSource(initial) ? null : initial;
+  check(!snapshot || !borrowed.has(snapshot), 'Scene is already mounted');
+  const notifyPyramid = options.onPyramidStateChange;
+  check(
+    notifyPyramid === undefined || typeof notifyPyramid === 'function',
+    'Invalid onPyramidStateChange callback',
+  );
+  const initialInteraction = { ...options.interaction };
+  const accessibilityOptions = { ...options.accessibility };
+  const initialBudget = snapshot ? undefined : sourceBudget(options);
+  if (!snapshot) {
+    const { selection, defaultSelection, hover, defaultHover } = initialInteraction;
+    check(
+      (selection === undefined || defaultSelection === undefined) &&
+        (hover === undefined || defaultHover === undefined) &&
+        [selection, defaultSelection].every(
+          (value) => value === undefined || (Array.isArray(value) && !value.length),
+        ) &&
+        (hover === undefined || hover === null) &&
+        (defaultHover === undefined || defaultHover === null),
+      'Expected empty initial pyramid interaction',
+    );
+  }
+  // Keep the ownership modes and callbacks, never the previous proposal.
+  const resetInteraction = {
+    ...initialInteraction,
+    ...(initialInteraction.selection !== undefined && { selection: [] }),
+    ...(initialInteraction.hover !== undefined && { hover: null }),
+  };
+  delete resetInteraction.defaultSelection;
+  delete resetInteraction.defaultHover;
 
   let theme = options.theme ?? 'dark';
   let monochrome = options.monochrome ?? false;
@@ -261,34 +337,48 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     invalidate,
     now: () => clock.now(),
   });
-  const interactionBinding = createInteractionControllerWithLifetime(
-    { ...options.interaction, snapshot, invalidate },
-    () => !disposed,
-    canPick,
-    (id) => input?.recordHover(id),
-    () => presentedView() !== null,
-  );
-  // Reading interaction options can mount, edit and release the candidate.
-  // Resolve its recipes and summaries only after those reads finish.
-  let scene: SceneBinding | null = prepareScene(
-    snapshot,
-    compileWorldPack(options.worldPack ?? Prisms),
-    'scene:0',
-    options.containerAccents,
-    options.lod,
-  );
-  if (scene.overview) {
-    interactionBinding.presentation.reset(true);
-  }
-  let presentation: typeof interactionBinding.presentation | undefined =
-    interactionBinding.presentation;
+  let lifetime = 0;
+  let pyramid: PyramidState | null = null;
+  let request: AbortController | undefined;
+  let lastBudget = initialBudget;
+  let controller: ActiveController | null = null;
+  let presentation:
+    ReturnType<typeof createInteractionControllerWithLifetime>['presentation'] | undefined;
+  let clearListeners: (() => void) | undefined;
   let lodFrame: ReturnType<typeof createLodFrame> | undefined;
   let selection: Selection | undefined;
   let regions: RegionView | undefined;
   let candidate: RegionView | undefined;
-  let controller: InteractionController | null = interactionBinding.controller;
-  let clearListeners: (() => void) | undefined = interactionBinding.clearListeners;
-  let fit: Fit | null = autoFit(scene.bounds);
+  // Interaction options may run host getters. Resolve recipes only after
+  // those reads, and keep only the empty control modes for future installs.
+  if (snapshot) {
+    bindController(snapshot, initialInteraction);
+  }
+  let world = compileWorldPack(options.worldPack ?? Prisms);
+  let scene: SceneBinding | null = snapshot
+    ? prepareScene(snapshot, world, 'scene:0', options.containerAccents, options.lod)
+    : null;
+  let fit: Fit | null = scene ? autoFit(scene.bounds) : null;
+
+  function bindController(data: SceneData, settings: EngineOptions['interaction']) {
+    const token = lifetime;
+    const binding = createInteractionControllerWithLifetime(
+      { ...settings, snapshot: data, invalidate },
+      () => !disposed && token === lifetime,
+      canPick,
+      (id) => input?.recordHover(id),
+      () => presentedView() !== null,
+    );
+    controller = binding.controller;
+    presentation = binding.presentation;
+    clearListeners = binding.clearListeners;
+  }
+  if (scene?.overview) {
+    presentation!.reset(true);
+  }
+  if (scene) {
+    lastBudget = scene.lod?.budget;
+  }
   let motion: MediaQueryList | null = view.matchMedia('(prefers-reduced-motion: reduce)');
   let resolution: MediaQueryList | undefined;
   const chunks: number[] = [];
@@ -307,7 +397,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   const sample: Mutable<FrameStats> = {
     detailTransition: null,
     viewMode: camera.mode,
-    detail: scene.lod ? 'empty' : 'full',
+    detail: !scene || scene.lod ? 'empty' : 'full',
     submittedInstances: 0,
     deferredExpansions: 0,
     requiredInstances: null,
@@ -321,7 +411,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     previewChunkUploads: 0,
     attributeUploadBytes: 0,
   };
-  const initialPaint = worldPalette(scene.world, camera.mode, theme, monochrome);
+  const initialPaint = worldPalette(world, camera.mode, theme, monochrome);
   const submission: Mutable<RenderFrame> = {
     camera,
     widthPx: 0,
@@ -331,15 +421,24 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     palette: initialPaint.palette,
   };
 
+  function alive(): void {
+    check(!disposed && backend !== null, 'Engine is disposed');
+  }
+
   function active(): { scene: SceneBinding; backend: OwnedWebGL2Backend } {
-    if (disposed || !scene || !backend) {
-      throw new Error('Engine is disposed');
-    }
+    alive();
+    check(scene !== null && backend !== null, 'Engine has no active scene');
     return { scene, backend };
   }
 
   function invalidate(): void {
-    if (backend?.state === 'ready' && !disposed && camera.widthCss > 0 && camera.heightCss > 0) {
+    if (
+      scene &&
+      backend?.state === 'ready' &&
+      !disposed &&
+      camera.widthCss > 0 &&
+      camera.heightCss > 0
+    ) {
       frameQueued = true;
       if (!deferredSurfaceFrame) {
         loop.invalidate();
@@ -533,6 +632,22 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (!widthPx || !heightPx) {
         return;
       }
+      const opening = binding.storage === 'pyramid' && pyramid?.state === 'loading';
+      if (binding.storage === 'pyramid') {
+        try {
+          assertPyramidAttached(binding.snapshot);
+        } catch (error) {
+          failSource(error);
+          return;
+        }
+        if (opening && (fit || !intersects(camera, { ...binding.bounds, maxHeightZ: 0 }))) {
+          fit = null;
+          camera.fitBounds(binding.bounds, {
+            paddingCss: Math.min(8, Math.min(camera.widthCss, camera.heightCss) / 4),
+            durationMs: 0,
+          });
+        }
+      }
       const animated = camera.advance(now);
       const pitch = camera.cellPitchCss(1);
       const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
@@ -562,9 +677,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           presentation!,
         );
         candidate = lodFrame.prepare(margin, now, reduce, selection, regions);
+        if (opening && (!candidate.targets.slots.length || candidate.targets.unsupported)) {
+          failSource(
+            new Error('Cannot present a complete pyramid root'),
+            lodFrame.selection.requiredInstances,
+          );
+          return;
+        }
         visible = candidate.visibleInstances;
         detail = 'coarse';
       } else {
+        check(binding.storage === 'snapshot', 'Missing pyramid LOD');
         frustum.marginCss = strokeMarginCss(paint.style, camera, widthPx, heightPx);
         queryFrustumChunks(binding.index, camera, frustum);
         visible = binding.countVisible(camera, chunks, frustum.marginCss);
@@ -610,6 +733,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         expected = rows;
       } else {
+        check(binding.storage === 'snapshot', 'Missing pyramid view');
         let draws = binding.append(chunks, camera.mode, detail, drawIds);
         for (const index of chunks) {
           draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
@@ -618,7 +742,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       const prepMs = clock.now() - prepStart;
       const blend = lodFrame?.blend;
-      if (!renderer.draw(submission, blend)) {
+      if (
+        scene !== binding ||
+        disposed ||
+        !renderer.draw(submission, blend) ||
+        scene !== binding ||
+        renderer.state !== 'ready' ||
+        renderer.contextLost
+      ) {
         continuous = false;
         return;
       }
@@ -668,16 +799,25 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       directDetail = detail;
       presentation!.commit();
       input!.commit();
+      if (canvas.style.visibility) {
+        canvas.style.visibility = '';
+      }
+      if (opening) {
+        pyramid = Object.freeze({ state: 'ready', error: null });
+      }
       if (animated || lodFrame?.transitioning) {
         invalidate();
       }
       try {
         presentation!.flush();
+        if (opening && scene === binding && presentedView()) {
+          notifyPyramid?.(pyramid!);
+        }
         if (scene === binding && presentedView()) {
           onFrame?.(sample.frameId);
         }
       } finally {
-        if (presentedView()) {
+        if (scene === binding && presentedView()) {
           input?.flush();
         }
       }
@@ -741,7 +881,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function publishScene(previous: SceneBinding, next: SceneBinding, changingPack: boolean): void {
+  function publishScene(
+    previous: SnapshotBinding,
+    next: SnapshotBinding,
+    changingPack: boolean,
+  ): void {
     const namespace = 'highlight:' + generation;
     const { backend: renderer } = active();
     const nextHighlights = createHighlights(
@@ -762,6 +906,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         borrowed.delete(previous.snapshot);
       }
       scene = next;
+      world = next.world;
+      lastBudget = next.lod?.budget;
       lodFrame = undefined;
       if (changingPack) {
         preservePress(previous);
@@ -807,11 +953,225 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     });
   }
 
+  function setPyramidState(state: PyramidState): void {
+    pyramid = Object.freeze(state);
+    notifyPyramid?.(pyramid);
+  }
+
+  function revoke(): number {
+    const id = ++lifetime;
+    const pending = request;
+    request = undefined;
+    const previous = scene;
+    scene = null;
+    pyramid = null;
+    interaction = interactionFor(id);
+    controller = null;
+    presentation = undefined;
+    // Cover a still-composited canvas before any observer, including abort.
+    canvas.style.visibility = 'hidden';
+    shown = false;
+    shownShape = -1;
+    directDetail = 'full';
+    lodFrame = undefined;
+    regions = selection = candidate = undefined;
+    pressed = undefined;
+    fit = resizeAnchor = null;
+    camera.flyTo(camera, 0);
+    stopFrames();
+    Object.assign(sample, {
+      detail: 'empty',
+      detailTransition: null,
+      submittedInstances: 0,
+      visibleInstances: 0,
+      requiredInstances: null,
+      deferredExpansions: 0,
+      frameAtMs: null,
+      frameTimeMs: null,
+      cpuFramePrepMs: null,
+      attributeUploadBytes: 0,
+      chunkUploads: 0,
+      previewChunkUploads: 0,
+    });
+    chunks.length = drawIds.length = 0;
+    delete submission.views;
+    unsubscribe?.();
+    unsubscribe = undefined;
+    clearListeners?.();
+    clearListeners = undefined;
+    accessibility?.dispose();
+    accessibility = undefined;
+    input?.dispose();
+    input = undefined;
+    if (previous?.storage === 'snapshot') {
+      borrowed.delete(previous.snapshot);
+    }
+    const renderer = backend!;
+    mutate(() => {
+      renderer.batchSceneChunks(() => {
+        highlights?.dispose();
+        highlights = undefined;
+        previews?.clear();
+        previews?.resetCommitted();
+        previous?.release(renderer);
+      });
+    });
+    pending?.abort();
+    return id;
+  }
+
+  function failSource(error: unknown, required: number | null = null) {
+    const id = revoke();
+    if (disposed || id !== lifetime) {
+      return;
+    }
+    sample.requiredInstances = required;
+    setPyramidState({
+      state: 'error',
+      error: error instanceof Error ? error : new Error(String(error)),
+    });
+  }
+
+  function install(binding: SceneBinding, resetPose: boolean): void {
+    scene = binding;
+    bindController(binding.snapshot, resetInteraction);
+    if (binding.overview) {
+      presentation!.reset(true);
+    }
+    mutate(() => {
+      connect(binding);
+      if (resetPose) {
+        fit = autoFit(binding.bounds);
+        if (confirmSurfaceSize()) {
+          applyFit();
+        }
+      }
+      invalidate();
+    });
+  }
+
+  function openSource(next: PyramidScene, budget: number): void {
+    const before = lifetime;
+    let captured;
+    try {
+      captured = captureSource(next);
+    } catch (error) {
+      if (!disposed && before === lifetime) {
+        failSource(error);
+      }
+      return;
+    }
+    if (disposed || before !== lifetime) {
+      return;
+    }
+    const previous =
+      scene?.storage === 'pyramid' && pyramid?.state === 'ready'
+        ? scene.snapshot.part.ref.version
+        : null;
+    const token = revoke();
+    if (disposed || token !== lifetime) {
+      return;
+    }
+    lastBudget = budget;
+    const operation = new view!.AbortController();
+    request = operation;
+    setPyramidState({ state: 'loading', error: null });
+    if (disposed || token !== lifetime) {
+      return;
+    }
+    requestRoot(captured, operation.signal, {
+      install(part) {
+        if (disposed || token !== lifetime) {
+          return;
+        }
+        const version = part.ref.version;
+        const resetPose =
+          !previous || previous.source !== version.source || previous.view !== version.view;
+        const binding = preparePyramidScene(part, world, 'scene:' + ++generation, {
+          maxInstances: budget,
+        });
+        if (!disposed && token === lifetime) {
+          install(binding, resetPose);
+        }
+      },
+      fail(error) {
+        if (!disposed && token === lifetime) {
+          failSource(error);
+        }
+      },
+    });
+  }
+
+  function connect(binding: SceneBinding) {
+    const renderer = backend!;
+    const owner = controller!;
+    highlights = createHighlights(
+      renderer,
+      binding.snapshot,
+      world,
+      'highlight:' + generation,
+      debug,
+      !!binding.lod,
+    );
+    binding.install(renderer);
+    highlights.sync(owner.getHighlights());
+    unsubscribe = subscribeHighlightChanges(owner, (changes) =>
+      mutate(() => {
+        if (changes) {
+          highlights?.apply(changes);
+        } else {
+          highlights?.sync(controller!.getHighlights());
+        }
+      }),
+    );
+    accessibility = attachRuntimeAccessibility(surface, {
+      ...accessibilityOptions,
+      controller: owner,
+      camera: presented,
+    });
+    input = attachRuntimeInput(
+      surface,
+      {
+        get widthCss() {
+          return camera.widthCss;
+        },
+        get heightCss() {
+          return camera.heightCss;
+        },
+        get zoom() {
+          return camera.zoom;
+        },
+        panBy,
+        zoomAt,
+      },
+      {
+        controller: owner,
+        size: surfaceSize!.readSize,
+        scale: surfaceSize!.readInputScale,
+        zoomAt: zoomFromPointer,
+        view: presentedView,
+        blocked: (x, y, pending) => previews!.contains(x, y, pending),
+        canResolve,
+        canPick,
+        resolve: (xCss, yCss, needsHit) =>
+          pickScene(scene!, presented, xCss, yCss, directDetail, needsHit, regions),
+        resolvePress: (xCss, yCss, needsHit) =>
+          pickScene(scene!, presented, xCss, yCss, directDetail, needsHit, regions, pressed),
+        resolveCandidate: (xCss, yCss, detail, needsHit) =>
+          pickScene(scene!, camera, xCss, yCss, detail, needsHit, candidate),
+      },
+    );
+  }
+
   function close(): void {
     if (disposed) {
       return;
     }
     disposed = true;
+    lifetime++;
+    pyramid = null;
+    const pending = request;
+    request = undefined;
     pressed = undefined;
     loop.dispose();
     frameQueued = false;
@@ -831,7 +1191,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     previews = undefined;
     highlights = undefined;
     if (scene) {
-      borrowed.delete(scene.snapshot);
+      if (scene.storage === 'snapshot') {
+        borrowed.delete(scene.snapshot);
+      }
       scene = null;
     }
     controller = null;
@@ -856,57 +1218,79 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const renderer = backend;
     terminalError = renderer?.error ?? null;
     backend = null;
+    pending?.abort();
     renderer?.dispose();
   }
 
   let terminalError: Error | null = null;
-  const interaction: EngineInteraction = {
-    get selection() {
-      return controller?.selection ?? [];
-    },
-    get hoveredId() {
-      return controller?.hoveredId ?? null;
-    },
-    get focusedId() {
-      return controller?.focusedId ?? null;
-    },
-    getTarget(id) {
-      return controller?.getTarget(id) ?? null;
-    },
-    select(id, mode, source) {
-      active();
-      controller!.select(id, mode, source);
-    },
-    clearSelection(source) {
-      active();
-      controller!.clearSelection(source);
-    },
-    setHover(id, source) {
-      active();
-      controller!.setHover(id, source);
-    },
-    setFocus(id, source) {
-      active();
-      controller!.setFocus(id, source);
-    },
-    sync(state) {
-      active();
-      controller!.sync(state);
-    },
-    subscribe(listener) {
-      active();
-      return controller!.subscribe(listener);
-    },
-  };
+  // The facade captures the installation, never a controller or its data.
+  function interactionFor(token: number): EngineInteraction {
+    const read = () => (token === lifetime && pyramid?.state !== 'loading' ? controller : null);
+    function write() {
+      alive();
+      const current = read();
+      check(current !== null && pyramid?.state !== 'loading', 'No current interaction');
+      return current;
+    }
+    return {
+      get selection() {
+        return read()?.selection ?? [];
+      },
+      get hoveredId() {
+        return read()?.hoveredId ?? null;
+      },
+      get focusedId() {
+        return read()?.focusedId ?? null;
+      },
+      getTarget(id) {
+        return read()?.getTarget(id) ?? null;
+      },
+      select(id, mode, source) {
+        write().select(id, mode, source);
+      },
+      clearSelection(source) {
+        write().clearSelection(source);
+      },
+      setHover(id, source) {
+        write().setHover(id, source);
+      },
+      setFocus(id, source) {
+        write().setFocus(id, source);
+      },
+      sync(state) {
+        write().sync(state);
+      },
+      subscribe(listener) {
+        return write().subscribe(listener);
+      },
+    };
+  }
+  let interaction = interactionFor(lifetime);
 
   const engine: Engine = {
-    interaction,
-    get specimens() {
-      return scene?.world.specimens ?? [];
+    get interaction() {
+      return interaction;
     },
-    setScene(next, sceneOptions) {
-      const { scene: current } = active();
+    get specimens() {
+      return disposed ? [] : world.specimens;
+    },
+    setScene(...[next, sceneOptions]: SceneChange) {
+      alive();
+      if (next === null) {
+        revoke();
+        return;
+      }
+      const token = lifetime;
+      const current = scene;
+      if (isSource(next)) {
+        const budget = sourceBudget(sceneOptions, lastBudget);
+        if (!disposed && lifetime === token) {
+          openSource(next, budget);
+        }
+        return;
+      }
       if (
+        current?.storage === 'snapshot' &&
         next === current.snapshot &&
         sceneOptions === undefined &&
         !current.overview &&
@@ -914,18 +1298,33 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       ) {
         return;
       }
-      check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
+      check(next === current?.snapshot || !borrowed.has(next), 'Scene is already mounted');
       const prepared = prepareScene(
         next,
-        current.world,
+        world,
         'scene:' + ++generation,
         sceneOptions?.containerAccents,
         sceneOptions?.lod,
       );
-      publishScene(current, prepared, false);
+      if (disposed || token !== lifetime) {
+        return;
+      }
+      if (current?.storage === 'snapshot') {
+        publishScene(current, prepared, false);
+        return;
+      }
+      const id = revoke();
+      if (disposed || id !== lifetime) {
+        return;
+      }
+      check(!borrowed.has(next), 'Scene is already mounted');
+      borrowed.add(next);
+      lastBudget = prepared.lod?.budget;
+      install(prepared, true);
     },
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();
+      check(current.storage === 'snapshot', 'Pyramid scenes are immutable');
       return mutate(() => {
         const { patch, reshaped, visualChanged, changes } = current.patch(
           renderer,
@@ -961,6 +1360,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setWorldPack(pack) {
       const { scene: current } = active();
+      check(current.storage === 'snapshot', 'Pyramid scenes require a matching WorldPack');
       const world = compileWorldPack(pack);
       publishScene(
         current,
@@ -975,7 +1375,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       );
     },
     setViewMode(mode) {
-      active();
+      alive();
       if (mode === 'isometric' && fit?.bounds) {
         validateIsometricFitBounds(fit.bounds);
       }
@@ -987,7 +1387,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
     },
     setTheme(next, mono = false) {
-      active();
+      alive();
       checkTheme(next, mono);
       if (next !== theme || mono !== monochrome) {
         theme = next;
@@ -996,7 +1396,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
     },
     setReducedMotion(value) {
-      active();
+      alive();
       checkMotion(value);
       reducedMotion = value;
       applyMotion();
@@ -1016,8 +1416,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       requestFit(bounds, readFitOptions(options));
     },
     flyToEntity(id, options) {
-      active();
-      if (!controller!.getTarget(id)) {
+      alive();
+      if (!interaction.getTarget(id)) {
         return false;
       }
       const settings = readFitOptions(options);
@@ -1057,6 +1457,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const state = backend?.state ?? 'disposed';
       return Object.freeze({
         ...sample,
+        pyramid,
         detailTransition: sample.detailTransition && Object.freeze({ ...sample.detailTransition }),
         backend: 'webgl2',
         state,
@@ -1081,79 +1482,31 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   // Preparation can read host-supplied iterators. Check both owners again
   // before acquiring either one.
   check(!mounted.has(container), 'Container already has a mounted engine');
-  check(!borrowed.has(snapshot), 'Scene is already mounted');
+  check(!snapshot || !borrowed.has(snapshot), 'Scene is already mounted');
   attachment = { container, surface };
   mounted.add(container);
-  borrowed.add(snapshot);
+  if (snapshot) {
+    borrowed.add(snapshot);
+  }
   try {
     backend = createOwnedWebGL2Backend(canvas, { invalidate, onStateChange: notifyState });
     previews = createPreviews(backend);
-    highlights = createHighlights(
-      backend,
-      snapshot,
-      scene.world,
-      'highlight:0',
-      debug,
-      !!scene.lod,
-    );
-    registerPack(backend, scene.world);
-    scene.install(backend);
-    highlights.sync(controller.getHighlights());
-    unsubscribe = subscribeHighlightChanges(controller, (changes) =>
-      mutate(() => {
-        if (changes) {
-          highlights?.apply(changes);
-        } else {
-          highlights?.sync(controller!.getHighlights());
-        }
-      }),
-    );
+    registerPack(backend, world);
     container.append(surface);
-    accessibility = attachAccessibility(surface, {
-      ...options.accessibility,
-      controller,
-      camera: presented,
-    });
     surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
-    input = attachRuntimeInput(
-      surface,
-      {
-        get widthCss() {
-          return camera.widthCss;
-        },
-        get heightCss() {
-          return camera.heightCss;
-        },
-        get zoom() {
-          return camera.zoom;
-        },
-        panBy,
-        zoomAt,
-      },
-      {
-        controller,
-        size: surfaceSize.readSize,
-        scale: surfaceSize.readInputScale,
-        zoomAt: zoomFromPointer,
-        view: presentedView,
-        blocked: (x, y, pending) => previews!.contains(x, y, pending),
-        canResolve,
-        canPick,
-        resolve: (xCss, yCss, needsHit) =>
-          pickScene(scene!, presented, xCss, yCss, directDetail, needsHit, regions),
-        resolvePress: (xCss, yCss, needsHit) =>
-          pickScene(scene!, presented, xCss, yCss, directDetail, needsHit, regions, pressed),
-        resolveCandidate: (xCss, yCss, detail, needsHit) =>
-          pickScene(scene!, camera, xCss, yCss, detail, needsHit, candidate),
-      },
-    );
+    if (scene) {
+      connect(scene);
+    }
     motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });
     applyMotion();
     watchResolution();
+    published = true;
+    if (isSource(initial)) {
+      openSource(initial, initialBudget!);
+    }
   } catch (error) {
     close();
     throw error;
   }
-  published = true;
   return engine;
 }

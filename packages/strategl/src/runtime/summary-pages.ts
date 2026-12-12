@@ -1,6 +1,6 @@
 import type { PressGeometry } from '../interaction/pick.js';
 import { buildOverviewIndex, type OverviewIndex } from '../layout/overview-index.js';
-import type { SummaryModel, SummaryPeak, SummaryRegion } from '../layout/summary.js';
+import type { SummaryModel, SummaryPeak, SummaryRegion, SummaryTree } from '../layout/summary.js';
 import type { RenderChunk } from '../render/backend.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { coarseSilhouette, resolveAssemblyRender } from '../world/compile.js';
@@ -15,12 +15,13 @@ import {
   type ObjectEntry,
   type Page,
 } from './instances.js';
+import type { PyramidView } from './pyramid-view.js';
 import { prepareBlocks, type BlockPage } from './summary-blocks.js';
 
 export { summaryTemplates } from './summary-blocks.js';
 
-export interface Overview {
-  readonly model: SummaryModel;
+export interface Overview<T extends SummaryTree = SummaryTree> {
+  readonly model: T;
   readonly index: OverviewIndex;
   readonly silhouettes: readonly (AssemblySilhouette | null)[];
 }
@@ -51,10 +52,13 @@ export interface SummaryPageChange {
   readonly leaderChange?: readonly [string, string];
 }
 
-export interface SummaryPages {
-  readonly overview: Overview;
+export interface SummaryPages<T extends SummaryTree = SummaryTree> {
+  readonly overview: Overview<T>;
   readonly blocks: readonly (readonly BlockPage[])[];
   peakPage(region: number, mode: ViewMode): string;
+}
+
+interface EditablePages extends SummaryPages<SummaryModel> {
   prepareEdit(
     target: ObjectEntry,
     resolved: AssemblyRender,
@@ -65,16 +69,16 @@ export interface SummaryPages {
   };
 }
 
-export function prepareSummaryPages(
-  model: SummaryModel,
+function createPages<T extends SummaryTree>(
+  model: T,
   world: CompiledWorldPack,
   geometryRevision: number,
   namespace: string,
-  objects: ReadonlyMap<string, ObjectEntry>,
+  source: PyramidView | ReadonlyMap<string, ObjectEntry>,
   register: (id: string, chunk: RenderChunk) => void,
-): SummaryPages {
+) {
   const { regions } = model;
-  const index = buildOverviewIndex(regions, geometryRevision);
+  const index = 'part' in source ? source.part.index : buildOverviewIndex(regions);
   const silhouettes: (AssemblySilhouette | null)[] = [];
   const prefix = namespace + ':region:';
   const blocks = prepareBlocks(
@@ -83,6 +87,7 @@ export function prepareSummaryPages(
     geometryRevision,
     prefix,
     register,
+    !('part' in source),
   );
   const peaks: (PeakPages | null)[] = [];
   for (const [i, region] of regions.entries()) {
@@ -98,7 +103,10 @@ export function prepareSummaryPages(
       continue;
     }
     const { u, v } = region.fragment;
-    const data = resolveAssemblyRender(world, objects.get(region.peak.id)!.request);
+    const data =
+      'part' in source
+        ? source.recipes[region.peak.rank]!
+        : resolveAssemblyRender(world, source.get(region.peak.id)!.request);
     const pair = peakPages(prefix + i, region, region.peak, data);
     // A patch can promote any member. Cell heights cover all candidates
     // and exclude the ports included in the region's visibility bounds.
@@ -116,15 +124,50 @@ export function prepareSummaryPages(
       });
     }
     peaks.push(pair);
-    silhouettes.push(coarseSilhouette(data));
+    silhouettes.push(
+      'part' in source ? source.silhouettes[region.peak.rank]! : coarseSilhouette(data),
+    );
   }
 
-  return {
+  const pages: SummaryPages<T> = {
     overview: { model, index, silhouettes },
     blocks: blocks.pages,
     peakPage(region, mode) {
       return peaks[region]![mode].id;
     },
+  };
+  return { pages, prefix, peaks, silhouettes, blocks };
+}
+
+/** The supplied index is already complete for both available cuts. */
+export function preparePyramidPages(
+  view: PyramidView,
+  world: CompiledWorldPack,
+  namespace: string,
+  register: (id: string, chunk: RenderChunk) => void,
+): SummaryPages {
+  return createPages(view.model, world, view.geometryRevision, namespace, view, register).pages;
+}
+
+export function prepareSummaryPages(
+  model: SummaryModel,
+  world: CompiledWorldPack,
+  geometryRevision: number,
+  namespace: string,
+  objects: ReadonlyMap<string, ObjectEntry>,
+  register: (id: string, chunk: RenderChunk) => void,
+): EditablePages {
+  const { regions } = model;
+  const { pages, prefix, peaks, silhouettes, blocks } = createPages(
+    model,
+    world,
+    geometryRevision,
+    namespace,
+    objects,
+    register,
+  );
+  return {
+    ...pages,
     prepareEdit(target, resolved, updates) {
       const id = target.record.id;
       const patch = model.preparePatch(id, resolved.actualHeight);

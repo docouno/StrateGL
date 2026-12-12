@@ -185,6 +185,7 @@ async function runSimulatedFrames(
   let count = 0;
   let uploads = 0;
   const stats: EngineStats = {
+    pyramid: null,
     backend: 'webgl2',
     state: 'ready',
     error: null,
@@ -279,6 +280,9 @@ async function runSimulatedFrames(
       setHover: vi.fn(),
     },
     setScene(scene) {
+      if (!scene || 'source' in scene) {
+        throw new Error('The benchmark requires a local scene');
+      }
       count = scene.nodes.length + scene.landmarks.length;
       uploads++;
       invalidate();

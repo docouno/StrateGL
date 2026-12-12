@@ -1,0 +1,402 @@
+import { expect, test } from '@playwright/test';
+import type { PyramidSource } from 'strategl/layout';
+import { cleared, delivery, pyramidPage, readState, ready, version } from './pyramid-fixture.js';
+import { runtimePage } from './runtime-fixture.js';
+
+test('rejects invalid source options before reading accents or calling the host', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const proof = await page.evaluate(({ root }) => {
+    const { host, api } = window.runtimeLab;
+    let calls = 0;
+    let iterations = 0;
+    const source: PyramidSource = {
+      root,
+      loadChildren() {
+        calls++;
+        return Promise.resolve(new ArrayBuffer(0));
+      },
+    };
+    const scene = { source, limits: { maxBytes: 2_097_152, maxRecords: 32_768 } };
+    const containerAccents = {
+      [Symbol.iterator]() {
+        iterations++;
+        throw new Error('The caller owns this map');
+      },
+    };
+    const rejected = [
+      { containerAccents },
+      { lod: undefined },
+      { lod: { maxInstances: 0 } },
+      { interaction: { defaultSelection: ['n0'] } },
+      { interaction: { selection: ['n0'] } },
+      { interaction: { defaultHover: 'n0' } },
+      { interaction: { hover: 'n0' } },
+    ].map((extra) => {
+      try {
+        const engine = Reflect.apply(api.mount, null, [
+          host,
+          { scene, lod: { maxInstances: 32_000 }, ...extra },
+        ]) as ReturnType<typeof api.mount>;
+        engine.dispose();
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    return { calls, iterations, rejected };
+  }, delivery());
+  expect(proof).toEqual({ calls: 0, iterations: 0, rejected: Array(7).fill(true) });
+});
+
+test('rejects each stale version and part address, then retries explicitly', async ({ page }) => {
+  await pyramidPage(page);
+  await ready(page);
+  const initial = delivery();
+  const proof = await page.evaluate(async (payload) => {
+    const { engine, api, step, ticks } = window.runtimeLab;
+    const { prepare, calls } = window.pyramidLab;
+    const { root } = payload;
+    const rejected = [
+      () => engine.patchAttribute('n0', 'metric', 0),
+      () => engine.setWorldPack(api.Prisms),
+    ].map((edit) => {
+      try {
+        edit();
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    const versions = Object.keys(root.version).map((field) => ({
+      ...root,
+      version: { ...root.version, [field]: 'x' },
+    }));
+    const failures = [];
+    for (const ref of [...versions, { ...root, partId: root.partId + 1 }]) {
+      engine.setScene(prepare({ ...payload, root: ref }));
+      await ticks(1);
+      const stats = step();
+      failures.push([
+        stats.state,
+        stats.pyramid?.state,
+        stats.pyramid?.error instanceof Error,
+        stats.submittedInstances,
+      ]);
+    }
+    const before = calls.length;
+    for (const limits of [
+      { maxRecords: root.recordCount + 5, maxBytes: 2_097_152 },
+      { maxRecords: 32_768, maxBytes: root.byteLength + 41 },
+    ]) {
+      engine.setScene({ ...prepare(payload), limits });
+      await ticks(1);
+      failures.push([
+        engine.getStats().state,
+        engine.getStats().pyramid?.state,
+        engine.getStats().pyramid?.error instanceof Error,
+        engine.getStats().submittedInstances,
+      ]);
+    }
+    return { rejected, failures, before, after: calls.length };
+  }, initial);
+  expect(proof.rejected).toEqual([true, true]);
+  expect(proof.failures).toEqual(Array(8).fill(['ready', 'error', true, 0]));
+  expect(proof.before).toBe(7);
+  expect(proof.after).toBe(7);
+  expect(await page.evaluate(readState)).toEqual({ ...cleared, status: 'error' });
+  await page.evaluate(() => window.runtimeLab.engine.setScene(window.pyramidLab.scene));
+  await ready(page);
+  expect(await page.evaluate(readState)).toMatchObject({ visible: true, root: 'R' });
+});
+
+test('reports an unsupported root and keeps an empty root selectable', async ({ page }) => {
+  await pyramidPage(page, { maxInstances: 1 });
+  await expect
+    .poll(() => page.evaluate(() => window.runtimeLab.step().pyramid?.state))
+    .toBe('error');
+  expect(await page.evaluate(readState)).toEqual({ ...cleared, status: 'error' });
+  expect(
+    await page.evaluate(() => window.runtimeLab.engine.getStats().requiredInstances),
+  ).toBeGreaterThan(1);
+  const empty = delivery(
+    {
+      containers: [{ id: 'R', parentId: null }],
+      nodes: [],
+      edges: [],
+      landmarks: [],
+    },
+    { ...version, data: '2' },
+  );
+  await page.evaluate((empty) => {
+    const { engine } = window.runtimeLab;
+    engine.setScene(window.pyramidLab.prepare(empty), { lod: { maxInstances: 32_000 } });
+  }, empty);
+  await ready(page);
+  await page.mouse.click(320, 210);
+  expect(await page.evaluate(readState)).toMatchObject({
+    status: 'ready',
+    selection: ['R'],
+    root: 'R',
+    visible: true,
+  });
+});
+
+for (const controlled of [false, true]) {
+  test(
+    'revokes a held press, idle ARIA and captured interaction with controlled=' + controlled,
+    async ({ page }) => {
+      await pyramidPage(page, { controlled });
+      await ready(page);
+      const surface = page.getByRole('application');
+      await surface.press('End');
+      const old = await page.evaluateHandle(
+        ({ controlled }) => {
+          const { engine, step } = window.runtimeLab;
+          const interaction = engine.interaction;
+          if (controlled) {
+            interaction.sync({ selection: ['n0'], hover: 'n0' });
+          } else {
+            interaction.select('n0');
+            interaction.setHover('n0');
+          }
+          step();
+          return interaction;
+        },
+        { controlled },
+      );
+      expect(await page.evaluate(readState)).toMatchObject({
+        focusedId: 'n0',
+        active: 'n0 in A',
+        selection: ['n0'],
+        visible: true,
+      });
+      const top = await page.evaluate(() =>
+        window.runtimeLab.engine.project(4.5, 19.5, 0, { x: 0, y: 0 }),
+      );
+      await page.mouse.move(top.x, top.y);
+      await page.mouse.down();
+      await page.locator('#sentinel').focus();
+      await page.evaluate(() => window.runtimeLab.engine.setScene(null));
+      expect(await page.evaluate(readState)).toEqual({ ...cleared, status: null });
+      await page.evaluate(() => window.runtimeLab.engine.setScene(window.pyramidLab.scene));
+      await ready(page);
+      await page.mouse.up();
+      const attempts = await old.evaluate((stale) => {
+        const sync = stale.sync;
+        return [
+          () => sync({ selection: ['n0'], hover: 'n0' }),
+          () => stale.select('n0'),
+          () => stale.setFocus('n0'),
+        ].map((attempt) => {
+          try {
+            attempt();
+            return false;
+          } catch {
+            return true;
+          }
+        });
+      });
+      expect(attempts).toEqual([true, true, true]);
+      expect(await page.evaluate(readState)).toMatchObject({
+        visible: true,
+        root: 'R',
+        selection: [],
+        focusedId: null,
+        active: null,
+        live: '',
+      });
+      await page.getByRole('application').press('End');
+      await page.keyboard.press('Enter');
+      expect(await page.evaluate(() => window.pyramidLab.selections.at(-1))).toMatchObject({
+        previous: [],
+        next: ['n0'],
+      });
+      expect((await page.evaluate(readState)).selection).toEqual(controlled ? [] : ['n0']);
+    },
+  );
+}
+
+test('ignores a late success and rejection across A → B → A and after dispose', async ({
+  page,
+}) => {
+  await pyramidPage(page);
+  await ready(page);
+  const proof = await page.evaluate(async ({ bytes, root }) => {
+    const { engine, ticks, step, trace } = window.runtimeLab;
+    const { scene, states } = window.pyramidLab;
+    const signals: AbortSignal[] = [];
+    const replies: { resolve(value: ArrayBuffer): void; reject(reason: Error): void }[] = [];
+    const source: PyramidSource = {
+      root,
+      loadChildren(_, signal) {
+        signals.push(signal);
+        return new Promise((resolve, reject) => {
+          replies.push({ resolve, reject });
+        });
+      },
+    };
+    const a = { ...scene, source };
+    const b = {
+      ...scene,
+      source: { ...source, root: { ...root, version: { ...root.version, source: 'b' } } },
+    };
+    engine.setScene(a);
+    engine.setScene(b);
+    engine.setScene(a);
+    replies[2]!.resolve(Uint8Array.from(bytes).buffer);
+    await ticks(1);
+    step();
+    function observe() {
+      return {
+        version: engine.interaction.getTarget('n0'),
+        states: [...states],
+        stats: engine.getStats(),
+        calls: [trace.requests, trace.draws, trace.writes.length],
+      };
+    }
+    const before = observe();
+    replies[1]!.reject(new Error('Ignored by the revoked supplier'));
+    replies[0]!.resolve(Uint8Array.from(bytes).buffer);
+    await ticks(2);
+    step();
+    const late = observe();
+    engine.setScene(a);
+    engine.dispose();
+    const ended = observe();
+    replies[3]!.resolve(Uint8Array.from(bytes).buffer);
+    await ticks(2);
+    step();
+    return { before, late, ended, disposed: observe(), aborted: signals.map((s) => s.aborted) };
+  }, delivery());
+  expect(proof.before.version).toMatchObject({ id: 'n0', version });
+  expect(proof.late).toEqual(proof.before);
+  expect(proof.disposed).toEqual(proof.ended);
+  expect(proof.aborted).toEqual([true, true, true, true]);
+});
+
+test('gives a nested installation from abort priority over the outer request', async ({ page }) => {
+  await pyramidPage(page);
+  await ready(page);
+  await page.evaluate(
+    (next) => {
+      const { engine } = window.runtimeLab;
+      const { scene, prepare } = window.pyramidLab;
+      const source: PyramidSource = {
+        root: scene.source.root,
+        loadChildren(_, signal) {
+          signal.addEventListener('abort', () => engine.setScene(prepare(next)), { once: true });
+          return new Promise(() => {});
+        },
+      };
+      engine.setScene({ ...scene, source });
+      engine.setScene(scene);
+    },
+    delivery(undefined, { ...version, source: 'b' }),
+  );
+  await ready(page);
+  expect(
+    await page.evaluate(() => window.runtimeLab.engine.interaction.getTarget('n0')),
+  ).toMatchObject({
+    version: { ...version, source: 'b' },
+  });
+  expect(await page.evaluate(() => window.pyramidLab.calls.length)).toBe(2);
+});
+
+for (const event of ['onFrame', 'describeTarget'] as const) {
+  test('stops presentation when ' + event + ' revokes the source', async ({ page }) => {
+    await pyramidPage(page);
+    await ready(page);
+    await page.getByRole('application').focus();
+    await page.evaluate((event) => {
+      const { engine, step } = window.runtimeLab;
+      const field = event === 'onFrame' ? 'onFrame' : 'onDescribe';
+      window.pyramidLab[field] = () => {
+        delete window.pyramidLab[field];
+        engine.setScene(null);
+      };
+      engine.interaction.setFocus('n0');
+      step();
+    }, event);
+    expect(await page.evaluate(readState)).toEqual({ ...cleared, status: null });
+  });
+}
+
+test('restores only the current map and keeps a revoked surface empty during context loss', async ({
+  page,
+}) => {
+  await pyramidPage(page);
+  await ready(page);
+  const lose = await page.evaluateHandle(() => {
+    const { canvas, gl } = window.runtimeLab;
+    const ext = gl.getExtension('WEBGL_lose_context')!;
+    return async (lost: boolean) => {
+      const event = lost ? 'webglcontextlost' : 'webglcontextrestored';
+      const done = new Promise((resolve) =>
+        canvas.addEventListener(event, resolve, { once: true }),
+      );
+      if (lost) {
+        ext.loseContext();
+      } else {
+        ext.restoreContext();
+      }
+      await done;
+    };
+  });
+  await lose.evaluate((toggle) => toggle(true));
+  await page.evaluate(
+    (next) => {
+      window.runtimeLab.engine.setScene(window.pyramidLab.prepare(next));
+    },
+    delivery(undefined, { ...version, source: 'b' }),
+  );
+  expect(await page.evaluate(readState)).toEqual({ ...cleared, status: 'loading' });
+  await lose.evaluate((toggle) => toggle(false));
+  await ready(page);
+  expect(
+    await page.evaluate(() => window.runtimeLab.engine.interaction.getTarget('n0')),
+  ).toMatchObject({
+    version: { ...version, source: 'b' },
+  });
+  await lose.evaluate((toggle) => toggle(true));
+  await page.evaluate(() => window.runtimeLab.engine.setScene(null));
+  expect(await page.evaluate(readState)).toEqual({ ...cleared, status: null });
+  await lose.evaluate((toggle) => toggle(false));
+  await expect.poll(() => page.evaluate(() => window.runtimeLab.step().state)).toBe('ready');
+  expect(await page.evaluate(readState)).toEqual({ ...cleared, status: null });
+  expect(await page.evaluate(() => window.pyramidLab.calls.length)).toBe(2);
+});
+
+test('waits for a visible surface and cancels an already delivered replacement', async ({
+  page,
+}) => {
+  await pyramidPage(page);
+  await ready(page);
+  await page.evaluate(async () => {
+    const { host, ticks, engine, step } = window.runtimeLab;
+    host.style.width = '0px';
+    await ticks(2);
+    engine.setScene(window.pyramidLab.scene);
+    await ticks(2);
+    step();
+  });
+  expect(await page.evaluate(readState)).toEqual({ ...cleared, status: 'loading' });
+  await page.evaluate(() => {
+    window.runtimeLab.engine.setScene(null);
+    window.runtimeLab.host.style.width = '640px';
+  });
+  await page.evaluate(async () => {
+    await window.runtimeLab.ticks(2);
+    window.runtimeLab.step();
+  });
+  expect(await page.evaluate(readState)).toEqual({ ...cleared, status: null });
+  expect(await page.evaluate(() => window.pyramidLab.states)).toEqual([
+    'loading',
+    'ready',
+    'loading',
+  ]);
+  await page.evaluate(() => window.runtimeLab.engine.setScene(window.pyramidLab.scene));
+  await ready(page);
+  expect(await page.evaluate(() => window.pyramidLab.calls.length)).toBe(3);
+});

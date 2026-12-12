@@ -1,7 +1,7 @@
 import type { TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
-import type { SummaryModel, SummaryRegion } from '../layout/summary.js';
+import type { SummaryTree, SummaryRegion } from '../layout/summary.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { contains, intersects, reserveMargin, visibleContent, visibleRank } from './visibility.js';
 
@@ -93,6 +93,12 @@ export function visibleExtent(
       } else if (child.children.length) {
         i++;
         continue;
+      } else if (!child.rows.length && child.kind === 'direct' && child.peak) {
+        // A visible promoted object witnesses a slot pitch in a partially
+        // loaded direct branch. A group alone cannot prove a primary's size.
+        if (visibleContent(index, camera, child.peak.rank, margin)) {
+          best = SLOT_PITCH;
+        }
       } else {
         for (const rank of child.rows) {
           if (visibleContent(index, camera, rank, margin)) {
@@ -105,6 +111,21 @@ export function visibleExtent(
     i = child.end;
   }
   return best;
+}
+
+/** A witness for one branch can open a whole cut. Include every intersecting
+ * sibling even if its own descendants aren't available to measure. */
+export function partVisible(
+  index: TargetIndex,
+  regions: readonly SummaryRegion[],
+  i: number,
+  camera: CameraView,
+  margin = 0,
+): boolean {
+  const part = regions[i]!;
+  return part.kind === 'primary' || index.storage === 'pyramid'
+    ? intersects(camera, part.bounds, margin)
+    : visibleExtent(index, regions, i, camera, margin) > 0;
 }
 
 function distance(camera: CameraView, part: SummaryRegion): number {
@@ -128,7 +149,7 @@ function byKey(a: SummaryRegion, b: SummaryRegion): number {
 // budget change temporarily prevents reaching the chosen terminal part.
 function focusRegion(
   index: TargetIndex,
-  model: SummaryModel,
+  model: SummaryTree,
   camera: ViewportCamera,
   focus: Focus,
   previous?: Selection,
@@ -271,8 +292,9 @@ export interface Selector {
   ): Selection;
 }
 
-export function createSelector(index: TargetIndex, model: SummaryModel): Selector {
+export function createSelector(index: TargetIndex, model: SummaryTree): Selector {
   const { root, regions } = model;
+  const precomputed = index.storage === 'pyramid';
   const size = regions.length;
   const a = buffer(size);
   const b = buffer(size);
@@ -316,15 +338,8 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
     let order = 0;
     let rejected = 0;
 
-    function inView(i: number, border: number): boolean {
-      const part = regions[i]!;
-      return part.kind === 'primary'
-        ? intersects(camera, part.bounds, border)
-        : visibleExtent(index, regions, i, camera, border) > 0;
-    }
-
     function inBand(i: number): boolean {
-      return inView(i, margin);
+      return partVisible(index, regions, i, camera, margin);
     }
 
     // Only the focus outline can depend on the rest of the candidate. Keep
@@ -332,6 +347,10 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
     function offer(i: number): void {
       const part = regions[i]!;
       const full = level[i] === COARSE;
+      // The root response contains exactly one complete replacement.
+      if (precomputed && (i !== root || full)) {
+        return;
+      }
       const retained = full ? previous?.fullOrder[i] : previous?.openOrder[i];
       const threshold = full ? (retained ? 8 : 10) : summaryThreshold(retained);
       if (!full && !reaches(camera.cellPitchCss(part.extent), threshold)) {
@@ -354,12 +373,12 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
       let withBand = bandCost[i] - wide;
       for (const j of part.children) {
         result.visited++;
-        visible[j] = Number(inView(j, 0));
+        visible[j] = Number(partVisible(index, regions, j, camera));
         if (visible[j]) {
           localCost[j] = prices.cost(j, SUMMARY, false);
           change += localCost[j];
         }
-        if (visible[j] || inView(j, margin)) {
+        if (visible[j] || inBand(j)) {
           bandCost[j] = prices.cost(j, SUMMARY, true);
           withBand += bandCost[j];
         }

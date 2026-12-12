@@ -53,7 +53,9 @@ function multiFootprint(): PlacedScene {
   };
 }
 
-export function buildPreset(scene: ScenePreset): PlacedScene {
+type LocalPreset = Exclude<ScenePreset, 'precomputed'>;
+
+export function buildPreset(scene: LocalPreset): PlacedScene {
   const preset = lodPresets[scene];
   if (preset) {
     return layoutGraph(preset.graph()).scene;
@@ -97,7 +99,7 @@ export function buildPreset(scene: ScenePreset): PlacedScene {
   });
 }
 
-export function preparePreset(scene: ScenePreset) {
+export function preparePreset(scene: LocalPreset) {
   const placed = buildPreset(scene);
   const preset = lodPresets[scene];
   const options: SceneOptions = preset ? { lod: { maxInstances: preset.maxInstances } } : {};

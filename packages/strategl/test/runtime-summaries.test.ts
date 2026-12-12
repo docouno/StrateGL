@@ -380,8 +380,8 @@ it('keeps depth local to each volume page while allowing a taller peak after a p
   expect(root.bounds.maxHeightZ).toBe(2 ** 30);
   const top = (id: string) => pages.get(id)!.volumes![0]!.bounds!.maxHeightZ;
   expect(detail[0]!.map((page) => top(page.plan))).toEqual([0, 0]);
-  for (const level of ['coarse', 'full'] as const) {
-    expect(detail[0]!.map((page) => top(page[level]))).toEqual([
+  for (const full of [false, true]) {
+    expect(detail[0]!.map((page) => top(full ? page.full!.volume : page.coarse))).toEqual([
       expect.closeTo(3),
       expect.closeTo(4),
     ]);

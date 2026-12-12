@@ -6,7 +6,8 @@ import {
   type SummaryChange,
   type SummaryRegion,
 } from '../layout/summary.js';
-import { SUMMARY_TILE_SIZE } from '../layout/summary-tree.js';
+import { SUMMARY_TILE_SIZE } from '../layout/summary-partition.js';
+import { FAR_GRID_SIDE } from '../layout/summary-grid.js';
 import type { RenderChunk, VolumeTemplate } from '../render/backend.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { boxTemplate } from '../world/geometry.js';
@@ -56,28 +57,45 @@ function runSize(runs: Float64Array, i: number): number {
 }
 
 // A page groups neighboring cells. Heights and colors are still per cell.
-// Only the run containing the promoted object can need extra singleton slots.
 function encodeBlocks(
   id: string,
   cells: readonly SummaryCell[],
   material: string,
   mode: ViewMode,
   promotable: boolean,
+  mutable: boolean,
 ): Batch[] {
   const plan = mode === 'plan';
   const counts = new Uint32Array(MAX_COPIES + 1);
   let largest = 1;
-  for (const { runs } of cells) {
+  let farSlots = 0;
+  for (const { runs, far, peakOffset } of cells) {
+    if (far && mutable) {
+      farSlots++;
+      continue;
+    }
+    let row = 0;
     for (let i = 0; i < runs.length; i += RUN_STRIDE) {
       const size = runSize(runs, i);
       for (let n = runs[i + 5]!; n > 0; n -= size) {
         const copies = Math.min(n, size);
-        counts[copies] = counts[copies]! + 1;
+        if (!mutable && !plan && row <= peakOffset && peakOffset < row + copies) {
+          counts[1] = counts[1]! + copies - 1;
+        } else {
+          counts[copies] = counts[copies]! + 1;
+        }
+        row += copies;
         largest = Math.max(largest, copies);
       }
     }
   }
-  if (!plan && promotable) {
+  if (farSlots) {
+    // Only one rectangular winner can cut holes. Within one cell it adds
+    // at most three pieces. A single row/column adds one per cell plus two
+    // end pieces. Across multiple rows and columns only the four corners
+    // can split. A patch never changes the capacity or the culling bounds.
+    counts[1] = counts[1]! + farSlots + Math.min(3 * farSlots, FAR_GRID_SIDE + 2);
+  } else if (mutable && !plan && promotable) {
     counts[1] = counts[1]! + largest - 1;
   }
   const batches: Batch[] = [];
@@ -145,15 +163,18 @@ interface Group {
 
 // Group by support identity, never by the current height or elected peak.
 // A shared tile can occur only on a single path through the pyramid.
-function groupTiles(regions: readonly SummaryRegion[]): Group[] {
+function groupTiles(regions: readonly SummaryRegion[], mutable: boolean): Group[] {
   const matching = new Map<Float64Array, Group[]>();
   const groups: Group[] = [];
   for (const [region, { cells }] of regions.entries()) {
     const tiles = new Map<string, number[]>();
     for (const [index, cell] of cells.entries()) {
-      if (cell.count) {
-        const key =
-          Math.floor(cell.v / SUMMARY_TILE_SIZE) + ':' + Math.floor(cell.u / SUMMARY_TILE_SIZE);
+      if (mutable ? cell.far || cell.count : cell.blockCount) {
+        // A far cell can cover many physical tiles. Batch its short, ordered
+        // runs instead of creating one draw call per occupied cell.
+        const key = cell.far
+          ? 'far:' + Math.floor(index / 64)
+          : Math.floor(cell.v / SUMMARY_TILE_SIZE) + ':' + Math.floor(cell.u / SUMMARY_TILE_SIZE);
         const indices = tiles.get(key);
         if (indices) {
           indices.push(index);
@@ -198,6 +219,7 @@ export function prepareBlocks(
   geometryRevision: number,
   prefix: string,
   register: (id: string, chunk: RenderChunk) => void,
+  mutable: boolean,
 ): BlockPages {
   const pages = regions.map((): BlockPage[] => []);
   const byCell = regions.map((): Binding[] => []);
@@ -220,7 +242,7 @@ export function prepareBlocks(
     };
     function create(mode: ViewMode): readonly Batch[] {
       const id = prefix + 'block:' + serial++;
-      const batches = encodeBlocks(id, cells, material, mode, promotable);
+      const batches = encodeBlocks(id, cells, material, mode, promotable, mutable);
       register(id, {
         originU: u,
         originV: v,
@@ -246,7 +268,7 @@ export function prepareBlocks(
     };
   }
 
-  for (const { cells, placements } of groupTiles(regions)) {
+  for (const { cells, placements } of groupTiles(regions, mutable)) {
     const region = regions[placements[0]!.region]!;
     // The full tile and the tile minus its winner cover every ancestor.
     // Equal populations on one path always elect the same winner.
@@ -301,7 +323,7 @@ export function prepareBlocks(
             continue;
           }
           touched.add(id);
-          const batches = encodeBlocks(id, next, material, mode, tile === binding.promoted);
+          const batches = encodeBlocks(id, next, material, mode, tile === binding.promoted, true);
           for (const [i, batch] of batches.entries()) {
             diffPage(
               updates,

@@ -8,7 +8,7 @@ import {
   type InteractionController,
   type ViewportNavigationHandle,
 } from 'strategl';
-import type { SceneSnapshot } from 'strategl/layout';
+import type { PyramidRef, PyramidSource, SceneSnapshot } from 'strategl/layout';
 
 const camera = createViewportCamera();
 const nav: ViewportNavigationHandle = attachViewportNavigation(
@@ -77,3 +77,40 @@ engine.setPreviews([
 engine.dispose();
 // @ts-expect-error The runtime mount target must be an HTML element.
 mount({}, { scene });
+
+declare const root: PyramidRef;
+const source: PyramidSource = {
+  root,
+  async loadChildren(ref, signal) {
+    const abort: AbortSignal = signal;
+    const response = await fetch('/parts/' + ref.partId, { signal: abort });
+    return response.arrayBuffer();
+  },
+};
+const map = { source, limits: { maxBytes: 2_097_152, maxRecords: 32_768 } };
+const lod = { maxInstances: 32_000 };
+const explorer = mount(document.createElement('div'), {
+  scene: map,
+  lod,
+  onPyramidStateChange(status) {
+    const state: 'loading' | 'ready' | 'error' = status.state;
+    const error: Error | null = status.error;
+    void [state, error];
+  },
+});
+explorer.setScene(null);
+explorer.setScene(map, { lod });
+const target = explorer.interaction.getTarget('peak');
+if (target?.storage === 'pyramid' && target.kind !== 'container') {
+  const row: number = target.address.row;
+  void [row, target.fragmentId, target.version.access];
+  // @ts-expect-error A pyramid address does not borrow a chunk from a snapshot.
+  void target.address.chunk;
+}
+// @ts-expect-error Opening a map requires an explicit budget.
+mount(document.createElement('div'), { scene: map });
+// @ts-expect-error An external accent map requires a full snapshot.
+mount(document.createElement('div'), { scene: map, lod, containerAccents: new Map() });
+// @ts-expect-error A source installation cannot supply external container colors.
+explorer.setScene(map, { lod, containerAccents: new Map() });
+explorer.dispose();

@@ -2,7 +2,7 @@ import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
 import type { Point } from '../layout/model.js';
-import type { SummaryModel } from '../layout/summary.js';
+import type { SummaryTree } from '../layout/summary.js';
 import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
@@ -116,6 +116,23 @@ export function groundBounds(
   fragment: PackedFragment,
 ): Bounds {
   return { ...groundRects(snapshot.origin, chunk, fragment).clip, minZ: 0, maxHeightZ: 0 };
+}
+
+/** A loaded primary owns one field and four edges, independent of its slot count. */
+export function primaryGround(fragment: PackedFragment, width: number): RenderChunk {
+  const { u, v, spanU, spanV } = fragment;
+  const rect = { minU: u, minV: v, maxU: u + spanU, maxV: v + spanV };
+  const perimeter: number[] = [];
+  appendPerimeter(perimeter, new Float64Array([u, v]), rect, rect);
+  return {
+    originU: u,
+    originV: v,
+    geometryRevision: 0,
+    ground: [{ rectangles: new Float32Array([0, 0, spanU, spanV]), color: 'field' }],
+    polylines: [
+      { segments: new Float64Array(perimeter), color: 'outline', width, widthUnit: 'css' },
+    ],
+  };
 }
 
 export function appendFragmentPerimeter(
@@ -234,7 +251,7 @@ function sameRows(a: Float32Array | Float64Array, b: ArrayLike<number>): boolean
 /** Region fields remain visible while their descendants switch with the detail pages. */
 export function groundRanges(
   chunk: Chunk,
-  model: SummaryModel | undefined,
+  model: SummaryTree | undefined,
 ): Array<{ region: number; rows: number[] | undefined }> {
   if (!model) {
     return [{ region: -1, rows: undefined }];

@@ -9,6 +9,7 @@ function setup() {
   const host = document.createElement('div');
   const monitor = new PerfMonitor();
   const stats: EngineStats = {
+    pyramid: null,
     backend: 'webgl2',
     state: 'ready',
     error: null,

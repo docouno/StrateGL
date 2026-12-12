@@ -5,7 +5,7 @@ import {
   createInteractionControllerWithLifetime,
   type FocusChangeEvent,
   type HoverChangeEvent,
-  type InteractionController,
+  type ActiveController,
 } from '../src/interaction/controller.js';
 import {
   buildFocusTraversal,
@@ -20,11 +20,14 @@ import {
   getControllerTargetIndex,
   type TargetView,
 } from '../src/interaction/target-index.js';
-import { layoutGraph, packScene } from '../src/layout.js';
+import { compileWorldPack, Prisms } from '../src/index.js';
+import { buildLayoutPyramid, layoutGraph, openPyramidPart, packScene } from '../src/layout.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { buildOverviewIndex } from '../src/layout/overview-index.js';
 import { buildSummaries } from '../src/layout/summary.js';
+import { createHighlights } from '../src/runtime/highlights.js';
 import { createRegionView } from '../src/runtime/region-view.js';
+import { preparePyramidScene } from '../src/runtime/scene.js';
 import { summaryGraph } from './summary-fixture.js';
 
 function snapshot(landmark = false) {
@@ -42,6 +45,9 @@ const camera = {
 };
 
 function overview(index: TargetIndex) {
+  if (index.storage !== 'snapshot') {
+    throw new Error('Expected resident fixture');
+  }
   const snapshot = index.snapshot;
   const model = buildSummaries(
     snapshot,
@@ -49,7 +55,7 @@ function overview(index: TargetIndex) {
   );
   return {
     model,
-    index: buildOverviewIndex(model.regions, snapshot.geometryRevision),
+    index: buildOverviewIndex(model.regions),
     silhouettes: [],
   };
 }
@@ -124,14 +130,14 @@ it('indexes only the presented rows when many parts of one leaf show different p
   expect(step(buildFocusTraversal(index))).toEqual(sorted.filter((id) => ids.includes(id)));
 });
 
-function hit(controller: InteractionController, id: string) {
+function hit(controller: ActiveController, id: string) {
   const target = controller.getTarget(id);
-  if (target?.kind !== 'node') {
+  if (target?.kind !== 'node' || target.storage !== 'snapshot') {
     throw new Error('Expected a node');
   }
   return {
     ...target,
-    geometryRevision: controller.snapshot.geometryRevision,
+    geometryRevision: controller.snapshot!.geometryRevision,
     worldPoint: { u: target.bounds.minU, v: target.bounds.minV, z: 0 },
   };
 }
@@ -395,8 +401,9 @@ it.each([true, false])(
 
     show(closed);
     controller.applyClickHit({
+      storage: 'snapshot',
       kind: 'background',
-      geometryRevision: controller.snapshot.geometryRevision,
+      geometryRevision: controller.snapshot!.geometryRevision,
       worldPoint: { u: 0, v: 0, z: 0 },
     });
     expect(awaitingFocus(controller)).toBe(false);
@@ -446,15 +453,16 @@ it.each([true, false])(
           break;
         case 'background':
           controller.applyClickHit({
+            storage: 'snapshot',
             kind: 'background',
-            geometryRevision: controller.snapshot.geometryRevision,
+            geometryRevision: controller.snapshot!.geometryRevision,
             worldPoint: { u: 0, v: 0, z: 0 },
           });
           break;
         case 'scene':
         case 'disable':
           presentation.reset(true);
-          controller.setScene(action === 'scene' ? snapshot() : controller.snapshot);
+          controller.setScene(action === 'scene' ? snapshot() : controller.snapshot!);
           expect(() => controller.setFocus('A')).toThrow(RangeError);
           break;
       }
@@ -595,3 +603,183 @@ it.each(['hover', 'sync'])(
     expect(controller.hoveredId).toBe(source === 'sync' ? 'n12' : 'n3');
   },
 );
+
+function pyramidFixture(graph = summaryGraph(), controlled = false) {
+  const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+  const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+  let root!: ArrayBuffer;
+  const ref = buildLayoutPyramid(graph, { limits, version }, (_, buffer) => {
+    root = buffer;
+  });
+  const part = openPyramidPart(root, { kind: 'root', ref }, limits);
+  const scene = preparePyramidScene(part, compileWorldPack(Prisms), 'test', {
+    maxInstances: 32_000,
+  });
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot: scene.snapshot, ...(controlled && { selection: [], hover: null }) },
+    () => true,
+  );
+  const index = getControllerTargetIndex(controller)!;
+  function show(expanded: boolean) {
+    const level = new Uint8Array(1 + part.children.length);
+    level[0] = expanded ? (part.children.length ? OPEN : COARSE) : SUMMARY;
+    if (expanded) {
+      level.fill(SUMMARY, 1);
+    }
+    const active = expanded ? Array.from(level.keys()) : [0];
+    const view = createRegionView(index, scene.overview).prepare(camera, {
+      level,
+      active,
+      requiredInstances: null,
+    });
+    presentation.prepare(view.targets);
+    presentation.commit();
+    presentation.flush();
+    return view;
+  }
+  return { scene, part, controller, presentation, index, show };
+}
+
+it('keeps logical peak ownership distinct from its accessible parent in a compact part', () => {
+  const { controller, index, part, show } = pyramidFixture();
+  const open = show(true);
+  const { version, partId } = part.ref;
+  expect(index.slots.size).toBe(5);
+  expect(index.entityRows).toHaveLength(2);
+  expect(open.detailChunks).toHaveLength(2);
+  for (const id of ['A1', 'A2', 'n1', 'n9']) {
+    expect(controller.getTarget(id)).toBeNull();
+    expect(() => controller.select(id)).toThrow('Unknown interaction target');
+  }
+  const tower = controller.getTarget('n0')!;
+  const row = part.children.findIndex((child) => child.summary.id === 'A');
+  expect(tower).toMatchObject({
+    storage: 'pyramid',
+    version,
+    partId,
+    kind: 'node',
+    id: 'n0',
+    containerId: 'A1',
+    fragmentId: 'p:A1',
+    address: { version, partId, row, kind: 'nodes' },
+  });
+  expect(tower).not.toHaveProperty('fragmentIndex');
+  if (tower.storage !== 'pyramid' || tower.kind !== 'node') {
+    throw new Error('Expected peak');
+  }
+  expect(Object.isFrozen(tower.address)).toBe(true);
+  expect(Object.isFrozen(tower.version)).toBe(true);
+  const hit = { ...tower, worldPoint: { u: 4.5, v: 19.5, z: 0 } };
+  controller.applyClickHit(hit);
+  controller.setFocus('n0');
+  expect(controller.getHighlights()).toMatchObject([
+    {
+      storage: 'pyramid',
+      version,
+      partId,
+      fragmentId: 'p:A1',
+      address: tower.address,
+      roles: ['selected', 'focused'],
+    },
+  ]);
+  const table = buildFocusTraversal(index);
+  expect(step(table)).toEqual(['R', 'B', 'n12', 'A', 'n0']);
+  expect(table.info('n0', true)).toEqual(focusTargetInfo(index, tower, true));
+  expect(table.info('n0', true)).toMatchObject({ containerId: 'A', fragmentId: 'p:A', level: 3 });
+  for (const wrong of [
+    { ...hit, partId: partId + 1 },
+    { ...hit, version: { ...version, access: 'revoked' } },
+    { ...hit, address: { ...hit.address, row: row + 1 } },
+    { ...hit, address: { ...hit.address, version: { ...version, source: 'other' } } },
+    { ...hit, containerId: 'A', fragmentId: 'p:A' },
+  ]) {
+    expect(() => controller.applyHoverHit(wrong)).toThrow(RangeError);
+  }
+  expect(controller.hoveredId).toBeNull();
+  controller.setFocus('n12');
+  show(false);
+  expect(controller.focusedId).toBe('R');
+  expect(controller.selection).toEqual(['n0']);
+  expect(step(buildFocusTraversal(index))).toEqual(['R', 'n0']);
+  expect(buildFocusTraversal(index).info('n0', true)).toMatchObject({ containerId: 'R', level: 2 });
+  expect(() => controller.setHover('n12')).toThrow('not visible');
+  show(true);
+  expect(controller.focusedId).toBe('n12');
+});
+
+it('addresses exact rows in terminal order and limits controlled writes to delivered IDs', () => {
+  const graph = {
+    containers: [{ id: 'r', parentId: null }],
+    nodes: Array.from({ length: 10 }, (_, i) => ({ id: 'n' + i, containerId: 'r' })),
+    landmarks: [{ id: 'tower', kind: 'marker', containerId: 'r', heightEnvelope: 3 }],
+    edges: [],
+  };
+  const { controller, index, part, show, scene } = pyramidFixture(graph, true);
+  const view = show(true);
+  const expected = ['r', ...part.objects.map((object) => object.id)];
+  expect(step(buildFocusTraversal(index))).toEqual(expected);
+  for (const [row, { id, landmarkKind }] of part.objects.entries()) {
+    expect(controller.getTarget(id)).toMatchObject({
+      storage: 'pyramid',
+      kind: landmarkKind ? 'landmark' : 'node',
+      address: { row, kind: landmarkKind ? 'landmarks' : 'nodes' },
+    });
+  }
+  const shifted = part.objects.find(({ rank }, i) => rank !== i)!;
+  const backend = { setChunk: vi.fn(), setOverlay: vi.fn() };
+  const highlights = createHighlights(backend, scene.snapshot, scene.world, 'object/', {}, true);
+  controller.sync({ selection: [shifted.id] });
+  highlights.sync(controller.getHighlights());
+  const pages: string[] = [];
+  expect(highlights.appendLod(view, 'isometric', () => [], 'mandatory', pages, 0)).toBe(1);
+  expect(backend.setChunk).toHaveBeenCalledTimes(2);
+  expect(backend.setChunk).toHaveBeenCalledWith(pages[0], {
+    originU: shifted.u,
+    originV: shifted.v,
+    geometryRevision: 0,
+  });
+  highlights.dispose();
+  controller.sync({ selection: ['n3'], hover: 'n2' });
+  show(false);
+  expect(() => controller.sync({ hover: 'n2' })).toThrow('not visible');
+  expect(() => controller.sync({ selection: ['hidden'] })).toThrow('Unknown interaction target');
+  expect(controller.selection).toEqual(['n3']);
+  controller.sync({ selection: [], hover: null });
+  expect(controller.getHighlights()).toHaveLength(0);
+});
+
+it('retains and releases a ground contour without any object chunks', () => {
+  const { controller, scene, show } = pyramidFixture({
+    containers: [{ id: 'empty', parentId: null }],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  });
+  const view = show(false);
+  expect(scene.snapshot.chunks).toHaveLength(0);
+  const backend = { setChunk: vi.fn(), setOverlay: vi.fn() };
+  const highlights = createHighlights(backend, scene.snapshot, scene.world, 'ground/', {}, true);
+  controller.setFocus('empty');
+  highlights.sync(controller.getHighlights());
+  const field = scene.lod.ground[0]![0]!;
+  for (const mode of ['plan', 'isometric'] as const) {
+    const pages: string[] = [];
+    expect(highlights.appendLod(view, mode, () => [field], 'mandatory', pages, 0)).toBe(1);
+    expect(pages).toEqual(['ground/0']);
+  }
+  expect(backend.setChunk).toHaveBeenCalledOnce();
+  expect(backend.setChunk).toHaveBeenCalledWith('ground/0', {
+    originU: field.originU,
+    originV: field.originV,
+    geometryRevision: 0,
+  });
+  expect(backend.setOverlay).toHaveBeenCalledOnce();
+  expect(backend.setOverlay).toHaveBeenCalledWith(
+    'ground/0',
+    expect.objectContaining({
+      polylines: [expect.objectContaining({ segments: field.perimeter })],
+    }),
+  );
+  highlights.dispose();
+  expect(backend.setChunk).toHaveBeenLastCalledWith('ground/0', null);
+});

@@ -1,8 +1,8 @@
 import type { TargetIndex } from '../interaction/target-index.js';
 import { HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
-import type { SummaryModel } from '../layout/summary.js';
+import type { SummaryTree } from '../layout/summary.js';
 import type { CameraView } from '../viewport/camera.js';
-import { visibleExtent, type Selection } from './selector.js';
+import { partVisible, visibleExtent, type Selection } from './selector.js';
 import { intersects } from './visibility.js';
 
 const DURATION = 180;
@@ -33,7 +33,7 @@ function buffer(size: number): CutBuffer {
 // visible child follows the selector, or gets a summary under a closed goal.
 function refresh(
   index: TargetIndex,
-  model: SummaryModel,
+  model: SummaryTree,
   camera: CameraView,
   old: Cut,
   goal: Cut,
@@ -61,14 +61,15 @@ function refresh(
     }
     const primary = part.kind === 'primary';
     if (
-      (primary ? state !== SUMMARY && desired <= SUMMARY : !desired) &&
+      primary &&
+      state !== SUMMARY &&
+      desired <= SUMMARY &&
       !visibleExtent(index, regions, i, camera)
     ) {
-      if (!primary) {
-        i = part.end;
-        continue;
-      }
       state = SUMMARY;
+    } else if (!primary && !desired && !partVisible(index, regions, i, camera)) {
+      i = part.end;
+      continue;
     }
     level[i] = state;
     active.push(i);
@@ -114,7 +115,7 @@ interface DetailTransition {
 
 /** Only the last submitted pair advances time. The selector owns the goal
  * until the next successful draw, including while a third cut is pending. */
-export function createDetailTransition(index: TargetIndex, model: SummaryModel): DetailTransition {
+export function createDetailTransition(index: TargetIndex, model: SummaryTree): DetailTransition {
   let buffers: [Pair, Pair] | undefined;
   let shown: Pair | undefined;
   let settled: Cut | undefined;

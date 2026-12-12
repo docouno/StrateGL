@@ -72,7 +72,7 @@ export function contains(camera: CameraView, bounds: Bounds, marginCss = 0): boo
 
 export function rowVisible(
   camera: CameraView,
-  chunk: Chunk,
+  chunk: Pick<Chunk, 'origin'>,
   columns: ObjectColumns,
   row: number,
   marginCss = 0,

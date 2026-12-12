@@ -18,3 +18,6 @@ export {
   type AttributePatch,
   type SnapshotHandle,
 } from './layout/handle.js';
+export type * from './layout/pyramid.js';
+export { buildLayoutPyramid } from './layout/build-pyramid.js';
+export { openPyramidPart } from './layout/pyramid-codec.js';

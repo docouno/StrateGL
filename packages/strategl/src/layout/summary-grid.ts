@@ -1,30 +1,73 @@
 import { check } from '../guards.js';
 import type { Box } from './graph.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
+import { buildFarGrid, editFarGrid } from './summary-far.js';
+import { MAX_ROWS } from './summary-partition.js';
 import type { SummaryPeak } from './summary.js';
 
 const WIDTH = 8;
+export const FAR_GRID_SIDE = 16;
 export const RUN_STRIDE = 6;
 
 export interface SummaryCell extends Readonly<Box> {
-  /** World bounds include the whole support of every member of this group. */
+  /** Far cells already exclude the exact peak from their clipped supports. */
+  readonly far: boolean;
+  /** Conservative world bounds for all supports including after peak changes. */
   readonly bounds: Bounds;
   readonly occupiedArea: number;
   readonly density: number;
   readonly count: number;
   readonly heightSum: number;
   readonly meanHeight: number;
-  /** [u, v, spanU, spanV, stepU, copies], relative to the region origin. */
+  /** Actual maximum height among centers in this cell, zero if none. */
+  readonly maxHeight: number;
+  /** [u, v, spanU, spanV, stepU, copies], relative to the primary origin. */
   readonly runs: Float64Array<ArrayBuffer>;
+  /** Non-peak votes for the block. Far cells with no such center use intersections. */
   readonly blockCount: number;
   readonly blockHeight: number;
-  /** Expanded ordinal omitted in isometric view. -1 if the peak is elsewhere. */
+  /** Near run ordinal omitted in isometric view. -1 if no omission is needed. */
   readonly peakOffset: number;
 }
 
-/** Kept only in the resident model. */
+export type SummaryItem = Pick<SummaryPeak, 'id' | 'height' | 'heightEnvelope' | keyof Box>;
+
 export interface GridMember {
-  peak: SummaryPeak;
+  peak: SummaryItem;
+  /** Stable member order shared by all ancestor grids. */
+  order: number;
+}
+
+export interface CellEdit {
+  readonly cells: number[];
+  readonly nextCells: SummaryCell[];
+  readonly visited: number;
+  readonly commit?: () => void;
+}
+
+export function gridFor(
+  fragment: PackedFragment,
+  bounds: Bounds,
+  count: number,
+  exact: boolean,
+): Box & { step: number; far: boolean } {
+  const u = bounds.minU - fragment.u;
+  const v = bounds.minV - fragment.v;
+  const spanU = bounds.maxU - bounds.minU;
+  const spanV = bounds.maxV - bounds.minV;
+  const columns = Math.ceil((u + spanU) / WIDTH) - Math.floor(u / WIDTH);
+  const rows = Math.ceil((v + spanV) / WIDTH) - Math.floor(v / WIDTH);
+  if (exact || (count <= MAX_ROWS && columns <= FAR_GRID_SIDE && rows <= FAR_GRID_SIDE)) {
+    return { far: false, u: 0, v: 0, spanU: fragment.spanU, spanV: fragment.spanV, step: WIDTH };
+  }
+  return {
+    far: true,
+    u,
+    v,
+    spanU,
+    spanV,
+    step: Math.max(WIDTH, Math.ceil(Math.max(spanU, spanV) / FAR_GRID_SIDE)),
+  };
 }
 
 /** Repeated cells on a path share one coverage buffer until a grid or membership changes. */
@@ -34,7 +77,7 @@ export interface SharedCell {
   cell: SummaryCell;
 }
 
-export function memberCell(
+function memberCell(
   cells: readonly SummaryCell[],
   fragment: PackedFragment,
   member: SummaryPeak,
@@ -187,19 +230,21 @@ function support(fragment: PackedFragment, draft: CellDraft): Support {
   };
 }
 
-export function measureCell(
+function measureCell(
   geometry: Support,
   group: readonly GridMember[],
-  peak: SummaryPeak | null,
-  replacement?: SummaryPeak,
+  peak: SummaryItem | null,
+  replacement?: SummaryItem,
 ): SummaryCell {
   let heightSum = 0;
+  let maxHeight = 0;
   let blockSum = 0;
   let peakOffset = -1;
   for (let i = 0; i < group.length; i++) {
     const current = group[i]!.peak;
     const item = replacement?.id === current.id ? replacement : current;
     heightSum += item.height;
+    maxHeight = Math.max(maxHeight, item.height);
     if (item.id === peak?.id) {
       peakOffset = i;
     } else {
@@ -211,6 +256,8 @@ export function measureCell(
   const blockCount = peakOffset < 0 ? count : count - 1;
   return {
     ...geometry,
+    far: false,
+    maxHeight,
     count,
     heightSum,
     blockCount,
@@ -220,11 +267,11 @@ export function measureCell(
   };
 }
 
-export function buildGrid(
+function buildNearGrid(
   fragment: PackedFragment,
-  members: readonly GridMember[],
-  peak: SummaryPeak | null,
-  shared: Map<GridMember, SharedCell>,
+  members: Iterable<GridMember>,
+  peak: SummaryItem | null,
+  shared?: Map<GridMember, SharedCell>,
 ): { groups: GridMember[][]; cells: SummaryCell[] } {
   const drafts = new Map<number, CellDraft>();
   const columns = Math.ceil(fragment.spanU / WIDTH);
@@ -271,7 +318,7 @@ export function buildGrid(
     const group = draft.group;
     group.sort((a, b) => a.peak.v - b.peak.v || a.peak.u - b.peak.u);
     const first = group[0];
-    const match = first && shared.get(first);
+    const match = first && shared?.get(first);
     if (
       match &&
       match.fragment === fragment &&
@@ -280,18 +327,83 @@ export function buildGrid(
       match.group.every((member, i) => member === group[i])
     ) {
       groups.push(match.group);
-      const offset = group.findIndex((member) => member.peak === peak);
+      const offset = group.findIndex((member) => member.peak.id === peak?.id);
       cells.push(
         offset === match.cell.peakOffset ? match.cell : measureCell(match.cell, group, peak),
       );
     } else {
       const cell = measureCell(support(fragment, draft), group, peak);
       if (first) {
-        shared.set(first, { fragment, group, cell });
+        shared?.set(first, { fragment, group, cell });
       }
       groups.push(group);
       cells.push(cell);
     }
   }
   return { groups, cells };
+}
+
+export function buildStaticGrid(
+  fragment: PackedFragment,
+  bounds: Bounds,
+  members: Iterable<SummaryItem>,
+  peak: SummaryItem | null,
+  exact: boolean,
+  count: number,
+): SummaryCell[] {
+  if (!peak) {
+    return [];
+  }
+  function* rows() {
+    let order = 0;
+    for (const item of members) {
+      yield { peak: item, order: order++ };
+    }
+  }
+  const grid = gridFor(fragment, bounds, count, exact);
+  return grid.far
+    ? buildFarGrid(fragment, grid, rows(), peak, false).cells
+    : buildNearGrid(fragment, rows(), peak).cells;
+}
+
+export function buildGrid(
+  fragment: PackedFragment,
+  bounds: Bounds,
+  members: readonly GridMember[],
+  peak: SummaryPeak | null,
+  exact: boolean,
+  shared: Map<GridMember, SharedCell>,
+): ReturnType<typeof buildNearGrid> | ReturnType<typeof buildFarGrid> {
+  const grid = gridFor(fragment, bounds, members.length, exact);
+  return grid.far && peak
+    ? buildFarGrid(fragment, grid, members, peak, true)
+    : buildNearGrid(fragment, members, peak, shared);
+}
+
+export function editGrid(
+  grid: ReturnType<typeof buildGrid>,
+  fragment: PackedFragment,
+  member: GridMember,
+  replacement: SummaryPeak,
+  previous: SummaryPeak,
+  peak: SummaryPeak,
+): CellEdit {
+  if ('buckets' in grid) {
+    return editFarGrid(fragment, grid.buckets, member, replacement, previous, peak);
+  }
+  const cells = [memberCell(grid.cells, fragment, replacement)];
+  if (peak.id !== previous.id) {
+    const other = peak.id === replacement.id ? previous : peak;
+    const cell = memberCell(grid.cells, fragment, other);
+    if (cell !== cells[0]) {
+      cells.push(cell);
+    }
+  }
+  let visited = 0;
+  const nextCells = cells.map((index) => {
+    const group = grid.groups[index]!;
+    visited += group.length;
+    return measureCell(grid.cells[index]!, group, peak, replacement);
+  });
+  return { cells, nextCells, visited };
 }

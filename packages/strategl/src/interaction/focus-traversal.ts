@@ -2,7 +2,7 @@ import { check } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
 import { F64_HI_WORD, F64_LO_WORD } from '../layout/round-bounds.js';
-import type { SceneSnapshot } from '../layout/snapshot.js';
+import { assertPyramidAttached, type SceneData } from '../runtime/pyramid-view.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { InteractionTarget } from './controller.js';
 import {
@@ -86,7 +86,7 @@ function isFragmentBefore(
 }
 
 function makeEntityInfo(
-  snapshot: SceneSnapshot,
+  snapshot: SceneData,
   isNode: boolean,
   recordIndex: number,
   fragmentIndex: number,
@@ -130,6 +130,10 @@ function assertContainerAttached(
   fragIndex: number,
   parentFragIndex: number,
 ): void {
+  if (index.storage === 'pyramid') {
+    assertPyramidAttached(index.snapshot);
+    return;
+  }
   if (index.fragmentEntityCounts[fragIndex]! > 0) {
     assertChunkAttached(index, index.fragmentMinChunk[fragIndex]!);
   }
@@ -266,6 +270,7 @@ export function focusTargetInfo(
   if (index.view) {
     return presentedInfo(index, index.view, target, selected);
   }
+  check(index.storage === 'snapshot' && target.storage === 'snapshot', 'Expected a full scene');
   const { snapshot } = index;
 
   if (target.kind === 'container') {
@@ -563,7 +568,7 @@ interface FocusSlots {
 }
 
 function focusSlots(index: TargetIndex): FocusSlots {
-  const { snapshot, view } = index;
+  const { view } = index;
   if (view === undefined) {
     // The full scene already numbers containers first.
     assertAttached(index);
@@ -573,7 +578,7 @@ function focusSlots(index: TargetIndex): FocusSlots {
       resident: (slot) => slot,
       local: (slot) => slot,
       parent(slot) {
-        const id = logicalParentId(snapshot, slot);
+        const id = logicalParentId(index, slot);
         return id === null ? -1 : index.slots.get(id)!;
       },
     };

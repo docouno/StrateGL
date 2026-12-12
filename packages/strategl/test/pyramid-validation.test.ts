@@ -1,0 +1,231 @@
+import { expect, it } from 'vitest';
+import {
+  buildLayoutPyramid,
+  openPyramidPart,
+  type LayoutGraph,
+  type PyramidPart,
+} from '../src/layout.js';
+import { encodePyramidPart } from '../src/layout/pyramid-codec.js';
+import { portalLink } from '../src/layout/layout-graph.js';
+import { summaryGraph } from './summary-fixture.js';
+
+const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+
+/** Re-encode the modified records with a consistent byte directory and fresh index.
+ * A rejection must come from the reader, even for an otherwise valid wire image. */
+function probe(graph: LayoutGraph) {
+  const packets = new Map<number, ArrayBuffer>();
+  const root = buildLayoutPyramid(graph, { limits, version }, (ref, bytes) => {
+    packets.set(ref.partId, bytes);
+  });
+  const result = openPyramidPart(packets.get(root.partId)!, { kind: 'root', ref: root }, limits);
+  return (edit: (part: PyramidPart) => void, expected: RegExp) => {
+    const input = structuredClone(result);
+    edit(input);
+    const { ref, buffer } = encodePyramidPart(input, version, root.partId, limits);
+    expect(() => openPyramidPart(buffer, { kind: 'root', ref }, limits)).toThrow(expected);
+  };
+}
+
+it('checks terminal coverage, part IDs, physical parent anchors and portal coordinates', () => {
+  const reject = probe(summaryGraph());
+  reject(({ children }) => {
+    Object.assign(children[1]!, { firstTerminal: 0 });
+  }, /coverage/);
+  reject(({ children }) => {
+    Object.assign(children[1]!.ref, { partId: children[0]!.ref.partId });
+  }, /address/);
+  reject(({ children }) => {
+    Object.assign(children[0]!, { parentPartId: 12 });
+  }, /address/);
+  reject(({ children }) => {
+    Object.assign(children[1]!.summary.portalLink!.points[1]!, { u: 0 });
+  }, /portal/);
+  reject(({ children }) => {
+    Object.assign(children[0]!.summary.parentOrigin!, { v: 1 });
+  }, /portal/);
+  reject(({ children }) => {
+    Object.assign(children[0]!.summary.leaf!.grid!, { occupied: 0xffffffff });
+  }, /grid/);
+  reject(({ children }) => {
+    Object.assign(children[1]!.summary, { parentId: 'B' });
+  }, /primary/);
+});
+
+it('counts empty primaries as terminals even though they contribute no objects or cells', () => {
+  const graph = summaryGraph();
+  const reject = probe({
+    ...graph,
+    containers: [...graph.containers, { id: 'empty', parentId: 'R' }],
+  });
+  reject((root) => {
+    const children = root.children.filter((c) => c.summary.id !== 'empty');
+    expect(children).toHaveLength(2);
+    Object.assign(root, { children, childCount: children.length });
+  }, /address|coverage/);
+});
+
+it('requires a physical lane even when two empty primaries only touch', () => {
+  const reject = probe({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'B', parentId: 'R' },
+    ],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ children }) => {
+    const a = children[0]!.summary.fragment;
+    const b = children[1]!.summary;
+    const { fragment, parentOrigin, leaf } = b;
+    const u = fragment.v === a.v ? a.u + a.spanU : a.u;
+    const v = fragment.v === a.v ? a.v : a.v + a.spanV;
+    const bounds = { minU: u, minV: v, maxU: u + fragment.spanU, maxV: v + fragment.spanV };
+    Object.assign(fragment, { u, v });
+    Object.assign(leaf!, { u, v });
+    Object.assign(leaf!.grid!, { u: u + 1, v: v + 1 });
+    Object.assign(fragment.bounds, bounds);
+    Object.assign(b.bounds, bounds);
+    Object.assign(
+      b.portalLink!,
+      portalLink(fragment.fragmentId, 'p:R', u - parentOrigin!.u, v - parentOrigin!.v),
+    );
+  }, /shelf passage/);
+});
+
+it('checks peaks and cell statistics separately from the conservative index', () => {
+  const reject = probe(summaryGraph());
+  reject(({ summary }) => {
+    Object.assign(summary, { meanHeight: summary.meanHeight + 0.1 });
+  }, /summary totals/);
+  reject(({ summary }) => {
+    Object.assign(summary.cells[0]!, { density: 0 });
+  }, /density/);
+  reject(({ summary }) => {
+    const c = summary.cells.find((cell) => cell.blockCount > 0)!;
+    Object.assign(c, { blockHeight: c.blockHeight / 2 });
+  }, /block mean/);
+  reject(({ summary }) => {
+    const c = summary.cells.find((cell) => cell.peakOffset !== -1)!;
+    Object.assign(c, { peakOffset: -1 });
+  }, /peak offset/);
+  reject(({ children }) => {
+    const summary = children[0]!.summary;
+    Object.assign(summary.bounds, { maxHeightZ: 1 });
+    Object.assign(summary.fragment.bounds, { maxHeightZ: 1 });
+  }, /geometry/);
+  reject(({ children }) => {
+    Object.assign(children[1]!.summary.peak!.attributes, { metric: 0 });
+  }, /summary does not match/);
+  reject(({ children }) => {
+    Object.assign(children[1]!.summary.peak!, { rank: children[0]!.summary.peak!.rank });
+  }, /Duplicate pyramid object/);
+});
+
+it('validates exact rows, grid occupancy and the full promoted record', () => {
+  const reject = probe({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: 5 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      attributes: { metric: i ? 0 : 1 },
+      ports: [{ id: 'p', u: 0, v: 0, z: 1, side: 'uMin' }],
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ objects }) => {
+    Object.assign(objects[1]!, { id: 'R' });
+  }, /conflicts with a container/);
+  reject(({ objects }) => {
+    Object.assign(objects[1]!, { id: objects[2]!.id });
+  }, /Duplicate pyramid object/);
+  reject(({ objects }) => {
+    Object.assign(objects[0]!.ports[0]!, { z: 2 });
+  }, /excludes a port/);
+  reject(({ objects }) => {
+    Object.assign(objects[0]!, { u: 2 });
+  }, /occupied grid/);
+  reject(({ objects }) => {
+    Object.assign(objects[0]!, { height: 0.1 });
+  }, /grid does not match/);
+  reject(({ summary }) => {
+    Object.assign(summary.peak!, { rank: 0xffffffff });
+  }, /summary does not match/);
+});
+
+it('rejects far supports outside the cell even with a matching leaf index', () => {
+  const reject = probe({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: 270 }, (_, i) => ({ id: 'n' + i, containerId: 'R' })),
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ summary }) => {
+    const cell = summary.cells.find((c) => c.runs.length)!;
+    expect(cell.far).toBe(true);
+    cell.runs[2] = cell.spanU + 1;
+  }, /outside/);
+  reject(({ summary }) => {
+    const cell = summary.cells.find((c) => c.runs.length)!;
+    Object.assign(cell, { runs: new Float64Array() });
+  }, /residual coverage/);
+  reject(({ children }) => {
+    Object.assign(children[0]!.summary, { tileU: 0xffffffff });
+  }, /tile address/);
+});
+
+it('keeps global node ranks before landmark ranks in compact entity tables', () => {
+  const reject = probe({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: [{ id: 'n', containerId: 'R' }],
+    landmarks: [{ id: 'm', containerId: 'R', kind: 'site' }],
+    edges: [],
+  });
+  reject(({ objects, summary }) => {
+    for (const row of [...objects, summary.peak!]) {
+      Object.assign(row, { rank: 1 - row.rank });
+    }
+  }, /nodes before landmarks/);
+});
+
+it('opens each level of mixed shelves with a split direct branch and empty unary leaves', () => {
+  const root = { id: 'R', parentId: null };
+  const containers = Array.from({ length: 15 }, (_, i) => ({ id: 'C' + i, parentId: 'R' }));
+  const graph: LayoutGraph = {
+    containers: [root, ...containers, { id: 'empty', parentId: 'C0' }],
+    nodes: Array.from({ length: 260 }, (_, i) => ({ id: 'n' + i, containerId: 'R' })),
+    landmarks: containers.slice(1).map(({ id }, i) => ({
+      id: 'p:' + id,
+      containerId: id,
+      kind: 'site',
+      footprint: [i + 2, i + 1],
+      heightEnvelope: 3.01,
+      ports: [{ id: 'p', u: 0, v: 0, z: 3.01, side: 'uMin' }],
+    })),
+    edges: [],
+  };
+  const packets = new Map<number, ArrayBuffer>();
+  const layout = { origin: { u: -1_000_000, v: 1_000_000 }, gap: 1, padding: 1, minFreeSlots: 0 };
+  const ref = buildLayoutPyramid(graph, { limits, version, layout }, (r, bytes) => {
+    packets.set(r.partId, bytes);
+  });
+  const queue = [openPyramidPart(packets.get(ref.partId)!, { kind: 'root', ref }, limits)];
+  const direct = queue[0]!.children.at(-1)!;
+  expect(direct.childCount).toBeGreaterThan(1);
+  expect(direct.summary.leaf!.id).toBe('b:R');
+  const ids = new Set<string>();
+  for (const part of queue) {
+    for (const entry of part.children) {
+      queue.push(openPyramidPart(packets.get(entry.ref.partId)!, { kind: 'child', entry }, limits));
+    }
+    for (const obj of part.objects) {
+      ids.add(obj.id);
+    }
+  }
+  expect(queue.length).toBe(packets.size);
+  expect(ids.size).toBe(graph.nodes.length + graph.landmarks.length);
+});

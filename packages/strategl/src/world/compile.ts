@@ -1,4 +1,5 @@
 import type { ChannelMapping, Footprint, Scalar } from '../layout/model.js';
+import type { PackedAttributes } from '../layout/snapshot.js';
 import type { VolumeTemplate } from '../render/backend.js';
 import { fitsVolumeExtent } from '../render/limits.js';
 import type { ViewMode } from '../viewport/geometry.js';
@@ -20,6 +21,7 @@ import type {
   AssemblyRequest,
   AssemblyRole,
   AssemblyScale,
+  AssemblySelection,
   AssemblySilhouette,
   AssemblySpecimen,
   AssemblyTint,
@@ -117,6 +119,25 @@ const renderResolvers = new WeakMap<
     ): WorldFieldStyle;
   }
 >();
+
+/** Both projections use the same physical height and stage for summary statistics. */
+export function placementRequest(
+  landmarkKind: string | undefined,
+  footprint: Footprint,
+  heightEnvelope: number,
+  attributes: PackedAttributes,
+  accent?: string,
+): AssemblyRequest & { readonly source: AssemblySelection } {
+  return {
+    source:
+      landmarkKind === undefined
+        ? { type: 'node', footprint, heightEnvelope }
+        : { type: 'landmark', kind: landmarkKind, footprint, heightEnvelope },
+    view: { mode: 'isometric' },
+    attributes,
+    ...(accent === undefined ? {} : { appearance: { accent } }),
+  };
+}
 
 export function resolveAssemblyRender(
   world: CompiledWorldPack,

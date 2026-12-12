@@ -1,4 +1,4 @@
-import type { InteractionController } from '../interaction/controller.js';
+import type { ActiveController } from '../interaction/controller.js';
 import type { PickResult } from '../interaction/pick.js';
 import { getControllerTargetIndex } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
@@ -7,7 +7,7 @@ import { pathHasControl } from '../viewport/surface-events.js';
 import type { AssemblyDetail } from '../world/types.js';
 
 interface RuntimeInputOptions {
-  readonly controller: InteractionController;
+  readonly controller: ActiveController;
   size(this: void): { readonly width: number; readonly height: number };
   scale(this: void): { readonly x: number; readonly y: number } | null;
   zoomAt(this: void, xCss: number, yCss: number, factor: number): void;

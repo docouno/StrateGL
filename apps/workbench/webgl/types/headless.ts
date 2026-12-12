@@ -42,7 +42,11 @@ import type { buildSpatialIndex as LeakedBuildSpatialIndex } from 'strategl';
 // @ts-expect-error Graph layout is available only through the headless subpath.
 import type { layoutGraph as LeakedGraphFunction } from 'strategl';
 import {
+  buildLayoutPyramid,
   buildSpatialIndex,
+  openPyramidPart,
+  type PyramidSource,
+  type PyramidVersion,
   getTransferList,
   layoutGraph,
   packScene,
@@ -93,7 +97,37 @@ declare const runtime: ReturnType<typeof mount>;
 const frameId: number = runtime.getStats().frameId;
 void frameId;
 const result: PickResult = pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
+if (result.storage !== 'snapshot') {
+  throw new Error();
+}
 const revision: number = result.geometryRevision;
+declare const version: PyramidVersion;
+const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+const parts = new Map<number, ArrayBuffer>();
+const root = buildLayoutPyramid(input, { version, limits, layout: options }, (ref, part) => {
+  parts.set(ref.partId, part);
+});
+const part = openPyramidPart(parts.get(root.partId)!, { kind: 'root', ref: root }, limits);
+const child = part.children[0]!;
+openPyramidPart(parts.get(child.ref.partId)!, { kind: 'child', entry: child }, limits);
+// @ts-expect-error Child validation requires the full entry from its parent.
+openPyramidPart(parts.get(child.ref.partId)!, { kind: 'child', ref: child.ref }, limits);
+const pyramidHit = pick({ part, camera: cameraView, world, xCss: 0, yCss: 0 });
+if (pyramidHit.storage === 'pyramid' && pyramidHit.kind === 'node') {
+  const identity: PyramidVersion = pyramidHit.address.version;
+  void [identity, pyramidHit.address.row, pyramidHit.partId, pyramidHit.fragmentId];
+  // @ts-expect-error A hidden ancestor has no local fragment ordinal.
+  void pyramidHit.fragmentIndex;
+}
+const source: PyramidSource = {
+  root,
+  loadChildren(ref, signal) {
+    // DOM-free compilation has no ambient AbortSignal dependency.
+    void signal;
+    return Promise.resolve(parts.get(ref.partId)!.slice());
+  },
+};
+void source;
 // @ts-expect-error PickResult.worldPoint is readonly to match its frozen runtime object.
 result.worldPoint.u = 0;
 const face: PickFace | undefined =

@@ -5,10 +5,9 @@ import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
 import { buildSummaryTree } from './summary-tree.js';
 import {
   buildGrid,
-  memberCell,
+  editGrid,
   type SharedCell,
   checkGridBox,
-  measureCell,
   type SummaryCell,
   type GridMember,
 } from './summary-grid.js';
@@ -75,19 +74,22 @@ export interface SummaryPatch {
   commit(): void;
 }
 
-export interface SummaryModel {
+export interface SummaryTree {
   readonly regions: readonly SummaryRegion[];
   readonly root: number;
   /** Primary part for each fragment. */
   readonly regionByFragment: Int32Array;
   /** Terminal part for each source rank, nodes first. */
   readonly regionByRank: Int32Array;
+}
+
+export interface SummaryModel extends SummaryTree {
   preparePatch(id: string, height: number): SummaryPatch | null;
 }
 
-interface Measure {
+interface Measure<T = SummaryPeak> {
   heightSum: number;
-  peak: SummaryPeak | null;
+  peak: T | null;
 }
 
 interface Reduction extends Measure {
@@ -98,11 +100,17 @@ interface Reduction extends Measure {
   occupiedArea: number;
 }
 
-type Leaf = Reduction & GridMember;
+type Leaf = Reduction & GridMember & { peak: SummaryPeak };
 
-function measure(children: Reduction[], changed?: Reduction, next?: Measure): Measure {
+type Candidate = Pick<SummaryPeak, 'id' | 'height'>;
+
+function measure<T extends Candidate>(
+  children: readonly Measure<T>[],
+  changed?: Measure<T>,
+  next?: Measure<T>,
+): Measure<T> {
   let heightSum = 0;
-  let peak: SummaryPeak | null = null;
+  let peak: T | null = null;
   for (const child of children) {
     const value = child === changed ? next! : child;
     heightSum += value.heightSum;
@@ -129,15 +137,20 @@ function join(children: Reduction[]): Reduction {
   return parent;
 }
 
-function reduce(children: Reduction[]): Reduction {
+function reduce<T>(children: readonly T[], join: (group: T[]) => T): T {
   while (children.length > SPATIAL_NODE_SIZE) {
-    const parents: Reduction[] = [];
+    const parents: T[] = [];
     for (let i = 0; i < children.length; i += SPATIAL_NODE_SIZE) {
       parents.push(join(children.slice(i, i + SPATIAL_NODE_SIZE)));
     }
     children = parents;
   }
-  return join(children);
+  return join(children.slice());
+}
+
+/** The producer and resident model sum terminal batches in the same order. */
+export function reduceSummary<T extends Candidate>(children: readonly Measure<T>[]): Measure<T> {
+  return reduce(children, (group) => measure(group));
 }
 
 function checkHeight(height: number, envelope: number): void {
@@ -184,6 +197,7 @@ export function buildSummaries(
         };
         checkHeight(peak.height, peak.heightEnvelope);
         const leaf: Leaf = {
+          order: 0,
           count: 1,
           occupiedArea: peak.spanU * peak.spanV,
           heightSum: peak.height,
@@ -221,6 +235,7 @@ export function buildSummaries(
   const members: Leaf[] = [];
   for (const { rows } of order) {
     for (const rank of rows) {
+      leaves[rank]!.order = members.length;
       members.push(leaves[rank]!);
     }
     offsets.push(members.length);
@@ -231,21 +246,34 @@ export function buildSummaries(
     const fragment = fragments[fragmentIndex]!;
     const branch = reduce(
       rows.length ? rows.map((rank) => leaves[rank]!) : children.map((index) => branches[index]!),
+      join,
     );
     branches[i] = branch;
     branch.regionIndex = i;
     const { peak, count, heightSum, occupiedArea } = branch;
     const end = children.length ? regions[children.at(-1)!]!.end : i + 1;
-    const only = children.length === 1 ? regions[children[0]!]!.fragment : undefined;
+    const only = children.length === 1 ? order[children[0]!] : undefined;
     // Equal unary frames have exactly the same members, grid and peak.
     const grid =
       only &&
-      only.u === fragment.u &&
-      only.v === fragment.v &&
-      only.spanU === fragment.spanU &&
-      only.spanV === fragment.spanV
+      only.exact === part.exact &&
+      only.bounds.minU === bounds.minU &&
+      only.bounds.minV === bounds.minV &&
+      only.bounds.maxU === bounds.maxU &&
+      only.bounds.maxV === bounds.maxV &&
+      fragments[only.fragmentIndex]!.u === fragment.u &&
+      fragments[only.fragmentIndex]!.v === fragment.v &&
+      fragments[only.fragmentIndex]!.spanU === fragment.spanU &&
+      fragments[only.fragmentIndex]!.spanV === fragment.spanV
         ? grids[children[0]!]!
-        : buildGrid(fragment, members.slice(offsets[i], offsets[end]), peak, shared);
+        : buildGrid(
+            fragment,
+            bounds,
+            members.slice(offsets[i], offsets[end]),
+            peak,
+            part.exact,
+            shared,
+          );
     grids[i] = grid;
     const area =
       part.kind === 'primary'
@@ -280,6 +308,7 @@ export function buildSummaries(
       const replacement = { ...leaf.peak, height };
       const path: { branch: Reduction; value: Measure }[] = [];
       const changes: SummaryChange[] = [];
+      const commitCells: (() => void)[] = [];
       let branch: Reduction = leaf;
       let value: Measure = { peak: replacement, heightSum: height };
       let visited = 1;
@@ -294,20 +323,12 @@ export function buildSummaries(
           if (previous && grids[previous.regionIndex] === grid) {
             changes.push({ ...previous, regionIndex: i });
           } else {
-            const cells = [memberCell(region.cells, region.fragment, replacement)];
-            if (peak.id !== region.peak!.id) {
-              const other = peak.id === id ? region.peak! : peak;
-              const cell = memberCell(region.cells, region.fragment, other);
-              if (cell !== cells[0]) {
-                cells.push(cell);
-              }
+            const edit = editGrid(grid, region.fragment, leaf, replacement, region.peak!, peak);
+            visited += edit.visited;
+            if (edit.commit) {
+              commitCells.push(edit.commit);
             }
-            const nextCells = cells.map((index) => {
-              const group = grid.groups[index]!;
-              visited += group.length;
-              return measureCell(grid.cells[index]!, group, peak, replacement);
-            });
-            changes.push({ regionIndex: i, cells, nextCells, peak });
+            changes.push({ regionIndex: i, cells: edit.cells, nextCells: edit.nextCells, peak });
           }
         }
         if (!branch.parent) {
@@ -330,6 +351,9 @@ export function buildSummaries(
                 meanHeight: value.heightSum / branch.count,
               });
             }
+          }
+          for (const commit of commitCells) {
+            commit();
           }
           for (const { regionIndex, cells, nextCells } of changes) {
             for (let i = 0; i < cells.length; i++) {

@@ -188,7 +188,7 @@ it.each(modes)('agrees on the visible target and volume at a closed chunk edge i
       expect(frame(camera).view.visibleInstances).toBe(expected);
       expect(shown.view.visibleInstances).toBe(expected);
       expect(shown.view.targets.visible('n7')).toBe(Boolean(expected));
-      expect(probe.decode(camera, shown).get('-1,1')?.objects ?? 0).toBe(expected);
+      expect(probe.decode(camera, shown).get(-1, 1).objects).toBe(expected);
     }
     const v = mode === 'plan' ? 1.5 : 1;
     check(0.1, v, 4000, 1);

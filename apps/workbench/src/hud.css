@@ -90,11 +90,13 @@
   background: #75c4ef;
 }
 
+.perf-hud[data-activity='unavailable'],
 .perf-hud[data-activity='lost'],
 .perf-hud[data-activity='failed'] {
   z-index: 4;
 }
 
+.perf-hud[data-activity='unavailable'] .perf-hud-indicator,
 .perf-hud[data-activity='lost'] .perf-hud-indicator,
 .perf-hud[data-activity='failed'] .perf-hud-indicator {
   background: #ff9a85;

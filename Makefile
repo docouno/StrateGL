@@ -1,4 +1,9 @@
 include .devkit/runtime/devkit.mk
+include apps/workbench/benchmark/pyramid.mk
+
+TRANSFER_ARTIFACTS_DIR ?= .artifacts/23-adapt-detail-across-regions/transfer
+DETAIL_ARTIFACTS_DIR ?= .artifacts/24-interruptible-detail-transitions/benchmark
+BENCHMARK_ARTIFACTS_DIR ?= .artifacts/8-visual-workbench-and-benchmarks/benchmark
 
 PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
 WEBGL_ARTIFACTS_DIR ?= .artifacts/webgl
@@ -33,9 +38,9 @@ benchmark-workbench: export BENCHMARK_CDP := $(cdp)
 benchmark-workbench:
 	@test -n "$$BENCHMARK_CDP" && test -f "$(profile)" || { echo 'Usage: make benchmark-workbench cdp=http://127.0.0.1:9222 profile=operator.json'; exit 2; }
 	@$(MAKE) --no-print-directory build app=workbench
-	@mkdir -p .artifacts/8-visual-workbench-and-benchmarks/benchmark
+	@mkdir -p $(BENCHMARK_ARTIFACTS_DIR)
 	@set -eu; \
-		results=$$(mktemp -d "$(CURDIR)/.artifacts/8-visual-workbench-and-benchmarks/benchmark/run.XXXXXXXX"); \
+		results=$$(mktemp -d "$(CURDIR)/$(BENCHMARK_ARTIFACTS_DIR)/run.XXXXXXXX"); \
 		printf 'Hardware benchmark report: %s/report.json\n' "$$results"; \
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
 		tty_flag=; if test -t 0; then tty_flag=-it; fi; \
@@ -50,7 +55,7 @@ benchmark-workbench:
 
 .PHONY: test-transfer
 test-transfer:
-	@mkdir -p .artifacts/23-adapt-detail-across-regions/transfer
+	@mkdir -p $(TRANSFER_ARTIFACTS_DIR)
 	@printf 'Source tree: %s\n' "$$(git rev-parse HEAD^{tree})"
 	@test -z "$$(git status --porcelain)" || echo 'Working tree has local changes'
 	@docker run --rm --init --network none --shm-size=256m \
@@ -58,7 +63,7 @@ test-transfer:
 		--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 		--mount "type=bind,src=$(CURDIR)/apps/workbench/node_modules,dst=/workspace/tests/transfer/node_modules,readonly" \
 		--mount "type=bind,src=$(CURDIR)/packages/strategl/transfer/run.mjs,dst=/workspace/tests/transfer/run.mjs,readonly" \
-		--mount "type=bind,src=$(CURDIR)/.artifacts/23-adapt-detail-across-regions/transfer,dst=/probe" \
+		--mount "type=bind,src=$(CURDIR)/$(TRANSFER_ARTIFACTS_DIR),dst=/probe" \
 		--mount "type=bind,src=$(CURDIR)/packages/strategl,dst=/workspace/packages/strategl,readonly" \
 		--workdir /workspace/packages/strategl "$(PLAYWRIGHT_IMAGE)" \
 		sh -ec 'node node_modules/tsdown/dist/run.mjs --config transfer/tsdown.config.mjs && \
@@ -69,9 +74,9 @@ benchmark-detail: export DETAIL_WIDTH := $(or $(detail_width),640)
 benchmark-detail: export DETAIL_DPR := $(or $(detail_dpr),1)
 benchmark-detail:
 	@$(MAKE) --no-print-directory build app=workbench
-	@mkdir -p .artifacts/24-interruptible-detail-transitions/benchmark
+	@mkdir -p $(DETAIL_ARTIFACTS_DIR)
 	@set -eu; \
-		results=$$(mktemp -d "$(CURDIR)/.artifacts/24-interruptible-detail-transitions/benchmark/run.XXXXXXXX"); \
+		results=$$(mktemp -d "$(CURDIR)/$(DETAIL_ARTIFACTS_DIR)/run.XXXXXXXX"); \
 		printf 'Detail transition diagnostics: %s/report.json\n' "$$results"; \
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
 		docker run --rm --init --network none --shm-size=256m \
