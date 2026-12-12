@@ -229,6 +229,7 @@ export function emptyBounds(): MutableBounds {
 
 export interface SceneIndex {
   readonly containers: Container[];
+  readonly sources: Node[];
   readonly nodes: PackedNode[];
   readonly landmarks: PackedLandmark[];
   readonly parentFirst: string[];
@@ -298,6 +299,8 @@ export function indexScene(scene: PlacedScene): SceneIndex {
 
   // Keep the checked owner in the output record before any object footprint is evaluated.
   const objects = new Map<string, string>();
+  // A second table lookup could pair the checked ID with another row's footprint.
+  const sources: Node[] = [];
   function addObject(node: Node): PackedNode {
     const { id, containerId } = node;
     if (!containers.has(containerId)) {
@@ -305,6 +308,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     }
     const rows = addOwner(id, node.ports);
     objects.set(id, containerId);
+    sources.push(node);
     return { id, containerId, ports: rows, attributes: copyAttributes(node.attributes) };
   }
   const nodes: PackedNode[] = [];
@@ -338,6 +342,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   const edgeIndices = indexEdges(scene.edges, owners, (edge) => edges.push(edge));
   return {
     containers: [...containers.values()],
+    sources,
     nodes,
     landmarks,
     parentFirst,

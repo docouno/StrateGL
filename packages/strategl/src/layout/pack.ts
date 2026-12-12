@@ -10,7 +10,7 @@ import {
   positiveEnd,
   forEachSlice,
 } from './grid.js';
-import type { EdgeEnd, Node, PlacedScene } from './model.js';
+import type { EdgeEnd, PlacedScene } from './model.js';
 import { packPathSpans, pathParameter, preparePath, type PathSegment } from './path.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import {
@@ -155,12 +155,7 @@ export function packScene(
   const edgeSpans = packPathSpans(edgePaths);
 
   const size = { spanU: 1, spanV: 1 };
-  function packObject(
-    node: PackedNode,
-    source: Node,
-    entityIndex: number,
-    kind: 'nodes' | 'landmarks',
-  ): void {
+  function packObject(node: PackedNode, entityIndex: number, kind: 'nodes' | 'landmarks'): void {
     const { id, containerId, ports } = node;
     const fragmentIndex = index.primary.get(containerId)!;
     const {
@@ -169,7 +164,8 @@ export function packScene(
       baseZ: worldZ,
       heightEnvelope: height,
     } = index.placements.get(id)!;
-    readFootprint(source.footprint, id, size);
+    const row = kind === 'nodes' ? entityIndex : index.nodes.length + entityIndex;
+    readFootprint(index.sources[row]!.footprint, id, size);
     const { spanU, spanV } = size;
     const endU = positiveEnd(worldU, spanU, 'footprint width');
     const endV = positiveEnd(worldV, spanV, 'footprint depth');
@@ -205,9 +201,8 @@ export function packScene(
     union(fragments[fragmentIndex]!.bounds, bounds);
     chunk[kind].push({ entityIndex, fragmentIndex, u, v, baseZ, heightEnvelope, spanU, spanV });
   }
-  const { nodes, landmarks } = scene;
-  index.nodes.forEach((node, i) => packObject(node, nodes[i]!, i, 'nodes'));
-  index.landmarks.forEach((mark, i) => packObject(mark, landmarks[i]!, i, 'landmarks'));
+  index.nodes.forEach((node, i) => packObject(node, i, 'nodes'));
+  index.landmarks.forEach((mark, i) => packObject(mark, i, 'landmarks'));
 
   checkChunkCount((add) => {
     for (const c of drafts) {

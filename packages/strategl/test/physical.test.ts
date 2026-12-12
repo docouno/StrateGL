@@ -268,6 +268,29 @@ it.each([1.5, 2])('keeps the checked identity and position when reading a width 
   ]);
 });
 
+it.each(['nodes', 'landmarks'] as const)(
+  'reads each %s table once for identity and dimensions',
+  (kind) => {
+    const input = scene();
+    const first = { ...input.nodes[0]!, kind: 'first' };
+    const last = { ...input.nodes[1]!, kind: 'last', footprint: [0.5, 1] as const };
+    const table = vi.fn(() => [last, first]).mockReturnValueOnce([first, last]);
+    const source = { ...input, nodes: [], landmarks: [] };
+    Object.defineProperty(source, kind, { get: table });
+    const { snapshot } = transfer(source);
+    expect(table).toHaveBeenCalledTimes(1);
+    expect(snapshot[kind].map((row) => row.id)).toEqual(['left', 'right']);
+    expect(snapshot.chunks.map((chunk) => chunk[kind].spanU[0])).toEqual([1.5, 0.5]);
+
+    const swapped = vi
+      .fn(() => [first, last])
+      .mockReturnValueOnce([{ ...first, footprint: last.footprint }, last]);
+    const invalid = { ...input, nodes: [], landmarks: [] };
+    Object.defineProperty(invalid, kind, { get: swapped });
+    expect(() => packScene(invalid)).toThrow('Invalid coordinates or side of port');
+  },
+);
+
 it('retains the checked owners and metadata when an earlier footprint edits another row', () => {
   const input = scene();
   const child = { id: 'child', parentId: 'root' };
