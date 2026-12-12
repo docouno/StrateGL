@@ -75,6 +75,48 @@ async function openEdges(page: Page, viewMode: ViewMode = 'plan', adaptive = tru
 }
 
 for (const mode of ['plan', 'isometric'] as const) {
+  test('discards a route replaced by a lazy hover in ' + mode, async ({ page }) => {
+    const fixture = await openEdges(page, mode);
+    const result = await fixture.evaluate(({ routing, sample }) => {
+      const { engine, layout, submissions } = window.runtimeLab;
+      return [null, 'leaves'].map((next) => {
+        engine.interaction.setHover(null);
+        const snapshot = layout.packScene(routing.scene);
+        const b = snapshot.nodes[1]!;
+        const { attributes } = b;
+        let armed = false;
+        Object.defineProperty(b, 'attributes', {
+          get() {
+            if (armed) {
+              armed = false;
+              engine.highlightEdge(next);
+            }
+            return attributes;
+          },
+        });
+        engine.setScene(snapshot, { routing, lod: { maxInstances: 100 } });
+        engine.highlightEdge('objects');
+        const before = sample();
+        const count = submissions.length;
+        engine.interaction.setHover('b');
+        armed = true;
+        const skipped = sample();
+        const draws = submissions.length - count;
+        const after = sample();
+        return { next, before, skipped, draws, after };
+      });
+    });
+    for (const { next, before, skipped, draws, after } of result) {
+      expect(draws).toBe(0);
+      expect(skipped.frameId).toBe(before.frameId);
+      expect(skipped.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
+      expect(after.frameId).toBe(before.frameId + 1);
+      expect(after.edgeHighlight).toEqual(next ? { edgeId: next, status: 'shown' } : null);
+      expect(after.submittedInstances).toBe(after.actual);
+      expect(after.idle).toBe(true);
+    }
+  });
+
   test('admits one route on the active side of a reversible blend in ' + mode, async ({ page }) => {
     const fixture = await openEdges(page, mode);
     const { off, on } = await fixture.evaluate(({ pose, sample }) => {
@@ -485,6 +527,33 @@ for (const adaptive of [false, true]) {
     },
   );
 }
+
+test('keeps addressed container surfaces aligned with the indexed ground rows', async ({
+  page,
+}) => {
+  const fixture = await openEdges(page);
+  const frames = await fixture.evaluate(({ scene, routing, sample }) => {
+    const { engine, layout } = window.runtimeLab;
+    const snapshot = layout.packScene(routing.scene);
+    for (const { ground } of snapshot.chunks) {
+      Object.defineProperty(ground.fragmentIndex, Symbol.iterator, { value: () => [].values() });
+      Object.defineProperty(ground.fragmentIndex, 'length', { value: 0 });
+    }
+    return [undefined, { maxInstances: 100 }].map((lod) => {
+      const options = lod ? { routing, lod } : { routing };
+      engine.setScene(scene, options);
+      engine.highlightEdge('leaves');
+      const control = sample();
+      engine.setScene(snapshot, options);
+      engine.highlightEdge('leaves');
+      return { control, actual: sample() };
+    });
+  });
+  for (const { control, actual } of frames) {
+    expect(actual.edgeHighlight).toEqual({ edgeId: 'leaves', status: 'shown' });
+    expect(actual.actual).toBe(control.actual);
+  }
+});
 
 test('keeps route admission independent of host accessors and column iterators', async ({
   page,

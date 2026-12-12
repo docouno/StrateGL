@@ -114,6 +114,24 @@ export function readValidBounds(bounds: unknown, out: MutableBounds, message: st
   out.maxHeightZ = maxHeightZ;
 }
 
+export function coversPrimary(fragment: SpatialFragment, bounds: Bounds): boolean {
+  const { u, v, spanU, spanV, ports } = fragment;
+  if (ports) {
+    for (let i = 0; i < ports.length; i++) {
+      if (ports[i]!.z > bounds.maxHeightZ) {
+        return false;
+      }
+    }
+  }
+  return (
+    bounds.minU <= u &&
+    bounds.minV <= v &&
+    bounds.minZ === 0 &&
+    bounds.maxU >= u + spanU &&
+    bounds.maxV >= v + spanV
+  );
+}
+
 function readId(value: unknown): string {
   check(typeof value === 'string' && value.length > 0, 'Expected a nonempty snapshot ID');
   return value;

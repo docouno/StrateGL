@@ -1,3 +1,4 @@
+import { typedArrayLength } from '../guards.js';
 import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
@@ -287,8 +288,9 @@ export function groundRanges(
   if (!model) {
     return [{ region: -1, rows: undefined }];
   }
-  return Array.from(chunk.ground.fragmentIndex, (fragment, row) => ({
-    region: model.regionByFragment[fragment]!,
+  const ids = chunk.ground.fragmentIndex;
+  return Array.from({ length: typedArrayLength(ids) }, (_, row) => ({
+    region: model.regionByFragment[ids[row]!]!,
     rows: [row],
   }));
 }
@@ -306,7 +308,7 @@ export function createGroundBuilder(world: CompiledWorldPack) {
     const originU = chunk.origin[0]!;
     const originV = chunk.origin[1]!;
     const { ground } = chunk;
-    const count = rows?.length ?? ground.fragmentIndex.length;
+    const count = rows?.length ?? typedArrayLength(ground.fragmentIndex);
     const rectangles = new Float32Array(count * 4);
     const perimeter: number[] = [];
     const guides: number[] = [];
@@ -370,7 +372,8 @@ function decorationKey(objects: readonly ObjectDecorPlacement[]): string {
   const values: number[] = [];
   for (const { u, v, z, footprint, ports } of objects) {
     values.push(u, v, z, footprint[0], footprint[1], ports.length);
-    for (const port of ports) {
+    for (let i = 0; i < ports.length; i++) {
+      const port = ports[i]!;
       values.push(port.u, port.v, port.z);
     }
   }
@@ -408,8 +411,8 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
       const spanV = columns.spanV[row]!;
       const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
       let top = z;
-      for (const port of ports) {
-        top = Math.max(top, z + port.z);
+      for (let j = 0; j < ports.length; j++) {
+        top = Math.max(top, z + ports[j]!.z);
       }
       portTops[ordinal] = top;
       objects.push({ u, v, z, footprint: [spanU, spanV], ports });

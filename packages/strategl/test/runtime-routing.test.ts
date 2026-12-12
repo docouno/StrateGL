@@ -7,7 +7,11 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from '../src/layout.js';
-import { createGroundBuilder, routeSections } from '../src/runtime/ground.js';
+import {
+  createDecorationBuilder,
+  createGroundBuilder,
+  routeSections,
+} from '../src/runtime/ground.js';
 import { prepareScene } from '../src/runtime/scene.js';
 
 const world = compileWorldPack(Prisms);
@@ -126,6 +130,63 @@ it('checks physical rows and static paths even with shadowed iterators and lengt
   for (const invalid of [reversed, hidden, truncated, path]) {
     expect(() => bind(invalid)).toThrow(/Routing layout/);
   }
+});
+
+it('rejects fragment bounds that exclude the routed primary', () => {
+  const snapshot = packScene(scene);
+  for (const patch of [{ minU: scene.fragments[1]!.u + 1 }, { minZ: 1 }, { maxHeightZ: 1 }]) {
+    const fragments = snapshot.fragments.map((f) =>
+      f.logicalContainerId === 'child' ? { ...f, bounds: { ...f.bounds, ...patch } } : f,
+    );
+    expect(() =>
+      prepareScene({ ...snapshot, fragments }, world, 'test', undefined, undefined, layout),
+    ).toThrow(/Routing layout/);
+  }
+});
+
+it('matches routes against the rows actually submitted after reading edge metadata', () => {
+  const grid = layoutGraph({
+    containers: [{ id: 'r', parentId: null }],
+    nodes: ['a', 'b', 'c'].map((id) => ({ id, containerId: 'r' })),
+    landmarks: [],
+    edges: [edge],
+  });
+  for (const lod of [undefined, { maxInstances: 100 }]) {
+    const snapshot = packScene(grid.scene);
+    const first = snapshot.edges[0]!;
+    const source = first.source;
+    const ids = snapshot.chunks[0]!.nodes.entityIndex;
+    Object.defineProperty(first, 'source', {
+      get() {
+        ids[0] = 2;
+        ids[2] = 0;
+        return source;
+      },
+    });
+    expect(() => prepareScene(snapshot, world, 'test', undefined, lod, grid)).toThrow(
+      /Routing layout/,
+    );
+  }
+});
+
+it('uses indexed port positions for both routing and the contact rings', () => {
+  const snapshot = packScene(scene);
+  const chunk = snapshot.chunks.find((part) => part.nodes.entityIndex.includes(0))!;
+  const ports = snapshot.nodes[0]!.ports;
+  const draw = () =>
+    createDecorationBuilder(world)(
+      snapshot,
+      chunk,
+      0,
+      chunk.nodes.entityIndex.length,
+      new Float64Array(chunk.nodes.entityIndex.length),
+    );
+  const baseline = draw();
+  Object.defineProperty(ports, Symbol.iterator, {
+    value: () => [{ ...ports[0]!, u: 1, side: 'uMax' }].values(),
+  });
+  expect(prepareScene(snapshot, world, 'test', undefined, undefined, layout).routing).toBeDefined();
+  expect(draw()).toEqual(baseline);
 });
 
 it('validates candidate buffers after reading routing metadata from the snapshot', () => {

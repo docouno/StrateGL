@@ -5,20 +5,23 @@ import { routeEdge } from '../layout/edge-router.js';
 import type { EdgeEnd, Port } from '../layout/model.js';
 import type { RouteIndex } from '../layout/route-index.js';
 import { forEachRow, type SceneIndex } from '../layout/validation.js';
-import { readValidBounds } from '../layout/validate-snapshot.js';
-import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
+import { coversPrimary, readValidBounds } from '../layout/validate-snapshot.js';
+import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
 import { routeSections } from './ground.js';
+import type { PreparedRow } from './instances.js';
 import type { RegionView } from './region-view.js';
 import { intersects } from './visibility.js';
+
+const mismatch = 'Routing layout does not match the scene';
 
 function sameEnd(a: EdgeEnd, b: EdgeEnd) {
   return a.entityId === b.entityId && a.portId === b.portId;
 }
 
 export interface SceneRouting extends RouteIndex {
-  readonly containerBounds: ReadonlyMap<string, Bounds>;
+  readonly containerHeights: ReadonlyMap<string, number>;
 }
 
 /** Match the actual addresses and physical rows. Revisions and IDs
@@ -28,16 +31,31 @@ export function checkRouting(
   scene: SceneIndex,
   index: RouteIndex,
 ): SceneRouting {
-  const mismatch = 'Routing layout does not match the scene';
+  // Read edge metadata before validating any geometry it could affect.
+  const { edges } = snapshot;
+  check(index.edges.size === edges.length, mismatch);
+  const seen = new Set<string>();
+  forEachRow(edges, 'edges', (edge) => {
+    check(!seen.has(edge.id), mismatch);
+    seen.add(edge.id);
+    const other = index.edges.get(edge.id);
+    check(
+      !!other &&
+        edge.directed === other.directed &&
+        sameEnd(edge.source, other.source) &&
+        sameEnd(edge.target, other.target),
+      mismatch,
+    );
+  });
+  const { u, v } = snapshot.origin;
   check(
-    index.origin.u === snapshot.origin.u &&
-      index.origin.v === snapshot.origin.v &&
+    index.origin.u === u &&
+      index.origin.v === v &&
       !typedArrayLength(snapshot.edgeSpans.startU) &&
       !snapshot.corridorIds.length &&
       scene.containers.length === snapshot.containers.length &&
       scene.nodes.length === snapshot.nodes.length &&
-      scene.landmarks.length === snapshot.landmarks.length &&
-      index.edges.size === snapshot.edges.length,
+      scene.landmarks.length === snapshot.landmarks.length,
     mismatch,
   );
   function checkPorts(id: string, ports: readonly Port[]) {
@@ -55,7 +73,7 @@ export function checkRouting(
   forEachRow(snapshot.containers, 'containers', ({ id, parentId }) => {
     check(parents.get(id) === parentId, mismatch);
   });
-  const containerBounds = new Map<string, Bounds>();
+  const containerHeights = new Map<string, number>();
   forEachRow(snapshot.fragments, 'fragments', (f) => {
     const box = scene.fragments[scene.primary.get(f.logicalContainerId)!];
     check(
@@ -70,8 +88,14 @@ export function checkRouting(
     );
     checkPorts(f.logicalContainerId, f.ports ?? []);
     readValidBounds(f.bounds, box.bounds, mismatch);
-    containerBounds.set(f.logicalContainerId, box.bounds);
+    check(coversPrimary(box, box.bounds), mismatch);
+    containerHeights.set(f.logicalContainerId, box.bounds.maxHeightZ);
   });
+  for (const [id, parent] of parents) {
+    if (parent !== null) {
+      check(containerHeights.get(parent)! >= containerHeights.get(id)!, mismatch);
+    }
+  }
   for (const kind of ['nodes', 'landmarks'] as const) {
     const owners = new Map(scene[kind].map((n) => [n.id, n]));
     forEachRow(snapshot[kind], kind, (n) => {
@@ -83,57 +107,54 @@ export function checkRouting(
         mismatch,
       );
       checkPorts(n.id, n.ports);
-    });
-    forEachRow(snapshot.chunks, 'chunks', (chunk) => {
-      const columns = chunk[kind];
-      const count = typedArrayLength(columns.entityIndex);
-      check(columns.entityIndex.length === count, mismatch);
-      for (let i = 0; i < count; i++) {
-        const { id } = snapshot[kind][columns.entityIndex[i]!]!;
-        const box = index.ends.get(id)!;
-        check(
-          box.u - chunk.origin[0]! === columns.u[i] &&
-            box.v - chunk.origin[1]! === columns.v[i] &&
-            box.spanU === columns.spanU[i] &&
-            box.spanV === columns.spanV[i] &&
-            columns.baseZ[i] === 0 &&
-            box.heightEnvelope === columns.heightEnvelope[i],
-          mismatch,
-        );
-      }
+      const height = scene.placements.get(n.id)!.heightEnvelope;
+      check(
+        containerHeights.get(owner.containerId)! >= Math.max(height, Math.fround(height)),
+        mismatch,
+      );
     });
   }
-  const seen = new Set<string>();
-  forEachRow(snapshot.edges, 'edges', (edge) => {
-    check(!seen.has(edge.id), mismatch);
-    seen.add(edge.id);
-    const other = index.edges.get(edge.id);
+  forEachRow(snapshot.chunks, 'chunks', ({ nodes, landmarks }) => {
     check(
-      !!other &&
-        edge.directed === other.directed &&
-        sameEnd(edge.source, other.source) &&
-        sameEnd(edge.target, other.target),
+      nodes.entityIndex.length === typedArrayLength(nodes.entityIndex) &&
+        landmarks.entityIndex.length === typedArrayLength(landmarks.entityIndex),
       mismatch,
     );
   });
-  return { ...index, containerBounds };
+  return { ...index, containerHeights };
 }
 
-// A direct view uses the full fragment envelope or the packed object box.
-// Resolve the requested pair once, without reopening snapshot rows on pan.
-function endpointBounds(routing: SceneRouting, id: string): Bounds {
-  const owner = routing.ends.get(id)!;
-  if (owner.container) {
-    return routing.containerBounds.get(id)!;
+/** Compare the rows used to build the actual volumes, after reading host metadata. */
+export function checkRoutingRows(
+  index: RouteIndex,
+  chunk: Chunk,
+  rows: readonly PreparedRow[],
+): void {
+  for (const { record, request, u, v, z } of rows) {
+    const box = index.ends.get(record.id)!;
+    const { footprint, heightEnvelope } = request.source;
+    check(
+      box.u - chunk.origin[0]! === u &&
+        box.v - chunk.origin[1]! === v &&
+        box.spanU === footprint[0] &&
+        box.spanV === footprint[1] &&
+        z === 0 &&
+        box.heightEnvelope === heightEnvelope,
+      mismatch,
+    );
   }
-  const { u, v, spanU, spanV, heightEnvelope } = owner;
+}
+
+// Use the primary rectangle itself even if its packed bounds are conservative.
+function endpointBounds(routing: SceneRouting, id: string): Bounds {
+  const { u, v, spanU, spanV, container, heightEnvelope } = routing.ends.get(id)!;
   return {
     minU: u,
     minV: v,
     minZ: 0,
     maxU: u + spanU,
     maxV: v + spanV,
-    maxHeightZ: heightEnvelope,
+    maxHeightZ: container ? routing.containerHeights.get(id)! : heightEnvelope,
   };
 }
 

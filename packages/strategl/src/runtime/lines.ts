@@ -183,7 +183,8 @@ export function appendObjectDecor(
     ]);
   }
   if (base || debug?.ports) {
-    for (const port of ports) {
+    for (let i = 0; i < ports.length; i++) {
+      const port = ports[i]!;
       const pu = u + port.u;
       const pv = v + port.v;
       const pz = mode === 'plan' ? 0 : z + port.z;

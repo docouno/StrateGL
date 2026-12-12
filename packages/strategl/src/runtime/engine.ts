@@ -616,7 +616,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       let expected: number | undefined;
       if (candidate) {
         const rows = lodFrame!.append(candidate, drawIds, edge);
-        if (rows === null || scene !== binding) {
+        if (rows === null) {
           return;
         }
         expected = rows;
@@ -632,6 +632,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
       const prepMs = clock.now() - prepStart;
+      // A lazy contour can reenter the engine and replace the route pages.
+      // Only submit the installation and request used to price this frame.
+      if (scene !== binding || requested !== edge) {
+        return;
+      }
       const blend = lodFrame?.blend;
       if (!renderer.draw(submission, blend)) {
         continuous = false;

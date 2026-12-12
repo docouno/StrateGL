@@ -1,3 +1,4 @@
+import { typedArrayLength } from '../guards.js';
 import type {
   HighlightRole,
   HighlightTarget,
@@ -141,7 +142,7 @@ export function createHighlights(
   if (fragmentRows) {
     for (let ci = 0; ci < snapshot.chunks.length; ci++) {
       const fragments = snapshot.chunks[ci]!.ground.fragmentIndex;
-      for (let row = 0; row < fragments.length; row++) {
+      for (let row = 0, count = typedArrayLength(fragments); row < count; row++) {
         fragmentRows[fragments[row]!]!.push({ chunk: ci, row });
       }
     }

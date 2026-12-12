@@ -2,7 +2,7 @@ import { check } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { openSnapshot, type AttributePatch } from '../layout/handle.js';
-import { checkRouting, type SceneRouting } from './routing.js';
+import { checkRouting, checkRoutingRows, type SceneRouting } from './routing.js';
 import { prepareRouteIndex } from '../layout/route-index.js';
 import type { GraphLayout, Scalar } from '../layout/model.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
@@ -168,7 +168,13 @@ export function prepareScene(
     }
   }
 
-  const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents);
+  const resolveRows = (chunk: Chunk) => {
+    const rows = prepareRows(snapshot, chunk, world, accents);
+    if (routing) {
+      checkRoutingRows(routing, chunk, rows);
+    }
+    return rows;
+  };
   const rows = budget !== undefined ? snapshot.chunks.map(resolveRows) : undefined;
   const model =
     rows &&

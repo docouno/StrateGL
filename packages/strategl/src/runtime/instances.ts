@@ -161,7 +161,7 @@ export function volumeFor(
   };
 }
 
-interface PreparedRow extends Pick<ObjectEntry, 'record' | 'request' | 'u' | 'v' | 'z'> {
+export interface PreparedRow extends Pick<ObjectEntry, 'record' | 'request' | 'u' | 'v' | 'z'> {
   rank: number;
   recipe: AssemblyRender;
 }

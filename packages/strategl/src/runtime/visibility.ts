@@ -131,7 +131,8 @@ export function visibleContent(
   }
   const { snapshot, nodeCount } = index;
   const entity = rank < nodeCount ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodeCount]!;
-  for (const port of entity.ports) {
+  for (let i = 0; i < entity.ports.length; i++) {
+    const port = entity.ports[i]!;
     const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
     const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
     const row = index.entityRows[rank]!;

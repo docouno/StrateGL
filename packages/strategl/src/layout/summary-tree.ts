@@ -3,7 +3,7 @@ import { SLOT_PITCH } from './shelves.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
 import type { SummaryPeak, SummaryRegion } from './summary.js';
 import { checkDisjoint, checkGridBox } from './summary-grid.js';
-import { readValidBounds } from './validate-snapshot.js';
+import { coversPrimary, readValidBounds } from './validate-snapshot.js';
 
 export const SUMMARY_TILE_SIZE = 16;
 const CAPACITY = SUMMARY_TILE_SIZE * SUMMARY_TILE_SIZE;
@@ -154,17 +154,7 @@ function checkPrimary(fragment: PackedFragment): void {
   checkGridBox(fragment);
   const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
   readValidBounds(fragment.bounds, bounds, 'Invalid summary bounds');
-  check(
-    bounds.minU <= fragment.u &&
-      bounds.minV <= fragment.v &&
-      bounds.minZ === 0 &&
-      bounds.maxU >= fragment.u + fragment.spanU &&
-      bounds.maxV >= fragment.v + fragment.spanV,
-    'Summary bounds exclude the primary fragment',
-  );
-  for (const port of fragment.ports ?? []) {
-    check(port.z <= bounds.maxHeightZ, 'Summary bounds exclude a port');
-  }
+  check(coversPrimary(fragment, bounds), 'Summary bounds exclude the primary fragment or port');
 }
 
 function byId(a: string, b: string): number {
