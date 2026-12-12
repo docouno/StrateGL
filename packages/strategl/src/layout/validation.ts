@@ -1,7 +1,9 @@
 import { finite } from '../finite.js';
 import type {
   Container,
+  Edge,
   EdgeEnd,
+  Footprint,
   Node,
   PlacedScene,
   Point,
@@ -40,7 +42,7 @@ export function forEachRow<T>(
   }
 }
 
-function unique<T>(map: Map<string, T>, id: string, value: T, field: string): void {
+export function unique<T>(map: Map<string, T>, id: string, value: T, field: string): void {
   checkId(id, field);
   if (map.has(id)) {
     throw new Error(`Duplicate ${field}: ${id}`);
@@ -54,29 +56,40 @@ export function indexPorts(
   v: number,
   owner: string,
 ): Map<string, Port> {
+  const byId = portNames(ports, owner);
+  for (const p of byId.values()) {
+    checkPort(p, u, v, owner);
+  }
+  return byId;
+}
+
+export function portNames(ports: readonly Port[] | undefined, owner: string): Map<string, Port> {
   const byId = new Map<string, Port>();
   forEachRow(ports === undefined ? [] : ports, `ports of ${owner}`, (p) => {
     checkId(p.id, `port.id of ${owner}`);
     if (byId.has(p.id)) {
       throw new Error(`Duplicate port ${owner}/${p.id}`);
     }
-    const onFace =
-      (p.side === 'uMin' && p.u === 0) ||
-      (p.side === 'uMax' && p.u === u) ||
-      (p.side === 'vMin' && p.v === 0) ||
-      (p.side === 'vMax' && p.v === v);
-    if (
-      !onFace ||
-      !Number.isFinite(p.u) ||
-      !Number.isFinite(p.v) ||
-      !(p.u >= 0 && p.u <= u && p.v >= 0 && p.v <= v && p.z >= 0) ||
-      !Number.isFinite(p.z)
-    ) {
-      throw new Error(`Invalid coordinates or side of port ${owner}/${p.id}`);
-    }
     byId.set(p.id, p);
   });
   return byId;
+}
+
+export function checkPort(p: Port, u: number, v: number, owner: string): void {
+  const onFace =
+    (p.side === 'uMin' && p.u === 0) ||
+    (p.side === 'uMax' && p.u === u) ||
+    (p.side === 'vMin' && p.v === 0) ||
+    (p.side === 'vMax' && p.v === v);
+  if (
+    !onFace ||
+    !Number.isFinite(p.u) ||
+    !Number.isFinite(p.v) ||
+    !(p.u >= 0 && p.u <= u && p.v >= 0 && p.v <= v && p.z >= 0) ||
+    !Number.isFinite(p.z)
+  ) {
+    throw new Error(`Invalid coordinates or side of port ${owner}/${p.id}`);
+  }
 }
 
 /** A parent walk per unvisited chain gives a parent-first order without recursive calls. */
@@ -103,6 +116,52 @@ function parentOrder(containers: Map<string, Container>): string[] {
     }
   }
   return ordered;
+}
+
+type Owners = Map<string, Map<string, Port>>;
+
+export function indexObject(node: Node, owners: Owners): Footprint {
+  const { footprint = [1, 1] } = node;
+  if (
+    !Array.isArray(footprint) ||
+    footprint.length !== 2 ||
+    !uint32(footprint[0], 'spanU') ||
+    !uint32(footprint[1], 'spanV')
+  ) {
+    throw new Error(`Invalid footprint of ${node.id}`);
+  }
+  unique(owners, node.id, indexPorts(node.ports, footprint[0], footprint[1], node.id), 'entity ID');
+  return footprint;
+}
+
+export function indexEdges(
+  edges: readonly Edge[],
+  owners: Owners,
+  visit?: (edge: Edge) => void,
+): Map<string, number> {
+  function checkEnd(end: EdgeEnd): void {
+    if (!end || typeof end !== 'object') {
+      throw new Error('Invalid edge endpoint');
+    }
+    const ports = owners.get(end.entityId);
+    if (!ports || (end.portId !== undefined && !ports.has(end.portId))) {
+      throw new Error(`Unknown edge endpoint: ${end.entityId}/${end.portId ?? ''}`);
+    }
+  }
+  const edgeIndices = new Map<string, number>();
+  forEachRow(edges, 'edges', (edge, index) => {
+    unique(edgeIndices, edge.id, index, 'edge.id');
+    checkEnd(edge.source);
+    checkEnd(edge.target);
+    if (typeof edge.directed !== 'boolean') {
+      throw new Error(`Invalid directed flag: ${edge.id}`);
+    }
+    if (edge.weight !== undefined) {
+      finite(edge.weight, 'edge.weight');
+    }
+    visit?.(edge);
+  });
+  return edgeIndices;
 }
 
 export interface SceneIndex {
@@ -145,21 +204,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     if (!containers.has(node.containerId)) {
       throw new Error(`Unknown container for ${node.id}`);
     }
-    const { footprint = [1, 1] } = node;
-    if (
-      !Array.isArray(footprint) ||
-      footprint.length !== 2 ||
-      !uint32(footprint[0], 'spanU') ||
-      !uint32(footprint[1], 'spanV')
-    ) {
-      throw new Error(`Invalid footprint of ${node.id}`);
-    }
-    unique(
-      owners,
-      node.id,
-      indexPorts(node.ports, footprint[0], footprint[1], node.id),
-      'entity ID',
-    );
+    indexObject(node, owners);
     objects.set(node.id, node);
   }
   forEachRow(scene.nodes, 'nodes', addObject);
@@ -182,24 +227,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     }
   }
 
-  function checkEnd(end: EdgeEnd): void {
-    const ports = owners.get(end.entityId);
-    if (!ports || (end.portId !== undefined && !ports.has(end.portId))) {
-      throw new Error(`Unknown edge endpoint: ${end.entityId}/${end.portId ?? ''}`);
-    }
-  }
-  const edgeIndices = new Map<string, number>();
-  forEachRow(scene.edges, 'edges', (edge, index) => {
-    unique(edgeIndices, edge.id, index, 'edge.id');
-    checkEnd(edge.source);
-    checkEnd(edge.target);
-    if (typeof edge.directed !== 'boolean') {
-      throw new Error(`Invalid directed flag: ${edge.id}`);
-    }
-    if (edge.weight !== undefined) {
-      finite(edge.weight, 'edge.weight');
-    }
-  });
+  const edgeIndices = indexEdges(scene.edges, owners);
   function checkRouteEnd(id: string, end: EdgeEnd, point: Point | undefined): void {
     if (end.portId === undefined) {
       return;
@@ -234,4 +262,30 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     corridors.add(c.id);
   });
   return { parentFirst, primary, placements, edgeIndices };
+}
+
+export function verticalExtent(node: Node, base: number, height: number): {
+  top: number;
+  baseZ: number;
+  heightEnvelope: number;
+  localTop: number;
+} {
+  finite(base, 'baseZ');
+  finite(height, 'heightEnvelope');
+  const top = finite(base + height, 'object top');
+  if (base < 0 || height < 0 || (height > 0 && top <= base)) {
+    throw new Error(`Invalid vertical extent (heightEnvelope) of ${node.id}`);
+  }
+  const baseZ = finite(Math.fround(base), 'chunk-local coordinate');
+  const heightEnvelope = finite(Math.fround(height), 'heightEnvelope');
+  const localTop = finite(Math.fround(baseZ + heightEnvelope), 'local top');
+  if (height > 0 && !(localTop > baseZ)) {
+    throw new Error(`Collapsed height of ${node.id}`);
+  }
+  for (const port of node.ports ?? []) {
+    if (port.z > height) {
+      throw new Error(`Port above heightEnvelope: ${node.id}/${port.id}`);
+    }
+  }
+  return { top, baseZ, heightEnvelope, localTop };
 }

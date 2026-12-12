@@ -1,4 +1,3 @@
-import { finite } from '../finite.js';
 import { checkChunkCount } from './chunk-count.js';
 import { copyAttributes } from './attributes.js';
 import { groundColumns, objectColumns, sectionColumns } from './columns.js';
@@ -23,7 +22,7 @@ import {
   type SceneSnapshot,
 } from './snapshot.js';
 import type { MutableBounds } from './validate-snapshot.js';
-import { indexScene, uint32 } from './validation.js';
+import { indexScene, uint32, verticalExtent } from './validation.js';
 
 interface DraftChunk {
   cellU: number;
@@ -167,23 +166,16 @@ export function packScene(
     const [spanU, spanV] = node.footprint ?? [1, 1];
     const endU = positiveEnd(p.u, spanU, 'footprint width');
     const endV = positiveEnd(p.v, spanV, 'footprint depth');
-    finite(p.baseZ, 'baseZ');
-    finite(p.heightEnvelope, 'heightEnvelope');
-    const top = finite(p.baseZ + p.heightEnvelope, 'object top');
-    if (p.baseZ < 0 || p.heightEnvelope < 0 || (p.heightEnvelope > 0 && top <= p.baseZ)) {
-      throw new Error(`Invalid vertical extent of ${node.id}`);
-    }
+    const { top, baseZ, heightEnvelope, localTop } = verticalExtent(
+      node,
+      p.baseZ,
+      p.heightEnvelope,
+    );
     const chunk = chunkAt(cellAt(p.u, origin.u), cellAt(p.v, origin.v));
     const ou = chunk.origin[0]!;
     const ov = chunk.origin[1]!;
     const u = local(p.u, ou);
     const v = local(p.v, ov);
-    const baseZ = local(p.baseZ, 0);
-    const heightEnvelope = local(p.heightEnvelope, 0);
-    const localTop = finite(Math.fround(baseZ + heightEnvelope), 'local top');
-    if (p.heightEnvelope > 0 && !(localTop > baseZ)) {
-      throw new Error(`Collapsed height of ${node.id}`);
-    }
     const localMaxZ = f64AddUp(baseZ, heightEnvelope);
     froundUp(localMaxZ);
     const bounds = emptyBounds();
@@ -199,9 +191,6 @@ export function packScene(
       localTop,
     );
     for (const port of node.ports ?? []) {
-      if (port.z > p.heightEnvelope) {
-        throw new Error(`Port above heightEnvelope: ${node.id}/${port.id}`);
-      }
       include(bounds, p.u + port.u, p.v + port.v, p.baseZ + port.z);
       include(bounds, ou + u + port.u, ov + v + port.v, baseZ + port.z);
     }

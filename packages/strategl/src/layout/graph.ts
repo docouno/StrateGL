@@ -1,0 +1,155 @@
+import { copyAttributes } from './attributes.js';
+import type { Container, Edge, Landmark, LayoutGraph, LayoutLeaf, Node, Port } from './model.js';
+import {
+  checkId,
+  forEachRow,
+  indexEdges,
+  indexObject,
+  portNames,
+  unique,
+  verticalExtent,
+} from './validation.js';
+
+export interface Box {
+  u: number;
+  v: number;
+  spanU: number;
+  spanV: number;
+}
+
+export interface Item extends Box {
+  readonly id: string;
+  readonly heightEnvelope: number;
+}
+
+export interface Group extends Box {
+  readonly container: LayoutGraph['containers'][number];
+  readonly children: Group[];
+  readonly items: Item[];
+  readonly fragmentId: string;
+  nested: boolean;
+  leaf?: Box & { grid: LayoutLeaf['grid'] };
+}
+
+/** Child order follows the table even when a parent comes after its children. */
+function preorder(groups: Map<string, Group>): Group[] {
+  let root: Group | undefined;
+  for (const group of groups.values()) {
+    const { parentId } = group.container;
+    if (parentId === null) {
+      if (root) {
+        throw new Error('Expected only one root container');
+      }
+      root = group;
+    } else {
+      const parent = groups.get(parentId);
+      if (!parent) {
+        throw new Error(`Unknown parent container: ${parentId}`);
+      }
+      parent.children.push(group);
+    }
+  }
+  if (!root) {
+    throw new Error('Missing root container');
+  }
+  const pending = [root];
+  const order: Group[] = [];
+  while (pending.length) {
+    const group = pending.pop()!;
+    order.push(group);
+    // Unary wrappers do not count as a branch for the spacing profile.
+    const nested = group.nested || group.children.length > 1 || group.items.length > 0;
+    for (let i = group.children.length - 1; i >= 0; i--) {
+      const child = group.children[i]!;
+      child.nested = nested;
+      pending.push(child);
+    }
+  }
+  // With one parent per non-root and no missing references, only cycles can disconnect rows.
+  if (order.length !== groups.size) {
+    throw new Error('Cycle in containers');
+  }
+  return order;
+}
+
+interface PreparedGraph {
+  order: Group[];
+  objects: Map<string, Item>;
+  containers: Container[];
+  nodes: Node[];
+  landmarks: Landmark[];
+  edges: Edge[];
+}
+
+export function prepareGraph(graph: LayoutGraph): PreparedGraph {
+  const groups = new Map<string, Group>();
+  const owners = new Map<string, Map<string, Port>>();
+  const containers: Container[] = [];
+  forEachRow(graph.containers, 'containers', (container) => {
+    const { id, parentId, ports } = container;
+    unique(
+      groups,
+      id,
+      {
+        container,
+        children: [],
+        items: [],
+        fragmentId: 'p:' + id,
+        nested: false,
+        u: 0,
+        v: 0,
+        spanU: 0,
+        spanV: 0,
+      },
+      'container.id',
+    );
+    // Container port coordinates can only be checked after packing the children.
+    owners.set(id, portNames(ports, id));
+    containers.push({ id, parentId });
+  });
+
+  const objects = new Map<string, Item>();
+  function addObject(input: LayoutGraph['nodes'][number]): Node {
+    const { id, containerId, footprint, heightEnvelope = 1, attributes, ports } = input;
+    const owner = groups.get(containerId);
+    if (!owner) {
+      throw new Error(`Unknown container for ${id}`);
+    }
+    const [spanU, spanV] = indexObject(input, owners);
+    verticalExtent(input, 0, heightEnvelope);
+    const item = { id, heightEnvelope, u: 0, v: 0, spanU, spanV };
+    owner.items.push(item);
+    objects.set(id, item);
+    return {
+      id,
+      containerId,
+      ...(footprint === undefined ? {} : { footprint }),
+      ...(ports === undefined ? {} : { ports }),
+      ...(attributes === undefined ? {} : { attributes: copyAttributes(attributes) }),
+    };
+  }
+  const nodes: Node[] = [];
+  const landmarks: Landmark[] = [];
+  forEachRow(graph.nodes, 'nodes', (node) => nodes.push(addObject(node)));
+  forEachRow(graph.landmarks, 'landmarks', (landmark) => {
+    checkId(landmark.kind, 'landmark.kind');
+    landmarks.push({ ...addObject(landmark), kind: landmark.kind });
+  });
+  const order = preorder(groups);
+  const edges: Edge[] = [];
+  indexEdges(graph.edges, owners, (edge) => {
+    const { id, source, target, directed, weight, metadata } = edge;
+    if (weight !== undefined && weight < 0) {
+      throw new Error(`Negative edge weight: ${id}`);
+    }
+    edges.push({
+      id,
+      source,
+      target,
+      directed,
+      ...(weight === undefined ? {} : { weight }),
+      ...(metadata === undefined ? {} : { metadata: copyAttributes(metadata, true) }),
+    });
+  });
+  return { order, objects, containers, nodes, landmarks, edges };
+}
