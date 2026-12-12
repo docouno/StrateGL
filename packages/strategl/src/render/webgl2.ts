@@ -1,7 +1,9 @@
+import type { LodTransition } from './lod-pass.js';
 import { check } from '../guards.js';
 import type {
   RenderBackend,
   RenderBackendState,
+  RenderFrame,
   RenderOverlay,
   RenderRect,
   RenderView,
@@ -20,6 +22,7 @@ import {
   prepareTemplate,
   readChunk,
   readFrame,
+  readRect,
   readInstancePatches,
   readPolylines,
   validateChunk,
@@ -63,6 +66,19 @@ export function createWebGL2Backend(
   return createBackend(canvas, options, false).backend;
 }
 
+/** @experimental Spike #10 only. Transitions operate on opaque volumes in a single view. */
+export interface ExperimentalLodBackend extends WebGL2Backend {
+  drawTransition(frame: RenderFrame, transition: LodTransition): boolean;
+}
+
+export function createExperimentalLodBackend(
+  canvas: Canvas,
+  options: WebGL2BackendOptions = {},
+): ExperimentalLodBackend {
+  const { backend, drawTransition } = createBackend(canvas, options, false, true);
+  return Object.assign(backend, { drawTransition });
+}
+
 export function createOwnedWebGL2Backend(
   canvas: Canvas,
   options: WebGL2BackendOptions,
@@ -98,7 +114,12 @@ function rendererName(gl: WebGL2RenderingContext): string | null {
   }
 }
 
-function createBackend(canvas: Canvas, options: WebGL2BackendOptions, ownsContext: boolean) {
+function createBackend(
+  canvas: Canvas,
+  options: WebGL2BackendOptions,
+  ownsContext: boolean,
+  experimentalLod = false,
+) {
   let gl: WebGL2RenderingContext | null;
   try {
     gl = canvas.getContext('webgl2', {
@@ -199,7 +220,7 @@ function createBackend(canvas: Canvas, options: WebGL2BackendOptions, ownsContex
         }
       }
       completionEnum = context.getExtension('KHR_parallel_shader_compile')?.COMPLETION_STATUS_KHR;
-      generation = new WebGLRenderer(context, ownsContext);
+      generation = new WebGLRenderer(context, ownsContext, experimentalLod);
       renderer = generation;
     } catch (cause) {
       // Keep factory callbacks asynchronous even when allocation fails.
@@ -541,49 +562,7 @@ function createBackend(canvas: Canvas, options: WebGL2BackendOptions, ownsContex
     },
 
     draw(input) {
-      if (state !== 'ready' || !renderer || context.isContextLost()) {
-        return false;
-      }
-      // The engine supplies its own reusable frame. Standalone callers can
-      // execute callbacks while their frame and view properties are read.
-      const frame = ownsContext ? input : readFrame(input);
-      const active = renderer;
-      if (state !== 'ready' || !active || context.isContextLost()) {
-        return false;
-      }
-      const { widthPx, heightPx, camera } = frame;
-      if (!widthPx || !heightPx || !camera.widthCss || !camera.heightCss) {
-        return false;
-      }
-      if (widthPx !== context.drawingBufferWidth || heightPx !== context.drawingBufferHeight) {
-        throw new RangeError('Frame pixel dimensions must match the canvas drawing buffer');
-      }
-      checkView(frame);
-      const views = frame.views;
-      if (views) {
-        for (let i = 0; i < views.length; i++) {
-          const view = views[i]!;
-          checkRect(view.rectCss);
-          if (view.clipCss) {
-            checkRect(view.clipCss);
-          }
-          checkView(view);
-        }
-      }
-      try {
-        active.draw(frame, chunks);
-        if (renderer !== active || context.isContextLost()) {
-          return false;
-        }
-        chunkUploads = pendingChunkUploads;
-        previewChunkUploads = pendingPreviewUploads;
-        attributeUploadBytes = active.attributeUploadBytes;
-        pendingChunkUploads = pendingPreviewUploads = active.attributeUploadBytes = 0;
-        return true;
-      } catch (cause) {
-        fail(cause);
-        return false;
-      }
+      return submit(input);
     },
 
     dispose() {
@@ -600,5 +579,75 @@ function createBackend(canvas: Canvas, options: WebGL2BackendOptions, ownsContex
       transition('disposed');
     },
   };
-  return { backend, batchSceneChunks, installSceneChunk };
+  function submit(input: RenderFrame, transition?: LodTransition): boolean {
+    if (state !== 'ready' || !renderer || context.isContextLost()) {
+      return false;
+    }
+    // The engine supplies its own reusable frame. Standalone callers can
+    // execute callbacks while their frame and view properties are read.
+    const frame = ownsContext ? input : readFrame(input);
+    const active = renderer;
+    if (state !== 'ready' || !active || context.isContextLost()) {
+      return false;
+    }
+    const { widthPx, heightPx, camera } = frame;
+    if (!widthPx || !heightPx || !camera.widthCss || !camera.heightCss) {
+      return false;
+    }
+    if (widthPx !== context.drawingBufferWidth || heightPx !== context.drawingBufferHeight) {
+      throw new RangeError('Frame pixel dimensions must match the canvas drawing buffer');
+    }
+    checkView(frame);
+    if (transition) {
+      if (
+        frame.views?.length ||
+        !Number.isFinite(transition.progress) ||
+        transition.progress < 0 ||
+        transition.progress > 1 ||
+        (transition.method !== 'bayer' && transition.method !== 'composite')
+      ) {
+        throw new RangeError('Invalid LOD transition');
+      }
+      if (transition.clipCss) {
+        checkRect(transition.clipCss);
+      }
+      checkView({ ...frame, chunks: transition.next });
+    }
+    const views = frame.views;
+    if (views) {
+      for (let i = 0; i < views.length; i++) {
+        const view = views[i]!;
+        checkRect(view.rectCss);
+        if (view.clipCss) {
+          checkRect(view.clipCss);
+        }
+        checkView(view);
+      }
+    }
+    try {
+      active.draw(frame, chunks, transition);
+      if (renderer !== active || context.isContextLost()) {
+        return false;
+      }
+      chunkUploads = pendingChunkUploads;
+      previewChunkUploads = pendingPreviewUploads;
+      attributeUploadBytes = active.attributeUploadBytes;
+      pendingChunkUploads = pendingPreviewUploads = active.attributeUploadBytes = 0;
+      return true;
+    } catch (cause) {
+      fail(cause);
+      return false;
+    }
+  }
+
+  function drawTransition(frame: RenderFrame, transition: LodTransition): boolean {
+    const { next, method, progress, clipCss } = transition;
+    return submit(frame, {
+      next: [...next],
+      method,
+      progress,
+      ...(clipCss ? { clipCss: readRect(clipCss) } : {}),
+    });
+  }
+  return { backend, batchSceneChunks, installSceneChunk, drawTransition };
 }

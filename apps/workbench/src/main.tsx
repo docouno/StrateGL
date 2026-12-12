@@ -8,8 +8,14 @@ if (!element) {
   throw new Error('Missing application root.');
 }
 
-createRoot(element).render(
-  <StrictMode>
-    <Workbench />
-  </StrictMode>,
-);
+if (new URLSearchParams(location.search).get('spike') === 'lod') {
+  import('./lod/lab.js').catch((error: unknown) => {
+    element.textContent = String(error);
+  });
+} else {
+  createRoot(element).render(
+    <StrictMode>
+      <Workbench />
+    </StrictMode>,
+  );
+}

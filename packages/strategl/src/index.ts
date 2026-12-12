@@ -52,6 +52,8 @@ export {
 export type * from './render/backend.js';
 export {
   createWebGL2Backend,
+  createExperimentalLodBackend,
+  type ExperimentalLodBackend,
   type WebGL2Backend,
   type WebGL2BackendOptions,
 } from './render/webgl2.js';
@@ -69,3 +71,4 @@ export {
   type SceneOptions,
 } from './runtime/engine.js';
 export type { CssRect, DebugFlags, SpecimenPreview } from './runtime/previews.js';
+export type { LodTransition } from './render/lod-pass.js';
