@@ -171,6 +171,45 @@ it('keeps a sub-Float32 tail of a fractional span inside the transferred search 
   expect(pick({ ...data, camera, xCss: 32 + 2 ** -16, yCss: 32 })).toMatchObject({ id: 'root' });
 });
 
+it('rejects a fractional grid footprint even when its iterator yields integers', () => {
+  const footprint = [3.5, 1] as const;
+  Object.defineProperty(footprint, Symbol.iterator, { value: () => [1, 1].values() });
+  const node = { id: 'left', containerId: 'root', footprint };
+  expect(() => layoutGraph({ ...scene(), nodes: [node], edges: [] })).toThrow(
+    /integer grid footprint/,
+  );
+});
+
+it.each(['layout', 'pack'] as const)(
+  'captures the indexed footprint only once during %s',
+  (step) => {
+    const input = scene();
+    const width = step === 'layout' ? 2 : 1.5;
+    const depth = step === 'layout' ? 3 : 0.75;
+    const reads = { pair: 0, u: 0, v: 0 };
+    const pair: [number, number] = [width, depth];
+    Object.defineProperties(pair, {
+      0: { get: () => (++reads.u === 1 ? width : 1) },
+      1: { get: () => (++reads.v === 1 ? depth : 1) },
+      [Symbol.iterator]: { value: () => [1, 1].values() },
+    });
+    const node = {
+      ...input.nodes[0]!,
+      ports: [{ ...input.nodes[0]!.ports![0]!, u: width }],
+      get footprint() {
+        reads.pair++;
+        return pair;
+      },
+    };
+    const source = { ...input, nodes: [node, input.nodes[1]!] };
+    const placed = step === 'layout' ? layoutGraph(source).scene : source;
+    const { snapshot } = transfer(placed);
+    const nodes = snapshot.chunks[0]!.nodes;
+    expect([nodes.spanU[0], nodes.spanV[0]]).toEqual([width, depth]);
+    expect(reads).toEqual({ pair: 1, u: 1, v: 1 });
+  },
+);
+
 it('rejects fractional grid slots, out-of-bounds ports and collapsed physical extents', () => {
   const input = scene();
   expect(() => layoutGraph(input)).toThrow(/integer grid footprint/);

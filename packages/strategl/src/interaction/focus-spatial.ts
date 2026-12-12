@@ -182,7 +182,11 @@ function projectNodeBox(
 }
 
 /** Sorts leaf orders by Hilbert key in a separate frame so sort scratch is released before tree allocation. */
-function sortLeafOrder(orders: Uint32Array, centers: Float64Array): Uint32Array {
+function sortLeafOrder(
+  orders: Uint32Array,
+  centers: Float64Array,
+  regionAt?: (order: number) => number,
+): Uint32Array {
   const n = orders.length;
   let minU = Infinity;
   let maxU = -Infinity;
@@ -212,6 +216,14 @@ function sortLeafOrder(orders: Uint32Array, centers: Float64Array): Uint32Array 
   const scratch = new Uint32Array(n);
   const counts = new Uint32Array(256);
   radixSortIndices(leafOrder, keys, scratch, counts);
+  if (regionAt) {
+    // Keep every region contiguous even when adjacent strips quantize to
+    // the same Hilbert keys. Stable sorting preserves locality within each.
+    for (let i = 0; i < n; i++) {
+      keys[i] = regionAt(orders[i]!) + 1;
+    }
+    radixSortIndices(leafOrder, keys, scratch, counts);
+  }
   for (let i = 0; i < n; i++) {
     leafOrder[i] = orders[leafOrder[i]!]!;
   }
@@ -221,6 +233,7 @@ function sortLeafOrder(orders: Uint32Array, centers: Float64Array): Uint32Array 
 export function buildFocusSpatialTree(
   orders: Uint32Array,
   centers: Float64Array,
+  regionAt?: (order: number) => number,
 ): FocusSpatialTree {
   const n = orders.length;
   if (n < RADIX_SORT_THRESHOLD) {
@@ -232,7 +245,7 @@ export function buildFocusSpatialTree(
     };
   }
 
-  const leafOrder = sortLeafOrder(orders, centers);
+  const leafOrder = sortLeafOrder(orders, centers, regionAt);
 
   let levelCount = 0;
   let totalNodes = 0;

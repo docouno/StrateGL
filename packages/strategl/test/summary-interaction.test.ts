@@ -17,6 +17,9 @@ import {
   type TargetView,
 } from '../src/interaction/target-index.js';
 import { layoutGraph, packScene } from '../src/layout.js';
+import { buildOverviewIndex } from '../src/layout/overview-index.js';
+import { buildSummaries } from '../src/layout/summary.js';
+import { chooseRegions, type RegionView } from '../src/runtime/region-view.js';
 import { summaryGraph } from './summary-fixture.js';
 
 function snapshot(landmark = false) {
@@ -35,6 +38,7 @@ function view(peakA?: string): TargetView {
     return peakA === undefined ? undefined : 'A';
   }
   return {
+    regionByFragment: Int32Array.of(-1, 0, 0, 0, 1),
     collapsedAncestor,
     peak: (id) => (id === 'A' ? peakA : id === 'B' ? 'n12' : undefined),
     visible: (id) => collapsedAncestor(id) === undefined || id === peakA || id === 'n12',
@@ -54,12 +58,20 @@ it('prunes hidden subtrees of the resident spatial index after a peak change', (
       }).scene,
     ),
   );
+  const regionByFragment = Int32Array.of(0);
+  index.view = {
+    regionByFragment,
+    visible: () => true,
+    peak: () => undefined,
+    collapsedAncestor: () => undefined,
+  };
   const table = buildFocusTraversal(index);
   const camera = { mode: 'plan' as const, centerU: 120, centerV: 120 };
   expect(table.byDirection('n0', 'ArrowRight', camera)).not.toBe('n0');
   for (const promoted of ['n0', 'n4095', 'n0']) {
     let queries = 0;
     index.view = {
+      regionByFragment,
       visible: (id) => id === 'R' || id === promoted,
       peak: (id) => (id === 'R' ? promoted : undefined),
       collapsedAncestor(id) {
@@ -77,70 +89,109 @@ it('prunes hidden subtrees of the resident spatial index after a peak change', (
   }
 });
 
-it('prunes interleaved Hilbert buckets even when their preorder ranges bracket the peak', () => {
-  // The distant sibling quantizes both rows of A to the same Hilbert ordinate.
-  // Every spatial bucket then mixes descendants before and after the peak.
+it('prunes interleaved strips within one region and across two adjacent regions', () => {
+  // C quantizes both rows to the same Hilbert ordinate. Ungrouped buckets
+  // straddle the peak of R or mix hidden descendants of both A and B.
   const width = 2048;
   const containers = [
-    { id: 'A', parentId: null },
-    ...Array.from({ length: 2 * width }, (_, i) => ({ id: 'c' + i, parentId: 'A' })),
-    { id: 'B', parentId: null },
+    { id: 'R', parentId: null },
+    { id: 'A', parentId: 'R' },
+    { id: 'B', parentId: 'R' },
+    ...Array.from({ length: 2 * width }, (_, i) => ({
+      id: 'c' + i,
+      parentId: i < width ? 'A' : 'B',
+    })),
+    { id: 'C', parentId: null },
   ];
   const fragments = containers.map(({ id, parentId }, i) => ({
     fragmentId: 'p:' + id,
     logicalContainerId: id,
     spatialHostId: parentId ?? id,
     role: 'primary' as const,
-    u: parentId ? (i - 1) % width : 0,
-    v: parentId ? Math.floor((i - 1) / width) : id === 'B' ? 65536 : 0,
-    spanU: id === 'A' ? width : 1,
-    spanV: id === 'A' ? 2 : 1,
+    u: i < 3 ? 0 : (i - 3) % width,
+    v: id === 'C' ? 65536 : id === 'B' || parentId === 'B' ? 1 : 0,
+    spanU: i < 3 ? width : 1,
+    spanV: id === 'R' ? 2 : 1,
   }));
-  const leaves = fragments.slice(1);
-  const index = buildTargetIndex(
-    packScene({
-      origin: { u: 0, v: 0 },
-      containers,
-      fragments,
-      nodes: leaves.map(({ logicalContainerId }, i) => ({
-        id: 'n' + i,
-        containerId: logicalContainerId,
-      })),
-      placements: leaves.map(({ fragmentId, u, v }, i) => ({
-        entityId: 'n' + i,
-        fragmentId,
-        u,
-        v,
-        baseZ: 0,
-        heightEnvelope: 1,
-      })),
-      landmarks: [],
-      corridors: [],
-      routes: [],
-      edges: [],
-    }),
+  const leaves = fragments.slice(3);
+  const scene = packScene({
+    origin: { u: 0, v: 0 },
+    containers,
+    fragments,
+    nodes: leaves.map(({ logicalContainerId }, i) => ({
+      id: 'n' + i,
+      containerId: logicalContainerId,
+    })),
+    placements: leaves.map(({ fragmentId, u, v }, i) => ({
+      entityId: 'n' + i,
+      fragmentId,
+      u,
+      v,
+      baseZ: 0,
+      heightEnvelope: 1,
+    })),
+    landmarks: [],
+    corridors: [],
+    routes: [],
+    edges: [],
+  });
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot: scene },
+    () => true,
+    () => true,
+    true,
   );
-  const table = buildFocusTraversal(index);
-  const camera = { mode: 'plan' as const, centerU: 900, centerV: 1 };
-  expect(table.byDirection('n2048', 'ArrowRight', camera)).toBe('n2049');
-  for (const peak of ['n2048', 'n4095', 'n2048']) {
-    let queries = 0;
-    index.view = {
-      visible(id) {
-        queries++;
-        return id === 'A' || id === 'B' || id === peak || id === 'n4096';
-      },
-      peak: (id) => (id === 'A' ? peak : undefined),
-      collapsedAncestor(id) {
-        queries++;
-        return id === 'A' || id === 'B' || id === 'n4096' ? undefined : 'A';
-      },
+  const index = getControllerTargetIndex(controller)!;
+  const camera = { mode: 'plan' as const, centerU: 900, centerV: 1.5 };
+  for (const split of [false, true]) {
+    presentation.reset(true);
+    controller.setScene(scene);
+    const model = buildSummaries(scene, split ? ['A', 'B'] : ['R'], () => 0.25);
+    model.preparePatch('n2048', 0.5)!.commit();
+    const overview = {
+      model,
+      index: buildOverviewIndex(model.regions, scene.geometryRevision),
+      silhouettes: [],
     };
-    for (const current of [peak, null, 'A']) {
-      queries = 0;
-      expect(table.byDirection(current, 'ArrowRight', camera)).toBe(peak);
-      expect(queries).toBeLessThan(256);
+    let regions: RegionView | undefined;
+    function show(pitch: number) {
+      regions = chooseRegions(overview, controller, { cellPitchCss: () => pitch }, regions)!;
+      presentation.prepare(regions.targets, undefined);
+      presentation.commit();
+      presentation.flush();
     }
+
+    show(100);
+    const table = buildFocusTraversal(index);
+    const right = (id: string | null) => table.byDirection(id, 'ArrowRight', camera);
+    expect(right('n0')).toBe('n1');
+    expect(right('n2048')).toBe('n2049');
+    for (const height of [0.25, 1, 0.25]) {
+      model.preparePatch('n4095', height)?.commit();
+      show(1);
+      const peak = height === 1 ? 'n4095' : 'n2048';
+      const owner = split ? 'B' : 'R';
+      expect(index.view!.peak(owner)).toBe(peak);
+      const ancestors = vi.spyOn(index.view!, 'collapsedAncestor');
+      const visibility = vi.spyOn(index.view!, 'visible');
+      function expectRight(from: string | null, to: string) {
+        ancestors.mockClear();
+        visibility.mockClear();
+        expect(right(from)).toBe(to);
+        expect(ancestors.mock.calls.length + visibility.mock.calls.length).toBeLessThan(256);
+      }
+      if (split) {
+        expectRight('n0', height === 1 ? 'n4095' : 'n0');
+      }
+      expectRight(peak, peak);
+      expectRight(null, split && height === 1 ? 'n0' : peak);
+      expectRight(owner, peak);
+      ancestors.mockRestore();
+      visibility.mockRestore();
+    }
+    show(100);
+    expect(right('n0')).toBe('n1');
+    expect(right('n2048')).toBe('n2049');
   }
 });
 

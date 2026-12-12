@@ -615,7 +615,9 @@ export function attachAccessibility(
       return;
     }
     const intent = sceneChanged || viewChanged ? null : pending;
-    if (sceneChanged) {
+    // Replacing summary regions on the same snapshot withdraws its view
+    // before publishing a different static partition for spatial traversal.
+    if (sceneChanged || (viewChanged && nextTargets === null)) {
       snapshot = nextSnapshot;
       index = nextIndex;
       traversal = undefined;

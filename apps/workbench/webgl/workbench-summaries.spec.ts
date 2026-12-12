@@ -167,9 +167,7 @@ for (const dpr of [1, 2]) {
   });
 }
 
-test('preserves the overview on drawer changes and flies to a hidden specimen on Enter', async ({
-  page,
-}) => {
+async function collapsedWithFocus(page: Page) {
   await page.setViewportSize({ width: 360, height: 720 });
   await openApp(page, query + 'plan');
   const assets = page.getByRole('button', { name: 'Assets', exact: true });
@@ -180,6 +178,36 @@ test('preserves the overview on drawer changes and flies to a hidden specimen on
   await expect.poll(async () => (await frame(page)).focusedId).toBe('n11');
   const overview = await wheel(page, 300);
   expect(overview.focusedId).toBe('A');
+  return { assets, surface, overview };
+}
+
+test('gives Escape to the open drawer before clearing graph focus or selection', async ({
+  page,
+}) => {
+  const { assets, surface } = await collapsedWithFocus(page);
+  await page.keyboard.press('d');
+  await expect(assets).toHaveAttribute('aria-expanded', 'true');
+  await expect(surface).toBeFocused();
+  await page.keyboard.press('Shift+Escape');
+  await expect(assets).toHaveAttribute('aria-expanded', 'true');
+  await page.keyboard.press('Escape');
+  await expect(assets).toHaveAttribute('aria-expanded', 'false');
+  await expect(surface).toBeFocused();
+  await waitIdle(page);
+  expect(await frame(page)).toMatchObject({ focusedId: 'A', selection: ['n2'] });
+  expect(await wheel(page, -300)).toMatchObject({ focusedId: 'n11', selection: ['n2'] });
+
+  await page.keyboard.press('Escape');
+  await expect.poll(async () => (await frame(page)).focusedId).toBeNull();
+  expect((await frame(page)).selection).toEqual(['n2']);
+  await page.keyboard.press('Escape');
+  await expect.poll(async () => (await frame(page)).selection).toEqual([]);
+});
+
+test('preserves the overview on drawer changes and flies to a hidden specimen on Enter', async ({
+  page,
+}) => {
+  const { assets, surface, overview } = await collapsedWithFocus(page);
   const before = camera(overview);
   await assets.click();
   await page.getByRole('button', { name: 'Close panel' }).click();

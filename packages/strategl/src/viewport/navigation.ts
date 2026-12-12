@@ -167,7 +167,8 @@ export function attachNavigation<Press>(
     surface.setPointerCapture(event.pointerId);
     // Keep native text selection and drag-and-drop from taking over this pan.
     event.preventDefault();
-    contacts.push({ id: event.pointerId, x, y, valid: true });
+    const contact = { id: event.pointerId, x, y, valid: true };
+    contacts.push(contact);
     dragging = contacts.length > 1;
     press = tap;
     if (!dragging) {
@@ -178,6 +179,9 @@ export function attachNavigation<Press>(
     surface.focus({ preventScroll: true });
     if (contacts.length === 2) {
       pointer?.clearHover();
+    } else if (contacts[0] === contact && !dragging && event.pointerType !== 'touch') {
+      // The mouse can press without moving after blur cleared its position.
+      pointer?.hover(contact.x, contact.y, true);
     }
   }
 

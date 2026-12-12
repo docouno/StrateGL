@@ -10,9 +10,15 @@ import { queryFrustumChunks } from '../viewport/frustum.js';
 
 const KINDS = ['nodes', 'landmarks'] as const;
 
-export interface PlanOrder {
-  readonly cuts: number[];
-  unsorted: boolean;
+function rowCount(chunk: Chunk) {
+  return chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length;
+}
+
+function rankAt(chunk: Chunk, row: number, nodes: number) {
+  const count = chunk.nodes.entityIndex.length;
+  return row < count
+    ? chunk.nodes.entityIndex[row]!
+    : nodes + chunk.landmarks.entityIndex[row - count]!;
 }
 
 // Ground can fill a neighboring chunk even when all of its objects are far
@@ -70,17 +76,84 @@ function overlaps(
 export function orderedPlanChunks(
   snapshot: SceneSnapshot,
   index: SpatialIndex,
-): Map<number, PlanOrder> {
-  const tree = decodeSpatialIndex(index);
-  const orders = new Map<number, PlanOrder>();
-  function order(i: number): PlanOrder {
-    let entry = orders.get(i);
-    if (!entry) {
-      entry = { cuts: [], unsorted: false };
-      orders.set(i, entry);
+): Map<number, Uint8Array> {
+  const nodes = snapshot.nodes.length;
+  const orders = new Map<number, Uint8Array>();
+  const unsorted = new Set<number>();
+  const whole = new Uint8Array(0);
+  let contiguous = true;
+  let next = 0;
+  let natural = true;
+  snapshot.chunks.forEach((chunk, ci) => {
+    const count = rowCount(chunk);
+    let previous = -1;
+    for (let i = 0; i < count; i++) {
+      const rank = rankAt(chunk, i, nodes);
+      if (rank !== next++) {
+        natural = false;
+      }
+      if (i && rank !== previous + 1) {
+        contiguous = false;
+        if (rank < previous) {
+          unsorted.add(ci);
+        }
+      }
+      previous = rank;
     }
-    return entry;
+  });
+  // When ranks form whole chunks, their order alone handles every overlap.
+  if (contiguous) {
+    if (!natural) {
+      snapshot.chunks.forEach((chunk, ci) => {
+        if (rowCount(chunk)) {
+          orders.set(ci, whole);
+        }
+      });
+    }
+    return orders;
   }
+  // Imported snapshots can store rows out of source order. Only consecutive
+  // ranks can be grouped in those chunks, regardless of spatial overlap.
+  for (const ci of unsorted) {
+    const chunk = snapshot.chunks[ci]!;
+    const cuts = new Uint8Array(rowCount(chunk));
+    for (let i = 1; i < cuts.length; i++) {
+      cuts[i] = Number(rankAt(chunk, i, nodes) !== rankAt(chunk, i - 1, nodes) + 1);
+    }
+    orders.set(ci, cuts);
+  }
+  // Keep one marker per possible row boundary, even when many protrusions
+  // or neighboring chunks require the same cut.
+  function split(ci: number, rank: number) {
+    if (unsorted.has(ci)) {
+      return;
+    }
+    const chunk = snapshot.chunks[ci]!;
+    const count = rowCount(chunk);
+    if (!orders.has(ci)) {
+      orders.set(ci, whole);
+    }
+    if (rank <= rankAt(chunk, 0, nodes) || rank > rankAt(chunk, count - 1, nodes)) {
+      return;
+    }
+    let low = 1;
+    let high = count - 1;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (rankAt(chunk, mid, nodes) < rank) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    let cuts = orders.get(ci)!;
+    if (cuts === whole) {
+      cuts = new Uint8Array(count);
+      orders.set(ci, cuts);
+    }
+    cuts[low] = 1;
+  }
+  const tree = decodeSpatialIndex(index);
   const options = { out: [] as number[] };
   const query = {
     mode: 'plan' as const,
@@ -98,9 +171,6 @@ export function orderedPlanChunks(
     for (const kind of KINDS) {
       const rows = chunk[kind];
       for (let i = 0; i < rows.entityIndex.length; i++) {
-        if (i > 0 && rows.entityIndex[i]! < rows.entityIndex[i - 1]!) {
-          order(ci).unsorted = true;
-        }
         const u = rows.u[i]!;
         const v = rows.v[i]!;
         const spanU = rows.spanU[i]!;
@@ -113,7 +183,6 @@ export function orderedPlanChunks(
         query.centerV = ov + (v + spanV / 2);
         query.widthCss = spanU;
         query.heightCss = spanV;
-        let split = false;
         for (const other of queryFrustumChunks(index, query, options)) {
           if (other === ci) {
             continue;
@@ -122,18 +191,20 @@ export function orderedPlanChunks(
           const localU = ou - target.origin[0]! + u;
           const localV = ov - target.origin[1]! + v;
           if (overlaps(tree, other, target, localU, localV, spanU, spanV)) {
-            order(other).cuts.push(rank);
-            split = true;
+            split(other, rank);
+            // No break before a protrusion that precedes the entire neighbor.
+            // Those following it can all share the same break after its last row.
+            if (unsorted.has(other)) {
+              split(ci, rank);
+            } else {
+              const first = rankAt(target, 0, nodes);
+              const last = rankAt(target, rowCount(target) - 1, nodes);
+              split(ci, rank < first ? 0 : Math.min(rank, last + 1));
+            }
           }
-        }
-        if (split) {
-          order(ci).cuts.push(rank);
         }
       }
     }
   });
-  for (const { cuts } of orders.values()) {
-    cuts.sort((a, b) => a - b);
-  }
   return orders;
 }

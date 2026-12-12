@@ -402,6 +402,58 @@ test('captures region IDs once before resolving the replacement recipes', async 
   await expect.poll(hover).toBe('n9');
 });
 
+for (const option of ['summaryRegions', 'containerAccents'] as const) {
+  test(`keeps the active scene if ${option} detaches the replacement`, async ({ page }) => {
+    await summaryPage(page, { center: 'n9' });
+    const proof = await page.evaluate((option) => {
+      const { engine } = window.runtimeLab;
+      const { scene } = window.summaryLab;
+      const next = structuredClone(scene);
+      const summaryRegions = ['A', 'B'];
+      function detach() {
+        const { buffer } = next.edgeSpans.offsets;
+        structuredClone(buffer, { transfer: [buffer] });
+      }
+      if (option === 'summaryRegions') {
+        Object.defineProperty(summaryRegions, 0, {
+          get() {
+            detach();
+            return 'A';
+          },
+        });
+      }
+      class Accents extends Map<string, string> {
+        override [Symbol.iterator]() {
+          if (option === 'containerAccents') {
+            detach();
+          }
+          return super[Symbol.iterator]();
+        }
+      }
+      let rejected = false;
+      try {
+        engine.setScene(next, { summaryRegions, containerAccents: new Accents() });
+      } catch (error) {
+        rejected = error instanceof RangeError;
+      }
+      const { frameId } = engine.getStats();
+      engine.patchAttribute('n0', 'metric', 0);
+      return {
+        frameId,
+        rejected,
+        active: scene.nodes[0]!.attributes['metric'],
+        candidate: next.nodes[0]!.attributes['metric'],
+      };
+    }, option);
+    expect(proof).toMatchObject({ rejected: true, active: 0, candidate: 1 });
+    await rendered(page, proof.frameId);
+    await page.mouse.click(320, 210);
+    expect(await page.evaluate(() => window.runtimeLab.engine.interaction.selection)).toEqual([
+      'n9',
+    ]);
+  });
+}
+
 test('validates replacement options atomically and reuses a copied list across pack changes', async ({
   page,
 }) => {

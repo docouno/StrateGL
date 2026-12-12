@@ -1,5 +1,9 @@
 import type { InteractionController } from '../interaction/controller.js';
-import { getControllerTargetIndex, type TargetView } from '../interaction/target-index.js';
+import {
+  getControllerTargetIndex,
+  regionForSlot,
+  type TargetView,
+} from '../interaction/target-index.js';
 import type { ViewportCamera } from '../viewport/camera.js';
 import type { SceneBinding } from './scene.js';
 
@@ -65,18 +69,10 @@ function targetView(
   const index = getControllerTargetIndex(controller)!;
   function regionOf(id: string): number {
     const slot = index.slots.get(id);
-    if (slot === undefined) {
-      return -1;
-    }
-    const offset = slot - index.containerCount;
-    if (offset < 0) {
-      return regionByFragment[index.primaryFragments[slot]!]!;
-    }
-    const chunk = index.snapshot.chunks[index.entityChunks[offset]!]!;
-    const columns = offset < index.nodeCount ? chunk.nodes : chunk.landmarks;
-    return regionByFragment[columns.fragmentIndex[index.entityRows[offset]!]!]!;
+    return slot === undefined ? -1 : regionForSlot(index, regionByFragment, slot);
   }
   return {
+    regionByFragment,
     visible(id) {
       const i = regionOf(id);
       return i < 0 ? index.slots.has(id) : !!expanded[i] || ids[i] === id || peaks[i] === id;

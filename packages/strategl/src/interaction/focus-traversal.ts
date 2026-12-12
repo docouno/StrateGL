@@ -11,7 +11,12 @@ import {
   queryNearest,
   type FocusSpatialTree,
 } from './focus-spatial.js';
-import { assertChunkAttached, isPresented, type TargetIndex } from './target-index.js';
+import {
+  assertChunkAttached,
+  isPresented,
+  regionForSlot,
+  type TargetIndex,
+} from './target-index.js';
 
 export type FocusTargetInfo =
   | {
@@ -476,17 +481,20 @@ interface FocusPreorderTables {
 /** Build from a validated TargetIndex (shared with InteractionController). */
 export function buildFocusTraversal(index: TargetIndex): FocusTraversal {
   const { tables, entityOrders } = buildFocusPreorder(index);
-  const entityTree = buildFocusSpatialTree(entityOrders, tables.centers);
+  const regions = index.view?.regionByFragment;
+  const regionAt =
+    regions && ((order: number) => regionForSlot(index, regions, tables.slotByOrder[order]!));
+  const entityTree = buildFocusSpatialTree(entityOrders, tables.centers, regionAt);
   // Reuse the sort input for the inverse permutation. Small flat trees use
   // the input directly and have no internal buckets to prune.
-  const leafByEntity = entityTree.leafOrder === entityOrders ? undefined : entityOrders;
+  const leafByEntity = regions && entityTree.leafOrder !== entityOrders ? entityOrders : undefined;
   if (leafByEntity) {
     for (let i = 0; i < entityTree.leafOrder.length; i++) {
       const slot = tables.slotByOrder[entityTree.leafOrder[i]!]!;
       leafByEntity[slot - index.containerCount] = i;
     }
   }
-  const containerTree = buildFocusSpatialTree(tables.containerEntries, tables.centers);
+  const containerTree = buildFocusSpatialTree(tables.containerEntries, tables.centers, regionAt);
   return createFocusTraversal(index, tables, entityTree, containerTree, leafByEntity);
 }
 

@@ -428,3 +428,42 @@ it('limits source-order splits to plan runs straddling a conflict', () => {
   expect(crossing.patch('2', 'lit', true).patch).not.toBeNull();
   expect(crossing.writes).toContain(plan.volumes.find((row) => row.u === 17)!.id);
 });
+
+it('bounds plan cuts by row count for footprints crossing every later chunk', () => {
+  const count = 256;
+  const scene = placed(Array.from({ length: count }, (_, i) => [16 * i, 0, 16 * (count - i), 0]));
+  const fragments = [{ ...scene.fragments[0]!, u: 0, v: 0, spanU: count * 16, spanV: 1 }];
+  const reverse = [...scene.nodes].reverse();
+  // Adding one more row to the first chunk also exercises interleaved ranks.
+  const mixed = { ...scene.nodes[0]!, id: 'extra' };
+  const duplicate = { ...scene.placements[0]!, entityId: 'extra' };
+  for (const nodes of [scene.nodes, reverse, [...scene.nodes, mixed]]) {
+    const placements = nodes.length > count ? [...scene.placements, duplicate] : scene.placements;
+    const snapshot = packScene({ ...scene, fragments, nodes, placements });
+    const orders = orderedPlanChunks(snapshot, buildSpatialIndex(snapshot));
+    const markers = [...orders.values()].reduce((sum, cuts) => sum + cuts.length, 0);
+    expect(markers).toBeLessThanOrEqual(nodes.length > count ? nodes.length : 0);
+  }
+});
+
+it('batches overlapping strips with disjoint rank ranges in either source order', () => {
+  const count = 1024;
+  const scene = placed(
+    Array.from({ length: 2 * count }, (_, i) => [
+      i < count ? 15.25 : 16.5,
+      11 + (i % count) / count,
+      i < count ? 1.5 : 1,
+      0,
+    ]),
+  );
+  const nodes = scene.nodes.map((node) => ({
+    ...node,
+    footprint: [node.footprint![0], 1 / count] as const,
+  }));
+  for (const order of [nodes, [...nodes].reverse()]) {
+    const { frame } = prepare({ ...scene, nodes: order });
+    const { volumes } = frame(whole);
+    expect(new Set(volumes.map((row) => row.id)).size).toBe(32);
+    expect(volumes[0]!.u).toBe(order === nodes ? 15.25 : 16.5);
+  }
+});

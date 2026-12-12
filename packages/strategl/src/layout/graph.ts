@@ -6,8 +6,8 @@ import {
   forEachRow,
   indexEdges,
   indexPorts,
-  objectFootprint,
   portNames,
+  readFootprint,
   unique,
   verticalExtent,
 } from './validation.js';
@@ -114,6 +114,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
   });
 
   const objects = new Map<string, Item>();
+  const size = { spanU: 1, spanV: 1 };
   function addObject(input: LayoutGraph['nodes'][number]): Node {
     const { id, containerId, footprint, heightEnvelope = 1, attributes, ports } = input;
     checkId(id, 'object.id');
@@ -121,7 +122,8 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
     if (!owner) {
       throw new Error(`Unknown container for ${id}`);
     }
-    const [spanU, spanV] = objectFootprint(input);
+    readFootprint(footprint, id, size);
+    const { spanU, spanV } = size;
     if (!Number.isInteger(spanU) || !Number.isInteger(spanV)) {
       throw new Error(`Expected an integer grid footprint for ${id}`);
     }
@@ -143,7 +145,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
     return {
       id,
       containerId,
-      ...(footprint === undefined ? {} : { footprint }),
+      ...(footprint === undefined ? {} : { footprint: [spanU, spanV] as const }),
       ...(ports === undefined ? {} : { ports }),
       ...(attributes === undefined ? {} : { attributes: copyAttributes(attributes) }),
     };

@@ -22,7 +22,14 @@ import {
   type SceneSnapshot,
 } from './snapshot.js';
 import type { MutableBounds } from './validate-snapshot.js';
-import { indexScene, isDistinctSpan, uint32, verticalExtent } from './validation.js';
+import {
+  checkPort,
+  indexScene,
+  isDistinctSpan,
+  readFootprint,
+  uint32,
+  verticalExtent,
+} from './validation.js';
 
 interface DraftChunk {
   cellU: number;
@@ -160,10 +167,12 @@ export function packScene(
   const corridorSpans = packPathSpans(corridorPaths);
   const edgeSpans = packPathSpans(edgePaths);
 
+  const size = { spanU: 1, spanV: 1 };
   function packObject(node: Node, entityIndex: number, kind: 'nodes' | 'landmarks'): PackedNode {
     const p = index.placements.get(node.id)!;
     const fragmentIndex = index.primary.get(node.containerId)!;
-    const [spanU, spanV] = node.footprint ?? [1, 1];
+    readFootprint(node.footprint, node.id, size);
+    const { spanU, spanV } = size;
     const endU = positiveEnd(p.u, spanU, 'footprint width');
     const endV = positiveEnd(p.v, spanV, 'footprint depth');
     const { top, baseZ, heightEnvelope, localTop } = verticalExtent(
@@ -193,7 +202,9 @@ export function packScene(
       ov + Math.fround(v + Math.fround(spanV)),
       localTop,
     );
-    for (const port of node.ports ?? []) {
+    const ports = copyPorts(node.ports);
+    for (const port of ports) {
+      checkPort(port, spanU, spanV, node.id);
       include(bounds, p.u + port.u, p.v + port.v, p.baseZ + port.z);
       include(bounds, ou + u + port.u, ov + v + port.v, baseZ + port.z);
     }
@@ -203,7 +214,7 @@ export function packScene(
     return {
       id: node.id,
       containerId: node.containerId,
-      ports: copyPorts(node.ports),
+      ports,
       attributes: copyAttributes(node.attributes),
     };
   }

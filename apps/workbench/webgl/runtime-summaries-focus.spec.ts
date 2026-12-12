@@ -333,6 +333,59 @@ test('publishes the new tree before callbacks and drops old hits after reentrant
   ).not.toContain('A');
 });
 
+test('rebuilds traversal only when the region partition of the same snapshot changes', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const builds = await page.evaluate(async (graph) => {
+    const { host, layout, mount, ticks } = window.runtimeLab;
+    const nodes = [
+      ...graph.nodes,
+      ...Array.from({ length: 64 }, (_, i) => ({ id: 'extra' + i, containerId: 'A1' })),
+    ];
+    const packed = layout.packScene(layout.layoutGraph({ ...graph, nodes }).scene);
+    let reads = 0;
+    const scene = {
+      ...packed,
+      get chunks() {
+        reads++;
+        return packed.chunks;
+      },
+    };
+    const engine = mount({ scene, viewMode: 'plan' });
+    const surface = host.querySelector<HTMLElement>('[role="application"]')!;
+    surface.focus();
+    // Building traversal reads each entity's coordinates. A warm Home
+    // targets the root without visiting any entity rows.
+    async function home() {
+      await ticks(2);
+      reads = 0;
+      surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', cancelable: true }));
+      return reads >= nodes.length;
+    }
+    const ordinary = await home();
+    engine.setScene(scene, { summaryRegions: ['A', 'B'] });
+    const grouped = await home();
+    engine.flyTo({ centerU: 11, centerV: 14, zoom: 80 }, 0);
+    const expanded = await home();
+    engine.flyTo({ centerU: 11, centerV: 14, zoom: 1 }, 0);
+    const collapsed = await home();
+    engine.patchAttribute('n0', 'metric', 0);
+    const promoted = await home();
+    engine.setScene(scene, { summaryRegions: ['R'] });
+    const regrouped = await home();
+    return { ordinary, grouped, expanded, collapsed, promoted, regrouped };
+  }, summaryGraph());
+  expect(builds).toEqual({
+    ordinary: true,
+    grouped: true,
+    expanded: false,
+    collapsed: false,
+    promoted: false,
+    regrouped: true,
+  });
+});
+
 test('refreshes a warm traversal when a focus listener reinstalls the same snapshot', async ({
   page,
 }) => {

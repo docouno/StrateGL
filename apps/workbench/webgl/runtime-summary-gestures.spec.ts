@@ -95,6 +95,42 @@ test('uses the held mouse position when a peak shrinks under the pointer', async
   expect(await activations(page)).toEqual({ selection: [], background: 0 });
 });
 
+test('recovers the stationary mouse on press after the surface lost focus', async ({ page }) => {
+  await summaryPage(page, { pitch: 12, center: 'n3', controlled: true });
+  await page.getByRole('application').focus();
+  await page.mouse.move(320, 210);
+  await page.evaluate(() => window.runtimeLab.engine.interaction.sync({ hover: 'n3' }));
+  await page.locator('#sentinel').focus();
+  const proposals = () =>
+    page.evaluate(() => window.summaryLab.events.hover.map((e) => e.next?.id ?? null));
+  expect(await proposals()).toEqual(['n3', null]);
+  await page.mouse.down();
+  await showPitch(page, 5, 'n3');
+  expect(await proposals()).toEqual(['n3', null, 'A']);
+  await page.mouse.up();
+  expect(await activations(page)).toEqual({ selection: [], background: 0 });
+});
+
+test('does not restore the pointer after a focus handler cancels the press', async ({ page }) => {
+  await summaryPage(page, { pitch: 12, center: 'n3' });
+  const surface = page.getByRole('application');
+  await surface.focus();
+  await page.mouse.move(320, 210);
+  await page.locator('#sentinel').focus();
+  await surface.evaluate((element) => {
+    element.addEventListener('focus', () => document.getElementById('sentinel')!.focus(), {
+      once: true,
+    });
+  });
+  await page.mouse.down();
+  await expect(page.locator('#sentinel')).toBeFocused();
+  expect(await hover(page)).toBeNull();
+  await showPitch(page, 5, 'n3');
+  expect(await hover(page)).toBeNull();
+  await page.mouse.up();
+  expect(await activations(page)).toEqual({ selection: [], background: 0 });
+});
+
 test('cancels a background press if a visible peak crosses it before release', async ({ page }) => {
   await summaryPage(page, { center: 'n0' });
   await page.mouse.move(60, 210);
@@ -131,30 +167,61 @@ test('reports the stationary pointer target if a rejected hover remains in the h
   expect(await hover(page)).toBe('n3');
 });
 
-test('retries a controlled hover once when the focus observer invalidates its frame', async ({
+for (const controlled of [true, false]) {
+  test(`reports ${controlled ? 'controlled' : 'local'} hover once when the focus observer invalidates its frame`, async ({
+    page,
+  }) => {
+    await summaryPage(page, { pitch: 12, center: 'n3', controlled });
+    await page.mouse.move(320, 210);
+    await page.evaluate((controlled) => {
+      const { engine, api, holdFrames } = window.runtimeLab;
+      if (controlled) {
+        engine.interaction.sync({ hover: 'n3' });
+      }
+      engine.interaction.setFocus('n3');
+      window.summaryLab.events.hover.length = 0;
+      window.summaryLab.observeFocus = () => {
+        delete window.summaryLab.observeFocus;
+        holdFrames(true);
+        engine.setWorldPack(api.Prisms);
+      };
+    }, controlled);
+    const notifications = () => page.evaluate(() => window.summaryLab.events.hover);
+    await showPitch(page, 5, 'n3');
+    const change = { previousId: 'n3', next: { id: 'A' } };
+    if (controlled) {
+      expect(await notifications()).toEqual([]);
+    } else {
+      expect(await notifications()).toMatchObject([{ ...change, hit: null, source: 'scene' }]);
+    }
+    await resume(page);
+    if (controlled) {
+      expect(await notifications()).toMatchObject([
+        { ...change, hit: { kind: 'container', id: 'A' }, source: 'pointer' },
+      ]);
+    }
+    await showPitch(page, 4, 'n3');
+    expect(await notifications()).toHaveLength(1);
+    expect(await hover(page)).toBe(controlled ? 'n3' : 'A');
+  });
+}
+
+test('drops the pending hover notification when the focus observer disposes the engine', async ({
   page,
 }) => {
-  await summaryPage(page, { pitch: 12, center: 'n3', controlled: true });
+  await summaryPage(page, { pitch: 12, center: 'n3' });
   await page.mouse.move(320, 210);
   await page.evaluate(() => {
-    const { engine, api, holdFrames } = window.runtimeLab;
-    engine.interaction.sync({ hover: 'n3' });
+    const { engine } = window.runtimeLab;
     engine.interaction.setFocus('n3');
     window.summaryLab.events.hover.length = 0;
-    window.summaryLab.observeFocus = () => {
-      delete window.summaryLab.observeFocus;
-      holdFrames(true);
-      engine.setWorldPack(api.Prisms);
-    };
+    window.summaryLab.observeFocus = () => engine.dispose();
+    window.summaryLab.pose(5, 'n3');
   });
-  const proposals = () => page.evaluate(() => window.summaryLab.events.hover.map((e) => e.hit));
-  await showPitch(page, 5, 'n3');
-  expect(await proposals()).toEqual([]);
-  await resume(page);
-  expect(await proposals()).toMatchObject([{ kind: 'container', id: 'A' }]);
-  await showPitch(page, 4, 'n3');
-  expect(await proposals()).toHaveLength(1);
-  expect(await hover(page)).toBe('n3');
+  await expect
+    .poll(() => page.evaluate(() => window.runtimeLab.engine.getStats().state))
+    .toBe('disposed');
+  expect(await page.evaluate(() => window.summaryLab.events.hover)).toEqual([]);
 });
 
 test('preserves a press across reordered regions and drops it across a replacement', async ({

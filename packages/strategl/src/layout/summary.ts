@@ -123,17 +123,24 @@ function reduce(children: Reduction[]): Reduction {
   return join(children);
 }
 
-function hierarchy({ fragments, containers }: SceneSnapshot, ids: readonly string[]) {
-  const byId = new Map(fragments.map((f, index) => [f.logicalContainerId, index]));
-  const requested = new Set<string>();
+export function forEachSummaryRegion(ids: readonly string[], visit: (id: string) => void): void {
   check(Array.isArray(ids), 'Expected an array of summary regions');
   const length = ids.length;
   for (let i = 0; i < length; i++) {
     const id: unknown = own(ids, i);
-    check(typeof id === 'string' && byId.has(id), 'Expected a container ID in summaryRegions');
+    check(typeof id === 'string', 'Expected a container ID in summaryRegions');
+    visit(id);
+  }
+}
+
+function hierarchy({ fragments, containers }: SceneSnapshot, ids: readonly string[]) {
+  const byId = new Map(fragments.map((f, index) => [f.logicalContainerId, index]));
+  const requested = new Set<string>();
+  forEachSummaryRegion(ids, (id) => {
+    check(byId.has(id), 'Expected a container ID in summaryRegions');
     check(!requested.has(id), 'Duplicate summary region');
     requested.add(id);
-  }
+  });
   const selected = [...requested].sort().map((id) => byId.get(id)!);
   const regionByFragment = new Int32Array(fragments.length).fill(-1);
   selected.forEach((index, region) => {

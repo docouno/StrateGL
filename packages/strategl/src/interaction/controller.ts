@@ -658,6 +658,16 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
+  function recoverHover(event: HoverChangeEvent): void {
+    if (hoverControlled) {
+      onStaleHover?.(event);
+    } else if (hoveredTarget === event.next) {
+      // The logical change was already committed. Its hit belonged to the
+      // presentation invalidated by an earlier observer.
+      onHoverChange?.({ ...event, hit: null, source: 'scene' });
+    }
+  }
+
   function changeHover(
     nextId: string | null,
     hit: PickResult | null,
@@ -684,7 +694,7 @@ export function createInteractionControllerWithLifetime(
         onHoverChange,
         { previousId, previous, next, hit, source },
         hit !== null,
-        hoverControlled ? onStaleHover : undefined,
+        recoverHover,
       );
     }
     drain();
@@ -777,7 +787,7 @@ export function createInteractionControllerWithLifetime(
             source: frame.hit === undefined ? 'scene' : 'pointer',
           },
           frame.hit !== null && frame.hit !== undefined,
-          hoverControlled ? onStaleHover : undefined,
+          recoverHover,
         );
       }
     },

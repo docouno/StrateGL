@@ -135,18 +135,30 @@ export function isDistinctSpan(origin: number, local: number, span: number): boo
   );
 }
 
-export function objectFootprint(node: Node): Footprint {
-  const { footprint = [1, 1] } = node;
+/** Capture indexed values once. A caller's tuple may have getters or a custom iterator. */
+export function readFootprint(
+  footprint: Footprint | undefined,
+  id: string,
+  out: { spanU: number; spanV: number },
+): void {
+  if (footprint === undefined) {
+    out.spanU = 1;
+    out.spanV = 1;
+    return;
+  }
   if (!Array.isArray(footprint) || footprint.length !== 2) {
-    throw new Error(`Invalid footprint of ${node.id}`);
+    throw new Error(`Invalid footprint of ${id}`);
   }
-  if (!Object.hasOwn(footprint, 0) || !isPhysicalSpan(footprint[0])) {
-    throw new Error(`Invalid footprint spanU of ${node.id}`);
+  const spanU: unknown = Object.hasOwn(footprint, 0) ? footprint[0] : undefined;
+  if (!isPhysicalSpan(spanU)) {
+    throw new Error(`Invalid footprint spanU of ${id}`);
   }
-  if (!Object.hasOwn(footprint, 1) || !isPhysicalSpan(footprint[1])) {
-    throw new Error(`Invalid footprint spanV of ${node.id}`);
+  const spanV: unknown = Object.hasOwn(footprint, 1) ? footprint[1] : undefined;
+  if (!isPhysicalSpan(spanV)) {
+    throw new Error(`Invalid footprint spanV of ${id}`);
   }
-  return footprint;
+  out.spanU = spanU;
+  out.spanV = spanV;
 }
 
 export function indexEdges(
@@ -219,8 +231,8 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     if (!containers.has(node.containerId)) {
       throw new Error(`Unknown container for ${node.id}`);
     }
-    const [spanU, spanV] = objectFootprint(node);
-    unique(owners, node.id, indexPorts(node.ports, spanU, spanV, node.id), 'entity ID');
+    // packObject checks port coordinates against the same spans it writes to the chunk.
+    unique(owners, node.id, portNames(node.ports, node.id), 'entity ID');
     objects.set(node.id, node);
   }
   forEachRow(scene.nodes, 'nodes', addObject);

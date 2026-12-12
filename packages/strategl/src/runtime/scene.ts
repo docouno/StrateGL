@@ -3,7 +3,7 @@ import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { openSnapshot, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
-import { buildSummaries } from '../layout/summary.js';
+import { buildSummaries, forEachSummaryRegion } from '../layout/summary.js';
 import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
@@ -38,18 +38,6 @@ import { prepareSummaryPages, type Overview } from './summary-pages.js';
 const SHOW_VOLUME = 1;
 const SHOW_DECOR = 2;
 const SHOW_PEAK = 4;
-
-function readAccents(snapshot: SceneSnapshot, input?: ReadonlyMap<string, string>) {
-  const result = new Map<string, string>();
-  if (input !== undefined) {
-    const ids = new Set(snapshot.containers.map(({ id }) => id));
-    for (const [id, color] of input) {
-      check(ids.has(id) && typeof color === 'string', 'Invalid container accent');
-      result.set(id, color);
-    }
-  }
-  return result;
-}
 
 function sceneBounds(snapshot: SceneSnapshot): Bounds | null {
   let minU = Infinity;
@@ -126,10 +114,21 @@ export function prepareScene(
   containerAccents?: ReadonlyMap<string, string>,
   summaryRegions: readonly string[] = [],
 ): SceneBinding {
+  // Host getters and iterators can patch or transfer the candidate snapshot.
+  // Finish reading them before validation and recipe resolution.
+  const regions: string[] = [];
+  forEachSummaryRegion(summaryRegions, (id) => regions.push(id));
+  check(containerAccents !== null, 'Invalid container accents');
+  const accents = new Map(containerAccents);
   const index = buildSpatialIndex(snapshot);
   const handle = openSnapshot(snapshot);
   const bounds = sceneBounds(snapshot);
-  const accents = readAccents(snapshot, containerAccents);
+  if (accents.size) {
+    const ids = new Set(snapshot.containers.map(({ id }) => id));
+    for (const [id, color] of accents) {
+      check(ids.has(id) && typeof color === 'string', 'Invalid container accent');
+    }
+  }
   const objectsById = new Map<string, ObjectEntry>();
   const registrations = new Map<string, { chunk: ChunkData; overlay?: RenderOverlay }>();
   const templates = new Map(
@@ -149,18 +148,14 @@ export function prepareScene(
     }
   }
 
-  check(Array.isArray(summaryRegions), 'Expected an array of summary regions');
   const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents);
-  let rows: ReturnType<typeof resolveRows>[] | undefined;
-  const model = summaryRegions.length
-    ? buildSummaries(snapshot, summaryRegions, ({ chunk, kind, row }) => {
-        // Capture recipes only after the producer has copied all region IDs.
-        // A host getter can patch the same snapshot during setScene.
-        rows ??= snapshot.chunks.map(resolveRows);
-        const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
-        return rows[chunk]![first + row]!.recipe.actualHeight;
-      })
-    : undefined;
+  const rows = regions.length ? snapshot.chunks.map(resolveRows) : undefined;
+  const model =
+    rows &&
+    buildSummaries(snapshot, regions, ({ chunk, kind, row }) => {
+      const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
+      return rows[chunk]![first + row]!.recipe.actualHeight;
+    });
   const conflicts = orderedPlanChunks(snapshot, index);
   const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];

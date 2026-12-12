@@ -3,7 +3,6 @@ import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { lower, upper } from '../viewport/geometry.js';
 import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
-import type { PlanOrder } from './plan-order.js';
 import type { AssemblyRequest, CompiledWorldPack } from '../world/types.js';
 
 export const SCENE_BOX = 'runtime-box';
@@ -221,13 +220,12 @@ export function prepareInstances(
   byId: Map<string, ObjectEntry>,
   register: (id: string, descriptor: RenderChunk) => void,
   regionByFragment: Int32Array | undefined,
-  order: PlanOrder | undefined,
+  order: Uint8Array | undefined,
   ordered: PlanRun[],
 ): InstancePage[] {
   const originU = chunk.origin[0]!;
   const originV = chunk.origin[1]!;
   const pages: InstancePage[] = [];
-  let cut = 0;
   function install(page: Page, plan: boolean) {
     register(page.id, {
       originU,
@@ -240,19 +238,11 @@ export function prepareInstances(
   // Split only plan batches. The same 64 source rows continue to share their
   // isometric pages, decorations and culling decisions.
   function runEnd(first: number, end: number): number {
-    if (!order) {
+    if (!order?.length) {
       return end;
     }
-    const { cuts, unsorted } = order;
-    while (cut < cuts.length && cuts[cut]! <= rows[first]!.rank) {
-      cut++;
-    }
-    const limit = cuts[cut] ?? Infinity;
     let i = first + 1;
-    while (
-      i < end &&
-      (unsorted ? rows[i]!.rank === rows[i - 1]!.rank + 1 : rows[i]!.rank < limit)
-    ) {
+    while (i < end && !order[i]) {
       i++;
     }
     return i;
