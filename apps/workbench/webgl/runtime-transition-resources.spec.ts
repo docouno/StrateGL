@@ -365,7 +365,7 @@ for (const fault of ['allocation', 'completeness'] as const) {
         const before = step();
         resetTrace();
         if (fault === 'allocation') {
-          gl.createTexture = () => null;
+          Object.defineProperty(gl, 'createTexture', { value: () => null });
         } else {
           gl.checkFramebufferStatus = () => gl.FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
         }
