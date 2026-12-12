@@ -161,13 +161,14 @@ function join(a: Branch, b: Branch): Point[] | undefined {
   }
 }
 
-/** Both words of an endpoint are stored separately. A nonzero direction
- * alone does not ensure the cut endpoints survive that conversion. */
+/** Even different high words can reconstruct the same midpoint. */
+function packed(value: number) {
+  const high = Math.fround(value);
+  return high + Math.fround(value - high);
+}
+
 function distinct(a: number, b: number) {
-  const hi = Math.fround(a);
-  return (
-    Math.fround(b - a) > 0 && (hi !== Math.fround(b) || Math.fround(a - hi) !== Math.fround(b - hi))
-  );
+  return Math.fround(b - a) > 0 && packed(b) > packed(a);
 }
 
 function cuts(start: number, end: number, from: number, to: number, first: number, last: number) {

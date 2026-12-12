@@ -486,6 +486,58 @@ for (const adaptive of [false, true]) {
   );
 }
 
+test('keeps route admission independent of host accessors and column iterators', async ({
+  page,
+}) => {
+  const fixture = await openEdges(page, 'plan', false);
+  const proof = await fixture.evaluate(({ scene, routing, pose, sample }) => {
+    const { engine, layout } = window.runtimeLab;
+    const initial = sample();
+    const snapshot = layout.packScene(routing.scene);
+    const fragment = snapshot.fragments.find((f) => f.logicalContainerId === 'C')!;
+    const { bounds } = fragment;
+    const { origin } = snapshot;
+    let active = false;
+    let accesses = 0;
+    Object.defineProperty(snapshot, 'origin', {
+      get() {
+        if (active) {
+          accesses++;
+        }
+        return origin;
+      },
+    });
+    Object.defineProperty(fragment, 'bounds', {
+      get() {
+        if (active) {
+          accesses++;
+        }
+        return bounds;
+      },
+    });
+    for (const chunk of snapshot.chunks) {
+      Object.defineProperty(chunk.nodes.entityIndex, Symbol.iterator, { value: () => [].values() });
+    }
+    engine.setScene(snapshot, { routing });
+    pose(4);
+    const installed = sample();
+    active = true;
+    engine.highlightEdge('leaves');
+    const on = sample();
+    engine.panBy(1, 0);
+    const moved = sample();
+    active = false;
+    engine.setScene(scene, { routing });
+    return { initial, installed, on, moved, accesses };
+  });
+  expect(proof.accesses).toBe(0);
+  expect(proof.installed.actual).toBe(proof.initial.actual);
+  expect(proof.installed.visibleInstances).toBe(2);
+  for (const row of [proof.on, proof.moved]) {
+    expect(row.edgeHighlight).toEqual({ edgeId: 'leaves', status: 'shown' });
+  }
+});
+
 test('removes a previous route when a nonzero port offset collapses in chunk coordinates', async ({
   page,
 }) => {

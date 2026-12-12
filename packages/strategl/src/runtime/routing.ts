@@ -1,19 +1,24 @@
 import { check, typedArrayLength } from '../guards.js';
 import type { TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, OPEN } from '../layout/detail.js';
-import type { EdgeRouteResult } from '../layout/edge-router.js';
+import { routeEdge } from '../layout/edge-router.js';
 import type { EdgeEnd, Port } from '../layout/model.js';
 import type { RouteIndex } from '../layout/route-index.js';
 import { forEachRow, type SceneIndex } from '../layout/validation.js';
-import type { SceneSnapshot } from '../layout/snapshot.js';
+import { readValidBounds } from '../layout/validate-snapshot.js';
+import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
 import { routeSections } from './ground.js';
 import type { RegionView } from './region-view.js';
-import { intersects, visibleRank } from './visibility.js';
+import { intersects } from './visibility.js';
 
 function sameEnd(a: EdgeEnd, b: EdgeEnd) {
   return a.entityId === b.entityId && a.portId === b.portId;
+}
+
+export interface SceneRouting extends RouteIndex {
+  readonly containerBounds: ReadonlyMap<string, Bounds>;
 }
 
 /** Match the actual addresses and physical rows. Revisions and IDs
@@ -22,7 +27,7 @@ export function checkRouting(
   snapshot: SceneSnapshot,
   scene: SceneIndex,
   index: RouteIndex,
-): RouteIndex {
+): SceneRouting {
   const mismatch = 'Routing layout does not match the scene';
   check(
     index.origin.u === snapshot.origin.u &&
@@ -50,6 +55,7 @@ export function checkRouting(
   forEachRow(snapshot.containers, 'containers', ({ id, parentId }) => {
     check(parents.get(id) === parentId, mismatch);
   });
+  const containerBounds = new Map<string, Bounds>();
   forEachRow(snapshot.fragments, 'fragments', (f) => {
     const box = scene.fragments[scene.primary.get(f.logicalContainerId)!];
     check(
@@ -63,6 +69,8 @@ export function checkRouting(
       mismatch,
     );
     checkPorts(f.logicalContainerId, f.ports ?? []);
+    readValidBounds(f.bounds, box.bounds, mismatch);
+    containerBounds.set(f.logicalContainerId, box.bounds);
   });
   for (const kind of ['nodes', 'landmarks'] as const) {
     const owners = new Map(scene[kind].map((n) => [n.id, n]));
@@ -79,6 +87,7 @@ export function checkRouting(
     forEachRow(snapshot.chunks, 'chunks', (chunk) => {
       const columns = chunk[kind];
       const count = typedArrayLength(columns.entityIndex);
+      check(columns.entityIndex.length === count, mismatch);
       for (let i = 0; i < count; i++) {
         const { id } = snapshot[kind][columns.entityIndex[i]!]!;
         const box = index.ends.get(id)!;
@@ -107,23 +116,35 @@ export function checkRouting(
       mismatch,
     );
   });
-  return index;
+  return { ...index, containerBounds };
 }
 
-function revealed(id: string, index: TargetIndex, camera: CameraView, view?: RegionView) {
+// A direct view uses the full fragment envelope or the packed object box.
+// Resolve the requested pair once, without reopening snapshot rows on pan.
+function endpointBounds(routing: SceneRouting, id: string): Bounds {
+  const owner = routing.ends.get(id)!;
+  if (owner.container) {
+    return routing.containerBounds.get(id)!;
+  }
+  const { u, v, spanU, spanV, heightEnvelope } = owner;
+  return {
+    minU: u,
+    minV: v,
+    minZ: 0,
+    maxU: u + spanU,
+    maxV: v + spanV,
+    maxHeightZ: heightEnvelope,
+  };
+}
+
+function revealed(id: string, index: TargetIndex, view: RegionView) {
   const slot = index.slots.get(id)!;
   const rank = slot - index.containerCount;
   if (rank >= 0) {
-    if (!view) {
-      return visibleRank(index, camera, rank);
-    }
     const part = view.ownerAt(rank);
     return part >= 0 && (view.level[part] === COARSE || view.level[part] === FULL);
   }
   const fragment = index.primaryFragments[slot]!;
-  if (!view) {
-    return intersects(camera, index.snapshot.fragments[fragment]!.bounds);
-  }
   const level = view.level[view.model.regionByFragment[fragment]!];
   return view.targets.visible(id) && (level === OPEN || level === COARSE || level === FULL);
 }
@@ -137,24 +158,22 @@ export interface RequestedEdge {
   readonly candidate: EdgeHighlight;
   install(backend: OwnedWebGL2Backend): void;
   release(backend: OwnedWebGL2Backend): void;
-  append(
-    index: TargetIndex,
-    camera: CameraView,
-    out: string[],
-    available: number,
-    view?: RegionView,
-  ): number;
+  admit(index: TargetIndex, camera: CameraView, available: number, view?: RegionView): number;
+  append(out: string[]): void;
 }
 
 /** The request outlives a frame. Only its admission depends on the active cut. */
 export function prepareHighlight(
-  result: EdgeRouteResult,
-  snapshot: SceneSnapshot,
+  routing: SceneRouting,
+  edgeId: string,
   budget: number,
 ): RequestedEdge {
+  const result = routeEdge(routing, edgeId);
   const { edge } = result;
+  const source = endpointBounds(routing, edge.source.entityId);
+  const target = endpointBounds(routing, edge.target.entityId);
   const path =
-    result.status === 'routed' ? routeSections(result.route, snapshot.origin, budget) : undefined;
+    result.status === 'routed' ? routeSections(result.route, routing.origin, budget) : undefined;
   const pages: string[] = [];
   const candidate = { edgeId: edge.id, status: 'blocked' } as {
     edgeId: string;
@@ -184,32 +203,31 @@ export function prepareHighlight(
         backend.setChunk(id, null);
       }
     },
-    append(
-      index: TargetIndex,
-      camera: CameraView,
-      out: string[],
-      available: number,
-      view?: RegionView,
-    ) {
+    admit(index, camera, available, view) {
       if (!path) {
         return 0;
       }
-      if (
-        view?.targets.unsupported ||
-        !revealed(edge.source.entityId, index, camera, view) ||
-        !revealed(edge.target.entityId, index, camera, view)
-      ) {
+      const visible = view
+        ? !view.targets.unsupported &&
+          revealed(edge.source.entityId, index, view) &&
+          revealed(edge.target.entityId, index, view)
+        : intersects(camera, source) && intersects(camera, target);
+      if (!visible) {
         candidate.status = 'hidden';
       } else if (path.cost > available) {
         candidate.status = 'budget';
       } else {
         candidate.status = 'shown';
-        for (const id of pages) {
-          out.push(id);
-        }
         return path.cost;
       }
       return 0;
+    },
+    append(out) {
+      if (candidate.status === 'shown') {
+        for (const id of pages) {
+          out.push(id);
+        }
+      }
     },
   };
 }

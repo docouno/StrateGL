@@ -14,7 +14,6 @@ import { getControllerTargetIndex } from '../interaction/target-index.js';
 import { SUMMARY } from '../layout/detail.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
-import { routeEdge } from '../layout/edge-router.js';
 import { prepareHighlight, type RequestedEdge, type EdgeHighlight } from './routing.js';
 import type { GraphLayout, Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
@@ -627,7 +626,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
         }
         drawIds.length = draws;
-        edge?.append(getControllerTargetIndex(controller!)!, camera, drawIds, Infinity);
+        if (edge) {
+          edge.admit(getControllerTargetIndex(controller!)!, camera, Infinity);
+          edge.append(drawIds);
+        }
       }
       const prepMs = clock.now() - prepStart;
       const blend = lodFrame?.blend;
@@ -932,11 +934,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const next =
         edgeId === null
           ? undefined
-          : prepareHighlight(
-              routeEdge(current.routing!, edgeId),
-              current.snapshot,
-              current.lod?.budget ?? Infinity,
-            );
+          : prepareHighlight(current.routing!, edgeId, current.lod?.budget ?? Infinity);
       mutate(() => {
         renderer.batchSceneChunks(() => {
           requested?.release(renderer);

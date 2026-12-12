@@ -506,3 +506,18 @@ it('distinguishes a loop only if the packed endpoint words differ', () => {
     [edge('collapsed', 'a', 'a', 'a', 'b')],
   );
 });
+
+it('blocks distinct high words whose low words restore the same endpoint', () => {
+  const mid = 0.5 + 2 ** -24;
+  const ports = [
+    north('a', mid),
+    north('b', mid + Number.EPSILON),
+    north('c', mid + 16 * Number.EPSILON),
+  ];
+  checkPorts(
+    [{ ...a, ports }],
+    0,
+    [edge('distinct', 'a', 'a', 'a', 'c')],
+    [edge('tie', 'a', 'a', 'a', 'b')],
+  );
+});

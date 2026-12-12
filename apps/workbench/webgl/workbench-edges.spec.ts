@@ -258,6 +258,10 @@ for (const dpr of [1, 2]) {
             await page.mouse.move(p.x, p.y);
             await expect.poll(async () => (await frame(page)).hoveredId).toBe(target);
           }
+          // The hover contour crosses the portal in plan and the tower exit in isometric.
+          await waitIdle(page);
+          const hovered = await tracePixels(page, off, a, await image(), paths, seam, overlap);
+          expect(hovered[1]!.gaps).toEqual([]);
           const blocked = await choose('Blocked', 'Blocked · root → tower.west · blocked');
           expect(await pixelDiff(page, off, blocked)).toBe(0);
           expect(await pixelDiff(page, a, await choose('A', label))).toBe(0);

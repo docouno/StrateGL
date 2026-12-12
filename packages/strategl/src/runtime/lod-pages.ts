@@ -555,7 +555,7 @@ export function createLodFrame(
         'Inconsistent mandatory instance count',
       );
       if (edge) {
-        count += edge.append(index, camera, lines, budget - count, view);
+        count += edge.admit(index, camera, budget - count, view);
       }
       for (const layer of OPTIONAL) {
         if (layer === 'grid') {
@@ -585,6 +585,8 @@ export function createLodFrame(
           count += cost;
         }
       }
+      // Reserve the route ahead of hover and debug, then draw it over their strokes.
+      edge?.append(lines);
       rowsB = a ? secondary : count;
       return count + secondary;
     },

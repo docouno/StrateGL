@@ -2,8 +2,8 @@ import { check } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { openSnapshot, type AttributePatch } from '../layout/handle.js';
-import { checkRouting } from './routing.js';
-import { prepareRouteIndex, type RouteIndex } from '../layout/route-index.js';
+import { checkRouting, type SceneRouting } from './routing.js';
+import { prepareRouteIndex } from '../layout/route-index.js';
 import type { GraphLayout, Scalar } from '../layout/model.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSummaries } from '../layout/summary.js';
@@ -90,7 +90,7 @@ interface ScenePatch {
 }
 
 export interface SceneBinding {
-  readonly routing: RouteIndex | undefined;
+  readonly routing: SceneRouting | undefined;
   readonly snapshot: SceneSnapshot;
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
@@ -134,9 +134,9 @@ export function prepareScene(
   check(containerAccents !== null, 'Invalid container accents');
   const accents = new Map(containerAccents);
   const prepared = layout === undefined ? undefined : prepareRouteIndex(layout, 'capture');
+  const routing = prepared && checkRouting(snapshot, prepared.source, prepared.routing);
   const index = buildSpatialIndex(snapshot);
   const handle = openSnapshot(snapshot);
-  const routing = prepared && checkRouting(snapshot, prepared.source, prepared.routing);
   const bounds = sceneBounds(snapshot);
   if (accents.size) {
     const ids = new Set(snapshot.containers.map(({ id }) => id));

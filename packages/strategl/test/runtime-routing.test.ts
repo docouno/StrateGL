@@ -103,7 +103,7 @@ it('checks physical rows and static paths even with shadowed iterators and lengt
       placements: scene.placements.map((row) => ({ ...row, u: row.u + 1 })),
     });
   const hidden = shifted();
-  const truncated = shifted();
+  const truncated = packScene(scene);
   const path = packScene({
     ...scene,
     routes: [
@@ -126,6 +126,22 @@ it('checks physical rows and static paths even with shadowed iterators and lengt
   for (const invalid of [reversed, hidden, truncated, path]) {
     expect(() => bind(invalid)).toThrow(/Routing layout/);
   }
+});
+
+it('validates candidate buffers after reading routing metadata from the snapshot', () => {
+  const snapshot = packScene(scene);
+  const first = snapshot.edges[0]!;
+  const source = first.source;
+  Object.defineProperty(first, 'source', {
+    get() {
+      const buffer = snapshot.edgeSpans.offsets.buffer;
+      structuredClone(buffer, { transfer: [buffer] });
+      return source;
+    },
+  });
+  expect(() => prepareScene(snapshot, world, 'test', undefined, undefined, layout)).toThrow(
+    RangeError,
+  );
 });
 
 it.each([-1_000_000, -19, 0, 1_000_000])(

@@ -1,3 +1,4 @@
+import { typedArrayLength } from '../guards.js';
 import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../render/backend.js';
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
@@ -173,7 +174,8 @@ export function prepareRows(
 ): PreparedRow[] {
   return (['nodes', 'landmarks'] as const).flatMap((kind) => {
     const col = chunk[kind];
-    return Array.from(col.entityIndex, (index, row) => {
+    return Array.from({ length: typedArrayLength(col.entityIndex) }, (_, row) => {
+      const index = col.entityIndex[row]!;
       const record = snapshot[kind][index]!;
       const footprint = [col.spanU[row]!, col.spanV[row]!] as const;
       const heightEnvelope = col.heightEnvelope[row]!;
