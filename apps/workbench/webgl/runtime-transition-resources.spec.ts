@@ -492,3 +492,48 @@ test('rejects a loss between views and restores current data into a fresh pair',
   expect(loss.color[0]!).toBeGreaterThan(loss.color[2]!);
   expect(proof.color[2]!).toBeGreaterThan(proof.color[0]!);
 });
+
+test('keeps a rejected install out of the blend and settles each new installation', async ({
+  page,
+}) => {
+  await openScene(page);
+  const proof = await page.evaluate(() => {
+    const { engine, layout, pack, scene, step } = window.runtimeLab;
+    const next = layout.packScene(scene());
+    function change(zoom: number) {
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom }, 0);
+      step();
+      return step(45).detailTransition?.weightB;
+    }
+
+    const first = change(11);
+    let rejected = false;
+    try {
+      engine.setScene(next, { lod: { maxInstances: 0 } });
+    } catch (error) {
+      if (!(error instanceof RangeError)) {
+        throw error;
+      }
+      rejected = true;
+    }
+    const continued = step(45).detailTransition?.weightB;
+    engine.setWorldPack(pack());
+    const installed = step(1);
+    const second = change(5);
+    engine.setScene(next, { lod: { maxInstances: 20 } });
+    const replaced = step(1);
+    const third = change(20);
+    engine.setViewMode('isometric');
+    const projected = step(1);
+    return { rejected, continued, weights: [first, second, third], installed, replaced, projected };
+  });
+  const single = { detailTransition: null, idle: true };
+  expect(proof).toMatchObject({
+    rejected: true,
+    continued: 0.5,
+    weights: [0.25, 0.25, 0.25],
+    installed: { ...single, detail: 'full' },
+    replaced: { ...single, detail: 'coarse' },
+    projected: { ...single, viewMode: 'isometric' },
+  });
+});

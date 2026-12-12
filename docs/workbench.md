@@ -62,3 +62,22 @@ For an intentional visual change, run `make update-workbench-snapshots`, inspect
 A warm initialization spans main-thread graph construction, snapshot packing, scene installation with buffer upload, camera fit and submission of the first frame. Each trajectory reports p50, p95 and maximum intervals between successive successful draw submissions. It also reports CPU frame preparation, runtime frame-start intervals, upload counts and detail level. Submission timing includes main-thread work and scheduling. GPU completion is asynchronous.
 
 The headless suite validates the runner and its invariants. At DPR 2, all three warm runs must finish under 150 ms and p95 must be at most 16.6 ms in **each** pan, zoom and projection-switch series. Run the [hardware benchmark](../apps/workbench/benchmark/README.md) on a desktop or laptop to verify those thresholds for its active GPU and record the machine and display profile.
+
+## Transition measurements
+
+Run `make benchmark-detail` for the [timing and memory protocol](../apps/workbench/benchmark/README.md#local-detail-transitions) and raw JSON. This sample used build `37c9292`, Chromium 156.0.8078.80 with ANGLE SwiftShader, 1280 × 720 CSS and backing pixels, DPR 1, dark Prisms and no debug overlays. The 10k Controls benchmark uses reduced motion and stays separate.
+
+Each row covers all successful frames after warmup, from the first command through idle. The second frame count is the reduced-motion control. Each interval starts at a mixed frame and ends at the next continuous frame. The two nearest-rank p95 values use the engine and submission callback clocks, respectively. A, B and total are independent maxima in submitted rows during the motion run.
+
+| Scene | View | Frames allow / reduce | Interruptions | Intervals | p95 ms frame / submission | Max A / B / total | Peak GL bytes | Sampled JS heap MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| lod-regions | plan | 78 / 22 | 4 | 48 | 113.0 / 112.0 | 140 / 140 / 268 | 17,732,672 | 8.3 |
+| lod-regions | isometric | 74 / 22 | 4 | 44 | 103.5 / 104.0 | 144 / 144 / 274 | 17,732,672 | 8.3 |
+| spatial-summaries | plan | 114 / 24 | 4 | 74 | 103.6 / 103.5 | 218 / 218 / 292 | 17,610,664 | 7.1 |
+| spatial-summaries | isometric | 118 / 24 | 4 | 78 | 100.0 / 100.0 | 290 / 290 / 364 | 17,610,664 | 7.2 |
+| lod-flat-100k | plan | 13 / 8 | 0 | 3 | 710.9 / 710.6 | 7,360 / 28,096 / 35,456 | 78,141,344 | 259.9 |
+| lod-flat-100k | isometric | 19 / 12 | 0 | 1 | 815.4 / 815.4 | 30,969 / 31,359 / 62,328 | 78,141,344 | 262.0 |
+
+The 100k pan is a coverage and budget check. SwiftShader often skipped straight to the end of the 180 ms transition. Its one and three intervals only describe the observed samples. None of these timings establish hardware frame rates. Each side stayed within its cap of 154, 48,000 or 32,000 rows, respectively. Warm replays recorded zero chunk uploads and zero attribute upload bytes.
+
+Separate replays tracked simultaneous logical GL storage with three bytes per D24 pixel. Peak growth over a warm single view was 7,375,104 bytes for the neighbors and 7,372,800 elsewhere. The extra RGBA16F color alone accounted for 7,372,800 bytes. Repetition after warmup did not increase the peak. The transition controller adds four level arrays with one byte per region in each, totaling 12, 20 and 8,588 bytes across the respective scenes. JS lists, the page and the recorder contribute to the observed heap peak sampled via `performance.memory.usedJSHeapSize` at each successful frame. These peaks have distinct scopes and cannot be added to estimate VRAM or RSS.

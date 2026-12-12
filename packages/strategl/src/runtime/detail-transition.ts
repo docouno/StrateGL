@@ -109,10 +109,7 @@ interface DetailTransition {
 
 /** Only the last submitted pair advances time. The selector owns the goal
  * until the next successful draw, including while a third cut is pending. */
-export function createDetailTransition(
-  index: TargetIndex,
-  model: SummaryModel,
-): DetailTransition {
+export function createDetailTransition(index: TargetIndex, model: SummaryModel): DetailTransition {
   let buffers: [Pair, Pair] | undefined;
   let shown: Pair | undefined;
   let settled: Cut | undefined;
