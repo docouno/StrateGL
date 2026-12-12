@@ -1,5 +1,7 @@
 import type { PickOverview } from '../interaction/pick.js';
 import type { TargetIndex, TargetView } from '../interaction/target-index.js';
+import { buildPartRanges } from '../layout/overview-index.js';
+import { sortIndices } from '../viewport/frustum.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { AssemblyDetail } from '../world/types.js';
@@ -18,6 +20,7 @@ export interface RegionView extends PickOverview {
 
 function targetBuffer(index: TargetIndex) {
   const slots: number[] = [];
+  let count = 0;
   const parents = new Int32Array(index.slots.size).fill(-2);
   return {
     slots,
@@ -30,26 +33,30 @@ function targetBuffer(index: TargetIndex) {
       return parents[slot]!;
     },
     reset(unsupported: boolean) {
-      for (const slot of slots) {
-        parents[slot] = -2;
+      for (let i = 0; i < count; i++) {
+        parents[slots[i]!] = -2;
       }
-      slots.length = 0;
+      count = 0;
       this.unsupported = unsupported;
     },
     add(slot: number, parent: number) {
-      slots.push(slot);
+      slots[count++] = slot;
       parents[slot] = parent;
     },
-    matches(other: TargetView) {
-      if (other.unsupported !== this.unsupported || slots.length !== other.slots.length) {
-        return false;
+    finish(other?: TargetView): TargetView {
+      // Truncate only the unused tail. Clearing and regrowing this array
+      // on every pan would allocate storage for every visible object.
+      slots.length = count;
+      if (!other || other.unsupported !== this.unsupported || count !== other.slots.length) {
+        return this;
       }
-      for (const slot of slots) {
+      for (let i = 0; i < count; i++) {
+        const slot = slots[i]!;
         if (other.parent(slot) !== parents[slot]) {
-          return false;
+          return this;
         }
       }
-      return true;
+      return other;
     },
   };
 }
@@ -58,6 +65,7 @@ function targetBuffer(index: TargetIndex) {
  * every keyboard address and parent, even when the hit silhouettes change. */
 export function createRegionView(index: TargetIndex, overview: Overview) {
   const { regions } = overview.model;
+  const partRanges = buildPartRanges(overview.index);
   const { containerCount, snapshot } = index;
   const first = targetBuffer(index);
   const second = targetBuffer(index);
@@ -67,11 +75,13 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
     const detailChunks = new Uint8Array(snapshot.chunks.length);
     return {
       ...overview,
+      partRanges,
+      active: [] as number[],
       level: new Uint8Array() as Uint8Array,
       targets: first as TargetView,
       visibleInstances: 0,
       detail: 'empty' as FrameDetail,
-      detailChanged: false as boolean,
+      detailChanged: false,
       detailChunks,
       ownerAt(rank: number) {
         return owners[rank]!;
@@ -81,20 +91,21 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
         return part < 0 ? undefined : this.level[part] === FULL ? 'full' : 'coarse';
       },
       clear() {
-        for (const rank of ranks) {
+        for (let i = 0; i < this.visibleInstances; i++) {
+          const rank = ranks[i]!;
           owners[rank] = -1;
           detailChunks[index.entityChunks[rank]!] = 0;
         }
-        ranks.length = 0;
+        this.visibleInstances = 0;
       },
       add(rank: number, part: number) {
         owners[rank] = part;
-        ranks.push(rank);
+        ranks[this.visibleInstances++] = rank;
         if (this.level[part] !== SUMMARY) {
           detailChunks[index.entityChunks[rank]!] = 1;
         }
       },
-    } satisfies RegionView & { clear(): void; add(rank: number, part: number): void };
+    };
   }
   const front = buffer();
   const back = buffer();
@@ -109,10 +120,16 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       targets.reset(selection.requiredInstances !== null);
       view.clear();
       view.level = selection.level;
-      let count = 0;
       let mask = 0;
       view.detailChanged = false;
-      for (const part of selection.active) {
+      // Share this order with picking, including speculative hover before drawing.
+      const { active } = view;
+      active.length = selection.active.length;
+      for (let i = 0; i < active.length; i++) {
+        active[i] = selection.active[i]!;
+      }
+      sortIndices(active, regions.length);
+      for (const part of active) {
         const region = regions[part]!;
         view.detailChanged ||= previous?.level[part] !== selection.level[part];
         const owner = index.slots.get(region.id)!;
@@ -127,21 +144,19 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
           if (rank !== undefined && visibleRank(index, camera, rank)) {
             targets.add(containerCount + rank, owner);
             view.add(rank, part);
-            count++;
           }
         } else if (level === COARSE || level === FULL) {
           mask |= level === COARSE ? 2 : 4;
           const whole = contains(camera, region.bounds);
-          for (const rank of region.rows) {
+          for (let i = 0; i < region.rows.length; i++) {
+            const rank = region.rows[i]!;
             if (whole || visibleRank(index, camera, rank)) {
               targets.add(containerCount + rank, owner);
               view.add(rank, part);
-              count++;
             }
           }
         }
       }
-      view.visibleInstances = count;
       view.detail =
         mask === 0
           ? 'empty'
@@ -152,7 +167,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
               : mask === 4
                 ? 'full'
                 : 'mixed';
-      view.targets = previous && targets.matches(previous.targets) ? previous.targets : targets;
+      view.targets = targets.finish(previous?.targets);
       return view;
     },
   };

@@ -230,3 +230,145 @@ test('charges only active rows across stage edits, decorations and specimen prev
   expect(costs[9]).toBe(costs[8]);
   expect(series[9]!.actual).toBeGreaterThan(costs[9]!);
 });
+
+for (const fault of ['allocation failure', 'context loss'] as const) {
+  test(`aborts a lazy contour upload on ${fault} without publishing the frame`, async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await summaryPage(page, { graph: single, pitch: 2 });
+    const proof = await page.evaluate(async (fault) => {
+      const { gl, canvas, engine, frames, ticks } = window.runtimeLab;
+      const ext = gl.getExtension('WEBGL_lose_context')!;
+      const before = engine.getStats();
+      const published = frames.length;
+      const create = Object.getOwnPropertyDescriptor(gl, 'createBuffer')!;
+      let intercepted = false;
+      const loss = new Promise((resolve) =>
+        canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+      );
+      Object.defineProperty(gl, 'createBuffer', {
+        configurable: true,
+        value() {
+          Object.defineProperty(gl, 'createBuffer', create);
+          intercepted = true;
+          if (fault === 'context loss') {
+            ext.loseContext();
+          }
+          return null;
+        },
+      });
+      if (fault === 'context loss') {
+        engine.interaction.setFocus('n0');
+      } else {
+        engine.interaction.select('n0');
+      }
+      await ticks(3);
+      if (fault === 'context loss' && intercepted) {
+        await loss;
+      }
+      const result = {
+        intercepted,
+        before,
+        after: engine.getStats(),
+        callbacks: frames.length - published,
+      };
+      if (fault === 'context loss') {
+        ext.restoreContext();
+      }
+      return result;
+    }, fault);
+    expect(errors).toEqual([]);
+    expect(proof.intercepted).toBe(true);
+    expect(proof.callbacks).toBe(0);
+    expect(proof.after).toMatchObject({
+      state: fault === 'context loss' ? 'lost' : 'failed',
+      frameId: proof.before.frameId,
+      submittedInstances: proof.before.submittedInstances,
+      visibleInstances: proof.before.visibleInstances,
+    });
+    if (fault === 'context loss') {
+      await rendered(page, proof.before.frameId);
+      expect(await read(page)).toMatchObject({
+        state: 'ready',
+        focus: 'n0',
+        submittedInstances: 10,
+        actual: 10,
+      });
+      expect(errors).toEqual([]);
+    }
+  });
+}
+
+test('repeats a budget-constrained view unchanged after a zoom and focus change', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  await page.evaluate(() => {
+    const { host, layout, mount } = window.runtimeLab;
+    host.style.width = host.style.height = '1000px';
+    const { scene } = layout.layoutGraph({
+      containers: [{ id: 'P', parentId: null }],
+      nodes: Array.from({ length: 257 }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'P',
+        footprint: [1, 2] as const,
+        heightEnvelope: 1,
+      })),
+      edges: [],
+      landmarks: [],
+    });
+    const engine = mount({
+      scene: layout.packScene(scene),
+      viewMode: 'plan',
+      lod: { maxInstances: 295 },
+    });
+    engine.flyTo({ centerU: 16.5, centerV: 37, zoom: 4 }, 0);
+  });
+  await rendered(page);
+  expect(await read(page)).toMatchObject({ visibleInstances: 257, detail: 'coarse', actual: 278 });
+  const sequence = await page.evaluate(async () => {
+    const { engine, area, ticks, submissions } = window.runtimeLab;
+    for (const id of ['n18', 'n118', 'n238']) {
+      engine.interaction.select(id, 'add');
+    }
+    engine.interaction.setFocus('P');
+    engine.flyTo({ centerU: 26, centerV: 17, zoom: 2.8 }, 0);
+    await ticks(2);
+    function sample() {
+      const { visibleInstances, submittedInstances, deferredExpansions, detail } =
+        engine.getStats();
+      return {
+        visibleInstances,
+        submittedInstances,
+        deferredExpansions,
+        detail,
+        actual: submissions.at(-1)!.instances,
+      };
+    }
+    const first = sample();
+    const pixels = area(420, 448, 118, 218);
+    const { frameId } = engine.getStats();
+    engine.setDebug({});
+    await ticks(2);
+    return {
+      first,
+      second: sample(),
+      frames: engine.getStats().frameId - frameId,
+      identical: area(420, 448, 118, 218).every((channel, i) => channel === pixels[i]),
+    };
+  });
+  expect(sequence.frames).toBe(1);
+  expect(sequence.first).toEqual({
+    actual: 294,
+    submittedInstances: 294,
+    visibleInstances: 36,
+    deferredExpansions: 4,
+    detail: 'mixed',
+  });
+  // At pitch 5.6 only retained steps qualify. The four rejected steps
+  // lose that eligibility after the first frame, while the cut stays put.
+  expect(sequence.second).toEqual({ ...sequence.first, deferredExpansions: 0 });
+  expect(sequence.identical).toBe(true);
+});

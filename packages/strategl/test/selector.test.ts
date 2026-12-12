@@ -4,7 +4,7 @@ import { layoutGraph, packScene, type LayoutGraph, type PlacedScene } from '../s
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { buildSummaries } from '../src/layout/summary.js';
 import { createSelector, type Prices, type Selection } from '../src/runtime/selector.js';
-import { intersects, rowVisible } from '../src/runtime/visibility.js';
+import { intersects, rowVisible, visibleRank } from '../src/runtime/visibility.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import type { ScreenPoint, ViewMode } from '../src/viewport/geometry.js';
 
@@ -30,7 +30,7 @@ function prepare(scene: PlacedScene) {
   const model = buildSummaries(snapshot, () => 1);
   const { select } = createSelector(index, model);
   const part = (id: string) => model.regions.findIndex((region) => region.id === id);
-  return { select, model, part };
+  return { select, model, part, index };
 }
 
 function view(mode: ViewMode, pitch: number, centerU = 0, centerV = 0) {
@@ -148,6 +148,40 @@ it.each(['plan', 'isometric'] as const)(
     }
   },
 );
+
+it.each([1, 257])('admits a raised port without exposing the rounded volume for %i rows', (n) => {
+  const height = 100_000_003;
+  const { scene } = layoutGraph({
+    ...flat(0),
+    nodes: [
+      {
+        id: 'raised',
+        containerId: 'P',
+        footprint: [2, 2],
+        heightEnvelope: height,
+        ports: [{ id: 'port', side: 'uMax', u: 2, v: 1, z: height }],
+      },
+      ...objects('P', n - 1),
+    ],
+  });
+  const { select, model, index } = prepare(scene);
+  const { u, v } = scene.placements[0]!;
+  const lift = Math.sqrt(1.5) * height;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 640,
+    heightCss: 420,
+    zoom: 400,
+    centerU: u + 2 - lift,
+    centerV: v + 1 - lift,
+  });
+  const part = model.regionByRank[0]!;
+  expect(model.regions[part]!.bounds.maxHeightZ).toBeGreaterThan(Math.fround(height));
+  expect(visibleRank(index, camera, 0)).toBe(false);
+  const frame = select(camera, 100, { id: 'raised', revision: 1 }, equal);
+  expect(frame.level[part]).toBe(FULL);
+  expect(frame.focusRegion).toBe(-1);
+});
 
 it.each(['plan', 'isometric'] as const)(
   'keeps both lower boundaries closed to reversals in %s',
@@ -274,7 +308,7 @@ it('prices focus with the entire trial, including the minimum, and retries after
       return level === SUMMARY || i === right ? 20 : 74;
     },
     focusCost(level) {
-      return level[right] === COARSE ? 4 : 6;
+      return { cost: level[right] === COARSE ? 4 : 6, reserve: 0 };
     },
     accept(i) {
       accepted.push(i);
@@ -360,6 +394,63 @@ it.each(['plan', 'isometric'] as const)(
   },
 );
 
+function splitLeaf() {
+  return prepare(
+    layoutGraph({
+      ...flat(0),
+      nodes: objects('P', 257).map((node) => ({ ...node, footprint: [1, 2] as const })),
+    }).scene,
+  );
+}
+
+it('holds the chosen terminal through budget loss without reopening it below threshold', () => {
+  const { select, model } = splitLeaf();
+  const before = select(view('plan', 4, 16.5, 37), 42, automatic, equal);
+  const camera = view('plan', 2.8, 26, 17);
+  const focus = { id: 'P', revision: 1 };
+  // The nearest path 1 → 5 is too expensive. Opening 9 costs one row, then
+  // 10 and 11 save one each, admitting 6. Moving 6 first would block 9.
+  expect(model.regions[0]!.children).toEqual([1, 6, 9, 12]);
+  const summary = [40, 10, 10, 10, 10, 10, 10, 6, 6, 10, 6, 5, 10];
+  const prices: Prices = {
+    cost(i, level) {
+      if (level === OPEN) {
+        return 0;
+      }
+      if (level === SUMMARY) {
+        return summary[i]!;
+      }
+      return i === 10 || i === 11 ? summary[i]! - 1 : 100;
+    },
+  };
+  let frame = before;
+  for (let i = 0; i < 3; i++) {
+    frame = select(camera, 42, focus, prices, frame);
+    expect(frame.focusRegion).toBe(5);
+    expect(frame.cost).toBe(41);
+    expect([...frame.openOrder]).toEqual([1, 0, 0, 0, 0, 0, 5, 0, 0, 2, 3, 4, 0]);
+  }
+  frame = select(camera, 500, focus, prices, frame);
+  expect(frame.level[1]).toBe(SUMMARY);
+  // A fresh command must reach a terminal. The closer group 6 has none
+  // eligible in this band, so the closest valid path is 9 → 11.
+  frame = select(camera, 500, { ...focus, revision: 2 }, prices, frame);
+  expect(frame.focusRegion).toBe(11);
+});
+
+it('replaces only the hidden suffix of an owner focus path', () => {
+  const { select } = splitLeaf();
+  const focus = { id: 'P', revision: 1 };
+  const start = select(view('plan', 4, 26, 17), 100, focus, equal);
+  expect(start.focusRegion).toBe(5);
+  // The viewport now intersects 1 → 3 and the closer 6 → 7, but no longer 1 → 5.
+  const moved = view('plan', 4, 31, 8);
+  moved.resize(44, 40);
+  const next = select(moved, 100, focus, equal, start);
+  expect(next.focusRegion).toBe(3);
+  expect(select(moved, 100, { ...focus, revision: 2 }, equal, next).focusRegion).toBe(7);
+});
+
 function nested() {
   return layoutGraph({
     containers: [
@@ -402,7 +493,7 @@ it('replays the accepted sequence through intermediate discounts before a larger
         (sum, level, i) => (level ? sum + prices.cost(i, level, false) : sum),
         0,
       );
-      return 0;
+      return { cost: 0, reserve: 0 };
     },
     accept() {
       if (candidate !== total) {

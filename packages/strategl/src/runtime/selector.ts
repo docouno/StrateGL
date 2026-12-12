@@ -3,13 +3,17 @@ import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
 import type { SummaryModel, SummaryRegion } from '../layout/summary.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
-import { contains, intersects, reserveMargin, visibleRank } from './visibility.js';
+import { contains, intersects, reserveMargin, visibleContent, visibleRank } from './visibility.js';
 
 export interface Prices {
   /** Local pages and selected outlines. The wider query includes the visible pages. */
   cost(region: number, level: number, band: boolean): number;
   /** One extra outline for the projected focus, unless already selected. */
-  focusCost?(level: Uint8Array, changed: number): number;
+  focusCost?(
+    level: Uint8Array,
+    changed: number,
+    inBand: (i: number) => boolean,
+  ): { readonly cost: number; readonly reserve: number };
   accept?(changed: number): void;
 }
 
@@ -47,8 +51,11 @@ function buffer(size: number) {
   };
 }
 
+const OPEN_PITCH = 6;
+const CLOSE_PITCH = 5.1;
+
 function summaryThreshold(retained: number | undefined): number {
-  return retained ? 5.1 : 6;
+  return retained ? CLOSE_PITCH : OPEN_PITCH;
 }
 
 function reaches(pitch: number, threshold: number): boolean {
@@ -63,25 +70,32 @@ function visibleExtent(
   root: number,
   camera: CameraView,
   margin = 0,
+  retained?: Uint32Array,
 ): number {
   const part = regions[root]!;
   let best = 0;
   for (let i = root; i < part.end && best < part.extent;) {
     const child = regions[i]!;
+    if (retained && !retained[i]) {
+      i = child.end;
+      continue;
+    }
     if (i !== root && child.kind === 'primary') {
       const extent = Math.max(child.fragment.spanU, child.fragment.spanV);
       if (extent > best && intersects(camera, child.bounds, margin)) {
         best = extent;
       }
     } else if (child.extent > best && intersects(camera, child.bounds, margin)) {
-      if (contains(camera, child.bounds, margin)) {
+      // In the hysteresis band an open group can have only closed children.
+      // A new focus path needs an eligible terminal, even in a fully visible group.
+      if ((!retained || !child.children.length) && contains(camera, child.bounds, margin)) {
         best = child.extent;
       } else if (child.children.length) {
         i++;
         continue;
       } else {
         for (const rank of child.rows) {
-          if (visibleRank(index, camera, rank, margin)) {
+          if (visibleContent(index, camera, rank, margin)) {
             best = SLOT_PITCH;
             break;
           }
@@ -128,27 +142,39 @@ function focusRegion(
     return visibleRank(index, camera, rank, 0) ? model.regionByRank[rank]! : -1;
   }
   const { regions } = model;
-  let i = model.regionByFragment[index.primaryFragments[slot]!]!;
-  const owner = regions[i]!;
+  const primary = model.regionByFragment[index.primaryFragments[slot]!]!;
+  const owner = regions[primary]!;
   if (!intersects(camera, owner.bounds)) {
     return -1;
   }
   for (const child of owner.children) {
     if (regions[child]!.kind !== 'direct') {
-      return i;
+      return primary;
     }
   }
   const old = previous?.focusRevision === focus.revision ? previous.focusRegion : -1;
   const pitch = camera.cellPitchCss(SLOT_PITCH);
-  while (regions[i]!.children.length && reaches(pitch, summaryThreshold(previous?.openOrder[i]))) {
+  // A budget refusal clears the admitted step, not the user's binding.
+  // Only offer() may decide whether that step can actually open again.
+  if (
+    old > primary &&
+    old < owner.end &&
+    reaches(pitch, CLOSE_PITCH) &&
+    visibleExtent(index, regions, old, camera)
+  ) {
+    return old;
+  }
+  if (!reaches(pitch, summaryThreshold(previous?.openOrder[primary]))) {
+    return primary;
+  }
+  const retained = reaches(pitch, OPEN_PITCH) ? undefined : previous?.openOrder;
+  let i = primary;
+  while (regions[i]!.children.length) {
     let next = -1;
     let nearest = Infinity;
     for (const j of regions[i]!.children) {
       const child = regions[j]!;
-      if (
-        !reaches(pitch, summaryThreshold(previous?.openOrder[j])) ||
-        !visibleExtent(index, regions, j, camera)
-      ) {
+      if (!visibleExtent(index, regions, j, camera, 0, retained)) {
         continue;
       }
       if (j <= old && old < child.end) {
@@ -162,7 +188,7 @@ function focusRegion(
       }
     }
     if (next < 0) {
-      break;
+      return primary;
     }
     i = next;
   }
@@ -297,6 +323,10 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
         : visibleExtent(index, regions, i, camera, border) > 0;
     }
 
+    function inBand(i: number): boolean {
+      return inView(i, margin);
+    }
+
     // Only the focus outline can depend on the rest of the candidate. Keep
     // both local price deltas across retries, including incoming neighbors.
     function offer(i: number): void {
@@ -342,7 +372,9 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
     level[root] = SUMMARY;
     active.push(root);
     localCost[root] = prices.cost(root, SUMMARY, false);
-    let outline = prices.focusCost?.(level, root) ?? 0;
+    const initial = prices.focusCost?.(level, root, inBand);
+    let outline = initial?.cost ?? 0;
+    let focusReserve = initial?.reserve ?? 0;
     let cost = localCost[root] + outline;
     if (cost > budget) {
       result.requiredInstances = cost;
@@ -363,7 +395,7 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
       return result;
     }
     bandCost[root] = prices.cost(root, SUMMARY, true);
-    let reserve = bandCost[root] - localCost[root];
+    let reserve = bandCost[root] - localCost[root] + focusReserve;
     offer(root);
     for (let i = queue.pop(); i >= 0; i = queue.pop()) {
       const region = regions[i]!;
@@ -376,9 +408,11 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
           active.push(j);
         }
       }
-      const nextOutline = prices.focusCost?.(level, i) ?? 0;
+      const proposed = prices.focusCost?.(level, i, inBand);
+      const nextOutline = proposed?.cost ?? 0;
+      const nextFocusReserve = proposed?.reserve ?? 0;
       const nextCost = cost + delta[i]! + nextOutline - outline;
-      const nextReserve = reserve + extra[i]!;
+      const nextReserve = reserve + extra[i]! + nextFocusReserve - focusReserve;
       const growing = nextCost > cost || nextReserve > reserve;
       const hold =
         growing && queue.priority[i] === Infinity ? Math.max(minimumReserve, nextReserve) : 0;
@@ -401,6 +435,7 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
       cost = nextCost;
       reserve = nextReserve;
       outline = nextOutline;
+      focusReserve = nextFocusReserve;
       if (level[i] === COARSE) {
         offer(i);
       }

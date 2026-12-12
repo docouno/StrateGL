@@ -2,12 +2,18 @@ import { check } from '../guards.js';
 import type { InteractionPresentation } from '../interaction/controller.js';
 import { idAtSlot, type TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../layout/detail.js';
+import {
+  packTree,
+  RADIX_SORT_THRESHOLD,
+  treeLevelCount,
+  treeNodeCount,
+} from '../layout/packed-tree.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
 import type { SummaryModel } from '../layout/summary.js';
 import type { RenderFrame } from '../render/backend.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { ViewportCamera } from '../viewport/camera.js';
-import { sortIndices } from '../viewport/frustum.js';
+import { queryFrustumLeaves } from '../viewport/frustum.js';
 import type { RuntimeHighlights } from './highlights.js';
 import type { InstancePage } from './instances.js';
 import { createRegionView, type RegionView } from './region-view.js';
@@ -81,12 +87,53 @@ export function createLodPages(model: SummaryModel, budget: number) {
   };
 }
 
+// A single ancestor can span thousands of ground or summary pages. Query
+// the widest band once and refine this stable list for pricing and drawing.
+function indexPages(pages: readonly { readonly bounds: Bounds }[]) {
+  const size = pages.length;
+  if (size < RADIX_SORT_THRESHOLD) {
+    return;
+  }
+  const nodes = treeNodeCount(size);
+  const tree = {
+    dimensions: 3 as const,
+    boxes: new Float64Array(nodes * 6),
+    levels: new Uint32Array(treeLevelCount(size)),
+    indices: new Uint32Array(nodes),
+  };
+  const leaves = new Float64Array(size * 6);
+  for (let i = 0; i < size; i++) {
+    const b = pages[i]!.bounds;
+    leaves.set([b.minU, b.minV, b.minZ, b.maxU, b.maxV, b.maxHeightZ], i * 6);
+  }
+  packTree(
+    tree,
+    0,
+    0,
+    size,
+    leaves,
+    new Uint32Array(size),
+    new Uint32Array(size),
+    new Uint32Array(256),
+  );
+  const options = { out: [] as number[], marginCss: 0 };
+  let last = -1;
+  return (camera: ViewportCamera, pass: number, margin: number) => {
+    if (last !== pass) {
+      options.marginCss = margin;
+      queryFrustumLeaves(tree, camera, options);
+      last = pass;
+    }
+    return options.out;
+  };
+}
+
 /** All stages refer to the same resident pages. Price a proposed step locally,
  * then submit just the final active parts in stable depth-tie order. */
 export function createLodFrame(
   pages: LodPages,
   index: TargetIndex,
-  renderer: Pick<OwnedWebGL2Backend, 'instanceCount'>,
+  renderer: Pick<OwnedWebGL2Backend, 'instanceCount' | 'contextLost' | 'state'>,
   frame: RenderFrame,
   camera: ViewportCamera,
   highlights: RuntimeHighlights,
@@ -97,9 +144,11 @@ export function createLodFrame(
   const { regions } = model;
   const selector = createSelector(index, model);
   const views = createRegionView(index, summary.overview);
-  const parts: number[] = [];
   const blocks: string[] = [];
   const guides: string[] = [];
+  const groundTrees = ground.map(indexPages);
+  const blockTrees = summary.blocks.map(indexPages);
+  let pass = 0;
   let stroke = 0;
   let band = 0;
 
@@ -137,29 +186,41 @@ export function createLodFrame(
   function outline(id: string, level: number, margin: number) {
     return highlights.cost(id, level === FULL ? 'full' : 'coarse', camera, margin, index);
   }
-  let acceptedFocusCost = 0;
-  let proposedFocusCost = 0;
-  function focusCost(level: Uint8Array, changed: number): number {
-    if (origin === null || !index.slots.has(origin)) {
-      return 0;
-    }
+  const accepted = { cost: 0, reserve: 0 };
+  const proposal = { cost: 0, reserve: 0 };
+  function focusOutline(part: number, state: number, margin: number): number {
+    const region = regions[part]!;
+    const object =
+      rank >= 0 &&
+      (state === COARSE || state === FULL || (state === SUMMARY && region.peak?.rank === rank)) &&
+      (focused || (margin > 0 && visibleRank(index, camera, rank, margin)));
+    const id = object ? origin! : region.id;
+    return interaction.selected.has(id) ? 0 : outline(id, state, stroke + margin);
+  }
+
+  function focusCost(level: Uint8Array, changed: number, inBand: (i: number) => boolean) {
     pending = cursor;
-    if (changed !== cursor) {
-      proposedFocusCost = acceptedFocusCost;
-      return proposedFocusCost;
+    if (origin === null || !index.slots.has(origin)) {
+      proposal.cost = proposal.reserve = 0;
+    } else if (changed !== cursor) {
+      proposal.cost = accepted.cost;
+      proposal.reserve = accepted.reserve;
+    } else {
+      const child = next[cursor]!;
+      if (child >= 0 && level[child]) {
+        pending = child;
+      }
+      const state = level[pending]!;
+      proposal.cost = focusOutline(pending, state, 0);
+      // The next address may enter under an already open parent. At the
+      // border a newly covered branch only has its minimum summary.
+      const incoming = pending === cursor && state === OPEN && child >= 0 && inBand(child);
+      const wide = incoming
+        ? focusOutline(child, SUMMARY, band)
+        : focusOutline(pending, state, band);
+      proposal.reserve = Math.max(0, wide - proposal.cost);
     }
-    const child = next[cursor]!;
-    if (child >= 0 && level[child]) {
-      pending = child;
-    }
-    const part = regions[pending]!;
-    const state = level[pending]!;
-    const exact =
-      focused &&
-      (state === COARSE || state === FULL || (state === SUMMARY && part.peak?.rank === rank));
-    const id = exact ? origin : part.id;
-    proposedFocusCost = interaction.selected.has(id) ? 0 : outline(id, state, stroke);
-    return proposedFocusCost;
+    return proposal;
   }
 
   function selectedCost(part: number, level: number, margin: number) {
@@ -207,7 +268,10 @@ export function createLodFrame(
   }
   function visit(part: number, level: number, margin: number, out?: string[]): number {
     let count = 0;
-    for (const page of ground[part]!) {
+    const surfaces = ground[part]!;
+    const patches = groundTrees[part]?.(camera, pass, stroke + band);
+    for (let i = 0, n = patches?.length ?? surfaces.length; i < n; i++) {
+      const page = surfaces[patches ? patches[i]! : i]!;
       if (intersects(camera, page.bounds, stroke + margin)) {
         count += submit(page.id, out);
         if (out && page.grid) {
@@ -220,7 +284,10 @@ export function createLodFrame(
       if (peak && visibleRank(index, camera, peak.rank, margin)) {
         count += submit(summary.peakPage(part, camera.mode), out);
       }
-      for (const page of summary.blocks[part]!) {
+      const tiles = summary.blocks[part]!;
+      const visible = blockTrees[part]?.(camera, pass, band);
+      for (let i = 0, n = visible?.length ?? tiles.length; i < n; i++) {
+        const page = tiles[visible ? visible[i]! : i]!;
         if (intersects(camera, page.bounds, margin)) {
           count += submit(page[camera.mode], out && blocks);
         }
@@ -249,7 +316,8 @@ export function createLodFrame(
     focusCost,
     accept() {
       cursor = pending;
-      acceptedFocusCost = proposedFocusCost;
+      accepted.cost = proposal.cost;
+      accepted.reserve = proposal.reserve;
     },
   };
   function total(ids: readonly string[], start = 0): number {
@@ -259,45 +327,58 @@ export function createLodFrame(
     }
     return cost;
   }
+  function ready() {
+    return renderer.state === 'ready' && !renderer.contextLost;
+  }
   let choice: Selection;
   return {
     get selection(): Selection {
       return choice;
     },
     prepare(marginCss: number, previous?: Selection, shown?: RegionView): RegionView {
+      pass++;
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();
       choice = selector.select(camera, budget, interaction.intent, prices, previous);
       return views.prepare(camera, choice, shown);
     },
-    append(view: RegionView, out: string[]): number {
+    append(view: RegionView, out: string[]): number | null {
       out.length = blocks.length = guides.length = 0;
       if (choice.requiredInstances !== null) {
         return 0;
       }
-      parts.length = choice.active.length;
-      for (let i = 0; i < parts.length; i++) {
-        parts[i] = choice.active[i]!;
-      }
-      sortIndices(parts, regions.length);
-      for (const i of parts) {
+      for (const i of view.active) {
         visit(i, view.level[i]!, 0, out);
       }
       for (const id of blocks) {
         out.push(id);
       }
       highlights.appendLod(view, camera, stroke, 'mandatory', out, out.length);
+      // A lazy contour upload can fail or lose the context before draw().
+      if (!ready()) {
+        return null;
+      }
       let count = total(out);
       check(count === choice.cost && count <= budget, 'Inconsistent mandatory instance count');
       for (const layer of OPTIONAL) {
         const start = out.length;
         if (layer === 'grid') {
-          for (const id of guides) {
-            out.push(id);
+          const cost = total(guides);
+          if (cost && count + cost <= budget) {
+            // Reserve grid rows after hover but draw them under every perimeter.
+            out.length += guides.length;
+            out.copyWithin(guides.length, 0, start);
+            for (let i = 0; i < guides.length; i++) {
+              out[i] = guides[i]!;
+            }
+            count += cost;
           }
-        } else {
-          highlights.appendLod(view, camera, stroke, layer, out, start);
+          continue;
+        }
+        highlights.appendLod(view, camera, stroke, layer, out, start);
+        if (!ready()) {
+          return null;
         }
         const cost = total(out, start);
         if (count + cost > budget) {

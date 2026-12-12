@@ -1,4 +1,4 @@
-import type { EngineStats, ViewMode } from 'strategl';
+import type { AssemblyDetail, ViewMode } from 'strategl';
 
 export const trajectoryNames = [
   'isometric-pan',
@@ -41,8 +41,12 @@ export interface FrameSample extends InstanceCounts {
   frameTimeMs: number;
   cpuFramePrepMs: number;
   chunkUploads: number;
-  detail: EngineStats['detail'];
+  detail: AssemblyDetail;
   mode: ViewMode;
+}
+
+export function isAssemblyDetail(detail: unknown): detail is AssemblyDetail {
+  return detail === 'coarse' || detail === 'full';
 }
 
 export interface Distribution {
@@ -198,6 +202,7 @@ export function evaluateHardware(
           !Number.isFinite(s.cpuFramePrepMs) ||
           s.cpuFramePrepMs < 0 ||
           s.chunkUploads !== 0 ||
+          !isAssemblyDetail(s.detail) ||
           !validCounts(s) ||
           s.visibleInstances <= 0,
       )

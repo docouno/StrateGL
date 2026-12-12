@@ -40,6 +40,39 @@ async function pointAt(page: Page, u: number, v: number, id: string) {
   return { x, y };
 }
 
+for (const [id, next] of [
+  ['R', 'lod-regions'],
+  ['n1', 'lod-deep'],
+] as const) {
+  test(`clears graph interaction when the next preset reuses ${id}`, async ({ page }) => {
+    await openApp(page, 'scene=spatial-summaries&motion=reduce&mode=plan');
+    if (id === 'R') {
+      expect((await key(page, 'Home')).focusedId).toBe(id);
+      expect((await key(page, 'Enter')).selection).toEqual([id]);
+    } else {
+      const { x, y } = await pointAt(page, 6.5, 19.5, id);
+      await page.mouse.click(x, y);
+      await expect.poll(async () => (await frame(page)).selection).toEqual([id]);
+    }
+
+    await page.getByRole('button', { name: 'Controls', exact: true }).click();
+    await page.getByLabel('Scene preset').selectOption(next);
+    await expect.poll(() => page.evaluate(() => window.appTrace.scene?.preset)).toBe(next);
+    await page.getByRole('button', { name: 'Close panel' }).click();
+    await waitIdle(page);
+    const changed = await frame(page);
+    expect(changed).toMatchObject({ focusedId: null, hoveredId: null, selection: [] });
+    if (next === 'lod-regions') {
+      expect(changed.stats).toMatchObject({ detail: 'summary', visibleInstances: 2 });
+    }
+    const surface = page.getByRole('application');
+    expect(await surface.getAttribute('aria-activedescendant')).toBeNull();
+    await surface.press('Enter');
+    await waitIdle(page);
+    expect((await frame(page)).selection).toEqual([]);
+  });
+}
+
 async function neighbors(page: Page, mode: ViewMode) {
   await openApp(page, 'scene=lod-regions&motion=reduce&mode=' + mode);
   const start = await frame(page);
@@ -130,6 +163,27 @@ async function visibleUnits(page: Page, sample: Frame) {
   return ids;
 }
 
+async function panTo(page: Page, u: number, v: number, drags: number) {
+  const { width, height } = page.viewportSize()!;
+  const target = projection(await frame(page)).project(u, v);
+  const dx = Math.round((width / 2 - target.x) / drags);
+  const dy = Math.round((height / 2 - target.y) / drags);
+  const x = Math.round((width - dx) / 2);
+  const y = Math.round((height - dy) / 2);
+  for (let i = 0; i < drags; i++) {
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await page.mouse.move(x + dx, y + dy);
+    await page.mouse.up();
+    await waitIdle(page);
+  }
+  const panned = await frame(page);
+  const center = projection(panned).project(u, v);
+  expect(Math.abs(center.x - width / 2)).toBeLessThanOrEqual(drags);
+  expect(Math.abs(center.y - height / 2)).toBeLessThanOrEqual(drags);
+  return panned;
+}
+
 async function branches(page: Page, mode: ViewMode) {
   const result = [];
   for (const scene of ['lod-deep', 'lod-uneven']) {
@@ -155,6 +209,26 @@ async function branches(page: Page, mode: ViewMode) {
     const last = await key(page, 'End');
     expect(visible.has(last.focusedId!)).toBe(true);
     result.push(record(last, 48_000));
+    if (scene === 'lod-uneven') {
+      // Start on H's last occupied row, then cross its reserve at a constant scale.
+      await panTo(page, 3.5, 181.5, 1);
+      const heavy = await zoomTo(page, 180);
+      expect(heavy.focusedId).toMatch(/^(H|h\d+)$/);
+      const heavyUnits = await visibleUnits(page, heavy);
+      expect(heavyUnits.size).toBeGreaterThan(0);
+      expect(heavyUnits.has('s0')).toBe(false);
+      expect(heavy.stats.visibleInstances).toBe(heavyUnits.size);
+      result.push(record(heavy, 48_000));
+      const small = await panTo(page, 3.5, 206.5, 8);
+      expect(await visibleUnits(page, small)).toEqual(new Set(['s0']));
+      expect(small.stats).toMatchObject({ detail: 'full', visibleInstances: 1 });
+      expect(small.focusedId).toBe('P');
+      expect((await key(page, ']')).focusedId).toBe('S');
+      await expect(page.getByRole('treeitem')).toHaveAttribute('aria-setsize', '1');
+      expect((await key(page, ']')).focusedId).toBe('s0');
+      await pointAt(page, 3.5, 206.5, 's0');
+      result.push(record(await frame(page), 48_000));
+    }
     result.push(record(await zoomTo(page, 0.02), 48_000));
   }
   return result;

@@ -2,6 +2,7 @@ import { check, isAttachedArrayBuffer, isTypedArrayWithLength } from '../guards.
 import {
   packTree,
   RADIX_SORT_THRESHOLD,
+  SPATIAL_NODE_SIZE,
   treeLevelCount,
   treeNodeCount,
   validatePackedTree,
@@ -54,7 +55,7 @@ function forEachLeaf(
   }
 }
 
-/** Mounted scenes keep ground in the detail index. A self-contained overview supplies its own. */
+/** In a mounted scene each primary's peak entry also encloses its ground. */
 export function buildOverviewIndex(
   regions: readonly SummaryShape[],
   geometryRevision: number,
@@ -100,6 +101,36 @@ export function buildOverviewIndex(
     new Uint32Array(radix ? 256 : 0),
   );
   return index;
+}
+
+/** Inclusive part range per internal node of a resident overview. Spatial
+ * neighbors can be distant in preorder, so a range is only a rejection test. */
+export function buildPartRanges({ indices, levels, refs }: OverviewIndex): Uint32Array {
+  const leaves = levels[0] ?? 0;
+  const ranges = new Uint32Array(2 * (indices.length - leaves));
+  for (let level = 1; level < levels.length; level++) {
+    const end = levels[level - 1]!;
+    for (let node = end; node < levels[level]!; node++) {
+      const start = indices[node]!;
+      const stop = Math.min(end, start + SPATIAL_NODE_SIZE);
+      let first = Infinity;
+      let last = -1;
+      for (let child = start; child < stop; child++) {
+        if (child < leaves) {
+          const part = refs[2 * indices[child]!]! - 1;
+          first = Math.min(first, part);
+          last = Math.max(last, part);
+        } else {
+          const offset = 2 * (child - leaves);
+          first = Math.min(first, ranges[offset]!);
+          last = Math.max(last, ranges[offset + 1]!);
+        }
+      }
+      ranges[2 * (node - leaves)] = first;
+      ranges[2 * (node - leaves) + 1] = last;
+    }
+  }
+  return ranges;
 }
 
 /** Validate the received permutation and its correspondence to these records without repacking. */

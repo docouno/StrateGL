@@ -4,6 +4,7 @@ import { buildPreset, fitScene } from './scenes.js';
 import {
   benchmarkProfile,
   distribution,
+  isAssemblyDetail,
   stepCount,
   trajectoryNames,
   type BenchmarkEnvironment,
@@ -267,6 +268,7 @@ async function measureTrajectory(
         stats.visibleInstances > 0 && stats.viewMode === modeAt(name, step),
         `Unexpected scene or projection at ${name} step ${step}`,
       );
+      requireCondition(isAssemblyDetail(stats.detail), `Unexpected detail at ${name} step ${step}`);
       engine.project(0, 0, 0, point);
       engine.project(20, 0, 0, second);
       const distance = Math.hypot(second.x - point.x, second.y - point.y);

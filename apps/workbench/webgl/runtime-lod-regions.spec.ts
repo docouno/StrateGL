@@ -1,7 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { expect, test, type Page } from '@playwright/test';
 import type { LayoutGraph, ViewMode } from 'strategl';
-import { rendered } from './runtime-fixture.js';
+import { rendered, runtimePage } from './runtime-fixture.js';
 import { showPitch, summaryPage } from './runtime-summaries-fixture.js';
 
 // Same grid inputs as the regions preset. Build them here so the probe can
@@ -270,4 +270,90 @@ for (const dpr of [1, 2]) {
       });
     }
   });
+}
+
+for (const returning of [false, true]) {
+  test(
+    'reserves the incoming ' +
+      (returning ? 'restored node' : 'container outline') +
+      ' before opening a branch',
+    async ({ page }) => {
+      await runtimePage(page);
+      const maxInstances = returning ? 26 : 69;
+      await page.evaluate(
+        ({ returning, maxInstances }) => {
+          const { host, layout, mount } = window.runtimeLab;
+          host.style.width = host.style.height = '100px';
+          const owner = returning ? 'P' : 'L';
+          const { scene } = layout.layoutGraph({
+            containers: returning
+              ? [{ id: 'P', parentId: null }]
+              : [
+                  { id: 'P', parentId: null },
+                  { id: 'L', parentId: 'P' },
+                ],
+            nodes: Array.from({ length: returning ? 16 : 50 }, (_, i) => ({
+              id: 'n' + i,
+              containerId: owner,
+              heightEnvelope: 1,
+            })),
+            edges: [],
+            landmarks: [],
+          });
+          const engine = mount({
+            scene: layout.packScene(scene),
+            viewMode: 'plan',
+            lod: { maxInstances },
+          });
+          engine.flyTo({ centerU: returning ? 7.5 : -5, centerV: 5, zoom: returning ? 4 : 2 }, 0);
+        },
+        { returning, maxInstances },
+      );
+      await rendered(page);
+      const previous = await page.evaluate((returning) => {
+        const { engine } = window.runtimeLab;
+        if (returning) {
+          engine.interaction.select('P');
+          engine.interaction.setFocus('n3');
+          engine.flyTo({ centerU: 7.5, centerV: 5, zoom: 2 }, 0);
+        } else {
+          engine.interaction.setFocus('P');
+        }
+        return engine.getStats().frameId;
+      }, returning);
+      await rendered(page, previous);
+      // A 0.2 CSS px pan brings the original target or the next chunk
+      // of the parent perimeter into view. Neither case can afford Coarse.
+      const start = returning ? -5.525 : 0.35;
+      for (const u of [start, start + 0.05, start]) {
+        const before = await page.evaluate((centerU) => {
+          const { engine } = window.runtimeLab;
+          engine.flyTo({ centerU, centerV: 5, zoom: 4 }, 0);
+          return engine.getStats().frameId;
+        }, u);
+        await rendered(page, before);
+        const frame = await page.evaluate(() => {
+          const { engine, submissions } = window.runtimeLab;
+          const { detail, visibleInstances, deferredExpansions, submittedInstances } =
+            engine.getStats();
+          return {
+            detail,
+            visibleInstances,
+            deferredExpansions,
+            submittedInstances,
+            focus: engine.interaction.focusedId,
+            actual: submissions.at(-1)!.instances,
+          };
+        });
+        expect(frame).toMatchObject({
+          detail: 'summary',
+          visibleInstances: 1,
+          deferredExpansions: 1,
+          focus: 'P',
+          submittedInstances: frame.actual,
+        });
+        expect(frame.actual).toBeLessThanOrEqual(maxInstances);
+      }
+    },
+  );
 }

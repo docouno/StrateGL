@@ -1,6 +1,5 @@
 import { check, isPlainObject } from '../guards.js';
-import type { OverviewIndex } from '../layout/overview-index.js';
-import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
+import { RADIX_SORT_THRESHOLD, type PackedTree } from '../layout/packed-tree.js';
 import {
   assertIndexAttached,
   decodeSpatialIndex,
@@ -79,9 +78,9 @@ export function queryFrustumChunks(
   return queryFrustumLeaves(tree, camera, options);
 }
 
-/** Same closed-volume traversal for the resident chunk tree and the local overview. */
+/** Same closed-volume traversal for the resident chunk tree and resident page trees. */
 export function queryFrustumLeaves(
-  tree: DecodedSpatialIndex | OverviewIndex,
+  tree: DecodedSpatialIndex | (PackedTree & { readonly dimensions: 3 }),
   camera: CameraView,
   options?: FrustumQueryOptions,
 ): number[] {
@@ -123,7 +122,7 @@ export function queryFrustumLeaves(
   );
 
   const result = out ?? [];
-  const total = detail ? tree.chunkCount : tree.refs.length / 2;
+  const total = detail ? tree.chunkCount : (tree.levels[0] ?? 0);
   if (total === 0) {
     result.length = 0;
     return result;

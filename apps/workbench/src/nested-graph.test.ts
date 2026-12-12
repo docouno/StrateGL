@@ -13,6 +13,7 @@ vi.mock(import('strategl/layout'), async (original) => {
 
 const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
+  interaction: { clearSelection: vi.fn(), setFocus: vi.fn(), setHover: vi.fn() },
   fitBounds: vi.fn(),
   setViewMode: vi.fn(),
   setScene: vi.fn(),
@@ -47,12 +48,18 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   expect(session.scene.placements).toEqual(before);
   expect(engine.setViewMode.mock.calls).toEqual([['plan'], ['isometric']]);
   expect(engine.setScene).not.toHaveBeenCalled();
+  expect(engine.interaction.clearSelection).not.toHaveBeenCalled();
+  expect(engine.interaction.setFocus).not.toHaveBeenCalled();
+  expect(engine.interaction.setHover).not.toHaveBeenCalled();
   expect(layoutGraph).toHaveBeenCalledTimes(1);
   expect(packScene).toHaveBeenCalledTimes(1);
   expect(runtime.mount).toHaveBeenCalledTimes(1);
   session.apply({ ...defaultSettings, scene: 'prisms-100' });
   session.apply(settings);
   expect(engine.setScene).toHaveBeenCalledTimes(2);
+  expect(engine.interaction.clearSelection).toHaveBeenCalledTimes(2);
+  expect(engine.interaction.setFocus.mock.calls).toEqual([[null], [null]]);
+  expect(engine.interaction.setHover.mock.calls).toEqual([[null], [null]]);
   expect(layoutGraph).toHaveBeenCalledTimes(2);
   expect(session.scene).toEqual(scene);
   session.dispose();

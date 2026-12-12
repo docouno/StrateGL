@@ -115,6 +115,9 @@ export interface PickOverview {
   readonly model: SummaryModel;
   readonly index: OverviewIndex;
   readonly level: Uint8Array;
+  /** Presented parts in preorder and inclusive ranges of the overview tree. */
+  readonly active: readonly number[];
+  readonly partRanges: Uint32Array;
   readonly detailChunks: Uint8Array;
   readonly silhouettes: readonly (AssemblySilhouette | null)[];
   ownerAt(rank: number): number;
@@ -428,11 +431,66 @@ function pushRange(
   return sp;
 }
 
+function hasActivePart(view: PickOverview, node: number): boolean {
+  const { active, partRanges, index } = view;
+  const offset = 2 * (node - index.levels[0]!);
+  const first = partRanges[offset]!;
+  const last = partRanges[offset + 1]!;
+  let lo = 0;
+  let hi = active.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const part = active[mid]!;
+    if (part < first) {
+      lo = mid + 1;
+    } else if (part > last) {
+      hi = mid;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+function onGround(fragment: SpatialFragment, scratch: Scratch): boolean {
+  setLocalAxis(scratch.localRay, 0, scratch.centerU, fragment.u, scratch.rayU);
+  setLocalAxis(scratch.localRay, 2, scratch.centerV, fragment.v, scratch.rayV);
+  return inLocalRect(0, 0, fragment.spanU, fragment.spanV, scratch.localRay, 0);
+}
+
+// A primary entry encloses its footprint even when it has no peak. Keep
+// the deepest ground hit without enqueuing every ancestor as a volume.
+function considerGround(
+  view: PickOverview,
+  owner: number,
+  depths: Uint32Array,
+  scratch: Scratch,
+): void {
+  const region = view.model.regions[owner]!;
+  if (region.kind !== 'primary') {
+    return;
+  }
+  const { fragmentIndex, fragment } = region;
+  const previous = scratch.bestGround;
+  if (previous >= 0) {
+    const depth = depths[fragmentIndex]!;
+    const best = depths[previous]!;
+    if (depth < best || (depth === best && owner < view.model.regionByFragment[previous]!)) {
+      return;
+    }
+  }
+  if (onGround(fragment, scratch)) {
+    scratch.bestGround = fragmentIndex;
+    scratch.bestFragment = fragment;
+  }
+}
+
 function collectCandidates(
   tree: DecodedSpatialIndex | OverviewIndex,
   iso: boolean,
   scratch: Scratch,
   overview?: PickOverview,
+  depths?: Uint32Array,
 ): void {
   const detail = 'chunkCount' in tree;
   const levels = detail ? tree.chunkTreeLevels : tree.levels;
@@ -476,6 +534,9 @@ function collectCandidates(
     }
     const index = indices[offset / 6]!;
     if (level > 0) {
+      if (!detail && overview && !hasActivePart(overview, offset / 6)) {
+        continue;
+      }
       sp = pushRange(
         scratch,
         sp,
@@ -492,7 +553,20 @@ function collectCandidates(
       if (active) {
         candidates.push(index, zExit);
       }
-    } else if (!overview || overview.level[tree.refs[2 * index]! - 1] === SUMMARY) {
+    } else {
+      if (overview) {
+        const owner = tree.refs[2 * index]! - 1;
+        const state = overview.level[owner];
+        if (!state) {
+          continue;
+        }
+        if (tree.refs[2 * index + 1] === 0 && scratch.bestZ === MISS) {
+          considerGround(overview, owner, depths!, scratch);
+        }
+        if (state !== SUMMARY) {
+          continue;
+        }
+      }
       candidates.push(index, zExit);
     }
   }
@@ -673,6 +747,7 @@ function setRay(
   scratch.centerVLo = lower(centerV);
   scratch.centerVHi = upper(centerV);
   scratch.bestZ = MISS;
+  scratch.bestGround = -1;
   scratch.bestFace = undefined;
 }
 
@@ -736,26 +811,21 @@ function scanOverview(
   scratch: Scratch,
   visits?: OverviewVisits,
   press?: PressGeometry,
+  depths?: Uint32Array,
 ): void {
   const { index, silhouettes } = query;
   const resident = 'model' in query;
   const regions = resident ? query.model.regions : query.regions;
   const { boxes, refs } = index;
   check(isAttachedArrayBuffer(boxes.buffer), 'Detached overview index');
-  collectCandidates(index, iso, scratch, resident ? query : undefined);
+  collectCandidates(index, iso, scratch, resident ? query : undefined, depths);
   const candidates = scratch.candidates;
   while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
     const leaf = candidates.pop();
     const owner = refs[2 * leaf]! - 1;
     const row = refs[2 * leaf + 1]!;
     if (!resident && owner < 0) {
-      const fragment = query.ground[row]!;
-      setLocalAxis(scratch.localRay, 0, scratch.centerU, fragment.u, scratch.rayU);
-      setLocalAxis(scratch.localRay, 2, scratch.centerV, fragment.v, scratch.rayV);
-      if (
-        row > scratch.bestGround &&
-        inLocalRect(0, 0, fragment.spanU, fragment.spanV, scratch.localRay, 0)
-      ) {
+      if (row > scratch.bestGround && onGround(query.ground[row]!, scratch)) {
         scratch.bestGround = row;
       }
       continue;
@@ -1062,11 +1132,7 @@ function resolveObject(
   return silhouetteExit(silhouette, u, v, baseZ, spanU, spanV, scratch);
 }
 
-function findFragment(
-  tree: DecodedSpatialIndex,
-  scratch: Scratch,
-  overview?: PickOverview,
-): number {
+function findFragment(tree: DecodedSpatialIndex, scratch: Scratch): number {
   assertIndexAttached(tree);
   ensureFragmentTreeValid(tree);
   const {
@@ -1082,7 +1148,6 @@ function findFragment(
   let sp = pushRange(scratch, 0, level > 0 ? levels[level - 1]! : 0, levels[level]!, level);
   let bestFragment = -1;
   let bestDepth = -1;
-  let bestOrder = -1;
   while (sp > 0) {
     assertIndexAttached(tree);
     const node = scratch.stackNodes[--sp]!;
@@ -1113,13 +1178,9 @@ function findFragment(
       );
       continue;
     }
-    const order = overview?.model.regionByFragment[index] ?? index;
-    if (overview && !overview.level[order]) {
-      continue;
-    }
     const depth = tree.fragmentDepths[index]!;
     // At equal depth the last submitted ground wins.
-    if (depth < bestDepth || (depth === bestDepth && order <= bestOrder)) {
+    if (depth < bestDepth || (depth === bestDepth && index <= bestFragment)) {
       continue;
     }
     const fragment = scratch.fragments[index];
@@ -1139,7 +1200,6 @@ function findFragment(
     if (inLocalRect(0, 0, spanU, spanV, scratch.localRay, 0)) {
       bestFragment = index;
       bestDepth = depth;
-      bestOrder = order;
       scratch.bestFragment = fragment;
     }
   }
@@ -1324,13 +1384,14 @@ export function pickScene(
       );
     }
     if (overview) {
-      scanOverview(overview, iso, scratch, undefined, press);
+      ensureFragmentTreeValid(tree);
+      scanOverview(overview, iso, scratch, undefined, press, tree.fragmentDepths);
     }
     if (scratch.bestZ !== MISS) {
       const winner = scratch.bestBlock ?? scratch.bestPeak ?? scratch.bestEntity!;
       return needsHit?.(winner.id) === false ? null : volumeHit(tree.geometryRevision, scratch);
     }
-    const fragmentIndex = findFragment(tree, scratch, overview);
+    const fragmentIndex = overview ? scratch.bestGround : findFragment(tree, scratch);
     if (fragmentIndex >= 0) {
       const fragment = scratch.bestFragment!;
       if (needsHit?.(fragment.logicalContainerId) === false) {

@@ -97,3 +97,35 @@ export function visibleRank(
   const columns = rank < index.nodeCount ? chunk.nodes : chunk.landmarks;
   return rowVisible(camera, chunk, columns, index.entityRows[rank]!, margin);
 }
+
+/** A port keeps its authored height even when the packed envelope rounded down.
+ * It can justify detail without making the object itself a presented target. */
+export function visibleContent(
+  index: TargetIndex,
+  camera: CameraView,
+  rank: number,
+  margin: number,
+): boolean {
+  if (visibleRank(index, camera, rank, margin)) {
+    return true;
+  }
+  if (camera.mode === 'plan') {
+    return false;
+  }
+  const { snapshot, nodeCount } = index;
+  const entity = rank < nodeCount ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodeCount]!;
+  for (const port of entity.ports) {
+    const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
+    const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
+    const row = index.entityRows[rank]!;
+    if (port.z > columns.heightEnvelope[row]!) {
+      const u = chunk.origin[0]! - camera.centerU + columns.u[row]! + port.u;
+      const v = chunk.origin[1]! - camera.centerV + columns.v[row]! + port.v;
+      const z = columns.baseZ[row]! + port.z;
+      if (intersectsLocal(camera, margin, u, v, z, u, v, z)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}

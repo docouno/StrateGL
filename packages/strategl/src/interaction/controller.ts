@@ -684,9 +684,13 @@ export function createInteractionControllerWithLifetime(
     source: InteractionSource,
     hit: PickResult | null,
   ): void {
-    if ((restoreId !== null && id !== restoreId) || (intent.id !== null && id !== intent.id)) {
-      // Even a declined proposal or a click on the only selected target
-      // supersedes an earlier request to restore or prioritize a branch.
+    // Only clearSelection() has neither a target ID nor a hit. Even a
+    // declined proposal or a click on empty background counts as activation.
+    const activated = id !== null || hit !== null;
+    if (
+      activated &&
+      ((restoreId !== null && id !== restoreId) || (intent.id !== null && id !== intent.id))
+    ) {
       restoreId = null;
       intent = { id: null, revision: intent.revision + 1 };
       dirtyInvalidate = true;

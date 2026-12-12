@@ -162,7 +162,10 @@ it.each<[string, Partial<BenchmarkReport['environment']>, Partial<HardwareProfil
   expect(evaluateHardware(report, { ...workstation, ...operator }).status).toBe('unverified');
 });
 
-async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stalled') {
+async function runSimulatedFrames(
+  timing: 'post-submit-delay' | 'slow-then-stalled',
+  firstDetail: EngineStats['detail'] = 'coarse',
+) {
   const canvas = document.createElement('canvas');
   canvas.width = window.innerWidth;
   canvas.height = window.innerHeight;
@@ -226,6 +229,7 @@ async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stall
       Object.assign(stats, {
         frameId: stats.frameId + 1,
         viewMode: camera.mode,
+        detail: step === 1 ? firstDetail : 'coarse',
         visibleInstances: count,
         submittedInstances: count,
         chunkUploads: uploads,
@@ -301,6 +305,20 @@ async function runSimulatedFrames(timing: 'post-submit-delay' | 'slow-then-stall
   }
   return { report: await report, silenceMs: performance.now() - at };
 }
+
+it.each(['mixed', 'summary', 'empty'] as const)(
+  'rejects %s detail during measurement and in a recorded 10k trajectory',
+  async (detail) => {
+    const { report } = await runSimulatedFrames('post-submit-delay', detail);
+    expect(report.status).toBe('invalid');
+    expect(report.reasons).toEqual(['Unexpected detail at isometric-pan step 1']);
+    expect(report.trajectories[0]!.sampleCount).toBe(0);
+
+    const recorded = diagnostic();
+    Object.assign(recorded.trajectories[1]!.samples[0]!, { detail });
+    expect(evaluateHardware(recorded, workstation).status).toBe('invalid');
+  },
+);
 
 it('includes the last submission delay and detects a WebGL error after the last callback', async () => {
   const { report } = await runSimulatedFrames('post-submit-delay');

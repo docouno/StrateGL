@@ -26,7 +26,7 @@ Open `/?scene=lod-regions&mode=plan&motion=reduce`. The two regions start as sum
 
 The neighboring pair starts centered on the root. The other presets fit the root with 24 CSS pixels of padding. See [summary rules and measurements](spatial-summaries.md).
 
-Opening and closing a drawer preserves the camera and pending focus restoration. An Assets action can frame a resident object inside a closed region. Choosing a different specimen clears graph focus and cancels restoration while preserving the selection. Returning from a benchmark restores the overview.
+Switching to a different scene preset clears focus, selection and hover so a reused ID cannot highlight an unrelated object. Opening and closing a drawer preserves the camera and pending focus restoration. An Assets action can frame a resident object inside a closed region. Choosing a different specimen clears graph focus and cancels restoration while preserving the selection. Returning from a benchmark restores the overview.
 
 ## Reproduce a view
 

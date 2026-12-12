@@ -1,0 +1,136 @@
+import { expect } from 'vitest';
+import { buildTargetIndex } from '../src/interaction/target-index.js';
+import type { SceneSnapshot } from '../src/layout.js';
+import type { RenderChunk, RenderFrame, RenderOverlay } from '../src/render/backend.js';
+import { worldPalette } from '../src/runtime/appearance.js';
+import { strokeMarginCss } from '../src/runtime/ground.js';
+import { createHighlights } from '../src/runtime/highlights.js';
+import { createLodFrame } from '../src/runtime/lod-pages.js';
+import type { RegionView } from '../src/runtime/region-view.js';
+import { prepareScene } from '../src/runtime/scene.js';
+import type { Selection } from '../src/runtime/selector.js';
+import { summaryTemplates } from '../src/runtime/summary-pages.js';
+import type { ViewportCamera } from '../src/viewport/camera.js';
+import { compileWorldPack } from '../src/world/compile.js';
+import { Prisms } from '../src/world/prisms.js';
+
+const templates = summaryTemplates();
+
+export interface DrawnSupport {
+  blocks: number;
+  objects: number;
+}
+
+// Decode only pages actually admitted to the main view. The flat fixture uses
+// unit footprints, so each repeated box must land on a different placement.
+export function flatProbe(snapshot: SceneSnapshot) {
+  const world = compileWorldPack(Prisms);
+  const binding = prepareScene(snapshot, world, 'flat', undefined, { maxInstances: 32_000 });
+  const index = buildTargetIndex(snapshot);
+  const pages = new Map<string, RenderChunk>();
+  const overlays = new Map<string, RenderOverlay>();
+  binding.install({
+    installSceneChunk(id, chunk, overlay) {
+      pages.set(id, chunk.source);
+      if (overlay) {
+        overlays.set(id, overlay);
+      }
+    },
+  });
+  const highlights = createHighlights(
+    { setChunk() {}, setOverlay() {} },
+    snapshot,
+    world,
+    'probe',
+    {},
+    true,
+  );
+  function instanceCount(id: string, frame: RenderFrame) {
+    const chunk = pages.get(id)!;
+    let count = 0;
+    for (const batch of chunk.ground ?? []) {
+      count += batch.rectangles.length / 4;
+    }
+    for (const batch of [...(chunk.polylines ?? []), ...(overlays.get(id)?.polylines ?? [])]) {
+      const color = typeof batch.color === 'string' ? frame.palette![batch.color] : batch.color;
+      if (color?.[3]) {
+        count += batch.segments.length / 15;
+      }
+    }
+    for (const { geometry } of chunk.volumes ?? []) {
+      for (let i = 3; i < geometry.length; i += 6) {
+        count += Number(geometry[i]! > 0);
+      }
+    }
+    return count;
+  }
+
+  function replay(camera: ViewportCamera, dpr: number, budget = 32_000) {
+    const ids: string[] = [];
+    const paint = worldPalette(world, camera.mode, 'dark', false, camera.cellPitchCss(1));
+    const lod = createLodFrame(
+      { ...binding.lod!, budget },
+      index,
+      { instanceCount, state: 'ready', contextLost: false },
+      {
+        camera,
+        widthPx: camera.widthCss * dpr,
+        heightPx: camera.heightCss * dpr,
+        background: paint.background,
+        palette: paint.palette,
+        chunks: ids,
+      },
+      camera,
+      highlights,
+      { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
+    );
+    let last: Selection | undefined;
+    let shown: RegionView | undefined;
+    return function draw() {
+      const margin = strokeMarginCss(paint.style, camera, camera.widthCss, camera.heightCss);
+      const view = lod.prepare(margin, last, shown);
+      const count = lod.append(view, ids);
+      expect(count).toBeLessThanOrEqual(budget);
+      expect(new Set(ids).size).toBe(ids.length);
+      const previous = last;
+      last = lod.selection;
+      shown = view;
+      return { choice: last, view, previous, ids, count };
+    };
+  }
+  function decode(
+    camera: ViewportCamera,
+    { choice, ids }: { choice: Selection; ids: readonly string[] },
+  ) {
+    const blocks = new Set<string>();
+    for (const i of choice.active) {
+      for (const page of binding.lod!.summary.blocks[i]!) {
+        blocks.add(page[camera.mode]);
+      }
+    }
+    const drawn = new Map<string, DrawnSupport>();
+    for (const id of ids) {
+      const { originU, originV, volumes } = pages.get(id)!;
+      const field = blocks.has(id) ? 'blocks' : 'objects';
+      for (const { geometry, template } of volumes ?? []) {
+        const copies =
+          (templates.get(template)?.indices.length ?? 0) / (camera.mode === 'plan' ? 6 : 36) || 1;
+        for (let offset = 0; offset < geometry.length; offset += 6) {
+          if (geometry[offset + 3]! > 0) {
+            for (let j = 0; j < copies; j++) {
+              const u = originU + geometry[offset]! + 2 * j;
+              const v = originV + geometry[offset + 1]!;
+              const key = u + ',' + v;
+              const support = drawn.get(key) ?? { blocks: 0, objects: 0 };
+              support[field]++;
+              drawn.set(key, support);
+            }
+          }
+        }
+      }
+    }
+    return drawn;
+  }
+
+  return { binding, index, replay, decode };
+}

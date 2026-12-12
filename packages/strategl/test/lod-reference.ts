@@ -2,7 +2,6 @@ import { expect } from 'vitest';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import type { PlacedScene, SceneSnapshot } from '../src/layout.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
-import { buildOverviewIndex } from '../src/layout/overview-index.js';
 import type { SummaryModel } from '../src/layout/summary.js';
 import { createRegionView, type RegionView } from '../src/runtime/region-view.js';
 import { createSelector, type Selection } from '../src/runtime/selector.js';
@@ -12,6 +11,7 @@ import {
   type CameraView,
   type ViewportCamera,
 } from '../src/viewport/camera.js';
+import { flatProbe, type DrawnSupport } from './lod-draws.js';
 
 interface Box {
   u: number;
@@ -215,10 +215,7 @@ export function coverage(
   const index = buildTargetIndex(snapshot);
   const selector = createSelector(index, model);
   const targets = createRegionView(index, overview);
-  const { rows, root } = sourceTree(scene, heights);
-  matchParts(model, root, model.root);
-  const slots = new Map([...scene.containers, ...rows].map(({ id }, slot) => [id, slot]));
-  const positions = new Map(rows.map((r) => [r.u + ',' + r.v, r]));
+  const { rows, verify } = reference(scene, model, heights);
   let previous: RegionView | undefined;
   let history: Selection | undefined;
 
@@ -239,12 +236,35 @@ export function coverage(
       history,
     );
     const view = targets.prepare(camera, choice, previous);
+    verify(camera, choice, view, history, budget === undefined);
+    previous = view;
+    history = choice;
+    return { view };
+  }
+  return { frame, rows };
+}
+
+function reference(scene: PlacedScene, model: SummaryModel, heights: readonly number[]) {
+  const { rows, root } = sourceTree(scene, heights);
+  matchParts(model, root, model.root);
+  const slots = new Map([...scene.containers, ...rows].map(({ id }, slot) => [id, slot]));
+  const positions = new Map(rows.map((r) => [r.u + ',' + r.v, r]));
+
+  function verify(
+    camera: ViewportCamera,
+    choice: Selection,
+    view: RegionView,
+    history: Selection | undefined,
+    unlimited: boolean,
+    drawn?: Map<string, DrawnSupport>,
+  ) {
     const active = new Set<number>();
     const parents = new Map<number, number>();
     const visible = rows.map((r) => intersects(camera, r));
     const support = new Int32Array(rows.length).fill(-1);
     const expected = new Int32Array(rows.length).fill(-1);
     const levels = new Set<number>();
+    const bases = new Set<number>();
     function measure(part: Part): number {
       let span = 0;
       if (!part.children.length) {
@@ -278,7 +298,7 @@ export function coverage(
       const maximum = !open ? SUMMARY : part.children.length ? OPEN : full ? FULL : COARSE;
       // With unlimited space the direct traversal predicts the entire cut.
       // Under pressure, decode each admitted replacement and check its coverage.
-      if (budget === undefined) {
+      if (unlimited) {
         expect(level).toBe(maximum);
       } else {
         expect(
@@ -307,6 +327,19 @@ export function coverage(
         expect(source.peak?.id).toBe(leader?.id);
         if (leader && visible[leader.rank]) {
           expected[leader.rank] = i;
+          // In plan, only a peak with neighbors in its own 8x8 cell has a base.
+          if (
+            drawn &&
+            camera.mode === 'plan' &&
+            part.members.some(
+              (r) =>
+                r !== leader &&
+                Math.floor((r.u - root.u) / 8) === Math.floor((leader.u - root.u) / 8) &&
+                Math.floor((r.v - root.v) / 8) === Math.floor((leader.v - root.v) / 8),
+            )
+          ) {
+            bases.add(leader.rank);
+          }
         }
         for (const { runs } of source.cells) {
           for (let k = 0; k < runs.length; k += 6) {
@@ -334,13 +367,24 @@ export function coverage(
     }
     visit(root, -1);
     expect(choice.active.length).toBe(active.size);
-    expect(new Set(choice.active)).toEqual(active);
+    expect(new Set(choice.active).size).toBe(active.size);
+    expect(choice.active.every((i) => active.has(i))).toBe(true);
     expect(choice.level.every((level, i) => (level !== HIDDEN) === active.has(i))).toBe(true);
     let exact = 0;
-    for (const { rank, id } of rows) {
+    for (const { rank, id, u, v } of rows) {
       const i = expected[rank]!;
       if (support[rank]! >= 0 || (visible[rank] && support[rank] !== -2)) {
         throw new Error(`Missing support for ${id}`);
+      }
+      if (drawn && visible[rank]) {
+        const actual = drawn.get(u + ',' + v);
+        const objects = Number(i >= 0);
+        const blocks = Number(i < 0 || bases.has(rank));
+        if (actual?.objects !== objects || actual.blocks !== blocks) {
+          throw new Error(
+            `Drawn support for ${id} at ${u},${v} is ${JSON.stringify(actual)}. Expected ${JSON.stringify({ blocks, objects })}.`,
+          );
+        }
       }
       if (i !== -1) {
         exact++;
@@ -352,22 +396,31 @@ export function coverage(
       }
     }
     expect(view.visibleInstances).toBe(exact);
-    expect(Array.from(view.targets.slots).sort((a, b) => a - b)).toEqual(
-      [...parents.keys()].sort((a, b) => a - b),
-    );
+    const listed = new Set(Array.from(view.targets.slots));
+    expect(view.targets.slots.length).toBe(parents.size);
+    expect(listed.size).toBe(parents.size);
     for (const [id, slot] of slots) {
       if (
+        listed.has(slot) !== parents.has(slot) ||
         view.targets.visible(id) !== parents.has(slot) ||
         (parents.has(slot) && view.targets.parent(slot) !== parents.get(slot))
       ) {
         throw new Error(`Unexpected presentation of ${id}`);
       }
     }
-    previous = view;
-    history = choice;
-    return { view, choice, levels };
+    const detail =
+      levels.size > 1
+        ? 'mixed'
+        : levels.has(FULL)
+          ? 'full'
+          : levels.has(COARSE)
+            ? 'coarse'
+            : levels.has(SUMMARY)
+              ? 'summary'
+              : 'empty';
+    expect(view.detail).toBe(detail);
   }
-  return { frame, rows };
+  return { rows, verify };
 }
 
 export function checkFlatCoverage(
@@ -375,30 +428,87 @@ export function checkFlatCoverage(
   snapshot: SceneSnapshot,
   model: SummaryModel,
 ) {
-  const overview = {
-    model,
-    index: buildOverviewIndex(model.regions, snapshot.geometryRevision),
-    silhouettes: model.regions.map(() => null),
+  const { binding, index, replay, decode } = flatProbe(snapshot);
+  const heights = scene.placements.map(
+    (p) => Math.fround(p.entityId === 'n0' ? 0.995 : 0.36) * p.heightEnvelope,
+  );
+  const { rows, verify } = reference(scene, binding.overview!.model, heights);
+  const { select } = createSelector(index, model);
+  const prices = {
+    cost(_part: number, level: number) {
+      return level === SUMMARY ? 1 : level === COARSE ? 101 : 0;
+    },
   };
-  const heights = scene.placements.map((p) => (p.entityId === 'n0' ? 3.98 : 0.36));
-  const { frame } = coverage(scene, snapshot, overview, heights);
   for (const mode of ['plan', 'isometric'] as const) {
-    const pose = (pitch: number, centerU: number) =>
-      createViewportCamera({
-        widthCss: 1440,
-        heightCss: 900,
-        mode,
-        centerU,
-        centerV: 300,
-        zoom: mode === 'plan' ? pitch : (pitch * 2) / Math.sqrt(1.25),
-      });
-    const far = frame(pose(0.5, 332.5));
+    const zoom = mode === 'plan' ? 3 : 6 / Math.sqrt(1.25);
+    const seam = createViewportCamera({
+      mode,
+      zoom,
+      widthCss: 100,
+      heightCss: 100,
+      centerU: 320.5,
+      centerV: 288.5,
+    });
+    let last: Selection | undefined;
+    // At most one Coarse tile fits. Alternate across the seam with unchanged
+    // intent, then explicitly reselect the same owner without moving the camera.
+    for (const dx of [0.1, -0.2, 0.2, -0.2, 0]) {
+      seam.panBy(dx, 0);
+      last = select(seam, 175, { id: 'R', revision: dx ? 1 : 2 }, prices, last);
+      const open = last.active.filter((i) => last!.level[i] === COARSE);
+      expect(open).toEqual([last.focusRegion]);
+      const { tileU, tileV } = model.regions[open[0]!]!;
+      expect([tileU, tileV]).toEqual(dx ? [19, 17] : [20, mode === 'plan' ? 17 : 18]);
+    }
+
+    const camera = createViewportCamera({
+      mode,
+      zoom,
+      widthCss: 1440,
+      heightCss: 900,
+      centerU: 332.5,
+      centerV: 300,
+    });
+    for (const limit of [48_000, 64_000]) {
+      const draw = replay(camera, 1, limit)();
+      verify(camera, draw.choice, draw.view, undefined, false, decode(camera, draw));
+    }
+    const draws = [replay(camera, 1), replay(camera, 2)] as const;
+    function frame() {
+      const a = draws[0]();
+      const b = draws[1]();
+      // Both submissions use the same immutable resources at this step.
+      // Compare all page IDs and addresses before decoding the common geometry.
+      const first = a.view.targets.slots;
+      const second = b.view.targets.slots;
+      expect(first.length).toBe(second.length);
+      expect(Array.from(first).every((slot, i) => slot === second[i])).toBe(true);
+      expect(a.choice.level.every((level, i) => level === b.choice.level[i])).toBe(true);
+      expect(a.ids.length).toBe(b.ids.length);
+      expect(a.ids.every((id, i) => id === b.ids[i])).toBe(true);
+      expect(rows.every(({ rank }) => a.view.ownerAt(rank) === b.view.ownerAt(rank))).toBe(true);
+      expect(a.count).toBe(b.count);
+      verify(camera, a.choice, a.view, a.previous, false, decode(camera, a));
+      return a;
+    }
+    const start = frame();
+    expect(start.view.detail).toBe('mixed');
+    expect(start.choice.deferredExpansions).toBeGreaterThan(0);
+    // Raise an unpromoted but visible member of an active summary.
+    const row = rows.find((r) => intersects(camera, r) && start.view.ownerAt(r.rank) < 0)!;
+    for (const metric of [1, 0]) {
+      binding.patch({ patchInstances() {} }, row.id, 'metric', metric);
+      row.height = Math.fround(metric ? 0.995 : 0.36);
+      const changed = frame();
+      expect(changed.view.targets.visible(row.id)).toBe(Boolean(metric));
+      camera.flyTo({ centerU: metric ? 336.1 : 335.9, centerV: 300, zoom }, 0);
+      frame();
+    }
+    camera.flyTo({ centerU: 665, centerV: 300, zoom }, 0);
+    frame();
+    camera.flyTo({ centerU: 332.5, centerV: 332.5, zoom: zoom / 6 }, 0);
+    const far = frame();
     expect(far.choice.visited).toBe(1);
     expect(far.view.visibleInstances).toBe(1);
-    for (const center of [332.5, 336.1, 665]) {
-      const mixed = frame(pose(3, center), 16000);
-      expect(mixed.levels).toEqual(new Set([COARSE, SUMMARY]));
-      expect(mixed.choice.deferredExpansions).toBeGreaterThan(0);
-    }
   }
 }

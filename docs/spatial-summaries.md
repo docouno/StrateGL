@@ -100,7 +100,7 @@ The smaller scenes use a 1280 × 720 viewport. The 100k scene uses 1440 × 900 c
 
 ## Worker probe
 
-Run `make setup` and `make test-transfer`. The command builds private test entries and starts a dedicated Worker in Chromium. The Worker lays out the [36-node fixture](../packages/strategl/test/summary-fixture.ts) once. A single client asks for the overview, follows its link to A, then asks the same producer for B and reuses the original overview. Each reply owns its buffers. The client validates and queries the received index without rebuilding a tree. The probe checks sender detachment, invalid sections, an index from another part and a stale dataset. This is a transport experiment. The mounted engine uses a local snapshot.
+Run `make setup` and `make test-transfer`. The command builds private test entries and starts a dedicated Worker in Chromium. The Worker lays out the [36-node fixture](../packages/strategl/test/summary-fixture.ts) once. A single client asks for the overview, follows its link to B, then asks the same producer for A and reuses the original overview. Each reply owns its buffers. The client validates and queries the received index without rebuilding a tree. The probe checks sender detachment, invalid sections, an index from another part and a stale dataset. This is a transport experiment. The mounted engine uses a local snapshot.
 
 | Payload | Data bytes | Index bytes | Total bytes | Unique buffers |
 | --- | ---: | ---: | ---: | ---: |

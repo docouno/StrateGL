@@ -95,7 +95,7 @@ function prepare(scene: PlacedScene, lod = false) {
       const lod = createLodFrame(
         { ...binding.lod, budget },
         buildTargetIndex(snapshot),
-        { instanceCount },
+        { instanceCount, state: 'ready', contextLost: false },
         {
           camera,
           widthPx: camera.widthCss,

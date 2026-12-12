@@ -580,16 +580,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (updates) {
         stagedHighlights = true;
         highlights!.apply(updates);
-        if (scene !== binding || renderer.state !== 'ready') {
+        if (scene !== binding || renderer.state !== 'ready' || renderer.contextLost) {
           return;
         }
       }
       let expected: number | undefined;
       if (candidate) {
-        expected = lodFrame!.append(candidate, drawIds);
-        if (scene !== binding || renderer.state !== 'ready') {
+        const rows = lodFrame!.append(candidate, drawIds);
+        if (rows === null || scene !== binding) {
           return;
         }
+        expected = rows;
       } else {
         let draws = binding.append(chunks, camera.mode, detail, drawIds);
         for (const index of chunks) {
@@ -635,9 +636,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       shown = true;
       regions = candidate;
       pressed = undefined;
+      directDetail = detail;
       presentation!.commit();
       input!.commit();
-      directDetail = detail;
       if (animated) {
         invalidate();
       }

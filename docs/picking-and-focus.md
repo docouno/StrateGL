@@ -81,7 +81,7 @@ Use a wrapper such as a `<div>` in the document or inside the graph's shadow roo
 | Home, End | Focus the first or last item |
 | Enter, Space | Select the focused item |
 | Ctrl or Shift + Enter or Space | Toggle the focused item's selection |
-| Escape | Clear graph focus, or clear selection when graph focus is empty |
+| Escape | Clear graph focus or cancel its pending return. Clear selection if neither applies |
 | Tab, Shift + Tab | Move browser focus normally |
 
 Tree navigation visits each container, its direct entities and then its child containers. Directional navigation uses the current camera projection and can descend from a container to its entities. The host can observe focus changes through `onFocusChange` (`previous`, `next`, `source`) and move the camera using `event.next.bounds` (for example `camera.fitBounds(event.next.bounds)`).

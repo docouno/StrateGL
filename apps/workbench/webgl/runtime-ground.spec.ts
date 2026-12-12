@@ -135,47 +135,128 @@ test('shares immutable decoration pages and releases their meshes with the last 
   expect(proof.error).toBe(0);
 });
 
-test('culls contact rings using the authored port height', async ({ page }) => {
+for (const adaptive of [false, true]) {
+  test(`culls contact rings using the authored port height ${adaptive ? 'with LOD' : 'without LOD'}`, async ({
+    page,
+  }) => {
+    await runtimePage(page);
+    await page.evaluate((adaptive) => {
+      const { api, layout, mount } = window.runtimeLab;
+      const { Prisms } = api;
+      // The Float32 placement height rounds down to 100_000_000, outside the view.
+      const height = 100_000_003;
+      const { scene } = layout.layoutGraph({
+        containers: [{ id: 'P', parentId: null }],
+        nodes: [
+          {
+            id: 'x',
+            containerId: 'P',
+            heightEnvelope: height,
+            footprint: [2, 2],
+            ports: [{ id: 'raised', side: 'uMax', u: 2, v: 1, z: height }],
+          },
+        ],
+        landmarks: [],
+        edges: [],
+      });
+      const snapshot = layout.packScene(scene);
+      const engine = mount({
+        scene: structuredClone(snapshot, { transfer: layout.getTransferList(snapshot) }),
+        ...(adaptive && { lod: { maxInstances: 1_000 } }),
+        worldPack: {
+          ...Prisms,
+          palettes: {
+            ...Prisms.palettes,
+            dark: { ...Prisms.palettes.dark, contact: [0, 1, 0, 1] },
+          },
+        },
+      });
+      const heightShift = Math.sqrt(1.5) * height;
+      engine.flyTo({ centerU: 3 - heightShift, centerV: 2 - heightShift, zoom: 400 }, 0);
+    }, adaptive);
+    await rendered(page);
+    const proof = await page.evaluate(() => {
+      const { engine, area, submissions } = window.runtimeLab;
+      const pixels = area(272, 162, 96, 96);
+      let green = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        const channel = pixels[i + 1]!;
+        green += Number(
+          channel >= 180 && channel > pixels[i]! + 30 && channel > pixels[i + 2]! + 30,
+        );
+      }
+      return { stats: engine.getStats(), green, actual: submissions.at(-1)!.instances };
+    });
+    expect(proof.stats).toMatchObject({ visibleInstances: 0, state: 'ready' });
+    expect(proof.green).toBeGreaterThan(30);
+    expect(proof.actual).toBe(proof.stats.submittedInstances);
+    if (adaptive) {
+      for (const action of ['setHover', 'setFocus'] as const) {
+        await expect(
+          page.evaluate((action) => window.runtimeLab.engine.interaction[action]('x'), action),
+        ).rejects.toThrow('Interaction target is not visible');
+      }
+    } else {
+      expect(proof.stats.detail).toBe('full');
+    }
+  });
+}
+
+test('draws mandatory perimeters above optional grid lines', async ({ page }) => {
   await runtimePage(page);
   await page.evaluate(() => {
-    const lab = window.runtimeLab;
-    const { Prisms } = lab.api;
-    const height = 100_000_003;
-    const input = lab.scene(0, 1);
-    const snapshot = lab.layout.packScene({
-      ...input,
-      nodes: [
-        {
-          ...input.nodes[0]!,
-          footprint: [2, 2],
-          ports: [{ id: 'raised', side: 'uMax', u: 2, v: 1, z: height }],
-        },
+    const { api, layout, mount } = window.runtimeLab;
+    const { Prisms } = api;
+    const { scene } = layout.layoutGraph({
+      containers: [
+        { id: 'P', parentId: null },
+        { id: 'A', parentId: 'P' },
+        { id: 'B', parentId: 'P' },
       ],
-      placements: [{ ...input.placements[0]!, heightEnvelope: height }],
+      nodes: [{ id: 'x', containerId: 'A' }],
+      landmarks: [],
+      edges: [],
     });
-    const engine = lab.mount({
-      scene: structuredClone(snapshot, { transfer: lab.layout.getTransferList(snapshot) }),
+    const engine = mount({
+      scene: layout.packScene(scene),
+      viewMode: 'plan',
+      lod: { maxInstances: 1_000 },
       worldPack: {
         ...Prisms,
-        palettes: { ...Prisms.palettes, dark: { ...Prisms.palettes.dark, contact: [0, 1, 0, 1] } },
+        palettes: {
+          ...Prisms.palettes,
+          dark: { ...Prisms.palettes.dark, hairline: Prisms.palettes.dark.field },
+        },
+        field: {
+          ...Prisms.field,
+          hairline: { widthCss: 4, modes: ['plan'], minCellPitchCss: 10 },
+        },
       },
     });
-    const heightShift = Math.sqrt(1.5) * height;
-    engine.flyTo({ centerU: 3 - heightShift, centerV: 2 - heightShift, zoom: 400 }, 0);
+    // The parent's u=2 grid line runs right along the left edge of A from v=2 to v=5.
+    engine.flyTo({ centerU: 2, centerV: 3.5, zoom: 20 }, 0);
   });
   await rendered(page);
-  const proof = await page.evaluate(() => {
-    const { engine, area } = window.runtimeLab;
-    const pixels = area(272, 162, 96, 96);
-    let green = 0;
-    for (let i = 0; i < pixels.length; i += 4) {
-      const channel = pixels[i + 1]!;
-      green += Number(channel >= 180 && channel > pixels[i]! + 30 && channel > pixels[i + 2]! + 30);
+  const proof = await page.evaluate(async () => {
+    const { api, engine, pixel, submissions, ticks } = window.runtimeLab;
+    function sample() {
+      return {
+        perimeter: pixel(320, 210),
+        field: pixel(320, 170),
+        actual: submissions.at(-1)!.instances,
+        reported: engine.getStats().submittedInstances,
+      };
     }
-    return { stats: engine.getStats(), green };
+    const grid = sample();
+    engine.setWorldPack(api.Prisms); // No grid in plan.
+    await ticks(2);
+    return { grid, reference: sample() };
   });
-  expect(proof.stats).toMatchObject({ visibleInstances: 0, detail: 'full', state: 'ready' });
-  expect(proof.green).toBeGreaterThan(30);
+  const { grid, reference } = proof;
+  expect(grid.actual).toBe(grid.reported);
+  expect(grid.actual).toBeGreaterThan(reference.actual);
+  expect(reference.perimeter[0]!).toBeGreaterThan(reference.field[0]! + 80);
+  expect(grid.perimeter).toEqual(reference.perimeter);
 });
 
 for (const dpr of [1, 2]) {

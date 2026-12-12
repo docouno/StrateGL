@@ -81,6 +81,10 @@ export function openSession(
       const changed = applied.scene !== settings.scene;
       if (changed) {
         prepared = preparePreset(settings.scene);
+        // Presets have independent ID spaces, even when they reuse an ID.
+        engine.interaction.clearSelection();
+        engine.interaction.setFocus(null);
+        engine.interaction.setHover(null);
       }
       if (changed || restoreScene) {
         engine.setScene(prepared.snapshot, prepared.options);

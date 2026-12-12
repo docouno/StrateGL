@@ -9,6 +9,7 @@ import { buildSpatialIndex } from '../src/layout/spatial-index.js';
 import { buildSummaries } from '../src/layout/summary.js';
 import { createRegionView } from '../src/runtime/region-view.js';
 import { prepareScene } from '../src/runtime/scene.js';
+import { createSelector } from '../src/runtime/selector.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -186,6 +187,83 @@ it('skips closed detail trees and rejects clipped rows beside an active row', ()
   expect(pickScene(scene, camera, high.xCss, high.yCss, 'full', undefined, clipped)).toMatchObject({
     id: 'child',
   });
+});
+
+it('prunes hidden descendants for both peak and ground rays through 10,000 coincident frames', () => {
+  const count = 10_000;
+  const layout = layoutGraph({
+    containers: Array.from({ length: count }, (_, i) => ({
+      id: String(i),
+      parentId: i ? String(i - 1) : null,
+    })),
+    nodes: [{ id: 'deep', containerId: String(count - 1) }],
+    landmarks: [],
+    edges: [],
+  });
+  const snapshot = packScene(layout.scene);
+  const scene = { snapshot, index: buildSpatialIndex(snapshot), world: compileWorldPack(Prisms) };
+  const model = buildSummaries(snapshot, () => 0);
+  const targets = buildTargetIndex(snapshot);
+  const presentation = createRegionView(targets, {
+    model,
+    index: buildOverviewIndex(model.regions, snapshot.geometryRevision),
+    silhouettes: new Array<AssemblySilhouette>(count).fill({
+      type: 'rectangle',
+      footprint: [1, 1],
+    }),
+  });
+  const camera = createViewportCamera({
+    mode: 'plan',
+    centerU: 1.5,
+    centerV: 1.5,
+    widthCss: 64,
+    heightCss: 64,
+    zoom: 1,
+  });
+  const choice = createSelector(targets, model).select(
+    camera,
+    100,
+    { id: null, revision: 0 },
+    { cost: () => 1 },
+  );
+  expect(choice.active).toEqual([0]);
+  const root = presentation.prepare(camera, choice);
+  const level = new Uint8Array(count);
+  level.fill(OPEN, 0, 11);
+  level[11] = SUMMARY;
+  const opened = selection(level);
+  // The selector's acceptance order need not match preorder at hover time.
+  opened.active.reverse();
+  const partial = presentation.prepare(camera, opened, root);
+  expect(partial.partRanges).toBe(root.partRanges);
+
+  for (const [view, ground] of [
+    [root, '0'],
+    [partial, '11'],
+  ] as const) {
+    let reads = 0;
+    const observed = {
+      ...view,
+      level: new Proxy(view.level, {
+        get(target, key) {
+          reads++;
+          return Reflect.get(target, key, target) as unknown;
+        },
+      }),
+    };
+    for (const mode of ['plan', 'isometric'] as const) {
+      camera.setViewMode(mode);
+      for (const [u, id] of [
+        [1.5, 'deep'],
+        [2.5, ground],
+      ] as const) {
+        reads = 0;
+        const { x, y } = camera.project(u, 1.5, 0, { x: 0, y: 0 });
+        expect(pickScene(scene, camera, x, y, 'full', undefined, observed)).toMatchObject({ id });
+        expect(reads).toBeLessThan(64);
+      }
+    }
+  }
 });
 
 it('uses the block mean beyond a low envelope, sides outside the footprint and exact peak depth', () => {

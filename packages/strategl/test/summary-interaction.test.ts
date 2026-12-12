@@ -370,6 +370,42 @@ it('stages focus and hover together, drops failed candidates and delivers after 
 });
 
 it.each([true, false])(
+  'distinguishes clearing selection from background activation during focus return, controlled=%s',
+  (controlled) => {
+    const { controller, presentation, invalidate, show, open, closed } = fixture(controlled);
+    show(open);
+    if (!controlled) {
+      controller.select('n2');
+    }
+    controller.setFocus('n3');
+    const intent = presentation.intent;
+    show(closed);
+    expect(controller.focusedId).toBe('A');
+    controller.clearSelection();
+    if (controlled) {
+      controller.sync({ selection: [] });
+    }
+    expect(controller.selection).toEqual([]);
+    invalidate.mockClear();
+    controller.clearSelection();
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(presentation.intent).toBe(intent);
+    show(open);
+    expect(controller.focusedId).toBe('n3');
+
+    show(closed);
+    controller.applyClickHit({
+      kind: 'background',
+      geometryRevision: controller.snapshot.geometryRevision,
+      worldPoint: { u: 0, v: 0, z: 0 },
+    });
+    expect(awaitingFocus(controller)).toBe(false);
+    show(open);
+    expect(controller.focusedId).toBe('A');
+  },
+);
+
+it.each([true, false])(
   'cancels restoration on interventions even when selection is unchanged or rejected, controlled=%s',
   (controlled) => {
     for (const action of [
