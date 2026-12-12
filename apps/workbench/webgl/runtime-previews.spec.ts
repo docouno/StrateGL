@@ -1,5 +1,5 @@
-import { expect, test } from '@playwright/test';
-import type { SpecimenPreview } from 'strategl';
+import { expect, test, type Page } from '@playwright/test';
+import type { CssRect, SpecimenPreview } from 'strategl';
 import { rendered, runtimePage } from './runtime-fixture.js';
 
 test('resolves copied preview inputs against the pack active at publication', async ({ page }) => {
@@ -277,18 +277,26 @@ test('composites twelve distinct specimens in one resolve and retains them acros
   expect(recolored.writes).toBe(0);
 });
 
-test('reclips an offset specimen at DPR 1, 2 and 1 while retaining its CSS framing', async ({
-  page,
-}) => {
-  await runtimePage(page);
+async function densityControl(page: Page) {
   const cdp = await page.context().newCDPSession(page);
-  const density = (deviceScaleFactor: number) =>
-    cdp.send('Emulation.setDeviceMetricsOverride', {
+  return async (deviceScaleFactor: number) => {
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 810,
       height: 540,
       mobile: false,
       deviceScaleFactor,
     });
+    // CDP changes the DPR value without scheduling media-query notifications.
+    // Emulating an unrelated media feature lets Chromium deliver the real events.
+    await page.emulateMedia({ colorScheme: deviceScaleFactor === 2 ? 'dark' : 'light' });
+  };
+}
+
+test('reclips an offset specimen at DPR 1, 2 and 1 while retaining its CSS framing', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const density = await densityControl(page);
   await density(1);
   await page.evaluate(() => {
     const { layout, mount, scene, pack } = window.runtimeLab;
@@ -333,9 +341,6 @@ test('reclips an offset specimen at DPR 1, 2 and 1 while retaining its CSS frami
   for (const ratio of [2, 1]) {
     await page.evaluate(() => window.runtimeLab.resetTrace());
     await density(ratio);
-    // CDP changes the DPR value without scheduling media-query notifications.
-    // Emulating an unrelated media feature lets Chromium deliver the real events.
-    await page.emulateMedia({ colorScheme: ratio === 2 ? 'dark' : 'light' });
     await rendered(page, frameId);
     const next = await sample();
     expect(next.ratio).toBe(ratio);
@@ -363,6 +368,176 @@ test('reclips an offset specimen at DPR 1, 2 and 1 while retaining its CSS frami
       .poll(() => page.evaluate(() => window.runtimeLab.engine.getStats().idle))
       .toBe(true);
     frameId = (await sample()).stats.frameId;
+  }
+});
+
+const sliver = { x: 99.99, y: 90, width: 0.31, height: 20 };
+
+async function fractionalPreview(page: Page) {
+  await runtimePage(page);
+  const density = await densityControl(page);
+  await density(1);
+  const snapshot = await page.evaluateHandle(() => {
+    const { api, layout, scene, mount } = window.runtimeLab;
+    const snapshot = layout.packScene(scene());
+    const engine = mount({
+      scene: snapshot,
+      viewMode: 'plan',
+      lod: { maxInstances: 1_000 },
+      worldPack: {
+        ...api.Prisms,
+        assemblies: api.Prisms.assemblies.map((assembly) => ({
+          ...assembly,
+          variants: assembly.variants.map((variant) => ({
+            ...variant,
+            sizes: variant.sizes.map((size) => ({ ...size, ports: [] })),
+          })),
+        })),
+      },
+    });
+    // Two objects centered at (100, 100) and (320, 100).
+    engine.flyTo({ centerU: 3.5, centerV: 2.5, zoom: 110 }, 0);
+    return snapshot;
+  });
+  await rendered(page);
+  async function sample() {
+    return page.evaluate(() => {
+      const { engine, submissions, trace } = window.runtimeLab;
+      const { dpr, detail, visibleInstances, submittedInstances, frameId } = engine.getStats();
+      return {
+        frameId,
+        dpr,
+        detail,
+        visibleInstances,
+        submittedInstances,
+        actual: submissions.at(-1)!.instances,
+        labels: trace.labelDraws.map(({ instances }) => instances),
+        hover: engine.interaction.hoveredId,
+        selection: engine.interaction.selection,
+      };
+    });
+  }
+  const baseline = await sample();
+  expect(baseline).toMatchObject({
+    detail: 'full',
+    visibleInstances: 2,
+    actual: baseline.submittedInstances,
+  });
+  const maxInstances = baseline.submittedInstances + 4;
+  await snapshot.evaluate((scene, maxInstances) => {
+    const { engine } = window.runtimeLab;
+    engine.setScene(scene, { lod: { maxInstances } });
+  }, maxInstances);
+  await rendered(page, baseline.frameId);
+  await snapshot.dispose();
+  await page.mouse.move(100, 100);
+  await expect.poll(async () => (await sample()).hover).toBe('test-0');
+  return {
+    maxInstances,
+    sample,
+    async changeDpr(this: void, dpr: number) {
+      const previous = await page.evaluate(() => {
+        window.runtimeLab.resetTrace();
+        return window.runtimeLab.engine.getStats().frameId;
+      });
+      await density(dpr);
+      await rendered(page, previous);
+      return sample();
+    },
+    async clip(this: void, ...rects: CssRect[]) {
+      const previous = await page.evaluate((rects) => {
+        const { engine, resetTrace } = window.runtimeLab;
+        resetTrace();
+        engine.setPreviews(
+          rects.map((clipCss, i) => ({
+            key: String(i),
+            specimenId: engine.specimens[0]!.id,
+            mode: 'plan',
+            theme: 'light',
+            clipCss,
+            rectCss: { x: clipCss.x > 200 ? 270 : 50, y: 50, width: 100, height: 100 },
+          })),
+        );
+        return engine.getStats().frameId;
+      }, rects);
+      await rendered(page, previous);
+      return sample();
+    },
+  };
+}
+
+test('uses half-open CSS masks for taps even when the preview raster is empty', async ({
+  page,
+}) => {
+  const { clip, sample, changeDpr } = await fractionalPreview(page);
+  for (const labelled of [false, true]) {
+    if (labelled) {
+      await page.evaluate(() =>
+        window.runtimeLab.engine.setLabels([
+          { kind: 'node', id: 'test-1', text: 'AB', priority: 1 },
+        ]),
+      );
+    }
+    let frame = await clip(sliver);
+    for (const dpr of [1, 2, 1]) {
+      if (frame.dpr !== dpr) {
+        frame = await changeDpr(dpr);
+      }
+      expect(frame).toMatchObject({ dpr, hover: null, labels: labelled ? [4] : [] });
+      await page.mouse.down();
+      await page.mouse.up();
+      expect(await sample()).toMatchObject({ hover: null, selection: [] });
+    }
+  }
+  const corner = { x: 100, y: 100, width: 10, height: 10 };
+  const overlap = { ...corner, x: 105 };
+  expect((await clip(corner, overlap)).hover).toBeNull();
+  expect((await clip(overlap, corner)).hover).toBeNull();
+  expect((await clip({ ...corner, x: 90 })).hover).toBe('test-0');
+  expect((await clip({ ...corner, y: 90 })).hover).toBe('test-0');
+  await clip();
+  await page.mouse.down();
+  await page.mouse.up();
+  expect((await sample()).selection).toEqual(['test-0']);
+});
+
+test('charges exactly one of hover and AB against the last four rows at either DPR', async ({
+  page,
+}) => {
+  const { clip, changeDpr, maxInstances } = await fractionalPreview(page);
+  await page.evaluate(() =>
+    window.runtimeLab.engine.setLabels([{ kind: 'node', id: 'test-1', text: 'AB', priority: 1 }]),
+  );
+  const shown = {
+    detail: 'full',
+    visibleInstances: 2,
+    hover: null,
+    labels: [4],
+    submittedInstances: maxInstances,
+  };
+  let frame = await clip(sliver);
+  for (const dpr of [1, 2, 1]) {
+    if (frame.dpr !== dpr) {
+      frame = await changeDpr(dpr);
+    }
+    expect(frame).toMatchObject({ ...shown, dpr });
+    // Only at DPR 2 does the clip cover a physical column in the preview pass.
+    if (dpr === 2) {
+      expect(frame.actual).toBeGreaterThan(maxInstances);
+    } else {
+      expect(frame.actual).toBe(maxInstances);
+    }
+    const hover = { ...shown, labels: [], hover: 'test-0', actual: maxInstances };
+    expect(await clip({ ...sliver, width: 0 })).toMatchObject(hover);
+    expect(await clip()).toMatchObject(hover);
+    // Block the A on both sides of the second anchor, leaving the anchor itself clear.
+    expect(await clip(sliver, { ...sliver, x: 313.99, y: 55, height: 90 })).toMatchObject({
+      ...shown,
+      labels: [],
+      submittedInstances: maxInstances - 4,
+    });
+    frame = await clip(sliver);
+    expect(frame).toMatchObject(shown);
   }
 });
 

@@ -15,8 +15,10 @@ const engine = vi.hoisted(() => ({
   getStats: () => ({ state: 'ready' }),
   interaction: { clearSelection: vi.fn(), setFocus: vi.fn(), setHover: vi.fn() },
   fitBounds: vi.fn(),
+  flyTo: vi.fn(),
   setViewMode: vi.fn(),
   setScene: vi.fn(),
+  setLabels: vi.fn(),
   dispose: vi.fn(),
 }));
 
@@ -62,5 +64,30 @@ it('prepares the nested preset once and reuses the same scene on projection chan
   expect(engine.interaction.setHover.mock.calls).toEqual([[null], [null]]);
   expect(layoutGraph).toHaveBeenCalledTimes(2);
   expect(session.scene).toEqual(scene);
+  session.dispose();
+});
+
+it('toggles names in place and respects the hidden state across scene changes', () => {
+  const host = document.createElement('div');
+  host.append(document.createElement('canvas'));
+  const settings = parseSettings('?scene=labels-regions&labels=0&mode=plan');
+  const session = openSession(host, settings, new PerfMonitor(), vi.fn());
+  expect(vi.mocked(runtime.mount).mock.calls[0]![1]).toMatchObject({
+    labels: [],
+    lod: { maxInstances: 2048 },
+  });
+  session.apply({ ...settings, labels: true });
+  session.apply(settings);
+  expect(engine.setLabels.mock.calls).toEqual([
+    [expect.arrayContaining([expect.objectContaining({ id: 'L', text: 'Bay' })])],
+    [[]],
+  ]);
+  expect(engine.setScene).not.toHaveBeenCalled();
+  expect(engine.interaction.clearSelection).not.toHaveBeenCalled();
+  expect(engine.flyTo).toHaveBeenCalledTimes(1);
+  expect(packScene).toHaveBeenCalledTimes(1);
+  session.apply({ ...settings, scene: 'labels-sparse' });
+  expect(engine.setScene.mock.calls[0]![1]).toEqual({ labels: [] });
+  expect(engine.flyTo).toHaveBeenLastCalledWith({ centerU: 16, centerV: 8, zoom: 24 }, 0);
   session.dispose();
 });

@@ -7,7 +7,7 @@ import { strokeMarginCss } from '../src/runtime/ground.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
 import type { RegionView } from '../src/runtime/region-view.js';
-import { prepareScene } from '../src/runtime/scene.js';
+import { prepareScene, readSceneStyle } from '../src/runtime/scene.js';
 import type { Selection } from '../src/runtime/selector.js';
 import { summaryTemplates } from '../src/runtime/summary-pages.js';
 import type { ViewportCamera } from '../src/viewport/camera.js';
@@ -25,7 +25,12 @@ export interface DrawnSupport {
 // unit footprints, so each repeated box must land on a different placement.
 export function drawProbe(snapshot: SceneSnapshot) {
   const world = compileWorldPack(Prisms);
-  const binding = prepareScene(snapshot, world, 'flat', undefined, { maxInstances: 32_000 });
+  const binding = prepareScene(
+    snapshot,
+    world,
+    'flat',
+    readSceneStyle(undefined, { maxInstances: 32_000 }),
+  );
   const index = buildTargetIndex(snapshot);
   const pages = new Map<string, RenderChunk>();
   const overlays = new Map<string, RenderOverlay>();

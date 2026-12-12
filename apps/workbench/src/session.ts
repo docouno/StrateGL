@@ -15,12 +15,17 @@ export function openSession(
   onState: (state: RenderBackendState) => void,
 ) {
   let prepared = preparePreset(initial.scene);
+  function sceneOptions({ labels }: Settings) {
+    return !labels && prepared.options.labels
+      ? { ...prepared.options, labels: [] }
+      : prepared.options;
+  }
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let active = true;
   const engine = mount(host, {
     scene: prepared.snapshot,
-    ...prepared.options,
+    ...sceneOptions(initial),
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {
@@ -53,7 +58,11 @@ export function openSession(
   const surface = canvas.parentElement!;
 
   function resetView({ mode, scene }: Settings) {
-    if (scene !== 'lod-regions') {
+    if (scene === 'labels-sparse' || scene === 'labels-dense') {
+      engine.flyTo({ centerU: 16, centerV: 8, zoom: mode === 'plan' ? 24 : 48 }, 0);
+      return;
+    }
+    if (scene !== 'lod-regions' && scene !== 'labels-regions') {
       fitScene(engine, prepared.snapshot);
       return;
     }
@@ -87,8 +96,10 @@ export function openSession(
         engine.interaction.setHover(null);
       }
       if (changed || restoreScene) {
-        engine.setScene(prepared.snapshot, prepared.options);
+        engine.setScene(prepared.snapshot, sceneOptions(settings));
         observeScene(settings.scene, prepared);
+      } else if (applied.labels !== settings.labels && prepared.options.labels) {
+        engine.setLabels(settings.labels ? prepared.options.labels : []);
       }
       if (applied.mode !== settings.mode || restoreScene) {
         engine.setViewMode(settings.mode);

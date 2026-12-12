@@ -64,15 +64,17 @@ test-transfer:
 		sh -ec 'node node_modules/tsdown/dist/run.mjs --config transfer/tsdown.config.mjs && \
 			node /workspace/tests/transfer/run.mjs'
 
-.PHONY: benchmark-detail
+.PHONY: benchmark-detail benchmark-labels
 benchmark-detail: export DETAIL_WIDTH := $(or $(detail_width),640)
 benchmark-detail: export DETAIL_DPR := $(or $(detail_dpr),1)
-benchmark-detail:
+benchmark-detail: benchmark_dir := 24-interruptible-detail-transitions
+benchmark-labels: benchmark_dir := 30-keep-map-labels-readable
+benchmark-detail benchmark-labels:
 	@$(MAKE) --no-print-directory build app=workbench
-	@mkdir -p .artifacts/24-interruptible-detail-transitions/benchmark
+	@mkdir -p .artifacts/$(benchmark_dir)/benchmark
 	@set -eu; \
-		results=$$(mktemp -d "$(CURDIR)/.artifacts/24-interruptible-detail-transitions/benchmark/run.XXXXXXXX"); \
-		printf 'Detail transition diagnostics: %s/report.json\n' "$$results"; \
+		results=$$(mktemp -d "$(CURDIR)/.artifacts/$(benchmark_dir)/benchmark/run.XXXXXXXX"); \
+		printf '%s diagnostics: %s/report.json\n' "$@" "$$results"; \
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
 		docker run --rm --init --network none --shm-size=256m \
 			--user "$$(id -u):$$(id -g)" --env HOME=/tmp --env DETAIL_WIDTH --env DETAIL_DPR \
@@ -82,4 +84,4 @@ benchmark-detail:
 			--mount "type=bind,src=$(CURDIR)/apps/workbench,dst=/workspace/apps/workbench,readonly" \
 			--mount "type=bind,src=$$results,dst=/results" \
 			--workdir /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" \
-			node benchmark/detail.mjs /results/report.json
+			node benchmark/$(patsubst benchmark-%,%,$@).mjs /results/report.json

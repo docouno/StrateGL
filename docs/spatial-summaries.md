@@ -65,9 +65,13 @@ Both views follow the current camera. Under an open parent, a newly visible chil
 
 Installing a scene or pack, changing projection, losing the graphics context or shrinking the surface to zero ends the pair. The next usable frame shows the latest choice immediately. A nonzero resize, a theme change or an attribute edit updates both sides together. With reduced motion all switches happen in one view. The frame loop stops once movement and pending changes finish.
 
+## Label ownership
+
+Only a primary region in summary shows its [container title](engine.md#map-labels). Opening it gives the space to visible child summaries and named objects in Coarse or Full parts. Promoted peaks, density blocks and technical groups get no separate names. An open parent stays untitled even when the host supplied no child names. During a reversal the active view controls both input and names, including the tie at half weight. Use direct scenes for prepared corridors and routes.
+
 ## Budget and recovery
 
-The limit counts actual main-view instance rows, including complete intersecting pages, ground, outlines, supports, peaks, assemblies, Full decorations and selection or focus contours. Remaining capacity admits whole optional layers in order of hover, guides and diagnostic marks. Specimen windows have separate submissions. Changing a selection or a peak can change the price at the same zoom.
+The limit counts actual main-view instance rows, including complete intersecting pages, ground, outlines, supports, peaks, assemblies, Full decorations and selection or focus contours. Remaining capacity admits whole optional layers in order of hover, guides and diagnostic marks. The remaining rows of the active view admit labels in priority order. A word that costs too much is skipped whole and a shorter one can still fit. A screen name such as `AB` needs four rows including the plaque and pointer. Labels never change the selected detail or the price of required coverage. Specimen windows have separate submissions. Changing a selection or a peak can change the price at the same zoom.
 
 The engine reprices both sides before drawing, including space for selection and the visible representative of the original focus on each. Hover and diagnostics apply only to the active side. Guides appear on both sides when they fit on both. If a needed old view becomes too expensive, the latest complete choice replaces it immediately. Use [frame statistics](engine.md#retained-data-and-diagnostics) to distinguish the total from each side's cost.
 

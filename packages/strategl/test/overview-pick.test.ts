@@ -8,7 +8,7 @@ import { packScene } from '../src/layout/pack.js';
 import { buildSpatialIndex } from '../src/layout/spatial-index.js';
 import { buildSummaries } from '../src/layout/summary.js';
 import { createRegionView } from '../src/runtime/region-view.js';
-import { prepareScene } from '../src/runtime/scene.js';
+import { prepareScene, readSceneStyle } from '../src/runtime/scene.js';
 import { createSelector } from '../src/runtime/selector.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -375,9 +375,14 @@ it('breaks exact ties by the submission order of each view, including promoted r
     corridors: [],
     routes: [],
   });
-  const scene = prepareScene(snapshot, compileWorldPack(Prisms), 'ties', undefined, {
-    maxInstances: 100,
-  });
+  const scene = prepareScene(
+    snapshot,
+    compileWorldPack(Prisms),
+    'ties',
+    readSceneStyle(undefined, {
+      maxInstances: 100,
+    }),
+  );
   const overview = scene.overview!;
   const presentation = createRegionView(buildTargetIndex(snapshot), overview);
   const camera = createViewportCamera({ widthCss: 600, heightCss: 400, centerU: 8, centerV: 1.5 });
@@ -418,9 +423,14 @@ it('uses independent shells, assemblies and summary supports within one logical 
     edges: [],
   });
   const snapshot = packScene({ ...scene, origin: { u: 8, v: 8 } });
-  const binding = prepareScene(snapshot, compileWorldPack(Prisms), 'parts', undefined, {
-    maxInstances: 5000,
-  });
+  const binding = prepareScene(
+    snapshot,
+    compileWorldPack(Prisms),
+    'parts',
+    readSceneStyle(undefined, {
+      maxInstances: 5000,
+    }),
+  );
   const overview = binding.overview!;
   const { regions } = overview.model;
   const level = new Uint8Array(regions.length).fill(OPEN);
@@ -489,7 +499,12 @@ it('retains the pressed peak through a patch replacing it at multiple depths', (
   const { scene } = layoutGraph(summaryGraph());
   const snapshot = packScene(scene);
   const world = compileWorldPack(Prisms);
-  const binding = prepareScene(snapshot, world, 'press', undefined, { maxInstances: 1000 });
+  const binding = prepareScene(
+    snapshot,
+    world,
+    'press',
+    readSceneStyle(undefined, { maxInstances: 1000 }),
+  );
   const overview = binding.overview!;
   const presentation = createRegionView(buildTargetIndex(snapshot), overview);
   const camera = createViewportCamera({

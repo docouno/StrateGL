@@ -1,6 +1,7 @@
 import type {
   Engine,
   EngineStats,
+  MapLabel,
   PlacedScene,
   RenderBackendState,
   ScreenPoint,
@@ -17,6 +18,8 @@ export type WorkbenchObservation =
       type: 'scene';
       preset: ScenePreset;
       nested?: PlacedScene;
+      /** Complete host input, including names hidden by the Labels control. */
+      labels?: readonly MapLabel[];
       /** Per-view limit. A blended frame submits both views. */
       maxInstances: number | null;
       nodes: number;
@@ -64,9 +67,10 @@ export function observeScene(
   window.__observeWorkbench?.({
     type: 'scene',
     preset,
-    ...(preset === 'nested-graph' || (options.lod && preset !== 'lod-flat-100k')
+    ...(options.labels || preset === 'nested-graph' || (options.lod && preset !== 'lod-flat-100k')
       ? { nested: scene }
       : {}),
+    ...(options.labels && { labels: options.labels }),
     maxInstances: options.lod?.maxInstances ?? null,
     nodes: scene.nodes.length,
     edges: scene.edges.length,

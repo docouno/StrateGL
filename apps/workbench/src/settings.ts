@@ -4,6 +4,9 @@ export const sceneLabels = {
   'prisms-100': 'Prisms 100',
   'prisms-10k': 'Prisms 10k',
   'multi-footprint': 'Multi-footprint · 1×1 / 3×1 / 3×2',
+  'labels-sparse': 'Labels · Sparse map',
+  'labels-dense': 'Labels · Dense map',
+  'labels-regions': 'Labels · Region detail',
   'nested-graph': 'Nested graph',
   'spatial-summaries': 'Spatial summaries',
   'lod-regions': 'LOD · Neighboring regions',
@@ -23,6 +26,7 @@ export interface Settings {
   readonly drawer: 'closed' | 'assets' | 'controls';
   readonly night: boolean;
   readonly mono: boolean;
+  readonly labels: boolean;
   readonly motion: 'system' | 'reduce' | 'allow';
   readonly preview: 'iso' | 'plan' | 'both';
   readonly previewTheme: 'inherit' | WorldTheme;
@@ -37,6 +41,7 @@ export const defaultSettings: Settings = {
   drawer: 'closed',
   night: true,
   mono: false,
+  labels: true,
   motion: 'system',
   preview: 'both',
   previewTheme: 'inherit',
@@ -70,7 +75,7 @@ export function parseSettings(search: string): Settings {
     const value = single(key);
     return options.find((option) => option === value) ?? fallback;
   }
-  function flag(key: 'night' | 'mono' | 'lit') {
+  function flag(key: 'night' | 'mono' | 'lit' | 'labels') {
     const value = single(key);
     return value === '1' ? true : value === '0' ? false : defaultSettings[key];
   }
@@ -81,6 +86,7 @@ export function parseSettings(search: string): Settings {
     drawer: choice('drawer', ['closed', 'assets', 'controls'], defaultSettings.drawer),
     night: flag('night'),
     mono: flag('mono'),
+    labels: flag('labels'),
     motion: choice('motion', ['system', 'reduce', 'allow'], defaultSettings.motion),
     preview: choice('preview', ['iso', 'plan', 'both'], defaultSettings.preview),
     previewTheme: choice(

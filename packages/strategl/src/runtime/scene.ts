@@ -95,6 +95,7 @@ export interface SceneBinding {
   readonly overview: Overview | undefined;
   readonly bounds: Bounds | null;
   readonly accents: ReadonlyMap<string, string>;
+  readonly objectsById: ReadonlyMap<string, ObjectEntry>;
   install(backend: Pick<OwnedWebGL2Backend, 'installSceneChunk'>): void;
   release(backend: RenderBackend): void;
   patch(
@@ -113,13 +114,10 @@ export interface SceneBinding {
   ): number;
 }
 
-export function prepareScene(
-  snapshot: SceneSnapshot,
-  world: CompiledWorldPack,
-  namespace: string,
+export function readSceneStyle(
   containerAccents?: ReadonlyMap<string, string>,
   lod?: { readonly maxInstances: number },
-): SceneBinding {
+): { budget: number | undefined; accents: ReadonlyMap<string, string> } {
   // Host getters and iterators can patch or transfer the candidate snapshot.
   // Finish reading them before validation and recipe resolution.
   const budget = lod?.maxInstances;
@@ -129,6 +127,15 @@ export function prepareScene(
   );
   check(containerAccents !== null, 'Invalid container accents');
   const accents = new Map(containerAccents);
+  return { budget, accents };
+}
+
+export function prepareScene(
+  snapshot: SceneSnapshot,
+  world: CompiledWorldPack,
+  namespace: string,
+  { budget, accents }: ReturnType<typeof readSceneStyle> = readSceneStyle(),
+): SceneBinding {
   const index = buildSpatialIndex(snapshot);
   const handle = openSnapshot(snapshot);
   const bounds = sceneBounds(snapshot);
@@ -260,6 +267,7 @@ export function prepareScene(
     overview: summary?.overview,
     bounds,
     accents,
+    objectsById,
     install(backend) {
       for (const [id, { chunk, overlay }] of registrations) {
         backend.installSceneChunk(id, chunk, overlay);

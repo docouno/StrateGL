@@ -431,6 +431,7 @@ export function createLodFrame(
   let activeCost = 0;
   let otherCost = 0;
   let rowsB = 0;
+  let remaining = 0;
 
   // A retained cut can now be too expensive, even at the same camera.
   // Reserve its projected focus as if it were about to take control.
@@ -488,6 +489,9 @@ export function createLodFrame(
     },
     get blend(): DetailBlend | undefined {
       return step?.weightB ? blend : undefined;
+    },
+    get remaining(): number {
+      return remaining;
     },
     get expectedB(): number {
       return rowsB;
@@ -581,6 +585,7 @@ export function createLodFrame(
           count += cost;
         }
       }
+      remaining = budget - count;
       rowsB = a ? secondary : count;
       return count + secondary;
     },

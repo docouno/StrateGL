@@ -153,6 +153,13 @@ a:focus-visible {
   display: grid;
   gap: 7px;
 }
+.controls .label-toggle {
+  display: flex;
+  align-items: center;
+  margin-top: 12px;
+  color: var(--text);
+  accent-color: var(--accent);
+}
 .controls select {
   width: 100%;
   padding: 9px;

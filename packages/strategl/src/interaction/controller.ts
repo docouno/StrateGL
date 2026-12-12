@@ -373,6 +373,7 @@ export function createInteractionControllerWithLifetime(
 ): {
   controller: InteractionController;
   presentation: InteractionPresentation;
+  replaceTargets: (next: TargetIndex) => void;
   clearListeners: () => void;
 } {
   check(isPlainObject(options), 'Expected interaction controller options');
@@ -897,6 +898,56 @@ export function createInteractionControllerWithLifetime(
     flush: drain,
   };
 
+  function replaceTargets(nextIndex: TargetIndex): void {
+    if (index.view === null) {
+      nextIndex.view = null;
+    }
+    restoreId = null;
+    intent = { id: null, revision: intent.revision + 1 };
+    pendingHoverProposal = undefined;
+    const previousSelection = selection;
+    const previousHoverId = hoveredId;
+    const previousHover = hoveredTarget;
+    const previousFocusId = focusedId;
+    const previousFocus = focusedTarget;
+    const nextSelection = selectionControlled
+      ? selection
+      : selection.every((id) => nextIndex.slots.has(id))
+        ? selection
+        : mintSelection(selection.filter((id) => nextIndex.slots.has(id)));
+    const nextHover = hoverControlled ? hoveredId : knownId(nextIndex, hoveredId);
+    const nextFocus = knownId(nextIndex, focusedId);
+
+    commit(nextIndex, nextSelection, nextHover, nextFocus);
+    if (previousHoverId !== hoveredId && onHoverChange !== undefined) {
+      enqueue(onHoverChange, {
+        previousId: previousHoverId,
+        previous: previousHover,
+        next: hoveredTarget,
+        hit: null,
+        source: 'scene',
+      });
+    }
+    if (previousSelection !== selection && onSelectionChange !== undefined) {
+      enqueue(onSelectionChange, {
+        previous: previousSelection,
+        next: selection,
+        target: null,
+        hit: null,
+        mode: 'remove',
+        source: 'scene',
+      });
+    }
+    if (previousFocusId !== focusedId && onFocusChange !== undefined) {
+      enqueue(onFocusChange, {
+        previous: previousFocus,
+        next: focusedTarget,
+        source: 'scene',
+      });
+    }
+    drain();
+  }
+
   const controller: InteractionController = {
     get snapshot() {
       return index.snapshot;
@@ -1033,54 +1084,7 @@ export function createInteractionControllerWithLifetime(
         return;
       }
 
-      const nextIndex = buildTargetIndex(snapshot);
-      if (index.view === null) {
-        nextIndex.view = null;
-      }
-      restoreId = null;
-      intent = { id: null, revision: intent.revision + 1 };
-      pendingHoverProposal = undefined;
-      const previousSelection = selection;
-      const previousHoverId = hoveredId;
-      const previousHover = hoveredTarget;
-      const previousFocusId = focusedId;
-      const previousFocus = focusedTarget;
-      const nextSelection = selectionControlled
-        ? selection
-        : selection.every((id) => nextIndex.slots.has(id))
-          ? selection
-          : mintSelection(selection.filter((id) => nextIndex.slots.has(id)));
-      const nextHover = hoverControlled ? hoveredId : knownId(nextIndex, hoveredId);
-      const nextFocus = knownId(nextIndex, focusedId);
-
-      commit(nextIndex, nextSelection, nextHover, nextFocus);
-      if (previousHoverId !== hoveredId && onHoverChange !== undefined) {
-        enqueue(onHoverChange, {
-          previousId: previousHoverId,
-          previous: previousHover,
-          next: hoveredTarget,
-          hit: null,
-          source: 'scene',
-        });
-      }
-      if (previousSelection !== selection && onSelectionChange !== undefined) {
-        enqueue(onSelectionChange, {
-          previous: previousSelection,
-          next: selection,
-          target: null,
-          hit: null,
-          mode: 'remove',
-          source: 'scene',
-        });
-      }
-      if (previousFocusId !== focusedId && onFocusChange !== undefined) {
-        enqueue(onFocusChange, {
-          previous: previousFocus,
-          next: focusedTarget,
-          source: 'scene',
-        });
-      }
-      drain();
+      replaceTargets(buildTargetIndex(snapshot));
     },
     subscribe(listener) {
       check(typeof listener === 'function', 'Invalid interaction listener');
@@ -1099,6 +1103,7 @@ export function createInteractionControllerWithLifetime(
   return {
     controller,
     presentation,
+    replaceTargets,
     clearListeners() {
       restoreId = null;
       prepared = undefined;

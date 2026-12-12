@@ -9,6 +9,8 @@ For a hierarchy without coordinates, start with [nested graph layout](docs/graph
 
 Try [adaptive detail](docs/spatial-summaries.md) with `/?scene=lod-regions&mode=plan&motion=allow`. Zoom in, reverse partway, then move focus between the [two neighboring regions](docs/workbench.md#selectable-spatial-summaries). The focused region gets detail while the other stays on the map. Use `scene=lod-flat-100k` for a single large leaf.
 
+Try [map labels](docs/engine.md#map-labels) with `/?scene=labels-sparse&mode=plan`. Switch to isometric view to see Bay Springs move above the tower. Compare the same camera with **Labels** on and off in Controls.
+
 Use the [engine runtime guide](docs/engine.md) to mount a graph, navigate, and render live specimen previews. See [World packs and Assembly](docs/world-packs.md) to render Prisms and author a pack. See [Render backend](docs/render-backend.md) for a first frame, retained resources, and context recovery. See [Viewport camera and frame loop](docs/viewport.md) for a browser example, projection units and input handling. See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
 
 See [Picking and focus](docs/picking-and-focus.md) to query visible chunks, resolve pointer hits, manage interaction state and add keyboard focus.
@@ -51,4 +53,4 @@ Run `make down` to stop the server. Use `make down cleanup=1` to also release th
 
 ## License
 
-[MIT](LICENSE)
+The code is licensed under [MIT](LICENSE). The embedded [Noto Sans font data](docs/map-font.md) is licensed under the [SIL Open Font License 1.1](packages/strategl/src/labels/OFL.txt).

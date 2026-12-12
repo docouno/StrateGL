@@ -2,6 +2,29 @@ import { compileWorldPack, Prisms } from 'strategl';
 import { expect, it, vi } from 'vitest';
 import { buildPreset, fitScene, preparePreset, specimenTargets } from './scenes';
 
+it('keeps both street maps aligned across a chunk boundary with the same route and tower', () => {
+  const sparse = preparePreset('labels-sparse');
+  const dense = preparePreset('labels-dense');
+  expect(dense.placed.corridors).toEqual(sparse.placed.corridors);
+  expect(dense.placed.routes).toEqual(sparse.placed.routes);
+  expect(dense.placed.placements).toEqual(expect.arrayContaining([...sparse.placed.placements]));
+  expect(dense.options.labels).toEqual(expect.arrayContaining([...sparse.options.labels!]));
+  expect(dense.options.labels!.length).toBeGreaterThan(30);
+  expect(sparse.snapshot.chunks.filter((c) => c.corridors.pathIndex.includes(0))).toHaveLength(2);
+  expect(sparse.options.lod).toBeUndefined();
+  expect(sparse.placed.nodes.find((n) => n.id === 'tower')?.attributes).toEqual({ metric: 1 });
+});
+
+it('gives region titles and exact items room without changing the neighbor workload', () => {
+  const { placed, options } = preparePreset('labels-regions');
+  expect(placed).toEqual(buildPreset('lod-regions'));
+  expect(options.lod?.maxInstances).toBe(2048);
+  expect(
+    options.labels?.filter((label) => label.kind === 'container').map((label) => label.id),
+  ).toEqual(['P', 'L', 'R']);
+  expect(options.labels?.find((label) => label.id === 'l0')?.text).toBe('Mill');
+});
+
 it('builds the 10k workload with reproducible ordered nodes, routes and a separate landmark', () => {
   const first = buildPreset('prisms-10k');
   const second = buildPreset('prisms-10k');

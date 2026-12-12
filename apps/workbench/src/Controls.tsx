@@ -36,6 +36,16 @@ export function Controls({
             ))}
           </select>
         </label>
+        {settings.scene.startsWith('labels-') && (
+          <label className="label-toggle">
+            <input
+              type="checkbox"
+              checked={settings.labels}
+              onChange={(e) => onChange({ labels: e.target.checked })}
+            />
+            Labels
+          </label>
+        )}
         <dl className="pack-name">
           <dt>World pack</dt>
           <dd>Prisms</dd>

@@ -15,6 +15,7 @@ import {
   type SceneSnapshot,
 } from 'strategl/layout';
 import { lodPresets } from './lod-presets.js';
+import { regionNames, streetMap } from './label-presets.js';
 import type { ScenePreset } from './settings';
 
 function multiFootprint(): PlacedScene {
@@ -53,7 +54,7 @@ function multiFootprint(): PlacedScene {
   };
 }
 
-export function buildPreset(scene: ScenePreset): PlacedScene {
+function geometry(scene: ScenePreset): PlacedScene {
   const preset = lodPresets[scene];
   if (preset) {
     return layoutGraph(preset.graph()).scene;
@@ -97,10 +98,24 @@ export function buildPreset(scene: ScenePreset): PlacedScene {
   });
 }
 
+function presetData(scene: ScenePreset) {
+  if (scene === 'labels-sparse' || scene === 'labels-dense') {
+    return streetMap(scene === 'labels-dense');
+  }
+  return { placed: geometry(scene), labels: scene === 'labels-regions' ? regionNames : undefined };
+}
+
+export function buildPreset(scene: ScenePreset): PlacedScene {
+  return presetData(scene).placed;
+}
+
 export function preparePreset(scene: ScenePreset) {
-  const placed = buildPreset(scene);
+  const { placed, labels } = presetData(scene);
   const preset = lodPresets[scene];
-  const options: SceneOptions = preset ? { lod: { maxInstances: preset.maxInstances } } : {};
+  const options: SceneOptions = {
+    ...(preset && { lod: { maxInstances: preset.maxInstances } }),
+    ...(labels && { labels }),
+  };
   return { placed, snapshot: packScene(placed), options };
 }
 

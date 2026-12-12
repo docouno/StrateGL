@@ -23,7 +23,11 @@ interface Trace {
   writes: BufferWrite[];
   createdBuffers: number;
   deletedBuffers: number;
-  atlasUploads: number;
+  materialUploads: number;
+  labelUploads: number;
+  labelBytes: number;
+  labelDraws: { order: number; instances: number; rows: number[] }[];
+  indexedOrders: number[];
   indexed: { count: number; instances: number }[];
   instancedRows: number;
   draws: number;
@@ -45,7 +49,12 @@ interface RuntimeLab {
   readonly submissions: Submission[];
   readonly frames: ReturnType<Engine['getStats']>[];
   readonly states: { event: string; stats: ReturnType<Engine['getStats']> }[];
-  readonly faults: { noContext: boolean; noRendererInfo: boolean; failLink: boolean };
+  readonly faults: {
+    noContext: boolean;
+    noRendererInfo: boolean;
+    noFloat: boolean;
+    failLink: boolean;
+  };
   mount(this: void, options: MountOptions): Engine;
   pixel(this: void, xCss: number, yCss: number): number[];
   area(this: void, xCss: number, yCss: number, widthCss: number, heightCss: number): number[];
@@ -99,12 +108,16 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
     if (manual) {
       Object.defineProperty(performance, 'now', { value: () => time });
     }
-    const faults = { noContext: false, noRendererInfo: false, failLink: false };
+    const faults = { noContext: false, noRendererInfo: false, noFloat: false, failLink: false };
     const trace: Trace = {
       writes: [],
       createdBuffers: 0,
       deletedBuffers: 0,
-      atlasUploads: 0,
+      materialUploads: 0,
+      labelUploads: 0,
+      labelBytes: 0,
+      labelDraws: [],
+      indexedOrders: [],
       indexed: [],
       instancedRows: 0,
       draws: 0,
@@ -202,10 +215,21 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
           return next();
         });
       }
+      const fonts = new WeakSet<WebGLTexture>();
       for (const method of ['texImage2D', 'texSubImage2D'] as const) {
         wrap(method, (args, next) => {
+          const texture = parameter(gl.TEXTURE_BINDING_2D) as WebGLTexture;
+          if (method === 'texImage2D' && args[2] === gl.RGBA8) {
+            fonts.add(texture);
+          }
           if (ArrayBuffer.isView(args[8])) {
-            trace.atlasUploads++;
+            if (fonts.has(texture)) {
+              const start = method === 'texImage2D' ? 3 : 4;
+              trace.labelUploads++;
+              trace.labelBytes += (args[start] as number) * (args[start + 1] as number) * 4;
+            } else {
+              trace.materialUploads++;
+            }
           }
           return next();
         });
@@ -220,14 +244,44 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
       }
       wrap('drawElementsInstanced', (args, next) => {
         record(args[0] as number, args[1] as number, args[4] as number);
+        trace.indexedOrders.push(trace.draws);
         trace.draws++;
         trace.indexed.push({ count: args[1] as number, instances: args[4] as number });
         return next();
       });
+      // Capture the active range, including rows retained from earlier frames.
+      // The label VAO starts with a CSS origin in its 11-float instance record.
+      const labelVAOs = new WeakSet<WebGLVertexArrayObject>();
+      let labelsBound = false;
+      wrap('bindVertexArray', ([vao], next) => {
+        labelsBound = labelVAOs.has(vao as WebGLVertexArrayObject);
+        return next();
+      });
+      wrap('vertexAttribPointer', ([location, size, , , stride], next) => {
+        if (location === 0 && size === 2 && stride === 44) {
+          labelVAOs.add(parameter(gl.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject);
+          labelsBound = true;
+        }
+        return next();
+      });
       wrap('drawArraysInstanced', (args, next) => {
-        record(args[0] as number, args[2] as number, args[3] as number);
+        const instances = args[3] as number;
+        if (labelsBound) {
+          const previous = parameter(gl.ARRAY_BUFFER_BINDING) as WebGLBuffer | null;
+          const source = gl.getVertexAttrib(
+            0,
+            gl.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING,
+          ) as WebGLBuffer;
+          const offset = gl.getVertexAttribOffset(0, gl.VERTEX_ATTRIB_ARRAY_POINTER);
+          const rows = new Float32Array(instances * 11);
+          gl.bindBuffer(gl.ARRAY_BUFFER, source);
+          gl.getBufferSubData(gl.ARRAY_BUFFER, offset, rows);
+          gl.bindBuffer(gl.ARRAY_BUFFER, previous);
+          trace.labelDraws.push({ order: trace.draws, instances, rows: [...rows] });
+        }
+        record(args[0] as number, args[2] as number, instances);
         trace.draws++;
-        trace.instancedRows += args[3] as number;
+        trace.instancedRows += instances;
         return next();
       });
       wrap('drawArrays', (_args, next) => {
@@ -242,6 +296,9 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
         return next();
       });
       wrap('getExtension', ([name], next) => {
+        if (name === 'EXT_color_buffer_float' && faults.noFloat) {
+          return null;
+        }
         if (name === 'WEBGL_debug_renderer_info') {
           trace.rendererInfoQueries++;
           if (faults.noRendererInfo) {
@@ -365,8 +422,11 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
       },
       resetTrace() {
         trace.writes.length = trace.indexed.length = 0;
+        trace.indexedOrders.length = trace.labelDraws.length = 0;
         trace.instancedRows = 0;
-        trace.atlasUploads =
+        trace.materialUploads =
+          trace.labelUploads =
+          trace.labelBytes =
           trace.createdBuffers =
           trace.deletedBuffers =
           trace.draws =

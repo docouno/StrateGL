@@ -262,6 +262,7 @@ async function runSimulatedFrames(
     specimens: [],
     patchAttribute: vi.fn(),
     setWorldPack: vi.fn(),
+    setLabels: vi.fn(),
     flyTo: vi.fn(),
     flyToEntity: vi.fn(),
     dispose: vi.fn(),

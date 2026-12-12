@@ -8,7 +8,7 @@ import {
 } from '../src/layout.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { orderedPlanChunks } from '../src/runtime/plan-order.js';
-import { prepareScene } from '../src/runtime/scene.js';
+import { prepareScene, readSceneStyle } from '../src/runtime/scene.js';
 import { createInteractionController } from '../src/interaction/controller.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { createHighlights } from '../src/runtime/highlights.js';
@@ -37,8 +37,7 @@ function prepare(scene: PlacedScene, lod = false) {
     snapshot,
     world,
     'test',
-    undefined,
-    lod ? { maxInstances: 1_000_000 } : undefined,
+    readSceneStyle(undefined, lod ? { maxInstances: 1_000_000 } : undefined),
   );
   const pages = new Map<string, RenderChunk>();
   const overlays = new Map<string, RenderOverlay>();
@@ -943,15 +942,25 @@ it('rejects nongrid data only with a budget, before a page can be installed', ()
     })),
   ]) {
     expect(() =>
-      prepareScene(snapshot, world, 'test', undefined, lod as { maxInstances: number }),
+      prepareScene(
+        snapshot,
+        world,
+        'test',
+        readSceneStyle(undefined, lod as { maxInstances: number }),
+      ),
     ).toThrow(/maxInstances/);
   }
   let reads = 0;
-  const binding = prepareScene(snapshot, world, 'test', undefined, {
-    get maxInstances() {
-      return ++reads;
-    },
-  });
+  const binding = prepareScene(
+    snapshot,
+    world,
+    'test',
+    readSceneStyle(undefined, {
+      get maxInstances() {
+        return ++reads;
+      },
+    }),
+  );
   expect(binding.lod?.budget).toBe(1);
   expect(reads).toBe(1);
 });

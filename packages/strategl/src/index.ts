@@ -70,5 +70,6 @@ export {
   type ReducedMotion,
   type SceneOptions,
 } from './runtime/engine.js';
+export type { MapLabel } from './labels/owners.js';
 export type { CssRect, DebugFlags, SpecimenPreview } from './runtime/previews.js';
 export type { LodTransition } from './render/lod-pass.js';

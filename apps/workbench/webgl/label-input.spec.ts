@@ -1,0 +1,336 @@
+import { expect, test } from '@playwright/test';
+import { runtimePage, startFrames } from './runtime-fixture.js';
+
+test('preserves the hit, active descendant and held press when text changes', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  const state = await page.evaluateHandle(() => {
+    const { layout, mount, scene, host, step, area, resetTrace, trace, submissions } =
+      window.runtimeLab;
+    const snapshot = layout.packScene(scene());
+    const engine = mount({
+      scene: snapshot,
+      viewMode: 'plan',
+      accessibility: { describeTarget: ({ id }) => 'Accessible ' + id },
+    });
+    const { interaction } = engine;
+    engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 40 }, 0);
+    const name = { kind: 'node', id: 'test-0', text: 'Bay', priority: 1 } as const;
+    const surface = host.querySelector('[role="application"]')!;
+    return {
+      show(this: void, enabled: boolean) {
+        resetTrace();
+        if (enabled) {
+          engine.setLabels([name]);
+        } else {
+          engine.setScene(snapshot);
+        }
+        const stats = step();
+        const active = surface.getAttribute('aria-activedescendant');
+        const drawn = trace.labelDraws.reduce((n, batch) => n + batch.instances, 0);
+        return {
+          drawn,
+          underPlate: area(279, 184, 3, 3),
+          geometry: {
+            target: interaction.getTarget(name.id),
+            position: engine.project(1.5, 1.5, 0, { x: 0, y: 0 }),
+            revisions: snapshot.chunks.map(({ geometryRevision, attributeRevision }) => [
+              geometryRevision,
+              attributeRevision,
+            ]),
+            detail: stats.detail,
+            visible: stats.visibleInstances,
+            rows: submissions.at(-1)!.instances - drawn,
+            uploads: [stats.chunkUploads, stats.attributeUploadBytes],
+            // The bottom edge of the focused object is clear of the callout.
+            outline: area(260, 228, 40, 4),
+            active,
+            accessibleName: active && document.getElementById(active)?.getAttribute('aria-label'),
+            selection: interaction.selection,
+            focus: interaction.focusedId,
+            hover: interaction.hoveredId,
+          },
+        };
+      },
+    };
+  });
+  await startFrames(page);
+  await page.getByRole('application').focus();
+  await page.evaluate(() => window.runtimeLab.engine.interaction.setFocus('test-0'));
+  await page.keyboard.press('Enter');
+  for (const [x, y, hover] of [
+    [10, 10, null],
+    [280, 185, 'root'],
+    [280, 210, 'test-0'],
+  ] as const) {
+    await page.mouse.move(x, y);
+    const on = await state.evaluate(({ show }) => show(true));
+    // Send a native pointer event after the callout has reached the canvas.
+    await page.mouse.move(x + 1, y);
+    expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe(hover);
+    const off = await state.evaluate(({ show }) => show(false));
+    expect(on.drawn).toBe(5);
+    expect(off.drawn).toBe(0);
+    expect(on.underPlate).not.toEqual(off.underPlate);
+    expect(on.geometry).toEqual(off.geometry);
+    expect(on.geometry.active).toBeTruthy();
+    expect(on.geometry).toMatchObject({
+      hover,
+      accessibleName: 'Accessible test-0',
+      selection: ['test-0'],
+      focus: 'test-0',
+      uploads: [0, 0],
+      position: { x: 280, y: 210 },
+      visible: 2,
+    });
+  }
+  await page.evaluate(() => window.runtimeLab.engine.interaction.clearSelection());
+  await state.evaluate(({ show }) => show(true));
+  await page.mouse.down();
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    engine.setLabels([]);
+    step();
+  });
+  await page.mouse.up();
+  const selection = () => page.evaluate(() => window.runtimeLab.engine.interaction.selection);
+  expect(await selection()).toEqual(['test-0']);
+  await page.evaluate(() => window.runtimeLab.engine.interaction.clearSelection());
+  await state.evaluate(({ show }) => show(true));
+  await page.keyboard.press('Enter');
+  expect(await selection()).toEqual(['test-0']);
+  await state.dispose();
+});
+
+test('rejects stale reads when label getters replace the scene or text, or dispose', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const fixture = await page.evaluateHandle(() => {
+    const { layout, mount, scene } = window.runtimeLab;
+    const first = layout.packScene(scene());
+    const second = layout.packScene(scene(0, 2, 1));
+    const engine = mount({ scene: first, viewMode: 'plan' });
+    engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 40 }, 0);
+    return { first, second };
+  });
+  await startFrames(page);
+  const results = await fixture.evaluate(({ first, second }) => {
+    const { engine, resetTrace, step, trace } = window.runtimeLab;
+    const entry = { kind: 'node', id: 'test-0', text: 'Old', priority: 1 } as const;
+    function rejected(change: () => void) {
+      try {
+        change();
+        return false;
+      } catch (error) {
+        return error instanceof Error;
+      }
+    }
+    function read() {
+      resetTrace();
+      const { chunkUploads } = step();
+      return {
+        minU: engine.interaction.getTarget(entry.id)!.bounds.minU,
+        rows: trace.labelDraws.map(({ instances }) => instances),
+        chunkUploads,
+      };
+    }
+    const replaced = rejected(() =>
+      engine.setLabels([
+        {
+          ...entry,
+          get text() {
+            engine.setScene(second, { labels: [{ ...entry, text: 'AB' }] });
+            return 'stale';
+          },
+        },
+      ]),
+    );
+    const scene = read();
+    const relabelled = rejected(() =>
+      engine.setScene(first, {
+        get labels() {
+          engine.setLabels([entry]);
+          return [{ ...entry, text: 'stale' }];
+        },
+      }),
+    );
+    const labels = read();
+    const invalid = rejected(() =>
+      engine.setLabels([
+        { ...entry, text: 'A' },
+        { ...entry, id: 'missing' },
+      ]),
+    );
+    const idle = engine.getStats().idle;
+    engine.setTheme('light', true);
+    const retained = read();
+    const disposed = rejected(() =>
+      engine.setLabels([
+        {
+          ...entry,
+          get text() {
+            engine.dispose();
+            return 'stale';
+          },
+        },
+      ]),
+    );
+    return {
+      replaced,
+      scene,
+      relabelled,
+      labels,
+      invalid,
+      idle,
+      retained,
+      disposed,
+      state: engine.getStats().state,
+    };
+  });
+  await fixture.dispose();
+  expect(results).toMatchObject({
+    replaced: true,
+    scene: { minU: 2, rows: [4] },
+    relabelled: true,
+    labels: { minU: 2, rows: [5], chunkUploads: 0 },
+    invalid: true,
+    idle: true,
+    retained: { minU: 2, rows: [5], chunkUploads: 0 },
+    disposed: true,
+    state: 'disposed',
+  });
+});
+
+for (const noFloat of [false, true]) {
+  test(`restores only current text after losing the ${noFloat ? 'RGBA8' : 'float'} target before commit`, async ({
+    page,
+  }) => {
+    await runtimePage(page, { manual: true });
+    const fixture = await page.evaluateHandle((noFloat) => {
+      const { faults, layout, mount, area, scene } = window.runtimeLab;
+      faults.noFloat = noFloat;
+      const name = { kind: 'node', id: 'test-0', text: 'gy', priority: 1 } as const;
+      const engine = mount({
+        scene: layout.packScene(scene()),
+        viewMode: 'plan',
+        labels: [name],
+        theme: 'light',
+        monochrome: true,
+      });
+      engine.flyTo({ centerU: 2.5, centerV: 1.5, zoom: 40 }, 0);
+      const pixels = () => area(250, 165, 60, 90);
+      let reference: number[];
+      return {
+        name,
+        capture(this: void) {
+          reference = pixels();
+        },
+        difference: () => pixels().filter((channel, i) => channel !== reference[i]).length,
+      };
+    }, noFloat);
+    await startFrames(page);
+    const loss = await fixture.evaluate(async ({ name, capture, difference }) => {
+      const { canvas, engine, gl, resetTrace, trace, step, ticks } = window.runtimeLab;
+      capture();
+      const float = !!gl.getExtension('EXT_color_buffer_float');
+      engine.setLabels([{ ...name, text: 'AB' }]);
+      const { frameId } = step();
+      const different = difference();
+      const ext = gl.getExtension('WEBGL_lose_context')!;
+      const lost = new Promise((done) =>
+        canvas.addEventListener('webglcontextlost', done, { once: true }),
+      );
+      // Interrupt the final resolve after the proposed mask blocked the label.
+      const resolve = Object.getOwnPropertyDescriptor(gl, 'drawArrays')!;
+      Object.defineProperty(gl, 'drawArrays', {
+        configurable: true,
+        value() {
+          Object.defineProperty(gl, 'drawArrays', resolve);
+          ext.loseContext();
+        },
+      });
+      resetTrace();
+      engine.setPreviews([
+        {
+          key: 'mask',
+          specimenId: engine.specimens[0]!.id,
+          mode: 'plan',
+          rectCss: { x: 250, y: 165, width: 60, height: 90 },
+        },
+      ]);
+      const aborted = step().frameId;
+      const masked = trace.labelDraws.length === 0;
+      await lost;
+      resetTrace();
+      engine.setLabels([name]);
+      engine.setPreviews([]);
+      await ticks(2);
+      const result = {
+        float,
+        frameId,
+        aborted,
+        masked,
+        different,
+        state: engine.getStats().state,
+        uploads: trace.labelUploads,
+        requests: trace.requests,
+      };
+      ext.restoreContext();
+      return result;
+    });
+    expect(loss).toMatchObject({
+      float: !noFloat,
+      aborted: loss.frameId,
+      masked: true,
+      state: 'lost',
+      uploads: 0,
+      requests: 0,
+    });
+    expect(loss.different).toBeGreaterThan(50);
+    await startFrames(page, loss.frameId);
+    const restored = await fixture.evaluate(async ({ difference }) => {
+      const { engine, host, trace, step, ticks, resetTrace } = window.runtimeLab;
+      const { frameId, idle } = engine.getStats();
+      const result = {
+        frameId,
+        idle,
+        identical: difference() === 0,
+        uploads: trace.labelUploads,
+        draws: trace.labelDraws.map(({ instances }) => instances),
+      };
+      resetTrace();
+      await ticks(3);
+      const stable = step(50).frameId === frameId && trace.requests === 0;
+      host.style.display = 'none';
+      await ticks(3);
+      engine.setLabels([]);
+      const hidden = step().frameId;
+      host.style.removeProperty('display');
+      return { ...result, stable, hidden };
+    });
+    expect(restored).toEqual({
+      frameId: loss.frameId + 1,
+      hidden: loss.frameId + 1,
+      idle: true,
+      stable: true,
+      identical: true,
+      uploads: 1,
+      draws: [4],
+    });
+    await startFrames(page, restored.frameId);
+    const cleared = await fixture.evaluate(({ difference }) => {
+      const { trace } = window.runtimeLab;
+      return {
+        different: difference() > 0,
+        draws: trace.labelDraws.length,
+        uploads: trace.labelUploads,
+      };
+    });
+    expect(cleared).toEqual({ different: true, draws: 0, uploads: 0 });
+    await page.mouse.move(280, 210);
+    expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe(
+      'test-0',
+    );
+    await fixture.dispose();
+  });
+}

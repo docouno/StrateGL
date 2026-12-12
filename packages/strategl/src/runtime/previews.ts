@@ -61,11 +61,11 @@ interface Change {
   readonly overlay?: RenderOverlay;
 }
 
-interface Mask {
-  left: number;
-  top: number;
-  right: number;
-  bottom: number;
+export interface PreviewMask {
+  readonly left: number;
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
 }
 
 const PREVIEW_REGISTRATION = { preview: true } as const;
@@ -92,14 +92,15 @@ function resourcesFor(world: CompiledWorldPack): PreviewResources {
 }
 
 interface Previews {
+  /** Candidate frame, valid through draw. Only the first maskCount entries are live. */
+  readonly masks: readonly PreviewMask[];
+  readonly maskCount: number;
   set(input: readonly SpecimenPreview[], world: CompiledWorldPack, debug: DebugFlags): void;
   setDebug(debug: DebugFlags): void;
   clear(): void;
   collect(
     widthCss: number,
     heightCss: number,
-    widthPx: number,
-    heightPx: number,
     theme: WorldTheme,
     monochrome: boolean,
   ): readonly RenderSubview[];
@@ -290,8 +291,8 @@ export function createPreviews(backend: RenderBackend): Previews {
   let nextId = 0;
   let nextRevision = 0;
   const views: RenderSubview[] = [];
-  let masks: (Mask | undefined)[] = [];
-  let committed: (Mask | undefined)[] = [];
+  let masks: Mutable<PreviewMask>[] = [];
+  let committed: Mutable<PreviewMask>[] = [];
   let ordered: Preview[] = [];
   let committedCount = 0;
 
@@ -418,6 +419,12 @@ export function createPreviews(backend: RenderBackend): Previews {
   return {
     set,
     setDebug,
+    get masks() {
+      return masks;
+    },
+    get maskCount() {
+      return views.length;
+    },
     clear(): void {
       const previous = entries;
       entries = new Map();
@@ -432,15 +439,11 @@ export function createPreviews(backend: RenderBackend): Previews {
     collect(
       widthCss: number,
       heightCss: number,
-      widthPx: number,
-      heightPx: number,
       theme: WorldTheme,
       monochrome: boolean,
     ): readonly RenderSubview[] {
       let count = 0;
       if (widthCss && heightCss && world) {
-        const sx = widthPx / widthCss;
-        const sy = heightPx / heightCss;
         for (let i = 0; i < ordered.length; i++) {
           const preview = ordered[i]!;
           const { rectCss: rect, clipCss: clip = rect } = preview.options;
@@ -448,10 +451,8 @@ export function createPreviews(backend: RenderBackend): Previews {
           const top = Math.max(0, rect.y, clip.y);
           const right = Math.min(widthCss, rect.x + rect.width, clip.x + clip.width);
           const bottom = Math.min(heightCss, rect.y + rect.height, clip.y + clip.height);
-          if (
-            Math.round(left * sx) >= Math.round(right * sx) ||
-            Math.round(top * sy) >= Math.round(bottom * sy)
-          ) {
+          // Input and labels share CSS coverage even if the GPU scissor rounds to zero.
+          if (left >= right || top >= bottom) {
             continue;
           }
           const nextTheme = preview.options.theme ?? theme;

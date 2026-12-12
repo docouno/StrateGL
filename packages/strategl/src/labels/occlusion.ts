@@ -1,0 +1,252 @@
+import type { Bounds } from '../layout/snapshot.js';
+import type { RenderChunk, RenderOverlay, RenderView } from '../render/backend.js';
+import { INSTANCE_STRIDE, SEGMENT_STRIDE, sectionCoordinate } from '../render/descriptors.js';
+import type { OwnedWebGL2Backend } from '../render/webgl2.js';
+import { ISO_HEIGHT } from '../viewport/geometry.js';
+import { createGrid } from './grid.js';
+
+/** Top left and the two full projected ground-axis vectors in CSS pixels. */
+export interface Band {
+  x: number;
+  y: number;
+  ux: number;
+  uy: number;
+  vx: number;
+  vy: number;
+}
+
+interface Page {
+  u: number;
+  v: number;
+  radius: number;
+  rows: Float64Array | null;
+}
+
+function end(rows: Float64Array, i: number, t: number): number {
+  return sectionCoordinate(rows[i]!, rows[i + 3]!, t);
+}
+
+// Full decorations share immutable segment arrays. A highlight revision
+// supplies a new array, so it cannot reuse a stale envelope.
+const envelopes = new WeakMap<Float64Array, Bounds>();
+
+function strokeBounds(rows: Float64Array): Bounds {
+  const cached = envelopes.get(rows);
+  if (cached) {
+    return cached;
+  }
+  let minU = Infinity,
+    minV = Infinity,
+    minZ = Infinity;
+  let maxU = -Infinity,
+    maxV = -Infinity,
+    maxHeightZ = -Infinity;
+  for (let i = 0; i < rows.length; i += SEGMENT_STRIDE) {
+    for (let j = 13; j <= 14; j++) {
+      const t = rows[i + j]!;
+      const u = end(rows, i, t);
+      const v = end(rows, i + 1, t);
+      const z = end(rows, i + 2, t);
+      minU = Math.min(minU, u);
+      minV = Math.min(minV, v);
+      minZ = Math.min(minZ, z);
+      maxU = Math.max(maxU, u);
+      maxV = Math.max(maxV, v);
+      maxHeightZ = Math.max(maxHeightZ, z);
+    }
+  }
+  const bounds = { minU, minV, minZ, maxU, maxV, maxHeightZ };
+  envelopes.set(rows, bounds);
+  return bounds;
+}
+
+const DIAGONAL = Math.sqrt(1.25);
+
+/** Direct scenes only. Index submitted pages once, then test only the
+ * intersecting pages' actual instance slots or clipped stroke sections. */
+export function createOcclusion(): {
+  prepare(renderer: Pick<OwnedWebGL2Backend, 'visitPages'>, frame: RenderView): void;
+  clear(area: Band, gapCss: number): boolean;
+  reset(): void;
+} {
+  const grid = createGrid();
+  const pages: Page[] = [];
+  let count = 0;
+  let iso = false;
+  let zoom = 0;
+  let midX = 0,
+    midY = 0;
+  let centerU = 0,
+    centerV = 0;
+  let palette: RenderView['palette'];
+
+  function add(chunk: RenderChunk, rows: Float64Array, bounds: Bounds, radius: number): void {
+    const u = chunk.originU - centerU;
+    const v = chunk.originV - centerV;
+    const u0 = u + bounds.minU,
+      u1 = u + bounds.maxU;
+    const v0 = v + bounds.minV,
+      v1 = v + bounds.maxV;
+    const left = midX + zoom * (iso ? u0 - v1 : u0) - radius;
+    const right = midX + zoom * (iso ? u1 - v0 : u1) + radius;
+    const top = midY + zoom * (iso ? (u0 + v0) / 2 - ISO_HEIGHT * bounds.maxHeightZ : v0) - radius;
+    const bottom = midY + zoom * (iso ? (u1 + v1) / 2 - ISO_HEIGHT * bounds.minZ : v1) + radius;
+    if (left > midX * 2 || top > midY * 2 || right < 0 || bottom < 0) {
+      return;
+    }
+    const page = (pages[count] ??= { u, v, radius, rows });
+    page.u = u;
+    page.v = v;
+    page.radius = radius;
+    page.rows = rows;
+    grid.add(left, top, right, bottom, count++);
+  }
+
+  function visit(chunk: RenderChunk, overlay: RenderOverlay | undefined): void {
+    if (chunk.volumes) {
+      for (const batch of chunk.volumes) {
+        // Every direct page has a retained patch envelope.
+        add(chunk, batch.geometry, batch.bounds!, 0);
+      }
+    }
+    // Ground polylines, including the corridor itself, are drawn before the word.
+    if (overlay) {
+      for (const { color, segments, width, widthUnit } of overlay.polylines) {
+        const alpha = typeof color === 'string' ? (palette ? palette[color]?.[3] : 1) : color[3];
+        if (segments.length && alpha) {
+          const pitch = iso ? zoom * DIAGONAL : zoom;
+          const css = Math.max(1, width * (widthUnit === 'css' ? 1 : pitch));
+          // Bevel joins fit the endpoint disk. Pad its coverage by one CSS
+          // pixel diagonal for AA, independent of the backing buffer.
+          add(chunk, segments, strokeBounds(segments), css / 2 + Math.SQRT2);
+        }
+      }
+    }
+  }
+
+  // Center relative to viewport center and support radii of the entire band.
+  // In isometric view the edge normals of both shapes are x, y+x/2, y-x/2.
+  // Also reject disjoint y intervals before testing the diagonals.
+  let x = 0,
+    y = 0,
+    gap = 0;
+  let rx = 0,
+    ry = 0,
+    ru = 0,
+    rv = 0;
+  let band: Band;
+  function support(a: number, b: number): number {
+    return (Math.abs(band.ux * a + band.uy * b) + Math.abs(band.vx * a + band.vy * b)) / 2;
+  }
+
+  function blocks(id: number): boolean {
+    const page = pages[id]!;
+    const rows = page.rows!;
+    if (page.radius) {
+      return strokeBlocks(page, rows);
+    }
+    for (let i = 0; i < rows.length; i += INSTANCE_STRIDE) {
+      if (!rows[i + 3]) {
+        continue; // inactive slot, distinct from a zero-height surface
+      }
+      const a = rows[i + 3]! / 2,
+        b = rows[i + 4]! / 2;
+      const u = page.u + rows[i]! + a;
+      const v = page.v + rows[i + 1]! + b;
+      if (!iso) {
+        if (Math.abs(zoom * u - x) <= rx + zoom * a && Math.abs(zoom * v - y) <= ry + zoom * b) {
+          return true;
+        }
+        continue;
+      }
+      const h = (ISO_HEIGHT * rows[i + 5]!) / 2;
+      const z = ISO_HEIGHT * rows[i + 2]! + h;
+      const dx = zoom * (u - v) - x;
+      const dy = zoom * ((u + v) / 2 - z) - y;
+      if (
+        Math.abs(dx) <= rx + zoom * (a + b) &&
+        Math.abs(dy) <= ry + zoom * ((a + b) / 2 + h) &&
+        Math.abs(dy + dx / 2) <= ru + zoom * (a + h) &&
+        Math.abs(dy - dx / 2) <= rv + zoom * (b + h)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function strokeBlocks(page: Page, rows: Float64Array): boolean {
+    const r = page.radius;
+    for (let i = 0; i < rows.length; i += SEGMENT_STRIDE) {
+      const t0 = rows[i + 13]!,
+        t1 = rows[i + 14]!;
+      const u0 = page.u + end(rows, i, t0),
+        v0 = page.v + end(rows, i + 1, t0);
+      const u1 = page.u + end(rows, i, t1),
+        v1 = page.v + end(rows, i + 1, t1);
+      const x0 = zoom * (iso ? u0 - v0 : u0);
+      const x1 = zoom * (iso ? u1 - v1 : u1);
+      const dx = (x0 + x1) / 2 - x,
+        ex = (x1 - x0) / 2;
+      if (Math.abs(dx) > rx + Math.abs(ex) + r) {
+        continue;
+      }
+      const y0 = zoom * (iso ? (u0 + v0) / 2 - ISO_HEIGHT * end(rows, i + 2, t0) : v0);
+      const y1 = zoom * (iso ? (u1 + v1) / 2 - ISO_HEIGHT * end(rows, i + 2, t1) : v1);
+      const dy = (y0 + y1) / 2 - y,
+        ey = (y1 - y0) / 2;
+      if (Math.abs(dy) > ry + Math.abs(ey) + r) {
+        continue;
+      }
+      if (
+        iso &&
+        (Math.abs(dy + dx / 2) > ru + Math.abs(ey + ex / 2) + DIAGONAL * r ||
+          Math.abs(dy - dx / 2) > rv + Math.abs(ey - ex / 2) + DIAGONAL * r)
+      ) {
+        continue;
+      }
+      // Final separating axis is normal to the segment itself.
+      if (Math.abs(dy * ex - dx * ey) <= support(-ey, ex) + (gap + r) * Math.hypot(ex, ey)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function reset(): void {
+    while (count) {
+      pages[--count]!.rows = null;
+    }
+    palette = undefined;
+  }
+
+  return {
+    prepare(renderer, frame) {
+      reset();
+      const { camera } = frame;
+      iso = camera.mode === 'isometric';
+      zoom = iso ? camera.zoom / 2 : camera.zoom;
+      centerU = camera.centerU;
+      centerV = camera.centerV;
+      midX = camera.widthCss / 2;
+      midY = camera.heightCss / 2;
+      palette = frame.palette;
+      grid.reset(camera.widthCss, camera.heightCss);
+      renderer.visitPages(frame.chunks, visit);
+    },
+    clear(area, gapCss) {
+      band = area;
+      gap = gapCss;
+      const cx = band.x + (band.ux + band.vx) / 2;
+      const cy = band.y + (band.uy + band.vy) / 2;
+      x = cx - midX;
+      y = cy - midY;
+      rx = support(1, 0) + gap;
+      ry = support(0, 1) + gap;
+      ru = support(0.5, 1) + DIAGONAL * gap;
+      rv = support(-0.5, 1) + DIAGONAL * gap;
+      return !grid.some(cx - rx, cy - ry, cx + rx, cy + ry, blocks);
+    },
+    reset,
+  };
+}

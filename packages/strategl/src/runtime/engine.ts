@@ -10,7 +10,13 @@ import {
   type InteractionController,
   type InteractionControllerOptions,
 } from '../interaction/controller.js';
-import { getControllerTargetIndex } from '../interaction/target-index.js';
+import { copyLabels, type MapLabel } from '../labels/owners.js';
+import { prepareLabels } from '../labels/placement.js';
+import {
+  assertAttached,
+  buildTargetIndex,
+  getControllerTargetIndex,
+} from '../interaction/target-index.js';
 import { SUMMARY } from '../layout/detail.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
@@ -60,11 +66,13 @@ import type { FrameDetail, RegionView } from './region-view.js';
 import type { Selection } from './selector.js';
 import { createLodFrame } from './lod-pages.js';
 import { summaryTemplates } from './summary-pages.js';
-import { chooseDetail, prepareScene, type SceneBinding } from './scene.js';
+import { chooseDetail, prepareScene, readSceneStyle, type SceneBinding } from './scene.js';
 
 export type ReducedMotion = 'system' | boolean;
 
 export interface SceneOptions {
+  /** Complete set for this scene. Omit to show no map labels. */
+  readonly labels?: readonly MapLabel[];
   /** Adapt a grid scene recursively within a hard main-view instance limit. */
   readonly lod?: { readonly maxInstances: number };
   readonly containerAccents?: ReadonlyMap<string, string>;
@@ -132,6 +140,8 @@ export interface Engine {
   readonly interaction: EngineInteraction;
   readonly specimens: readonly AssemblySpecimen[];
   setScene(snapshot: SceneSnapshot, options?: SceneOptions): void;
+  /** Replace the visible names without changing interaction or scene geometry. */
+  setLabels(labels: readonly MapLabel[]): void;
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
   setWorldPack(pack: WorldPack): void;
   setViewMode(mode: ViewMode): void;
@@ -184,6 +194,23 @@ function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
   for (const [id, template] of summaryTemplates()) {
     backend.setTemplate(id, template);
   }
+}
+
+function sceneLabels(options: SceneOptions | undefined) {
+  const labels = options?.labels;
+  return labels === undefined ? [] : copyLabels(labels);
+}
+
+function sameStyle(scene: SceneBinding, style: ReturnType<typeof readSceneStyle>): boolean {
+  if (style.budget !== scene.lod?.budget || style.accents.size !== scene.accents.size) {
+    return false;
+  }
+  for (const [id, color] of style.accents) {
+    if (!scene.accents.has(id) || scene.accents.get(id) !== color) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function mount(container: Surface, options: EngineOptions): Engine {
@@ -261,6 +288,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     invalidate,
     now: () => clock.now(),
   });
+  const names = sceneLabels(options);
   const interactionBinding = createInteractionControllerWithLifetime(
     { ...options.interaction, snapshot, invalidate },
     () => !disposed,
@@ -274,9 +302,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     snapshot,
     compileWorldPack(options.worldPack ?? Prisms),
     'scene:0',
-    options.containerAccents,
-    options.lod,
+    readSceneStyle(options.containerAccents, options.lod),
   );
+  let labels = prepareLabels(
+    names,
+    scene,
+    getControllerTargetIndex(interactionBinding.controller)!,
+  );
+  let replaceTargets: typeof interactionBinding.replaceTargets | undefined =
+    interactionBinding.replaceTargets;
   if (scene.overview) {
     interactionBinding.presentation.reset(true);
   }
@@ -540,14 +574,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       submission.palette = paint.palette;
       submission.widthPx = widthPx;
       submission.heightPx = heightPx;
-      submission.views = previews!.collect(
-        camera.widthCss,
-        camera.heightCss,
-        widthPx,
-        heightPx,
-        theme,
-        monochrome,
-      );
+      submission.views = previews!.collect(camera.widthCss, camera.heightCss, theme, monochrome);
       let visible: number;
       let detail: AssemblyDetail;
       if (binding.lod) {
@@ -616,9 +643,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         drawIds.length = draws;
       }
-      const prepMs = clock.now() - prepStart;
       const blend = lodFrame?.blend;
-      if (!renderer.draw(submission, blend)) {
+      const text = labels?.prepare(
+        renderer,
+        submission,
+        previews!,
+        chunks,
+        detail,
+        candidate,
+        lodFrame?.remaining ?? Infinity,
+      );
+      if (text && expected !== undefined) {
+        expected += text.screenCount;
+      }
+      const expectedB =
+        (lodFrame?.expectedB ?? 0) + (blend?.active === 'b' ? (text?.screenCount ?? 0) : 0);
+      const prepMs = clock.now() - prepStart;
+      if (!renderer.draw(submission, blend, text)) {
         continuous = false;
         return;
       }
@@ -626,11 +667,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const submittedB = blend?.submittedB ?? 0;
       check(
         expected === undefined ||
-          (expected === renderer.submittedInstances && lodFrame!.expectedB === submittedB),
+          (expected === renderer.submittedInstances && expectedB === submittedB),
         'Unexpected main view submission',
       );
       stagedHighlights = false;
       lodFrame?.commit();
+      labels?.commit();
       selection = lodFrame?.selection;
       if (blend) {
         transitionStats.active = blend.active;
@@ -741,7 +783,28 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function publishScene(previous: SceneBinding, next: SceneBinding, changingPack: boolean): void {
+  function replaceLabels(current: SceneBinding, names: readonly MapLabel[]): void {
+    if (!names.length && !labels) {
+      return;
+    }
+    const index = getControllerTargetIndex(controller!)!;
+    assertAttached(index);
+    labels = prepareLabels(names, current, index, labels);
+    invalidate();
+  }
+
+  function publishScene(
+    previous: SceneBinding,
+    next: SceneBinding,
+    changingPack: boolean,
+    names: readonly MapLabel[],
+  ): void {
+    check(scene === previous, 'Scene changed during preparation');
+    const replacingSnapshot = previous.snapshot !== next.snapshot;
+    const targets = replacingSnapshot
+      ? buildTargetIndex(next.snapshot)
+      : getControllerTargetIndex(controller!)!;
+    const nextLabels = prepareLabels(names, next, targets, replacingSnapshot ? undefined : labels);
     const namespace = 'highlight:' + generation;
     const { backend: renderer } = active();
     const nextHighlights = createHighlights(
@@ -753,7 +816,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       !!next.lod,
     );
     check(scene === previous, 'Scene changed during preparation');
-    const replacingSnapshot = previous.snapshot !== next.snapshot;
     const replacingRegions = !!previous.lod !== !!next.lod;
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
@@ -762,6 +824,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         borrowed.delete(previous.snapshot);
       }
       scene = next;
+      labels = nextLabels;
       lodFrame = undefined;
       if (changingPack) {
         preservePress(previous);
@@ -801,7 +864,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (!replacingSnapshot) {
         highlights.sync(controller!.getHighlights());
       }
-      if (replacingSnapshot || replacingRegions) {
+      if (replacingSnapshot) {
+        replaceTargets!(targets);
+      } else if (replacingRegions) {
         controller!.setScene(next.snapshot);
       }
     });
@@ -835,6 +900,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       scene = null;
     }
     controller = null;
+    labels = undefined;
+    replaceTargets = undefined;
     lodFrame = undefined;
     selection = undefined;
     regions = undefined;
@@ -906,23 +973,24 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setScene(next, sceneOptions) {
       const { scene: current } = active();
-      if (
-        next === current.snapshot &&
-        sceneOptions === undefined &&
-        !current.overview &&
-        !current.accents.size
-      ) {
+      const before = labels;
+      const names = sceneLabels(sceneOptions);
+      const style = readSceneStyle(sceneOptions?.containerAccents, sceneOptions?.lod);
+      check(scene === current && labels === before, 'Scene changed during preparation');
+      if (next === current.snapshot && sameStyle(current, style)) {
+        replaceLabels(current, names);
         return;
       }
       check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
-      const prepared = prepareScene(
-        next,
-        current.world,
-        'scene:' + ++generation,
-        sceneOptions?.containerAccents,
-        sceneOptions?.lod,
-      );
-      publishScene(current, prepared, false);
+      const prepared = prepareScene(next, current.world, 'scene:' + ++generation, style);
+      publishScene(current, prepared, false, names);
+    },
+    setLabels(input) {
+      const { scene: current } = active();
+      const before = labels;
+      const names = copyLabels(input);
+      check(scene === current && labels === before, 'Scene changed during preparation');
+      replaceLabels(current, names);
     },
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();
@@ -964,14 +1032,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const world = compileWorldPack(pack);
       publishScene(
         current,
-        prepareScene(
-          current.snapshot,
-          world,
-          'scene:' + ++generation,
-          current.accents,
-          current.lod ? { maxInstances: current.lod.budget } : undefined,
-        ),
+        prepareScene(current.snapshot, world, 'scene:' + ++generation, {
+          accents: current.accents,
+          budget: current.lod?.budget,
+        }),
         true,
+        labels?.labels ?? [],
       );
     },
     setViewMode(mode) {
