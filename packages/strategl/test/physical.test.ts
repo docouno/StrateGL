@@ -229,6 +229,79 @@ it('keeps the packed port at the checked route end when a footprint getter moves
   expect(snapshot.edgeSpans.endV[0]).toBe(input.placements[0]!.v + end.v);
 });
 
+it.each([1.5, 2])('keeps the checked identity and position when reading a width of %f', (width) => {
+  const input = scene();
+  const placement = { ...input.placements[0]!, u: 1, v: 1 };
+  const node = {
+    id: 'left',
+    containerId: 'root',
+    ports: [{ id: 'end', side: 'uMax', u: width, v: 0.5, z: 0 } as const],
+    get footprint() {
+      placement.v = 2;
+      this.id = 'moved';
+      this.containerId = 'other';
+      return [width, 1] as const;
+    },
+  };
+  const { snapshot } = transfer({
+    ...input,
+    nodes: [node, input.nodes[1]!],
+    placements: [placement, input.placements[1]!],
+    routes: [
+      {
+        edgeId: 'path',
+        points: [
+          { u: 17, v: 1.5 },
+          { u: 1 + width, v: 1.5 },
+        ],
+      },
+    ],
+  });
+  expect(placement.v).toBe(2);
+  const packed = snapshot.nodes[0]!;
+  expect(packed).toMatchObject({ id: 'left', containerId: 'root' });
+  const port = packed.ports[0]!;
+  const rows = snapshot.chunks[0]!.nodes;
+  expect([rows.u[0]! + port.u, rows.v[0]! + port.v]).toEqual([
+    snapshot.edgeSpans.endU[0],
+    snapshot.edgeSpans.endV[0],
+  ]);
+});
+
+it('reads each routed origin once across two routes from a primary fragment to a node', () => {
+  const input = scene();
+  const read = vi.fn((value: number) => value);
+  function trackOrigin<T extends { u: number; v: number }>(item: T) {
+    return {
+      ...item,
+      get u() {
+        return read(item.u);
+      },
+      get v() {
+        return read(item.v);
+      },
+    };
+  }
+  const fragment = trackOrigin({
+    ...input.fragments[0]!,
+    spanU: 17,
+    ports: [{ id: 'start', side: 'uMax', u: 17, v: 2.375, z: 0 } as const],
+  });
+  const edge = { ...input.edges[0]!, source: { entityId: 'root', portId: 'start' } };
+  const route = input.routes[0]!;
+  const { snapshot } = transfer({
+    ...input,
+    fragments: [fragment],
+    placements: [trackOrigin(input.placements[0]!), input.placements[1]!],
+    edges: [edge, { ...edge, id: 'other' }],
+    routes: [route, { ...route, edgeId: 'other' }],
+  });
+  expect(read).toHaveBeenCalledTimes(4);
+  const ground = snapshot.fragments[0]!;
+  expect(ground.u + ground.ports![0]!.u).toBe(snapshot.edgeSpans.startU[0]);
+  expect(ground.v + ground.ports![0]!.v).toBe(snapshot.edgeSpans.startV[0]);
+});
+
 it.each(['layout', 'pack'] as const)(
   'captures each indexed port and its fields once during %s',
   (step) => {

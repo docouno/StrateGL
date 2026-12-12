@@ -116,6 +116,20 @@ export interface PickOverview {
   readonly silhouettes: readonly (AssemblySilhouette | null)[];
 }
 
+/** Only the parts of a held pointer's displayed frame overwritten before the next draw. */
+export interface PressGeometry {
+  readonly world: CompiledWorldPack;
+  readonly attributes: Map<string, PackedNode['attributes']>;
+  readonly regions: Map<
+    SummaryRegion,
+    {
+      peak: SummaryPeak;
+      silhouette: AssemblySilhouette;
+      cells: Map<number, SummaryCell>;
+    }
+  >;
+}
+
 interface OverviewQuery {
   readonly regions: readonly SummaryRegion[];
   readonly index: OverviewIndex;
@@ -699,6 +713,7 @@ function scanOverview(
   iso: boolean,
   scratch: Scratch,
   visits?: OverviewVisits,
+  press?: PressGeometry,
 ): void {
   const { index, silhouettes } = query;
   const resident = 'model' in query;
@@ -727,18 +742,27 @@ function scanOverview(
       continue;
     }
     const region = regions[owner]!;
+    const displayed = press?.regions.get(region);
     if (row === 0) {
       if (visits) {
         visits.regions++;
       }
-      const peak = region.peak;
+      const peak = displayed?.peak ?? region.peak;
       if (!peak) {
         continue;
       }
       setLocalAxis(scratch.localRay, 0, scratch.centerU, peak.u, scratch.rayU);
       setLocalAxis(scratch.localRay, 2, scratch.centerV, peak.v, scratch.rayV);
       const z = iso
-        ? silhouetteExit(silhouettes[owner]!, 0, 0, 0, peak.spanU, peak.spanV, scratch)
+        ? silhouetteExit(
+            displayed?.silhouette ?? silhouettes[owner]!,
+            0,
+            0,
+            0,
+            peak.spanU,
+            peak.spanV,
+            scratch,
+          )
         : flatRectangleExit(0, 0, 0, peak.spanU, peak.spanV, scratch);
       const { chunk, kind, row: objectRow } = peak.address;
       if (
@@ -759,7 +783,7 @@ function scanOverview(
       }
       setLocalAxis(scratch.localRay, 0, scratch.centerU, region.fragment.u, scratch.rayU);
       setLocalAxis(scratch.localRay, 2, scratch.centerV, region.fragment.v, scratch.rayV);
-      const z = blockExit(region.cells[row - 1]!, iso, scratch);
+      const z = blockExit(displayed?.cells.get(row - 1) ?? region.cells[row - 1]!, iso, scratch);
       if (acceptHit(scratch, z, Infinity, leaf)) {
         scratch.bestBlock = region;
         scratch.bestPeak = null;
@@ -778,6 +802,7 @@ function scanChunk(
   ci: number,
   iso: boolean,
   overview?: PickOverview,
+  press?: PressGeometry,
 ): void {
   assertIndexAttached(tree);
   ensureEntityChunkValid(tree, ci);
@@ -866,6 +891,7 @@ function scanChunk(
         iso,
         scratch,
         overview,
+        press,
       );
       if (hitZ === MISS) {
         continue;
@@ -900,6 +926,7 @@ function resolveObject(
   iso: boolean,
   scratch: Scratch,
   overview?: PickOverview,
+  press?: PressGeometry,
 ): number {
   const isNode = object < nodeCount;
   const row = isNode ? object : object - nodeCount;
@@ -971,6 +998,7 @@ function resolveObject(
   const vHi = localRay[2]!;
   const vLo = localRay[3]!;
 
+  const attributes = press?.attributes.get(entity.id) ?? entity.attributes;
   if (fastResolve !== undefined) {
     const view = scratch.silhouette;
     fastResolve(
@@ -979,7 +1007,7 @@ function resolveObject(
       spanU,
       spanV,
       heightEnvelope,
-      entity.attributes,
+      attributes,
       detail === 'coarse',
       view,
     );
@@ -1019,7 +1047,7 @@ function resolveObject(
     source,
     view: ISOMETRIC,
     detail,
-    attributes: entity.attributes,
+    attributes,
   });
   return silhouetteExit(silhouette, u, v, baseZ, spanU, spanV, scratch);
 }
@@ -1194,8 +1222,10 @@ export function pickScene(
   detail: AssemblyDetail | undefined,
   needsHit?: (id: string | null) => boolean,
   overview?: PickOverview,
+  press?: PressGeometry,
 ): PickResult | null {
-  const { index, snapshot, world } = scene;
+  const { index, snapshot } = scene;
+  const world = press?.world ?? scene.world;
   const tree = decodeSpatialIndex(index);
   check(
     isPlainObject(snapshot),
@@ -1283,10 +1313,11 @@ export function pickScene(
         candidates.pop(),
         iso,
         overview,
+        press,
       );
     }
     if (overview) {
-      scanOverview(overview, iso, scratch);
+      scanOverview(overview, iso, scratch, undefined, press);
     }
     if (scratch.bestZ !== MISS) {
       const winner = scratch.bestBlock ?? scratch.bestPeak ?? scratch.bestEntity!;

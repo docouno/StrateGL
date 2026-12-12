@@ -1,6 +1,36 @@
 import { expect, test } from '@playwright/test';
 import { rendered, runtimePage } from './runtime-fixture.js';
 import { showPitch, summaryPage } from './runtime-summaries-fixture.js';
+import { summaryGraph } from './summary-graph.js';
+
+test('resolves peaks after a temporary owner edits the scene during mount', async ({ page }) => {
+  await runtimePage(page);
+  await page.evaluate(async (graph) => {
+    const { layout, api, mount, ticks } = window.runtimeLab;
+    const scene = layout.packScene(layout.layoutGraph(graph).scene);
+    const other = document.createElement('div');
+    document.body.append(other);
+    const engine = mount({
+      scene,
+      summaryRegions: ['A', 'B'],
+      viewMode: 'plan',
+      interaction: {
+        get defaultSelection() {
+          const owner = api.mount(other, { scene });
+          owner.patchAttribute('n0', 'metric', 0);
+          owner.dispose();
+          other.remove();
+          return [];
+        },
+      },
+    });
+    const { minU, maxU, minV, maxV } = engine.interaction.getTarget('n0')!.bounds;
+    engine.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 5 }, 0);
+    await ticks(4);
+  }, summaryGraph());
+  await page.mouse.move(320, 210);
+  expect(await page.evaluate(() => window.runtimeLab.engine.interaction.hoveredId)).toBe('A');
+});
 
 for (const mode of ['plan', 'isometric'] as const) {
   test(`keeps both sides of the region hysteresis band resident in ${mode}`, async ({ page }) => {

@@ -14,6 +14,7 @@ import {
   findSingleSelectionDelta,
   getControllerTargetIndex,
   isPresented,
+  sameArray,
   type SelectionDelta,
   type TargetIndex,
 } from './target-index.js';
@@ -582,6 +583,12 @@ export function attachAccessibility(
     }
   }
 
+  // The built-in controller keeps the array identity until selection changes.
+  // External controllers may return a copy on every read.
+  function sameSelection(a: readonly string[], b: readonly string[]): boolean {
+    return index === null ? sameArray(a, b) : a === b;
+  }
+
   // Host callbacks can synchronously replace the scene or change the interaction.
   function stillCurrent(focus: string | null, selected: readonly string[]): boolean {
     return (
@@ -590,7 +597,7 @@ export function attachAccessibility(
       getControllerTargetIndex(controller) === index &&
       index?.view === targets &&
       controller.focusedId === focus &&
-      controller.selection === selected
+      sameSelection(controller.selection, selected)
     );
   }
 
@@ -601,7 +608,7 @@ export function attachAccessibility(
     const nextFocus = controller.focusedId;
     const nextSelection = controller.selection;
     const focusChanged = nextFocus !== focusedId;
-    const selectionChanged = nextSelection !== selection;
+    const selectionChanged = !sameSelection(nextSelection, selection);
     const sceneChanged = nextSnapshot !== snapshot || nextIndex !== index;
     const viewChanged = nextTargets !== targets;
     if (

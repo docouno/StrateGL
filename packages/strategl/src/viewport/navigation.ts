@@ -54,7 +54,7 @@ export function attachNavigation<Press>(
   camera: Pick<ViewportCamera, 'widthCss' | 'heightCss' | 'zoom' | 'panBy' | 'zoomAt'>,
   view: Window & typeof globalThis,
   pointer?: PointerNavigation<Press>,
-): { reset(): void; recheck(): void; dispose(): void } {
+): { readonly trackingPress: boolean; reset(): void; recheck(): void; dispose(): void } {
   let disposed = false;
   const contacts: Contact[] = [];
   const style = view.getComputedStyle(surface);
@@ -512,6 +512,9 @@ export function attachNavigation<Press>(
     );
   }
   return {
+    get trackingPress() {
+      return press !== null;
+    },
     reset: clearContacts,
     recheck() {
       if (press !== null) {

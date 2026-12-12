@@ -240,6 +240,55 @@ test('virtualizes a 10,000-node graph and keeps camera and focus keys independen
   await expect(surface).toBeFocused();
 });
 
+test('preserves active metadata and keyboard intent when a controller returns selection copies', async ({
+  page,
+}) => {
+  await mount(page, { controlled: true });
+  await page.evaluate(async () => {
+    const { attachAccessibility } = await import('strategl');
+    const fixture = window.focusFixture;
+    fixture.handle.dispose();
+    const controller = new Proxy(fixture.controller, {
+      get(target, key): unknown {
+        return key === 'selection' ? [...target.selection] : Reflect.get(target, key);
+      },
+    });
+    fixture.handle = attachAccessibility(document.getElementById('graph')!, {
+      controller,
+      camera: fixture.camera,
+    });
+  });
+  await page.locator('#graph').focus();
+  await page.keyboard.press('Home');
+  const first = await current(page);
+  expect(first).toMatchObject({
+    focus: 'root',
+    label: 'Container root, 101 items',
+    selected: 'false',
+  });
+  await page.keyboard.press('Enter');
+  expect(await page.evaluate(() => window.focusFixture.requests)).toEqual([['root']]);
+  await page.evaluate(() => window.focusFixture.controller.sync({ selection: ['root'] }));
+  const selected = await current(page);
+  expect(selected).toMatchObject({
+    activeId: first.activeId,
+    selection: ['root'],
+    selected: 'true',
+  });
+  expect(selected.lives).toContain('Selected Container root, 101 items. 1 item selected.');
+
+  await page.keyboard.press('Shift+Space');
+  await page.evaluate(() => {
+    const { controller } = window.focusFixture;
+    // An unrelated notification must leave the pending toggle intact.
+    controller.setHover('node-0');
+    controller.sync({ selection: [] });
+  });
+  expect((await current(page)).lives).toContain(
+    'Deselected Container root, 101 items. 0 items selected.',
+  );
+});
+
 test('updates metadata and announces only committed controlled selection', async ({ page }) => {
   await mount(page, { controlled: true });
   const surface = page.locator('#graph');

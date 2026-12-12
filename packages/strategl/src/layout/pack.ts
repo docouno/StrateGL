@@ -114,18 +114,22 @@ export function packScene(
     return chunk;
   }
 
-  const fragments = scene.fragments.map((f) => ({
-    fragmentId: f.fragmentId,
-    role: f.role,
-    logicalContainerId: f.logicalContainerId,
-    spatialHostId: f.spatialHostId,
-    u: f.u,
-    v: f.v,
-    spanU: f.spanU,
-    spanV: f.spanV,
-    ports: index.ports.get(f.logicalContainerId) ?? [],
-    bounds: emptyBounds(),
-  }));
+  const fragments = scene.fragments.map((f) => {
+    const { logicalContainerId } = f;
+    const { u, v } = index.routedOwnerOrigins.get(logicalContainerId) ?? f;
+    return {
+      fragmentId: f.fragmentId,
+      role: f.role,
+      logicalContainerId,
+      spatialHostId: f.spatialHostId,
+      u,
+      v,
+      spanU: f.spanU,
+      spanV: f.spanV,
+      ports: index.ports.get(logicalContainerId) ?? [],
+      bounds: emptyBounds(),
+    };
+  });
 
   // Check all ranges and path ordinals before a large ground or path expands into cells.
   const ground = fragments.map((f) => {
@@ -165,31 +169,30 @@ export function packScene(
 
   const size = { spanU: 1, spanV: 1 };
   function packObject(node: Node, entityIndex: number, kind: 'nodes' | 'landmarks'): PackedNode {
-    const p = index.placements.get(node.id)!;
-    const fragmentIndex = index.primary.get(node.containerId)!;
-    const ports = index.ports.get(node.id) ?? [];
-    readFootprint(node.footprint, node.id, size);
+    const { id, containerId } = node;
+    const p = index.placements.get(id)!;
+    const fragmentIndex = index.primary.get(containerId)!;
+    const ports = index.ports.get(id) ?? [];
+    const checkedOrigin = ports.length ? index.routedOwnerOrigins.get(id) : undefined;
+    const { u: worldU, v: worldV } = checkedOrigin ?? p;
+    const { baseZ: worldZ, heightEnvelope: height } = p;
+    readFootprint(node.footprint, id, size);
     const { spanU, spanV } = size;
-    const endU = positiveEnd(p.u, spanU, 'footprint width');
-    const endV = positiveEnd(p.v, spanV, 'footprint depth');
-    const { top, baseZ, heightEnvelope, localTop } = verticalExtent(
-      node.id,
-      ports,
-      p.baseZ,
-      p.heightEnvelope,
-    );
-    const chunk = chunkAt(cellAt(p.u, origin.u), cellAt(p.v, origin.v));
+    const endU = positiveEnd(worldU, spanU, 'footprint width');
+    const endV = positiveEnd(worldV, spanV, 'footprint depth');
+    const { top, baseZ, heightEnvelope, localTop } = verticalExtent(id, ports, worldZ, height);
+    const chunk = chunkAt(cellAt(worldU, origin.u), cellAt(worldV, origin.v));
     const ou = chunk.origin[0]!;
     const ov = chunk.origin[1]!;
-    const u = local(p.u, ou);
-    const v = local(p.v, ov);
+    const u = local(worldU, ou);
+    const v = local(worldV, ov);
     if (!isDistinctSpan(ou, u, spanU) || !isDistinctSpan(ov, v, spanV)) {
-      throw new RangeError(`Collapsed footprint of ${node.id}`);
+      throw new RangeError(`Collapsed footprint of ${id}`);
     }
     const localMaxZ = f64AddUp(baseZ, heightEnvelope);
     froundUp(localMaxZ);
     const bounds = emptyBounds();
-    include(bounds, p.u, p.v, p.baseZ);
+    include(bounds, worldU, worldV, worldZ);
     include(bounds, endU, endV, top);
     include(bounds, ou + u, ov + v, baseZ);
     include(bounds, ou + u + spanU, ov + v + spanV, baseZ + heightEnvelope);
@@ -201,16 +204,16 @@ export function packScene(
       localTop,
     );
     for (const port of ports) {
-      checkPort(port, spanU, spanV, node.id);
-      include(bounds, p.u + port.u, p.v + port.v, p.baseZ + port.z);
+      checkPort(port, spanU, spanV, id);
+      include(bounds, worldU + port.u, worldV + port.v, worldZ + port.z);
       include(bounds, ou + u + port.u, ov + v + port.v, baseZ + port.z);
     }
     union(chunk.bounds, bounds);
     union(fragments[fragmentIndex]!.bounds, bounds);
     chunk[kind].push({ entityIndex, fragmentIndex, u, v, baseZ, heightEnvelope, spanU, spanV });
     return {
-      id: node.id,
-      containerId: node.containerId,
+      id,
+      containerId,
       ports,
       attributes: copyAttributes(node.attributes),
     };

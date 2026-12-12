@@ -10,7 +10,7 @@ import {
   type InteractionController,
   type InteractionControllerOptions,
 } from '../interaction/controller.js';
-import { pickScene } from '../interaction/pick.js';
+import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
@@ -221,13 +221,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
   let generation = 0;
-  let scene: SceneBinding | null = prepareScene(
-    snapshot,
-    compileWorldPack(options.worldPack ?? Prisms),
-    'scene:0',
-    options.containerAccents,
-    options.summaryRegions,
-  );
+  let pressed: PressGeometry | undefined;
   let debug: DebugFlags = {};
   let dpr = view.devicePixelRatio || 1;
   let frameQueued = false;
@@ -240,8 +234,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let mutationDepth = 0;
   let stateNotification: RenderBackendState | undefined;
   let loop = createFrameLoop(frame, clock);
+  const mode = options.viewMode;
   const camera = createViewportCamera({
-    ...(options.viewMode === undefined ? {} : { mode: options.viewMode }),
+    ...(mode === undefined ? {} : { mode }),
     invalidate,
     now: () => clock.now(),
   });
@@ -249,9 +244,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     { ...options.interaction, snapshot, invalidate },
     () => !disposed,
     canPick,
-    !!scene.overview,
     (event) => input?.retryHover(event.next?.id ?? null),
   );
+  // Reading interaction options can mount, edit and release the candidate.
+  // Resolve its recipes and summaries only after those reads finish.
+  let scene: SceneBinding | null = prepareScene(
+    snapshot,
+    compileWorldPack(options.worldPack ?? Prisms),
+    'scene:0',
+    options.containerAccents,
+    options.summaryRegions,
+  );
+  if (scene.overview) {
+    interactionBinding.presentation.reset(true);
+  }
   let presentation: typeof interactionBinding.presentation | undefined =
     interactionBinding.presentation;
   let regions: RegionView | undefined;
@@ -314,6 +320,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function discardPresentation(): void {
     shown = false;
+    pressed = undefined;
     shownShape = -1;
     previews?.resetCommitted();
     input?.reset();
@@ -576,6 +583,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       shownShape = shapeRevision;
       shown = true;
       regions = candidate;
+      pressed = undefined;
       presentation!.commit();
       input!.commit(hover);
       resetDetail = false;
@@ -610,6 +618,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function canResolve(): boolean {
     return presentedView() !== null && shownShape === shapeRevision;
+  }
+
+  function preservePress(binding: SceneBinding): PressGeometry | undefined {
+    if (!input?.trackingPress) {
+      return;
+    }
+    return (pressed ??= { world: binding.world, attributes: new Map(), regions: new Map() });
   }
 
   function canPick(): boolean {
@@ -669,6 +684,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       scene = next;
       if (changingPack) {
+        preservePress(previous);
         // Ordinary plan footprints are independent of recipes. A summary
         // can change its promoted ID even when every footprint stays flat.
         if (presented.mode === 'isometric' || next.overview) {
@@ -715,6 +731,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     disposed = true;
+    pressed = undefined;
     loop.dispose();
     frameQueued = false;
     deferredSurfaceFrame = false;
@@ -832,6 +849,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           id,
           key,
           value,
+          preservePress(current),
         );
         const changedOverview = changedRegion >= 0 && !regions?.expanded[changedRegion];
         if (
@@ -1031,6 +1049,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         canPick,
         resolve: (xCss, yCss, needsHit) =>
           pickScene(scene!, presented, xCss, yCss, sample.detail, needsHit, regions),
+        resolvePress: (xCss, yCss, needsHit) =>
+          pickScene(scene!, presented, xCss, yCss, sample.detail, needsHit, regions, pressed),
         resolveCandidate: (xCss, yCss, detail, needsHit) =>
           pickScene(scene!, camera, xCss, yCss, detail, needsHit, candidate),
       },

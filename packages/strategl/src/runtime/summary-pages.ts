@@ -1,3 +1,4 @@
+import type { PressGeometry } from '../interaction/pick.js';
 import { buildOverviewIndex, type OverviewIndex } from '../layout/overview-index.js';
 import type { Bounds } from '../layout/snapshot.js';
 import {
@@ -107,7 +108,7 @@ interface SummaryPages {
   ): {
     leaderChange: readonly [string, string] | undefined;
     changed: boolean;
-    commit(): void;
+    commit(press?: PressGeometry): void;
   };
 }
 
@@ -204,7 +205,19 @@ export function prepareSummaryPages(
       return {
         leaderChange,
         changed: !!leaderChange || updates.some(({ update }, k) => k >= first && !!update.geometry),
-        commit() {
+        commit(press?: PressGeometry) {
+          if (press && region && (patch || silhouette)) {
+            let displayed = press.regions.get(region);
+            if (!displayed) {
+              displayed = { peak: region.peak!, silhouette: silhouettes[i]!, cells: new Map() };
+              press.regions.set(region, displayed);
+            }
+            for (const cell of patch?.cells ?? []) {
+              if (!displayed.cells.has(cell)) {
+                displayed.cells.set(cell, region.cells[cell]!);
+              }
+            }
+          }
           patch?.commit();
           if (silhouette) {
             silhouettes[i] = silhouette;

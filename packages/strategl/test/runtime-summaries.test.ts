@@ -400,13 +400,44 @@ it('prunes disjoint strips in the adjacent entity tree even when ground fills th
   expect(accesses).toBeLessThan(count * 2);
 });
 
+it('resolves dense overlapping stacks from their adjacent source ranks', () => {
+  const count = 512;
+  const snapshot = structuredClone(
+    packScene(
+      placed(Array.from({ length: 2 * count }, (_, i) => [i % 2 ? 16.5 : 15.25, 11, 1.5, 1])),
+    ),
+  );
+  const index = buildSpatialIndex(snapshot);
+  const target = snapshot.chunks.find((c) => c.nodes.entityIndex.includes(1))!.nodes;
+  const original = target.u;
+  let accesses = 0;
+  Object.defineProperty(target, 'u', {
+    get() {
+      accesses++;
+      return original;
+    },
+  });
+  const orders = orderedPlanChunks(snapshot, index);
+  expect([...orders.values()].map((cuts) => cuts.reduce((n, cut) => n + cut, 0))).toEqual([
+    count - 1,
+    count - 1,
+  ]);
+  expect(accesses).toBeLessThan(count * 4);
+});
+
 it('limits source-order splits to plan runs straddling a conflict', () => {
   function preparePairs(conflict: boolean) {
     const scene = placed(
       Array.from({ length: 256 }, (_, i) => {
         const pair = Math.floor(i / 2);
         const u = i % 2 ? pair % 8 : 16 + (pair % 8);
-        return [i === 1 ? (conflict ? 15 : 14) : u, Math.floor(pair / 8), i === 1 ? 2 : 1, 0];
+        // Rank 1 must land after rank 0 at u=16 and before rank 2 at u=17.
+        return [
+          i === 1 ? (conflict ? 15 : 14) : u,
+          Math.floor(pair / 8),
+          i === 1 ? (conflict ? 3 : 2) : 1,
+          0,
+        ];
       }),
     );
     return prepare({
@@ -480,6 +511,21 @@ it('batches overlapping strips with disjoint rank ranges in either source order'
     ...Array<number>(count).fill(15.25),
     ...Array<number>(count).fill(16.5),
   ]);
+  const unrelated = nodes.slice(0, count).map((node) => ({ ...node, id: 'outside-' + node.id }));
+  const mixed = nodes.slice(0, count).flatMap((node, i) => [node, unrelated[i]!]);
+  const placements = [
+    ...scene.placements,
+    ...unrelated.map(({ id }, i) => ({ ...scene.placements[i]!, entityId: id, u: 20 })),
+  ];
+  for (const order of [
+    [...mixed, ...nodes.slice(count)],
+    [...nodes.slice(count), ...mixed],
+  ]) {
+    const { frame } = prepare({ ...scene, placements, nodes: order });
+    const { volumes } = frame(whole);
+    expect(new Set(volumes.map((row) => row.id)).size).toBe(48);
+    expect(volumes.find(({ u }) => u !== 20)!.u).toBe(order[0] === nodes[0] ? 15.25 : 16.5);
+  }
 });
 
 it('batches interleaved regions and keeps culling, decor and patches on their source rows', () => {

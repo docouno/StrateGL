@@ -333,7 +333,6 @@ export function createInteractionControllerWithLifetime(
   options: InteractionControllerOptions,
   isLive: () => boolean,
   isHitCurrent = () => true,
-  waitForFrame = false,
   onStaleHover?: (event: HoverChangeEvent) => void,
 ): {
   controller: InteractionController;
@@ -376,9 +375,6 @@ export function createInteractionControllerWithLifetime(
   validateHover(hoveredId);
 
   let index = buildTargetIndex(options.snapshot);
-  if (waitForFrame) {
-    index.view = null;
-  }
   let generation = 0;
   let restoreId: string | null = null;
   let prepared: PreparedInteraction | undefined;

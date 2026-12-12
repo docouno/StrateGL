@@ -21,23 +21,57 @@ function rankAt(chunk: Chunk, row: number, nodes: number) {
     : nodes + chunk.landmarks.entityIndex[row - count]!;
 }
 
-// Ground can fill a neighboring chunk even when all of its objects are far
-// from the protruding footprint. Search the local entity tree and stop at
-// the first actual overlap. Its outward-rounded boxes are only a broad phase.
-function overlaps(
+// A neighboring chunk may contain only ground at the query point. Resolve
+// the exact competing rows through the existing spatial index.
+function visitOverlaps(
   tree: DecodedSpatialIndex,
   ci: number,
   chunk: Chunk,
-  u: number,
-  v: number,
-  spanU: number,
-  spanV: number,
-): boolean {
+  box: { u: number; v: number; spanU: number; spanV: number; rank: number },
+  nodes: number,
+  sorted: boolean,
+  match: (row: number) => void,
+): void {
+  const { u, v, spanU, spanV, rank } = box;
   const offset = tree.chunkEntityNodeOffsets[ci]!;
   const base = tree.chunkEntityLevelOffsets[ci]!;
   const top = tree.chunkEntityLevelOffsets[ci + 1]! - 1;
   const { entityTreeLevels: levels, entityTreeBoxes: boxes, entityTreeIndices: indices } = tree;
-  function visit(level: number, start: number): boolean {
+  function intersects(child: number): boolean {
+    const n = chunk.nodes.entityIndex.length;
+    const rows = child < n ? chunk.nodes : chunk.landmarks;
+    const row = child < n ? child : child - n;
+    const du = rows.u[row]! - u;
+    const dv = rows.v[row]! - v;
+    return du < spanU && dv < spanV && du > -rows.spanU[row]! && dv > -rows.spanV[row]!;
+  }
+  // In a dense stack the adjacent ranks alone can prove both constraints.
+  // All earlier rows precede the predecessor, all later rows follow the
+  // successor. Fall back to the spatial query when either row is unrelated.
+  function adjacentRanks(): boolean {
+    let low = 0;
+    const count = rowCount(chunk);
+    let high = count;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (rankAt(chunk, mid, nodes) < rank) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    if ((low > 0 && !intersects(low - 1)) || (low < count && !intersects(low))) {
+      return false;
+    }
+    if (low) {
+      match(low - 1);
+    }
+    if (low < count) {
+      match(low);
+    }
+    return true;
+  }
+  function visit(level: number, start: number): void {
     const end = Math.min(start + SPATIAL_NODE_SIZE, levels[level]!);
     for (let node = start; node < end; node++) {
       const i = (offset + node) * 6;
@@ -51,27 +85,25 @@ function overlaps(
       }
       const child = indices[offset + node]!;
       if (level > base) {
-        if (visit(level - 1, child)) {
-          return true;
+        if (level === top && sorted && adjacentRanks()) {
+          return;
         }
-      } else {
-        const n = chunk.nodes.entityIndex.length;
-        const rows = child < n ? chunk.nodes : chunk.landmarks;
-        const row = child < n ? child : child - n;
-        if (rows.u[row]! - u > -rows.spanU[row]! && rows.v[row]! - v > -rows.spanV[row]!) {
-          return true;
-        }
+        visit(level - 1, child);
+      } else if (intersects(child)) {
+        match(child);
       }
     }
-    return false;
   }
-  return top >= base && visit(top, top === base ? 0 : levels[top - 1]!);
+  if (top >= base) {
+    visit(top, top === base ? 0 : levels[top - 1]!);
+  }
 }
 
 /**
- * Each cross-chunk overlap has a protruding object. Split the neighbor at
- * that object's rank and the source after the neighbor's preceding rank.
- * This orders every competitor without cutting consecutive ranks apart.
+ * Each cross-chunk overlap has a protruding object. For every later row
+ * record the greatest source rank it must follow. Cut a run only when its
+ * first rank no longer satisfies that bound. The cuts cost at most one
+ * marker per row, regardless of how many objects cover the same point.
  */
 export function orderedPlanChunks(
   snapshot: SceneSnapshot,
@@ -122,45 +154,25 @@ export function orderedPlanChunks(
     }
     orders.set(ci, cuts);
   }
-  // Keep one marker per possible row boundary, even when many protrusions
-  // or neighboring chunks require the same cut.
-  function split(ci: number, rank: number): number {
+  const lowerBounds = new Map<number, Uint32Array>();
+  let inOrder = !unsorted.size;
+  function follow(ci: number, row: number, previous: number) {
     if (unsorted.has(ci)) {
-      // The neighbor already emits consecutive runs. The protrusion just
-      // needs to start its own run of consecutive ranks.
-      return rank;
+      return;
     }
     const chunk = snapshot.chunks[ci]!;
-    const count = rowCount(chunk);
-    if (!orders.has(ci)) {
-      orders.set(ci, whole);
+    if (previous < rankAt(chunk, 0, nodes)) {
+      return;
     }
-    if (rank <= rankAt(chunk, 0, nodes)) {
-      return 0;
+    let bounds = lowerBounds.get(ci);
+    if (!bounds) {
+      bounds = new Uint32Array(rowCount(chunk));
+      lowerBounds.set(ci, bounds);
     }
-    const last = rankAt(chunk, count - 1, nodes);
-    if (rank > last) {
-      return last + 1;
-    }
-    let low = 1;
-    let high = count - 1;
-    while (low < high) {
-      const mid = Math.floor((low + high) / 2);
-      if (rankAt(chunk, mid, nodes) < rank) {
-        low = mid + 1;
-      } else {
-        high = mid;
-      }
-    }
-    let cuts = orders.get(ci)!;
-    if (cuts === whole) {
-      cuts = new Uint8Array(count);
-      orders.set(ci, cuts);
-    }
-    cuts[low] = 1;
-    return rankAt(chunk, low - 1, nodes) + 1;
+    bounds[row] = Math.max(bounds[row]!, previous + 1);
   }
   const tree = decodeSpatialIndex(index);
+  const box = { u: 0, v: 0, spanU: 0, spanV: 0, rank: 0 };
   const options = { out: [] as number[] };
   const query = {
     mode: 'plan' as const,
@@ -175,16 +187,10 @@ export function orderedPlanChunks(
     const ov = chunk.origin[1]!;
     const width = boundary(snapshot.origin.u, chunk.cellU + 1) - ou;
     const depth = boundary(snapshot.origin.v, chunk.cellV + 1) - ov;
-    let previous = -1;
-    let runStart = 0;
+    let ordinal = 0;
     for (const kind of KINDS) {
       const rows = chunk[kind];
-      for (let i = 0; i < rows.entityIndex.length; i++) {
-        const rank = rows.entityIndex[i]! + (kind === 'nodes' ? 0 : nodes);
-        if (rank !== previous + 1) {
-          runStart = rank;
-        }
-        previous = rank;
+      for (let i = 0; i < rows.entityIndex.length; i++, ordinal++) {
         const u = rows.u[i]!;
         const v = rows.v[i]!;
         const spanU = rows.spanU[i]!;
@@ -192,6 +198,10 @@ export function orderedPlanChunks(
         if (u >= 0 && v >= 0 && u + spanU <= width && v + spanV <= depth) {
           continue;
         }
+        const rank = rankAt(chunk, ordinal, nodes);
+        box.rank = rank;
+        box.spanU = spanU;
+        box.spanV = spanV;
         query.centerU = ou + (u + spanU / 2);
         query.centerV = ov + (v + spanV / 2);
         query.widthCss = spanU;
@@ -201,15 +211,45 @@ export function orderedPlanChunks(
             continue;
           }
           const target = snapshot.chunks[other]!;
-          const localU = ou - target.origin[0]! + u;
-          const localV = ov - target.origin[1]! + v;
-          if (overlaps(tree, other, target, localU, localV, spanU, spanV)) {
-            const after = split(other, rank);
-            split(ci, Math.min(after, runStart));
-          }
+          box.u = ou - target.origin[0]! + u;
+          box.v = ov - target.origin[1]! + v;
+          visitOverlaps(tree, other, target, box, nodes, !unsorted.has(other), (row) => {
+            if (!orders.has(ci)) {
+              orders.set(ci, whole);
+            }
+            if (!orders.has(other)) {
+              orders.set(other, whole);
+            }
+            const rival = rankAt(target, row, nodes);
+            const first = rank < rival;
+            if (first ? ci > other : ci < other) {
+              inOrder = false;
+            }
+            if (first) {
+              follow(other, row, rank);
+            } else {
+              follow(ci, ordinal, rival);
+            }
+          });
         }
       }
     }
   });
+  if (inOrder) {
+    orders.clear();
+    return orders;
+  }
+  for (const [ci, bounds] of lowerBounds) {
+    const chunk = snapshot.chunks[ci]!;
+    const cuts = new Uint8Array(bounds.length);
+    let first = rankAt(chunk, 0, nodes);
+    for (let row = 1; row < bounds.length; row++) {
+      if (first < bounds[row]!) {
+        cuts[row] = 1;
+        first = rankAt(chunk, row, nodes);
+      }
+    }
+    orders.set(ci, cuts);
+  }
   return orders;
 }

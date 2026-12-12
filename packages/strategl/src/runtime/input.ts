@@ -15,6 +15,11 @@ interface RuntimeInputOptions {
   canPick(): boolean;
   blocked(xCss: number, yCss: number, candidate: boolean): boolean;
   resolve(xCss: number, yCss: number, needsHit?: (id: string | null) => boolean): PickResult | null;
+  resolvePress(
+    xCss: number,
+    yCss: number,
+    needsHit: (id: string | null) => boolean,
+  ): PickResult | null;
   resolveCandidate(
     xCss: number,
     yCss: number,
@@ -27,7 +32,6 @@ interface Press {
   readonly generation: number;
   readonly kind: PickResult['kind'];
   readonly changed: (id: string | null) => boolean;
-  pending?: number[];
 }
 
 interface Tap {
@@ -40,6 +44,7 @@ interface Tap {
 type Hover = PickResult | null | undefined;
 
 interface RuntimeInput {
+  readonly trackingPress: boolean;
   readonly hoverPending: boolean;
   retryHover(id: string | null): void;
   prepareHover(candidate: CameraView, detail: AssemblyDetail, visibilityChanged: boolean): Hover;
@@ -73,6 +78,7 @@ export function attachRuntimeInput(
   let pointerKnown = false;
   let pointerX = 0;
   let pointerY = 0;
+  let hoverDeferred = false;
   let proposed: string | null | undefined;
 
   function surfaceOwnsPoint(x: number, y: number): boolean {
@@ -151,6 +157,7 @@ export function attachRuntimeInput(
     if (disposed || !pointerKnown || !options.view()) {
       return;
     }
+    hoverDeferred = false;
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
       publishHover(null);
     } else if (options.canPick()) {
@@ -158,6 +165,10 @@ export function attachRuntimeInput(
       if (hit) {
         publishHover(hit);
       }
+    } else {
+      // The surface can return to its original size before the next frame.
+      // Keep the last proposal so a stable controlled hit stays silent.
+      hoverDeferred = true;
     }
   }
 
@@ -172,33 +183,12 @@ export function attachRuntimeInput(
     return { generation, kind: hit.kind, changed: (next) => next !== id };
   }
 
-  function matchesPress(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean {
-    return allowsPoint(x, y, rect) && options.resolve(local.x, local.y, press.changed) === null;
-  }
-
   function checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean {
-    if (press.generation !== generation) {
-      return false;
-    }
-    if (!options.canResolve()) {
-      if (!allowsPoint(x, y, rect)) {
-        return false;
-      }
-      // Keep client coordinates until the next frame can test the whole path
-      // against its displayed geometry, even if the pointer has been released.
-      (press.pending ??= []).push(x, y);
-      return true;
-    }
-    const pending = press.pending;
-    if (pending) {
-      for (let i = 0; i < pending.length; i += 2) {
-        if (!matchesPress(press, pending[i]!, pending[i + 1]!, rect)) {
-          return false;
-        }
-      }
-      pending.length = 0;
-    }
-    return matchesPress(press, x, y, rect);
+    return (
+      press.generation === generation &&
+      allowsPoint(x, y, rect) &&
+      options.resolvePress(local.x, local.y, press.changed) === null
+    );
   }
 
   function drain(): void {
@@ -253,6 +243,7 @@ export function attachRuntimeInput(
       if (accepted) {
         refreshHover();
       } else {
+        hoverDeferred = false;
         publishHover(null);
       }
     },
@@ -263,8 +254,11 @@ export function attachRuntimeInput(
   });
 
   return {
+    get trackingPress() {
+      return navigation.trackingPress;
+    },
     get hoverPending() {
-      return pointerKnown && proposed === undefined;
+      return pointerKnown && (hoverDeferred || proposed === undefined);
     },
     retryHover(id) {
       // An earlier callback invalidated the frame before the host received
@@ -286,6 +280,7 @@ export function attachRuntimeInput(
       return options.resolveCandidate(local.x, local.y, detail, needsHit) ?? undefined;
     },
     commit(hover: Hover): void {
+      hoverDeferred = false;
       if (hover !== undefined) {
         proposed = targetId(hover);
       }

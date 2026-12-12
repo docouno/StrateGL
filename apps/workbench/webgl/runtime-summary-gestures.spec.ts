@@ -85,10 +85,11 @@ test('crossing a peak boundary and returning inside the tap radius cancels the g
 
 for (const { center, region, released } of [
   { center: 'n0', region: 'A', released: true },
+  { center: 'n12', region: 'B', released: true },
   { center: 'n12', region: 'B', released: false },
 ]) {
   for (const distance of [1, 3]) {
-    test(`rechecks a ${released ? 'released' : 'held'} press after ${distance}px of deferred movement`, async ({
+    test(`checks ${distance}px of travel on ${center} before zoom with the button ${released ? 'released' : 'held'}`, async ({
       page,
     }) => {
       await summaryPage(page, { center });
@@ -113,6 +114,11 @@ for (const { center, region, released } of [
       if (released) {
         await page.mouse.up();
       }
+      // Replaying the same trip after zoom would invert both decisions.
+      await page.evaluate(
+        ({ distance, center }) => window.summaryLab.pose(distance === 1 ? 1.5 : 12, center),
+        { distance, center },
+      );
       await resume(page);
       if (!released) {
         await page.mouse.up();
@@ -123,6 +129,64 @@ for (const { center, region, released } of [
       });
     });
   }
+}
+
+for (const mode of ['plan', 'isometric'] as const) {
+  test(`keeps the displayed ${mode} shape through an edit reverted before redraw`, async ({
+    page,
+  }) => {
+    // The edit replaces the plan peak and lowers the detailed isometric tower.
+    await summaryPage(page, { mode, center: 'n0', pitch: mode === 'plan' ? 5 : 12 });
+    const { x, y } = await page.evaluate(() => window.summaryLab.point('n0', 3.5));
+    await page.mouse.move(x, y);
+    expect(await hover(page)).toBe('n0');
+    await page.mouse.down();
+    await page.evaluate(() => {
+      const { engine, holdFrames } = window.runtimeLab;
+      holdFrames(true);
+      engine.patchAttribute('n0', 'metric', 0);
+    });
+    await page.mouse.move(x + 1, y);
+    await page.mouse.up();
+    expect(await activations(page)).toEqual({ selection: [], background: 0 });
+    await page.evaluate(() => {
+      window.runtimeLab.engine.patchAttribute('n0', 'metric', 1);
+    });
+    await resume(page);
+    expect(await activations(page)).toEqual({ selection: ['n0'], background: 0 });
+  });
+}
+
+for (const pointer of ['free', 'held', 'controlled']) {
+  test(`refreshes a ${pointer} pointer after a transient resize`, async ({ page }) => {
+    const controlled = pointer === 'controlled';
+    await summaryPage(page, { center: 'n0', controlled });
+    await page.mouse.move(320, 210);
+    if (pointer === 'held') {
+      await page.mouse.down();
+    }
+    await page.evaluate(() => {
+      const { host, holdFrames } = window.runtimeLab;
+      holdFrames(true);
+      host.style.width = '642px';
+    });
+    const center = () => page.evaluate(() => window.summaryLab.point('n0').x);
+    await expect.poll(center).toBeCloseTo(321);
+    await page.mouse.move(controlled ? 321 : 324, 210);
+    await page.evaluate(() => {
+      window.runtimeLab.host.style.width = '640px';
+    });
+    await expect.poll(center).toBeCloseTo(320);
+    await resume(page);
+    expect(await hover(page)).toBe(controlled ? null : 'A');
+    expect(
+      await page.evaluate(() => window.summaryLab.events.hover.map((e) => e.next?.id)),
+    ).toEqual(controlled ? ['n0'] : ['n0', 'A']);
+    if (pointer === 'held') {
+      await page.mouse.up();
+      expect(await activations(page)).toEqual({ selection: [], background: 0 });
+    }
+  });
 }
 
 test('uses the held mouse position when a peak shrinks under the pointer', async ({ page }) => {

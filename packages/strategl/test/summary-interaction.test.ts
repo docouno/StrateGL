@@ -138,8 +138,6 @@ it('prunes interleaved strips within one region and across two adjacent regions'
   const { controller, presentation } = createInteractionControllerWithLifetime(
     { snapshot: scene },
     () => true,
-    () => true,
-    true,
   );
   const index = getControllerTargetIndex(controller)!;
   const camera = { mode: 'plan' as const, centerU: 900, centerV: 1.5 };
@@ -222,9 +220,8 @@ function fixture(controlled = false, landmark = false) {
       invalidate,
     },
     () => true,
-    () => true,
-    true,
   );
+  presentation.reset(true);
   const index = getControllerTargetIndex(controller)!;
   function show(next: TargetView | undefined, target?: string) {
     presentation.prepare(next, target ? hit(controller, target) : undefined);

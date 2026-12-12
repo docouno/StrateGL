@@ -212,6 +212,7 @@ export interface SceneIndex {
   readonly primary: Map<string, number>;
   readonly placements: Map<string, PlacedScene['placements'][number]>;
   readonly ports: Map<string, readonly Port[]>;
+  readonly routedOwnerOrigins: Map<string, Point>;
   readonly edgeIndices: Map<string, number>;
 }
 
@@ -286,14 +287,22 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   }
 
   const edgeIndices = indexEdges(scene.edges, owners);
+  const routedOwnerOrigins: SceneIndex['routedOwnerOrigins'] = new Map();
   function checkRouteEnd(id: string, end: EdgeEnd, point: Point | undefined): void {
-    if (end.portId === undefined) {
+    const { entityId, portId } = end;
+    if (portId === undefined) {
       return;
     }
-    const port = owners.get(end.entityId)!.get(end.portId)!;
-    const base = placements.get(end.entityId) ?? scene.fragments[primary.get(end.entityId)!]!;
+    const port = owners.get(entityId)!.get(portId)!;
+    // Keep the checked origin for every route at this owner and for packing its geometry.
+    let base = routedOwnerOrigins.get(entityId);
+    if (!base) {
+      const { u, v } = placements.get(entityId) ?? scene.fragments[primary.get(entityId)!]!;
+      base = { u, v };
+      routedOwnerOrigins.set(entityId, base);
+    }
     if (point?.u !== base.u + port.u || point?.v !== base.v + port.v) {
-      throw new Error(`Route ${id} misses port ${end.entityId}/${end.portId}`);
+      throw new Error(`Route ${id} misses port ${entityId}/${portId}`);
     }
   }
   const routed = new Set<string>();
@@ -319,7 +328,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     }
     corridors.add(c.id);
   });
-  return { parentFirst, primary, placements, ports, edgeIndices };
+  return { parentFirst, primary, placements, ports, routedOwnerOrigins, edgeIndices };
 }
 
 export function verticalExtent(

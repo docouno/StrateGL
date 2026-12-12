@@ -1,4 +1,5 @@
 import { check } from '../guards.js';
+import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { openSnapshot, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -92,6 +93,7 @@ export interface SceneBinding {
     id: string,
     key: string,
     value: Scalar,
+    press?: PressGeometry,
   ): ScenePatch;
   countVisible(
     camera: CameraView,
@@ -229,7 +231,13 @@ export function prepareScene(
         backend.setChunk(id, null);
       }
     },
-    patch(backend: Pick<RenderBackend, 'patchInstances'>, id: string, key: string, value: Scalar) {
+    patch(
+      backend: Pick<RenderBackend, 'patchInstances'>,
+      id: string,
+      key: string,
+      value: Scalar,
+      press?: PressGeometry,
+    ) {
       const target = objectsById.get(id);
       check(target !== undefined, 'Unknown patch target: ' + id);
       checkAttribute(key, value);
@@ -254,8 +262,13 @@ export function prepareScene(
           atlas,
         );
       }
+      // Only a shape change can affect the current ray. A replacement pack
+      // may map different attributes from the pack that is still on screen.
+      if (press && (reshaped.length || press.world !== world) && !press.attributes.has(id)) {
+        press.attributes.set(id, { ...target.record.attributes });
+      }
       const patch = handle.patchAttribute(id, key, value);
-      edit?.commit();
+      edit?.commit(edit.changed ? press : undefined);
       publishInstanceEdits(backend, updates);
       return {
         patch,
