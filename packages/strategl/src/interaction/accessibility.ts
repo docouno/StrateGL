@@ -4,6 +4,7 @@ import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
 import {
   acceptsKeyboardInput,
   awaitingFocus,
+  InteractionSuperseded,
   subscribeAccessibility,
   type InteractionController,
   type InteractionTarget,
@@ -117,9 +118,12 @@ function estimateFallbackScanWork(
   return work;
 }
 
-function validateOptions(options: AccessibilityOptions): void {
-  check(isPlainObject(options), 'Expected accessibility options');
-  const { controller, camera, label, describeTarget, formatAnnouncement } = options;
+function readOptions(
+  controller: InteractionController,
+  camera: AccessibilityOptions['camera'],
+  options: Omit<AccessibilityOptions, 'controller' | 'camera'>,
+) {
+  const { label, describeTarget, formatAnnouncement } = options;
   check(
     Boolean(controller) &&
       typeof controller.getTarget === 'function' &&
@@ -145,6 +149,7 @@ function validateOptions(options: AccessibilityOptions): void {
       (formatAnnouncement === undefined || typeof formatAnnouncement === 'function'),
     'Expected accessibility callbacks to be functions',
   );
+  return { label: label?.trim(), describeTarget, formatAnnouncement };
 }
 
 function defaultDescription(target: FocusTargetInfo): string {
@@ -295,7 +300,17 @@ export function attachAccessibility(
   surface: Surface,
   options: AccessibilityOptions,
 ): AccessibilityHandle {
-  validateOptions(options);
+  check(isPlainObject(options), 'Expected accessibility options');
+  return attachControllerAccessibility(surface, options.controller, options.camera, options);
+}
+
+export function attachControllerAccessibility(
+  surface: Surface,
+  controller: InteractionController,
+  camera: AccessibilityOptions['camera'],
+  options: Omit<AccessibilityOptions, 'controller' | 'camera'> = {},
+): AccessibilityHandle {
+  const { label, describeTarget, formatAnnouncement } = readOptions(controller, camera, options);
   check(
     surface !== null &&
       typeof surface === 'object' &&
@@ -313,15 +328,13 @@ export function attachAccessibility(
   check(surface instanceof view.HTMLElement, 'Expected an HTML element surface');
   check(!activeSurfaces.has(surface), 'Accessibility is already attached to this surface');
 
-  const { controller, camera, describeTarget, formatAnnouncement } = options;
   const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
   const displayName = (target: FocusTargetInfo): string => {
-    const label = describeTarget?.(target);
-    return label?.trim() ? label : defaultDescription(target);
+    const name = describeTarget?.call(options, target);
+    return name?.trim() ? name : defaultDescription(target);
   };
   const hostLabel = surface.getAttribute('aria-label')?.trim();
   const hostLabelledBy = surface.getAttribute('aria-labelledby');
-  const label = options.label?.trim();
 
   const root = doc.createElement('div');
   root.setAttribute('data-strategl-a11y', 'root');
@@ -394,7 +407,7 @@ export function attachAccessibility(
     unsubscribe = unsub;
     refresh(false);
     surface.addEventListener('keydown', resetKeyIntent, { ...listenerOptions, capture: true });
-    surface.addEventListener('keydown', keydown, listenerOptions);
+    surface.addEventListener('keydown', dispatchKey, listenerOptions);
     surface.addEventListener('blur', resetIntent, listenerOptions);
     surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
   } catch (error) {
@@ -426,29 +439,61 @@ export function attachAccessibility(
     return region;
   }
 
-  function targetIndexFor(expectedSnapshot: TargetCatalog): TargetIndex {
-    const live = getControllerTargetIndex(controller);
-    if (live !== null && live.snapshot === expectedSnapshot) {
+  function targetIndexFor(live: TargetIndex | null): TargetIndex {
+    if (live !== null) {
       return live;
     }
-    if (fallbackIndex === undefined || fallbackIndex.snapshot !== expectedSnapshot) {
-      fallbackIndex = buildTargetIndex(controller.snapshot);
+    const source = controller.snapshot;
+    if (fallbackIndex?.snapshot === source) {
+      return fallbackIndex;
     }
-    return fallbackIndex;
+    const next = buildTargetIndex(source);
+    if (!disposed && source === snapshot) {
+      fallbackIndex = next;
+    }
+    return next;
   }
 
-  function table(): FocusTraversal {
-    // A listener can install another scene and put the original snapshot
-    // back before the next refresh. Traversal belongs to a specific index.
-    const currentSnapshot = getControllerTargetIndex(controller)?.snapshot ?? controller.snapshot;
-    if (
-      currentSnapshot !== snapshot ||
-      getControllerTargetIndex(controller) !== index ||
-      index?.view !== targets
-    ) {
-      return buildFocusTraversal(targetIndexFor(currentSnapshot));
+  function ownsView(
+    owner: TargetIndex | null,
+    source: TargetCatalog | undefined,
+    shown: TargetIndex['view'],
+  ): boolean {
+    return (
+      !disposed &&
+      getControllerTargetIndex(controller) === owner &&
+      owner?.view === shown &&
+      (owner?.snapshot ?? controller.snapshot) === source
+    );
+  }
+
+  function table(owner: TargetIndex | null): FocusTraversal | undefined {
+    const shown = owner?.view;
+    const current = targetIndexFor(owner);
+    if (traversal && current === (index ?? fallbackIndex) && shown === targets) {
+      return traversal;
     }
-    return (traversal ??= buildFocusTraversal(targetIndexFor(currentSnapshot)));
+    // Building the table reads borrowed records. Their getters can replace
+    // the scene before we cache the result, even with the same snapshot.
+    const next = buildFocusTraversal(current);
+    if (!ownsView(owner, current.snapshot, shown)) {
+      return undefined;
+    }
+    if (current === (index ?? fallbackIndex) && shown === targets) {
+      traversal = next;
+    }
+    return next;
+  }
+
+  function readTarget(targetId: string): InteractionTarget | null {
+    try {
+      return controller.getTarget(targetId);
+    } catch (error) {
+      if (error instanceof InteractionSuperseded) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   function resolveTargetInfo(
@@ -456,8 +501,8 @@ export function attachAccessibility(
     selected: boolean,
     resolvedTarget?: InteractionTarget,
   ): FocusTargetInfo | null {
-    const currentSnapshot = getControllerTargetIndex(controller)?.snapshot ?? controller.snapshot;
     const currentIndex = getControllerTargetIndex(controller);
+    const currentSnapshot = currentIndex?.snapshot ?? controller.snapshot;
     const currentView = currentIndex?.view;
     if (!isPresented(currentView, targetId)) {
       return null;
@@ -472,11 +517,11 @@ export function attachAccessibility(
         return traversal.info(targetId, selected);
       }
     }
-    const target = resolvedTarget ?? controller.getTarget(targetId);
-    if (target === null) {
+    const target = resolvedTarget ?? readTarget(targetId);
+    if (target === null || !ownsView(currentIndex, currentSnapshot, currentView)) {
       return null;
     }
-    const targetIndex = targetIndexFor(currentSnapshot);
+    const targetIndex = targetIndexFor(currentIndex);
     if (currentSnapshot === snapshot && currentView === undefined) {
       const totalTargets =
         targetIndex.containerCount + targetIndex.nodeCount + currentSnapshot.landmarks.length;
@@ -484,7 +529,7 @@ export function attachAccessibility(
         Math.max(LAZY_SCAN_ENTITY_LIMIT, totalTargets * LAZY_SCAN_BUILD_FACTOR) - fallbackScanWork;
       const callWork = estimateFallbackScanWork(targetIndex, target, remainingBudget);
       if (callWork >= remainingBudget) {
-        return table().info(targetId, selected);
+        return table(currentIndex)?.info(targetId, selected) ?? null;
       }
       fallbackScanWork += callWork;
     }
@@ -499,7 +544,7 @@ export function attachAccessibility(
     // Default node/landmark select announcements never read hierarchy counts or sibling positions,
     // so skip focusTargetInfo() scanning on pointer-only clicks when no custom formatter is supplied.
     if (!hasCustomFormatter && currentView === undefined) {
-      const target = controller.getTarget(targetId);
+      const target = readTarget(targetId);
       if (target === null) {
         return null;
       }
@@ -539,7 +584,9 @@ export function attachAccessibility(
     if (disposed || !surface.matches(':focus')) {
       return '';
     }
-    return formatAnnouncement ? formatAnnouncement(event) : defaultAnnouncement(event, displayName);
+    return formatAnnouncement
+      ? formatAnnouncement.call(options, event)
+      : defaultAnnouncement(event, displayName);
   }
 
   function publishLive(message: string): void {
@@ -547,14 +594,6 @@ export function attachAccessibility(
       lives[1 - nextLiveSlot]!.textContent = '';
       lives[nextLiveSlot].textContent = message;
       nextLiveSlot = nextLiveSlot === 0 ? 1 : 0;
-    }
-  }
-
-  function announce(event: FocusAnnouncementEvent): void {
-    const owner = revision;
-    const message = formatEvent(event);
-    if (revision === owner) {
-      publishLive(message);
     }
   }
 
@@ -641,10 +680,7 @@ export function attachAccessibility(
   // Host callbacks can synchronously replace the scene or change the interaction.
   function stillCurrent(focus: string | null, selected: readonly string[]): boolean {
     return (
-      !disposed &&
-      (getControllerTargetIndex(controller)?.snapshot ?? controller.snapshot) === snapshot &&
-      getControllerTargetIndex(controller) === index &&
-      index?.view === targets &&
+      ownsView(index, snapshot, targets) &&
       controller.focusedId === focus &&
       sameSelection(controller.selection, selected)
     );
@@ -730,6 +766,9 @@ export function attachAccessibility(
     let name = '';
     let descriptionFailure: { error: unknown } | undefined;
     if (target) {
+      if (describeTarget && (owner !== revision || !stillCurrent(nextFocus, nextSelection))) {
+        return;
+      }
       try {
         name = displayName(target);
       } catch (error) {
@@ -800,7 +839,7 @@ export function attachAccessibility(
     const announceFocus = focusUpdated || retry?.focus === true;
     const event = selectionEvent ?? retry?.selection ?? null;
     const messages: string[] = [];
-    if (announceFocus) {
+    if (announceFocus && owner === revision && stillCurrent(nextFocus, nextSelection)) {
       const msg = formatEvent(target ? { type: 'focus', target } : { type: 'focus-cleared' });
       if (msg.length > 0) {
         messages.push(msg);
@@ -837,25 +876,55 @@ export function attachAccessibility(
     }
   }
 
-  function moveFocus(next: string | null): void {
-    if (next === null) {
-      announce({ type: 'empty' });
-    } else {
-      controller.setFocus(next, 'keyboard');
+  function dispatchKey(event: KeyboardEvent): void {
+    try {
+      keydown(event);
+    } catch (error) {
+      // The final controller commit can itself read a borrowed record.
+      // Ignore only a superseded command, never ordinary callback failures.
+      if (!(error instanceof InteractionSuperseded)) {
+        throw error;
+      }
     }
   }
 
   function keydown(event: KeyboardEvent): void {
+    const owner = getControllerTargetIndex(controller);
+    const shown = owner?.view;
     if (
       !acceptsSurfaceKey(event, surface, view) ||
       !acceptsKeyboardInput(controller) ||
-      getControllerTargetIndex(controller)?.view === null
+      shown === null
     ) {
       return;
     }
+    const source = owner?.snapshot ?? controller.snapshot;
     const { key, shiftKey, ctrlKey, altKey, metaKey, repeat } = event;
     const unmodified = !shiftKey && !ctrlKey && !altKey && !metaKey;
     const currentFocus = controller.focusedId;
+
+    function current(): boolean {
+      return (
+        ownsView(owner, source, shown) &&
+        acceptsKeyboardInput(controller) &&
+        controller.focusedId === currentFocus
+      );
+    }
+
+    function moveFocus(next: string | null | undefined): void {
+      if (next === undefined || !current()) {
+        return;
+      }
+      if (next === null) {
+        const message = formatEvent({ type: 'empty' });
+        if (current()) {
+          publishLive(message);
+        }
+      } else {
+        controller.setFocus(next, 'keyboard');
+      }
+    }
+
     switch (key) {
       case 'ArrowLeft':
       case 'ArrowRight':
@@ -863,21 +932,21 @@ export function attachAccessibility(
       case 'ArrowDown':
         if (shiftKey && !ctrlKey && !altKey && !metaKey) {
           event.preventDefault();
-          moveFocus(table().byDirection(currentFocus, key, camera));
+          moveFocus(table(owner)?.byDirection(currentFocus, key, camera));
         }
         break;
       case '[':
       case ']':
         if (!metaKey && (!ctrlKey || altKey)) {
           event.preventDefault();
-          moveFocus(table().byOrder(currentFocus, key));
+          moveFocus(table(owner)?.byOrder(currentFocus, key));
         }
         break;
       case 'Home':
       case 'End':
         if (unmodified) {
           event.preventDefault();
-          moveFocus(table().byOrder(currentFocus, key));
+          moveFocus(table(owner)?.byOrder(currentFocus, key));
         }
         break;
       case 'Enter':
@@ -891,6 +960,9 @@ export function attachAccessibility(
               liveSelection === selection
                 ? selectedIds.has(currentFocus)
                 : liveSelection.includes(currentFocus);
+            if (!current()) {
+              return;
+            }
             if (!toggle) {
               const soleSelected =
                 isSelected &&
@@ -914,7 +986,7 @@ export function attachAccessibility(
         const clearFocus = currentFocus !== null || awaitingFocus(controller);
         if (unmodified && (clearFocus || controller.selection.length > 0)) {
           event.preventDefault();
-          if (!repeat) {
+          if (!repeat && current()) {
             if (clearFocus) {
               controller.setFocus(null, 'keyboard');
             } else {

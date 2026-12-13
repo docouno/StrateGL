@@ -59,7 +59,9 @@ Use [the spatial index](picking-and-focus.md) to query visible chunks and pick s
 
 ## Caching a completed graph
 
-A [progressive graph installation](engine.md#opening-an-in-memory-graph) can reuse its complete geometry, summary hierarchy and matching indices. Supply `onSnapshot(snapshot)` on the graph source to receive a private, structured-cloneable `GraphSnapshot` after a successful `ready` frame. The engine copies the result in scheduled slices and stops on replacement, revocation or disposal. Keep that copy under the same authorization as the input. Supply it as `initialSnapshot` along with the entire current input and version to reuse it. The engine copies the snapshot on receipt. The host can transfer or discard its own buffers independently.
+A [progressive graph installation](engine.md#opening-an-in-memory-graph) can reuse its complete geometry, summary hierarchy and matching indices. Supply `onSnapshot(snapshot)` on the graph source to receive a private, structured-cloneable `GraphSnapshot` after a successful `ready` frame. The engine copies the result in scheduled slices and stops on replacement, revocation or disposal. Keep that copy under the same authorization as the input.
+
+To reuse the snapshot, supply it as `initialSnapshot` along with the entire current input and version. The engine copies the snapshot synchronously and stops reading if the installation is cancelled, replaced or revoked during capture. The host can transfer or discard its own buffers as soon as `mount` or `setGraph` returns.
 
 The only accepted graph format is `strategl.graph.1`. Its five version fields must match the new installation. A fingerprint covers the complete ordered input, normalized layout options and declarative world pack. A checksum binds that fingerprint and version to the result, including index metadata, typed bytes and shared references to typed views and their backing buffers. Keep those references intact with `structuredClone`. Two fragments can have identical local coverage runs at different world positions.
 

@@ -10,10 +10,12 @@ import {
   local,
   positiveEnd,
   readSlice,
+  type AxisRange,
 } from './grid.js';
 import type { EdgeEnd, PlacedScene } from './model.js';
 import { packPathSpans, pathParameter, preparePath, type PathSegment } from './path.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
+import { stableSort } from './summary-sort.js';
 import {
   SNAPSHOT_VERSION,
   type Bounds,
@@ -29,6 +31,7 @@ import {
   forEachRow,
   indexScene,
   isDistinctSpan,
+  ReadBudget,
   readFootprint,
   uint32,
   verticalExtent,
@@ -108,15 +111,20 @@ export function* packSceneSteps(
   }
 
   const { fragments, edges } = index;
+  const budget = new ReadBudget();
 
   // Check all ranges and path ordinals before a large ground or path expands into cells.
-  const ground = fragments.map((f) => {
+  const ground: { us: AxisRange; vs: AxisRange }[] = [];
+  for (const f of fragments) {
+    if (budget.spent()) {
+      yield;
+    }
     const us = groundAxisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
     const vs = groundAxisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
     // A ground rectangle needs one distinct output chunk per covered cell.
     uint32((us.last - us.first + 1) * (vs.last - vs.first + 1), 'ground chunk count');
-    return { us, vs };
-  });
+    ground.push({ us, vs });
+  }
   function checkRouteEnd(id: string, end: EdgeEnd, u: number, v: number): void {
     const { entityId, portId } = end;
     if (portId === undefined) {
@@ -219,15 +227,24 @@ export function* packSceneSteps(
     }
   }
 
-  checkChunkCount((add) => {
+  yield* checkChunkCount(function* (add) {
     for (const c of drafts) {
+      if (budget.spent()) {
+        yield;
+      }
       add(c.cellU, c.cellU + 1, c.cellV, c.cellV + 1);
     }
     for (const { us, vs } of ground) {
+      if (budget.spent()) {
+        yield;
+      }
       add(us.first, us.last + 1, vs.first, vs.last + 1);
     }
     for (const path of paths) {
       for (const { horizontal, range, fixedCell } of path.segments) {
+        if (budget.spent()) {
+          yield;
+        }
         if (horizontal) {
           add(range.first, range.last + 1, fixedCell, fixedCell + 1);
         } else {
@@ -272,6 +289,9 @@ export function* packSceneSteps(
       }
     }
     for (const port of f.ports) {
+      if (budget.spent()) {
+        yield;
+      }
       const owner = chunkAt(us.first, vs.first);
       include(owner.bounds, f.u + port.u, f.v + port.v, port.z);
       include(f.bounds, f.u + port.u, f.v + port.v, port.z);
@@ -279,7 +299,11 @@ export function* packSceneSteps(
   }
 
   // Merge children after their own contents and descendants have contributed.
-  for (const id of index.parentFirst.reverse()) {
+  for (let i = index.parentFirst.length - 1; i >= 0; i--) {
+    if (budget.spent()) {
+      yield;
+    }
+    const id = index.parentFirst[i]!;
     const f = fragments[index.primary.get(id)!]!;
     if (f.spatialHostId !== id) {
       union(fragments[index.primary.get(f.spatialHostId)!]!.bounds, f.bounds);
@@ -320,11 +344,12 @@ export function* packSceneSteps(
   }
 
   // Keep shared empty tables local to the snapshot that transfers their buffers.
-  const emptyObjects = objectColumns([]);
-  const emptyGround = groundColumns([]);
-  const emptySections = sectionColumns([]);
+  const emptyObjects = yield* objectColumns([]);
+  const emptyGround = yield* groundColumns([]);
+  const emptySections = yield* sectionColumns([]);
   const chunks: Chunk[] = [];
-  for (const c of drafts.sort((a, b) => a.cellU - b.cellU || a.cellV - b.cellV)) {
+  const ordered = yield* stableSort(drafts, (a, b) => a.cellU - b.cellU || a.cellV - b.cellV);
+  for (const c of ordered) {
     if (!(chunks.length % 64)) {
       yield;
     }
@@ -335,11 +360,11 @@ export function* packSceneSteps(
       bounds: c.bounds,
       geometryRevision,
       attributeRevision: 0,
-      nodes: c.nodes.length ? objectColumns(c.nodes) : emptyObjects,
-      landmarks: c.landmarks.length ? objectColumns(c.landmarks) : emptyObjects,
-      ground: c.ground.length ? groundColumns(c.ground) : emptyGround,
-      corridors: c.corridors.length ? sectionColumns(c.corridors) : emptySections,
-      edges: c.edges.length ? sectionColumns(c.edges) : emptySections,
+      nodes: c.nodes.length ? yield* objectColumns(c.nodes, budget) : emptyObjects,
+      landmarks: c.landmarks.length ? yield* objectColumns(c.landmarks, budget) : emptyObjects,
+      ground: c.ground.length ? yield* groundColumns(c.ground, budget) : emptyGround,
+      corridors: c.corridors.length ? yield* sectionColumns(c.corridors, budget) : emptySections,
+      edges: c.edges.length ? yield* sectionColumns(c.edges, budget) : emptySections,
     });
   }
   return {

@@ -12,7 +12,7 @@ import { validateSpatialIndex } from '../layout/spatial-index.js';
 import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
 import { checkGridBox } from '../layout/summary-grid.js';
 import { SUMMARY_TILE_CAPACITY, SUMMARY_TILE_SIZE } from '../layout/summary-tree.js';
-import { checkPort } from '../layout/validation.js';
+import { checkPort, ReadBudget } from '../layout/validation.js';
 import { validateSnapshotSteps, type ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { Prisms } from '../world/prisms.js';
 import type { WorldPack } from '../world/types.js';
@@ -20,24 +20,37 @@ import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './delive
 import { measureHeights, objectAt, type Heights } from './heights.js';
 import { validateGrid } from './validate-grid.js';
 
-function sameAttributes(
+function* sameAttributes(
   a: PackedNode['attributes'] | undefined,
   b: Attributes | undefined,
-): boolean {
-  if (a === b) {
-    return true;
-  }
+  budget: ReadBudget,
+): Generator<void, boolean> {
   if (!isPlainObject(a)) {
     return false;
   }
   const keys = Object.keys(a);
-  return (
-    keys.length === (b ? Object.keys(b).length : 0) &&
-    keys.every((key) => b !== undefined && Object.hasOwn(b, key) && a[key] === b[key])
-  );
+  if (!b) {
+    return keys.length === 0;
+  }
+  if (keys.length !== Object.keys(b).length) {
+    return false;
+  }
+  for (const key of keys) {
+    if (budget.spent()) {
+      yield;
+    }
+    if (!Object.hasOwn(b, key) || a[key] !== b[key]) {
+      return false;
+    }
+  }
+  return true;
 }
 
-function samePorts(a: readonly Port[] | undefined, b: readonly Port[] | undefined): boolean {
+function* samePorts(
+  a: readonly Port[] | undefined,
+  b: readonly Port[] | undefined,
+  budget: ReadBudget,
+): Generator<void, boolean> {
   if (a === undefined || !Array.isArray(a) || a.length !== (b?.length ?? 0)) {
     return false;
   }
@@ -45,6 +58,9 @@ function samePorts(a: readonly Port[] | undefined, b: readonly Port[] | undefine
     return true;
   }
   for (let i = 0; i < a.length; i++) {
+    if (budget.spent()) {
+      yield;
+    }
     const port: unknown = a[i];
     const expected = b![i]!;
     if (
@@ -61,7 +77,12 @@ function samePorts(a: readonly Port[] | undefined, b: readonly Port[] | undefine
   return true;
 }
 
-function checkRecord(input: LayoutGraph, rank: number, record: PackedNode | PackedLandmark): void {
+function* checkRecord(
+  input: LayoutGraph,
+  rank: number,
+  record: PackedNode | PackedLandmark,
+  budget: ReadBudget,
+): Generator<void> {
   const { id, containerId, attributes, ports } = objectAt(input, rank);
   const mark = input.landmarks[rank - input.nodes.length];
   check(
@@ -69,8 +90,9 @@ function checkRecord(input: LayoutGraph, rank: number, record: PackedNode | Pack
       record.containerId === containerId &&
       (mark ? 'kind' in record && record.kind === mark.kind : !('kind' in record)) &&
       record.attributes !== undefined &&
-      sameAttributes(record.attributes, attributes) &&
-      samePorts(record.ports, ports),
+      (record.attributes === attributes ||
+        (yield* sameAttributes(record.attributes, attributes, budget))) &&
+      (yield* samePorts(record.ports, ports, budget)),
     'Invalid graph object',
   );
 }
@@ -138,10 +160,11 @@ function* primaryOrder(input: LayoutGraph): Generator<void, LayoutGraph['contain
   return order;
 }
 
-function checkFragment(
+function* checkFragment(
   fragment: PackedFragment,
   container: LayoutGraph['containers'][number],
-): void {
+  budget: ReadBudget,
+): Generator<void> {
   checkGridBox(fragment);
   const { u, v, spanU, spanV, bounds } = fragment;
   check(
@@ -149,7 +172,7 @@ function checkFragment(
       fragment.logicalContainerId === container.id &&
       fragment.spatialHostId === (container.parentId ?? container.id) &&
       fragment.fragmentId === 'p:' + container.id &&
-      samePorts(fragment.ports, container.ports) &&
+      (yield* samePorts(fragment.ports, container.ports, budget)) &&
       spanU >= 3 &&
       spanV >= 3 &&
       Number.isSafeInteger(spanU * spanV) &&
@@ -163,6 +186,9 @@ function checkFragment(
     'Invalid graph fragment',
   );
   for (const port of container.ports ?? []) {
+    if (budget.spent()) {
+      yield;
+    }
     checkPort(port, spanU, spanV, container.id);
     check(port.z <= bounds.maxHeightZ, 'Invalid graph port bound');
   }
@@ -212,6 +238,7 @@ function* validateOverview(
   heights: Heights,
   order: LayoutGraph['containers'],
   layout: LayoutOptions,
+  budget: ReadBudget,
 ): Generator<void, void> {
   const { root, members, peak: record } = delivery;
   const { peak, count } = root;
@@ -234,7 +261,7 @@ function* validateOverview(
       'Invalid overview peak',
     );
     checkPeak(input, heights, peak, peak.fragmentIndex, heights.peakRank);
-    checkRecord(input, peak.rank, record);
+    yield* checkRecord(input, peak.rank, record, budget);
   } else {
     check(peak === null && record === null, 'Unexpected promoted object');
   }
@@ -259,6 +286,7 @@ function* matchSource(
   snapshot: SceneSnapshot,
   input: LayoutGraph,
   order: LayoutGraph['containers'],
+  budget: ReadBudget,
 ): Generator<void, void> {
   check(
     snapshot.geometryRevision === 0 &&
@@ -271,20 +299,17 @@ function* matchSource(
       snapshot.edges.length === input.edges.length,
     'Invalid graph snapshot',
   );
-  let work = 0;
   for (let i = 0; i < order.length; i++) {
-    work += 1 + (order[i]!.ports?.length ?? 0);
-    if (work >= 2048) {
+    if (budget.spent()) {
       yield;
-      work = 0;
     }
     const { id, parentId } = input.containers[i]!;
     const container = snapshot.containers[i]!;
     check(container.id === id && container.parentId === parentId, 'Invalid graph owner');
-    checkFragment(snapshot.fragments[i]!, order[i]!);
+    yield* checkFragment(snapshot.fragments[i]!, order[i]!, budget);
   }
   for (let i = 0; i < input.edges.length; i++) {
-    if (i && !(i % 4096)) {
+    if (budget.spent()) {
       yield;
     }
     const edge = input.edges[i]!;
@@ -297,7 +322,8 @@ function* matchSource(
         row.source.portId === edge.source.portId &&
         row.target.entityId === edge.target.entityId &&
         row.target.portId === edge.target.portId &&
-        sameAttributes(row.metadata, edge.metadata),
+        (row.metadata === edge.metadata ||
+          (yield* sameAttributes(row.metadata, edge.metadata, budget))),
       'Invalid graph edge',
     );
   }
@@ -462,6 +488,7 @@ function* validateHierarchy(
   input: LayoutGraph,
   heights: Heights,
   targets: ValidatedTargetData,
+  budget: ReadBudget,
   overview?: OverviewDelivery,
 ): Generator<void, void> {
   const { model, snapshot } = delivery;
@@ -571,6 +598,9 @@ function* validateHierarchy(
     let previousU = -Infinity;
     let previousV = -Infinity;
     for (const rank of region.rows) {
+      if (budget.spent()) {
+        yield;
+      }
       check(
         Number.isSafeInteger(rank) &&
           rank >= 0 &&
@@ -588,7 +618,7 @@ function* validateHierarchy(
       const chunk = snapshot.chunks[ci]!;
       const table = rank < snapshot.nodes.length ? 'nodes' : 'landmarks';
       const record = snapshot[table][table === 'nodes' ? rank : rank - snapshot.nodes.length]!;
-      checkRecord(input, rank, record);
+      yield* checkRecord(input, rank, record, budget);
       const columns = chunk[table];
       const u = chunk.origin[0]! + columns.u[row]!,
         v = chunk.origin[1]! + columns.v[row]!;
@@ -615,6 +645,9 @@ function* validateHierarchy(
         'Invalid graph placement',
       );
       for (const port of record.ports) {
+        if (budget.spent()) {
+          yield;
+        }
         check(port.z <= bounds.maxHeightZ, 'Invalid graph port bound');
       }
       ranks.set(location(u, v), rank);
@@ -680,7 +713,8 @@ export function* validateDelivery(
   const heights = yield* measureHeights(input, pack);
   const order = yield* primaryOrder(input);
   const root = delivery.phase === 'overview' ? delivery.root : delivery.model.regions[0]!;
-  checkFragment(root.fragment, order[0]!);
+  const budget = new ReadBudget();
+  yield* checkFragment(root.fragment, order[0]!, budget);
   const origin = layout.origin ?? { u: 0, v: 0 };
   check(
     root.kind === 'primary' &&
@@ -699,7 +733,7 @@ export function* validateDelivery(
     'Invalid graph root',
   );
   if (delivery.phase === 'overview') {
-    yield* validateOverview(delivery, input, heights, order, layout);
+    yield* validateOverview(delivery, input, heights, order, layout, budget);
     return;
   }
   const { snapshot, model, index, overviewIndex } = delivery;
@@ -707,10 +741,10 @@ export function* validateDelivery(
     yield* sameRoot(overview.root, root);
   }
   check(snapshot.origin.u === origin.u && snapshot.origin.v === origin.v, 'Invalid graph origin');
-  yield* matchSource(snapshot, input, order);
+  yield* matchSource(snapshot, input, order, budget);
   const { structure, targets } = yield* validateSnapshotSteps(snapshot, true);
   yield* validateSpatialIndex(index, structure);
-  yield* validateHierarchy(delivery, input, heights, targets!, overview);
+  yield* validateHierarchy(delivery, input, heights, targets!, budget, overview);
   yield* validateOverviewIndexSteps(overviewIndex, model.regions, 0);
   return targets!;
 }

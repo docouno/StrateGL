@@ -3,7 +3,7 @@ import { SLOT_PITCH } from './shelves.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
 import type { SummaryPeak, SummaryRegion } from './summary.js';
 import { checkDisjoint, checkGridBox } from './summary-grid.js';
-import { sortSummary } from './summary-sort.js';
+import { stableSort } from './summary-sort.js';
 import { readValidBounds } from './validate-snapshot.js';
 
 export const SUMMARY_TILE_SIZE = 16;
@@ -103,7 +103,7 @@ function* buckets<T>(
     }
     tile.items.push(entry);
   }
-  return yield* sortSummary(occupied, (a, b) => a.tileV - b.tileV || a.tileU - b.tileU);
+  return yield* stableSort(occupied, (a, b) => a.tileV - b.tileV || a.tileU - b.tileU);
 }
 
 function* partition<T>(

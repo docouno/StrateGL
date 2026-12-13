@@ -73,8 +73,8 @@ export default defineConfig({
           );
           code = inject(
             code,
-            'function local(edges: GraphEdges): void {',
-            '$& globalThis.opening.local(edges);',
+            'function local(): void {',
+            '$& globalThis.opening.local(input.edges);',
           );
           code = inject(
             code,

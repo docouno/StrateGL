@@ -13,6 +13,10 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+function visibleDrawer({ drawer }: Settings, failed: boolean) {
+  return failed && drawer === 'assets' ? 'closed' : drawer;
+}
+
 function writeLocation(settings: Settings) {
   history.replaceState(
     history.state,
@@ -117,7 +121,7 @@ export function Workbench() {
       ) {
         return;
       }
-      const drawer = latest.current.drawer;
+      const drawer = visibleDrawer(latest.current, failed);
       if (event.key.toLowerCase() !== 'd' && !(event.key === 'Escape' && drawer !== 'closed')) {
         return;
       }
@@ -217,7 +221,7 @@ export function Workbench() {
       }
     }
   }
-  const drawer = running || (failed && settings.drawer === 'assets') ? 'closed' : settings.drawer;
+  const drawer = visibleDrawer(settings, failed);
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
     <main aria-label="StrateGL Workbench">

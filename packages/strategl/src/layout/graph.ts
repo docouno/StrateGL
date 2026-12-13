@@ -135,11 +135,10 @@ export interface Group extends Box {
 }
 
 /** Child order follows the table even when a parent comes after its children. */
-function* preorder(groups: Map<string, Group>): Generator<void, Group[]> {
+function* preorder(groups: Map<string, Group>, budget: ReadBudget): Generator<void, Group[]> {
   let root: Group | undefined;
-  let visited = 0;
   for (const group of groups.values()) {
-    if (++visited % 2048 === 0) {
+    if (budget.spent()) {
       yield;
     }
     const { parentId } = group.container;
@@ -164,12 +163,15 @@ function* preorder(groups: Map<string, Group>): Generator<void, Group[]> {
   while (pending.length) {
     const group = pending.pop()!;
     order.push(group);
-    if (order.length % 2048 === 0) {
+    if (budget.spent()) {
       yield;
     }
     // Unary wrappers do not count as a branch for the spacing profile.
     const nested = group.nested || group.children.length > 1 || group.members.length > 0;
     for (let i = group.children.length - 1; i >= 0; i--) {
+      if (budget.spent()) {
+        yield;
+      }
       const child = group.children[i]!;
       child.nested = nested;
       pending.push(child);
@@ -248,5 +250,5 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
     owner.members.push(rank);
     owners[rank] = owner;
   }
-  return { order: yield* preorder(groups), owners, containers, spanU, spanV };
+  return { order: yield* preorder(groups, budget), owners, containers, spanU, spanV };
 }

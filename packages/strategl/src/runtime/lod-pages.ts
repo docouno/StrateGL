@@ -34,7 +34,7 @@ interface DetailPage {
   readonly plan: string;
   readonly coarse: string;
   readonly full: string;
-  readonly decor: string;
+  readonly decor: InstancePage['decor'];
 }
 
 export interface LodPages {
@@ -80,11 +80,10 @@ export function createLodPages(
     addDetail(
       chunk: Chunk,
       page: InstancePage,
-      decor: string,
       ordinals: Uint32Array | undefined,
       portTops: Float64Array,
     ): void {
-      const { region, first, end, plan, coarse, full } = page;
+      const { region, first, end, plan, coarse, full, decor } = page;
       check(typeof plan === 'string', 'Expected a disjoint grid page');
       let minU = Infinity;
       let minV = Infinity;
@@ -429,7 +428,13 @@ export function createLodFrame(
           );
         }
         if (level === FULL && intersects(camera, page.bounds, stroke + margin)) {
-          count += submit(page.decor, out);
+          if (typeof page.decor === 'string') {
+            count += submit(page.decor, out);
+          } else {
+            for (const id of page.decor) {
+              count += submit(id, out);
+            }
+          }
         }
       }
     }

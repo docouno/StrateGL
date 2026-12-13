@@ -44,6 +44,7 @@ export interface InstancePage {
   readonly full: string;
   readonly coarse: string;
   readonly plan: string | PlanRun[];
+  readonly decor: string | readonly string[];
   visible: number;
 }
 
@@ -285,7 +286,7 @@ export function prepareInstances(
   }
   for (let start = 0; start < rows.length;) {
     const region = regionByRank?.[rows[start]!.rank] ?? -1;
-    // Keep an object whole even when its contact rings exceed the page budget.
+    // A row with more ports than the limit owns its entire instance page.
     let portCount = rows[start]!.record.ports.length;
     let end = start + 1;
     while (
@@ -357,6 +358,8 @@ export function prepareInstances(
     }
     install(fullPage, false, bounds);
     install(coarsePage, false, bounds);
+    // Separate uploads still share one culling decision and one LOD price.
+    const decor = prefix + ':decor:' + pages.length;
     pages.push({
       first: start,
       end,
@@ -365,6 +368,13 @@ export function prepareInstances(
       full: fullPage.id,
       coarse: coarsePage.id,
       plan,
+      decor:
+        portCount <= PORTS_PER_PAGE
+          ? decor
+          : Array.from(
+              { length: Math.ceil(portCount / PORTS_PER_PAGE) },
+              (_, i) => decor + ':' + i,
+            ),
       visible: 0,
     });
     start = end;

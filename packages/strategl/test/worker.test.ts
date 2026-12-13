@@ -404,6 +404,43 @@ it.each(['factory', 'missing', 'error', 'messageerror', 'protocol', 'timeout', '
   },
 );
 
+it.each(['rejected', 'partial', 'transferred', 'returned', 'copied'])(
+  'resolves a synchronous channel failure after postMessage exits (%s)',
+  async (mode) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const channel = new Channel();
+    const order: string[] = [];
+    channel.terminate.mockImplementation(() => order.push('terminate'));
+    vi.spyOn(channel, 'postMessage').mockImplementation((job, transfer) => {
+      channel.dispatchEvent(new Event('error'));
+      channel.dispatchEvent(new Event('messageerror'));
+      if (mode === 'copied') {
+        structuredClone(job);
+      } else if (mode !== 'rejected') {
+        structuredClone(job, { transfer: mode === 'partial' ? transfer.slice(0, 1) : transfer });
+      }
+      order.push('exit');
+      if (mode !== 'returned' && mode !== 'copied') {
+        throw new Error('Rejected');
+      }
+    });
+    const result = open(channel.factory);
+    channel.emit();
+    const reason = await result.done;
+    channel.dispatchEvent(new Event('error'));
+    result.transport.dispose();
+    expect(order).toEqual(['exit', 'terminate']);
+    if (mode === 'rejected') {
+      expect(reason).toBe('ok');
+      expect(result.events).toEqual(['worker', 'main', 'overview', 'complete']);
+    } else {
+      expect(reason).toMatch(/lost/);
+      expect(result.events).toEqual(['worker', 'failed']);
+    }
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
+
 it.each(['partial', 'error', 'messageerror', 'overview', 'complete'])(
   'never retries a transferred input after %s loss or silence',
   async (mode) => {
@@ -736,9 +773,9 @@ it.each(['release', 'abort'])(
     const host = new AbortController();
     const lifetime = new AbortController();
     const cancel = vi.fn();
-    const release = listenForAbort(host.signal, cancel, lifetime.signal);
+    const subscription = listenForAbort(host.signal, cancel, lifetime.signal);
     if (kind === 'release') {
-      release?.();
+      subscription?.release();
     } else {
       lifetime.abort();
     }
@@ -795,6 +832,58 @@ it('stops local work despite an earlier listener suppressing the abort event', a
   expect(read).not.toHaveBeenCalled();
   expect(result.events).toEqual([]);
 });
+
+it.each(['startup', 'sent'])(
+  'ignores channel events from an earlier abort listener during %s',
+  async (stage) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const host = new AbortController();
+    const standalone = new Channel();
+    const mounted = new Channel();
+    const read = vi.fn();
+    host.signal.addEventListener('abort', () => {
+      for (const channel of [standalone, mounted]) {
+        channel.dispatchEvent(new Event('error'));
+        channel.dispatchEvent(new Event('messageerror'));
+        channel.emit({
+          get format() {
+            read();
+            return PROTOCOL;
+          },
+        });
+      }
+    });
+    const job = open(standalone.factory, { signal: host.signal });
+    const stages: string[] = [];
+    const receive = vi.fn();
+    const opening = new Opening(
+      { input, signal: host.signal },
+      { input, version, signal: host.signal, workerFactory: mounted.factory },
+      Prisms,
+      (state) => stages.push(state.stage),
+      receive,
+      vi.fn(),
+      vi.fn(),
+    );
+    opening.start();
+    if (stage === 'sent') {
+      standalone.emit();
+      mounted.emit();
+      await Promise.all([standalone.sent.promise, mounted.sent.promise]);
+    }
+    const reason = new Error('Stopped by the host');
+    host.abort(reason);
+    await setImmediate();
+    expect(host.signal.reason).toBe(reason);
+    expect(job.events).toEqual(['worker']);
+    expect(stages).toEqual(['loading', 'cancelled']);
+    expect(read).not.toHaveBeenCalled();
+    expect(receive).not.toHaveBeenCalled();
+    expect(standalone.terminate).toHaveBeenCalledOnce();
+    expect(mounted.terminate).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  },
+);
 
 it('rejects a handshake dispatched by an earlier host abort listener', async () => {
   const host = new AbortController();

@@ -1,6 +1,6 @@
 import { check } from '../guards.js';
 import {
-  attachAccessibility,
+  attachControllerAccessibility,
   type AccessibilityHandle,
   type AccessibilityOptions,
 } from '../interaction/accessibility.js';
@@ -212,6 +212,48 @@ function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
   for (const [id, template] of summaryTemplates()) {
     backend.setTemplate(id, template);
   }
+}
+
+// Keep the host signal and input out of the installation's frame callbacks.
+function readGraphAccents(
+  containerAccents: GraphOptions['containerAccents'],
+  graphInput: GraphSource['input'],
+  signal: GraphSource['signal'],
+  checkSource: () => void,
+): ReadonlyMap<string, string> {
+  check(containerAccents !== null, 'Invalid container accents');
+  const accents = new Map<string, string>();
+  function cancelled(): boolean {
+    const aborted = signal?.aborted;
+    checkSource();
+    return !!aborted;
+  }
+  if (containerAccents !== undefined && !cancelled()) {
+    for (const [id, color] of containerAccents) {
+      if (cancelled()) {
+        break;
+      }
+      check(typeof color === 'string', 'Invalid container accent');
+      accents.set(id, color);
+    }
+  }
+  if (accents.size && !cancelled()) {
+    const missing = new Set(accents.keys());
+    const containers = graphInput.containers;
+    const count = cancelled() ? 0 : containers.length;
+    for (let i = 0; i < count && !cancelled(); i++) {
+      const row = readRow(containers, i, 'containers');
+      if (cancelled()) {
+        break;
+      }
+      missing.delete(row.id);
+      if (!missing.size) {
+        break;
+      }
+    }
+    check(!missing.size || cancelled(), 'Invalid container accent');
+  }
+  return accents;
 }
 
 export function mount(container: Surface, options: EngineOptions): Engine {
@@ -443,7 +485,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     try {
       if (opening && state === 'failed') {
         const failed = opening;
-        if (clearGraph(failed)) {
+        if (releaseScene(failed)) {
           try {
             failed.fail('Render backend failed', true);
           } finally {
@@ -472,7 +514,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       stateNotification = undefined;
       // A placed scene can fail on its first draw or during restoration.
       // Retire it before the state callback, then flush the empty selection.
-      const cleared = state === 'failed' && !opening && scene && clearGraph(undefined);
+      const cleared = state === 'failed' && !opening && scene && releaseScene(undefined);
       try {
         deliverState(state);
       } finally {
@@ -938,6 +980,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     next?: Opening,
     nextFit: Fit | null = null,
   ): boolean {
+    // Replacing or revoking a graph withdraws its counts. A terminal backend
+    // failure releases the same resources but keeps the last successful sample.
+    sample.detail = 'empty';
+    sample.detailTransition = null;
+    sample.submittedInstances = sample.visibleInstances = sample.deferredExpansions = 0;
+    sample.requiredInstances = null;
+    return releaseScene(previous, next, nextFit);
+  }
+
+  function releaseScene(
+    previous: Opening | undefined,
+    next?: Opening,
+    nextFit: Fit | null = null,
+  ): boolean {
     canvas.style.visibility = 'hidden';
     const revision = ++generation;
     graphNotification = undefined;
@@ -952,15 +1008,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     regions = selection = undefined;
     candidate = undefined;
     chunks.length = drawIds.length = 0;
-    sample.detail = 'empty';
-    sample.detailTransition = null;
-    sample.submittedInstances = sample.visibleInstances = sample.deferredExpansions = 0;
-    sample.requiredInstances = null;
     const former = scene;
     const overlay = highlights;
     highlights = undefined;
     scene = null;
-    presentation?.clear(next?.installation ?? null);
+    presentation?.clear(next?.installation ?? null, !previous && !next);
     if (former?.snapshot) {
       borrowed.delete(former.snapshot);
     }
@@ -994,39 +1046,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     checkSource();
     const { containerAccents } = options;
     checkSource();
-    check(containerAccents !== null, 'Invalid container accents');
-    const accents = new Map<string, string>();
-    function cancelled(): boolean {
-      const aborted = signal?.aborted;
-      checkSource();
-      return !!aborted;
-    }
-    if (containerAccents !== undefined && !cancelled()) {
-      for (const [id, color] of containerAccents) {
-        if (cancelled()) {
-          break;
-        }
-        check(typeof color === 'string', 'Invalid container accent');
-        accents.set(id, color);
-      }
-    }
-    if (accents.size && !cancelled()) {
-      const missing = new Set(accents.keys());
-      const containers = graphInput.containers;
-      const count = cancelled() ? 0 : containers.length;
-      for (let i = 0; i < count && !cancelled(); i++) {
-        const row = readRow(containers, i, 'containers');
-        if (cancelled()) {
-          break;
-        }
-        missing.delete(row.id);
-        if (!missing.size) {
-          break;
-        }
-      }
-      check(!missing.size || cancelled(), 'Invalid container accent');
-    }
-
+    const accents = readGraphAccents(containerAccents, graphInput, signal, checkSource);
     checkSource();
     const job = new Opening(
       { input: graphInput, signal },
@@ -1196,14 +1216,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         next.install(renderer);
       });
-      if (scene !== next) {
-        return;
-      }
-      // When leaving graph mode the old job is already gone. A terminal
-      // upload failure must leave the cleared catalog empty.
-      if (!previous && renderer.state === 'failed') {
-        clearGraph(undefined);
-        presentation?.flush();
+      // The state notification retires a failed installation at the end of
+      // this mutation. Never expose its targets to interaction subscribers.
+      if (scene !== next || renderer.state === 'failed') {
         return;
       }
       if (fit?.bounds && confirmSurfaceSize()) {
@@ -1571,11 +1586,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }),
     );
     container.append(surface);
-    accessibility = attachAccessibility(surface, {
-      ...options.accessibility,
+    accessibility = attachControllerAccessibility(
+      surface,
       controller,
-      camera: presented,
-    });
+      presented,
+      options.accessibility,
+    );
     surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
     input = attachRuntimeInput(
       surface,

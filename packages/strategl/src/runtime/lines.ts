@@ -18,7 +18,7 @@ interface SegmentBuffer {
 type SegmentOutput = number[] | SegmentBuffer;
 
 export interface ObjectDecorSegments {
-  readonly outline: SegmentOutput;
+  readonly outline: SegmentOutput | undefined;
   readonly contact: SegmentOutput;
 }
 
@@ -157,10 +157,10 @@ export function appendObjectDecor(
     origin,
   } = object;
   const z = mode === 'plan' ? 0 : object.z;
-  if (base) {
+  if (base && out.outline) {
     addPolyline(out.outline, footprintPath(u, v, z, spanU, spanV), true);
   }
-  if (debug?.footprint) {
+  if (debug?.footprint && out.outline) {
     const gap = 0.035;
     const reach = FOOTPRINT_TICK_REACH;
     const midU = u + spanU / 2;
@@ -208,7 +208,9 @@ export function appendObjectDecor(
 /** Reserve the maximum number of whole segments. Collapsed vertices use fewer rows. */
 export function allocateObjectDecor(objects: number, ports: number): ObjectDecorSegments {
   return {
-    outline: { data: new Float64Array(objects * 4 * SEGMENT_STRIDE), length: 0 },
+    outline: objects
+      ? { data: new Float64Array(objects * 4 * SEGMENT_STRIDE), length: 0 }
+      : undefined,
     contact: { data: new Float64Array(ports * RING_POINTS.length * SEGMENT_STRIDE), length: 0 },
   };
 }
@@ -222,7 +224,7 @@ export function objectDecorBatches(
   field: WorldFieldStyle,
 ): PolylineBatch[] {
   const lines: PolylineBatch[] = [];
-  if (out.outline.length > 0) {
+  if (out.outline?.length) {
     lines.push({
       color: 'outline',
       widthUnit: 'css',

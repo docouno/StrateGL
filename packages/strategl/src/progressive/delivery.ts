@@ -107,9 +107,7 @@ function* prepareOverview(
     if (group.members[0] === peakRank) {
       check(group.members.length === 1, 'Unresolved graph peak');
       const owner = plan.fragments[fragmentIndex]!;
-      const landmark = input.landmarks[peakRank - input.nodes.length];
-      const copy = yield* copyPeak(row);
-      record = landmark ? { ...copy, kind: landmark.kind } : copy;
+      record = yield* copyPeak(input, peakRank);
       peak = {
         id: row.id,
         address: null,
@@ -117,7 +115,7 @@ function* prepareOverview(
         fragmentIndex,
         fragmentId: owner.fragmentId,
         rank: peakRank,
-        ...(landmark ? { landmarkKind: landmark.kind } : {}),
+        ...('kind' in record ? { landmarkKind: record.kind } : {}),
         u: first.u,
         v: first.v,
         spanU: first.spanU,

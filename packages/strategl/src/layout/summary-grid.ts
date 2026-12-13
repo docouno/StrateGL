@@ -2,7 +2,7 @@ import { check } from '../guards.js';
 import type { Box } from './graph.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
 import type { SummaryPeak } from './summary.js';
-import { sortSummary } from './summary-sort.js';
+import { stableSort } from './summary-sort.js';
 
 export const CELL_WIDTH = 8;
 export const RUN_STRIDE = 6;
@@ -122,7 +122,7 @@ export function* checkDisjoint(rows: readonly Box[], children: readonly Box[]): 
       }
     }
   }
-  const ordered = yield* sortSummary(cuts, (a, b) => a - b);
+  const ordered = yield* stableSort(cuts, (a, b) => a - b);
   for (let i = 0; i < ordered.length; i++) {
     if (i && i % 2048 === 0) {
       yield;
@@ -131,7 +131,7 @@ export function* checkDisjoint(rows: readonly Box[], children: readonly Box[]): 
   }
   const starts = new Int32Array(rank.size + 1);
   const ends = new Int32Array(rank.size + 1);
-  const events = yield* sortSummary(edges, (a, b) => a.u - b.u || a.delta - b.delta);
+  const events = yield* stableSort(edges, (a, b) => a.u - b.u || a.delta - b.delta);
   for (let i = 0; i < events.length; i++) {
     if (i && i % 2048 === 0) {
       yield;
@@ -331,7 +331,7 @@ export function createGrid<T>(fragment: PackedFragment): {
       Math.floor((v - fragment.v + spanV / 2) / CELL_WIDTH),
     );
   }
-  return { cover, center, ordered: () => sortSummary(cells, (a, b) => a.v - b.v || a.u - b.u) };
+  return { cover, center, ordered: () => stableSort(cells, (a, b) => a.v - b.v || a.u - b.u) };
 }
 
 export interface SummaryGrid {

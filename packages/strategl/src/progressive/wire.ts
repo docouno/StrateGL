@@ -7,8 +7,9 @@ import type { Container, LayoutGraph, Node } from '../layout/model.js';
 import type { PackedLandmark, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { ReadBudget, readPortSteps } from '../layout/validation.js';
 import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './delivery.js';
+import type { GraphObjects } from './heights.js';
 
-interface WireOverview extends Omit<OverviewDelivery, 'root'> {
+interface WireOverview extends Omit<OverviewDelivery, 'root' | 'peak'> {
   readonly root: Omit<SummaryRegion, 'cells'> & { cells: CellTable };
 }
 
@@ -26,7 +27,14 @@ export type WireDelivery = WireOverview | WireComplete;
  * ranks, so the receiver already has its authorized copy of the input. */
 export function toWire(delivery: GraphDelivery): WireDelivery {
   if (delivery.phase === 'overview') {
-    return { ...delivery, root: { ...delivery.root, cells: encodeCells(delivery.root.cells) } };
+    const { phase, root, overviewIndex, members, coverageChecksum } = delivery;
+    return {
+      phase,
+      root: { ...root, cells: encodeCells(root.cells) },
+      overviewIndex,
+      members,
+      coverageChecksum,
+    };
   }
   const { schemaVersion, geometryRevision, origin, fragments, chunks, corridorIds, corridorSpans } =
     delivery.snapshot;
@@ -59,17 +67,23 @@ export function toWire(delivery: GraphDelivery): WireDelivery {
   };
 }
 
-/** The overview can be published while placement still uses the input. */
-export function* copyPeak({
-  id,
-  containerId,
-  ports,
-  attributes,
-}: Node): Generator<void, PackedNode> {
+/** Both execution paths publish a private copy while placement still uses
+ * the input. Check the rank before dereferencing a worker's summary. */
+export function* copyPeak(
+  { nodes, landmarks }: GraphObjects,
+  rank: number,
+): Generator<void, PackedNode | PackedLandmark> {
+  check(
+    Number.isSafeInteger(rank) && rank >= 0 && rank < nodes.length + landmarks.length,
+    'Invalid overview peak rank',
+  );
+  const mark = rank < nodes.length ? undefined : landmarks[rank - nodes.length];
+  const { id, containerId, ports, attributes } = mark ?? nodes[rank]!;
   const budget = new ReadBudget();
   return {
     id,
     containerId,
+    ...(mark ? { kind: mark.kind } : {}),
     ports: ports === undefined ? [] : yield* readPortSteps(ports, id, budget),
     attributes:
       attributes === undefined ? {} : yield* copyAttributeSteps(attributes, false, budget),
@@ -93,8 +107,11 @@ export function* fromWire(
   input: LayoutGraph,
 ): Generator<void, GraphDelivery> {
   if (delivery.phase === 'overview') {
-    const cells = yield* decodeCells(delivery.root.cells);
-    return { ...delivery, root: { ...delivery.root, cells } };
+    check(!('peak' in delivery), 'Unexpected overview record');
+    const { root } = delivery;
+    const cells = yield* decodeCells(root.cells);
+    const peak = root.peak ? yield* copyPeak(input, root.peak.rank) : null;
+    return { ...delivery, root: { ...root, cells }, peak };
   }
   const { root, regionByRank, regionByFragment } = delivery.model;
   const cells = yield* decodeCells(delivery.model.cells);

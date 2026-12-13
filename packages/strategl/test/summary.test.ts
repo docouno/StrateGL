@@ -13,7 +13,7 @@ import {
   RUN_STRIDE,
   type SummaryRegion,
 } from '../src/layout/summary.js';
-import { sortSummary } from '../src/layout/summary-sort.js';
+import { stableSort } from '../src/layout/summary-sort.js';
 import { createSelector } from '../src/runtime/selector.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { checkFlatBlocks } from './block-pages.js';
@@ -461,7 +461,7 @@ it('bounds comparisons per step and preserves ties across uneven runs', () => {
   const items = Array.from({ length: 32_771 }, (_, index) => ({ index, key: (index * 37) % 73 }));
   const expected = items.slice().sort((a, b) => a.key - b.key);
   let comparisons = 0;
-  const steps = sortSummary(items, (a, b) => {
+  const steps = stableSort(items, (a, b) => {
     comparisons++;
     return a.key - b.key;
   });

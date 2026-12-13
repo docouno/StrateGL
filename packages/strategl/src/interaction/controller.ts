@@ -206,6 +206,9 @@ export function awaitingFocus(controller: InteractionController): boolean {
 
 type AccessibilityListener = (clear?: boolean) => void;
 
+/** A borrowed scene getter invalidated an in-flight interaction. */
+export class InteractionSuperseded extends RangeError {}
+
 export function subscribeAccessibility(
   controller: InteractionController,
   refresh: AccessibilityListener,
@@ -388,7 +391,7 @@ export interface InteractionPresentation {
   readonly selected: ReadonlySet<string>;
   reset(waitForFrame: boolean): void;
   /** Invalidate an installation synchronously, including any queued user events. */
-  clear(installation: GraphInstallation | null): void;
+  clear(installation: GraphInstallation | null, notifySceneRemoval?: boolean): void;
   /** Publish the explicit scene index validated before replacing the current source. */
   setScene(targets: TargetIndex): void;
   /** Rebind the current IDs to a candidate without publishing their new addresses. */
@@ -424,7 +427,7 @@ export function createInteractionControllerWithLifetime(
   let generation = 0;
   function assertCurrent(owner: number): void {
     if (!isLive() || owner !== generation) {
-      throw new RangeError('Interaction installation changed');
+      throw new InteractionSuperseded('Interaction installation changed');
     }
   }
 
@@ -889,6 +892,7 @@ export function createInteractionControllerWithLifetime(
   function requireVisibleTarget(id: string): void {
     const owner = generation;
     requireTarget(index, id);
+    assertCurrent(owner);
     requirePresented(id);
     assertCurrent(owner);
   }
@@ -899,6 +903,48 @@ export function createInteractionControllerWithLifetime(
     requirePresented(id);
     assertCurrent(owner);
     return id;
+  }
+
+  // Compare only after the new catalog is committed. A failed placed scene
+  // removes its targets too, but a graph withdrawal must drop old IDs silently.
+  function sceneChanges(): () => void {
+    const previousSelection = selection;
+    const previousHoverId = hoveredId;
+    const previousHover = hoveredTarget;
+    const previousFocusId = focusedId;
+    const previousFocus = focusedTarget;
+    return () => {
+      if (!hoverControlled && previousHoverId !== hoveredId && onHoverChange !== undefined) {
+        enqueue(onHoverChange, {
+          previousId: previousHoverId,
+          previous: previousHover,
+          next: hoveredTarget,
+          hit: null,
+          source: 'scene',
+        });
+      }
+      if (
+        !selectionControlled &&
+        previousSelection !== selection &&
+        onSelectionChange !== undefined
+      ) {
+        enqueue(onSelectionChange, {
+          previous: previousSelection,
+          next: selection,
+          target: null,
+          hit: null,
+          mode: 'remove',
+          source: 'scene',
+        });
+      }
+      if (previousFocusId !== focusedId && onFocusChange !== undefined) {
+        enqueue(onFocusChange, {
+          previous: previousFocus,
+          next: focusedTarget,
+          source: 'scene',
+        });
+      }
+    };
   }
 
   // Keep the focus return, controlled hover suppression and overlay delta speculative
@@ -913,13 +959,15 @@ export function createInteractionControllerWithLifetime(
     get selected() {
       return staged?.selected ?? selectionSet;
     },
-    clear(token) {
+    clear(token, notifySceneRemoval = false) {
+      const notify = notifySceneRemoval ? sceneChanges() : undefined;
       if (installation !== null || token === null) {
         initial = undefined;
       }
       installation = token;
       presentation.reset(true);
       commit(buildOverviewTargets(), EMPTY_SELECTION, null, null);
+      notify?.();
       // A graph boundary drops the old overlay with its binding. No former
       // address or name may survive until drain(), even inside a formatter.
       highlightChanges = undefined;
@@ -938,11 +986,7 @@ export function createInteractionControllerWithLifetime(
       if (index.view === null) {
         nextIndex.view = null;
       }
-      const previousSelection = selection;
-      const previousHoverId = hoveredId;
-      const previousHover = hoveredTarget;
-      const previousFocusId = focusedId;
-      const previousFocus = focusedTarget;
+      const notify = sceneChanges();
       const nextSelection = selectionControlled
         ? selection
         : selection.every((id) => nextIndex.slots.has(id))
@@ -956,32 +1000,7 @@ export function createInteractionControllerWithLifetime(
       restoreId = null;
       intent = { id: null, revision: intent.revision + 1 };
       pendingHoverProposal = undefined;
-      if (previousHoverId !== hoveredId && onHoverChange !== undefined) {
-        enqueue(onHoverChange, {
-          previousId: previousHoverId,
-          previous: previousHover,
-          next: hoveredTarget,
-          hit: null,
-          source: 'scene',
-        });
-      }
-      if (previousSelection !== selection && onSelectionChange !== undefined) {
-        enqueue(onSelectionChange, {
-          previous: previousSelection,
-          next: selection,
-          target: null,
-          hit: null,
-          mode: 'remove',
-          source: 'scene',
-        });
-      }
-      if (previousFocusId !== focusedId && onFocusChange !== undefined) {
-        enqueue(onFocusChange, {
-          previous: previousFocus,
-          next: focusedTarget,
-          source: 'scene',
-        });
-      }
+      notify();
       drain();
     },
     stage(next) {

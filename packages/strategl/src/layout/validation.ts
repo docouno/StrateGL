@@ -220,26 +220,41 @@ export function checkPort(p: Port, u: number, v: number, owner: string): void {
 }
 
 /** A parent walk per unvisited chain gives a parent-first order without recursive calls. */
-function parentOrder(containers: Map<string, Container>): string[] {
+function* parentOrder(
+  containers: Map<string, Container>,
+  budget: ReadBudget,
+): Generator<void, string[]> {
   const ordered: string[] = [];
-  const done = new Set<string>();
+  const state = new Map<string, 'visiting' | 'done'>();
+  const chain: string[] = [];
   for (const start of containers.keys()) {
     let id: string | null = start;
-    const chain = new Set<string>();
-    while (id !== null && !done.has(id)) {
-      if (chain.has(id)) {
+    while (id !== null) {
+      if (budget.spent()) {
+        yield;
+      }
+      const current = state.get(id);
+      if (current === 'done') {
+        break;
+      }
+      if (current === 'visiting') {
         throw new Error(`Container cycle at ${id}`);
       }
       const container: Container | undefined = containers.get(id);
       if (!container) {
         throw new Error(`Unknown parent container: ${id}`);
       }
-      chain.add(id);
+      state.set(id, 'visiting');
+      chain.push(id);
       id = container.parentId;
     }
-    for (const member of Array.from(chain).reverse()) {
+    while (chain.length) {
+      if (budget.spent()) {
+        yield;
+      }
+      const member = chain.pop()!;
       ordered.push(member);
-      done.add(member);
+      state.set(member, 'done');
     }
   }
   return ordered;
@@ -371,10 +386,15 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
       ports.set(id, names);
     }
   }
-  yield* visitRows(scene.containers, 'containers', ({ id, parentId }) => {
-    unique(containers, id, { id, parentId }, 'container.id');
-  });
-  const parentFirst = parentOrder(containers);
+  yield* visitRows(
+    scene.containers,
+    'containers',
+    ({ id, parentId }) => {
+      unique(containers, id, { id, parentId }, 'container.id');
+    },
+    budget,
+  );
+  const parentFirst = yield* parentOrder(containers, budget);
   const primary = new Map<string, number>();
   const fragmentOwners = new Map<string, string>();
   const fragments: SceneIndex['fragments'] = [];
@@ -414,10 +434,15 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
     },
     budget,
   );
-  for (const id of containers.keys()) {
-    if (!primary.has(id)) {
-      throw new Error(`Missing primary fragment for ${id}`);
+  const containerRows: Container[] = [];
+  for (const container of containers.values()) {
+    if (budget.spent()) {
+      yield;
     }
+    if (!primary.has(container.id)) {
+      throw new Error(`Missing primary fragment for ${container.id}`);
+    }
+    containerRows.push(container);
   }
 
   // Keep the checked owner in the output record before any object footprint is evaluated.
@@ -482,6 +507,9 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
     unique(placements, entityId, placement, 'placement');
   });
   for (const id of objects.keys()) {
+    if (budget.spent()) {
+      yield;
+    }
     if (!placements.has(id)) {
       throw new Error(`Missing placement for ${id}`);
     }
@@ -490,7 +518,7 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
   const edges: Edge[] = [];
   const edgeIndices = yield* indexEdges(scene.edges, owners, (edge) => edges.push(edge), budget);
   return {
-    containers: [...containers.values()],
+    containers: containerRows,
     sources,
     nodes,
     landmarks,

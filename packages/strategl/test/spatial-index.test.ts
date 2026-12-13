@@ -19,6 +19,7 @@ import {
   type SpatialIndex,
 } from '../src/layout.js';
 import { groundColumns } from '../src/layout/columns.js';
+import { drain } from '../src/layout/steps.js';
 import {
   packTree,
   packTreeSteps,
@@ -1037,7 +1038,7 @@ describe('spatial index', () => {
         },
       ],
     }).chunks[0]!;
-    const emptyTables = { ...template, ground: groundColumns([]) };
+    const emptyTables = { ...template, ground: drain(groundColumns([])) };
     const extremeA: SceneSnapshot = {
       ...base,
       chunks: [

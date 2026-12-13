@@ -5,7 +5,7 @@ import { captureLayout } from './layout/layout-graph.js';
 import type { LayoutGraph, LayoutOptions } from './layout/model.js';
 import type { ValidatedTargetData } from './layout/validate-snapshot.js';
 import { afterRead } from './layout/validation.js';
-import { listenForAbort } from './progressive/abort.js';
+import { listenForAbort, stopWork } from './progressive/abort.js';
 import {
   produceGraph,
   validateDelivery,
@@ -80,6 +80,9 @@ export function createWorkerTransport(
 ): WorkerTransport {
   let started = false;
   const controller = new AbortController();
+  function dispose(): void {
+    stopWork(controller);
+  }
   return {
     run(request) {
       check(!started && !controller.signal.aborted, 'Layout transport is closed');
@@ -87,6 +90,9 @@ export function createWorkerTransport(
       runTransport(request, {
         workerFactory,
         controller,
+        get cancellation() {
+          return listenForAbort(request.signal, dispose, controller.signal)?.signal;
+        },
         get worldPack() {
           return captureWorldPack(request.worldPack ?? Prisms, controller.signal);
         },
@@ -96,18 +102,17 @@ export function createWorkerTransport(
         },
       });
     },
-    dispose() {
-      controller.abort();
-    },
+    dispose,
   };
 }
 
 /** Only the engine receives the validated target table. The public callback
  * gets a snapshot it can transfer or mutate without leaving a stale index. */
 export function runTransport(
-  request: Omit<WorkerRun, 'worldPack' | 'onComplete'>,
+  request: Omit<WorkerRun, 'worldPack' | 'onComplete' | 'signal'>,
   owner: {
     readonly controller: AbortController;
+    readonly cancellation: AbortSignal | undefined;
     readonly workerFactory: GraphSource['workerFactory'];
     readonly worldPack: WorldPack;
     readonly onComplete: (result: CompleteDelivery, targets: ValidatedTargetData) => void;
@@ -115,6 +120,7 @@ export function runTransport(
 ): void {
   const { controller } = owner;
   const { signal } = controller;
+  let cancellation: AbortSignal | undefined;
   let workerFactory: GraphSource['workerFactory'];
   let worldPack: WorldPack;
   let targets: ValidatedTargetData | undefined;
@@ -129,6 +135,7 @@ export function runTransport(
   let prepared: GraphColumns | undefined;
   let overview: OverviewDelivery | undefined;
   let queued: WireDelivery | undefined;
+  let sendFailed = false;
 
   function clearTimer(): void {
     clearTimeout(timer);
@@ -166,10 +173,6 @@ export function runTransport(
     }
   }
 
-  function abort(): void {
-    controller.abort();
-  }
-
   function fail(error: unknown): void {
     if (signal.aborted) {
       return;
@@ -190,7 +193,7 @@ export function runTransport(
         return;
       }
     } finally {
-      abort();
+      stopWork(controller);
     }
     notify(reason);
   }
@@ -206,7 +209,7 @@ export function runTransport(
           fail(error);
           return;
         }
-        abort();
+        stopWork(controller);
         complete(result, targets!);
       }
       return;
@@ -250,8 +253,21 @@ export function runTransport(
     timer = setTimeout(() => fail(new Error('Layout worker timed out before ' + phase)), 30_000);
   }
 
+  function acceptEvent(): boolean {
+    if (!worker || signal.aborted || cancellation?.aborted) {
+      return false;
+    }
+    // A wrapper can report failure before postMessage throws or detaches
+    // buffers. Resolve ownership only once the call has finished.
+    if (phase === 'sending') {
+      sendFailed = true;
+      return false;
+    }
+    return true;
+  }
+
   function receive(event: MessageEvent<Response>): void {
-    if (!worker || signal.aborted) {
+    if (!acceptEvent()) {
       return;
     }
     try {
@@ -312,7 +328,7 @@ export function runTransport(
   }
 
   function lost(): void {
-    if (!worker || signal.aborted) {
+    if (!acceptEvent()) {
       return;
     }
     if (phase === 'starting' || phase === 'encoding') {
@@ -415,15 +431,20 @@ export function runTransport(
       return;
     }
     prepared = undefined;
-    if (!signal.aborted) {
-      phase = 'overview';
+    if (signal.aborted) {
+      return;
+    }
+    phase = 'overview';
+    if (sendFailed) {
+      lost();
+    } else {
       waitForResult();
     }
   }
 
   function* prepare(): Generator<void, GraphColumns | undefined> {
     input = yield* readGraph(request.input, signal);
-    return worker ? yield* encodeInput(input) : undefined;
+    return worker ? yield* encodeInput(input, worldPack) : undefined;
   }
 
   if (signal.aborted) {
@@ -431,7 +452,7 @@ export function runTransport(
   }
   signal.addEventListener('abort', closeWorker, { once: true });
   try {
-    listenForAbort(request.signal, abort, signal);
+    cancellation = owner.cancellation;
     if (signal.aborted) {
       return;
     }

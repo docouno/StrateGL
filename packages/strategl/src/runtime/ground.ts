@@ -7,6 +7,7 @@ import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/sna
 import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { CompiledWorldPack, WorldFieldStyle } from '../world/types.js';
+import { PORTS_PER_PAGE } from './instances.js';
 import { GRAPH_ROOT_PAGE_SIZE } from './summary-blocks.js';
 import {
   allocateObjectDecor,
@@ -388,6 +389,7 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
     end: number,
     portTops: Float64Array,
     ordinals?: Uint32Array,
+    portOffset = 0,
   ): RenderOverlay {
     const objects: ObjectDecorPlacement[] = [];
     let portCount = 0;
@@ -402,8 +404,12 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
       const z = columns.baseZ[row]!;
       const spanU = columns.spanU[row]!;
       const spanV = columns.spanV[row]!;
-      const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
-      let top = z;
+      const { ports: all } = snapshot[kind][columns.entityIndex[row]!]!;
+      // Only a single-row page can continue. Bound the cache key and
+      // height scan as well as the geometry and validation work.
+      const ports =
+        all.length > PORTS_PER_PAGE ? all.slice(portOffset, portOffset + PORTS_PER_PAGE) : all;
+      let top = portOffset ? portTops[ordinal]! : z;
       for (const port of ports) {
         top = Math.max(top, z + port.z);
       }
@@ -411,12 +417,13 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
       objects.push({ u, v, z, footprint: [spanU, spanV], ports });
       portCount += ports.length;
     }
-    const key = decorationKey(objects);
+    // Identical rings can recur on the same row. Only its first page owns the footprint.
+    const key = (portOffset ? 'rings:' : '') + decorationKey(objects);
     const existing = pages.get(key);
     if (existing) {
       return existing;
     }
-    const out = allocateObjectDecor(objects.length, portCount);
+    const out = allocateObjectDecor(portOffset ? 0 : objects.length, portCount);
     for (const object of objects) {
       appendObjectDecor(out, object, 'isometric', field.contact.radiusWorld, true);
     }

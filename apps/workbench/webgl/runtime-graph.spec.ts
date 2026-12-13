@@ -2,127 +2,121 @@ import { expect, test, type Page } from '@playwright/test';
 import type { GraphInstallation, GraphSnapshot, GraphSource, GraphState } from 'strategl';
 import { runtimePage } from './runtime-fixture.js';
 
-async function start(page: Page, controlled = false, revokeOnReady = false) {
+async function start(page: Page, controlled = false) {
   await runtimePage(page);
-  return page.evaluateHandle(
-    ({ controlled, revokeOnReady }) => {
-      const lab = window.runtimeLab;
-      const options = { lod: { maxInstances: 4096 } };
-      const source: GraphSource = {
-        input: {
-          containers: [
-            { id: 'root', parentId: null },
-            { id: 'inner', parentId: 'root' },
-          ],
-          nodes: Array.from({ length: 60 }, (_, i) => ({
-            id: 'cell-' + i,
-            containerId: 'inner',
-            heightEnvelope: 1,
-          })),
-          landmarks: [{ id: 'summit', kind: 'tower', containerId: 'inner', heightEnvelope: 8 }],
-          edges: [
-            {
-              id: 'line',
-              source: { entityId: 'cell-1' },
-              target: { entityId: 'summit' },
-              directed: true,
-              weight: 2,
-            },
-          ],
-        },
-        version: { source: 'db', view: 'filter', data: 'v1', access: 'private', layout: 'grid' },
-      };
-      const states: GraphState[] = [];
-      const hooks: { onGraphState?: (event: GraphState) => void } = {};
-      let snapshot: GraphSnapshot | undefined;
-      let installation: GraphInstallation;
-      let worker: Worker;
-      let release: (() => void) | undefined;
-      let stopped = 0;
-      const clicks: string[] = [];
-      const abort = new AbortController();
-      const record = (event: GraphState) => {
-        states.push(event);
-        installation = event.installation;
-        if (revokeOnReady && event.stage === 'ready') {
-          lab.engine.revokeGraph();
-        }
-        hooks.onGraphState?.(event);
-      };
-      const arm = () => {
-        worker = new Worker('/layout-worker.mjs', { type: 'module' });
-        // Hold delivery only. The large-input matrix separately stops placement.
-        worker.addEventListener(
-          'message',
-          (event) => {
-            const data = event.data as { delivery?: { phase: string } };
-            if (!release && data.delivery?.phase === 'complete') {
-              event.stopImmediatePropagation();
-              release = () => {
-                worker.dispatchEvent(new MessageEvent('message', { data }));
-              };
-            }
+  return page.evaluateHandle((controlled) => {
+    const lab = window.runtimeLab;
+    const options = { lod: { maxInstances: 4096 } };
+    const source: GraphSource = {
+      input: {
+        containers: [
+          { id: 'root', parentId: null },
+          { id: 'inner', parentId: 'root' },
+        ],
+        nodes: Array.from({ length: 60 }, (_, i) => ({
+          id: 'cell-' + i,
+          containerId: 'inner',
+          heightEnvelope: 1,
+        })),
+        landmarks: [{ id: 'summit', kind: 'tower', containerId: 'inner', heightEnvelope: 8 }],
+        edges: [
+          {
+            id: 'line',
+            source: { entityId: 'cell-1' },
+            target: { entityId: 'summit' },
+            directed: true,
+            weight: 2,
           },
-          { capture: true },
-        );
-        const terminate = worker.terminate.bind(worker);
-        worker.terminate = () => {
-          stopped++;
-          terminate();
-        };
+        ],
+      },
+      version: { source: 'db', view: 'filter', data: 'v1', access: 'private', layout: 'grid' },
+    };
+    const states: GraphState[] = [];
+    const hooks: { onGraphState?: (event: GraphState) => void } = {};
+    let snapshot: GraphSnapshot | undefined;
+    let installation: GraphInstallation;
+    let worker: Worker;
+    let release: (() => void) | undefined;
+    let stopped = 0;
+    const clicks: string[] = [];
+    const abort = new AbortController();
+    const record = (event: GraphState) => {
+      states.push(event);
+      installation = event.installation;
+      hooks.onGraphState?.(event);
+    };
+    const arm = () => {
+      worker = new Worker('/layout-worker.mjs', { type: 'module' });
+      // Hold delivery only. The large-input matrix separately stops placement.
+      worker.addEventListener(
+        'message',
+        (event) => {
+          const data = event.data as { delivery?: { phase: string } };
+          if (!release && data.delivery?.phase === 'complete') {
+            event.stopImmediatePropagation();
+            release = () => {
+              worker.dispatchEvent(new MessageEvent('message', { data }));
+            };
+          }
+        },
+        { capture: true },
+      );
+      const terminate = worker.terminate.bind(worker);
+      worker.terminate = () => {
+        stopped++;
+        terminate();
+      };
+      return worker;
+    };
+    const observer = (cache: GraphSnapshot) => {
+      snapshot = cache;
+    };
+    const engine = lab.mount({
+      ...options,
+      graph: { ...source, workerFactory: arm, signal: abort.signal, onSnapshot: observer },
+      onGraphState: record,
+      accessibility: { describeTarget: (target) => 'visible-' + target.id },
+      viewMode: 'plan',
+      interaction: {
+        ...(controlled ? { selection: [], hover: null } : {}),
+        onSelectionChange(event) {
+          if (event.source === 'pointer' && event.target) {
+            clicks.push(event.target.id);
+          }
+        },
+      },
+    });
+    engine.setTheme('light');
+    engine.setViewMode('isometric');
+    engine.setViewMode('plan');
+    const before = [engine.interaction.getTarget('summit'), engine.flyToEntity('summit')];
+    return {
+      get worker() {
         return worker;
-      };
-      const observer = (cache: GraphSnapshot) => {
-        snapshot = cache;
-      };
-      const engine = lab.mount({
-        ...options,
-        graph: { ...source, workerFactory: arm, signal: abort.signal, onSnapshot: observer },
-        onGraphState: record,
-        accessibility: { describeTarget: (target) => 'visible-' + target.id },
-        viewMode: 'plan',
-        interaction: {
-          ...(controlled ? { selection: [], hover: null } : {}),
-          onSelectionChange(event) {
-            if (event.source === 'pointer' && event.target) {
-              clicks.push(event.target.id);
-            }
-          },
-        },
-      });
-      engine.setTheme('light');
-      engine.setViewMode('isometric');
-      engine.setViewMode('plan');
-      const before = [engine.interaction.getTarget('summit'), engine.flyToEntity('summit')];
-      return {
-        get worker() {
-          return worker;
-        },
-        get snapshot() {
-          return snapshot;
-        },
-        get stopped() {
-          return stopped;
-        },
-        get installation() {
-          return installation;
-        },
-        get release() {
-          return release;
-        },
-        states,
-        hooks,
-        clicks,
-        before,
-        abort,
-        source,
-        options,
-        engine,
-        record,
-      };
-    },
-    { controlled, revokeOnReady },
-  );
+      },
+      get snapshot() {
+        return snapshot;
+      },
+      get stopped() {
+        return stopped;
+      },
+      get installation() {
+        return installation;
+      },
+      get release() {
+        return release;
+      },
+      states,
+      hooks,
+      clicks,
+      before,
+      abort,
+      source,
+      options,
+      engine,
+      record,
+    };
+  }, controlled);
 }
 
 async function overview(page: Page, controlled = false) {
@@ -519,9 +513,10 @@ test('unwinds staged uploads before a terminating worker replaces the scene and 
 
 test('withdraws an overview and its targets on a terminal upload failure', async ({ page }) => {
   const handle = await overview(page);
-  const updates = await handle.evaluateHandle(({ engine, release, hooks }) => {
+  await handle.evaluate(({ engine }) => engine.interaction.select('summit'));
+  await expect.poll(() => handle.evaluate(({ engine }) => engine.getStats().idle)).toBe(true);
+  const failure = await handle.evaluateHandle(({ engine, release, hooks }) => {
     const { gl } = window.runtimeLab;
-    engine.interaction.select('summit');
     const updates: string[][] = [];
     engine.interaction.subscribe(() => updates.push([...engine.interaction.selection]));
     hooks.onGraphState = (event) => {
@@ -540,13 +535,21 @@ test('withdraws an overview and its targets on a terminal upload failure', async
         },
       }),
     });
+    const before = engine.getStats();
     release!();
-    return updates;
+    return { updates, before };
   });
   await expect.poll(() => handle.evaluate(({ engine }) => engine.getStats().state)).toBe('failed');
   expect(await page.evaluate(cleared)).toEqual(empty);
   expect(await handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('failed');
-  expect(await updates.evaluate((updates) => updates.at(-1))).toEqual([]);
+  expect(await failure.evaluate(({ updates }) => updates.at(-1))).toEqual([]);
+  const previous = await failure.evaluate(({ before }) => before);
+  expect(previous.visibleInstances).toBeGreaterThan(0);
+  expect(await handle.evaluate(({ engine }) => engine.getStats())).toMatchObject({
+    frameId: previous.frameId,
+    visibleInstances: previous.visibleInstances,
+    submittedInstances: previous.submittedInstances,
+  });
   expect(await page.evaluate(() => window.runtimeLab.states.at(-1)?.event)).toBe('failed');
   await expect(
     handle.evaluate(({ engine }) => {
@@ -598,39 +601,60 @@ for (const stage of ['draw', 'restore'] as const) {
   });
 }
 
-test('keeps graph targets cleared if the replacing scene fails to upload', async ({ page }) => {
-  const handle = await overview(page);
-  const result = await handle.evaluate(({ engine }) => {
-    const lab = window.runtimeLab;
-    const next = lab.layout.packScene(lab.scene());
-    engine.interaction.select('summit');
-    const updates: string[][] = [];
-    engine.interaction.subscribe(() => updates.push([...engine.interaction.selection]));
-    Object.defineProperty(lab.gl, 'bufferData', {
-      value() {
-        throw new Error('Injected replacement failure');
-      },
+for (const from of ['overview', 'placed scene'] as const) {
+  test('keeps failed uploads out of the target catalog after the ' + from, async ({ page }) => {
+    const handle = await overview(page);
+    const result = await handle.evaluate(({ engine }, from) => {
+      const lab = window.runtimeLab;
+      const next = lab.layout.packScene(lab.scene());
+      if (from === 'placed scene') {
+        engine.setScene(lab.layout.packScene(lab.scene(0, 1)));
+      }
+      engine.interaction.select(from === 'overview' ? 'summit' : 'test-0');
+      const updates: { selection: string[]; published: boolean }[] = [];
+      engine.interaction.subscribe(() => {
+        updates.push({
+          selection: [...engine.interaction.selection],
+          published: engine.interaction.getTarget('test-1') !== null,
+        });
+      });
+      Object.defineProperty(lab.gl, 'bufferData', {
+        value() {
+          throw new Error('Injected replacement failure');
+        },
+      });
+      engine.setScene(next);
+      return {
+        state: engine.getStats().state,
+        target: engine.interaction.getTarget('test-0'),
+        updates,
+      };
+    }, from);
+    expect(result).toEqual({
+      state: 'failed',
+      target: null,
+      updates: [{ selection: [], published: false }],
     });
-    engine.setScene(next);
-    return {
-      state: engine.getStats().state,
-      target: engine.interaction.getTarget('test-0'),
-      updates,
-    };
+    expect(await page.evaluate(cleared)).toEqual(empty);
   });
-  expect(result).toEqual({ state: 'failed', target: null, updates: [[]] });
-  expect(await page.evaluate(cleared)).toEqual(empty);
-});
+}
 
 test('revocation from the ready callback suppresses the frame and cache callbacks', async ({
   page,
 }) => {
-  const handle = await start(page, false, true);
-  await expect.poll(() => handle.evaluate(({ release }) => !!release)).toBe(true);
-  const frames = await handle.evaluate(({ release }) => {
-    release!();
-    return window.runtimeLab.frames.length;
+  const handle = await overview(page);
+  const frames = await handle.evaluate(({ engine, hooks, release }) => {
+    return new Promise<number>((resolve) => {
+      hooks.onGraphState = ({ stage }) => {
+        if (stage === 'ready') {
+          resolve(window.runtimeLab.frames.length);
+          engine.revokeGraph();
+        }
+      };
+      release!();
+    });
   });
+  expect(frames).toBeGreaterThan(0);
   await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('revoked');
   await page.evaluate(() => window.runtimeLab.ticks(3));
   expect(await page.evaluate(cleared)).toEqual(empty);

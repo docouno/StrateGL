@@ -25,7 +25,7 @@ const cases = [];
 const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader'] });
 const viewport = { width: 1280, height: 720 };
 
-async function run(input, version, mode, path, expected) {
+async function run(input, version, mode, path, expected, edgeCount) {
   const page = await browser.newPage({ viewport, deviceScaleFactor: path === 'custom' ? 2 : 1 });
   const errors = [];
   const workers = [];
@@ -182,6 +182,13 @@ async function run(input, version, mode, path, expected) {
           assert.equal(copied, 0);
         }
       }
+    } else {
+      // The local path retains two ranks, a weight and the source flags.
+      assert.equal(final.log.input.buffers, 4);
+      assert.equal(final.log.input.allocated, 17 * edgeCount);
+      for (const stage of ['input', 'overview', 'complete']) {
+        assert.equal(final.log[stage].transferred, 0, stage);
+      }
     }
     for (const state of final.states) {
       assert.ok(state.same);
@@ -287,7 +294,7 @@ try {
           access: 'all',
           layout: 'prisms',
         };
-        const report = await run(input, version, mode, path, expected);
+        const report = await run(input, version, mode, path, expected, fixture.edges);
         cases.push(report);
         await writeFile('/probe/report.json', JSON.stringify(cases, null, 2));
         console.log(

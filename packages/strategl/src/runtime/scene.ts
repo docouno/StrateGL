@@ -172,21 +172,28 @@ export function* prepareGraphScene(
   const registrations: Registrations = new Map();
   const binding = yield* bind(delivery, world, namespace, containerAccents, lod, registrations);
   const pages = registrations.entries();
+  let next = pages.next();
   let published = false;
   let count = 0;
   try {
-    while (count < registrations.size) {
+    while (!next.done) {
       backend.batchSceneChunks(() => {
         let segments = 0;
-        for (let i = 0; i < 128 && count < registrations.size; i++) {
-          const [id, { chunk, overlay }] = pages.next().value!;
-          count++;
-          backend.installSceneChunk(id, chunk, overlay);
+        for (let i = 0; i < 128 && !next.done; i++) {
+          const [id, { chunk, overlay }] = next.value;
+          let size = 0;
           if (overlay) {
             for (const line of overlay.polylines) {
-              segments += line.segments.length / SEGMENT_STRIDE;
+              size += line.segments.length / SEGMENT_STRIDE;
+            }
+            if (segments && segments + size > OVERLAY_SEGMENTS_PER_BATCH) {
+              break;
             }
           }
+          segments += size;
+          count++;
+          backend.installSceneChunk(id, chunk, overlay);
+          next = pages.next();
           if (
             segments >= OVERLAY_SEGMENTS_PER_BATCH ||
             backend.state === 'failed' ||
@@ -222,7 +229,6 @@ export function* prepareGraphScene(
 interface DrawChunk {
   ground: { id: string }[];
   pages: InstancePage[];
-  decor: string[];
   portTops: Float64Array;
   ordinals: Uint32Array | undefined;
 }
@@ -420,32 +426,32 @@ function* bind(
     const portTops = new Float64Array(
       chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,
     );
-    const decor: string[] = [];
     let ports = 0;
     for (const page of pages) {
-      // Start a heavy page in a fresh slice, including a single large object.
-      if (ports + page.portCount >= PORTS_PER_PAGE) {
-        yield;
-        ports = 0;
+      const { decor, first, end } = page;
+      const parts = typeof decor === 'string' ? 1 : decor.length;
+      for (let i = 0; i < parts; i++) {
+        const offset = i * PORTS_PER_PAGE;
+        const count = Math.min(PORTS_PER_PAGE, page.portCount - offset);
+        if (ports + count >= PORTS_PER_PAGE) {
+          yield;
+          ports = 0;
+        }
+        ports += count;
+        register(
+          typeof decor === 'string' ? decor : decor[i]!,
+          {
+            originU: chunk.origin[0]!,
+            originV: chunk.origin[1]!,
+            geometryRevision: 0,
+          },
+          prepareDecorations(snapshot, chunk, first, end, portTops, ordinals, offset),
+        );
       }
-      ports += page.portCount;
-      const { first, end } = page;
-      const overlay = prepareDecorations(snapshot, chunk, first, end, portTops, ordinals);
-      const id = prefix + ':decor:' + decor.length;
-      register(
-        id,
-        {
-          originU: chunk.origin[0]!,
-          originV: chunk.origin[1]!,
-          geometryRevision: 0,
-        },
-        overlay,
-      );
-      lodPages?.addDetail(chunk, page, id, ordinals, portTops);
-      decor.push(id);
+      lodPages?.addDetail(chunk, page, ordinals, portTops);
     }
     if (!lodPages) {
-      draw.push({ ground, pages, decor, portTops, ordinals });
+      draw.push({ ground, pages, portTops, ordinals });
     }
     yield;
   }
@@ -607,12 +613,11 @@ function* bind(
       let offset = 0;
       let orderCount = 0;
       for (const index of chunks) {
-        const { ground, pages, decor } = draw[index]!;
+        const { ground, pages } = draw[index]!;
         for (const entry of ground) {
           out[offset++] = entry.id;
         }
-        for (let i = 0; i < pages.length; i++) {
-          const page = pages[i]!;
+        for (const page of pages) {
           if (page.visible & SHOW_VOLUME) {
             if (mode === 'isometric') {
               out[offset++] = page[detail];
@@ -625,7 +630,13 @@ function* bind(
             }
           }
           if (detail === 'full' && page.visible & SHOW_DECOR) {
-            out[offset++] = decor[i]!;
+            if (typeof page.decor === 'string') {
+              out[offset++] = page.decor;
+            } else {
+              for (const id of page.decor) {
+                out[offset++] = id;
+              }
+            }
           }
         }
       }

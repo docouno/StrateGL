@@ -2,8 +2,14 @@ import { expect, it, vi } from 'vitest';
 import { Prisms } from '../src/index.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import { drain } from '../src/layout/steps.js';
-import { fingerprint, saveSnapshot, verifySnapshot } from '../src/progressive/cache.js';
+import {
+  captureSnapshot,
+  fingerprint,
+  saveSnapshot,
+  verifySnapshot,
+} from '../src/progressive/cache.js';
 import { produceGraph } from '../src/progressive/delivery.js';
+import { Opening } from '../src/progressive/open.js';
 import type { GraphSource } from '../src/progressive/source.js';
 import { transferList } from '../src/worker/protocol.js';
 
@@ -92,6 +98,77 @@ it('stops copying a large table between tasks when its owner is revoked', async 
   expect(last).not.toHaveBeenCalled();
 });
 
+it.each(['attributes', 'metadata'])(
+  'can stop a save within a single wide %s record',
+  async (kind) => {
+    const owner = new AbortController();
+    const artifact = result();
+    const fields = Object.fromEntries(Array.from({ length: 4096 }, (_, i) => [`key${i}`, i]));
+    const last = vi.fn(() => 4095);
+    Object.defineProperties(fields, {
+      key0: {
+        get() {
+          queueMicrotask(() => owner.abort());
+          return 0;
+        },
+      },
+      key4095: { get: last },
+    });
+    const table =
+      kind === 'attributes'
+        ? { nodes: [{ ...artifact.snapshot.nodes[0]!, attributes: fields }] }
+        : { edges: [{ ...input.edges[0]!, metadata: fields }] };
+    let time = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => (time += 50));
+    const delivery = { ...artifact, snapshot: { ...artifact.snapshot, ...table } };
+    await expect(saveSnapshot(version, 'key', delivery, owner.signal)).rejects.toThrow();
+    expect(owner.signal.aborted).toBe(true);
+    expect(last).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['abort', 'replace'])('stops reading a nested cache getter on %s', async (action) => {
+  const initialSnapshot = await saveSnapshot(version, 'key', result(), signal);
+  const host = new AbortController();
+  const owner = new AbortController();
+  const [first, second] = initialSnapshot.result.snapshot.nodes;
+  const released = vi.fn(() => 'b');
+  Object.defineProperty(second!, 'id', { get: released });
+  if (action === 'abort') {
+    Object.defineProperty(initialSnapshot.version, 'source', {
+      get() {
+        host.abort();
+        return version.source;
+      },
+    });
+  } else {
+    Object.defineProperty(first!, 'id', {
+      get() {
+        owner.abort(new Error('Replaced'));
+        return 'a';
+      },
+    });
+  }
+  const state = vi.fn();
+  const open = () =>
+    new Opening(
+      { input, signal: host.signal },
+      { ...source, signal: host.signal, initialSnapshot },
+      Prisms,
+      state,
+      vi.fn(),
+      vi.fn(),
+      () => owner.signal.throwIfAborted(),
+    );
+  if (action === 'abort') {
+    open().start();
+    expect(state).toHaveBeenCalledWith(expect.objectContaining({ stage: 'cancelled' }));
+  } else {
+    expect(open).toThrow('Replaced');
+  }
+  expect(released).not.toHaveBeenCalled();
+});
+
 it('preserves shared fragments and column views while giving the host independent buffers', async () => {
   const artifact = result();
   const saved = await saveSnapshot(version, 'key', artifact, signal);
@@ -106,6 +183,34 @@ it('preserves shared fragments and column views while giving the host independen
   expect(transfer).toHaveLength(transferList(artifact).length);
   const received = structuredClone(saved, { transfer });
   expect(received.result).toEqual(artifact);
+});
+
+it('captures ordinary prototype keys and the actual shared column views before return', async () => {
+  const artifact = result();
+  Object.defineProperty(artifact.snapshot.nodes[0]!.attributes, '__proto__', {
+    value: 'literal',
+    enumerable: true,
+  });
+  const key = await fingerprint(source, Prisms, signal);
+  const saved = await saveSnapshot(version, key, artifact, signal);
+  const { refs } = saved.result.overviewIndex;
+  const { buffer } = refs;
+  const shadow = vi.fn(() => {
+    throw new Error('Shadowed view property');
+  });
+  for (const prop of ['constructor', 'buffer', 'byteOffset', 'length', Symbol.toStringTag]) {
+    Object.defineProperty(refs, prop, { get: shadow });
+  }
+  const captured = captureSnapshot(saved, signal);
+  structuredClone(buffer, { transfer: [buffer] });
+  expect(shadow).not.toHaveBeenCalled();
+  const { overviewIndex, snapshot } = captured.result;
+  const fields = snapshot.nodes[0]!.attributes;
+  expect(Object.hasOwn(fields, '__proto__')).toBe(true);
+  expect(fields['__proto__']).toBe('literal');
+  expect(overviewIndex.refs.buffer).toBe(overviewIndex.boxes.buffer);
+  expect(overviewIndex.refs).toEqual(artifact.overviewIndex.refs);
+  await verifySnapshot(captured, source, Prisms, signal);
 });
 
 it('copies a multi-page index through its final partial page and rejects detached buffers', async () => {
@@ -178,7 +283,9 @@ it('authenticates the exact ordered input, world declaration and typed data of a
   Object.assign(split.result.overviewIndex, {
     refs: new Uint32Array(refs.buffer.slice(0), refs.byteOffset, refs.length),
   });
-  await expect(verifySnapshot(split, source, Prisms, signal)).rejects.toThrow(/checksum/);
+  await expect(
+    verifySnapshot(captureSnapshot(split, signal), source, Prisms, signal),
+  ).rejects.toThrow(/checksum/);
   await verifySnapshot(saved, source, Prisms, signal);
 });
 

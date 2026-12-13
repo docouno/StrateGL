@@ -207,6 +207,118 @@ function checkedEnvelope(value: unknown, context: string): number {
   return normZero(value);
 }
 
+function readChannels(source: Record<string, unknown>, context: string) {
+  const rawChannels = own(source, 'channels');
+  check(rawChannels === undefined || Array.isArray(rawChannels), `Invalid channels in ${context}`);
+  const channels = new Map<ChannelMapping['channel'], string>();
+  if (rawChannels !== undefined) {
+    forEachDense(rawChannels, `${context} channels`, (rawMapping, index) => {
+      const mapping = checkObject(rawMapping, `${context} channel ${index}`);
+      const attribute = own(mapping, 'attribute');
+      const channel = own(mapping, 'channel');
+      check(
+        typeof attribute === 'string' &&
+          attribute.length > 0 &&
+          (channel === 'stage' ||
+            channel === 'height' ||
+            channel === 'color' ||
+            channel === 'indicator') &&
+          !channels.has(channel),
+        `Invalid or duplicate channel "${formatValue(channel)}" in ${context}`,
+      );
+      channels.set(channel, attribute);
+    });
+  }
+  return channels;
+}
+
+function bindVariants<T>(
+  pack: Record<string, unknown>,
+  label: string,
+  read: (source: Record<string, unknown>, ref: AssemblyVariantRef, context: string) => T,
+) {
+  const variants = new Map<string, T>();
+  const assemblyIds = new Set<string>();
+  const rawAssemblies = own(pack, 'assemblies');
+  check(
+    Array.isArray(rawAssemblies) && rawAssemblies.length > 0,
+    `Expected assemblies in ${label}`,
+  );
+  forEachDense(rawAssemblies, `assemblies in ${label}`, (rawAssembly, index) => {
+    const assembly = checkObject(rawAssembly, `assembly ${index} in ${label}`);
+    const assemblyId = addId(assemblyIds, own(assembly, 'id'), label);
+    const rawVariants = own(assembly, 'variants');
+    check(
+      Array.isArray(rawVariants) && rawVariants.length > 0,
+      `Expected variants in assembly "${assemblyId}"`,
+    );
+    const variantIds = new Set<string>();
+    forEachDense(rawVariants, `variants in assembly "${assemblyId}"`, (rawVariant, vIndex) => {
+      const source = checkObject(rawVariant, `variant ${vIndex} in assembly "${assemblyId}"`);
+      const variantId = addId(variantIds, own(source, 'id'), `assembly "${assemblyId}"`);
+      const ref = { assembly: assemblyId, variant: variantId };
+      const context = `variant "${assemblyId}/${variantId}"`;
+      variants.set(resourceId(assemblyId, variantId), read(source, ref, context));
+    });
+  });
+
+  function target(rawRef: unknown, context: string): T {
+    if (!isPlainObject(rawRef)) {
+      throw new RangeError(`Unknown variant for ${context}`);
+    }
+    const assembly = own(rawRef, 'assembly');
+    const variant = own(rawRef, 'variant');
+    const resolved =
+      typeof assembly === 'string' && typeof variant === 'string'
+        ? variants.get(resourceId(assembly, variant))
+        : undefined;
+    check(
+      resolved !== undefined,
+      `Unknown variant "${formatValue(assembly)}/${formatValue(variant)}" for ${context}`,
+    );
+    return resolved;
+  }
+
+  const node = target(own(pack, 'node'), 'node');
+  const fallback = target(own(pack, 'landmarkFallback'), 'landmark fallback');
+  const rawLandmarks = own(pack, 'landmarks');
+  check(
+    rawLandmarks === undefined || isPlainObject(rawLandmarks),
+    `Invalid landmarks map in ${label}`,
+  );
+  const landmarks = new Map<string, T>();
+  if (rawLandmarks !== undefined) {
+    for (const kind of Object.keys(rawLandmarks)) {
+      check(kind.length > 0, `Invalid landmark kind in ${label}`);
+      landmarks.set(kind, target(rawLandmarks[kind], `landmark "${kind}"`));
+    }
+  }
+
+  return {
+    variants,
+    node,
+    fallback,
+    landmarks,
+    landmark: (kind: string) => landmarks.get(kind) ?? fallback,
+  };
+}
+
+/** Resolve only the keys read by the silhouette, without building render resources. */
+export function silhouetteKeys(pack: WorldPack): {
+  node: readonly string[];
+  landmark: (kind: string) => readonly string[];
+} {
+  const { node, landmark } = bindVariants(
+    checkObject(pack, 'WorldPack'),
+    'WorldPack',
+    (source, _, context) => {
+      const channels = readChannels(source, context);
+      return [channels.get('stage'), channels.get('height')].filter((key) => key !== undefined);
+    },
+  );
+  return { node, landmark };
+}
+
 /** Compile the shared render resources and resolve instances independently of a backend. */
 export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
   const pack = checkObject(rawPack, 'WorldPack');
@@ -245,8 +357,6 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       ),
     ],
   ]);
-  const variants = new Map<string, CompiledVariant>();
-  const assemblyIds = new Set<string>();
 
   function compileStage(
     stage: Record<string, unknown>,
@@ -300,8 +410,8 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
   function compileVariant(
     source: Record<string, unknown>,
     ref: AssemblyVariantRef,
+    context: string,
   ): CompiledVariant {
-    const context = `variant "${ref.assembly}/${ref.variant}"`;
     const coarseMaterial = checkMaterial(own(source, 'coarseMaterial'), context);
     const planMaterial = checkMaterial(own(source, 'planMaterial'), context);
     const rawSizes = own(source, 'sizes');
@@ -363,31 +473,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       );
     });
 
-    const rawChannels = own(source, 'channels');
-    check(
-      rawChannels === undefined || Array.isArray(rawChannels),
-      `Invalid channels in ${context}`,
-    );
-    const channels = new Map<ChannelMapping['channel'], string>();
-    if (rawChannels !== undefined) {
-      forEachDense(rawChannels, `${context} channels`, (rawMapping, index) => {
-        const mapping = checkObject(rawMapping, `${context} channel ${index}`);
-        const attribute = own(mapping, 'attribute');
-        const channel = own(mapping, 'channel');
-        check(
-          typeof attribute === 'string' &&
-            attribute.length > 0 &&
-            (channel === 'stage' ||
-              channel === 'height' ||
-              channel === 'color' ||
-              channel === 'indicator') &&
-            !channels.has(channel),
-          `Invalid or duplicate channel "${formatValue(channel)}" in ${context}`,
-        );
-        channels.set(channel, attribute);
-      });
-    }
-
+    const channels = readChannels(source, context);
     return {
       ...ref,
       label: `placement of "${ref.assembly}/${ref.variant}"`,
@@ -403,60 +489,11 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     };
   }
 
-  const rawAssemblies = own(pack, 'assemblies');
-  check(
-    Array.isArray(rawAssemblies) && rawAssemblies.length > 0,
-    `Expected assemblies in ${label}`,
+  const { variants, node, fallback, landmarks, landmark } = bindVariants(
+    pack,
+    label,
+    compileVariant,
   );
-  forEachDense(rawAssemblies, `assemblies in ${label}`, (rawAssembly, index) => {
-    const assembly = checkObject(rawAssembly, `assembly ${index} in ${label}`);
-    const assemblyId = addId(assemblyIds, own(assembly, 'id'), label);
-    const rawVariants = own(assembly, 'variants');
-    check(
-      Array.isArray(rawVariants) && rawVariants.length > 0,
-      `Expected variants in assembly "${assemblyId}"`,
-    );
-    const variantIds = new Set<string>();
-    forEachDense(rawVariants, `variants in assembly "${assemblyId}"`, (rawVariant, vIndex) => {
-      const source = checkObject(rawVariant, `variant ${vIndex} in assembly "${assemblyId}"`);
-      const variantId = addId(variantIds, own(source, 'id'), `assembly "${assemblyId}"`);
-      const variant = compileVariant(source, { assembly: assemblyId, variant: variantId });
-      variants.set(resourceId(variant.assembly, variant.variant), variant);
-    });
-  });
-
-  function target(rawRef: unknown, context: string): CompiledVariant {
-    if (!isPlainObject(rawRef)) {
-      throw new RangeError(`Unknown variant for ${context}`);
-    }
-    const assembly = own(rawRef, 'assembly');
-    const variant = own(rawRef, 'variant');
-    const resolved =
-      typeof assembly === 'string' && typeof variant === 'string'
-        ? variants.get(resourceId(assembly, variant))
-        : undefined;
-    check(
-      resolved !== undefined,
-      `Unknown variant "${formatValue(assembly)}/${formatValue(variant)}" for ${context}`,
-    );
-    return resolved;
-  }
-
-  const node = target(own(pack, 'node'), 'node');
-  const fallback = target(own(pack, 'landmarkFallback'), 'landmark fallback');
-  const rawLandmarks = own(pack, 'landmarks');
-  check(
-    rawLandmarks === undefined || isPlainObject(rawLandmarks),
-    `Invalid landmarks map in ${label}`,
-  );
-  const landmarks = new Map<string, CompiledVariant>();
-  if (rawLandmarks !== undefined) {
-    for (const kind of Object.keys(rawLandmarks)) {
-      check(kind.length > 0, `Invalid landmark kind in ${label}`);
-      landmarks.set(kind, target(rawLandmarks[kind], `landmark "${kind}"`));
-    }
-  }
-
   const specimens: AssemblySpecimen[] = [];
   const catalog = new Map<
     string,
@@ -600,7 +637,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       if (typeof landmarkKind !== 'string' || landmarkKind.length === 0) {
         throw new RangeError(`Invalid landmark kind "${formatValue(landmarkKind)}"`);
       }
-      variant = landmarks.get(landmarkKind) ?? fallback;
+      variant = landmark(landmarkKind);
     }
     // The picker already validated both spans and the Float32 height column.
     const stage = selectStage(variant, rawAttributes);
@@ -674,7 +711,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
         if (typeof kind !== 'string' || kind.length === 0) {
           throw new RangeError(`Invalid landmark kind "${formatValue(kind)}"`);
         }
-        variant = landmarks.get(kind) ?? fallback;
+        variant = landmark(kind);
       }
       footprint = copyFootprint(own(rawSource, 'footprint'), variant.label);
       envelope = normZero(

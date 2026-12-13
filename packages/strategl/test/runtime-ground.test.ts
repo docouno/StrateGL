@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildSpatialIndex, getTransferList, packScene, type PlacedScene } from '../src/layout.js';
 import { sectionColumns } from '../src/layout/columns.js';
+import { drain } from '../src/layout/steps.js';
 import { createDecorationBuilder, createGroundBuilder } from '../src/runtime/ground.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -179,7 +180,7 @@ describe('runtime ground preparation', () => {
       buildSpatialIndex({
         ...snapshot,
         chunks: snapshot.chunks.map((chunk) =>
-          chunk.corridors.t1[0] === 1 ? { ...chunk, corridors: sectionColumns([]) } : chunk,
+          chunk.corridors.t1[0] === 1 ? { ...chunk, corridors: drain(sectionColumns([])) } : chunk,
         ),
       }),
     ).toThrow('Missing snapshot path section');

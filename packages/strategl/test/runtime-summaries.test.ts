@@ -354,6 +354,44 @@ function placed(values: readonly [number, number, number, number][]): PlacedScen
   };
 }
 
+it('draws all contact pages together with one footprint and the highest port bound', () => {
+  const high = 1 + 2 ** -30;
+  const base = placed([[11, 11, 1, high]]);
+  // Repeat the first 512 positions to exercise the shared overlay cache.
+  const ports = Array.from({ length: 1025 }, (_, i) => ({
+    id: 'p' + i,
+    side: 'uMin' as const,
+    u: 0,
+    v: (i % 512) / 512,
+    z: i === 1024 ? 0 : high,
+  }));
+  const scene = { ...base, nodes: [{ ...base.nodes[0]!, ports }] };
+  for (const adaptive of [false, true]) {
+    const { frame, binding } = prepare(scene, adaptive);
+    if (adaptive) {
+      expect(binding.lod!.detail.flat().map(({ bounds }) => bounds.maxHeightZ)).toEqual([high]);
+    }
+    for (const mode of ['plan', 'isometric'] as const) {
+      const camera = { ...whole, mode, zoom: 30 };
+      const full = frame(camera);
+      expect(full.visible).toBe(1);
+      expect(full.decor.map(({ color }) => color)).toEqual([
+        'outline',
+        'contact',
+        'contact',
+        'contact',
+      ]);
+      expect(full.decor.map(({ segments }) => segments.length / 15)).toEqual([4, 8192, 8192, 16]);
+      expect(full.decor.at(-1)!.segments[2]).toBe(0);
+      if (adaptive) {
+        const tight = frame(camera, ports.length * 16);
+        expect(tight.visible).toBe(1);
+        expect(tight.decor).toEqual([]);
+      }
+    }
+  }
+});
+
 it('keeps depth local to each volume page while allowing a taller peak after a patch', () => {
   const scene = placed(
     Array.from({ length: 65 }, (_, i) => [1 + (i % 9), 1 + Math.floor(i / 9), 1, i === 64 ? 4 : 3]),

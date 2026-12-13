@@ -1,8 +1,7 @@
 const RUN = 1024;
 
-/** Sort sweep events, tiles and cells in stable order. The input doubles as
- * scratch space. Yield within each merge, including the final linear pass. */
-export function* sortSummary<T>(items: T[], compare: (a: T, b: T) => number): Generator<void, T[]> {
+/** The input doubles as scratch space. Yield inside each merge, including the final pass. */
+export function* stableSort<T>(items: T[], compare: (a: T, b: T) => number): Generator<void, T[]> {
   const size = items.length;
   if (size <= RUN) {
     return items.sort(compare);

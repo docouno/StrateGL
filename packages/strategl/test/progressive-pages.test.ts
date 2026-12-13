@@ -86,9 +86,12 @@ it.each(['overview', 'complete'] as const)(
 it.each([
   { nodes: 48, ports: 4, split: false },
   { nodes: 48, ports: 64, split: true },
-  { nodes: 1, ports: 600, split: false },
+  { nodes: 3, ports: 200, split: true },
+  { nodes: 1, ports: 512, split: false },
+  { nodes: 1, ports: 600, split: true },
+  { nodes: 1, ports: 12_000, split: true },
 ])(
-  'keeps objects whole while preparing and uploading $nodes × $ports ports',
+  'bounds each step while preparing and uploading rings for $nodes × $ports ports',
   ({ nodes, ports, split }) => {
     const input = {
       containers: [{ id: 'r', parentId: null }],
@@ -115,6 +118,7 @@ it.each([
     const prepared: number[] = [];
     const uploaded: number[] = [];
     let segments = 0;
+    let outlines = 0;
     let pages = 0;
     const backend = {
       state: 'ready' as const,
@@ -124,7 +128,8 @@ it.each([
       installSceneChunk(_id: string, _chunk: descriptors.ChunkData, overlay?: RenderOverlay) {
         if (overlay) {
           pages++;
-          segments += contacts(overlay.polylines);
+          segments += segmentCount(overlay.polylines, 'contact');
+          outlines += segmentCount(overlay.polylines, 'outline');
         }
       },
       setChunk() {},
@@ -139,8 +144,12 @@ it.each([
       backend,
     );
     const checked = vi.spyOn(descriptors, 'checkLines');
-    while (!steps.next().done) {
-      const count = checked.mock.calls.reduce((sum, [lines]) => sum + contacts(lines), 0);
+    let step = steps.next();
+    while (!step.done) {
+      const count = checked.mock.calls.reduce(
+        (sum, [lines]) => sum + segmentCount(lines, 'contact'),
+        0,
+      );
       if (count) {
         prepared.push(count);
       }
@@ -149,21 +158,29 @@ it.each([
         uploaded.push(segments);
         segments = 0;
       }
+      step = steps.next();
     }
     checked.mockRestore();
     const total = nodes * ports * 16;
+    expect(outlines).toBe(nodes * 4);
+    if (nodes === 1) {
+      expect(step.value.lod!.detail.flat()).toHaveLength(1);
+    }
     expect(pages > 1).toBe(split);
     for (const batches of [prepared, uploaded]) {
       expect(batches.reduce((a, b) => a + b, 0)).toBe(total);
       expect(batches.length > 1).toBe(split);
-      expect(batches.every((n) => n % (ports * 16) === 0)).toBe(true);
+      expect(Math.max(...batches)).toBeLessThanOrEqual(512 * 16);
+      const unit = ports > 512 ? 16 : ports * 16;
+      expect(batches.every((n) => n % unit === 0)).toBe(true);
     }
   },
 );
 
-function contacts(lines: RenderOverlay['polylines']): number {
-  return (
-    (lines.find(({ color }) => color === 'contact')?.segments.length ?? 0) /
-    descriptors.SEGMENT_STRIDE
+function segmentCount(lines: RenderOverlay['polylines'], color: 'contact' | 'outline'): number {
+  return lines.reduce(
+    (count, line) =>
+      count + (line.color === color ? line.segments.length / descriptors.SEGMENT_STRIDE : 0),
+    0,
   );
 }

@@ -23,7 +23,7 @@ import {
   type SlotGroup,
 } from './weighted-order.js';
 import { measure, safeInteger, SLOT_PITCH } from './shelves.js';
-import { afterRead, checkPort, uint32, type ReadSignal } from './validation.js';
+import { afterRead, checkPort, ReadBudget, uint32, type ReadSignal } from './validation.js';
 
 /** Read inherited options and getters exactly once before validating or cloning. */
 export function captureLayout(
@@ -88,11 +88,12 @@ function* groupUnits(
   peakRank: number,
   links: Adjacency,
   groups: SlotGroup[],
+  budget: ReadBudget,
 ): Generator<void> {
   const cells = new Map<number, Box[]>();
   const stride = Math.ceil(root.spanU / CELL_WIDTH);
   for (let i = 0; i < units.length; i++) {
-    if (i && i % 2048 === 0) {
+    if (budget.spent()) {
       yield;
     }
     const row = Math.floor(i / grid.columns);
@@ -112,9 +113,8 @@ function* groupUnits(
     cell.push({ u, v, spanU: 1, spanV: 1 });
   }
   let first = 0;
-  let processed = 0;
   for (const slots of cells.values()) {
-    if (++processed % 1024 === 0) {
+    if (budget.spent()) {
       yield;
     }
     const members = units.slice(first, first + slots.length);
@@ -144,11 +144,12 @@ export function* planLayout(
   const { order, owners, containers } = prepared;
   const links = yield* localLinks(owners, graph.edges);
   yield* weightedOrder(order, links);
+  const budget = new ReadBudget();
   for (let i = order.length - 1; i >= 0; i--) {
     if (i && i % 512 === 0) {
       yield;
     }
-    yield* measure(order[i]!, prepared, layout);
+    yield* measure(order[i]!, prepared, layout, budget);
   }
 
   // Every offset is nonnegative and every rectangle lies inside this primary.
@@ -172,6 +173,9 @@ export function* planLayout(
     const { container, children, leaf, fragmentId, u, v, spanU, spanV } = group;
     const { id, parentId, ports } = container;
     for (const port of ports ?? []) {
+      if (budget.spent()) {
+        yield;
+      }
       checkPort(port, spanU, spanV, id);
     }
     fragments.push({
@@ -186,6 +190,9 @@ export function* planLayout(
       ...(ports === undefined ? {} : { ports }),
     });
     for (const child of children) {
+      if (budget.spent()) {
+        yield;
+      }
       child.u += u;
       child.v += v;
     }
@@ -203,17 +210,16 @@ export function* planLayout(
         spanV: leaf.spanV,
         grid,
       });
-      for (let i = 0; i < sites.length; i++) {
-        if (i && i % 2048 === 0) {
+      for (const site of sites) {
+        if (budget.spent()) {
           yield;
         }
-        const site = sites[i]!;
         site.u += lu;
         site.v += lv;
         groups.push({ members: [site.rank], slots: [site] });
       }
       if (grid && units.length) {
-        yield* groupUnits(grid, units, root, peakRank, links, groups);
+        yield* groupUnits(grid, units, root, peakRank, links, groups, budget);
       }
     }
   }

@@ -1,7 +1,10 @@
+import { own } from '../guards.js';
 import type { GraphEdges } from '../layout/edges.js';
 import type { GraphInput } from '../layout/graph.js';
-import type { Attributes, LayoutGraph, Port } from '../layout/model.js';
+import type { LayoutGraph, Port } from '../layout/model.js';
 import { checkId } from '../layout/validation.js';
+import { silhouetteKeys } from '../world/compile.js';
+import type { WorldPack } from '../world/types.js';
 
 /** The worker only needs each ID once. References are source table offsets. */
 export interface GraphColumns {
@@ -14,15 +17,14 @@ export interface GraphColumns {
   readonly heights: Float64Array<ArrayBuffer>;
   readonly kinds: string[];
   readonly ports: Map<number, readonly Port[]>;
-  readonly attributes: Map<number, Attributes>;
+  readonly attributes: Map<number, Record<string, number>>;
 }
 
-export function* encodeInput({
-  nodes,
-  landmarks,
-  containers,
-  edges,
-}: GraphInput): Generator<void, GraphColumns> {
+export function* encodeInput(
+  { nodes, landmarks, containers, edges }: GraphInput,
+  worldPack: WorldPack,
+): Generator<void, GraphColumns> {
+  const keys = silhouetteKeys(worldPack);
   const size = nodes.length + landmarks.length;
   const containerIds = new Array<string>(containers.length);
   const parents = new Uint32Array(containers.length);
@@ -58,7 +60,7 @@ export function* encodeInput({
   const spans = new Float64Array(size * 2);
   const heights = new Float64Array(size);
   const kinds = new Array<string>(landmarks.length);
-  const attributes = new Map<number, Attributes>();
+  const attributes = new Map<number, Record<string, number>>();
   for (let i = 0; i < size; i++) {
     if ((i & 2047) === 2047) {
       yield;
@@ -82,7 +84,20 @@ export function* encodeInput({
       ports.set(i, row.ports);
     }
     if (row.attributes !== undefined) {
-      attributes.set(i, row.attributes);
+      // Only numeric stage and height inputs affect the silhouette. Capture
+      // already checked every scalar, including the fields kept on the client.
+      const selected = i < nodes.length ? keys.node : keys.landmark(kinds[i - nodes.length]!);
+      let values: Record<string, number> | undefined;
+      for (const key of selected) {
+        const value = own(row.attributes, key);
+        if (typeof value === 'number') {
+          values ??= Object.create(null) as Record<string, number>;
+          values[key] = value;
+        }
+      }
+      if (values) {
+        attributes.set(i, values);
+      }
     }
   }
   return {

@@ -4,9 +4,9 @@ import { captureLayout } from '../layout/layout-graph.js';
 import { afterRead } from '../layout/validation.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { runTransport } from '../transport.js';
-import { listenForAbort } from './abort.js';
+import { listenForAbort, stopWork } from './abort.js';
 import type { WorldPack } from '../world/types.js';
-import { fingerprint, saveSnapshot, verifySnapshot } from './cache.js';
+import { captureSnapshot, fingerprint, saveSnapshot, verifySnapshot } from './cache.js';
 import { validateDelivery, type GraphDelivery, type CompleteDelivery } from './delivery.js';
 import {
   copyVersion,
@@ -30,7 +30,7 @@ export class Opening {
   readonly version: GraphVersion;
   readonly work: AbortController = new AbortController();
   private readonly transport = new AbortController();
-  private unsubscribe: (() => void) | undefined;
+  private cancellation: ReturnType<typeof listenForAbort>;
   private execution: Update['execution'];
   private completed = false;
   private source: GraphSource | undefined;
@@ -84,15 +84,7 @@ export class Opening {
       if (cache !== undefined) {
         this.execution = 'snapshot';
         try {
-          // Read the envelope before cloning the data. A host getter can
-          // replace the installation and release the remaining fields.
-          this.snapshot = structuredClone({
-            format: afterRead(cache.format, guard),
-            version: afterRead(cache.version, guard),
-            fingerprint: afterRead(cache.fingerprint, guard),
-            result: afterRead(cache.result, guard),
-            checksum: afterRead(cache.checksum, guard),
-          });
+          this.snapshot = captureSnapshot(cache, guard);
         } catch {
           guard.throwIfAborted();
           this.cacheError = 'Unreadable graph snapshot';
@@ -122,7 +114,7 @@ export class Opening {
       return;
     }
     try {
-      this.unsubscribe = listenForAbort(source.signal, this.cancel, this.work.signal);
+      this.cancellation = listenForAbort(source.signal, this.cancel, this.work.signal);
       if (this.work.signal.aborted) {
         return;
       }
@@ -194,6 +186,7 @@ export class Opening {
       },
       {
         controller: this.transport,
+        cancellation: this.cancellation?.signal,
         workerFactory: source.workerFactory,
         worldPack: this.pack,
         onComplete: (delivery, targets) => {
@@ -222,8 +215,8 @@ export class Opening {
   }
 
   private release(): void {
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
+    this.cancellation?.release();
+    this.cancellation = undefined;
     this.source = undefined;
     this.snapshot = undefined;
   }
@@ -288,12 +281,12 @@ export class Opening {
     }
     // Unwind staged uploads and the pending binding before terminate() can
     // install another scene with a different set of templates.
-    this.work.abort();
+    stopWork(this.work);
     this.release();
     try {
       this.discard();
     } finally {
-      this.transport.abort();
+      stopWork(this.transport);
     }
   }
 }

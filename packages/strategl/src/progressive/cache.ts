@@ -1,7 +1,21 @@
-import { check, isAttachedArrayBuffer, isPlainObject, typedArrayLength } from '../guards.js';
+import {
+  check,
+  isAttachedArrayBuffer,
+  isPlainObject,
+  typedArrayBuffer,
+  typedArrayLength,
+} from '../guards.js';
+import { drain } from '../layout/steps.js';
+import { afterRead, type ReadSignal } from '../layout/validation.js';
 import type { WorldPack } from '../world/types.js';
 import type { CompleteDelivery } from './delivery.js';
-import { sameVersion, type GraphSnapshot, type GraphSource, type GraphVersion } from './source.js';
+import {
+  copyVersion,
+  sameVersion,
+  type GraphSnapshot,
+  type GraphSource,
+  type GraphVersion,
+} from './source.js';
 import { runSteps } from './steps.js';
 
 const FORMAT = 'strategl.graph.1';
@@ -126,16 +140,23 @@ export function fingerprint(
   );
 }
 
-/** A published delivery is immutable. Preserve shared fragments, cells and
- * column buffers while copying it into the host's ownership in bounded steps. */
-function* copyDelivery(result: CompleteDelivery): Generator<void, CompleteDelivery> {
+const COLUMN_TYPES = [Float64Array, Float32Array, Uint32Array, Int32Array];
+
+/** Preserve shared fragments, cells and column buffers in both directions. */
+function* copyDelivery(
+  result: CompleteDelivery,
+  signal: ReadSignal,
+): Generator<void, CompleteDelivery> {
   const copies = new WeakMap<object, object>();
   let visited = 0;
   function* copy(value: unknown): Generator<void, unknown> {
+    // The getter that returned this value may have released the remaining fields.
+    signal.throwIfAborted();
     if (++visited % 1024 === 0) {
       yield;
     }
     if (value === null || typeof value !== 'object') {
+      check(typeof value !== 'function' && typeof value !== 'symbol', 'Invalid graph cache value');
       return value;
     }
     const known = copies.get(value);
@@ -143,14 +164,30 @@ function* copyDelivery(result: CompleteDelivery): Generator<void, CompleteDelive
       return known;
     }
     if (Array.isArray(value)) {
-      const rows = new Array<unknown>(value.length);
+      const rows = new Array<unknown>(afterRead(value.length, signal));
       copies.set(value, rows);
       for (let i = 0; i < rows.length; i++) {
+        check(afterRead(Object.hasOwn(value, i), signal), 'Sparse graph cache input');
         rows[i] = yield* copy(value[i]);
       }
       return rows;
     }
-    if (value instanceof ArrayBuffer) {
+    if (ArrayBuffer.isView(value)) {
+      // Use the actual column type and range even when a host shadows properties.
+      const tag: unknown = Reflect.get(Uint8Array.prototype, Symbol.toStringTag, value);
+      const View = COLUMN_TYPES.find((type) => type.name === tag);
+      check(View !== undefined, 'Unsupported graph cache column');
+      const offset = Reflect.get(Uint8Array.prototype, 'byteOffset', value);
+      const buffer = yield* copy(typedArrayBuffer(value));
+      check(isAttachedArrayBuffer(buffer), 'Invalid graph cache buffer');
+      const view = new View(buffer, offset, typedArrayLength(value));
+      copies.set(value, view);
+      return view;
+    }
+    const record = !(value instanceof ArrayBuffer) && isPlainObject(value);
+    signal.throwIfAborted();
+    if (!record) {
+      check(isAttachedArrayBuffer(value), 'Invalid graph cache buffer');
       const source = new Uint8Array(value);
       const bytes = new Uint8Array(source.length);
       copies.set(value, bytes.buffer);
@@ -160,30 +197,39 @@ function* copyDelivery(result: CompleteDelivery): Generator<void, CompleteDelive
       }
       return bytes.buffer;
     }
-    if (ArrayBuffer.isView(value)) {
-      const buffer = yield* copy(value.buffer);
-      check(isAttachedArrayBuffer(buffer), 'Invalid graph cache buffer');
-      const View = value.constructor as new (
-        buffer: ArrayBuffer,
-        offset: number,
-        length: number,
-      ) => ArrayBufferView;
-      const view = new View(buffer, value.byteOffset, typedArrayLength(value));
-      copies.set(value, view);
-      return view;
-    }
-    check(isPlainObject(value), 'Unsupported graph cache input');
-    const fields = { ...value };
+    const fields: Record<string, unknown> = {};
     copies.set(value, fields);
-    for (const key of Object.keys(fields)) {
-      const field = fields[key];
-      if (field && typeof field === 'object') {
-        fields[key] = yield* copy(field);
+    for (const key of afterRead(Object.getOwnPropertyNames(value), signal)) {
+      if (!afterRead(Object.prototype.propertyIsEnumerable.call(value, key), signal)) {
+        continue;
+      }
+      const field = yield* copy(value[key]);
+      if (key in fields) {
+        // Prototype names, including __proto__, are ordinary attribute keys.
+        Object.defineProperty(fields, key, {
+          value: field,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } else {
+        fields[key] = field;
       }
     }
     return fields;
   }
   return (yield* copy(result)) as CompleteDelivery;
+}
+
+/** Take ownership before the host can transfer its buffers on return. */
+export function captureSnapshot(cache: GraphSnapshot, signal: ReadSignal): GraphSnapshot {
+  return {
+    format: afterRead(cache.format, signal),
+    version: copyVersion(afterRead(cache.version, signal), signal),
+    fingerprint: afterRead(cache.fingerprint, signal),
+    result: drain(copyDelivery(afterRead(cache.result, signal), signal)),
+    checksum: afterRead(cache.checksum, signal),
+  };
 }
 
 export async function saveSnapshot(
@@ -203,7 +249,7 @@ export async function saveSnapshot(
       reject(reason instanceof Error ? reason : new Error('Graph snapshot cancelled'));
     };
     signal.addEventListener('abort', cancel, { once: true });
-    runSteps(copyDelivery(result), resolve, reject, signal);
+    runSteps(copyDelivery(result, signal), resolve, reject, signal);
   }).finally(() => signal.removeEventListener('abort', cancel));
   const copy = { ...context, result: delivery };
   const checksum = await digest(copy, signal);

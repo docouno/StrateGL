@@ -99,7 +99,7 @@ The same snapshot drives both projections. Full and Coarse geometry stay residen
 
 A scalar update looks up one source row and patches its retained instance ranges, including any affected highlight. A height change updates the affected cells, totals and promoted objects along the path from the terminal part to the root. A changed scalar with no visual mapping updates only the snapshot. Theme changes apply per-view colors on draw. Replacing the scene or the pack prepares resources for the whole scene. The next frame after any visual change still performs its usual culling and draw. Context restoration uploads the current atlas and retained resources and resumes rendering.
 
-`getStats()` reads the last successful composite frame and the current backend state. It is safe to poll without starting the render loop.
+`getStats()` reads the last successful composite frame and the current backend state. A terminal backend failure preserves that frame's statistics even as the engine clears its targets. Replacing or revoking a graph clears its detail and instance counts immediately. Polling does not start the render loop.
 
 - `frameId` advances once per successful frame. `frameAtMs` is its start time on the window's monotonic clock. `frameTimeMs` is the interval between consecutive frames in an active series and is `null` on the first frame or when rendering resumes from idle.
 - `cpuFramePrepMs` covers the successful frame's viewport check, camera updates, and submission preparation. It excludes GPU submission, earlier resize attempts and observer delivery, work done by setters outside the frame, and asynchronous context restore.

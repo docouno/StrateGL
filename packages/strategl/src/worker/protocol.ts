@@ -4,7 +4,7 @@ import type { WireDelivery } from '../progressive/wire.js';
 import type { WorldPack } from '../world/types.js';
 import type { GraphColumns } from './input.js';
 
-export const PROTOCOL = 'strategl.layout.1';
+export const PROTOCOL = 'strategl.layout.2';
 
 export interface Job {
   readonly format: typeof PROTOCOL;

@@ -43,6 +43,10 @@ class Ranks {
   }
 
   private slot(id: string): number {
+    // Let the native map handle long keys instead of scanning a hub ID on every edge.
+    if (id.length > 128) {
+      return -1;
+    }
     let hash = 2166136261;
     for (let i = 0; i < id.length; i++) {
       hash = Math.imul(hash ^ id.charCodeAt(i), 16777619);

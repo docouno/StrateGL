@@ -8,6 +8,8 @@ import {
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
+import { drain } from './steps.js';
+import type { ReadBudget } from './validation.js';
 
 /** Each table owns one backing buffer, partitioned into disjoint column views. */
 const objectSchema = {
@@ -251,10 +253,15 @@ export function readGeometryColumns<T extends GroundColumns | SectionColumns | P
   return views as T;
 }
 
-function encoder<S extends Schema>(schema: S) {
+type Encoder<S extends Schema> = (
+  rows: readonly Row<S>[],
+  budget?: ReadBudget,
+) => Generator<void, Columns<S>>;
+
+function encoder<S extends Schema>(schema: S): Encoder<S> {
   const fields = Object.entries(schema).map(([key, type]) => ({ key, View: columnTypes[type] }));
   const rowBytes = fields.reduce((sum, { View }) => sum + View.BYTES_PER_ELEMENT, 0);
-  return (rows: readonly Row<S>[]): Columns<S> => {
+  return function* (rows: readonly Row<S>[], budget?: ReadBudget): Generator<void, Columns<S>> {
     const buffer = new ArrayBuffer(rows.length * rowBytes);
     const columns: Record<string, ArrayBufferView> = {};
     let offset = 0;
@@ -262,6 +269,9 @@ function encoder<S extends Schema>(schema: S) {
       const column = new View(buffer, offset, rows.length);
       offset += column.byteLength;
       for (let row = 0; row < rows.length; row++) {
+        if (budget?.spent()) {
+          yield;
+        }
         column[row] = rows[row]![key]!;
       }
       columns[key] = column;
@@ -270,17 +280,14 @@ function encoder<S extends Schema>(schema: S) {
   };
 }
 
-export const objectColumns: (rows: ObjectRow[]) => ObjectColumns =
-  /* @__PURE__ */ encoder(objectSchema);
-export const groundColumns: (rows: GroundRow[]) => GroundColumns =
-  /* @__PURE__ */ encoder(groundSchema);
-export const sectionColumns: (rows: SectionRow[]) => SectionColumns =
-  /* @__PURE__ */ encoder(sectionSchema);
+export const objectColumns: Encoder<typeof objectSchema> = /* @__PURE__ */ encoder(objectSchema);
+export const groundColumns: Encoder<typeof groundSchema> = /* @__PURE__ */ encoder(groundSchema);
+export const sectionColumns: Encoder<typeof sectionSchema> = /* @__PURE__ */ encoder(sectionSchema);
 const encodeSpans = /* @__PURE__ */ encoder(spanSchema);
 
 export function pathSpanColumns(
   offsets: Uint32Array<ArrayBuffer>,
   rows: PathSpanRow[],
 ): PathSpanColumns {
-  return { offsets, ...encodeSpans(rows) };
+  return { offsets, ...drain(encodeSpans(rows)) };
 }

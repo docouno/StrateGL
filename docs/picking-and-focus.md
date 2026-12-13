@@ -53,17 +53,21 @@ An object's `address` in `PickResult`, `InteractionTarget` and `HighlightTarget`
 
 ### Controlled graph interaction
 
-Capture the exact `installation` object from `onGraphState` when handling a proposal. Pass it to `sync` when accepting that proposal, including in an asynchronous callback. For example, a host with a controlled selection can use this pattern.
+Capture the exact `installation` object from `onGraphState` when handling a proposal. Pass it to `sync` only if the same installation is still active when confirmation arrives. Clear the token before calling `setGraph` or `setScene`. The engine can remove the old targets before the new graph reports `loading`.
 
 ```ts
-import { mount, type GraphInstallation } from 'strategl';
+import { mount, type GraphInstallation, type GraphSource } from 'strategl';
 
+const lod = { maxInstances: 100_000 };
 let current: GraphInstallation | undefined;
 const engine = mount(container, {
   graph,
-  lod: { maxInstances: 100_000 },
+  lod,
   onGraphState(event) {
     current = event.stage === 'revoked' ? undefined : event.installation;
+  },
+  onStateChange(state) {
+    if (state === 'failed' || state === 'disposed') current = undefined;
   },
   interaction: {
     selection: [],
@@ -78,9 +82,16 @@ const engine = mount(container, {
     },
   },
 });
+
+export function replaceGraph(next: GraphSource) {
+  current = undefined;
+  engine.setGraph(next, { lod });
+}
 ```
 
-The same rule applies to `sync({ installation, hover })`. Each `setGraph` starts a new installation, even with identical IDs and versions. Missing or stale tokens and IDs absent from the current catalog are rejected. Only the first installation uses the mount's initial values, limited to IDs present on its first delivery. Explicit scenes reject graph tokens. Clear the host's pending confirmations, selection, names and saved snapshots whenever access is revoked. Invalidate pending confirmations when switching to an explicit scene or disposing the engine as well.
+The backend's `failed` and `disposed` states end interaction. A `failed` or `cancelled` event from `onGraphState` can leave an authorized overview interactive, so keep its token.
+
+The same rule applies to `sync({ installation, hover })`. Each `setGraph` starts a new installation, even with identical IDs and versions. Missing or stale tokens and IDs absent from the current catalog are rejected. Only the first installation uses the mount's initial values, limited to IDs present on its first delivery. Explicit scenes reject graph tokens. Clear the host's pending confirmations, selection, names and saved snapshots whenever access is revoked.
 
 `revokeGraph()` synchronously clears the engine's graph, highlights, held and pending gestures, hover, selection, focus and pending focus return. Both live regions and hidden tree entries lose their labels even when the surface lacks DOM focus. Cancelling unfinished work can preserve a previously displayed authorized overview.
 
