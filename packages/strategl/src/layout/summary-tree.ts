@@ -279,8 +279,8 @@ function* subdivide(
 
 interface SummaryTree {
   order: (Omit<Part, 'children'> & { children: number[]; parent: number })[];
-  regionByFragment: Int32Array;
-  regionByRank: Int32Array;
+  regionByFragment: Int32Array<ArrayBuffer>;
+  regionByRank: Int32Array<ArrayBuffer>;
 }
 
 export function* buildSummaryTree(

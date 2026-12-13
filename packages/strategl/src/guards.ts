@@ -15,6 +15,24 @@ export function afterRead<T>(value: T, signal?: ReadSignal): T {
   return value;
 }
 
+/** Inspecting a host exception can itself throw or cancel the operation. */
+export function errorMessage(error: unknown, fallback: string, signal?: ReadSignal): string {
+  try {
+    signal?.throwIfAborted();
+    if (error instanceof Error) {
+      // The prototype lookup can run host code before we read the message.
+      signal?.throwIfAborted();
+      const message: unknown = error.message;
+      if (typeof message === 'string') {
+        return message;
+      }
+    }
+  } catch {
+    // The failure still needs a diagnostic if the original error is unreadable.
+  }
+  return fallback;
+}
+
 export function isPlainObject(
   value: unknown,
   signal?: ReadSignal,

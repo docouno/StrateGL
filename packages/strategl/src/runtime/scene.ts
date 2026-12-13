@@ -1,7 +1,7 @@
 import { afterRead, check, type ReadSignal } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
-import { createSnapshotEditor, type AttributePatch } from '../layout/handle.js';
+import { createSnapshotEditor, snapshotEdits, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { buildOverviewIndex } from '../layout/overview-index.js';
@@ -111,6 +111,7 @@ export type SceneBinding = ResidentBinding | OverviewBinding;
 
 export interface ResidentBinding {
   readonly snapshot: SceneSnapshot;
+  readonly initialEdit: number;
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
   readonly lod: LodPages | undefined;
@@ -347,6 +348,7 @@ function* bind(
     };
   }
   const { snapshot } = source;
+  const initialEdit = snapshotEdits(snapshot);
   const index = source.phase === 'complete' ? source.index : buildSpatialIndex(snapshot);
   const handle = source.phase === 'placed' ? createSnapshotEditor(snapshot) : undefined;
   const bounds =
@@ -477,6 +479,7 @@ function* bind(
 
   return {
     snapshot,
+    initialEdit,
     world,
     index,
     lod: summary && lodPages!.finish(summary),
@@ -531,7 +534,6 @@ function* bind(
           ? afterRead({ ...attributes }, signal)
           : undefined;
       const patch = handle.patchAttribute(id, key, value, signal);
-      signal?.throwIfAborted();
       if (previous) {
         press!.attributes.set(id, previous);
       }

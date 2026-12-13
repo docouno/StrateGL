@@ -85,6 +85,9 @@ mount({}, { scene });
 
 declare const input: LayoutGraph;
 declare const initialSnapshot: GraphSnapshot;
+const { regionByRank, regionByFragment } = initialSnapshot.result.model;
+const columns: ArrayBuffer[] = [regionByRank.buffer, regionByFragment.buffer];
+void new Blob(columns);
 const graph: GraphSource = {
   input,
   version: initialSnapshot.version,

@@ -104,6 +104,14 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
   return addresses;
 }
 
+// A synchronous callback can edit a different chunk through another handle.
+// Track successful edits locally without scanning chunks or changing the DTO.
+const edits = new WeakMap<SceneSnapshot, number>();
+
+export function snapshotEdits(snapshot: SceneSnapshot): number {
+  return edits.get(snapshot) ?? 0;
+}
+
 export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
   const editor = createSnapshotEditor(snapshot);
   return {
@@ -172,6 +180,8 @@ export function createSnapshotEditor(snapshot: SceneSnapshot) {
       });
       signal?.throwIfAborted();
       Object.defineProperty(chunk, 'attributeRevision', { value: attributeRevision });
+      signal?.throwIfAborted();
+      edits.set(snapshot, snapshotEdits(snapshot) + 1);
       return {
         ...address,
         key,

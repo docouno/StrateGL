@@ -1,4 +1,4 @@
-import { afterRead, check, type ReadSignal } from '../guards.js';
+import { afterRead, check, errorMessage, type ReadSignal } from '../guards.js';
 import {
   attachControllerAccessibility,
   type AccessibilityHandle,
@@ -23,7 +23,7 @@ import {
 } from '../interaction/target-index.js';
 import { SUMMARY } from '../layout/detail.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
-import type { AttributePatch } from '../layout/handle.js';
+import { snapshotEdits, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
@@ -946,7 +946,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (!replacement || pending !== replacement || opening !== owner) {
         throw error;
       }
-      owner!.fail(error instanceof Error ? error.message : 'Frame preparation failed');
+      owner!.fail(errorMessage(error, 'Frame preparation failed', owner!.work.signal));
     } finally {
       if (replacement && replacement === pending) {
         presentation?.discard();
@@ -1146,7 +1146,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const id = ++generation;
     const { signal } = job.work;
     const fail = (error: unknown) =>
-      job.fail(error instanceof Error ? error.message : 'Graph preparation failed');
+      job.fail(errorMessage(error, 'Graph preparation failed', signal));
     runSteps(
       prepareGraphScene(delivery, attachment!.world, 'scene:' + id, accents, lod, renderer),
       (binding) => {
@@ -1220,7 +1220,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       !!next.lod,
     );
     check(
-      !disposed && generation === revision && scene === previous && !opening,
+      !disposed &&
+        generation === revision &&
+        scene === previous &&
+        !opening &&
+        snapshotEdits(next.snapshot) === next.initialEdit,
       'Scene changed during preparation',
     );
     installationBackend();
@@ -1463,17 +1467,29 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (current && current.snapshot === undefined) {
         throw new Error('Expected a placed scene');
       }
-      publishScene(current, prepared);
+      try {
+        publishScene(current, prepared);
+      } finally {
+        // A terminated worker can edit the candidate before publication.
+        // If publication fails, observers still need the empty selection.
+        if (previous && !scene && !opening) {
+          presentation?.flush();
+        }
+      }
     },
     patchAttribute(id, key, value) {
       const current = editable();
       const renderer = active();
       return mutate(() => {
-        // A borrowed getter can remount even the same snapshot. Its new
-        // binding owns both the attribute revision and the instance pages.
+        // A getter can remount the same snapshot or change a competing
+        // peak on this binding while its replacement is being resolved.
+        const before = snapshotEdits(current.snapshot);
         const owner: ReadSignal = {
           throwIfAborted() {
-            check(scene === current && !disposed, 'Scene changed during preparation');
+            check(
+              scene === current && !disposed && snapshotEdits(current.snapshot) === before,
+              'Scene changed during preparation',
+            );
           },
         };
         const { patch, reshaped, visualChanged, changes } = current.patch(
@@ -1638,6 +1654,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   // before acquiring either one.
   check(!mounted.has(container), 'Container already has a mounted engine');
   check(snapshot === undefined || !borrowed.has(snapshot), 'Scene is already mounted');
+  if (scene?.snapshot) {
+    check(snapshotEdits(scene.snapshot) === scene.initialEdit, 'Scene changed during preparation');
+  }
   attachment = { container, surface, canvas, pack, world };
   mounted.add(container);
   if (snapshot) {

@@ -81,9 +81,9 @@ export interface SummaryHierarchy {
   readonly regions: readonly SummaryRegion[];
   readonly root: number;
   /** Primary part for each fragment. */
-  readonly regionByFragment: Int32Array;
+  readonly regionByFragment: Int32Array<ArrayBuffer>;
   /** Terminal part for each source rank, nodes first. */
-  readonly regionByRank: Int32Array;
+  readonly regionByRank: Int32Array<ArrayBuffer>;
 }
 
 export interface SummaryModel extends SummaryHierarchy {

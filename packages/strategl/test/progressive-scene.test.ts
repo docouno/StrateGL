@@ -7,6 +7,7 @@ import {
   type TargetIndex,
 } from '../src/interaction/target-index.js';
 import { encodeEdges } from '../src/layout/edges.js';
+import { readGraph } from '../src/layout/graph.js';
 import type { LayoutOptions } from '../src/layout/model.js';
 import { drain } from '../src/layout/steps.js';
 import { produceGraph } from '../src/progressive/delivery.js';
@@ -14,7 +15,7 @@ import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
-import { prepareGraphScene, type SceneBinding } from '../src/runtime/scene.js';
+import { prepareGraphScene, prepareScene, type SceneBinding } from '../src/runtime/scene.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -98,6 +99,58 @@ function renderer() {
     },
   };
 }
+
+it('reserves full page slots for stage changes only in editable scenes', () => {
+  const pack = structuredClone(Prisms);
+  const variant = pack.assemblies[0]!.variants[0]!;
+  const early = variant.stages[0]!;
+  Object.assign(early, { boxes: early.boxes.slice(0, 1) });
+  Object.assign(variant, {
+    channels: [...variant.channels!, { attribute: 'scale', channel: 'height' }],
+  });
+  const compiled = compileWorldPack(pack);
+  const input = {
+    containers: [{ id: 'r', parentId: null }],
+    nodes: [
+      { id: 'short', containerId: 'r', attributes: { metric: 0, scale: 1 } },
+      { id: 'flat', containerId: 'r', attributes: { metric: 1, scale: 0 } },
+      { id: 'tall', containerId: 'r', attributes: { metric: 1, scale: 1 } },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const flow = produceGraph(drain(readGraph(input)), {}, pack);
+  const delivery = Array.from(flow).find((d) => d?.phase === 'complete');
+  if (delivery?.phase !== 'complete') {
+    throw new Error('Missing complete graph');
+  }
+  const backend = renderer();
+  function slots(binding: SceneBinding) {
+    const pages = binding.lod!.detail.flat();
+    expect(pages).toHaveLength(1);
+    const { geometry } = backend.pages.get(pages[0]!.full)!.volumes![0]!;
+    return Array.from({ length: geometry.length / 6 }, (_, i) => {
+      if (geometry[i * 6 + 3] === 0) {
+        return 'empty';
+      }
+      return geometry[i * 6 + 5] === 0 ? 'flat' : 'box';
+    });
+  }
+  const graph = drain(prepareGraphScene(delivery, compiled, 'graph', undefined, lod, backend));
+  const tall = ['box', 'box', 'box'];
+  expect(slots(graph)).toEqual(['box', 'flat', ...tall]);
+
+  const snapshot = structuredClone(delivery.snapshot);
+  const placed = prepareScene(snapshot, compiled, 'placed', undefined, lod);
+  placed.install(backend);
+  const neighbors = ['flat', 'empty', 'empty', ...tall];
+  expect(slots(placed)).toEqual(['box', 'empty', 'empty', ...neighbors]);
+  const writer = { patchInstances() {} };
+  placed.patch(writer, 'short', 'metric', 1);
+  expect(slots(placed)).toEqual([...tall, ...neighbors]);
+  placed.patch(writer, 'flat', 'scale', 1);
+  expect(slots(placed)).toEqual([...tall, ...tall, ...tall]);
+});
 
 it.each(['plan', 'isometric'] as const)(
   'uploads diagnostics only when the entire visible layer fits in %s',

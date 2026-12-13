@@ -1,3 +1,4 @@
+import { errorMessage } from '../guards.js';
 import { produceGraph } from '../progressive/delivery.js';
 import { toWire } from '../progressive/wire.js';
 import { decodeInput } from './input.js';
@@ -30,7 +31,7 @@ export function installLayoutWorker(): void {
       } catch (error) {
         scope.postMessage({
           ...context,
-          error: error instanceof Error ? error.message : 'Layout failed',
+          error: errorMessage(error, 'Layout failed'),
         });
       }
     },

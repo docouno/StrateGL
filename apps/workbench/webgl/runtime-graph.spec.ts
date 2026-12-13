@@ -1153,6 +1153,66 @@ for (const revoke of [true, false]) {
   );
 }
 
+for (const writer of ['engine', 'handle'] as const) {
+  test('rejects a scene edited during worker teardown by another ' + writer, async ({ page }) => {
+    const handle = await overview(page);
+    const candidate = await handle.evaluateHandle(({ engine, hooks, options }, writer) => {
+      const { api, layout } = window.runtimeLab;
+      const snapshot = layout.packScene(
+        layout.layoutGraph({
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'peak', containerId: 'root' }],
+          edges: [],
+          landmarks: [],
+        }).scene,
+      );
+      engine.interaction.select('summit');
+      const updates: string[][] = [];
+      engine.interaction.subscribe(() => updates.push([...engine.interaction.selection]));
+      hooks.onTerminate = () => {
+        if (writer === 'handle') {
+          layout.openSnapshot(snapshot).patchAttribute('peak', 'metric', 1);
+          return;
+        }
+        const container = document.body.appendChild(document.createElement('div'));
+        const other = api.mount(container, { scene: snapshot });
+        try {
+          other.patchAttribute('peak', 'metric', 1);
+        } finally {
+          other.dispose();
+          container.remove();
+        }
+      };
+      let rejected = false;
+      try {
+        engine.setScene(snapshot, options);
+      } catch (error) {
+        rejected =
+          error instanceof RangeError && error.message === 'Scene changed during preparation';
+      }
+      return { snapshot, options, engine, rejected, updates };
+    }, writer);
+    expect(
+      await candidate.evaluate(({ rejected, updates, snapshot, engine }) => ({
+        rejected,
+        updates,
+        revision: snapshot.chunks[0]!.attributeRevision,
+        target: engine.interaction.getTarget('peak'),
+      })),
+    ).toEqual({ rejected: true, updates: [[]], revision: 1, target: null });
+    expect(await page.evaluate(cleared)).toEqual(empty);
+    expect(
+      await candidate.evaluate(({ engine, snapshot, options }) => {
+        engine.setScene(snapshot, options);
+        return engine.patchAttribute('peak', 'metric', 1);
+      }),
+    ).toBeNull();
+    await expect
+      .poll(() => handle.evaluate(({ engine }) => engine.getStats().detail))
+      .not.toBe('empty');
+  });
+}
+
 for (const action of ['setGraph', 'revokeGraph', 'setScene'] as const) {
   test(
     action + ' clears targets before worker teardown and preserves any nested installation',

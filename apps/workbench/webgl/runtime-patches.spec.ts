@@ -50,6 +50,53 @@ test('stops a patch when a graph replacement releases and remounts its snapshot'
   ]);
 });
 
+test('discards a stale peak when another patch changes the runner-up', async ({ page }) => {
+  await runtimePage(page);
+  const result = await page.evaluate(() => {
+    const { layout, mount } = window.runtimeLab;
+    const scene = layout.packScene(
+      layout.layoutGraph({
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [
+          { id: 'A', containerId: 'root', attributes: { metric: 1 } },
+          { id: 'B', containerId: 'root', attributes: { metric: 0.5 } },
+        ],
+        edges: [],
+        landmarks: [],
+      }).scene,
+    );
+    const engine = mount({ scene, lod: { maxInstances: 4096 } });
+    const runner = scene.nodes[1]!;
+    const attrs = runner.attributes;
+    let armed = true;
+    Object.defineProperty(runner, 'attributes', {
+      get() {
+        if (armed) {
+          armed = false;
+          engine.patchAttribute('B', 'metric', 0);
+        }
+        return attrs;
+      },
+    });
+    let rejected = false;
+    try {
+      engine.patchAttribute('A', 'metric', 0.25);
+    } catch (error) {
+      rejected =
+        error instanceof RangeError && error.message === 'Scene changed during preparation';
+    }
+    return {
+      rejected,
+      metrics: scene.nodes.map((node) => node.attributes['metric']),
+      revision: scene.chunks[0]!.attributeRevision,
+      retry: engine.patchAttribute('A', 'metric', 0.25)?.attributeRevision,
+      repeat: engine.patchAttribute('B', 'metric', 0),
+    };
+  });
+  expect(result).toEqual({ rejected: true, metrics: [1, 0], revision: 1, retry: 2, repeat: null });
+  await rendered(page);
+});
+
 test('patches an interior instance with the same bounded range writes at 100 and 10k rows', async ({
   page,
 }) => {

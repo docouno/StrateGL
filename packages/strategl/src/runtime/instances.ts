@@ -263,6 +263,14 @@ export function prepareInstances(
   const originU = chunk.origin[0]!;
   const originV = chunk.origin[1]!;
   const pages: InstancePage[] = [];
+  function fullCapacity(recipe: AssemblyRender): number {
+    // Only editable scenes need stable offsets across stage changes.
+    if (byId) {
+      return recipe.maxBoxes;
+    }
+    return recipe.height === 0 ? 1 : recipe.boxes.length;
+  }
+
   function install(page: Page, plan: boolean, bounds: Bounds) {
     register(page.id, {
       originU,
@@ -305,7 +313,7 @@ export function prepareInstances(
     let maxHeightZ = 0;
     for (let i = start; i < end; i++) {
       const row = rows[i]!;
-      fullRows += row.recipe.maxBoxes;
+      fullRows += fullCapacity(row.recipe);
       if (regionByRank) {
         maxHeightZ = Math.max(maxHeightZ, row.request.source.heightEnvelope);
       }
@@ -323,7 +331,7 @@ export function prepareInstances(
       for (let i = first; i < next; i++) {
         const entry = rows[i]!;
         const { record, request, u, v, z, recipe } = entry;
-        const capacity = recipe.maxBoxes;
+        const capacity = fullCapacity(recipe);
         encode(fullPage, offset, 'full', u, v, z, recipe);
         encode(coarsePage, i - start, 'coarse', u, v, z, recipe);
         encode(planPage, i - first, 'plan', u, v, z, recipe);

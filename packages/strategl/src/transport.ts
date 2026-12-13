@@ -1,4 +1,4 @@
-import { afterRead, check, isAttachedArrayBuffer } from './guards.js';
+import { afterRead, check, errorMessage, isAttachedArrayBuffer } from './guards.js';
 import { decodeEdges } from './layout/edges.js';
 import { readGraph, type GraphInput } from './layout/graph.js';
 import { captureLayout } from './layout/layout-graph.js';
@@ -212,7 +212,7 @@ export function runTransport(
     let notify: WorkerRun['onError'];
     let reason: string;
     try {
-      reason = error instanceof Error ? error.message : 'Graph layout failed';
+      reason = errorMessage(error, 'Graph layout failed', signal);
       if (signal.aborted) {
         return;
       }

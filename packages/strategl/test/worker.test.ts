@@ -439,6 +439,70 @@ it('routes errors from input getters to the failure callback', async () => {
   expect(result.events).toEqual(['main', 'failed']);
 });
 
+it.each([
+  { snapshot: false, reason: 'Graph layout failed' },
+  { snapshot: true, reason: 'Invalid graph delivery' },
+])(
+  'ends the opening even if reading the error message throws (snapshot: $snapshot)',
+  async ({ snapshot, reason }) => {
+    const cause = Object.defineProperty(new Error(), 'message', {
+      get() {
+        throw new Error('Cannot format the error');
+      },
+    });
+    const graph = {
+      ...input,
+      get nodes(): never {
+        throw cause;
+      },
+    };
+    const failed = deferred<GraphState>();
+    const receive = vi.fn();
+    const opening = new Opening(
+      { version, input: graph, ...(snapshot && { onSnapshot: vi.fn() }) },
+      {
+        pack: Prisms,
+        silhouette: heightResolver(Prisms),
+        assertCurrent: vi.fn(),
+        prepare: vi.fn(),
+        state: (event) => {
+          if (event.stage === 'failed') {
+            failed.resolve(event);
+          }
+        },
+        receive,
+        discard: vi.fn(),
+        mutate: (update) => update(),
+      },
+    );
+    opening.start();
+    expect(await failed.promise).toMatchObject({ reason });
+    expect(opening.work.signal.aborted).toBe(true);
+    expect(receive).not.toHaveBeenCalled();
+  },
+);
+
+it('skips the error message if checking the exception type cancels the run', () => {
+  const host = new AbortController();
+  const read = vi.fn();
+  const cause = new Proxy<Error>(new Error(), {
+    getPrototypeOf(target) {
+      host.abort();
+      return Reflect.getPrototypeOf(target);
+    },
+    get: read,
+  });
+  const result = open(undefined, {
+    signal: host.signal,
+    get version(): never {
+      throw cause;
+    },
+  });
+  expect(host.signal.aborted).toBe(true);
+  expect(read).not.toHaveBeenCalled();
+  expect(result.events).toEqual([]);
+});
+
 it.each(['fallback', 'complete', 'error'])(
   'isolates throwing worker cleanup during %s',
   async (mode) => {

@@ -1,4 +1,4 @@
-import { afterRead, check, type ReadSignal } from '../guards.js';
+import { afterRead, check, errorMessage, type ReadSignal } from '../guards.js';
 import { captureGraph } from '../layout/graph.js';
 import { captureLayout } from '../layout/layout-graph.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
@@ -19,10 +19,6 @@ import {
 import { runSteps } from './steps.js';
 
 type Update = Exclude<GraphState, { stage: 'revoked' }>;
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : 'Invalid graph delivery';
-}
 
 interface OpeningHost {
   readonly pack: WorldPack;
@@ -121,6 +117,10 @@ export class Opening {
     }
   }
 
+  private message(error: unknown): string {
+    return errorMessage(error, 'Invalid graph delivery', this.work.signal);
+  }
+
   private notify(stage: Update['stage'], reason?: string): void {
     this.host.state({
       stage,
@@ -147,7 +147,7 @@ export class Opening {
         this.notify('loading');
       }
     } catch (error) {
-      this.fail(message(error));
+      this.fail(this.message(error));
       return;
     }
     if (!source.onSnapshot && !this.snapshot) {
@@ -161,7 +161,7 @@ export class Opening {
         this.source = { ...source, input };
         this.load(this.source);
       },
-      (error) => this.fail(message(error)),
+      (error) => this.fail(this.message(error)),
       this.work.signal,
     );
   }
@@ -170,7 +170,7 @@ export class Opening {
     const cached = this.snapshot;
     this.snapshot = undefined;
     if (cached) {
-      const retry = (error: unknown) => this.compute(message(error));
+      const retry = (error: unknown) => this.compute(this.message(error));
       void verifySnapshot(cached, source, this.host.pack, this.work.signal).then(() => {
         runSteps(
           validateDelivery(cached.result, source.input, source.layout ?? {}, this.host.silhouette),
