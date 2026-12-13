@@ -21,10 +21,19 @@ import {
   type SectionColumns,
 } from './columns.js';
 import { axisRange, boundary, groundAxisRange, local, type AxisRange } from './grid.js';
-import type { Point, Port, SpatialFragment } from './model.js';
+import type { Container, Point, Port } from './model.js';
 import { pathParameter } from './path.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
-import { SNAPSHOT_VERSION, type Bounds, type Chunk, type SceneSnapshot } from './snapshot.js';
+import {
+  SNAPSHOT_VERSION,
+  type Bounds,
+  type Chunk,
+  type PackedAttributes,
+  type PackedFragment,
+  type PackedLandmark,
+  type PackedNode,
+  type SceneSnapshot,
+} from './snapshot.js';
 import { drain } from './steps.js';
 import {
   checkId,
@@ -99,11 +108,22 @@ export function readAttributeRevision(value: unknown): number {
   return value;
 }
 
-export function readValidBounds(bounds: unknown, out: MutableBounds, message: string): void {
+export function readValidBounds(
+  bounds: unknown,
+  out: MutableBounds,
+  message: string,
+  signal?: ReadSignal,
+): void {
   if (bounds === null || typeof bounds !== 'object') {
     throw new RangeError(message);
   }
-  const { minU, minV, minZ, maxU, maxV, maxHeightZ } = bounds as Bounds;
+  const source = bounds as Bounds;
+  const minU = afterRead(source.minU, signal);
+  const minV = afterRead(source.minV, signal);
+  const minZ = afterRead(source.minZ, signal);
+  const maxU = afterRead(source.maxU, signal);
+  const maxV = afterRead(source.maxV, signal);
+  const maxHeightZ = afterRead(source.maxHeightZ, signal);
   check(
     Number.isFinite(minU) &&
       Number.isFinite(minV) &&
@@ -497,18 +517,22 @@ export function validateSceneSnapshot(snapshot: SceneSnapshot): ValidatedSnapsho
 export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
   collectTargets: true,
+  signal?: ReadSignal,
 ): ValidatedTargetData;
 export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
   collectTargets = false,
+  signal?: ReadSignal,
 ): ValidatedSnapshotStructure | ValidatedTargetData {
-  const { structure, targets } = drain(validateSnapshotSteps(snapshot, collectTargets));
+  const { structure, targets } = drain(
+    validateSnapshotSteps(snapshot, collectTargets ? 'targets' : 'index', signal),
+  );
   return targets ?? structure;
 }
 
 export function* validateSnapshotSteps(
   snapshot: SceneSnapshot,
-  collectTargets = false,
+  purpose: 'index' | 'targets' | 'resident' = 'index',
   signal?: ReadSignal,
 ): Generator<
   void,
@@ -531,6 +555,20 @@ export function* validateSnapshotSteps(
   const gridU = afterRead(grid.u, signal);
   const gridV = afterRead(grid.v, signal);
   const gridOrigin = { u: gridU, v: gridV };
+  // Only an explicit mounted scene needs a private view of its geometry.
+  // Capture the structural fields as we validate them. The hot path can then
+  // scan the same buffers without invoking getters on the host's records.
+  const resident =
+    purpose === 'resident'
+      ? {
+          containers: [] as Container[],
+          fragments: [] as PackedFragment[],
+          nodes: [] as PackedNode[],
+          landmarks: [] as PackedLandmark[],
+          chunks: [] as Chunk[],
+        }
+      : undefined;
+  const collectTargets = purpose === 'targets';
   const slots = collectTargets ? new Map<string, number>() : null;
   const ids = collectTargets ? null : new Set<string>();
   const containerSlots = slots ?? new Map<string, number>();
@@ -554,6 +592,7 @@ export function* validateSnapshotSteps(
       check(parentId === null || typeof parentId === 'string', 'Invalid container parent');
       containerIds.push(id);
       parentIds.push(parentId);
+      resident?.containers.push({ id, parentId });
     },
     budget,
   );
@@ -595,7 +634,7 @@ export function* validateSnapshotSteps(
       throw new RangeError(`Duplicate fragment ID: ${id}`);
     }
 
-    const fragment = raw as unknown as SpatialFragment;
+    const fragment = raw as unknown as PackedFragment;
     const u = afterRead(fragment.u, signal);
     const v = afterRead(fragment.v, signal);
     const spanU = afterRead(fragment.spanU, signal);
@@ -633,12 +672,40 @@ export function* validateSnapshotSteps(
     let maxPortU = u;
     let maxPortV = v;
     let maxPortZ = 0;
+    const positions: Port[] | undefined = resident && ports !== undefined ? [] : undefined;
     if (ports !== undefined) {
-      yield* portNameSteps(ports, id, budget, ({ side, u: du, v: dv, z }, portId) => {
-        checkPort({ id: portId, side, u: du, v: dv, z }, spanU, spanV, id);
+      yield* portNameSteps(ports, id, budget, (value, portId) => {
+        const side = afterRead(value.side, signal);
+        const du = afterRead(value.u, signal);
+        const dv = afterRead(value.v, signal);
+        const z = afterRead(value.z, signal);
+        const port = { id: portId, side, u: du, v: dv, z };
+        checkPort(port, spanU, spanV, id);
+        positions?.push(port);
         maxPortU = Math.max(maxPortU, u + du);
         maxPortV = Math.max(maxPortV, v + dv);
         maxPortZ = Math.max(maxPortZ, z);
+      });
+    }
+    if (resident) {
+      const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+      readValidBounds(
+        afterRead(fragment.bounds, signal),
+        bounds,
+        'Invalid snapshot fragment bounds',
+        signal,
+      );
+      resident.fragments.push({
+        fragmentId: id,
+        logicalContainerId,
+        spatialHostId,
+        role,
+        u,
+        v,
+        spanU,
+        spanV,
+        bounds,
+        ...(positions && { ports: positions }),
       });
     }
     const rangeU = groundAxisRange(gridU, u, u + spanU);
@@ -684,6 +751,7 @@ export function* validateSnapshotSteps(
     fragmentDepths[primaryFragments[slot]!] = depthBuf[slot]!;
   }
 
+  const noPorts: readonly Port[] = [];
   // Keep the common case of small records in one loop, without a generator per object.
   function* validateEntities(
     table: 'nodes' | 'landmarks',
@@ -756,16 +824,23 @@ export function* validateSnapshotSteps(
         }
       }
       const containerId = afterRead(raw.containerId, signal);
-      const containerSlot =
-        typeof containerId === 'string' ? containerSlots.get(containerId) : undefined;
+      check(typeof containerId === 'string', 'Unknown entity container');
+      const containerSlot = containerSlots.get(containerId);
       check(
         containerSlot !== undefined && containerSlot < containerCount,
         'Unknown entity container',
       );
-      outSlots.push(containerSlot);
-      if (table === 'landmarks') {
-        readId(afterRead(raw.kind, signal));
+      const kind = table === 'landmarks' ? readId(afterRead(raw.kind, signal)) : undefined;
+      if (resident) {
+        const positions = portCount ? outPorts.get(i)!.ports : noPorts;
+        const attrs = attributes as PackedAttributes;
+        if (kind === undefined) {
+          resident.nodes.push({ id, containerId, ports: positions, attributes: attrs });
+        } else {
+          resident.landmarks.push({ id, containerId, ports: positions, attributes: attrs, kind });
+        }
       }
+      outSlots.push(containerSlot);
     }
   }
   const nodeContainerSlots: number[] = [];
@@ -799,10 +874,7 @@ export function* validateSnapshotSteps(
     budget,
   );
   const chunkCount = chunkList.length;
-  // A reentrant scene change may withdraw the original snapshot at any later
-  // getter. Reuse the validated views throughout preparation without copying
-  // their buffers or entity records.
-  const chunks: Chunk[] | undefined = signal ? [] : undefined;
+  const chunks = resident?.chunks;
   const targets: TargetBuffers | null = collectTargets
     ? {
         entityChunks: new Uint32Array(totalEntities),
@@ -890,8 +962,7 @@ export function* validateSnapshotSteps(
     corridorTables.push(readGeometryColumns(corridors, 'section', checkedBuffers, signal));
     edgeTables.push(readGeometryColumns(sections, 'section', checkedBuffers, signal));
     check(isPlainObject(bounds, signal), 'Invalid snapshot chunk bounds');
-    readValidBounds(bounds, chunkBounds, 'Invalid snapshot chunk bounds');
-    signal?.throwIfAborted();
+    readValidBounds(bounds, chunkBounds, 'Invalid snapshot chunk bounds', signal);
     const bo = i * 6;
     allChunkBounds[bo] = chunkBounds.minU;
     allChunkBounds[bo + 1] = chunkBounds.minV;
@@ -1072,20 +1143,16 @@ export function* validateSnapshotSteps(
           fragmentMaxChunk: targets.fragmentMaxChunk,
         };
   return {
-    snapshot: chunks
+    snapshot: resident
       ? {
           schemaVersion,
           geometryRevision,
           origin: gridOrigin,
-          containers,
-          fragments,
-          nodes,
-          landmarks,
+          ...resident,
           corridorIds,
           edges,
           corridorSpans,
           edgeSpans,
-          chunks,
         }
       : snapshot,
     targets: targetData,

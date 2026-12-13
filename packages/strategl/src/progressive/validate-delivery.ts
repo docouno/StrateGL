@@ -791,7 +791,7 @@ export function* validateDelivery(
   }
   check(snapshot.origin.u === origin.u && snapshot.origin.v === origin.v, 'Invalid graph origin');
   yield* matchSource(snapshot, input, order, budget);
-  const { structure, targets } = yield* validateSnapshotSteps(snapshot, true);
+  const { structure, targets } = yield* validateSnapshotSteps(snapshot, 'targets');
   yield* checkGraphChunks(snapshot, budget);
   yield* validateSpatialIndex(index, structure);
   yield* validateHierarchy(delivery, input, heights, targets!, budget, overview);

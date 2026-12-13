@@ -12,7 +12,7 @@ import {
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
-import { checkAttribute, readAttribute } from './attributes.js';
+import { checkAttribute, readSnapshotAttribute } from './attributes.js';
 import { collectTableBuffers } from './columns.js';
 import type { Scalar } from './model.js';
 import {
@@ -70,10 +70,7 @@ export interface SnapshotHandle {
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
 }
 
-function buildSnapshotAddresses(
-  snapshot: SceneSnapshot,
-  signal?: ReadSignal,
-): Map<string, RowAddress> {
+function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress> {
   const addresses = new Map<string, RowAddress>();
   const checkedBuffers: ArrayBuffer[] = [];
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
@@ -104,8 +101,7 @@ function buildSnapshotAddresses(
         if (entityIndex === undefined) {
           throw new RangeError('Cannot open a transferred snapshot');
         }
-        const entity = afterRead(entities[entityIndex]!, signal);
-        addresses.set(afterRead(entity.id, signal), { chunk: index, kind, row });
+        addresses.set(entities[entityIndex]!.id, { chunk: index, kind, row });
       }
     }
   });
@@ -131,15 +127,11 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
   };
 }
 
-export function createSnapshotEditor(
-  snapshot: SceneSnapshot,
-  tables: SceneSnapshot = snapshot,
-  owner?: ReadSignal,
-) {
+export function createSnapshotEditor(snapshot: SceneSnapshot, tables: SceneSnapshot = snapshot) {
   if (!isPlainObject(tables) || tables.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
-  const addresses = buildSnapshotAddresses(tables, owner);
+  const addresses = buildSnapshotAddresses(tables);
   const pathBuffers = new Set<ArrayBuffer>();
   collectTableBuffers(tables.corridorSpans, 'pathSpan', pathBuffers);
   collectTableBuffers(tables.edgeSpans, 'pathSpan', pathBuffers);
@@ -174,7 +166,7 @@ export function createSnapshotEditor(
       const records = afterRead(snapshot[address.kind], signal);
       const record = afterRead(records[entityIndex]!, signal);
       const attrs = afterRead(record.attributes, signal);
-      if (afterRead(readAttribute(attrs, key), signal) === value) {
+      if (readSnapshotAttribute(attrs, key, signal) === value) {
         return null;
       }
       const geometryRevision = afterRead(chunk.geometryRevision, signal);

@@ -1,3 +1,4 @@
+import { afterRead, type ReadSignal } from '../guards.js';
 import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
@@ -119,24 +120,21 @@ export function* rootFrames(
   }
 }
 
-function groundRects(
-  origin: Point,
-  chunk: Chunk,
-  fragment: PackedFragment,
-): { rect: GroundRect; clip: GroundRect } {
-  const rect = {
-    minU: fragment.u,
-    minV: fragment.v,
-    maxU: fragment.u + fragment.spanU,
-    maxV: fragment.v + fragment.spanV,
-  };
+function groundRects(origin: Point, chunk: Chunk, fragment: PackedFragment, signal?: ReadSignal) {
+  const minU = afterRead(fragment.u, signal);
+  const minV = afterRead(fragment.v, signal);
+  const maxU = minU + afterRead(fragment.spanU, signal);
+  const maxV = minV + afterRead(fragment.spanV, signal);
+  const anchor = afterRead(chunk.origin, signal);
+  const endU = boundary(afterRead(origin.u, signal), afterRead(chunk.cellU, signal) + 1);
+  const endV = boundary(afterRead(origin.v, signal), afterRead(chunk.cellV, signal) + 1);
   const clip = {
-    minU: Math.max(rect.minU, chunk.origin[0]!),
-    minV: Math.max(rect.minV, chunk.origin[1]!),
-    maxU: Math.min(rect.maxU, boundary(origin.u, chunk.cellU + 1)),
-    maxV: Math.min(rect.maxV, boundary(origin.v, chunk.cellV + 1)),
+    minU: Math.max(minU, anchor[0]!),
+    minV: Math.max(minV, anchor[1]!),
+    maxU: Math.min(maxU, endU),
+    maxV: Math.min(maxV, endV),
   };
-  return { rect, clip };
+  return { rect: { minU, minV, maxU, maxV }, clip, anchor };
 }
 
 export function groundBounds(origin: Point, chunk: Chunk, fragment: PackedFragment): Bounds {
@@ -148,9 +146,10 @@ export function appendFragmentPerimeter(
   origin: Point,
   chunk: Chunk,
   fragment: PackedFragment,
+  signal: ReadSignal,
 ): void {
-  const { rect, clip } = groundRects(origin, chunk, fragment);
-  appendPerimeter(out, chunk.origin, rect, clip);
+  const { rect, clip, anchor } = groundRects(origin, chunk, fragment, signal);
+  appendPerimeter(out, anchor, rect, clip);
 }
 
 function appendPerimeter(

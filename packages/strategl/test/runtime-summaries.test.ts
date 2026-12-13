@@ -521,6 +521,11 @@ function pricing(scene: PlacedScene) {
     focusOrigin: string | null,
     intent = focusOrigin,
   ) {
+    const interaction = {
+      intent: { id: intent, revision: 1 },
+      focusOrigin,
+      selected: new Set(selected),
+    };
     const frame = createLodFrame(
       { ...pages, budget },
       index,
@@ -528,10 +533,10 @@ function pricing(scene: PlacedScene) {
       { camera, widthPx: 1280, heightPx: 720, background: [0, 0, 0, 1], chunks: [] },
       camera,
       highlights,
-      { intent: { id: intent, revision: 1 }, focusOrigin, selected: new Set(selected) },
+      interaction,
     );
     const view = frame.prepare(0, 0, true);
-    return { frame, view, selection: frame.selection };
+    return { frame, view, selection: frame.selection, interaction };
   }
   function warm(id: string) {
     const cost = highlights.objectCost(id, 'full', camera.mode, index);
@@ -588,6 +593,115 @@ it('keeps the minimum reserve before pricing a new Full contour', () => {
   const { view } = choose(64, (id) => (id === full ? 63 : 0), ['0'], null);
   expect(view.detailAt(0)).toBe('coarse');
   expect(price.mock.calls.map(([, detail]) => detail)).not.toContain('full');
+});
+
+function neighboringPrices() {
+  const { scene } = layoutGraph({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'B', parentId: 'R' },
+    ],
+    nodes: [
+      { id: 'a0', containerId: 'A' },
+      { id: 'a1', containerId: 'A' },
+      { id: 'b0', containerId: 'B' },
+    ],
+    landmarks: [],
+    edges: [],
+  });
+  return pricing(scene);
+}
+
+it.each(['pages', 'selection', 'focus', 'exact fit'])(
+  'checks the whole retained cut before tracing Full outlines with %s',
+  (scenario) => {
+    const { pages, price, choose, camera, warm } = neighboringPrices();
+    const full = new Set(pages.detail.flat().map((page) => page.full));
+    const outline = warm('b0');
+    const budget = 40 + outline - Number(scenario !== 'exact fit');
+    const { frame, selection, interaction, view } = choose(
+      budget,
+      (id) => (full.has(id) ? 20 : 0),
+      [],
+      null,
+    );
+    expect(view.detail).toBe('full');
+    frame.commit();
+    interaction.selected.add('a0');
+    if (scenario === 'pages') {
+      interaction.selected.add('a1');
+    } else if (scenario === 'selection') {
+      interaction.selected.add('b0');
+    } else if (scenario === 'focus') {
+      interaction.focusOrigin = 'b0';
+    }
+    // At this pitch only the previous side can propose Full.
+    camera.flyTo({ centerU: 11, centerV: 14, zoom: 12 }, 0);
+    const next = frame.prepare(0, 1, false, selection);
+    frame.commit();
+    expect(next.detail).toBe(scenario === 'exact fit' ? 'full' : 'coarse');
+    expect(frame.transitioning).toBe(scenario === 'exact fit');
+    const traces = price.mock.calls.filter(([, detail]) => detail === 'full');
+    expect(traces).toHaveLength(scenario === 'selection' || scenario === 'focus' ? 0 : 1);
+  },
+);
+
+it.each(['A', 'B'])('stops pricing both retained cuts when %s exceeds the budget', (expensive) => {
+  const { pages, price, choose, camera } = neighboringPrices();
+  const { regions } = pages.summary.overview.model;
+  const full = new Map(
+    pages.detail.flatMap((rows, i) => rows.map(({ full }) => [full, regions[i]!.id] as const)),
+  );
+  let increased = false;
+  function count(id: string) {
+    if (increased && full.get(id) === expensive) {
+      return 101;
+    }
+    return full.has(id) ? 60 : 0;
+  }
+  const { frame, interaction, view } = choose(100, count, [], null, 'a0');
+  expect(view.detailAt(0)).toBe('full');
+  expect(view.detailAt(2)).toBe('coarse');
+  frame.commit();
+  interaction.intent = { id: 'b0', revision: 2 };
+  for (const now of [1, 61]) {
+    frame.prepare(0, now, false, frame.selection);
+    frame.commit();
+  }
+  expect(frame.blend?.weightB).toBeGreaterThan(0);
+  // A third destination arrives while one side shows A and the other B in Full.
+  increased = true;
+  interaction.selected.add('a0');
+  interaction.selected.add('b0');
+  camera.flyTo({ centerU: 11, centerV: 14, zoom: 12 }, 0);
+  const next = frame.prepare(0, 62, false, frame.selection);
+  expect(next.detail).toBe('coarse');
+  expect(frame.blend).toBeUndefined();
+  expect(price.mock.calls.filter(([, level]) => level === 'full')).toHaveLength(0);
+});
+
+it.each(['selection', 'focus'])('skips the unused Full band for an incoming %s', (role) => {
+  const { price, choose, camera } = pricing(
+    placed([
+      [11, 11, 1, 1],
+      [17, 11, 1, 1],
+    ]),
+  );
+  const { frame, interaction, selection, view } = choose(64, () => 1, [], null);
+  expect(view.detail).toBe('full');
+  frame.commit();
+  // The target enters the band four CSS pixels outside the viewport.
+  camera.flyTo({ centerU: 24.5625, centerV: 3.4375, zoom: 64 }, 0);
+  if (role === 'selection') {
+    interaction.selected.add('0');
+  } else {
+    interaction.focusOrigin = '0';
+  }
+  const next = frame.prepare(0, 1, true, selection);
+  expect(next.detailAt(0)).toBeUndefined();
+  expect(next.detailAt(1)).toBe('full');
+  expect(price.mock.calls.filter(([, level]) => level === 'full')).toHaveLength(0);
 });
 
 it.each([3, 4])('stops pricing %i selected outlines once Full cannot fit', (count) => {

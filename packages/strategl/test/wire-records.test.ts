@@ -135,7 +135,7 @@ it.each(['attributes', 'ports'])('pauses while checking wide snapshot %s', (tabl
     }));
     Object.assign(row, { ports });
   }
-  const steps = validateSnapshotSteps(full.snapshot, true);
+  const steps = validateSnapshotSteps(full.snapshot, 'targets');
   let maximum = 0;
   for (;;) {
     const before = reads;

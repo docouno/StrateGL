@@ -424,6 +424,34 @@ it('retries a partially priced Full band when another leaf releases its reserve'
   expect(result.deferredExpansions).toBe(0);
 });
 
+it('prices a priority Full band only when a competing leaf needs the reserve', () => {
+  const { select, part } = neighbors();
+  const camera = view('plan', 12, 22, 14);
+  const left = part('L');
+  const right = part('R');
+  const bands: number[] = [];
+  const prices: Prices = {
+    cost(i, level, band) {
+      if (level === FULL && band) {
+        bands.push(i);
+        if (i === left) {
+          return 90;
+        }
+      }
+      return i === right && level === FULL ? 30 : 10;
+    },
+  };
+  const retained = select(camera, 100, automatic, equal);
+  const replay = select(camera, 100, automatic, prices, retained);
+  expect(replay.level[left]).toBe(FULL);
+  expect(replay.level[right]).toBe(FULL);
+  expect(bands).toEqual([]);
+  const competing = select(camera, 100, { id: 'L0', revision: 1 }, prices);
+  expect(competing.level[left]).toBe(FULL);
+  expect(competing.level[right]).toBe(COARSE);
+  expect(bands).toEqual([left]);
+});
+
 it('retries deferred detail when only the cost of incoming pages drops', () => {
   const { select, part } = neighbors();
   const camera = view('plan', 4, 23, 13.5);

@@ -8,7 +8,7 @@ import {
   treeLevelCount,
   treeNodeCount,
 } from '../layout/packed-tree.js';
-import type { Bounds, Chunk } from '../layout/snapshot.js';
+import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import type { SummaryHierarchy } from '../layout/summary.js';
 import type { RenderChunk, RenderFrame } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
@@ -38,6 +38,7 @@ interface DetailPage {
 }
 
 export interface LodPages {
+  readonly geometry?: SceneSnapshot;
   readonly budget: number;
   readonly summary: SummaryPages;
   readonly ground: readonly (readonly GroundPage[])[];
@@ -106,8 +107,8 @@ export function createLodPages(
       const bounds = { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
       detail[region]!.push({ bounds, plan, coarse, full, decor });
     },
-    finish(summary: SummaryPages): LodPages {
-      return { budget, summary, ground, detail };
+    finish(summary: SummaryPages, geometry?: SceneSnapshot): LodPages {
+      return { budget, summary, ground, detail, ...(geometry && { geometry }) };
     },
   };
 }
@@ -157,7 +158,7 @@ function indexPages(pages: readonly { readonly bounds: Bounds }[]) {
  * then submit just the final active parts in stable depth-tie order. */
 export function createLodFrame(
   pages: LodPages,
-  index: TargetIndex,
+  targets: TargetIndex,
   renderer: Pick<OwnedWebGL2Backend, 'instanceCount' | 'contextLost' | 'state'>,
   frame: RenderFrame,
   camera: ViewportCamera,
@@ -165,7 +166,10 @@ export function createLodFrame(
   interaction: Pick<InteractionPresentation, 'intent' | 'focusOrigin' | 'selected'>,
   fromOverview = false,
 ) {
-  const { summary, ground, detail, budget } = pages;
+  const { summary, ground, detail, budget, geometry } = pages;
+  // A borrowed scene keeps its public identity for commands. Select and
+  // price frames from the validated tables, just like the direct renderer.
+  const index = geometry ? { ...targets, snapshot: geometry } : targets;
   const { model } = summary.overview;
   const { regions } = model;
   const selector = createSelector(index, model);
@@ -205,6 +209,7 @@ export function createLodFrame(
   function resetFocus() {
     cursor = pending = model.root;
     const id = interaction.focusOrigin;
+    highlights.setFocusOrigin(id);
     if (id !== origin) {
       origin = id;
       rank = -1;
@@ -303,7 +308,7 @@ export function createLodFrame(
     );
   }
 
-  function focusCost(level: Uint8Array, changed: number, inBand: (i: number) => boolean) {
+  function focusCost(level: Uint8Array, changed: number, inBand?: (i: number) => boolean) {
     pending = cursor;
     proposal.fallback = accepted.fallback;
     if (origin === null || !index.slots.has(origin)) {
@@ -320,6 +325,10 @@ export function createLodFrame(
       const exact = focused && presentsObject(pending, state);
       const id = exact ? origin : regions[pending]!.id;
       proposal.cost = focusOutline(id, state, 0);
+      if (!inBand) {
+        proposal.reserve = 0;
+        return proposal;
+      }
       // At the edge the target can leave or return. Carry the largest
       // fallback on the active path up to the nearest primary that cannot
       // leave during this pan. Technical parts keep their logical owner.
@@ -356,7 +365,8 @@ export function createLodFrame(
   // Charge every cached contour before tracing any new ones, independent
   // of selection order. The band includes the newly priced visible rows.
   const missing: string[] = [];
-  function selectedOutline(id: string, level: number, margin: number): number {
+  let missingCount = 0;
+  function measuredOutline(id: string, level: number, margin: number): number {
     if (level !== FULL) {
       return outline(id, level, margin);
     }
@@ -364,7 +374,7 @@ export function createLodFrame(
     if (known !== undefined) {
       return known;
     }
-    missing.push(id);
+    missing[missingCount++] = id;
     return 0;
   }
 
@@ -390,7 +400,7 @@ export function createLodFrame(
         if (slot !== undefined && slot >= index.containerCount) {
           const rank = slot - index.containerCount;
           if (model.regionByRank[rank] === part && visibleRank(index, camera, rank, margin)) {
-            cost += selectedOutline(id, level, margin);
+            cost += measuredOutline(id, level, margin);
           }
         }
       }
@@ -401,7 +411,7 @@ export function createLodFrame(
         }
         const id = idAtSlot(index.snapshot, index.containerCount + rank);
         if (selected.has(id) && visibleRank(index, camera, rank, margin)) {
-          cost += selectedOutline(id, level, margin);
+          cost += measuredOutline(id, level, margin);
         }
       }
     }
@@ -470,31 +480,36 @@ export function createLodFrame(
     return count;
   }
 
+  function measuredCost(part: number, level: number, margin: number, limit: number) {
+    const body = visit(part, level, margin);
+    // Full is optional. The minimum summary still needs an exact price
+    // even when it exceeds the budget, for requiredInstances.
+    const remaining = level === FULL ? limit - body : Infinity;
+    return remaining < 0 ? body : body + selectedCost(part, level, margin, remaining);
+  }
+
+  function traceMissing(cost: number, limit: number, start: number, end: number) {
+    for (let i = start; i < end && cost <= limit; i++) {
+      cost += highlights.objectCost(missing[i]!, 'full', camera.mode, index);
+    }
+    return cost;
+  }
+
   const prices = {
     cost(part: number, level: number, wide: boolean, limit = budget, bandLimit = Infinity) {
-      const margin = wide ? band : 0;
-      const body = visit(part, level, margin);
-      // Full is optional. The minimum summary still needs an exact price
-      // even when it exceeds the budget, for requiredInstances.
-      const remaining = level === FULL ? limit - body : Infinity;
-      if (missing.length) {
-        missing.length = 0;
-      }
-      let total = remaining < 0 ? body : body + selectedCost(part, level, margin, remaining);
-      const count = missing.length;
+      missingCount = 0;
+      let total = measuredCost(part, level, wide ? band : 0, limit);
+      const count = missingCount;
       if (!count) {
         return total;
       }
       // A cold visible contour also consumes space in the band. Skip it
       // when already priced incoming rows leave no room to admit the leaf.
       if (total <= limit && bandLimit !== Infinity) {
-        const expanded = visit(part, FULL, band) + selectedCost(part, FULL, band, bandLimit);
+        const expanded = measuredCost(part, FULL, band, bandLimit);
         bandLimit -= expanded - total;
       }
-      for (let i = 0; i < count && total <= limit && total <= bandLimit; i++) {
-        total += outline(missing[i]!, FULL, margin);
-      }
-      missing.length = 0;
+      total = traceMissing(total, Math.min(limit, bandLimit), 0, count);
       return total > bandLimit && total <= limit ? NaN : total;
     },
     focusCredit(part: number, wide: boolean) {
@@ -555,7 +570,7 @@ export function createLodFrame(
     }
     let count = 0;
     for (const i of cut.active) {
-      count += prices.cost(i, cut.level[i]!, false, budget - count);
+      count += measuredCost(i, cut.level[i]!, 0, budget - count);
       if (count > budget) {
         return count;
       }
@@ -566,10 +581,39 @@ export function createLodFrame(
         i = next[i]!;
       }
       const state = cut.level[i]!;
-      const id = focused && presentsObject(i, state) ? origin : regions[i]!.id;
-      count += focusOutline(id, state, 0);
+      const exact = focused && presentsObject(i, state);
+      const id = exact ? origin : regions[i]!.id;
+      if (!interaction.selected.has(id)) {
+        count += exact ? measuredOutline(id, state, 0) : outline(id, state, 0);
+      }
     }
     return count;
+  }
+
+  // Both sides can be retained while a third destination waits. Collect
+  // their page and cached outline costs before tracing either side.
+  function priceTransition(pair: NonNullable<typeof step>): boolean {
+    missingCount = 0;
+    let costA = mandatory(pair.a);
+    if (costA > budget) {
+      return false;
+    }
+    const split = missingCount;
+    let costB = mandatory(pair.b);
+    if (costB > budget) {
+      return false;
+    }
+    costA = traceMissing(costA, budget, 0, split);
+    if (costA > budget) {
+      return false;
+    }
+    costB = traceMissing(costB, budget, split, missingCount);
+    if (costB > budget) {
+      return false;
+    }
+    activeCost = pair.active === 'a' ? costA : costB;
+    otherCost = pair.active === 'a' ? costB : costA;
+    return true;
   }
 
   function collect(cut: Pick<Cut, 'level' | 'active'>, out: string[], grid: string[]) {
@@ -633,15 +677,10 @@ export function createLodFrame(
       choice = selector.select(camera, budget, interaction.intent, prices, previous);
       step = transition.prepare(camera, choice, now, reduced);
       if (step) {
-        const costA = mandatory(step.a);
-        const costB = mandatory(step.b);
-        if (costA <= budget && costB <= budget) {
-          const a = step.active === 'a';
-          activeCost = a ? costA : costB;
-          otherCost = a ? costB : costA;
+        if (priceTransition(step)) {
           blend.weightB = step.weightB;
           blend.active = step.active;
-          return views.prepare(camera, a ? step.a : step.b, shown);
+          return views.prepare(camera, step.active === 'a' ? step.a : step.b, shown);
         }
         step = undefined;
       }

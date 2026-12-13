@@ -10,11 +10,11 @@ export interface Prices {
   cost(region: number, level: number, band: boolean, limit?: number, bandLimit?: number): number;
   /** Credit for replacing the current focus. May be negative for a known Full outline. */
   focusCredit?(region: number, band: boolean): number;
-  /** One extra outline for the projected focus, unless already selected. */
+  /** One extra outline for the projected focus. Omit inBand for a viewport-only price. */
   focusCost?(
     level: Uint8Array,
     changed: number,
-    inBand: (i: number) => boolean,
+    inBand?: (i: number) => boolean,
   ): { readonly cost: number; readonly reserve: number };
   accept?(changed: number): void;
 }
@@ -317,6 +317,9 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
     const minimumReserve = Math.ceil(budget / 50);
     let order = 0;
     let rejected = 0;
+    // A priority Full step neither needs a reserve nor exposes more steps.
+    // Count all other offers, including deferred ones, until resolved.
+    let competitors = 0;
 
     function inView(i: number, border: number): boolean {
       const part = regions[i]!;
@@ -344,6 +347,9 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
       }
       const focused = i <= goal && goal < part.end && (!full || focusObject);
       queue.priority[i] = focused ? 0 : retained || Infinity;
+      if (!full || queue.priority[i] === Infinity) {
+        competitors++;
+      }
       queue.measure[i] = pitch;
       queue.proximity[i] = distance(camera, part);
       if (full) {
@@ -409,15 +415,17 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
     for (let i = queue.pop(); i >= 0; i = queue.pop()) {
       const region = regions[i]!;
       const prior = level[i]!;
+      const unprioritized = queue.priority[i] === Infinity;
       if (Number.isNaN(extra[i])) {
         // The band includes the viewport. Only this leaf's rows can be
         // reclaimed from either total. A step that grows neither cost nor
         // reserve can still fit even if the reserve exceeds the free space.
         const local = localCost[i]! + (prices.focusCredit?.(i, false) ?? outline);
-        const wide = bandCost[i]! + (prices.focusCredit?.(i, true) ?? outline + focusReserve);
+        const wide = unprioritized
+          ? bandCost[i]! + (prices.focusCredit?.(i, true) ?? outline + focusReserve)
+          : Infinity;
         const free = budget - cost;
-        const unprioritized = queue.priority[i] === Infinity;
-        const capacity = unprioritized ? wide + free - reserve : Infinity;
+        const capacity = wide + free - reserve;
         const available = unprioritized
           ? Math.max(local, Math.min(local + free - minimumReserve, capacity))
           : local + free;
@@ -434,6 +442,9 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
         if (price > available) {
           if (price > budget) {
             result.deferredExpansions++;
+            if (unprioritized) {
+              competitors--;
+            }
           } else {
             deferred[rejected++] = i;
           }
@@ -460,19 +471,20 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
           active.push(j);
         }
       }
-      const proposed = prices.focusCost?.(level, i, inBand);
+      const proposed = prices.focusCost?.(level, i, competitors ? inBand : undefined);
       const nextOutline = proposed?.cost ?? 0;
       const nextFocusReserve = proposed?.reserve ?? 0;
       const nextCost = cost + delta[i]! + nextOutline - outline;
       // Prioritized leaves owe no reserve to qualify. Price their incoming
       // contours only after the actual focused object fits in the viewport.
       if (Number.isNaN(extra[i]) && nextCost <= budget) {
-        extra[i] = prices.cost(i, FULL, true, Infinity) - bandCost[i]! - delta[i]!;
+        extra[i] = competitors
+          ? prices.cost(i, FULL, true, Infinity) - bandCost[i]! - delta[i]!
+          : 0;
       }
       const nextReserve = reserve + extra[i]! + nextFocusReserve - focusReserve;
       const growing = nextCost > cost || nextReserve > reserve;
-      const hold =
-        growing && queue.priority[i] === Infinity ? Math.max(minimumReserve, nextReserve) : 0;
+      const hold = growing && unprioritized ? Math.max(minimumReserve, nextReserve) : 0;
       if (nextCost + hold > budget) {
         level[i] = prior;
         while (active.length > start) {
@@ -483,6 +495,9 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
       }
 
       prices.accept?.(i);
+      if (prior !== COARSE || unprioritized) {
+        competitors--;
+      }
       (prior === SUMMARY ? openOrder : fullOrder)[i] = ++order;
       if (nextCost < cost || nextReserve < reserve) {
         while (rejected) {

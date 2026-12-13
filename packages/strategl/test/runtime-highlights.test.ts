@@ -1,12 +1,19 @@
 import { expect, test, vi } from 'vitest';
 import {
   createInteractionController,
+  createInteractionControllerWithLifetime,
   subscribeHighlightChanges,
 } from '../src/interaction/controller.js';
 import { getControllerTargetIndex } from '../src/interaction/target-index.js';
 import { layoutGraph, openSnapshot, packScene, type SceneSnapshot } from '../src/layout.js';
 import type { RenderOverlay } from '../src/render/backend.js';
-import { createHighlights, type GroundContour } from '../src/runtime/highlights.js';
+import {
+  createHighlights,
+  type GroundContour,
+  RETIRED_HIGHLIGHTS,
+} from '../src/runtime/highlights.js';
+import { createLodFrame } from '../src/runtime/lod-pages.js';
+import { prepareScene } from '../src/runtime/scene.js';
 import * as silhouette from '../src/runtime/silhouette.js';
 import type { CameraView } from '../src/viewport/camera.js';
 import { compileWorldPack, createViewportCamera, Prisms, type ViewMode } from '../src/index.js';
@@ -114,10 +121,10 @@ test('publishes the same addressed contour pages for one stage edit in a small o
 });
 
 function highlightFixture(snapshot: SceneSnapshot, lod = true) {
-  const controller = createInteractionController({
-    snapshot,
-    defaultSelection: snapshot.nodes.map(({ id }) => id),
-  });
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot, interaction: { defaultSelection: snapshot.nodes.map(({ id }) => id) } },
+    () => true,
+  );
   const index = getControllerTargetIndex(controller)!;
   const overlays = new Map<string, RenderOverlay>();
   const writes: string[] = [];
@@ -173,7 +180,7 @@ function highlightFixture(snapshot: SceneSnapshot, lod = true) {
     const rows = lines.reduce((total, batch) => total + batch.segments.length / 15, 0);
     return { rows, pages, lines };
   }
-  return { camera, cost, show, controller, highlights, writes, overlays };
+  return { camera, cost, show, controller, presentation, index, highlights, writes, overlays };
 }
 
 function onFirstRead<T extends object>(record: T, key: keyof T, edit: () => void) {
@@ -186,6 +193,41 @@ function onFirstRead<T extends object>(record: T, key: keyof T, edit: () => void
     },
   });
 }
+
+test.each([
+  ['chunks', false],
+  ['nodes', false],
+  ['fragments', false],
+  ['chunks', true],
+  ['nodes', true],
+] as const)('stops before indexing a retired %s table (LOD %s)', (table, lod) => {
+  const snapshot = packScene(sampleScene());
+  const { controller, highlights, show, writes } = highlightFixture(snapshot, lod);
+  if (table === 'fragments') {
+    controller.select('root');
+  } else if (lod && table === 'nodes') {
+    // Visit the smaller set of visible slots.
+    controller.select('b', 'add');
+  }
+  const targets = controller.getHighlights();
+  if (lod) {
+    highlights.sync(targets);
+  }
+  const rows = snapshot[table];
+  const read = vi.fn();
+  for (let i = 0; i < rows.length; i++) {
+    onFirstRead(rows, i, read);
+  }
+  onFirstRead(snapshot, table, () => highlights.dispose());
+  if (lod) {
+    expect(() => show(['a'])).toThrow(RETIRED_HIGHLIGHTS);
+  } else {
+    highlights.sync(targets);
+    expect(() => highlights.checkActive()).toThrow(RETIRED_HIGHLIGHTS);
+  }
+  expect(read).not.toHaveBeenCalled();
+  expect(writes).toEqual([]);
+});
 
 test.each([true, false])('drops the entire selection during a contour read (LOD %s)', (lod) => {
   const snapshot = packScene(sampleScene());
@@ -229,6 +271,32 @@ test.each([true, false])(
     expect(overlays.size).toBe(0);
   },
 );
+
+test.each(['ground', 'port', 'stage'])('stops within a retired %s record', (field) => {
+  const snapshot = packScene(sampleScene());
+  const { controller, highlights } = highlightFixture(snapshot, false);
+  controller.select(field === 'ground' ? 'root' : field === 'port' ? 'b' : 'a');
+  const targets = controller.getHighlights();
+  const late = vi.fn();
+  const release = () => highlights.dispose();
+  if (field === 'ground') {
+    const fragment = snapshot.fragments[0]!;
+    onFirstRead(fragment, 'u', release);
+    onFirstRead(fragment, 'v', late);
+  } else if (field === 'port') {
+    const port = snapshot.landmarks[0]!.ports[0]!;
+    highlights.setDebug({ ports: true });
+    onFirstRead(port, 'u', release);
+    onFirstRead(port, 'v', late);
+  } else {
+    const attrs = snapshot.nodes[0]!.attributes;
+    onFirstRead(attrs, 'metric', release);
+    Object.defineProperty(attrs, 'lit', { get: late });
+  }
+  highlights.sync(targets);
+  expect(() => highlights.checkActive()).toThrow(RETIRED_HIGHLIGHTS);
+  expect(late).not.toHaveBeenCalled();
+});
 
 test.each([true, false])('drops diagnostics removed during a port read (LOD %s)', (lod) => {
   const snapshot = packScene(sampleScene());
@@ -275,6 +343,114 @@ test('traces an outline only once from pricing to focus, including a pending ret
   expectContinuousPrefix('isometric', displayed.lines[0]!.segments);
   expect(trace).toHaveBeenCalledTimes(2);
   highlights.dispose();
+});
+
+function focusAtEdge() {
+  const snapshot = packScene(
+    layoutGraph({
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'a', containerId: 'root', heightEnvelope: 0.5, attributes: { metric: 1 } },
+        { id: 'b', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    }).scene,
+  );
+  const { controller, presentation, highlights, index, overlays, cost } =
+    highlightFixture(snapshot);
+  controller.clearSelection();
+  controller.setFocus('a');
+  highlights.sync(controller.getHighlights());
+  const { maxU, maxV } = controller.getTarget('a')!.bounds;
+  const camera = createViewportCamera({ mode: 'isometric', widthCss: 640, heightCss: 420 });
+  const scene = prepareScene(snapshot, compileWorldPack(Prisms), 'scene/', undefined, {
+    maxInstances: 1150,
+  });
+  // Isolate highlight costs while exercising real visibility and focus projection.
+  const rows = (id: string) => (overlays.get(id)?.polylines[0]!.segments.length ?? 0) / 15;
+  const frame = createLodFrame(
+    scene.lod!,
+    index,
+    { instanceCount: rows, state: 'ready', contextLost: false },
+    { camera, widthPx: 640, heightPx: 420, background: [0, 0, 0, 1], chunks: [] },
+    camera,
+    highlights,
+    presentation,
+  );
+  let shown: ReturnType<typeof frame.prepare> | undefined;
+  function move(offset: number) {
+    camera.flyTo({ centerU: maxU + offset, centerV: maxV + offset, zoom: 40 }, 0);
+    shown = frame.prepare(0, 0, true, shown && frame.selection, shown);
+    const changes = presentation.prepare(shown.targets);
+    if (changes) {
+      highlights.apply(changes);
+    }
+    const pages: string[] = [];
+    const count = frame.append(shown, pages);
+    frame.commit();
+    presentation.commit();
+    presentation.flush();
+    return { count, lines: pages.flatMap((id) => overlays.get(id)?.polylines ?? []) };
+  }
+  return { snapshot, controller, highlights, overlays, cost, move };
+}
+
+test.each([false, true])(
+  'reuses the focus contour after an edge pan without keeping pages (selected %s)',
+  (selected) => {
+    const { controller, highlights, overlays, move } = focusAtEdge();
+    if (selected) {
+      controller.select('a');
+      highlights.sync(controller.getHighlights());
+    }
+    const initial = move(0);
+    expect(controller.focusedId).toBe('a');
+    expect(initial.count).toBeGreaterThan(6);
+    const pages = [...overlays.keys()];
+    expect(pages).toHaveLength(2);
+    const trace = vi.spyOn(silhouette, 'traceSilhouette');
+    // Four CSS pixels beyond the top edge, then one pixel farther within the band.
+    move(10.7);
+    expect(controller.focusedId).toBe('root');
+    expect(pages.some((page) => overlays.has(page))).toBe(false);
+    move(10.75);
+    const restored = move(0);
+    expect(restored.count).toBe(initial.count);
+    expect(controller.focusedId).toBe('a');
+    expect(trace).not.toHaveBeenCalled();
+    const line = restored.lines[0]!;
+    expect(line.dash).toBeDefined();
+    expectContinuousPrefix('isometric', line.segments);
+    highlights.dispose();
+  },
+);
+
+test('invalidates an unregistered focus price on reshape, cancellation and disposal', () => {
+  const { snapshot, controller, highlights, overlays, cost, move } = focusAtEdge();
+  const initial = move(0);
+  move(100);
+  expect(controller.getHighlights()).toEqual([]);
+  expect(overlays.size).toBe(0);
+  expect(highlights.knownFullCost('a', 'isometric')).toBe(initial.count);
+  openSnapshot(snapshot).patchAttribute('a', 'metric', 0);
+  highlights.patch('a');
+  expect(highlights.knownFullCost('a', 'isometric')).toBeUndefined();
+  const updated = cost('a', 'full');
+  expect(updated).toBeLessThan(initial.count!);
+  expect(move(0).count).toBe(updated);
+  move(100);
+  controller.setFocus(null);
+  move(0);
+  expect(controller.focusedId).toBeNull();
+  expect(highlights.knownFullCost('a', 'isometric')).toBeUndefined();
+  controller.setFocus('a');
+  highlights.sync(controller.getHighlights());
+  move(0);
+  move(100);
+  expect(highlights.knownFullCost('a', 'isometric')).toBe(updated);
+  highlights.dispose();
+  expect(highlights.knownFullCost('a', 'isometric')).toBeUndefined();
 });
 
 test('defers hover without spending its budget on uploads or suppressing diagnostics', () => {

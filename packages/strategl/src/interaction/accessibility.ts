@@ -1,4 +1,4 @@
-import { check, isPlainObject } from '../guards.js';
+import { check, isPlainObject, type ReadSignal } from '../guards.js';
 import type { CameraView } from '../viewport/camera.js';
 import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
 import {
@@ -467,7 +467,7 @@ export function attachControllerAccessibility(
     );
   }
 
-  function table(owner: TargetIndex | null): FocusTraversal | undefined {
+  function table(owner: TargetIndex | null, signal?: ReadSignal): FocusTraversal | undefined {
     const shown = owner?.view;
     const current = targetIndexFor(owner);
     if (traversal && current === (index ?? fallbackIndex) && shown === targets) {
@@ -475,8 +475,8 @@ export function attachControllerAccessibility(
     }
     // Building the table reads borrowed records. Their getters can replace
     // the scene before we cache the result, even with the same snapshot.
-    const next = dispatchInput(controller, (_, signal) => buildFocusTraversal(current, signal));
-    if (!next || !ownsView(owner, current.snapshot, shown)) {
+    const next = buildFocusTraversal(current, signal);
+    if (!ownsView(owner, current.snapshot, shown)) {
       return undefined;
     }
     if (current === (index ?? fallbackIndex) && shown === targets) {
@@ -524,7 +524,7 @@ export function attachControllerAccessibility(
       if (callWork >= remainingBudget) {
         return dispatchInput(
           controller,
-          (_, signal) => table(currentIndex)?.info(targetId, selected, signal) ?? null,
+          (_, signal) => table(currentIndex, signal)?.info(targetId, selected, signal) ?? null,
         );
       }
       fallbackScanWork += callWork;
@@ -897,18 +897,30 @@ export function attachControllerAccessibility(
       );
     }
 
-    function moveFocus(next: string | null | undefined): void {
-      if (next === undefined || !current()) {
+    function moveFocus(read: (order: FocusTraversal, signal?: ReadSignal) => string | null): void {
+      // Event handling can replace the scene before we capture its input signal.
+      if (!current()) {
         return;
       }
-      if (next === null) {
-        const message = formatEvent({ type: 'empty' });
-        if (current()) {
-          publishLive(message);
+      // Even a cached traversal reads the destination ID from the borrowed scene.
+      dispatchInput(controller, (input, signal) => {
+        const order = table(owner, signal);
+        if (!order) {
+          return;
         }
-      } else {
-        dispatchInput(controller, (input) => input.setFocus(next, 'keyboard'));
-      }
+        const next = read(order, signal);
+        if (!current()) {
+          return;
+        }
+        if (next === null) {
+          const message = formatEvent({ type: 'empty' });
+          if (current()) {
+            publishLive(message);
+          }
+        } else {
+          input.setFocus(next, 'keyboard');
+        }
+      });
     }
 
     switch (key) {
@@ -918,21 +930,21 @@ export function attachControllerAccessibility(
       case 'ArrowDown':
         if (shiftKey && !ctrlKey && !altKey && !metaKey) {
           event.preventDefault();
-          moveFocus(table(owner)?.byDirection(currentFocus, key, camera));
+          moveFocus((order, signal) => order.byDirection(currentFocus, key, camera, signal));
         }
         break;
       case '[':
       case ']':
         if (!metaKey && (!ctrlKey || altKey)) {
           event.preventDefault();
-          moveFocus(table(owner)?.byOrder(currentFocus, key));
+          moveFocus((order, signal) => order.byOrder(currentFocus, key, signal));
         }
         break;
       case 'Home':
       case 'End':
         if (unmodified) {
           event.preventDefault();
-          moveFocus(table(owner)?.byOrder(currentFocus, key));
+          moveFocus((order, signal) => order.byOrder(currentFocus, key, signal));
         }
         break;
       case 'Enter':

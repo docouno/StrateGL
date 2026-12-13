@@ -1272,7 +1272,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     };
     // Both the target index and the overlay read caller-owned records. A
     // getter can replace the source even if the engine is still blank.
-    const targets = replacingSnapshot ? buildTargetIndex(next.snapshot) : undefined;
+    const targets = replacingSnapshot ? buildTargetIndex(next.snapshot, owner) : undefined;
     owner.throwIfAborted();
     const initialDebug = debug;
     const nextHighlights = createHighlights(

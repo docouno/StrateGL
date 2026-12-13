@@ -1,3 +1,4 @@
+import { afterRead, type ReadSignal } from '../guards.js';
 import type { Footprint, Port } from '../layout/model.js';
 import type { PolylineBatch } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
@@ -143,6 +144,7 @@ export function gridDebugRows(
   object: ObjectDecorPlacement,
   radiusWorld: number,
   debug: DebugFlags,
+  signal?: ReadSignal,
 ): number {
   let rows = (debug.footprint ? 4 : 0) + (debug.origin ? 2 : 0);
   if (!debug.ports) {
@@ -154,9 +156,11 @@ export function gridDebugRows(
     return rows + 2 * ports.length;
   }
   // Match addPolyline's samePoint test for a single axis.
-  for (const port of ports) {
-    const x = u + port.u;
-    const y = v + port.v;
+  const count = afterRead(ports.length, signal);
+  for (let i = 0; i < count; i++) {
+    const port = afterRead(ports[i]!, signal);
+    const x = u + afterRead(port.u, signal);
+    const y = v + afterRead(port.v, signal);
     rows += Number(Math.fround(x + reach - (x - reach)) !== 0);
     rows += Number(Math.fround(y + reach - (y - reach)) !== 0);
   }
@@ -175,6 +179,7 @@ export function appendObjectDecor(
   radiusWorld: number,
   base: boolean,
   debug?: DebugFlags,
+  signal?: ReadSignal,
 ): void {
   const {
     u,
@@ -210,10 +215,12 @@ export function appendObjectDecor(
     ]);
   }
   if (base || debug?.ports) {
-    for (const port of ports) {
-      const pu = u + port.u;
-      const pv = v + port.v;
-      const pz = mode === 'plan' ? 0 : z + port.z;
+    const count = afterRead(ports.length, signal);
+    for (let i = 0; i < count; i++) {
+      const port = afterRead(ports[i]!, signal);
+      const pu = u + afterRead(port.u, signal);
+      const pv = v + afterRead(port.v, signal);
+      const pz = mode === 'plan' ? 0 : z + afterRead(port.z, signal);
       if (base) {
         addPolyline(
           out.contact,

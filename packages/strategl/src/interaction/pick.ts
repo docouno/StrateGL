@@ -1061,7 +1061,7 @@ function resolveObject(
       return MISS;
     }
     scratch.hitPlanRank = rank;
-    scratch.hitLandmarkKind = landmark !== undefined ? landmark.kind : undefined;
+    scratch.hitLandmarkKind = landmark !== undefined ? afterRead(landmark.kind, signal) : undefined;
     return 0;
   }
   const landmarkKind = landmark !== undefined ? afterRead(landmark.kind, signal) : undefined;
@@ -1084,6 +1084,7 @@ function resolveObject(
       attributes,
       detail === 'coarse',
       view,
+      signal,
     );
     if (view.flat) {
       return flatRectangleExit(u, v, baseZ, spanU, spanV, scratch);

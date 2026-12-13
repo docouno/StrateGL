@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { pickScene } from '../src/interaction/pick.js';
 import {
   buildHighlights,
@@ -18,11 +18,11 @@ import { createLodFrame } from '../src/runtime/lod-pages.js';
 import { prepareGraphScene, prepareScene, type SceneBinding } from '../src/runtime/scene.js';
 import { summaryTemplates } from '../src/runtime/summary-blocks.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
-import { compileWorldPack } from '../src/world/compile.js';
+import * as assemblies from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { summaryGraph } from './summary-fixture.js';
 
-const world = compileWorldPack(Prisms);
+const world = assemblies.compileWorldPack(Prisms);
 const lod = { maxInstances: 10_000 };
 
 function deliveries(options: LayoutOptions = {}) {
@@ -172,7 +172,7 @@ it('reserves full page slots for stage changes only in editable scenes', () => {
   Object.assign(variant, {
     channels: [...variant.channels!, { attribute: 'scale', channel: 'height' }],
   });
-  const compiled = compileWorldPack(pack);
+  const compiled = assemblies.compileWorldPack(pack);
   const input = {
     containers: [{ id: 'r', parentId: null }],
     nodes: [
@@ -435,15 +435,8 @@ it('keeps the hovered peak coarse through handoff without resolving a full conto
         : buildTargetIndex(delivery.snapshot);
     const view = frame(binding, index, camera, backend, delivery === second).prepare(0, 0, false);
     expect(view.detailAt(first.root.peak!.rank)).toBe('coarse');
-    const resolved: string[] = [];
-    const pack: typeof world = {
-      ...world,
-      resolve(request) {
-        resolved.push(request.detail!);
-        return world.resolve(request);
-      },
-    };
-    const highlights = createHighlights(backend, index.snapshot, pack, 'hover:', {}, true);
+    const resolved = vi.spyOn(assemblies, 'resolveAssemblyOutline');
+    const highlights = createHighlights(backend, index.snapshot, world, 'hover:', {}, true);
     highlights.sync(buildHighlights(index, [], 'tower', null).targets);
     const used = new Set<string>();
     for (const mode of ['plan', 'isometric'] as const) {
@@ -451,7 +444,8 @@ it('keeps the hovered peak coarse through handoff without resolving a full conto
       expect(highlights.appendLod(view, mode, () => [], 'hover', pages, 0)).toBe(1);
       used.add(pages[0]!);
     }
-    expect(resolved).toEqual(['coarse']);
+    expect(resolved.mock.calls.map(([, request]) => request.detail)).toEqual(['coarse']);
+    resolved.mockRestore();
     expect(used.size).toBe(2);
     expect(new Set([...backend.pages.keys()].filter((id) => id.startsWith('hover:')))).toEqual(
       used,

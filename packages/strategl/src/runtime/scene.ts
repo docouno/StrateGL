@@ -1,6 +1,7 @@
 import { afterRead, check, type ReadSignal } from '../guards.js';
+import { recordAt } from '../interaction/target-index.js';
 import type { PressGeometry } from '../interaction/pick.js';
-import { checkAttribute, readAttribute } from '../layout/attributes.js';
+import { checkAttribute, readSnapshotAttribute } from '../layout/attributes.js';
 import {
   createSnapshotEditor,
   editedSince,
@@ -356,28 +357,28 @@ function* bind(
       }
     }
   }
-  function resolvePeak(peak: SummaryPeak) {
-    const record =
-      source.phase === 'overview'
-        ? source.peak!
-        : peak.landmarkKind === undefined
-          ? snapshot.nodes[peak.rank]!
-          : snapshot.landmarks[peak.rank - snapshot.nodes.length]!;
-    return afterRead(
-      resolveAssemblyRender(
-        world,
-        assemblyRequest(
-          afterRead(record, signal),
-          peak.landmarkKind,
-          peak.spanU,
-          peak.spanV,
-          peak.heightEnvelope,
-          accents,
-          signal,
-        ),
-      ),
-      signal,
+  function entity(rank: number, edit?: ReadSignal) {
+    // A patch reads live attributes. Preparation and visibility use only
+    // the structural fields captured during validation.
+    const table = edit && source.phase === 'placed' ? source.snapshot : snapshot;
+    const nodes = snapshot.nodes.length;
+    return rank < nodes
+      ? recordAt(table, 'nodes', rank, edit)
+      : recordAt(table, 'landmarks', rank - nodes, edit);
+  }
+  function resolvePeak(peak: SummaryPeak, edit?: ReadSignal) {
+    const record = source.phase === 'overview' ? source.peak! : entity(peak.rank, edit);
+    const owner = edit ?? signal;
+    const request = assemblyRequest(
+      record,
+      peak.landmarkKind,
+      peak.spanU,
+      peak.spanV,
+      peak.heightEnvelope,
+      accents,
+      owner,
     );
+    return resolveAssemblyRender(world, request, undefined, owner);
   }
 
   if (source.phase === 'overview') {
@@ -413,17 +414,18 @@ function* bind(
   }
   const initialEdit = editSequence;
   const indexed =
-    source.phase === 'complete' ? source : yield* indexSnapshot(source.snapshot, signal);
-  const { index } = indexed;
-  let { snapshot } = indexed;
+    source.phase === 'complete'
+      ? source
+      : yield* indexSnapshot(source.snapshot, 'resident', signal);
+  const { index, snapshot } = indexed;
   const handle =
-    source.phase === 'placed' ? createSnapshotEditor(source.snapshot, snapshot, signal) : undefined;
+    source.phase === 'placed' ? createSnapshotEditor(source.snapshot, snapshot) : undefined;
   const bounds =
     source.phase === 'complete'
       ? source.model.regions[source.model.root]!.bounds
       : sceneBounds(snapshot);
   if (accents.size) {
-    const ids = new Set(snapshot.containers.map(({ id }) => afterRead(id, signal)));
+    const ids = new Set(snapshot.containers.map(({ id }) => id));
     for (const [id, color] of accents) {
       check(ids.has(id) && typeof color === 'string', 'Invalid container accent');
     }
@@ -435,14 +437,10 @@ function* bind(
   const rows = handle && budget !== undefined ? snapshot.chunks.map(resolveRows) : undefined;
   const editable =
     rows &&
-    buildSummaries(
-      snapshot,
-      ({ chunk, kind, row }) => {
-        const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
-        return rows[chunk]![first + row]!.recipe.actualHeight;
-      },
-      signal,
-    );
+    buildSummaries(snapshot, ({ chunk, kind, row }) => {
+      const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
+      return rows[chunk]![first + row]!.recipe.actualHeight;
+    });
   const model = source.phase === 'complete' ? source.model : editable;
   const conflicts = model ? undefined : orderedPlanChunks(snapshot, index);
   const ordered: PlanRun[] = [];
@@ -496,7 +494,6 @@ function* bind(
       model?.regionByRank,
       ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
       ordered,
-      signal,
     );
     const portTops = new Float64Array(
       chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,
@@ -549,11 +546,9 @@ function* bind(
       editable?.preparePatch.bind(editable),
     ));
 
-  // Keep the original snapshot for editing, identity and subsequent frames.
-  snapshot = source.snapshot;
   signal = undefined;
   return {
-    snapshot,
+    snapshot: source.snapshot,
     checkPrepared() {
       // Only a synchronous edit during installation needs this second look.
       // Requests retain the original records, so this cannot call host getters.
@@ -565,7 +560,7 @@ function* bind(
     },
     world,
     index,
-    lod: summary && lodPages!.finish(summary),
+    lod: summary && lodPages!.finish(summary, source.phase === 'placed' ? snapshot : undefined),
     overview: summary?.overview,
     bounds,
     accents,
@@ -587,18 +582,18 @@ function* bind(
       const target = objectsById.get(id);
       check(target !== undefined, 'Unknown patch target: ' + id);
       checkAttribute(key, value);
-      const attributes = afterRead(target.record.attributes, signal);
-      if (afterRead(readAttribute(attributes, key), signal) === value) {
+      const attributes = afterRead(entity(target.rank, signal).attributes, signal);
+      if (readSnapshotAttribute(attributes, key, signal) === value) {
         return { patch: null, reshaped: [], visualChanged: false, changes: [] };
       }
       const resolved = target.mappedAttributes.has(key)
-        ? afterRead(resolveAssemblyRender(world, target.request, { key, value }), signal)
+        ? resolveAssemblyRender(world, target.request, { key, value }, signal)
         : null;
       const updates = resolved ? prepareInstanceEdits(world, target, resolved) : [];
       const reshaped = updates
         .filter(({ update }) => update.geometry !== undefined)
         .map(({ representation }) => representation);
-      const edit = resolved ? summary?.prepareEdit(target, resolved, updates) : undefined;
+      const edit = resolved ? summary?.prepareEdit(target, resolved, updates, signal) : undefined;
       signal?.throwIfAborted();
       // A stage change can introduce new geometry. Validate every destination
       // before advancing the snapshot revision or publishing the reduction.

@@ -1,7 +1,11 @@
 import { expect, test } from '@playwright/test';
-import { runtimePage } from './runtime-fixture.js';
+import { runtimePage, startFrames } from './runtime-fixture.js';
 
 for (const scenario of [
+  { command: 'pack', field: 'stage', action: 'graph', lod: true },
+  { command: 'pack', field: 'fragment bounds', action: 'graph', lod: true },
+  { command: 'pack', field: 'chunk minU', action: 'graph', lod: false },
+  { command: 'pack', field: 'port side', action: 'graph', lod: true },
   { command: 'pack', field: 'schemaVersion', action: 'graph', lod: true },
   { command: 'pack', field: 'schemaVersion', action: 'scene', lod: false },
   { command: 'scene', field: 'schemaVersion', action: 'dispose', lod: true },
@@ -23,12 +27,24 @@ for (const scenario of [
         landmarks: [],
         edges: [],
       };
+      // A root without direct rows is first summarized through its children.
+      const nested = field === 'fragment bounds';
+      const children = Array.from({ length: 64 }, (_, i) => ({ id: 'c' + i, parentId: 'root' }));
       const snapshot = layout.packScene(
         layout.layoutGraph({
           ...input,
-          nodes: Array.from({ length: 64 }, (_, i) => ({ id: 'old' + i, containerId: 'root' })),
+          containers: nested ? [...input.containers, ...children] : input.containers,
+          nodes: children.map(({ id }, i) => ({
+            id: 'old' + i,
+            containerId: nested ? id : 'root',
+          })),
         }).scene,
       );
+      const root = snapshot.fragments.find((fragment) => fragment.logicalContainerId === 'root')!;
+      const port = { id: 'p', side: 'vMin', u: 0, v: 0, z: 0 };
+      if (field === 'port side') {
+        Object.defineProperty(root, 'ports', { value: [port] });
+      }
       const options = { lod: { maxInstances: 4096 } };
       const engine = mount({ scene: snapshot, ...(lod ? options : {}) });
       const buffers = layout.getTransferList(snapshot);
@@ -52,24 +68,54 @@ for (const scenario of [
           }
         }
       }
-      const { nodes } = snapshot;
-      for (const key of Object.keys(snapshot) as (keyof typeof snapshot)[]) {
-        const value = snapshot[key];
-        Object.defineProperty(snapshot, key, {
+      function watch(object: object, key: string, name: string) {
+        const value: unknown = Reflect.get(object, key);
+        Object.defineProperty(object, key, {
           get() {
-            read(key);
+            read(name);
             return value;
           },
         });
       }
-      for (const node of nodes) {
-        const { id } = node;
-        Object.defineProperty(node, 'id', {
-          get() {
-            read('id');
-            return id;
+      for (const fragment of snapshot.fragments) {
+        watch(fragment, 'bounds', fragment === root ? 'fragment bounds' : 'child bounds');
+      }
+      const { bounds } = snapshot.chunks[0]!;
+      for (const key of Object.keys(bounds)) {
+        watch(bounds, key, 'chunk ' + key);
+      }
+      for (const key of Object.keys(port)) {
+        watch(port, key, 'port ' + key);
+      }
+      if (field === 'stage') {
+        // The first pass validates the record. The recipe then resolves
+        // the stage before the indicator channel.
+        let validated = false;
+        Object.defineProperties(snapshot.nodes[0]!.attributes, {
+          metric: {
+            enumerable: true,
+            get() {
+              if (validated) {
+                read('stage');
+              }
+              validated = true;
+              return 1;
+            },
+          },
+          lit: {
+            enumerable: true,
+            get() {
+              read('indicator');
+              return false;
+            },
           },
         });
+      }
+      for (const node of snapshot.nodes) {
+        watch(node, 'id', 'id');
+      }
+      for (const key of Object.keys(snapshot)) {
+        watch(snapshot, key, key);
       }
       class Accents extends Map<string, string> {
         override [Symbol.iterator]() {
@@ -117,4 +163,60 @@ for (const scenario of [
         .toBe('next');
     }
   });
+}
+
+for (const viewMode of ['plan', 'isometric'] as const) {
+  for (const path of ['direct', 'lod'] as const) {
+    test(`uses validated ${path} geometry on ${viewMode} camera frames`, async ({ page }) => {
+      await runtimePage(page, { manual: true });
+      const run = await page.evaluateHandle(
+        ({ path, viewMode }) => {
+          const { layout, mount, step } = window.runtimeLab;
+          const input = {
+            containers: [{ id: 'root', parentId: null }],
+            nodes: Array.from({ length: 64 }, (_, i) => ({ id: 'old' + i, containerId: 'root' })),
+            landmarks: [],
+            edges: [],
+          };
+          let reads = 0;
+          function placed() {
+            const snapshot = layout.packScene(layout.layoutGraph(input).scene);
+            const { chunks } = snapshot;
+            Object.defineProperty(snapshot, 'chunks', {
+              get() {
+                reads++;
+                return chunks;
+              },
+            });
+            return snapshot;
+          }
+          const options = path === 'lod' ? { lod: { maxInstances: 4096 } } : {};
+          let scene = placed();
+          const engine = mount({ scene, viewMode, ...options });
+          return (replace: boolean) => {
+            if (replace) {
+              const transfer = layout.getTransferList(scene);
+              scene = placed();
+              engine.setScene(scene, options);
+              structuredClone(null, { transfer });
+              step();
+            }
+            reads = 0;
+            const before = engine.getStats().frameId;
+            engine.flyTo({ centerU: replace ? 4 : 3, centerV: 3, zoom: 128 }, 0);
+            const { frameId, submittedInstances } = step();
+            return { reads, drawn: frameId > before && submittedInstances > 0 };
+          };
+        },
+        { path, viewMode },
+      );
+      await startFrames(page);
+      for (const replace of [false, true]) {
+        expect(await run.evaluate((pan, replace) => pan(replace), replace)).toEqual({
+          reads: 0,
+          drawn: true,
+        });
+      }
+    });
+  }
 }

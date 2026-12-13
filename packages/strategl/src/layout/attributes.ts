@@ -1,3 +1,4 @@
+import { afterRead, type ReadSignal } from '../guards.js';
 import type { Attributes, Scalar } from './model.js';
 import type { PackedAttributes } from './snapshot.js';
 import type { ReadBudget } from './validation.js';
@@ -7,10 +8,18 @@ export function readAttribute(
   attributes: PackedAttributes | undefined,
   key: string,
 ): Scalar | undefined {
+  return readSnapshotAttribute(attributes, key);
+}
+
+export function readSnapshotAttribute(
+  attributes: PackedAttributes | undefined,
+  key: string,
+  signal?: ReadSignal,
+): Scalar | undefined {
   return attributes !== undefined &&
-    Object.prototype.toString.call(attributes) === '[object Object]' &&
-    Object.hasOwn(attributes, key)
-    ? attributes[key]
+    afterRead(Object.prototype.toString.call(attributes), signal) === '[object Object]' &&
+    afterRead(Object.hasOwn(attributes, key), signal)
+    ? afterRead(attributes[key], signal)
     : undefined;
 }
 

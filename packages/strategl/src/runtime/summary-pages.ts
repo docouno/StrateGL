@@ -1,3 +1,4 @@
+import type { ReadSignal } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import type { OverviewIndex } from '../layout/overview-index.js';
 import type {
@@ -64,6 +65,7 @@ export interface SummaryPages {
     target: ObjectEntry,
     resolved: AssemblyRender,
     updates: InstanceEdit[],
+    signal?: ReadSignal,
   ): {
     changes: readonly SummaryPageChange[];
     commit(press?: PressGeometry): void;
@@ -75,7 +77,7 @@ export function* prepareSummaryPages(
   world: CompiledWorldPack,
   index: OverviewIndex,
   namespace: string,
-  resolve: (peak: SummaryPeak) => AssemblyRender,
+  resolve: (peak: SummaryPeak, signal?: ReadSignal) => AssemblyRender,
   register: (id: string, chunk: RenderChunk) => void,
   preparePatch?: SummaryModel['preparePatch'],
 ): Generator<void, SummaryPages> {
@@ -135,8 +137,8 @@ export function* prepareSummaryPages(
     peakPage(region, mode) {
       return peaks[region]![mode].id;
     },
-    prepareEdit(target, resolved, updates) {
-      const id = target.record.id;
+    prepareEdit(target, resolved, updates, signal) {
+      const { id } = target;
       const patch = preparePatch!(id, resolved.actualHeight);
       const first = updates.length;
       const changes: SummaryPageChange[] = [];
@@ -150,7 +152,7 @@ export function* prepareSummaryPages(
           changes.push({ regionIndex });
         }
         if ((peak.id !== current.id || peak.id === id) && !nextShapes.has(pair)) {
-          const data = peak.id === id ? resolved : resolve(peak);
+          const data = peak.id === id ? resolved : resolve(peak, signal);
           const next = peakPages(prefix, pair.owner, peak, data);
           diffPage(updates, pair.isometric, next.isometric, 'coarse');
           diffPage(updates, pair.plan, next.plan, 'plan');

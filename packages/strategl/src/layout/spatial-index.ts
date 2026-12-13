@@ -387,14 +387,15 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
 }
 
 export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void, SpatialIndex> {
-  return (yield* indexSnapshot(snapshot)).index;
+  return (yield* indexSnapshot(snapshot, 'index')).index;
 }
 
 export function* indexSnapshot(
   input: SceneSnapshot,
+  purpose: 'index' | 'resident',
   signal?: ReadSignal,
 ): Generator<void, { snapshot: SceneSnapshot; index: SpatialIndex }> {
-  const { snapshot, structure } = yield* validateSnapshotSteps(input, false, signal);
+  const { snapshot, structure } = yield* validateSnapshotSteps(input, purpose, signal);
   const {
     geometryRevision,
     chunkCount,

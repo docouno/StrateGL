@@ -52,7 +52,8 @@ export interface InstancePage {
 
 export interface ObjectEntry {
   readonly region: number;
-  readonly record: PackedNode;
+  readonly id: string;
+  readonly rank: number;
   readonly request: AssemblyRequest & { readonly source: AssemblySelection };
   readonly u: number;
   readonly v: number;
@@ -165,7 +166,8 @@ export function volumeFor(
   };
 }
 
-interface PreparedRow extends Pick<ObjectEntry, 'record' | 'request' | 'u' | 'v' | 'z'> {
+interface PreparedRow extends Pick<ObjectEntry, 'request' | 'u' | 'v' | 'z'> {
+  readonly record: PackedNode;
   rank: number;
   recipe: AssemblyRender;
 }
@@ -202,10 +204,10 @@ export function prepareRows(
   return (['nodes', 'landmarks'] as const).flatMap((kind) => {
     const col = chunk[kind];
     return Array.from(col.entityIndex, (index, row) => {
-      const record = afterRead(snapshot[kind][index]!, signal);
+      const record = snapshot[kind][index]!;
       const request = assemblyRequest(
         record,
-        kind === 'landmarks' ? afterRead(snapshot.landmarks[index]!.kind, signal) : undefined,
+        kind === 'landmarks' ? snapshot.landmarks[index]!.kind : undefined,
         col.spanU[row]!,
         col.spanV[row]!,
         col.heightEnvelope[row]!,
@@ -215,7 +217,7 @@ export function prepareRows(
       const rank = kind === 'nodes' ? index : snapshot.nodes.length + index;
       return {
         rank,
-        recipe: afterRead(resolveAssemblyRender(world, request), signal),
+        recipe: resolveAssemblyRender(world, request, undefined, signal),
         record,
         request,
         u: col.u[row]!,
@@ -264,7 +266,6 @@ export function* prepareInstances(
   regionByRank: Int32Array | undefined,
   order: Uint32Array | undefined,
   ordered: PlanRun[],
-  signal?: ReadSignal,
 ): Generator<void, InstancePage[]> {
   const originU = chunk.origin[0]!;
   const originV = chunk.origin[1]!;
@@ -314,7 +315,7 @@ export function* prepareInstances(
       (regionByRank?.[rows[end]!.rank] ?? -1) === region
     ) {
       const row = rows[end]!;
-      const count = afterRead(row.record.ports.length, signal);
+      const count = row.record.ports.length;
       const capacity = fullCapacity(row.recipe);
       const cost = capacity + 2; // One coarse row and one plan row.
       // An indivisible object over either limit owns the entire page.
@@ -351,9 +352,10 @@ export function* prepareInstances(
         encode(fullPage, offset, 'full', u, v, z, recipe);
         encode(coarsePage, i - start, 'coarse', u, v, z, recipe);
         encode(planPage, i - first, 'plan', u, v, z, recipe);
-        byId?.set(afterRead(record.id, signal), {
+        byId?.set(record.id, {
           region,
-          record,
+          id: record.id,
+          rank: entry.rank,
           request,
           u,
           v,
