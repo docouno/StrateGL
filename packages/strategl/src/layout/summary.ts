@@ -1,4 +1,4 @@
-import { check } from '../guards.js';
+import { afterRead, check, type ReadSignal } from '../guards.js';
 import type { RowAddress } from './handle.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
@@ -153,13 +153,15 @@ function checkHeight(height: number, envelope: number): void {
 export function buildSummaries(
   snapshot: SceneSnapshot,
   height: (address: RowAddress) => number,
+  signal?: ReadSignal,
 ): SummaryModel {
-  return drain(prepareSummaries(snapshot, height));
+  return drain(prepareSummaries(snapshot, height, signal));
 }
 
 export function* prepareSummaries(
   snapshot: SceneSnapshot,
   height: (address: RowAddress) => number,
+  signal?: ReadSignal,
 ): Generator<void, SummaryModel> {
   const { fragments } = snapshot;
   check(
@@ -181,19 +183,27 @@ export function* prepareSummaries(
           yield;
         }
         const entity = columns.entityIndex[row]!;
-        const { id, containerId, ports } = snapshot[kind][entity]!;
+        const record = afterRead(snapshot[kind][entity]!, signal);
+        const id = afterRead(record.id, signal);
+        const containerId = afterRead(record.containerId, signal);
+        const ports = afterRead(record.ports, signal);
         const fragmentIndex = columns.fragmentIndex[row]!;
         const fragment = fragments[fragmentIndex]!;
-        check(fragment.logicalContainerId === containerId, 'Invalid summary owner');
+        check(
+          afterRead(fragment.logicalContainerId, signal) === containerId,
+          'Invalid summary owner',
+        );
         const address = { chunk: index, kind, row };
         const peak: SummaryPeak = {
           id,
           address,
           containerId,
           fragmentIndex,
-          fragmentId: fragment.fragmentId,
+          fragmentId: afterRead(fragment.fragmentId, signal),
           rank: kind === 'nodes' ? entity : snapshot.nodes.length + entity,
-          ...(kind === 'landmarks' ? { landmarkKind: snapshot.landmarks[entity]!.kind } : {}),
+          ...(kind === 'landmarks'
+            ? { landmarkKind: afterRead(snapshot.landmarks[entity]!.kind, signal) }
+            : {}),
           u: chunk.origin[0]! + columns.u[row]!,
           v: chunk.origin[1]! + columns.v[row]!,
           spanU: columns.spanU[row]!,
@@ -210,6 +220,7 @@ export function* prepareSummaries(
         };
         check(columns.baseZ[row] === 0, 'Expected a grounded summary object');
         checkGridBox(peak, fragment);
+        signal?.throwIfAborted();
         check(
           peak.u - chunk.origin[0]! === columns.u[row] &&
             peak.v - chunk.origin[1]! === columns.v[row],
@@ -228,6 +239,7 @@ export function* prepareSummaries(
           check(z <= fragment.bounds.maxHeightZ, 'Summary bounds exclude a port');
           maxPortZ = Math.max(maxPortZ, z);
         }
+        signal?.throwIfAborted();
         // Keep the packed height on the public peak even when a port extends its bounds.
         const directRow = maxPortZ > peak.heightEnvelope ? { ...peak, maxPortZ } : peak;
         (direct[fragmentIndex] ??= []).push(directRow);

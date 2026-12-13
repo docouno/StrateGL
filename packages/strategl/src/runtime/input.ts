@@ -1,6 +1,8 @@
+import type { ReadSignal } from '../guards.js';
 import {
   dispatchInput,
-  getHoverInput,
+  getNativeInput,
+  interruptedInput,
   type InteractionController,
 } from '../interaction/controller.js';
 import type { PickResult } from '../interaction/pick.js';
@@ -9,6 +11,8 @@ import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { attachNavigation } from '../viewport/navigation.js';
 import { pathHasControl } from '../viewport/surface-events.js';
 import type { AssemblyDetail } from '../world/types.js';
+
+type HitSource = 'displayed' | 'pressed' | 'candidate';
 
 interface RuntimeInputOptions {
   readonly controller: InteractionController;
@@ -20,17 +24,13 @@ interface RuntimeInputOptions {
   canResolve(): boolean;
   canPick(): boolean;
   blocked(xCss: number, yCss: number, candidate: boolean): boolean;
-  resolve(xCss: number, yCss: number, needsHit?: (id: string | null) => boolean): PickResult | null;
-  resolvePress(
+  resolve(
+    source: HitSource,
     xCss: number,
     yCss: number,
-    needsHit: (id: string | null) => boolean,
-  ): PickResult | null;
-  resolveCandidate(
-    xCss: number,
-    yCss: number,
-    detail: AssemblyDetail,
+    signal: ReadSignal,
     needsHit?: (id: string | null) => boolean,
+    detail?: AssemblyDetail,
   ): PickResult | null;
 }
 
@@ -86,8 +86,23 @@ export function attachRuntimeInput(
   let pointerKnown = false;
   let pointerX = 0;
   let pointerY = 0;
-  const hover = getHoverInput(controller);
+  const native = getNativeInput(controller);
+  const { hover } = native;
   let proposed: string | null | undefined;
+
+  function resolve(
+    source: HitSource,
+    x: number,
+    y: number,
+    needsHit?: (id: string | null) => boolean,
+    detail?: AssemblyDetail,
+  ): PickResult | null {
+    try {
+      return options.resolve(source, x, y, native.signal, needsHit, detail);
+    } catch (error) {
+      return interruptedInput(error);
+    }
+  }
 
   function surfaceOwnsPoint(x: number, y: number): boolean {
     // Pointer capture hides the real event target. This also handles a DOM
@@ -181,7 +196,7 @@ export function attachRuntimeInput(
       return;
     }
     const owner = generation;
-    const hit = options.resolve(local.x, local.y, needsHover);
+    const hit = resolve('displayed', local.x, local.y, needsHover);
     if (owner !== generation || intent !== hover.revision || !options.canResolve()) {
       return;
     }
@@ -212,8 +227,8 @@ export function attachRuntimeInput(
     // Navigation drops a replaced scene's contact. A shape edit alone
     // still permits panning but leaves no reliable tap target.
     const owner = generation;
-    const hit = options.resolve(local.x, local.y)!;
-    if (owner !== generation || !options.canResolve()) {
+    const hit = resolve('displayed', local.x, local.y);
+    if (!hit || owner !== generation || !options.canResolve()) {
       return null;
     }
     const id = targetId(hit);
@@ -242,7 +257,7 @@ export function attachRuntimeInput(
       // Retry once against it, even if an earlier edit was already pending.
       for (let attempt = 0; attempt < 2; attempt++) {
         const revision = options.shapeRevision();
-        const hit = options.resolvePress(x, y, press.changed);
+        const hit = resolve('pressed', x, y, press.changed);
         if (press.generation !== generation || !options.view()) {
           return false;
         }
@@ -267,8 +282,8 @@ export function attachRuntimeInput(
         const tap = taps.shift()!;
         const { press, x, y, toggle } = tap;
         if (press.generation === generation && allowsPoint(x, y, surface.getBoundingClientRect())) {
-          const hit = options.resolve(local.x, local.y)!;
-          if (press.generation !== generation) {
+          const hit = resolve('displayed', local.x, local.y);
+          if (!hit || press.generation !== generation) {
             continue;
           }
           let deferred = !options.canResolve();
@@ -366,7 +381,7 @@ export function attachRuntimeInput(
       // even if the host declined the last proposal at this point.
       const needsHit = visibilityChanged ? undefined : needsHover;
       const owner = generation;
-      const hit = options.resolveCandidate(local.x, local.y, detail, needsHit);
+      const hit = resolve('candidate', local.x, local.y, needsHit, detail);
       return owner === generation && hit ? hit : undefined;
     },
     commit(): void {

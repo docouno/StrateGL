@@ -194,6 +194,7 @@ interface HoverInput {
 }
 interface ControllerObservers {
   readonly input: InputCommands;
+  readonly signal: ReadSignal;
   readonly hover: HoverInput;
   readonly highlights: Set<HighlightListener>;
   readonly accessibility: Set<AccessibilityListener>;
@@ -202,8 +203,10 @@ interface ControllerObservers {
 }
 const observers = /* @__PURE__ */ new WeakMap<InteractionController, ControllerObservers>();
 
-export function getHoverInput(controller: InteractionController): HoverInput {
-  return observers.get(controller)!.hover;
+export function getNativeInput(
+  controller: InteractionController,
+): Pick<ControllerObservers, 'hover' | 'signal'> {
+  return observers.get(controller)!;
 }
 
 export function subscribeHighlightChanges(
@@ -229,17 +232,22 @@ type AccessibilityListener = (clear?: boolean) => void;
 // inside a getter, listener or formatter reports its own failure unchanged.
 const INTERRUPTED_INPUT = /* @__PURE__ */ new Error('Interaction input interrupted');
 
+export function interruptedInput(error: unknown): null {
+  if (error === INTERRUPTED_INPUT) {
+    return null;
+  }
+  throw error;
+}
+
 export function dispatchInput<T>(
   controller: InteractionController,
-  command: (input: InputCommands) => T,
+  command: (input: InputCommands, signal?: ReadSignal) => T,
 ): T | null {
+  const native = observers.get(controller);
   try {
-    return command(observers.get(controller)?.input ?? controller);
+    return command(native?.input ?? controller, native?.signal);
   } catch (error) {
-    if (error === INTERRUPTED_INPUT) {
-      return null;
-    }
-    throw error;
+    return interruptedInput(error);
   }
 }
 
@@ -497,9 +505,17 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
-  function guardReads(): ReadSignal {
+  function guardReads(native = false): ReadSignal {
     const owner = generation;
-    return { throwIfAborted: () => assertCurrent(owner) };
+    return { throwIfAborted: () => assertCurrent(owner, native) };
+  }
+
+  // Capture once per installation so every native read, including a held
+  // pointer's hit test, can stop before touching a released snapshot.
+  let inputSignal = guardReads(true);
+  function advanceGeneration(): void {
+    generation++;
+    inputSignal = guardReads(true);
   }
 
   const setup = guardReads();
@@ -581,20 +597,28 @@ export function createInteractionControllerWithLifetime(
 
   function currentTarget(id: string | null, native: boolean): InteractionTarget | null {
     const owner = generation;
-    const target = targetFor(index, id);
+    const target = targetFor(index, id, native ? inputSignal : undefined);
     assertCurrent(owner, native);
     return target;
   }
 
-  function hoverTargetFor(next: TargetIndex, id: string | null): InteractionTarget | null {
+  function hoverTargetFor(
+    next: TargetIndex,
+    id: string | null,
+    signal?: ReadSignal,
+  ): InteractionTarget | null {
     return onHoverChange && (next !== index || id !== hoveredId)
-      ? targetFor(next, id)
+      ? targetFor(next, id, signal)
       : hoveredTarget;
   }
 
-  function focusTargetFor(next: TargetIndex, id: string | null): InteractionTarget | null {
+  function focusTargetFor(
+    next: TargetIndex,
+    id: string | null,
+    signal?: ReadSignal,
+  ): InteractionTarget | null {
     return onFocusChange && (next !== index || id !== focusedId)
-      ? targetFor(next, id)
+      ? targetFor(next, id, signal)
       : focusedTarget;
   }
 
@@ -761,6 +785,7 @@ export function createInteractionControllerWithLifetime(
         ? (knownDelta ?? findSingleSelectionDelta(selection, nextSelection))
         : undefined;
 
+    const signal = native ? inputSignal : undefined;
     let nextHighlightState: HighlightState | null = null;
     let highlightPatch: HighlightPatch | null = null;
     let highlightsChanged: boolean;
@@ -782,10 +807,17 @@ export function createInteractionControllerWithLifetime(
         focusedId,
         nextFocus,
         selectionDelta,
+        signal,
       );
       highlightsChanged = highlightPatch !== null;
     } else {
-      nextHighlightState = buildHighlights(nextIndex, nextSelection, nextDisplayedHover, nextFocus);
+      nextHighlightState = buildHighlights(
+        nextIndex,
+        nextSelection,
+        nextDisplayedHover,
+        nextFocus,
+        signal,
+      );
       highlightsChanged = !sameHighlights(highlightState.targets, nextHighlightState.targets);
     }
 
@@ -794,12 +826,16 @@ export function createInteractionControllerWithLifetime(
     if (before !== readRevision(checkingHover)) {
       return false;
     }
-    const nextHoveredTarget = frame ? frame.hoverTarget : hoverTargetFor(nextIndex, nextHover);
+    const nextHoveredTarget = frame
+      ? frame.hoverTarget
+      : hoverTargetFor(nextIndex, nextHover, signal);
     assertCurrent(owner, native);
     if (before !== readRevision(checkingHover)) {
       return false;
     }
-    const nextFocusedTarget = frame ? frame.focusTarget : focusTargetFor(nextIndex, nextFocus);
+    const nextFocusedTarget = frame
+      ? frame.focusTarget
+      : focusTargetFor(nextIndex, nextFocus, signal);
     assertCurrent(owner, native);
     if (before !== readRevision(checkingHover)) {
       return false;
@@ -1008,7 +1044,7 @@ export function createInteractionControllerWithLifetime(
 
   function requireVisibleTarget(id: string, native: boolean): void {
     const owner = generation;
-    requireTarget(index, id);
+    requireTarget(index, id, native ? inputSignal : undefined);
     assertCurrent(owner, native);
     requirePresented(id);
     assertCurrent(owner, native);
@@ -1016,7 +1052,7 @@ export function createInteractionControllerWithLifetime(
 
   function hitTarget(native: boolean, hit: PickResult, point?: WorldPoint): string | null {
     const owner = generation;
-    const id = validateHit(index, hit, point);
+    const id = validateHit(index, hit, point, native ? inputSignal : undefined);
     assertCurrent(owner, native);
     assertHitCurrent(native, hit);
     requirePresented(id);
@@ -1125,7 +1161,7 @@ export function createInteractionControllerWithLifetime(
       } finally {
         retiring = undefined;
       }
-      generation++;
+      advanceGeneration();
       restoreId = null;
       intent = { id: null, revision: intent.revision + 1 };
       pendingHoverProposal = undefined;
@@ -1157,7 +1193,7 @@ export function createInteractionControllerWithLifetime(
     },
     reset(wait) {
       intent = { id: null, revision: intent.revision + 1 };
-      generation++;
+      advanceGeneration();
       revision++;
       pendingHoverProposal = undefined;
       restoreId = null;
@@ -1342,7 +1378,7 @@ export function createInteractionControllerWithLifetime(
         const owner = generation;
         validateMode(mode);
         validateSource(source);
-        requireTarget(index, id);
+        requireTarget(index, id, native ? inputSignal : undefined);
         assertCurrent(owner, native);
         changeSelection(native, id, mode, source, null);
         drain();
@@ -1505,6 +1541,9 @@ export function createInteractionControllerWithLifetime(
   registerControllerIndex(controller, () => index);
   observers.set(controller, {
     input: commands(true),
+    get signal() {
+      return inputSignal;
+    },
     hover: hoverInput,
     highlights: overlayListeners,
     accessibility: accessibilityListeners,

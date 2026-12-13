@@ -207,6 +207,7 @@ export function createLodFrame(
     const id = interaction.focusOrigin;
     if (id !== origin) {
       origin = id;
+      rank = -1;
       const slot = id === null ? undefined : index.slots.get(id);
       if (slot !== undefined) {
         const row = slot - index.containerCount;
@@ -352,6 +353,21 @@ export function createLodFrame(
     return proposal;
   }
 
+  // Charge every cached contour before tracing any new ones, independent
+  // of selection order. The band includes the newly priced visible rows.
+  const missing: string[] = [];
+  function selectedOutline(id: string, level: number, margin: number): number {
+    if (level !== FULL) {
+      return outline(id, level, margin);
+    }
+    const known = highlights.knownFullCost(id, camera.mode);
+    if (known !== undefined) {
+      return known;
+    }
+    missing.push(id);
+    return 0;
+  }
+
   function selectedCost(part: number, level: number, margin: number, limit: number) {
     const region = regions[part]!;
     const selected = interaction.selected;
@@ -374,7 +390,7 @@ export function createLodFrame(
         if (slot !== undefined && slot >= index.containerCount) {
           const rank = slot - index.containerCount;
           if (model.regionByRank[rank] === part && visibleRank(index, camera, rank, margin)) {
-            cost += outline(id, level, margin);
+            cost += selectedOutline(id, level, margin);
           }
         }
       }
@@ -385,7 +401,7 @@ export function createLodFrame(
         }
         const id = idAtSlot(index.snapshot, index.containerCount + rank);
         if (selected.has(id) && visibleRank(index, camera, rank, margin)) {
-          cost += outline(id, level, margin);
+          cost += selectedOutline(id, level, margin);
         }
       }
     }
@@ -455,19 +471,56 @@ export function createLodFrame(
   }
 
   const prices = {
-    cost(part: number, level: number, wide: boolean, limit = budget) {
+    cost(part: number, level: number, wide: boolean, limit = budget, bandLimit = Infinity) {
       const margin = wide ? band : 0;
       const body = visit(part, level, margin);
       // Full is optional. The minimum summary still needs an exact price
       // even when it exceeds the budget, for requiredInstances.
       const remaining = level === FULL ? limit - body : Infinity;
-      return remaining < 0 ? body : body + selectedCost(part, level, margin, remaining);
+      if (missing.length) {
+        missing.length = 0;
+      }
+      let total = remaining < 0 ? body : body + selectedCost(part, level, margin, remaining);
+      const count = missing.length;
+      if (!count) {
+        return total;
+      }
+      // A cold visible contour also consumes space in the band. Skip it
+      // when already priced incoming rows leave no room to admit the leaf.
+      if (total <= limit && bandLimit !== Infinity) {
+        const expanded = visit(part, FULL, band) + selectedCost(part, FULL, band, bandLimit);
+        bandLimit -= expanded - total;
+      }
+      for (let i = 0; i < count && total <= limit && total <= bandLimit; i++) {
+        total += outline(missing[i]!, FULL, margin);
+      }
+      missing.length = 0;
+      return total > bandLimit && total <= limit ? NaN : total;
     },
     focusCredit(part: number, wide: boolean) {
-      if (part !== cursor) {
+      if (part !== cursor || origin === null || rank < 0 || interaction.selected.has(origin)) {
         return 0;
       }
-      return (focused ? accepted.cost : 0) + (wide ? accepted.reserve : 0);
+      // Only a leaf upgrade can call this. Its fallback stays in place,
+      // and the new object may already cost more than the old outline.
+      const known = highlights.knownFullCost(origin, camera.mode);
+      if (focused) {
+        const cost = accepted.cost - (known ?? 0);
+        if (!wide) {
+          return cost;
+        }
+        const reserve =
+          known === undefined || visibleRank(index, camera, rank, -band)
+            ? 0
+            : Math.max(0, accepted.fallback - known);
+        return cost + accepted.reserve - reserve;
+      }
+      if (!wide || !visibleRank(index, camera, rank, band)) {
+        return 0;
+      }
+      return (
+        accepted.cost + accepted.reserve - Math.max(accepted.cost, accepted.fallback, known ?? 0)
+      );
     },
     focusCost,
     accept() {

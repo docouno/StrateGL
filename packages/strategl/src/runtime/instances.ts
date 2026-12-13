@@ -1,3 +1,4 @@
+import { afterRead, type ReadSignal } from '../guards.js';
 import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../render/backend.js';
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
@@ -176,16 +177,17 @@ export function assemblyRequest(
   spanV: number,
   heightEnvelope: number,
   accents: ReadonlyMap<string, string>,
+  signal?: ReadSignal,
 ): ObjectEntry['request'] {
   const footprint = [spanU, spanV] as const;
-  const accent = accents.get(record.containerId);
+  const accent = accents.get(afterRead(record.containerId, signal));
   return {
     source:
       landmarkKind === undefined
         ? { type: 'node', footprint, heightEnvelope }
         : { type: 'landmark', kind: landmarkKind, footprint, heightEnvelope },
     view: { mode: 'isometric' },
-    attributes: record.attributes,
+    attributes: afterRead(record.attributes, signal),
     ...(accent === undefined ? {} : { appearance: { accent } }),
   };
 }
@@ -195,23 +197,25 @@ export function prepareRows(
   chunk: Chunk,
   world: CompiledWorldPack,
   accents: ReadonlyMap<string, string>,
+  signal?: ReadSignal,
 ): PreparedRow[] {
   return (['nodes', 'landmarks'] as const).flatMap((kind) => {
     const col = chunk[kind];
     return Array.from(col.entityIndex, (index, row) => {
-      const record = snapshot[kind][index]!;
+      const record = afterRead(snapshot[kind][index]!, signal);
       const request = assemblyRequest(
         record,
-        kind === 'landmarks' ? snapshot.landmarks[index]!.kind : undefined,
+        kind === 'landmarks' ? afterRead(snapshot.landmarks[index]!.kind, signal) : undefined,
         col.spanU[row]!,
         col.spanV[row]!,
         col.heightEnvelope[row]!,
         accents,
+        signal,
       );
       const rank = kind === 'nodes' ? index : snapshot.nodes.length + index;
       return {
         rank,
-        recipe: resolveAssemblyRender(world, request),
+        recipe: afterRead(resolveAssemblyRender(world, request), signal),
         record,
         request,
         u: col.u[row]!,
@@ -260,6 +264,7 @@ export function* prepareInstances(
   regionByRank: Int32Array | undefined,
   order: Uint32Array | undefined,
   ordered: PlanRun[],
+  signal?: ReadSignal,
 ): Generator<void, InstancePage[]> {
   const originU = chunk.origin[0]!;
   const originV = chunk.origin[1]!;
@@ -309,7 +314,7 @@ export function* prepareInstances(
       (regionByRank?.[rows[end]!.rank] ?? -1) === region
     ) {
       const row = rows[end]!;
-      const count = row.record.ports.length;
+      const count = afterRead(row.record.ports.length, signal);
       const capacity = fullCapacity(row.recipe);
       const cost = capacity + 2; // One coarse row and one plan row.
       // An indivisible object over either limit owns the entire page.
@@ -346,7 +351,7 @@ export function* prepareInstances(
         encode(fullPage, offset, 'full', u, v, z, recipe);
         encode(coarsePage, i - start, 'coarse', u, v, z, recipe);
         encode(planPage, i - first, 'plan', u, v, z, recipe);
-        byId?.set(record.id, {
+        byId?.set(afterRead(record.id, signal), {
           region,
           record,
           request,

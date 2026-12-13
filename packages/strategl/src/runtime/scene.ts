@@ -14,7 +14,7 @@ import { drain } from '../layout/steps.js';
 import { buildSummaries, type SummaryHierarchy, type SummaryPeak } from '../layout/summary.js';
 import type { GraphDelivery } from '../progressive/delivery.js';
 import type { WaitForStep } from '../progressive/steps.js';
-import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
+import { indexSnapshot, type SpatialIndex } from '../layout/spatial-index.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
   checkRevision,
@@ -149,16 +149,52 @@ type Registrations = Map<string, { chunk: ChunkData; overlay?: RenderOverlay }>;
 
 type SceneSource = GraphDelivery | { phase: 'placed'; snapshot: SceneSnapshot };
 
+export function copyAccents(
+  colors: ReadonlyMap<string, string>,
+  accents: Map<string, string>,
+  guard: ReadSignal,
+): void {
+  // A custom map may release the input between iterator steps, even in
+  // the getter for "done". Check ownership before requesting the value.
+  const entries = Reflect.apply(afterRead(colors[Symbol.iterator], guard), colors, []);
+  try {
+    guard.throwIfAborted();
+    const next = afterRead(Reflect.get(entries, 'next'), guard);
+    for (;;) {
+      const step = afterRead(Reflect.apply(next, entries, []), guard);
+      const { done } = step;
+      guard.throwIfAborted();
+      if (done) {
+        break;
+      }
+      const pair = afterRead(step.value, guard);
+      const id = afterRead(pair[0], guard);
+      const color = afterRead(pair[1], guard);
+      check(typeof color === 'string', 'Invalid container accent');
+      accents.set(id, color);
+    }
+  } catch (error) {
+    try {
+      entries.return?.();
+    } catch {
+      // IteratorClose preserves the original error.
+    }
+    throw error;
+  }
+}
+
 export function prepareScene(
   snapshot: SceneSnapshot,
   world: CompiledWorldPack,
   namespace: string,
   containerAccents?: ReadonlyMap<string, string>,
   lod?: { readonly maxInstances: number },
+  signal?: ReadSignal,
 ): ResidentBinding {
   const binding = drain(
-    bind({ phase: 'placed', snapshot }, world, namespace, containerAccents, lod, new Map()),
+    bind({ phase: 'placed', snapshot }, world, namespace, containerAccents, lod, new Map(), signal),
   );
+  signal?.throwIfAborted();
   check(binding.snapshot !== undefined, 'Missing resident scene');
   return binding;
 }
@@ -262,16 +298,20 @@ function* bind(
   containerAccents: ReadonlyMap<string, string> | undefined,
   lod: { readonly maxInstances: number } | undefined,
   registrations: Registrations,
+  signal?: ReadSignal,
 ): Generator<void, SceneBinding> {
   // Host getters and iterators can patch or transfer the candidate snapshot.
   // Finish reading them before validation and recipe resolution.
-  const budget = lod?.maxInstances;
+  const budget = afterRead(lod?.maxInstances, signal);
   check(
     lod === undefined || (typeof budget === 'number' && Number.isSafeInteger(budget) && budget > 0),
     'Expected a positive safe integer for lod.maxInstances',
   );
   check(containerAccents !== null, 'Invalid container accents');
-  const accents = new Map(containerAccents);
+  const accents = new Map(signal ? undefined : containerAccents);
+  if (signal && containerAccents !== undefined) {
+    copyAccents(containerAccents, accents, signal);
+  }
   const templates = new Map(
     Array.from(world.templates, ([id, template]) => [id, prepareTemplate(template)]),
   );
@@ -321,18 +361,22 @@ function* bind(
       source.phase === 'overview'
         ? source.peak!
         : peak.landmarkKind === undefined
-          ? source.snapshot.nodes[peak.rank]!
-          : source.snapshot.landmarks[peak.rank - source.snapshot.nodes.length]!;
-    return resolveAssemblyRender(
-      world,
-      assemblyRequest(
-        record,
-        peak.landmarkKind,
-        peak.spanU,
-        peak.spanV,
-        peak.heightEnvelope,
-        accents,
+          ? snapshot.nodes[peak.rank]!
+          : snapshot.landmarks[peak.rank - snapshot.nodes.length]!;
+    return afterRead(
+      resolveAssemblyRender(
+        world,
+        assemblyRequest(
+          afterRead(record, signal),
+          peak.landmarkKind,
+          peak.spanU,
+          peak.spanV,
+          peak.heightEnvelope,
+          accents,
+          signal,
+        ),
       ),
+      signal,
     );
   }
 
@@ -367,16 +411,19 @@ function* bind(
       release,
     };
   }
-  const { snapshot } = source;
   const initialEdit = editSequence;
-  const index = source.phase === 'complete' ? source.index : buildSpatialIndex(snapshot);
-  const handle = source.phase === 'placed' ? createSnapshotEditor(snapshot) : undefined;
+  const indexed =
+    source.phase === 'complete' ? source : yield* indexSnapshot(source.snapshot, signal);
+  const { index } = indexed;
+  let { snapshot } = indexed;
+  const handle =
+    source.phase === 'placed' ? createSnapshotEditor(source.snapshot, snapshot, signal) : undefined;
   const bounds =
     source.phase === 'complete'
       ? source.model.regions[source.model.root]!.bounds
       : sceneBounds(snapshot);
   if (accents.size) {
-    const ids = new Set(snapshot.containers.map(({ id }) => id));
+    const ids = new Set(snapshot.containers.map(({ id }) => afterRead(id, signal)));
     for (const [id, color] of accents) {
       check(ids.has(id) && typeof color === 'string', 'Invalid container accent');
     }
@@ -384,14 +431,18 @@ function* bind(
   // An immutable graph never needs the patch maps or all resolved rows
   // at once. Prepare a single chunk at a time from the supplied model.
   const objectsById = handle && new Map<string, ObjectEntry>();
-  const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents);
+  const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents, signal);
   const rows = handle && budget !== undefined ? snapshot.chunks.map(resolveRows) : undefined;
   const editable =
     rows &&
-    buildSummaries(snapshot, ({ chunk, kind, row }) => {
-      const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
-      return rows[chunk]![first + row]!.recipe.actualHeight;
-    });
+    buildSummaries(
+      snapshot,
+      ({ chunk, kind, row }) => {
+        const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
+        return rows[chunk]![first + row]!.recipe.actualHeight;
+      },
+      signal,
+    );
   const model = source.phase === 'complete' ? source.model : editable;
   const conflicts = model ? undefined : orderedPlanChunks(snapshot, index);
   const ordered: PlanRun[] = [];
@@ -445,6 +496,7 @@ function* bind(
       model?.regionByRank,
       ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
       ordered,
+      signal,
     );
     const portTops = new Float64Array(
       chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,
@@ -497,6 +549,9 @@ function* bind(
       editable?.preparePatch.bind(editable),
     ));
 
+  // Keep the original snapshot for editing, identity and subsequent frames.
+  snapshot = source.snapshot;
+  signal = undefined;
   return {
     snapshot,
     checkPrepared() {

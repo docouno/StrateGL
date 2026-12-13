@@ -75,6 +75,7 @@ import { createLodFrame } from './lod-pages.js';
 import { summaryTemplates } from './summary-pages.js';
 import {
   chooseDetail,
+  copyAccents,
   prepareGraphScene,
   prepareScene,
   type ResidentBinding,
@@ -196,13 +197,6 @@ function checkMotion(value: ReducedMotion): void {
   check(value === 'system' || typeof value === 'boolean', 'Invalid reduced motion preference');
 }
 
-function readFitOptions(options: FitOptions = {}): Required<FitOptions> {
-  return {
-    paddingCss: nonnegative(options.paddingCss ?? 0, 'paddingCss'),
-    durationMs: nonnegative(options.durationMs ?? 240, 'durationMs'),
-  };
-}
-
 function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
   backend.setMaterialAtlas(world.atlas);
   for (const [id, template] of world.templates) {
@@ -237,33 +231,7 @@ function readGraphOptions(
     return;
   }
   const { accents } = settings;
-  // A custom map may release the input between iterator steps, even in
-  // the getter for "done". Check ownership before requesting the value.
-  const entries = Reflect.apply(afterRead(colors[Symbol.iterator], guard), colors, []);
-  try {
-    guard.throwIfAborted();
-    const next = afterRead(Reflect.get(entries, 'next'), guard);
-    for (;;) {
-      const step = afterRead(Reflect.apply(next, entries, []), guard);
-      const { done } = step;
-      guard.throwIfAborted();
-      if (done) {
-        break;
-      }
-      const pair = afterRead(step.value, guard);
-      const id = afterRead(pair[0], guard);
-      const color = afterRead(pair[1], guard);
-      check(typeof color === 'string', 'Invalid container accent');
-      accents.set(id, color);
-    }
-  } catch (error) {
-    try {
-      entries.return?.();
-    } catch {
-      // IteratorClose preserves the original error.
-    }
-    throw error;
-  }
+  copyAccents(colors, accents, guard);
   if (accents.size) {
     const missing = new Set(accents.keys());
     const containers = afterRead(input.containers, guard);
@@ -611,13 +579,43 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return graphRevision === revision;
   }
 
-  function requestFit(bounds: Bounds, options: Required<FitOptions>): void {
+  // A getter can replace the graph and release the rest of the argument.
+  // Read only the fields of the engine-owned destination, in order.
+  function copyCameraFields<T extends CameraPose | Bounds>(source: T, out: Mutable<T>): boolean {
     const revision = graphRevision;
-    const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
-    readBounds(bounds, next);
-    if (!currentCameraCommand(revision)) {
-      return;
+    for (const key in out) {
+      if (Object.hasOwn(out, key)) {
+        out[key] = source[key];
+        if (!currentCameraCommand(revision)) {
+          return false;
+        }
+      }
     }
+    return true;
+  }
+
+  function readFitOptions(options: FitOptions = {}): Required<FitOptions> | null {
+    const revision = graphRevision;
+    const paddingCss = options.paddingCss ?? 0;
+    if (!currentCameraCommand(revision)) {
+      return null;
+    }
+    nonnegative(paddingCss, 'paddingCss');
+    const durationMs = options.durationMs ?? 240;
+    return currentCameraCommand(revision)
+      ? { paddingCss, durationMs: nonnegative(durationMs, 'durationMs') }
+      : null;
+  }
+
+  function requestFit(bounds: Bounds, options: Required<FitOptions>): boolean {
+    const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+    if (bounds !== null && typeof bounds === 'object') {
+      if (!copyCameraFields(bounds, next)) {
+        return false;
+      }
+      bounds = next;
+    }
+    readBounds(bounds, next);
     if (camera.mode === 'isometric') {
       validateIsometricFitBounds(next);
     }
@@ -626,6 +624,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (confirmSurfaceSize()) {
       applyFit();
     }
+    return true;
   }
 
   function resize(width: number, height: number): void {
@@ -1263,9 +1262,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const current = () => scene === next && renderer.state !== 'failed';
     const replacingSnapshot = previous?.snapshot !== next.snapshot;
     const replacingRegions = !!previous?.lod !== !!next.lod;
+    const owner: ReadSignal = {
+      throwIfAborted() {
+        check(
+          !disposed && generation === revision && scene === previous && !opening,
+          'Scene changed during preparation',
+        );
+      },
+    };
     // Both the target index and the overlay read caller-owned records. A
     // getter can replace the source even if the engine is still blank.
     const targets = replacingSnapshot ? buildTargetIndex(next.snapshot) : undefined;
+    owner.throwIfAborted();
     const initialDebug = debug;
     const nextHighlights = createHighlights(
       renderer,
@@ -1274,11 +1282,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       'highlight:' + revision,
       initialDebug,
       !!next.lod,
+      owner,
     );
-    check(
-      !disposed && generation === revision && scene === previous && !opening,
-      'Scene changed during preparation',
-    );
+    owner.throwIfAborted();
     next.checkPrepared();
     installationBackend();
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
@@ -1500,16 +1506,21 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       check(next === current?.snapshot || !borrowed.has(next), 'Scene is already mounted');
+      const owner: ReadSignal = {
+        throwIfAborted() {
+          check(
+            !disposed && before === generation && opening === previous,
+            'Scene changed during preparation',
+          );
+        },
+      };
       const prepared = prepareScene(
         next,
         attachment!.world,
         'scene:' + (before + 1),
-        sceneOptions?.containerAccents,
-        sceneOptions?.lod,
-      );
-      check(
-        !disposed && before === generation && opening === previous,
-        'Scene changed during preparation',
+        afterRead(sceneOptions?.containerAccents, owner),
+        afterRead(sceneOptions?.lod, owner),
+        owner,
       );
       const renderer = installationBackend();
       generation++;
@@ -1600,8 +1611,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         'scene:' + ++generation,
         current.accents,
         current.lod ? { maxInstances: current.lod.budget } : undefined,
+        owner,
       );
-      owner.throwIfAborted();
       publishScene(current, next, declaration);
     },
     setViewMode(mode) {
@@ -1638,39 +1649,32 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     zoomAt,
     flyTo(pose, durationMs) {
       active();
-      const revision = graphRevision;
-      const { centerU, centerV, zoom } = pose;
-      if (!currentCameraCommand(revision)) {
+      const next = { centerU: 0, centerV: 0, zoom: 0 };
+      if (!copyCameraFields(pose, next)) {
         return;
       }
-      camera.flyTo({ centerU, centerV, zoom }, durationMs);
+      camera.flyTo(next, durationMs);
       fit = null;
       resizeAnchor = null;
     },
     fitBounds(bounds, options) {
       active();
-      const revision = graphRevision;
       const settings = readFitOptions(options);
-      if (currentCameraCommand(revision)) {
+      if (settings) {
         requestFit(bounds, settings);
       }
     },
     flyToEntity(id, options) {
       active();
-      const revision = graphRevision;
       if (!controller!.getTarget(id)) {
         return false;
       }
       const settings = readFitOptions(options);
-      if (!currentCameraCommand(revision)) {
+      if (!settings) {
         return false;
       }
       const target = controller!.getTarget(id);
-      if (!target) {
-        return false;
-      }
-      requestFit(target.bounds, settings);
-      return true;
+      return target !== null && requestFit(target.bounds, settings);
     },
     project(u, v, z, out) {
       return camera.project(u, v, z, out);
@@ -1789,12 +1793,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         canResolve,
         canPick,
         shapeRevision: () => shapeRevision,
-        resolve: (xCss, yCss, needsHit) =>
-          pickScene(scene!, presented, xCss, yCss, directDetail, needsHit, regions),
-        resolvePress: (xCss, yCss, needsHit) =>
-          pickScene(scene!, presented, xCss, yCss, directDetail, needsHit, regions, pressed),
-        resolveCandidate: (xCss, yCss, detail, needsHit) =>
-          pickScene(pending?.binding ?? scene!, camera, xCss, yCss, detail, needsHit, candidate),
+        resolve(source, xCss, yCss, signal, needsHit, detail) {
+          const next = source === 'candidate';
+          return pickScene(
+            (next && pending ? pending.binding : scene)!,
+            next ? camera : presented,
+            xCss,
+            yCss,
+            next ? detail : directDetail,
+            needsHit,
+            next ? candidate : regions,
+            source === 'pressed' ? pressed : undefined,
+            signal,
+          );
+        },
       },
     );
     motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });

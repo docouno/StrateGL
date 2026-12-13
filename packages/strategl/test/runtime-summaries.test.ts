@@ -513,6 +513,7 @@ function pricing(scene: PlacedScene) {
     true,
   );
   const price = vi.spyOn(highlights, 'objectCost');
+  const index = buildTargetIndex(snapshot);
   function choose(
     budget: number,
     instanceCount: (id: string) => number,
@@ -522,7 +523,7 @@ function pricing(scene: PlacedScene) {
   ) {
     const frame = createLodFrame(
       { ...pages, budget },
-      buildTargetIndex(snapshot),
+      index,
       { instanceCount, state: 'ready', contextLost: false },
       { camera, widthPx: 1280, heightPx: 720, background: [0, 0, 0, 1], chunks: [] },
       camera,
@@ -532,7 +533,12 @@ function pricing(scene: PlacedScene) {
     const view = frame.prepare(0, 0, true);
     return { frame, view, selection: frame.selection };
   }
-  return { pages, price, choose, camera };
+  function warm(id: string) {
+    const cost = highlights.objectCost(id, 'full', camera.mode, index);
+    price.mockClear();
+    return cost;
+  }
+  return { pages, price, choose, camera, warm };
 }
 
 it.each([
@@ -621,6 +627,81 @@ it.each([4, 5])('bounds work just outside the viewport with %i selected targets'
   expect(wide.view.detailAt(4)).toBe('full');
   expect(price.mock.calls.filter(([, detail]) => detail === 'full')).toHaveLength(4);
 });
+
+it.each([
+  ['selected', ['0', '2'], null],
+  ['rows', ['0', '1', '2'], null],
+  ['focus', ['0'], '2'],
+] as const)('charges a known Full outline from %s before tracing another', (_, ids, focus) => {
+  const { pages, price, choose, warm } = pricing(
+    placed([
+      [11, 11, 1, 1],
+      [13, 11, 1, 1],
+      [15, 11, 1, 1],
+    ]),
+  );
+  const full = pages.detail.flat()[0]!.full;
+  const known = warm('2');
+  const count = (id: string) => (id === full ? 65 - known : 0);
+  const { view } = choose(64, count, [...ids], focus);
+  expect(view.detailAt(0)).toBe('coarse');
+  expect(price.mock.calls.filter(([id, detail]) => detail === 'full' && id !== '2')).toEqual([]);
+  expect(choose(100, count, [...ids], focus).view.detailAt(0)).toBe('full');
+});
+
+it.each([true, false])(
+  'prices visible Full outlines before the band (outside first: %s)',
+  (outsideFirst) => {
+    const { pages, price, choose, camera } = pricing(
+      placed([
+        [11, 11, 1, 1],
+        [13, 13, 1, 1],
+        [15, 15, 1, 1],
+        [17, 11, 1, 1],
+        [19, 11, 1, 1],
+      ]),
+    );
+    camera.flyTo({ centerU: 24.5625, centerV: 3.4375, zoom: 64 }, 0);
+    const full = pages.detail.flat()[0]!.full;
+    const count = (id: string) => (id === full ? 52 : 0);
+    const selected = ['0', '1', '2', '3'];
+    const { view } = choose(64, count, outsideFirst ? selected : selected.reverse(), null);
+    expect(view.detailAt(3)).toBe('coarse');
+    const traced = price.mock.calls.filter(([id, detail]) => detail === 'full' && id !== '3');
+    expect(traced).toHaveLength(1);
+    expect(choose(100, count, selected, null).view.detailAt(3)).toBe('full');
+  },
+);
+
+it.each(['known band', 'new focus'])(
+  'checks the %s before tracing other Full outlines',
+  (scenario) => {
+    const { pages, price, choose, camera, warm } = pricing(
+      placed([
+        [11, 11, 1, 1],
+        [13, 13, 1, 1],
+        [15, 15, 1, 1],
+        [17, 11, 1, 1],
+      ]),
+    );
+    camera.flyTo({ centerU: 24.5625, centerV: 3.4375, zoom: 64 }, 0);
+    const full = pages.detail.flat()[0]!.full;
+    const count = (id: string) => (id === full ? 61 : 0);
+    const selected = ['0', '1', '2'];
+    const focus = scenario === 'new focus' ? '3' : null;
+    if (!focus) {
+      warm('0');
+      selected.push('3');
+    }
+    const { view } = choose(64, count, selected, focus);
+    expect(view.detailAt(3)).toBe('coarse');
+    const traced = price.mock.calls.filter(
+      ([id, detail]) => detail === 'full' && id !== (focus ?? '0'),
+    );
+    expect(traced).toEqual([]);
+    expect(choose(128, count, selected, focus).view.detailAt(3)).toBe('full');
+  },
+);
 
 it('reserves the return of a focused object in a neighboring branch', () => {
   const { scene } = layoutGraph({

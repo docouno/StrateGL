@@ -1,4 +1,5 @@
 import {
+  afterRead,
   check,
   isAttachedArrayBuffer,
   isPlainObject,
@@ -7,6 +8,7 @@ import {
   readAttachedArrayBuffer,
   typedArrayBuffer,
   typedArrayLength,
+  type ReadSignal,
 } from '../guards.js';
 import { drain } from './steps.js';
 import type { ReadBudget } from './validation.js';
@@ -108,18 +110,19 @@ export function readObjectColumns(
   columns: ObjectColumns,
   expectedRows: number | null,
   out?: MutableObjectColumns,
+  signal?: ReadSignal,
 ): ArrayBuffer | null | false {
   if (columns === null || typeof columns !== 'object') {
     return false;
   }
-  const entityIndex = columns.entityIndex;
-  const fragmentIndex = columns.fragmentIndex;
-  const u = columns.u;
-  const v = columns.v;
-  const baseZ = columns.baseZ;
-  const heightEnvelope = columns.heightEnvelope;
-  const spanU = columns.spanU;
-  const spanV = columns.spanV;
+  const entityIndex = afterRead(columns.entityIndex, signal);
+  const fragmentIndex = afterRead(columns.fragmentIndex, signal);
+  const u = afterRead(columns.u, signal);
+  const v = afterRead(columns.v, signal);
+  const baseZ = afterRead(columns.baseZ, signal);
+  const heightEnvelope = afterRead(columns.heightEnvelope, signal);
+  const spanU = afterRead(columns.spanU, signal);
+  const spanV = afterRead(columns.spanV, signal);
   if (!isTypedArray(entityIndex, 'Uint32Array')) {
     return false;
   }
@@ -230,13 +233,14 @@ export function readGeometryColumns<T extends GroundColumns | SectionColumns | P
   table: T,
   kind: 'ground' | 'section' | 'pathSpan',
   out: ArrayBuffer[],
+  signal?: ReadSignal,
 ): T {
-  check(isPlainObject(table), 'Invalid snapshot geometry table');
+  check(isPlainObject(table, signal), 'Invalid snapshot geometry table');
   const views: Record<string, unknown> = {};
   let length: number | undefined;
   let previousBuffer: ArrayBuffer | undefined;
   for (const [key, tag] of tableFields[kind]) {
-    const column = table[key as keyof T];
+    const column = afterRead(table[key as keyof T], signal);
     check(isTypedArray(column, tag), 'Invalid snapshot geometry column');
     const size = typedArrayLength(column);
     if (key !== 'offsets') {

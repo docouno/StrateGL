@@ -70,7 +70,10 @@ export interface SnapshotHandle {
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
 }
 
-function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress> {
+function buildSnapshotAddresses(
+  snapshot: SceneSnapshot,
+  signal?: ReadSignal,
+): Map<string, RowAddress> {
   const addresses = new Map<string, RowAddress>();
   const checkedBuffers: ArrayBuffer[] = [];
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
@@ -101,7 +104,8 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
         if (entityIndex === undefined) {
           throw new RangeError('Cannot open a transferred snapshot');
         }
-        addresses.set(entities[entityIndex]!.id, { chunk: index, kind, row });
+        const entity = afterRead(entities[entityIndex]!, signal);
+        addresses.set(afterRead(entity.id, signal), { chunk: index, kind, row });
       }
     }
   });
@@ -127,14 +131,18 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
   };
 }
 
-export function createSnapshotEditor(snapshot: SceneSnapshot) {
-  if (!isPlainObject(snapshot) || snapshot.schemaVersion !== SNAPSHOT_VERSION) {
+export function createSnapshotEditor(
+  snapshot: SceneSnapshot,
+  tables: SceneSnapshot = snapshot,
+  owner?: ReadSignal,
+) {
+  if (!isPlainObject(tables) || tables.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
-  const addresses = buildSnapshotAddresses(snapshot);
+  const addresses = buildSnapshotAddresses(tables, owner);
   const pathBuffers = new Set<ArrayBuffer>();
-  collectTableBuffers(snapshot.corridorSpans, 'pathSpan', pathBuffers);
-  collectTableBuffers(snapshot.edgeSpans, 'pathSpan', pathBuffers);
+  collectTableBuffers(tables.corridorSpans, 'pathSpan', pathBuffers);
+  collectTableBuffers(tables.edgeSpans, 'pathSpan', pathBuffers);
   assertBuffersAttached([...pathBuffers], 'Cannot open a transferred snapshot');
   return {
     patchAttribute(

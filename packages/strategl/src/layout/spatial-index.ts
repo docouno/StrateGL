@@ -1,4 +1,10 @@
-import { arrayBufferByteLength, check, isPlainObject, isResizableArrayBuffer } from '../guards.js';
+import {
+  arrayBufferByteLength,
+  check,
+  isPlainObject,
+  isResizableArrayBuffer,
+  type ReadSignal,
+} from '../guards.js';
 import type { ObjectColumns } from './columns.js';
 import {
   INDEX_BATCH,
@@ -381,6 +387,14 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
 }
 
 export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void, SpatialIndex> {
+  return (yield* indexSnapshot(snapshot)).index;
+}
+
+export function* indexSnapshot(
+  input: SceneSnapshot,
+  signal?: ReadSignal,
+): Generator<void, { snapshot: SceneSnapshot; index: SpatialIndex }> {
+  const { snapshot, structure } = yield* validateSnapshotSteps(input, false, signal);
   const {
     geometryRevision,
     chunkCount,
@@ -394,7 +408,7 @@ export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void
     chunkLandmarkCounts,
     chunkNodes: validatedChunkNodes,
     chunkLandmarks: validatedChunkLandmarks,
-  } = (yield* validateSnapshotSteps(snapshot)).structure;
+  } = structure;
   const entityCount = totalNodeCount + totalLandmarkCount;
   const chunkNodes = treeNodeCount(chunkCount);
   const chunkLevels = treeLevelCount(chunkCount);
@@ -542,7 +556,7 @@ export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void
     fragmentTreeValidated: true,
     validatedEntityChunks: null,
   });
-  return Object.freeze({
+  const index = Object.freeze({
     schemaVersion: VERSION,
     geometryRevision: counts.geometryRevision,
     chunkCount,
@@ -550,6 +564,7 @@ export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void
     entityCount,
     buffer,
   });
+  return { snapshot, index };
 }
 
 function* matchLeaves(

@@ -1,9 +1,11 @@
 import {
+  afterRead,
   assertBuffersAttached,
   check,
   isAttachedArrayBuffer,
   isPlainObject,
   isTypedArrayWithLength,
+  type ReadSignal,
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
@@ -507,17 +509,27 @@ export function validateSceneSnapshot(
 export function* validateSnapshotSteps(
   snapshot: SceneSnapshot,
   collectTargets = false,
-): Generator<void, { structure: ValidatedSnapshotStructure; targets: ValidatedTargetData | null }> {
-  check(isPlainObject(snapshot), 'Invalid scene snapshot header');
-  const schemaVersion = snapshot.schemaVersion;
-  const geometryRevision = snapshot.geometryRevision;
+  signal?: ReadSignal,
+): Generator<
+  void,
+  {
+    snapshot: SceneSnapshot;
+    structure: ValidatedSnapshotStructure;
+    targets: ValidatedTargetData | null;
+  }
+> {
+  check(isPlainObject(snapshot, signal), 'Invalid scene snapshot header');
+  const schemaVersion = afterRead(snapshot.schemaVersion, signal);
+  const geometryRevision = afterRead(snapshot.geometryRevision, signal);
   check(
     schemaVersion === SNAPSHOT_VERSION &&
       Number.isSafeInteger(geometryRevision) &&
       geometryRevision >= 0,
     'Invalid scene snapshot header',
   );
-  const { u: gridU, v: gridV } = snapshot.origin;
+  const grid = afterRead(snapshot.origin, signal);
+  const gridU = afterRead(grid.u, signal);
+  const gridV = afterRead(grid.v, signal);
   const gridOrigin = { u: gridU, v: gridV };
   const slots = collectTargets ? new Map<string, number>() : null;
   const ids = collectTargets ? null : new Set<string>();
@@ -525,19 +537,26 @@ export function* validateSnapshotSteps(
   const containerIds: string[] = [];
   const parentIds: (string | null)[] = [];
 
-  yield* visitRows(snapshot.containers, 'snapshot containers', (raw, i) => {
-    check(isPlainObject(raw), 'Invalid snapshot container');
-    const id = readId(raw.id);
-    const prevSize = containerSlots.size;
-    containerSlots.set(id, i);
-    if (containerSlots.size === prevSize) {
-      throw new RangeError(`Duplicate snapshot ID: ${id}`);
-    }
-    const parentId = raw.parentId;
-    check(parentId === null || typeof parentId === 'string', 'Invalid container parent');
-    containerIds.push(id);
-    parentIds.push(parentId);
-  });
+  const budget = new ReadBudget(signal);
+  const containers = snapshot.containers;
+  yield* visitRows(
+    containers,
+    'snapshot containers',
+    (raw, i) => {
+      check(isPlainObject(raw, signal), 'Invalid snapshot container');
+      const id = readId(afterRead(raw.id, signal));
+      const prevSize = containerSlots.size;
+      containerSlots.set(id, i);
+      if (containerSlots.size === prevSize) {
+        throw new RangeError(`Duplicate snapshot ID: ${id}`);
+      }
+      const parentId = afterRead(raw.parentId, signal);
+      check(parentId === null || typeof parentId === 'string', 'Invalid container parent');
+      containerIds.push(id);
+      parentIds.push(parentId);
+    },
+    budget,
+  );
   const containerCount = containerIds.length;
   const depthBuf = new Int32Array(containerCount);
   validateDepths(
@@ -567,18 +586,23 @@ export function* validateSnapshotSteps(
   const fragmentBoxes = new Float64Array(containerCount * 4);
   const groundCoverage: GroundCoverage[] = [];
   let matchedPrimary = 0;
-  const budget = new ReadBudget();
   function* validateFragment(raw: unknown, i: number): Generator<void> {
-    check(isPlainObject(raw), 'Invalid snapshot fragment');
-    const id = readId(raw.fragmentId);
+    check(isPlainObject(raw, signal), 'Invalid snapshot fragment');
+    const id = readId(afterRead(raw.fragmentId, signal));
     const prevFragmentCount = fragmentIds.size;
     fragmentIds.add(id);
     if (fragmentIds.size === prevFragmentCount) {
       throw new RangeError(`Duplicate fragment ID: ${id}`);
     }
 
-    const { u, v, spanU, spanV, role, logicalContainerId, spatialHostId } =
-      raw as unknown as SpatialFragment;
+    const fragment = raw as unknown as SpatialFragment;
+    const u = afterRead(fragment.u, signal);
+    const v = afterRead(fragment.v, signal);
+    const spanU = afterRead(fragment.spanU, signal);
+    const spanV = afterRead(fragment.spanV, signal);
+    const role = afterRead(fragment.role, signal);
+    const logicalContainerId = afterRead(fragment.logicalContainerId, signal);
+    const spatialHostId = afterRead(fragment.spatialHostId, signal);
     const logicalSlot = containerSlots.get(logicalContainerId);
     const hostSlot = containerSlots.get(spatialHostId);
     if (
@@ -605,7 +629,7 @@ export function* validateSnapshotSteps(
     }
     const maxU = f64AddUp(u, spanU);
     const maxV = f64AddUp(v, spanV);
-    const ports = (raw as unknown as SpatialFragment).ports;
+    const ports = afterRead(fragment.ports, signal);
     let maxPortU = u;
     let maxPortV = v;
     let maxPortZ = 0;
@@ -638,7 +662,8 @@ export function* validateSnapshotSteps(
     fragmentBoxes[o + 3] = maxV;
     matchedPrimary++;
   }
-  yield* visitRows(snapshot.fragments, 'snapshot fragments', validateFragment, budget);
+  const fragments = snapshot.fragments;
+  yield* visitRows(fragments, 'snapshot fragments', validateFragment, budget);
   check(containerCount === matchedPrimary, 'Missing primary fragment');
   fragmentIds.clear();
 
@@ -662,49 +687,55 @@ export function* validateSnapshotSteps(
   // Keep the common case of small records in one loop, without a generator per object.
   function* validateEntities(
     table: 'nodes' | 'landmarks',
+    rows: SceneSnapshot['nodes'],
     outSlots: number[],
     outPorts: Map<number, SnapshotPorts>,
   ): Generator<void> {
     const name = 'snapshot ' + table;
-    const rows = snapshot[table];
-    const count = tableSize(rows, name);
+    const count = tableSize(rows, name, signal);
     for (let i = 0; i < count; i++) {
       if (budget.spent()) {
         yield;
       }
-      const raw = readRow<unknown>(rows, i, name);
-      check(isPlainObject(raw), 'Invalid snapshot entity');
-      const id = readId(raw.id);
-      const attributes = raw.attributes;
-      check(isPlainObject(attributes), 'Invalid snapshot attributes');
+      const raw = readRow<unknown>(rows, i, name, signal);
+      check(isPlainObject(raw, signal), 'Invalid snapshot entity');
+      const id = readId(afterRead(raw.id, signal));
+      const attributes = afterRead(raw.attributes, signal);
+      check(isPlainObject(attributes, signal), 'Invalid snapshot attributes');
       // Keep Object.entries semantics without reading every value before the first pause.
-      for (const key of Object.getOwnPropertyNames(attributes)) {
+      for (const key of afterRead(Object.getOwnPropertyNames(attributes), signal)) {
         if (budget.spent()) {
           yield;
         }
-        if (!Object.prototype.propertyIsEnumerable.call(attributes, key)) {
+        if (!afterRead(Object.prototype.propertyIsEnumerable.call(attributes, key), signal)) {
           continue;
         }
-        const value = attributes[key];
+        const value = afterRead(attributes[key], signal);
         check(
           typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number',
           'Invalid snapshot attribute value',
         );
         checkAttribute(key, value);
       }
-      const ports = raw.ports;
+      const ports = afterRead(raw.ports, signal);
       check(Array.isArray(ports), 'Invalid snapshot port list');
-      const portCount = ports.length;
+      const portCount = afterRead(ports.length, signal);
       if (portCount > 0) {
         const values: Port[] = [];
         for (let j = 0; j < portCount; j++) {
           if (budget.spent()) {
             yield;
           }
-          const port = readRow<unknown>(ports, j, 'snapshot ports');
-          check(isPlainObject(port), 'Invalid snapshot port');
-          const { id, side, u, v, z } = port as unknown as Port;
-          values.push({ id, side, u, v, z });
+          const port = readRow<unknown>(ports, j, 'snapshot ports', signal);
+          check(isPlainObject(port, signal), 'Invalid snapshot port');
+          const point = port as unknown as Port;
+          values.push({
+            id: afterRead(point.id, signal),
+            side: afterRead(point.side, signal),
+            u: afterRead(point.u, signal),
+            v: afterRead(point.v, signal),
+            z: afterRead(point.z, signal),
+          });
         }
         outPorts.set(outSlots.length, { id, ports: values });
       }
@@ -724,7 +755,7 @@ export function* validateSnapshotSteps(
           throw new RangeError(`Duplicate snapshot ID: ${id}`);
         }
       }
-      const containerId = raw.containerId;
+      const containerId = afterRead(raw.containerId, signal);
       const containerSlot =
         typeof containerId === 'string' ? containerSlots.get(containerId) : undefined;
       check(
@@ -733,16 +764,18 @@ export function* validateSnapshotSteps(
       );
       outSlots.push(containerSlot);
       if (table === 'landmarks') {
-        readId(raw.kind);
+        readId(afterRead(raw.kind, signal));
       }
     }
   }
   const nodeContainerSlots: number[] = [];
   const nodePorts = new Map<number, SnapshotPorts>();
-  yield* validateEntities('nodes', nodeContainerSlots, nodePorts);
+  const nodes = snapshot.nodes;
+  yield* validateEntities('nodes', nodes, nodeContainerSlots, nodePorts);
   const landmarkContainerSlots: number[] = [];
   const landmarkPorts = new Map<number, SnapshotPorts>();
-  yield* validateEntities('landmarks', landmarkContainerSlots, landmarkPorts);
+  const landmarks = snapshot.landmarks;
+  yield* validateEntities('landmarks', landmarks, landmarkContainerSlots, landmarkPorts);
   if (slots === null) {
     containerSlots.clear();
     ids!.clear();
@@ -756,11 +789,20 @@ export function* validateSnapshotSteps(
     check(totalTargets <= 0xffffffff, 'Too many interaction targets');
   }
   const chunkList: Record<string, unknown>[] = [];
-  yield* visitRows(snapshot.chunks, 'snapshot chunks', (raw) => {
-    check(isPlainObject(raw), 'Invalid snapshot chunk');
-    chunkList.push(raw);
-  });
+  yield* visitRows(
+    snapshot.chunks,
+    'snapshot chunks',
+    (raw) => {
+      check(isPlainObject(raw, signal), 'Invalid snapshot chunk');
+      chunkList.push(raw);
+    },
+    budget,
+  );
   const chunkCount = chunkList.length;
+  // A reentrant scene change may withdraw the original snapshot at any later
+  // getter. Reuse the validated views throughout preparation without copying
+  // their buffers or entity records.
+  const chunks: Chunk[] | undefined = signal ? [] : undefined;
   const targets: TargetBuffers | null = collectTargets
     ? {
         entityChunks: new Uint32Array(totalEntities),
@@ -791,13 +833,23 @@ export function* validateSnapshotSteps(
   };
   const cols = createObjectColumns();
   const checkedBuffers: ArrayBuffer[] = [];
-  const corridorIds = snapshot.corridorIds;
-  const edges = snapshot.edges;
+  const corridorIds = afterRead(snapshot.corridorIds, signal);
+  const edges = afterRead(snapshot.edges, signal);
   check(Array.isArray(corridorIds) && Array.isArray(edges), 'Invalid snapshot path metadata');
-  const corridorCount = corridorIds.length;
-  const edgeCount = edges.length;
-  const corridorSpans = readGeometryColumns(snapshot.corridorSpans, 'pathSpan', checkedBuffers);
-  const edgeSpans = readGeometryColumns(snapshot.edgeSpans, 'pathSpan', checkedBuffers);
+  const corridorCount = afterRead(corridorIds.length, signal);
+  const edgeCount = afterRead(edges.length, signal);
+  const corridorSpans = readGeometryColumns(
+    afterRead(snapshot.corridorSpans, signal),
+    'pathSpan',
+    checkedBuffers,
+    signal,
+  );
+  const edgeSpans = readGeometryColumns(
+    afterRead(snapshot.edgeSpans, signal),
+    'pathSpan',
+    checkedBuffers,
+    signal,
+  );
   const groundTables: GroundColumns[] = [];
   const corridorTables: SectionColumns[] = [];
   const edgeTables: SectionColumns[] = [];
@@ -809,19 +861,18 @@ export function* validateSnapshotSteps(
     if (!(i % 128)) {
       yield;
     }
-    const {
-      geometryRevision: chunkRev,
-      attributeRevision,
-      cellU,
-      cellV,
-      origin,
-      bounds,
-      nodes,
-      landmarks,
-      ground,
-      corridors,
-      edges: sections,
-    } = chunkList[i]! as unknown as Chunk;
+    const chunk = chunkList[i]! as unknown as Chunk;
+    const chunkRev = afterRead(chunk.geometryRevision, signal);
+    const attributeRevision = afterRead(chunk.attributeRevision, signal);
+    const cellU = afterRead(chunk.cellU, signal);
+    const cellV = afterRead(chunk.cellV, signal);
+    const origin = afterRead(chunk.origin, signal);
+    const bounds = afterRead(chunk.bounds, signal);
+    const nodes = afterRead(chunk.nodes, signal);
+    const landmarks = afterRead(chunk.landmarks, signal);
+    const ground = afterRead(chunk.ground, signal);
+    const corridors = afterRead(chunk.corridors, signal);
+    const sections = afterRead(chunk.edges, signal);
     check(
       chunkRev === geometryRevision && hasValidOrigin(origin),
       'Invalid or detached snapshot chunk origin',
@@ -835,11 +886,12 @@ export function* validateSnapshotSteps(
     chunkOrigins.push(origin);
     chunkCells[i * 2] = cellU;
     chunkCells[i * 2 + 1] = cellV;
-    groundTables.push(readGeometryColumns(ground, 'ground', checkedBuffers));
-    corridorTables.push(readGeometryColumns(corridors, 'section', checkedBuffers));
-    edgeTables.push(readGeometryColumns(sections, 'section', checkedBuffers));
-    check(isPlainObject(bounds), 'Invalid snapshot chunk bounds');
+    groundTables.push(readGeometryColumns(ground, 'ground', checkedBuffers, signal));
+    corridorTables.push(readGeometryColumns(corridors, 'section', checkedBuffers, signal));
+    edgeTables.push(readGeometryColumns(sections, 'section', checkedBuffers, signal));
+    check(isPlainObject(bounds, signal), 'Invalid snapshot chunk bounds');
     readValidBounds(bounds, chunkBounds, 'Invalid snapshot chunk bounds');
+    signal?.throwIfAborted();
     const bo = i * 6;
     allChunkBounds[bo] = chunkBounds.minU;
     allChunkBounds[bo + 1] = chunkBounds.minV;
@@ -848,12 +900,12 @@ export function* validateSnapshotSteps(
     allChunkBounds[bo + 4] = chunkBounds.maxV;
     allChunkBounds[bo + 5] = chunkBounds.maxHeightZ;
 
-    const nodeShared = readObjectColumns(nodes, null, cols);
+    const nodeShared = readObjectColumns(nodes, null, cols, signal);
     check(nodeShared !== false, 'Invalid snapshot object columns');
     const chunkNodeCount = typedArrayLength(cols.entityIndex);
     chunkNodeCounts[i] = chunkNodeCount;
     nodeCount += chunkNodeCount;
-    chunkNodes.push(chunkNodeCount > 0 ? { ...cols } : null);
+    chunkNodes.push(chunkNodeCount > 0 || chunks ? { ...cols } : null);
     if (chunkOriginBuffers !== null) {
       chunkOriginBuffers.push(originBuf);
       chunkNodeBuffers!.push(nodeShared);
@@ -865,12 +917,25 @@ export function* validateSnapshotSteps(
       pushTableBuffers(nodeShared, cols, checkedBuffers);
     }
 
-    const landmarkShared = readObjectColumns(landmarks, null, cols);
+    const landmarkShared = readObjectColumns(landmarks, null, cols, signal);
     check(landmarkShared !== false, 'Invalid snapshot object columns');
     const chunkLandmarkCount = typedArrayLength(cols.entityIndex);
     chunkLandmarkCounts[i] = chunkLandmarkCount;
     landmarkCount += chunkLandmarkCount;
-    chunkLandmarks.push(chunkLandmarkCount > 0 ? { ...cols } : null);
+    chunkLandmarks.push(chunkLandmarkCount > 0 || chunks ? { ...cols } : null);
+    chunks?.push({
+      cellU,
+      cellV,
+      origin,
+      bounds: { ...chunkBounds },
+      geometryRevision,
+      attributeRevision,
+      nodes: chunkNodes[i]!,
+      landmarks: chunkLandmarks[i]!,
+      ground: groundTables[i]!,
+      corridors: corridorTables[i]!,
+      edges: edgeTables[i]!,
+    });
     if (chunkLandmarkBuffers !== null) {
       chunkLandmarkBuffers.push(landmarkShared);
       if (landmarkShared === null) {
@@ -1007,6 +1072,22 @@ export function* validateSnapshotSteps(
           fragmentMaxChunk: targets.fragmentMaxChunk,
         };
   return {
+    snapshot: chunks
+      ? {
+          schemaVersion,
+          geometryRevision,
+          origin: gridOrigin,
+          containers,
+          fragments,
+          nodes,
+          landmarks,
+          corridorIds,
+          edges,
+          corridorSpans,
+          edgeSpans,
+          chunks,
+        }
+      : snapshot,
     targets: targetData,
     structure: {
       geometryRevision,

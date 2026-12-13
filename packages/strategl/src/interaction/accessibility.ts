@@ -475,8 +475,8 @@ export function attachControllerAccessibility(
     }
     // Building the table reads borrowed records. Their getters can replace
     // the scene before we cache the result, even with the same snapshot.
-    const next = buildFocusTraversal(current);
-    if (!ownsView(owner, current.snapshot, shown)) {
+    const next = dispatchInput(controller, (_, signal) => buildFocusTraversal(current, signal));
+    if (!next || !ownsView(owner, current.snapshot, shown)) {
       return undefined;
     }
     if (current === (index ?? fallbackIndex) && shown === targets) {
@@ -506,8 +506,9 @@ export function attachControllerAccessibility(
           ? focusedTarget
           : Object.freeze({ ...focusedTarget, selected });
       }
-      if (traversal !== undefined) {
-        return traversal.info(targetId, selected);
+      const cached = traversal;
+      if (cached) {
+        return dispatchInput(controller, (_, signal) => cached.info(targetId, selected, signal));
       }
     }
     const target = resolvedTarget ?? readTarget(targetId);
@@ -516,17 +517,21 @@ export function attachControllerAccessibility(
     }
     const targetIndex = targetIndexFor(currentIndex);
     if (currentSnapshot === snapshot && currentView === undefined) {
-      const totalTargets =
-        targetIndex.containerCount + targetIndex.nodeCount + currentSnapshot.landmarks.length;
+      const totalTargets = targetIndex.slots.size;
       const remainingBudget =
         Math.max(LAZY_SCAN_ENTITY_LIMIT, totalTargets * LAZY_SCAN_BUILD_FACTOR) - fallbackScanWork;
       const callWork = estimateFallbackScanWork(targetIndex, target, remainingBudget);
       if (callWork >= remainingBudget) {
-        return table(currentIndex)?.info(targetId, selected) ?? null;
+        return dispatchInput(
+          controller,
+          (_, signal) => table(currentIndex)?.info(targetId, selected, signal) ?? null,
+        );
       }
       fallbackScanWork += callWork;
     }
-    return focusTargetInfo(targetIndex, target, selected);
+    return dispatchInput(controller, (_, signal) =>
+      focusTargetInfo(targetIndex, target, selected, signal),
+    );
   }
 
   function resolveAnnouncementInfo(targetId: string, selected: boolean): FocusTargetInfo | null {

@@ -6,9 +6,9 @@ import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { contains, intersects, reserveMargin, visibleContent, visibleRank } from './visibility.js';
 
 export interface Prices {
-  /** Local pages and selected outlines. Above the limit a lower bound suffices. */
-  cost(region: number, level: number, band: boolean, limit?: number): number;
-  /** Existing focus rows that this leaf can replace, including its reserve in the band. */
+  /** Above the limit a lower bound suffices. NaN defers a leaf refused by the band alone. */
+  cost(region: number, level: number, band: boolean, limit?: number, bandLimit?: number): number;
+  /** Credit for replacing the current focus. May be negative for a known Full outline. */
   focusCredit?(region: number, band: boolean): number;
   /** One extra outline for the projected focus, unless already selected. */
   focusCost?(
@@ -422,7 +422,14 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
           ? Math.max(local, Math.min(local + free - minimumReserve, capacity))
           : local + free;
         const minimum = localCost[i]! + delta[i]!;
-        const price = minimum > available ? minimum : prices.cost(i, FULL, false, available);
+        const price =
+          minimum > available
+            ? minimum
+            : prices.cost(i, FULL, false, available, Math.max(wide, capacity));
+        if (Number.isNaN(price)) {
+          deferred[rejected++] = i;
+          continue;
+        }
         delta[i] = price - localCost[i]!;
         if (price > available) {
           if (price > budget) {
@@ -432,16 +439,18 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
           }
           continue;
         }
-        // Without growth the leaf may keep its old margin. Otherwise
-        // the viewport and all incoming rows must fit together.
-        const limit = price <= local ? Math.max(price + (wide - local), capacity) : capacity;
-        const expanded = prices.cost(i, FULL, true, limit);
-        if (expanded > limit) {
-          // A partial price cannot supply an exact reserve on a retry.
-          deferred[rejected++] = i;
-          continue;
+        if (unprioritized) {
+          // Without growth the leaf may keep its old margin. Otherwise
+          // the viewport and all incoming rows must fit together.
+          const limit = price <= local ? Math.max(price + (wide - local), capacity) : capacity;
+          const expanded = prices.cost(i, FULL, true, limit);
+          if (expanded > limit) {
+            // A partial price cannot supply an exact reserve on a retry.
+            deferred[rejected++] = i;
+            continue;
+          }
+          extra[i] = expanded - bandCost[i]! - delta[i]!;
         }
-        extra[i] = expanded - bandCost[i]! - delta[i]!;
       }
       const start = active.length;
       level[i] = replacement(region, prior);
@@ -455,6 +464,11 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
       const nextOutline = proposed?.cost ?? 0;
       const nextFocusReserve = proposed?.reserve ?? 0;
       const nextCost = cost + delta[i]! + nextOutline - outline;
+      // Prioritized leaves owe no reserve to qualify. Price their incoming
+      // contours only after the actual focused object fits in the viewport.
+      if (Number.isNaN(extra[i]) && nextCost <= budget) {
+        extra[i] = prices.cost(i, FULL, true, Infinity) - bandCost[i]! - delta[i]!;
+      }
       const nextReserve = reserve + extra[i]! + nextFocusReserve - focusReserve;
       const growing = nextCost > cost || nextReserve > reserve;
       const hold =

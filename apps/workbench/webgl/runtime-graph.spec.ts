@@ -1489,20 +1489,22 @@ test('follows a pending initial fit but preserves an explicit graph pose on scen
   expect(result.centered).toEqual({ x: 320, y: 210 });
 });
 
-for (const field of ['pose', 'bounds', 'options'] as const) {
+for (const field of ['pose', 'bounds', 'options', 'entity'] as const) {
   test(
     'preserves the graph fit after replacement while reading camera ' + field,
     async ({ page }) => {
       const handle = await overview(page);
-      await handle.evaluate(({ engine, source, options }, field) => {
+      const accepted = await handle.evaluate(({ engine, source, options }, field) => {
         const { bounds } = engine.interaction.getTarget('summit')!;
         engine.setViewMode(field === 'bounds' ? 'isometric' : 'plan');
+        let offset = 0;
         const replace = () => {
           engine.revokeGraph();
+          offset = -1_000_000;
           engine.setGraph(
             {
               ...source,
-              layout: { origin: { u: 1_000_000, v: 1_000_000 } },
+              layout: { origin: { u: offset, v: offset } },
               version: { ...source.version, layout: 'far' },
             },
             options,
@@ -1514,26 +1516,44 @@ for (const field of ['pose', 'bounds', 'options'] as const) {
               replace();
               return bounds.minU;
             },
-            centerV: bounds.minV,
+            get centerV(): number {
+              throw new Error('Read a released pose');
+            },
             zoom: 8,
           });
         } else if (field === 'bounds') {
           engine.fitBounds({
             ...bounds,
             get minU() {
+              const value = bounds.minU + offset;
               replace();
-              return bounds.minU;
+              return value;
+            },
+            get maxU() {
+              return bounds.maxU + offset;
+            },
+          });
+        } else if (field === 'options') {
+          engine.fitBounds(bounds, {
+            get durationMs() {
+              replace();
+              return -1;
             },
           });
         } else {
-          engine.fitBounds(bounds, {
+          return engine.flyToEntity('summit', {
             get paddingCss() {
               replace();
               return 5;
             },
+            get durationMs(): number {
+              throw new Error('Read released fit options');
+            },
           });
         }
+        return undefined;
       }, field);
+      expect(accepted).toBe(field === 'entity' ? false : undefined);
       await expect
         .poll(() => handle.evaluate(({ states }) => states.at(-1)))
         .toMatchObject({ stage: 'ready', version: { layout: 'far' } });

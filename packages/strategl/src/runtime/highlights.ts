@@ -1,3 +1,4 @@
+import { afterRead, type ReadSignal } from '../guards.js';
 import type {
   HighlightRole,
   HighlightTarget,
@@ -31,6 +32,8 @@ import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
 
 const PAGE_SIZE = 32;
+// Grid footprints have positive, integer sides.
+const PLAN_EDGES = 4;
 // Cap speculative geometry by segment count across both levels of detail.
 const MAX_PENDING_SEGMENTS = 16_384;
 const LAYERS = ['debugOutline', 'debugContact', 'hovered', 'selected', 'focused'] as const;
@@ -116,6 +119,7 @@ export interface RuntimeHighlights {
     offset: number,
   ): number;
   objectCost(id: string, detail: AssemblyDetail, mode: ViewMode, index: TargetIndex): number;
+  knownFullCost(id: string, mode: ViewMode): number | undefined;
   appendLod(
     view: LodView,
     mode: ViewMode,
@@ -158,6 +162,7 @@ export function createHighlights(
   namespace: string,
   initialDebug: DebugFlags,
   lod = false,
+  owner?: ReadSignal,
 ): RuntimeHighlights {
   let debug = initialDebug;
   let disposed = false;
@@ -173,10 +178,19 @@ export function createHighlights(
   let pendingSegments = 0;
   const chunkPages = new Map<number, Map<string, Map<string, Page>>>();
   const dirty = new Set<Page>();
-  const fragmentRows = lod ? undefined : snapshot.fragments.map(() => [] as GroundPiece[]);
+  const fragmentRows = lod
+    ? undefined
+    : Array.from(
+        { length: afterRead(afterRead(snapshot.fragments, owner).length, owner) },
+        () => [] as GroundPiece[],
+      );
   if (fragmentRows) {
-    for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-      const fragments = snapshot.chunks[ci]!.ground.fragmentIndex;
+    const chunks = afterRead(snapshot.chunks, owner);
+    const count = afterRead(chunks.length, owner);
+    for (let ci = 0; ci < count; ci++) {
+      const chunk = afterRead(chunks[ci]!, owner);
+      const ground = afterRead(chunk.ground, owner);
+      const fragments = afterRead(ground.fragmentIndex, owner);
       for (let row = 0; row < fragments.length; row++) {
         fragmentRows[fragments[row]!]!.push({ chunk: ci, row });
       }
@@ -188,6 +202,8 @@ export function createHighlights(
       throw RETIRED_HIGHLIGHTS;
     }
   }
+
+  const lifetime = { throwIfAborted: checkActive };
 
   function perimeter(piece: GroundPiece, fragmentIndex: number): number[] {
     if (!piece.segments) {
@@ -310,14 +326,20 @@ export function createHighlights(
     // physical corner. It never needs a row or a chunk from the final scene.
     const { bounds, address } = target;
     const kind = target.kind === 'node' ? 'nodes' : 'landmarks';
-    const owner = address && snapshot.chunks[address.chunk]!;
-    const columns = owner?.[kind];
+    const owner = address && afterRead(snapshot.chunks[address.chunk]!, lifetime);
+    const columns = afterRead(owner?.[kind], lifetime);
     const row = address?.row ?? 0;
-    const entity = snapshot[kind][columns ? columns.entityIndex[row]! : 0]!;
+    const index = columns ? afterRead(columns.entityIndex, lifetime)[row]! : 0;
+    const entity = afterRead(snapshot[kind][index]!, lifetime);
     const footprint = columns
-      ? ([columns.spanU[row]!, columns.spanV[row]!] as const)
+      ? ([
+          afterRead(columns.spanU, lifetime)[row]!,
+          afterRead(columns.spanV, lifetime)[row]!,
+        ] as const)
       : ([bounds.maxU - bounds.minU, bounds.maxV - bounds.minV] as const);
-    const heightEnvelope = columns ? columns.heightEnvelope[row]! : bounds.maxHeightZ;
+    const heightEnvelope = columns
+      ? afterRead(columns.heightEnvelope, lifetime)[row]!
+      : bounds.maxHeightZ;
     const source: AssemblySource =
       target.kind === 'node'
         ? { type: 'node', footprint, heightEnvelope }
@@ -332,12 +354,12 @@ export function createHighlights(
       footprint,
       ports,
       chunk: address?.chunk ?? -1,
-      anchor: owner?.origin ?? [bounds.minU, bounds.minV],
+      anchor: afterRead(owner?.origin, lifetime) ?? [bounds.minU, bounds.minV],
       kind,
       row,
-      u: columns?.u[row] ?? 0,
-      v: columns?.v[row] ?? 0,
-      z: columns?.baseZ[row] ?? 0,
+      u: afterRead(columns?.u, lifetime)?.[row] ?? 0,
+      v: afterRead(columns?.v, lifetime)?.[row] ?? 0,
+      z: afterRead(columns?.baseZ, lifetime)?.[row] ?? 0,
     };
   }
 
@@ -388,27 +410,29 @@ export function createHighlights(
     }
   }
 
-  function contourCost(id: string, detail: 'plan' | AssemblyDetail, index?: TargetIndex): number {
-    if (detail === 'plan') {
-      // Grid footprints have positive, integer sides.
-      return 4;
-    }
+  function knownIsoCost(id: string, detail: AssemblyDetail): number | undefined {
     const entry = entries.get(id);
     const shape = entry?.isoShapes.get(detail);
     if (shape && shape.revision === entry!.contourRevision) {
       const { piece } = shape;
       return piece.page.slots.get(piece.row)!.length / SEGMENT_STRIDE;
     }
-    const costs = estimates[detail];
-    const known = costs.get(id);
-    if (known) {
-      return known.count;
+    return estimates[detail].get(id)?.count;
+  }
+
+  function contourCost(id: string, detail: 'plan' | AssemblyDetail, index?: TargetIndex): number {
+    if (detail === 'plan') {
+      return PLAN_EDGES;
+    }
+    const known = knownIsoCost(id, detail);
+    if (known !== undefined) {
+      return known;
     }
     const revision = shapeRevision;
     // A pending focus return may not yet be a registered target. Include
     // the path prefixes now so either stroke can use the same segments.
     const registered = targets?.get(id);
-    const target = registered ?? (index && targetFor(index, id));
+    const target = registered ?? (index && targetFor(index, id, lifetime));
     checkActive();
     if (!target || target.kind === 'container') {
       throw new Error('Expected an object highlight');
@@ -419,7 +443,7 @@ export function createHighlights(
     const count = segments.length / SEGMENT_STRIDE;
     if (revision === shapeRevision && registered === targets?.get(id)) {
       const estimate: Estimate = { count, contour: undefined };
-      costs.set(id, estimate);
+      estimates[detail].set(id, estimate);
       // Keep cheap exact prices even when a rejected proposal fills the cache.
       if (count && count <= MAX_PENDING_SEGMENTS) {
         while (pendingSegments + count > MAX_PENDING_SEGMENTS) {
@@ -850,6 +874,9 @@ export function createHighlights(
     },
     objectCost(id, detail, mode, index) {
       return contourCost(id, mode === 'plan' ? 'plan' : detail, index);
+    },
+    knownFullCost(id, mode) {
+      return mode === 'plan' ? PLAN_EDGES : knownIsoCost(id, 'full');
     },
     appendLod(view, mode, visibleGround, layer, out, offset, remaining = Infinity) {
       if (remaining <= 0) {
