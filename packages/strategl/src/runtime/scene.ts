@@ -17,6 +17,7 @@ import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
   checkRevision,
+  INSTANCE_STRIDE,
   prepareAtlas,
   prepareTemplate,
   SEGMENT_STRIDE,
@@ -64,6 +65,7 @@ import {
 const SHOW_VOLUME = 1;
 const SHOW_DECOR = 2;
 const OVERLAY_SEGMENTS_PER_BATCH = 8_192;
+const VOLUME_ROWS_PER_BATCH = 24_576;
 
 function sceneBounds(snapshot: SceneSnapshot): Bounds | null {
   let minU = Infinity;
@@ -185,24 +187,30 @@ export function* prepareGraphScene(
   try {
     while (!next.done) {
       backend.batchSceneChunks(() => {
-        let segments = 0;
+        let remainingSegments = OVERLAY_SEGMENTS_PER_BATCH;
+        let remainingRows = VOLUME_ROWS_PER_BATCH;
         for (let i = 0; i < 128 && !next.done; i++) {
           const [id, { chunk, overlay }] = next.value;
-          let size = 0;
           if (overlay) {
             for (const line of overlay.polylines) {
-              size += line.segments.length / SEGMENT_STRIDE;
-            }
-            if (segments && segments + size > OVERLAY_SEGMENTS_PER_BATCH) {
-              break;
+              remainingSegments -= line.segments.length / SEGMENT_STRIDE;
             }
           }
-          segments += size;
+          if (chunk.source.volumes) {
+            for (const batch of chunk.source.volumes) {
+              remainingRows -= batch.geometry.length / INSTANCE_STRIDE;
+            }
+          }
+          // A single page can exceed the budget. Install it alone to keep advancing.
+          if (i > 0 && (remainingSegments < 0 || remainingRows < 0)) {
+            break;
+          }
           count++;
           backend.installSceneChunk(id, chunk, overlay);
           next = pages.next();
           if (
-            segments >= OVERLAY_SEGMENTS_PER_BATCH ||
+            remainingSegments <= 0 ||
+            remainingRows <= 0 ||
             backend.state === 'failed' ||
             backend.state === 'disposed'
           ) {

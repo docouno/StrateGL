@@ -349,6 +349,12 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
       const old = localCost[i]!;
       const wide = bandCost[i]!;
       localCost[i] = prices.cost(i, next, false);
+      // No discount elsewhere can make an oversized Full page fit.
+      // Skip the reserve pass, projected focus and retries for this leaf.
+      if (full && localCost[i] > budget) {
+        result.deferredExpansions++;
+        return;
+      }
       bandCost[i] = prices.cost(i, next, true);
       let change = localCost[i] - old;
       let withBand = bandCost[i] - wide;
@@ -445,7 +451,7 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
       }
     }
     result.cost = cost;
-    result.deferredExpansions = rejected;
+    result.deferredExpansions += rejected;
     return result;
   }
 

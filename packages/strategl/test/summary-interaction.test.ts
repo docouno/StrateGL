@@ -262,6 +262,80 @@ it.each([false, true])(
   },
 );
 
+it('keeps focus restoration when a newer selection interrupts activation', () => {
+  const { controller, presentation, open, closed, show } = fixture();
+  show(open);
+  controller.setFocus('n3');
+  show(closed);
+  const intent = presentation.intent;
+  const record = controller.snapshot.fragments[0]!;
+  const u = record.u;
+  Object.defineProperty(record, 'u', {
+    get() {
+      controller.select('n3');
+      return u;
+    },
+  });
+  controller.select('R');
+  expect(controller.selection).toEqual(['n3']);
+  expect(presentation.intent).toBe(intent);
+  expect(awaitingFocus(controller)).toBe(true);
+  show(open);
+  expect(controller.focusedId).toBe('n3');
+});
+
+it.each(['during', 'after'])(
+  'abandons a hover frame when focus changes %s target preparation',
+  (when) => {
+    const { controller, presentation, open, show, hover } = fixture();
+    show(open);
+    const target = hit(controller, 'n0');
+    const focus = () => controller.setFocus('B');
+    if (when === 'during') {
+      Object.defineProperty(controller.snapshot.fragments[target.fragmentIndex]!, 'fragmentId', {
+        get() {
+          focus();
+          return target.fragmentId;
+        },
+      });
+    }
+    presentation.prepare(open, target);
+    if (when === 'after') {
+      focus();
+    }
+    presentation.commit();
+    presentation.flush();
+    expect(controller.focusedId).toBe('B');
+    expect(controller.hoveredId).toBeNull();
+    expect(controller.getHighlights()).toMatchObject([{ id: 'B', roles: ['focused'] }]);
+    expect(hover).not.toHaveBeenCalled();
+  },
+);
+
+it('ignores commands addressing the retiring index while binding the new scene', () => {
+  const { controller, presentation, open, show, selection } = fixture();
+  show(open);
+  controller.select('R');
+  const next = snapshot();
+  const targets = buildTargetIndex(next);
+  const fragment = next.fragments[0]!;
+  const u = fragment.u;
+  Object.defineProperty(fragment, 'u', {
+    get() {
+      controller.select('n3');
+      return u;
+    },
+  });
+  selection.mockClear();
+  presentation.setScene(targets);
+  expect(controller.snapshot).toBe(next);
+  expect(controller.selection).toEqual(['R']);
+  expect(controller.getHighlights()).toMatchObject([{ id: 'R', roles: ['selected'] }]);
+  expect(selection).not.toHaveBeenCalled();
+  controller.select('n3');
+  expect(controller.selection).toEqual(['n3']);
+});
+
 it('skips resident hidden branches and updates accessible owners on both cold and warm paths', () => {
   const { index, controller, show, open, closed, root, partial } = fixture();
   expect(() => controller.setFocus('A')).toThrow(RangeError);

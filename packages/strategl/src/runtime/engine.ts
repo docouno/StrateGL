@@ -348,7 +348,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let dpr = view.devicePixelRatio || 1;
   let frameQueued = false;
   let preparing = false;
-  let frameRevision = 0;
+  let interactionRevision = 0;
   let continuous = false;
   let reduce = false;
   let shapeRevision = 0;
@@ -658,6 +658,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         // A second preference change before the next RAF must not revive the blend.
         lodFrame.reset();
         invalidate();
+      } else if (preparing) {
+        invalidate();
       }
     }
   }
@@ -700,7 +702,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     let stagedHighlights = false;
     let preparedLod = replacement ? undefined : lodFrame;
     preparing = true;
-    frameRevision = overlay!.shapeRevision;
+    interactionRevision = presentation!.revision;
     try {
       surfaceSize!.writeBackingSize(dpr, drawingBuffer);
       renderer.resizeDrawingBuffer(drawingBuffer.width, drawingBuffer.height, drawingBuffer);
@@ -804,7 +806,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       let expected: number | undefined;
       if (candidate) {
-        const rows = preparedLod!.append(candidate, drawIds);
+        const rows = preparedLod!.append(candidate, drawIds, frameInputsCurrent);
         if (rows === null || !ownsFrame(owner, binding)) {
           return;
         }
@@ -897,7 +899,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           previous?.release(renderer);
         });
       }
-      if (!ownsFrame(owner, binding)) {
+      if (owner !== opening || scene !== binding || !presentedView()) {
         return;
       }
       input!.commit();
@@ -965,14 +967,26 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
+  function frameInputsCurrent(): boolean {
+    // A getter can change camera, geometry or input while pricing or
+    // assembling a frame. Even a hidden controlled ID can change the
+    // proposed view without scheduling a repaint of the current one.
+    if (frameQueued) {
+      return false;
+    }
+    if (presentation?.revision !== interactionRevision) {
+      invalidate();
+      return false;
+    }
+    return true;
+  }
+
   function ownsFrame(owner: Opening | undefined, binding: SceneBinding): boolean {
-    // A nested edit schedules a fresh frame. Do not mix the former cut or
-    // hover result with the new geometry, even if the binding is unchanged.
     return (
       owner === opening &&
       (pending?.binding ?? scene) === binding &&
       backend?.state === 'ready' &&
-      (pending?.highlights ?? highlights)?.shapeRevision === frameRevision
+      frameInputsCurrent()
     );
   }
 
@@ -1250,7 +1264,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         // Ordinary plan footprints are independent of recipes. A summary
         // can change its promoted ID even when every footprint stays flat.
         if (presented.mode === 'isometric' || next.overview) {
-          shownShape = -1;
+          shapeRevision++;
         }
         previews!.clear();
         previewsDirty = true;
@@ -1513,19 +1527,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             regions?.level[change.regionIndex] === SUMMARY &&
             (change.leaderChange || presented.mode === 'isometric'),
         );
-        if (shown && changedSummary) {
-          shapeRevision++;
-        } else if (shown && presented.mode === 'isometric' && reshaped.length) {
+        let displayed: AssemblyDetail | undefined;
+        if (shown && presented.mode === 'isometric' && reshaped.length) {
           const index = getControllerTargetIndex(controller!)!;
-          const detail = regions
+          displayed = regions
             ? regions.detailAt(index.slots.get(id)! - index.containerCount)
             : directDetail;
-          if (detail && reshaped.includes(detail)) {
-            shapeRevision++;
-          }
+        }
+        if (shown && (changedSummary || (displayed && reshaped.includes(displayed)))) {
+          shapeRevision++;
         }
         if (reshaped.length > 0) {
-          highlights!.patch(id);
+          highlights!.patch(id, displayed);
         }
         if (visualChanged || changedSummary) {
           invalidate();
@@ -1720,6 +1733,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         blocked: (x, y, pending) => previews!.contains(x, y, pending),
         canResolve,
         canPick,
+        shapeRevision: () => shapeRevision,
         resolve: (xCss, yCss, needsHit) =>
           pickScene(scene!, presented, xCss, yCss, directDetail, needsHit, regions),
         resolvePress: (xCss, yCss, needsHit) =>

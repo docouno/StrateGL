@@ -12,6 +12,7 @@ interface RuntimeInputOptions {
   scale(this: void): { readonly x: number; readonly y: number } | null;
   zoomAt(this: void, xCss: number, yCss: number, factor: number): void;
   view(): CameraView | null;
+  shapeRevision(): number;
   canResolve(): boolean;
   canPick(): boolean;
   blocked(xCss: number, yCss: number, candidate: boolean): boolean;
@@ -167,7 +168,12 @@ export function attachRuntimeInput(
     } else if (options.canPick()) {
       const owner = generation;
       const hit = options.resolve(local.x, local.y, needsHover);
-      if (owner === generation && hit) {
+      if (owner !== generation) {
+        return;
+      }
+      if (!options.canResolve()) {
+        hoverDeferred = true;
+      } else if (hit) {
         publishHover(hit);
       }
     } else {
@@ -194,11 +200,15 @@ export function attachRuntimeInput(
     if (!options.canResolve() || getControllerTargetIndex(controller)?.view?.unsupported) {
       return null;
     }
-    // Reading a scene record during a pick can synchronously replace the scene.
+    // A getter can replace the scene or reshape it during a pick. In the
+    // latter case the contact can still pan, but has no reliable tap target.
     const owner = generation;
     const hit = options.resolve(local.x, local.y)!;
     if (owner !== generation) {
       return undefined;
+    }
+    if (!options.canResolve()) {
+      return null;
     }
     const id = targetId(hit);
     // IDs are unique across kinds in one scene. Reuse this predicate to skip
@@ -218,11 +228,23 @@ export function attachRuntimeInput(
     return matches(x, y) && ((x === press.x && y === press.y) || matches(press.x, press.y));
 
     function matches(clientX: number, clientY: number): boolean {
-      return (
-        allowsPoint(clientX, clientY, rect) &&
-        options.resolvePress(local.x, local.y, press.changed) === null &&
-        press.generation === generation
-      );
+      if (!allowsPoint(clientX, clientY, rect)) {
+        return false;
+      }
+      const { x, y } = local;
+      // An edit during resolution saves the displayed shape for this press.
+      // Retry once against it, even if an earlier edit was already pending.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const revision = options.shapeRevision();
+        const hit = options.resolvePress(x, y, press.changed);
+        if (press.generation !== generation || !options.view()) {
+          return false;
+        }
+        if (revision === options.shapeRevision()) {
+          return hit === null;
+        }
+      }
+      return false;
     }
   }
 
@@ -236,14 +258,19 @@ export function attachRuntimeInput(
     try {
       while (!disposed && taps.length && options.canPick()) {
         // Remove the release before invoking a callback with reentrant input.
-        const { press, x, y, toggle } = taps.shift()!;
+        const tap = taps.shift()!;
+        const { press, x, y, toggle } = tap;
         if (press.generation === generation && allowsPoint(x, y, surface.getBoundingClientRect())) {
           const hit = options.resolve(local.x, local.y)!;
-          if (
-            press.generation !== generation ||
-            hit.kind !== press.kind ||
-            press.changed(targetId(hit))
-          ) {
+          if (press.generation !== generation) {
+            continue;
+          }
+          if (!options.canResolve()) {
+            // Recheck the release in order once the new geometry is visible.
+            taps.unshift(tap);
+            break;
+          }
+          if (hit.kind !== press.kind || press.changed(targetId(hit))) {
             continue;
           }
           try {
@@ -306,7 +333,7 @@ export function attachRuntimeInput(
 
   return {
     get trackingPress() {
-      return navigation.trackingPress;
+      return navigation.trackingPress || taps.length > 0;
     },
     get hoverPending() {
       return hoverDeferred || (pointerKnown && proposed === undefined);

@@ -99,47 +99,70 @@ test('discards a stale peak when another patch changes the runner-up', async ({ 
 });
 
 for (const mode of ['plan', 'isometric'] as const) {
-  test(`recalculates the ${mode} summary cost after a nested edit replaces the selected peak`, async ({
-    page,
-  }) => {
-    await summaryPage(page, { manual: true, mode, graph: contenders, center: 'root', pitch: 1 });
-    const result = await page.evaluate(() => {
-      const { engine, step, submissions } = window.runtimeLab;
-      const peak = window.summaryLab.scene.nodes[0]!;
-      const ports = peak.ports;
-      const before = submissions.length;
-      engine.interaction.select('A');
-      let armed = true;
-      Object.defineProperty(peak, 'ports', {
-        get() {
-          if (armed) {
-            armed = false;
-            engine.patchAttribute('A', 'metric', 0);
-          }
-          return ports;
+  for (const change of ['peak', 'projection', 'selection', 'focus'] as const) {
+    test(`recalculates the ${mode} summary cost after a nested edit to the ${change}`, async ({
+      page,
+    }) => {
+      await summaryPage(page, { manual: true, mode, graph: contenders, center: 'root', pitch: 1 });
+      const next = mode === 'plan' ? 'isometric' : 'plan';
+      const result = await page.evaluate(
+        ({ change, next }) => {
+          const { engine, step, submissions } = window.runtimeLab;
+          const peak = window.summaryLab.scene.nodes[0]!;
+          const ports = peak.ports;
+          const before = submissions.length;
+          engine.interaction.select('A');
+          let armed = true;
+          Object.defineProperty(peak, 'ports', {
+            get() {
+              if (armed) {
+                armed = false;
+                if (change === 'peak') {
+                  engine.patchAttribute('A', 'metric', 0);
+                } else if (change === 'projection') {
+                  engine.setViewMode(next);
+                } else if (change === 'selection') {
+                  engine.interaction.clearSelection();
+                } else {
+                  engine.interaction.setFocus('root');
+                }
+              }
+              return ports;
+            },
+          });
+          step();
+          const { detail, idle, viewMode, submittedInstances } = step();
+          return {
+            detail,
+            viewMode,
+            idle,
+            submittedInstances,
+            actual: submissions.slice(before).map((frame) => frame.instances),
+            metric: peak.attributes['metric'],
+            selection: engine.interaction.selection,
+            focus: engine.interaction.focusedId,
+          };
         },
+        { change, next } as const,
+      );
+      // One field, four sides, the current peak and one block. Only visible
+      // targets incur contours, in the projection that actually reached draw.
+      const viewMode = change === 'projection' ? next : mode;
+      const outline = viewMode === 'plan' ? 4 : 6;
+      const highlighted = change === 'projection' || change === 'focus';
+      const rows = 7 + (highlighted ? outline : 0) + (change === 'focus' ? 4 : 0);
+      expect(result).toEqual({
+        detail: 'summary',
+        idle: true,
+        viewMode,
+        submittedInstances: rows,
+        actual: [rows],
+        metric: change === 'peak' ? 0 : 1,
+        selection: change === 'selection' ? [] : ['A'],
+        focus: change === 'focus' ? 'root' : null,
       });
-      step();
-      const { detail, idle, submittedInstances } = step();
-      return {
-        detail,
-        idle,
-        submittedInstances,
-        actual: submissions.slice(before).map((frame) => frame.instances),
-        metric: peak.attributes['metric'],
-        selection: engine.interaction.selection,
-      };
     });
-    // One field, four sides, the new peak and one block. A stays selected but hidden.
-    expect(result).toEqual({
-      detail: 'summary',
-      idle: true,
-      submittedInstances: 7,
-      actual: [7],
-      metric: 0,
-      selection: ['A'],
-    });
-  });
+  }
 }
 
 for (const path of ['direct', 'lod'] as const) {

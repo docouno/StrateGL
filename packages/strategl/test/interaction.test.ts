@@ -190,6 +190,87 @@ it.each(['selection', 'bounds'])(
   },
 );
 
+function onRootBounds(snapshot: SceneSnapshot, callback: () => void) {
+  const fragment = snapshot.fragments[0]!;
+  const u = fragment.u;
+  Object.defineProperty(fragment, 'u', {
+    configurable: true,
+    get() {
+      Object.defineProperty(fragment, 'u', { value: u });
+      callback();
+      return u;
+    },
+  });
+}
+
+it.each(['select', 'setHover', 'setFocus'] as const)(
+  'abandons %s when a bounds getter commits a newer selection',
+  (command) => {
+    const snapshot = packScene(sampleScene());
+    const events = vi.fn();
+    const controller = createInteractionController({
+      snapshot,
+      onSelectionChange: events,
+      onHoverChange: events,
+      onFocusChange: events,
+    });
+    onRootBounds(snapshot, () => controller.select('a'));
+    controller[command]('root');
+    expect(events.mock.calls).toMatchObject([[{ previous: [], next: ['a'] }]]);
+    expect(controller.selection).toEqual(['a']);
+    expect(controller.hoveredId).toBeNull();
+    expect(controller.focusedId).toBeNull();
+    expect(controller.getHighlights()).toMatchObject([{ id: 'a', roles: ['selected'] }]);
+    controller.select('a', 'toggle');
+    expect(controller.selection).toEqual([]);
+    expect(controller.getHighlights()).toEqual([]);
+  },
+);
+
+it.each(['select', 'setHover', 'sync'] as const)(
+  'drops a stale controlled %s even when the nested sync leaves highlights unchanged',
+  (command) => {
+    const snapshot = packScene(sampleScene());
+    const proposal = vi.fn();
+    const controller = createInteractionController({
+      snapshot,
+      selection: [],
+      hover: null,
+      onSelectionChange: proposal,
+      onHoverChange: proposal,
+    });
+    onRootBounds(snapshot, () => controller.sync({ selection: ['missing'], hover: 'missing' }));
+    if (command === 'sync') {
+      controller.sync({ selection: ['root'], hover: 'root' });
+    } else {
+      controller[command]('root');
+    }
+    expect(controller.selection).toEqual(['missing']);
+    expect(controller.hoveredId).toBe('missing');
+    expect(controller.highlightRevision).toBe(0);
+    expect(proposal).not.toHaveBeenCalled();
+  },
+);
+
+it('drops both events from a background clear superseded while rebuilding highlights', () => {
+  const snapshot = packScene(sampleScene());
+  const onBackgroundClick = vi.fn();
+  const onSelectionChange = vi.fn();
+  const controller = createInteractionController({
+    snapshot,
+    defaultSelection: ['a', 'b'],
+    defaultHover: 'root',
+    onBackgroundClick,
+    onSelectionChange,
+  });
+  onRootBounds(snapshot, () => controller.setHover('a'));
+  controller.applyClickHit(backgroundFor(snapshot));
+  expect(controller.selection).toEqual(['a', 'b']);
+  expect(controller.hoveredId).toBe('a');
+  expect(onSelectionChange).not.toHaveBeenCalled();
+  expect(onBackgroundClick).not.toHaveBeenCalled();
+});
+
 it('applies uncontrolled hover, selection modes, container hits, clearSelection and background clicks in order', () => {
   const order: string[] = [];
   const onHoverChange = vi.fn<(event: HoverChangeEvent) => void>();

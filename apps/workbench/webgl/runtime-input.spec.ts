@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { rendered, runtimePage } from './runtime-fixture.js';
+import { rendered, runtimePage, startFrames } from './runtime-fixture.js';
 
 async function mountScene(page: Page, mode: 'plan' | 'isometric' = 'plan'): Promise<void> {
   await runtimePage(page);
@@ -622,6 +622,93 @@ test('never assigns a press to a new tower while the shown silhouette is unavail
   await page.mouse.click(tower.x, tower.y);
   expect(await selection(page)).toEqual(['test-0']);
 });
+
+for (const path of ['direct', 'LOD']) {
+  for (const phase of ['hover', 'press', 'release check', 'release hit']) {
+    test(`rechecks a shape edit during a ${path} ${phase} pick`, async ({ page }) => {
+      await runtimePage(page, { manual: true });
+      const probe = await page.evaluateHandle(
+        ({ path, phase }) => {
+          const { layout, mount } = window.runtimeLab;
+          const scene = layout.packScene(
+            layout.layoutGraph({
+              containers: [{ id: 'owner', parentId: null }],
+              nodes: [{ id: 'tower', containerId: 'owner' }],
+              landmarks: [],
+              edges: [],
+            }).scene,
+          );
+          const clicks: string[] = [];
+          const engine = mount({
+            scene,
+            ...(path === 'LOD' && { lod: { maxInstances: 4096 } }),
+            viewMode: 'isometric',
+            interaction: {
+              onSelectionChange: (event) => clicks.push(event.source),
+            },
+          });
+          engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 12 }, 0);
+          const node = scene.nodes[0]!;
+          // A release checks the ID before resolving the complete click hit.
+          // Only the latter needs the container of a stable object.
+          const field = phase === 'release hit' ? 'containerId' : 'attributes';
+          const value = node[field];
+          let edited = false;
+          function arm() {
+            Object.defineProperty(node, field, {
+              get() {
+                if (!edited) {
+                  edited = true;
+                  engine.patchAttribute('tower', 'metric', 1);
+                }
+                return value;
+              },
+            });
+          }
+          return { arm, clicks, edited: () => edited };
+        },
+        { path, phase },
+      );
+      await startFrames(page);
+      // The base stays on the tower. Its new top covers the owner's ground.
+      const base = phase === 'release hit';
+      const { x, y } = await nodePoint(page, base ? 0.36 : 0.995);
+      await page.mouse.move(x, y);
+      const initial = base ? 'tower' : 'owner';
+      expect(await hover(page)).toBe(initial);
+      if (phase.startsWith('release')) {
+        await page.mouse.down();
+      }
+      await probe.evaluate(({ arm }) => arm());
+      if (phase === 'hover') {
+        await page.mouse.move(x, y);
+      } else if (phase === 'press') {
+        await page.mouse.down();
+      } else {
+        await page.mouse.up();
+      }
+      expect(await probe.evaluate(({ edited }) => edited())).toBe(true);
+      expect(await hover(page)).toBe(initial);
+      expect(await selection(page)).toEqual([]);
+      await page.evaluate((phase) => {
+        const { engine, step } = window.runtimeLab;
+        if (phase === 'release check') {
+          // A transient edit never reached the screen. The owner kept the tap.
+          engine.patchAttribute('tower', 'metric', 0);
+        }
+        step();
+      }, phase);
+      if (phase === 'press') {
+        await page.mouse.up();
+      }
+      expect(await hover(page)).toBe(phase === 'release check' ? 'owner' : 'tower');
+      expect(await selection(page)).toEqual(phase.startsWith('release') ? [initial] : []);
+      expect(await probe.evaluate(({ clicks }) => clicks)).toEqual(
+        phase.startsWith('release') ? ['pointer'] : [],
+      );
+    });
+  }
+}
 
 for (const scenario of [
   'in order',

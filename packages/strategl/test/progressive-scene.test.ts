@@ -423,21 +423,38 @@ it('unwinds a partially registered candidate on cancellation and failed upload',
   expect([...backend.pages.keys()].every((id) => id.startsWith('first:'))).toBe(true);
 });
 
-it('uploads only the plan and coarse contours for an overview hover', () => {
-  const { first } = deliveries();
-  const index = buildOverviewTargets(first);
-  const backend = renderer();
-  const binding = drain(prepareGraphScene(first, world, 'root', undefined, lod, backend));
+it('keeps the hovered peak coarse through handoff without resolving a full contour', () => {
+  const { first, second } = deliveries();
   const camera = createViewportCamera({ widthCss: 1600, heightCss: 1200, zoom: 1 });
-  const view = frame(binding, index, camera, backend).prepare(0, 0, true);
-  const highlights = createHighlights(backend, index.snapshot, world, 'hover:', {}, true);
-  highlights.sync(buildHighlights(index, [], 'tower', null).targets);
-  const used = new Set<string>();
-  for (const mode of ['plan', 'isometric'] as const) {
-    const pages: string[] = [];
-    expect(highlights.appendLod(view, mode, () => [], 'hover', pages, 0)).toBe(1);
-    used.add(pages[0]!);
+  for (const delivery of [first, second]) {
+    const backend = renderer();
+    const binding = drain(prepareGraphScene(delivery, world, 'root', undefined, lod, backend));
+    const index =
+      delivery.phase === 'overview'
+        ? buildOverviewTargets(delivery)
+        : buildTargetIndex(delivery.snapshot);
+    const view = frame(binding, index, camera, backend, delivery === second).prepare(0, 0, false);
+    expect(view.detailAt(first.root.peak!.rank)).toBe('coarse');
+    const resolved: string[] = [];
+    const pack: typeof world = {
+      ...world,
+      resolve(request) {
+        resolved.push(request.detail!);
+        return world.resolve(request);
+      },
+    };
+    const highlights = createHighlights(backend, index.snapshot, pack, 'hover:', {}, true);
+    highlights.sync(buildHighlights(index, [], 'tower', null).targets);
+    const used = new Set<string>();
+    for (const mode of ['plan', 'isometric'] as const) {
+      const pages: string[] = [];
+      expect(highlights.appendLod(view, mode, () => [], 'hover', pages, 0)).toBe(1);
+      used.add(pages[0]!);
+    }
+    expect(resolved).toEqual(['coarse']);
+    expect(used.size).toBe(2);
+    expect(new Set([...backend.pages.keys()].filter((id) => id.startsWith('hover:')))).toEqual(
+      used,
+    );
   }
-  expect(used.size).toBe(2);
-  expect(new Set([...backend.pages.keys()].filter((id) => id.startsWith('hover:')))).toEqual(used);
 });

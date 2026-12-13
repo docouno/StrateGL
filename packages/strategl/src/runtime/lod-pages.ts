@@ -451,7 +451,13 @@ export function createLodFrame(
   const prices = {
     cost(part: number, level: number, wide: boolean) {
       const margin = wide ? band : 0;
-      return visit(part, level, margin) + selectedCost(part, level, margin);
+      const body = visit(part, level, margin);
+      // Full is optional. The minimum summary still needs an exact price
+      // even when it exceeds the budget, for requiredInstances.
+      if (!wide && level === FULL && body > budget) {
+        return body;
+      }
+      return body + selectedCost(part, level, margin);
     },
     focusCost,
     accept() {
@@ -468,15 +474,10 @@ export function createLodFrame(
     }
     return cost;
   }
-  function ready() {
+  function ready(inputsCurrent?: () => boolean) {
     highlights.checkActive();
-    return (
-      renderer.state === 'ready' &&
-      !renderer.contextLost &&
-      highlights.shapeRevision === pricedRevision
-    );
+    return renderer.state === 'ready' && !renderer.contextLost && (inputsCurrent?.() ?? true);
   }
-  let pricedRevision = 0;
   let choice: Selection;
   let step: ReturnType<typeof transition.prepare>;
   let activeCost = 0;
@@ -492,6 +493,9 @@ export function createLodFrame(
     let count = 0;
     for (const i of cut.active) {
       count += prices.cost(i, cut.level[i]!, false);
+      if (count > budget) {
+        return count;
+      }
     }
     if (origin !== null && index.slots.has(origin)) {
       let i = model.root;
@@ -560,7 +564,6 @@ export function createLodFrame(
       shown?: RegionView,
     ): RegionView {
       pass++;
-      pricedRevision = highlights.shapeRevision;
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();
@@ -582,7 +585,7 @@ export function createLodFrame(
       activeCost = choice.cost;
       return views.prepare(camera, choice, shown);
     },
-    append(view: RegionView, out: string[]): number | null {
+    append(view: RegionView, out: string[], inputsCurrent?: () => boolean): number | null {
       rowsB = 0;
       const double = !!step?.weightB;
       const a = !double || blend.active === 'a';
@@ -596,7 +599,7 @@ export function createLodFrame(
       collect(view, main, mainGrid);
       highlights.appendLod(view, camera.mode, visibleGround, 'mandatory', lines, lines.length);
       // A lazy contour upload can fail or lose the context before draw().
-      if (!ready()) {
+      if (!ready(inputsCurrent)) {
         return null;
       }
       let count = total(main) + (double ? total(lines) : 0);
@@ -623,7 +626,7 @@ export function createLodFrame(
         }
         const start = lines.length;
         highlights.appendLod(view, camera.mode, visibleGround, layer, lines, start, budget - count);
-        if (!ready()) {
+        if (!ready(inputsCurrent)) {
           return null;
         }
         const cost = total(lines, start);

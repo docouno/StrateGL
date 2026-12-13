@@ -112,7 +112,7 @@ test('publishes the same addressed contour pages for one stage edit in a small o
   expect(large).toEqual(small);
 });
 
-function lodHighlights(snapshot: SceneSnapshot) {
+function highlightFixture(snapshot: SceneSnapshot, lod = true) {
   const controller = createInteractionController({
     snapshot,
     defaultSelection: snapshot.nodes.map(({ id }) => id),
@@ -136,7 +136,7 @@ function lodHighlights(snapshot: SceneSnapshot) {
     compileWorldPack(Prisms),
     'lod/',
     {},
-    true,
+    lod,
   );
   const camera = {
     mode: 'isometric' as ViewMode,
@@ -174,6 +174,82 @@ function lodHighlights(snapshot: SceneSnapshot) {
   return { camera, cost, show, controller, highlights, writes, overlays };
 }
 
+function onFirstRead<T extends object>(record: T, key: keyof T, edit: () => void) {
+  const value = record[key];
+  Object.defineProperty(record, key, {
+    get() {
+      Object.defineProperty(record, key, { value });
+      edit();
+      return value;
+    },
+  });
+}
+
+test.each([true, false])('drops the entire selection during a contour read (LOD %s)', (lod) => {
+  const snapshot = packScene(sampleScene());
+  const { camera, show, controller, highlights, overlays } = highlightFixture(snapshot, lod);
+  controller.select('b', 'add');
+  onFirstRead(snapshot.nodes[0]!, 'ports', () => {
+    controller.clearSelection();
+    highlights.sync(controller.getHighlights());
+  });
+  highlights.sync(controller.getHighlights());
+  if (lod) {
+    camera.mode = 'plan';
+    expect(show(['a']).rows).toBe(0);
+  }
+  expect(controller.selection).toEqual([]);
+  expect(overlays.size).toBe(0);
+  highlights.dispose();
+  expect(overlays.size).toBe(0);
+});
+
+test.each([true, false])(
+  'keeps only the focus outline after a nested role change (LOD %s)',
+  (lod) => {
+    const snapshot = packScene(sampleScene());
+    const { camera, show, controller, highlights, overlays } = highlightFixture(snapshot, lod);
+    onFirstRead(snapshot.nodes[0]!, 'ports', () => {
+      controller.setFocus('a');
+      highlights.apply(controller.getHighlights());
+    });
+    highlights.sync(controller.getHighlights());
+    if (lod) {
+      camera.mode = 'plan';
+      show(['a']);
+      expect(show(['a']).lines).toHaveLength(1);
+    }
+    expect(overlays.size).toBe(lod ? 1 : 3);
+    for (const overlay of overlays.values()) {
+      expect(overlay.polylines[0]!.dash).toBeDefined();
+    }
+    highlights.dispose();
+    expect(overlays.size).toBe(0);
+  },
+);
+
+test.each([true, false])('drops diagnostics removed during a port read (LOD %s)', (lod) => {
+  const snapshot = packScene(sampleScene());
+  const { show, controller, highlights, overlays } = highlightFixture(snapshot, lod);
+  controller.select('b');
+  highlights.sync(controller.getHighlights());
+  if (lod) {
+    show(['b']);
+  }
+  onFirstRead(snapshot.landmarks[0]!.ports[0]!, 'u', () => {
+    controller.clearSelection();
+    highlights.apply(['b']);
+  });
+  highlights.setDebug({ ports: true });
+  if (lod) {
+    expect(show(['b'], 'debug').rows).toBe(0);
+  }
+  expect(controller.selection).toEqual([]);
+  expect(overlays.size).toBe(0);
+  highlights.dispose();
+  expect(overlays.size).toBe(0);
+});
+
 test('prices pending and resident object outlines at their displayed detail without staging hidden IDs', () => {
   const snapshot = packScene(
     layoutGraph({
@@ -191,7 +267,8 @@ test('prices pending and resident object outlines at their displayed detail with
       edges: [],
     }).scene,
   );
-  const { camera, cost, show, controller, highlights, writes, overlays } = lodHighlights(snapshot);
+  const { camera, cost, show, controller, highlights, writes, overlays } =
+    highlightFixture(snapshot);
   const full = cost('n0', 'full');
   const coarse = cost('L');
   expect(full).toBeGreaterThan(coarse);
@@ -224,6 +301,8 @@ test('prices pending and resident object outlines at their displayed detail with
   expect(writes).toEqual([]);
   handle.patchAttribute('n0', 'metric', 0);
   highlights.patch('n0');
+  expect(writes).toEqual([]);
+  expect(cost('n0', 'full')).toBe(cost('n1', 'full'));
   expect(show(['n0']).rows).toBe(cost('n0', 'full'));
   expect(cost('n0', 'full')).toBe(cost('n1', 'full'));
   controller.clearSelection();
