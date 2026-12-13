@@ -183,14 +183,16 @@ export function createOcclusion(): {
       const x1 = zoom * (iso ? u1 - v1 : u1);
       const dx = (x0 + x1) / 2 - x,
         ex = (x1 - x0) / 2;
-      if (Math.abs(dx) > rx + Math.abs(ex) + r) {
+      const ax = Math.abs(ex);
+      if (Math.abs(dx) > rx + ax + r) {
         continue;
       }
       const y0 = zoom * (iso ? (u0 + v0) / 2 - ISO_HEIGHT * end(rows, i + 2, t0) : v0);
       const y1 = zoom * (iso ? (u1 + v1) / 2 - ISO_HEIGHT * end(rows, i + 2, t1) : v1);
       const dy = (y0 + y1) / 2 - y,
         ey = (y1 - y0) / 2;
-      if (Math.abs(dy) > ry + Math.abs(ey) + r) {
+      const ay = Math.abs(ey);
+      if (Math.abs(dy) > ry + ay + r) {
         continue;
       }
       if (
@@ -202,7 +204,12 @@ export function createOcclusion(): {
       }
       // Final separating axis is normal to the segment itself.
       const support = (Math.abs(uy * ex - ux * ey) + Math.abs(vy * ex - vx * ey)) / 2;
-      if (Math.abs(dy * ex - dx * ey) <= support + (gap + r) * Math.hypot(ex, ey)) {
+      // Scale before squaring to retain hypot's range without boxing the
+      // two arguments on every stroke test. A point has zero support here.
+      const scale = Math.max(ax, ay);
+      const ratio = scale ? Math.min(ax, ay) / scale : 0;
+      const length = scale * Math.sqrt(1 + ratio * ratio);
+      if (Math.abs(dy * ex - dx * ey) <= support + (gap + r) * length) {
         return true;
       }
     }
