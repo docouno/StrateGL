@@ -89,13 +89,12 @@ export function checkRouting(
     checkPorts(f.logicalContainerId, f.ports ?? []);
     readValidBounds(f.bounds, box.bounds, mismatch);
     check(coversPrimary(box, box.bounds), mismatch);
-    containerHeights.set(f.logicalContainerId, box.bounds.maxHeightZ);
-  });
-  for (const [id, parent] of parents) {
-    if (parent !== null) {
-      check(containerHeights.get(parent)! >= containerHeights.get(id)!, mismatch);
+    let height = 0;
+    for (const port of box.ports) {
+      height = Math.max(height, port.z);
     }
-  }
+    containerHeights.set(f.logicalContainerId, height);
+  });
   for (const kind of ['nodes', 'landmarks'] as const) {
     const owners = new Map(scene[kind].map((n) => [n.id, n]));
     forEachRow(snapshot[kind], kind, (n) => {
@@ -108,11 +107,23 @@ export function checkRouting(
       );
       checkPorts(n.id, n.ports);
       const height = scene.placements.get(n.id)!.heightEnvelope;
-      check(
-        containerHeights.get(owner.containerId)! >= Math.max(height, Math.fround(height)),
-        mismatch,
+      containerHeights.set(
+        owner.containerId,
+        Math.max(containerHeights.get(owner.containerId)!, height, Math.fround(height)),
       );
     });
+  }
+  // Culling bounds may include slack. Fold the actual vertical envelopes once
+  // so widening an ancestor's bounds cannot reveal an offscreen endpoint.
+  for (let i = scene.parentFirst.length - 1; i >= 0; i--) {
+    const id = scene.parentFirst[i]!;
+    const box = scene.fragments[scene.primary.get(id)!]!;
+    const height = containerHeights.get(id)!;
+    check(box.bounds.maxHeightZ >= height, mismatch);
+    const parent = parents.get(id)!;
+    if (parent !== null) {
+      containerHeights.set(parent, Math.max(containerHeights.get(parent)!, height));
+    }
   }
   forEachRow(snapshot.chunks, 'chunks', ({ nodes, landmarks }) => {
     check(
@@ -228,11 +239,13 @@ export function prepareHighlight(
       if (!path) {
         return 0;
       }
-      const visible = view
-        ? !view.targets.unsupported &&
-          revealed(edge.source.entityId, index, view) &&
-          revealed(edge.target.entityId, index, view)
-        : intersects(camera, source) && intersects(camera, target);
+      const visible =
+        intersects(camera, source) &&
+        intersects(camera, target) &&
+        (!view ||
+          (!view.targets.unsupported &&
+            revealed(edge.source.entityId, index, view) &&
+            revealed(edge.target.entityId, index, view)));
       if (!visible) {
         candidate.status = 'hidden';
       } else if (path.cost > available) {

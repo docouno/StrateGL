@@ -107,6 +107,12 @@ it('checks physical rows and static paths even with shadowed iterators and lengt
       placements: scene.placements.map((row) => ({ ...row, u: row.u + 1 })),
     });
   const hidden = shifted();
+  const skipped = shifted();
+  Object.defineProperty(skipped.chunks, 'map', { value: () => [] });
+  const control = packScene(scene);
+  const bounds = bind(control).bounds;
+  Object.defineProperty(control.chunks, Symbol.iterator, { value: () => [].values() });
+  expect(bind(control).bounds).toEqual(bounds);
   const truncated = packScene(scene);
   const path = packScene({
     ...scene,
@@ -127,7 +133,7 @@ it('checks physical rows and static paths even with shadowed iterators and lengt
     Object.defineProperty(chunk.landmarks.entityIndex, 'length', { value: 0 });
   }
   Object.defineProperty(path.edgeSpans.startU, 'length', { value: 0 });
-  for (const invalid of [reversed, hidden, truncated, path]) {
+  for (const invalid of [reversed, hidden, skipped, truncated, path]) {
     expect(() => bind(invalid)).toThrow(/Routing layout/);
   }
 });

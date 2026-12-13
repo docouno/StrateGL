@@ -75,6 +75,49 @@ async function openEdges(page: Page, viewMode: ViewMode = 'plan', adaptive = tru
 }
 
 for (const mode of ['plan', 'isometric'] as const) {
+  test(
+    'ignores conservative culling margins when revealing a container in ' + mode,
+    async ({ page }) => {
+      const fixture = await openEdges(page, mode);
+      const frames = await fixture.evaluate(({ scene, routing, sample }, mode) => {
+        const { engine } = window.runtimeLab;
+        engine.setReducedMotion(true);
+        const expanded = {
+          ...scene,
+          fragments: scene.fragments.map((f) => {
+            const id = f.logicalContainerId;
+            const patch =
+              mode === 'plan' && (id === 'B' || id === 'D')
+                ? { minV: 3 }
+                : mode === 'isometric' && (id === 'root' || id === 'B' || id === 'D')
+                  ? { maxHeightZ: 5 }
+                  : {};
+            return { ...f, bounds: { ...f.bounds, ...patch } };
+          }),
+        };
+        return [undefined, { maxInstances: 100 }].map((lod) => {
+          engine.setScene(expanded, lod ? { routing, lod } : { routing });
+          engine.flyTo(
+            mode === 'plan'
+              ? { centerU: 2.5, centerV: 1.75, zoom: 160 }
+              : { centerU: 0, centerV: 0, zoom: 320 },
+            0,
+          );
+          const off = sample();
+          engine.highlightEdge('wrappers');
+          const hidden = sample();
+          engine.flyTo({ centerU: 3, centerV: 4, zoom: 24 }, 0);
+          return { off, hidden, both: sample() };
+        });
+      }, mode);
+      for (const { off, hidden, both } of frames) {
+        expect(hidden.edgeHighlight).toEqual({ edgeId: 'wrappers', status: 'hidden' });
+        expect(hidden.actual).toBe(off.actual);
+        expect(both.edgeHighlight).toEqual({ edgeId: 'wrappers', status: 'shown' });
+      }
+    },
+  );
+
   test('discards a route replaced by a lazy hover in ' + mode, async ({ page }) => {
     const fixture = await openEdges(page, mode);
     const result = await fixture.evaluate(({ routing, sample }) => {

@@ -60,7 +60,8 @@ function sceneBounds(snapshot: SceneSnapshot): Bounds | null {
   let maxU = -Infinity;
   let maxV = -Infinity;
   let maxHeightZ = -Infinity;
-  for (const { bounds } of snapshot.chunks) {
+  for (let i = 0; i < snapshot.chunks.length; i++) {
+    const { bounds } = snapshot.chunks[i]!;
     minU = Math.min(minU, bounds.minU);
     minV = Math.min(minV, bounds.minV);
     minZ = Math.min(minZ, bounds.minZ);
@@ -175,7 +176,11 @@ export function prepareScene(
     }
     return rows;
   };
-  const rows = budget !== undefined ? snapshot.chunks.map(resolveRows) : undefined;
+  const { chunks } = snapshot;
+  const rows =
+    budget !== undefined
+      ? Array.from({ length: chunks.length }, (_, i) => resolveRows(chunks[i]!))
+      : undefined;
   const model =
     rows &&
     buildSummaries(snapshot, ({ chunk, kind, row }) => {
@@ -188,7 +193,8 @@ export function prepareScene(
   const prepareGround = createGroundBuilder(world);
   const prepareDecorations = createDecorationBuilder(world);
   const lodPages = model && createLodPages(model, budget!);
-  const draw = snapshot.chunks.map((chunk, chunkIndex) => {
+  const draw = Array.from({ length: chunks.length }, (_, chunkIndex) => {
+    const chunk = chunks[chunkIndex]!;
     const prefix = namespace + ':' + chunkIndex;
     const ground = groundRanges(chunk, model).map(({ region, rows }) => {
       const id = prefix + ':ground:' + region;
