@@ -70,6 +70,7 @@ export function createOcclusion(): {
   reset(): void;
 } {
   const grid = createGrid();
+  const box = { left: 0, top: 0, right: 0, bottom: 0 };
   const pages: Page[] = [];
   let count = 0;
   let iso = false;
@@ -87,11 +88,11 @@ export function createOcclusion(): {
       u1 = u + bounds.maxU;
     const v0 = v + bounds.minV,
       v1 = v + bounds.maxV;
-    const left = midX + zoom * (iso ? u0 - v1 : u0) - radius;
-    const right = midX + zoom * (iso ? u1 - v0 : u1) + radius;
-    const top = midY + zoom * (iso ? (u0 + v0) / 2 - ISO_HEIGHT * bounds.maxHeightZ : v0) - radius;
-    const bottom = midY + zoom * (iso ? (u1 + v1) / 2 - ISO_HEIGHT * bounds.minZ : v1) + radius;
-    if (left > midX * 2 || top > midY * 2 || right < 0 || bottom < 0) {
+    box.left = midX + zoom * (iso ? u0 - v1 : u0) - radius;
+    box.right = midX + zoom * (iso ? u1 - v0 : u1) + radius;
+    box.top = midY + zoom * (iso ? (u0 + v0) / 2 - ISO_HEIGHT * bounds.maxHeightZ : v0) - radius;
+    box.bottom = midY + zoom * (iso ? (u1 + v1) / 2 - ISO_HEIGHT * bounds.minZ : v1) + radius;
+    if (box.left > midX * 2 || box.top > midY * 2 || box.right < 0 || box.bottom < 0) {
       return;
     }
     const page = (pages[count] ??= { u, v, radius, rows });
@@ -99,7 +100,7 @@ export function createOcclusion(): {
     page.v = v;
     page.radius = radius;
     page.rows = rows;
-    grid.add(left, top, right, bottom, count++);
+    grid.add(box, count++);
   }
 
   function visit(chunk: RenderChunk, overlay: RenderOverlay | undefined): void {
@@ -128,7 +129,6 @@ export function createOcclusion(): {
   // In isometric view the edge normals of both shapes are x, y+x/2, y-x/2.
   // Also reject disjoint y intervals before testing the diagonals.
   const query = { x: 0, y: 0, rx: 0, ry: 0, ru: 0, rv: 0, gap: 0 };
-  const box = { left: 0, top: 0, right: 0, bottom: 0 };
   let band: Band;
 
   function blocks(id: number): boolean {

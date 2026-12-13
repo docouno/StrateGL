@@ -64,7 +64,7 @@ export function createGrid() {
       heads.fill(-1, 0, length);
       count = end = query = 0;
     },
-    add(left: number, top: number, right: number, bottom: number, id: number): void {
+    add({ left, top, right, bottom }: Rect, id: number): void {
       const row = count++;
       const item = (items[row] ??= { left, top, right, bottom, id, visited: 0 });
       item.left = left;

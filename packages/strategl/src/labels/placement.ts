@@ -122,7 +122,7 @@ export function prepareLabels(
     const vertical = owner.dv > 0;
     // The projected unit axes have length sqrt(1.25) and determinant 1
     // in the dimetric basis. Normalize the em perpendicular to the baseline.
-    const s = iso ? Math.sqrt(1.25) * em : em;
+    const s = (iso ? Math.sqrt(1.25) : 1) * em;
     const halfLength = (owner.du + owner.dv) * scale;
     if ((metrics.right + gap / em) * s > halfLength) {
       return false;
@@ -156,6 +156,7 @@ export function prepareLabels(
     metrics: LabelMetrics,
     em: number,
     side: 'above' | 'below',
+    previous: Position | undefined,
   ): boolean {
     const half = metrics.right * em + 4;
     const h = metrics.bottom * em * 2 + 2;
@@ -165,7 +166,44 @@ export function prepareLabels(
     box.bottom = side === 'above' ? owner.y + 4 : owner.y + 8 + h;
     axes.ux = axes.vy = em;
     axes.uy = axes.vx = 0;
-    return fits(GAP + (owner.shown === side ? 0 : ENTER));
+    return fits(GAP + (previous === side ? 0 : ENTER));
+  }
+
+  let prepared = false;
+
+  function choose(
+    owner: Owner,
+    metrics: LabelMetrics,
+    previous: Position | undefined,
+    canScreen: boolean,
+    renderer: Pick<OwnedWebGL2Backend, 'visitPages'>,
+    frame: RenderView,
+  ): Position | undefined {
+    const { kind } = owner.label;
+    const em = kind === 'container' ? 18 : 16;
+    if (kind === 'corridor') {
+      const gap = GAP + (previous === 'ground' ? 0 : ENTER);
+      if (ground(owner, metrics, em, gap)) {
+        if (!prepared) {
+          prepared = true;
+          occlusion!.prepare(renderer, frame);
+        }
+        if (occlusion!.clear(band, gap)) {
+          return 'ground';
+        }
+      }
+    }
+    if (canScreen) {
+      const first = previous === 'below' ? 'below' : 'above';
+      const second = first === 'above' ? 'below' : 'above';
+      if (screen(owner, metrics, em, first, previous)) {
+        return first;
+      }
+      if (screen(owner, metrics, em, second, previous)) {
+        return second;
+      }
+    }
+    return undefined;
   }
 
   function emit(owner: Owner, metrics: LabelMetrics, pos: Position): void {
@@ -212,7 +250,7 @@ export function prepareLabels(
         g.v1,
       );
     }
-    grid.add(left, top, right, bottom, count);
+    grid.add(box, count);
     const item = (pending[count] ??= { owner, position: pos });
     item.owner = owner;
     item.position = pos;
@@ -224,7 +262,8 @@ export function prepareLabels(
     prepare(renderer, frame, previews, chunks, detail, view, budget) {
       count = batches.groundCount = batches.screenCount = 0;
       // An adaptive view has only screen labels (pointer, plaque and ink).
-      if (budget < (view ? 3 : 1)) {
+      const minimum = view ? 3 : 1;
+      if (budget < minimum) {
         return batches;
       }
       const { camera } = frame;
@@ -236,65 +275,51 @@ export function prepareLabels(
       }
       grid.reset(viewport.width, viewport.height);
       for (let i = 0; i < previews.maskCount; i++) {
-        const m = previews.masks[i]!;
-        grid.add(m.left, m.top, m.right, m.bottom, -1);
+        grid.add(previews.masks[i]!, -1);
       }
       const visibleCount = binding.collect(camera, chunks, detail, view);
       const quota = viewport.width * viewport.height * AREA_SHARE;
       let area = 0;
-      let prepared = false;
       try {
         for (let i = 0; i < visibleCount; i++) {
-          const rank = binding.visible[i]!;
-          const owner = binding.owners[rank]!;
-          const { kind, text } = owner.label;
-          if (owner.metrics === undefined) {
-            owner.metrics = measureLabel(text) ?? null;
-          }
-          const metrics = owner.metrics;
-          if (!metrics || metrics.count > budget) {
-            continue;
-          }
-          const em = kind === 'container' ? 18 : 16;
-          let position: Position | undefined;
-          if (kind === 'corridor') {
-            const gap = GAP + (owner.shown === 'ground' ? 0 : ENTER);
-            if (ground(owner, metrics, em, gap)) {
-              if (!prepared) {
-                prepared = true;
-                occlusion!.prepare(renderer, frame);
-              }
-              if (occlusion!.clear(band, gap)) {
-                position = 'ground';
-              }
-            }
-          }
-          if (!position) {
-            if (metrics.count + 2 > budget) {
-              continue;
-            }
-            const first = owner.shown === 'below' ? 'below' : 'above';
-            const second = first === 'above' ? 'below' : 'above';
-            if (screen(owner, metrics, em, first)) {
-              position = first;
-            } else if (screen(owner, metrics, em, second)) {
-              position = second;
-            } else {
-              continue;
-            }
-          }
-          area += (box.right - box.left + 2 * GAP) * (box.bottom - box.top + 2 * GAP);
-          if (count && area > quota * (owner.shown ? 1 : 0.98)) {
+          const used = batches.groundCount + batches.screenCount;
+          if (used + minimum > budget) {
             break;
           }
-          budget -= metrics.count + (position === 'ground' ? 0 : 2);
-          emit(owner, metrics, position);
-          if (budget < (view ? 3 : 1)) {
+          const rank = binding.visible[i]!;
+          const owner = binding.owners[rank]!;
+          if (owner.metrics === undefined) {
+            owner.metrics = measureLabel(owner.label.text) ?? null;
+          }
+          const metrics = owner.metrics;
+          if (!metrics || used + metrics.count > budget) {
+            continue;
+          }
+          const canScreen = used + metrics.count + 2 <= budget;
+          let previous = owner.shown;
+          for (;;) {
+            const position = choose(owner, metrics, previous, canScreen, renderer, frame);
+            if (!position) {
+              break;
+            }
+            const next = area + (box.right - box.left + 2 * GAP) * (box.bottom - box.top + 2 * GAP);
+            if (count && next > quota * (previous ? 1 : 0.98)) {
+              if (!previous) {
+                return batches;
+              }
+              // Rejecting a retained position clears its history on commit.
+              // Test fresh entry now so a redraw cannot change the cutoff.
+              previous = undefined;
+              continue;
+            }
+            area = next;
+            emit(owner, metrics, position);
             break;
           }
         }
       } finally {
         if (prepared) {
+          prepared = false;
           occlusion!.reset();
         }
       }

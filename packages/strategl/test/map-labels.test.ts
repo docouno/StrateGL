@@ -287,6 +287,61 @@ it('keeps camera reads independent of the number of competing corridors', () => 
   expect(reads(names.length)).toBe(reads(1));
 });
 
+it.each(['plan', 'isometric'] as const)('settles the area cutoff in one %s frame', (mode) => {
+  function run(id: string, u: number, v: number, half = 0.5) {
+    return {
+      id,
+      points: [
+        { u: u - half, v },
+        { u: u + half, v },
+      ],
+    };
+  }
+  const plan = mode === 'plan';
+  // A four-pixel pan admits AB. The retained ExceededLimit now exceeds
+  // the area quota and is too close to the right edge to enter again.
+  const corridors = plan
+    ? [run('AB', -22.375, 0), run('ExceededLimit', 17.125, 0), run('I', 0, 0)]
+    : [run('AB', -5.59375, 5.59375), run('ExceededLimit', 3.84375, -3.84375, 8)];
+  const snapshot = packScene({
+    ...input,
+    nodes: [],
+    landmarks: [],
+    placements: [],
+    corridors,
+  });
+  const binding = prepareScene(snapshot, world, 'map');
+  const names = corridors.map(({ id }, i) => ({ ...road, id, text: id, priority: 3 - i }));
+  const labels = prepareLabels(readOwners(names, buildTargetIndex(snapshot), false), binding)!;
+  const camera = createViewportCamera({
+    mode,
+    centerU: plan ? 0.5 : 0.125,
+    centerV: plan ? 0 : -0.125,
+    zoom: plan ? 8 : 32,
+    widthCss: 400,
+    heightCss: plan ? 200 : 330,
+  });
+  function paint() {
+    const batch = labels.prepare(
+      { visitPages() {} },
+      { camera, background: [0, 0, 0, 1], chunks: [] },
+      { masks: [], maskCount: 0 },
+      queryFrustumChunks(binding.index, camera),
+      'full',
+      undefined,
+      Infinity,
+    );
+    labels.commit();
+    return [batch.groundCount, batch.screenCount];
+  }
+  expect(paint()).toEqual(plan ? [0, 15] : [13, 0]);
+  camera.panBy(4, 0);
+  // Plan has room for I. In isometric view the same road fits on a plaque.
+  const settled = plan ? [0, 7] : [0, 19];
+  expect(paint()).toEqual(settled);
+  expect(paint()).toEqual(settled);
+});
+
 it('uses the last successful placement for entry and return thresholds', () => {
   const camera = createViewportCamera({
     mode: 'plan',
