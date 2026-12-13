@@ -8,6 +8,7 @@ import {
   type LayoutOptions,
   type Port,
 } from '../src/layout.js';
+import { groundColumns } from '../src/layout/columns.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import { buildOverviewIndex } from '../src/layout/overview-index.js';
 import { drain } from '../src/layout/steps.js';
@@ -227,6 +228,50 @@ it('yields during primary ordering even when a deep hierarchy contains just one 
   expect(max).toBeLessThan(graph.containers.length);
 });
 
+it('checks shared unary cells once below the root and still verifies every wrapper', () => {
+  const graph: LayoutGraph = {
+    ...unitGraph(0),
+    containers: Array.from({ length: 12 }, (_, i) => ({
+      id: String(i),
+      parentId: i ? String(i - 1) : null,
+    })),
+    nodes: [{ id: 'n', containerId: '11', footprint: [128, 128] }],
+  };
+  const { complete } = deliveries(graph);
+  const { regions } = complete.model;
+  const { cells } = regions[0]!;
+  expect(regions.every((region) => region.cells === cells)).toBe(true);
+  let reads = 0;
+  const { bounds } = cells[0]!;
+  const { maxHeightZ } = bounds;
+  Object.defineProperty(bounds, 'maxHeightZ', {
+    get() {
+      reads++;
+      return maxHeightZ;
+    },
+  });
+  drain(validateDelivery(complete, graph, {}));
+  expect(reads).toBe(2);
+
+  const wrapper = regions[4]!;
+  const peak = wrapper.peak!;
+  for (const change of [
+    { count: 2 },
+    { occupiedArea: wrapper.occupiedArea + 1 },
+    { density: wrapper.density + 1 },
+    { heightSum: wrapper.heightSum + 1 },
+    { meanHeight: wrapper.meanHeight + 1 },
+    { extent: wrapper.extent + 1 },
+    { peak: { ...peak, u: peak.u + wrapper.fragment.spanU, v: peak.v - 1 } },
+    { cells: cells.slice(1) },
+  ]) {
+    const original = { ...wrapper };
+    Object.assign(wrapper, change);
+    expect(() => drain(validateDelivery(complete, graph, {}))).toThrow();
+    Object.assign(wrapper, original);
+  }
+});
+
 it('rejects overview indices carrying chunkCount in both delivery phases', () => {
   const graph = unitGraph(4);
   const { overview, complete } = deliveries(graph);
@@ -237,6 +282,89 @@ it('rejects overview indices carrying chunkCount in both delivery phases', () =>
     }
   }
 });
+
+it('requires a fresh revision even on a chunk with only ground', () => {
+  const graph: LayoutGraph = {
+    ...unitGraph(0),
+    nodes: [{ id: 'wide', containerId: 'R', footprint: [24, 1] }],
+  };
+  const { overview, complete } = deliveries(graph);
+  const ground = complete.snapshot.chunks[1]!;
+  expect(ground.nodes.entityIndex).toHaveLength(0);
+  Object.assign(ground, { attributeRevision: 7 });
+  expect(() => drain(validateDelivery(complete, graph, {}, Prisms, overview))).toThrow(/chunk/);
+});
+
+it('rejects a second chunk for the same cell even if the object is local to it', () => {
+  const graph = unitGraph(1);
+  const { overview, complete } = deliveries(graph);
+  const chunk = complete.snapshot.chunks[0]!;
+  const chunks = [
+    { ...chunk, nodes: chunk.landmarks },
+    { ...chunk, ground: drain(groundColumns([])) },
+  ];
+  const snapshot = { ...complete.snapshot, chunks };
+  Object.assign(complete.model.regions[0]!.peak!.address!, { chunk: 1 });
+  const index = buildSpatialIndex(snapshot);
+  expect(() =>
+    drain(validateDelivery({ ...complete, snapshot, index }, graph, {}, Prisms, overview)),
+  ).toThrow(/graph chunk/);
+});
+
+it.each(['nodes', 'landmarks', 'ground'] as const)(
+  'requires source order for %s even with a matching spatial index',
+  (kind) => {
+    const graph = {
+      ...unitGraph(3),
+      containers: [
+        { id: 'W', parentId: null },
+        { id: 'A', parentId: 'W' },
+        { id: 'R', parentId: 'A' },
+      ],
+      landmarks: unitGraph(3).nodes.map(({ id, containerId }) => ({
+        id: 'm' + id,
+        containerId,
+        kind: 'star',
+      })),
+    };
+    const { overview, complete } = deliveries(graph);
+    const columns = complete.snapshot.chunks[0]![kind];
+    for (const column of Object.values(columns)) {
+      [column[1], column[2]] = [column[2]!, column[1]!];
+    }
+    const index = buildSpatialIndex(complete.snapshot);
+    expect(() =>
+      drain(validateDelivery({ ...complete, index }, graph, {}, Prisms, overview)),
+    ).toThrow(/row order/);
+  },
+);
+
+it.each([
+  { axis: 'u', footprint: [24, 1], from: 0, to: 1, local: -15 },
+  { axis: 'v', footprint: [1, 14], from: 1, to: 0, local: 16 },
+] as const)(
+  'rejects the same world position in another chunk at $axis = $local',
+  ({ axis, footprint, from, to, local }) => {
+    const graph: LayoutGraph = {
+      ...unitGraph(1),
+      landmarks: [{ id: 'm', containerId: 'R', kind: 'star', footprint }],
+    };
+    const { overview, complete } = deliveries(graph);
+    const { chunks, fragments } = complete.snapshot;
+    const source = chunks[from]!;
+    const target = chunks[to]!;
+    const offset = axis === 'u' ? 0 : 1;
+    expect(source.origin[offset]! + source.nodes[axis][0]!).toBe(target.origin[offset]! + local);
+    const { nodes } = source;
+    nodes[axis][0] = local;
+    Object.assign(source, { nodes: target.nodes });
+    Object.assign(target, { nodes, bounds: fragments[0]!.bounds });
+    const index = buildSpatialIndex(complete.snapshot);
+    expect(() =>
+      drain(validateDelivery({ ...complete, index }, graph, {}, Prisms, overview)),
+    ).toThrow(/graph placement/);
+  },
+);
 
 it.each(['u', 'v'] as const)(
   'rejects a fractional local %s that rounds to the accepted world position',
@@ -381,8 +509,13 @@ it('keeps the accepted set of ranks per cell and checks physical row order', () 
   if (wire.phase !== 'complete') {
     throw new Error('Expected the complete wire table');
   }
-  const ids = wire.snapshot.chunks[0]!.nodes.entityIndex;
-  [ids[1], ids[16]] = [ids[16]!, ids[1]!];
+  const { u, v } = wire.snapshot.chunks[0]!.nodes;
+  for (const column of [u, v]) {
+    [column[1], column[16]] = [column[16]!, column[1]!];
+  }
+  Object.assign(wire, {
+    index: buildSpatialIndex({ ...complete.snapshot, chunks: wire.snapshot.chunks }),
+  });
   const reordered = drain(fromWire(wire, graph));
   expect(() => drain(validateDelivery(reordered, graph, {}))).toThrow(/row order/);
   const root = wire.model.regions[0]!;

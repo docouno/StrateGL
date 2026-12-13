@@ -19,7 +19,7 @@ import type {
   SummaryHierarchy,
   SummaryPeak,
 } from '../layout/summary.js';
-import { ReadBudget, readPortSteps, readRow } from '../layout/validation.js';
+import { ReadBudget, readPortSteps, readRow, tableSize } from '../layout/validation.js';
 import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './delivery.js';
 import type { GraphObjects } from './heights.js';
 import { encodeCells, decodeCells, type CellTable } from './wire-cells.js';
@@ -46,17 +46,14 @@ interface WireComplete extends Omit<CompleteDelivery, 'snapshot' | 'model'> {
 }
 export type WireDelivery = WireOverview | WireComplete;
 
-/** Each ancestor can promote the same leaf. Preserve shared records in both directions. */
-function sharedPeaks<T extends object, U extends object>(convert: (peak: T) => U) {
+/** Ancestors can share a peak, individual cells or an entire grid. */
+function shared<T extends object, U>(convert: (source: T) => U) {
   const values = new Map<T, U>();
-  return (peak: T | null) => {
-    if (peak === null) {
-      return null;
-    }
-    let value = values.get(peak);
-    if (!value) {
-      value = convert(peak);
-      values.set(peak, value);
+  return (source: T) => {
+    let value = values.get(source);
+    if (value === undefined) {
+      value = convert(source);
+      values.set(source, value);
     }
     return value;
   };
@@ -107,20 +104,13 @@ export function toWire(delivery: GraphDelivery): WireDelivery {
     return encodeFragment(fragment);
   });
   const cells: SummaryCell[] = [];
-  const ids = new Map<SummaryCell, number>();
-  const peak = sharedPeaks(encodePeak);
+  const cellRank = shared((cell: SummaryCell) => cells.push(cell) - 1);
+  const cellRanks = shared((list: readonly SummaryCell[]) => list.map(cellRank));
+  const peak = shared(encodePeak);
   const regions = delivery.model.regions.map((region) => ({
     ...encodeRegion(region),
-    peak: peak(region.peak),
-    cells: region.cells.map((cell) => {
-      let id = ids.get(cell);
-      if (id === undefined) {
-        id = cells.length;
-        cells.push(cell);
-        ids.set(cell, id);
-      }
-      return id;
-    }),
+    peak: region.peak && peak(region.peak),
+    cells: cellRanks(region.cells),
   }));
   return {
     ...delivery,
@@ -280,7 +270,8 @@ export function* fromWire(
   check(Array.isArray(delivery.model.regions), 'Invalid summary table');
   const cells = yield* decodeCells(delivery.model.cells);
   const regions: SummaryRegion[] = [];
-  const peak = sharedPeaks((value: WirePeak) => decodePeak(input, value, fragments));
+  const cellLists = new Map<readonly number[], SummaryCell[]>();
+  const restorePeak = shared((value: WirePeak) => decodePeak(input, value, fragments));
   for (const region of delivery.model.regions) {
     if (regions.length && !(regions.length % 256)) {
       yield;
@@ -291,22 +282,26 @@ export function* fromWire(
       'Invalid summary fragment reference',
     );
     const fragment = fragments[fragmentIndex]!;
-    check(Array.isArray(region.cells), 'Invalid summary cell ranks');
-    const ranks: readonly number[] = region.cells;
-    const references: SummaryCell[] = [];
-    for (let i = 0; i < ranks.length; i++) {
-      if (budget.spent()) {
-        yield;
+    const { cells: ranks, peak } = region;
+    const size = tableSize(ranks, 'summary cell ranks');
+    let references = cellLists.get(ranks);
+    if (!references) {
+      references = [];
+      for (let i = 0; i < size; i++) {
+        if (budget.spent()) {
+          yield;
+        }
+        const index = ranks[i]!;
+        check(isRank(index, cells.length), 'Invalid summary cell rank');
+        references[i] = cells[index]!;
       }
-      const index = ranks[i]!;
-      check(isRank(index, cells.length), 'Invalid summary cell rank');
-      references[i] = cells[index]!;
+      cellLists.set(ranks, references);
     }
     regions.push({
       ...region,
       id: fragment.logicalContainerId,
       fragment,
-      peak: peak(region.peak),
+      peak: peak === null ? null : restorePeak(peak),
       cells: references,
     });
   }

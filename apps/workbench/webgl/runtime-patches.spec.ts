@@ -1,6 +1,55 @@
 import { expect, test } from '@playwright/test';
 import { rendered, runtimePage } from './runtime-fixture.js';
 
+test('stops a patch when a graph replacement releases and remounts its snapshot', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const result = await page.evaluate(() => {
+    const { layout, mount } = window.runtimeLab;
+    const source = {
+      input: {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [{ id: 'peak', containerId: 'root' }],
+        edges: [],
+        landmarks: [],
+      },
+      version: { source: 'next', data: '1', access: 'a', layout: 'grid', view: 'v' },
+    };
+    const scene = layout.packScene(layout.layoutGraph(source.input).scene);
+    const engine = mount({ scene });
+    const node = scene.nodes[0]!;
+    const attrs = node.attributes;
+    return [1, 2].map((read) => {
+      let remaining = read;
+      Object.defineProperty(node, 'attributes', {
+        configurable: true,
+        get() {
+          if (--remaining === 0) {
+            engine.setGraph(source, { lod: { maxInstances: 4096 } });
+            engine.setScene(scene);
+          }
+          return attrs;
+        },
+      });
+      let rejected = false;
+      try {
+        engine.patchAttribute('peak', 'metric', read);
+      } catch (error) {
+        rejected =
+          error instanceof RangeError && error.message === 'Scene changed during preparation';
+      }
+      const revision = scene.chunks[0]!.attributeRevision;
+      const applied = engine.patchAttribute('peak', 'metric', read);
+      return { rejected, revision, applied: applied?.attributeRevision };
+    });
+  });
+  expect(result).toEqual([
+    { rejected: true, revision: 0, applied: 1 },
+    { rejected: true, revision: 1, applied: 2 },
+  ]);
+});
+
 test('patches an interior instance with the same bounded range writes at 100 and 10k rows', async ({
   page,
 }) => {

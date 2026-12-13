@@ -51,7 +51,7 @@ export type GraphState =
       readonly reason?: string;
     };
 
-export const GRAPH_SNAPSHOT_FORMAT = 'strategl.graph.2';
+export const GRAPH_SNAPSHOT_FORMAT = 'strategl.graph.3';
 
 /** A structured-cloneable, host-owned copy of one complete delivery. */
 export interface GraphSnapshot {

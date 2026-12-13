@@ -1207,12 +1207,73 @@ it.each([
   expect(job.events).toEqual([]);
 });
 
+function trackReads<T extends object>(value: T, reads: PropertyKey[]): T {
+  return new Proxy(value, {
+    get(target, key): unknown {
+      reads.push(key);
+      return Reflect.get(target, key);
+    },
+  });
+}
+
+it.each(['terminate', 'postMessage', 'addEventListener', 'removeEventListener'])(
+  'only terminates the worker when the %s getter cancels startup',
+  (field) => {
+    const channel = new Channel();
+    const host = new AbortController();
+    const terminate = channel.terminate;
+    const method = field === 'terminate' ? terminate : vi.fn();
+    const reads: PropertyKey[] = [];
+    const get = vi.fn(() => {
+      host.abort();
+      return trackReads(method, reads);
+    });
+    Object.defineProperty(channel, field, { get });
+    const job = open(channel.factory, { signal: host.signal });
+    expect(get).toHaveBeenCalledOnce();
+    expect(reads).toEqual([]);
+    expect(method).toHaveBeenCalledTimes(field === 'terminate' ? 1 : 0);
+    expect(terminate).toHaveBeenCalledOnce();
+    expect(terminate.mock.contexts[0]).toBe(channel);
+    expect(job.events).toEqual([]);
+  },
+);
+
+it('preserves host receivers and delivers only the public result to completion', async () => {
+  const channel = new Channel();
+  const reads: PropertyKey[] = [];
+  for (const key of ['postMessage', 'addEventListener', 'removeEventListener'] as const) {
+    Object.defineProperty(channel, key, { value: trackReads(Reflect.get(channel, key), reads) });
+  }
+  const done = deferred<void>();
+  const start = vi.fn();
+  const overview = vi.fn();
+  const complete = vi.fn(() => done.resolve());
+  const job = open(channel.factory, {
+    onStart: trackReads(start, reads),
+    onOverview: trackReads(overview, reads),
+    onComplete: trackReads(complete, reads),
+  });
+  channel.emit();
+  const { first, last } = responses(await channel.sent.promise);
+  channel.emit(first);
+  channel.emit(last);
+  await done.promise;
+  expect(reads).toEqual([]);
+  for (const callback of [start, overview, complete]) {
+    expect(callback.mock.contexts[0]).toBe(job.request);
+  }
+  expect(complete.mock.calls[0]).toHaveLength(1);
+  expect(getEventListeners(channel, 'message')).toHaveLength(0);
+});
+
 it.each(['onStart', 'onOverview', 'onComplete', 'onError'])(
   'skips %s when its getter cancels the run',
   async (field) => {
     const host = new AbortController();
     const stopped = deferred<void>();
     const notify = vi.fn();
+    const reads: PropertyKey[] = [];
     const request = Object.defineProperty(
       { signal: host.signal, version: field === 'onError' ? { ...version, view: '' } : version },
       field,
@@ -1220,18 +1281,38 @@ it.each(['onStart', 'onOverview', 'onComplete', 'onError'])(
         get() {
           host.abort();
           stopped.resolve();
-          return notify;
+          return trackReads(notify, reads);
         },
       },
     );
     const job = open(undefined, request);
     await stopped.promise;
     await setImmediate();
+    expect(reads).toEqual([]);
     expect(notify).not.toHaveBeenCalled();
     expect(job.events).not.toContain('complete');
     expect(job.events).not.toContain('failed');
   },
 );
+
+it('allows the error getter to dispose the transport and release its callback', () => {
+  const transport = createWorkerTransport();
+  const dispose = vi.spyOn(transport, 'dispose');
+  const { proxy, revoke } = Proxy.revocable(vi.fn(), {});
+  transport.run({
+    input,
+    version: { ...version, view: '' },
+    onStart: vi.fn(),
+    onOverview: vi.fn(),
+    onComplete: vi.fn(),
+    get onError() {
+      transport.dispose();
+      revoke();
+      return proxy;
+    },
+  });
+  expect(dispose).toHaveBeenCalledOnce();
+});
 
 it.each(['pack', 'landmarks', 'assemblies'])(
   'stops between checking the %s structure and reading its first record',

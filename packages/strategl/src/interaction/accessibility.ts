@@ -330,7 +330,7 @@ export function attachControllerAccessibility(
 
   const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
   const displayName = (target: FocusTargetInfo): string => {
-    const name = describeTarget?.call(options, target);
+    const name = describeTarget && Reflect.apply(describeTarget, options, [target]);
     return name?.trim() ? name : defaultDescription(target);
   };
   const hostLabel = surface.getAttribute('aria-label')?.trim();
@@ -578,7 +578,7 @@ export function attachControllerAccessibility(
       return '';
     }
     return formatAnnouncement
-      ? formatAnnouncement.call(options, event)
+      ? Reflect.apply(formatAnnouncement, options, [event])
       : defaultAnnouncement(event, displayName);
   }
 

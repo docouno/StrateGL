@@ -1,4 +1,5 @@
 import {
+  afterRead,
   assertBuffersAttached,
   check,
   forEachDense,
@@ -7,6 +8,7 @@ import {
   isTypedArray,
   isTypedArrayWithLength,
   readAttachedArrayBuffer,
+  type ReadSignal,
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
@@ -103,6 +105,15 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
 }
 
 export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
+  const editor = createSnapshotEditor(snapshot);
+  return {
+    patchAttribute(id, key, value) {
+      return editor.patchAttribute(id, key, value);
+    },
+  };
+}
+
+export function createSnapshotEditor(snapshot: SceneSnapshot) {
   if (!isPlainObject(snapshot) || snapshot.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
@@ -112,30 +123,42 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
   collectTableBuffers(snapshot.edgeSpans, 'pathSpan', pathBuffers);
   assertBuffersAttached([...pathBuffers], 'Cannot open a transferred snapshot');
   return {
-    patchAttribute(id, key, value) {
+    patchAttribute(
+      id: string,
+      key: string,
+      value: Scalar,
+      signal?: ReadSignal,
+    ): AttributePatch | null {
       const address = addresses.get(id);
       if (!address) {
         throw new Error(`Unknown patch target: ${id}`);
       }
       checkAttribute(key, value);
-      const chunk = snapshot.chunks[address.chunk]!;
-      const origin = chunk.origin;
+      const chunks = afterRead(snapshot.chunks, signal);
+      const chunk = afterRead(chunks[address.chunk]!, signal);
+      const origin = afterRead(chunk.origin, signal);
       if (
         !isTypedArrayWithLength(origin, 'Float64Array', 3) ||
         !isAttachedArrayBuffer(typedArrayBuffer(origin))
       ) {
         throw new Error('Cannot patch a transferred snapshot');
       }
-      const entityIndex = chunk[address.kind].entityIndex[address.row];
+      const table = afterRead(chunk[address.kind], signal);
+      const indices = afterRead(table.entityIndex, signal);
+      const entityIndex = afterRead(indices[address.row], signal);
       if (entityIndex === undefined) {
         throw new Error('Cannot patch a transferred snapshot');
       }
-      const attrs = snapshot[address.kind][entityIndex]!.attributes;
-      if (readAttribute(attrs, key) === value) {
+      const records = afterRead(snapshot[address.kind], signal);
+      const record = afterRead(records[entityIndex]!, signal);
+      const attrs = afterRead(record.attributes, signal);
+      if (afterRead(readAttribute(attrs, key), signal) === value) {
         return null;
       }
-      const { geometryRevision } = chunk;
+      const geometryRevision = afterRead(chunk.geometryRevision, signal);
       const revision = Object.getOwnPropertyDescriptor(chunk, 'attributeRevision');
+      // Even the last descriptor lookup can hand this snapshot to a new owner.
+      signal?.throwIfAborted();
       check(revision?.writable === true, 'Snapshot attributeRevision must be writable');
       const current = readAttributeRevision(revision.value);
       check(current < Number.MAX_SAFE_INTEGER, 'Snapshot attributeRevision exhausted');
@@ -147,6 +170,7 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
         enumerable: true,
         configurable: true,
       });
+      signal?.throwIfAborted();
       Object.defineProperty(chunk, 'attributeRevision', { value: attributeRevision });
       return {
         ...address,

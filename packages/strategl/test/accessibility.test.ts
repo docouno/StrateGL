@@ -238,11 +238,18 @@ it('reads inherited accessibility options once and preserves the formatter recei
       return this.#prefix + ' ' + event.type;
     }
   }
+  const indirect = vi.fn(() => {
+    throw new Error('Unexpected read from a host function');
+  });
+  for (const key of ['describeTarget', 'formatAnnouncement'] as const) {
+    Object.defineProperty(Reflect.get(Labels.prototype, key), 'call', { get: indirect });
+  }
   const handle = attachControllerAccessibility(surface, controller, camera, new Labels());
   element.key('End');
   element.key('Enter');
   const [tree, first, second] = element.children[0]!.children;
   expect(readLabel).toHaveBeenCalledOnce();
+  expect(indirect).not.toHaveBeenCalled();
   expect(surface.getAttribute('aria-label')).toBe('Graph');
   expect(
     tree!.children

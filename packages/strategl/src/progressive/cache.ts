@@ -29,7 +29,7 @@ const PAGE_BYTES = 256 * 1024;
 async function digest(
   value: unknown,
   signal: AbortSignal,
-  fragments?: ReadonlySet<object>,
+  shared?: ReadonlySet<object>,
 ): Promise<string> {
   const page = new Uint8Array(PAGE_BYTES);
   const bytes = new DataView(page.buffer);
@@ -76,6 +76,9 @@ async function digest(
         offset += 2;
       }
     } else if (Array.isArray(input)) {
+      if (shared?.has(input) && reference(input)) {
+        return;
+      }
       page[offset++] = 6;
       bytes.setUint32(offset, input.length);
       offset += 4;
@@ -109,7 +112,7 @@ async function digest(
       }
     } else {
       check(isPlainObject(input), 'Unsupported graph cache input');
-      if (fragments?.has(input) && reference(input)) {
+      if (shared?.has(input) && reference(input)) {
         return;
       }
       page[offset++] = 8;
@@ -162,7 +165,12 @@ function snapshotChecksum(
   signal: AbortSignal,
 ): Promise<string> {
   signal.throwIfAborted();
-  return digest(copy, signal, new Set(copy.result.snapshot.fragments));
+  // A unary chain can share one grid across all of its regions.
+  const shared = new Set<object>(copy.result.snapshot.fragments);
+  for (const region of copy.result.model.regions) {
+    shared.add(region.cells);
+  }
+  return digest(copy, signal, shared);
 }
 
 const COLUMN_TYPES = [Float64Array, Float32Array, Uint32Array, Int32Array];
@@ -209,8 +217,7 @@ function* copyDelivery(
       copies.set(value, view);
       return view;
     }
-    const record = !afterRead(value instanceof ArrayBuffer, signal) && isPlainObject(value, signal);
-    if (!record) {
+    if (!isPlainObject(value, signal)) {
       check(isAttachedArrayBuffer(value), 'Invalid graph cache buffer');
       const source = new Uint8Array(value);
       const bytes = new Uint8Array(source.length);

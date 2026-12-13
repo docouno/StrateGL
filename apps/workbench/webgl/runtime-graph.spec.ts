@@ -32,7 +32,7 @@ async function start(page: Page, controlled = false) {
       version: { source: 'db', view: 'filter', data: 'v1', access: 'private', layout: 'grid' },
     };
     const states: GraphState[] = [];
-    const hooks: { onGraphState?: (event: GraphState) => void } = {};
+    const hooks: { onGraphState?: (event: GraphState) => void; onTerminate?: () => void } = {};
     let snapshot: GraphSnapshot | undefined;
     let installation: GraphInstallation;
     let worker: Worker;
@@ -65,6 +65,7 @@ async function start(page: Page, controlled = false) {
       worker.terminate = () => {
         stopped++;
         terminate();
+        hooks.onTerminate?.();
       };
       return worker;
     };
@@ -889,7 +890,7 @@ test('cancels a replacement before reading released input or display options', a
     const start = states.length;
     const lateReads: string[] = [];
     let closed = 0;
-    for (const step of ['before', 'budget', 'iterator', 'pair', 'row']) {
+    for (const step of ['before', 'budget', 'iterator', 'next', 'pair', 'row']) {
       const abort = new AbortController();
       const released = (): never => {
         lateReads.push(step);
@@ -909,6 +910,20 @@ test('cancels a replacement before reading released input or display options', a
       });
       if (step === 'before') {
         abort.abort();
+      }
+      if (step === 'next') {
+        const iterate = () => ({
+          get next() {
+            abort.abort();
+            return Object.defineProperty(released, 'bind', { get: released });
+          },
+          return() {
+            closed++;
+            return { done: true };
+          },
+        });
+        Object.defineProperty(iterate, 'call', { get: released });
+        Object.defineProperty(accents, Symbol.iterator, { value: iterate });
       }
       if (step === 'iterator') {
         Object.defineProperty(accents, Symbol.iterator, {
@@ -973,7 +988,7 @@ test('cancels a replacement before reading released input or display options', a
     }
     return { stages: states.slice(start).map((state) => state.stage), lateReads, closed };
   });
-  expect(events).toEqual({ stages: Array(5).fill('cancelled'), lateReads: [], closed: 1 });
+  expect(events).toEqual({ stages: Array(6).fill('cancelled'), lateReads: [], closed: 2 });
   expect(await page.evaluate(cleared)).toEqual(empty);
 });
 
@@ -1042,7 +1057,7 @@ test('releasing a cache from its first getter stops reading the envelope', async
     const initialSnapshot = {
       get format() {
         engine.revokeGraph();
-        return 'strategl.graph.2' as const;
+        return 'strategl.graph.3' as const;
       },
       get version() {
         reads.push('version');
@@ -1066,19 +1081,23 @@ test('publishes one reset when the worker repeats the revocation during teardown
   page,
 }) => {
   const handle = await overview(page);
-  const result = await handle.evaluate(({ engine, worker, states }) => {
+  const result = await handle.evaluate(({ engine, hooks, states }) => {
     engine.interaction.select('summit');
     const updates: string[][] = [];
     engine.interaction.subscribe(() => updates.push([...engine.interaction.selection]));
-    const terminate = worker.terminate.bind(worker);
-    worker.terminate = () => {
-      terminate();
+    let repeated = 0;
+    hooks.onTerminate = () => {
+      repeated++;
       engine.revokeGraph();
     };
     engine.revokeGraph();
-    return { updates, revoked: states.filter((event) => event.stage === 'revoked').length };
+    return {
+      updates,
+      repeated,
+      revoked: states.filter((event) => event.stage === 'revoked').length,
+    };
   });
-  expect(result).toEqual({ updates: [[]], revoked: 1 });
+  expect(result).toEqual({ updates: [[]], repeated: 1, revoked: 1 });
   expect(await page.evaluate(cleared)).toEqual(empty);
 });
 
@@ -1140,16 +1159,14 @@ for (const action of ['setGraph', 'revokeGraph', 'setScene'] as const) {
     async ({ page }) => {
       const handle = await overview(page, true);
       const during = await handle.evaluate(
-        ({ engine, installation, options, source, worker }, action) => {
+        ({ engine, installation, options, source, hooks }, action) => {
           const { interaction } = engine;
           const lab = window.runtimeLab;
           lab.canvas.parentElement!.focus();
           interaction.sync({ installation, selection: ['summit'], hover: 'summit' });
           interaction.setFocus('summit');
-          const terminate = worker.terminate.bind(worker);
           let result;
-          worker.terminate = () => {
-            terminate();
+          hooks.onTerminate = () => {
             let accepted = false;
             try {
               interaction.sync({ installation, selection: [] });

@@ -1,4 +1,5 @@
 import { check, isAttachedArrayBuffer, isPlainObject, isTypedArrayWithLength } from '../guards.js';
+import { cellAt } from '../layout/grid.js';
 import type { Attributes, LayoutGraph, LayoutOptions, Port } from '../layout/model.js';
 import { validateOverviewIndexSteps } from '../layout/overview-index.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
@@ -328,6 +329,26 @@ function* matchSource(
   }
 }
 
+function* checkGraphChunks(snapshot: SceneSnapshot, budget: ReadBudget): Generator<void> {
+  for (const chunk of snapshot.chunks) {
+    if (budget.spent()) {
+      yield;
+    }
+    // The graph root covers every chunk, including those with no objects.
+    // Its ground row ties each chunk to the validated grid origin and order.
+    const ground = chunk.ground.fragmentIndex;
+    check(chunk.attributeRevision === 0 && ground[0] === 0, 'Invalid graph chunk');
+    for (const ids of [ground, chunk.nodes.entityIndex, chunk.landmarks.entityIndex]) {
+      for (let row = 1; row < ids.length; row++) {
+        if (budget.spent()) {
+          yield;
+        }
+        check(ids[row - 1]! < ids[row]!, 'Invalid graph row order');
+      }
+    }
+  }
+}
+
 function* sameRoot(a: SummaryRegion, b: SummaryRegion): Generator<void, void> {
   check(
     a.fragment.spanU === b.fragment.spanU &&
@@ -492,7 +513,7 @@ function* validateHierarchy(
 ): Generator<void, void> {
   const { model, snapshot } = delivery;
   const { regions, regionByRank, regionByFragment } = model;
-  const { fragments } = snapshot;
+  const { fragments, origin } = snapshot;
   const n = heights.values.length;
   check(
     model.root === 0 &&
@@ -628,9 +649,10 @@ function* validateHierarchy(
       const { heightEnvelope = 1, footprint } = objectAt(input, rank);
       check(
         columns.fragmentIndex[row] === fragmentIndex &&
-          chunk.attributeRevision === 0 &&
           Number.isSafeInteger(u) &&
           Number.isSafeInteger(v) &&
+          cellAt(u, origin.u) === chunk.cellU &&
+          cellAt(v, origin.v) === chunk.cellV &&
           u - chunk.origin[0]! === columns.u[row] &&
           v - chunk.origin[1]! === columns.v[row] &&
           columns.baseZ[row] === 0 &&
@@ -682,6 +704,28 @@ function* validateHierarchy(
         snapshot.chunks[address.chunk]![address.kind].fragmentIndex[address.row]!,
         winner,
       );
+    }
+    // A sole child accounts for all rows. Its grid was checked bottom up.
+    // The root still verifies clear lanes and the accepted overview members.
+    const only = primary && i !== 0 && children.length === 1 ? regions[children[0]!] : undefined;
+    if (
+      only?.kind === 'primary' &&
+      only.cells === region.cells &&
+      only.fragment.u === fragment.u &&
+      only.fragment.v === fragment.v &&
+      only.fragment.spanU === fragment.spanU &&
+      only.fragment.spanV === fragment.spanV
+    ) {
+      check(
+        region.occupiedArea === only.occupiedArea &&
+          region.density === only.density &&
+          region.heightSum === only.heightSum &&
+          region.meanHeight === only.meanHeight &&
+          peak?.u === only.peak?.u &&
+          peak?.v === only.peak?.v,
+        'Invalid shared summary grid',
+      );
+      continue;
     }
     yield* validateGrid(region, input, heights, {
       ...(i === 0 && overview ? { acceptedMembers: overview.members } : {}),
@@ -748,6 +792,7 @@ export function* validateDelivery(
   check(snapshot.origin.u === origin.u && snapshot.origin.v === origin.v, 'Invalid graph origin');
   yield* matchSource(snapshot, input, order, budget);
   const { structure, targets } = yield* validateSnapshotSteps(snapshot, true);
+  yield* checkGraphChunks(snapshot, budget);
   yield* validateSpatialIndex(index, structure);
   yield* validateHierarchy(delivery, input, heights, targets!, budget, overview);
   yield* validateOverviewIndexSteps(overviewIndex, model.regions, 0);

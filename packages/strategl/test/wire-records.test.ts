@@ -49,6 +49,44 @@ it('reuses captured records for detail while keeping host and overview data inde
   }
 });
 
+it('preserves shared cell lists through a worker transfer and checks every region', () => {
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'middle', parentId: 'root' },
+      { id: 'leaf', parentId: 'middle' },
+    ],
+    nodes: [{ id: 'node', containerId: 'leaf', footprint: [32, 32] }],
+    landmarks: [],
+    edges: [],
+  };
+  const complete = Array.from(produceGraph(drain(readGraph(graph)), {})).at(-1);
+  if (complete?.phase !== 'complete') {
+    throw new Error('Expected full snapshot');
+  }
+  // Keep the same cells but give the middle region a distinct list.
+  const [root, middle, leaf] = complete.model.regions;
+  expect(root!.cells).toBe(leaf!.cells);
+  Object.assign(middle!, { cells: [...root!.cells] });
+  const message = toWire(complete);
+  const wire = structuredClone(message, { transfer: transferList(message) });
+  if (wire.phase !== 'complete') {
+    throw new Error('Expected full geometry');
+  }
+  const result = drain(fromWire(wire, graph));
+  if (result.phase !== 'complete') {
+    throw new Error('Expected full snapshot');
+  }
+  drain(validateDelivery(result, graph, {}));
+  for (const regions of [wire.model.regions, result.model.regions]) {
+    expect(regions[0]!.cells).toBe(regions[2]!.cells);
+    expect(regions[0]!.cells).not.toBe(regions[1]!.cells);
+    expect(regions[0]!.cells[0]).toBe(regions[1]!.cells[0]);
+  }
+  Object.assign(wire.model.regions[2]!, { fragmentIndex: -1 });
+  expect(() => drain(fromWire(wire, graph))).toThrow(/fragment reference/);
+});
+
 it('pauses inside a long region and rejects invalid cell ranks after resumption', () => {
   const { source, wire } = example();
   Object.assign(wire.model.regions[0]!, { cells: [...Array<number>(8192).fill(0), -1] });

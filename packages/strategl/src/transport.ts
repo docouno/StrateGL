@@ -57,18 +57,40 @@ function release(cleanup: () => void): void {
   }
 }
 
-/** A factory may return a wrapper with getters. Capture the sending method
- * before registration so no host code runs between the ownership check and send. */
+/** A getter can cancel the run and revoke the returned function. Even binding
+ * the function would read host properties before cancellation is checked. */
+function readMethod<T, K extends keyof T>(host: T, key: K, signal: AbortSignal): T[K] {
+  const method = afterRead(host[key], signal);
+  check(typeof method === 'function', 'Invalid method ' + String(key));
+  return method;
+}
+
+/** Capture all methods before registration so no host code runs between
+ * the ownership check and send. Termination is needed even on cancellation. */
 function bindWorker(candidate: Worker, signal: AbortSignal) {
-  const terminate = () => candidate.terminate();
+  const stop = Reflect.get(candidate, 'terminate');
+  const terminate = () => Reflect.apply(stop, candidate, []);
+
+  function listenerMethod(key: 'addEventListener' | 'removeEventListener') {
+    const method = readMethod(candidate, key, signal);
+    return <K extends keyof WorkerEventMap>(
+      type: K,
+      listener: (event: WorkerEventMap[K]) => void,
+    ) => Reflect.apply<Worker, [K, typeof listener], void>(method, candidate, [type, listener]);
+  }
+
   try {
     signal.throwIfAborted();
-    check(typeof candidate.terminate === 'function', 'Invalid worker factory result');
-    signal.throwIfAborted();
-    const postMessage = afterRead(candidate.postMessage.bind(candidate), signal);
-    const addEventListener = afterRead(candidate.addEventListener.bind(candidate), signal);
-    const removeEventListener = afterRead(candidate.removeEventListener.bind(candidate), signal);
-    return { terminate, postMessage, addEventListener, removeEventListener };
+    check(typeof stop === 'function', 'Invalid worker factory result');
+    const post = readMethod(candidate, 'postMessage', signal);
+    return {
+      terminate,
+      postMessage(job: Job, transfers: ArrayBuffer[]) {
+        Reflect.apply<Worker, [Job, ArrayBuffer[]], void>(post, candidate, [job, transfers]);
+      },
+      addEventListener: listenerMethod('addEventListener'),
+      removeEventListener: listenerMethod('removeEventListener'),
+    };
   } catch (error) {
     release(terminate);
     throw error;
@@ -101,8 +123,8 @@ export function createWorkerTransport(
           return captureWorldPack(request.worldPack ?? Prisms, controller.signal);
         },
         get onComplete() {
-          const complete = request.onComplete.bind(request);
-          return (result: CompleteDelivery) => complete(result);
+          const complete = readMethod(request, 'onComplete', controller.signal);
+          return (result: CompleteDelivery) => Reflect.apply(complete, request, [result]);
         },
       });
     },
@@ -194,14 +216,14 @@ export function runTransport(
       if (signal.aborted) {
         return;
       }
-      notify = request.onError.bind(request);
+      notify = Reflect.get(request, 'onError');
       if (signal.aborted) {
         return;
       }
     } finally {
       stopWork(controller);
     }
-    notify(reason);
+    Reflect.apply(notify, request, [reason]);
   }
 
   function accept(result: GraphDelivery): void {
@@ -222,8 +244,8 @@ export function runTransport(
     }
     overview = result;
     try {
-      const notify = afterRead(request.onOverview.bind(request), signal);
-      notify(result);
+      const notify = readMethod(request, 'onOverview', signal);
+      Reflect.apply(notify, request, [result]);
     } catch (error) {
       fail(error);
       return;
@@ -381,9 +403,9 @@ export function runTransport(
 
   function announce(execution: 'worker' | 'main', reason?: string): void {
     try {
-      const notify = afterRead(request.onStart.bind(request), signal);
+      const notify = readMethod(request, 'onStart', signal);
       if (execution === 'main' || worker) {
-        notify(execution, reason);
+        Reflect.apply(notify, request, [execution, reason]);
       }
     } catch (error) {
       fail(error);

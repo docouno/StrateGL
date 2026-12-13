@@ -1,7 +1,7 @@
-import { check } from '../guards.js';
+import { afterRead, check, type ReadSignal } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
-import { openSnapshot, type AttributePatch } from '../layout/handle.js';
+import { createSnapshotEditor, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { buildOverviewIndex } from '../layout/overview-index.js';
@@ -125,6 +125,7 @@ export interface ResidentBinding {
     key: string,
     value: Scalar,
     press?: PressGeometry,
+    signal?: ReadSignal,
   ): ScenePatch;
   countVisible(camera: CameraView, chunks: readonly number[], marginCss: number): number;
   append(
@@ -347,7 +348,7 @@ function* bind(
   }
   const { snapshot } = source;
   const index = source.phase === 'complete' ? source.index : buildSpatialIndex(snapshot);
-  const handle = source.phase === 'placed' ? openSnapshot(snapshot) : undefined;
+  const handle = source.phase === 'placed' ? createSnapshotEditor(snapshot) : undefined;
   const bounds =
     source.phase === 'complete'
       ? source.model.regions[source.model.root]!.bounds
@@ -494,22 +495,25 @@ function* bind(
       key: string,
       value: Scalar,
       press?: PressGeometry,
+      signal?: ReadSignal,
     ) {
       check(handle !== undefined && objectsById !== undefined, 'Cannot patch a graph');
       const target = objectsById.get(id);
       check(target !== undefined, 'Unknown patch target: ' + id);
       checkAttribute(key, value);
-      if (readAttribute(target.record.attributes, key) === value) {
+      const attributes = afterRead(target.record.attributes, signal);
+      if (afterRead(readAttribute(attributes, key), signal) === value) {
         return { patch: null, reshaped: [], visualChanged: false, changes: [] };
       }
       const resolved = target.mappedAttributes.has(key)
-        ? resolveAssemblyRender(world, target.request, { key, value })
+        ? afterRead(resolveAssemblyRender(world, target.request, { key, value }), signal)
         : null;
       const updates = resolved ? prepareInstanceEdits(world, target, resolved) : [];
       const reshaped = updates
         .filter(({ update }) => update.geometry !== undefined)
         .map(({ representation }) => representation);
       const edit = resolved ? summary?.prepareEdit(target, resolved, updates) : undefined;
+      signal?.throwIfAborted();
       // A stage change can introduce new geometry. Validate every destination
       // before advancing the snapshot revision or publishing the reduction.
       for (const { page, update } of updates) {
@@ -522,10 +526,15 @@ function* bind(
       }
       // Only a shape change can affect the current ray. A replacement pack
       // may map different attributes from the pack that is still on screen.
-      if (press && (reshaped.length || press.world !== world) && !press.attributes.has(id)) {
-        press.attributes.set(id, { ...target.record.attributes });
+      const previous =
+        press && (reshaped.length || press.world !== world) && !press.attributes.has(id)
+          ? afterRead({ ...attributes }, signal)
+          : undefined;
+      const patch = handle.patchAttribute(id, key, value, signal);
+      signal?.throwIfAborted();
+      if (previous) {
+        press!.attributes.set(id, previous);
       }
-      const patch = handle.patchAttribute(id, key, value);
       edit?.commit(press);
       publishInstanceEdits(backend, updates);
       return {

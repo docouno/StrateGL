@@ -41,9 +41,9 @@ const input = {
 const source = { version, input };
 const { signal } = new AbortController();
 
-function result() {
-  const edges = drain(encodeEdges(input));
-  for (const delivery of produceGraph({ ...input, edges }, {}, Prisms)) {
+function result(graph: GraphSource['input'] = input) {
+  const edges = drain(encodeEdges(graph));
+  for (const delivery of produceGraph({ ...graph, edges }, {}, Prisms)) {
     if (delivery?.phase === 'complete') {
       return delivery;
     }
@@ -247,11 +247,20 @@ it('stops classifying a cache record if a prototype read revokes access', async 
   const saved = await saveSnapshot(version, 'key', result(), signal);
   const owner = new AbortController();
   const reads: PropertyKey[] = [];
+  const parent = new Proxy(
+    {},
+    {
+      getPrototypeOf() {
+        reads.push('parent');
+        return null;
+      },
+    },
+  );
   const payload = new Proxy(saved.result, {
     getPrototypeOf() {
       reads.push('prototype');
       owner.abort(new Error('Revoked'));
-      return {};
+      return parent;
     },
     get(target, key): unknown {
       reads.push(key);
@@ -278,6 +287,26 @@ it('preserves shared fragments and column views while giving the host independen
   expect(transfer).toHaveLength(transferList(artifact).length);
   const received = structuredClone(saved, { transfer });
   expect(received.result).toEqual(artifact);
+});
+
+it('checks shared cell lists across unary regions after a cache round trip', async () => {
+  const graph = {
+    ...input,
+    containers: [
+      { id: 'outer', parentId: null },
+      { id: 'root', parentId: 'outer' },
+    ],
+  };
+  const request = { version, input: graph };
+  const key = await fingerprint(request, Prisms, signal);
+  const saved = await saveSnapshot(version, key, result(graph), signal);
+  const copy = captureSnapshot(structuredClone(saved), version, signal);
+  assert(typeof copy !== 'string');
+  const [outer, inner] = copy.result.model.regions;
+  expect(outer!.cells).toBe(inner!.cells);
+  await verifySnapshot(copy, request, Prisms, signal);
+  Object.assign(inner!, { cells: [...inner!.cells] });
+  await expect(verifySnapshot(copy, request, Prisms, signal)).rejects.toThrow(/checksum/);
 });
 
 it('captures ordinary prototype keys and the actual shared column views before return', async () => {

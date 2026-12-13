@@ -239,12 +239,12 @@ function readGraphOptions(
   const { accents } = settings;
   // A custom map may release the input between iterator steps, even in
   // the getter for "done". Check ownership before requesting the value.
-  const entries = afterRead(colors[Symbol.iterator], guard).call(colors);
+  const entries = Reflect.apply(afterRead(colors[Symbol.iterator], guard), colors, []);
   try {
     guard.throwIfAborted();
-    const next = afterRead(entries.next.bind(entries), guard);
+    const next = afterRead(Reflect.get(entries, 'next'), guard);
     for (;;) {
-      const step = afterRead(next(), guard);
+      const step = afterRead(Reflect.apply(next, entries, []), guard);
       const { done } = step;
       guard.throwIfAborted();
       if (done) {
@@ -320,7 +320,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     clearTimer: (id) => view!.clearTimeout(id),
   };
 
-  let attachment: { container: Surface; surface: HTMLElement } | undefined;
+  let attachment:
+    | {
+        container: Surface;
+        surface: HTMLElement;
+        canvas: HTMLCanvasElement;
+        pack: WorldPack;
+        world: CompiledWorldPack;
+      }
+    | undefined;
   let disposed = false;
   let published = false;
   let backend: OwnedWebGL2Backend | null = null;
@@ -365,8 +373,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   );
   // Reading interaction options can mount, edit and release the candidate.
   // Resolve its recipes and summaries only after those reads finish.
-  let pack = captureWorldPack(options.worldPack ?? Prisms);
-  let world = compileWorldPack(pack);
+  const pack = captureWorldPack(options.worldPack ?? Prisms);
+  const world = compileWorldPack(pack);
   let scene: SceneBinding | null =
     snapshot === undefined
       ? null
@@ -496,7 +504,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       stopFrames();
     }
     if (opening && state !== 'ready') {
-      canvas.style.visibility = 'hidden';
+      attachment!.canvas.style.visibility = 'hidden';
     }
     if (!published) {
       return;
@@ -620,7 +628,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       discardPresentation();
       stopFrames();
       if (opening) {
-        canvas.style.visibility = 'hidden';
+        attachment!.canvas.style.visibility = 'hidden';
       }
     }
     try {
@@ -893,7 +901,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (owner !== opening || scene !== binding || !presentedView()) {
         return;
       }
-      canvas.style.visibility = '';
+      attachment!.canvas.style.visibility = '';
       if (animated || lodFrame?.transitioning) {
         invalidate();
       }
@@ -1040,7 +1048,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     next?: Opening,
     nextFit: Fit | null = null,
   ): boolean {
-    canvas.style.visibility = 'hidden';
+    attachment!.canvas.style.visibility = 'hidden';
     const revision = ++generation;
     graphNotification = undefined;
     discardPresentation();
@@ -1091,8 +1099,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     const settings = { lod: { maxInstances: 0 }, accents: new Map<string, string>() };
     const job = new Opening(source, {
-      pack,
-      silhouette: getFastSilhouetteResolver(world)!,
+      pack: attachment!.pack,
+      silhouette: getFastSilhouetteResolver(attachment!.world)!,
       assertCurrent: checkSource,
       prepare: readGraphOptions.bind(null, options, settings),
       state: (event) => {
@@ -1140,7 +1148,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const fail = (error: unknown) =>
       job.fail(error instanceof Error ? error.message : 'Graph preparation failed');
     runSteps(
-      prepareGraphScene(delivery, world, 'scene:' + id, accents, lod, renderer),
+      prepareGraphScene(delivery, attachment!.world, 'scene:' + id, accents, lod, renderer),
       (binding) => {
         // A tiny final delivery may overtake an overview that is still uploading.
         if (opening !== job || signal.aborted || pending?.result || scene?.snapshot) {
@@ -1155,7 +1163,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           const overlay = createHighlights(
             renderer,
             targets.snapshot,
-            world,
+            binding.world,
             'highlight:' + id,
             debug,
             true,
@@ -1197,6 +1205,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   ): void {
     const revision = generation;
     const renderer = installationBackend();
+    const current = () => scene === next && renderer.state !== 'failed';
     const replacingSnapshot = previous?.snapshot !== next.snapshot;
     const replacingRegions = !!previous?.lod !== !!next.lod;
     // Both the target index and the overlay read caller-owned records. A
@@ -1224,10 +1233,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
       scene = next;
-      world = next.world;
       lodFrame = undefined;
       if (declaration) {
-        pack = declaration;
+        attachment!.pack = declaration;
+        attachment!.world = next.world;
         preservePress(previous!);
         // Ordinary plan footprints are independent of recipes. A summary
         // can change its promoted ID even when every footprint stays flat.
@@ -1260,20 +1269,22 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       });
       // The state notification retires a failed installation at the end of
       // this mutation. Never expose its targets to interaction subscribers.
-      if (scene !== next || renderer.state === 'failed') {
+      if (!current()) {
         return;
       }
       if (fit?.bounds && confirmSurfaceSize()) {
         applyFit();
       }
       invalidate();
-      if (!replacingSnapshot) {
-        highlights.sync(controller!.getHighlights());
-      }
       if (targets) {
         presentation!.setScene(targets);
-      } else if (replacingRegions) {
-        controller!.setScene(next.snapshot);
+      } else {
+        // A detail change keeps the same target index. Its contour reads
+        // can retire that index, so never reinstall it after syncing.
+        highlights.sync(controller!.getHighlights());
+        if (replacingRegions && current()) {
+          presentation!.flush();
+        }
       }
     });
   }
@@ -1283,6 +1294,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     disposed = true;
+    const attached = attachment;
+    attachment = undefined;
     const previous = opening;
     opening = undefined;
     onGraphState = undefined;
@@ -1320,8 +1333,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     regions = undefined;
     candidate = undefined;
     presentation = undefined;
-    const attached = attachment;
-    attachment = undefined;
     if (attached) {
       mounted.delete(attached.container);
       attached.surface.remove();
@@ -1388,7 +1399,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   const engine: Engine = {
     interaction,
     get specimens() {
-      return disposed ? [] : world.specimens;
+      return attachment?.world.specimens ?? [];
     },
     setGraph,
     revokeGraph() {
@@ -1429,7 +1440,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       check(next === current?.snapshot || !borrowed.has(next), 'Scene is already mounted');
       const prepared = prepareScene(
         next,
-        world,
+        attachment!.world,
         'scene:' + (before + 1),
         sceneOptions?.containerAccents,
         sceneOptions?.lod,
@@ -1458,12 +1469,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const current = editable();
       const renderer = active();
       return mutate(() => {
+        // A borrowed getter can remount even the same snapshot. Its new
+        // binding owns both the attribute revision and the instance pages.
+        const owner: ReadSignal = {
+          throwIfAborted() {
+            check(scene === current && !disposed, 'Scene changed during preparation');
+          },
+        };
         const { patch, reshaped, visualChanged, changes } = current.patch(
           renderer,
           id,
           key,
           value,
           preservePress(current),
+          owner,
         );
         const changedSummary = changes.some(
           (change) =>
@@ -1570,7 +1589,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const next = copySpecimenPreviews(views);
       active();
       mutate(() => {
-        previews!.set(next, world, debug);
+        previews!.set(next, attachment!.world, debug);
         previewsDirty = true;
         invalidate();
       });
@@ -1619,7 +1638,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   // before acquiring either one.
   check(!mounted.has(container), 'Container already has a mounted engine');
   check(snapshot === undefined || !borrowed.has(snapshot), 'Scene is already mounted');
-  attachment = { container, surface };
+  attachment = { container, surface, canvas, pack, world };
   mounted.add(container);
   if (snapshot) {
     borrowed.add(snapshot);
