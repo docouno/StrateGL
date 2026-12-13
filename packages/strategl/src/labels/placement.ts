@@ -105,33 +105,25 @@ export function prepareLabels(
   let count = 0;
   const box = { left: 0, top: 0, right: 0, bottom: 0 };
   const axes = { ux: 0, uy: 0, vx: 0, vy: 0 };
-  let width = 0,
-    height = 0;
+  const viewport = { width: 0, height: 0, iso: false, scale: 0 };
 
   function fits(gap: number): boolean {
     return (
       box.left >= gap &&
-      box.right <= width - gap &&
+      box.right <= viewport.width - gap &&
       box.top >= gap &&
-      box.bottom <= height - gap &&
+      box.bottom <= viewport.height - gap &&
       !grid.some(box, gap)
     );
   }
 
-  function ground(
-    owner: Owner,
-    metrics: LabelMetrics,
-    frame: RenderView,
-    em: number,
-    gap: number,
-  ): boolean {
-    const { camera } = frame;
-    const iso = camera.mode === 'isometric';
+  function ground(owner: Owner, metrics: LabelMetrics, em: number, gap: number): boolean {
+    const { iso, scale } = viewport;
     const vertical = owner.dv > 0;
     // The projected unit axes have length sqrt(1.25) and determinant 1
     // in the dimetric basis. Normalize the em perpendicular to the baseline.
     const s = iso ? Math.sqrt(1.25) * em : em;
-    const halfLength = (owner.du + owner.dv) * camera.zoom * (iso ? 0.5 : 1);
+    const halfLength = (owner.du + owner.dv) * scale;
     if ((metrics.right + gap / em) * s > halfLength) {
       return false;
     }
@@ -230,21 +222,25 @@ export function prepareLabels(
   return {
     ...binding,
     prepare(renderer, frame, previews, chunks, detail, view, budget) {
-      const { camera } = frame;
-      width = camera.widthCss;
-      height = camera.heightCss;
       count = batches.groundCount = batches.screenCount = 0;
       // An adaptive view has only screen labels (pointer, plaque and ink).
       if (budget < (view ? 3 : 1)) {
         return batches;
       }
-      grid.reset(width, height);
+      const { camera } = frame;
+      viewport.width = camera.widthCss;
+      viewport.height = camera.heightCss;
+      if (occlusion) {
+        viewport.iso = camera.mode === 'isometric';
+        viewport.scale = viewport.iso ? camera.zoom / 2 : camera.zoom;
+      }
+      grid.reset(viewport.width, viewport.height);
       for (let i = 0; i < previews.maskCount; i++) {
         const m = previews.masks[i]!;
         grid.add(m.left, m.top, m.right, m.bottom, -1);
       }
       const visibleCount = binding.collect(camera, chunks, detail, view);
-      const quota = width * height * AREA_SHARE;
+      const quota = viewport.width * viewport.height * AREA_SHARE;
       let area = 0;
       let prepared = false;
       try {
@@ -263,7 +259,7 @@ export function prepareLabels(
           let position: Position | undefined;
           if (kind === 'corridor') {
             const gap = GAP + (owner.shown === 'ground' ? 0 : ENTER);
-            if (ground(owner, metrics, frame, em, gap)) {
+            if (ground(owner, metrics, em, gap)) {
               if (!prepared) {
                 prepared = true;
                 occlusion!.prepare(renderer, frame);

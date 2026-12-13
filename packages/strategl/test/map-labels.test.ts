@@ -251,6 +251,42 @@ it('keeps ground and title anchors inside their last cell at large origins', () 
   }
 });
 
+it('keeps camera reads independent of the number of competing corridors', () => {
+  const corridors = Array.from({ length: 32 }, (_, i) => ({ id: String(i), points: path }));
+  const snapshot = packScene({ ...input, corridors });
+  const binding = prepareScene(snapshot, world, 'map');
+  const targets = buildTargetIndex(snapshot);
+  const chunks = snapshot.chunks.map((_, i) => i);
+  const names = corridors.map(({ id }) => ({ ...road, id }));
+  function reads(count: number) {
+    let calls = 0;
+    const camera = {
+      mode: 'plan' as const,
+      centerU: 16,
+      centerV: 0,
+      widthCss: 400,
+      heightCss: 200,
+      get zoom() {
+        calls++;
+        return 8.25;
+      },
+    };
+    const labels = prepareLabels(readOwners(names.slice(0, count), targets, false), binding)!;
+    const batch = labels.prepare(
+      { visitPages() {} },
+      { camera, background: [0, 0, 0, 1], chunks: [] },
+      { masks: [], maskCount: 0 },
+      chunks,
+      'full',
+      undefined,
+      Infinity,
+    );
+    expect(batch.groundCount).toBe(3);
+    return calls;
+  }
+  expect(reads(names.length)).toBe(reads(1));
+});
+
 it('uses the last successful placement for entry and return thresholds', () => {
   const camera = createViewportCamera({
     mode: 'plan',
