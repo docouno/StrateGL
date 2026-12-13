@@ -16,6 +16,7 @@ import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
 import { prepareGraphScene, prepareScene, type SceneBinding } from '../src/runtime/scene.js';
+import { summaryTemplates } from '../src/runtime/summary-blocks.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -99,6 +100,69 @@ function renderer() {
     },
   };
 }
+
+it.each([
+  { size: 1, plan: 0, isometric: 0 },
+  { size: 2, plan: 1, isometric: 1 },
+  { size: 257, plan: 77, isometric: 79 },
+])('uploads only reachable, occupied summary rows at size $size', (fixture) => {
+  const input = {
+    containers: [{ id: 'r', parentId: null }],
+    nodes: Array.from({ length: fixture.size }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'r',
+      attributes: { metric: i === 1 ? 1 : 0 },
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const templates = summaryTemplates();
+  for (const delivery of produceGraph(drain(readGraph(input)), {})) {
+    if (!delivery) {
+      continue;
+    }
+    const backend = renderer();
+    const binding = drain(prepareGraphScene(delivery, world, 'graph', undefined, lod, backend));
+    const { blocks, overview } = binding.lod!.summary;
+    const used = new Set<string>();
+    for (const [i, tiles] of blocks.entries()) {
+      const { count, cells, peak } = overview.model.regions[i]!;
+      for (const mode of ['plan', 'isometric'] as const) {
+        let rows = 0;
+        const covered: string[] = [];
+        for (const tile of tiles) {
+          const id = tile[mode];
+          used.add(id);
+          rows += backend.instanceCount(id);
+          const { volumes, originU, originV } = backend.pages.get(id)!;
+          expect(volumes!.length).toBeGreaterThan(0);
+          for (const { geometry, template } of volumes!) {
+            const vertices = templates.get(template)?.vertices ?? [0];
+            expect(geometry.length).toBeGreaterThan(0);
+            for (let j = 0; j < geometry.length; j += 6) {
+              expect(geometry[j + 3]).toBeGreaterThan(0);
+              const u = originU + geometry[j]!;
+              const v = originV + geometry[j + 1]!;
+              // Read the first vertex of each top face in the unit run.
+              for (let k = 0; k < vertices.length; k += mode === 'plan' ? 32 : 192) {
+                covered.push([u + vertices[k]!, v].join(','));
+              }
+            }
+          }
+        }
+        // Plan retains the base under a peak only if the cell has other members.
+        const omit = mode === 'isometric' || cells.some((cell) => cell.blockCount === 0);
+        expect(covered).toHaveLength(count - Number(omit));
+        expect(new Set(covered).size).toBe(covered.length);
+        expect(covered.includes([peak!.u, peak!.v].join(','))).toBe(!omit);
+        if (i === overview.model.root) {
+          expect(rows).toBe(fixture[mode]);
+        }
+      }
+    }
+    expect(new Set([...backend.pages.keys()].filter((id) => id.includes(':block:')))).toEqual(used);
+  }
+});
 
 it('reserves full page slots for stage changes only in editable scenes', () => {
   const pack = structuredClone(Prisms);
@@ -357,4 +421,23 @@ it('unwinds a partially registered candidate on cancellation and failed upload',
   ).toThrow('Upload stopped');
   expect(backend.pages.size).toBe(shown);
   expect([...backend.pages.keys()].every((id) => id.startsWith('first:'))).toBe(true);
+});
+
+it('uploads only the plan and coarse contours for an overview hover', () => {
+  const { first } = deliveries();
+  const index = buildOverviewTargets(first);
+  const backend = renderer();
+  const binding = drain(prepareGraphScene(first, world, 'root', undefined, lod, backend));
+  const camera = createViewportCamera({ widthCss: 1600, heightCss: 1200, zoom: 1 });
+  const view = frame(binding, index, camera, backend).prepare(0, 0, true);
+  const highlights = createHighlights(backend, index.snapshot, world, 'hover:', {}, true);
+  highlights.sync(buildHighlights(index, [], 'tower', null).targets);
+  const used = new Set<string>();
+  for (const mode of ['plan', 'isometric'] as const) {
+    const pages: string[] = [];
+    expect(highlights.appendLod(view, mode, () => [], 'hover', pages, 0)).toBe(1);
+    used.add(pages[0]!);
+  }
+  expect(used.size).toBe(2);
+  expect(new Set([...backend.pages.keys()].filter((id) => id.startsWith('hover:')))).toEqual(used);
 });

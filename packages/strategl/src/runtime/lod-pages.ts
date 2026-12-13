@@ -470,8 +470,13 @@ export function createLodFrame(
   }
   function ready() {
     highlights.checkActive();
-    return renderer.state === 'ready' && !renderer.contextLost;
+    return (
+      renderer.state === 'ready' &&
+      !renderer.contextLost &&
+      highlights.shapeRevision === pricedRevision
+    );
   }
+  let pricedRevision = 0;
   let choice: Selection;
   let step: ReturnType<typeof transition.prepare>;
   let activeCost = 0;
@@ -555,6 +560,7 @@ export function createLodFrame(
       shown?: RegionView,
     ): RegionView {
       pass++;
+      pricedRevision = highlights.shapeRevision;
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();

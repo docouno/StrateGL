@@ -64,22 +64,33 @@ function encodeBlocks(
   cells: readonly SummaryCell[],
   material: string,
   mode: ViewMode,
-  promotable: boolean,
+  peak: 'none' | 'fixed' | 'editable',
 ): Batch[] {
   const plan = mode === 'plan';
+  // Plan keeps a base under the peak unless it is alone in its cell.
+  function omitted(cell: SummaryCell): number {
+    return peak !== 'none' && (!plan || !cell.blockCount) ? cell.peakOffset : -1;
+  }
   const counts = new Uint32Array(MAX_COPIES + 1);
   let largest = 1;
-  for (const { runs } of cells) {
+  for (const cell of cells) {
+    const { runs } = cell;
+    let offset = peak === 'fixed' ? omitted(cell) : -1;
     for (let i = 0; i < runs.length; i += RUN_STRIDE) {
       const size = runSize(runs, i);
       for (let n = runs[i + 5]!; n > 0; n -= size) {
         const copies = Math.min(n, size);
-        counts[copies] = counts[copies]! + 1;
-        largest = Math.max(largest, copies);
+        if (offset >= 0 && offset < copies) {
+          counts[1] = counts[1]! + copies - 1;
+        } else {
+          counts[copies] = counts[copies]! + 1;
+          largest = Math.max(largest, copies);
+        }
+        offset -= copies;
       }
     }
   }
-  if (!plan && promotable) {
+  if (!plan && peak === 'editable') {
     counts[1] = counts[1]! + largest - 1;
   }
   const batches: Batch[] = [];
@@ -88,13 +99,11 @@ function encodeBlocks(
       batches[copies] = { copies, page: makePage(id, counts[copies]!, material), rows: 0 };
     }
   }
-  for (const { runs, blockCount, blockHeight, density, meanHeight, peakOffset } of cells) {
-    if (promotable && blockCount === 0) {
-      continue;
-    }
+  for (const cell of cells) {
+    const { runs, blockHeight, density, meanHeight } = cell;
+    let peakOffset = omitted(cell);
     const tone = meanHeight / (1 + meanHeight);
     const color = [0.42 + 0.13 * density, 0.44 + 0.07 * tone, 0.6 + 0.1 * density, 0];
-    let row = 0;
     for (let i = 0; i < runs.length; i += RUN_STRIDE) {
       const u = runs[i]!;
       const v = runs[i + 1]!;
@@ -105,10 +114,9 @@ function encodeBlocks(
       const size = runSize(runs, i);
       for (let start = 0; start < count; start += size) {
         const copies = Math.min(size, count - start);
-        const split = promotable && !plan && row <= peakOffset && peakOffset < row + copies;
-        const stride = split ? 1 : copies;
+        const stride = peakOffset >= 0 && peakOffset < copies ? 1 : copies;
         for (let j = 0; j < copies; j += stride) {
-          if (split && row + j === peakOffset) {
+          if (j === peakOffset) {
             continue;
           }
           const batch = batches[stride]!;
@@ -118,11 +126,11 @@ function encodeBlocks(
           geometry[offset + 1] = v;
           geometry[offset + 3] = spanU;
           geometry[offset + 4] = spanV;
-          geometry[offset + 5] = plan ? 1 : promotable ? blockHeight : meanHeight;
+          geometry[offset + 5] = plan ? 1 : peak === 'none' ? meanHeight : blockHeight;
           attributes.set(color, batch.rows * 4);
           batch.rows++;
         }
-        row += copies;
+        peakOffset -= copies;
       }
     }
   }
@@ -142,7 +150,7 @@ interface Binding extends Placement {
 
 interface Group {
   readonly cells: SummaryCell[];
-  readonly placements: Placement[];
+  readonly placements: (Placement & { initialPeak: boolean })[];
 }
 
 // Runs are fragment-local. A shared view alone cannot identify a world-space page.
@@ -190,7 +198,11 @@ function* groupTiles(
       if (++work % 1024 === 0) {
         yield;
       }
-      const key = cells[indices[0]!]!.runs;
+      const first = cells[indices[0]!]!;
+      if (!editable && indices.length === 1 && !first.blockCount) {
+        continue;
+      }
+      const key = first.runs;
       const candidates = matching.get(key) ?? [];
       let group = candidates.find(
         (item) =>
@@ -203,7 +215,8 @@ function* groupTiles(
         matching.set(key, candidates);
         groups.push(group);
       }
-      group.placements.push({ region, offset: offset++, indices });
+      const initialPeak = indices.some((i) => hasPeak(cells[i]!));
+      group.placements.push({ region, offset: offset++, indices, initialPeak });
     }
   }
   return groups;
@@ -247,7 +260,8 @@ export function* prepareBlocks(
     };
     function create(mode: ViewMode): readonly Batch[] {
       const id = prefix + 'block:' + serial++;
-      const batches = encodeBlocks(id, cells, material, mode, promotable);
+      const peak = !promotable ? 'none' : editable ? 'editable' : 'fixed';
+      const batches = encodeBlocks(id, cells, material, mode, peak);
       register(id, {
         originU: u,
         originV: v,
@@ -278,40 +292,31 @@ export function* prepareBlocks(
     if (i % 8 === 0) {
       yield;
     }
-    const region = regions[placements[0]!.region]!;
-    // The full tile and the tile minus its winner cover every ancestor.
-    // Equal populations on one path always elect the same winner.
-    const shared = placements.some((p) => regions[p.region]!.count !== region.count);
-    const ordinary = install(region, cells, !shared && (editable || cells.some(hasPeak)));
+    const first = placements[0]!;
+    const region = regions[first.region]!;
+    // Equal populations on one path always elect the same winner. Only
+    // editable scenes need both variants before their winners diverge.
+    const both = placements.some((p) =>
+      editable ? regions[p.region]!.count !== region.count : p.initialPeak !== first.initialPeak,
+    );
+    const ordinary = install(region, cells, !both && (editable || first.initialPeak));
     let promoted = ordinary;
-    if (shared) {
-      const current = placements.find((p) =>
-        p.indices.some((i) => hasPeak(regions[p.region]!.cells[i]!)),
-      );
+    if (both) {
+      const current = placements.find((p) => p.initialPeak);
       const variant = current
         ? current.indices.map((i) => regions[current.region]!.cells[i]!)
         : cells;
-      // The plan uses a base under the peak unless that cell contains only the peak.
-      if (editable || current) {
-        promoted = install(
-          region,
-          variant,
-          true,
-          cells.every((cell) => cell.count > 1) ? ordinary : undefined,
-        );
-      }
+      const reusePlan = variant.every((cell) => (editable ? cell.count > 1 : cell.blockCount > 0));
+      promoted = install(region, variant, true, reusePlan ? ordinary : undefined);
     }
-    for (const placement of placements) {
-      const { region, indices, offset } = placement;
+    for (const { region, indices, offset, initialPeak } of placements) {
       if (byCell) {
-        const binding = { ...placement, ordinary, promoted };
+        const binding = { region, indices, offset, ordinary, promoted };
         for (const i of indices) {
           byCell[region]![i] = binding;
         }
       }
-      pages[region]![offset] = indices.some((i) => hasPeak(regions[region]!.cells[i]!))
-        ? promoted
-        : ordinary;
+      pages[region]![offset] = initialPeak ? promoted : ordinary;
     }
   }
 
@@ -336,7 +341,8 @@ export function* prepareBlocks(
             continue;
           }
           touched.add(id);
-          const batches = encodeBlocks(id, next, material, mode, tile === binding.promoted);
+          const peak = tile === binding.promoted ? 'editable' : 'none';
+          const batches = encodeBlocks(id, next, material, mode, peak);
           for (const [i, batch] of batches.entries()) {
             diffPage(
               updates,

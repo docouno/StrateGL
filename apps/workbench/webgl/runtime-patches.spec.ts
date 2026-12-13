@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
-import { rendered, runtimePage } from './runtime-fixture.js';
+import { rendered, runtimePage, startFrames } from './runtime-fixture.js';
+import { summaryPage } from './runtime-summaries-fixture.js';
 
 test('stops a patch when a graph replacement releases and remounts its snapshot', async ({
   page,
@@ -50,21 +51,21 @@ test('stops a patch when a graph replacement releases and remounts its snapshot'
   ]);
 });
 
+const contenders = {
+  containers: [{ id: 'root', parentId: null }],
+  nodes: [
+    { id: 'A', containerId: 'root', attributes: { metric: 1 } },
+    { id: 'B', containerId: 'root', attributes: { metric: 0.5 } },
+  ],
+  edges: [],
+  landmarks: [],
+};
+
 test('discards a stale peak when another patch changes the runner-up', async ({ page }) => {
   await runtimePage(page);
-  const result = await page.evaluate(() => {
+  const result = await page.evaluate((graph) => {
     const { layout, mount } = window.runtimeLab;
-    const scene = layout.packScene(
-      layout.layoutGraph({
-        containers: [{ id: 'root', parentId: null }],
-        nodes: [
-          { id: 'A', containerId: 'root', attributes: { metric: 1 } },
-          { id: 'B', containerId: 'root', attributes: { metric: 0.5 } },
-        ],
-        edges: [],
-        landmarks: [],
-      }).scene,
-    );
+    const scene = layout.packScene(layout.layoutGraph(graph).scene);
     const engine = mount({ scene, lod: { maxInstances: 4096 } });
     const runner = scene.nodes[1]!;
     const attrs = runner.attributes;
@@ -92,10 +93,112 @@ test('discards a stale peak when another patch changes the runner-up', async ({ 
       retry: engine.patchAttribute('A', 'metric', 0.25)?.attributeRevision,
       repeat: engine.patchAttribute('B', 'metric', 0),
     };
-  });
+  }, contenders);
   expect(result).toEqual({ rejected: true, metrics: [1, 0], revision: 1, retry: 2, repeat: null });
   await rendered(page);
 });
+
+for (const mode of ['plan', 'isometric'] as const) {
+  test(`recalculates the ${mode} summary cost after a nested edit replaces the selected peak`, async ({
+    page,
+  }) => {
+    await summaryPage(page, { manual: true, mode, graph: contenders, center: 'root', pitch: 1 });
+    const result = await page.evaluate(() => {
+      const { engine, step, submissions } = window.runtimeLab;
+      const peak = window.summaryLab.scene.nodes[0]!;
+      const ports = peak.ports;
+      const before = submissions.length;
+      engine.interaction.select('A');
+      let armed = true;
+      Object.defineProperty(peak, 'ports', {
+        get() {
+          if (armed) {
+            armed = false;
+            engine.patchAttribute('A', 'metric', 0);
+          }
+          return ports;
+        },
+      });
+      step();
+      const { detail, idle, submittedInstances } = step();
+      return {
+        detail,
+        idle,
+        submittedInstances,
+        actual: submissions.slice(before).map((frame) => frame.instances),
+        metric: peak.attributes['metric'],
+        selection: engine.interaction.selection,
+      };
+    });
+    // One field, four sides, the new peak and one block. A stays selected but hidden.
+    expect(result).toEqual({
+      detail: 'summary',
+      idle: true,
+      submittedInstances: 7,
+      actual: [7],
+      metric: 0,
+      selection: ['A'],
+    });
+  });
+}
+
+for (const path of ['direct', 'lod'] as const) {
+  test(`keeps the ${path} selection contour from a nested edit to the same node`, async ({
+    page,
+  }) => {
+    await runtimePage(page, { manual: true });
+    const attributes = await page.evaluateHandle((path) => {
+      const { layout, mount } = window.runtimeLab;
+      const scene = layout.packScene(
+        layout.layoutGraph({
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'peak', containerId: 'root', attributes: { metric: 0.5 } }],
+          edges: [],
+          landmarks: [],
+        }).scene,
+      );
+      const options = path === 'lod' ? { lod: { maxInstances: 4096 } } : {};
+      const engine = mount({ scene, viewMode: 'isometric', ...options });
+      engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 72 }, 0);
+      return scene.nodes[0]!.attributes;
+    }, path);
+    await startFrames(page);
+    const result = await attributes.evaluate((attrs) => {
+      const { engine, step, area } = window.runtimeLab;
+      const contour = () => area(280, 130, 80, 80);
+      engine.interaction.select('peak');
+      step();
+      let armed = true;
+      Object.defineProperty(attrs, 'lit', {
+        enumerable: true,
+        get() {
+          if (armed && attrs['metric'] === 1) {
+            armed = false;
+            engine.patchAttribute('peak', 'metric', 0);
+          }
+          return false;
+        },
+      });
+      engine.patchAttribute('peak', 'metric', 1);
+      const { detail } = step();
+      const edited = contour();
+      // Rebuild the contour from the committed height, with the same camera and geometry.
+      engine.interaction.clearSelection();
+      step();
+      const plain = contour();
+      engine.interaction.select('peak');
+      step();
+      const control = contour();
+      return {
+        detail,
+        metric: attrs['metric'],
+        visible: control.some((byte, i) => byte !== plain[i]),
+        matches: control.every((byte, i) => byte === edited[i]),
+      };
+    });
+    expect(result).toEqual({ detail: 'full', metric: 0, visible: true, matches: true });
+  });
+}
 
 test('patches an interior instance with the same bounded range writes at 100 and 10k rows', async ({
   page,

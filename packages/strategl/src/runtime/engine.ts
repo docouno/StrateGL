@@ -23,7 +23,7 @@ import {
 } from '../interaction/target-index.js';
 import { SUMMARY } from '../layout/detail.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
-import { snapshotEdits, type AttributePatch } from '../layout/handle.js';
+import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
@@ -348,9 +348,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let dpr = view.devicePixelRatio || 1;
   let frameQueued = false;
   let preparing = false;
+  let frameRevision = 0;
   let continuous = false;
   let reduce = false;
   let shapeRevision = 0;
+  let sceneEdits = 0;
   let shownShape = -1;
   let shown = false;
   let directDetail: AssemblyDetail = 'full';
@@ -698,6 +700,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     let stagedHighlights = false;
     let preparedLod = replacement ? undefined : lodFrame;
     preparing = true;
+    frameRevision = overlay!.shapeRevision;
     try {
       surfaceSize!.writeBackingSize(dpr, drawingBuffer);
       renderer.resizeDrawingBuffer(drawingBuffer.width, drawingBuffer.height, drawingBuffer);
@@ -963,8 +966,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function ownsFrame(owner: Opening | undefined, binding: SceneBinding): boolean {
+    // A nested edit schedules a fresh frame. Do not mix the former cut or
+    // hover result with the new geometry, even if the binding is unchanged.
     return (
-      owner === opening && (pending?.binding ?? scene) === binding && backend?.state === 'ready'
+      owner === opening &&
+      (pending?.binding ?? scene) === binding &&
+      backend?.state === 'ready' &&
+      (pending?.highlights ?? highlights)?.shapeRevision === frameRevision
     );
   }
 
@@ -1220,13 +1228,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       !!next.lod,
     );
     check(
-      !disposed &&
-        generation === revision &&
-        scene === previous &&
-        !opening &&
-        snapshotEdits(next.snapshot) === next.initialEdit,
+      !disposed && generation === revision && scene === previous && !opening,
       'Scene changed during preparation',
     );
+    next.checkPrepared();
     installationBackend();
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
@@ -1483,11 +1488,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return mutate(() => {
         // A getter can remount the same snapshot or change a competing
         // peak on this binding while its replacement is being resolved.
-        const before = snapshotEdits(current.snapshot);
+        const before = sceneEdits;
         const owner: ReadSignal = {
           throwIfAborted() {
             check(
-              scene === current && !disposed && snapshotEdits(current.snapshot) === before,
+              scene === current && !disposed && sceneEdits === before,
               'Scene changed during preparation',
             );
           },
@@ -1500,6 +1505,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           preservePress(current),
           owner,
         );
+        if (patch) {
+          sceneEdits++;
+        }
         const changedSummary = changes.some(
           (change) =>
             regions?.level[change.regionIndex] === SUMMARY &&
@@ -1655,7 +1663,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   check(!mounted.has(container), 'Container already has a mounted engine');
   check(snapshot === undefined || !borrowed.has(snapshot), 'Scene is already mounted');
   if (scene?.snapshot) {
-    check(snapshotEdits(scene.snapshot) === scene.initialEdit, 'Scene changed during preparation');
+    scene.checkPrepared();
   }
   attachment = { container, surface, canvas, pack, world };
   mounted.add(container);

@@ -1153,7 +1153,7 @@ for (const revoke of [true, false]) {
   );
 }
 
-for (const writer of ['engine', 'handle'] as const) {
+for (const writer of ['engine', 'handle', 'handle on a shallow copy'] as const) {
   test('rejects a scene edited during worker teardown by another ' + writer, async ({ page }) => {
     const handle = await overview(page);
     const candidate = await handle.evaluateHandle(({ engine, hooks, options }, writer) => {
@@ -1170,8 +1170,9 @@ for (const writer of ['engine', 'handle'] as const) {
       const updates: string[][] = [];
       engine.interaction.subscribe(() => updates.push([...engine.interaction.selection]));
       hooks.onTerminate = () => {
-        if (writer === 'handle') {
-          layout.openSnapshot(snapshot).patchAttribute('peak', 'metric', 1);
+        if (writer !== 'engine') {
+          const target = writer === 'handle' ? snapshot : { ...snapshot };
+          layout.openSnapshot(target).patchAttribute('peak', 'metric', 1);
           return;
         }
         const container = document.body.appendChild(document.createElement('div'));

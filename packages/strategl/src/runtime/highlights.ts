@@ -76,6 +76,7 @@ interface Piece {
 
 interface Entry {
   target: HighlightTarget;
+  contourRevision: number;
   readonly contours: Piece[];
   ground?: Map<number, ResourceId>;
   readonly decorations: Piece[];
@@ -91,6 +92,7 @@ interface IsoShape {
 }
 
 export interface RuntimeHighlights {
+  readonly shapeRevision: number;
   checkActive(): void;
   sync(targets: readonly HighlightTarget[]): void;
   apply(changes: readonly (HighlightTarget | string)[]): void;
@@ -149,6 +151,7 @@ export function createHighlights(
 ): RuntimeHighlights {
   let debug = initialDebug;
   let disposed = false;
+  let shapeRevision = 0;
   let nextPageId = 0;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
@@ -343,10 +346,16 @@ export function createHighlights(
   }
 
   function updateIso(entry: Entry, target: Exclude<HighlightTarget, { kind: 'container' }>): void {
+    const revision = ++entry.contourRevision;
     const object = placement(target);
     const { chunk, kind, row, anchor: origin } = object;
     const role = dominantRole(target);
     for (const detail of ['full', 'coarse'] as const) {
+      // The overview only ever shows the coarse silhouette. A complete
+      // delivery gets its own binding with addressable detail pages.
+      if (target.address === null && detail === 'full') {
+        continue;
+      }
       const { stage, scale, silhouette } = world.resolve({
         source: object.source,
         attributes: object.attributes,
@@ -354,6 +363,10 @@ export function createHighlights(
         detail,
       });
       checkActive();
+      // A channel getter may already have updated both contours for this entry.
+      if (revision !== entry.contourRevision || entries.get(target.id) !== entry) {
+        return;
+      }
       const height = scale[2];
       const flat = silhouette.type === 'rectangle';
       const previous = entry.isoShapes.get(detail);
@@ -422,7 +435,14 @@ export function createHighlights(
       entry.ground?.clear();
       entry.target = target;
     } else {
-      entry = { target, contours: [], decorations: [], debugRows: undefined, isoShapes: new Map() };
+      entry = {
+        target,
+        contourRevision: 0,
+        contours: [],
+        decorations: [],
+        debugRows: undefined,
+        isoShapes: new Map(),
+      };
       entries.set(target.id, entry);
       forgetEstimate(target.id);
       updateDebug(entry);
@@ -611,6 +631,9 @@ export function createHighlights(
   }
 
   return {
+    get shapeRevision() {
+      return shapeRevision;
+    },
     checkActive,
     sync: edit((incoming: readonly HighlightTarget[]) => {
       const next = new Set(incoming.map((target) => target.id));
@@ -633,6 +656,7 @@ export function createHighlights(
       }
     }),
     patch: edit((id: string) => {
+      shapeRevision++;
       forgetEstimate(id);
       const entry = entries.get(id);
       if (entry && entry.target.kind !== 'container') {
@@ -677,6 +701,7 @@ export function createHighlights(
       const costs = estimates[detail];
       let count = costs.get(id);
       if (count === undefined) {
+        const revision = shapeRevision;
         // The target may be a pending focus return or a selection in a
         // deferred branch. Resolve its contour without touching the backend.
         const target = targets?.get(id) ?? targetFor(index, id)!;
@@ -693,7 +718,9 @@ export function createHighlights(
         });
         checkActive();
         count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
-        costs.set(id, count);
+        if (revision === shapeRevision) {
+          costs.set(id, count);
+        }
       }
       return count;
     },

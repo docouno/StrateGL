@@ -15,7 +15,12 @@ import {
 import { checkAttribute, readAttribute } from './attributes.js';
 import { collectTableBuffers } from './columns.js';
 import type { Scalar } from './model.js';
-import { SNAPSHOT_VERSION, type Chunk, type SceneSnapshot } from './snapshot.js';
+import {
+  SNAPSHOT_VERSION,
+  type Chunk,
+  type PackedAttributes,
+  type SceneSnapshot,
+} from './snapshot.js';
 import { decodeSpatialIndex, type SpatialIndex } from './spatial-index.js';
 import { hasValidOrigin, readAttributeRevision } from './validate-snapshot.js';
 
@@ -104,12 +109,13 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
   return addresses;
 }
 
-// A synchronous callback can edit a different chunk through another handle.
-// Track successful edits locally without scanning chunks or changing the DTO.
-const edits = new WeakMap<SceneSnapshot, number>();
+// Separate snapshot wrappers and handles can share the same attribute records.
+// Track the actual writes without changing the transferable data.
+const edits = new WeakMap<PackedAttributes, number>();
+export let editSequence = 0;
 
-export function snapshotEdits(snapshot: SceneSnapshot): number {
-  return edits.get(snapshot) ?? 0;
+export function editedSince(attributes: PackedAttributes, before: number): boolean {
+  return (edits.get(attributes) ?? 0) > before;
 }
 
 export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
@@ -181,7 +187,7 @@ export function createSnapshotEditor(snapshot: SceneSnapshot) {
       signal?.throwIfAborted();
       Object.defineProperty(chunk, 'attributeRevision', { value: attributeRevision });
       signal?.throwIfAborted();
-      edits.set(snapshot, snapshotEdits(snapshot) + 1);
+      edits.set(attrs, ++editSequence);
       return {
         ...address,
         key,
