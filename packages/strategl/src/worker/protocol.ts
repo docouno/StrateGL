@@ -4,7 +4,7 @@ import type { WireDelivery } from '../progressive/wire.js';
 import type { WorldPack } from '../world/types.js';
 import type { GraphColumns } from './input.js';
 
-export const PROTOCOL = 'strategl.layout.3';
+export const PROTOCOL = 'strategl.layout.4';
 
 export interface Job {
   readonly format: typeof PROTOCOL;
@@ -22,18 +22,8 @@ export type Response =
 
 /** Skip the input's string tables, which can have millions of entries. */
 export function inputTransfers(input: GraphColumns): ArrayBuffer[] {
-  const { parents, spans, heights, owners, edges, channels, ports } = input;
-  return transferList([
-    parents,
-    spans,
-    heights,
-    owners,
-    edges,
-    channels,
-    ports?.owners,
-    ports?.sides,
-    ports?.coordinates,
-  ]);
+  const { parents, spans, heights, owners, edges, channels, kinds, ports } = input;
+  return transferList([parents, spans, heights, owners, edges, channels, kinds, ports]);
 }
 
 /** Shared backing stores and subarray views travel exactly once. */

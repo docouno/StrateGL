@@ -208,6 +208,21 @@ it('drops a focus announcement when the concurrent selection lookup clears the g
   handle.dispose();
 });
 
+it('preserves the error from a host lookup nested inside an accessible target read', () => {
+  const { controller, presentation, surface, snapshot } = fixture();
+  const handle = attachAccessibility(surface, { controller, camera });
+  onRead(snapshot.fragments[0]!, 'fragmentId', () => {
+    onRead(snapshot.landmarks[0]!, 'kind', () => presentation.clear(null));
+    controller.getTarget('b');
+  });
+  expect(() => controller.setFocus('a')).toThrow(
+    new RangeError('Interaction installation changed'),
+  );
+  expect(controller.focusedId).toBeNull();
+  expect(surface.getAttribute('aria-activedescendant')).toBeNull();
+  handle.dispose();
+});
+
 it('reads inherited accessibility options once and preserves the formatter receiver', () => {
   const { controller, element, surface } = fixture();
   const readLabel = vi.fn(() => 'Graph');

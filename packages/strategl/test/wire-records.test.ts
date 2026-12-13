@@ -1,10 +1,11 @@
 import { expect, it } from 'vitest';
-import type { LayoutGraph } from '../src/layout.js';
+import { layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
 import { captureGraph, readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
 import { validateSnapshotSteps } from '../src/layout/validate-snapshot.js';
 import { produceGraph, validateDelivery } from '../src/progressive/delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
+import { transferList } from '../src/worker/protocol.js';
 
 function example() {
   const attributes = { value: 7 };
@@ -108,4 +109,112 @@ it.each(['attributes', 'ports'])('pauses while checking wide snapshot %s', (tabl
   }
   expect(reads).toBe(fields.length);
   expect(maximum).toBeLessThanOrEqual(2048);
+});
+
+it('restores geometry in placement order with no source names or ports in either reply', () => {
+  const root = 'source-root';
+  const child = 'source-child';
+  const ports = [{ id: 'source-gate', side: 'uMin', u: 0, v: 0.5, z: 1 + 2 ** -25 }] as const;
+  const graph: LayoutGraph = {
+    containers: [
+      { id: child, parentId: root, ports },
+      { id: root, parentId: null, ports },
+    ],
+    nodes: [],
+    landmarks: [{ id: 'source-peak', kind: 'source-kind', containerId: child }],
+    edges: [],
+  };
+  const input = drain(captureGraph(graph, new AbortController().signal));
+  const replies = [];
+  for (const result of produceGraph(drain(readGraph(input)), {})) {
+    if (!result) {
+      continue;
+    }
+    const message = toWire(result);
+    expect(JSON.stringify(message)).not.toContain('source-');
+    const wire = structuredClone(message, { transfer: transferList(message) });
+    replies.push(drain(fromWire(wire, input)));
+  }
+  const [first, last] = replies;
+  if (first?.phase !== 'overview' || last?.phase !== 'complete') {
+    throw new Error('Expected both deliveries');
+  }
+  drain(validateDelivery(first, input, {}));
+  drain(validateDelivery(last, input, {}, undefined, first));
+  expect(first.root.peak).toMatchObject({
+    fragmentIndex: 1,
+    fragmentId: 'p:' + child,
+    landmarkKind: 'source-kind',
+  });
+  expect(first.root.bounds).toBe(first.root.fragment.bounds);
+  expect(first.root.fragment.ports![0]).not.toBe(input.containers[1]!.ports![0]);
+  expect(last.snapshot.fragments[0]!.ports).toBe(input.containers[1]!.ports);
+  expect(last.snapshot.fragments[1]!.ports).toBe(input.containers[0]!.ports);
+  expect(last.snapshot.fragments[0]!.ports![0]).not.toBe(ports[0]);
+  expect(last.model.regions[0]!.peak).toBe(last.model.regions[1]!.peak);
+  for (const region of last.model.regions) {
+    expect(region.fragment).toBe(last.snapshot.fragments[region.fragmentIndex]);
+  }
+  Object.assign(first.root.fragment.ports![0]!, { z: 0 });
+  expect(last.snapshot.fragments[0]!.ports).toEqual(ports);
+  const expected = packScene(layoutGraph(graph).scene);
+  expect(last.snapshot).toEqual(expected);
+  expect(Object.keys(last.snapshot.fragments[0]!)).toEqual(Object.keys(expected.fragments[0]!));
+  const wrong = toWire(last);
+  if (wrong.phase !== 'complete') {
+    throw new Error('Expected detail geometry');
+  }
+  Object.assign(wrong.model.regions[0]!.peak!, { fragmentIndex: 0 });
+  expect(() => drain(fromWire(wrong, input))).toThrow(/peak owner/);
+});
+
+it('checks fragment columns and references before looking up captured records', () => {
+  const { source, wire } = example();
+  const fragments = wire.snapshot.fragments;
+  const { owners } = fragments;
+  for (const invalid of [
+    new Int32Array(1),
+    new Uint32Array(0),
+    new Uint32Array(new SharedArrayBuffer(4)),
+  ]) {
+    Object.assign(fragments, { owners: invalid });
+    expect(() => drain(fromWire(wire, source))).toThrow(/fragment table/);
+  }
+  Object.assign(fragments, { owners });
+  owners[0] = source.containers.length;
+  expect(() => drain(fromWire(wire, source))).toThrow(/owner rank/);
+  owners[0] = 0;
+  Object.assign(wire.model.regions[0]!, { fragmentIndex: 0.5 });
+  expect(() => drain(fromWire(wire, source))).toThrow(/fragment reference/);
+  Object.assign(wire.model.regions[0]!, { fragmentIndex: 0 });
+  Object.assign(fragments.rows[0]!, { ports: [] });
+  expect(() => drain(fromWire(wire, source))).toThrow(/fragment record/);
+});
+
+it('shares a read budget when copying overview root and peak ports', () => {
+  const { source, overview } = example();
+  let reads = 0;
+  const ports = Array.from({ length: 3072 }, (_, i) => ({
+    side: 'uMin' as const,
+    u: 0,
+    v: 0,
+    z: 0,
+    get id() {
+      reads++;
+      return 'port' + i;
+    },
+  }));
+  Object.assign(source.containers[0]!, { ports });
+  Object.assign(source.nodes[0]!, { ports });
+  Object.assign(source.landmarks[0]!, { ports });
+  const steps = fromWire(toWire(overview), source);
+  for (;;) {
+    const before = reads;
+    const { done } = steps.next();
+    expect(reads - before).toBeLessThanOrEqual(2048);
+    if (done) {
+      break;
+    }
+  }
+  expect(reads).toBe(ports.length * 2);
 });

@@ -1,7 +1,6 @@
-import { check, isPlainObject } from '../guards.js';
+import { afterRead, check, isPlainObject, type ReadSignal } from '../guards.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
-import { afterRead, type ReadSignal } from '../layout/validation.js';
 import type { GraphInstallation } from '../progressive/source.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type { PickResult } from './pick.js';
@@ -179,7 +178,18 @@ export interface InteractionController {
 
 // A string removes that target. Null requests a rebuild after a wholesale change.
 type HighlightListener = (changes: readonly (HighlightTarget | string)[] | null) => void;
+type InputCommands = Pick<
+  InteractionController,
+  | 'getTarget'
+  | 'applyHoverHit'
+  | 'applyClickHit'
+  | 'select'
+  | 'clearSelection'
+  | 'setHover'
+  | 'setFocus'
+>;
 interface ControllerObservers {
+  readonly input: InputCommands;
   readonly highlights: Set<HighlightListener>;
   readonly accessibility: Set<AccessibilityListener>;
   hasPresentation(): boolean;
@@ -206,8 +216,23 @@ export function awaitingFocus(controller: InteractionController): boolean {
 
 type AccessibilityListener = (clear?: boolean) => void;
 
-/** A borrowed scene getter invalidated an in-flight interaction. */
-export class InteractionSuperseded extends RangeError {}
+// Only built-in input commands can throw this exact object. A host call
+// inside a getter, listener or formatter reports its own failure unchanged.
+const INTERRUPTED_INPUT = /* @__PURE__ */ new Error('Interaction installation changed');
+
+export function dispatchInput<T>(
+  controller: InteractionController,
+  command: (input: InputCommands) => T,
+): T | null {
+  try {
+    return command(observers.get(controller)?.input ?? controller);
+  } catch (error) {
+    if (error === INTERRUPTED_INPUT) {
+      return null;
+    }
+    throw error;
+  }
+}
 
 export function subscribeAccessibility(
   controller: InteractionController,
@@ -433,11 +458,12 @@ export function createInteractionControllerWithLifetime(
     return isLive() && owner === generation;
   }
 
-  function assertCurrent(owner: number, hit?: PickResult | null): void {
+  function assertCurrent(owner: number, native = false): void {
     if (!isCurrent(owner)) {
-      // Native input can identify its own interrupted command even when a
-      // nested call from the host fails with the same exception type.
-      throw new InteractionSuperseded('Interaction installation changed', { cause: hit });
+      if (native) {
+        throw INTERRUPTED_INPUT;
+      }
+      throw new RangeError('Interaction installation changed');
     }
   }
 
@@ -447,7 +473,7 @@ export function createInteractionControllerWithLifetime(
   }
 
   const setup = guardReads();
-  check(afterRead(isPlainObject(options), setup), 'Expected interaction controller options');
+  check(isPlainObject(options, setup), 'Expected interaction controller options');
   const onHoverChange = afterRead(options.onHoverChange, setup);
   const onSelectionChange = afterRead(options.onSelectionChange, setup);
   const onBackgroundClick = afterRead(options.onBackgroundClick, setup);
@@ -523,10 +549,10 @@ export function createInteractionControllerWithLifetime(
   let drainError: unknown;
   const bgPoint: WorldPoint = { u: 0, v: 0, z: 0 };
 
-  function currentTarget(id: string | null, hit?: PickResult | null): InteractionTarget | null {
+  function currentTarget(id: string | null, native: boolean): InteractionTarget | null {
     const owner = generation;
     const target = targetFor(index, id);
-    assertCurrent(owner, hit);
+    assertCurrent(owner, native);
     return target;
   }
 
@@ -661,13 +687,13 @@ export function createInteractionControllerWithLifetime(
       nextSelectionSet,
       knownDelta,
       frame,
-      hit,
+      native,
       refreshHover,
     }: {
       nextSelectionSet?: Set<string> | undefined;
       knownDelta?: SelectionDelta | undefined;
       frame?: PreparedInteraction;
-      hit?: PickResult | null;
+      native?: boolean;
       refreshHover?: boolean;
     } = {},
   ): void {
@@ -729,11 +755,11 @@ export function createInteractionControllerWithLifetime(
     }
 
     // Explicit snapshots may run host getters while resolving bounds or targets.
-    assertCurrent(owner, hit);
+    assertCurrent(owner, native);
     const nextHoveredTarget = frame ? frame.hoverTarget : hoverTargetFor(nextIndex, nextHover);
-    assertCurrent(owner, hit);
+    assertCurrent(owner, native);
     const nextFocusedTarget = frame ? frame.focusTarget : focusTargetFor(nextIndex, nextFocus);
-    assertCurrent(owner, hit);
+    assertCurrent(owner, native);
     check(
       !highlightsChanged || highlightRevision < Number.MAX_SAFE_INTEGER,
       'Interaction highlight revision exhausted',
@@ -780,6 +806,7 @@ export function createInteractionControllerWithLifetime(
   }
 
   function changeSelection(
+    native: boolean,
     id: string | null,
     mode: SelectionMode,
     source: InteractionSource,
@@ -801,7 +828,7 @@ export function createInteractionControllerWithLifetime(
     if (next === previous) {
       return;
     }
-    const target = onSelectionChange === undefined ? null : currentTarget(id, hit);
+    const target = onSelectionChange === undefined ? null : currentTarget(id, native);
     if (!selectionControlled) {
       let knownDelta: SelectionDelta | undefined;
       if (id !== null && mode !== 'replace') {
@@ -811,7 +838,7 @@ export function createInteractionControllerWithLifetime(
       } else if (id === null && previous.length === 1) {
         knownDelta = { id: previous[0]!, added: false };
       }
-      commit(index, next, hoveredId, focusedId, { knownDelta, hit });
+      commit(index, next, hoveredId, focusedId, { knownDelta, native });
     }
     if (onSelectionChange !== undefined) {
       enqueue(
@@ -863,6 +890,7 @@ export function createInteractionControllerWithLifetime(
   }
 
   function changeHover(
+    native: boolean,
     nextId: string | null,
     hit: PickResult | null,
     source: InteractionSource,
@@ -878,7 +906,7 @@ export function createInteractionControllerWithLifetime(
     }
     if (nextId === hoveredId) {
       if (hit && suppressed) {
-        commit(index, selection, nextId, focusedId, { refreshHover: true, hit });
+        commit(index, selection, nextId, focusedId, { refreshHover: true, native });
         drain();
       }
       return;
@@ -887,9 +915,9 @@ export function createInteractionControllerWithLifetime(
     const previous = hoveredTarget;
     let next: InteractionTarget | null;
     if (hoverControlled) {
-      next = onHoverChange === undefined ? null : currentTarget(nextId, hit);
+      next = onHoverChange === undefined ? null : currentTarget(nextId, native);
     } else {
-      commit(index, selection, nextId, focusedId, { hit });
+      commit(index, selection, nextId, focusedId, { native });
       next = hoveredTarget;
     }
     if (onHoverChange !== undefined) {
@@ -905,20 +933,20 @@ export function createInteractionControllerWithLifetime(
     );
   }
 
-  function requireVisibleTarget(id: string): void {
+  function requireVisibleTarget(id: string, native: boolean): void {
     const owner = generation;
     requireTarget(index, id);
-    assertCurrent(owner);
+    assertCurrent(owner, native);
     requirePresented(id);
-    assertCurrent(owner);
+    assertCurrent(owner, native);
   }
 
-  function hitTarget(hit: PickResult, point?: WorldPoint): string | null {
+  function hitTarget(native: boolean, hit: PickResult, point?: WorldPoint): string | null {
     const owner = generation;
     const id = validateHit(index, hit, point);
-    assertCurrent(owner, hit);
+    assertCurrent(owner, native);
     requirePresented(id);
-    assertCurrent(owner, hit);
+    assertCurrent(owner, native);
     return id;
   }
 
@@ -1173,7 +1201,97 @@ export function createInteractionControllerWithLifetime(
     flush: drain,
   };
 
+  function commands(native: boolean): InputCommands {
+    return {
+      getTarget(id) {
+        return currentTarget(id, native);
+      },
+      applyHoverHit(hit, source = 'pointer') {
+        validateSource(source);
+        changeHover(native, hitTarget(native, hit), hit, source);
+      },
+      applyClickHit(hit, mode = 'replace', source = 'pointer') {
+        validateMode(mode);
+        validateSource(source);
+        const point = onBackgroundClick !== undefined ? bgPoint : undefined;
+        const targetId = hitTarget(native, hit, point);
+        if (targetId === null) {
+          const previousSelection = selection;
+          const clearRequested = mode === 'replace' && previousSelection.length > 0;
+          const worldPoint =
+            onBackgroundClick === undefined
+              ? null
+              : Object.freeze({ u: bgPoint.u, v: bgPoint.v, z: bgPoint.z });
+          if (mode === 'replace') {
+            changeSelection(native, null, mode, source, hit);
+          }
+          if (onBackgroundClick !== undefined && worldPoint !== null) {
+            enqueue(
+              onBackgroundClick,
+              { worldPoint, previousSelection, clearRequested, source },
+              true,
+            );
+          }
+        } else {
+          changeSelection(native, targetId, mode, source, hit);
+        }
+        drain();
+      },
+      select(id, mode = 'replace', source = 'programmatic') {
+        const owner = generation;
+        validateMode(mode);
+        validateSource(source);
+        requireTarget(index, id);
+        assertCurrent(owner, native);
+        changeSelection(native, id, mode, source, null);
+        drain();
+      },
+      clearSelection(source = 'programmatic') {
+        validateSource(source);
+        if (initial && !selectionControlled) {
+          initial.selection = EMPTY_SELECTION;
+        }
+        changeSelection(native, null, 'replace', source, null);
+        drain();
+      },
+      setHover(id, source = 'programmatic') {
+        validateSource(source);
+        if (id !== null) {
+          requireVisibleTarget(id, native);
+        } else if (initial && !hoverControlled) {
+          initial.hover = null;
+        }
+        changeHover(native, id, null, source);
+      },
+      setFocus(id, source = 'programmatic') {
+        validateSource(source);
+        if (id !== null) {
+          requireVisibleTarget(id, native);
+        }
+        const changed = id !== focusedId;
+        const explicit = index.view && (id !== null || restoreId !== null || intent.id !== null);
+        if (!changed && !explicit) {
+          return;
+        }
+        if (changed) {
+          const previous = focusedTarget;
+          commit(index, selection, hoveredId, id, { native });
+          if (onFocusChange !== undefined) {
+            enqueue(onFocusChange, { previous, next: focusedTarget, source });
+          }
+        }
+        restoreId = null;
+        if (explicit) {
+          intent = { id, revision: intent.revision + 1 };
+          dirtyInvalidate = true;
+        }
+        drain();
+      },
+    };
+  }
+
   const controller: InteractionController = {
+    ...commands(false),
     get snapshot() {
       const snapshot = index.snapshot;
       check(isResident(snapshot), 'Expected a resident scene snapshot');
@@ -1193,95 +1311,12 @@ export function createInteractionControllerWithLifetime(
     get highlightRevision() {
       return highlightRevision;
     },
-    getTarget(id) {
-      return currentTarget(id);
-    },
     getHighlights() {
       return highlightState.targets;
     },
-    applyHoverHit(hit, source = 'pointer') {
-      validateSource(source);
-      changeHover(hitTarget(hit), hit, source);
-    },
-    applyClickHit(hit, mode = 'replace', source = 'pointer') {
-      validateMode(mode);
-      validateSource(source);
-      const targetId = hitTarget(hit, onBackgroundClick !== undefined ? bgPoint : undefined);
-      if (targetId === null) {
-        const previousSelection = selection;
-        const clearRequested = mode === 'replace' && previousSelection.length > 0;
-        const worldPoint =
-          onBackgroundClick === undefined
-            ? null
-            : Object.freeze({ u: bgPoint.u, v: bgPoint.v, z: bgPoint.z });
-        if (mode === 'replace') {
-          changeSelection(null, mode, source, hit);
-        }
-        if (onBackgroundClick !== undefined && worldPoint !== null) {
-          enqueue(
-            onBackgroundClick,
-            { worldPoint, previousSelection, clearRequested, source },
-            true,
-          );
-        }
-      } else {
-        changeSelection(targetId, mode, source, hit);
-      }
-      drain();
-    },
-    select(id, mode = 'replace', source = 'programmatic') {
-      const owner = generation;
-      validateMode(mode);
-      validateSource(source);
-      requireTarget(index, id);
-      assertCurrent(owner);
-      changeSelection(id, mode, source, null);
-      drain();
-    },
-    clearSelection(source = 'programmatic') {
-      validateSource(source);
-      if (initial && !selectionControlled) {
-        initial.selection = EMPTY_SELECTION;
-      }
-      changeSelection(null, 'replace', source, null);
-      drain();
-    },
-    setHover(id, source = 'programmatic') {
-      validateSource(source);
-      if (id !== null) {
-        requireVisibleTarget(id);
-      } else if (initial && !hoverControlled) {
-        initial.hover = null;
-      }
-      changeHover(id, null, source);
-    },
-    setFocus(id, source = 'programmatic') {
-      validateSource(source);
-      if (id !== null) {
-        requireVisibleTarget(id);
-      }
-      const changed = id !== focusedId;
-      const explicit = index.view && (id !== null || restoreId !== null || intent.id !== null);
-      if (!changed && !explicit) {
-        return;
-      }
-      if (changed) {
-        const previous = focusedTarget;
-        commit(index, selection, hoveredId, id);
-        if (onFocusChange !== undefined) {
-          enqueue(onFocusChange, { previous, next: focusedTarget, source });
-        }
-      }
-      restoreId = null;
-      if (explicit) {
-        intent = { id, revision: intent.revision + 1 };
-        dirtyInvalidate = true;
-      }
-      drain();
-    },
     sync(state) {
       const signal = guardReads();
-      check(afterRead(isPlainObject(state), signal), 'Expected controlled interaction state');
+      check(isPlainObject(state, signal), 'Expected controlled interaction state');
       const token = afterRead(state.installation, signal);
       check(
         installation ? token === installation : token === undefined && isResident(index.snapshot),
@@ -1342,6 +1377,7 @@ export function createInteractionControllerWithLifetime(
   };
   registerControllerIndex(controller, () => index);
   observers.set(controller, {
+    input: commands(true),
     highlights: overlayListeners,
     accessibility: accessibilityListeners,
     hasPresentation,

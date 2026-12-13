@@ -1,8 +1,8 @@
+import { afterRead, type ReadSignal } from '../guards.js';
 import { copyAttributeSteps } from './attributes.js';
 import { decodeEdges, encodeEdges, type GraphEdges } from './edges.js';
 import type { Container, LayoutGraph, LayoutLeaf } from './model.js';
 import {
-  afterRead,
   checkId,
   ReadBudget,
   readPortSteps,
@@ -11,7 +11,6 @@ import {
   visitRows,
   readFootprint,
   verticalExtent,
-  type ReadSignal,
 } from './validation.js';
 
 // A cache miss can reuse its private input columns. Never cache caller-owned graphs.

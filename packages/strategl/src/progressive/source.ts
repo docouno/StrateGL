@@ -1,6 +1,5 @@
-import { check } from '../guards.js';
+import { afterRead, check, type ReadSignal } from '../guards.js';
 import type { LayoutGraph, LayoutOptions } from '../layout/model.js';
-import { afterRead, type ReadSignal } from '../layout/validation.js';
 import type { CompleteDelivery } from './delivery.js';
 
 /** Opaque host keys. Change the corresponding key whenever the authorized input changes. */

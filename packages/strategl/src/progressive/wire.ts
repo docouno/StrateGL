@@ -1,27 +1,80 @@
-import { check } from '../guards.js';
-import { pathSpanColumns } from '../layout/columns.js';
-import type { SummaryCell, SummaryRegion, SummaryHierarchy } from '../layout/summary.js';
-import { encodeCells, decodeCells, type CellTable } from './wire-cells.js';
+import {
+  check,
+  isAttachedArrayBuffer,
+  isTypedArrayWithLength,
+  typedArrayBuffer,
+} from '../guards.js';
 import { copyAttributeSteps } from '../layout/attributes.js';
+import { pathSpanColumns } from '../layout/columns.js';
 import type { Container, LayoutGraph, Node } from '../layout/model.js';
-import type { PackedLandmark, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
-import { ReadBudget, readPortSteps } from '../layout/validation.js';
+import type {
+  PackedFragment,
+  PackedLandmark,
+  PackedNode,
+  SceneSnapshot,
+} from '../layout/snapshot.js';
+import type {
+  SummaryCell,
+  SummaryRegion,
+  SummaryHierarchy,
+  SummaryPeak,
+} from '../layout/summary.js';
+import { ReadBudget, readPortSteps, readRow } from '../layout/validation.js';
 import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './delivery.js';
 import type { GraphObjects } from './heights.js';
+import { encodeCells, decodeCells, type CellTable } from './wire-cells.js';
 
-interface WireOverview extends Omit<OverviewDelivery, 'root' | 'peak'> {
-  readonly root: Omit<SummaryRegion, 'cells'> & { cells: CellTable };
+type WirePeak = Omit<SummaryPeak, 'id' | 'containerId' | 'fragmentId' | 'landmarkKind'>;
+type WireFragment = Pick<PackedFragment, 'u' | 'v' | 'spanU' | 'spanV' | 'bounds'>;
+
+interface WireRegion extends Omit<SummaryRegion, 'id' | 'fragment' | 'peak' | 'cells'> {
+  readonly peak: WirePeak | null;
 }
 
-interface WireRegion extends Omit<SummaryRegion, 'cells'> {
-  readonly cells: readonly number[];
+interface WireOverview extends Omit<OverviewDelivery, 'root' | 'peak'> {
+  readonly root: WireRegion & { fragment: WireFragment; cells: CellTable };
 }
 
 interface WireComplete extends Omit<CompleteDelivery, 'snapshot' | 'model'> {
-  readonly snapshot: Omit<SceneSnapshot, keyof LayoutGraph | 'edgeSpans'>;
-  readonly model: Omit<SummaryHierarchy, 'regions'> & { regions: WireRegion[]; cells: CellTable };
+  readonly snapshot: Omit<SceneSnapshot, keyof LayoutGraph | 'edgeSpans' | 'fragments'> & {
+    fragments: { owners: Uint32Array<ArrayBuffer>; rows: WireFragment[] };
+  };
+  readonly model: Omit<SummaryHierarchy, 'regions'> & {
+    regions: (WireRegion & { cells: readonly number[] })[];
+    cells: CellTable;
+  };
 }
 export type WireDelivery = WireOverview | WireComplete;
+
+/** Each ancestor can promote the same leaf. Preserve shared records in both directions. */
+function sharedPeaks<T extends object, U extends object>(convert: (peak: T) => U) {
+  const values = new Map<T, U>();
+  return (peak: T | null) => {
+    if (peak === null) {
+      return null;
+    }
+    let value = values.get(peak);
+    if (!value) {
+      value = convert(peak);
+      values.set(peak, value);
+    }
+    return value;
+  };
+}
+
+function encodePeak(peak: SummaryPeak): WirePeak {
+  const { address, fragmentIndex, rank, u, v, spanU, spanV, heightEnvelope, height } = peak;
+  return { address, fragmentIndex, rank, u, v, spanU, spanV, heightEnvelope, height };
+}
+
+function encodeFragment({ u, v, spanU, spanV, bounds }: PackedFragment): WireFragment {
+  return { u, v, spanU, spanV, bounds };
+}
+
+function encodeRegion({ id, fragment, ...region }: SummaryRegion) {
+  check(id === fragment.logicalContainerId, 'Invalid summary owner');
+  return region;
+}
 
 /** Only geometry, summaries and indices travel back. Each table uses source
  * ranks, so the receiver already has its authorized copy of the input. */
@@ -30,7 +83,12 @@ export function toWire(delivery: GraphDelivery): WireDelivery {
     const { phase, root, overviewIndex, members, coverageChecksum } = delivery;
     return {
       phase,
-      root: { ...root, cells: encodeCells(root.cells) },
+      root: {
+        ...encodeRegion(root),
+        fragment: encodeFragment(root.fragment),
+        peak: root.peak && encodePeak(root.peak),
+        cells: encodeCells(root.cells),
+      },
       overviewIndex,
       members,
       coverageChecksum,
@@ -38,10 +96,22 @@ export function toWire(delivery: GraphDelivery): WireDelivery {
   }
   const { schemaVersion, geometryRevision, origin, fragments, chunks, corridorIds, corridorSpans } =
     delivery.snapshot;
+  // Placement order can differ from container source order.
+  const ranks = new Map<string, number>();
+  delivery.snapshot.containers.forEach(({ id }, i) => ranks.set(id, i));
+  const owners = new Uint32Array(fragments.length);
+  const rows = fragments.map((fragment, i) => {
+    const rank = ranks.get(fragment.logicalContainerId);
+    check(rank !== undefined, 'Unknown fragment owner');
+    owners[i] = rank;
+    return encodeFragment(fragment);
+  });
   const cells: SummaryCell[] = [];
   const ids = new Map<SummaryCell, number>();
+  const peak = sharedPeaks(encodePeak);
   const regions = delivery.model.regions.map((region) => ({
-    ...region,
+    ...encodeRegion(region),
+    peak: peak(region.peak),
     cells: region.cells.map((cell) => {
       let id = ids.get(cell);
       if (id === undefined) {
@@ -58,7 +128,7 @@ export function toWire(delivery: GraphDelivery): WireDelivery {
       schemaVersion,
       geometryRevision,
       origin,
-      fragments,
+      fragments: { owners, rows },
       chunks,
       corridorIds,
       corridorSpans,
@@ -67,19 +137,78 @@ export function toWire(delivery: GraphDelivery): WireDelivery {
   };
 }
 
+function isRank(index: number, size: number): boolean {
+  return Number.isSafeInteger(index) && index >= 0 && index < size;
+}
+
+function peakRecord({ nodes, landmarks }: GraphObjects, rank: number) {
+  check(isRank(rank, nodes.length + landmarks.length), 'Invalid summary peak rank');
+  const mark = rank < nodes.length ? undefined : landmarks[rank - nodes.length];
+  return { row: mark ?? nodes[rank]!, mark };
+}
+
+function decodePeak(
+  input: GraphObjects,
+  peak: WirePeak,
+  fragments?: PackedFragment[],
+): SummaryPeak {
+  const { rank, fragmentIndex } = peak;
+  check(
+    isRank(fragmentIndex, input.containers.length) &&
+      !('id' in peak || 'containerId' in peak || 'fragmentId' in peak || 'landmarkKind' in peak),
+    'Invalid summary peak reference',
+  );
+  const { row, mark } = peakRecord(input, rank);
+  const { id, containerId } = row;
+  // The overview can promote a hidden child before its fragment arrives.
+  const owner = fragments?.[fragmentIndex];
+  check(!owner || owner.logicalContainerId === containerId, 'Invalid peak owner');
+  return {
+    ...peak,
+    id,
+    containerId,
+    fragmentId: owner?.fragmentId ?? 'p:' + containerId,
+    ...(mark ? { landmarkKind: mark.kind } : {}),
+  };
+}
+
+function decodeFragment(
+  row: WireFragment,
+  { id, parentId, ports = [] }: LayoutGraph['containers'][number],
+): PackedFragment {
+  check(
+    !(
+      'ports' in row ||
+      'role' in row ||
+      'fragmentId' in row ||
+      'logicalContainerId' in row ||
+      'spatialHostId' in row
+    ),
+    'Unexpected fragment record',
+  );
+  return {
+    fragmentId: 'p:' + id,
+    logicalContainerId: id,
+    role: 'primary',
+    spatialHostId: parentId ?? id,
+    u: row.u,
+    v: row.v,
+    spanU: row.spanU,
+    spanV: row.spanV,
+    ports,
+    bounds: row.bounds,
+  };
+}
+
 /** Both execution paths publish a private copy while placement still uses
  * the input. Check the rank before dereferencing a worker's summary. */
 export function* copyPeak(
-  { nodes, landmarks }: GraphObjects,
+  input: GraphObjects,
   rank: number,
+  budget: ReadBudget = new ReadBudget(),
 ): Generator<void, PackedNode | PackedLandmark> {
-  check(
-    Number.isSafeInteger(rank) && rank >= 0 && rank < nodes.length + landmarks.length,
-    'Invalid overview peak rank',
-  );
-  const mark = rank < nodes.length ? undefined : landmarks[rank - nodes.length];
-  const { id, containerId, ports, attributes } = mark ?? nodes[rank]!;
-  const budget = new ReadBudget();
+  const { row, mark } = peakRecord(input, rank);
+  const { id, containerId, ports, attributes } = row;
   return {
     id,
     containerId,
@@ -106,36 +235,80 @@ export function* fromWire(
   delivery: WireDelivery,
   input: LayoutGraph,
 ): Generator<void, GraphDelivery> {
+  const budget = new ReadBudget();
   if (delivery.phase === 'overview') {
-    check(!('peak' in delivery), 'Unexpected overview record');
     const { root } = delivery;
-    const cells = yield* decodeCells(root.cells);
-    const peak = root.peak ? yield* copyPeak(input, root.peak.rank) : null;
-    return { ...delivery, root: { ...root, cells }, peak };
+    check(!('peak' in delivery || 'id' in root), 'Unexpected overview record');
+    for (const owner of input.containers) {
+      if (budget.spent()) {
+        yield;
+      }
+      if (owner.parentId === null) {
+        const { id, ports } = owner;
+        const fragment = decodeFragment(root.fragment, {
+          id,
+          parentId: null,
+          ports: ports ? yield* readPortSteps(ports, id, budget) : [],
+        });
+        const cells = yield* decodeCells(root.cells);
+        const summary = root.peak === null ? null : decodePeak(input, root.peak);
+        const peak = summary ? yield* copyPeak(input, summary.rank, budget) : null;
+        return { ...delivery, root: { ...root, id, fragment, cells, peak: summary }, peak };
+      }
+    }
+    throw new RangeError('Missing overview root');
+  }
+  const { owners, rows } = delivery.snapshot.fragments;
+  const count = input.containers.length;
+  check(
+    Array.isArray(rows) &&
+      rows.length === count &&
+      isTypedArrayWithLength(owners, 'Uint32Array', count) &&
+      isAttachedArrayBuffer(typedArrayBuffer(owners)),
+    'Invalid fragment table',
+  );
+  const fragments: PackedFragment[] = [];
+  for (let i = 0; i < count; i++) {
+    if (budget.spent()) {
+      yield;
+    }
+    const rank = owners[i]!;
+    check(rank < count, 'Invalid fragment owner rank');
+    fragments.push(decodeFragment(readRow(rows, i, 'fragments'), input.containers[rank]!));
   }
   const { root, regionByRank, regionByFragment } = delivery.model;
+  check(Array.isArray(delivery.model.regions), 'Invalid summary table');
   const cells = yield* decodeCells(delivery.model.cells);
-  const budget = new ReadBudget();
   const regions: SummaryRegion[] = [];
+  const peak = sharedPeaks((value: WirePeak) => decodePeak(input, value, fragments));
   for (const region of delivery.model.regions) {
     if (regions.length && !(regions.length % 256)) {
       yield;
     }
+    const { fragmentIndex } = region;
+    check(
+      isRank(fragmentIndex, count) && !('id' in region || 'fragment' in region),
+      'Invalid summary fragment reference',
+    );
+    const fragment = fragments[fragmentIndex]!;
     check(Array.isArray(region.cells), 'Invalid summary cell ranks');
     const ranks: readonly number[] = region.cells;
-    const references = new Array<SummaryCell>(ranks.length);
+    const references: SummaryCell[] = [];
     for (let i = 0; i < ranks.length; i++) {
       if (budget.spent()) {
         yield;
       }
       const index = ranks[i]!;
-      check(
-        Number.isSafeInteger(index) && index >= 0 && index < cells.length,
-        'Invalid summary cell rank',
-      );
+      check(isRank(index, cells.length), 'Invalid summary cell rank');
       references[i] = cells[index]!;
     }
-    regions.push({ ...region, cells: references });
+    regions.push({
+      ...region,
+      id: fragment.logicalContainerId,
+      fragment,
+      peak: peak(region.peak),
+      cells: references,
+    });
   }
   const model = { root, regionByRank, regionByFragment, regions };
   const containers: Container[] = [];
@@ -162,6 +335,13 @@ export function* fromWire(
   return {
     ...delivery,
     model,
-    snapshot: { ...delivery.snapshot, containers, nodes, landmarks, ...edgeTables(input.edges) },
+    snapshot: {
+      ...delivery.snapshot,
+      fragments,
+      containers,
+      nodes,
+      landmarks,
+      ...edgeTables(input.edges),
+    },
   };
 }

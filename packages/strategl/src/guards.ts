@@ -4,15 +4,29 @@ export function check(condition: boolean, message: string): asserts condition {
   }
 }
 
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
+/** A getter on borrowed data may cancel the operation synchronously. */
+export interface ReadSignal {
+  throwIfAborted(): void;
+}
+
+/** A getter can revoke the graph before the next field is touched. */
+export function afterRead<T>(value: T, signal?: ReadSignal): T {
+  signal?.throwIfAborted();
+  return value;
+}
+
+export function isPlainObject(
+  value: unknown,
+  signal?: ReadSignal,
+): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null) {
     return false;
   }
-  const proto: unknown = Object.getPrototypeOf(value);
+  const proto: unknown = afterRead(Object.getPrototypeOf(value), signal);
   return (
     proto === Object.prototype ||
     proto === null ||
-    Object.prototype.toString.call(value) === '[object Object]'
+    afterRead(Object.prototype.toString.call(value), signal) === '[object Object]'
   );
 }
 

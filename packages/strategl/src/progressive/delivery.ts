@@ -21,8 +21,7 @@ import {
 } from '../layout/summary.js';
 import { cellStats, createGrid, support } from '../layout/summary-grid.js';
 import { Prisms } from '../world/prisms.js';
-import type { WorldPack } from '../world/types.js';
-import { measureHeights, objectAt, type Heights } from './heights.js';
+import { measureHeights, objectAt, type Heights, type HeightSource } from './heights.js';
 import { coverageChecksum } from './validate-grid.js';
 import { copyPeak } from './wire.js';
 
@@ -199,9 +198,9 @@ function* prepareOverview(
 export function* produceGraph(
   input: GraphInput,
   layout: LayoutOptions,
-  pack: WorldPack = Prisms,
+  source: HeightSource = Prisms,
 ): Generator<void | GraphDelivery, void> {
-  const heights = yield* measureHeights(input, pack);
+  const heights = yield* measureHeights(input, source);
   const plan = yield* planLayout(input, layout, heights.peakRank);
   const overview = yield* prepareOverview(input, plan, heights);
   yield overview;

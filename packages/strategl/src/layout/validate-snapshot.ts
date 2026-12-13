@@ -27,7 +27,6 @@ import { drain } from './steps.js';
 import {
   checkId,
   checkPort,
-  indexPortSteps,
   isDistinctSpan,
   portNameSteps,
   ReadBudget,
@@ -316,6 +315,9 @@ interface PathCoverage {
 interface GroundCoverage {
   readonly u: AxisRange;
   readonly v: AxisRange;
+  readonly maxPortU: number;
+  readonly maxPortV: number;
+  readonly maxPortZ: number;
   nextU: number;
   nextV: number;
 }
@@ -470,6 +472,16 @@ function validateGround(
         bounds[boundsOffset + 2] === 0,
       'Invalid snapshot ground rectangle coverage',
     );
+    // The first ground cell owns every fragment port, including ones on
+    // distant faces. Its ground already covers the three lower bounds.
+    if (cell.u === expected.u.first && cell.v === expected.v.first) {
+      check(
+        expected.maxPortU <= bounds[boundsOffset + 3]! &&
+          expected.maxPortV <= bounds[boundsOffset + 4]! &&
+          expected.maxPortZ <= bounds[boundsOffset + 5]!,
+        'Invalid snapshot fragment port coverage',
+      );
+    }
     if (expected.nextV < expected.v.last) {
       expected.nextV++;
     } else {
@@ -594,12 +606,28 @@ export function* validateSnapshotSteps(
     const maxU = f64AddUp(u, spanU);
     const maxV = f64AddUp(v, spanV);
     const ports = (raw as unknown as SpatialFragment).ports;
+    let maxPortU = u;
+    let maxPortV = v;
+    let maxPortZ = 0;
     if (ports !== undefined) {
-      yield* indexPortSteps(ports, spanU, spanV, id, budget);
+      yield* portNameSteps(ports, id, budget, ({ side, u: du, v: dv, z }, portId) => {
+        checkPort({ id: portId, side, u: du, v: dv, z }, spanU, spanV, id);
+        maxPortU = Math.max(maxPortU, u + du);
+        maxPortV = Math.max(maxPortV, v + dv);
+        maxPortZ = Math.max(maxPortZ, z);
+      });
     }
     const rangeU = groundAxisRange(gridU, u, u + spanU);
     const rangeV = groundAxisRange(gridV, v, v + spanV);
-    groundCoverage.push({ u: rangeU, v: rangeV, nextU: rangeU.first, nextV: rangeV.first });
+    groundCoverage.push({
+      u: rangeU,
+      v: rangeV,
+      maxPortU,
+      maxPortV,
+      maxPortZ,
+      nextU: rangeU.first,
+      nextV: rangeV.first,
+    });
     primaryFragments[logicalSlot] = i;
     fragmentLogicalSlots[i] = logicalSlot;
     hostSlotsByContainer[logicalSlot] = hostSlot;

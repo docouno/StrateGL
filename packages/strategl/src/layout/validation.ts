@@ -1,3 +1,4 @@
+import { afterRead, type ReadSignal } from '../guards.js';
 import { drain } from './steps.js';
 import { finite } from '../finite.js';
 import { copyAttributeSteps } from './attributes.js';
@@ -34,17 +35,6 @@ export function forEachRow<T>(
   visit: (row: T, index: number) => void | Generator<void>,
 ): void {
   drain(visitRows(table, name, visit));
-}
-
-/** A getter on an input row may cancel the operation synchronously. */
-export interface ReadSignal {
-  throwIfAborted(): void;
-}
-
-/** A getter can revoke the graph before the next field is touched. */
-export function afterRead<T>(value: T, signal?: ReadSignal): T {
-  signal?.throwIfAborted();
-  return value;
 }
 
 /** Nested fields and port tables spend the same slice as their owning rows. */
@@ -165,7 +155,7 @@ export function* portNameSteps(
   ports: readonly Port[] | undefined,
   owner: string,
   budget: ReadBudget,
-  validate?: (port: Port) => void,
+  validate?: (port: Port, id: string) => void,
 ): Generator<void, Map<string, Port>> {
   const byId = new Map<string, Port>();
   if (ports === undefined) {
@@ -185,7 +175,7 @@ export function* portNameSteps(
     if (byId.has(id)) {
       throw new Error(`Duplicate port ${owner}/${id}`);
     }
-    validate?.(port);
+    validate?.(port, id);
     byId.set(id, port);
   }
   return byId;

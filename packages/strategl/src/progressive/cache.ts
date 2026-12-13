@@ -1,12 +1,13 @@
 import {
+  afterRead,
   check,
   isAttachedArrayBuffer,
   isPlainObject,
   typedArrayBuffer,
   typedArrayLength,
+  type ReadSignal,
 } from '../guards.js';
 import { drain } from '../layout/steps.js';
-import { afterRead, type ReadSignal } from '../layout/validation.js';
 import type { WorldPack } from '../world/types.js';
 import type { CompleteDelivery } from './delivery.js';
 import {
@@ -208,8 +209,7 @@ function* copyDelivery(
       copies.set(value, view);
       return view;
     }
-    const record = !(value instanceof ArrayBuffer) && isPlainObject(value);
-    signal.throwIfAborted();
+    const record = !afterRead(value instanceof ArrayBuffer, signal) && isPlainObject(value, signal);
     if (!record) {
       check(isAttachedArrayBuffer(value), 'Invalid graph cache buffer');
       const source = new Uint8Array(value);

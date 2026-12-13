@@ -1,3 +1,4 @@
+import { afterRead, type ReadSignal } from '../guards.js';
 import { decodeEdges } from './edges.js';
 import { readGraph, prepareGraph, type Box, type GraphInput } from './graph.js';
 import { groundAxisRange } from './grid.js';
@@ -23,7 +24,7 @@ import {
   type SlotGroup,
 } from './weighted-order.js';
 import { measure, safeInteger, SLOT_PITCH } from './shelves.js';
-import { afterRead, checkPort, ReadBudget, uint32, type ReadSignal } from './validation.js';
+import { checkPort, ReadBudget, uint32 } from './validation.js';
 
 /** Read inherited options and getters exactly once before validating or cloning. */
 export function captureLayout(

@@ -1,5 +1,5 @@
-import { isTypedArray, typedArrayLength } from '../guards.js';
-import { afterRead, tableSize, type ReadSignal } from '../layout/validation.js';
+import { afterRead, isTypedArray, typedArrayLength, type ReadSignal } from '../guards.js';
+import { tableSize } from '../layout/validation.js';
 import type { SrgbColor } from '../render/backend.js';
 import type { AssemblyVariant, AssemblyVariantRef, WorldPack, WorldPalette } from './types.js';
 import { check, isPlainObject } from './validate.js';
@@ -13,7 +13,7 @@ type Readers<T> = { [K in keyof T]-?: Capture<NonNullable<T[K]>> };
 function fields<T extends object>(readers: Readers<NoInfer<T>>): Capture<T> {
   const keys = Object.keys(readers) as (keyof T)[];
   return (source, signal) => {
-    check(afterRead(isPlainObject(source), signal), 'Expected a WorldPack object');
+    check(isPlainObject(source, signal), 'Expected a WorldPack object');
     const result = {} as T;
     for (const key of keys) {
       if (!afterRead(Object.hasOwn(source, key), signal)) {
@@ -119,7 +119,7 @@ const declaration = fields<WorldPack>({
   landmarkFallback: reference,
   landmarks(source, signal) {
     // Only the landmark dictionary uses enumerable keys in the compiler.
-    check(afterRead(isPlainObject(source), signal), 'Invalid landmarks map');
+    check(isPlainObject(source, signal), 'Invalid landmarks map');
     const entries: [string, AssemblyVariantRef][] = [];
     for (const kind of afterRead(Object.getOwnPropertyNames(source), signal)) {
       if (afterRead(Object.prototype.propertyIsEnumerable.call(source, kind), signal)) {

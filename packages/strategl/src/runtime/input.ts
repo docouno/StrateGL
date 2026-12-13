@@ -1,4 +1,4 @@
-import { InteractionSuperseded, type InteractionController } from '../interaction/controller.js';
+import { dispatchInput, type InteractionController } from '../interaction/controller.js';
 import type { PickResult } from '../interaction/pick.js';
 import { getControllerTargetIndex, isResident } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
@@ -143,35 +143,18 @@ export function attachRuntimeInput(
     return proposed !== id || (!controller.hoverControlled && controller.hoveredId !== id);
   }
 
-  function applyHit(hit: PickResult, click?: 'toggle' | 'replace'): void {
-    const owner = generation;
-    try {
-      if (click) {
-        controller.applyClickHit(hit, click);
-      } else {
-        controller.applyHoverHit(hit);
-      }
-    } catch (error) {
-      // Only the native command for this particular pick can be abandoned.
-      if (
-        owner === generation ||
-        !(error instanceof InteractionSuperseded && error.cause === hit)
-      ) {
-        throw error;
-      }
-    }
-  }
-
   function publishHover(hit: PickResult | null): void {
     const id = targetId(hit);
     if (!needsHover(id)) {
       return;
     }
-    if (hit === null) {
-      controller.setHover(null, 'pointer');
-    } else {
-      applyHit(hit);
-    }
+    dispatchInput(controller, (input) => {
+      if (hit === null) {
+        input.setHover(null, 'pointer');
+      } else {
+        input.applyHoverHit(hit);
+      }
+    });
   }
 
   function refreshHover(): void {
@@ -264,7 +247,9 @@ export function attachRuntimeInput(
             continue;
           }
           try {
-            applyHit(hit, toggle ? 'toggle' : 'replace');
+            dispatchInput(controller, (input) =>
+              input.applyClickHit(hit, toggle ? 'toggle' : 'replace'),
+            );
           } catch (error) {
             if (!failed) {
               failed = true;

@@ -1,10 +1,9 @@
-import { check, isAttachedArrayBuffer } from './guards.js';
+import { afterRead, check, isAttachedArrayBuffer } from './guards.js';
 import { decodeEdges } from './layout/edges.js';
 import { readGraph, type GraphInput } from './layout/graph.js';
 import { captureLayout } from './layout/layout-graph.js';
 import type { LayoutGraph, LayoutOptions } from './layout/model.js';
 import type { ValidatedTargetData } from './layout/validate-snapshot.js';
-import { afterRead } from './layout/validation.js';
 import { listenForAbort, stopWork } from './progressive/abort.js';
 import {
   produceGraph,
@@ -13,6 +12,7 @@ import {
   type GraphDelivery,
   type OverviewDelivery,
 } from './progressive/delivery.js';
+import { heightResolver } from './progressive/heights.js';
 import {
   copyVersion,
   sameVersion,
@@ -24,6 +24,7 @@ import { edgeTables, fromWire, type WireDelivery } from './progressive/wire.js';
 import { encodeInput, type GraphColumns } from './worker/input.js';
 import { PROTOCOL, inputTransfers, type Job, type Response } from './worker/protocol.js';
 import { captureWorldPack } from './world/capture.js';
+import type { SilhouetteResolver } from './world/compile.js';
 import { Prisms } from './world/prisms.js';
 import type { WorldPack } from './world/types.js';
 
@@ -81,14 +82,17 @@ export function createWorkerTransport(
   let started = false;
   const controller = new AbortController();
   function dispose(): void {
+    workerFactory = undefined;
     stopWork(controller);
   }
   return {
     run(request) {
       check(!started && !controller.signal.aborted, 'Layout transport is closed');
       started = true;
+      const factory = workerFactory;
+      workerFactory = undefined;
       runTransport(request, {
-        workerFactory,
+        workerFactory: factory,
         controller,
         get cancellation() {
           return listenForAbort(request.signal, dispose, controller.signal)?.signal;
@@ -115,6 +119,7 @@ export function runTransport(
     readonly cancellation: AbortSignal | undefined;
     readonly workerFactory: GraphSource['workerFactory'];
     readonly worldPack: WorldPack;
+    readonly silhouette?: SilhouetteResolver;
     readonly onComplete: (result: CompleteDelivery, targets: ValidatedTargetData) => void;
   },
 ): void {
@@ -123,6 +128,7 @@ export function runTransport(
   let cancellation: AbortSignal | undefined;
   let workerFactory: GraphSource['workerFactory'];
   let worldPack: WorldPack;
+  let silhouette: SilhouetteResolver;
   let targets: ValidatedTargetData | undefined;
   let input: GraphInput;
   let layout: LayoutOptions;
@@ -243,7 +249,7 @@ export function runTransport(
     function* read(): Generator<void, GraphDelivery> {
       const graph = yield* source(delivery.phase);
       const result = yield* fromWire(delivery, graph);
-      targets = yield* validateDelivery(result, graph, layout, worldPack, overview);
+      targets = yield* validateDelivery(result, graph, layout, silhouette, overview);
       return result;
     }
     runSteps(read(), accept, fail, signal);
@@ -342,7 +348,7 @@ export function runTransport(
     // As in the worker, placement only consumes ranks and weights. Reuse
     // the receiver's checked edge records once detail becomes available.
     const { from, to, weights } = input.edges;
-    const steps = produceGraph({ ...input, edges: { from, to, weights } }, layout, worldPack);
+    const steps = produceGraph({ ...input, edges: { from, to, weights } }, layout, silhouette);
     function* next(): Generator<void, GraphDelivery> {
       for (;;) {
         const { done, value } = steps.next();
@@ -358,7 +364,7 @@ export function runTransport(
               snapshot: { ...value.snapshot, ...edgeTables(graph.edges) },
             };
           }
-          targets = yield* validateDelivery(delivery, graph, layout, worldPack, overview);
+          targets = yield* validateDelivery(delivery, graph, layout, silhouette, overview);
           return delivery;
         }
         yield;
@@ -437,6 +443,7 @@ export function runTransport(
 
   function* prepare(): Generator<void, GraphColumns | undefined> {
     input = yield* readGraph(request.input, signal);
+    silhouette = owner.silhouette ?? heightResolver(worldPack);
     return worker ? yield* encodeInput(input, worldPack) : undefined;
   }
 

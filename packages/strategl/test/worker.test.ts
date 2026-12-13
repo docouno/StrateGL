@@ -10,6 +10,7 @@ import { captureGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
 import { listenForAbort } from '../src/progressive/abort.js';
 import { produceGraph, type GraphDelivery } from '../src/progressive/delivery.js';
+import { heightResolver } from '../src/progressive/heights.js';
 import { runSteps } from '../src/progressive/steps.js';
 import { toWire } from '../src/progressive/wire.js';
 import { createWorkerTransport, installLayoutWorker, type WorkerRun } from '../src/worker.js';
@@ -223,7 +224,8 @@ it('transfers container ports and restores node and landmark ports from their ra
   const job = await channel.sent.promise;
   expect(channel.detached).toHaveLength(transferList(job.input).length);
   expect(channel.detached.some(isAttachedArrayBuffer)).toBe(false);
-  expect(job.input.ports?.ids).toEqual(['exit', 'exit', 'high']);
+  expect(job.input.names).toEqual(['test', 'exit', 'high']);
+  expect(job.input.ports?.ids).toEqual(new Uint32Array([1, 1, 2]));
   expect(job.input.ports?.owners).toEqual(new Uint32Array([4, 7, 7]));
   const decoded = decodeInput(job.input, job.worldPack);
   expect(decoded.nodes[0]).not.toHaveProperty('ports');
@@ -939,18 +941,22 @@ it('cancels a loading opening even if a host listener suppresses the abort event
   const channel = new Channel();
   const receive = vi.fn();
   const opening = new Opening(
-    vi.fn(),
     { input, version, signal: host.signal, workerFactory: channel.factory },
-    Prisms,
-    ({ stage }) => {
-      events.push(stage);
-      if (stage === 'loading') {
-        host.abort();
-      }
+    {
+      pack: Prisms,
+      silhouette: heightResolver(Prisms),
+      assertCurrent: vi.fn(),
+      prepare: vi.fn(),
+      state: ({ stage }) => {
+        events.push(stage);
+        if (stage === 'loading') {
+          host.abort();
+        }
+      },
+      receive,
+      discard: vi.fn(),
+      mutate: (update) => update(),
     },
-    receive,
-    vi.fn(),
-    vi.fn(),
   );
   opening.start();
   channel.emit();
@@ -1001,13 +1007,17 @@ it.each(['startup', 'sent'])(
     const stages: string[] = [];
     const receive = vi.fn();
     const opening = new Opening(
-      vi.fn(),
       { input, version, signal: host.signal, workerFactory: mounted.factory },
-      Prisms,
-      (state) => stages.push(state.stage),
-      receive,
-      vi.fn(),
-      vi.fn(),
+      {
+        pack: Prisms,
+        silhouette: heightResolver(Prisms),
+        assertCurrent: vi.fn(),
+        prepare: vi.fn(),
+        state: (state) => stages.push(state.stage),
+        receive,
+        discard: vi.fn(),
+        mutate: (update) => update(),
+      },
     );
     opening.start();
     if (stage === 'sent') {

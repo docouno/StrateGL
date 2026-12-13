@@ -4,7 +4,7 @@ import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
 import {
   acceptsKeyboardInput,
   awaitingFocus,
-  InteractionSuperseded,
+  dispatchInput,
   subscribeAccessibility,
   type InteractionController,
   type InteractionTarget,
@@ -407,7 +407,7 @@ export function attachControllerAccessibility(
     unsubscribe = unsub;
     refresh(false);
     surface.addEventListener('keydown', resetKeyIntent, { ...listenerOptions, capture: true });
-    surface.addEventListener('keydown', dispatchKey, listenerOptions);
+    surface.addEventListener('keydown', keydown, listenerOptions);
     surface.addEventListener('blur', resetIntent, listenerOptions);
     surface.addEventListener('pointerdown', resetIntent, { ...listenerOptions, capture: true });
   } catch (error) {
@@ -486,14 +486,7 @@ export function attachControllerAccessibility(
   }
 
   function readTarget(targetId: string): InteractionTarget | null {
-    try {
-      return controller.getTarget(targetId);
-    } catch (error) {
-      if (error instanceof InteractionSuperseded) {
-        return null;
-      }
-      throw error;
-    }
+    return dispatchInput(controller, (input) => input.getTarget(targetId));
   }
 
   function resolveTargetInfo(
@@ -876,18 +869,6 @@ export function attachControllerAccessibility(
     }
   }
 
-  function dispatchKey(event: KeyboardEvent): void {
-    try {
-      keydown(event);
-    } catch (error) {
-      // The final controller commit can itself read a borrowed record.
-      // Ignore only a superseded command, never ordinary callback failures.
-      if (!(error instanceof InteractionSuperseded)) {
-        throw error;
-      }
-    }
-  }
-
   function keydown(event: KeyboardEvent): void {
     const owner = getControllerTargetIndex(controller);
     const shown = owner?.view;
@@ -921,7 +902,7 @@ export function attachControllerAccessibility(
           publishLive(message);
         }
       } else {
-        controller.setFocus(next, 'keyboard');
+        dispatchInput(controller, (input) => input.setFocus(next, 'keyboard'));
       }
     }
 
@@ -973,12 +954,14 @@ export function attachControllerAccessibility(
             } else if (isSelected) {
               pending = { kind: 'toggle-off', targetId: currentFocus };
             }
-            try {
-              controller.select(currentFocus, toggle ? 'toggle' : 'replace', 'keyboard');
-            } catch (error) {
-              resetIntent();
-              throw error;
-            }
+            dispatchInput(controller, (input) => {
+              try {
+                input.select(currentFocus, toggle ? 'toggle' : 'replace', 'keyboard');
+              } catch (error) {
+                resetIntent();
+                throw error;
+              }
+            });
           }
         }
         break;
@@ -988,9 +971,9 @@ export function attachControllerAccessibility(
           event.preventDefault();
           if (!repeat && current()) {
             if (clearFocus) {
-              controller.setFocus(null, 'keyboard');
+              dispatchInput(controller, (input) => input.setFocus(null, 'keyboard'));
             } else {
-              controller.clearSelection('keyboard');
+              dispatchInput(controller, (input) => input.clearSelection('keyboard'));
             }
           }
         }

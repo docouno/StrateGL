@@ -1,4 +1,4 @@
-import { check } from '../guards.js';
+import { afterRead, check, type ReadSignal } from '../guards.js';
 import {
   attachControllerAccessibility,
   type AccessibilityHandle,
@@ -27,7 +27,7 @@ import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
-import { afterRead, readRow, type ReadSignal } from '../layout/validation.js';
+import { readRow } from '../layout/validation.js';
 import type { RenderBackendState, RenderFrame } from '../render/backend.js';
 import {
   createOwnedWebGL2Backend,
@@ -46,7 +46,7 @@ import { queryFrustumChunks } from '../viewport/frustum.js';
 import { nonnegative, readBounds, type ScreenPoint, type ViewMode } from '../viewport/geometry.js';
 import type { Surface } from '../viewport/surface-events.js';
 import { captureWorldPack } from '../world/capture.js';
-import { compileWorldPack } from '../world/compile.js';
+import { compileWorldPack, getFastSilhouetteResolver } from '../world/compile.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import { Prisms } from '../world/prisms.js';
 import type {
@@ -58,7 +58,7 @@ import type {
 } from '../world/types.js';
 import { worldPalette } from './appearance.js';
 import { strokeMarginCss } from './ground.js';
-import { createHighlights } from './highlights.js';
+import { createHighlights, RETIRED_HIGHLIGHTS } from './highlights.js';
 import { attachRuntimeInput } from './input.js';
 import { observeRuntimeSurface } from './surface-size.js';
 import { SCENE_BOX } from './instances.js';
@@ -237,14 +237,33 @@ function readGraphOptions(
     return;
   }
   const { accents } = settings;
-  for (const pair of colors) {
+  // A custom map may release the input between iterator steps, even in
+  // the getter for "done". Check ownership before requesting the value.
+  const entries = afterRead(colors[Symbol.iterator], guard).call(colors);
+  try {
     guard.throwIfAborted();
-    const id = afterRead(pair[0], guard);
-    const color = afterRead(pair[1], guard);
-    check(typeof color === 'string', 'Invalid container accent');
-    accents.set(id, color);
+    const next = afterRead(entries.next.bind(entries), guard);
+    for (;;) {
+      const step = afterRead(next(), guard);
+      const { done } = step;
+      guard.throwIfAborted();
+      if (done) {
+        break;
+      }
+      const pair = afterRead(step.value, guard);
+      const id = afterRead(pair[0], guard);
+      const color = afterRead(pair[1], guard);
+      check(typeof color === 'string', 'Invalid container accent');
+      accents.set(id, color);
+    }
+  } catch (error) {
+    try {
+      entries.return?.();
+    } catch {
+      // IteratorClose preserves the original error.
+    }
+    throw error;
   }
-  guard.throwIfAborted();
   if (accents.size) {
     const missing = new Set(accents.keys());
     const containers = afterRead(input.containers, guard);
@@ -329,6 +348,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let directDetail: AssemblyDetail = 'full';
   let mutationDepth = 0;
   let stateNotification: RenderBackendState | undefined;
+  let graphFailure: (() => void) | undefined;
   let loop = createFrameLoop(frame, clock);
   const mode = options.viewMode;
   const camera = createViewportCamera({
@@ -481,24 +501,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (!published) {
       return;
     }
-    // Latch the backend state before a graph observer can throw or dispose.
-    stateNotification = state;
-    try {
+    // Withdraw access immediately. An outer teardown may still own a worker,
+    // so wait for it to finish before invoking either set of observers.
+    mutate(() => {
+      stateNotification = state;
       if (opening && state === 'failed') {
         const failed = opening;
         if (releaseScene(failed)) {
-          try {
-            failed.fail('Render backend failed', true);
-          } finally {
-            presentation?.flush();
-          }
+          graphFailure = failed.ended('failed', 'Render backend failed');
         }
       }
-    } finally {
-      if (mutationDepth === 0) {
-        flushStateNotification();
-      }
-    }
+    });
   }
 
   function deliverState(state: RenderBackendState): void {
@@ -510,16 +523,29 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function flushStateNotification(): void {
+    const announce = graphFailure;
+    graphFailure = undefined;
+    try {
+      announce?.();
+    } finally {
+      flushBackendState();
+    }
+  }
+
+  function flushBackendState(): void {
     if (stateNotification !== undefined) {
       const state = stateNotification;
       stateNotification = undefined;
       // A placed scene can fail on its first draw or during restoration.
-      // Retire it before the state callback, then flush the empty selection.
-      const cleared = state === 'failed' && !opening && scene && releaseScene(undefined);
+      // A graph replacement may already have cleared the targets. Either
+      // way the empty selection must reach subscribers even if a callback throws.
+      if (state === 'failed' && !opening && scene) {
+        releaseScene(undefined);
+      }
       try {
         deliverState(state);
       } finally {
-        if (cleared) {
+        if (state === 'failed') {
           presentation?.flush();
         }
       }
@@ -906,6 +932,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         throw failure.error;
       }
     } catch (error) {
+      if (error === RETIRED_HIGHLIGHTS) {
+        return;
+      }
       if (!replacement || pending !== replacement || opening !== owner) {
         throw error;
       }
@@ -1014,7 +1043,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     canvas.style.visibility = 'hidden';
     const revision = ++generation;
     graphNotification = undefined;
-    dropPending();
     discardPresentation();
     stopFrames();
     input?.reset(true);
@@ -1034,13 +1062,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       borrowed.delete(former.snapshot);
     }
     const renderer = backend;
-    renderer?.batchSceneChunks(() => {
-      overlay?.dispose();
-      former?.release(renderer);
+    // A GL error releasing either binding must never expose the other one.
+    // Both the scene and its interaction catalog are already detached.
+    mutate(() => {
+      try {
+        renderer?.batchSceneChunks(() => {
+          dropPending();
+          overlay?.dispose();
+          former?.release(renderer);
+        });
+      } finally {
+        // A custom terminate() can synchronously install another scene.
+        previous?.stop();
+      }
     });
-    // User-supplied workers can synchronously mount a new source in terminate().
-    // At that point no old targets, installation or GPU pages may remain.
-    previous?.stop();
     return generation === revision && !disposed;
   }
 
@@ -1055,27 +1090,28 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       );
     }
     const settings = { lod: { maxInstances: 0 }, accents: new Map<string, string>() };
-    const job = new Opening(
-      readGraphOptions.bind(null, options, settings),
-      source,
+    const job = new Opening(source, {
       pack,
-      (event) => {
+      silhouette: getFastSilhouetteResolver(world)!,
+      assertCurrent: checkSource,
+      prepare: readGraphOptions.bind(null, options, settings),
+      state: (event) => {
         if (opening === job && !disposed) {
           onGraphState?.(event);
         }
       },
-      (delivery, validated) => {
+      receive: (delivery, validated) => {
         if (opening === job && !job.work.signal.aborted) {
           stageDelivery(job, delivery, settings, validated);
         }
       },
-      () => {
+      discard: () => {
         if (opening === job) {
           dropPending();
         }
       },
-      checkSource,
-    );
+      mutate,
+    });
     checkSource();
     installationBackend();
     const previous = opening;
@@ -1270,6 +1306,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     clearListeners?.();
     clearListeners = undefined;
     previews = undefined;
+    const overlay = highlights;
     highlights = undefined;
     if (scene) {
       if (scene.snapshot) {
@@ -1300,7 +1337,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     terminalError = renderer?.error ?? null;
     backend = null;
     previous?.stop();
-    renderer?.dispose();
+    try {
+      renderer?.dispose();
+    } finally {
+      // An explicit scene getter may still be preparing a contour on this stack.
+      overlay?.dispose();
+    }
   }
 
   let terminalError: Error | null = null;
@@ -1359,15 +1401,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       opening = undefined;
-      if (clearGraph(previous)) {
-        try {
-          onGraphState?.({ stage: 'revoked', installation: previous.installation });
-        } finally {
-          if (!opening) {
-            presentation?.flush();
+      mutate(() => {
+        if (clearGraph(previous)) {
+          try {
+            onGraphState?.({ stage: 'revoked', installation: previous.installation });
+          } finally {
+            if (!opening) {
+              presentation?.flush();
+            }
           }
         }
-      }
+      });
     },
     setScene(next, sceneOptions) {
       installationBackend();
@@ -1394,11 +1438,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         !disposed && before === generation && opening === previous,
         'Scene changed during preparation',
       );
-      installationBackend();
+      const renderer = installationBackend();
       generation++;
       if (previous) {
         opening = undefined;
-        if (!clearGraph(previous, undefined, fit?.automatic ? autoFit(null) : null)) {
+        if (
+          !clearGraph(previous, undefined, fit?.automatic ? autoFit(null) : null) ||
+          renderer.state === 'failed'
+        ) {
           return;
         }
       }
@@ -1534,6 +1581,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       active();
       mutate(() => {
         highlights?.setDebug(next);
+        if (disposed) {
+          return;
+        }
         pending?.highlights.setDebug(next);
         previews!.setDebug(next);
         debug = next;

@@ -9,6 +9,7 @@ import {
   verifySnapshot,
 } from '../src/progressive/cache.js';
 import { produceGraph } from '../src/progressive/delivery.js';
+import { heightResolver } from '../src/progressive/heights.js';
 import { Opening } from '../src/progressive/open.js';
 import type { GraphSource } from '../src/progressive/source.js';
 import { transferList } from '../src/worker/protocol.js';
@@ -148,7 +149,6 @@ it.each(['format', ...Object.keys(version)])(
     const rows = vi.fn(() => input.nodes);
     const state = vi.fn();
     const opening = new Opening(
-      vi.fn(),
       {
         version,
         input: {
@@ -159,15 +159,20 @@ it.each(['format', ...Object.keys(version)])(
         },
         initialSnapshot: saved,
       },
-      Prisms,
-      state,
-      (delivery) => {
-        if (delivery.phase === 'complete') {
-          opening.published(delivery)();
-        }
+      {
+        pack: Prisms,
+        silhouette: heightResolver(Prisms),
+        assertCurrent: vi.fn(),
+        prepare: vi.fn(),
+        state,
+        receive: (delivery) => {
+          if (delivery.phase === 'complete') {
+            opening.published(delivery)();
+          }
+        },
+        discard: vi.fn(),
+        mutate: (update) => update(),
       },
-      vi.fn(),
-      vi.fn(),
     );
     try {
       opening.start();
@@ -217,13 +222,17 @@ it.each(['abort', 'replace'])('stops reading a nested cache getter on %s', async
   const state = vi.fn();
   const open = () =>
     new Opening(
-      vi.fn(),
       { ...source, signal: host.signal, initialSnapshot },
-      Prisms,
-      state,
-      vi.fn(),
-      vi.fn(),
-      () => owner.signal.throwIfAborted(),
+      {
+        pack: Prisms,
+        silhouette: heightResolver(Prisms),
+        assertCurrent: () => owner.signal.throwIfAborted(),
+        prepare: vi.fn(),
+        state,
+        receive: vi.fn(),
+        discard: vi.fn(),
+        mutate: (update) => update(),
+      },
     );
   if (action === 'abort') {
     open().start();
@@ -232,6 +241,27 @@ it.each(['abort', 'replace'])('stops reading a nested cache getter on %s', async
     expect(open).toThrow('Replaced');
   }
   expect(released).not.toHaveBeenCalled();
+});
+
+it('stops classifying a cache record if a prototype read revokes access', async () => {
+  const saved = await saveSnapshot(version, 'key', result(), signal);
+  const owner = new AbortController();
+  const reads: PropertyKey[] = [];
+  const payload = new Proxy(saved.result, {
+    getPrototypeOf() {
+      reads.push('prototype');
+      owner.abort(new Error('Revoked'));
+      return {};
+    },
+    get(target, key): unknown {
+      reads.push(key);
+      return Reflect.get(target, key);
+    },
+  });
+  expect(() => captureSnapshot({ ...saved, result: payload }, version, owner.signal)).toThrow(
+    'Revoked',
+  );
+  expect(reads).toEqual(['prototype']);
 });
 
 it('preserves shared fragments and column views while giving the host independent buffers', async () => {

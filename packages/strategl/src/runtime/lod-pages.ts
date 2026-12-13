@@ -241,6 +241,13 @@ export function createLodFrame(
         }
       : undefined,
   );
+  // Visibility and outline queries can run getters on a borrowed scene.
+  // Its renderer may still be ready after the entire page set was retired.
+  function instanceCount(id: string): number {
+    highlights.checkActive();
+    return renderer.instanceCount(id, frame);
+  }
+
   function field(part: number) {
     const price = fields[part]!;
     if (price.pass !== pass) {
@@ -252,7 +259,7 @@ export function createLodFrame(
       for (let i = 0, n = patches?.length ?? surfaces.length; i < n; i++) {
         const page = surfaces[patches ? patches[i]! : i]!;
         if (intersects(camera, page.bounds, stroke + band)) {
-          const cost = renderer.instanceCount(page.id, frame);
+          const cost = instanceCount(page.id);
           const perimeter = (page.perimeter?.length ?? 0) / SEGMENT_STRIDE;
           price.wide += cost;
           price.widePerimeter += perimeter;
@@ -384,7 +391,7 @@ export function createLodFrame(
       out.push(id);
       return 0;
     }
-    return renderer.instanceCount(id, frame);
+    return instanceCount(id);
   }
   function visit(
     part: number,
@@ -462,6 +469,7 @@ export function createLodFrame(
     return cost;
   }
   function ready() {
+    highlights.checkActive();
     return renderer.state === 'ready' && !renderer.contextLost;
   }
   let choice: Selection;

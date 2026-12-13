@@ -887,9 +887,12 @@ test('cancels a replacement before reading released input or display options', a
   const handle = await overview(page);
   const events = await handle.evaluate(async ({ engine, source, options, states }) => {
     const start = states.length;
-    for (const step of ['before', 'budget', 'pair', 'row']) {
+    const lateReads: string[] = [];
+    let closed = 0;
+    for (const step of ['before', 'budget', 'iterator', 'pair', 'row']) {
       const abort = new AbortController();
       const released = (): never => {
+        lateReads.push(step);
         throw new Error('Read after cancellation at ' + step);
       };
       const accents = new Map([['root', '#ffffff']]);
@@ -906,6 +909,25 @@ test('cancels a replacement before reading released input or display options', a
       });
       if (step === 'before') {
         abort.abort();
+      }
+      if (step === 'iterator') {
+        Object.defineProperty(accents, Symbol.iterator, {
+          value: () => ({
+            next: () => ({
+              get done() {
+                abort.abort();
+                return false;
+              },
+              get value() {
+                return released();
+              },
+            }),
+            return() {
+              closed++;
+              return { done: true };
+            },
+          }),
+        });
       }
       if (step === 'pair') {
         Object.defineProperty(accents, Symbol.iterator, {
@@ -949,9 +971,9 @@ test('cancels a replacement before reading released input or display options', a
       );
       await Promise.resolve();
     }
-    return states.slice(start).map((state) => state.stage);
+    return { stages: states.slice(start).map((state) => state.stage), lateReads, closed };
   });
-  expect(events).toEqual(['cancelled', 'cancelled', 'cancelled', 'cancelled']);
+  expect(events).toEqual({ stages: Array(5).fill('cancelled'), lateReads: [], closed: 1 });
   expect(await page.evaluate(cleared)).toEqual(empty);
 });
 

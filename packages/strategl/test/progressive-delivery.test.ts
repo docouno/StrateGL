@@ -1,14 +1,18 @@
 import { expect, it } from 'vitest';
+import { queryFrustumChunks, type CameraView } from '../src/index.js';
 import {
   buildSpatialIndex,
   layoutGraph,
   packScene,
   type LayoutGraph,
   type LayoutOptions,
+  type Port,
 } from '../src/layout.js';
 import { encodeEdges } from '../src/layout/edges.js';
+import { buildOverviewIndex } from '../src/layout/overview-index.js';
 import { drain } from '../src/layout/steps.js';
 import { buildSummaries } from '../src/layout/summary.js';
+import { validateSnapshotSteps } from '../src/layout/validate-snapshot.js';
 import {
   produceGraph,
   validateDelivery,
@@ -16,6 +20,7 @@ import {
   type OverviewDelivery,
 } from '../src/progressive/delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
+import { ISO_HEIGHT } from '../src/viewport/geometry.js';
 import { transferList } from '../src/worker/protocol.js';
 import { compileWorldPack, resolveAssemblyRender } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -95,6 +100,104 @@ function unitGraph(count: number): LayoutGraph {
     edges: [],
   };
 }
+
+function viewAt(u: number, v: number, z: number): CameraView {
+  return {
+    mode: z ? 'isometric' : 'plan',
+    centerU: u - ISO_HEIGHT * z,
+    centerV: v - ISO_HEIGHT * z,
+    widthCss: 64,
+    heightCss: 64,
+    zoom: 128,
+  };
+}
+
+it('requires the first ground chunk to cover fragment ports in plan and isometric views', () => {
+  const graph = unitGraph(128);
+  const layout = { origin: { u: 71, v: -39 } };
+  const without = deliveries(graph, Prisms, layout).complete;
+  const { u, v, spanU, spanV } = without.snapshot.fragments[0]!;
+  const ports: Port[] = [
+    { id: 'raised', side: 'uMin', u: 0, v: 0.5, z: 100 },
+    { id: 'east', side: 'uMax', u: spanU, v: 0.5, z: 0 },
+    { id: 'south', side: 'vMax', u: 0.5, v: spanV, z: 0 },
+  ];
+  for (const port of ports) {
+    const input = { ...graph, containers: [{ ...graph.containers[0]!, ports: [port] }] };
+    const { overview, complete } = deliveries(input, Prisms, layout);
+    const view = viewAt(u + port.u, v + port.v, port.z);
+    expect(queryFrustumChunks(complete.index, view)).toContain(0);
+    expect(queryFrustumChunks(without.index, view)).not.toContain(0);
+    const stale = {
+      ...complete,
+      snapshot: { ...complete.snapshot, chunks: without.snapshot.chunks },
+      index: without.index,
+    };
+    expect(() => drain(validateDelivery(stale, input, layout, Prisms, overview))).toThrow(/port/);
+  }
+});
+
+it('bounds fragment port reads across pauses and checks the highest port after a pause', () => {
+  const snapshot = packScene(layoutGraph(unitGraph(1)).scene);
+  let reads = 0;
+  let height = 1;
+  const ports = Array.from({ length: 4097 }, (_, i) => ({
+    id: 'p' + i,
+    side: 'uMin' as const,
+    u: 0,
+    v: 0.5,
+    get z() {
+      reads++;
+      return i === 3000 ? height : 0;
+    },
+  }));
+  const fragments = [{ ...snapshot.fragments[0]!, ports }];
+  const steps = validateSnapshotSteps({ ...snapshot, fragments });
+  for (;;) {
+    const before = reads;
+    const { done } = steps.next();
+    expect(reads - before).toBeLessThanOrEqual(2048);
+    if (done) {
+      break;
+    }
+  }
+  height = 100;
+  expect(() => buildSpatialIndex({ ...snapshot, fragments })).toThrow(/fragment port coverage/);
+});
+
+it('requires the chunk and primary to include the source envelope even on a rounded direct tile', () => {
+  const height = 2 ** 29 + 29;
+  const graph: LayoutGraph = {
+    ...unitGraph(0),
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'owner', parentId: 'root' },
+      { id: 'child', parentId: 'owner' },
+    ],
+    landmarks: [{ id: 'm', kind: 'star', containerId: 'owner', heightEnvelope: height }],
+  };
+  const { overview, complete } = deliveries(graph);
+  const { snapshot, model } = complete;
+  const rounded = Math.fround(height);
+  const direct = model.regions[model.regionByRank[0]!]!;
+  expect(direct).toMatchObject({ kind: 'direct', bounds: { maxHeightZ: rounded } });
+  const { u, v, address } = direct.peak!;
+  const view = viewAt(u + 0.5, v + 0.5, height);
+  const chunk = snapshot.chunks[address!.chunk]!;
+  expect(queryFrustumChunks(complete.index, view)).toContain(address!.chunk);
+  Object.assign(chunk.bounds, { maxHeightZ: rounded });
+  const index = buildSpatialIndex(snapshot);
+  expect(queryFrustumChunks(index, view)).not.toContain(address!.chunk);
+  expect(() =>
+    drain(validateDelivery({ ...complete, index }, graph, {}, Prisms, overview)),
+  ).toThrow(/graph placement/);
+  Object.assign(chunk.bounds, { maxHeightZ: height });
+  Object.assign(direct.fragment.bounds, { maxHeightZ: rounded });
+  const overviewIndex = buildOverviewIndex(model.regions, 0);
+  expect(() => drain(validateDelivery({ ...complete, overviewIndex }, graph, {}))).toThrow(
+    /graph placement/,
+  );
+});
 
 it('yields during primary ordering even when a deep hierarchy contains just one node', () => {
   let reads = 0;

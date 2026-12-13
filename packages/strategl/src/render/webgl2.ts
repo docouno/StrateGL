@@ -208,8 +208,13 @@ function createBackend(
     }
     releaseRenderer();
     clearDescriptors();
+    // Keep diagnostics after disposal without retaining the interrupted
+    // upload's generator and scene through a lazily captured stack.
     error =
-      cause instanceof WebGL2Error ? cause : new WebGL2Error('GPU_RESOURCE_FAILED', String(cause));
+      cause instanceof WebGL2Error
+        ? new WebGL2Error(cause.code, cause.message, cause.program)
+        : new WebGL2Error('GPU_RESOURCE_FAILED', String(cause));
+    error.stack = error.toString();
     transition('failed');
   }
 

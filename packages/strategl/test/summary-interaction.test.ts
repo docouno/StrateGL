@@ -3,7 +3,6 @@ import {
   acceptsKeyboardInput,
   awaitingFocus,
   createInteractionControllerWithLifetime,
-  InteractionSuperseded,
   type FocusChangeEvent,
   type HoverChangeEvent,
   type InteractionController,
@@ -228,7 +227,9 @@ it.each(['applyClickHit', 'applyHoverHit'] as const)(
         return target.containerId;
       },
     });
-    expect(() => controller[method](target)).toThrow(InteractionSuperseded);
+    expect(() => controller[method](target)).toThrow(
+      new RangeError('Interaction installation changed'),
+    );
     expect(controller.getTarget(target.id)).toBeNull();
     expect(hover).not.toHaveBeenCalled();
     expect(selection).not.toHaveBeenCalled();

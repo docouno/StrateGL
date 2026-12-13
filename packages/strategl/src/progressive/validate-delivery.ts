@@ -15,9 +15,8 @@ import { SUMMARY_TILE_CAPACITY, SUMMARY_TILE_SIZE } from '../layout/summary-tree
 import { checkPort, ReadBudget } from '../layout/validation.js';
 import { validateSnapshotSteps, type ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { Prisms } from '../world/prisms.js';
-import type { WorldPack } from '../world/types.js';
 import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './delivery.js';
-import { measureHeights, objectAt, type Heights } from './heights.js';
+import { measureHeights, objectAt, type Heights, type HeightSource } from './heights.js';
 import { validateGrid } from './validate-grid.js';
 
 function* sameAttributes(
@@ -643,7 +642,11 @@ function* validateHierarchy(
           bounds.minZ === 0 &&
           bounds.maxU >= u + columns.spanU[row] &&
           bounds.maxV >= v + columns.spanV[row] &&
-          bounds.maxHeightZ >= columns.heightEnvelope[row],
+          bounds.maxHeightZ >= columns.heightEnvelope[row] &&
+          // Direct tiles use packed heights. Both physical owners also
+          // enclose the source envelope before Float32 rounding.
+          fragment.bounds.maxHeightZ >= heightEnvelope &&
+          chunk.bounds.maxHeightZ >= heightEnvelope,
         'Invalid graph placement',
       );
       for (const port of record.ports) {
@@ -708,11 +711,11 @@ export function* validateDelivery(
   delivery: GraphDelivery,
   input: LayoutGraph,
   layout: LayoutOptions,
-  pack: WorldPack = Prisms,
+  source: HeightSource = Prisms,
   overview?: OverviewDelivery,
 ): Generator<void, ValidatedTargetData | undefined> {
   check(delivery.phase === 'overview' || delivery.phase === 'complete', 'Invalid graph phase');
-  const heights = yield* measureHeights(input, pack);
+  const heights = yield* measureHeights(input, source);
   const order = yield* primaryOrder(input);
   const root = delivery.phase === 'overview' ? delivery.root : delivery.model.regions[0]!;
   const budget = new ReadBudget();

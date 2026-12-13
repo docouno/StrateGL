@@ -1,9 +1,9 @@
-import { check } from '../guards.js';
+import { afterRead, check, type ReadSignal } from '../guards.js';
 import { captureGraph } from '../layout/graph.js';
 import { captureLayout } from '../layout/layout-graph.js';
-import { afterRead, type ReadSignal } from '../layout/validation.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { runTransport } from '../transport.js';
+import type { SilhouetteResolver } from '../world/compile.js';
 import { listenForAbort, stopWork } from './abort.js';
 import type { WorldPack } from '../world/types.js';
 import { captureSnapshot, fingerprint, saveSnapshot, verifySnapshot } from './cache.js';
@@ -24,6 +24,20 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : 'Invalid graph delivery';
 }
 
+interface OpeningHost {
+  readonly pack: WorldPack;
+  readonly silhouette: SilhouetteResolver;
+  readonly state: (event: GraphState) => void;
+  readonly receive: (delivery: GraphDelivery, targets?: ValidatedTargetData) => void;
+  readonly discard: () => void;
+  readonly mutate: (update: () => void) => void;
+}
+
+interface OpeningOptions extends OpeningHost {
+  readonly prepare: (input: GraphSource['input'], guard: ReadSignal) => void;
+  readonly assertCurrent: () => void;
+}
+
 /** Each operation, including a retry with identical keys, gets a new owner. */
 export class Opening {
   readonly installation = Object.freeze({}) as GraphInstallation;
@@ -32,21 +46,17 @@ export class Opening {
   private readonly transport = new AbortController();
   private cancellation: ReturnType<typeof listenForAbort>;
   private execution: Update['execution'];
-  private completed = false;
+  private status: 'active' | 'published' | 'ended' = 'active';
   private source: GraphSource | undefined;
   private key: string | undefined;
   private snapshot: GraphSnapshot | undefined;
   private cacheError: string | undefined;
 
-  constructor(
-    prepare: (input: GraphSource['input'], guard: ReadSignal) => void,
-    value: GraphSource,
-    private readonly pack: WorldPack,
-    private readonly state: (event: GraphState) => void,
-    private readonly receive: (delivery: GraphDelivery, targets?: ValidatedTargetData) => void,
-    private readonly discard: () => void,
-    assertCurrent: () => void,
-  ) {
+  private readonly host: OpeningHost;
+
+  constructor(value: GraphSource, { prepare, assertCurrent, ...host }: OpeningOptions) {
+    // The setup callbacks borrow the caller's display options only during capture.
+    this.host = host;
     const owner = { throwIfAborted: assertCurrent };
     const signal = afterRead(value.signal, owner);
     check(
@@ -112,7 +122,7 @@ export class Opening {
   }
 
   private notify(stage: Update['stage'], reason?: string): void {
-    this.state({
+    this.host.state({
       stage,
       version: this.version,
       installation: this.installation,
@@ -161,12 +171,12 @@ export class Opening {
     this.snapshot = undefined;
     if (cached) {
       const retry = (error: unknown) => this.compute(message(error));
-      void verifySnapshot(cached, source, this.pack, this.work.signal).then(() => {
+      void verifySnapshot(cached, source, this.host.pack, this.work.signal).then(() => {
         runSteps(
-          validateDelivery(cached.result, source.input, source.layout ?? {}, this.pack),
+          validateDelivery(cached.result, source.input, source.layout ?? {}, this.host.silhouette),
           (targets) => {
             this.key = cached.fingerprint;
-            this.receive(cached.result, targets);
+            this.host.receive(cached.result, targets);
           },
           retry,
           this.work.signal,
@@ -193,31 +203,32 @@ export class Opening {
           this.notify('loading', rejection ?? reason);
           rejection = undefined;
         },
-        onOverview: this.receive,
+        onOverview: this.host.receive,
         onError: (reason) => this.fail(reason),
       },
       {
         controller: this.transport,
         cancellation: this.cancellation?.signal,
         workerFactory: source.workerFactory,
-        worldPack: this.pack,
+        worldPack: this.host.pack,
+        silhouette: this.host.silhouette,
         onComplete: (delivery, targets) => {
           if (!source.onSnapshot) {
-            this.receive(delivery, targets);
+            this.host.receive(delivery, targets);
             return;
           }
           // Finish reading the borrowed input before the host observes ready.
-          void fingerprint(source, this.pack, this.work.signal).then(
+          void fingerprint(source, this.host.pack, this.work.signal).then(
             (key) => {
               if (!this.work.signal.aborted) {
                 this.key = key;
-                this.receive(delivery, targets);
+                this.host.receive(delivery, targets);
               }
             },
             () => {
               if (!this.work.signal.aborted) {
                 this.cacheError = 'Graph snapshot hashing unavailable';
-                this.receive(delivery, targets);
+                this.host.receive(delivery, targets);
               }
             },
           );
@@ -242,7 +253,7 @@ export class Opening {
         }
       };
     }
-    this.completed = true;
+    this.status = 'published';
     const save = this.source?.onSnapshot;
     this.release();
     return () => {
@@ -271,20 +282,27 @@ export class Opening {
     };
   }
 
-  private readonly cancel = (): void => {
-    if (this.completed || this.work.signal.aborted) {
-      return;
-    }
-    this.stop();
-    this.notify('cancelled');
-  };
+  private readonly cancel = (): void => this.finish('cancelled');
 
-  fail(reason: string, terminal = false): void {
-    if (!terminal && (this.completed || this.work.signal.aborted)) {
+  fail(reason: string): void {
+    this.finish('failed', reason);
+  }
+
+  private finish(stage: 'failed' | 'cancelled', reason?: string): void {
+    if (this.status !== 'active' || this.work.signal.aborted) {
       return;
     }
     this.stop();
-    this.notify('failed', reason);
+    this.ended(stage, reason)?.();
+  }
+
+  /** Reserve one outcome before calling observers. A backend failure during
+   * stop() takes precedence over the cancellation or work error that led here. */
+  ended(stage: 'failed' | 'cancelled', reason?: string): (() => void) | undefined {
+    if (this.status !== 'ended') {
+      this.status = 'ended';
+      return () => this.notify(stage, reason);
+    }
   }
 
   stop(): void {
@@ -293,12 +311,14 @@ export class Opening {
     }
     // Unwind staged uploads and the pending binding before terminate() can
     // install another scene with a different set of templates.
-    stopWork(this.work);
-    this.release();
-    try {
-      this.discard();
-    } finally {
-      stopWork(this.transport);
-    }
+    this.host.mutate(() => {
+      try {
+        stopWork(this.work);
+        this.release();
+        this.host.discard();
+      } finally {
+        stopWork(this.transport);
+      }
+    });
   }
 }

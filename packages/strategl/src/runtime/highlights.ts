@@ -33,6 +33,10 @@ import { traceSilhouette } from './silhouette.js';
 const PAGE_SIZE = 32;
 const LAYERS = ['debugOutline', 'debugContact', 'hovered', 'selected', 'focused'] as const;
 
+// A borrowed record can synchronously replace the scene in the middle of
+// an edit or a nested LOD price query. Only those two owners catch this token.
+export const RETIRED_HIGHLIGHTS: Error = /* @__PURE__ */ new Error('Retired highlights');
+
 type Layer = (typeof LAYERS)[number];
 type Variant = 'container' | 'plan' | 'full' | 'coarse' | 'isometric';
 type LodLayer = 'mandatory' | 'hover' | 'debug';
@@ -87,6 +91,7 @@ interface IsoShape {
 }
 
 export interface RuntimeHighlights {
+  checkActive(): void;
   sync(targets: readonly HighlightTarget[]): void;
   apply(changes: readonly (HighlightTarget | string)[]): void;
   patch(id: string): void;
@@ -143,6 +148,7 @@ export function createHighlights(
   lod = false,
 ): RuntimeHighlights {
   let debug = initialDebug;
+  let disposed = false;
   let nextPageId = 0;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
@@ -161,6 +167,12 @@ export function createHighlights(
     }
   }
 
+  function checkActive(): void {
+    if (disposed) {
+      throw RETIRED_HIGHLIGHTS;
+    }
+  }
+
   function perimeter(piece: GroundPiece, fragmentIndex: number): number[] {
     if (!piece.segments) {
       piece.segments = [];
@@ -170,6 +182,7 @@ export function createHighlights(
         snapshot.chunks[piece.chunk]!,
         snapshot.fragments[fragmentIndex]!,
       );
+      checkActive();
     }
     return piece.segments;
   }
@@ -183,6 +196,7 @@ export function createHighlights(
     segments: ArrayLike<number>,
     origin: ArrayLike<number> = snapshot.chunks[chunk]!.origin,
   ): Piece {
+    checkActive();
     let groups = chunkPages.get(chunk);
     if (!groups) {
       groups = new Map();
@@ -227,10 +241,12 @@ export function createHighlights(
   }
 
   function flush(): void {
+    checkActive();
     for (const page of dirty) {
       if (page.slots.size === 0) {
         if (page.revision > 0) {
           backend.setChunk(page.id, null);
+          checkActive();
         }
         page.siblings.delete(page.key);
         if (page.siblings.size === 0) {
@@ -242,12 +258,14 @@ export function createHighlights(
         }
         continue;
       }
-      if (page.revision === 0) {
+      const revision = ++page.revision;
+      if (revision === 1) {
         backend.setChunk(page.id, {
           originU: page.origin[0]!,
           originV: page.origin[1]!,
           geometryRevision: 0,
         });
+        checkActive();
       }
       let length = 0;
       for (const slot of page.slots.values()) {
@@ -262,7 +280,7 @@ export function createHighlights(
         offset += slot.length;
       }
       backend.setOverlay(page.id, {
-        revision: ++page.revision,
+        revision,
         dynamic: true,
         polylines: [{ ...stroke(field, page.layer), segments }],
       });
@@ -287,11 +305,15 @@ export function createHighlights(
       target.kind === 'node'
         ? { type: 'node', footprint, heightEnvelope }
         : { type: 'landmark', kind: target.landmarkKind, footprint, heightEnvelope };
+    const attributes = entity.attributes;
+    checkActive();
+    const ports = entity.ports;
+    checkActive();
     return {
       source,
-      attributes: entity.attributes,
+      attributes,
       footprint,
-      ports: entity.ports,
+      ports,
       chunk: address?.chunk ?? -1,
       anchor: owner?.origin ?? [bounds.minU, bounds.minV],
       kind,
@@ -331,6 +353,7 @@ export function createHighlights(
         view: { mode: 'isometric' },
         detail,
       });
+      checkActive();
       const height = scale[2];
       const flat = silhouette.type === 'rectangle';
       const previous = entry.isoShapes.get(detail);
@@ -365,6 +388,7 @@ export function createHighlights(
     const { chunk, kind, row, anchor: origin } = object;
     const segments = { outline: [] as number[], contact: [] as number[] };
     appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, debug);
+    checkActive();
     if (segments.outline.length > 0) {
       entry.decorations.push(
         write(chunk, kind, row, mode, 'debugOutline', segments.outline, origin),
@@ -475,6 +499,7 @@ export function createHighlights(
         return offset + entry.debugRows;
       }
       const rows = gridDebugRows(placement(target), field.contact.radiusWorld, debug);
+      checkActive();
       if (entry) {
         entry.debugRows = rows;
       }
@@ -556,6 +581,7 @@ export function createHighlights(
     if (slots.length < targets.size) {
       for (let i = 0; i < slots.length; i++) {
         const target = targets.get(idAtSlot(snapshot, slots[i]!));
+        checkActive();
         if (target) {
           offset = visitTarget(target, view, mode, visibleGround, layer, out, offset);
         }
@@ -570,8 +596,23 @@ export function createHighlights(
     return offset;
   }
 
+  function edit<T>(update: (value: T) => void): (value: T) => void {
+    return (value) => {
+      try {
+        checkActive();
+        update(value);
+        flush();
+      } catch (error) {
+        if (error !== RETIRED_HIGHLIGHTS) {
+          throw error;
+        }
+      }
+    };
+  }
+
   return {
-    sync(incoming: readonly HighlightTarget[]): void {
+    checkActive,
+    sync: edit((incoming: readonly HighlightTarget[]) => {
       const next = new Set(incoming.map((target) => target.id));
       for (const id of (targets ?? entries).keys()) {
         if (!next.has(id)) {
@@ -581,9 +622,8 @@ export function createHighlights(
       for (const target of incoming) {
         register(target);
       }
-      flush();
-    },
-    apply(changes: readonly (HighlightTarget | string)[]): void {
+    }),
+    apply: edit((changes: readonly (HighlightTarget | string)[]) => {
       for (const change of changes) {
         if (typeof change === 'string') {
           drop(change);
@@ -591,23 +631,20 @@ export function createHighlights(
           register(change);
         }
       }
-      flush();
-    },
-    patch(id) {
+    }),
+    patch: edit((id: string) => {
       forgetEstimate(id);
       const entry = entries.get(id);
       if (entry && entry.target.kind !== 'container') {
         updateIso(entry, entry.target);
-        flush();
       }
-    },
-    setDebug(flags: DebugFlags): void {
+    }),
+    setDebug: edit((flags: DebugFlags) => {
       debug = flags;
       for (const entry of entries.values()) {
         updateDebug(entry);
       }
-      flush();
-    },
+    }),
     append(chunk, mode, detail, out, offset) {
       const groups = chunkPages.get(chunk);
       if (!groups) {
@@ -643,6 +680,7 @@ export function createHighlights(
         // The target may be a pending focus return or a selection in a
         // deferred branch. Resolve its contour without touching the backend.
         const target = targets?.get(id) ?? targetFor(index, id)!;
+        checkActive();
         if (target.kind === 'container') {
           throw new Error('Expected an object highlight');
         }
@@ -653,6 +691,7 @@ export function createHighlights(
           view: { mode: 'isometric' },
           detail,
         });
+        checkActive();
         count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
         costs.set(id, count);
       }
@@ -673,13 +712,24 @@ export function createHighlights(
       return offset;
     },
     dispose(): void {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
       for (const id of entries.keys()) {
         drop(id);
       }
       targets?.clear();
       estimates.coarse.clear();
       estimates.full.clear();
-      flush();
+      // Include pages already detached from an entry by an interrupted edit.
+      for (const page of dirty) {
+        if (page.revision > 0) {
+          backend.setChunk(page.id, null);
+        }
+      }
+      dirty.clear();
+      chunkPages.clear();
     },
   };
 }

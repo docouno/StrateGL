@@ -37,7 +37,7 @@ async function open(page: Page, kind: 'graph' | 'scene') {
   return lab;
 }
 
-for (const action of ['hover', 'click', 'pan', 'subscriber'] as const) {
+for (const action of ['hover', 'click', 'pan', 'subscriber', 'keyboard subscriber'] as const) {
   test(`rechecks ownership when a ${action} target getter opens another graph`, async ({
     page,
   }) => {
@@ -52,6 +52,10 @@ for (const action of ['hover', 'click', 'pan', 'subscriber'] as const) {
     if (click) {
       await page.mouse.move(x, y);
       await page.mouse.down();
+    } else if (action === 'keyboard subscriber') {
+      await lab.evaluate(({ surface }) => surface.focus());
+      await page.keyboard.press('End');
+      expect(await lab.evaluate(({ engine }) => engine.interaction.focusedId)).toBe('A');
     } else if (action === 'pan') {
       await page.mouse.move(x + 115, y);
     }
@@ -61,7 +65,8 @@ for (const action of ['hover', 'click', 'pan', 'subscriber'] as const) {
       const id = record.logicalContainerId;
       let replacedAt = -1;
       let subscriber = false;
-      if (action === 'subscriber') {
+      const subscribed = action.endsWith('subscriber');
+      if (subscribed) {
         interaction.subscribe(() => {
           if (interaction.selection.length) {
             subscriber = true;
@@ -72,7 +77,7 @@ for (const action of ['hover', 'click', 'pan', 'subscriber'] as const) {
       }
       Object.defineProperty(record, 'logicalContainerId', {
         get() {
-          if (replacedAt < 0 && (action !== 'subscriber' || subscriber)) {
+          if (replacedAt < 0 && (!subscribed || subscriber)) {
             replacedAt = engine.getStats().frameId;
             engine.setGraph(graph('B'), options);
           }
@@ -87,6 +92,8 @@ for (const action of ['hover', 'click', 'pan', 'subscriber'] as const) {
     }, action);
     if (click) {
       await page.mouse.up();
+    } else if (action === 'keyboard subscriber') {
+      await page.keyboard.press('Enter');
     } else if (action === 'hover') {
       await page.mouse.move(x, y);
     }
@@ -109,7 +116,49 @@ for (const action of ['hover', 'click', 'pan', 'subscriber'] as const) {
     expect(await state()).toEqual({ hover: null, selection: [] });
     await page.mouse.click(x, y);
     expect(await state()).toEqual({ hover: 'B', selection: ['B'] });
-    expect(errors).toEqual(action === 'subscriber' ? ['Interaction installation changed'] : []);
+    expect(errors).toEqual(
+      action.endsWith('subscriber') ? ['Interaction installation changed'] : [],
+    );
+  });
+}
+
+for (const action of ['pointerleave', 'blur'] as const) {
+  test(`drops an interrupted hover clear on ${action}`, async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    const lab = await open(page, 'scene');
+    const { x, y } = await lab.evaluate(({ engine }) =>
+      engine.project(0.5, 0.5, 0, { x: 0, y: 0 }),
+    );
+    await page.mouse.click(x, y);
+    const result = await lab.evaluate(({ engine, graph, initial, options, surface }, action) => {
+      const { selection, hoveredId } = engine.interaction;
+      const record = initial!.fragments[0]!;
+      const u = record.u;
+      let replaced = false;
+      // Clearing hover rebuilds the still-selected container's outline.
+      Object.defineProperty(record, 'u', {
+        get() {
+          if (!replaced) {
+            replaced = true;
+            engine.setGraph(graph('B'), options);
+          }
+          return u;
+        },
+      });
+      if (action === 'blur') {
+        surface.blur();
+      } else {
+        surface.dispatchEvent(new PointerEvent('pointerleave', { pointerType: 'mouse' }));
+      }
+      return { selection, hoveredId, replaced };
+    }, action);
+    expect(result).toEqual({ selection: ['root'], hoveredId: 'root', replaced: true });
+    await expect
+      .poll(() => lab.evaluate(({ engine }) => engine.interaction.getTarget('B')?.id))
+      .toBe('B');
+    expect(await lab.evaluate(({ engine }) => engine.interaction.hoveredId)).toBeNull();
+    expect(errors).toEqual([]);
   });
 }
 

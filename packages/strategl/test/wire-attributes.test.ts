@@ -6,7 +6,7 @@ import { produceGraph, validateDelivery, type GraphDelivery } from '../src/progr
 import { fromWire, toWire } from '../src/progressive/wire.js';
 import { createWorkerTransport, installLayoutWorker } from '../src/worker.js';
 import { decodeInput, encodeInput } from '../src/worker/input.js';
-import type { Job, Response } from '../src/worker/protocol.js';
+import { inputTransfers, type Job, type Response } from '../src/worker/protocol.js';
 import { Prisms } from '../src/world/prisms.js';
 import type { WorldPack } from '../src/world/types.js';
 
@@ -125,6 +125,38 @@ it('sends only silhouette inputs and publishes full independent records through 
   }
 });
 
+it('shares names across kinds and ports while preserving the selected silhouette per row', () => {
+  const name = '\u0416'.repeat(8192);
+  const height = 1 + 2 ** -25;
+  const ports = [{ id: name, side: 'uMin', u: 0, v: 0.5, z: height }] as const;
+  const landmarks = [name, '__proto__', name].map((kind, i) => ({
+    id: 'm' + i,
+    containerId: 'root',
+    kind,
+    attributes,
+    heightEnvelope: height,
+    ports,
+  }));
+  const containers = [{ ...graph.containers[0]!, ports }];
+  const input = drain(readGraph({ ...graph, landmarks, containers }));
+  const columns = drain(encodeInput(input, pack));
+  expect(columns.names).toEqual([name, '__proto__']);
+  expect(columns.kinds).toEqual(new Uint32Array([0, 1, 0]));
+  expect(columns.ports?.ids).toEqual(new Uint32Array([0, 0, 0, 0]));
+  const copy = structuredClone(columns, { transfer: inputTransfers(columns) });
+  expect(columns.kinds!.byteLength).toBe(0);
+  expect(columns.ports!.ids.byteLength).toBe(0);
+  const decoded = decodeInput(copy, pack);
+  expect(decoded.containers).toEqual(input.containers);
+  expect(decoded.landmarks.map((row) => row.kind)).toEqual([name, '__proto__', name]);
+  expect(decoded.landmarks.map((row) => row.ports)).toEqual([ports, ports, ports]);
+  expect(decoded.landmarks.map((row) => row.attributes)).toEqual([
+    { rise: 0.5 },
+    { ['__proto__']: 1, scale: 1 },
+    { rise: 0.5 },
+  ]);
+});
+
 it('allocates columns only for numeric data and sends a shared channel key once', () => {
   const variant = structuredClone(pack);
   Object.assign(variant.assemblies[0]!.variants[0]!.channels![0]!, { attribute: 'scale' });
@@ -133,7 +165,11 @@ it('allocates columns only for numeric data and sends a shared channel key once'
     landmarks: [],
     nodes: [graph.nodes[1]!, graph.nodes[2]!],
   };
-  expect(drain(encodeInput(drain(readGraph(input)), variant)).channels).toEqual({});
+  const empty = drain(encodeInput(drain(readGraph(input)), variant));
+  expect(empty.channels).toEqual({});
+  expect(empty.names).toEqual([]);
+  expect(empty.kinds).toBeUndefined();
+  expect(empty.ports).toBeUndefined();
   const nodes = [
     { ...graph.nodes[0]!, attributes: { scale: -0 } },
     { ...graph.nodes[1]!, attributes: { scale: 1 - Number.EPSILON } },

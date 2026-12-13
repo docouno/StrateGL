@@ -1,7 +1,7 @@
+import { afterRead } from '../guards.js';
 import { copyAttributeSteps } from './attributes.js';
 import type { Attributes, Edge, EdgeEnd, LayoutGraph, Port } from './model.js';
 import {
-  afterRead,
   checkId,
   indexPortSteps,
   portNameSteps,

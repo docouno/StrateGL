@@ -9,7 +9,7 @@ import type { WorldPack } from '../world/types.js';
 const sides: Port['side'][] = ['uMin', 'uMax', 'vMin', 'vMax'];
 
 interface PortColumns {
-  readonly ids: string[];
+  readonly ids: Uint32Array<ArrayBuffer>;
   readonly owners: Uint32Array<ArrayBuffer>;
   readonly sides: Uint8Array<ArrayBuffer>;
   readonly coordinates: Float64Array<ArrayBuffer>;
@@ -29,7 +29,9 @@ export interface GraphColumns {
   readonly owners: Uint32Array<ArrayBuffer>;
   readonly spans: Float64Array<ArrayBuffer>;
   readonly heights: Float64Array<ArrayBuffer>;
-  readonly kinds: string[];
+  /** Landmark kinds and port IDs share a dictionary across all owners. */
+  readonly names: string[];
+  readonly kinds?: Uint32Array<ArrayBuffer>;
   readonly ports: PortColumns | undefined;
   readonly channels: Channels;
 }
@@ -66,7 +68,18 @@ export function* encodeInput(
   const owners = new Uint32Array(size);
   const spans = new Float64Array(size * 2);
   const heights = new Float64Array(size);
-  const kinds = new Array<string>(landmarks.length);
+  const names: string[] = [];
+  let nameRanks: Map<string, number> | undefined;
+  function nameRank(name: string): number {
+    nameRanks ??= new Map();
+    const rank = nameRanks.get(name);
+    if (rank !== undefined) {
+      return rank;
+    }
+    nameRanks.set(name, names.length);
+    return names.push(name) - 1;
+  }
+  const kinds = landmarks.length ? new Uint32Array(landmarks.length) : undefined;
   const channels: Channels = {};
   for (let i = 0; i < size; i++) {
     if (budget.spent()) {
@@ -79,10 +92,11 @@ export function* encodeInput(
     spans[2 * i] = footprint?.[0] ?? 1;
     spans[2 * i + 1] = footprint?.[1] ?? 1;
     heights[i] = heightEnvelope;
+    let kind: string | undefined;
     if (i >= nodes.length) {
-      const { kind } = landmarks[i - nodes.length]!;
+      kind = landmarks[i - nodes.length]!.kind;
       checkId(kind, 'landmark.kind');
-      kinds[i - nodes.length] = kind;
+      kinds![i - nodes.length] = nameRank(kind);
     }
     // Direct group bounds use the packed Float32 envelope. Only a port
     // above that rounded height can increase the group's exact maximum.
@@ -100,7 +114,7 @@ export function* encodeInput(
     }
     if (row.attributes !== undefined) {
       // Capture rejects nonfinite numbers, so NaN unambiguously means absent.
-      const selected = i < nodes.length ? keys.node : keys.landmark(kinds[i - nodes.length]!);
+      const selected = kind === undefined ? keys.node : keys.landmark(kind);
       for (const { channel, attribute } of selected) {
         const value = own(row.attributes, attribute);
         if (typeof value === 'number') {
@@ -113,7 +127,7 @@ export function* encodeInput(
   portCount += raised.size;
   const ports: PortColumns | undefined = portCount
     ? {
-        ids: new Array<string>(uint32(portCount, 'port count')),
+        ids: new Uint32Array(uint32(portCount, 'port count')),
         owners: new Uint32Array(portCount),
         sides: new Uint8Array(portCount),
         coordinates: new Float64Array(3 * portCount),
@@ -129,7 +143,7 @@ export function* encodeInput(
       const id = rank < size ? ids[rank] : containerIds[rank - size];
       throw new Error(`Invalid coordinates or side of port ${id}/${port.id}`);
     }
-    columns.ids[at] = port.id;
+    columns.ids[at] = nameRank(port.id);
     columns.owners[at] = rank;
     columns.sides[at] = side;
     columns.coordinates[3 * at] = u;
@@ -169,7 +183,8 @@ export function* encodeInput(
     owners,
     spans,
     heights,
-    kinds,
+    names,
+    ...(kinds ? { kinds } : {}),
     ports,
     channels,
   };
@@ -187,7 +202,7 @@ export function decodeInput(input: GraphColumns, worldPack: WorldPack): GraphInp
     const rows: Port[] = [];
     while (ports.owners[at] === rank) {
       rows.push({
-        id: ports.ids[at]!,
+        id: input.names[ports.ids[at]!]!,
         side: sides[ports.sides[at]!]!,
         u: ports.coordinates[3 * at]!,
         v: ports.coordinates[3 * at + 1]!,
@@ -197,14 +212,15 @@ export function decodeInput(input: GraphColumns, worldPack: WorldPack): GraphInp
     }
     return { ports: rows };
   }
-  const count = ids.length - kinds.length;
+  const landmarks = new Array<LayoutGraph['landmarks'][number]>(kinds?.length ?? 0);
+  const count = ids.length - landmarks.length;
   const keys = channels.stage || channels.height ? silhouetteKeys(worldPack) : undefined;
   const nodes = new Array<LayoutGraph['nodes'][number]>(count);
-  const landmarks = new Array<LayoutGraph['landmarks'][number]>(kinds.length);
   for (let i = 0; i < ids.length; i++) {
+    const kind = i < count ? undefined : input.names[kinds![i - count]!]!;
     let attributes: Record<string, number> | undefined;
     if (keys) {
-      const selected = i < count ? keys.node : keys.landmark(kinds[i - count]!);
+      const selected = kind === undefined ? keys.node : keys.landmark(kind);
       for (const { channel, attribute } of selected) {
         const value = channels[channel]?.[i];
         if (value !== undefined && !Number.isNaN(value)) {
@@ -224,7 +240,7 @@ export function decodeInput(input: GraphColumns, worldPack: WorldPack): GraphInp
     if (i < count) {
       nodes[i] = row;
     } else {
-      landmarks[i - count] = { ...row, kind: kinds[i - count]! };
+      landmarks[i - count] = { ...row, kind: kind! };
     }
   }
   return {
