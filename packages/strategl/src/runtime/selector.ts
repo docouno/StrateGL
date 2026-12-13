@@ -8,8 +8,8 @@ import { contains, intersects, reserveMargin, visibleContent, visibleRank } from
 export interface Prices {
   /** Local pages and selected outlines. Above the limit a lower bound suffices. */
   cost(region: number, level: number, band: boolean, limit?: number): number;
-  /** Existing focus rows that promoting this leaf to Full can replace. */
-  focusCredit?(region: number): number;
+  /** Existing focus rows that this leaf can replace, including its reserve in the band. */
+  focusCredit?(region: number, band: boolean): number;
   /** One extra outline for the projected focus, unless already selected. */
   focusCost?(
     level: Uint8Array,
@@ -410,12 +410,17 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
       const region = regions[i]!;
       const prior = level[i]!;
       if (Number.isNaN(extra[i])) {
-        // Keep the focus cost and reserve of unrelated branches. Only
-        // unprioritized growth must fit inside the unreserved space.
-        const credit = prices.focusCredit?.(i) ?? outline;
-        const otherReserve = reserve - focusReserve - (bandCost[i]! - localCost[i]!);
-        const hold = queue.priority[i] === Infinity ? Math.max(minimumReserve, otherReserve) : 0;
-        const available = localCost[i]! + credit + Math.max(0, budget - cost - hold);
+        // The band includes the viewport. Only this leaf's rows can be
+        // reclaimed from either total. A step that grows neither cost nor
+        // reserve can still fit even if the reserve exceeds the free space.
+        const local = localCost[i]! + (prices.focusCredit?.(i, false) ?? outline);
+        const wide = bandCost[i]! + (prices.focusCredit?.(i, true) ?? outline + focusReserve);
+        const free = budget - cost;
+        const unprioritized = queue.priority[i] === Infinity;
+        const capacity = unprioritized ? wide + free - reserve : Infinity;
+        const available = unprioritized
+          ? Math.max(local, Math.min(local + free - minimumReserve, capacity))
+          : local + free;
         const minimum = localCost[i]! + delta[i]!;
         const price = minimum > available ? minimum : prices.cost(i, FULL, false, available);
         delta[i] = price - localCost[i]!;
@@ -427,7 +432,16 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
           }
           continue;
         }
-        extra[i] = prices.cost(i, FULL, true) - bandCost[i]! - delta[i]!;
+        // Without growth the leaf may keep its old margin. Otherwise
+        // the viewport and all incoming rows must fit together.
+        const limit = price <= local ? Math.max(price + (wide - local), capacity) : capacity;
+        const expanded = prices.cost(i, FULL, true, limit);
+        if (expanded > limit) {
+          // A partial price cannot supply an exact reserve on a retry.
+          deferred[rejected++] = i;
+          continue;
+        }
+        extra[i] = expanded - bandCost[i]! - delta[i]!;
       }
       const start = active.length;
       level[i] = replacement(region, prior);

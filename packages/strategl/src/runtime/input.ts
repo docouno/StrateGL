@@ -271,23 +271,25 @@ export function attachRuntimeInput(
           if (press.generation !== generation) {
             continue;
           }
-          if (!options.canResolve()) {
-            // Recheck the release in order once the new geometry is visible.
+          let deferred = !options.canResolve();
+          if (!deferred && hit.kind === press.kind && !press.changed(targetId(hit))) {
+            try {
+              deferred =
+                dispatchInput(controller, (input) =>
+                  input.applyClickHit(hit, toggle ? 'toggle' : 'replace'),
+                ) === null;
+            } catch (error) {
+              if (!failed) {
+                failed = true;
+                firstError = error;
+              }
+            }
+          }
+          // A pick or a later target read can invalidate the hit. Only retry
+          // uncommitted input still owned by this presentation.
+          if (deferred && press.generation === generation) {
             taps.unshift(tap);
             break;
-          }
-          if (hit.kind !== press.kind || press.changed(targetId(hit))) {
-            continue;
-          }
-          try {
-            dispatchInput(controller, (input) =>
-              input.applyClickHit(hit, toggle ? 'toggle' : 'replace'),
-            );
-          } catch (error) {
-            if (!failed) {
-              failed = true;
-              firstError = error;
-            }
           }
         }
       }

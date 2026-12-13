@@ -460,11 +460,14 @@ export function createLodFrame(
       const body = visit(part, level, margin);
       // Full is optional. The minimum summary still needs an exact price
       // even when it exceeds the budget, for requiredInstances.
-      const remaining = !wide && level === FULL ? limit - body : Infinity;
+      const remaining = level === FULL ? limit - body : Infinity;
       return remaining < 0 ? body : body + selectedCost(part, level, margin, remaining);
     },
-    focusCredit(part: number) {
-      return focused && part === cursor ? accepted.cost : 0;
+    focusCredit(part: number, wide: boolean) {
+      if (part !== cursor) {
+        return 0;
+      }
+      return (focused ? accepted.cost : 0) + (wide ? accepted.reserve : 0);
     },
     focusCost,
     accept() {

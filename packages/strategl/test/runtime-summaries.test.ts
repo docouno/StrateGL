@@ -530,9 +530,9 @@ function pricing(scene: PlacedScene) {
       { intent: { id: intent, revision: 1 }, focusOrigin, selected: new Set(selected) },
     );
     const view = frame.prepare(0, 0, true);
-    return { view, selection: frame.selection };
+    return { frame, view, selection: frame.selection };
   }
-  return { pages, price, choose };
+  return { pages, price, choose, camera };
 }
 
 it.each([
@@ -597,6 +597,62 @@ it.each([3, 4])('stops pricing %i selected outlines once Full cannot fit', (coun
   const { view } = choose(64, () => 1, ['0', '1', '2', '3'].slice(0, count), null);
   expect(view.detailAt(0)).toBe('coarse');
   expect(price.mock.calls.filter(([, detail]) => detail === 'full')).toHaveLength(1);
+});
+
+it.each([4, 5])('bounds work just outside the viewport with %i selected targets', (count) => {
+  const { price, choose, camera } = pricing(
+    placed([
+      [11, 11, 1, 1],
+      [13, 13, 1, 1],
+      [15, 15, 1, 1],
+      [17, 17, 1, 1],
+      [19, 11, 1, 1],
+    ]),
+  );
+  // The right edge of each diagonal footprint is four pixels left of the viewport.
+  camera.flyTo({ centerU: 24.5625, centerV: 3.4375, zoom: 64 }, 0);
+  price.mockImplementation((_, level) => (level === 'full' ? 100 : 6));
+  const selected = ['0', '1', '2', '3', 'R'].slice(0, count);
+  const { view } = choose(64, () => 1, selected, null);
+  expect(view.detailAt(4)).toBe('coarse');
+  expect(price.mock.calls.filter(([, detail]) => detail === 'full')).toHaveLength(1);
+  price.mockClear();
+  const wide = choose(500, () => 1, selected, null);
+  expect(wide.view.detailAt(4)).toBe('full');
+  expect(price.mock.calls.filter(([, detail]) => detail === 'full')).toHaveLength(4);
+});
+
+it('reserves the return of a focused object in a neighboring branch', () => {
+  const { scene } = layoutGraph({
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'other', parentId: 'root' },
+      { id: 'sub', parentId: 'root' },
+    ],
+    nodes: [
+      { id: 'peak', containerId: 'sub' },
+      { id: 'peer', containerId: 'other' },
+      { id: 'peer2', containerId: 'other' },
+    ],
+    landmarks: [],
+    edges: [],
+  });
+  const { pages, price, choose, camera } = pricing(scene);
+  camera.resize(640, 420);
+  camera.flyTo({ centerU: 4, centerV: 4, zoom: 40 }, 0);
+  price.mockImplementation((_, level) => (level === 'full' ? 80 : 6));
+  const sub = pages.summary.overview.model.regions.findIndex((region) => region.id === 'sub');
+  const full = pages.detail[sub]![0]!.full;
+  const { frame, selection } = choose(110, (id) => (id === full ? 60 : 1), ['peak'], 'peer');
+  frame.commit();
+  price.mockClear();
+  // The retained branch now needs the focus outline only in the band.
+  camera.flyTo({ centerU: 14.7, centerV: 14.7, zoom: 40 }, 0);
+  const view = frame.prepare(0, 1, true, selection);
+  expect(view.detailAt(0)).toBe('coarse');
+  const ids = price.mock.calls.filter(([, detail]) => detail === 'full').map(([id]) => id);
+  expect(ids).toContain('peer');
+  expect(ids).not.toContain('peak');
 });
 
 it.each([100, 300])('keeps focus in the neighboring branch at budget %i', (budget) => {

@@ -158,6 +158,57 @@ for (const phase of ['pointerdown', 'pointermove', 'pointerup'] as const) {
   });
 }
 
+for (const action of ['page', 'button', 'shadow', 'restored', 'redirect', 'blur'] as const) {
+  test(`respects focus changes on the first press (${action})`, async ({ page }) => {
+    const lab = await open(page, 'scene');
+    const focused = await lab.evaluateHandle(({ onHit }, action) => {
+      const { host } = window.runtimeLab;
+      const next = document.getElementById('sentinel')!;
+      const previous = host.appendChild(document.createElement('button'));
+      previous.style.cssText = 'position: absolute; left: 700px';
+      if (action === 'shadow') {
+        // Moving focus between these buttons leaves document.activeElement unchanged.
+        const owner = document.body.appendChild(document.createElement('div'));
+        host.style.cssText = 'width: 640px; height: 420px';
+        next.style.cssText = 'position: absolute; left: 650px';
+        owner.attachShadow({ mode: 'closed' }).append(host);
+      }
+      if (action !== 'page') {
+        previous.focus();
+      }
+      if (action === 'blur') {
+        onHit('pointerdown', () => previous.blur());
+        return () => document.activeElement === document.body;
+      }
+      if (action === 'redirect') {
+        previous.addEventListener('blur', () => next.focus(), { once: true });
+      } else {
+        onHit('pointerdown', () => {
+          next.focus();
+          if (action === 'restored') {
+            previous.focus();
+          }
+        });
+      }
+      return () => (action === 'restored' ? previous : next).matches(':focus');
+    }, action);
+    const { x, y } = await lab.evaluate(({ move }) => {
+      const { clientX, clientY } = move('A');
+      return { x: clientX, y: clientY };
+    });
+    await page.mouse.move(x, y);
+    expect(await lab.evaluate(({ engine }) => engine.interaction.hoveredId)).toBe('A');
+    await page.mouse.down();
+    expect(await focused.evaluate((check) => check())).toBe(true);
+    expect(await lab.evaluate(({ surface }) => surface.hasPointerCapture(1))).toBe(false);
+    await page.mouse.up();
+    expect(await lab.evaluate(({ engine }) => engine.interaction.selection)).toEqual([]);
+    await page.mouse.click(x, y);
+    expect(await lab.evaluate(({ surface }) => surface.matches(':focus'))).toBe(true);
+    expect(await lab.evaluate(({ engine }) => engine.interaction.selection)).toEqual(['A']);
+  });
+}
+
 for (const gesture of ['tap', 'pan']) {
   test(`keeps a native ${gesture} during a hover override`, async ({ page }) => {
     const lab = await open(page, 'scene');

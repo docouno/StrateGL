@@ -3,6 +3,7 @@ import {
   acceptsKeyboardInput,
   awaitingFocus,
   createInteractionControllerWithLifetime,
+  dispatchInput,
   type FocusChangeEvent,
   type HoverChangeEvent,
   type InteractionController,
@@ -140,7 +141,12 @@ function hit(controller: InteractionController, id: string) {
   };
 }
 
-function fixture(controlled = false, landmark = false, hasPresentation = () => true) {
+function fixture(
+  controlled = false,
+  landmark = false,
+  hasPresentation = () => true,
+  isHitCurrent = () => true,
+) {
   const focus = vi.fn<(event: FocusChangeEvent) => void>();
   const hover = vi.fn<(event: HoverChangeEvent) => void>();
   const selection = vi.fn();
@@ -157,7 +163,7 @@ function fixture(controlled = false, landmark = false, hasPresentation = () => t
       invalidate,
     },
     () => true,
-    undefined,
+    isHitCurrent,
     undefined,
     hasPresentation,
   );
@@ -283,6 +289,77 @@ it('keeps focus restoration when a newer selection interrupts activation', () =>
   show(open);
   expect(controller.focusedId).toBe('n3');
 });
+
+it.each([true, false])(
+  'keeps focus restoration if the last bounds read invalidates a native click, controlled=%s',
+  (controlled) => {
+    let current = true;
+    const { controller, presentation, open, closed, show, selection } = fixture(
+      controlled,
+      false,
+      undefined,
+      () => current,
+    );
+    show(open);
+    controller.setFocus('n3');
+    show(closed);
+    const intent = presentation.intent;
+    const before = controller.getHighlights();
+    const fragment = controller.snapshot.fragments[0]!;
+    const width = fragment.spanU;
+    // Both paths build an event target. Only internal selection also reads
+    // the bounds when constructing the highlight.
+    let remaining = controlled ? 1 : 2;
+    Object.defineProperty(fragment, 'spanU', {
+      get() {
+        if (--remaining === 0) {
+          current = false;
+        }
+        return width;
+      },
+    });
+    const result = dispatchInput(controller, (input) =>
+      input.applyClickHit({
+        kind: 'container',
+        id: 'R',
+        fragmentId: fragment.fragmentId,
+        fragmentIndex: 0,
+        geometryRevision: controller.snapshot.geometryRevision,
+        worldPoint: { u: 0, v: 0, z: 0 },
+      }),
+    );
+    expect(remaining).toBe(0);
+    expect(result).toBeNull();
+    expect(selection).not.toHaveBeenCalled();
+    expect(controller.getHighlights()).toBe(before);
+    expect(presentation.intent).toBe(intent);
+    expect(awaitingFocus(controller)).toBe(true);
+    current = true;
+    show(open);
+    expect(controller.focusedId).toBe('n3');
+  },
+);
+
+it.each(['applyClickHit', 'applyHoverHit'] as const)(
+  'reports a committed %s only once if a subscriber invalidates the hit',
+  (method) => {
+    let current = true;
+    const { controller, open, show, selection, hover } = fixture(
+      false,
+      false,
+      undefined,
+      () => current,
+    );
+    show(open);
+    controller.subscribe(() => {
+      current = false;
+    });
+    const target = hit(controller, 'n0');
+    expect(dispatchInput(controller, (input) => input[method](target))).toBeUndefined();
+    const event = method === 'applyClickHit' ? selection : hover;
+    expect(event.mock.calls).toMatchObject([[{ source: 'scene', hit: null }]]);
+  },
+);
 
 it.each(['during', 'after'])(
   'abandons a hover frame when focus changes %s target preparation',

@@ -42,6 +42,8 @@ export function open(host: HTMLElement, input: LayoutGraph, version: GraphVersio
 
 The [layout worker](worker.md) starts after mount returns. You can already set the camera, theme or projection. These changes keep the same keys. The initial fit uses the first complete root bounds once the surface has room. Explicit motion cancels the fit. Until the first successful frame, there are no pick targets or background taps.
 
+Installing, replacing or revoking a graph cancels camera flights. If this happens while the engine reads a camera command’s arguments, it ignores that command and `flyToEntity` returns `false`. When a fit option switches directly between two placed scenes, `flyToEntity` checks the ID again in the new scene.
+
 `onGraphState` reports the installation token, copied version and execution path (`worker`, `main` or `snapshot`). Keep the token with [controlled interaction proposals](picking-and-focus.md). A new installation always gets a fresh token, including retries with identical keys.
 
 - `loading` also reports a change of execution path. A rejected cache or unavailable worker supplies a diagnostic in `reason`.

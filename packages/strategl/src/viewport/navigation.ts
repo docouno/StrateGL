@@ -163,6 +163,45 @@ export function attachNavigation<Press>(
     approximateY = spanY !== camera.heightCss;
   }
 
+  function focusScope(): Document | ShadowRoot {
+    // Focus changes within a shadow tree can be invisible to the document.
+    let node = surface.getRootNode();
+    while (node instanceof view.ShadowRoot && !node.activeElement) {
+      node = node.host.getRootNode();
+    }
+    let root = node instanceof view.ShadowRoot ? node : surface.ownerDocument;
+    while (root.activeElement?.shadowRoot?.activeElement) {
+      root = root.activeElement.shadowRoot;
+    }
+    return root;
+  }
+
+  function interruptOnFocusChange(): void {
+    if (startingId !== undefined && focusScope().activeElement !== surface) {
+      blur();
+    }
+  }
+
+  function startTap(x: number, y: number): Press | null {
+    const root = focusScope();
+    const previous = root.activeElement;
+    if (previous === surface) {
+      return pointer!.startTap(x, y);
+    }
+    // Before the first surface focus there is no surface blur. Catch even
+    // a temporary transfer, then check for blur without a new focus target.
+    root.addEventListener('focusin', interruptOnFocusChange, true);
+    try {
+      const tap = pointer!.startTap(x, y);
+      if (root.activeElement !== previous) {
+        interruptOnFocusChange();
+      }
+      return tap;
+    } finally {
+      root.removeEventListener('focusin', interruptOnFocusChange, true);
+    }
+  }
+
   function down(event: PointerEvent): void {
     if (contactIndex(event.pointerId) >= 0) {
       return;
@@ -190,7 +229,7 @@ export function attachNavigation<Press>(
     startingId = event.pointerId;
     const tap =
       pointer && contacts.length === 0 && (event.pointerType !== 'touch' || event.isPrimary)
-        ? pointer.startTap(x, y)
+        ? startTap(x, y)
         : null;
     if (startingId !== event.pointerId) {
       return;
@@ -207,6 +246,11 @@ export function attachNavigation<Press>(
     }
     // Focus handlers may synchronously redirect focus or dispose the adapter.
     surface.focus({ preventScroll: true });
+    if (pointer && contacts.includes(contact) && focusScope().activeElement !== surface) {
+      // A blur handler on the previous control can prevent surface focus entirely.
+      blur();
+      return;
+    }
     if (!currentHover(intent)) {
       return;
     }

@@ -342,6 +342,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
   let generation = 0;
+  let graphRevision = 0;
   let revocation = 0;
   let pressed: PressGeometry | undefined;
   let debug: DebugFlags = {};
@@ -605,10 +606,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return false;
   }
 
+  function currentCameraCommand(revision: number): boolean {
+    active();
+    return graphRevision === revision;
+  }
+
   function requestFit(bounds: Bounds, options: Required<FitOptions>): void {
+    const revision = graphRevision;
     const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     readBounds(bounds, next);
-    active();
+    if (!currentCameraCommand(revision)) {
+      return;
+    }
     if (camera.mode === 'isometric') {
       validateIsometricFitBounds(next);
     }
@@ -1079,6 +1088,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   ): boolean {
     attachment!.canvas.style.visibility = 'hidden';
     const revision = ++generation;
+    // Cancel camera commands still reading host arguments, even if a getter
+    // switches from a placed scene to a graph and back to the same snapshot.
+    graphRevision++;
     graphNotification = undefined;
     waitingUploads = undefined;
     discardPresentation();
@@ -1575,7 +1587,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setWorldPack(value) {
       const current = editable();
-      const declaration = captureWorldPack(value);
+      const owner: ReadSignal = {
+        throwIfAborted() {
+          check(scene === current, 'Scene changed during preparation');
+        },
+      };
+      const declaration = captureWorldPack(value, owner);
       const nextWorld = compileWorldPack(declaration);
       const next = prepareScene(
         current.snapshot,
@@ -1584,7 +1601,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         current.accents,
         current.lod ? { maxInstances: current.lod.budget } : undefined,
       );
-      check(scene === current, 'Scene changed during preparation');
+      owner.throwIfAborted();
       publishScene(current, next, declaration);
     },
     setViewMode(mode) {
@@ -1621,23 +1638,33 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     zoomAt,
     flyTo(pose, durationMs) {
       active();
+      const revision = graphRevision;
       const { centerU, centerV, zoom } = pose;
-      active();
+      if (!currentCameraCommand(revision)) {
+        return;
+      }
       camera.flyTo({ centerU, centerV, zoom }, durationMs);
       fit = null;
       resizeAnchor = null;
     },
     fitBounds(bounds, options) {
       active();
-      requestFit(bounds, readFitOptions(options));
+      const revision = graphRevision;
+      const settings = readFitOptions(options);
+      if (currentCameraCommand(revision)) {
+        requestFit(bounds, settings);
+      }
     },
     flyToEntity(id, options) {
       active();
+      const revision = graphRevision;
       if (!controller!.getTarget(id)) {
         return false;
       }
       const settings = readFitOptions(options);
-      active();
+      if (!currentCameraCommand(revision)) {
+        return false;
+      }
       const target = controller!.getTarget(id);
       if (!target) {
         return false;

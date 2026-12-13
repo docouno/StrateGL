@@ -397,6 +397,33 @@ it('retries a Full page that only fits after a neighbor becomes cheaper', () => 
   expect(result.deferredExpansions).toBe(0);
 });
 
+it('retries a partially priced Full band when another leaf releases its reserve', () => {
+  const { select, part } = neighbors();
+  const camera = view('plan', 12, 22, 14);
+  const left = part('L');
+  const right = part('R');
+  const limits: (number | undefined)[] = [];
+  const result = select(camera, 100, automatic, {
+    cost(i, level, band, limit) {
+      if (i === right) {
+        return band && level !== FULL ? 30 : 10;
+      }
+      if (i !== left || level !== FULL) {
+        return i === left ? 20 : 10;
+      }
+      if (!band) {
+        return 40;
+      }
+      limits.push(limit);
+      return limit !== undefined && limit < 65 ? 65 : 80;
+    },
+  });
+  expect(limits).toEqual([60, 80]);
+  expect(result.level[left]).toBe(FULL);
+  expect(result.cost).toBe(60);
+  expect(result.deferredExpansions).toBe(0);
+});
+
 it('retries deferred detail when only the cost of incoming pages drops', () => {
   const { select, part } = neighbors();
   const camera = view('plan', 4, 23, 13.5);

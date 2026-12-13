@@ -1489,6 +1489,131 @@ test('follows a pending initial fit but preserves an explicit graph pose on scen
   expect(result.centered).toEqual({ x: 320, y: 210 });
 });
 
+for (const field of ['pose', 'bounds', 'options'] as const) {
+  test(
+    'preserves the graph fit after replacement while reading camera ' + field,
+    async ({ page }) => {
+      const handle = await overview(page);
+      await handle.evaluate(({ engine, source, options }, field) => {
+        const { bounds } = engine.interaction.getTarget('summit')!;
+        engine.setViewMode(field === 'bounds' ? 'isometric' : 'plan');
+        const replace = () => {
+          engine.revokeGraph();
+          engine.setGraph(
+            {
+              ...source,
+              layout: { origin: { u: 1_000_000, v: 1_000_000 } },
+              version: { ...source.version, layout: 'far' },
+            },
+            options,
+          );
+        };
+        if (field === 'pose') {
+          engine.flyTo({
+            get centerU() {
+              replace();
+              return bounds.minU;
+            },
+            centerV: bounds.minV,
+            zoom: 8,
+          });
+        } else if (field === 'bounds') {
+          engine.fitBounds({
+            ...bounds,
+            get minU() {
+              replace();
+              return bounds.minU;
+            },
+          });
+        } else {
+          engine.fitBounds(bounds, {
+            get paddingCss() {
+              replace();
+              return 5;
+            },
+          });
+        }
+      }, field);
+      await expect
+        .poll(() => handle.evaluate(({ states }) => states.at(-1)))
+        .toMatchObject({ stage: 'ready', version: { layout: 'far' } });
+      const stats = await handle.evaluate(({ engine }) => engine.getStats());
+      expect(stats.visibleInstances).toBeGreaterThan(0);
+      expect(stats.submittedInstances).toBeGreaterThan(0);
+    },
+  );
+}
+
+test('cancels a camera fit when a graph intervenes between identical scenes', async ({ page }) => {
+  const handle = await overview(page);
+  const result = await handle.evaluate(({ engine, source, options }) => {
+    const lab = window.runtimeLab;
+    const scene = lab.layout.packScene(lab.scene());
+    engine.setScene(scene);
+    const accepted = engine.flyToEntity('test-0', {
+      get paddingCss() {
+        engine.setGraph(source, options);
+        engine.setScene(scene);
+        return 10;
+      },
+    });
+    return { accepted, center: engine.project(8, 8, 0, { x: 0, y: 0 }) };
+  });
+  expect(result).toEqual({ accepted: false, center: { x: 320, y: 210 } });
+});
+
+for (const action of ['setGraph', 'setScene', 'dispose'] as const) {
+  test('stops reading a world pack and its released scene on ' + action, async ({ page }) => {
+    const handle = await overview(page);
+    const result = await handle.evaluate(({ engine, source, options }, action) => {
+      const { api, layout, scene } = window.runtimeLab;
+      const snapshot = layout.packScene(scene());
+      engine.setScene(snapshot, action === 'setScene' ? undefined : options);
+      const { schemaVersion } = snapshot;
+      let released = false;
+      const reads: string[] = [];
+      Object.defineProperty(snapshot, 'schemaVersion', {
+        get() {
+          if (released) {
+            reads.push('snapshot');
+          }
+          return schemaVersion;
+        },
+      });
+      try {
+        engine.setWorldPack({
+          ...api.Prisms,
+          get id() {
+            if (action === 'setGraph') {
+              engine.setGraph(source, options);
+            } else if (action === 'setScene') {
+              engine.setScene(layout.packScene(scene()));
+            } else {
+              engine.dispose();
+            }
+            released = true;
+            return api.Prisms.id;
+          },
+          get field() {
+            reads.push('pack');
+            return api.Prisms.field;
+          },
+        });
+      } catch (error) {
+        return { released, reads, error: error instanceof Error && error.message };
+      }
+    }, action);
+    expect(result).toEqual({
+      released: true,
+      reads: [],
+      error: 'Scene changed during preparation',
+    });
+    if (action === 'setGraph') {
+      await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('ready');
+    }
+  });
+}
+
 test('captures only declared world pack data on mount and replacement', async ({ page }) => {
   await runtimePage(page);
   const result = await page.evaluate(async () => {

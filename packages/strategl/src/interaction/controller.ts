@@ -227,7 +227,7 @@ type AccessibilityListener = (clear?: boolean) => void;
 
 // Only built-in input commands can throw this exact object. A host call
 // inside a getter, listener or formatter reports its own failure unchanged.
-const INTERRUPTED_INPUT = /* @__PURE__ */ new Error('Interaction installation changed');
+const INTERRUPTED_INPUT = /* @__PURE__ */ new Error('Interaction input interrupted');
 
 export function dispatchInput<T>(
   controller: InteractionController,
@@ -489,6 +489,14 @@ export function createInteractionControllerWithLifetime(
     }
   }
 
+  // A borrowed read can change the displayed shape without changing the
+  // installation or interaction revision. Only interrupt uncommitted hits.
+  function assertHitCurrent(native: boolean, hit: PickResult | null | undefined): void {
+    if (native && hit && !isHitCurrent()) {
+      throw INTERRUPTED_INPUT;
+    }
+  }
+
   function guardReads(): ReadSignal {
     const owner = generation;
     return { throwIfAborted: () => assertCurrent(owner) };
@@ -709,7 +717,8 @@ export function createInteractionControllerWithLifetime(
       nextSelectionSet,
       knownDelta,
       frame,
-      native,
+      native = false,
+      hit,
       refreshHover,
       checkingHover = false,
     }: {
@@ -717,6 +726,7 @@ export function createInteractionControllerWithLifetime(
       knownDelta?: SelectionDelta | undefined;
       frame?: PreparedInteraction;
       native?: boolean;
+      hit?: PickResult | null;
       refreshHover?: boolean;
       checkingHover?: boolean;
     } = {},
@@ -794,6 +804,7 @@ export function createInteractionControllerWithLifetime(
     if (before !== readRevision(checkingHover)) {
       return false;
     }
+    assertHitCurrent(native, hit);
     check(
       !highlightsChanged || highlightRevision < Number.MAX_SAFE_INTEGER,
       'Interaction highlight revision exhausted',
@@ -865,9 +876,11 @@ export function createInteractionControllerWithLifetime(
       } else if (id === null && previous.length === 1) {
         knownDelta = { id: previous[0]!, added: false };
       }
-      if (!commit(index, next, hoveredId, focusedId, { knownDelta, native })) {
+      if (!commit(index, next, hoveredId, focusedId, { knownDelta, native, hit })) {
         return false;
       }
+    } else {
+      assertHitCurrent(native, hit);
     }
     // Cancel a focus return only after all borrowed reads succeed. Even a
     // declined proposal or a click on empty background counts as activation.
@@ -949,10 +962,12 @@ export function createInteractionControllerWithLifetime(
     if (changed && hoverControlled && onHoverChange) {
       next = currentTarget(nextId, native);
       applied = before === readRevision();
+      assertHitCurrent(native, hit);
     } else if ((changed && !hoverControlled) || refreshHover) {
       applied = commit(index, selection, nextId, focusedId, {
         refreshHover,
         native,
+        hit,
         checkingHover: true,
       });
       next = hoveredTarget;
@@ -1003,6 +1018,7 @@ export function createInteractionControllerWithLifetime(
     const owner = generation;
     const id = validateHit(index, hit, point);
     assertCurrent(owner, native);
+    assertHitCurrent(native, hit);
     requirePresented(id);
     assertCurrent(owner, native);
     return id;
