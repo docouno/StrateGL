@@ -18,7 +18,105 @@ test('fits the visible ground when a port exceeds the isometric zoom range', asy
   expect(await page.evaluate(() => window.pyramidLab.calls.length)).toBe(1);
 });
 
+test('preserves a visible roof above the ground and fits again when it disappears', async ({
+  page,
+}) => {
+  const tower = (metric: number) =>
+    delivery(
+      {
+        containers: [{ id: 'R', parentId: null }],
+        nodes: [{ id: 'n', containerId: 'R', heightEnvelope: 64, attributes: { metric } }],
+        edges: [],
+        landmarks: [],
+      },
+      { ...version, data: String(metric) },
+      { minFreeSlots: 0 },
+    );
+  await pyramidPage(page, { initial: tower(1), mode: 'isometric' });
+  await ready(page);
+  const result = await page.evaluate(async (short) => {
+    const { engine, step, pixel } = window.runtimeLab;
+    const { scene, prepare, calls } = window.pyramidLab;
+    const z = Math.fround(0.995 * 64);
+    const center = 1.5 - Math.sqrt(1.5) * z;
+    const roof = () => engine.project(1.5, 1.5, z, { x: 0, y: 0 });
+    engine.flyTo({ centerU: center, centerV: center, zoom: 128 }, 0);
+    step();
+    const before = { point: roof(), color: pixel(320, 210) };
+    // At this pose only the tower needs to be drawn.
+    engine.setScene(scene, { lod: { maxInstances: 1 } });
+    await Promise.resolve();
+    const first = step();
+    const after = { point: roof(), color: pixel(320, 210) };
+    engine.setScene(prepare(short), { lod: { maxInstances: 32_000 } });
+    await Promise.resolve();
+    const second = step();
+    return {
+      before,
+      after,
+      states: [first.pyramid?.state, second.pyramid?.state],
+      ground: engine.project(1.5, 1.5, 0, { x: 0, y: 0 }),
+      reads: calls.length,
+    };
+  }, tower(0));
+  expect(result.states).toEqual(['ready', 'ready']);
+  expect(result.after).toEqual(result.before);
+  expect(result.before.color).toEqual([136, 136, 136, 255]);
+  expect(result.ground.y).toBeLessThan(420);
+  expect(result.reads).toBe(3);
+});
+
 for (const mode of ['plan', 'isometric'] as const) {
+  test('discards an unpresented fit after a budget error in ' + mode, async ({ page }) => {
+    const map = (count: number, offset: number) =>
+      delivery(
+        {
+          containers: [{ id: 'R', parentId: null }],
+          nodes: Array.from({ length: count }, (_, i) => ({
+            id: 'n' + i,
+            containerId: 'R',
+            attributes: { metric: Number(count === 1) },
+          })),
+          edges: [],
+          landmarks: [],
+        },
+        { ...version, data: String(count), layout: String(offset) },
+        { minFreeSlots: 0, origin: { u: offset, v: offset } },
+      );
+    await pyramidPage(page, { mode, maxInstances: 6, initial: map(1, 0) });
+    await ready(page);
+    const result = await page.evaluate(
+      async (large) => {
+        const { engine, step } = window.runtimeLab;
+        const { scene, prepare, calls } = window.pyramidLab;
+        const origin = () => engine.project(0, 0, 0, { x: 0, y: 0 });
+        engine.flyTo({ centerU: 3, centerV: 1, zoom: 32 }, 0);
+        const frame = step().frameId;
+        const before = origin();
+        engine.setScene(prepare(large));
+        await Promise.resolve();
+        const failed = step();
+        engine.setScene(scene);
+        await Promise.resolve();
+        return {
+          frame,
+          before,
+          failed: failed.frameId,
+          state: failed.pyramid?.state,
+          required: failed.requiredInstances,
+          retry: step().pyramid?.state,
+          after: origin(),
+          reads: calls.length,
+        };
+      },
+      map(16, 1_000_000),
+    );
+    expect(result).toMatchObject({ state: 'error', retry: 'ready', reads: 3 });
+    expect(result.required).toBeGreaterThan(6);
+    expect(result.failed).toBe(result.frame);
+    expect(result.after).toEqual(result.before);
+  });
+
   test('checks the advanced pose on the first ' + mode + ' frame', async ({ page }) => {
     await pyramidPage(page, { mode, motion: true });
     await ready(page);

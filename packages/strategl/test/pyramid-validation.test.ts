@@ -344,9 +344,41 @@ it('rejects references inconsistent with known terminal records and wrapper port
     landmarks: [],
     edges: [],
   });
-  for (const size of [{ byteLength: 956 }, { recordCount: 45 }]) {
+  for (const size of [
+    { byteLength: 956 },
+    { recordCount: 45 },
+    // The existing dictionary has no free pair X, p:X for the child.
+    { byteLength: 1004, recordCount: 47 },
+  ]) {
     chain(({ children }) => {
       Object.assign(children[0]!.ref, size);
+    }, /reference size/);
+  }
+});
+
+it('counts the complete owner repeated by every technical child', () => {
+  const ports = Array.from({ length: 512 }, (_, i) => ({
+    id: 'p' + i,
+    side: 'uMin' as const,
+    u: 0,
+    v: i / 513,
+    z: 0,
+  }));
+  const reject = probe({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R', ports },
+    ],
+    nodes: Array.from({ length: 257 }, (_, i) => ({ id: 'n' + i, containerId: 'A' })),
+    landmarks: [],
+    edges: [],
+  });
+  for (const size of [{ byteLength: 32_000 }, { recordCount: 1400 }]) {
+    reject(({ children }) => {
+      const child = children[0]!;
+      expect(child.childCount).toBe(2);
+      // The three copies of the ports alone take 49,152 bytes and 1,536 rows.
+      Object.assign(child.ref, size);
     }, /reference size/);
   }
 });
@@ -461,7 +493,7 @@ it('checks centered and intersecting height votes exposed by the child cut', () 
     expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
     expect(cell.blockHeight).toBeGreaterThan(0);
     Object.assign(cell, { blockHeight: 0 });
-  }, /contradict child votes/);
+  }, /contact heights/);
 
   const near = probe({
     containers: [...containers, { id: 'C', parentId: 'R' }],
@@ -500,23 +532,44 @@ it('checks centered and intersecting height votes exposed by the child cut', () 
     );
     paired(swap, /contradict child votes/);
   }
-  const contact = probe(
-    {
-      containers,
-      nodes: [
-        { id: 'a0', containerId: 'A', footprint: [80, 1] },
-        { id: 'a1', containerId: 'A', attributes: { metric: 0.5 } },
-        { id: 'b', containerId: 'B', attributes: { metric: 1 } },
-      ],
-      landmarks: [],
-      edges: [],
-    },
-    { gap: 140 },
-  );
-  contact(({ summary }) => {
-    const cell = summary.cells[1]!;
-    expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
-    expect(cell.blockHeight).toBeGreaterThan(0);
-    Object.assign(cell, { blockHeight: 0 });
-  }, /contradict child votes/);
 });
+
+for (const [width, gap] of [
+  [80, 140],
+  [250, 140],
+  [250, 3],
+] as const) {
+  it('checks contact heights across a child of width ' + width + ' with gap ' + gap, () => {
+    const contact = probe(
+      {
+        containers: [
+          { id: 'R', parentId: null },
+          { id: 'A', parentId: 'R' },
+          { id: 'B', parentId: 'R' },
+        ],
+        nodes: [
+          { id: 'a0', containerId: 'A', footprint: [width, 1] },
+          { id: 'a1', containerId: 'A', attributes: { metric: 0.5 } },
+          { id: 'b', containerId: 'B', attributes: { metric: 1 } },
+        ],
+        landmarks: [],
+        edges: [],
+      },
+      { gap },
+    );
+    contact(({ summary }) => {
+      const cell = summary.cells[1]!;
+      expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
+      expect(cell.blockHeight).toBeGreaterThan(0);
+      // This value is plausible within the parent alone.
+      Object.assign(cell, { blockHeight: 0.25 });
+    }, /contradict child votes/);
+    if (width === 250) {
+      contact(({ children }) => {
+        const cell = children[0]!.summary.cells[2]!;
+        expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
+        Object.assign(cell, { blockHeight: 0 });
+      }, /contact/);
+    }
+  });
+}

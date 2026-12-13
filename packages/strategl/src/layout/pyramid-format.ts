@@ -2,6 +2,7 @@ import { check, isPlainObject } from '../guards.js';
 import type { Port } from './model.js';
 import { overviewByteLength, overviewLeafCount } from './overview-index.js';
 import { treeLevelCount, treeNodeCount } from './packed-tree.js';
+import { MAX_PRIMARY_CHILDREN } from './summary-partition.js';
 import type {
   PyramidEntry,
   PyramidLimits,
@@ -228,6 +229,37 @@ export class PyramidPlan {
     }
   }
 
+  /** Lower bound for unseen physical children. A fragment named p:X
+   * needs an X too. Both can already be dictionary words, and p:X
+   * can itself be another child's logical ID. */
+  physicalNames(s: PyramidSummary, count: number): void {
+    if (!count) {
+      return;
+    }
+    let fragments = 0;
+    let pairs = 0;
+    for (const word of this.strings.keys()) {
+      if (word.length <= 2 || !word.startsWith('p:')) {
+        continue;
+      }
+      const id = word.slice(2);
+      if (id !== s.id && id !== s.parentId && id !== s.peak?.id) {
+        fragments++;
+        pairs += Number(this.strings.has(id));
+      }
+    }
+    const newFragments = Math.max(0, count - fragments);
+    // Each new word completes at most two pairs, one at either end.
+    const missing = Math.max(newFragments, Math.ceil((count - pairs) / 2));
+    this.rows.strings += missing;
+    this.stringBytes += 6 * missing + 4 * newFragments;
+  }
+
+  directLeaf(id: string): void {
+    this.rows.leaves++;
+    this.add('b:' + id);
+  }
+
   object(row: PyramidObject): void {
     this.rows.objects++;
     this.add(row.id);
@@ -341,6 +373,7 @@ export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
       rows.portals++;
       rows.points++;
       plan.grid(summary.cells);
+      plan.physicalNames(summary, 1);
       leaves *= 2;
     } else {
       const direct = summary.kind === 'direct' || !!summary.leaf;
@@ -353,14 +386,19 @@ export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
         // and each nonempty grid needs at least one run to encode them.
         rows.runs += nonempty;
         plan.copies += count;
+      } else if (count > childCount) {
+        // At least one child has a member besides its peak.
+        rows.runs++;
+        plan.copies++;
       }
+      let technical = childCount;
       if (!direct) {
         // A peak owned by this mixed primary must reappear in its own
         // direct block. Every other technical group needs two terminals.
-        const ownBlock = peak?.containerId === summary.id;
+        const ownBlock = peak?.containerId === summary.id || childCount > MAX_PRIMARY_CHILDREN;
         if (ownBlock) {
-          rows.leaves++;
-          if (peak.spanU === 1 && peak.spanV === 1) {
+          plan.directLeaf(summary.id);
+          if (peak?.containerId === summary.id && peak.spanU === 1 && peak.spanV === 1) {
             rows.grids++;
           }
         }
@@ -368,7 +406,12 @@ export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
         const physical = Math.max(Number(ownBlock), 2 * childCount - terminals);
         rows.portals += physical;
         rows.points += 4 * physical;
+        // An optional direct block can take one portal without a new primary.
+        const canHaveBlock = summary.kind === 'primary' && (ownBlock || count > 1);
+        plan.physicalNames(summary, physical - Number(canHaveBlock && physical > 0));
+        technical = Number(ownBlock);
       }
+      rows.ports += technical * (summary.fragment.ports?.length ?? 0);
     }
   }
   const { recordCount, byteLength } = plan.measure(ref.version, leaves);

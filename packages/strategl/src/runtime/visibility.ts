@@ -1,8 +1,12 @@
 import type { TargetIndex } from '../interaction/target-index.js';
 import type { ObjectColumns } from '../layout/columns.js';
+import { COARSE, SUMMARY } from '../layout/detail.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
+import { RUN_STRIDE } from '../layout/summary-grid.js';
 import type { CameraView } from '../viewport/camera.js';
 import { intersectsFrustum, ISO_HEIGHT, upper } from '../viewport/geometry.js';
+import type { PyramidView } from './pyramid-view.js';
+import type { RegionView } from './region-view.js';
 
 export function reserveMargin(camera: CameraView): number {
   return 1 + 0.011 * Math.max(camera.widthCss, camera.heightCss);
@@ -47,6 +51,84 @@ export function intersects(camera: CameraView, bounds: Bounds, marginCss = 0): b
     bounds.maxV - centerV,
     bounds.maxHeightZ,
   );
+}
+
+/** Only needed on replacement when the ground is off screen. A tall
+ * envelope or a port alone cannot make the new cut visible. */
+export function visiblePyramidVolume(
+  camera: CameraView,
+  snapshot: PyramidView,
+  view: RegionView,
+  margin: number,
+): boolean {
+  if (camera.mode === 'plan') {
+    return false;
+  }
+  const { centerU, centerV } = camera;
+  function visibleObject(rank: number): boolean {
+    const shape = snapshot.silhouettes[rank]!;
+    if (shape.type === 'boxes') {
+      const row = snapshot.objects[rank]!;
+      const u = row.u - centerU;
+      const v = row.v - centerV;
+      for (const { min, max } of shape.boxes) {
+        if (
+          intersectsLocal(
+            camera,
+            margin,
+            u + min[0],
+            v + min[1],
+            min[2],
+            u + max[0],
+            v + max[1],
+            max[2],
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  for (const part of view.active) {
+    const { rows, peak, fragment, cells } = view.model.regions[part]!;
+    if (view.level[part] === COARSE && rows.some(visibleObject)) {
+      return true;
+    }
+    if (view.level[part] !== SUMMARY) {
+      continue;
+    }
+    if (peak && visibleObject(peak.rank)) {
+      return true;
+    }
+    for (const { runs, blockHeight, peakOffset } of cells) {
+      let row = 0;
+      for (let i = 0; i < runs.length; i += RUN_STRIDE) {
+        const v = fragment.v + runs[i + 1]! - centerV;
+        for (let j = 0; j < runs[i + 5]!; j++, row++) {
+          if (row === peakOffset) {
+            continue;
+          }
+          const u = fragment.u + (runs[i]! + j * runs[i + 4]!) - centerU;
+          if (
+            intersectsLocal(
+              camera,
+              margin,
+              u,
+              v,
+              0,
+              u + runs[i + 2]!,
+              v + runs[i + 3]!,
+              blockHeight,
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /** Fast path for a subtree whose projected envelope fits entirely in the view. */

@@ -20,6 +20,14 @@ function hasCenter(cell: Box, box: Box): boolean {
   return u >= 0 && u < cell.spanU && v >= 0 && v < cell.spanV;
 }
 
+function containsPeakCenter(cell: SummaryCell, peak: Box): boolean {
+  if (!cell.far) {
+    return cell.peakOffset !== -1;
+  }
+  const { minU, minV } = cell.bounds;
+  return hasCenter({ u: minU, v: minV, spanU: cell.spanU, spanV: cell.spanV }, peak);
+}
+
 function checkHeights(c: SummaryCell, s: PyramidSummary, promoted: boolean): void {
   const { count, heightSum, meanHeight, maxHeight, blockCount, blockHeight } = c;
   const peak = s.peak!;
@@ -173,6 +181,7 @@ export function validatePyramidCells(s: PyramidSummary): Box[] {
   let count = 0;
   let area = 0;
   let sum = 0;
+  let residualSum = 0;
   let peakArea = 0;
   let found = false;
   let previous: SummaryCell | undefined;
@@ -202,6 +211,10 @@ export function validatePyramidCells(s: PyramidSummary): Box[] {
     const promoted = hasCenter(cell, peak);
     peakArea += intersection(cell, peak);
     checkHeights(c, s, promoted);
+    if (grid.far && c.count > Number(promoted)) {
+      // Sum the disjoint center votes without subtracting a dominant peak.
+      residualSum += c.blockHeight * c.blockCount;
+    }
     checkSupports(c, s, exact, cell, promoted);
     found ||= promoted;
     count += c.count;
@@ -232,28 +245,61 @@ export function validatePyramidCells(s: PyramidSummary): Box[] {
     }
     return exact;
   }
+  for (const c of cells) {
+    if (c.blockCount && c.count === Number(containsPeakCenter(c, peak))) {
+      // A contact-only block is a subset of the non-peak objects.
+      const contacts = c.blockHeight * c.blockCount;
+      const upper = contacts + (s.count - 1 - c.blockCount) * peak.height;
+      check(
+        (contacts <= residualSum || sameSum(contacts, residualSum, s.count)) &&
+          (upper >= residualSum || sameSum(upper, residualSum, s.count)),
+        'Inconsistent pyramid contact heights',
+      );
+    }
+  }
   return [peak];
 }
 
 // A child block supplies a known sum only if all of its residual members
 // vote together here. A near grid exposes their individual footprints.
-// In a far grid only the range containing their centers is available.
 function votesTogether(
   cell: Box,
   centers: number,
   block: SummaryCell,
+  child: PyramidSummary,
   rows: Box[],
   start: number,
 ): boolean {
   if (block.far) {
     const b = block.bounds;
-    return (
-      centers > 0 &&
-      b.minU >= cell.u &&
-      b.minV >= cell.v &&
-      b.maxU <= cell.u + cell.spanU &&
-      b.maxV <= cell.v + cell.spanV
-    );
+    if (
+      b.maxU <= cell.u ||
+      b.maxV <= cell.v ||
+      b.minU >= cell.u + cell.spanU ||
+      b.minV >= cell.v + cell.spanV
+    ) {
+      return false;
+    }
+    // The clipped runs contain every residual contact. A single contact
+    // is an exact rectangle, even across a parent grid line.
+    const single =
+      !centers &&
+      block.blockCount === 1 &&
+      (child.count === 2 || block.count === Number(containsPeakCenter(block, child.peak!)));
+    const { runs } = block;
+    for (let i = 0; i < runs.length; i += RUN_STRIDE) {
+      const u = child.fragment.u + runs[i]!;
+      const v = child.fragment.v + runs[i + 1]!;
+      const endU = u + runs[i + 2]!;
+      const endV = v + runs[i + 3]!;
+      if (single) {
+        return u < cell.u + cell.spanU && v < cell.v + cell.spanV && endU > cell.u && endV > cell.v;
+      }
+      if (u < cell.u || v < cell.v || endU > cell.u + cell.spanU || endV > cell.v + cell.spanV) {
+        return false;
+      }
+    }
+    return true;
   }
   for (let i = 0; i < block.count; i++) {
     if (i === block.peakOffset) {
@@ -286,10 +332,12 @@ export function validateChildVotes(
     }
     let votes = 0;
     let sum = 0;
+    let uncertainty = 0;
     let max = 0;
     let exactMax = true;
     for (let i = 0; i < children.length; i++) {
-      const { peak: item, cells, bounds } = children[i]!.summary;
+      const child = children[i]!.summary;
+      const { peak: item, cells, bounds } = child;
       if (
         !item ||
         bounds.minU >= cell.u + cell.spanU ||
@@ -311,21 +359,33 @@ export function validateChildVotes(
         }
       }
       let start = 0;
+      let contacts = 0;
+      let lower = 0;
+      let upper = 0;
       for (const block of cells) {
         const offset = start;
         start += block.count;
-        if (
-          !block.count ||
-          !block.blockCount ||
-          !votesTogether(cell, centers, block, cuts[i]!, offset)
-        ) {
+        if (!block.blockCount || !votesTogether(cell, centers, block, child, cuts[i]!, offset)) {
           continue;
         }
-        const b = block.bounds;
-        const promoted = block.far
-          ? hasCenter({ u: b.minU, v: b.minV, spanU: block.spanU, spanV: block.spanV }, item)
-          : block.peakOffset !== -1;
+        const promoted = containsPeakCenter(block, item);
         const n = block.count - Number(promoted);
+        if (block.far && !centers) {
+          // A footprint can touch several nested cells. Each cell gives
+          // independent bounds on the same set of parent contacts. Only
+          // different children are guaranteed to have disjoint members.
+          check(!n || child.count === 2, 'Pyramid contact cell excludes child centers');
+          const size = block.blockCount;
+          const height = size * block.blockHeight;
+          const next = Math.max(contacts, size);
+          lower = Math.max(lower, height);
+          upper = Math.min(
+            upper + (next - contacts) * item.height,
+            height + (next - size) * item.height,
+          );
+          contacts = next;
+          continue;
+        }
         if (!n) {
           continue;
         }
@@ -338,9 +398,13 @@ export function validateChildVotes(
           exactMax = false;
         }
       }
+      votes += contacts;
+      sum += lower;
+      uncertainty += upper - lower;
     }
     const total = c.blockHeight * c.blockCount;
-    const upper = sum + (c.blockCount - votes) * (centers ? c.maxHeight : peak.height);
+    const upper =
+      sum + uncertainty + (c.blockCount - votes) * (centers ? c.maxHeight : peak.height);
     check(
       (!centers ||
         (c.maxHeight >= max && (!exactMax || votes !== c.count || c.maxHeight === max))) &&

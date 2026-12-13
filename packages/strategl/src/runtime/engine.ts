@@ -73,6 +73,7 @@ import {
   prepareScene,
   preparePyramidScene,
   checkLodBudget,
+  type PyramidBinding,
   type SceneBinding,
   type SnapshotBinding,
 } from './scene.js';
@@ -85,7 +86,7 @@ import {
   type PyramidState,
 } from './pyramid-source.js';
 import { assertPyramidAttached, type SceneData } from './pyramid-view.js';
-import { intersects } from './visibility.js';
+import { intersects, visiblePyramidVolume } from './visibility.js';
 
 export type { PyramidScene, PyramidState } from './pyramid-source.js';
 export type ReducedMotion = 'system' | boolean;
@@ -403,6 +404,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   // is pending. Never keep that map's data or access version alive here.
   let cameraMap: CameraMap | undefined;
   let fittingOpening = false;
+  let poseBeforeFit: CameraPose | undefined;
   const camera = createViewportCamera({
     ...(mode === undefined ? {} : { mode }),
     invalidate() {
@@ -689,17 +691,24 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   // The fit uses the first confirmed surface and the actual projection of
   // this frame. Only the ground and rendered heights matter. An invisible
   // port may extend the culling envelope far beyond the viewport.
-  function prepareOpening(bounds: Bounds): boolean {
+  function prepareOpening({ bounds, snapshot }: PyramidBinding, now: number): RegionView {
     const ground = { ...bounds, maxHeightZ: 0 };
-    const inset = Math.min(camera.widthCss, camera.heightCss) / 4;
-    const margin = -Math.min(inset, 0.5 / dpr);
-    if (cameraMap && intersects(camera, ground, margin)) {
-      return false;
+    const paddingCss = Math.min(8, camera.widthCss / 4, camera.heightCss / 4);
+    const margin = -Math.min(paddingCss, 0.5 / dpr);
+    if (cameraMap && intersects(camera, bounds, margin)) {
+      const current = prepareCut(now);
+      if (
+        intersects(camera, ground, margin) ||
+        visiblePyramidVolume(camera, snapshot, current, margin)
+      ) {
+        return current;
+      }
     }
-    const paddingCss = Math.min(8, inset);
     const lift = ISO_HEIGHT * bounds.maxHeightZ * MIN_PLAN;
     const groundOnly = camera.mode === 'isometric' && lift > camera.heightCss - 2 * paddingCss;
     fit = null;
+    const { centerU, centerV, zoom } = camera;
+    poseBeforeFit = { centerU, centerV, zoom };
     fittingOpening = true;
     try {
       camera.fitBounds(groundOnly ? ground : bounds, { paddingCss, durationMs: 0 });
@@ -707,7 +716,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       fittingOpening = false;
     }
     check(intersects(camera, ground, margin), 'Cannot fit pyramid ground');
-    return true;
+    return prepareCut(now);
+  }
+
+  function preparePaint(pitch: number) {
+    const paint = worldPalette(world, camera.mode, theme, monochrome, pitch);
+    submission.background = paint.background;
+    submission.palette = paint.palette;
+    return paint.style;
+  }
+
+  function prepareCut(now: number): RegionView {
+    const style = preparePaint(camera.cellPitchCss(1));
+    const margin = strokeMarginCss(style, camera, camera.widthCss, camera.heightCss);
+    return lodFrame!.prepare(margin, now, reduce, selection, regions);
   }
 
   function frame(now: number): void {
@@ -743,18 +765,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (binding.storage === 'pyramid') {
         try {
           assertPyramidAttached(binding.snapshot);
-          if (opening && prepareOpening(binding.bounds)) {
-            animated = false;
-          }
         } catch (error) {
           failSource(error);
           return;
         }
       }
-      const pitch = camera.cellPitchCss(1);
-      const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
-      submission.background = paint.background;
-      submission.palette = paint.palette;
       submission.widthPx = widthPx;
       submission.heightPx = heightPx;
       submission.views = previews!.collect(
@@ -768,7 +783,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       let visible: number;
       let detail: AssemblyDetail;
       if (binding.lod) {
-        const margin = strokeMarginCss(paint.style, camera, camera.widthCss, camera.heightCss);
         lodFrame ??= createLodFrame(
           binding.lod,
           getControllerTargetIndex(controller!)!,
@@ -778,7 +792,19 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           highlights!,
           presentation!,
         );
-        candidate = lodFrame.prepare(margin, now, reduce, selection, regions);
+        if (opening) {
+          try {
+            candidate = prepareOpening(binding, now);
+            if (poseBeforeFit) {
+              animated = false;
+            }
+          } catch (error) {
+            failSource(error);
+            return;
+          }
+        } else {
+          candidate = prepareCut(now);
+        }
         if (
           opening &&
           (!candidate.targets.slots.length ||
@@ -795,7 +821,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         detail = 'coarse';
       } else {
         check(binding.storage === 'snapshot', 'Missing pyramid LOD');
-        frustum.marginCss = strokeMarginCss(paint.style, camera, widthPx, heightPx);
+        const pitch = camera.cellPitchCss(1);
+        frustum.marginCss = strokeMarginCss(preparePaint(pitch), camera, widthPx, heightPx);
         queryFrustumChunks(binding.index, camera, frustum);
         visible = binding.countVisible(camera, chunks, frustum.marginCss);
         detail = chooseDetail(directDetail, visible, pitch);
@@ -912,6 +939,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         canvas.style.visibility = '';
       }
       if (opening) {
+        poseBeforeFit = undefined;
         pyramid = Object.freeze({ state: 'ready', error: null });
         const { source, view } = binding.snapshot.part.ref.version;
         cameraMap = { source, view };
@@ -936,6 +964,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
     } finally {
+      // The fit belongs to the candidate until its first successful draw.
+      if (poseBeforeFit && scene === binding) {
+        camera.flyTo(poseBeforeFit, 0);
+        poseBeforeFit = undefined;
+      }
       candidate = undefined;
       preparing = false;
       continuous = frameQueued;
@@ -1094,7 +1127,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     regions = selection = candidate = undefined;
     pressed = undefined;
     fit = resizeAnchor = null;
-    camera.flyTo(camera, 0);
+    camera.flyTo(poseBeforeFit ?? camera, 0);
+    poseBeforeFit = undefined;
     stopFrames();
     Object.assign(sample, {
       detail: 'empty',
