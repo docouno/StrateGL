@@ -15,16 +15,16 @@ const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
 
 /** Re-encode the modified records with a consistent byte directory and fresh index.
  * A rejection must come from the reader, even for an otherwise valid wire image. */
-function probe(graph: LayoutGraph, layout: LayoutOptions = {}) {
+function probe(graph: LayoutGraph, layout: LayoutOptions = {}, keys = version) {
   const packets = new Map<number, ArrayBuffer>();
-  const root = buildLayoutPyramid(graph, { limits, version, layout }, (ref, bytes) => {
+  const root = buildLayoutPyramid(graph, { limits, version: keys, layout }, (ref, bytes) => {
     packets.set(ref.partId, bytes);
   });
   const result = openPyramidPart(packets.get(root.partId)!, { kind: 'root', ref: root }, limits);
   return (edit: (part: PyramidPart) => void, expected: RegExp) => {
     const input = structuredClone(result);
     edit(input);
-    const { ref, buffer } = encodePyramidPart(input, version, root.partId, limits);
+    const { ref, buffer } = encodePyramidPart(input, keys, root.partId, limits);
     expect(() => openPyramidPart(buffer, { kind: 'root', ref }, limits)).toThrow(expected);
   };
 }
@@ -383,6 +383,79 @@ it('counts the complete owner repeated by every technical child', () => {
   }
 });
 
+it('budgets both dimensions for a complete choice of child kinds', () => {
+  const root = [
+    { id: 'R', parentId: null },
+    { id: 'A', parentId: 'R' },
+  ];
+  const containers = [...root, { id: 'C', parentId: 'A' }, { id: 'D', parentId: 'A' }];
+  const empty = { edges: [], landmarks: [] };
+  const checkSize = (
+    graph: LayoutGraph,
+    byteLength: number,
+    recordCount: number,
+    layout?: LayoutOptions,
+  ) => {
+    probe(graph, layout)(({ children }) => {
+      Object.assign(children[0]!.ref, { byteLength, recordCount });
+    }, /reference size/);
+  };
+  // An 8x8 grid cell can cover at most 64 units of area, even with one member.
+  checkSize(
+    { ...empty, containers, nodes: [{ id: 'a', containerId: 'C', footprint: [64, 64] }] },
+    16_000,
+    160,
+    { minFreeSlots: 0 },
+  );
+  // An alternative to a second primary must include the direct leaf.
+  checkSize(
+    { ...empty, containers, nodes: ['n0', 'n1'].map((id) => ({ id, containerId: 'C' })) },
+    2136,
+    77,
+  );
+  // Every branch needs either the physical crossing or the owner's ports.
+  const ports = Array.from({ length: 6 }, (_, i) => ({
+    id: 'q' + i,
+    side: 'uMin' as const,
+    u: 0,
+    v: i / 7,
+    z: 0,
+  }));
+  checkSize(
+    {
+      ...empty,
+      nodes: [],
+      containers: [
+        root[0]!,
+        { ...root[1]!, ports },
+        ...Array.from({ length: 9 }, (_, i) => ({ id: 'c' + i, parentId: 'A' })),
+      ],
+    },
+    2000,
+    72,
+  );
+});
+
+it('accounts for the length of a reused logical name when a wrapper has one spare word', () => {
+  const keys = { source: 'demo', view: 'prisms', data: '1', access: 'public', layout: 'grid' };
+  const chain = (ids: string[]) =>
+    probe(
+      {
+        containers: ids.map((id, i) => ({ id, parentId: ids[i - 1] ?? null })),
+        edges: [],
+        nodes: [],
+        landmarks: [],
+      },
+      {},
+      keys,
+    );
+  // The shortest available base is p:1. One new word must fit p:p:1.
+  chain(['1', 'AA', 'p:1', 'B']);
+  chain(['1', 'AA', 'B'])(({ children }) => {
+    Object.assign(children[0]!.ref, { byteLength: 1060, recordCount: 46 });
+  }, /reference size/);
+});
+
 it('preserves the physical owner and extent of a coincident wrapper', () => {
   const reject = probe({
     containers: [
@@ -557,14 +630,23 @@ for (const [width, gap] of [
       },
       { gap },
     );
-    contact(({ summary }) => {
+    contact(({ summary, children }) => {
       const cell = summary.cells[1]!;
       expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
       expect(cell.blockHeight).toBeGreaterThan(0);
       // This value is plausible within the parent alone.
-      Object.assign(cell, { blockHeight: 0.25 });
+      Object.assign(cell, { blockHeight: children[0]!.summary.peak!.height });
     }, /contradict child votes/);
     if (width === 250) {
+      contact(({ summary }) => {
+        const cell = summary.cells[1]!;
+        expect(cell.runs[3]).toBe(1);
+        cell.runs[3] = 2;
+      }, /coverage/);
+      contact(({ summary }) => {
+        const runs = summary.cells[1]!.runs;
+        runs[1] = runs[1]! + 1;
+      }, /contradict child footprints/);
       contact(({ children }) => {
         const cell = children[0]!.summary.cells[2]!;
         expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
@@ -573,3 +655,62 @@ for (const [width, gap] of [
     }
   });
 }
+
+it('bounds contacts by the heights of the remaining centers', () => {
+  for (const [first, last, padding] of [
+    [250, 1, 2],
+    [80, 78, 13],
+  ] as const) {
+    const reject = probe(
+      {
+        containers: [
+          { id: 'R', parentId: null },
+          { id: 'A', parentId: 'R' },
+          { id: 'B', parentId: 'R' },
+        ],
+        nodes: [first, 1, last].map((width, i) => ({
+          id: 'a' + i,
+          containerId: 'A',
+          footprint: [width, 1] as const,
+          attributes: { metric: Number(i === 1) },
+        })),
+        edges: [],
+        landmarks: [],
+      },
+      { gap: 140, padding },
+    );
+    reject(({ summary, children }) => {
+      const cell = first === 250 ? children[0]!.summary.cells[8]! : summary.cells[1]!;
+      expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
+      Object.assign(cell, { blockHeight: 0 });
+    }, /contact/);
+  }
+});
+
+it('keeps the height bounds of a near group crossing a parent cell boundary', () => {
+  const reject = probe(
+    {
+      containers: [
+        { id: 'R', parentId: null },
+        { id: 'A', parentId: 'R' },
+        { id: 'B', parentId: 'R' },
+      ],
+      nodes: [
+        { id: 'a0', containerId: 'A', footprint: [80, 1] },
+        { id: 'a1', containerId: 'A', attributes: { metric: 1 } },
+        { id: 'a2', containerId: 'A', footprint: [78, 1] },
+        { id: 'b', containerId: 'B', attributes: { metric: 0.5 } },
+      ],
+      edges: [],
+      landmarks: [],
+    },
+    { gap: 140, padding: 13 },
+  );
+  reject(({ summary, children }) => {
+    // Both members of A's split group have the same height. A different
+    // height in R is possible only for the distant member of B.
+    const cell = summary.cells[1]!;
+    expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
+    Object.assign(cell, { blockHeight: children[1]!.summary.peak!.height });
+  }, /contradict child votes/);
+});

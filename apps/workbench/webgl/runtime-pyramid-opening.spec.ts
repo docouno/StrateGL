@@ -66,6 +66,59 @@ test('preserves a visible roof above the ground and fits again when it disappear
   expect(result.reads).toBe(3);
 });
 
+test('reports the cost at a visible roof even when the budget rejects the cut', async ({
+  page,
+}) => {
+  const initial = delivery(
+    {
+      containers: [{ id: 'R', parentId: null }],
+      nodes: ['n0', 'n1'].map((id) => ({
+        id,
+        containerId: 'R',
+        heightEnvelope: 64,
+        attributes: { metric: 1 },
+      })),
+      edges: [],
+      landmarks: [],
+    },
+    version,
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+  await pyramidPage(page, { initial, mode: 'isometric' });
+  await ready(page);
+  const proof = await page.evaluate(async () => {
+    const { engine, step, pixel } = window.runtimeLab;
+    const { scene, calls } = window.pyramidLab;
+    const center = 1.5 - Math.sqrt(1.5) * 64 * Math.fround(0.995);
+    engine.flyTo({ centerU: center, centerV: center, zoom: 128 }, 0);
+    step();
+    const before = pixel(320, 210);
+    engine.setScene(scene, { lod: { maxInstances: 1 } });
+    await Promise.resolve();
+    const failed = step();
+    engine.setScene(scene, { lod: { maxInstances: 2 } });
+    await Promise.resolve();
+    const retry = step();
+    return {
+      state: failed.pyramid?.state,
+      minimum: failed.requiredInstances,
+      submitted: retry.submittedInstances,
+      retry: retry.pyramid?.state,
+      before,
+      after: pixel(320, 210),
+      reads: calls.length,
+    };
+  });
+  expect(proof).toMatchObject({
+    state: 'error',
+    minimum: 2,
+    submitted: 2,
+    retry: 'ready',
+    reads: 3,
+  });
+  expect(proof.after).toEqual(proof.before);
+});
+
 for (const mode of ['plan', 'isometric'] as const) {
   test('discards an unpresented fit after a budget error in ' + mode, async ({ page }) => {
     const map = (count: number, offset: number) =>

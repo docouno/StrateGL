@@ -2,6 +2,7 @@ import { check, isPlainObject } from '../guards.js';
 import type { Port } from './model.js';
 import { overviewByteLength, overviewLeafCount } from './overview-index.js';
 import { treeLevelCount, treeNodeCount } from './packed-tree.js';
+import { gridFor } from './summary-grid.js';
 import { MAX_PRIMARY_CHILDREN } from './summary-partition.js';
 import type {
   PyramidEntry,
@@ -229,32 +230,6 @@ export class PyramidPlan {
     }
   }
 
-  /** Lower bound for unseen physical children. A fragment named p:X
-   * needs an X too. Both can already be dictionary words, and p:X
-   * can itself be another child's logical ID. */
-  physicalNames(s: PyramidSummary, count: number): void {
-    if (!count) {
-      return;
-    }
-    let fragments = 0;
-    let pairs = 0;
-    for (const word of this.strings.keys()) {
-      if (word.length <= 2 || !word.startsWith('p:')) {
-        continue;
-      }
-      const id = word.slice(2);
-      if (id !== s.id && id !== s.parentId && id !== s.peak?.id) {
-        fragments++;
-        pairs += Number(this.strings.has(id));
-      }
-    }
-    const newFragments = Math.max(0, count - fragments);
-    // Each new word completes at most two pairs, one at either end.
-    const missing = Math.max(newFragments, Math.ceil((count - pairs) / 2));
-    this.rows.strings += missing;
-    this.stringBytes += 6 * missing + 4 * newFragments;
-  }
-
   directLeaf(id: string): void {
     this.rows.leaves++;
     this.add('b:' + id);
@@ -341,14 +316,129 @@ export class PyramidPlan {
   }
 }
 
-// Count records that must be repeated in the referenced part. A terminal
-// with zero or one object is completely determined by its summary.
-export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
+// Child IDs are distinct, but can reuse dictionary words. A new string
+// can complete two pairs if p:X is itself a logical ID.
+function namesFit(
+  s: PyramidSummary,
+  plan: PyramidPlan,
+  primaries: number,
+  records: number,
+  bytes: number,
+  paidRecords: number,
+): boolean {
+  const { strings } = plan;
+  if (!primaries || (records >= 2 * primaries && bytes - 4 * paidRecords >= 16 * primaries)) {
+    return true;
+  }
+  const eligible = (id: string) =>
+    id !== '' && id !== s.id && id !== s.parentId && id !== s.peak?.id;
+  let fragments = 0;
+  let pairs = 0;
+  for (const word of strings.keys()) {
+    if (word.startsWith('p:') && eligible(word.slice(2))) {
+      fragments++;
+      pairs += Number(strings.has(word.slice(2)));
+    }
+  }
+  if (pairs >= primaries) {
+    return true;
+  }
+  const newFragments = Math.max(0, primaries - fragments);
+  const missing = Math.max(newFragments, Math.ceil((primaries - pairs) / 2));
+  // Every additional record needs at least four bytes. Names also
+  // need a code unit, and fragments need their two-unit prefix.
+  const cost = 4 * Math.max(paidRecords, missing) + 2 * missing + 4 * newFragments;
+  if (records < missing || bytes < cost) {
+    return false;
+  }
+  if (records > 1) {
+    return true;
+  }
+  // With only one word left, the other end of every missing pair is
+  // already known. Its length determines the exact aligned cost.
+  function completes(word: string) {
+    if (
+      strings.has(word) ||
+      align(4 + 2 * word.length + plan.stringBytes) !== bytes + plan.stringBytes
+    ) {
+      return false;
+    }
+    const prefix = word.startsWith('p:') && eligible(word.slice(2)) && strings.has(word.slice(2));
+    const base = eligible(word) && strings.has('p:' + word);
+    return pairs + Number(prefix) + Number(base) >= primaries;
+  }
+  for (const word of strings.keys()) {
+    if (
+      (eligible(word) && completes('p:' + word)) ||
+      (word.startsWith('p:') && completes(word.slice(2)))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function fits(plan: PyramidPlan, child: PyramidEntry, leaves: number, primaries = 0): boolean {
+  const { ref, summary, childCount } = child;
+  const { recordCount, byteLength } = plan.measure(ref.version, leaves);
+  const bytes = ref.byteLength - byteLength;
+  const records = ref.recordCount - recordCount;
+  if (!childCount && summary.count <= 1) {
+    // All exact rows and names are already known.
+    return records === 0 && bytes === 0;
+  }
+  // Only a near grid can count repeated supports without more table bytes.
+  const repeats = childCount > 1 && summary.cells[0]?.far ? summary.count : 0;
+  const paidRecords = Math.max(0, records - repeats);
+  const room = bytes + align(plan.stringBytes) - plan.stringBytes;
+  return (
+    records >= 0 &&
+    bytes >= 0 &&
+    (bytes === 0 || records > 0 || plan.rows.strings > plan.strings.size) &&
+    bytes % (childCount > 1 ? 4 : 8) === 0 &&
+    4 * paidRecords <= room &&
+    namesFit(summary, plan, primaries, records, room, paidRecords)
+  );
+}
+
+// Each child has either its own crossing or a complete copy of its
+// physical owner. Check both budgets for the same split (fanout <= 9).
+function shelfFits(
+  plan: PyramidPlan,
+  child: PyramidEntry,
+  leaves: number,
+  direct: boolean,
+): boolean {
+  const { summary, childCount, firstTerminal, endTerminal } = child;
+  const { rows } = plan;
+  const { ports, portals, points } = rows;
+  const terminals = endTerminal - firstTerminal;
+  // A group contains at least two terminals. Small physical shelves
+  // emit all of their primaries directly.
+  const maxGroups =
+    summary.kind === 'primary' && terminals <= MAX_PRIMARY_CHILDREN
+      ? 0
+      : Math.min(childCount - Number(direct), terminals - childCount);
+  for (let groups = maxGroups; groups >= 0; groups--) {
+    const crossings = childCount - groups;
+    rows.ports = ports + (groups + Number(direct)) * (summary.fragment.ports?.length ?? 0);
+    rows.portals = portals + crossings;
+    rows.points = points + 4 * crossings;
+    if (fits(plan, child, leaves, crossings - Number(direct))) {
+      return true;
+    }
+  }
+  rows.ports = ports;
+  rows.portals = portals;
+  rows.points = points;
+  return false;
+}
+
+function childFits(child: PyramidEntry, worldPackId: string): boolean {
   const { ref, summary, childCount } = child;
   const plan = new PyramidPlan(ref.version, worldPackId, summary);
   const { rows } = plan;
-  const { count, peak } = summary;
-  const near = summary.cells[0]?.far === false;
+  const { count, peak, fragment, bounds, cells } = summary;
   let leaves = overviewLeafCount([summary], []);
   // The peak occurs again in an exact row or one immediate child.
   if (peak) {
@@ -356,79 +446,70 @@ export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
   }
   if (!childCount) {
     rows.objects += count - Number(!!peak);
-    leaves += count;
-    // Exact IDs are distinct and cannot name either known container.
-    // They can reuse version keys, fragment IDs and other dictionary words.
     const usable =
       rows.strings - 1 - Number(summary.parentId !== null) - Number(plan.strings.has(''));
     const missing = Math.max(0, count - usable);
     rows.strings += missing;
     plan.stringBytes += 6 * missing;
-  } else {
-    rows.entries += childCount;
-    rows.summaries += childCount;
-    rows.fragments += childCount;
-    if (childCount === 1) {
-      // The coincident primary repeats the grid and shares one portal point.
-      rows.portals++;
-      rows.points++;
-      plan.grid(summary.cells);
-      plan.physicalNames(summary, 1);
-      leaves *= 2;
-    } else {
-      const direct = summary.kind === 'direct' || !!summary.leaf;
-      const nonempty = direct ? childCount : Number(!!peak);
-      rows.objects += nonempty - Number(!!peak);
-      rows.cells += nonempty;
-      leaves += childCount + nonempty;
-      if (near) {
-        // Every contained grid is near too. Each object has one support,
-        // and each nonempty grid needs at least one run to encode them.
-        rows.runs += nonempty;
-        plan.copies += count;
-      } else if (count > childCount) {
-        // At least one child has a member besides its peak.
-        rows.runs++;
-        plan.copies++;
-      }
-      let technical = childCount;
-      if (!direct) {
-        // A peak owned by this mixed primary must reappear in its own
-        // direct block. Every other technical group needs two terminals.
-        const ownBlock = peak?.containerId === summary.id || childCount > MAX_PRIMARY_CHILDREN;
-        if (ownBlock) {
-          plan.directLeaf(summary.id);
-          if (peak?.containerId === summary.id && peak.spanU === 1 && peak.spanV === 1) {
-            rows.grids++;
-          }
-        }
-        const terminals = child.endTerminal - child.firstTerminal;
-        const physical = Math.max(Number(ownBlock), 2 * childCount - terminals);
-        rows.portals += physical;
-        rows.points += 4 * physical;
-        // An optional direct block can take one portal without a new primary.
-        const canHaveBlock = summary.kind === 'primary' && (ownBlock || count > 1);
-        plan.physicalNames(summary, physical - Number(canHaveBlock && physical > 0));
-        technical = Number(ownBlock);
-      }
-      rows.ports += technical * (summary.fragment.ports?.length ?? 0);
+    return fits(plan, child, leaves + count);
+  }
+
+  rows.entries += childCount;
+  rows.summaries += childCount;
+  rows.fragments += childCount;
+  if (childCount === 1) {
+    // A coincident primary repeats the grid and shares one portal point.
+    rows.portals++;
+    rows.points++;
+    plan.grid(cells);
+    return fits(plan, child, 2 * leaves, 1);
+  }
+
+  const split = summary.kind === 'direct' || !!summary.leaf;
+  const nonempty = split ? childCount : Number(!!peak);
+  rows.objects += nonempty - Number(!!peak);
+  leaves += childCount;
+  if (peak) {
+    // A contained grid cannot have a larger step. Every occupied unit
+    // needs coverage, and each center needs an indexed cell.
+    const { step, far } = gridFor(fragment, bounds, count, false);
+    const capacity = step * step;
+    const footprint = Math.ceil(peak.spanU / step) * Math.ceil(peak.spanV / step);
+    rows.cells += Math.max(footprint + nonempty - 1, Math.ceil(summary.occupiedArea / capacity));
+    const indexed = Math.max(nonempty, Math.ceil(count / capacity));
+    leaves += indexed;
+    if (!far) {
+      // One run is confined to a single row of an indexed cell. Adjacent
+      // objects have at least one free unit between them.
+      rows.runs += Math.max(indexed, Math.ceil(count / Math.ceil(step / 2)));
+      plan.copies += count;
+    } else if (count > childCount) {
+      rows.runs++;
+      plan.copies++;
     }
   }
-  const { recordCount, byteLength } = plan.measure(ref.version, leaves);
-  const bytes = ref.byteLength - byteLength;
-  const records = ref.recordCount - recordCount;
-  // An extra dictionary entry costs at least four bytes before alignment.
-  // Only a near grid can count repeated supports without more table bytes.
-  const padding = align(plan.stringBytes) - plan.stringBytes;
-  const repeats = childCount > 1 && !near ? count : 0;
-  check(
-    !childCount && count <= 1
-      ? records === 0 && bytes === 0
-      : records >= 0 &&
-          bytes >= 0 &&
-          (bytes === 0 || records > 0 || rows.strings > plan.strings.size) &&
-          bytes % (childCount > 1 ? 4 : 8) === 0 &&
-          records <= repeats + (bytes + padding) / 4,
-    'Invalid pyramid child reference size',
-  );
+  if (split) {
+    rows.ports += childCount * (fragment.ports?.length ?? 0);
+    return fits(plan, child, leaves);
+  }
+  const ownPeak = peak?.containerId === summary.id;
+  if (!ownPeak && childCount <= MAX_PRIMARY_CHILDREN && shelfFits(plan, child, leaves, false)) {
+    return true;
+  }
+  // A mixed shelf has one additional inset leaf. A peak in a different
+  // primary requires a separate nonempty branch.
+  if (summary.kind !== 'primary' || !peak || (!ownPeak && count < 2)) {
+    return false;
+  }
+  plan.directLeaf(summary.id);
+  if (!ownPeak) {
+    rows.objects++;
+  } else if (peak.spanU === 1 && peak.spanV === 1) {
+    rows.grids++;
+  }
+  return shelfFits(plan, child, leaves, true);
+}
+
+export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
+  check(childFits(child, worldPackId), 'Invalid pyramid child reference size');
 }

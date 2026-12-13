@@ -413,7 +413,7 @@ function checkChildren(part: PyramidPart, owners: Set<string>, supports: Box[]):
     );
   } else if (s.cells[0]?.far) {
     checkSlots(s, known);
-    validateFarExpansion(s, known);
+    validateFarExpansion(s, known, children);
   } else {
     // A near parent fits the same 16-by-16 limit for every contained child.
     // Different physical anchors can still put a footprint in a different cell.

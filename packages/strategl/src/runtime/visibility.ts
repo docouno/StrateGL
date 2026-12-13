@@ -90,12 +90,16 @@ export function visiblePyramidVolume(
     }
     return false;
   }
-  for (const part of view.active) {
+  // An over-budget cut has no active pages. Test the root that was
+  // priced so a visible roof keeps that pose and its required budget.
+  const rejected = view.targets.unsupported;
+  for (const part of rejected ? [view.model.root] : view.active) {
     const { rows, peak, fragment, cells } = view.model.regions[part]!;
-    if (view.level[part] === COARSE && rows.some(visibleObject)) {
+    const level = rejected ? SUMMARY : view.level[part];
+    if (level === COARSE && rows.some(visibleObject)) {
       return true;
     }
-    if (view.level[part] !== SUMMARY) {
+    if (level !== SUMMARY) {
       continue;
     }
     if (peak && visibleObject(peak.rank)) {
