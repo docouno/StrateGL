@@ -158,12 +158,7 @@ export function indexPortSteps(
   budget: ReadBudget,
   height?: number,
 ): Generator<void, Map<string, Port>> {
-  return portNameSteps(ports, owner, budget, (p) => {
-    checkPort(p, u, v, owner);
-    if (height !== undefined) {
-      checkPortHeight(p, height, owner);
-    }
-  });
+  return portNameSteps(ports, owner, budget, (p) => checkPort(p, u, v, owner, height));
 }
 
 export function* portNameSteps(
@@ -196,13 +191,7 @@ export function* portNameSteps(
   return byId;
 }
 
-function checkPortHeight(p: Port, height: number, owner: string): void {
-  if (p.z > height) {
-    throw new Error(`Port above heightEnvelope: ${owner}/${p.id}`);
-  }
-}
-
-export function checkPort(p: Port, u: number, v: number, owner: string): void {
+export function checkPort(p: Port, u: number, v: number, owner: string, height?: number): void {
   const onFace =
     (p.side === 'uMin' && p.u === 0) ||
     (p.side === 'uMax' && p.u === u) ||
@@ -216,6 +205,9 @@ export function checkPort(p: Port, u: number, v: number, owner: string): void {
     !(p.u >= 0 && p.u <= u && p.v >= 0 && p.v <= v && p.z >= 0)
   ) {
     throw new Error(`Invalid coordinates or side of port ${owner}/${p.id}`);
+  }
+  if (height !== undefined && p.z > height) {
+    throw new Error(`Port above heightEnvelope: ${owner}/${p.id}`);
   }
 }
 
@@ -534,7 +526,6 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
 
 export function verticalExtent(
   id: string,
-  ports: readonly Port[] | undefined,
   base: number,
   height: number,
 ): {
@@ -554,9 +545,6 @@ export function verticalExtent(
   const localTop = finite(Math.fround(baseZ + heightEnvelope), 'local top');
   if (height > 0 && !(localTop > baseZ)) {
     throw new Error(`Collapsed height of ${id}`);
-  }
-  for (const port of ports ?? []) {
-    checkPortHeight(port, height, id);
   }
   return { top, baseZ, heightEnvelope, localTop };
 }

@@ -135,6 +135,33 @@ const RING_POINTS = /* @__PURE__ */ Array.from({ length: 16 }, (_, index) => {
 });
 const FOOTPRINT_TICK_REACH = 0.18;
 const ORIGIN_CROSS_REACH = 0.21;
+const PORT_CROSS_SCALE = 0.45;
+
+/** Grid ticks and the origin cross always span distinct chunk-local points.
+ * A pack can choose a port radius too small for one or both arms to survive. */
+export function gridDebugRows(
+  object: ObjectDecorPlacement,
+  radiusWorld: number,
+  debug: DebugFlags,
+): number {
+  let rows = (debug.footprint ? 4 : 0) + (debug.origin ? 2 : 0);
+  if (!debug.ports) {
+    return rows;
+  }
+  const { u, v, footprint, ports } = object;
+  const reach = radiusWorld * PORT_CROSS_SCALE;
+  if (reach > Number.EPSILON * Math.max(u + footprint[0], v + footprint[1])) {
+    return rows + 2 * ports.length;
+  }
+  // Match addPolyline's samePoint test for a single axis.
+  for (const port of ports) {
+    const x = u + port.u;
+    const y = v + port.v;
+    rows += Number(Math.fround(x + reach - (x - reach)) !== 0);
+    rows += Number(Math.fround(y + reach - (y - reach)) !== 0);
+  }
+  return rows;
+}
 
 export function objectDecorRadius(radiusWorld: number): number {
   return Math.max(radiusWorld, FOOTPRINT_TICK_REACH, ORIGIN_CROSS_REACH);
@@ -195,7 +222,7 @@ export function appendObjectDecor(
         );
       }
       if (debug?.ports) {
-        addCross(out.contact, pu, pv, pz, radiusWorld * 0.45);
+        addCross(out.contact, pu, pv, pz, radiusWorld * PORT_CROSS_SCALE);
       }
     }
   }

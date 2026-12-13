@@ -303,17 +303,31 @@ function bindVariants<T>(
   };
 }
 
+interface SilhouetteKey {
+  readonly channel: 'stage' | 'height';
+  readonly attribute: string;
+}
+
 /** Resolve only the keys read by the silhouette, without building render resources. */
 export function silhouetteKeys(pack: WorldPack): {
-  node: readonly string[];
-  landmark: (kind: string) => readonly string[];
+  node: readonly SilhouetteKey[];
+  landmark: (kind: string) => readonly SilhouetteKey[];
 } {
   const { node, landmark } = bindVariants(
     checkObject(pack, 'WorldPack'),
     'WorldPack',
     (source, _, context) => {
       const channels = readChannels(source, context);
-      return [channels.get('stage'), channels.get('height')].filter((key) => key !== undefined);
+      const stage = channels.get('stage');
+      const height = channels.get('height');
+      const keys: SilhouetteKey[] = [];
+      if (stage !== undefined) {
+        keys.push({ channel: 'stage', attribute: stage });
+      }
+      if (height !== undefined && height !== stage) {
+        keys.push({ channel: 'height', attribute: height });
+      }
+      return keys;
     },
   );
   return { node, landmark };

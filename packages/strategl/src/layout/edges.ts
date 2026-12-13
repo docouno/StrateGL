@@ -1,8 +1,9 @@
 import { copyAttributeSteps } from './attributes.js';
-import type { Attributes, Edge, EdgeEnd, LayoutGraph, Node, Port } from './model.js';
+import type { Attributes, Edge, EdgeEnd, LayoutGraph, Port } from './model.js';
 import {
   afterRead,
   checkId,
+  indexPortSteps,
   portNameSteps,
   ReadBudget,
   readRow,
@@ -105,6 +106,8 @@ export function* encodeEdges(
   uint32(nodes.length + landmarks.length + containers.length, 'entity count');
   const ranks = new Ranks(new Array<string>(nodes.length + landmarks.length + containers.length));
   const ports = new Map<number, Map<string, Port>>();
+  const size = afterRead(edges.length, signal);
+  type Owner = Pick<LayoutGraph['nodes'][number], 'id' | 'ports' | 'footprint' | 'heightEnvelope'>;
   for (const key of ['containers', 'nodes', 'landmarks'] as const) {
     const rows = tables[key];
     const start =
@@ -114,10 +117,28 @@ export function* encodeEdges(
         yield;
         signal?.throwIfAborted();
       }
-      const { id, ports: names } = readRow<Pick<Node, 'id' | 'ports'>>(rows, i, key);
+      const row = readRow<Owner>(rows, i, key);
+      const { id, ports: names } = row;
       ranks.add(id, start + i, key === 'containers' ? 'container.id' : 'entity ID');
       if (names !== undefined) {
-        ports.set(start + i, yield* portNameSteps(names, id, budget));
+        // Check the whole object volume here. Container spans depend on placement.
+        let byId: Map<string, Port>;
+        if (key === 'containers') {
+          byId = yield* portNameSteps(names, id, budget);
+        } else {
+          const { footprint, heightEnvelope = 1 } = row;
+          byId = yield* indexPortSteps(
+            names,
+            footprint?.[0] ?? 1,
+            footprint?.[1] ?? 1,
+            id,
+            budget,
+            heightEnvelope,
+          );
+        }
+        if (size && byId.size) {
+          ports.set(start + i, byId);
+        }
       }
     }
   }
@@ -142,7 +163,6 @@ export function* encodeEdges(
     return portId;
   }
 
-  const size = afterRead(edges.length, signal);
   const ids = new Array<string>(size);
   const from = new Uint32Array(size);
   const to = new Uint32Array(size);

@@ -21,7 +21,7 @@ export function installLayoutWorker(): void {
         if (format !== PROTOCOL) {
           throw new Error('Unknown layout worker protocol');
         }
-        for (const result of produceGraph(decodeInput(input), layout, worldPack)) {
+        for (const result of produceGraph(decodeInput(input, worldPack), layout, worldPack)) {
           if (result) {
             const delivery = toWire(result);
             scope.postMessage({ ...context, delivery }, transferList(delivery));

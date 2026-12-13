@@ -18,9 +18,10 @@ async function open(page: Page, kind: 'graph' | 'scene') {
     });
     const options = { lod: { maxInstances: 4096 } };
     const changes: (string | null)[] = [];
+    const initial = kind === 'scene' ? scene('A') : null;
     const engine = mount({
       ...options,
-      ...(kind === 'scene' ? { scene: scene('A') } : { graph: graph('A') }),
+      ...(initial ? { scene: initial } : { graph: graph('A') }),
       viewMode: 'plan',
       interaction: { onHoverChange: (event) => changes.push(event.next?.id ?? null) },
     });
@@ -30,11 +31,109 @@ async function open(page: Page, kind: 'graph' | 'scene') {
       const { x, y } = engine.project((minU + maxU) / 2, (minV + maxV) / 2, 0, { x: 0, y: 0 });
       return new PointerEvent('pointermove', { pointerType: 'mouse', clientX: x, clientY: y });
     }
-    return { changes, engine, graph, scene, options, surface, move };
+    return { changes, engine, graph, scene, options, surface, move, initial };
   }, kind);
   await rendered(page);
   return lab;
 }
+
+for (const action of ['hover', 'click', 'pan', 'subscriber'] as const) {
+  test(`rechecks ownership when a ${action} target getter opens another graph`, async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    const lab = await open(page, 'scene');
+    const { x, y } = await lab.evaluate(({ move }) => {
+      const { clientX, clientY } = move('A');
+      return { x: clientX, y: clientY };
+    });
+    const click = action === 'click' || action === 'subscriber';
+    if (click) {
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+    } else if (action === 'pan') {
+      await page.mouse.move(x + 115, y);
+    }
+    const probe = await lab.evaluateHandle(({ engine, graph, initial, options }, action) => {
+      const interaction = engine.interaction;
+      const record = initial!.fragments[0]!;
+      const id = record.logicalContainerId;
+      let replacedAt = -1;
+      let subscriber = false;
+      if (action === 'subscriber') {
+        interaction.subscribe(() => {
+          if (interaction.selection.length) {
+            subscriber = true;
+            // A direct call from a host callback must still report the failure.
+            interaction.getTarget('A');
+          }
+        });
+      }
+      Object.defineProperty(record, 'logicalContainerId', {
+        get() {
+          if (replacedAt < 0 && (action !== 'subscriber' || subscriber)) {
+            replacedAt = engine.getStats().frameId;
+            engine.setGraph(graph('B'), options);
+          }
+          return id;
+        },
+      });
+      const before = engine.getStats().frameId;
+      if (action === 'pan') {
+        engine.panBy(115, 0);
+      }
+      return { before, replacedAt: () => replacedAt };
+    }, action);
+    if (click) {
+      await page.mouse.up();
+    } else if (action === 'hover') {
+      await page.mouse.move(x, y);
+    }
+    await expect
+      .poll(() => lab.evaluate(({ engine }) => engine.interaction.getTarget('B')?.id))
+      .toBe('B');
+    const { before, replacedAt } = await probe.evaluate(({ before, replacedAt }) => ({
+      before,
+      replacedAt: replacedAt(),
+    }));
+    expect(replacedAt).toBeGreaterThan(0);
+    if (action === 'pan') {
+      expect(replacedAt).toBe(before);
+    }
+    const state = () =>
+      lab.evaluate(({ engine }) => ({
+        hover: engine.interaction.hoveredId,
+        selection: engine.interaction.selection,
+      }));
+    expect(await state()).toEqual({ hover: null, selection: [] });
+    await page.mouse.click(x, y);
+    expect(await state()).toEqual({ hover: 'B', selection: ['B'] });
+    expect(errors).toEqual(action === 'subscriber' ? ['Interaction installation changed'] : []);
+  });
+}
+
+test('aborts a stationary pointer recheck that disposes the engine', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const lab = await open(page, 'scene');
+  const before = await lab.evaluate(({ engine, initial, surface, move }) => {
+    surface.dispatchEvent(move('A'));
+    const node = initial!.nodes[0]!;
+    const id = node.id;
+    Object.defineProperty(node, 'id', {
+      get() {
+        engine.dispose();
+        return id;
+      },
+    });
+    engine.panBy(1, 1);
+    return engine.getStats().frameId;
+  });
+  await expect.poll(() => lab.evaluate(({ engine }) => engine.getStats().state)).toBe('disposed');
+  expect(await lab.evaluate(({ engine }) => engine.getStats().frameId)).toBe(before);
+  expect(errors).toEqual([]);
+});
 
 test('remembers a pointer exit between explicit scenes and ignores moves before a graph opens', async ({
   page,

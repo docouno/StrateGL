@@ -16,13 +16,7 @@ import type { EdgeEnd, PlacedScene } from './model.js';
 import { packPathSpans, pathParameter, preparePath, type PathSegment } from './path.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import { stableSort } from './summary-sort.js';
-import {
-  SNAPSHOT_VERSION,
-  type Bounds,
-  type Chunk,
-  type PackedNode,
-  type SceneSnapshot,
-} from './snapshot.js';
+import { SNAPSHOT_VERSION, type Bounds, type Chunk, type SceneSnapshot } from './snapshot.js';
 import type { MutableBounds } from './validate-snapshot.js';
 import {
   checkId,
@@ -168,8 +162,13 @@ export function* packSceneSteps(
   const edgeSpans = packPathSpans(edgePaths);
 
   const size = { spanU: 1, spanV: 1 };
-  function packObject(node: PackedNode, entityIndex: number, kind: 'nodes' | 'landmarks'): void {
-    const { id, containerId, ports } = node;
+  for (let row = 0; row < index.sources.length; row++) {
+    const kind = row < index.nodes.length ? 'nodes' : 'landmarks';
+    const entityIndex = kind === 'nodes' ? row : row - index.nodes.length;
+    if (!(entityIndex % 512)) {
+      yield;
+    }
+    const { id, containerId, ports } = index[kind][entityIndex]!;
     const fragmentIndex = index.primary.get(containerId)!;
     const {
       u: worldU,
@@ -177,7 +176,6 @@ export function* packSceneSteps(
       baseZ: worldZ,
       heightEnvelope: height,
     } = index.placements.get(id)!;
-    const row = kind === 'nodes' ? entityIndex : index.nodes.length + entityIndex;
     const source = index.sources[row]!;
     if (source.id !== id) {
       throw new Error(`Changed source identity for ${id}`);
@@ -186,7 +184,7 @@ export function* packSceneSteps(
     const { spanU, spanV } = size;
     const endU = positiveEnd(worldU, spanU, 'footprint width');
     const endV = positiveEnd(worldV, spanV, 'footprint depth');
-    const { top, baseZ, heightEnvelope, localTop } = verticalExtent(id, ports, worldZ, height);
+    const { top, baseZ, heightEnvelope, localTop } = verticalExtent(id, worldZ, height);
     const chunk = chunkAt(cellAt(worldU, origin.u), cellAt(worldV, origin.v));
     const ou = chunk.origin[0]!;
     const ov = chunk.origin[1]!;
@@ -210,21 +208,16 @@ export function* packSceneSteps(
       localTop,
     );
     for (const port of ports) {
-      checkPort(port, spanU, spanV, id);
+      if (budget.spent()) {
+        yield;
+      }
+      checkPort(port, spanU, spanV, id, height);
       include(bounds, worldU + port.u, worldV + port.v, worldZ + port.z);
       include(bounds, ou + u + port.u, ov + v + port.v, baseZ + port.z);
     }
     union(chunk.bounds, bounds);
     union(fragments[fragmentIndex]!.bounds, bounds);
     chunk[kind].push({ entityIndex, fragmentIndex, u, v, baseZ, heightEnvelope, spanU, spanV });
-  }
-  for (const kind of ['nodes', 'landmarks'] as const) {
-    for (let i = 0; i < index[kind].length; i++) {
-      if (!(i % 512)) {
-        yield;
-      }
-      packObject(index[kind][i]!, i, kind);
-    }
   }
 
   yield* checkChunkCount(function* (add) {

@@ -632,6 +632,8 @@ function* validateHierarchy(
           chunk.attributeRevision === 0 &&
           Number.isSafeInteger(u) &&
           Number.isSafeInteger(v) &&
+          u - chunk.origin[0]! === columns.u[row] &&
+          v - chunk.origin[1]! === columns.v[row] &&
           columns.baseZ[row] === 0 &&
           columns.heightEnvelope[row] === Math.fround(heightEnvelope) &&
           columns.spanU[row] === (footprint?.[0] ?? 1) &&

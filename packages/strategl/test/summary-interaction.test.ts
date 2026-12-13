@@ -3,6 +3,7 @@ import {
   acceptsKeyboardInput,
   awaitingFocus,
   createInteractionControllerWithLifetime,
+  InteractionSuperseded,
   type FocusChangeEvent,
   type HoverChangeEvent,
   type InteractionController,
@@ -213,6 +214,52 @@ function step(table: FocusTraversal, backwards = false) {
   }
   return result;
 }
+
+it.each(['applyClickHit', 'applyHoverHit'] as const)(
+  'reports a superseded direct %s before checking visibility on another installation',
+  (method) => {
+    const { controller, presentation, open, show, selection, hover } = fixture();
+    show(open);
+    const target = hit(controller, 'n0');
+    const record = controller.snapshot.fragments[target.fragmentIndex]!;
+    Object.defineProperty(record, 'logicalContainerId', {
+      get() {
+        presentation.clear(null);
+        return target.containerId;
+      },
+    });
+    expect(() => controller[method](target)).toThrow(InteractionSuperseded);
+    expect(controller.getTarget(target.id)).toBeNull();
+    expect(hover).not.toHaveBeenCalled();
+    expect(selection).not.toHaveBeenCalled();
+  },
+);
+
+it.each([false, true])(
+  'abandons a frame withdrawn while resolving a hover target, controlled=%s',
+  (controlled) => {
+    const { controller, presentation, open, show, hover } = fixture(controlled);
+    show(open);
+    const target = hit(controller, 'n0');
+    const record = controller.snapshot.fragments[target.fragmentIndex]!;
+    let replaced = false;
+    Object.defineProperty(record, 'logicalContainerId', {
+      get() {
+        replaced = true;
+        presentation.clear(null);
+        return target.containerId;
+      },
+    });
+    hover.mockClear();
+    expect(presentation.prepare(open, target)).toBeNull();
+    expect(replaced).toBe(true);
+    presentation.commit();
+    presentation.flush();
+    expect(controller.getTarget(target.id)).toBeNull();
+    expect(controller.getHighlights()).toEqual([]);
+    expect(hover).not.toHaveBeenCalled();
+  },
+);
 
 it('skips resident hidden branches and updates accessible owners on both cold and warm paths', () => {
   const { index, controller, show, open, closed, root, partial } = fixture();

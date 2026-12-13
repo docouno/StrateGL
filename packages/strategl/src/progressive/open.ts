@@ -1,7 +1,7 @@
 import { check } from '../guards.js';
 import { captureGraph } from '../layout/graph.js';
 import { captureLayout } from '../layout/layout-graph.js';
-import { afterRead } from '../layout/validation.js';
+import { afterRead, type ReadSignal } from '../layout/validation.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { runTransport } from '../transport.js';
 import { listenForAbort, stopWork } from './abort.js';
@@ -39,7 +39,7 @@ export class Opening {
   private cacheError: string | undefined;
 
   constructor(
-    { input, signal }: { input: GraphSource['input']; signal: GraphSource['signal'] },
+    prepare: (input: GraphSource['input'], guard: ReadSignal) => void,
     value: GraphSource,
     private readonly pack: WorldPack,
     private readonly state: (event: GraphState) => void,
@@ -47,25 +47,30 @@ export class Opening {
     private readonly discard: () => void,
     assertCurrent: () => void,
   ) {
-    check(!!input && typeof input === 'object', 'Missing graph input');
+    const owner = { throwIfAborted: assertCurrent };
+    const signal = afterRead(value.signal, owner);
     check(
       signal === undefined ||
-        (typeof signal?.aborted === 'boolean' && typeof signal.throwIfAborted === 'function'),
+        (typeof afterRead(signal?.aborted, owner) === 'boolean' &&
+          typeof signal.throwIfAborted === 'function'),
       'Invalid graph abort signal',
     );
     assertCurrent();
     // Even an already cancelled installation reports its own version.
-    const owner = { throwIfAborted: assertCurrent };
     this.version = copyVersion(afterRead(value.version, owner), owner);
-    this.source = { input, version: this.version, ...(signal && { signal }) };
     this.execution = 'worker';
     const guard = {
       throwIfAborted() {
         assertCurrent();
         signal?.throwIfAborted();
+        assertCurrent();
       },
     };
     try {
+      guard.throwIfAborted();
+      const input = afterRead(value.input, guard);
+      check(!!input && typeof input === 'object', 'Missing graph input');
+      prepare(input, guard);
       guard.throwIfAborted();
       const layout = afterRead(value.layout, guard);
       const onSnapshot = afterRead(value.onSnapshot, guard);
@@ -75,7 +80,9 @@ export class Opening {
         'Invalid snapshot callback',
       );
       this.source = {
-        ...this.source,
+        input,
+        version: this.version,
+        ...(signal && { signal }),
         ...(layout === undefined ? {} : { layout: captureLayout(layout, guard) }),
         ...(onSnapshot === undefined ? {} : { onSnapshot }),
         ...(workerFactory === undefined ? {} : { workerFactory }),
@@ -84,7 +91,12 @@ export class Opening {
       if (cache !== undefined) {
         this.execution = 'snapshot';
         try {
-          this.snapshot = captureSnapshot(cache, guard);
+          const captured = captureSnapshot(cache, this.version, guard);
+          if (typeof captured === 'string') {
+            this.cacheError = captured;
+          } else {
+            this.snapshot = captured;
+          }
         } catch {
           guard.throwIfAborted();
           this.cacheError = 'Unreadable graph snapshot';
@@ -95,6 +107,7 @@ export class Opening {
       if (!signal?.aborted) {
         throw error;
       }
+      this.source = undefined;
     }
   }
 
@@ -111,6 +124,8 @@ export class Opening {
   start(): void {
     const source = this.source;
     if (!source) {
+      // Preparation was cancelled. Report it only after installation.
+      this.cancel();
       return;
     }
     try {
@@ -125,7 +140,7 @@ export class Opening {
       this.fail(message(error));
       return;
     }
-    if (!source.onSnapshot && this.execution !== 'snapshot') {
+    if (!source.onSnapshot && !this.snapshot) {
       this.compute();
       return;
     }
@@ -144,11 +159,7 @@ export class Opening {
   private load(source: GraphSource): void {
     const cached = this.snapshot;
     this.snapshot = undefined;
-    if (this.execution === 'snapshot') {
-      if (!cached) {
-        this.compute(this.cacheError ?? 'Invalid graph snapshot');
-        return;
-      }
+    if (cached) {
       const retry = (error: unknown) => this.compute(message(error));
       void verifySnapshot(cached, source, this.pack, this.work.signal).then(() => {
         runSteps(
@@ -166,11 +177,12 @@ export class Opening {
     }
   }
 
-  private compute(rejection?: string): void {
+  private compute(rejection = this.cacheError): void {
     const source = this.source;
     if (!source || this.work.signal.aborted) {
       return;
     }
+    this.cacheError = undefined;
     runTransport(
       {
         input: source.input,

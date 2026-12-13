@@ -608,7 +608,7 @@ export function createLodFrame(
           continue;
         }
         const start = lines.length;
-        highlights.appendLod(view, camera.mode, visibleGround, layer, lines, start);
+        highlights.appendLod(view, camera.mode, visibleGround, layer, lines, start, budget - count);
         if (!ready()) {
           return null;
         }

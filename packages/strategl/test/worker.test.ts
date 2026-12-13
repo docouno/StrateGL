@@ -112,7 +112,7 @@ function open(factory?: () => Worker, overrides?: Partial<WorkerRun>) {
 
 function responses({ input, layout, worldPack, format, attempt, version }: Job) {
   const deliveries = [];
-  for (const result of produceGraph(decodeInput(input), layout, worldPack)) {
+  for (const result of produceGraph(decodeInput(input, worldPack), layout, worldPack)) {
     if (result) {
       const delivery = toWire(result);
       deliveries.push(
@@ -149,7 +149,9 @@ it('ships the same graph through the installed handler and the local runner', as
   expect(job.input.edges.from).toEqual(new Uint32Array([0, 5]));
   expect(job.input.edges.to).toEqual(new Uint32Array([1, 3]));
   expect(job.input.edges.weights).toEqual(new Float64Array([3, 1]));
-  expect(channel.detached.length).toBeGreaterThan(0);
+  expect(job.input.channels).toEqual({ stage: new Float64Array([1, NaN, NaN, NaN]) });
+  expect(job.input.ports).toBeUndefined();
+  expect(channel.detached).toHaveLength(transferList(job.input).length);
   expect(channel.detached.some(isAttachedArrayBuffer)).toBe(false);
   worker.dispatchEvent(new MessageEvent('message', { data: job }));
   expect(await result.done).toBe('ok');
@@ -179,6 +181,148 @@ it('deduplicates backing buffers across subarrays and sections', () => {
   expect(
     transferList([bytes.subarray(0, 5), { index: bytes.buffer, data: bytes.subarray(5) }]),
   ).toEqual([bytes.buffer]);
+});
+
+it('visits shared fragments once and includes buffers from distinct regions', () => {
+  const shared = new Uint32Array(2);
+  const extra = new Float32Array(3);
+  const read = vi.fn(() => shared.subarray(1));
+  const fragment = {
+    ports: [Object.defineProperty({}, 'values', { enumerable: true, get: read })],
+  };
+  const buffers = transferList({
+    fragments: [fragment],
+    regions: [
+      { fragment, data: shared },
+      { fragment, data: extra },
+    ],
+  });
+  expect(read).toHaveBeenCalledOnce();
+  expect(buffers).toEqual([shared.buffer, extra.buffer]);
+});
+
+it('transfers container ports and restores node and landmark ports from their ranks', async () => {
+  const gate = { id: 'exit', side: 'uMin', u: 0, v: 0.1, z: 0.2 } as const;
+  const graph = {
+    ...input,
+    containers: [
+      { ...input.containers[0], ports: [{ ...gate, z: 4.1 }] },
+      { id: 'empty', parentId: 'root', ports: [] },
+      { id: 'omitted', parentId: 'root' },
+      { ...input.containers[1], ports: [gate, { ...gate, id: 'high', z: 5.2 }] },
+    ],
+    nodes: [{ ...input.nodes[0], ports: [gate] }, ...input.nodes.slice(1)],
+    edges: [
+      { ...input.edges[0], source: { entityId: 'a', portId: 'exit' } },
+      { ...input.edges[1], source: { entityId: 'root', portId: 'high' } },
+    ],
+  };
+  const channel = new Channel();
+  const result = open(channel.factory, { input: graph });
+  channel.emit();
+  const job = await channel.sent.promise;
+  expect(channel.detached).toHaveLength(transferList(job.input).length);
+  expect(channel.detached.some(isAttachedArrayBuffer)).toBe(false);
+  expect(job.input.ports?.ids).toEqual(['exit', 'exit', 'high']);
+  expect(job.input.ports?.owners).toEqual(new Uint32Array([4, 7, 7]));
+  const decoded = decodeInput(job.input, job.worldPack);
+  expect(decoded.nodes[0]).not.toHaveProperty('ports');
+  expect(decoded.landmarks[0]).not.toHaveProperty('ports');
+  const { first, last } = responses(job);
+  channel.emit(first);
+  channel.emit(last);
+  expect(await result.done).toBe('ok');
+  expect(result.results[0]).toMatchObject({
+    peak: { id: 'a', ports: [gate] },
+    root: { bounds: { maxHeightZ: 5.2 } },
+  });
+  expect(result.results[1]).toMatchObject({ snapshot: packScene(layoutGraph(graph).scene) });
+  const local = open(undefined, { input: graph });
+  expect(await local.done).toBe('ok');
+  expect(result.results).toEqual(local.results);
+});
+
+it('keeps exact direct group bounds for a port above the rounded envelope', async () => {
+  const height = 1 + 2 ** -25;
+  const top = { id: 'high', side: 'vMin', u: 0.1, v: 0, z: height } as const;
+  const ports = [{ ...top, id: 'low', z: 1 }, top, { ...top, id: 'middle', z: 1 + 2 ** -26 }];
+  const graph = {
+    containers: input.containers,
+    nodes: [{ id: 'a', containerId: 'root', heightEnvelope: height, ports }],
+    landmarks: [{ ...input.landmarks[0], heightEnvelope: height, ports }],
+    edges: [],
+  };
+  const channel = new Channel();
+  const result = open(channel.factory, { input: graph });
+  channel.emit();
+  const job = await channel.sent.promise;
+  const { first, last } = responses(job);
+  channel.emit(first);
+  channel.emit(last);
+  expect(await result.done).toBe('ok');
+  const complete = result.results[1];
+  if (complete?.phase !== 'complete') {
+    throw new Error('Expected detail');
+  }
+  const direct = complete.model.regions.find((region) => region.kind === 'direct');
+  expect(direct?.bounds.maxHeightZ).toBe(height);
+  const decoded = decodeInput(job.input, job.worldPack);
+  expect(decoded.nodes[0]!.ports).toEqual([top]);
+  expect(decoded.landmarks[0]!.ports).toEqual([top]);
+  const local = open(undefined, { input: graph });
+  expect(await local.done).toBe('ok');
+  expect(result.results).toEqual(local.results);
+});
+
+it.each([
+  ['height', { z: 1 + Number.EPSILON }, /heightEnvelope/],
+  ['coordinates', { u: 3 + 1e-10 }, /coordinates/],
+  ['side', { side: 'uMax' }, /coordinates/],
+  ['name', { id: '' }, /port.id/],
+  ['reference', { id: 'other' }, /Unknown edge endpoint/],
+] as const)(
+  'rejects invalid object port %s before posting any buffers',
+  async (_, change, error) => {
+    const mark = input.landmarks[0];
+    const graph = { ...input, landmarks: [{ ...mark, ports: [{ ...mark.ports[0], ...change }] }] };
+    const channel = new Channel();
+    channel.failPost = 'after';
+    const result = open(channel.factory, { input: graph });
+    channel.emit();
+    expect(await result.done).toMatch(error);
+    expect(result.events).toEqual(['worker', 'failed']);
+    expect(channel.detached).toHaveLength(0);
+  },
+);
+
+it.each([{ u: '0' }, { v: null }, { z: true }, { side: 'invalid' }])(
+  'rejects malformed container port fields before coercion (%j)',
+  async (change) => {
+    const port = Object.assign({ ...input.landmarks[0].ports[0] }, change);
+    const graph = {
+      ...input,
+      containers: [input.containers[0], { ...input.containers[1], ports: [port] }],
+    };
+    const channel = new Channel();
+    channel.failPost = 'after';
+    const result = open(channel.factory, { input: graph });
+    channel.emit();
+    expect(await result.done).toMatch(/coordinates or side/);
+    expect(channel.detached).toHaveLength(0);
+  },
+);
+
+it('treats a detached channel alone as lost input after a failed post', async () => {
+  const channel = new Channel();
+  vi.spyOn(channel, 'postMessage').mockImplementation(({ input }) => {
+    const column = input.channels.stage!;
+    structuredClone(column, { transfer: [column.buffer] });
+    throw new Error('Rejected');
+  });
+  const result = open(channel.factory);
+  channel.emit();
+  expect(await result.done).toMatch(/lost input/);
+  expect(result.events).toEqual(['worker', 'failed']);
 });
 
 it.each(['main', 'fallback'])('attaches the captured edge table once on %s', async (path) => {
@@ -795,7 +939,7 @@ it('cancels a loading opening even if a host listener suppresses the abort event
   const channel = new Channel();
   const receive = vi.fn();
   const opening = new Opening(
-    { input, signal: host.signal },
+    vi.fn(),
     { input, version, signal: host.signal, workerFactory: channel.factory },
     Prisms,
     ({ stage }) => {
@@ -857,7 +1001,7 @@ it.each(['startup', 'sent'])(
     const stages: string[] = [];
     const receive = vi.fn();
     const opening = new Opening(
-      { input, signal: host.signal },
+      vi.fn(),
       { input, version, signal: host.signal, workerFactory: mounted.factory },
       Prisms,
       (state) => stages.push(state.stage),

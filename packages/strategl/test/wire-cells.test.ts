@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import type { LayoutGraph } from '../src/layout.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import { drain } from '../src/layout/steps.js';
@@ -80,6 +80,33 @@ it('keeps block pages at their world origins even when local runs share a view',
   expect(x.runs).toEqual(y.runs);
   Object.assign(y, { runs: x.runs });
   expect(registrations(regions)).toEqual(before);
+});
+
+it('hashes a shared fragment once and binds every technical region to it', async () => {
+  const input: LayoutGraph = {
+    containers: [
+      { id: 'R', parentId: null, ports: [{ id: 'in', side: 'uMin', u: 0, v: 0, z: 0 }] },
+    ],
+    nodes: Array.from({ length: 257 }, (_, i) => ({ id: 'n' + i, containerId: 'R' })),
+    landmarks: [],
+    edges: [],
+  };
+  const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+  const source = { version, input };
+  const { signal } = new AbortController();
+  const key = await fingerprint(source, Prisms, signal);
+  const saved = await saveSnapshot(version, key, complete(input), signal);
+  const copy = structuredClone(saved, { transfer: transferList(saved.result) });
+  const { snapshot, model } = copy.result;
+  const fragment = snapshot.fragments[0]!;
+  expect(model.regions.length).toBeGreaterThan(1);
+  expect(model.regions.every((region) => region.fragment === fragment)).toBe(true);
+  const read = vi.fn(() => 'in');
+  Object.defineProperty(fragment.ports![0]!, 'id', { get: read });
+  await verifySnapshot(copy, source, Prisms, signal);
+  expect(read).toHaveBeenCalledOnce();
+  Object.assign(model.regions[1]!, { fragment: structuredClone(fragment) });
+  await expect(verifySnapshot(copy, source, Prisms, signal)).rejects.toThrow(/checksum/);
 });
 
 it('binds cached run references to their original table across a structured transfer', async () => {

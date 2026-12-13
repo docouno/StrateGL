@@ -82,6 +82,7 @@ export interface PlacementPlan {
  * each leaf separately, anchored at the published root rather than the leaf.
  */
 function* groupUnits(
+  fragmentId: string,
   grid: NonNullable<LayoutLeaf['grid']>,
   units: number[],
   root: Box,
@@ -119,12 +120,12 @@ function* groupUnits(
     }
     const members = units.slice(first, first + slots.length);
     first += slots.length;
-    const group = { members, slots };
+    const group = { fragmentId, members, slots };
     if (slots.length > 1 && members.includes(peakRank)) {
       // Only scheduling depends on which object wins promotion.
       const assigned = yield* assignSlots(group, links);
       for (let i = 0; i < assigned.length; i++) {
-        groups.push({ members: [assigned[i]!], slots: [slots[i]!] });
+        groups.push({ fragmentId, members: [assigned[i]!], slots: [slots[i]!] });
       }
     } else {
       groups.push(group);
@@ -216,10 +217,10 @@ export function* planLayout(
         }
         site.u += lu;
         site.v += lv;
-        groups.push({ members: [site.rank], slots: [site] });
+        groups.push({ fragmentId, members: [site.rank], slots: [site] });
       }
       if (grid && units.length) {
-        yield* groupUnits(grid, units, root, peakRank, links, groups, budget);
+        yield* groupUnits(fragmentId, grid, units, root, peakRank, links, groups, budget);
       }
     }
   }
@@ -250,7 +251,7 @@ export function* finishLayout(plan: PlacementPlan): Generator<void, GraphLayout>
       }
       placements[rank] = {
         entityId: node.id,
-        fragmentId: 'p:' + node.containerId,
+        fragmentId: group.fragmentId,
         u,
         v,
         baseZ: 0,

@@ -11,6 +11,7 @@ import type { WorldPack } from '../world/types.js';
 import type { CompleteDelivery } from './delivery.js';
 import {
   copyVersion,
+  GRAPH_SNAPSHOT_FORMAT as FORMAT,
   sameVersion,
   type GraphSnapshot,
   type GraphSource,
@@ -18,17 +19,36 @@ import {
 } from './source.js';
 import { runSteps } from './steps.js';
 
-const FORMAT = 'strategl.graph.1';
+const UNKNOWN_FORMAT = 'Unknown graph snapshot format';
+const STALE_VERSION = 'Stale graph snapshot version';
 const PAGE_BYTES = 256 * 1024;
 
 // Web Crypto has no streaming interface. Hash fixed-size pages, then the
 // ordered page digests. Only cache users pay for traversal or hashing.
-async function digest(value: unknown, signal: AbortSignal): Promise<string> {
+async function digest(
+  value: unknown,
+  signal: AbortSignal,
+  fragments?: ReadonlySet<object>,
+): Promise<string> {
   const page = new Uint8Array(PAGE_BYTES);
   const bytes = new DataView(page.buffer);
   let offset = 0;
   const blocks: Uint8Array[] = [];
-  const tables = new Map<ArrayBufferView | ArrayBuffer, number>();
+  const tables = new Map<object, number>();
+
+  // The ordinal of the first occurrence survives a structured clone. Only
+  // track shared tables, so an edge and its two ends need no registry entries.
+  function reference(input: object): boolean {
+    const previous = tables.get(input);
+    if (previous === undefined) {
+      tables.set(input, tables.size);
+      return false;
+    }
+    page[offset++] = 9;
+    bytes.setUint32(offset, previous);
+    offset += 4;
+    return true;
+  }
 
   function* write(input: unknown, depth = 0): Generator<void> {
     check(depth < 64, 'Invalid graph cache structure');
@@ -63,16 +83,9 @@ async function digest(value: unknown, signal: AbortSignal): Promise<string> {
         yield* write(input[i], depth + 1);
       }
     } else if (ArrayBuffer.isView(input) || input instanceof ArrayBuffer) {
-      // Run views identify shared summary supports. Bind both view and buffer
-      // references by first occurrence, independent of cloned object identity.
-      const previous = tables.get(input);
-      if (previous !== undefined) {
-        page[offset++] = 9;
-        bytes.setUint32(offset, previous);
-        offset += 4;
+      if (reference(input)) {
         return;
       }
-      tables.set(input, tables.size);
       page[offset++] = 7;
       yield* write(Object.prototype.toString.call(input));
       if (ArrayBuffer.isView(input)) {
@@ -95,6 +108,9 @@ async function digest(value: unknown, signal: AbortSignal): Promise<string> {
       }
     } else {
       check(isPlainObject(input), 'Unsupported graph cache input');
+      if (fragments?.has(input) && reference(input)) {
+        return;
+      }
       page[offset++] = 8;
       const keys = Object.keys(input).sort();
       bytes.setUint32(offset, keys.length);
@@ -138,6 +154,14 @@ export function fingerprint(
     [FORMAT, source.input, { origin, gap, padding, minFreeSlots, reserveRatio }, pack],
     signal,
   );
+}
+
+function snapshotChecksum(
+  copy: Omit<GraphSnapshot, 'checksum'>,
+  signal: AbortSignal,
+): Promise<string> {
+  signal.throwIfAborted();
+  return digest(copy, signal, new Set(copy.result.snapshot.fragments));
 }
 
 const COLUMN_TYPES = [Float64Array, Float32Array, Uint32Array, Int32Array];
@@ -221,11 +245,24 @@ function* copyDelivery(
   return (yield* copy(result)) as CompleteDelivery;
 }
 
-/** Take ownership before the host can transfer its buffers on return. */
-export function captureSnapshot(cache: GraphSnapshot, signal: ReadSignal): GraphSnapshot {
+/** Reject unrelated headers without borrowing their payload. Take ownership
+ * of a matching delivery before the host can transfer its buffers on return. */
+export function captureSnapshot(
+  cache: GraphSnapshot,
+  expected: GraphVersion,
+  signal: ReadSignal,
+): GraphSnapshot | string {
+  const format = afterRead(cache.format, signal);
+  if (format !== FORMAT) {
+    return UNKNOWN_FORMAT;
+  }
+  const version = copyVersion(afterRead(cache.version, signal), signal);
+  if (!sameVersion(version, expected)) {
+    return STALE_VERSION;
+  }
   return {
-    format: afterRead(cache.format, signal),
-    version: copyVersion(afterRead(cache.version, signal), signal),
+    format,
+    version,
     fingerprint: afterRead(cache.fingerprint, signal),
     result: drain(copyDelivery(afterRead(cache.result, signal), signal)),
     checksum: afterRead(cache.checksum, signal),
@@ -252,8 +289,7 @@ export async function saveSnapshot(
     runSteps(copyDelivery(result, signal), resolve, reject, signal);
   }).finally(() => signal.removeEventListener('abort', cancel));
   const copy = { ...context, result: delivery };
-  const checksum = await digest(copy, signal);
-  return { ...copy, checksum };
+  return { ...copy, checksum: await snapshotChecksum(copy, signal) };
 }
 
 export async function verifySnapshot(
@@ -263,11 +299,11 @@ export async function verifySnapshot(
   signal: AbortSignal,
 ): Promise<void> {
   const { format, version, fingerprint: key, result, checksum } = cache;
-  check(format === FORMAT && result.phase === 'complete', 'Unknown graph snapshot format');
-  check(sameVersion(version, source.version), 'Stale graph snapshot version');
+  check(format === FORMAT && result.phase === 'complete', UNKNOWN_FORMAT);
+  check(sameVersion(version, source.version), STALE_VERSION);
   check(key === (await fingerprint(source, pack, signal)), 'Graph snapshot input changed');
   check(
-    checksum === (await digest({ format, version, fingerprint: key, result }, signal)),
+    checksum === (await snapshotChecksum({ format, version, fingerprint: key, result }, signal)),
     'Invalid graph snapshot checksum',
   );
 }

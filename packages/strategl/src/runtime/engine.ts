@@ -27,7 +27,7 @@ import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
-import { readRow } from '../layout/validation.js';
+import { afterRead, readRow, type ReadSignal } from '../layout/validation.js';
 import type { RenderBackendState, RenderFrame } from '../render/backend.js';
 import {
   createOwnedWebGL2Backend,
@@ -214,46 +214,47 @@ function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
   }
 }
 
-// Keep the host signal and input out of the installation's frame callbacks.
-function readGraphAccents(
-  containerAccents: GraphOptions['containerAccents'],
-  graphInput: GraphSource['input'],
-  signal: GraphSource['signal'],
-  checkSource: () => void,
-): ReadonlyMap<string, string> {
-  check(containerAccents !== null, 'Invalid container accents');
-  const accents = new Map<string, string>();
-  function cancelled(): boolean {
-    const aborted = signal?.aborted;
-    checkSource();
-    return !!aborted;
+interface GraphSettings {
+  readonly lod: { maxInstances: number };
+  readonly accents: Map<string, string>;
+}
+
+// Copy display options under the same ownership checks as the input. Frame
+// callbacks retain only these settings, never the caller's mount options.
+function readGraphOptions(
+  options: GraphOptions,
+  settings: GraphSettings,
+  input: GraphSource['input'],
+  guard: ReadSignal,
+): void {
+  const lod = afterRead(options?.lod, guard);
+  const maxInstances = afterRead(lod?.maxInstances, guard);
+  check(Number.isSafeInteger(maxInstances) && maxInstances > 0, 'Invalid graph instance budget');
+  settings.lod.maxInstances = maxInstances;
+  const colors = afterRead(options.containerAccents, guard);
+  check(colors !== null, 'Invalid container accents');
+  if (colors === undefined) {
+    return;
   }
-  if (containerAccents !== undefined && !cancelled()) {
-    for (const [id, color] of containerAccents) {
-      if (cancelled()) {
-        break;
-      }
-      check(typeof color === 'string', 'Invalid container accent');
-      accents.set(id, color);
-    }
+  const { accents } = settings;
+  for (const pair of colors) {
+    guard.throwIfAborted();
+    const id = afterRead(pair[0], guard);
+    const color = afterRead(pair[1], guard);
+    check(typeof color === 'string', 'Invalid container accent');
+    accents.set(id, color);
   }
-  if (accents.size && !cancelled()) {
+  guard.throwIfAborted();
+  if (accents.size) {
     const missing = new Set(accents.keys());
-    const containers = graphInput.containers;
-    const count = cancelled() ? 0 : containers.length;
-    for (let i = 0; i < count && !cancelled(); i++) {
-      const row = readRow(containers, i, 'containers');
-      if (cancelled()) {
-        break;
-      }
-      missing.delete(row.id);
-      if (!missing.size) {
-        break;
-      }
+    const containers = afterRead(input.containers, guard);
+    const count = afterRead(containers.length, guard);
+    for (let i = 0; i < count && missing.size; i++) {
+      const row = readRow(containers, i, 'containers', guard);
+      missing.delete(afterRead(row.id, guard));
     }
-    check(!missing.size || cancelled(), 'Invalid container accent');
+    check(!missing.size, 'Invalid container accent');
   }
-  return accents;
 }
 
 export function mount(container: Surface, options: EngineOptions): Engine {
@@ -692,7 +693,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         if (replacement) {
           overlay!.sync(presentation!.stage(replacement.targets));
         }
-        if (owner !== opening || (pending?.binding ?? scene) !== binding) {
+        if (!ownsFrame(owner, binding)) {
           return;
         }
         preparedLod ??= createLodFrame(
@@ -721,6 +722,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         visible = binding.countVisible(camera, chunks, frustum.marginCss);
         detail = chooseDetail(directDetail, visible, pitch);
       }
+      if (!ownsFrame(owner, binding)) {
+        return;
+      }
       const compositionChanged = regions?.targets !== candidate?.targets;
       const changed =
         compositionChanged ||
@@ -745,22 +749,26 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         changed || input!.hoverPending
           ? input!.prepareHover(camera, detail, recheckHover)
           : undefined;
+      // Both the pick and its interaction descriptors can read an explicit
+      // scene whose getters replace the source or dispose the engine.
+      if (!ownsFrame(owner, binding)) {
+        return;
+      }
       const updates = presentation!.prepare(candidate?.targets, hover);
+      if (!ownsFrame(owner, binding)) {
+        return;
+      }
       if (updates) {
         stagedHighlights = true;
         overlay!.apply(updates);
-        if (
-          (pending?.binding ?? scene) !== binding ||
-          renderer.state !== 'ready' ||
-          renderer.contextLost
-        ) {
+        if (!ownsFrame(owner, binding) || renderer.contextLost) {
           return;
         }
       }
       let expected: number | undefined;
       if (candidate) {
         const rows = preparedLod!.append(candidate, drawIds);
-        if (rows === null || (pending?.binding ?? scene) !== binding) {
+        if (rows === null || !ownsFrame(owner, binding)) {
           return;
         }
         expected = rows;
@@ -773,7 +781,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         drawIds.length = draws;
       }
       const prepMs = clock.now() - prepStart;
-      if (owner !== opening || (pending?.binding ?? scene) !== binding) {
+      if (!ownsFrame(owner, binding)) {
         return;
       }
       const blend = preparedLod?.blend;
@@ -782,7 +790,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
 
-      if (owner !== opening || (pending?.binding ?? scene) !== binding || renderer.contextLost) {
+      if (!ownsFrame(owner, binding) || renderer.contextLost) {
         return;
       }
       const submittedB = blend?.submittedB ?? 0;
@@ -843,7 +851,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       pressed = undefined;
       directDetail = detail;
       presentation!.commit();
-      input!.commit();
       if (replacement) {
         // Keep the notification across context loss until this binding is
         // visible. A new installation always clears it with the old scene.
@@ -853,6 +860,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           previous?.release(renderer);
         });
       }
+      if (!ownsFrame(owner, binding)) {
+        return;
+      }
+      input!.commit();
       if (owner !== opening || scene !== binding || !presentedView()) {
         return;
       }
@@ -912,6 +923,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         highlights!.sync(controller!.getHighlights());
       }
     }
+  }
+
+  function ownsFrame(owner: Opening | undefined, binding: SceneBinding): boolean {
+    return (
+      owner === opening && (pending?.binding ?? scene) === binding && backend?.state === 'ready'
+    );
   }
 
   function presentedView(): CameraView | null {
@@ -1037,19 +1054,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         'Source changed during preparation',
       );
     }
-    const maxInstances = options?.lod?.maxInstances;
-    checkSource();
-    check(Number.isSafeInteger(maxInstances) && maxInstances > 0, 'Invalid graph instance budget');
-    const graphInput = source.input;
-    checkSource();
-    const signal = source.signal;
-    checkSource();
-    const { containerAccents } = options;
-    checkSource();
-    const accents = readGraphAccents(containerAccents, graphInput, signal, checkSource);
-    checkSource();
+    const settings = { lod: { maxInstances: 0 }, accents: new Map<string, string>() };
     const job = new Opening(
-      { input: graphInput, signal },
+      readGraphOptions.bind(null, options, settings),
       source,
       pack,
       (event) => {
@@ -1059,7 +1066,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       },
       (delivery, validated) => {
         if (opening === job && !job.work.signal.aborted) {
-          stageDelivery(job, delivery, accents, { maxInstances }, validated);
+          stageDelivery(job, delivery, settings, validated);
         }
       },
       () => {
@@ -1088,8 +1095,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function stageDelivery(
     job: Opening,
     delivery: GraphDelivery,
-    accents: ReadonlyMap<string, string>,
-    lod: GraphOptions['lod'],
+    { accents, lod }: GraphSettings,
     validated?: ValidatedTargetData,
   ): void {
     const renderer = active();
@@ -1250,7 +1256,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     loop.dispose();
     frameQueued = false;
     deferredSurfaceFrame = false;
-    lifecycle.abort();
+    // A default AbortError can retain the interrupted observer's graph on its stack.
+    lifecycle.abort('Engine disposed');
     surfaceSize = undefined;
     resolution?.removeEventListener('change', watchResolution);
     resolution = undefined;

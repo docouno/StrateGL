@@ -3,7 +3,7 @@ import type { RowAddress } from './handle.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
 import { drain } from './steps.js';
-import { buildSummaryTree } from './summary-tree.js';
+import { buildSummaryTree, type DirectRow } from './summary-tree.js';
 import {
   buildGrid,
   type SummaryGrid,
@@ -167,7 +167,7 @@ export function* prepareSummaries(
     'Summary regions do not support corridors or routed edges',
   );
   const byId = new Map<string, Leaf>();
-  const direct = new Array<SummaryPeak[]>(fragments.length);
+  const direct = new Array<DirectRow[]>(fragments.length);
   const leaves = new Array<Leaf>(snapshot.nodes.length + snapshot.landmarks.length);
   let scanned = 0;
   for (const [index, chunk] of snapshot.chunks.entries()) {
@@ -219,13 +219,18 @@ export function* prepareSummaries(
           peak.heightEnvelope <= fragment.bounds.maxHeightZ,
           'Summary bounds exclude a height envelope',
         );
+        let maxPortZ = 0;
         for (const port of ports) {
           if (++scanned % 512 === 0) {
             yield;
           }
-          check(port.z <= fragment.bounds.maxHeightZ, 'Summary bounds exclude a port');
+          const z = port.z;
+          check(z <= fragment.bounds.maxHeightZ, 'Summary bounds exclude a port');
+          maxPortZ = Math.max(maxPortZ, z);
         }
-        (direct[fragmentIndex] ??= []).push(peak);
+        // Keep the packed height on the public peak even when a port extends its bounds.
+        const directRow = maxPortZ > peak.heightEnvelope ? { ...peak, maxPortZ } : peak;
+        (direct[fragmentIndex] ??= []).push(directRow);
         byId.set(id, leaf);
         leaves[peak.rank] = leaf;
       }

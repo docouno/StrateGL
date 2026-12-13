@@ -22,7 +22,7 @@ import {
 import { runSteps } from './progressive/steps.js';
 import { edgeTables, fromWire, type WireDelivery } from './progressive/wire.js';
 import { encodeInput, type GraphColumns } from './worker/input.js';
-import { PROTOCOL, transferList, type Job, type Response } from './worker/protocol.js';
+import { PROTOCOL, inputTransfers, type Job, type Response } from './worker/protocol.js';
 import { captureWorldPack } from './world/capture.js';
 import { Prisms } from './world/prisms.js';
 import type { WorldPack } from './world/types.js';
@@ -411,14 +411,7 @@ export function runTransport(
       layout,
       worldPack,
     };
-    const {
-      parents,
-      spans,
-      heights,
-      owners,
-      edges: { from, to, weights },
-    } = prepared;
-    const transfers = transferList([parents, spans, heights, owners, from, to, weights]);
+    const transfers = inputTransfers(prepared);
     phase = 'sending';
     try {
       worker.postMessage(job, transfers.slice());

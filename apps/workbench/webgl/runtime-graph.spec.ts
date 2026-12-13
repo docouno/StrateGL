@@ -883,6 +883,78 @@ for (const stage of ['revoked', 'cancelled'] as const) {
   });
 }
 
+test('cancels a replacement before reading released input or display options', async ({ page }) => {
+  const handle = await overview(page);
+  const events = await handle.evaluate(async ({ engine, source, options, states }) => {
+    const start = states.length;
+    for (const step of ['before', 'budget', 'pair', 'row']) {
+      const abort = new AbortController();
+      const released = (): never => {
+        throw new Error('Read after cancellation at ' + step);
+      };
+      const accents = new Map([['root', '#ffffff']]);
+      const containers = new Proxy(source.input.containers, {
+        getOwnPropertyDescriptor(rows, key) {
+          if (step === 'row' && key === '0') {
+            abort.abort();
+          }
+          return Reflect.getOwnPropertyDescriptor(rows, key);
+        },
+        get(rows, key): unknown {
+          return abort.signal.aborted ? released() : Reflect.get(rows, key);
+        },
+      });
+      if (step === 'before') {
+        abort.abort();
+      }
+      if (step === 'pair') {
+        Object.defineProperty(accents, Symbol.iterator, {
+          *value() {
+            const pair = ['root', '#ffffff'];
+            Object.defineProperty(pair, 0, {
+              get() {
+                abort.abort();
+                return 'root';
+              },
+            });
+            Object.defineProperty(pair, 1, { get: released });
+            yield pair;
+          },
+        });
+      }
+      engine.setGraph(
+        {
+          ...source,
+          signal: abort.signal,
+          get input() {
+            return abort.signal.aborted ? released() : { ...source.input, containers };
+          },
+        },
+        {
+          get lod() {
+            if (step === 'budget') {
+              abort.abort();
+              return {
+                get maxInstances() {
+                  return released();
+                },
+              };
+            }
+            return options.lod;
+          },
+          get containerAccents() {
+            return abort.signal.aborted ? released() : accents;
+          },
+        },
+      );
+      await Promise.resolve();
+    }
+    return states.slice(start).map((state) => state.stage);
+  });
+  expect(events).toEqual(['cancelled', 'cancelled', 'cancelled', 'cancelled']);
+  expect(await page.evaluate(cleared)).toEqual(empty);
+});
+
 test('reads accented containers by index and stops before a cancelled cache lookup', async ({
   page,
 }) => {
@@ -948,7 +1020,7 @@ test('releasing a cache from its first getter stops reading the envelope', async
     const initialSnapshot = {
       get format() {
         engine.revokeGraph();
-        return 'strategl.graph.1' as const;
+        return 'strategl.graph.2' as const;
       },
       get version() {
         reads.push('version');

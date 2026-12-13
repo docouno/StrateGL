@@ -149,7 +149,11 @@ function lodHighlights(snapshot: SceneSnapshot) {
   function cost(id: string, detail: 'coarse' | 'full' = 'coarse') {
     return highlights.objectCost(id, detail, camera.mode, index);
   }
-  function show(ids: string[], layer: 'mandatory' | 'hover' | 'debug' = 'mandatory') {
+  function show(
+    ids: string[],
+    layer: 'mandatory' | 'hover' | 'debug' = 'mandatory',
+    remaining = Infinity,
+  ) {
     const view = {
       targets: {
         slots: ids.map((id) => index.slots.get(id)!),
@@ -160,7 +164,7 @@ function lodHighlights(snapshot: SceneSnapshot) {
       detailAt: (rank: number): 'full' | 'coarse' => (rank === 0 ? 'full' : 'coarse'),
     };
     const pages: string[] = [];
-    expect(highlights.appendLod(view, camera.mode, () => [], layer, pages, 0)).toEqual(
+    expect(highlights.appendLod(view, camera.mode, () => [], layer, pages, 0, remaining)).toEqual(
       pages.length,
     );
     const lines = pages.flatMap((id) => overlays.get(id)!.polylines);
@@ -229,7 +233,11 @@ test('prices pending and resident object outlines at their displayed detail with
   const visible = ['R', 'n0', 'L'];
   expect(show(visible, 'mandatory').rows).toBe(cost('n0', 'full'));
   expect(show(visible, 'hover').rows).toBe(coarse);
-  expect(show(visible, 'debug').rows).toBe(8);
+  writes.length = 0;
+  expect(show(visible, 'debug', 7).rows).toBe(0);
+  expect(writes).toEqual([]);
+  expect(show(visible, 'debug', 8).rows).toBe(8);
+  expect(writes).toHaveLength(2);
   highlights.dispose();
   expect(overlays.size).toBe(0);
 });

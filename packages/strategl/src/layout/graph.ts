@@ -4,13 +4,11 @@ import type { Container, LayoutGraph, LayoutLeaf } from './model.js';
 import {
   afterRead,
   checkId,
-  indexPortSteps,
   ReadBudget,
   readPortSteps,
   readRow,
   tableSize,
   visitRows,
-  portNameSteps,
   readFootprint,
   verticalExtent,
   type ReadSignal,
@@ -85,6 +83,14 @@ export function* readGraph(input: LayoutGraph, signal?: ReadSignal): Generator<v
       const attributes = afterRead(row.attributes, signal);
       const heightEnvelope = afterRead(row.heightEnvelope, signal);
       readFootprint(footprint, id, size, signal);
+      // Check dimensions before validating any port against the volume or
+      // writing a value to a numeric worker column.
+      if (!Number.isInteger(size.spanU) || !Number.isInteger(size.spanV)) {
+        throw new Error(`Expected an integer grid footprint for ${id}`);
+      }
+      if (heightEnvelope !== undefined && !Number.isFinite(heightEnvelope)) {
+        throw new Error('Invalid heightEnvelope: ' + id);
+      }
       append(
         {
           id,
@@ -109,7 +115,7 @@ export function* readGraph(input: LayoutGraph, signal?: ReadSignal): Generator<v
   return { ...tables, edges };
 }
 
-/** The edge encoder checks dense tables, unique IDs and link references once. */
+/** The edge encoder checks IDs, link references and object ports before placement. */
 export interface GraphInput extends Omit<LayoutGraph, 'edges'> {
   readonly edges: GraphEdges;
 }
@@ -196,11 +202,7 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
   const groups = new Map<string, Group>();
   const containers: Container[] = [];
   for (const container of graph.containers) {
-    const { id, parentId, ports } = container;
-    // Container port coordinates are checked after packing the children.
-    if (ports !== undefined) {
-      yield* portNameSteps(ports, id, budget);
-    }
+    const { id, parentId } = container;
     groups.set(id, {
       container,
       children: [],
@@ -218,7 +220,6 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
     }
   }
 
-  const size = { spanU: 1, spanV: 1 };
   const n = graph.nodes.length + graph.landmarks.length;
   const spanU = new Uint32Array(n);
   const spanV = new Uint32Array(n);
@@ -232,21 +233,14 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
     if (landmark >= 0) {
       checkId(graph.landmarks[landmark]!.kind, 'landmark.kind');
     }
-    const { id, containerId, footprint, heightEnvelope = 1, ports } = input;
+    const { id, containerId, footprint, heightEnvelope = 1 } = input;
     const owner = groups.get(containerId);
     if (!owner) {
       throw new Error(`Unknown container for ${id}`);
     }
-    readFootprint(footprint, id, size);
-    if (!Number.isInteger(size.spanU) || !Number.isInteger(size.spanV)) {
-      throw new Error(`Expected an integer grid footprint for ${id}`);
-    }
-    verticalExtent(id, undefined, 0, heightEnvelope);
-    if (ports !== undefined) {
-      yield* indexPortSteps(ports, size.spanU, size.spanV, id, budget, heightEnvelope);
-    }
-    spanU[rank] = size.spanU;
-    spanV[rank] = size.spanV;
+    verticalExtent(id, 0, heightEnvelope);
+    spanU[rank] = footprint?.[0] ?? 1;
+    spanV[rank] = footprint?.[1] ?? 1;
     owner.members.push(rank);
     owners[rank] = owner;
   }

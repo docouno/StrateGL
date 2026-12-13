@@ -1,5 +1,11 @@
 import { expect, it } from 'vitest';
-import { layoutGraph, packScene, type LayoutGraph, type LayoutOptions } from '../src/layout.js';
+import {
+  buildSpatialIndex,
+  layoutGraph,
+  packScene,
+  type LayoutGraph,
+  type LayoutOptions,
+} from '../src/layout.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import { drain } from '../src/layout/steps.js';
 import { buildSummaries } from '../src/layout/summary.js';
@@ -128,6 +134,22 @@ it('rejects overview indices carrying chunkCount in both delivery phases', () =>
     }
   }
 });
+
+it.each(['u', 'v'] as const)(
+  'rejects a fractional local %s that rounds to the accepted world position',
+  (axis) => {
+    const graph = unitGraph(1);
+    const layout = { origin: { u: 2 ** 52, v: -(2 ** 52) } };
+    const { overview, complete } = deliveries(graph, Prisms, layout);
+    const local = complete.snapshot.chunks[0]!.nodes[axis];
+    local[0]! += 0.25;
+    expect(layout.origin[axis] + local[0]!).toBe(overview.root.peak![axis]);
+    const shifted = { ...complete, index: buildSpatialIndex(complete.snapshot) };
+    expect(() => drain(validateDelivery(shifted, graph, layout, Prisms, overview))).toThrow(
+      /graph placement/,
+    );
+  },
+);
 
 it('keeps the unit pitch and the clear lane across adjacent overview cells', () => {
   const graph = unitGraph(2);

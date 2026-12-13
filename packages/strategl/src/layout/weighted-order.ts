@@ -113,6 +113,7 @@ export function* weightedOrder(
 }
 
 export interface SlotGroup {
+  readonly fragmentId: string;
   readonly members: number[];
   readonly slots: Box[];
 }

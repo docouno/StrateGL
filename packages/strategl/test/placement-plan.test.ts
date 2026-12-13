@@ -53,6 +53,28 @@ it('uses weighted internal links to settle a group after choosing its members', 
   expect(result).toEqual(layoutGraph(input));
 });
 
+it('reuses the primary ID in promoted, pending and multi-slot groups', () => {
+  const input = {
+    ...flat(64),
+    landmarks: [{ id: 'm', kind: 'marker', containerId: 'root', footprint: [3, 2] as const }],
+  };
+  const plan = drain(planLayout({ ...input, edges: drain(encodeEdges(input)) }, {}, 0));
+  const primary = plan.fragments[0]!;
+  expect(plan.groups.every((group) => group.fragmentId === primary.fragmentId)).toBe(true);
+
+  // Give the plan an opaque ID so re-deriving it from each container would be observable.
+  const fragmentId = 'shared';
+  const { scene } = drain(
+    finishLayout({
+      ...plan,
+      fragments: [{ ...primary, fragmentId }],
+      groups: plan.groups.map((group) => ({ ...group, fragmentId })),
+    }),
+  );
+  expect(scene.placements).toHaveLength(65);
+  expect(scene.placements.every((p) => p.fragmentId === fragmentId)).toBe(true);
+});
+
 it('fixes sites and solves just the winning group without changing the final layout', () => {
   const tree = flat(128);
   const input: LayoutGraph = {

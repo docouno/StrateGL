@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { assert, expect, it, vi } from 'vitest';
 import { Prisms } from '../src/index.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import { drain } from '../src/layout/steps.js';
@@ -127,6 +127,71 @@ it.each(['attributes', 'metadata'])(
   },
 );
 
+it.each(['format', ...Object.keys(version)])(
+  'rejects a mismatched %s before touching the payload or reading input rows',
+  async (field) => {
+    const saved = await saveSnapshot(version, 'key', result(), signal);
+    if (field === 'format') {
+      Object.assign(saved, { format: 'unknown' });
+    } else {
+      Object.assign(saved.version, { [field]: 'stale' });
+    }
+    const payload = vi.fn(() => {
+      throw new Error('Already released');
+    });
+    for (const key of ['fingerprint', 'result', 'checksum']) {
+      Object.defineProperty(saved, key, { get: payload });
+    }
+    if (field === 'format') {
+      Object.defineProperty(saved, 'version', { get: payload });
+    }
+    const rows = vi.fn(() => input.nodes);
+    const state = vi.fn();
+    const opening = new Opening(
+      vi.fn(),
+      {
+        version,
+        input: {
+          ...input,
+          get nodes() {
+            return rows();
+          },
+        },
+        initialSnapshot: saved,
+      },
+      Prisms,
+      state,
+      (delivery) => {
+        if (delivery.phase === 'complete') {
+          opening.published(delivery)();
+        }
+      },
+      vi.fn(),
+      vi.fn(),
+    );
+    try {
+      opening.start();
+      expect(payload).not.toHaveBeenCalled();
+      expect(rows).not.toHaveBeenCalled();
+      expect(state).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          stage: 'loading',
+          execution: 'main',
+          reason:
+            field === 'format' ? 'Unknown graph snapshot format' : 'Stale graph snapshot version',
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(state).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'ready' })),
+      );
+      expect(rows).toHaveBeenCalledOnce();
+      expect(state.mock.calls.at(-1)![0]).not.toHaveProperty('reason');
+    } finally {
+      opening.stop();
+    }
+  },
+);
+
 it.each(['abort', 'replace'])('stops reading a nested cache getter on %s', async (action) => {
   const initialSnapshot = await saveSnapshot(version, 'key', result(), signal);
   const host = new AbortController();
@@ -152,7 +217,7 @@ it.each(['abort', 'replace'])('stops reading a nested cache getter on %s', async
   const state = vi.fn();
   const open = () =>
     new Opening(
-      { input, signal: host.signal },
+      vi.fn(),
       { ...source, signal: host.signal, initialSnapshot },
       Prisms,
       state,
@@ -201,7 +266,21 @@ it('captures ordinary prototype keys and the actual shared column views before r
   for (const prop of ['constructor', 'buffer', 'byteOffset', 'length', Symbol.toStringTag]) {
     Object.defineProperty(refs, prop, { get: shadow });
   }
-  const captured = captureSnapshot(saved, signal);
+  const reads = new Set<string>();
+  for (const record of [saved.version, saved]) {
+    for (const key of Object.keys(record)) {
+      const value: unknown = Reflect.get(record, key);
+      Object.defineProperty(record, key, {
+        get() {
+          expect(reads.has(key)).toBe(false);
+          reads.add(key);
+          return value;
+        },
+      });
+    }
+  }
+  const captured = captureSnapshot(saved, version, signal);
+  assert(typeof captured !== 'string');
   structuredClone(buffer, { transfer: [buffer] });
   expect(shadow).not.toHaveBeenCalled();
   const { overviewIndex, snapshot } = captured.result;
@@ -283,9 +362,9 @@ it('authenticates the exact ordered input, world declaration and typed data of a
   Object.assign(split.result.overviewIndex, {
     refs: new Uint32Array(refs.buffer.slice(0), refs.byteOffset, refs.length),
   });
-  await expect(
-    verifySnapshot(captureSnapshot(split, signal), source, Prisms, signal),
-  ).rejects.toThrow(/checksum/);
+  const captured = captureSnapshot(split, version, signal);
+  assert(typeof captured !== 'string');
+  await expect(verifySnapshot(captured, source, Prisms, signal)).rejects.toThrow(/checksum/);
   await verifySnapshot(saved, source, Prisms, signal);
 });
 
@@ -310,6 +389,14 @@ it('uses stable key order, distinct JS strings, exact numeric values and normali
   expect(await metric('1')).not.toBe(await metric(1));
   const large = 'A'.repeat(262144);
   expect(await metric(large + 'b')).not.toBe(await metric(large + 'a'));
+});
+
+it('fingerprints shared input records and arrays by value', async () => {
+  const first = input.nodes[0]!;
+  const second = { ...first, id: 'b' };
+  const key = (node: typeof second) =>
+    fingerprint({ version, input: { ...input, nodes: [first, node] } }, Prisms, signal);
+  expect(await key(second)).toBe(await key(structuredClone(second)));
 });
 
 it('stops hashing a revoked input between pages', async () => {

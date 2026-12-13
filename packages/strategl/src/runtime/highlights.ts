@@ -20,7 +20,13 @@ import type {
   WorldFieldStyle,
 } from '../world/types.js';
 import { appendFragmentPerimeter } from './ground.js';
-import { addPolyline, appendObjectDecor, footprintPath, type DebugFlags } from './lines.js';
+import {
+  addPolyline,
+  appendObjectDecor,
+  footprintPath,
+  gridDebugRows,
+  type DebugFlags,
+} from './lines.js';
 import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
 
@@ -69,6 +75,7 @@ interface Entry {
   readonly contours: Piece[];
   ground?: Map<number, ResourceId>;
   readonly decorations: Piece[];
+  debugRows: number | undefined;
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
 }
 
@@ -99,6 +106,7 @@ export interface RuntimeHighlights {
     layer: LodLayer,
     out: ResourceId[],
     offset: number,
+    remaining?: number,
   ): number;
   dispose(): void;
 }
@@ -343,27 +351,38 @@ export function createHighlights(
     }
   }
 
-  function updateDebug(entry: Entry): void {
-    remove(entry.decorations);
+  function writeDebug(entry: Entry, mode: ViewMode): void {
     const target = entry.target;
-    if (target.kind === 'container' || !(debug.footprint || debug.ports || debug.origin)) {
+    if (target.kind === 'container') {
       return;
+    }
+    for (const { page } of entry.decorations) {
+      if (page.variant === mode) {
+        return;
+      }
     }
     const object = placement(target);
     const { chunk, kind, row, anchor: origin } = object;
-    for (const mode of ['plan', 'isometric'] as const) {
-      const segments = { outline: [] as number[], contact: [] as number[] };
-      appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, debug);
-      if (segments.outline.length > 0) {
-        entry.decorations.push(
-          write(chunk, kind, row, mode, 'debugOutline', segments.outline, origin),
-        );
-      }
-      if (segments.contact.length > 0) {
-        entry.decorations.push(
-          write(chunk, kind, row, mode, 'debugContact', segments.contact, origin),
-        );
-      }
+    const segments = { outline: [] as number[], contact: [] as number[] };
+    appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, debug);
+    if (segments.outline.length > 0) {
+      entry.decorations.push(
+        write(chunk, kind, row, mode, 'debugOutline', segments.outline, origin),
+      );
+    }
+    if (segments.contact.length > 0) {
+      entry.decorations.push(
+        write(chunk, kind, row, mode, 'debugContact', segments.contact, origin),
+      );
+    }
+  }
+
+  function updateDebug(entry: Entry): void {
+    remove(entry.decorations);
+    entry.debugRows = undefined;
+    if (!lod && (debug.footprint || debug.ports || debug.origin)) {
+      writeDebug(entry, 'plan');
+      writeDebug(entry, 'isometric');
     }
   }
 
@@ -379,7 +398,7 @@ export function createHighlights(
       entry.ground?.clear();
       entry.target = target;
     } else {
-      entry = { target, contours: [], decorations: [], isoShapes: new Map() };
+      entry = { target, contours: [], decorations: [], debugRows: undefined, isoShapes: new Map() };
       entries.set(target.id, entry);
       forgetEstimate(target.id);
       updateDebug(entry);
@@ -437,15 +456,30 @@ export function createHighlights(
     }
   }
 
-  function appendTarget(
+  function visitTarget(
     target: HighlightTarget,
     view: LodView,
     mode: ViewMode,
     visibleGround: VisibleGround,
     layer: LodLayer,
-    out: ResourceId[],
+    out: ResourceId[] | undefined,
     offset: number,
   ): number {
+    if (!out) {
+      // Price the entire diagnostic layer before generating any of its strokes.
+      if (target.kind === 'container') {
+        return offset;
+      }
+      const entry = entries.get(target.id);
+      if (entry?.debugRows !== undefined) {
+        return offset + entry.debugRows;
+      }
+      const rows = gridDebugRows(placement(target), field.contact.radiusWorld, debug);
+      if (entry) {
+        entry.debugRows = rows;
+      }
+      return offset + rows;
+    }
     if (layer !== 'debug' && (layer === 'hover') !== (dominantRole(target) === 'hovered')) {
       return offset;
     }
@@ -482,7 +516,12 @@ export function createHighlights(
       return offset;
     }
     let variant: Variant = mode;
-    if (layer !== 'debug' && mode === 'isometric') {
+    if (layer === 'debug') {
+      if (entry.debugRows === 0) {
+        return offset;
+      }
+      writeDebug(entry, mode);
+    } else if (mode === 'isometric') {
       if (target.address === null) {
         variant = 'coarse';
       } else {
@@ -496,6 +535,36 @@ export function createHighlights(
     for (const { page } of layer === 'debug' ? entry.decorations : entry.contours) {
       if (page.variant === variant) {
         out[offset++] = page.id;
+      }
+    }
+    return offset;
+  }
+
+  function visitLod(
+    view: LodView,
+    mode: ViewMode,
+    visibleGround: VisibleGround,
+    layer: LodLayer,
+    out: ResourceId[] | undefined,
+    offset: number,
+  ): number {
+    if (!targets?.size) {
+      return offset;
+    }
+    // Iterate the smaller set. A collapsed region can hide a large selection.
+    const { slots } = view.targets;
+    if (slots.length < targets.size) {
+      for (let i = 0; i < slots.length; i++) {
+        const target = targets.get(idAtSlot(snapshot, slots[i]!));
+        if (target) {
+          offset = visitTarget(target, view, mode, visibleGround, layer, out, offset);
+        }
+      }
+    } else {
+      for (const target of targets.values()) {
+        if (view.targets.visible(target.id)) {
+          offset = visitTarget(target, view, mode, visibleGround, layer, out, offset);
+        }
       }
     }
     return offset;
@@ -589,29 +658,15 @@ export function createHighlights(
       }
       return count;
     },
-    appendLod(view, mode, visibleGround, layer, out, offset) {
+    appendLod(view, mode, visibleGround, layer, out, offset, remaining = Infinity) {
       if (
-        !targets?.size ||
-        (layer === 'debug' && !(debug.ports || debug.footprint || debug.origin))
+        layer === 'debug' &&
+        (!(debug.ports || debug.footprint || debug.origin) ||
+          visitLod(view, mode, visibleGround, layer, undefined, 0) > remaining)
       ) {
         return offset;
       }
-      // Iterate the smaller set. A collapsed region can hide a large selection.
-      const { slots } = view.targets;
-      if (slots.length < targets.size) {
-        for (let i = 0; i < slots.length; i++) {
-          const target = targets.get(idAtSlot(snapshot, slots[i]!));
-          if (target) {
-            offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
-          }
-        }
-      } else {
-        for (const target of targets.values()) {
-          if (view.targets.visible(target.id)) {
-            offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
-          }
-        }
-      }
+      offset = visitLod(view, mode, visibleGround, layer, out, offset);
       if (dirty.size) {
         flush();
       }

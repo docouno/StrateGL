@@ -52,9 +52,11 @@ export type GraphState =
       readonly reason?: string;
     };
 
+export const GRAPH_SNAPSHOT_FORMAT = 'strategl.graph.2';
+
 /** A structured-cloneable, host-owned copy of one complete delivery. */
 export interface GraphSnapshot {
-  readonly format: 'strategl.graph.1';
+  readonly format: typeof GRAPH_SNAPSHOT_FORMAT;
   readonly version: GraphVersion;
   readonly fingerprint: string;
   readonly result: CompleteDelivery;

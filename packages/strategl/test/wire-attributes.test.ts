@@ -5,7 +5,7 @@ import { drain } from '../src/layout/steps.js';
 import { produceGraph, validateDelivery, type GraphDelivery } from '../src/progressive/delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
 import { createWorkerTransport, installLayoutWorker } from '../src/worker.js';
-import { encodeInput } from '../src/worker/input.js';
+import { decodeInput, encodeInput } from '../src/worker/input.js';
 import type { Job, Response } from '../src/worker/protocol.js';
 import { Prisms } from '../src/world/prisms.js';
 import type { WorldPack } from '../src/world/types.js';
@@ -89,13 +89,20 @@ it('sends only silhouette inputs and publishes full independent records through 
         onError: (reason) => reject(new Error(reason)),
       });
     });
-    expect(sent!.input.attributes).toEqual(
-      new Map([
-        [0, { ['__proto__']: 1, scale: 0.25 }],
-        [3, { rise: 0.5 }],
-        [4, { ['__proto__']: 1, scale: 1 }],
-      ]),
-    );
+    expect(sent!.input.channels).toEqual({
+      stage: new Float64Array([1, NaN, NaN, NaN, 1]),
+      height: new Float64Array([0.25, NaN, NaN, 0.5, 1]),
+    });
+    const decoded = decodeInput(sent!.input, sent!.worldPack);
+    expect(decoded.nodes.map((row) => row.attributes)).toEqual([
+      { ['__proto__']: 1, scale: 0.25 },
+      undefined,
+      undefined,
+    ]);
+    expect(decoded.landmarks.map((row) => row.attributes)).toEqual([
+      { rise: 0.5 },
+      { ['__proto__']: 1, scale: 1 },
+    ]);
     expect(received).toBeDefined();
     expect(received).not.toHaveProperty('delivery.peak');
     expect(results).toEqual(
@@ -116,6 +123,29 @@ it('sends only silhouette inputs and publishes full independent records through 
     port2.close();
     vi.unstubAllGlobals();
   }
+});
+
+it('allocates columns only for numeric data and sends a shared channel key once', () => {
+  const variant = structuredClone(pack);
+  Object.assign(variant.assemblies[0]!.variants[0]!.channels![0]!, { attribute: 'scale' });
+  const input = {
+    ...graph,
+    landmarks: [],
+    nodes: [graph.nodes[1]!, graph.nodes[2]!],
+  };
+  expect(drain(encodeInput(drain(readGraph(input)), variant)).channels).toEqual({});
+  const nodes = [
+    { ...graph.nodes[0]!, attributes: { scale: -0 } },
+    { ...graph.nodes[1]!, attributes: { scale: 1 - Number.EPSILON } },
+    graph.nodes[2]!,
+  ];
+  const columns = drain(encodeInput(drain(readGraph({ ...input, nodes })), variant));
+  expect(columns.channels).toEqual({ stage: new Float64Array([-0, 1 - Number.EPSILON, NaN]) });
+  expect(decodeInput(columns, variant).nodes.map((row) => row.attributes)).toEqual([
+    { scale: -0 },
+    { scale: 1 - Number.EPSILON },
+    undefined,
+  ]);
 });
 
 it('rejects invalid variants and channel declarations before projecting any fields', () => {

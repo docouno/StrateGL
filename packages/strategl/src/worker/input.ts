@@ -2,9 +2,23 @@ import { own } from '../guards.js';
 import type { GraphEdges } from '../layout/edges.js';
 import type { GraphInput } from '../layout/graph.js';
 import type { LayoutGraph, Port } from '../layout/model.js';
-import { checkId } from '../layout/validation.js';
+import { checkId, ReadBudget, uint32 } from '../layout/validation.js';
 import { silhouetteKeys } from '../world/compile.js';
 import type { WorldPack } from '../world/types.js';
+
+const sides: Port['side'][] = ['uMin', 'uMax', 'vMin', 'vMax'];
+
+interface PortColumns {
+  readonly ids: string[];
+  readonly owners: Uint32Array<ArrayBuffer>;
+  readonly sides: Uint8Array<ArrayBuffer>;
+  readonly coordinates: Float64Array<ArrayBuffer>;
+}
+
+interface Channels {
+  stage?: Float64Array<ArrayBuffer>;
+  height?: Float64Array<ArrayBuffer>;
+}
 
 /** The worker only needs each ID once. References are source table offsets. */
 export interface GraphColumns {
@@ -16,8 +30,8 @@ export interface GraphColumns {
   readonly spans: Float64Array<ArrayBuffer>;
   readonly heights: Float64Array<ArrayBuffer>;
   readonly kinds: string[];
-  readonly ports: Map<number, readonly Port[]>;
-  readonly attributes: Map<number, Record<string, number>>;
+  readonly ports: PortColumns | undefined;
+  readonly channels: Channels;
 }
 
 export function* encodeInput(
@@ -29,7 +43,7 @@ export function* encodeInput(
   const containerIds = new Array<string>(containers.length);
   const parents = new Uint32Array(containers.length);
   const ranks = new Map<string, number>();
-  const ports = new Map<number, readonly Port[]>();
+  let portCount = 0;
   for (let i = 0; i < containers.length; i++) {
     if ((i & 2047) === 2047) {
       yield;
@@ -37,9 +51,7 @@ export function* encodeInput(
     const row = containers[i]!;
     containerIds[i] = row.id;
     ranks.set(row.id, i);
-    if (row.ports !== undefined) {
-      ports.set(size + i, row.ports);
-    }
+    portCount += row.ports?.length ?? 0;
   }
   function owner(id: string): number {
     const rank = ranks.get(id);
@@ -48,28 +60,20 @@ export function* encodeInput(
     }
     return rank;
   }
-  for (let i = 0; i < containers.length; i++) {
-    if ((i & 2047) === 2047) {
-      yield;
-    }
-    const { parentId } = containers[i]!;
-    parents[i] = parentId === null ? 0 : owner(parentId) + 1;
-  }
+  const budget = new ReadBudget();
+  const raised = new Map<number, Port>();
   const ids = new Array<string>(size);
   const owners = new Uint32Array(size);
   const spans = new Float64Array(size * 2);
   const heights = new Float64Array(size);
   const kinds = new Array<string>(landmarks.length);
-  const attributes = new Map<number, Record<string, number>>();
+  const channels: Channels = {};
   for (let i = 0; i < size; i++) {
-    if ((i & 2047) === 2047) {
+    if (budget.spent()) {
       yield;
     }
     const row = i < nodes.length ? nodes[i]! : landmarks[i - nodes.length]!;
     const { id, containerId, footprint, heightEnvelope = 1 } = row;
-    if (!Number.isFinite(heightEnvelope)) {
-      throw new Error('Invalid heightEnvelope: ' + id);
-    }
     ids[i] = id;
     owners[i] = owner(containerId);
     spans[2 * i] = footprint?.[0] ?? 1;
@@ -80,23 +84,79 @@ export function* encodeInput(
       checkId(kind, 'landmark.kind');
       kinds[i - nodes.length] = kind;
     }
-    if (row.ports !== undefined) {
-      ports.set(i, row.ports);
-    }
-    if (row.attributes !== undefined) {
-      // Only numeric stage and height inputs affect the silhouette. Capture
-      // already checked every scalar, including the fields kept on the client.
-      const selected = i < nodes.length ? keys.node : keys.landmark(kinds[i - nodes.length]!);
-      let values: Record<string, number> | undefined;
-      for (const key of selected) {
-        const value = own(row.attributes, key);
-        if (typeof value === 'number') {
-          values ??= Object.create(null) as Record<string, number>;
-          values[key] = value;
+    // Direct group bounds use the packed Float32 envelope. Only a port
+    // above that rounded height can increase the group's exact maximum.
+    if (row.ports && heightEnvelope > Math.fround(heightEnvelope)) {
+      let top = Math.fround(heightEnvelope);
+      for (const port of row.ports) {
+        if (budget.spent()) {
+          yield;
+        }
+        if (port.z > top) {
+          top = port.z;
+          raised.set(i, port);
         }
       }
-      if (values) {
-        attributes.set(i, values);
+    }
+    if (row.attributes !== undefined) {
+      // Capture rejects nonfinite numbers, so NaN unambiguously means absent.
+      const selected = i < nodes.length ? keys.node : keys.landmark(kinds[i - nodes.length]!);
+      for (const { channel, attribute } of selected) {
+        const value = own(row.attributes, attribute);
+        if (typeof value === 'number') {
+          const column = (channels[channel] ??= new Float64Array(size).fill(NaN));
+          column[i] = value;
+        }
+      }
+    }
+  }
+  portCount += raised.size;
+  const ports: PortColumns | undefined = portCount
+    ? {
+        ids: new Array<string>(uint32(portCount, 'port count')),
+        owners: new Uint32Array(portCount),
+        sides: new Uint8Array(portCount),
+        coordinates: new Float64Array(3 * portCount),
+      }
+    : undefined;
+  let at = 0;
+  function appendPort(columns: PortColumns, rank: number, port: Port): void {
+    const { u, v, z } = port;
+    const side = sides.indexOf(port.side);
+    // Reject invalid fields before typed array writes can coerce them.
+    // The layout checks container coordinates against the computed spans.
+    if (side < 0 || !Number.isFinite(u) || !Number.isFinite(v) || !Number.isFinite(z)) {
+      const id = rank < size ? ids[rank] : containerIds[rank - size];
+      throw new Error(`Invalid coordinates or side of port ${id}/${port.id}`);
+    }
+    columns.ids[at] = port.id;
+    columns.owners[at] = rank;
+    columns.sides[at] = side;
+    columns.coordinates[3 * at] = u;
+    columns.coordinates[3 * at + 1] = v;
+    columns.coordinates[3 * at + 2] = z;
+    at++;
+  }
+  if (ports) {
+    for (const [rank, port] of raised) {
+      if (budget.spent()) {
+        yield;
+      }
+      appendPort(ports, rank, port);
+    }
+  }
+  for (let i = 0; i < containers.length; i++) {
+    if (budget.spent()) {
+      yield;
+    }
+    const row = containers[i]!;
+    parents[i] = row.parentId === null ? 0 : owner(row.parentId) + 1;
+    if (ports && row.ports) {
+      for (const port of row.ports) {
+        if (budget.spent()) {
+          yield;
+        }
+        appendPort(ports, size + i, port);
       }
     }
   }
@@ -111,25 +171,55 @@ export function* encodeInput(
     heights,
     kinds,
     ports,
-    attributes,
+    channels,
   };
 }
 
 /** The producing worker owns these columns. Only the local, validated encoder sends them. */
-export function decodeInput(input: GraphColumns): GraphInput {
-  const { edges, containers, parents, ids, owners, spans, heights, kinds, ports, attributes } =
-    input;
+export function decodeInput(input: GraphColumns, worldPack: WorldPack): GraphInput {
+  const { edges, containers, parents, ids, owners, spans, heights, kinds, ports, channels } = input;
+  // Rows and their selected ports arrive in increasing source rank order.
+  let at = 0;
+  function readPorts(rank: number): { ports: Port[] } | undefined {
+    if (!ports || ports.owners[at] !== rank) {
+      return;
+    }
+    const rows: Port[] = [];
+    while (ports.owners[at] === rank) {
+      rows.push({
+        id: ports.ids[at]!,
+        side: sides[ports.sides[at]!]!,
+        u: ports.coordinates[3 * at]!,
+        v: ports.coordinates[3 * at + 1]!,
+        z: ports.coordinates[3 * at + 2]!,
+      });
+      at++;
+    }
+    return { ports: rows };
+  }
   const count = ids.length - kinds.length;
+  const keys = channels.stage || channels.height ? silhouetteKeys(worldPack) : undefined;
   const nodes = new Array<LayoutGraph['nodes'][number]>(count);
   const landmarks = new Array<LayoutGraph['landmarks'][number]>(kinds.length);
   for (let i = 0; i < ids.length; i++) {
+    let attributes: Record<string, number> | undefined;
+    if (keys) {
+      const selected = i < count ? keys.node : keys.landmark(kinds[i - count]!);
+      for (const { channel, attribute } of selected) {
+        const value = channels[channel]?.[i];
+        if (value !== undefined && !Number.isNaN(value)) {
+          attributes ??= Object.create(null) as Record<string, number>;
+          attributes[attribute] = value;
+        }
+      }
+    }
     const row = {
       id: ids[i]!,
       containerId: containers[owners[i]!]!,
       footprint: [spans[2 * i]!, spans[2 * i + 1]!] as const,
       heightEnvelope: heights[i]!,
-      ...(ports.has(i) ? { ports: ports.get(i)! } : {}),
-      ...(attributes.has(i) ? { attributes: attributes.get(i)! } : {}),
+      ...readPorts(i),
+      ...(attributes ? { attributes } : {}),
     };
     if (i < count) {
       nodes[i] = row;
@@ -144,7 +234,7 @@ export function decodeInput(input: GraphColumns): GraphInput {
     containers: containers.map((id, i) => ({
       id,
       parentId: parents[i] ? containers[parents[i] - 1]! : null,
-      ...(ports.has(ids.length + i) ? { ports: ports.get(ids.length + i)! } : {}),
+      ...readPorts(ids.length + i),
     })),
   };
 }

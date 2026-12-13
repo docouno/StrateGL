@@ -33,6 +33,7 @@ function deliveries(options: LayoutOptions = {}) {
         kind: 'marker',
         footprint: [3, 2] as const,
         heightEnvelope: 10,
+        ports: [{ id: 'raised', side: 'uMin' as const, u: 0, v: 1, z: 2 }],
       },
     ],
   };
@@ -47,8 +48,10 @@ function deliveries(options: LayoutOptions = {}) {
 function renderer() {
   const pages = new Map<string, RenderChunk>();
   const costs = new Map<string, number>();
+  const contacts = new Map<string, Float64Array>();
   return {
     pages,
+    contacts,
     state: 'ready' as const,
     contextLost: false,
     batchSceneChunks(apply: () => void) {
@@ -79,11 +82,15 @@ function renderer() {
       } else {
         pages.delete(id);
         costs.delete(id);
+        contacts.delete(id);
       }
     },
     setOverlay(id: string, overlay: RenderOverlay | null) {
       if (overlay) {
         costs.set(id, overlay.polylines[0]!.segments.length / SEGMENT_STRIDE);
+        if (overlay.polylines[0]!.color === 'contact') {
+          contacts.set(id, overlay.polylines[0]!.segments);
+        }
       }
     },
     instanceCount(id: string) {
@@ -91,6 +98,60 @@ function renderer() {
     },
   };
 }
+
+it.each(['plan', 'isometric'] as const)(
+  'uploads diagnostics only when the entire visible layer fits in %s',
+  (mode) => {
+    const { first, second } = deliveries();
+    const camera = createViewportCamera({ mode, widthCss: 1600, heightCss: 1200, zoom: 1 });
+    for (const delivery of [first, second]) {
+      const backend = renderer();
+      const binding = drain(prepareGraphScene(delivery, world, 'graph', undefined, lod, backend));
+      const index =
+        delivery.phase === 'overview'
+          ? buildOverviewTargets(delivery)
+          : buildTargetIndex(delivery.snapshot);
+      const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
+      highlights.sync(buildHighlights(index, [], 'R', 'tower').targets);
+      function draw(budget: number) {
+        const chunks: string[] = [];
+        const frame = createLodFrame(
+          { ...binding.lod!, budget },
+          index,
+          backend,
+          { camera, widthPx: 1600, heightPx: 1200, background: [0, 0, 0, 1], chunks },
+          camera,
+          highlights,
+          { intent: { id: null, revision: 0 }, focusOrigin: 'tower', selected: new Set<string>() },
+        );
+        const view = frame.prepare(0, 0, true);
+        expect(view.targets.visible('tower')).toBe(true);
+        return { count: frame.append(view, chunks), chunks };
+      }
+      const base = draw(lod.maxInstances);
+      expect(base.chunks.some((id) => id.endsWith(':grid'))).toBe(true);
+      highlights.setDebug({ ports: true, origin: true, footprint: true });
+      expect(backend.contacts.size).toBe(0);
+      expect(draw(base.count! + 7)).toEqual(base);
+      expect(backend.contacts.size).toBe(0);
+      const complete = draw(base.count! + 8);
+      expect(complete.count).toBe(base.count! + 8);
+      expect(backend.contacts.size).toBe(1);
+      const [id, segments] = [...backend.contacts][0]!;
+      expect(complete.chunks).toContain(id);
+      expect(segments[2]).toBe(mode === 'plan' ? 0 : 2);
+      expect(draw(base.count! + 7)).toEqual(base);
+      highlights.setDebug({});
+      expect(backend.contacts.size).toBe(0);
+      highlights.setDebug({ ports: true });
+      backend.setOverlay = () => {
+        backend.contextLost = true;
+      };
+      expect(draw(base.count! + 2).count).toBeNull();
+      highlights.dispose();
+    }
+  },
+);
 
 function frame(
   binding: SceneBinding,

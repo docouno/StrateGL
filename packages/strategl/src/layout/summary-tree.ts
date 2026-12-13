@@ -37,7 +37,12 @@ function union(children: Part[]): Bounds {
   return { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
 }
 
-function rowBounds(snapshot: SceneSnapshot, rows: SummaryPeak[]): Bounds {
+/** Only ports above a rounded envelope need an extra bound during subdivision. */
+export interface DirectRow extends SummaryPeak {
+  readonly maxPortZ?: number;
+}
+
+function rowBounds(rows: DirectRow[]): Bounds {
   let minU = Infinity;
   let minV = Infinity;
   let maxU = -Infinity;
@@ -48,12 +53,7 @@ function rowBounds(snapshot: SceneSnapshot, rows: SummaryPeak[]): Bounds {
     minV = Math.min(minV, row.v);
     maxU = Math.max(maxU, row.u + row.spanU);
     maxV = Math.max(maxV, row.v + row.spanV);
-    maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
-    const kind = row.rank < snapshot.nodes.length ? 'nodes' : 'landmarks';
-    const entity = kind === 'nodes' ? row.rank : row.rank - snapshot.nodes.length;
-    for (const port of snapshot[kind][entity]!.ports) {
-      maxHeightZ = Math.max(maxHeightZ, port.z);
-    }
+    maxHeightZ = Math.max(maxHeightZ, row.maxPortZ ?? row.heightEnvelope);
   }
   return { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
 }
@@ -171,7 +171,7 @@ function* partition<T>(
   return parts[0]!;
 }
 
-function checkPrimary(fragment: PackedFragment): void {
+function checkedPrimaryHeight(fragment: PackedFragment): number {
   checkGridBox(fragment);
   const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
   readValidBounds(fragment.bounds, bounds, 'Invalid summary bounds');
@@ -183,9 +183,7 @@ function checkPrimary(fragment: PackedFragment): void {
       bounds.maxV >= fragment.v + fragment.spanV,
     'Summary bounds exclude the primary fragment',
   );
-  for (const port of fragment.ports ?? []) {
-    check(port.z <= bounds.maxHeightZ, 'Summary bounds exclude a port');
-  }
+  return bounds.maxHeightZ;
 }
 
 function byId(a: string, b: string): number {
@@ -197,8 +195,11 @@ function orderedRanks(rows: SummaryPeak[]): number[] {
   return rows.map((row) => row.rank);
 }
 
-function* subdivide(snapshot: SceneSnapshot, owner: Part, rows: SummaryPeak[]): Generator<void> {
-  const { fragments } = snapshot;
+function* subdivide(
+  fragments: readonly PackedFragment[],
+  owner: Part,
+  rows: DirectRow[],
+): Generator<void> {
   const { children, fragmentIndex } = owner;
   const fragment = fragments[fragmentIndex]!;
   const primary = (part: Part) => fragments[part.fragmentIndex]!;
@@ -263,7 +264,7 @@ function* subdivide(snapshot: SceneSnapshot, owner: Part, rows: SummaryPeak[]): 
         level: 0,
         tileU: 0,
         tileV: 0,
-        bounds: rowBounds(snapshot, items),
+        bounds: rowBounds(items),
         extent: SLOT_PITCH,
       }),
     );
@@ -284,16 +285,23 @@ interface SummaryTree {
 
 export function* buildSummaryTree(
   snapshot: SceneSnapshot,
-  direct: SummaryPeak[][],
+  direct: DirectRow[][],
 ): Generator<void, SummaryTree> {
   const { fragments } = snapshot;
   const byId = new Map<string, Part>();
   const parts: Part[] = [];
+  let scanned = 0;
   for (const [fragmentIndex, fragment] of fragments.entries()) {
-    if (fragmentIndex && fragmentIndex % 1024 === 0) {
+    if (++scanned % 1024 === 0) {
       yield;
     }
-    checkPrimary(fragment);
+    const maxHeightZ = checkedPrimaryHeight(fragment);
+    for (const port of fragment.ports ?? []) {
+      if (++scanned % 1024 === 0) {
+        yield;
+      }
+      check(port.z <= maxHeightZ, 'Summary bounds exclude a port');
+    }
     const part: Part = {
       kind: 'primary',
       fragmentIndex,
@@ -334,7 +342,7 @@ export function* buildSummaryTree(
       visited = 0;
       yield;
     }
-    yield* subdivide(snapshot, owner, rows);
+    yield* subdivide(fragments, owner, rows);
   }
   const order: SummaryTree['order'] = [];
   const regionByFragment = new Int32Array(fragments.length);

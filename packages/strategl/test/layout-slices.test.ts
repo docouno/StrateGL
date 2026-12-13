@@ -1,10 +1,12 @@
 import { expect, it, vi } from 'vitest';
-import { layoutGraph } from '../src/layout.js';
+import { layoutGraph, packScene } from '../src/layout.js';
 import { prepareGraph, readGraph } from '../src/layout/graph.js';
 import * as grid from '../src/layout/grid.js';
 import { packSceneSteps } from '../src/layout/pack.js';
 import { measure } from '../src/layout/shelves.js';
 import { drain } from '../src/layout/steps.js';
+import { prepareSummaries } from '../src/layout/summary.js';
+import * as validation from '../src/layout/validation.js';
 
 it('pauses within sibling ordering and shelf trials, keeping source order for ties', () => {
   const children = Array.from({ length: 8193 }, (_, i) => ({ id: 'c' + i, parentId: 'root' }));
@@ -109,4 +111,115 @@ it('resolves repeated long endpoint IDs without rescanning their characters on e
     /Duplicate edge.id/,
   );
   expect(() => layoutGraph({ ...graph, nodes: graph.nodes.slice(1) })).toThrow(/Unknown edge/);
+});
+
+it.each([
+  [1, 4097],
+  [65, 64],
+])('bounds port checks when packing %i objects with %i ports each', (count, length) => {
+  const ports = Array.from({ length }, (_, i) => ({
+    id: 'p' + i,
+    side: 'uMin' as const,
+    u: 0,
+    v: i / length,
+    z: 1,
+  }));
+  const { scene } = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'node', containerId: 'root', ports }],
+    landmarks: Array.from({ length: count - 1 }, (_, i) => ({
+      id: 'm' + i,
+      kind: 'marker',
+      containerId: 'root',
+      ports,
+    })),
+    edges: [],
+  });
+  const steps = packSceneSteps(scene);
+  const checks = vi.spyOn(validation, 'checkPort');
+  let total = 0;
+  try {
+    for (;;) {
+      checks.mockClear();
+      const { done } = steps.next();
+      const visits = checks.mock.calls.length;
+      expect(visits).toBeLessThanOrEqual(2048);
+      total += visits;
+      if (done) {
+        break;
+      }
+    }
+  } finally {
+    checks.mockRestore();
+  }
+  expect(total).toBe(count * length);
+});
+
+it('checks port height before rounding and includes its exact local top in bounds', () => {
+  const heightEnvelope = 1 + 2 ** -25;
+  const baseZ = 1 + 3 * 2 ** -25;
+  const { scene } = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'n', containerId: 'root' }],
+    landmarks: [],
+    edges: [],
+  });
+  function pack(z: number) {
+    const port = { id: 'p', side: 'vMin' as const, u: 1, v: 0, z };
+    return packScene({
+      ...scene,
+      nodes: [{ ...scene.nodes[0]!, ports: [port] }],
+      placements: [{ ...scene.placements[0]!, heightEnvelope, baseZ }],
+    });
+  }
+  const result = pack(heightEnvelope);
+  const top = Math.fround(baseZ) + heightEnvelope;
+  expect(result.chunks[0]!.bounds.maxHeightZ).toBe(top);
+  expect(result.fragments[0]!.bounds.maxHeightZ).toBe(top);
+  expect(() => pack(heightEnvelope + Number.EPSILON)).toThrow(/heightEnvelope/);
+});
+
+it('visits object and container ports once in bounded steps when building summaries', () => {
+  const heightEnvelope = 1 + 2 ** -25;
+  const { scene } = layoutGraph({
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'child', parentId: 'root' },
+    ],
+    nodes: [],
+    landmarks: [{ id: 'm', kind: 'marker', containerId: 'root', heightEnvelope }],
+    edges: [],
+  });
+  const snapshot = packScene(scene);
+  let reads = 0;
+  const ports = Array.from({ length: 4097 }, (_, i) => ({
+    id: 'p' + i,
+    u: 0,
+    v: 0,
+    side: 'uMin' as const,
+    get z() {
+      reads++;
+      return i === 2048 ? heightEnvelope : 0;
+    },
+  }));
+  const steps = prepareSummaries(
+    {
+      ...snapshot,
+      fragments: [{ ...snapshot.fragments[0]!, ports }, snapshot.fragments[1]!],
+      landmarks: [{ ...snapshot.landmarks[0]!, ports }],
+    },
+    () => 1,
+  );
+  for (;;) {
+    const before = reads;
+    const step = steps.next();
+    expect(reads - before).toBeLessThanOrEqual(2048);
+    if (step.done) {
+      const direct = step.value.regions.find((region) => region.kind === 'direct')!;
+      expect(direct.bounds.maxHeightZ).toBe(heightEnvelope);
+      expect(direct.peak!.heightEnvelope).toBe(Math.fround(heightEnvelope));
+      break;
+    }
+  }
+  expect(reads).toBe(ports.length * 2);
 });
