@@ -1,5 +1,4 @@
 import type { Box, Group, Item } from './graph.js';
-import type { LayoutOptions } from './model.js';
 import { weightedOrder } from './weighted-order.js';
 
 export const SLOT_PITCH = 2;
@@ -70,9 +69,16 @@ function packChildren(boxes: Box[], gap: number, padding: number): Size {
   };
 }
 
+export interface ShelfOptions {
+  readonly gap: number | undefined;
+  readonly padding: number | undefined;
+  readonly minFreeSlots: number;
+  readonly reserveRatio: number;
+}
+
 function packLeaf(
   items: Item[],
-  { minFreeSlots = 1, reserveRatio = 0.1 }: LayoutOptions,
+  { minFreeSlots, reserveRatio }: ShelfOptions,
 ): NonNullable<Group['leaf']> {
   const sites: Item[] = [];
   const units: Item[] = [];
@@ -106,7 +112,7 @@ function packLeaf(
   };
 }
 
-export function measure(group: Group, options: LayoutOptions): void {
+export function measure(group: Group, options: ShelfOptions): void {
   // Sort a private list so the traversal and identity tables retain input order.
   const boxes: Box[] = group.children.slice();
   if (boxes.length === 0 || group.items.length > 0) {

@@ -79,7 +79,7 @@ Sets of more than eight child regions and leaves with more than 256 direct objec
 
 Each nonempty summarized part promotes its tallest object, breaking ties by smallest ID in JavaScript string order. The peak retains its original position, owner, footprint and ID. It uses its Coarse shell in isometric view. In plan it wins over the block beneath it. Clicking a block selects the nearest presented container. Several parts of that container can promote distinct objects. [Selection, focus and announcements](picking-and-focus.md#mounted-summaries) follow the same frame.
 
-The summary counts each node and landmark once, including the peak. Density divides occupied area by the full primary area, including reserved space. Mean height divides the sum of [resolved heights](world-packs.md) by object count. Empty regions have zero density and mean height. Culling uses the full height envelope, including descendants and ports.
+The summary counts each node and landmark once, including the peak. Density divides occupied area by the area of the region's physical bounds. A primary includes all reserved space. A direct or group region uses the enclosing rectangle of its members. Mean height divides the sum of [resolved heights](world-packs.md) by object count. Empty regions have zero density and mean height. Culling uses the full height envelope, including descendants and ports.
 
 Cells count each object at its footprint center. A center on an internal boundary belongs to the cell with the larger coordinate. Exact intersections contribute occupied area to every cell the footprint touches. Edge cells use their clipped area. Prisms tints blocks by cell density and mean height. Custom materials need a tint mask on the first material to show this variation.
 

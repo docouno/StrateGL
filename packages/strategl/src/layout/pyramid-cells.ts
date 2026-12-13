@@ -1,13 +1,7 @@
 import { check } from '../guards.js';
 import type { Box } from './graph.js';
-import type { PyramidSummary } from './pyramid.js';
-import {
-  RUN_STRIDE,
-  checkDisjoint,
-  checkGridBox,
-  gridFor,
-  type SummaryCell,
-} from './summary-grid.js';
+import type { PyramidEntry, PyramidSummary } from './pyramid.js';
+import { RUN_STRIDE, checkGridBox, gridFor, type SummaryCell } from './summary-grid.js';
 
 /** Positive terms summed by different trees can differ in their last bits. */
 function sameSum(a: number, b: number, count: number): boolean {
@@ -224,7 +218,6 @@ export function validatePyramidCells(s: PyramidSummary): Box[] {
     'Inconsistent pyramid cell totals',
   );
   if (!grid.far) {
-    checkDisjoint(exact);
     check(
       exact.reduce((sum, item) => sum + item.spanU * item.spanV, 0) === area,
       'Incomplete pyramid support area',
@@ -240,6 +233,50 @@ export function validatePyramidCells(s: PyramidSummary): Box[] {
     return exact;
   }
   return [peak];
+}
+
+/** Child peaks are exact votes even when their other members are hidden.
+ * A far cell with no residual centers averages contacts instead. */
+export function validateChildPeaks(s: PyramidSummary, children: readonly PyramidEntry[]): void {
+  const { peak, fragment } = s;
+  if (!peak) {
+    return;
+  }
+  for (const c of s.cells) {
+    const cell = { u: fragment.u + c.u, v: fragment.v + c.v, spanU: c.spanU, spanV: c.spanV };
+    const centers = c.count - Number(hasCenter(cell, peak));
+    let votes = 0;
+    let sum = 0;
+    let max = 0;
+    for (const child of children) {
+      const item = child.summary.peak;
+      if (!item || item.id === peak.id) {
+        continue;
+      }
+      const center = hasCenter(cell, item);
+      if (!center && !(c.far && intersection(cell, item))) {
+        continue;
+      }
+      check(c.bounds.maxHeightZ >= item.heightEnvelope, 'Pyramid cell excludes a child peak');
+      if (center) {
+        max = Math.max(max, item.height);
+      }
+      if (center || centers === 0) {
+        sum += item.height;
+        votes++;
+      }
+    }
+    const total = c.blockHeight * c.blockCount;
+    const upper = sum + (c.blockCount - votes) * (centers ? c.maxHeight : peak.height);
+    check(
+      c.maxHeight >= max &&
+        (votes !== c.count || !centers || c.maxHeight === max) &&
+        votes <= c.blockCount &&
+        (total >= sum || sameSum(total, sum, c.blockCount)) &&
+        (total <= upper || sameSum(total, upper, c.blockCount)),
+      'Pyramid cell heights contradict child peaks',
+    );
+  }
 }
 
 interface Coverage {

@@ -160,7 +160,9 @@ export function createLodFrame(
     active: 'a' as 'a' | 'b',
     submittedB: 0,
   };
-  const blockTrees = summary.blocks.map(indexPages);
+  // A delivered level has a bounded grid. Only resident snapshots can
+  // accumulate enough pages per region to warrant a separate render index.
+  const blockTrees = index.storage === 'pyramid' ? undefined : summary.blocks.map(indexPages);
   let pass = 0;
   let stroke = 0;
   let band = 0;
@@ -382,7 +384,7 @@ export function createLodFrame(
         count += submit(summary.peakPage(part, camera.mode), out);
       }
       const tiles = summary.blocks[part]!;
-      const visible = blockTrees[part]?.(camera, pass, band);
+      const visible = blockTrees?.[part]?.(camera, pass, band);
       for (let i = 0, n = visible?.length ?? tiles.length; i < n; i++) {
         const page = tiles[visible ? visible[i]! : i]!;
         if (intersects(camera, page.bounds, margin)) {

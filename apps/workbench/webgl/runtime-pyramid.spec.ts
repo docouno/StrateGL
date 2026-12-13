@@ -174,7 +174,11 @@ for (const mode of ['plan', 'isometric'] as const) {
             lod: { maxInstances: 32_000 },
           });
         },
-        delivery(reduced, { ...changedVersion, access: 'b', layout: '2' }, 1_000_000),
+        delivery(
+          reduced,
+          { ...changedVersion, access: 'b', layout: '2' },
+          { origin: { u: 1_000_000, v: 1_000_000 } },
+        ),
       );
       await ready(page);
       const displaced = await page.evaluate(() => {

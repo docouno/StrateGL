@@ -295,3 +295,135 @@ it('opens each level of mixed shelves with a split direct branch and empty unary
   expect(queue.length).toBe(packets.size);
   expect(ids.size).toBe(graph.nodes.length + graph.landmarks.length);
 });
+
+it('counts only the new portals when a nested shelf branches again', () => {
+  const reject = probe({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'B', parentId: 'R' },
+      { id: 'C', parentId: 'A' },
+      { id: 'D', parentId: 'A' },
+    ],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ children }) => {
+    const branch = children.find((c) => c.summary.id === 'A')!;
+    expect(branch.childCount).toBe(2);
+    // Drop both four-point links while leaving the incoming portal intact.
+    Object.assign(branch.ref, { byteLength: branch.ref.byteLength - 2 * (32 + 4 * 16) });
+  }, /reference size/);
+});
+
+it('rejects references inconsistent with known terminal records and wrapper portals', () => {
+  const containers = [
+    { id: 'R', parentId: null },
+    { id: 'A', parentId: 'R' },
+    { id: 'B', parentId: 'R' },
+  ];
+  const reject = probe({
+    containers,
+    nodes: [{ id: 'A0', containerId: 'A' }],
+    landmarks: [],
+    edges: [],
+  });
+  for (const index of [0, 1]) {
+    for (const key of ['byteLength', 'recordCount'] as const) {
+      reject(({ children }) => {
+        const { ref } = children[index]!;
+        Object.assign(ref, { [key]: ref[key] + (key === 'byteLength' ? 8 : 1) });
+      }, /reference size/);
+    }
+  }
+  const chain = probe({
+    containers: [...containers.slice(0, 2), { id: 'B', parentId: 'A' }],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  });
+  for (const size of [{ byteLength: 956 }, { recordCount: 45 }]) {
+    chain(({ children }) => {
+      Object.assign(children[0]!.ref, size);
+    }, /reference size/);
+  }
+});
+
+it('preserves the physical owner and extent of a coincident wrapper', () => {
+  const reject = probe({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'B', parentId: 'A' },
+    ],
+    nodes: [{ id: 'n', containerId: 'B' }],
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ summary, children }) => {
+    for (const s of [summary, children[0]!.summary]) {
+      Object.assign(s.peak!, { containerId: 'A', fragmentId: 'p:A' });
+    }
+  }, /wrapper/);
+  reject(({ children }) => {
+    Object.assign(children[0]!.summary, { extent: 3 });
+  }, /wrapper/);
+});
+
+it('requires a lane between exact objects even with matching support and index', () => {
+  const reject = probe({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: ['a', 'b'].map((id) => ({ id, containerId: 'R', footprint: [2, 1] as const })),
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ objects, summary }) => {
+    Object.assign(objects[1]!, { v: 2 });
+    summary.cells[0]!.runs[7] = 2;
+  }, /object passage/);
+});
+
+it('checks centered and intersecting height votes exposed by the child cut', () => {
+  const containers = [
+    { id: 'R', parentId: null },
+    { id: 'A', parentId: 'R' },
+    { id: 'B', parentId: 'R' },
+  ];
+  const far = probe({
+    containers,
+    nodes: [
+      { id: 'a', containerId: 'A', footprint: [250, 1] },
+      { id: 'b', containerId: 'B', attributes: { metric: 1 } },
+    ],
+    landmarks: [],
+    edges: [],
+  });
+  far(({ summary }) => {
+    const cell = summary.cells[1]!;
+    expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
+    expect(cell.blockHeight).toBeGreaterThan(0);
+    Object.assign(cell, { blockHeight: 0 });
+  }, /contradict child peaks/);
+
+  const near = probe({
+    containers: [...containers, { id: 'C', parentId: 'R' }],
+    nodes: ['A', 'B', 'C'].map((containerId, i) => ({
+      id: 'n' + i,
+      containerId,
+      attributes: { metric: [1, 0, 0.5][i]! },
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  near(({ summary }) => {
+    const a = summary.cells[1]!;
+    const b = summary.cells[2]!;
+    expect(a.blockHeight).not.toBe(b.blockHeight);
+    for (const key of ['heightSum', 'meanHeight', 'maxHeight', 'blockHeight'] as const) {
+      const value = a[key];
+      Object.assign(a, { [key]: b[key] });
+      Object.assign(b, { [key]: value });
+    }
+  }, /contradict child peaks/);
+});

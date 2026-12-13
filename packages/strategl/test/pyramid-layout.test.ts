@@ -305,3 +305,51 @@ it('stops at a failed write and emits every parent only after its children', () 
   }
   expect(parts).toHaveLength(emitted.length);
 });
+
+it('measures every shelf with the same validated options', () => {
+  const graph = broad(9);
+  const reads = new Set<string>();
+  function once(key: string) {
+    if (reads.has(key)) {
+      throw new Error('Repeated layout read of ' + key);
+    }
+    reads.add(key);
+    return 1;
+  }
+  const layout = {
+    origin: {
+      get u() {
+        return once('u');
+      },
+      get v() {
+        return once('v');
+      },
+    },
+    get padding() {
+      return once('padding');
+    },
+    get gap() {
+      return once('gap');
+    },
+    get minFreeSlots() {
+      return once('minFreeSlots');
+    },
+    get reserveRatio() {
+      return once('reserveRatio');
+    },
+  };
+  let bytes!: ArrayBuffer;
+  const ref = buildLayoutPyramid(graph, { limits, version, layout }, (_, buffer) => {
+    bytes = buffer;
+  });
+  const result = openPyramidPart(bytes, { kind: 'root', ref }, limits);
+  expect(reads.size).toBe(6);
+  reads.clear();
+  expect(layoutGraph(graph, layout).scene.fragments[0]).toMatchObject({
+    u: result.summary.fragment.u,
+    v: result.summary.fragment.v,
+    spanU: result.summary.fragment.spanU,
+    spanV: result.summary.fragment.spanV,
+  });
+  expect(reads.size).toBe(6);
+});

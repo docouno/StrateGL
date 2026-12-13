@@ -3,7 +3,7 @@ import type { Box } from './graph.js';
 import { portalLink } from './layout-graph.js';
 import type { LayoutLeaf, Point } from './model.js';
 import type { PyramidEntry, PyramidObject, PyramidPart, PyramidSummary } from './pyramid.js';
-import { validateFarExpansion, validatePyramidCells } from './pyramid-cells.js';
+import { validateChildPeaks, validateFarExpansion, validatePyramidCells } from './pyramid-cells.js';
 import { checkChildSize, samePyramidValue } from './pyramid-format.js';
 import { SLOT_PITCH } from './shelves.js';
 import type { Bounds } from './snapshot.js';
@@ -161,10 +161,20 @@ function checkEntry(entry: PyramidEntry, exact = false): Box[] {
       entry.ref.partId + (n ? length : 0) <= 0xffffffff &&
       (kind === 'primary' || n !== 1) &&
       (kind !== 'group' || n > 0) &&
-      (kind !== 'direct' || count > 0),
+      (kind !== 'direct' || count >= length),
     'Invalid pyramid fanout or terminal interval',
   );
   checkPhysical(s);
+  if (n === 1) {
+    // A wrapper has one coincident primary. A direct shelf would require
+    // either a terminal or a second branch.
+    check(
+      !s.leaf &&
+        peak?.containerId !== s.id &&
+        s.extent === Math.max(fragment.spanU, fragment.spanV),
+      'Invalid pyramid wrapper or peak owner',
+    );
+  }
   const region = box(bounds);
   checkGridBox(region, fragment);
   // Forced splits along free lanes carry no square address. For an advertised
@@ -293,7 +303,7 @@ function checkTerminal(part: PyramidPart): void {
     previous = row;
   }
   checkSlots(s, rows);
-  checkDisjoint(rows);
+  checkDisjoint(rows, 1);
   checkHull(s, rows);
   // A terminal exposes every member, so all grid fields are locally provable.
   const cells = buildStaticGrid(s.fragment, s.bounds, rows, s.peak, false, rows.length);
@@ -399,6 +409,12 @@ function checkChildren(part: PyramidPart, owners: Set<string>, supports: Box[]):
       known.length === supports.length && supports.every((row, i) => sameBox(row, known[i]!)),
       'Pyramid supports differ from child footprints',
     );
+  }
+  // The cut covers every exact support in a near parent. Check lanes once,
+  // including those between members of different technical branches.
+  checkDisjoint(known, 1);
+  if (children.length > 1) {
+    validateChildPeaks(s, children);
   }
 }
 

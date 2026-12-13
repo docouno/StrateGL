@@ -298,6 +298,7 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
           { phase, options: { mode, limits, maxInstances } },
         ),
       );
+      assert.equal(proof.stats.viewMode, mode, 'Unexpected pyramid projection');
       const capture = async () => {
         const png = await page.screenshot({
           path: path + '-' + phase + '.png',

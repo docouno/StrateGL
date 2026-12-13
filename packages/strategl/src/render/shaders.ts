@@ -68,10 +68,14 @@ vec2 sumError(vec2 a, vec2 b, vec2 sum) {
   return (a - (sum - bPart)) + (b - bPart);
 }
 
+vec2 cameraDelta(vec2 p, vec2 localResidual) {
+  vec2 sum = u_origin + p;
+  vec2 error = sumError(u_origin, p, sum);
+  return sum + ((error + u_originResidual) + localResidual);
+}
+
 vec2 projectPosition(vec3 p, vec2 localResidual) {
-  vec2 sum = u_origin + p.xy;
-  vec2 error = sumError(u_origin, p.xy, sum);
-  return projectDelta(vec3(sum + ((error + u_originResidual) + localResidual), p.z));
+  return projectDelta(vec3(cameraDelta(p.xy, localResidual), p.z));
 }
 
 vec2 projectPosition(vec3 p) {
@@ -99,7 +103,12 @@ export function createGroundShaders(): ShaderSource<GroundUniform> {
 layout(location=0) in vec4 a_rect;
 void main() {
   vec2 p = a_rect.xy + quadCorner() * a_rect.zw;
-  gl_Position = vec4(clipXY(projectPosition(vec3(p, 0.0))), 0.0, 1.0);
+  // Clip the fill on world axes before projecting. At high zoom a long,
+  // narrow field can collapse to a line in clip space. This square encloses
+  // the ground viewport in both projections. The perimeter is independent.
+  float radius = (u_css.x + u_css.y) / u_zoom;
+  vec2 delta = clamp(cameraDelta(p, vec2(0.0)), -radius, radius);
+  gl_Position = vec4(clipXY(projectDelta(vec3(delta, 0.0))), 0.0, 1.0);
 }
 `,
     fragment:

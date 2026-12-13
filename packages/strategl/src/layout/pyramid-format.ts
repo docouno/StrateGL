@@ -276,6 +276,10 @@ export class PyramidPlan {
     if (peak) {
       this.object(peak);
     }
+    this.grid(cells);
+  }
+
+  grid(cells: PyramidSummary['cells']): void {
     this.rows.cells += cells.length;
     for (const { runs } of cells) {
       this.rows.runs += runs.length / 6;
@@ -305,25 +309,62 @@ export class PyramidPlan {
   }
 }
 
-// A child's own summary is known verbatim. Account for it with the writer's
-// table plan. Only the mandatory rows of unseen descendants can be charged.
+// Count records that must be repeated in the referenced part. A terminal
+// with zero or one object is completely determined by its summary.
 export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
   const { ref, summary, childCount } = child;
   const plan = new PyramidPlan(ref.version, worldPackId, summary);
-  const exact = childCount ? 0 : summary.count;
-  plan.rows.entries += childCount;
-  plan.rows.summaries += childCount;
-  plan.rows.fragments += childCount;
-  if (exact) {
-    plan.object(summary.peak!);
-    plan.rows.objects += exact - 1;
+  const { rows } = plan;
+  const { count, peak } = summary;
+  let leaves = overviewLeafCount([summary], []);
+  // The peak occurs again in an exact row or one immediate child.
+  if (peak) {
+    plan.object(peak);
   }
-  const leaves = overviewLeafCount([summary], []) + childCount + exact;
+  if (!childCount) {
+    rows.objects += count - Number(!!peak);
+    leaves += count;
+  } else {
+    rows.entries += childCount;
+    rows.summaries += childCount;
+    rows.fragments += childCount;
+    if (childCount === 1) {
+      // The coincident primary repeats the grid and shares one portal point.
+      rows.portals++;
+      rows.points++;
+      plan.grid(summary.cells);
+      leaves *= 2;
+    } else {
+      const direct = summary.kind === 'direct' || !!summary.leaf;
+      const nonempty = direct ? childCount : Number(!!peak);
+      rows.objects += nonempty - Number(!!peak);
+      rows.cells += nonempty;
+      leaves += childCount + nonempty;
+      if (!direct) {
+        // Every technical group needs at least two terminals. All remaining
+        // children are physical shelves with four-point portal links.
+        const terminals = child.endTerminal - child.firstTerminal;
+        const physical = Math.max(0, 2 * childCount - terminals);
+        rows.portals += physical;
+        rows.points += 4 * physical;
+      }
+    }
+  }
   const { recordCount, byteLength } = plan.measure(ref.version, leaves);
+  const bytes = ref.byteLength - byteLength;
+  const records = ref.recordCount - recordCount;
+  // An extra dictionary entry costs at least four bytes before alignment.
+  // Only a near grid can count repeated supports without more table bytes.
+  const padding = align(plan.stringBytes) - plan.stringBytes;
+  const repeats = childCount > 1 ? count : 0;
   check(
-    ref.recordCount >= recordCount &&
-      ref.byteLength >= byteLength &&
-      (ref.byteLength - byteLength) % (childCount ? 4 : 8) === 0,
+    !childCount && count <= 1
+      ? records === 0 && bytes === 0
+      : records >= 0 &&
+          bytes >= 0 &&
+          (bytes === 0 || records > 0) &&
+          bytes % (childCount > 1 ? 4 : 8) === 0 &&
+          records <= repeats + (bytes + padding) / 4,
     'Invalid pyramid child reference size',
   );
 }

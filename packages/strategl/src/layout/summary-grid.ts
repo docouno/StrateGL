@@ -136,17 +136,17 @@ function prefix(tree: Int32Array, end: number): number {
 }
 
 /** Sweep half-open rectangles in O(n log n), independent of empty space and aspect ratio. */
-function areDisjoint(boxes: readonly Box[]): boolean {
+function areDisjoint(boxes: readonly Box[], gap: number): boolean {
   if (boxes.length < 2) {
     return true;
   }
   const cuts = new Set<number>();
   const edges = [];
   for (const { u, v, spanU, spanV } of boxes) {
-    const end = v + spanV;
+    const end = v + spanV + gap;
     cuts.add(v);
     cuts.add(end);
-    edges.push({ u, v, end, delta: 1 }, { u: u + spanU, v, end, delta: -1 });
+    edges.push({ u, v, end, delta: 1 }, { u: u + spanU + gap, v, end, delta: -1 });
   }
   const rank = new Map([...cuts].sort((a, b) => a - b).map((v, i) => [v, i]));
   const starts = new Int32Array(rank.size + 1);
@@ -167,8 +167,11 @@ function areDisjoint(boxes: readonly Box[]): boolean {
   return true;
 }
 
-export function checkDisjoint(boxes: readonly Box[]): void {
-  check(areDisjoint(boxes), 'Overlapping summary geometry');
+export function checkDisjoint(boxes: readonly Box[], gap = 0): void {
+  check(
+    areDisjoint(boxes, gap),
+    gap ? 'Missing pyramid object passage' : 'Overlapping summary geometry',
+  );
 }
 
 interface CellDraft extends Box {

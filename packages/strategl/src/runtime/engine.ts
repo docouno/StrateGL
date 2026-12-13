@@ -15,6 +15,7 @@ import { SUMMARY } from '../layout/detail.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
+import type { PyramidVersion } from '../layout/pyramid.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { RenderBackendState, RenderFrame } from '../render/backend.js';
 import {
@@ -396,7 +397,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let stateNotification: RenderBackendState | undefined;
   let loop = createFrameLoop(frame, clock);
   const mode = options.viewMode;
-  let fitOpening = false;
+  // The pose belongs to the last displayed map, even while a replacement
+  // is pending. Never keep that map's data or access version alive here.
+  let cameraMap: Pick<PyramidVersion, 'source' | 'view'> | undefined;
   let fittingOpening = false;
   const camera = createViewportCamera({
     ...(mode === undefined ? {} : { mode }),
@@ -688,7 +691,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const ground = { ...bounds, maxHeightZ: 0 };
     const inset = Math.min(camera.widthCss, camera.heightCss) / 4;
     const margin = -Math.min(inset, 0.5 / dpr);
-    if (!fitOpening && intersects(camera, ground, margin)) {
+    if (cameraMap && intersects(camera, ground, margin)) {
       return false;
     }
     const paddingCss = Math.min(8, inset);
@@ -908,7 +911,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       if (opening) {
         pyramid = Object.freeze({ state: 'ready', error: null });
-        fitOpening = false;
+        const { source, view } = binding.snapshot.part.ref.version;
+        cameraMap = { source, view };
         interaction.set(controller);
       }
       if (animated || lodFrame?.transitioning) {
@@ -1066,7 +1070,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     notifyPyramid?.(pyramid);
   }
 
-  function revoke(): number {
+  function revoke(next?: PyramidVersion): number {
     const id = ++lifetime;
     const pending = request;
     request = undefined;
@@ -1074,7 +1078,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     scene = null;
     pyramid = null;
     interaction.set(null);
-    fitOpening = false;
+    if (!next || next.source !== cameraMap?.source || next.view !== cameraMap.view) {
+      cameraMap = undefined;
+    }
     controller = null;
     presentation = undefined;
     // Cover a still-composited canvas before any observer, including abort.
@@ -1145,7 +1151,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function install(binding: SceneBinding, resetPose: boolean): void {
+  function install(binding: SceneBinding): void {
     scene = binding;
     bindController(binding.snapshot, resetInteraction);
     if (binding.overview) {
@@ -1153,9 +1159,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     mutate(() => {
       connect(binding);
-      if (binding.storage === 'pyramid') {
-        fitOpening = resetPose;
-      } else if (resetPose) {
+      if (binding.storage === 'snapshot') {
         fit = autoFit(binding.bounds);
         if (confirmSurfaceSize()) {
           applyFit();
@@ -1180,42 +1184,37 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (disposed || before !== lifetime || scene !== current) {
       return;
     }
-    const previous =
-      scene?.storage === 'pyramid' && pyramid?.state === 'ready'
-        ? scene.snapshot.part.ref.version
-        : null;
-    const token = revoke();
+    const token = revoke(captured.ref.version);
     if (disposed || token !== lifetime) {
       return;
     }
     lastBudget = budget;
     const operation = new view!.AbortController();
     request = operation;
-    setPyramidState({ state: 'loading', error: null });
-    if (disposed || token !== lifetime) {
-      return;
+    try {
+      setPyramidState({ state: 'loading', error: null });
+    } finally {
+      // A throwing observer must not strand the current operation. If it
+      // installed a different map, requestRoot sees the aborted signal.
+      requestRoot(captured, operation.signal, {
+        install(part) {
+          if (disposed || token !== lifetime) {
+            return;
+          }
+          const binding = preparePyramidScene(part, world, 'scene:' + ++generation, {
+            maxInstances: budget,
+          });
+          if (!disposed && token === lifetime) {
+            install(binding);
+          }
+        },
+        fail(error) {
+          if (!disposed && token === lifetime) {
+            failSource(error);
+          }
+        },
+      });
     }
-    requestRoot(captured, operation.signal, {
-      install(part) {
-        if (disposed || token !== lifetime) {
-          return;
-        }
-        const version = part.ref.version;
-        const resetPose =
-          !previous || previous.source !== version.source || previous.view !== version.view;
-        const binding = preparePyramidScene(part, world, 'scene:' + ++generation, {
-          maxInstances: budget,
-        });
-        if (!disposed && token === lifetime) {
-          install(binding, resetPose);
-        }
-      },
-      fail(error) {
-        if (!disposed && token === lifetime) {
-          failSource(error);
-        }
-      },
-    });
   }
 
   function connect(binding: SceneBinding) {
@@ -1294,6 +1293,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     lifetime++;
     interaction.set(null);
     notifyPyramid = undefined;
+    cameraMap = undefined;
     resetInteraction = undefined;
     accessibilityOptions = undefined;
     pyramid = null;
@@ -1403,7 +1403,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       check(!borrowed.has(next), 'Scene is already mounted');
       borrowed.add(next);
       lastBudget = prepared.lod?.budget;
-      install(prepared, true);
+      install(prepared);
     },
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();

@@ -61,6 +61,8 @@ async function measure(name) {
   const repetitions = scored ? 3 : 1;
   let browser;
   try {
+    report.source.buildSha ??= provider.buildSha;
+    assert.equal(provider.buildSha, report.source.buildSha, 'Client build changed during the run');
     browser = hardware
       ? await connectChromium(env.BENCHMARK_CDP)
       : await chromium.launch({
@@ -72,7 +74,6 @@ async function measure(name) {
       reasons.add(reason);
     }
     report.browserVersion = browser.version();
-    report.source.buildSha = provider.buildSha;
     for (const mode of ['plan', 'isometric']) {
       for (let i = 0; i <= repetitions; i++) {
         const memory = i === repetitions;

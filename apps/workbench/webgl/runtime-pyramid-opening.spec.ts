@@ -261,3 +261,102 @@ test('does not retarget an entity flight across a map replacement', async ({ pag
   });
   expect(proof).toEqual({ previous: 'pyramid', accepted: false, current: 'snapshot' });
 });
+
+for (const mode of ['plan', 'isometric'] as const) {
+  test('keeps the ground under the pointer inside a long field in ' + mode, async ({ page }) => {
+    const gap = mode === 'plan' ? 2 ** 33 : 2 ** 20;
+    const initial = delivery(
+      {
+        containers: [
+          { id: 'R', parentId: null },
+          { id: 'A', parentId: 'R' },
+          { id: 'B', parentId: 'R' },
+        ],
+        nodes: [],
+        edges: [],
+        landmarks: [],
+      },
+      version,
+      { gap },
+    );
+    await pyramidPage(page, { initial, mode });
+    await ready(page);
+    const colors = await page.evaluate(
+      async ({ gap, mode }) => {
+        const { engine, pixel, step } = window.runtimeLab;
+        engine.flyTo({ centerU: 3.5, centerV: gap / 2 + 5, zoom: mode === 'plan' ? 64 : 8192 }, 0);
+        engine.setScene(window.pyramidLab.scene);
+        await Promise.resolve();
+        const stats = step();
+        return {
+          state: stats.pyramid?.state,
+          center: pixel(320, 210),
+          above: pixel(320, 100),
+          edge: pixel(32, 210),
+        };
+      },
+      { gap, mode },
+    );
+    expect(colors.state).toBe('ready');
+    expect(colors.center).toEqual([21, 30, 42, 255]);
+    expect(colors.above).toEqual(colors.center);
+    expect(colors.edge).toEqual(mode === 'plan' ? [11, 16, 24, 255] : colors.center);
+    await page.mouse.click(320, 210);
+    expect((await page.evaluate(readState)).selection).toEqual(['R']);
+  });
+
+  test(
+    'preserves the displayed pose across overlapping replacements in ' + mode,
+    async ({ page }) => {
+      await pyramidPage(page, { mode });
+      await ready(page);
+      const proof = await page.evaluate(
+        async (next) => {
+          const { engine, step } = window.runtimeLab;
+          const { scene, prepare, calls } = window.pyramidLab;
+          const point = () => engine.project(0, 0, 0, { x: 0, y: 0 });
+          engine.flyTo({ centerU: 3, centerV: 1, zoom: 32 }, 0);
+          step();
+          const before = point();
+          const results = [];
+          for (const loaded of [false, true]) {
+            engine.setScene(prepare(next));
+            if (loaded) {
+              await Promise.resolve();
+            }
+            engine.setScene(scene);
+            await Promise.resolve();
+            results.push({ state: step().pyramid?.state, point: point() });
+          }
+          return { before, results, reads: calls.length };
+        },
+        delivery(undefined, { ...version, data: '2' }),
+      );
+      expect(proof.reads).toBe(5);
+      expect(proof.results).toEqual(Array(2).fill({ state: 'ready', point: proof.before }));
+    },
+  );
+}
+
+test('reads the new root even if the loading observer throws', async ({ page }) => {
+  await pyramidPage(page);
+  await ready(page);
+  const proof = await page.evaluate(async () => {
+    const { engine, step } = window.runtimeLab;
+    const lab = window.pyramidLab;
+    lab.onState = (state) => {
+      if (state === 'loading') {
+        throw new Error('test observer');
+      }
+    };
+    let threw = false;
+    try {
+      engine.setScene(lab.scene);
+    } catch (error) {
+      threw = (error as Error).message === 'test observer';
+    }
+    await Promise.resolve();
+    return { threw, reads: lab.calls.length, state: step().pyramid?.state };
+  });
+  expect(proof).toEqual({ threw: true, reads: 2, state: 'ready' });
+});

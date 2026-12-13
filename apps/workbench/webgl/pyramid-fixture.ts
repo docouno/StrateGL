@@ -1,22 +1,26 @@
 import { expect, type Page } from '@playwright/test';
 import type { PyramidScene, PyramidState, SelectionChangeEvent, ViewMode } from 'strategl';
-import { buildLayoutPyramid, type LayoutGraph, type PyramidRef } from 'strategl/layout';
+import {
+  buildLayoutPyramid,
+  type LayoutGraph,
+  type LayoutOptions,
+  type PyramidRef,
+} from 'strategl/layout';
 import { runtimePage } from './runtime-fixture.js';
 import { summaryGraph } from './summary-graph.js';
 
 export const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 export const version = { source: 'a', view: 'v', data: '1', access: 'a', layout: 'l' };
 
-export function delivery(graph: LayoutGraph = summaryGraph(), revision = version, offset = 0) {
+export function delivery(
+  graph: LayoutGraph = summaryGraph(),
+  revision = version,
+  layout: LayoutOptions = {},
+) {
   let bytes!: number[];
-  const origin = { u: offset, v: offset };
-  const root = buildLayoutPyramid(
-    graph,
-    { limits, version: revision, layout: { origin } },
-    (_, buffer) => {
-      bytes = Array.from(new Uint8Array(buffer));
-    },
-  );
+  const root = buildLayoutPyramid(graph, { limits, version: revision, layout }, (_, buffer) => {
+    bytes = Array.from(new Uint8Array(buffer));
+  });
   return { root, bytes };
 }
 
@@ -29,6 +33,7 @@ interface PyramidLab {
   readonly states: PyramidState['state'][];
   prepare(this: void, payload: Delivery): PyramidScene;
   onFrame?: () => void;
+  onState?: (state: PyramidState['state']) => void;
   onDescribe?: () => void;
 }
 
@@ -81,6 +86,7 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
         lod: { maxInstances },
         onPyramidStateChange(status) {
           states.push(status.state);
+          window.pyramidLab.onState?.(status.state);
         },
         onFrame() {
           window.pyramidLab.onFrame?.();
