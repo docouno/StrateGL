@@ -10,13 +10,15 @@ interface Contact {
 }
 
 interface PointerNavigation<Press> {
+  /** Shared with host hover commands, pointer exits and scene resets. */
+  readonly hoverRevision: number;
   canNavigate(): boolean;
   size(): { readonly width: number; readonly height: number };
   scale(): { readonly x: number; readonly y: number } | null;
   zoomAt(xCss: number, yCss: number, factor: number): void;
   allowsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean;
-  /** A null press still allows a drag. Undefined cancels the entire contact. */
-  startTap(x: number, y: number): Press | null | undefined;
+  /** A null press still allows a drag. */
+  startTap(x: number, y: number): Press | null;
   checkTap(press: Press, x: number, y: number, rect: DOMRectReadOnly): boolean;
   tap(press: Press, x: number, y: number, toggle: boolean): void;
   hover(x: number, y: number, accepted: boolean): void;
@@ -68,10 +70,15 @@ export function attachNavigation<Press>(
   let panX = 0;
   let panY = 0;
   let dragging = false;
+  let startingId: number | undefined;
   let press: Press | null = null;
   let pinch: Pinch | null = null;
   const abort = new view.AbortController();
   const options = { signal: abort.signal };
+
+  function currentHover(intent: number | undefined): boolean {
+    return !disposed && pointer?.hoverRevision === intent;
+  }
 
   function resetBaselines(): void {
     pinch = null;
@@ -103,6 +110,14 @@ export function attachNavigation<Press>(
       }
     }
     return -1;
+  }
+
+  function interruptStart(id: number): void {
+    // A nested move, exit or release precedes capture and supersedes
+    // the in-flight hit at the original position.
+    if (startingId === id) {
+      startingId = undefined;
+    }
   }
 
   function containsPoint(x: number, y: number, rect: DOMRectReadOnly): boolean {
@@ -167,16 +182,21 @@ export function attachNavigation<Press>(
     if (!usable(rect) || !allowsPoint(x, y, rect)) {
       return;
     }
+    // Suppress native focus even if a hit getter hands focus to a control.
+    event.preventDefault();
+    const intent = pointer?.hoverRevision;
+    // A hit getter can end the gesture before capture. A host hover
+    // command supersedes only the hover report, not the press or pan.
+    startingId = event.pointerId;
     const tap =
       pointer && contacts.length === 0 && (event.pointerType !== 'touch' || event.isPrimary)
         ? pointer.startTap(x, y)
         : null;
-    if (tap === undefined) {
+    if (startingId !== event.pointerId) {
       return;
     }
+    startingId = undefined;
     surface.setPointerCapture(event.pointerId);
-    // Keep native text selection and drag-and-drop from taking over this pan.
-    event.preventDefault();
     const contact = { id: event.pointerId, x, y, valid: true };
     contacts.push(contact);
     dragging = contacts.length > 1;
@@ -187,6 +207,9 @@ export function attachNavigation<Press>(
     }
     // Focus handlers may synchronously redirect focus or dispose the adapter.
     surface.focus({ preventScroll: true });
+    if (!currentHover(intent)) {
+      return;
+    }
     if (contacts.length === 2) {
       pointer?.clearHover();
     } else if (contacts[0] === contact && !dragging && event.pointerType !== 'touch') {
@@ -233,12 +256,14 @@ export function attachNavigation<Press>(
   }
 
   function move(event: PointerEvent): void {
+    interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
     if (index < 0) {
       reportHover(event);
       return;
     }
     const c = contacts[index]!;
+    const intent = pointer?.hoverRevision;
     const rect = surface.getBoundingClientRect();
     const valid = usable(rect);
     const oldX = c.x,
@@ -261,18 +286,18 @@ export function attachNavigation<Press>(
       if (!dragging) {
         trackTravel(c.x, c.y, rect);
         // A short trip across a target boundary and back still cancels a tap.
-        const samples = !dragging && event.getCoalescedEvents?.();
+        const samples = !dragging && contacts[0] === c && event.getCoalescedEvents?.();
         if (samples) {
           for (const { clientX, clientY } of samples) {
             if (clientX !== c.x || clientY !== c.y) {
               trackTravel(clientX, clientY, rect);
-              if (dragging) {
+              if (dragging || contacts[0] !== c) {
                 break;
               }
             }
           }
         }
-        if (contacts[0] !== c) {
+        if (contacts[0] !== c || c.x !== event.clientX || c.y !== event.clientY) {
           return;
         }
       }
@@ -285,9 +310,11 @@ export function attachNavigation<Press>(
         camera.panBy((c.x - panX) * sx, (c.y - panY) * sy);
         panX = c.x;
         panY = c.y;
-        pointer?.clearHover();
+        if (currentHover(intent)) {
+          pointer?.clearHover();
+        }
       }
-      if (!dragging) {
+      if (!dragging && currentHover(intent)) {
         reportHover(event, true);
       }
       return;
@@ -351,12 +378,14 @@ export function attachNavigation<Press>(
   }
 
   function up(event: PointerEvent): void {
+    interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
     if (index < 0) {
       reportHover(event);
       return;
     }
     const contact = contacts[index];
+    const intent = pointer?.hoverRevision;
     const rect = surface.getBoundingClientRect();
     const { clientX: x, clientY: y } = event;
     const usablePoint = usable(rect);
@@ -364,6 +393,12 @@ export function attachNavigation<Press>(
       updateScale(rect);
     }
     const crossed = usablePoint && !dragging && exceedsRadius(x, y);
+    // A nested drag during the hit test owns its own camera delta.
+    const pan =
+      usablePoint &&
+      contacts.length === 1 &&
+      contact!.valid &&
+      (dragging || (crossed && containsPoint(x, y, rect)));
     const tap =
       press !== null &&
       !crossed &&
@@ -383,11 +418,6 @@ export function attachNavigation<Press>(
     // Clear the contact before capture release or any callback.
     const panDx = (x - panX) * scaleX;
     const panDy = (y - panY) * scaleY;
-    const pan =
-      usablePoint &&
-      contacts.length === 1 &&
-      contacts[index]!.valid &&
-      (dragging || (crossed && containsPoint(x, y, rect)));
     end(index, event.pointerId);
     if (pan && (panDx || panDy) && !event.defaultPrevented) {
       camera.panBy(panDx, panDy);
@@ -395,10 +425,15 @@ export function attachNavigation<Press>(
     if (tap !== null) {
       pointer!.tap(tap, x, y, event.shiftKey);
     }
-    reportHover(event);
+    // A hit getter or selection callback may already have moved the
+    // pointer, redirected focus or replaced the scene.
+    if (currentHover(intent)) {
+      reportHover(event);
+    }
   }
 
   function cancel(event: PointerEvent): void {
+    interruptStart(event.pointerId);
     const index = contactIndex(event.pointerId);
     if (index >= 0) {
       end(index, event.pointerId);
@@ -407,6 +442,7 @@ export function attachNavigation<Press>(
   }
 
   function clearContacts(): void {
+    startingId = undefined;
     pinch = null;
     press = null;
     dragging = false;
@@ -505,6 +541,7 @@ export function attachNavigation<Press>(
   surface.addEventListener(
     'pointerleave',
     (event) => {
+      interruptStart(event.pointerId);
       if (contacts.length === 0 && event.pointerType !== 'touch') {
         pointer?.clearHover();
       }

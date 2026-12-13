@@ -1254,12 +1254,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     // Both the target index and the overlay read caller-owned records. A
     // getter can replace the source even if the engine is still blank.
     const targets = replacingSnapshot ? buildTargetIndex(next.snapshot) : undefined;
+    const initialDebug = debug;
     const nextHighlights = createHighlights(
       renderer,
       next.snapshot,
       next.world,
       'highlight:' + revision,
-      debug,
+      initialDebug,
       !!next.lod,
     );
     check(
@@ -1300,6 +1301,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
       highlights?.dispose();
+      // A fragment getter can change the flags before this layer is live.
+      if (debug !== initialDebug) {
+        nextHighlights.setDebug(debug);
+      }
       highlights = nextHighlights;
       renderer.batchSceneChunks(() => {
         previous?.release(renderer);

@@ -352,7 +352,7 @@ export function createLodFrame(
     return proposal;
   }
 
-  function selectedCost(part: number, level: number, margin: number) {
+  function selectedCost(part: number, level: number, margin: number, limit: number) {
     const region = regions[part]!;
     const selected = interaction.selected;
     if (!selected.size) {
@@ -367,6 +367,9 @@ export function createLodFrame(
       }
     } else if (level !== OPEN && selected.size < region.rows.length) {
       for (const id of selected) {
+        if (cost > limit) {
+          break;
+        }
         const slot = index.slots.get(id);
         if (slot !== undefined && slot >= index.containerCount) {
           const rank = slot - index.containerCount;
@@ -377,6 +380,9 @@ export function createLodFrame(
       }
     } else if (level !== OPEN) {
       for (const rank of region.rows) {
+        if (cost > limit) {
+          break;
+        }
         const id = idAtSlot(index.snapshot, index.containerCount + rank);
         if (selected.has(id) && visibleRank(index, camera, rank, margin)) {
           cost += outline(id, level, margin);
@@ -454,10 +460,11 @@ export function createLodFrame(
       const body = visit(part, level, margin);
       // Full is optional. The minimum summary still needs an exact price
       // even when it exceeds the budget, for requiredInstances.
-      if (!wide && level === FULL && body > limit) {
-        return body;
-      }
-      return body + selectedCost(part, level, margin);
+      const remaining = !wide && level === FULL ? limit - body : Infinity;
+      return remaining < 0 ? body : body + selectedCost(part, level, margin, remaining);
+    },
+    focusCredit(part: number) {
+      return focused && part === cursor ? accepted.cost : 0;
     },
     focusCost,
     accept() {

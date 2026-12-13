@@ -205,18 +205,15 @@ export function attachRuntimeInput(
     hover.pending = true;
   }
 
-  function startTap(x: number, y: number): Press | null | undefined {
+  function startTap(x: number, y: number): Press | null {
     if (!options.canResolve() || getControllerTargetIndex(controller)?.view?.unsupported) {
       return null;
     }
-    // A getter can replace the scene or reshape it during a pick. In the
-    // latter case the contact can still pan, but has no reliable tap target.
+    // Navigation drops a replaced scene's contact. A shape edit alone
+    // still permits panning but leaves no reliable tap target.
     const owner = generation;
     const hit = options.resolve(local.x, local.y)!;
-    if (owner !== generation) {
-      return undefined;
-    }
-    if (!options.canResolve()) {
+    if (owner !== generation || !options.canResolve()) {
       return null;
     }
     const id = targetId(hit);
@@ -303,6 +300,9 @@ export function attachRuntimeInput(
   }
 
   const navigation = attachNavigation<Press>(surface, camera, view, {
+    get hoverRevision() {
+      return hover.revision;
+    },
     canNavigate: () => options.view() !== null,
     size: options.size,
     scale: options.scale,

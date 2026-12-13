@@ -115,6 +115,68 @@ for (const viewMode of ['plan', 'isometric'] as const) {
   });
 }
 
+test('uses the latest debug flags when preparing a scene over a ready graph', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  const handle = await page.evaluateHandle(() => {
+    const { layout, mount, step } = window.runtimeLab;
+    const graph: GraphSource = {
+      version: { source: 'first', data: '1', access: 'a', layout: 'grid', view: 'v' },
+      input: {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [{ id: 'peak', containerId: 'root' }],
+        landmarks: [],
+        edges: [],
+      },
+    };
+    const next = layout.packScene(layout.layoutGraph(graph.input).scene);
+    let ready = false;
+    const engine = mount({
+      graph,
+      lod: { maxInstances: 4096 },
+      viewMode: 'plan',
+      onGraphState(event) {
+        ready = event.stage === 'ready';
+      },
+    });
+    const advance = () => {
+      step();
+      return ready;
+    };
+    const replace = () => {
+      const { fragments } = next;
+      const flags = { ports: true, origin: true, footprint: true };
+      let enabled: boolean | undefined;
+      let preparing = true;
+      Object.defineProperty(next, 'fragments', {
+        get() {
+          // Change the request on every read so the last update matters
+          // regardless of how often the scene was read during preparation.
+          if (preparing) {
+            enabled = !enabled;
+            engine.setDebug(enabled ? flags : {});
+          }
+          return fragments;
+        },
+      });
+      engine.setScene(next);
+      preparing = false;
+      engine.interaction.select('peak');
+      const first = step().submittedInstances;
+      engine.setDebug({});
+      const plain = step().submittedInstances;
+      engine.setDebug(flags);
+      const debug = step().submittedInstances;
+      return { enabled, first, plain, debug };
+    };
+    return { advance, replace };
+  });
+  await expect.poll(() => handle.evaluate((run) => run.advance())).toBe(true);
+  const { enabled, first, plain, debug } = await handle.evaluate((run) => run.replace());
+  expect(enabled).toBeDefined();
+  expect(debug).toBeGreaterThan(plain);
+  expect(first).toBe(enabled ? debug : plain);
+});
+
 test('keeps the latest debug flags through nested scene and flag changes', async ({ page }) => {
   await runtimePage(page, { manual: true });
   const handle = await page.evaluateHandle(() => {

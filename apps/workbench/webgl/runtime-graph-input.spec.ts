@@ -18,12 +18,20 @@ async function open(page: Page, kind: 'graph' | 'scene') {
     });
     const options = { lod: { maxInstances: 4096 } };
     const changes: (string | null)[] = [];
+    const hooks: { selected?: () => void } = {};
     const initial = kind === 'scene' ? scene('A') : null;
     const engine = mount({
       ...options,
       ...(initial ? { scene: initial } : { graph: graph('A') }),
       viewMode: 'plan',
-      interaction: { onHoverChange: (event) => changes.push(event.next?.id ?? null) },
+      interaction: {
+        onHoverChange: (event) => changes.push(event.next?.id ?? null),
+        onSelectionChange: (event) => {
+          if (event.source === 'pointer') {
+            hooks.selected?.();
+          }
+        },
+      },
     });
     const surface = window.runtimeLab.canvas.parentElement!;
     function move(id: string) {
@@ -31,10 +39,147 @@ async function open(page: Page, kind: 'graph' | 'scene') {
       const { x, y } = engine.project((minU + maxU) / 2, (minV + maxV) / 2, 0, { x: 0, y: 0 });
       return new PointerEvent('pointermove', { pointerType: 'mouse', clientX: x, clientY: y });
     }
-    return { changes, engine, graph, scene, options, surface, move, initial };
+    function onHit(phase: 'pointerdown' | 'pointermove' | 'pointerup', action: () => void) {
+      const node = initial!.nodes[0]!;
+      const id = node.id;
+      surface.addEventListener(
+        phase,
+        () => {
+          Object.defineProperty(node, 'id', {
+            get() {
+              Object.defineProperty(node, 'id', { value: id });
+              action();
+              return id;
+            },
+          });
+        },
+        { capture: true, once: true },
+      );
+    }
+    return { changes, engine, graph, scene, options, surface, move, initial, hooks, onHit };
   }, kind);
   await rendered(page);
   return lab;
+}
+
+for (const action of ['blur', 'move', 'replace graph', 'replace scene'] as const) {
+  test(`respects nested input during pointerup when selection triggers ${action}`, async ({
+    page,
+  }) => {
+    const lab = await open(page, action === 'replace scene' ? 'scene' : 'graph');
+    const { x, y } = await lab.evaluate(({ hooks, engine, scene, surface, move }, action) => {
+      hooks.selected = () => {
+        if (action === 'blur') {
+          document.getElementById('sentinel')!.focus();
+        } else if (action === 'move') {
+          surface.dispatchEvent(
+            new PointerEvent('pointermove', { pointerType: 'mouse', clientX: 1, clientY: 1 }),
+          );
+        } else {
+          engine.setScene(scene('B'));
+        }
+      };
+      const { clientX, clientY } = move('A');
+      return { x: clientX, y: clientY };
+    }, action);
+    await page.mouse.click(x, y);
+    if (action === 'blur') {
+      await expect(page.locator('#sentinel')).toBeFocused();
+    }
+    const before = await lab.evaluate(({ engine }) => {
+      const { frameId } = engine.getStats();
+      engine.panBy(1, 1);
+      engine.interaction.clearSelection();
+      return frameId;
+    });
+    await rendered(page, before);
+    const state = await lab.evaluate(({ engine, changes }) => ({
+      replaced: !!engine.interaction.getTarget('B'),
+      hover: engine.interaction.hoveredId,
+      changes,
+    }));
+    expect(state.replaced).toBe(action.startsWith('replace'));
+    // Only an explicit scene inherits the previous explicit scene's pointer.
+    expect(state.hover).toBe(action === 'replace scene' ? 'B' : null);
+    if (action === 'blur' || action === 'move') {
+      expect(state.changes).toEqual(['A', null]);
+    }
+  });
+}
+
+for (const phase of ['pointerdown', 'pointermove', 'pointerup'] as const) {
+  test(`respects nested input during a ${phase} hit test`, async ({ page }) => {
+    const lab = await open(page, 'scene');
+    const { x, y, center } = await lab.evaluate(({ engine, surface, move }) => {
+      surface.focus();
+      const { minU, minV, maxV } = engine.interaction.getTarget('A')!.bounds;
+      const { x, y } = engine.project(minU, (maxV + minV) / 2, 0, { x: 0, y: 0 });
+      return { x: x + 2, y, center: move('A').clientX };
+    });
+    await page.mouse.move(x, y);
+    expect(await lab.evaluate(({ engine }) => engine.interaction.hoveredId)).toBe('A');
+    if (phase !== 'pointerdown') {
+      await page.mouse.down();
+    }
+    await lab.evaluate(
+      ({ onHit, surface }, { phase, x, y }) => {
+        onHit(phase, () => {
+          if (phase === 'pointerdown') {
+            document.getElementById('sentinel')!.focus();
+          } else {
+            // Cross the target boundary, staying within the tap radius
+            // on move or starting a drag while testing the release.
+            surface.dispatchEvent(
+              new PointerEvent('pointermove', {
+                pointerId: 1,
+                pointerType: 'mouse',
+                buttons: 1,
+                clientX: x - (phase === 'pointermove' ? 3 : 20),
+                clientY: y,
+              }),
+            );
+          }
+        });
+      },
+      { phase, x, y },
+    );
+    if (phase === 'pointerdown') {
+      await page.mouse.down();
+      expect(await lab.evaluate(({ surface }) => surface.hasPointerCapture(1))).toBe(false);
+      await expect(page.locator('#sentinel')).toBeFocused();
+    } else if (phase === 'pointermove') {
+      await page.mouse.move(x + 1, y);
+      expect(await lab.evaluate(({ engine }) => engine.interaction.hoveredId)).toBe('root');
+    }
+    await page.mouse.up();
+    const dx = phase === 'pointerup' ? -20 : 0;
+    expect(await lab.evaluate(({ move }) => move('A').clientX)).toBeCloseTo(center + dx);
+    expect(await lab.evaluate(({ engine }) => engine.interaction.selection)).toEqual([]);
+  });
+}
+
+for (const gesture of ['tap', 'pan']) {
+  test(`keeps a native ${gesture} during a hover override`, async ({ page }) => {
+    const lab = await open(page, 'scene');
+    const { x, y } = await lab.evaluate(({ engine, move, onHit }) => {
+      onHit('pointerdown', () => engine.interaction.setHover(null));
+      const { clientX, clientY } = move('A');
+      return { x: clientX, y: clientY };
+    });
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    expect(await lab.evaluate(({ changes }) => changes.slice(0, 2))).toEqual(['A', null]);
+    expect(await lab.evaluate(({ surface }) => surface.hasPointerCapture(1))).toBe(true);
+    const dx = gesture === 'pan' ? 20 : 0;
+    if (dx) {
+      await page.mouse.move(x + dx, y);
+    }
+    await page.mouse.up();
+    expect(await lab.evaluate(({ move }) => move('A').clientX)).toBeCloseTo(x + dx);
+    expect(await lab.evaluate(({ engine }) => engine.interaction.selection)).toEqual(
+      dx ? [] : ['A'],
+    );
+  });
 }
 
 for (const action of ['hover', 'click', 'pan', 'subscriber', 'keyboard subscriber'] as const) {

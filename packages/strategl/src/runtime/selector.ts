@@ -8,6 +8,8 @@ import { contains, intersects, reserveMargin, visibleContent, visibleRank } from
 export interface Prices {
   /** Local pages and selected outlines. Above the limit a lower bound suffices. */
   cost(region: number, level: number, band: boolean, limit?: number): number;
+  /** Existing focus rows that promoting this leaf to Full can replace. */
+  focusCredit?(region: number): number;
   /** One extra outline for the projected focus, unless already selected. */
   focusCost?(
     level: Uint8Array,
@@ -408,8 +410,12 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
       const region = regions[i]!;
       const prior = level[i]!;
       if (Number.isNaN(extra[i])) {
-        // The current leaf and the projected focus may both be replaced.
-        const available = budget - cost + outline + localCost[i]!;
+        // Keep the focus cost and reserve of unrelated branches. Only
+        // unprioritized growth must fit inside the unreserved space.
+        const credit = prices.focusCredit?.(i) ?? outline;
+        const otherReserve = reserve - focusReserve - (bandCost[i]! - localCost[i]!);
+        const hold = queue.priority[i] === Infinity ? Math.max(minimumReserve, otherReserve) : 0;
+        const available = localCost[i]! + credit + Math.max(0, budget - cost - hold);
         const minimum = localCost[i]! + delta[i]!;
         const price = minimum > available ? minimum : prices.cost(i, FULL, false, available);
         delta[i] = price - localCost[i]!;

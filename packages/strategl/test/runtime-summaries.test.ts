@@ -500,6 +500,41 @@ it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit f
   expect(uploads).toBe(0);
 });
 
+function pricing(scene: PlacedScene) {
+  const { snapshot, binding } = prepare(scene, true);
+  const pages = binding.lod!;
+  const camera = createViewportCamera({ ...whole, mode: 'isometric', zoom: 24 });
+  const highlights = createHighlights(
+    { setChunk() {}, setOverlay() {} },
+    snapshot,
+    world,
+    'highlight',
+    {},
+    true,
+  );
+  const price = vi.spyOn(highlights, 'objectCost');
+  function choose(
+    budget: number,
+    instanceCount: (id: string) => number,
+    selected: string[],
+    focusOrigin: string | null,
+    intent = focusOrigin,
+  ) {
+    const frame = createLodFrame(
+      { ...pages, budget },
+      buildTargetIndex(snapshot),
+      { instanceCount, state: 'ready', contextLost: false },
+      { camera, widthPx: 1280, heightPx: 720, background: [0, 0, 0, 1], chunks: [] },
+      camera,
+      highlights,
+      { intent: { id: intent, revision: 1 }, focusOrigin, selected: new Set(selected) },
+    );
+    const view = frame.prepare(0, 0, true);
+    return { view, selection: frame.selection };
+  }
+  return { pages, price, choose };
+}
+
 it.each([
   ['selected', false],
   ['focused', false],
@@ -517,18 +552,7 @@ it.each([
         edges: [],
       }).scene
     : placed([[11, 11, 1, 1]]);
-  const { snapshot, binding } = prepare(scene, true);
-  const camera = createViewportCamera({ ...whole, mode: 'isometric', zoom: 24 });
-  const highlights = createHighlights(
-    { setChunk() {}, setOverlay() {} },
-    snapshot,
-    world,
-    'highlight',
-    {},
-    true,
-  );
-  const price = vi.spyOn(highlights, 'objectCost');
-  const pages = binding.lod!;
+  const { pages, price, choose } = pricing(scene);
   const root = pages.summary.overview.model.root;
   const full = pages.detail.flat()[0]!.full;
   const ground = pages.ground[root]![0]!.id;
@@ -538,23 +562,65 @@ it.each([
     }
     return id === ground ? 16 : 1;
   }
-  const frame = createLodFrame(
-    { ...pages, budget: 64 },
-    buildTargetIndex(snapshot),
-    { instanceCount, state: 'ready', contextLost: false },
-    { camera, widthPx: 1280, heightPx: 720, background: [0, 0, 0, 1], chunks: [] },
-    camera,
-    highlights,
-    {
-      intent: { id: '0', revision: 1 },
-      focusOrigin: role === 'focused' ? '0' : null,
-      selected: new Set(role === 'selected' ? ['0'] : []),
-    },
+  const { view, selection } = choose(
+    64,
+    instanceCount,
+    role === 'selected' ? ['0'] : [],
+    role === 'focused' ? '0' : null,
+    '0',
   );
-  expect(frame.prepare(0, 0, true).detailAt(0)).toBe('coarse');
-  expect(frame.selection.deferredExpansions).toBe(1);
+  expect(view.detailAt(0)).toBe('coarse');
+  expect(selection.deferredExpansions).toBe(1);
   expect(price.mock.calls.map(([, detail]) => detail)).toContain('coarse');
   expect(price.mock.calls.map(([, detail]) => detail)).not.toContain('full');
+});
+
+it('keeps the minimum reserve before pricing a new Full contour', () => {
+  const { pages, price, choose } = pricing(placed([[11, 11, 1, 1]]));
+  const full = pages.detail.flat()[0]!.full;
+  // The visible pages leave one row. Growth needs two in reserve.
+  const { view } = choose(64, (id) => (id === full ? 63 : 0), ['0'], null);
+  expect(view.detailAt(0)).toBe('coarse');
+  expect(price.mock.calls.map(([, detail]) => detail)).not.toContain('full');
+});
+
+it.each([3, 4])('stops pricing %i selected outlines once Full cannot fit', (count) => {
+  const { price, choose } = pricing(
+    placed([
+      [11, 11, 1, 1],
+      [13, 11, 1, 1],
+      [15, 11, 1, 1],
+      [17, 11, 1, 1],
+    ]),
+  );
+  price.mockImplementation((_, level) => (level === 'full' ? 100 : 6));
+  const { view } = choose(64, () => 1, ['0', '1', '2', '3'].slice(0, count), null);
+  expect(view.detailAt(0)).toBe('coarse');
+  expect(price.mock.calls.filter(([, detail]) => detail === 'full')).toHaveLength(1);
+});
+
+it.each([100, 300])('keeps focus in the neighboring branch at budget %i', (budget) => {
+  const { scene } = layoutGraph({
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'a', parentId: 'root' },
+      { id: 'b', parentId: 'root' },
+    ],
+    nodes: [
+      { id: 'peak', containerId: 'a' },
+      { id: 'peer', containerId: 'b' },
+    ],
+    landmarks: [],
+    edges: [],
+  });
+  const { pages, price, choose } = pricing(scene);
+  price.mockImplementation((_, level) => (level === 'full' ? 60 : 6));
+  const a = pages.summary.overview.model.regions.findIndex((region) => region.id === 'a');
+  const full = pages.detail[a]![0]!.full;
+  choose(budget, (id) => (id === full ? 50 : 1), ['peak'], 'peer');
+  const ids = price.mock.calls.filter(([, detail]) => detail === 'full').map(([id]) => id);
+  expect(ids).toContain('peer');
+  expect(ids.includes('peak')).toBe(budget === 300);
 });
 
 it('retains the top of a mean-height block when its low source chunk and ground are outside the frustum', () => {
