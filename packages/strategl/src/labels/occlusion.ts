@@ -1,5 +1,11 @@
 import type { Bounds } from '../layout/snapshot.js';
-import type { RenderChunk, RenderOverlay, RenderView } from '../render/backend.js';
+import type {
+  PolylineBatch,
+  RenderChunk,
+  RenderOverlay,
+  RenderView,
+  VolumeBatch,
+} from '../render/backend.js';
 import { INSTANCE_STRIDE, SEGMENT_STRIDE, sectionCoordinate } from '../render/descriptors.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
@@ -15,11 +21,12 @@ export interface Band {
   vy: number;
 }
 
-interface Page {
-  u: number;
-  v: number;
-  radius: number;
-  rows: Float64Array | null;
+// Keep reusable numeric fields for fractional camera offsets and stroke radii.
+class Page {
+  u = 0;
+  v = 0;
+  radius = 0;
+  rows: Float64Array | null = null;
 }
 
 function end(rows: Float64Array, i: number, t: number): number {
@@ -75,13 +82,34 @@ export function createOcclusion(): {
   let count = 0;
   let iso = false;
   let zoom = 0;
+  let pitch = 0;
   let midX = 0,
     midY = 0;
   let centerU = 0,
     centerV = 0;
   let palette: RenderView['palette'];
 
-  function add(chunk: RenderChunk, rows: Float64Array, bounds: Bounds, radius: number): void {
+  function add(chunk: RenderChunk, batch: VolumeBatch | PolylineBatch): void {
+    let rows: Float64Array;
+    let bounds: Bounds;
+    let radius = 0;
+    if ('segments' in batch) {
+      const { color, segments, width, widthUnit } = batch;
+      const alpha = typeof color === 'string' ? (palette ? palette[color]?.[3] : 1) : color[3];
+      if (!segments.length || !alpha) {
+        return;
+      }
+      rows = segments;
+      bounds = strokeBounds(segments);
+      const css = Math.max(1, width * (widthUnit === 'css' ? 1 : pitch));
+      // Bevel joins fit the endpoint disk. Pad its coverage by one CSS
+      // pixel diagonal for AA, independent of the backing buffer.
+      radius = css / 2 + Math.SQRT2;
+    } else {
+      // Every direct page has a retained patch envelope.
+      rows = batch.geometry;
+      bounds = batch.bounds!;
+    }
     const u = chunk.originU - centerU;
     const v = chunk.originV - centerV;
     const u0 = u + bounds.minU,
@@ -95,7 +123,7 @@ export function createOcclusion(): {
     if (box.left > midX * 2 || box.top > midY * 2 || box.right < 0 || box.bottom < 0) {
       return;
     }
-    const page = (pages[count] ??= { u, v, radius, rows });
+    const page = (pages[count] ??= new Page());
     page.u = u;
     page.v = v;
     page.radius = radius;
@@ -106,21 +134,13 @@ export function createOcclusion(): {
   function visit(chunk: RenderChunk, overlay: RenderOverlay | undefined): void {
     if (chunk.volumes) {
       for (const batch of chunk.volumes) {
-        // Every direct page has a retained patch envelope.
-        add(chunk, batch.geometry, batch.bounds!, 0);
+        add(chunk, batch);
       }
     }
     // Ground polylines, including the corridor itself, are drawn before the word.
     if (overlay) {
-      for (const { color, segments, width, widthUnit } of overlay.polylines) {
-        const alpha = typeof color === 'string' ? (palette ? palette[color]?.[3] : 1) : color[3];
-        if (segments.length && alpha) {
-          const pitch = iso ? zoom * DIAGONAL : zoom;
-          const css = Math.max(1, width * (widthUnit === 'css' ? 1 : pitch));
-          // Bevel joins fit the endpoint disk. Pad its coverage by one CSS
-          // pixel diagonal for AA, independent of the backing buffer.
-          add(chunk, segments, strokeBounds(segments), css / 2 + Math.SQRT2);
-        }
+      for (const line of overlay.polylines) {
+        add(chunk, line);
       }
     }
   }
@@ -229,6 +249,7 @@ export function createOcclusion(): {
       const { camera } = frame;
       iso = camera.mode === 'isometric';
       zoom = iso ? camera.zoom / 2 : camera.zoom;
+      pitch = iso ? zoom * DIAGONAL : zoom;
       centerU = camera.centerU;
       centerV = camera.centerV;
       midX = camera.widthCss / 2;
