@@ -7,6 +7,7 @@ import {
   type PyramidPart,
 } from '../src/layout.js';
 import { encodePyramidPart } from '../src/layout/pyramid-codec.js';
+import { decodePyramidPart } from '../src/layout/pyramid-read.js';
 import { portalLink } from '../src/layout/layout-graph.js';
 import { summaryGraph } from './summary-fixture.js';
 
@@ -20,7 +21,9 @@ function probe(graph: LayoutGraph, layout: LayoutOptions = {}, keys = version) {
   const root = buildLayoutPyramid(graph, { limits, version: keys, layout }, (ref, bytes) => {
     packets.set(ref.partId, bytes);
   });
-  const result = openPyramidPart(packets.get(root.partId)!, { kind: 'root', ref: root }, limits);
+  const packet = packets.get(root.partId)!;
+  openPyramidPart(packet.slice(0), { kind: 'root', ref: root }, limits);
+  const result = decodePyramidPart(packet, root, limits);
   return (edit: (part: PyramidPart) => void, expected: RegExp) => {
     const input = structuredClone(result);
     edit(input);
@@ -634,9 +637,9 @@ for (const [width, gap] of [
       const cell = summary.cells[1]!;
       expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
       expect(cell.blockHeight).toBeGreaterThan(0);
-      // This value is plausible within the parent alone.
+      // A real height in this cut, but not on this continuous contact.
       Object.assign(cell, { blockHeight: children[0]!.summary.peak!.height });
-    }, /contradict child votes/);
+    }, /contact edges|contradict child votes/);
     if (width === 250) {
       contact(({ summary }) => {
         const cell = summary.cells[1]!;
@@ -687,7 +690,7 @@ it('bounds contacts by the heights of the remaining centers', () => {
   }
 });
 
-it('keeps the height bounds of a near group crossing a parent cell boundary', () => {
+it.each([0, 0.75])('checks a near group split across parent cells with metric %d', (metric) => {
   const reject = probe(
     {
       containers: [
@@ -698,7 +701,7 @@ it('keeps the height bounds of a near group crossing a parent cell boundary', ()
       nodes: [
         { id: 'a0', containerId: 'A', footprint: [80, 1] },
         { id: 'a1', containerId: 'A', attributes: { metric: 1 } },
-        { id: 'a2', containerId: 'A', footprint: [78, 1] },
+        { id: 'a2', containerId: 'A', footprint: [78, 1], attributes: { metric } },
         { id: 'b', containerId: 'B', attributes: { metric: 0.5 } },
       ],
       edges: [],
@@ -707,10 +710,147 @@ it('keeps the height bounds of a near group crossing a parent cell boundary', ()
     { gap: 140, padding: 13 },
   );
   reject(({ summary, children }) => {
-    // Both members of A's split group have the same height. A different
-    // height in R is possible only for the distant member of B.
+    // The distant member of B has a height that neither member of A can supply.
     const cell = summary.cells[1]!;
     expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
     Object.assign(cell, { blockHeight: children[1]!.summary.peak!.height });
-  }, /contradict child votes/);
+  }, /contact edges|contradict child votes/);
+});
+
+it.each([
+  { name: 'distant centers', gap: 20, widths: [1, 1], missing: [352, 10] },
+  { name: 'a far peak', gap: 1, widths: [250], missing: [1008, 28] },
+])('checks both sizes against the child tables for $name', ({ gap, widths, missing }) => {
+  const reject = probe(
+    {
+      containers: [
+        { id: 'R', parentId: null },
+        { id: 'A', parentId: 'R' },
+        { id: 'C', parentId: 'A' },
+        { id: 'D', parentId: 'A' },
+      ],
+      nodes: widths.map((w, i) => ({
+        id: widths.length === 1 ? 'a' : i ? 'y' : 'x',
+        containerId: i ? 'D' : 'C',
+        footprint: [w, 1],
+      })),
+      edges: [],
+      landmarks: [],
+    },
+    { gap, padding: gap === 1 ? 1 : 2, minFreeSlots: 0 },
+  );
+  reject(({ children }) => {
+    const { ref } = children[0]!;
+    Object.assign(ref, {
+      byteLength: ref.byteLength - missing[0]!,
+      recordCount: ref.recordCount - missing[1]!,
+    });
+  }, /reference size/);
+});
+
+it.each(['names', 'leaf', 'extra records'])(
+  'checks the actual child layout including $0',
+  (detail) => {
+    const names = detail === 'names';
+    const reject = probe(
+      {
+        containers: names
+          ? ['1', 'AA', 'B', 'C'].map((id, i, ids) => ({ id, parentId: ids[i - 1] ?? null }))
+          : [
+              { id: 'R', parentId: null },
+              { id: 'A', parentId: 'R' },
+              ...(detail === 'leaf' ? [{ id: 'C', parentId: 'A' }] : []),
+              { id: 'B', parentId: 'R' },
+            ],
+        nodes: detail === 'extra records' ? ['s', 'v'].map((id) => ({ id, containerId: 'A' })) : [],
+        landmarks: [],
+        edges: [],
+      },
+      detail === 'leaf' ? { minFreeSlots: 0 } : {},
+      names
+        ? { source: 'dem', view: 'prisms', data: '1', access: 'public', layout: 'grid' }
+        : version,
+    );
+    reject(({ children }) => {
+      const ref = children.find((c) => c.summary.id === (names ? 'AA' : 'A'))!.ref;
+      const [bytes, records] = names
+        ? ([-8, 0] as const)
+        : detail === 'leaf'
+          ? ([-40, -1] as const)
+          : ([400, 100] as const);
+      Object.assign(ref, {
+        byteLength: ref.byteLength + bytes,
+        recordCount: ref.recordCount + records,
+      });
+    }, /reference size/);
+  },
+);
+
+for (const far of [false, true]) {
+  const widths = far ? [250, 1, 1] : [80, 1, 78];
+  const changedContact = () =>
+    probe(
+      {
+        containers: [
+          { id: 'R', parentId: null },
+          { id: 'A', parentId: 'R' },
+          { id: 'B', parentId: 'R' },
+        ],
+        nodes: widths.map((width, i) => ({
+          id: 'a' + i,
+          containerId: 'A',
+          footprint: [width, 1],
+          attributes: { metric: [0, 1, 0.5][i]! },
+        })),
+        edges: [],
+        landmarks: [],
+      },
+      { gap: 140, padding: far ? 2 : 13 },
+    );
+  it(
+    'keeps one height along a continuous footprint across a ' + (far ? 'far' : 'near') + ' child',
+    () => {
+      changedContact()(({ summary, children }) => {
+        const cells = far ? children[0]!.summary.cells : summary.cells;
+        const source = cells[far ? 0 : 9]!;
+        const dest = cells[far ? 8 : 1]!;
+        expect(dest.blockHeight).not.toBe(source.blockHeight);
+        Object.assign(dest, { blockHeight: source.blockHeight });
+      }, /contact|votes/);
+    },
+  );
+  if (far) {
+    it('checks a single clipped footprint with a center among multiple residual objects', () => {
+      changedContact()(({ summary }) => {
+        const c = summary.cells[5]!;
+        expect(c).toMatchObject({ count: 1, occupiedArea: 25 });
+        c.runs[3] = 2;
+      }, /coverage|footprint/);
+    });
+  }
+}
+
+it('checks the exact area of a single contact with its center in the cell', () => {
+  const reject = probe(
+    {
+      containers: [
+        { id: 'R', parentId: null },
+        { id: 'A', parentId: 'R' },
+        { id: 'B', parentId: 'R' },
+      ],
+      nodes: [
+        { id: 'a0', containerId: 'A', footprint: [250, 1], attributes: { metric: 1 } },
+        { id: 'a1', containerId: 'A' },
+        { id: 'a2', containerId: 'A', footprint: [1, 28] },
+      ],
+      edges: [],
+      landmarks: [],
+    },
+    { gap: 140 },
+  );
+  reject(({ children }) => {
+    const cell = children[0]!.summary.cells[17]!;
+    expect(cell).toMatchObject({ occupiedArea: 1, count: 1, blockCount: 1 });
+    cell.runs[2] = 2;
+  }, /coverage/);
 });

@@ -96,6 +96,7 @@ const sections = [
   'cells',
   'runs',
   'indexRef',
+  'sizes',
   'index',
 ];
 

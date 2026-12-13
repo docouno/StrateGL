@@ -5,7 +5,7 @@ import { buildFarGrid, editFarGrid } from './summary-far.js';
 import { MAX_ROWS } from './summary-partition.js';
 import type { SummaryPeak } from './summary.js';
 
-const WIDTH = 8;
+export const NEAR_GRID_STEP = 8;
 export const FAR_GRID_SIDE = 16;
 export const RUN_STRIDE = 6;
 
@@ -23,7 +23,7 @@ export interface SummaryCell extends Readonly<Box> {
   readonly maxHeight: number;
   /** [u, v, spanU, spanV, stepU, copies], relative to the primary origin. */
   readonly runs: Float64Array<ArrayBuffer>;
-  /** Non-peak votes for the block. Far cells with no such center use intersections. */
+  /** Non-peak members of the block. Near cells own centers, far cells own clipped intersections. */
   readonly blockCount: number;
   readonly blockHeight: number;
   /** Near run ordinal omitted in isometric view. -1 if no omission is needed. */
@@ -55,10 +55,17 @@ export function gridFor(
   const v = bounds.minV - fragment.v;
   const spanU = bounds.maxU - bounds.minU;
   const spanV = bounds.maxV - bounds.minV;
-  const columns = Math.ceil((u + spanU) / WIDTH) - Math.floor(u / WIDTH);
-  const rows = Math.ceil((v + spanV) / WIDTH) - Math.floor(v / WIDTH);
+  const columns = Math.ceil((u + spanU) / NEAR_GRID_STEP) - Math.floor(u / NEAR_GRID_STEP);
+  const rows = Math.ceil((v + spanV) / NEAR_GRID_STEP) - Math.floor(v / NEAR_GRID_STEP);
   if (exact || (count <= MAX_ROWS && columns <= FAR_GRID_SIDE && rows <= FAR_GRID_SIDE)) {
-    return { far: false, u: 0, v: 0, spanU: fragment.spanU, spanV: fragment.spanV, step: WIDTH };
+    return {
+      far: false,
+      u: 0,
+      v: 0,
+      spanU: fragment.spanU,
+      spanV: fragment.spanV,
+      step: NEAR_GRID_STEP,
+    };
   }
   return {
     far: true,
@@ -66,7 +73,7 @@ export function gridFor(
     v,
     spanU,
     spanV,
-    step: Math.max(WIDTH, Math.ceil(Math.max(spanU, spanV) / FAR_GRID_SIDE)),
+    step: Math.max(NEAR_GRID_STEP, Math.ceil(Math.max(spanU, spanV) / FAR_GRID_SIDE)),
   };
 }
 
@@ -83,8 +90,10 @@ function memberCell(
   member: SummaryPeak,
 ): number {
   // Match the sorted sparse grid. Use the same origin-relative midpoint as construction.
-  const u = Math.floor((member.u - fragment.u + member.spanU / 2) / WIDTH) * WIDTH;
-  const v = Math.floor((member.v - fragment.v + member.spanV / 2) / WIDTH) * WIDTH;
+  const u =
+    Math.floor((member.u - fragment.u + member.spanU / 2) / NEAR_GRID_STEP) * NEAR_GRID_STEP;
+  const v =
+    Math.floor((member.v - fragment.v + member.spanV / 2) / NEAR_GRID_STEP) * NEAR_GRID_STEP;
   let lo = 0;
   let hi = cells.length;
   while (lo < hi) {
@@ -277,18 +286,18 @@ function buildNearGrid(
   shared?: Map<GridMember, SharedCell>,
 ): { groups: GridMember[][]; cells: SummaryCell[] } {
   const drafts = new Map<number, CellDraft>();
-  const columns = Math.ceil(fragment.spanU / WIDTH);
+  const columns = Math.ceil(fragment.spanU / NEAR_GRID_STEP);
   function cell(x: number, y: number): CellDraft {
     const key = y * columns + x;
     let entry = drafts.get(key);
     if (!entry) {
-      const u = x * WIDTH;
-      const v = y * WIDTH;
+      const u = x * NEAR_GRID_STEP;
+      const v = y * NEAR_GRID_STEP;
       entry = {
         u,
         v,
-        spanU: Math.min(WIDTH, fragment.spanU - u),
-        spanV: Math.min(WIDTH, fragment.spanV - v),
+        spanU: Math.min(NEAR_GRID_STEP, fragment.spanU - u),
+        spanV: Math.min(NEAR_GRID_STEP, fragment.spanV - v),
         occupiedArea: 0,
         group: [],
       };
@@ -302,8 +311,8 @@ function buildNearGrid(
     const dv = v - fragment.v;
     const endU = du + spanU;
     const endV = dv + spanV;
-    for (let y = Math.floor(dv / WIDTH); y * WIDTH < endV; y++) {
-      for (let x = Math.floor(du / WIDTH); x * WIDTH < endU; x++) {
+    for (let y = Math.floor(dv / NEAR_GRID_STEP); y * NEAR_GRID_STEP < endV; y++) {
+      for (let x = Math.floor(du / NEAR_GRID_STEP); x * NEAR_GRID_STEP < endU; x++) {
         const part = cell(x, y);
         const w = Math.min(endU, part.u + part.spanU) - Math.max(du, part.u);
         const h = Math.min(endV, part.v + part.spanV) - Math.max(dv, part.v);
@@ -311,9 +320,10 @@ function buildNearGrid(
       }
     }
     // Subtract the origin before adding a half-span to retain sub-unit precision.
-    cell(Math.floor((du + spanU / 2) / WIDTH), Math.floor((dv + spanV / 2) / WIDTH)).group.push(
-      member,
-    );
+    cell(
+      Math.floor((du + spanU / 2) / NEAR_GRID_STEP),
+      Math.floor((dv + spanV / 2) / NEAR_GRID_STEP),
+    ).group.push(member);
   }
   const groups: GridMember[][] = [];
   const cells: SummaryCell[] = [];

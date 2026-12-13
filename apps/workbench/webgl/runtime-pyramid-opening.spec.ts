@@ -589,3 +589,72 @@ test('reads the new root even if the loading observer throws', async ({ page }) 
   });
   expect(proof).toEqual({ threw: true, reads: 2, state: 'ready' });
 });
+
+for (const unit of [true, false]) {
+  test(
+    'keeps a visible block when expansion would hide it at ' +
+      (unit ? 'higher' : 'minimum') +
+      ' budget',
+    async ({ page }) => {
+      const heights = unit ? [23, 28, 29] : [20, 28, 28, 29];
+      const map = (metric: number) =>
+        delivery(
+          {
+            containers: [{ id: 'R', parentId: null }],
+            nodes: heights.map((heightEnvelope, i) => ({
+              id: 'n' + i,
+              containerId: 'R',
+              heightEnvelope,
+              footprint: unit ? [1, 1] : [2, 2],
+              attributes: { metric: i ? 0 : metric },
+            })),
+            edges: [],
+            landmarks: [],
+          },
+          { ...version, data: String(metric) },
+          { minFreeSlots: 0, reserveRatio: 0 },
+        );
+      await pyramidPage(page, { initial: map(unit ? 0 : 0.2), mode: 'isometric' });
+      await ready(page);
+      const results = await page.evaluate(
+        async ({ next, unit }) => {
+          const { engine, step, pixel } = window.runtimeLab;
+          const { prepare } = window.pyramidLab;
+          const ground = unit ? 1.2 : 1.5;
+          const height = unit ? 9.18 : 9.12;
+          const center = ground - Math.sqrt(1.5) * height;
+          engine.flyTo({ centerU: center, centerV: center, zoom: unit ? 8192 : 1024 }, 0);
+          step();
+          const poses = [];
+          for (const maxInstances of [3, 4, 32_000]) {
+            engine.setScene(prepare(next), { lod: { maxInstances } });
+            await Promise.resolve();
+            const stats = step();
+            poses.push({
+              state: stats.pyramid?.state,
+              minimum: stats.requiredInstances,
+              price: stats.submittedInstances,
+              point: engine.project(ground, ground, height, { x: 0, y: 0 }),
+              color: pixel(320, 210),
+            });
+          }
+          return poses;
+        },
+        { next: map(0), unit },
+      );
+      expect(results[0]).toMatchObject(
+        unit ? { state: 'ready', price: 2 } : { state: 'error', minimum: 4 },
+      );
+      for (const result of results.slice(1)) {
+        expect(result).toMatchObject({
+          state: 'ready',
+          price: unit ? 2 : 4,
+          point: { x: 320, y: 210 },
+        });
+      }
+      expect(results[2]!.color).toEqual(results[1]!.color);
+      await page.mouse.click(320, 210);
+      expect((await page.evaluate(readState)).selection).toEqual(['R']);
+    },
+  );
+}

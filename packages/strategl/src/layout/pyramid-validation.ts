@@ -4,7 +4,7 @@ import { portalLink } from './layout-graph.js';
 import type { LayoutLeaf, Point } from './model.js';
 import type { PyramidEntry, PyramidObject, PyramidPart, PyramidSummary } from './pyramid.js';
 import { validateChildVotes, validateFarExpansion, validatePyramidCells } from './pyramid-cells.js';
-import { checkChildSize, samePyramidValue } from './pyramid-format.js';
+import { checkChildSize, samePyramidValue, type StoredPart } from './pyramid-format.js';
 import { SLOT_PITCH } from './shelves.js';
 import type { Bounds } from './snapshot.js';
 import { buildStaticGrid, checkDisjoint, checkGridBox } from './summary-grid.js';
@@ -324,7 +324,7 @@ function checkTerminal(part: PyramidPart): void {
   check(samePyramidValue(s.cells, cells), 'Pyramid grid does not match exact objects');
 }
 
-function checkChildren(part: PyramidPart, owners: Set<string>, supports: Box[]): void {
+function checkChildren(part: StoredPart, owners: Set<string>, supports: Box[]): void {
   const { summary: s, children } = part;
   let first = part.firstTerminal;
   let nextId = part.ref.partId + 1;
@@ -435,7 +435,7 @@ function checkChildren(part: PyramidPart, owners: Set<string>, supports: Box[]):
 
 /** Only local records and immediate children are read. Sizes and scalar types have
  * already been checked by the packet decoder. Never allocate by a global rank. */
-export function validatePyramidPart(part: PyramidPart, rootCount: number): void {
+export function validatePyramidPart(part: StoredPart, rootCount: number): void {
   const { summary: s, objects, children, childCount } = part;
   check(
     childCount === children.length &&

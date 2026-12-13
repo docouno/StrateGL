@@ -3,7 +3,14 @@ import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
 import type { SummaryTree, SummaryRegion } from '../layout/summary.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
-import { contains, intersects, reserveMargin, visibleContent, visibleRank } from './visibility.js';
+import {
+  contains,
+  intersects,
+  reserveMargin,
+  visibleContent,
+  visiblePyramidArea,
+  visibleRank,
+} from './visibility.js';
 
 export interface Prices {
   /** Local pages and selected outlines. The wider query includes the visible pages. */
@@ -273,6 +280,7 @@ export interface Selector {
     focus: Focus,
     prices: Prices,
     previous?: Selection,
+    surfaceMargin?: number,
   ): Selection;
 }
 
@@ -296,6 +304,7 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
     focus: Focus,
     prices: Prices,
     previous?: Selection,
+    surfaceMargin = 0,
   ): Selection {
     const result = previous === a ? b : a;
     const { level, active, openOrder, fullOrder } = result;
@@ -421,7 +430,15 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
       const growing = nextCost > cost || nextReserve > reserve;
       const hold =
         growing && queue.priority[i] === Infinity ? Math.max(minimumReserve, nextReserve) : 0;
-      if (nextCost + hold > budget) {
+      // A block can be higher than the exact member under the camera.
+      // Keep the visible root if expanding it would clear the whole view.
+      if (
+        nextCost + hold > budget ||
+        (precomputed &&
+          camera.mode === 'isometric' &&
+          !visiblePyramidArea(camera, index.snapshot, result, surfaceMargin) &&
+          visiblePyramidArea(camera, index.snapshot, null, surfaceMargin))
+      ) {
         level[i] = prior;
         while (active.length > start) {
           level[active.pop()!] = HIDDEN;

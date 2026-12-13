@@ -6,7 +6,7 @@ import { RUN_STRIDE } from '../layout/summary-grid.js';
 import type { CameraView } from '../viewport/camera.js';
 import { intersectsFrustum, ISO_HEIGHT, upper } from '../viewport/geometry.js';
 import type { PyramidView } from './pyramid-view.js';
-import type { RegionView } from './region-view.js';
+import type { Selection } from './selector.js';
 
 export function reserveMargin(camera: CameraView): number {
   return 1 + 0.011 * Math.max(camera.widthCss, camera.heightCss);
@@ -53,18 +53,48 @@ export function intersects(camera: CameraView, bounds: Bounds, marginCss = 0): b
   );
 }
 
-/** Only needed on replacement when the ground is off screen. A tall
- * envelope or a port alone cannot make the new cut visible. */
-export function visiblePyramidVolume(
+/** Exclude edge-only intersections using half a backing pixel. */
+export function pyramidMargin(
+  camera: CameraView,
+  frame: { widthPx: number; heightPx: number },
+): number {
+  return -Math.min(
+    8,
+    camera.widthCss / 4,
+    camera.heightCss / 4,
+    camera.widthCss / (2 * frame.widthPx),
+    camera.heightCss / (2 * frame.heightPx),
+  );
+}
+
+/** The ground is shared by both cuts. Above it only the actual rendered
+ * surfaces count. A port or a tall culling envelope alone is insufficient. */
+export function visiblePyramidArea(
   camera: CameraView,
   snapshot: PyramidView,
-  view: RegionView,
+  view: Pick<Selection, 'active' | 'level'> | null,
   margin: number,
 ): boolean {
+  const { centerU, centerV } = camera;
+  const { root, regions } = snapshot.model;
+  const bounds = regions[root]!.bounds;
+  if (
+    intersectsLocal(
+      camera,
+      margin,
+      bounds.minU - centerU,
+      bounds.minV - centerV,
+      0,
+      bounds.maxU - centerU,
+      bounds.maxV - centerV,
+      0,
+    )
+  ) {
+    return true;
+  }
   if (camera.mode === 'plan') {
     return false;
   }
-  const { centerU, centerV } = camera;
   function visibleObject(rank: number): boolean {
     const shape = snapshot.silhouettes[rank]!;
     if (shape.type === 'boxes') {
@@ -90,12 +120,11 @@ export function visiblePyramidVolume(
     }
     return false;
   }
-  // An over-budget cut has no active pages. Test the root that was
-  // priced so a visible roof keeps that pose and its required budget.
-  const rejected = view.targets.unsupported;
-  for (const part of rejected ? [view.model.root] : view.active) {
-    const { rows, peak, fragment, cells } = view.model.regions[part]!;
-    const level = rejected ? SUMMARY : view.level[part];
+  // A null view tests the root alone, including after a budget rejection.
+  for (let i = 0; i < (view ? view.active.length : 1); i++) {
+    const part = view ? view.active[i]! : root;
+    const { rows, peak, fragment, cells } = regions[part]!;
+    const level = view ? view.level[part] : SUMMARY;
     if (level === COARSE && rows.some(visibleObject)) {
       return true;
     }

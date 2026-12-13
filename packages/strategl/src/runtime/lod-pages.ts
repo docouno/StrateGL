@@ -21,7 +21,7 @@ import type { InstancePage } from './instances.js';
 import { createRegionView, type RegionView } from './region-view.js';
 import { createSelector, type Selection } from './selector.js';
 import type { SummaryPages } from './summary-pages.js';
-import { intersects, reserveMargin, visibleRank } from './visibility.js';
+import { intersects, pyramidMargin, reserveMargin, visibleRank } from './visibility.js';
 
 interface GroundPage extends GroundContour {
   readonly id: string;
@@ -516,7 +516,14 @@ export function createLodFrame(
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();
-      choice = selector.select(camera, budget, interaction.intent, prices, previous);
+      choice = selector.select(
+        camera,
+        budget,
+        interaction.intent,
+        prices,
+        previous,
+        index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0,
+      );
       step = transition.prepare(camera, choice, now, reduced);
       if (step) {
         const costA = mandatory(step.a);

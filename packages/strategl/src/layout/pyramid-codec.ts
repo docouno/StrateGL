@@ -7,7 +7,13 @@ import type {
   PyramidPart,
   PyramidSummary,
 } from './pyramid.js';
-import { samePyramidValue, snapshotPyramidLimits, snapshotPyramidRef } from './pyramid-format.js';
+import {
+  samePyramidValue,
+  snapshotPyramidLimits,
+  snapshotPyramidRef,
+  type StoredEntry,
+  type StoredPart,
+} from './pyramid-format.js';
 import { decodePyramidPart } from './pyramid-read.js';
 import { validatePyramidPart } from './pyramid-validation.js';
 import type { SummaryCell } from './summary-grid.js';
@@ -18,7 +24,7 @@ export { encodePyramidPart } from './pyramid-write.js';
 const opened = /* @__PURE__ */ new WeakMap<PyramidPart, PyramidPart>();
 const verified = /* @__PURE__ */ new WeakMap<
   PyramidEntry,
-  { entry: PyramidEntry; worldPackId: string; rootCount: number }
+  { entry: StoredEntry; worldPackId: string; rootCount: number }
 >();
 
 /** Runtime and picking use the exact checked slices without rebuilding or copying the tree. */
@@ -49,16 +55,36 @@ function publicSummary(summary: PyramidSummary): PyramidSummary {
   });
 }
 
-function expose(part: PyramidPart, rootCount: number): PyramidPart {
+// Table counts stay behind the public reference and travel with verified entries.
+function publicEntry({
+  ref,
+  parentPartId,
+  firstTerminal,
+  endTerminal,
+  childCount,
+  summary,
+}: PyramidEntry): PyramidEntry {
+  return {
+    ref,
+    parentPartId,
+    firstTerminal,
+    endTerminal,
+    childCount,
+    summary: publicSummary(summary),
+  };
+}
+
+function expose(part: StoredPart, rootCount: number): PyramidPart {
   const { worldPackId, index } = part;
   const children = part.children.map((entry) => {
-    const child = Object.freeze({ ...entry, summary: publicSummary(entry.summary) });
+    const child = Object.freeze(publicEntry(entry));
     verified.set(child, { entry, worldPackId, rootCount });
     return child;
   });
   const result = Object.freeze({
-    ...part,
-    summary: publicSummary(part.summary),
+    ...publicEntry(part),
+    worldPackId,
+    objects: part.objects,
     children: Object.freeze(children),
     get index() {
       const start = index.boxes.byteOffset;
@@ -107,6 +133,7 @@ export function openPyramidPart(
         part.firstTerminal === entry.firstTerminal &&
         part.endTerminal === entry.endTerminal &&
         part.childCount === entry.childCount &&
+        samePyramidValue(part.size, entry.size) &&
         samePyramidValue(part.summary, entry.summary),
       'Pyramid part differs from its parent entry',
     );

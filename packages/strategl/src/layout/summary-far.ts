@@ -133,7 +133,7 @@ function measured(
   const { count, heightSum } = aggregate.all;
   const promoted = aggregate.winner!.id === peak.id;
   const residual = promoted ? aggregate.rest : aggregate.all;
-  const blockCount = residual.count || residual.intersections;
+  const votes = residual.count || residual.intersections;
   const sum = residual.count ? residual.heightSum : residual.intersectionSum;
   return {
     far: true,
@@ -149,8 +149,8 @@ function measured(
     meanHeight: count ? heightSum / count : 0,
     maxHeight: aggregate.maxHeight,
     runs: cut(fragment, bucket, residual, promoted ? peak : null),
-    blockCount,
-    blockHeight: blockCount ? sum / blockCount : 0,
+    blockCount: residual.intersections,
+    blockHeight: votes ? sum / votes : 0,
     peakOffset: -1,
   };
 }

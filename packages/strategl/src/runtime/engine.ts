@@ -86,7 +86,7 @@ import {
   type PyramidState,
 } from './pyramid-source.js';
 import { assertPyramidAttached, type SceneData } from './pyramid-view.js';
-import { intersects, visiblePyramidVolume } from './visibility.js';
+import { intersects, pyramidMargin, visiblePyramidArea } from './visibility.js';
 
 export type { PyramidScene, PyramidState } from './pyramid-source.js';
 export type ReducedMotion = 'system' | boolean;
@@ -694,12 +694,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function prepareOpening({ bounds, snapshot }: PyramidBinding, now: number): RegionView {
     const ground = { ...bounds, maxHeightZ: 0 };
     const paddingCss = Math.min(8, camera.widthCss / 4, camera.heightCss / 4);
-    const margin = -Math.min(paddingCss, 0.5 / dpr);
+    const margin = pyramidMargin(camera, submission);
     if (cameraMap && intersects(camera, bounds, margin)) {
       const current = prepareCut(now);
       if (
-        intersects(camera, ground, margin) ||
-        visiblePyramidVolume(camera, snapshot, current, margin)
+        visiblePyramidArea(camera, snapshot, current.targets.unsupported ? null : current, margin)
       ) {
         return current;
       }

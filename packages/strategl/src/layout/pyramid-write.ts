@@ -4,7 +4,6 @@ import { fillOverviewIndex, overviewLeafCount, overviewViews } from './overview-
 import type {
   PyramidLimits,
   PyramidObject,
-  PyramidPart,
   PyramidRef,
   PyramidSummary,
   PyramidVersion,
@@ -19,6 +18,9 @@ import {
   MAGIC,
   PyramidPlan,
   sections,
+  sizeFields,
+  type PartSize,
+  type StoredPart,
   sides,
   tableBytes,
   tables,
@@ -29,7 +31,7 @@ import type { Bounds } from './snapshot.js';
 import type { SummaryCell } from './summary-grid.js';
 import { uint32 } from './validation.js';
 
-type Part = Omit<PyramidPart, 'ref' | 'index'>;
+type Part = Omit<StoredPart, 'ref' | 'index' | 'size'>;
 
 class Writer {
   readonly data: DataView<ArrayBuffer>;
@@ -258,7 +260,7 @@ class Writer {
   entry(
     ref: PyramidRef,
     entry: Pick<
-      PyramidPart,
+      StoredPart,
       'summary' | 'parentPartId' | 'firstTerminal' | 'endTerminal' | 'childCount'
     >,
   ) {
@@ -281,7 +283,7 @@ export function encodePyramidPart(
   version: PyramidVersion,
   partId: number,
   limits: PyramidLimits,
-): { ref: PyramidRef; buffer: ArrayBuffer } {
+): { ref: PyramidRef; buffer: ArrayBuffer; size: PartSize } {
   check(F64_LO_WORD === 0, 'Pyramid indexes require little-endian arrays');
   const plan = new PyramidPlan(version, part.worldPackId, part.summary);
   const regions = [part.summary];
@@ -298,11 +300,15 @@ export function encodePyramidPart(
   writer.entry(writer.ref, part);
   for (const child of part.children) {
     writer.entry(child.ref, child);
+    for (const field of sizeFields) {
+      writer.u(writer.cursor.sizes, child.size[field]);
+      writer.cursor.sizes += 4;
+    }
   }
   for (const object of part.objects) {
     writer.object(object);
   }
   const index = overviewViews(writer.buffer, writer.cursor.index, leaves);
   fillOverviewIndex(index, regions, part.objects);
-  return { ref: writer.ref, buffer: writer.buffer };
+  return { ref: writer.ref, buffer: writer.buffer, size: plan.size(leaves) };
 }

@@ -311,7 +311,11 @@ it('rejects malformed, overlapping or unused records and non-conservative or mis
   for (const offset of [0, 4, 8, 12, 16, 20, 24, 44, 48, 52, 56, 60, 64, 68]) {
     corrupt((v) => v.setUint32(offset, 0xffffffff, true));
   }
-  corrupt((v) => v.setUint8(236, 1));
+  corrupt((v, t) => {
+    const end = t(13) + v.getUint32(56 + 13 * 12 + 4, true);
+    expect(end).toBeLessThan(t(15));
+    v.setUint8(end, 1);
+  });
   corrupt((v, t) => v.setUint32(68, t(0), true));
   corrupt((v, t) => v.setUint32(t(0), 0xffffffff, true));
   corrupt((v, t) => v.setUint32(t(2) + 20, 0xffffffff, true));
@@ -320,18 +324,35 @@ it('rejects malformed, overlapping or unused records and non-conservative or mis
   corrupt((v, t) => v.setFloat64(t(9) + 8, Infinity, true));
   corrupt((v, t) => v.setFloat64(t(11) + 96, NaN, true));
   corrupt((v, t) => v.setFloat64(t(12) + 40, 0xffffffff, true));
-  corrupt((v, t) => v.setFloat64(t(14) + 40, 0, true));
+  corrupt((v, t) => v.setFloat64(t(15) + 40, 0, true));
   corrupt((v, t) => {
     const count = v.getUint32(52, true);
     const nodes = count + Math.ceil(count / 16);
-    const indices = t(14) + nodes * 48;
+    const indices = t(15) + nodes * 48;
     v.setUint32(indices, v.getUint32(indices + 4, true), true);
   });
   corrupt((v, t) => {
     const count = v.getUint32(52, true);
     const nodes = count + Math.ceil(count / 16);
-    v.setUint32(t(14) + nodes * 52, count - 1, true);
+    v.setUint32(t(15) + nodes * 52, count - 1, true);
   });
-  corrupt((v, t) => v.setUint32(t(14) - 12, 0xffffffff, true));
+  corrupt((v, t) => v.setUint32(t(15) - 12, 0xffffffff, true));
   corrupt((v) => v.setUint32(v.byteLength - 4, 0, true));
+});
+
+it('binds exact section counts to a child even when padding hides a size change', () => {
+  const { buffer, expected, buffers } = fixture();
+  const view = new DataView(buffer);
+  const sizes = view.getUint32(56 + 14 * 12, true);
+  const stringBytes = sizes + 10 * 4;
+  const bytes = view.getUint32(stringBytes, true);
+  // A hidden ID could have a different length without changing the packet size.
+  view.setUint32(stringBytes, bytes % 8 === 0 ? bytes - 2 : bytes + 2, true);
+  const parent = openPyramidPart(buffer, expected, limits);
+  const entry = parent.children[0]!;
+  expect(parent).not.toHaveProperty('size');
+  expect(entry).not.toHaveProperty('size');
+  expect(() =>
+    openPyramidPart(buffers.get(entry.ref.partId)!, { kind: 'child', entry }, limits),
+  ).toThrow(/parent entry/);
 });

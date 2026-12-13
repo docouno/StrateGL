@@ -5,14 +5,12 @@ import type { CompiledWorldPack } from '../world/types.js';
 import { leafOf, placeGraph, portalLink, primaryOf } from './layout-graph.js';
 import type { LayoutGraph, LayoutLeaf, LayoutOptions, Point, PortalLink } from './model.js';
 import { encodePyramidPart } from './pyramid-codec.js';
-import { snapshotPyramidLimits, snapshotPyramidVersion } from './pyramid-format.js';
-import type {
-  PyramidEntry,
-  PyramidObject,
-  PyramidOptions,
-  PyramidRef,
-  PyramidSummary,
-} from './pyramid.js';
+import {
+  snapshotPyramidLimits,
+  snapshotPyramidVersion,
+  type StoredEntry,
+} from './pyramid-format.js';
+import type { PyramidObject, PyramidOptions, PyramidRef, PyramidSummary } from './pyramid.js';
 import type { PackedFragment } from './snapshot.js';
 import { buildStaticGrid } from './summary-grid.js';
 import { buildSummaryTree } from './summary-tree.js';
@@ -162,7 +160,7 @@ export function buildLayoutPyramid(
 
   // Reverse preorder leaves exactly the unclaimed child entries on this stack.
   // An emitted buffer may be transferred even before its siblings are encoded.
-  const ready: PyramidEntry[] = [];
+  const ready: StoredEntry[] = [];
   let nextTerminal = terminal;
   while (order.length) {
     const part = order.pop()!;
@@ -224,14 +222,14 @@ export function buildLayoutPyramid(
       childCount: children.length,
       summary,
     };
-    const { ref, buffer } = encodePyramidPart(
+    const { ref, buffer, size } = encodePyramidPart(
       { ...entry, worldPackId: world.id, children, objects },
       version,
       partId,
       limits,
     );
     emit(ref, buffer);
-    ready.push({ ...entry, ref });
+    ready.push({ ...entry, ref, size });
   }
   return ready[0]!.ref;
 }
