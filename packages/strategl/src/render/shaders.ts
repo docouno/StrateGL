@@ -221,11 +221,17 @@ void main() {
 
   vec2 relU = ddAdd(vec2(u_origin.x, u_originResidual.x), localU);
   vec2 relV = ddAdd(vec2(u_origin.y, u_originResidual.y), localV);
+  vec2 du = relU;
+  vec2 dv = relV;
+  vec2 dx;
   vec2 projected;
+  v_uv = a_uv;
   if (u_iso) {
-    vec2 dx = ddAdd(relU, -relV);
+    dx = ddAdd(relU, -relV);
     vec2 elev = ddMul(localZ, vec2(H_HI, H_LO));
-    vec2 dy = ddAdd(ddAdd(relU, -elev), ddAdd(relV, -elev));
+    du = ddAdd(relU, -elev);
+    dv = ddAdd(relV, -elev);
+    vec2 dy = ddAdd(du, dv);
     projected = u_zoom * vec2(dx.x + dx.y, 0.5 * (dy.x + dy.y));
   } else {
     projected = u_zoom * vec2(relU.x + relU.y, relV.x + relV.y);
@@ -237,7 +243,28 @@ void main() {
       ? `// Along an isometric ray, Z increases towards the camera.
   // Use one physical plane coordinate for all triangles in an Assembly face.
   v_faceAxis = a_normal.z != 0.0 ? 2 : (a_normal.x != 0.0 ? 0 : 1);
-  v_depthPlane = v_faceAxis == 2 ? depth : ddAdd(v_faceAxis == 0 ? relU : relV, -u_depthLift);`
+  v_depthPlane = v_faceAxis == 2 ? depth : ddAdd(v_faceAxis == 0 ? relU : relV, -u_depthLift);
+
+  // Clip oversized unit boxes in the axes of each face. Projecting their
+  // unbounded corners first can round a narrow face down to a line.
+  // Keep the original depth plane and move the UVs with the clipped edges.
+  float radius = (u_css.x + u_css.y) / u_zoom;
+  if (max(max(a_scale.x, a_scale.y), a_scale.z) > radius) {
+    if (v_faceAxis == 2) {
+      vec2 face = vec2(du.x, dv.x);
+      vec2 clipped = clamp(face, -radius, radius);
+      v_uv += (clipped - face) / a_scale.xy;
+      projected = projectDelta(vec3(clipped, 0.0));
+    } else if (u_iso && a_scale.z > 0.0) {
+      // The free axis runs across the side. The fixed axis minus H*z
+      // gives its vertical coordinate before the isometric shear.
+      bool fixedU = v_faceAxis == 0;
+      vec2 face = vec2(fixedU ? -dx.x : dx.x, fixedU ? du.x : dv.x);
+      vec2 clipped = clamp(face, -radius, radius);
+      v_uv += (clipped - face) / vec2(fixedU ? a_scale.y : a_scale.x, -H * a_scale.z);
+      projected = u_zoom * vec2(fixedU ? -clipped.x : clipped.x, clipped.y + 0.5 * clipped.x);
+    }
+  }`
       : `if (u_iso) {
     depth = ddAdd(depth, ddMul(ddAdd(localU, localV), vec2(H_HI, H_LO)));
   }`
@@ -245,7 +272,6 @@ void main() {
   float clipDepth = (depth.x + depth.y) * u_depthScale;
   gl_Position = vec4(clipXY(projected), -clipDepth, 1.0);
   v_normal = a_normal;
-  v_uv = a_uv;
   vec3 tint = a_tintEmissive.rgb;
   if (tint.r == -1.0) tint = u_accentTint;
   else if (tint.r == -2.0) tint = u_outlineTint;

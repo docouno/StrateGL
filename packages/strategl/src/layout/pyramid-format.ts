@@ -316,6 +316,7 @@ export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
   const plan = new PyramidPlan(ref.version, worldPackId, summary);
   const { rows } = plan;
   const { count, peak } = summary;
+  const near = summary.cells[0]?.far === false;
   let leaves = overviewLeafCount([summary], []);
   // The peak occurs again in an exact row or one immediate child.
   if (peak) {
@@ -324,6 +325,13 @@ export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
   if (!childCount) {
     rows.objects += count - Number(!!peak);
     leaves += count;
+    // Exact IDs are distinct and cannot name either known container.
+    // They can reuse version keys, fragment IDs and other dictionary words.
+    const usable =
+      rows.strings - 1 - Number(summary.parentId !== null) - Number(plan.strings.has(''));
+    const missing = Math.max(0, count - usable);
+    rows.strings += missing;
+    plan.stringBytes += 6 * missing;
   } else {
     rows.entries += childCount;
     rows.summaries += childCount;
@@ -340,11 +348,24 @@ export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
       rows.objects += nonempty - Number(!!peak);
       rows.cells += nonempty;
       leaves += childCount + nonempty;
+      if (near) {
+        // Every contained grid is near too. Each object has one support,
+        // and each nonempty grid needs at least one run to encode them.
+        rows.runs += nonempty;
+        plan.copies += count;
+      }
       if (!direct) {
-        // Every technical group needs at least two terminals. All remaining
-        // children are physical shelves with four-point portal links.
+        // A peak owned by this mixed primary must reappear in its own
+        // direct block. Every other technical group needs two terminals.
+        const ownBlock = peak?.containerId === summary.id;
+        if (ownBlock) {
+          rows.leaves++;
+          if (peak.spanU === 1 && peak.spanV === 1) {
+            rows.grids++;
+          }
+        }
         const terminals = child.endTerminal - child.firstTerminal;
-        const physical = Math.max(0, 2 * childCount - terminals);
+        const physical = Math.max(Number(ownBlock), 2 * childCount - terminals);
         rows.portals += physical;
         rows.points += 4 * physical;
       }
@@ -356,13 +377,13 @@ export function checkChildSize(child: PyramidEntry, worldPackId: string): void {
   // An extra dictionary entry costs at least four bytes before alignment.
   // Only a near grid can count repeated supports without more table bytes.
   const padding = align(plan.stringBytes) - plan.stringBytes;
-  const repeats = childCount > 1 ? count : 0;
+  const repeats = childCount > 1 && !near ? count : 0;
   check(
     !childCount && count <= 1
       ? records === 0 && bytes === 0
       : records >= 0 &&
           bytes >= 0 &&
-          (bytes === 0 || records > 0) &&
+          (bytes === 0 || records > 0 || rows.strings > plan.strings.size) &&
           bytes % (childCount > 1 ? 4 : 8) === 0 &&
           records <= repeats + (bytes + padding) / 4,
     'Invalid pyramid child reference size',

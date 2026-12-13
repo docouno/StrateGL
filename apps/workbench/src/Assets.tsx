@@ -112,7 +112,7 @@ export function Assets({ engine, scene, surface, settings, onChange, onFocusEnti
       observer.disconnect();
       scrollport.removeEventListener('scroll', measure);
     };
-  }, [engine, surface, catalog, modes, previewTheme, lit, debug]);
+  }, [engine, scene, surface, catalog, modes, previewTheme, lit, debug]);
 
   return (
     <section className="specimens" aria-label="Asset specimens">

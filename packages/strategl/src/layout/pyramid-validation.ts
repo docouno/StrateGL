@@ -3,7 +3,7 @@ import type { Box } from './graph.js';
 import { portalLink } from './layout-graph.js';
 import type { LayoutLeaf, Point } from './model.js';
 import type { PyramidEntry, PyramidObject, PyramidPart, PyramidSummary } from './pyramid.js';
-import { validateChildPeaks, validateFarExpansion, validatePyramidCells } from './pyramid-cells.js';
+import { validateChildVotes, validateFarExpansion, validatePyramidCells } from './pyramid-cells.js';
 import { checkChildSize, samePyramidValue } from './pyramid-format.js';
 import { SLOT_PITCH } from './shelves.js';
 import type { Bounds } from './snapshot.js';
@@ -123,6 +123,8 @@ function checkObject(s: PyramidSummary, row: PyramidObject, local: boolean): voi
           s.kind !== 'direct' &&
           Number.isSafeInteger(origin.u) &&
           Number.isSafeInteger(origin.v) &&
+          (sameOrigin(origin, s.fragment) ||
+            (origin.u > s.fragment.u && origin.v > s.fragment.v)) &&
           origin.u >= s.bounds.minU &&
           origin.v >= s.bounds.minV) &&
       row.u > origin.u &&
@@ -218,6 +220,18 @@ function checkEntry(entry: PyramidEntry, exact = false): Box[] {
   );
   if (peak) {
     checkObject(s, peak, !n || !!s.leaf);
+    if (kind === 'primary' && n > 1 && !s.leaf) {
+      // Both a direct block and a child primary are inset from this shelf.
+      // Only a direct object's owner can still be anchored at the shelf itself.
+      check(
+        (peak.containerId === s.id || (peak.origin.u > fragment.u && peak.origin.v > fragment.v)) &&
+          peak.u > bounds.minU + 1 &&
+          peak.v > bounds.minV + 1 &&
+          peak.u + peak.spanU < bounds.maxU - 1 &&
+          peak.v + peak.spanV < bounds.maxV - 1,
+        'Invalid pyramid peak owner or inset',
+      );
+    }
   }
   if (exact) {
     return [];
@@ -318,7 +332,7 @@ function checkChildren(part: PyramidPart, owners: Set<string>, supports: Box[]):
   let extent = 0;
   const rectangles: Box[] = [];
   const physical: Box[] = [];
-  const known: Box[] = [];
+  const cuts: Box[][] = [];
   const mixed = s.kind === 'primary' && !s.leaf;
   for (const child of children) {
     const { summary: c, ref, childCount, firstTerminal, endTerminal } = child;
@@ -332,7 +346,7 @@ function checkChildren(part: PyramidPart, owners: Set<string>, supports: Box[]):
     // Preorder IDs: hidden internal nodes can increase the next sibling's ID.
     fixedId = childCount === 0;
     nextId = ref.partId + 1 + (fixedId ? 0 : endTerminal - firstTerminal);
-    known.push(...checkEntry(child));
+    cuts.push(checkEntry(child));
     checkChildSize(child, part.worldPackId);
     checkGridBox(box(c.bounds), box(s.bounds));
     check(c.bounds.maxHeightZ <= s.bounds.maxHeightZ, 'Pyramid bounds exclude a child');
@@ -391,6 +405,7 @@ function checkChildren(part: PyramidPart, owners: Set<string>, supports: Box[]):
       (children.length <= MAX_PRIMARY_CHILDREN || children.at(-1)!.summary.kind === 'direct'),
     'Incomplete pyramid coverage',
   );
+  const known = cuts.flat();
   if (children.length === 1) {
     check(
       samePyramidValue(s.cells, children[0]!.summary.cells),
@@ -414,7 +429,7 @@ function checkChildren(part: PyramidPart, owners: Set<string>, supports: Box[]):
   // including those between members of different technical branches.
   checkDisjoint(known, 1);
   if (children.length > 1) {
-    validateChildPeaks(s, children);
+    validateChildVotes(s, children, cuts);
   }
 }
 

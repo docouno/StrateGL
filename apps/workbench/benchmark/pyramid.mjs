@@ -69,11 +69,15 @@ async function measure(name) {
           args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-precise-memory-info'],
         });
     const flags = [];
-    report.gpu = await inspectChromium(browser, flags);
+    const gpu = await inspectChromium(browser, flags);
+    const version = browser.version();
+    report.gpu ??= gpu;
+    report.browserVersion ??= version;
+    assert.deepEqual(gpu, report.gpu, 'GPU configuration changed during the run');
+    assert.equal(version, report.browserVersion, 'Browser version changed during the run');
     for (const reason of flags) {
       reasons.add(reason);
     }
-    report.browserVersion = browser.version();
     for (const mode of ['plan', 'isometric']) {
       for (let i = 0; i <= repetitions; i++) {
         const memory = i === repetitions;

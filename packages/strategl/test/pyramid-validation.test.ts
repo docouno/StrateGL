@@ -3,6 +3,7 @@ import {
   buildLayoutPyramid,
   openPyramidPart,
   type LayoutGraph,
+  type LayoutOptions,
   type PyramidPart,
 } from '../src/layout.js';
 import { encodePyramidPart } from '../src/layout/pyramid-codec.js';
@@ -14,9 +15,9 @@ const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
 
 /** Re-encode the modified records with a consistent byte directory and fresh index.
  * A rejection must come from the reader, even for an otherwise valid wire image. */
-function probe(graph: LayoutGraph) {
+function probe(graph: LayoutGraph, layout: LayoutOptions = {}) {
   const packets = new Map<number, ArrayBuffer>();
-  const root = buildLayoutPyramid(graph, { limits, version }, (ref, bytes) => {
+  const root = buildLayoutPyramid(graph, { limits, version, layout }, (ref, bytes) => {
     packets.set(ref.partId, bytes);
   });
   const result = openPyramidPart(packets.get(root.partId)!, { kind: 'root', ref: root }, limits);
@@ -371,6 +372,62 @@ it('preserves the physical owner and extent of a coincident wrapper', () => {
   }, /wrapper/);
 });
 
+it('distinguishes a direct owner from an inset descendant at a mixed shelf', () => {
+  const reject = probe({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'B', parentId: 'A' },
+    ],
+    nodes: [{ id: 'a', containerId: 'A' }],
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ summary, children }) => {
+    for (const s of [summary, children[0]!.summary]) {
+      expect(s.peak!.origin).toEqual({ u: 0, v: 0 });
+      Object.assign(s.peak!, { containerId: 'C', fragmentId: 'p:C' });
+    }
+  }, /peak owner/);
+});
+
+it('accounts for distinct terminal IDs and the supports of a near expansion', () => {
+  const containers = [
+    { id: 'R', parentId: null },
+    { id: 'A', parentId: 'R' },
+    { id: 'B', parentId: 'R' },
+  ];
+  const terminal = probe({
+    containers,
+    nodes: Array.from({ length: 24 }, (_, i) => ({
+      id: String.fromCharCode(97 + i),
+      containerId: 'A',
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  terminal(({ children }) => {
+    // Some IDs already occur in the version. The 24 names cannot fit
+    // into the 12 remaining dictionary slots.
+    Object.assign(children[0]!.ref, { recordCount: 161 });
+  }, /reference size/);
+  const split = probe(
+    {
+      containers: [...containers, { id: 'C', parentId: 'A' }, { id: 'D', parentId: 'A' }],
+      nodes: [{ id: 'a', containerId: 'C' }],
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 0 },
+  );
+  for (const limit of [{ byteLength: 2152 }, { recordCount: 76 }]) {
+    split(({ children }) => {
+      expect(children[0]!.summary.cells[0]!.far).toBe(false);
+      Object.assign(children[0]!.ref, limit);
+    }, /reference size/);
+  }
+});
+
 it('requires a lane between exact objects even with matching support and index', () => {
   const reject = probe({
     containers: [{ id: 'R', parentId: null }],
@@ -404,7 +461,7 @@ it('checks centered and intersecting height votes exposed by the child cut', () 
     expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
     expect(cell.blockHeight).toBeGreaterThan(0);
     Object.assign(cell, { blockHeight: 0 });
-  }, /contradict child peaks/);
+  }, /contradict child votes/);
 
   const near = probe({
     containers: [...containers, { id: 'C', parentId: 'R' }],
@@ -416,7 +473,7 @@ it('checks centered and intersecting height votes exposed by the child cut', () 
     landmarks: [],
     edges: [],
   });
-  near(({ summary }) => {
+  function swap({ summary }: PyramidPart) {
     const a = summary.cells[1]!;
     const b = summary.cells[2]!;
     expect(a.blockHeight).not.toBe(b.blockHeight);
@@ -425,5 +482,41 @@ it('checks centered and intersecting height votes exposed by the child cut', () 
       Object.assign(a, { [key]: b[key] });
       Object.assign(b, { [key]: value });
     }
-  }, /contradict child peaks/);
+  }
+  near(swap, /contradict child votes/);
+  for (const gap of [3, 140]) {
+    const paired = probe(
+      {
+        containers: [...containers, { id: 'C', parentId: 'R' }],
+        nodes: [1, 0, 1, 0.75, 1, 0].map((metric, i) => ({
+          id: 'n' + i,
+          containerId: 'ABC'[i >> 1]!,
+          attributes: { metric },
+        })),
+        landmarks: [],
+        edges: [],
+      },
+      { gap },
+    );
+    paired(swap, /contradict child votes/);
+  }
+  const contact = probe(
+    {
+      containers,
+      nodes: [
+        { id: 'a0', containerId: 'A', footprint: [80, 1] },
+        { id: 'a1', containerId: 'A', attributes: { metric: 0.5 } },
+        { id: 'b', containerId: 'B', attributes: { metric: 1 } },
+      ],
+      landmarks: [],
+      edges: [],
+    },
+    { gap: 140 },
+  );
+  contact(({ summary }) => {
+    const cell = summary.cells[1]!;
+    expect(cell).toMatchObject({ far: true, count: 0, blockCount: 1 });
+    expect(cell.blockHeight).toBeGreaterThan(0);
+    Object.assign(cell, { blockHeight: 0 });
+  }, /contradict child votes/);
 });

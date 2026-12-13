@@ -101,6 +101,8 @@ interface PyramidSceneOptions {
   readonly containerAccents?: never;
 }
 
+type CameraMap = Pick<PyramidVersion, 'source' | 'view'>;
+
 type SceneChange =
   | [scene: SceneSnapshot, options?: SceneOptions]
   | [scene: PyramidScene, options?: PyramidSceneOptions]
@@ -399,7 +401,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   const mode = options.viewMode;
   // The pose belongs to the last displayed map, even while a replacement
   // is pending. Never keep that map's data or access version alive here.
-  let cameraMap: Pick<PyramidVersion, 'source' | 'view'> | undefined;
+  let cameraMap: CameraMap | undefined;
   let fittingOpening = false;
   const camera = createViewportCamera({
     ...(mode === undefined ? {} : { mode }),
@@ -1070,7 +1072,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     notifyPyramid?.(pyramid);
   }
 
-  function revoke(next?: PyramidVersion): number {
+  function revoke(next?: CameraMap): number {
     const id = ++lifetime;
     const pending = request;
     request = undefined;
@@ -1139,7 +1141,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function failSource(error: unknown, required: number | null = null) {
-    const id = revoke();
+    // A failed attempt can be retried on the same map. Explicit revocation
+    // and changes of source or view still discard the camera association.
+    const id = revoke(cameraMap);
     if (disposed || id !== lifetime) {
       return;
     }

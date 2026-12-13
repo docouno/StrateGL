@@ -305,6 +305,52 @@ for (const mode of ['plan', 'isometric'] as const) {
     expect((await page.evaluate(readState)).selection).toEqual(['R']);
   });
 
+  for (const wide of [false, true]) {
+    test(
+      'keeps the middle of a long ' + (wide ? 'U' : 'V') + ' face selectable in ' + mode,
+      async ({ page }) => {
+        const span = wide ? 2 ** 31 : 2 ** 30;
+        const initial = delivery(
+          {
+            containers: [{ id: 'R', parentId: null }],
+            nodes: [{ id: 'n', containerId: 'R', footprint: wide ? [span, 1] : [1, span] }],
+            edges: [],
+            landmarks: [],
+          },
+          version,
+          { minFreeSlots: 0 },
+        );
+        await pyramidPage(page, { initial, mode });
+        await ready(page);
+        const samples = await page.evaluate(
+          async ({ wide, span, mode }) => {
+            const { engine, step, pixel } = window.runtimeLab;
+            const lift = mode === 'plan' ? 0 : Math.sqrt(1.5) * Math.fround(0.36);
+            const middle = 1 + span / 2;
+            engine.flyTo(
+              {
+                centerU: (wide ? middle : 1.5) - lift,
+                centerV: (wide ? 1.5 : middle) - lift,
+                zoom: mode === 'plan' ? 4096 : 8192,
+              },
+              0,
+            );
+            engine.setScene(window.pyramidLab.scene);
+            await Promise.resolve();
+            step();
+            // All three points lie within the center texels of the lit indicator.
+            return [pixel(80, 90), pixel(320, 210), pixel(560, 330)];
+          },
+          { wide, span, mode },
+        );
+        const color = mode === 'plan' ? [144, 144, 144, 255] : [136, 136, 136, 255];
+        expect(samples).toEqual([color, color, color]);
+        await page.mouse.click(320, 210);
+        expect((await page.evaluate(readState)).selection).toEqual(['n']);
+      },
+    );
+  }
+
   test(
     'preserves the displayed pose across overlapping replacements in ' + mode,
     async ({ page }) => {
@@ -334,6 +380,38 @@ for (const mode of ['plan', 'isometric'] as const) {
       );
       expect(proof.reads).toBe(5);
       expect(proof.results).toEqual(Array(2).fill({ state: 'ready', point: proof.before }));
+    },
+  );
+
+  test(
+    'keeps the pose when retrying the same map after a read error in ' + mode,
+    async ({ page }) => {
+      await pyramidPage(page, { mode });
+      await ready(page);
+      const result = await page.evaluate(async () => {
+        const { engine, step } = window.runtimeLab;
+        const { scene } = window.pyramidLab;
+        const point = () => engine.project(0, 0, 0, { x: 0, y: 0 });
+        engine.flyTo({ centerU: 3, centerV: 1, zoom: 32 }, 0);
+        step();
+        const before = point();
+        engine.setScene({
+          ...scene,
+          source: {
+            root: scene.source.root,
+            loadChildren: () => Promise.reject(new Error('retry')),
+          },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        const failed = engine.getStats().pyramid?.state;
+        engine.setScene(scene);
+        await Promise.resolve();
+        return { before, failed, ready: step().pyramid?.state, after: point() };
+      });
+      expect(result.failed).toBe('error');
+      expect(result.ready).toBe('ready');
+      expect(result.after).toEqual(result.before);
     },
   );
 }

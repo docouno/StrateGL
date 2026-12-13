@@ -100,6 +100,23 @@ for (const mode of ['plan', 'isometric'] as const) {
   });
 }
 
+test('keeps visible specimens when history replaces the overview with a snapshot', async ({
+  page,
+}) => {
+  await openApp(page, 'scene=precomputed&drawer=assets');
+  const tile = page.locator('.specimen-view').first();
+  await expect(tile).toBeVisible();
+  await waitIdle(page);
+  const before = await tile.screenshot();
+  await page.evaluate(() => {
+    history.pushState(null, '', '?scene=prisms-100&drawer=assets');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await expect.poll(async () => (await frame(page)).stats.pyramid).toBeNull();
+  await waitIdle(page);
+  expect(await pixelDiff(page, before, await tile.screenshot())).toBe(0);
+});
+
 test('distinguishes a corrupt overview from a renderer failure and recovers on replacement', async ({
   page,
 }) => {
