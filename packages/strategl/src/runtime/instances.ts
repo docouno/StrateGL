@@ -10,6 +10,7 @@ const REPRESENTATIONS = ['full', 'coarse', 'plan'] as const;
 export type Representation = (typeof REPRESENTATIONS)[number];
 const INSTANCE_PAGE_SIZE = 64;
 export const PORTS_PER_PAGE = 512;
+export const VOLUME_ROWS_PER_BATCH = 24_576;
 export type AssemblyRender = ReturnType<typeof resolveAssemblyRender>;
 
 export interface Page {
@@ -249,7 +250,7 @@ export function groupRegionRows(
   }
 }
 
-export function prepareInstances(
+export function* prepareInstances(
   rows: PreparedRow[],
   chunk: Chunk,
   fallback: string,
@@ -259,7 +260,7 @@ export function prepareInstances(
   regionByRank: Int32Array | undefined,
   order: Uint32Array | undefined,
   ordered: PlanRun[],
-): InstancePage[] {
+): Generator<void, InstancePage[]> {
   const originU = chunk.origin[0]!;
   const originV = chunk.origin[1]!;
   const pages: InstancePage[] = [];
@@ -292,32 +293,42 @@ export function prepareInstances(
     }
     return i;
   }
+  // Editable scenes install synchronously and keep their original patch pages.
+  const limit = byId ? Infinity : VOLUME_ROWS_PER_BATCH;
+  let remaining = limit;
   for (let start = 0; start < rows.length;) {
     const region = regionByRank?.[rows[start]!.rank] ?? -1;
-    // A row with more ports than the limit owns its entire instance page.
-    let portCount = rows[start]!.record.ports.length;
-    let end = start + 1;
+    let portCount = 0;
+    let pageRows = 0;
+    let fullRows = 0;
+    let maxHeightZ = 0;
+    let end = start;
     while (
       end < rows.length &&
       end - start < INSTANCE_PAGE_SIZE &&
       (regionByRank?.[rows[end]!.rank] ?? -1) === region
     ) {
-      const count = rows[end]!.record.ports.length;
-      if (portCount + count > PORTS_PER_PAGE) {
+      const row = rows[end]!;
+      const count = row.record.ports.length;
+      const capacity = fullCapacity(row.recipe);
+      const cost = capacity + 2; // One coarse row and one plan row.
+      // An indivisible object over either limit owns the entire page.
+      if (end > start && (portCount + count > PORTS_PER_PAGE || pageRows + cost > limit)) {
         break;
       }
       portCount += count;
-      end++;
-    }
-    let fullRows = 0;
-    let maxHeightZ = 0;
-    for (let i = start; i < end; i++) {
-      const row = rows[i]!;
-      fullRows += fullCapacity(row.recipe);
+      pageRows += cost;
+      fullRows += capacity;
       if (regionByRank) {
         maxHeightZ = Math.max(maxHeightZ, row.request.source.heightEnvelope);
       }
+      end++;
     }
+    if (start > 0 && pageRows > remaining) {
+      yield;
+      remaining = limit;
+    }
+    remaining -= pageRows;
     // Grid objects are grounded. Ports and unrelated pages sharing this
     // chunk may extend much higher and must not consume depth precision.
     const bounds = regionByRank ? { ...chunk.bounds, minZ: 0, maxHeightZ } : chunk.bounds;

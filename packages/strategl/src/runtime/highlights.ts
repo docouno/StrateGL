@@ -31,6 +31,8 @@ import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
 
 const PAGE_SIZE = 32;
+// Cap speculative geometry by segment count across both levels of detail.
+const MAX_PENDING_SEGMENTS = 16_384;
 const LAYERS = ['debugOutline', 'debugContact', 'hovered', 'selected', 'focused'] as const;
 
 // A borrowed record can synchronously replace the scene in the middle of
@@ -84,12 +86,20 @@ interface Entry {
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
 }
 
-interface IsoShape {
-  revision: number;
+interface IsoProfile {
   readonly stage: string;
   readonly height: number;
   readonly flat: boolean;
+}
+
+interface IsoShape extends IsoProfile {
+  revision: number;
   readonly piece: Piece;
+}
+
+interface Estimate {
+  readonly count: number;
+  contour: (IsoProfile & { segments: number[] }) | undefined;
 }
 
 export interface RuntimeHighlights {
@@ -158,7 +168,9 @@ export function createHighlights(
   const pending = lod ? undefined : new Set<Entry>();
   // Hidden selections need no GPU resources until they first enter a view.
   const targets = lod ? new Map<string, HighlightTarget>() : undefined;
-  const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
+  const estimates = { coarse: new Map<string, Estimate>(), full: new Map<string, Estimate>() };
+  const speculative = new Set<Estimate>();
+  let pendingSegments = 0;
   const chunkPages = new Map<number, Map<string, Map<string, Page>>>();
   const dirty = new Set<Page>();
   const fragmentRows = lod ? undefined : snapshot.fragments.map(() => [] as GroundPiece[]);
@@ -347,6 +359,80 @@ export function createHighlights(
     return segments;
   }
 
+  function resolveIso(object: ReturnType<typeof placement>, detail: AssemblyDetail) {
+    const { stage, scale, silhouette } = world.resolve({
+      source: object.source,
+      attributes: object.attributes,
+      view: { mode: 'isometric' },
+      detail,
+    });
+    checkActive();
+    return { stage, height: scale[2], flat: silhouette.type === 'rectangle', silhouette };
+  }
+
+  function release(estimate: Estimate) {
+    const contour = estimate.contour;
+    if (contour) {
+      speculative.delete(estimate);
+      pendingSegments -= estimate.count;
+      estimate.contour = undefined;
+    }
+    return contour;
+  }
+
+  function takeEstimate(id: string, detail: AssemblyDetail) {
+    const estimate = estimates[detail].get(id);
+    if (estimate) {
+      estimates[detail].delete(id);
+      return release(estimate);
+    }
+  }
+
+  function contourCost(id: string, detail: 'plan' | AssemblyDetail, index?: TargetIndex): number {
+    if (detail === 'plan') {
+      // Grid footprints have positive, integer sides.
+      return 4;
+    }
+    const entry = entries.get(id);
+    const shape = entry?.isoShapes.get(detail);
+    if (shape && shape.revision === entry!.contourRevision) {
+      const { piece } = shape;
+      return piece.page.slots.get(piece.row)!.length / SEGMENT_STRIDE;
+    }
+    const costs = estimates[detail];
+    const known = costs.get(id);
+    if (known) {
+      return known.count;
+    }
+    const revision = shapeRevision;
+    // A pending focus return may not yet be a registered target. Include
+    // the path prefixes now so either stroke can use the same segments.
+    const registered = targets?.get(id);
+    const target = registered ?? (index && targetFor(index, id));
+    checkActive();
+    if (!target || target.kind === 'container') {
+      throw new Error('Expected an object highlight');
+    }
+    const object = placement(target);
+    const { stage, height, flat, silhouette } = resolveIso(object, detail);
+    const segments = isoSegments(object, silhouette, true);
+    const count = segments.length / SEGMENT_STRIDE;
+    if (revision === shapeRevision && registered === targets?.get(id)) {
+      const estimate: Estimate = { count, contour: undefined };
+      costs.set(id, estimate);
+      // Keep cheap exact prices even when a rejected proposal fills the cache.
+      if (count && count <= MAX_PENDING_SEGMENTS) {
+        while (pendingSegments + count > MAX_PENDING_SEGMENTS) {
+          release(speculative.values().next().value!);
+        }
+        estimate.contour = { stage, height, flat, segments };
+        speculative.add(estimate);
+        pendingSegments += count;
+      }
+    }
+    return count;
+  }
+
   // Reading borrowed geometry may drop a target, change its role, or even
   // reinsert it with the same ID. Each registration owns its own pages.
   function current(entry: Entry): boolean {
@@ -382,25 +468,21 @@ export function createHighlights(
       if (requested && requested !== detail) {
         continue;
       }
-      const { stage, scale, silhouette } = world.resolve({
-        source: object.source,
-        attributes: object.attributes,
-        view: { mode: 'isometric' },
-        detail,
-      });
+      const shape = takeEstimate(target.id, detail) ?? resolveIso(object, detail);
       // A channel getter may already have updated both contours for this entry.
       if (!current(entry) || revision !== entry.contourRevision) {
         return;
       }
-      estimates[detail].delete(target.id);
-      const height = scale[2];
-      const flat = silhouette.type === 'rectangle';
+      const { stage, height, flat } = shape;
       const previous = entry.isoShapes.get(detail);
       if (previous?.stage === stage && previous.height === height && previous.flat === flat) {
         previous.revision = revision;
         continue;
       }
-      const segments = isoSegments(object, silhouette, role === 'focused');
+      const segments =
+        'segments' in shape
+          ? shape.segments
+          : isoSegments(object, shape.silhouette, role === 'focused');
       let piece: Piece;
       if (previous) {
         piece = previous.piece;
@@ -505,8 +587,8 @@ export function createHighlights(
   }
 
   function forgetEstimate(id: string): void {
-    estimates.coarse.delete(id);
-    estimates.full.delete(id);
+    takeEstimate(id, 'coarse');
+    takeEstimate(id, 'full');
   }
 
   function drop(id: string): void {
@@ -529,6 +611,7 @@ export function createHighlights(
     layer: LodLayer,
     out: ResourceId[] | undefined,
     offset: number,
+    remaining: number,
   ): number {
     if (!out) {
       // Price the entire diagnostic layer before generating any of its strokes.
@@ -558,8 +641,17 @@ export function createHighlights(
       // A grid container has one primary. Share its clipped field segments
       // and upload a contour only when its chunk first enters the view.
       const fragment = target.fragmentIndices[0]!;
+      const visible = visibleGround(fragment);
+      if (layer === 'hover') {
+        for (const { perimeter } of visible) {
+          remaining -= (perimeter?.length ?? 0) / SEGMENT_STRIDE;
+          if (remaining < 0) {
+            return offset;
+          }
+        }
+      }
       const pages = (entry.ground ??= new Map<number, ResourceId>());
-      for (const { chunk, origin, perimeter } of visibleGround(fragment)) {
+      for (const { chunk, origin, perimeter } of visible) {
         if (!current(entry)) {
           return offset;
         }
@@ -603,6 +695,19 @@ export function createHighlights(
       } else {
         variant = 'coarse';
       }
+      // Only one target can own the hover stroke. Price it before writing
+      // any pages, including when a previously visible contour no longer fits.
+      if (layer === 'hover') {
+        const revision = entry.contourRevision;
+        if (
+          !current(entry) ||
+          contourCost(target.id, variant) > remaining ||
+          revision !== entry.contourRevision ||
+          !current(entry)
+        ) {
+          return offset;
+        }
+      }
       if (
         !entry.contours.length ||
         (variant !== 'plan' && entry.isoShapes.get(variant)?.revision !== entry.contourRevision)
@@ -628,6 +733,7 @@ export function createHighlights(
     layer: LodLayer,
     out: ResourceId[] | undefined,
     offset: number,
+    remaining = Infinity,
   ): number {
     if (!targets?.size) {
       return offset;
@@ -639,13 +745,13 @@ export function createHighlights(
         const target = targets.get(idAtSlot(snapshot, slots[i]!));
         checkActive();
         if (target) {
-          offset = visitTarget(target, view, mode, visibleGround, layer, out, offset);
+          offset = visitTarget(target, view, mode, visibleGround, layer, out, offset, remaining);
         }
       }
     } else {
       for (const target of targets.values()) {
         if (view.targets.visible(target.id)) {
-          offset = visitTarget(target, view, mode, visibleGround, layer, out, offset);
+          offset = visitTarget(target, view, mode, visibleGround, layer, out, offset, remaining);
         }
       }
     }
@@ -702,9 +808,12 @@ export function createHighlights(
       const entry = entries.get(id);
       if (entry && entry.target.kind !== 'container') {
         entry.contourRevision++;
-        // Refresh a visible contour in the same edit, including nested
-        // channel reads. Other LOD variants wait until their next use.
-        if (!lod || (displayed && entry.isoShapes.has(displayed))) {
+        // Refresh required visible contours in the same edit. A hover
+        // contour can change price and must wait for the next frame budget.
+        if (
+          !lod ||
+          (displayed && entry.isoShapes.has(displayed) && dominantRole(entry.target) !== 'hovered')
+        ) {
           updateObject(entry, entry.target, lod ? displayed : undefined);
         }
       }
@@ -740,45 +849,12 @@ export function createHighlights(
       return offset;
     },
     objectCost(id, detail, mode, index) {
-      // The pack's outline is opaque. Focus only adds dashes, never segments.
-      if (mode === 'plan') {
-        // Grid footprints have positive, integer sides.
-        return 4;
-      }
-      const entry = entries.get(id);
-      const shape = entry?.isoShapes.get(detail);
-      if (shape && shape.revision === entry!.contourRevision) {
-        const { piece } = shape;
-        return piece.page.slots.get(piece.row)!.length / SEGMENT_STRIDE;
-      }
-      const costs = estimates[detail];
-      let count = costs.get(id);
-      if (count === undefined) {
-        const revision = shapeRevision;
-        // The target may be a pending focus return or a selection in a
-        // deferred branch. Resolve its contour without touching the backend.
-        const registered = targets?.get(id);
-        const target = registered ?? targetFor(index, id)!;
-        checkActive();
-        if (target.kind === 'container') {
-          throw new Error('Expected an object highlight');
-        }
-        const object = placement(target);
-        const { silhouette } = world.resolve({
-          source: object.source,
-          attributes: object.attributes,
-          view: { mode: 'isometric' },
-          detail,
-        });
-        checkActive();
-        count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
-        if (revision === shapeRevision && registered === targets?.get(id)) {
-          costs.set(id, count);
-        }
-      }
-      return count;
+      return contourCost(id, mode === 'plan' ? 'plan' : detail, index);
     },
     appendLod(view, mode, visibleGround, layer, out, offset, remaining = Infinity) {
+      if (remaining <= 0) {
+        return offset;
+      }
       if (
         layer === 'debug' &&
         (!(debug.ports || debug.footprint || debug.origin) ||
@@ -786,7 +862,7 @@ export function createHighlights(
       ) {
         return offset;
       }
-      offset = visitLod(view, mode, visibleGround, layer, out, offset);
+      offset = visitLod(view, mode, visibleGround, layer, out, offset, remaining);
       if (dirty.size) {
         flush();
       }
@@ -803,6 +879,7 @@ export function createHighlights(
       targets?.clear();
       estimates.coarse.clear();
       estimates.full.clear();
+      speculative.clear();
       // Include pages already detached from an entry by an interrupted edit.
       for (const page of dirty) {
         if (page.revision > 0) {

@@ -1,17 +1,28 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
 import { produceGraph } from '../src/progressive/delivery.js';
-import { INSTANCE_STRIDE } from '../src/render/descriptors.js';
+import type { RenderChunk } from '../src/render/backend.js';
+import * as descriptors from '../src/render/descriptors.js';
 import { prepareGraphScene } from '../src/runtime/scene.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 
+function volumeRows(chunk: RenderChunk): number {
+  let count = 0;
+  for (const { geometry } of chunk.volumes ?? []) {
+    count += geometry.length / descriptors.INSTANCE_STRIDE;
+  }
+  return count;
+}
+
 it.each([
-  { boxes: 3, split: false, oversized: false },
-  { boxes: 256, split: true, oversized: false },
-  { boxes: 512, split: true, oversized: true },
-])('bounds uploads between yields with $boxes boxes per node', ({ boxes, split, oversized }) => {
+  { boxes: 3, nodes: 192, split: false },
+  { boxes: 256, nodes: 192, split: true },
+  { boxes: 512, nodes: 192, split: true },
+  { boxes: 5_120, nodes: 72, split: true },
+  { boxes: 24_577, nodes: 2, split: true },
+])('bounds preparation and uploads for $nodes × $boxes boxes', ({ boxes, nodes, split }) => {
   const pack = structuredClone(Prisms);
   Object.assign(pack.assemblies[0]!.variants[0]!.stages[0]!, {
     boxes: Array.from({ length: boxes }, (_, i) => ({
@@ -22,7 +33,7 @@ it.each([
   });
   const input = {
     containers: [{ id: 'root', parentId: null }],
-    nodes: Array.from({ length: 192 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+    nodes: Array.from({ length: nodes }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
     landmarks: [],
     edges: [],
   };
@@ -31,6 +42,8 @@ it.each([
   if (delivery?.phase !== 'complete') {
     throw new Error('Missing complete graph');
   }
+  const sizes = delivery.snapshot.chunks.map((chunk) => chunk.nodes.entityIndex.length);
+  expect(Math.max(...sizes)).toBeGreaterThanOrEqual(Math.min(nodes, 64));
 
   const installed = new Map<string, number>();
   let rows = 0;
@@ -43,36 +56,47 @@ it.each([
       expect(installed.size).toBeGreaterThan(before);
     },
     installSceneChunk(id, { source }) {
-      let count = 0;
-      for (const { geometry } of source.volumes ?? []) {
-        count += geometry.length / INSTANCE_STRIDE;
-      }
+      const count = volumeRows(source);
       installed.set(id, count);
       rows += count;
     },
     setChunk() {},
   });
 
-  let uploads = 0;
-  let foundOversized = false;
+  const checked = vi.spyOn(descriptors, 'validateChunk');
+  let prepared = 0;
+  const uploads: number[] = [];
   for (;;) {
     const before = installed.size;
     rows = 0;
     const step = steps.next();
+    const built = checked.mock.calls.reduce((sum, [chunk]) => sum + volumeRows(chunk), 0);
+    checked.mockClear();
+    // One indivisible object can exceed the limit. Preparation includes
+    // its coarse and plan rows, but those are uploaded separately.
+    expect(built).toBeLessThanOrEqual(Math.max(24_576, boxes + 2));
+    prepared += built;
     if (rows) {
-      uploads++;
+      uploads.push(rows);
     }
     if (rows > 24_576) {
       expect(installed.size - before).toBe(1);
-      foundOversized = true;
+      expect(rows).toBe(boxes);
     }
     if (step.done) {
+      checked.mockRestore();
       const detail = step.value.lod!.detail.flat();
       const total = detail.reduce((sum, page) => sum + installed.get(page.full)!, 0);
-      expect(total).toBe(input.nodes.length * boxes);
+      expect(total).toBe(nodes * boxes);
+      for (const page of detail) {
+        const count = installed.get(page.plan)!;
+        expect(installed.get(page.coarse)).toBe(count);
+        expect(installed.get(page.full)).toBe(count * boxes);
+      }
       break;
     }
   }
-  expect(uploads > 1).toBe(split);
-  expect(foundOversized).toBe(oversized);
+  expect(prepared).toBe(uploads.reduce((a, b) => a + b, 0));
+  expect(uploads.length > 1).toBe(split);
+  expect(uploads.filter((rows) => rows > 24_576)).toHaveLength(boxes > 24_576 ? nodes : 0);
 });

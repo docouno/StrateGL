@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import {
   createInteractionController,
   subscribeHighlightChanges,
@@ -6,7 +6,8 @@ import {
 import { getControllerTargetIndex } from '../src/interaction/target-index.js';
 import { layoutGraph, openSnapshot, packScene, type SceneSnapshot } from '../src/layout.js';
 import type { RenderOverlay } from '../src/render/backend.js';
-import { createHighlights } from '../src/runtime/highlights.js';
+import { createHighlights, type GroundContour } from '../src/runtime/highlights.js';
+import * as silhouette from '../src/runtime/silhouette.js';
 import type { CameraView } from '../src/viewport/camera.js';
 import { compileWorldPack, createViewportCamera, Prisms, type ViewMode } from '../src/index.js';
 import { sampleScene } from './scene-fixture.js';
@@ -153,6 +154,7 @@ function highlightFixture(snapshot: SceneSnapshot, lod = true) {
     ids: string[],
     layer: 'mandatory' | 'hover' | 'debug' = 'mandatory',
     remaining = Infinity,
+    ground: GroundContour[] = [],
   ) {
     const view = {
       targets: {
@@ -164,9 +166,9 @@ function highlightFixture(snapshot: SceneSnapshot, lod = true) {
       detailAt: (rank: number): 'full' | 'coarse' => (rank === 0 ? 'full' : 'coarse'),
     };
     const pages: string[] = [];
-    expect(highlights.appendLod(view, camera.mode, () => [], layer, pages, 0, remaining)).toEqual(
-      pages.length,
-    );
+    expect(
+      highlights.appendLod(view, camera.mode, () => ground, layer, pages, 0, remaining),
+    ).toEqual(pages.length);
     const lines = pages.flatMap((id) => overlays.get(id)!.polylines);
     const rows = lines.reduce((total, batch) => total + batch.segments.length / 15, 0);
     return { rows, pages, lines };
@@ -248,6 +250,111 @@ test.each([true, false])('drops diagnostics removed during a port read (LOD %s)'
   expect(overlays.size).toBe(0);
   highlights.dispose();
   expect(overlays.size).toBe(0);
+});
+
+function elevatedNode() {
+  const scene = sampleScene();
+  return packScene({
+    ...scene,
+    placements: [{ ...scene.placements[0]!, heightEnvelope: 0.5 }, scene.placements[1]!],
+  });
+}
+
+test('traces an outline only once from pricing to focus, including a pending return', () => {
+  const snapshot = elevatedNode();
+  const { cost, show, controller, highlights, writes } = highlightFixture(snapshot);
+  const trace = vi.spyOn(silhouette, 'traceSilhouette');
+  const full = cost('a', 'full');
+  expect(cost('a')).toBeLessThan(full);
+  expect(writes).toEqual([]);
+  controller.setFocus('a');
+  highlights.sync(controller.getHighlights());
+  const displayed = show(['a']);
+  expect(displayed.rows).toBe(full);
+  expect(displayed.lines[0]!.dash).toBeDefined();
+  expectContinuousPrefix('isometric', displayed.lines[0]!.segments);
+  expect(trace).toHaveBeenCalledTimes(2);
+  highlights.dispose();
+});
+
+test('defers hover without spending its budget on uploads or suppressing diagnostics', () => {
+  const snapshot = elevatedNode();
+  const { camera, cost, show, controller, highlights, writes } = highlightFixture(snapshot);
+  controller.clearSelection();
+  controller.setHover('a');
+  highlights.sync(controller.getHighlights());
+  const trace = vi.spyOn(silhouette, 'traceSilhouette');
+  expect(show(['a'], 'hover', 0).rows).toBe(0);
+  expect(trace).not.toHaveBeenCalled();
+  expect(show(['a'], 'hover', 4).rows).toBe(0);
+  const full = cost('a', 'full');
+  expect(show(['a'], 'hover', full - 1).rows).toBe(0);
+  camera.mode = 'plan';
+  expect(show(['a'], 'hover', 3).rows).toBe(0);
+  expect(writes).toEqual([]);
+  camera.mode = 'isometric';
+  highlights.setDebug({ footprint: true });
+  expect(show(['a'], 'debug', 4).rows).toBe(4);
+  expect(show(['a'], 'hover', full).rows).toBe(full);
+  expect(show(['a'], 'hover', full - 1).rows).toBe(0);
+  expect(trace).toHaveBeenCalledOnce();
+  highlights.dispose();
+});
+
+test('prices a clipped container hover before registering any of its chunks', () => {
+  const { show, controller, highlights, writes } = highlightFixture(packScene(sampleScene()));
+  controller.clearSelection();
+  controller.setHover('root');
+  highlights.sync(controller.getHighlights());
+  const ground = [0, 1].map((chunk) => ({
+    chunk,
+    origin: new Float64Array([chunk, 0]),
+    perimeter: new Float64Array(2 * 15),
+  }));
+  expect(show(['root'], 'hover', 3, ground).rows).toBe(0);
+  expect(writes).toEqual([]);
+  expect(show(['root'], 'hover', 4, ground).rows).toBe(4);
+  expect(writes).toHaveLength(2);
+  highlights.dispose();
+});
+
+test('reprices pending and resident hover contours after a stage change', () => {
+  const snapshot = elevatedNode();
+  const { cost, show, controller, highlights, writes } = highlightFixture(snapshot);
+  controller.clearSelection();
+  controller.setHover('a');
+  highlights.sync(controller.getHighlights());
+  const before = cost('a', 'full');
+  const handle = openSnapshot(snapshot);
+  handle.patchAttribute('a', 'metric', 0);
+  highlights.patch('a', 'full');
+  const after = cost('a', 'full');
+  expect(after).toBeLessThan(before);
+  expect(writes).toEqual([]);
+  expect(show(['a'], 'hover', after).rows).toBe(after);
+  writes.length = 0;
+  handle.patchAttribute('a', 'metric', 1);
+  highlights.patch('a', 'full');
+  expect(show(['a'], 'hover', after).rows).toBe(0);
+  expect(writes).toEqual([]);
+  expect(show(['a'], 'hover', before).rows).toBe(before);
+  expect(writes).toHaveLength(1);
+  highlights.dispose();
+});
+
+test('cancels a hover removed during pricing without leaving a page', () => {
+  const snapshot = elevatedNode();
+  const { show, controller, highlights, writes } = highlightFixture(snapshot);
+  controller.clearSelection();
+  controller.setHover('a');
+  highlights.sync(controller.getHighlights());
+  onFirstRead(snapshot.nodes[0]!, 'ports', () => {
+    controller.setHover(null);
+    highlights.sync(controller.getHighlights());
+  });
+  expect(show(['a'], 'hover', 32).rows).toBe(0);
+  expect(writes).toEqual([]);
+  highlights.dispose();
 });
 
 test('prices pending and resident object outlines at their displayed detail without staging hidden IDs', () => {

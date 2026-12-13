@@ -449,12 +449,12 @@ export function createLodFrame(
   }
 
   const prices = {
-    cost(part: number, level: number, wide: boolean) {
+    cost(part: number, level: number, wide: boolean, limit = budget) {
       const margin = wide ? band : 0;
       const body = visit(part, level, margin);
       // Full is optional. The minimum summary still needs an exact price
       // even when it exceeds the budget, for requiredInstances.
-      if (!wide && level === FULL && body > budget) {
+      if (!wide && level === FULL && body > limit) {
         return body;
       }
       return body + selectedCost(part, level, margin);
@@ -492,7 +492,7 @@ export function createLodFrame(
     }
     let count = 0;
     for (const i of cut.active) {
-      count += prices.cost(i, cut.level[i]!, false);
+      count += prices.cost(i, cut.level[i]!, false, budget - count);
       if (count > budget) {
         return count;
       }

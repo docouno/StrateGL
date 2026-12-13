@@ -361,6 +361,42 @@ it('prices focus with the entire trial, including the minimum, and retries after
   expect(supported.deferredExpansions).toBe(0);
 });
 
+it('retries a Full page that only fits after a neighbor becomes cheaper', () => {
+  const { select, part } = neighbors();
+  const camera = view('plan', 12, 22, 14);
+  const left = part('L');
+  const right = part('R');
+  const accepted: number[] = [];
+  const limits: (number | undefined)[] = [];
+  const prices: Prices = {
+    cost(i, level, wide, limit) {
+      if (i === 0) {
+        return 10;
+      }
+      if (i === right) {
+        return level === SUMMARY ? 30 : 10;
+      }
+      if (level === FULL && !wide) {
+        limits.push(limit);
+        // The body alone can rule out the first attempt.
+        if (limit !== undefined && limit < 70) {
+          return 70;
+        }
+      }
+      return level === FULL ? 80 : 20;
+    },
+    accept(i) {
+      accepted.push(i);
+    },
+  };
+  const result = select(camera, 100, { id: 'L0', revision: 1 }, prices);
+  expect(limits).toEqual([60, 80]);
+  expect(accepted).toEqual([0, 0, left, right, left, right]);
+  expect(result.level[left]).toBe(FULL);
+  expect(result.cost).toBe(100);
+  expect(result.deferredExpansions).toBe(0);
+});
+
 it('retries deferred detail when only the cost of incoming pages drops', () => {
   const { select, part } = neighbors();
   const camera = view('plan', 4, 23, 13.5);

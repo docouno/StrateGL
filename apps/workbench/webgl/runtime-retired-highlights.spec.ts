@@ -114,3 +114,64 @@ for (const viewMode of ['plan', 'isometric'] as const) {
     expect(new Set(retained).size).toBe(1);
   });
 }
+
+test('keeps the latest debug flags through nested scene and flag changes', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  const handle = await page.evaluateHandle(() => {
+    const { layout, mount, step } = window.runtimeLab;
+    const scene = () =>
+      layout.packScene(
+        layout.layoutGraph({
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'peak', containerId: 'root' }],
+          landmarks: [],
+          edges: [],
+        }).scene,
+      );
+    const engine = mount({ viewMode: 'plan', scene: scene() });
+    return (op: 'replace' | 'disable') => {
+      const flags = { ports: true, origin: true, footprint: true };
+      const current = scene();
+      const node = current.nodes[0]!;
+      const ports = node.ports;
+      let armed = false;
+      Object.defineProperty(node, 'ports', {
+        get() {
+          if (armed) {
+            armed = false;
+            if (op === 'replace') {
+              engine.setScene(scene());
+            } else {
+              engine.setDebug({});
+            }
+          }
+          return ports;
+        },
+      });
+      const draw = () => {
+        step();
+        return engine.getStats().submittedInstances;
+      };
+      engine.setDebug({});
+      engine.setScene(current);
+      engine.interaction.select('peak');
+      const plain = draw();
+      armed = true;
+      engine.setDebug(flags);
+      const immediate = draw();
+      engine.setScene(scene());
+      const replacement = draw();
+      engine.setDebug(flags);
+      return { armed, plain, immediate, replacement, debug: draw() };
+    };
+  });
+  await startFrames(page);
+  for (const op of ['replace', 'disable'] as const) {
+    const result = await handle.evaluate((run, op) => run(op), op);
+    expect.soft(result.armed).toBe(false);
+    expect.soft(result.debug).toBeGreaterThan(result.plain);
+    const expected = op === 'replace' ? result.debug : result.plain;
+    expect.soft(result.immediate).toBe(expected);
+    expect.soft(result.replacement).toBe(expected);
+  }
+});

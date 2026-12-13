@@ -159,6 +159,32 @@ it.each(['applyHoverHit', 'applyClickHit'] as const)(
   },
 );
 
+it.each(['setHover', 'sync'] as const)(
+  'keeps a newer %s from a hit getter even when it confirms the current hover',
+  (command) => {
+    const onHoverChange = vi.fn();
+    const controller = createInteractionController({
+      snapshot: packScene(sampleScene()),
+      ...(command === 'sync' ? { hover: 'b' } : { defaultHover: 'b' }),
+      onHoverChange,
+    });
+    const hit = hitFor(controller, 'a');
+    Object.defineProperty(hit, 'worldPoint', {
+      get() {
+        if (command === 'sync') {
+          controller.sync({ hover: 'b' });
+        } else {
+          controller.setHover('b');
+        }
+        return worldPoint;
+      },
+    });
+    controller.applyHoverHit(hit);
+    expect(controller.hoveredId).toBe('b');
+    expect(onHoverChange).not.toHaveBeenCalled();
+  },
+);
+
 it.each(['selection', 'bounds'])(
   'rejects a stale sync if reading %s replaces the scene',
   (field) => {

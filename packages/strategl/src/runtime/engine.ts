@@ -382,6 +382,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       ? null
       : prepareScene(snapshot, world, 'scene:0', options.containerAccents, options.lod);
   let opening: Opening | undefined;
+  let waitingUploads: Partial<Record<GraphDelivery['phase'], () => void>> | undefined;
   let graphNotification: (() => void) | undefined;
   let pending:
     | {
@@ -501,7 +502,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function notifyState(state: RenderBackendState): void {
-    if (state !== 'ready') {
+    if (state === 'ready') {
+      // These only post tasks. Each task checks readiness again before uploading.
+      const uploads = waitingUploads;
+      waitingUploads = undefined;
+      uploads?.overview?.();
+      uploads?.complete?.();
+    } else {
       discardPresentation();
       stopFrames();
     }
@@ -1073,6 +1080,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     attachment!.canvas.style.visibility = 'hidden';
     const revision = ++generation;
     graphNotification = undefined;
+    waitingUploads = undefined;
     discardPresentation();
     stopFrames();
     input?.reset(true);
@@ -1137,6 +1145,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       },
       discard: () => {
         if (opening === job) {
+          waitingUploads = undefined;
           dropPending();
         }
       },
@@ -1169,8 +1178,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const { signal } = job.work;
     const fail = (error: unknown) =>
       job.fail(errorMessage(error, 'Graph preparation failed', signal));
+    // Prepare descriptors concurrently with shader compilation. Registering
+    // them early would make backend startup replay every page in one task.
+    const wait = (resume: () => void) => {
+      (waitingUploads ??= {})[delivery.phase] = resume;
+    };
     runSteps(
-      prepareGraphScene(delivery, attachment!.world, 'scene:' + id, accents, lod, renderer),
+      prepareGraphScene(delivery, attachment!.world, 'scene:' + id, accents, lod, renderer, () => {
+        const { state } = renderer;
+        return state === 'pending' ||
+          state === 'lost' ||
+          (state === 'ready' && renderer.contextLost)
+          ? wait
+          : undefined;
+      }),
       (binding) => {
         // A tiny final delivery may overtake an overview that is still uploading.
         if (opening !== job || signal.aborted || pending?.result || scene?.snapshot) {
@@ -1323,6 +1344,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     opening = undefined;
     onGraphState = undefined;
     graphNotification = undefined;
+    waitingUploads = undefined;
     pending = undefined;
     pressed = undefined;
     loop.dispose();
@@ -1636,13 +1658,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const next = copyDebugFlags(flags);
       active();
       mutate(() => {
+        // Reading ports can install a new scene or change the flags again.
+        debug = next;
         highlights?.setDebug(next);
-        if (disposed) {
+        if (disposed || debug !== next) {
           return;
         }
         pending?.highlights.setDebug(next);
         previews!.setDebug(next);
-        debug = next;
         invalidate();
       });
     },

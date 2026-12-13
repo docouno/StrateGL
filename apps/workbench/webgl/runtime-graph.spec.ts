@@ -381,6 +381,90 @@ test('reuses a verified private copy and rejects stale or damaged caches before 
   });
 });
 
+test('keeps graph uploads sliced after delayed shader compilation', async ({ page }) => {
+  await runtimePage(page);
+  const result = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    lab.faults.holdPrograms = true;
+    const worldPack = structuredClone(lab.api.Prisms);
+    Object.assign(worldPack.assemblies[0]!.variants[0]!.stages[0]!, {
+      boxes: Array.from({ length: 256 }, (_, i) => ({
+        min: [0, 0, i / 256],
+        max: [1, 1, (i + 1) / 256],
+        material: 'accent',
+      })),
+    });
+    // Let CPU preparation finish in one slice. Each subsequent GPU upload
+    // costs more than the slice budget, regardless of the machine speed.
+    performance.now = () => lab.trace.writes.length * 6;
+    let atStartup = -1;
+    let pages = 0;
+    let tasks = 0;
+    const done = new Promise<void>((resolve, reject) => {
+      lab.mount({
+        viewMode: 'plan',
+        worldPack,
+        lod: { maxInstances: 4096 },
+        graph: {
+          version: { source: 'db', view: 'all', data: 'v1', access: 'private', layout: 'grid' },
+          input: {
+            containers: [{ id: 'root', parentId: null }],
+            nodes: Array.from({ length: 384 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+            landmarks: [],
+            edges: [],
+          },
+          workerFactory() {
+            const worker = new Worker('/layout-worker.mjs', { type: 'module' });
+            const terminate = worker.terminate.bind(worker);
+            worker.terminate = () => {
+              terminate();
+              lab.ticks(3).then(() => {
+                lab.faults.holdPrograms = false;
+              }, reject);
+            };
+            return worker;
+          },
+        },
+        onStateChange(state) {
+          if (state === 'ready') {
+            atStartup = pages;
+          }
+        },
+        onGraphState(event) {
+          if (event.stage === 'ready') {
+            resolve();
+          } else if (event.stage === 'failed') {
+            reject(new Error(event.reason));
+          }
+        },
+      });
+    });
+    let uploading = false;
+    Object.defineProperty(lab.gl, 'bufferData', {
+      value: new Proxy(lab.gl.bufferData.bind(lab.gl), {
+        apply(target, receiver, args: unknown[]) {
+          Reflect.apply(target, receiver, args);
+          if (lab.trace.writes.at(-1)!.bytes > 256 * 1024) {
+            pages++;
+            if (!uploading) {
+              uploading = true;
+              tasks++;
+              queueMicrotask(() => {
+                uploading = false;
+              });
+            }
+          }
+        },
+      }),
+    });
+    await done;
+    return { atStartup, pages, tasks };
+  });
+  expect(result.atStartup).toBe(0);
+  expect(result.pages).toBeGreaterThan(2);
+  expect(result.tasks).toBeGreaterThan(2);
+});
+
 test('revocation beats context replay and release of the original worker response', async ({
   page,
 }) => {

@@ -1,4 +1,8 @@
-import { dispatchInput, type InteractionController } from '../interaction/controller.js';
+import {
+  dispatchInput,
+  getHoverInput,
+  type InteractionController,
+} from '../interaction/controller.js';
 import type { PickResult } from '../interaction/pick.js';
 import { getControllerTargetIndex, isResident } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
@@ -82,7 +86,7 @@ export function attachRuntimeInput(
   let pointerKnown = false;
   let pointerX = 0;
   let pointerY = 0;
-  let hoverDeferred = false;
+  const hover = getHoverInput(controller);
   let proposed: string | null | undefined;
 
   function surfaceOwnsPoint(x: number, y: number): boolean {
@@ -147,8 +151,12 @@ export function attachRuntimeInput(
   function publishHover(hit: PickResult | null): void {
     const id = targetId(hit);
     if (!needsHover(id)) {
+      hover.pending = false;
       return;
     }
+    // Keep an explicit exit pending until recordHover confirms publication.
+    // The controller can abandon a speculative patch while reading bounds.
+    hover.pending = true;
     dispatchInput(controller, (input) => {
       if (hit === null) {
         input.setHover(null, 'pointer');
@@ -162,24 +170,25 @@ export function attachRuntimeInput(
     if (disposed || !pointerKnown || !options.view()) {
       return;
     }
-    hoverDeferred = false;
+    const intent = hover.revision;
+    hover.pending = true;
     if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect())) {
       publishHover(null);
-    } else if (options.canPick()) {
-      const owner = generation;
-      const hit = options.resolve(local.x, local.y, needsHover);
-      if (owner !== generation) {
-        return;
-      }
-      if (!options.canResolve()) {
-        hoverDeferred = true;
-      } else if (hit) {
-        publishHover(hit);
-      }
+      return;
+    }
+    if (!options.canPick()) {
+      // Keep the last proposal so a transient resize stays silent.
+      return;
+    }
+    const owner = generation;
+    const hit = options.resolve(local.x, local.y, needsHover);
+    if (owner !== generation || intent !== hover.revision || !options.canResolve()) {
+      return;
+    }
+    if (hit) {
+      publishHover(hit);
     } else {
-      // The surface can return to its original size before the next frame.
-      // Keep the last proposal so a stable controlled hit stays silent.
-      hoverDeferred = true;
+      hover.pending = false;
     }
   }
 
@@ -193,7 +202,7 @@ export function attachRuntimeInput(
     pointerKnown = known;
     pointerX = x;
     pointerY = y;
-    hoverDeferred = true;
+    hover.pending = true;
   }
 
   function startTap(x: number, y: number): Press | null | undefined {
@@ -306,6 +315,7 @@ export function attachRuntimeInput(
       drain();
     },
     hover(x, y, accepted) {
+      hover.revision++;
       if (!options.view()) {
         deferHover(accepted, x, y);
         return;
@@ -316,17 +326,16 @@ export function attachRuntimeInput(
       if (accepted) {
         refreshHover();
       } else {
-        hoverDeferred = false;
         publishHover(null);
       }
     },
     clearHover() {
+      hover.revision++;
       if (!options.view()) {
         deferHover(false);
         return;
       }
       pointerKnown = false;
-      hoverDeferred = false;
       publishHover(null);
     },
   });
@@ -336,16 +345,17 @@ export function attachRuntimeInput(
       return navigation.trackingPress || taps.length > 0;
     },
     get hoverPending() {
-      return hoverDeferred || (pointerKnown && proposed === undefined);
+      return hover.pending || (pointerKnown && proposed === undefined);
     },
     recordHover(id) {
       // Frames, native events and callbacks share the last proposal.
       // Undefined requests a fresh hit on the next pointer check.
       proposed = id;
+      hover.pending = false;
     },
     prepareHover(candidate, detail, visibilityChanged) {
       if (!pointerKnown) {
-        return hoverDeferred ? null : undefined;
+        return hover.pending ? null : undefined;
       }
       if (!allowsPoint(pointerX, pointerY, surface.getBoundingClientRect(), candidate)) {
         return visibilityChanged || needsHover(null) ? null : undefined;
@@ -358,7 +368,7 @@ export function attachRuntimeInput(
       return owner === generation && hit ? hit : undefined;
     },
     commit(): void {
-      hoverDeferred = false;
+      hover.pending = false;
       navigation.recheck();
       if (taps.length) {
         const rect = surface.getBoundingClientRect();
@@ -385,9 +395,10 @@ export function attachRuntimeInput(
     },
     reset(clearPointer = false) {
       generation++;
+      hover.revision++;
       if (clearPointer) {
         pointerKnown = false;
-        hoverDeferred = false;
+        hover.pending = false;
       }
       taps.length = 0;
       proposed = undefined;

@@ -1,6 +1,9 @@
+/** Suspend between slices until the producer can make progress again. */
+export type WaitForStep = (resume: () => void) => void;
+
 /** Schedule real browser tasks. Keep cancellation synchronous even between slices. */
 export function runSteps<T>(
-  steps: Generator<void, T>,
+  steps: Generator<void | WaitForStep, T>,
   success: (value: T) => void,
   failure: (error: unknown) => void,
   signal: AbortSignal,
@@ -14,7 +17,7 @@ export function runSteps<T>(
     stop();
     if (!executing) {
       // The cancelled return value is ignored. Unwind any acquired resources.
-      const current: Generator<void, unknown> = steps;
+      const current: Generator<void | WaitForStep, unknown> = steps;
       current.return(undefined);
     }
   }
@@ -32,7 +35,7 @@ export function runSteps<T>(
       if (signal.aborted) {
         return;
       }
-      let result: IteratorResult<void, T>;
+      let result: IteratorResult<void | WaitForStep, T>;
       try {
         executing = true;
         result = steps.next();
@@ -52,6 +55,10 @@ export function runSteps<T>(
       if (result.done) {
         stop();
         success(result.value);
+        return;
+      }
+      if (result.value) {
+        result.value(() => this.postMessage(null));
         return;
       }
     } while (performance.now() < until);

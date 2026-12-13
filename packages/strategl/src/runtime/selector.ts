@@ -6,8 +6,8 @@ import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { contains, intersects, reserveMargin, visibleContent, visibleRank } from './visibility.js';
 
 export interface Prices {
-  /** Local pages and selected outlines. The wider query includes the visible pages. */
-  cost(region: number, level: number, band: boolean): number;
+  /** Local pages and selected outlines. Above the limit a lower bound suffices. */
+  cost(region: number, level: number, band: boolean, limit?: number): number;
   /** One extra outline for the projected focus, unless already selected. */
   focusCost?(
     level: Uint8Array,
@@ -327,8 +327,7 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
       return inView(i, margin);
     }
 
-    // Only the focus outline can depend on the rest of the candidate. Keep
-    // both local price deltas across retries, including incoming neighbors.
+    // Keep both exact price deltas across retries, including incoming neighbors.
     function offer(i: number): void {
       const part = regions[i]!;
       const full = level[i] === COARSE;
@@ -345,16 +344,17 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
       queue.priority[i] = focused ? 0 : retained || Infinity;
       queue.measure[i] = pitch;
       queue.proximity[i] = distance(camera, part);
+      if (full) {
+        // Until the leaf fits, keep a lower bound and leave its reserve unpriced.
+        delta[i] = -localCost[i]!;
+        extra[i] = NaN;
+        queue.push(i);
+        return;
+      }
       const next = replacement(part, level[i]!);
       const old = localCost[i]!;
       const wide = bandCost[i]!;
       localCost[i] = prices.cost(i, next, false);
-      // No discount elsewhere can make an oversized Full page fit.
-      // Skip the reserve pass, projected focus and retries for this leaf.
-      if (full && localCost[i] > budget) {
-        result.deferredExpansions++;
-        return;
-      }
       bandCost[i] = prices.cost(i, next, true);
       let change = localCost[i] - old;
       let withBand = bandCost[i] - wide;
@@ -407,6 +407,22 @@ export function createSelector(index: TargetIndex, model: SummaryHierarchy): Sel
     for (let i = queue.pop(); i >= 0; i = queue.pop()) {
       const region = regions[i]!;
       const prior = level[i]!;
+      if (Number.isNaN(extra[i])) {
+        // The current leaf and the projected focus may both be replaced.
+        const available = budget - cost + outline + localCost[i]!;
+        const minimum = localCost[i]! + delta[i]!;
+        const price = minimum > available ? minimum : prices.cost(i, FULL, false, available);
+        delta[i] = price - localCost[i]!;
+        if (price > available) {
+          if (price > budget) {
+            result.deferredExpansions++;
+          } else {
+            deferred[rejected++] = i;
+          }
+          continue;
+        }
+        extra[i] = prices.cost(i, FULL, true) - bandCost[i]! - delta[i]!;
+      }
       const start = active.length;
       level[i] = replacement(region, prior);
       for (const j of region.children) {

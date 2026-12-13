@@ -624,6 +624,102 @@ test('never assigns a press to a new tower while the shown silhouette is unavail
 });
 
 for (const path of ['direct', 'LOD']) {
+  for (const nested of ['focus', 'blur', 'move'] as const) {
+    test(`preserves the latest ${path} hover across a nested ${nested}`, async ({ page }) => {
+      await runtimePage(page, { manual: true });
+      const errors: string[] = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      const probe = await page.evaluateHandle(
+        ({ path, nested }) => {
+          const { layout, mount } = window.runtimeLab;
+          const scene = layout.packScene(
+            layout.layoutGraph({
+              containers: [{ id: 'owner', parentId: null }],
+              nodes: [{ id: 'tower', containerId: 'owner' }],
+              landmarks: [],
+              edges: [],
+            }).scene,
+          );
+          const changes: (string | null)[] = [];
+          const engine = mount({
+            scene,
+            ...(path === 'LOD' && { lod: { maxInstances: 4096 } }),
+            viewMode: 'plan',
+            interaction: { onHoverChange: (event) => changes.push(event.next?.id ?? null) },
+          });
+          engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 60 }, 0);
+          const surface = window.runtimeLab.canvas.parentElement!;
+          const fragment = scene.fragments[0]!;
+          let fired = false;
+          function arm() {
+            surface.focus();
+            // A leave rebuilds the selected owner's bounds. A move onto
+            // the tower reads the container ID while validating the hit.
+            const field = nested === 'focus' ? 'u' : 'logicalContainerId';
+            const value = fragment[field];
+            Object.defineProperty(fragment, field, {
+              get() {
+                if (!fired) {
+                  fired = true;
+                  if (nested === 'focus') {
+                    engine.interaction.setFocus('tower');
+                  } else if (nested === 'blur') {
+                    surface.blur();
+                  } else {
+                    surface.dispatchEvent(
+                      new PointerEvent('pointermove', {
+                        pointerType: 'mouse',
+                        clientX: 1,
+                        clientY: 1,
+                      }),
+                    );
+                  }
+                }
+                return value;
+              },
+            });
+          }
+          return { arm, changes, fired: () => fired };
+        },
+        { path, nested },
+      );
+      await startFrames(page);
+      const leave = nested === 'focus';
+      if (leave) {
+        const { x, y } = await page.evaluate(() =>
+          window.runtimeLab.engine.project(0.4, 0.4, 0, { x: 0, y: 0 }),
+        );
+        await page.mouse.click(x, y);
+        expect(await selection(page)).toEqual(['owner']);
+      } else {
+        await page.mouse.move(1, 1);
+      }
+      expect(await hover(page)).toBe(leave ? 'owner' : null);
+      await probe.evaluate(({ arm }) => {
+        window.runtimeLab.step();
+        arm();
+      });
+      const { x, y } = leave ? { x: 720, y: 460 } : await nodePoint(page);
+      await page.mouse.move(x, y);
+      const result = await probe.evaluate(({ fired, changes }) => {
+        const { engine, step } = window.runtimeLab;
+        step();
+        engine.panBy(1, 1);
+        engine.interaction.clearSelection();
+        const { idle } = step();
+        return { fired: fired(), changes, focus: engine.interaction.focusedId, idle };
+      });
+      expect(errors).toEqual([]);
+      expect(result).toEqual({
+        fired: true,
+        changes: leave ? ['owner', null] : [],
+        focus: leave ? 'tower' : null,
+        idle: true,
+      });
+      expect(await hover(page)).toBeNull();
+    });
+  }
+
   for (const phase of ['hover', 'press', 'release check', 'release hit']) {
     test(`rechecks a shape edit during a ${path} ${phase} pick`, async ({ page }) => {
       await runtimePage(page, { manual: true });

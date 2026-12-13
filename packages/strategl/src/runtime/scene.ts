@@ -13,6 +13,7 @@ import { buildOverviewIndex } from '../layout/overview-index.js';
 import { drain } from '../layout/steps.js';
 import { buildSummaries, type SummaryHierarchy, type SummaryPeak } from '../layout/summary.js';
 import type { GraphDelivery } from '../progressive/delivery.js';
+import type { WaitForStep } from '../progressive/steps.js';
 import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
@@ -43,6 +44,7 @@ import {
   assemblyRequest,
   groupRegionRows,
   PORTS_PER_PAGE,
+  VOLUME_ROWS_PER_BATCH,
   prepareRows,
   type PlanRun,
   SCENE_BOX,
@@ -65,7 +67,6 @@ import {
 const SHOW_VOLUME = 1;
 const SHOW_DECOR = 2;
 const OVERLAY_SEGMENTS_PER_BATCH = 8_192;
-const VOLUME_ROWS_PER_BATCH = 24_576;
 
 function sceneBounds(snapshot: SceneSnapshot): Bounds | null {
   let minU = Infinity;
@@ -170,14 +171,15 @@ type CandidateBackend = Pick<
 /** The producer owns every registration until the final yield. Closing
  * the iterator during upload rolls back this namespace, including the
  * page whose registration may have failed halfway through. */
-export function* prepareGraphScene(
+export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   delivery: GraphDelivery,
   world: CompiledWorldPack,
   namespace: string,
   containerAccents: ReadonlyMap<string, string> | undefined,
   lod: { readonly maxInstances: number },
   backend: CandidateBackend,
-): Generator<void, SceneBinding> {
+  beforeBatch?: () => Wait | undefined,
+): Generator<void | Wait, SceneBinding> {
   const registrations: Registrations = new Map();
   const binding = yield* bind(delivery, world, namespace, containerAccents, lod, registrations);
   const pages = registrations.entries();
@@ -186,6 +188,11 @@ export function* prepareGraphScene(
   let count = 0;
   try {
     while (!next.done) {
+      const wait = beforeBatch?.();
+      if (wait) {
+        yield wait;
+        continue;
+      }
       backend.batchSceneChunks(() => {
         let remainingSegments = OVERLAY_SEGMENTS_PER_BATCH;
         let remainingRows = VOLUME_ROWS_PER_BATCH;
@@ -428,7 +435,7 @@ function* bind(
     const resolved = rows?.[chunkIndex] ?? resolveRows(chunk);
     const keys = conflicts?.get(chunkIndex);
     const ordinals = groupRegionRows(resolved, model?.regionByRank, keys);
-    const pages = prepareInstances(
+    const pages = yield* prepareInstances(
       ordinals ? Array.from(ordinals, (i) => resolved[i]!) : resolved,
       chunk,
       world.atlas.materials[0]!.id,

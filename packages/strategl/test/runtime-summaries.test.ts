@@ -500,41 +500,62 @@ it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit f
   expect(uploads).toBe(0);
 });
 
-it.each(['selected', 'focused'] as const)(
-  'skips a %s Full contour if the object alone would exceed the frame limit',
-  (role) => {
-    const { snapshot, binding } = prepare(placed([[11, 11, 1, 1]]), true);
-    const camera = createViewportCamera({ ...whole, mode: 'isometric', zoom: 24 });
-    const highlights = createHighlights(
-      { setChunk() {}, setOverlay() {} },
-      snapshot,
-      world,
-      'highlight',
-      {},
-      true,
-    );
-    const price = vi.spyOn(highlights, 'objectCost');
-    const pages = binding.lod!;
-    const full = pages.detail[pages.summary.overview.model.root]![0]!.full;
-    const frame = createLodFrame(
-      { ...pages, budget: 64 },
-      buildTargetIndex(snapshot),
-      { instanceCount: (id) => (id === full ? 256 : 1), state: 'ready', contextLost: false },
-      { camera, widthPx: 1280, heightPx: 720, background: [0, 0, 0, 1], chunks: [] },
-      camera,
-      highlights,
-      {
-        intent: { id: '0', revision: 1 },
-        focusOrigin: role === 'focused' ? '0' : null,
-        selected: new Set(role === 'selected' ? ['0'] : []),
-      },
-    );
-    expect(frame.prepare(0, 0, true).detailAt(0)).toBe('coarse');
-    expect(frame.selection.deferredExpansions).toBe(1);
-    expect(price.mock.calls.map(([, detail]) => detail)).toContain('coarse');
-    expect(price.mock.calls.map(([, detail]) => detail)).not.toContain('full');
-  },
-);
+it.each([
+  ['selected', false],
+  ['focused', false],
+  ['selected', true],
+  ['focused', true],
+] as const)('skips an unaffordable %s Full contour (nested: %s)', (role, nested) => {
+  const scene = nested
+    ? layoutGraph({
+        containers: [
+          { id: 'R', parentId: null },
+          { id: 'S', parentId: 'R' },
+        ],
+        nodes: [{ id: '0', containerId: 'S' }],
+        landmarks: [],
+        edges: [],
+      }).scene
+    : placed([[11, 11, 1, 1]]);
+  const { snapshot, binding } = prepare(scene, true);
+  const camera = createViewportCamera({ ...whole, mode: 'isometric', zoom: 24 });
+  const highlights = createHighlights(
+    { setChunk() {}, setOverlay() {} },
+    snapshot,
+    world,
+    'highlight',
+    {},
+    true,
+  );
+  const price = vi.spyOn(highlights, 'objectCost');
+  const pages = binding.lod!;
+  const root = pages.summary.overview.model.root;
+  const full = pages.detail.flat()[0]!.full;
+  const ground = pages.ground[root]![0]!.id;
+  function instanceCount(id: string) {
+    if (id === full) {
+      return nested ? 52 : 256;
+    }
+    return id === ground ? 16 : 1;
+  }
+  const frame = createLodFrame(
+    { ...pages, budget: 64 },
+    buildTargetIndex(snapshot),
+    { instanceCount, state: 'ready', contextLost: false },
+    { camera, widthPx: 1280, heightPx: 720, background: [0, 0, 0, 1], chunks: [] },
+    camera,
+    highlights,
+    {
+      intent: { id: '0', revision: 1 },
+      focusOrigin: role === 'focused' ? '0' : null,
+      selected: new Set(role === 'selected' ? ['0'] : []),
+    },
+  );
+  expect(frame.prepare(0, 0, true).detailAt(0)).toBe('coarse');
+  expect(frame.selection.deferredExpansions).toBe(1);
+  expect(price.mock.calls.map(([, detail]) => detail)).toContain('coarse');
+  expect(price.mock.calls.map(([, detail]) => detail)).not.toContain('full');
+});
 
 it('retains the top of a mean-height block when its low source chunk and ground are outside the frustum', () => {
   const { frame, patch, snapshot } = prepare(

@@ -188,14 +188,23 @@ type InputCommands = Pick<
   | 'setHover'
   | 'setFocus'
 >;
+interface HoverInput {
+  revision: number;
+  pending: boolean;
+}
 interface ControllerObservers {
   readonly input: InputCommands;
+  readonly hover: HoverInput;
   readonly highlights: Set<HighlightListener>;
   readonly accessibility: Set<AccessibilityListener>;
   hasPresentation(): boolean;
   awaitingFocus(): boolean;
 }
 const observers = /* @__PURE__ */ new WeakMap<InteractionController, ControllerObservers>();
+
+export function getHoverInput(controller: InteractionController): HoverInput {
+  return observers.get(controller)!.hover;
+}
 
 export function subscribeHighlightChanges(
   controller: InteractionController,
@@ -461,8 +470,14 @@ export function createInteractionControllerWithLifetime(
   // A nested command can supersede a speculative change without replacing
   // the installation. Events committed on this installation stay queued.
   let revision = 0;
-  function isCurrent(owner: number, before = revision): boolean {
-    return isLive() && owner === generation && before === revision;
+  // A move or blur can supersede a hit without changing any ID. Count it
+  // in hover and frame reads, independently of selection and focus commands.
+  const hoverInput = { revision: 0, pending: false };
+  function readRevision(includeHover = true): number {
+    return includeHover ? revision + hoverInput.revision : revision;
+  }
+  function isCurrent(owner: number, before?: number): boolean {
+    return isLive() && owner === generation && (before === undefined || before === readRevision());
   }
 
   function assertCurrent(owner: number, native = false): void {
@@ -696,16 +711,18 @@ export function createInteractionControllerWithLifetime(
       frame,
       native,
       refreshHover,
+      checkingHover = false,
     }: {
       nextSelectionSet?: Set<string> | undefined;
       knownDelta?: SelectionDelta | undefined;
       frame?: PreparedInteraction;
       native?: boolean;
       refreshHover?: boolean;
+      checkingHover?: boolean;
     } = {},
   ): boolean {
     const owner = generation;
-    const before = revision;
+    const before = readRevision(checkingHover);
     const sceneChanged = nextIndex !== index;
     const selectionChanged = knownDelta !== undefined || !sameArray(selection, nextSelection);
     const hoverChanged = hoveredId !== nextHover;
@@ -764,17 +781,17 @@ export function createInteractionControllerWithLifetime(
 
     // Explicit snapshots may run host getters while resolving bounds or targets.
     assertCurrent(owner, native);
-    if (before !== revision) {
+    if (before !== readRevision(checkingHover)) {
       return false;
     }
     const nextHoveredTarget = frame ? frame.hoverTarget : hoverTargetFor(nextIndex, nextHover);
     assertCurrent(owner, native);
-    if (before !== revision) {
+    if (before !== readRevision(checkingHover)) {
       return false;
     }
     const nextFocusedTarget = frame ? frame.focusTarget : focusTargetFor(nextIndex, nextFocus);
     assertCurrent(owner, native);
-    if (before !== revision) {
+    if (before !== readRevision(checkingHover)) {
       return false;
     }
     check(
@@ -920,25 +937,38 @@ export function createInteractionControllerWithLifetime(
     hit: PickResult | null,
     source: InteractionSource,
   ): void {
-    const before = revision;
+    const before = readRevision();
+    const intent = hoverInput.revision;
     const previousId = hoveredId;
     const previous = hoveredTarget;
     const changed = nextId !== previousId;
     const suppressed = !changed && nextId !== displayedHover;
     const refreshHover = suppressed && hit !== null;
     let next: InteractionTarget | null = null;
+    let applied = true;
     if (changed && hoverControlled && onHoverChange) {
       next = currentTarget(nextId, native);
-      if (before !== revision) {
-        return;
-      }
+      applied = before === readRevision();
     } else if ((changed && !hoverControlled) || refreshHover) {
-      if (!commit(index, selection, nextId, focusedId, { refreshHover, native })) {
-        return;
-      }
+      applied = commit(index, selection, nextId, focusedId, {
+        refreshHover,
+        native,
+        checkingHover: true,
+      });
       next = hoveredTarget;
     }
-    if (pendingHoverProposal || replacesHoverProposal(source)) {
+    if (!applied) {
+      // Reconcile an interrupted pointer change against the next frame,
+      // even if the nested command did not alter a visible highlight.
+      if (native && intent === hoverInput.revision) {
+        invalidate?.();
+      }
+      return;
+    }
+    if (!native) {
+      hoverInput.revision++;
+    }
+    if (hoverInput.pending || pendingHoverProposal || replacesHoverProposal(source)) {
       // A host override during focus publication also supersedes the
       // pointer hit queued by that frame.
       pendingHoverProposal = undefined;
@@ -1024,7 +1054,7 @@ export function createInteractionControllerWithLifetime(
   // until the renderer accepts the frame. The next prepare supersedes a failed draw.
   const presentation: InteractionPresentation = {
     get revision() {
-      return revision;
+      return readRevision();
     },
     get intent() {
       return intent;
@@ -1126,7 +1156,7 @@ export function createInteractionControllerWithLifetime(
       }
 
       const owner = generation;
-      const before = revision;
+      const before = readRevision();
       const next = staged?.index ?? index;
       const currentHover = staged ? staged.hover : hoveredId;
       const currentDisplay = staged ? staged.displayedHover : displayedHover;
@@ -1186,7 +1216,7 @@ export function createInteractionControllerWithLifetime(
         return null;
       }
       prepared = {
-        revision,
+        revision: before,
         view,
         focus,
         restore,
@@ -1204,7 +1234,7 @@ export function createInteractionControllerWithLifetime(
     },
     commit() {
       const frame = prepared;
-      if (!frame || frame.revision !== revision) {
+      if (!frame || frame.revision !== readRevision()) {
         presentation.discard();
         return;
       }
@@ -1253,7 +1283,11 @@ export function createInteractionControllerWithLifetime(
           return;
         }
         validateSource(source);
-        changeHover(native, hitTarget(native, hit), hit, source);
+        const intent = hoverInput.revision;
+        const id = hitTarget(native, hit);
+        if (intent === hoverInput.revision) {
+          changeHover(native, id, hit, source);
+        }
       },
       applyClickHit(hit, mode = 'replace', source = 'pointer') {
         if (index === retiring) {
@@ -1313,12 +1347,15 @@ export function createInteractionControllerWithLifetime(
           return;
         }
         validateSource(source);
+        const intent = hoverInput.revision;
         if (id !== null) {
           requireVisibleTarget(id, native);
         } else if (initial && !hoverControlled) {
           initial.hover = null;
         }
-        changeHover(native, id, null, source);
+        if (intent === hoverInput.revision) {
+          changeHover(native, id, null, source);
+        }
       },
       setFocus(id, source = 'programmatic') {
         if (index === retiring) {
@@ -1421,13 +1458,17 @@ export function createInteractionControllerWithLifetime(
       if (
         !commit(index, nextSel?.ids ?? selection, nextHover, focusedId, {
           nextSelectionSet: nextSel?.set,
+          checkingHover: syncedHover !== undefined,
         })
       ) {
         return;
       }
-      if (changedHover && pendingHoverProposal) {
-        pendingHoverProposal = undefined;
-        recordHover?.(nextHover);
+      if (syncedHover !== undefined) {
+        hoverInput.revision++;
+        if (hoverInput.pending || (changedHover && pendingHoverProposal)) {
+          pendingHoverProposal = undefined;
+          recordHover?.(nextHover);
+        }
       }
       drain();
     },
@@ -1448,6 +1489,7 @@ export function createInteractionControllerWithLifetime(
   registerControllerIndex(controller, () => index);
   observers.set(controller, {
     input: commands(true),
+    hover: hoverInput,
     highlights: overlayListeners,
     accessibility: accessibilityListeners,
     hasPresentation,
