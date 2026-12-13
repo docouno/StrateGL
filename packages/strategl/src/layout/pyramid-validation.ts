@@ -3,7 +3,8 @@ import type { Box } from './graph.js';
 import { portalLink } from './layout-graph.js';
 import type { LayoutLeaf, Point } from './model.js';
 import type { PyramidEntry, PyramidObject, PyramidPart, PyramidSummary } from './pyramid.js';
-import { validateChildVotes, validateFarExpansion, validatePyramidCells } from './pyramid-cells.js';
+import { validateChildVotes, validatePyramidCells } from './pyramid-cells.js';
+import { validateFarExpansion } from './pyramid-coverage.js';
 import { checkChildSize, samePyramidValue, type StoredPart } from './pyramid-format.js';
 import { SLOT_PITCH } from './shelves.js';
 import type { Bounds } from './snapshot.js';
@@ -327,27 +328,28 @@ function checkTerminal(part: PyramidPart): void {
 function checkChildren(part: StoredPart, owners: Set<string>, supports: Box[]): void {
   const { summary: s, children } = part;
   let first = part.firstTerminal;
-  let nextId = part.ref.partId + 1;
-  let fixedId = true;
   let extent = 0;
   const rectangles: Box[] = [];
   const physical: Box[] = [];
   const cuts: Box[][] = [];
   const mixed = s.kind === 'primary' && !s.leaf;
-  for (const child of children) {
+  for (const [i, child] of children.entries()) {
     const { summary: c, ref, childCount, firstTerminal, endTerminal } = child;
+    // Preorder reserves one ID per terminal. Only the remaining IDs before
+    // the next sibling can belong to internal descendants.
+    const next = children[i + 1]?.ref.partId;
+    const terminals = childCount ? endTerminal - firstTerminal : 0;
+    const internal = next === undefined ? undefined : next - ref.partId - 1 - terminals;
     check(
       child.parentPartId === part.ref.partId &&
         firstTerminal === first &&
-        (fixedId ? ref.partId === nextId : ref.partId >= nextId),
+        (i > 0 || ref.partId === part.ref.partId + 1) &&
+        (internal === undefined || (childCount ? internal >= 0 : internal === 0)),
       'Invalid pyramid child address or coverage',
     );
     first = endTerminal;
-    // Preorder IDs: hidden internal nodes can increase the next sibling's ID.
-    fixedId = childCount === 0;
-    nextId = ref.partId + 1 + (fixedId ? 0 : endTerminal - firstTerminal);
     cuts.push(checkEntry(child));
-    checkChildSize(child, part.worldPackId);
+    checkChildSize(child, part.worldPackId, internal);
     checkGridBox(box(c.bounds), box(s.bounds));
     check(c.bounds.maxHeightZ <= s.bounds.maxHeightZ, 'Pyramid bounds exclude a child');
     if (c.kind === 'primary') {

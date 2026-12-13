@@ -71,7 +71,7 @@ The limit counts actual main-view instance rows, including complete intersecting
 
 The engine reprices both sides before drawing, including space for selection and the visible representative of the original focus on each. Hover and diagnostics apply only to the active side. Guides appear on both sides when they fit on both. If a needed old view becomes too expensive, the latest complete choice replaces it immediately. Use [frame statistics](engine.md#retained-data-and-diagnostics) to distinguish the total from each side's cost.
 
-When even the root costs too much, the main view clears. `engine.getStats().requiredInstances` gives the minimum for the current pose and mandatory highlights. The backend remains ready and the frame loop can idle. No object or background can be activated in this state. Move the camera, increase the limit with `setScene`, or press Escape to cancel pending focus and its contour. A successful view at exactly the minimum is supported.
+When coverage costs too much, the main view clears. `engine.getStats().requiredInstances` gives the minimum for the current pose and mandatory highlights. For a precomputed map, an expanded roof can remain visible above the last overview block. When only the expansion is visible, the minimum includes any reserve needed to admit it. For example, a new step costing 50 rows with no incoming neighbors needs a limit of 52. The backend remains ready and the frame loop can idle. No object or background can be activated in this state. Move the camera, increase the limit with `setScene`, or press Escape to cancel pending focus and its contour. A successful view at exactly the minimum is supported.
 
 ## What the overview preserves
 
@@ -117,8 +117,8 @@ Run `make test-transfer` after setup. A Chromium Worker builds the [36-node fixt
 
 | Part | Bytes including index | Records | Index bytes |
 | --- | ---: | ---: | ---: |
-| Root with A and B summaries | 5,564 | 206 | 844 |
-| B with 24 exact objects | 6,236 | 207 | 1,732 |
-| A with A1 and A2 summaries | 3,392 | 125 | 424 |
+| Root with A and B summaries | 5,676 | 209 | 844 |
+| B with 24 exact objects | 6,244 | 208 | 1,732 |
+| A with A1 and A2 summaries | 3,504 | 128 | 424 |
 
-The opening including the root descriptor costs 5,634 bytes and 212 records with the probe's version strings. In both projections B resolves n12 and n15. A resolves n0 and the ground of A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.
+The opening including the root descriptor costs 5,746 bytes and 215 records with the probe's version strings. In both projections B resolves n12 and n15. A resolves n0 and a block representing A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.

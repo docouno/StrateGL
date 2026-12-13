@@ -590,13 +590,28 @@ test('reads the new root even if the loading observer throws', async ({ page }) 
   expect(proof).toEqual({ threw: true, reads: 2, state: 'ready' });
 });
 
-for (const unit of [true, false]) {
+for (const { heights, height, unit, target, price, minimum } of [
+  // Only the block reaches this part of the viewport.
+  { heights: [23, 28, 29], height: 9.18, unit: true, target: 'R', price: 2, minimum: 2 },
+  { heights: [20, 28, 28, 29], height: 9.12, unit: false, target: 'R', price: 4, minimum: 4 },
+  // Only the exact roof reaches it. Growing cuts must leave 2% of the retry budget free.
+  { heights: [28, 23, 29], height: 10.08, unit: true, target: 'n0', price: 3, minimum: 4 },
+  { heights: [28, 20, 28, 29], height: 10.08, unit: false, target: 'n0', price: 4, minimum: 4 },
+  {
+    heights: [28, ...Array<number>(48).fill(23), 29],
+    height: 10.08,
+    unit: true,
+    target: 'n0',
+    price: 50,
+    minimum: 52,
+  },
+]) {
   test(
-    'keeps a visible block when expansion would hide it at ' +
-      (unit ? 'higher' : 'minimum') +
-      ' budget',
+    (target === 'R' ? 'keeps a visible block' : 'preserves a visible Coarse roof') +
+      ' across budget changes with ' +
+      heights.length +
+      ' objects',
     async ({ page }) => {
-      const heights = unit ? [23, 28, 29] : [20, 28, 28, 29];
       const map = (metric: number) =>
         delivery(
           {
@@ -614,19 +629,22 @@ for (const unit of [true, false]) {
           { ...version, data: String(metric) },
           { minFreeSlots: 0, reserveRatio: 0 },
         );
-      await pyramidPage(page, { initial: map(unit ? 0 : 0.2), mode: 'isometric' });
+      await pyramidPage(page, {
+        initial: map(unit && target === 'R' ? 0 : 0.2),
+        mode: 'isometric',
+      });
       await ready(page);
+      const budgets = [1, 2, 3, 4, minimum - 1, minimum, 32_000, minimum];
       const results = await page.evaluate(
-        async ({ next, unit }) => {
+        async ({ next, unit, height, budgets }) => {
           const { engine, step, pixel } = window.runtimeLab;
           const { prepare } = window.pyramidLab;
           const ground = unit ? 1.2 : 1.5;
-          const height = unit ? 9.18 : 9.12;
           const center = ground - Math.sqrt(1.5) * height;
           engine.flyTo({ centerU: center, centerV: center, zoom: unit ? 8192 : 1024 }, 0);
           step();
           const poses = [];
-          for (const maxInstances of [3, 4, 32_000]) {
+          for (const maxInstances of budgets) {
             engine.setScene(prepare(next), { lod: { maxInstances } });
             await Promise.resolve();
             const stats = step();
@@ -634,27 +652,33 @@ for (const unit of [true, false]) {
               state: stats.pyramid?.state,
               minimum: stats.requiredInstances,
               price: stats.submittedInstances,
+              deferred: stats.deferredExpansions,
               point: engine.project(ground, ground, height, { x: 0, y: 0 }),
               color: pixel(320, 210),
             });
           }
           return poses;
         },
-        { next: map(0), unit },
+        { next: map(0), unit, height, budgets },
       );
-      expect(results[0]).toMatchObject(
-        unit ? { state: 'ready', price: 2 } : { state: 'error', minimum: 4 },
-      );
-      for (const result of results.slice(1)) {
-        expect(result).toMatchObject({
-          state: 'ready',
-          price: unit ? 2 : 4,
-          point: { x: 320, y: 210 },
-        });
+      for (const [i, budget] of budgets.entries()) {
+        const result = results[i]!;
+        if (budget < minimum) {
+          expect(result).toMatchObject({ state: 'error', minimum, price: 0 });
+        } else {
+          expect(result).toMatchObject({
+            state: 'ready',
+            minimum: null,
+            price,
+            deferred: 0,
+            point: { x: 320, y: 210 },
+            color: results.at(-1)!.color,
+          });
+        }
       }
-      expect(results[2]!.color).toEqual(results[1]!.color);
+      expect(await page.evaluate(() => window.pyramidLab.calls.length)).toBe(1 + budgets.length);
       await page.mouse.click(320, 210);
-      expect((await page.evaluate(readState)).selection).toEqual(['R']);
+      expect((await page.evaluate(readState)).selection).toEqual([target]);
     },
   );
 }

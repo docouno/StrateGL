@@ -7,6 +7,7 @@ import {
   type PyramidPart,
 } from '../src/layout.js';
 import { encodePyramidPart } from '../src/layout/pyramid-codec.js';
+import type { StoredPart } from '../src/layout/pyramid-format.js';
 import { decodePyramidPart } from '../src/layout/pyramid-read.js';
 import { portalLink } from '../src/layout/layout-graph.js';
 import { summaryGraph } from './summary-fixture.js';
@@ -24,7 +25,7 @@ function probe(graph: LayoutGraph, layout: LayoutOptions = {}, keys = version) {
   const packet = packets.get(root.partId)!;
   openPyramidPart(packet.slice(0), { kind: 'root', ref: root }, limits);
   const result = decodePyramidPart(packet, root, limits);
-  return (edit: (part: PyramidPart) => void, expected: RegExp) => {
+  return (edit: (part: StoredPart) => void, expected: RegExp) => {
     const input = structuredClone(result);
     edit(input);
     const { ref, buffer } = encodePyramidPart(input, keys, root.partId, limits);
@@ -248,6 +249,76 @@ it('retains the known child footprint next to a far sibling with hidden members'
   }, /blocks contradict/);
 });
 
+const farSiblings = {
+  containers: [
+    { id: 'R', parentId: null },
+    { id: 'A', parentId: 'R' },
+    { id: 'B', parentId: 'R' },
+  ],
+  nodes: Array.from({ length: 270 }, (_, i) => ({
+    id: 'n' + i,
+    containerId: 'A',
+    attributes: { metric: i === 0 ? 1 : i < 136 ? 0 : 0.5 },
+  })),
+  landmarks: [],
+  edges: [],
+};
+
+it.each([4, 190])('retains the full extent of nested far blocks at gap %d', (gap) => {
+  const reject = probe(farSiblings, { gap, padding: 8, minFreeSlots: 0, reserveRatio: 0 });
+  reject(({ summary }) => {
+    const cell = summary.cells.find((c) => c.u === 16 && c.v === (gap === 4 ? 8 : 0))!;
+    expect(cell.blockCount).toBe(gap === 4 ? 16 : 32);
+    cell.runs[2] = gap === 4 ? 6 : 8;
+  }, /blocks contradict/);
+  reject(({ children }) => {
+    const cell = children[0]!.summary.cells[1]!;
+    expect([...cell.runs]).toEqual([9, 1, 7, 7, 0, 1]);
+    cell.runs[2] = 6;
+  }, /occupied grid/);
+});
+
+it('keeps far votes local even where both grids straddle cell boundaries', () => {
+  const reject = probe(farSiblings, { gap: 4, padding: 2, minFreeSlots: 0, reserveRatio: 0 });
+  reject(({ summary }) => {
+    const cell = summary.cells[7]!;
+    expect([...cell.runs]).toEqual([17, 9, 7, 7, 0, 1]);
+    cell.runs[2] = 6;
+  }, /blocks contradict/);
+  reject(({ summary }) => {
+    const values = (i: number) => {
+      const { count, blockHeight, heightSum, meanHeight, maxHeight } = summary.cells[i]!;
+      expect(count).toBe(16);
+      return { blockHeight, heightSum, meanHeight, maxHeight };
+    };
+    const low = values(7);
+    const high = values(17);
+    expect(low.blockHeight).toBeLessThan(high.blockHeight);
+    Object.assign(summary.cells[7]!, high);
+    Object.assign(summary.cells[17]!, low);
+  }, /contradict child votes/);
+});
+
+it('bounds multiple clipped contacts by their own child even across grid lines', () => {
+  const reject = probe(
+    {
+      ...farSiblings,
+      nodes: [
+        { id: 'a0', containerId: 'A', footprint: [250, 1] },
+        { id: 'a1', containerId: 'A', footprint: [250, 1], attributes: { metric: 0.75 } },
+        { id: 'a2', containerId: 'A', attributes: { metric: 1 } },
+        { id: 'b', containerId: 'B', attributes: { metric: 0.5 } },
+      ],
+    },
+    { gap: 140, padding: 2 },
+  );
+  reject(({ summary, children }) => {
+    const cell = summary.cells[2]!;
+    expect(cell).toMatchObject({ u: 52, count: 0, blockCount: 2 });
+    Object.assign(cell, { blockHeight: children[1]!.summary.peak!.height });
+  }, /contradict child votes/);
+});
+
 it('keeps global node ranks before landmark ranks in compact entity tables', () => {
   const reject = probe({
     containers: [{ id: 'R', parentId: null }],
@@ -298,6 +369,138 @@ it('opens each level of mixed shelves with a split direct branch and empty unary
   }
   expect(queue.length).toBe(packets.size);
   expect(ids.size).toBe(graph.nodes.length + graph.landmarks.length);
+});
+
+it.each(['leaf', 'grid'])('requires the terminal %s before the next sibling', (table) => {
+  const grid = table === 'grid';
+  const reject = probe(
+    {
+      containers: [
+        { id: 'R', parentId: null },
+        { id: 'A', parentId: 'R' },
+        { id: 'C', parentId: 'A' },
+        { id: 'B', parentId: 'R' },
+      ],
+      nodes: grid ? [{ id: 'n', containerId: 'C' }] : [],
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 0 },
+  );
+  reject(({ children }) => {
+    const { ref, size } = children[0]!;
+    expect(children.map((child) => child.ref.partId)).toEqual([1, 3]);
+    const key = grid ? 'grids' : 'leaves';
+    expect(size[key]).toBe(1);
+    size[key]--;
+    Object.assign(ref, {
+      byteLength: ref.byteLength - (grid ? 32 : 40),
+      recordCount: ref.recordCount - 1,
+    });
+  }, /reference size/);
+});
+
+it('budgets supports for the remaining objects below a far summary', () => {
+  const branches = Array.from({ length: 8 }, (_, i) => ({ id: 'C' + i, parentId: 'A' }));
+  const reject = probe({
+    containers: [{ id: 'R', parentId: null }, { id: 'A', parentId: 'R' }, ...branches],
+    nodes: Array.from({ length: 264 }, (_, i) => ({ id: 'n' + i, containerId: 'C' + (i % 8) })),
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ children }) => {
+    const { summary, childCount, size, ref } = children[0]!;
+    expect(childCount).toBe(8);
+    expect(summary.cells[0]!.far).toBe(true);
+    // Keep only the runs and copies already visible on A. The eight peaks
+    // cannot cover 264 objects without a single support in their summaries.
+    const own = summary.cells.reduce((sum, cell) => sum + cell.runs.length / 6, 0);
+    const runs = size.runs - own;
+    const copies = size.copies - own;
+    size.runs = own;
+    size.copies = own;
+    Object.assign(ref, {
+      byteLength: ref.byteLength - 48 * runs,
+      recordCount: ref.recordCount - runs - copies,
+    });
+  }, /reference size/);
+});
+
+it.each([
+  {
+    ids: ['1', 'AA', 'B', 'C'],
+    keys: { source: 'dem', view: 'prisms', data: '1', access: 'public', layout: 'grid' },
+    bytes: 106,
+    padding: 8,
+  },
+  { ids: ['R', 'A', 'B'], keys: version, bytes: 94, padding: 0 },
+])(
+  'requires both logical and physical names in a $bytes-byte dictionary',
+  ({ ids, keys, bytes, padding }) => {
+    const reject = probe(
+      {
+        containers: ids.map((id, i) => ({ id, parentId: ids[i - 1] ?? null })),
+        nodes: [],
+        landmarks: [],
+        edges: [],
+      },
+      {},
+      keys,
+    );
+    reject(({ children }) => {
+      const { ref, size } = children[0]!;
+      expect(size.stringBytes).toBe(bytes);
+      // B and p:B require 16 bytes even if alignment hides the missing code unit.
+      size.stringBytes -= 2;
+      Object.assign(ref, { byteLength: ref.byteLength - padding });
+    }, /reference size/);
+  },
+);
+
+it('matches a single new physical name to an existing logical name', () => {
+  const reject = probe({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: version.source, parentId: 'A' },
+    ],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ children }) => {
+    const { ref, size } = children[0]!;
+    // The logical ID is already in the dictionary. No known base
+    // can produce a fragment 32 code units longer.
+    size.stringBytes += 64;
+    Object.assign(ref, { byteLength: ref.byteLength + 64 });
+  }, /reference size/);
+});
+
+it('cannot reuse the same shortest logical ID for two physical names', () => {
+  const reject = probe(
+    {
+      containers: [
+        { id: '1', parentId: null },
+        { id: 'AA', parentId: '1' },
+        { id: 'p:1', parentId: 'AA' },
+        { id: 'grid', parentId: 'AA' },
+      ],
+      nodes: [],
+      landmarks: [],
+      edges: [],
+    },
+    {},
+    { source: 'demo', view: 'prisms', data: '1', access: 'public', layout: 'grid' },
+  );
+  reject(({ children }) => {
+    const { ref, size } = children[0]!;
+    // Both names already exist in the dictionary. The two shortest
+    // available fragments need 14 and 16 bytes, respectively.
+    expect(size.stringBytes).toBe(122);
+    size.stringBytes -= 2;
+    Object.assign(ref, { byteLength: ref.byteLength - 8 });
+  }, /reference size/);
 });
 
 it('counts only the new portals when a nested shelf branches again', () => {

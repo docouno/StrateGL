@@ -8,7 +8,8 @@ import {
   intersects,
   reserveMargin,
   visibleContent,
-  visiblePyramidArea,
+  visibleGround,
+  visiblePyramidVolume,
   visibleRank,
 } from './visibility.js';
 
@@ -60,6 +61,7 @@ function buffer(size: number) {
 
 const OPEN_PITCH = 6;
 const CLOSE_PITCH = 5.1;
+const RESERVE_DENOMINATOR = 50;
 
 function summaryThreshold(retained: number | undefined): number {
   return retained ? CLOSE_PITCH : OPEN_PITCH;
@@ -327,7 +329,7 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
     result.focusRegion = goal;
     const focusObject = goal >= 0 && regions[goal]!.id !== focus.id;
     const margin = reserveMargin(camera);
-    const minimumReserve = Math.ceil(budget / 50);
+    const minimumReserve = Math.ceil(budget / RESERVE_DENOMINATOR);
     let order = 0;
     let rejected = 0;
 
@@ -383,34 +385,45 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
       queue.push(i);
     }
 
+    function hideRoot(required: number | null): Selection {
+      result.requiredInstances = required;
+      level[root] = HIDDEN;
+      active.length = 0;
+      return result;
+    }
+
     level[root] = SUMMARY;
     active.push(root);
+    // Above the ground either cut can be the only one with a visible roof.
+    // Price the eligible replacement even if an invisible root exceeds the limit.
+    const aboveGround =
+      precomputed &&
+      camera.mode === 'isometric' &&
+      !visibleGround(camera, regions[root]!.bounds, surfaceMargin);
+    const summaryVisible =
+      !aboveGround || visiblePyramidVolume(camera, index.snapshot, result, surfaceMargin);
     localCost[root] = prices.cost(root, SUMMARY, false);
     const initial = prices.focusCost?.(level, root, inBand);
     let outline = initial?.cost ?? 0;
     let focusReserve = initial?.reserve ?? 0;
     let cost = localCost[root] + outline;
-    if (cost > budget) {
-      result.requiredInstances = cost;
-      level[root] = HIDDEN;
-      active.length = 0;
-      return result;
+    if (cost > budget && summaryVisible) {
+      return hideRoot(cost);
     }
     prices.accept?.(root);
     // A distant overview has no candidate to reserve space for. Avoid
     // pricing every summary page a second time at the wider margin.
+    let reserve = 0;
     if (
-      !reaches(
+      reaches(
         camera.cellPitchCss(regions[root]!.extent),
         summaryThreshold(previous?.openOrder[root]),
       )
     ) {
-      result.cost = cost;
-      return result;
+      bandCost[root] = prices.cost(root, SUMMARY, true);
+      reserve = bandCost[root] - localCost[root] + focusReserve;
+      offer(root);
     }
-    bandCost[root] = prices.cost(root, SUMMARY, true);
-    let reserve = bandCost[root] - localCost[root] + focusReserve;
-    offer(root);
     for (let i = queue.pop(); i >= 0; i = queue.pop()) {
       const region = regions[i]!;
       const prior = level[i]!;
@@ -430,18 +443,20 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
       const growing = nextCost > cost || nextReserve > reserve;
       const hold =
         growing && queue.priority[i] === Infinity ? Math.max(minimumReserve, nextReserve) : 0;
-      // A block can be higher than the exact member under the camera.
-      // Keep the visible root if expanding it would clear the whole view.
-      if (
-        nextCost + hold > budget ||
-        (precomputed &&
-          camera.mode === 'isometric' &&
-          !visiblePyramidArea(camera, index.snapshot, result, surfaceMargin) &&
-          visiblePyramidArea(camera, index.snapshot, null, surfaceMargin))
-      ) {
+      const empty =
+        aboveGround && !visiblePyramidVolume(camera, index.snapshot, result, surfaceMargin);
+      if (empty || nextCost + hold > budget) {
         level[i] = prior;
         while (active.length > start) {
           level[active.pop()!] = HIDDEN;
+        }
+        if (empty) {
+          continue;
+        }
+        if (!summaryVisible) {
+          // A retry reserves 2% of its own limit. The other 49 shares pay for the cut.
+          const floor = Math.ceil(nextCost / (RESERVE_DENOMINATOR - 1));
+          return hideRoot(nextCost + (hold ? Math.max(floor, nextReserve) : 0));
         }
         deferred[rejected++] = i;
         continue;
@@ -464,6 +479,9 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
       for (let k = start; k < active.length; k++) {
         offer(active[k]!);
       }
+    }
+    if (!summaryVisible && level[root] === SUMMARY) {
+      return hideRoot(null);
     }
     result.cost = cost;
     result.deferredExpansions = rejected;

@@ -86,7 +86,7 @@ import {
   type PyramidState,
 } from './pyramid-source.js';
 import { assertPyramidAttached, type SceneData } from './pyramid-view.js';
-import { intersects, pyramidMargin, visiblePyramidArea } from './visibility.js';
+import { intersects, pyramidMargin } from './visibility.js';
 
 export type { PyramidScene, PyramidState } from './pyramid-source.js';
 export type ReducedMotion = 'system' | boolean;
@@ -160,7 +160,7 @@ export interface EngineStats {
   /** Sum of both main views, including interactive overlays once. */
   readonly submittedInstances: number;
   readonly deferredExpansions: number;
-  /** Minimum root coverage when it exceeds the budget. */
+  /** Minimum budget for visible coverage when it exceeds the limit. */
   readonly requiredInstances: number | null;
   readonly visibleInstances: number;
   readonly dpr: number;
@@ -691,15 +691,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   // The fit uses the first confirmed surface and the actual projection of
   // this frame. Only the ground and rendered heights matter. An invisible
   // port may extend the culling envelope far beyond the viewport.
-  function prepareOpening({ bounds, snapshot }: PyramidBinding, now: number): RegionView {
+  function prepareOpening({ bounds }: PyramidBinding, now: number): RegionView {
     const ground = { ...bounds, maxHeightZ: 0 };
     const paddingCss = Math.min(8, camera.widthCss / 4, camera.heightCss / 4);
     const margin = pyramidMargin(camera, submission);
     if (cameraMap && intersects(camera, bounds, margin)) {
       const current = prepareCut(now);
-      if (
-        visiblePyramidArea(camera, snapshot, current.targets.unsupported ? null : current, margin)
-      ) {
+      // The selector charges only a cut that would present a visible surface.
+      if (current.targets.unsupported || current.targets.slots.length) {
         return current;
       }
     }

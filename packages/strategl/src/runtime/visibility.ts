@@ -67,34 +67,31 @@ export function pyramidMargin(
   );
 }
 
-/** The ground is shared by both cuts. Above it only the actual rendered
- * surfaces count. A port or a tall culling envelope alone is insufficient. */
-export function visiblePyramidArea(
+/** Both cuts share the root's ground. */
+export function visibleGround(camera: CameraView, bounds: Bounds, margin: number): boolean {
+  const { centerU, centerV } = camera;
+  return intersectsLocal(
+    camera,
+    margin,
+    bounds.minU - centerU,
+    bounds.minV - centerV,
+    0,
+    bounds.maxU - centerU,
+    bounds.maxV - centerV,
+    0,
+  );
+}
+
+/** Above the ground only rendered surfaces count. A port or a tall
+ * culling envelope alone is insufficient. */
+export function visiblePyramidVolume(
   camera: CameraView,
   snapshot: PyramidView,
-  view: Pick<Selection, 'active' | 'level'> | null,
+  view: Pick<Selection, 'active' | 'level'>,
   margin: number,
 ): boolean {
   const { centerU, centerV } = camera;
-  const { root, regions } = snapshot.model;
-  const bounds = regions[root]!.bounds;
-  if (
-    intersectsLocal(
-      camera,
-      margin,
-      bounds.minU - centerU,
-      bounds.minV - centerV,
-      0,
-      bounds.maxU - centerU,
-      bounds.maxV - centerV,
-      0,
-    )
-  ) {
-    return true;
-  }
-  if (camera.mode === 'plan') {
-    return false;
-  }
+  const { regions } = snapshot.model;
   function visibleObject(rank: number): boolean {
     const shape = snapshot.silhouettes[rank]!;
     if (shape.type === 'boxes') {
@@ -120,11 +117,9 @@ export function visiblePyramidArea(
     }
     return false;
   }
-  // A null view tests the root alone, including after a budget rejection.
-  for (let i = 0; i < (view ? view.active.length : 1); i++) {
-    const part = view ? view.active[i]! : root;
+  for (const part of view.active) {
     const { rows, peak, fragment, cells } = regions[part]!;
-    const level = view ? view.level[part] : SUMMARY;
+    const level = view.level[part];
     if (level === COARSE && rows.some(visibleObject)) {
       return true;
     }
