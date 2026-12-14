@@ -162,9 +162,30 @@ export function buildSummaries(
     for (const kind of ['nodes', 'landmarks'] as const) {
       const columns = chunk[kind];
       for (let row = 0, count = typedArrayLength(columns.entityIndex); row < count; row++) {
-        const entity = columns.entityIndex[row]!;
+        const originU = chunk.origin[0];
+        const originV = chunk.origin[1];
+        const entity = columns.entityIndex[row];
+        const fragmentIndex = columns.fragmentIndex[row];
+        const localU = columns.u[row];
+        const localV = columns.v[row];
+        const baseZ = columns.baseZ[row];
+        const spanU = columns.spanU[row];
+        const spanV = columns.spanV[row];
+        const heightEnvelope = columns.heightEnvelope[row];
+        check(
+          originU !== undefined &&
+            originV !== undefined &&
+            entity !== undefined &&
+            fragmentIndex !== undefined &&
+            localU !== undefined &&
+            localV !== undefined &&
+            baseZ !== undefined &&
+            spanU !== undefined &&
+            spanV !== undefined &&
+            heightEnvelope !== undefined,
+          'Invalid or detached snapshot chunk',
+        );
         const { id, containerId, ports } = snapshot[kind][entity]!;
-        const fragmentIndex = columns.fragmentIndex[row]!;
         const fragment = fragments[fragmentIndex]!;
         check(fragment.logicalContainerId === containerId, 'Invalid summary owner');
         const address = { chunk: index, kind, row };
@@ -176,11 +197,11 @@ export function buildSummaries(
           fragmentId: fragment.fragmentId,
           rank: kind === 'nodes' ? entity : snapshot.nodes.length + entity,
           ...(kind === 'landmarks' ? { landmarkKind: snapshot.landmarks[entity]!.kind } : {}),
-          u: chunk.origin[0]! + columns.u[row]!,
-          v: chunk.origin[1]! + columns.v[row]!,
-          spanU: columns.spanU[row]!,
-          spanV: columns.spanV[row]!,
-          heightEnvelope: columns.heightEnvelope[row]!,
+          u: originU + localU,
+          v: originV + localV,
+          spanU,
+          spanV,
+          heightEnvelope,
           height: height(address),
         };
         checkHeight(peak.height, peak.heightEnvelope);
@@ -190,11 +211,10 @@ export function buildSummaries(
           heightSum: peak.height,
           peak,
         };
-        check(columns.baseZ[row] === 0, 'Expected a grounded summary object');
+        check(baseZ === 0, 'Expected a grounded summary object');
         checkGridBox(peak, fragment);
         check(
-          peak.u - chunk.origin[0]! === columns.u[row] &&
-            peak.v - chunk.origin[1]! === columns.v[row],
+          peak.u - originU === localU && peak.v - originV === localV,
           'Summary origin loses local precision',
         );
         check(

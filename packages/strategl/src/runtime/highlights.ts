@@ -158,15 +158,23 @@ export function createHighlights(
     }
   }
 
+  function checkChunkOrigin(chunk: number): void {
+    const origin = snapshot.chunks[chunk]!.origin;
+    check(origin[0] !== undefined && origin[1] !== undefined, 'Invalid or detached snapshot chunk');
+  }
+
   function perimeter(piece: GroundPiece, fragmentIndex: number): number[] {
     if (!piece.segments) {
-      piece.segments = [];
+      const segments: number[] = [];
       appendFragmentPerimeter(
-        piece.segments,
+        segments,
         snapshot.origin,
         snapshot.chunks[piece.chunk]!,
         snapshot.fragments[fragmentIndex]!,
       );
+      piece.segments = segments;
+    } else {
+      checkChunkOrigin(piece.chunk);
     }
     return piece.segments;
   }
@@ -217,54 +225,162 @@ export function createHighlights(
     pieces.length = 0;
   }
 
-  function flush(): void {
-    for (const page of dirty) {
-      if (page.slots.size === 0) {
-        if (page.revision > 0) {
-          backend.setChunk(page.id, null);
+  function prunePieces(pieces: Piece[], page: Page): void {
+    let writeIndex = 0;
+    for (let i = 0; i < pieces.length; i++) {
+      const piece = pieces[i]!;
+      if (piece.page !== page) {
+        pieces[writeIndex++] = piece;
+      }
+    }
+    pieces.length = writeIndex;
+  }
+
+  function rollbackUnregisteredPage(page: Page): void {
+    page.slots.clear();
+    page.siblings.delete(page.key);
+    if (page.siblings.size === 0) {
+      chunkPages[page.chunk]!.delete(page.group);
+    }
+    for (const entry of entries.values()) {
+      prunePieces(entry.contours, page);
+      prunePieces(entry.decorations, page);
+      for (const [detail, shape] of entry.isoShapes) {
+        if (shape.piece.page === page) {
+          entry.isoShapes.delete(detail);
         }
+      }
+      if (entry.ground) {
+        for (const [chunk, id] of entry.ground) {
+          if (id === page.id) {
+            entry.ground.delete(chunk);
+          }
+        }
+      }
+    }
+  }
+
+  function flush(): void {
+    let failed = false;
+    let failure: unknown;
+    const uploads: Page[] = [];
+    // Phase 1: release emptied pages first so dropped GPU buffers never leak on upload failure.
+    for (const page of dirty) {
+      dirty.delete(page);
+      if (page.slots.size === 0) {
         page.siblings.delete(page.key);
         if (page.siblings.size === 0) {
           chunkPages[page.chunk]!.delete(page.group);
         }
-        continue;
+        if (page.revision > 0) {
+          try {
+            backend.setChunk(page.id, null);
+          } catch (error) {
+            if (!failed) {
+              failed = true;
+              failure = error;
+            }
+          }
+        }
+      } else if (!disposed) {
+        uploads.push(page);
       }
-      if (disposed) {
-        continue;
-      }
-      if (page.revision === 0) {
-        const source = snapshot.chunks[page.chunk]!;
-        backend.setChunk(page.id, {
-          originU: source.origin[0]!,
-          originV: source.origin[1]!,
-          geometryRevision: 0,
-        });
-      }
-      let length = 0;
-      for (const slot of page.slots.values()) {
-        length += slot.length;
-      }
-      const segments = new Float64Array(length);
-      let offset = 0;
-      // Concatenate only one bounded page. The backend compares its encoded
-      // rows with the existing buffer and retains unchanged prefix/suffix rows.
-      for (const slot of page.slots.values()) {
-        segments.set(slot, offset);
-        offset += slot.length;
-      }
-      backend.setOverlay(page.id, {
-        revision: ++page.revision,
-        dynamic: true,
-        polylines: [{ ...stroke(field, page.layer), segments }],
-      });
     }
-    dirty.clear();
+    // Phase 2: upload remaining non-empty pages, rolling back any failed unregistered page.
+    for (let i = 0; i < uploads.length; i++) {
+      const page = uploads[i]!;
+      if (disposed || page.slots.size === 0) {
+        continue;
+      }
+      const creating = page.revision === 0;
+      let registered = !creating;
+      try {
+        let originU = 0;
+        let originV = 0;
+        if (creating) {
+          const origin = snapshot.chunks[page.chunk]!.origin;
+          const u = origin[0];
+          const v = origin[1];
+          check(u !== undefined && v !== undefined, 'Invalid or detached snapshot chunk');
+          originU = u;
+          originV = v;
+        }
+        let length = 0;
+        for (const slot of page.slots.values()) {
+          length += slot.length;
+        }
+        const segments = new Float64Array(length);
+        let offset = 0;
+        // Concatenate only one bounded page. The backend compares its encoded
+        // rows with the existing buffer and retains unchanged prefix/suffix rows.
+        for (const slot of page.slots.values()) {
+          segments.set(slot, offset);
+          offset += slot.length;
+        }
+        if (creating) {
+          backend.setChunk(page.id, {
+            originU,
+            originV,
+            geometryRevision: 0,
+          });
+          registered = true;
+          if (disposed) {
+            try {
+              backend.setChunk(page.id, null);
+            } catch {
+              // Already disposed; ignore teardown error.
+            }
+            rollbackUnregisteredPage(page);
+            break;
+          }
+        }
+        const nextRevision = page.revision + 1;
+        backend.setOverlay(page.id, {
+          revision: nextRevision,
+          dynamic: true,
+          polylines: [{ ...stroke(field, page.layer), segments }],
+        });
+        if (disposed) {
+          if (creating) {
+            try {
+              backend.setChunk(page.id, null);
+            } catch {
+              // Already disposed; ignore teardown error.
+            }
+            rollbackUnregisteredPage(page);
+          }
+          break;
+        }
+        page.revision = nextRevision;
+      } catch (error) {
+        if (creating) {
+          if (registered) {
+            try {
+              backend.setChunk(page.id, null);
+            } catch {
+              // Preserve the primary upload failure.
+            }
+          }
+          rollbackUnregisteredPage(page);
+        }
+        if (!failed) {
+          failed = true;
+          failure = error;
+        }
+      }
+    }
+    if (failed) {
+      throw failure;
+    }
   }
 
   function placement(target: Exclude<HighlightTarget | InteractionTarget, { kind: 'container' }>) {
     const { chunk, kind, row } = target.address;
     const owner = snapshot.chunks[chunk]!;
+    const origin = owner.origin;
     const columns = owner[kind];
+    const originU = origin[0];
+    const originV = origin[1];
     const entityIndex = columns.entityIndex[row];
     const spanU = columns.spanU[row];
     const spanV = columns.spanV[row];
@@ -273,7 +389,9 @@ export function createHighlights(
     const v = columns.v[row];
     const z = columns.baseZ[row];
     check(
-      entityIndex !== undefined &&
+      originU !== undefined &&
+        originV !== undefined &&
+        entityIndex !== undefined &&
         spanU !== undefined &&
         spanV !== undefined &&
         heightEnvelope !== undefined &&
@@ -319,8 +437,8 @@ export function createHighlights(
 
   function finishPending(failed: boolean, failure: unknown): void {
     let recoverySteps = 0;
-    try {
-      while (!disposed && pending && pending.length > 0) {
+    while (!disposed) {
+      if (pending && pending.length > 0) {
         if (failed && ++recoverySteps > MAX_RECOVERY_STEPS) {
           break;
         }
@@ -333,21 +451,35 @@ export function createHighlights(
             failure = error;
           }
         }
+        continue;
       }
-    } finally {
-      pending = undefined;
-      busy = false;
-      if (!disposed && dirty.size > 0) {
-        try {
-          flush();
-        } catch (error) {
-          if (!failed) {
-            failed = true;
-            failure = error;
-          }
+      if (dirty.size === 0) {
+        break;
+      }
+      if (failed && ++recoverySteps > MAX_RECOVERY_STEPS) {
+        break;
+      }
+      try {
+        flush();
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          failure = error;
         }
       }
     }
+    if (!disposed && dirty.size > 0) {
+      try {
+        flush();
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          failure = error;
+        }
+      }
+    }
+    pending = undefined;
+    busy = false;
     if (failed) {
       throw failure;
     }
@@ -554,6 +686,7 @@ export function createHighlights(
         }
         let id = pages.get(chunk);
         if (id === undefined) {
+          checkChunkOrigin(chunk);
           const piece = write(
             chunk,
             'ground',
@@ -573,10 +706,12 @@ export function createHighlights(
     let variant: Variant = mode;
     if (layer !== 'debug' && mode === 'isometric') {
       const { chunk, kind, row } = target.address;
-      const rank =
-        snapshot.chunks[chunk]![kind].entityIndex[row]! +
-        (kind === 'landmarks' ? snapshot.nodes.length : 0);
-      variant = view.detailAt(rank)!;
+      const entityIndex = snapshot.chunks[chunk]![kind].entityIndex[row];
+      check(entityIndex !== undefined, 'Invalid or detached snapshot chunk');
+      const rank = entityIndex + (kind === 'landmarks' ? snapshot.nodes.length : 0);
+      const detail = view.detailAt(rank);
+      check(detail !== undefined, 'Invalid or detached snapshot chunk');
+      variant = detail;
     }
     for (const { page } of layer === 'debug' ? entry.decorations : entry.contours) {
       if (page.variant === variant) {

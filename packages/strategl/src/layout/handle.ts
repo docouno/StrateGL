@@ -144,7 +144,14 @@ export function openCheckedSnapshot(snapshot: SceneSnapshot): CheckedSnapshotHan
       if (!isAttachedArrayBuffer(originBuf)) {
         throw new Error('Cannot patch a transferred snapshot');
       }
-      const entityIndex = chunk[address.kind].entityIndex[address.row];
+      const entityIds = chunk[address.kind].entityIndex;
+      const liveEntityIdsBuf = isTypedArray(entityIds, 'Uint32Array')
+        ? typedArrayBuffer(entityIds)
+        : null;
+      if (liveEntityIdsBuf !== null && !isAttachedArrayBuffer(liveEntityIdsBuf)) {
+        throw new Error('Cannot patch a transferred snapshot');
+      }
+      const entityIndex = entityIds[address.row];
       if (entityIndex === undefined) {
         throw new Error('Cannot patch a transferred snapshot');
       }
@@ -157,8 +164,14 @@ export function openCheckedSnapshot(snapshot: SceneSnapshot): CheckedSnapshotHan
       check(revision?.writable === true, 'Snapshot attributeRevision must be writable');
       const current = readAttributeRevision(revision.value);
       check(current < Number.MAX_SAFE_INTEGER, 'Snapshot attributeRevision exhausted');
+      const openOriginBuf = chunkBuffers[address.chunk * 3]!;
       const entityIdsBuf = chunkBuffers[address.chunk * 3 + (address.kind === 'nodes' ? 1 : 2)]!;
-      if (!isBufferAttached(originBuf) || !isBufferAttached(entityIdsBuf)) {
+      if (
+        !isBufferAttached(openOriginBuf) ||
+        !isBufferAttached(originBuf) ||
+        !isBufferAttached(entityIdsBuf) ||
+        (liveEntityIdsBuf !== null && !isBufferAttached(liveEntityIdsBuf))
+      ) {
         throw new Error('Cannot patch a transferred snapshot');
       }
       check(!isCurrent || isCurrent(), 'Scene changed during attribute patch');

@@ -575,31 +575,34 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   let previewsDirty = false;
 
-  function isFrameActive(): boolean {
+  function isFrameAlive(): boolean {
     return (
       activeFrameBinding !== null &&
       scene === activeFrameBinding &&
       !disposed &&
-      backend?.state === 'ready' &&
-      !backend.contextLost
+      backend?.state === 'ready'
     );
   }
 
-  function isFrameValid(): boolean {
+  function isFrameCurrent(): boolean {
     return (
-      isFrameActive() &&
+      isFrameAlive() &&
       frameStateRevision === activeFrameRevision &&
       presentation!.stateRevision === activeControllerRevision
     );
   }
 
   function abortStale(): boolean {
-    if (isFrameValid()) {
+    if (!isFrameAlive() || backend!.contextLost) {
+      return true;
+    }
+    if (
+      frameStateRevision === activeFrameRevision &&
+      presentation!.stateRevision === activeControllerRevision
+    ) {
       return false;
     }
-    if (isFrameActive()) {
-      invalidate();
-    }
+    invalidate();
     return true;
   }
 
@@ -662,7 +665,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           camera,
           highlights!,
           presentation!,
-          isFrameValid,
+          isFrameCurrent,
         );
         const preparedView = lodFrame.prepare(margin, now, reduce, selection, regions);
         if (abortStale() || !preparedView) {
@@ -884,6 +887,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       debug,
       !!next.lod,
     );
+    active();
     check(scene === previous, 'Scene changed during preparation');
     const replacingSnapshot = previous.snapshot !== next.snapshot;
     const replacingRegions = !!previous.lod !== !!next.lod;
@@ -898,9 +902,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (replacingSnapshot && fit?.automatic && next.bounds && camera.mode === 'isometric') {
       validateIsometricFitBounds(next.bounds);
     }
-    active();
-    check(scene === previous, 'Scene changed during preparation');
-    check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
       frameStateRevision++;
       if (replacingSnapshot) {

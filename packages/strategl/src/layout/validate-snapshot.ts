@@ -3,7 +3,6 @@ import {
   check,
   forEachDense,
   isAttachedArrayBuffer,
-  isBufferList,
   isPlainObject,
   isTypedArrayWithLength,
   typedArrayBuffer,
@@ -51,6 +50,9 @@ export interface ValidatedSnapshotStructure {
   readonly chunkLandmarkCounts: Uint32Array;
   readonly chunkNodes: readonly (ObjectColumns | null)[];
   readonly chunkLandmarks: readonly (ObjectColumns | null)[];
+  readonly chunkOriginBuffers: readonly ArrayBuffer[];
+  readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
+  readonly chunkLandmarkBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
   readonly checkedBuffers: readonly ArrayBuffer[];
   readonly targets?: ValidatedTargetData;
   readonly routing?: RouteIndex;
@@ -193,21 +195,6 @@ function captureTableBuffers(
     }
   }
   return buffers;
-}
-
-function pushTableBuffers(
-  sharedBuffer: ArrayBuffer | null,
-  cols: MutableObjectColumns,
-  out: ArrayBuffer[],
-): void {
-  const captured = captureTableBuffers(sharedBuffer, cols);
-  if (isBufferList(captured)) {
-    for (let i = 0; i < captured.length; i++) {
-      out.push(captured[i]!);
-    }
-  } else {
-    out.push(captured);
-  }
 }
 
 interface SnapshotPorts {
@@ -846,13 +833,9 @@ export function validateSceneSnapshot(
     : null;
   const chunkNodeCounts = new Uint32Array(chunkCount);
   const chunkLandmarkCounts = new Uint32Array(chunkCount);
-  const chunkOriginBuffers: ArrayBuffer[] | null = collectTargets ? [] : null;
-  const chunkNodeBuffers: (ArrayBuffer | readonly ArrayBuffer[])[] | null = collectTargets
-    ? []
-    : null;
-  const chunkLandmarkBuffers: (ArrayBuffer | readonly ArrayBuffer[])[] | null = collectTargets
-    ? []
-    : null;
+  const chunkOriginBuffers: ArrayBuffer[] = [];
+  const chunkNodeBuffers: (ArrayBuffer | readonly ArrayBuffer[])[] = [];
+  const chunkLandmarkBuffers: (ArrayBuffer | readonly ArrayBuffer[])[] = [];
   const allChunkBounds = new Float64Array(chunkCount * 6);
   const chunkOrigins: Float64Array<ArrayBuffer>[] = [];
   const chunkCells = new Float64Array(chunkCount * 2);
@@ -940,13 +923,8 @@ export function validateSceneSnapshot(
     chunkNodeCounts[i] = chunkNodeCount;
     nodeCount += chunkNodeCount;
     chunkNodes.push(chunkNodeCount > 0 ? { ...cols } : null);
-    if (chunkOriginBuffers !== null) {
-      chunkOriginBuffers.push(originBuf);
-      chunkNodeBuffers!.push(captureTableBuffers(nodeShared, cols));
-    } else {
-      checkedBuffers.push(originBuf);
-      pushTableBuffers(nodeShared, cols, checkedBuffers);
-    }
+    chunkOriginBuffers.push(originBuf);
+    chunkNodeBuffers.push(captureTableBuffers(nodeShared, cols));
 
     const landmarkShared = readObjectColumns(landmarks, null, cols);
     check(landmarkShared !== false, 'Invalid snapshot object columns');
@@ -954,11 +932,7 @@ export function validateSceneSnapshot(
     chunkLandmarkCounts[i] = chunkLandmarkCount;
     landmarkCount += chunkLandmarkCount;
     chunkLandmarks.push(chunkLandmarkCount > 0 ? { ...cols } : null);
-    if (chunkLandmarkBuffers !== null) {
-      chunkLandmarkBuffers.push(captureTableBuffers(landmarkShared, cols));
-    } else {
-      pushTableBuffers(landmarkShared, cols, checkedBuffers);
-    }
+    chunkLandmarkBuffers.push(captureTableBuffers(landmarkShared, cols));
   }
   check(
     nodeCount === totalNodes && landmarkCount === totalLandmarks,
@@ -967,11 +941,9 @@ export function validateSceneSnapshot(
 
   // Barrier: no user getters execute after Pass 1; re-verify attachment and finite origins
   // before validating row values directly from native TypedArray views.
-  if (chunkOriginBuffers !== null) {
-    assertBuffersAttached(chunkOriginBuffers, 'Invalid or detached snapshot chunk');
-    assertBuffersAttached(chunkNodeBuffers!, 'Invalid or detached snapshot chunk');
-    assertBuffersAttached(chunkLandmarkBuffers!, 'Invalid or detached snapshot chunk');
-  }
+  assertBuffersAttached(chunkOriginBuffers, 'Invalid or detached snapshot chunk');
+  assertBuffersAttached(chunkNodeBuffers, 'Invalid or detached snapshot chunk');
+  assertBuffersAttached(chunkLandmarkBuffers, 'Invalid or detached snapshot chunk');
   assertBuffersAttached(checkedBuffers, 'Invalid or detached snapshot chunk');
   const corridorCoverage = validatePathSpans(corridorSpans, corridorCount, false, gridOrigin);
   const edgeCoverage = validatePathSpans(edgeSpans, edgeCount, true, gridOrigin);
@@ -1072,9 +1044,9 @@ export function validateSceneSnapshot(
           entityRows: targets.entityRows,
           chunkNodeCounts,
           chunkLandmarkCounts,
-          chunkOriginBuffers: chunkOriginBuffers!,
-          chunkNodeBuffers: chunkNodeBuffers!,
-          chunkLandmarkBuffers: chunkLandmarkBuffers!,
+          chunkOriginBuffers,
+          chunkNodeBuffers,
+          chunkLandmarkBuffers,
           fragmentEntityCounts: targets.fragmentEntityCounts,
           fragmentMinChunk: targets.fragmentMinChunk,
           fragmentMaxChunk: targets.fragmentMaxChunk,
@@ -1172,6 +1144,9 @@ export function validateSceneSnapshot(
     chunkLandmarkCounts,
     chunkNodes,
     chunkLandmarks,
+    chunkOriginBuffers,
+    chunkNodeBuffers,
+    chunkLandmarkBuffers,
     checkedBuffers,
     ...(targetData ? { targets: targetData } : {}),
     ...(routing ? { routing } : {}),

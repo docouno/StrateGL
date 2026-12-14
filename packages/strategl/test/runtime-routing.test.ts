@@ -971,19 +971,32 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
   const snap = packScene(layout);
   const registered = new Set<string>();
   const overlayRevisions = new Map<string, number>();
+  const overlaySegments = new Map<string, Float64Array>();
   const backend = {
     setChunk(id: string, chunk: unknown) {
       if (chunk === null) {
         registered.delete(id);
         overlayRevisions.delete(id);
+        overlaySegments.delete(id);
       } else {
         registered.add(id);
       }
     },
-    setOverlay(id: string, overlay: { readonly revision: number } | null) {
+    setOverlay(
+      id: string,
+      overlay: {
+        readonly revision: number;
+        readonly polylines?: readonly { readonly segments: Float64Array }[];
+      } | null,
+    ) {
       expect(registered.has(id)).toBe(true);
       if (overlay) {
         overlayRevisions.set(id, overlay.revision);
+        const firstLine = overlay.polylines?.[0];
+        if (firstLine) {
+          expect(firstLine.segments.length).toBeGreaterThan(0);
+          overlaySegments.set(id, new Float64Array(firstLine.segments));
+        }
       }
     },
   };
@@ -994,13 +1007,14 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
   const attrsB = nodeB.attributes;
   const portsA = nodeA.ports;
 
-  // Pre-select 'a' so queued patch('a') mutates a live resident Entry.
+  // Pre-select 'a' on fullselected; hovering 'b' uses a distinct fullhovered page so only queued patch('a') can update fullBefore[0].
   controller.select('a');
   highlights.sync(controller.getHighlights());
   const fullBefore: string[] = [];
   highlights.append(0, 'isometric', 'full', fullBefore, 0);
   expect(fullBefore).toHaveLength(1);
   const revBeforePatch = overlayRevisions.get(fullBefore[0]!)!;
+  const segsBeforePatch = overlaySegments.get(fullBefore[0]!)!;
 
   let mode: 'none' | 'debug-and-patch' | 'drop-on-port' | 'throw-after-queue' = 'debug-and-patch';
   Object.defineProperty(nodeB, 'attributes', {
@@ -1019,17 +1033,18 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
       return attrsB;
     },
   });
-  controller.select('b', 'add');
+  controller.setHover('b');
   highlights.apply(controller.getHighlights());
   expect(mode).toBe('none');
   const fullPages: string[] = [];
   const coarsePages: string[] = [];
   highlights.append(0, 'isometric', 'full', fullPages, 0);
   highlights.append(0, 'isometric', 'coarse', coarsePages, 0);
-  // 2 pages each: isometric debugOutline + full/coarse selected contour.
-  expect(fullPages).toHaveLength(2);
-  expect(coarsePages).toHaveLength(2);
+  // 3 pages each: isometric debugOutline + hovered('b') + selected('a').
+  expect(fullPages).toHaveLength(3);
+  expect(coarsePages).toHaveLength(3);
   expect(overlayRevisions.get(fullBefore[0]!)!).toBeGreaterThan(revBeforePatch);
+  expect(Array.from(overlaySegments.get(fullBefore[0]!)!)).not.toEqual(Array.from(segsBeforePatch));
   for (const id of [...fullPages, ...coarsePages]) {
     expect(registered.has(id)).toBe(true);
   }
@@ -1041,6 +1056,7 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
   expect(registered.size).toBe(0);
 
   // Reentrant drop inside ports getter during setDebug({ ports: true }) must leave zero orphan pages.
+  controller.setHover(null);
   controller.select('a');
   highlights.sync(controller.getHighlights());
   const origPort = portsA[0]!;
@@ -1073,4 +1089,272 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
   );
   detachHighlights.dispose();
   highlights.dispose();
+});
+
+it('guards summary/direct/hit/handle detach edges and keeps highlights flush atomic across reentrancy and failures', () => {
+  // 1. LOD buildSummaries throws RangeError (never TypeError) if node.ports detaches chunk columns.
+  const summarySnap = packScene(layout);
+  const summaryNode = summarySnap.nodes[0]!;
+  const summaryPorts = summaryNode.ports;
+  let portReads = 0;
+  Object.defineProperty(summaryNode, 'ports', {
+    get() {
+      if (++portReads === 2) {
+        const buf = summarySnap.chunks[0]!.nodes.entityIndex.buffer;
+        structuredClone(buf, { transfer: [buf] });
+      }
+      return summaryPorts;
+    },
+  });
+  expect(() =>
+    prepareScene(summarySnap, world, 'detach-summary', { lod: { maxInstances: 100 } }),
+  ).toThrow(new RangeError('Invalid or detached snapshot chunk'));
+  expect(portReads).toBe(2);
+
+  // 2. Direct-mode multi-buffer column detach on the last row throws RangeError.
+  const directMulti = packScene(layout);
+  const dmChunk0 = directMulti.chunks[0]!;
+  const separateU = new Float32Array(dmChunk0.nodes.u);
+  const dmSnap: SceneSnapshot = {
+    ...directMulti,
+    chunks: [
+      { ...dmChunk0, nodes: { ...dmChunk0.nodes, u: separateU } },
+      ...directMulti.chunks.slice(1),
+    ],
+  };
+  const dmLastNode = dmSnap.nodes[1]!;
+  const dmLastAttrs = dmLastNode.attributes;
+  let dmReads = 0;
+  Object.defineProperty(dmLastNode, 'attributes', {
+    get() {
+      if (++dmReads === 2) {
+        const buf = separateU.buffer;
+        structuredClone(buf, { transfer: [buf] });
+      }
+      return dmLastAttrs;
+    },
+  });
+  expect(() => prepareScene(dmSnap, world, 'detach-direct-multi')).toThrow(
+    new RangeError('Invalid or detached snapshot chunk'),
+  );
+  expect(dmReads).toBe(2);
+
+  // 3. Landmark validateHit captures untrusted getters before assertSlotAttached (throws RangeError, not TypeError).
+  const hitSnap = packScene(layout);
+  const hitCtrl = createInteractionController({ snapshot: hitSnap });
+  const landmarkTarget = hitCtrl.getTarget('c')!;
+  expect(landmarkTarget.kind).toBe('landmark');
+  if (landmarkTarget.kind !== 'landmark') {
+    throw new Error('Expected landmark target');
+  }
+  const hitObj = {
+    kind: 'landmark' as const,
+    id: landmarkTarget.id,
+    geometryRevision: hitSnap.geometryRevision,
+    address: landmarkTarget.address,
+    fragmentIndex: landmarkTarget.fragmentIndex,
+    fragmentId: landmarkTarget.fragmentId,
+    landmarkKind: landmarkTarget.landmarkKind,
+    worldPoint: { u: 0, v: 0, z: 0 },
+    get containerId() {
+      const buf = hitSnap.chunks[0]!.landmarks.entityIndex.buffer;
+      if (buf.byteLength > 0) {
+        structuredClone(buf, { transfer: [buf] });
+      }
+      return landmarkTarget.containerId;
+    },
+  };
+  expect(() => hitCtrl.applyClickHit(hitObj)).toThrow(RangeError);
+
+  // 4. openSnapshot.patchAttribute catches detached swapped entityIndex triggered inside geometryRevision.
+  const swapSnap = packScene(layout);
+  const swapChunk = swapSnap.chunks[0]!;
+  const swapOrigRev = swapChunk.geometryRevision;
+  const swappedIds = new Uint32Array(swapChunk.nodes.entityIndex);
+  let swapArmed = false;
+  const swapHandle = openSnapshot(swapSnap);
+  Object.defineProperty(swapChunk.nodes, 'entityIndex', { value: swappedIds, configurable: true });
+  Object.defineProperty(swapChunk, 'geometryRevision', {
+    get() {
+      if (swapArmed) {
+        swapArmed = false;
+        const buf = swappedIds.buffer;
+        structuredClone(buf, { transfer: [buf] });
+      }
+      return swapOrigRev;
+    },
+  });
+  swapArmed = true;
+  expect(() => swapHandle.patchAttribute('a', 'weight', 5)).toThrow(
+    'Cannot patch a transferred snapshot',
+  );
+  expect('weight' in swapSnap.nodes[0]!.attributes).toBe(false);
+
+  // 5. Detached chunk.origin throws RangeError in setDebug, container highlight, and never bricks append().
+  const originSnap = packScene(layout);
+  const originRegistered = new Set<string>();
+  const originBackend = {
+    setChunk(id: string, chunk: unknown) {
+      if (chunk === null) {
+        originRegistered.delete(id);
+      } else {
+        originRegistered.add(id);
+      }
+    },
+    setOverlay(id: string, overlay: { readonly revision: number } | null) {
+      expect(originRegistered.has(id)).toBe(true);
+      void overlay;
+    },
+  };
+  const originCtrl = createInteractionController({ snapshot: originSnap });
+  const originHighlights = createHighlights(originBackend, originSnap, world, 'oh:', {}, false);
+  originCtrl.select('a');
+  originHighlights.sync(originCtrl.getHighlights());
+  const originBuf = originSnap.chunks[0]!.origin.buffer;
+  structuredClone(originBuf, { transfer: [originBuf] });
+  expect(() => originHighlights.setDebug({ footprint: true })).toThrow(
+    new RangeError('Invalid or detached snapshot chunk'),
+  );
+  // Every page emitted by append() must remain registered on the backend.
+  const emittedAfterOriginFail: string[] = [];
+  originHighlights.append(0, 'isometric', 'full', emittedAfterOriginFail, 0);
+  expect(emittedAfterOriginFail.length).toBeGreaterThan(0);
+  for (const id of emittedAfterOriginFail) {
+    expect(originRegistered.has(id)).toBe(true);
+  }
+  originCtrl.select('root');
+  const rootTargets = originCtrl.getHighlights();
+  expect(() => originHighlights.sync(rootTargets)).toThrow(
+    new RangeError('Invalid or detached snapshot chunk'),
+  );
+  originHighlights.dispose();
+  expect(originRegistered.size).toBe(0);
+
+  // 6. Reentrant apply(['a']) inside backend.setChunk during flush() leaves 0 orphans and 0 empty polylines.
+  const flushSnap = packScene(layout);
+  const flushCtrl = createInteractionController({ snapshot: flushSnap });
+  const flushRegistered = new Set<string>();
+  let reenterFlush = true;
+  const flushHighlights = createHighlights(
+    {
+      setChunk(id: string, chunk: unknown) {
+        if (chunk === null) {
+          flushRegistered.delete(id);
+          return;
+        }
+        flushRegistered.add(id);
+        if (reenterFlush) {
+          reenterFlush = false;
+          flushHighlights.apply(['a']);
+        }
+      },
+      setOverlay(
+        id: string,
+        overlay: { readonly polylines?: readonly { readonly segments: Float64Array }[] } | null,
+      ) {
+        expect(flushRegistered.has(id)).toBe(true);
+        for (const line of overlay?.polylines ?? []) {
+          expect(line.segments.length).toBeGreaterThan(0);
+        }
+      },
+    },
+    flushSnap,
+    world,
+    'fl:',
+    {},
+    false,
+  );
+  flushCtrl.select('a');
+  flushHighlights.sync(flushCtrl.getHighlights());
+  expect(reenterFlush).toBe(false);
+  expect(flushRegistered.size).toBe(0);
+  flushHighlights.dispose();
+
+  // 7. Failed upload on a new revision===0 page still releases dropped GPU pages first and rolls back cleanly.
+  const failSnap = packScene(layout);
+  const failCtrl = createInteractionController({ snapshot: failSnap });
+  const failRegistered = new Set<string>();
+  let failNextCreate = false;
+  const failBackend = {
+    setChunk(id: string, chunk: unknown) {
+      if (chunk === null) {
+        failRegistered.delete(id);
+        return;
+      }
+      if (failNextCreate) {
+        failNextCreate = false;
+        throw new RangeError('Simulated chunk upload failure');
+      }
+      failRegistered.add(id);
+    },
+    setOverlay(id: string) {
+      expect(failRegistered.has(id)).toBe(true);
+    },
+  };
+  const failHighlights = createHighlights(failBackend, failSnap, world, 'fail:', {}, false);
+  failCtrl.select('a');
+  failHighlights.sync(failCtrl.getHighlights());
+  const droppedSelectedIds = Array.from(failRegistered);
+  expect(droppedSelectedIds.length).toBeGreaterThan(0);
+  // Switching from selected('a') to hovered('b') drops all selected pages and creates new hovered pages.
+  failCtrl.clearSelection();
+  failCtrl.setHover('b');
+  failNextCreate = true;
+  expect(() => failHighlights.sync(failCtrl.getHighlights())).toThrow(
+    'Simulated chunk upload failure',
+  );
+  expect(failNextCreate).toBe(false);
+  // Phase 1 must have released every dropped page before Phase 2 threw.
+  for (const droppedId of droppedSelectedIds) {
+    expect(failRegistered.has(droppedId)).toBe(false);
+  }
+  // Every emitted page must be registered on failBackend (no rolled-back revision===0 page left behind).
+  const emittedAfterUploadFail: string[] = [];
+  failHighlights.append(0, 'isometric', 'full', emittedAfterUploadFail, 0);
+  failHighlights.append(0, 'plan', 'full', emittedAfterUploadFail, emittedAfterUploadFail.length);
+  for (const id of emittedAfterUploadFail) {
+    expect(failRegistered.has(id)).toBe(true);
+  }
+  failHighlights.dispose();
+  expect(failRegistered.size).toBe(0);
+
+  // 8. LOD appendLod throws RangeError when entityIndex is detached on a cached entry (never silent 'coarse').
+  const lodSnap = packScene(layout);
+  const lodCtrl = createInteractionController({ snapshot: lodSnap });
+  const lodRegistered = new Set<string>();
+  const lodBackend = {
+    setChunk(id: string, chunk: unknown) {
+      if (chunk === null) {
+        lodRegistered.delete(id);
+      } else {
+        lodRegistered.add(id);
+      }
+    },
+    setOverlay(id: string) {
+      expect(lodRegistered.has(id)).toBe(true);
+    },
+  };
+  const lodHighlights = createHighlights(lodBackend, lodSnap, world, 'lod:', {}, true);
+  lodCtrl.select('a');
+  lodHighlights.sync(lodCtrl.getHighlights());
+  const lodView = {
+    targets: {
+      unsupported: false,
+      slots: [1],
+      visible: (id: string) => id === 'a',
+      parent: () => -1,
+    },
+    detailAt: (rank: number) =>
+      Number.isInteger(rank) && rank === 0 ? ('full' as const) : undefined,
+  };
+  const out: string[] = [];
+  lodHighlights.appendLod(lodView, 'isometric', () => [], 'mandatory', out, 0);
+  expect(out.length).toBeGreaterThan(0);
+  const lodNodeBuf = lodSnap.chunks[0]!.nodes.entityIndex.buffer;
+  structuredClone(lodNodeBuf, { transfer: [lodNodeBuf] });
+  expect(() => lodHighlights.appendLod(lodView, 'isometric', () => [], 'mandatory', [], 0)).toThrow(
+    new RangeError('Invalid or detached snapshot chunk'),
+  );
+  lodHighlights.dispose();
+  expect(lodRegistered.size).toBe(0);
 });

@@ -87,8 +87,12 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
         return owners[rank]!;
       },
       detailAt(rank: number) {
-        const part = owners[rank]!;
-        return part < 0 ? undefined : this.level[part] === FULL ? 'full' : 'coarse';
+        const part = owners[rank];
+        return part === undefined || part < 0
+          ? undefined
+          : this.level[part] === FULL
+            ? 'full'
+            : 'coarse';
       },
       clear() {
         for (let i = 0; i < this.visibleInstances; i++) {

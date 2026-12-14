@@ -1,4 +1,4 @@
-import { check, isBufferAttached, isBufferList, isPlainObject } from '../guards.js';
+import { check, isBufferAttached, isPlainObject } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
@@ -166,22 +166,10 @@ function chunkTableKey(chunk: number, isLandmark: boolean): number {
   return chunk * 2 + (isLandmark ? 1 : 0);
 }
 
-function isTableBufferAttached(entry: ArrayBuffer | readonly ArrayBuffer[]): boolean {
-  if (!isBufferList(entry)) {
-    return isBufferAttached(entry);
-  }
-  for (let i = 0; i < entry.length; i++) {
-    if (!isBufferAttached(entry[i]!)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 function assertTableAttached(index: TargetIndex, ci: number, isLandmark: boolean): void {
   const tableBuf = (isLandmark ? index.chunkLandmarkBuffers : index.chunkNodeBuffers)[ci]!;
   check(
-    isBufferAttached(index.chunkOriginBuffers[ci]!) && isTableBufferAttached(tableBuf),
+    isBufferAttached(index.chunkOriginBuffers[ci]!) && isBufferAttached(tableBuf),
     'Interaction snapshot has detached geometry',
   );
 }
@@ -199,8 +187,8 @@ export function assertChunkAttached(index: TargetIndex, ci: number): void {
   const landmarkBuf = index.chunkLandmarkBuffers[ci]!;
   check(
     isBufferAttached(index.chunkOriginBuffers[ci]!) &&
-      isTableBufferAttached(nodeBuf) &&
-      (landmarkBuf === nodeBuf || isTableBufferAttached(landmarkBuf)),
+      isBufferAttached(nodeBuf) &&
+      (landmarkBuf === nodeBuf || isBufferAttached(landmarkBuf)),
     'Interaction snapshot has detached geometry',
   );
 }
@@ -367,6 +355,13 @@ export function validateHit(
       (face === undefined || face === 'top' || face === 'uMax' || face === 'vMax'),
     'Invalid pick entity, address, or face',
   );
+  const addressChunk = address.chunk;
+  const addressKind = address.kind;
+  const addressRow = address.row;
+  const hitFragmentIndex = hit.fragmentIndex;
+  const hitFragmentId = hit.fragmentId;
+  const hitContainerId = hit.containerId;
+  const hitLandmarkKind = kind === 'landmark' ? hit.landmarkKind : undefined;
   assertSlotAttached(index, slot);
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
@@ -376,13 +371,13 @@ export function validateHit(
   const fragmentIndex = columns.fragmentIndex[row]!;
   const fragment = snapshot.fragments[fragmentIndex]!;
   check(
-    address.chunk === ci &&
-      address.kind === table &&
-      address.row === row &&
-      hit.fragmentIndex === fragmentIndex &&
-      hit.fragmentId === fragment.fragmentId &&
-      hit.containerId === fragment.logicalContainerId &&
-      (kind === 'node' || hit.landmarkKind === snapshot.landmarks[columns.entityIndex[row]!]!.kind),
+    addressChunk === ci &&
+      addressKind === table &&
+      addressRow === row &&
+      hitFragmentIndex === fragmentIndex &&
+      hitFragmentId === fragment.fragmentId &&
+      hitContainerId === fragment.logicalContainerId &&
+      (kind === 'node' || hitLandmarkKind === snapshot.landmarks[columns.entityIndex[row]!]!.kind),
     'Pick result does not match the scene entity',
   );
   return id;

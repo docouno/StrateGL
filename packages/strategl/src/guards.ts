@@ -118,7 +118,7 @@ export function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
   return arrayBufferResizableGetter?.call(buffer) === true;
 }
 
-export const canCheckDetachedArrayBuffer: boolean = arrayBufferDetachedGetter !== undefined;
+const canCheckDetachedArrayBuffer: boolean = arrayBufferDetachedGetter !== undefined;
 
 export function isDetachedArrayBuffer(buffer: ArrayBuffer): boolean {
   return arrayBufferDetachedGetter!.call(buffer);
@@ -150,16 +150,28 @@ export function readAttachedArrayBuffer(buffer: unknown): ArrayBuffer {
   return buffer;
 }
 
-export function isBufferList(
+function isBufferList(
   entry: ArrayBuffer | readonly ArrayBuffer[],
 ): entry is readonly ArrayBuffer[] {
   return Array.isArray(entry);
 }
 
-export function isBufferAttached(buffer: ArrayBuffer): boolean {
+function isSingleBufferAttached(buffer: ArrayBuffer): boolean {
   return canCheckDetachedArrayBuffer
     ? !isDetachedArrayBuffer(buffer)
     : isAttachedArrayBuffer(buffer);
+}
+
+export function isBufferAttached(entry: ArrayBuffer | readonly ArrayBuffer[]): boolean {
+  if (!isBufferList(entry)) {
+    return isSingleBufferAttached(entry);
+  }
+  for (let i = 0; i < entry.length; i++) {
+    if (!isSingleBufferAttached(entry[i]!)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function assertBuffersAttached(
@@ -167,13 +179,6 @@ export function assertBuffersAttached(
   message: string,
 ): void {
   for (let i = 0; i < buffers.length; i++) {
-    const entry = buffers[i]!;
-    if (isBufferList(entry)) {
-      for (let j = 0; j < entry.length; j++) {
-        check(isBufferAttached(entry[j]!), message);
-      }
-    } else {
-      check(isBufferAttached(entry), message);
-    }
+    check(isBufferAttached(buffers[i]!), message);
   }
 }

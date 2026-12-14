@@ -161,6 +161,9 @@ function groundRects(
   chunk: Chunk,
   fragment: PackedFragment,
 ): { rect: GroundRect; clip: GroundRect } {
+  const originU = chunk.origin[0];
+  const originV = chunk.origin[1];
+  check(originU !== undefined && originV !== undefined, 'Invalid or detached snapshot chunk');
   const rect = {
     minU: fragment.u,
     minV: fragment.v,
@@ -168,8 +171,8 @@ function groundRects(
     maxV: fragment.v + fragment.spanV,
   };
   const clip = {
-    minU: Math.max(rect.minU, chunk.origin[0]!),
-    minV: Math.max(rect.minV, chunk.origin[1]!),
+    minU: Math.max(rect.minU, originU),
+    minV: Math.max(rect.minV, originV),
     maxU: Math.min(rect.maxU, boundary(origin.u, chunk.cellU + 1)),
     maxV: Math.min(rect.maxV, boundary(origin.v, chunk.cellV + 1)),
   };
