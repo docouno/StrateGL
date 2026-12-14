@@ -10,7 +10,7 @@ import {
 } from './packed-tree.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import type { SceneSnapshot } from './snapshot.js';
-import { validateSceneSnapshot } from './validate-snapshot.js';
+import { validateSceneSnapshot, type ValidatedSnapshotStructure } from './validate-snapshot.js';
 
 export { SPATIAL_NODE_SIZE } from './packed-tree.js';
 
@@ -355,7 +355,9 @@ function writeObjectLeaves(
   }
 }
 
-export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
+export function buildSpatialIndexFromValidated(
+  validated: ValidatedSnapshotStructure,
+): SpatialIndex {
   const {
     geometryRevision,
     chunkCount,
@@ -369,7 +371,7 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
     chunkLandmarkCounts,
     chunkNodes: validatedChunkNodes,
     chunkLandmarks: validatedChunkLandmarks,
-  } = validateSceneSnapshot(snapshot);
+  } = validated;
   const entityCount = totalNodeCount + totalLandmarkCount;
   const chunkNodes = treeNodeCount(chunkCount);
   const chunkLevels = treeLevelCount(chunkCount);
@@ -511,4 +513,8 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
     entityCount,
     buffer,
   });
+}
+
+export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
+  return buildSpatialIndexFromValidated(validateSceneSnapshot(snapshot));
 }

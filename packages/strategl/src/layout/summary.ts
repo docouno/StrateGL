@@ -1,4 +1,4 @@
-import { check } from '../guards.js';
+import { check, typedArrayLength } from '../guards.js';
 import type { RowAddress } from './handle.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
@@ -151,16 +151,17 @@ export function buildSummaries(
 ): SummaryModel {
   const { fragments } = snapshot;
   check(
-    !snapshot.corridorIds.length && !snapshot.edgeSpans.startU.length,
+    !snapshot.corridorIds.length && !typedArrayLength(snapshot.edgeSpans.startU),
     'Summary regions do not support corridors or routed edges',
   );
   const byId = new Map<string, Leaf>();
-  const direct = fragments.map((): SummaryPeak[] => []);
+  const direct = Array.from({ length: fragments.length }, (): SummaryPeak[] => []);
   const leaves = new Array<Leaf>(snapshot.nodes.length + snapshot.landmarks.length);
-  snapshot.chunks.forEach((chunk, index) => {
+  for (let index = 0; index < snapshot.chunks.length; index++) {
+    const chunk = snapshot.chunks[index]!;
     for (const kind of ['nodes', 'landmarks'] as const) {
       const columns = chunk[kind];
-      for (let row = 0; row < columns.entityIndex.length; row++) {
+      for (let row = 0, count = typedArrayLength(columns.entityIndex); row < count; row++) {
         const entity = columns.entityIndex[row]!;
         const { id, containerId, ports } = snapshot[kind][entity]!;
         const fragmentIndex = columns.fragmentIndex[row]!;
@@ -200,15 +201,15 @@ export function buildSummaries(
           peak.heightEnvelope <= fragment.bounds.maxHeightZ,
           'Summary bounds exclude a height envelope',
         );
-        for (const port of ports) {
-          check(port.z <= fragment.bounds.maxHeightZ, 'Summary bounds exclude a port');
+        for (let p = 0; p < ports.length; p++) {
+          check(ports[p]!.z <= fragment.bounds.maxHeightZ, 'Summary bounds exclude a port');
         }
         direct[fragmentIndex]!.push(peak);
         byId.set(id, leaf);
         leaves[peak.rank] = leaf;
       }
     }
-  });
+  }
 
   const { order, regionByFragment, regionByRank } = buildSummaryTree(snapshot, direct);
   const regions = new Array<SummaryRegion>(order.length);

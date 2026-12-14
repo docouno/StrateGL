@@ -20,11 +20,20 @@ import {
   type SectionColumns,
 } from './columns.js';
 import { axisRange, boundary, groundAxisRange, local, type AxisRange } from './grid.js';
-import type { Point, Port, SpatialFragment } from './model.js';
+import type { Edge, LayoutLeaf, Point, Port, SpatialFragment } from './model.js';
 import { pathParameter } from './path.js';
+import {
+  buildRouteIndex,
+  captureLeaves,
+  readRouteEdgeEntry,
+  validateLeaves,
+  type RouteEdgeEntry,
+  type RouteIndex,
+  type RoutePrimaryBox,
+} from './route-index.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
 import { SNAPSHOT_VERSION, type Bounds, type Chunk, type SceneSnapshot } from './snapshot.js';
-import { indexPorts, isDistinctSpan } from './validation.js';
+import { indexPorts, isDistinctSpan, portNames, readPorts } from './validation.js';
 
 export type MutableBounds = { -readonly [K in keyof Bounds]: Bounds[K] };
 
@@ -41,6 +50,7 @@ export interface ValidatedSnapshotStructure {
   readonly chunkLandmarkCounts: Uint32Array;
   readonly chunkNodes: readonly (ObjectColumns | null)[];
   readonly chunkLandmarks: readonly (ObjectColumns | null)[];
+  readonly routing?: RouteIndex;
 }
 
 export interface ValidatedTargetData {
@@ -69,6 +79,8 @@ interface TargetBuffers {
 }
 
 const UNSET = 0xffffffff;
+const EMPTY_LEAVES: readonly LayoutLeaf[] = [];
+const EMPTY_PORT_MAP: ReadonlyMap<string, Port> = new Map();
 
 export function hasValidOrigin(origin: unknown): origin is Float64Array<ArrayBuffer> {
   return (
@@ -474,15 +486,20 @@ function validateGround(
   }
 }
 
-export function validateSceneSnapshot(snapshot: SceneSnapshot): ValidatedSnapshotStructure;
 export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
-  collectTargets: true,
+  options?: { readonly collectTargets?: false; readonly buildRouting?: boolean },
+): ValidatedSnapshotStructure;
+export function validateSceneSnapshot(
+  snapshot: SceneSnapshot,
+  options: { readonly collectTargets: true; readonly buildRouting?: false },
 ): ValidatedTargetData;
 export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
-  collectTargets = false,
+  options: { readonly collectTargets?: boolean; readonly buildRouting?: boolean } = {},
 ): ValidatedSnapshotStructure | ValidatedTargetData {
+  const collectTargets = options.collectTargets === true;
+  const buildRouting = options.buildRouting === true;
   check(isPlainObject(snapshot), 'Invalid scene snapshot header');
   const schemaVersion = snapshot.schemaVersion;
   const geometryRevision = snapshot.geometryRevision;
@@ -492,8 +509,27 @@ export function validateSceneSnapshot(
       geometryRevision >= 0,
     'Invalid scene snapshot header',
   );
-  const { u: gridU, v: gridV } = snapshot.origin;
+  const rawOrigin = snapshot.origin;
+  check(isPlainObject(rawOrigin), 'Invalid scene snapshot origin');
+  const gridU = rawOrigin.u;
+  const gridV = rawOrigin.v;
+  check(
+    typeof gridU === 'number' &&
+      Number.isFinite(gridU) &&
+      typeof gridV === 'number' &&
+      Number.isFinite(gridV),
+    'Invalid scene snapshot origin',
+  );
   const gridOrigin = { u: gridU, v: gridV };
+  const rawLeaves = snapshot.leaves;
+  check(Array.isArray(rawLeaves), 'Invalid snapshot leaves');
+  let leaves: readonly LayoutLeaf[] = EMPTY_LEAVES;
+  if (buildRouting) {
+    leaves = captureLeaves(rawLeaves);
+    check(leaves.length > 0, 'Scene snapshot has no routing layout');
+  } else if (rawLeaves.length > 0) {
+    validateLeaves(rawLeaves);
+  }
   const slots = collectTargets ? new Map<string, number>() : null;
   const ids = collectTargets ? null : new Set<string>();
   const containerSlots = slots ?? new Map<string, number>();
@@ -514,6 +550,9 @@ export function validateSceneSnapshot(
     parentIds.push(parentId);
   });
   const containerCount = containerIds.length;
+  for (let i = 0; i < leaves.length; i++) {
+    check(containerSlots.has(leaves[i]!.logicalContainerId), 'Unknown leaf owner');
+  }
   const depthBuf = new Int32Array(containerCount);
   validateDepths(
     containerCount,
@@ -532,6 +571,42 @@ export function validateSceneSnapshot(
     (slot) => containerIds[slot]!,
     'container parent',
   );
+  let routeParents: Map<string, string | null> | null = null;
+  let routeParentFirst: string[] | null = null;
+  let routePrimaryBoxes: Map<string, RoutePrimaryBox> | null = null;
+  let routeOwners: Map<string, ReadonlyMap<string, Port>> | null = null;
+  let routeFragmentMaxHeight: Float64Array | null = null;
+  let routeRequiredHeight: Float64Array | null = null;
+  if (buildRouting) {
+    routeParents = new Map<string, string | null>();
+    let maxDepth = 0;
+    for (let slot = 0; slot < containerCount; slot++) {
+      routeParents.set(containerIds[slot]!, parentIds[slot]!);
+      if (depthBuf[slot]! > maxDepth) {
+        maxDepth = depthBuf[slot]!;
+      }
+    }
+    const counts = new Uint32Array(maxDepth + 1);
+    for (let slot = 0; slot < containerCount; slot++) {
+      counts[depthBuf[slot]!]!++;
+    }
+    let offset = 0;
+    for (let d = 0; d <= maxDepth; d++) {
+      const next = offset + counts[d]!;
+      counts[d] = offset;
+      offset = next;
+    }
+    routeParentFirst = new Array<string>(containerCount);
+    for (let slot = 0; slot < containerCount; slot++) {
+      const d = depthBuf[slot]!;
+      routeParentFirst[counts[d]!] = containerIds[slot]!;
+      counts[d] = counts[d]! + 1;
+    }
+    routePrimaryBoxes = new Map<string, RoutePrimaryBox>();
+    routeOwners = new Map<string, ReadonlyMap<string, Port>>();
+    routeFragmentMaxHeight = new Float64Array(containerCount);
+    routeRequiredHeight = new Float64Array(containerCount);
+  }
   parentIds.length = 0;
 
   const fragmentIds = new Set<string>();
@@ -541,6 +616,14 @@ export function validateSceneSnapshot(
   const hostSlotsByContainer = new Int32Array(containerCount);
   const fragmentBoxes = collectTargets ? null : new Float64Array(containerCount * 4);
   const groundCoverage: GroundCoverage[] = [];
+  const tempBounds: MutableBounds = {
+    minU: 0,
+    minV: 0,
+    minZ: 0,
+    maxU: 0,
+    maxV: 0,
+    maxHeightZ: 0,
+  };
   let matchedPrimary = 0;
   forEachDense(snapshot.fragments, 'snapshot fragments', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot fragment');
@@ -579,9 +662,51 @@ export function validateSceneSnapshot(
     }
     const maxU = f64AddUp(u, spanU);
     const maxV = f64AddUp(v, spanV);
-    const ports = (raw as unknown as SpatialFragment).ports;
-    if (ports !== undefined) {
-      indexPorts(ports, spanU, spanV, id);
+    const rawPorts = (raw as unknown as SpatialFragment).ports;
+    let capturedPorts: readonly Port[] | undefined;
+    let portMap: Map<string, Port> | undefined;
+    if (rawPorts !== undefined) {
+      capturedPorts = readPorts(rawPorts, id);
+      portMap = indexPorts(capturedPorts, spanU, spanV, id);
+    }
+    if (buildRouting) {
+      const expectedHost = routeParents!.get(logicalContainerId) ?? logicalContainerId;
+      check(spatialHostId === expectedHost, `Invalid primary fragment or host: ${id}`);
+      readValidBounds(raw.bounds, tempBounds, 'Invalid routing fragment bounds');
+      check(
+        coversPrimary(
+          {
+            fragmentId: id,
+            logicalContainerId,
+            spatialHostId,
+            role,
+            u,
+            v,
+            spanU,
+            spanV,
+            ...(capturedPorts ? { ports: capturedPorts } : {}),
+          },
+          tempBounds,
+        ),
+        'Invalid routing fragment bounds',
+      );
+      routeFragmentMaxHeight![logicalSlot] = tempBounds.maxHeightZ;
+      let portHeight = 0;
+      if (capturedPorts) {
+        for (let p = 0; p < capturedPorts.length; p++) {
+          portHeight = Math.max(portHeight, capturedPorts[p]!.z);
+        }
+      }
+      routeRequiredHeight![logicalSlot] = portHeight;
+      routeOwners!.set(logicalContainerId, portMap ?? EMPTY_PORT_MAP);
+      routePrimaryBoxes!.set(logicalContainerId, {
+        fragmentId: id,
+        u,
+        v,
+        spanU,
+        spanV,
+        ports: portMap && portMap.size > 0 ? portMap : undefined,
+      });
     }
     const rangeU = groundAxisRange(gridU, u, u + spanU);
     const rangeV = groundAxisRange(gridV, v, v + spanV);
@@ -611,7 +736,9 @@ export function validateSceneSnapshot(
     (slot) => containerIds[slot]!,
     'spatial host',
   );
-  containerIds.length = 0;
+  if (!buildRouting) {
+    containerIds.length = 0;
+  }
 
   let fragmentDepths: Uint32Array | null = null;
   if (!collectTargets) {
@@ -621,10 +748,19 @@ export function validateSceneSnapshot(
     }
   }
 
+  const routeNodeIds: string[] | null = buildRouting ? [] : null;
+  const routeLandmarkIds: string[] | null = buildRouting ? [] : null;
+  const routeNodePorts: (ReadonlyMap<string, Port> | undefined)[] | null = buildRouting ? [] : null;
+  const routeLandmarkPorts: (ReadonlyMap<string, Port> | undefined)[] | null = buildRouting
+    ? []
+    : null;
+
   function validateEntity(
     raw: unknown,
     outSlots: number[],
     outPorts: Map<number, SnapshotPorts>,
+    outRouteIds: string[] | null,
+    outRoutePorts: (ReadonlyMap<string, Port> | undefined)[] | null,
   ): Record<string, unknown> {
     check(isPlainObject(raw), 'Invalid snapshot entity');
     const id = readId(raw.id);
@@ -639,14 +775,18 @@ export function validateSceneSnapshot(
     }
     const ports = raw.ports;
     check(Array.isArray(ports), 'Invalid snapshot port list');
+    let portMap: ReadonlyMap<string, Port> | undefined;
     if (ports.length > 0) {
       const values: Port[] = [];
       forEachDense(ports, 'snapshot ports', (port) => {
         check(isPlainObject(port), 'Invalid snapshot port');
-        const { id, side, u, v, z } = port as unknown as Port;
-        values.push({ id, side, u, v, z });
+        const { id: portId, side, u, v, z } = port as unknown as Port;
+        values.push({ id: portId, side, u, v, z });
       });
       outPorts.set(outSlots.length, { id, ports: values });
+      if (buildRouting) {
+        portMap = portNames(values, id);
+      }
     }
     if (slots !== null) {
       const prevSize = slots.size;
@@ -672,21 +812,34 @@ export function validateSceneSnapshot(
       'Unknown entity container',
     );
     outSlots.push(containerSlot);
+    if (buildRouting) {
+      routeOwners!.set(id, portMap ?? EMPTY_PORT_MAP);
+      outRouteIds!.push(id);
+      outRoutePorts!.push(portMap);
+    }
     return raw;
   }
   const nodeContainerSlots: number[] = [];
   const nodePorts = new Map<number, SnapshotPorts>();
   forEachDense(snapshot.nodes, 'snapshot nodes', (raw) => {
-    validateEntity(raw, nodeContainerSlots, nodePorts);
+    validateEntity(raw, nodeContainerSlots, nodePorts, routeNodeIds, routeNodePorts);
   });
   const landmarkContainerSlots: number[] = [];
   const landmarkPorts = new Map<number, SnapshotPorts>();
   forEachDense(snapshot.landmarks, 'snapshot landmarks', (raw) => {
-    const entity = validateEntity(raw, landmarkContainerSlots, landmarkPorts);
+    const entity = validateEntity(
+      raw,
+      landmarkContainerSlots,
+      landmarkPorts,
+      routeLandmarkIds,
+      routeLandmarkPorts,
+    );
     readId(entity.kind);
   });
-  if (slots === null) {
+  if (slots === null && !buildRouting) {
     containerSlots.clear();
+    ids!.clear();
+  } else if (slots === null) {
     ids!.clear();
   }
 
@@ -740,6 +893,27 @@ export function validateSceneSnapshot(
   const edgeCount = edges.length;
   const corridorSpans = readGeometryColumns(snapshot.corridorSpans, 'pathSpan', checkedBuffers);
   const edgeSpans = readGeometryColumns(snapshot.edgeSpans, 'pathSpan', checkedBuffers);
+  let routingEdges: Map<string, RouteEdgeEntry> | null = null;
+  if (buildRouting) {
+    check(
+      corridorCount === 0 && typedArrayLength(edgeSpans.startU) === 0,
+      'Routing snapshot must not contain static paths',
+    );
+    routingEdges = new Map<string, RouteEdgeEntry>();
+    forEachDense(edges, 'snapshot edges', (raw) => {
+      check(isPlainObject(raw), 'Invalid snapshot edge');
+      const { id, source, target, directed, weight } = raw as unknown as Edge;
+      const edgeId = readId(id);
+      check(!routingEdges!.has(edgeId), `Duplicate snapshot edge ID: ${edgeId}`);
+      check(typeof directed === 'boolean', 'Invalid snapshot edge directed flag');
+      check(
+        weight === undefined ||
+          (typeof weight === 'number' && Number.isFinite(weight) && weight >= 0),
+        'Invalid routing weight',
+      );
+      routingEdges!.set(edgeId, readRouteEdgeEntry(source, target, routeOwners!, edgeId));
+    });
+  }
   const groundTables: GroundColumns[] = [];
   const corridorTables: SectionColumns[] = [];
   const edgeTables: SectionColumns[] = [];
@@ -936,6 +1110,115 @@ export function validateSceneSnapshot(
       fragmentMaxChunk: targets.fragmentMaxChunk,
     };
   }
+  let routing: RouteIndex | undefined;
+  if (buildRouting) {
+    for (let i = 0; i < chunkCount; i++) {
+      const nodeCols = chunkNodes[i]!;
+      if (nodeCols !== null) {
+        const count = chunkNodeCounts[i]!;
+        for (let row = 0; row < count; row++) {
+          const entity = nodeCols.entityIndex[row]!;
+          const cSlot = nodeContainerSlots[entity]!;
+          const h = nodeCols.heightEnvelope[row]!;
+          if (h > routeRequiredHeight![cSlot]!) {
+            routeRequiredHeight![cSlot] = h;
+          }
+          const authored = nodePorts.get(entity);
+          if (authored) {
+            for (let p = 0; p < authored.ports.length; p++) {
+              const pz = authored.ports[p]!.z;
+              if (pz > routeRequiredHeight![cSlot]!) {
+                routeRequiredHeight![cSlot] = pz;
+              }
+            }
+          }
+        }
+      }
+      const landmarkCols = chunkLandmarks[i]!;
+      if (landmarkCols !== null) {
+        const count = chunkLandmarkCounts[i]!;
+        for (let row = 0; row < count; row++) {
+          const entity = landmarkCols.entityIndex[row]!;
+          const cSlot = landmarkContainerSlots[entity]!;
+          const h = landmarkCols.heightEnvelope[row]!;
+          if (h > routeRequiredHeight![cSlot]!) {
+            routeRequiredHeight![cSlot] = h;
+          }
+          const authored = landmarkPorts.get(entity);
+          if (authored) {
+            for (let p = 0; p < authored.ports.length; p++) {
+              const pz = authored.ports[p]!.z;
+              if (pz > routeRequiredHeight![cSlot]!) {
+                routeRequiredHeight![cSlot] = pz;
+              }
+            }
+          }
+        }
+      }
+    }
+    for (let i = routeParentFirst!.length - 1; i >= 0; i--) {
+      const id = routeParentFirst![i]!;
+      const cSlot = containerSlots.get(id)!;
+      const height = routeRequiredHeight![cSlot]!;
+      check(routeFragmentMaxHeight![cSlot]! >= height, 'Invalid routing fragment bounds');
+      const parent = routeParents!.get(id)!;
+      if (parent !== null) {
+        const pSlot = containerSlots.get(parent)!;
+        if (height > routeRequiredHeight![pSlot]!) {
+          routeRequiredHeight![pSlot] = height;
+        }
+      }
+    }
+    routing = buildRouteIndex({
+      origin: gridOrigin,
+      parentFirst: routeParentFirst!,
+      parents: routeParents!,
+      primaryBoxes: routePrimaryBoxes!,
+      leaves,
+      visitObjects(visit) {
+        for (let i = 0; i < chunkCount; i++) {
+          const origin = chunkOrigins[i]!;
+          const ou = origin[0]!;
+          const ov = origin[1]!;
+          const nodeCols = chunkNodes[i]!;
+          if (nodeCols !== null) {
+            const count = chunkNodeCounts[i]!;
+            for (let row = 0; row < count; row++) {
+              const entity = nodeCols.entityIndex[row]!;
+              visit(
+                routeNodeIds![entity]!,
+                containerIds[nodeContainerSlots[entity]!]!,
+                ou + nodeCols.u[row]!,
+                ov + nodeCols.v[row]!,
+                nodeCols.spanU[row]!,
+                nodeCols.spanV[row]!,
+                nodeCols.baseZ[row]!,
+                routeNodePorts![entity],
+              );
+            }
+          }
+          const landmarkCols = chunkLandmarks[i]!;
+          if (landmarkCols !== null) {
+            const count = chunkLandmarkCounts[i]!;
+            for (let row = 0; row < count; row++) {
+              const entity = landmarkCols.entityIndex[row]!;
+              visit(
+                routeLandmarkIds![entity]!,
+                containerIds[landmarkContainerSlots[entity]!]!,
+                ou + landmarkCols.u[row]!,
+                ov + landmarkCols.v[row]!,
+                landmarkCols.spanU[row]!,
+                landmarkCols.spanV[row]!,
+                landmarkCols.baseZ[row]!,
+                routeLandmarkPorts![entity],
+              );
+            }
+          }
+        }
+      },
+      edges: routingEdges!,
+    });
+  }
   return {
     geometryRevision,
     chunkCount,
@@ -949,5 +1232,6 @@ export function validateSceneSnapshot(
     chunkLandmarkCounts,
     chunkNodes,
     chunkLandmarks,
+    ...(routing ? { routing } : {}),
   };
 }

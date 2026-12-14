@@ -1,14 +1,15 @@
+import { typedArrayLength } from '../guards.js';
 import { boundary } from '../layout/grid.js';
 import { f64AddUp } from '../layout/round-bounds.js';
 import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import type { SpatialIndex } from '../layout/spatial-index.js';
 
 function rowCount(chunk: Chunk) {
-  return chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length;
+  return typedArrayLength(chunk.nodes.entityIndex) + typedArrayLength(chunk.landmarks.entityIndex);
 }
 
 function rankAt(chunk: Chunk, row: number, nodes: number) {
-  const count = chunk.nodes.entityIndex.length;
+  const count = typedArrayLength(chunk.nodes.entityIndex);
   return row < count
     ? chunk.nodes.entityIndex[row]!
     : nodes + chunk.landmarks.entityIndex[row - count]!;
@@ -231,7 +232,9 @@ export function orderedPlanChunks(
   let next = 0;
   let natural = true;
   const unordered = new Set<number>();
-  snapshot.chunks.forEach((chunk, ci) => {
+  const snapshotChunks = snapshot.chunks;
+  for (let ci = 0; ci < snapshotChunks.length; ci++) {
+    const chunk = snapshotChunks[ci]!;
     const count = rowCount(chunk);
     let previous = -1;
     for (let i = 0; i < count; i++) {
@@ -247,15 +250,15 @@ export function orderedPlanChunks(
       }
       previous = rank;
     }
-  });
+  }
   if (contiguous) {
     if (!natural) {
       const whole = new Uint32Array(0);
-      snapshot.chunks.forEach((chunk, ci) => {
-        if (rowCount(chunk)) {
+      for (let ci = 0; ci < snapshotChunks.length; ci++) {
+        if (rowCount(snapshotChunks[ci]!)) {
           orders.set(ci, whole);
         }
-      });
+      }
     }
     return orders;
   }
@@ -266,13 +269,14 @@ export function orderedPlanChunks(
   let right = -Infinity;
   let front = Infinity;
   let back = -Infinity;
-  for (const chunk of snapshot.chunks) {
+  for (let ci = 0; ci < snapshotChunks.length; ci++) {
+    const chunk = snapshotChunks[ci]!;
     const ou = chunk.origin[0]!;
     const ov = chunk.origin[1]!;
     const width = boundary(snapshot.origin.u, chunk.cellU + 1) - ou;
     const depth = boundary(snapshot.origin.v, chunk.cellV + 1) - ov;
     for (const { entityIndex, u, v, spanU, spanV } of [chunk.nodes, chunk.landmarks]) {
-      for (let i = 0; i < entityIndex.length; i++) {
+      for (let i = 0, len = typedArrayLength(entityIndex); i < len; i++) {
         const x = u[i]!;
         const y = v[i]!;
         if (x >= 0 && y >= 0 && spanU[i]! <= width - x && spanV[i]! <= depth - y) {
@@ -294,7 +298,8 @@ export function orderedPlanChunks(
   // query avoids enumerating chunk pairs when many long strips coincide.
   const chunks: number[] = [];
   let count = 0;
-  snapshot.chunks.forEach((chunk, ci) => {
+  for (let ci = 0; ci < snapshotChunks.length; ci++) {
+    const chunk = snapshotChunks[ci]!;
     const { minU, maxU, minV, maxV } = chunk.bounds;
     if (
       rowCount(chunk) &&
@@ -303,7 +308,7 @@ export function orderedPlanChunks(
       chunks.push(ci);
       count += rowCount(chunk);
     }
-  });
+  }
   if (chunks.length < 2 && !unordered.size) {
     return orders;
   }
@@ -328,7 +333,7 @@ export function orderedPlanChunks(
     const chunk = snapshot.chunks[ci]!;
     let ordinal = 0;
     for (const { entityIndex, u, v, spanU, spanV } of [chunk.nodes, chunk.landmarks]) {
-      for (let i = 0; i < entityIndex.length; i++) {
+      for (let i = 0, len = typedArrayLength(entityIndex); i < len; i++) {
         const rank = rankAt(chunk, ordinal++, nodes);
         sweep.put(subset?.[rank] ?? rank, ci, chunk.origin, u[i]!, v[i]!, spanU[i]!, spanV[i]!);
       }

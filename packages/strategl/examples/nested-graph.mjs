@@ -40,7 +40,7 @@ const direct = scene.nodes.find((item) => item.id === 'direct');
 const placement = scene.placements.find((item) => item.entityId === direct.id);
 const leaf = leaves.find((item) => item.logicalContainerId === direct.containerId);
 const { grid } = leaf;
-const snapshot = packScene(scene);
+const snapshot = packScene(layout);
 const index = buildSpatialIndex(snapshot);
 console.log({
   owner: direct.containerId,

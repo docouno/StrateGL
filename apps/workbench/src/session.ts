@@ -76,6 +76,9 @@ export function openSession(
     get scene() {
       return prepared.placed;
     },
+    get routing() {
+      return prepared.options.routing === true;
+    },
     apply(settings: Settings, action: 'change' | 'navigate' | 'restore' = 'change') {
       const restoreScene = action === 'restore';
       const changed = applied.scene !== settings.scene;

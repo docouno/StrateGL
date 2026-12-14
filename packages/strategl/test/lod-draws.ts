@@ -25,7 +25,7 @@ export interface DrawnSupport {
 // unit footprints, so each repeated box must land on a different placement.
 export function drawProbe(snapshot: SceneSnapshot) {
   const world = compileWorldPack(Prisms);
-  const binding = prepareScene(snapshot, world, 'flat', undefined, { maxInstances: 32_000 });
+  const binding = prepareScene(snapshot, world, 'flat', { lod: { maxInstances: 32_000 } });
   const index = buildTargetIndex(snapshot);
   const pages = new Map<string, RenderChunk>();
   const overlays = new Map<string, RenderOverlay>();
@@ -83,6 +83,7 @@ export function drawProbe(snapshot: SceneSnapshot) {
       camera,
       highlights,
       { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
+      () => true,
     );
     let last: Selection | undefined;
     let shown: RegionView | undefined;

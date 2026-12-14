@@ -122,7 +122,7 @@ export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
   return {
     snapshot,
     view: undefined,
-    ...validateSceneSnapshot(snapshot, true),
+    ...validateSceneSnapshot(snapshot, { collectTargets: true }),
   };
 }
 
@@ -184,7 +184,7 @@ function assertTableAttached(index: TargetIndex, ci: number, isLandmark: boolean
   );
 }
 
-function assertSlotAttached(index: TargetIndex, slot: number): void {
+export function assertSlotAttached(index: TargetIndex, slot: number): void {
   assertTableAttached(
     index,
     index.entityChunks[slot - index.containerCount]!,

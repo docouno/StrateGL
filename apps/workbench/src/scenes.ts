@@ -100,11 +100,29 @@ function sharedCorridors(): GraphLayout {
   );
 }
 
-export function buildPreset(scene: Exclude<ScenePreset, 'shared-corridors'>): PlacedScene {
+export function buildPreset(scene: ScenePreset): {
+  readonly input: PlacedScene | GraphLayout;
+  readonly placed: PlacedScene;
+  readonly options: SceneOptions;
+} {
+  if (scene === 'shared-corridors') {
+    const layout = sharedCorridors();
+    return {
+      input: layout,
+      placed: layout.scene,
+      options: { routing: true, lod: { maxInstances: 512 } },
+    };
+  }
   const preset = lodPresets[scene];
   if (preset) {
-    return layoutGraph(preset.graph()).scene;
+    const layout = layoutGraph(preset.graph());
+    return {
+      input: layout,
+      placed: layout.scene,
+      options: { lod: { maxInstances: preset.maxInstances } },
+    };
   }
+  let placed: PlacedScene;
   if (scene === 'nested-graph') {
     const node = (id: string, containerId: string, width = 1): Node => ({
       id,
@@ -113,7 +131,7 @@ export function buildPreset(scene: Exclude<ScenePreset, 'shared-corridors'>): Pl
       attributes: { metric: 0 },
       ports: [{ id: 'entry', side: 'vMin', u: 0.5, v: 0, z: 0 }],
     });
-    return layoutGraph({
+    const layout = layoutGraph({
       containers: [
         { id: 'root', parentId: null },
         { id: 'wrap', parentId: 'root' },
@@ -132,16 +150,18 @@ export function buildPreset(scene: Exclude<ScenePreset, 'shared-corridors'>): Pl
           target: { entityId: 'peer', portId: 'entry' },
         },
       ],
-    }).scene;
+    });
+    return { input: layout, placed: layout.scene, options: {} };
+  } else if (scene === 'multi-footprint') {
+    placed = multiFootprint();
+  } else {
+    placed = buildFlatScene({
+      nodeCount: scene === 'prisms-10k' ? 10000 : 100,
+      seed: 0,
+      origin: scene === 'far-coords' ? { u: 1_000_000, v: -1_000_000 } : { u: 0, v: 0 },
+    });
   }
-  if (scene === 'multi-footprint') {
-    return multiFootprint();
-  }
-  return buildFlatScene({
-    nodeCount: scene === 'prisms-10k' ? 10000 : 100,
-    seed: 0,
-    origin: scene === 'far-coords' ? { u: 1_000_000, v: -1_000_000 } : { u: 0, v: 0 },
-  });
+  return { input: placed, placed, options: {} };
 }
 
 export function preparePreset(scene: ScenePreset): {
@@ -149,18 +169,8 @@ export function preparePreset(scene: ScenePreset): {
   snapshot: SceneSnapshot;
   options: SceneOptions;
 } {
-  if (scene === 'shared-corridors') {
-    const routing = sharedCorridors();
-    return {
-      placed: routing.scene,
-      snapshot: packScene(routing.scene),
-      options: { routing, lod: { maxInstances: 512 } },
-    };
-  }
-  const placed = buildPreset(scene);
-  const preset = lodPresets[scene];
-  const options: SceneOptions = preset ? { lod: { maxInstances: preset.maxInstances } } : {};
-  return { placed, snapshot: packScene(placed), options };
+  const { input, placed, options } = buildPreset(scene);
+  return { placed, snapshot: packScene(input), options };
 }
 
 export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnapshot): void {

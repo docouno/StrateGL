@@ -1,4 +1,4 @@
-import { check } from '../guards.js';
+import { check, isPlainObject } from '../guards.js';
 import {
   attachAccessibility,
   type AccessibilityHandle,
@@ -10,12 +10,17 @@ import {
   type InteractionController,
   type InteractionControllerOptions,
 } from '../interaction/controller.js';
-import { getControllerTargetIndex } from '../interaction/target-index.js';
+import {
+  assertAttached,
+  buildTargetIndex,
+  getControllerTargetIndex,
+  type TargetIndex,
+} from '../interaction/target-index.js';
 import { SUMMARY } from '../layout/detail.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import type { AttributePatch } from '../layout/handle.js';
 import { prepareHighlight, type RequestedEdge, type EdgeHighlight } from './routing.js';
-import type { GraphLayout, Scalar } from '../layout/model.js';
+import type { Scalar } from '../layout/model.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import type { RenderBackendState, RenderFrame } from '../render/backend.js';
 import {
@@ -61,13 +66,20 @@ import type { FrameDetail, RegionView } from './region-view.js';
 import type { Selection } from './selector.js';
 import { createLodFrame } from './lod-pages.js';
 import { summaryTemplates } from './summary-pages.js';
-import { chooseDetail, prepareScene, type SceneBinding } from './scene.js';
+import {
+  chooseDetail,
+  prepareScene,
+  type PrepareSceneOptions,
+  type SceneBinding,
+} from './scene.js';
+
+export type { EdgeHighlight, FrameDetail };
 
 export type ReducedMotion = 'system' | boolean;
 
 export interface SceneOptions {
-  /** Enable on-demand routes on the grid that produced this snapshot. */
-  readonly routing?: GraphLayout;
+  /** Enable on-demand routes on the packed grid layout in this snapshot. */
+  readonly routing?: boolean;
   /** Adapt a grid scene recursively within a hard main-view instance limit. */
   readonly lod?: { readonly maxInstances: number };
   readonly containerAccents?: ReadonlyMap<string, string>;
@@ -136,8 +148,9 @@ export interface EngineStats {
 export interface Engine {
   readonly interaction: EngineInteraction;
   readonly specimens: readonly AssemblySpecimen[];
+  readonly highlightedEdgeId: string | null;
   setScene(snapshot: SceneSnapshot, options?: SceneOptions): void;
-  highlightEdge(edgeId: string | null): void;
+  setEdgeHighlight(edgeId: string | null): void;
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
   setWorldPack(pack: WorldPack): void;
   setViewMode(mode: ViewMode): void;
@@ -174,6 +187,27 @@ function checkMotion(value: ReducedMotion): void {
   check(value === 'system' || typeof value === 'boolean', 'Invalid reduced motion preference');
 }
 
+function readSceneOptions(options: SceneOptions): PrepareSceneOptions {
+  const { containerAccents, lod, routing } = options;
+  check(
+    lod === undefined || isPlainObject(lod),
+    'Expected a positive safe integer for lod.maxInstances',
+  );
+  const budget = lod?.maxInstances;
+  check(
+    lod === undefined || (typeof budget === 'number' && Number.isSafeInteger(budget) && budget > 0),
+    'Expected a positive safe integer for lod.maxInstances',
+  );
+  check(containerAccents !== null, 'Invalid container accents');
+  const accents = containerAccents === undefined ? undefined : new Map(containerAccents);
+  check(routing === undefined || typeof routing === 'boolean', 'Expected a boolean for routing');
+  return {
+    ...(accents === undefined ? {} : { containerAccents: accents }),
+    ...(budget === undefined ? {} : { lod: { maxInstances: budget } }),
+    ...(routing === undefined ? {} : { routing }),
+  };
+}
+
 function readFitOptions(options: FitOptions = {}): Required<FitOptions> {
   return {
     paddingCss: nonnegative(options.paddingCss ?? 0, 'paddingCss'),
@@ -199,6 +233,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     'Expected an HTML mount container',
   );
   check(!mounted.has(container), 'Container already has a mounted engine');
+  check(isPlainObject(options), 'Expected engine options');
   const snapshot = options.scene;
   check(!borrowed.has(snapshot), 'Scene is already mounted');
 
@@ -214,6 +249,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     onStateChange === undefined || typeof onStateChange === 'function',
     'Invalid onStateChange callback',
   );
+  // Read all host-supplied engine options before validating the snapshot so a
+  // getter on a later option cannot mutate the snapshot after TargetIndex capture.
+  const mode = options.viewMode;
+  const world = compileWorldPack(options.worldPack ?? Prisms);
+  const initialSceneOptions = readSceneOptions(options);
+  const rawAccessibility = options.accessibility;
+  check(
+    rawAccessibility === undefined || isPlainObject(rawAccessibility),
+    'Invalid accessibility options',
+  );
+  const accessibilityOptions = rawAccessibility === undefined ? undefined : { ...rawAccessibility };
+  const rawInteraction = options.interaction;
+  check(
+    rawInteraction === undefined || isPlainObject(rawInteraction),
+    'Expected interaction controller options',
+  );
+  const interactionOptions = rawInteraction === undefined ? undefined : { ...rawInteraction };
 
   const doc = container.ownerDocument;
   const surface = doc.createElement('div');
@@ -262,14 +314,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let mutationDepth = 0;
   let stateNotification: RenderBackendState | undefined;
   let loop = createFrameLoop(frame, clock);
-  const mode = options.viewMode;
   const camera = createViewportCamera({
     ...(mode === undefined ? {} : { mode }),
     invalidate,
     now: () => clock.now(),
   });
   const interactionBinding = createInteractionControllerWithLifetime(
-    { ...options.interaction, snapshot, invalidate },
+    { ...interactionOptions, snapshot, invalidate },
     () => !disposed,
     canPick,
     (id) => input?.recordHover(id),
@@ -277,14 +328,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   );
   // Reading interaction options can mount, edit and release the candidate.
   // Resolve its recipes and summaries only after those reads finish.
-  let scene: SceneBinding | null = prepareScene(
-    snapshot,
-    compileWorldPack(options.worldPack ?? Prisms),
-    'scene:0',
-    options.containerAccents,
-    options.lod,
-    options.routing,
-  );
+  let scene: SceneBinding | null = prepareScene(snapshot, world, 'scene:0', initialSceneOptions);
   if (scene.overview) {
     interactionBinding.presentation.reset(true);
   }
@@ -295,6 +339,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let regions: RegionView | undefined;
   let candidate: RegionView | undefined;
   let controller: InteractionController | null = interactionBinding.controller;
+  let commitControllerScene: ((nextIndex: TargetIndex) => void) | undefined =
+    interactionBinding.commitPreparedScene;
   let clearListeners: (() => void) | undefined = interactionBinding.clearListeners;
   let fit: Fit | null = autoFit(scene.bounds);
   let motion: MediaQueryList | null = view.matchMedia('(prefers-reduced-motion: reduce)');
@@ -570,8 +616,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           camera,
           highlights!,
           presentation!,
+          () => scene === binding,
         );
         candidate = lodFrame.prepare(margin, now, reduce, selection, regions);
+        if (scene !== binding || renderer.state !== 'ready' || renderer.contextLost) {
+          return;
+        }
         visible = candidate.visibleInstances;
         detail = 'coarse';
       } else {
@@ -604,6 +654,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         changed || input!.hoverPending
           ? input!.prepareHover(camera, detail, recheckHover)
           : undefined;
+      if (scene !== binding || renderer.state !== 'ready' || renderer.contextLost) {
+        return;
+      }
       const updates = presentation!.prepare(candidate?.targets, hover);
       if (updates) {
         stagedHighlights = true;
@@ -614,12 +667,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       const edge = requested;
       let expected: number | undefined;
+      let edgeStatus: EdgeHighlight['status'] | undefined;
       if (candidate) {
         const rows = lodFrame!.append(candidate, drawIds, edge);
         if (rows === null) {
           return;
         }
         expected = rows;
+        edgeStatus = lodFrame!.edgeStatus;
       } else {
         let draws = binding.append(chunks, camera.mode, detail, drawIds);
         for (const index of chunks) {
@@ -627,8 +682,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         drawIds.length = draws;
         if (edge) {
-          edge.admit(getControllerTargetIndex(controller!)!, camera, Infinity);
-          edge.append(drawIds);
+          edgeStatus = edge.admit(camera, Infinity);
+          if (edgeStatus === 'shown') {
+            edge.append(drawIds);
+          }
         }
       }
       const prepMs = clock.now() - prepStart;
@@ -658,7 +715,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         transitionStats.submittedB = submittedB;
         transitionStats.submittedA = renderer.submittedInstances - submittedB;
       }
-      sample.edgeHighlight = edge ? Object.assign(edgeStats, edge.candidate) : null;
+      if (edge) {
+        edgeStats.edgeId = edge.edgeId;
+        edgeStats.status = edgeStatus!;
+        sample.edgeHighlight = edgeStats;
+      } else {
+        sample.edgeHighlight = null;
+      }
       sample.detailTransition = blend ? transitionStats : null;
       sample.submittedInstances = renderer.submittedInstances;
       sample.requiredInstances = selection?.requiredInstances ?? null;
@@ -777,6 +840,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const replacingSnapshot = previous.snapshot !== next.snapshot;
     const replacingRegions = !!previous.lod !== !!next.lod;
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
+    // Prepare the replacement TargetIndex before mutating engine state or GPU chunks.
+    const nextTargetIndex = replacingSnapshot ? buildTargetIndex(next.snapshot) : undefined;
+    if (!replacingSnapshot && replacingRegions) {
+      assertAttached(getControllerTargetIndex(controller!)!);
+    }
+    check(scene === previous, 'Scene changed during preparation');
+    check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
       if (replacingSnapshot) {
         borrowed.add(next.snapshot);
@@ -826,7 +896,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (!replacingSnapshot) {
         highlights.sync(controller!.getHighlights());
       }
-      if (replacingSnapshot || replacingRegions) {
+      if (nextTargetIndex) {
+        commitControllerScene!(nextTargetIndex);
+      } else if (replacingRegions) {
         controller!.setScene(next.snapshot);
       }
     });
@@ -861,6 +933,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       scene = null;
     }
     controller = null;
+    commitControllerScene = undefined;
     lodFrame = undefined;
     selection = undefined;
     regions = undefined;
@@ -930,27 +1003,43 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     get specimens() {
       return scene?.world.specimens ?? [];
     },
-    highlightEdge(edgeId) {
+    get highlightedEdgeId() {
+      return requested?.edgeId ?? null;
+    },
+    setEdgeHighlight(edgeId) {
       const { scene: current, backend: renderer } = active();
-      if ((requested?.candidate.edgeId ?? null) === edgeId) {
+      check(edgeId === null || typeof edgeId === 'string', 'Invalid edge ID');
+      if ((requested?.edgeId ?? null) === edgeId) {
         return;
       }
       check(edgeId === null || !!current.routing, 'Scene has no routing layout');
       const next =
         edgeId === null
           ? undefined
-          : prepareHighlight(current.routing!, edgeId, current.lod?.budget ?? Infinity);
+          : prepareHighlight(
+              current.routing!,
+              getControllerTargetIndex(controller!)!,
+              edgeId,
+              current.lod?.budget ?? Infinity,
+            );
       mutate(() => {
         renderer.batchSceneChunks(() => {
           requested?.release(renderer);
+          requested = undefined;
           next?.install(renderer);
           requested = next;
         });
         invalidate();
       });
     },
-    setScene(next, sceneOptions) {
+    setScene(next, rawSceneOptions) {
       const { scene: current } = active();
+      check(
+        rawSceneOptions === undefined || isPlainObject(rawSceneOptions),
+        'Invalid scene options',
+      );
+      const sceneOptions =
+        rawSceneOptions === undefined ? undefined : readSceneOptions(rawSceneOptions);
       if (
         next === current.snapshot &&
         sceneOptions === undefined &&
@@ -961,14 +1050,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
-      const prepared = prepareScene(
-        next,
-        current.world,
-        'scene:' + ++generation,
-        sceneOptions?.containerAccents,
-        sceneOptions?.lod,
-        sceneOptions?.routing,
-      );
+      const prepared = prepareScene(next, current.world, 'scene:' + ++generation, sceneOptions);
       publishScene(current, prepared, false);
     },
     patchAttribute(id, key, value) {
@@ -1011,16 +1093,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const world = compileWorldPack(pack);
       publishScene(
         current,
-        {
-          ...prepareScene(
-            current.snapshot,
-            world,
-            'scene:' + ++generation,
-            current.accents,
-            current.lod ? { maxInstances: current.lod.budget } : undefined,
-          ),
-          routing: current.routing,
-        },
+        prepareScene(current.snapshot, world, 'scene:' + ++generation, {
+          containerAccents: current.accents,
+          ...(current.lod ? { lod: { maxInstances: current.lod.budget } } : {}),
+          ...(current.routing ? { prebuiltRouting: current.routing } : {}),
+        }),
         true,
       );
     },
@@ -1161,7 +1238,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     );
     container.append(surface);
     accessibility = attachAccessibility(surface, {
-      ...options.accessibility,
+      ...accessibilityOptions,
       controller,
       camera: presented,
     });

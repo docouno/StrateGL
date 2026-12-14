@@ -1,3 +1,4 @@
+import { check, isPlainObject } from '../guards.js';
 import { checkChunkCount } from './chunk-count.js';
 import { groundColumns, objectColumns, sectionColumns } from './columns.js';
 import type { GroundRow, ObjectRow, SectionRow } from './columns.js';
@@ -10,8 +11,14 @@ import {
   positiveEnd,
   forEachSlice,
 } from './grid.js';
-import type { EdgeEnd, PlacedScene } from './model.js';
+import type { EdgeEnd, GraphLayout, LayoutLeaf, PlacedScene } from './model.js';
 import { forEachSection, packPathSpans, preparePath, type PathSegment } from './path.js';
+import {
+  buildRouteIndex,
+  captureLeaves,
+  type RouteEdgeEntry,
+  type RoutePrimaryBox,
+} from './route-index.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import {
   SNAPSHOT_VERSION,
@@ -63,15 +70,40 @@ export interface PackOptions {
   readonly geometryRevision?: number;
 }
 
+function isEmptyArray(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 0;
+}
+
+const EMPTY_ROUTE_EDGES: ReadonlyMap<string, RouteEdgeEntry> = new Map();
+
 export function packScene(
-  scene: PlacedScene,
+  input: PlacedScene | GraphLayout,
   { geometryRevision = 0 }: PackOptions = {},
 ): SceneSnapshot {
   if (!Number.isSafeInteger(geometryRevision) || geometryRevision < 0) {
     throw new Error('Invalid geometryRevision');
   }
-  const { u: gridU, v: gridV } = scene.origin;
-  const origin = { u: gridU, v: gridV };
+  check(isPlainObject(input), 'Expected a placed scene or graph layout');
+  const hasScene = Object.hasOwn(input, 'scene');
+  const hasLeaves = Object.hasOwn(input, 'leaves');
+  check(hasScene === hasLeaves, 'Expected a placed scene or graph layout');
+  const scene = hasScene ? (input as GraphLayout).scene : (input as PlacedScene);
+  const rawLeaves = hasScene ? (input as GraphLayout).leaves : undefined;
+  check(isPlainObject(scene), 'Expected a placed scene');
+  const rawCorridors = scene.corridors;
+  const rawRoutes = scene.routes;
+  let leaves: readonly LayoutLeaf[] = [];
+  if (hasScene) {
+    leaves = captureLeaves(rawLeaves);
+    check(leaves.length > 0, 'Expected a layout with routing leaves');
+    check(
+      isEmptyArray(rawRoutes) && isEmptyArray(rawCorridors),
+      'Expected a layout without static paths',
+    );
+  }
+  const rawOrigin = scene.origin;
+  check(isPlainObject(rawOrigin), 'Invalid scene origin');
+  const origin = { u: rawOrigin.u, v: rawOrigin.v };
   checkOrigin(origin);
   const index = indexScene(scene);
   const drafts: DraftChunk[] = [];
@@ -127,7 +159,7 @@ export function packScene(
   const corridorIds = new Set<string>();
   const corridorPaths: PathSegment[][] = [];
   const edgePaths = new Array<readonly PathSegment[]>(edges.length);
-  forEachRow(scene.corridors, 'corridors', ({ id, points }, pathIndex) => {
+  forEachRow(rawCorridors, 'corridors', ({ id, points }, pathIndex) => {
     checkId(id, 'corridor.id');
     if (corridorIds.has(id)) {
       throw new Error(`Duplicate corridor: ${id}`);
@@ -137,7 +169,7 @@ export function packScene(
     corridorPaths.push(segments);
     paths.push({ kind: 'corridors', pathIndex, segments });
   });
-  forEachRow(scene.routes, 'routes', ({ edgeId, points }) => {
+  forEachRow(rawRoutes, 'routes', ({ edgeId, points }) => {
     const pathIndex = index.edgeIndices.get(edgeId);
     if (pathIndex === undefined || edgePaths[pathIndex] !== undefined) {
       throw new Error(`Invalid route: ${edgeId}`);
@@ -154,6 +186,16 @@ export function packScene(
   const corridorSpans = packPathSpans(corridorPaths);
   const edgeSpans = packPathSpans(edgePaths);
 
+  interface PackedLayoutObject {
+    readonly id: string;
+    readonly containerId: string;
+    readonly u: number;
+    readonly v: number;
+    readonly spanU: number;
+    readonly spanV: number;
+    readonly baseZ: number;
+  }
+  const layoutObjects: PackedLayoutObject[] | undefined = leaves.length > 0 ? [] : undefined;
   const size = { spanU: 1, spanV: 1 };
   function packObject(node: PackedNode, entityIndex: number, kind: 'nodes' | 'landmarks'): void {
     const { id, containerId, ports } = node;
@@ -171,6 +213,17 @@ export function packScene(
     }
     readFootprint(source.footprint, id, size);
     const { spanU, spanV } = size;
+    if (layoutObjects) {
+      layoutObjects.push({
+        id,
+        containerId,
+        u: worldU,
+        v: worldV,
+        spanU,
+        spanV,
+        baseZ: worldZ,
+      });
+    }
     const endU = positiveEnd(worldU, spanU, 'footprint width');
     const endV = positiveEnd(worldV, spanV, 'footprint depth');
     const { top, baseZ, heightEnvelope, localTop } = verticalExtent(id, ports, worldZ, height);
@@ -251,8 +304,55 @@ export function packScene(
     }
   });
 
+  if (layoutObjects) {
+    for (let i = 0; i < edges.length; i++) {
+      check((edges[i]!.weight ?? 0) >= 0, 'Invalid routing weight');
+    }
+    const parents = new Map<string, string | null>();
+    for (let i = 0; i < index.containers.length; i++) {
+      const container = index.containers[i]!;
+      parents.set(container.id, container.parentId);
+    }
+    const primaryBoxes = new Map<string, RoutePrimaryBox>();
+    for (let i = 0; i < fragments.length; i++) {
+      const f = fragments[i]!;
+      primaryBoxes.set(f.logicalContainerId, {
+        fragmentId: f.fragmentId,
+        u: f.u,
+        v: f.v,
+        spanU: f.spanU,
+        spanV: f.spanV,
+        ports: index.ports.get(f.logicalContainerId),
+      });
+    }
+    buildRouteIndex({
+      origin,
+      parentFirst: index.parentFirst,
+      parents,
+      primaryBoxes,
+      leaves,
+      visitObjects(visit) {
+        for (let i = 0; i < layoutObjects.length; i++) {
+          const obj = layoutObjects[i]!;
+          visit(
+            obj.id,
+            obj.containerId,
+            obj.u,
+            obj.v,
+            obj.spanU,
+            obj.spanV,
+            obj.baseZ,
+            index.ports.get(obj.id),
+          );
+        }
+      },
+      edges: EMPTY_ROUTE_EDGES,
+    });
+  }
+
   // Merge children after their own contents and descendants have contributed.
-  for (const id of index.parentFirst.reverse()) {
+  for (let i = index.parentFirst.length - 1; i >= 0; i--) {
+    const id = index.parentFirst[i]!;
     const f = fragments[index.primary.get(id)!]!;
     if (f.spatialHostId !== id) {
       union(fragments[index.primary.get(f.spatialHostId)!]!.bounds, f.bounds);
@@ -305,6 +405,7 @@ export function packScene(
     origin,
     chunks,
     fragments,
+    leaves,
     nodes: index.nodes,
     landmarks: index.landmarks,
     edges,

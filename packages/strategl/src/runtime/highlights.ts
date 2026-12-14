@@ -131,6 +131,7 @@ export function createHighlights(
 ): RuntimeHighlights {
   let debug = initialDebug;
   let nextPageId = 0;
+  let disposed = false;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
   // Hidden selections need no GPU resources until they first enter a view.
@@ -207,7 +208,11 @@ export function createHighlights(
     pieces.length = 0;
   }
 
-  function flush(): void {
+  function flush(closing = false): void {
+    if (disposed && !closing) {
+      dirty.clear();
+      return;
+    }
     for (const page of dirty) {
       if (page.slots.size === 0) {
         if (page.revision > 0) {
@@ -217,6 +222,9 @@ export function createHighlights(
         if (page.siblings.size === 0) {
           chunkPages[page.chunk]!.delete(page.group);
         }
+        continue;
+      }
+      if (disposed) {
         continue;
       }
       if (page.revision === 0) {
@@ -291,6 +299,9 @@ export function createHighlights(
   function updateIso(entry: Entry, target: Exclude<HighlightTarget, { kind: 'container' }>): void {
     const { chunk, kind, row } = target.address;
     const object = placement(target);
+    if (disposed) {
+      return;
+    }
     const role = dominantRole(target);
     for (const detail of ['full', 'coarse'] as const) {
       const { stage, scale, silhouette } = world.resolve({
@@ -326,6 +337,9 @@ export function createHighlights(
       return;
     }
     const object = placement(target);
+    if (disposed) {
+      return;
+    }
     const { chunk, kind, row } = target.address;
     for (const mode of ['plan', 'isometric'] as const) {
       const segments = { outline: [] as number[], contact: [] as number[] };
@@ -374,6 +388,9 @@ export function createHighlights(
     } else {
       const { chunk, kind, row } = target.address;
       const { u, v, footprint } = placement(target);
+      if (disposed) {
+        return entry;
+      }
       const segments: number[] = [];
       addPolyline(
         segments,
@@ -419,10 +436,16 @@ export function createHighlights(
     out: ResourceId[],
     offset: number,
   ): number {
-    if (layer !== 'debug' && (layer === 'hover') !== (dominantRole(target) === 'hovered')) {
+    if (
+      disposed ||
+      (layer !== 'debug' && (layer === 'hover') !== (dominantRole(target) === 'hovered'))
+    ) {
       return offset;
     }
     const entry = entries.get(target.id) ?? upsert(target);
+    if (disposed) {
+      return offset;
+    }
     if (target.kind === 'container') {
       if (layer === 'debug') {
         return offset;
@@ -471,6 +494,9 @@ export function createHighlights(
 
   return {
     sync(incoming: readonly HighlightTarget[]): void {
+      if (disposed) {
+        return;
+      }
       const next = new Set(incoming.map((target) => target.id));
       for (const id of (targets ?? entries).keys()) {
         if (!next.has(id)) {
@@ -478,12 +504,21 @@ export function createHighlights(
         }
       }
       for (const target of incoming) {
+        if (disposed) {
+          return;
+        }
         register(target);
       }
       flush();
     },
     apply(changes: readonly (HighlightTarget | string)[]): void {
+      if (disposed) {
+        return;
+      }
       for (const change of changes) {
+        if (disposed) {
+          return;
+        }
         if (typeof change === 'string') {
           drop(change);
         } else {
@@ -493,6 +528,9 @@ export function createHighlights(
       flush();
     },
     patch(id) {
+      if (disposed) {
+        return;
+      }
       forgetEstimate(id);
       const entry = entries.get(id);
       if (entry && entry.target.kind !== 'container') {
@@ -501,8 +539,14 @@ export function createHighlights(
       }
     },
     setDebug(flags: DebugFlags): void {
+      if (disposed) {
+        return;
+      }
       debug = flags;
       for (const entry of entries.values()) {
+        if (disposed) {
+          return;
+        }
         updateDebug(entry);
       }
       flush();
@@ -559,6 +603,7 @@ export function createHighlights(
     },
     appendLod(view, mode, visibleGround, layer, out, offset) {
       if (
+        disposed ||
         !targets?.size ||
         (layer === 'debug' && !(debug.ports || debug.footprint || debug.origin))
       ) {
@@ -568,6 +613,9 @@ export function createHighlights(
       const { slots } = view.targets;
       if (slots.length < targets.size) {
         for (let i = 0; i < slots.length; i++) {
+          if (disposed) {
+            return offset;
+          }
           const target = targets.get(idAtSlot(snapshot, slots[i]!));
           if (target) {
             offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
@@ -575,24 +623,31 @@ export function createHighlights(
         }
       } else {
         for (const target of targets.values()) {
+          if (disposed) {
+            return offset;
+          }
           if (view.targets.visible(target.id)) {
             offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
           }
         }
       }
-      if (dirty.size) {
+      if (!disposed && dirty.size) {
         flush();
       }
       return offset;
     },
     dispose(): void {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
       for (const id of entries.keys()) {
         drop(id);
       }
       targets?.clear();
       estimates.coarse.clear();
       estimates.full.clear();
-      flush();
+      flush(true);
     },
   };
 }

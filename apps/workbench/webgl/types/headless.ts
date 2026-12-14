@@ -13,10 +13,14 @@ import {
   type BackgroundClickEvent,
   type Bounds,
   type CameraView,
+  type EdgeHighlight,
+  type EdgeRouteResult,
+  type EdgeRouter,
   type FocusAnnouncementEvent,
   type FocusChangeEvent,
   type FocusTargetInfo,
   type FrameClock,
+  type FrameDetail,
   type HighlightTarget,
   type LayoutGraph,
   type LayoutLeaf,
@@ -41,20 +45,37 @@ import {
 import type { buildSpatialIndex as LeakedBuildSpatialIndex } from 'strategl';
 // @ts-expect-error Graph layout is available only through the headless subpath.
 import type { layoutGraph as LeakedGraphFunction } from 'strategl';
+// @ts-expect-error Edge routing runtime functions must not leak into the root entry point.
+import type { createEdgeRouter as LeakedEdgeRouterFunction } from 'strategl';
 import {
   buildSpatialIndex,
+  createEdgeRouter,
   getTransferList,
   layoutGraph,
   packScene,
+  type EdgeRouteResult as LayoutEdgeRouteResult,
+  type EdgeRouter as LayoutEdgeRouter,
   type SceneSnapshot,
 } from 'strategl/layout';
 
 declare const leakedGraph: LeakedGraphFunction;
+declare const leakedRouter: LeakedEdgeRouterFunction;
 declare const input: LayoutGraph;
 declare const options: LayoutOptions;
 const layout: GraphLayout = layoutGraph(input, options);
 const leaves: readonly LayoutLeaf[] = layout.leaves;
-void [leakedGraph, leaves, packScene(layout.scene)];
+const router: EdgeRouter = createEdgeRouter(layout);
+const layoutRouter: LayoutEdgeRouter = router;
+const routeResult: EdgeRouteResult = layoutRouter.route('edge');
+const layoutRouteResult: LayoutEdgeRouteResult = routeResult;
+void [
+  leakedGraph,
+  leakedRouter,
+  leaves,
+  layoutRouteResult,
+  packScene(layout),
+  packScene(layout.scene),
+];
 
 declare const leakedLayoutFn: LeakedBuildSpatialIndex;
 void leakedLayoutFn;
@@ -78,9 +99,10 @@ const field: WorldFieldConfig = Prisms.field;
 const declaration: WorldPack = { ...Prisms, field };
 const world = compileWorldPack(declaration);
 declare const snapshot: SceneSnapshot;
-const schema: 3 = snapshot.schemaVersion;
+const schema: 4 = snapshot.schemaVersion;
+const snapshotLeaves: readonly LayoutLeaf[] = snapshot.leaves;
 const widths: Float64Array = snapshot.chunks[0]!.nodes.spanU;
-void [schema, widths];
+void [schema, snapshotLeaves, widths];
 // @ts-expect-error Chunk.attributeRevision is owned by SnapshotHandle and readonly to consumers.
 snapshot.chunks[0]!.attributeRevision = 1;
 const index: SpatialIndex = buildSpatialIndex(snapshot);
@@ -91,7 +113,10 @@ getTransferList(index);
 
 declare const runtime: ReturnType<typeof mount>;
 const frameId: number = runtime.getStats().frameId;
-void frameId;
+const edgeHighlight: EdgeHighlight | null = runtime.getStats().edgeHighlight;
+const frameDetail: FrameDetail = runtime.getStats().detail;
+const highlightedEdgeId: string | null = runtime.highlightedEdgeId;
+void [frameId, edgeHighlight, frameDetail, highlightedEdgeId];
 const result: PickResult = pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
 const revision: number = result.geometryRevision;
 // @ts-expect-error PickResult.worldPoint is readonly to match its frozen runtime object.

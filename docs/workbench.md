@@ -16,7 +16,7 @@ For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spik
 
 Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select an object. Under **Highlight edge**, choose **A** to follow `tower.west` through the common corridor to `hall.west`. Switch to **B** for the corner entrance `depot.corner`. The two lines share a stretch across the chunk boundary at v = 16. The old branch disappears and the camera and selection stay put. Try both Plan and Isometric.
 
-Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. The control reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. The choice is local to this scene installation.
+Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. Pressed state reflects the active request (`highlightedEdgeId`), while the caption reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. If the renderer fails or is disposed, the edge buttons are disabled and announce that the renderer is unavailable. The choice is local to this scene installation.
 
 ## Selectable spatial summaries
 

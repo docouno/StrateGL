@@ -1,13 +1,13 @@
-import { check } from '../guards.js';
+import { check, isPlainObject, typedArrayLength } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { openSnapshot, type AttributePatch } from '../layout/handle.js';
-import { checkRouting, checkRoutingRows, type SceneRouting } from './routing.js';
-import { prepareRouteIndex } from '../layout/route-index.js';
-import type { GraphLayout, Scalar } from '../layout/model.js';
+import type { Scalar } from '../layout/model.js';
+import type { RouteIndex } from '../layout/route-index.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSummaries } from '../layout/summary.js';
-import { buildSpatialIndex, type SpatialIndex } from '../layout/spatial-index.js';
+import { buildSpatialIndexFromValidated, type SpatialIndex } from '../layout/spatial-index.js';
+import { validateSceneSnapshot } from '../layout/validate-snapshot.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
   checkRevision,
@@ -91,7 +91,7 @@ interface ScenePatch {
 }
 
 export interface SceneBinding {
-  readonly routing: SceneRouting | undefined;
+  readonly routing: RouteIndex | undefined;
   readonly snapshot: SceneSnapshot;
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
@@ -117,16 +117,29 @@ export interface SceneBinding {
   ): number;
 }
 
+export interface PrepareSceneOptions {
+  readonly containerAccents?: ReadonlyMap<string, string>;
+  readonly lod?: { readonly maxInstances: number };
+  readonly routing?: boolean;
+  readonly prebuiltRouting?: RouteIndex;
+}
+
 export function prepareScene(
   snapshot: SceneSnapshot,
   world: CompiledWorldPack,
   namespace: string,
-  containerAccents?: ReadonlyMap<string, string>,
-  lod?: { readonly maxInstances: number },
-  layout?: GraphLayout,
+  options: PrepareSceneOptions = {},
 ): SceneBinding {
+  const rawOptions: unknown = options;
+  check(isPlainObject(rawOptions), 'Invalid scene options');
   // Host getters and iterators can patch or transfer the candidate snapshot.
   // Finish reading them before validation and recipe resolution.
+  const { containerAccents, lod, routing: routingOption, prebuiltRouting } = options;
+  const rawLod: unknown = lod;
+  check(
+    lod === undefined || isPlainObject(rawLod),
+    'Expected a positive safe integer for lod.maxInstances',
+  );
   const budget = lod?.maxInstances;
   check(
     lod === undefined || (typeof budget === 'number' && Number.isSafeInteger(budget) && budget > 0),
@@ -134,13 +147,22 @@ export function prepareScene(
   );
   check(containerAccents !== null, 'Invalid container accents');
   const accents = new Map(containerAccents);
-  const prepared = layout === undefined ? undefined : prepareRouteIndex(layout, 'capture');
-  const routing = prepared && checkRouting(snapshot, prepared.source, prepared.routing);
-  const index = buildSpatialIndex(snapshot);
+  check(
+    routingOption === undefined || typeof routingOption === 'boolean',
+    'Expected a boolean for routing',
+  );
+  const validated = validateSceneSnapshot(snapshot, {
+    buildRouting: routingOption === true && prebuiltRouting === undefined,
+  });
+  const routing = prebuiltRouting ?? validated.routing;
+  const index = buildSpatialIndexFromValidated(validated);
   const handle = openSnapshot(snapshot);
   const bounds = sceneBounds(snapshot);
   if (accents.size) {
-    const ids = new Set(snapshot.containers.map(({ id }) => id));
+    const ids = new Set<string>();
+    for (let i = 0; i < snapshot.containers.length; i++) {
+      ids.add(snapshot.containers[i]!.id);
+    }
     for (const [id, color] of accents) {
       check(ids.has(id) && typeof color === 'string', 'Invalid container accent');
     }
@@ -169,13 +191,7 @@ export function prepareScene(
     }
   }
 
-  const resolveRows = (chunk: Chunk) => {
-    const rows = prepareRows(snapshot, chunk, world, accents);
-    if (routing) {
-      checkRoutingRows(routing, chunk, rows);
-    }
-    return rows;
-  };
+  const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents);
   const { chunks } = snapshot;
   const rows =
     budget !== undefined
@@ -184,7 +200,8 @@ export function prepareScene(
   const model =
     rows &&
     buildSummaries(snapshot, ({ chunk, kind, row }) => {
-      const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
+      const first =
+        kind === 'nodes' ? 0 : typedArrayLength(snapshot.chunks[chunk]!.nodes.entityIndex);
       return rows[chunk]![first + row]!.recipe.actualHeight;
     });
   const conflicts = model ? undefined : orderedPlanChunks(snapshot, index);
@@ -242,7 +259,7 @@ export function prepareScene(
       ordered,
     );
     const portTops = new Float64Array(
-      chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,
+      typedArrayLength(chunk.nodes.entityIndex) + typedArrayLength(chunk.landmarks.entityIndex),
     );
     const decor = pages.map(({ first, end }, page) => {
       const overlay = prepareDecorations(snapshot, chunk, first, end, portTops, ordinals);
@@ -349,7 +366,7 @@ export function prepareScene(
         const chunk = snapshot.chunks[index]!;
         const { origin } = chunk;
         const { portTops, pages, ordinals } = draw[index]!;
-        const nodeCount = chunk.nodes.entityIndex.length;
+        const nodeCount = typedArrayLength(chunk.nodes.entityIndex);
         for (const page of pages) {
           page.visible = 0;
           const { first, end } = page;

@@ -40,11 +40,11 @@ async function openEdges(page: Page, viewMode: ViewMode = 'plan', adaptive = tru
         },
         { gap: 1, padding: 1, minFreeSlots: 0, reserveRatio: 0 },
       );
-      const scene = layout.packScene(routing.scene);
+      const scene = layout.packScene(routing);
       const base = api.Prisms;
       const engine = mount({
         scene,
-        routing,
+        routing: true,
         viewMode,
         ...(adaptive && { lod: { maxInstances: 100 } }),
         worldPack: {
@@ -79,7 +79,7 @@ for (const mode of ['plan', 'isometric'] as const) {
     'ignores conservative culling margins when revealing a container in ' + mode,
     async ({ page }) => {
       const fixture = await openEdges(page, mode);
-      const frames = await fixture.evaluate(({ scene, routing, sample }, mode) => {
+      const frames = await fixture.evaluate(({ scene, sample }, mode) => {
         const { engine } = window.runtimeLab;
         engine.setReducedMotion(true);
         const expanded = {
@@ -96,7 +96,7 @@ for (const mode of ['plan', 'isometric'] as const) {
           }),
         };
         return [undefined, { maxInstances: 100 }].map((lod) => {
-          engine.setScene(expanded, lod ? { routing, lod } : { routing });
+          engine.setScene(expanded, lod ? { routing: true, lod } : { routing: true });
           engine.flyTo(
             mode === 'plan'
               ? { centerU: 2.5, centerV: 1.75, zoom: 160 }
@@ -104,7 +104,7 @@ for (const mode of ['plan', 'isometric'] as const) {
             0,
           );
           const off = sample();
-          engine.highlightEdge('wrappers');
+          engine.setEdgeHighlight('wrappers');
           const hidden = sample();
           engine.flyTo({ centerU: 3, centerV: 4, zoom: 24 }, 0);
           return { off, hidden, both: sample() };
@@ -124,7 +124,7 @@ for (const mode of ['plan', 'isometric'] as const) {
       const { engine, layout, submissions } = window.runtimeLab;
       return [null, 'leaves'].map((next) => {
         engine.interaction.setHover(null);
-        const snapshot = layout.packScene(routing.scene);
+        const snapshot = layout.packScene(routing);
         const b = snapshot.nodes[1]!;
         const { attributes } = b;
         let armed = false;
@@ -132,13 +132,13 @@ for (const mode of ['plan', 'isometric'] as const) {
           get() {
             if (armed) {
               armed = false;
-              engine.highlightEdge(next);
+              engine.setEdgeHighlight(next);
             }
             return attributes;
           },
         });
-        engine.setScene(snapshot, { routing, lod: { maxInstances: 100 } });
-        engine.highlightEdge('objects');
+        engine.setScene(snapshot, { routing: true, lod: { maxInstances: 100 } });
+        engine.setEdgeHighlight('objects');
         const before = sample();
         const count = submissions.length;
         engine.interaction.setHover('b');
@@ -146,11 +146,12 @@ for (const mode of ['plan', 'isometric'] as const) {
         const skipped = sample();
         const draws = submissions.length - count;
         const after = sample();
-        return { next, before, skipped, draws, after };
+        return { next, before, skipped, draws, after, intent: engine.highlightedEdgeId };
       });
     });
-    for (const { next, before, skipped, draws, after } of result) {
+    for (const { next, before, skipped, draws, after, intent } of result) {
       expect(draws).toBe(0);
+      expect(intent).toBe(next);
       expect(skipped.frameId).toBe(before.frameId);
       expect(skipped.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
       expect(after.frameId).toBe(before.frameId + 1);
@@ -165,7 +166,7 @@ for (const mode of ['plan', 'isometric'] as const) {
     const { off, on } = await fixture.evaluate(({ pose, sample }) => {
       const { engine } = window.runtimeLab;
       function run(id: string | null) {
-        engine.highlightEdge(id);
+        engine.setEdgeHighlight(id);
         pose(2.2);
         const frames = [sample()];
         engine.setReducedMotion(false);
@@ -179,7 +180,8 @@ for (const mode of ['plan', 'isometric'] as const) {
             frames.push(sample(45));
           }
         }
-        for (const pitch of [4, 12, 4]) {
+        // Cover summary -> coarse -> full -> coarse -> summary blends before snap.
+        for (const pitch of [4, 12, 4, 2.2]) {
           pose(pitch);
           frames.push(sample(), sample(90), sample(45), sample(45));
         }
@@ -212,8 +214,17 @@ for (const mode of ['plan', 'isometric'] as const) {
       [0.75, 'b'],
       [0.5, 'a'],
       [0.75, 'b'],
+      [0.5, 'a'],
+      [0.75, 'b'],
     ]);
-    expect(on.slice(-4, -1).map((f) => f.detail)).toEqual(['full', 'coarse', 'coarse']);
+    // Verify coarse -> summary collapse transitions from shown (a) to hidden (b).
+    const collapse = on.slice(-5, -1);
+    expect(collapse.map((f) => [f.detail, f.edgeHighlight?.status])).toEqual([
+      ['coarse', 'shown'],
+      ['coarse', 'shown'],
+      ['summary', 'hidden'],
+      ['summary', 'hidden'],
+    ]);
     for (const [i, frame] of on.entries()) {
       const control = off[i]!;
       const shown = control.detail !== 'summary';
@@ -240,17 +251,17 @@ for (const mode of ['plan', 'isometric'] as const) {
     'keeps mandatory contours and admits all or none of the route in ' + mode,
     async ({ page }) => {
       const fixture = await openEdges(page, mode);
-      const proof = await fixture.evaluate(({ scene, routing, sample }) => {
+      const proof = await fixture.evaluate(({ scene, sample }) => {
         const { engine } = window.runtimeLab;
         const { interaction } = engine;
         interaction.select('root');
         interaction.setFocus('root');
         const base = sample();
-        engine.highlightEdge('objects');
+        engine.setEdgeHighlight('objects');
         const shown = sample();
         function install(maxInstances: number) {
-          engine.setScene(scene, { routing, lod: { maxInstances } });
-          engine.highlightEdge('objects');
+          engine.setScene(scene, { routing: true, lod: { maxInstances } });
+          engine.setEdgeHighlight('objects');
           return sample();
         }
         const exact = install(shown.actual);
@@ -258,6 +269,7 @@ for (const mode of ['plan', 'isometric'] as const) {
         const hover = sample();
         interaction.setHover(null);
         const short = install(shown.actual - 1);
+        const budgetIntent = engine.highlightedEdgeId;
         const focus = interaction.focusedId;
         const selection = interaction.selection;
         interaction.clearSelection();
@@ -265,7 +277,8 @@ for (const mode of ['plan', 'isometric'] as const) {
         interaction.setFocus(null);
         const recovered = sample();
         const empty = install(1);
-        engine.highlightEdge('blocked');
+        const hiddenIntent = engine.highlightedEdgeId;
+        engine.setEdgeHighlight('blocked');
         const blocked = sample();
         return {
           base,
@@ -273,6 +286,8 @@ for (const mode of ['plan', 'isometric'] as const) {
           exact,
           hover,
           short,
+          budgetIntent,
+          hiddenIntent,
           selection,
           focus,
           focused,
@@ -282,6 +297,8 @@ for (const mode of ['plan', 'isometric'] as const) {
         };
       });
       const mandatory = proof.base.actual;
+      expect(proof.budgetIntent).toBe('objects');
+      expect(proof.hiddenIntent).toBe('objects');
       expect(proof.selection).toEqual(['root']);
       expect(proof.focus).toBe('root');
       for (const frame of [proof.shown, proof.exact, proof.hover, proof.recovered]) {
@@ -322,11 +339,11 @@ test('requires the addressed primary to open even if its parent has the same bou
   const proof = await fixture.evaluate(({ pose, sample }) => {
     const { engine } = window.runtimeLab;
     pose(2.2);
-    engine.highlightEdge('leaves');
+    engine.setEdgeHighlight('leaves');
     const closed = sample();
-    engine.highlightEdge('wrappers');
+    engine.setEdgeHighlight('wrappers');
     const open = sample();
-    engine.highlightEdge('leaves');
+    engine.setEdgeHighlight('leaves');
     pose(4);
     return { closed, open, revealed: sample() };
   });
@@ -353,13 +370,13 @@ for (const adaptive of [false, true]) {
         const { engine } = window.runtimeLab;
         pose(160, 2.5, 1.75);
         const single = sample();
-        engine.highlightEdge('objects');
+        engine.setEdgeHighlight('objects');
         const hidden = sample();
         pose(24, 2.5, 1.75);
         const both = sample();
         pose(160, 2.5, 1.75);
         const away = sample();
-        engine.highlightEdge('leaves');
+        engine.setEdgeHighlight('leaves');
         pose(24);
         return { single, hidden, both, away, restored: sample() };
       });
@@ -399,15 +416,17 @@ test('publishes the latest request and keeps it only for the matching installati
       }
     }
     const off = sample();
-    engine.highlightEdge('objects');
-    engine.highlightEdge('leaves');
-    engine.highlightEdge(null);
+    const initialIntent = engine.highlightedEdgeId;
+    engine.setEdgeHighlight('objects');
+    engine.setEdgeHighlight('leaves');
+    engine.setEdgeHighlight(null);
     const cancelled = sample();
-    engine.highlightEdge('objects');
+    engine.setEdgeHighlight('objects');
+    const pendingIntent = engine.highlightedEdgeId;
     const pending = engine.getStats();
     const shown = sample();
     const requests = trace.requests;
-    engine.highlightEdge('objects');
+    engine.setEdgeHighlight('objects');
     const duplicate = sample(180);
     const scheduled = trace.requests - requests;
     const shifted = layout.layoutGraph(routing.scene, {
@@ -417,10 +436,18 @@ test('publishes the latest request and keeps it only for the matching installati
       minFreeSlots: 0,
       reserveRatio: 0,
     });
-    const next = layout.packScene(shifted.scene);
-    const unknown = rejected(() => engine.highlightEdge('missing'));
-    const invalid = rejected(() => engine.highlightEdge(42 as unknown as string));
-    const mismatch = rejected(() => engine.setScene(next, { routing }));
+    const next = layout.packScene(shifted);
+    const plain = layout.packScene(shifted.scene);
+    const unknown = rejected(() => engine.setEdgeHighlight('missing'));
+    const invalid = rejected(() => engine.setEdgeHighlight(42 as unknown as string));
+    const missingLeaves = rejected(() => engine.setScene(plain, { routing: true }));
+    const nullOptions = rejected(() =>
+      engine.setScene(next, null as unknown as Record<string, never>),
+    );
+    const nonBooleanRouting = rejected(() =>
+      engine.setScene(next, { routing: 'yes' as unknown as boolean }),
+    );
+    const intentAfterErrors = engine.highlightedEdgeId;
     engine.patchAttribute('a', 'metric', 1);
     engine.setTheme('light');
     const edited = sample();
@@ -429,19 +456,26 @@ test('publishes the latest request and keeps it only for the matching installati
     engine.setWorldPack(api.Prisms);
     const repacked = sample();
     engine.setScene(scene);
+    const removedIntent = engine.highlightedEdgeId;
     const removed = sample();
-    const unavailable = rejected(() => engine.highlightEdge('objects'));
-    engine.highlightEdge(null);
-    engine.setScene(scene, { routing });
-    engine.highlightEdge('objects');
+    const unavailable = rejected(() => engine.setEdgeHighlight('objects'));
+    engine.setEdgeHighlight(null);
+    engine.setScene(scene, { routing: true });
+    engine.setEdgeHighlight('objects');
     const restored = sample();
-    engine.setScene(next, { routing: shifted });
+    engine.setScene(next, { routing: true });
+    const replacedIntent = engine.highlightedEdgeId;
     const replaced = sample();
-    engine.highlightEdge('objects');
+    engine.setEdgeHighlight('objects');
     const moved = sample();
     const p = engine.project(16.5, 3, 0, { x: 0, y: 0 });
     return {
       off,
+      initialIntent,
+      pendingIntent,
+      intentAfterErrors,
+      removedIntent,
+      replacedIntent,
       cancelled,
       pending,
       shown,
@@ -449,7 +483,9 @@ test('publishes the latest request and keeps it only for the matching installati
       scheduled,
       unknown,
       invalid,
-      mismatch,
+      missingLeaves,
+      nullOptions,
+      nonBooleanRouting,
       edited,
       projected,
       repacked,
@@ -462,10 +498,17 @@ test('publishes the latest request and keeps it only for the matching installati
     };
   });
   expect(proof).toMatchObject({
+    initialIntent: null,
+    pendingIntent: 'objects',
+    intentAfterErrors: 'objects',
+    removedIntent: null,
+    replacedIntent: null,
     scheduled: 0,
     unknown: true,
     invalid: true,
-    mismatch: true,
+    missingLeaves: true,
+    nullOptions: true,
+    nonBooleanRouting: true,
     unavailable: true,
     cancelled: { edgeHighlight: null, center: proof.off.center, actual: proof.off.actual },
     pending: { edgeHighlight: null, frameId: proof.cancelled.frameId },
@@ -497,13 +540,14 @@ for (const adaptive of [false, true]) {
     'captures routing before validating and publishing a scene, adaptive=' + adaptive,
     async ({ page }) => {
       const fixture = await openEdges(page, 'plan', adaptive);
-      const result = await fixture.evaluate(({ scene, routing, pose, sample }, adaptive) => {
+      const result = await fixture.evaluate(({ routing, pose, sample }, adaptive) => {
         const { engine, layout } = window.runtimeLab;
         const options = adaptive ? { lod: { maxInstances: 100 } } : {};
-        let reads = 0;
+        let leafReads = 0;
         let armed = false;
-        const first = routing.scene.edges[0]!;
-        const guarded = {
+        const packed = layout.packScene(routing);
+        const first = packed.edges[0]!;
+        const guardedEdge = {
           ...first,
           get source() {
             if (armed) {
@@ -512,34 +556,30 @@ for (const adaptive of [false, true]) {
             return first.source;
           },
         };
-        engine.setScene(scene, {
-          ...options,
-          routing: {
-            ...routing,
-            get scene() {
-              if (++reads > 1) {
-                throw new Error('Reopened the layout');
-              }
-              return { ...routing.scene, edges: [guarded, ...routing.scene.edges.slice(1)] };
-            },
+        const guarded = {
+          ...packed,
+          edges: [guardedEdge, ...packed.edges.slice(1)],
+          get leaves() {
+            if (++leafReads > 2) {
+              throw new Error('Reopened snapshot leaves after installation');
+            }
+            return packed.leaves;
           },
-        });
+        };
+        engine.setScene(guarded, { ...options, routing: true });
         armed = true;
         engine.interaction.select('b');
-        engine.highlightEdge('objects');
+        engine.setEdgeHighlight('objects');
         const shown = sample();
-        const next = layout.packScene(routing.scene);
+        const next = layout.packScene(routing);
         let rejected = false;
         try {
           engine.setScene(next, {
             ...options,
-            routing: {
-              ...routing,
-              get leaves() {
-                const buffer = next.edgeSpans.offsets.buffer;
-                structuredClone(buffer, { transfer: [buffer] });
-                return routing.leaves;
-              },
+            get routing() {
+              const buffer = next.edgeSpans.offsets.buffer;
+              structuredClone(buffer, { transfer: [buffer] });
+              return true;
             },
           });
         } catch (error) {
@@ -548,19 +588,21 @@ for (const adaptive of [false, true]) {
         engine.patchAttribute('a', 'metric', 1);
         pose(5);
         return {
-          reads,
+          leafReads,
           rejected,
           shown,
           moved: sample(),
           selection: engine.interaction.selection,
-          active: scene.nodes[0]!.attributes['metric'],
+          intent: engine.highlightedEdgeId,
+          active: packed.nodes[0]!.attributes['metric'],
           candidate: next.nodes[0]!.attributes['metric'] ?? null,
         };
       }, adaptive);
       const on = { center: accent, edgeHighlight: { edgeId: 'objects', status: 'shown' } };
       expect(result).toMatchObject({
-        reads: 1,
+        leafReads: 2,
         rejected: true,
+        intent: 'objects',
         active: 1,
         candidate: null,
         selection: ['b'],
@@ -577,18 +619,18 @@ test('keeps addressed container surfaces aligned with the indexed ground rows', 
   const fixture = await openEdges(page);
   const frames = await fixture.evaluate(({ scene, routing, sample }) => {
     const { engine, layout } = window.runtimeLab;
-    const snapshot = layout.packScene(routing.scene);
+    const snapshot = layout.packScene(routing);
     for (const { ground } of snapshot.chunks) {
       Object.defineProperty(ground.fragmentIndex, Symbol.iterator, { value: () => [].values() });
       Object.defineProperty(ground.fragmentIndex, 'length', { value: 0 });
     }
     return [undefined, { maxInstances: 100 }].map((lod) => {
-      const options = lod ? { routing, lod } : { routing };
+      const options = lod ? { routing: true, lod } : { routing: true };
       engine.setScene(scene, options);
-      engine.highlightEdge('leaves');
+      engine.setEdgeHighlight('leaves');
       const control = sample();
       engine.setScene(snapshot, options);
-      engine.highlightEdge('leaves');
+      engine.setEdgeHighlight('leaves');
       return { control, actual: sample() };
     });
   });
@@ -605,7 +647,7 @@ test('keeps route admission independent of host accessors and column iterators',
   const proof = await fixture.evaluate(({ scene, routing, pose, sample }) => {
     const { engine, layout } = window.runtimeLab;
     const initial = sample();
-    const snapshot = layout.packScene(routing.scene);
+    const snapshot = layout.packScene(routing);
     const fragment = snapshot.fragments.find((f) => f.logicalContainerId === 'C')!;
     const { bounds } = fragment;
     const { origin } = snapshot;
@@ -630,16 +672,16 @@ test('keeps route admission independent of host accessors and column iterators',
     for (const chunk of snapshot.chunks) {
       Object.defineProperty(chunk.nodes.entityIndex, Symbol.iterator, { value: () => [].values() });
     }
-    engine.setScene(snapshot, { routing });
+    engine.setScene(snapshot, { routing: true });
     pose(4);
     const installed = sample();
     active = true;
-    engine.highlightEdge('leaves');
+    engine.setEdgeHighlight('leaves');
     const on = sample();
     engine.panBy(1, 0);
     const moved = sample();
     active = false;
-    engine.setScene(scene, { routing });
+    engine.setScene(scene, { routing: true });
     return { initial, installed, on, moved, accesses };
   });
   expect(proof.accesses).toBe(0);
@@ -683,13 +725,13 @@ test('removes a previous route when a nonzero port offset collapses in chunk coo
       },
       { origin: { u: -1, v: 0 }, minFreeSlots: 0, reserveRatio: 0 },
     );
-    engine.setScene(layout.packScene(routing.scene), { routing });
+    engine.setScene(layout.packScene(routing), { routing: true });
     engine.flyTo({ centerU: 1.5, centerV: 0.5, zoom: 60 }, 0);
     engine.interaction.select('b');
     const off = sample();
-    engine.highlightEdge('ok');
+    engine.setEdgeHighlight('ok');
     const shown = sample();
-    engine.highlightEdge('loop');
+    engine.setEdgeHighlight('loop');
     return { off, shown, blocked: sample(), selection: engine.interaction.selection };
   });
   expect(proof).toMatchObject({
@@ -708,7 +750,7 @@ test('does not publish a lost draw and restores the latest intent', async ({ pag
   const fixture = await openEdges(page);
   const loss = await fixture.evaluate(async ({ sample }) => {
     const { engine, canvas, gl, ticks, frames, trace, resetTrace } = window.runtimeLab;
-    engine.highlightEdge('objects');
+    engine.setEdgeHighlight('objects');
     const shown = sample();
     const ext = gl.getExtension('WEBGL_lose_context')!;
     const lost = new Promise((done) =>
@@ -719,14 +761,16 @@ test('does not publish a lost draw and restores the latest intent', async ({ pag
       gl.clear = clear;
       ext.loseContext();
     };
-    engine.highlightEdge('blocked');
+    engine.setEdgeHighlight('blocked');
     sample();
     await lost;
     resetTrace();
-    engine.highlightEdge('leaves');
+    engine.setEdgeHighlight('leaves');
+    const intentWhileLost = engine.highlightedEdgeId;
     await ticks(2);
     const result = {
       shown,
+      intentWhileLost,
       stats: engine.getStats(),
       callbacks: frames.length,
       writes: trace.writes.length,
@@ -737,6 +781,7 @@ test('does not publish a lost draw and restores the latest intent', async ({ pag
     return result;
   });
   expect(loss).toMatchObject({
+    intentWhileLost: 'leaves',
     shown: { edgeHighlight: { edgeId: 'objects', status: 'shown' } },
     stats: { state: 'lost', frameId: loss.shown.frameId, edgeHighlight: loss.shown.edgeHighlight },
     callbacks: loss.shown.frameId,
@@ -769,12 +814,12 @@ test('reuses scene buffers across requests and frees the active route on disposa
     const cycles = [];
     for (let i = 0; i < 5; i++) {
       for (const id of ['objects', 'leaves', null]) {
-        engine.highlightEdge(id);
+        engine.setEdgeHighlight(id);
         sample();
       }
       cycles.push(live());
     }
-    engine.highlightEdge('objects');
+    engine.setEdgeHighlight('objects');
     const frame = sample();
     const requests = trace.requests;
     const writes = trace.writes.length;
@@ -785,10 +830,11 @@ test('reuses scene buffers across requests and frees the active route on disposa
     const draws = trace.draws;
     const error = gl.getError();
     engine.dispose();
+    const disposedIntent = engine.highlightedEdgeId;
     step(180);
     let rejected = false;
     try {
-      engine.highlightEdge(null);
+      engine.setEdgeHighlight(null);
     } catch {
       rejected = true;
     }
@@ -800,6 +846,7 @@ test('reuses scene buffers across requests and frees the active route on disposa
       moved,
       reuploads,
       rejected,
+      disposedIntent,
       live: live(),
       extraDraws: trace.draws - draws,
       scheduled: trace.requests - requests,
@@ -811,6 +858,7 @@ test('reuses scene buffers across requests and frees the active route on disposa
     cycles: Array(5).fill(proof.before),
     live: 0,
     rejected: true,
+    disposedIntent: null,
     error: 0,
     frame: { edgeHighlight: { status: 'shown' }, idle: true },
     idle: { frameId: proof.frame.frameId, idle: true },
@@ -820,4 +868,382 @@ test('reuses scene buffers across requests and frees the active route on disposa
     scheduled: 1,
     extraDraws: 0,
   });
+});
+
+test('reveals an empty leaf container endpoint in LOD once its parent opens', async ({ page }) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { api, layout, mount } = window.runtimeLab;
+    const graph = layout.layoutGraph(
+      {
+        containers: [
+          { id: 'root', parentId: null },
+          { id: 'emptyA', parentId: 'root' },
+          { id: 'emptyB', parentId: 'root' },
+        ],
+        nodes: [],
+        landmarks: [],
+        edges: [
+          {
+            id: 'empties',
+            source: { entityId: 'emptyA' },
+            target: { entityId: 'emptyB' },
+            directed: true,
+          },
+        ],
+      },
+      { gap: 1, padding: 1, minFreeSlots: 0, reserveRatio: 0 },
+    );
+    const base = api.Prisms;
+    const engine = mount({
+      scene: layout.packScene(graph),
+      routing: true,
+      viewMode: 'plan',
+      lod: { maxInstances: 100 },
+      worldPack: {
+        ...base,
+        palettes: {
+          dark: { ...base.palettes.dark, accent: [1, 0, 1, 1] },
+          light: { ...base.palettes.light, accent: [0, 1, 0, 1] },
+        },
+        field: { ...base.field, hairline: { ...base.field.hairline, modes: [] } },
+      },
+    });
+    engine.setReducedMotion(true);
+    engine.setEdgeHighlight('empties');
+  });
+  await startFrames(page);
+  const proof = await page.evaluate(() => {
+    const { engine, step, submissions } = window.runtimeLab;
+    engine.flyTo({ centerU: 3, centerV: 3, zoom: 0.4 }, 0);
+    const collapsed = step();
+    const collapsedInstances = submissions.at(-1)!.instances;
+    engine.flyTo({ centerU: 3, centerV: 3, zoom: 24 }, 0);
+    const opened = step();
+    const openedInstances = submissions.at(-1)!.instances;
+    return { collapsed, collapsedInstances, opened, openedInstances };
+  });
+  expect(proof.collapsed.edgeHighlight).toEqual({ edgeId: 'empties', status: 'hidden' });
+  expect(proof.opened.edgeHighlight).toEqual({ edgeId: 'empties', status: 'shown' });
+  expect(proof.openedInstances).toBeGreaterThan(proof.collapsedInstances);
+});
+
+test('keeps an offscreen container endpoint hidden in isometric despite tall descendants', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { api, layout, mount } = window.runtimeLab;
+    const graph = layout.layoutGraph(
+      {
+        containers: [
+          { id: 'root', parentId: null },
+          { id: 'low', parentId: 'root' },
+          { id: 'tall', parentId: 'root' },
+        ],
+        nodes: [
+          { id: 'n1', containerId: 'low', heightEnvelope: 1 },
+          { id: 'n2', containerId: 'tall', heightEnvelope: 20 },
+        ],
+        landmarks: [],
+        edges: [
+          {
+            id: 'containers',
+            source: { entityId: 'low' },
+            target: { entityId: 'tall' },
+            directed: true,
+          },
+        ],
+      },
+      { gap: 1, padding: 1, minFreeSlots: 0, reserveRatio: 0 },
+    );
+    const scene = layout.packScene(graph);
+    const engine = mount({
+      scene,
+      routing: true,
+      viewMode: 'isometric',
+      worldPack: api.Prisms,
+    });
+    engine.setReducedMotion(true);
+    (window as unknown as { __tallScene?: unknown }).__tallScene = scene;
+  });
+  await startFrames(page);
+  const results = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const scene = (window as unknown as { __tallScene: Parameters<typeof engine.setScene>[0] })
+      .__tallScene;
+    return [undefined, { maxInstances: 100 }].map((lod) => {
+      engine.setScene(scene, lod ? { routing: true, lod } : { routing: true });
+      // Focus strictly on the top tip of the tall tower (z=20) so the container base is offscreen.
+      const tall = scene.fragments.find((f) => f.logicalContainerId === 'tall')!;
+      const topCenterU = tall.u + tall.spanU / 2 - 20;
+      const topCenterV = tall.v + tall.spanV / 2 - 20;
+      engine.flyTo({ centerU: topCenterU, centerV: topCenterV, zoom: 180 }, 0);
+      engine.setEdgeHighlight('containers');
+      const hidden = step();
+      engine.flyTo({ centerU: 3, centerV: 3, zoom: 24 }, 0);
+      const shown = step();
+      return { hidden: hidden.edgeHighlight, shown: shown.edgeHighlight };
+    });
+  });
+  for (const row of results) {
+    expect(row.hidden).toEqual({ edgeId: 'containers', status: 'hidden' });
+    expect(row.shown).toEqual({ edgeId: 'containers', status: 'shown' });
+  }
+});
+
+test('handles reentrant setScene, setWorldPack, and dispose during lazy hover without leaks', async ({
+  page,
+}) => {
+  for (const action of ['setScene', 'setWorldPack', 'dispose'] as const) {
+    const fixture = await openEdges(page, 'plan', true);
+    const proof = await fixture.evaluate(({ routing, sample }, action) => {
+      const { api, engine, layout, trace } = window.runtimeLab;
+      const snapshot = layout.packScene(routing);
+      const b = snapshot.nodes[1]!;
+      const { attributes } = b;
+      let armed = false;
+      Object.defineProperty(b, 'attributes', {
+        get() {
+          if (armed) {
+            armed = false;
+            if (action === 'setScene') {
+              engine.setScene(layout.packScene(routing), {
+                routing: true,
+                lod: { maxInstances: 100 },
+              });
+            } else if (action === 'setWorldPack') {
+              engine.setWorldPack(api.Prisms);
+            } else {
+              engine.dispose();
+            }
+          }
+          return attributes;
+        },
+      });
+      engine.setScene(snapshot, { routing: true, lod: { maxInstances: 100 } });
+      engine.setEdgeHighlight('objects');
+      const before = sample();
+      engine.interaction.setHover('b');
+      armed = true;
+      sample();
+      const after = action === 'dispose' ? engine.getStats() : sample();
+      if (action !== 'dispose') {
+        engine.dispose();
+      }
+      return {
+        before,
+        after,
+        liveBuffers: trace.createdBuffers - trace.deletedBuffers,
+      };
+    }, action);
+    expect(proof.liveBuffers).toBe(0);
+    if (action === 'setScene') {
+      expect(proof.after.edgeHighlight).toBeNull();
+    } else if (action === 'setWorldPack') {
+      expect(proof.after.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
+    } else {
+      expect(proof.after.state).toBe('disposed');
+    }
+  }
+});
+
+test('preserves budget priority edge > hover > grid > debug and rejects route mid-blend when tight', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  await page.evaluate(() => {
+    const { api, layout, mount } = window.runtimeLab;
+    const graph = layout.layoutGraph(
+      {
+        containers: [
+          { id: 'root', parentId: null },
+          { id: 'A', parentId: 'root' },
+          { id: 'B', parentId: 'root' },
+          { id: 'C', parentId: 'A' },
+          { id: 'D', parentId: 'B' },
+        ],
+        nodes: [
+          { id: 'a', containerId: 'C' },
+          { id: 'b', containerId: 'D' },
+        ],
+        landmarks: [],
+        edges: [
+          { id: 'objects', source: { entityId: 'a' }, target: { entityId: 'b' }, directed: true },
+        ],
+      },
+      { gap: 1, padding: 1, minFreeSlots: 0, reserveRatio: 0 },
+    );
+    const scene = layout.packScene(graph);
+    const engine = mount({
+      scene,
+      routing: true,
+      viewMode: 'isometric',
+      lod: { maxInstances: 400 },
+      worldPack: api.Prisms,
+    });
+    engine.setReducedMotion(true);
+    // Isometric at cellPitchCss = 14 enables Prisms hairline grid (>= 12 CSS px).
+    engine.flyTo({ centerU: 0.5, centerV: 3, zoom: (2 * 14) / Math.sqrt(1.25) }, 0);
+    (window as unknown as { __priorityScene?: unknown }).__priorityScene = scene;
+  });
+  await startFrames(page);
+  const proof = await page.evaluate(() => {
+    const { api, engine, step, submissions } = window.runtimeLab;
+    const scene = (window as unknown as { __priorityScene: Parameters<typeof engine.setScene>[0] })
+      .__priorityScene;
+    const noHairline = {
+      ...api.Prisms,
+      field: { ...api.Prisms.field, hairline: { ...api.Prisms.field.hairline, modes: [] } },
+    };
+    const pitch = (value: number) =>
+      engine.flyTo({ centerU: 0.5, centerV: 3, zoom: (2 * value) / Math.sqrt(1.25) }, 0);
+    // Measure exact mandatory FULL instances at pitch = 14 with hairline off.
+    engine.setWorldPack(noHairline);
+    const mandatoryFull = step();
+    // Measure hover cost alone at pitch = 14 with hairline off.
+    engine.interaction.setHover('b');
+    const withHover = step();
+    const hoverCost = withHover.submittedInstances - mandatoryFull.submittedInstances;
+    engine.interaction.setHover(null);
+    // Re-enable Prisms hairline (grid on at pitch = 14) + debug + hover + edge with ample budget.
+    engine.setWorldPack(api.Prisms);
+    const withGrid = step();
+    engine.setDebug({ footprint: true });
+    engine.interaction.setHover('b');
+    engine.setEdgeHighlight('objects');
+    const ample = step();
+    const ampleInstances = submissions.at(-1)!.instances;
+    // Cap = mandatory + 9 edge rows: edge wins, hover + grid + debug are dropped.
+    const capForEdgeOnly = mandatoryFull.submittedInstances + 9;
+    engine.setScene(scene, { routing: true, lod: { maxInstances: capForEdgeOnly } });
+    step();
+    engine.setDebug({ footprint: true });
+    engine.interaction.setHover('b');
+    engine.setEdgeHighlight('objects');
+    const edgeWins = step();
+    const edgeWinsInstances = submissions.at(-1)!.instances;
+    // Cap = mandatory + 9 edge rows + hoverCost: edge + hover win, grid + debug are dropped.
+    const capForEdgeAndHover = capForEdgeOnly + hoverCost;
+    engine.setScene(scene, { routing: true, lod: { maxInstances: capForEdgeAndHover } });
+    step();
+    engine.setDebug({ footprint: true });
+    engine.interaction.setHover('b');
+    engine.setEdgeHighlight('objects');
+    const edgeAndHoverWin = step();
+    const edgeAndHoverInstances = submissions.at(-1)!.instances;
+    // Budget rejection during an active detailTransition blend (summary -> coarse).
+    engine.setReducedMotion(false);
+    engine.setDebug({ footprint: false });
+    engine.interaction.setHover(null);
+    engine.setWorldPack(noHairline);
+    engine.setScene(scene, { routing: true, lod: { maxInstances: 400 } });
+    pitch(4);
+    const coarseBase = step();
+    engine.setScene(scene, {
+      routing: true,
+      lod: { maxInstances: coarseBase.submittedInstances + 4 },
+    });
+    pitch(2.2);
+    engine.setEdgeHighlight('objects');
+    step();
+    pitch(4);
+    step();
+    const blendBudget = step(135);
+    return {
+      mandatoryFull: mandatoryFull.submittedInstances,
+      withGrid: withGrid.submittedInstances,
+      hoverCost,
+      ample,
+      ampleInstances,
+      capForEdgeOnly,
+      edgeWins,
+      edgeWinsInstances,
+      capForEdgeAndHover,
+      edgeAndHoverWin,
+      edgeAndHoverInstances,
+      blendBudget,
+    };
+  });
+  expect(proof.withGrid).toBeGreaterThan(proof.mandatoryFull);
+  expect(proof.hoverCost).toBeGreaterThan(0);
+  expect(proof.ample.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
+  expect(proof.ampleInstances).toBeGreaterThan(proof.capForEdgeAndHover);
+  expect(proof.edgeWins.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
+  expect(proof.edgeWinsInstances).toBe(proof.capForEdgeOnly);
+  expect(proof.edgeAndHoverWin.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
+  expect(proof.edgeAndHoverInstances).toBe(proof.capForEdgeAndHover);
+  expect(proof.blendBudget.detailTransition).toMatchObject({ active: 'b' });
+  expect(proof.blendBudget.edgeHighlight).toEqual({ edgeId: 'objects', status: 'budget' });
+});
+
+test('handles mixed container direct objects in SUMMARY vs COARSE and validates mount options first', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const mountRejected = await page.evaluate(() => {
+    const { api, layout, mount } = window.runtimeLab;
+    const graph = layout.layoutGraph(
+      {
+        containers: [
+          { id: 'root', parentId: null },
+          { id: 'child', parentId: 'root' },
+        ],
+        nodes: [
+          { id: 'direct', containerId: 'root' },
+          { id: 'nested', containerId: 'child' },
+        ],
+        landmarks: [],
+        edges: [
+          {
+            id: 'mixed',
+            source: { entityId: 'direct' },
+            target: { entityId: 'nested' },
+            directed: true,
+          },
+        ],
+      },
+      { gap: 1, padding: 1, minFreeSlots: 0, reserveRatio: 0 },
+    );
+    // mount() must read options before binding controller/scene; mutating snapshot inside
+    // options.routing getter must fail atomically without leaking an engine.
+    const badScene = layout.packScene(graph);
+    let rejected = false;
+    try {
+      mount({
+        scene: badScene,
+        get routing() {
+          const buf = badScene.edgeSpans.offsets.buffer;
+          structuredClone(buf, { transfer: [buf] });
+          return true;
+        },
+        viewMode: 'plan',
+      });
+    } catch (error) {
+      rejected = error instanceof RangeError;
+    }
+    const engine = mount({
+      scene: layout.packScene(graph),
+      routing: true,
+      viewMode: 'plan',
+      lod: { maxInstances: 100 },
+      worldPack: api.Prisms,
+    });
+    engine.setReducedMotion(true);
+    engine.setEdgeHighlight('mixed');
+    return rejected;
+  });
+  await startFrames(page);
+  const proof = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    engine.flyTo({ centerU: 3, centerV: 3, zoom: 0.4 }, 0);
+    const summary = step();
+    engine.flyTo({ centerU: 3, centerV: 3, zoom: 12 }, 0);
+    const open = step();
+    return { summary, open };
+  });
+  expect(mountRejected).toBe(true);
+  expect(proof.summary.detail).toBe('summary');
+  expect(proof.summary.edgeHighlight).toEqual({ edgeId: 'mixed', status: 'hidden' });
+  expect(proof.open.edgeHighlight).toEqual({ edgeId: 'mixed', status: 'shown' });
 });

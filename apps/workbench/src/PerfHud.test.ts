@@ -1,6 +1,6 @@
 import { act, render, screen } from '@testing-library/react';
 import { createElement } from 'react';
-import type { EngineStats } from 'strategl';
+import type { EdgeHighlight, EngineStats } from 'strategl';
 import { afterEach, expect, it, vi } from 'vitest';
 import { PerfHud } from './PerfHud';
 import { PerfMonitor } from './perf-monitor.js';
@@ -40,7 +40,7 @@ function setup() {
     maxInstances: number | null = null,
     requiredInstances: number | null = null,
     detailTransition: EngineStats['detailTransition'] = null,
-    edgeHighlight: EngineStats['edgeHighlight'] = null,
+    edgeHighlight: EdgeHighlight | null = null,
   ) {
     current = {
       ...current,

@@ -1,5 +1,5 @@
-import type { RequestedEdge } from './routing.js';
-import { check } from '../guards.js';
+import type { EdgeHighlight, RequestedEdge } from './routing.js';
+import { check, typedArrayLength } from '../guards.js';
 import type { InteractionPresentation } from '../interaction/controller.js';
 import { idAtSlot, type TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../layout/detail.js';
@@ -68,7 +68,7 @@ export function createLodPages(model: SummaryModel, budget: number) {
       let maxU = -Infinity;
       let maxV = -Infinity;
       let maxHeightZ = 0;
-      const count = chunk.nodes.entityIndex.length;
+      const count = typedArrayLength(chunk.nodes.entityIndex);
       for (let i = first; i < end; i++) {
         const ordinal = ordinals?.[i] ?? i;
         const columns = ordinal < count ? chunk.nodes : chunk.landmarks;
@@ -141,6 +141,7 @@ export function createLodFrame(
   camera: ViewportCamera,
   highlights: RuntimeHighlights,
   interaction: Pick<InteractionPresentation, 'intent' | 'focusOrigin' | 'selected'>,
+  isCurrent: () => boolean,
 ) {
   const { summary, ground, detail, budget } = pages;
   const { model } = summary.overview;
@@ -425,13 +426,14 @@ export function createLodFrame(
     return cost;
   }
   function ready() {
-    return renderer.state === 'ready' && !renderer.contextLost;
+    return isCurrent() && renderer.state === 'ready' && !renderer.contextLost;
   }
   let choice: Selection;
   let step: ReturnType<typeof transition.prepare>;
   let activeCost = 0;
   let otherCost = 0;
   let rowsB = 0;
+  let edgeStatus: EdgeHighlight['status'] | undefined;
 
   // A retained cut can now be too expensive, even at the same camera.
   // Reserve its projected focus as if it were about to take control.
@@ -493,6 +495,9 @@ export function createLodFrame(
     get expectedB(): number {
       return rowsB;
     },
+    get edgeStatus(): EdgeHighlight['status'] | undefined {
+      return edgeStatus;
+    },
     reset(): void {
       transition.reset();
     },
@@ -533,6 +538,7 @@ export function createLodFrame(
     },
     append(view: RegionView, out: string[], edge?: RequestedEdge): number | null {
       rowsB = 0;
+      edgeStatus = undefined;
       const double = !!step?.weightB;
       const a = !double || blend.active === 'a';
       const main = a ? out : blend.chunksB;
@@ -544,7 +550,7 @@ export function createLodFrame(
       }
       collect(view, main, mainGrid);
       highlights.appendLod(view, camera.mode, visibleGround, 'mandatory', lines, lines.length);
-      // A lazy contour upload can fail or lose the context before draw().
+      // A lazy contour upload can fail, lose the context, or replace the scene before draw().
       if (!ready()) {
         return null;
       }
@@ -555,7 +561,10 @@ export function createLodFrame(
         'Inconsistent mandatory instance count',
       );
       if (edge) {
-        count += edge.admit(index, camera, budget - count, view);
+        edgeStatus = edge.admit(camera, budget - count, index, view);
+        if (edgeStatus === 'shown') {
+          count += edge.cost;
+        }
       }
       for (const layer of OPTIONAL) {
         if (layer === 'grid') {
@@ -586,7 +595,9 @@ export function createLodFrame(
         }
       }
       // Reserve the route ahead of hover and debug, then draw it over their strokes.
-      edge?.append(lines);
+      if (edge && edgeStatus === 'shown') {
+        edge.append(lines);
+      }
       rowsB = a ? secondary : count;
       return count + secondary;
     },

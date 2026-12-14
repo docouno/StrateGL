@@ -261,7 +261,8 @@ async function runSimulatedFrames(
   });
   const engine: Engine = {
     specimens: [],
-    highlightEdge: vi.fn(),
+    highlightedEdgeId: null,
+    setEdgeHighlight: vi.fn(),
     patchAttribute: vi.fn(),
     setWorldPack: vi.fn(),
     flyTo: vi.fn(),

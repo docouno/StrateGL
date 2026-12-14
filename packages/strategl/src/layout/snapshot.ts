@@ -1,5 +1,13 @@
 import type { GroundColumns, ObjectColumns, PathSpanColumns, SectionColumns } from './columns.js';
-import type { Attributes, Container, Edge, Point, Port, SpatialFragment } from './model.js';
+import type {
+  Attributes,
+  Container,
+  Edge,
+  LayoutLeaf,
+  Point,
+  Port,
+  SpatialFragment,
+} from './model.js';
 
 export interface Bounds {
   readonly minU: number;
@@ -47,7 +55,7 @@ export interface PackedFragment extends SpatialFragment {
   readonly bounds: Bounds;
 }
 
-export const SNAPSHOT_VERSION = 3;
+export const SNAPSHOT_VERSION = 4;
 
 export interface SceneSnapshot {
   readonly schemaVersion: typeof SNAPSHOT_VERSION;
@@ -55,6 +63,7 @@ export interface SceneSnapshot {
   readonly geometryRevision: number;
   readonly containers: readonly Container[];
   readonly fragments: readonly PackedFragment[];
+  readonly leaves: readonly LayoutLeaf[];
   readonly nodes: readonly PackedNode[];
   readonly landmarks: readonly PackedLandmark[];
   readonly edges: readonly PackedEdge[];

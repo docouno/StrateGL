@@ -221,6 +221,52 @@ it('crosses coincident container boundaries at the addressed port in both direct
   }
 });
 
+it('blocks container self-loops and mixed parent-to-direct edges, and routes container siblings', () => {
+  const cLoop = edge('c-loop', 'c1', 'c1', 'east', 'south');
+  const mixedDirect = edge('mixed-direct', 'r', 'direct');
+  const sibEastWest = edge('sib-ew', 'c1', 'c2', 'east', 'west');
+  const sibSouthTop = edge('sib-st', 'c1', 'c2', 'south', 'top');
+  const layout = layoutGraph(
+    {
+      containers: [
+        root,
+        {
+          id: 'c1',
+          parentId: 'r',
+          ports: [
+            { id: 'east', side: 'uMax', u: 3, v: 1, z: 0 },
+            { id: 'south', side: 'vMax', u: 1, v: 3, z: 0 },
+          ],
+        },
+        {
+          id: 'c2',
+          parentId: 'r',
+          ports: [
+            { id: 'west', side: 'uMin', u: 0, v: 1, z: 0 },
+            { id: 'top', side: 'vMin', u: 1, v: 0, z: 0 },
+          ],
+        },
+      ],
+      nodes: [{ id: 'direct', containerId: 'r' }],
+      landmarks: [],
+      edges: [
+        cLoop,
+        mixedDirect,
+        sibEastWest,
+        reverse(sibEastWest),
+        sibSouthTop,
+        reverse(sibSouthTop),
+      ],
+    },
+    tight,
+  );
+  const router = createEdgeRouter(layout);
+  expect(router.route(cLoop.id)).toStrictEqual({ status: 'blocked', edge: cLoop });
+  expect(router.route(mixedDirect.id)).toStrictEqual({ status: 'blocked', edge: mixedDirect });
+  checkBothWays(layout, router, sibEastWest);
+  checkBothWays(layout, router, sibSouthTop);
+});
+
 it('keeps parallel edges and shared branches distinct on a frozen mixed layout', () => {
   const first = {
     ...edge('__proto__', 'b:r', '__proto__', '__proto__', 'in'),
@@ -278,6 +324,11 @@ it('keeps parallel edges and shared branches distinct on a frozen mixed layout',
   expect(() => router.route(null as unknown as string)).toThrow();
   expect(routed(router, first)).toEqual(before);
   expect(original).toEqual(before);
+  // Mutating a returned route must not affect subsequent calls.
+  const mutable = routed(router, first) as { u: number; v: number }[];
+  mutable[0]!.u = -999;
+  mutable.pop();
+  expect(routed(router, first)).toEqual(before);
   expect(layout.scene.routes).toEqual([]);
   expect(layout.scene.corridors).toEqual([]);
   for (const nodes of [graph.nodes, graph.nodes.map((n) => ({ ...n, attributes: { value: 7 } }))]) {

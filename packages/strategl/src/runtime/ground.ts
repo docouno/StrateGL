@@ -26,7 +26,8 @@ function direction(a: Point, b: Point): Point {
 
 function appendSection(
   out: number[],
-  origin: Float64Array,
+  originU: number,
+  originV: number,
   start: Point,
   end: Point,
   incoming: Point,
@@ -36,11 +37,11 @@ function appendSection(
   t1: number,
 ): void {
   out.push(
-    start.u - origin[0]!,
-    start.v - origin[1]!,
+    start.u - originU,
+    start.v - originV,
     0,
-    end.u - origin[0]!,
-    end.v - origin[1]!,
+    end.u - originU,
+    end.v - originV,
     0,
     incoming.u,
     incoming.v,
@@ -60,12 +61,14 @@ function appendPaths(
   sections: SectionColumns,
   spans: PathSpanColumns,
 ): void {
+  const originU = origin[0]!;
+  const originV = origin[1]!;
   const { offsets, startU, startV, endU, endV, distance } = spans;
   const spanDirection = (i: number): Point => ({
     u: endU[i]! - startU[i]!,
     v: endV[i]! - startV[i]!,
   });
-  for (let row = 0; row < sections.spanIndex.length; row++) {
+  for (let row = 0, count = typedArrayLength(sections.spanIndex); row < count; row++) {
     const path = sections.pathIndex[row]!;
     const i = sections.spanIndex[row]!;
     const first = offsets[path]!;
@@ -73,7 +76,8 @@ function appendPaths(
     const closed = startU[first] === endU[last] && startV[first] === endV[last];
     appendSection(
       out,
-      origin,
+      originU,
+      originV,
       { u: startU[i]!, v: startV[i]! },
       { u: endU[i]!, v: endV[i]! },
       i > first ? spanDirection(i - 1) : closed ? spanDirection(last) : noDirection,
@@ -85,8 +89,9 @@ function appendPaths(
   }
 }
 
-interface RouteCell {
-  readonly origin: Float64Array;
+export interface RouteCell {
+  readonly originU: number;
+  readonly originV: number;
   readonly rows: number[];
 }
 
@@ -121,12 +126,24 @@ export function routeSections(
       let cell = cells.get(key);
       if (!cell) {
         cell = {
-          origin: new Float64Array([boundary(origin.u, u), boundary(origin.v, v)]),
+          originU: boundary(origin.u, u),
+          originV: boundary(origin.v, v),
           rows: [],
         };
         cells.set(key, cell);
       }
-      appendSection(cell.rows, cell.origin, start, end, incoming, outgoing, span.distance, t0, t1);
+      appendSection(
+        cell.rows,
+        cell.originU,
+        cell.originV,
+        start,
+        end,
+        incoming,
+        outgoing,
+        span.distance,
+        t0,
+        t1,
+      );
     });
   }
   return { cost, cells };
@@ -205,7 +222,8 @@ function appendPerimeter(
       const end = corners[(i + 1) % 4]!;
       appendSection(
         out,
-        origin,
+        origin[0]!,
+        origin[1]!,
         start,
         end,
         direction(corners[(i + 3) % 4]!, start),
@@ -239,7 +257,8 @@ function appendGuides(
     if (u > previous && u >= clip.minU && u < clip.maxU) {
       appendSection(
         out,
-        origin,
+        origin[0]!,
+        origin[1]!,
         { u, v: rect.minV },
         { u, v: rect.maxV },
         noDirection,
@@ -257,7 +276,8 @@ function appendGuides(
     if (v > previous && v >= clip.minV && v < clip.maxV) {
       appendSection(
         out,
-        origin,
+        origin[0]!,
+        origin[1]!,
         { u: rect.minU, v },
         { u: rect.maxU, v },
         noDirection,
@@ -398,7 +418,7 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
   ): RenderOverlay {
     const objects: ObjectDecorPlacement[] = [];
     let portCount = 0;
-    const nodeCount = chunk.nodes.entityIndex.length;
+    const nodeCount = typedArrayLength(chunk.nodes.entityIndex);
     for (let i = first; i < end; i++) {
       const ordinal = ordinals?.[i] ?? i;
       const kind = ordinal < nodeCount ? 'nodes' : 'landmarks';

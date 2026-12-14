@@ -1,5 +1,5 @@
-import { useSyncExternalStore, type Ref } from 'react';
-import type { EdgeEnd } from 'strategl/layout';
+import { useState, useSyncExternalStore, type Ref } from 'react';
+import type { EdgeEnd } from 'strategl';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { WorkbenchSession } from './session.js';
 import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
@@ -9,38 +9,49 @@ function endpoint({ entityId, portId }: EdgeEnd) {
 }
 
 function EdgeControls({ session, monitor }: { session: WorkbenchSession; monitor: PerfMonitor }) {
-  const highlight = useSyncExternalStore(
-    monitor.subscribe,
-    () => monitor.snapshot().frame?.edgeHighlight,
-  );
+  const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
+  const [, setRevision] = useState(0);
+  const unavailable = reading.activity === 'failed' || reading.activity === 'disposed';
+  const selectedId = session.engine.highlightedEdgeId;
+  const highlight = reading.frame?.edgeHighlight;
   const edges = session.scene.edges;
   const current = edges.find((edge) => edge.id === highlight?.edgeId);
+  function select(edgeId: string | null) {
+    session.engine.setEdgeHighlight(edgeId);
+    setRevision((value) => value + 1);
+  }
   return (
     <fieldset>
       <legend>Highlight edge</legend>
       <div className="choices">
         <button
-          aria-pressed={highlight === null}
-          onClick={() => session.engine.highlightEdge(null)}
+          type="button"
+          disabled={unavailable}
+          aria-pressed={selectedId === null}
+          onClick={() => select(null)}
         >
           Off
         </button>
         {edges.map(({ id }) => (
           <button
             key={id}
-            aria-pressed={current?.id === id}
-            onClick={() => session.engine.highlightEdge(id)}
+            type="button"
+            disabled={unavailable}
+            aria-pressed={selectedId === id}
+            onClick={() => select(id)}
           >
             {id}
           </button>
         ))}
       </div>
       <p role="status">
-        {highlight === undefined
-          ? 'Waiting for a frame.'
-          : current && highlight
-            ? `${current.id} · ${endpoint(current.source)} → ${endpoint(current.target)} · ${highlight.status}`
-            : 'Choose an edge to trace its route.'}
+        {unavailable
+          ? 'Renderer unavailable.'
+          : highlight === undefined
+            ? 'Waiting for a frame.'
+            : current && highlight
+              ? `${current.id} · ${endpoint(current.source)} → ${endpoint(current.target)} · ${highlight.status}`
+              : 'Choose an edge to trace its route.'}
       </p>
     </fieldset>
   );
@@ -85,9 +96,7 @@ export function Controls({
             ))}
           </select>
         </label>
-        {settings.scene === 'shared-corridors' && session && (
-          <EdgeControls session={session} monitor={monitor} />
-        )}
+        {session?.routing && <EdgeControls session={session} monitor={monitor} />}
         <dl className="pack-name">
           <dt>World pack</dt>
           <dd>Prisms</dd>

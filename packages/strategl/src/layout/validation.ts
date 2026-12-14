@@ -111,7 +111,7 @@ export function checkPort(p: Port, u: number, v: number, owner: string): void {
 }
 
 /** A parent walk per unvisited chain gives a parent-first order without recursive calls. */
-function parentOrder(containers: Map<string, Container>): string[] {
+export function parentOrder(containers: Map<string, Container>): string[] {
   const ordered: string[] = [];
   const done = new Set<string>();
   for (const start of containers.keys()) {
@@ -136,7 +136,24 @@ function parentOrder(containers: Map<string, Container>): string[] {
   return ordered;
 }
 
-type Owners = Map<string, Map<string, Port>>;
+export type PortOwners = ReadonlyMap<string, ReadonlyMap<string, Port>>;
+
+function checkEdgeEnd(
+  end: EdgeEnd,
+  owners: PortOwners,
+  edgeId: string,
+  field: 'source' | 'target',
+): EdgeEnd {
+  if (!end || typeof end !== 'object') {
+    throw new RangeError(`Invalid edge endpoint ${field} of ${edgeId}`);
+  }
+  const { entityId, portId } = end;
+  const ports = owners.get(entityId);
+  if (!ports || (portId !== undefined && !ports.has(portId))) {
+    throw new RangeError(`Unknown edge endpoint ${field} of ${edgeId}`);
+  }
+  return portId === undefined ? { entityId } : { entityId, portId };
+}
 
 export function isPhysicalSpan(value: unknown): value is number {
   return typeof value === 'number' && Math.fround(value) > 0 && value <= 0xffff_ffff;
@@ -181,20 +198,9 @@ export function readFootprint(
 
 export function indexEdges(
   edges: readonly Edge[],
-  owners: Owners,
+  owners: PortOwners,
   visit: (edge: Edge) => void,
 ): Map<string, number> {
-  function checkEnd(end: EdgeEnd, edgeId: string, field: 'source' | 'target'): EdgeEnd {
-    if (!end || typeof end !== 'object') {
-      throw new Error(`Invalid edge endpoint ${field} of ${edgeId}`);
-    }
-    const { entityId, portId } = end;
-    const ports = owners.get(entityId);
-    if (!ports || (portId !== undefined && !ports.has(portId))) {
-      throw new Error(`Unknown edge endpoint ${field} of ${edgeId}`);
-    }
-    return portId === undefined ? { entityId } : { entityId, portId };
-  }
   const edgeIndices = new Map<string, number>();
   forEachRow(edges, 'edges', ({ id, source, target, directed, weight, metadata }, index) => {
     unique(edgeIndices, id, index, 'edge.id');
@@ -206,8 +212,8 @@ export function indexEdges(
     }
     visit({
       id,
-      source: checkEnd(source, id, 'source'),
-      target: checkEnd(target, id, 'target'),
+      source: checkEdgeEnd(source, owners, id, 'source'),
+      target: checkEdgeEnd(target, owners, id, 'target'),
       directed,
       ...(weight === undefined ? {} : { weight }),
       ...(metadata === undefined ? {} : { metadata: copyAttributes(metadata, true) }),
@@ -237,14 +243,14 @@ export interface SceneIndex {
   readonly placements: Map<string, Pick<Placement, 'u' | 'v' | 'baseZ' | 'heightEnvelope'>>;
   readonly fragments: (PackedFragment & { readonly ports: readonly Port[] })[];
   readonly edges: Edge[];
-  readonly ports: Owners;
+  readonly ports: Map<string, Map<string, Port>>;
   readonly edgeIndices: Map<string, number>;
 }
 
 export function indexScene(scene: PlacedScene): SceneIndex {
   const containers = new Map<string, Container>();
   const owners = new Map<string, Map<string, Port>>();
-  const ports: Owners = new Map();
+  const ports = new Map<string, Map<string, Port>>();
   const emptyNames = new Map<string, Port>();
   function addOwner(id: string, input: readonly Port[] | undefined): readonly Port[] {
     const rows = readPorts(input, id) ?? [];
@@ -326,10 +332,8 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     if (containerId === undefined || fragmentOwners.get(fragmentId) !== containerId) {
       throw new Error(`Invalid placement of ${entityId} in ${fragmentId}`);
     }
-    // Routed ports and object geometry must use the same world coordinates.
-    const placement = ports.has(entityId)
-      ? { u: p.u, v: p.v, baseZ: p.baseZ, heightEnvelope: p.heightEnvelope }
-      : p;
+    // Capture placement coordinates once so later readers cannot observe a mutated getter.
+    const placement = { u: p.u, v: p.v, baseZ: p.baseZ, heightEnvelope: p.heightEnvelope };
     unique(placements, entityId, placement, 'placement');
   });
   for (const id of objects.keys()) {

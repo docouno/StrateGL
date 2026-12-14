@@ -50,8 +50,9 @@ function rowBounds(snapshot: SceneSnapshot, rows: SummaryPeak[]): Bounds {
     maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
     const { kind } = row.address;
     const entity = kind === 'nodes' ? row.rank : row.rank - snapshot.nodes.length;
-    for (const port of snapshot[kind][entity]!.ports) {
-      maxHeightZ = Math.max(maxHeightZ, port.z);
+    const ports = snapshot[kind][entity]!.ports;
+    for (let p = 0; p < ports.length; p++) {
+      maxHeightZ = Math.max(maxHeightZ, ports[p]!.z);
     }
   }
   return { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
@@ -241,7 +242,8 @@ interface SummaryTree {
 export function buildSummaryTree(snapshot: SceneSnapshot, direct: SummaryPeak[][]): SummaryTree {
   const { fragments } = snapshot;
   const byId = new Map<string, Part>();
-  const parts: Part[] = fragments.map((fragment, fragmentIndex) => {
+  const parts: Part[] = Array.from({ length: fragments.length }, (_, fragmentIndex) => {
+    const fragment = fragments[fragmentIndex]!;
     checkPrimary(fragment);
     const part: Part = {
       kind: 'primary',
@@ -258,7 +260,8 @@ export function buildSummaryTree(snapshot: SceneSnapshot, direct: SummaryPeak[][
     return part;
   });
   let root: Part | undefined;
-  for (const { id, parentId } of snapshot.containers) {
+  for (let i = 0; i < snapshot.containers.length; i++) {
+    const { id, parentId } = snapshot.containers[i]!;
     const part = byId.get(id)!;
     check(
       fragments[part.fragmentIndex]!.spatialHostId === (parentId ?? id),

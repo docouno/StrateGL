@@ -68,8 +68,8 @@ for (const dpr of [1, 2]) {
             );
             const { field } = api.Prisms;
             const engine = mount({
-              routing,
-              scene: layout.packScene(routing.scene),
+              routing: true,
+              scene: layout.packScene(routing),
               viewMode: mode,
               // Isolate stroke coverage from the isometric grid underneath.
               worldPack: {
@@ -93,7 +93,7 @@ for (const dpr of [1, 2]) {
           resetTrace();
           const off = reference.map(({ x, y }) => pixel(x, y));
           return ['A', 'B', 'Blocked', 'A', null].map((id) => {
-            engine.highlightEdge(id);
+            engine.setEdgeHighlight(id);
             const stats = step();
             const shown = stats.edgeHighlight?.status === 'shown';
             let error = 0;

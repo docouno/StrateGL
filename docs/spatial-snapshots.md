@@ -11,7 +11,7 @@ See the [runnable example](../packages/strategl/examples/transfer.mjs). Import o
 
 ## Placed input
 
-For a tree without positions, use [nested graph layout](graph-layout.md) and pass `layoutGraph(graph).scene` to `packScene`. The separate leaf grid descriptions stay with the caller. The mounted [local detail pyramid](spatial-summaries.md) uses the packed fragment indices and original row addresses. Its technical groups, resident pages and camera history live outside the snapshot.
+For a tree without positions, use [nested graph layout](graph-layout.md) and pass `layoutGraph(graph)` directly to `packScene` so the snapshot retains its `leaves` for transfer and on-demand routing. Passing an explicit `PlacedScene` produces a snapshot with an empty `leaves` array. The mounted [local detail pyramid](spatial-summaries.md) uses the packed fragment indices and original row addresses. Its technical groups, resident pages and camera history live outside the snapshot.
 
 `packScene(scene)` accepts ordered tables of containers, nodes, landmarks and edges, plus their explicitly supplied geometry. A container names its parent, with `null` at a root. Container, node and landmark IDs share one namespace. Edge, fragment and corridor IDs each have their own namespace. A node or landmark belongs to a container and has one placement in its primary fragment. Each primary names its logical container and its spatial host (the parent, or itself at a root). Input can contain any finite nesting depth and direct leaves alongside child containers.
 
@@ -31,7 +31,7 @@ A chunk stores a `Float64Array` origin in `[u, v, z]` order, with z origin 0. It
 
 ## Reading the snapshot
 
-Schema version 3 is a structured-cloneable DTO for exchanging data within the same package version. Chunks are sorted by numeric `(cellU, cellV)`. Rows within a table follow input order. For identical ordered inputs, metadata and column bytes are deterministic on the same platform.
+Schema version 4 is a structured-cloneable DTO for exchanging data within the same package version. Chunks are sorted by numeric `(cellU, cellV)`. Rows within a table follow input order. For identical ordered inputs, metadata and column bytes are deterministic on the same platform. `leaves` carries validated `LayoutLeaf` records when packed from a `GraphLayout` and is `[]` for an explicit `PlacedScene`.
 
 | Chunk table | One row represents | Columns |
 | --- | --- | --- |
@@ -39,7 +39,7 @@ Schema version 3 is a structured-cloneable DTO for exchanging data within the sa
 | `ground` | A clipped ground rectangle | `fragmentIndex`, local `minU, minV, maxU, maxV` |
 | `corridors`, `edges` | A clipped line section | `pathIndex` into `corridorIds` or `edges`, `spanIndex` into `corridorSpans` or `edgeSpans`, binary64 interval `t0, t1` |
 
-[On-demand routing](graph-layout.md#route-one-edge) keeps the base snapshot free of paths. Retain the original `GraphLayout` to enable it. A highlighted edge has its own temporary overlay sections and leaves all packed columns unchanged. Authored routes and corridors in a direct scene remain ground geometry.
+[On-demand routing](graph-layout.md#route-one-edge) keeps the base snapshot free of static paths while carrying `leaves` inside the snapshot packed from a `GraphLayout`. Passing `routing: true` on `mount` or `setScene` builds the route index directly from that validated snapshot without keeping a separate `GraphLayout`. A highlighted edge has its own temporary overlay sections and leaves all packed columns unchanged. Authored routes and corridors in a direct scene remain ground geometry.
 
 The source span tables store world-space `startU, startV, endU, endV` and the accumulated world distance at each span's start in Float64. Absolute route points have the precision of world-space Float64 coordinates. At `2^52`, adding a port offset of `0.25` to a world coordinate rounds away the offset, while the port drawn in chunk-local coordinates retains it. The half-open range for each path is `[offsets[pathIndex], offsets[pathIndex + 1])`. An unrouted edge has an empty range. A complete span uses `[0, 1]` and sections meeting at a chunk boundary share the same parameter there. Adjacent spans within the path provide the directions at joins. For a closed path, the first and last spans meet at the repeated endpoint. Index construction checks that ground rectangles and path sections match their owning cells and cover their source geometry without omissions or duplicate sections.
 

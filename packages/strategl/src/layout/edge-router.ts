@@ -1,9 +1,15 @@
-import { pointAt } from '../segment.js';
+import { isDistinctLineSpan, pointAt } from '../segment.js';
 import { check } from '../guards.js';
 import { axisRange, boundary, type AxisRange } from './grid.js';
-import type { Edge, EdgeEnd, EdgeRoute, GraphLayout, Point, Port } from './model.js';
+import type { Edge, EdgeRoute, GraphLayout, Point, Port } from './model.js';
 import { pathParameter } from './path.js';
-import { prepareRouteIndex, type Endpoint, type Region, type RouteIndex } from './route-index.js';
+import {
+  prepareRouteIndex,
+  type Endpoint,
+  type Region,
+  type RouteEdgeEntry,
+  type RouteIndex,
+} from './route-index.js';
 
 export type EdgeRouteResult =
   | { readonly status: 'routed'; readonly edge: Edge; readonly route: EdgeRoute }
@@ -11,6 +17,13 @@ export type EdgeRouteResult =
 
 export interface EdgeRouter {
   route(edgeId: string): EdgeRouteResult;
+}
+
+export interface TracedEdge {
+  readonly edgeId: string;
+  readonly sourceId: string;
+  readonly targetId: string;
+  readonly route?: EdgeRoute;
 }
 
 interface Branch {
@@ -22,7 +35,7 @@ interface Branch {
   readonly left: number;
 }
 
-function lost(base: number, offset: number) {
+function lost(base: number, offset: number): boolean {
   if (Number.isInteger(offset)) {
     return false;
   }
@@ -34,9 +47,9 @@ function lost(base: number, offset: number) {
 
 /** Leave on the declared normal, then follow the item's own clearance
  * up to the horizontal lane above its shelf. */
-function exit(owner: Endpoint, end: EdgeEnd): Branch | undefined {
+function exit(owner: Endpoint, portId: string | undefined): Branch | undefined {
   const { u: x, v: y, spanU, spanV, region, container } = owner;
-  const port = end.portId === undefined ? undefined : owner.ports!.get(end.portId)!;
+  const port = portId === undefined ? undefined : owner.ports!.get(portId)!;
   const side = port?.side ?? 'vMin';
   const u = port?.u ?? spanU / 2;
   const v = port?.v ?? 0;
@@ -76,7 +89,7 @@ function ascend(branch: Branch): boolean {
   const { region, points } = branch;
   const parent = region.parent!;
   branch.region = parent;
-  if (region.offsetU === 0 && region.offsetV === 0) {
+  if (region.u === parent.u && region.v === parent.v) {
     return true;
   }
   if (branch.onBoundary) {
@@ -84,8 +97,8 @@ function ascend(branch: Branch): boolean {
     branch.onBoundary = false;
     return true;
   }
-  const u = parent.u + (region.offsetU + 0.5);
-  const v = parent.v + (region.offsetV - 0.5);
+  const u = region.u + 0.5;
+  const v = region.v - 0.5;
   if (Number.isInteger(u) || Number.isInteger(v)) {
     return false;
   }
@@ -161,17 +174,14 @@ function join(a: Branch, b: Branch): Point[] | undefined {
   }
 }
 
-/** Even different high words can reconstruct the same midpoint. */
-function packed(value: number) {
-  const high = Math.fround(value);
-  return high + Math.fround(value - high);
-}
-
-function distinct(a: number, b: number) {
-  return Math.fround(b - a) > 0 && packed(b) > packed(a);
-}
-
-function cuts(start: number, end: number, from: number, to: number, first: number, last: number) {
+function cuts(
+  start: number,
+  end: number,
+  from: number,
+  to: number,
+  first: number,
+  last: number,
+): boolean {
   const a = pathParameter(start, end, first);
   const b = pathParameter(start, end, last);
   if (!(a > 0 && b < 1 && (first === last || a < b))) {
@@ -180,8 +190,8 @@ function cuts(start: number, end: number, from: number, to: number, first: numbe
   const left = pointAt(start - from, end - from, a);
   const right = pointAt(start - to, end - to, b);
   return start < end
-    ? distinct(start - from, left) && distinct(right, end - to)
-    : distinct(left, start - from) && distinct(end - to, right);
+    ? isDistinctLineSpan(start - from, left) && isDistinctLineSpan(right, end - to)
+    : isDistinctLineSpan(left, start - from) && isDistinctLineSpan(end - to, right);
 }
 
 /** At most Uint32 cells. Full interior slices are 16 units apart, so
@@ -189,7 +199,7 @@ function cuts(start: number, end: number, from: number, to: number, first: numbe
 function representable({ origin, min, max, first, last }: AxisRange): boolean {
   const lo = boundary(origin, first);
   if (first === last) {
-    return distinct(min - lo, max - lo);
+    return isDistinctLineSpan(min - lo, max - lo);
   }
   const next = boundary(origin, first + 1);
   const hi = boundary(origin, last);
@@ -211,19 +221,38 @@ function drawable(points: Point[], origin: Point): boolean {
   return true;
 }
 
-export function routeEdge(index: RouteIndex, edgeId: string): EdgeRouteResult {
-  const edge = index.edges.get(edgeId);
-  check(edge !== undefined, 'Unknown edge ID');
-  const a = exit(index.ends.get(edge.source.entityId)!, edge.source);
-  const b = exit(index.ends.get(edge.target.entityId)!, edge.target);
+function trace(index: RouteIndex, entry: RouteEdgeEntry): Point[] | undefined {
+  const a = exit(index.ends.get(entry.sourceId)!, entry.sourcePort);
+  const b = exit(index.ends.get(entry.targetId)!, entry.targetPort);
   const points = a && b && join(a, b);
-  return points && drawable(points, index.origin)
-    ? { status: 'routed', edge, route: { edgeId, points } }
-    : { status: 'blocked', edge };
+  return points && drawable(points, index.origin) ? points : undefined;
+}
+
+export function routeEdgePath(index: RouteIndex, edgeId: string): TracedEdge {
+  check(typeof edgeId === 'string', 'Unknown edge ID');
+  const entry = index.edges.get(edgeId);
+  check(entry !== undefined, 'Unknown edge ID');
+  const points = trace(index, entry);
+  return {
+    edgeId,
+    sourceId: entry.sourceId,
+    targetId: entry.targetId,
+    ...(points ? { route: { edgeId, points } } : {}),
+  };
+}
+
+export function routeEdge(index: RouteIndex, edgeId: string): EdgeRouteResult {
+  check(typeof edgeId === 'string', 'Unknown edge ID');
+  const entry = index.edges.get(edgeId);
+  check(entry !== undefined, 'Unknown edge ID');
+  const points = trace(index, entry);
+  return points
+    ? { status: 'routed', edge: entry.edge!, route: { edgeId, points } }
+    : { status: 'blocked', edge: entry.edge! };
 }
 
 /** Prepare an immutable layout once, then expand only the two requested branches. */
 export function createEdgeRouter(layout: GraphLayout): EdgeRouter {
-  const { routing: index } = prepareRouteIndex(layout, 'borrow');
+  const index = prepareRouteIndex(layout);
   return { route: (id) => routeEdge(index, id) };
 }

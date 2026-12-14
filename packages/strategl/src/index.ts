@@ -10,6 +10,7 @@ export type {
   PathSpanColumns,
   SectionColumns,
 } from './layout/columns.js';
+export type { EdgeRouter, EdgeRouteResult } from './layout/edge-router.js';
 export type { FlatSceneOptions } from './layout/flat-scene.js';
 export type { PackOptions } from './layout/pack.js';
 export type { SpatialIndex } from './layout/spatial-index.js';
@@ -63,10 +64,12 @@ export { compileWorldPack } from './world/compile.js';
 export { Prisms } from './world/prisms.js';
 export {
   mount,
+  type EdgeHighlight,
   type Engine,
   type EngineInteraction,
   type EngineOptions,
   type EngineStats,
+  type FrameDetail,
   type ReducedMotion,
   type SceneOptions,
 } from './runtime/engine.js';

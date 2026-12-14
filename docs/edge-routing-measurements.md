@@ -10,7 +10,7 @@ make exec command='node packages/strategl/examples/route-quality.mjs'
 make exec command='node packages/strategl/examples/route-cost.mjs'
 ```
 
-The three Node commands print JSON Lines. We measured the routing changes on top of `dc79884` with Node 24.22.1 on Linux x86-64 (kernel 7.0.0-42). The host shared an eight-CPU quota and a 16 GiB limit with other workloads.
+The three Node commands print JSON Lines. We measured the routing changes on top of `dc79884` with Node 24.22.1 on Linux x86-64 (kernel 7.0.0-42). The container ran with a six-CPU quota and an 8 GiB memory limit.
 
 ## Route lengths and segments
 
@@ -54,21 +54,21 @@ Input creation, layout, router construction and first request are single elapsed
 
 | Series | Links / zero | Points | Batch | Input ms | Layout ms | Router ms | First ms | Warm median / p95 µs | Read µs |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| depth 1 | 2 / 0 | 8 | 512 | 0.17 | 1.96 | 2.07 | 0.74 | 1.30 / 1.89 | 0.032 |
-| depth 8 | 16 / 0 | 38 | 64 | 0.20 | 3.49 | 3.95 | 1.02 | 5.90 / 10.38 | 0.089 |
-| depth 64 | 128 / 0 | 262 | 8 | 0.62 | 10.33 | 3.86 | 3.50 | 44.85 / 87.05 | 0.762 |
-| depth 512 | 1,024 / 0 | 2,054 | 8 | 1.71 | 16.68 | 15.00 | 4.90 | 292.96 / 406.89 | 3.682 |
-| unary 20,000 | 40,000 / 39,998 | 8 | 4 | 13.13 | 101.11 | 130.83 | 2.99 | 224.57 / 277.47 | 0.251 |
-| unrelated 0 | 2 / 0 | 10 | 512 | 0.16 | 2.06 | 1.32 | 0.70 | 1.59 / 2.00 | 0.056 |
-| unrelated 1,000 | 2 / 0 | 10 | 512 | 1.68 | 15.26 | 6.06 | 0.66 | 1.53 / 1.92 | 0.035 |
-| unrelated 10,000 | 2 / 0 | 10 | 512 | 12.07 | 76.11 | 36.27 | 0.82 | 1.53 / 2.23 | 0.059 |
-| unrelated 100,000 | 2 / 0 | 10 | 512 | 51.37 | 487.69 | 376.41 | 1.01 | 1.98 / 5.56 | 0.087 |
-| siblings 100,000 | 2 / 0 | 8 | 512 | 36.81 | 487.63 | 1108.57 | 36.92 | 1.15 / 1.90 | 0.060 |
-| degree 100,000 | 2 / 0 | 8 | 512 | 47.60 | 66.09 | 139.48 | 1.12 | 1.15 / 2.43 | 0.032 |
+| depth 1 | 2 / 0 | 8 | 512 | 0.40 | 3.15 | 1.71 | 0.66 | 1.37 / 2.05 | 0.034 |
+| depth 8 | 16 / 0 | 38 | 64 | 0.19 | 2.91 | 3.50 | 0.95 | 5.59 / 11.52 | 0.090 |
+| depth 64 | 128 / 0 | 262 | 8 | 0.37 | 5.88 | 3.29 | 1.73 | 41.33 / 76.55 | 0.475 |
+| depth 512 | 1,024 / 0 | 2,054 | 8 | 1.77 | 16.01 | 12.54 | 4.74 | 291.48 / 347.07 | 3.782 |
+| unary 20,000 | 40,000 / 39,998 | 8 | 4 | 12.79 | 106.91 | 129.29 | 4.17 | 283.89 / 312.96 | 0.225 |
+| unrelated 0 | 2 / 0 | 10 | 512 | 0.19 | 2.04 | 2.03 | 0.93 | 1.76 / 2.83 | 0.041 |
+| unrelated 1,000 | 2 / 0 | 10 | 512 | 1.60 | 15.23 | 6.31 | 0.66 | 1.50 / 1.89 | 0.035 |
+| unrelated 10,000 | 2 / 0 | 10 | 512 | 8.34 | 64.90 | 24.54 | 0.80 | 1.79 / 3.23 | 0.059 |
+| unrelated 100,000 | 2 / 0 | 10 | 512 | 63.74 | 553.77 | 197.37 | 0.89 | 1.85 / 3.03 | 0.035 |
+| siblings 100,000 | 2 / 0 | 8 | 512 | 25.87 | 285.23 | 415.76 | 1.18 | 1.15 / 2.64 | 0.032 |
+| degree 100,000 | 2 / 0 | 8 | 512 | 42.77 | 65.61 | 50.08 | 0.71 | 1.96 / 3.17 | 0.032 |
 
-Increasing depth increases both the number of links traversed and the result size. Unary wrappers still cost a visit even when the path stays at eight points. Adding 100,000 unrelated nodes and edges increases setup cost while preserving all ten points. Across two runs the median for the unrelated series ranged from 1.53 to 1.98 µs. At depth 512 the second run measured 287.94 µs median and 553.67 µs p95. The independent [index access test](../packages/strategl/test/route-index.test.ts) checks which records are read.
+Increasing depth increases both the number of links traversed and the result size. Unary wrappers still cost a visit even when the path stays at eight points. Adding 100,000 unrelated nodes and edges increases setup cost while preserving all ten points. Across two runs the median for the unrelated series ranged from 1.50 to 1.85 µs. At depth 512 the second run measured 479.20 µs median and 606.45 µs p95. The independent [index access test](../packages/strategl/test/route-index.test.ts) checks which records are read.
 
-A cold sample includes JIT, allocation and scheduling effects. Across both runs of the unrelated series the first request took 0.66–2.36 ms. At depth 512 the first request took 4.90 ms in the first run and 9.57 ms in the repeat. With 100,000 siblings the first request varied from 36.92 ms to 0.80 ms while the warm medians were 1.15 and 1.10 µs. To repeat a single timing cell, run `make exec command='node packages/strategl/examples/route-cost.mjs unrelated 10000'`.
+A cold sample includes JIT, allocation and scheduling effects. Across both runs of the unrelated series the first request took 0.64–2.06 ms. At depth 512 the first request took 4.74 ms in the first run and 5.99 ms in the repeat. With 100,000 siblings the first request varied from 1.18 ms to 0.78 ms while the warm medians were 1.15 and 1.14 µs. To repeat a single timing cell, run `make exec command='node packages/strategl/examples/route-cost.mjs unrelated 10000'`.
 
 ## Memory
 
@@ -76,27 +76,27 @@ A second process repeats each row with explicit garbage collection at the phase 
 
 | Series | Containers | Nodes | Edges | After layout | After router | After warm | Heap change | Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| depth 1 | 3 | 2 | 2 | 4.68 | 4.71 | 4.86 | +0.03 | 61.6 |
-| depth 8 | 31 | 2 | 2 | 4.70 | 4.82 | 4.96 | +0.12 | 62.0 |
-| depth 64 | 255 | 2 | 2 | 4.83 | 4.96 | 5.11 | +0.14 | 63.1 |
-| depth 512 | 2,047 | 2 | 2 | 5.45 | 5.98 | 6.15 | +0.53 | 79.1 |
-| unary 20,000 | 40,001 | 2 | 2 | 15.54 | 23.31 | 23.42 | +7.77 | 159.0 |
-| unrelated 0 | 5 | 2 | 2 | 4.68 | 4.71 | 4.86 | +0.03 | 61.6 |
-| unrelated 1,000 | 5 | 1,002 | 1,002 | 5.69 | 5.56 | 5.70 | -0.13 | 69.6 |
-| unrelated 10,000 | 5 | 10,002 | 10,002 | 10.20 | 12.00 | 12.13 | +1.80 | 110.8 |
-| unrelated 100,000 | 5 | 100,002 | 100,002 | 59.59 | 75.08 | 75.23 | +15.48 | 385.9 |
-| siblings 100,000 | 100,003 | 2 | 2 | 43.37 | 62.24 | 62.38 | +18.88 | 349.7 |
-| degree 100,000 | 3 | 2 | 100,002 | 33.15 | 36.71 | 36.84 | +3.56 | 176.5 |
+| depth 1 | 3 | 2 | 2 | 4.70 | 4.74 | 4.90 | +0.04 | 61.7 |
+| depth 8 | 31 | 2 | 2 | 4.74 | 4.82 | 4.97 | +0.08 | 62.3 |
+| depth 64 | 255 | 2 | 2 | 4.85 | 4.97 | 5.11 | +0.12 | 63.2 |
+| depth 512 | 2,047 | 2 | 2 | 5.47 | 5.94 | 6.08 | +0.46 | 79.1 |
+| unary 20,000 | 40,001 | 2 | 2 | 15.38 | 22.40 | 22.51 | +7.01 | 156.0 |
+| unrelated 0 | 5 | 2 | 2 | 4.70 | 4.74 | 4.90 | +0.03 | 61.8 |
+| unrelated 1,000 | 5 | 1,002 | 1,002 | 5.71 | 5.62 | 5.75 | -0.10 | 70.9 |
+| unrelated 10,000 | 5 | 10,002 | 10,002 | 10.22 | 15.66 | 12.67 | +5.45 | 111.7 |
+| unrelated 100,000 | 5 | 100,002 | 100,002 | 59.62 | 80.43 | 80.57 | +20.81 | 373.4 |
+| siblings 100,000 | 100,003 | 2 | 2 | 43.39 | 59.95 | 60.08 | +16.56 | 338.8 |
+| degree 100,000 | 3 | 2 | 100,002 | 33.17 | 42.82 | 42.96 | +9.65 | 172.3 |
 
-Small heap differences are sensitive to collection of earlier allocations. The second run gave +15.49 MiB at 100,000 unrelated nodes and +3.56 MiB for 100,000 parallel edges. The standalone router retains JavaScript records and maps and borrows immutable layout edges. A mounted engine captures validated endpoints so subsequent frames cannot call application getters for routing. This probe excludes the mounted engine's memory. The routing index has no numeric buffers for links or results. For 100,000 unrelated nodes the process reported 1,037,499, 137,499, 137,499 bytes in array buffers after collection at layout, router and warm phases respectively. The repeat gave 137,499 bytes at all three phases. The separate ADR experiment serialized 279,264 bytes for the original graph and 29,552 bytes for the aligned graph.
+Small heap differences are sensitive to collection of earlier allocations. The second run gave +20.81 MiB at 100,000 unrelated nodes and +9.65 MiB for 100,000 parallel edges. Both the standalone router and a mounted engine capture validated endpoint IDs once during preparation so subsequent queries never re-read external getters; the standalone router also retains references to the original layout edges for its return value. This probe excludes the mounted engine's memory. The routing index retains no numeric buffers for links or results (a temporary `Uint8Array` validates occupied leaf slots during preparation and is eligible for collection immediately afterward). For 100,000 unrelated nodes both runs reported 137,499 bytes in array buffers after collection at layout, router and warm phases. The separate ADR experiment serialized 279,264 bytes for the original graph and 29,552 bytes for the aligned graph.
 
 The JSON reports all phase samples for both runs. For example, the timing run with 100,000 unrelated nodes gave the following process readings. Array buffers are included in external memory. RSS includes heap and native allocations. These columns overlap and sampling can miss transient allocations.
 
 | Phase | Heap used MiB | External bytes | Array buffer bytes | RSS MiB |
 |---|---:|---:|---:|---:|
-| base | 5.14 | 2,173,629 | 229,798 | 48.69 |
-| input | 34.12 | 2,144,421 | 137,535 | 102.58 |
-| layout | 167.89 | 3,444,385 | 1,437,499 | 313.47 |
-| router | 118.02 | 3,444,385 | 137,499 | 346.09 |
-| first | 118.05 | 3,444,385 | 137,499 | 346.09 |
-| warm | 118.44 | 2,144,385 | 137,499 | 348.59 |
+| base | 5.16 | 2,190,018 | 246,187 | 48.75 |
+| input | 34.15 | 2,144,421 | 137,535 | 102.94 |
+| layout | 153.30 | 3,444,385 | 1,437,499 | 311.51 |
+| router | 188.77 | 3,544,385 | 1,537,499 | 339.22 |
+| first | 188.80 | 3,544,385 | 1,537,499 | 339.22 |
+| warm | 222.22 | 3,444,385 | 1,437,499 | 373.38 |

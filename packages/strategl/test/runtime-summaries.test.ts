@@ -37,8 +37,7 @@ function prepare(scene: PlacedScene, lod = false) {
     snapshot,
     world,
     'test',
-    undefined,
-    lod ? { maxInstances: 1_000_000 } : undefined,
+    lod ? { lod: { maxInstances: 1_000_000 } } : {},
   );
   const pages = new Map<string, RenderChunk>();
   const overlays = new Map<string, RenderOverlay>();
@@ -107,6 +106,7 @@ function prepare(scene: PlacedScene, lod = false) {
         createViewportCamera(camera),
         highlights,
         { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
+        () => true,
       );
       const view = lod.prepare(0, 0, true);
       visible = view.visibleInstances;
@@ -440,6 +440,7 @@ it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit f
     camera,
     highlights,
     { intent: { id: 'R', revision: 1 }, focusOrigin: 'R', selected: new Set<string>() },
+    () => true,
   );
   function show(center: number, margin = 0) {
     camera.flyTo({ centerU: center, centerV: center, zoom: 1 }, 0);
@@ -943,13 +944,15 @@ it('rejects nongrid data only with a budget, before a page can be installed', ()
     })),
   ]) {
     expect(() =>
-      prepareScene(snapshot, world, 'test', undefined, lod as { maxInstances: number }),
+      prepareScene(snapshot, world, 'test', { lod: lod as { maxInstances: number } }),
     ).toThrow(/maxInstances/);
   }
   let reads = 0;
-  const binding = prepareScene(snapshot, world, 'test', undefined, {
-    get maxInstances() {
-      return ++reads;
+  const binding = prepareScene(snapshot, world, 'test', {
+    lod: {
+      get maxInstances() {
+        return ++reads;
+      },
     },
   });
   expect(binding.lod?.budget).toBe(1);

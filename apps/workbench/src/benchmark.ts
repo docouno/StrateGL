@@ -162,7 +162,7 @@ function observeFrames(
 }
 
 async function smallScene(engine: Engine, observe: Observe) {
-  const snapshot = packScene(buildPreset('prisms-100'));
+  const snapshot = packScene(buildPreset('prisms-100').input);
   await observe(
     () => {
       engine.setViewMode('isometric');
@@ -187,10 +187,10 @@ async function warmInitialization(engine: Engine, observe: Observe, record: Warm
   await observe(
     () => {
       start = performance.now();
-      const placed = buildPreset('prisms-10k');
+      const { input } = buildPreset('prisms-10k');
       const built = performance.now();
       record.buildMs = built - start;
-      snapshot = packScene(placed);
+      snapshot = packScene(input);
       const packed = performance.now();
       record.packMs = packed - built;
       engine.setScene(snapshot);

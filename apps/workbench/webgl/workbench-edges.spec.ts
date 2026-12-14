@@ -137,6 +137,7 @@ test('does not announce Off while the context is lost', async ({ page }) => {
   });
   await extension.evaluate((ext) => ext.loseContext());
   await expect(status).toHaveText('Waiting for a frame.');
+  await expect(a).toHaveAttribute('aria-pressed', 'true');
   await expect(controls.getByRole('button', { name: 'Off' })).toHaveAttribute(
     'aria-pressed',
     'false',
@@ -213,9 +214,16 @@ for (const dpr of [1, 2]) {
           const off = await image();
           const active = await surface.getAttribute('aria-activedescendant');
           expect(active).toBeTruthy();
-          async function choose(id: string, label: string) {
-            await button(id).click();
-            await expect(button(id)).toHaveAttribute('aria-pressed', 'true');
+          async function choose(id: string, label: string, key?: 'Enter' | 'Space') {
+            const control = button(id);
+            if (key) {
+              await control.focus();
+              await control.press(key);
+            } else {
+              await control.click();
+            }
+            await expect(control).toBeFocused();
+            await expect(control).toHaveAttribute('aria-pressed', 'true');
             await expect(controls.getByRole('status')).toHaveText(label);
             await waitIdle(page);
             const current = await frame(page);
@@ -241,14 +249,14 @@ for (const dpr of [1, 2]) {
           const a = await choose('A', label);
           await page.screenshot({ path: info.outputPath('A.png') });
           const labelB = 'B · tower.west → depot.corner · shown';
-          const b = await choose('B', labelB);
+          const b = await choose('B', labelB, 'Enter');
           await page.screenshot({ path: info.outputPath('B.png') });
           for (const result of await tracePixels(page, off, a, b, paths, seam, overlap)) {
             expect(result.gaps).toEqual([]);
             expect(result.visible).toEqual([true, true, true]);
             expect(result.otherTip).toEqual(result.offTip);
           }
-          await choose('Off', 'Choose an edge to trace its route.');
+          await choose('Off', 'Choose an edge to trace its route.', 'Space');
           expect(await pixelDiff(page, b, await choose('B', labelB))).toBe(0);
           // The highlight overlays the tower in isometric without owning a hit.
           for (const [p, target] of [
@@ -268,12 +276,25 @@ for (const dpr of [1, 2]) {
           expect(
             await pixelDiff(page, off, await choose('Off', 'Choose an edge to trace its route.')),
           ).toBe(0);
+          // Clicking directly on the highlighted route selects the underlying entity, never the edge.
+          await choose('B', labelB);
+          for (const [p, target] of [
+            [seam, 'root'],
+            [overlap, mode === 'plan' ? 'upper' : 'tower'],
+          ] as const) {
+            await page.mouse.click(p.x, p.y);
+            await expect.poll(async () => (await frame(page)).selection).toEqual([target]);
+            expect((await frame(page)).stats.edgeHighlight).toEqual({
+              edgeId: 'B',
+              status: 'shown',
+            });
+          }
           expect(
             await page.evaluate(() => {
               const { contexts, sceneChanges, selectionChanges } = window.appTrace;
               return { contexts: contexts.size, sceneChanges, selectionChanges };
             }),
-          ).toEqual({ contexts: 1, sceneChanges: 1, selectionChanges: 1 });
+          ).toEqual({ contexts: 1, sceneChanges: 1, selectionChanges: 3 });
         },
       );
     }
