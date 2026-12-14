@@ -57,34 +57,69 @@ function appendSection(
 
 function appendPaths(
   out: number[],
-  origin: Float64Array,
+  originU: number,
+  originV: number,
   sections: SectionColumns,
   spans: PathSpanColumns,
 ): void {
-  const originU = origin[0]!;
-  const originV = origin[1]!;
   const { offsets, startU, startV, endU, endV, distance } = spans;
-  const spanDirection = (i: number): Point => ({
-    u: endU[i]! - startU[i]!,
-    v: endV[i]! - startV[i]!,
-  });
+  const spanDirection = (i: number): Point => {
+    const su = startU[i];
+    const sv = startV[i];
+    const eu = endU[i];
+    const ev = endV[i];
+    check(
+      su !== undefined && sv !== undefined && eu !== undefined && ev !== undefined,
+      'Invalid or detached snapshot chunk',
+    );
+    return { u: eu - su, v: ev - sv };
+  };
   for (let row = 0, count = typedArrayLength(sections.spanIndex); row < count; row++) {
-    const path = sections.pathIndex[row]!;
-    const i = sections.spanIndex[row]!;
-    const first = offsets[path]!;
-    const last = offsets[path + 1]! - 1;
-    const closed = startU[first] === endU[last] && startV[first] === endV[last];
+    const path = sections.pathIndex[row];
+    const i = sections.spanIndex[row];
+    const t0 = sections.t0[row];
+    const t1 = sections.t1[row];
+    check(
+      path !== undefined && i !== undefined && t0 !== undefined && t1 !== undefined,
+      'Invalid or detached snapshot chunk',
+    );
+    const first = offsets[path];
+    const nextOffset = offsets[path + 1];
+    check(first !== undefined && nextOffset !== undefined, 'Invalid or detached snapshot chunk');
+    const last = nextOffset - 1;
+    const su = startU[i];
+    const sv = startV[i];
+    const eu = endU[i];
+    const ev = endV[i];
+    const dist = distance[i];
+    const firstStartU = startU[first];
+    const firstStartV = startV[first];
+    const lastEndU = endU[last];
+    const lastEndV = endV[last];
+    check(
+      su !== undefined &&
+        sv !== undefined &&
+        eu !== undefined &&
+        ev !== undefined &&
+        dist !== undefined &&
+        firstStartU !== undefined &&
+        firstStartV !== undefined &&
+        lastEndU !== undefined &&
+        lastEndV !== undefined,
+      'Invalid or detached snapshot chunk',
+    );
+    const closed = firstStartU === lastEndU && firstStartV === lastEndV;
     appendSection(
       out,
       originU,
       originV,
-      { u: startU[i]!, v: startV[i]! },
-      { u: endU[i]!, v: endV[i]! },
+      { u: su, v: sv },
+      { u: eu, v: ev },
       i > first ? spanDirection(i - 1) : closed ? spanDirection(last) : noDirection,
       i < last ? spanDirection(i + 1) : closed ? spanDirection(first) : noDirection,
-      distance[i]!,
-      sections.t0[row]!,
-      sections.t1[row]!,
+      dist,
+      t0,
+      t1,
     );
   }
 }
@@ -160,23 +195,22 @@ function groundRects(
   origin: Point,
   chunk: Chunk,
   fragment: PackedFragment,
-): { rect: GroundRect; clip: GroundRect } {
+): { originU: number; originV: number; rect: GroundRect; clip: GroundRect } {
+  const minU = fragment.u;
+  const minV = fragment.v;
+  const maxU = minU + fragment.spanU;
+  const maxV = minV + fragment.spanV;
   const originU = chunk.origin[0];
   const originV = chunk.origin[1];
   check(originU !== undefined && originV !== undefined, 'Invalid or detached snapshot chunk');
-  const rect = {
-    minU: fragment.u,
-    minV: fragment.v,
-    maxU: fragment.u + fragment.spanU,
-    maxV: fragment.v + fragment.spanV,
-  };
+  const rect = { minU, minV, maxU, maxV };
   const clip = {
     minU: Math.max(rect.minU, originU),
     minV: Math.max(rect.minV, originV),
     maxU: Math.min(rect.maxU, boundary(origin.u, chunk.cellU + 1)),
     maxV: Math.min(rect.maxV, boundary(origin.v, chunk.cellV + 1)),
   };
-  return { rect, clip };
+  return { originU, originV, rect, clip };
 }
 
 export function groundBounds(
@@ -193,13 +227,14 @@ export function appendFragmentPerimeter(
   chunk: Chunk,
   fragment: PackedFragment,
 ): void {
-  const { rect, clip } = groundRects(origin, chunk, fragment);
-  appendPerimeter(out, chunk.origin, rect, clip);
+  const { originU, originV, rect, clip } = groundRects(origin, chunk, fragment);
+  appendPerimeter(out, originU, originV, rect, clip);
 }
 
 function appendPerimeter(
   out: number[],
-  origin: Float64Array,
+  originU: number,
+  originV: number,
   rect: GroundRect,
   clip: GroundRect,
 ): void {
@@ -225,8 +260,8 @@ function appendPerimeter(
       const end = corners[(i + 1) % 4]!;
       appendSection(
         out,
-        origin[0]!,
-        origin[1]!,
+        originU,
+        originV,
         start,
         end,
         direction(corners[(i + 3) % 4]!, start),
@@ -242,7 +277,8 @@ function appendPerimeter(
 
 function appendGuides(
   out: number[],
-  origin: Float64Array,
+  originU: number,
+  originV: number,
   rect: GroundRect,
   clip: GroundRect,
 ): void {
@@ -260,8 +296,8 @@ function appendGuides(
     if (u > previous && u >= clip.minU && u < clip.maxU) {
       appendSection(
         out,
-        origin[0]!,
-        origin[1]!,
+        originU,
+        originV,
         { u, v: rect.minV },
         { u, v: rect.maxV },
         noDirection,
@@ -279,8 +315,8 @@ function appendGuides(
     if (v > previous && v >= clip.minV && v < clip.maxV) {
       appendSection(
         out,
-        origin[0]!,
-        origin[1]!,
+        originU,
+        originV,
         { u: rect.minU, v },
         { u: rect.maxU, v },
         noDirection,
@@ -312,10 +348,14 @@ export function groundRanges(
     return [{ region: -1, rows: undefined }];
   }
   const ids = chunk.ground.fragmentIndex;
-  return Array.from({ length: typedArrayLength(ids) }, (_, row) => ({
-    region: model.regionByFragment[ids[row]!]!,
-    rows: [row],
-  }));
+  return Array.from({ length: typedArrayLength(ids) }, (_, row) => {
+    const fi = ids[row];
+    check(fi !== undefined, 'Invalid or detached snapshot chunk');
+    return {
+      region: model.regionByFragment[fi]!,
+      rows: [row],
+    };
+  });
 }
 
 /** Shared Pass 1 geometry for both projections and all object detail levels. */
@@ -328,8 +368,6 @@ export function createGroundBuilder(world: CompiledWorldPack) {
   const hairline =
     style.hairline ?? world.fieldStyle({ mode: 'plan', cellPitchCss: largestPitch }).hairline;
   return (snapshot: SceneSnapshot, chunk: Chunk, rows?: readonly number[]): RenderChunk => {
-    const originU = chunk.origin[0]!;
-    const originV = chunk.origin[1]!;
     const { ground } = chunk;
     const count = rows?.length ?? typedArrayLength(ground.fragmentIndex);
     const rectangles = new Float32Array(count * 4);
@@ -337,22 +375,43 @@ export function createGroundBuilder(world: CompiledWorldPack) {
     const guides: number[] = [];
     for (let j = 0; j < count; j++) {
       const row = rows?.[j] ?? j;
-      const fragment = snapshot.fragments[ground.fragmentIndex[row]!]!;
-      const { rect, clip } = groundRects(snapshot.origin, chunk, fragment);
+      const fragmentIndex = ground.fragmentIndex[row];
+      const minU = ground.minU[row];
+      const minV = ground.minV[row];
+      const maxU = ground.maxU[row];
+      const maxV = ground.maxV[row];
+      check(
+        fragmentIndex !== undefined &&
+          minU !== undefined &&
+          minV !== undefined &&
+          maxU !== undefined &&
+          maxV !== undefined,
+        'Invalid or detached snapshot chunk',
+      );
+      const fragment = snapshot.fragments[fragmentIndex]!;
+      const {
+        originU: rowOriginU,
+        originV: rowOriginV,
+        rect,
+        clip,
+      } = groundRects(snapshot.origin, chunk, fragment);
       const i = j * 4;
-      rectangles[i] = ground.minU[row]!;
-      rectangles[i + 1] = ground.minV[row]!;
-      rectangles[i + 2] = ground.maxU[row]! - ground.minU[row]!;
-      rectangles[i + 3] = ground.maxV[row]! - ground.minV[row]!;
-      appendPerimeter(perimeter, chunk.origin, rect, clip);
+      rectangles[i] = minU;
+      rectangles[i + 1] = minV;
+      rectangles[i + 2] = maxU - minU;
+      rectangles[i + 3] = maxV - minV;
+      appendPerimeter(perimeter, rowOriginU, rowOriginV, rect, clip);
       if (hairline) {
-        appendGuides(guides, chunk.origin, rect, clip);
+        appendGuides(guides, rowOriginU, rowOriginV, rect, clip);
       }
     }
+    const originU = chunk.origin[0];
+    const originV = chunk.origin[1];
+    check(originU !== undefined && originV !== undefined, 'Invalid or detached snapshot chunk');
     const corridors: number[] = [];
     const edges: number[] = [];
-    appendPaths(corridors, chunk.origin, chunk.corridors, snapshot.corridorSpans);
-    appendPaths(edges, chunk.origin, chunk.edges, snapshot.edgeSpans);
+    appendPaths(corridors, originU, originV, chunk.corridors, snapshot.corridorSpans);
+    appendPaths(edges, originU, originV, chunk.edges, snapshot.edgeSpans);
     const polylines: PolylineBatch[] = [];
     const append = (
       rows: number[],

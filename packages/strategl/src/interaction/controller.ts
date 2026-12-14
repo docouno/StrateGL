@@ -988,18 +988,28 @@ export function createInteractionControllerWithLifetime(
     },
     applyHoverHit(hit, source = 'pointer') {
       validateSource(source);
-      const targetId = validateHit(index, hit);
+      const currentIndex = index;
+      const targetId = validateHit(currentIndex, hit);
+      if (!isLive()) {
+        return;
+      }
+      check(index === currentIndex, 'Scene changed during pick validation');
       requirePresented(targetId);
       changeHover(targetId, hit, source);
     },
     applyClickHit(hit, mode = 'replace', source = 'pointer') {
       validateMode(mode);
       validateSource(source);
+      const currentIndex = index;
       const targetId = validateHit(
-        index,
+        currentIndex,
         hit,
         onBackgroundClick !== undefined ? bgPoint : undefined,
       );
+      if (!isLive()) {
+        return;
+      }
+      check(index === currentIndex, 'Scene changed during pick validation');
       requirePresented(targetId);
       if (targetId === null) {
         const previousSelection = selection;

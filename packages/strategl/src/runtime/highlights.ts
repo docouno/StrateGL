@@ -236,26 +236,67 @@ export function createHighlights(
     pieces.length = writeIndex;
   }
 
-  function rollbackUnregisteredPage(page: Page): void {
-    page.slots.clear();
-    page.siblings.delete(page.key);
-    if (page.siblings.size === 0) {
-      chunkPages[page.chunk]!.delete(page.group);
-    }
-    for (const entry of entries.values()) {
-      prunePieces(entry.contours, page);
-      prunePieces(entry.decorations, page);
-      for (const [detail, shape] of entry.isoShapes) {
-        if (shape.piece.page === page) {
-          entry.isoShapes.delete(detail);
-        }
+  function hasPage(pieces: readonly Piece[], page: Page): boolean {
+    for (let i = 0; i < pieces.length; i++) {
+      if (pieces[i]!.page === page) {
+        return true;
       }
-      if (entry.ground) {
-        for (const [chunk, id] of entry.ground) {
-          if (id === page.id) {
-            entry.ground.delete(chunk);
+    }
+    return false;
+  }
+
+  function evictEntry(id: string, entry: Entry): void {
+    remove(entry.contours);
+    remove(entry.decorations);
+    entry.isoShapes.clear();
+    entry.ground?.clear();
+    entries.delete(id);
+    forgetEstimate(id);
+  }
+
+  function rollbackFailedPage(page: Page, unregister: boolean): void {
+    const isContour = page.layer !== 'debugOutline' && page.layer !== 'debugContact';
+    for (const [id, entry] of entries) {
+      if (isContour) {
+        if (!hasPage(entry.contours, page)) {
+          continue;
+        }
+        if (lod && entry.target.kind === 'container') {
+          for (let i = 0; i < entry.contours.length; i++) {
+            const piece = entry.contours[i]!;
+            if (piece.page === page) {
+              page.slots.delete(piece.row);
+              dirty.add(page);
+            }
+          }
+          prunePieces(entry.contours, page);
+          if (entry.ground) {
+            for (const [chunk, pageId] of entry.ground) {
+              if (pageId === page.id) {
+                entry.ground.delete(chunk);
+              }
+            }
+          }
+        } else {
+          evictEntry(id, entry);
+        }
+      } else if (hasPage(entry.decorations, page)) {
+        for (let i = 0; i < entry.decorations.length; i++) {
+          const piece = entry.decorations[i]!;
+          if (piece.page === page) {
+            page.slots.delete(piece.row);
+            dirty.add(page);
           }
         }
+        prunePieces(entry.decorations, page);
+      }
+    }
+    if (unregister) {
+      dirty.delete(page);
+      page.slots.clear();
+      page.siblings.delete(page.key);
+      if (page.siblings.size === 0) {
+        chunkPages[page.chunk]!.delete(page.group);
       }
     }
   }
@@ -286,7 +327,7 @@ export function createHighlights(
         uploads.push(page);
       }
     }
-    // Phase 2: upload remaining non-empty pages, rolling back any failed unregistered page.
+    // Phase 2: upload remaining non-empty pages, rolling back any failed page and incomplete entries.
     for (let i = 0; i < uploads.length; i++) {
       const page = uploads[i]!;
       if (disposed || page.slots.size === 0) {
@@ -330,7 +371,7 @@ export function createHighlights(
             } catch {
               // Already disposed; ignore teardown error.
             }
-            rollbackUnregisteredPage(page);
+            rollbackFailedPage(page, true);
             break;
           }
         }
@@ -347,21 +388,23 @@ export function createHighlights(
             } catch {
               // Already disposed; ignore teardown error.
             }
-            rollbackUnregisteredPage(page);
+            rollbackFailedPage(page, true);
           }
           break;
         }
         page.revision = nextRevision;
       } catch (error) {
         if (creating) {
-          if (registered) {
+          if (registered || disposed) {
             try {
               backend.setChunk(page.id, null);
             } catch {
               // Preserve the primary upload failure.
             }
           }
-          rollbackUnregisteredPage(page);
+          rollbackFailedPage(page, true);
+        } else if (!disposed) {
+          rollbackFailedPage(page, false);
         }
         if (!failed) {
           failed = true;

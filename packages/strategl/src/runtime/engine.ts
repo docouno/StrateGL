@@ -959,6 +959,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           controller!.setScene(next.snapshot);
         }
       }
+      if (scene === next && !disposed) {
+        assertAttached(getControllerTargetIndex(controller!)!);
+      }
     });
   }
 
@@ -1107,6 +1110,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         !current.routing &&
         !current.accents.size
       ) {
+        assertAttached(getControllerTargetIndex(controller!)!);
         return;
       }
       check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');

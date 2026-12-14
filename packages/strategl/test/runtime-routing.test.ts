@@ -1111,16 +1111,23 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   ).toThrow(new RangeError('Invalid or detached snapshot chunk'));
   expect(portReads).toBe(2);
 
-  // 2. Direct-mode multi-buffer column detach on the last row throws RangeError.
+  // 2. Direct-mode multi-buffer column detach on the last row throws RangeError before prepareInstances.
   const directMulti = packScene(layout);
   const dmChunk0 = directMulti.chunks[0]!;
   const separateU = new Float32Array(dmChunk0.nodes.u);
+  const dmOrigBounds = dmChunk0.bounds;
+  let dmBoundsReads = 0;
+  const dmWrappedChunk = {
+    ...dmChunk0,
+    nodes: { ...dmChunk0.nodes, u: separateU },
+    get bounds() {
+      dmBoundsReads++;
+      return dmOrigBounds;
+    },
+  };
   const dmSnap: SceneSnapshot = {
     ...directMulti,
-    chunks: [
-      { ...dmChunk0, nodes: { ...dmChunk0.nodes, u: separateU } },
-      ...directMulti.chunks.slice(1),
-    ],
+    chunks: [dmWrappedChunk, ...directMulti.chunks.slice(1)],
   };
   const dmLastNode = dmSnap.nodes[1]!;
   const dmLastAttrs = dmLastNode.attributes;
@@ -1138,6 +1145,8 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
     new RangeError('Invalid or detached snapshot chunk'),
   );
   expect(dmReads).toBe(2);
+  // bounds is read once during validateSceneSnapshot; scene.ts must reject before prepareInstances reads it again.
+  expect(dmBoundsReads).toBe(1);
 
   // 3. Landmark validateHit captures untrusted getters before assertSlotAttached (throws RangeError, not TypeError).
   const hitSnap = packScene(layout);
@@ -1270,7 +1279,7 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   expect(flushRegistered.size).toBe(0);
   flushHighlights.dispose();
 
-  // 7. Failed upload on a new revision===0 page still releases dropped GPU pages first and rolls back cleanly.
+  // 7. Failed upload on a new revision===0 page releases dropped GPU pages in Phase 1, evicts incomplete entries, and recovers on retry.
   const failSnap = packScene(layout);
   const failCtrl = createInteractionController({ snapshot: failSnap });
   const failRegistered = new Set<string>();
@@ -1296,42 +1305,60 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   failHighlights.sync(failCtrl.getHighlights());
   const droppedSelectedIds = Array.from(failRegistered);
   expect(droppedSelectedIds.length).toBeGreaterThan(0);
-  // Switching from selected('a') to hovered('b') drops all selected pages and creates new hovered pages.
+  // Apply [hoveredB, 'a'] so hoveredB's new revision===0 pages precede 'a''s emptied pages in dirty.
   failCtrl.clearSelection();
   failCtrl.setHover('b');
+  const [hoveredB] = failCtrl.getHighlights();
+  expect(hoveredB?.id).toBe('b');
   failNextCreate = true;
-  expect(() => failHighlights.sync(failCtrl.getHighlights())).toThrow(
-    'Simulated chunk upload failure',
-  );
+  expect(() => failHighlights.apply([hoveredB!, 'a'])).toThrow('Simulated chunk upload failure');
   expect(failNextCreate).toBe(false);
-  // Phase 1 must have released every dropped page before Phase 2 threw.
+  // Phase 1 must have released every dropped page before Phase 2 threw, and incomplete 'b' must be fully evicted.
   for (const droppedId of droppedSelectedIds) {
     expect(failRegistered.has(droppedId)).toBe(false);
   }
-  // Every emitted page must be registered on failBackend (no rolled-back revision===0 page left behind).
+  expect(failRegistered.size).toBe(0);
   const emittedAfterUploadFail: string[] = [];
   failHighlights.append(0, 'isometric', 'full', emittedAfterUploadFail, 0);
   failHighlights.append(0, 'plan', 'full', emittedAfterUploadFail, emittedAfterUploadFail.length);
-  for (const id of emittedAfterUploadFail) {
-    expect(failRegistered.has(id)).toBe(true);
-  }
+  expect(emittedAfterUploadFail).toHaveLength(0);
+  // Retrying sync() after the transient failure must restore both plan and isometric contours cleanly.
+  failHighlights.sync(failCtrl.getHighlights());
+  const planAfterRetry: string[] = [];
+  const isoAfterRetry: string[] = [];
+  failHighlights.append(0, 'plan', 'full', planAfterRetry, 0);
+  failHighlights.append(0, 'isometric', 'full', isoAfterRetry, 0);
+  expect(planAfterRetry).toHaveLength(1);
+  expect(isoAfterRetry).toHaveLength(1);
+  expect(failRegistered.has(planAfterRetry[0]!)).toBe(true);
+  expect(failRegistered.has(isoAfterRetry[0]!)).toBe(true);
   failHighlights.dispose();
   expect(failRegistered.size).toBe(0);
 
-  // 8. LOD appendLod throws RangeError when entityIndex is detached on a cached entry (never silent 'coarse').
+  // 8. LOD appendLod throws RangeError on detached entityIndex and recovers cleanly after creating/updating upload failures.
   const lodSnap = packScene(layout);
   const lodCtrl = createInteractionController({ snapshot: lodSnap });
   const lodRegistered = new Set<string>();
+  let failLodCreate = true;
+  let failLodUpdate = false;
   const lodBackend = {
     setChunk(id: string, chunk: unknown) {
       if (chunk === null) {
         lodRegistered.delete(id);
-      } else {
-        lodRegistered.add(id);
+        return;
       }
+      if (failLodCreate) {
+        failLodCreate = false;
+        throw new RangeError('Transient LOD create failure');
+      }
+      lodRegistered.add(id);
     },
     setOverlay(id: string) {
       expect(lodRegistered.has(id)).toBe(true);
+      if (failLodUpdate) {
+        failLodUpdate = false;
+        throw new RangeError('Transient LOD overlay update failure');
+      }
     },
   };
   const lodHighlights = createHighlights(lodBackend, lodSnap, world, 'lod:', {}, true);
@@ -1347,9 +1374,27 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
     detailAt: (rank: number) =>
       Number.isInteger(rank) && rank === 0 ? ('full' as const) : undefined,
   };
-  const out: string[] = [];
-  lodHighlights.appendLod(lodView, 'isometric', () => [], 'mandatory', out, 0);
-  expect(out.length).toBeGreaterThan(0);
+  // First appendLod fails on creating===true; incomplete entry is fully evicted so Frame 2 recovers cleanly.
+  expect(() => lodHighlights.appendLod(lodView, 'plan', () => [], 'mandatory', [], 0)).toThrow(
+    'Transient LOD create failure',
+  );
+  expect(lodRegistered.size).toBe(0);
+  const planRecovered: string[] = [];
+  lodHighlights.appendLod(lodView, 'plan', () => [], 'mandatory', planRecovered, 0);
+  expect(planRecovered).toHaveLength(1);
+  const isoRecovered: string[] = [];
+  lodHighlights.appendLod(lodView, 'isometric', () => [], 'mandatory', isoRecovered, 0);
+  expect(isoRecovered).toHaveLength(1);
+  // Failing creating===false setOverlay during patch('a') evicts stale GPU page so next appendLod rebuilds cleanly.
+  (lodSnap.nodes[0]!.attributes as { metric?: number }).metric = 1;
+  failLodUpdate = true;
+  expect(() => lodHighlights.patch('a')).toThrow('Transient LOD overlay update failure');
+  expect(failLodUpdate).toBe(false);
+  expect(lodRegistered.size).toBe(0);
+  const isoAfterPatchFail: string[] = [];
+  lodHighlights.appendLod(lodView, 'isometric', () => [], 'mandatory', isoAfterPatchFail, 0);
+  expect(isoAfterPatchFail).toHaveLength(1);
+  expect(lodRegistered.has(isoAfterPatchFail[0]!)).toBe(true);
   const lodNodeBuf = lodSnap.chunks[0]!.nodes.entityIndex.buffer;
   structuredClone(lodNodeBuf, { transfer: [lodNodeBuf] });
   expect(() => lodHighlights.appendLod(lodView, 'isometric', () => [], 'mandatory', [], 0)).toThrow(
@@ -1357,4 +1402,111 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   );
   lodHighlights.dispose();
   expect(lodRegistered.size).toBe(0);
+
+  // 9. Reentrant dispose() that throws during setChunk(creating) still releases the newly registered chunk.
+  const dispSnap = packScene(layout);
+  const dispCtrl = createInteractionController({ snapshot: dispSnap });
+  const dispRegistered = new Set<string>();
+  let triggerDisposeThrow = false;
+  let throwOnNullOnce = false;
+  const dispHighlights = createHighlights(
+    {
+      setChunk(id: string, chunk: unknown) {
+        if (chunk === null) {
+          dispRegistered.delete(id);
+          if (throwOnNullOnce) {
+            throwOnNullOnce = false;
+            throw new Error('dispose teardown error');
+          }
+          return;
+        }
+        dispRegistered.add(id);
+        if (triggerDisposeThrow) {
+          triggerDisposeThrow = false;
+          throwOnNullOnce = true;
+          dispHighlights.dispose();
+        }
+      },
+      setOverlay(id: string) {
+        expect(dispRegistered.has(id)).toBe(true);
+      },
+    },
+    dispSnap,
+    world,
+    'dt:',
+    {},
+    false,
+  );
+  dispCtrl.select('a');
+  dispHighlights.sync(dispCtrl.getHighlights());
+  dispCtrl.setHover('b');
+  const hoveredForDispose = dispCtrl.getHighlights().find((t) => t.id === 'b')!;
+  triggerDisposeThrow = true;
+  expect(() => dispHighlights.apply([hoveredForDispose])).toThrow('dispose teardown error');
+  expect(dispRegistered.size).toBe(0);
+
+  // 10. Reentrant controller.setScene() inside hit getter during applyClickHit/applyHoverHit throws and never leaks stale IDs.
+  const altLayout = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'z', containerId: 'root', attributes: {} }],
+    landmarks: [],
+    edges: [],
+  });
+  for (const mode of ['click', 'hover'] as const) {
+    const snap1 = packScene(layout);
+    const snap2 = packScene(altLayout);
+    const reCtrl = createInteractionController({ snapshot: snap1 });
+    const nodeTarget = reCtrl.getTarget('a')!;
+    if (nodeTarget.kind !== 'node') {
+      throw new Error('Expected node target');
+    }
+    const evilHit = {
+      kind: 'node' as const,
+      id: nodeTarget.id,
+      geometryRevision: snap1.geometryRevision,
+      address: nodeTarget.address,
+      fragmentIndex: nodeTarget.fragmentIndex,
+      fragmentId: nodeTarget.fragmentId,
+      worldPoint: { u: 0, v: 0, z: 0 },
+      get containerId() {
+        reCtrl.setScene(snap2);
+        return nodeTarget.containerId;
+      },
+    };
+    if (mode === 'click') {
+      expect(() => reCtrl.applyClickHit(evilHit)).toThrow('Scene changed during pick validation');
+      expect(reCtrl.selection).toEqual([]);
+    } else {
+      expect(() => reCtrl.applyHoverHit(evilHit)).toThrow('Scene changed during pick validation');
+      expect(reCtrl.hoveredId).toBeNull();
+    }
+  }
+
+  // 11. ground.ts rejects detached fragment/origin buffers and scene.countVisible() rejects post-mount chunk detach.
+  const groundDetachSnap = packScene(layout);
+  const frag0 = groundDetachSnap.fragments[0]!;
+  const origFragU = frag0.u;
+  let fragUReads = 0;
+  Object.defineProperty(frag0, 'u', {
+    get() {
+      if (++fragUReads === 2) {
+        const buf = groundDetachSnap.chunks[0]!.origin.buffer;
+        structuredClone(buf, { transfer: [buf] });
+      }
+      return origFragU;
+    },
+  });
+  expect(() => prepareScene(groundDetachSnap, world, 'ground-origin-detach')).toThrow(
+    new RangeError('Invalid or detached snapshot chunk'),
+  );
+  expect(fragUReads).toBe(2);
+  const visSnap = packScene(layout);
+  const visBinding = prepareScene(visSnap, world, 'vis-detach');
+  const visCam = createViewportCamera({ widthCss: 800, heightCss: 600, mode: 'plan' });
+  expect(visBinding.countVisible(visCam, [0], 0)).toBeGreaterThan(0);
+  const visBuf = visSnap.chunks[0]!.nodes.entityIndex.buffer;
+  structuredClone(visBuf, { transfer: [visBuf] });
+  expect(() => visBinding.countVisible(visCam, [0], 0)).toThrow(
+    new RangeError('Invalid or detached snapshot chunk'),
+  );
 });

@@ -1,10 +1,4 @@
-import {
-  assertBuffersAttached,
-  check,
-  isBufferAttached,
-  isPlainObject,
-  typedArrayLength,
-} from '../guards.js';
+import { assertBuffersAttached, check, isBufferAttached, isPlainObject } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { buildTargetIndexFromValidated, type TargetIndex } from '../interaction/target-index.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
@@ -219,6 +213,10 @@ interface SceneBindingState {
   readonly templates: Map<string, ReturnType<typeof prepareTemplate>>;
   readonly atlas: ReturnType<typeof prepareAtlas>;
   readonly draw: readonly ChunkDraw[];
+  readonly chunkNodeCounts: Uint32Array;
+  readonly chunkOriginBuffers: readonly ArrayBuffer[];
+  readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
+  readonly chunkLandmarkBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
   readonly ordered: readonly PlanRun[];
   readonly visibleOrder: number[];
   readonly summary: ReturnType<typeof prepareSummaryPages> | undefined;
@@ -266,6 +264,10 @@ function createSceneBinding(state: SceneBindingState): SceneBinding {
     templates,
     atlas,
     draw,
+    chunkNodeCounts,
+    chunkOriginBuffers,
+    chunkNodeBuffers,
+    chunkLandmarkBuffers,
     ordered,
     visibleOrder,
     summary,
@@ -356,10 +358,16 @@ function createSceneBinding(state: SceneBindingState): SceneBinding {
       const decorDiagonal = mode === 'isometric' ? decorY + decorX / 2 : 0;
       let count = 0;
       for (const index of chunks) {
+        check(
+          isBufferAttached(chunkOriginBuffers[index]!) &&
+            isBufferAttached(chunkNodeBuffers[index]!) &&
+            isBufferAttached(chunkLandmarkBuffers[index]!),
+          'Invalid or detached snapshot chunk',
+        );
         const chunk = snapshot.chunks[index]!;
         const { origin } = chunk;
         const { portTops, pages, ordinals } = draw[index]!;
-        const nodeCount = typedArrayLength(chunk.nodes.entityIndex);
+        const nodeCount = chunkNodeCounts[index]!;
         for (const page of pages) {
           page.visible = 0;
           const { first, end } = page;
@@ -634,6 +642,10 @@ export function prepareScene(
     templates,
     atlas,
     draw,
+    chunkNodeCounts: validated.chunkNodeCounts,
+    chunkOriginBuffers: validated.chunkOriginBuffers,
+    chunkNodeBuffers: validated.chunkNodeBuffers,
+    chunkLandmarkBuffers: validated.chunkLandmarkBuffers,
     ordered,
     visibleOrder,
     summary,
