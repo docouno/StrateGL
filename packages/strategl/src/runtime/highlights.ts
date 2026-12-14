@@ -149,6 +149,7 @@ export function createHighlights(
 ): RuntimeHighlights {
   let debug = initialDebug;
   let nextPageId = 0;
+  let disposed = false;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
   // Hidden selections need no GPU resources until they first enter a view.
@@ -234,8 +235,15 @@ export function createHighlights(
     pieces.length = 0;
   }
 
-  function flush(): void {
+  function flush(fromDispose = false): void {
+    if (disposed && !fromDispose) {
+      dirty.clear();
+      return;
+    }
     for (const page of dirty) {
+      if (disposed && !fromDispose) {
+        break;
+      }
       if (page.slots.size === 0) {
         if (page.revision > 0) {
           backend.setChunk(page.id, null);
@@ -356,7 +364,13 @@ export function createHighlights(
     target: Exclude<HighlightTarget, { kind: 'container' }>,
     requested?: 'plan' | AssemblyDetail,
   ): void {
+    if (disposed) {
+      return;
+    }
     const object = placement(target);
+    if (disposed) {
+      return;
+    }
     const { chunk, kind, row, anchor: origin, u, v, footprint } = object;
     const role = dominantRole(target);
     if (!entry.contours.length) {
@@ -370,10 +384,16 @@ export function createHighlights(
       entry.contours.push(write(chunk, kind, row, 'plan', role, segments, origin));
     }
     for (const detail of ['full', 'coarse'] as const) {
+      if (disposed) {
+        return;
+      }
       if ((pyramid && detail === 'full') || (requested && requested !== detail)) {
         continue;
       }
       const { stage, height, flat, silhouette } = resolveIso(object, detail);
+      if (disposed) {
+        return;
+      }
       const previous = entry.isoShapes.get(detail);
       if (previous?.stage === stage && previous.height === height && previous.flat === flat) {
         continue;
@@ -393,6 +413,9 @@ export function createHighlights(
   }
 
   function writeDebug(entry: Entry, mode: ViewMode): void {
+    if (disposed) {
+      return;
+    }
     const target = entry.target;
     if (target.kind === 'container') {
       return;
@@ -403,9 +426,15 @@ export function createHighlights(
       }
     }
     const object = placement(target);
+    if (disposed) {
+      return;
+    }
     const { chunk, kind, row, anchor: origin } = object;
     const segments = { outline: [] as number[], contact: [] as number[] };
     appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, debug);
+    if (disposed) {
+      return;
+    }
     if (segments.outline.length > 0) {
       entry.decorations.push(
         write(chunk, kind, row, mode, 'debugOutline', segments.outline, origin),
@@ -539,6 +568,9 @@ export function createHighlights(
     offset: number,
     remaining: number,
   ): number {
+    if (disposed) {
+      return offset;
+    }
     if (!out) {
       if (target.kind === 'container') {
         return offset;
@@ -548,7 +580,7 @@ export function createHighlights(
         return offset + entry.debugRows;
       }
       const rows = gridDebugRows(placement(target), field.contact.radiusWorld, debug);
-      if (entry) {
+      if (!disposed && entry) {
         entry.debugRows = rows;
       }
       return offset + rows;
@@ -662,6 +694,9 @@ export function createHighlights(
 
   return {
     sync(incoming: readonly HighlightTarget[]): void {
+      if (disposed) {
+        return;
+      }
       const next = new Set(incoming.map((target) => target.id));
       for (const id of (targets ?? entries).keys()) {
         if (!next.has(id)) {
@@ -669,12 +704,21 @@ export function createHighlights(
         }
       }
       for (const target of incoming) {
+        if (disposed) {
+          return;
+        }
         register(target);
       }
       flush();
     },
     apply(changes: readonly (HighlightTarget | string)[]): void {
+      if (disposed) {
+        return;
+      }
       for (const change of changes) {
+        if (disposed) {
+          return;
+        }
         if (typeof change === 'string') {
           drop(change);
         } else {
@@ -684,6 +728,9 @@ export function createHighlights(
       flush();
     },
     patch(id, displayed): void {
+      if (disposed) {
+        return;
+      }
       forgetEstimate(id);
       const entry = entries.get(id);
       if (entry && entry.target.kind !== 'container') {
@@ -713,8 +760,14 @@ export function createHighlights(
       }
     },
     setDebug(flags: DebugFlags): void {
+      if (disposed) {
+        return;
+      }
       debug = flags;
       for (const entry of entries.values()) {
+        if (disposed) {
+          return;
+        }
         remove(entry.decorations);
         entry.debugRows = undefined;
         prepareDebug(entry);
@@ -722,6 +775,9 @@ export function createHighlights(
       flush();
     },
     append(chunk, mode, detail, out, offset) {
+      if (disposed) {
+        return offset;
+      }
       const groups = chunkPages.get(chunk);
       if (!groups) {
         return offset;
@@ -744,7 +800,7 @@ export function createHighlights(
       return contourCost(id, mode === 'plan' ? 'plan' : detail, index);
     },
     appendLod(view, mode, visibleGround, layer, out, offset, remaining = Infinity) {
-      if (remaining <= 0) {
+      if (disposed || remaining <= 0) {
         return offset;
       }
       if (
@@ -754,20 +810,27 @@ export function createHighlights(
       ) {
         return offset;
       }
+      if (disposed) {
+        return offset;
+      }
       offset = visitLod(view, mode, visibleGround, layer, out, offset, remaining);
-      if (dirty.size) {
+      if (!disposed && dirty.size) {
         flush();
       }
       return offset;
     },
     dispose(): void {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
       for (const id of entries.keys()) {
         drop(id);
       }
       targets?.clear();
       estimates.coarse.clear();
       estimates.full.clear();
-      flush();
+      flush(true);
     },
   };
 }

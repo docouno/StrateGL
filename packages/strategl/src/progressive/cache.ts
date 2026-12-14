@@ -1,18 +1,16 @@
 import {
+  arrayBufferByteLength,
   check,
-  dataViewBuffer,
-  dataViewByteLength,
-  dataViewByteOffset,
   hasPlainObject,
   isArrayObject,
   isAttachedArrayBuffer,
-  isDataView,
   isPlainObject,
   isTypedArray,
   typedArrayBuffer,
   typedArrayByteLength,
   typedArrayByteOffset,
   typedArrayLength,
+  typedArrayTagName,
 } from '../guards.js';
 import type { GroundColumns, ObjectColumns } from '../layout/columns.js';
 import type { Attributes, LayoutGraph, Port } from '../layout/model.js';
@@ -210,27 +208,20 @@ class PageHasher {
   }
 }
 
-function readViewSlice(view: ArrayBufferView): {
+function readTypedArrayMeta(view: unknown): {
   readonly tag: string;
-  readonly bytes: Uint8Array;
+  readonly buffer: ArrayBuffer;
+  readonly byteOffset: number;
+  readonly byteLength: number;
 } {
-  let tag: string;
-  let buffer: ArrayBuffer;
-  let byteOffset: number;
-  let byteLength: number;
-  if (isDataView(view)) {
-    tag = '[object DataView]';
-    buffer = dataViewBuffer(view);
-    byteOffset = dataViewByteOffset(view);
-    byteLength = dataViewByteLength(view);
-  } else {
-    tag = Object.prototype.toString.call(view);
-    buffer = typedArrayBuffer(view);
-    byteOffset = typedArrayByteOffset(view);
-    byteLength = typedArrayByteLength(view);
-  }
+  const name = typedArrayTagName(view);
+  check(name !== undefined, 'Invalid graph cache column');
+  const ta = view as ArrayBufferView;
+  const buffer = typedArrayBuffer(ta);
   check(isAttachedArrayBuffer(buffer), 'Detached graph cache buffer');
-  return { tag, bytes: new Uint8Array(buffer, byteOffset, byteLength) };
+  const byteOffset = typedArrayByteOffset(ta);
+  const byteLength = typedArrayByteLength(ta);
+  return { tag: '[object ' + name + ']', buffer, byteOffset, byteLength };
 }
 
 async function hashGeneric(
@@ -254,12 +245,12 @@ async function hashGeneric(
       check(Object.hasOwn(value, i), 'Sparse graph cache input');
       await hashGeneric(hasher, value[i], signal, depth + 1);
     }
-  } else if (ArrayBuffer.isView(value)) {
-    const { tag, bytes } = readViewSlice(value);
+  } else if (typedArrayTagName(value) !== undefined) {
+    const { tag, buffer, byteOffset, byteLength } = readTypedArrayMeta(value);
     hasher.byte(7);
     hasher.strSync(tag);
-    hasher.u32(bytes.byteLength);
-    await hasher.bytes(bytes, signal);
+    hasher.u32(byteLength);
+    await hasher.bytes(new Uint8Array(buffer, byteOffset, byteLength), signal);
   } else {
     check(isPlainObject(value), 'Unsupported graph cache input');
     hasher.byte(8);
@@ -686,18 +677,18 @@ async function hashWirePayload(
       hasher.u32(existing);
       return;
     }
+    const byteLength = arrayBufferByteLength(buf, 'Invalid graph cache buffer');
     seenBuffers.set(buf, seenBuffers.size);
     hasher.byte(7);
-    hasher.u32(buf.byteLength);
+    hasher.u32(byteLength);
     await hasher.bytes(new Uint8Array(buf), signal);
   };
   const hashView = async (view: ArrayBufferView): Promise<void> => {
-    check(ArrayBuffer.isView(view), 'Invalid graph cache column');
-    const { tag, bytes } = readViewSlice(view);
+    const { tag, buffer, byteOffset, byteLength } = readTypedArrayMeta(view);
     hasher.strSync(tag);
-    hasher.u32(bytes.byteOffset);
-    hasher.u32(bytes.byteLength);
-    await hashBuffer(bytes.buffer as ArrayBuffer);
+    hasher.u32(byteOffset);
+    hasher.u32(byteLength);
+    await hashBuffer(buffer);
   };
 
   hasher.strSync(payload.phase);
@@ -722,8 +713,9 @@ async function hashWirePayload(
   hasher.f64(snapshot.origin.v);
   await hashView(snapshot.fragments.owners);
   check(isArrayObject(snapshot.fragments.rows), 'Invalid graph cache fragments');
-  hasher.u32(snapshot.fragments.rows.length);
-  for (let i = 0; i < snapshot.fragments.rows.length; i++) {
+  const fragmentRowCount = snapshot.fragments.rows.length;
+  hasher.u32(fragmentRowCount);
+  for (let i = 0; i < fragmentRowCount; i++) {
     check(Object.hasOwn(snapshot.fragments.rows, i), 'Sparse graph cache fragments');
     const f = snapshot.fragments.rows[i]!;
     check(hasPlainObject(f) && hasPlainObject(f.bounds), 'Invalid graph cache fragment');
@@ -775,8 +767,9 @@ async function hashWirePayload(
   await hashView(model.cells.values);
   await hashView(model.cells.runs);
   check(isArrayObject(model.regions), 'Invalid graph cache regions');
-  hasher.u32(model.regions.length);
-  for (let i = 0; i < model.regions.length; i++) {
+  const regionCount = model.regions.length;
+  hasher.u32(regionCount);
+  for (let i = 0; i < regionCount; i++) {
     check(Object.hasOwn(model.regions, i), 'Sparse graph cache regions');
     const r = model.regions[i]!;
     check(
@@ -810,16 +803,18 @@ async function hashWirePayload(
     hasher.f64(r.bounds.maxU);
     hasher.f64(r.bounds.maxV);
     hasher.f64(r.bounds.maxHeightZ);
-    hasher.u32(r.children.length);
-    for (let k = 0; k < r.children.length; k++) {
+    const childCount = r.children.length;
+    hasher.u32(childCount);
+    for (let k = 0; k < childCount; k++) {
       check(Object.hasOwn(r.children, k), 'Sparse graph cache children');
       hasher.u32(r.children[k]!);
       if (k && !(k & 4095) && hasher.needsFlush()) {
         await hasher.flushPages(signal);
       }
     }
-    hasher.u32(r.rows.length);
-    for (let k = 0; k < r.rows.length; k++) {
+    const regionRowCount = r.rows.length;
+    hasher.u32(regionRowCount);
+    for (let k = 0; k < regionRowCount; k++) {
       check(Object.hasOwn(r.rows, k), 'Sparse graph cache rows');
       hasher.u32(r.rows[k]!);
       if (k && !(k & 4095) && hasher.needsFlush()) {
@@ -907,7 +902,9 @@ function cloneWireBuffers(
     check(isAttachedArrayBuffer(buf), 'Invalid graph cache buffer');
     let copy = buffers.get(buf);
     if (!copy) {
-      copy = buf.slice(0);
+      const byteLength = arrayBufferByteLength(buf, 'Invalid graph cache buffer');
+      copy = new ArrayBuffer(byteLength);
+      new Uint8Array(copy).set(new Uint8Array(buf));
       buffers.set(buf, copy);
     }
     return copy;
@@ -1048,9 +1045,13 @@ function* cloneWireMetadata(
   const { schemaVersion, geometryRevision, origin: rawOrigin } = rawSnapshot;
   check(isPlainObject(rawOrigin), 'Invalid snapshot origin');
   const { u: originU, v: originV } = rawOrigin;
+  const fragmentCount = cloned.fragmentOwners.length;
+  const entityCount = cloned.regionByRank.length;
+  check(cloned.regionByFragment.length === fragmentCount, 'Invalid summary regions');
   const rawRows = rawFragments.rows;
   check(Array.isArray(rawRows), 'Invalid fragment rows');
   const rowCount = rawRows.length;
+  check(rowCount === fragmentCount, 'Invalid fragment rows');
   const rows = new Array<WireComplete['snapshot']['fragments']['rows'][number]>(rowCount);
   for (let i = 0; i < rowCount; i++) {
     if (i && !(i % 1024)) {
@@ -1074,10 +1075,16 @@ function* cloneWireMetadata(
   const { root: modelRoot, regions: rawRegions } = rawModel;
   check(Array.isArray(rawRegions), 'Invalid summary regions');
   const regionCount = rawRegions.length;
+  check(
+    regionCount > 0 && regionCount <= 2 * (fragmentCount + entityCount),
+    'Invalid summary regions',
+  );
   const sharedCells = new Map<readonly number[], number[]>();
   const sharedPeaks = new Map<object, WireComplete['model']['regions'][number]['peak']>();
   const regions = new Array<WireComplete['model']['regions'][number]>(regionCount);
   const work = { count: 0 };
+  let totalRows = 0;
+  let totalChildren = 0;
   for (let i = 0; i < regionCount; i++) {
     if (i && !(i % 256)) {
       yield;
@@ -1117,8 +1124,20 @@ function* cloneWireMetadata(
       );
       sharedCells.set(rawCells, cellsCopy);
     }
-    const rowsCopy = yield* copyNumberListSteps(rawRegionRows, 'Invalid summary rows', work);
-    const childrenCopy = yield* copyNumberListSteps(rawChildren, 'Invalid summary children', work);
+    const rowsCopy = yield* copyNumberListSteps(
+      rawRegionRows,
+      'Invalid summary rows',
+      work,
+      entityCount - totalRows,
+    );
+    totalRows += rowsCopy.length;
+    const childrenCopy = yield* copyNumberListSteps(
+      rawChildren,
+      'Invalid summary children',
+      work,
+      regionCount - totalChildren,
+    );
+    totalChildren += childrenCopy.length;
     let peakCopy: WireComplete['model']['regions'][number]['peak'] = null;
     if (rawPeak !== null) {
       const existing = sharedPeaks.get(rawPeak);

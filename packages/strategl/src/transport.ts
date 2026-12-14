@@ -9,6 +9,7 @@ import {
   type CompleteDelivery,
   type GraphDelivery,
   type OverviewDelivery,
+  type VerifiedOverviewDelivery,
 } from './progressive/produce.js';
 import {
   copyVersion,
@@ -21,6 +22,7 @@ import {
 import { runSteps } from './progressive/steps.js';
 import {
   buildTargetDataFromSnapshot,
+  maxRootSpans,
   verifyWorkerDelivery,
   type DeliveryHeightsMeta,
 } from './progressive/validate-delivery.js';
@@ -49,6 +51,15 @@ export interface WorkerTransport {
 }
 
 let sequence = 0;
+
+function publicOverview(delivery: VerifiedOverviewDelivery): OverviewDelivery {
+  return {
+    phase: 'overview',
+    root: delivery.root,
+    overviewIndex: delivery.overviewIndex,
+    peak: delivery.peak,
+  };
+}
 
 /** A host cleanup failure must not block other releases or the terminal callback. */
 function release(cleanup: () => void): void {
@@ -268,6 +279,9 @@ export function runTransport(
       const result = yield* fromWire(delivery, rawInput);
       check(result.phase === expectedPhase, 'Unexpected layout response');
       targets = yield* verifyWorkerDelivery(result, rawInput, layout, heightsMeta!, overview);
+      if (result.phase === 'overview') {
+        return publicOverview(result);
+      }
       return result;
     }
     runSteps(read(), accept, fail, signal);
@@ -366,8 +380,9 @@ export function runTransport(
           const delivery = yield* attachSource(value, rawInput);
           if (delivery.phase === 'complete') {
             targets = yield* buildTargetDataFromSnapshot(delivery.snapshot, false);
+            return delivery;
           }
-          return delivery;
+          return publicOverview(delivery);
         }
         yield;
       }
@@ -493,11 +508,20 @@ export function runTransport(
   runSteps(
     extractGraphColumns(rawInput, heightSpec),
     (extracted) => {
+      const { maxSpanU, maxSpanV } = maxRootSpans(
+        extracted.columns.containers.length,
+        extracted.unitCount,
+        extracted.siteSumU,
+        extracted.siteSumV,
+        layout,
+      );
       heightsMeta = {
         count: extracted.columns.nodeCount + extracted.columns.landmarkCount,
         peakRank: extracted.columns.peakRank,
         peakHeight: extracted.peakHeight,
         maximum: extracted.columns.maximum,
+        maxSpanU,
+        maxSpanV,
       };
       if (!worker) {
         local(extracted.columns);

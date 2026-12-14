@@ -193,7 +193,7 @@ it('carries a cumulative work budget across small containers in weightedOrder', 
   }
   const input = { containers, nodes, landmarks: [], edges };
   const { columns } = drain(extractGraphColumns(input, defaultPrismsHeightSpec()));
-  const adjacency = drain(localLinks([], columns.edges, columns.owners));
+  const adjacency = drain(localLinks(columns.owners, columns.edges));
   const groups = Array.from({ length: groupCount }, (_, g) => ({
     members: Array.from({ length: perGroup }, (_, i) => g * perGroup + i),
   }));

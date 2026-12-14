@@ -282,12 +282,15 @@ function createBackend(
         for (const [id, overlay] of overlays) {
           generation.setOverlay(id, overlay);
         }
+        if (state !== 'pending' || renderer !== generation || context.isContextLost()) {
+          return;
+        }
         generation.resources.check('Upload retained scene chunks');
       } catch (cause) {
         fail(cause);
         return;
       }
-      if (!context.isContextLost()) {
+      if (state === 'pending' && renderer === generation && !context.isContextLost()) {
         gpuRenderer = rendererName(context);
         try {
           transition('ready');
@@ -380,6 +383,9 @@ function createBackend(
 
   function batchSceneChunks(update: () => void, onlyIfMutated = false): void {
     if (batchingSceneChunks || state !== 'ready') {
+      if (batchingSceneChunks && !onlyIfMutated) {
+        batchedGpuOps = true;
+      }
       update();
       return;
     }

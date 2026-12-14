@@ -355,13 +355,10 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
         const failed = opening;
         opening = undefined;
         failing = failed;
-        let released = false;
-        let threw = true;
         try {
-          released = releaseScene(failed);
-          threw = false;
+          releaseScene(failed);
         } finally {
-          if ((threw || released) && !host.isDisposed()) {
+          if (!host.isDisposed()) {
             graphFailure = failed.ended('failed', 'Render backend failed');
           }
           if (!graphFailure) {

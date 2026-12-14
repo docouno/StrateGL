@@ -56,6 +56,7 @@ export function createProbe(worker = false, containers = null) {
   const chunks = new Map();
   let first;
   let planFragments;
+  let overviewMembers;
   const gate = Promise.withResolvers();
   let released = false;
   let finished = false;
@@ -176,6 +177,12 @@ export function createProbe(worker = false, containers = null) {
         detached,
         trees,
       });
+    },
+    captureMembers(members) {
+      overviewMembers = members;
+    },
+    get overviewMembers() {
+      return overviewMembers;
     },
     capture(result) {
       deliveries[result.phase] = result;

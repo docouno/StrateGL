@@ -128,7 +128,7 @@ it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd sn
     ],
   };
   const distEdges = encodeEdges(distGraph);
-  const distLinks = drain(localLinks([], distEdges, new Uint32Array(4), true));
+  const distLinks = drain(localLinks(new Uint32Array(4), distEdges, true));
   const distGroup: SlotGroup = {
     fragmentId: 'p:root',
     fragmentIndex: 0,
@@ -205,7 +205,7 @@ it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd sn
     ],
   };
   const snakeEdges = encodeEdges(snakeGraph);
-  const snakeLinks = drain(localLinks([], snakeEdges, new Uint32Array(8), true));
+  const snakeLinks = drain(localLinks(new Uint32Array(8), snakeEdges, true));
   const snakeGroup: SlotGroup = {
     fragmentId: 'p:root',
     fragmentIndex: 0,
@@ -252,7 +252,7 @@ it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd sn
     ],
   };
   const tieEdges = encodeEdges(tieGraph);
-  const tieLinks = drain(localLinks([], tieEdges, new Uint32Array(12), true));
+  const tieLinks = drain(localLinks(new Uint32Array(12), tieEdges, true));
   const tieGroup: SlotGroup = {
     fragmentId: 'p:root',
     fragmentIndex: 0,

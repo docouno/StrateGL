@@ -111,7 +111,9 @@ export function resolveVisibleFocus(
   view: TargetView | undefined,
   id: string | null,
 ): string | null {
+  let steps = 0;
   while (id !== null && view && !view.visible(id)) {
+    check(++steps <= index.containerCount + 1, 'Cyclic container parent chain');
     if (index.storage === 'snapshot' && index.peak?.id === id) {
       id = idAtSlot(index.snapshot, 0);
     } else {

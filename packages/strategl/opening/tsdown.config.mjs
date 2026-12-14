@@ -85,6 +85,11 @@ export default defineConfig({
           );
           code = inject(
             code,
+            'function publicOverview(delivery: VerifiedOverviewDelivery): OverviewDelivery {',
+            '$& globalThis.opening.captureMembers(delivery.members);',
+          );
+          code = inject(
+            code,
             'function accept(result: GraphDelivery): void {',
             '$& globalThis.opening.capture(result);',
           );

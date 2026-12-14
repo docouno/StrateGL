@@ -1161,3 +1161,48 @@ it('rejects container ports above MAX_VOLUME_EXTENT consistently before overview
   expect(mainEvents.some((e) => e === 'overview' || e === 'complete')).toBe(false);
   expect(mainEvents.some((e) => e.startsWith('error:'))).toBe(true);
 });
+
+it('rejects delivery.phase getter TOCTOU and strips internal wire fields from public OverviewDelivery', async () => {
+  // 1. Live overview delivered via onOverview must not expose internal wire members or coverageChecksum.
+  const okChannel = new Channel();
+  const okRun = open(okChannel.factory);
+  okChannel.emit();
+  const okResp = responses(await okChannel.sent.promise);
+  okChannel.emit(okResp.first);
+  await okRun.first;
+  const seenOverview = okRun.results[0] as unknown as Record<string, unknown>;
+  expect(seenOverview).toBeDefined();
+  expect('members' in seenOverview).toBe(false);
+  expect('coverageChecksum' in seenOverview).toBe(false);
+  okChannel.emit(okResp.last);
+  expect(await okRun.done).toBe('ok');
+
+  // Main-thread fallback also strips internal overview wire fields.
+  const mainRun = open(() => {
+    throw new Error('main');
+  });
+  await mainRun.first;
+  const mainOverview = mainRun.results[0] as unknown as Record<string, unknown>;
+  expect(mainOverview).toBeDefined();
+  expect('members' in mainOverview).toBe(false);
+  expect('coverageChecksum' in mainOverview).toBe(false);
+  expect(await mainRun.done).toBe('ok');
+
+  // 2. delivery.phase getter returning 'overview' to receive() and 'complete' to fromWire() fails with Unexpected layout response.
+  const toctouChannel = new Channel();
+  const toctouRun = open(toctouChannel.factory);
+  toctouChannel.emit();
+  const { last } = responses(await toctouChannel.sent.promise);
+  let phaseReads = 0;
+  const spoofedDelivery = { ...last.delivery };
+  Object.defineProperty(spoofedDelivery, 'phase', {
+    enumerable: true,
+    get() {
+      phaseReads++;
+      return phaseReads === 1 ? 'overview' : 'complete';
+    },
+  });
+  toctouChannel.emit({ ...last, delivery: spoofedDelivery });
+  expect(await toctouRun.done).toMatch(/Unexpected layout response/);
+  expect(phaseReads).toBe(2);
+});

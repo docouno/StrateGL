@@ -1632,7 +1632,7 @@ test('disposing during a mid-upload GL error does not crash or emit post-disposa
       writable: true,
       value: (...args: Parameters<WebGL2RenderingContext['bufferData']>) => {
         origBufferData(...args);
-        if (!hookFired && graphStages.includes('loading')) {
+        if (!hookFired && states.includes('ready') && graphStages.includes('loading')) {
           hookFired = true;
           restoreBufferData();
           disposedBeforeReady = !graphStages.includes('ready');
@@ -1670,8 +1670,7 @@ test('disposing during a mid-upload GL error does not crash or emit post-disposa
   expect(outcome.disposedBeforeReady).toBe(true);
   expect(outcome.disposeError).toBeNull();
   expect(outcome.postDisposalState).toBe(false);
-  expect(outcome.states.at(-1)).toBe('disposed');
-  expect(outcome.states.filter((s) => s === 'disposed')).toHaveLength(1);
+  expect(outcome.states).toEqual(['ready', 'disposed']);
   expect(outcome.endState).toBe('disposed');
 });
 
@@ -1878,6 +1877,7 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
     const oscScene = { ...oscRaw };
     const realOscChunks = oscRaw.chunks;
     let oscInstalled = false;
+    let allowOsc = true;
     let oscCount = 0;
     const restoreOscBuf = patchBufferData(gl3, (...args) => {
       oscInstalled = true;
@@ -1886,7 +1886,7 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
     Object.defineProperty(oscScene, 'chunks', {
       enumerable: true,
       get() {
-        if (oscInstalled) {
+        if (oscInstalled && allowOsc) {
           oscCount++;
           engine3.interaction.select(oscCount % 2 === 1 ? 'n1' : 'n0');
         }
@@ -1902,8 +1902,10 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
       restoreOscBuf();
     }
     const afterRollbackTarget = engine3.interaction.getTarget('only2')?.id ?? null;
-    // Remounting oscRaw's snapshot after rollback confirms borrowed did not leak.
-    engine3.setScene(oscRaw);
+    const afterRollbackN0 = engine3.interaction.getTarget('n0')?.id ?? null;
+    // Remounting the exact rolled-back oscScene snapshot confirms borrowed did not leak.
+    allowOsc = false;
+    engine3.setScene(oscScene);
     const remountedTarget = engine3.interaction.getTarget('only2')?.id ?? null;
     engine3.dispose();
 
@@ -1937,6 +1939,64 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
     engine4.revokeGraph();
     engine4.dispose();
 
+    // 5. Reentrant setGraph(B) inside setPreviews getter skips stale previews, and setScene(null) inside worker.terminate() still delivers revoked.
+    const events5: string[] = [];
+    let swappedInPreviews = false;
+    let clearedInTerminate = false;
+    const engine5 = lab.mount({
+      graph: {
+        input,
+        version: { source: 's', view: 'v', data: '5a', access: 'a', layout: 'l' },
+        workerFactory: () => ({
+          postMessage() {},
+          addEventListener() {},
+          removeEventListener() {},
+          terminate() {},
+        }),
+      },
+      lod: { maxInstances: 4096 },
+      onGraphState(event) {
+        events5.push(event.stage);
+      },
+    });
+    await lab.ticks(2);
+    const previewSpecimen = engine5.specimens[0]!.id;
+    engine5.setPreviews([
+      {
+        key: 'stale',
+        specimenId: previewSpecimen,
+        mode: 'plan',
+        get rectCss() {
+          if (!swappedInPreviews) {
+            swappedInPreviews = true;
+            engine5.setGraph(
+              {
+                input,
+                version: { source: 's', view: 'v', data: '5b', access: 'a', layout: 'l' },
+                workerFactory: () => ({
+                  postMessage() {},
+                  addEventListener() {},
+                  removeEventListener() {},
+                  terminate() {
+                    if (!clearedInTerminate) {
+                      clearedInTerminate = true;
+                      engine5.setScene(null);
+                    }
+                  },
+                }),
+              },
+              { lod: { maxInstances: 4096 } },
+            );
+          }
+          return { x: 10, y: 10, width: 120, height: 110 };
+        },
+      },
+    ]);
+    await lab.ticks(2);
+    const previewUploadsAfterSwap = engine5.getStats().previewChunkUploads;
+    engine5.setScene(null);
+    engine5.dispose();
+
     return {
       hasGl1: gl1 !== null,
       hasGl2: gl2 !== null,
@@ -1950,11 +2010,17 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
       only2Target,
       selectedAfter,
       oscError,
+      oscCount,
       afterRollbackTarget,
+      afterRollbackN0,
       remountedTarget,
       termSwitchedPack,
       events4,
       sub4Count: sub4.length,
+      swappedInPreviews,
+      clearedInTerminate,
+      previewUploadsAfterSwap,
+      events5,
     };
   });
   expect(outcome.hasGl1).toBe(true);
@@ -1969,9 +2035,15 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
   expect(outcome.only2Target).toBe('only2');
   expect(outcome.selectedAfter).toEqual(['root']);
   expect(outcome.oscError).toMatch(/Scene changed during preparation/);
+  expect(outcome.oscCount).toBeGreaterThanOrEqual(8);
   expect(outcome.afterRollbackTarget).toBeNull();
+  expect(outcome.afterRollbackN0).toBeNull();
   expect(outcome.remountedTarget).toBe('only2');
   expect(outcome.termSwitchedPack).toBe(true);
   expect(outcome.events4).toContain('revoked');
   expect(outcome.sub4Count).toBeGreaterThanOrEqual(1);
+  expect(outcome.swappedInPreviews).toBe(true);
+  expect(outcome.clearedInTerminate).toBe(true);
+  expect(outcome.previewUploadsAfterSwap).toBe(0);
+  expect(outcome.events5).toContain('revoked');
 });

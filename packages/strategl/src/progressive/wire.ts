@@ -37,8 +37,8 @@ import {
 import type {
   ColumnarDelivery,
   CompleteDelivery,
-  GraphDelivery,
-  OverviewDelivery,
+  VerifiedGraphDelivery,
+  VerifiedOverviewDelivery,
 } from './produce.js';
 import { decodeCells, encodeCells, encodeCellsSteps, type CellTable } from './wire-cells.js';
 
@@ -66,7 +66,7 @@ export interface WireChunks {
   readonly ground: GroundColumns;
 }
 
-export interface WireOverview extends Omit<OverviewDelivery, 'root' | 'peak'> {
+export interface WireOverview extends Omit<VerifiedOverviewDelivery, 'root' | 'peak'> {
   readonly root: WireRegion & { fragment: WireFragment; cells: CellTable };
 }
 
@@ -640,7 +640,7 @@ export function* toWireCompleteSteps(
 
 /** Only geometry, summaries and indices travel back. Each table uses source
  * ranks, so the receiver already has its authorized copy of the input. */
-export function toWire(delivery: GraphDelivery | ColumnarDelivery): WireDelivery {
+export function toWire(delivery: VerifiedGraphDelivery | ColumnarDelivery): WireDelivery {
   if (delivery.phase === 'overview') {
     const { phase, root, overviewIndex, members, coverageChecksum } = delivery;
     return {
@@ -707,7 +707,7 @@ function decodeFragment(
 export function* fromWire(
   delivery: WireDelivery,
   input: LayoutGraph,
-): Generator<void, GraphDelivery> {
+): Generator<void, VerifiedGraphDelivery> {
   check(isPlainObject(delivery), 'Invalid layout delivery');
   const budget = new ReadBudget();
   const { phase } = delivery;

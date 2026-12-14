@@ -13,7 +13,7 @@ import { encodeEdges } from '../src/layout/edges.js';
 import { buildOverviewIndex } from '../src/layout/overview-index.js';
 import { drain } from '../src/layout/steps.js';
 import { buildSummaries } from '../src/layout/summary.js';
-import type { CompleteDelivery, OverviewDelivery } from '../src/progressive/produce.js';
+import type { CompleteDelivery, VerifiedOverviewDelivery } from '../src/progressive/produce.js';
 import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire, wireTransfers } from '../src/progressive/wire.js';
 import { extractGraphColumns } from '../src/worker/input.js';
@@ -26,9 +26,9 @@ import { heightsMetaFor, produceGraph } from './produce-graph.js';
 import { summaryGraph } from './summary-fixture.js';
 
 function deliveries(graph: LayoutGraph, pack = Prisms, layout: LayoutOptions = {}) {
-  const meta = heightsMetaFor(graph, pack);
+  const meta = heightsMetaFor(graph, pack, layout);
   const steps = produceGraph({ ...graph, edges: encodeEdges(graph) }, layout, pack);
-  let overview: OverviewDelivery | undefined;
+  let overview: VerifiedOverviewDelivery | undefined;
   let complete: CompleteDelivery | undefined;
   for (const result of steps) {
     if (!result) {
@@ -450,7 +450,7 @@ it('elects a different real peak without coupling final placement to growth or a
 it('checks support, totals, promotion, addresses and index references before publication', () => {
   const graph = summaryGraph();
   const { overview, complete, meta } = deliveries(graph);
-  function rejectOverview(change: (value: OverviewDelivery) => void) {
+  function rejectOverview(change: (value: VerifiedOverviewDelivery) => void) {
     const value = structuredClone(overview);
     change(value);
     expect(() => drain(verifyWorkerDelivery(value, graph, {}, meta))).toThrow();

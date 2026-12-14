@@ -613,6 +613,8 @@ it('cooperatively slices prewarmView on direct/group frontiers, honors budgets, 
   for (const id of wideBase.pages.keys()) {
     wideInstances += wideBase.instanceCount(id);
   }
+  expect(cappedInstances).toBeGreaterThan(0);
+  expect(cappedInstances).toBeLessThanOrEqual(256);
   expect(cappedInstances).toBeLessThan(wideInstances);
   expect(base.pages.size).toBeLessThan(wideBase.pages.size);
 

@@ -15,7 +15,6 @@ import {
   treeLevelCount,
   treeNodeCount,
   validatePackedTree,
-  type PackedTree,
 } from './packed-tree.js';
 import type { PyramidObject } from './pyramid.js';
 import type { Bounds } from './snapshot.js';
@@ -23,7 +22,7 @@ import { drain } from './steps.js';
 import type { SummaryShape } from './summary.js';
 
 /** One immutable buffer per overview. Peaks and block heights can change in place. */
-export interface OverviewIndex extends PackedTree {
+export interface OverviewIndex {
   readonly dimensions: 3;
   readonly boxes: Float64Array<ArrayBuffer>;
   readonly indices: Uint32Array<ArrayBuffer>;

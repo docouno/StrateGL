@@ -10,7 +10,7 @@ import type {
 } from '../layout/snapshot.js';
 import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
 import { ReadBudget, readPortSteps } from '../layout/validation.js';
-import type { ColumnarDelivery, GraphDelivery } from './produce.js';
+import type { ColumnarDelivery, VerifiedGraphDelivery } from './produce.js';
 
 export const EMPTY_PORTS: readonly Port[] = Object.freeze([]);
 export const EMPTY_ATTRS: Readonly<Record<string, never>> = Object.freeze({});
@@ -139,7 +139,7 @@ export function* hydrateSourceTables(
 export function* attachSource(
   delivery: ColumnarDelivery,
   input: LayoutGraph,
-): Generator<void, GraphDelivery> {
+): Generator<void, VerifiedGraphDelivery> {
   const budget = new ReadBudget();
   if (delivery.phase === 'overview') {
     const rawPeak = delivery.root.peak;

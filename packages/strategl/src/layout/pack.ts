@@ -725,10 +725,13 @@ export function* packGraphColumns(
   let groundOffset = 0;
   const chunks = new Array<Chunk>(ordered.length);
 
+  let packWork = 0;
   for (let ci = 0; ci < ordered.length; ci++) {
-    if (ci && !(ci % 64)) {
+    if (packWork >= 4096) {
+      packWork = 0;
       yield;
     }
+    packWork += 64;
     const c = ordered[ci]!;
     const originStart = ci * 3;
     const ou = c.originU;
@@ -741,6 +744,10 @@ export function* packGraphColumns(
     if (c.nodeRanks.length) {
       const start = nodeOffset;
       for (let k = 0; k < c.nodeRanks.length; k++) {
+        if (++packWork >= 4096) {
+          packWork = 0;
+          yield;
+        }
         const rank = c.nodeRanks[k]!;
         entityChunk[rank] = ci;
         entityRow[rank] = k;
@@ -761,6 +768,10 @@ export function* packGraphColumns(
     if (c.landmarkRanks.length) {
       const start = landmarkOffset;
       for (let k = 0; k < c.landmarkRanks.length; k++) {
+        if (++packWork >= 4096) {
+          packWork = 0;
+          yield;
+        }
         const rank = c.landmarkRanks[k]!;
         entityChunk[rank] = ci;
         entityRow[rank] = k;
@@ -781,6 +792,10 @@ export function* packGraphColumns(
     if (c.ground.length) {
       const start = groundOffset;
       for (const r of c.ground) {
+        if (++packWork >= 4096) {
+          packWork = 0;
+          yield;
+        }
         gf.fragmentIndex[groundOffset] = r.fragmentIndex;
         gf.minU[groundOffset] = r.minU;
         gf.minV[groundOffset] = r.minV;

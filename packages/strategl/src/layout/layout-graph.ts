@@ -309,11 +309,10 @@ function* planPrepared(
   edges: Pick<GraphEdges, 'from' | 'to' | 'weights'>,
   layout: LayoutOptions & { origin: Point },
   peakRank: number,
-  ownerIndices?: Uint32Array,
 ): Generator<void, LayoutPlanCore> {
   const { origin } = layout;
   const { order, owners, containers } = prepared;
-  const links = yield* localLinks(owners, edges, ownerIndices, order.length === 1);
+  const links = yield* localLinks(owners, edges, order.length === 1);
   yield* weightedOrder(order, links);
   const budget = new ReadBudget();
   for (let i = order.length - 1; i >= 0; i--) {
@@ -440,7 +439,7 @@ export function* planLayoutFromColumns(
 ): Generator<void, LayoutPlanCore> {
   const layout = captureLayout(options);
   const prepared = yield* prepareGraphFromColumns(columns);
-  return yield* planPrepared(prepared, columns.edges, layout, peakRank, columns.owners);
+  return yield* planPrepared(prepared, columns.edges, layout, peakRank);
 }
 
 /** Measure shelves and place all objects directly for precomputed pyramid builds. */

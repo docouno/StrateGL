@@ -12,8 +12,7 @@ export interface Adjacency {
 const LINK_BATCH = 16_384;
 
 function countLinksSlice(
-  owners: Group[] | null,
-  ownerIndices: Uint32Array | null,
+  owners: Uint32Array | null,
   from: Uint32Array,
   to: Uint32Array,
   weights: Float64Array,
@@ -22,7 +21,7 @@ function countLinksSlice(
   start: number,
   end: number,
 ): void {
-  if (owners === null && ownerIndices === null) {
+  if (owners === null) {
     for (let i = start; i < end; i++) {
       const a = from[i]!;
       const b = to[i]!;
@@ -31,26 +30,11 @@ function countLinksSlice(
         offsets[b] = offsets[b]! + 1;
       }
     }
-  } else if (ownerIndices !== null) {
-    for (let i = start; i < end; i++) {
-      const a = from[i]!;
-      const b = to[i]!;
-      if (
-        a < count &&
-        b < count &&
-        a !== b &&
-        ownerIndices[a] === ownerIndices[b] &&
-        weights[i] !== 0
-      ) {
-        offsets[a] = offsets[a]! + 1;
-        offsets[b] = offsets[b]! + 1;
-      }
-    }
   } else {
     for (let i = start; i < end; i++) {
       const a = from[i]!;
       const b = to[i]!;
-      if (a < count && b < count && a !== b && owners![a] === owners![b] && weights[i] !== 0) {
+      if (a < count && b < count && a !== b && owners[a] === owners[b] && weights[i] !== 0) {
         offsets[a] = offsets[a]! + 1;
         offsets[b] = offsets[b]! + 1;
       }
@@ -59,8 +43,7 @@ function countLinksSlice(
 }
 
 function fillLinksSlice(
-  owners: Group[] | null,
-  ownerIndices: Uint32Array | null,
+  owners: Uint32Array | null,
   from: Uint32Array,
   to: Uint32Array,
   weights: Float64Array,
@@ -71,7 +54,7 @@ function fillLinksSlice(
   high: number,
   low: number,
 ): void {
-  if (owners === null && ownerIndices === null) {
+  if (owners === null) {
     for (let i = high; i >= low; i--) {
       const a = from[i]!;
       const b = to[i]!;
@@ -87,33 +70,11 @@ function fillLinksSlice(
         arcs[second] = w;
       }
     }
-  } else if (ownerIndices !== null) {
-    for (let i = high; i >= low; i--) {
-      const a = from[i]!;
-      const b = to[i]!;
-      if (
-        a < count &&
-        b < count &&
-        a !== b &&
-        ownerIndices[a] === ownerIndices[b] &&
-        weights[i] !== 0
-      ) {
-        const first = offsets[a]! - 1;
-        offsets[a] = first;
-        const second = offsets[b]! - 1;
-        offsets[b] = second;
-        peers[first] = b;
-        peers[second] = a;
-        const w = weights[i]!;
-        arcs[first] = w;
-        arcs[second] = w;
-      }
-    }
   } else {
     for (let i = high; i >= low; i--) {
       const a = from[i]!;
       const b = to[i]!;
-      if (a < count && b < count && a !== b && owners![a] === owners![b] && weights[i] !== 0) {
+      if (a < count && b < count && a !== b && owners[a] === owners[b] && weights[i] !== 0) {
         const first = offsets[a]! - 1;
         offsets[a] = first;
         const second = offsets[b]! - 1;
@@ -130,22 +91,19 @@ function fillLinksSlice(
 
 /** One undirected CSR for all leaves. Preserve parallel links and direction in the source. */
 export function* localLinks(
-  owners: Group[],
+  owners: Uint32Array,
   { from, to, weights }: Pick<GraphEdges, 'from' | 'to' | 'weights'>,
-  ownerIndices?: Uint32Array,
   singleContainer = false,
 ): Generator<void, Adjacency> {
-  const count = ownerIndices ? ownerIndices.length : owners.length;
+  const count = owners.length;
   const offsets = new Uint32Array(count + 1);
   const totalEdges = from.length;
-  const groupOwners = singleContainer || ownerIndices ? null : owners;
-  const numericOwners = singleContainer ? null : (ownerIndices ?? null);
+  const numericOwners = singleContainer ? null : owners;
   for (let start = 0; start < totalEdges; start += LINK_BATCH) {
     if (start > 0) {
       yield;
     }
     countLinksSlice(
-      groupOwners,
       numericOwners,
       from,
       to,
@@ -169,7 +127,6 @@ export function* localLinks(
       yield;
     }
     fillLinksSlice(
-      groupOwners,
       numericOwners,
       from,
       to,
@@ -205,6 +162,13 @@ function walkWeightedBatch(
         cursor.volume = volume;
         cursor.budget = budget;
         return true;
+      }
+      if (--budget <= 0) {
+        cursor.seedIndex = seedIndex;
+        cursor.rank = -1;
+        cursor.volume = volume;
+        cursor.budget = budget;
+        return false;
       }
       rank = members[seedIndex++]!;
     }

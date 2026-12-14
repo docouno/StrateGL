@@ -79,6 +79,9 @@ export interface GraphColumns {
 export interface ExtractedGraph {
   readonly columns: GraphColumns;
   readonly peakHeight: number;
+  readonly unitCount: number;
+  readonly siteSumU: number;
+  readonly siteSumV: number;
 }
 
 /** Lexicographic UTF-16 comparison matching JS `idA < idB` without allocating strings. */
@@ -138,6 +141,9 @@ interface NodeExtractState {
   peakRank: number;
   tallest: number;
   winner: string;
+  unitCount: number;
+  siteSumU: number;
+  siteSumV: number;
 }
 
 /** Non-generator hot loop for V8 TurboFan optimization of node/landmark column extraction. */
@@ -161,7 +167,7 @@ function extractObjectBatch(
   state: NodeExtractState,
   rowsWithPorts: CapturedPortRow[],
   deferredAttributes: DeferredObjectAttrs[],
-): void {
+): number {
   const tableName = isNode ? 'nodes' : 'landmarks';
   const nodeRule: VariantHeightRule = heightSpec.node;
   const defaultStageMaxZ = nodeRule.stages[0]!.maxZ;
@@ -171,9 +177,17 @@ function extractObjectBatch(
   let peakRank = state.peakRank;
   let tallest = state.tallest;
   let winner = state.winner;
+  let unitCount = state.unitCount;
+  let siteSumU = state.siteSumU;
+  let siteSumV = state.siteSumV;
   let checkedKeys = 0;
+  let nextStart = end;
 
   for (let i = start; i < end; i++) {
+    if (checkedKeys >= MAX_BATCH_ATTR_KEYS) {
+      nextStart = i;
+      break;
+    }
     const row = rows[i];
     if (
       row === undefined ||
@@ -234,6 +248,12 @@ function extractObjectBatch(
     }
     spanU[rank] = su;
     spanV[rank] = sv;
+    if (su === 1 && sv === 1) {
+      unitCount++;
+    } else {
+      siteSumU += su + 1;
+      siteSumV += sv + 1;
+    }
 
     const rawEnv = row.heightEnvelope;
     const env = rawEnv === undefined ? 1 : rawEnv;
@@ -272,28 +292,23 @@ function extractObjectBatch(
         if (Object.prototype.toString.call(attributes) !== '[object Object]') {
           throw new Error('Invalid attributes record');
         }
-        if (checkedKeys >= MAX_BATCH_ATTR_KEYS) {
-          deferredAttributes.push([attributes, undefined, rank, rule, envF32, id]);
+        const keys = Object.keys(attributes);
+        if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
+          checkedKeys = MAX_BATCH_ATTR_KEYS;
+          deferredAttributes.push([attributes, keys, rank, rule, envF32, id]);
           deferred = true;
         } else {
-          const keys = Object.keys(attributes);
-          if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
-            checkedKeys = MAX_BATCH_ATTR_KEYS;
-            deferredAttributes.push([attributes, keys, rank, rule, envF32, id]);
-            deferred = true;
-          } else {
-            checkedKeys += keys.length;
-            const { stageAttr, heightAttr } = rule;
-            for (let k = 0; k < keys.length; k++) {
-              const key = keys[k]!;
-              const val = attributes[key]!;
-              checkAttribute(key, val);
-              if (key === stageAttr) {
-                stageVal = val;
-              }
-              if (key === heightAttr) {
-                heightVal = val;
-              }
+          checkedKeys += keys.length;
+          const { stageAttr, heightAttr } = rule;
+          for (let k = 0; k < keys.length; k++) {
+            const key = keys[k]!;
+            const val = attributes[key]!;
+            checkAttribute(key, val);
+            if (key === stageAttr) {
+              stageVal = val;
+            }
+            if (key === heightAttr) {
+              heightVal = val;
             }
           }
         }
@@ -323,6 +338,10 @@ function extractObjectBatch(
   state.peakRank = peakRank;
   state.tallest = tallest;
   state.winner = winner;
+  state.unitCount = unitCount;
+  state.siteSumU = siteSumU;
+  state.siteSumV = siteSumV;
+  return nextStart;
 }
 
 /** Non-generator hot loop for V8 TurboFan optimization of 300k edge extraction & validation. */
@@ -338,12 +357,17 @@ function extractEdgeBatch(
   edgeTo: Uint32Array,
   edgeWeights: Float64Array,
   deferredMetadata: DeferredAttrs[],
-): void {
+): number {
   const hasAnyPorts = entityPorts !== undefined && entityPorts.size > 0;
   let lastSrcId: string | undefined;
   let lastSrcRank = 0;
   let checkedKeys = 0;
+  let nextStart = end;
   for (let i = start; i < end; i++) {
+    if (checkedKeys >= MAX_BATCH_ATTR_KEYS) {
+      nextStart = i;
+      break;
+    }
     const edge = rawEdges[i];
     if (
       edge === undefined ||
@@ -407,23 +431,20 @@ function extractEdgeBatch(
       if (Object.prototype.toString.call(metadata) !== '[object Object]') {
         throw new Error('Invalid metadata record');
       }
-      if (checkedKeys >= MAX_BATCH_ATTR_KEYS) {
-        deferredMetadata.push([metadata, undefined]);
+      const keys = Object.keys(metadata);
+      if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
+        checkedKeys = MAX_BATCH_ATTR_KEYS;
+        deferredMetadata.push([metadata, keys]);
       } else {
-        const keys = Object.keys(metadata);
-        if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
-          checkedKeys = MAX_BATCH_ATTR_KEYS;
-          deferredMetadata.push([metadata, keys]);
-        } else {
-          checkedKeys += keys.length;
-          for (let k = 0; k < keys.length; k++) {
-            const key = keys[k]!;
-            checkScalar(key, metadata[key]!);
-          }
+        checkedKeys += keys.length;
+        for (let k = 0; k < keys.length; k++) {
+          const key = keys[k]!;
+          checkScalar(key, metadata[key]!);
         }
       }
     }
   }
+  return nextStart;
 }
 
 /**
@@ -509,7 +530,9 @@ export function* extractGraphColumns(
           !Number.isFinite(pu) ||
           !Number.isFinite(pv) ||
           !Number.isFinite(pz) ||
-          !(pz >= 0 && fitsVolumeExtent(pz))
+          !(pu >= 0 && pv >= 0 && pz >= 0 && fitsVolumeExtent(pz)) ||
+          (side === 'uMin' && pu !== 0) ||
+          (side === 'vMin' && pv !== 0)
         ) {
           throw new Error(`Invalid coordinates or side of port ${id}/${pid}`);
         }
@@ -593,6 +616,9 @@ export function* extractGraphColumns(
     peakRank: -1,
     tallest: -1,
     winner: '',
+    unitCount: 0,
+    siteSumU: 0,
+    siteSumV: 0,
   };
   const rowsWithPorts: CapturedPortRow[] = [];
   const deferredAttributes: DeferredObjectAttrs[] = [];
@@ -658,11 +684,11 @@ export function* extractGraphColumns(
     deferred.length = 0;
   }
 
-  for (let start = 0; start < nodeCount; start += EXTRACT_BATCH) {
+  for (let start = 0; start < nodeCount;) {
     if (start > 0 || cCount > 0) {
       yield;
     }
-    extractObjectBatch(
+    start = extractObjectBatch(
       nodes,
       true,
       start,
@@ -685,11 +711,11 @@ export function* extractGraphColumns(
     );
     yield* drainDeferredObjects(deferredAttributes);
   }
-  for (let start = 0; start < landmarkCount; start += EXTRACT_BATCH) {
+  for (let start = 0; start < landmarkCount;) {
     if (start > 0 || nodeCount > 0 || cCount > 0) {
       yield;
     }
-    extractObjectBatch(
+    start = extractObjectBatch(
       landmarks,
       false,
       start,
@@ -757,11 +783,11 @@ export function* extractGraphColumns(
   if (edgeCount > 0) {
     const seenEdges = new Ranks(new Array<string>(edgeCount));
     const deferredMetadata: DeferredAttrs[] = [];
-    for (let start = 0; start < edgeCount; start += EXTRACT_BATCH) {
+    for (let start = 0; start < edgeCount;) {
       if (start > 0 || n > 0 || cCount > 0) {
         yield;
       }
-      extractEdgeBatch(
+      start = extractEdgeBatch(
         rawEdges,
         start,
         Math.min(edgeCount, start + EXTRACT_BATCH),
@@ -808,5 +834,8 @@ export function* extractGraphColumns(
   return {
     columns,
     peakHeight: state.peakRank < 0 ? 0 : heights[state.peakRank]!,
+    unitCount: state.unitCount,
+    siteSumU: state.siteSumU,
+    siteSumV: state.siteSumV,
   };
 }

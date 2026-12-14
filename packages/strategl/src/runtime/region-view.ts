@@ -21,27 +21,28 @@ export interface RegionView extends PickOverview {
 function targetBuffer(index: TargetIndex) {
   const slots: number[] = [];
   let count = 0;
-  const parents = new Int32Array(index.slots.size).fill(-2);
+  // Store parent + 2 so zero-initialized memory represents absent entries without an O(N) fill.
+  const parents = new Int32Array(index.slots.size);
   return {
     slots,
     unsupported: false,
     visible(id: string) {
       const slot = index.slots.get(id);
-      return slot !== undefined && parents[slot] !== -2;
+      return slot !== undefined && parents[slot] !== 0;
     },
     parent(slot: number) {
-      return parents[slot]!;
+      return parents[slot]! - 2;
     },
     reset(unsupported: boolean) {
       for (let i = 0; i < count; i++) {
-        parents[slots[i]!] = -2;
+        parents[slots[i]!] = 0;
       }
       count = 0;
       this.unsupported = unsupported;
     },
     add(slot: number, parent: number) {
       slots[count++] = slot;
-      parents[slot] = parent;
+      parents[slot] = parent + 2;
     },
     finish(other?: TargetView): TargetView {
       // Truncate only the unused tail. Clearing and regrowing this array
@@ -52,7 +53,7 @@ function targetBuffer(index: TargetIndex) {
       }
       for (let i = 0; i < count; i++) {
         const slot = slots[i]!;
-        if (other.parent(slot) !== parents[slot]) {
+        if (other.parent(slot) !== parents[slot]! - 2) {
           return this;
         }
       }
@@ -71,7 +72,8 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
   const first = targetBuffer(index);
   const second = targetBuffer(index);
   function buffer() {
-    const owners = new Int32Array(peak ? 1 : index.entityRows.length).fill(-1);
+    // Store part + 1 so zero-initialized memory represents absent owners without an O(N) fill.
+    const owners = new Int32Array(peak ? 1 : index.entityRows.length);
     const ranks: number[] = [];
     const detailChunks = new Uint8Array(snapshot.chunks.length);
     return {
@@ -87,7 +89,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       detailChanged: false,
       detailChunks,
       ownerAt(rank: number) {
-        return peak ? (rank === peak.rank ? owners[0]! : -1) : owners[rank]!;
+        return (peak ? (rank === peak.rank ? owners[0]! : 0) : owners[rank]!) - 1;
       },
       detailAt(rank: number) {
         const part = this.ownerAt(rank);
@@ -96,7 +98,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       clear() {
         for (let i = 0; i < this.visibleInstances; i++) {
           const rank = ranks[i]!;
-          owners[rank] = -1;
+          owners[rank] = 0;
           if (!peak) {
             detailChunks[index.entityChunks[rank]!] = 0;
           }
@@ -104,7 +106,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
         this.visibleInstances = 0;
       },
       add(rank: number, part: number) {
-        owners[rank] = part;
+        owners[rank] = part + 1;
         ranks[this.visibleInstances++] = rank;
         if (this.level[part] !== SUMMARY) {
           detailChunks[index.entityChunks[rank]!] = 1;

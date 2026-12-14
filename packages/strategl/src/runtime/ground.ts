@@ -94,24 +94,50 @@ interface GroundRect {
 
 type GroundFrame = Pick<Chunk, 'origin' | 'bounds' | 'geometryRevision'>;
 
+const MAX_GROUND_TILES = 4096;
+const MAX_GROUND_STEP = 1 << 24;
+
+export function groundTileStep(
+  spanU: number,
+  spanV: number,
+): { readonly stepU: number; readonly stepV: number } {
+  let stepU = GRAPH_ROOT_PAGE_SIZE;
+  let stepV = GRAPH_ROOT_PAGE_SIZE;
+  let cols = Math.ceil(spanU / stepU);
+  let rows = Math.ceil(spanV / stepV);
+  while (cols * rows > MAX_GROUND_TILES && (stepU < MAX_GROUND_STEP || stepV < MAX_GROUND_STEP)) {
+    if (cols >= rows && stepU < MAX_GROUND_STEP) {
+      stepU *= 2;
+      cols = Math.ceil(spanU / stepU);
+    } else if (stepV < MAX_GROUND_STEP) {
+      stepV *= 2;
+      rows = Math.ceil(spanV / stepV);
+    } else {
+      stepU *= 2;
+      cols = Math.ceil(spanU / stepU);
+    }
+  }
+  return { stepU, stepV };
+}
+
 /** Both graph deliveries draw the same ground pages. Their anchors and
  * clipping are independent of the smaller detail chunks. */
 export function* rootFrames(
   root: PackedFragment,
   geometryRevision: number,
 ): Generator<GroundFrame> {
-  const side = GRAPH_ROOT_PAGE_SIZE;
+  const { stepU, stepV } = groundTileStep(root.spanU, root.spanV);
   const endU = root.u + root.spanU;
   const endV = root.v + root.spanV;
-  for (let v = root.v; v < endV; v += side) {
-    for (let u = root.u; u < endU; u += side) {
+  for (let v = root.v; v < endV; v += stepV) {
+    for (let u = root.u; u < endU; u += stepU) {
       const origin = new Float64Array([u, v, 0]);
       const bounds = {
         minU: u,
         minV: v,
         minZ: 0,
-        maxU: Math.min(endU, u + side),
-        maxV: Math.min(endV, v + side),
+        maxU: Math.min(endU, u + stepU),
+        maxV: Math.min(endV, v + stepV),
         maxHeightZ: 0,
       };
       yield { origin, bounds, geometryRevision };

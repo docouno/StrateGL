@@ -99,7 +99,23 @@ it('sends precomputed numeric heights with zero WorldPack or attribute payloads 
     expect(sent!.input.heights[4]).toBeGreaterThan(sent!.input.heights[0]!);
     expect(received).toBeDefined();
     expect(received).not.toHaveProperty('delivery.peak');
-    expect(results).toEqual(Array.from(produceGraph(readGraph(graph), {}, pack)).filter(Boolean));
+    const expected: GraphDelivery[] = [];
+    for (const entry of produceGraph(readGraph(graph), {}, pack)) {
+      if (entry === undefined) {
+        continue;
+      }
+      expected.push(
+        entry.phase === 'overview'
+          ? {
+              phase: entry.phase,
+              root: entry.root,
+              overviewIndex: entry.overviewIndex,
+              peak: entry.peak,
+            }
+          : entry,
+      );
+    }
+    expect(results).toEqual(expected);
     const [overview, complete] = results;
     if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
       throw new Error('Expected both deliveries');

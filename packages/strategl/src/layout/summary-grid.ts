@@ -18,7 +18,11 @@ export const NEAR_GRID_STEP = 8;
 export const FAR_GRID_SIDE = 16;
 export const RUN_STRIDE = 6;
 
-export interface SummaryCell extends Readonly<Box> {
+export interface SummaryCell {
+  readonly u: number;
+  readonly v: number;
+  readonly spanU: number;
+  readonly spanV: number;
   /** Far cells already exclude the exact peak from their clipped supports. */
   readonly far: boolean;
   /** Conservative world bounds for all supports including after peak changes. */

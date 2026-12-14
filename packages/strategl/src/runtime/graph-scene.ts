@@ -22,6 +22,7 @@ import type { CompiledWorldPack } from '../world/types.js';
 import {
   createDecorationBuilder,
   createGroundBuilder,
+  groundTileStep,
   rootFrames,
   type GroundFrameSource,
 } from './ground.js';
@@ -50,7 +51,6 @@ import {
   type ProgressiveSceneBinding,
 } from './scene.js';
 import { OPEN_PITCH } from './selector.js';
-import { GRAPH_ROOT_PAGE_SIZE } from './summary-blocks.js';
 import { createLazySummaryPages } from './summary-pages.js';
 import { intersects } from './visibility.js';
 
@@ -356,15 +356,15 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       return list;
     }
     const f = completeSnapshot.fragments[region.fragmentIndex]!;
-    const side = GRAPH_ROOT_PAGE_SIZE;
+    const { stepU, stepV } = groundTileStep(f.spanU, f.spanV);
     const minU = f.u;
     const minV = f.v;
     const maxU = minU + f.spanU;
     const maxV = minV + f.spanV;
-    for (let v = minV; v < maxV; v += side) {
-      const cMaxV = Math.min(maxV, v + side);
-      for (let u = minU; u < maxU; u += side) {
-        const cMaxU = Math.min(maxU, u + side);
+    for (let v = minV; v < maxV; v += stepV) {
+      const cMaxV = Math.min(maxV, v + stepV);
+      for (let u = minU; u < maxU; u += stepU) {
+        const cMaxU = Math.min(maxU, u + stepU);
         const edges =
           (v === minV ? 1 : 0) +
           (cMaxU === maxU ? 1 : 0) +

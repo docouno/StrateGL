@@ -8,7 +8,11 @@ import {
 } from '../src/index.js';
 import { createInteractionControllerWithLifetime } from '../src/interaction/controller.js';
 import { focusTargetInfo } from '../src/interaction/focus-traversal.js';
-import { buildTargetIndex, targetFor } from '../src/interaction/target-index.js';
+import {
+  buildTargetIndex,
+  resolveVisibleFocus,
+  targetFor,
+} from '../src/interaction/target-index.js';
 import { buildSpatialIndex, layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
 import { validateOverviewIndexSteps } from '../src/layout/overview-index.js';
@@ -29,6 +33,8 @@ import {
 } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
 import { decodeCells } from '../src/progressive/wire-cells.js';
+import { createHighlights } from '../src/runtime/highlights.js';
+import { groundTileStep } from '../src/runtime/ground.js';
 import { extractGraphColumns } from '../src/worker/input.js';
 import { checkedEnvelope, extractHeightSpec } from '../src/world/heights.js';
 import { compileWorldPack, snapshotWorldPack } from '../src/world/compile.js';
@@ -786,11 +792,21 @@ it('blocks shadowed TypedArray methods, wire iterator/phase/kind TOCTOU, decoupl
   Object.assign(hugeZ.model.regions[0]!.bounds, { maxHeightZ: 2 ** 32 + 1 });
   expect(() => drain(verifyCachedDelivery(hugeZ, graph, {}))).toThrow(/Invalid graph root/);
 
-  const cyclic = structuredClone(complete);
-  Object.assign(cyclic.snapshot.containers[0]!, { parentId: 'child' });
-  expect(() => drain(verifyCachedDelivery(cyclic, graph, {}))).toThrow(
-    /Invalid graph container hierarchy|Container cycle/,
-  );
+  // 3-container graph keeps rootCount === 1 so the cycle detector itself triggers strictly.
+  const threeGraph: LayoutGraph = {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'a', parentId: 'root' },
+      { id: 'b', parentId: 'a' },
+    ],
+    nodes: [{ id: 'n0', containerId: 'b' }],
+    landmarks: [],
+    edges: [],
+  };
+  const { complete: threeComplete } = completeFor(threeGraph);
+  const cyclic = structuredClone(threeComplete);
+  Object.assign(cyclic.snapshot.containers[1]!, { parentId: 'b' });
+  expect(() => drain(verifyCachedDelivery(cyclic, threeGraph, {}))).toThrow(/Container cycle/);
 
   const dupId = structuredClone(complete);
   Object.assign(dupId.snapshot.nodes[1]!, { id: 'n0' });
@@ -803,4 +819,167 @@ it('blocks shadowed TypedArray methods, wire iterator/phase/kind TOCTOU, decoupl
   expect(() => drain(verifyCachedDelivery(nanPort, graph, {}))).toThrow(
     /Invalid coordinates or side of port/,
   );
+
+  // 7. verifyCachedDelivery enforces per-entity heightEnvelope even when a sibling raises chunk.bounds.maxHeightZ.
+  const tallSiblingGraph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [
+      { id: 'short', containerId: 'root', heightEnvelope: 1 },
+      { id: 'tall', containerId: 'root', heightEnvelope: 100 },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const { complete: sibComplete } = completeFor(tallSiblingGraph);
+  const highNodePort = structuredClone(sibComplete);
+  Object.assign(highNodePort.snapshot.nodes[0]!, {
+    ports: [{ id: 'tooHigh', side: 'uMin', u: 0, v: 0, z: 50 }],
+  });
+  expect(() => drain(verifyCachedDelivery(highNodePort, tallSiblingGraph, {}))).toThrow(
+    /Port above heightEnvelope/,
+  );
+
+  // 8. verifyWorkerDelivery validates fragment.ports on overview & complete (off-face and above maxHeightZ).
+  const portGraph: LayoutGraph = {
+    containers: [
+      {
+        id: 'root',
+        parentId: null,
+        ports: [{ id: 'p0', side: 'uMin', u: 0, v: 0, z: 1 }],
+      },
+    ],
+    nodes: [{ id: 'n0', containerId: 'root', heightEnvelope: 1 }],
+    landmarks: [],
+    edges: [],
+  };
+  const { overview: portOv, complete: portComp, meta: portMeta } = completeFor(portGraph);
+  const badOvPort = structuredClone(portOv);
+  Object.assign(badOvPort.root.fragment, {
+    ports: [{ id: 'p0', side: 'uMax', u: 9999, v: 0, z: 1 }],
+  });
+  expect(() => drain(verifyWorkerDelivery(badOvPort, portGraph, {}, portMeta))).toThrow(
+    /Invalid coordinates or side of port/,
+  );
+  const badCompPortZ = structuredClone(portComp);
+  Object.assign(badCompPortZ.snapshot.fragments[0]!, {
+    ports: [{ id: 'p0', side: 'uMin', u: 0, v: 0, z: 50 }],
+  });
+  expect(() => drain(verifyWorkerDelivery(badCompPortZ, portGraph, {}, portMeta, portOv))).toThrow(
+    /Port above heightEnvelope/,
+  );
+
+  // 9. Overview inflated root span OOM bomb is rejected by input-derived maxRootSpans, and groundTileStep bounds tile counts.
+  const tinyGraph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'n0', containerId: 'root' }],
+    landmarks: [],
+    edges: [],
+  };
+  const { overview: tinyOv, meta: tinyMeta } = completeFor(tinyGraph);
+  const inflatedOv = structuredClone(tinyOv);
+  Object.assign(inflatedOv.root.fragment, { spanU: 16 * 1_000_000 });
+  Object.assign(inflatedOv.root.bounds, {
+    maxU: inflatedOv.root.fragment.u + 16 * 1_000_000,
+  });
+  expect(() => drain(verifyWorkerDelivery(inflatedOv, tinyGraph, {}, tinyMeta))).toThrow(
+    /Invalid graph root/,
+  );
+  const extremeStep = groundTileStep(16_000_000, 16_000_000);
+  expect(
+    Math.ceil(16_000_000 / extremeStep.stepU) * Math.ceil(16_000_000 / extremeStep.stepV),
+  ).toBeLessThanOrEqual(4096);
+
+  // 10. Complete delivery rejects unary non-primary chains and out-of-subtree peaks.
+  const { overview: threeOverview, complete: threeComp, meta: threeMeta } = completeFor(threeGraph);
+  const unaryComp = structuredClone(threeComp);
+  const rootReg = unaryComp.model.regions[0]!;
+  const origA = unaryComp.model.regions[1]!;
+  const origB = unaryComp.model.regions[2]!;
+  const bogusGroup = {
+    ...origA,
+    kind: 'group' as const,
+    fragmentIndex: 0,
+    fragment: rootReg.fragment,
+    id: rootReg.id,
+    parent: 0,
+    end: 4,
+    children: [2],
+    rows: [],
+  };
+  const shiftedA = { ...origA, parent: 1, end: 4, children: [3] };
+  const shiftedB = { ...origB, parent: 2, end: 4 };
+  Object.assign(unaryComp.model, {
+    regions: [rootReg, bogusGroup, shiftedA, shiftedB],
+  });
+  Object.assign(rootReg, { end: 4, children: [1] });
+  unaryComp.model.regionByFragment[origA.fragmentIndex] = 2;
+  unaryComp.model.regionByFragment[origB.fragmentIndex] = 3;
+  expect(() =>
+    drain(verifyWorkerDelivery(unaryComp, threeGraph, {}, threeMeta, threeOverview)),
+  ).toThrow(/Invalid summary hierarchy/);
+
+  const foreignPeak = structuredClone(complete);
+  const childReg = foreignPeak.model.regions.find((r) => r.id === 'child' && r.peak !== null)!;
+  const foreignRank = foreignPeak.model.regions[0]!.rows[0] ?? 0;
+  Object.assign(childReg.peak!, { rank: foreignRank });
+  expect(() => drain(verifyWorkerDelivery(foreignPeak, graph, {}, meta, overview))).toThrow(
+    /Invalid graph peak address/,
+  );
+
+  // 11. resolveVisibleFocus rejects mutated cyclic parentId chains without hanging.
+  const cycScene = packScene(layoutGraph(threeGraph).scene);
+  const cycIndex = buildTargetIndex(cycScene);
+  Object.assign(cycScene.containers[1]!, { parentId: 'b' });
+  expect(() =>
+    resolveVisibleFocus(
+      cycIndex,
+      {
+        slots: [],
+        unsupported: false,
+        visible: () => false,
+        parent: () => -2,
+      },
+      'n0',
+    ),
+  ).toThrow(/Cyclic container parent chain/);
+
+  // 12. RuntimeHighlights guards against reentrant dispose() inside snapshot getters so no zombie GPU chunks leak.
+  const liveChunks = new Set<string>();
+  const hScene = packScene(layoutGraph(tinyGraph).scene);
+  const hIndex = buildTargetIndex(hScene);
+  const hWorld = compileWorldPack(Prisms);
+  const hTarget = targetFor(hIndex, 'n0')!;
+  const hFake = createHighlights(
+    {
+      setChunk(id, chunk) {
+        if (chunk === null) {
+          liveChunks.delete(id);
+        } else {
+          liveChunks.add(id);
+        }
+      },
+      setOverlay() {},
+    },
+    hScene,
+    hWorld,
+    'reentrant-h',
+    { footprint: false, ports: false, origin: false },
+    false,
+  );
+  const origAttrs = hScene.nodes[0]!.attributes;
+  Object.defineProperty(hScene.nodes[0]!, 'attributes', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      hFake.dispose();
+      return origAttrs;
+    },
+  });
+  hFake.sync([
+    {
+      ...hTarget,
+      roles: ['selected'],
+    } as never,
+  ]);
+  expect(liveChunks.size).toBe(0);
 });

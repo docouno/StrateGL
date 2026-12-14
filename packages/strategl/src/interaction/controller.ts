@@ -147,8 +147,6 @@ type SnapshotPickResult = Extract<PickResult, { storage: 'snapshot' }>;
 
 export interface BaseController {
   readonly snapshot: SceneSnapshot | null;
-  /** Active progressive graph installation, or null for an explicit scene or pyramid. */
-  readonly installation: GraphInstallation | null;
   readonly selection: readonly string[];
   readonly hoveredId: string | null;
   readonly focusedId: string | null;
@@ -162,15 +160,13 @@ export interface BaseController {
   clearSelection(source?: InteractionSource): void;
   setHover(id: string | null, source?: InteractionSource): void;
   setFocus(id: string | null, source?: InteractionSource): void;
-  sync(state: ControlledInteractionState): void;
+  sync(state: Omit<ControlledInteractionState, 'installation'>): void;
   setScene(snapshot: SceneSnapshot): void;
   subscribe(this: void, listener: () => void): () => void;
 }
 
 export interface InteractionController {
   readonly snapshot: SceneSnapshot;
-  /** Active progressive graph installation, or null for an explicit scene. */
-  readonly installation: GraphInstallation | null;
   readonly selection: readonly string[];
   readonly hoveredId: string | null;
   readonly focusedId: string | null;
@@ -186,12 +182,15 @@ export interface InteractionController {
   clearSelection(source?: InteractionSource): void;
   setHover(id: string | null, source?: InteractionSource): void;
   setFocus(id: string | null, source?: InteractionSource): void;
-  sync(state: ControlledInteractionState): void;
+  sync(state: Omit<ControlledInteractionState, 'installation'>): void;
   setScene(snapshot: SceneSnapshot): void;
   subscribe(this: void, listener: () => void): () => void;
 }
 
 export interface ActiveController extends BaseController {
+  /** Active progressive graph installation, or null for an explicit scene or pyramid. */
+  readonly installation: GraphInstallation | null;
+  sync(state: ControlledInteractionState): void;
   applyHoverHit(hit: PickResult, source?: InteractionSource): void;
   applyClickHit(hit: PickResult, mode?: SelectionMode, source?: InteractionSource): void;
 }
@@ -601,7 +600,8 @@ export function createInteractionControllerWithLifetime(
   let restoreId: string | null = null;
   let intent = { id: null as string | null, revision: 0 };
   let prepared: PreparedInteraction | undefined;
-  let preparedState: 'none' | 'noop' | 'active' = 'none';
+  let preparedOwner = -1;
+  let preparedRevision = -1;
   // A controlled host can retain a hidden ID. Only a fresh hit can revive its stale overlay.
   let displayedHover = hoveredId;
   if (!selectionControlled) {
@@ -1144,8 +1144,14 @@ export function createInteractionControllerWithLifetime(
     setScene(nextIndex, onCommit) {
       if (nextIndex.snapshot === index.snapshot) {
         assertAttached(index);
+        const committed = generation;
         onCommit?.();
-        drain();
+        if (isCurrent(committed)) {
+          if (onCommit && overlayListeners.size) {
+            highlightChanges = null;
+          }
+          drain();
+        }
         return;
       }
 
@@ -1164,15 +1170,17 @@ export function createInteractionControllerWithLifetime(
         const nextFocus = knownId(nextIndex, focusedId);
 
         if (commit(nextIndex, nextSelection, nextHover, nextFocus)) {
-          generation++;
+          const committed = ++generation;
           prepared = undefined;
-          preparedState = 'none';
+          preparedOwner = -1;
           restoreId = null;
           intent = { id: null, revision: intent.revision + 1 };
           pendingHoverProposal = undefined;
           onCommit?.();
-          notify();
-          drain();
+          if (isCurrent(committed)) {
+            notify();
+            drain();
+          }
           return;
         }
         if (!isCurrent(owner)) {
@@ -1202,7 +1210,7 @@ export function createInteractionControllerWithLifetime(
     },
     discard() {
       prepared = undefined;
-      preparedState = 'none';
+      preparedOwner = -1;
       staged = undefined;
     },
     reset(wait, restoreHover = !wait) {
@@ -1220,14 +1228,15 @@ export function createInteractionControllerWithLifetime(
     },
     prepare(view, hit) {
       prepared = undefined;
-      preparedState = 'none';
+      preparedOwner = -1;
+      const owner = generation;
+      const before = readRevision();
       if (!staged && view === index.view && hit === undefined) {
-        preparedState = 'noop';
+        preparedOwner = owner;
+        preparedRevision = before;
         return null;
       }
 
-      const owner = generation;
-      const before = readRevision();
       const next = staged?.index ?? index;
       const currentHover = staged ? staged.hover : hoveredId;
       const currentDisplay = staged ? staged.displayedHover : displayedHover;
@@ -1286,16 +1295,12 @@ export function createInteractionControllerWithLifetime(
         hit,
         patch,
       };
-      preparedState = 'active';
+      preparedOwner = owner;
+      preparedRevision = before;
       return patch?.changes ?? null;
     },
     isPrepared() {
-      return (
-        preparedState === 'noop' ||
-        (preparedState === 'active' &&
-          prepared !== undefined &&
-          isCurrent(prepared.owner, prepared.revision))
-      );
+      return preparedOwner >= 0 && isCurrent(preparedOwner, preparedRevision);
     },
     commit() {
       const frame = prepared;
@@ -1307,7 +1312,7 @@ export function createInteractionControllerWithLifetime(
         return;
       }
       prepared = undefined;
-      preparedState = 'none';
+      preparedOwner = -1;
       const previousFocus = focusedTarget;
       const previousFocusId = focusedId;
       const next = staged?.index ?? index;

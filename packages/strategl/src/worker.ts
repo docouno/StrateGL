@@ -7,8 +7,32 @@ export type {
   WorkerLike,
   WorkerMessageEvent,
 } from './progressive/source.js';
-export type * from './layout/model.js';
-export type * from './layout/snapshot.js';
+export type {
+  Attributes,
+  ChannelMapping,
+  Container,
+  Edge,
+  EdgeEnd,
+  Footprint,
+  Landmark,
+  LayoutGraph,
+  LayoutOptions,
+  Node,
+  Point,
+  Port,
+  Scalar,
+  SpatialFragment,
+} from './layout/model.js';
+export type {
+  Bounds,
+  Chunk,
+  PackedAttributes,
+  PackedEdge,
+  PackedFragment,
+  PackedLandmark,
+  PackedNode,
+  SceneSnapshot,
+} from './layout/snapshot.js';
 export type {
   ObjectColumns,
   GroundColumns,

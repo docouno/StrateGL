@@ -180,6 +180,7 @@ function presentedInfo(
   let level = 1;
   for (let ancestor = parent; ancestor >= 0; ancestor = view.parent(ancestor)) {
     level++;
+    check(level <= index.containerCount + 1, 'Cyclic container parent chain');
   }
   let lastChunk = -1;
   for (let i = 0; i < view.slots.length; i++) {
@@ -850,6 +851,7 @@ function buildFocusPreorder(
     subtreeEnds[closed] = written;
     subtreeHasEntities[closed] = writtenEntities > openEntityStarts[i]! ? 1 : 0;
   }
+  check(written === count, 'Cyclic container parent chain');
 
   return {
     tables: {

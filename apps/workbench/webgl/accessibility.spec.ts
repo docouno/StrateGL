@@ -1127,9 +1127,6 @@ test('adapts focus metadata lookup across large/small scenes and handles reentra
       }
     });
     const proxyController: InteractionController = {
-      get installation() {
-        return backing.installation;
-      },
       get snapshot() {
         return backing.snapshot;
       },

@@ -144,6 +144,7 @@ it('uploads multi-material detail volume chunks through the precomputed-bounds f
         },
       ),
     );
+    expect(validateSpy).toHaveBeenCalled();
     validateSpy.mockClear();
     const lazy = binding.lod.lazy!;
     for (let part = 0; part < delivery.model.regions.length; part++) {

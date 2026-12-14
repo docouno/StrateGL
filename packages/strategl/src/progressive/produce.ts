@@ -30,6 +30,10 @@ export interface OverviewDelivery {
   readonly root: SummaryRegion;
   readonly overviewIndex: OverviewIndex;
   readonly peak: PackedNode | PackedLandmark | null;
+}
+
+/** Internal transport envelope carrying overview coverage proof prior to stripping. */
+export interface VerifiedOverviewDelivery extends OverviewDelivery {
   /** Ranks grouped by center cell, independent of slot order. */
   readonly members: Uint32Array<ArrayBuffer>;
   /** Detects accidental changes to planned coverage and cell membership. */
@@ -45,9 +49,10 @@ export interface CompleteDelivery {
 }
 
 export type GraphDelivery = OverviewDelivery | CompleteDelivery;
+export type VerifiedGraphDelivery = VerifiedOverviewDelivery | CompleteDelivery;
 
 /** Worker-produced delivery prior to main-thread source attachment (omits input strings & edges). */
-export interface ColumnarOverview extends Omit<OverviewDelivery, 'peak'> {
+export interface ColumnarOverview extends Omit<VerifiedOverviewDelivery, 'peak'> {
   readonly peak: null;
 }
 

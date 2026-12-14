@@ -118,6 +118,68 @@ export function indexPortSteps(
   return portNameSteps(ports, owner, budget, (p, id) => checkPort(p, u, v, owner, height, id));
 }
 
+export function* validatePortSteps(
+  ports: readonly Port[] | undefined,
+  u: number,
+  v: number,
+  owner: string,
+  budget?: ReadBudget,
+  maxZ?: number,
+  envelopeZ?: number,
+): Generator<void> {
+  if (ports === undefined) {
+    return;
+  }
+  const name = `ports of ${owner}`;
+  const count = tableSize(ports, name);
+  let seen: Set<string> | undefined;
+  let firstId: string | undefined;
+  for (let i = 0; i < count; i++) {
+    if (budget?.spent()) {
+      yield;
+    }
+    const port = readRow(ports, i, name);
+    const id = port.id;
+    checkId(id, `port.id of ${owner}`);
+    if (i === 0) {
+      firstId = id;
+    } else if (i === 1) {
+      if (id === firstId) {
+        throw new Error(`Duplicate port ${owner}/${id}`);
+      }
+      if (count > 2) {
+        seen = new Set([firstId!, id]);
+      }
+    } else {
+      if (seen!.has(id)) {
+        throw new Error(`Duplicate port ${owner}/${id}`);
+      }
+      seen!.add(id);
+    }
+    const { side, u: pu, v: pv, z: pz } = port;
+    const onFace =
+      (side === 'uMin' && pu === 0) ||
+      (side === 'uMax' && pu === u) ||
+      (side === 'vMin' && pv === 0) ||
+      (side === 'vMax' && pv === v);
+    if (
+      !onFace ||
+      !Number.isFinite(pu) ||
+      !Number.isFinite(pv) ||
+      !Number.isFinite(pz) ||
+      !(pu >= 0 && pu <= u && pv >= 0 && pv <= v && pz >= 0 && fitsVolumeExtent(pz))
+    ) {
+      throw new Error(`Invalid coordinates or side of port ${owner}/${id}`);
+    }
+    if (
+      (maxZ !== undefined && pz > maxZ) ||
+      (envelopeZ !== undefined && Math.fround(pz) > envelopeZ)
+    ) {
+      throw new Error(`Port above heightEnvelope: ${owner}/${id}`);
+    }
+  }
+}
+
 export function* portNameSteps(
   ports: readonly Port[] | undefined,
   owner: string,

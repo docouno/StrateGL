@@ -1,5 +1,14 @@
 export type * from './layout/model.js';
-export type * from './layout/snapshot.js';
+export type {
+  Bounds,
+  Chunk,
+  PackedAttributes,
+  PackedEdge,
+  PackedFragment,
+  PackedLandmark,
+  PackedNode,
+  SceneSnapshot,
+} from './layout/snapshot.js';
 export type {
   ObjectColumns,
   GroundColumns,

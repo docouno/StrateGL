@@ -94,15 +94,6 @@ const typedArrayByteLengthGetter = /* @__PURE__ */ (() =>
 
 const NativeDataView = DataView;
 
-const dataViewBufferGetter = /* @__PURE__ */ (() =>
-  intrinsicGetter<DataView, ArrayBuffer>(DataView.prototype, 'buffer')!)();
-
-const dataViewByteOffsetGetter = /* @__PURE__ */ (() =>
-  intrinsicGetter<DataView, number>(DataView.prototype, 'byteOffset')!)();
-
-const dataViewByteLengthGetter = /* @__PURE__ */ (() =>
-  intrinsicGetter<DataView, number>(DataView.prototype, 'byteLength')!)();
-
 const arrayBufferByteLengthGetter = /* @__PURE__ */ (() =>
   intrinsicGetter<ArrayBuffer, number>(ArrayBuffer.prototype, 'byteLength')!)();
 
@@ -119,6 +110,10 @@ interface TypedArrayTagMap {
   Uint32Array: Uint32Array;
   Float32Array: Float32Array;
   Float64Array: Float64Array;
+}
+
+export function typedArrayTagName(value: unknown): string | undefined {
+  return typedArrayTag.call(value);
 }
 
 export function isTypedArray<Tag extends keyof TypedArrayTagMap>(
@@ -142,27 +137,6 @@ export function typedArrayByteOffset(value: ArrayBufferView): number {
 
 export function typedArrayByteLength(value: ArrayBufferView): number {
   return typedArrayByteLengthGetter.call(value);
-}
-
-export function isDataView(value: unknown): value is DataView {
-  try {
-    dataViewByteLengthGetter.call(value as DataView);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function dataViewBuffer(value: DataView): ArrayBuffer {
-  return dataViewBufferGetter.call(value);
-}
-
-export function dataViewByteOffset(value: DataView): number {
-  return dataViewByteOffsetGetter.call(value);
-}
-
-export function dataViewByteLength(value: DataView): number {
-  return dataViewByteLengthGetter.call(value);
 }
 
 export function isTypedArrayWithLength<Tag extends keyof TypedArrayTagMap>(

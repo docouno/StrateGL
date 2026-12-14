@@ -66,6 +66,6 @@ StrateGL builds private numeric columns and transfers their backing buffers once
 | `onComplete(result)` | The snapshot, spatial index, summary tree and overview index passed validation. |
 | `onError(reason)` | The run failed. No further results will arrive. |
 
-Before `onOverview`, the receiver validates the delivery structure, root bounds, peak identity, `members` bijectivity, `coverageChecksum` against the expanded cell runs, and `OverviewIndex`. This lightweight check catches transport corruption without repeating layout on the main thread. Use a trusted worker, since a producer controls both the data and checksum.
+Before `onOverview`, the receiver validates the delivery structure, root bounds, peak identity, wire `members` bijectivity, `coverageChecksum` against the expanded cell runs, and `OverviewIndex`, then strips the internal `members` array and `coverageChecksum` before invoking `onOverview`. This lightweight check catches transport corruption without repeating layout on the main thread or retaining the member table during Stage 2. Use a trusted worker, since a producer controls both the data and checksum.
 
 These callbacks report computational progress. Frame submission and display occur separately in a mounted engine. Calling `dispose()` or aborting the signal closes the active channel and cancels outstanding tasks without a terminal callback. Repeated disposal is safe.

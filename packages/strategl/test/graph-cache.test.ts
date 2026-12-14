@@ -457,4 +457,63 @@ it('reads untrusted cache snapshot and input getters once during capture and fin
       /Invalid summary cell ranks/,
     );
   }
+
+  // Shadowed TypedArray byteOffset/byteLength/Symbol.toStringTag and buf.slice cannot bypass buffer isolation or hashing.
+  const shadowedPayload = structuredClone(saved.payload);
+  const realBuf = shadowedPayload.snapshot.fragments.owners.buffer;
+  Object.defineProperty(realBuf, 'slice', {
+    configurable: true,
+    value: () => realBuf,
+  });
+  Object.defineProperty(shadowedPayload.snapshot.fragments.owners, 'byteOffset', {
+    configurable: true,
+    value: 999_999,
+  });
+  Object.defineProperty(shadowedPayload.snapshot.fragments.owners, 'byteLength', {
+    configurable: true,
+    value: 0,
+  });
+  Object.defineProperty(shadowedPayload.snapshot.fragments.owners, Symbol.toStringTag, {
+    configurable: true,
+    value: 'Float64Array',
+  });
+  const capturedShadow = captureSnapshot(
+    { ...saved, payload: shadowedPayload } as unknown as GraphSnapshot,
+    version,
+  );
+  expect(typeof capturedShadow).not.toBe('string');
+  if (typeof capturedShadow !== 'string') {
+    // Mutating the host's original buffer after captureSnapshot must not affect the isolated copy.
+    shadowedPayload.snapshot.fragments.owners.fill(99);
+    const mat = await materializeSnapshot(capturedShadow, signal);
+    await expect(verifySnapshot(mat, source, Prisms, signal)).resolves.toBeUndefined();
+  }
+
+  // DataView in attributes is rejected as unsupported, and oversized rawRows/rawRegions/rawRegionRows/rawChildren are capped before allocation.
+  const dataViewInput = {
+    ...input,
+    nodes: [
+      {
+        ...input.nodes[0]!,
+        attributes: { dv: new DataView(new ArrayBuffer(8)) as unknown as number },
+      },
+      ...input.nodes.slice(1),
+    ],
+  };
+  await expect(fingerprint({ ...source, input: dataViewInput }, Prisms, signal)).rejects.toThrow(
+    /Unsupported graph cache input/,
+  );
+
+  const hugeMeta = structuredClone(saved.payload);
+  Object.assign(hugeMeta.model, { regions: new Array(10_000_000) });
+  const hugeMetaCap = captureSnapshot(
+    { ...saved, payload: hugeMeta } as unknown as GraphSnapshot,
+    version,
+  );
+  expect(typeof hugeMetaCap).not.toBe('string');
+  if (typeof hugeMetaCap !== 'string') {
+    await expect(materializeSnapshot(hugeMetaCap, signal)).rejects.toThrow(
+      /Invalid summary regions/,
+    );
+  }
 });

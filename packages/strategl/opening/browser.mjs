@@ -34,7 +34,7 @@ function unpack(cell) {
   ];
 }
 
-function overviewMembers({ root, members }) {
+function overviewMembers(root, members) {
   // The pending slot order is independent of the order of the ranks.
   let start = 0;
   const groups = root.cells.map(({ u, v, count }) => {
@@ -76,9 +76,15 @@ async function rootData(root, members) {
 export async function inspect() {
   const { overview, complete } = globalThis.opening.deliveries;
   if (!complete) {
+    if ('members' in overview || 'coverageChecksum' in overview) {
+      throw new Error('Overview delivery exposed internal verification fields');
+    }
     return {
       primaries: await globalThis.opening.log.primariesPromise,
-      root: await rootData(overview.root, overviewMembers(overview)),
+      root: await rootData(
+        overview.root,
+        overviewMembers(overview.root, globalThis.opening.overviewMembers),
+      ),
     };
   }
   const { model, snapshot } = complete;

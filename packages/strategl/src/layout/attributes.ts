@@ -52,6 +52,27 @@ export function checkScalar(key: string, value: Scalar): void {
   }
 }
 
+export function* validateAttributeSteps(
+  input: Attributes | PackedAttributes,
+  metadata: boolean,
+  budget?: ReadBudget,
+): Generator<void> {
+  if (Object.prototype.toString.call(input) !== '[object Object]') {
+    throw new Error(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
+  }
+  for (const key of Object.keys(input)) {
+    if (budget?.spent()) {
+      yield;
+    }
+    const value = input[key]!;
+    if (metadata) {
+      checkScalar(key, value);
+    } else {
+      checkAttribute(key, value);
+    }
+  }
+}
+
 export function* copyAttributeSteps(
   input: Attributes | PackedAttributes,
   metadata: boolean,

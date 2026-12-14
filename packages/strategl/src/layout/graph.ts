@@ -154,7 +154,7 @@ function* preorder(
 
 export interface PreparedGraph {
   order: Group[];
-  owners: Group[];
+  owners: Uint32Array;
   containers: Container[];
   spanU: Uint32Array;
   spanV: Uint32Array;
@@ -202,7 +202,7 @@ export function prepareGraph(graph: GraphInput): PreparedGraph {
   const n = graph.nodes.length + graph.landmarks.length;
   const spanU = new Uint32Array(n);
   const spanV = new Uint32Array(n);
-  const owners = new Array<Group>(n);
+  const owners = new Uint32Array(n);
   for (let rank = 0; rank < n; rank++) {
     const landmark = rank - graph.nodes.length;
     const input = landmark < 0 ? graph.nodes[rank]! : graph.landmarks[landmark]!;
@@ -218,7 +218,7 @@ export function prepareGraph(graph: GraphInput): PreparedGraph {
     spanU[rank] = footprint?.[0] ?? 1;
     spanV[rank] = footprint?.[1] ?? 1;
     owner.members.push(rank);
-    owners[rank] = owner;
+    owners[rank] = owner.containerIndex;
   }
   return {
     order: drain(preorder(groups.size, root)),
@@ -241,14 +241,11 @@ export interface ColumnarGraphShape {
 function assignOwnersBatch(
   groups: Group[],
   ownerIndices: Uint32Array,
-  owners: Group[],
   start: number,
   end: number,
 ): void {
   for (let rank = start; rank < end; rank++) {
-    const owner = groups[ownerIndices[rank]!]!;
-    owner.members.push(rank);
-    owners[rank] = owner;
+    groups[ownerIndices[rank]!]!.members.push(rank);
   }
 }
 
@@ -308,12 +305,17 @@ export function* prepareGraphFromColumns(
     }
   }
   const n = ownerIndices.length;
-  const owners = new Array<Group>(n);
   for (let start = 0; start < n; start += 16_384) {
     if (start > 0) {
       yield;
     }
-    assignOwnersBatch(groups, ownerIndices, owners, start, Math.min(n, start + 16_384));
+    assignOwnersBatch(groups, ownerIndices, start, Math.min(n, start + 16_384));
   }
-  return { order: yield* preorder(cCount, root, budget), owners, containers, spanU, spanV };
+  return {
+    order: yield* preorder(cCount, root, budget),
+    owners: ownerIndices,
+    containers,
+    spanU,
+    spanV,
+  };
 }

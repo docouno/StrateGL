@@ -80,8 +80,15 @@ export function validateCellScalars(
   );
 }
 
+export interface RunBounds {
+  readonly minU: number;
+  readonly minV: number;
+  readonly maxU: number;
+  readonly maxV: number;
+}
+
 /** Single source of truth for SummaryCell run validation, with optional slot/run visitor callbacks. */
-export function validateCellRuns(
+export function* validateCellRunsSteps(
   far: boolean,
   u: number,
   v: number,
@@ -97,7 +104,7 @@ export function validateCellRuns(
   mismatchMessage: string = valueMessage,
   onFarRun?: (ru: number, rv: number, rsu: number, rsv: number) => void,
   onNearSlot?: (slotU: number, rv: number, rsu: number, rsv: number, ordinal: number) => void,
-): void {
+): Generator<void, RunBounds> {
   check(
     Number.isSafeInteger(end) &&
       end >= start &&
@@ -111,7 +118,16 @@ export function validateCellRuns(
     rangeMessage,
   );
   let expanded = 0;
+  let work = 0;
+  let minU = Infinity;
+  let minV = Infinity;
+  let maxU = -Infinity;
+  let maxV = -Infinity;
   for (let r = start; r < end; r += RUN_STRIDE) {
+    if (work >= 4096) {
+      work = 0;
+      yield;
+    }
     const ru = runs[r]!;
     const rv = runs[r + 1]!;
     const rsu = runs[r + 2]!;
@@ -151,18 +167,39 @@ export function validateCellRuns(
             copies <= count - expanded),
       valueMessage,
     );
+    if (ru < minU) {
+      minU = ru;
+    }
+    if (rv < minV) {
+      minV = rv;
+    }
+    if (runEndU > maxU) {
+      maxU = runEndU;
+    }
+    if (runEndV > maxV) {
+      maxV = runEndV;
+    }
     if (far) {
       onFarRun?.(ru, rv, rsu, rsv);
+      work++;
     } else if (onNearSlot) {
       for (let c = 0; c < copies; c++) {
+        if (work >= 4096) {
+          work = 0;
+          yield;
+        }
         onNearSlot(ru + c * step, rv, rsu, rsv, expanded + c);
+        work++;
       }
+    } else {
+      work++;
     }
     expanded += copies;
   }
   if (!far) {
     check(expanded === count, mismatchMessage);
   }
+  return { minU, minV, maxU, maxV };
 }
 
 /** Cloning thousands of tiny buffers dominates the first delivery. Transfer
@@ -316,7 +353,7 @@ export function* decodeCells(table: CellTable, maxCells?: number): Generator<voi
       view = cells[owner]!.runs;
       check(!far || (blockCount === 0) === (view.length === 0), 'Mismatched summary run support');
     } else {
-      validateCellRuns(
+      yield* validateCellRunsSteps(
         far,
         u,
         v,

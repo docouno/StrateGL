@@ -856,6 +856,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     let stagedHighlights = false;
+    let committedFrame = false;
     let preparedLod = replacement ? undefined : lodFrame;
     const stillCurrent = () =>
       !disposed &&
@@ -957,6 +958,21 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         detail = chooseDetail(directDetail, visible, pitch);
       }
+      const frameMode = camera.mode;
+      const frameCenterU = camera.centerU;
+      const frameCenterV = camera.centerV;
+      const frameZoom = camera.zoom;
+      const frameWidthCss = camera.widthCss;
+      const frameHeightCss = camera.heightCss;
+      const frameShape = shapeRevision;
+      const frameViewIntact = () =>
+        camera.mode === frameMode &&
+        camera.centerU === frameCenterU &&
+        camera.centerV === frameCenterV &&
+        camera.zoom === frameZoom &&
+        camera.widthCss === frameWidthCss &&
+        camera.heightCss === frameHeightCss &&
+        shapeRevision === frameShape;
       const compositionChanged = regions?.targets !== candidate?.targets;
       const changed =
         compositionChanged ||
@@ -981,8 +997,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         changed || input!.hoverPending
           ? input!.prepareHover(camera, detail, recheckHover)
           : undefined;
-      if (!frameReady()) {
+      if (!frameReady() || !frameViewIntact()) {
         continuous = false;
+        if (frameReady()) {
+          invalidate();
+        }
         return;
       }
       const updates = presentation!.prepare(candidate?.targets, hover);
@@ -996,8 +1015,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (updates) {
         stagedHighlights = true;
         overlay!.apply(updates);
-        if (!frameReady()) {
+        if (!frameReady() || !frameViewIntact()) {
           continuous = false;
+          if (frameReady()) {
+            invalidate();
+          }
           return;
         }
       }
@@ -1007,8 +1029,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         renderer.batchSceneChunks(() => {
           rows = preparedLod!.append(candidate!, drawIds);
         }, true);
-        if (rows === null || !frameReady()) {
+        if (rows === null || !frameReady() || !frameViewIntact()) {
           continuous = false;
+          if (frameReady()) {
+            invalidate();
+          }
           return;
         }
         expected = rows;
@@ -1020,7 +1045,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         drawIds.length = draws;
       }
-      if (!presentation!.isPrepared()) {
+      if (!presentation!.isPrepared() || !frameViewIntact()) {
         presentation!.discard();
         continuous = false;
         if (frameReady()) {
@@ -1034,9 +1059,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         !frameReady() ||
         !renderer.draw(submission, blend) ||
         !frameReady() ||
-        !presentation!.isPrepared()
+        !presentation!.isPrepared() ||
+        !frameViewIntact()
       ) {
-        if (stillCurrent() && !presentation!.isPrepared()) {
+        if (stillCurrent() && (!presentation!.isPrepared() || !frameViewIntact())) {
           presentation!.discard();
           invalidate();
         }
@@ -1101,6 +1127,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       pressed = undefined;
       directDetail = detail;
       presentation!.commit();
+      committedFrame = true;
       if (replacement) {
         graphHost.markPublished(owner!, replacement.result);
         renderer.batchSceneChunks(() => {
@@ -1174,7 +1201,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         throw error;
       }
     } finally {
-      if (replacement && replacement === graphHost.pending) {
+      if (
+        !committedFrame &&
+        (stillCurrent() || (replacement && replacement === graphHost.pending))
+      ) {
         presentation?.discard();
       }
       // The fit belongs to the candidate until its first successful draw.
@@ -1505,7 +1535,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             if (current()) {
               highlights = nextHighlights;
               nextHighlights.setDebug(debug);
-              nextHighlights.sync(controller!.getHighlights());
             }
           });
         } catch (error) {
@@ -1597,7 +1626,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           }
         }
       }
-      if (notifyGraphRevoked && detachedGraph && !disposed && id === lifetime) {
+      if (
+        notifyGraphRevoked &&
+        detachedGraph &&
+        !disposed &&
+        (id === lifetime || (!graphHost.active && scene === null && pyramid === null))
+      ) {
         graphHost.emitRevoked(detachedGraph.installation);
       }
     });
@@ -2098,18 +2132,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         return;
       }
-      const nextRev = ++generation;
       const prepared = prepareScene(
         current.snapshot,
         nextWorld,
-        'scene:' + nextRev,
+        'scene:' + (rev + 1),
         current.accents,
         current.lod ? { maxInstances: current.lod.budget } : undefined,
       );
       if (disposed || token !== lifetime || backendFailed()) {
         return;
       }
-      check(generation === nextRev, 'Scene changed during preparation');
+      check(generation === rev, 'Scene changed during preparation');
+      generation++;
       publishScene(current, prepared, true);
     },
     setViewMode(mode) {
@@ -2187,12 +2221,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     setPreviews(views) {
       const { token } = active();
       const currentSnapshot = scene?.snapshot;
+      const currentOpening = graphHost.opening;
       const next = copySpecimenPreviews(views);
       alive();
       if (
         token !== lifetime ||
+        backendFailed() ||
         (!scene && !graphHost.active) ||
-        scene?.snapshot !== currentSnapshot
+        scene?.snapshot !== currentSnapshot ||
+        graphHost.opening !== currentOpening
       ) {
         return;
       }
@@ -2213,9 +2250,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       mutate(() => {
         debug = next;
         highlights?.setDebug(next);
-        graphHost.setDebug(next);
-        previews!.setDebug(next);
-        invalidate();
+        if (!disposed && debug === next) {
+          graphHost.setDebug(next);
+          previews?.setDebug(next);
+          invalidate();
+        }
       });
     },
     getStats() {
