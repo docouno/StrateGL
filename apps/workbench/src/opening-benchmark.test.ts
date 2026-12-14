@@ -327,3 +327,34 @@ it('tracks the first real draw across missed display intervals by exact main fra
   );
   expect(measurePresentation(events, frames, false).status).toBe('unverified');
 });
+
+it('accepts Viz presentation while MainFrame.Draw is still logging DrawFrame, but rejects pre-submission display', () => {
+  const concurrent = [
+    event('open/start', 0),
+    ...frame(1, 220, 221.5),
+    ...frame(2, 235, 236.5),
+    event('open/end', 300),
+  ];
+  expect(measurePresentation(concurrent, frames, false)).toMatchObject({
+    frameId: 1,
+    durationMs: 221.5,
+    status: 'pass',
+  });
+  const tooEarly = [
+    event('open/start', 0),
+    ...frame(1, 220, 220.5),
+    ...frame(2, 235, 240),
+    event('open/end', 300),
+  ];
+  expect(measurePresentation(tooEarly, frames, false)).toMatchObject({
+    status: 'unverified',
+    reason: 'Error: Incomplete presentation interval.',
+  });
+  const preActiveSub = trace(243).map((e) =>
+    e.name === 'MainFrame.Draw' && e.ts === 221000 ? { ...e, ts: 219500, dur: 4000 } : e,
+  );
+  expect(measurePresentation(preActiveSub, frames, false)).toMatchObject({
+    status: 'unverified',
+    reason: 'Error: Incomplete presentation interval.',
+  });
+});

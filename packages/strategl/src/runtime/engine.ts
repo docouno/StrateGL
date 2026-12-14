@@ -1360,7 +1360,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
     }
     return (
-      generation === revision && lifetime === expectedLifetime && !disposed && !backendFailed()
+      generation === revision &&
+      lifetime === expectedLifetime &&
+      !disposed &&
+      (!switchingMode || !backendFailed())
     );
   }
 

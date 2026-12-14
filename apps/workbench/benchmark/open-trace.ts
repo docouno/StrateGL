@@ -181,10 +181,13 @@ export function measurePresentation(
         events.filter((e) => e.name === 'Display::FrameDisplayed' && e.ts === display),
         'display feedback',
       );
+      // Viz can present a submitted CompositorFrame before the renderer
+      // compositor thread finishes MainFrame.Draw and records DrawFrame.
       if (!(
         callback.ts >= start.ts &&
         contains(task, callback.ts) &&
-        display >= draw.ts &&
+        submission.ts >= active &&
+        display >= submission.ts &&
         display < end
       )) {
         throw new Error('Incomplete presentation interval.');
