@@ -1509,4 +1509,111 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   expect(() => visBinding.countVisible(visCam, [0], 0)).toThrow(
     new RangeError('Invalid or detached snapshot chunk'),
   );
+
+  // 12. Transient debug-page upload failure evicts cleanly and recovers on retry in both Direct and LOD modes.
+  for (const isLod of [false, true] as const) {
+    const dbgSnap = packScene(layout);
+    const dbgCtrl = createInteractionController({ snapshot: dbgSnap });
+    const dbgRegistered = new Set<string>();
+    let failDebugOnce = true;
+    const dbgHighlights = createHighlights(
+      {
+        setChunk(id: string, chunk: unknown) {
+          if (chunk === null) {
+            dbgRegistered.delete(id);
+            return;
+          }
+          if (failDebugOnce && id.endsWith(':1')) {
+            failDebugOnce = false;
+            throw new RangeError('Transient debug upload failure');
+          }
+          dbgRegistered.add(id);
+        },
+        setOverlay(id: string) {
+          expect(dbgRegistered.has(id)).toBe(true);
+        },
+      },
+      dbgSnap,
+      world,
+      isLod ? 'dbg-lod:' : 'dbg-dir:',
+      { footprint: true },
+      isLod,
+    );
+    dbgCtrl.select('a');
+    if (isLod) {
+      dbgHighlights.sync(dbgCtrl.getHighlights());
+      expect(() =>
+        dbgHighlights.appendLod(lodView, 'isometric', () => [], 'mandatory', [], 0),
+      ).toThrow('Transient debug upload failure');
+      expect(failDebugOnce).toBe(false);
+      expect(dbgRegistered.size).toBe(0);
+      const mandRecovered: string[] = [];
+      const dbgRecovered: string[] = [];
+      dbgHighlights.appendLod(lodView, 'isometric', () => [], 'mandatory', mandRecovered, 0);
+      dbgHighlights.appendLod(lodView, 'isometric', () => [], 'debug', dbgRecovered, 0);
+      expect(mandRecovered).toHaveLength(1);
+      expect(dbgRecovered).toHaveLength(1);
+    } else {
+      expect(() => dbgHighlights.sync(dbgCtrl.getHighlights())).toThrow(
+        'Transient debug upload failure',
+      );
+      expect(failDebugOnce).toBe(false);
+      expect(dbgRegistered.size).toBe(0);
+      dbgHighlights.sync(dbgCtrl.getHighlights());
+      const isoRecoveredDbg: string[] = [];
+      dbgHighlights.append(0, 'isometric', 'full', isoRecoveredDbg, 0);
+      expect(isoRecoveredDbg).toHaveLength(2);
+    }
+    dbgHighlights.dispose();
+    expect(dbgRegistered.size).toBe(0);
+  }
+
+  // 13. assertAttached rejects detached ground geometry buffers on controller.setScene(sameSnap),
+  // and prepareScene uses validated.chunkBounds instead of re-reading chunk.bounds in orderedPlanChunks.
+  const groundCtrlSnap = packScene(layout);
+  const groundCtrl = createInteractionController({ snapshot: groundCtrlSnap });
+  const groundBuf = groundCtrlSnap.chunks[0]!.ground.fragmentIndex.buffer;
+  structuredClone(groundBuf, { transfer: [groundBuf] });
+  expect(() => groundCtrl.setScene(groundCtrlSnap)).toThrow(
+    new RangeError('Interaction snapshot has detached geometry'),
+  );
+
+  const wideLayout = layoutGraph({
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 120 }, (_, i) => ({
+      id: `n${i}`,
+      containerId: 'root',
+      attributes: {},
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  const planOrderSnap = packScene(wideLayout);
+  const poChunk0 = planOrderSnap.chunks[0]!;
+  // Swap two rows in chunk 0 so orderedPlanChunks enters the unordered sweep path.
+  const swapRow01 = (arr: Uint32Array | Float32Array | Float64Array) => {
+    const t = arr[0]!;
+    arr[0] = arr[1]!;
+    arr[1] = t;
+  };
+  swapRow01(poChunk0.nodes.entityIndex);
+  swapRow01(poChunk0.nodes.fragmentIndex);
+  swapRow01(poChunk0.nodes.u);
+  swapRow01(poChunk0.nodes.v);
+  swapRow01(poChunk0.nodes.baseZ);
+  swapRow01(poChunk0.nodes.heightEnvelope);
+  swapRow01(poChunk0.nodes.spanU);
+  swapRow01(poChunk0.nodes.spanV);
+  const poChunk1 = planOrderSnap.chunks[1]!;
+  const origPoBounds = poChunk1.bounds;
+  let poBoundsReads = 0;
+  Object.defineProperty(poChunk1, 'bounds', {
+    get() {
+      poBoundsReads++;
+      return origPoBounds;
+    },
+  });
+  prepareScene(planOrderSnap, world, 'plan-order-captured-bounds');
+  // validateSceneSnapshot reads chunk1.bounds once; prepareInstances reads it once; orderedPlanChunks reads it 0 times.
+  expect(poBoundsReads).toBe(2);
 });

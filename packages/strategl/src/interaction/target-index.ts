@@ -1,4 +1,4 @@
-import { check, isBufferAttached, isPlainObject } from '../guards.js';
+import { assertBuffersAttached, check, isBufferAttached, isPlainObject } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
@@ -197,6 +197,7 @@ export function assertAttached(index: TargetIndex): void {
   for (let ci = 0; ci < index.chunkOriginBuffers.length; ci++) {
     assertChunkAttached(index, ci);
   }
+  assertBuffersAttached(index.checkedBuffers, 'Interaction snapshot has detached geometry');
 }
 
 export function requireTarget(index: TargetIndex, id: string): void {

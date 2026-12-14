@@ -225,17 +225,6 @@ export function createHighlights(
     pieces.length = 0;
   }
 
-  function prunePieces(pieces: Piece[], page: Page): void {
-    let writeIndex = 0;
-    for (let i = 0; i < pieces.length; i++) {
-      const piece = pieces[i]!;
-      if (piece.page !== page) {
-        pieces[writeIndex++] = piece;
-      }
-    }
-    pieces.length = writeIndex;
-  }
-
   function hasPage(pieces: readonly Piece[], page: Page): boolean {
     for (let i = 0; i < pieces.length; i++) {
       if (pieces[i]!.page === page) {
@@ -255,40 +244,9 @@ export function createHighlights(
   }
 
   function rollbackFailedPage(page: Page, unregister: boolean): void {
-    const isContour = page.layer !== 'debugOutline' && page.layer !== 'debugContact';
     for (const [id, entry] of entries) {
-      if (isContour) {
-        if (!hasPage(entry.contours, page)) {
-          continue;
-        }
-        if (lod && entry.target.kind === 'container') {
-          for (let i = 0; i < entry.contours.length; i++) {
-            const piece = entry.contours[i]!;
-            if (piece.page === page) {
-              page.slots.delete(piece.row);
-              dirty.add(page);
-            }
-          }
-          prunePieces(entry.contours, page);
-          if (entry.ground) {
-            for (const [chunk, pageId] of entry.ground) {
-              if (pageId === page.id) {
-                entry.ground.delete(chunk);
-              }
-            }
-          }
-        } else {
-          evictEntry(id, entry);
-        }
-      } else if (hasPage(entry.decorations, page)) {
-        for (let i = 0; i < entry.decorations.length; i++) {
-          const piece = entry.decorations[i]!;
-          if (piece.page === page) {
-            page.slots.delete(piece.row);
-            dirty.add(page);
-          }
-        }
-        prunePieces(entry.decorations, page);
+      if (hasPage(entry.contours, page) || hasPage(entry.decorations, page)) {
+        evictEntry(id, entry);
       }
     }
     if (unregister) {
@@ -616,11 +574,7 @@ export function createHighlights(
       return existing;
     }
     if (existing) {
-      remove(existing.contours);
-      remove(existing.decorations);
-      existing.isoShapes.clear();
-      existing.ground?.clear();
-      entries.delete(target.id);
+      evictEntry(target.id, existing);
     }
     const entry: Entry = { target, contours: [], decorations: [], isoShapes: new Map() };
     entries.set(target.id, entry);
@@ -662,10 +616,7 @@ export function createHighlights(
       }
     } catch (error) {
       if (!disposed && entries.get(target.id) === entry) {
-        remove(entry.contours);
-        remove(entry.decorations);
-        entry.isoShapes.clear();
-        entries.delete(target.id);
+        evictEntry(target.id, entry);
       }
       throw error;
     }
@@ -686,13 +637,11 @@ export function createHighlights(
 
   function drop(id: string): void {
     targets?.delete(id);
-    forgetEstimate(id);
     const entry = entries.get(id);
     if (entry) {
-      remove(entry.contours);
-      remove(entry.decorations);
-      entry.isoShapes.clear();
-      entries.delete(id);
+      evictEntry(id, entry);
+    } else {
+      forgetEstimate(id);
     }
   }
 

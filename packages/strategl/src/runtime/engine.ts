@@ -876,7 +876,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function publishScene(previous: SceneBinding, next: SceneBinding, changingPack: boolean): void {
+  function publishScene(
+    previous: SceneBinding,
+    next: SceneBinding,
+    changingPack: boolean,
+    expectedPatch: number,
+  ): void {
     const namespace = 'highlight:' + generation;
     const { backend: renderer } = active();
     const nextHighlights = createHighlights(
@@ -891,6 +896,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     check(scene === previous, 'Scene changed during preparation');
     const replacingSnapshot = previous.snapshot !== next.snapshot;
     const replacingRegions = !!previous.lod !== !!next.lod;
+    check(
+      replacingSnapshot || patchGeneration === expectedPatch,
+      'Scene changed during preparation',
+    );
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     // Re-verify buffer attachment and isometric fit bounds before mutating engine state or GPU.
     const nextTargetIndex = replacingSnapshot ? next.targetIndex : undefined;
@@ -1114,11 +1123,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
+      const expectedPatch = patchGeneration;
       const prepared = prepareScene(next, current.world, 'scene:' + ++generation, {
         ...(parsed ? { parsed } : {}),
         collectTargets: next !== current.snapshot,
       });
-      publishScene(current, prepared, false);
+      publishScene(current, prepared, false, expectedPatch);
     },
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();
@@ -1168,6 +1178,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const world = compileWorldPack(pack);
       active();
       check(scene === current, 'Scene changed during preparation');
+      const expectedPatch = patchGeneration;
       publishScene(
         current,
         prepareScene(current.snapshot, world, 'scene:' + ++generation, {
@@ -1179,6 +1190,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           ...(current.routing ? { prebuiltRouting: current.routing } : {}),
         }),
         true,
+        expectedPatch,
       );
     },
     setViewMode(mode) {

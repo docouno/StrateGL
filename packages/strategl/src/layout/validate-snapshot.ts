@@ -70,6 +70,7 @@ export interface ValidatedTargetData {
   readonly chunkOriginBuffers: readonly ArrayBuffer[];
   readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
   readonly chunkLandmarkBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
+  readonly checkedBuffers: readonly ArrayBuffer[];
   readonly fragmentEntityCounts: Uint32Array;
   readonly fragmentMinChunk: Uint32Array;
   readonly fragmentMaxChunk: Uint32Array;
@@ -1047,6 +1048,7 @@ export function validateSceneSnapshot(
           chunkOriginBuffers,
           chunkNodeBuffers,
           chunkLandmarkBuffers,
+          checkedBuffers,
           fragmentEntityCounts: targets.fragmentEntityCounts,
           fragmentMinChunk: targets.fragmentMinChunk,
           fragmentMaxChunk: targets.fragmentMaxChunk,

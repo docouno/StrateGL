@@ -526,10 +526,10 @@ export function prepareScene(
       const first = kind === 'nodes' ? 0 : validated.chunkNodeCounts[chunk]!;
       return rows[chunk]![first + row]!.recipe.actualHeight;
     });
-  if (model) {
-    verifySnapshotBuffers(validated);
-  }
-  const conflicts = model ? undefined : orderedPlanChunks(snapshot, index);
+  verifySnapshotBuffers(validated);
+  const conflicts = model
+    ? undefined
+    : orderedPlanChunks(snapshot, index, undefined, validated.chunkBounds);
   const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];
   const prepareGround = createGroundBuilder(world);
