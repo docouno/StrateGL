@@ -13,7 +13,7 @@ import { ReadBudget, readPortSteps } from '../layout/validation.js';
 import type { ColumnarDelivery, GraphDelivery } from './produce.js';
 
 export const EMPTY_PORTS: readonly Port[] = Object.freeze([]);
-const EMPTY_ATTRS: Readonly<Record<string, never>> = Object.freeze({});
+export const EMPTY_ATTRS: Readonly<Record<string, never>> = Object.freeze({});
 
 export function isRank(index: number, size: number): boolean {
   return Number.isSafeInteger(index) && index >= 0 && index < size;

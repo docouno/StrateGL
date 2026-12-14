@@ -72,11 +72,22 @@ function reaches(pitch: number, threshold: number): boolean {
   return pitch >= threshold - 4 * Number.EPSILON * threshold;
 }
 
+export interface RuntimeSummaryRegion extends SummaryRegion {
+  /** True on frontier regions whose children/objects are not loaded in memory. */
+  readonly unloaded?: boolean;
+}
+
+export interface RuntimeSummaryTree extends SummaryTree {
+  readonly regions: readonly RuntimeSummaryRegion[];
+  /** True when terminals only supply Coarse pages (no Full detail pages). */
+  readonly coarseOnly?: boolean;
+}
+
 // Walk through technical parts only. A primary contributes its whole footprint,
 // even if only one corner intersects. A set of objects contributes one slot pitch.
 export function visibleExtent(
   index: TargetIndex,
-  regions: readonly SummaryRegion[],
+  regions: readonly RuntimeSummaryRegion[],
   root: number,
   camera: CameraView,
   retained?: Uint32Array,
@@ -294,7 +305,7 @@ export interface Selector {
   ): Selection;
 }
 
-export function createSelector(index: TargetIndex, model: SummaryTree): Selector {
+export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): Selector {
   const { root, regions } = model;
   const precomputed = index.storage === 'pyramid';
   const size = regions.length;

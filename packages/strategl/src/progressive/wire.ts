@@ -2,8 +2,11 @@ import {
   check,
   isAttachedArrayBuffer,
   isPlainObject,
+  isTypedArray,
   isTypedArrayWithLength,
   typedArrayBuffer,
+  typedArrayByteOffset,
+  typedArrayLength,
 } from '../guards.js';
 import {
   packGroundPool,
@@ -13,11 +16,13 @@ import {
   readObjectColumns,
   sectionColumnPool,
   type GroundColumns,
+  type MutableObjectColumns,
   type ObjectColumns,
 } from '../layout/columns.js';
 import type { LayoutGraph } from '../layout/model.js';
 import type { OverviewIndex } from '../layout/overview-index.js';
 import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
+import type { SpatialIndex } from '../layout/spatial-index.js';
 import { drain } from '../layout/steps.js';
 import type { SummaryCell, SummaryPeak, SummaryRegion, SummaryTree } from '../layout/summary.js';
 import { FAR_GRID_SIDE } from '../layout/summary-grid.js';
@@ -230,26 +235,113 @@ function* encodeWireChunksSteps(
   };
 }
 
+function cleanF64(
+  view: Float64Array,
+  start = 0,
+  end = typedArrayLength(view),
+): Float64Array<ArrayBuffer> {
+  return new Float64Array(
+    typedArrayBuffer(view),
+    typedArrayByteOffset(view) + start * 8,
+    end - start,
+  );
+}
+
+function cleanF32(
+  view: Float32Array,
+  start = 0,
+  end = typedArrayLength(view),
+): Float32Array<ArrayBuffer> {
+  return new Float32Array(
+    typedArrayBuffer(view),
+    typedArrayByteOffset(view) + start * 4,
+    end - start,
+  );
+}
+
+function cleanU32(
+  view: Uint32Array,
+  start = 0,
+  end = typedArrayLength(view),
+): Uint32Array<ArrayBuffer> {
+  return new Uint32Array(
+    typedArrayBuffer(view),
+    typedArrayByteOffset(view) + start * 4,
+    end - start,
+  );
+}
+
+function cleanI32(
+  view: Int32Array,
+  start = 0,
+  end = typedArrayLength(view),
+): Int32Array<ArrayBuffer> {
+  return new Int32Array(
+    typedArrayBuffer(view),
+    typedArrayByteOffset(view) + start * 4,
+    end - start,
+  );
+}
+
+function projectOverviewIndex(raw: OverviewIndex): OverviewIndex {
+  check(isPlainObject(raw), 'Invalid overview index sections');
+  const { dimensions, boxes, indices, levels, refs } = raw;
+  check(
+    !('chunkCount' in raw) &&
+      dimensions === 3 &&
+      isTypedArray(boxes, 'Float64Array') &&
+      isAttachedArrayBuffer(typedArrayBuffer(boxes)) &&
+      isTypedArray(indices, 'Uint32Array') &&
+      isAttachedArrayBuffer(typedArrayBuffer(indices)) &&
+      isTypedArray(levels, 'Uint32Array') &&
+      isAttachedArrayBuffer(typedArrayBuffer(levels)) &&
+      isTypedArray(refs, 'Uint32Array') &&
+      isAttachedArrayBuffer(typedArrayBuffer(refs)),
+    'Invalid overview index sections',
+  );
+  return {
+    dimensions: 3,
+    boxes: cleanF64(boxes),
+    indices: cleanU32(indices),
+    levels: cleanU32(levels),
+    refs: cleanU32(refs),
+  };
+}
+
+function projectSpatialIndex(raw: SpatialIndex): SpatialIndex {
+  check(isPlainObject(raw), 'Invalid spatial index');
+  const { schemaVersion, geometryRevision, chunkCount, fragmentCount, entityCount, buffer } = raw;
+  check(isAttachedArrayBuffer(buffer), 'Invalid spatial index');
+  return {
+    schemaVersion,
+    geometryRevision,
+    chunkCount,
+    fragmentCount,
+    entityCount,
+    buffer,
+  };
+}
+
 function sliceObjects(cols: ObjectColumns, start: number, end: number): ObjectColumns {
   return {
-    spanU: cols.spanU.subarray(start, end),
-    spanV: cols.spanV.subarray(start, end),
-    entityIndex: cols.entityIndex.subarray(start, end),
-    fragmentIndex: cols.fragmentIndex.subarray(start, end),
-    u: cols.u.subarray(start, end),
-    v: cols.v.subarray(start, end),
-    baseZ: cols.baseZ.subarray(start, end),
-    heightEnvelope: cols.heightEnvelope.subarray(start, end),
+    spanU: cleanF64(cols.spanU, start, end),
+    spanV: cleanF64(cols.spanV, start, end),
+    entityIndex: cleanU32(cols.entityIndex, start, end),
+    fragmentIndex: cleanU32(cols.fragmentIndex, start, end),
+    u: cleanF32(cols.u, start, end),
+    v: cleanF32(cols.v, start, end),
+    baseZ: cleanF32(cols.baseZ, start, end),
+    heightEnvelope: cleanF32(cols.heightEnvelope, start, end),
   };
 }
 
 function sliceGround(cols: GroundColumns, start: number, end: number): GroundColumns {
   return {
-    fragmentIndex: cols.fragmentIndex.subarray(start, end),
-    minU: cols.minU.subarray(start, end),
-    minV: cols.minV.subarray(start, end),
-    maxU: cols.maxU.subarray(start, end),
-    maxV: cols.maxV.subarray(start, end),
+    fragmentIndex: cleanU32(cols.fragmentIndex, start, end),
+    minU: cleanF32(cols.minU, start, end),
+    minV: cleanF32(cols.minV, start, end),
+    maxU: cleanF32(cols.maxU, start, end),
+    maxV: cleanF32(cols.maxV, start, end),
   };
 }
 
@@ -257,44 +349,54 @@ function* decodeWireChunks(wire: WireChunks): Generator<void, Chunk[]> {
   check(isPlainObject(wire), 'Invalid chunk table');
   const {
     count,
-    cellUV,
-    bounds,
-    origins,
-    nodeEnds,
-    landmarkEnds,
-    groundEnds,
-    nodes,
-    landmarks,
-    ground,
+    cellUV: rawCellUV,
+    bounds: rawBounds,
+    origins: rawOrigins,
+    nodeEnds: rawNodeEnds,
+    landmarkEnds: rawLandmarkEnds,
+    groundEnds: rawGroundEnds,
+    nodes: rawNodes,
+    landmarks: rawLandmarks,
+    ground: rawGround,
   } = wire;
+  const nodeCols = {} as MutableObjectColumns;
+  const landmarkCols = {} as MutableObjectColumns;
   check(
     Number.isSafeInteger(count) &&
       count >= 0 &&
       count <= 0xffff_ffff &&
-      isTypedArrayWithLength(cellUV, 'Float64Array', count * 2) &&
-      isAttachedArrayBuffer(typedArrayBuffer(cellUV)) &&
-      isTypedArrayWithLength(bounds, 'Float64Array', count * 6) &&
-      isAttachedArrayBuffer(typedArrayBuffer(bounds)) &&
-      isTypedArrayWithLength(origins, 'Float64Array', count * 3) &&
-      isAttachedArrayBuffer(typedArrayBuffer(origins)) &&
-      isTypedArrayWithLength(nodeEnds, 'Uint32Array', count) &&
-      isAttachedArrayBuffer(typedArrayBuffer(nodeEnds)) &&
-      isTypedArrayWithLength(landmarkEnds, 'Uint32Array', count) &&
-      isAttachedArrayBuffer(typedArrayBuffer(landmarkEnds)) &&
-      isTypedArrayWithLength(groundEnds, 'Uint32Array', count) &&
-      isAttachedArrayBuffer(typedArrayBuffer(groundEnds)) &&
-      readObjectColumns(nodes, null) !== false &&
-      readObjectColumns(landmarks, null) !== false,
+      isTypedArrayWithLength(rawCellUV, 'Float64Array', count * 2) &&
+      isAttachedArrayBuffer(typedArrayBuffer(rawCellUV)) &&
+      isTypedArrayWithLength(rawBounds, 'Float64Array', count * 6) &&
+      isAttachedArrayBuffer(typedArrayBuffer(rawBounds)) &&
+      isTypedArrayWithLength(rawOrigins, 'Float64Array', count * 3) &&
+      isAttachedArrayBuffer(typedArrayBuffer(rawOrigins)) &&
+      isTypedArrayWithLength(rawNodeEnds, 'Uint32Array', count) &&
+      isAttachedArrayBuffer(typedArrayBuffer(rawNodeEnds)) &&
+      isTypedArrayWithLength(rawLandmarkEnds, 'Uint32Array', count) &&
+      isAttachedArrayBuffer(typedArrayBuffer(rawLandmarkEnds)) &&
+      isTypedArrayWithLength(rawGroundEnds, 'Uint32Array', count) &&
+      isAttachedArrayBuffer(typedArrayBuffer(rawGroundEnds)) &&
+      isPlainObject(rawNodes) &&
+      isPlainObject(rawLandmarks) &&
+      readObjectColumns(rawNodes, null, nodeCols) !== false &&
+      readObjectColumns(rawLandmarks, null, landmarkCols) !== false,
     'Invalid chunk columns',
   );
-  readGeometryColumns(ground, 'ground', []);
+  const groundCols = readGeometryColumns(rawGround, 'ground', []);
+  const cellUV = cleanF64(rawCellUV);
+  const bounds = cleanF64(rawBounds);
+  const origins = cleanF64(rawOrigins);
+  const nodeEnds = cleanU32(rawNodeEnds);
+  const landmarkEnds = cleanU32(rawLandmarkEnds);
+  const groundEnds = cleanU32(rawGroundEnds);
 
-  const totalNodes = nodes.entityIndex.length;
-  const totalLandmarks = landmarks.entityIndex.length;
-  const totalGround = ground.fragmentIndex.length;
-  const emptyNodes = sliceObjects(nodes, 0, 0);
-  const emptyLandmarks = sliceObjects(landmarks, 0, 0);
-  const emptyGround = sliceGround(ground, 0, 0);
+  const totalNodes = typedArrayLength(nodeCols.entityIndex);
+  const totalLandmarks = typedArrayLength(landmarkCols.entityIndex);
+  const totalGround = typedArrayLength(groundCols.fragmentIndex);
+  const emptyNodes = sliceObjects(nodeCols, 0, 0);
+  const emptyLandmarks = sliceObjects(landmarkCols, 0, 0);
+  const emptyGround = sliceGround(groundCols, 0, 0);
   const emptySections = sectionColumnPool(0).full;
 
   const chunks = new Array<Chunk>(count);
@@ -321,7 +423,7 @@ function* decodeWireChunks(wire: WireChunks): Generator<void, Chunk[]> {
     chunks[i] = {
       cellU: cellUV[2 * i]!,
       cellV: cellUV[2 * i + 1]!,
-      origin: origins.subarray(3 * i, 3 * i + 3),
+      origin: cleanF64(origins, 3 * i, 3 * i + 3),
       bounds: {
         minU: bounds[bo]!,
         minV: bounds[bo + 1]!,
@@ -332,12 +434,13 @@ function* decodeWireChunks(wire: WireChunks): Generator<void, Chunk[]> {
       },
       geometryRevision: 0,
       attributeRevision: 0,
-      nodes: nodeEnd > nodeStart ? sliceObjects(nodes, nodeStart, nodeEnd) : emptyNodes,
+      nodes: nodeEnd > nodeStart ? sliceObjects(nodeCols, nodeStart, nodeEnd) : emptyNodes,
       landmarks:
         landmarkEnd > landmarkStart
-          ? sliceObjects(landmarks, landmarkStart, landmarkEnd)
+          ? sliceObjects(landmarkCols, landmarkStart, landmarkEnd)
           : emptyLandmarks,
-      ground: groundEnd > groundStart ? sliceGround(ground, groundStart, groundEnd) : emptyGround,
+      ground:
+        groundEnd > groundStart ? sliceGround(groundCols, groundStart, groundEnd) : emptyGround,
       corridors: emptySections,
       edges: emptySections,
     };
@@ -416,10 +519,26 @@ function cloneOverviewIndex(ov: OverviewIndex): OverviewIndex {
   };
   return {
     dimensions: ov.dimensions,
-    boxes: new Float64Array(copyBuf(ov.boxes.buffer), ov.boxes.byteOffset, ov.boxes.length),
-    indices: new Uint32Array(copyBuf(ov.indices.buffer), ov.indices.byteOffset, ov.indices.length),
-    refs: new Uint32Array(copyBuf(ov.refs.buffer), ov.refs.byteOffset, ov.refs.length),
-    levels: new Uint32Array(copyBuf(ov.levels.buffer), ov.levels.byteOffset, ov.levels.length),
+    boxes: new Float64Array(
+      copyBuf(typedArrayBuffer(ov.boxes)),
+      typedArrayByteOffset(ov.boxes),
+      typedArrayLength(ov.boxes),
+    ),
+    indices: new Uint32Array(
+      copyBuf(typedArrayBuffer(ov.indices)),
+      typedArrayByteOffset(ov.indices),
+      typedArrayLength(ov.indices),
+    ),
+    refs: new Uint32Array(
+      copyBuf(typedArrayBuffer(ov.refs)),
+      typedArrayByteOffset(ov.refs),
+      typedArrayLength(ov.refs),
+    ),
+    levels: new Uint32Array(
+      copyBuf(typedArrayBuffer(ov.levels)),
+      typedArrayByteOffset(ov.levels),
+      typedArrayLength(ov.levels),
+    ),
   };
 }
 
@@ -591,11 +710,50 @@ export function* fromWire(
 ): Generator<void, GraphDelivery> {
   check(isPlainObject(delivery), 'Invalid layout delivery');
   const budget = new ReadBudget();
-  if (delivery.phase === 'overview') {
-    const { root } = delivery;
+  const { phase } = delivery;
+  if (phase === 'overview') {
+    const {
+      root: rawRoot,
+      overviewIndex: rawOverviewIndex,
+      members: rawMembers,
+      coverageChecksum,
+    } = delivery as WireOverview;
     check(
-      isPlainObject(root) && !('peak' in delivery || 'id' in root || 'unloaded' in root),
+      isPlainObject(rawRoot) &&
+        !('peak' in delivery || 'id' in rawRoot || 'unloaded' in rawRoot) &&
+        isTypedArray(rawMembers, 'Uint32Array') &&
+        isAttachedArrayBuffer(typedArrayBuffer(rawMembers)),
       'Unexpected overview record',
+    );
+    const overviewIndex = projectOverviewIndex(rawOverviewIndex);
+    const members = cleanU32(rawMembers);
+    const {
+      fragment: rawFragment,
+      bounds: rawBounds,
+      cells: rawCells,
+      peak: rawPeak,
+      kind,
+      fragmentIndex,
+      level,
+      tileU,
+      tileV,
+      extent,
+      parent,
+      end,
+      children: rawChildren,
+      rows: rawRows,
+      count,
+      occupiedArea,
+      density,
+      heightSum,
+      meanHeight,
+    } = rawRoot;
+    check(
+      Array.isArray(rawChildren) &&
+        rawChildren.length === 0 &&
+        Array.isArray(rawRows) &&
+        rawRows.length === 0,
+      'Invalid overview members',
     );
     for (const owner of input.containers) {
       if (budget.spent()) {
@@ -603,12 +761,12 @@ export function* fromWire(
       }
       if (owner.parentId === null) {
         const { id, ports } = owner;
-        const fragment = decodeFragment(root.fragment, {
+        const fragment = decodeFragment(rawFragment, {
           id,
           parentId: null,
           ports: ports ? yield* readPortSteps(ports, id, budget) : EMPTY_PORTS,
         });
-        const rootBounds = projectBounds(root.bounds, 'Mismatched overview root bounds');
+        const rootBounds = projectBounds(rawBounds, 'Mismatched overview root bounds');
         check(
           rootBounds.minU === fragment.bounds.minU &&
             rootBounds.minV === fragment.bounds.minV &&
@@ -618,58 +776,72 @@ export function* fromWire(
             rootBounds.maxHeightZ === fragment.bounds.maxHeightZ,
           'Mismatched overview root bounds',
         );
-        const cells = yield* decodeCells(root.cells, FAR_GRID_SIDE * FAR_GRID_SIDE);
-        const summary = root.peak === null ? null : decodePeak(input, root.peak);
+        const cells = yield* decodeCells(rawCells, FAR_GRID_SIDE * FAR_GRID_SIDE);
+        const summary = rawPeak === null ? null : decodePeak(input, rawPeak);
         const peak = summary ? yield* copyPeakRecord(input, summary.rank, budget) : null;
         return {
           phase: 'overview',
           root: {
             id,
-            kind: root.kind,
-            fragmentIndex: root.fragmentIndex,
+            kind,
+            fragmentIndex,
             fragment,
             bounds: fragment.bounds,
-            level: root.level,
-            tileU: root.tileU,
-            tileV: root.tileV,
-            extent: root.extent,
-            parent: root.parent,
-            end: root.end,
-            children: root.children,
-            rows: root.rows,
-            count: root.count,
-            occupiedArea: root.occupiedArea,
-            density: root.density,
+            level,
+            tileU,
+            tileV,
+            extent,
+            parent,
+            end,
+            children: [],
+            rows: [],
+            count,
+            occupiedArea,
+            density,
             peak: summary,
-            heightSum: root.heightSum,
-            meanHeight: root.meanHeight,
+            heightSum,
+            meanHeight,
             cells,
           },
           peak,
-          overviewIndex: delivery.overviewIndex,
-          members: delivery.members,
-          coverageChecksum: delivery.coverageChecksum,
+          overviewIndex,
+          members,
+          coverageChecksum,
         };
       }
     }
     throw new RangeError('Missing overview root');
   }
-  check(
-    isPlainObject(delivery.snapshot) &&
-      isPlainObject(delivery.snapshot.fragments) &&
-      isPlainObject(delivery.model),
-    'Invalid complete delivery',
-  );
-  const { owners, rows } = delivery.snapshot.fragments;
+  check(phase === 'complete', 'Invalid layout delivery');
+  const {
+    snapshot: rawSnapshot,
+    model: rawModel,
+    index: rawIndex,
+    overviewIndex: rawOverviewIndex,
+  } = delivery as WireComplete;
+  check(isPlainObject(rawSnapshot) && isPlainObject(rawModel), 'Invalid complete delivery');
+  const {
+    schemaVersion,
+    geometryRevision,
+    origin: rawOrigin,
+    fragments: rawFragments,
+    chunks: rawChunks,
+  } = rawSnapshot;
+  check(isPlainObject(rawFragments) && isPlainObject(rawOrigin), 'Invalid complete delivery');
+  const originU = rawOrigin.u;
+  const originV = rawOrigin.v;
+  check(Number.isFinite(originU) && Number.isFinite(originV), 'Invalid complete delivery');
+  const { owners: rawOwners, rows } = rawFragments;
   const count = input.containers.length;
   const entityCount = input.nodes.length + input.landmarks.length;
   check(
     Array.isArray(rows) &&
       rows.length === count &&
-      isTypedArrayWithLength(owners, 'Uint32Array', count) &&
-      isAttachedArrayBuffer(typedArrayBuffer(owners)),
+      isTypedArrayWithLength(rawOwners, 'Uint32Array', count) &&
+      isAttachedArrayBuffer(typedArrayBuffer(rawOwners)),
     'Invalid fragment table',
   );
+  const owners = cleanU32(rawOwners);
   const seenOwners = new Uint8Array(count);
   const fragments: PackedFragment[] = [];
   for (let i = 0; i < count; i++) {
@@ -681,34 +853,66 @@ export function* fromWire(
     seenOwners[rank] = 1;
     fragments.push(decodeFragment(readRow(rows, i, 'fragments'), input.containers[rank]!));
   }
-  const chunks = yield* decodeWireChunks(delivery.snapshot.chunks);
-  const { root, regionByRank, regionByFragment } = delivery.model;
+  const chunks = yield* decodeWireChunks(rawChunks);
+  const {
+    root,
+    regionByRank: rawRegionByRank,
+    regionByFragment: rawRegionByFragment,
+    regions: rawRegions,
+    cells: rawCells,
+  } = rawModel;
   check(
-    Array.isArray(delivery.model.regions) &&
-      delivery.model.regions.length > 0 &&
-      delivery.model.regions.length <= 2 * (count + entityCount),
-    'Invalid summary table',
+    isTypedArrayWithLength(rawRegionByRank, 'Int32Array', entityCount) &&
+      isAttachedArrayBuffer(typedArrayBuffer(rawRegionByRank)) &&
+      isTypedArrayWithLength(rawRegionByFragment, 'Int32Array', count) &&
+      isAttachedArrayBuffer(typedArrayBuffer(rawRegionByFragment)),
+    'Invalid graph hierarchy',
   );
-  const cells = yield* decodeCells(
-    delivery.model.cells,
-    delivery.model.regions.length * FAR_GRID_SIDE * FAR_GRID_SIDE,
-  );
-  const regions: SummaryRegion[] = [];
+  const regionByRank = cleanI32(rawRegionByRank);
+  const regionByFragment = cleanI32(rawRegionByFragment);
+  const index = projectSpatialIndex(rawIndex);
+  const overviewIndex = projectOverviewIndex(rawOverviewIndex);
+  check(Array.isArray(rawRegions), 'Invalid summary table');
+  const regionCount = rawRegions.length;
+  check(regionCount > 0 && regionCount <= 2 * (count + entityCount), 'Invalid summary table');
+  const cells = yield* decodeCells(rawCells, regionCount * FAR_GRID_SIDE * FAR_GRID_SIDE);
+  const regions: SummaryRegion[] = new Array<SummaryRegion>(regionCount);
   const cellLists = new Map<readonly number[], SummaryCell[]>();
   const restorePeak = shared((value: WirePeak) => decodePeak(input, value, fragments));
-  for (const region of delivery.model.regions) {
-    if (regions.length && !(regions.length % 256)) {
+  let totalChildren = 0;
+  let totalRows = 0;
+  for (let r = 0; r < regionCount; r++) {
+    if (r && !(r % 256)) {
       yield;
     }
+    const region = readRow(rawRegions, r, 'regions');
     check(isPlainObject(region), 'Invalid summary region');
-    const { fragmentIndex } = region;
+    const {
+      kind,
+      fragmentIndex,
+      bounds: rawRegionBounds,
+      level,
+      tileU,
+      tileV,
+      extent,
+      parent,
+      end,
+      children: rawChildren,
+      rows: rawRows,
+      count: regionEntityCount,
+      occupiedArea,
+      density,
+      peak,
+      heightSum,
+      meanHeight,
+      cells: ranks,
+    } = region;
     check(
       isRank(fragmentIndex, count) &&
         !('id' in region || 'fragment' in region || 'unloaded' in region),
       'Invalid summary fragment reference',
     );
     const fragment = fragments[fragmentIndex]!;
-    const { cells: ranks, peak } = region;
     const size = tableSize(ranks, 'summary cell ranks');
     check(size <= cells.length, 'Summary cell rank table exceeds decoded cell count');
     check(size <= FAR_GRID_SIDE * FAR_GRID_SIDE, 'Invalid summary grid cell');
@@ -719,14 +923,38 @@ export function* fromWire(
         if (budget.spent()) {
           yield;
         }
-        const index = ranks[i]!;
-        check(isRank(index, cells.length), 'Invalid summary cell rank');
-        references[i] = cells[index]!;
+        const cellIndex = ranks[i]!;
+        check(isRank(cellIndex, cells.length), 'Invalid summary cell rank');
+        references[i] = cells[cellIndex]!;
       }
       cellLists.set(ranks, references);
     }
-    let bounds = projectBounds(region.bounds, 'Invalid summary bounds');
-    if (region.kind === 'primary') {
+    const childCount = tableSize(rawChildren, 'summary children');
+    check(childCount <= regionCount - totalChildren, 'Invalid summary region');
+    totalChildren += childCount;
+    const children = new Array<number>(childCount);
+    for (let i = 0; i < childCount; i++) {
+      if (budget.spent()) {
+        yield;
+      }
+      const value = rawChildren[i];
+      check(value !== undefined || Object.hasOwn(rawChildren, i), 'Invalid summary region');
+      children[i] = value!;
+    }
+    const rowCount = tableSize(rawRows, 'summary rows');
+    check(rowCount <= entityCount - totalRows, 'Invalid summary region');
+    totalRows += rowCount;
+    const regionRows = new Array<number>(rowCount);
+    for (let i = 0; i < rowCount; i++) {
+      if (budget.spent()) {
+        yield;
+      }
+      const value = rawRows[i];
+      check(value !== undefined || Object.hasOwn(rawRows, i), 'Invalid summary region');
+      regionRows[i] = value!;
+    }
+    let bounds = projectBounds(rawRegionBounds, 'Invalid summary bounds');
+    if (kind === 'primary') {
       check(
         bounds.minU === fragment.bounds.minU &&
           bounds.minV === fragment.bounds.minV &&
@@ -738,44 +966,39 @@ export function* fromWire(
       );
       bounds = fragment.bounds;
     }
-    regions.push({
+    regions[r] = {
       id: fragment.logicalContainerId,
-      kind: region.kind,
+      kind,
       fragmentIndex,
       fragment,
       bounds,
-      level: region.level,
-      tileU: region.tileU,
-      tileV: region.tileV,
-      extent: region.extent,
-      parent: region.parent,
-      end: region.end,
-      children: region.children,
-      rows: region.rows,
-      count: region.count,
-      occupiedArea: region.occupiedArea,
-      density: region.density,
+      level,
+      tileU,
+      tileV,
+      extent,
+      parent,
+      end,
+      children,
+      rows: regionRows,
+      count: regionEntityCount,
+      occupiedArea,
+      density,
       peak: peak === null ? null : restorePeak(peak),
-      heightSum: region.heightSum,
-      meanHeight: region.meanHeight,
+      heightSum,
+      meanHeight,
       cells: references,
-    });
+    };
   }
-  const rawOrigin = delivery.snapshot.origin;
-  check(isPlainObject(rawOrigin), 'Invalid complete delivery');
-  const originU = rawOrigin.u;
-  const originV = rawOrigin.v;
-  check(Number.isFinite(originU) && Number.isFinite(originV), 'Invalid complete delivery');
   const model = { root, regionByRank, regionByFragment, regions };
   const sourceTables = yield* hydrateSourceTables(input, budget);
   return {
     phase: 'complete',
-    index: delivery.index,
-    overviewIndex: delivery.overviewIndex,
+    index,
+    overviewIndex,
     model,
     snapshot: {
-      schemaVersion: delivery.snapshot.schemaVersion,
-      geometryRevision: delivery.snapshot.geometryRevision,
+      schemaVersion,
+      geometryRevision,
       origin: { u: originU, v: originV },
       fragments,
       chunks,

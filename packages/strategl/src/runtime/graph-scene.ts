@@ -13,7 +13,7 @@ import {
   validateChunk,
   type ChunkData,
 } from '../render/descriptors.js';
-import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from '../render/limits.js';
+import { fitsVolumeCoordinate, fitsWorldOrigin } from '../render/limits.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
@@ -54,14 +54,13 @@ import { GRAPH_ROOT_PAGE_SIZE } from './summary-blocks.js';
 import { createLazySummaryPages } from './summary-pages.js';
 import { intersects } from './visibility.js';
 
-const OVERLAY_SEGMENTS_PER_BATCH = 8_192;
 const INSTANCE_PAGE_SIZE = 64;
 const DETAIL_PLAN = 1;
 const DETAIL_COARSE = 2;
 const DETAIL_FULL = 4;
 const DETAIL_DECOR = 8;
 
-type Registrations = Map<string, { chunk: ChunkData; overlay?: RenderOverlay }>;
+type Registrations = Map<string, ChunkData>;
 
 type CandidateBackend = Pick<
   OwnedWebGL2Backend,
@@ -144,10 +143,10 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         check(
           fitsVolumeCoordinate(b.minU) &&
             fitsVolumeCoordinate(b.minV) &&
-            fitsVolumeExtent(b.minZ) &&
+            fitsVolumeCoordinate(b.minZ) &&
             fitsVolumeCoordinate(b.maxU) &&
             fitsVolumeCoordinate(b.maxV) &&
-            fitsVolumeExtent(b.maxHeightZ) &&
+            fitsVolumeCoordinate(b.maxHeightZ) &&
             b.minU <= b.maxU &&
             b.minV <= b.maxV &&
             b.minZ <= b.maxHeightZ,
@@ -180,7 +179,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     return { source: chunk, bounds: validateChunk(chunk, templates, atlas) };
   }
 
-  function chunkInstanceCount(chunk: RenderChunk, overlay?: RenderOverlay): number {
+  function chunkInstanceCount(chunk: RenderChunk): number {
     let total = 0;
     if (chunk.ground) {
       for (const batch of chunk.ground) {
@@ -197,23 +196,13 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         total += batch.geometry.length / INSTANCE_STRIDE;
       }
     }
-    if (overlay) {
-      for (const batch of overlay.polylines) {
-        total += batch.segments.length / SEGMENT_STRIDE;
-      }
-    }
     return total;
   }
 
-  function stageRegister(id: string, chunk: RenderChunk, overlay?: RenderOverlay): void {
+  function stageRegister(id: string, chunk: RenderChunk): void {
     const data = buildChunkData(chunk);
-    stagedInstances += chunkInstanceCount(chunk, overlay);
-    if (overlay) {
-      checkRevision(overlay.revision);
-      staged.set(id, { chunk: data, overlay });
-    } else {
-      staged.set(id, { chunk: data });
-    }
+    stagedInstances += chunkInstanceCount(chunk);
+    staged.set(id, data);
   }
 
   function installLive(id: string, chunk: RenderChunk, overlay?: RenderOverlay): void {
@@ -417,19 +406,25 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     emit(id, page);
   }
 
-  function ensureGround(part: number): void {
+  function takeChildGroundFragment(part: number): PackedFragment | undefined {
     if (groundBuilt[part]) {
-      return;
+      return undefined;
     }
     groundBuilt[part] = 1;
     if (!completeSnapshot || part === model.root) {
-      return;
+      return undefined;
     }
     const region = model.regions[part]!;
-    if (region.kind !== 'primary') {
+    return region.kind === 'primary'
+      ? completeSnapshot.fragments[region.fragmentIndex]!
+      : undefined;
+  }
+
+  function ensureGround(part: number): void {
+    const f = takeChildGroundFragment(part);
+    if (!f) {
       return;
     }
-    const f = completeSnapshot.fragments[region.fragmentIndex]!;
     let tileIndex = 0;
     for (const chunk of rootFrames(f, revision)) {
       addPrimaryGroundTile(part, tileIndex++, f, chunk, installLive);
@@ -437,18 +432,10 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   }
 
   function* stageChildGround(part: number, stagedTiles: number): Generator<void, number> {
-    if (groundBuilt[part]) {
+    const f = takeChildGroundFragment(part);
+    if (!f) {
       return stagedTiles;
     }
-    groundBuilt[part] = 1;
-    if (!completeSnapshot || part === model.root) {
-      return stagedTiles;
-    }
-    const region = model.regions[part]!;
-    if (region.kind !== 'primary') {
-      return stagedTiles;
-    }
-    const f = completeSnapshot.fragments[region.fragmentIndex]!;
     let tileIndex = 0;
     for (const chunk of rootFrames(f, revision)) {
       addPrimaryGroundTile(part, tileIndex++, f, chunk, stageRegister);
@@ -911,32 +898,21 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         continue;
       }
       backend.batchSceneChunks(() => {
-        let remainingSegments = OVERLAY_SEGMENTS_PER_BATCH;
         let remainingRows = VOLUME_ROWS_PER_BATCH;
         for (let i = 0; i < 48 && !next.done; i++) {
-          const [id, { chunk, overlay }] = next.value;
-          if (overlay) {
-            for (const line of overlay.polylines) {
-              remainingSegments -= line.segments.length / SEGMENT_STRIDE;
-            }
-          }
+          const [id, chunk] = next.value;
           if (chunk.source.volumes) {
             for (const batch of chunk.source.volumes) {
               remainingRows -= batch.geometry.length / INSTANCE_STRIDE;
             }
           }
-          if (i > 0 && (remainingSegments < 0 || remainingRows < 0)) {
+          if (i > 0 && remainingRows < 0) {
             break;
           }
           installedIds.add(id);
-          backend.installSceneChunk(id, chunk, overlay);
+          backend.installSceneChunk(id, chunk);
           next = entries.next();
-          if (
-            remainingSegments <= 0 ||
-            remainingRows <= 0 ||
-            backend.state === 'failed' ||
-            backend.state === 'disposed'
-          ) {
+          if (remainingRows <= 0 || backend.state === 'failed' || backend.state === 'disposed') {
             break;
           }
         }

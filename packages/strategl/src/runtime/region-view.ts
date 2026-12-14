@@ -65,7 +65,7 @@ function targetBuffer(index: TargetIndex) {
  * every keyboard address and parent, even when the hit silhouettes change. */
 export function createRegionView(index: TargetIndex, overview: Overview) {
   const { regions } = overview.model;
-  const partRanges = buildPartRanges(overview.index);
+  let partRanges: Uint32Array | undefined;
   const { containerCount, snapshot } = index;
   const peak = index.peak;
   const first = targetBuffer(index);
@@ -76,7 +76,9 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
     const detailChunks = new Uint8Array(snapshot.chunks.length);
     return {
       ...overview,
-      partRanges,
+      get partRanges() {
+        return (partRanges ??= buildPartRanges(overview.index));
+      },
       active: [] as number[],
       level: new Uint8Array() as Uint8Array,
       targets: first as TargetView,

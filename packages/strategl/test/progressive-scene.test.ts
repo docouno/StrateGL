@@ -586,7 +586,37 @@ it('cooperatively slices prewarmView on direct/group frontiers, honors budgets, 
   expect(totalYields).toBeGreaterThan(yieldsBeforeUpload);
   expect(base.pages.size).toBeGreaterThan(1);
 
-  // Switching ViewMode after plan prewarm cleanly renders isometric without stale cached pages.
+  let cappedInstances = 0;
+  for (const id of base.pages.keys()) {
+    cappedInstances += base.instanceCount(id);
+    // Plan prewarm must not eagerly upload isometric summary or coarse detail pages.
+    expect(id).not.toMatch(/:i(?:$|:)/);
+    expect(id).not.toContain(':coarse');
+  }
+  // Compare with a generous budget to prove maxInstances: 256 actually bounded prewarm.
+  const wideBase = renderer();
+  drain(
+    prepareGraphScene(
+      complete,
+      world,
+      'pw-wide',
+      undefined,
+      { maxInstances: 65_536 },
+      wideBase,
+      undefined,
+      'plan',
+      undefined,
+      prewarm,
+    ),
+  );
+  let wideInstances = 0;
+  for (const id of wideBase.pages.keys()) {
+    wideInstances += wideBase.instanceCount(id);
+  }
+  expect(cappedInstances).toBeLessThan(wideInstances);
+  expect(base.pages.size).toBeLessThan(wideBase.pages.size);
+
+  // Switching ViewMode after plan prewarm cleanly renders isometric without stale cached plan pages.
   const index = buildTargetIndex(complete.snapshot);
   const isoCamera = createViewportCamera({
     widthCss: 1280,
@@ -602,4 +632,59 @@ it('cooperatively slices prewarmView on direct/group frontiers, honors budgets, 
   expect(rows).not.toBeNull();
   expect(rows!).toBeGreaterThan(0);
   expect(ids.length).toBeGreaterThan(0);
+  const volumeOrSummaryIds = ids.filter((id) => !id.includes(':g'));
+  expect(volumeOrSummaryIds.length).toBeGreaterThan(0);
+  for (const id of volumeOrSummaryIds) {
+    expect(id).not.toMatch(/:p(?:$|:)/);
+    expect(id).not.toContain(':plan');
+  }
+});
+
+it('renders valid heightEnvelope at MAX_VOLUME_EXTENT (2^32) in isometric and across plan -> isometric switch', () => {
+  const maxHeight = 2 ** 32;
+  const input: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'tall', containerId: 'root', heightEnvelope: maxHeight }],
+    landmarks: [],
+    edges: [],
+  };
+  const results = Array.from(produceGraph(readGraph(input), {}, Prisms)).filter(
+    (d): d is NonNullable<typeof d> => d !== undefined,
+  );
+  const [overview, complete] = results;
+  if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
+    throw new Error('Expected overview and complete deliveries');
+  }
+
+  // Direct isometric preparation for both overview and complete plus full detail upload.
+  const isoBase = renderer();
+  const ovBinding = drain(
+    prepareGraphScene(overview, world, 'max-ov', undefined, lod, isoBase, undefined, 'isometric'),
+  );
+  expect(ovBinding.bounds.maxHeightZ).toBe(maxHeight);
+  const fullBinding = drain(
+    prepareGraphScene(complete, world, 'max-full', undefined, lod, isoBase, undefined, 'isometric'),
+  );
+  fullBinding.lod.lazy!.ensureDetail(complete.model.root, 'isometric', FULL);
+  expect(isoBase.pages.size).toBeGreaterThan(0);
+
+  // Plan preparation followed by switching ViewMode to isometric.
+  const planBase = renderer();
+  const planBinding = drain(
+    prepareGraphScene(complete, world, 'max-plan', undefined, lod, planBase, undefined, 'plan'),
+  );
+  const index = buildTargetIndex(complete.snapshot);
+  const isoCamera = createViewportCamera({
+    widthCss: 800,
+    heightCss: 600,
+    mode: 'isometric',
+    zoom: 32,
+  });
+  isoCamera.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
+  const lodFrame = frame(planBinding, index, isoCamera, planBase, true);
+  const view = lodFrame.prepare(0, 0, true);
+  const ids: string[] = [];
+  const rows = lodFrame.append(view, ids);
+  expect(rows).not.toBeNull();
+  expect(rows!).toBeGreaterThan(0);
 });

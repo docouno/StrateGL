@@ -193,18 +193,17 @@ function walkWeightedBatch(
   offsets: Uint32Array,
   peers: Uint32Array,
   weights: Float64Array,
-  cursor: { seedIndex: number; rank: number; volume: number },
-  budget: number,
+  cursor: { seedIndex: number; rank: number; volume: number; budget: number },
 ): boolean {
-  let { seedIndex, rank, volume } = cursor;
-  let work = 0;
+  let { seedIndex, rank, volume, budget } = cursor;
   const memberCount = members.length;
-  while (work < budget) {
+  while (budget > 0) {
     while (rank < 0 || used[rank]) {
       if (seedIndex >= memberCount) {
         cursor.seedIndex = seedIndex;
         cursor.rank = -1;
         cursor.volume = volume;
+        cursor.budget = budget;
         return true;
       }
       rank = members[seedIndex++]!;
@@ -215,7 +214,7 @@ function walkWeightedBatch(
     let best = 0;
     const start = offsets[rank]!;
     const end = offsets[rank + 1]!;
-    work += 1 + (end - start);
+    budget -= 1 + (end - start);
     for (let i = start; i < end; i++) {
       const peer = peers[i]!;
       const weight = weights[i]!;
@@ -237,8 +236,11 @@ function walkWeightedBatch(
   cursor.seedIndex = seedIndex;
   cursor.rank = rank;
   cursor.volume = volume;
+  cursor.budget = budget;
   return false;
 }
+
+const WEIGHTED_BATCH = 16_384;
 
 /** Walk the strongest remaining link to choose cell membership. */
 export function* weightedOrder(
@@ -250,20 +252,23 @@ export function* weightedOrder(
   }
   const used = new Uint8Array(offsets.length);
   const links = new Float64Array(offsets.length);
-  const cursor = { seedIndex: 0, rank: -1, volume: 0 };
+  const cursor = { seedIndex: 0, rank: -1, volume: 0, budget: WEIGHTED_BATCH };
   for (const group of groups) {
     const { members } = group;
     if (members.length < 2) {
+      if (--cursor.budget <= 0) {
+        yield;
+        cursor.budget = WEIGHTED_BATCH;
+      }
       continue;
     }
     const order: number[] = [];
     cursor.seedIndex = 0;
     cursor.rank = -1;
     cursor.volume = 0;
-    while (
-      !walkWeightedBatch(members, order, used, links, offsets, peers, weights, cursor, 16_384)
-    ) {
+    while (!walkWeightedBatch(members, order, used, links, offsets, peers, weights, cursor)) {
       yield;
+      cursor.budget = WEIGHTED_BATCH;
     }
     finite(cursor.volume, 'leaf weight sum');
     group.members = order;

@@ -1595,9 +1595,11 @@ test('disposing during a mid-upload GL error does not crash or emit post-disposa
     };
     const states: string[] = [];
     const graphStages: string[] = [];
+    let hookFired = false;
     let disposed = false;
     let postDisposalState = false;
     let disposeError: string | null = null;
+    let disposedBeforeReady = false;
     const engine = lab.mount({
       graph: {
         input,
@@ -1617,30 +1619,63 @@ test('disposing during a mid-upload GL error does not crash or emit post-disposa
         graphStages.push(event.stage);
       },
     });
-    // Wait until overview is ready, then inject a GL error right before dispose.
-    for (let i = 0; i < 40 && !graphStages.includes('overview'); i++) {
-      await lab.ticks(1);
-    }
-    const canvas = document.querySelector('canvas');
-    const gl = canvas?.getContext('webgl2');
-    gl?.enable(0);
-    disposed = true;
+    const gl = lab.gl;
+    const origBufferData = gl.bufferData.bind(gl);
+    const origBufferDataDesc = Object.getOwnPropertyDescriptor(gl, 'bufferData');
+    const restoreBufferData = () => {
+      if (origBufferDataDesc) {
+        Object.defineProperty(gl, 'bufferData', origBufferDataDesc);
+      }
+    };
+    Object.defineProperty(gl, 'bufferData', {
+      configurable: true,
+      writable: true,
+      value: (...args: Parameters<WebGL2RenderingContext['bufferData']>) => {
+        origBufferData(...args);
+        if (!hookFired && graphStages.includes('loading')) {
+          hookFired = true;
+          restoreBufferData();
+          disposedBeforeReady = !graphStages.includes('ready');
+          // Inject a real GL error mid-batch and synchronously dispose while batchSceneChunks is on stack.
+          gl.enable(0);
+          disposed = true;
+          try {
+            engine.dispose();
+          } catch (error) {
+            disposeError = String(error);
+          }
+        }
+      },
+    });
     try {
-      engine.dispose();
-    } catch (error) {
-      disposeError = String(error);
+      for (let i = 0; i < 60 && !hookFired; i++) {
+        await lab.ticks(1);
+      }
+      await lab.ticks(2);
+    } finally {
+      restoreBufferData();
     }
-    await lab.ticks(2);
-    return { disposeError, postDisposalState, endState: engine.getStats().state };
+    return {
+      hasGl: gl !== null,
+      hookFired,
+      disposedBeforeReady,
+      disposeError,
+      postDisposalState,
+      states,
+      endState: engine.getStats().state,
+    };
   });
-  expect(outcome).toEqual({
-    disposeError: null,
-    postDisposalState: false,
-    endState: 'disposed',
-  });
+  expect(outcome.hasGl).toBe(true);
+  expect(outcome.hookFired).toBe(true);
+  expect(outcome.disposedBeforeReady).toBe(true);
+  expect(outcome.disposeError).toBeNull();
+  expect(outcome.postDisposalState).toBe(false);
+  expect(outcome.states.at(-1)).toBe('disposed');
+  expect(outcome.states.filter((s) => s === 'disposed')).toHaveLength(1);
+  expect(outcome.endState).toBe('disposed');
 });
 
-test('delivers failed graph state on GPU error during mode-switch teardown and when worker.terminate throws', async ({
+test('delivers failed graph state on GPU error during mode-switch teardown, keeps setScene/patchAttribute consistent across reentrancy, and flushes revokeGraph', async ({
   page,
 }) => {
   await runtimePage(page);
@@ -1648,9 +1683,28 @@ test('delivers failed graph state on GPU error during mode-switch teardown and w
     const lab = window.runtimeLab;
     const input = {
       containers: [{ id: 'root', parentId: null }],
-      nodes: [{ id: 'n0', containerId: 'root' }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
+      ],
       landmarks: [],
       edges: [],
+    };
+    const patchBufferData = (
+      gl: WebGL2RenderingContext,
+      fn: (...args: Parameters<WebGL2RenderingContext['bufferData']>) => void,
+    ): (() => void) => {
+      const desc = Object.getOwnPropertyDescriptor(gl, 'bufferData');
+      Object.defineProperty(gl, 'bufferData', {
+        configurable: true,
+        writable: true,
+        value: fn,
+      });
+      return () => {
+        if (desc) {
+          Object.defineProperty(gl, 'bufferData', desc);
+        }
+      };
     };
     // 1. Cleared engine -> setGraph(B) with accumulated GL error during mode-switch teardown.
     const events1: string[] = [];
@@ -1665,8 +1719,8 @@ test('delivers failed graph state on GPU error during mode-switch teardown and w
     });
     await lab.ticks(2);
     engine1.setScene(null);
-    const gl1 = document.querySelector('canvas')?.getContext('webgl2');
-    gl1?.enable(0);
+    const gl1 = lab.gl;
+    gl1.enable(0);
     engine1.setGraph(
       {
         input,
@@ -1680,22 +1734,29 @@ test('delivers failed graph state on GPU error during mode-switch teardown and w
     await lab.ticks(2);
     engine1.dispose();
 
-    // 2. Throwing worker.terminate() during terminal backend failure still delivers graph:failed & backend:failed.
+    // 2. Throwing pending pyramid abort during mode-switch GPU teardown still delivers graph:failed & backend:failed and propagates error.
     const events2: string[] = [];
-    let terminateThrew = false;
+    let loadStarted = false;
+    let abortThrew = false;
+    const pyramidLimits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+    const pyramidRoot = lab.layout.buildLayoutPyramid(
+      input,
+      {
+        version: { source: 'p', view: 'v', data: '1', access: 'a', layout: 'l' },
+        limits: pyramidLimits,
+      },
+      () => {},
+    );
     const engine2 = lab.mount({
-      graph: {
-        input,
-        version: { source: 's', view: 'v', data: '2', access: 'a', layout: 'l' },
-        workerFactory: () => ({
-          postMessage() {},
-          addEventListener() {},
-          removeEventListener() {},
-          terminate() {
-            terminateThrew = true;
-            throw new Error('terminate boom');
+      scene: {
+        source: {
+          root: pyramidRoot,
+          loadPart() {
+            loadStarted = true;
+            return new Promise<ArrayBuffer>(() => {});
           },
-        }),
+        },
+        limits: pyramidLimits,
       },
       lod: { maxInstances: 4096 },
       onStateChange(state) {
@@ -1706,12 +1767,24 @@ test('delivers failed graph state on GPU error during mode-switch teardown and w
       },
     });
     await lab.ticks(2);
-    const gl2 = document.querySelectorAll('canvas')[0]?.getContext('webgl2');
-    gl2?.enable(0);
+    const gl2 = lab.gl;
+    gl2.enable(0);
+    const origAbortDesc = Object.getOwnPropertyDescriptor(AbortController.prototype, 'abort')!;
+    const restoreAbort = () => {
+      Object.defineProperty(AbortController.prototype, 'abort', origAbortDesc);
+    };
+    Object.defineProperty(AbortController.prototype, 'abort', {
+      configurable: true,
+      writable: true,
+      value(this: AbortController, reason?: unknown) {
+        restoreAbort();
+        Reflect.apply(origAbortDesc.value as (reason?: unknown) => void, this, [reason]);
+        abortThrew = true;
+        throw new Error('abort boom');
+      },
+    });
     let caught: string | null = null;
     try {
-      // setGraph(B) enters batchSceneChunks with opening=B while tearing down A;
-      // the accumulated GL error fails backend and invokes onBackendFailed -> worker.terminate().
       engine2.setGraph(
         {
           input,
@@ -1720,26 +1793,27 @@ test('delivers failed graph state on GPU error during mode-switch teardown and w
             postMessage() {},
             addEventListener() {},
             removeEventListener() {},
-            terminate() {
-              terminateThrew = true;
-              throw new Error('terminate boom');
-            },
+            terminate() {},
           }),
         },
         { lod: { maxInstances: 4096 } },
       );
     } catch (error) {
       caught = error instanceof Error ? error.message : String(error);
+    } finally {
+      restoreAbort();
     }
     await lab.ticks(2);
     engine2.dispose();
 
-    // 3. Reentrant interaction.select() and setScene(null) from snapshot getter during setScene.
+    // 3. Reentrant interaction.select() strictly inside presentation.setScene -> commit,
+    //    legitimate patchAttribute inside onSelectionChange during setScene, and oscillating rollback without split-brain.
     const baseScene = lab.layout.packScene(lab.layout.layoutGraph(input).scene);
     const input2 = {
       containers: [{ id: 'root', parentId: null }],
       nodes: [
         { id: 'n0', containerId: 'root' },
+        { id: 'n1', containerId: 'root' },
         { id: 'only2', containerId: 'root' },
       ],
       landmarks: [],
@@ -1748,39 +1822,156 @@ test('delivers failed graph state on GPU error during mode-switch teardown and w
     const nextSceneRaw = lab.layout.packScene(lab.layout.layoutGraph(input2).scene);
     const nextScene = { ...nextSceneRaw };
     const realNextChunks = nextSceneRaw.chunks;
-    let nextReads = 0;
+    let installedNext = false;
     let reenteredSelect = false;
-    const engine3 = lab.mount({ scene: baseScene });
+    let patchedInCallback = false;
+    const engine3 = lab.mount({
+      scene: baseScene,
+      interaction: {
+        defaultSelection: ['n0'],
+        onSelectionChange(event) {
+          if (
+            !patchedInCallback &&
+            event.previous.includes('only2') &&
+            !event.next.includes('only2') &&
+            engine3.interaction.getTarget('n0')
+          ) {
+            patchedInCallback = true;
+            engine3.patchAttribute('n0', 'metric', 0.9);
+          }
+        },
+      },
+    });
     await lab.ticks(2);
+    const gl3 = lab.gl;
+    const origBuf3 = gl3.bufferData.bind(gl3);
+    const restoreNextBuf = patchBufferData(gl3, (...args) => {
+      installedNext = true;
+      origBuf3(...args);
+    });
     Object.defineProperty(nextScene, 'chunks', {
       enumerable: true,
       get() {
-        // Trigger inside presentation.setScene -> commit (after prepareScene & publishScene checks).
-        nextReads++;
-        if (nextReads === 5 && !reenteredSelect) {
+        // Fires strictly inside presentation.setScene -> commit (after next.install uploaded via gl.bufferData).
+        if (installedNext && !reenteredSelect) {
           reenteredSelect = true;
-          engine3.interaction.select('n0');
+          engine3.interaction.select('root');
         }
         return realNextChunks;
       },
     });
-    engine3.setScene(nextScene);
+    try {
+      engine3.setScene(nextScene);
+    } finally {
+      restoreNextBuf();
+    }
     const only2Target = engine3.interaction.getTarget('only2')?.id ?? null;
     const selectedAfter = [...engine3.interaction.selection];
+
+    // Selecting 'only2' and switching back to baseScene triggers onSelectionChange during presentation.setScene -> patchAttribute('n0', 'metric', 0.9).
+    engine3.interaction.select('only2');
+    engine3.setScene(baseScene);
+
+    // Oscillating getter inside presentation.setScene must throw and cleanly roll back (no split-brain or borrowed leak).
+    engine3.interaction.select('n0');
+    const oscRaw = lab.layout.packScene(lab.layout.layoutGraph(input2).scene);
+    const oscScene = { ...oscRaw };
+    const realOscChunks = oscRaw.chunks;
+    let oscInstalled = false;
+    let oscCount = 0;
+    const restoreOscBuf = patchBufferData(gl3, (...args) => {
+      oscInstalled = true;
+      origBuf3(...args);
+    });
+    Object.defineProperty(oscScene, 'chunks', {
+      enumerable: true,
+      get() {
+        if (oscInstalled) {
+          oscCount++;
+          engine3.interaction.select(oscCount % 2 === 1 ? 'n1' : 'n0');
+        }
+        return realOscChunks;
+      },
+    });
+    let oscError: string | null = null;
+    try {
+      engine3.setScene(oscScene);
+    } catch (error) {
+      oscError = error instanceof Error ? error.message : String(error);
+    } finally {
+      restoreOscBuf();
+    }
+    const afterRollbackTarget = engine3.interaction.getTarget('only2')?.id ?? null;
+    // Remounting oscRaw's snapshot after rollback confirms borrowed did not leak.
+    engine3.setScene(oscRaw);
+    const remountedTarget = engine3.interaction.getTarget('only2')?.id ?? null;
     engine3.dispose();
 
+    // 4. Reentrant setWorldPack inside worker.terminate() during revokeGraph still delivers revoked and flushes subscribers.
+    const events4: string[] = [];
+    const sub4: number[] = [];
+    let termSwitchedPack = false;
+    const engine4 = lab.mount({
+      graph: {
+        input,
+        version: { source: 's', view: 'v', data: '4', access: 'a', layout: 'l' },
+        workerFactory: () => ({
+          postMessage() {},
+          addEventListener() {},
+          removeEventListener() {},
+          terminate() {
+            if (!termSwitchedPack) {
+              termSwitchedPack = true;
+              engine4.setWorldPack(lab.api.Prisms);
+            }
+          },
+        }),
+      },
+      lod: { maxInstances: 4096 },
+      onGraphState(event) {
+        events4.push(event.stage);
+      },
+    });
+    await lab.ticks(2);
+    engine4.interaction.subscribe(() => sub4.push(engine4.interaction.selection.length));
+    engine4.revokeGraph();
+    engine4.dispose();
+
     return {
+      hasGl1: gl1 !== null,
+      hasGl2: gl2 !== null,
       events1: events1.filter((e) => e.endsWith('failed')),
       events2: events2.filter((e) => e.endsWith('failed')),
-      terminateThrew,
+      loadStarted,
+      abortThrew,
       caught,
       reenteredSelect,
+      patchedInCallback,
       only2Target,
       selectedAfter,
+      oscError,
+      afterRollbackTarget,
+      remountedTarget,
+      termSwitchedPack,
+      events4,
+      sub4Count: sub4.length,
     };
   });
+  expect(outcome.hasGl1).toBe(true);
+  expect(outcome.hasGl2).toBe(true);
   expect(outcome.events1).toEqual(['graph:failed', 'backend:failed']);
-  expect(outcome.terminateThrew).toBe(true);
+  expect(outcome.loadStarted).toBe(true);
+  expect(outcome.abortThrew).toBe(true);
+  expect(outcome.caught).toBe('abort boom');
   expect(outcome.events2).toEqual(['graph:failed', 'backend:failed']);
+  expect(outcome.reenteredSelect).toBe(true);
+  expect(outcome.patchedInCallback).toBe(true);
   expect(outcome.only2Target).toBe('only2');
+  expect(outcome.selectedAfter).toEqual(['root']);
+  expect(outcome.oscError).toMatch(/Scene changed during preparation/);
+  expect(outcome.afterRollbackTarget).toBeNull();
+  expect(outcome.remountedTarget).toBe('only2');
+  expect(outcome.termSwitchedPack).toBe(true);
+  expect(outcome.events4).toContain('revoked');
+  expect(outcome.sub4Count).toBeGreaterThanOrEqual(1);
 });

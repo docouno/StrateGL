@@ -64,8 +64,6 @@ export interface SummaryRegion extends SummaryShape {
   readonly children: readonly number[];
   /** Source ranks in terminal parts, ordered by v, u and ID. */
   readonly rows: readonly number[];
-  /** True on frontier regions whose children/objects are not loaded in memory. */
-  readonly unloaded?: boolean;
 }
 
 export interface SummaryChange {
@@ -88,8 +86,6 @@ export interface SummaryTree {
   readonly regionByFragment: Int32Array<ArrayBuffer>;
   /** Terminal part for each source rank, nodes first. */
   readonly regionByRank: Int32Array<ArrayBuffer>;
-  /** True when terminals only supply Coarse pages (no Full detail pages). */
-  readonly coarseOnly?: boolean;
 }
 
 export interface SummaryModel extends SummaryTree {

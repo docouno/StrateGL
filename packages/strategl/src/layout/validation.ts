@@ -1,5 +1,6 @@
 import { drain } from './steps.js';
 import { finite } from '../finite.js';
+import { fitsVolumeExtent } from '../render/limits.js';
 import { copyAttributeSteps } from './attributes.js';
 import type {
   Container,
@@ -170,7 +171,7 @@ export function checkPort(
     !Number.isFinite(pu) ||
     !Number.isFinite(pv) ||
     !Number.isFinite(pz) ||
-    !(pu >= 0 && pu <= u && pv >= 0 && pv <= v && pz >= 0)
+    !(pu >= 0 && pu <= u && pv >= 0 && pv <= v && pz >= 0 && fitsVolumeExtent(pz))
   ) {
     throw new Error(`Invalid coordinates or side of port ${owner}/${id}`);
   }

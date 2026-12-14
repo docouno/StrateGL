@@ -7,6 +7,7 @@ import { packGraphColumns } from '../src/layout/pack.js';
 import { measure } from '../src/layout/shelves.js';
 import { drain } from '../src/layout/steps.js';
 import { produceGraphFromColumns } from '../src/progressive/produce.js';
+import { localLinks, weightedOrder } from '../src/layout/weighted-order.js';
 import { extractGraphColumns } from '../src/worker/input.js';
 import { defaultPrismsHeightSpec } from '../src/world/heights.js';
 
@@ -162,7 +163,48 @@ it.each([
     }
   }
   expect(maxStep).toBeLessThanOrEqual(4096);
-  expect(reads).toBeGreaterThanOrEqual(count * length);
+  expect(reads).toBe(count * length);
+});
+
+it('carries a cumulative work budget across small containers in weightedOrder', () => {
+  const groupCount = 60;
+  const perGroup = 250;
+  const totalNodes = groupCount * perGroup;
+  const containers = [
+    { id: 'root', parentId: null },
+    ...Array.from({ length: groupCount }, (_, g) => ({ id: 'g' + g, parentId: 'root' })),
+  ];
+  const nodes = Array.from({ length: totalNodes }, (_, i) => ({
+    id: 'n' + i,
+    containerId: 'g' + Math.floor(i / perGroup),
+  }));
+  const edges = [];
+  for (let g = 0; g < groupCount; g++) {
+    const base = g * perGroup;
+    for (let i = 0; i < perGroup; i++) {
+      const a = 'n' + (base + i);
+      const b = 'n' + (base + ((i + 1) % perGroup));
+      const c = 'n' + (base + ((i + 7) % perGroup));
+      edges.push(
+        { id: `e${g}_${i}_1`, source: { entityId: a }, target: { entityId: b }, directed: false },
+        { id: `e${g}_${i}_2`, source: { entityId: a }, target: { entityId: c }, directed: false },
+      );
+    }
+  }
+  const input = { containers, nodes, landmarks: [], edges };
+  const { columns } = drain(extractGraphColumns(input, defaultPrismsHeightSpec()));
+  const adjacency = drain(localLinks([], columns.edges, columns.owners));
+  const groups = Array.from({ length: groupCount }, (_, g) => ({
+    members: Array.from({ length: perGroup }, (_, i) => g * perGroup + i),
+  }));
+  const steps = weightedOrder(groups as never, adjacency);
+  let yields = 0;
+  while (!steps.next().done) {
+    yields++;
+  }
+  // Each group alone is ~1,250 work (< 16,384), so cumulative budgeting across groups must yield >= 3 times.
+  expect(yields).toBeGreaterThanOrEqual(3);
+  expect(groups.every((g) => g.members.length === perGroup)).toBe(true);
 });
 
 it('checks port height before rounding and includes its exact local top in bounds', () => {

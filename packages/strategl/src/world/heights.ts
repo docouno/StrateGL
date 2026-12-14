@@ -273,7 +273,7 @@ export function resolveRuleHeightValues(
 }
 
 /** Compute the exact rendered actualHeight matching compileWorldPack().resolve(). */
-export function resolveRuleHeight(
+function resolveRuleHeight(
   rule: VariantHeightRule,
   envelopeF32: number,
   attributes: Record<string, unknown> | undefined,

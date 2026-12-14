@@ -40,7 +40,6 @@ export interface PlanRun {
 export interface InstancePage {
   readonly first: number;
   readonly end: number;
-  readonly portCount: number;
   readonly region: number;
   readonly full: string;
   readonly coarse: string;
@@ -345,7 +344,6 @@ export function prepareInstances(
     pages.push({
       first: start,
       end,
-      portCount,
       region,
       full: fullPage.id,
       coarse: coarsePage.id,

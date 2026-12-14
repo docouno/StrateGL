@@ -1042,4 +1042,122 @@ it('validates AbortSignalLike and reads signal/worldPack once in createWorkerTra
   });
   expect(signalReads).toBe(1);
   expect(packReads).toBe(0);
+
+  // Live non-aborted run reads both signal and worldPack exactly once.
+  let liveSignalReads = 0;
+  let livePackReads = 0;
+  const liveController = new AbortController();
+  const liveErrors: string[] = [];
+  const liveTransport = createWorkerTransport(() => {
+    throw new Error('use main thread');
+  });
+  let completed = false;
+  liveTransport.run({
+    input,
+    version,
+    get signal() {
+      liveSignalReads++;
+      return liveController.signal;
+    },
+    get worldPack() {
+      livePackReads++;
+      if (livePackReads > 1) {
+        throw new Error('worldPack read twice');
+      }
+      return Prisms;
+    },
+    onStart: () => {},
+    onOverview: () => {},
+    onComplete: () => {
+      completed = true;
+    },
+    onError: (reason) => liveErrors.push(reason),
+  });
+  expect(liveSignalReads).toBe(1);
+  expect(livePackReads).toBe(1);
+  liveController.abort();
+  expect(liveErrors).toEqual([]);
+  expect(completed).toBe(false);
+});
+
+it('keeps listenForAbort idempotent, resilient to throwing removeEventListener, and safe on sync abort', () => {
+  const lifetime1 = new AbortController();
+  let removals = 0;
+  let onAbort: (() => void) | undefined;
+  const throwingSignal = {
+    aborted: false,
+    addEventListener(_type: 'abort', listener: () => void) {
+      onAbort = listener;
+    },
+    removeEventListener() {
+      removals++;
+      throw new Error('host remove failed');
+    },
+  };
+  let abortCalls = 0;
+  const bound = listenForAbort(throwingSignal, () => abortCalls++, lifetime1.signal);
+  expect(bound).toBeDefined();
+  expect(onAbort).toBeDefined();
+  // Both explicit release and lifetime abort must be idempotent and never throw.
+  expect(() => bound!.release()).not.toThrow();
+  expect(() => bound!.release()).not.toThrow();
+  expect(() => lifetime1.abort()).not.toThrow();
+  expect(removals).toBe(1);
+  expect(abortCalls).toBe(0);
+
+  // Synchronous abort during dependent.addEventListener cleans up without returning a stale binding.
+  const lifetime2 = new AbortController();
+  let syncRemovals = 0;
+  const syncSignal = {
+    aborted: false,
+    addEventListener(_type: 'abort', listener: () => void) {
+      listener();
+    },
+    removeEventListener() {
+      syncRemovals++;
+    },
+  };
+  const syncBound = listenForAbort(syncSignal, () => lifetime2.abort(), lifetime2.signal);
+  expect(syncBound).toBeUndefined();
+  expect(lifetime2.signal.aborted).toBe(true);
+  expect(syncRemovals).toBe(1);
+});
+
+it('rejects container ports above MAX_VOLUME_EXTENT consistently before overview on worker and main paths', async () => {
+  const badPortGraph = {
+    containers: [
+      {
+        id: 'root',
+        parentId: null,
+        ports: [{ id: 'high', side: 'uMin' as const, u: 0, v: 0, z: 2 ** 32 + 1 }],
+      },
+    ],
+    nodes: [{ id: 'n0', containerId: 'root' }],
+    landmarks: [],
+    edges: [],
+  };
+  expect(() => layoutGraph(badPortGraph)).toThrow(/Invalid coordinates or side of port/);
+
+  const mainEvents: string[] = [];
+  await new Promise<void>((resolve) => {
+    const t = createWorkerTransport(() => {
+      throw new Error('main fallback');
+    });
+    t.run({
+      input: badPortGraph,
+      version,
+      onStart: () => mainEvents.push('start'),
+      onOverview: () => mainEvents.push('overview'),
+      onComplete: () => {
+        mainEvents.push('complete');
+        resolve();
+      },
+      onError: (reason) => {
+        mainEvents.push('error:' + reason);
+        resolve();
+      },
+    });
+  });
+  expect(mainEvents.some((e) => e === 'overview' || e === 'complete')).toBe(false);
+  expect(mainEvents.some((e) => e.startsWith('error:'))).toBe(true);
 });

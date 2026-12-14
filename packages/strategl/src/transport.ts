@@ -256,16 +256,17 @@ export function runTransport(
       return;
     }
     if (queued) {
-      verify(queued);
+      verify(queued, 'complete');
       queued = undefined;
     } else if (phase === 'complete') {
       waitForResult();
     }
   }
 
-  function verify(delivery: WireDelivery): void {
+  function verify(delivery: WireDelivery, expectedPhase: 'overview' | 'complete'): void {
     function* read(): Generator<void, GraphDelivery> {
       const result = yield* fromWire(delivery, rawInput);
+      check(result.phase === expectedPhase, 'Unexpected layout response');
       targets = yield* verifyWorkerDelivery(result, rawInput, layout, heightsMeta!, overview);
       return result;
     }
@@ -322,12 +323,13 @@ export function runTransport(
         (phase === 'overview' || phase === 'complete') && phase === delivery?.phase,
         'Unexpected layout response',
       );
+      const expectedPhase = phase;
       clearTimer();
       phase = phase === 'overview' ? 'complete' : 'checking';
       if (phase === 'checking' && !overview) {
         queued = delivery;
       } else {
-        verify(delivery);
+        verify(delivery, expectedPhase);
       }
     } catch (error) {
       if (!worker || signal.aborted) {

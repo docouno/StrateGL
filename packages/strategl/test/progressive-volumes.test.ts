@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { COARSE, FULL } from '../src/layout/detail.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
@@ -115,52 +115,69 @@ it('uploads multi-material detail volume chunks through the precomputed-bounds f
   if (delivery?.phase !== 'complete') {
     throw new Error('Missing complete graph');
   }
-  const uploaded = new Map<string, RenderChunk>();
-  const binding = drain(
-    prepareGraphScene(
-      delivery,
-      compileWorldPack(pack),
-      'multi',
-      undefined,
-      { maxInstances: 4096 },
-      {
-        state: 'ready',
-        batchSceneChunks(apply) {
-          apply();
+  const uploaded = new Map<
+    string,
+    { source: RenderChunk; bounds: descriptors.ChunkData['bounds'] }
+  >();
+  const validateSpy = vi.spyOn(descriptors, 'validateChunk');
+  try {
+    const binding = drain(
+      prepareGraphScene(
+        delivery,
+        compileWorldPack(pack),
+        'multi',
+        undefined,
+        { maxInstances: 4096 },
+        {
+          state: 'ready',
+          batchSceneChunks(apply) {
+            apply();
+          },
+          installSceneChunk(id, { source, bounds }) {
+            uploaded.set(id, { source, bounds });
+          },
+          setChunk(id, chunk) {
+            if (!chunk) {
+              uploaded.delete(id);
+            }
+          },
         },
-        installSceneChunk(id, { source }) {
-          uploaded.set(id, source);
-        },
-        setChunk(id, chunk) {
-          if (!chunk) {
-            uploaded.delete(id);
-          }
-        },
-      },
-    ),
-  );
-  const lazy = binding.lod.lazy!;
-  for (let part = 0; part < delivery.model.regions.length; part++) {
-    if (delivery.model.regions[part]!.rows.length > 0) {
-      lazy.ensureDetail(part, 'isometric', FULL);
-    }
-  }
-  const detail = binding.lod.detail.flat();
-  expect(detail.length).toBeGreaterThan(0);
-  let totalRows = 0;
-  let sawMultiMaterial = false;
-  for (const page of detail) {
-    const chunk = uploaded.get(page.full!.volume)!;
-    expect(chunk.volumes).toBeDefined();
-    for (const batch of chunk.volumes!) {
-      totalRows += batch.geometry.length / descriptors.INSTANCE_STRIDE;
-      expect(batch.bounds).toBeDefined();
-      if (Array.isArray(batch.material)) {
-        sawMultiMaterial = true;
-        expect(new Set(batch.material)).toEqual(new Set([materials[0], materials[1]]));
+      ),
+    );
+    validateSpy.mockClear();
+    const lazy = binding.lod.lazy!;
+    for (let part = 0; part < delivery.model.regions.length; part++) {
+      if (delivery.model.regions[part]!.rows.length > 0) {
+        lazy.ensureDetail(part, 'isometric', FULL);
       }
     }
+    // Every volume chunk must bypass validateChunk through the precomputed-bounds fast path.
+    for (const [chunk] of validateSpy.mock.calls) {
+      expect(chunk.volumes).toBeUndefined();
+    }
+    const detail = binding.lod.detail.flat();
+    expect(detail.length).toBeGreaterThan(0);
+    let totalRows = 0;
+    let sawMultiMaterial = false;
+    for (const page of detail) {
+      const entry = uploaded.get(page.full!.volume)!;
+      expect(entry.bounds).not.toBeNull();
+      expect(entry.bounds!.maxU).toBeGreaterThan(entry.bounds!.minU);
+      expect(entry.bounds!.maxZ).toBeGreaterThan(entry.bounds!.minZ);
+      const chunk = entry.source;
+      expect(chunk.volumes).toBeDefined();
+      for (const batch of chunk.volumes!) {
+        totalRows += batch.geometry.length / descriptors.INSTANCE_STRIDE;
+        expect(batch.bounds).toBeDefined();
+        if (Array.isArray(batch.material)) {
+          sawMultiMaterial = true;
+          expect(new Set(batch.material)).toEqual(new Set([materials[0], materials[1]]));
+        }
+      }
+    }
+    expect(sawMultiMaterial).toBe(true);
+    expect(totalRows).toBe(16 * 2);
+  } finally {
+    validateSpy.mockRestore();
   }
-  expect(sawMultiMaterial).toBe(true);
-  expect(totalRows).toBe(16 * 2);
 });

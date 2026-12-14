@@ -12,7 +12,7 @@ import type {
   PackedNode,
   SceneSnapshot,
 } from '../layout/snapshot.js';
-import type { SummaryTree, SummaryRegion } from '../layout/summary.js';
+import type { RuntimeSummaryRegion, RuntimeSummaryTree } from './selector.js';
 import {
   coarseSilhouette,
   getFastSilhouetteResolver,
@@ -34,7 +34,7 @@ type ObjectChunk = Pick<
 export interface PyramidPickView {
   readonly part: InternalPyramidPart;
   readonly world: CompiledWorldPack;
-  readonly model: SummaryTree;
+  readonly model: RuntimeSummaryTree;
   readonly objects: readonly PyramidObject[];
   readonly addresses: readonly PyramidAddress[];
   readonly silhouettes: readonly AssemblySilhouette[];
@@ -104,7 +104,7 @@ function collectRows(part: InternalPyramidPart) {
     );
   }
 
-  const regions = summaries.map((summary, i): SummaryRegion => {
+  const regions = summaries.map((summary, i): RuntimeSummaryRegion => {
     const peak = summary.peak;
     const rank = peak && ranks.get(peak.id)!;
     return {
@@ -130,7 +130,7 @@ function collectRows(part: InternalPyramidPart) {
       unloaded: i > 0,
     };
   });
-  const model: SummaryTree = {
+  const model: RuntimeSummaryTree = {
     regions,
     root: 0,
     regionByFragment: Int32Array.from(primaries),

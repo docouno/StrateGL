@@ -4,6 +4,8 @@ import {
   isPlainObject,
   isTypedArray,
   typedArrayBuffer,
+  typedArrayByteOffset,
+  typedArrayLength,
 } from '../guards.js';
 import { drain } from '../layout/steps.js';
 import { RUN_STRIDE, type SummaryCell } from '../layout/summary.js';
@@ -99,7 +101,7 @@ export function validateCellRuns(
   check(
     Number.isSafeInteger(end) &&
       end >= start &&
-      end <= runs.length &&
+      end <= typedArrayLength(runs) &&
       end % RUN_STRIDE === 0 &&
       (far
         ? end - start <= 4 * RUN_STRIDE && (blockCount === 0 ? end === start : end > start)
@@ -222,20 +224,29 @@ export function encodeCells(cells: readonly SummaryCell[]): CellTable {
 
 export function* decodeCells(table: CellTable, maxCells?: number): Generator<void, SummaryCell[]> {
   check(isPlainObject(table), 'Invalid summary sections');
-  const { values, runs } = table;
+  const { values: rawValues, runs: rawRuns } = table;
   check(
-    isTypedArray(values, 'Float64Array') &&
-      isAttachedArrayBuffer(typedArrayBuffer(values)) &&
-      isTypedArray(runs, 'Float64Array') &&
-      isAttachedArrayBuffer(typedArrayBuffer(runs)) &&
-      values.length % STRIDE === 0 &&
-      runs.length % RUN_STRIDE === 0 &&
-      (maxCells === undefined || values.length / STRIDE <= maxCells),
+    isTypedArray(rawValues, 'Float64Array') && isTypedArray(rawRuns, 'Float64Array'),
     'Invalid summary sections',
   );
+  const valuesBuf = typedArrayBuffer(rawValues);
+  const runsBuf = typedArrayBuffer(rawRuns);
+  const valuesLen = typedArrayLength(rawValues);
+  const runsLen = typedArrayLength(rawRuns);
+  check(
+    isAttachedArrayBuffer(valuesBuf) &&
+      isAttachedArrayBuffer(runsBuf) &&
+      valuesLen % STRIDE === 0 &&
+      runsLen % RUN_STRIDE === 0 &&
+      (maxCells === undefined || valuesLen / STRIDE <= maxCells),
+    'Invalid summary sections',
+  );
+  const values = new Float64Array(valuesBuf, typedArrayByteOffset(rawValues), valuesLen);
+  const runsByteOffset = typedArrayByteOffset(rawRuns);
+  const runs = new Float64Array(runsBuf, runsByteOffset, runsLen);
   const cells: SummaryCell[] = [];
   let start = 0;
-  for (let i = 0; i < values.length; i += STRIDE) {
+  for (let i = 0; i < valuesLen; i += STRIDE) {
     if (cells.length && !(cells.length % 1024)) {
       yield;
     }
@@ -320,7 +331,7 @@ export function* decodeCells(table: CellTable, maxCells?: number): Generator<voi
         'Invalid summary run values',
         'Mismatched summary run count',
       );
-      view = runs.subarray(start, end);
+      view = new Float64Array(runsBuf, runsByteOffset + start * 8, end - start);
       start = end;
     }
     cells.push({
@@ -349,6 +360,6 @@ export function* decodeCells(table: CellTable, maxCells?: number): Generator<voi
       runs: view,
     });
   }
-  check(start === runs.length, 'Unexpected summary runs');
+  check(start === runsLen, 'Unexpected summary runs');
   return cells;
 }

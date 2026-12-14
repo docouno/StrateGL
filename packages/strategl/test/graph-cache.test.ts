@@ -346,7 +346,8 @@ it('reads untrusted cache snapshot and input getters once during capture and fin
   expect(payloadReads).toBe(1);
   expect(captured.fingerprint).toBe(saved.fingerprint);
   expect(captured.checksum).toBe(saved.checksum);
-  expect(captured.rawPayload).toBe(saved.payload);
+  expect(captured.rawSnapshot).toBe(saved.payload.snapshot);
+  expect(captured.rawModel).toBe(saved.payload.model);
 
   // hashGraphInput must read ports and fallback attributes once each, and reject sparse footprints.
   let portsReads = 0;
@@ -397,4 +398,63 @@ it('reads untrusted cache snapshot and input getters once during capture and fin
       signal,
     ),
   ).rejects.toThrow(/Invalid graph cache footprint/);
+
+  // captureSnapshot reads payload fields and rawChunks.count once, uses intrinsic byteOffset, and caps region cells.
+  const hostPayload = structuredClone(saved.payload);
+  const realSnap = hostPayload.snapshot;
+  const realModel = hostPayload.model;
+  let snapReads = 0;
+  let modelReads = 0;
+  let countReads = 0;
+  const rawChunks = { ...realSnap.chunks };
+  Object.defineProperty(rawChunks, 'count', {
+    enumerable: true,
+    get() {
+      countReads++;
+      return realSnap.chunks.count;
+    },
+  });
+  const trackedSnap = { ...realSnap, chunks: rawChunks };
+  const trackedPayload = { ...hostPayload };
+  Object.defineProperty(trackedPayload, 'snapshot', {
+    enumerable: true,
+    get() {
+      snapReads++;
+      return trackedSnap;
+    },
+  });
+  Object.defineProperty(trackedPayload, 'model', {
+    enumerable: true,
+    get() {
+      modelReads++;
+      return realModel;
+    },
+  });
+  const captured2 = captureSnapshot(
+    { ...saved, payload: trackedPayload } as unknown as GraphSnapshot,
+    version,
+  );
+  expect(typeof captured2).not.toBe('string');
+  if (typeof captured2 !== 'string') {
+    await materializeSnapshot(captured2, signal);
+  }
+  expect(snapReads).toBe(1);
+  expect(modelReads).toBe(1);
+  expect(countReads).toBe(1);
+
+  const oversizedCellsPayload = structuredClone(saved.payload);
+  oversizedCellsPayload.model.regions[0] = {
+    ...oversizedCellsPayload.model.regions[0]!,
+    cells: new Array<number>(300).fill(0),
+  };
+  const oversizedCaptured = captureSnapshot(
+    { ...saved, payload: oversizedCellsPayload } as unknown as GraphSnapshot,
+    version,
+  );
+  expect(typeof oversizedCaptured).not.toBe('string');
+  if (typeof oversizedCaptured !== 'string') {
+    await expect(materializeSnapshot(oversizedCaptured, signal)).rejects.toThrow(
+      /Invalid summary cell ranks/,
+    );
+  }
 });

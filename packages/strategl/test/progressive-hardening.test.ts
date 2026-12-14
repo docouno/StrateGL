@@ -649,10 +649,26 @@ it('enforces exact Float64 peak spans, bounded fragment/cell/chunk geometry, and
     refs: overview.overviewIndex.refs,
   };
   const badBoxes = new Float64Array(new ArrayBuffer(overview.overviewIndex.boxes.byteLength));
+  badBoxes.set(overview.overviewIndex.boxes);
   Object.defineProperty(badBoxes, 'buffer', { value: overview.overviewIndex.boxes.buffer });
   expect(() => {
     drain(validateOverviewIndexSteps({ ...shadowedIndex, boxes: badBoxes }, [overview.root]));
-  }).toThrow(RangeError);
+  }).toThrow(/Invalid overview index sections/);
+
+  // Shadowed .byteOffset on an aliased indices view inside the same ArrayBuffer must be rejected.
+  const aliasedIndices = new Uint32Array(
+    overview.overviewIndex.boxes.buffer,
+    0,
+    overview.overviewIndex.indices.length,
+  );
+  Object.defineProperty(aliasedIndices, 'byteOffset', {
+    value: overview.overviewIndex.indices.byteOffset,
+  });
+  expect(() => {
+    drain(
+      validateOverviewIndexSteps({ ...shadowedIndex, indices: aliasedIndices }, [overview.root]),
+    );
+  }).toThrow(/Invalid overview index sections/);
 
   const wire = toWire(overview);
   if (wire.phase !== 'overview') {
@@ -661,4 +677,130 @@ it('enforces exact Float64 peak spans, bounded fragment/cell/chunk geometry, and
   const nullBoundsWire = structuredClone(wire);
   Object.assign(nullBoundsWire.root.fragment, { bounds: null });
   expect(() => drain(fromWire(nullBoundsWire, graph))).toThrow(RangeError);
+});
+
+it('blocks shadowed TypedArray methods, wire iterator/phase/kind TOCTOU, decoupled cell bounds, and invalid cached graphs', () => {
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'child', parentId: 'root' },
+    ],
+    nodes: [
+      { id: 'n0', containerId: 'root' },
+      { id: 'n1', containerId: 'child' },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const { overview, complete, meta } = completeFor(graph);
+
+  // 1. decodeCells ignores shadowed .subarray and .length on runs/values.
+  const ovWire = toWire(overview);
+  if (ovWire.phase !== 'overview') {
+    throw new Error('Expected overview wire');
+  }
+  const evilRuns = new Float64Array(12);
+  evilRuns.set(ovWire.root.cells.runs.subarray(0, 6), 0);
+  evilRuns.set([0, 0, 1, 1, 0, 1_000_000], 6);
+  const tamperedRuns = new Float64Array(ovWire.root.cells.runs);
+  Object.defineProperty(tamperedRuns, 'subarray', { value: () => evilRuns });
+  const decodedCells = drain(
+    decodeCells({ values: ovWire.root.cells.values, runs: tamperedRuns }, 256),
+  );
+  expect(decodedCells[0]!.runs.length).toBe(6);
+
+  const expectedCells = ovWire.root.cells.values.length / 18;
+  const expandingValues = new Float64Array(ovWire.root.cells.values);
+  let lenReads = 0;
+  Object.defineProperty(expandingValues, 'length', {
+    get() {
+      return ++lenReads <= 2 ? ovWire.root.cells.values.length : 18_000_000;
+    },
+  });
+  expect(
+    drain(decodeCells({ values: expandingValues, runs: ovWire.root.cells.runs }, expectedCells))
+      .length,
+  ).toBe(expectedCells);
+
+  // 2. fromWire rejects forged Symbol.iterator, double-read region.kind, and projects children/rows.
+  const compWire = toWire(complete);
+  if (compWire.phase !== 'complete') {
+    throw new Error('Expected complete wire');
+  }
+  const iterWire = structuredClone(compWire);
+  Object.defineProperty(iterWire.model.regions, Symbol.iterator, {
+    value() {
+      throw new Error('Symbol.iterator must not be invoked');
+    },
+  });
+  const iterDecoded = drain(fromWire(iterWire, graph));
+  expect(iterDecoded.phase).toBe('complete');
+
+  const kindFlipWire = structuredClone(compWire);
+  let kindReads = 0;
+  const r1 = kindFlipWire.model.regions[1]!;
+  Object.defineProperty(r1, 'kind', {
+    enumerable: true,
+    get() {
+      return ++kindReads === 1 ? 'group' : 'primary';
+    },
+  });
+  Object.assign(r1.bounds, { maxU: r1.bounds.maxU + 5 });
+  const decodedKind = drain(fromWire(kindFlipWire, graph));
+  expect(kindReads).toBe(1);
+  expect(decodedKind.phase === 'complete' && decodedKind.model.regions[1]!.kind).toBe('group');
+
+  // 3. Decoupled near cell.bounds vs cell.u/spanU is rejected.
+  const decoupled = structuredClone(complete);
+  const cell0 = decoupled.model.regions[0]!.cells[0]!;
+  Object.assign(cell0.bounds, {
+    minU: cell0.bounds.minU + 1,
+    maxU: cell0.bounds.maxU + 1,
+  });
+  expect(() => drain(verifyWorkerDelivery(decoupled, graph, {}, meta, overview))).toThrow(
+    /Invalid summary grid cell/,
+  );
+
+  // 4. Swapped root fragment (child placed at index 0) is rejected even when peak fragmentIndex matches.
+  const swappedWire = structuredClone(compWire);
+  swappedWire.snapshot.fragments.owners.set([1, 0]);
+  for (const peak of new Set(swappedWire.model.regions.map((reg) => reg.peak))) {
+    if (peak) {
+      Object.assign(peak, { fragmentIndex: 1 - peak.fragmentIndex });
+    }
+  }
+  const swapped = drain(fromWire(swappedWire, graph));
+  expect(() => drain(verifyWorkerDelivery(swapped, graph, {}, meta, overview))).toThrow(
+    /Graph root changed|Invalid graph root/,
+  );
+
+  // 5. Degenerate non-distinct local span (1e-30 at non-zero coordinate) is rejected.
+  const degSnap = structuredClone(complete);
+  degSnap.snapshot.chunks[0]!.nodes.spanU[0] = 1e-30;
+  expect(() => drain(verifyWorkerDelivery(degSnap, graph, {}, meta, overview))).toThrow(
+    /Invalid graph node row/,
+  );
+
+  // 6. verifyCachedDelivery rejects maxHeightZ > MAX_VOLUME_EXTENT, container cycles, duplicate IDs, and NaN ports.
+  const hugeZ = structuredClone(complete);
+  Object.assign(hugeZ.model.regions[0]!.bounds, { maxHeightZ: 2 ** 32 + 1 });
+  expect(() => drain(verifyCachedDelivery(hugeZ, graph, {}))).toThrow(/Invalid graph root/);
+
+  const cyclic = structuredClone(complete);
+  Object.assign(cyclic.snapshot.containers[0]!, { parentId: 'child' });
+  expect(() => drain(verifyCachedDelivery(cyclic, graph, {}))).toThrow(
+    /Invalid graph container hierarchy|Container cycle/,
+  );
+
+  const dupId = structuredClone(complete);
+  Object.assign(dupId.snapshot.nodes[1]!, { id: 'n0' });
+  expect(() => drain(verifyCachedDelivery(dupId, graph, {}))).toThrow(/Invalid graph node ID/);
+
+  const nanPort = structuredClone(complete);
+  Object.assign(nanPort.snapshot.nodes[0]!, {
+    ports: [{ id: 'bad', side: 'uMin', u: 0, v: 0, z: Number.NaN }],
+  });
+  expect(() => drain(verifyCachedDelivery(nanPort, graph, {}))).toThrow(
+    /Invalid coordinates or side of port/,
+  );
 });

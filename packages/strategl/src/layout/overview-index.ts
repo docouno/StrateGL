@@ -5,6 +5,7 @@ import {
   isPlainObject,
   isTypedArrayWithLength,
   typedArrayBuffer,
+  typedArrayByteOffset,
 } from '../guards.js';
 import {
   INDEX_BATCH,
@@ -221,17 +222,24 @@ export function* validateOverviewIndexSteps(
   );
   const boxesBuffer = typedArrayBuffer(boxes);
   const bufferByteLength = arrayBufferByteLength(boxesBuffer, 'Invalid overview index sections');
+  const boxesOffset = typedArrayByteOffset(boxes);
+  const indicesOffset = typedArrayByteOffset(indices);
+  const levelsOffset = typedArrayByteOffset(levels);
+  const refsOffset = typedArrayByteOffset(refs);
+  const boxesBytes = nodes * 6 * 8;
+  const indicesBytes = nodes * 4;
+  const levelsBytes = levelCount * 4;
+  const refsBytes = count * 2 * 4;
   check(
     isAttachedArrayBuffer(boxesBuffer) &&
       boxesBuffer === typedArrayBuffer(indices) &&
       boxesBuffer === typedArrayBuffer(levels) &&
       boxesBuffer === typedArrayBuffer(refs) &&
-      boxes.byteOffset === (section?.offset ?? 0) &&
-      indices.byteOffset === boxes.byteOffset + boxes.byteLength &&
-      levels.byteOffset === indices.byteOffset + indices.byteLength &&
-      refs.byteOffset === levels.byteOffset + levels.byteLength &&
-      refs.byteOffset + refs.byteLength ===
-        (section ? section.offset + section.byteLength : bufferByteLength),
+      boxesOffset === (section?.offset ?? 0) &&
+      indicesOffset === boxesOffset + boxesBytes &&
+      levelsOffset === indicesOffset + indicesBytes &&
+      refsOffset === levelsOffset + levelsBytes &&
+      refsOffset + refsBytes === (section ? section.offset + section.byteLength : bufferByteLength),
     'Invalid overview index sections',
   );
   yield* validatePackedTree(

@@ -1,17 +1,24 @@
 import {
   check,
+  dataViewBuffer,
+  dataViewByteLength,
+  dataViewByteOffset,
   hasPlainObject,
   isArrayObject,
   isAttachedArrayBuffer,
+  isDataView,
   isPlainObject,
   isTypedArray,
   typedArrayBuffer,
+  typedArrayByteLength,
+  typedArrayByteOffset,
   typedArrayLength,
 } from '../guards.js';
 import type { GroundColumns, ObjectColumns } from '../layout/columns.js';
 import type { Attributes, LayoutGraph, Port } from '../layout/model.js';
 import type { OverviewIndex } from '../layout/overview-index.js';
 import type { SpatialIndex } from '../layout/spatial-index.js';
+import { FAR_GRID_SIDE } from '../layout/summary-grid.js';
 import { snapshotWorldPack } from '../world/compile.js';
 import type { WorldPack } from '../world/types.js';
 import type { CompleteDelivery } from './produce.js';
@@ -53,7 +60,9 @@ export interface CapturedGraphSnapshot {
   readonly version: GraphVersion;
   readonly fingerprint: string;
   readonly checksum: string;
-  readonly rawPayload: WireComplete;
+  readonly rawSnapshot: WireComplete['snapshot'];
+  readonly rawFragments: WireComplete['snapshot']['fragments'];
+  readonly rawModel: WireComplete['model'];
   readonly buffers: ClonedWireBuffers;
 }
 
@@ -201,15 +210,27 @@ class PageHasher {
   }
 }
 
-function viewTag(view: ArrayBufferView): string {
-  return Object.prototype.toString.call(view);
-}
-
-function viewBuffer(view: ArrayBufferView): ArrayBuffer {
-  const tag = viewTag(view);
-  const buffer = tag === '[object DataView]' ? (view as DataView).buffer : typedArrayBuffer(view);
+function readViewSlice(view: ArrayBufferView): {
+  readonly tag: string;
+  readonly bytes: Uint8Array;
+} {
+  let tag: string;
+  let buffer: ArrayBuffer;
+  let byteOffset: number;
+  let byteLength: number;
+  if (isDataView(view)) {
+    tag = '[object DataView]';
+    buffer = dataViewBuffer(view);
+    byteOffset = dataViewByteOffset(view);
+    byteLength = dataViewByteLength(view);
+  } else {
+    tag = Object.prototype.toString.call(view);
+    buffer = typedArrayBuffer(view);
+    byteOffset = typedArrayByteOffset(view);
+    byteLength = typedArrayByteLength(view);
+  }
   check(isAttachedArrayBuffer(buffer), 'Detached graph cache buffer');
-  return buffer;
+  return { tag, bytes: new Uint8Array(buffer, byteOffset, byteLength) };
 }
 
 async function hashGeneric(
@@ -226,18 +247,19 @@ async function hashGeneric(
   } else if (typeof value === 'string') {
     await hasher.str(value, signal);
   } else if (Array.isArray(value)) {
+    const len = value.length;
     hasher.byte(6);
-    hasher.u32(value.length);
-    for (let i = 0; i < value.length; i++) {
+    hasher.u32(len);
+    for (let i = 0; i < len; i++) {
       check(Object.hasOwn(value, i), 'Sparse graph cache input');
       await hashGeneric(hasher, value[i], signal, depth + 1);
     }
   } else if (ArrayBuffer.isView(value)) {
-    const buffer = viewBuffer(value);
+    const { tag, bytes } = readViewSlice(value);
     hasher.byte(7);
-    hasher.strSync(viewTag(value));
-    hasher.u32(value.byteLength);
-    await hasher.bytes(new Uint8Array(buffer, value.byteOffset, value.byteLength), signal);
+    hasher.strSync(tag);
+    hasher.u32(bytes.byteLength);
+    await hasher.bytes(bytes, signal);
   } else {
     check(isPlainObject(value), 'Unsupported graph cache input');
     hasher.byte(8);
@@ -256,25 +278,23 @@ async function hashGeneric(
 
 async function hashPorts(
   hasher: PageHasher,
-  ports: readonly Port[] | undefined,
+  ports: readonly Port[],
   signal: AbortSignal,
 ): Promise<void> {
-  if (ports === undefined) {
-    hasher.byte(1);
-    return;
-  }
   check(isArrayObject(ports), 'Invalid graph cache ports');
+  const len = ports.length;
   hasher.byte(6);
-  hasher.u32(ports.length);
-  for (let i = 0; i < ports.length; i++) {
+  hasher.u32(len);
+  for (let i = 0; i < len; i++) {
     check(Object.hasOwn(ports, i), 'Sparse graph cache ports');
     const p = ports[i]!;
     check(hasPlainObject(p), 'Invalid graph cache port');
-    await hasher.str(p.id, signal);
-    await hasher.str(p.side, signal);
-    hasher.f64(p.u);
-    hasher.f64(p.v);
-    hasher.f64(p.z);
+    const { id, side, u, v, z } = p;
+    await hasher.str(id, signal);
+    await hasher.str(side, signal);
+    hasher.f64(u);
+    hasher.f64(v);
+    hasher.f64(z);
     if (hasher.needsFlush()) {
       await hasher.flushPages(signal);
     }
@@ -394,8 +414,9 @@ async function hashGraphInput(
       isArrayObject(edges),
     'Invalid graph cache tables',
   );
-  hasher.u32(containers.length);
-  for (let i = 0; i < containers.length; i++) {
+  const containerCount = containers.length;
+  hasher.u32(containerCount);
+  for (let i = 0; i < containerCount; i++) {
     check(Object.hasOwn(containers, i), 'Sparse graph cache containers');
     const c = containers[i]!;
     check(hasPlainObject(c), 'Invalid graph cache container');
@@ -424,8 +445,9 @@ async function hashGraphInput(
       await hasher.flushPages(signal);
     }
   }
-  hasher.u32(nodes.length);
-  for (let i = 0; i < nodes.length; i++) {
+  const nodeCount = nodes.length;
+  hasher.u32(nodeCount);
+  for (let i = 0; i < nodeCount; i++) {
     check(Object.hasOwn(nodes, i), 'Sparse graph cache nodes');
     const n = nodes[i]!;
     check(hasPlainObject(n), 'Invalid graph cache node');
@@ -479,8 +501,9 @@ async function hashGraphInput(
       await hasher.flushPages(signal);
     }
   }
-  hasher.u32(landmarks.length);
-  for (let i = 0; i < landmarks.length; i++) {
+  const landmarkCount = landmarks.length;
+  hasher.u32(landmarkCount);
+  for (let i = 0; i < landmarkCount; i++) {
     check(Object.hasOwn(landmarks, i), 'Sparse graph cache landmarks');
     const lm = landmarks[i]!;
     check(hasPlainObject(lm), 'Invalid graph cache landmark');
@@ -539,8 +562,9 @@ async function hashGraphInput(
       await hasher.flushPages(signal);
     }
   }
-  hasher.u32(edges.length);
-  for (let i = 0; i < edges.length; i++) {
+  const edgeCount = edges.length;
+  hasher.u32(edgeCount);
+  for (let i = 0; i < edgeCount; i++) {
     check(Object.hasOwn(edges, i), 'Sparse graph cache edges');
     const e = edges[i]!;
     check(hasPlainObject(e), 'Invalid graph cache edge');
@@ -669,10 +693,11 @@ async function hashWirePayload(
   };
   const hashView = async (view: ArrayBufferView): Promise<void> => {
     check(ArrayBuffer.isView(view), 'Invalid graph cache column');
-    hasher.strSync(viewTag(view));
-    hasher.u32(view.byteOffset);
-    hasher.u32(view.byteLength);
-    await hashBuffer(viewBuffer(view));
+    const { tag, bytes } = readViewSlice(view);
+    hasher.strSync(tag);
+    hasher.u32(bytes.byteOffset);
+    hasher.u32(bytes.byteLength);
+    await hashBuffer(bytes.buffer as ArrayBuffer);
   };
 
   hasher.strSync(payload.phase);
@@ -801,10 +826,14 @@ async function hashWirePayload(
         await hasher.flushPages(signal);
       }
     }
-    hasher.u32(r.cells.length);
-    for (let k = 0; k < r.cells.length; k++) {
+    const cellCount = r.cells.length;
+    hasher.u32(cellCount);
+    for (let k = 0; k < cellCount; k++) {
       check(Object.hasOwn(r.cells, k), 'Sparse graph cache cells');
       hasher.u32(r.cells[k]!);
+      if (k && !(k & 4095) && hasher.needsFlush()) {
+        await hasher.flushPages(signal);
+      }
     }
     if (r.peak === null) {
       hasher.byte(0);
@@ -865,18 +894,14 @@ async function snapshotChecksum(
  * of a WireComplete payload (O(1) JS object work regardless of graph size), so immediate host
  * transfers after setGraph() cannot detach or zero out buffer views.
  */
-function cloneWireBuffers(payload: WireComplete): ClonedWireBuffers {
-  check(
-    isPlainObject(payload) &&
-      isPlainObject(payload.index) &&
-      isPlainObject(payload.overviewIndex) &&
-      isPlainObject(payload.snapshot) &&
-      isPlainObject(payload.snapshot.fragments) &&
-      isPlainObject(payload.snapshot.chunks) &&
-      isPlainObject(payload.model) &&
-      isPlainObject(payload.model.cells),
-    'Invalid graph cache payload',
-  );
+function cloneWireBuffers(
+  rawIdx: WireComplete['index'],
+  rawOv: WireComplete['overviewIndex'],
+  rawFragments: WireComplete['snapshot']['fragments'],
+  rawChunks: WireComplete['snapshot']['chunks'],
+  rawModel: WireComplete['model'],
+  rawCells: WireComplete['model']['cells'],
+): ClonedWireBuffers {
   const buffers = new Map<ArrayBuffer, ArrayBuffer>();
   function cloneBuf(buf: unknown): ArrayBuffer {
     check(isAttachedArrayBuffer(buf), 'Invalid graph cache buffer');
@@ -889,19 +914,35 @@ function cloneWireBuffers(payload: WireComplete): ClonedWireBuffers {
   }
   function cloneF64(v: unknown): Float64Array<ArrayBuffer> {
     check(isTypedArray(v, 'Float64Array'), 'Invalid Float64Array column');
-    return new Float64Array(cloneBuf(typedArrayBuffer(v)), v.byteOffset, typedArrayLength(v));
+    return new Float64Array(
+      cloneBuf(typedArrayBuffer(v)),
+      typedArrayByteOffset(v),
+      typedArrayLength(v),
+    );
   }
   function cloneF32(v: unknown): Float32Array<ArrayBuffer> {
     check(isTypedArray(v, 'Float32Array'), 'Invalid Float32Array column');
-    return new Float32Array(cloneBuf(typedArrayBuffer(v)), v.byteOffset, typedArrayLength(v));
+    return new Float32Array(
+      cloneBuf(typedArrayBuffer(v)),
+      typedArrayByteOffset(v),
+      typedArrayLength(v),
+    );
   }
   function cloneU32(v: unknown): Uint32Array<ArrayBuffer> {
     check(isTypedArray(v, 'Uint32Array'), 'Invalid Uint32Array column');
-    return new Uint32Array(cloneBuf(typedArrayBuffer(v)), v.byteOffset, typedArrayLength(v));
+    return new Uint32Array(
+      cloneBuf(typedArrayBuffer(v)),
+      typedArrayByteOffset(v),
+      typedArrayLength(v),
+    );
   }
   function cloneI32(v: unknown): Int32Array<ArrayBuffer> {
     check(isTypedArray(v, 'Int32Array'), 'Invalid Int32Array column');
-    return new Int32Array(cloneBuf(typedArrayBuffer(v)), v.byteOffset, typedArrayLength(v));
+    return new Int32Array(
+      cloneBuf(typedArrayBuffer(v)),
+      typedArrayByteOffset(v),
+      typedArrayLength(v),
+    );
   }
   function cloneObjectCols(cols: unknown): ObjectColumns {
     check(isPlainObject(cols), 'Invalid object columns');
@@ -927,12 +968,9 @@ function cloneWireBuffers(payload: WireComplete): ClonedWireBuffers {
     };
   }
 
-  const { index: rawIdx, overviewIndex: rawOv, snapshot, model } = payload;
-  const rawChunks = snapshot.chunks;
+  const chunkCount = rawChunks.count;
   check(
-    typeof rawChunks.count === 'number' &&
-      Number.isSafeInteger(rawChunks.count) &&
-      rawChunks.count >= 0,
+    typeof chunkCount === 'number' && Number.isSafeInteger(chunkCount) && chunkCount >= 0,
     'Invalid chunk count',
   );
   const index: SpatialIndex = {
@@ -951,7 +989,7 @@ function cloneWireBuffers(payload: WireComplete): ClonedWireBuffers {
     levels: cloneU32(rawOv.levels),
   };
   const chunks: WireChunks = {
-    count: rawChunks.count,
+    count: chunkCount,
     cellUV: cloneF64(rawChunks.cellUV),
     bounds: cloneF64(rawChunks.bounds),
     origins: cloneF64(rawChunks.origins),
@@ -965,13 +1003,13 @@ function cloneWireBuffers(payload: WireComplete): ClonedWireBuffers {
   return {
     index,
     overviewIndex,
-    fragmentOwners: cloneU32(snapshot.fragments.owners),
+    fragmentOwners: cloneU32(rawFragments.owners),
     chunks,
-    regionByFragment: cloneI32(model.regionByFragment),
-    regionByRank: cloneI32(model.regionByRank),
+    regionByFragment: cloneI32(rawModel.regionByFragment),
+    regionByRank: cloneI32(rawModel.regionByRank),
     cells: {
-      values: cloneF64(model.cells.values),
-      runs: cloneF64(model.cells.runs),
+      values: cloneF64(rawCells.values),
+      runs: cloneF64(rawCells.runs),
     },
   };
 }
@@ -980,11 +1018,14 @@ function* copyNumberListSteps(
   raw: unknown,
   label: string,
   work: { count: number },
+  maxLength?: number,
 ): Generator<void, number[]> {
   check(Array.isArray(raw), label);
   const arr: readonly unknown[] = raw;
-  const out = new Array<number>(arr.length);
-  for (let i = 0; i < arr.length; i++) {
+  const len = arr.length;
+  check(maxLength === undefined || len <= maxLength, label);
+  const out = new Array<number>(len);
+  for (let i = 0; i < len; i++) {
     if (++work.count >= 4096) {
       work.count = 0;
       yield;
@@ -999,17 +1040,19 @@ function* copyNumberListSteps(
 
 /** Cooperatively clone pure-JS WireComplete metadata and attach already-cloned private buffers. */
 function* cloneWireMetadata(
-  payload: WireComplete,
+  rawSnapshot: WireComplete['snapshot'],
+  rawFragments: WireComplete['snapshot']['fragments'],
+  rawModel: WireComplete['model'],
   cloned: ClonedWireBuffers,
 ): Generator<void, WireComplete> {
-  const { snapshot, model } = payload;
-  const { schemaVersion, geometryRevision, origin: rawOrigin, fragments: rawFragments } = snapshot;
-  check(isPlainObject(rawOrigin) && isPlainObject(rawFragments), 'Invalid snapshot origin');
+  const { schemaVersion, geometryRevision, origin: rawOrigin } = rawSnapshot;
+  check(isPlainObject(rawOrigin), 'Invalid snapshot origin');
   const { u: originU, v: originV } = rawOrigin;
   const rawRows = rawFragments.rows;
   check(Array.isArray(rawRows), 'Invalid fragment rows');
-  const rows = new Array<WireComplete['snapshot']['fragments']['rows'][number]>(rawRows.length);
-  for (let i = 0; i < rawRows.length; i++) {
+  const rowCount = rawRows.length;
+  const rows = new Array<WireComplete['snapshot']['fragments']['rows'][number]>(rowCount);
+  for (let i = 0; i < rowCount; i++) {
     if (i && !(i % 1024)) {
       yield;
     }
@@ -1028,13 +1071,14 @@ function* cloneWireMetadata(
     };
   }
 
-  const { root: modelRoot, regions: rawRegions } = model;
+  const { root: modelRoot, regions: rawRegions } = rawModel;
   check(Array.isArray(rawRegions), 'Invalid summary regions');
+  const regionCount = rawRegions.length;
   const sharedCells = new Map<readonly number[], number[]>();
   const sharedPeaks = new Map<object, WireComplete['model']['regions'][number]['peak']>();
-  const regions = new Array<WireComplete['model']['regions'][number]>(rawRegions.length);
+  const regions = new Array<WireComplete['model']['regions'][number]>(regionCount);
   const work = { count: 0 };
-  for (let i = 0; i < rawRegions.length; i++) {
+  for (let i = 0; i < regionCount; i++) {
     if (i && !(i % 256)) {
       yield;
     }
@@ -1065,7 +1109,12 @@ function* cloneWireMetadata(
     const { minU, minV, minZ, maxU, maxV, maxHeightZ } = rawBounds;
     let cellsCopy = sharedCells.get(rawCells);
     if (!cellsCopy) {
-      cellsCopy = yield* copyNumberListSteps(rawCells, 'Invalid summary cell ranks', work);
+      cellsCopy = yield* copyNumberListSteps(
+        rawCells,
+        'Invalid summary cell ranks',
+        work,
+        FAR_GRID_SIDE * FAR_GRID_SIDE,
+      );
       sharedCells.set(rawCells, cellsCopy);
     }
     const rowsCopy = yield* copyNumberListSteps(rawRegionRows, 'Invalid summary rows', work);
@@ -1171,18 +1220,42 @@ export function captureSnapshot(
   if (
     typeof storedFingerprint !== 'string' ||
     typeof checksum !== 'string' ||
-    !isPlainObject(payload) ||
-    payload.phase !== 'complete'
+    !isPlainObject(payload)
   ) {
     return UNKNOWN_FORMAT;
   }
-  const buffers = cloneWireBuffers(payload);
+  const {
+    phase,
+    index: rawIdx,
+    overviewIndex: rawOv,
+    snapshot: rawSnapshot,
+    model: rawModel,
+  } = payload;
+  if (phase !== 'complete') {
+    return UNKNOWN_FORMAT;
+  }
+  check(
+    isPlainObject(rawIdx) &&
+      isPlainObject(rawOv) &&
+      isPlainObject(rawSnapshot) &&
+      isPlainObject(rawModel),
+    'Invalid graph cache payload',
+  );
+  const { fragments: rawFragments, chunks: rawChunks } = rawSnapshot;
+  const { cells: rawCells } = rawModel;
+  check(
+    isPlainObject(rawFragments) && isPlainObject(rawChunks) && isPlainObject(rawCells),
+    'Invalid graph cache payload',
+  );
+  const buffers = cloneWireBuffers(rawIdx, rawOv, rawFragments, rawChunks, rawModel, rawCells);
   return {
     format: FORMAT,
     version,
     fingerprint: storedFingerprint,
     checksum,
-    rawPayload: payload,
+    rawSnapshot,
+    rawFragments,
+    rawModel,
     buffers,
   };
 }
@@ -1206,7 +1279,12 @@ export async function materializeSnapshot(
   signal: AbortSignal,
 ): Promise<StoredGraphSnapshot> {
   const payload = await runStepsPromise(
-    cloneWireMetadata(captured.rawPayload, captured.buffers),
+    cloneWireMetadata(
+      captured.rawSnapshot,
+      captured.rawFragments,
+      captured.rawModel,
+      captured.buffers,
+    ),
     signal,
   );
   return {

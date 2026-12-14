@@ -45,7 +45,9 @@ export function coverageChecksum(
           ranks[j + 1] = v;
         }
       } else {
-        ranks.set(members.subarray(start, start + count), 0);
+        for (let i = 0; i < count; i++) {
+          ranks[i] = members[start + i]!;
+        }
         ranks.subarray(0, count).sort();
       }
       for (let i = 0; i < count; i++) {

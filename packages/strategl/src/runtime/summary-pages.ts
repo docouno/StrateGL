@@ -468,6 +468,9 @@ export function createLazySummaryPages(
     priceBlocks,
     ensureSilhouette,
     ensureBlocks(part, mode) {
+      if (blockFlags[part]! & (mode === 'plan' ? MODE_PLAN : MODE_ISO)) {
+        return;
+      }
       drain(emitBlocksMode(part, mode, installLive, false));
     },
   };

@@ -53,7 +53,7 @@ export function checkScalar(key: string, value: Scalar): void {
 }
 
 export function* copyAttributeSteps(
-  input: Attributes,
+  input: Attributes | PackedAttributes,
   metadata: boolean,
   budget?: ReadBudget,
 ): Generator<void, Record<string, Scalar>> {

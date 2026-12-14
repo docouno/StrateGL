@@ -6,7 +6,9 @@ import {
   isTypedArray,
   isTypedArrayWithLength,
   typedArrayBuffer,
+  typedArrayLength,
 } from '../guards.js';
+import { copyAttributeSteps } from '../layout/attributes.js';
 import { readGeometryColumns, readObjectColumns } from '../layout/columns.js';
 import type { LayoutGraph, LayoutOptions } from '../layout/model.js';
 import { validateOverviewIndexSteps } from '../layout/overview-index.js';
@@ -17,8 +19,14 @@ import {
   validateFragmentTreeSteps,
 } from '../layout/spatial-index.js';
 import type { SummaryCell } from '../layout/summary.js';
-import { FAR_GRID_SIDE, RUN_STRIDE } from '../layout/summary-grid.js';
-import { isPhysicalSpan } from '../layout/validation.js';
+import { FAR_GRID_SIDE, NEAR_GRID_STEP, RUN_STRIDE } from '../layout/summary-grid.js';
+import {
+  checkId,
+  indexPortSteps,
+  isDistinctSpan,
+  isPhysicalSpan,
+  ReadBudget,
+} from '../layout/validation.js';
 import {
   hasValidOrigin,
   readValidBounds,
@@ -26,6 +34,7 @@ import {
 } from '../layout/validate-snapshot.js';
 import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from '../render/limits.js';
 import { coverageChecksum } from './checksum.js';
+import { EMPTY_ATTRS, EMPTY_PORTS } from './delivery.js';
 import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './produce.js';
 import { validateCellRuns, validateCellScalars } from './wire-cells.js';
 
@@ -37,6 +46,7 @@ export interface DeliveryHeightsMeta {
 }
 
 const UNSET = 0xffff_ffff;
+const MAX_NEAR_OVERHANG = 0x8000_0000;
 
 const cellBoundsScratch = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
 
@@ -57,10 +67,29 @@ function validateCellHeader(
       isNonNegativeFinite(cell.meanHeight) &&
       isTypedArray(cell.runs, 'Float64Array') &&
       isAttachedArrayBuffer(typedArrayBuffer(cell.runs)) &&
-      cell.runs.length % RUN_STRIDE === 0,
+      typedArrayLength(cell.runs) % RUN_STRIDE === 0,
     'Invalid summary grid cell',
   );
   readValidBounds(cell.bounds, cellBoundsScratch, 'Invalid summary grid cell');
+  const cellMinU = fragment.u + cell.u;
+  const cellMinV = fragment.v + cell.v;
+  const cellMaxU = cellMinU + cell.spanU;
+  const cellMaxV = cellMinV + cell.spanV;
+  const boundsMatchCell = cell.far
+    ? cellBoundsScratch.minU === cellMinU &&
+      cellBoundsScratch.minV === cellMinV &&
+      cellBoundsScratch.maxU === cellMaxU &&
+      cellBoundsScratch.maxV === cellMaxV
+    : cell.spanU <= NEAR_GRID_STEP &&
+      cell.spanV <= NEAR_GRID_STEP &&
+      cellBoundsScratch.minU <= cellMinU &&
+      cellBoundsScratch.minV <= cellMinV &&
+      cellBoundsScratch.maxU >= cellMaxU &&
+      cellBoundsScratch.maxV >= cellMaxV &&
+      cellMinU - cellBoundsScratch.minU <= MAX_NEAR_OVERHANG &&
+      cellBoundsScratch.maxU - cellMaxU <= MAX_NEAR_OVERHANG &&
+      cellMinV - cellBoundsScratch.minV <= MAX_NEAR_OVERHANG &&
+      cellBoundsScratch.maxV - cellMaxV <= MAX_NEAR_OVERHANG;
   check(
     cellBoundsScratch.minZ === 0 &&
       fitsWorldOrigin(cellBoundsScratch.minU) &&
@@ -75,7 +104,8 @@ function validateCellHeader(
       cellBoundsScratch.minU >= fragment.u &&
       cellBoundsScratch.minV >= fragment.v &&
       cellBoundsScratch.maxU <= fragment.u + fragment.spanU &&
-      cellBoundsScratch.maxV <= fragment.v + fragment.spanV,
+      cellBoundsScratch.maxV <= fragment.v + fragment.spanV &&
+      boundsMatchCell,
     'Invalid summary grid cell',
   );
   validateCellScalars(
@@ -104,11 +134,12 @@ function validateCellNearBounds(
     return;
   }
   const { runs, bounds } = cell;
+  const runLength = typedArrayLength(runs);
   const minRunU = bounds.minU - fragment.u;
   const minRunV = bounds.minV - fragment.v;
   const maxRunU = bounds.maxU - fragment.u;
   const maxRunV = bounds.maxV - fragment.v;
-  for (let r = 0; r < runs.length; r += RUN_STRIDE) {
+  for (let r = 0; r < runLength; r += RUN_STRIDE) {
     const ru = runs[r]!;
     const rv = runs[r + 1]!;
     const rsu = runs[r + 2]!;
@@ -154,19 +185,79 @@ export function* buildTargetDataFromSnapshot(
     if (i && !(i % 4096)) {
       yield;
     }
-    slots.set(containers[i]!.id, i);
+    const id = containers[i]!.id;
+    if (verifyStructure) {
+      check(
+        typeof id === 'string' && id.length > 0 && !slots.has(id),
+        'Invalid graph container ID',
+      );
+    }
+    slots.set(id, i);
+  }
+  if (verifyStructure) {
+    let rootCount = 0;
+    const parentSlots = new Int32Array(containerCount);
+    for (let i = 0; i < containerCount; i++) {
+      if (i && !(i % 4096)) {
+        yield;
+      }
+      const parentId = containers[i]!.parentId;
+      if (parentId === null) {
+        rootCount++;
+        parentSlots[i] = -1;
+      } else {
+        const parentSlot = slots.get(parentId);
+        check(
+          parentSlot !== undefined && parentSlot < containerCount,
+          'Invalid graph container hierarchy',
+        );
+        parentSlots[i] = parentSlot;
+      }
+    }
+    check(rootCount === 1, 'Invalid graph container hierarchy');
+    const visit = new Uint8Array(containerCount);
+    const chain: number[] = [];
+    let steps = 0;
+    for (let i = 0; i < containerCount; i++) {
+      if (visit[i] === 2) {
+        continue;
+      }
+      chain.length = 0;
+      let cur = i;
+      while (cur >= 0 && visit[cur] === 0) {
+        visit[cur] = 1;
+        chain.push(cur);
+        cur = parentSlots[cur]!;
+        if (++steps >= 4096) {
+          steps = 0;
+          yield;
+        }
+      }
+      check(cur < 0 || visit[cur] === 2, 'Container cycle in graph snapshot');
+      for (let k = 0; k < chain.length; k++) {
+        visit[chain[k]!] = 2;
+      }
+    }
   }
   for (let i = 0; i < nodeCount; i++) {
     if (i && !(i % 4096)) {
       yield;
     }
-    slots.set(nodes[i]!.id, containerCount + i);
+    const id = nodes[i]!.id;
+    if (verifyStructure) {
+      check(typeof id === 'string' && id.length > 0 && !slots.has(id), 'Invalid graph node ID');
+    }
+    slots.set(id, containerCount + i);
   }
   for (let i = 0; i < landmarkCount; i++) {
     if (i && !(i % 4096)) {
       yield;
     }
-    slots.set(landmarks[i]!.id, containerCount + nodeCount + i);
+    const id = landmarks[i]!.id;
+    if (verifyStructure) {
+      check(typeof id === 'string' && id.length > 0 && !slots.has(id), 'Invalid graph landmark ID');
+    }
+    slots.set(id, containerCount + nodeCount + i);
   }
 
   const boundsScratch = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
@@ -216,6 +307,20 @@ export function* buildTargetDataFromSnapshot(
       slot !== undefined && slot < containerCount && primaryFragments[slot] === UNSET,
       'Invalid graph fragment owner',
     );
+    if (verifyStructure) {
+      const owner = containers[slot]!;
+      if (fi === 0) {
+        check(
+          owner.parentId === null && fragment.spatialHostId === fragment.logicalContainerId,
+          'Invalid graph root',
+        );
+      } else {
+        check(
+          owner.parentId !== null && fragment.spatialHostId === owner.parentId,
+          'Invalid graph fragment owner',
+        );
+      }
+    }
     primaryFragments[slot] = fi;
   }
 
@@ -361,8 +466,8 @@ export function* buildTargetDataFromSnapshot(
               fitsVolumeExtent(u) &&
               fitsVolumeExtent(v) &&
               baseZ === 0 &&
-              isPhysicalSpan(su) &&
-              isPhysicalSpan(sv) &&
+              isDistinctSpan(ou, u, su) &&
+              isDistinctSpan(ov, v, sv) &&
               fitsVolumeCoordinate(u + su) &&
               fitsVolumeCoordinate(v + sv) &&
               Number.isFinite(env) &&
@@ -423,8 +528,8 @@ export function* buildTargetDataFromSnapshot(
               fitsVolumeExtent(u) &&
               fitsVolumeExtent(v) &&
               baseZ === 0 &&
-              isPhysicalSpan(su) &&
-              isPhysicalSpan(sv) &&
+              isDistinctSpan(ou, u, su) &&
+              isDistinctSpan(ov, v, sv) &&
               fitsVolumeCoordinate(u + su) &&
               fitsVolumeCoordinate(v + sv) &&
               Number.isFinite(env) &&
@@ -532,6 +637,7 @@ export function* verifyWorkerDelivery(
       rootExactBounds &&
       root.bounds.minZ === 0 &&
       root.bounds.maxHeightZ === meta.maximum &&
+      fitsVolumeExtent(root.bounds.maxHeightZ) &&
       root.count === meta.count &&
       (meta.count > 0 ? root.peak !== null : root.peak === null) &&
       (root.peak?.rank ?? -1) === meta.peakRank &&
@@ -563,9 +669,18 @@ export function* verifyWorkerDelivery(
           isPhysicalSpan(root.peak.spanV) &&
           Number.isFinite(root.peak.u + root.peak.spanU) &&
           Number.isFinite(root.peak.v + root.peak.spanV) &&
+          root.peak.u >= rootFragment.u &&
+          root.peak.v >= rootFragment.v &&
+          root.peak.u + root.peak.spanU <= rootFragment.u + rootFragment.spanU &&
+          root.peak.v + root.peak.spanV <= rootFragment.v + rootFragment.spanV &&
           Number.isFinite(root.peak.heightEnvelope) &&
           root.peak.heightEnvelope >= 0 &&
           fitsVolumeExtent(root.peak.heightEnvelope) &&
+          root.peak.heightEnvelope <= root.bounds.maxHeightZ &&
+          Number.isFinite(root.peak.height) &&
+          root.peak.height >= 0 &&
+          root.peak.height <=
+            Math.max(root.peak.heightEnvelope, Math.fround(root.peak.heightEnvelope)) &&
           root.peak.height === meta.peakHeight,
         'Invalid overview peak',
       );
@@ -622,7 +737,7 @@ export function* verifyWorkerDelivery(
           cell.blockCount,
           cell.runs,
           0,
-          cell.runs.length,
+          typedArrayLength(cell.runs),
           'Invalid summary grid cell',
           'Invalid summary grid cell',
           'Invalid summary grid cell',
@@ -641,7 +756,7 @@ export function* verifyWorkerDelivery(
           cell.blockCount,
           cell.runs,
           0,
-          cell.runs.length,
+          typedArrayLength(cell.runs),
           'Invalid summary grid cell',
           'Invalid summary grid cell',
           'Invalid summary grid cell',
@@ -699,7 +814,8 @@ export function* verifyWorkerDelivery(
   );
   if (overview) {
     check(
-      overview.root.fragment.spanU === root.fragment.spanU &&
+      overview.root.id === root.id &&
+        overview.root.fragment.spanU === root.fragment.spanU &&
         overview.root.fragment.spanV === root.fragment.spanV &&
         overview.root.extent === root.extent &&
         overview.root.peak?.u === root.peak?.u &&
@@ -746,9 +862,11 @@ export function* verifyWorkerDelivery(
   yield* validateFragmentTreeSteps(decodedIndex);
 
   const regionBounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+  const regionPrimary = new Int32Array(regions.length);
   const seenRanks = new Uint8Array(meta.count);
   const seenPrimaries = new Uint8Array(fragCount);
   const checkedCells = new Set<SummaryCell>();
+  const nodeCount = snapshot.nodes.length;
   let totalRows = 0;
   let totalPrimaries = 0;
   let work = 0;
@@ -791,6 +909,7 @@ export function* verifyWorkerDelivery(
         region.fragmentIndex >= 0 &&
         region.fragmentIndex < fragCount &&
         region.fragment === snapshot.fragments[region.fragmentIndex] &&
+        region.id === region.fragment.logicalContainerId &&
         isArrayObject(region.children) &&
         isArrayObject(region.rows) &&
         isArrayObject(region.cells) &&
@@ -800,11 +919,23 @@ export function* verifyWorkerDelivery(
     work += 1 + region.cells.length;
     if (region.kind === 'primary') {
       check(
-        regionByFragment[region.fragmentIndex] === i && !seenPrimaries[region.fragmentIndex],
+        region.bounds === region.fragment.bounds &&
+          regionByFragment[region.fragmentIndex] === i &&
+          !seenPrimaries[region.fragmentIndex] &&
+          (i === 0 ||
+            region.fragment.spatialHostId ===
+              regions[regionPrimary[region.parent]!]!.fragment.logicalContainerId),
         'Invalid primary summary mapping',
       );
+      regionPrimary[i] = i;
       seenPrimaries[region.fragmentIndex] = 1;
       totalPrimaries++;
+    } else {
+      check(
+        i > 0 && region.fragmentIndex === regions[region.parent]!.fragmentIndex,
+        'Invalid summary hierarchy',
+      );
+      regionPrimary[i] = regionPrimary[region.parent]!;
     }
     let cursor = i + 1;
     let childCountSum = 0;
@@ -852,12 +983,26 @@ export function* verifyWorkerDelivery(
           rank >= 0 &&
           rank < meta.count &&
           !seenRanks[rank] &&
-          regionByRank[rank] === i,
+          regionByRank[rank] === i &&
+          (rank < nodeCount
+            ? snapshot.nodes[rank]!.containerId
+            : snapshot.landmarks[rank - nodeCount]!.containerId) === region.id,
         'Invalid summary row rank',
       );
       seenRanks[rank] = 1;
       totalRows++;
     }
+
+    readValidBounds(region.bounds, regionBounds, 'Invalid summary bounds');
+    check(
+      regionBounds.minZ === 0 &&
+        fitsWorldOrigin(regionBounds.minU) &&
+        fitsWorldOrigin(regionBounds.minV) &&
+        fitsWorldOrigin(regionBounds.maxU) &&
+        fitsWorldOrigin(regionBounds.maxV) &&
+        fitsVolumeExtent(regionBounds.maxHeightZ),
+      'Invalid summary bounds',
+    );
 
     const cells = region.cells;
     check(
@@ -875,7 +1020,12 @@ export function* verifyWorkerDelivery(
       validateCellHeader(cell, region.fragment);
       check(
         cell.count <= region.count - regionCellCount &&
-          (!cell.far || cell.blockCount <= region.count),
+          (!cell.far ||
+            (cell.blockCount <= region.count &&
+              cellBoundsScratch.minU >= regionBounds.minU &&
+              cellBoundsScratch.minV >= regionBounds.minV &&
+              cellBoundsScratch.maxU <= regionBounds.maxU &&
+              cellBoundsScratch.maxV <= regionBounds.maxV)),
         'Invalid summary grid cell',
       );
       if (unchecked) {
@@ -889,7 +1039,7 @@ export function* verifyWorkerDelivery(
           cell.blockCount,
           cell.runs,
           0,
-          cell.runs.length,
+          typedArrayLength(cell.runs),
           'Invalid summary grid cell',
           'Invalid summary grid cell',
         );
@@ -913,7 +1063,6 @@ export function* verifyWorkerDelivery(
       'Invalid summary grid cell',
     );
 
-    readValidBounds(region.bounds, regionBounds, 'Invalid summary bounds');
     if (region.peak) {
       const peak = region.peak;
       const addr = peak.address;
@@ -975,7 +1124,8 @@ export function* verifyCachedDelivery(
   check(
     (count > 0 ? rootRegion.peak !== null : rootRegion.peak === null) &&
       Number.isFinite(rootRegion.bounds.maxHeightZ) &&
-      rootRegion.bounds.maxHeightZ >= 0,
+      rootRegion.bounds.maxHeightZ >= 0 &&
+      fitsVolumeExtent(rootRegion.bounds.maxHeightZ),
     'Invalid graph root',
   );
   const targets = yield* verifyWorkerDelivery(delivery, input, layout, {
@@ -984,5 +1134,72 @@ export function* verifyCachedDelivery(
     peakHeight: rootRegion.peak?.height ?? 0,
     maximum: rootRegion.bounds.maxHeightZ,
   });
+  const budget = new ReadBudget();
+  const { fragments, nodes, landmarks, chunks } = delivery.snapshot;
+  for (let fi = 0; fi < fragments.length; fi++) {
+    if (budget.spent()) {
+      yield;
+    }
+    const fragment = fragments[fi]!;
+    if (
+      fragment.ports !== EMPTY_PORTS &&
+      (!Array.isArray(fragment.ports) || fragment.ports.length > 0)
+    ) {
+      yield* indexPortSteps(
+        fragment.ports,
+        fragment.spanU,
+        fragment.spanV,
+        fragment.logicalContainerId,
+        budget,
+      );
+    }
+  }
+  const nodeCount = nodes.length;
+  for (let i = 0; i < nodeCount; i++) {
+    if (i && !(i % 4096)) {
+      yield;
+    }
+    const node = nodes[i]!;
+    if (node.ports !== EMPTY_PORTS && (!Array.isArray(node.ports) || node.ports.length > 0)) {
+      const chunk = chunks[targets!.entityChunks[i]!]!;
+      const row = targets!.entityRows[i]!;
+      const cols = chunk.nodes;
+      yield* indexPortSteps(
+        node.ports,
+        cols.spanU[row]!,
+        cols.spanV[row]!,
+        node.id,
+        budget,
+        Math.max(cols.heightEnvelope[row]!, chunk.bounds.maxHeightZ),
+      );
+    }
+    if (node.attributes !== EMPTY_ATTRS) {
+      yield* copyAttributeSteps(node.attributes, false, budget);
+    }
+  }
+  for (let i = 0; i < landmarks.length; i++) {
+    if (i && !(i % 4096)) {
+      yield;
+    }
+    const mark = landmarks[i]!;
+    checkId(mark.kind, 'landmark.kind');
+    if (mark.ports !== EMPTY_PORTS && (!Array.isArray(mark.ports) || mark.ports.length > 0)) {
+      const rank = nodeCount + i;
+      const chunk = chunks[targets!.entityChunks[rank]!]!;
+      const row = targets!.entityRows[rank]!;
+      const cols = chunk.landmarks;
+      yield* indexPortSteps(
+        mark.ports,
+        cols.spanU[row]!,
+        cols.spanV[row]!,
+        mark.id,
+        budget,
+        Math.max(cols.heightEnvelope[row]!, chunk.bounds.maxHeightZ),
+      );
+    }
+    if (mark.attributes !== EMPTY_ATTRS) {
+      yield* copyAttributeSteps(mark.attributes, false, budget);
+    }
+  }
   return targets!;
 }

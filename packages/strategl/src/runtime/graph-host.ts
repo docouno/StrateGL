@@ -54,6 +54,7 @@ export interface GraphHostOptions {
   readonly getPrewarmView: (bounds: Bounds) => PrewarmView | undefined;
   readonly getDebug: () => DebugFlags;
   readonly hasCompleteScene: () => boolean;
+  readonly hasMountedScene: () => boolean;
   readonly needsModeSwitch: () => boolean;
   readonly nextSceneId: () => number;
   readonly discardPresentation: () => void;
@@ -315,13 +316,14 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       }
       opening = undefined;
       host.mutate(() => {
-        if (host.clearGraph(previous, undefined, false)) {
-          try {
+        try {
+          const cleared = host.clearGraph(previous, undefined, false);
+          if (cleared || (!host.isDisposed() && !opening && !host.hasMountedScene())) {
             onGraphState?.({ stage: 'revoked', installation: previous.installation });
-          } finally {
-            if (!opening) {
-              host.flushPresentation();
-            }
+          }
+        } finally {
+          if (!opening) {
+            host.flushPresentation();
           }
         }
       });
@@ -334,6 +336,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
     takeForExplicitScene() {
       const previous = opening;
       opening = undefined;
+      starting = undefined;
       return previous;
     },
     dropPending,

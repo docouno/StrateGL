@@ -7,11 +7,10 @@ import {
   indexPortSteps,
   portNameSteps,
   ReadBudget,
-  readFootprint,
   readRow,
   uint32,
 } from '../layout/validation.js';
-import { MAX_VOLUME_EXTENT } from '../render/limits.js';
+import { fitsVolumeExtent, MAX_VOLUME_EXTENT } from '../render/limits.js';
 import {
   checkedEnvelope,
   landmarkRule,
@@ -166,7 +165,6 @@ function extractObjectBatch(
   const tableName = isNode ? 'nodes' : 'landmarks';
   const nodeRule: VariantHeightRule = heightSpec.node;
   const defaultStageMaxZ = nodeRule.stages[0]!.maxZ;
-  const size = { spanU: 1, spanV: 1 };
   let idUnits = state.idUnits;
   let unitOffset = state.unitOffset;
   let maximum = state.maximum;
@@ -220,19 +218,18 @@ function extractObjectBatch(
     let sv = 1;
     const fp = row.footprint;
     if (fp !== undefined) {
-      if (Array.isArray(fp) && fp.length === 2 && Object.hasOwn(fp, 0) && Object.hasOwn(fp, 1)) {
-        const u0 = fp[0];
-        const v0 = fp[1];
-        if (u0 !== 1 || v0 !== 1) {
-          checkGridFootprint(id, u0, v0);
-          su = u0;
-          sv = v0;
+      if (!Array.isArray(fp) || fp.length !== 2 || !Object.hasOwn(fp, 0) || !Object.hasOwn(fp, 1)) {
+        throw new Error(`Invalid footprint of ${id}`);
+      }
+      const u0: unknown = fp[0];
+      const v0: unknown = fp[1];
+      if (u0 !== 1 || v0 !== 1) {
+        if (typeof u0 !== 'number' || typeof v0 !== 'number') {
+          throw new Error(`Invalid footprint of ${id}`);
         }
-      } else {
-        readFootprint(fp, id, size);
-        checkGridFootprint(id, size.spanU, size.spanV);
-        su = size.spanU;
-        sv = size.spanV;
+        checkGridFootprint(id, u0, v0);
+        su = u0;
+        sv = v0;
       }
     }
     spanU[rank] = su;
@@ -471,7 +468,8 @@ export function* extractGraphColumns(
 
   const checkOwn = Object.keys(Array.prototype).length > 0;
   const budget = new ReadBudget();
-  const hasEdges = rawEdges.length > 0;
+  const edgeCount = rawEdges.length;
+  const hasEdges = edgeCount > 0;
   const entityRanks = new Ranks(new Array<string>(n + cCount));
   const entityPorts = hasEdges ? new Map<number, Map<string, Port>>() : undefined;
 
@@ -510,7 +508,8 @@ export function* extractGraphColumns(
           sides.indexOf(side) < 0 ||
           !Number.isFinite(pu) ||
           !Number.isFinite(pv) ||
-          !Number.isFinite(pz)
+          !Number.isFinite(pz) ||
+          !(pz >= 0 && fitsVolumeExtent(pz))
         ) {
           throw new Error(`Invalid coordinates or side of port ${id}/${pid}`);
         }
@@ -752,7 +751,6 @@ export function* extractGraphColumns(
       ? state.idUnits.slice(0, state.unitOffset)
       : state.idUnits;
 
-  const edgeCount = rawEdges.length;
   const edgeFrom = new Uint32Array(edgeCount);
   const edgeTo = new Uint32Array(edgeCount);
   const edgeWeights = new Float64Array(edgeCount);

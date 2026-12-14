@@ -38,11 +38,30 @@ export function listenForAbort(
     abort();
     return;
   }
+  let released = false;
   function release(): void {
-    dependent.removeEventListener('abort', abort);
+    if (released) {
+      return;
+    }
+    released = true;
     lifetime.removeEventListener('abort', release);
+    try {
+      dependent.removeEventListener('abort', abort);
+    } catch {
+      // A broken host signal must not block teardown or release of owned resources.
+    }
   }
-  dependent.addEventListener('abort', abort, { once: true });
   lifetime.addEventListener('abort', release, { once: true });
+  try {
+    dependent.addEventListener('abort', abort, { once: true });
+  } catch (error) {
+    lifetime.removeEventListener('abort', release);
+    released = true;
+    throw error;
+  }
+  if (lifetime.aborted) {
+    release();
+    return;
+  }
   return { signal: dependent, release };
 }

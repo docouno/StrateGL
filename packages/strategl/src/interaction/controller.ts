@@ -445,7 +445,7 @@ export interface InteractionPresentation {
   /** Invalidate an installation synchronously, including any queued user events. */
   clear(installation: GraphInstallation | null, notifySceneRemoval?: boolean): void;
   /** Publish the explicit scene index validated before replacing the current source. */
-  setScene(targets: TargetIndex): void;
+  setScene(targets: TargetIndex, onCommit?: () => void): void;
   /** Rebind the current IDs to a candidate without publishing their new addresses. */
   stage(targets: TargetIndex): readonly HighlightTarget[];
   discard(): void;
@@ -453,6 +453,7 @@ export interface InteractionPresentation {
     view: TargetView | undefined,
     hover?: PickResult | null,
   ): readonly (HighlightTarget | string)[] | null | false;
+  isPrepared(): boolean;
   commit(): void;
   flush(): void;
 }
@@ -600,6 +601,7 @@ export function createInteractionControllerWithLifetime(
   let restoreId: string | null = null;
   let intent = { id: null as string | null, revision: 0 };
   let prepared: PreparedInteraction | undefined;
+  let preparedState: 'none' | 'noop' | 'active' = 'none';
   // A controlled host can retain a hidden ID. Only a fresh hit can revive its stale overlay.
   let displayedHover = hoveredId;
   if (!selectionControlled) {
@@ -1139,9 +1141,10 @@ export function createInteractionControllerWithLifetime(
         refresh(true);
       }
     },
-    setScene(nextIndex) {
+    setScene(nextIndex, onCommit) {
       if (nextIndex.snapshot === index.snapshot) {
         assertAttached(index);
+        onCommit?.();
         drain();
         return;
       }
@@ -1162,9 +1165,12 @@ export function createInteractionControllerWithLifetime(
 
         if (commit(nextIndex, nextSelection, nextHover, nextFocus)) {
           generation++;
+          prepared = undefined;
+          preparedState = 'none';
           restoreId = null;
           intent = { id: null, revision: intent.revision + 1 };
           pendingHoverProposal = undefined;
+          onCommit?.();
           notify();
           drain();
           return;
@@ -1196,6 +1202,7 @@ export function createInteractionControllerWithLifetime(
     },
     discard() {
       prepared = undefined;
+      preparedState = 'none';
       staged = undefined;
     },
     reset(wait, restoreHover = !wait) {
@@ -1213,7 +1220,9 @@ export function createInteractionControllerWithLifetime(
     },
     prepare(view, hit) {
       prepared = undefined;
+      preparedState = 'none';
       if (!staged && view === index.view && hit === undefined) {
+        preparedState = 'noop';
         return null;
       }
 
@@ -1277,15 +1286,28 @@ export function createInteractionControllerWithLifetime(
         hit,
         patch,
       };
+      preparedState = 'active';
       return patch?.changes ?? null;
+    },
+    isPrepared() {
+      return (
+        preparedState === 'noop' ||
+        (preparedState === 'active' &&
+          prepared !== undefined &&
+          isCurrent(prepared.owner, prepared.revision))
+      );
     },
     commit() {
       const frame = prepared;
       if (!frame || !isCurrent(frame.owner, frame.revision)) {
+        if (frame && isLive() && frame.owner === generation) {
+          dirtyInvalidate = true;
+        }
         presentation.discard();
         return;
       }
       prepared = undefined;
+      preparedState = 'none';
       const previousFocus = focusedTarget;
       const previousFocusId = focusedId;
       const next = staged?.index ?? index;

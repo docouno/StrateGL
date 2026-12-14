@@ -86,7 +86,22 @@ const typedArrayBufferGetter = /* @__PURE__ */ (() =>
 const typedArrayLengthGetter = /* @__PURE__ */ (() =>
   intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'length')!)();
 
+const typedArrayByteOffsetGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'byteOffset')!)();
+
+const typedArrayByteLengthGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'byteLength')!)();
+
 const NativeDataView = DataView;
+
+const dataViewBufferGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<DataView, ArrayBuffer>(DataView.prototype, 'buffer')!)();
+
+const dataViewByteOffsetGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<DataView, number>(DataView.prototype, 'byteOffset')!)();
+
+const dataViewByteLengthGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<DataView, number>(DataView.prototype, 'byteLength')!)();
 
 const arrayBufferByteLengthGetter = /* @__PURE__ */ (() =>
   intrinsicGetter<ArrayBuffer, number>(ArrayBuffer.prototype, 'byteLength')!)();
@@ -119,6 +134,35 @@ export function typedArrayBuffer(value: ArrayBufferView): ArrayBuffer {
 
 export function typedArrayLength(value: ArrayBufferView): number {
   return typedArrayLengthGetter.call(value);
+}
+
+export function typedArrayByteOffset(value: ArrayBufferView): number {
+  return typedArrayByteOffsetGetter.call(value);
+}
+
+export function typedArrayByteLength(value: ArrayBufferView): number {
+  return typedArrayByteLengthGetter.call(value);
+}
+
+export function isDataView(value: unknown): value is DataView {
+  try {
+    dataViewByteLengthGetter.call(value as DataView);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function dataViewBuffer(value: DataView): ArrayBuffer {
+  return dataViewBufferGetter.call(value);
+}
+
+export function dataViewByteOffset(value: DataView): number {
+  return dataViewByteOffsetGetter.call(value);
+}
+
+export function dataViewByteLength(value: DataView): number {
+  return dataViewByteLengthGetter.call(value);
 }
 
 export function isTypedArrayWithLength<Tag extends keyof TypedArrayTagMap>(
