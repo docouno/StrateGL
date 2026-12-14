@@ -4,7 +4,8 @@ import type {
   InteractionTarget,
 } from '../interaction/controller.js';
 import { idAtSlot, targetFor, type TargetIndex } from '../interaction/target-index.js';
-import type { SceneSnapshot } from '../layout/snapshot.js';
+import type { RowAddress } from '../layout/handle.js';
+import { isPyramidView, type SceneData } from './pyramid-view.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { ViewMode } from '../viewport/geometry.js';
@@ -29,7 +30,8 @@ type LodLayer = 'mandatory' | 'hover' | 'debug';
 type LodView = Pick<RegionView, 'targets' | 'detailAt'>;
 
 export interface GroundContour {
-  readonly chunk: number;
+  readonly originU: number;
+  readonly originV: number;
   readonly perimeter: Float64Array | undefined;
 }
 
@@ -61,7 +63,7 @@ interface Piece {
 interface Entry {
   target: HighlightTarget;
   readonly contours: Piece[];
-  ground?: Map<number, ResourceId>;
+  ground?: Map<GroundContour, ResourceId>;
   readonly decorations: Piece[];
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
 }
@@ -122,7 +124,7 @@ function dominantRole(target: HighlightTarget): HighlightRole {
 
 export function createHighlights(
   backend: Pick<RenderBackend, 'setChunk' | 'setOverlay'>,
-  snapshot: SceneSnapshot,
+  snapshot: SceneData,
   world: CompiledWorldPack,
   namespace: string,
   initialDebug: DebugFlags,
@@ -137,10 +139,13 @@ export function createHighlights(
   const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
   const chunkPages = snapshot.chunks.map(() => new Map<string, Map<string, Page>>());
   const dirty = new Set<Page>();
-  const fragmentRows = lod ? undefined : snapshot.fragments.map(() => [] as GroundPiece[]);
-  if (fragmentRows) {
-    for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-      const fragments = snapshot.chunks[ci]!.ground.fragmentIndex;
+  const pyramid = isPyramidView(snapshot) ? snapshot : undefined;
+  const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
+  const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
+  const fragmentRows = direct?.fragments.map(() => [] as GroundPiece[]);
+  if (direct && fragmentRows) {
+    for (let ci = 0; ci < direct.chunks.length; ci++) {
+      const fragments = direct.chunks[ci]!.ground.fragmentIndex;
       for (let row = 0; row < fragments.length; row++) {
         fragmentRows[fragments[row]!]!.push({ chunk: ci, row });
       }
@@ -152,9 +157,9 @@ export function createHighlights(
       piece.segments = [];
       appendFragmentPerimeter(
         piece.segments,
-        snapshot.origin,
-        snapshot.chunks[piece.chunk]!,
-        snapshot.fragments[fragmentIndex]!,
+        direct!.origin,
+        direct!.chunks[piece.chunk]!,
+        direct!.fragments[fragmentIndex]!,
       );
     }
     return piece.segments;
@@ -247,8 +252,21 @@ export function createHighlights(
     dirty.clear();
   }
 
-  function placement(target: Exclude<HighlightTarget | InteractionTarget, { kind: 'container' }>) {
-    const { chunk, kind, row } = target.address;
+  type HighlightObject = Exclude<HighlightTarget | InteractionTarget, { kind: 'container' }>;
+
+  function localRow(target: HighlightObject): RowAddress {
+    if (target.storage === 'snapshot') {
+      return target.address;
+    }
+    return {
+      chunk: pyramid!.ranks.get(target.id)!,
+      kind: target.kind === 'node' ? 'nodes' : 'landmarks',
+      row: 0,
+    };
+  }
+
+  function placement(target: HighlightObject) {
+    const { chunk, kind, row } = localRow(target);
     const owner = snapshot.chunks[chunk]!;
     const columns = owner[kind];
     const entity = snapshot[kind][columns.entityIndex[row]!]!;
@@ -259,6 +277,9 @@ export function createHighlights(
         ? { type: 'node', footprint, heightEnvelope }
         : { type: 'landmark', kind: target.landmarkKind, footprint, heightEnvelope };
     return {
+      chunk,
+      kind,
+      row,
       source,
       attributes: entity.attributes,
       footprint,
@@ -288,10 +309,13 @@ export function createHighlights(
   }
 
   function updateIso(entry: Entry, target: Exclude<HighlightTarget, { kind: 'container' }>): void {
-    const { chunk, kind, row } = target.address;
     const object = placement(target);
+    const { chunk, kind, row } = object;
     const role = dominantRole(target);
     for (const detail of ['full', 'coarse'] as const) {
+      if (pyramid && detail === 'full') {
+        continue;
+      }
       const { stage, scale, silhouette } = world.resolve({
         source: object.source,
         attributes: object.attributes,
@@ -325,7 +349,7 @@ export function createHighlights(
       return;
     }
     const object = placement(target);
-    const { chunk, kind, row } = target.address;
+    const { chunk, kind, row } = object;
     for (const mode of ['plan', 'isometric'] as const) {
       const segments = { outline: [] as number[], contact: [] as number[] };
       appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, debug);
@@ -338,6 +362,16 @@ export function createHighlights(
     }
   }
 
+  function releaseGround(entry: Entry): void {
+    if (!entry.ground) {
+      return;
+    }
+    for (const id of entry.ground.values()) {
+      backend.setChunk(id, null);
+    }
+    entry.ground.clear();
+  }
+
   function upsert(target: HighlightTarget): Entry {
     let entry = entries.get(target.id);
     if (entry && dominantRole(entry.target) === dominantRole(target)) {
@@ -347,7 +381,7 @@ export function createHighlights(
     if (entry) {
       remove(entry.contours);
       entry.isoShapes.clear();
-      entry.ground?.clear();
+      releaseGround(entry);
       entry.target = target;
     } else {
       entry = { target, contours: [], decorations: [], isoShapes: new Map() };
@@ -357,7 +391,7 @@ export function createHighlights(
     }
     const role = dominantRole(target);
     if (target.kind === 'container') {
-      if (!fragmentRows) {
+      if (target.storage !== 'snapshot' || !fragmentRows) {
         return entry;
       }
       for (const fragmentIndex of target.fragmentIndices) {
@@ -371,8 +405,7 @@ export function createHighlights(
         }
       }
     } else {
-      const { chunk, kind, row } = target.address;
-      const { u, v, footprint } = placement(target);
+      const { chunk, kind, row, u, v, footprint } = placement(target);
       const segments: number[] = [];
       addPolyline(
         segments,
@@ -403,6 +436,7 @@ export function createHighlights(
     forgetEstimate(id);
     const entry = entries.get(id);
     if (entry) {
+      releaseGround(entry);
       remove(entry.contours);
       remove(entry.decorations);
       entries.delete(id);
@@ -426,27 +460,25 @@ export function createHighlights(
       if (layer === 'debug') {
         return offset;
       }
-      // A grid container has one primary. Share its clipped field segments
-      // and upload a contour only when its chunk first enters the view.
-      const fragment = target.fragmentIndices[0]!;
-      const pages = (entry.ground ??= new Map<number, ResourceId>());
-      for (const { chunk, perimeter } of visibleGround(fragment)) {
+      // Ground pages have their own anchors, even in a package that has
+      // no object rows. Retain the contour by the resident page identity.
+      const fragment =
+        target.storage === 'snapshot' ? target.fragmentIndices[0]! : primary!.get(target.id)!;
+      const pages = (entry.ground ??= new Map<GroundContour, ResourceId>());
+      for (const piece of visibleGround(fragment)) {
+        const { originU, originV, perimeter } = piece;
         if (!perimeter) {
           continue;
         }
-        let id = pages.get(chunk);
+        let id = pages.get(piece);
         if (id === undefined) {
-          const piece = write(
-            chunk,
-            'ground',
-            fragment,
-            'container',
-            dominantRole(target),
-            perimeter,
-          );
-          entry.contours.push(piece);
-          id = piece.page.id;
-          pages.set(chunk, id);
+          id = namespace + nextPageId++;
+          backend.setChunk(id, { originU, originV, geometryRevision: 0 });
+          backend.setOverlay(id, {
+            revision: 1,
+            polylines: [{ ...stroke(field, dominantRole(target)), segments: perimeter }],
+          });
+          pages.set(piece, id);
         }
         out[offset++] = id;
       }
@@ -454,11 +486,15 @@ export function createHighlights(
     }
     let variant: Variant = mode;
     if (layer !== 'debug' && mode === 'isometric') {
-      const { chunk, kind, row } = target.address;
-      const rank =
-        snapshot.chunks[chunk]![kind].entityIndex[row]! +
-        (kind === 'landmarks' ? snapshot.nodes.length : 0);
-      variant = view.detailAt(rank)!;
+      if (target.storage === 'pyramid') {
+        variant = view.detailAt(pyramid!.ranks.get(target.id)!)!;
+      } else {
+        const { chunk, kind, row } = target.address;
+        const rank =
+          snapshot.chunks[chunk]![kind].entityIndex[row]! +
+          (kind === 'landmarks' ? snapshot.nodes.length : 0);
+        variant = view.detailAt(rank)!;
+      }
     }
     for (const { page } of layer === 'debug' ? entry.decorations : entry.contours) {
       if (page.variant === variant) {

@@ -2,8 +2,8 @@ import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
 import { lower, upper } from '../viewport/geometry.js';
-import { OUTLINE_TINT, resolveAssemblyRender } from '../world/compile.js';
-import type { AssemblyRequest, AssemblySelection, CompiledWorldPack } from '../world/types.js';
+import { OUTLINE_TINT, placementRequest, resolveAssemblyRender } from '../world/compile.js';
+import type { CompiledWorldPack } from '../world/types.js';
 
 export const SCENE_BOX = 'runtime-box';
 const REPRESENTATIONS = ['full', 'coarse', 'plan'] as const;
@@ -48,7 +48,7 @@ export interface InstancePage {
 export interface ObjectEntry {
   readonly region: number;
   readonly record: PackedNode;
-  readonly request: AssemblyRequest & { readonly source: AssemblySelection };
+  readonly request: ReturnType<typeof placementRequest>;
   readonly u: number;
   readonly v: number;
   readonly z: number;
@@ -175,24 +175,13 @@ export function prepareRows(
     const col = chunk[kind];
     return Array.from(col.entityIndex, (index, row) => {
       const record = snapshot[kind][index]!;
-      const footprint = [col.spanU[row]!, col.spanV[row]!] as const;
-      const heightEnvelope = col.heightEnvelope[row]!;
-      const source =
-        kind === 'landmarks'
-          ? {
-              type: 'landmark' as const,
-              kind: snapshot.landmarks[index]!.kind,
-              footprint,
-              heightEnvelope,
-            }
-          : { type: 'node' as const, footprint, heightEnvelope };
-      const accent = accents.get(record.containerId);
-      const request: ObjectEntry['request'] = {
-        source,
-        view: { mode: 'isometric' },
-        attributes: record.attributes,
-        ...(accent === undefined ? {} : { appearance: { accent } }),
-      };
+      const request = placementRequest(
+        kind === 'landmarks' ? snapshot.landmarks[index]!.kind : undefined,
+        [col.spanU[row]!, col.spanV[row]!],
+        col.heightEnvelope[row]!,
+        record.attributes,
+        accents.get(record.containerId),
+      );
       const rank = kind === 'nodes' ? index : snapshot.nodes.length + index;
       return {
         rank,

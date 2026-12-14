@@ -9,7 +9,7 @@ import {
   treeNodeCount,
 } from '../layout/packed-tree.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
-import type { SummaryModel } from '../layout/summary.js';
+import type { SummaryTree } from '../layout/summary.js';
 import type { RenderFrame } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { DetailBlend, OwnedWebGL2Backend } from '../render/webgl2.js';
@@ -21,7 +21,7 @@ import type { InstancePage } from './instances.js';
 import { createRegionView, type RegionView } from './region-view.js';
 import { createSelector, type Selection } from './selector.js';
 import type { SummaryPages } from './summary-pages.js';
-import { intersects, reserveMargin, visibleRank } from './visibility.js';
+import { intersects, pyramidMargin, reserveMargin, visibleRank } from './visibility.js';
 
 interface GroundPage extends GroundContour {
   readonly id: string;
@@ -33,8 +33,7 @@ interface DetailPage {
   readonly bounds: Bounds;
   readonly plan: string;
   readonly coarse: string;
-  readonly full: string;
-  readonly decor: string;
+  readonly full?: { readonly volume: string; readonly decor: string };
 }
 
 export interface LodPages {
@@ -46,12 +45,15 @@ export interface LodPages {
 
 /** Every page has a single activation condition. Shared summary pages occur
  * only on ancestor paths, so they cannot coexist in a complete cut. */
-export function createLodPages(model: SummaryModel, budget: number) {
+export function createLodPages(model: SummaryTree, budget: number) {
   const ground = model.regions.map((): GroundPage[] => []);
   const detail = model.regions.map((): DetailPage[] => []);
   return {
     addGround(part: number, page: GroundPage): void {
       ground[part]!.push(page);
+    },
+    addTerminal(part: number, page: DetailPage): void {
+      detail[part]!.push(page);
     },
     addDetail(
       chunk: Chunk,
@@ -81,7 +83,7 @@ export function createLodPages(model: SummaryModel, budget: number) {
         maxHeightZ = Math.max(maxHeightZ, columns.heightEnvelope[row]!, portTops[ordinal]!);
       }
       const bounds = { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
-      detail[region]!.push({ bounds, plan, coarse, full, decor });
+      detail[region]!.push({ bounds, plan, coarse, full: { volume: full, decor } });
     },
     finish(summary: SummaryPages): LodPages {
       return { budget, summary, ground, detail };
@@ -158,7 +160,9 @@ export function createLodFrame(
     active: 'a' as 'a' | 'b',
     submittedB: 0,
   };
-  const blockTrees = summary.blocks.map(indexPages);
+  // A delivered level has a bounded grid. Only resident snapshots can
+  // accumulate enough pages per region to warrant a separate render index.
+  const blockTrees = index.storage === 'pyramid' ? undefined : summary.blocks.map(indexPages);
   let pass = 0;
   let stroke = 0;
   let band = 0;
@@ -380,7 +384,7 @@ export function createLodFrame(
         count += submit(summary.peakPage(part, camera.mode), out);
       }
       const tiles = summary.blocks[part]!;
-      const visible = blockTrees[part]?.(camera, pass, band);
+      const visible = blockTrees?.[part]?.(camera, pass, band);
       for (let i = 0, n = visible?.length ?? tiles.length; i < n; i++) {
         const page = tiles[visible ? visible[i]! : i]!;
         if (intersects(camera, page.bounds, margin)) {
@@ -391,12 +395,12 @@ export function createLodFrame(
       for (const page of detail[part]!) {
         if (intersects(camera, page.bounds, margin)) {
           count += submit(
-            camera.mode === 'plan' ? page.plan : level === FULL ? page.full : page.coarse,
+            camera.mode === 'plan' ? page.plan : level === FULL ? page.full!.volume : page.coarse,
             out,
           );
         }
         if (level === FULL && intersects(camera, page.bounds, stroke + margin)) {
-          count += submit(page.decor, out);
+          count += submit(page.full!.decor, out);
         }
       }
     }
@@ -512,7 +516,14 @@ export function createLodFrame(
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();
-      choice = selector.select(camera, budget, interaction.intent, prices, previous);
+      choice = selector.select(
+        camera,
+        budget,
+        interaction.intent,
+        prices,
+        previous,
+        index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0,
+      );
       step = transition.prepare(camera, choice, now, reduced);
       if (step) {
         const costA = mandatory(step.a);

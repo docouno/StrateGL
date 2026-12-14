@@ -99,7 +99,7 @@ export function readCameraView(camera: CameraView, out: ReadCameraView): void {
   out.heightCss = heightCss;
 }
 
-const MIN_PLAN = 1 / 256;
+export const MIN_PLAN: number = 1 / 256;
 const MAX_PLAN = 4096;
 const fitBoundsScratch: MutableBounds = {
   minU: 0,

@@ -27,6 +27,7 @@ export function Workbench() {
   const cancel = useRef<HTMLButtonElement>(null);
   const runButton = useRef<HTMLButtonElement>(null);
   const [backend, setBackend] = useState<RenderBackendState>('pending');
+  const [mapReady, setMapReady] = useState(false);
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
@@ -45,7 +46,7 @@ export function Workbench() {
         return;
       }
       try {
-        owned = openSession(host.current, latest.current, hud, setBackend);
+        owned = openSession(host.current, latest.current, hud, setBackend, setMapReady);
         setSession(owned);
       } catch (failure) {
         hud.state('failed');
@@ -206,6 +207,7 @@ export function Workbench() {
       }
     }
   }
+  const available = settings.scene !== 'precomputed' || mapReady;
   const drawer = running ? 'closed' : settings.drawer;
   return (
     <main aria-label="StrateGL Workbench">
@@ -252,7 +254,7 @@ export function Workbench() {
               </button>
             )}
           </nav>
-          {drawer === 'assets' && session && (
+          {drawer === 'assets' && session && available && (
             <Assets
               engine={session.engine}
               scene={session.scene}
@@ -267,7 +269,7 @@ export function Workbench() {
               <Controls
                 settings={settings}
                 runButton={runButton}
-                ready={backend === 'ready'}
+                ready={backend === 'ready' && available}
                 onChange={change}
                 onRun={() => {
                   benchmark().catch((failure: unknown) => setError(errorMessage(failure)));

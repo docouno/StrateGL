@@ -512,7 +512,6 @@ export class WebGLRenderer {
         }
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, null);
-      resources.check('Upload material atlas');
     }
   }
 
@@ -606,7 +605,6 @@ export class WebGLRenderer {
       resources.remove(old.vertices);
       resources.remove(old.indices);
     }
-    resources.check('Update volume template');
   }
 
   private attribute(

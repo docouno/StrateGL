@@ -1,6 +1,6 @@
 # Engine runtime
 
-Import `mount` from `strategl` and prepare a `SceneSnapshot` with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height. Run this TypeScript example with a bundler such as Vite.
+Import `mount` from `strategl`. Supply either a `SceneSnapshot` or a [precomputed map](precomputed-maps.md) prepared with `strategl/layout`. The package entry points can be imported in Node. Call `mount` in a browser with WebGL 2 and a container that has a CSS width and height. Run this TypeScript example with a bundler such as Vite.
 
 ```html
 <div id="graph" style="width: 100%; height: 480px"></div>
@@ -25,6 +25,18 @@ export function dispose() {
 }
 ```
 
+## Opening and revoking a map
+
+Pass `scene: { source, limits }` with a positive `lod.maxInstances`. The engine requests the root once. It can expand only the level already in that packet. Read `engine.getStats().pyramid` or supply `onPyramidStateChange` to observe `loading`, `ready` and `error`. Readiness means a complete frame was submitted with matching input targets. A delivery error leaves an empty view and exposes its cause in `pyramid.error`. Inspect `requiredInstances` if the first view exceeds the rendering limit.
+
+Use `engine.setScene({ source, limits }, { lod: { maxInstances: 32_000 }, worldPack? })` for each replacement. Every map replacement requires an explicit `lod.maxInstances`. Installing a source starts a fresh request even if the source is unchanged. Call `engine.setScene(null)` for immediate revocation. A cleared engine and a snapshot both have `pyramid: null`. While a map is `loading`, `engine.interaction.subscribe(listener)` can already be called on the current handle; listeners attach on the first ready frame and are revoked if the attempt is replaced, cleared, fails or disposes.
+
+A new source or logical view starts fitted to the ground and visible heights at the first confirmed surface size. Other replacements keep the camera when the ground, the root summary or an eligible expansion stays in view. A visible overview block stays on screen if expansion would hide every surface. If only the expansion is visible and exceeds the budget, the engine reports the limit needed to retry at that pose. When no eligible surface is visible, the engine fits the map before submitting its first frame. A failed opening discards its automatic fit. An invisible port cannot push the ground off screen.
+
+Projection, light and dark themes work without another read. To switch to a different WorldPack, pass `worldPack` in `setScene(pyramid, { lod, worldPack })` or call `setScene(null)` followed by `setWorldPack(pack)` before loading a matching map. Supply attribute changes in a new publication. `patchAttribute` and `containerAccents` require a snapshot; `setWorldPack` works on snapshots and on a cleared idle engine.
+
+## Local snapshots
+
 The mount creates one focusable surface, a canvas and a virtual ARIA tree. It renders Prisms by default and fits a nonempty scene when its surface has room. Call `setScene(next)` to install a snapshot at the current camera pose. Before the initial fit runs, it follows the latest scene and waits while the scene is empty. Each `setScene(next, options)` call supplies the complete scene options. Omitted options return to defaults. Include the detail limit when changing only the current snapshot’s accents to preserve adaptive rendering. Each mount borrows its snapshot exclusively until replacement or disposal. Prepare independent buffers and metadata for each mount. Keep the mounted snapshot attached and use `patchAttribute` as its sole writer. Mounting the same container or snapshot twice throws. After disposal, the container and snapshot can be used again.
 
 `setWorldPack` installs a declarative [WorldPack](world-packs.md) and updates the specimen catalog. `setTheme('light')` switches from the default dark theme. Pass `true` as the second argument for monochrome. `containerAccents` on mount or `setScene` copies a map of direct container IDs to colors. A valid mapped entity color takes precedence, followed by a valid container color and the theme accent. Lit is independent of the theme.
@@ -43,7 +55,7 @@ When a requested frame is waiting for a resize measurement, the engine completes
 
 The same snapshot drives both projections. Full and Coarse geometry stay resident. In direct mode the renderer enters Coarse above 2,500 visible nodes and landmarks or below an 8 CSS px cell pitch. It returns to Full at 2,000 or fewer visible objects and a pitch of at least 10 CSS px. Coarse uses a box shell of at most 12 triangles in isometric view. Plan uses a footprint quad throughout. Full-detail footprint and port strokes are culled in retained pages with room for their visible stroke, including at the viewport edge.
 
-A scalar update looks up one source row and patches its retained instance ranges, including any affected highlight. A height change updates the affected cells, totals and promoted objects along the path from the terminal part to the root. A changed scalar with no visual mapping updates only the snapshot. Theme changes apply per-view colors on draw. Replacing the scene or the pack prepares resources for the whole scene. The next frame after any visual change still performs its usual culling and draw. Context restoration uploads the current atlas and retained resources and resumes rendering.
+In a local snapshot a scalar update looks up one source row and patches its retained instance ranges, including any affected highlight. A height change updates the affected cells, totals and promoted objects along the path from the terminal part to the root. A changed scalar with no visual mapping updates only the snapshot. Theme changes apply per-view colors on draw. Replacing the scene or the pack prepares resources for the whole scene. The next frame after any visual change still performs its usual culling and draw. Context restoration uploads the current atlas and retained resources and resumes rendering.
 
 `getStats()` reads the last successful composite frame and the current backend state. It is safe to poll without starting the render loop.
 
@@ -53,7 +65,7 @@ A scalar update looks up one source row and patches its retained instance ranges
 - `visibleInstances` counts exact node and landmark envelopes in the main CSS frustum, including one per visible promoted object. Blocks and hidden objects contribute zero. `detail` is `summary`, `coarse`, `full`, `mixed` or `empty` for adaptive scenes. In direct mode it is the ordinary assembly level. `viewMode` gives the projection of the last successful frame.
 - `detailTransition` is `null` for a single view, including the first and last frames of a transition. During a blend it is a frozen snapshot of `{ weightB, active, submittedA, submittedB }`. The weight of view B is strictly between 0 and 1. `active` is `'a'` or `'b'` and identifies the view described by `detail` and `visibleInstances`.
 - `submittedInstances` counts all main-view instanced rows. During a blend it equals `submittedA + submittedB`. Each side stays within `lod.maxInstances`. The active side pays for interactive lines. Preview windows are separate.
-- Budget diagnostics follow the latest detail decision even while another view is active. `deferredExpansions` counts remaining eligible steps blocked by the budget or its reserve. `requiredInstances` is the minimum root cost when coverage fails, otherwise `null`. The failed coverage frame clears the main view and reports zero submitted and visible instances. An offscreen root gives an empty frame with `requiredInstances: null`.
+- Budget diagnostics follow the latest detail decision even while another view is active. `deferredExpansions` counts remaining eligible steps blocked by the budget or its reserve. An expansion that would hide every surface is ineligible. When coverage fails, `requiredInstances` gives the minimum budget for the current pose, including any [expansion reserve](spatial-summaries.md#choosing-detail) needed to show the only visible surface. Otherwise it is `null`. The failed coverage frame clears the main view and reports zero submitted and visible instances. An offscreen root gives an empty frame with `requiredInstances: null`.
 - `dpr` reports the window's device pixel ratio at that frame. GPU size limits can reduce the backing buffer scale on either axis while the camera and input retain the CSS viewport. `gpuRenderer` is available when the browser exposes renderer information.
 - `idle` means the ready engine has no pending or in-progress frame. During `onFrame(frameId)` the successful frame is available, and the engine is still processing that frame. Use `onStateChange(state)` to observe backend transitions, including a failure before the first frame.
 

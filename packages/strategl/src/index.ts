@@ -67,8 +67,12 @@ export {
   type EngineInteraction,
   type EngineOptions,
   type EngineStats,
+  type PyramidScene,
+  type PyramidSceneOptions,
+  type PyramidState,
   type ReducedMotion,
   type SceneOptions,
 } from './runtime/engine.js';
 export type { CssRect, DebugFlags, SpecimenPreview } from './runtime/previews.js';
 export type { LodTransition } from './render/lod-pass.js';
+export type * from './layout/pyramid.js';

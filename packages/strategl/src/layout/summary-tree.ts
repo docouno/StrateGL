@@ -1,12 +1,30 @@
 import { check } from '../guards.js';
-import { SLOT_PITCH } from './shelves.js';
-import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
-import type { SummaryPeak, SummaryRegion } from './summary.js';
+import type { Box } from './graph.js';
+import type { Container, Port } from './model.js';
+import type { Bounds, PackedFragment } from './snapshot.js';
+import {
+  MAX_PRIMARY_CHILDREN,
+  MAX_ROWS,
+  SLOT_PITCH,
+  overlaps,
+  partition,
+} from './summary-partition.js';
+import type { SummaryRegion } from './summary.js';
 import { checkDisjoint, checkGridBox } from './summary-grid.js';
 import { readValidBounds } from './validate-snapshot.js';
 
-export const SUMMARY_TILE_SIZE = 16;
-const CAPACITY = SUMMARY_TILE_SIZE * SUMMARY_TILE_SIZE;
+interface Source {
+  readonly fragments: readonly PackedFragment[];
+  readonly containers: readonly Container[];
+  readonly nodes: readonly { readonly ports?: readonly Port[] }[];
+  readonly landmarks: readonly { readonly ports?: readonly Port[] }[];
+}
+
+interface Row extends Box {
+  readonly rank: number;
+  readonly id: string;
+  readonly heightEnvelope: number;
+}
 
 interface Part {
   kind: SummaryRegion['kind'];
@@ -16,17 +34,22 @@ interface Part {
   level: number;
   tileU: number;
   tileV: number;
+  /** Physical edges for partitioning, area and grid placement. */
   bounds: Bounds;
+  /** A packed ground edge can round outside its physical rectangle. */
+  cullingBounds?: Bounds;
   extent: number;
+  exact: boolean;
 }
 
-function union(children: Part[]): Bounds {
+function union(children: Part[], culling = false): Bounds {
   let minU = Infinity;
   let minV = Infinity;
   let maxU = -Infinity;
   let maxV = -Infinity;
   let maxHeightZ = 0;
-  for (const { bounds } of children) {
+  for (const child of children) {
+    const bounds = culling ? (child.cullingBounds ?? child.bounds) : child.bounds;
     minU = Math.min(minU, bounds.minU);
     minV = Math.min(minV, bounds.minV);
     maxU = Math.max(maxU, bounds.maxU);
@@ -36,7 +59,7 @@ function union(children: Part[]): Bounds {
   return { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
 }
 
-function rowBounds(snapshot: SceneSnapshot, rows: SummaryPeak[]): Bounds {
+function rowBounds(source: Source, rows: Row[]): Bounds {
   let minU = Infinity;
   let minV = Infinity;
   let maxU = -Infinity;
@@ -48,9 +71,8 @@ function rowBounds(snapshot: SceneSnapshot, rows: SummaryPeak[]): Bounds {
     maxU = Math.max(maxU, row.u + row.spanU);
     maxV = Math.max(maxV, row.v + row.spanV);
     maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
-    const { kind } = row.address;
-    const entity = kind === 'nodes' ? row.rank : row.rank - snapshot.nodes.length;
-    for (const port of snapshot[kind][entity]!.ports) {
+    const item = source.nodes[row.rank] ?? source.landmarks[row.rank - source.nodes.length]!;
+    for (const port of item.ports ?? []) {
       maxHeightZ = Math.max(maxHeightZ, port.z);
     }
   }
@@ -68,86 +90,6 @@ function maxExtent(children: Part[], fragments: readonly PackedFragment[]): numb
     }
   }
   return extent;
-}
-
-interface Tile<T> {
-  tileU: number;
-  tileV: number;
-  items: T[];
-}
-
-/** Occupied squares only. Coordinates come from lower corners, never the chunk grid. */
-function buckets<T>(
-  fragment: PackedFragment,
-  side: number,
-  entries: T[],
-  position: (entry: T) => { u: number; v: number },
-): Tile<T>[] {
-  const columns = Math.ceil(fragment.spanU / side);
-  const tiles = new Map<number, Tile<T>>();
-  for (const entry of entries) {
-    const { u, v } = position(entry);
-    const tileU = Math.floor((u - fragment.u) / side);
-    const tileV = Math.floor((v - fragment.v) / side);
-    const key = tileV * columns + tileU;
-    let tile = tiles.get(key);
-    if (!tile) {
-      tiles.set(key, (tile = { tileU, tileV, items: [] }));
-    }
-    tile.items.push(entry);
-  }
-  return [...tiles.values()].sort((a, b) => a.tileV - b.tileV || a.tileU - b.tileU);
-}
-
-function partition<T>(
-  owner: Part,
-  fragments: readonly PackedFragment[],
-  kind: 'direct' | 'group',
-  entries: T[],
-  position: (item: T) => { u: number; v: number },
-  make: (items: T[]) => Part,
-): Part {
-  if (entries.length <= CAPACITY) {
-    return make(entries);
-  }
-  const { fragmentIndex } = owner;
-  const fragment = fragments[fragmentIndex]!;
-  let side = SUMMARY_TILE_SIZE;
-  let parts = buckets(fragment, side, entries, position).map(({ items, tileU, tileV }) => {
-    const part = make(items);
-    if (part.kind !== 'primary') {
-      part.tileU = tileU;
-      part.tileV = tileV;
-    }
-    return part;
-  });
-  // Each higher square has at most four occupied children. A skipped
-  // level never changes a child's original footprint or logical owner.
-  for (let level = 1; parts.length > 1; level++) {
-    side *= 2;
-    parts = buckets(fragment, side, parts, (part) => {
-      if (part.kind === 'primary') {
-        return fragments[part.fragmentIndex]!;
-      }
-      const step = SUMMARY_TILE_SIZE * 2 ** part.level;
-      return { u: fragment.u + part.tileU * step, v: fragment.v + part.tileV * step };
-    }).map(({ items, tileU, tileV }) =>
-      items.length === 1
-        ? items[0]!
-        : {
-            kind,
-            fragmentIndex,
-            children: items,
-            rows: [],
-            tileU,
-            tileV,
-            level,
-            extent: maxExtent(items, fragments),
-            bounds: union(items),
-          },
-    );
-  }
-  return parts[0]!;
 }
 
 function checkPrimary(fragment: PackedFragment): void {
@@ -171,10 +113,28 @@ function byId(a: string, b: string): number {
   return a < b ? -1 : a === b ? 0 : 1;
 }
 
-function subdivide(snapshot: SceneSnapshot, owner: Part, rows: SummaryPeak[]): void {
-  const { fragments } = snapshot;
+function keepExact(part: Part): void {
+  const pending = [part];
+  while (pending.length) {
+    const current = pending.pop()!;
+    if (current.kind !== 'primary' && !current.exact) {
+      current.exact = true;
+      pending.push(...current.children);
+    }
+  }
+}
+
+function subdivide(source: Source, owner: Part, rows: Row[]): void {
+  const { fragments } = source;
   const { children, fragmentIndex } = owner;
   const fragment = fragments[fragmentIndex]!;
+  rows.sort((a, b) => a.v - b.v || a.u - b.u || byId(a.id, b.id));
+  if (!children.length && rows.length <= MAX_ROWS) {
+    checkDisjoint(rows);
+    owner.rows = rows.map((row) => row.rank);
+    owner.extent = rows.length ? SLOT_PITCH : 0;
+    return;
+  }
   const primary = (part: Part) => fragments[part.fragmentIndex]!;
   const descendants = children.map(primary);
   for (const child of descendants) {
@@ -185,43 +145,64 @@ function subdivide(snapshot: SceneSnapshot, owner: Part, rows: SummaryPeak[]): v
     );
   }
   checkDisjoint([...rows, ...descendants]);
-  rows.sort((a, b) => a.v - b.v || a.u - b.u || byId(a.id, b.id));
-  if (!children.length && rows.length <= CAPACITY) {
-    owner.rows = rows.map((row) => row.rank);
-    owner.extent = rows.length ? SLOT_PITCH : 0;
-    return;
+
+  function branch(kind: 'group' | 'direct', items: Part[]): Part {
+    const result: Part = {
+      kind,
+      fragmentIndex,
+      children: items,
+      rows: [],
+      level: 0,
+      tileU: 0,
+      tileV: 0,
+      bounds: union(items),
+      extent: maxExtent(items, fragments),
+      exact: false,
+    };
+    if (items.some((item) => item.cullingBounds)) {
+      result.cullingBounds = union(items, true);
+    }
+    return result;
   }
+  const group = (items: Part[]) => branch('group', items);
+  const groupChildren = (items: Part[]) =>
+    partition(
+      fragment,
+      items,
+      MAX_PRIMARY_CHILDREN,
+      primary,
+      (batch) => (batch.length === 1 ? batch[0]! : group(batch)),
+      group,
+      keepExact,
+    );
   children.sort((a, b) => {
     const x = primary(a);
     const y = primary(b);
     return x.v - y.v || x.u - y.u || byId(x.logicalContainerId, y.logicalContainerId);
   });
-  if (children.length > CAPACITY) {
-    const group = partition(owner, fragments, 'group', children, primary, (items) =>
-      items.length === 1
-        ? items[0]!
-        : {
-            kind: 'group',
-            fragmentIndex,
-            children: items,
-            rows: [],
-            level: 0,
-            tileU: 0,
-            tileV: 0,
-            bounds: union(items),
-            extent: maxExtent(items, fragments),
-          },
-    );
-    owner.children = rows.length ? [group] : group.children;
+  if (children.length > MAX_PRIMARY_CHILDREN) {
+    if (!rows.length) {
+      owner.children = groupChildren(children).children;
+    } else {
+      // Preserve the shelf and the space to either side of the direct leaf.
+      // Its first occupied row and leftmost item have a one-unit inset.
+      const top = rows[0]!.v - 1;
+      const left = rows.reduce((u, row) => Math.min(u, row.u - 1), Infinity);
+      const sides: Part[][] = [[], [], [], []];
+      for (const child of children) {
+        const { u, v } = primary(child);
+        sides[v < top ? 0 : v > top ? 3 : u < left ? 1 : 2]!.push(child);
+      }
+      owner.children = sides.filter((side) => side.length).map(groupChildren);
+    }
   }
   if (rows.length) {
     const direct = partition(
-      owner,
-      fragments,
-      'direct',
+      fragment,
       rows,
+      MAX_ROWS,
       (row) => row,
-      (items) => ({
+      (items): Part => ({
         kind: 'direct',
         fragmentIndex,
         children: [],
@@ -229,12 +210,21 @@ function subdivide(snapshot: SceneSnapshot, owner: Part, rows: SummaryPeak[]): v
         level: 0,
         tileU: 0,
         tileV: 0,
-        bounds: rowBounds(snapshot, items),
+        bounds: rowBounds(source, items),
         extent: SLOT_PITCH,
+        exact: false,
       }),
+      (items) => branch('direct', items),
+      keepExact,
     );
     if (children.length) {
       owner.children.push(direct);
+      // A hand-placed scene can surround an unrelated primary with direct rows.
+      for (const a of owner.children) {
+        if (owner.children.some((b) => b !== a && overlaps(a.bounds, b.bounds))) {
+          keepExact(a);
+        }
+      }
     } else {
       owner.children = direct.children;
     }
@@ -248,8 +238,8 @@ interface SummaryTree {
   regionByRank: Int32Array;
 }
 
-export function buildSummaryTree(snapshot: SceneSnapshot, direct: SummaryPeak[][]): SummaryTree {
-  const { fragments } = snapshot;
+export function buildSummaryTree(source: Source, direct: Row[][]): SummaryTree {
+  const { fragments } = source;
   const byId = new Map<string, Part>();
   const parts: Part[] = fragments.map((fragment, fragmentIndex) => {
     checkPrimary(fragment);
@@ -263,12 +253,23 @@ export function buildSummaryTree(snapshot: SceneSnapshot, direct: SummaryPeak[][
       tileV: 0,
       extent: 0,
       bounds: fragment.bounds,
+      exact: false,
     };
+    const { bounds, u, v, spanU, spanV } = fragment;
+    if (
+      bounds.minU !== u ||
+      bounds.minV !== v ||
+      bounds.maxU !== u + spanU ||
+      bounds.maxV !== v + spanV
+    ) {
+      part.cullingBounds = bounds;
+      part.bounds = { ...bounds, minU: u, minV: v, maxU: u + spanU, maxV: v + spanV };
+    }
     byId.set(fragment.logicalContainerId, part);
     return part;
   });
   let root: Part | undefined;
-  for (const { id, parentId } of snapshot.containers) {
+  for (const { id, parentId } of source.containers) {
     const part = byId.get(id)!;
     check(
       fragments[part.fragmentIndex]!.spatialHostId === (parentId ?? id),
@@ -283,11 +284,11 @@ export function buildSummaryTree(snapshot: SceneSnapshot, direct: SummaryPeak[][
   }
   check(root !== undefined, 'Missing summary root');
   for (const owner of parts) {
-    subdivide(snapshot, owner, direct[owner.fragmentIndex]!);
+    subdivide(source, owner, direct[owner.fragmentIndex]!);
   }
   const order: SummaryTree['order'] = [];
   const regionByFragment = new Int32Array(fragments.length);
-  const regionByRank = new Int32Array(snapshot.nodes.length + snapshot.landmarks.length);
+  const regionByRank = new Int32Array(source.nodes.length + source.landmarks.length);
   let primaryCount = 0;
   const pending = [{ part: root, parent: -1 }];
   while (pending.length) {

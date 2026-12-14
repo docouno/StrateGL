@@ -7,6 +7,7 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from '../src/layout.js';
+import { buildStaticGrid } from '../src/layout/summary-grid.js';
 import { buildSummaries, RUN_STRIDE, type SummaryRegion } from '../src/layout/summary.js';
 import { createSelector } from '../src/runtime/selector.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
@@ -278,7 +279,7 @@ it('counts local centers once and divides only area across clipped cells and chu
   const sparse = packScene({
     ...fixed,
     placements: fixed.placements.map((row, i) => (i === 1 ? { ...row, u: origin + 3 } : row)),
-    fragments: fixed.fragments.map((f) => ({ ...f, spanU: 8000 })),
+    fragments: fixed.fragments.map((f) => ({ ...f, spanU: 128 })),
   });
   const model = summarize(sparse, [7, 6, 5]);
   expect(model.regions[0]!.cells).toHaveLength(3);
@@ -291,6 +292,36 @@ it('counts local centers once and divides only area across clipped cells and chu
   model.preparePatch('n2', 8)!.commit();
   expect(model.regions[0]!.cells[2]!.blockCount).toBe(0);
   expect(model.regions[0]!.cells[0]!.blockCount).toBe(2);
+});
+
+it('keeps the physical grid when packing widens a primary at the near threshold', () => {
+  const { scene } = layoutGraph(flat(3));
+  const positions = [
+    [3, 1],
+    [19, 1],
+    [20, 3],
+  ] as const;
+  function region(originU: number) {
+    const snapshot = packScene({
+      ...scene,
+      origin: { u: originU, v: 0 },
+      fragments: [{ ...scene.fragments[0]!, spanU: 128, spanV: 5 }],
+      placements: scene.placements.map((row, i) => ({
+        ...row,
+        u: positions[i]![0],
+        v: positions[i]![1],
+      })),
+    });
+    return summarize(snapshot, [7, 2, 4]).regions[0]!;
+  }
+  const aligned = region(2);
+  const widened = region(2 + 2 ** -23);
+  expect(widened.bounds.maxU).toBeGreaterThan(128);
+  expect(widened.bounds).toBe(widened.fragment.bounds);
+  expect(widened.density).toBe(3 / (128 * 5));
+  expect(widened.cells).toEqual(aligned.cells);
+  expect(widened.cells.every((cell) => !cell.far)).toBe(true);
+  expect(supports(widened, true)).toEqual(['19,1,1,1', '20,3,1,1']);
 });
 
 it('retains a tiny residual, re-elects a neighbor within one group and breaks zero ties by ID', () => {
@@ -430,6 +461,7 @@ it('partitions only wide lists and keeps crossing landmarks whole across chunk b
   const small = buildSummaries(packScene(layoutGraph(flat(256)).scene), () => 1);
   expect(small.regions).toHaveLength(1);
   expect(small.regions[0]!.rows).toHaveLength(256);
+  expect(small.regions[0]!.cells.every((cell) => !cell.far)).toBe(true);
   const { scene } = layoutGraph({
     ...flat(256),
     landmarks: [{ id: 'm', kind: 'mark', containerId: 'R', footprint: [3, 2], heightEnvelope: 9 }],
@@ -458,6 +490,7 @@ it('partitions only wide lists and keeps crossing landmarks whole across chunk b
     }));
   expect(parts(second)).toEqual(parts(first));
   expect(first.regions[0]!.children.length).toBeGreaterThan(1);
+  expect(first.regions[0]!.cells.every((cell) => cell.far)).toBe(true);
   expect(first.regions.flatMap((part) => part.rows).sort((a, b) => a - b)).toEqual(
     Array.from({ length: 257 }, (_, i) => i),
   );
@@ -465,16 +498,29 @@ it('partitions only wide lists and keeps crossing landmarks whole across chunk b
   expect(leaf).toMatchObject({
     kind: 'direct',
     tileU: 0,
-    level: 0,
-    bounds: { maxU: 18, maxHeightZ: 9 },
+    // The footprint crosses u=16. The fallback separates at an unobstructed
+    // lane instead of leaving two summary rectangles on top of each other.
+    level: 1,
+    bounds: { maxU: 32, maxHeightZ: 9 },
     peak: { id: 'm', rank: 256, u: 15, containerId: 'R', fragmentId: 'p:R' },
   });
+  for (const index of first.regions[leaf.parent]!.children) {
+    const sibling = first.regions[index]!;
+    if (sibling !== leaf) {
+      expect(
+        sibling.bounds.minU >= leaf.bounds.maxU ||
+          sibling.bounds.maxU <= leaf.bounds.minU ||
+          sibling.bounds.minV >= leaf.bounds.maxV ||
+          sibling.bounds.maxV <= leaf.bounds.minV,
+      ).toBe(true);
+    }
+  }
   expect(supports(leaf, false)).toContain('15,1,3,2');
   expect(supports(leaf, true)).not.toContain('15,1,3,2');
 });
 
 it('bounds broad primary groups and separates a mixed owner’s direct objects', () => {
-  for (const n of [256, 257]) {
+  for (const n of [8, 9, 256, 257]) {
     const children = Array.from({ length: n }, (_, i) => ({ id: 'c' + i, parentId: 'R' }));
     const { scene } = layoutGraph({
       ...flat(1),
@@ -483,7 +529,13 @@ it('bounds broad primary groups and separates a mixed owner’s direct objects',
     });
     const model = buildSummaries(packScene(scene), () => 1);
     const top = model.regions[0]!;
-    expect(top.children.length).toBe(n === 256 ? 257 : 2);
+    if (n <= 8) {
+      expect(top.children.length).toBe(n + 1);
+    } else {
+      expect(top.children.length).toBeGreaterThanOrEqual(2);
+      expect(top.children.length).toBeLessThanOrEqual(5);
+    }
+    expect(model.regions[top.children.at(-1)!]!.kind).toBe('direct');
     expect(model.regions.filter((part) => part.kind === 'primary')).toHaveLength(n + 1);
     expect(model.regions[model.regionByRank[0]!]).toMatchObject({
       kind: 'direct',
@@ -499,7 +551,7 @@ it('bounds broad primary groups and separates a mixed owner’s direct objects',
       if (part.kind === 'group') {
         expect(part.count).toBe(0);
         expect(part.children.length).toBeGreaterThan(1);
-        expect(part.children.length).toBeLessThanOrEqual(part.level ? 4 : 256);
+        expect(part.children.length).toBeLessThanOrEqual(part.level ? 4 : 8);
       }
       for (const child of part.children) {
         expect(model.regions[child]!.parent).toBe(index);
@@ -510,7 +562,7 @@ it('bounds broad primary groups and separates a mixed owner’s direct objects',
 });
 
 it(
-  'shares coverage across a 100k pyramid and patches only one bounded path',
+  'bounds distant supports across a 100k pyramid and patches only one path',
   { timeout: 30_000 },
   () => {
     const { scene } = layoutGraph({
@@ -529,11 +581,25 @@ it(
     checkFlatBlocks(scene, model);
     expect(snapshot.chunks).toHaveLength(1764);
     expect(root).toMatchObject({ count: 100_000, occupiedArea: 100_000, peak: { id: 'n0' } });
-    expect(root.cells.reduce((n, cell) => n + cell.runs.length / RUN_STRIDE, 0)).toBe(25_000);
-    const support = new Set(root.cells.map(({ runs }) => runs));
-    expect(model.regions.every((part) => part.cells.every(({ runs }) => support.has(runs)))).toBe(
-      true,
-    );
+    expect(root.cells.every((cell) => cell.far)).toBe(true);
+    function verifySupport() {
+      let exact = 0;
+      for (const { cells, children, count } of model.regions) {
+        expect(cells.length).toBeLessThanOrEqual(256);
+        expect(cells.reduce((n, cell) => n + cell.count, 0)).toBe(count);
+        if (cells[0]!.far) {
+          expect(cells.every((cell) => cell.runs.length <= 4 * RUN_STRIDE)).toBe(true);
+        } else if (!children.length) {
+          for (const cell of cells) {
+            for (let i = 5; i < cell.runs.length; i += RUN_STRIDE) {
+              exact += cell.runs[i]!;
+            }
+          }
+        }
+      }
+      expect(exact).toBe(100_000);
+    }
+    verifySupport();
     const path = [];
     for (let i = model.regionByRank[0]!; i >= 0; i = model.regions[i]!.parent) {
       path.push(i);
@@ -554,9 +620,198 @@ it(
       expect(root.peak!.id).toBe(winner);
       expect(neighbor).toEqual(before);
       expect(model.regions.every((part, i) => part.bounds === oldBounds[i])).toBe(true);
-      expect(model.regions.every((part) => part.cells.every(({ runs }) => support.has(runs)))).toBe(
-        true,
-      );
+      verifySupport();
     }
   },
 );
+
+it('clips residuals around a promoted footprint and updates every intersected cell', () => {
+  for (const origin of [-1_000_000, 1_000_000]) {
+    const { scene } = layoutGraph(flat(5), { origin: { u: origin, v: origin } });
+    const boxes = [
+      [4, 4, 2, 2],
+      [1, 1, 1, 1],
+      [8, 8, 1, 1],
+      [19, 1, 22, 2],
+      [51, 1, 3, 4],
+    ] as const;
+    const snapshot = packScene({
+      ...scene,
+      fragments: [{ ...scene.fragments[0]!, spanU: 160, spanV: 10 }],
+      nodes: scene.nodes.map((row, i) => ({ ...row, footprint: [boxes[i]![2], boxes[i]![3]] })),
+      placements: scene.placements.map((row, i) => ({
+        ...row,
+        u: origin + boxes[i]![0],
+        v: origin + boxes[i]![1],
+      })),
+    });
+    const heights = [7, 1, 3, 5, 4];
+    const model = summarize(snapshot, heights);
+    const root = model.regions[0]!;
+    expect(
+      root.cells.map((c) => [
+        c.u,
+        c.count,
+        c.occupiedArea,
+        c.heightSum,
+        c.maxHeight,
+        c.blockCount,
+        c.blockHeight,
+      ]),
+    ).toEqual([
+      [0, 3, 6, 11, 7, 2, 2],
+      [10, 0, 2, 0, 0, 1, 5],
+      [20, 0, 20, 0, 0, 1, 5],
+      [30, 1, 20, 5, 5, 1, 5],
+      [40, 0, 2, 0, 0, 1, 5],
+      [50, 1, 12, 4, 4, 1, 4],
+    ]);
+    expect([...root.cells[0]!.runs]).toEqual([
+      1, 1, 8, 3, 0, 1, 1, 6, 8, 3, 0, 1, 1, 4, 3, 2, 0, 1, 6, 4, 3, 2, 0, 1,
+    ]);
+    expect([...root.cells[4]!.runs]).toEqual([40, 1, 1, 2, 0, 1]);
+    expect([...root.cells[5]!.runs]).toEqual([51, 1, 3, 4, 0, 1]);
+    const old = structuredClone(root.cells);
+    const patch = model.preparePatch('n3', 8)!;
+    expect(root.cells).toEqual(old);
+    expect(patch.changes[0]!.cells).toEqual([0, 1, 2, 3, 4]);
+    patch.commit();
+    heights[3] = 8;
+    expect(root.cells).toEqual(summarize(snapshot, heights).regions[0]!.cells);
+    expect(root.cells.slice(1, 5).every((c) => !c.runs.length && !c.blockCount)).toBe(true);
+    expect([...root.cells[0]!.runs]).toEqual([1, 1, 8, 8, 0, 1]);
+    model.preparePatch('n3', 5)!.commit();
+    expect(root.cells).toEqual(old);
+  }
+});
+
+it('preserves tiny residuals and incrementally re-elects winners in dense far cells', () => {
+  const count = 2048;
+  const { scene } = layoutGraph(flat(count, 2 ** 32));
+  const snapshot = packScene({ ...scene, fragments: [{ ...scene.fragments[0]!, spanU: 4096 }] });
+  const tiny = 2 ** -40;
+  const heights = Array<number>(count).fill(tiny);
+  heights[0] = 2 ** 32;
+  const model = summarize(snapshot, heights);
+  const root = model.regions[0]!;
+  expect(root.cells).toHaveLength(1);
+  expect(root.cells[0]).toMatchObject({
+    far: true,
+    count,
+    blockCount: count - 1,
+    blockHeight: tiny,
+  });
+  for (const [rank, height] of [
+    [560, 3],
+    [1732, 5],
+    [0, tiny],
+    [1732, tiny],
+    [77, 4],
+    [560, 4],
+  ] as const) {
+    const patch = model.preparePatch('n' + rank, height)!;
+    expect(patch.visited).toBeLessThan(200);
+    patch.commit();
+    heights[rank] = height;
+    const fresh = summarize(snapshot, heights);
+    for (const { regionIndex } of patch.changes) {
+      expect(model.regions[regionIndex]).toEqual(fresh.regions[regionIndex]);
+    }
+  }
+  expect(root.peak?.id).toBe('n560');
+});
+
+it('streams complete and partial reduction levels in the same order as the editable model', () => {
+  for (const count of [1, 255, 256, 257, 4095, 4096, 4097, 4353]) {
+    const { scene } = layoutGraph(flat(count));
+    const snapshot = packScene({ ...scene, fragments: [{ ...scene.fragments[0]!, spanU: 4096 }] });
+    const heights = scene.nodes.map((_, i) => (i === count - 1 ? 7 : (i % 13) / 7));
+    const { regions } = summarize(snapshot, heights);
+    const region = regions[0]!;
+    const items = regions.flatMap(({ rows }) =>
+      rows.map((rank) => {
+        const row = scene.placements[rank]!;
+        return { ...row, id: row.entityId, height: heights[rank]!, spanU: 1, spanV: 1 };
+      }),
+    );
+    expect(region.cells).toHaveLength(1);
+    expect(
+      buildStaticGrid(region.fragment, region.bounds, items, 0, items.length, region.peak, false),
+    ).toEqual(region.cells);
+  }
+});
+
+it('leaves far grids untouched when preparePatch is discarded without commit and handles dense multi-cell buckets', () => {
+  const count = 1100;
+  const graph: LayoutGraph = {
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: count }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      heightEnvelope: 5,
+      footprint: i === 0 ? ([48, 12] as const) : ([1, 1] as const),
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const { scene } = layoutGraph(graph, { minFreeSlots: 0 });
+  // Widen the primary fragment so step = 32 and n0 spans >= 2 dense far buckets (> 16 members each).
+  const snapshot = packScene({ ...scene, fragments: [{ ...scene.fragments[0]!, spanU: 512 }] });
+  const heights = scene.nodes.map((_, i) => (i === 0 ? 5 : i === 500 ? 4.5 : 1 + (i % 5) * 0.2));
+  const model = summarize(snapshot, heights);
+  const root = model.regions[0]!;
+  expect(root).not.toHaveProperty('exact');
+  expect(root).not.toHaveProperty('cullingBounds');
+  expect(root.cells[0]!.far).toBe(true);
+  const n0 = scene.placements.find((p) => p.entityId === 'n0')!;
+  const touched = root.cells.filter(
+    (c) =>
+      c.bounds.minU < n0.u + 48 &&
+      c.bounds.maxU > n0.u &&
+      c.bounds.minV < n0.v + 12 &&
+      c.bounds.maxV > n0.v,
+  );
+  // Prove n0 intersects at least two dense buckets with > 16 members (levels.length >= 2).
+  expect(touched.filter((c) => c.count > 16).length).toBeGreaterThanOrEqual(2);
+  const before = structuredClone(root.cells);
+  const beforePeak = structuredClone(root.peak);
+
+  // Discard a multi-cell peak demotion (which would elect n500 in another dense bucket) without commit.
+  const discarded = model.preparePatch('n0', 0.5)!;
+  expect(discarded.changes.length).toBeGreaterThan(0);
+  expect(root.cells).toEqual(before);
+  expect(root.peak).toEqual(beforePeak);
+
+  // Commit edits on nodes in DIFFERENT FANOUT-16 leaf groups (at >= 1, via findLastIndex / high v)
+  // in BOTH dense buckets touched by n0: reduce(levels[0], 0, at, value) must read untouched levels[0][0],
+  // so any leaked in-place mutation from the discarded n0 patch immediately breaks parity.
+  for (const [bIndex, bucketCell] of touched.slice(0, 2).entries()) {
+    const siblingIndex = scene.placements.findLastIndex(
+      (p, idx) =>
+        idx > 0 &&
+        idx !== 500 &&
+        p.u >= bucketCell.bounds.minU &&
+        p.u < bucketCell.bounds.maxU &&
+        p.v >= bucketCell.bounds.minV + 16 &&
+        p.v < bucketCell.bounds.maxV,
+    );
+    expect(siblingIndex).toBeGreaterThan(16);
+    const siblingId = scene.placements[siblingIndex]!.entityId;
+    const siblingRank = scene.nodes.findIndex((node) => node.id === siblingId);
+    const nextHeight = 2.75 + bIndex * 0.25;
+    model.preparePatch(siblingId, nextHeight)!.commit();
+    heights[siblingRank] = nextHeight;
+    const afterSibling = summarize(snapshot, heights);
+    expect(root.peak).toEqual(afterSibling.regions[0]!.peak);
+    expect(root.peak?.id).toBe('n0');
+    expect(root.cells).toEqual(afterSibling.regions[0]!.cells);
+  }
+
+  // Finally commit the multi-cell peak demotion on n0 across its dense buckets and verify parity.
+  model.preparePatch('n0', 0.25)!.commit();
+  heights[0] = 0.25;
+  const fresh = summarize(snapshot, heights);
+  expect(root.peak).toEqual(fresh.regions[0]!.peak);
+  expect(root.peak?.id).toBe('n500');
+  expect(root.cells).toEqual(fresh.regions[0]!.cells);
+});

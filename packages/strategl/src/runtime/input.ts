@@ -1,13 +1,13 @@
-import type { InteractionController } from '../interaction/controller.js';
+import type { ActiveController } from '../interaction/controller.js';
 import type { PickResult } from '../interaction/pick.js';
 import { getControllerTargetIndex } from '../interaction/target-index.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import { attachNavigation } from '../viewport/navigation.js';
-import { pathHasControl } from '../viewport/surface-events.js';
+import { pathHasControl, type SurfaceKeys } from '../viewport/surface-events.js';
 import type { AssemblyDetail } from '../world/types.js';
 
 interface RuntimeInputOptions {
-  readonly controller: InteractionController;
+  readonly controller: ActiveController;
   size(this: void): { readonly width: number; readonly height: number };
   scale(this: void): { readonly x: number; readonly y: number } | null;
   zoomAt(this: void, xCss: number, yCss: number, factor: number): void;
@@ -65,6 +65,7 @@ export function attachRuntimeInput(
   surface: HTMLElement,
   camera: Pick<ViewportCamera, 'widthCss' | 'heightCss' | 'zoom' | 'panBy' | 'zoomAt'>,
   options: RuntimeInputOptions,
+  keys: SurfaceKeys,
 ): RuntimeInput {
   const hostWindow = surface.ownerDocument.defaultView;
   if (!hostWindow) {
@@ -239,6 +240,7 @@ export function attachRuntimeInput(
   }
 
   const navigation = attachNavigation<Press>(surface, camera, view, {
+    keys,
     size: options.size,
     scale: options.scale,
     zoomAt: options.zoomAt,
@@ -250,6 +252,9 @@ export function attachRuntimeInput(
       drain();
     },
     hover(x, y, accepted) {
+      if (!options.view()) {
+        return;
+      }
       pointerKnown = true;
       pointerX = x;
       pointerY = y;

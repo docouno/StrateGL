@@ -8,7 +8,7 @@ import './assets.css';
 
 interface AssetsProps {
   engine: Engine;
-  scene: PlacedScene;
+  scene: PlacedScene | null;
   surface: HTMLElement;
   settings: Settings;
   onChange: (patch: Partial<Settings>) => void;
@@ -26,14 +26,14 @@ const roles: Record<AssemblyRole, string> = {
   landmark: 'Landmark',
   landmarkFallback: 'Landmark fallback',
 };
-const absent = 'No matching instance in this scene';
 
 function title(id: string): string {
   return id.charAt(0).toUpperCase() + id.slice(1).replaceAll('-', ' ');
 }
 
 function publish(engine: Engine, views: SpecimenPreview[]): void {
-  if (engine.getStats().state === 'disposed') {
+  const { state, pyramid } = engine.getStats();
+  if (state === 'disposed' || (pyramid && pyramid.state !== 'ready')) {
     return;
   }
   engine.setPreviews(views);
@@ -44,7 +44,8 @@ export function Assets({ engine, scene, surface, settings, onChange, onFocusEnti
   const list = useRef<HTMLDivElement>(null);
   const elements = useRef(new Map<string, HTMLSpanElement>());
   const catalog = engine.specimens;
-  const targets = specimenTargets(scene);
+  const targets = scene && specimenTargets(scene);
+  const absent = scene ? 'No matching instance in this scene' : 'Overview only';
   const { preview, previewTheme, lit, debug } = settings;
   const modes = projections[preview];
 
@@ -111,7 +112,7 @@ export function Assets({ engine, scene, surface, settings, onChange, onFocusEnti
       observer.disconnect();
       scrollport.removeEventListener('scroll', measure);
     };
-  }, [engine, surface, catalog, modes, previewTheme, lit, debug]);
+  }, [engine, scene, surface, catalog, modes, previewTheme, lit, debug]);
 
   return (
     <section className="specimens" aria-label="Asset specimens">
@@ -178,7 +179,7 @@ export function Assets({ engine, scene, surface, settings, onChange, onFocusEnti
         tabIndex={0}
       >
         {catalog.map((item) => {
-          const target = targets.get(item.id);
+          const target = targets?.get(item.id);
           const footprint = item.footprint.join(' × ');
           const stage = title(item.stage);
           const name = [item.assembly, item.variant, stage, footprint].join(' · ');

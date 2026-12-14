@@ -23,6 +23,7 @@ export interface Box {
 export interface Item extends Box, Vertex {
   readonly fragmentId: string;
   readonly localIndex: number;
+  readonly rank: number;
   readonly id: string;
   readonly heightEnvelope: number;
 }
@@ -32,6 +33,7 @@ export interface Group extends Box {
   readonly children: Group[];
   readonly items: Item[];
   readonly fragmentId: string;
+  index: number;
   nested: boolean;
   leaf?: Box & { grid: LayoutLeaf['grid'] };
 }
@@ -61,6 +63,7 @@ function preorder(groups: Map<string, Group>): Group[] {
   const order: Group[] = [];
   while (pending.length) {
     const group = pending.pop()!;
+    group.index = order.length;
     order.push(group);
     // Unary wrappers do not count as a branch for the spacing profile.
     const nested = group.nested || group.children.length > 1 || group.items.length > 0;
@@ -86,9 +89,11 @@ interface PreparedGraph {
   edges: Edge[];
 }
 
-export function prepareGraph(graph: LayoutGraph): PreparedGraph {
+export function prepareGraph(graph: LayoutGraph, keepEdges = true): PreparedGraph {
   const groups = new Map<string, Group>();
   const owners = new Map<string, Map<string, Port>>();
+  // Entities without explicit ports can share an empty index.
+  const empty = new Map<string, Port>();
   const containers: Container[] = [];
   forEachRow(graph.containers, 'containers', (input) => {
     const { id, parentId } = input;
@@ -103,6 +108,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
         children: [],
         items: [],
         fragmentId: 'p:' + id,
+        index: 0,
         nested: false,
         u: 0,
         v: 0,
@@ -112,7 +118,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
       'container.id',
     );
     // Container port coordinates can only be checked after packing the children.
-    owners.set(id, portNames(ports, id));
+    owners.set(id, ports === undefined ? empty : portNames(ports, id));
     containers.push(container);
   });
 
@@ -132,7 +138,8 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
     if (!Number.isInteger(spanU) || !Number.isInteger(spanV)) {
       throw new Error(`Expected an integer grid footprint for ${id}`);
     }
-    unique(owners, id, indexPorts(ports, spanU, spanV, id), 'entity ID');
+    const names = ports === undefined ? empty : indexPorts(ports, spanU, spanV, id);
+    unique(owners, id, names, 'entity ID');
     verticalExtent(id, ports, 0, heightEnvelope);
     const item: Item = {
       id,
@@ -143,6 +150,7 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
       spanV,
       fragmentId: owner.fragmentId,
       localIndex: owner.items.length,
+      rank: objects.size,
       neighbors: [],
     };
     owner.items.push(item);
@@ -176,7 +184,9 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
       a.neighbors.push({ to: b.localIndex, weight: weight ?? 1 });
       b.neighbors.push({ to: a.localIndex, weight: weight ?? 1 });
     }
-    edges.push(edge);
+    if (keepEdges) {
+      edges.push(edge);
+    }
   });
   return { order, objects, containers, nodes, landmarks, edges };
 }

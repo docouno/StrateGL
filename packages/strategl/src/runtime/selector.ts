@@ -1,9 +1,18 @@
 import type { TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
-import { SLOT_PITCH } from '../layout/shelves.js';
-import type { SummaryModel, SummaryRegion } from '../layout/summary.js';
+import { SLOT_PITCH } from '../layout/summary-partition.js';
+import type { SummaryTree, SummaryRegion } from '../layout/summary.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
-import { contains, intersects, reserveMargin, visibleContent, visibleRank } from './visibility.js';
+import {
+  contains,
+  intersects,
+  reserveMargin,
+  visibleContent,
+  visibleFrontier,
+  visibleGround,
+  visiblePyramidVolume,
+  visibleRank,
+} from './visibility.js';
 
 export interface Prices {
   /** Local pages and selected outlines. The wider query includes the visible pages. */
@@ -53,6 +62,7 @@ function buffer(size: number) {
 
 const OPEN_PITCH = 6;
 const CLOSE_PITCH = 5.1;
+const RESERVE_DENOMINATOR = 50;
 
 function summaryThreshold(retained: number | undefined): number {
   return retained ? CLOSE_PITCH : OPEN_PITCH;
@@ -69,7 +79,6 @@ export function visibleExtent(
   regions: readonly SummaryRegion[],
   root: number,
   camera: CameraView,
-  margin = 0,
   retained?: Uint32Array,
 ): number {
   const part = regions[root]!;
@@ -82,20 +91,33 @@ export function visibleExtent(
     }
     if (i !== root && child.kind === 'primary') {
       const extent = Math.max(child.fragment.spanU, child.fragment.spanV);
-      if (extent > best && intersects(camera, child.bounds, margin)) {
+      if (extent > best && intersects(camera, child.bounds)) {
         best = extent;
       }
-    } else if (child.extent > best && intersects(camera, child.bounds, margin)) {
+    } else if (child.extent > best && intersects(camera, child.bounds)) {
       // In the hysteresis band an open group can have only closed children.
       // A new focus path needs an eligible terminal, even in a fully visible group.
-      if ((!retained || !child.children.length) && contains(camera, child.bounds, margin)) {
+      if ((!retained || !child.children.length) && contains(camera, child.bounds)) {
         best = child.extent;
       } else if (child.children.length) {
         i++;
         continue;
+      } else if (child.unloaded) {
+        // An unloaded frontier exposes its peak and summary support runs.
+        // Any visible member witnesses at least one slot pitch (or peak span in a group).
+        const frontier = visibleFrontier(index, child, camera);
+        if (frontier) {
+          const witnessed =
+            child.kind === 'group' && frontier === 2 && child.peak
+              ? Math.min(child.extent, Math.max(SLOT_PITCH, child.peak.spanU, child.peak.spanV))
+              : Math.min(child.extent, SLOT_PITCH);
+          if (witnessed > best) {
+            best = witnessed;
+          }
+        }
       } else {
         for (const rank of child.rows) {
-          if (visibleContent(index, camera, rank, margin)) {
+          if (visibleContent(index, camera, rank, 0)) {
             best = SLOT_PITCH;
             break;
           }
@@ -128,7 +150,7 @@ function byKey(a: SummaryRegion, b: SummaryRegion): number {
 // budget change temporarily prevents reaching the chosen terminal part.
 function focusRegion(
   index: TargetIndex,
-  model: SummaryModel,
+  model: SummaryTree,
   camera: ViewportCamera,
   focus: Focus,
   previous?: Selection,
@@ -174,7 +196,7 @@ function focusRegion(
     let nearest = Infinity;
     for (const j of regions[i]!.children) {
       const child = regions[j]!;
-      if (!visibleExtent(index, regions, j, camera, 0, retained)) {
+      if (!visibleExtent(index, regions, j, camera, retained)) {
         continue;
       }
       if (j <= old && old < child.end) {
@@ -268,11 +290,13 @@ export interface Selector {
     focus: Focus,
     prices: Prices,
     previous?: Selection,
+    surfaceMargin?: number,
   ): Selection;
 }
 
-export function createSelector(index: TargetIndex, model: SummaryModel): Selector {
+export function createSelector(index: TargetIndex, model: SummaryTree): Selector {
   const { root, regions } = model;
+  const precomputed = index.storage === 'pyramid';
   const size = regions.length;
   const a = buffer(size);
   const b = buffer(size);
@@ -290,6 +314,7 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
     focus: Focus,
     prices: Prices,
     previous?: Selection,
+    surfaceMargin = 0,
   ): Selection {
     const result = previous === a ? b : a;
     const { level, active, openOrder, fullOrder } = result;
@@ -312,19 +337,12 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
     result.focusRegion = goal;
     const focusObject = goal >= 0 && regions[goal]!.id !== focus.id;
     const margin = reserveMargin(camera);
-    const minimumReserve = Math.ceil(budget / 50);
+    const minimumReserve = Math.ceil(budget / RESERVE_DENOMINATOR);
     let order = 0;
     let rejected = 0;
 
-    function inView(i: number, border: number): boolean {
-      const part = regions[i]!;
-      return part.kind === 'primary'
-        ? intersects(camera, part.bounds, border)
-        : visibleExtent(index, regions, i, camera, border) > 0;
-    }
-
     function inBand(i: number): boolean {
-      return inView(i, margin);
+      return intersects(camera, regions[i]!.bounds, margin);
     }
 
     // Only the focus outline can depend on the rest of the candidate. Keep
@@ -332,6 +350,9 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
     function offer(i: number): void {
       const part = regions[i]!;
       const full = level[i] === COARSE;
+      if (part.unloaded || (full && model.coarseOnly)) {
+        return;
+      }
       const retained = full ? previous?.fullOrder[i] : previous?.openOrder[i];
       const threshold = full ? (retained ? 8 : 10) : summaryThreshold(retained);
       if (!full && !reaches(camera.cellPitchCss(part.extent), threshold)) {
@@ -352,14 +373,16 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
       bandCost[i] = prices.cost(i, next, true);
       let change = localCost[i] - old;
       let withBand = bandCost[i] - wide;
+      // One witness opens the whole cut. A sibling's block can bridge a gap
+      // or rise above a short member even when no source row is in view.
       for (const j of part.children) {
         result.visited++;
-        visible[j] = Number(inView(j, 0));
+        visible[j] = Number(intersects(camera, regions[j]!.bounds));
         if (visible[j]) {
           localCost[j] = prices.cost(j, SUMMARY, false);
           change += localCost[j];
         }
-        if (visible[j] || inView(j, margin)) {
+        if (visible[j] || inBand(j)) {
           bandCost[j] = prices.cost(j, SUMMARY, true);
           withBand += bandCost[j];
         }
@@ -369,34 +392,45 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
       queue.push(i);
     }
 
+    function hideRoot(required: number | null): Selection {
+      result.requiredInstances = required;
+      level[root] = HIDDEN;
+      active.length = 0;
+      return result;
+    }
+
     level[root] = SUMMARY;
     active.push(root);
+    // Above the ground either cut can be the only one with a visible roof.
+    // Price the eligible replacement even if an invisible root exceeds the limit.
+    const aboveGround =
+      precomputed &&
+      camera.mode === 'isometric' &&
+      !visibleGround(camera, regions[root]!.bounds, surfaceMargin);
+    const summaryVisible =
+      !aboveGround || visiblePyramidVolume(camera, index.snapshot, result, surfaceMargin);
     localCost[root] = prices.cost(root, SUMMARY, false);
     const initial = prices.focusCost?.(level, root, inBand);
     let outline = initial?.cost ?? 0;
     let focusReserve = initial?.reserve ?? 0;
     let cost = localCost[root] + outline;
-    if (cost > budget) {
-      result.requiredInstances = cost;
-      level[root] = HIDDEN;
-      active.length = 0;
-      return result;
+    if (cost > budget && summaryVisible) {
+      return hideRoot(cost);
     }
     prices.accept?.(root);
     // A distant overview has no candidate to reserve space for. Avoid
     // pricing every summary page a second time at the wider margin.
+    let reserve = 0;
     if (
-      !reaches(
+      reaches(
         camera.cellPitchCss(regions[root]!.extent),
         summaryThreshold(previous?.openOrder[root]),
       )
     ) {
-      result.cost = cost;
-      return result;
+      bandCost[root] = prices.cost(root, SUMMARY, true);
+      reserve = bandCost[root] - localCost[root] + focusReserve;
+      offer(root);
     }
-    bandCost[root] = prices.cost(root, SUMMARY, true);
-    let reserve = bandCost[root] - localCost[root] + focusReserve;
-    offer(root);
     for (let i = queue.pop(); i >= 0; i = queue.pop()) {
       const region = regions[i]!;
       const prior = level[i]!;
@@ -416,10 +450,23 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
       const growing = nextCost > cost || nextReserve > reserve;
       const hold =
         growing && queue.priority[i] === Infinity ? Math.max(minimumReserve, nextReserve) : 0;
-      if (nextCost + hold > budget) {
+      const empty =
+        aboveGround && !visiblePyramidVolume(camera, index.snapshot, result, surfaceMargin);
+      if (empty || nextCost + hold > budget) {
         level[i] = prior;
         while (active.length > start) {
           level[active.pop()!] = HIDDEN;
+        }
+        if (empty) {
+          continue;
+        }
+        if (!summaryVisible) {
+          if (!reaches(queue.measure[i]!, OPEN_PITCH)) {
+            return hideRoot(null);
+          }
+          // A fresh retry opens without retained priority and reserves 2% of its own limit.
+          const floor = Math.ceil(nextCost / (RESERVE_DENOMINATOR - 1));
+          return hideRoot(nextCost + (growing ? Math.max(floor, nextReserve) : 0));
         }
         deferred[rejected++] = i;
         continue;
@@ -442,6 +489,9 @@ export function createSelector(index: TargetIndex, model: SummaryModel): Selecto
       for (let k = start; k < active.length; k++) {
         offer(active[k]!);
       }
+    }
+    if (!summaryVisible && level[root] === SUMMARY) {
+      return hideRoot(null);
     }
     result.cost = cost;
     result.deferredExpansions = rejected;

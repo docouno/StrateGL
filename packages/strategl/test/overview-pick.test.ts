@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { pick, pickOverview, pickScene, type PressGeometry } from '../src/interaction/pick.js';
+import { pick, pickScene, type PressGeometry } from '../src/interaction/pick.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { layoutGraph } from '../src/layout/layout-graph.js';
@@ -14,14 +14,14 @@ import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import type { AssemblySilhouette } from '../src/world/types.js';
-import { regionShape, summaryGraph } from './summary-fixture.js';
+import { summaryGraph } from './summary-fixture.js';
 
 function selection(level: Uint8Array) {
   const active = Array.from(level.keys()).filter((i) => level[i] !== HIDDEN);
   return { level, active, requiredInstances: null };
 }
 
-function setup(width = 0) {
+function setup() {
   const containers = [
     { id: 'R', parentId: null },
     { id: 'A', parentId: 'R' },
@@ -46,21 +46,14 @@ function setup(width = 0) {
     baseZ: 0,
     heightEnvelope,
   });
-  const distant = Array.from({ length: width }, (_, i) => 'far' + i);
   const snapshot = packScene({
     origin: { u: 0, v: 0 },
     containers,
-    fragments: [
-      fragment(0, 0, 64 + 8 * width),
-      fragment(1, 12, 24),
-      fragment(2, 13, 16),
-      fragment(3, 40, 16 + 8 * width),
-    ],
+    fragments: [fragment(0, 0, 64), fragment(1, 12, 24), fragment(2, 13, 16), fragment(3, 40, 16)],
     nodes: [
       { id: 'low', containerId: 'child', footprint: [2, 1] },
       { id: 'high', containerId: 'child' },
       { id: 'other', containerId: 'B' },
-      ...distant.map((id) => ({ id, containerId: 'B' })),
     ],
     landmarks: [{ id: 'tower', containerId: 'child', kind: 'marker', footprint: [3, 2] }],
     placements: [
@@ -68,7 +61,6 @@ function setup(width = 0) {
       place('high', 19, 3),
       place('tower', 16, 4),
       place('other', 42, 0, 'B'),
-      ...distant.map((id, i) => place(id, 50 + 8 * i, 0, 'B')),
     ],
     corridors: [],
     edges: [],
@@ -82,7 +74,6 @@ function setup(width = 0) {
     ({ chunk, kind, row }) => snapshot.chunks[chunk]![kind].heightEnvelope[row]!,
   );
   const { regions, regionByFragment } = model;
-  const { geometryRevision } = snapshot;
   const silhouettes = regions.map(({ peak }): AssemblySilhouette =>
     peak!.height
       ? {
@@ -99,7 +90,7 @@ function setup(width = 0) {
   level[regionByFragment[3]!] = SUMMARY;
   const overview = {
     model,
-    index: buildOverviewIndex(regions, geometryRevision),
+    index: buildOverviewIndex(regions),
     silhouettes,
   };
   const presentation = createRegionView(buildTargetIndex(snapshot), overview);
@@ -206,7 +197,7 @@ it('prunes hidden descendants for both peak and ground rays through 10,000 coinc
   const targets = buildTargetIndex(snapshot);
   const presentation = createRegionView(targets, {
     model,
-    index: buildOverviewIndex(model.regions, snapshot.geometryRevision),
+    index: buildOverviewIndex(model.regions),
     silhouettes: new Array<AssemblySilhouette>(count).fill({
       type: 'rectangle',
       footprint: [1, 1],
@@ -285,7 +276,7 @@ it('uses the block mean beyond a low envelope, sides outside the footprint and e
 });
 
 it('omits the promoted support in isometric view and reuses the index after a peak change', () => {
-  const { hit, camera, overview, a, silhouettes, scene } = setup();
+  const { hit, camera, overview, a, silhouettes } = setup();
   const { index, model } = overview;
   camera.setViewMode('isometric');
   // Through the empty part of the footprint a ray must reach the ground.
@@ -293,58 +284,12 @@ it('omits the promoted support in isometric view and reuses the index after a pe
   expect(hit(18.5, 4.5, 2)).toMatchObject({ id: 'A', worldPoint: { z: 0 } });
   model.preparePatch('tower', 0)!.commit();
   silhouettes[a] = { type: 'boxes', boxes: [{ min: [0, 0, 0], max: [1, 1, 3] }] };
-  validateOverviewIndex(index, model.regions, scene.snapshot.geometryRevision);
+  validateOverviewIndex(index, model.regions);
   expect(hit(18.5, 4.5, 0.5)).toMatchObject({ id: 'A', worldPoint: { z: 0.5 } });
   expect(hit(19.5, 3.5, 3)).toMatchObject({ id: 'high', face: 'top' });
   camera.setViewMode('plan');
   expect(hit(17, 4)).toMatchObject({ id: 'A' });
   expect(hit(19.5, 3.5)).toMatchObject({ id: 'high' });
-});
-
-it('queries transferred runs and a multi-level overview tree without a resident snapshot', () => {
-  const { scene, overview, level, camera, at } = setup(80);
-  const closed = (_: unknown, i: number) => level[i] === SUMMARY;
-  const regions = overview.model.regions.filter(closed).map(regionShape);
-  const silhouettes = overview.silhouettes.filter(closed);
-  const { geometryRevision } = scene.snapshot;
-  const ground = scene.snapshot.fragments.filter((f) => f.logicalContainerId !== 'child');
-  const index = buildOverviewIndex(regions, geometryRevision, ground);
-  const transfer = [
-    ...new Set([index.boxes.buffer, ...regions.flatMap((r) => r.cells.map((c) => c.runs.buffer))]),
-  ];
-  const query = structuredClone(
-    { ground, index, geometryRevision, regions, silhouettes },
-    { transfer },
-  );
-  expect(transfer.every((buffer) => buffer.byteLength === 0)).toBe(true);
-  expect(() => validateOverviewIndex(index, regions, geometryRevision, ground)).toThrow();
-  validateOverviewIndex(query.index, query.regions, geometryRevision, ground);
-  const visits = { regions: 0, cells: 0 };
-  const hit = (u: number, v: number, z = 0) => {
-    const { xCss, yCss } = at(u, v, z);
-    return pickOverview(query, camera, xCss, yCss, visits);
-  };
-  expect(hit(15, 3.5)).toMatchObject({ kind: 'container', id: 'A' });
-  expect(visits).toEqual({ regions: 1, cells: 1 });
-  expect(hit(17, 4)).toMatchObject({ kind: 'landmark', id: 'tower', containerId: 'child' });
-  expect(hit(17, 4)).not.toHaveProperty('address');
-  expect(hit(38, 4)).toMatchObject({ id: 'R' });
-  expect(hit(50 + 8 * 79 + 0.5, 3.5)).toMatchObject({ id: 'B' });
-  expect(hit(-5, 10)).toMatchObject({ kind: 'background' });
-  expect(visits.cells).toBeLessThan(8);
-  camera.setViewMode('isometric');
-  expect(hit(17, 4, 4)).toMatchObject({ id: 'tower', face: 'top' });
-  expect(hit(14.5, 4, 1.75)).toMatchObject({ kind: 'container', id: 'A' });
-  expect(() =>
-    validateOverviewIndex(query.index, query.regions, geometryRevision + 1, ground),
-  ).toThrow();
-  expect(() =>
-    validateOverviewIndex(query.index, [...query.regions].reverse(), geometryRevision, ground),
-  ).toThrow();
-  query.index.refs[0] = 2;
-  expect(() =>
-    validateOverviewIndex(query.index, query.regions, geometryRevision, ground),
-  ).toThrow();
 });
 
 it('breaks exact ties by the submission order of each view, including promoted rows', () => {

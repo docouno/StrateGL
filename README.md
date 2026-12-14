@@ -7,6 +7,8 @@ StrateGL is a TypeScript library for visualizing spatial graphs. This repository
 
 For a hierarchy without coordinates, start with [nested graph layout](docs/graph-layout.md) and the [Node example](packages/strategl/examples/nested-graph.mjs). Open `/?scene=nested-graph&mode=plan` in Workbench to try it.
 
+To open a map before any detail can load, try `/?scene=precomputed&mode=plan`. The [precomputed map guide](docs/precomputed-maps.md) covers the Node producer, one-packet mount, selection and revocation. Run `make exec package=strategl command='node examples/precomputed.mjs'` after building to open and query individual parts.
+
 Try [adaptive detail](docs/spatial-summaries.md) with `/?scene=lod-regions&mode=plan&motion=allow`. Zoom in, reverse partway, then move focus between the [two neighboring regions](docs/workbench.md#selectable-spatial-summaries). The focused region gets detail while the other stays on the map. Use `scene=lod-flat-100k` for a single large leaf.
 
 Use the [engine runtime guide](docs/engine.md) to mount a graph, navigate, and render live specimen previews. See [World packs and Assembly](docs/world-packs.md) to render Prisms and author a pack. See [Render backend](docs/render-backend.md) for a first frame, retained resources, and context recovery. See [Viewport camera and frame loop](docs/viewport.md) for a browser example, projection units and input handling. See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
@@ -37,6 +39,15 @@ Run the packaging command from a clean Git checkout. It writes the npm tarball a
 After `make setup`, run `make test-webgl`. It builds the Workbench and library, then runs the engine suites and the visual regressions against the production app in pinned Chromium with SwiftShader. The first run pulls a separate Playwright image. Results are stored under `.artifacts/webgl/`. See the [Workbench guide](docs/workbench.md) for snapshot updates and the hardware benchmark.
 
 Run `make test-transfer` to [measure overview and branch transfers](docs/spatial-summaries.md#worker-probe) and exercise CPU picking in Chromium.
+
+Run the small opening probe or the full million-object audit with the commands below. The full audit runs sequentially and needs several GiB of RAM and temporary disk space. See the [benchmark guide](apps/workbench/benchmark/README.md#opening-precomputed-maps) for individual inputs, hardware requirements and timing evidence.
+
+```sh
+make test-webgl snapshot_options='runtime-pyramid workbench-precomputed'
+make benchmark-pyramid pyramid_cases=balanced:36
+make benchmark-pyramid
+make benchmark-detail
+```
 
 ## Open the workbench
 

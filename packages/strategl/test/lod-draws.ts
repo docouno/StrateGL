@@ -1,13 +1,13 @@
 import { expect } from 'vitest';
-import { buildTargetIndex } from '../src/interaction/target-index.js';
-import type { SceneSnapshot } from '../src/layout.js';
+import { buildPyramidTargetIndex, buildTargetIndex } from '../src/interaction/target-index.js';
+import type { Bounds, SceneSnapshot } from '../src/layout.js';
 import type { RenderChunk, RenderFrame, RenderOverlay } from '../src/render/backend.js';
 import { worldPalette } from '../src/runtime/appearance.js';
 import { strokeMarginCss } from '../src/runtime/ground.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
 import type { RegionView } from '../src/runtime/region-view.js';
-import { prepareScene } from '../src/runtime/scene.js';
+import { prepareScene, type SceneBinding } from '../src/runtime/scene.js';
 import type { Selection } from '../src/runtime/selector.js';
 import { summaryTemplates } from '../src/runtime/summary-pages.js';
 import type { ViewportCamera } from '../src/viewport/camera.js';
@@ -16,17 +16,54 @@ import { Prisms } from '../src/world/prisms.js';
 
 const templates = summaryTemplates();
 
-export interface DrawnSupport {
-  blocks: number;
-  objects: number;
+// Small dense fixture grids allow a complete coverage audit without
+// thousands of temporary keyed records for each intermediate camera.
+export class DrawnSupport {
+  private readonly width: number;
+  private readonly blocks: Uint8Array;
+  private readonly objects: Uint8Array;
+
+  constructor(private readonly bounds: Bounds) {
+    this.width = bounds.maxU - bounds.minU;
+    this.blocks = new Uint8Array(this.width * (bounds.maxV - bounds.minV));
+    this.objects = new Uint8Array(this.blocks.length);
+  }
+
+  private at(u: number, v: number) {
+    return (v - this.bounds.minV) * this.width + (u - this.bounds.minU);
+  }
+
+  add(field: 'blocks' | 'objects', u: number, v: number, w: number, h: number) {
+    const data = this[field];
+    for (let y = 0; y < h; y++) {
+      const first = this.at(u, v + y);
+      for (let x = 0; x < w; x++) {
+        const i = first + x;
+        data[i] = data[i]! + 1;
+      }
+    }
+  }
+
+  get(u: number, v: number) {
+    const index = this.at(u, v);
+    return { blocks: this.blocks[index]!, objects: this.objects[index]! };
+  }
 }
 
-// Decode only pages actually admitted to the main view. The flat fixture uses
-// unit footprints, so each repeated box must land on a different placement.
 export function drawProbe(snapshot: SceneSnapshot) {
   const world = compileWorldPack(Prisms);
   const binding = prepareScene(snapshot, world, 'flat', undefined, { maxInstances: 32_000 });
-  const index = buildTargetIndex(snapshot);
+  return drawPrepared(binding);
+}
+
+// Decode only pages actually admitted to the main view. The flat fixture uses
+// unit footprints, with larger far supports covering multiple placements.
+export function drawPrepared<T extends SceneBinding>(binding: T) {
+  const { snapshot, world } = binding;
+  const index =
+    binding.storage === 'pyramid'
+      ? buildPyramidTargetIndex(binding.snapshot)
+      : buildTargetIndex(binding.snapshot);
   const pages = new Map<string, RenderChunk>();
   const overlays = new Map<string, RenderOverlay>();
   binding.install({
@@ -116,7 +153,7 @@ export function drawProbe(snapshot: SceneSnapshot) {
         blocks.add(page[camera.mode]);
       }
     }
-    const drawn = new Map<string, DrawnSupport>();
+    const drawn = new DrawnSupport(binding.overview!.model.regions[0]!.bounds);
     for (const id of ids) {
       const { originU, originV, volumes } = pages.get(id)!;
       const field = blocks.has(id) ? 'blocks' : 'objects';
@@ -128,10 +165,7 @@ export function drawProbe(snapshot: SceneSnapshot) {
             for (let j = 0; j < copies; j++) {
               const u = originU + geometry[offset]! + 2 * j;
               const v = originV + geometry[offset + 1]!;
-              const key = u + ',' + v;
-              const support = drawn.get(key) ?? { blocks: 0, objects: 0 };
-              support[field]++;
-              drawn.set(key, support);
+              drawn.add(field, u, v, geometry[offset + 3]!, geometry[offset + 4]!);
             }
           }
         }
@@ -165,5 +199,5 @@ export function drawProbe(snapshot: SceneSnapshot) {
     }
     return owners;
   }
-  return { binding, index, replay, decode, groundAt };
+  return { binding, index, replay, decode, groundAt, pages };
 }

@@ -5,6 +5,7 @@ export const sceneLabels = {
   'prisms-10k': 'Prisms 10k',
   'multi-footprint': 'Multi-footprint · 1×1 / 3×1 / 3×2',
   'nested-graph': 'Nested graph',
+  precomputed: 'Precomputed map · Overview only',
   'spatial-summaries': 'Spatial summaries',
   'lod-regions': 'LOD · Neighboring regions',
   'lod-uneven': 'LOD · Uneven branches',
