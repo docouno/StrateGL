@@ -19,6 +19,7 @@ import {
 import { boundary, groundAxisRange } from '../layout/grid.js';
 import type { LayoutGraph, LayoutOptions } from '../layout/model.js';
 import { validateOverviewIndexSteps } from '../layout/overview-index.js';
+import { f64AddUp } from '../layout/round-bounds.js';
 import { SNAPSHOT_VERSION, type SceneSnapshot } from '../layout/snapshot.js';
 import { decodeSpatialIndex, validateSpatialIndexSteps } from '../layout/spatial-index.js';
 import type { SummaryCell } from '../layout/summary.js';
@@ -205,6 +206,7 @@ function isNonNegativeFinite(value: unknown): value is number {
 export function* buildTargetDataFromSnapshot(
   snapshot: SceneSnapshot,
   verifyStructure: boolean,
+  input?: LayoutGraph,
 ): Generator<void, ValidatedTargetData> {
   const { containers, fragments, nodes, landmarks, chunks } = snapshot;
   const containerCount = containers.length;
@@ -402,6 +404,7 @@ export function* buildTargetDataFromSnapshot(
   const scratchBufs: ArrayBuffer[] = [];
   const nodesOut = verifyStructure ? createObjectColumns() : undefined;
   const landmarksOut = verifyStructure ? createObjectColumns() : undefined;
+  const portBudget = new ReadBudget();
   let visitedEntities = 0;
   let chunkWork = 0;
 
@@ -411,9 +414,10 @@ export function* buildTargetDataFromSnapshot(
     columns: ObjectColumns,
     count: number,
   ): Generator<void, void> {
-    const records = table === 'nodes' ? nodes : landmarks;
-    const rankOffset = table === 'nodes' ? 0 : nodeCount;
-    const invalid = table === 'nodes' ? 'Invalid graph node row' : 'Invalid graph landmark row';
+    const isNode = table === 'nodes';
+    const records = isNode ? nodes : landmarks;
+    const rankOffset = isNode ? 0 : nodeCount;
+    const invalid = isNode ? 'Invalid graph node row' : 'Invalid graph landmark row';
     const {
       entityIndex: entities,
       fragmentIndex: frags,
@@ -449,8 +453,10 @@ export function* buildTargetDataFromSnapshot(
             fi < containerCount &&
             fragments[fi]!.logicalContainerId === records[entity]!.containerId &&
             !seen![rank] &&
-            fitsVolumeExtent(u) &&
-            fitsVolumeExtent(v) &&
+            u >= 0 &&
+            u < CHUNK_SIZE &&
+            v >= 0 &&
+            v < CHUNK_SIZE &&
             baseZ === 0 &&
             isDistinctSpan(ou, u, su) &&
             isDistinctSpan(ov, v, sv) &&
@@ -458,14 +464,59 @@ export function* buildTargetDataFromSnapshot(
             fitsVolumeCoordinate(v + sv) &&
             Number.isFinite(env) &&
             env >= 0 &&
-            fitsVolumeExtent(env) &&
-            boundsScratch.minU <= ou + u &&
-            boundsScratch.minV <= ov + v &&
-            boundsScratch.maxU >= ou + u + su &&
-            boundsScratch.maxV >= ov + v + sv &&
-            boundsScratch.maxHeightZ >= env,
+            fitsVolumeExtent(env),
           invalid,
         );
+        let topZ = env;
+        if (input) {
+          const src = isNode ? input.nodes[entity]! : input.landmarks[entity]!;
+          const srcEnv = src.heightEnvelope ?? 1;
+          topZ = Math.max(env, srcEnv);
+          check(
+            su === (src.footprint?.[0] ?? 1) &&
+              sv === (src.footprint?.[1] ?? 1) &&
+              env === Math.fround(srcEnv),
+            invalid,
+          );
+        }
+        const frag = fragments[fi]!;
+        const eu = ou + u;
+        const ev = ov + v;
+        const maxU = eu + su;
+        const maxV = ev + sv;
+        check(
+          boundsScratch.minU <= eu &&
+            boundsScratch.minV <= ev &&
+            boundsScratch.maxU >= maxU &&
+            boundsScratch.maxV >= maxV &&
+            boundsScratch.maxU >= ou + f64AddUp(u, su) &&
+            boundsScratch.maxV >= ov + f64AddUp(v, sv) &&
+            boundsScratch.maxHeightZ >= topZ &&
+            eu >= frag.u &&
+            ev >= frag.v &&
+            maxU <= frag.u + frag.spanU &&
+            maxV <= frag.v + frag.spanV &&
+            frag.bounds.maxHeightZ >= topZ,
+          invalid,
+        );
+        // A large world origin can hide fractional offsets in the bounds checks.
+        check(Number.isInteger(u) && Number.isInteger(v), 'Invalid graph grid position');
+        const ports = records[entity]!.ports;
+        if (
+          ports !== undefined &&
+          ports !== EMPTY_PORTS &&
+          (!isArrayObject(ports) || ports.length > 0)
+        ) {
+          yield* validatePortSteps(
+            ports,
+            su,
+            sv,
+            records[entity]!.id,
+            portBudget,
+            boundsScratch.maxHeightZ,
+            env,
+          );
+        }
         seen![rank] = 1;
         prevEntity = entity;
       }
@@ -604,7 +655,6 @@ export function* buildTargetDataFromSnapshot(
 
   check(visitedEntities === totalEntities, 'Incomplete graph snapshot entities');
   if (verifyStructure) {
-    const portBudget = new ReadBudget();
     for (let fi = 0; fi < containerCount; fi++) {
       if (portBudget.spent()) {
         yield;
@@ -846,7 +896,7 @@ export function* verifyWorkerDelivery(
           'Invalid summary grid cell',
           (ru, rv, rsu, rsv) => checksum.slot(ru, rv, rsu, rsv),
         );
-        checksum.cell(cellCountSum, cell.count, cell.blockCount);
+        yield* checksum.cell(cellCountSum, cell.count, cell.blockCount);
       } else {
         sawNear = true;
         const runBounds = yield* validateCellRunsSteps(
@@ -879,7 +929,7 @@ export function* verifyWorkerDelivery(
           },
         );
         checkNearRunBounds(runBounds, cellBoundsScratch, rootFragment);
-        checksum.cell(cellCountSum, cell.count, cell.peakOffset);
+        yield* checksum.cell(cellCountSum, cell.count, cell.peakOffset);
         if (cell.peakOffset >= 0) {
           peakCells++;
         }
@@ -935,7 +985,7 @@ export function* verifyWorkerDelivery(
       isAttachedArrayBuffer(typedArrayBuffer(regionByRank)),
     'Invalid graph hierarchy',
   );
-  const targets = yield* buildTargetDataFromSnapshot(snapshot, true);
+  const targets = yield* buildTargetDataFromSnapshot(snapshot, true, input);
   // Bypass the same-realm SpatialIndex cache so in-place buffer corruption cannot evade validation.
   const decodedIndex = decodeSpatialIndex(index, true);
   check(
@@ -1071,32 +1121,6 @@ export function* verifyWorkerDelivery(
     }
     check(cursor === region.end, 'Incomplete summary child partition');
 
-    const rows = region.rows;
-    check(
-      children.length > 0 ? childCountSum === region.count : rows.length === region.count,
-      'Mismatched summary region count',
-    );
-    for (let r = 0; r < rows.length; r++) {
-      if (++work >= 4096) {
-        work = 0;
-        yield;
-      }
-      const rank = rows[r]!;
-      check(
-        Number.isSafeInteger(rank) &&
-          rank >= 0 &&
-          rank < meta.count &&
-          !seenRanks[rank] &&
-          regionByRank[rank] === i &&
-          (rank < nodeCount
-            ? snapshot.nodes[rank]!.containerId
-            : snapshot.landmarks[rank - nodeCount]!.containerId) === region.id,
-        'Invalid summary row rank',
-      );
-      seenRanks[rank] = 1;
-      totalRows++;
-    }
-
     readValidBounds(region.bounds, regionBounds, 'Invalid summary bounds');
     check(
       regionBounds.minZ === 0 &&
@@ -1113,6 +1137,58 @@ export function* verifyWorkerDelivery(
             regionBounds.maxHeightZ <= parentRegion.bounds.maxHeightZ)),
       'Invalid summary bounds',
     );
+
+    const rows = region.rows;
+    check(
+      children.length > 0 ? childCountSum === region.count : rows.length === region.count,
+      'Mismatched summary region count',
+    );
+    for (let r = 0; r < rows.length; r++) {
+      if (++work >= 4096) {
+        work = 0;
+        yield;
+      }
+      const rank = rows[r]!;
+      check(
+        Number.isSafeInteger(rank) &&
+          rank >= 0 &&
+          rank < meta.count &&
+          !seenRanks[rank] &&
+          regionByRank[rank] === i,
+        'Invalid summary row rank',
+      );
+      const record =
+        rank < nodeCount ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodeCount]!;
+      check(record.containerId === region.id, 'Invalid summary row rank');
+      const chunk = snapshot.chunks[targets.entityChunks[rank]!]!;
+      const row = targets.entityRows[rank]!;
+      const cols = rank < nodeCount ? chunk.nodes : chunk.landmarks;
+      const eu = chunk.origin[0]! + cols.u[row]!;
+      const ev = chunk.origin[1]! + cols.v[row]!;
+      check(
+        eu >= regionBounds.minU &&
+          ev >= regionBounds.minV &&
+          eu + cols.spanU[row]! <= regionBounds.maxU &&
+          ev + cols.spanV[row]! <= regionBounds.maxV &&
+          cols.heightEnvelope[row]! <= regionBounds.maxHeightZ,
+        'Invalid summary row bounds',
+      );
+      // Direct regions use the rounded envelope unless a port extends above it.
+      if (region.kind === 'direct' && record.ports?.length) {
+        const src = rank < nodeCount ? input.nodes[rank]! : input.landmarks[rank - nodeCount]!;
+        if ((src.heightEnvelope ?? 1) > regionBounds.maxHeightZ) {
+          for (let p = 0; p < record.ports.length; p++) {
+            if (++work >= 4096) {
+              work = 0;
+              yield;
+            }
+            check(record.ports[p]!.z <= regionBounds.maxHeightZ, 'Invalid summary row bounds');
+          }
+        }
+      }
+      seenRanks[rank] = 1;
+      totalRows++;
+    }
 
     const cells = region.cells;
     check(
@@ -1314,27 +1390,13 @@ export function* verifyCachedDelivery(
     maximum: rootRegion.bounds.maxHeightZ,
   });
   const budget = new ReadBudget();
-  const { nodes, landmarks, chunks } = delivery.snapshot;
+  const { nodes, landmarks } = delivery.snapshot;
   const nodeCount = nodes.length;
   for (let i = 0; i < nodeCount; i++) {
     if (i && !(i % 4096)) {
       yield;
     }
     const node = nodes[i]!;
-    if (node.ports !== EMPTY_PORTS && (!Array.isArray(node.ports) || node.ports.length > 0)) {
-      const chunk = chunks[targets!.entityChunks[i]!]!;
-      const row = targets!.entityRows[i]!;
-      const cols = chunk.nodes;
-      yield* validatePortSteps(
-        node.ports,
-        cols.spanU[row]!,
-        cols.spanV[row]!,
-        node.id,
-        budget,
-        chunk.bounds.maxHeightZ,
-        cols.heightEnvelope[row],
-      );
-    }
     if (node.attributes !== EMPTY_ATTRS) {
       yield* validateAttributeSteps(node.attributes, false, budget);
     }
@@ -1345,21 +1407,6 @@ export function* verifyCachedDelivery(
     }
     const mark = landmarks[i]!;
     checkId(mark.kind, 'landmark.kind');
-    if (mark.ports !== EMPTY_PORTS && (!Array.isArray(mark.ports) || mark.ports.length > 0)) {
-      const rank = nodeCount + i;
-      const chunk = chunks[targets!.entityChunks[rank]!]!;
-      const row = targets!.entityRows[rank]!;
-      const cols = chunk.landmarks;
-      yield* validatePortSteps(
-        mark.ports,
-        cols.spanU[row]!,
-        cols.spanV[row]!,
-        mark.id,
-        budget,
-        chunk.bounds.maxHeightZ,
-        cols.heightEnvelope[row],
-      );
-    }
     if (mark.attributes !== EMPTY_ATTRS) {
       yield* validateAttributeSteps(mark.attributes, false, budget);
     }

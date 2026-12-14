@@ -267,6 +267,10 @@ export function createHighlights(
           originV: page.origin[1]!,
           geometryRevision: 0,
         });
+        if (disposed && !fromDispose) {
+          backend.setChunk(page.id, null);
+          break;
+        }
       }
       let length = 0;
       for (const slot of page.slots.values()) {
@@ -285,6 +289,9 @@ export function createHighlights(
         dynamic: true,
         polylines: [{ ...stroke(field, page.layer), segments }],
       });
+      if (disposed && !fromDispose) {
+        break;
+      }
     }
     dirty.clear();
   }
@@ -601,6 +608,9 @@ export function createHighlights(
       const fragment =
         target.storage === 'snapshot' ? target.fragmentIndices[0]! : primary!.get(target.id)!;
       const visible = visibleGround(fragment);
+      if (disposed) {
+        return offset;
+      }
       if (layer === 'hover') {
         for (const { perimeter } of visible) {
           remaining -= (perimeter?.length ?? 0) / SEGMENT_STRIDE;
@@ -619,10 +629,18 @@ export function createHighlights(
         if (id === undefined) {
           id = namespace + nextPageId++;
           backend.setChunk(id, { originU, originV, geometryRevision: 0 });
+          if (disposed) {
+            backend.setChunk(id, null);
+            return offset;
+          }
           backend.setOverlay(id, {
             revision: 1,
             polylines: [{ ...stroke(field, dominantRole(target)), segments: perimeter }],
           });
+          if (disposed) {
+            backend.setChunk(id, null);
+            return offset;
+          }
           pages.set(piece, id);
         }
         out[offset++] = id;

@@ -238,7 +238,7 @@ function fitTargetBounds(
 ): Bounds {
   return mode === 'isometric' &&
     ISO_HEIGHT * bounds.maxHeightZ * MIN_PLAN > heightCss - 2 * paddingCss
-    ? { ...bounds, maxHeightZ: 0 }
+    ? { ...bounds, minZ: 0, maxHeightZ: 0 }
     : bounds;
 }
 
@@ -674,6 +674,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
+  function batchHighlights(update: () => void): void {
+    if (backend) {
+      backend.batchSceneChunks(update, true);
+    } else {
+      update();
+    }
+  }
+
   function autoFit(bounds: Bounds | null): Fit {
     return { bounds, options: { paddingCss: 8, durationMs: 0 }, automatic: true };
   }
@@ -916,7 +924,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       let detail: AssemblyDetail;
       if (binding.lod) {
         if (replacement) {
-          overlay!.sync(presentation!.stage(replacement.targets));
+          batchHighlights(() => overlay!.sync(presentation!.stage(replacement.targets)));
           if (!frameReady()) {
             continuous = false;
             return;
@@ -1034,7 +1042,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       if (updates) {
         stagedHighlights = true;
-        overlay!.apply(updates);
+        batchHighlights(() => overlay!.apply(updates));
         if (!frameReady() || !frameViewIntact()) {
           continuous = false;
           if (frameReady()) {
@@ -1060,9 +1068,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       } else {
         check(binding.kind === 'explicit', 'Missing resident scene');
         let draws = binding.append(chunks, camera.mode, detail, drawIds);
-        for (const index of chunks) {
-          draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
-        }
+        batchHighlights(() => {
+          for (const index of chunks) {
+            draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
+          }
+        });
         drawIds.length = draws;
       }
       if (!presentation!.isPrepared() || !frameViewIntact()) {
@@ -1238,7 +1248,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       preparing = false;
       continuous = frameQueued;
       if (stagedHighlights && scene === binding) {
-        highlights!.sync(controller!.getHighlights());
+        batchHighlights(() => highlights!.sync(controller!.getHighlights()));
       }
     }
   }
@@ -1535,9 +1545,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           fit = fit?.automatic ? autoFit(next.bounds) : null;
         }
       }
-      highlights?.dispose();
-      highlights = targets ? undefined : nextHighlights;
       renderer.batchSceneChunks(() => {
+        highlights?.dispose();
+        highlights = targets ? undefined : nextHighlights;
         previous?.release(renderer);
         if (changingPack) {
           for (const id of previous!.world.templates.keys()) {
@@ -1580,7 +1590,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           }
         }
       } else {
-        highlights!.sync(controller!.getHighlights());
+        batchHighlights(() => highlights!.sync(controller!.getHighlights()));
         if (replacingRegions && current()) {
           presentation!.flush();
         }
@@ -1800,13 +1810,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function connectSurface(owner: ActiveController) {
     unsubscribe = subscribeHighlightChanges(owner, (changes) =>
-      mutate(() => {
-        if (changes) {
-          highlights?.apply(changes);
-        } else {
-          highlights?.sync(controller!.getHighlights());
-        }
-      }),
+      mutate(() =>
+        batchHighlights(() => {
+          if (changes) {
+            highlights?.apply(changes);
+          } else {
+            highlights?.sync(controller!.getHighlights());
+          }
+        }),
+      ),
     );
     const { surface } = attachment!;
     const keys = createSurfaceKeys(() => presentedView() !== null);
@@ -1884,7 +1896,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     highlights = nextHighlights;
-    renderer.batchSceneChunks(() => {
+    batchHighlights(() => {
       binding.install(renderer);
       highlights!.sync(owner.getHighlights());
     });
@@ -2119,7 +2131,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           shapeRevision++;
         }
         if (reshaped.length > 0) {
-          highlights?.patch(id, displayed);
+          batchHighlights(() => highlights?.patch(id, displayed));
         }
         if (visualChanged || changedSummary) {
           invalidate();
@@ -2275,7 +2287,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       mutate(() => {
         debug = next;
-        highlights?.setDebug(next);
+        batchHighlights(() => highlights?.setDebug(next));
         if (!disposed && debug === next) {
           graphHost.setDebug(next);
           previews?.setDebug(next);

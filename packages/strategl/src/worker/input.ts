@@ -23,10 +23,10 @@ const sides: readonly Port['side'][] = ['uMin', 'uMax', 'vMin', 'vMax'];
 const EXTRACT_BATCH = 4096;
 const MAX_BATCH_ATTR_KEYS = 2048;
 
-type DeferredAttrs = readonly [record: Attributes, keys: readonly string[] | undefined];
+type DeferredAttrs = readonly [record: Attributes, keys: readonly string[]];
 type DeferredObjectAttrs = readonly [
   record: Attributes,
-  keys: readonly string[] | undefined,
+  keys: readonly string[],
   rank: number,
   rule: VariantHeightRule,
   envF32: number,
@@ -108,7 +108,9 @@ export function compareEncodedId(
 }
 
 /** Decode container ports from GraphColumns into a container-indexed array. */
-export function decodeContainerPorts(columns: GraphColumns): (Port[] | undefined)[] | undefined {
+export function* decodeContainerPorts(
+  columns: GraphColumns,
+): Generator<void, (Port[] | undefined)[] | undefined> {
   const ports = columns.containerPorts;
   if (!ports) {
     return undefined;
@@ -117,6 +119,9 @@ export function decodeContainerPorts(columns: GraphColumns): (Port[] | undefined
   const { ids, owners, sides: sideCols, coordinates } = ports;
   const { portNames } = columns;
   for (let i = 0; i < ids.length; i++) {
+    if (i && !(i % 2048)) {
+      yield;
+    }
     const owner = owners[i]!;
     let list = result[owner];
     if (!list) {
@@ -620,11 +625,7 @@ export function* extractGraphColumns(
     }
     yield;
     for (let i = 0; i < deferred.length; i++) {
-      const [record, existingKeys, rank, rule, envF32, id] = deferred[i]!;
-      if (existingKeys === undefined && budget.spent()) {
-        yield;
-      }
-      const keys = existingKeys ?? Object.keys(record);
+      const [record, keys, rank, rule, envF32, id] = deferred[i]!;
       const { stageAttr, heightAttr } = rule;
       let stageVal: unknown;
       let heightVal: unknown;
@@ -654,11 +655,7 @@ export function* extractGraphColumns(
     }
     yield;
     for (let i = 0; i < deferred.length; i++) {
-      const [record, existingKeys] = deferred[i]!;
-      if (existingKeys === undefined && budget.spent()) {
-        yield;
-      }
-      const keys = existingKeys ?? Object.keys(record);
+      const [record, keys] = deferred[i]!;
       for (let k = 0; k < keys.length; k++) {
         if (budget.spent()) {
           yield;

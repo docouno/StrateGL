@@ -160,6 +160,35 @@ it('checks the overview peak against its source footprint and Float32 envelope',
   }
 });
 
+it('keeps non-peak rows inside both the owning fragment and the direct region', () => {
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'owner', parentId: 'root' },
+      { id: 'child', parentId: 'owner' },
+    ],
+    nodes: [
+      { id: 'a', containerId: 'owner' },
+      { id: 'b', containerId: 'owner' },
+      { id: 'c', containerId: 'root' },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const { complete, meta } = completeFor(graph);
+  const verify = () => drain(verifyWorkerDelivery(complete, graph, {}, meta));
+  const { model, snapshot } = complete;
+  const direct = model.regions[model.regionByRank[1]!]!;
+  expect(direct.peak?.rank).toBe(0);
+  const { nodes } = snapshot.chunks[0]!;
+  const u = nodes.u[1]!;
+  nodes.u[1] = direct.fragment.u - 1;
+  expect(verify).toThrow('Invalid graph node row');
+  nodes.u[1] = u;
+  Object.assign(direct.bounds, { maxU: u });
+  expect(verify).toThrow('Invalid summary row bounds');
+});
+
 it('checks chunk grid positions and clipped ground rows at a shifted origin', () => {
   const graph: LayoutGraph = {
     containers: [
@@ -415,6 +444,9 @@ it('rejects a correctly addressed peak whose rank belongs to a sibling subtree',
   Object.assign(sibling, { rows: sibling.rows.map((rank) => (rank === other ? peak : rank)) });
   regionByRank[peak] = outside;
   regionByRank[other] = owner;
+  expect(verify).toThrow(/^Invalid summary row bounds$/);
+  // Let the swapped row fit so the peak ownership check runs independently.
+  Object.assign(leaf, { bounds: regions[leaf.parent]!.bounds });
   expect(verify).toThrow(/^Invalid graph peak address$/);
 });
 

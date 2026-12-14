@@ -1,4 +1,4 @@
-import type { Bounds, EngineStats, ViewMode } from 'strategl';
+import type { Bounds, EngineStats, RowAddress, ViewMode } from 'strategl';
 
 interface Counts {
   overviewRows: number;
@@ -87,13 +87,14 @@ interface Observation {
   surface: { visible: boolean };
   ground?: { hit: { kind: string; id: string; fragmentId: string } | null };
   root?: Bounds;
-  target: { bounds: Bounds; address: unknown } | null;
+  target: { bounds: Bounds; address: Partial<RowAddress> | null } | null;
+  tower?: { hit: { kind: string; address: RowAddress | null } | null };
   stage: string;
   stats: Pick<EngineStats, 'submittedInstances' | 'visibleInstances' | 'detail'>;
 }
 
 export function matchesOpening(
-  { probed, surface, ground, root, target, stage, stats }: Observation,
+  { probed, surface, ground, root, target, tower, stage, stats }: Observation,
   expected: ReturnType<typeof openingReference>,
 ) {
   if (
@@ -132,14 +133,26 @@ export function matchesOpening(
   if (stage === 'overview') {
     return (
       target.address === null &&
+      tower?.hit?.address === null &&
       stats.detail === 'summary' &&
       stats.visibleInstances === 1 &&
       stats.submittedInstances === expected.overviewRows
     );
   }
+  const address = target.address;
+  const peak = tower?.hit;
   return (
-    typeof target.address === 'object' &&
-    target.address !== null &&
+    !!address &&
+    !!peak?.address &&
+    Number.isSafeInteger(address.chunk) &&
+    address.chunk === peak.address.chunk &&
+    address.chunk >= 0 &&
+    Number.isSafeInteger(address.row) &&
+    address.row === peak.address.row &&
+    address.row >= 0 &&
+    address.kind === peak.address.kind &&
+    ((peak.kind === 'node' && address.kind === 'nodes') ||
+      (peak.kind === 'landmark' && address.kind === 'landmarks')) &&
     stats.detail === expected.readyDetail &&
     stats.visibleInstances === expected.readyVisible &&
     stats.submittedInstances === expected.readyRows

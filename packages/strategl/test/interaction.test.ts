@@ -24,10 +24,60 @@ import {
 import {
   createInteractionControllerWithLifetime,
   dispatchInput,
+  type GraphInstallation,
 } from '../src/interaction/controller.js';
+import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { sampleScene } from './scene-fixture.js';
 
 const worldPoint = Object.freeze({ u: 0.5, v: 0.5, z: 0 });
+
+it.each([
+  { command: 'clearSelection', interaction: { defaultSelection: ['a'] } },
+  { command: 'sync', interaction: { selection: ['a'] } },
+  { command: 'setHover', interaction: { defaultHover: 'a' } },
+])(
+  'discards the first prepared frame when $command clears an initial ID',
+  ({ command, interaction }) => {
+    const { controller, presentation } = createInteractionControllerWithLifetime(
+      { snapshot: null, interaction },
+      () => true,
+    );
+    const installation = Object.freeze({}) as GraphInstallation;
+    const targets = buildTargetIndex(packScene(sampleScene()));
+    presentation.clear(installation);
+    expect(presentation.stage(targets)).toMatchObject([{ id: 'a' }]);
+    presentation.prepare(undefined);
+    expect(presentation.isPrepared()).toBe(true);
+    if (command === 'sync') {
+      controller.sync({ installation, selection: [] });
+    } else if (command === 'setHover') {
+      controller.setHover(null);
+    } else {
+      controller.clearSelection();
+    }
+    expect(presentation.isPrepared()).toBe(false);
+    presentation.commit();
+    expect(controller.selection).toEqual([]);
+    expect(controller.hoveredId).toBeNull();
+    expect(presentation.stage(targets)).toEqual([]);
+    presentation.prepare(undefined);
+    presentation.commit();
+    expect(controller.getTarget('a')).not.toBeNull();
+    expect(controller.getHighlights()).toEqual([]);
+  },
+);
+
+it('rejects a staged selection cleared before preparation', () => {
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot: null, interaction: { defaultSelection: ['a'] } },
+    () => true,
+  );
+  presentation.clear(Object.freeze({}) as GraphInstallation);
+  presentation.stage(buildTargetIndex(packScene(sampleScene())));
+  controller.clearSelection();
+  expect(presentation.prepare(undefined)).toBe(false);
+  expect(presentation.isPrepared()).toBe(false);
+});
 
 type SnapshotPickResult = Extract<PickResult, { storage: 'snapshot' }>;
 

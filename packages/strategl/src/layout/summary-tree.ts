@@ -207,11 +207,21 @@ function* subdivide(source: SummarySource, owner: Part, rows: SummaryRow[]): Gen
       // Preserve the shelf and the space to either side of the direct leaf.
       // Its first occupied row and leftmost item have a one-unit inset.
       const top = sortedRows[0]!.v - 1;
-      const left = sortedRows.reduce((u, row) => Math.min(u, row.u - 1), Infinity);
+      let left = Infinity;
+      for (let i = 0; i < sortedRows.length; i++) {
+        left = Math.min(left, sortedRows[i]!.u - 1);
+        if ((i + 1) % 4096 === 0) {
+          yield;
+        }
+      }
       const sides: Part[][] = [[], [], [], []];
+      let scanned = 0;
       for (const child of sortedChildren) {
         const { u, v } = primary(child);
         sides[v < top ? 0 : v > top ? 3 : u < left ? 1 : 2]!.push(child);
+        if (++scanned % 4096 === 0) {
+          yield;
+        }
       }
       const grouped: Part[] = [];
       for (const side of sides) {

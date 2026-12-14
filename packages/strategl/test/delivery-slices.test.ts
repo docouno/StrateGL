@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import type { LayoutGraph } from '../src/layout.js';
 import { drain } from '../src/layout/steps.js';
-import { extractGraphColumns } from '../src/worker/input.js';
+import { decodeContainerPorts, extractGraphColumns } from '../src/worker/input.js';
 import { extractHeightSpec } from '../src/world/heights.js';
 import { Prisms } from '../src/world/prisms.js';
 
@@ -105,6 +105,26 @@ it('pauses inside port lists on containers and objects during extraction', () =>
   const result = measure(extractGraphColumns(graph, extractHeightSpec(Prisms)), () => reads);
   expect(result.total).toBe(ports.length * 2);
   expect(result.maximum).toBeLessThanOrEqual(2048);
+});
+
+it('pauses after 2048 ports while decoding a single container', () => {
+  const ports = Array.from({ length: 2049 }, (_, i) => ({
+    id: 'p' + i,
+    side: 'uMin' as const,
+    u: 0,
+    v: 0,
+    z: i,
+  }));
+  const graph = {
+    containers: [{ id: 'root', parentId: null, ports }],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  };
+  const { columns } = drain(extractGraphColumns(graph, extractHeightSpec(Prisms)));
+  const steps = decodeContainerPorts(columns);
+  expect(steps.next().done).toBe(false);
+  expect(steps.next()).toEqual({ done: true, value: [ports] });
 });
 
 it('yields between nodes and edges and skips empty ports arrays during extraction', () => {

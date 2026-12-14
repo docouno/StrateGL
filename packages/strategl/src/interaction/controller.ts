@@ -411,6 +411,7 @@ export function createInteractionController(
 }
 
 interface StagedTargets {
+  readonly revision: number;
   readonly index: TargetIndex;
   readonly selection: readonly string[];
   readonly selected: Set<string>;
@@ -1195,6 +1196,7 @@ export function createInteractionControllerWithLifetime(
     },
     stage(next) {
       check(installation !== null, 'No active graph');
+      const before = revision;
       const ids = initial
         ? mintSelection(initial.selection.filter((id) => next.slots.has(id)))
         : selection;
@@ -1203,6 +1205,7 @@ export function createInteractionControllerWithLifetime(
       const display = initial ? hover : displayedHover;
       const highlights = buildHighlights(next, ids, display, focusedId);
       staged = {
+        revision: before,
         index: next,
         selection: ids,
         selected,
@@ -1233,6 +1236,9 @@ export function createInteractionControllerWithLifetime(
     prepare(view, hit) {
       prepared = undefined;
       preparedOwner = -1;
+      if (staged && staged.revision !== revision) {
+        return false;
+      }
       const owner = generation;
       const before = readRevision();
       if (!staged && view === index.view && hit === undefined) {
@@ -1426,8 +1432,9 @@ export function createInteractionControllerWithLifetime(
       },
       clearSelection(source = 'programmatic') {
         validateSource(source);
-        if (initial && !selectionControlled) {
+        if (initial && !selectionControlled && initial.selection.length) {
           initial.selection = EMPTY_SELECTION;
+          revision++;
         }
         changeSelection(native, null, 'replace', source, null);
         drain();
@@ -1438,10 +1445,12 @@ export function createInteractionControllerWithLifetime(
         const before = readRevision();
         if (id !== null) {
           requireVisibleTarget(id);
-        } else if (initial && !hoverControlled) {
-          initial.hover = null;
         }
         if (isCurrent(owner, before)) {
+          if (id === null && initial && !hoverControlled && initial.hover !== null) {
+            initial.hover = null;
+            revision++;
+          }
           changeHover(native, id, null, source);
         }
       },
@@ -1543,19 +1552,19 @@ export function createInteractionControllerWithLifetime(
         if (nextHover !== null) {
           requireTarget(index, nextHover);
         }
-        // A clear can supersede an initial value even while the public state
-        // is still empty. Preserve any field omitted by this sync.
-        if (initial) {
-          if (nextSel) {
-            initial.selection = nextSel.ids;
-          }
-          if (syncedHover !== undefined) {
-            initial.hover = nextHover;
-          }
-        }
       }
       if (!isCurrent(owner)) {
         return;
+      }
+      // Initial IDs can change while the public state is still empty.
+      if (initial) {
+        const ids = nextSel?.ids ?? initial.selection;
+        const hover = syncedHover === undefined ? initial.hover : nextHover;
+        if (ids !== initial.selection || hover !== initial.hover) {
+          initial.selection = ids;
+          initial.hover = hover;
+          revision++;
+        }
       }
       const changedHover = nextHover !== hoveredId;
       if (

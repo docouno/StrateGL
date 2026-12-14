@@ -350,13 +350,12 @@ function* prepareFarOverviewCells(
     if (!b) {
       continue;
     }
-    if (work >= 8192) {
-      work = 0;
-      yield;
-    }
-    work += 1 + b.count;
     const cellStart = at;
     for (let m = 0; m < b.members.length; m++) {
+      if (++work >= 8192) {
+        work = 0;
+        yield;
+      }
       members[at++] = b.members[m]!;
     }
     const residualCount = b.hasPeak ? b.restCount : b.count;
@@ -370,7 +369,7 @@ function* prepareFarOverviewCells(
     for (let r = 0; r < runs.length; r += RUN_STRIDE) {
       checksum.slot(runs[r]!, runs[r + 1]!, runs[r + 2]!, runs[r + 3]!);
     }
-    checksum.cell(cellStart, b.count, residualIntersections);
+    yield* checksum.cell(cellStart, b.count, residualIntersections);
     const votes = residualCount || residualIntersections;
     const sum = residualCount ? residualHeightSum : residualIntersectionSum;
     cells.push({
@@ -569,11 +568,13 @@ function* prepareOverviewFromColumns(
   const slots: Box[] = [];
   const heightsInCell: number[] = [];
   const orderedDrafts = yield* grid.ordered();
-  const state = { at: 0, heightSum: 0 };
-
-  function finalizeCellsBatch(start: number, end: number): void {
-    let at = state.at;
-    let heightSum = state.heightSum;
+  let at = 0;
+  let heightSum = 0;
+  for (let start = 0; start < orderedDrafts.length; start += 512) {
+    if (start > 0) {
+      yield;
+    }
+    const end = Math.min(orderedDrafts.length, start + 512);
     for (let d = start; d < end; d++) {
       const draft = orderedDrafts[d]!;
       slots.length = 0;
@@ -624,22 +625,12 @@ function* prepareOverviewFromColumns(
         const slot = slots[s]!;
         checksum.slot(slot.u - u, slot.v - v, slot.spanU, slot.spanV);
       }
-      checksum.cell(at - slots.length, slots.length, offset);
+      yield* checksum.cell(at - slots.length, slots.length, offset);
       const cell = cellStats(support(fragment, draft, slots, cellMax), heightsInCell, offset);
       cells.push(cell);
       heightSum += cell.heightSum;
     }
-    state.at = at;
-    state.heightSum = heightSum;
   }
-
-  for (let start = 0; start < orderedDrafts.length; start += 512) {
-    if (start > 0) {
-      yield;
-    }
-    finalizeCellsBatch(start, Math.min(orderedDrafts.length, start + 512));
-  }
-  const { at, heightSum } = state;
   check(at === count && !!peak === !!count, 'Incomplete graph overview');
   const root: SummaryRegion = {
     id,
@@ -681,7 +672,7 @@ export function* produceGraphFromColumns(
   columns: GraphColumns,
   layout: LayoutOptions,
 ): Generator<void | ColumnarDelivery, void> {
-  const containerPorts = decodeContainerPorts(columns);
+  const containerPorts = yield* decodeContainerPorts(columns);
   const plan = yield* planLayoutFromColumns(
     {
       containers: columns.containers,

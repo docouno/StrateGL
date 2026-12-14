@@ -140,6 +140,69 @@ test('stops flushing when a chunk removal synchronously disposes highlights', ()
   expect(dispose).toHaveBeenCalled();
 });
 
+test.each([
+  { lod: false, during: 'setChunk' },
+  { lod: false, during: 'setOverlay' },
+  { lod: true, during: 'visibleGround' },
+  { lod: true, during: 'setChunk' },
+  { lod: true, during: 'setOverlay' },
+])('releases pages when disposed during $during (LOD=$lod)', ({ lod, during }) => {
+  const snapshot = packScene(sampleScene());
+  const controller = createInteractionController({
+    snapshot,
+    defaultSelection: [lod ? 'root' : 'a'],
+  });
+  const chunks = new Set<string>();
+  const overlays = new Set<string>();
+  const dispose = vi.fn(() => highlights.dispose());
+  const highlights = createHighlights(
+    {
+      setChunk(id, chunk) {
+        if (!chunk) {
+          chunks.delete(id);
+          overlays.delete(id);
+          return;
+        }
+        chunks.add(id);
+        if (during === 'setChunk') {
+          dispose();
+        }
+      },
+      setOverlay(id) {
+        expect(dispose).not.toHaveBeenCalled();
+        overlays.add(id);
+        if (during === 'setOverlay') {
+          dispose();
+        }
+      },
+    },
+    snapshot,
+    compileWorldPack(Prisms),
+    'scene/',
+    {},
+    lod,
+  );
+  highlights.sync(controller.getHighlights());
+  if (lod) {
+    const view = {
+      targets: { slots: [0], unsupported: false, visible: () => true, parent: () => -1 },
+      detailAt: () => 'full' as const,
+    };
+    const ground = () => {
+      if (during === 'visibleGround') {
+        dispose();
+      }
+      return [0, 1].map((originU) => ({ originU, originV: 0, perimeter: new Float64Array(15) }));
+    };
+    const pages: string[] = [];
+    expect(highlights.appendLod(view, 'plan', ground, 'mandatory', pages, 0)).toBe(0);
+    expect(pages).toEqual([]);
+  }
+  expect(dispose).toHaveBeenCalledOnce();
+  expect(chunks.size).toBe(0);
+  expect(overlays.size).toBe(0);
+});
+
 function highlightFixture(snapshot: SceneSnapshot, lod = true) {
   const { controller, presentation } = createInteractionControllerWithLifetime(
     { snapshot, interaction: { defaultSelection: snapshot.nodes.map(({ id }) => id) } },

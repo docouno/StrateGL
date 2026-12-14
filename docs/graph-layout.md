@@ -80,4 +80,6 @@ For a progressive opening the group of the tallest visible shape runs early so t
 
 The same ordered inputs and settings reproduce the geometry and physical IDs on the same platform. Changes to order, topology, dimensions or weights can move objects. An individual link has no guarantee of becoming shorter. See the [route comparison](opening-study.md#route-results) for costs on flat and nested trees.
 
-Validation fails synchronously on bad references, invalid geometry, non-finite weight sums, unsafe integer extents or an unrepresentable chunk count. Layout measures subtrees iteratively and stores grid dimensions without allocating empty cells. Packing expands every primary into all intersecting chunks, including coincident wrappers. Budget memory for that separate step.
+`layoutGraph` throws synchronously on bad references, invalid geometry, non-finite weight sums, unsafe integer extents or an unrepresentable chunk count. Progressive opening reports graph data errors asynchronously through the engine's `failed` state or the `onError` callback on the [worker transport](worker.md#running-without-a-mounted-engine). Startup checks such as layout option validation run synchronously.
+
+Layout measures subtrees iteratively and stores grid dimensions without allocating empty cells. Packing expands every primary into all intersecting chunks, including coincident wrappers. Budget memory for that separate step.

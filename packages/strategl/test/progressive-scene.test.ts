@@ -50,6 +50,7 @@ vi.mock('../src/runtime/input.js', () => ({
   attachRuntimeInput: () => ({
     reset() {},
     prepareHover() {},
+    recordHover() {},
     commit() {},
     flush() {},
     dispose() {},
@@ -412,19 +413,7 @@ function renderer() {
   };
 }
 
-it('fits the ground below an extreme port and submits only the draw batch on first paint', async () => {
-  const input: LayoutGraph = {
-    containers: [
-      {
-        id: 'root',
-        parentId: null,
-        ports: [{ id: 'p', side: 'uMin', u: 0, v: 0, z: 1_000_000 }],
-      },
-    ],
-    nodes: [{ id: 'n', containerId: 'root' }],
-    edges: [],
-    landmarks: [],
-  };
+function graphSurface() {
   const host = container();
   const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
   Object.assign(host.ownerDocument.defaultView!, {
@@ -432,21 +421,23 @@ it('fits the ground below an extreme port and submits only the draw batch on fir
     cancelAnimationFrame() {},
   });
   const size = { width: 800, height: 600 };
-  const observe = vi
-    .spyOn(surface, 'observeRuntimeSurface')
-    .mockImplementation((_, _v, _s, resize) => {
-      resize(size.width, size.height);
-      return {
-        readSize: () => size,
-        readInputScale: () => null,
-        sizeIsCurrent: () => true,
-        writeBackingSize: (_, out) => Object.assign(out, size),
-      };
-    });
+  vi.spyOn(surface, 'observeRuntimeSurface').mockImplementation((_, _v, _s, resize) => {
+    resize(size.width, size.height);
+    return {
+      readSize: () => size,
+      readInputScale: () => null,
+      sizeIsCurrent: () => true,
+      writeBackingSize: (_, out) => Object.assign(out, size),
+    };
+  });
   const base = renderer();
-  const batch = vi.fn((apply: () => void) => apply());
+  const batch = vi.fn((apply: () => void) => {
+    const before = base.pages.size;
+    apply();
+    return before - base.pages.size;
+  });
   let rows = 0;
-  const create = vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
+  vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
     ...base,
     batchSceneChunks: batch,
     error: null,
@@ -467,18 +458,66 @@ it('fits the ground below an extreme port and submits only the draw batch on fir
       return rows;
     },
   });
+  return { host, requestFrame, batch };
+}
+
+it('fits the ground below an extreme port during prewarm and first paint', async () => {
+  const input: LayoutGraph = {
+    containers: [
+      {
+        id: 'root',
+        parentId: null,
+        ports: [{ id: 'p', side: 'uMin', u: 0, v: 0, z: 1_000_000 }],
+      },
+    ],
+    nodes: [{ id: 'n', containerId: 'root' }],
+    edges: [],
+    landmarks: [],
+  };
+  const { host, requestFrame, batch } = graphSurface();
+  const create = vi.spyOn(hosts, 'createGraphHost');
   const engine = mount(host, { graph: { input, version }, lod, viewMode: 'isometric' });
   try {
     await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledOnce());
+    const [options] = create.mock.calls[0]!;
+    const bounds = { minU: 2, minV: 4, minZ: 1, maxU: 10, maxV: 18, maxHeightZ: 1_000_000 };
+    expect(options.getPrewarmView(bounds)?.camera).toMatchObject({ centerU: 6, centerV: 11 });
     batch.mockClear();
     requestFrame.mock.calls[0]![0]();
     expect(engine.getStats().visibleInstances).toBe(1);
     expect(engine.getStats().submittedInstances).toBeGreaterThan(0);
-    expect(batch).toHaveBeenCalledExactlyOnceWith(expect.any(Function), true);
+    expect(batch.mock.calls).toEqual([
+      [expect.any(Function), true],
+      [expect.any(Function), true],
+    ]);
   } finally {
     engine.dispose();
-    create.mockRestore();
-    observe.mockRestore();
+  }
+});
+
+it('clears a multi-tile container hover in one batch', async () => {
+  const { host, requestFrame, batch } = graphSurface();
+  const input: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'n', containerId: 'root', footprint: [512, 512] }],
+    edges: [],
+    landmarks: [],
+  };
+  const engine = mount(host, {
+    graph: { input, version },
+    lod,
+    interaction: { defaultHover: 'root' },
+  });
+  try {
+    await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledOnce());
+    requestFrame.mock.calls[0]![0]();
+    expect(engine.interaction.hoveredId).toBe('root');
+    batch.mockClear();
+    engine.interaction.setHover(null, 'pointer');
+    expect(batch).toHaveBeenCalledExactlyOnceWith(expect.any(Function), true);
+    expect(batch.mock.results[0]!.value).toBeGreaterThan(1);
+  } finally {
+    engine.dispose();
   }
 });
 

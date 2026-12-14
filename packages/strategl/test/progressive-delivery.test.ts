@@ -14,6 +14,7 @@ import { encodeEdges } from '../src/layout/edges.js';
 import { buildOverviewIndex } from '../src/layout/overview-index.js';
 import { drain } from '../src/layout/steps.js';
 import { buildSummaries } from '../src/layout/summary.js';
+import { coverageChecksum } from '../src/progressive/checksum.js';
 import type { CompleteDelivery, VerifiedOverviewDelivery } from '../src/progressive/produce.js';
 import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire, wireTransfers } from '../src/progressive/wire.js';
@@ -324,6 +325,75 @@ it('requires the chunk and primary to include the source envelope even on a roun
   expect(direct.fragment.bounds.maxHeightZ).toBe(height);
 });
 
+it('checks non-peak geometry and exact port heights against the delivered chunk', () => {
+  const graph = unitGraph(2);
+  const { complete, meta } = deliveries(graph);
+  const verify = () => drain(verifyWorkerDelivery(complete, graph, {}, meta));
+  const { nodes, bounds } = complete.snapshot.chunks[0]!;
+  expect(meta.peakRank).toBe(0);
+  nodes.spanU[1] = 2;
+  expect(verify).toThrow('Invalid graph node row');
+  nodes.spanU[1] = 1;
+  nodes.heightEnvelope[1] = 0.5;
+  expect(verify).toThrow('Invalid graph node row');
+  nodes.heightEnvelope[1] = 1;
+
+  const z = 1 + 2 ** -25;
+  expect(Math.fround(z)).toBe(bounds.maxHeightZ);
+  Object.assign(complete.snapshot.nodes[1]!, {
+    ports: [{ id: 'raised', side: 'uMin', u: 0, v: 0, z }],
+  });
+  expect(verify).toThrow('Port above heightEnvelope');
+});
+
+it('checks the grouped upper edge of a non-peak row at a large origin', () => {
+  const graph = unitGraph(2);
+  const layout = { origin: { u: 2 ** 52, v: 0 } };
+  const { complete, meta } = deliveries(graph, Prisms, layout);
+  const { nodes, bounds } = complete.snapshot.chunks[0]!;
+  nodes.u[1] = 4.5;
+  const ou = layout.origin.u;
+  expect(ou + 4.5 + 1).toBe(bounds.maxU);
+  expect(ou + (4.5 + 1)).toBeGreaterThan(bounds.maxU);
+  expect(() => drain(verifyWorkerDelivery(complete, graph, layout, meta))).toThrow(
+    'Invalid graph node row',
+  );
+  // This offset rounds back to the original world position.
+  nodes.u[1] = 3.25;
+  expect(() => drain(verifyWorkerDelivery(complete, graph, layout, meta))).toThrow(
+    'Invalid graph grid position',
+  );
+});
+
+it('keeps ports above the rounded envelope inside the direct region', () => {
+  const z = 1 + 2 ** -25;
+  const graph: LayoutGraph = {
+    ...unitGraph(0),
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'child', parentId: 'R' },
+    ],
+    nodes: [
+      { id: 'a', containerId: 'R' },
+      {
+        id: 'b',
+        containerId: 'R',
+        heightEnvelope: z,
+        ports: [{ id: 'raised', side: 'uMin', u: 0, v: 0, z }],
+      },
+    ],
+  };
+  const { complete, meta } = deliveries(graph);
+  const { regions, regionByRank } = complete.model;
+  const direct = regions[regionByRank[1]!]!;
+  expect(direct.bounds.maxHeightZ).toBe(z);
+  Object.assign(direct.bounds, { maxHeightZ: Math.fround(z) });
+  Object.assign(complete, { overviewIndex: buildOverviewIndex(regions) });
+  expect(() => drain(verifyWorkerDelivery(complete, graph, {}, meta))).toThrow(
+    'Invalid summary row bounds',
+  );
+});
+
 it('rejects overview indices carrying chunkCount in both delivery phases', () => {
   const graph = unitGraph(4);
   const { overview, complete, meta } = deliveries(graph);
@@ -443,12 +513,26 @@ it.each(['nodes', 'landmarks'] as const)(
   },
 );
 
+it('pauses within a large cell and hashes its members independently of order', () => {
+  const members = Uint32Array.from({ length: 8193 }, (_, i) => i);
+  const root = { u: 0, v: 0, spanU: 512, spanV: 512 };
+  const checksum = coverageChecksum(members, root, 2, null);
+  const steps = checksum.cell(0, members.length, -1);
+  expect(steps.next().done).toBe(false);
+  expect(steps.next().done).toBe(false);
+  expect(steps.next().done).toBe(true);
+
+  const reversed = coverageChecksum(members.reverse(), root, 2, null);
+  drain(reversed.cell(0, members.length, -1));
+  expect(reversed.value()).toBe(checksum.value());
+});
+
 it('detects overview run and member tampering via live coverageChecksum verification', () => {
   const graph = unitGraph(34);
   const { overview, meta } = deliveries(graph);
   expect(overview.root.cells[0]!.count).toBe(16);
 
-  // Swapping two members within the same cell preserves the cell's sorted member set checksum.
+  // Swapping two members within the same cell preserves its checksum.
   const within = structuredClone(overview);
   [within.members[1], within.members[2]] = [within.members[2]!, within.members[1]!];
   expect(() => drain(verifyWorkerDelivery(within, graph, {}, meta))).not.toThrow();

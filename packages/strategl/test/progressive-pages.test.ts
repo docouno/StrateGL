@@ -88,13 +88,17 @@ it('stages only root ground for deep complete graphs and uploads child ground la
   expect(delivery.snapshot.chunks).toHaveLength(1);
   expect(delivery.snapshot.chunks[0]!.ground.fragmentIndex).toHaveLength(513);
   const pages = new Set<string>();
+  const groundPages: string[] = [];
   const backend = {
     state: 'ready' as const,
     batchSceneChunks(apply: () => void) {
       apply();
     },
-    installSceneChunk(id: string) {
+    installSceneChunk(id: string, chunk: descriptors.ChunkData) {
       pages.add(id);
+      if (chunk.source.ground?.length) {
+        groundPages.push(id);
+      }
     },
     setChunk(id: string) {
       pages.delete(id);
@@ -113,11 +117,14 @@ it('stages only root ground for deep complete graphs and uploads child ground la
       drain(buildTargetDataFromSnapshot(delivery.snapshot, false)),
     ),
   );
-  // Only root ground was uploaded eagerly; the 512 nested child ground regions remain lazy.
   expect(binding.lod.ground[0]).toHaveLength(1);
+  expect(groundPages).toEqual([binding.lod.ground[0]![0]!.id]);
   const lazy = binding.lod.lazy!;
-  expect(lazy.getGroundTile(1, 0)).toBeUndefined();
-  expect(lazy.getGroundTile(512, 0)).toBeUndefined();
+  for (let part = 1; part < delivery.model.regions.length; part++) {
+    for (const tile of lazy.priceGround(part).keys()) {
+      expect(lazy.getGroundTile(part, tile)).toBeUndefined();
+    }
+  }
   const tile = lazy.ensureGroundTile(512, 0);
   expect(lazy.getGroundTile(512, 0)).toBe(tile);
   expect(pages.has(tile.id)).toBe(true);

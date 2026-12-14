@@ -69,6 +69,9 @@ function ground(id: string) {
   return { hit: { kind: 'container', id, fragmentId: 'p:' + id } };
 }
 
+const address = { chunk: 0, kind: 'nodes', row: 5 } as const;
+const tower = { hit: { kind: 'node', address } };
+
 it('requires the complete visible opening for the exact graph and projection', () => {
   const expected = openingReference(fixture, 'plan');
   const sample = {
@@ -76,6 +79,7 @@ it('requires the complete visible opening for the exact graph and projection', (
     surface: { visible: true },
     probed: true,
     ground: ground('c0'),
+    tower: { hit: { kind: 'node', address: null } },
     root: { minU: 0, minV: 0, minZ: 0, maxU: 467, maxV: 492, maxHeightZ: 0 },
     target: {
       bounds: { minU: 401, minV: 19, minZ: 0, maxU: 404, maxV: 21, maxHeightZ: 32 },
@@ -99,8 +103,26 @@ it('requires the complete visible opening for the exact graph and projection', (
   ]) {
     expect(matchesOpening({ ...sample, ...change }, expected)).toBe(false);
   }
-  const ready = { ...sample, stage: 'ready', target: { ...sample.target, address: { row: 5 } } };
+  const ready = { ...sample, stage: 'ready', tower, target: { ...sample.target, address } };
   expect(matchesOpening(ready, expected)).toBe(true);
+  for (const invalid of [
+    {},
+    { ...address, chunk: 1 },
+    { ...address, row: 6 },
+    { ...address, kind: 'landmarks' as const },
+  ]) {
+    expect(
+      matchesOpening({ ...ready, target: { ...sample.target, address: invalid } }, expected),
+    ).toBe(false);
+  }
+  for (const invalid of [
+    { ...address, chunk: -1 },
+    { ...address, row: 0.5 },
+  ]) {
+    const target = { ...sample.target, address: invalid };
+    const tower = { hit: { kind: 'node', address: invalid } };
+    expect(matchesOpening({ ...ready, target, tower }, expected)).toBe(false);
+  }
   expect(matchesOpening({ ...ready, ground: ground('c1') }, expected)).toBe(false);
   expect(matchesOpening(ready, { ...expected, readyRows: 342 })).toBe(false);
 });
@@ -126,7 +148,8 @@ it('requires the root in overview and its coincident child in ready for both Zip
           surface: { visible: true },
           probed: true,
           root: { minU: 0, minV: 0, minZ: 0, maxU, maxV, maxHeightZ: 0 },
-          target: { bounds, address: ready ? { row: 1 } : null },
+          target: { bounds, address: ready ? address : null },
+          tower: ready ? tower : { hit: { kind: 'node', address: null } },
           stats: {
             detail: 'summary' as const,
             visibleInstances: ready ? expected.readyVisible : 1,

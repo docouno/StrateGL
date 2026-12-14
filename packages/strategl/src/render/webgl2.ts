@@ -73,7 +73,7 @@ export function createWebGL2Backend(
   return createBackend(canvas, options, false).backend;
 }
 
-/** @experimental Spike #10 only. Transitions operate on opaque volumes in a single view. */
+/** @experimental Transitions operate on opaque volumes in a single view. */
 export interface ExperimentalLodBackend extends WebGL2Backend {
   drawTransition(frame: RenderFrame, transition: LodTransition): boolean;
 }

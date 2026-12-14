@@ -7,6 +7,7 @@ import { packGraphColumns } from '../src/layout/pack.js';
 import { measure } from '../src/layout/shelves.js';
 import { drain } from '../src/layout/steps.js';
 import { partitionSteps } from '../src/layout/summary-partition.js';
+import { buildSummaryTreeSteps } from '../src/layout/summary-tree.js';
 import { produceGraphFromColumns } from '../src/progressive/produce.js';
 import { localLinks, weightedOrder } from '../src/layout/weighted-order.js';
 import { extractGraphColumns, type GraphColumns } from '../src/worker/input.js';
@@ -80,6 +81,39 @@ it('pauses within sibling ordering and shelf trials, keeping source order for ti
   const placed = root.children.slice().sort((a, b) => a.v - b.v || a.u - b.u);
   expect(placed.map((g) => g.container.id)).toEqual(expected.map((g) => g.container.id));
   expect(root.children.map((g) => g.container.id)).toEqual(children.map((c) => c.id));
+});
+
+it('pauses while grouping children around a direct row in a mixed container', () => {
+  const children = Array.from({ length: 8192 }, (_, i) => ({ id: 'c' + i, parentId: 'root' }));
+  const { scene } = layoutGraph({
+    containers: [{ id: 'root', parentId: null }, ...children],
+    nodes: [{ id: 'a', containerId: 'root' }],
+    landmarks: [],
+    edges: [],
+  });
+  const snapshot = packScene(scene);
+  const seen = new Set<string>();
+  for (const child of snapshot.fragments.slice(1)) {
+    const u = child.u;
+    Object.defineProperty(child, 'u', {
+      get() {
+        seen.add(child.fragmentId);
+        return u;
+      },
+    });
+  }
+  const { u, v } = scene.placements[0]!;
+  const steps = buildSummaryTreeSteps(snapshot, [
+    [{ rank: 0, id: 'a', u, v, spanU: 1, spanV: 1, heightEnvelope: 1 }],
+  ]);
+  for (;;) {
+    seen.clear();
+    const result = steps.next();
+    expect(seen.size).toBeLessThan(children.length);
+    if (result.done) {
+      break;
+    }
+  }
 });
 
 it('bounds box reads while separating multi-cell footprints across a quadrant cut', () => {
