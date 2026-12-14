@@ -9,7 +9,7 @@ export function readAttribute(
 ): Scalar | undefined {
   return attributes !== undefined &&
     Object.prototype.toString.call(attributes) === '[object Object]' &&
-    Object.hasOwn(attributes, key)
+    Object.prototype.propertyIsEnumerable.call(attributes, key)
     ? attributes[key]
     : undefined;
 }

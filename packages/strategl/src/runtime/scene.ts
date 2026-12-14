@@ -1,6 +1,6 @@
 import { check } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
-import { checkAttribute } from '../layout/attributes.js';
+import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { createSnapshotEditor, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { PyramidPart } from '../layout/pyramid.js';
@@ -545,7 +545,7 @@ export function prepareScene(
       check(target !== undefined, 'Unknown patch target: ' + id);
       checkAttribute(key, value);
       const attributes = entity(target.rank).attributes;
-      if (Object.hasOwn(attributes, key) && attributes[key] === value) {
+      if (readAttribute(attributes, key) === value) {
         return { patch: null, reshaped: [], visualChanged: false, changes: [] };
       }
       const resolved = target.mappedAttributes.has(key)
@@ -569,6 +569,9 @@ export function prepareScene(
           ? { ...attributes }
           : undefined;
       const patch = handle.patchAttribute(id, key, value);
+      (target.request as { attributes: typeof attributes }).attributes = entity(
+        target.rank,
+      ).attributes;
       if (previous) {
         press!.attributes.set(id, previous);
       }

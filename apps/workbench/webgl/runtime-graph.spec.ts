@@ -1223,21 +1223,21 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
       get version() {
         return version;
       }
-      workerFactory() {
+      workerFactory = () => {
         const tag = privateTags.get(this);
         if (!tag) {
           throw new Error('Lost this binding in workerFactory');
         }
         this.factoryTag = tag;
         return defaultFactory();
-      }
-      onSnapshot() {
+      };
+      onSnapshot = () => {
         const tag = privateTags.get(this);
         if (!tag) {
           throw new Error('Lost this binding in onSnapshot');
         }
         this.savedTag = tag;
-      }
+      };
     }
     const classSource = new ClassBackedSource();
     const events: { stage: string; matchesCurrent: boolean; sameAsReturned?: boolean }[] = [];
