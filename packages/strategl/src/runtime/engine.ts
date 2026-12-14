@@ -884,12 +884,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   ): void {
     const namespace = 'highlight:' + generation;
     const { backend: renderer } = active();
+    const initialDebug = debug;
     const nextHighlights = createHighlights(
       renderer,
       next.snapshot,
       next.world,
       namespace,
-      debug,
+      initialDebug,
       !!next.lod,
     );
     active();
@@ -939,6 +940,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
       highlights!.dispose();
+      if (debug !== initialDebug) {
+        nextHighlights.setDebug(debug);
+      }
       highlights = nextHighlights;
       renderer.batchSceneChunks(() => {
         if (!changingPack) {
@@ -1094,8 +1098,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
               edgeId,
               current.lod?.budget ?? Infinity,
             );
-      active();
-      check(scene === current, 'Scene changed during route preparation');
       mutate(() => {
         frameStateRevision++;
         renderer.batchSceneChunks(() => {

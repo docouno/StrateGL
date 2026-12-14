@@ -115,7 +115,7 @@ it('matches direct source counts, coverage and heights throughout a two-region r
       expect(t.occupiedArea).toBe(hi - lo);
       expect(t.heightSum).toBeCloseTo(sum, 6);
       expect(t.meanHeight).toBeCloseTo(sum / (hi - lo), 6);
-      expect(t.bounds).toBe(fragments[i]!.bounds);
+      expect(t.bounds).toEqual(fragments[i]!.bounds);
       expect(t.peak!.height).toBe(Math.max(...values));
     }
     for (const region of model.regions) {

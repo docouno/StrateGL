@@ -1,3 +1,4 @@
+import { check } from '../guards.js';
 import { assertSlotAttached, type TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../layout/detail.js';
 import { routeEdgePath } from '../layout/edge-router.js';
@@ -33,9 +34,11 @@ function endpointBounds(routing: RouteIndex, index: TargetIndex, id: string): Bo
     const slot = index.slots.get(id)!;
     assertSlotAttached(index, slot);
     const rank = slot - index.containerCount;
-    const chunk = index.snapshot.chunks[index.entityChunks[rank]!]!;
-    const columns = rank < index.nodeCount ? chunk.nodes : chunk.landmarks;
-    maxHeightZ = columns.heightEnvelope[index.entityRows[rank]!]!;
+    const ci = index.entityChunks[rank]!;
+    const columns = (rank < index.nodeCount ? index.chunkNodes : index.chunkLandmarks)[ci]!;
+    const heightEnvelope = columns.heightEnvelope[index.entityRows[rank]!];
+    check(heightEnvelope !== undefined, 'Interaction snapshot has detached geometry');
+    maxHeightZ = heightEnvelope;
   }
   return { minU: u, minV: v, minZ: 0, maxU: u + spanU, maxV: v + spanV, maxHeightZ };
 }

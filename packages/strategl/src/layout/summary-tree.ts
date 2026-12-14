@@ -3,7 +3,6 @@ import { SLOT_PITCH } from './shelves.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
 import type { SummaryPeak, SummaryRegion } from './summary.js';
 import { checkDisjoint, checkGridBox } from './summary-grid.js';
-import { readValidBounds } from './validate-snapshot.js';
 
 export const SUMMARY_TILE_SIZE = 16;
 const CAPACITY = SUMMARY_TILE_SIZE * SUMMARY_TILE_SIZE;
@@ -169,10 +168,8 @@ function coversPrimary(fragment: PackedFragment, bounds: Bounds): boolean {
   );
 }
 
-function checkPrimary(fragment: PackedFragment): void {
+function checkPrimary(fragment: PackedFragment, bounds: Bounds): void {
   checkGridBox(fragment);
-  const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
-  readValidBounds(fragment.bounds, bounds, 'Invalid summary bounds');
   check(coversPrimary(fragment, bounds), 'Summary bounds exclude the primary fragment or port');
 }
 
@@ -186,10 +183,11 @@ function subdivide(snapshot: SceneSnapshot, owner: Part, rows: SummaryPeak[]): v
   const fragment = fragments[fragmentIndex]!;
   const primary = (part: Part) => fragments[part.fragmentIndex]!;
   const descendants = children.map(primary);
-  for (const child of descendants) {
-    checkGridBox(child, fragment);
+  for (let i = 0; i < children.length; i++) {
+    const childPart = children[i]!;
+    checkGridBox(descendants[i]!, fragment);
     check(
-      child.bounds.maxHeightZ <= fragment.bounds.maxHeightZ,
+      childPart.bounds.maxHeightZ <= owner.bounds.maxHeightZ,
       'Summary bounds exclude a descendant',
     );
   }
@@ -257,12 +255,17 @@ interface SummaryTree {
   regionByRank: Int32Array;
 }
 
-export function buildSummaryTree(snapshot: SceneSnapshot, direct: SummaryPeak[][]): SummaryTree {
+export function buildSummaryTree(
+  snapshot: SceneSnapshot,
+  direct: SummaryPeak[][],
+  fragmentBounds: readonly Bounds[],
+): SummaryTree {
   const { fragments } = snapshot;
   const byId = new Map<string, Part>();
   const parts: Part[] = Array.from({ length: fragments.length }, (_, fragmentIndex) => {
     const fragment = fragments[fragmentIndex]!;
-    checkPrimary(fragment);
+    const bounds = fragmentBounds[fragmentIndex]!;
+    checkPrimary(fragment, bounds);
     const part: Part = {
       kind: 'primary',
       fragmentIndex,
@@ -272,7 +275,7 @@ export function buildSummaryTree(snapshot: SceneSnapshot, direct: SummaryPeak[][
       tileU: 0,
       tileV: 0,
       extent: 0,
-      bounds: fragment.bounds,
+      bounds,
     };
     byId.set(fragment.logicalContainerId, part);
     return part;

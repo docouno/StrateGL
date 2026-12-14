@@ -2,6 +2,7 @@ import { assertBuffersAttached, check, isBufferAttached, isPlainObject } from '.
 import type { PressGeometry } from '../interaction/pick.js';
 import { buildTargetIndexFromValidated, type TargetIndex } from '../interaction/target-index.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
+import type { ObjectColumns } from '../layout/columns.js';
 import {
   openCheckedSnapshot,
   type AttributePatch,
@@ -214,6 +215,9 @@ interface SceneBindingState {
   readonly atlas: ReturnType<typeof prepareAtlas>;
   readonly draw: readonly ChunkDraw[];
   readonly chunkNodeCounts: Uint32Array;
+  readonly chunkOrigins: readonly Float64Array<ArrayBuffer>[];
+  readonly chunkNodes: readonly (ObjectColumns | null)[];
+  readonly chunkLandmarks: readonly (ObjectColumns | null)[];
   readonly chunkOriginBuffers: readonly ArrayBuffer[];
   readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
   readonly chunkLandmarkBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
@@ -265,6 +269,9 @@ function createSceneBinding(state: SceneBindingState): SceneBinding {
     atlas,
     draw,
     chunkNodeCounts,
+    chunkOrigins,
+    chunkNodes,
+    chunkLandmarks,
     chunkOriginBuffers,
     chunkNodeBuffers,
     chunkLandmarkBuffers,
@@ -364,8 +371,9 @@ function createSceneBinding(state: SceneBindingState): SceneBinding {
             isBufferAttached(chunkLandmarkBuffers[index]!),
           'Invalid or detached snapshot chunk',
         );
-        const chunk = snapshot.chunks[index]!;
-        const { origin } = chunk;
+        const origin = chunkOrigins[index]!;
+        const nodeCols = chunkNodes[index];
+        const landmarkCols = chunkLandmarks[index];
         const { portTops, pages, ordinals } = draw[index]!;
         const nodeCount = chunkNodeCounts[index]!;
         for (const page of pages) {
@@ -374,7 +382,7 @@ function createSceneBinding(state: SceneBindingState): SceneBinding {
           let shown = 0;
           for (let position = first; position < end; position++) {
             const ordinal = ordinals ? ordinals[position]! : position;
-            const columns = ordinal < nodeCount ? chunk.nodes : chunk.landmarks;
+            const columns = ordinal < nodeCount ? nodeCols! : landmarkCols!;
             const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
             const u = columns.u[row]!;
             const v = columns.v[row]!;
@@ -529,7 +537,12 @@ export function prepareScene(
   verifySnapshotBuffers(validated);
   const conflicts = model
     ? undefined
-    : orderedPlanChunks(snapshot, index, undefined, validated.chunkBounds);
+    : orderedPlanChunks(snapshot, index, undefined, {
+        chunkBounds: validated.chunkBounds,
+        chunkOrigins: validated.chunkOrigins,
+        chunkNodes: validated.chunkNodes,
+        chunkLandmarks: validated.chunkLandmarks,
+      });
   const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];
   const prepareGround = createGroundBuilder(world);
@@ -580,9 +593,20 @@ export function prepareScene(
     }
     const keys = conflicts?.get(chunkIndex);
     const ordinals = groupRegionRows(source, model?.regionByRank, keys);
+    const bo = chunkIndex * 6;
+    const chunkBounds: Bounds = {
+      minU: validated.chunkBounds[bo]!,
+      minV: validated.chunkBounds[bo + 1]!,
+      minZ: validated.chunkBounds[bo + 2]!,
+      maxU: validated.chunkBounds[bo + 3]!,
+      maxV: validated.chunkBounds[bo + 4]!,
+      maxHeightZ: validated.chunkBounds[bo + 5]!,
+    };
+    const chunkOrigin = validated.chunkOrigins[chunkIndex]!;
     const pages = prepareInstances(
       ordinals ? Array.from(ordinals, (i) => source[i]!) : source,
-      chunk,
+      chunkOrigin,
+      chunkBounds,
       world.atlas.materials[0]!.id,
       prefix,
       objectsById,
@@ -596,8 +620,8 @@ export function prepareScene(
     );
     const decor = pages.map(({ first, end }, page) => {
       const overlay = prepareDecorations(snapshot, chunk, first, end, portTops, ordinals);
-      const originU = chunk.origin[0];
-      const originV = chunk.origin[1];
+      const originU = chunkOrigin[0];
+      const originV = chunkOrigin[1];
       check(originU !== undefined && originV !== undefined, 'Invalid or detached snapshot chunk');
       const id = prefix + ':decor:' + page;
       register(
@@ -643,6 +667,9 @@ export function prepareScene(
     atlas,
     draw,
     chunkNodeCounts: validated.chunkNodeCounts,
+    chunkOrigins: validated.chunkOrigins,
+    chunkNodes: validated.chunkNodes,
+    chunkLandmarks: validated.chunkLandmarks,
     chunkOriginBuffers: validated.chunkOriginBuffers,
     chunkNodeBuffers: validated.chunkNodeBuffers,
     chunkLandmarkBuffers: validated.chunkLandmarkBuffers,

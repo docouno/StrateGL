@@ -3,6 +3,7 @@ import type { RowAddress } from './handle.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
 import { buildSummaryTree } from './summary-tree.js';
+import { readValidBounds } from './validate-snapshot.js';
 import {
   buildGrid,
   memberCell,
@@ -154,6 +155,11 @@ export function buildSummaries(
     !snapshot.corridorIds.length && !typedArrayLength(snapshot.edgeSpans.startU),
     'Summary regions do not support corridors or routed edges',
   );
+  const fragmentBounds: Bounds[] = Array.from({ length: fragments.length }, (_, i) => {
+    const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+    readValidBounds(fragments[i]!.bounds, bounds, 'Invalid summary bounds');
+    return bounds;
+  });
   const byId = new Map<string, Leaf>();
   const direct = Array.from({ length: fragments.length }, (): SummaryPeak[] => []);
   const leaves = new Array<Leaf>(snapshot.nodes.length + snapshot.landmarks.length);
@@ -217,12 +223,10 @@ export function buildSummaries(
           peak.u - originU === localU && peak.v - originV === localV,
           'Summary origin loses local precision',
         );
-        check(
-          peak.heightEnvelope <= fragment.bounds.maxHeightZ,
-          'Summary bounds exclude a height envelope',
-        );
+        const maxFragmentZ = fragmentBounds[fragmentIndex]!.maxHeightZ;
+        check(peak.heightEnvelope <= maxFragmentZ, 'Summary bounds exclude a height envelope');
         for (let p = 0; p < ports.length; p++) {
-          check(ports[p]!.z <= fragment.bounds.maxHeightZ, 'Summary bounds exclude a port');
+          check(ports[p]!.z <= maxFragmentZ, 'Summary bounds exclude a port');
         }
         direct[fragmentIndex]!.push(peak);
         byId.set(id, leaf);
@@ -231,7 +235,11 @@ export function buildSummaries(
     }
   }
 
-  const { order, regionByFragment, regionByRank } = buildSummaryTree(snapshot, direct);
+  const { order, regionByFragment, regionByRank } = buildSummaryTree(
+    snapshot,
+    direct,
+    fragmentBounds,
+  );
   const regions = new Array<SummaryRegion>(order.length);
   const branches = new Array<Reduction>(order.length);
   const grids = new Array<ReturnType<typeof buildGrid>>(order.length);

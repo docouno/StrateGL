@@ -16,12 +16,14 @@ import {
 import { createInteractionController } from '../src/interaction/controller.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
+import { buildSummaries } from '../src/layout/summary.js';
 import {
   createDecorationBuilder,
   createGroundBuilder,
   routeSections,
 } from '../src/runtime/ground.js';
 import { createHighlights } from '../src/runtime/highlights.js';
+import { orderedPlanChunks } from '../src/runtime/plan-order.js';
 import { createRegionView } from '../src/runtime/region-view.js';
 import { prepareHighlight } from '../src/runtime/routing.js';
 import { prepareScene } from '../src/runtime/scene.js';
@@ -937,13 +939,13 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
   };
   const multiCtrl = createInteractionController({ snapshot: multiSnap });
   const readsAfterInit = spanReads;
-  // getTarget reads spanV once for bounds, never during assertTableAttached.
+  // getTarget reads captured chunk columns, never re-reading live host getters.
   expect(multiCtrl.getTarget('a')).not.toBeNull();
-  expect(spanReads).toBe(readsAfterInit + 1);
+  expect(spanReads).toBe(readsAfterInit);
   const uBuf = separateU.buffer;
   structuredClone(uBuf, { transfer: [uBuf] });
   expect(() => multiCtrl.getTarget('a')).toThrow(RangeError);
-  expect(spanReads).toBe(readsAfterInit + 1);
+  expect(spanReads).toBe(readsAfterInit);
 
   // 1d. openSnapshot.patchAttribute rejects buffer detach triggered by geometryRevision getter.
   const revDetach = packScene(layout);
@@ -1111,24 +1113,27 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   ).toThrow(new RangeError('Invalid or detached snapshot chunk'));
   expect(portReads).toBe(2);
 
-  // 2. Direct-mode multi-buffer column detach on the last row throws RangeError before prepareInstances.
+  // 2. Direct-mode multi-buffer column detach on the last row throws RangeError before prepareInstances/decor.
   const directMulti = packScene(layout);
   const dmChunk0 = directMulti.chunks[0]!;
   const separateU = new Float32Array(dmChunk0.nodes.u);
-  const dmOrigBounds = dmChunk0.bounds;
-  let dmBoundsReads = 0;
   const dmWrappedChunk = {
     ...dmChunk0,
     nodes: { ...dmChunk0.nodes, u: separateU },
-    get bounds() {
-      dmBoundsReads++;
-      return dmOrigBounds;
-    },
   };
   const dmSnap: SceneSnapshot = {
     ...directMulti,
     chunks: [dmWrappedChunk, ...directMulti.chunks.slice(1)],
   };
+  const dmNode0 = dmSnap.nodes[0]!;
+  const dmNode0Ports = dmNode0.ports;
+  let dmPortReads = 0;
+  Object.defineProperty(dmNode0, 'ports', {
+    get() {
+      dmPortReads++;
+      return dmNode0Ports;
+    },
+  });
   const dmLastNode = dmSnap.nodes[1]!;
   const dmLastAttrs = dmLastNode.attributes;
   let dmReads = 0;
@@ -1145,8 +1150,8 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
     new RangeError('Invalid or detached snapshot chunk'),
   );
   expect(dmReads).toBe(2);
-  // bounds is read once during validateSceneSnapshot; scene.ts must reject before prepareInstances reads it again.
-  expect(dmBoundsReads).toBe(1);
+  // ports is read once during validateSceneSnapshot; scene.ts must reject before prepareDecorations reads it again.
+  expect(dmPortReads).toBe(1);
 
   // 3. Landmark validateHit captures untrusted getters before assertSlotAttached (throws RangeError, not TypeError).
   const hitSnap = packScene(layout);
@@ -1614,6 +1619,111 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
     },
   });
   prepareScene(planOrderSnap, world, 'plan-order-captured-bounds');
-  // validateSceneSnapshot reads chunk1.bounds once; prepareInstances reads it once; orderedPlanChunks reads it 0 times.
-  expect(poBoundsReads).toBe(2);
+  // validateSceneSnapshot reads chunk1.bounds once; orderedPlanChunks and prepareInstances read it 0 times.
+  expect(poBoundsReads).toBe(1);
+
+  // 14. Captured chunk views prevent live getter re-reads across targetFor, highlightFor, endpointBounds, and countVisible.
+  const capSnap = packScene(layout);
+  const capBinding = prepareScene(capSnap, world, 'captured-views', {
+    routing: true,
+    collectTargets: true,
+  });
+  const capCtrl = createInteractionController({ snapshot: capSnap });
+  const capChunk = capSnap.chunks[0]!;
+  const capOrigin = capChunk.origin;
+  const capNodes = capChunk.nodes;
+  const capLandmarks = capChunk.landmarks;
+  let liveChunkReads = 0;
+  for (const key of ['origin', 'nodes', 'landmarks'] as const) {
+    Object.defineProperty(capChunk, key, {
+      get() {
+        liveChunkReads++;
+        return null;
+      },
+      configurable: true,
+    });
+  }
+  expect(capCtrl.getTarget('a')?.bounds.maxHeightZ).toBeGreaterThan(0);
+  expect(capCtrl.getTarget('c')?.kind).toBe('landmark');
+  capCtrl.select('a');
+  expect(capCtrl.getHighlights()).toHaveLength(1);
+  const capReq = prepareHighlight(capBinding.routing!, capBinding.targetIndex!, 'a-b', Infinity);
+  expect(capReq.edgeId).toBe('a-b');
+  const capCamera = createViewportCamera({ mode: 'isometric', widthCss: 400, heightCss: 300 });
+  expect(capBinding.countVisible(capCamera, [0], 0)).toBeGreaterThanOrEqual(0);
+  expect(liveChunkReads).toBe(0);
+  // Real buffer detachment still rejects deterministically with RangeError.
+  const capNodeBuf = capNodes.heightEnvelope.buffer;
+  structuredClone(capNodeBuf, { transfer: [capNodeBuf] });
+  expect(() =>
+    prepareHighlight(capBinding.routing!, capBinding.targetIndex!, 'a-b', Infinity),
+  ).toThrow(RangeError);
+  expect(() => capBinding.countVisible(capCamera, [0], 0)).toThrow(RangeError);
+  expect(liveChunkReads).toBe(0);
+  Object.defineProperty(capChunk, 'origin', { value: capOrigin, configurable: true });
+  Object.defineProperty(capChunk, 'nodes', { value: capNodes, configurable: true });
+  Object.defineProperty(capChunk, 'landmarks', { value: capLandmarks, configurable: true });
+
+  // 15. chunk.bounds (direct + LOD prepareScene) and fragment.bounds (buildSummaries) are each read once.
+  for (const lod of [undefined, { maxInstances: 100 }] as const) {
+    const cbSnap = packScene(layout);
+    const cbChunk = cbSnap.chunks[0]!;
+    const cbOrigBounds = cbChunk.bounds;
+    let cbReads = 0;
+    Object.defineProperty(cbChunk, 'bounds', {
+      get() {
+        return ++cbReads === 1 ? cbOrigBounds : null;
+      },
+    });
+    expect(() =>
+      prepareScene(cbSnap, world, lod ? 'cb-lod' : 'cb-direct', lod ? { lod } : {}),
+    ).not.toThrow();
+    expect(cbReads).toBe(1);
+  }
+  const fbSnap = packScene(layout);
+  const fbCounts = fbSnap.fragments.map(() => 0);
+  for (let i = 0; i < fbSnap.fragments.length; i++) {
+    const frag = fbSnap.fragments[i]!;
+    const orig = frag.bounds;
+    Object.defineProperty(frag, 'bounds', {
+      get() {
+        return ++fbCounts[i]! === 1 ? orig : null;
+      },
+    });
+  }
+  expect(() => buildSummaries(fbSnap, () => 1)).not.toThrow();
+  expect(fbCounts.every((c) => c === 1)).toBe(true);
+
+  // 16. orderedPlanChunks overhang scan rejects detached column buffers with RangeError (never NaN/TypeError).
+  const ohSnap = packScene(wideLayout);
+  const ohChunk0 = ohSnap.chunks[0]!;
+  swapRow01(ohChunk0.nodes.entityIndex);
+  swapRow01(ohChunk0.nodes.fragmentIndex);
+  swapRow01(ohChunk0.nodes.u);
+  swapRow01(ohChunk0.nodes.v);
+  swapRow01(ohChunk0.nodes.baseZ);
+  swapRow01(ohChunk0.nodes.heightEnvelope);
+  swapRow01(ohChunk0.nodes.spanU);
+  swapRow01(ohChunk0.nodes.spanV);
+  const ohOrigCellU = ohChunk0.cellU;
+  const ohSeparateU = new Float32Array(ohChunk0.nodes.u);
+  const ohWrapped0 = {
+    ...ohChunk0,
+    nodes: { ...ohChunk0.nodes, u: ohSeparateU },
+    get cellU() {
+      const buf = ohSeparateU.buffer;
+      if (buf.byteLength > 0) {
+        structuredClone(buf, { transfer: [buf] });
+      }
+      return ohOrigCellU;
+    },
+  };
+  const ohDetachedSnap: SceneSnapshot = {
+    ...ohSnap,
+    chunks: [ohWrapped0, ...ohSnap.chunks.slice(1)],
+  };
+  const ohIndex = buildSpatialIndex(ohSnap);
+  expect(() => orderedPlanChunks(ohDetachedSnap, ohIndex)).toThrow(
+    new RangeError('Invalid or detached snapshot chunk'),
+  );
 });

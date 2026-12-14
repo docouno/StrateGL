@@ -48,6 +48,7 @@ export interface ValidatedSnapshotStructure {
   readonly chunkBounds: Float64Array;
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
+  readonly chunkOrigins: readonly Float64Array<ArrayBuffer>[];
   readonly chunkNodes: readonly (ObjectColumns | null)[];
   readonly chunkLandmarks: readonly (ObjectColumns | null)[];
   readonly chunkOriginBuffers: readonly ArrayBuffer[];
@@ -67,6 +68,9 @@ export interface ValidatedTargetData {
   readonly entityRows: Uint32Array;
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
+  readonly chunkOrigins: readonly Float64Array<ArrayBuffer>[];
+  readonly chunkNodes: readonly (ObjectColumns | null)[];
+  readonly chunkLandmarks: readonly (ObjectColumns | null)[];
   readonly chunkOriginBuffers: readonly ArrayBuffer[];
   readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
   readonly chunkLandmarkBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
@@ -1045,6 +1049,9 @@ export function validateSceneSnapshot(
           entityRows: targets.entityRows,
           chunkNodeCounts,
           chunkLandmarkCounts,
+          chunkOrigins,
+          chunkNodes,
+          chunkLandmarks,
           chunkOriginBuffers,
           chunkNodeBuffers,
           chunkLandmarkBuffers,
@@ -1144,6 +1151,7 @@ export function validateSceneSnapshot(
     chunkBounds: allChunkBounds,
     chunkNodeCounts,
     chunkLandmarkCounts,
+    chunkOrigins,
     chunkNodes,
     chunkLandmarks,
     chunkOriginBuffers,

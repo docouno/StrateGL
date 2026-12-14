@@ -1,7 +1,7 @@
 import { assertBuffersAttached, check, isBufferAttached, isPlainObject } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
-import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
+import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
 import { validateSceneSnapshot, type ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type {
@@ -220,19 +220,33 @@ function containerBounds(snapshot: SceneSnapshot, fragmentIndex: number): Bounds
   });
 }
 
-function entityBounds(chunk: Chunk, columns: ObjectColumns, row: number): Bounds {
-  const ou = chunk.origin[0]!;
-  const ov = chunk.origin[1]!;
-  const u = columns.u[row]!;
-  const v = columns.v[row]!;
-  const baseZ = columns.baseZ[row]!;
+function entityBounds(origin: Float64Array, columns: ObjectColumns, row: number): Bounds {
+  const ou = origin[0];
+  const ov = origin[1];
+  const u = columns.u[row];
+  const v = columns.v[row];
+  const baseZ = columns.baseZ[row];
+  const spanU = columns.spanU[row];
+  const spanV = columns.spanV[row];
+  const heightEnvelope = columns.heightEnvelope[row];
+  check(
+    ou !== undefined &&
+      ov !== undefined &&
+      u !== undefined &&
+      v !== undefined &&
+      baseZ !== undefined &&
+      spanU !== undefined &&
+      spanV !== undefined &&
+      heightEnvelope !== undefined,
+    'Interaction snapshot has detached geometry',
+  );
   return Object.freeze({
     minU: ou + u,
     minV: ov + v,
     minZ: baseZ,
-    maxU: ou + (u + columns.spanU[row]!),
-    maxV: ov + (v + columns.spanV[row]!),
-    maxHeightZ: baseZ + columns.heightEnvelope[row]!,
+    maxU: ou + (u + spanU),
+    maxV: ov + (v + spanV),
+    maxHeightZ: baseZ + heightEnvelope,
   });
 }
 
@@ -262,14 +276,17 @@ export function targetFor(index: TargetIndex, id: string | null): InteractionTar
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const kind = entityTable(index, slot);
-  const chunk = snapshot.chunks[ci]!;
-  const columns = chunk[kind];
-  const fragmentIndex = columns.fragmentIndex[row]!;
+  const origin = index.chunkOrigins[ci]!;
+  const columns = (kind === 'nodes' ? index.chunkNodes : index.chunkLandmarks)[ci]!;
+  const fragmentIndex = columns.fragmentIndex[row];
+  check(fragmentIndex !== undefined, 'Interaction snapshot has detached geometry');
   const { logicalContainerId: containerId, fragmentId } = snapshot.fragments[fragmentIndex]!;
   const address = Object.freeze({ chunk: ci, kind, row });
-  const bounds = entityBounds(chunk, columns, row);
+  const bounds = entityBounds(origin, columns, row);
   if (kind === 'landmarks') {
-    const landmark = snapshot.landmarks[columns.entityIndex[row]!]!;
+    const entityIndex = columns.entityIndex[row];
+    check(entityIndex !== undefined, 'Interaction snapshot has detached geometry');
+    const landmark = snapshot.landmarks[entityIndex]!;
     return Object.freeze({
       kind: 'landmark',
       id,
@@ -368,9 +385,15 @@ export function validateHit(
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const table = entityTable(index, slot);
-  const columns = snapshot.chunks[ci]![table];
-  const fragmentIndex = columns.fragmentIndex[row]!;
+  const columns = (table === 'nodes' ? index.chunkNodes : index.chunkLandmarks)[ci]!;
+  const fragmentIndex = columns.fragmentIndex[row];
+  check(fragmentIndex !== undefined, 'Interaction snapshot has detached geometry');
   const fragment = snapshot.fragments[fragmentIndex]!;
+  const landmarkIndex = kind === 'landmark' ? columns.entityIndex[row] : undefined;
+  check(
+    kind === 'node' || landmarkIndex !== undefined,
+    'Interaction snapshot has detached geometry',
+  );
   check(
     addressChunk === ci &&
       addressKind === table &&
@@ -378,7 +401,7 @@ export function validateHit(
       hitFragmentIndex === fragmentIndex &&
       hitFragmentId === fragment.fragmentId &&
       hitContainerId === fragment.logicalContainerId &&
-      (kind === 'node' || hitLandmarkKind === snapshot.landmarks[columns.entityIndex[row]!]!.kind),
+      (kind === 'node' || hitLandmarkKind === snapshot.landmarks[landmarkIndex!]!.kind),
     'Pick result does not match the scene entity',
   );
   return id;
@@ -409,11 +432,12 @@ function highlightFor(
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const kind = entityTable(index, slot);
-  const chunk = index.snapshot.chunks[ci]!;
-  const columns = chunk[kind];
-  const bounds = entityBounds(chunk, columns, row);
+  const origin = index.chunkOrigins[ci]!;
+  const columns = (kind === 'nodes' ? index.chunkNodes : index.chunkLandmarks)[ci]!;
+  const bounds = entityBounds(origin, columns, row);
   const address = Object.freeze({ chunk: ci, kind, row });
-  const fragmentIndex = columns.fragmentIndex[row]!;
+  const fragmentIndex = columns.fragmentIndex[row];
+  check(fragmentIndex !== undefined, 'Interaction snapshot has detached geometry');
   if (kind === 'nodes') {
     return Object.freeze({
       kind: 'node',
@@ -424,7 +448,9 @@ function highlightFor(
       bounds,
     });
   }
-  const landmark = index.snapshot.landmarks[columns.entityIndex[row]!]!;
+  const entityIndex = columns.entityIndex[row];
+  check(entityIndex !== undefined, 'Interaction snapshot has detached geometry');
+  const landmark = index.snapshot.landmarks[entityIndex]!;
   return Object.freeze({
     kind: 'landmark',
     id,

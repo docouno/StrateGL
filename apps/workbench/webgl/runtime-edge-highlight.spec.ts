@@ -1337,7 +1337,8 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
     expect(proof).toEqual({ armed: false, state: 'disposed' });
   }
 
-  // 4. Reentrant dispose inside setEdgeHighlight must throw and keep highlightedEdgeId null.
+  // 4. setEdgeHighlight uses captured chunk columns and ignores hostile chunk.nodes getters;
+  //    reentrant setDebug during setWorldPack is preserved on the replacement highlights.
   {
     const fixture = await openEdges(page, 'plan', true);
     const proof = await fixture.evaluate(({ routing }) => {
@@ -1357,15 +1358,59 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
       });
       engine.setScene(snapshot, { routing: true });
       armed = true;
-      let threw = false;
-      try {
-        engine.setEdgeHighlight('objects');
-      } catch {
-        threw = true;
-      }
-      return { threw, highlightedEdgeId: engine.highlightedEdgeId, state: engine.getStats().state };
+      engine.setEdgeHighlight('objects');
+      return {
+        armed,
+        highlightedEdgeId: engine.highlightedEdgeId,
+        state: engine.getStats().state,
+      };
     });
-    expect(proof).toEqual({ threw: true, highlightedEdgeId: null, state: 'disposed' });
+    expect(proof).toEqual({ armed: true, highlightedEdgeId: 'objects', state: 'ready' });
+  }
+  {
+    const fixture = await openEdges(page, 'isometric', false);
+    const proof = await fixture.evaluate(({ routing, sample }) => {
+      const { api, engine, layout } = window.runtimeLab;
+      const snapshot = layout.packScene(routing);
+      const chunk = snapshot.chunks[0]!;
+      const { ground } = chunk;
+      let groundReads = 0;
+      let triggerOn = 0;
+      let triggered = false;
+      Object.defineProperty(chunk, 'ground', {
+        get() {
+          groundReads++;
+          if (triggerOn > 0 && groundReads === triggerOn) {
+            triggerOn = 0;
+            triggered = true;
+            engine.setDebug({ footprint: true });
+          }
+          return ground;
+        },
+      });
+      engine.setScene(snapshot, { routing: true });
+      const lastRead = groundReads;
+      engine.interaction.select('a');
+      const before = sample().submittedInstances;
+      groundReads = 0;
+      triggerOn = lastRead;
+      engine.setWorldPack(api.Prisms);
+      const afterPack = sample().submittedInstances;
+      engine.setDebug({});
+      const afterClear = sample().submittedInstances;
+      return {
+        triggered,
+        totalReads: groundReads,
+        lastRead,
+        before,
+        afterPack,
+        afterClear,
+      };
+    });
+    expect(proof.triggered).toBe(true);
+    expect(proof.totalReads).toBe(proof.lastRead);
+    expect(proof.afterPack).toBeGreaterThan(proof.before);
+    expect(proof.afterClear).toBe(proof.before);
   }
 
   // 5. mount() validates the snapshot in a single pass for TargetIndex, SceneBinding and routing.
