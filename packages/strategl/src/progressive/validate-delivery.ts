@@ -396,6 +396,8 @@ export function* buildTargetDataFromSnapshot(
   const fragmentEntityCounts = new Uint32Array(containerCount);
   const fragmentMinChunk = new Uint32Array(containerCount);
   const fragmentMaxChunk = new Uint32Array(containerCount);
+  const groundCounts = verifyStructure ? new Uint32Array(containerCount) : undefined;
+  const lastGroundChunk = verifyStructure ? new Uint32Array(containerCount) : undefined;
   const seen = verifyStructure ? new Uint8Array(totalEntities) : undefined;
   const scratchBufs: ArrayBuffer[] = [];
   const nodesOut = verifyStructure ? createObjectColumns() : undefined;
@@ -537,18 +539,26 @@ export function* buildTargetDataFromSnapshot(
           yield;
         }
         const gfi = gFrags[g]!;
-        const minU = gMinU[g]!;
-        const minV = gMinV[g]!;
-        const maxU = gMaxU[g]!;
-        const maxV = gMaxV[g]!;
+        check(gfi < containerCount && lastGroundChunk![gfi] !== ci + 1, 'Invalid graph ground row');
+        lastGroundChunk![gfi] = ci + 1;
+        groundCounts![gfi]!++;
+        const fragment = fragments[gfi]!;
+        const minU = Math.max(chunkOriginU, fragment.u);
+        const minV = Math.max(chunkOriginV, fragment.v);
+        const maxU = Math.min(chunkOriginU + CHUNK_SIZE, fragment.u + fragment.spanU);
+        const maxV = Math.min(chunkOriginV + CHUNK_SIZE, fragment.v + fragment.spanV);
+        // Progressive fragments and chunk origins lie on the integer grid.
         check(
-          gfi < containerCount &&
-            minU >= 0 &&
-            minV >= 0 &&
-            minU < maxU &&
+          minU < maxU &&
             minV < maxV &&
-            maxU <= CHUNK_SIZE &&
-            maxV <= CHUNK_SIZE,
+            gMinU[g] === minU - chunkOriginU &&
+            gMinV[g] === minV - chunkOriginV &&
+            gMaxU[g] === maxU - chunkOriginU &&
+            gMaxV[g] === maxV - chunkOriginV &&
+            boundsScratch.minU <= minU &&
+            boundsScratch.minV <= minV &&
+            boundsScratch.maxU >= maxU &&
+            boundsScratch.maxV >= maxV,
           'Invalid graph ground row',
         );
       }
@@ -593,6 +603,41 @@ export function* buildTargetDataFromSnapshot(
   }
 
   check(visitedEntities === totalEntities, 'Incomplete graph snapshot entities');
+  if (verifyStructure) {
+    const portBudget = new ReadBudget();
+    for (let fi = 0; fi < containerCount; fi++) {
+      if (portBudget.spent()) {
+        yield;
+      }
+      const { u, v, spanU, spanV, ports, logicalContainerId, bounds } = fragments[fi]!;
+      const us = groundAxisRange(snapshot.origin.u, u, u + spanU);
+      const vs = groundAxisRange(snapshot.origin.v, v, v + spanV);
+      const cols = us.last - us.first + 1;
+      const rows = vs.last - vs.first + 1;
+      check(groundCounts![fi] === cols * rows, 'Incomplete graph ground coverage');
+      if (ports !== undefined && (!isArrayObject(ports) || ports.length > 0)) {
+        yield* validatePortSteps(
+          ports,
+          spanU,
+          spanV,
+          logicalContainerId,
+          portBudget,
+          bounds.maxHeightZ,
+        );
+        const owner = chunks[(us.first - firstCellU) * chunkRows + vs.first - firstCellV]!.bounds;
+        for (let p = 0; p < ports.length; p++) {
+          if (portBudget.spent()) {
+            yield;
+          }
+          const port = ports[p]!;
+          check(
+            u + port.u <= owner.maxU && v + port.v <= owner.maxV && port.z <= owner.maxHeightZ,
+            'Invalid graph fragment port coverage',
+          );
+        }
+      }
+    }
+  }
   return {
     slots,
     containerCount,
@@ -681,8 +726,6 @@ export function* verifyWorkerDelivery(
       (root.peak === null || root.peak.height === meta.peakHeight),
     'Invalid graph root',
   );
-  const portBudget = new ReadBudget();
-
   if (delivery.phase === 'overview') {
     const { members, peak: record } = delivery;
     if (
@@ -694,7 +737,7 @@ export function* verifyWorkerDelivery(
         rootFragment.spanU,
         rootFragment.spanV,
         rootFragment.logicalContainerId,
-        portBudget,
+        new ReadBudget(),
         rootFragment.bounds.maxHeightZ,
       );
     }
@@ -720,8 +763,8 @@ export function* verifyWorkerDelivery(
           record !== null &&
           root.peak.address === null &&
           root.peak.id === record.id &&
-          fitsWorldOrigin(root.peak.u) &&
-          fitsWorldOrigin(root.peak.v) &&
+          Number.isSafeInteger(root.peak.u) &&
+          Number.isSafeInteger(root.peak.v) &&
           isPhysicalSpan(root.peak.spanU) &&
           isPhysicalSpan(root.peak.spanV) &&
           root.peak.spanU === (footprint?.[0] ?? 1) &&
@@ -764,7 +807,7 @@ export function* verifyWorkerDelivery(
         (meta.count > 0 ? cells.length > 0 : cells.length === 0),
       'Invalid summary grid',
     );
-    const checksum = coverageChecksum(members, rootFragment.spanU, rootFragment.spanV, root.extent);
+    const checksum = coverageChecksum(members, rootFragment, root.extent, root.peak);
     let cellCountSum = 0;
     let peakCells = 0;
     let sawFar = false;
@@ -893,25 +936,6 @@ export function* verifyWorkerDelivery(
     'Invalid graph hierarchy',
   );
   const targets = yield* buildTargetDataFromSnapshot(snapshot, true);
-  for (let fi = 0; fi < fragCount; fi++) {
-    if (portBudget.spent()) {
-      yield;
-    }
-    const fragment = snapshot.fragments[fi]!;
-    if (
-      fragment.ports !== EMPTY_PORTS &&
-      (!Array.isArray(fragment.ports) || fragment.ports.length > 0)
-    ) {
-      yield* validatePortSteps(
-        fragment.ports,
-        fragment.spanU,
-        fragment.spanV,
-        fragment.logicalContainerId,
-        portBudget,
-        fragment.bounds.maxHeightZ,
-      );
-    }
-  }
   // Bypass the same-realm SpatialIndex cache so in-place buffer corruption cannot evade validation.
   const decodedIndex = decodeSpatialIndex(index, true);
   check(
@@ -1157,7 +1181,10 @@ export function* verifyWorkerDelivery(
           'Invalid summary grid cell',
         );
       }
-      if (!cell.far) {
+      if (cell.far) {
+        sawFar = true;
+      } else {
+        sawNear = true;
         checkNearRunBounds(cached, cellBoundsScratch, region.fragment);
         check(
           region.fragment.u + cached.minU >= regionBounds.minU &&
@@ -1166,13 +1193,29 @@ export function* verifyWorkerDelivery(
             region.fragment.v + cached.maxV <= regionBounds.maxV,
           'Invalid summary grid cell',
         );
-      }
-      if (cell.far) {
-        sawFar = true;
-      } else {
-        sawNear = true;
         if (cell.peakOffset >= 0) {
           peakCells++;
+          // A shared run can omit a different slot in each region.
+          const { runs } = cell;
+          let offset = cell.peakOffset;
+          let r = 0;
+          while (offset >= runs[r + 5]!) {
+            offset -= runs[r + 5]!;
+            r += RUN_STRIDE;
+            if (++work >= 4096) {
+              work = 0;
+              yield;
+            }
+          }
+          const peak = region.peak;
+          check(
+            peak !== null &&
+              runs[r]! + offset * runs[r + 4]! === peak.u - region.fragment.u &&
+              runs[r + 1] === peak.v - region.fragment.v &&
+              runs[r + 2] === peak.spanU &&
+              runs[r + 3] === peak.spanV,
+            'Invalid graph peak address',
+          );
         }
       }
       regionCellCount += cell.count;

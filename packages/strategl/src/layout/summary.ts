@@ -9,6 +9,7 @@ import {
   buildGridSteps,
   checkGridBox,
   editGrid,
+  FAR_GRID_SIDE,
   type GridMember,
   type SharedCell,
   type SummaryCell,
@@ -170,9 +171,9 @@ function checkHeight(height: number, envelope: number): void {
   check(Number.isFinite(height) && height >= 0 && height <= envelope, 'Invalid summary height');
 }
 
-// Near regions must accumulate in the same cell order as the initial overview.
+// Only bounded near grids need to match the initial overview's cell order.
 function regionHeightSum(grid: SummaryGrid, reduced: number): number {
-  if ('buckets' in grid) {
+  if ('buckets' in grid || grid.cells.length > FAR_GRID_SIDE * FAR_GRID_SIDE) {
     return reduced;
   }
   let sum = 0;

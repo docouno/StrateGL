@@ -105,10 +105,15 @@ it('enforces the page height bound for wire and live summary cells', () => {
   expect(cell.count).toBe(1);
   const verify = () => drain(verifyWorkerDelivery(overview, graph, {}, meta));
   const decode = () => drain(decodeCells(encodeCells([cell])));
-  Object.assign(cell, { meanHeight: 1e20 });
-  expect(verify).toThrow('Invalid summary grid cell');
-  Object.assign(cell, { heightSum: 1e20 });
-  expect(decode).toThrow('Invalid summary cell values');
+  const { meanHeight, heightSum } = cell;
+  for (const invalid of [cell.bounds.maxHeightZ + 1, 1e20]) {
+    Object.assign(cell, { meanHeight: invalid, heightSum });
+    expect(verify).toThrow('Invalid summary grid cell');
+    Object.assign(cell, { meanHeight, heightSum: invalid });
+    expect(verify).toThrow('Invalid summary grid cell');
+    // The wire stores only the sum, which is also the mean for one member.
+    expect(decode).toThrow('Invalid summary cell values');
+  }
 
   const pair = { ...graph, nodes: [...graph.nodes, { id: 'b', containerId: 'root' }] };
   const two = completeFor(pair);
@@ -137,6 +142,11 @@ it('checks the overview peak against its source footprint and Float32 envelope',
   const { overview, meta } = completeFor(graph);
   expect(overview.root.cells[0]!.far).toBe(true);
   expect(() => drain(verifyWorkerDelivery(overview, graph, {}, meta))).not.toThrow();
+  const shifted = structuredClone(overview);
+  Object.assign(shifted.root.peak!, { u: shifted.root.peak!.u + 1 });
+  expect(() => drain(verifyWorkerDelivery(shifted, graph, {}, meta))).toThrow(
+    'Invalid overview coverage checksum',
+  );
   for (const change of [
     { heightEnvelope: 0.5 },
     { heightEnvelope: 1 + 2 ** -24 + 2 ** -25 },
@@ -175,6 +185,14 @@ it('checks chunk grid positions and clipped ground rows at a shifted origin', ()
   origin[0]!++;
   expect(verify).toThrow('Invalid graph chunk');
   origin[0]!--;
+  const maxU = ground.maxU[0]!;
+  expect(maxU).toBeGreaterThan(1);
+  expect(maxU).toBeLessThan(16);
+  ground.maxU[0] = maxU - 1;
+  expect(verify).toThrow('Invalid graph ground row');
+  ground.maxU[0] = maxU + 1;
+  expect(verify).toThrow('Invalid graph ground row');
+  ground.maxU[0] = maxU;
   ground.minU[0] = ground.maxU[0]!;
   expect(verify).toThrow('Invalid graph ground row');
   ground.minU[0] = -2e38;

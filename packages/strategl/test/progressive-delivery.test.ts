@@ -349,6 +349,33 @@ it('requires a fresh revision even on a chunk with only ground', () => {
   expect(() => drain(verifyWorkerDelivery(complete, graph, {}, meta, overview))).toThrow(/chunk/);
 });
 
+it('requires exactly one ground row per covered chunk of a nested fragment', () => {
+  const graph: LayoutGraph = {
+    ...unitGraph(0),
+    containers: [
+      { id: 'W', parentId: null },
+      { id: 'R', parentId: 'W' },
+    ],
+    nodes: [{ id: 'wide', containerId: 'R', footprint: [24, 1] }],
+  };
+  const { complete, meta } = deliveries(graph);
+  const verify = () => drain(verifyWorkerDelivery(complete, graph, {}, meta));
+  const chunks = complete.snapshot.chunks;
+  expect(chunks.map((chunk) => [...chunk.ground.fragmentIndex])).toEqual([
+    [0, 1],
+    [0, 1],
+  ]);
+  const { ground } = chunks[1]!;
+  for (const column of Object.values(ground)) {
+    column[1] = column[0]!;
+  }
+  expect(verify).toThrow('Invalid graph ground row');
+  for (const [key, column] of Object.entries(ground)) {
+    Object.assign(ground, { [key]: column.subarray(0, 1) });
+  }
+  expect(verify).toThrow('Incomplete graph ground coverage');
+});
+
 it('rejects a second chunk for the same cell even if the object is local to it', () => {
   const graph = unitGraph(1);
   const { overview, complete, meta } = deliveries(graph);
@@ -476,6 +503,26 @@ it('rejects shifts into reserve slots via live coverageChecksum on nested and mi
   tail[12] = 3;
   expect(() => drain(verifyWorkerDelivery(shelf, mixed, {}, shelfMeta))).toThrow(
     /coverage checksum/,
+  );
+});
+
+it('checks the complete near peak offset even on a shared run', () => {
+  const graph = {
+    ...unitGraph(2),
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'empty', parentId: 'R' },
+    ],
+  };
+  const { complete, meta } = deliveries(graph);
+  const { regions } = complete.model;
+  const direct = regions.find((region) => region.kind === 'direct')!;
+  const cell = direct.cells[0]!;
+  expect(cell).toMatchObject({ far: false, count: 2, peakOffset: 0 });
+  expect(cell.runs).toBe(regions[0]!.cells[0]!.runs);
+  Object.assign(direct, { cells: [{ ...cell, peakOffset: 1 }] });
+  expect(() => drain(verifyWorkerDelivery(complete, graph, {}, meta))).toThrow(
+    'Invalid graph peak address',
   );
 });
 

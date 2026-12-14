@@ -102,7 +102,7 @@ import {
   type PyramidState,
 } from './pyramid-source.js';
 import { assertPyramidAttached, type SceneData } from './pyramid-view.js';
-import { intersects, pyramidMargin } from './visibility.js';
+import { intersects, pyramidMargin, visibleGround } from './visibility.js';
 
 export type { PyramidScene, PyramidState } from './pyramid-source.js';
 export type ReducedMotion = 'system' | boolean;
@@ -229,6 +229,18 @@ type Fit = {
 };
 const mounted = new WeakSet<object>();
 const borrowed = new WeakSet<SceneSnapshot>();
+
+function fitTargetBounds(
+  bounds: Bounds,
+  mode: ViewMode,
+  heightCss: number,
+  paddingCss: number,
+): Bounds {
+  return mode === 'isometric' &&
+    ISO_HEIGHT * bounds.maxHeightZ * MIN_PLAN > heightCss - 2 * paddingCss
+    ? { ...bounds, maxHeightZ: 0 }
+    : bounds;
+}
 
 function checkTheme(theme: WorldTheme, monochrome: boolean): void {
   check(theme === 'dark' || theme === 'light', 'Invalid world theme');
@@ -465,7 +477,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return undefined;
       }
       if (fit?.automatic) {
-        const computed = fitBoundsPose(camera.mode, w, h, bounds, fit.options.paddingCss);
+        const { paddingCss } = fit.options;
+        const target = fitTargetBounds(bounds, camera.mode, h, paddingCss);
+        const computed = fitBoundsPose(camera.mode, w, h, target, paddingCss);
         if (!computed || computed.planZoom === null || computed.pitchCss === null) {
           return undefined;
         }
@@ -666,13 +680,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function applyFit(): void {
     if (fit?.bounds && Math.min(camera.widthCss, camera.heightCss) > fit.options.paddingCss * 2) {
-      const { bounds, options } = fit;
+      const { bounds, options, automatic } = fit;
       // Keep the first graph fit live until a draw commits. A resize or mode
       // switch during context loss may invalidate the pose we just computed.
-      if (!fit.automatic || !graphHost.active || scene) {
+      if (!automatic || !graphHost.active || scene) {
         fit = null;
       }
-      camera.fitBounds(bounds, options);
+      const target = automatic
+        ? fitTargetBounds(bounds, camera.mode, camera.heightCss, options.paddingCss)
+        : bounds;
+      camera.fitBounds(target, options);
     }
   }
 
@@ -785,7 +802,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     activeLod: ReturnType<typeof createLodFrame>,
     now: number,
   ): RegionView {
-    const ground = { ...bounds, maxHeightZ: 0 };
     const paddingCss = Math.min(8, camera.widthCss / 4, camera.heightCss / 4);
     const margin = pyramidMargin(camera, submission);
     if (cameraMap && intersects(camera, bounds, margin)) {
@@ -795,18 +811,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return current;
       }
     }
-    const lift = ISO_HEIGHT * bounds.maxHeightZ * MIN_PLAN;
-    const groundOnly = camera.mode === 'isometric' && lift > camera.heightCss - 2 * paddingCss;
+    const target = fitTargetBounds(bounds, camera.mode, camera.heightCss, paddingCss);
     fit = null;
     const { centerU, centerV, zoom } = camera;
     poseBeforeFit = { centerU, centerV, zoom };
     fittingOpening = true;
     try {
-      camera.fitBounds(groundOnly ? ground : bounds, { paddingCss, durationMs: 0 });
+      camera.fitBounds(target, { paddingCss, durationMs: 0 });
     } finally {
       fittingOpening = false;
     }
-    check(intersects(camera, ground, margin), 'Cannot fit pyramid ground');
+    check(visibleGround(camera, bounds, margin), 'Cannot fit pyramid ground');
     return prepareCut(activeLod, now);
   }
 
@@ -1135,10 +1150,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       committedFrame = true;
       if (replacement) {
         graphHost.markPublished(owner!, replacement.result);
-        renderer.batchSceneChunks(() => {
-          oldHighlights?.dispose();
-          previous?.release(renderer);
-        });
+        if (oldHighlights || previous) {
+          renderer.batchSceneChunks(() => {
+            oldHighlights?.dispose();
+            previous?.release(renderer);
+          }, true);
+        }
       }
       if (owner !== graphHost.opening || scene !== binding || !presentedView()) {
         return;

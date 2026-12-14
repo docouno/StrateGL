@@ -56,9 +56,9 @@ type DetailPageAction<T> = (
 ) => T;
 
 export interface LazyGraphPages {
-  isGroundBuilt(part: number): boolean;
   priceGround(part: number): readonly LazyGroundPrice[];
-  ensureGround(part: number): void;
+  getGroundTile(part: number, tileIndex: number): GroundPage | undefined;
+  ensureGroundTile(part: number, tileIndex: number): GroundPage;
   priceGrid(gridId: string): number;
   ensureGrid(gridId: string): void;
   priceSummaryBlocks(part: number, mode: ViewMode): readonly LazyTilePrice[];
@@ -303,114 +303,81 @@ export function createLodFrame(
 
   // The field and its highlight have identical clipping. Charge both from
   // the same pages once per primary, even on a deep technical focus path.
-  interface FieldState {
-    query: ReturnType<typeof indexPages>;
-    visible: GroundPage[];
-    pass: number;
-    built: boolean;
-    cost: number;
-    wide: number;
-    perimeter: number;
-    widePerimeter: number;
+  function createField(surfaces: readonly GroundPage[], entries?: readonly LazyGroundPrice[]) {
+    return {
+      entries,
+      query: indexPages(entries ?? surfaces),
+      visible: [] as GroundPage[],
+      visibleIndices: [] as number[],
+      pass: -1,
+      emitted: false,
+      cost: 0,
+      wide: 0,
+      perimeter: 0,
+      widePerimeter: 0,
+    };
   }
-  const fields: (FieldState | undefined)[] = lazy
+  type FieldState = ReturnType<typeof createField>;
+  const fields = lazy
     ? new Array<FieldState | undefined>(regions.length)
-    : ground.map((pages) =>
-        pages.length
-          ? {
-              query: indexPages(pages),
-              visible: [],
-              pass: -1,
-              built: true,
-              cost: 0,
-              wide: 0,
-              perimeter: 0,
-              widePerimeter: 0,
-            }
-          : undefined,
-      );
+    : ground.map((pages) => (pages.length ? createField(pages) : undefined));
   function hasField(part: number): boolean {
     return lazy ? regions[part]!.kind === 'primary' : fields[part] !== undefined;
   }
   function field(part: number, needPages = false): FieldState {
-    let price = fields[part];
-    if (needPages && lazy && !lazy.isGroundBuilt(part)) {
-      lazy.ensureGround(part);
-      if (!ready()) {
-        if (price) {
+    const child = part !== model.root ? lazy : undefined;
+    const surfaces = ground[part]!;
+    const price = (fields[part] ??= createField(surfaces, child?.priceGround(part)));
+    if (price.pass !== pass) {
+      price.pass = pass;
+      price.cost = price.wide = price.perimeter = price.widePerimeter = 0;
+      const { entries } = price;
+      let count = 0;
+      const patches = price.query?.(camera, pass, stroke + band);
+      const n = patches?.length ?? entries?.length ?? surfaces.length;
+      for (let i = 0; i < n; i++) {
+        const idx = patches ? patches[i]! : i;
+        const entry = entries?.[idx];
+        const bounds = entry ? entry.bounds : surfaces[idx]!.bounds;
+        if (!intersects(camera, bounds, stroke + band)) {
+          continue;
+        }
+        const built = child ? child.getGroundTile(part, idx) : surfaces[idx]!;
+        const cost = built ? renderer.instanceCount(built.id, frame) : entry!.count;
+        const perimeter = built
+          ? (built.perimeter?.length ?? 0) / SEGMENT_STRIDE
+          : entry!.perimeter;
+        price.wide += cost;
+        price.widePerimeter += perimeter;
+        if (intersects(camera, bounds, stroke)) {
+          price.cost += cost;
+          price.perimeter += perimeter;
+          if (child) {
+            price.visibleIndices[count++] = idx;
+          } else {
+            price.visible[count++] = built!;
+          }
+        }
+      }
+      if (child) {
+        price.visibleIndices.length = count;
+        price.visible.length = 0;
+        price.emitted = false;
+      } else {
+        price.visible.length = count;
+      }
+    }
+    if (child && needPages && !price.emitted) {
+      for (let i = 0; i < price.visibleIndices.length; i++) {
+        const page = child.ensureGroundTile(part, price.visibleIndices[i]!);
+        if (!ready()) {
           price.visible.length = 0;
           price.pass = -1;
           return price;
         }
-        return {
-          query: undefined,
-          visible: [],
-          pass: -1,
-          built: false,
-          cost: 0,
-          wide: 0,
-          perimeter: 0,
-          widePerimeter: 0,
-        };
+        price.visible.push(page);
       }
-    }
-    if (!price) {
-      const built = !lazy || lazy.isGroundBuilt(part);
-      const items = built ? ground[part]! : lazy.priceGround(part);
-      price = {
-        query: indexPages(items),
-        visible: [],
-        pass: -1,
-        built,
-        cost: 0,
-        wide: 0,
-        perimeter: 0,
-        widePerimeter: 0,
-      };
-      fields[part] = price;
-    } else if (!price.built && (!lazy || lazy.isGroundBuilt(part))) {
-      price.built = true;
-      price.pass = -1;
-      price.query = indexPages(ground[part]!);
-    }
-    if (price.pass !== pass) {
-      price.pass = pass;
-      price.cost = price.wide = price.perimeter = price.widePerimeter = 0;
-      if (price.built) {
-        const surfaces = ground[part]!;
-        const patches = price.query?.(camera, pass, stroke + band);
-        let count = 0;
-        for (let i = 0, n = patches?.length ?? surfaces.length; i < n; i++) {
-          const page = surfaces[patches ? patches[i]! : i]!;
-          if (intersects(camera, page.bounds, stroke + band)) {
-            const cost = renderer.instanceCount(page.id, frame);
-            const perimeter = (page.perimeter?.length ?? 0) / SEGMENT_STRIDE;
-            price.wide += cost;
-            price.widePerimeter += perimeter;
-            if (intersects(camera, page.bounds, stroke)) {
-              price.visible[count++] = page;
-              price.cost += cost;
-              price.perimeter += perimeter;
-            }
-          }
-        }
-        price.visible.length = count;
-      } else {
-        const entries = lazy!.priceGround(part);
-        const patches = price.query?.(camera, pass, stroke + band);
-        for (let i = 0, n = patches?.length ?? entries.length; i < n; i++) {
-          const entry = entries[patches ? patches[i]! : i]!;
-          if (intersects(camera, entry.bounds, stroke + band)) {
-            price.wide += entry.count;
-            price.widePerimeter += entry.perimeter;
-            if (intersects(camera, entry.bounds, stroke)) {
-              price.cost += entry.count;
-              price.perimeter += entry.perimeter;
-            }
-          }
-        }
-        price.visible.length = 0;
-      }
+      price.emitted = true;
     }
     return price;
   }

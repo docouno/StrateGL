@@ -116,6 +116,30 @@ test('publishes the same addressed contour pages for one stage edit in a small o
   expect(large).toEqual(small);
 });
 
+test('stops flushing when a chunk removal synchronously disposes highlights', () => {
+  const snapshot = packScene(sampleScene());
+  const controller = createInteractionController({ snapshot, defaultSelection: ['a'] });
+  const dispose = vi.fn(() => highlights.dispose());
+  const highlights = createHighlights(
+    {
+      setChunk(_id, chunk) {
+        if (!chunk) {
+          dispose();
+        }
+      },
+      setOverlay() {},
+    },
+    snapshot,
+    compileWorldPack(Prisms),
+    'scene/',
+    {},
+  );
+  highlights.sync(controller.getHighlights());
+  controller.clearSelection();
+  expect(() => highlights.sync(controller.getHighlights())).not.toThrow();
+  expect(dispose).toHaveBeenCalled();
+});
+
 function highlightFixture(snapshot: SceneSnapshot, lod = true) {
   const { controller, presentation } = createInteractionControllerWithLifetime(
     { snapshot, interaction: { defaultSelection: snapshot.nodes.map(({ id }) => id) } },

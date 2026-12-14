@@ -115,11 +115,12 @@ it('stages only root ground for deep complete graphs and uploads child ground la
   );
   // Only root ground was uploaded eagerly; the 512 nested child ground regions remain lazy.
   expect(binding.lod.ground[0]).toHaveLength(1);
-  expect(binding.lod.ground[1]).toHaveLength(0);
-  expect(binding.lod.ground[512]).toHaveLength(0);
-  binding.lod.lazy!.ensureGround(512);
-  expect(binding.lod.ground[512]).toHaveLength(1);
-  expect(pages.has(binding.lod.ground[512]![0]!.id)).toBe(true);
+  const lazy = binding.lod.lazy!;
+  expect(lazy.getGroundTile(1, 0)).toBeUndefined();
+  expect(lazy.getGroundTile(512, 0)).toBeUndefined();
+  const tile = lazy.ensureGroundTile(512, 0);
+  expect(lazy.getGroundTile(512, 0)).toBe(tile);
+  expect(pages.has(tile.id)).toBe(true);
   binding.release(backend as unknown as RenderBackend);
   expect(pages.size).toBe(0);
 });

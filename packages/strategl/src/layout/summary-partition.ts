@@ -35,11 +35,12 @@ function boxConflict(boxes: readonly Bounds[]): boolean {
 
 /** Find the most balanced unobstructed cut in O(n) from pre-sorted axis orders,
  * preferring the first shelf on ties. */
-function freeLane<T>(
+function* freeLane<T>(
   byV: T[],
   byU: T[],
   box: (item: T) => Box,
-): { firstV: T[]; firstU: T[]; secondV: T[]; secondU: T[] } | null {
+  spent: () => boolean,
+): Generator<void, { firstV: T[]; firstU: T[]; secondV: T[]; secondU: T[] } | null> {
   let balance = Infinity;
   let axis: 'u' | 'v' = 'v';
   let cut = 0;
@@ -58,6 +59,9 @@ function freeLane<T>(
     if (nextEnd > endV) {
       endV = nextEnd;
     }
+    if (spent()) {
+      yield;
+    }
   }
 
   let endU = -Infinity;
@@ -72,6 +76,9 @@ function freeLane<T>(
     const nextEnd = current.u + current.spanU;
     if (nextEnd > endU) {
       endU = nextEnd;
+    }
+    if (spent()) {
+      yield;
     }
   }
 
@@ -88,6 +95,9 @@ function freeLane<T>(
     } else {
       secondV.push(item);
     }
+    if (spent()) {
+      yield;
+    }
   }
   const firstU: T[] = [];
   const secondU: T[] = [];
@@ -98,11 +108,18 @@ function freeLane<T>(
     } else {
       secondU.push(item);
     }
+    if (spent()) {
+      yield;
+    }
   }
   return { firstV, firstU, secondV, secondU };
 }
 
-function isSortedByV<T>(items: readonly T[], box: (item: T) => Box): boolean {
+function* isSortedByV<T>(
+  items: readonly T[],
+  box: (item: T) => Box,
+  spent: () => boolean,
+): Generator<void, boolean> {
   let prev = -Infinity;
   for (let i = 0; i < items.length; i++) {
     const v = box(items[i]!).v;
@@ -110,6 +127,9 @@ function isSortedByV<T>(items: readonly T[], box: (item: T) => Box): boolean {
       return false;
     }
     prev = v;
+    if (spent()) {
+      yield;
+    }
   }
   return true;
 }
@@ -135,11 +155,18 @@ export function* partitionSteps<T, Part extends Tile & { bounds: Bounds }>(
   }
 
   let work = 0;
+  function spent(): boolean {
+    if (++work < 4096) {
+      return false;
+    }
+    work = 0;
+    return true;
+  }
 
   // A shelf layout is always separable. Pre-sorting by v and u once reduces
   // binary separation from O(n log^2 n) to O(n log n) while preserving (v, u, ID) order.
   function* separate(items: T[]): Generator<void, Part | null> {
-    const byV = isSortedByV(items, box)
+    const byV = (yield* isSortedByV(items, box, spent))
       ? items
       : yield* stableSort(items.slice(), (a, b) => box(a).v - box(b).v);
     const byU = yield* stableSort(items.slice(), (a, b) => box(a).u - box(b).u);
@@ -156,8 +183,7 @@ export function* partitionSteps<T, Part extends Tile & { bounds: Bounds }>(
         parts.push(leaf(current.byV));
         work += current.byV.length;
       } else {
-        work += current.byV.length;
-        const halves = freeLane(current.byV, current.byU, box);
+        const halves = yield* freeLane(current.byV, current.byU, box, spent);
         if (!halves) {
           return null;
         }
@@ -199,11 +225,6 @@ export function* partitionSteps<T, Part extends Tile & { bounds: Bounds }>(
         | undefined
       )[] = [undefined, undefined, undefined, undefined];
       for (let i = 0; i < items.length; i++) {
-        if (work >= 4096) {
-          work = 0;
-          yield;
-        }
-        work++;
         const item = items[i]!;
         const value = box(item);
         const q = (value.v >= v ? 2 : 0) + (value.u >= u ? 1 : 0);
@@ -233,6 +254,9 @@ export function* partitionSteps<T, Part extends Tile & { bounds: Bounds }>(
           if (endV > b.maxV) {
             b.maxV = endV;
           }
+        }
+        if (spent()) {
+          yield;
         }
       }
       const occupiedBounds: Bounds[] = [];

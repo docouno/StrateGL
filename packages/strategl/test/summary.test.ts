@@ -362,6 +362,40 @@ it('preserves reductions and support under reordering of the source tables at fi
   expect(two.cells).toEqual(one.cells);
 });
 
+it('updates a large forced-exact region without summing untouched cells', () => {
+  const { scene } = layoutGraph({
+    ...flat(2),
+    containers: [root, { id: 'child', parentId: 'R' }],
+  });
+  // Direct objects straddle the child, forcing exact coverage across 257 cells.
+  const spanU = 257 * 8;
+  const snapshot = packScene({
+    ...scene,
+    nodes: [{ ...scene.nodes[0]!, footprint: [spanU, 1] }, scene.nodes[1]!],
+    fragments: [
+      { ...scene.fragments[0]!, spanU, spanV: 8 },
+      { ...scene.fragments[1]!, u: 2, v: 2 },
+    ],
+    placements: scene.placements.map((row, i) => ({ ...row, u: 0, v: i * 7 })),
+  });
+  const model = buildSummaries(snapshot, () => 1);
+  const direct = model.regions.find((region) => region.kind === 'direct')!;
+  expect(direct.cells).toHaveLength(257);
+  const untouched = direct.cells[1]!;
+  expect(untouched.far).toBe(false);
+  let reads = 0;
+  const { heightSum } = untouched;
+  Object.defineProperty(untouched, 'heightSum', {
+    get() {
+      reads++;
+      return heightSum;
+    },
+  });
+  model.preparePatch('n0', 2)!.commit();
+  expect(reads).toBe(0);
+  expect(direct.heightSum).toBe(3);
+});
+
 it('updates a bounded reduction path for a wide leaf and iterates through deep wrappers', () => {
   const wide = packScene(layoutGraph(flat(4096)).scene);
   const model = buildSummaries(wide, () => 1);

@@ -1,6 +1,6 @@
 import { check } from '../guards.js';
 import { FULL } from '../layout/detail.js';
-import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
+import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import type { SummaryPeak, SummaryTree } from '../layout/summary.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { GraphDelivery } from '../progressive/produce.js';
@@ -40,6 +40,7 @@ import {
 import {
   createLodPages,
   type DetailPage,
+  type GroundPage,
   type LazyGraphPages,
   type LazyGroundPrice,
 } from './lod-pages.js';
@@ -294,7 +295,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   );
 
   // Lazy ground & detail state for complete deliveries.
-  const groundBuilt = new Uint8Array(model.regions.length);
+  const groundTiles = new Array<(GroundPage | undefined)[] | undefined>(model.regions.length);
   const groundPrices = new Array<LazyGroundPrice[] | undefined>(model.regions.length);
   const detailSpecs = new Array<LazyDetailPageSpec[] | undefined>(model.regions.length);
   const prepareDecorations = completeSnapshot ? createDecorationBuilder(world) : undefined;
@@ -315,7 +316,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     if (region.kind !== 'primary') {
       return list;
     }
-    const f = completeSnapshot.fragments[region.fragmentIndex]!;
+    const f = region.fragment;
     const { stepU, stepV } = groundTileStep(f.spanU, f.spanV);
     const minU = f.u;
     const minV = f.v;
@@ -340,70 +341,58 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     return list;
   }
 
-  function addPrimaryGroundTile(
+  function buildGroundTile(
     part: number,
     tileIndex: number,
-    fragment: PackedFragment,
-    chunk: { origin: Float64Array<ArrayBuffer>; bounds: Bounds; geometryRevision: number },
+    chunk: GroundFrameSource['chunk'],
     emit: (id: string, page: RenderChunk) => void,
-  ): void {
+  ): GroundPage {
     const id = namespace + ':p' + part + ':g' + tileIndex;
-    const groundSource: GroundFrameSource = { root: fragment, chunk };
+    const groundSource: GroundFrameSource = { root: model.regions[part]!.fragment, chunk };
     const page = prepareGround(groundSource, false);
     const gridId = prepareGround.hasHairline ? id + ':grid' : undefined;
     if (gridId) {
       grids.set(gridId, groundSource);
     }
-    const polylines = page.polylines!;
-    lodBuilder.addGroundPage(part, {
+    emit(id, page);
+    return {
       id,
       bounds: chunk.bounds,
       grid: gridId,
       originU: chunk.origin[0]!,
       originV: chunk.origin[1]!,
-      perimeter: polylines[0]?.segments,
-    });
-    emit(id, page);
+      perimeter: page.polylines![0]?.segments,
+    };
   }
 
-  function takeChildGroundFragment(part: number): PackedFragment | undefined {
-    if (groundBuilt[part]) {
-      return undefined;
-    }
-    groundBuilt[part] = 1;
-    if (!completeSnapshot || part === model.root) {
-      return undefined;
-    }
-    const region = model.regions[part]!;
-    return region.kind === 'primary'
-      ? completeSnapshot.fragments[region.fragmentIndex]!
-      : undefined;
+  function getGroundTile(part: number, tileIndex: number): GroundPage | undefined {
+    return groundTiles[part]?.[tileIndex];
   }
 
-  function ensureGround(part: number): void {
-    const f = takeChildGroundFragment(part);
-    if (!f) {
-      return;
-    }
-    let tileIndex = 0;
-    for (const chunk of rootFrames(f, revision)) {
-      addPrimaryGroundTile(part, tileIndex++, f, chunk, installLive);
-    }
+  function materializeGroundTile(
+    part: number,
+    tileIndex: number,
+    emit: (id: string, page: RenderChunk) => void,
+  ): GroundPage {
+    const prices = priceGround(part);
+    const tiles = (groundTiles[part] ??= new Array<GroundPage | undefined>(prices.length));
+    const { bounds } = prices[tileIndex]!;
+    const chunk = {
+      origin: new Float64Array([bounds.minU, bounds.minV, 0]),
+      bounds,
+      geometryRevision: revision,
+    };
+    const tile = buildGroundTile(part, tileIndex, chunk, emit);
+    tiles[tileIndex] = tile;
+    return tile;
   }
 
-  function* stageChildGround(part: number, stagedTiles: number): Generator<void, number> {
-    const f = takeChildGroundFragment(part);
-    if (!f) {
-      return stagedTiles;
-    }
-    let tileIndex = 0;
-    for (const chunk of rootFrames(f, revision)) {
-      addPrimaryGroundTile(part, tileIndex++, f, chunk, stageRegister);
-      if (++stagedTiles % 16 === 0) {
-        yield;
-      }
-    }
-    return stagedTiles;
+  function ensureGroundTile(part: number, tileIndex: number): GroundPage {
+    return getGroundTile(part, tileIndex) ?? materializeGroundTile(part, tileIndex, installLive);
+  }
+
+  function stageGroundTile(part: number, tileIndex: number): void {
+    materializeGroundTile(part, tileIndex, stageRegister);
   }
 
   function initDetailSpecs(part: number): LazyDetailPageSpec[] {
@@ -648,9 +637,9 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   }
 
   const lazy: LazyGraphPages = {
-    isGroundBuilt: (part) => groundBuilt[part] === 1,
     priceGround,
-    ensureGround,
+    getGroundTile,
+    ensureGroundTile,
     priceGrid,
     ensureGrid,
     priceSummaryBlocks: (part, mode) => lazySummary.priceBlocks(part, mode),
@@ -672,12 +661,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   const rootFragment = model.regions[model.root]!.fragment;
   let rootTileIndex = 0;
   for (const chunk of rootFrames(rootFragment, revision)) {
-    addPrimaryGroundTile(model.root, rootTileIndex++, rootFragment, chunk, stageRegister);
+    const page = buildGroundTile(model.root, rootTileIndex++, chunk, stageRegister);
+    lodBuilder.addGroundPage(model.root, page);
     if (rootTileIndex % 16 === 0) {
       yield;
     }
   }
-  groundBuilt[model.root] = 1;
   yield* lazySummary.stageRegion(model.root, initialMode);
 
   // For complete deliveries with a known viewport, cooperatively pre-stage the
@@ -699,6 +688,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         }
       }
     }
+    const visibleTiles: number[] = [];
     let stagedTiles = 0;
     let visited = 0;
     let rejected = 0;
@@ -710,13 +700,18 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       const part = stack.pop()!;
       const region = model.regions[part]!;
       if (region.kind === 'primary') {
-        const groundTiles = priceGround(part);
+        const prices = priceGround(part);
+        visibleTiles.length = 0;
         let estimatedGround = 0;
-        for (const tile of groundTiles) {
-          estimatedGround += tile.count;
+        for (let i = 0; i < prices.length; i++) {
+          const tile = prices[i]!;
+          if (intersects(viewCamera, tile.bounds, 0)) {
+            visibleTiles.push(i);
+            estimatedGround += tile.count;
+          }
         }
         if (
-          staged.size + groundTiles.length > PREWARM_CAP ||
+          staged.size + visibleTiles.length > PREWARM_CAP ||
           stagedInstances + estimatedGround > budget
         ) {
           if (++rejected >= MAX_REJECTED) {
@@ -725,7 +720,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           continue;
         }
         rejected = 0;
-        stagedTiles = yield* stageChildGround(part, stagedTiles);
+        for (const index of visibleTiles) {
+          stageGroundTile(part, index);
+          if (++stagedTiles % 16 === 0) {
+            yield;
+          }
+        }
         if (staged.size >= PREWARM_CAP || stagedInstances >= budget) {
           break;
         }

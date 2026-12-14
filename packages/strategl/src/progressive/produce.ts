@@ -340,7 +340,7 @@ function* prepareFarOverviewCells(
   }
 
   const members = new Uint32Array(count);
-  const checksum = coverageChecksum(members, spanU, spanV, extent);
+  const checksum = coverageChecksum(members, fragment, extent, peak);
   const cells: SummaryCell[] = [];
   let at = 0;
   let heightSum = 0;
@@ -564,7 +564,7 @@ function* prepareOverviewFromColumns(
 
   const cells: SummaryCell[] = [];
   const members = new Uint32Array(count);
-  const checksum = coverageChecksum(members, spanU, spanV, extent);
+  const checksum = coverageChecksum(members, fragment, extent, peak);
   const slotPool: Box[] = Array.from({ length: 16 }, () => ({ u: 0, v: 0, spanU: 1, spanV: 1 }));
   const slots: Box[] = [];
   const heightsInCell: number[] = [];

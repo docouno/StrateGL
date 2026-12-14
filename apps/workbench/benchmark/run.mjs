@@ -93,7 +93,15 @@ async function run() {
   await app.getByRole('button', { name: 'Run benchmark', exact: true }).click({ timeout: 30_000 });
   const download = app.getByRole('link', { name: 'Download report', exact: true });
   const cancelButton = app.getByRole('button', { name: 'Cancel benchmark', exact: true });
-  await waitForReport(download, cancelButton, (message) => failures.add(message));
+  await waitForReport(
+    download,
+    cancelButton,
+    (message) => failures.add(message),
+    async () => {
+      const messages = await app.locator('[role="alert"], [role="status"]').allInnerTexts();
+      return messages.join('\n').trim() || null;
+    },
+  );
   report = await download.evaluate(async (link) => (await fetch(link.href)).json());
 }
 

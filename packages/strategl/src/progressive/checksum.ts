@@ -1,21 +1,29 @@
+import type { Box } from '../layout/graph.js';
+
 /** Detect accidental changes between the planned slots and the decoded runs.
  * Mix both words of each safe integer, since a local offset can exceed 32 bits.
  * Only the set of members is fixed within a cell, so sort a cell-sized scratch
  * buffer independently of the physical order of its occupied slots. */
 export function coverageChecksum(
   members: Uint32Array,
-  width: number,
-  depth: number,
+  root: Box,
   extent: number,
+  peak: Box | null,
 ) {
   let hash = 0x811c9dc5;
   function add(value: number): void {
     hash = Math.imul(hash ^ value, 0x01000193);
     hash = Math.imul(hash ^ Math.floor(value / 2 ** 32), 0x01000193);
   }
-  add(width);
-  add(depth);
+  add(root.spanU);
+  add(root.spanV);
   add(extent);
+  if (peak) {
+    add(peak.u - root.u);
+    add(peak.v - root.v);
+    add(peak.spanU);
+    add(peak.spanV);
+  }
   let ranks = new Uint32Array(256);
   return {
     slot(u: number, v: number, spanU: number, spanV: number): void {

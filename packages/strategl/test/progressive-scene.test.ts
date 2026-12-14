@@ -16,7 +16,7 @@ import type { GraphState } from '../src/progressive/source.js';
 import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
-import { createWebGL2Backend } from '../src/render/webgl2.js';
+import * as webgl from '../src/render/webgl2.js';
 import { worldPalette } from '../src/runtime/appearance.js';
 import { mount, type EngineInteraction, type PyramidScene } from '../src/runtime/engine.js';
 import * as hosts from '../src/runtime/graph-host.js';
@@ -27,6 +27,7 @@ import * as lines from '../src/runtime/lines.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
 import { prepareScene, type SceneBinding } from '../src/runtime/scene.js';
 import { summaryTemplates } from '../src/runtime/summary-blocks.js';
+import * as surface from '../src/runtime/surface-size.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import * as assemblies from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -46,7 +47,13 @@ vi.mock('../src/render/webgl-renderer.js', () => ({
 }));
 vi.mock('../src/runtime/surface-size.js', () => ({ observeRuntimeSurface: () => ({}) }));
 vi.mock('../src/runtime/input.js', () => ({
-  attachRuntimeInput: () => ({ reset() {}, dispose() {} }),
+  attachRuntimeInput: () => ({
+    reset() {},
+    prepareHover() {},
+    commit() {},
+    flush() {},
+    dispose() {},
+  }),
 }));
 vi.mock('../src/interaction/accessibility.js', () => ({
   attachRuntimeAccessibility: () => ({ dispose() {} }),
@@ -71,7 +78,7 @@ it('stays disposed when a renderer query disposes the backend', () => {
       },
     };
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
-    const backend = createWebGL2Backend(canvas as unknown as HTMLCanvasElement, {
+    const backend = webgl.createWebGL2Backend(canvas as unknown as HTMLCanvasElement, {
       onStateChange: (state) => states.push(state),
     });
     vi.runAllTimers();
@@ -98,7 +105,7 @@ it('does not restart shader polling after disposal during a context restore', ()
       },
     };
     const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
-    const backend = createWebGL2Backend(canvas as unknown as HTMLCanvasElement);
+    const backend = webgl.createWebGL2Backend(canvas as unknown as HTMLCanvasElement);
     lost = false;
     canvas.dispatchEvent(new Event('webglcontextrestored'));
     expect(backend.state).toBe('disposed');
@@ -404,6 +411,76 @@ function renderer() {
     },
   };
 }
+
+it('fits the ground below an extreme port and submits only the draw batch on first paint', async () => {
+  const input: LayoutGraph = {
+    containers: [
+      {
+        id: 'root',
+        parentId: null,
+        ports: [{ id: 'p', side: 'uMin', u: 0, v: 0, z: 1_000_000 }],
+      },
+    ],
+    nodes: [{ id: 'n', containerId: 'root' }],
+    edges: [],
+    landmarks: [],
+  };
+  const host = container();
+  const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
+  Object.assign(host.ownerDocument.defaultView!, {
+    requestAnimationFrame: requestFrame,
+    cancelAnimationFrame() {},
+  });
+  const size = { width: 800, height: 600 };
+  const observe = vi
+    .spyOn(surface, 'observeRuntimeSurface')
+    .mockImplementation((_, _v, _s, resize) => {
+      resize(size.width, size.height);
+      return {
+        readSize: () => size,
+        readInputScale: () => null,
+        sizeIsCurrent: () => true,
+        writeBackingSize: (_, out) => Object.assign(out, size),
+      };
+    });
+  const base = renderer();
+  const batch = vi.fn((apply: () => void) => apply());
+  let rows = 0;
+  const create = vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
+    ...base,
+    batchSceneChunks: batch,
+    error: null,
+    gpuRenderer: null,
+    chunkUploads: 0,
+    previewChunkUploads: 0,
+    attributeUploadBytes: 0,
+    setTemplate() {},
+    setMaterialAtlas() {},
+    patchInstances() {},
+    resizeDrawingBuffer() {},
+    dispose() {},
+    draw({ chunks }) {
+      rows = chunks.reduce((sum, id) => sum + base.instanceCount(id), 0);
+      return true;
+    },
+    get submittedInstances() {
+      return rows;
+    },
+  });
+  const engine = mount(host, { graph: { input, version }, lod, viewMode: 'isometric' });
+  try {
+    await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledOnce());
+    batch.mockClear();
+    requestFrame.mock.calls[0]![0]();
+    expect(engine.getStats().visibleInstances).toBe(1);
+    expect(engine.getStats().submittedInstances).toBeGreaterThan(0);
+    expect(batch).toHaveBeenCalledExactlyOnceWith(expect.any(Function), true);
+  } finally {
+    engine.dispose();
+    create.mockRestore();
+    observe.mockRestore();
+  }
+});
 
 function lazyView(delivery: GraphDelivery, camera: ViewportCamera) {
   const backend = renderer();
@@ -939,7 +1016,70 @@ it('keeps the hovered peak coarse through handoff without resolving a full conto
   }
 });
 
-it('recovers lazy primary ground state after a WebGL context loss inside ensureGround', () => {
+it('prewarms and draws only visible ground tiles of a large child region', () => {
+  const input: LayoutGraph = {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'R', parentId: 'root' },
+    ],
+    nodes: [{ id: 'tower', containerId: 'R', footprint: [512, 512] }],
+    edges: [],
+    landmarks: [],
+  };
+  const layout = { reserveRatio: 0, minFreeSlots: 0 };
+  const delivery = Array.from(produceGraph(input, layout)).find((d) => d?.phase === 'complete');
+  if (delivery?.phase !== 'complete') {
+    throw new Error('Missing complete graph');
+  }
+  const { model, snapshot } = delivery;
+  const part = model.regions.findIndex((r) => r.kind === 'primary' && r.id === 'R');
+  const root = model.regions[part]!.fragment;
+  const tiles = Array.from(ground.rootFrames(root, 0));
+  expect(tiles.length).toBeGreaterThanOrEqual(64);
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 128, heightCss: 128 });
+  function center(index: number) {
+    const { minU, minV, maxU, maxV } = tiles[index]!.bounds;
+    camera.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 128 }, 0);
+  }
+  center(0);
+  const backend = renderer();
+  const binding = drain(
+    prepareGraphScene(
+      delivery,
+      world,
+      'large',
+      undefined,
+      { maxInstances: 150 },
+      backend,
+      undefined,
+      'plan',
+      drain(buildTargetDataFromSnapshot(snapshot, false)),
+      { camera, pitchCss: camera.cellPitchCss(1) },
+    ),
+  );
+  const prefix = 'large:p' + part + ':g';
+  const isTile = (id: string) => id.startsWith(prefix) && !id.endsWith(':grid');
+  const resident = () => [...backend.pages.keys()].filter(isTile);
+  expect(resident()).toEqual([prefix + 0]);
+  const lodFrame = frame(binding, buildTargetIndex(snapshot), camera, backend);
+  const prepare = ground.createGroundBuilder(world);
+  const last = tiles.length - 1;
+  for (const index of [0, last, 0]) {
+    center(index);
+    const view = lodFrame.prepare(0, 0, true);
+    const chunks: string[] = [];
+    expect(lodFrame.append(view, chunks)).toBeGreaterThan(0);
+    const id = prefix + index;
+    expect(chunks.filter(isTile)).toEqual([id]);
+    const chunk = tiles[index]!;
+    expect(binding.lod.lazy!.getGroundTile(part, index)?.bounds).toEqual(chunk.bounds);
+    expect(backend.pages.get(id)).toEqual(prepare({ root, chunk }, false));
+    lodFrame.commit();
+  }
+  expect(resident()).toEqual([prefix + 0, prefix + last]);
+});
+
+it('recovers lazy primary ground state after a WebGL context loss inside ensureGroundTile', () => {
   const { second } = deliveries();
   const base = renderer();
   let lostOnce = false;

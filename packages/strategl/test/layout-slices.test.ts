@@ -6,6 +6,7 @@ import { planLayout, planLayoutFromColumns } from '../src/layout/layout-graph.js
 import { packGraphColumns } from '../src/layout/pack.js';
 import { measure } from '../src/layout/shelves.js';
 import { drain } from '../src/layout/steps.js';
+import { partitionSteps } from '../src/layout/summary-partition.js';
 import { produceGraphFromColumns } from '../src/progressive/produce.js';
 import { localLinks, weightedOrder } from '../src/layout/weighted-order.js';
 import { extractGraphColumns, type GraphColumns } from '../src/worker/input.js';
@@ -79,6 +80,46 @@ it('pauses within sibling ordering and shelf trials, keeping source order for ti
   const placed = root.children.slice().sort((a, b) => a.v - b.v || a.u - b.u);
   expect(placed.map((g) => g.container.id)).toEqual(expected.map((g) => g.container.id));
   expect(root.children.map((g) => g.container.id)).toEqual(children.map((c) => c.id));
+});
+
+it('bounds box reads while separating multi-cell footprints across a quadrant cut', () => {
+  const size = 65536;
+  // One offset box makes the two quadrant bounds overlap despite the clear horizontal lanes.
+  const entries = Array.from({ length: size / 4 }, (_, i) => ({
+    u: i === 1 ? size / 2 : size / 2 - 2,
+    v: i * 4,
+    spanU: 4,
+    spanV: 4,
+  }));
+  const part = () => ({
+    level: 0,
+    tileU: 0,
+    tileV: 0,
+    bounds: { minU: 0, minV: 0, minZ: 0, maxU: size, maxV: size, maxHeightZ: 1 },
+  });
+  let reads = 0;
+  const steps = partitionSteps(
+    { u: 0, v: 0, spanU: size, spanV: size },
+    entries,
+    256,
+    (item) => {
+      reads++;
+      return item;
+    },
+    part,
+    part,
+    () => {
+      throw new Error('Expected a free lane');
+    },
+  );
+  for (;;) {
+    reads = 0;
+    const result = steps.next();
+    expect(reads).toBeLessThanOrEqual(4096);
+    if (result.done) {
+      break;
+    }
+  }
 });
 
 it('bounds parent walks, range checks and bounds propagation in a single deep chunk', () => {

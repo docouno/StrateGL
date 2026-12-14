@@ -247,6 +247,9 @@ export function createHighlights(
       if (page.slots.size === 0) {
         if (page.revision > 0) {
           backend.setChunk(page.id, null);
+          if (disposed && !fromDispose) {
+            break;
+          }
         }
         page.siblings.delete(page.key);
         if (page.siblings.size === 0) {
