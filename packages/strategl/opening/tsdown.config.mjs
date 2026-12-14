@@ -25,7 +25,7 @@ export default defineConfig({
         if (id.endsWith('/layout/overview-index.ts') || id.endsWith('/layout/spatial-index.ts')) {
           return inject(
             code,
-            /export function\* (?:build(?:Overview|Spatial)IndexSteps|buildSpatialIndexFromPacked)\([^)]*\)[^{]*\{/g,
+            /export function\* (?:build(?:Overview|Spatial)IndexSteps|buildSpatialIndexFrom(?:Packed|Structure))\([^)]*\)[^{]*\{/g,
             '$& globalThis.opening?.countTree();',
           );
         }

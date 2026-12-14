@@ -22,7 +22,7 @@ import {
   createDecorationBuilder,
   createGroundBuilder,
   rootFrames,
-  type GroundSource,
+  type GroundFrameSource,
 } from './ground.js';
 import {
   encode,
@@ -41,6 +41,7 @@ import {
   type LazyGroundPrice,
 } from './lod-pages.js';
 import {
+  checkLodBudget,
   preparedPackResources,
   type OverviewBinding,
   type ProgressiveSceneBinding,
@@ -103,10 +104,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   prewarmView?: PrewarmView,
 ): Generator<void | Wait, OverviewBinding | ProgressiveSceneBinding> {
   const budget = lod.maxInstances;
-  check(
-    typeof budget === 'number' && Number.isSafeInteger(budget) && budget > 0,
-    'Expected a positive safe integer for lod.maxInstances',
-  );
+  checkLodBudget(budget);
   check(containerAccents !== null, 'Invalid container accents');
   const accents = new Map<string, string>();
   if (containerAccents !== undefined) {
@@ -117,6 +115,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   }
   const { templates, atlas } = preparedPackResources(world, true);
   const staged: Registrations = new Map();
+  let stagedInstances = 0;
   const installedIds = new Set<string>();
 
   function buildChunkData(chunk: RenderChunk): ChunkData {
@@ -169,8 +168,34 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     return { source: chunk, bounds: validateChunk(chunk, templates, atlas) };
   }
 
+  function chunkInstanceCount(chunk: RenderChunk, overlay?: RenderOverlay): number {
+    let total = 0;
+    if (chunk.ground) {
+      for (const batch of chunk.ground) {
+        total += batch.rectangles.length / 4;
+      }
+    }
+    if (chunk.polylines) {
+      for (const batch of chunk.polylines) {
+        total += batch.segments.length / SEGMENT_STRIDE;
+      }
+    }
+    if (chunk.volumes) {
+      for (const batch of chunk.volumes) {
+        total += batch.geometry.length / INSTANCE_STRIDE;
+      }
+    }
+    if (overlay) {
+      for (const batch of overlay.polylines) {
+        total += batch.segments.length / SEGMENT_STRIDE;
+      }
+    }
+    return total;
+  }
+
   function stageRegister(id: string, chunk: RenderChunk, overlay?: RenderOverlay): void {
     const data = buildChunkData(chunk);
+    stagedInstances += chunkInstanceCount(chunk, overlay);
     if (overlay) {
       checkRevision(overlay.revision);
       staged.set(id, { chunk: data, overlay });
@@ -199,7 +224,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   }
 
   const prepareGround = createGroundBuilder(world);
-  const pendingGuides = new Map<string, GroundSource>();
+  const pendingGuides = new Map<string, GroundFrameSource>();
   const builtGrids = new Map<string, boolean>();
 
   function ensureGrid(gridId: string): boolean {
@@ -277,6 +302,14 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   const groundPrices = new Array<LazyGroundPrice[] | undefined>(model.regions.length);
   const detailMask = new Uint8Array(model.regions.length);
   const detailSpecs = new Array<LazyDetailPageSpec[] | undefined>(model.regions.length);
+  const detailPrices = new Array<
+    | [
+        readonly LazyDetailPrice[] | undefined,
+        readonly LazyDetailPrice[] | undefined,
+        readonly LazyDetailPrice[] | undefined,
+      ]
+    | undefined
+  >(model.regions.length);
   const prepareDecorations = completeSnapshot ? createDecorationBuilder(world) : undefined;
   const fallbackMaterial = world.atlas.materials[0]!.id;
   let entityChunks = validated?.entityChunks;
@@ -357,7 +390,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     emit: (id: string, page: RenderChunk) => void,
   ): void {
     const id = namespace + ':p' + part + ':g' + tileIndex;
-    const groundSource: GroundSource = { root: fragment, chunk };
+    const groundSource: GroundFrameSource = { root: fragment, chunk };
     const page = prepareGround(groundSource, false);
     const gridId = prepareGround.hasHairline ? id + ':grid' : undefined;
     if (gridId) {
@@ -542,6 +575,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     if (!completeSnapshot) {
       return [];
     }
+    const cacheSlot = level === FULL ? (mode === 'plan' ? 1 : 2) : 0;
+    let partCache = detailPrices[part];
+    const cached = partCache?.[cacheSlot];
+    if (cached !== undefined) {
+      return cached;
+    }
     const specs = initDetailSpecs(part);
     const snap = completeSnapshot;
     const isFull = level === FULL;
@@ -609,6 +648,11 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       }
       priced[s] = { bounds: spec.page.bounds, volumeCount, decorCount };
     }
+    if (!partCache) {
+      partCache = [undefined, undefined, undefined];
+      detailPrices[part] = partCache;
+    }
+    partCache[cacheSlot] = priced;
     return priced;
   }
 
@@ -730,7 +774,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   let rootTileIndex = 0;
   for (const chunk of rootFrames(rootFragment, revision)) {
     const id = namespace + ':root:' + rootTileIndex;
-    const groundSource: GroundSource = { root: rootFragment, chunk };
+    const groundSource: GroundFrameSource = { root: rootFragment, chunk };
     const page = prepareGround(groundSource, false);
     const gridId = prepareGround.hasHairline ? id + ':grid' : undefined;
     if (gridId) {
@@ -763,12 +807,19 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       }
     }
     let stagedTiles = 0;
-    while (stack.length > 0 && staged.size < PREWARM_CAP) {
+    while (stack.length > 0 && staged.size < PREWARM_CAP && stagedInstances < budget) {
       const part = stack.pop()!;
       const region = model.regions[part]!;
       if (region.kind === 'primary') {
+        let estimatedGround = 0;
+        for (const tile of priceGround(part)) {
+          estimatedGround += tile.count;
+        }
+        if (stagedInstances + estimatedGround > budget) {
+          continue;
+        }
         stagedTiles = yield* stageChildGround(part, stagedTiles);
-        if (staged.size >= PREWARM_CAP) {
+        if (staged.size >= PREWARM_CAP || stagedInstances >= budget) {
           break;
         }
       }

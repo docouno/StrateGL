@@ -467,3 +467,30 @@ it('checks support, totals, promotion, addresses and index references before pub
     /root changed/i,
   );
 });
+
+it('preserves Floating Origin center precision on far grids at |origin| >= 2^52', () => {
+  const origin = { u: 2 ** 52, v: -(2 ** 52) };
+  const graph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 260 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'root',
+      heightEnvelope: i === 0 ? 5 : 1,
+    })),
+    landmarks: [
+      {
+        id: 'wide',
+        containerId: 'root',
+        kind: 'fixture',
+        footprint: [3, 2],
+        heightEnvelope: 3,
+      },
+    ],
+    edges: [],
+  };
+  const { overview, complete } = deliveries(graph, Prisms, { origin });
+  const meta = heightsMetaFor(graph);
+  expect(overview.root.cells.some((c) => c.far)).toBe(true);
+  drain(verifyWorkerDelivery(overview, graph, { origin }, meta));
+  drain(verifyWorkerDelivery(complete, graph, { origin }, meta, overview));
+});

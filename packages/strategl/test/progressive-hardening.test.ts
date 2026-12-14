@@ -27,7 +27,8 @@ import {
 } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
 import { extractGraphColumns } from '../src/worker/input.js';
-import { checkedGraphEnvelope, extractHeightSpec } from '../src/world/heights.js';
+import { checkedEnvelope, extractHeightSpec } from '../src/world/heights.js';
+import { compileWorldPack, snapshotWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { heightsMetaFor, produceGraph } from './produce-graph.js';
 
@@ -43,9 +44,10 @@ function completeFor(graph: LayoutGraph) {
 
 it('rejects subnormal and oversized heightEnvelope values consistently in layout and worker extraction', () => {
   const spec = extractHeightSpec(Prisms);
-  expect(checkedGraphEnvelope(0)).toBe(0);
+  expect(checkedEnvelope(0, 'test', true)).toBe(0);
+  expect(checkedEnvelope(1e-50, 'test')).toBe(0);
   for (const invalid of [1e-46, 2 ** 32 + 1, NaN, Infinity, -1]) {
-    expect(() => checkedGraphEnvelope(invalid)).toThrow();
+    expect(() => checkedEnvelope(invalid, 'test', true)).toThrow();
     const graph: LayoutGraph = {
       containers: [{ id: 'root', parentId: null }],
       nodes: [{ id: 'n0', containerId: 'root', heightEnvelope: invalid }],
@@ -222,32 +224,41 @@ it('rejects detached sibling chunk buffers inside focusTargetInfo/presentedInfo 
   const graph: LayoutGraph = {
     containers: [{ id: 'root', parentId: null }],
     nodes: [
-      { id: 'n0', containerId: 'root', footprint: [1, 1] },
-      { id: 'n1', containerId: 'root', footprint: [20, 1] },
-      { id: 'n2', containerId: 'root', footprint: [1, 1] },
+      { id: 'n0', containerId: 'root', footprint: [16, 16] },
+      { id: 'n1', containerId: 'root', footprint: [16, 16] },
+      { id: 'n2', containerId: 'root', footprint: [16, 16] },
     ],
     landmarks: [],
     edges: [],
   };
   const snapshot = packScene(layoutGraph(graph).scene);
   expect(snapshot.chunks.length).toBeGreaterThan(1);
-  // Build a view with 2+ visible nodes including a node in chunk 0 and a node in a later chunk,
-  // then detach ONLY a sibling chunk's buffer so focusTargetInfo -> presentedInfo catches it.
+  // Build a view with 2+ visible nodes in DISTINCT chunks, then detach ONLY the sibling
+  // chunk's buffer so focusTargetInfo -> presentedInfo catches it.
   const index = buildTargetIndex(snapshot);
   const slotN0 = index.slots.get('n0')!;
   const slotN2 = index.slots.get('n2')!;
+  const targetN0 = targetFor(index, 'n0')!;
+  const targetN2 = targetFor(index, 'n2')!;
+  expect(targetN0.kind === 'node' && targetN0.storage === 'snapshot').toBe(true);
+  expect(targetN2.kind === 'node' && targetN2.storage === 'snapshot').toBe(true);
+  const chunkN0 =
+    targetN0.kind === 'node' && targetN0.storage === 'snapshot' ? targetN0.address!.chunk : -1;
+  const chunkN2 =
+    targetN2.kind === 'node' && targetN2.storage === 'snapshot' ? targetN2.address!.chunk : -1;
+  expect(chunkN0).toBeGreaterThanOrEqual(0);
+  expect(chunkN2).toBeGreaterThanOrEqual(0);
+  expect(chunkN0).not.toBe(chunkN2);
   index.view = {
     slots: [0, slotN0, slotN2],
     unsupported: false,
     visible: (id) => id === 'root' || id === 'n0' || id === 'n2',
     parent: (slot) => (slot === 0 ? -1 : 0),
   };
-  const target = targetFor(index, 'n0')!;
-  expect(focusTargetInfo(index, target, false)?.id).toBe('n0');
-  // Detach chunk 0's origin buffer directly so presentedInfo catches detached buffers on active view.
-  const originBuf = snapshot.chunks[0]!.origin.buffer;
-  structuredClone(originBuf, { transfer: [originBuf] });
-  expect(() => focusTargetInfo(index, target, false)).toThrow(/detached/i);
+  expect(focusTargetInfo(index, targetN0, false)?.id).toBe('n0');
+  const siblingOriginBuf = snapshot.chunks[chunkN2]!.origin.buffer;
+  structuredClone(siblingOriginBuf, { transfer: [siblingOriginBuf] });
+  expect(() => focusTargetInfo(index, targetN0, false)).toThrow(/detached/i);
 });
 
 it('handles extra host methods, non-enumerable declared WorldPack fields, and strict PageHasher types', async () => {
@@ -344,4 +355,116 @@ it('exposes clean v1 API types for workerFactory, opaque GraphSnapshot, and inst
   expect(typeof selectionEventCheck).toBe('function');
   expect(typeof snapshotCheck).toBe('function');
   expect(installation).toBeDefined();
+});
+
+it('rejects edges with missing source/target entityId at index 0 and across batch boundaries', () => {
+  const spec = extractHeightSpec(Prisms);
+  const badAtZero: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'n0', containerId: 'root' }],
+    landmarks: [],
+    edges: [
+      {
+        id: 'e0',
+        source: {} as unknown as LayoutGraph['edges'][number]['source'],
+        target: { entityId: 'n0' },
+        directed: true,
+      },
+    ],
+  };
+  expect(() => drain(extractGraphColumns(badAtZero, spec))).toThrow();
+
+  const validEdges = Array.from({ length: 4096 }, (_, i) => ({
+    id: 'e' + i,
+    source: { entityId: 'n0' },
+    target: { entityId: 'n0' },
+    directed: true,
+  }));
+  const badAtBoundary: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'n0', containerId: 'root' }],
+    landmarks: [],
+    edges: [
+      ...validEdges,
+      {
+        id: 'e4096',
+        source: {} as unknown as LayoutGraph['edges'][number]['source'],
+        target: { entityId: 'n0' },
+        directed: true,
+      },
+    ],
+  };
+  expect(() => drain(extractGraphColumns(badAtBoundary, spec))).toThrow();
+});
+
+it('rejects forged wire cell counts, summary region metadata, unloaded flags, and fragment mismatches', () => {
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'child', parentId: 'root' },
+    ],
+    nodes: [
+      { id: 'n0', containerId: 'child', heightEnvelope: 2 },
+      { id: 'n1', containerId: 'child', heightEnvelope: 1 },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const { overview, complete, meta } = completeFor(graph);
+
+  // Oversized forged cell.count must be rejected immediately without DoS/OOM.
+  const badOverview = structuredClone(overview);
+  Object.assign(badOverview.root.cells[0]!, { count: 50_000_000 });
+  expect(() => drain(verifyWorkerDelivery(badOverview, graph, {}, meta))).toThrow();
+
+  const badCompleteCount = structuredClone(complete);
+  Object.assign(badCompleteCount.model.regions[0]!.cells[0]!, { count: 50_000_000 });
+  expect(() => drain(verifyWorkerDelivery(badCompleteCount, graph, {}, meta))).toThrow();
+
+  // Corrupted SummaryRegion metadata (level, tileU, count, unloaded).
+  for (const patch of [
+    { level: 99 },
+    { tileU: -1 },
+    { count: 999 },
+    { density: 2 },
+    { occupiedArea: -1 },
+  ]) {
+    const mutated = structuredClone(complete);
+    Object.assign(mutated.model.regions[1]!, patch);
+    expect(() => drain(verifyWorkerDelivery(mutated, graph, {}, meta))).toThrow();
+  }
+
+  const completeWire = toWire(complete);
+  if (completeWire.phase !== 'complete') {
+    throw new Error('Expected complete wire');
+  }
+  const withUnloaded = structuredClone(completeWire);
+  Object.assign(withUnloaded.model.regions[0]!, { unloaded: true });
+  expect(() => drain(fromWire(withUnloaded, graph))).toThrow();
+
+  // Entity fragmentIndex pointing to a fragment owned by a different containerId.
+  const badFragmentOwner = structuredClone(complete);
+  const firstNodeChunk = badFragmentOwner.snapshot.chunks.find(
+    (c) => c.nodes.entityIndex.length > 0,
+  )!;
+  firstNodeChunk.nodes.fragmentIndex[0] = 0; // root fragment, while n0 belongs to 'child'
+  expect(() => drain(verifyWorkerDelivery(badFragmentOwner, graph, {}, meta))).toThrow();
+});
+
+it('hardens snapshotWorldPack against __proto__ landmarks and null tintSource', () => {
+  const landmarks = Object.create(null) as Record<string, { assembly: string; variant: string }>;
+  landmarks['__proto__'] = {
+    assembly: Prisms.assemblies[0]!.id,
+    variant: Prisms.assemblies[0]!.variants[0]!.id,
+  };
+  const packWithProto = { ...Prisms, landmarks };
+  const snapped = snapshotWorldPack(packWithProto);
+  expect(Object.getPrototypeOf(snapped.landmarks)).toBeNull();
+  expect(snapped.landmarks?.['__proto__']?.assembly).toBe(Prisms.assemblies[0]!.id);
+
+  const packNullTint = structuredClone(Prisms);
+  Object.assign(packNullTint.materials.tiles[0]!, { tintSource: null });
+  const snappedNullTint = snapshotWorldPack(packNullTint);
+  expect(snappedNullTint.materials.tiles[0]!.tintSource).toBeNull();
+  expect(() => compileWorldPack(snappedNullTint)).toThrow();
 });

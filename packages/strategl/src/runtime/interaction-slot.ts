@@ -146,7 +146,7 @@ export function prepareInteractionSettings(
   if (raw === undefined) {
     return { initial: {}, reset: {} };
   }
-  const parsed = validateInteractionOptions(raw);
+  const parsed = validateInteractionOptions(raw, false);
   if (isPyramid) {
     check(
       parsed.selection.length === 0 && parsed.hoveredId === null,

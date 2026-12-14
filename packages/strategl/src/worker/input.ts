@@ -13,7 +13,7 @@ import {
 } from '../layout/validation.js';
 import { MAX_VOLUME_EXTENT } from '../render/limits.js';
 import {
-  checkedGraphEnvelope,
+  checkedEnvelope,
   landmarkRule,
   resolveRuleHeight,
   type HeightSpec,
@@ -24,7 +24,7 @@ const sides: readonly Port['side'][] = ['uMin', 'uMax', 'vMin', 'vMax'];
 const EXTRACT_BATCH = 4096;
 const MAX_BATCH_ATTR_KEYS = 2048;
 
-type DeferredAttrs = readonly [record: Attributes, keys: readonly string[]];
+type DeferredAttrs = readonly [record: Attributes, keys: readonly string[] | undefined];
 
 export interface ContainerPortColumns {
   readonly ids: Uint32Array<ArrayBuffer>;
@@ -229,10 +229,10 @@ function extractObjectBatch(
     if (typeof env === 'number' && env > 0 && env <= MAX_VOLUME_EXTENT) {
       envF32 = Math.fround(env);
       if (!(envF32 > 0 && envF32 <= MAX_VOLUME_EXTENT)) {
-        envF32 = checkedGraphEnvelope(env);
+        envF32 = checkedEnvelope(env, 'graph envelope', true);
       }
     } else {
-      envF32 = checkedGraphEnvelope(env);
+      envF32 = checkedEnvelope(env, 'graph envelope', true);
     }
     envelopes[rank] = env;
     if (env > maximum) {
@@ -257,14 +257,19 @@ function extractObjectBatch(
         if (Object.prototype.toString.call(attributes) !== '[object Object]') {
           throw new Error('Invalid attributes record');
         }
-        const keys = Object.keys(attributes);
-        if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
-          deferredAttributes.push([attributes, keys]);
+        if (checkedKeys >= MAX_BATCH_ATTR_KEYS) {
+          deferredAttributes.push([attributes, undefined]);
         } else {
-          checkedKeys += keys.length;
-          for (let k = 0; k < keys.length; k++) {
-            const key = keys[k]!;
-            checkAttribute(key, attributes[key]!);
+          const keys = Object.keys(attributes);
+          if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
+            checkedKeys = MAX_BATCH_ATTR_KEYS;
+            deferredAttributes.push([attributes, keys]);
+          } else {
+            checkedKeys += keys.length;
+            for (let k = 0; k < keys.length; k++) {
+              const key = keys[k]!;
+              checkAttribute(key, attributes[key]!);
+            }
           }
         }
       }
@@ -334,7 +339,7 @@ function extractEdgeBatch(
     }
     const srcId = source.entityId;
     let srcRank: number | undefined;
-    if (srcId === lastSrcId) {
+    if (srcId !== undefined && srcId === lastSrcId) {
       srcRank = lastSrcRank;
     } else {
       srcRank = entityRanks.get(srcId);
@@ -372,14 +377,19 @@ function extractEdgeBatch(
       if (Object.prototype.toString.call(metadata) !== '[object Object]') {
         throw new Error('Invalid metadata record');
       }
-      const keys = Object.keys(metadata);
-      if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
-        deferredMetadata.push([metadata, keys]);
+      if (checkedKeys >= MAX_BATCH_ATTR_KEYS) {
+        deferredMetadata.push([metadata, undefined]);
       } else {
-        checkedKeys += keys.length;
-        for (let k = 0; k < keys.length; k++) {
-          const key = keys[k]!;
-          checkScalar(key, metadata[key]!);
+        const keys = Object.keys(metadata);
+        if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
+          checkedKeys = MAX_BATCH_ATTR_KEYS;
+          deferredMetadata.push([metadata, keys]);
+        } else {
+          checkedKeys += keys.length;
+          for (let k = 0; k < keys.length; k++) {
+            const key = keys[k]!;
+            checkScalar(key, metadata[key]!);
+          }
         }
       }
     }
@@ -543,6 +553,32 @@ export function* extractGraphColumns(
   const rowsWithPorts: number[] = [];
   const deferredAttributes: DeferredAttrs[] = [];
 
+  function* drainDeferred(deferred: DeferredAttrs[], metadata: boolean): Generator<void> {
+    if (deferred.length === 0) {
+      return;
+    }
+    yield;
+    for (let i = 0; i < deferred.length; i++) {
+      const [record, existingKeys] = deferred[i]!;
+      if (existingKeys === undefined && budget.spent()) {
+        yield;
+      }
+      const keys = existingKeys ?? Object.keys(record);
+      for (let k = 0; k < keys.length; k++) {
+        if (budget.spent()) {
+          yield;
+        }
+        const key = keys[k]!;
+        if (metadata) {
+          checkScalar(key, record[key]!);
+        } else {
+          checkAttribute(key, record[key]!);
+        }
+      }
+    }
+    deferred.length = 0;
+  }
+
   for (let start = 0; start < nodeCount; start += EXTRACT_BATCH) {
     if (start > 0) {
       yield;
@@ -568,6 +604,7 @@ export function* extractGraphColumns(
       rowsWithPorts,
       deferredAttributes,
     );
+    yield* drainDeferred(deferredAttributes, false);
   }
   for (let start = 0; start < landmarkCount; start += EXTRACT_BATCH) {
     if (start > 0 || nodeCount > 0) {
@@ -594,16 +631,7 @@ export function* extractGraphColumns(
       rowsWithPorts,
       deferredAttributes,
     );
-  }
-  for (let i = 0; i < deferredAttributes.length; i++) {
-    const [attrs, keys] = deferredAttributes[i]!;
-    for (let k = 0; k < keys.length; k++) {
-      if (budget.spent()) {
-        yield;
-      }
-      const key = keys[k]!;
-      checkAttribute(key, attrs[key]!);
-    }
+    yield* drainDeferred(deferredAttributes, false);
   }
 
   const raisedRanksList: number[] = [];
@@ -662,16 +690,7 @@ export function* extractGraphColumns(
         edgeWeights,
         deferredMetadata,
       );
-    }
-    for (let i = 0; i < deferredMetadata.length; i++) {
-      const [meta, keys] = deferredMetadata[i]!;
-      for (let k = 0; k < keys.length; k++) {
-        if (budget.spent()) {
-          yield;
-        }
-        const key = keys[k]!;
-        checkScalar(key, meta[key]!);
-      }
+      yield* drainDeferred(deferredMetadata, true);
     }
   }
 

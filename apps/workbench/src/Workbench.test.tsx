@@ -117,3 +117,70 @@ it('treats a restarting graph with graph===null as preparing in Assets and Contr
     history.replaceState(null, '', original);
   }
 });
+
+it('keeps Run benchmark focusable while precomputed overview reloads and shows Assets wait state', async () => {
+  const original = location.href;
+  try {
+    history.replaceState(null, '', '?scene=precomputed&drawer=assets');
+    let emitMapState: ((state: 'loading' | 'ready' | 'error' | null) => void) | undefined;
+    openSessionMock.mockImplementation(
+      (
+        _host: HTMLElement,
+        _initial: Settings,
+        _hud: PerfMonitor,
+        onState: (state: RenderBackendState) => void,
+        _onGraph: (state: GraphState | null) => void,
+        onMapState?: (state: 'loading' | 'ready' | 'error' | null) => void,
+      ) => {
+        emitMapState = onMapState;
+        onState('ready');
+        onMapState?.('loading');
+        return {
+          engine: { getStats: () => ({ state: 'ready' }), dispose() {} },
+          canvas: document.createElement('canvas'),
+          surface: document.createElement('div'),
+          specimenSource: null,
+          isGraph: false,
+          revoke() {},
+          apply() {},
+          subscribeFrame: () => () => {},
+          subscribeState: () => () => {},
+          dispose() {},
+        } as unknown as ReturnType<typeof openSession>;
+      },
+    );
+    render(<Workbench />);
+    expect(
+      await screen.findByText('Specimens will appear when the precomputed overview is ready.'),
+    ).toBeTruthy();
+    expect(emitMapState).toBeTypeOf('function');
+
+    const onRun = vi.fn();
+    render(
+      <Controls
+        settings={{ ...defaultSettings, scene: 'precomputed', drawer: 'controls' }}
+        runButton={{ current: null }}
+        backend="ready"
+        available={false}
+        mapLoading={true}
+        isGraph={false}
+        graph={null}
+        onRevoke={() => {}}
+        onReopen={() => {}}
+        onChange={() => {}}
+        onRun={onRun}
+        download={null}
+        status={null}
+      />,
+    );
+    const runBtn = screen.getByRole<HTMLButtonElement>('button', { name: 'Run benchmark' });
+    expect(runBtn.disabled).toBe(false);
+    expect(runBtn.getAttribute('aria-disabled')).toBe('true');
+    runBtn.focus();
+    expect(document.activeElement).toBe(runBtn);
+    fireEvent.click(runBtn);
+    expect(onRun).not.toHaveBeenCalled();
+  } finally {
+    history.replaceState(null, '', original);
+  }
+});

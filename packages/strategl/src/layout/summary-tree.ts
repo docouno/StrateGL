@@ -9,8 +9,9 @@ import {
   MAX_ROWS,
   SLOT_PITCH,
   overlaps,
-  partition,
+  partitionSteps,
 } from './summary-partition.js';
+import { stableSort } from './summary-sort.js';
 import type { SummaryRegion } from './summary.js';
 import { readValidBounds } from './validate-snapshot.js';
 
@@ -78,8 +79,11 @@ function rowBounds(source: SummarySource, rows: SummaryRow[]): Bounds {
     } else {
       maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
       const item = source.nodes[row.rank] ?? source.landmarks[row.rank - source.nodes.length];
-      for (const port of item?.ports ?? []) {
-        maxHeightZ = Math.max(maxHeightZ, port.z);
+      const ports = item?.ports;
+      if (ports) {
+        for (let i = 0; i < ports.length; i++) {
+          maxHeightZ = Math.max(maxHeightZ, ports[i]!.z);
+        }
       }
     }
   }
@@ -133,11 +137,11 @@ function* subdivide(source: SummarySource, owner: Part, rows: SummaryRow[]): Gen
   const { fragments } = source;
   const { children, fragmentIndex } = owner;
   const fragment = fragments[fragmentIndex]!;
-  rows.sort((a, b) => a.v - b.v || a.u - b.u || byId(a.id, b.id));
-  if (!children.length && rows.length <= MAX_ROWS) {
-    yield* checkDisjointSteps(rows, []);
-    owner.rows = rows.map((row) => row.rank);
-    owner.extent = rows.length ? SLOT_PITCH : 0;
+  const sortedRows = yield* stableSort(rows, (a, b) => a.v - b.v || a.u - b.u || byId(a.id, b.id));
+  if (!children.length && sortedRows.length <= MAX_ROWS) {
+    yield* checkDisjointSteps(sortedRows, []);
+    owner.rows = sortedRows.map((row) => row.rank);
+    owner.extent = sortedRows.length ? SLOT_PITCH : 0;
     return;
   }
   const primary = (part: Part) => fragments[part.fragmentIndex]!;
@@ -154,7 +158,7 @@ function* subdivide(source: SummarySource, owner: Part, rows: SummaryRow[]): Gen
       yield;
     }
   }
-  yield* checkDisjointSteps(rows, descendants);
+  yield* checkDisjointSteps(sortedRows, descendants);
 
   function branch(kind: 'group' | 'direct', items: Part[]): Part {
     const result: Part = {
@@ -176,7 +180,7 @@ function* subdivide(source: SummarySource, owner: Part, rows: SummaryRow[]): Gen
   }
   const group = (items: Part[]) => branch('group', items);
   const groupChildren = (items: Part[]) =>
-    partition(
+    partitionSteps(
       fragment,
       items,
       MAX_PRIMARY_CHILDREN,
@@ -185,31 +189,43 @@ function* subdivide(source: SummarySource, owner: Part, rows: SummaryRow[]): Gen
       group,
       keepExact,
     );
-  children.sort((a, b) => {
-    const x = primary(a);
-    const y = primary(b);
-    return x.v - y.v || x.u - y.u || byId(x.logicalContainerId, y.logicalContainerId);
-  });
-  if (children.length > MAX_PRIMARY_CHILDREN) {
-    if (!rows.length) {
-      owner.children = groupChildren(children).children;
+  const sortedChildren =
+    children.length > 1
+      ? yield* stableSort(children, (a, b) => {
+          const x = primary(a);
+          const y = primary(b);
+          return x.v - y.v || x.u - y.u || byId(x.logicalContainerId, y.logicalContainerId);
+        })
+      : children;
+  if (sortedChildren !== children) {
+    owner.children = sortedChildren;
+  }
+  if (sortedChildren.length > MAX_PRIMARY_CHILDREN) {
+    if (!sortedRows.length) {
+      owner.children = (yield* groupChildren(sortedChildren)).children;
     } else {
       // Preserve the shelf and the space to either side of the direct leaf.
       // Its first occupied row and leftmost item have a one-unit inset.
-      const top = rows[0]!.v - 1;
-      const left = rows.reduce((u, row) => Math.min(u, row.u - 1), Infinity);
+      const top = sortedRows[0]!.v - 1;
+      const left = sortedRows.reduce((u, row) => Math.min(u, row.u - 1), Infinity);
       const sides: Part[][] = [[], [], [], []];
-      for (const child of children) {
+      for (const child of sortedChildren) {
         const { u, v } = primary(child);
         sides[v < top ? 0 : v > top ? 3 : u < left ? 1 : 2]!.push(child);
       }
-      owner.children = sides.filter((side) => side.length).map(groupChildren);
+      const grouped: Part[] = [];
+      for (const side of sides) {
+        if (side.length) {
+          grouped.push(yield* groupChildren(side));
+        }
+      }
+      owner.children = grouped;
     }
   }
-  if (rows.length) {
-    const direct = partition(
+  if (sortedRows.length) {
+    const direct = yield* partitionSteps(
       fragment,
-      rows,
+      sortedRows,
       MAX_ROWS,
       (row) => row,
       (items): Part => ({
@@ -227,7 +243,7 @@ function* subdivide(source: SummarySource, owner: Part, rows: SummaryRow[]): Gen
       (items) => branch('direct', items),
       keepExact,
     );
-    if (children.length) {
+    if (sortedChildren.length) {
       owner.children.push(direct);
       // A hand-placed scene can surround an unrelated primary with direct rows.
       for (const a of owner.children) {

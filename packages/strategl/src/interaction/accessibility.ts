@@ -133,7 +133,6 @@ export interface PreparedAccessibilityOptions {
 
 type RuntimeAccessibilityOptions = Omit<AccessibilityOptions, 'controller'> & {
   readonly controller: BaseController;
-  readonly receiver?: object;
 };
 
 export function validateAccessibilityOptions(
@@ -157,13 +156,15 @@ export function validateAccessibilityOptions(
     ...(label !== undefined && { label: label.trim() }),
     ...(describeTarget !== undefined && { describeTarget }),
     ...(formatAnnouncement !== undefined && { formatAnnouncement }),
-    receiver: options,
+    ...((describeTarget !== undefined || formatAnnouncement !== undefined) && {
+      receiver: options,
+    }),
   };
 }
 
-function validateOptions(options: RuntimeAccessibilityOptions) {
+function validateOptions(options: RuntimeAccessibilityOptions, receiver?: object) {
   const fields = validateAccessibilityOptions(options);
-  const { controller, camera, receiver } = options;
+  const { controller, camera } = options;
   check(
     Boolean(controller) &&
       typeof controller.getTarget === 'function' &&
@@ -345,9 +346,10 @@ export function attachRuntimeAccessibility(
   surface: Surface,
   options: RuntimeAccessibilityOptions,
   keys?: SurfaceKeys,
+  explicitReceiver?: object,
 ): AccessibilityHandle {
   const { controller, camera, label, describeTarget, formatAnnouncement, receiver } =
-    validateOptions(options);
+    validateOptions(options, explicitReceiver);
   check(
     surface !== null &&
       typeof surface === 'object' &&

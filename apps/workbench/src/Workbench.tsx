@@ -5,7 +5,7 @@ import { Assets } from './Assets.js';
 import { Controls } from './Controls.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
-import { openSession, type WorkbenchSession } from './session.js';
+import { openSession, type MapState, type WorkbenchSession } from './session.js';
 import { parseSettings, serializeSettings, type Settings } from './settings.js';
 
 function errorMessage(error: unknown) {
@@ -33,7 +33,7 @@ export function Workbench() {
   const [backend, setBackend] = useState<RenderBackendState>('pending');
   const failed = backend === 'failed';
   const [graph, setGraph] = useState<GraphState | null>(null);
-  const [mapReady, setMapReady] = useState(false);
+  const [mapState, setMapState] = useState<MapState>(null);
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
@@ -52,7 +52,7 @@ export function Workbench() {
         return;
       }
       try {
-        owned = openSession(host.current, latest.current, hud, setBackend, setGraph, setMapReady);
+        owned = openSession(host.current, latest.current, hud, setBackend, setGraph, setMapState);
         setSession(owned);
       } catch (failure) {
         hud.state('failed');
@@ -217,12 +217,17 @@ export function Workbench() {
         flushSync(() => {
           setRunning(false);
         });
-        const run = session.engine.getStats().state === 'ready' ? runButton.current : null;
+        const run =
+          session.engine.getStats().state === 'ready' && !runButton.current?.disabled
+            ? runButton.current
+            : null;
         (run ?? controlsButton.current)?.focus({ preventScroll: true });
       }
     }
   }
-  const available = settings.scene !== 'precomputed' || mapReady;
+  const available = settings.scene !== 'precomputed' || mapState === 'ready';
+  const mapLoading =
+    settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
@@ -284,7 +289,15 @@ export function Workbench() {
                   onChange={change}
                   onFocusEntity={focusEntity}
                 />
-              ) : null
+              ) : (
+                <div className="controls-scroll">
+                  <p className="assets-wait">
+                    {mapLoading
+                      ? 'Specimens will appear when the precomputed overview is ready.'
+                      : 'Precomputed overview is unavailable.'}
+                  </p>
+                </div>
+              )
             ) : session.specimenSource && (!session.isGraph || graph?.stage === 'ready') ? (
               <Assets
                 engine={session.engine}
@@ -312,6 +325,7 @@ export function Workbench() {
                 runButton={runButton}
                 backend={backend}
                 available={available}
+                mapLoading={mapLoading}
                 isGraph={session?.isGraph ?? false}
                 graph={graph}
                 onRevoke={() => session?.revoke()}

@@ -11,6 +11,7 @@ export function Controls({
   runButton,
   backend,
   available = true,
+  mapLoading = false,
   isGraph,
   graph,
   onRevoke,
@@ -21,6 +22,7 @@ export function Controls({
   runButton: Ref<HTMLButtonElement>;
   backend: RenderBackendState;
   available?: boolean;
+  mapLoading?: boolean;
   isGraph?: boolean;
   graph: GraphState | null;
   onRevoke: () => void;
@@ -32,7 +34,7 @@ export function Controls({
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
   const failed = backend === 'failed';
   const preparing =
-    (isGraph && !graph) || graph?.stage === 'loading' || graph?.stage === 'overview';
+    mapLoading || (isGraph && !graph) || graph?.stage === 'loading' || graph?.stage === 'overview';
   const canRun =
     backend === 'ready' && available && !preparing && (!graph || graph.stage === 'ready');
   return (

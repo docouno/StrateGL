@@ -17,6 +17,7 @@ import type { CompleteDelivery, GraphDelivery } from './produce.js';
 import {
   copyVersion,
   type GraphInstallation,
+  type GraphSnapshot,
   type GraphSource,
   type GraphState,
   type GraphVersion,
@@ -83,13 +84,22 @@ export class Opening {
       onSnapshot === undefined || typeof onSnapshot === 'function',
       'Invalid snapshot callback',
     );
-    const workerFactory = value.workerFactory ?? this.host.defaultWorkerFactory;
+    const rawFactory = value.workerFactory;
+    check(rawFactory === undefined || typeof rawFactory === 'function', 'Invalid worker factory');
+    const workerFactory = rawFactory
+      ? () => Reflect.apply(rawFactory, value, [])
+      : this.host.defaultWorkerFactory;
+    const boundSnapshot = onSnapshot
+      ? (snapshot: GraphSnapshot) => {
+          Reflect.apply(onSnapshot, value, [snapshot]);
+        }
+      : undefined;
     this.source = {
       input,
       version: this.version,
       ...(signal && { signal }),
       ...(layout === undefined ? {} : { layout: captureLayout(layout) }),
-      ...(onSnapshot === undefined ? {} : { onSnapshot }),
+      ...(boundSnapshot === undefined ? {} : { onSnapshot: boundSnapshot }),
       ...(workerFactory === undefined ? {} : { workerFactory }),
     };
     if (initialSnapshot !== undefined) {

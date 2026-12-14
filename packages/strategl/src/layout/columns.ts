@@ -252,7 +252,7 @@ type ColumnPool<S extends Schema> = {
   slice(start: number, end: number): Columns<S>;
 };
 
-export function createColumnPool<S extends Schema>(
+function createColumnPool<S extends Schema>(
   schema: S,
   totalRows: number,
 ): {

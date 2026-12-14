@@ -478,3 +478,43 @@ it('keeps the hovered peak coarse through handoff without resolving a full conto
     );
   }
 });
+
+it('recovers lazy primary ground state after a WebGL context loss inside ensureGround', () => {
+  const { second } = deliveries();
+  const base = renderer();
+  let lostOnce = false;
+  const backend = {
+    ...base,
+    state: 'ready' as const,
+    contextLost: false,
+    installSceneChunk(id: string, chunk: ChunkData, overlay?: RenderOverlay) {
+      base.installSceneChunk(id, chunk, overlay);
+      if (!lostOnce && id.includes(':p') && id.includes(':g')) {
+        lostOnce = true;
+        backend.contextLost = true;
+      }
+    },
+  };
+  const binding = drain(prepareGraphScene(second, world, 'ctx', undefined, lod, backend));
+  const index = buildTargetIndex(second.snapshot);
+  const rootBounds = second.model.regions[second.model.root]!.bounds;
+  const camera = createViewportCamera({ widthCss: 1280, heightCss: 720, zoom: 8 });
+  camera.flyTo(
+    {
+      centerU: (rootBounds.minU + rootBounds.maxU) / 2,
+      centerV: (rootBounds.minV + rootBounds.maxV) / 2,
+      zoom: 8,
+    },
+    0,
+  );
+  const lodFrame = frame(binding, index, camera, backend, true);
+  const firstView = lodFrame.prepare(0, 0, true);
+  expect(lodFrame.append(firstView, [])).toBeNull();
+  expect(lostOnce).toBe(true);
+
+  backend.contextLost = false;
+  const nextView = lodFrame.prepare(0, 16, true);
+  const count = lodFrame.append(nextView, []);
+  expect(count).not.toBeNull();
+  expect(count!).toBeGreaterThan(0);
+});

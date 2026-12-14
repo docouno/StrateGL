@@ -230,27 +230,20 @@ export function groupRegionRows(
   }
 }
 
-export function* prepareInstances(
+export function prepareInstances(
   rows: PreparedRow[],
   chunk: Chunk,
   fallback: string,
   prefix: string,
-  byId: Map<string, ObjectEntry> | undefined,
+  byId: Map<string, ObjectEntry>,
   register: (id: string, descriptor: RenderChunk) => void,
   regionByRank: Int32Array | undefined,
   order: Uint32Array | undefined,
   ordered: PlanRun[],
-): Generator<void, InstancePage[]> {
+): InstancePage[] {
   const originU = chunk.origin[0]!;
   const originV = chunk.origin[1]!;
   const pages: InstancePage[] = [];
-  function fullCapacity(recipe: AssemblyRender): number {
-    // Only editable scenes need stable offsets across stage changes.
-    if (byId) {
-      return recipe.maxBoxes;
-    }
-    return recipe.height === 0 ? 1 : recipe.boxes.length;
-  }
 
   function install(page: Page, plan: boolean, bounds: Bounds) {
     register(page.id, {
@@ -273,13 +266,9 @@ export function* prepareInstances(
     }
     return i;
   }
-  // Editable scenes install synchronously and keep their original patch pages.
-  const limit = byId ? Infinity : VOLUME_ROWS_PER_BATCH;
-  let remaining = limit;
   for (let start = 0; start < rows.length;) {
     const region = regionByRank?.[rows[start]!.rank] ?? -1;
     let portCount = 0;
-    let pageRows = 0;
     let fullRows = 0;
     let maxHeightZ = 0;
     let end = start;
@@ -290,25 +279,18 @@ export function* prepareInstances(
     ) {
       const row = rows[end]!;
       const count = row.record.ports.length;
-      const capacity = fullCapacity(row.recipe);
-      const cost = capacity + 2; // One coarse row and one plan row.
-      // An indivisible object over either limit owns the entire page.
-      if (end > start && (portCount + count > PORTS_PER_PAGE || pageRows + cost > limit)) {
+      const capacity = row.recipe.maxBoxes;
+      // An indivisible object over the port limit owns the entire page.
+      if (end > start && portCount + count > PORTS_PER_PAGE) {
         break;
       }
       portCount += count;
-      pageRows += cost;
       fullRows += capacity;
       if (regionByRank) {
         maxHeightZ = Math.max(maxHeightZ, row.request.source.heightEnvelope);
       }
       end++;
     }
-    if (start > 0 && pageRows > remaining) {
-      yield;
-      remaining = limit;
-    }
-    remaining -= pageRows;
     // Grid objects are grounded. Ports and unrelated pages sharing this
     // chunk may extend much higher and must not consume depth precision.
     const bounds = regionByRank ? { ...chunk.bounds, minZ: 0, maxHeightZ } : chunk.bounds;
@@ -322,11 +304,11 @@ export function* prepareInstances(
       for (let i = first; i < next; i++) {
         const entry = rows[i]!;
         const { record, request, u, v, z, recipe } = entry;
-        const capacity = fullCapacity(recipe);
+        const capacity = recipe.maxBoxes;
         encode(fullPage, offset, 'full', u, v, z, recipe);
         encode(coarsePage, i - start, 'coarse', u, v, z, recipe);
         encode(planPage, i - first, 'plan', u, v, z, recipe);
-        byId?.set(record.id, {
+        byId.set(record.id, {
           region,
           id: record.id,
           rank: entry.rank,

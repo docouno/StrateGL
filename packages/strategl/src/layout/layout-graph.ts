@@ -25,8 +25,7 @@ import type {
 } from './model.js';
 import { measure, safeInteger, SLOT_PITCH } from './shelves.js';
 import { drain } from './steps.js';
-import { FAR_GRID_SIDE, NEAR_GRID_STEP } from './summary-grid.js';
-import { MAX_ROWS } from './summary-partition.js';
+import { farStepFor, NEAR_GRID_STEP } from './summary-grid.js';
 import { checkPort, ReadBudget, uint32 } from './validation.js';
 import {
   assignSlots,
@@ -89,12 +88,7 @@ export interface PlacementPlan extends LayoutPlanCore {
 const UNIT_BATCH = 8192;
 
 function rootOverviewStep(root: Box, totalEntities: number): number {
-  const columns = Math.ceil(root.spanU / NEAR_GRID_STEP);
-  const rows = Math.ceil(root.spanV / NEAR_GRID_STEP);
-  if (totalEntities <= MAX_ROWS && columns <= FAR_GRID_SIDE && rows <= FAR_GRID_SIDE) {
-    return NEAR_GRID_STEP;
-  }
-  return Math.max(NEAR_GRID_STEP, Math.ceil(Math.max(root.spanU, root.spanV) / FAR_GRID_SIDE));
+  return farStepFor(0, 0, root.spanU, root.spanV, totalEntities).step;
 }
 
 function subCellAxis(delta: number, farStep: number, subCols: number): number {

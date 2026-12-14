@@ -65,6 +65,8 @@ export function prepareSource(scene: ScenePreset, access: number) {
     return {
       kind: 'precomputed' as const,
       source: precomputedScene(),
+      rootId: 'R',
+      peakId: 'n0',
       specimenSource: null,
       options: { lod: { maxInstances: 32_000 } },
     };

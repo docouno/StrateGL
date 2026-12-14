@@ -251,3 +251,39 @@ it('does not revive stale benchmark frames as idle when clearFrame runs while qu
   });
   monitor.detach();
 });
+
+it('clears MAP UNAVAILABLE once pyramid becomes null before clearFrame()', () => {
+  const host = document.createElement('div');
+  const monitor = new PerfMonitor();
+  let pyramid: EngineStats['pyramid'] = { state: 'error', error: new Error('Corrupt map') };
+  const base: EngineStats = {
+    pyramid,
+    backend: 'webgl2',
+    state: 'ready',
+    error: null,
+    gpuRenderer: null,
+    viewMode: 'plan',
+    detail: 'empty',
+    visibleInstances: 0,
+    submittedInstances: 0,
+    detailTransition: null,
+    requiredInstances: null,
+    deferredExpansions: 0,
+    dpr: 1,
+    frameId: 0,
+    frameAtMs: null,
+    frameTimeMs: null,
+    cpuFramePrepMs: null,
+    chunkUploads: 0,
+    previewChunkUploads: 0,
+    attributeUploadBytes: 0,
+    idle: true,
+  };
+  monitor.attach({ getStats: () => ({ ...base, pyramid }) }, host);
+  expect(monitor.snapshot().activity).toBe('unavailable');
+  // Calling clearFrame() after switching away from precomputed (pyramid === null) clears unavailable.
+  pyramid = null;
+  monitor.clearFrame();
+  expect(monitor.snapshot().activity).toBe('ready');
+  monitor.detach();
+});

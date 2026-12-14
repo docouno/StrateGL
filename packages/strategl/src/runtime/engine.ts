@@ -453,6 +453,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     getBackend: () => backend,
     requireBackend: installationBackend,
     getWorld: () => ({ pack: worldPack, world }),
+    getRevision: () => generation,
     getViewMode: () => camera.mode,
     getPrewarmView(bounds) {
       const w = camera.widthCss;
@@ -519,6 +520,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return renderer;
   }
 
+  function backendFailed(): boolean {
+    return backend?.state === 'failed';
+  }
+
   function active(): { backend: OwnedWebGL2Backend; token: number } {
     const renderer = alive();
     check(
@@ -571,7 +576,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       discardPresentation();
       stopFrames();
     }
-    if (graphHost.active && state !== 'ready') {
+    if (state === 'failed' || (graphHost.active && state !== 'ready')) {
       attachment!.canvas.style.visibility = 'hidden';
     }
     if (!published) {
@@ -580,7 +585,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     mutate(() => {
       stateNotification = state;
       if (state === 'failed') {
-        graphHost.onBackendFailed((failed) => releaseScene(failed));
+        graphHost.onBackendFailed((failed) => releaseScene(failed, undefined, null, true));
       }
     });
   }
@@ -605,8 +610,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (stateNotification !== undefined) {
       const state = stateNotification;
       stateNotification = undefined;
-      if (state === 'failed' && !graphHost.active && scene && scene.storage === 'snapshot') {
-        releaseScene(undefined);
+      if (state === 'failed' && !graphHost.active) {
+        if (pyramid !== null || request !== undefined || scene?.storage === 'pyramid') {
+          revoke();
+        } else if (scene) {
+          releaseScene(undefined, undefined, null, true);
+        }
       }
       try {
         deliverState(state);
@@ -664,7 +673,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     readBounds(bounds, next);
     alive();
-    if (token !== lifetime) {
+    if (token !== lifetime || (!scene && !graphHost.active)) {
       return;
     }
     if (camera.mode === 'isometric') {
@@ -790,17 +799,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       Math.min(camera.widthCss, submission.widthPx),
       Math.min(camera.heightCss, submission.heightPx),
     );
-    let next!: RegionView;
-    backend!.batchSceneChunks(() => {
-      next = activeLod.prepare(
-        margin,
-        now,
-        reduce,
-        isReplacement ? undefined : selection,
-        isReplacement ? undefined : regions,
-      );
-    }, true);
-    return next;
+    return activeLod.prepare(
+      margin,
+      now,
+      reduce,
+      isReplacement ? undefined : selection,
+      isReplacement ? undefined : regions,
+    );
   }
 
   function frame(now: number): void {
@@ -1175,71 +1180,133 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
+  function clearSampleStats(): void {
+    sample.detail = 'empty';
+    sample.detailTransition = null;
+    sample.submittedInstances = 0;
+    sample.visibleInstances = 0;
+    sample.requiredInstances = null;
+    sample.deferredExpansions = 0;
+    sample.frameAtMs = null;
+    sample.frameTimeMs = null;
+    sample.cpuFramePrepMs = null;
+    sample.attributeUploadBytes = 0;
+    sample.chunkUploads = 0;
+    sample.previewChunkUploads = 0;
+  }
+
+  function detachSurfaceAndController(): void {
+    unsubscribe?.();
+    unsubscribe = undefined;
+    clearListeners?.();
+    clearListeners = undefined;
+    accessibility?.dispose();
+    accessibility = undefined;
+    input?.dispose();
+    input = undefined;
+    interaction.revoke();
+    controller = null;
+    presentation = undefined;
+  }
+
+  function clearSceneBindings(nextFit: Fit | null): {
+    readonly previous: SceneBinding | null;
+    readonly overlay: ReturnType<typeof createHighlights> | undefined;
+    readonly pending: AbortController | undefined;
+    readonly pose: CameraPose | undefined;
+  } {
+    const pending = request;
+    request = undefined;
+    const previous = scene;
+    scene = null;
+    const overlay = highlights;
+    highlights = undefined;
+    const pose = poseBeforeFit;
+    poseBeforeFit = undefined;
+    shown = false;
+    shownShape = -1;
+    directDetail = 'full';
+    lodFrame = undefined;
+    regions = selection = candidate = undefined;
+    pressed = undefined;
+    fit = nextFit;
+    resizeAnchor = null;
+    chunks.length = drawIds.length = 0;
+    delete submission.views;
+    if (previous?.kind === 'explicit') {
+      borrowed.delete(previous.snapshot);
+    }
+    return { previous, overlay, pending, pose };
+  }
+
+  function assertSnapshotUnchanged(next: SceneSnapshot, revisions: readonly number[]): void {
+    const scratch: ArrayBuffer[] = [];
+    try {
+      readGeometryColumns(next.corridorSpans, 'pathSpan', scratch);
+      readGeometryColumns(next.edgeSpans, 'pathSpan', scratch);
+      check(next.chunks.length === revisions.length, 'Scene changed during preparation');
+      for (let i = 0; i < revisions.length; i++) {
+        const c = next.chunks[i]!;
+        check(
+          c.attributeRevision === revisions[i] &&
+            isAttachedArrayBuffer(typedArrayBuffer(c.origin)) &&
+            readObjectColumns(c.nodes, null) !== false &&
+            readObjectColumns(c.landmarks, null) !== false,
+          'Scene changed during preparation',
+        );
+        scratch.length = 0;
+        readGeometryColumns(c.ground, 'ground', scratch);
+        readGeometryColumns(c.corridors, 'section', scratch);
+        readGeometryColumns(c.edges, 'section', scratch);
+      }
+    } catch {
+      throw new RangeError('Scene changed during preparation');
+    }
+  }
+
   function clearGraph(
     previous: ReturnType<typeof graphHost.takeForExplicitScene>,
     next?: ReturnType<typeof graphHost.takeForExplicitScene>,
     nextFit: Fit | null = null,
+    clearPreviews = !next,
   ): boolean {
-    sample.detail = 'empty';
-    sample.detailTransition = null;
-    sample.submittedInstances = sample.visibleInstances = sample.deferredExpansions = 0;
-    sample.requiredInstances = null;
-    return releaseScene(previous, next, nextFit);
+    clearSampleStats();
+    return releaseScene(previous, next, nextFit, clearPreviews);
   }
 
   function releaseScene(
     previous: ReturnType<typeof graphHost.takeForExplicitScene>,
     next?: ReturnType<typeof graphHost.takeForExplicitScene>,
     nextFit: Fit | null = null,
+    clearPreviews = false,
   ): boolean {
     attachment!.canvas.style.visibility = 'hidden';
     const revision = ++generation;
     graphHost.clearTransient();
-    discardPresentation();
     stopFrames();
     const switchingMode =
       next !== undefined && (pyramid !== null || scene?.storage === 'pyramid' || !controller);
-    let pendingPyramid: AbortController | undefined;
+    const expectedLifetime = switchingMode ? ++lifetime : lifetime;
+    const {
+      previous: former,
+      overlay,
+      pending: pendingPyramid,
+      pose,
+    } = clearSceneBindings(nextFit);
+    previews?.resetCommitted();
     if (switchingMode) {
-      lifetime++;
-      pendingPyramid = request;
-      request = undefined;
       pyramid = null;
       cameraMap = undefined;
-      poseBeforeFit = undefined;
-      unsubscribe?.();
-      unsubscribe = undefined;
-      clearListeners?.();
-      clearListeners = undefined;
-      accessibility?.dispose();
-      accessibility = undefined;
-      input?.dispose();
-      input = undefined;
-      interaction.revoke();
+      detachSurfaceAndController();
       interaction = createInteractionSlot(false);
-      controller = null;
-      presentation = undefined;
     } else {
       input?.reset(true);
+      presentation?.clear(next?.installation ?? null, !previous && !next);
     }
-    camera.panBy(0, 0);
-    fit = nextFit;
-    resizeAnchor = null;
-    lodFrame = undefined;
-    regions = selection = undefined;
-    candidate = undefined;
-    chunks.length = drawIds.length = 0;
-    const former = scene;
-    const overlay = highlights;
-    highlights = undefined;
-    scene = null;
-    if (switchingMode) {
-      bindController(null, resetInteraction);
-      connectSurface(controller!);
-    }
-    presentation?.clear(next?.installation ?? null, !previous && !next);
-    if (former?.kind === 'explicit') {
-      borrowed.delete(former.snapshot);
+    if (pose) {
+      camera.flyTo(pose, 0);
+    } else {
+      camera.panBy(0, 0);
     }
     const renderer = backend;
     mutate(() => {
@@ -1247,6 +1314,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         renderer?.batchSceneChunks(() => {
           graphHost.dropPending();
           overlay?.dispose();
+          if (clearPreviews || switchingMode) {
+            previews?.clear();
+            previews?.resetCommitted();
+          }
           former?.release(renderer);
         });
       } finally {
@@ -1257,7 +1328,28 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
     });
-    return generation === revision && !disposed;
+    if (
+      disposed ||
+      generation !== revision ||
+      lifetime !== expectedLifetime ||
+      (switchingMode && renderer?.state === 'failed')
+    ) {
+      return false;
+    }
+    if (switchingMode) {
+      try {
+        bindController(null, resetInteraction);
+        connectSurface(controller!);
+        presentation!.clear(next?.installation ?? null, false);
+      } catch (error) {
+        detachSurfaceAndController();
+        if (!disposed) {
+          interaction = createInteractionSlot(false);
+        }
+        throw error;
+      }
+    }
+    return generation === revision && lifetime === expectedLifetime && !disposed;
   }
 
   function publishScene(
@@ -1350,6 +1442,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function switchPack(nextWorld: CompiledWorldPack): void {
     const renderer = backend!;
     const previousWorld = world;
+    generation++;
     world = nextWorld;
     worldPack = getWorldPackSnapshot(nextWorld);
     mutate(() => {
@@ -1364,76 +1457,28 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     });
   }
 
-  function resetSessionState(): {
-    readonly previous: SceneBinding | null;
-    readonly pending: AbortController | undefined;
-  } {
-    const pending = request;
-    request = undefined;
-    const previous = scene;
-    scene = null;
-    pyramid = null;
-    interaction.revoke();
-    controller = null;
-    presentation = undefined;
-    shown = false;
-    shownShape = -1;
-    directDetail = 'full';
-    lodFrame = undefined;
-    regions = selection = candidate = undefined;
-    pressed = undefined;
-    fit = resizeAnchor = null;
-    poseBeforeFit = undefined;
-    chunks.length = drawIds.length = 0;
-    delete submission.views;
-    unsubscribe?.();
-    unsubscribe = undefined;
-    clearListeners?.();
-    clearListeners = undefined;
-    accessibility?.dispose();
-    accessibility = undefined;
-    input?.dispose();
-    input = undefined;
-    if (previous?.kind === 'explicit') {
-      borrowed.delete(previous.snapshot);
-    }
-    return { previous, pending };
-  }
-
-  function revoke(next?: CameraMap): number {
+  function revoke(next?: CameraMap, notifyGraphRevoked = false): number {
     const id = ++lifetime;
+    generation++;
     if (!next || next.source !== cameraMap?.source || next.view !== cameraMap.view) {
       cameraMap = undefined;
     }
-    const pose = poseBeforeFit ?? camera;
     const detachedGraph = graphHost.takeForExplicitScene();
     graphHost.clearTransient();
-    const { previous, pending } = resetSessionState();
+    const { previous, overlay, pending, pose } = clearSceneBindings(null);
+    pyramid = null;
+    detachSurfaceAndController();
     // Cover a still-composited canvas before any observer, including abort.
     attachment!.canvas.style.visibility = 'hidden';
-    camera.flyTo(pose, 0);
+    camera.flyTo(pose ?? camera, 0);
     stopFrames();
-    Object.assign(sample, {
-      detail: 'empty',
-      detailTransition: null,
-      submittedInstances: 0,
-      visibleInstances: 0,
-      requiredInstances: null,
-      deferredExpansions: 0,
-      frameAtMs: null,
-      frameTimeMs: null,
-      cpuFramePrepMs: null,
-      attributeUploadBytes: 0,
-      chunkUploads: 0,
-      previewChunkUploads: 0,
-    });
+    clearSampleStats();
     const renderer = backend!;
     mutate(() => {
       try {
         renderer.batchSceneChunks(() => {
           graphHost.dropPending();
-          highlights?.dispose();
-          highlights = undefined;
+          overlay?.dispose();
           previews?.clear();
           previews?.resetCommitted();
           previous?.release(renderer);
@@ -1450,6 +1495,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             interaction = createInteractionSlot(false);
           }
         }
+      }
+      if (notifyGraphRevoked && detachedGraph && !disposed && id === lifetime) {
+        graphHost.emitRevoked(detachedGraph.installation);
       }
     });
     return id;
@@ -1511,27 +1559,42 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     fromMount = false,
   ): void {
     const before = lifetime;
+    const beforeRev = generation;
     const current = scene;
     const currentWorld = world;
     let captured;
     try {
       captured = captureSource(next);
     } catch (error) {
-      if (!disposed && before === lifetime && scene === current && world === currentWorld) {
+      if (
+        !disposed &&
+        before === lifetime &&
+        beforeRev === generation &&
+        scene === current &&
+        world === currentWorld &&
+        backend?.state !== 'failed'
+      ) {
         failSource(error);
       }
       return;
     }
-    if (disposed || before !== lifetime || scene !== current || world !== currentWorld) {
+    if (
+      disposed ||
+      before !== lifetime ||
+      beforeRev !== generation ||
+      scene !== current ||
+      world !== currentWorld ||
+      backendFailed()
+    ) {
       return;
     }
     const token = revoke(captured.ref.version);
-    if (disposed || token !== lifetime || world !== currentWorld) {
+    if (disposed || token !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
     if (nextWorld) {
       switchPack(nextWorld);
-      if (disposed || token !== lifetime || world !== nextWorld) {
+      if (disposed || token !== lifetime || world !== nextWorld || backendFailed()) {
         return;
       }
     }
@@ -1589,11 +1652,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     accessibility = attachRuntimeAccessibility(
       surface,
       {
-        ...accessibilityOptions,
+        ...(accessibilityOptions?.label !== undefined && { label: accessibilityOptions.label }),
+        ...(accessibilityOptions?.describeTarget !== undefined && {
+          describeTarget: accessibilityOptions.describeTarget,
+        }),
+        ...(accessibilityOptions?.formatAnnouncement !== undefined && {
+          formatAnnouncement: accessibilityOptions.formatAnnouncement,
+        }),
         controller: owner,
         camera: presented,
       },
       keys,
+      accessibilityOptions?.receiver,
     );
     input = attachRuntimeInput(
       surface,
@@ -1662,12 +1732,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     disposed = true;
     lifetime++;
+    generation++;
     notifyPyramid = undefined;
     cameraMap = undefined;
     resetInteraction = undefined;
     accessibilityOptions = undefined;
     const previousGraph = graphHost.dispose();
-    const { pending } = resetSessionState();
+    const { overlay, pending } = clearSceneBindings(null);
+    pyramid = null;
+    detachSurfaceAndController();
     loop.dispose();
     frameQueued = false;
     deferredSurfaceFrame = false;
@@ -1676,8 +1749,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     resolution?.removeEventListener('change', watchResolution);
     resolution = undefined;
     previews = undefined;
-    const overlay = highlights;
-    highlights = undefined;
     const attached = attachment;
     attachment = undefined;
     if (attached) {
@@ -1714,10 +1785,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   ): void {
     alive();
     if (next === null) {
-      revoke();
+      revoke(undefined, true);
       return;
     }
+    installationBackend();
     const token = lifetime;
+    const rev = generation;
     const currentWorld = world;
     if (isSource(next)) {
       const current = scene;
@@ -1725,12 +1798,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const budget = sourceBudget(options);
       const nextPack = options?.worldPack;
       const nextWorld = nextPack === undefined ? undefined : compileWorldPack(nextPack);
-      if (!disposed && lifetime === token && scene === current && world === currentWorld) {
+      if (
+        !disposed &&
+        lifetime === token &&
+        generation === rev &&
+        scene === current &&
+        world === currentWorld &&
+        !backendFailed()
+      ) {
         openSource(next, budget, nextWorld, false);
       }
       return;
     }
-    const renderer = installationBackend();
     const snapshotOptions = sceneOptions as SceneOptions | undefined;
     const previousGraph = graphHost.opening;
     const current = previousGraph ? null : scene;
@@ -1751,43 +1830,26 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       snapshotOptions?.containerAccents,
       snapshotOptions?.lod,
     );
-    if (disposed || token !== lifetime) {
+    if (disposed || token !== lifetime || backendFailed()) {
       return;
     }
     generation++;
     if (previousGraph) {
+      check(
+        graphHost.opening === previousGraph && world === currentWorld,
+        'Scene changed during preparation',
+      );
       const detached = graphHost.takeForExplicitScene();
       const revisions = next.chunks.map((chunk) => chunk.attributeRevision);
       if (
-        !clearGraph(detached, undefined, fit?.automatic ? autoFit(null) : null) ||
-        renderer.state === 'failed'
+        !clearGraph(detached, undefined, fit?.automatic ? autoFit(null) : null, false) ||
+        backendFailed()
       ) {
         return;
       }
       try {
         check(!borrowed.has(next), 'Scene is already mounted');
-        const scratch: ArrayBuffer[] = [];
-        try {
-          readGeometryColumns(next.corridorSpans, 'pathSpan', scratch);
-          readGeometryColumns(next.edgeSpans, 'pathSpan', scratch);
-          check(next.chunks.length === revisions.length, 'Scene changed during preparation');
-          for (let i = 0; i < revisions.length; i++) {
-            const c = next.chunks[i]!;
-            check(
-              c.attributeRevision === revisions[i] &&
-                isAttachedArrayBuffer(typedArrayBuffer(c.origin)) &&
-                readObjectColumns(c.nodes, null) !== false &&
-                readObjectColumns(c.landmarks, null) !== false,
-              'Scene changed during preparation',
-            );
-            scratch.length = 0;
-            readGeometryColumns(c.ground, 'ground', scratch);
-            readGeometryColumns(c.corridors, 'section', scratch);
-            readGeometryColumns(c.edges, 'section', scratch);
-          }
-        } catch {
-          throw new RangeError('Scene changed during preparation');
-        }
+        assertSnapshotUnchanged(next, revisions);
         check(scene === null, 'Scene changed during preparation');
         check(!borrowed.has(next), 'Scene is already mounted');
         publishScene(null, prepared, false);
@@ -1803,15 +1865,25 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     if (controller !== null && pyramid === null && current === null) {
+      check(
+        scene === null && !graphHost.active && world === currentWorld,
+        'Scene changed during preparation',
+      );
       publishScene(null, prepared, false);
       return;
     }
-    check(world === currentWorld, 'Scene changed during preparation');
+    check(
+      world === currentWorld && scene === current && !graphHost.active,
+      'Scene changed during preparation',
+    );
+    const revisions = next.chunks.map((chunk) => chunk.attributeRevision);
     const id = revoke();
-    if (disposed || id !== lifetime || world !== currentWorld) {
+    if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
     check(!borrowed.has(next), 'Scene is already mounted');
+    assertSnapshotUnchanged(next, revisions);
+    check(scene === null, 'Scene changed during preparation');
     borrowed.add(next);
     install(prepared);
   }
@@ -1883,15 +1955,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       );
       check(renderer.state !== 'failed', 'Render backend failed');
       const token = lifetime;
+      const rev = generation;
       const current = scene;
       const currentWorld = world;
       const nextWorld = compileWorldPack(pack);
       if (
         disposed ||
         token !== lifetime ||
+        rev !== generation ||
         scene !== current ||
         world !== currentWorld ||
-        graphHost.active
+        graphHost.active ||
+        backendFailed()
       ) {
         return;
       }
@@ -1949,7 +2024,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const { token } = active();
       const { centerU, centerV, zoom } = pose;
       alive();
-      if (token !== lifetime) {
+      if (token !== lifetime || (!scene && !graphHost.active)) {
         return;
       }
       camera.flyTo({ centerU, centerV, zoom }, durationMs);
@@ -1987,7 +2062,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const { token } = active();
       const next = copySpecimenPreviews(views);
       alive();
-      if (token !== lifetime) {
+      if (token !== lifetime || (!scene && !graphHost.active)) {
         return;
       }
       mutate(() => {
@@ -2000,7 +2075,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const { token } = active();
       const next = copyDebugFlags(flags);
       alive();
-      if (token !== lifetime) {
+      if (token !== lifetime || (!scene && !graphHost.active)) {
         return;
       }
       mutate(() => {

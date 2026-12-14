@@ -291,27 +291,25 @@ function sameRows(a: Float32Array | Float64Array, b: ArrayLike<number>): boolean
 export function* groundRanges(
   chunk: Chunk,
   model: SummaryTree | undefined,
-  graphRoot?: number,
 ): Generator<{ region: number; rows: number[] | undefined }> {
   if (!model) {
     yield { region: -1, rows: undefined };
     return;
   }
   for (const [row, fragment] of chunk.ground.fragmentIndex.entries()) {
-    const region = model.regionByFragment[fragment]!;
-    if (region !== graphRoot) {
-      yield { region, rows: [row] };
-    }
+    yield { region: model.regionByFragment[fragment]!, rows: [row] };
   }
 }
 
+export type GroundFrameSource = { root: PackedFragment; chunk: GroundFrame };
+
 export type GroundSource =
   | { snapshot: SceneSnapshot; chunk: Chunk; rows?: readonly number[] | undefined }
-  | { root: PackedFragment; chunk: GroundFrame };
+  | GroundFrameSource;
 
 export interface GroundBuilder {
   (source: GroundSource, includeGuides?: boolean): RenderChunk;
-  guides(source: GroundSource): RenderChunk | null;
+  guides(source: GroundFrameSource): RenderChunk | null;
   readonly hasHairline: boolean;
 }
 
@@ -403,33 +401,18 @@ export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
     };
   };
   /** Build only the hairline guide chunk for a ground tile (used lazily when zoomed in). */
-  prepareGround.guides = (source: GroundSource): RenderChunk | null => {
+  prepareGround.guides = (source: GroundFrameSource): RenderChunk | null => {
     if (!hairline) {
       return null;
     }
-    const { chunk } = source;
-    const count =
-      'root' in source ? 1 : (source.rows?.length ?? source.chunk.ground.fragmentIndex.length);
+    const { root, chunk } = source;
     const guides: number[] = [];
-    for (let j = 0; j < count; j++) {
-      const geometry =
-        'root' in source
-          ? {
-              rect: {
-                minU: source.root.u,
-                minV: source.root.v,
-                maxU: source.root.u + source.root.spanU,
-                maxV: source.root.v + source.root.spanV,
-              },
-              clip: chunk.bounds,
-            }
-          : groundRects(
-              source.snapshot.origin,
-              source.chunk,
-              source.snapshot.fragments[source.chunk.ground.fragmentIndex[source.rows?.[j] ?? j]!]!,
-            );
-      appendGuides(guides, chunk.origin, geometry.rect, geometry.clip);
-    }
+    appendGuides(
+      guides,
+      chunk.origin,
+      { minU: root.u, minV: root.v, maxU: root.u + root.spanU, maxV: root.v + root.spanV },
+      chunk.bounds,
+    );
     if (!guides.length) {
       return null;
     }

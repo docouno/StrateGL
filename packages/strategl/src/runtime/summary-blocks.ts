@@ -184,16 +184,23 @@ function sameSupport(a: SummaryCell, b: SummaryCell): boolean {
   );
 }
 
+/**
+ * A grid axis spans less than 2^36 units, so its 16-way split fits each far
+ * cell in 2^32 units. Avoid batching across a larger gap.
+ */
+function farBatchFor(bounds: Bounds): number {
+  return Math.max(bounds.maxU - bounds.minU, bounds.maxV - bounds.minV) > MAX_VOLUME_EXTENT
+    ? 1
+    : 64;
+}
+
 // Group by support identity, never by the current height or elected peak.
 // A shared tile can occur only on a single path through the pyramid.
 function groupTiles(regions: readonly SummaryRegion[], mutable: boolean): Group[] {
   const matching = new Map<Float64Array, Group[]>();
   const groups: Group[] = [];
   for (const [region, { cells, bounds }] of regions.entries()) {
-    // A grid axis spans less than 2^36 units, so its 16-way split fits
-    // each far cell in 2^32 units. Avoid batching across a larger gap.
-    const farBatch =
-      Math.max(bounds.maxU - bounds.minU, bounds.maxV - bounds.minV) > MAX_VOLUME_EXTENT ? 1 : 64;
+    const farBatch = farBatchFor(bounds);
     const tiles = new Map<string, number[]>();
     for (const [index, cell] of cells.entries()) {
       if (mutable ? cell.far || cell.count : cell.blockCount) {
@@ -392,8 +399,7 @@ export function partitionRegionTiles(region: SummaryRegion): {
   readonly cells: readonly SummaryCell[];
 }[] {
   const { cells, bounds } = region;
-  const farBatch =
-    Math.max(bounds.maxU - bounds.minU, bounds.maxV - bounds.minV) > MAX_VOLUME_EXTENT ? 1 : 64;
+  const farBatch = farBatchFor(bounds);
   // Immutable progressive regions are never patched; coarser 64-unit tiles keep VBO count bounded.
   const side = GRAPH_ROOT_PAGE_SIZE;
   const buckets = new Map<string, SummaryCell[]>();

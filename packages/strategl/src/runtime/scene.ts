@@ -448,18 +448,16 @@ export function prepareScene(
     const resolved = rows?.[chunkIndex] ?? resolveRows(chunk);
     const keys = conflicts?.get(chunkIndex);
     const ordinals = groupRegionRows(resolved, model?.regionByRank, keys);
-    const pages = drain(
-      prepareInstances(
-        ordinals ? Array.from(ordinals, (i) => resolved[i]!) : resolved,
-        chunk,
-        world.atlas.materials[0]!.id,
-        prefix,
-        objectsById,
-        register,
-        model?.regionByRank,
-        ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
-        ordered,
-      ),
+    const pages = prepareInstances(
+      ordinals ? Array.from(ordinals, (i) => resolved[i]!) : resolved,
+      chunk,
+      world.atlas.materials[0]!.id,
+      prefix,
+      objectsById,
+      register,
+      model?.regionByRank,
+      ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
+      ordered,
     );
     const portTops = new Float64Array(
       chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,

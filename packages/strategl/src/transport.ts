@@ -27,8 +27,7 @@ import {
 import { fromWire, type WireDelivery } from './progressive/wire.js';
 import { extractGraphColumns, type GraphColumns } from './worker/input.js';
 import { inputTransfers, PROTOCOL, type Job, type Response } from './worker/protocol.js';
-import { extractHeightSpec, type HeightSpec } from './world/heights.js';
-import { Prisms } from './world/prisms.js';
+import { defaultPrismsHeightSpec, extractHeightSpec, type HeightSpec } from './world/heights.js';
 import type { WorldPack } from './world/types.js';
 
 export interface WorkerRun {
@@ -131,7 +130,10 @@ export function createWorkerTransport(workerFactory?: () => WorkerLike): WorkerT
         if (controller.signal.aborted) {
           return;
         }
-        heightSpec = extractHeightSpec(request.worldPack ?? Prisms);
+        heightSpec =
+          request.worldPack === undefined
+            ? defaultPrismsHeightSpec()
+            : extractHeightSpec(request.worldPack);
       } catch (error) {
         if (!controller.signal.aborted) {
           const reason = errorMessage(error, 'Graph layout failed');

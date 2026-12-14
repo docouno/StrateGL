@@ -59,8 +59,8 @@ it.each([
     const spec = extractHeightSpec(Prisms);
     const result = measure(extractGraphColumns(graph, spec), () => reads);
     expect(result.total).toBe(rows * width);
-    // Batched inline check + ReadBudget deferred loop bounds reads per generator step.
-    expect(result.maximum).toBeLessThanOrEqual(4096);
+    // Batched inline check + per-batch deferred drain keeps reads per step bounded.
+    expect(result.maximum).toBeLessThanOrEqual(2048);
 
     const badGraph: LayoutGraph = {
       ...graph,

@@ -40,17 +40,17 @@ export type SelectionMode = 'replace' | 'toggle' | 'add' | 'remove';
 export type HighlightRole = 'selected' | 'hovered' | 'focused';
 export type InteractionSource = 'pointer' | 'keyboard' | 'programmatic' | 'scene';
 
-interface TargetBounds {
+type TargetBounds = {
   readonly id: string;
   /** Static height envelope for objects, ground at z = 0 for containers. */
   readonly bounds: Bounds;
-}
+};
 
-interface PyramidLocation {
+type PyramidLocation = {
   readonly storage: 'pyramid';
   readonly version: PyramidVersion;
   readonly partId: number;
-}
+};
 
 type ObjectLocation = (
   { readonly kind: 'node' } | { readonly kind: 'landmark'; readonly landmarkKind: string }
@@ -400,7 +400,7 @@ export function createInteractionController(
     'Expected a scene snapshot',
   );
   const { controller } = createInteractionControllerWithLifetime(
-    { interaction: options, snapshot, invalidate: options.invalidate },
+    { interaction: options, snapshot },
     () => true,
   );
   check(controller.snapshot !== null, 'Expected a scene snapshot');
@@ -471,7 +471,7 @@ export interface ValidatedInteractionOptions {
 
 export function validateInteractionOptions(
   options: unknown,
-  invalidateOverride?: unknown,
+  readInvalidate = true,
 ): ValidatedInteractionOptions {
   check(isPlainObject(options), 'Expected interaction controller options');
   const {
@@ -484,7 +484,7 @@ export function validateInteractionOptions(
     hover: ownedHover,
     defaultHover,
   } = options;
-  const invalidate = invalidateOverride !== undefined ? invalidateOverride : options.invalidate;
+  const invalidate = readInvalidate ? options.invalidate : undefined;
   for (const callback of [
     invalidate,
     onHoverChange,
@@ -541,9 +541,13 @@ export function createInteractionControllerWithLifetime(
   presentation: InteractionPresentation;
   clearListeners: () => void;
 } {
-  const parsed = validateInteractionOptions(options, invalidateOverride);
+  const parsed = validateInteractionOptions(options, invalidateOverride === undefined);
+  const invalidate = invalidateOverride !== undefined ? invalidateOverride : parsed.invalidate;
+  check(
+    invalidate === undefined || typeof invalidate === 'function',
+    'Invalid interaction callback',
+  );
   const {
-    invalidate,
     onHoverChange,
     onSelectionChange,
     onBackgroundClick,

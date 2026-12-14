@@ -154,7 +154,7 @@ export function createProbe(worker = false, containers = null) {
     },
     finish() {
       if (!released) {
-        throw new Error('Entered finishLayout before resume');
+        throw new Error('Entered packGraphColumns before resume');
       }
       finished = true;
       record('resumed', true);

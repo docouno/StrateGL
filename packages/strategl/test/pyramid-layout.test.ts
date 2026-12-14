@@ -9,7 +9,11 @@ import {
 } from '../src/layout.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
-import { compileHeightResolver, defaultPrismsHeightResolver } from '../src/world/heights.js';
+import {
+  defaultPrismsHeightSpec,
+  extractHeightSpec,
+  resolveSpecHeight,
+} from '../src/world/heights.js';
 import { Prisms } from '../src/world/prisms.js';
 import { pick } from '../src/interaction/pick.js';
 import { buildSummaries, RUN_STRIDE, type SummaryRegion } from '../src/layout/summary.js';
@@ -395,9 +399,9 @@ it('matches lightweight height resolution identically to compileWorldPack across
       })),
     })),
   };
-  for (const [pack, resolver] of [
-    [Prisms, defaultPrismsHeightResolver()],
-    [customPack, compileHeightResolver(customPack)],
+  for (const [pack, spec] of [
+    [Prisms, defaultPrismsHeightSpec()],
+    [customPack, extractHeightSpec(customPack)],
   ] as const) {
     const compiled = compileWorldPack(pack);
     const samples = [
@@ -451,7 +455,8 @@ it('matches lightweight height resolution identically to compileWorldPack across
           ? 0
           : silhouette.boxes.reduce((top, b) => Math.max(top, b.max[2]), -Infinity);
       expect(
-        resolver.height(
+        resolveSpecHeight(
+          spec,
           sample.source.type === 'landmark' ? sample.source.kind : undefined,
           sample.source.heightEnvelope,
           sample.attributes,

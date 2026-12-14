@@ -160,10 +160,12 @@ export function createPyramidPickView(
   check(part.worldPackId === world.id, 'Pyramid WorldPack mismatch');
   const rows = collectRows(part);
   const silhouettes = rows.objects.map((object) => {
-    const { silhouette } = resolve.call(world, {
-      ...request(object),
-      detail: 'coarse',
-    });
+    const { silhouette } = Reflect.apply(resolve, world, [
+      {
+        ...request(object),
+        detail: 'coarse',
+      },
+    ]);
     const height =
       silhouette.type === 'rectangle'
         ? 0

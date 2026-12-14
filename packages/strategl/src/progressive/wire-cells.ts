@@ -1,4 +1,5 @@
 import { check, isAttachedArrayBuffer, isTypedArray, typedArrayBuffer } from '../guards.js';
+import { drain } from '../layout/steps.js';
 import { RUN_STRIDE, type SummaryCell } from '../layout/summary.js';
 
 export interface CellTable {
@@ -8,15 +9,140 @@ export interface CellTable {
 
 const STRIDE = 18;
 
+/** Single source of truth for SummaryCell scalar invariants across wire decode and live validation. */
+export function validateCellScalars(
+  far: boolean,
+  u: number,
+  v: number,
+  spanU: number,
+  spanV: number,
+  occupiedArea: number,
+  count: number,
+  heightSum: number,
+  maxHeight: number,
+  blockCount: number,
+  blockHeight: number,
+  peakOffset: number,
+  message: string,
+): void {
+  check(
+    Number.isFinite(u) &&
+      u >= 0 &&
+      Number.isFinite(v) &&
+      v >= 0 &&
+      Number.isFinite(spanU) &&
+      spanU > 0 &&
+      Number.isFinite(spanV) &&
+      spanV > 0 &&
+      Number.isFinite(occupiedArea) &&
+      occupiedArea >= 0 &&
+      Number.isSafeInteger(count) &&
+      count >= 0 &&
+      count <= 0xffff_ffff &&
+      Number.isFinite(heightSum) &&
+      heightSum >= 0 &&
+      Number.isFinite(maxHeight) &&
+      maxHeight >= 0 &&
+      Number.isSafeInteger(blockCount) &&
+      blockCount >= 0 &&
+      blockCount <= 0xffff_ffff &&
+      Number.isFinite(blockHeight) &&
+      blockHeight >= 0 &&
+      Number.isSafeInteger(peakOffset) &&
+      (far
+        ? peakOffset === -1
+        : (peakOffset === -1 || (peakOffset >= 0 && peakOffset < count)) &&
+          blockCount === (peakOffset < 0 ? count : count - 1)),
+    message,
+  );
+}
+
+/** Single source of truth for SummaryCell run validation, with optional slot/run visitor callbacks. */
+export function validateCellRuns(
+  far: boolean,
+  u: number,
+  v: number,
+  spanU: number,
+  spanV: number,
+  count: number,
+  blockCount: number,
+  runs: Float64Array,
+  start: number,
+  end: number,
+  rangeMessage: string,
+  valueMessage: string,
+  mismatchMessage: string = valueMessage,
+  onFarRun?: (ru: number, rv: number, rsu: number, rsv: number) => void,
+  onNearSlot?: (slotU: number, rv: number, rsu: number, rsv: number, ordinal: number) => void,
+): void {
+  check(
+    Number.isSafeInteger(end) &&
+      end >= start &&
+      end <= runs.length &&
+      end % RUN_STRIDE === 0 &&
+      (far
+        ? end - start <= 4 * RUN_STRIDE && (blockCount === 0 ? end === start : end > start)
+        : count === 0
+          ? end === start
+          : end > start && end - start <= count * RUN_STRIDE),
+    rangeMessage,
+  );
+  let expanded = 0;
+  for (let r = start; r < end; r += RUN_STRIDE) {
+    const ru = runs[r]!;
+    const rv = runs[r + 1]!;
+    const rsu = runs[r + 2]!;
+    const rsv = runs[r + 3]!;
+    const step = runs[r + 4]!;
+    const copies = runs[r + 5]!;
+    check(
+      Number.isFinite(ru) &&
+        Number.isFinite(rv) &&
+        Number.isFinite(rsu) &&
+        rsu > 0 &&
+        Number.isFinite(rsv) &&
+        rsv > 0 &&
+        Number.isFinite(step) &&
+        step >= 0 &&
+        Number.isSafeInteger(copies) &&
+        copies >= 1 &&
+        (far
+          ? step === 0 &&
+            copies === 1 &&
+            ru >= u &&
+            rv >= v &&
+            ru + rsu <= u + spanU &&
+            rv + rsv <= v + spanV
+          : copies <= count - expanded),
+      valueMessage,
+    );
+    if (far) {
+      onFarRun?.(ru, rv, rsu, rsv);
+    } else if (onNearSlot) {
+      for (let c = 0; c < copies; c++) {
+        onNearSlot(ru + c * step, rv, rsu, rsv, expanded + c);
+      }
+    }
+    expanded += copies;
+  }
+  if (!far) {
+    check(expanded === count, mismatchMessage);
+  }
+}
+
 /** Cloning thousands of tiny buffers dominates the first delivery. Transfer
  * one row table and one contiguous run table. The last column holds the
  * exclusive run end or -(first row + 1) for a shared run view. */
-export function encodeCells(cells: readonly SummaryCell[]): CellTable {
+export function* encodeCellsSteps(cells: readonly SummaryCell[]): Generator<void, CellTable> {
   const values = new Float64Array(cells.length * STRIDE);
   const owners = new Map<Float64Array, number>();
   let length = 0;
   let i = 0;
-  for (const [row, cell] of cells.entries()) {
+  for (let row = 0; row < cells.length; row++) {
+    if (row && !(row & 1023)) {
+      yield;
+    }
+    const cell = cells[row]!;
     const { bounds } = cell;
     const owner = owners.get(cell.runs);
     if (owner === undefined) {
@@ -44,11 +170,21 @@ export function encodeCells(cells: readonly SummaryCell[]): CellTable {
   }
   const runs = new Float64Array(length);
   let start = 0;
+  let copied = 0;
   for (const view of owners.keys()) {
+    if (copied >= 8192) {
+      copied = 0;
+      yield;
+    }
     runs.set(view, start);
     start += view.length;
+    copied += view.length;
   }
   return { values, runs };
+}
+
+export function encodeCells(cells: readonly SummaryCell[]): CellTable {
+  return drain(encodeCellsSteps(cells));
 }
 
 export function* decodeCells({ values, runs }: CellTable): Generator<void, SummaryCell[]> {
@@ -88,14 +224,6 @@ export function* decodeCells({ values, runs }: CellTable): Generator<void, Summa
     const far = farFlag === 1;
     check(
       (farFlag === 0 || farFlag === 1) &&
-        Number.isFinite(u) &&
-        u >= 0 &&
-        Number.isFinite(v) &&
-        v >= 0 &&
-        Number.isFinite(spanU) &&
-        spanU > 0 &&
-        Number.isFinite(spanV) &&
-        spanV > 0 &&
         Number.isFinite(minU) &&
         Number.isFinite(minV) &&
         Number.isFinite(maxU) &&
@@ -103,26 +231,22 @@ export function* decodeCells({ values, runs }: CellTable): Generator<void, Summa
         Number.isFinite(maxHeightZ) &&
         minU <= maxU &&
         minV <= maxV &&
-        maxHeightZ >= 0 &&
-        Number.isFinite(occupiedArea) &&
-        occupiedArea >= 0 &&
-        Number.isSafeInteger(count) &&
-        count >= 0 &&
-        count <= 0xffff_ffff &&
-        Number.isFinite(heightSum) &&
-        heightSum >= 0 &&
-        Number.isFinite(maxHeight) &&
-        maxHeight >= 0 &&
-        Number.isSafeInteger(blockCount) &&
-        blockCount >= 0 &&
-        blockCount <= 0xffff_ffff &&
-        Number.isFinite(blockHeight) &&
-        blockHeight >= 0 &&
-        Number.isSafeInteger(peakOffset) &&
-        (far
-          ? peakOffset === -1
-          : (peakOffset === -1 || (peakOffset >= 0 && peakOffset < count)) &&
-            blockCount === (peakOffset < 0 ? count : count - 1)),
+        maxHeightZ >= 0,
+      'Invalid summary cell values',
+    );
+    validateCellScalars(
+      far,
+      u,
+      v,
+      spanU,
+      spanV,
+      occupiedArea,
+      count,
+      heightSum,
+      maxHeight,
+      blockCount,
+      blockHeight,
+      peakOffset,
       'Invalid summary cell values',
     );
     let view: Float64Array<ArrayBuffer>;
@@ -139,53 +263,23 @@ export function* decodeCells({ values, runs }: CellTable): Generator<void, Summa
         check(values[i + k] === values[offset + k], 'Mismatched summary run support');
       }
       view = cells[owner]!.runs;
+      check(!far || (blockCount === 0) === (view.length === 0), 'Mismatched summary run support');
     } else {
-      check(
-        Number.isSafeInteger(end) &&
-          end >= start &&
-          end <= runs.length &&
-          end % RUN_STRIDE === 0 &&
-          (far
-            ? end - start <= 4 * RUN_STRIDE && (blockCount === 0 ? end === start : end > start)
-            : count === 0
-              ? end === start
-              : end > start && end - start <= count * RUN_STRIDE),
+      validateCellRuns(
+        far,
+        u,
+        v,
+        spanU,
+        spanV,
+        count,
+        blockCount,
+        runs,
+        start,
+        end,
         'Invalid summary run range',
+        'Invalid summary run values',
+        'Mismatched summary run count',
       );
-      let expanded = 0;
-      for (let r = start; r < end; r += RUN_STRIDE) {
-        const ru = runs[r]!;
-        const rv = runs[r + 1]!;
-        const rsu = runs[r + 2]!;
-        const rsv = runs[r + 3]!;
-        const step = runs[r + 4]!;
-        const copies = runs[r + 5]!;
-        check(
-          Number.isFinite(ru) &&
-            Number.isFinite(rv) &&
-            Number.isFinite(rsu) &&
-            rsu > 0 &&
-            Number.isFinite(rsv) &&
-            rsv > 0 &&
-            Number.isFinite(step) &&
-            step >= 0 &&
-            Number.isSafeInteger(copies) &&
-            copies >= 1 &&
-            (far
-              ? step === 0 &&
-                copies === 1 &&
-                ru >= u &&
-                rv >= v &&
-                ru + rsu <= u + spanU &&
-                rv + rsv <= v + spanV
-              : copies <= count - expanded),
-          'Invalid summary run values',
-        );
-        expanded += copies;
-      }
-      if (!far) {
-        check(expanded === count, 'Mismatched summary run count');
-      }
       view = runs.subarray(start, end);
       start = end;
     }

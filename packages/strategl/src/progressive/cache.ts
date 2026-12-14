@@ -12,7 +12,7 @@ import type { GroundColumns, ObjectColumns } from '../layout/columns.js';
 import type { Attributes, LayoutGraph, Port } from '../layout/model.js';
 import type { OverviewIndex } from '../layout/overview-index.js';
 import type { SpatialIndex } from '../layout/spatial-index.js';
-import { isCanonicalWorldPack, snapshotWorldPack } from '../world/heights.js';
+import { snapshotWorldPack } from '../world/compile.js';
 import type { WorldPack } from '../world/types.js';
 import type { CompleteDelivery } from './produce.js';
 import {
@@ -25,7 +25,7 @@ import {
 } from './source.js';
 import { runSteps } from './steps.js';
 import type { CellTable } from './wire-cells.js';
-import { toWire, type WireChunks, type WireComplete } from './wire.js';
+import { toWireCompleteSteps, type WireChunks, type WireComplete } from './wire.js';
 
 const UNKNOWN_FORMAT = 'Unknown graph snapshot format';
 const STALE_VERSION = 'Stale graph snapshot version';
@@ -281,6 +281,64 @@ async function hashPorts(
   }
 }
 
+const FAST_ATTR_LIMIT = 32;
+const fastAttrValues = new Array<unknown>(FAST_ATTR_LIMIT);
+
+/** Synchronous fast path for small flat attribute maps; returns false if async streaming is needed. */
+function hashAttributesFast(hasher: PageHasher, attrs: Attributes): boolean {
+  check(isPlainObject(attrs), 'Invalid graph cache attributes');
+  const keys = Object.keys(attrs);
+  const count = keys.length;
+  if (count === 0) {
+    hasher.byte(8);
+    hasher.u32(0);
+    return true;
+  }
+  if (count > FAST_ATTR_LIMIT) {
+    return false;
+  }
+  if (count > 1) {
+    keys.sort();
+  }
+  try {
+    for (let i = 0; i < count; i++) {
+      const k = keys[i]!;
+      if (k.length > INLINE_STR_LIMIT) {
+        return false;
+      }
+      const v = attrs[k];
+      if (
+        v !== null &&
+        v !== undefined &&
+        typeof v !== 'number' &&
+        typeof v !== 'boolean' &&
+        !(typeof v === 'string' && v.length <= INLINE_STR_LIMIT)
+      ) {
+        return false;
+      }
+      fastAttrValues[i] = v;
+    }
+    hasher.byte(8);
+    hasher.u32(count);
+    for (let i = 0; i < count; i++) {
+      hasher.strSync(keys[i]!);
+      const v = fastAttrValues[i];
+      if (typeof v === 'number') {
+        hasher.f64(v);
+      } else if (typeof v === 'string') {
+        hasher.strSync(v);
+      } else if (typeof v === 'boolean') {
+        hasher.byte(v ? 2 : 3);
+      } else {
+        hasher.byte(v === null ? 0 : 1);
+      }
+    }
+    return true;
+  } finally {
+    fastAttrValues.fill(undefined, 0, count);
+  }
+}
+
 async function hashAttributes(
   hasher: PageHasher,
   attrs: Attributes | undefined,
@@ -340,7 +398,7 @@ async function hashGraphInput(
     check(Object.hasOwn(containers, i), 'Sparse graph cache containers');
     const c = containers[i]!;
     check(hasPlainObject(c), 'Invalid graph cache container');
-    if (c.id.length <= INLINE_STR_LIMIT) {
+    if (typeof c.id === 'string' && c.id.length <= INLINE_STR_LIMIT) {
       hasher.strSync(c.id);
     } else {
       await hasher.str(c.id, signal);
@@ -352,7 +410,11 @@ async function hashGraphInput(
     } else {
       await hasher.str(c.parentId, signal);
     }
-    await hashPorts(hasher, c.ports, signal);
+    if (c.ports === undefined) {
+      hasher.byte(1);
+    } else {
+      await hashPorts(hasher, c.ports, signal);
+    }
     if (hasher.needsFlush()) {
       await hasher.flushPages(signal);
     }
@@ -395,7 +457,7 @@ async function hashGraphInput(
     }
     if (n.attributes === undefined) {
       hasher.byte(1);
-    } else {
+    } else if (!hashAttributesFast(hasher, n.attributes)) {
       await hashAttributes(hasher, n.attributes, signal);
     }
     if (hasher.needsFlush()) {
@@ -445,7 +507,7 @@ async function hashGraphInput(
     }
     if (lm.attributes === undefined) {
       hasher.byte(1);
-    } else {
+    } else if (!hashAttributesFast(hasher, lm.attributes)) {
       await hashAttributes(hasher, lm.attributes, signal);
     }
     if (hasher.needsFlush()) {
@@ -500,7 +562,7 @@ async function hashGraphInput(
     }
     if (e.metadata === undefined) {
       hasher.byte(1);
-    } else {
+    } else if (!hashAttributesFast(hasher, e.metadata)) {
       await hashAttributes(hasher, e.metadata, signal);
     }
     if (hasher.needsFlush()) {
@@ -539,7 +601,7 @@ export async function fingerprint(
   }
   hasher.f64(minFreeSlots);
   hasher.f64(reserveRatio);
-  const canonicalPack = isCanonicalWorldPack(pack) ? pack : snapshotWorldPack(pack);
+  const canonicalPack = snapshotWorldPack(pack);
   await hashGeneric(hasher, canonicalPack, signal);
   await hashGraphInput(hasher, source.input, signal);
   return hasher.finish(signal);
@@ -671,6 +733,10 @@ async function hashWirePayload(
         isArrayObject(r.cells),
       'Invalid graph cache region',
     );
+    check(
+      r.kind === 'primary' || r.kind === 'direct' || r.kind === 'group',
+      'Invalid graph cache region kind',
+    );
     hasher.strSync(r.kind);
     hasher.u32(r.fragmentIndex);
     hasher.f64(r.parent);
@@ -728,6 +794,10 @@ async function hashWirePayload(
         check(isPlainObject(p.address), 'Invalid graph cache peak address');
         hasher.byte(1);
         hasher.u32(p.address.chunk);
+        check(
+          p.address.kind === 'nodes' || p.address.kind === 'landmarks',
+          'Invalid graph cache peak address kind',
+        );
         hasher.strSync(p.address.kind);
         hasher.u32(p.address.row);
       }
@@ -1101,10 +1171,7 @@ export async function saveSnapshot(
     signal.addEventListener('abort', cancel, { once: true });
     function* encode(): Generator<void, WireComplete> {
       yield;
-      const wire = toWire(result);
-      check(wire.phase === 'complete', 'Invalid complete delivery');
-      const cloned = cloneWireBuffers(wire);
-      return yield* cloneWireMetadata(wire, cloned);
+      return yield* toWireCompleteSteps(result, true);
     }
     runSteps(encode(), resolve, reject, signal);
   }).finally(() => signal.removeEventListener('abort', cancel));

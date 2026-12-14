@@ -30,17 +30,17 @@ Each pair gives **ADR shelf / layoutGraph**. Local length adds a third value for
 
 | Graph | Root area | Fill % | Local length | Cross-leaf length | Segments |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Flat 50k | 229918 / 229764 | 23.27 / 23.28 | 248.40 / 127.25 / 312.57 | — | 694410 / 664300 |
-| Flat 100k | 456975 / 458664 | 23.41 / 23.33 | 348.81 / 176.34 / 440.57 | — | 1389018 / 1328986 |
-| Balanced 50k | 393984 / 392704 | 14.06 / 14.10 | 12.05 / 10.86 / 18.66 | 832.53 / 904.27 | 1211588 / 1204752 |
-| Balanced 100k | 654080 / 652800 | 16.38 / 16.42 | 12.98 / 11.17 / 23.29 | 1091.62 / 1184.67 | 2388090 / 2402588 |
+| Flat 50k | 229918 / 229764 | 23.27 / 23.28 | 248.40 / 127.51 / 312.94 | — | 694410 / 663800 |
+| Flat 100k | 456975 / 458664 | 23.41 / 23.33 | 348.81 / 176.49 / 440.46 | — | 1389018 / 1326372 |
+| Balanced 50k | 393984 / 392704 | 14.06 / 14.10 | 12.05 / 10.82 / 18.68 | 832.53 / 904.26 | 1211588 / 1201788 |
+| Balanced 100k | 654080 / 652800 | 16.38 / 16.42 | 12.98 / 11.16 / 23.29 | 1091.62 / 1184.72 | 2388090 / 2397264 |
 | Zipf 50k | 237584 / 240128 | 22.54 / 22.30 | 30.40 / 25.55 / 301.22 | 1043.43 / 1055.39 | 765100 / 864522 |
-| Zipf 100k | 537579 / 544476 | 19.92 / 19.66 | 28.01 / 22.70 / 245.65 | 1279.71 / 1301.14 | 1528382 / 1724420 |
-| Deep 100k | 916965 / 898872 | 11.75 / 11.98 | 14.91 / 12.08 / 36.48 | 1151.41 / 1162.30 | 2353976 / 2437294 |
+| Zipf 100k | 537579 / 544476 | 19.92 / 19.66 | 28.01 / 22.58 / 245.85 | 1279.71 / 1301.59 | 1528382 / 1722456 |
+| Deep 100k | 916965 / 898872 | 11.75 / 11.98 | 14.91 / 12.09 / 36.47 | 1151.41 / 1162.27 | 2353976 / 2437930 |
 
-All three methods completed the audit with **zero invalid routes in 1,650,000 edges each**. Weighted walks follow strong local links before resolving the last slots within each cell. The fixture favors this choice because its strongest links form rings. Mean local lengths fell by 9.9–49.4% versus the shelf control. Different link distributions can change that result.
+All three methods completed the audit with **zero invalid routes in 1,650,000 edges each**. Weighted walks follow strong local links before resolving the last slots within each cell. The fixture favors this choice because its strongest links form rings. Mean local lengths fell by 10.2–49.4% versus the shelf control. Different link distributions can change that result.
 
 Two costs are visible even where the layouts have similar area.
 
 - On balanced 100k, the different site rows change leaf dimensions and the shelf arrangement. A 584 × 1120 root becomes 1088 × 600. Longer trips through the left and upper lanes raise cross-leaf length by 8.5%. Changing the public layout's edge weights to zero shifts that mean by only 0.1%.
-- On Zipf 100k, a cell-local snake breaks more shared rows. The local routes take 829,438 segments versus 633,400 for the shelf control. Both use 894,982 cross-leaf segments. Total segments rise 12.8% even as mean local length falls 19.0%.
+- On Zipf 100k, a cell-local snake breaks more shared rows. The local routes take 827,474 segments versus 633,400 for the shelf control. Both use 894,982 cross-leaf segments. Total segments rise 12.7% even as mean local length falls 19.4%.

@@ -3,7 +3,6 @@ import type { Box } from './graph.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
 import { drain } from './steps.js';
 import {
-  buildFarGrid,
   buildFarGridStatic,
   buildFarGridSteps,
   defaultBetterItem,
@@ -67,6 +66,26 @@ export interface FarSummaryGrid {
 
 export type SummaryGrid = NearSummaryGrid | FarSummaryGrid;
 
+/** Shared near/far step threshold used by grid summaries and unit slot sub-bucketing. */
+export function farStepFor(
+  u: number,
+  v: number,
+  spanU: number,
+  spanV: number,
+  count: number,
+  exact = false,
+): { readonly far: boolean; readonly step: number } {
+  const columns = Math.ceil((u + spanU) / NEAR_GRID_STEP) - Math.floor(u / NEAR_GRID_STEP);
+  const rows = Math.ceil((v + spanV) / NEAR_GRID_STEP) - Math.floor(v / NEAR_GRID_STEP);
+  if (exact || (count <= MAX_ROWS && columns <= FAR_GRID_SIDE && rows <= FAR_GRID_SIDE)) {
+    return { far: false, step: NEAR_GRID_STEP };
+  }
+  return {
+    far: true,
+    step: Math.max(NEAR_GRID_STEP, Math.ceil(Math.max(spanU, spanV) / FAR_GRID_SIDE)),
+  };
+}
+
 export function gridFor(
   fragment: PackedFragment,
   bounds: Bounds,
@@ -77,26 +96,18 @@ export function gridFor(
   const v = bounds.minV - fragment.v;
   const spanU = bounds.maxU - bounds.minU;
   const spanV = bounds.maxV - bounds.minV;
-  const columns = Math.ceil((u + spanU) / NEAR_GRID_STEP) - Math.floor(u / NEAR_GRID_STEP);
-  const rows = Math.ceil((v + spanV) / NEAR_GRID_STEP) - Math.floor(v / NEAR_GRID_STEP);
-  if (exact || (count <= MAX_ROWS && columns <= FAR_GRID_SIDE && rows <= FAR_GRID_SIDE)) {
+  const { far, step } = farStepFor(u, v, spanU, spanV, count, exact);
+  if (!far) {
     return {
       far: false,
       u: 0,
       v: 0,
       spanU: fragment.spanU,
       spanV: fragment.spanV,
-      step: NEAR_GRID_STEP,
+      step,
     };
   }
-  return {
-    far: true,
-    u,
-    v,
-    spanU,
-    spanV,
-    step: Math.max(NEAR_GRID_STEP, Math.ceil(Math.max(spanU, spanV) / FAR_GRID_SIDE)),
-  };
+  return { far: true, u, v, spanU, spanV, step };
 }
 
 /** Repeated cells on a path share one coverage buffer until a grid or membership changes. */
@@ -640,22 +651,6 @@ export function* buildGridSteps(
   return grid.far && peak
     ? yield* buildFarGridSteps(fragment, grid, members, start, end, peak, editable, better)
     : yield* buildNearGridSteps(fragment, members, start, end, peak, shared);
-}
-
-export function buildGrid(
-  fragment: PackedFragment,
-  bounds: Bounds,
-  members: readonly GridMember[],
-  start: number,
-  end: number,
-  peak: SummaryPeak | null,
-  exact: boolean,
-  shared: Map<GridMember, SharedCell>,
-): SummaryGrid {
-  const grid = gridFor(fragment, bounds, end - start, exact);
-  return grid.far && peak
-    ? buildFarGrid(fragment, grid, members, start, end, peak)
-    : drain(buildNearGridSteps(fragment, members, start, end, peak, shared));
 }
 
 export function editGrid(

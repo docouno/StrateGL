@@ -44,6 +44,7 @@ export interface GraphHostOptions {
   readonly getBackend: () => OwnedWebGL2Backend | null;
   readonly requireBackend: () => OwnedWebGL2Backend;
   readonly getWorld: () => { readonly pack: WorldPack; readonly world: CompiledWorldPack };
+  readonly getRevision: () => number;
   readonly getViewMode: () => ViewMode;
   readonly getPrewarmView: (bounds: Bounds) => PrewarmView | undefined;
   readonly getDebug: () => DebugFlags;
@@ -99,6 +100,7 @@ export interface GraphHost {
     },
   ): GraphInstallation;
   revoke(): void;
+  emitRevoked(installation: GraphInstallation): void;
   takeForExplicitScene(): Opening | undefined;
   dropPending(): void;
   clearTransient(): void;
@@ -235,6 +237,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
     install(source, options) {
       host.requireBackend();
       let settings: GraphSettings | undefined;
+      const rev = host.getRevision();
       const { pack, world } = host.getWorld();
       const job = new Opening(source, {
         pack,
@@ -261,10 +264,23 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
         },
         mutate: host.mutate,
       });
+      if (
+        host.isDisposed() ||
+        host.getBackend()?.state === 'failed' ||
+        host.getRevision() !== rev ||
+        host.getWorld().world !== world
+      ) {
+        job.stop();
+        return job.installation;
+      }
       const previous = opening;
       failing = undefined;
       opening = job;
       if (!host.clearGraph(previous, job, true)) {
+        if (opening === job) {
+          opening = undefined;
+          job.stop();
+        }
         return job.installation;
       }
       // Allow mount/setGraph to return before invoking host callbacks or workerFactory.
@@ -293,6 +309,11 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
           }
         }
       });
+    },
+    emitRevoked(installation) {
+      if (!host.isDisposed()) {
+        onGraphState?.({ stage: 'revoked', installation });
+      }
     },
     takeForExplicitScene() {
       const previous = opening;

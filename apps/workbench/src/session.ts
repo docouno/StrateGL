@@ -1,4 +1,4 @@
-import { mount, type GraphState, type RenderBackendState } from 'strategl';
+import { mount, type GraphState, type PyramidState, type RenderBackendState } from 'strategl';
 import { observeFrame, observeScene } from './observations.js';
 import { fitScene, prepareSource, type SpecimenSource } from './scenes.js';
 import type { Settings } from './settings.js';
@@ -8,13 +8,15 @@ function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
 }
 
+export type MapState = PyramidState['state'] | null;
+
 export function openSession(
   host: HTMLElement,
   initial: Settings,
   hud: PerfMonitor,
   onState: (state: RenderBackendState) => void,
   onGraph: (state: GraphState | null) => void,
-  onMapReady?: (ready: boolean) => void,
+  onMapState?: (state: MapState) => void,
 ) {
   let grant = 1;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial.scene, grant);
@@ -64,16 +66,17 @@ export function openSession(
     },
     onPyramidStateChange({ state }) {
       if (active) {
-        onMapReady?.(state === 'ready');
-      }
-      if (active && state !== 'ready') {
-        hud.state(state === 'loading' ? 'loading' : 'unavailable');
+        onMapState?.(state);
+        if (state !== 'ready') {
+          hud.state(state === 'loading' ? 'loading' : 'unavailable');
+        }
       }
     },
     onStateChange(state) {
       if (active) {
         if (state === 'failed') {
           prepared = null;
+          onMapState?.(null);
           // A benchmark replaces the graph with an explicit scene. Only a
           // still mounted graph can report its own terminal failure.
           if (graphStage && graphStage !== 'failed') {
@@ -141,6 +144,7 @@ export function openSession(
       }
       const restoreScene = action === 'restore';
       const changed = applied.scene !== settings.scene;
+      const wasPrecomputed = prepared?.kind === 'precomputed';
       if (changed || action === 'reopen') {
         const next = prepareSource(settings.scene, ++grant);
         // Local presets have independent IDs. Switching sources or graphs already clears interaction.
@@ -154,10 +158,12 @@ export function openSession(
       if (prepared && (changed || restoreScene || action === 'reopen')) {
         graphStage = null;
         onGraph(null);
-        onMapReady?.(false);
+        onMapState?.(prepared.kind === 'precomputed' ? 'loading' : null);
         if (prepared.kind === 'graph') {
-          hud.clearFrame();
           engine.setGraph(prepared.graph, prepared.options);
+          if (active && engine.getStats().state !== 'failed') {
+            hud.clearFrame();
+          }
         } else if (prepared.kind === 'precomputed') {
           engine.setScene(prepared.source, prepared.options);
         } else {
@@ -172,6 +178,9 @@ export function openSession(
           if (!prepared) {
             return;
           }
+          if (wasPrecomputed) {
+            hud.clearFrame();
+          }
           observeScene(settings.scene, prepared);
         }
       }
@@ -184,7 +193,11 @@ export function openSession(
       if (applied.motion !== settings.motion || restoreScene) {
         engine.setReducedMotion(reducedMotion(settings));
       }
-      if (action === 'navigate' && !changed && prepared?.kind === 'graph') {
+      if (
+        action === 'navigate' &&
+        !changed &&
+        (prepared?.kind === 'graph' || prepared?.kind === 'precomputed')
+      ) {
         // A pending first frame still owns its automatic fit. After that,
         // combine the ground footprint and peak envelope without reopening.
         const root = engine.interaction.getTarget(prepared.rootId);

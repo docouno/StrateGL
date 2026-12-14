@@ -1210,19 +1210,41 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
       overrideCalls++;
       throw new Error('use override main');
     };
+    const privateTags = new WeakMap<object, string>();
     class ClassBackedSource {
+      savedTag: string | null = null;
+      factoryTag: string | null = null;
+      constructor() {
+        privateTags.set(this, 'bound-class');
+      }
       get input() {
         return input;
       }
       get version() {
         return version;
       }
+      workerFactory() {
+        const tag = privateTags.get(this);
+        if (!tag) {
+          throw new Error('Lost this binding in workerFactory');
+        }
+        this.factoryTag = tag;
+        return defaultFactory();
+      }
+      onSnapshot() {
+        const tag = privateTags.get(this);
+        if (!tag) {
+          throw new Error('Lost this binding in onSnapshot');
+        }
+        this.savedTag = tag;
+      }
     }
+    const classSource = new ClassBackedSource();
     const events: { stage: string; matchesCurrent: boolean; sameAsReturned?: boolean }[] = [];
     let currentReturned: unknown;
     const engine = lab.mount({
       workerFactory: defaultFactory,
-      graph: new ClassBackedSource(),
+      graph: classSource,
       lod: { maxInstances: 1000 },
       onGraphState(state) {
         events.push({
@@ -1238,7 +1260,7 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
     const mountInstall = engine.interaction.installation;
     await new Promise<void>((resolve) => {
       const check = () => {
-        if (events.some((e) => e.stage === 'ready')) {
+        if (events.some((e) => e.stage === 'ready') && classSource.savedTag !== null) {
           resolve();
         } else {
           setTimeout(check, 10);
@@ -1247,6 +1269,8 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
       check();
     });
     const defaultCallsAfterMount = defaultCalls;
+    const classFactoryTag = classSource.factoryTag;
+    const classSavedTag = classSource.savedTag;
 
     events.length = 0;
     const overrideToken = engine.setGraph(
@@ -1279,6 +1303,8 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
     return {
       hasMountInstall: mountInstall !== null,
       defaultCallsAfterMount,
+      classFactoryTag,
+      classSavedTag,
       overrideInstallMatches,
       defaultCallsAfterOverride,
       overrideCallsAfterOverride,
@@ -1289,6 +1315,8 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
   expect(result).toEqual({
     hasMountInstall: true,
     defaultCallsAfterMount: 1,
+    classFactoryTag: 'bound-class',
+    classSavedTag: 'bound-class',
     overrideInstallMatches: true,
     defaultCallsAfterOverride: 1,
     overrideCallsAfterOverride: 1,
@@ -1390,4 +1418,67 @@ test('hashes compiled WorldPack snapshot independently of post-mount host mutati
     return restoredExec;
   });
   expect(execution).toBe('snapshot');
+});
+
+test('handles reentrant setScene(null) from worker.terminate() without throwing or leaking borrowed snapshots', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  const result = await handle.evaluate(({ engine, hooks }) => {
+    const { layout } = window.runtimeLab;
+    const replacement = layout.packScene(
+      layout.layoutGraph({
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [{ id: 'n0', containerId: 'root' }],
+        landmarks: [],
+        edges: [],
+      }).scene,
+    );
+    const events: string[] = [];
+    hooks.onTerminate = () => {
+      events.push('terminate');
+      engine.setScene(null);
+    };
+    engine.setScene(replacement);
+    // Replacement was aborted by reentrant setScene(null); mounting it again must succeed (not leaked in borrowed).
+    engine.setScene(replacement);
+    const mountedId = engine.interaction.getTarget('n0')?.id ?? null;
+    engine.dispose();
+    return { events, mountedId };
+  });
+  expect(result).toEqual({ events: ['terminate'], mountedId: 'n0' });
+});
+
+test('emits revoked when setScene(null) clears an active progressive graph', async ({ page }) => {
+  await runtimePage(page);
+  const stages = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const stages: string[] = [];
+    const engine = lab.mount({
+      workerFactory: () => {
+        throw new Error('main');
+      },
+      graph: {
+        input: {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'n0', containerId: 'root' }],
+          landmarks: [],
+          edges: [],
+        },
+        version: { source: 's', view: 'v', data: '1', access: 'a', layout: 'l' },
+      },
+      lod: { maxInstances: 1000 },
+      onGraphState(event) {
+        stages.push(event.stage);
+      },
+    });
+    await new Promise<void>((resolve) => {
+      const check = () => (stages.includes('ready') ? resolve() : setTimeout(check, 10));
+      check();
+    });
+    engine.setScene(null);
+    engine.dispose();
+    return stages;
+  });
+  expect(stages).toContain('revoked');
 });

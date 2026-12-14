@@ -103,7 +103,7 @@ export function overviewViews(buffer: ArrayBuffer, offset: number, count: number
 
 const noScratch = /* @__PURE__ */ new Uint32Array(0);
 
-export function* fillOverviewIndexSteps(
+function* fillOverviewIndexSteps(
   index: OverviewIndex,
   regions: readonly Region[],
   objects: readonly PyramidObject[],

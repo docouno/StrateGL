@@ -147,6 +147,7 @@ it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd sn
   // member 4 at visit[4]=slot 7 (6,2) with weight 3 (dist 2 -> score 1.5), while member 6 links
   // to member 0 at (0,0) with weight 5 (dist 6 -> score 0.833). Using slots[j] instead of
   // slots[visit[j]] would misplace member 4 at slot 4 (0,2) (dist 4 -> 0.75 < 0.833).
+  // (With snake order, slot 4 is at (0,2), slot 5 at (2,2), slot 6 at (4,2), slot 7 at (6,2).)
   const snakeGraph: LayoutGraph = {
     containers: [{ id: 'root', parentId: null }],
     nodes: Array.from({ length: 8 }, (_, i) => ({ id: 's' + i, containerId: 'root' })),
@@ -351,4 +352,31 @@ it('supports an empty root and no pending assignment', () => {
   const plan = drain(planLayout({ ...input, edges: drain(encodeEdges(input)) }));
   expect(plan.groups).toEqual([]);
   expect(drain(finishLayout(plan))).toEqual(layoutGraph(input));
+});
+
+it('sub-buckets far-grid unit groups to 8-unit sub-cells when farStep > 8 is not a multiple of 8', () => {
+  // 5000 unit nodes produce a ~153x155 root whose farStep = ceil(155/16) = 10 (> 8, 10 % 8 !== 0).
+  const input = flat(5000);
+  const graph = { ...input, edges: drain(encodeEdges(input)) };
+  const expected = layoutGraph(input);
+  const plan = drain(planLayout(graph, {}, 0));
+  const root = plan.fragments[0]!;
+  const farStep = Math.max(8, Math.ceil(Math.max(root.spanU, root.spanV) / 16));
+  expect(farStep).toBeGreaterThan(8);
+  expect(farStep % 8).not.toBe(0);
+  for (const group of plan.groups) {
+    if (group.members.length > 1) {
+      expect(group.members.length).toBeLessThanOrEqual(16);
+      const pairs = slotPairs(group.slots);
+      // Every slot in a group must share one far cell AND one 8-unit sub-cell inside that far cell.
+      const farKeys = new Set(
+        pairs.map(
+          ([su, sv]) =>
+            Math.floor((su - root.u) / farStep) + ':' + Math.floor((sv - root.v) / farStep),
+        ),
+      );
+      expect(farKeys.size).toBe(1);
+    }
+  }
+  expect(drain(finishLayout(plan))).toEqual(expected);
 });

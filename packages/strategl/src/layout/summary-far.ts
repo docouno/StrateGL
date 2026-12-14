@@ -1,7 +1,6 @@
 import type { Box } from './graph.js';
 import { SPATIAL_NODE_SIZE as FANOUT } from './packed-tree.js';
 import type { PackedFragment } from './snapshot.js';
-import { drain } from './steps.js';
 import type { CellEdit, GridMember, SummaryCell, SummaryItem } from './summary-grid.js';
 
 export type ItemPeakComparator = (candidate: SummaryItem, current: SummaryItem) => boolean;
@@ -349,18 +348,6 @@ export function* buildFarGridSteps(
     );
   }
   return finalizeBuckets(fragment, slots, peak, editable, better);
-}
-
-/** Editable local model retains source members and reductions for incremental path copies. */
-export function buildFarGrid(
-  fragment: PackedFragment,
-  grid: Box & { step: number },
-  members: readonly GridMember[],
-  start: number,
-  end: number,
-  peak: SummaryItem,
-): { cells: SummaryCell[]; buckets: FarBucket[] } {
-  return drain(buildFarGridSteps(fragment, grid, members, start, end, peak, true));
 }
 
 export function editFarGrid(

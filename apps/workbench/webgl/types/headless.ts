@@ -246,3 +246,23 @@ export function cachedParts(value: GraphSnapshot) {
   void value.result;
   return [value.format, value.version] as const;
 }
+
+// Exported return-type probes catch TS4058 when unexported interfaces leak through public types.
+export function pickSnapshotProbe(query: Parameters<typeof pick>[0]) {
+  return pick(query);
+}
+export function pickDirectProbe() {
+  return pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
+}
+export function pickPyramidProbe() {
+  return pick({ part, camera: cameraView, world, xCss: 0, yCss: 0 });
+}
+export function targetProbe(id: string) {
+  return controller.getTarget(id);
+}
+export function highlightsProbe() {
+  return controller.getHighlights();
+}
+export function runtimeTargetProbe(id: string) {
+  return runtime.interaction.getTarget(id);
+}

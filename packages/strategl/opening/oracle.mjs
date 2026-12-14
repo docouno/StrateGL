@@ -111,6 +111,7 @@ export function reference({ scene }, world) {
       const h = Math.min(step, root.spanV - v);
       const heights = rows.map((row) => row.height).sort((a, b) => a - b);
       const total = heights.reduce((a, b) => a + b, 0);
+      const maxHeight = heights.length ? heights.at(-1) : 0;
       sum += total;
       // Placements are in source order. Record the ranks before sorting by slot.
       membership.push([u, v, rows.map((row) => row.rank)]);
@@ -158,6 +159,7 @@ export function reference({ scene }, world) {
         }
         supports += slots.length;
         return [
+          true,
           u,
           v,
           w,
@@ -167,6 +169,7 @@ export function reference({ scene }, world) {
           rows.length,
           approx(total),
           approx(rows.length ? total / rows.length : 0),
+          maxHeight,
           residualIntersections.length,
           approx(blockHeight),
           -1,
@@ -189,6 +192,7 @@ export function reference({ scene }, world) {
       rows.sort((a, b) => a.y - b.y || a.x - b.x);
       supports += rows.length;
       return [
+        false,
         u,
         v,
         w,
@@ -198,6 +202,7 @@ export function reference({ scene }, world) {
         rows.length,
         total,
         rows.length ? total / rows.length : 0,
+        maxHeight,
         residual.length,
         residual.length ? residual.reduce((a, b) => a + b, 0) / residual.length : 0,
         rows.findIndex((row) => row.rank === winner.rank),

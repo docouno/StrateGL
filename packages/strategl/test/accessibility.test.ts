@@ -1,11 +1,13 @@
 import { expect, it, vi } from 'vitest';
 import {
+  attachAccessibility,
   attachRuntimeAccessibility,
   type FocusAnnouncementEvent,
   type FocusTargetInfo,
 } from '../src/interaction/accessibility.js';
 import {
   createInteractionControllerWithLifetime,
+  type InteractionController,
   type InteractionControllerOptions,
 } from '../src/interaction/controller.js';
 import { packScene } from '../src/layout/pack.js';
@@ -204,11 +206,21 @@ it('reads inherited accessibility options once and preserves the formatter recei
   for (const key of ['describeTarget', 'formatAnnouncement'] as const) {
     Object.defineProperty(Reflect.get(Labels.prototype, key), 'call', { get: indirect });
   }
-  const handle = attachRuntimeAccessibility(surface, {
-    ...prepareAccessibilitySettings(new Labels()),
-    controller,
-    camera,
-  });
+  const prepared = prepareAccessibilitySettings(new Labels());
+  const handle = attachRuntimeAccessibility(
+    surface,
+    {
+      ...(prepared.label !== undefined && { label: prepared.label }),
+      ...(prepared.describeTarget !== undefined && { describeTarget: prepared.describeTarget }),
+      ...(prepared.formatAnnouncement !== undefined && {
+        formatAnnouncement: prepared.formatAnnouncement,
+      }),
+      controller,
+      camera,
+    },
+    undefined,
+    prepared.receiver,
+  );
   element.key('End');
   element.key('Enter');
   const [tree, first, second] = element.children[0]!.children;
@@ -221,5 +233,32 @@ it('reads inherited accessibility options once and preserves the formatter recei
       ?.getAttribute('aria-label'),
   ).toBe('Item b');
   expect([first!.textContent, second!.textContent]).toContain('Item select');
+  handle.dispose();
+});
+
+it('ignores unrelated receiver properties on public attachAccessibility options', () => {
+  const { controller, element, surface } = fixture();
+  class PublicLabels {
+    #prefix = 'Own';
+    readonly receiver = { unrelated: true };
+    readonly controller = controller as unknown as InteractionController;
+    readonly camera = camera;
+    describeTarget(target: FocusTargetInfo) {
+      return this.#prefix + ' ' + target.id;
+    }
+    formatAnnouncement(event: FocusAnnouncementEvent) {
+      return this.#prefix + ' ' + event.type;
+    }
+  }
+  const handle = attachAccessibility(surface, new PublicLabels());
+  element.key('End');
+  element.key('Enter');
+  const [tree, first, second] = element.children[0]!.children;
+  expect(
+    tree!.children
+      .find((item) => item.id === surface.getAttribute('aria-activedescendant'))
+      ?.getAttribute('aria-label'),
+  ).toBe('Own b');
+  expect([first!.textContent, second!.textContent]).toContain('Own select');
   handle.dispose();
 });

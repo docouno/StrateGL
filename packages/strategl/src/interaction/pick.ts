@@ -74,12 +74,12 @@ import type {
 
 export type PickFace = 'top' | 'uMax' | 'vMax';
 
-interface ObjectHit {
+type ObjectHit = {
   readonly id: string;
   readonly containerId: string;
   /** Present for 3D box hits in isometric mode. */
   readonly face?: PickFace;
-}
+};
 
 type Hit<Address> =
   | { readonly kind: 'container'; readonly id: string }
@@ -105,12 +105,12 @@ export type PickResult = (SnapshotHit | PyramidHit) & {
   readonly worldPoint: Readonly<WorldPoint>;
 };
 
-interface SnapshotQuery {
+type SnapshotQuery = {
   readonly snapshot: SceneSnapshot;
   readonly index: SpatialIndex;
   readonly detail?: AssemblyDetail;
   readonly part?: never;
-}
+};
 
 export type PickQuery = {
   readonly camera: CameraView;

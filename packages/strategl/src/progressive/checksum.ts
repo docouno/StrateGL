@@ -1,7 +1,7 @@
 /** Detect accidental changes between the planned slots and the decoded runs.
  * Mix both words of each safe integer, since a local offset can exceed 32 bits.
  * Only the set of members is fixed within a cell, so sort a cell-sized scratch
- * list independently of the physical order of its occupied slots. */
+ * buffer independently of the physical order of its occupied slots. */
 export function coverageChecksum(
   members: Uint32Array,
   width: number,
@@ -16,7 +16,7 @@ export function coverageChecksum(
   add(width);
   add(depth);
   add(extent);
-  const ranks: number[] = [];
+  let ranks = new Uint32Array(256);
   return {
     slot(u: number, v: number, spanU: number, spanV: number): void {
       add(u);
@@ -27,13 +27,16 @@ export function coverageChecksum(
     cell(start: number, count: number, peakOffset: number): void {
       add(count);
       add(peakOffset + 1);
-      ranks.length = count;
-      for (let i = 0; i < count; i++) {
-        ranks[i] = members[start + i]!;
+      if (count > ranks.length) {
+        let cap = ranks.length;
+        while (cap < count) {
+          cap *= 2;
+        }
+        ranks = new Uint32Array(cap);
       }
       if (count <= 24) {
-        for (let i = 1; i < count; i++) {
-          const v = ranks[i]!;
+        for (let i = 0; i < count; i++) {
+          const v = members[start + i]!;
           let j = i - 1;
           while (j >= 0 && ranks[j]! > v) {
             ranks[j + 1] = ranks[j]!;
@@ -42,7 +45,8 @@ export function coverageChecksum(
           ranks[j + 1] = v;
         }
       } else {
-        ranks.sort((a, b) => a - b);
+        ranks.set(members.subarray(start, start + count), 0);
+        ranks.subarray(0, count).sort();
       }
       for (let i = 0; i < count; i++) {
         add(ranks[i]!);

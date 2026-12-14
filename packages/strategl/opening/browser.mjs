@@ -15,6 +15,7 @@ function unpack(cell) {
     }
   }
   return [
+    cell.far,
     cell.u,
     cell.v,
     cell.spanU,
@@ -24,6 +25,7 @@ function unpack(cell) {
     cell.count,
     approx(cell.heightSum),
     approx(cell.meanHeight),
+    cell.maxHeight,
     cell.blockCount,
     approx(cell.blockHeight),
     cell.peakOffset,

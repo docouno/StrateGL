@@ -273,8 +273,6 @@ function* prepareFarOverviewCells(
         height,
       };
     }
-    const cx = su + w / 2;
-    const cy = sv + h / 2;
     for (let y = Math.floor((sv - v) / step); y * step < endV - v; y++) {
       for (let x = Math.floor((su - u) / step); x * step < endU - u; x++) {
         const b = bucketAt(x, y);
@@ -284,7 +282,10 @@ function* prepareFarOverviewCells(
         if (env > b.maxHeightZ) {
           b.maxHeightZ = env;
         }
-        const center = cx >= b.u && cx < b.u + b.spanU && cy >= b.v && cy < b.v + b.spanV;
+        // Subtract the bucket origin before adding a half-span to retain sub-unit precision at |origin| >= 2^52.
+        const rx = su - b.u + w / 2;
+        const ry = sv - b.v + h / 2;
+        const center = rx >= 0 && rx < b.spanU && ry >= 0 && ry < b.spanV;
         if (center) {
           b.count++;
           b.heightSum += height;
@@ -338,11 +339,17 @@ function* prepareFarOverviewCells(
   const cells: SummaryCell[] = [];
   let at = 0;
   let heightSum = 0;
+  let work = 0;
   for (let i = 0; i < buckets.length; i++) {
     const b = buckets[i];
     if (!b) {
       continue;
     }
+    if (work >= 8192) {
+      work = 0;
+      yield;
+    }
+    work += 1 + b.count;
     const cellStart = at;
     for (let m = 0; m < b.members.length; m++) {
       members[at++] = b.members[m]!;

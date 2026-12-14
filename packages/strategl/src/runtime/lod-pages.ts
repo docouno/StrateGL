@@ -355,10 +355,6 @@ export function createLodFrame(
           widePerimeter: 0,
         };
       }
-      if (price) {
-        price.built = true;
-        price.pass = -1;
-      }
     }
     if (!price) {
       const built = !lazy || lazy.isGroundBuilt(part);
@@ -374,6 +370,10 @@ export function createLodFrame(
         widePerimeter: 0,
       };
       fields[part] = price;
+    } else if (!price.built && (!lazy || lazy.isGroundBuilt(part))) {
+      price.built = true;
+      price.pass = -1;
+      price.query = indexPages(ground[part]!);
     }
     if (price.pass !== pass) {
       price.pass = pass;
@@ -798,6 +798,9 @@ export function createLodFrame(
       }
       let count = total(main) + (double ? total(lines) : 0);
       let secondary = double ? total(other) : 0;
+      if (!ready()) {
+        return null;
+      }
       check(
         count === activeCost && count <= budget && (!double || secondary <= otherCost),
         'Inconsistent mandatory instance count',
