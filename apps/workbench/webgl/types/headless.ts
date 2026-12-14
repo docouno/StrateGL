@@ -47,6 +47,10 @@ import type { buildSpatialIndex as LeakedBuildSpatialIndex } from 'strategl';
 import type { layoutGraph as LeakedGraphFunction } from 'strategl';
 // @ts-expect-error Edge routing runtime functions must not leak into the root entry point.
 import type { createEdgeRouter as LeakedEdgeRouterFunction } from 'strategl';
+// @ts-expect-error Internal snapshot schema version constant must not leak into public types.
+import type { SNAPSHOT_VERSION as LeakedRootSnapshotVersion } from 'strategl';
+// @ts-expect-error Internal snapshot schema version constant must not leak into layout types.
+import type { SNAPSHOT_VERSION as LeakedLayoutSnapshotVersion } from 'strategl/layout';
 import {
   buildSpatialIndex,
   createEdgeRouter,
@@ -60,6 +64,8 @@ import {
 
 declare const leakedGraph: LeakedGraphFunction;
 declare const leakedRouter: LeakedEdgeRouterFunction;
+declare const leakedRootVersion: LeakedRootSnapshotVersion;
+declare const leakedLayoutVersion: LeakedLayoutSnapshotVersion;
 declare const input: LayoutGraph;
 declare const options: LayoutOptions;
 const layout: GraphLayout = layoutGraph(input, options);
@@ -71,6 +77,8 @@ const layoutRouteResult: LayoutEdgeRouteResult = routeResult;
 void [
   leakedGraph,
   leakedRouter,
+  leakedRootVersion,
+  leakedLayoutVersion,
   leaves,
   layoutRouteResult,
   packScene(layout),

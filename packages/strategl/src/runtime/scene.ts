@@ -1,5 +1,6 @@
-import { check, isPlainObject, typedArrayLength } from '../guards.js';
+import { assertBuffersAttached, check, isPlainObject, typedArrayLength } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
+import { buildTargetIndexFromValidated, type TargetIndex } from '../interaction/target-index.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { openSnapshot, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -53,23 +54,26 @@ import {
 const SHOW_VOLUME = 1;
 const SHOW_DECOR = 2;
 
-function sceneBounds(snapshot: SceneSnapshot): Bounds | null {
+function sceneBounds(chunkBounds: Float64Array, chunkCount: number): Bounds | null {
+  if (chunkCount === 0) {
+    return null;
+  }
   let minU = Infinity;
   let minV = Infinity;
   let minZ = Infinity;
   let maxU = -Infinity;
   let maxV = -Infinity;
   let maxHeightZ = -Infinity;
-  for (let i = 0; i < snapshot.chunks.length; i++) {
-    const { bounds } = snapshot.chunks[i]!;
-    minU = Math.min(minU, bounds.minU);
-    minV = Math.min(minV, bounds.minV);
-    minZ = Math.min(minZ, bounds.minZ);
-    maxU = Math.max(maxU, bounds.maxU);
-    maxV = Math.max(maxV, bounds.maxV);
-    maxHeightZ = Math.max(maxHeightZ, bounds.maxHeightZ);
+  for (let i = 0; i < chunkCount; i++) {
+    const o = i * 6;
+    minU = Math.min(minU, chunkBounds[o]!);
+    minV = Math.min(minV, chunkBounds[o + 1]!);
+    minZ = Math.min(minZ, chunkBounds[o + 2]!);
+    maxU = Math.max(maxU, chunkBounds[o + 3]!);
+    maxV = Math.max(maxV, chunkBounds[o + 4]!);
+    maxHeightZ = Math.max(maxHeightZ, chunkBounds[o + 5]!);
   }
-  return snapshot.chunks.length ? { minU, minV, minZ, maxU, maxV, maxHeightZ } : null;
+  return { minU, minV, minZ, maxU, maxV, maxHeightZ };
 }
 
 export function chooseDetail(
@@ -92,6 +96,7 @@ interface ScenePatch {
 
 export interface SceneBinding {
   readonly routing: RouteIndex | undefined;
+  readonly targetIndex: TargetIndex | undefined;
   readonly snapshot: SceneSnapshot;
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
@@ -107,6 +112,7 @@ export interface SceneBinding {
     key: string,
     value: Scalar,
     press?: PressGeometry,
+    isCurrent?: () => boolean,
   ): ScenePatch;
   countVisible(camera: CameraView, chunks: readonly number[], marginCss: number): number;
   append(
@@ -117,11 +123,61 @@ export interface SceneBinding {
   ): number;
 }
 
+const EMPTY_ACCENTS: ReadonlyMap<string, string> = new Map();
+
+export interface ParsedSceneOptions {
+  readonly accents: ReadonlyMap<string, string>;
+  readonly budget: number | undefined;
+  readonly routing: boolean;
+}
+
+export function readSceneOptions(rawOptions: unknown): ParsedSceneOptions {
+  check(isPlainObject(rawOptions), 'Invalid scene options');
+  const containerAccents = rawOptions.containerAccents;
+  const lod = rawOptions.lod;
+  const routing = rawOptions.routing;
+  check(
+    lod === undefined || isPlainObject(lod),
+    'Expected a positive safe integer for lod.maxInstances',
+  );
+  const budget = lod?.maxInstances;
+  check(
+    lod === undefined || (typeof budget === 'number' && Number.isSafeInteger(budget) && budget > 0),
+    'Expected a positive safe integer for lod.maxInstances',
+  );
+  let accents: ReadonlyMap<string, string> = EMPTY_ACCENTS;
+  if (containerAccents !== undefined) {
+    check(
+      containerAccents !== null &&
+        typeof containerAccents === 'object' &&
+        typeof (containerAccents as Record<PropertyKey, unknown>)[Symbol.iterator] === 'function',
+      'Invalid container accents',
+    );
+    const copied = new Map<string, string>();
+    for (const entry of containerAccents as Iterable<unknown>) {
+      check(entry !== null && typeof entry === 'object', 'Invalid container accent');
+      const key = (entry as Record<number, unknown>)[0];
+      const color = (entry as Record<number, unknown>)[1];
+      check(typeof key === 'string' && typeof color === 'string', 'Invalid container accent');
+      copied.set(key, color);
+    }
+    accents = copied;
+  }
+  check(routing === undefined || typeof routing === 'boolean', 'Expected a boolean for routing');
+  return {
+    accents,
+    budget: budget as number | undefined,
+    routing: routing === true,
+  };
+}
+
 export interface PrepareSceneOptions {
   readonly containerAccents?: ReadonlyMap<string, string>;
   readonly lod?: { readonly maxInstances: number };
   readonly routing?: boolean;
+  readonly parsed?: ParsedSceneOptions;
   readonly prebuiltRouting?: RouteIndex;
+  readonly collectTargets?: boolean;
 }
 
 export function prepareScene(
@@ -134,30 +190,19 @@ export function prepareScene(
   check(isPlainObject(rawOptions), 'Invalid scene options');
   // Host getters and iterators can patch or transfer the candidate snapshot.
   // Finish reading them before validation and recipe resolution.
-  const { containerAccents, lod, routing: routingOption, prebuiltRouting } = options;
-  const rawLod: unknown = lod;
-  check(
-    lod === undefined || isPlainObject(rawLod),
-    'Expected a positive safe integer for lod.maxInstances',
-  );
-  const budget = lod?.maxInstances;
-  check(
-    lod === undefined || (typeof budget === 'number' && Number.isSafeInteger(budget) && budget > 0),
-    'Expected a positive safe integer for lod.maxInstances',
-  );
-  check(containerAccents !== null, 'Invalid container accents');
-  const accents = new Map(containerAccents);
-  check(
-    routingOption === undefined || typeof routingOption === 'boolean',
-    'Expected a boolean for routing',
-  );
+  const { parsed, prebuiltRouting, collectTargets } = options;
+  const { accents, budget, routing: routingEnabled } = parsed ?? readSceneOptions(options);
   const validated = validateSceneSnapshot(snapshot, {
-    buildRouting: routingOption === true && prebuiltRouting === undefined,
+    collectTargets: collectTargets === true,
+    buildRouting: routingEnabled && prebuiltRouting === undefined,
   });
   const routing = prebuiltRouting ?? validated.routing;
+  const targetIndex = validated.targets
+    ? buildTargetIndexFromValidated(snapshot, validated.targets)
+    : undefined;
   const index = buildSpatialIndexFromValidated(validated);
   const handle = openSnapshot(snapshot);
-  const bounds = sceneBounds(snapshot);
+  const bounds = sceneBounds(validated.chunkBounds, validated.chunkCount);
   if (accents.size) {
     const ids = new Set<string>();
     for (let i = 0; i < snapshot.containers.length; i++) {
@@ -286,9 +331,24 @@ export function prepareScene(
   const summary =
     model &&
     prepareSummaryPages(model, world, snapshot.geometryRevision, namespace, objectsById, register);
+  // Re-verify buffer attachment after recipe/summary resolution so a getter on
+  // entity.attributes cannot detach buffers after initial snapshot validation.
+  assertBuffersAttached(validated.checkedBuffers, 'Invalid or detached snapshot chunk');
+  if (validated.targets) {
+    assertBuffersAttached(
+      validated.targets.chunkOriginBuffers,
+      'Invalid or detached snapshot chunk',
+    );
+    assertBuffersAttached(validated.targets.chunkNodeBuffers, 'Invalid or detached snapshot chunk');
+    assertBuffersAttached(
+      validated.targets.chunkLandmarkBuffers,
+      'Invalid or detached snapshot chunk',
+    );
+  }
 
   return {
     routing,
+    targetIndex,
     snapshot,
     world,
     index,
@@ -312,6 +372,7 @@ export function prepareScene(
       key: string,
       value: Scalar,
       press?: PressGeometry,
+      isCurrent?: () => boolean,
     ) {
       const target = objectsById.get(id);
       check(target !== undefined, 'Unknown patch target: ' + id);
@@ -342,6 +403,7 @@ export function prepareScene(
       if (press && (reshaped.length || press.world !== world) && !press.attributes.has(id)) {
         press.attributes.set(id, { ...target.record.attributes });
       }
+      check(!isCurrent || isCurrent(), 'Scene changed during attribute patch');
       const patch = handle.patchAttribute(id, key, value);
       edit?.commit(press);
       publishInstanceEdits(backend, updates);

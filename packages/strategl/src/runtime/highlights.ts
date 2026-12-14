@@ -132,14 +132,21 @@ export function createHighlights(
   let debug = initialDebug;
   let nextPageId = 0;
   let disposed = false;
+  let mutationEpoch = 0;
+  let isoEpoch = 0;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
   // Hidden selections need no GPU resources until they first enter a view.
   const targets = lod ? new Map<string, HighlightTarget>() : undefined;
   const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
-  const chunkPages = snapshot.chunks.map(() => new Map<string, Map<string, Page>>());
+  const chunkPages = Array.from(
+    { length: snapshot.chunks.length },
+    () => new Map<string, Map<string, Page>>(),
+  );
   const dirty = new Set<Page>();
-  const fragmentRows = lod ? undefined : snapshot.fragments.map(() => [] as GroundPiece[]);
+  const fragmentRows = lod
+    ? undefined
+    : Array.from({ length: snapshot.fragments.length }, () => [] as GroundPiece[]);
   if (fragmentRows) {
     for (let ci = 0; ci < snapshot.chunks.length; ci++) {
       const fragments = snapshot.chunks[ci]!.ground.fragmentIndex;
@@ -296,13 +303,20 @@ export function createHighlights(
     return segments;
   }
 
+  function activeEntry(entry: Entry, role: HighlightRole): boolean {
+    return (
+      !disposed && entries.get(entry.target.id) === entry && dominantRole(entry.target) === role
+    );
+  }
+
   function updateIso(entry: Entry, target: Exclude<HighlightTarget, { kind: 'container' }>): void {
     const { chunk, kind, row } = target.address;
+    const role = dominantRole(target);
+    const iso = isoEpoch;
     const object = placement(target);
-    if (disposed) {
+    if (!activeEntry(entry, role) || isoEpoch !== iso) {
       return;
     }
-    const role = dominantRole(target);
     for (const detail of ['full', 'coarse'] as const) {
       const { stage, scale, silhouette } = world.resolve({
         source: object.source,
@@ -310,6 +324,9 @@ export function createHighlights(
         view: { mode: 'isometric' },
         detail,
       });
+      if (!activeEntry(entry, role) || isoEpoch !== iso) {
+        return;
+      }
       const height = scale[2];
       const flat = silhouette.type === 'rectangle';
       const previous = entry.isoShapes.get(detail);
@@ -337,7 +354,7 @@ export function createHighlights(
       return;
     }
     const object = placement(target);
-    if (disposed) {
+    if (disposed || entries.get(target.id) !== entry) {
       return;
     }
     const { chunk, kind, row } = target.address;
@@ -355,7 +372,8 @@ export function createHighlights(
 
   function upsert(target: HighlightTarget): Entry {
     let entry = entries.get(target.id);
-    if (entry && dominantRole(entry.target) === dominantRole(target)) {
+    const role = dominantRole(target);
+    if (entry && dominantRole(entry.target) === role) {
       entry.target = target;
       return entry;
     }
@@ -369,8 +387,10 @@ export function createHighlights(
       entries.set(target.id, entry);
       forgetEstimate(target.id);
       updateDebug(entry);
+      if (!activeEntry(entry, role)) {
+        return entry;
+      }
     }
-    const role = dominantRole(target);
     if (target.kind === 'container') {
       if (!fragmentRows) {
         return entry;
@@ -388,7 +408,7 @@ export function createHighlights(
     } else {
       const { chunk, kind, row } = target.address;
       const { u, v, footprint } = placement(target);
-      if (disposed) {
+      if (!activeEntry(entry, role)) {
         return entry;
       }
       const segments: number[] = [];
@@ -423,6 +443,7 @@ export function createHighlights(
     if (entry) {
       remove(entry.contours);
       remove(entry.decorations);
+      entry.isoShapes.clear();
       entries.delete(id);
     }
   }
@@ -443,7 +464,7 @@ export function createHighlights(
       return offset;
     }
     const entry = entries.get(target.id) ?? upsert(target);
-    if (disposed) {
+    if (disposed || entries.get(target.id) !== entry) {
       return offset;
     }
     if (target.kind === 'container') {
@@ -497,6 +518,7 @@ export function createHighlights(
       if (disposed) {
         return;
       }
+      const epoch = ++mutationEpoch;
       const next = new Set(incoming.map((target) => target.id));
       for (const id of (targets ?? entries).keys()) {
         if (!next.has(id)) {
@@ -504,19 +526,22 @@ export function createHighlights(
         }
       }
       for (const target of incoming) {
-        if (disposed) {
+        if (disposed || mutationEpoch !== epoch) {
           return;
         }
         register(target);
       }
-      flush();
+      if (!disposed && mutationEpoch === epoch) {
+        flush();
+      }
     },
     apply(changes: readonly (HighlightTarget | string)[]): void {
       if (disposed) {
         return;
       }
+      const epoch = ++mutationEpoch;
       for (const change of changes) {
-        if (disposed) {
+        if (disposed || mutationEpoch !== epoch) {
           return;
         }
         if (typeof change === 'string') {
@@ -525,31 +550,40 @@ export function createHighlights(
           register(change);
         }
       }
-      flush();
+      if (!disposed && mutationEpoch === epoch) {
+        flush();
+      }
     },
     patch(id) {
       if (disposed) {
         return;
       }
+      const epoch = mutationEpoch;
+      const iso = ++isoEpoch;
       forgetEstimate(id);
       const entry = entries.get(id);
       if (entry && entry.target.kind !== 'container') {
         updateIso(entry, entry.target);
-        flush();
+        if (!disposed && mutationEpoch === epoch && isoEpoch === iso) {
+          flush();
+        }
       }
     },
     setDebug(flags: DebugFlags): void {
       if (disposed) {
         return;
       }
+      const epoch = ++mutationEpoch;
       debug = flags;
       for (const entry of entries.values()) {
-        if (disposed) {
+        if (disposed || mutationEpoch !== epoch) {
           return;
         }
         updateDebug(entry);
       }
-      flush();
+      if (!disposed && mutationEpoch === epoch) {
+        flush();
+      }
     },
     append(chunk, mode, detail, out, offset) {
       const groups = chunkPages[chunk]!;
@@ -571,6 +605,9 @@ export function createHighlights(
       return offset;
     },
     objectCost(id, detail, mode, index) {
+      if (disposed) {
+        return 0;
+      }
       // The pack's outline is opaque. Focus only adds dashes, never segments.
       if (mode === 'plan') {
         // Grid footprints have positive, integer sides.
@@ -589,13 +626,20 @@ export function createHighlights(
         if (target.kind === 'container') {
           throw new Error('Expected an object highlight');
         }
+        const iso = isoEpoch;
         const object = placement(target);
+        if (disposed || isoEpoch !== iso) {
+          return 0;
+        }
         const { silhouette } = world.resolve({
           source: object.source,
           attributes: object.attributes,
           view: { mode: 'isometric' },
           detail,
         });
+        if (disposed || isoEpoch !== iso) {
+          return 0;
+        }
         count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
         costs.set(id, count);
       }
@@ -610,10 +654,11 @@ export function createHighlights(
         return offset;
       }
       // Iterate the smaller set. A collapsed region can hide a large selection.
+      const epoch = mutationEpoch;
       const { slots } = view.targets;
       if (slots.length < targets.size) {
         for (let i = 0; i < slots.length; i++) {
-          if (disposed) {
+          if (disposed || mutationEpoch !== epoch) {
             return offset;
           }
           const target = targets.get(idAtSlot(snapshot, slots[i]!));
@@ -623,7 +668,7 @@ export function createHighlights(
         }
       } else {
         for (const target of targets.values()) {
-          if (disposed) {
+          if (disposed || mutationEpoch !== epoch) {
             return offset;
           }
           if (view.targets.visible(target.id)) {
@@ -631,7 +676,7 @@ export function createHighlights(
           }
         }
       }
-      if (!disposed && dirty.size) {
+      if (!disposed && mutationEpoch === epoch && dirty.size) {
         flush();
       }
       return offset;

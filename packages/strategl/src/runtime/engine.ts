@@ -12,7 +12,6 @@ import {
 } from '../interaction/controller.js';
 import {
   assertAttached,
-  buildTargetIndex,
   getControllerTargetIndex,
   type TargetIndex,
 } from '../interaction/target-index.js';
@@ -66,12 +65,7 @@ import type { FrameDetail, RegionView } from './region-view.js';
 import type { Selection } from './selector.js';
 import { createLodFrame } from './lod-pages.js';
 import { summaryTemplates } from './summary-pages.js';
-import {
-  chooseDetail,
-  prepareScene,
-  type PrepareSceneOptions,
-  type SceneBinding,
-} from './scene.js';
+import { chooseDetail, prepareScene, readSceneOptions, type SceneBinding } from './scene.js';
 
 export type { EdgeHighlight, FrameDetail };
 
@@ -187,27 +181,6 @@ function checkMotion(value: ReducedMotion): void {
   check(value === 'system' || typeof value === 'boolean', 'Invalid reduced motion preference');
 }
 
-function readSceneOptions(options: SceneOptions): PrepareSceneOptions {
-  const { containerAccents, lod, routing } = options;
-  check(
-    lod === undefined || isPlainObject(lod),
-    'Expected a positive safe integer for lod.maxInstances',
-  );
-  const budget = lod?.maxInstances;
-  check(
-    lod === undefined || (typeof budget === 'number' && Number.isSafeInteger(budget) && budget > 0),
-    'Expected a positive safe integer for lod.maxInstances',
-  );
-  check(containerAccents !== null, 'Invalid container accents');
-  const accents = containerAccents === undefined ? undefined : new Map(containerAccents);
-  check(routing === undefined || typeof routing === 'boolean', 'Expected a boolean for routing');
-  return {
-    ...(accents === undefined ? {} : { containerAccents: accents }),
-    ...(budget === undefined ? {} : { lod: { maxInstances: budget } }),
-    ...(routing === undefined ? {} : { routing }),
-  };
-}
-
 function readFitOptions(options: FitOptions = {}): Required<FitOptions> {
   return {
     paddingCss: nonnegative(options.paddingCss ?? 0, 'paddingCss'),
@@ -308,6 +281,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let continuous = false;
   let reduce = false;
   let shapeRevision = 0;
+  let frameStateRevision = 0;
+  let patchGeneration = 0;
+  let activeFrameCheck = () => true;
   let shownShape = -1;
   let shown = false;
   let directDetail: AssemblyDetail = 'full';
@@ -319,17 +295,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     invalidate,
     now: () => clock.now(),
   });
+  let initialScene!: SceneBinding;
   const interactionBinding = createInteractionControllerWithLifetime(
     { ...interactionOptions, snapshot, invalidate },
     () => !disposed,
     canPick,
     (id) => input?.recordHover(id),
     () => presentedView() !== null,
+    (candidateSnapshot) => {
+      initialScene = prepareScene(candidateSnapshot, world, 'scene:0', {
+        parsed: initialSceneOptions,
+        collectTargets: true,
+      });
+      return initialScene.targetIndex!;
+    },
   );
-  // Reading interaction options can mount, edit and release the candidate.
-  // Resolve its recipes and summaries only after those reads finish.
-  let scene: SceneBinding | null = prepareScene(snapshot, world, 'scene:0', initialSceneOptions);
-  if (scene.overview) {
+  let scene: SceneBinding | null = initialScene;
+  if (initialScene.overview) {
     interactionBinding.presentation.reset(true);
   }
   let presentation: typeof interactionBinding.presentation | undefined =
@@ -395,6 +377,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function invalidate(): void {
+    if (preparing) {
+      frameStateRevision++;
+    }
     if (backend?.state === 'ready' && !disposed && camera.widthCss > 0 && camera.heightCss > 0) {
       frameQueued = true;
       if (!deferredSurfaceFrame) {
@@ -581,6 +566,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     let stagedHighlights = false;
+    let presentedFrame = false;
     preparing = true;
     try {
       surfaceSize!.writeBackingSize(dpr, drawingBuffer);
@@ -590,6 +576,25 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       const animated = camera.advance(now);
+      const startRevision = frameStateRevision;
+      const startControllerRevision = presentation!.stateRevision;
+      const frameValid = () =>
+        scene === binding &&
+        !disposed &&
+        frameStateRevision === startRevision &&
+        presentation!.stateRevision === startControllerRevision &&
+        renderer.state === 'ready' &&
+        !renderer.contextLost;
+      const abortStale = (): boolean => {
+        if (frameValid()) {
+          return false;
+        }
+        if (scene === binding && !disposed && renderer.state === 'ready' && !renderer.contextLost) {
+          invalidate();
+        }
+        return true;
+      };
+      activeFrameCheck = frameValid;
       const pitch = camera.cellPitchCss(1);
       const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
       submission.background = paint.background;
@@ -616,12 +621,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           camera,
           highlights!,
           presentation!,
-          () => scene === binding,
+          () => activeFrameCheck(),
         );
-        candidate = lodFrame.prepare(margin, now, reduce, selection, regions);
-        if (scene !== binding || renderer.state !== 'ready' || renderer.contextLost) {
+        const preparedView = lodFrame.prepare(margin, now, reduce, selection, regions);
+        if (abortStale() || !preparedView) {
           return;
         }
+        candidate = preparedView;
         visible = candidate.visibleInstances;
         detail = 'coarse';
       } else {
@@ -654,14 +660,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         changed || input!.hoverPending
           ? input!.prepareHover(camera, detail, recheckHover)
           : undefined;
-      if (scene !== binding || renderer.state !== 'ready' || renderer.contextLost) {
+      if (abortStale()) {
         return;
       }
       const updates = presentation!.prepare(candidate?.targets, hover);
       if (updates) {
         stagedHighlights = true;
         highlights!.apply(updates);
-        if (scene !== binding || renderer.state !== 'ready' || renderer.contextLost) {
+        if (abortStale()) {
           return;
         }
       }
@@ -670,7 +676,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       let edgeStatus: EdgeHighlight['status'] | undefined;
       if (candidate) {
         const rows = lodFrame!.append(candidate, drawIds, edge);
-        if (rows === null) {
+        if (abortStale() || rows === null) {
           return;
         }
         expected = rows;
@@ -689,14 +695,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
       const prepMs = clock.now() - prepStart;
-      // A lazy contour can reenter the engine and replace the route pages.
-      // Only submit the installation and request used to price this frame.
-      if (scene !== binding || requested !== edge) {
+      // A lazy contour can reenter the engine and replace scene, interaction or route state.
+      // Only submit the installation, state and request used to price this frame.
+      if (abortStale() || requested !== edge) {
         return;
       }
       const blend = lodFrame?.blend;
       if (!renderer.draw(submission, blend)) {
-        continuous = false;
         return;
       }
 
@@ -729,6 +734,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       sample.frameTimeMs = continuous && sample.frameAtMs !== null ? now - sample.frameAtMs : null;
       sample.frameId++;
       sample.frameAtMs = now;
+      presentedFrame = true;
       sample.cpuFramePrepMs = prepMs;
       sample.viewMode = camera.mode;
       sample.visibleInstances = visible;
@@ -766,10 +772,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
     } finally {
+      activeFrameCheck = () => true;
       candidate = undefined;
       preparing = false;
-      continuous = frameQueued;
-      if (stagedHighlights && scene === binding) {
+      continuous = presentedFrame && frameQueued;
+      if (stagedHighlights && scene === binding && !disposed) {
         // The backend retains overlay descriptors through context loss.
         // Roll them back together with the uncommitted interaction state.
         highlights!.sync(controller!.getHighlights());
@@ -840,14 +847,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const replacingSnapshot = previous.snapshot !== next.snapshot;
     const replacingRegions = !!previous.lod !== !!next.lod;
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
-    // Prepare the replacement TargetIndex before mutating engine state or GPU chunks.
-    const nextTargetIndex = replacingSnapshot ? buildTargetIndex(next.snapshot) : undefined;
-    if (!replacingSnapshot && replacingRegions) {
+    // Re-verify buffer attachment and isometric fit bounds before mutating engine state or GPU.
+    const nextTargetIndex = replacingSnapshot ? next.targetIndex : undefined;
+    if (nextTargetIndex) {
+      assertAttached(nextTargetIndex);
+    } else {
       assertAttached(getControllerTargetIndex(controller!)!);
     }
-    check(scene === previous, 'Scene changed during preparation');
-    check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
+    if (replacingSnapshot && fit?.automatic && next.bounds && camera.mode === 'isometric') {
+      validateIsometricFitBounds(next.bounds);
+    }
     mutate(() => {
+      frameStateRevision++;
       if (replacingSnapshot) {
         borrowed.add(next.snapshot);
         borrowed.delete(previous.snapshot);
@@ -893,13 +904,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         applyFit();
       }
       invalidate();
-      if (!replacingSnapshot) {
-        highlights.sync(controller!.getHighlights());
-      }
       if (nextTargetIndex) {
         commitControllerScene!(nextTargetIndex);
       } else if (replacingRegions) {
         controller!.setScene(next.snapshot);
+      }
+      if (!replacingSnapshot && scene === next && !disposed) {
+        highlights.sync(controller!.getHighlights());
       }
     });
   }
@@ -926,6 +937,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     clearListeners?.();
     clearListeners = undefined;
     previews = undefined;
+    highlights?.dispose();
     highlights = undefined;
     requested = undefined;
     if (scene) {
@@ -1022,7 +1034,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
               edgeId,
               current.lod?.budget ?? Infinity,
             );
+      active();
+      check(scene === current, 'Scene changed during route preparation');
       mutate(() => {
+        frameStateRevision++;
         renderer.batchSceneChunks(() => {
           requested?.release(renderer);
           requested = undefined;
@@ -1034,15 +1049,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setScene(next, rawSceneOptions) {
       const { scene: current } = active();
-      check(
-        rawSceneOptions === undefined || isPlainObject(rawSceneOptions),
-        'Invalid scene options',
-      );
-      const sceneOptions =
-        rawSceneOptions === undefined ? undefined : readSceneOptions(rawSceneOptions);
+      const parsed = rawSceneOptions === undefined ? undefined : readSceneOptions(rawSceneOptions);
+      active();
+      check(scene === current, 'Scene changed during preparation');
       if (
         next === current.snapshot &&
-        sceneOptions === undefined &&
+        parsed === undefined &&
         !current.overview &&
         !current.routing &&
         !current.accents.size
@@ -1050,11 +1062,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       check(next === current.snapshot || !borrowed.has(next), 'Scene is already mounted');
-      const prepared = prepareScene(next, current.world, 'scene:' + ++generation, sceneOptions);
+      const prepared = prepareScene(next, current.world, 'scene:' + ++generation, {
+        ...(parsed ? { parsed } : {}),
+        collectTargets: next !== current.snapshot,
+      });
       publishScene(current, prepared, false);
     },
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();
+      const expectedPatch = ++patchGeneration;
       return mutate(() => {
         const { patch, reshaped, visualChanged, changes } = current.patch(
           renderer,
@@ -1062,7 +1078,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           key,
           value,
           preservePress(current),
+          () => scene === current && !disposed && patchGeneration === expectedPatch,
         );
+        if (scene !== current || disposed) {
+          return patch;
+        }
+        if (patch !== null) {
+          frameStateRevision++;
+        }
         const changedSummary = changes.some(
           (change) =>
             regions?.level[change.regionIndex] === SUMMARY &&
@@ -1091,11 +1114,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     setWorldPack(pack) {
       const { scene: current } = active();
       const world = compileWorldPack(pack);
+      active();
+      check(scene === current, 'Scene changed during preparation');
       publishScene(
         current,
         prepareScene(current.snapshot, world, 'scene:' + ++generation, {
-          containerAccents: current.accents,
-          ...(current.lod ? { lod: { maxInstances: current.lod.budget } } : {}),
+          parsed: {
+            accents: current.accents,
+            budget: current.lod?.budget,
+            routing: !!current.routing,
+          },
           ...(current.routing ? { prebuiltRouting: current.routing } : {}),
         }),
         true,
@@ -1109,6 +1137,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const previousMode = camera.mode;
       camera.setViewMode(mode);
       if (camera.mode !== previousMode) {
+        frameStateRevision++;
         lodFrame?.reset();
         resizeAnchor = null;
       }
@@ -1117,6 +1146,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       active();
       checkTheme(next, mono);
       if (next !== theme || mono !== monochrome) {
+        frameStateRevision++;
         theme = next;
         monochrome = mono;
         invalidate();
@@ -1125,6 +1155,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     setReducedMotion(value) {
       active();
       checkMotion(value);
+      frameStateRevision++;
       reducedMotion = value;
       applyMotion();
     },
@@ -1164,6 +1195,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const next = copySpecimenPreviews(views);
       const { scene: current } = active();
       mutate(() => {
+        frameStateRevision++;
         previews!.set(next, current.world, debug);
         previewsDirty = true;
         invalidate();
@@ -1174,6 +1206,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const next = copyDebugFlags(flags);
       active();
       mutate(() => {
+        frameStateRevision++;
         highlights!.setDebug(next);
         previews!.setDebug(next);
         debug = next;
@@ -1219,14 +1252,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     highlights = createHighlights(
       backend,
       snapshot,
-      scene.world,
+      initialScene.world,
       'highlight:0',
       debug,
-      !!scene.lod,
+      !!initialScene.lod,
     );
-    registerPack(backend, scene.world);
-    scene.install(backend);
+    registerPack(backend, initialScene.world);
+    initialScene.install(backend);
     highlights.sync(controller.getHighlights());
+    assertAttached(getControllerTargetIndex(controller)!);
     unsubscribe = subscribeHighlightChanges(controller, (changes) =>
       mutate(() => {
         if (changes) {

@@ -13,7 +13,9 @@ function EdgeControls({ session, monitor }: { session: WorkbenchSession; monitor
   const [, setRevision] = useState(0);
   const unavailable = reading.activity === 'failed' || reading.activity === 'disposed';
   const selectedId = session.engine.highlightedEdgeId;
-  const highlight = reading.frame?.edgeHighlight;
+  const currentFrame =
+    reading.frame && reading.frame.frameId > session.sceneFrameId ? reading.frame : null;
+  const highlight = currentFrame?.edgeHighlight;
   const edges = session.scene.edges;
   const current = edges.find((edge) => edge.id === highlight?.edgeId);
   function select(edgeId: string | null) {

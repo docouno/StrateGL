@@ -352,6 +352,8 @@ interface PreparedInteraction {
 export interface InteractionPresentation {
   /** A repeated command on the same target must choose its path again. */
   readonly intent: { readonly id: string | null; readonly revision: number };
+  /** Monotonic revision of non-frame state changes so in-flight frames can detect reentrancy. */
+  readonly stateRevision: number;
   /** A fallback can carry a focus contour without claiming expansion priority. */
   readonly focusOrigin: string | null;
   readonly selected: ReadonlySet<string>;
@@ -370,6 +372,7 @@ export function createInteractionControllerWithLifetime(
   isHitCurrent = () => true,
   recordHover?: (id: string | null | undefined) => void,
   hasPresentation = () => true,
+  prepareIndex: (snapshot: SceneSnapshot) => TargetIndex = buildTargetIndex,
 ): {
   controller: InteractionController;
   presentation: InteractionPresentation;
@@ -411,8 +414,9 @@ export function createInteractionControllerWithLifetime(
   let focusedId: string | null = null;
   validateHover(hoveredId);
 
-  let index = buildTargetIndex(options.snapshot);
+  let index = prepareIndex(options.snapshot);
   let generation = 0;
+  let stateRevision = 0;
   let restoreId: string | null = null;
   let intent = { id: null as string | null, revision: 0 };
   let prepared: PreparedInteraction | undefined;
@@ -663,6 +667,10 @@ export function createInteractionControllerWithLifetime(
     focusedId = nextFocus;
     hoveredTarget = nextHoveredTarget;
     focusedTarget = nextFocusedTarget;
+    if (!frame) {
+      prepared = undefined;
+      stateRevision++;
+    }
     if (highlightsChanged) {
       highlightState =
         highlightPatch !== null
@@ -811,6 +819,9 @@ export function createInteractionControllerWithLifetime(
     get intent() {
       return intent;
     },
+    get stateRevision() {
+      return stateRevision;
+    },
     get focusOrigin() {
       return restoreId ?? focusedId;
     },
@@ -820,6 +831,7 @@ export function createInteractionControllerWithLifetime(
     reset(wait) {
       intent = { id: null, revision: intent.revision + 1 };
       generation++;
+      stateRevision++;
       pendingHoverProposal = undefined;
       restoreId = null;
       prepared = undefined;
@@ -899,6 +911,8 @@ export function createInteractionControllerWithLifetime(
   };
 
   function commitPreparedScene(nextIndex: TargetIndex): void {
+    prepared = undefined;
+    stateRevision++;
     if (index.view === null) {
       nextIndex.view = null;
     }
@@ -1050,6 +1064,7 @@ export function createInteractionControllerWithLifetime(
       restoreId = null;
       if (explicit) {
         intent = { id, revision: intent.revision + 1 };
+        stateRevision++;
         dirtyInvalidate = true;
       }
       drain();

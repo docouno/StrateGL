@@ -111,27 +111,35 @@ export function checkPort(p: Port, u: number, v: number, owner: string): void {
 }
 
 /** A parent walk per unvisited chain gives a parent-first order without recursive calls. */
-export function parentOrder(containers: Map<string, Container>): string[] {
+export function parentOrder(parents: ReadonlyMap<string, string | null>): string[] {
   const ordered: string[] = [];
   const done = new Set<string>();
-  for (const start of containers.keys()) {
+  const chain: string[] = [];
+  const visiting = new Set<string>();
+  for (const start of parents.keys()) {
+    if (done.has(start)) {
+      continue;
+    }
     let id: string | null = start;
-    const chain = new Set<string>();
     while (id !== null && !done.has(id)) {
-      if (chain.has(id)) {
+      if (visiting.has(id)) {
         throw new Error(`Container cycle at ${id}`);
       }
-      const container: Container | undefined = containers.get(id);
-      if (!container) {
+      const parent = parents.get(id);
+      if (parent === undefined) {
         throw new Error(`Unknown parent container: ${id}`);
       }
-      chain.add(id);
-      id = container.parentId;
+      visiting.add(id);
+      chain.push(id);
+      id = parent;
     }
-    for (const member of Array.from(chain).reverse()) {
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const member = chain[i]!;
       ordered.push(member);
       done.add(member);
     }
+    visiting.clear();
+    chain.length = 0;
   }
   return ordered;
 }
@@ -235,6 +243,7 @@ export function emptyBounds(): MutableBounds {
 
 export interface SceneIndex {
   readonly containers: Container[];
+  readonly parents: Map<string, string | null>;
   readonly sources: Node[];
   readonly nodes: PackedNode[];
   readonly landmarks: PackedLandmark[];
@@ -248,7 +257,8 @@ export interface SceneIndex {
 }
 
 export function indexScene(scene: PlacedScene): SceneIndex {
-  const containers = new Map<string, Container>();
+  const containers: Container[] = [];
+  const parents = new Map<string, string | null>();
   const owners = new Map<string, Map<string, Port>>();
   const ports = new Map<string, Map<string, Port>>();
   const emptyNames = new Map<string, Port>();
@@ -262,25 +272,26 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     return rows;
   }
   forEachRow(scene.containers, 'containers', ({ id, parentId }) => {
-    unique(containers, id, { id, parentId }, 'container.id');
+    unique(parents, id, parentId, 'container.id');
+    containers.push({ id, parentId });
   });
-  const parentFirst = parentOrder(containers);
+  const parentFirst = parentOrder(parents);
   const primary = new Map<string, number>();
   const fragmentOwners = new Map<string, string>();
   const fragments: SceneIndex['fragments'] = [];
   forEachRow(scene.fragments, 'fragments', (f, index) => {
     const { fragmentId, logicalContainerId, role, spatialHostId, u, v, spanU, spanV } = f;
     unique(fragmentOwners, fragmentId, logicalContainerId, 'fragmentId');
-    const container = containers.get(logicalContainerId);
+    const parentId = parents.get(logicalContainerId);
     if (
-      !container ||
+      parentId === undefined ||
       role !== 'primary' ||
-      spatialHostId !== (container.parentId ?? container.id)
+      spatialHostId !== (parentId ?? logicalContainerId)
     ) {
       throw new Error(`Invalid primary fragment or host: ${fragmentId}`);
     }
-    unique(primary, container.id, index, 'primary of container');
-    const rows = addOwner(container.id, f.ports);
+    unique(primary, logicalContainerId, index, 'primary of container');
+    const rows = addOwner(logicalContainerId, f.ports);
     for (const port of rows) {
       checkPort(port, spanU, spanV, fragmentId);
     }
@@ -297,7 +308,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
       bounds: emptyBounds(),
     });
   });
-  for (const id of containers.keys()) {
+  for (const id of parents.keys()) {
     if (!primary.has(id)) {
       throw new Error(`Missing primary fragment for ${id}`);
     }
@@ -309,7 +320,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   const sources: Node[] = [];
   function addObject(node: Node): PackedNode {
     const { id, containerId } = node;
-    if (!containers.has(containerId)) {
+    if (!parents.has(containerId)) {
       throw new Error(`Unknown container for ${id}`);
     }
     const rows = addOwner(id, node.ports);
@@ -345,7 +356,8 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   const edges: Edge[] = [];
   const edgeIndices = indexEdges(scene.edges, owners, (edge) => edges.push(edge));
   return {
-    containers: [...containers.values()],
+    containers,
+    parents,
     sources,
     nodes,
     landmarks,

@@ -63,9 +63,11 @@ export interface SnapshotHandle {
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
 }
 
-function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress> {
+function buildSnapshotAddresses(
+  snapshot: SceneSnapshot,
+  checkedBuffers: ArrayBuffer[],
+): Map<string, RowAddress> {
   const addresses = new Map<string, RowAddress>();
-  const checkedBuffers: ArrayBuffer[] = [];
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     const chunk = raw as unknown as Chunk;
@@ -98,7 +100,6 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
       }
     }
   });
-  assertBuffersAttached(checkedBuffers, 'Cannot open a transferred snapshot');
   return addresses;
 }
 
@@ -106,11 +107,15 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
   if (!isPlainObject(snapshot) || snapshot.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
-  const addresses = buildSnapshotAddresses(snapshot);
+  const checkedBuffers: ArrayBuffer[] = [];
+  const addresses = buildSnapshotAddresses(snapshot, checkedBuffers);
   const pathBuffers = new Set<ArrayBuffer>();
   collectTableBuffers(snapshot.corridorSpans, 'pathSpan', pathBuffers);
   collectTableBuffers(snapshot.edgeSpans, 'pathSpan', pathBuffers);
-  assertBuffersAttached([...pathBuffers], 'Cannot open a transferred snapshot');
+  for (const buffer of pathBuffers) {
+    checkedBuffers.push(buffer);
+  }
+  assertBuffersAttached(checkedBuffers, 'Cannot open a transferred snapshot');
   return {
     patchAttribute(id, key, value) {
       const address = addresses.get(id);

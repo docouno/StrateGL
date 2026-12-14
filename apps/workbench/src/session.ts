@@ -69,6 +69,7 @@ export function openSession(
   observeScene(initial.scene, prepared);
   resetView(initial);
   let applied = initial;
+  let sceneFrameId = engine.getStats().frameId;
   return {
     engine,
     canvas,
@@ -78,6 +79,9 @@ export function openSession(
     },
     get routing() {
       return prepared.options.routing === true;
+    },
+    get sceneFrameId() {
+      return sceneFrameId;
     },
     apply(settings: Settings, action: 'change' | 'navigate' | 'restore' = 'change') {
       const restoreScene = action === 'restore';
@@ -91,6 +95,7 @@ export function openSession(
       }
       if (changed || restoreScene) {
         engine.setScene(prepared.snapshot, prepared.options);
+        sceneFrameId = engine.getStats().frameId;
         observeScene(settings.scene, prepared);
       }
       if (applied.mode !== settings.mode || restoreScene) {

@@ -51,11 +51,19 @@ function makeFixture(routing: boolean) {
   } as unknown as Engine;
   monitor.attach(engine, host);
   const maxInstances = preset.options.lod?.maxInstances ?? null;
+  let sceneFrameId = 0;
   const session = {
     engine,
     scene: preset.snapshot,
     routing,
+    get sceneFrameId() {
+      return sceneFrameId;
+    },
   } as unknown as WorkbenchSession;
+  function markSceneReplaced() {
+    highlighted = null;
+    sceneFrameId = stats.frameId;
+  }
   const settings: Settings = {
     ...defaultSettings,
     scene: routing ? 'shared-corridors' : 'prisms-100',
@@ -73,7 +81,7 @@ function makeFixture(routing: boolean) {
       await Promise.resolve();
     });
   }
-  return { monitor, session, settings, calls, present };
+  return { monitor, session, settings, calls, present, markSceneReplaced };
 }
 
 it('hides edge controls when the active session has no routing enabled', () => {
@@ -144,4 +152,51 @@ it('updates pressed state synchronously, announces waiting while lost, and disab
   expect((off as HTMLButtonElement).disabled).toBe(true);
   expect((edgeA as HTMLButtonElement).disabled).toBe(true);
   expect(status.textContent).toBe('Renderer unavailable.');
+});
+
+it('ignores stale frame edgeHighlight from a previous scene installation until the next frame arrives', async () => {
+  const { monitor, session, settings, present, markSceneReplaced } = makeFixture(true);
+  const view = render(
+    <Controls
+      settings={settings}
+      session={session}
+      monitor={monitor}
+      onChange={() => {}}
+      onRun={() => {}}
+      download={null}
+      status={null}
+      runButton={createRef()}
+      ready
+    />,
+  );
+  const group = screen.getByRole('group', { name: 'Highlight edge' });
+  const off = screen.getByRole('button', { name: 'Off' });
+  const edgeA = screen.getByRole('button', { name: 'A' });
+  const status = group.querySelector('[role="status"]')!;
+
+  fireEvent.click(edgeA);
+  await present({ edgeId: 'A', status: 'shown' });
+  expect(status.textContent).toBe('A · tower.west → hall.west · shown');
+
+  // Simulate setScene() / benchmark restore before the new scene's first frame arrives.
+  markSceneReplaced();
+  view.rerender(
+    <Controls
+      settings={settings}
+      session={session}
+      monitor={monitor}
+      onChange={() => {}}
+      onRun={() => {}}
+      download={null}
+      status={null}
+      runButton={createRef()}
+      ready
+    />,
+  );
+  expect(off.getAttribute('aria-pressed')).toBe('true');
+  expect(edgeA.getAttribute('aria-pressed')).toBe('false');
+  expect(status.textContent).toBe('Waiting for a frame.');
+
+  await present(null);
+  expect(status.textContent).toBe('Choose an edge to trace its route.');
 });

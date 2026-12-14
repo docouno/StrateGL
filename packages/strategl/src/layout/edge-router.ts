@@ -19,7 +19,7 @@ export interface EdgeRouter {
   route(edgeId: string): EdgeRouteResult;
 }
 
-export interface TracedEdge {
+interface TracedEdge {
   readonly edgeId: string;
   readonly sourceId: string;
   readonly targetId: string;
@@ -228,10 +228,15 @@ function trace(index: RouteIndex, entry: RouteEdgeEntry): Point[] | undefined {
   return points && drawable(points, index.origin) ? points : undefined;
 }
 
-export function routeEdgePath(index: RouteIndex, edgeId: string): TracedEdge {
+function lookupEdge(index: RouteIndex, edgeId: string): RouteEdgeEntry {
   check(typeof edgeId === 'string', 'Unknown edge ID');
   const entry = index.edges.get(edgeId);
   check(entry !== undefined, 'Unknown edge ID');
+  return entry;
+}
+
+export function routeEdgePath(index: RouteIndex, edgeId: string): TracedEdge {
+  const entry = lookupEdge(index, edgeId);
   const points = trace(index, entry);
   return {
     edgeId,
@@ -242,13 +247,12 @@ export function routeEdgePath(index: RouteIndex, edgeId: string): TracedEdge {
 }
 
 export function routeEdge(index: RouteIndex, edgeId: string): EdgeRouteResult {
-  check(typeof edgeId === 'string', 'Unknown edge ID');
-  const entry = index.edges.get(edgeId);
-  check(entry !== undefined, 'Unknown edge ID');
+  const entry = lookupEdge(index, edgeId);
+  check(entry.edge !== undefined, 'Missing layout edge');
   const points = trace(index, entry);
   return points
-    ? { status: 'routed', edge: entry.edge!, route: { edgeId, points } }
-    : { status: 'blocked', edge: entry.edge! };
+    ? { status: 'routed', edge: entry.edge, route: { edgeId, points } }
+    : { status: 'blocked', edge: entry.edge };
 }
 
 /** Prepare an immutable layout once, then expand only the two requested branches. */

@@ -3,7 +3,7 @@ import { SLOT_PITCH } from './shelves.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
 import type { SummaryPeak, SummaryRegion } from './summary.js';
 import { checkDisjoint, checkGridBox } from './summary-grid.js';
-import { coversPrimary, readValidBounds } from './validate-snapshot.js';
+import { readValidBounds } from './validate-snapshot.js';
 
 export const SUMMARY_TILE_SIZE = 16;
 const CAPACITY = SUMMARY_TILE_SIZE * SUMMARY_TILE_SIZE;
@@ -149,6 +149,24 @@ function partition<T>(
     );
   }
   return parts[0]!;
+}
+
+function coversPrimary(fragment: PackedFragment, bounds: Bounds): boolean {
+  const { u, v, spanU, spanV, ports } = fragment;
+  if (ports) {
+    for (let i = 0; i < ports.length; i++) {
+      if (ports[i]!.z > bounds.maxHeightZ) {
+        return false;
+      }
+    }
+  }
+  return (
+    bounds.minU <= u &&
+    bounds.minV <= v &&
+    bounds.minZ === 0 &&
+    bounds.maxU >= u + spanU &&
+    bounds.maxV >= v + spanV
+  );
 }
 
 function checkPrimary(fragment: PackedFragment): void {

@@ -513,16 +513,25 @@ export function createLodFrame(
       reduced: boolean,
       previous?: Selection,
       shown?: RegionView,
-    ): RegionView {
+    ): RegionView | null {
       pass++;
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();
       choice = selector.select(camera, budget, interaction.intent, prices, previous);
+      if (!ready()) {
+        return null;
+      }
       step = transition.prepare(camera, choice, now, reduced);
       if (step) {
         const costA = mandatory(step.a);
+        if (!ready()) {
+          return null;
+        }
         const costB = mandatory(step.b);
+        if (!ready()) {
+          return null;
+        }
         if (costA <= budget && costB <= budget) {
           const a = step.active === 'a';
           activeCost = a ? costA : costB;
@@ -561,7 +570,7 @@ export function createLodFrame(
         'Inconsistent mandatory instance count',
       );
       if (edge) {
-        edgeStatus = edge.admit(camera, budget - count, index, view);
+        edgeStatus = edge.admit(camera, budget - count, view);
         if (edgeStatus === 'shown') {
           count += edge.cost;
         }

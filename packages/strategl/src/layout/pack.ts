@@ -13,12 +13,7 @@ import {
 } from './grid.js';
 import type { EdgeEnd, GraphLayout, LayoutLeaf, PlacedScene } from './model.js';
 import { forEachSection, packPathSpans, preparePath, type PathSegment } from './path.js';
-import {
-  buildRouteIndex,
-  captureLeaves,
-  type RouteEdgeEntry,
-  type RoutePrimaryBox,
-} from './route-index.js';
+import { buildRouteEnds, captureLeaves } from './route-index.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import {
   SNAPSHOT_VERSION,
@@ -74,15 +69,19 @@ function isEmptyArray(value: unknown): boolean {
   return Array.isArray(value) && value.length === 0;
 }
 
-const EMPTY_ROUTE_EDGES: ReadonlyMap<string, RouteEdgeEntry> = new Map();
-
 export function packScene(
   input: PlacedScene | GraphLayout,
-  { geometryRevision = 0 }: PackOptions = {},
+  options: PackOptions = {},
 ): SceneSnapshot {
-  if (!Number.isSafeInteger(geometryRevision) || geometryRevision < 0) {
-    throw new Error('Invalid geometryRevision');
-  }
+  const rawOptions: unknown = options;
+  check(isPlainObject(rawOptions), 'Invalid pack options');
+  const { geometryRevision = 0 } = options;
+  check(
+    typeof geometryRevision === 'number' &&
+      Number.isSafeInteger(geometryRevision) &&
+      geometryRevision >= 0,
+    'Invalid geometryRevision',
+  );
   check(isPlainObject(input), 'Expected a placed scene or graph layout');
   const hasScene = Object.hasOwn(input, 'scene');
   const hasLeaves = Object.hasOwn(input, 'leaves');
@@ -159,43 +158,39 @@ export function packScene(
   const corridorIds = new Set<string>();
   const corridorPaths: PathSegment[][] = [];
   const edgePaths = new Array<readonly PathSegment[]>(edges.length);
-  forEachRow(rawCorridors, 'corridors', ({ id, points }, pathIndex) => {
-    checkId(id, 'corridor.id');
-    if (corridorIds.has(id)) {
-      throw new Error(`Duplicate corridor: ${id}`);
-    }
-    corridorIds.add(id);
-    const segments = preparePath(points, origin, id);
-    corridorPaths.push(segments);
-    paths.push({ kind: 'corridors', pathIndex, segments });
-  });
-  forEachRow(rawRoutes, 'routes', ({ edgeId, points }) => {
-    const pathIndex = index.edgeIndices.get(edgeId);
-    if (pathIndex === undefined || edgePaths[pathIndex] !== undefined) {
-      throw new Error(`Invalid route: ${edgeId}`);
-    }
-    const edge = edges[pathIndex]!;
-    const segments = preparePath(points, origin, edgeId);
-    const first = segments[0]!;
-    const last = segments[segments.length - 1]!;
-    checkRouteEnd(edgeId, edge.source, first.startU, first.startV);
-    checkRouteEnd(edgeId, edge.target, last.endU, last.endV);
-    edgePaths[pathIndex] = segments;
-    paths.push({ kind: 'edges', pathIndex, segments });
-  });
+  if (!hasScene) {
+    forEachRow(rawCorridors, 'corridors', ({ id, points }, pathIndex) => {
+      checkId(id, 'corridor.id');
+      if (corridorIds.has(id)) {
+        throw new Error(`Duplicate corridor: ${id}`);
+      }
+      corridorIds.add(id);
+      const segments = preparePath(points, origin, id);
+      corridorPaths.push(segments);
+      paths.push({ kind: 'corridors', pathIndex, segments });
+    });
+    forEachRow(rawRoutes, 'routes', ({ edgeId, points }) => {
+      const pathIndex = index.edgeIndices.get(edgeId);
+      if (pathIndex === undefined || edgePaths[pathIndex] !== undefined) {
+        throw new Error(`Invalid route: ${edgeId}`);
+      }
+      const edge = edges[pathIndex]!;
+      const segments = preparePath(points, origin, edgeId);
+      const first = segments[0]!;
+      const last = segments[segments.length - 1]!;
+      checkRouteEnd(edgeId, edge.source, first.startU, first.startV);
+      checkRouteEnd(edgeId, edge.target, last.endU, last.endV);
+      edgePaths[pathIndex] = segments;
+      paths.push({ kind: 'edges', pathIndex, segments });
+    });
+  }
   const corridorSpans = packPathSpans(corridorPaths);
   const edgeSpans = packPathSpans(edgePaths);
 
-  interface PackedLayoutObject {
-    readonly id: string;
-    readonly containerId: string;
-    readonly u: number;
-    readonly v: number;
-    readonly spanU: number;
-    readonly spanV: number;
-    readonly baseZ: number;
-  }
-  const layoutObjects: PackedLayoutObject[] | undefined = leaves.length > 0 ? [] : undefined;
+  const totalObjects = index.nodes.length + index.landmarks.length;
+  let layoutSpans: Float64Array | undefined = hasScene
+    ? new Float64Array(totalObjects * 2)
+    : undefined;
   const size = { spanU: 1, spanV: 1 };
   function packObject(node: PackedNode, entityIndex: number, kind: 'nodes' | 'landmarks'): void {
     const { id, containerId, ports } = node;
@@ -213,16 +208,9 @@ export function packScene(
     }
     readFootprint(source.footprint, id, size);
     const { spanU, spanV } = size;
-    if (layoutObjects) {
-      layoutObjects.push({
-        id,
-        containerId,
-        u: worldU,
-        v: worldV,
-        spanU,
-        spanV,
-        baseZ: worldZ,
-      });
+    if (layoutSpans) {
+      layoutSpans[row * 2] = spanU;
+      layoutSpans[row * 2 + 1] = spanV;
     }
     const endU = positiveEnd(worldU, spanU, 'footprint width');
     const endV = positiveEnd(worldV, spanV, 'footprint depth');
@@ -260,6 +248,59 @@ export function packScene(
   }
   index.nodes.forEach((node, i) => packObject(node, i, 'nodes'));
   index.landmarks.forEach((mark, i) => packObject(mark, i, 'landmarks'));
+
+  if (layoutSpans) {
+    const spans = layoutSpans;
+    for (let i = 0; i < edges.length; i++) {
+      check((edges[i]!.weight ?? 0) >= 0, 'Invalid routing weight');
+    }
+    buildRouteEnds(
+      {
+        origin,
+        parentFirst: index.parentFirst,
+        parents: index.parents,
+        getPrimary(id) {
+          const primaryIndex = index.primary.get(id);
+          return primaryIndex === undefined ? undefined : fragments[primaryIndex];
+        },
+        leaves,
+        visitObjects(visit) {
+          const nodeCount = index.nodes.length;
+          for (let i = 0; i < nodeCount; i++) {
+            const obj = index.nodes[i]!;
+            const p = index.placements.get(obj.id)!;
+            visit(
+              obj.id,
+              obj.containerId,
+              p.u,
+              p.v,
+              spans[i * 2]!,
+              spans[i * 2 + 1]!,
+              p.baseZ,
+              undefined,
+            );
+          }
+          for (let i = 0; i < index.landmarks.length; i++) {
+            const obj = index.landmarks[i]!;
+            const p = index.placements.get(obj.id)!;
+            const row = nodeCount + i;
+            visit(
+              obj.id,
+              obj.containerId,
+              p.u,
+              p.v,
+              spans[row * 2]!,
+              spans[row * 2 + 1]!,
+              p.baseZ,
+              undefined,
+            );
+          }
+        },
+      },
+      false,
+    );
+    layoutSpans = undefined;
+  }
 
   checkChunkCount((add) => {
     for (const c of drafts) {
@@ -303,52 +344,6 @@ export function packScene(
       include(f.bounds, f.u + port.u, f.v + port.v, port.z);
     }
   });
-
-  if (layoutObjects) {
-    for (let i = 0; i < edges.length; i++) {
-      check((edges[i]!.weight ?? 0) >= 0, 'Invalid routing weight');
-    }
-    const parents = new Map<string, string | null>();
-    for (let i = 0; i < index.containers.length; i++) {
-      const container = index.containers[i]!;
-      parents.set(container.id, container.parentId);
-    }
-    const primaryBoxes = new Map<string, RoutePrimaryBox>();
-    for (let i = 0; i < fragments.length; i++) {
-      const f = fragments[i]!;
-      primaryBoxes.set(f.logicalContainerId, {
-        fragmentId: f.fragmentId,
-        u: f.u,
-        v: f.v,
-        spanU: f.spanU,
-        spanV: f.spanV,
-        ports: index.ports.get(f.logicalContainerId),
-      });
-    }
-    buildRouteIndex({
-      origin,
-      parentFirst: index.parentFirst,
-      parents,
-      primaryBoxes,
-      leaves,
-      visitObjects(visit) {
-        for (let i = 0; i < layoutObjects.length; i++) {
-          const obj = layoutObjects[i]!;
-          visit(
-            obj.id,
-            obj.containerId,
-            obj.u,
-            obj.v,
-            obj.spanU,
-            obj.spanV,
-            obj.baseZ,
-            index.ports.get(obj.id),
-          );
-        }
-      },
-      edges: EMPTY_ROUTE_EDGES,
-    });
-  }
 
   // Merge children after their own contents and descendants have contributed.
   for (let i = index.parentFirst.length - 1; i >= 0; i--) {

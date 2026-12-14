@@ -2,11 +2,14 @@ import { expect, it } from 'vitest';
 import { compileWorldPack, createViewportCamera, Prisms } from '../src/index.js';
 import {
   buildFlatScene,
+  buildSpatialIndex,
   getTransferList,
   layoutGraph,
+  openSnapshot,
   packScene,
   type EdgeRoute,
   type GraphLayout,
+  type PackOptions,
   type SceneSnapshot,
 } from '../src/layout.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
@@ -156,16 +159,189 @@ it('packs layout leaves into the snapshot and validates routing strictly from th
   ).toThrow(RangeError);
 });
 
-it('rejects fragment bounds that exclude the routed primary or its vertical extent', () => {
-  const snapshot = packScene(layout);
-  for (const patch of [{ minU: scene.fragments[1]!.u + 1 }, { minZ: 1 }, { maxHeightZ: 1 }]) {
-    const fragments = snapshot.fragments.map((f) =>
-      f.logicalContainerId === 'child' ? { ...f, bounds: { ...f.bounds, ...patch } } : f,
-    );
+it('validates packScene options, blocks corridor TOCTOU, and validates leaves even without routing', () => {
+  for (const bad of [null, 42, 'bad', true, [], { geometryRevision: -1 }]) {
+    expect(() => packScene(layout, bad as unknown as PackOptions)).toThrow(RangeError);
+  }
+  const corridors: { id: string; points: { u: number; v: number }[] }[] = [];
+  const poisonedScene = {
+    ...layout.scene,
+    corridors,
+    get origin() {
+      corridors.push({
+        id: 'sneaky',
+        points: [
+          { u: 0, v: 0 },
+          { u: 1, v: 0 },
+        ],
+      });
+      return layout.scene.origin;
+    },
+  };
+  const clean = packScene({ scene: poisonedScene, leaves: layout.leaves });
+  expect(clean.corridorIds).toEqual([]);
+  expect(clean.corridorSpans.startU).toHaveLength(0);
+  expect(prepareScene(clean, world, 'toctou-free', { routing: true }).routing).toBeDefined();
+
+  // Schema v4 validates snapshot.leaves even when routing is disabled.
+  const base = packScene(layout);
+  const missingLeaves = { ...base, leaves: undefined } as unknown as SceneSnapshot;
+  const badLeaf = {
+    ...base,
+    leaves: [{ ...base.leaves[0]!, spanU: 0 }],
+  } as unknown as SceneSnapshot;
+  for (const invalid of [missingLeaves, badLeaf]) {
+    expect(() => buildSpatialIndex(invalid)).toThrow(RangeError);
+    expect(() => prepareScene(invalid, world, 'no-routing')).toThrow(RangeError);
+  }
+  // Invalid containerAccents throw RangeError, never raw TypeError.
+  for (const bad of [null, 42, {}, 'ab', ['x']]) {
     expect(() =>
-      prepareScene({ ...snapshot, fragments }, world, 'test', { routing: true }),
+      prepareScene(base, world, 'bad-accents', {
+        containerAccents: bad as unknown as ReadonlyMap<string, string>,
+      }),
     ).toThrow(RangeError);
   }
+});
+
+it('rejects local coordinate precision loss at 2^52 origins and rejects openSnapshot/edges TOCTOU', () => {
+  const farLayout = layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        {
+          id: 'a',
+          containerId: 'root',
+          footprint: [3, 4],
+          ports: [{ id: 'p', side: 'vMin', u: 1, v: 0, z: 0 }],
+        },
+        {
+          id: 'b',
+          containerId: 'root',
+          footprint: [3, 4],
+          ports: [{ id: 'p', side: 'vMin', u: 1, v: 0, z: 0 }],
+        },
+      ],
+      landmarks: [],
+      edges: [
+        {
+          id: 'ab',
+          source: { entityId: 'a', portId: 'p' },
+          target: { entityId: 'b', portId: 'p' },
+          directed: true,
+        },
+      ],
+    },
+    { origin: { u: 2 ** 52, v: 0 }, minFreeSlots: 0, reserveRatio: 0 },
+  );
+  const far = packScene(farLayout);
+  expect(prepareScene(far, world, 'far-ok', { routing: true }).routing).toBeDefined();
+  const drifted = structuredClone(far);
+  drifted.chunks[0]!.nodes.u[0] = Math.fround(1.4999999);
+  expect(() => prepareScene(drifted, world, 'far-drifted', { routing: true })).toThrow(RangeError);
+
+  // openSnapshot checks chunk buffers after corridorSpans/edgeSpans getters run.
+  const detaching = packScene(layout);
+  const { corridorSpans } = detaching;
+  Object.defineProperty(detaching, 'corridorSpans', {
+    get() {
+      const buf = detaching.chunks[0]!.origin.buffer;
+      structuredClone(buf, { transfer: [buf] });
+      return corridorSpans;
+    },
+  });
+  expect(() => openSnapshot(detaching)).toThrow(RangeError);
+
+  // Mutating edges.length mid-iteration during routing validation is rejected.
+  const mutEdges = packScene(layout);
+  const list = [...mutEdges.edges];
+  const first = list[0]!;
+  Object.defineProperty(list, 0, {
+    get() {
+      list.length = 0;
+      return first;
+    },
+  });
+  expect(() =>
+    prepareScene({ ...mutEdges, edges: list }, world, 'mut-edges', { routing: true }),
+  ).toThrow(RangeError);
+});
+
+it('reveals an empty unary wrapper and its empty leaf only once the wrapper opens', () => {
+  const unaryEmpty = layoutGraph(
+    {
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'wrap', parentId: 'root' },
+        { id: 'empty', parentId: 'wrap' },
+        { id: 'peer', parentId: 'root' },
+      ],
+      nodes: [{ id: 'n', containerId: 'peer' }],
+      landmarks: [],
+      edges: [
+        {
+          id: 'e-wrap',
+          source: { entityId: 'wrap' },
+          target: { entityId: 'peer' },
+          directed: true,
+        },
+        {
+          id: 'e-leaf',
+          source: { entityId: 'empty' },
+          target: { entityId: 'peer' },
+          directed: true,
+        },
+      ],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+  const snapshot = packScene(unaryEmpty);
+  const binding = prepareScene(snapshot, world, 'unary-empty', {
+    routing: true,
+    lod: { maxInstances: 1000 },
+  });
+  const index = buildTargetIndex(snapshot);
+  const views = createRegionView(index, binding.overview!);
+  const { regions, regionByFragment } = binding.overview!.model;
+  const rootPart = regionByFragment[0]!;
+  const wrapPart = regionByFragment[1]!;
+  const emptyPart = regionByFragment[2]!;
+  const peerPart = regionByFragment[3]!;
+  const camera = createViewportCamera({
+    mode: 'plan',
+    widthCss: 800,
+    heightCss: 600,
+    centerU: 5,
+    centerV: 5,
+    zoom: 40,
+  });
+  const reqWrap = prepareHighlight(binding.routing!, index, 'e-wrap', 1000);
+  const reqLeaf = prepareHighlight(binding.routing!, index, 'e-leaf', 1000);
+
+  const wrapClosed = new Uint8Array(regions.length);
+  wrapClosed[rootPart] = OPEN;
+  wrapClosed[wrapPart] = SUMMARY;
+  wrapClosed[peerPart] = FULL;
+  const closedView = views.prepare(camera, {
+    level: wrapClosed,
+    active: [rootPart, wrapPart, peerPart],
+    requiredInstances: null,
+  });
+  expect(reqWrap.admit(camera, 1000, closedView)).toBe('hidden');
+  expect(reqLeaf.admit(camera, 1000, closedView)).toBe('hidden');
+
+  const wrapOpen = new Uint8Array(regions.length);
+  wrapOpen[rootPart] = OPEN;
+  wrapOpen[wrapPart] = OPEN;
+  wrapOpen[emptyPart] = SUMMARY;
+  wrapOpen[peerPart] = FULL;
+  const openView = views.prepare(camera, {
+    level: wrapOpen,
+    active: [rootPart, wrapPart, emptyPart, peerPart],
+    requiredInstances: null,
+  });
+  expect(reqWrap.admit(camera, 1000, openView)).toBe('shown');
+  expect(reqLeaf.admit(camera, 1000, openView)).toBe('shown');
 });
 
 it('captures snapshot metadata once and resists shadowed iterators, lengths and mutating getters', () => {
@@ -173,6 +349,16 @@ it('captures snapshot metadata once and resists shadowed iterators, lengths and 
   const control = packScene(layout);
   const baselineBounds = prepareScene(control, world, 'test', { routing: true }).bounds;
   Object.defineProperty(control.chunks, Symbol.iterator, { value: () => [].values() });
+  Object.defineProperty(control.chunks, 'map', {
+    value: () => {
+      throw new Error('unexpected chunks.map');
+    },
+  });
+  Object.defineProperty(control.fragments, 'map', {
+    value: () => {
+      throw new Error('unexpected fragments.map');
+    },
+  });
   Object.defineProperty(control.containers, Symbol.iterator, { value: () => [].values() });
   Object.defineProperty(control.edges, Symbol.iterator, { value: () => [].values() });
   for (const chunk of control.chunks) {
@@ -182,6 +368,8 @@ it('captures snapshot metadata once and resists shadowed iterators, lengths and 
   const bound = prepareScene(control, world, 'test', { routing: true, lod: { maxInstances: 200 } });
   expect(bound.bounds).toEqual(baselineBounds);
   expect(bound.routing).toBeDefined();
+  const noopBackend = { setChunk() {}, setOverlay() {} };
+  expect(() => createHighlights(noopBackend, control, world, 'hl:', {}, false)).not.toThrow();
 
   // A mutating edge ID getter must be read once and never bypass duplicate detection.
   const dup = packScene(layout);
@@ -296,7 +484,7 @@ it('reveals an empty leaf container endpoint in adaptive LOD when its parent is 
     requiredInstances: null,
   });
   for (const req of reqs) {
-    expect(req.admit(camera, 1000, index, closedView)).toBe('hidden');
+    expect(req.admit(camera, 1000, closedView)).toBe('hidden');
   }
 
   const openLevel = new Uint8Array(regions.length);
@@ -309,7 +497,7 @@ it('reveals an empty leaf container endpoint in adaptive LOD when its parent is 
     requiredInstances: null,
   });
   for (const req of reqs) {
-    expect(req.admit(camera, 1000, index, openView)).toBe('shown');
+    expect(req.admit(camera, 1000, openView)).toBe('shown');
   }
 });
 

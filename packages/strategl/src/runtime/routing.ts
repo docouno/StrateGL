@@ -21,12 +21,7 @@ export interface RequestedEdge {
   readonly cost: number;
   install(backend: RouteBackend): void;
   release(backend: RouteBackend): void;
-  admit(
-    camera: CameraView,
-    available: number,
-    index?: TargetIndex,
-    view?: RegionView,
-  ): EdgeHighlight['status'];
+  admit(camera: CameraView, available: number, view?: RegionView): EdgeHighlight['status'];
   append(out: string[]): void;
 }
 
@@ -72,16 +67,17 @@ export function prepareHighlight(
   edgeId: string,
   budget: number,
 ): RequestedEdge {
-  const traced = routeEdgePath(routing, edgeId);
-  const source = endpointBounds(routing, index, traced.sourceId);
-  const target = endpointBounds(routing, index, traced.targetId);
-  const sliced = traced.route ? routeSections(traced.route, routing.origin, budget) : undefined;
+  const { edgeId: resolvedId, sourceId, targetId, route } = routeEdgePath(routing, edgeId);
+  const blocked = !route;
+  const source = endpointBounds(routing, index, sourceId);
+  const target = endpointBounds(routing, index, targetId);
+  const sliced = route ? routeSections(route, routing.origin, budget) : undefined;
   const cost = sliced?.cost ?? 0;
   let pending: Map<string, RouteCell> | undefined = sliced?.cells;
   const pages: string[] = [];
 
   return {
-    edgeId: traced.edgeId,
+    edgeId: resolvedId,
     cost,
     install(backend) {
       if (!pending) {
@@ -105,8 +101,8 @@ export function prepareHighlight(
         backend.setChunk(pages[i]!, null);
       }
     },
-    admit(camera, available, targetIndex, view) {
-      if (!sliced) {
+    admit(camera, available, view) {
+      if (blocked) {
         return 'blocked';
       }
       const visible =
@@ -114,8 +110,8 @@ export function prepareHighlight(
         intersects(camera, target) &&
         (!view ||
           (!view.targets.unsupported &&
-            revealed(traced.sourceId, targetIndex!, view) &&
-            revealed(traced.targetId, targetIndex!, view)));
+            revealed(sourceId, index, view) &&
+            revealed(targetId, index, view)));
       if (!visible) {
         return 'hidden';
       }

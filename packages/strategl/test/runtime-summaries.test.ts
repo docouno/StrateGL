@@ -108,7 +108,7 @@ function prepare(scene: PlacedScene, lod = false) {
         { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
         () => true,
       );
-      const view = lod.prepare(0, 0, true);
+      const view = lod.prepare(0, 0, true)!;
       visible = view.visibleInstances;
       expect(lod.append(view, ids)).toBeLessThanOrEqual(budget);
     } else {
@@ -445,7 +445,7 @@ it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit f
   function show(center: number, margin = 0) {
     camera.flyTo({ centerU: center, centerV: center, zoom: 1 }, 0);
     reads.mockClear();
-    const count = lod.append(lod.prepare(margin, 0, true), []);
+    const count = lod.append(lod.prepare(margin, 0, true)!, []);
     expect(count).toBe(lod.selection.cost);
     expect(reads.mock.calls.length).toBeLessThan(128);
     return count;

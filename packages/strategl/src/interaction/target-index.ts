@@ -118,12 +118,22 @@ const ROLES_BY_MASK: readonly (readonly HighlightRole[])[] = /* @__PURE__ */ (()
     Object.freeze(['selected', 'hovered', 'focused'] as const),
   ]))();
 
-export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
+export function buildTargetIndexFromValidated(
+  snapshot: SceneSnapshot,
+  validated: ValidatedTargetData,
+): TargetIndex {
   return {
     snapshot,
     view: undefined,
-    ...validateSceneSnapshot(snapshot, { collectTargets: true }),
+    ...validated,
   };
+}
+
+export function buildTargetIndex(snapshot: SceneSnapshot): TargetIndex {
+  return buildTargetIndexFromValidated(
+    snapshot,
+    validateSceneSnapshot(snapshot, { targetsOnly: true }),
+  );
 }
 
 function isContainerSlot(index: TargetIndex, slot: number): boolean {
