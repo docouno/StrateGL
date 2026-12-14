@@ -284,29 +284,35 @@ async function hashPorts(
 const FAST_ATTR_LIMIT = 32;
 const fastAttrValues = new Array<unknown>(FAST_ATTR_LIMIT);
 
-/** Synchronous fast path for small flat attribute maps; returns false if async streaming is needed. */
-function hashAttributesFast(hasher: PageHasher, attrs: Attributes): boolean {
+interface PendingAttributes {
+  readonly keys: readonly string[];
+  readonly prefix: readonly unknown[];
+}
+
+/** Synchronous fast path for small flat attribute maps; returns captured keys/prefix if async streaming is needed. */
+function hashAttributesFast(hasher: PageHasher, attrs: Attributes): PendingAttributes | undefined {
   check(isPlainObject(attrs), 'Invalid graph cache attributes');
   const keys = Object.keys(attrs);
   const count = keys.length;
   if (count === 0) {
     hasher.byte(8);
     hasher.u32(0);
-    return true;
-  }
-  if (count > FAST_ATTR_LIMIT) {
-    return false;
+    return undefined;
   }
   if (count > 1) {
     keys.sort();
+  }
+  if (count > FAST_ATTR_LIMIT) {
+    return { keys, prefix: [] };
   }
   try {
     for (let i = 0; i < count; i++) {
       const k = keys[i]!;
       if (k.length > INLINE_STR_LIMIT) {
-        return false;
+        return { keys, prefix: fastAttrValues.slice(0, i) };
       }
       const v = attrs[k];
+      fastAttrValues[i] = v;
       if (
         v !== null &&
         v !== undefined &&
@@ -314,9 +320,8 @@ function hashAttributesFast(hasher: PageHasher, attrs: Attributes): boolean {
         typeof v !== 'boolean' &&
         !(typeof v === 'string' && v.length <= INLINE_STR_LIMIT)
       ) {
-        return false;
+        return { keys, prefix: fastAttrValues.slice(0, i + 1) };
       }
-      fastAttrValues[i] = v;
     }
     hasher.byte(8);
     hasher.u32(count);
@@ -333,7 +338,7 @@ function hashAttributesFast(hasher: PageHasher, attrs: Attributes): boolean {
         hasher.byte(v === null ? 0 : 1);
       }
     }
-    return true;
+    return undefined;
   } finally {
     fastAttrValues.fill(undefined, 0, count);
   }
@@ -341,15 +346,11 @@ function hashAttributesFast(hasher: PageHasher, attrs: Attributes): boolean {
 
 async function hashAttributes(
   hasher: PageHasher,
-  attrs: Attributes | undefined,
+  attrs: Attributes,
   signal: AbortSignal,
+  pending: PendingAttributes,
 ): Promise<void> {
-  if (attrs === undefined) {
-    hasher.byte(1);
-    return;
-  }
-  check(isPlainObject(attrs), 'Invalid graph cache attributes');
-  const keys = Object.keys(attrs).sort();
+  const { keys, prefix } = pending;
   hasher.byte(8);
   hasher.u32(keys.length);
   for (let i = 0; i < keys.length; i++) {
@@ -359,7 +360,7 @@ async function hashAttributes(
     } else {
       await hasher.str(k, signal);
     }
-    const v = attrs[k];
+    const v = i < prefix.length ? prefix[i] : attrs[k];
     if (typeof v === 'number') {
       hasher.f64(v);
     } else if (typeof v === 'string') {
@@ -398,25 +399,26 @@ async function hashGraphInput(
     check(Object.hasOwn(containers, i), 'Sparse graph cache containers');
     const c = containers[i]!;
     check(hasPlainObject(c), 'Invalid graph cache container');
-    if (typeof c.id === 'string' && c.id.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(c.id);
+    const { id, parentId, ports } = c;
+    if (typeof id === 'string' && id.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(id);
     } else {
-      await hasher.str(c.id, signal);
+      await hasher.str(id, signal);
     }
-    if (c.parentId === null) {
+    if (parentId === null) {
       hasher.byte(0);
-    } else if (typeof c.parentId === 'string' && c.parentId.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(c.parentId);
+    } else if (typeof parentId === 'string' && parentId.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(parentId);
     } else {
-      await hasher.str(c.parentId, signal);
+      await hasher.str(parentId, signal);
     }
-    if (c.ports === undefined) {
+    if (ports === undefined) {
       hasher.byte(1);
-    } else if (isArrayObject(c.ports) && c.ports.length === 0) {
+    } else if (isArrayObject(ports) && ports.length === 0) {
       hasher.byte(6);
       hasher.u32(0);
     } else {
-      await hashPorts(hasher, c.ports, signal);
+      await hashPorts(hasher, ports, signal);
     }
     if (hasher.needsFlush()) {
       await hasher.flushPages(signal);
@@ -427,44 +429,51 @@ async function hashGraphInput(
     check(Object.hasOwn(nodes, i), 'Sparse graph cache nodes');
     const n = nodes[i]!;
     check(hasPlainObject(n), 'Invalid graph cache node');
-    if (typeof n.id === 'string' && n.id.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(n.id);
+    const { id, containerId, footprint, heightEnvelope, ports, attributes } = n;
+    if (typeof id === 'string' && id.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(id);
     } else {
-      await hasher.str(n.id, signal);
+      await hasher.str(id, signal);
     }
-    if (typeof n.containerId === 'string' && n.containerId.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(n.containerId);
+    if (typeof containerId === 'string' && containerId.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(containerId);
     } else {
-      await hasher.str(n.containerId, signal);
+      await hasher.str(containerId, signal);
     }
-    if (n.footprint === undefined) {
+    if (footprint === undefined) {
       hasher.byte(1);
     } else {
       check(
-        isArrayObject(n.footprint) && n.footprint.length === 2,
+        isArrayObject(footprint) &&
+          footprint.length === 2 &&
+          Object.hasOwn(footprint, 0) &&
+          Object.hasOwn(footprint, 1),
         'Invalid graph cache footprint',
       );
       hasher.byte(6);
-      hasher.f64(n.footprint[0]);
-      hasher.f64(n.footprint[1]);
+      hasher.f64(footprint[0]);
+      hasher.f64(footprint[1]);
     }
-    if (n.heightEnvelope === undefined) {
+    if (heightEnvelope === undefined) {
       hasher.byte(1);
     } else {
-      hasher.f64(n.heightEnvelope);
+      hasher.f64(heightEnvelope);
     }
-    if (n.ports === undefined) {
+    if (ports === undefined) {
       hasher.byte(1);
-    } else if (isArrayObject(n.ports) && n.ports.length === 0) {
+    } else if (isArrayObject(ports) && ports.length === 0) {
       hasher.byte(6);
       hasher.u32(0);
     } else {
-      await hashPorts(hasher, n.ports, signal);
+      await hashPorts(hasher, ports, signal);
     }
-    if (n.attributes === undefined) {
+    if (attributes === undefined) {
       hasher.byte(1);
-    } else if (!hashAttributesFast(hasher, n.attributes)) {
-      await hashAttributes(hasher, n.attributes, signal);
+    } else {
+      const pending = hashAttributesFast(hasher, attributes);
+      if (pending !== undefined) {
+        await hashAttributes(hasher, attributes, signal, pending);
+      }
     }
     if (hasher.needsFlush()) {
       await hasher.flushPages(signal);
@@ -475,49 +484,56 @@ async function hashGraphInput(
     check(Object.hasOwn(landmarks, i), 'Sparse graph cache landmarks');
     const lm = landmarks[i]!;
     check(hasPlainObject(lm), 'Invalid graph cache landmark');
-    if (typeof lm.id === 'string' && lm.id.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(lm.id);
+    const { id, containerId, kind, footprint, heightEnvelope, ports, attributes } = lm;
+    if (typeof id === 'string' && id.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(id);
     } else {
-      await hasher.str(lm.id, signal);
+      await hasher.str(id, signal);
     }
-    if (typeof lm.containerId === 'string' && lm.containerId.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(lm.containerId);
+    if (typeof containerId === 'string' && containerId.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(containerId);
     } else {
-      await hasher.str(lm.containerId, signal);
+      await hasher.str(containerId, signal);
     }
-    if (typeof lm.kind === 'string' && lm.kind.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(lm.kind);
+    if (typeof kind === 'string' && kind.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(kind);
     } else {
-      await hasher.str(lm.kind, signal);
+      await hasher.str(kind, signal);
     }
-    if (lm.footprint === undefined) {
+    if (footprint === undefined) {
       hasher.byte(1);
     } else {
       check(
-        isArrayObject(lm.footprint) && lm.footprint.length === 2,
+        isArrayObject(footprint) &&
+          footprint.length === 2 &&
+          Object.hasOwn(footprint, 0) &&
+          Object.hasOwn(footprint, 1),
         'Invalid graph cache footprint',
       );
       hasher.byte(6);
-      hasher.f64(lm.footprint[0]);
-      hasher.f64(lm.footprint[1]);
+      hasher.f64(footprint[0]);
+      hasher.f64(footprint[1]);
     }
-    if (lm.heightEnvelope === undefined) {
+    if (heightEnvelope === undefined) {
       hasher.byte(1);
     } else {
-      hasher.f64(lm.heightEnvelope);
+      hasher.f64(heightEnvelope);
     }
-    if (lm.ports === undefined) {
+    if (ports === undefined) {
       hasher.byte(1);
-    } else if (isArrayObject(lm.ports) && lm.ports.length === 0) {
+    } else if (isArrayObject(ports) && ports.length === 0) {
       hasher.byte(6);
       hasher.u32(0);
     } else {
-      await hashPorts(hasher, lm.ports, signal);
+      await hashPorts(hasher, ports, signal);
     }
-    if (lm.attributes === undefined) {
+    if (attributes === undefined) {
       hasher.byte(1);
-    } else if (!hashAttributesFast(hasher, lm.attributes)) {
-      await hashAttributes(hasher, lm.attributes, signal);
+    } else {
+      const pending = hashAttributesFast(hasher, attributes);
+      if (pending !== undefined) {
+        await hashAttributes(hasher, attributes, signal, pending);
+      }
     }
     if (hasher.needsFlush()) {
       await hasher.flushPages(signal);
@@ -527,52 +543,56 @@ async function hashGraphInput(
   for (let i = 0; i < edges.length; i++) {
     check(Object.hasOwn(edges, i), 'Sparse graph cache edges');
     const e = edges[i]!;
+    check(hasPlainObject(e), 'Invalid graph cache edge');
+    const { id, source, target, directed, weight, metadata } = e;
     check(
-      hasPlainObject(e) &&
-        hasPlainObject(e.source) &&
-        hasPlainObject(e.target) &&
-        typeof e.directed === 'boolean',
+      hasPlainObject(source) && hasPlainObject(target) && typeof directed === 'boolean',
       'Invalid graph cache edge',
     );
-    if (typeof e.id === 'string' && e.id.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(e.id);
+    const { entityId: sourceEntityId, portId: sourcePortId } = source;
+    const { entityId: targetEntityId, portId: targetPortId } = target;
+    if (typeof id === 'string' && id.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(id);
     } else {
-      await hasher.str(e.id, signal);
+      await hasher.str(id, signal);
     }
-    if (typeof e.source.entityId === 'string' && e.source.entityId.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(e.source.entityId);
+    if (typeof sourceEntityId === 'string' && sourceEntityId.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(sourceEntityId);
     } else {
-      await hasher.str(e.source.entityId, signal);
+      await hasher.str(sourceEntityId, signal);
     }
-    if (e.source.portId === undefined) {
+    if (sourcePortId === undefined) {
       hasher.byte(1);
-    } else if (typeof e.source.portId === 'string' && e.source.portId.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(e.source.portId);
+    } else if (typeof sourcePortId === 'string' && sourcePortId.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(sourcePortId);
     } else {
-      await hasher.str(e.source.portId, signal);
+      await hasher.str(sourcePortId, signal);
     }
-    if (typeof e.target.entityId === 'string' && e.target.entityId.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(e.target.entityId);
+    if (typeof targetEntityId === 'string' && targetEntityId.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(targetEntityId);
     } else {
-      await hasher.str(e.target.entityId, signal);
+      await hasher.str(targetEntityId, signal);
     }
-    if (e.target.portId === undefined) {
+    if (targetPortId === undefined) {
       hasher.byte(1);
-    } else if (typeof e.target.portId === 'string' && e.target.portId.length <= INLINE_STR_LIMIT) {
-      hasher.strSync(e.target.portId);
+    } else if (typeof targetPortId === 'string' && targetPortId.length <= INLINE_STR_LIMIT) {
+      hasher.strSync(targetPortId);
     } else {
-      await hasher.str(e.target.portId, signal);
+      await hasher.str(targetPortId, signal);
     }
-    hasher.byte(e.directed ? 2 : 3);
-    if (e.weight === undefined) {
+    hasher.byte(directed ? 2 : 3);
+    if (weight === undefined) {
       hasher.byte(1);
     } else {
-      hasher.f64(e.weight);
+      hasher.f64(weight);
     }
-    if (e.metadata === undefined) {
+    if (metadata === undefined) {
       hasher.byte(1);
-    } else if (!hashAttributesFast(hasher, e.metadata)) {
-      await hashAttributes(hasher, e.metadata, signal);
+    } else {
+      const pending = hashAttributesFast(hasher, metadata);
+      if (pending !== undefined) {
+        await hashAttributes(hasher, metadata, signal, pending);
+      }
     }
     if (hasher.needsFlush()) {
       await hasher.flushPages(signal);
@@ -769,6 +789,9 @@ async function hashWirePayload(
     for (let k = 0; k < r.children.length; k++) {
       check(Object.hasOwn(r.children, k), 'Sparse graph cache children');
       hasher.u32(r.children[k]!);
+      if (k && !(k & 4095) && hasher.needsFlush()) {
+        await hasher.flushPages(signal);
+      }
     }
     hasher.u32(r.rows.length);
     for (let k = 0; k < r.rows.length; k++) {
@@ -953,11 +976,19 @@ function cloneWireBuffers(payload: WireComplete): ClonedWireBuffers {
   };
 }
 
-function copyNumberList(raw: unknown, label: string): number[] {
+function* copyNumberListSteps(
+  raw: unknown,
+  label: string,
+  work: { count: number },
+): Generator<void, number[]> {
   check(Array.isArray(raw), label);
   const arr: readonly unknown[] = raw;
   const out = new Array<number>(arr.length);
   for (let i = 0; i < arr.length; i++) {
+    if (++work.count >= 4096) {
+      work.count = 0;
+      yield;
+    }
     check(Object.hasOwn(arr, i), label);
     const v = arr[i];
     check(typeof v === 'number', label);
@@ -972,8 +1003,10 @@ function* cloneWireMetadata(
   cloned: ClonedWireBuffers,
 ): Generator<void, WireComplete> {
   const { snapshot, model } = payload;
-  check(isPlainObject(snapshot.origin), 'Invalid snapshot origin');
-  const rawRows = snapshot.fragments.rows;
+  const { schemaVersion, geometryRevision, origin: rawOrigin, fragments: rawFragments } = snapshot;
+  check(isPlainObject(rawOrigin) && isPlainObject(rawFragments), 'Invalid snapshot origin');
+  const { u: originU, v: originV } = rawOrigin;
+  const rawRows = rawFragments.rows;
   check(Array.isArray(rawRows), 'Invalid fragment rows');
   const rows = new Array<WireComplete['snapshot']['fragments']['rows'][number]>(rawRows.length);
   for (let i = 0; i < rawRows.length; i++) {
@@ -982,101 +1015,115 @@ function* cloneWireMetadata(
     }
     check(Object.hasOwn(rawRows, i), 'Sparse fragment rows');
     const f = rawRows[i]!;
-    check(isPlainObject(f) && isPlainObject(f.bounds), 'Invalid fragment row');
+    check(isPlainObject(f), 'Invalid fragment row');
+    const { u, v, spanU, spanV, bounds: rawBounds } = f;
+    check(isPlainObject(rawBounds), 'Invalid fragment row');
+    const { minU, minV, minZ, maxU, maxV, maxHeightZ } = rawBounds;
     rows[i] = {
-      u: f.u,
-      v: f.v,
-      spanU: f.spanU,
-      spanV: f.spanV,
-      bounds: {
-        minU: f.bounds.minU,
-        minV: f.bounds.minV,
-        minZ: f.bounds.minZ,
-        maxU: f.bounds.maxU,
-        maxV: f.bounds.maxV,
-        maxHeightZ: f.bounds.maxHeightZ,
-      },
+      u,
+      v,
+      spanU,
+      spanV,
+      bounds: { minU, minV, minZ, maxU, maxV, maxHeightZ },
     };
   }
 
-  const rawRegions = model.regions;
+  const { root: modelRoot, regions: rawRegions } = model;
   check(Array.isArray(rawRegions), 'Invalid summary regions');
   const sharedCells = new Map<readonly number[], number[]>();
   const sharedPeaks = new Map<object, WireComplete['model']['regions'][number]['peak']>();
   const regions = new Array<WireComplete['model']['regions'][number]>(rawRegions.length);
-  let rowWork = 0;
+  const work = { count: 0 };
   for (let i = 0; i < rawRegions.length; i++) {
     if (i && !(i % 256)) {
       yield;
     }
     check(Object.hasOwn(rawRegions, i), 'Sparse summary regions');
     const r = rawRegions[i]!;
-    check(isPlainObject(r) && isPlainObject(r.bounds), 'Invalid summary region');
-    let cellsCopy = sharedCells.get(r.cells);
+    check(isPlainObject(r), 'Invalid summary region');
+    const {
+      kind,
+      fragmentIndex,
+      parent,
+      end,
+      level,
+      tileU,
+      tileV,
+      extent,
+      count,
+      occupiedArea,
+      density,
+      heightSum,
+      meanHeight,
+      bounds: rawBounds,
+      children: rawChildren,
+      rows: rawRegionRows,
+      cells: rawCells,
+      peak: rawPeak,
+    } = r;
+    check(isPlainObject(rawBounds), 'Invalid summary region');
+    const { minU, minV, minZ, maxU, maxV, maxHeightZ } = rawBounds;
+    let cellsCopy = sharedCells.get(rawCells);
     if (!cellsCopy) {
-      cellsCopy = copyNumberList(r.cells, 'Invalid summary cell ranks');
-      sharedCells.set(r.cells, cellsCopy);
+      cellsCopy = yield* copyNumberListSteps(rawCells, 'Invalid summary cell ranks', work);
+      sharedCells.set(rawCells, cellsCopy);
     }
-    const rowsCopy = copyNumberList(r.rows, 'Invalid summary rows');
-    rowWork += rowsCopy.length;
-    if (rowWork >= 8192) {
-      rowWork = 0;
-      yield;
-    }
+    const rowsCopy = yield* copyNumberListSteps(rawRegionRows, 'Invalid summary rows', work);
+    const childrenCopy = yield* copyNumberListSteps(rawChildren, 'Invalid summary children', work);
     let peakCopy: WireComplete['model']['regions'][number]['peak'] = null;
-    if (r.peak !== null) {
-      const existing = sharedPeaks.get(r.peak);
+    if (rawPeak !== null) {
+      const existing = sharedPeaks.get(rawPeak);
       if (existing !== undefined) {
         peakCopy = existing;
       } else {
-        check(isPlainObject(r.peak), 'Invalid summary peak');
-        const p = r.peak;
+        check(isPlainObject(rawPeak), 'Invalid summary peak');
+        const {
+          address: rawAddress,
+          fragmentIndex: peakFragmentIndex,
+          rank,
+          u,
+          v,
+          spanU,
+          spanV,
+          heightEnvelope,
+          height,
+        } = rawPeak;
         let addressCopy = null;
-        if (p.address !== null) {
-          check(isPlainObject(p.address), 'Invalid summary peak address');
-          addressCopy = {
-            chunk: p.address.chunk,
-            kind: p.address.kind,
-            row: p.address.row,
-          };
+        if (rawAddress !== null) {
+          check(isPlainObject(rawAddress), 'Invalid summary peak address');
+          const { chunk, kind: addrKind, row } = rawAddress;
+          addressCopy = { chunk, kind: addrKind, row };
         }
         peakCopy = {
           address: addressCopy,
-          fragmentIndex: p.fragmentIndex,
-          rank: p.rank,
-          u: p.u,
-          v: p.v,
-          spanU: p.spanU,
-          spanV: p.spanV,
-          heightEnvelope: p.heightEnvelope,
-          height: p.height,
+          fragmentIndex: peakFragmentIndex,
+          rank,
+          u,
+          v,
+          spanU,
+          spanV,
+          heightEnvelope,
+          height,
         };
-        sharedPeaks.set(r.peak, peakCopy);
+        sharedPeaks.set(rawPeak, peakCopy);
       }
     }
     regions[i] = {
-      kind: r.kind,
-      fragmentIndex: r.fragmentIndex,
-      parent: r.parent,
-      end: r.end,
-      level: r.level,
-      tileU: r.tileU,
-      tileV: r.tileV,
-      extent: r.extent,
-      count: r.count,
-      occupiedArea: r.occupiedArea,
-      density: r.density,
-      heightSum: r.heightSum,
-      meanHeight: r.meanHeight,
-      bounds: {
-        minU: r.bounds.minU,
-        minV: r.bounds.minV,
-        minZ: r.bounds.minZ,
-        maxU: r.bounds.maxU,
-        maxV: r.bounds.maxV,
-        maxHeightZ: r.bounds.maxHeightZ,
-      },
-      children: copyNumberList(r.children, 'Invalid summary children'),
+      kind,
+      fragmentIndex,
+      parent,
+      end,
+      level,
+      tileU,
+      tileV,
+      extent,
+      count,
+      occupiedArea,
+      density,
+      heightSum,
+      meanHeight,
+      bounds: { minU, minV, minZ, maxU, maxV, maxHeightZ },
+      children: childrenCopy,
       rows: rowsCopy,
       cells: cellsCopy,
       peak: peakCopy,
@@ -1087,14 +1134,14 @@ function* cloneWireMetadata(
     index: cloned.index,
     overviewIndex: cloned.overviewIndex,
     snapshot: {
-      schemaVersion: snapshot.schemaVersion,
-      geometryRevision: snapshot.geometryRevision,
-      origin: { u: snapshot.origin.u, v: snapshot.origin.v },
+      schemaVersion,
+      geometryRevision,
+      origin: { u: originU, v: originV },
       fragments: { owners: cloned.fragmentOwners, rows },
       chunks: cloned.chunks,
     },
     model: {
-      root: model.root,
+      root: modelRoot,
       regionByFragment: cloned.regionByFragment,
       regionByRank: cloned.regionByRank,
       regions,
@@ -1120,21 +1167,22 @@ export function captureSnapshot(
     return STALE_VERSION;
   }
   const stored = cache as unknown as StoredGraphSnapshot;
+  const { fingerprint: storedFingerprint, checksum, payload } = stored;
   if (
-    typeof stored.fingerprint !== 'string' ||
-    typeof stored.checksum !== 'string' ||
-    !isPlainObject(stored.payload) ||
-    stored.payload.phase !== 'complete'
+    typeof storedFingerprint !== 'string' ||
+    typeof checksum !== 'string' ||
+    !isPlainObject(payload) ||
+    payload.phase !== 'complete'
   ) {
     return UNKNOWN_FORMAT;
   }
-  const buffers = cloneWireBuffers(stored.payload);
+  const buffers = cloneWireBuffers(payload);
   return {
     format: FORMAT,
     version,
-    fingerprint: stored.fingerprint,
-    checksum: stored.checksum,
-    rawPayload: stored.payload,
+    fingerprint: storedFingerprint,
+    checksum,
+    rawPayload: payload,
     buffers,
   };
 }

@@ -121,7 +121,7 @@ export interface Group extends Box {
 function* preorder(
   size: number,
   root: Group | undefined,
-  budget: ReadBudget,
+  budget?: ReadBudget,
 ): Generator<void, Group[]> {
   if (!root) {
     throw new Error('Missing root container');
@@ -132,13 +132,13 @@ function* preorder(
     const group = pending.pop()!;
     group.index = order.length;
     order.push(group);
-    if (budget.spent()) {
+    if (budget?.spent()) {
       yield;
     }
     // Unary wrappers do not count as a branch for the spacing profile.
     const nested = group.nested || group.children.length > 1 || group.members.length > 0;
     for (let i = group.children.length - 1; i >= 0; i--) {
-      if (budget.spent()) {
+      if (budget?.spent()) {
         yield;
       }
       const child = group.children[i]!;
@@ -221,7 +221,7 @@ export function prepareGraph(graph: GraphInput): PreparedGraph {
     owners[rank] = owner;
   }
   return {
-    order: drain(preorder(groups.size, root, new ReadBudget())),
+    order: drain(preorder(groups.size, root)),
     owners,
     containers,
     spanU,

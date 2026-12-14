@@ -9,7 +9,7 @@ import {
 import { FULL } from '../src/layout/detail.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import { readGraph } from '../src/layout/graph.js';
-import type { LayoutOptions } from '../src/layout/model.js';
+import type { LayoutGraph, LayoutOptions } from '../src/layout/model.js';
 import { drain } from '../src/layout/steps.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
@@ -489,13 +489,15 @@ it('recovers lazy primary ground state after a WebGL context loss inside ensureG
     contextLost: false,
     installSceneChunk(id: string, chunk: ChunkData, overlay?: RenderOverlay) {
       base.installSceneChunk(id, chunk, overlay);
-      if (!lostOnce && id.includes(':p') && id.includes(':g')) {
+      if (!lostOnce && !id.startsWith('ctx:p0:') && id.includes(':p') && id.includes(':g')) {
         lostOnce = true;
         backend.contextLost = true;
       }
     },
   };
   const binding = drain(prepareGraphScene(second, world, 'ctx', undefined, lod, backend));
+  expect(lostOnce).toBe(false);
+  expect(backend.contextLost).toBe(false);
   const index = buildTargetIndex(second.snapshot);
   const rootBounds = second.model.regions[second.model.root]!.bounds;
   const camera = createViewportCamera({ widthCss: 1280, heightCss: 720, zoom: 8 });
@@ -517,4 +519,87 @@ it('recovers lazy primary ground state after a WebGL context loss inside ensureG
   const count = lodFrame.append(nextView, []);
   expect(count).not.toBeNull();
   expect(count!).toBeGreaterThan(0);
+});
+
+it('cooperatively slices prewarmView on direct/group frontiers, honors budgets, and supports ViewMode switching', () => {
+  const input: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 2_000 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'root',
+      heightEnvelope: 2,
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const flow = produceGraph(readGraph(input), {}, Prisms);
+  const complete = Array.from(flow).find((d) => d?.phase === 'complete');
+  if (complete?.phase !== 'complete') {
+    throw new Error('Missing complete graph');
+  }
+  expect(complete.model.regions.length).toBeGreaterThan(32);
+
+  const rootBounds = complete.model.regions[complete.model.root]!.bounds;
+  const centerU = (rootBounds.minU + rootBounds.maxU) / 2;
+  const centerV = (rootBounds.minV + rootBounds.maxV) / 2;
+  const prewarm = {
+    camera: {
+      mode: 'plan' as const,
+      centerU,
+      centerV,
+      zoom: 4,
+      widthCss: 1280,
+      heightCss: 720,
+    },
+    pitchCss: 4,
+  };
+
+  // Run prepareGraphScene step-by-step and verify prewarm yields cooperatively before upload batches.
+  const base = renderer();
+  const steps = prepareGraphScene(
+    complete,
+    world,
+    'pw',
+    undefined,
+    { maxInstances: 256 },
+    base,
+    undefined,
+    'plan',
+    undefined,
+    prewarm,
+  );
+  let yieldsBeforeUpload = 0;
+  let totalYields = 0;
+  let binding;
+  for (;;) {
+    const step = steps.next();
+    if (step.done) {
+      binding = step.value;
+      break;
+    }
+    totalYields++;
+    if (base.pages.size === 0) {
+      yieldsBeforeUpload++;
+    }
+  }
+  expect(yieldsBeforeUpload).toBeGreaterThanOrEqual(2);
+  expect(totalYields).toBeGreaterThan(yieldsBeforeUpload);
+  expect(base.pages.size).toBeGreaterThan(1);
+
+  // Switching ViewMode after plan prewarm cleanly renders isometric without stale cached pages.
+  const index = buildTargetIndex(complete.snapshot);
+  const isoCamera = createViewportCamera({
+    widthCss: 1280,
+    heightCss: 720,
+    mode: 'isometric',
+    zoom: 8,
+  });
+  isoCamera.flyTo({ centerU, centerV, zoom: 8 }, 0);
+  const lodFrame = frame(binding, index, isoCamera, base, true);
+  const view = lodFrame.prepare(0, 0, true);
+  const ids: string[] = [];
+  const rows = lodFrame.append(view, ids);
+  expect(rows).not.toBeNull();
+  expect(rows!).toBeGreaterThan(0);
+  expect(ids.length).toBeGreaterThan(0);
 });

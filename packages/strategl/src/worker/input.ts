@@ -15,7 +15,7 @@ import { MAX_VOLUME_EXTENT } from '../render/limits.js';
 import {
   checkedEnvelope,
   landmarkRule,
-  resolveRuleHeight,
+  resolveRuleHeightValues,
   type HeightSpec,
   type VariantHeightRule,
 } from '../world/heights.js';
@@ -25,6 +25,15 @@ const EXTRACT_BATCH = 4096;
 const MAX_BATCH_ATTR_KEYS = 2048;
 
 type DeferredAttrs = readonly [record: Attributes, keys: readonly string[] | undefined];
+type DeferredObjectAttrs = readonly [
+  record: Attributes,
+  keys: readonly string[] | undefined,
+  rank: number,
+  rule: VariantHeightRule,
+  envF32: number,
+  id: string,
+];
+type CapturedPortRow = readonly [rank: number, id: string, ports: readonly Port[]];
 
 export interface ContainerPortColumns {
   readonly ids: Uint32Array<ArrayBuffer>;
@@ -151,8 +160,8 @@ function extractObjectBatch(
   heights: Float64Array,
   idOffsets: Uint32Array,
   state: NodeExtractState,
-  rowsWithPorts: number[],
-  deferredAttributes: DeferredAttrs[],
+  rowsWithPorts: CapturedPortRow[],
+  deferredAttributes: DeferredObjectAttrs[],
 ): void {
   const tableName = isNode ? 'nodes' : 'landmarks';
   const nodeRule: VariantHeightRule = heightSpec.node;
@@ -211,8 +220,14 @@ function extractObjectBatch(
     let sv = 1;
     const fp = row.footprint;
     if (fp !== undefined) {
-      if (Array.isArray(fp) && fp.length === 2 && fp[0] === 1 && fp[1] === 1) {
-        // Common 1x1 unit footprint fast path.
+      if (Array.isArray(fp) && fp.length === 2 && Object.hasOwn(fp, 0) && Object.hasOwn(fp, 1)) {
+        const u0 = fp[0];
+        const v0 = fp[1];
+        if (u0 !== 1 || v0 !== 1) {
+          checkGridFootprint(id, u0, v0);
+          su = u0;
+          sv = v0;
+        }
       } else {
         readFootprint(fp, id, size);
         checkGridFootprint(id, size.spanU, size.spanV);
@@ -243,7 +258,8 @@ function extractObjectBatch(
     }
 
     const attributes = row.attributes;
-    let h: number;
+    let deferred = false;
+    let h = 0;
     if (isNode && attributes === undefined) {
       h = defaultStageMaxZ * envF32;
     } else {
@@ -253,38 +269,54 @@ function extractObjectBatch(
         checkId(kind, 'landmark.kind');
         rule = landmarkRule(heightSpec, kind);
       }
+      let stageVal: unknown;
+      let heightVal: unknown;
       if (attributes !== undefined) {
         if (Object.prototype.toString.call(attributes) !== '[object Object]') {
           throw new Error('Invalid attributes record');
         }
         if (checkedKeys >= MAX_BATCH_ATTR_KEYS) {
-          deferredAttributes.push([attributes, undefined]);
+          deferredAttributes.push([attributes, undefined, rank, rule, envF32, id]);
+          deferred = true;
         } else {
           const keys = Object.keys(attributes);
           if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
             checkedKeys = MAX_BATCH_ATTR_KEYS;
-            deferredAttributes.push([attributes, keys]);
+            deferredAttributes.push([attributes, keys, rank, rule, envF32, id]);
+            deferred = true;
           } else {
             checkedKeys += keys.length;
+            const { stageAttr, heightAttr } = rule;
             for (let k = 0; k < keys.length; k++) {
               const key = keys[k]!;
-              checkAttribute(key, attributes[key]!);
+              const val = attributes[key]!;
+              checkAttribute(key, val);
+              if (key === stageAttr) {
+                stageVal = val;
+              }
+              if (key === heightAttr) {
+                heightVal = val;
+              }
             }
           }
         }
       }
-      h = resolveRuleHeight(rule, envF32, attributes);
+      if (!deferred) {
+        h = resolveRuleHeightValues(rule, envF32, stageVal, heightVal);
+      }
     }
-    heights[rank] = h;
-    if (h > tallest || (h === tallest && id < winner)) {
-      peakRank = rank;
-      tallest = h;
-      winner = id;
+    if (!deferred) {
+      heights[rank] = h;
+      if (h > tallest || (h === tallest && id < winner)) {
+        peakRank = rank;
+        tallest = h;
+        winner = id;
+      }
     }
 
     const ports = row.ports;
     if (ports !== undefined && !(Array.isArray(ports) && ports.length === 0)) {
-      rowsWithPorts.push(rank);
+      rowsWithPorts.push([rank, id, ports]);
     }
   }
 
@@ -408,22 +440,28 @@ export function* extractGraphColumns(
   if (!input || typeof input !== 'object') {
     throw new Error('Invalid graph input');
   }
-  if (!Array.isArray(input.containers)) {
+  const {
+    containers: rawContainers,
+    nodes: rawNodes,
+    landmarks: rawLandmarks,
+    edges: rawEdgesUnknown,
+  } = input;
+  if (!Array.isArray(rawContainers)) {
     throw new Error('Invalid table: containers');
   }
-  if (!Array.isArray(input.nodes)) {
+  if (!Array.isArray(rawNodes)) {
     throw new Error('Invalid table: nodes');
   }
-  if (!Array.isArray(input.landmarks)) {
+  if (!Array.isArray(rawLandmarks)) {
     throw new Error('Invalid table: landmarks');
   }
-  if (!Array.isArray(input.edges)) {
+  if (!Array.isArray(rawEdgesUnknown)) {
     throw new Error('Invalid table: edges');
   }
-  const containers: LayoutGraph['containers'] = input.containers;
-  const nodes: LayoutGraph['nodes'] = input.nodes;
-  const landmarks: LayoutGraph['landmarks'] = input.landmarks;
-  const rawEdges: LayoutGraph['edges'] = input.edges;
+  const containers: LayoutGraph['containers'] = rawContainers;
+  const nodes: LayoutGraph['nodes'] = rawNodes;
+  const landmarks: LayoutGraph['landmarks'] = rawLandmarks;
+  const rawEdges: LayoutGraph['edges'] = rawEdgesUnknown;
 
   const cCount = containers.length;
   const nodeCount = nodes.length;
@@ -438,6 +476,7 @@ export function* extractGraphColumns(
   const entityPorts = hasEdges ? new Map<number, Map<string, Port>>() : undefined;
 
   const containerIds = new Array<string>(cCount);
+  const containerParentIds = new Array<string | null>(cCount);
   const containerRanks = new Map<string, number>();
   const portNames: string[] = [];
   let portNameRanks: Map<string, number> | undefined;
@@ -451,6 +490,7 @@ export function* extractGraphColumns(
     return portNames.push(name) - 1;
   }
 
+  const capturedContainerPorts: Array<readonly [owner: number, byId: Map<string, Port>]> = [];
   let containerPortCount = 0;
   let maximum = 0;
   for (let i = 0; i < cCount; i++) {
@@ -458,29 +498,58 @@ export function* extractGraphColumns(
       yield;
     }
     const row = readRow(containers, i, 'containers');
-    const { id, ports } = row;
+    const { id, parentId, ports } = row;
     entityRanks.add(id, n + i, 'container.id');
     containerIds[i] = id;
+    containerParentIds[i] = parentId;
     containerRanks.set(id, i);
     if (ports !== undefined && !(Array.isArray(ports) && ports.length === 0)) {
-      const byId = yield* portNameSteps(ports, id, budget);
-      containerPortCount += byId.size;
-      for (const port of byId.values()) {
-        if (budget.spent()) {
-          yield;
+      const byId = yield* portNameSteps(ports, id, budget, (port, pid) => {
+        const { side, u: pu, v: pv, z: pz } = port;
+        if (
+          sides.indexOf(side) < 0 ||
+          !Number.isFinite(pu) ||
+          !Number.isFinite(pv) ||
+          !Number.isFinite(pz)
+        ) {
+          throw new Error(`Invalid coordinates or side of port ${id}/${pid}`);
         }
-        const z = port.z;
-        if (z > maximum) {
-          maximum = z;
+        if (pz > maximum) {
+          maximum = pz;
         }
-      }
-      if (entityPorts && byId.size) {
-        entityPorts.set(n + i, byId);
+        return { id: pid, side, u: pu, v: pv, z: pz };
+      });
+      if (byId.size) {
+        containerPortCount += byId.size;
+        capturedContainerPorts.push([i, byId]);
+        if (entityPorts) {
+          entityPorts.set(n + i, byId);
+        }
       }
     }
   }
 
   const parents = new Uint32Array(cCount);
+  let rootCount = 0;
+  for (let i = 0; i < cCount; i++) {
+    if (budget.spent()) {
+      yield;
+    }
+    const parentId = containerParentIds[i]!;
+    if (parentId === null) {
+      rootCount++;
+      if (rootCount > 1) {
+        throw new Error('Expected only one root container');
+      }
+      parents[i] = 0;
+    } else {
+      const parentRank = containerRanks.get(parentId);
+      if (parentRank === undefined) {
+        throw new Error(`Unknown parent container for ${containerIds[i]!}`);
+      }
+      parents[i] = parentRank + 1;
+    }
+  }
   let containerPorts: ContainerPortColumns | undefined;
   if (containerPortCount > 0) {
     uint32(containerPortCount, 'port count');
@@ -490,47 +559,19 @@ export function* extractGraphColumns(
       sides: new Uint8Array(containerPortCount),
       coordinates: new Float64Array(containerPortCount * 3),
     };
-  }
-  let rootCount = 0;
-  let portAt = 0;
-  for (let i = 0; i < cCount; i++) {
-    if (budget.spent()) {
-      yield;
-    }
-    const row = containers[i]!;
-    if (row.parentId === null) {
-      rootCount++;
-      if (rootCount > 1) {
-        throw new Error('Expected only one root container');
-      }
-      parents[i] = 0;
-    } else {
-      const parentRank = containerRanks.get(row.parentId);
-      if (parentRank === undefined) {
-        throw new Error(`Unknown parent container for ${row.id}`);
-      }
-      parents[i] = parentRank + 1;
-    }
-    if (containerPorts && row.ports !== undefined) {
-      for (let p = 0; p < row.ports.length; p++) {
+    let portAt = 0;
+    for (let c = 0; c < capturedContainerPorts.length; c++) {
+      const [owner, byId] = capturedContainerPorts[c]!;
+      for (const port of byId.values()) {
         if (budget.spent()) {
           yield;
         }
-        const port = row.ports[p]!;
-        const pid = port.id;
-        const side = sides.indexOf(port.side);
-        const pu = port.u;
-        const pv = port.v;
-        const pz = port.z;
-        if (side < 0 || !Number.isFinite(pu) || !Number.isFinite(pv) || !Number.isFinite(pz)) {
-          throw new Error(`Invalid coordinates or side of port ${row.id}/${pid}`);
-        }
-        containerPorts.ids[portAt] = portNameRank(pid);
-        containerPorts.owners[portAt] = i;
-        containerPorts.sides[portAt] = side;
-        containerPorts.coordinates[3 * portAt] = pu;
-        containerPorts.coordinates[3 * portAt + 1] = pv;
-        containerPorts.coordinates[3 * portAt + 2] = pz;
+        containerPorts.ids[portAt] = portNameRank(port.id);
+        containerPorts.owners[portAt] = owner;
+        containerPorts.sides[portAt] = sides.indexOf(port.side);
+        containerPorts.coordinates[3 * portAt] = port.u;
+        containerPorts.coordinates[3 * portAt + 1] = port.v;
+        containerPorts.coordinates[3 * portAt + 2] = port.z;
         portAt++;
       }
     }
@@ -554,10 +595,49 @@ export function* extractGraphColumns(
     tallest: -1,
     winner: '',
   };
-  const rowsWithPorts: number[] = [];
-  const deferredAttributes: DeferredAttrs[] = [];
+  const rowsWithPorts: CapturedPortRow[] = [];
+  const deferredAttributes: DeferredObjectAttrs[] = [];
 
-  function* drainDeferred(deferred: DeferredAttrs[], metadata: boolean): Generator<void> {
+  function* drainDeferredObjects(deferred: DeferredObjectAttrs[]): Generator<void> {
+    if (deferred.length === 0) {
+      return;
+    }
+    yield;
+    for (let i = 0; i < deferred.length; i++) {
+      const [record, existingKeys, rank, rule, envF32, id] = deferred[i]!;
+      if (existingKeys === undefined && budget.spent()) {
+        yield;
+      }
+      const keys = existingKeys ?? Object.keys(record);
+      const { stageAttr, heightAttr } = rule;
+      let stageVal: unknown;
+      let heightVal: unknown;
+      for (let k = 0; k < keys.length; k++) {
+        if (budget.spent()) {
+          yield;
+        }
+        const key = keys[k]!;
+        const val = record[key]!;
+        checkAttribute(key, val);
+        if (key === stageAttr) {
+          stageVal = val;
+        }
+        if (key === heightAttr) {
+          heightVal = val;
+        }
+      }
+      const h = resolveRuleHeightValues(rule, envF32, stageVal, heightVal);
+      heights[rank] = h;
+      if (h > state.tallest || (h === state.tallest && id < state.winner)) {
+        state.peakRank = rank;
+        state.tallest = h;
+        state.winner = id;
+      }
+    }
+    deferred.length = 0;
+  }
+
+  function* drainDeferredMetadata(deferred: DeferredAttrs[]): Generator<void> {
     if (deferred.length === 0) {
       return;
     }
@@ -573,11 +653,7 @@ export function* extractGraphColumns(
           yield;
         }
         const key = keys[k]!;
-        if (metadata) {
-          checkScalar(key, record[key]!);
-        } else {
-          checkAttribute(key, record[key]!);
-        }
+        checkScalar(key, record[key]!);
       }
     }
     deferred.length = 0;
@@ -608,10 +684,10 @@ export function* extractGraphColumns(
       rowsWithPorts,
       deferredAttributes,
     );
-    yield* drainDeferred(deferredAttributes, false);
+    yield* drainDeferredObjects(deferredAttributes);
   }
   for (let start = 0; start < landmarkCount; start += EXTRACT_BATCH) {
-    if (start > 0 || nodeCount > 0) {
+    if (start > 0 || nodeCount > 0 || cCount > 0) {
       yield;
     }
     extractObjectBatch(
@@ -635,7 +711,7 @@ export function* extractGraphColumns(
       rowsWithPorts,
       deferredAttributes,
     );
-    yield* drainDeferred(deferredAttributes, false);
+    yield* drainDeferredObjects(deferredAttributes);
   }
 
   const raisedRanksList: number[] = [];
@@ -644,13 +720,12 @@ export function* extractGraphColumns(
     if (budget.spent()) {
       yield;
     }
-    const rank = rowsWithPorts[i]!;
-    const row = rank < nodeCount ? nodes[rank]! : landmarks[rank - nodeCount]!;
+    const [rank, id, ports] = rowsWithPorts[i]!;
     const su = spanU[rank]!;
     const sv = spanV[rank]!;
     const env = envelopes[rank]!;
     const envF32 = Math.fround(env);
-    const byId = yield* indexPortSteps(row.ports, su, sv, row.id, budget, env);
+    const byId = yield* indexPortSteps(ports, su, sv, id, budget, env);
     if (env > envF32) {
       let top = envF32;
       for (const port of byId.values()) {
@@ -685,7 +760,7 @@ export function* extractGraphColumns(
     const seenEdges = new Ranks(new Array<string>(edgeCount));
     const deferredMetadata: DeferredAttrs[] = [];
     for (let start = 0; start < edgeCount; start += EXTRACT_BATCH) {
-      if (start > 0 || n > 0) {
+      if (start > 0 || n > 0 || cCount > 0) {
         yield;
       }
       extractEdgeBatch(
@@ -701,7 +776,7 @@ export function* extractGraphColumns(
         edgeWeights,
         deferredMetadata,
       );
-      yield* drainDeferred(deferredMetadata, true);
+      yield* drainDeferredMetadata(deferredMetadata);
     }
   }
 

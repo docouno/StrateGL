@@ -68,7 +68,7 @@ export function openSession(
       if (active) {
         onMapState?.(state);
         if (state !== 'ready') {
-          hud.state(state === 'loading' ? 'loading' : 'unavailable');
+          hud.clearFrame();
         }
       }
     },

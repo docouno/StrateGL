@@ -145,6 +145,7 @@ export interface ExplicitSceneBinding extends Resources {
   readonly kind: 'explicit';
   readonly storage: 'snapshot';
   readonly snapshot: SceneSnapshot;
+  readonly chunkRevisions: readonly number[];
   readonly targets: ValidatedTargetData | undefined;
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
@@ -368,6 +369,47 @@ interface DrawChunk {
   ordinals: Uint32Array | undefined;
 }
 
+/** Copy and validate container accent color strings up front. */
+export function copyContainerAccents(
+  containerAccents?: ReadonlyMap<string, string>,
+): Map<string, string> {
+  check(containerAccents !== null, 'Invalid container accents');
+  const accents = new Map<string, string>();
+  if (containerAccents !== undefined) {
+    for (const [id, color] of containerAccents) {
+      check(typeof color === 'string', 'Invalid container accent');
+      accents.set(id, color);
+    }
+  }
+  return accents;
+}
+
+/** Verify every accent references an existing container without allocating an O(C) Set. */
+export function validateContainerAccents(
+  accents: ReadonlyMap<string, string>,
+  containers: readonly { readonly id: string }[],
+  validated?: ValidatedTargetData,
+  readContainer?: (index: number) => { readonly id: string },
+): void {
+  if (!accents.size) {
+    return;
+  }
+  if (validated) {
+    for (const id of accents.keys()) {
+      const slot = validated.slots.get(id);
+      check(slot !== undefined && slot < validated.containerCount, 'Invalid container accent');
+    }
+    return;
+  }
+  const missing = new Set(accents.keys());
+  const count = containers.length;
+  for (let i = 0; i < count && missing.size; i++) {
+    const row = readContainer ? readContainer(i) : containers[i]!;
+    missing.delete(row.id);
+  }
+  check(!missing.size, 'Invalid container accent');
+}
+
 export function prepareScene(
   snapshot: SceneSnapshot,
   world: CompiledWorldPack,
@@ -381,25 +423,14 @@ export function prepareScene(
   if (lod !== undefined) {
     checkLodBudget(budget);
   }
-  check(containerAccents !== null, 'Invalid container accents');
-  const accents = new Map<string, string>();
-  if (containerAccents !== undefined) {
-    for (const [id, color] of containerAccents) {
-      check(typeof color === 'string', 'Invalid container accent');
-      accents.set(id, color);
-    }
-  }
+  const accents = copyContainerAccents(containerAccents);
   const indexed = indexSnapshot(snapshot, true);
   const index = indexed.index;
   const targets = indexed.targets ?? undefined;
+  const chunkRevisions = snapshot.chunks.map((chunk) => chunk.attributeRevision);
   const handle = createSnapshotEditor(snapshot, targets);
   const bounds = sceneBounds(snapshot);
-  if (accents.size) {
-    const ids = new Set(snapshot.containers.map(({ id }) => id));
-    for (const [id, color] of accents) {
-      check(ids.has(id) && typeof color === 'string', 'Invalid container accent');
-    }
-  }
+  validateContainerAccents(accents, snapshot.containers, targets);
   const objectsById = new Map<string, ObjectEntry>();
   const { resources, register, registrations, templates, atlas } = prepareResources(
     world,
@@ -494,6 +525,7 @@ export function prepareScene(
     kind: 'explicit',
     storage: 'snapshot',
     snapshot,
+    chunkRevisions,
     targets,
     world,
     index,

@@ -103,7 +103,7 @@ it('pauses inside port lists on containers and objects during extraction', () =>
     edges: [],
   };
   const result = measure(extractGraphColumns(graph, extractHeightSpec(Prisms)), () => reads);
-  expect(result.total).toBeGreaterThanOrEqual(ports.length * 2);
+  expect(result.total).toBe(ports.length * 2);
   expect(result.maximum).toBeLessThanOrEqual(2048);
 });
 
@@ -139,21 +139,147 @@ it('yields between nodes and edges and skips empty ports arrays during extractio
   // Boundary yield between objects and edges keeps a single slice <= 2048 field reads.
   expect(mixed.maximum).toBeLessThanOrEqual(2048);
 
-  // Mass empty ports arrays must bypass rowsWithPorts and keep extraction sliced cleanly.
+  // Mass empty ports arrays must bypass rowsWithPorts/portNameSteps (exact single read per row)
+  // and take the same number of cooperative yields as a graph with omitted ports.
+  let portReads = 0;
+  const makeEmptyPorts = () => ({
+    get ports() {
+      portReads++;
+      return [] as const;
+    },
+  });
   const emptyPortsGraph: LayoutGraph = {
-    containers: [{ id: 'root', parentId: null, ports: [] }],
+    containers: [{ id: 'root', parentId: null, ...makeEmptyPorts() }],
     nodes: Array.from({ length: 10_000 }, (_, i) => ({
       id: 'n' + i,
       containerId: 'root',
-      ports: [],
+      ...makeEmptyPorts(),
     })),
     landmarks: [],
     edges: [],
   };
-  const steps = extractGraphColumns(emptyPortsGraph, spec);
-  let yields = 0;
-  while (!steps.next().done) {
-    yields++;
-  }
-  expect(yields).toBeGreaterThanOrEqual(3);
+  const omittedPortsGraph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 10_000 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'root',
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const countYields = (graph: LayoutGraph) => {
+    const steps = extractGraphColumns(graph, spec);
+    let yields = 0;
+    while (!steps.next().done) {
+      yields++;
+    }
+    return yields;
+  };
+  const baselineYields = countYields(omittedPortsGraph);
+  const emptyYields = countYields(emptyPortsGraph);
+  expect(portReads).toBe(1 + 10_000);
+  expect(emptyYields).toBe(baselineYields);
+
+  // Many objects each carrying one port must still slice cooperatively with single port reads.
+  let massPortZReads = 0;
+  const massPortsGraph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 5_000 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'root',
+      heightEnvelope: 1 + 2 ** -25,
+      ports: [
+        {
+          id: 'p0',
+          side: 'uMin' as const,
+          u: 0,
+          v: 0.5,
+          get z() {
+            massPortZReads++;
+            return 1 + 2 ** -25;
+          },
+        },
+      ],
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const mass = measure(extractGraphColumns(massPortsGraph, spec), () => massPortZReads);
+  expect(mass.total).toBe(5_000);
+  expect(mass.maximum).toBeLessThanOrEqual(2048);
+});
+
+it('captures container ports and attributes in a single read across cooperative yields', () => {
+  const spec = extractHeightSpec(Prisms);
+  let containerPortListReads = 0;
+  let containerPortZReads = 0;
+  let attrValueReads = 0;
+  const graph: LayoutGraph = {
+    containers: [
+      {
+        id: 'root',
+        parentId: null,
+        get ports() {
+          containerPortListReads++;
+          if (containerPortListReads > 1) {
+            return [];
+          }
+          return [
+            {
+              id: 'p0',
+              side: 'uMin' as const,
+              u: 0,
+              v: 0.5,
+              get z() {
+                containerPortZReads++;
+                return containerPortZReads === 1 ? 3 : Number.POSITIVE_INFINITY;
+              },
+            },
+          ];
+        },
+      },
+    ],
+    nodes: [
+      {
+        id: 'n0',
+        containerId: 'root',
+        attributes: {
+          get stage() {
+            attrValueReads++;
+            return attrValueReads === 1 ? 2 : 99;
+          },
+        },
+      },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const extracted = drain(extractGraphColumns(graph, spec));
+  expect(containerPortListReads).toBe(1);
+  expect(containerPortZReads).toBe(1);
+  expect(attrValueReads).toBe(1);
+  expect(extracted.columns.containerPorts?.owners).toEqual(new Uint32Array([0]));
+  expect(extracted.columns.containerPorts?.coordinates[2]).toBe(3);
+  expect(extracted.columns.maximum).toBe(3);
+
+  // An invalid container port z (Infinity) must reject before updating maximum.
+  expect(() =>
+    drain(
+      extractGraphColumns(
+        {
+          containers: [
+            {
+              id: 'root',
+              parentId: null,
+              ports: [{ id: 'bad', side: 'uMin', u: 0, v: 0.5, z: Number.POSITIVE_INFINITY }],
+            },
+          ],
+          nodes: [],
+          landmarks: [],
+          edges: [],
+        },
+        spec,
+      ),
+    ),
+  ).toThrow(/Invalid coordinates or side of port/);
 });

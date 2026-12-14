@@ -4,7 +4,7 @@ import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { runTransport } from '../transport.js';
 import { extractHeightSpec, type HeightSpec } from '../world/heights.js';
 import type { WorldPack } from '../world/types.js';
-import { listenForAbort, stopWork } from './abort.js';
+import { listenForAbort, stopWork, validateAbortSignal } from './abort.js';
 import {
   captureSnapshot,
   fingerprint,
@@ -62,14 +62,7 @@ export class Opening {
 
   constructor(value: GraphSource, { prepare, heightSpec, ...host }: OpeningOptions) {
     this.host = { ...host, heightSpec: heightSpec ?? extractHeightSpec(host.pack) };
-    const { signal } = value;
-    check(
-      signal === undefined ||
-        (typeof signal?.aborted === 'boolean' &&
-          typeof signal.addEventListener === 'function' &&
-          typeof signal.removeEventListener === 'function'),
-      'Invalid graph abort signal',
-    );
+    const signal = validateAbortSignal(value.signal);
     // Even an already cancelled installation reports its own version.
     this.version = copyVersion(value.version);
     this.execution = 'worker';

@@ -13,6 +13,7 @@ import {
   validateChunk,
   type ChunkData,
 } from '../render/descriptors.js';
+import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from '../render/limits.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
@@ -42,7 +43,9 @@ import {
 } from './lod-pages.js';
 import {
   checkLodBudget,
+  copyContainerAccents,
   preparedPackResources,
+  validateContainerAccents,
   type OverviewBinding,
   type ProgressiveSceneBinding,
 } from './scene.js';
@@ -101,17 +104,11 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   initialMode: ViewMode = 'isometric',
   validated?: ValidatedTargetData,
   prewarmView?: PrewarmView,
+  isDisposed?: () => boolean,
 ): Generator<void | Wait, OverviewBinding | ProgressiveSceneBinding> {
   const budget = lod.maxInstances;
   checkLodBudget(budget);
-  check(containerAccents !== null, 'Invalid container accents');
-  const accents = new Map<string, string>();
-  if (containerAccents !== undefined) {
-    for (const [id, color] of containerAccents) {
-      check(typeof color === 'string', 'Invalid container accent');
-      accents.set(id, color);
-    }
-  }
+  const accents = copyContainerAccents(containerAccents);
   const { templates, atlas } = preparedPackResources(world, true);
   const staged: Registrations = new Map();
   let stagedInstances = 0;
@@ -119,7 +116,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
 
   function buildChunkData(chunk: RenderChunk): ChunkData {
     checkRevision(chunk.geometryRevision);
-    // Engine-generated progressive volume chunks carry precomputed local bounds and single materials.
+    // Engine-generated progressive volume chunks carry precomputed local bounds.
     const volumes = chunk.volumes;
     if (
       volumes !== undefined &&
@@ -128,6 +125,10 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       chunk.polylines === undefined &&
       volumes.every((v) => v.bounds !== undefined)
     ) {
+      check(
+        fitsWorldOrigin(chunk.originU) && fitsWorldOrigin(chunk.originV),
+        'Invalid chunk origin',
+      );
       let minU = Infinity;
       let minV = Infinity;
       let minZ = Infinity;
@@ -140,6 +141,18 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           continue;
         }
         const b = v.bounds!;
+        check(
+          fitsVolumeCoordinate(b.minU) &&
+            fitsVolumeCoordinate(b.minV) &&
+            fitsVolumeExtent(b.minZ) &&
+            fitsVolumeCoordinate(b.maxU) &&
+            fitsVolumeCoordinate(b.maxV) &&
+            fitsVolumeExtent(b.maxHeightZ) &&
+            b.minU <= b.maxU &&
+            b.minV <= b.maxV &&
+            b.minZ <= b.maxHeightZ,
+          'Invalid chunk volume bounds',
+        );
         if (b.minU < minU) {
           minU = b.minU;
         }
@@ -258,10 +271,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       : delivery.model;
 
   if (delivery.phase === 'complete' && accents.size) {
-    const ids = new Set(delivery.snapshot.containers.map(({ id }) => id));
-    for (const [id, color] of accents) {
-      check(ids.has(id) && typeof color === 'string', 'Invalid container accent');
-    }
+    validateContainerAccents(accents, delivery.snapshot.containers, validated);
   }
 
   const completeSnapshot: SceneSnapshot | undefined =
@@ -777,13 +787,14 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     }
   }
   groundBuilt[model.root] = 1;
-  yield* lazySummary.stageRoot(initialMode);
+  yield* lazySummary.stageRegion(model.root, initialMode);
 
   // For complete deliveries with a known viewport, cooperatively pre-stage the
   // visible summary frontier that will be drawn on the first ready frame so handoff
   // does not stall requestAnimationFrame with synchronous uploads.
   if (delivery.phase === 'complete' && prewarmView && prewarmView.pitchCss > 0) {
     const PREWARM_CAP = 16_000;
+    const MAX_REJECTED = 64;
     const { camera: viewCamera, pitchCss } = prewarmView;
     const willOpen = (part: number): boolean => {
       const region = model.regions[part]!;
@@ -798,7 +809,13 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       }
     }
     let stagedTiles = 0;
+    let visited = 0;
+    let rejected = 0;
     while (stack.length > 0 && staged.size < PREWARM_CAP && stagedInstances < budget) {
+      if (visited && visited % 16 === 0) {
+        yield;
+      }
+      visited++;
       const part = stack.pop()!;
       const region = model.regions[part]!;
       if (region.kind === 'primary') {
@@ -811,14 +828,21 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           staged.size + groundTiles.length > PREWARM_CAP ||
           stagedInstances + estimatedGround > budget
         ) {
+          if (++rejected >= MAX_REJECTED) {
+            break;
+          }
           continue;
         }
+        rejected = 0;
         stagedTiles = yield* stageChildGround(part, stagedTiles);
         if (staged.size >= PREWARM_CAP || stagedInstances >= budget) {
           break;
         }
       }
       if (willOpen(part)) {
+        // Warm summary tile pricing for opened intermediate regions so Frame 2 selector
+        // does not compute partitionRegionTiles + countBlockInstances inside rAF.
+        lazySummary.priceBlocks(part, initialMode);
         for (const childIndex of region.children) {
           if (intersects(viewCamera, model.regions[childIndex]!.bounds, 0)) {
             stack.push(childIndex);
@@ -835,8 +859,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           staged.size + blockTiles.length + peakPages > PREWARM_CAP ||
           stagedInstances + estimatedSummary > budget
         ) {
+          if (++rejected >= MAX_REJECTED) {
+            break;
+          }
           continue;
         }
+        rejected = 0;
         yield* lazySummary.stageRegion(part, initialMode);
       }
     }
@@ -923,7 +951,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     published = true;
     return binding;
   } finally {
-    if (!published && backend.state !== 'failed' && backend.state !== 'disposed') {
+    if (
+      !published &&
+      !isDisposed?.() &&
+      backend.state !== 'failed' &&
+      backend.state !== 'disposed'
+    ) {
       backend.batchSceneChunks(() => {
         for (const id of installedIds) {
           backend.setChunk(id, null);

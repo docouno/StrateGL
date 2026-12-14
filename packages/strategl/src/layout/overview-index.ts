@@ -1,4 +1,11 @@
-import { check, isAttachedArrayBuffer, isTypedArrayWithLength } from '../guards.js';
+import {
+  arrayBufferByteLength,
+  check,
+  isAttachedArrayBuffer,
+  isPlainObject,
+  isTypedArrayWithLength,
+  typedArrayBuffer,
+} from '../guards.js';
 import {
   INDEX_BATCH,
   packTreeSteps,
@@ -197,31 +204,44 @@ export function* validateOverviewIndexSteps(
   objects: readonly PyramidObject[] = [],
   section?: { readonly offset: number; readonly byteLength: number },
 ): Generator<void> {
-  const { boxes, indices, levels, refs } = index;
+  check(isPlainObject(index), 'Invalid overview index sections');
+  const { dimensions, boxes, indices, levels, refs } = index;
   const count = yield* visitLeaves(regions, objects);
   const nodes = treeNodeCount(count);
   const levelCount = treeLevelCount(count);
   check(
     // Both picking and frustum traversal use this property to select the chunk tree.
     !('chunkCount' in index) &&
-      index.dimensions === 3 &&
+      dimensions === 3 &&
       isTypedArrayWithLength(boxes, 'Float64Array', nodes * 6) &&
       isTypedArrayWithLength(indices, 'Uint32Array', nodes) &&
       isTypedArrayWithLength(levels, 'Uint32Array', levelCount) &&
-      isTypedArrayWithLength(refs, 'Uint32Array', count * 2) &&
-      isAttachedArrayBuffer(boxes.buffer) &&
-      boxes.buffer === indices.buffer &&
-      boxes.buffer === levels.buffer &&
-      boxes.buffer === refs.buffer &&
+      isTypedArrayWithLength(refs, 'Uint32Array', count * 2),
+    'Invalid overview index sections',
+  );
+  const boxesBuffer = typedArrayBuffer(boxes);
+  const bufferByteLength = arrayBufferByteLength(boxesBuffer, 'Invalid overview index sections');
+  check(
+    isAttachedArrayBuffer(boxesBuffer) &&
+      boxesBuffer === typedArrayBuffer(indices) &&
+      boxesBuffer === typedArrayBuffer(levels) &&
+      boxesBuffer === typedArrayBuffer(refs) &&
       boxes.byteOffset === (section?.offset ?? 0) &&
       indices.byteOffset === boxes.byteOffset + boxes.byteLength &&
       levels.byteOffset === indices.byteOffset + indices.byteLength &&
       refs.byteOffset === levels.byteOffset + levels.byteLength &&
       refs.byteOffset + refs.byteLength ===
-        (section ? section.offset + section.byteLength : boxes.buffer.byteLength),
+        (section ? section.offset + section.byteLength : bufferByteLength),
     'Invalid overview index sections',
   );
-  yield* validatePackedTree(index, count, 0, nodes, 0, levelCount);
+  yield* validatePackedTree(
+    { dimensions: 3, boxes, indices, levels },
+    count,
+    0,
+    nodes,
+    0,
+    levelCount,
+  );
   const position = new Uint32Array(count);
   for (let i = 0; i < count; i++) {
     if (i && !(i % INDEX_BATCH)) {

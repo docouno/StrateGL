@@ -2,6 +2,7 @@ import type { PressGeometry } from '../interaction/pick.js';
 import type { Point } from '../layout/model.js';
 import { buildOverviewIndex, type OverviewIndex } from '../layout/overview-index.js';
 import type { Bounds } from '../layout/snapshot.js';
+import { drain } from '../layout/steps.js';
 import type { SummaryModel, SummaryPeak, SummaryRegion, SummaryTree } from '../layout/summary.js';
 import type { RenderChunk } from '../render/backend.js';
 import type { ViewMode } from '../viewport/geometry.js';
@@ -260,7 +261,6 @@ export interface LazyTilePrice {
 
 export interface LazySummaryController {
   readonly summary: SummaryPages;
-  stageRoot(mode: ViewMode): Generator<void>;
   stageRegion(part: number, mode: ViewMode): Generator<void>;
   priceBlocks(part: number, mode: ViewMode): readonly LazyTilePrice[];
   ensureSilhouette(part: number): void;
@@ -406,11 +406,12 @@ export function createLazySummaryPages(
     }
   }
 
-  function buildBlocksMode(
+  function* emitBlocksMode(
     part: number,
     mode: ViewMode,
     emit: (id: string, chunk: RenderChunk) => void,
-  ): void {
+    cooperative: boolean,
+  ): Generator<void> {
     const bit = mode === 'plan' ? MODE_PLAN : MODE_ISO;
     if (blockFlags[part]! & bit) {
       return;
@@ -419,6 +420,9 @@ export function createLazySummaryPages(
     const specs = ensureTileSpecs(part);
     const pages = blockPages[part]!;
     for (let i = 0; i < specs.length; i++) {
+      if (cooperative && i && i % 8 === 0) {
+        yield;
+      }
       const spec = specs[i]!;
       const id = pages[i]![mode];
       emit(
@@ -431,29 +435,7 @@ export function createLazySummaryPages(
 
   function* stageRegion(part: number, mode: ViewMode): Generator<void> {
     buildPeakMode(part, mode, stageRegister);
-    const bit = mode === 'plan' ? MODE_PLAN : MODE_ISO;
-    if (blockFlags[part]! & bit) {
-      return;
-    }
-    const region = regions[part]!;
-    const specs = ensureTileSpecs(part);
-    const pages = blockPages[part]!;
-    for (let i = 0; i < specs.length; i++) {
-      if (i && i % 8 === 0) {
-        yield;
-      }
-      const spec = specs[i]!;
-      const id = pages[i]![mode];
-      stageRegister(
-        id,
-        buildLazyBlockChunk(id, region, spec.cells, spec.bounds, material, geometryRevision, mode),
-      );
-    }
-    blockFlags[part] = blockFlags[part]! | bit;
-  }
-
-  function* stageRoot(mode: ViewMode): Generator<void> {
-    yield* stageRegion(model.root, mode);
+    yield* emitBlocksMode(part, mode, stageRegister, true);
   }
 
   function ensureSilhouette(part: number): void {
@@ -482,12 +464,11 @@ export function createLazySummaryPages(
         return peakIds[region]![mode];
       },
     },
-    stageRoot,
     stageRegion,
     priceBlocks,
     ensureSilhouette,
     ensureBlocks(part, mode) {
-      buildBlocksMode(part, mode, installLive);
+      drain(emitBlocksMode(part, mode, installLive, false));
     },
   };
 }

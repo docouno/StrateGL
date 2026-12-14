@@ -222,6 +222,7 @@ it('visits object and container ports in bounded steps when building progressive
       break;
     }
   }
+  expect(reads).toBe(ports.length * 2);
   let complete;
   for (const delivery of produceGraphFromColumns(columns, {})) {
     if (delivery?.phase === 'complete') {

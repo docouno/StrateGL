@@ -93,3 +93,74 @@ it.each([
     }
   },
 );
+
+it('uploads multi-material detail volume chunks through the precomputed-bounds fast path', () => {
+  const pack = structuredClone(Prisms);
+  const materials = pack.materials.tiles.map((m) => m.id);
+  expect(materials.length).toBeGreaterThanOrEqual(2);
+  Object.assign(pack.assemblies[0]!.variants[0]!.stages[0]!, {
+    boxes: [
+      { material: materials[0]!, min: [0, 0, 0], max: [1, 1, 0.5] },
+      { material: materials[1]!, min: [0.1, 0.1, 0.5], max: [0.9, 0.9, 1] },
+    ],
+  });
+  const input = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 16 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+    landmarks: [],
+    edges: [],
+  };
+  const flow = produceGraph(readGraph(input), {}, pack);
+  const delivery = Array.from(flow).find((d) => d?.phase === 'complete');
+  if (delivery?.phase !== 'complete') {
+    throw new Error('Missing complete graph');
+  }
+  const uploaded = new Map<string, RenderChunk>();
+  const binding = drain(
+    prepareGraphScene(
+      delivery,
+      compileWorldPack(pack),
+      'multi',
+      undefined,
+      { maxInstances: 4096 },
+      {
+        state: 'ready',
+        batchSceneChunks(apply) {
+          apply();
+        },
+        installSceneChunk(id, { source }) {
+          uploaded.set(id, source);
+        },
+        setChunk(id, chunk) {
+          if (!chunk) {
+            uploaded.delete(id);
+          }
+        },
+      },
+    ),
+  );
+  const lazy = binding.lod.lazy!;
+  for (let part = 0; part < delivery.model.regions.length; part++) {
+    if (delivery.model.regions[part]!.rows.length > 0) {
+      lazy.ensureDetail(part, 'isometric', FULL);
+    }
+  }
+  const detail = binding.lod.detail.flat();
+  expect(detail.length).toBeGreaterThan(0);
+  let totalRows = 0;
+  let sawMultiMaterial = false;
+  for (const page of detail) {
+    const chunk = uploaded.get(page.full!.volume)!;
+    expect(chunk.volumes).toBeDefined();
+    for (const batch of chunk.volumes!) {
+      totalRows += batch.geometry.length / descriptors.INSTANCE_STRIDE;
+      expect(batch.bounds).toBeDefined();
+      if (Array.isArray(batch.material)) {
+        sawMultiMaterial = true;
+        expect(new Set(batch.material)).toEqual(new Set([materials[0], materials[1]]));
+      }
+    }
+  }
+  expect(sawMultiMaterial).toBe(true);
+  expect(totalRows).toBe(16 * 2);
+});

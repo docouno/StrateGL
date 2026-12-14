@@ -11,8 +11,10 @@ import { focusTargetInfo } from '../src/interaction/focus-traversal.js';
 import { buildTargetIndex, targetFor } from '../src/interaction/target-index.js';
 import { buildSpatialIndex, layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
+import { validateOverviewIndexSteps } from '../src/layout/overview-index.js';
 import { drain } from '../src/layout/steps.js';
 import { validateSnapshot } from '../src/layout/validate-snapshot.js';
+import { hydratePeak } from '../src/progressive/delivery.js';
 import {
   captureSnapshot,
   fingerprint,
@@ -26,6 +28,7 @@ import {
   verifyWorkerDelivery,
 } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
+import { decodeCells } from '../src/progressive/wire-cells.js';
 import { extractGraphColumns } from '../src/worker/input.js';
 import { checkedEnvelope, extractHeightSpec } from '../src/world/heights.js';
 import { compileWorldPack, snapshotWorldPack } from '../src/world/compile.js';
@@ -535,4 +538,127 @@ it('hardens snapshotWorldPack against __proto__ landmarks and null tintSource', 
   const snappedNullTint = snapshotWorldPack(packNullTint);
   expect(snappedNullTint.materials.tiles[0]!.tintSource).toBeNull();
   expect(() => compileWorldPack(snappedNullTint)).toThrow();
+});
+
+it('enforces exact Float64 peak spans, bounded fragment/cell/chunk geometry, and strict wire projection', () => {
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'child', parentId: 'root' },
+    ],
+    nodes: [
+      { id: 'n0', containerId: 'child', heightEnvelope: 2 },
+      { id: 'n1', containerId: 'child', heightEnvelope: 1 },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const { overview, complete, meta } = completeFor(graph);
+
+  // Exact Float64 peak span equality rejects Float32-aliasing perturbation 1 + 2^-25.
+  const perturbedPeak = structuredClone(complete);
+  Object.assign(perturbedPeak.model.regions[0]!.peak!, { spanU: 1 + 2 ** -25 });
+  expect(() => drain(verifyWorkerDelivery(perturbedPeak, graph, {}, meta))).toThrow(
+    /Invalid graph peak address/,
+  );
+
+  // Forged oversized child fragment span and out-of-root child fragment must reject.
+  const hugeChildSpan = structuredClone(complete);
+  Object.assign(hugeChildSpan.snapshot.fragments[1]!, { spanU: 1e10 });
+  expect(() => drain(verifyWorkerDelivery(hugeChildSpan, graph, {}, meta))).toThrow(
+    /Invalid graph fragment/,
+  );
+
+  const outsideRootChild = structuredClone(complete);
+  Object.assign(outsideRootChild.snapshot.fragments[1]!, {
+    u: outsideRootChild.snapshot.fragments[0]!.u + outsideRootChild.snapshot.fragments[0]!.spanU,
+  });
+  expect(() => drain(verifyWorkerDelivery(outsideRootChild, graph, {}, meta))).toThrow(
+    /Invalid graph fragment/,
+  );
+
+  const hugeRootSpan = structuredClone(overview);
+  Object.assign(hugeRootSpan.root.fragment, { spanU: Number.MAX_SAFE_INTEGER });
+  Object.assign(hugeRootSpan.root.bounds, { maxU: Number.MAX_SAFE_INTEGER });
+  expect(() => drain(verifyWorkerDelivery(hugeRootSpan, graph, {}, meta))).toThrow(
+    /Invalid graph root/,
+  );
+
+  // Forged cell.bounds, near run outside bounds, blockHeight > maxHeightZ, chunk u=1e38.
+  const hugeCellBounds = structuredClone(complete);
+  Object.assign(hugeCellBounds.model.regions[0]!.cells[0]!.bounds, {
+    minU: 1e100,
+    maxU: 1e100 + 4,
+  });
+  expect(() => drain(verifyWorkerDelivery(hugeCellBounds, graph, {}, meta))).toThrow(
+    /Invalid summary grid cell/,
+  );
+
+  const forgedNearRun = structuredClone(complete);
+  Object.assign(forgedNearRun.model.regions[0]!.cells[0]!, {
+    runs: new Float64Array([1e100, 0, 1, 1, 0, 2]),
+  });
+  expect(() => drain(verifyWorkerDelivery(forgedNearRun, graph, {}, meta))).toThrow(
+    /Invalid summary grid cell/,
+  );
+
+  const forgedBlockHeight = structuredClone(complete);
+  Object.assign(forgedBlockHeight.model.regions[0]!.cells[0]!, { blockHeight: 100 });
+  Object.assign(forgedBlockHeight.model.regions[0]!.cells[0]!.bounds, { maxHeightZ: 0 });
+  expect(() => drain(verifyWorkerDelivery(forgedBlockHeight, graph, {}, meta))).toThrow(
+    /Invalid summary grid cell/,
+  );
+
+  const forgedChunkU = structuredClone(complete);
+  const nodeChunk = forgedChunkU.snapshot.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
+  nodeChunk.nodes.u[0] = 1e38;
+  expect(() => drain(verifyWorkerDelivery(forgedChunkU, graph, {}, meta))).toThrow(
+    /Invalid graph node row/,
+  );
+
+  // hydratePeak projects explicitly (no extra keys / single read); decodeCells/fromWire/overviewIndex reject null & shadowed .buffer with RangeError.
+  let rankReads = 0;
+  const hostilePeak = {
+    get rank() {
+      rankReads++;
+      return 0;
+    },
+    fragmentIndex: 1,
+    u: 1,
+    v: 1,
+    spanU: 1,
+    spanV: 1,
+    height: 1,
+    heightEnvelope: 2,
+    address: null,
+    extra: 'injected',
+  };
+  const hydrated = hydratePeak(graph, hostilePeak, complete.snapshot.fragments);
+  expect(rankReads).toBe(1);
+  expect('extra' in hydrated).toBe(false);
+
+  expect(() => drain(decodeCells(null as never))).toThrow(RangeError);
+  expect(() => {
+    drain(validateOverviewIndexSteps(null as never, [overview.root]));
+  }).toThrow(RangeError);
+  const shadowedIndex = {
+    dimensions: 3 as const,
+    boxes: overview.overviewIndex.boxes,
+    indices: overview.overviewIndex.indices,
+    levels: overview.overviewIndex.levels,
+    refs: overview.overviewIndex.refs,
+  };
+  const badBoxes = new Float64Array(new ArrayBuffer(overview.overviewIndex.boxes.byteLength));
+  Object.defineProperty(badBoxes, 'buffer', { value: overview.overviewIndex.boxes.buffer });
+  expect(() => {
+    drain(validateOverviewIndexSteps({ ...shadowedIndex, boxes: badBoxes }, [overview.root]));
+  }).toThrow(RangeError);
+
+  const wire = toWire(overview);
+  if (wire.phase !== 'overview') {
+    throw new Error('Expected overview wire');
+  }
+  const nullBoundsWire = structuredClone(wire);
+  Object.assign(nullBoundsWire.root.fragment, { bounds: null });
+  expect(() => drain(fromWire(nullBoundsWire, graph))).toThrow(RangeError);
 });

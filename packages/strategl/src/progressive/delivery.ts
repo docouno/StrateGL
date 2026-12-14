@@ -1,4 +1,4 @@
-import { check } from '../guards.js';
+import { check, isPlainObject } from '../guards.js';
 import { copyAttributeSteps } from '../layout/attributes.js';
 import { pathSpanColumns } from '../layout/columns.js';
 import type { Container, LayoutGraph, Port } from '../layout/model.js';
@@ -24,19 +24,43 @@ export function hydratePeak(
   peak: Omit<SummaryPeak, 'id' | 'containerId' | 'fragmentId' | 'landmarkKind'>,
   fragments?: readonly PackedFragment[],
 ): SummaryPeak {
-  const { rank, fragmentIndex } = peak;
+  check(isPlainObject(peak), 'Invalid summary peak reference');
+  const {
+    rank,
+    fragmentIndex,
+    u,
+    v,
+    spanU,
+    spanV,
+    height,
+    heightEnvelope,
+    address: rawAddress,
+  } = peak;
   check(
     isRank(rank, input.nodes.length + input.landmarks.length) &&
-      isRank(fragmentIndex, input.containers.length),
+      isRank(fragmentIndex, input.containers.length) &&
+      (rawAddress === null || isPlainObject(rawAddress)),
     'Invalid summary peak reference',
   );
+  const address =
+    rawAddress === null
+      ? null
+      : { chunk: rawAddress.chunk, kind: rawAddress.kind, row: rawAddress.row };
   const isNode = rank < input.nodes.length;
   const mark = isNode ? undefined : input.landmarks[rank - input.nodes.length]!;
   const row = mark ?? input.nodes[rank]!;
   const owner = fragments?.[fragmentIndex];
   check(!owner || owner.logicalContainerId === row.containerId, 'Invalid peak owner');
   return {
-    ...peak,
+    rank,
+    fragmentIndex,
+    u,
+    v,
+    spanU,
+    spanV,
+    height,
+    heightEnvelope,
+    address,
     id: row.id,
     containerId: row.containerId,
     fragmentId: owner?.fragmentId ?? 'p:' + row.containerId,

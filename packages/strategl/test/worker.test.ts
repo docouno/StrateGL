@@ -998,3 +998,48 @@ it('rejects a non-function workerFactory synchronously in createWorkerTransport'
   expect(() => createWorkerTransport('bad' as never)).toThrow(RangeError);
   expect(() => createWorkerTransport('bad' as never)).toThrow('Invalid worker factory');
 });
+
+it('validates AbortSignalLike and reads signal/worldPack once in createWorkerTransport().run', () => {
+  for (const badSignal of [null, { aborted: false, addEventListener() {} }]) {
+    const errors: string[] = [];
+    const transport = createWorkerTransport(() => {
+      throw new Error('should not spawn worker');
+    });
+    transport.run({
+      input,
+      version,
+      signal: badSignal as never,
+      onStart: () => {},
+      onOverview: () => {},
+      onComplete: () => {},
+      onError: (reason) => errors.push(reason),
+    });
+    expect(errors).toEqual(['Invalid graph abort signal']);
+  }
+
+  let signalReads = 0;
+  let packReads = 0;
+  const controller = new AbortController();
+  controller.abort();
+  const transport = createWorkerTransport(() => {
+    throw new Error('should not spawn worker');
+  });
+  transport.run({
+    input,
+    version,
+    get signal() {
+      signalReads++;
+      return controller.signal;
+    },
+    get worldPack() {
+      packReads++;
+      return Prisms;
+    },
+    onStart: () => {},
+    onOverview: () => {},
+    onComplete: () => {},
+    onError: () => {},
+  });
+  expect(signalReads).toBe(1);
+  expect(packReads).toBe(0);
+});

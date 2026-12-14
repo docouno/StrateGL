@@ -1,4 +1,17 @@
+import { check } from '../guards.js';
 import type { AbortSignalLike } from './source.js';
+
+/** Validate an optional AbortSignalLike consistently across mount/setGraph and WorkerTransport. */
+export function validateAbortSignal(signal: unknown): AbortSignalLike | undefined {
+  check(
+    signal === undefined ||
+      (typeof (signal as AbortSignalLike | null)?.aborted === 'boolean' &&
+        typeof (signal as AbortSignalLike | null)?.addEventListener === 'function' &&
+        typeof (signal as AbortSignalLike | null)?.removeEventListener === 'function'),
+    'Invalid graph abort signal',
+  );
+  return signal as AbortSignalLike | undefined;
+}
 
 /** A default AbortError can retain the finished graph through its stack. */
 export function stopWork(controller: AbortController): void {

@@ -416,9 +416,8 @@ function measureCellItems(
 /** Charge each intersection, even across consecutive small footprints.
  * On false, yield and retry the same rectangle. One cursor per grid avoids
  * allocating an iterator for every unit slot. */
-export function createCellWalk(
+function createCellWalk(
   visit: (x: number, y: number, u: number, v: number, endU: number, endV: number) => void,
-  lane = 0,
 ) {
   const batch = 1024;
   let remaining = batch;
@@ -427,11 +426,11 @@ export function createCellWalk(
   return (u: number, v: number, spanU: number, spanV: number): boolean => {
     const endU = u + spanU;
     const endV = v + spanV;
-    const left = Math.floor((u - lane) / NEAR_GRID_STEP);
+    const left = Math.floor(u / NEAR_GRID_STEP);
     let x = nextX ?? left;
-    let y = nextY ?? Math.floor((v - lane) / NEAR_GRID_STEP);
-    for (; y * NEAR_GRID_STEP < endV + lane; y++) {
-      for (; x * NEAR_GRID_STEP < endU + lane; x++) {
+    let y = nextY ?? Math.floor(v / NEAR_GRID_STEP);
+    for (; y * NEAR_GRID_STEP < endV; y++) {
+      for (; x * NEAR_GRID_STEP < endU; x++) {
         if (!remaining) {
           nextX = x;
           nextY = y;

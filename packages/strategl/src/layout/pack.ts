@@ -550,15 +550,12 @@ export function* packGraphColumns(
     const bounds = emptyBounds();
     fragments[i] = { ...f, ports, bounds };
     byContainerId.set(f.logicalContainerId, i);
+    parentFragment[i] =
+      f.spatialHostId === f.logicalContainerId ? -1 : byContainerId.get(f.spatialHostId)!;
     const us = groundAxisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
     const vs = groundAxisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
     uint32((us.last - us.first + 1) * (vs.last - vs.first + 1), 'ground chunk count');
     ground[i] = { us, vs };
-  }
-  for (let i = 0; i < fragCount; i++) {
-    const f = fragments[i]!;
-    parentFragment[i] =
-      f.spatialHostId === f.logicalContainerId ? -1 : byContainerId.get(f.spatialHostId)!;
   }
 
   const drafts: ColumnarChunkDraft[] = [];
@@ -694,6 +691,9 @@ export function* packGraphColumns(
 
   // fragments[] is in preorder, so reverse order merges every child before its parent.
   for (let i = fragCount - 1; i >= 0; i--) {
+    if (budget.spent()) {
+      yield;
+    }
     const parent = parentFragment[i]!;
     if (parent >= 0) {
       union(fragments[parent]!.bounds, fragments[i]!.bounds);

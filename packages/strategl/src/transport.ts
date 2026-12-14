@@ -2,7 +2,7 @@ import { check, errorMessage, isAttachedArrayBuffer } from './guards.js';
 import { captureLayout } from './layout/layout-graph.js';
 import type { LayoutGraph, LayoutOptions } from './layout/model.js';
 import type { ValidatedTargetData } from './layout/validate-snapshot.js';
-import { listenForAbort, stopWork } from './progressive/abort.js';
+import { listenForAbort, stopWork, validateAbortSignal } from './progressive/abort.js';
 import { attachSource } from './progressive/delivery.js';
 import {
   produceGraphFromColumns,
@@ -128,16 +128,15 @@ export function createWorkerTransport(workerFactory?: () => WorkerLike): WorkerT
       let cancellation: AbortSignalLike | undefined;
       let heightSpec: HeightSpec;
       try {
-        cancellation = request.signal
-          ? listenForAbort(request.signal, dispose, controller.signal)?.signal
+        const rawSignal = validateAbortSignal(request.signal);
+        cancellation = rawSignal
+          ? listenForAbort(rawSignal, dispose, controller.signal)?.signal
           : undefined;
         if (controller.signal.aborted) {
           return;
         }
-        heightSpec =
-          request.worldPack === undefined
-            ? defaultPrismsHeightSpec()
-            : extractHeightSpec(request.worldPack);
+        const rawPack = request.worldPack;
+        heightSpec = rawPack === undefined ? defaultPrismsHeightSpec() : extractHeightSpec(rawPack);
       } catch (error) {
         if (!controller.signal.aborted) {
           const reason = errorMessage(error, 'Graph layout failed');

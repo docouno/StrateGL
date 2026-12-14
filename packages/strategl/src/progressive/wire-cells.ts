@@ -1,7 +1,13 @@
-import { check, isAttachedArrayBuffer, isTypedArray, typedArrayBuffer } from '../guards.js';
+import {
+  check,
+  isAttachedArrayBuffer,
+  isPlainObject,
+  isTypedArray,
+  typedArrayBuffer,
+} from '../guards.js';
 import { drain } from '../layout/steps.js';
 import { RUN_STRIDE, type SummaryCell } from '../layout/summary.js';
-import { fitsVolumeExtent } from '../render/limits.js';
+import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from '../render/limits.js';
 
 export interface CellTable {
   readonly values: Float64Array<ArrayBuffer>;
@@ -24,9 +30,11 @@ export function validateCellScalars(
   blockCount: number,
   blockHeight: number,
   peakOffset: number,
+  maxHeightZ: number,
   message: string,
 ): void {
   const area = spanU * spanV;
+  const maxZBound = Math.max(maxHeightZ, Math.fround(maxHeightZ));
   check(
     Number.isFinite(u) &&
       u >= 0 &&
@@ -51,12 +59,14 @@ export function validateCellScalars(
       Number.isFinite(maxHeight) &&
       maxHeight >= 0 &&
       fitsVolumeExtent(maxHeight) &&
+      maxHeight <= maxZBound &&
       Number.isSafeInteger(blockCount) &&
       blockCount >= 0 &&
       blockCount <= 0xffff_ffff &&
       Number.isFinite(blockHeight) &&
       blockHeight >= 0 &&
       fitsVolumeExtent(blockHeight) &&
+      blockHeight <= maxZBound * (1 + 1e-9) &&
       (count > 0 || (heightSum === 0 && maxHeight === 0)) &&
       (blockCount > 0 || blockHeight === 0) &&
       Number.isSafeInteger(peakOffset) &&
@@ -106,6 +116,8 @@ export function validateCellRuns(
     const rsv = runs[r + 3]!;
     const step = runs[r + 4]!;
     const copies = runs[r + 5]!;
+    const runEndU = ru + (copies - 1) * step + rsu;
+    const runEndV = rv + rsv;
     check(
       Number.isFinite(ru) &&
         ru >= 0 &&
@@ -123,16 +135,18 @@ export function validateCellRuns(
         step >= 0 &&
         Number.isSafeInteger(copies) &&
         copies >= 1 &&
-        Number.isFinite(ru + (copies - 1) * step + rsu) &&
-        Number.isFinite(rv + rsv) &&
+        Number.isFinite(runEndU) &&
+        Number.isFinite(runEndV) &&
         (far
           ? step === 0 &&
             copies === 1 &&
             ru >= u &&
             rv >= v &&
-            ru + rsu <= u + spanU &&
-            rv + rsv <= v + spanV
-          : copies <= count - expanded),
+            runEndU <= u + spanU &&
+            runEndV <= v + spanV
+          : fitsVolumeCoordinate(runEndU - ru) &&
+            fitsVolumeCoordinate(runEndV - rv) &&
+            copies <= count - expanded),
       valueMessage,
     );
     if (far) {
@@ -206,14 +220,17 @@ export function encodeCells(cells: readonly SummaryCell[]): CellTable {
   return drain(encodeCellsSteps(cells));
 }
 
-export function* decodeCells({ values, runs }: CellTable): Generator<void, SummaryCell[]> {
+export function* decodeCells(table: CellTable, maxCells?: number): Generator<void, SummaryCell[]> {
+  check(isPlainObject(table), 'Invalid summary sections');
+  const { values, runs } = table;
   check(
     isTypedArray(values, 'Float64Array') &&
       isAttachedArrayBuffer(typedArrayBuffer(values)) &&
       isTypedArray(runs, 'Float64Array') &&
       isAttachedArrayBuffer(typedArrayBuffer(runs)) &&
       values.length % STRIDE === 0 &&
-      runs.length % RUN_STRIDE === 0,
+      runs.length % RUN_STRIDE === 0 &&
+      (maxCells === undefined || values.length / STRIDE <= maxCells),
     'Invalid summary sections',
   );
   const cells: SummaryCell[] = [];
@@ -243,13 +260,15 @@ export function* decodeCells({ values, runs }: CellTable): Generator<void, Summa
     const far = farFlag === 1;
     check(
       (farFlag === 0 || farFlag === 1) &&
-        Number.isFinite(minU) &&
-        Number.isFinite(minV) &&
-        Number.isFinite(maxU) &&
-        Number.isFinite(maxV) &&
+        fitsWorldOrigin(minU) &&
+        fitsWorldOrigin(minV) &&
+        fitsWorldOrigin(maxU) &&
+        fitsWorldOrigin(maxV) &&
         Number.isFinite(maxHeightZ) &&
         minU <= maxU &&
         minV <= maxV &&
+        fitsVolumeCoordinate(maxU - minU) &&
+        fitsVolumeCoordinate(maxV - minV) &&
         maxHeightZ >= 0 &&
         fitsVolumeExtent(maxHeightZ),
       'Invalid summary cell values',
@@ -267,6 +286,7 @@ export function* decodeCells({ values, runs }: CellTable): Generator<void, Summa
       blockCount,
       blockHeight,
       peakOffset,
+      maxHeightZ,
       'Invalid summary cell values',
     );
     let view: Float64Array<ArrayBuffer>;

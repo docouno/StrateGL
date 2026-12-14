@@ -1,4 +1,4 @@
-import { check, errorMessage } from '../guards.js';
+import { errorMessage } from '../guards.js';
 import {
   buildGraphTargets,
   buildOverviewTargets,
@@ -23,7 +23,12 @@ import type { CompiledWorldPack, WorldPack } from '../world/types.js';
 import { prepareGraphScene, type PrewarmView } from './graph-scene.js';
 import { createHighlights, type RuntimeHighlights } from './highlights.js';
 import type { DebugFlags } from './previews.js';
-import { checkLodBudget, type SceneBinding } from './scene.js';
+import {
+  checkLodBudget,
+  copyContainerAccents,
+  validateContainerAccents,
+  type SceneBinding,
+} from './scene.js';
 
 export interface GraphSettings {
   readonly lod: { maxInstances: number };
@@ -68,24 +73,10 @@ function readGraphOptions(
 ): GraphSettings {
   const maxInstances = options?.lod?.maxInstances;
   checkLodBudget(maxInstances);
-  const colors = options.containerAccents;
-  check(colors !== null, 'Invalid container accents');
-  const accents = new Map<string, string>();
-  if (colors !== undefined) {
-    for (const [id, color] of colors) {
-      check(typeof color === 'string', 'Invalid container accent');
-      accents.set(id, color);
-    }
-    if (accents.size) {
-      const missing = new Set(accents.keys());
-      const containers = input.containers;
-      const count = containers.length;
-      for (let i = 0; i < count && missing.size; i++) {
-        missing.delete(readRow(containers, i, 'containers').id);
-      }
-      check(!missing.size, 'Invalid container accent');
-    }
-  }
+  const accents = copyContainerAccents(options.containerAccents);
+  validateContainerAccents(accents, input.containers, undefined, (i) =>
+    readRow(input.containers, i, 'containers'),
+  );
   return { lod: { maxInstances }, accents };
 }
 
@@ -119,6 +110,7 @@ export interface GraphHost {
 /** Coordinates progressive graph opening, staged WebGL upload, and revocation lifecycle. */
 export function createGraphHost(host: GraphHostOptions): GraphHost {
   let opening: Opening | undefined;
+  let starting: Opening | undefined;
   let failing: Opening | undefined;
   let pending: PendingGraphDelivery | undefined;
   let waitingUploads: Partial<Record<GraphDelivery['phase'], () => void>> | undefined;
@@ -178,6 +170,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
         delivery.phase === 'complete'
           ? host.getPrewarmView(delivery.model.regions[delivery.model.root]!.bounds)
           : undefined,
+        host.isDisposed,
       ),
       (binding) => {
         // A tiny final delivery may overtake an overview that is still uploading.
@@ -277,13 +270,18 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       const previous = opening;
       const switchingMode = host.needsModeSwitch();
       failing = undefined;
-      if (!switchingMode) {
+      if (switchingMode) {
+        starting = job;
+      } else {
         opening = job;
       }
       let cleared = false;
       try {
         cleared = host.clearGraph(previous, job, true);
       } finally {
+        if (starting === job) {
+          starting = undefined;
+        }
         if (!cleared) {
           if (opening === job) {
             opening = undefined;
@@ -354,11 +352,32 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
         const failed = opening;
         opening = undefined;
         failing = failed;
-        if (releaseScene(failed)) {
-          graphFailure = failed.ended('failed', 'Render backend failed');
+        let released = false;
+        let threw = true;
+        try {
+          released = releaseScene(failed);
+          threw = false;
+        } finally {
+          if ((threw || released) && !host.isDisposed()) {
+            graphFailure = failed.ended('failed', 'Render backend failed');
+          }
+          if (!graphFailure) {
+            failing = undefined;
+          }
         }
-        if (!graphFailure) {
-          failing = undefined;
+      } else if (starting) {
+        const failed = starting;
+        starting = undefined;
+        failing = failed;
+        try {
+          failed.stop();
+        } finally {
+          if (!host.isDisposed()) {
+            graphFailure = failed.ended('failed', 'Render backend failed');
+          }
+          if (!graphFailure) {
+            failing = undefined;
+          }
         }
       }
     },
@@ -397,6 +416,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
     dispose() {
       const previous = opening;
       opening = undefined;
+      starting = undefined;
       failing = undefined;
       onGraphState = undefined;
       graphNotification = undefined;

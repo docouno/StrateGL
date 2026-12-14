@@ -1580,3 +1580,207 @@ test('handles reentrant setScene(snapshot) inside pyramid abort during setGraph 
     graphEvents: [],
   });
 });
+
+test('disposing during a mid-upload GL error does not crash or emit post-disposal state changes', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const outcome = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: Array.from({ length: 64 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+      landmarks: [],
+      edges: [],
+    };
+    const states: string[] = [];
+    const graphStages: string[] = [];
+    let disposed = false;
+    let postDisposalState = false;
+    let disposeError: string | null = null;
+    const engine = lab.mount({
+      graph: {
+        input,
+        version: { source: 's', view: 'v', data: '1', access: 'a', layout: 'l' },
+        workerFactory: () => {
+          throw new Error('main');
+        },
+      },
+      lod: { maxInstances: 4096 },
+      onStateChange(state) {
+        states.push(state);
+        if (disposed && state !== 'disposed') {
+          postDisposalState = true;
+        }
+      },
+      onGraphState(event) {
+        graphStages.push(event.stage);
+      },
+    });
+    // Wait until overview is ready, then inject a GL error right before dispose.
+    for (let i = 0; i < 40 && !graphStages.includes('overview'); i++) {
+      await lab.ticks(1);
+    }
+    const canvas = document.querySelector('canvas');
+    const gl = canvas?.getContext('webgl2');
+    gl?.enable(0);
+    disposed = true;
+    try {
+      engine.dispose();
+    } catch (error) {
+      disposeError = String(error);
+    }
+    await lab.ticks(2);
+    return { disposeError, postDisposalState, endState: engine.getStats().state };
+  });
+  expect(outcome).toEqual({
+    disposeError: null,
+    postDisposalState: false,
+    endState: 'disposed',
+  });
+});
+
+test('delivers failed graph state on GPU error during mode-switch teardown and when worker.terminate throws', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const outcome = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n0', containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    };
+    // 1. Cleared engine -> setGraph(B) with accumulated GL error during mode-switch teardown.
+    const events1: string[] = [];
+    const engine1 = lab.mount({
+      scene: lab.layout.packScene(lab.layout.layoutGraph(input).scene),
+      onStateChange(state) {
+        events1.push('backend:' + state);
+      },
+      onGraphState(event) {
+        events1.push('graph:' + event.stage);
+      },
+    });
+    await lab.ticks(2);
+    engine1.setScene(null);
+    const gl1 = document.querySelector('canvas')?.getContext('webgl2');
+    gl1?.enable(0);
+    engine1.setGraph(
+      {
+        input,
+        version: { source: 's', view: 'v', data: '1', access: 'a', layout: 'l' },
+        workerFactory: () => {
+          throw new Error('main');
+        },
+      },
+      { lod: { maxInstances: 4096 } },
+    );
+    await lab.ticks(2);
+    engine1.dispose();
+
+    // 2. Throwing worker.terminate() during terminal backend failure still delivers graph:failed & backend:failed.
+    const events2: string[] = [];
+    let terminateThrew = false;
+    const engine2 = lab.mount({
+      graph: {
+        input,
+        version: { source: 's', view: 'v', data: '2', access: 'a', layout: 'l' },
+        workerFactory: () => ({
+          postMessage() {},
+          addEventListener() {},
+          removeEventListener() {},
+          terminate() {
+            terminateThrew = true;
+            throw new Error('terminate boom');
+          },
+        }),
+      },
+      lod: { maxInstances: 4096 },
+      onStateChange(state) {
+        events2.push('backend:' + state);
+      },
+      onGraphState(event) {
+        events2.push('graph:' + event.stage);
+      },
+    });
+    await lab.ticks(2);
+    const gl2 = document.querySelectorAll('canvas')[0]?.getContext('webgl2');
+    gl2?.enable(0);
+    let caught: string | null = null;
+    try {
+      // setGraph(B) enters batchSceneChunks with opening=B while tearing down A;
+      // the accumulated GL error fails backend and invokes onBackendFailed -> worker.terminate().
+      engine2.setGraph(
+        {
+          input,
+          version: { source: 's', view: 'v', data: '3', access: 'a', layout: 'l' },
+          workerFactory: () => ({
+            postMessage() {},
+            addEventListener() {},
+            removeEventListener() {},
+            terminate() {
+              terminateThrew = true;
+              throw new Error('terminate boom');
+            },
+          }),
+        },
+        { lod: { maxInstances: 4096 } },
+      );
+    } catch (error) {
+      caught = error instanceof Error ? error.message : String(error);
+    }
+    await lab.ticks(2);
+    engine2.dispose();
+
+    // 3. Reentrant interaction.select() and setScene(null) from snapshot getter during setScene.
+    const baseScene = lab.layout.packScene(lab.layout.layoutGraph(input).scene);
+    const input2 = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [
+        { id: 'n0', containerId: 'root' },
+        { id: 'only2', containerId: 'root' },
+      ],
+      landmarks: [],
+      edges: [],
+    };
+    const nextSceneRaw = lab.layout.packScene(lab.layout.layoutGraph(input2).scene);
+    const nextScene = { ...nextSceneRaw };
+    const realNextChunks = nextSceneRaw.chunks;
+    let nextReads = 0;
+    let reenteredSelect = false;
+    const engine3 = lab.mount({ scene: baseScene });
+    await lab.ticks(2);
+    Object.defineProperty(nextScene, 'chunks', {
+      enumerable: true,
+      get() {
+        // Trigger inside presentation.setScene -> commit (after prepareScene & publishScene checks).
+        nextReads++;
+        if (nextReads === 5 && !reenteredSelect) {
+          reenteredSelect = true;
+          engine3.interaction.select('n0');
+        }
+        return realNextChunks;
+      },
+    });
+    engine3.setScene(nextScene);
+    const only2Target = engine3.interaction.getTarget('only2')?.id ?? null;
+    const selectedAfter = [...engine3.interaction.selection];
+    engine3.dispose();
+
+    return {
+      events1: events1.filter((e) => e.endsWith('failed')),
+      events2: events2.filter((e) => e.endsWith('failed')),
+      terminateThrew,
+      caught,
+      reenteredSelect,
+      only2Target,
+      selectedAfter,
+    };
+  });
+  expect(outcome.events1).toEqual(['graph:failed', 'backend:failed']);
+  expect(outcome.terminateThrew).toBe(true);
+  expect(outcome.events2).toEqual(['graph:failed', 'backend:failed']);
+  expect(outcome.only2Target).toBe('only2');
+});

@@ -6,8 +6,8 @@ import {
   typedArrayBuffer,
 } from '../guards.js';
 import {
-  groundColumnPool,
-  objectColumnPool,
+  packGroundPool,
+  packObjectPool,
   pathSpanColumns,
   readGeometryColumns,
   readObjectColumns,
@@ -132,155 +132,6 @@ function encodeRegion({ id, fragment, ...region }: SummaryRegion, clone = false)
   };
 }
 
-function encodeObjectPool(
-  chunks: readonly Chunk[],
-  kind: 'nodes' | 'landmarks',
-  ends: Uint32Array,
-  total: number,
-  cloneShared = false,
-): ObjectColumns {
-  if (total === 0) {
-    return objectColumnPool(0).full;
-  }
-  let buf: ArrayBuffer | undefined;
-  let pooled = true;
-  let prev = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    const end = ends[i]!;
-    if (end > prev) {
-      const cols = chunks[i]![kind];
-      if (buf === undefined) {
-        buf = cols.spanU.buffer;
-        if (buf.byteLength !== total * 40) {
-          pooled = false;
-          break;
-        }
-      }
-      if (
-        cols.spanU.buffer !== buf ||
-        cols.spanV.buffer !== buf ||
-        cols.entityIndex.buffer !== buf ||
-        cols.fragmentIndex.buffer !== buf ||
-        cols.u.buffer !== buf ||
-        cols.v.buffer !== buf ||
-        cols.baseZ.buffer !== buf ||
-        cols.heightEnvelope.buffer !== buf ||
-        cols.spanU.byteOffset !== prev * 8 ||
-        cols.spanV.byteOffset !== (total + prev) * 8 ||
-        cols.entityIndex.byteOffset !== total * 16 + prev * 4 ||
-        cols.fragmentIndex.byteOffset !== total * 20 + prev * 4 ||
-        cols.u.byteOffset !== total * 24 + prev * 4 ||
-        cols.v.byteOffset !== total * 28 + prev * 4 ||
-        cols.baseZ.byteOffset !== total * 32 + prev * 4 ||
-        cols.heightEnvelope.byteOffset !== total * 36 + prev * 4
-      ) {
-        pooled = false;
-        break;
-      }
-      prev = end;
-    }
-  }
-  if (pooled && buf !== undefined) {
-    const target = cloneShared ? buf.slice(0) : buf;
-    return {
-      spanU: new Float64Array(target, 0, total),
-      spanV: new Float64Array(target, total * 8, total),
-      entityIndex: new Uint32Array(target, total * 16, total),
-      fragmentIndex: new Uint32Array(target, total * 20, total),
-      u: new Float32Array(target, total * 24, total),
-      v: new Float32Array(target, total * 28, total),
-      baseZ: new Float32Array(target, total * 32, total),
-      heightEnvelope: new Float32Array(target, total * 36, total),
-    };
-  }
-  const pool = objectColumnPool(total).full;
-  prev = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    const end = ends[i]!;
-    if (end > prev) {
-      const cols = chunks[i]![kind];
-      pool.spanU.set(cols.spanU, prev);
-      pool.spanV.set(cols.spanV, prev);
-      pool.entityIndex.set(cols.entityIndex, prev);
-      pool.fragmentIndex.set(cols.fragmentIndex, prev);
-      pool.u.set(cols.u, prev);
-      pool.v.set(cols.v, prev);
-      pool.baseZ.set(cols.baseZ, prev);
-      pool.heightEnvelope.set(cols.heightEnvelope, prev);
-      prev = end;
-    }
-  }
-  return pool;
-}
-
-function encodeGroundPool(
-  chunks: readonly Chunk[],
-  ends: Uint32Array,
-  total: number,
-  cloneShared = false,
-): GroundColumns {
-  if (total === 0) {
-    return groundColumnPool(0).full;
-  }
-  let buf: ArrayBuffer | undefined;
-  let pooled = true;
-  let prev = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    const end = ends[i]!;
-    if (end > prev) {
-      const cols = chunks[i]!.ground;
-      if (buf === undefined) {
-        buf = cols.fragmentIndex.buffer;
-        if (buf.byteLength !== total * 20) {
-          pooled = false;
-          break;
-        }
-      }
-      if (
-        cols.fragmentIndex.buffer !== buf ||
-        cols.minU.buffer !== buf ||
-        cols.minV.buffer !== buf ||
-        cols.maxU.buffer !== buf ||
-        cols.maxV.buffer !== buf ||
-        cols.fragmentIndex.byteOffset !== prev * 4 ||
-        cols.minU.byteOffset !== total * 4 + prev * 4 ||
-        cols.minV.byteOffset !== total * 8 + prev * 4 ||
-        cols.maxU.byteOffset !== total * 12 + prev * 4 ||
-        cols.maxV.byteOffset !== total * 16 + prev * 4
-      ) {
-        pooled = false;
-        break;
-      }
-      prev = end;
-    }
-  }
-  if (pooled && buf !== undefined) {
-    const target = cloneShared ? buf.slice(0) : buf;
-    return {
-      fragmentIndex: new Uint32Array(target, 0, total),
-      minU: new Float32Array(target, total * 4, total),
-      minV: new Float32Array(target, total * 8, total),
-      maxU: new Float32Array(target, total * 12, total),
-      maxV: new Float32Array(target, total * 16, total),
-    };
-  }
-  const pool = groundColumnPool(total).full;
-  prev = 0;
-  for (let i = 0; i < chunks.length; i++) {
-    const end = ends[i]!;
-    if (end > prev) {
-      const cols = chunks[i]!.ground;
-      pool.fragmentIndex.set(cols.fragmentIndex, prev);
-      pool.minU.set(cols.minU, prev);
-      pool.minV.set(cols.minV, prev);
-      pool.maxU.set(cols.maxU, prev);
-      pool.maxV.set(cols.maxV, prev);
-      prev = end;
-    }
-  }
-  return pool;
-}
-
 function* encodeWireChunksSteps(
   chunks: readonly Chunk[],
   cloneShared = false,
@@ -342,16 +193,28 @@ function* encodeWireChunksSteps(
     }
   }
   yield;
-  const nodes = encodeObjectPool(chunks, 'nodes', nodeEnds, totalNodes, cloneShared);
+  const nodes = packObjectPool(
+    chunks.length,
+    (i) => chunks[i]!.nodes,
+    nodeEnds,
+    totalNodes,
+    cloneShared,
+  );
   yield;
-  const landmarks = encodeObjectPool(
-    chunks,
-    'landmarks',
+  const landmarks = packObjectPool(
+    chunks.length,
+    (i) => chunks[i]!.landmarks,
     landmarkEnds,
     totalLandmarks,
     cloneShared,
   );
-  const ground = encodeGroundPool(chunks, groundEnds, totalGround, cloneShared);
+  const ground = packGroundPool(
+    chunks.length,
+    (i) => chunks[i]!.ground,
+    groundEnds,
+    totalGround,
+    cloneShared,
+  );
 
   return {
     count,
@@ -686,6 +549,12 @@ function decodePeak(input: LayoutGraph, peak: WirePeak, fragments?: PackedFragme
   return hydratePeak(input, peak, fragments);
 }
 
+function projectBounds(raw: PackedFragment['bounds'], message: string): PackedFragment['bounds'] {
+  check(isPlainObject(raw), message);
+  const { minU, minV, minZ, maxU, maxV, maxHeightZ } = raw;
+  return { minU, minV, minZ, maxU, maxV, maxHeightZ };
+}
+
 function decodeFragment(
   row: WireFragment,
   { id, parentId, ports = EMPTY_PORTS }: LayoutGraph['containers'][number],
@@ -701,17 +570,18 @@ function decodeFragment(
       ),
     'Unexpected fragment record',
   );
+  const { u, v, spanU, spanV, bounds } = row;
   return {
     fragmentId: 'p:' + id,
     logicalContainerId: id,
     role: 'primary',
     spatialHostId: parentId ?? id,
-    u: row.u,
-    v: row.v,
-    spanU: row.spanU,
-    spanV: row.spanV,
+    u,
+    v,
+    spanU,
+    spanV,
     ports,
-    bounds: row.bounds,
+    bounds: projectBounds(bounds, 'Invalid graph fragment bounds'),
   };
 }
 
@@ -738,17 +608,17 @@ export function* fromWire(
           parentId: null,
           ports: ports ? yield* readPortSteps(ports, id, budget) : EMPTY_PORTS,
         });
+        const rootBounds = projectBounds(root.bounds, 'Mismatched overview root bounds');
         check(
-          isPlainObject(root.bounds) &&
-            root.bounds.minU === fragment.bounds.minU &&
-            root.bounds.minV === fragment.bounds.minV &&
-            root.bounds.minZ === fragment.bounds.minZ &&
-            root.bounds.maxU === fragment.bounds.maxU &&
-            root.bounds.maxV === fragment.bounds.maxV &&
-            root.bounds.maxHeightZ === fragment.bounds.maxHeightZ,
+          rootBounds.minU === fragment.bounds.minU &&
+            rootBounds.minV === fragment.bounds.minV &&
+            rootBounds.minZ === fragment.bounds.minZ &&
+            rootBounds.maxU === fragment.bounds.maxU &&
+            rootBounds.maxV === fragment.bounds.maxV &&
+            rootBounds.maxHeightZ === fragment.bounds.maxHeightZ,
           'Mismatched overview root bounds',
         );
-        const cells = yield* decodeCells(root.cells);
+        const cells = yield* decodeCells(root.cells, FAR_GRID_SIDE * FAR_GRID_SIDE);
         const summary = root.peak === null ? null : decodePeak(input, root.peak);
         const peak = summary ? yield* copyPeakRecord(input, summary.rank, budget) : null;
         return {
@@ -819,7 +689,10 @@ export function* fromWire(
       delivery.model.regions.length <= 2 * (count + entityCount),
     'Invalid summary table',
   );
-  const cells = yield* decodeCells(delivery.model.cells);
+  const cells = yield* decodeCells(
+    delivery.model.cells,
+    delivery.model.regions.length * FAR_GRID_SIDE * FAR_GRID_SIDE,
+  );
   const regions: SummaryRegion[] = [];
   const cellLists = new Map<readonly number[], SummaryCell[]>();
   const restorePeak = shared((value: WirePeak) => decodePeak(input, value, fragments));
@@ -852,8 +725,7 @@ export function* fromWire(
       }
       cellLists.set(ranks, references);
     }
-    let bounds = region.bounds;
-    check(isPlainObject(bounds), 'Invalid summary bounds');
+    let bounds = projectBounds(region.bounds, 'Invalid summary bounds');
     if (region.kind === 'primary') {
       check(
         bounds.minU === fragment.bounds.minU &&
@@ -889,12 +761,11 @@ export function* fromWire(
       cells: references,
     });
   }
-  check(
-    isPlainObject(delivery.snapshot.origin) &&
-      Number.isFinite(delivery.snapshot.origin.u) &&
-      Number.isFinite(delivery.snapshot.origin.v),
-    'Invalid complete delivery',
-  );
+  const rawOrigin = delivery.snapshot.origin;
+  check(isPlainObject(rawOrigin), 'Invalid complete delivery');
+  const originU = rawOrigin.u;
+  const originV = rawOrigin.v;
+  check(Number.isFinite(originU) && Number.isFinite(originV), 'Invalid complete delivery');
   const model = { root, regionByRank, regionByFragment, regions };
   const sourceTables = yield* hydrateSourceTables(input, budget);
   return {
@@ -905,7 +776,7 @@ export function* fromWire(
     snapshot: {
       schemaVersion: delivery.snapshot.schemaVersion,
       geometryRevision: delivery.snapshot.geometryRevision,
-      origin: { u: delivery.snapshot.origin.u, v: delivery.snapshot.origin.v },
+      origin: { u: originU, v: originV },
       fragments,
       chunks,
       corridorIds: [],

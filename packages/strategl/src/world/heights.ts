@@ -245,38 +245,49 @@ export function checkedEnvelope(value: unknown, context: string, rejectSubnormal
   return rounded;
 }
 
+/** Compute the exact rendered actualHeight from pre-read stage/height attribute values. */
+export function resolveRuleHeightValues(
+  rule: VariantHeightRule,
+  envelopeF32: number,
+  stageValue: unknown,
+  heightValue: unknown,
+): number {
+  const { stages } = rule;
+  let stage = stages[0]!;
+  const metric = finiteNumber(stageValue);
+  if (metric !== undefined) {
+    for (let i = stages.length - 1; i >= 0; i--) {
+      if (stages[i]!.threshold <= metric) {
+        stage = stages[i]!;
+        break;
+      }
+    }
+  }
+  let scale = 1;
+  const raw = finiteNumber(heightValue);
+  if (raw !== undefined) {
+    scale = raw <= 0 ? 0 : raw >= 1 ? 1 : raw;
+  }
+  const scaledHeight = normZero(Math.fround(envelopeF32 * scale));
+  return stage.maxZ * scaledHeight;
+}
+
 /** Compute the exact rendered actualHeight matching compileWorldPack().resolve(). */
 export function resolveRuleHeight(
   rule: VariantHeightRule,
   envelopeF32: number,
   attributes: Record<string, unknown> | undefined,
 ): number {
-  const { stageAttr, heightAttr, stages } = rule;
-  let stage = stages[0]!;
-  if (stageAttr !== undefined && attributes !== undefined && Object.hasOwn(attributes, stageAttr)) {
-    const metric = finiteNumber(attributes[stageAttr]);
-    if (metric !== undefined) {
-      for (let i = stages.length - 1; i >= 0; i--) {
-        if (stages[i]!.threshold <= metric) {
-          stage = stages[i]!;
-          break;
-        }
-      }
-    }
-  }
-  let scale = 1;
-  if (
-    heightAttr !== undefined &&
-    attributes !== undefined &&
-    Object.hasOwn(attributes, heightAttr)
-  ) {
-    const raw = finiteNumber(attributes[heightAttr]);
-    if (raw !== undefined) {
-      scale = raw <= 0 ? 0 : raw >= 1 ? 1 : raw;
-    }
-  }
-  const scaledHeight = normZero(Math.fround(envelopeF32 * scale));
-  return stage.maxZ * scaledHeight;
+  const { stageAttr, heightAttr } = rule;
+  const stageValue =
+    stageAttr !== undefined && attributes !== undefined && Object.hasOwn(attributes, stageAttr)
+      ? attributes[stageAttr]
+      : undefined;
+  const heightValue =
+    heightAttr !== undefined && attributes !== undefined && Object.hasOwn(attributes, heightAttr)
+      ? attributes[heightAttr]
+      : undefined;
+  return resolveRuleHeightValues(rule, envelopeF32, stageValue, heightValue);
 }
 
 export function landmarkRule(spec: HeightSpec, kind: string): VariantHeightRule {

@@ -149,14 +149,18 @@ it('bounds fragment port reads across pauses and checks the highest port after a
     { ...graph, containers: [{ ...graph.containers[0]!, ports }] },
     defaultPrismsHeightSpec(),
   );
+  let extracted;
   for (;;) {
     const before = reads;
-    const { done } = steps.next();
+    const step = steps.next();
     expect(reads - before).toBeLessThanOrEqual(2048);
-    if (done) {
+    if (step.done) {
+      extracted = step.value;
       break;
     }
   }
+  expect(reads).toBe(ports.length);
+  expect(extracted.columns.maximum).toBe(1);
   const fragments = [{ ...snapshot.fragments[0]!, ports }];
   height = 100;
   expect(() => buildSpatialIndex({ ...snapshot, fragments })).toThrow(/fragment port coverage/);
@@ -224,7 +228,30 @@ it('rejects a second chunk for the same cell even if the object is local to it',
   const index = buildSpatialIndex(snapshot);
   expect(() =>
     drain(verifyWorkerDelivery({ ...complete, snapshot, index }, graph, {}, meta, overview)),
-  ).toThrow(/graph chunk/);
+  ).toThrow(/graph chunk count/);
+
+  // Also reject duplicate (cellU, cellV) when total chunk count matches the root grid.
+  const wideGraph: LayoutGraph = {
+    ...unitGraph(0),
+    nodes: [{ id: 'wide', containerId: 'R', footprint: [24, 1] }],
+  };
+  const wide = deliveries(wideGraph);
+  expect(wide.complete.snapshot.chunks).toHaveLength(2);
+  const first = wide.complete.snapshot.chunks[0]!;
+  const dupChunks = [{ ...first, nodes: first.landmarks }, { ...first }];
+  const dupSnapshot = { ...wide.complete.snapshot, chunks: dupChunks };
+  Object.assign(wide.complete.model.regions[0]!.peak!.address!, { chunk: 1 });
+  expect(() =>
+    drain(
+      verifyWorkerDelivery(
+        { ...wide.complete, snapshot: dupSnapshot },
+        wideGraph,
+        {},
+        wide.meta,
+        wide.overview,
+      ),
+    ),
+  ).toThrow(/^Invalid graph chunk$/);
 });
 
 it.each(['nodes', 'landmarks'] as const)(

@@ -22,7 +22,10 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from '../src/layout.js';
-import { createInteractionControllerWithLifetime } from '../src/interaction/controller.js';
+import {
+  createInteractionControllerWithLifetime,
+  dispatchInput,
+} from '../src/interaction/controller.js';
 import { sampleScene } from './scene-fixture.js';
 
 const worldPoint = Object.freeze({ u: 0.5, v: 0.5, z: 0 });
@@ -1562,4 +1565,124 @@ it('reads options.invalidate once when standalone and skips it when overridden',
   controller.select('a');
   expect(overrideReads).toBe(0);
   expect(overrideInvalidate).toHaveBeenCalledTimes(1);
+});
+
+it('commits setScene across reentrant interaction mutations, distinguishes prepare abort from empty patch, and retries native applyHoverHit', () => {
+  // 1. Reentrant revision++ (ctrl.select) inside s2.chunks getter must retry and commit s2.
+  const s1 = packScene(sampleScene());
+  const s2 = { ...packScene(withNeighbor(sampleScene(), 'only2')) };
+  const realChunks2 = s2.chunks;
+  let reads2 = 0;
+  let mutatedOnce = false;
+  const ctrl = createInteractionController({ snapshot: s1, defaultSelection: ['a'] });
+  Object.defineProperty(s2, 'chunks', {
+    enumerable: true,
+    get() {
+      if (++reads2 === 2 && !mutatedOnce) {
+        mutatedOnce = true;
+        ctrl.select('b');
+      }
+      return realChunks2;
+    },
+  });
+  ctrl.setScene(s2);
+  expect(mutatedOnce).toBe(true);
+  expect(ctrl.snapshot).toBe(s2);
+  expect(ctrl.selection).toEqual(['b']);
+
+  // Oscillating getter that mutates revision on every commit attempt must fail explicitly rather than silently dropping s2.
+  const sOsc = { ...packScene(sampleScene()) };
+  const realOsc = sOsc.chunks;
+  let oscReads = 0;
+  const ctrlOsc = createInteractionController({ snapshot: s1, defaultSelection: ['a'] });
+  Object.defineProperty(sOsc, 'chunks', {
+    enumerable: true,
+    get() {
+      if (++oscReads >= 2) {
+        ctrlOsc.select(oscReads % 2 === 0 ? 'b' : 'a');
+      }
+      return realOsc;
+    },
+  });
+  expect(() => ctrlOsc.setScene(sOsc)).toThrow(/Scene changed during preparation/);
+
+  // 2. presentation.prepare returns false (not null) on highlight-neutral reentrant abort, and commit ignores stale frames without mutating view.
+  const sPrep = { ...packScene(sampleScene()) };
+  const realPrep = sPrep.chunks;
+  let armPrep = false;
+  let prepSyncCount = 0;
+  const invalidatePrep = vi.fn();
+  const { controller: prepCtrl, presentation: prepPres } = createInteractionControllerWithLifetime(
+    {
+      interaction: { selection: [], hover: 'a', onHoverChange: () => {} },
+      snapshot: sPrep,
+      invalidate: invalidatePrep,
+    },
+    () => true,
+  );
+  Object.defineProperty(sPrep, 'chunks', {
+    enumerable: true,
+    get() {
+      if (armPrep) {
+        armPrep = false;
+        prepSyncCount++;
+        prepCtrl.sync({ selection: ['ghost'] });
+      }
+      return realPrep;
+    },
+  });
+  const hitB = hitFor(ctrl, 'b');
+  armPrep = true;
+  const visibleA = vi.fn((id: string) => id === 'a');
+  const viewA = {
+    slots: [0],
+    unsupported: false,
+    visible: visibleA,
+    parent: () => -1,
+  };
+  const aborted = prepPres.prepare(viewA, hitB);
+  expect(prepSyncCount).toBe(1);
+  expect(aborted).toBe(false);
+  expect(visibleA).toHaveBeenCalledTimes(1);
+  // Stale commit after an aborted prepare must not mutate index.view.
+  prepPres.commit();
+  expect(prepPres.prepare(viewA)).toBeNull();
+  expect(visibleA).toHaveBeenCalledTimes(2);
+  // After a non-aborted prepare, mutating revision before commit must discard without writing view.
+  prepCtrl.sync({ selection: ['ghost2'] });
+  prepPres.commit();
+  expect(prepPres.prepare(viewA)).toBeNull();
+  expect(visibleA).toHaveBeenCalledTimes(3);
+  // Clean commit binds index.view so subsequent prepare(viewA) short-circuits without re-checking visibility.
+  prepPres.commit();
+  expect(prepPres.prepare(viewA)).toBeNull();
+  expect(visibleA).toHaveBeenCalledTimes(3);
+
+  // 3. Native applyHoverHit retries via invalidate when hitTarget aborts on highlight-neutral reentrancy.
+  const sHover = { ...packScene(sampleScene()) };
+  const realHover = sHover.chunks;
+  let armHover = false;
+  const invalidateHover = vi.fn();
+  const { controller: hoverCtrl } = createInteractionControllerWithLifetime(
+    {
+      interaction: { selection: [] },
+      snapshot: sHover,
+      invalidate: invalidateHover,
+    },
+    () => true,
+  );
+  Object.defineProperty(sHover, 'chunks', {
+    enumerable: true,
+    get() {
+      if (armHover) {
+        armHover = false;
+        hoverCtrl.sync({ selection: ['ghost'] });
+      }
+      return realHover;
+    },
+  });
+  const hitA = hitFor(ctrl, 'a');
+  armHover = true;
+  dispatchInput(hoverCtrl, (input) => input.applyHoverHit(hitA));
+  expect(invalidateHover).toHaveBeenCalledTimes(1);
 });

@@ -17,8 +17,7 @@ export interface GraphEdges {
   readonly from: Uint32Array<ArrayBuffer>;
   readonly to: Uint32Array<ArrayBuffer>;
   readonly weights: Float64Array<ArrayBuffer>;
-  /** Only the owner of the source rows materializes them at the end. */
-  readonly rows?: {
+  readonly rows: {
     readonly ids: string[];
     readonly flags: Uint8Array<ArrayBuffer>;
     readonly details: Map<number, Detail>;
@@ -199,9 +198,6 @@ export function decodeEdges(
   { rows, from, to, weights }: GraphEdges,
   { nodes, landmarks, containers }: Omit<LayoutGraph, 'edges'>,
 ): Edge[] {
-  if (!rows) {
-    return [];
-  }
   if (rows.decoded) {
     return rows.decoded;
   }

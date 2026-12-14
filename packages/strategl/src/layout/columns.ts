@@ -250,20 +250,28 @@ type ColumnPool<S extends Schema> = {
   slice(start: number, end: number): Columns<S>;
 };
 
-function createColumnPool<S extends Schema>(schema: S, totalRows: number): ColumnPool<S> {
-  const fields = Object.entries(schema).map(([key, type]) => ({ key, View: columnTypes[type] }));
-  const rowBytes = fields.reduce((sum, { View }) => sum + View.BYTES_PER_ELEMENT, 0);
-  const buffer = new ArrayBuffer(totalRows * rowBytes);
+function bindColumnPool<S extends Schema>(
+  schema: S,
+  buffer: ArrayBuffer,
+  totalRows: number,
+): Columns<S> {
   const full: Record<string, Uint32Array | Float32Array | Float64Array> = {};
   let offset = 0;
-  for (const { key, View } of fields) {
+  for (const [key, type] of Object.entries(schema)) {
+    const View = columnTypes[type];
     const column = new View(buffer, offset, totalRows);
     offset += column.byteLength;
     full[key] = column;
   }
-  const fullColumns = full as unknown as Columns<S>;
+  return full as unknown as Columns<S>;
+}
+
+function createColumnPool<S extends Schema>(schema: S, totalRows: number): ColumnPool<S> {
+  const fields = Object.entries(schema).map(([key, type]) => ({ key, View: columnTypes[type] }));
+  const rowBytes = fields.reduce((sum, { View }) => sum + View.BYTES_PER_ELEMENT, 0);
+  const full = bindColumnPool(schema, new ArrayBuffer(totalRows * rowBytes), totalRows);
   return {
-    full: fullColumns,
+    full,
     slice(start: number, end: number): Columns<S> {
       const view: Record<string, ArrayBufferView> = {};
       for (const { key } of fields) {
@@ -272,6 +280,95 @@ function createColumnPool<S extends Schema>(schema: S, totalRows: number): Colum
       return view as Columns<S>;
     },
   };
+}
+
+function packColumnPool<S extends Schema>(
+  schema: S,
+  sliceCount: number,
+  getSlice: (index: number) => Columns<S>,
+  ends: Uint32Array,
+  totalRows: number,
+  cloneShared: boolean,
+): Columns<S> {
+  if (totalRows === 0) {
+    return createColumnPool(schema, 0).full;
+  }
+  const fields = Object.entries(schema).map(([key, type]) => {
+    const View = columnTypes[type];
+    return { key, bytes: View.BYTES_PER_ELEMENT };
+  });
+  const rowBytes = fields.reduce((sum, { bytes }) => sum + bytes, 0);
+  const firstKey = fields[0]!.key;
+  let buf: ArrayBuffer | undefined;
+  let pooled = true;
+  let prev = 0;
+  for (let i = 0; i < sliceCount; i++) {
+    const end = ends[i]!;
+    if (end > prev) {
+      const cols = getSlice(i);
+      if (buf === undefined) {
+        buf = cols[firstKey]!.buffer;
+        if (buf.byteLength !== totalRows * rowBytes) {
+          pooled = false;
+          break;
+        }
+      }
+      let colBase = 0;
+      for (let f = 0; f < fields.length; f++) {
+        const { key, bytes } = fields[f]!;
+        const col = cols[key]!;
+        if (col.buffer !== buf || col.byteOffset !== colBase + prev * bytes) {
+          pooled = false;
+          break;
+        }
+        colBase += totalRows * bytes;
+      }
+      if (!pooled) {
+        break;
+      }
+      prev = end;
+    }
+  }
+  if (pooled && buf !== undefined) {
+    return bindColumnPool(schema, cloneShared ? buf.slice(0) : buf, totalRows);
+  }
+  const pool = createColumnPool(schema, totalRows).full;
+  prev = 0;
+  for (let i = 0; i < sliceCount; i++) {
+    const end = ends[i]!;
+    if (end > prev) {
+      const cols = getSlice(i);
+      for (let f = 0; f < fields.length; f++) {
+        const key = fields[f]!.key;
+        (pool[key] as Uint32Array | Float32Array | Float64Array).set(
+          cols[key] as Uint32Array | Float32Array | Float64Array,
+          prev,
+        );
+      }
+      prev = end;
+    }
+  }
+  return pool;
+}
+
+export function packObjectPool(
+  sliceCount: number,
+  getSlice: (index: number) => ObjectColumns,
+  ends: Uint32Array,
+  totalRows: number,
+  cloneShared = false,
+): ObjectColumns {
+  return packColumnPool(objectSchema, sliceCount, getSlice, ends, totalRows, cloneShared);
+}
+
+export function packGroundPool(
+  sliceCount: number,
+  getSlice: (index: number) => GroundColumns,
+  ends: Uint32Array,
+  totalRows: number,
+  cloneShared = false,
+): GroundColumns {
+  return packColumnPool(groundSchema, sliceCount, getSlice, ends, totalRows, cloneShared);
 }
 
 export function objectColumnPool(totalRows: number): ColumnPool<typeof objectSchema> {

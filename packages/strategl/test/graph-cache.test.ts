@@ -11,7 +11,7 @@ import {
   type StoredGraphSnapshot,
 } from '../src/progressive/cache.js';
 import { Opening } from '../src/progressive/open.js';
-import type { GraphSource } from '../src/progressive/source.js';
+import type { GraphSnapshot, GraphSource } from '../src/progressive/source.js';
 import { fromWire, wireTransfers } from '../src/progressive/wire.js';
 import { produceGraph } from './produce-graph.js';
 
@@ -313,4 +313,88 @@ it('saves and verifies a 10k-node snapshot with a bounded pooled buffer count', 
   const restored = drain(fromWire(materialized.payload, largeInput));
   assert(restored.phase === 'complete');
   expect(restored.snapshot.nodes).toHaveLength(10_000);
+});
+
+it('reads untrusted cache snapshot and input getters once during capture and fingerprinting', async () => {
+  const key = await fingerprint(source, Prisms, signal);
+  const saved = (await saveSnapshot(version, key, result(input), signal)) as StoredGraphSnapshot;
+
+  // captureSnapshot must read fingerprint, checksum, and payload once each.
+  let fpReads = 0;
+  let csReads = 0;
+  let payloadReads = 0;
+  const hostileCache = {
+    format: saved.format,
+    version: saved.version,
+    get fingerprint() {
+      fpReads++;
+      return fpReads === 1 ? saved.fingerprint : (null as never);
+    },
+    get checksum() {
+      csReads++;
+      return csReads === 1 ? saved.checksum : (null as never);
+    },
+    get payload() {
+      payloadReads++;
+      return payloadReads === 1 ? saved.payload : (null as never);
+    },
+  };
+  const captured = captureSnapshot(hostileCache as unknown as GraphSnapshot, version);
+  assert(typeof captured !== 'string');
+  expect(fpReads).toBe(1);
+  expect(csReads).toBe(1);
+  expect(payloadReads).toBe(1);
+  expect(captured.fingerprint).toBe(saved.fingerprint);
+  expect(captured.checksum).toBe(saved.checksum);
+  expect(captured.rawPayload).toBe(saved.payload);
+
+  // hashGraphInput must read ports and fallback attributes once each, and reject sparse footprints.
+  let portsReads = 0;
+  let attrReads = 0;
+  const singleReadInput: GraphSource['input'] = {
+    containers: [
+      {
+        id: 'root',
+        parentId: null,
+        get ports() {
+          portsReads++;
+          return [];
+        },
+      },
+    ],
+    nodes: [
+      {
+        id: 'a',
+        containerId: 'root',
+        attributes: {
+          get a0() {
+            attrReads++;
+            return 'ok';
+          },
+          z1: 'x'.repeat(2048),
+        },
+      },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  await fingerprint({ input: singleReadInput }, Prisms, signal);
+  expect(portsReads).toBe(1);
+  expect(attrReads).toBe(1);
+
+  const sparseFootprint = new Array<number>(2) as unknown as readonly [number, number];
+  await expect(
+    fingerprint(
+      {
+        input: {
+          containers: [{ id: 'root', parentId: null }],
+          nodes: [{ id: 'a', containerId: 'root', footprint: sparseFootprint }],
+          landmarks: [],
+          edges: [],
+        },
+      },
+      Prisms,
+      signal,
+    ),
+  ).rejects.toThrow(/Invalid graph cache footprint/);
 });

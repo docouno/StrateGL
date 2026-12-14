@@ -417,6 +417,7 @@ interface StagedTargets {
 }
 
 interface PreparedInteraction {
+  readonly owner: number;
   readonly revision: number;
   readonly view: TargetView | undefined;
   readonly focus: string | null;
@@ -451,7 +452,7 @@ export interface InteractionPresentation {
   prepare(
     view: TargetView | undefined,
     hover?: PickResult | null,
-  ): readonly (HighlightTarget | string)[] | null;
+  ): readonly (HighlightTarget | string)[] | null | false;
   commit(): void;
   flush(): void;
 }
@@ -977,6 +978,12 @@ export function createInteractionControllerWithLifetime(
     );
   }
 
+  function retryNativeHover(native: boolean, owner: number, intentRevision: number): void {
+    if (native && isLive() && owner === generation && intentRevision === hoverInput.revision) {
+      invalidate?.();
+    }
+  }
+
   function changeHover(
     native: boolean,
     nextId: string | null,
@@ -1012,9 +1019,7 @@ export function createInteractionControllerWithLifetime(
       next = hoveredTarget;
     }
     if (!applied) {
-      if (native && isLive() && owner === generation && intent === hoverInput.revision) {
-        invalidate?.();
-      }
+      retryNativeHover(native, owner, intent);
       return;
     }
     if (!native) {
@@ -1141,27 +1146,34 @@ export function createInteractionControllerWithLifetime(
         return;
       }
 
+      const owner = generation;
       if (index.view === null) {
         nextIndex.view = null;
       }
-      const notify = sceneChanges();
-      const nextSelection = selectionControlled
-        ? selection
-        : selection.every((id) => nextIndex.slots.has(id))
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const notify = sceneChanges();
+        const nextSelection = selectionControlled
           ? selection
-          : mintSelection(selection.filter((id) => nextIndex.slots.has(id)));
-      const nextHover = hoverControlled ? hoveredId : knownId(nextIndex, hoveredId);
-      const nextFocus = knownId(nextIndex, focusedId);
+          : selection.every((id) => nextIndex.slots.has(id))
+            ? selection
+            : mintSelection(selection.filter((id) => nextIndex.slots.has(id)));
+        const nextHover = hoverControlled ? hoveredId : knownId(nextIndex, hoveredId);
+        const nextFocus = knownId(nextIndex, focusedId);
 
-      if (!commit(nextIndex, nextSelection, nextHover, nextFocus)) {
-        return;
+        if (commit(nextIndex, nextSelection, nextHover, nextFocus)) {
+          generation++;
+          restoreId = null;
+          intent = { id: null, revision: intent.revision + 1 };
+          pendingHoverProposal = undefined;
+          notify();
+          drain();
+          return;
+        }
+        if (!isCurrent(owner)) {
+          return;
+        }
       }
-      generation++;
-      restoreId = null;
-      intent = { id: null, revision: intent.revision + 1 };
-      pendingHoverProposal = undefined;
-      notify();
-      drain();
+      throw new RangeError('Scene changed during preparation');
     },
     stage(next) {
       check(installation !== null, 'No active graph');
@@ -1247,9 +1259,10 @@ export function createInteractionControllerWithLifetime(
       const proposalTarget =
         notifyHover && hoverControlled ? targetFor(next, proposal) : hoverTarget;
       if (!isCurrent(owner, before)) {
-        return null;
+        return false;
       }
       prepared = {
+        owner,
         revision: before,
         view,
         focus,
@@ -1268,7 +1281,7 @@ export function createInteractionControllerWithLifetime(
     },
     commit() {
       const frame = prepared;
-      if (!frame || frame.revision !== readRevision()) {
+      if (!frame || !isCurrent(frame.owner, frame.revision)) {
         presentation.discard();
         return;
       }
@@ -1325,9 +1338,12 @@ export function createInteractionControllerWithLifetime(
         }
         const owner = generation;
         const before = readRevision();
+        const intentRevision = hoverInput.revision;
         const id = hitTarget(hit);
         if (isCurrent(owner, before)) {
           changeHover(native, id, hit, source);
+        } else {
+          retryNativeHover(native, owner, intentRevision);
         }
       },
       applyClickHit(hit, mode = 'replace', source = 'pointer') {

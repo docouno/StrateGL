@@ -577,10 +577,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       discardPresentation();
       stopFrames();
     }
-    if (state === 'failed' || (graphHost.active && state !== 'ready')) {
-      attachment!.canvas.style.visibility = 'hidden';
+    if (attachment && (state === 'failed' || (graphHost.active && state !== 'ready'))) {
+      attachment.canvas.style.visibility = 'hidden';
     }
-    if (!published) {
+    if (!published || (disposed && state !== 'disposed')) {
       return;
     }
     mutate(() => {
@@ -611,19 +611,30 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (stateNotification !== undefined) {
       const state = stateNotification;
       stateNotification = undefined;
-      if (state === 'failed' && !graphHost.active) {
-        if (pyramid !== null || request !== undefined || scene?.storage === 'pyramid') {
-          revoke(undefined, false, true);
-        } else if (scene) {
-          releaseScene(undefined, undefined, null, true);
+      let teardownError: unknown;
+      let hasTeardownError = false;
+      try {
+        if (state === 'failed' && !graphHost.active) {
+          if (pyramid !== null || request !== undefined || scene?.storage === 'pyramid') {
+            revoke(undefined, false, true);
+          } else if (scene) {
+            releaseScene(undefined, undefined, null, true);
+          }
+        }
+      } catch (error) {
+        teardownError = error;
+        hasTeardownError = true;
+      } finally {
+        try {
+          deliverState(state);
+        } finally {
+          if (state === 'failed') {
+            presentation?.flush();
+          }
         }
       }
-      try {
-        deliverState(state);
-      } finally {
-        if (state === 'failed') {
-          presentation?.flush();
-        }
+      if (hasTeardownError) {
+        throw teardownError;
       }
     }
   }
@@ -952,6 +963,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           ? input!.prepareHover(camera, detail, recheckHover)
           : undefined;
       const updates = presentation!.prepare(candidate?.targets, hover);
+      if (updates === false) {
+        continuous = false;
+        if (
+          !disposed &&
+          (replacement
+            ? graphHost.pending === replacement && graphHost.opening === owner
+            : scene === binding)
+        ) {
+          invalidate();
+        }
+        return;
+      }
       if (updates) {
         stagedHighlights = true;
         overlay!.apply(updates);
@@ -1372,6 +1395,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     next: ExplicitSceneBinding,
     changingPack = false,
   ): void {
+    const token = lifetime;
     const revision = generation;
     const renderer = installationBackend();
     const current = () => scene === next && renderer.state !== 'failed';
@@ -1386,8 +1410,15 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       debug,
       !!next.lod,
     );
+    if (disposed || token !== lifetime || renderer.state === 'failed') {
+      return;
+    }
     check(
-      scene === previous && (changingPack || world === next.world),
+      generation === revision &&
+        !graphHost.active &&
+        controller !== null &&
+        scene === previous &&
+        (changingPack || world === next.world),
       'Scene changed during preparation',
     );
     check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
@@ -1420,7 +1451,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
       highlights?.dispose();
-      highlights = nextHighlights;
+      highlights = targets ? undefined : nextHighlights;
       renderer.batchSceneChunks(() => {
         previous?.release(renderer);
         if (changingPack) {
@@ -1439,9 +1470,31 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       invalidate();
       if (targets) {
-        presentation!.setScene(targets);
+        let setSceneFailed = false;
+        try {
+          presentation!.setScene(targets);
+        } catch (error) {
+          setSceneFailed = true;
+          throw error;
+        } finally {
+          if (current()) {
+            highlights = nextHighlights;
+            nextHighlights.setDebug(debug);
+            if (controller?.snapshot === next.snapshot) {
+              if (setSceneFailed) {
+                try {
+                  nextHighlights.sync(controller.getHighlights());
+                } catch {
+                  // Preserve the observer error while keeping highlights bound to the committed scene.
+                }
+              } else {
+                nextHighlights.sync(controller.getHighlights());
+              }
+            }
+          }
+        }
       } else {
-        highlights.sync(controller!.getHighlights());
+        highlights!.sync(controller!.getHighlights());
         if (replacingRegions && current()) {
           presentation!.flush();
         }
@@ -1557,7 +1610,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         invalidate();
       } catch (error) {
-        if (!disposed && token === lifetime) {
+        if (!disposed && token === lifetime && scene === binding) {
           if (binding.storage === 'pyramid') {
             failSource(error);
             return;
@@ -1728,7 +1781,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function connect(binding: ExplicitSceneBinding | PyramidBinding) {
     const renderer = backend!;
     const owner = controller!;
-    highlights = createHighlights(
+    const nextHighlights = createHighlights(
       renderer,
       binding.snapshot,
       world,
@@ -1736,10 +1789,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       debug,
       !!binding.lod,
     );
+    if (disposed || scene !== binding || controller !== owner || backendFailed()) {
+      return;
+    }
+    highlights = nextHighlights;
     renderer.batchSceneChunks(() => {
       binding.install(renderer);
       highlights!.sync(owner.getHighlights());
     });
+    if (disposed || scene !== binding || controller !== owner || backendFailed()) {
+      return;
+    }
     connectSurface(owner);
   }
 
@@ -1858,20 +1918,26 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         'Scene changed during preparation',
       );
       const detached = graphHost.takeForExplicitScene();
-      const revisions = next.chunks.map((chunk) => chunk.attributeRevision);
       if (
         !clearGraph(detached, undefined, fit?.automatic ? autoFit(null) : null, false) ||
         backendFailed()
       ) {
         return;
       }
+      const afterClearRev = generation;
       try {
-        assertSnapshotUnchanged(next, revisions);
-        if (disposed || backendFailed()) {
+        assertSnapshotUnchanged(next, prepared.chunkRevisions);
+        if (
+          disposed ||
+          token !== lifetime ||
+          generation !== afterClearRev ||
+          world !== currentWorld ||
+          backendFailed()
+        ) {
           return;
         }
         check(
-          scene === null && !graphHost.active && world === currentWorld,
+          scene === null && !graphHost.active && controller !== null && world === currentWorld,
           'Scene changed during preparation',
         );
         check(!borrowed.has(next), 'Scene is already mounted');
@@ -1899,12 +1965,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       world === currentWorld && scene === current && !graphHost.active,
       'Scene changed during preparation',
     );
-    const revisions = next.chunks.map((chunk) => chunk.attributeRevision);
     const id = revoke();
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
-    assertSnapshotUnchanged(next, revisions);
+    assertSnapshotUnchanged(next, prepared.chunkRevisions);
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }

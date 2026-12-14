@@ -234,11 +234,14 @@ export function assertIndexAttached(tree: DecodedSpatialIndex): void {
 
 export function ensureChunkTreeValid(tree: DecodedSpatialIndex): void {
   if (!tree.chunkTreeValidated) {
-    drain(validateChunkTree(tree));
+    drain(validateChunkTreeSteps(tree));
   }
 }
 
-function* validateChunkTree(tree: DecodedSpatialIndex): Generator<void, void> {
+export function* validateChunkTreeSteps(tree: DecodedSpatialIndex): Generator<void, void> {
+  if (tree.chunkTreeValidated) {
+    return;
+  }
   yield* validatePackedTree(
     {
       dimensions: 3,
@@ -257,28 +260,32 @@ function* validateChunkTree(tree: DecodedSpatialIndex): Generator<void, void> {
 
 export function ensureFragmentTreeValid(tree: DecodedSpatialIndex): void {
   if (!tree.fragmentTreeValidated) {
-    validateFragmentTree(tree);
+    drain(validateFragmentTreeSteps(tree));
   }
 }
 
-function validateFragmentTree(tree: DecodedSpatialIndex): void {
+export function* validateFragmentTreeSteps(tree: DecodedSpatialIndex): Generator<void, void> {
+  if (tree.fragmentTreeValidated) {
+    return;
+  }
   for (let i = 0; i < tree.fragmentDepths.length; i++) {
+    if (i && !(i % 4096)) {
+      yield;
+    }
     check(tree.fragmentDepths[i]! < tree.fragmentCount, 'Invalid spatial index fragment depth');
   }
-  drain(
-    validatePackedTree(
-      {
-        dimensions: 2,
-        boxes: tree.fragmentTreeBoxes,
-        indices: tree.fragmentTreeIndices,
-        levels: tree.fragmentTreeLevels,
-      },
-      tree.fragmentCount,
-      0,
-      tree.fragmentNodes,
-      0,
-      tree.fragmentLevels,
-    ),
+  yield* validatePackedTree(
+    {
+      dimensions: 2,
+      boxes: tree.fragmentTreeBoxes,
+      indices: tree.fragmentTreeIndices,
+      levels: tree.fragmentTreeLevels,
+    },
+    tree.fragmentCount,
+    0,
+    tree.fragmentNodes,
+    0,
+    tree.fragmentLevels,
   );
   tree.fragmentTreeValidated = true;
 }
@@ -286,34 +293,30 @@ function validateFragmentTree(tree: DecodedSpatialIndex): void {
 export function ensureEntityChunkValid(tree: DecodedSpatialIndex, ci: number): void {
   const validated = tree.validatedEntityChunks;
   if (validated !== null && !validated[ci]) {
-    drain(validateEntityChunk(tree, ci, validated));
+    validateEntityChunk(tree, ci, validated);
   }
 }
 
-function* validateEntityChunk(
-  tree: DecodedSpatialIndex,
-  ci: number,
-  validated: Uint8Array | null,
-): Generator<void, void> {
+function validateEntityChunk(tree: DecodedSpatialIndex, ci: number, validated: Uint8Array): void {
   const leafCount = tree.chunkNodeCounts[ci]! + tree.chunkLandmarkCounts[ci]!;
   const nodeStart = tree.chunkEntityNodeOffsets[ci]!;
   const levelStart = tree.chunkEntityLevelOffsets[ci]!;
-  yield* validatePackedTree(
-    {
-      dimensions: 3,
-      boxes: tree.entityTreeBoxes,
-      indices: tree.entityTreeIndices,
-      levels: tree.entityTreeLevels,
-    },
-    leafCount,
-    nodeStart,
-    tree.chunkEntityNodeOffsets[ci + 1]! - nodeStart,
-    levelStart,
-    tree.chunkEntityLevelOffsets[ci + 1]! - levelStart,
+  drain(
+    validatePackedTree(
+      {
+        dimensions: 3,
+        boxes: tree.entityTreeBoxes,
+        indices: tree.entityTreeIndices,
+        levels: tree.entityTreeLevels,
+      },
+      leafCount,
+      nodeStart,
+      tree.chunkEntityNodeOffsets[ci + 1]! - nodeStart,
+      levelStart,
+      tree.chunkEntityLevelOffsets[ci + 1]! - levelStart,
+    ),
   );
-  if (validated !== null) {
-    validated[ci] = 1;
-  }
+  validated[ci] = 1;
 }
 
 export function decodeSpatialIndex(index: SpatialIndex, fresh = false): DecodedSpatialIndex {

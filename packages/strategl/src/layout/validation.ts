@@ -31,9 +31,12 @@ export function uint32(value: number, field: string): number {
 export function forEachRow<T>(
   table: readonly T[],
   name: string,
-  visit: (row: T, index: number) => void | Generator<void>,
+  visit: (row: T, index: number) => void,
 ): void {
-  drain(visitRows(table, name, visit));
+  const count = tableSize(table, name);
+  for (let i = 0; i < count; i++) {
+    visit(readRow<T>(table, i, name), i);
+  }
 }
 
 /** Nested fields and port tables spend the same slice as their owning rows. */
@@ -68,24 +71,6 @@ export function readRow<T>(rows: readonly T[], index: number, name: string): T {
   return row;
 }
 
-export function* visitRows<T>(
-  table: readonly T[],
-  name: string,
-  visit: (row: T, index: number) => void | Generator<void>,
-  budget: ReadBudget = new ReadBudget(),
-): Generator<void> {
-  const count = tableSize(table, name);
-  for (let i = 0; i < count; i++) {
-    if (budget.spent()) {
-      yield;
-    }
-    const steps = visit(readRow<T>(table, i, name), i);
-    if (steps) {
-      yield* steps;
-    }
-  }
-}
-
 export function unique<T>(map: Map<string, T>, id: string, value: T, field: string): void {
   checkId(id, field);
   if (map.has(id)) {
@@ -100,16 +85,15 @@ export function* readPortSteps(
   owner: string,
   budget?: ReadBudget,
 ): Generator<void, Port[]> {
+  const count = tableSize(ports, `ports of ${owner}`);
   const rows: Port[] = [];
-  yield* visitRows(
-    ports,
-    `ports of ${owner}`,
-    (port) => {
-      const { id, side, u, v, z } = port;
-      rows.push({ id, side, u, v, z });
-    },
-    budget,
-  );
+  for (let i = 0; i < count; i++) {
+    if (budget?.spent()) {
+      yield;
+    }
+    const { id, side, u, v, z } = readRow<Port>(ports, i, `ports of ${owner}`);
+    rows.push({ id, side, u, v, z });
+  }
   return rows;
 }
 
@@ -130,14 +114,14 @@ export function indexPortSteps(
   budget?: ReadBudget,
   height?: number,
 ): Generator<void, Map<string, Port>> {
-  return portNameSteps(ports, owner, budget, (p) => checkPort(p, u, v, owner, height));
+  return portNameSteps(ports, owner, budget, (p, id) => checkPort(p, u, v, owner, height, id));
 }
 
 export function* portNameSteps(
   ports: readonly Port[] | undefined,
   owner: string,
   budget?: ReadBudget,
-  validate?: (port: Port, id: string) => void,
+  validate?: (port: Port, id: string) => Port | void,
 ): Generator<void, Map<string, Port>> {
   const byId = new Map<string, Port>();
   if (ports === undefined) {
@@ -155,13 +139,26 @@ export function* portNameSteps(
     if (byId.has(id)) {
       throw new Error(`Duplicate port ${owner}/${id}`);
     }
-    validate?.(port, id);
-    byId.set(id, port);
+    if (validate) {
+      const captured = validate(port, id);
+      byId.set(id, captured ?? port);
+    } else {
+      const { side, u, v, z } = port;
+      byId.set(id, { id, side, u, v, z });
+    }
   }
   return byId;
 }
 
-export function checkPort(p: Port, u: number, v: number, owner: string, height?: number): void {
+export function checkPort(
+  p: Port,
+  u: number,
+  v: number,
+  owner: string,
+  height?: number,
+  knownId?: string,
+): Port {
+  const id = knownId ?? p.id;
   const { side, u: pu, v: pv, z: pz } = p;
   const onFace =
     (side === 'uMin' && pu === 0) ||
@@ -175,11 +172,12 @@ export function checkPort(p: Port, u: number, v: number, owner: string, height?:
     !Number.isFinite(pz) ||
     !(pu >= 0 && pu <= u && pv >= 0 && pv <= v && pz >= 0)
   ) {
-    throw new Error(`Invalid coordinates or side of port ${owner}/${p.id}`);
+    throw new Error(`Invalid coordinates or side of port ${owner}/${id}`);
   }
   if (height !== undefined && pz > height) {
-    throw new Error(`Port above heightEnvelope: ${owner}/${p.id}`);
+    throw new Error(`Port above heightEnvelope: ${owner}/${id}`);
   }
+  return { id, side, u: pu, v: pv, z: pz };
 }
 
 /** A parent walk per unvisited chain gives a parent-first order without recursive calls. */
