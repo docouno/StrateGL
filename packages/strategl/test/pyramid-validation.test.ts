@@ -8,7 +8,7 @@ import {
 import { encodePyramidPart } from '../src/layout/pyramid-codec.js';
 import type { InternalPyramidPart } from '../src/layout/pyramid-format.js';
 import { decodePyramidPart } from '../src/layout/pyramid-read.js';
-import { summaryGraph } from './summary-fixture.js';
+import { broad, summaryGraph } from './summary-fixture.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
@@ -563,5 +563,93 @@ it('rejects duplicate fragment IDs across containers and self-referential portal
     expect(a.peak!.containerId).not.toBe(a.id);
     Object.assign(a.peak!, { fragmentId: summary.fragment.fragmentId });
     Object.assign(summary.peak!, { fragmentId: summary.fragment.fragmentId });
+  }, /Duplicate pyramid fragment ID/);
+
+  // Child primary packet: child primary or deep peak reusing ancestor portalLink.parentId.
+  const nested: LayoutGraph = {
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'A1', parentId: 'A' },
+      { id: 'A2', parentId: 'A' },
+      { id: 'A2a', parentId: 'A2' },
+    ],
+    nodes: [
+      { id: 'n0', containerId: 'A1', heightEnvelope: 4 },
+      { id: 'n1', containerId: 'A2a', heightEnvelope: 2 },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const nestedPackets = new Map<number, ArrayBuffer>();
+  const nestedRootRef = buildLayoutPyramid(nested, { limits, version }, (ref, bytes) => {
+    nestedPackets.set(ref.partId, bytes);
+  });
+  const nestedRoot = openPyramidPart(
+    nestedPackets.get(nestedRootRef.partId)!.slice(0),
+    { kind: 'root', ref: nestedRootRef },
+    limits,
+  );
+  const entryA = nestedRoot.children.find((c) => c.summary.id === 'A')!;
+  const decodedA = decodePyramidPart(nestedPackets.get(entryA.ref.partId)!, entryA.ref);
+  openPyramidPart(
+    nestedPackets.get(entryA.ref.partId)!.slice(0),
+    { kind: 'child', entry: entryA },
+    limits,
+  );
+  for (const mutate of [
+    (part: InternalPyramidPart) => {
+      const ancestorFragId = part.summary.portalLink!.parentId;
+      const a2 = part.children.find((c) => c.summary.id === 'A2')!.summary;
+      Object.assign(a2.fragment, { fragmentId: ancestorFragId });
+      Object.assign(a2.portalLink!, { childId: ancestorFragId });
+    },
+    (part: InternalPyramidPart) => {
+      const ancestorFragId = part.summary.portalLink!.parentId;
+      const a2 = part.children.find((c) => c.summary.id === 'A2')!.summary;
+      expect(a2.peak!.containerId).toBe('A2a');
+      Object.assign(a2.peak!, { fragmentId: ancestorFragId });
+    },
+  ]) {
+    const input = structuredClone(decodedA);
+    mutate(input);
+    const { ref, buffer } = encodePyramidPart(input, version, entryA.ref.partId, limits);
+    expect(() =>
+      openPyramidPart(buffer, { kind: 'child', entry: { ...entryA, ref } }, limits),
+    ).toThrow(/Duplicate pyramid fragment ID/);
+  }
+
+  // Mixed container: direct branch leaf.id colliding with sibling primary fragmentId.
+  const mixed = probe(broad(2));
+  mixed.reject(({ children }) => {
+    const primary = children.find((c) => c.summary.kind === 'primary')!.summary;
+    const direct = children.find((c) => c.summary.kind === 'direct')!.summary;
+    expect(direct.leaf).not.toBeNull();
+    Object.assign(direct.leaf!, { id: primary.fragment.fragmentId });
+    Object.assign(direct.portalLink!, { childId: primary.fragment.fragmentId });
+  }, /Duplicate pyramid fragment ID/);
+
+  // Mixed container: deep descendant peak colliding with sibling direct branch leaf.id.
+  const mixedDeep = probe({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'B', parentId: 'R' },
+      { id: 'B1', parentId: 'B' },
+    ],
+    nodes: [
+      { id: 'r0', containerId: 'R', heightEnvelope: 1 },
+      { id: 'a0', containerId: 'A', heightEnvelope: 8 },
+      { id: 'b0', containerId: 'B1', heightEnvelope: 4 },
+    ],
+    landmarks: [],
+    edges: [],
+  });
+  mixedDeep.reject(({ children }) => {
+    const direct = children.find((c) => c.summary.kind === 'direct')!.summary;
+    const b = children.find((c) => c.summary.id === 'B')!.summary;
+    expect(direct.leaf).not.toBeNull();
+    expect(b.peak!.containerId).toBe('B1');
+    Object.assign(b.peak!, { fragmentId: direct.leaf!.id });
   }, /Duplicate pyramid fragment ID/);
 });

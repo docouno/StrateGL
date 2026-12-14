@@ -304,6 +304,9 @@ function checkChildren(
       );
       extent = Math.max(extent, c.extent);
     }
+    if (c.leaf) {
+      bindFragment(c.leaf.id, c.id);
+    }
     if (c.kind === 'direct') {
       check(
         s.kind !== 'group' &&
@@ -369,6 +372,12 @@ export function validatePyramidPart(part: InternalPyramidPart, rootCount: number
     const existing = fragmentOwners.get(fragmentId);
     check(existing === undefined || existing === ownerId, 'Duplicate pyramid fragment ID');
     fragmentOwners.set(fragmentId, ownerId);
+  }
+  if (s.kind === 'primary' && s.parentId !== null && s.portalLink) {
+    bindFragment(s.portalLink.parentId, s.parentId);
+  }
+  if (s.leaf) {
+    bindFragment(s.leaf.id, s.id);
   }
   if (childCount) {
     checkChildren(part, owners, bindFragment, supports);
