@@ -3,6 +3,7 @@ import {
   check,
   forEachDense,
   isAttachedArrayBuffer,
+  isBufferAttached,
   isPlainObject,
   isTypedArray,
   isTypedArrayWithLength,
@@ -116,15 +117,17 @@ export function openCheckedSnapshot(snapshot: SceneSnapshot): CheckedSnapshotHan
   if (!isPlainObject(snapshot) || snapshot.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
-  const checkedBuffers: ArrayBuffer[] = [];
-  const addresses = buildSnapshotAddresses(snapshot, checkedBuffers);
+  const chunkBuffers: ArrayBuffer[] = [];
+  const addresses = buildSnapshotAddresses(snapshot, chunkBuffers);
   const pathBuffers = new Set<ArrayBuffer>();
   collectTableBuffers(snapshot.corridorSpans, 'pathSpan', pathBuffers);
   collectTableBuffers(snapshot.edgeSpans, 'pathSpan', pathBuffers);
+  assertBuffersAttached(chunkBuffers, 'Cannot open a transferred snapshot');
   for (const buffer of pathBuffers) {
-    checkedBuffers.push(buffer);
+    if (!isBufferAttached(buffer)) {
+      throw new RangeError('Cannot open a transferred snapshot');
+    }
   }
-  assertBuffersAttached(checkedBuffers, 'Cannot open a transferred snapshot');
   return {
     patchAttribute(id, key, value, isCurrent) {
       const address = addresses.get(id);
@@ -134,10 +137,11 @@ export function openCheckedSnapshot(snapshot: SceneSnapshot): CheckedSnapshotHan
       checkAttribute(key, value);
       const chunk = snapshot.chunks[address.chunk]!;
       const origin = chunk.origin;
-      if (
-        !isTypedArrayWithLength(origin, 'Float64Array', 3) ||
-        !isAttachedArrayBuffer(typedArrayBuffer(origin))
-      ) {
+      if (!isTypedArrayWithLength(origin, 'Float64Array', 3)) {
+        throw new Error('Cannot patch a transferred snapshot');
+      }
+      const originBuf = typedArrayBuffer(origin);
+      if (!isAttachedArrayBuffer(originBuf)) {
         throw new Error('Cannot patch a transferred snapshot');
       }
       const entityIndex = chunk[address.kind].entityIndex[address.row];
@@ -153,6 +157,10 @@ export function openCheckedSnapshot(snapshot: SceneSnapshot): CheckedSnapshotHan
       check(revision?.writable === true, 'Snapshot attributeRevision must be writable');
       const current = readAttributeRevision(revision.value);
       check(current < Number.MAX_SAFE_INTEGER, 'Snapshot attributeRevision exhausted');
+      const entityIdsBuf = chunkBuffers[address.chunk * 3 + (address.kind === 'nodes' ? 1 : 2)]!;
+      if (!isBufferAttached(originBuf) || !isBufferAttached(entityIdsBuf)) {
+        throw new Error('Cannot patch a transferred snapshot');
+      }
       check(!isCurrent || isCurrent(), 'Scene changed during attribute patch');
       const attributeRevision = current + 1;
       // Define an own data property even for keys such as "__proto__" after structured clone.

@@ -877,37 +877,114 @@ it('routes landmark endpoints across direct and LOD cuts and rejects static path
   }
 });
 
-it('rejects mid-loop chunk detach with RangeError and serializes reentrant highlights cleanly', () => {
-  // 1. Mid-loop detach during prepareRows must throw RangeError, never raw TypeError.
+it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and serializes reentrant highlights', () => {
+  // 1a. Mid-loop detach on 2nd read (prepareRows row 0) must throw RangeError, not TypeError.
   const twoNodes = packScene(layout);
   const firstNode = twoNodes.nodes[0]!;
   const firstAttrs = firstNode.attributes;
-  let detachArmed = true;
+  let firstReads = 0;
   Object.defineProperty(firstNode, 'attributes', {
     get() {
-      if (detachArmed) {
-        detachArmed = false;
+      if (++firstReads === 2) {
         const buf = twoNodes.chunks[0]!.nodes.entityIndex.buffer;
         structuredClone(buf, { transfer: [buf] });
       }
       return firstAttrs;
     },
   });
-  expect(() => prepareScene(twoNodes, world, 'detach-mid-loop')).toThrow(RangeError);
+  expect(() => prepareScene(twoNodes, world, 'detach-mid-loop')).toThrow(
+    new RangeError('Invalid or detached snapshot chunk'),
+  );
+  expect(firstReads).toBe(2);
 
-  // 2. Reentrant setDebug, patch, and drop inside highlights getters leave no unflushed or orphan pages.
+  // 1b. Detach on the last node of a chunk (both direct and LOD) throws RangeError before prepareDecorations.
+  for (const lod of [undefined, { maxInstances: 100 }] as const) {
+    const lastDetach = packScene(layout);
+    const lastNode = lastDetach.nodes[1]!;
+    const lastAttrs = lastNode.attributes;
+    let lastReads = 0;
+    Object.defineProperty(lastNode, 'attributes', {
+      get() {
+        if (++lastReads === 2) {
+          const buf = lastDetach.chunks[0]!.nodes.entityIndex.buffer;
+          structuredClone(buf, { transfer: [buf] });
+        }
+        return lastAttrs;
+      },
+    });
+    expect(() => prepareScene(lastDetach, world, 'detach-last', lod ? { lod } : {})).toThrow(
+      new RangeError('Invalid or detached snapshot chunk'),
+    );
+    expect(lastReads).toBe(2);
+  }
+
+  // 1c. Multi-buffer chunk target attachment checks captured buffers without re-reading host getters.
+  const multiBuf = packScene(layout);
+  const chunk0 = multiBuf.chunks[0]!;
+  const separateU = new Float32Array(chunk0.nodes.u);
+  const splitNodes = { ...chunk0.nodes, u: separateU };
+  let spanReads = 0;
+  const origSpanV = chunk0.nodes.spanV;
+  Object.defineProperty(splitNodes, 'spanV', {
+    get() {
+      spanReads++;
+      return origSpanV;
+    },
+  });
+  const multiSnap: SceneSnapshot = {
+    ...multiBuf,
+    chunks: [{ ...chunk0, nodes: splitNodes }, ...multiBuf.chunks.slice(1)],
+  };
+  const multiCtrl = createInteractionController({ snapshot: multiSnap });
+  const readsAfterInit = spanReads;
+  // getTarget reads spanV once for bounds, never during assertTableAttached.
+  expect(multiCtrl.getTarget('a')).not.toBeNull();
+  expect(spanReads).toBe(readsAfterInit + 1);
+  const uBuf = separateU.buffer;
+  structuredClone(uBuf, { transfer: [uBuf] });
+  expect(() => multiCtrl.getTarget('a')).toThrow(RangeError);
+  expect(spanReads).toBe(readsAfterInit + 1);
+
+  // 1d. openSnapshot.patchAttribute rejects buffer detach triggered by geometryRevision getter.
+  const revDetach = packScene(layout);
+  const revChunk = revDetach.chunks[0]!;
+  const origRev = revChunk.geometryRevision;
+  let revArmed = false;
+  Object.defineProperty(revChunk, 'geometryRevision', {
+    get() {
+      if (revArmed) {
+        revArmed = false;
+        const buf = revChunk.origin.buffer;
+        structuredClone(buf, { transfer: [buf] });
+      }
+      return origRev;
+    },
+  });
+  const revHandle = openSnapshot(revDetach);
+  revArmed = true;
+  expect(() => revHandle.patchAttribute('a', 'weight', 2)).toThrow(
+    'Cannot patch a transferred snapshot',
+  );
+  expect('weight' in revDetach.nodes[0]!.attributes).toBe(false);
+
+  // 2. Reentrant setDebug, patch, drop, and throwing recovery inside highlights leave zero orphan/stale pages.
   const snap = packScene(layout);
   const registered = new Set<string>();
+  const overlayRevisions = new Map<string, number>();
   const backend = {
     setChunk(id: string, chunk: unknown) {
       if (chunk === null) {
         registered.delete(id);
+        overlayRevisions.delete(id);
       } else {
         registered.add(id);
       }
     },
-    setOverlay(id: string) {
+    setOverlay(id: string, overlay: { readonly revision: number } | null) {
       expect(registered.has(id)).toBe(true);
+      if (overlay) {
+        overlayRevisions.set(id, overlay.revision);
+      }
     },
   };
   const controller = createInteractionController({ snapshot: snap });
@@ -916,28 +993,52 @@ it('rejects mid-loop chunk detach with RangeError and serializes reentrant highl
   const nodeB = snap.nodes[1]!;
   const attrsB = nodeB.attributes;
   const portsA = nodeA.ports;
-  let mode: 'none' | 'debug-and-patch' | 'drop-on-port' = 'debug-and-patch';
+
+  // Pre-select 'a' so queued patch('a') mutates a live resident Entry.
+  controller.select('a');
+  highlights.sync(controller.getHighlights());
+  const fullBefore: string[] = [];
+  highlights.append(0, 'isometric', 'full', fullBefore, 0);
+  expect(fullBefore).toHaveLength(1);
+  const revBeforePatch = overlayRevisions.get(fullBefore[0]!)!;
+
+  let mode: 'none' | 'debug-and-patch' | 'drop-on-port' | 'throw-after-queue' = 'debug-and-patch';
   Object.defineProperty(nodeB, 'attributes', {
     get() {
       if (mode === 'debug-and-patch') {
         mode = 'none';
+        (nodeA.attributes as { metric?: number }).metric = 1;
         highlights.setDebug({ footprint: true });
         highlights.patch('a');
+      } else if (mode === 'throw-after-queue') {
+        mode = 'none';
+        highlights.setDebug({});
+        highlights.apply(['a', 'b']);
+        throw new Error('transient getter failure');
       }
       return attrsB;
     },
   });
-  controller.select('b');
+  controller.select('b', 'add');
   highlights.apply(controller.getHighlights());
+  expect(mode).toBe('none');
   const fullPages: string[] = [];
   const coarsePages: string[] = [];
   highlights.append(0, 'isometric', 'full', fullPages, 0);
   highlights.append(0, 'isometric', 'coarse', coarsePages, 0);
-  expect(fullPages.length).toBeGreaterThan(0);
-  expect(coarsePages.length).toBeGreaterThan(0);
+  // 2 pages each: isometric debugOutline + full/coarse selected contour.
+  expect(fullPages).toHaveLength(2);
+  expect(coarsePages).toHaveLength(2);
+  expect(overlayRevisions.get(fullBefore[0]!)!).toBeGreaterThan(revBeforePatch);
   for (const id of [...fullPages, ...coarsePages]) {
     expect(registered.has(id)).toBe(true);
   }
+
+  // Throwing after queueing setDebug({}) + apply(['a', 'b']) must still drain queued drops and rethrow.
+  mode = 'throw-after-queue';
+  expect(() => highlights.setDebug({ origin: true })).toThrow('transient getter failure');
+  expect(mode).toBe('none');
+  expect(registered.size).toBe(0);
 
   // Reentrant drop inside ports getter during setDebug({ ports: true }) must leave zero orphan pages.
   controller.select('a');
@@ -956,6 +1057,20 @@ it('rejects mid-loop chunk detach with RangeError and serializes reentrant highl
   (portsA as unknown as (typeof portWithGetter)[])[0] = portWithGetter;
   mode = 'drop-on-port';
   highlights.setDebug({ ports: true });
+  expect(mode).toBe('none');
   expect(registered.size).toBe(0);
+
+  // Detached chunk buffer inside highlights.placement() throws RangeError, not TypeError.
+  const detachSnap = packScene(layout);
+  const detachCtrl = createInteractionController({ snapshot: detachSnap });
+  detachCtrl.select('a');
+  const detachHighlights = createHighlights(backend, detachSnap, world, 'dh:', {}, false);
+  const targetA = detachCtrl.getHighlights();
+  const nodeBuf = detachSnap.chunks[0]!.nodes.entityIndex.buffer;
+  structuredClone(nodeBuf, { transfer: [nodeBuf] });
+  expect(() => detachHighlights.apply(targetA)).toThrow(
+    new RangeError('Invalid or detached snapshot chunk'),
+  );
+  detachHighlights.dispose();
   highlights.dispose();
 });

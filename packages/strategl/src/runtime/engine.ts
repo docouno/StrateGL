@@ -317,7 +317,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let frameStateRevision = 0;
   let patchGeneration = 0;
   let activeFrameBinding: SceneBinding | null = null;
-  let activeFrameRenderer: OwnedWebGL2Backend | null = null;
   let activeFrameRevision = 0;
   let activeControllerRevision = 0;
   let shownShape = -1;
@@ -576,18 +575,21 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   let previewsDirty = false;
 
-  function isFrameValid(): boolean {
-    const binding = activeFrameBinding;
-    const renderer = activeFrameRenderer;
+  function isFrameActive(): boolean {
     return (
-      binding !== null &&
-      renderer !== null &&
-      scene === binding &&
+      activeFrameBinding !== null &&
+      scene === activeFrameBinding &&
       !disposed &&
+      backend?.state === 'ready' &&
+      !backend.contextLost
+    );
+  }
+
+  function isFrameValid(): boolean {
+    return (
+      isFrameActive() &&
       frameStateRevision === activeFrameRevision &&
-      presentation!.stateRevision === activeControllerRevision &&
-      renderer.state === 'ready' &&
-      !renderer.contextLost
+      presentation!.stateRevision === activeControllerRevision
     );
   }
 
@@ -595,16 +597,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (isFrameValid()) {
       return false;
     }
-    const binding = activeFrameBinding;
-    const renderer = activeFrameRenderer;
-    if (
-      binding !== null &&
-      renderer !== null &&
-      scene === binding &&
-      !disposed &&
-      renderer.state === 'ready' &&
-      !renderer.contextLost
-    ) {
+    if (isFrameActive()) {
       invalidate();
     }
     return true;
@@ -641,7 +634,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       const animated = camera.advance(now);
       activeFrameBinding = binding;
-      activeFrameRenderer = renderer;
       activeFrameRevision = frameStateRevision;
       activeControllerRevision = presentation!.stateRevision;
       const pitch = camera.cellPitchCss(1);
@@ -746,7 +738,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const prepMs = clock.now() - prepStart;
       // A lazy contour can reenter the engine and replace scene, interaction or route state.
       // Only submit the installation, state and request used to price this frame.
-      if (abortStale() || requested !== edge) {
+      if (abortStale()) {
         return;
       }
       const blend = lodFrame?.blend;
@@ -822,7 +814,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
     } finally {
       activeFrameBinding = null;
-      activeFrameRenderer = null;
       candidate = undefined;
       preparing = false;
       continuous = presentedFrame && frameQueued;
@@ -976,7 +967,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     disposed = true;
     activeFrameBinding = null;
-    activeFrameRenderer = null;
     pressed = undefined;
     loop.dispose();
     frameQueued = false;
@@ -1159,11 +1149,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             shapeRevision++;
           }
         }
-        if (reshaped.length > 0) {
-          highlights!.patch(id);
-        }
         if (visualChanged || changedSummary) {
           invalidate();
+        }
+        if (reshaped.length > 0) {
+          highlights!.patch(id);
         }
         return patch;
       });
@@ -1266,8 +1256,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         frameStateRevision++;
         debug = next;
         previews!.setDebug(next);
-        highlights!.setDebug(next);
         invalidate();
+        highlights!.setDebug(next);
       });
     },
     getStats() {

@@ -3,6 +3,7 @@ import {
   check,
   forEachDense,
   isAttachedArrayBuffer,
+  isBufferList,
   isPlainObject,
   isTypedArrayWithLength,
   typedArrayBuffer,
@@ -65,8 +66,8 @@ export interface ValidatedTargetData {
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
   readonly chunkOriginBuffers: readonly ArrayBuffer[];
-  readonly chunkNodeBuffers: readonly (ArrayBuffer | null)[];
-  readonly chunkLandmarkBuffers: readonly (ArrayBuffer | null)[];
+  readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
+  readonly chunkLandmarkBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
   readonly fragmentEntityCounts: Uint32Array;
   readonly fragmentMinChunk: Uint32Array;
   readonly fragmentMaxChunk: Uint32Array;
@@ -169,16 +170,15 @@ function validateDepths(
   }
 }
 
-function pushTableBuffers(
+function captureTableBuffers(
   sharedBuffer: ArrayBuffer | null,
   cols: MutableObjectColumns,
-  out: ArrayBuffer[],
-): void {
+): ArrayBuffer | readonly ArrayBuffer[] {
   if (sharedBuffer !== null) {
-    out.push(sharedBuffer);
-    return;
+    return sharedBuffer;
   }
-  out.push(
+  const buffers: ArrayBuffer[] = [];
+  for (const buf of [
     typedArrayBuffer(cols.entityIndex),
     typedArrayBuffer(cols.fragmentIndex),
     typedArrayBuffer(cols.u),
@@ -187,7 +187,27 @@ function pushTableBuffers(
     typedArrayBuffer(cols.heightEnvelope),
     typedArrayBuffer(cols.spanU),
     typedArrayBuffer(cols.spanV),
-  );
+  ]) {
+    if (!buffers.includes(buf)) {
+      buffers.push(buf);
+    }
+  }
+  return buffers;
+}
+
+function pushTableBuffers(
+  sharedBuffer: ArrayBuffer | null,
+  cols: MutableObjectColumns,
+  out: ArrayBuffer[],
+): void {
+  const captured = captureTableBuffers(sharedBuffer, cols);
+  if (isBufferList(captured)) {
+    for (let i = 0; i < captured.length; i++) {
+      out.push(captured[i]!);
+    }
+  } else {
+    out.push(captured);
+  }
 }
 
 interface SnapshotPorts {
@@ -827,8 +847,12 @@ export function validateSceneSnapshot(
   const chunkNodeCounts = new Uint32Array(chunkCount);
   const chunkLandmarkCounts = new Uint32Array(chunkCount);
   const chunkOriginBuffers: ArrayBuffer[] | null = collectTargets ? [] : null;
-  const chunkNodeBuffers: (ArrayBuffer | null)[] | null = collectTargets ? [] : null;
-  const chunkLandmarkBuffers: (ArrayBuffer | null)[] | null = collectTargets ? [] : null;
+  const chunkNodeBuffers: (ArrayBuffer | readonly ArrayBuffer[])[] | null = collectTargets
+    ? []
+    : null;
+  const chunkLandmarkBuffers: (ArrayBuffer | readonly ArrayBuffer[])[] | null = collectTargets
+    ? []
+    : null;
   const allChunkBounds = new Float64Array(chunkCount * 6);
   const chunkOrigins: Float64Array<ArrayBuffer>[] = [];
   const chunkCells = new Float64Array(chunkCount * 2);
@@ -918,10 +942,7 @@ export function validateSceneSnapshot(
     chunkNodes.push(chunkNodeCount > 0 ? { ...cols } : null);
     if (chunkOriginBuffers !== null) {
       chunkOriginBuffers.push(originBuf);
-      chunkNodeBuffers!.push(nodeShared);
-      if (nodeShared === null) {
-        pushTableBuffers(null, cols, checkedBuffers);
-      }
+      chunkNodeBuffers!.push(captureTableBuffers(nodeShared, cols));
     } else {
       checkedBuffers.push(originBuf);
       pushTableBuffers(nodeShared, cols, checkedBuffers);
@@ -934,10 +955,7 @@ export function validateSceneSnapshot(
     landmarkCount += chunkLandmarkCount;
     chunkLandmarks.push(chunkLandmarkCount > 0 ? { ...cols } : null);
     if (chunkLandmarkBuffers !== null) {
-      chunkLandmarkBuffers.push(landmarkShared);
-      if (landmarkShared === null) {
-        pushTableBuffers(null, cols, checkedBuffers);
-      }
+      chunkLandmarkBuffers.push(captureTableBuffers(landmarkShared, cols));
     } else {
       pushTableBuffers(landmarkShared, cols, checkedBuffers);
     }

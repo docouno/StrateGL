@@ -1,4 +1,11 @@
-import { assertBuffersAttached, check, isPlainObject, typedArrayLength } from '../guards.js';
+import {
+  assertBuffersAttached,
+  check,
+  isBufferAttached,
+  isPlainObject,
+  typedArrayBuffer,
+  typedArrayLength,
+} from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { buildTargetIndexFromValidated, type TargetIndex } from '../interaction/target-index.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
@@ -236,12 +243,33 @@ export function prepareScene(
     }
   }
 
+  function verifySnapshotBuffers(): void {
+    assertBuffersAttached(validated.checkedBuffers, 'Invalid or detached snapshot chunk');
+    if (validated.targets) {
+      assertBuffersAttached(
+        validated.targets.chunkOriginBuffers,
+        'Invalid or detached snapshot chunk',
+      );
+      assertBuffersAttached(
+        validated.targets.chunkNodeBuffers,
+        'Invalid or detached snapshot chunk',
+      );
+      assertBuffersAttached(
+        validated.targets.chunkLandmarkBuffers,
+        'Invalid or detached snapshot chunk',
+      );
+    }
+  }
+
   const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents);
   const { chunks } = snapshot;
   const rows =
     budget !== undefined
       ? Array.from({ length: chunks.length }, (_, i) => resolveRows(chunks[i]!))
       : undefined;
+  if (rows) {
+    verifySnapshotBuffers();
+  }
   const model =
     rows &&
     buildSummaries(snapshot, ({ chunk, kind, row }) => {
@@ -290,6 +318,15 @@ export function prepareScene(
       return { id, region };
     });
     const source = rows?.[chunkIndex] ?? resolveRows(chunk);
+    if (!rows) {
+      check(
+        isBufferAttached(typedArrayBuffer(chunk.origin)) &&
+          typedArrayLength(chunk.nodes.entityIndex) === validated.chunkNodeCounts[chunkIndex] &&
+          typedArrayLength(chunk.landmarks.entityIndex) ===
+            validated.chunkLandmarkCounts[chunkIndex],
+        'Invalid or detached snapshot chunk',
+      );
+    }
     const keys = conflicts?.get(chunkIndex);
     const ordinals = groupRegionRows(source, model?.regionByRank, keys);
     const pages = prepareInstances(
@@ -333,18 +370,7 @@ export function prepareScene(
     prepareSummaryPages(model, world, snapshot.geometryRevision, namespace, objectsById, register);
   // Re-verify buffer attachment after recipe/summary resolution so a getter on
   // entity.attributes cannot detach buffers after initial snapshot validation.
-  assertBuffersAttached(validated.checkedBuffers, 'Invalid or detached snapshot chunk');
-  if (validated.targets) {
-    assertBuffersAttached(
-      validated.targets.chunkOriginBuffers,
-      'Invalid or detached snapshot chunk',
-    );
-    assertBuffersAttached(validated.targets.chunkNodeBuffers, 'Invalid or detached snapshot chunk');
-    assertBuffersAttached(
-      validated.targets.chunkLandmarkBuffers,
-      'Invalid or detached snapshot chunk',
-    );
-  }
+  verifySnapshotBuffers();
 
   return {
     routing,

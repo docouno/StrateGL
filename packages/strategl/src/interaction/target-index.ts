@@ -1,17 +1,8 @@
-import {
-  canCheckDetachedArrayBuffer,
-  check,
-  isDetachedArrayBuffer,
-  isPlainObject,
-} from '../guards.js';
-import { readObjectColumns, type ObjectColumns } from '../layout/columns.js';
+import { check, isBufferAttached, isBufferList, isPlainObject } from '../guards.js';
+import type { ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
-import {
-  hasValidOrigin,
-  validateSceneSnapshot,
-  type ValidatedTargetData,
-} from '../layout/validate-snapshot.js';
+import { validateSceneSnapshot, type ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type {
   HighlightRole,
@@ -175,21 +166,22 @@ function chunkTableKey(chunk: number, isLandmark: boolean): number {
   return chunk * 2 + (isLandmark ? 1 : 0);
 }
 
+function isTableBufferAttached(entry: ArrayBuffer | readonly ArrayBuffer[]): boolean {
+  if (!isBufferList(entry)) {
+    return isBufferAttached(entry);
+  }
+  for (let i = 0; i < entry.length; i++) {
+    if (!isBufferAttached(entry[i]!)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function assertTableAttached(index: TargetIndex, ci: number, isLandmark: boolean): void {
   const tableBuf = (isLandmark ? index.chunkLandmarkBuffers : index.chunkNodeBuffers)[ci]!;
-  if (canCheckDetachedArrayBuffer && tableBuf !== null) {
-    const originBuf = index.chunkOriginBuffers[ci]!;
-    check(
-      !isDetachedArrayBuffer(originBuf) && !isDetachedArrayBuffer(tableBuf),
-      'Interaction snapshot has detached geometry',
-    );
-    return;
-  }
-  const chunk = index.snapshot.chunks[ci]!;
-  const columns = isLandmark ? chunk.landmarks : chunk.nodes;
-  const expected = (isLandmark ? index.chunkLandmarkCounts : index.chunkNodeCounts)[ci]!;
   check(
-    hasValidOrigin(chunk.origin) && readObjectColumns(columns, expected) !== false,
+    isBufferAttached(index.chunkOriginBuffers[ci]!) && isTableBufferAttached(tableBuf),
     'Interaction snapshot has detached geometry',
   );
 }
@@ -205,21 +197,10 @@ export function assertSlotAttached(index: TargetIndex, slot: number): void {
 export function assertChunkAttached(index: TargetIndex, ci: number): void {
   const nodeBuf = index.chunkNodeBuffers[ci]!;
   const landmarkBuf = index.chunkLandmarkBuffers[ci]!;
-  if (canCheckDetachedArrayBuffer && nodeBuf !== null && landmarkBuf !== null) {
-    const originBuf = index.chunkOriginBuffers[ci]!;
-    check(
-      !isDetachedArrayBuffer(originBuf) &&
-        !isDetachedArrayBuffer(nodeBuf) &&
-        (landmarkBuf === nodeBuf || !isDetachedArrayBuffer(landmarkBuf)),
-      'Interaction snapshot has detached geometry',
-    );
-    return;
-  }
-  const chunk = index.snapshot.chunks[ci]!;
   check(
-    hasValidOrigin(chunk.origin) &&
-      readObjectColumns(chunk.nodes, index.chunkNodeCounts[ci]!) !== false &&
-      readObjectColumns(chunk.landmarks, index.chunkLandmarkCounts[ci]!) !== false,
+    isBufferAttached(index.chunkOriginBuffers[ci]!) &&
+      isTableBufferAttached(nodeBuf) &&
+      (landmarkBuf === nodeBuf || isTableBufferAttached(landmarkBuf)),
     'Interaction snapshot has detached geometry',
   );
 }

@@ -1,4 +1,4 @@
-import { typedArrayLength } from '../guards.js';
+import { check, typedArrayLength } from '../guards.js';
 import type {
   HighlightRole,
   HighlightTarget,
@@ -22,6 +22,7 @@ import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
 
 const PAGE_SIZE = 32;
+const MAX_RECOVERY_STEPS = 32;
 const LAYERS = ['debugOutline', 'debugContact', 'hovered', 'selected', 'focused'] as const;
 
 type Layer = (typeof LAYERS)[number];
@@ -216,11 +217,7 @@ export function createHighlights(
     pieces.length = 0;
   }
 
-  function flush(closing = false): void {
-    if (disposed && !closing) {
-      dirty.clear();
-      return;
-    }
+  function flush(): void {
     for (const page of dirty) {
       if (page.slots.size === 0) {
         if (page.revision > 0) {
@@ -268,9 +265,25 @@ export function createHighlights(
     const { chunk, kind, row } = target.address;
     const owner = snapshot.chunks[chunk]!;
     const columns = owner[kind];
-    const entity = snapshot[kind][columns.entityIndex[row]!]!;
-    const footprint = [columns.spanU[row]!, columns.spanV[row]!] as const;
-    const heightEnvelope = columns.heightEnvelope[row]!;
+    const entityIndex = columns.entityIndex[row];
+    const spanU = columns.spanU[row];
+    const spanV = columns.spanV[row];
+    const heightEnvelope = columns.heightEnvelope[row];
+    const u = columns.u[row];
+    const v = columns.v[row];
+    const z = columns.baseZ[row];
+    check(
+      entityIndex !== undefined &&
+        spanU !== undefined &&
+        spanV !== undefined &&
+        heightEnvelope !== undefined &&
+        u !== undefined &&
+        v !== undefined &&
+        z !== undefined,
+      'Invalid or detached snapshot chunk',
+    );
+    const entity = snapshot[kind][entityIndex]!;
+    const footprint = [spanU, spanV] as const;
     const source: AssemblySource =
       target.kind === 'node'
         ? { type: 'node', footprint, heightEnvelope }
@@ -280,9 +293,9 @@ export function createHighlights(
       attributes: entity.attributes,
       footprint,
       ports: entity.ports,
-      u: columns.u[row]!,
-      v: columns.v[row]!,
-      z: columns.baseZ[row]!,
+      u,
+      v,
+      z,
     };
   }
 
@@ -304,34 +317,57 @@ export function createHighlights(
     return segments;
   }
 
-  function drainPending(): void {
-    while (!disposed && pending && pending.length > 0) {
-      const next = pending.shift()!;
-      next();
+  function finishPending(failed: boolean, failure: unknown): void {
+    let recoverySteps = 0;
+    try {
+      while (!disposed && pending && pending.length > 0) {
+        if (failed && ++recoverySteps > MAX_RECOVERY_STEPS) {
+          break;
+        }
+        const next = pending.shift()!;
+        try {
+          next();
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            failure = error;
+          }
+        }
+      }
+    } finally {
+      pending = undefined;
+      busy = false;
+      if (!disposed && dirty.size > 0) {
+        try {
+          flush();
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            failure = error;
+          }
+        }
+      }
+    }
+    if (failed) {
+      throw failure;
     }
   }
 
   function run(op: () => void): void {
-    if (disposed) {
-      return;
-    }
     if (busy) {
       (pending ??= []).push(op);
       return;
     }
     busy = true;
+    let failed = false;
+    let failure: unknown;
     try {
       op();
-      drainPending();
     } catch (error) {
-      pending = undefined;
-      throw error;
-    } finally {
-      busy = false;
-      if (!disposed && dirty.size > 0) {
-        flush();
-      }
+      failed = true;
+      failure = error;
     }
+    finishPending(failed, failure);
   }
 
   function updateIso(entry: Entry, target: Exclude<HighlightTarget, { kind: 'container' }>): void {
@@ -694,6 +730,8 @@ export function createHighlights(
         return offset;
       }
       busy = true;
+      let failed = false;
+      let failure: unknown;
       try {
         // Iterate the smaller set. A collapsed region can hide a large selection.
         const { slots } = view.targets;
@@ -717,16 +755,11 @@ export function createHighlights(
             }
           }
         }
-        drainPending();
       } catch (error) {
-        pending = undefined;
-        throw error;
-      } finally {
-        busy = false;
-        if (!disposed && dirty.size > 0) {
-          flush();
-        }
+        failed = true;
+        failure = error;
       }
+      finishPending(failed, failure);
       return offset;
     },
     dispose(): void {
@@ -741,7 +774,7 @@ export function createHighlights(
       targets?.clear();
       estimates.coarse.clear();
       estimates.full.clear();
-      flush(true);
+      flush();
     },
   };
 }

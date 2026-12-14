@@ -150,17 +150,30 @@ export function readAttachedArrayBuffer(buffer: unknown): ArrayBuffer {
   return buffer;
 }
 
+export function isBufferList(
+  entry: ArrayBuffer | readonly ArrayBuffer[],
+): entry is readonly ArrayBuffer[] {
+  return Array.isArray(entry);
+}
+
+export function isBufferAttached(buffer: ArrayBuffer): boolean {
+  return canCheckDetachedArrayBuffer
+    ? !isDetachedArrayBuffer(buffer)
+    : isAttachedArrayBuffer(buffer);
+}
+
 export function assertBuffersAttached(
-  buffers: readonly (ArrayBuffer | null)[],
+  buffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[],
   message: string,
 ): void {
   for (let i = 0; i < buffers.length; i++) {
-    const buf = buffers[i]!;
-    if (buf !== null) {
-      check(
-        canCheckDetachedArrayBuffer ? !isDetachedArrayBuffer(buf) : isAttachedArrayBuffer(buf),
-        message,
-      );
+    const entry = buffers[i]!;
+    if (isBufferList(entry)) {
+      for (let j = 0; j < entry.length; j++) {
+        check(isBufferAttached(entry[j]!), message);
+      }
+    } else {
+      check(isBufferAttached(entry), message);
     }
   }
 }

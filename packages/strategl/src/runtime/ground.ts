@@ -1,4 +1,4 @@
-import { typedArrayLength } from '../guards.js';
+import { check, typedArrayLength } from '../guards.js';
 import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
@@ -424,12 +424,22 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
       const kind = ordinal < nodeCount ? 'nodes' : 'landmarks';
       const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
       const columns = chunk[kind];
-      const u = columns.u[row]!;
-      const v = columns.v[row]!;
-      const z = columns.baseZ[row]!;
-      const spanU = columns.spanU[row]!;
-      const spanV = columns.spanV[row]!;
-      const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
+      const entityIndex = columns.entityIndex[row];
+      const u = columns.u[row];
+      const v = columns.v[row];
+      const z = columns.baseZ[row];
+      const spanU = columns.spanU[row];
+      const spanV = columns.spanV[row];
+      check(
+        entityIndex !== undefined &&
+          u !== undefined &&
+          v !== undefined &&
+          z !== undefined &&
+          spanU !== undefined &&
+          spanV !== undefined,
+        'Invalid or detached snapshot chunk',
+      );
+      const { ports } = snapshot[kind][entityIndex]!;
       let top = z;
       for (let j = 0; j < ports.length; j++) {
         top = Math.max(top, z + ports[j]!.z);

@@ -222,7 +222,7 @@ export function createLodFrame(
       for (let i = 0, n = patches?.length ?? surfaces.length; i < n; i++) {
         const page = surfaces[patches ? patches[i]! : i]!;
         if (intersects(camera, page.bounds, stroke + band)) {
-          const cost = renderer.instanceCount(page.id, frame);
+          const cost = countOf(page.id);
           const perimeter = (page.perimeter?.length ?? 0) / SEGMENT_STRIDE;
           price.wide += cost;
           price.widePerimeter += perimeter;
@@ -243,6 +243,9 @@ export function createLodFrame(
   }
 
   function outline(id: string, level: number, margin: number) {
+    if (!ready()) {
+      return 0;
+    }
     const slot = index.slots.get(id)!;
     if (slot < index.containerCount) {
       const price = field(model.regionByFragment[index.primaryFragments[slot]!]!);
@@ -268,7 +271,7 @@ export function createLodFrame(
   function focusCost(level: Uint8Array, changed: number, inBand: (i: number) => boolean) {
     pending = cursor;
     proposal.fallback = accepted.fallback;
-    if (origin === null || !index.slots.has(origin)) {
+    if (!ready() || origin === null || !index.slots.has(origin)) {
       proposal.cost = proposal.reserve = 0;
     } else if (changed !== cursor) {
       proposal.cost = accepted.cost;
@@ -354,7 +357,7 @@ export function createLodFrame(
       out.push(id);
       return 0;
     }
-    return renderer.instanceCount(id, frame);
+    return countOf(id);
   }
   function visit(
     part: number,
@@ -407,6 +410,9 @@ export function createLodFrame(
 
   const prices = {
     cost(part: number, level: number, wide: boolean) {
+      if (!ready()) {
+        return 0;
+      }
       const margin = wide ? band : 0;
       return visit(part, level, margin) + selectedCost(part, level, margin);
     },
@@ -418,10 +424,13 @@ export function createLodFrame(
       accepted.fallback = proposal.fallback;
     },
   };
+  function countOf(id: string): number {
+    return ready() ? renderer.instanceCount(id, frame) : 0;
+  }
   function total(ids: readonly string[], start = 0): number {
     let cost = 0;
     for (let i = start; i < ids.length; i++) {
-      cost += renderer.instanceCount(ids[i]!, frame);
+      cost += countOf(ids[i]!);
     }
     return cost;
   }
@@ -443,7 +452,13 @@ export function createLodFrame(
     }
     let count = 0;
     for (const i of cut.active) {
+      if (!ready()) {
+        return 0;
+      }
       count += prices.cost(i, cut.level[i]!, false);
+    }
+    if (!ready()) {
+      return 0;
     }
     if (origin !== null && index.slots.has(origin)) {
       let i = model.root;
@@ -523,6 +538,9 @@ export function createLodFrame(
         return null;
       }
       step = transition.prepare(camera, choice, now, reduced);
+      if (!ready()) {
+        return null;
+      }
       if (step) {
         const costA = mandatory(step.a);
         if (!ready()) {

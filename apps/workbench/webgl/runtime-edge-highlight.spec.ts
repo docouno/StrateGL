@@ -1137,18 +1137,21 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
     expect(proof.afterClearInstances).toBe(proof.baseInstances + 4);
   }
 
-  // 2. Reentrant mapped patchAttribute during isometric LOD objectCost/upsert settles without crash.
-  for (const targetNode of ['b', 'a'] as const) {
+  // 2. Reentrant mapped patchAttribute during isometric LOD objectCost (read 1) and upsert (read 3) settles cleanly.
+  for (const scenario of [
+    { targetNode: 'b' as const, triggerOn: 1 },
+    { targetNode: 'b' as const, triggerOn: 3 },
+    { targetNode: 'a' as const, triggerOn: 3 },
+  ]) {
     const fixture = await openEdges(page, 'isometric', true);
-    const proof = await fixture.evaluate(({ pose, routing, sample }, targetNode) => {
+    const proof = await fixture.evaluate(({ pose, routing, sample }, { targetNode, triggerOn }) => {
       const { engine, layout, submissions } = window.runtimeLab;
       const snapshot = layout.packScene(routing);
       const b = snapshot.nodes[1]!;
       const { attributes } = b;
       let armed = false;
       let reads = 0;
-      // targetNode === 'b' fires on 1st read inside objectCost(); 'a' fires on 2nd read inside upsert().
-      const triggerOn = targetNode === 'b' ? 1 : 2;
+      // At pose(12): read 1 = objectCost('coarse'), read 2 = objectCost('full'), read 3 = upsert().
       Object.defineProperty(b, 'attributes', {
         get() {
           if (armed && ++reads === triggerOn) {
@@ -1165,10 +1168,12 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
       engine.interaction.select('b');
       armed = true;
       const skipped = sample();
+      const readsAtSkip = reads;
       const draws = submissions.length - drawCount;
       const settled = sample();
       return {
         armed,
+        readsAtSkip,
         draws,
         beforeFrame: before.frameId,
         skippedFrame: skipped.frameId,
@@ -1177,13 +1182,68 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
         settledActual: settled.actual,
         metric: snapshot.nodes[targetNode === 'a' ? 0 : 1]!.attributes.metric,
       };
-    }, targetNode);
+    }, scenario);
     expect(proof.armed).toBe(false);
+    expect(proof.readsAtSkip).toBe(scenario.triggerOn);
     expect(proof.draws).toBe(0);
     expect(proof.skippedFrame).toBe(proof.beforeFrame);
     expect(proof.settledFrame).toBe(proof.beforeFrame + 1);
     expect(proof.settledSubmitted).toBe(proof.settledActual);
     expect(proof.metric).toBe(1);
+  }
+
+  // 2b. Reentrant setScene and setWorldPack inside isometric LOD objectCost abort cleanly without TypeError or leaks.
+  for (const action of ['setScene', 'setWorldPack'] as const) {
+    const fixture = await openEdges(page, 'isometric', true);
+    const proof = await fixture.evaluate(({ pose, routing, sample }, action) => {
+      const { api, engine, layout, submissions, trace } = window.runtimeLab;
+      const snapshot = layout.packScene(routing);
+      const b = snapshot.nodes[1]!;
+      const { attributes } = b;
+      let armed = false;
+      Object.defineProperty(b, 'attributes', {
+        get() {
+          if (armed) {
+            armed = false;
+            if (action === 'setScene') {
+              engine.setScene(layout.packScene(routing), {
+                routing: true,
+                lod: { maxInstances: 100 },
+              });
+            } else {
+              engine.setWorldPack(api.Prisms);
+            }
+          }
+          return attributes;
+        },
+      });
+      engine.setScene(snapshot, { routing: true, lod: { maxInstances: 100 } });
+      pose(12);
+      const before = sample();
+      const drawCount = submissions.length;
+      engine.interaction.select('b');
+      armed = true;
+      const skipped = sample();
+      const draws = submissions.length - drawCount;
+      const settled = sample();
+      engine.dispose();
+      return {
+        armed,
+        draws,
+        beforeFrame: before.frameId,
+        skippedFrame: skipped.frameId,
+        settledFrame: settled.frameId,
+        settledSubmitted: settled.submittedInstances,
+        settledActual: settled.actual,
+        liveBuffers: trace.createdBuffers - trace.deletedBuffers,
+      };
+    }, action);
+    expect(proof.armed).toBe(false);
+    expect(proof.draws).toBe(0);
+    expect(proof.skippedFrame).toBe(proof.beforeFrame);
+    expect(proof.settledFrame).toBe(proof.beforeFrame + 1);
+    expect(proof.settledSubmitted).toBe(proof.settledActual);
+    expect(proof.liveBuffers).toBe(0);
   }
 
   // 3. Reentrant dispose inside patchAttribute (1st or 2nd read) must abort before mutating snapshot.

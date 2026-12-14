@@ -176,13 +176,24 @@ export function prepareRows(
     const col = chunk[kind];
     return Array.from({ length: typedArrayLength(col.entityIndex) }, (_, row) => {
       const index = col.entityIndex[row];
-      check(index !== undefined, 'Invalid or detached snapshot chunk');
+      const u = col.u[row];
+      const v = col.v[row];
+      const z = col.baseZ[row];
+      const spanU = col.spanU[row];
+      const spanV = col.spanV[row];
+      const heightEnvelope = col.heightEnvelope[row];
+      check(
+        index !== undefined &&
+          u !== undefined &&
+          v !== undefined &&
+          z !== undefined &&
+          spanU !== undefined &&
+          spanV !== undefined &&
+          heightEnvelope !== undefined,
+        'Invalid or detached snapshot chunk',
+      );
       const record = snapshot[kind][index]!;
-      const u = col.u[row]!;
-      const v = col.v[row]!;
-      const z = col.baseZ[row]!;
-      const footprint = [col.spanU[row]!, col.spanV[row]!] as const;
-      const heightEnvelope = col.heightEnvelope[row]!;
+      const footprint = [spanU, spanV] as const;
       const source =
         kind === 'landmarks'
           ? {

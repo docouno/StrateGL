@@ -115,9 +115,9 @@ a:focus-visible {
   color: var(--muted);
   font-weight: 540;
 }
-.panel nav button:hover:not(:disabled),
-.choices button:hover:not(:disabled),
-.run-state button:hover:not(:disabled) {
+.panel nav button:hover:where(:not(:disabled)),
+.choices button:hover:where(:not(:disabled)),
+.run-state button:hover:where(:not(:disabled)) {
   color: var(--text);
   background: var(--panel-raised);
 }
