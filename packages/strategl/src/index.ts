@@ -68,6 +68,9 @@ export {
   type EngineOptions,
   type GraphOptions,
   type EngineStats,
+  type PyramidScene,
+  type PyramidSceneOptions,
+  type PyramidState,
   type ReducedMotion,
   type SceneOptions,
 } from './runtime/engine.js';
@@ -83,3 +86,4 @@ export type {
   WorkerLike,
   WorkerMessageEvent,
 } from './progressive/source.js';
+export type * from './layout/pyramid.js';

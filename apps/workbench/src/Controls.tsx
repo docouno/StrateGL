@@ -10,6 +10,7 @@ export function Controls({
   status,
   runButton,
   backend,
+  available = true,
   isGraph,
   graph,
   onRevoke,
@@ -19,6 +20,7 @@ export function Controls({
   onChange: (patch: Partial<Settings>) => void;
   runButton: Ref<HTMLButtonElement>;
   backend: RenderBackendState;
+  available?: boolean;
   isGraph?: boolean;
   graph: GraphState | null;
   onRevoke: () => void;
@@ -31,7 +33,8 @@ export function Controls({
   const failed = backend === 'failed';
   const preparing =
     (isGraph && !graph) || graph?.stage === 'loading' || graph?.stage === 'overview';
-  const canRun = backend === 'ready' && !preparing && (!graph || graph.stage === 'ready');
+  const canRun =
+    backend === 'ready' && available && !preparing && (!graph || graph.stage === 'ready');
   return (
     <div className="controls">
       <section>

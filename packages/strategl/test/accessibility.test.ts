@@ -1,7 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import {
-  attachAccessibility,
-  attachControllerAccessibility,
+  attachRuntimeAccessibility,
   type FocusAnnouncementEvent,
   type FocusTargetInfo,
 } from '../src/interaction/accessibility.js';
@@ -10,6 +9,7 @@ import {
   type InteractionControllerOptions,
 } from '../src/interaction/controller.js';
 import { packScene } from '../src/layout/pack.js';
+import { prepareAccessibilitySettings } from '../src/runtime/interaction-slot.js';
 import { sampleScene } from './scene-fixture.js';
 
 const camera = { mode: 'plan', centerU: 0, centerV: 0 } as const;
@@ -100,7 +100,7 @@ it.each(['End', 'ArrowDown'])(
   'drops %s when a target getter replaces the scene with matching IDs',
   (key) => {
     const { controller, element, surface, snapshot } = fixture();
-    const handle = attachAccessibility(surface, { controller, camera });
+    const handle = attachRuntimeAccessibility(surface, { controller, camera });
     const next = packScene(sampleScene());
     const target = key === 'End' ? snapshot.landmarks[0]! : snapshot.nodes[0]!;
     onRead(target, 'id', () => controller.setScene(next));
@@ -116,7 +116,7 @@ it.each(['End', 'ArrowDown'])(
 
 it('does not cache a traversal interrupted while reading its hierarchy', () => {
   const { controller, element, surface, snapshot } = fixture();
-  const handle = attachAccessibility(surface, { controller, camera });
+  const handle = attachRuntimeAccessibility(surface, { controller, camera });
   const scene = sampleScene();
   const next = packScene({
     ...scene,
@@ -137,7 +137,7 @@ it.each(['id', 'fragmentId'] as const)(
     const { controller, presentation, surface, snapshot } = fixture();
     const describeTarget = vi.fn(() => 'Old label');
     const formatAnnouncement = vi.fn(() => 'Old announcement');
-    const handle = attachAccessibility(surface, {
+    const handle = attachRuntimeAccessibility(surface, {
       controller,
       camera,
       describeTarget,
@@ -174,7 +174,7 @@ it('drops a focus announcement when the concurrent selection lookup clears the g
   );
   const surface = new Element() as unknown as HTMLElement;
   const formatAnnouncement = vi.fn(() => 'Old announcement');
-  const handle = attachAccessibility(surface, { controller, camera, formatAnnouncement });
+  const handle = attachRuntimeAccessibility(surface, { controller, camera, formatAnnouncement });
   onRead(snapshot.landmarks[0]!, 'id', () => presentation.clear(null));
   controller.setFocus('a');
   expect(controller.getTarget('a')).toBeNull();
@@ -204,7 +204,11 @@ it('reads inherited accessibility options once and preserves the formatter recei
   for (const key of ['describeTarget', 'formatAnnouncement'] as const) {
     Object.defineProperty(Reflect.get(Labels.prototype, key), 'call', { get: indirect });
   }
-  const handle = attachControllerAccessibility(surface, controller, camera, new Labels());
+  const handle = attachRuntimeAccessibility(surface, {
+    ...prepareAccessibilitySettings(new Labels()),
+    controller,
+    camera,
+  });
   element.key('End');
   element.key('Enter');
   const [tree, first, second] = element.children[0]!.children;

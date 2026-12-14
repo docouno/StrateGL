@@ -33,6 +33,7 @@ export function Workbench() {
   const [backend, setBackend] = useState<RenderBackendState>('pending');
   const failed = backend === 'failed';
   const [graph, setGraph] = useState<GraphState | null>(null);
+  const [mapReady, setMapReady] = useState(false);
   const [settings, setSettings] = useState(() => parseSettings(location.search));
   const latest = useRef(settings);
   const [session, setSession] = useState<WorkbenchSession | null>(null);
@@ -51,7 +52,7 @@ export function Workbench() {
         return;
       }
       try {
-        owned = openSession(host.current, latest.current, hud, setBackend, setGraph);
+        owned = openSession(host.current, latest.current, hud, setBackend, setGraph, setMapReady);
         setSession(owned);
       } catch (failure) {
         hud.state('failed');
@@ -221,7 +222,8 @@ export function Workbench() {
       }
     }
   }
-  const drawer = visibleDrawer(settings, failed);
+  const available = settings.scene !== 'precomputed' || mapReady;
+  const drawer = running ? 'closed' : visibleDrawer(settings, failed);
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (
     <main aria-label="StrateGL Workbench">
@@ -272,7 +274,18 @@ export function Workbench() {
           </nav>
           {drawer === 'assets' &&
             session &&
-            (session.specimenSource && (!session.isGraph || graph?.stage === 'ready') ? (
+            (settings.scene === 'precomputed' ? (
+              available ? (
+                <Assets
+                  engine={session.engine}
+                  scene={null}
+                  surface={session.surface}
+                  settings={settings}
+                  onChange={change}
+                  onFocusEntity={focusEntity}
+                />
+              ) : null
+            ) : session.specimenSource && (!session.isGraph || graph?.stage === 'ready') ? (
               <Assets
                 engine={session.engine}
                 scene={session.specimenSource}
@@ -298,6 +311,7 @@ export function Workbench() {
                 settings={settings}
                 runButton={runButton}
                 backend={backend}
+                available={available}
                 isGraph={session?.isGraph ?? false}
                 graph={graph}
                 onRevoke={() => session?.revoke()}

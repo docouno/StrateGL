@@ -1,6 +1,8 @@
 import { isAttachedArrayBuffer, isTypedArray, typedArrayBuffer } from '../guards.js';
 import type { ChannelMapping } from '../layout/model.js';
+import type { PackedAttributes } from '../layout/snapshot.js';
 import { fitsVolumeExtent } from '../render/limits.js';
+import { normalizedBox } from './geometry.js';
 import type { AssemblyVariantRef, WorldPack } from './types.js';
 import {
   addId,
@@ -28,6 +30,15 @@ export interface HeightSpec {
   readonly node: VariantHeightRule;
   readonly fallback: VariantHeightRule;
   readonly landmarks: Readonly<Record<string, VariantHeightRule>>;
+}
+
+export interface HeightResolver {
+  readonly id: string;
+  height(
+    landmarkKind: string | undefined,
+    heightEnvelope: number,
+    attributes: PackedAttributes,
+  ): number;
 }
 
 function finiteNumber(value: unknown): number | undefined {
@@ -143,49 +154,11 @@ export function bindVariants<T>(
   };
 }
 
-function readStageMaxZ(rawBoxes: unknown, context: string): number {
-  check(Array.isArray(rawBoxes) && rawBoxes.length > 0, `Expected a nonempty stage in ${context}`);
-  let maxZ = -Infinity;
-  forEachDense(rawBoxes, `${context} boxes`, (rawBox, i) => {
-    const box = checkObject(rawBox, `${context} box ${i}`);
-    const min = own(box, 'min');
-    const max = own(box, 'max');
-    check(
-      Array.isArray(min) && min.length === 3 && Array.isArray(max) && max.length === 3,
-      `Invalid box bounds in ${context} box ${i}`,
-    );
-    const minZ: unknown = min[2];
-    const topZ: unknown = max[2];
-    check(
-      typeof minZ === 'number' &&
-        Number.isFinite(minZ) &&
-        typeof topZ === 'number' &&
-        Number.isFinite(topZ) &&
-        minZ >= 0 &&
-        topZ <= 1 &&
-        topZ > minZ,
-      `Invalid box Z range in ${context} box ${i}`,
-    );
-    const normLow = normZero(Math.fround(minZ));
-    const normTop = normZero(Math.fround(topZ));
-    check(normLow < normTop, `Box collapses in Float32 in ${context} box ${i}`);
-    if (normTop > maxZ) {
-      maxZ = normTop;
-    }
-  });
-  return maxZ;
-}
-
-/** Extract only stage/height rules from a WorldPack without compiling GPU materials or meshes. */
-export function extractHeightSpec(rawPack: WorldPack): HeightSpec {
+function readHeightRules(rawPack: WorldPack) {
   const pack = checkObject(rawPack, 'WorldPack');
   const id = addId(new Set(), own(pack, 'id'), 'WorldPack');
   const label = `pack "${id}"`;
-  const {
-    node,
-    fallback,
-    landmarks: landmarkMap,
-  } = bindVariants(pack, label, (source, _, context) => {
+  const bound = bindVariants(pack, label, (source, _, context): VariantHeightRule => {
     const rawStages = own(source, 'stages');
     check(Array.isArray(rawStages) && rawStages.length > 0, `Expected stages in ${context}`);
     const stageIds = new Set<string>();
@@ -203,10 +176,19 @@ export function extractHeightSpec(rawPack: WorldPack): HeightSpec {
         `Invalid stage threshold in ${stageLabel}`,
       );
       previousThreshold = threshold;
-      stages.push({
-        threshold: normZero(threshold),
-        maxZ: readStageMaxZ(own(stage, 'boxes'), stageLabel),
+      const rawBoxes = own(stage, 'boxes');
+      check(
+        Array.isArray(rawBoxes) && rawBoxes.length > 0,
+        `Expected a nonempty stage in ${stageLabel}`,
+      );
+      let top = 0;
+      forEachDense(rawBoxes, `${stageLabel} boxes`, (rawBox, bIndex) => {
+        const box = normalizedBox(rawBox, `${stageLabel} box ${bIndex}`);
+        if (box.max[2] > top) {
+          top = box.max[2];
+        }
       });
+      stages.push({ threshold: normZero(threshold), maxZ: top });
     });
     const channels = readChannels(source, context);
     return {
@@ -215,6 +197,12 @@ export function extractHeightSpec(rawPack: WorldPack): HeightSpec {
       stages,
     };
   });
+  return { id, ...bound };
+}
+
+/** Extract only stage/height rules from a WorldPack without compiling GPU materials or meshes. */
+export function extractHeightSpec(rawPack: WorldPack): HeightSpec {
+  const { node, fallback, landmarks: landmarkMap } = readHeightRules(rawPack);
   const landmarks: Record<string, VariantHeightRule> = Object.create(null) as Record<
     string,
     VariantHeightRule
@@ -225,6 +213,64 @@ export function extractHeightSpec(rawPack: WorldPack): HeightSpec {
   return { node, fallback, landmarks };
 }
 
+function checkedEnvelope(value: unknown, context: string): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    !fitsVolumeExtent(value)
+  ) {
+    throw new RangeError(`Invalid height envelope in ${context}`);
+  }
+  const rounded = normZero(Math.fround(value));
+  if (!fitsVolumeExtent(rounded)) {
+    throw new RangeError(`Invalid height envelope in ${context}`);
+  }
+  return rounded;
+}
+
+function makeResolver(
+  id: string,
+  node: VariantHeightRule,
+  fallback: VariantHeightRule,
+  landmarks: ReadonlyMap<string, VariantHeightRule>,
+): HeightResolver {
+  return {
+    id,
+    height(landmarkKind, heightEnvelope, attributes) {
+      const rule = landmarkKind === undefined ? node : (landmarks.get(landmarkKind) ?? fallback);
+      return resolveRuleHeight(rule, checkedEnvelope(heightEnvelope, 'placement'), attributes);
+    },
+  };
+}
+
+let defaultPrisms: HeightResolver | undefined;
+
+/** Built-in Prisms stage/height recipe without constructing material tiles or render meshes. */
+export function defaultPrismsHeightResolver(): HeightResolver {
+  if (defaultPrisms) {
+    return defaultPrisms;
+  }
+  const stages: HeightStage[] = Array.from({ length: 6 }, (_, index) => ({
+    threshold: normZero(index / 6),
+    maxZ: normZero(Math.fround(0.31 + index * 0.127 + 0.05)),
+  }));
+  const node: VariantHeightRule = { stageAttr: 'metric', heightAttr: undefined, stages };
+  const fallback: VariantHeightRule = {
+    stageAttr: undefined,
+    heightAttr: undefined,
+    stages: [{ threshold: 0, maxZ: normZero(Math.fround(0.61)) }],
+  };
+  defaultPrisms = makeResolver('prisms', node, fallback, new Map());
+  return defaultPrisms;
+}
+
+/** Compile only the headless height recipe of a WorldPack, without texture atlases or GPU meshes. */
+export function compileHeightResolver(rawPack: WorldPack): HeightResolver {
+  const { id, node, fallback, landmarks } = readHeightRules(rawPack);
+  return makeResolver(id, node, fallback, landmarks);
+}
+
 const canonicalPacks = new WeakSet<WorldPack>();
 
 export function isCanonicalWorldPack(pack: WorldPack): boolean {
@@ -232,12 +278,16 @@ export function isCanonicalWorldPack(pack: WorldPack): boolean {
 }
 
 function copyVariantRef(raw: unknown, context: string): AssemblyVariantRef {
-  const ref = checkObject(raw, context);
+  check(
+    raw !== null && typeof raw === 'object' && !Array.isArray(raw),
+    `Unknown variant in ${context}`,
+  );
+  const ref = raw as Record<string, unknown>;
   const assembly = own(ref, 'assembly');
   const variant = own(ref, 'variant');
   check(
     typeof assembly === 'string' && typeof variant === 'string',
-    `Invalid variant ref in ${context}`,
+    `Unknown variant in ${context}`,
   );
   return { assembly, variant };
 }
@@ -462,8 +512,11 @@ export function snapshotWorldPack(rawPack: WorldPack): WorldPack {
     palettes,
     field,
     assemblies,
-    node: copyVariantRef(own(pack, 'node'), 'WorldPack.node'),
-    landmarkFallback: copyVariantRef(own(pack, 'landmarkFallback'), 'WorldPack.landmarkFallback'),
+    node: copyVariantRef(own(pack, 'node'), 'node in WorldPack'),
+    landmarkFallback: copyVariantRef(
+      own(pack, 'landmarkFallback'),
+      'landmark fallback in WorldPack',
+    ),
     landmarks,
   };
   canonicalPacks.add(snapshot);

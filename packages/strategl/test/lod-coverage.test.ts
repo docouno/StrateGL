@@ -1,7 +1,15 @@
 import { expect, it } from 'vitest';
-import { layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
+import {
+  buildLayoutPyramid,
+  layoutGraph,
+  openPyramidPart,
+  packScene,
+  type LayoutGraph,
+} from '../src/layout.js';
+import { OPEN, SUMMARY } from '../src/layout/detail.js';
+import { preparePyramidScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
-import { drawProbe } from './lod-draws.js';
+import { drawPrepared, drawProbe } from './lod-draws.js';
 import { coverage } from './lod-reference.js';
 
 function sample(graph: LayoutGraph, origin = 0) {
@@ -24,6 +32,70 @@ function sample(graph: LayoutGraph, origin = 0) {
 }
 
 const modes = ['plan', 'isometric'] as const;
+
+it.each(modes)('keeps a visible far block without granting it another step in %s', (mode) => {
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+    ],
+    nodes: (
+      [
+        [500, 1],
+        [22, 2],
+        [1, 22],
+      ] as const
+    ).map((footprint, i) => ({
+      id: 'N' + i,
+      containerId: 'R',
+      footprint,
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const local = drawProbe(packScene(layoutGraph(graph).scene));
+  const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+  const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+  let bytes!: ArrayBuffer;
+  const ref = buildLayoutPyramid(graph, { limits, version }, (_, buffer) => {
+    bytes = buffer;
+  });
+  const part = openPyramidPart(bytes, { kind: 'root', ref }, limits);
+  const remote = drawPrepared(
+    preparePyramidScene(part, local.binding.world, 'mixed', { maxInstances: 32_000 }),
+  );
+  for (const probe of [local, remote]) {
+    const camera = createViewportCamera({
+      mode,
+      widthCss: 640,
+      heightCss: 420,
+      centerU: 4,
+      centerV: 3.5,
+      zoom: 128,
+    });
+    const draw = probe.replay(camera, 1);
+    expect(draw(0).view.targets.visible('N0')).toBe(true);
+
+    // A enters, while the direct branch retains only the gap bridged by
+    // its block. Neither the old detail nor a hidden row can justify opening it.
+    camera.flyTo(
+      { centerU: mode === 'plan' ? 7 : 8, centerV: 29, zoom: mode === 'plan' ? 32 : 54 },
+      0,
+    );
+    const shown = draw(1);
+    expect([...shown.choice.level]).toEqual([OPEN, SUMMARY, SUMMARY]);
+    expect(shown.view.level).toEqual(shown.choice.level);
+    expect(shown.view.targets.visible('A')).toBe(true);
+    expect(shown.view.visibleInstances).toBe(0);
+    expect(probe.decode(camera, shown).get(9, 25)).toEqual({ blocks: 1, objects: 0 });
+
+    const tight = probe.replay(camera, 1, shown.choice.cost - 1)();
+    expect(tight.choice.level[0]).toBe(SUMMARY);
+    expect(tight.view.targets.visible('A')).toBe(false);
+    camera.flyTo({ centerU: 9.5, centerV: 25, zoom: 512 }, 0);
+    expect(draw().choice.active).toEqual([0]);
+  }
+});
 
 it.each(modes)('covers a branching 64-level tree through large zoom jumps in %s', (mode) => {
   const chain = Array.from({ length: 64 }, (_, i) => ({
@@ -189,7 +261,7 @@ it.each(modes)('agrees on the visible target and volume at a closed chunk edge i
       expect(frame(camera).view.visibleInstances).toBe(expected);
       expect(shown.view.visibleInstances).toBe(expected);
       expect(shown.view.targets.visible('n19')).toBe(Boolean(expected));
-      expect(probe.decode(camera, shown).get('-1,1')?.objects ?? 0).toBe(expected);
+      expect(probe.decode(camera, shown).get(-1, 1).objects).toBe(expected);
     }
     const v = mode === 'plan' ? 1.5 : 1;
     check(0.1, v, 4000, 1);

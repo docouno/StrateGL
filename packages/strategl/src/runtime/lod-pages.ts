@@ -9,7 +9,7 @@ import {
   treeNodeCount,
 } from '../layout/packed-tree.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
-import type { SummaryHierarchy } from '../layout/summary.js';
+import type { SummaryTree } from '../layout/summary.js';
 import type { RenderChunk, RenderFrame } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { DetailBlend, OwnedWebGL2Backend } from '../render/webgl2.js';
@@ -22,7 +22,7 @@ import type { InstancePage } from './instances.js';
 import { createRegionView, type RegionView } from './region-view.js';
 import { createSelector, type Selection } from './selector.js';
 import type { LazyTilePrice, SummaryPages } from './summary-pages.js';
-import { intersects, reserveMargin, visibleRank } from './visibility.js';
+import { intersects, pyramidMargin, reserveMargin, visibleRank } from './visibility.js';
 
 export interface GroundPage extends GroundContour {
   readonly id: string;
@@ -40,8 +40,10 @@ export interface DetailPage {
   readonly bounds: Bounds;
   readonly plan: string;
   readonly coarse: string;
-  readonly full: string;
-  readonly decor: InstancePage['decor'];
+  readonly full?: {
+    readonly volume: string;
+    readonly decor: InstancePage['decor'];
+  };
 }
 
 export interface LazyDetailPrice {
@@ -77,12 +79,13 @@ export interface LodPageBuilder {
   addGround(
     part: number,
     id: string,
-    chunk: number,
     origin: Float64Array,
     bounds: Bounds,
     page: RenderChunk,
     lazyGridId?: string,
   ): void;
+  addGroundPage(part: number, page: GroundPage): void;
+  addTerminal(part: number, page: DetailPage): void;
   addDetail(
     chunk: Chunk,
     page: InstancePage,
@@ -95,7 +98,7 @@ export interface LodPageBuilder {
 /** Every page has a single activation condition. Shared summary pages occur
  * only on ancestor paths, so they cannot coexist in a complete cut. */
 export function createLodPages(
-  model: SummaryHierarchy,
+  model: SummaryTree,
   budget: number,
   register: (id: string, page: RenderChunk) => void,
   lazy?: LazyGraphPages,
@@ -108,7 +111,6 @@ export function createLodPages(
     addGround(
       part: number,
       id: string,
-      chunk: number,
       origin: Float64Array,
       bounds: Bounds,
       page: RenderChunk,
@@ -130,8 +132,21 @@ export function createLodPages(
         polylines = polylines.filter((line) => line.color !== 'hairline');
       }
       // Each grid ground page owns a single clipped fragment and no routes.
-      ground[part]!.push({ id, bounds, grid, chunk, origin, perimeter: polylines[0]?.segments });
+      ground[part]!.push({
+        id,
+        bounds,
+        grid,
+        originU: origin[0]!,
+        originV: origin[1]!,
+        perimeter: polylines[0]?.segments,
+      });
       register(id, { ...page, polylines });
+    },
+    addGroundPage(part: number, page: GroundPage): void {
+      ground[part]!.push(page);
+    },
+    addTerminal(part: number, page: DetailPage): void {
+      detail[part]!.push(page);
     },
     addDetail(
       chunk: Chunk,
@@ -160,7 +175,7 @@ export function createLodPages(
         maxHeightZ = Math.max(maxHeightZ, columns.heightEnvelope[row]!, portTops[ordinal]!);
       }
       const bounds = { minU, minV, minZ: 0, maxU, maxV, maxHeightZ };
-      detail[region]!.push({ bounds, plan, coarse, full, decor });
+      detail[region]!.push({ bounds, plan, coarse, full: { volume: full, decor } });
     },
     finish(summary: SummaryPages): LodPages {
       return lazy ? { budget, summary, ground, detail, lazy } : { budget, summary, ground, detail };
@@ -245,9 +260,12 @@ export function createLodFrame(
     active: 'a' as 'a' | 'b',
     submittedB: 0,
   };
-  const blockTrees: (ReturnType<typeof indexPages> | null | undefined)[] = lazy
-    ? new Array<ReturnType<typeof indexPages> | null | undefined>(regions.length)
-    : summary.blocks.map(indexPages);
+  const blockTrees: (ReturnType<typeof indexPages> | null | undefined)[] | undefined =
+    index.storage === 'pyramid'
+      ? undefined
+      : lazy
+        ? new Array<ReturnType<typeof indexPages> | null | undefined>(regions.length)
+        : summary.blocks.map(indexPages);
   let pass = 0;
   let stroke = 0;
   let band = 0;
@@ -269,7 +287,7 @@ export function createLodFrame(
       const slot = id === null ? undefined : index.slots.get(id);
       if (slot !== undefined) {
         const row = slot - index.containerCount;
-        rank = row < 0 ? -1 : (index.peak?.rank ?? row);
+        rank = row < 0 ? -1 : index.storage === 'snapshot' ? (index.peak?.rank ?? row) : row;
         let part =
           rank < 0
             ? model.regionByFragment[index.primaryFragments[slot]!]!
@@ -551,8 +569,8 @@ export function createLodFrame(
       }
       if (lazy && !out) {
         const priced = lazy.priceSummaryBlocks(part, camera.mode);
-        let tree = blockTrees[part];
-        if (tree === undefined) {
+        let tree = blockTrees?.[part];
+        if (blockTrees && tree === undefined) {
           tree = indexPages(priced) ?? null;
           blockTrees[part] = tree;
         }
@@ -566,8 +584,8 @@ export function createLodFrame(
       } else {
         lazy?.ensureSummaryBlocks(part, camera.mode);
         const tiles = summary.blocks[part]!;
-        let tree = blockTrees[part];
-        if (tree === undefined) {
+        let tree = blockTrees?.[part];
+        if (blockTrees && tree === undefined) {
           tree = indexPages(tiles) ?? null;
           blockTrees[part] = tree;
         }
@@ -594,15 +612,16 @@ export function createLodFrame(
         for (const page of detail[part]!) {
           if (intersects(camera, page.bounds, margin)) {
             count += submit(
-              camera.mode === 'plan' ? page.plan : level === FULL ? page.full : page.coarse,
+              camera.mode === 'plan' ? page.plan : level === FULL ? page.full!.volume : page.coarse,
               out,
             );
           }
           if (level === FULL && intersects(camera, page.bounds, stroke + margin)) {
-            if (typeof page.decor === 'string') {
-              count += submit(page.decor, out);
+            const decor = page.full!.decor;
+            if (typeof decor === 'string') {
+              count += submit(decor, out);
             } else {
-              for (const id of page.decor) {
+              for (const id of decor) {
                 count += submit(id, out);
               }
             }
@@ -722,7 +741,14 @@ export function createLodFrame(
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();
-      choice = selector.select(camera, budget, interaction.intent, prices, previous);
+      choice = selector.select(
+        camera,
+        budget,
+        interaction.intent,
+        prices,
+        previous,
+        index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0,
+      );
       step = transition.prepare(camera, choice, now, reduced);
       if (step) {
         const costA = mandatory(step.a);

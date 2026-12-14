@@ -106,7 +106,7 @@ function renderer() {
 it.each([
   { size: 1, plan: 0, isometric: 0 },
   { size: 2, plan: 1, isometric: 1 },
-  { size: 257, plan: 77, isometric: 79 },
+  { size: 257, plan: 22, isometric: 22 },
 ])('uploads only reachable, occupied summary rows at size $size', (fixture) => {
   const input = {
     containers: [{ id: 'r', parentId: null }],
@@ -134,6 +134,8 @@ it.each([
         lazy.ensureSummaryBlocks(i, mode);
         let rows = 0;
         const covered: string[] = [];
+        const far = cells[0]?.far ?? false;
+        const rects: [number, number, number, number][] = [];
         for (const tile of tiles) {
           const id = tile[mode];
           used.add(id);
@@ -147,18 +149,35 @@ it.each([
               expect(geometry[j + 3]).toBeGreaterThan(0);
               const u = originU + geometry[j]!;
               const v = originV + geometry[j + 1]!;
-              // Read the first vertex of each top face in the unit run.
-              for (let k = 0; k < vertices.length; k += mode === 'plan' ? 32 : 192) {
-                covered.push([u + vertices[k]!, v].join(','));
+              if (far) {
+                rects.push([u, v, geometry[j + 3]!, geometry[j + 4]!]);
+              } else {
+                // Read the first vertex of each top face in the unit run.
+                for (let k = 0; k < vertices.length; k += mode === 'plan' ? 32 : 192) {
+                  covered.push([u + vertices[k]!, v].join(','));
+                }
               }
             }
           }
         }
-        // Plan retains the base under a peak only if the cell has other members.
-        const omit = mode === 'isometric' || cells.some((cell) => cell.blockCount === 0);
-        expect(covered).toHaveLength(count - Number(omit));
-        expect(new Set(covered).size).toBe(covered.length);
-        expect(covered.includes([peak!.u, peak!.v].join(','))).toBe(!omit);
+        if (far) {
+          expect(rects.length).toBeGreaterThan(0);
+          expect(rects.length).toBeLessThan(count);
+          for (const [u, v, w, h] of rects) {
+            expect(
+              u + w <= peak!.u ||
+                u >= peak!.u + peak!.spanU ||
+                v + h <= peak!.v ||
+                v >= peak!.v + peak!.spanV,
+            ).toBe(true);
+          }
+        } else {
+          // Plan retains the base under a peak only if the cell has other members.
+          const omit = mode === 'isometric' || cells.some((cell) => cell.blockCount === 0);
+          expect(covered).toHaveLength(count - Number(omit));
+          expect(new Set(covered).size).toBe(covered.length);
+          expect(covered.includes([peak!.u, peak!.v].join(','))).toBe(!omit);
+        }
         if (i === overview.model.root) {
           expect(rows).toBe(fixture[mode]);
         }
@@ -196,7 +215,7 @@ it('reserves full page slots for stage changes only in editable scenes', () => {
   function slots(binding: SceneBinding) {
     const pages = binding.lod!.detail.flat();
     expect(pages).toHaveLength(1);
-    const { geometry } = backend.pages.get(pages[0]!.full)!.volumes![0]!;
+    const { geometry } = backend.pages.get(pages[0]!.full!.volume)!.volumes![0]!;
     return Array.from({ length: geometry.length / 6 }, (_, i) => {
       if (geometry[i * 6 + 3] === 0) {
         return 'empty';
@@ -387,9 +406,9 @@ it('keeps the same clipped root pages across deliveries at a distant origin', ()
   expect(pages[0]).toEqual(pages[1]);
   expect(pages[0]!.length).toBeGreaterThan(1);
   let area = 0;
-  for (const { bounds, origin: anchor } of pages[0]!) {
-    expect(anchor[0]).toBe(bounds.minU);
-    expect(anchor[1]).toBe(bounds.minV);
+  for (const { bounds, originU, originV } of pages[0]!) {
+    expect(originU).toBe(bounds.minU);
+    expect(originV).toBe(bounds.minV);
     expect(bounds.minU).toBeGreaterThanOrEqual(origin.u);
     expect(bounds.minV).toBeGreaterThanOrEqual(origin.v);
     expect(bounds.maxU).toBeLessThanOrEqual(origin.u + spanU);

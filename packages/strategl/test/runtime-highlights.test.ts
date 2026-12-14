@@ -333,7 +333,8 @@ test('prices a clipped container hover before registering any of its chunks', ()
   highlights.sync(controller.getHighlights());
   const ground = [0, 1].map((chunk) => ({
     chunk,
-    origin: new Float64Array([chunk, 0]),
+    originU: chunk,
+    originV: 0,
     perimeter: new Float64Array(2 * 15),
   }));
   expect(show(['root'], 'hover', 3, ground).rows).toBe(0);

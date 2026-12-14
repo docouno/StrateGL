@@ -121,7 +121,15 @@ export interface LayoutLeaf extends Point {
     | null;
 }
 
+/** A physical passage to the parent, with points relative to the parent origin. */
+export interface PortalLink {
+  readonly childId: string;
+  readonly parentId: string;
+  readonly points: readonly Point[];
+}
+
 export interface GraphLayout {
   readonly scene: PlacedScene;
   readonly leaves: readonly LayoutLeaf[];
+  readonly portalLinks: readonly PortalLink[];
 }

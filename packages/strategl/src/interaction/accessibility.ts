@@ -1,11 +1,12 @@
-import { check, isPlainObject } from '../guards.js';
+import { check } from '../guards.js';
 import type { CameraView } from '../viewport/camera.js';
-import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
+import { acceptsSurfaceKey, type Surface, type SurfaceKeys } from '../viewport/surface-events.js';
 import {
   acceptsKeyboardInput,
   awaitingFocus,
   dispatchInput,
   subscribeAccessibility,
+  type BaseController,
   type InteractionController,
   type InteractionTarget,
 } from './controller.js';
@@ -22,8 +23,8 @@ import {
   isPresented,
   sameArray,
   type SelectionDelta,
-  type TargetCatalog,
   type TargetIndex,
+  type TargetSnapshot,
 } from './target-index.js';
 
 export type { FocusTargetInfo } from './focus-traversal.js';
@@ -96,7 +97,12 @@ function estimateFallbackScanWork(
   budget: number,
 ): number {
   let work = targetIndex.containerCount;
-  if (target.kind === 'container' || work >= budget) {
+  if (
+    target.kind === 'container' ||
+    work >= budget ||
+    target.storage !== 'snapshot' ||
+    targetIndex.storage !== 'snapshot'
+  ) {
     return work;
   }
   const fi = target.fragmentIndex;
@@ -118,12 +124,46 @@ function estimateFallbackScanWork(
   return work;
 }
 
-function readOptions(
-  controller: InteractionController,
-  camera: AccessibilityOptions['camera'],
+export interface PreparedAccessibilityOptions {
+  readonly label?: string;
+  readonly describeTarget?: (target: FocusTargetInfo) => string;
+  readonly formatAnnouncement?: (event: FocusAnnouncementEvent) => string;
+  readonly receiver?: object;
+}
+
+type RuntimeAccessibilityOptions = Omit<AccessibilityOptions, 'controller'> & {
+  readonly controller: BaseController;
+  readonly receiver?: object;
+};
+
+export function validateAccessibilityOptions(
   options: Omit<AccessibilityOptions, 'controller' | 'camera'>,
-) {
+): PreparedAccessibilityOptions {
+  check(
+    options !== null && typeof options === 'object' && !Array.isArray(options),
+    'Expected accessibility options',
+  );
   const { label, describeTarget, formatAnnouncement } = options;
+  check(
+    label === undefined || (typeof label === 'string' && label.trim().length > 0),
+    'Expected a nonempty accessibility label',
+  );
+  check(
+    (describeTarget === undefined || typeof describeTarget === 'function') &&
+      (formatAnnouncement === undefined || typeof formatAnnouncement === 'function'),
+    'Expected accessibility callbacks to be functions',
+  );
+  return {
+    ...(label !== undefined && { label: label.trim() }),
+    ...(describeTarget !== undefined && { describeTarget }),
+    ...(formatAnnouncement !== undefined && { formatAnnouncement }),
+    receiver: options,
+  };
+}
+
+function validateOptions(options: RuntimeAccessibilityOptions) {
+  const fields = validateAccessibilityOptions(options);
+  const { controller, camera, receiver } = options;
   check(
     Boolean(controller) &&
       typeof controller.getTarget === 'function' &&
@@ -140,16 +180,14 @@ function readOptions(
       Number.isFinite(camera.centerV),
     'Expected a valid focus camera',
   );
-  check(
-    label === undefined || (typeof label === 'string' && label.trim().length > 0),
-    'Expected a nonempty accessibility label',
-  );
-  check(
-    (describeTarget === undefined || typeof describeTarget === 'function') &&
-      (formatAnnouncement === undefined || typeof formatAnnouncement === 'function'),
-    'Expected accessibility callbacks to be functions',
-  );
-  return { label: label?.trim(), describeTarget, formatAnnouncement };
+  return {
+    controller,
+    camera,
+    label: fields.label,
+    describeTarget: fields.describeTarget,
+    formatAnnouncement: fields.formatAnnouncement,
+    receiver: receiver ?? options,
+  };
 }
 
 function defaultDescription(target: FocusTargetInfo): string {
@@ -300,17 +338,16 @@ export function attachAccessibility(
   surface: Surface,
   options: AccessibilityOptions,
 ): AccessibilityHandle {
-  check(isPlainObject(options), 'Expected accessibility options');
-  return attachControllerAccessibility(surface, options.controller, options.camera, options);
+  return attachRuntimeAccessibility(surface, options);
 }
 
-export function attachControllerAccessibility(
+export function attachRuntimeAccessibility(
   surface: Surface,
-  controller: InteractionController,
-  camera: AccessibilityOptions['camera'],
-  options: Omit<AccessibilityOptions, 'controller' | 'camera'> = {},
+  options: RuntimeAccessibilityOptions,
+  keys?: SurfaceKeys,
 ): AccessibilityHandle {
-  const { label, describeTarget, formatAnnouncement } = readOptions(controller, camera, options);
+  const { controller, camera, label, describeTarget, formatAnnouncement, receiver } =
+    validateOptions(options);
   check(
     surface !== null &&
       typeof surface === 'object' &&
@@ -330,7 +367,7 @@ export function attachControllerAccessibility(
 
   const hasCustomFormatter = describeTarget !== undefined || formatAnnouncement !== undefined;
   const displayName = (target: FocusTargetInfo): string => {
-    const name = describeTarget && Reflect.apply(describeTarget, options, [target]);
+    const name = describeTarget && Reflect.apply(describeTarget, receiver, [target]);
     return name?.trim() ? name : defaultDescription(target);
   };
   const hostLabel = surface.getAttribute('aria-label')?.trim();
@@ -373,7 +410,7 @@ export function attachControllerAccessibility(
   const borrowed: Array<readonly [string, string | null]> = [];
 
   let index = getControllerTargetIndex(controller);
-  let snapshot: TargetCatalog | undefined = index?.snapshot ?? controller.snapshot;
+  let snapshot: TargetSnapshot | null | undefined = index?.snapshot ?? controller.snapshot;
   let revision = 0;
   let targets = index?.view;
   let selection: readonly string[] = controller.selection;
@@ -444,6 +481,7 @@ export function attachControllerAccessibility(
       return live;
     }
     const source = controller.snapshot;
+    check(source !== null, 'Expected a snapshot for an external controller');
     if (fallbackIndex?.snapshot === source) {
       return fallbackIndex;
     }
@@ -456,7 +494,7 @@ export function attachControllerAccessibility(
 
   function ownsView(
     owner: TargetIndex | null,
-    source: TargetCatalog | undefined,
+    source: TargetSnapshot | null | undefined,
     shown: TargetIndex['view'],
   ): boolean {
     return (
@@ -514,7 +552,7 @@ export function attachControllerAccessibility(
       return null;
     }
     const targetIndex = targetIndexFor(currentIndex);
-    if (currentSnapshot === snapshot && currentView === undefined) {
+    if (currentSnapshot !== null && currentSnapshot === snapshot && currentView === undefined) {
       const totalTargets = targetIndex.slots.size;
       const remainingBudget =
         Math.max(LAZY_SCAN_ENTITY_LIMIT, totalTargets * LAZY_SCAN_BUILD_FACTOR) - fallbackScanWork;
@@ -576,7 +614,7 @@ export function attachControllerAccessibility(
       return '';
     }
     return formatAnnouncement
-      ? Reflect.apply(formatAnnouncement, options, [event])
+      ? Reflect.apply(formatAnnouncement, receiver, [event])
       : defaultAnnouncement(event, displayName);
   }
 
@@ -851,7 +889,9 @@ export function attachControllerAccessibility(
     if (!stillCurrent(nextFocus, nextSelection)) {
       // Keep the entire message until both formatters see the same state.
       // Sorting a controlled selection has no membership delta of its own.
-      pendingAnnouncement = { focus: announceFocus, selection: event, passes: passes + 1 };
+      if (!disposed) {
+        pendingAnnouncement = { focus: announceFocus, selection: event, passes: passes + 1 };
+      }
     } else if (messages.length > 0) {
       publishLive(messages.join(' '));
     }
@@ -871,7 +911,7 @@ export function attachControllerAccessibility(
     const owner = getControllerTargetIndex(controller);
     const shown = owner?.view;
     if (
-      !acceptsSurfaceKey(event, surface, view) ||
+      !acceptsSurfaceKey(event, surface, view, keys) ||
       !acceptsKeyboardInput(controller) ||
       shown === null
     ) {

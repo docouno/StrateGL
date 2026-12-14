@@ -26,11 +26,18 @@ import { sampleScene } from './scene-fixture.js';
 
 const worldPoint = Object.freeze({ u: 0.5, v: 0.5, z: 0 });
 
-function backgroundFor(snapshot: SceneSnapshot): PickResult {
-  return { kind: 'background', geometryRevision: snapshot.geometryRevision, worldPoint };
+type SnapshotPickResult = Extract<PickResult, { storage: 'snapshot' }>;
+
+function backgroundFor(snapshot: SceneSnapshot): SnapshotPickResult {
+  return {
+    storage: 'snapshot',
+    kind: 'background',
+    geometryRevision: snapshot.geometryRevision,
+    worldPoint,
+  };
 }
 
-function hitFor(controller: InteractionController, id: string): PickResult {
+function hitFor(controller: InteractionController, id: string): SnapshotPickResult {
   const target = controller.getTarget(id);
   if (target === null) {
     throw new Error(`Fixture is missing ${id}`);
@@ -38,6 +45,7 @@ function hitFor(controller: InteractionController, id: string): PickResult {
   const geometryRevision = controller.snapshot.geometryRevision;
   if (target.kind === 'container') {
     return {
+      storage: 'snapshot',
       kind: 'container',
       id,
       geometryRevision,
@@ -48,6 +56,7 @@ function hitFor(controller: InteractionController, id: string): PickResult {
   }
   if (target.kind === 'landmark') {
     return {
+      storage: 'snapshot',
       kind: 'landmark',
       id,
       geometryRevision,
@@ -61,6 +70,7 @@ function hitFor(controller: InteractionController, id: string): PickResult {
     };
   }
   return {
+    storage: 'snapshot',
     kind: 'node',
     id,
     geometryRevision,
@@ -537,6 +547,7 @@ it('services synchronous controlled commits before a background callback that th
   // 5. applyClickHit reads hit.worldPoint once before commit (immune to TOCTOU getters).
   let wpReads = 0;
   const singleReadHit: PickResult = {
+    storage: 'snapshot',
     kind: 'background',
     geometryRevision: snapshot.geometryRevision,
     get worldPoint() {
@@ -571,6 +582,7 @@ it('services synchronous controlled commits before a background callback that th
   let addressReads = 0;
   let faceReads = 0;
   const singleReadNodeHit: PickResult = {
+    storage: 'snapshot',
     kind: 'node',
     id: baseNodeHit.id,
     geometryRevision: baseNodeHit.geometryRevision,
@@ -901,12 +913,14 @@ it('merges roles in deterministic render order and exposes exact Float64 bounds 
     maxHeightZ: 0,
   };
   expect(highlights[1]).toMatchObject({
+    storage: 'snapshot',
     kind: 'node',
     id: 'a',
     roles: ['selected', 'hovered', 'focused'],
     bounds: expectedABounds,
   });
   expect(highlights[4]).toMatchObject({
+    storage: 'snapshot',
     kind: 'container',
     id: 'root',
     fragmentIndices: [0],
@@ -1147,6 +1161,8 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
   const root = hitFor(controller, 'root');
   const badHits: unknown[] = [
     null,
+    { ...a, storage: undefined },
+    { ...a, storage: 'pyramid' },
     { ...a, worldPoint: null },
     { ...a, address: null },
     { ...a, containerId: 'wrong' },
@@ -1156,12 +1172,17 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
     { ...b, landmarkKind: 'wrong' },
     { ...root, fragmentIndex: -1 },
     { ...root, fragmentId: 'wrong' },
-    { kind: 'background', geometryRevision: 0, worldPoint: { ...worldPoint, z: -1 } },
-    { kind: 'background', geometryRevision: 1, worldPoint },
+    {
+      storage: 'snapshot',
+      kind: 'background',
+      geometryRevision: 0,
+      worldPoint: { ...worldPoint, z: -1 },
+    },
+    { storage: 'snapshot', kind: 'background', geometryRevision: 1, worldPoint },
   ];
   for (const hit of badHits) {
-    expect(() => controller.applyHoverHit(hit as PickResult)).toThrow(RangeError);
-    expect(() => controller.applyClickHit(hit as PickResult)).toThrow(RangeError);
+    expect(() => controller.applyHoverHit(hit as SnapshotPickResult)).toThrow(RangeError);
+    expect(() => controller.applyClickHit(hit as SnapshotPickResult)).toThrow(RangeError);
   }
   const invalidScenes: SceneSnapshot[] = [
     { ...snapshot, fragments: [] },

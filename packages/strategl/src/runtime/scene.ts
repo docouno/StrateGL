@@ -3,11 +3,11 @@ import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute } from '../layout/attributes.js';
 import { createSnapshotEditor, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
-import { buildOverviewIndex } from '../layout/overview-index.js';
+import type { PyramidPart } from '../layout/pyramid.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { indexSnapshot, type SpatialIndex } from '../layout/spatial-index.js';
 import { drain } from '../layout/steps.js';
-import { buildSummaries, type SummaryPeak } from '../layout/summary.js';
+import { buildSummaries, type SummaryModel } from '../layout/summary.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
@@ -18,6 +18,7 @@ import {
   validateInstancePatches,
   type ChunkData,
 } from '../render/descriptors.js';
+import { MAX_VOLUME_EXTENT } from '../render/limits.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
 import { sortIndices } from '../viewport/frustum.js';
@@ -30,16 +31,19 @@ import {
   createGroundBuilder,
   groundBounds,
   groundRanges,
+  primaryGround,
 } from './ground.js';
 import {
-  assemblyRequest,
+  encode,
   groupRegionRows,
+  makePage,
   PORTS_PER_PAGE,
   prepareInstanceEdits,
   prepareInstances,
   prepareRows,
   publishInstanceEdits,
   SCENE_BOX,
+  volumeFor,
   type InstancePage,
   type ObjectEntry,
   type PlanRun,
@@ -47,7 +51,9 @@ import {
 } from './instances.js';
 import { createLodPages, type LodPages } from './lod-pages.js';
 import { orderedPlanChunks } from './plan-order.js';
+import { createPyramidView, type PyramidView } from './pyramid-view.js';
 import {
+  preparePyramidPages,
   prepareSummaryPages,
   summaryTemplates,
   type Overview,
@@ -93,8 +99,14 @@ interface ScenePatch {
   readonly changes: readonly SummaryPageChange[];
 }
 
+interface Resources {
+  install(backend: Pick<OwnedWebGL2Backend, 'installSceneChunk'>): void;
+  release(backend: RenderBackend): void;
+}
+
 export interface OverviewBinding {
   readonly kind: 'overview';
+  readonly storage: 'snapshot';
   readonly snapshot: undefined;
   readonly index: undefined;
   readonly world: CompiledWorldPack;
@@ -107,6 +119,7 @@ export interface OverviewBinding {
 
 export interface ProgressiveSceneBinding {
   readonly kind: 'graph';
+  readonly storage: 'snapshot';
   readonly snapshot: SceneSnapshot;
   readonly targets: ValidatedTargetData | undefined;
   readonly world: CompiledWorldPack;
@@ -118,18 +131,28 @@ export interface ProgressiveSceneBinding {
   release(backend: RenderBackend): void;
 }
 
-export interface ExplicitSceneBinding {
+export interface PyramidBinding extends Resources {
+  readonly kind: 'pyramid';
+  readonly storage: 'pyramid';
+  readonly snapshot: PyramidView;
+  readonly world: CompiledWorldPack;
+  readonly lod: LodPages;
+  readonly overview: Overview;
+  readonly bounds: Bounds;
+  readonly accents: ReadonlyMap<string, string>;
+}
+
+export interface ExplicitSceneBinding extends Resources {
   readonly kind: 'explicit';
+  readonly storage: 'snapshot';
   readonly snapshot: SceneSnapshot;
   readonly targets: ValidatedTargetData | undefined;
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
   readonly lod: LodPages | undefined;
-  readonly overview: Overview | undefined;
+  readonly overview: Overview<SummaryModel> | undefined;
   readonly bounds: Bounds | null;
   readonly accents: ReadonlyMap<string, string>;
-  install(backend: Pick<OwnedWebGL2Backend, 'installSceneChunk'>): void;
-  release(backend: RenderBackend): void;
   patch(
     backend: Pick<RenderBackend, 'patchInstances'>,
     id: string,
@@ -146,59 +169,63 @@ export interface ExplicitSceneBinding {
   ): number;
 }
 
-export type SceneBinding = OverviewBinding | ProgressiveSceneBinding | ExplicitSceneBinding;
+export type SceneBinding =
+  OverviewBinding | ProgressiveSceneBinding | ExplicitSceneBinding | PyramidBinding;
 
-type Registrations = Map<string, { chunk: ChunkData; overlay?: RenderOverlay }>;
+export type PreparedPackResources = {
+  readonly templates: Map<string, ReturnType<typeof prepareTemplate>>;
+  readonly atlas: ReturnType<typeof prepareAtlas>;
+};
 
-export function prepareScene(
-  snapshot: SceneSnapshot,
+const packResourceCache = /* @__PURE__ */ new WeakMap<
+  CompiledWorldPack,
+  { plain?: PreparedPackResources; summaries?: PreparedPackResources }
+>();
+let cachedUnitBox: ReturnType<typeof prepareTemplate> | undefined;
+let cachedSummaryTemplates: Map<string, ReturnType<typeof prepareTemplate>> | undefined;
+
+export function preparedPackResources(
   world: CompiledWorldPack,
-  namespace: string,
-  containerAccents?: ReadonlyMap<string, string>,
-  lod?: { readonly maxInstances: number },
-): ExplicitSceneBinding {
-  return drain(bindPlacedScene(snapshot, world, namespace, containerAccents, lod, new Map()));
-}
-
-interface DrawChunk {
-  ground: { id: string }[];
-  pages: InstancePage[];
-  portTops: Float64Array;
-  ordinals: Uint32Array | undefined;
-}
-
-/** Eager scene binding for explicit PlacedScene / SceneSnapshot inputs (supports attribute patching). */
-function* bindPlacedScene(
-  snapshot: SceneSnapshot,
-  world: CompiledWorldPack,
-  namespace: string,
-  containerAccents: ReadonlyMap<string, string> | undefined,
-  lod: { readonly maxInstances: number } | undefined,
-  registrations: Registrations,
-): Generator<void, ExplicitSceneBinding> {
-  const budget = lod?.maxInstances;
-  check(
-    lod === undefined || (typeof budget === 'number' && Number.isSafeInteger(budget) && budget > 0),
-    'Expected a positive safe integer for lod.maxInstances',
-  );
-  check(containerAccents !== null, 'Invalid container accents');
-  const accents = new Map<string, string>();
-  if (containerAccents !== undefined) {
-    for (const [id, color] of containerAccents) {
-      check(typeof color === 'string', 'Invalid container accent');
-      accents.set(id, color);
+  summaries: boolean,
+): PreparedPackResources {
+  let entry = packResourceCache.get(world);
+  if (!entry) {
+    entry = {};
+    packResourceCache.set(world, entry);
+  }
+  const cached = summaries ? entry.summaries : entry.plain;
+  if (cached) {
+    return cached;
+  }
+  const base = entry.plain;
+  const templates = base
+    ? new Map(base.templates)
+    : new Map(Array.from(world.templates, ([id, template]) => [id, prepareTemplate(template)]));
+  if (!base) {
+    cachedUnitBox ??= prepareTemplate(unitBoxTemplate());
+    templates.set(SCENE_BOX, cachedUnitBox);
+  }
+  if (summaries) {
+    cachedSummaryTemplates ??= new Map(
+      Array.from(summaryTemplates(), ([id, template]) => [id, prepareTemplate(template)]),
+    );
+    for (const [id, template] of cachedSummaryTemplates) {
+      templates.set(id, template);
     }
   }
-  const templates = new Map(
-    Array.from(world.templates, ([id, template]) => [id, prepareTemplate(template)]),
-  );
-  templates.set(SCENE_BOX, prepareTemplate(unitBoxTemplate()));
-  if (budget !== undefined) {
-    for (const [id, template] of summaryTemplates()) {
-      templates.set(id, prepareTemplate(template));
-    }
+  const atlas = base?.atlas ?? prepareAtlas(world.atlas);
+  const prepared: PreparedPackResources = { templates, atlas };
+  if (summaries) {
+    entry.summaries = prepared;
+  } else {
+    entry.plain = prepared;
   }
-  const atlas = prepareAtlas(world.atlas);
+  return prepared;
+}
+
+function prepareResources(world: CompiledWorldPack, summaries: boolean) {
+  const registrations = new Map<string, { chunk: ChunkData; overlay?: RenderOverlay }>();
+  const { templates, atlas } = preparedPackResources(world, summaries);
   function register(id: string, chunk: RenderChunk, overlay?: RenderOverlay): void {
     checkRevision(chunk.geometryRevision);
     const data = { source: chunk, bounds: validateChunk(chunk, templates, atlas) };
@@ -209,31 +236,161 @@ function* bindPlacedScene(
       registrations.set(id, { chunk: data });
     }
   }
+  const resources: Resources = {
+    install(backend) {
+      for (const [id, { chunk, overlay }] of registrations) {
+        backend.installSceneChunk(id, chunk, overlay);
+      }
+    },
+    release(backend: RenderBackend) {
+      for (const id of registrations.keys()) {
+        backend.setChunk(id, null);
+      }
+    },
+  };
+  return { resources, register, registrations, templates, atlas };
+}
 
-  function release(backend: RenderBackend): void {
-    for (const id of registrations.keys()) {
-      backend.setChunk(id, null);
+/** One bounded level. No scene packing, resident tree or per-slot ground mesh. */
+export function preparePyramidScene(
+  part: PyramidPart,
+  world: CompiledWorldPack,
+  namespace: string,
+  lod: { readonly maxInstances: number },
+): PyramidBinding {
+  const snapshot = createPyramidView(part, world);
+  const { model, geometryRevision } = snapshot;
+  const { register, resources } = prepareResources(world, true);
+  const pages = createLodPages(model, lod.maxInstances, register);
+  const style = world.fieldStyle({ mode: 'isometric' });
+  for (const [region, summary] of model.regions.entries()) {
+    if (summary.kind !== 'primary') {
+      continue;
+    }
+    const id = namespace + ':ground:' + region;
+    const field = primaryGround(summary.fragment, style.outline.widthCss);
+    register(id, field);
+    pages.addGroundPage(region, {
+      id,
+      bounds: { ...summary.bounds, maxHeightZ: 0 },
+      grid: undefined,
+      originU: field.originU,
+      originV: field.originV,
+      perimeter: field.polylines![0]!.segments,
+    });
+  }
+  const summary = preparePyramidPages(snapshot, world, namespace, register);
+  const root = model.regions[model.root]!;
+  // A terminal contains at most 256 exact records. Preserve source order
+  // for plan ties and physical traversal order for the isometric page.
+  if (root.rows.length) {
+    const material = world.atlas.materials[0]!.id;
+    const spanU = root.bounds.maxU - root.bounds.minU;
+    const spanV = root.bounds.maxV - root.bounds.minV;
+    if (spanU <= MAX_VOLUME_EXTENT && spanV <= MAX_VOLUME_EXTENT) {
+      const originU = root.bounds.minU;
+      const originV = root.bounds.minV;
+      const plan = makePage(namespace + ':plan', root.rows.length, material);
+      const coarse = makePage(namespace + ':coarse', root.rows.length, material);
+      let maxHeightZ = 0;
+      for (const [i, rank] of root.rows.entries()) {
+        const row = snapshot.objects[rank]!;
+        const u = row.u - originU;
+        const v = row.v - originV;
+        maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
+        encode(plan, rank, 'plan', u, v, 0, snapshot.recipes[rank]!);
+        encode(coarse, i, 'coarse', u, v, 0, snapshot.recipes[rank]!);
+      }
+      const bounds = { ...root.bounds, maxHeightZ };
+      for (const page of [plan, coarse]) {
+        register(page.id, {
+          originU,
+          originV,
+          geometryRevision,
+          volumes: [volumeFor(bounds, originU, originV, page, page === plan)],
+        });
+      }
+      pages.addTerminal(model.root, { bounds, plan: plan.id, coarse: coarse.id });
+    } else {
+      for (const [i, rank] of root.rows.entries()) {
+        const row = snapshot.objects[rank]!;
+        const originU = row.u;
+        const originV = row.v;
+        const bounds: Bounds = {
+          minU: originU,
+          minV: originV,
+          minZ: 0,
+          maxU: originU + row.spanU,
+          maxV: originV + row.spanV,
+          maxHeightZ: row.heightEnvelope,
+        };
+        const plan = makePage(namespace + ':plan:' + i, 1, material);
+        const coarse = makePage(namespace + ':coarse:' + i, 1, material);
+        encode(plan, 0, 'plan', 0, 0, 0, snapshot.recipes[rank]!);
+        encode(coarse, 0, 'coarse', 0, 0, 0, snapshot.recipes[rank]!);
+        for (const page of [plan, coarse]) {
+          register(page.id, {
+            originU,
+            originV,
+            geometryRevision,
+            volumes: [volumeFor(bounds, originU, originV, page, page === plan)],
+          });
+        }
+        pages.addTerminal(model.root, { bounds, plan: plan.id, coarse: coarse.id });
+      }
     }
   }
-  const prepareGround = createGroundBuilder(world);
-  function entity(rank: number) {
-    const nodes = snapshot.nodes.length;
-    return rank < nodes ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodes]!;
-  }
-  function resolvePeak(peak: SummaryPeak) {
-    const record = entity(peak.rank);
-    const request = assemblyRequest(
-      record,
-      peak.landmarkKind,
-      peak.spanU,
-      peak.spanV,
-      peak.heightEnvelope,
-      accents,
-    );
-    return resolveAssemblyRender(world, request);
-  }
+  return {
+    kind: 'pyramid',
+    storage: 'pyramid',
+    snapshot,
+    world,
+    // The highest submitted object bounds every summary block. Authored
+    // ports still participate in culling through the original region bounds.
+    bounds: { ...root.bounds, maxHeightZ: root.peak?.height ?? 0 },
+    accents: new Map(),
+    lod: pages.finish(summary),
+    overview: summary.overview,
+    ...resources,
+  };
+}
 
-  const indexed = yield* indexSnapshot(snapshot, true);
+export function checkLodBudget(budget: unknown): asserts budget is number {
+  check(
+    typeof budget === 'number' && Number.isSafeInteger(budget) && budget > 0,
+    'Expected a positive safe integer for lod.maxInstances',
+  );
+}
+
+interface DrawChunk {
+  ground: { id: string }[];
+  pages: InstancePage[];
+  portTops: Float64Array;
+  ordinals: Uint32Array | undefined;
+}
+
+export function prepareScene(
+  snapshot: SceneSnapshot,
+  world: CompiledWorldPack,
+  namespace: string,
+  containerAccents?: ReadonlyMap<string, string>,
+  lod?: { readonly maxInstances: number },
+): ExplicitSceneBinding {
+  // Host getters and iterators can patch or transfer the candidate snapshot.
+  // Finish reading them before validation and recipe resolution.
+  const budget = lod?.maxInstances;
+  if (lod !== undefined) {
+    checkLodBudget(budget);
+  }
+  check(containerAccents !== null, 'Invalid container accents');
+  const accents = new Map<string, string>();
+  if (containerAccents !== undefined) {
+    for (const [id, color] of containerAccents) {
+      check(typeof color === 'string', 'Invalid container accent');
+      accents.set(id, color);
+    }
+  }
+  const indexed = drain(indexSnapshot(snapshot, true));
   const index = indexed.index;
   const targets = indexed.targets ?? undefined;
   const handle = createSnapshotEditor(snapshot, targets);
@@ -245,15 +402,23 @@ function* bindPlacedScene(
     }
   }
   const objectsById = new Map<string, ObjectEntry>();
+  const { resources, register, registrations, templates, atlas } = prepareResources(
+    world,
+    budget !== undefined,
+  );
+  const prepareGround = createGroundBuilder(world);
+  const entity = (rank: number) => {
+    const nodes = snapshot.nodes.length;
+    return rank < nodes ? snapshot.nodes[rank]! : snapshot.landmarks[rank - nodes]!;
+  };
   const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents);
   const rows = budget !== undefined ? snapshot.chunks.map(resolveRows) : undefined;
-  const editable =
+  const model =
     rows &&
     buildSummaries(snapshot, ({ chunk, kind, row }) => {
       const first = kind === 'nodes' ? 0 : snapshot.chunks[chunk]!.nodes.entityIndex.length;
       return rows[chunk]![first + row]!.recipe.actualHeight;
     });
-  const model = editable;
   const conflicts = model ? undefined : orderedPlanChunks(snapshot, index);
   const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];
@@ -263,8 +428,7 @@ function* bindPlacedScene(
   for (const [chunkIndex, chunk] of snapshot.chunks.entries()) {
     const prefix = namespace + ':' + chunkIndex;
     const ground: DrawChunk['ground'] = [];
-    let fields = 0;
-    for (const { region, rows: groundRows } of groundRanges(chunk, model, undefined)) {
+    for (const { region, rows: groundRows } of groundRanges(chunk, model)) {
       const id = prefix + ':ground:' + region;
       const page = prepareGround({ snapshot, chunk, rows: groundRows });
       if (lodPages) {
@@ -272,7 +436,6 @@ function* bindPlacedScene(
         lodPages.addGround(
           region,
           id,
-          chunkIndex,
           chunk.origin,
           groundBounds(snapshot.origin, chunk, fragment),
           page,
@@ -281,39 +444,31 @@ function* bindPlacedScene(
         register(id, page);
         ground.push({ id });
       }
-      if (++fields % 64 === 0) {
-        yield;
-      }
     }
     const resolved = rows?.[chunkIndex] ?? resolveRows(chunk);
     const keys = conflicts?.get(chunkIndex);
     const ordinals = groupRegionRows(resolved, model?.regionByRank, keys);
-    const pages = yield* prepareInstances(
-      ordinals ? Array.from(ordinals, (i) => resolved[i]!) : resolved,
-      chunk,
-      world.atlas.materials[0]!.id,
-      prefix,
-      objectsById,
-      register,
-      model?.regionByRank,
-      ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
-      ordered,
+    const pages = drain(
+      prepareInstances(
+        ordinals ? Array.from(ordinals, (i) => resolved[i]!) : resolved,
+        chunk,
+        world.atlas.materials[0]!.id,
+        prefix,
+        objectsById,
+        register,
+        model?.regionByRank,
+        ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
+        ordered,
+      ),
     );
     const portTops = new Float64Array(
       chunk.nodes.entityIndex.length + chunk.landmarks.entityIndex.length,
     );
-    let ports = 0;
     for (const page of pages) {
       const { decor, first, end } = page;
       const parts = typeof decor === 'string' ? 1 : decor.length;
       for (let i = 0; i < parts; i++) {
         const offset = i * PORTS_PER_PAGE;
-        const count = Math.min(PORTS_PER_PAGE, page.portCount - offset);
-        if (ports + count >= PORTS_PER_PAGE) {
-          yield;
-          ports = 0;
-        }
-        ports += count;
         register(
           typeof decor === 'string' ? decor : decor[i]!,
           {
@@ -329,7 +484,6 @@ function* bindPlacedScene(
     if (!lodPages) {
       draw.push({ ground, pages, portTops, ordinals });
     }
-    yield;
   }
   ordered.sort((a, b) => a.order - b.order);
   ordered.forEach((page, i) => {
@@ -337,18 +491,11 @@ function* bindPlacedScene(
   });
   const summary =
     model &&
-    (yield* prepareSummaryPages(
-      model,
-      world,
-      buildOverviewIndex(model.regions, snapshot.geometryRevision),
-      namespace,
-      resolvePeak,
-      register,
-      editable?.preparePatch.bind(editable),
-    ));
+    prepareSummaryPages(model, world, snapshot.geometryRevision, namespace, objectsById, register);
 
   return {
     kind: 'explicit',
+    storage: 'snapshot',
     snapshot,
     targets,
     world,
@@ -357,12 +504,7 @@ function* bindPlacedScene(
     overview: summary?.overview,
     bounds,
     accents,
-    install(backend) {
-      for (const [id, { chunk, overlay }] of registrations) {
-        backend.installSceneChunk(id, chunk, overlay);
-      }
-    },
-    release,
+    ...resources,
     patch(
       backend: Pick<RenderBackend, 'patchInstances'>,
       id: string,

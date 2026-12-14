@@ -2,6 +2,7 @@ import { check } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { RADIX_SORT_THRESHOLD } from '../layout/packed-tree.js';
 import { F64_HI_WORD, F64_LO_WORD } from '../layout/round-bounds.js';
+import { assertPyramidAttached, type SceneData } from '../runtime/pyramid-view.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { InteractionTarget } from './controller.js';
 import {
@@ -81,7 +82,7 @@ function isFragmentBefore(index: TargetIndex, sibling: number, target: Interacti
 }
 
 function makeEntityInfo(
-  snapshot: TargetCatalog,
+  snapshot: SceneData | TargetCatalog,
   isNode: boolean,
   recordIndex: number,
   fragmentIndex: number,
@@ -126,6 +127,10 @@ function assertContainerAttached(
   fragIndex: number,
   parentFragIndex: number,
 ): void {
+  if (index.storage === 'pyramid') {
+    assertPyramidAttached(index.snapshot);
+    return;
+  }
   if (index.fragmentEntityCounts[fragIndex]! > 0) {
     assertChunkAttached(index, index.fragmentMinChunk[fragIndex]!);
   }
@@ -152,9 +157,7 @@ function containerDepth(index: TargetIndex, parentId: string | null): number {
     level++;
     check(level <= index.containerCount, 'Cyclic container parent chain');
     cursor =
-      slot !== undefined && slot < index.containerCount
-        ? logicalParentId(index.snapshot, slot)
-        : null;
+      slot !== undefined && slot < index.containerCount ? logicalParentId(index, slot) : null;
   }
   return level;
 }
@@ -178,6 +181,7 @@ function presentedInfo(
   for (let ancestor = parent; ancestor >= 0; ancestor = view.parent(ancestor)) {
     level++;
   }
+  let lastChunk = -1;
   for (let i = 0; i < view.slots.length; i++) {
     const sibling = view.slots[i]!;
     const owner = view.parent(sibling);
@@ -199,9 +203,12 @@ function presentedInfo(
       posInSet++;
     } else {
       const rank = sibling - containerCount;
-      const ci = index.entityChunks[rank]!;
-      assertChunkAttached(index, ci);
-      const chunk = snapshot.chunks[ci]!;
+      const chunkIndex = index.entityChunks[rank]!;
+      if (chunkIndex !== lastChunk) {
+        assertChunkAttached(index, chunkIndex);
+        lastChunk = chunkIndex;
+      }
+      const chunk = snapshot.chunks[chunkIndex]!;
       const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
       const row = index.entityRows[rank]!;
       const v = chunk.origin[1]! + columns.v[row]!;
@@ -261,6 +268,7 @@ export function focusTargetInfo(
   if (index.view) {
     return presentedInfo(index, index.view, target, selected);
   }
+  check(index.storage === 'snapshot' && target.storage === 'snapshot', 'Expected a full scene');
   const { snapshot } = index;
 
   if (target.kind === 'container') {
@@ -273,7 +281,7 @@ export function focusTargetInfo(
     let childContainers = 0;
 
     for (let ci = 0; ci < index.containerCount; ci++) {
-      const parent = logicalParentId(snapshot, ci);
+      const parent = logicalParentId(index, ci);
       if (parent === target.id) {
         childContainers++;
       }
@@ -333,14 +341,14 @@ export function focusTargetInfo(
 
   let childContainers = 0;
   for (let i = 0; i < index.containerCount; i++) {
-    if (logicalParentId(snapshot, i) === target.containerId) {
+    if (logicalParentId(index, i) === target.containerId) {
       childContainers++;
     }
   }
   const containerSlot = index.slots.get(target.containerId);
   const containerParentId =
     containerSlot !== undefined && containerSlot < index.containerCount
-      ? logicalParentId(snapshot, containerSlot)
+      ? logicalParentId(index, containerSlot)
       : null;
 
   const level = containerDepth(index, containerParentId) + 1;
@@ -557,7 +565,7 @@ interface FocusSlots {
 }
 
 function focusSlots(index: TargetIndex): FocusSlots {
-  const { snapshot, view } = index;
+  const { view } = index;
   if (view === undefined) {
     // The full scene already numbers containers first.
     assertAttached(index);
@@ -567,7 +575,7 @@ function focusSlots(index: TargetIndex): FocusSlots {
       resident: (slot) => slot,
       local: (slot) => slot,
       parent(slot) {
-        const id = logicalParentId(snapshot, slot);
+        const id = logicalParentId(index, slot);
         return id === null ? -1 : index.slots.get(id)!;
       },
     };
@@ -931,7 +939,7 @@ function createFocusTraversal(
     }
     const resident = slots.resident(slot);
     if (slot < containerCount) {
-      const parentId = logicalParentId(snapshot, resident);
+      const parentId = logicalParentId(index, resident);
       assertContainerAttached(
         index,
         index.primaryFragments[resident]!,

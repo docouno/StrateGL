@@ -1,7 +1,6 @@
 import { expect } from 'vitest';
 import type { PlacedScene } from '../src/layout.js';
 import type { SummaryModel } from '../src/layout/summary.js';
-import { drain } from '../src/layout/steps.js';
 import type { RenderChunk } from '../src/render/backend.js';
 import {
   prepareAtlas,
@@ -25,18 +24,16 @@ templates.set(SCENE_BOX, prepareTemplate(unitBoxTemplate()));
 
 export function blockPages(model: SummaryModel) {
   const chunks = new Map<string, RenderChunk>();
-  const blocks = drain(
-    prepareBlocks(
-      model.regions,
-      world.atlas.materials[0]!.id,
-      0,
-      'test',
-      (id, chunk) => {
-        validateChunk(chunk, templates, atlas);
-        chunks.set(id, chunk);
-      },
-      true,
-    ),
+  const blocks = prepareBlocks(
+    model.regions,
+    world.atlas.materials[0]!.id,
+    0,
+    'test',
+    (id, chunk) => {
+      validateChunk(chunk, templates, atlas);
+      chunks.set(id, chunk);
+    },
+    true,
   );
 
   const { pages } = blocks;
@@ -101,9 +98,7 @@ export function blockPages(model: SummaryModel) {
 export function checkFlatBlocks(scene: PlacedScene, model: SummaryModel) {
   const { scan, patch, chunks, pages } = blockPages(model);
   const tiles = pages[model.root]!.length;
-  expect(tiles).toBe(1596);
-  // A plan and at most two isometric variants per tile across *all* levels.
-  expect(chunks.size).toBeLessThanOrEqual(3 * tiles);
+  expect(tiles).toBeLessThanOrEqual(4);
   const bytes = Array.from(chunks.values()).reduce(
     (size, chunk) =>
       size +
@@ -113,39 +108,43 @@ export function checkFlatBlocks(scene: PlacedScene, model: SummaryModel) {
       ),
     0,
   );
-  // Both projections and all part levels fit in less space than a single
-  // uncompressed pass with six Float64 and four Float32 words per object.
-  expect(bytes).toBeLessThan(scene.nodes.length * (6 * 8 + 4 * 4));
+  // Even including the dynamic slots for re-election, all levels should cost
+  // less than one uncompressed pass per projection.
+  expect(bytes).toBeLessThan(2 * scene.nodes.length * (6 * 8 + 4 * 4));
   const width = scene.fragments[0]!.spanU;
   const occupied = new Uint8Array(width * scene.fragments[0]!.spanV);
   for (const { u, v } of scene.placements) {
     occupied[v * width + u] = 1;
   }
   function verify(mode: ViewMode, peak: number) {
+    const { u, v } = scene.placements[peak]!;
     const expected = occupied.slice();
-    if (mode === 'isometric') {
-      const { u, v } = scene.placements[peak]!;
-      expected[v * width + u] = 0;
-    }
-    const result = scan(model.root, mode, (u, v, w, h) => {
-      const i = v * width + u;
-      if (w !== 1 || h !== 1 || expected[i] !== 1) {
-        throw new Error('Unexpected support at ' + [u, v].join(','));
+    expected[v * width + u] = 0;
+    const result = scan(model.root, mode, (x, y, w, h) => {
+      for (let j = y; j < y + h; j++) {
+        for (let i = x; i < x + w; i++) {
+          const index = j * width + i;
+          if ((i === u && j === v) || expected[index] === 2) {
+            throw new Error('Overlapping support at ' + [i, j].join(','));
+          }
+          expected[index] = 2;
+        }
       }
-      expected[i] = 0;
     });
     expect(expected.includes(1)).toBe(false);
-    expect(result).toEqual(
-      mode === 'plan'
-        ? { instances: 25_000, triangles: 200_000, calls: tiles }
-        : { instances: 25_002, triangles: 99_999 * 12, calls: tiles + 1 },
-    );
+    expect(result.instances).toBeLessThanOrEqual(16 * 16 + 3);
+    expect(result.triangles).toBe(result.instances * (mode === 'plan' ? 2 : 12));
+    expect(result.calls).toBe(tiles);
   }
   verify('plan', 0);
   verify('isometric', 0);
-  // Move the winner between shared pages, then restore both heights.
-  expect(patch('n50000', 1).length).toBeLessThan(12);
-  expect(patch('n0', 0.5).length).toBeLessThan(12);
+  // Only the changed cells and old/new peak paths may rewrite a page.
+  const path = new Set<number>();
+  for (let part = model.regionByRank[50000]!; part >= 0; part = model.regions[part]!.parent) {
+    path.add(part);
+  }
+  expect(patch('n50000', 1).length).toBeLessThanOrEqual(4 * path.size);
+  expect(patch('n0', 0.5).length).toBeLessThanOrEqual(4 * path.size);
   verify('isometric', 50_000);
   verify('plan', 50_000);
   patch('n0', Math.fround(0.995) * 4);

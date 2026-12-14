@@ -1,4 +1,5 @@
 import type { Footprint, Scalar } from '../layout/model.js';
+import type { PackedAttributes } from '../layout/snapshot.js';
 import type { VolumeTemplate } from '../render/backend.js';
 import { fitsVolumeExtent } from '../render/limits.js';
 import type { ViewMode } from '../viewport/geometry.js';
@@ -28,6 +29,7 @@ import type {
   AssemblyRequest,
   AssemblyRole,
   AssemblyScale,
+  AssemblySelection,
   AssemblySilhouette,
   AssemblySpecimen,
   AssemblyTint,
@@ -144,6 +146,25 @@ const renderResolvers = new WeakMap<
   }
 >();
 
+/** Both projections use the same physical height and stage for summary statistics. */
+export function placementRequest(
+  landmarkKind: string | undefined,
+  footprint: Footprint,
+  heightEnvelope: number,
+  attributes: PackedAttributes,
+  accent?: string,
+): AssemblyRequest & { readonly source: AssemblySelection } {
+  return {
+    source:
+      landmarkKind === undefined
+        ? { type: 'node', footprint, heightEnvelope }
+        : { type: 'landmark', kind: landmarkKind, footprint, heightEnvelope },
+    view: { mode: 'isometric' },
+    attributes,
+    ...(accent === undefined ? {} : { appearance: { accent } }),
+  };
+}
+
 export function resolveAssemblyRender(
   world: CompiledWorldPack,
   request: AssemblyRequest,
@@ -193,6 +214,13 @@ export function paletteFieldStyle(
   return renderResolvers.get(world)!.fieldStyle(mode, theme, monochrome, pitch);
 }
 
+export function readAssemblyResolver(world: CompiledWorldPack): CompiledWorldPack['resolve'] {
+  const resolve: unknown =
+    world !== null && typeof world === 'object' ? Reflect.get(world, 'resolve') : undefined;
+  check(typeof resolve === 'function', 'Expected a compiled WorldPack');
+  return resolve as CompiledWorldPack['resolve'];
+}
+
 /** Internal zero-alloc silhouette resolver lookup for packs compiled by compileWorldPack(). */
 export function getFastSilhouetteResolver(
   world: CompiledWorldPack,
@@ -238,7 +266,8 @@ function checkedEnvelope(value: unknown, context: string): number {
 
 /** Compile the shared render resources and resolve instances independently of a backend. */
 export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
-  const pack = checkObject(rawPack, 'WorldPack');
+  const snapshot = snapshotWorldPack(rawPack);
+  const pack = checkObject(snapshot, 'WorldPack');
   const id = addId(new Set(), own(pack, 'id'), 'WorldPack');
   const label = `pack "${id}"`;
   const appearance = compileAppearance(pack, id);
@@ -494,7 +523,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     fallback: toHeightRule(fallback),
     landmarks: landmarkHeightRules,
   });
-  compiledWorldPacks.set(compiled, snapshotWorldPack(rawPack));
+  compiledWorldPacks.set(compiled, snapshot);
   fastSilhouettes.set(compiled, resolveSilhouette);
   renderResolvers.set(compiled, {
     outline(request) {

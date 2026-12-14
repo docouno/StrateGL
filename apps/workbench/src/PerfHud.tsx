@@ -5,6 +5,8 @@ import './hud.css';
 
 const label: Record<Activity, string> = {
   pending: 'STARTING',
+  loading: 'LOADING MAP',
+  unavailable: 'MAP UNAVAILABLE',
   ready: 'STARTING',
   disposed: 'STOPPED',
   lost: 'CONTEXT LOST',

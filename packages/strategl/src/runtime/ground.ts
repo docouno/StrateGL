@@ -2,7 +2,7 @@ import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
 import type { Point } from '../layout/model.js';
-import type { SummaryHierarchy } from '../layout/summary.js';
+import type { SummaryTree } from '../layout/summary.js';
 import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
@@ -140,6 +140,40 @@ export function groundBounds(origin: Point, chunk: Chunk, fragment: PackedFragme
   return { ...groundRects(origin, chunk, fragment).clip, minZ: 0, maxHeightZ: 0 };
 }
 
+// A grid axis spans at most (2^32 - 1) chunks of 16 units. Both the low
+// 16 bits and the remaining multiple of 2^16 fit exactly in Float32.
+function fieldInset(span: number): number {
+  return Math.fround(span) === span ? 0 : span % 65_536;
+}
+
+/** Split at the anchor so each local endpoint is either zero or one exact
+ * span. Only the outer four edges belong to the perimeter. */
+export function primaryGround(fragment: PackedFragment, width: number): RenderChunk {
+  const { u, v, spanU, spanV } = fragment;
+  const lowU = fieldInset(spanU);
+  const lowV = fieldInset(spanV);
+  const originU = u + lowU;
+  const originV = v + lowV;
+  const rectangles: number[] = [];
+  for (const y of lowV ? [-lowV, 0] : [0]) {
+    for (const x of lowU ? [-lowU, 0] : [0]) {
+      rectangles.push(x, y, x < 0 ? lowU : spanU - lowU, y < 0 ? lowV : spanV - lowV);
+    }
+  }
+  const rect = { minU: u, minV: v, maxU: u + spanU, maxV: v + spanV };
+  const perimeter: number[] = [];
+  appendPerimeter(perimeter, new Float64Array([originU, originV]), rect, rect);
+  return {
+    originU,
+    originV,
+    geometryRevision: 0,
+    ground: [{ rectangles: new Float32Array(rectangles), color: 'field' }],
+    polylines: [
+      { segments: new Float64Array(perimeter), color: 'outline', width, widthUnit: 'css' },
+    ],
+  };
+}
+
 export function appendFragmentPerimeter(
   out: number[],
   origin: Point,
@@ -256,8 +290,8 @@ function sameRows(a: Float32Array | Float64Array, b: ArrayLike<number>): boolean
 /** Region fields remain visible while their descendants switch with the detail pages. */
 export function* groundRanges(
   chunk: Chunk,
-  model: SummaryHierarchy | undefined,
-  graphRoot: number | undefined,
+  model: SummaryTree | undefined,
+  graphRoot?: number,
 ): Generator<{ region: number; rows: number[] | undefined }> {
   if (!model) {
     yield { region: -1, rows: undefined };

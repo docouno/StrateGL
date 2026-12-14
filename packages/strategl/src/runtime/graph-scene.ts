@@ -1,7 +1,7 @@
 import { check } from '../guards.js';
 import { FULL } from '../layout/detail.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
-import type { SummaryHierarchy, SummaryPeak } from '../layout/summary.js';
+import type { SummaryPeak, SummaryTree } from '../layout/summary.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { GraphDelivery } from '../progressive/produce.js';
 import type { WaitForStep } from '../progressive/steps.js';
@@ -9,8 +9,6 @@ import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backen
 import {
   checkRevision,
   INSTANCE_STRIDE,
-  prepareAtlas,
-  prepareTemplate,
   SEGMENT_STRIDE,
   validateChunk,
   type ChunkData,
@@ -18,8 +16,7 @@ import {
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
-import { resolveAssemblyRender } from '../world/compile.js';
-import { unitBoxTemplate } from '../world/geometry.js';
+import { placementRequest, resolveAssemblyRender } from '../world/compile.js';
 import type { CompiledWorldPack } from '../world/types.js';
 import {
   createDecorationBuilder,
@@ -28,11 +25,9 @@ import {
   type GroundSource,
 } from './ground.js';
 import {
-  assemblyRequest,
   encode,
   makePage,
   PORTS_PER_PAGE,
-  SCENE_BOX,
   VOLUME_ROWS_PER_BATCH,
   volumeFor,
   type AssemblyRender,
@@ -45,10 +40,15 @@ import {
   type LazyGraphPages,
   type LazyGroundPrice,
 } from './lod-pages.js';
-import type { OverviewBinding, ProgressiveSceneBinding, SceneBinding } from './scene.js';
+import {
+  preparedPackResources,
+  type OverviewBinding,
+  type ProgressiveSceneBinding,
+  type SceneBinding,
+} from './scene.js';
 import { OPEN_PITCH } from './selector.js';
 import { GRAPH_ROOT_PAGE_SIZE } from './summary-blocks.js';
-import { createLazySummaryPages, summaryTemplates } from './summary-pages.js';
+import { createLazySummaryPages } from './summary-pages.js';
 import { intersects } from './visibility.js';
 
 const OVERLAY_SEGMENTS_PER_BATCH = 8_192;
@@ -115,14 +115,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       accents.set(id, color);
     }
   }
-  const templates = new Map(
-    Array.from(world.templates, ([id, template]) => [id, prepareTemplate(template)]),
-  );
-  templates.set(SCENE_BOX, prepareTemplate(unitBoxTemplate()));
-  for (const [id, template] of summaryTemplates()) {
-    templates.set(id, prepareTemplate(template));
-  }
-  const atlas = prepareAtlas(world.atlas);
+  const { templates, atlas } = preparedPackResources(world, true);
   const staged: Registrations = new Map();
   const installedIds = new Set<string>();
 
@@ -230,7 +223,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     return true;
   }
 
-  const model: SummaryHierarchy =
+  const model: SummaryTree =
     delivery.phase === 'overview'
       ? {
           regions: [delivery.root],
@@ -257,19 +250,18 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         : peak.rank < completeSnapshot!.nodes.length
           ? completeSnapshot!.nodes[peak.rank]!
           : completeSnapshot!.landmarks[peak.rank - completeSnapshot!.nodes.length]!;
-    const request = assemblyRequest(
-      record,
+    const request = placementRequest(
       peak.landmarkKind,
-      peak.spanU,
-      peak.spanV,
+      [peak.spanU, peak.spanV],
       peak.heightEnvelope,
-      accents,
+      record.attributes,
+      accents.get(record.containerId),
     );
     return resolveAssemblyRender(world, request);
   }
 
   const overviewIndex = delivery.overviewIndex;
-  const revision = overviewIndex.geometryRevision;
+  const revision = 0;
   const lazySummary = createLazySummaryPages(
     model,
     world,
@@ -372,12 +364,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       pendingGuides.set(gridId, groundSource);
     }
     const polylines = page.polylines!;
-    lodBuilder.ground[part]!.push({
+    lodBuilder.addGroundPage(part, {
       id,
       bounds: chunk.bounds,
       grid: gridId,
-      chunk: tileIndex,
-      origin: chunk.origin,
+      originU: chunk.origin[0]!,
+      originV: chunk.origin[1]!,
       perimeter: polylines[0]?.segments,
     });
     emit(id, page);
@@ -524,8 +516,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           bounds: { minU, minV, minZ: 0, maxU, maxV, maxHeightZ: maxBoundZ },
           plan: prefix + ':plan:' + start,
           coarse: prefix + ':coarse:' + start,
-          full: prefix + ':full:' + start,
-          decor,
+          full: { volume: prefix + ':full:' + start, decor },
         };
         outPages.push(page);
         specs.push({
@@ -573,13 +564,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
             const cols = chunk[kind];
             const entityIdx = cols.entityIndex[row]!;
             const record = snap[kind][entityIdx]!;
-            const request = assemblyRequest(
-              record,
+            const request = placementRequest(
               isNode ? undefined : snap.landmarks[entityIdx]!.kind,
-              cols.spanU[row]!,
-              cols.spanV[row]!,
+              [cols.spanU[row]!, cols.spanV[row]!],
               cols.heightEnvelope[row]!,
-              accents,
+              record.attributes,
+              accents.get(record.containerId),
             );
             const recipe = resolveAssemblyRender(world, request);
             rows += recipe.height === 0 ? 1 : recipe.boxes.length;
@@ -595,7 +585,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
             spec.decorCount = count * 4;
           } else {
             const chunk = snap.chunks[spec.chunkIndex]!;
-            const { decor } = spec.page;
+            const { decor } = spec.page.full!;
             const parts = typeof decor === 'string' ? 1 : decor.length;
             let segments = 0;
             for (let i = 0; i < parts; i++) {
@@ -658,13 +648,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           const cols = chunk[kind];
           const entityIdx = cols.entityIndex[row]!;
           const record = snap[kind][entityIdx]!;
-          const request = assemblyRequest(
-            record,
+          const request = placementRequest(
             isNode ? undefined : snap.landmarks[entityIdx]!.kind,
-            cols.spanU[row]!,
-            cols.spanV[row]!,
+            [cols.spanU[row]!, cols.spanV[row]!],
             cols.heightEnvelope[row]!,
-            accents,
+            record.attributes,
+            accents.get(record.containerId),
           );
           const recipe = resolveAssemblyRender(world, request);
           const capacity = rep === 'full' ? (recipe.height === 0 ? 1 : recipe.boxes.length) : 1;
@@ -680,7 +669,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         if (rep === 'full') {
           spec.fullVolumeCount = totalRows;
         }
-        const id = spec.page[rep];
+        const id = rep === 'full' ? spec.page.full!.volume : spec.page[rep];
         const page = makePage(id, totalRows, fallbackMaterial);
         let offset = 0;
         for (let i = 0; i < count; i++) {
@@ -697,7 +686,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         });
       }
       if (needDecor) {
-        const { decor } = spec.page;
+        const { decor } = spec.page.full!;
         const parts = typeof decor === 'string' ? 1 : decor.length;
         for (let i = 0; i < parts; i++) {
           const portOffset = i * PORTS_PER_PAGE;
@@ -747,7 +736,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     if (gridId) {
       pendingGuides.set(gridId, groundSource);
     }
-    lodBuilder.addGround(model.root, id, rootTileIndex, chunk.origin, chunk.bounds, page, gridId);
+    lodBuilder.addGround(model.root, id, chunk.origin, chunk.bounds, page, gridId);
     if (++rootTileIndex % 16 === 0) {
       yield;
     }
@@ -800,6 +789,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     delivery.phase === 'overview'
       ? {
           kind: 'overview',
+          storage: 'snapshot',
           snapshot: undefined,
           index: undefined,
           world,
@@ -811,6 +801,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         }
       : {
           kind: 'graph',
+          storage: 'snapshot',
           snapshot: delivery.snapshot,
           targets: validated,
           world,

@@ -444,7 +444,6 @@ export function runTransport(
   try {
     version = copyVersion(request.version);
     layout = captureLayout(request.layout);
-    rawInput = request.input;
   } catch (error) {
     fail(error);
     return;
@@ -471,6 +470,15 @@ export function runTransport(
   }
   if (worker && !signal.aborted) {
     announce('worker');
+  }
+  if (signal.aborted) {
+    return;
+  }
+  try {
+    rawInput = request.input;
+  } catch (error) {
+    fail(error);
+    return;
   }
   if (signal.aborted) {
     return;

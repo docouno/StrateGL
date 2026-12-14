@@ -15,11 +15,12 @@ import { buildSpatialIndexFromPacked, type SpatialIndex } from '../layout/spatia
 import {
   prepareGraphSummaries,
   type SummaryCell,
-  type SummaryHierarchy,
   type SummaryPeak,
   type SummaryRegion,
+  type SummaryTree,
 } from '../layout/summary.js';
-import { cellStats, createGrid, support } from '../layout/summary-grid.js';
+import { cutFarRuns } from '../layout/summary-far.js';
+import { cellStats, createGrid, gridFor, RUN_STRIDE, support } from '../layout/summary-grid.js';
 import type { SlotGroup } from '../layout/weighted-order.js';
 import { compareEncodedId, decodeContainerPorts, type GraphColumns } from '../worker/input.js';
 import { coverageChecksum } from './checksum.js';
@@ -40,7 +41,7 @@ export interface CompleteDelivery {
   readonly snapshot: SceneSnapshot;
   readonly index: SpatialIndex;
   readonly overviewIndex: OverviewIndex;
-  readonly model: SummaryHierarchy;
+  readonly model: SummaryTree;
 }
 
 export type GraphDelivery = OverviewDelivery | CompleteDelivery;
@@ -55,6 +56,349 @@ export interface ColumnarComplete extends CompleteDelivery {
 }
 
 export type ColumnarDelivery = ColumnarOverview | ColumnarComplete;
+
+interface OverviewFarBucket extends Box {
+  occupiedArea: number;
+  maxHeightZ: number;
+  maxHeight: number;
+  count: number;
+  heightSum: number;
+  intersections: number;
+  intersectionSum: number;
+  minU: number;
+  minV: number;
+  maxU: number;
+  maxV: number;
+  restCount: number;
+  restHeightSum: number;
+  restIntersections: number;
+  restIntersectionSum: number;
+  restMinU: number;
+  restMinV: number;
+  restMaxU: number;
+  restMaxV: number;
+  hasPeak: boolean;
+  readonly members: number[];
+}
+
+function* prepareFarOverviewCells(
+  columns: GraphColumns,
+  plan: LayoutPlanCore,
+  fragment: PackedFragment,
+  step: number,
+  extent: number,
+  peakFragmentIndex: number,
+): Generator<
+  void,
+  {
+    cells: SummaryCell[];
+    members: Uint32Array<ArrayBuffer>;
+    peak: SummaryPeak | null;
+    occupiedArea: number;
+    heightSum: number;
+    extent: number;
+    checksumValue: number;
+  }
+> {
+  const { heights, envelopes, peakRank, owners } = columns;
+  const { u, v, spanU, spanV } = fragment;
+  const count = heights.length;
+  const cols = Math.ceil(spanU / step);
+  const rows = Math.ceil(spanV / step);
+  const buckets = new Array<OverviewFarBucket | undefined>(cols * rows);
+  const rootOwnerIndex = plan.fragmentOwners[0]!;
+  let peak: SummaryPeak | null = null;
+  let occupiedArea = 0;
+
+  function bucketAt(x: number, y: number): OverviewFarBucket {
+    const key = y * cols + x;
+    let bucket = buckets[key];
+    if (!bucket) {
+      bucket = {
+        u: u + x * step,
+        v: v + y * step,
+        spanU: Math.min(step, spanU - x * step),
+        spanV: Math.min(step, spanV - y * step),
+        occupiedArea: 0,
+        maxHeightZ: 0,
+        maxHeight: 0,
+        count: 0,
+        heightSum: 0,
+        intersections: 0,
+        intersectionSum: 0,
+        minU: Infinity,
+        minV: Infinity,
+        maxU: -Infinity,
+        maxV: -Infinity,
+        restCount: 0,
+        restHeightSum: 0,
+        restIntersections: 0,
+        restIntersectionSum: 0,
+        restMinU: Infinity,
+        restMinV: Infinity,
+        restMaxU: -Infinity,
+        restMaxV: -Infinity,
+        hasPeak: false,
+        members: [],
+      };
+      buckets[key] = bucket;
+    }
+    return bucket;
+  }
+
+  for (let gi = 0; gi < plan.groups.length; gi++) {
+    if (gi && !(gi & 1023)) {
+      yield;
+    }
+    const group = plan.groups[gi]!;
+    const slotCount = group.slots.length >>> 1;
+    const firstRank = group.members[0]!;
+    if (owners[firstRank] === rootOwnerIndex) {
+      extent = Math.max(extent, SLOT_PITCH);
+    }
+    if (group.spanU === 1 && group.spanV === 1 && slotCount > 1) {
+      // Every multi-slot 1x1 group sits strictly inside one far cell and excludes peakRank.
+      const s0u = group.slots[0]!;
+      const s0v = group.slots[1]!;
+      const b = bucketAt(Math.floor((s0u - u) / step), Math.floor((s0v - v) / step));
+      const bEndU = b.u + b.spanU;
+      const bEndV = b.v + b.spanV;
+      let gMinU = s0u;
+      let gMinV = s0v;
+      let gMaxU = s0u + 1;
+      let gMaxV = s0v + 1;
+      for (let i = 1; i < slotCount; i++) {
+        const su = group.slots[2 * i]!;
+        const sv = group.slots[2 * i + 1]!;
+        check(
+          su >= b.u && su < bEndU && sv >= b.v && sv < bEndV,
+          'Unresolved slots cross an overview cell',
+        );
+        if (su < gMinU) {
+          gMinU = su;
+        }
+        if (sv < gMinV) {
+          gMinV = sv;
+        }
+        if (su + 1 > gMaxU) {
+          gMaxU = su + 1;
+        }
+        if (sv + 1 > gMaxV) {
+          gMaxV = sv + 1;
+        }
+      }
+      let hSum = 0;
+      let maxH = b.maxHeight;
+      let maxZ = b.maxHeightZ;
+      for (let m = 0; m < slotCount; m++) {
+        const rank = group.members[m]!;
+        check(rank !== peakRank, 'Unresolved graph peak');
+        const h = heights[rank]!;
+        const env = Math.fround(envelopes[rank]!);
+        hSum += h;
+        if (h > maxH) {
+          maxH = h;
+        }
+        if (env > maxZ) {
+          maxZ = env;
+        }
+        b.members.push(rank);
+      }
+      b.occupiedArea += slotCount;
+      occupiedArea += slotCount;
+      b.maxHeight = maxH;
+      b.maxHeightZ = maxZ;
+      b.count += slotCount;
+      b.heightSum += hSum;
+      b.intersections += slotCount;
+      b.intersectionSum += hSum;
+      b.restCount += slotCount;
+      b.restHeightSum += hSum;
+      b.restIntersections += slotCount;
+      b.restIntersectionSum += hSum;
+      if (gMinU < b.minU) {
+        b.minU = gMinU;
+      }
+      if (gMinV < b.minV) {
+        b.minV = gMinV;
+      }
+      if (gMaxU > b.maxU) {
+        b.maxU = gMaxU;
+      }
+      if (gMaxV > b.maxV) {
+        b.maxV = gMaxV;
+      }
+      if (gMinU < b.restMinU) {
+        b.restMinU = gMinU;
+      }
+      if (gMinV < b.restMinV) {
+        b.restMinV = gMinV;
+      }
+      if (gMaxU > b.restMaxU) {
+        b.restMaxU = gMaxU;
+      }
+      if (gMaxV > b.restMaxV) {
+        b.restMaxV = gMaxV;
+      }
+      continue;
+    }
+
+    // Singleton group (site, single unit, or resolved peak).
+    check(slotCount === 1, 'Expected singleton overview group');
+    const su = group.slots[0]!;
+    const sv = group.slots[1]!;
+    const w = group.spanU;
+    const h = group.spanV;
+    const endU = su + w;
+    const endV = sv + h;
+    const rank = firstRank;
+    const height = heights[rank]!;
+    const env = Math.fround(envelopes[rank]!);
+    const isPeak = rank === peakRank;
+    occupiedArea += w * h;
+    if (isPeak) {
+      const owner = plan.fragments[peakFragmentIndex]!;
+      peak = {
+        id: '',
+        address: null,
+        containerId: owner.logicalContainerId,
+        fragmentIndex: peakFragmentIndex,
+        fragmentId: owner.fragmentId,
+        rank: peakRank,
+        u: su,
+        v: sv,
+        spanU: w,
+        spanV: h,
+        heightEnvelope: env,
+        height,
+      };
+    }
+    const cx = su + w / 2;
+    const cy = sv + h / 2;
+    for (let y = Math.floor((sv - v) / step); y * step < endV - v; y++) {
+      for (let x = Math.floor((su - u) / step); x * step < endU - u; x++) {
+        const b = bucketAt(x, y);
+        const ow = Math.min(endU, b.u + b.spanU) - Math.max(su, b.u);
+        const oh = Math.min(endV, b.v + b.spanV) - Math.max(sv, b.v);
+        b.occupiedArea += ow * oh;
+        if (env > b.maxHeightZ) {
+          b.maxHeightZ = env;
+        }
+        const center = cx >= b.u && cx < b.u + b.spanU && cy >= b.v && cy < b.v + b.spanV;
+        if (center) {
+          b.count++;
+          b.heightSum += height;
+          if (height > b.maxHeight) {
+            b.maxHeight = height;
+          }
+          b.members.push(rank);
+        }
+        b.intersections++;
+        b.intersectionSum += height;
+        if (su < b.minU) {
+          b.minU = su;
+        }
+        if (sv < b.minV) {
+          b.minV = sv;
+        }
+        if (endU > b.maxU) {
+          b.maxU = endU;
+        }
+        if (endV > b.maxV) {
+          b.maxV = endV;
+        }
+        if (isPeak) {
+          b.hasPeak = true;
+        } else {
+          if (center) {
+            b.restCount++;
+            b.restHeightSum += height;
+          }
+          b.restIntersections++;
+          b.restIntersectionSum += height;
+          if (su < b.restMinU) {
+            b.restMinU = su;
+          }
+          if (sv < b.restMinV) {
+            b.restMinV = sv;
+          }
+          if (endU > b.restMaxU) {
+            b.restMaxU = endU;
+          }
+          if (endV > b.restMaxV) {
+            b.restMaxV = endV;
+          }
+        }
+      }
+    }
+  }
+
+  const members = new Uint32Array(count);
+  const checksum = coverageChecksum(members, spanU, spanV, extent);
+  const cells: SummaryCell[] = [];
+  let at = 0;
+  let heightSum = 0;
+  for (let i = 0; i < buckets.length; i++) {
+    const b = buckets[i];
+    if (!b) {
+      continue;
+    }
+    const cellStart = at;
+    for (let m = 0; m < b.members.length; m++) {
+      members[at++] = b.members[m]!;
+    }
+    const residualCount = b.hasPeak ? b.restCount : b.count;
+    const residualHeightSum = b.hasPeak ? b.restHeightSum : b.heightSum;
+    const residualIntersections = b.hasPeak ? b.restIntersections : b.intersections;
+    const residualIntersectionSum = b.hasPeak ? b.restIntersectionSum : b.intersectionSum;
+    const residualBox = b.hasPeak
+      ? { minU: b.restMinU, minV: b.restMinV, maxU: b.restMaxU, maxV: b.restMaxV }
+      : { minU: b.minU, minV: b.minV, maxU: b.maxU, maxV: b.maxV };
+    const runs = cutFarRuns(fragment, b, residualBox, b.hasPeak ? peak : null);
+    for (let r = 0; r < runs.length; r += RUN_STRIDE) {
+      checksum.slot(runs[r]!, runs[r + 1]!, runs[r + 2]!, runs[r + 3]!);
+    }
+    checksum.cell(cellStart, b.count, residualIntersections);
+    const votes = residualCount || residualIntersections;
+    const sum = residualCount ? residualHeightSum : residualIntersectionSum;
+    cells.push({
+      far: true,
+      u: b.u - u,
+      v: b.v - v,
+      spanU: b.spanU,
+      spanV: b.spanV,
+      bounds: {
+        minU: b.u,
+        minV: b.v,
+        minZ: 0,
+        maxU: b.u + b.spanU,
+        maxV: b.v + b.spanV,
+        maxHeightZ: b.maxHeightZ,
+      },
+      occupiedArea: b.occupiedArea,
+      density: b.occupiedArea / (b.spanU * b.spanV),
+      count: b.count,
+      heightSum: b.heightSum,
+      meanHeight: b.count ? b.heightSum / b.count : 0,
+      maxHeight: b.maxHeight,
+      runs,
+      blockCount: residualIntersections,
+      blockHeight: votes ? sum / votes : 0,
+      peakOffset: -1,
+    });
+    heightSum += b.heightSum;
+  }
+  check(at === count && !!peak === !!count, 'Incomplete graph overview');
+  return {
+    cells,
+    members,
+    peak,
+    occupiedArea,
+    heightSum,
+    extent,
+    checksumValue: checksum.value(),
+  };
+}
 
 function* prepareOverviewFromColumns(
   columns: GraphColumns,
@@ -75,9 +419,6 @@ function* prepareOverviewFromColumns(
   };
   const rootPorts = containerPorts?.[plan.fragmentOwners[0]!] ?? primary.ports ?? [];
   const fragment: PackedFragment = { ...primary, ports: rootPorts, bounds };
-  const grid = createGrid<SlotGroup>(fragment);
-  let peak: SummaryPeak | null = null;
-  let occupiedArea = 0;
   let extent = 0;
   const peakOwnerId = peakRank < 0 ? undefined : containers[owners[peakRank]!]!;
   let peakFragmentIndex = 0;
@@ -93,6 +434,52 @@ function* prepareOverviewFromColumns(
       peakFragmentIndex = i;
     }
   }
+
+  const rootGrid = gridFor(fragment, bounds, count, false);
+  if (rootGrid.far && count > 0) {
+    const far = yield* prepareFarOverviewCells(
+      columns,
+      plan,
+      fragment,
+      rootGrid.step,
+      extent,
+      peakFragmentIndex,
+    );
+    const root: SummaryRegion = {
+      id,
+      kind: 'primary',
+      fragmentIndex: 0,
+      fragment,
+      bounds,
+      level: 0,
+      tileU: 0,
+      tileV: 0,
+      extent: far.extent,
+      parent: -1,
+      end: 1,
+      children: [],
+      rows: [],
+      count,
+      occupiedArea: far.occupiedArea,
+      density: far.occupiedArea / (spanU * spanV),
+      peak: far.peak,
+      heightSum: far.heightSum,
+      meanHeight: count ? far.heightSum / count : 0,
+      cells: far.cells,
+    };
+    return {
+      phase: 'overview',
+      root,
+      peak: null,
+      members: far.members,
+      coverageChecksum: far.checksumValue,
+      overviewIndex: yield* buildOverviewIndexSteps([root]),
+    };
+  }
+
+  const grid = createGrid<SlotGroup>(fragment);
+  let peak: SummaryPeak | null = null;
+  let occupiedArea = 0;
   const slotBox: Box = { u: 0, v: 0, spanU: 1, spanV: 1 };
   const rootOwnerIndex = plan.fragmentOwners[0]!;
   for (let gi = 0; gi < plan.groups.length; gi++) {
@@ -270,7 +657,7 @@ function* prepareOverviewFromColumns(
     peak: null,
     members,
     coverageChecksum: checksum.value(),
-    overviewIndex: yield* buildOverviewIndexSteps([root], 0),
+    overviewIndex: yield* buildOverviewIndexSteps([root]),
   };
 }
 
@@ -328,7 +715,7 @@ export function* produceGraphFromColumns(
     snapshot: packed.snapshot,
     index,
     model,
-    overviewIndex: yield* buildOverviewIndexSteps(model.regions, 0),
+    overviewIndex: yield* buildOverviewIndexSteps(model.regions),
     fragmentOwners: plan.fragmentOwners,
   };
   yield complete;

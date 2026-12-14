@@ -84,12 +84,12 @@ it.each([
       }
     }
     const detail = binding.lod.detail.flat();
-    const total = detail.reduce((sum, page) => sum + installed.get(page.full)!, 0);
+    const total = detail.reduce((sum, page) => sum + installed.get(page.full!.volume)!, 0);
     expect(total).toBe(nodes * boxes);
     for (const page of detail) {
       const count = installed.get(page.plan)!;
       expect(installed.get(page.coarse)).toBe(count);
-      expect(installed.get(page.full)).toBe(count * boxes);
+      expect(installed.get(page.full!.volume)).toBe(count * boxes);
     }
   },
 );

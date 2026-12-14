@@ -6,9 +6,11 @@ import type {
 import {
   idAtSlot,
   targetFor,
-  type TargetCatalog,
   type TargetIndex,
+  type TargetSnapshot,
 } from '../interaction/target-index.js';
+import type { RowAddress } from '../layout/handle.js';
+import { isPyramidView } from './pyramid-view.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { ViewMode } from '../viewport/geometry.js';
@@ -42,8 +44,8 @@ type LodLayer = 'mandatory' | 'hover' | 'debug';
 type LodView = Pick<RegionView, 'targets' | 'detailAt'>;
 
 export interface GroundContour {
-  readonly chunk: number;
-  readonly origin: Float64Array;
+  readonly originU: number;
+  readonly originV: number;
   readonly perimeter: Float64Array | undefined;
 }
 
@@ -76,7 +78,7 @@ interface Piece {
 interface Entry {
   target: HighlightTarget;
   readonly contours: Piece[];
-  ground?: Map<number, ResourceId>;
+  ground?: Map<GroundContour, ResourceId>;
   readonly decorations: Piece[];
   debugRows: number | undefined;
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
@@ -139,7 +141,7 @@ function dominantRole(target: HighlightTarget): HighlightRole {
 
 export function createHighlights(
   backend: Pick<RenderBackend, 'setChunk' | 'setOverlay'>,
-  snapshot: TargetCatalog,
+  snapshot: TargetSnapshot,
   world: CompiledWorldPack,
   namespace: string,
   initialDebug: DebugFlags,
@@ -154,10 +156,13 @@ export function createHighlights(
   const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
   const chunkPages = new Map<number, Map<string, Map<string, Page>>>();
   const dirty = new Set<Page>();
-  const fragmentRows = lod ? undefined : snapshot.fragments.map(() => [] as GroundPiece[]);
-  if (fragmentRows) {
-    for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-      const fragments = snapshot.chunks[ci]!.ground.fragmentIndex;
+  const pyramid = isPyramidView(snapshot) ? snapshot : undefined;
+  const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
+  const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
+  const fragmentRows = direct?.fragments.map(() => [] as GroundPiece[]);
+  if (direct && fragmentRows) {
+    for (let ci = 0; ci < direct.chunks.length; ci++) {
+      const fragments = direct.chunks[ci]!.ground.fragmentIndex;
       for (let row = 0; row < fragments.length; row++) {
         fragmentRows[fragments[row]!]!.push({ chunk: ci, row });
       }
@@ -169,9 +174,9 @@ export function createHighlights(
       piece.segments = [];
       appendFragmentPerimeter(
         piece.segments,
-        snapshot.origin,
-        snapshot.chunks[piece.chunk]!,
-        snapshot.fragments[fragmentIndex]!,
+        direct!.origin,
+        direct!.chunks[piece.chunk]!,
+        direct!.fragments[fragmentIndex]!,
       );
     }
     return piece.segments;
@@ -273,12 +278,26 @@ export function createHighlights(
     dirty.clear();
   }
 
-  function placement(target: Exclude<HighlightTarget | InteractionTarget, { kind: 'container' }>) {
+  type HighlightObject = Exclude<HighlightTarget | InteractionTarget, { kind: 'container' }>;
+
+  function localRow(target: HighlightObject): RowAddress | null {
+    if (target.storage === 'snapshot') {
+      return target.address;
+    }
+    return {
+      chunk: pyramid!.ranks.get(target.id)!,
+      kind: target.kind === 'node' ? 'nodes' : 'landmarks',
+      row: 0,
+    };
+  }
+
+  function placement(target: HighlightObject) {
     // A promoted object has its own local overlay page, anchored at its
     // physical corner. It never needs a row or a chunk from the final scene.
-    const { bounds, address } = target;
+    const { bounds } = target;
+    const address = localRow(target);
     const kind = target.kind === 'node' ? 'nodes' : 'landmarks';
-    const owner = address && snapshot.chunks[address.chunk]!;
+    const owner = address ? snapshot.chunks[address.chunk]! : null;
     const columns = owner?.[kind];
     const row = address?.row ?? 0;
     const entity = snapshot[kind][columns ? columns.entityIndex[row]! : 0]!;
@@ -351,7 +370,7 @@ export function createHighlights(
       entry.contours.push(write(chunk, kind, row, 'plan', role, segments, origin));
     }
     for (const detail of ['full', 'coarse'] as const) {
-      if (requested && requested !== detail) {
+      if ((pyramid && detail === 'full') || (requested && requested !== detail)) {
         continue;
       }
       const { stage, height, flat, silhouette } = resolveIso(object, detail);
@@ -406,6 +425,16 @@ export function createHighlights(
     }
   }
 
+  function releaseGround(entry: Entry): void {
+    if (!entry.ground) {
+      return;
+    }
+    for (const id of entry.ground.values()) {
+      backend.setChunk(id, null);
+    }
+    entry.ground.clear();
+  }
+
   function upsert(target: HighlightTarget): Entry {
     let entry = entries.get(target.id);
     if (entry && dominantRole(entry.target) === dominantRole(target)) {
@@ -415,7 +444,7 @@ export function createHighlights(
     if (entry) {
       remove(entry.contours);
       entry.isoShapes.clear();
-      entry.ground?.clear();
+      releaseGround(entry);
       entry.target = target;
     } else {
       entry = {
@@ -434,8 +463,11 @@ export function createHighlights(
     }
     const role = dominantRole(target);
     if (target.kind === 'container') {
+      if (target.storage !== 'snapshot' || !fragmentRows) {
+        return entry;
+      }
       for (const fragmentIndex of target.fragmentIndices) {
-        for (const piece of fragmentRows![fragmentIndex]!) {
+        for (const piece of fragmentRows[fragmentIndex]!) {
           const segments = perimeter(piece, fragmentIndex);
           if (segments.length > 0) {
             entry.contours.push(
@@ -467,6 +499,7 @@ export function createHighlights(
     forgetEstimate(id);
     const entry = entries.get(id);
     if (entry) {
+      releaseGround(entry);
       remove(entry.contours);
       remove(entry.decorations);
       entries.delete(id);
@@ -528,9 +561,10 @@ export function createHighlights(
       if (layer === 'debug') {
         return offset;
       }
-      // A grid container has one primary. Share its clipped field segments
-      // and upload a contour only when its chunk first enters the view.
-      const fragment = target.fragmentIndices[0]!;
+      // Ground pages have their own anchors, even in a package that has
+      // no object rows. Retain the contour by the resident page identity.
+      const fragment =
+        target.storage === 'snapshot' ? target.fragmentIndices[0]! : primary!.get(target.id)!;
       const visible = visibleGround(fragment);
       if (layer === 'hover') {
         for (const { perimeter } of visible) {
@@ -540,25 +574,21 @@ export function createHighlights(
           }
         }
       }
-      const pages = (entry.ground ??= new Map<number, ResourceId>());
-      for (const { chunk, origin, perimeter } of visible) {
+      const pages = (entry.ground ??= new Map<GroundContour, ResourceId>());
+      for (const piece of visible) {
+        const { originU, originV, perimeter } = piece;
         if (!perimeter) {
           continue;
         }
-        let id = pages.get(chunk);
+        let id = pages.get(piece);
         if (id === undefined) {
-          const piece = write(
-            chunk,
-            'ground',
-            fragment,
-            'container',
-            dominantRole(target),
-            perimeter,
-            origin,
-          );
-          entry.contours.push(piece);
-          id = piece.page.id;
-          pages.set(chunk, id);
+          id = namespace + nextPageId++;
+          backend.setChunk(id, { originU, originV, geometryRevision: 0 });
+          backend.setOverlay(id, {
+            revision: 1,
+            polylines: [{ ...stroke(field, dominantRole(target)), segments: perimeter }],
+          });
+          pages.set(piece, id);
         }
         out[offset++] = id;
       }
@@ -573,6 +603,8 @@ export function createHighlights(
     } else {
       if (mode === 'plan') {
         variant = 'plan';
+      } else if (target.storage === 'pyramid') {
+        variant = view.detailAt(pyramid!.ranks.get(target.id)!)!;
       } else if (target.address) {
         const { chunk, kind, row } = target.address;
         const rank =

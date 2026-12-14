@@ -9,25 +9,41 @@ import {
   validatePackedTree,
   type PackedTree,
 } from './packed-tree.js';
-import type { Bounds, PackedFragment } from './snapshot.js';
+import type { PyramidObject } from './pyramid.js';
+import type { Bounds } from './snapshot.js';
 import { drain } from './steps.js';
 import type { SummaryShape } from './summary.js';
 
 /** One immutable buffer per overview. Peaks and block heights can change in place. */
 export interface OverviewIndex extends PackedTree {
-  readonly geometryRevision: number;
   readonly dimensions: 3;
   readonly boxes: Float64Array<ArrayBuffer>;
   readonly indices: Uint32Array<ArrayBuffer>;
   readonly levels: Uint32Array<ArrayBuffer>;
-  /** Pairs [region + 1, cell + 1]. Zero region denotes [0, ground index], zero cell a peak. */
+  /** [region + 1, row]. Row 0 is the peak and ground, then cells, then exact objects. */
   readonly refs: Uint32Array<ArrayBuffer>;
 }
 
-/** Count or visit in reference order. Empty cells also consume the traversal budget. */
+type Region = Pick<SummaryShape, 'bounds' | 'cells'>;
+
+export function overviewLeafCount(
+  regions: readonly Region[],
+  objects: readonly PyramidObject[],
+): number {
+  let total = objects.length + regions.length;
+  for (const { cells } of regions) {
+    for (const cell of cells) {
+      if (cell.far || cell.count > 0) {
+        total++;
+      }
+    }
+  }
+  return total;
+}
+
 function* visitLeaves(
-  regions: readonly SummaryShape[],
-  ground: readonly PackedFragment[],
+  regions: readonly Region[],
+  objects: readonly PyramidObject[],
   visit?: (leaf: number, region: number, row: number, bounds: Bounds) => void,
 ): Generator<void, number> {
   let leaf = 0;
@@ -44,57 +60,58 @@ function* visitLeaves(
         yield;
       }
       const cell = cells[j]!;
-      if (cell.count > 0) {
+      if (cell.far || cell.count > 0) {
         visit?.(leaf, i + 1, j + 1, cell.bounds);
         leaf++;
       }
     }
   }
   if (!visit) {
-    return leaf + ground.length;
+    return leaf + objects.length;
   }
-  for (let i = 0; i < ground.length; i++) {
+  for (let i = 0; i < objects.length; i++) {
     if (!(++scanned % INDEX_BATCH)) {
       yield;
     }
-    visit(leaf++, 0, i, ground[i]!.bounds);
+    const { u, v, spanU, spanV, heightEnvelope } = objects[i]!;
+    visit(leaf++, 1, regions[0]!.cells.length + 1 + i, {
+      minU: u,
+      minV: v,
+      minZ: 0,
+      maxU: u + spanU,
+      maxV: v + spanV,
+      maxHeightZ: heightEnvelope,
+    });
   }
   return leaf;
 }
 
-export function buildOverviewIndex(
-  regions: readonly SummaryShape[],
-  geometryRevision: number,
-  ground: readonly PackedFragment[] = [],
-): OverviewIndex {
-  return drain(buildOverviewIndexSteps(regions, geometryRevision, ground));
+export function overviewByteLength(count: number): number {
+  return treeNodeCount(count) * 52 + treeLevelCount(count) * 4 + count * 8;
 }
 
-/** In a mounted scene each primary's peak entry also encloses its ground. */
-export function* buildOverviewIndexSteps(
-  regions: readonly SummaryShape[],
-  geometryRevision: number,
-  ground: readonly PackedFragment[] = [],
-): Generator<void, OverviewIndex> {
-  const count = yield* visitLeaves(regions, ground);
+export function overviewViews(buffer: ArrayBuffer, offset: number, count: number): OverviewIndex {
   const nodes = treeNodeCount(count);
   const levels = treeLevelCount(count);
   check(nodes <= 0xffffffff, 'Too many overview entries');
-  const buffer = new ArrayBuffer(nodes * 48 + (nodes + levels + count * 2) * 4);
-  const boxes = new Float64Array(buffer, 0, nodes * 6);
-  const indices = new Uint32Array(buffer, boxes.byteLength, nodes);
+  const boxes = new Float64Array(buffer, offset, nodes * 6);
+  const indices = new Uint32Array(buffer, offset + boxes.byteLength, nodes);
   const levelEnds = new Uint32Array(buffer, indices.byteOffset + indices.byteLength, levels);
-  const refs = new Uint32Array(buffer, levelEnds.byteOffset + levelEnds.byteLength);
-  const index: OverviewIndex = {
-    geometryRevision,
-    dimensions: 3,
-    boxes,
-    indices,
-    levels: levelEnds,
-    refs,
-  };
-  const leaves = new Float64Array(count * 6);
-  yield* visitLeaves(regions, ground, (i, region, row, bounds) => {
+  const refs = new Uint32Array(buffer, levelEnds.byteOffset + levelEnds.byteLength, count * 2);
+  return { dimensions: 3, boxes, indices, levels: levelEnds, refs };
+}
+
+const noScratch = /* @__PURE__ */ new Uint32Array(0);
+
+export function* fillOverviewIndexSteps(
+  index: OverviewIndex,
+  regions: readonly Region[],
+  objects: readonly PyramidObject[],
+): Generator<void> {
+  const { refs } = index;
+  const count = refs.length / 2;
+  const leaves = count <= SPATIAL_NODE_SIZE ? index.boxes : new Float64Array(count * 6);
+  yield* visitLeaves(regions, objects, (i, region, row, bounds) => {
     refs[i * 2] = region;
     refs[i * 2 + 1] = row;
     leaves[i * 6] = bounds.minU;
@@ -111,11 +128,36 @@ export function* buildOverviewIndexSteps(
     0,
     count,
     leaves,
-    new Uint32Array(count),
-    new Uint32Array(radix ? count : 0),
-    new Uint32Array(radix ? 256 : 0),
+    count <= SPATIAL_NODE_SIZE ? noScratch : new Uint32Array(count),
+    radix ? new Uint32Array(count) : noScratch,
+    radix ? new Uint32Array(256) : noScratch,
   );
+}
+
+export function fillOverviewIndex(
+  index: OverviewIndex,
+  regions: readonly Region[],
+  objects: readonly PyramidObject[],
+): void {
+  drain(fillOverviewIndexSteps(index, regions, objects));
+}
+
+/** In a mounted scene each primary's peak entry also encloses its ground. */
+export function* buildOverviewIndexSteps(
+  regions: readonly Region[],
+  objects: readonly PyramidObject[] = [],
+): Generator<void, OverviewIndex> {
+  const count = yield* visitLeaves(regions, objects);
+  const index = overviewViews(new ArrayBuffer(overviewByteLength(count)), 0, count);
+  yield* fillOverviewIndexSteps(index, regions, objects);
   return index;
+}
+
+export function buildOverviewIndex(
+  regions: readonly Region[],
+  objects: readonly PyramidObject[] = [],
+): OverviewIndex {
+  return drain(buildOverviewIndexSteps(regions, objects));
 }
 
 /** Inclusive part range per internal node of a resident overview. Spatial
@@ -148,30 +190,20 @@ export function buildPartRanges({ indices, levels, refs }: OverviewIndex): Uint3
   return ranges;
 }
 
-export function validateOverviewIndex(
-  index: OverviewIndex,
-  regions: readonly SummaryShape[],
-  geometryRevision: number,
-  ground: readonly PackedFragment[] = [],
-): void {
-  drain(validateOverviewIndexSteps(index, regions, geometryRevision, ground));
-}
-
 /** Validate the received permutation and its correspondence to these records without repacking. */
 export function* validateOverviewIndexSteps(
   index: OverviewIndex,
-  regions: readonly SummaryShape[],
-  geometryRevision: number,
-  ground: readonly PackedFragment[] = [],
-): Generator<void, void> {
+  regions: readonly Region[],
+  objects: readonly PyramidObject[] = [],
+  section?: { readonly offset: number; readonly byteLength: number },
+): Generator<void> {
   const { boxes, indices, levels, refs } = index;
-  const count = yield* visitLeaves(regions, ground);
+  const count = yield* visitLeaves(regions, objects);
   const nodes = treeNodeCount(count);
   const levelCount = treeLevelCount(count);
   check(
     // Both picking and frustum traversal use this property to select the chunk tree.
     !('chunkCount' in index) &&
-      index.geometryRevision === geometryRevision &&
       index.dimensions === 3 &&
       isTypedArrayWithLength(boxes, 'Float64Array', nodes * 6) &&
       isTypedArrayWithLength(indices, 'Uint32Array', nodes) &&
@@ -181,11 +213,12 @@ export function* validateOverviewIndexSteps(
       boxes.buffer === indices.buffer &&
       boxes.buffer === levels.buffer &&
       boxes.buffer === refs.buffer &&
-      boxes.byteOffset === 0 &&
-      indices.byteOffset === boxes.byteLength &&
+      boxes.byteOffset === (section?.offset ?? 0) &&
+      indices.byteOffset === boxes.byteOffset + boxes.byteLength &&
       levels.byteOffset === indices.byteOffset + indices.byteLength &&
       refs.byteOffset === levels.byteOffset + levels.byteLength &&
-      refs.byteOffset + refs.byteLength === boxes.buffer.byteLength,
+      refs.byteOffset + refs.byteLength ===
+        (section ? section.offset + section.byteLength : boxes.buffer.byteLength),
     'Invalid overview index sections',
   );
   yield* validatePackedTree(index, count, 0, nodes, 0, levelCount);
@@ -196,7 +229,7 @@ export function* validateOverviewIndexSteps(
     }
     position[indices[i]!] = i;
   }
-  yield* visitLeaves(regions, ground, (i, region, row, bounds) => {
+  yield* visitLeaves(regions, objects, (i, region, row, bounds) => {
     const offset = position[i]! * 6;
     check(
       refs[i * 2] === region &&
@@ -210,4 +243,13 @@ export function* validateOverviewIndexSteps(
       'Overview index does not match the supplied geometry',
     );
   });
+}
+
+export function validateOverviewIndex(
+  index: OverviewIndex,
+  regions: readonly Region[],
+  objects: readonly PyramidObject[] = [],
+  section?: { readonly offset: number; readonly byteLength: number },
+): void {
+  drain(validateOverviewIndexSteps(index, regions, objects, section));
 }

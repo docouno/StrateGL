@@ -1,4 +1,4 @@
-import { SLOT_PITCH } from '../layout/shelves.js';
+import type { Point } from '../layout/model.js';
 import type { Bounds } from '../layout/snapshot.js';
 import {
   RUN_STRIDE,
@@ -6,8 +6,10 @@ import {
   type SummaryChange,
   type SummaryRegion,
 } from '../layout/summary.js';
-import { SUMMARY_TILE_SIZE } from '../layout/summary-tree.js';
+import { FAR_GRID_SIDE } from '../layout/summary-grid.js';
+import { SLOT_PITCH, SUMMARY_TILE_SIZE } from '../layout/summary-partition.js';
 import type { RenderChunk, VolumeTemplate } from '../render/backend.js';
+import { MAX_VOLUME_EXTENT } from '../render/limits.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { boxTemplate } from '../world/geometry.js';
 import { diffPage, makePage, volumeFor, type InstanceEdit, type Page } from './instances.js';
@@ -50,6 +52,7 @@ export interface BlockPage {
 }
 
 interface Tile extends BlockPage {
+  readonly anchor: Point;
   readonly batches: Readonly<Record<ViewMode, readonly Batch[]>>;
 }
 
@@ -58,55 +61,67 @@ function runSize(runs: Float64Array, i: number): number {
 }
 
 // A page groups neighboring cells. Heights and colors are still per cell.
-// Only the run containing the promoted object can need extra singleton slots.
 function encodeBlocks(
   id: string,
   cells: readonly SummaryCell[],
+  anchor: Point,
   material: string,
   mode: ViewMode,
-  peak: 'none' | 'fixed' | 'editable',
+  promotable: boolean,
+  mutable: boolean,
 ): Batch[] {
   const plan = mode === 'plan';
-  // Plan keeps a base under the peak unless it is alone in its cell.
-  function omitted(cell: SummaryCell): number {
-    return peak !== 'none' && (!plan || !cell.blockCount) ? cell.peakOffset : -1;
-  }
   const counts = new Uint32Array(MAX_COPIES + 1);
   let largest = 1;
-  for (const cell of cells) {
-    const { runs } = cell;
-    let offset = peak === 'fixed' ? omitted(cell) : -1;
+  let farSlots = 0;
+  for (const { runs, far, blockCount, peakOffset } of cells) {
+    if (!mutable && promotable && blockCount === 0) {
+      continue;
+    }
+    if (far && mutable) {
+      farSlots++;
+      continue;
+    }
+    let row = 0;
     for (let i = 0; i < runs.length; i += RUN_STRIDE) {
       const size = runSize(runs, i);
       for (let n = runs[i + 5]!; n > 0; n -= size) {
         const copies = Math.min(n, size);
-        if (offset >= 0 && offset < copies) {
+        if (!mutable && promotable && !plan && row <= peakOffset && peakOffset < row + copies) {
           counts[1] = counts[1]! + copies - 1;
         } else {
           counts[copies] = counts[copies]! + 1;
-          largest = Math.max(largest, copies);
         }
-        offset -= copies;
+        row += copies;
+        largest = Math.max(largest, copies);
       }
     }
   }
-  if (!plan && peak === 'editable') {
+  if (farSlots) {
+    // Only one rectangular winner can cut holes. Within one cell it adds
+    // at most three pieces. A single row/column adds one per cell plus two
+    // end pieces. Across multiple rows and columns only the four corners
+    // can split. A patch never changes the capacity or the culling bounds.
+    counts[1] = counts[1]! + farSlots + Math.min(3 * farSlots, FAR_GRID_SIDE + 2);
+  } else if (mutable && !plan && promotable) {
     counts[1] = counts[1]! + largest - 1;
   }
   const batches: Batch[] = [];
   for (let copies = 1; copies <= MAX_COPIES; copies++) {
     if (counts[copies]) {
-      batches[copies] = { copies, page: makePage(id, counts[copies]!, ''), rows: 0 };
+      batches[copies] = { copies, page: makePage(id, counts[copies]!, material), rows: 0 };
     }
   }
-  for (const cell of cells) {
-    const { runs, blockHeight, density, meanHeight } = cell;
-    let peakOffset = omitted(cell);
+  for (const { runs, blockCount, blockHeight, density, meanHeight, peakOffset } of cells) {
+    if (promotable && blockCount === 0) {
+      continue;
+    }
     const tone = meanHeight / (1 + meanHeight);
     const color = [0.42 + 0.13 * density, 0.44 + 0.07 * tone, 0.6 + 0.1 * density, 0];
+    let row = 0;
     for (let i = 0; i < runs.length; i += RUN_STRIDE) {
-      const u = runs[i]!;
-      const v = runs[i + 1]!;
+      const u = runs[i]! - anchor.u;
+      const v = runs[i + 1]! - anchor.v;
       const spanU = runs[i + 2]!;
       const spanV = runs[i + 3]!;
       const step = runs[i + 4]!;
@@ -114,9 +129,10 @@ function encodeBlocks(
       const size = runSize(runs, i);
       for (let start = 0; start < count; start += size) {
         const copies = Math.min(size, count - start);
-        const stride = peakOffset >= 0 && peakOffset < copies ? 1 : copies;
+        const split = promotable && !plan && row <= peakOffset && peakOffset < row + copies;
+        const stride = split ? 1 : copies;
         for (let j = 0; j < copies; j += stride) {
-          if (j === peakOffset) {
+          if (split && row + j === peakOffset) {
             continue;
           }
           const batch = batches[stride]!;
@@ -126,11 +142,11 @@ function encodeBlocks(
           geometry[offset + 1] = v;
           geometry[offset + 3] = spanU;
           geometry[offset + 4] = spanV;
-          geometry[offset + 5] = plan ? 1 : peak === 'none' ? meanHeight : blockHeight;
+          geometry[offset + 5] = plan ? 1 : promotable ? blockHeight : meanHeight;
           attributes.set(color, batch.rows * 4);
           batch.rows++;
         }
-        peakOffset -= copies;
+        row += copies;
       }
     }
   }
@@ -150,7 +166,7 @@ interface Binding extends Placement {
 
 interface Group {
   readonly cells: SummaryCell[];
-  readonly placements: (Placement & { initialPeak: boolean })[];
+  readonly placements: Placement[];
 }
 
 // Runs are fragment-local. A shared view alone cannot identify a world-space page.
@@ -158,6 +174,7 @@ function sameSupport(a: SummaryCell, b: SummaryCell): boolean {
   return (
     a === b ||
     (a.runs === b.runs &&
+      a.far === b.far &&
       a.density === b.density &&
       a.bounds.minU === b.bounds.minU &&
       a.bounds.minV === b.bounds.minV &&
@@ -169,22 +186,22 @@ function sameSupport(a: SummaryCell, b: SummaryCell): boolean {
 
 // Group by support identity, never by the current height or elected peak.
 // A shared tile can occur only on a single path through the pyramid.
-function* groupTiles(
-  regions: readonly SummaryRegion[],
-  editable: boolean,
-): Generator<void, Group[]> {
+function groupTiles(regions: readonly SummaryRegion[], mutable: boolean): Group[] {
   const matching = new Map<Float64Array, Group[]>();
   const groups: Group[] = [];
-  let work = 0;
-  for (const [region, { cells }] of regions.entries()) {
-    const side = !editable && region === 0 ? GRAPH_ROOT_PAGE_SIZE : SUMMARY_TILE_SIZE;
+  for (const [region, { cells, bounds }] of regions.entries()) {
+    // A grid axis spans less than 2^36 units, so its 16-way split fits
+    // each far cell in 2^32 units. Avoid batching across a larger gap.
+    const farBatch =
+      Math.max(bounds.maxU - bounds.minU, bounds.maxV - bounds.minV) > MAX_VOLUME_EXTENT ? 1 : 64;
     const tiles = new Map<string, number[]>();
     for (const [index, cell] of cells.entries()) {
-      if (++work % 1024 === 0) {
-        yield;
-      }
-      if (cell.count) {
-        const key = Math.floor(cell.v / side) + ':' + Math.floor(cell.u / side);
+      if (mutable ? cell.far || cell.count : cell.blockCount) {
+        // A far cell can cover many physical tiles. Batch its short, ordered
+        // runs instead of creating one draw call per occupied cell.
+        const key = cell.far
+          ? 'far:' + Math.floor(index / farBatch)
+          : Math.floor(cell.v / SUMMARY_TILE_SIZE) + ':' + Math.floor(cell.u / SUMMARY_TILE_SIZE);
         const indices = tiles.get(key);
         if (indices) {
           indices.push(index);
@@ -195,13 +212,7 @@ function* groupTiles(
     }
     let offset = 0;
     for (const indices of tiles.values()) {
-      if (++work % 1024 === 0) {
-        yield;
-      }
       const first = cells[indices[0]!]!;
-      if (!editable && indices.length === 1 && !first.blockCount) {
-        continue;
-      }
       const key = first.runs;
       const candidates = matching.get(key) ?? [];
       let group = candidates.find(
@@ -215,15 +226,14 @@ function* groupTiles(
         matching.set(key, candidates);
         groups.push(group);
       }
-      const initialPeak = indices.some((i) => hasPeak(cells[i]!));
-      group.placements.push({ region, offset: offset++, indices, initialPeak });
+      group.placements.push({ region, offset: offset++, indices });
     }
   }
   return groups;
 }
 
 function hasPeak(cell: SummaryCell): boolean {
-  return cell.peakOffset !== -1;
+  return cell.peakOffset !== -1 || (cell.far && cell.blockCount < cell.count);
 }
 
 interface BlockPages {
@@ -231,16 +241,16 @@ interface BlockPages {
   prepareEdit(changes: readonly SummaryChange[], updates: InstanceEdit[]): () => void;
 }
 
-export function* prepareBlocks(
+export function prepareBlocks(
   regions: readonly SummaryRegion[],
   material: string,
   geometryRevision: number,
   prefix: string,
   register: (id: string, chunk: RenderChunk) => void,
-  editable: boolean,
-): Generator<void, BlockPages> {
+  mutable: boolean,
+): BlockPages {
   const pages = regions.map((): BlockPage[] => []);
-  const byCell = editable ? regions.map((): Binding[] => []) : undefined;
+  const byCell = mutable ? regions.map((): Binding[] => []) : undefined;
   let serial = 0;
 
   function install(
@@ -249,7 +259,6 @@ export function* prepareBlocks(
     promotable: boolean,
     reusePlan?: Tile,
   ): Tile {
-    const { u, v } = region.fragment;
     const bounds: Bounds = {
       minU: Math.min(...cells.map((c) => c.bounds.minU)),
       minV: Math.min(...cells.map((c) => c.bounds.minV)),
@@ -258,16 +267,19 @@ export function* prepareBlocks(
       maxV: Math.max(...cells.map((c) => c.bounds.maxV)),
       maxHeightZ: Math.max(...cells.map((c) => c.bounds.maxHeightZ)),
     };
+    // Runs are relative to the primary. Retain the same page-local offset
+    // when an editable grid changes its winner.
+    const { minU: originU, minV: originV } = bounds;
+    const anchor = { u: originU - region.fragment.u, v: originV - region.fragment.v };
     function create(mode: ViewMode): readonly Batch[] {
       const id = prefix + 'block:' + serial++;
-      const peak = !promotable ? 'none' : editable ? 'editable' : 'fixed';
-      const batches = encodeBlocks(id, cells, material, mode, peak);
+      const batches = encodeBlocks(id, cells, anchor, material, mode, promotable, mutable);
       register(id, {
-        originU: u,
-        originV: v,
+        originU,
+        originV,
         geometryRevision,
         volumes: batches.map(({ copies, page }) => {
-          const volume = volumeFor(bounds, u, v, page, mode === 'plan');
+          const volume = volumeFor(bounds, originU, originV, page, mode === 'plan');
           return {
             ...volume,
             material,
@@ -281,42 +293,40 @@ export function* prepareBlocks(
     const isometric = create('isometric');
     return {
       bounds,
+      anchor,
       plan: plan[0]!.page.id,
       isometric: isometric[0]!.page.id,
       batches: { plan, isometric },
     };
   }
 
-  const groups = yield* groupTiles(regions, editable);
-  for (const [i, { cells, placements }] of groups.entries()) {
-    if (i % 8 === 0) {
-      yield;
-    }
-    const first = placements[0]!;
-    const region = regions[first.region]!;
-    // Equal populations on one path always elect the same winner. Only
-    // editable scenes need both variants before their winners diverge.
-    const both = placements.some((p) =>
-      editable ? regions[p.region]!.count !== region.count : p.initialPeak !== first.initialPeak,
-    );
-    const ordinary = install(region, cells, !both && (editable || first.initialPeak));
+  for (const { cells, placements } of groupTiles(regions, mutable)) {
+    const region = regions[placements[0]!.region]!;
+    // The full tile and the tile minus its winner cover every ancestor.
+    // Equal populations on one path always elect the same winner.
+    const shared = placements.some((p) => regions[p.region]!.count !== region.count);
+    const ordinary = install(region, cells, !shared);
     let promoted = ordinary;
-    if (both) {
-      const current = placements.find((p) => p.initialPeak);
+    if (shared) {
+      const current = placements.find((p) =>
+        p.indices.some((i) => hasPeak(regions[p.region]!.cells[i]!)),
+      );
       const variant = current
         ? current.indices.map((i) => regions[current.region]!.cells[i]!)
         : cells;
-      const reusePlan = variant.every((cell) => (editable ? cell.count > 1 : cell.blockCount > 0));
+      const reusePlan = variant.every((cell) => !cell.far && cell.count > 1);
       promoted = install(region, variant, true, reusePlan ? ordinary : undefined);
     }
-    for (const { region, indices, offset, initialPeak } of placements) {
+    for (const { region, indices, offset } of placements) {
       if (byCell) {
         const binding = { region, indices, offset, ordinary, promoted };
         for (const i of indices) {
           byCell[region]![i] = binding;
         }
       }
-      pages[region]![offset] = initialPeak ? promoted : ordinary;
+      pages[region]![offset] = indices.some((i) => hasPeak(regions[region]!.cells[i]!))
+        ? promoted
+        : ordinary;
     }
   }
 
@@ -341,8 +351,15 @@ export function* prepareBlocks(
             continue;
           }
           touched.add(id);
-          const peak = tile === binding.promoted ? 'editable' : 'none';
-          const batches = encodeBlocks(id, next, material, mode, peak);
+          const batches = encodeBlocks(
+            id,
+            next,
+            tile.anchor,
+            material,
+            mode,
+            tile === binding.promoted,
+            true,
+          );
           for (const [i, batch] of batches.entries()) {
             diffPage(
               updates,
@@ -373,35 +390,35 @@ export function* prepareBlocks(
 export function partitionRegionTiles(region: SummaryRegion): {
   readonly bounds: Bounds;
   readonly cells: readonly SummaryCell[];
-  readonly hasPeak: boolean;
 }[] {
-  const { cells } = region;
+  const { cells, bounds } = region;
+  const farBatch =
+    Math.max(bounds.maxU - bounds.minU, bounds.maxV - bounds.minV) > MAX_VOLUME_EXTENT ? 1 : 64;
   // Immutable progressive regions are never patched; coarser 64-unit tiles keep VBO count bounded.
   const side = GRAPH_ROOT_PAGE_SIZE;
   const buckets = new Map<string, SummaryCell[]>();
   for (let i = 0; i < cells.length; i++) {
     const cell = cells[i]!;
-    if (cell.count) {
-      const key = Math.floor(cell.v / side) + ':' + Math.floor(cell.u / side);
-      let list = buckets.get(key);
-      if (!list) {
-        list = [];
-        buckets.set(key, list);
-      }
-      list.push(cell);
-    }
-  }
-  const tiles: { bounds: Bounds; cells: SummaryCell[]; hasPeak: boolean }[] = [];
-  for (const group of buckets.values()) {
-    if (group.length === 1 && !group[0]!.blockCount) {
+    if (!cell.blockCount) {
       continue;
     }
+    const key = cell.far
+      ? 'far:' + Math.floor(i / farBatch)
+      : Math.floor(cell.v / side) + ':' + Math.floor(cell.u / side);
+    let list = buckets.get(key);
+    if (!list) {
+      list = [];
+      buckets.set(key, list);
+    }
+    list.push(cell);
+  }
+  const tiles: { bounds: Bounds; cells: SummaryCell[] }[] = [];
+  for (const group of buckets.values()) {
     let minU = Infinity;
     let minV = Infinity;
     let maxU = -Infinity;
     let maxV = -Infinity;
     let maxHeightZ = 0;
-    let promoted = false;
     for (const c of group) {
       if (c.bounds.minU < minU) {
         minU = c.bounds.minU;
@@ -418,41 +435,36 @@ export function partitionRegionTiles(region: SummaryRegion): {
       if (c.bounds.maxHeightZ > maxHeightZ) {
         maxHeightZ = c.bounds.maxHeightZ;
       }
-      if (c.peakOffset !== -1) {
-        promoted = true;
-      }
     }
     tiles.push({
       bounds: { minU, minV, minZ: 0, maxU, maxV, maxHeightZ },
       cells: group,
-      hasPeak: promoted,
     });
   }
   return tiles;
 }
 
-/** Compute the exact GPU instance count for one block tile without allocating buffers. */
-export function countBlockInstances(
-  cells: readonly SummaryCell[],
-  mode: ViewMode,
-  hasPeakCell: boolean,
-): number {
+/** Compute the exact GPU instance count for one immutable block tile without allocating buffers. */
+export function countBlockInstances(cells: readonly SummaryCell[], mode: ViewMode): number {
   const plan = mode === 'plan';
   let total = 0;
   for (let c = 0; c < cells.length; c++) {
     const cell = cells[c]!;
-    const { runs } = cell;
-    let offset = hasPeakCell && (!plan || !cell.blockCount) ? cell.peakOffset : -1;
+    if (cell.blockCount === 0) {
+      continue;
+    }
+    const { runs, peakOffset } = cell;
+    let row = 0;
     for (let i = 0; i < runs.length; i += RUN_STRIDE) {
       const size = runSize(runs, i);
       for (let n = runs[i + 5]!; n > 0; n -= size) {
         const copies = Math.min(n, size);
-        if (offset >= 0 && offset < copies) {
+        if (!plan && row <= peakOffset && peakOffset < row + copies) {
           total += copies - 1;
         } else {
           total += 1;
         }
-        offset -= copies;
+        row += copies;
       }
     }
   }
@@ -464,19 +476,20 @@ export function buildLazyBlockChunk(
   region: SummaryRegion,
   cells: readonly SummaryCell[],
   bounds: Bounds,
-  hasPeakCell: boolean,
   material: string,
   geometryRevision: number,
   mode: ViewMode,
 ): RenderChunk {
-  const { u, v } = region.fragment;
-  const batches = encodeBlocks(id, cells, material, mode, hasPeakCell ? 'fixed' : 'none');
+  const originU = bounds.minU;
+  const originV = bounds.minV;
+  const anchor = { u: originU - region.fragment.u, v: originV - region.fragment.v };
+  const batches = encodeBlocks(id, cells, anchor, material, mode, true, false);
   return {
-    originU: u,
-    originV: v,
+    originU,
+    originV,
     geometryRevision,
     volumes: batches.map(({ copies, page }) => {
-      const volume = volumeFor(bounds, u, v, page, mode === 'plan');
+      const volume = volumeFor(bounds, originU, originV, page, mode === 'plan');
       return {
         ...volume,
         material,

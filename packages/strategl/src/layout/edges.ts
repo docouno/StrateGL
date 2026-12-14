@@ -184,8 +184,13 @@ export function* encodeEdges(
     if (typeof directed !== 'boolean') {
       throw new Error('Invalid directed flag: ' + id);
     }
-    if (weight !== undefined && (!Number.isFinite(weight) || weight < 0)) {
-      throw new Error('Invalid edge weight: ' + id);
+    if (weight !== undefined) {
+      if (!Number.isFinite(weight)) {
+        throw new Error('Invalid edge weight: ' + id);
+      }
+      if (weight < 0) {
+        throw new Error('Negative edge weight: ' + id);
+      }
     }
 
     const sourcePortId = endpoint(source, id, 'source', from, i);

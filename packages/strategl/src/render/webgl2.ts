@@ -51,7 +51,7 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   draw(frame: RenderFrame, blend?: DetailBlend): boolean;
   /** Price a resident chunk with its overlay before submitting the frame. */
   instanceCount(id: ResourceId, frame: RenderFrame): number;
-  batchSceneChunks(update: () => void): void;
+  batchSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
   /** Install a fresh engine-owned registration after the complete scene passed preflight. */
   installSceneChunk(id: ResourceId, chunk: ChunkData, overlay?: RenderOverlay): void;
   resizeDrawingBuffer(
@@ -250,6 +250,7 @@ function createBackend(
       return;
     }
 
+    let pollDelay = 1;
     function waitForPrograms(): void {
       if (state !== 'pending' || renderer !== generation || context.isContextLost()) {
         return;
@@ -257,7 +258,8 @@ function createBackend(
       pollTimer = null;
       try {
         if (!generation.poll(completionEnum)) {
-          pollTimer = setTimeout(waitForPrograms, 16);
+          pollTimer = setTimeout(waitForPrograms, pollDelay);
+          pollDelay = Math.min(16, pollDelay * 2);
           return;
         }
         generation.finish();
@@ -376,14 +378,14 @@ function createBackend(
   canvas.addEventListener('webglcontextrestored', onRestored);
   start();
 
-  function batchSceneChunks(update: () => void): void {
+  function batchSceneChunks(update: () => void, onlyIfMutated = false): void {
     if (batchingSceneChunks || state !== 'ready') {
       update();
       return;
     }
     // WebGL retains errors until read. Check the synchronous replacement
     // before notifying observers, without a round trip for each chunk,
-    // and skip gl.getError() completely when no GPU mutations occurred.
+    // and allow per-frame lazy batches to skip gl.getError() when no GPU mutations occurred.
     batchingSceneChunks = true;
     batchedGpuOps = false;
     try {
@@ -392,7 +394,7 @@ function createBackend(
       const checkNeeded = batchedGpuOps;
       batchingSceneChunks = false;
       batchedGpuOps = false;
-      if (checkNeeded) {
+      if (!onlyIfMutated || checkNeeded) {
         updateGpu((active) => active.resources.check('Replace scene chunks'));
       }
     }
@@ -488,7 +490,7 @@ function createBackend(
       for (const [chunk, value] of bounds) {
         chunk.bounds = value;
       }
-      updateGpu((active) => active.setTemplate(id, template));
+      updateGpu((active) => active.setTemplate(id, template), 'Update volume template');
     },
 
     setMaterialAtlas(source) {
@@ -515,7 +517,7 @@ function createBackend(
         }
       }
       atlas = next;
-      updateGpu((active) => active.setAtlas(next));
+      updateGpu((active) => active.setAtlas(next), 'Upload material atlas');
     },
 
     setChunk(id, source, registration) {

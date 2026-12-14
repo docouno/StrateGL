@@ -250,8 +250,8 @@ async function flat(page: Page, mode: ViewMode) {
   expect(mixed.stats.visibleInstances).toBeGreaterThan(1_000);
   expect(mixed.stats.deferredExpansions).toBeGreaterThan(0);
   result.push(record(mixed, 32_000));
-  // Cell (41, 41) on an 83-cell row. Its third row runs left to right.
-  const id = 'n' + ((41 * 83 + 41) * 16 + 2 * 4 + 2);
+  // Far-grid sub-bucketing (step 42, 8-unit sub-cells) places n54780 at (333, 333).
+  const id = 'n54780';
   const { x, y } = await pointAt(page, 333.5, 333.5, id);
   await page.mouse.click(x, y);
   await expect.poll(async () => (await frame(page)).selection).toEqual([id]);

@@ -1,8 +1,12 @@
 include .devkit/runtime/devkit.mk
+include apps/workbench/benchmark/pyramid.mk
+
+TRANSFER_ARTIFACTS_DIR ?= .artifacts/23-adapt-detail-across-regions/transfer
+DETAIL_ARTIFACTS_DIR ?= .artifacts/24-interruptible-detail-transitions/benchmark
+BENCHMARK_ARTIFACTS_DIR ?= .artifacts/8-visual-workbench-and-benchmarks/benchmark
 
 PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
 WEBGL_ARTIFACTS_DIR ?= .artifacts/webgl
-TRANSFER_ARTIFACTS_DIR ?= .artifacts/23-adapt-detail-across-regions/transfer
 OPENING_DIR ?= .artifacts/25
 OPENING_DIR_ABS := $(abspath $(OPENING_DIR))
 
@@ -39,9 +43,9 @@ benchmark-workbench: export BENCHMARK_CDP := $(cdp)
 benchmark-workbench:
 	@test -n "$$BENCHMARK_CDP" && test -f "$(profile)" || { echo 'Usage: make benchmark-workbench cdp=http://127.0.0.1:9222 profile=operator.json'; exit 2; }
 	@$(MAKE) --no-print-directory build app=workbench
-	@mkdir -p .artifacts/8-visual-workbench-and-benchmarks/benchmark
+	@mkdir -p "$(BENCHMARK_ARTIFACTS_DIR)"
 	@set -eu; \
-		results=$$(mktemp -d "$(CURDIR)/.artifacts/8-visual-workbench-and-benchmarks/benchmark/run.XXXXXXXX"); \
+		results=$$(mktemp -d "$(abspath $(BENCHMARK_ARTIFACTS_DIR))/run.XXXXXXXX"); \
 		printf 'Hardware benchmark report: %s/report.json\n' "$$results"; \
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
 		tty_flag=; if test -t 0; then tty_flag=-it; fi; \
@@ -75,9 +79,9 @@ benchmark-detail: export DETAIL_WIDTH := $(or $(detail_width),640)
 benchmark-detail: export DETAIL_DPR := $(or $(detail_dpr),1)
 benchmark-detail:
 	@$(MAKE) --no-print-directory build app=workbench
-	@mkdir -p .artifacts/24-interruptible-detail-transitions/benchmark
+	@mkdir -p "$(DETAIL_ARTIFACTS_DIR)"
 	@set -eu; \
-		results=$$(mktemp -d "$(CURDIR)/.artifacts/24-interruptible-detail-transitions/benchmark/run.XXXXXXXX"); \
+		results=$$(mktemp -d "$(abspath $(DETAIL_ARTIFACTS_DIR))/run.XXXXXXXX"); \
 		printf 'Detail transition diagnostics: %s/report.json\n' "$$results"; \
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
 		docker run --rm --init --network none --shm-size=256m \

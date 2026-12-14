@@ -6,6 +6,7 @@ function box({ minU, minV, minZ, maxU, maxV, maxHeightZ }) {
 }
 
 function unpack(cell) {
+  const approx = (value) => (cell.far && value ? Number(value.toPrecision(12)) : value);
   const slots = [];
   const { runs } = cell;
   for (let i = 0; i < runs.length; i += 6) {
@@ -21,10 +22,10 @@ function unpack(cell) {
     cell.occupiedArea,
     cell.density,
     cell.count,
-    cell.heightSum,
-    cell.meanHeight,
+    approx(cell.heightSum),
+    approx(cell.meanHeight),
     cell.blockCount,
-    cell.blockHeight,
+    approx(cell.blockHeight),
     cell.peakOffset,
     box(cell.bounds),
     slots,
@@ -46,8 +47,13 @@ function overviewMembers({ root, members }) {
 }
 
 async function rootData(root, members) {
+  const far = root.cells[0]?.far ?? false;
+  const approx = (value) => (far && value ? Number(value.toPrecision(12)) : value);
   const winner = { ...root.peak };
   delete winner.address;
+  const unpacked = root.cells.map(unpack);
+  const supports =
+    (far && root.peak ? 1 : 0) + unpacked.reduce((total, row) => total + row.at(-1).length, 0);
   return {
     id: root.id,
     fragmentId: root.fragment.fragmentId,
@@ -55,11 +61,12 @@ async function rootData(root, members) {
     count: root.count,
     area: root.occupiedArea,
     density: root.density,
-    sum: root.heightSum,
-    mean: root.meanHeight,
+    sum: approx(root.heightSum),
+    mean: approx(root.meanHeight),
     winner,
     cells: root.cells.length,
-    grid: await hash(root.cells.map(unpack)),
+    supports,
+    grid: await hash(unpacked),
     membership: await hash(members),
   };
 }
@@ -76,6 +83,9 @@ export async function inspect() {
   const root = model.regions[model.root];
   const groups = root.cells.map(({ u, v }) => [u, v, []]);
   const byCell = new Map(groups.map(([u, v, ranks]) => [v * root.fragment.spanU + u, ranks]));
+  const step = root.cells[0]?.far
+    ? Math.max(8, Math.ceil(Math.max(root.fragment.spanU, root.fragment.spanV) / 16))
+    : 8;
   const rows = new Array(snapshot.nodes.length);
   for (const { nodes, origin } of snapshot.chunks) {
     for (let i = 0; i < nodes.entityIndex.length; i++) {
@@ -84,8 +94,8 @@ export async function inspect() {
       const fragment = nodes.fragmentIndex[i];
       const u = origin[0] + nodes.u[i];
       const v = origin[1] + nodes.v[i];
-      const x = Math.floor((u - root.fragment.u + nodes.spanU[i] / 2) / 8) * 8;
-      const y = Math.floor((v - root.fragment.v + nodes.spanV[i] / 2) / 8) * 8;
+      const x = Math.floor((u - root.fragment.u + nodes.spanU[i] / 2) / step) * step;
+      const y = Math.floor((v - root.fragment.v + nodes.spanV[i] / 2) / step) * step;
       byCell.get(y * root.fragment.spanU + x).push(rank);
       rows[rank] = [
         id,
@@ -202,10 +212,21 @@ export function coverage(mode) {
   }
   const expected = new Map();
   const ground = Array.from({ length: fragment.spanV }, () => []);
+  const far = root.cells[0]?.far ?? false;
+  if (far && peak) {
+    const pu = peak.u - fragment.u;
+    const pv = peak.v - fragment.v;
+    expected.set(pv * fragment.spanU + pu, {
+      width: peak.spanU,
+      height: peak.spanV,
+      z: mode === 'plan' ? 1 : peak.height,
+      copies: 1,
+    });
+  }
   for (const cell of root.cells) {
     const slots = unpack(cell).at(-1);
     for (const [i, [u, v, width, height]] of slots.entries()) {
-      const winner = i === cell.peakOffset;
+      const winner = !far && i === cell.peakOffset;
       const key = v * fragment.spanU + u;
       if (expected.has(key)) {
         throw new Error('Duplicate support');

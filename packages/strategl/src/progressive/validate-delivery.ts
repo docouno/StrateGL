@@ -37,8 +37,10 @@ export interface DeliveryHeightsMeta {
 const UNSET = 0xffff_ffff;
 
 function validateCellValues(cell: SummaryCell, verifyRuns: boolean): void {
+  const far = cell.far === true;
   check(
     hasPlainObject(cell) &&
+      typeof cell.far === 'boolean' &&
       Number.isFinite(cell.u) &&
       cell.u >= 0 &&
       Number.isFinite(cell.v) &&
@@ -53,10 +55,17 @@ function validateCellValues(cell: SummaryCell, verifyRuns: boolean): void {
       cell.count >= 0 &&
       Number.isFinite(cell.heightSum) &&
       cell.heightSum >= 0 &&
+      Number.isFinite(cell.maxHeight) &&
+      cell.maxHeight >= 0 &&
+      Number.isSafeInteger(cell.blockCount) &&
+      cell.blockCount >= 0 &&
       Number.isFinite(cell.blockHeight) &&
       cell.blockHeight >= 0 &&
       Number.isSafeInteger(cell.peakOffset) &&
-      (cell.peakOffset === -1 || (cell.peakOffset >= 0 && cell.peakOffset < cell.count)) &&
+      (far
+        ? cell.peakOffset === -1
+        : (cell.peakOffset === -1 || (cell.peakOffset >= 0 && cell.peakOffset < cell.count)) &&
+          cell.blockCount === (cell.peakOffset < 0 ? cell.count : cell.count - 1)) &&
       isTypedArray(cell.runs, 'Float64Array') &&
       isAttachedArrayBuffer(typedArrayBuffer(cell.runs)) &&
       cell.runs.length % RUN_STRIDE === 0,
@@ -66,6 +75,13 @@ function validateCellValues(cell: SummaryCell, verifyRuns: boolean): void {
     return;
   }
   const runs = cell.runs;
+  if (far) {
+    check(
+      runs.length <= 4 * RUN_STRIDE &&
+        (cell.blockCount === 0 ? runs.length === 0 : runs.length > 0),
+      'Invalid summary grid cell',
+    );
+  }
   let expanded = 0;
   for (let r = 0; r < runs.length; r += RUN_STRIDE) {
     const ru = runs[r]!;
@@ -85,12 +101,21 @@ function validateCellValues(cell: SummaryCell, verifyRuns: boolean): void {
         step >= 0 &&
         Number.isSafeInteger(copies) &&
         copies >= 1 &&
-        copies <= cell.count - expanded,
+        (far
+          ? step === 0 &&
+            copies === 1 &&
+            ru >= cell.u &&
+            rv >= cell.v &&
+            ru + rsu <= cell.u + cell.spanU &&
+            rv + rsv <= cell.v + cell.spanV
+          : copies <= cell.count - expanded),
       'Invalid summary grid cell',
     );
     expanded += copies;
   }
-  check(expanded === cell.count, 'Invalid summary grid cell');
+  if (!far) {
+    check(expanded === cell.count, 'Invalid summary grid cell');
+  }
 }
 
 /**
@@ -476,6 +501,8 @@ export function* verifyWorkerDelivery(
     const checksum = coverageChecksum(members, rootFragment.spanU, rootFragment.spanV, root.extent);
     let cellCountSum = 0;
     let peakCells = 0;
+    let sawFar = false;
+    let sawNear = false;
     for (let i = 0; i < cells.length; i++) {
       if (i && !(i % 512)) {
         yield;
@@ -483,58 +510,94 @@ export function* verifyWorkerDelivery(
       const cell = cells[i]!;
       validateCellValues(cell, false);
       const runs = cell.runs;
-      let expanded = 0;
-      for (let r = 0; r < runs.length; r += RUN_STRIDE) {
-        const ru = runs[r]!;
-        const rv = runs[r + 1]!;
-        const rsu = runs[r + 2]!;
-        const rsv = runs[r + 3]!;
-        const step = runs[r + 4]!;
-        const copies = runs[r + 5]!;
+      if (cell.far) {
+        sawFar = true;
         check(
-          Number.isFinite(ru) &&
-            Number.isFinite(rv) &&
-            Number.isFinite(rsu) &&
-            rsu > 0 &&
-            Number.isFinite(rsv) &&
-            rsv > 0 &&
-            Number.isFinite(step) &&
-            step >= 0 &&
-            Number.isSafeInteger(copies) &&
-            copies >= 1 &&
-            copies <= cell.count - expanded,
+          runs.length <= 4 * RUN_STRIDE &&
+            (cell.blockCount === 0 ? runs.length === 0 : runs.length > 0),
           'Invalid summary grid cell',
         );
-        for (let c = 0; c < copies; c++) {
-          const slotU = ru + c * step;
-          if (cell.peakOffset === expanded + c) {
-            check(
-              root.peak !== null &&
-                slotU === root.peak.u - rootFragment.u &&
-                rv === root.peak.v - rootFragment.v &&
-                rsu === root.peak.spanU &&
-                rsv === root.peak.spanV,
-              'Invalid overview peak',
-            );
-          }
-          checksum.slot(slotU, rv, rsu, rsv);
+        for (let r = 0; r < runs.length; r += RUN_STRIDE) {
+          const ru = runs[r]!;
+          const rv = runs[r + 1]!;
+          const rsu = runs[r + 2]!;
+          const rsv = runs[r + 3]!;
+          const step = runs[r + 4]!;
+          const copies = runs[r + 5]!;
+          check(
+            Number.isFinite(ru) &&
+              Number.isFinite(rv) &&
+              Number.isFinite(rsu) &&
+              rsu > 0 &&
+              Number.isFinite(rsv) &&
+              rsv > 0 &&
+              step === 0 &&
+              copies === 1 &&
+              ru >= cell.u &&
+              rv >= cell.v &&
+              ru + rsu <= cell.u + cell.spanU &&
+              rv + rsv <= cell.v + cell.spanV,
+            'Invalid summary grid cell',
+          );
+          checksum.slot(ru, rv, rsu, rsv);
         }
-        expanded += copies;
+        checksum.cell(cellCountSum, cell.count, cell.blockCount);
+      } else {
+        sawNear = true;
+        let expanded = 0;
+        for (let r = 0; r < runs.length; r += RUN_STRIDE) {
+          const ru = runs[r]!;
+          const rv = runs[r + 1]!;
+          const rsu = runs[r + 2]!;
+          const rsv = runs[r + 3]!;
+          const step = runs[r + 4]!;
+          const copies = runs[r + 5]!;
+          check(
+            Number.isFinite(ru) &&
+              Number.isFinite(rv) &&
+              Number.isFinite(rsu) &&
+              rsu > 0 &&
+              Number.isFinite(rsv) &&
+              rsv > 0 &&
+              Number.isFinite(step) &&
+              step >= 0 &&
+              Number.isSafeInteger(copies) &&
+              copies >= 1 &&
+              copies <= cell.count - expanded,
+            'Invalid summary grid cell',
+          );
+          for (let c = 0; c < copies; c++) {
+            const slotU = ru + c * step;
+            if (cell.peakOffset === expanded + c) {
+              check(
+                root.peak !== null &&
+                  slotU === root.peak.u - rootFragment.u &&
+                  rv === root.peak.v - rootFragment.v &&
+                  rsu === root.peak.spanU &&
+                  rsv === root.peak.spanV,
+                'Invalid overview peak',
+              );
+            }
+            checksum.slot(slotU, rv, rsu, rsv);
+          }
+          expanded += copies;
+        }
+        check(expanded === cell.count, 'Invalid summary grid cell');
+        checksum.cell(cellCountSum, cell.count, cell.peakOffset);
+        if (cell.peakOffset >= 0) {
+          peakCells++;
+        }
       }
-      check(expanded === cell.count, 'Invalid summary grid cell');
-      checksum.cell(cellCountSum, cell.count, cell.peakOffset);
       cellCountSum += cell.count;
-      if (cell.peakOffset >= 0) {
-        peakCells++;
-      }
     }
     check(
-      cellCountSum === meta.count &&
-        peakCells === (meta.count > 0 ? 1 : 0) &&
+      !(sawFar && sawNear) &&
+        cellCountSum === meta.count &&
+        (sawFar || peakCells === (meta.count > 0 ? 1 : 0)) &&
         checksum.value() === delivery.coverageChecksum,
       'Invalid overview coverage checksum',
     );
-    yield* validateOverviewIndexSteps(delivery.overviewIndex, [root], 0);
+    yield* validateOverviewIndexSteps(delivery.overviewIndex, [root]);
     return undefined;
   }
 
@@ -716,7 +779,7 @@ export function* verifyWorkerDelivery(
     }
   }
   check(totalRows === meta.count && totalPrimaries === fragCount, 'Incomplete summary hierarchy');
-  yield* validateOverviewIndexSteps(overviewIndex, regions, 0);
+  yield* validateOverviewIndexSteps(overviewIndex, regions);
   return targets;
 }
 

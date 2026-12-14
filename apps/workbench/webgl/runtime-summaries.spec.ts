@@ -311,15 +311,15 @@ test('picks the exposed top and side of a block above a culled source chunk', as
   await page.evaluate((mean) => {
     const { scene, layout, mount, host } = window.runtimeLab;
     const input = scene(0, 3);
-    // Empty fields under each camera make the complete replacement exceed the
-    // budget even at the close zoom needed to distinguish a side from a top.
-    const empty = Array.from({ length: 32 }, (_, i) => ({
+    // Keep four fields under each camera in the first expansion. More than
+    // eight siblings would put the fields behind a separate group instead.
+    const empty = Array.from({ length: 8 }, (_, i) => ({
       fragmentId: 'field' + i,
       logicalContainerId: 'empty' + i,
       spatialHostId: 'root',
       role: 'primary' as const,
-      u: (i < 16 ? -2 : 12) + (i % 4),
-      v: (i < 16 ? -15 : 4) + Math.floor((i % 16) / 4),
+      u: (i < 4 ? -2 : 12) + (i % 2),
+      v: (i < 4 ? -15 : 4) + Math.floor((i % 4) / 2),
       spanU: 1,
       spanV: 1,
     }));
@@ -340,7 +340,7 @@ test('picks the exposed top and side of a block above a culled source chunk', as
     });
     const engine = mount({
       scene: snapshot,
-      lod: { maxInstances: 48 },
+      lod: { maxInstances: 24 },
       viewMode: 'isometric',
       interaction: {
         onSelectionChange: ({ hit }) => {
@@ -352,6 +352,7 @@ test('picks the exposed top and side of a block above a culled source chunk', as
     engine.flyTo({ centerU: 15.3 - offset, centerV: 2.5 - offset, zoom: 80 }, 0);
   }, mean);
   await rendered(page);
+  expect(await page.evaluate(() => window.runtimeLab.engine.getStats().detail)).toBe('summary');
   for (const top of [mean, (0.995 + 24 * 0.868) / 2]) {
     if (top !== mean) {
       await rendered(

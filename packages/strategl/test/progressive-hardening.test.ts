@@ -186,11 +186,15 @@ it('rejects malformed hierarchy, runs, owners, chunk counts, and mutated same-re
 
 it('rejects chunkNodeCounts swap between snapshot and SpatialIndex in verifyWorkerDelivery', () => {
   const graph: LayoutGraph = {
-    containers: [{ id: 'root', parentId: null }],
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'left', parentId: 'root' },
+      { id: 'right', parentId: 'root' },
+    ],
     nodes: [
-      { id: 'n0', containerId: 'root', footprint: [1, 1] },
-      { id: 'n1', containerId: 'root', footprint: [20, 1] },
-      { id: 'n2', containerId: 'root', footprint: [1, 1] },
+      { id: 'n0', containerId: 'left', footprint: [14, 1] },
+      { id: 'n1', containerId: 'right', footprint: [1, 1] },
+      { id: 'n2', containerId: 'right', footprint: [1, 1] },
     ],
     landmarks: [],
     edges: [],
@@ -199,13 +203,16 @@ it('rejects chunkNodeCounts swap between snapshot and SpatialIndex in verifyWork
   const swapGraph: LayoutGraph = {
     ...graph,
     nodes: [
-      { id: 'n0', containerId: 'root', footprint: [20, 1] },
-      { id: 'n1', containerId: 'root', footprint: [1, 1] },
-      { id: 'n2', containerId: 'root', footprint: [1, 1] },
+      { id: 'n0', containerId: 'left', footprint: [14, 1] },
+      { id: 'n1', containerId: 'left', footprint: [1, 1] },
+      { id: 'n2', containerId: 'right', footprint: [1, 1] },
     ],
   };
   const other = completeFor(swapGraph).complete;
   expect(complete.snapshot.chunks.length).toBe(other.snapshot.chunks.length);
+  expect(complete.snapshot.chunks.map((c) => c.nodes.entityIndex.length)).not.toEqual(
+    other.snapshot.chunks.map((c) => c.nodes.entityIndex.length),
+  );
   expect(() =>
     drain(verifyWorkerDelivery({ ...complete, index: other.index }, graph, {}, meta)),
   ).toThrow(/spatial index|chunk counts/i);

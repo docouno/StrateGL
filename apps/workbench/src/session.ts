@@ -14,6 +14,7 @@ export function openSession(
   hud: PerfMonitor,
   onState: (state: RenderBackendState) => void,
   onGraph: (state: GraphState | null) => void,
+  onMapReady?: (ready: boolean) => void,
 ) {
   let grant = 1;
   let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial.scene, grant);
@@ -22,9 +23,11 @@ export function openSession(
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let active = true;
   const engine = mount(host, {
-    ...('graph' in prepared
+    ...(prepared.kind === 'graph'
       ? { graph: prepared.graph, ...prepared.options }
-      : { scene: prepared.snapshot, ...prepared.options }),
+      : prepared.kind === 'precomputed'
+        ? { scene: prepared.source, ...prepared.options }
+        : { scene: prepared.snapshot, ...prepared.options }),
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {
@@ -59,6 +62,14 @@ export function openSession(
       });
       onGraph(state);
     },
+    onPyramidStateChange({ state }) {
+      if (active) {
+        onMapReady?.(state === 'ready');
+      }
+      if (active && state !== 'ready') {
+        hud.state(state === 'loading' ? 'loading' : 'unavailable');
+      }
+    },
     onStateChange(state) {
       if (active) {
         if (state === 'failed') {
@@ -81,7 +92,8 @@ export function openSession(
   const surface = canvas.parentElement!;
 
   function resetView({ mode, scene }: Settings) {
-    if (!prepared || 'graph' in prepared) {
+    // Live graphs and precomputed sources fit themselves after validation.
+    if (prepared?.kind !== 'placed') {
       return;
     }
     if (scene !== 'lod-regions') {
@@ -101,7 +113,7 @@ export function openSession(
   });
   hud.attach(engine, host);
   onState(engine.getStats().state);
-  if ('placed' in prepared) {
+  if (prepared.kind === 'placed') {
     observeScene(initial.scene, prepared);
   }
   resetView(initial);
@@ -114,10 +126,10 @@ export function openSession(
       return prepared?.specimenSource ?? null;
     },
     get isGraph(): boolean {
-      return prepared !== null && 'graph' in prepared;
+      return prepared?.kind === 'graph';
     },
     revoke() {
-      if (prepared && 'graph' in prepared) {
+      if (prepared?.kind === 'graph') {
         prepared = null;
         engine.revokeGraph();
       }
@@ -131,8 +143,8 @@ export function openSession(
       const changed = applied.scene !== settings.scene;
       if (changed || action === 'reopen') {
         const next = prepareSource(settings.scene, ++grant);
-        if (prepared && 'placed' in prepared && 'placed' in next) {
-          // Explicit scenes can share IDs. These presets have independent ID spaces.
+        // Local presets have independent IDs. Switching sources or graphs already clears interaction.
+        if (prepared?.kind === 'placed' && next.kind === 'placed') {
           engine.interaction.clearSelection();
           engine.interaction.setFocus(null);
           engine.interaction.setHover(null);
@@ -140,14 +152,15 @@ export function openSession(
         prepared = next;
       }
       if (prepared && (changed || restoreScene || action === 'reopen')) {
-        if ('graph' in prepared) {
-          graphStage = null;
-          onGraph(null);
+        graphStage = null;
+        onGraph(null);
+        onMapReady?.(false);
+        if (prepared.kind === 'graph') {
           hud.clearFrame();
           engine.setGraph(prepared.graph, prepared.options);
+        } else if (prepared.kind === 'precomputed') {
+          engine.setScene(prepared.source, prepared.options);
         } else {
-          graphStage = null;
-          onGraph(null);
           try {
             engine.setScene(prepared.snapshot, prepared.options);
           } catch (error) {
@@ -171,7 +184,7 @@ export function openSession(
       if (applied.motion !== settings.motion || restoreScene) {
         engine.setReducedMotion(reducedMotion(settings));
       }
-      if (action === 'navigate' && !changed && prepared && 'graph' in prepared) {
+      if (action === 'navigate' && !changed && prepared?.kind === 'graph') {
         // A pending first frame still owns its automatic fit. After that,
         // combine the ground footprint and peak envelope without reopening.
         const root = engine.interaction.getTarget(prepared.rootId);

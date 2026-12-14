@@ -1,15 +1,11 @@
 import type { PressGeometry } from '../interaction/pick.js';
-import type { OverviewIndex } from '../layout/overview-index.js';
+import type { Point } from '../layout/model.js';
+import { buildOverviewIndex, type OverviewIndex } from '../layout/overview-index.js';
 import type { Bounds } from '../layout/snapshot.js';
-import type {
-  SummaryHierarchy,
-  SummaryModel,
-  SummaryPeak,
-  SummaryRegion,
-} from '../layout/summary.js';
+import type { SummaryModel, SummaryPeak, SummaryRegion, SummaryTree } from '../layout/summary.js';
 import type { RenderChunk } from '../render/backend.js';
 import type { ViewMode } from '../viewport/geometry.js';
-import { coarseSilhouette } from '../world/compile.js';
+import { coarseSilhouette, resolveAssemblyRender } from '../world/compile.js';
 import type { AssemblySilhouette, CompiledWorldPack } from '../world/types.js';
 import {
   diffPage,
@@ -21,6 +17,7 @@ import {
   type ObjectEntry,
   type Page,
 } from './instances.js';
+import type { PyramidView } from './pyramid-view.js';
 import {
   buildLazyBlockChunk,
   countBlockInstances,
@@ -31,31 +28,41 @@ import {
 
 export { summaryTemplates } from './summary-blocks.js';
 
-export interface Overview {
-  readonly model: SummaryHierarchy;
+export interface Overview<T extends SummaryTree = SummaryTree> {
+  readonly model: T;
   readonly index: OverviewIndex;
   readonly silhouettes: readonly (AssemblySilhouette | null)[];
 }
 
 interface PeakPages {
-  readonly owner: SummaryRegion;
+  readonly origin: Point;
   readonly plan: Page;
   readonly isometric: Page;
 }
 
 function peakPages(
   prefix: string,
-  owner: SummaryRegion,
+  origin: Point,
   peak: SummaryPeak,
   data: AssemblyRender,
 ): PeakPages {
-  const u = peak.u - owner.fragment.u;
-  const v = peak.v - owner.fragment.v;
+  const u = peak.u - origin.u;
+  const v = peak.v - origin.v;
   const plan = makePage(prefix + ':plan', 1, data.flatPart.material);
   const isometric = makePage(prefix + ':coarse', 1, data.flatPart.material);
   encode(plan, 0, 'plan', u, v, 0, data);
   encode(isometric, 0, 'coarse', u, v, 0, data);
-  return { owner, plan, isometric };
+  return { origin, plan, isometric };
+}
+
+// A patch can promote any member. Cell heights cover all candidates
+// and exclude the ports included in the region's visibility bounds.
+function promotionBounds(region: SummaryRegion): Bounds {
+  let maxHeightZ = 0;
+  for (const cell of region.cells) {
+    maxHeightZ = Math.max(maxHeightZ, cell.bounds.maxHeightZ);
+  }
+  return { ...region.bounds, maxHeightZ };
 }
 
 export interface SummaryPageChange {
@@ -63,10 +70,13 @@ export interface SummaryPageChange {
   readonly leaderChange?: readonly [string, string];
 }
 
-export interface SummaryPages {
-  readonly overview: Overview;
+export interface SummaryPages<T extends SummaryTree = SummaryTree> {
+  readonly overview: Overview<T>;
   readonly blocks: readonly (readonly BlockPage[])[];
   peakPage(region: number, mode: ViewMode): string;
+}
+
+export interface EditableSummaryPages extends SummaryPages<SummaryModel> {
   prepareEdit(
     target: ObjectEntry,
     resolved: AssemblyRender,
@@ -77,32 +87,29 @@ export interface SummaryPages {
   };
 }
 
-export function* prepareSummaryPages(
-  model: SummaryHierarchy,
+function createPages<T extends SummaryTree>(
+  model: T,
   world: CompiledWorldPack,
-  index: OverviewIndex,
+  geometryRevision: number,
   namespace: string,
-  resolve: (peak: SummaryPeak) => AssemblyRender,
+  source: PyramidView | ReadonlyMap<string, ObjectEntry>,
   register: (id: string, chunk: RenderChunk) => void,
-  preparePatch?: SummaryModel['preparePatch'],
-): Generator<void, SummaryPages> {
+) {
   const { regions } = model;
-  const { geometryRevision } = index;
+  const precomputed = 'part' in source;
+  const index = precomputed ? source.part.index : buildOverviewIndex(regions);
   const silhouettes: (AssemblySilhouette | null)[] = [];
   const prefix = namespace + ':region:';
-  const blocks = yield* prepareBlocks(
+  const blocks = prepareBlocks(
     regions,
     world.atlas.materials[0]!.id,
     geometryRevision,
     prefix,
     register,
-    !!preparePatch,
+    !precomputed,
   );
   const peaks: (PeakPages | null)[] = [];
   for (const [i, region] of regions.entries()) {
-    if (i % 64 === 0) {
-      yield;
-    }
     if (!region.peak) {
       peaks.push(null);
       silhouettes.push(null);
@@ -114,37 +121,68 @@ export function* prepareSummaryPages(
       silhouettes.push(silhouettes[parent]!);
       continue;
     }
-    const { u, v } = region.fragment;
-    const data = resolve(region.peak);
-    const pair = peakPages(prefix + i, region, region.peak, data);
-    // A patch can promote any member. Cell heights cover all candidates
-    // and exclude the ports included in the region's visibility bounds.
-    let maxHeightZ = 0;
-    for (const cell of region.cells) {
-      maxHeightZ = Math.max(maxHeightZ, cell.bounds.maxHeightZ);
-    }
-    const bounds = { ...region.bounds, maxHeightZ };
+    // An immutable winner has its own exact anchor even when the primary
+    // spans billions of units. Editable pages retain their promotion range.
+    const origin = precomputed ? region.peak : region.fragment;
+    const data = precomputed
+      ? source.recipes[region.peak.rank]!
+      : resolveAssemblyRender(world, source.get(region.peak.id)!.request);
+    const pair = peakPages(prefix + i, origin, region.peak, data);
+    const bounds = precomputed ? source.chunks[region.peak.rank]!.bounds : promotionBounds(region);
     for (const page of [pair.plan, pair.isometric]) {
       register(page.id, {
-        originU: u,
-        originV: v,
+        originU: origin.u,
+        originV: origin.v,
         geometryRevision,
-        volumes: [volumeFor(bounds, u, v, page, page === pair.plan)],
+        volumes: [volumeFor(bounds, origin.u, origin.v, page, page === pair.plan)],
       });
     }
     peaks.push(pair);
-    silhouettes.push(coarseSilhouette(data));
+    silhouettes.push(precomputed ? source.silhouettes[region.peak.rank]! : coarseSilhouette(data));
   }
 
-  return {
+  const pages: SummaryPages<T> = {
     overview: { model, index, silhouettes },
     blocks: blocks.pages,
     peakPage(region, mode) {
       return peaks[region]![mode].id;
     },
+  };
+  return { pages, prefix, peaks, silhouettes, blocks };
+}
+
+/** The supplied index is already complete for both available cuts. */
+export function preparePyramidPages(
+  view: PyramidView,
+  world: CompiledWorldPack,
+  namespace: string,
+  register: (id: string, chunk: RenderChunk) => void,
+): SummaryPages {
+  return createPages(view.model, world, view.geometryRevision, namespace, view, register).pages;
+}
+
+export function prepareSummaryPages(
+  model: SummaryModel,
+  world: CompiledWorldPack,
+  geometryRevision: number,
+  namespace: string,
+  objects: ReadonlyMap<string, ObjectEntry>,
+  register: (id: string, chunk: RenderChunk) => void,
+): EditableSummaryPages {
+  const { regions } = model;
+  const { pages, prefix, peaks, silhouettes, blocks } = createPages(
+    model,
+    world,
+    geometryRevision,
+    namespace,
+    objects,
+    register,
+  );
+  return {
+    ...pages,
     prepareEdit(target, resolved, updates) {
       const { id } = target;
-      const patch = preparePatch!(id, resolved.actualHeight);
+      const patch = model.preparePatch(id, resolved.actualHeight);
       const first = updates.length;
       const changes: SummaryPageChange[] = [];
       const nextShapes = new Map<PeakPages, AssemblySilhouette>();
@@ -157,8 +195,9 @@ export function* prepareSummaryPages(
           changes.push({ regionIndex });
         }
         if ((peak.id !== current.id || peak.id === id) && !nextShapes.has(pair)) {
-          const data = peak.id === id ? resolved : resolve(peak);
-          const next = peakPages(prefix, pair.owner, peak, data);
+          const data =
+            peak.id === id ? resolved : resolveAssemblyRender(world, objects.get(peak.id)!.request);
+          const next = peakPages(prefix, pair.origin, peak, data);
           diffPage(updates, pair.isometric, next.isometric, 'coarse');
           diffPage(updates, pair.plan, next.plan, 'plan');
           nextShapes.set(pair, coarseSilhouette(data));
@@ -238,7 +277,7 @@ const MODE_ISO = 2;
  * or alternate viewMode chunks on first access without eagerly uploading unused pages.
  */
 export function createLazySummaryPages(
-  model: SummaryHierarchy,
+  model: SummaryTree,
   world: CompiledWorldPack,
   index: OverviewIndex,
   namespace: string,
@@ -247,7 +286,7 @@ export function createLazySummaryPages(
   installLive: (id: string, chunk: RenderChunk) => void,
 ): LazySummaryController {
   const { regions } = model;
-  const { geometryRevision } = index;
+  const geometryRevision = 0;
   const material = world.atlas.materials[0]!.id;
   const prefix = namespace + ':region:';
   const regionCount = regions.length;
@@ -294,7 +333,7 @@ export function createLazySummaryPages(
         const spec = specs[i]!;
         list[i] = {
           bounds: spec.bounds,
-          count: countBlockInstances(spec.cells, mode, spec.hasPeak),
+          count: countBlockInstances(spec.cells, mode),
         };
       }
       cache[part] = list;
@@ -329,9 +368,10 @@ export function createLazySummaryPages(
     const bit = mode === 'plan' ? MODE_PLAN : MODE_ISO;
     if (!(peakFlags[owner]! & bit)) {
       const ownerRegion = regions[owner]!;
+      const peak = ownerRegion.peak!;
       let data = peakData[owner];
       if (!data) {
-        data = resolve(ownerRegion.peak!);
+        data = resolve(peak);
         peakData[owner] = data;
         silhouettes[owner] = coarseSilhouette(data);
       }
@@ -340,29 +380,23 @@ export function createLazySummaryPages(
         ids = { plan: prefix + owner + ':plan', isometric: prefix + owner + ':coarse' };
         peakIds[owner] = ids;
       }
-      const { u, v } = ownerRegion.fragment;
+      const originU = peak.u;
+      const originV = peak.v;
       const page = makePage(ids[mode], 1, data.flatPart.material);
-      encode(
-        page,
-        0,
-        mode === 'plan' ? 'plan' : 'coarse',
-        ownerRegion.peak!.u - u,
-        ownerRegion.peak!.v - v,
-        0,
-        data,
-      );
-      let maxHeightZ = 0;
-      for (const cell of ownerRegion.cells) {
-        if (cell.bounds.maxHeightZ > maxHeightZ) {
-          maxHeightZ = cell.bounds.maxHeightZ;
-        }
-      }
-      const bounds = { ...ownerRegion.bounds, maxHeightZ };
+      encode(page, 0, mode === 'plan' ? 'plan' : 'coarse', 0, 0, 0, data);
+      const bounds: Bounds = {
+        minU: peak.u,
+        minV: peak.v,
+        minZ: 0,
+        maxU: peak.u + peak.spanU,
+        maxV: peak.v + peak.spanV,
+        maxHeightZ: peak.heightEnvelope,
+      };
       emit(page.id, {
-        originU: u,
-        originV: v,
+        originU,
+        originV,
         geometryRevision,
-        volumes: [volumeFor(bounds, u, v, page, mode === 'plan')],
+        volumes: [volumeFor(bounds, originU, originV, page, mode === 'plan')],
       });
       peakFlags[owner] = peakFlags[owner]! | bit;
     }
@@ -390,16 +424,7 @@ export function createLazySummaryPages(
       const id = pages[i]![mode];
       emit(
         id,
-        buildLazyBlockChunk(
-          id,
-          region,
-          spec.cells,
-          spec.bounds,
-          spec.hasPeak,
-          material,
-          geometryRevision,
-          mode,
-        ),
+        buildLazyBlockChunk(id, region, spec.cells, spec.bounds, material, geometryRevision, mode),
       );
     }
     blockFlags[part] = blockFlags[part]! | bit;
@@ -422,16 +447,7 @@ export function createLazySummaryPages(
       const id = pages[i]![mode];
       stageRegister(
         id,
-        buildLazyBlockChunk(
-          id,
-          region,
-          spec.cells,
-          spec.bounds,
-          spec.hasPeak,
-          material,
-          geometryRevision,
-          mode,
-        ),
+        buildLazyBlockChunk(id, region, spec.cells, spec.bounds, material, geometryRevision, mode),
       );
     }
     blockFlags[part] = blockFlags[part]! | bit;
@@ -465,9 +481,6 @@ export function createLazySummaryPages(
       peakPage(region, mode) {
         buildPeakMode(region, mode, installLive);
         return peakIds[region]![mode];
-      },
-      prepareEdit() {
-        throw new Error('Cannot patch a graph');
       },
     },
     stageRoot,

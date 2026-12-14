@@ -2,7 +2,7 @@ import { expect } from 'vitest';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
 import type { PlacedScene, SceneSnapshot } from '../src/layout.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../src/layout/detail.js';
-import type { SummaryHierarchy, SummaryModel } from '../src/layout/summary.js';
+import type { SummaryTree, SummaryModel } from '../src/layout/summary.js';
 import { createRegionView, type RegionView } from '../src/runtime/region-view.js';
 import { createSelector, type Selection } from '../src/runtime/selector.js';
 import type { Overview } from '../src/runtime/summary-pages.js';
@@ -112,13 +112,21 @@ function partition(owner: Part, entries: Member[] | Part[]): Part {
         return children[0]!;
       }
     } else if (kind === 'group') {
-      children.push(...(items as Part[]));
+      const sorted = (items as Part[]).sort((a, b) => a.v - b.v || a.u - b.u);
+      if (items.length <= 8) {
+        children.push(...sorted);
+      } else {
+        for (let i = 0; i < items.length; i += 8) {
+          children.push(split(sorted.slice(i, i + 8), u, v, side));
+        }
+      }
     }
     const members = kind === 'direct' ? (items as Member[]) : children.flatMap((c) => c.members);
     return { ...envelope(items), id: owner.id, kind, members, children, address: -1 };
   }
   const size = Math.max(owner.spanU, owner.spanV);
-  const side = entries.length <= 256 ? 16 : 2 ** Math.ceil(Math.log2(size));
+  const side =
+    entries.length <= (kind === 'group' ? 8 : 256) ? 16 : 2 ** Math.ceil(Math.log2(size));
   return split(entries, owner.u, owner.v, side);
 }
 
@@ -149,9 +157,23 @@ function sourceTree(scene: PlacedScene, heights: readonly number[]) {
       top = Math.max(top, item.top);
     }
     const part: Part = { ...box, top, id, children, members, kind: 'primary', address: -1 };
-    if (nested.length > 256) {
-      const groups = partition(part, nested);
-      children.push(...(direct.length ? [groups] : groups.children));
+    if (nested.length > 8) {
+      if (direct.length) {
+        const { u, v } = envelope(direct);
+        const bands = [
+          nested.filter((p) => p.v < v - 1),
+          nested.filter((p) => p.v === v - 1 && p.u < u - 1),
+          nested.filter((p) => p.v === v - 1 && p.u > u - 1),
+          nested.filter((p) => p.v > v - 1),
+        ];
+        for (const band of bands) {
+          if (band.length) {
+            children.push(partition(part, band));
+          }
+        }
+      } else {
+        children.push(...partition(part, nested).children);
+      }
     } else {
       children.push(...nested);
     }
@@ -174,7 +196,7 @@ function peak(rows: Member[]): Member | undefined {
   return best;
 }
 
-function matchParts(model: SummaryHierarchy, part: Part, i: number): void {
+function matchParts(model: SummaryTree, part: Part, i: number): void {
   const region = model.regions[i]!;
   part.address = i;
   const { bounds, children } = region;
@@ -222,7 +244,7 @@ function matchParts(model: SummaryHierarchy, part: Part, i: number): void {
 export function coverage(
   scene: PlacedScene,
   snapshot: SceneSnapshot,
-  overview: Overview,
+  overview: Overview<SummaryModel>,
   heights: number[],
 ) {
   const { model } = overview;
@@ -258,11 +280,16 @@ export function coverage(
   return { frame, rows };
 }
 
-function reference(scene: PlacedScene, model: SummaryHierarchy, heights: readonly number[]) {
+function reference(scene: PlacedScene, model: SummaryTree, heights: readonly number[]) {
   const { rows, root } = sourceTree(scene, heights);
   matchParts(model, root, model.root);
   const slots = new Map([...scene.containers, ...rows].map(({ id }, slot) => [id, slot]));
-  const positions = new Map(rows.map((r) => [r.u + ',' + r.v, r]));
+  const positions = new Int32Array(root.spanU * root.spanV).fill(-1);
+  const position = (u: number, v: number) => (v - root.v) * root.spanU + (u - root.u);
+  for (const row of rows) {
+    positions[position(row.u, row.v)] = row.rank;
+  }
+  const rowAt = (u: number, v: number) => rows[positions[position(u, v)]!];
 
   function verify(
     camera: ViewportCamera,
@@ -270,7 +297,7 @@ function reference(scene: PlacedScene, model: SummaryHierarchy, heights: readonl
     view: RegionView,
     history: Selection | undefined,
     unlimited: boolean | 'retained',
-    drawn?: Map<string, DrawnSupport>,
+    drawn?: DrawnSupport,
   ) {
     const active = new Set<number>();
     const parents = new Map<number, number>();
@@ -295,10 +322,10 @@ function reference(scene: PlacedScene, model: SummaryHierarchy, heights: readonl
     }
     function visit(part: Part, parent: number) {
       const i = part.address;
-      const extent = measure(part);
-      if (part.kind === 'primary' ? !intersects(camera, part) : !extent) {
+      if (!intersects(camera, part)) {
         return;
       }
+      const extent = measure(part);
       active.add(i);
       const owner = slots.get(part.id)!;
       if (part.kind === 'primary') {
@@ -350,6 +377,7 @@ function reference(scene: PlacedScene, model: SummaryHierarchy, heights: readonl
           // In plan, only a peak with neighbors in its own 8x8 cell has a base.
           if (
             drawn &&
+            !source.cells[0]?.far &&
             camera.mode === 'plan' &&
             part.members.some(
               (r) =>
@@ -361,12 +389,28 @@ function reference(scene: PlacedScene, model: SummaryHierarchy, heights: readonl
             bases.add(leader.rank);
           }
         }
-        for (const { runs } of source.cells) {
+        if (leader && source.cells[0]?.far) {
+          cover(leader);
+        }
+        for (const { runs, far } of source.cells) {
           for (let k = 0; k < runs.length; k += 6) {
             for (let j = 0; j < runs[k + 5]!; j++) {
               const u = source.fragment.u + runs[k]! + runs[k + 4]! * j;
               const v = source.fragment.v + runs[k + 1]!;
-              const row = positions.get(u + ',' + v);
+              if (far) {
+                // Every source corner is covered once. Empty slots between
+                // rows may be filled within a single far cell.
+                for (let x = u; x < u + runs[k + 2]!; x++) {
+                  for (let y = v; y < v + runs[k + 3]!; y++) {
+                    const row = rowAt(x, y);
+                    if (row) {
+                      cover(row);
+                    }
+                  }
+                }
+                continue;
+              }
+              const row = rowAt(u, v);
               if (!row || row.spanU !== runs[k + 2] || row.spanV !== runs[k + 3]) {
                 throw new Error(`Invalid support at ${u}, ${v}`);
               }
@@ -397,7 +441,7 @@ function reference(scene: PlacedScene, model: SummaryHierarchy, heights: readonl
         throw new Error(`Missing support for ${id}`);
       }
       if (drawn && visible[rank]) {
-        const actual = drawn.get(u + ',' + v);
+        const actual = drawn.get(u, v);
         const objects = Number(i >= 0);
         const blocks = Number(i < 0 || bases.has(rank));
         if (actual?.objects !== objects || actual.blocks !== blocks) {
@@ -443,7 +487,7 @@ function reference(scene: PlacedScene, model: SummaryHierarchy, heights: readonl
   return { rows, verify };
 }
 
-function isEditable(model: SummaryHierarchy): model is SummaryModel {
+function isEditable(model: SummaryTree): model is SummaryModel {
   return 'preparePatch' in model && typeof model.preparePatch === 'function';
 }
 

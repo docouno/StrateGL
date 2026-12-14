@@ -17,12 +17,7 @@ import {
 } from '../layout/columns.js';
 import type { LayoutGraph } from '../layout/model.js';
 import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
-import type {
-  SummaryCell,
-  SummaryHierarchy,
-  SummaryPeak,
-  SummaryRegion,
-} from '../layout/summary.js';
+import type { SummaryCell, SummaryPeak, SummaryRegion, SummaryTree } from '../layout/summary.js';
 import { ReadBudget, readPortSteps, readRow, tableSize } from '../layout/validation.js';
 import {
   copyPeakRecord,
@@ -78,7 +73,7 @@ export interface WireComplete extends Omit<CompleteDelivery, 'snapshot' | 'model
     };
     readonly chunks: WireChunks;
   };
-  readonly model: Omit<SummaryHierarchy, 'regions'> & {
+  readonly model: Omit<SummaryTree, 'regions'> & {
     readonly regions: (WireRegion & { readonly cells: readonly number[] })[];
     readonly cells: CellTable;
   };
@@ -626,10 +621,23 @@ export function* fromWire(
           parentId: null,
           ports: ports ? yield* readPortSteps(ports, id, budget) : EMPTY_PORTS,
         });
+        check(
+          root.bounds.minU === fragment.bounds.minU &&
+            root.bounds.minV === fragment.bounds.minV &&
+            root.bounds.minZ === fragment.bounds.minZ &&
+            root.bounds.maxU === fragment.bounds.maxU &&
+            root.bounds.maxV === fragment.bounds.maxV &&
+            root.bounds.maxHeightZ === fragment.bounds.maxHeightZ,
+          'Mismatched overview root bounds',
+        );
         const cells = yield* decodeCells(root.cells);
         const summary = root.peak === null ? null : decodePeak(input, root.peak);
         const peak = summary ? yield* copyPeakRecord(input, summary.rank, budget) : null;
-        return { ...delivery, root: { ...root, id, fragment, cells, peak: summary }, peak };
+        return {
+          ...delivery,
+          root: { ...root, id, fragment, bounds: fragment.bounds, cells, peak: summary },
+          peak,
+        };
       }
     }
     throw new RangeError('Missing overview root');
@@ -700,10 +708,24 @@ export function* fromWire(
       }
       cellLists.set(ranks, references);
     }
+    let bounds = region.bounds;
+    if (region.kind === 'primary') {
+      check(
+        bounds.minU === fragment.bounds.minU &&
+          bounds.minV === fragment.bounds.minV &&
+          bounds.minZ === fragment.bounds.minZ &&
+          bounds.maxU === fragment.bounds.maxU &&
+          bounds.maxV === fragment.bounds.maxV &&
+          bounds.maxHeightZ === fragment.bounds.maxHeightZ,
+        'Mismatched primary summary bounds',
+      );
+      bounds = fragment.bounds;
+    }
     regions.push({
       ...region,
       id: fragment.logicalContainerId,
       fragment,
+      bounds,
       peak: peak === null ? null : restorePeak(peak),
       cells: references,
     });

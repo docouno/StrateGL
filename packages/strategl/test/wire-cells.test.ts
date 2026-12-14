@@ -19,20 +19,18 @@ import { produceGraph } from './produce-graph.js';
 function registrations(regions: readonly SummaryRegion[]) {
   let uploads = 0;
   let bytes = 0;
-  const { pages } = drain(
-    prepareBlocks(
-      regions,
-      'material',
-      0,
-      'graph:',
-      (_, chunk) => {
-        uploads++;
-        for (const volume of chunk.volumes!) {
-          bytes += volume.geometry.byteLength + volume.attributes.byteLength;
-        }
-      },
-      false,
-    ),
+  const { pages } = prepareBlocks(
+    regions,
+    'material',
+    0,
+    'graph:',
+    (_, chunk) => {
+      uploads++;
+      for (const volume of chunk.volumes!) {
+        bytes += volume.geometry.byteLength + volume.attributes.byteLength;
+      }
+    },
+    false,
   );
   return { uploads, bytes, pages };
 }

@@ -81,14 +81,13 @@ it('requires the complete visible opening for the exact graph and projection', (
       bounds: { minU: 401, minV: 19, minZ: 0, maxU: 404, maxV: 21, maxHeightZ: 32 },
       address: null,
     },
-    stats: { detail: 'summary' as const, visibleInstances: 1, submittedInstances: 13505 },
+    stats: { detail: 'summary' as const, visibleInstances: 1, submittedInstances: 341 },
   };
   expect(matchesOpening(sample, expected)).toBe(true);
-  expect(matchesOpening(sample, openingReference(fixture, 'isometric'))).toBe(false);
   expect(() => openingReference({ ...fixture, sha256: 'different' }, 'plan')).toThrow();
   for (const change of [
     { stats: { ...sample.stats, submittedInstances: 2 } },
-    { stats: { ...sample.stats, submittedInstances: 13506 } },
+    { stats: { ...sample.stats, submittedInstances: 342 } },
     { stats: { ...sample.stats, visibleInstances: 2 } },
     { root: { ...sample.root, maxU: 100 } },
     { ground: { hit: null } },
@@ -103,7 +102,7 @@ it('requires the complete visible opening for the exact graph and projection', (
   const ready = { ...sample, stage: 'ready', target: { ...sample.target, address: { row: 5 } } };
   expect(matchesOpening(ready, expected)).toBe(true);
   expect(matchesOpening({ ...ready, ground: ground('c1') }, expected)).toBe(false);
-  expect(matchesOpening(ready, { ...expected, readyRows: 13506 })).toBe(false);
+  expect(matchesOpening(ready, { ...expected, readyRows: 342 })).toBe(false);
 });
 
 it('requires the root in overview and its coincident child in ready for both Zipf layouts', () => {
@@ -113,6 +112,10 @@ it('requires the root in overview and its coincident child in ready for both Zip
   ] as const) {
     for (const mode of ['plan', 'isometric'] as const) {
       const expected = openingReference({ shape: 'zipf', n, sha256 }, mode);
+      const otherMode = openingReference(
+        { shape: 'zipf', n, sha256 },
+        mode === 'plan' ? 'isometric' : 'plan',
+      );
       const [maxU, maxV] = expected.root;
       const [minU, minV, w, h, maxHeightZ] = expected.peak;
       const bounds = { minU, minV, minZ: 0, maxU: minU + w, maxV: minV + h, maxHeightZ };
@@ -132,6 +135,9 @@ it('requires the root in overview and its coincident child in ready for both Zip
         };
         expect(matchesOpening({ ...sample, ground: ground('c0') }, expected)).toBe(!ready);
         expect(matchesOpening({ ...sample, ground: ground('c1') }, expected)).toBe(ready);
+        if (ready) {
+          expect(matchesOpening({ ...sample, ground: ground('c1') }, otherMode)).toBe(false);
+        }
         expect(matchesOpening({ ...sample, ground: ground('c2') }, expected)).toBe(false);
         expect(matchesOpening(sample, expected)).toBe(false);
       }

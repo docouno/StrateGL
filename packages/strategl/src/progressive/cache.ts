@@ -592,7 +592,6 @@ async function hashWirePayload(
   hasher.u32(payload.index.fragmentCount);
   hasher.u32(payload.index.entityCount);
   await hashBuffer(payload.index.buffer);
-  hasher.f64(payload.overviewIndex.geometryRevision);
   hasher.u32(payload.overviewIndex.dimensions);
   await hashView(payload.overviewIndex.boxes);
   await hashView(payload.overviewIndex.indices);
@@ -843,7 +842,6 @@ function cloneWireBuffers(payload: WireComplete): ClonedWireBuffers {
     buffer: cloneBuf(rawIdx.buffer),
   };
   const overviewIndex: OverviewIndex = {
-    geometryRevision: rawOv.geometryRevision,
     dimensions: rawOv.dimensions,
     boxes: cloneF64(rawOv.boxes),
     indices: cloneU32(rawOv.indices),

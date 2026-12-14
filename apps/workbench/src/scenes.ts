@@ -16,6 +16,7 @@ import {
   type SceneSnapshot,
 } from 'strategl/layout';
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
+import { precomputedScene } from './precomputed.js';
 import type { PlacedPreset, ScenePreset } from './settings.js';
 
 function mixedGraph(): LayoutGraph {
@@ -60,8 +61,16 @@ function mixedGraph(): LayoutGraph {
 
 /** Leave placement, packing and the first camera fit to the engine for live graphs. */
 export function prepareSource(scene: ScenePreset, access: number) {
+  if (scene === 'precomputed') {
+    return {
+      kind: 'precomputed' as const,
+      source: precomputedScene(),
+      specimenSource: null,
+      options: { lod: { maxInstances: 32_000 } },
+    };
+  }
   if (scene !== 'progressive-mixed' && scene !== 'progressive-100k') {
-    return preparePreset(scene);
+    return { kind: 'placed' as const, ...preparePreset(scene) };
   }
   const large = scene === 'progressive-100k';
   const graph: GraphSource = {
@@ -79,6 +88,7 @@ export function prepareSource(scene: ScenePreset, access: number) {
     }),
   };
   return {
+    kind: 'graph' as const,
     graph,
     // Both presets put the root and the peak with the tallest envelope first.
     // These two targets are available as soon as the overview is presented.

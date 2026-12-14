@@ -20,9 +20,9 @@ export type { OverviewIndex } from './layout/overview-index.js';
 export type { RowAddress } from './layout/handle.js';
 export type {
   SummaryCell,
-  SummaryHierarchy,
   SummaryPeak,
   SummaryRegion,
+  SummaryTree,
   SummaryShape,
 } from './layout/summary.js';
 export type { ResourceId, SrgbColor } from './render/backend.js';

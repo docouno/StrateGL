@@ -1,27 +1,4 @@
 import type { LayoutGraph } from '../src/layout.js';
-import type { SummaryRegion, SummaryShape } from '../src/layout/summary.js';
-
-/** Send only the overview, keeping resident child links and source rows at the producer. */
-export function regionShape(part: SummaryRegion): SummaryShape {
-  return {
-    count: part.count,
-    occupiedArea: part.occupiedArea,
-    density: part.density,
-    heightSum: part.heightSum,
-    meanHeight: part.meanHeight,
-    peak: part.peak,
-    bounds: part.bounds,
-    id: part.id,
-    fragment: part.fragment,
-    fragmentIndex: part.fragmentIndex,
-    kind: part.kind,
-    level: part.level,
-    tileU: part.tileU,
-    tileV: part.tileV,
-    extent: part.extent,
-    cells: part.cells,
-  };
-}
 
 export function summaryGraph(): LayoutGraph {
   return {
@@ -38,6 +15,23 @@ export function summaryGraph(): LayoutGraph {
       heightEnvelope: i === 0 ? 4 : i === 9 || i === 12 ? 3 : 1,
       attributes: { metric: [0, 9, 12].includes(i) ? 1 : 0 },
     })),
+    landmarks: [],
+    edges: [],
+  };
+}
+
+export function broad(count: number, taller = 0): LayoutGraph {
+  const root = { id: 'R', parentId: null };
+  const children = Array.from({ length: count }, (_, i) => ({ id: 'c' + i, parentId: 'R' }));
+  return {
+    containers: [root, ...children],
+    nodes: [...children, root].flatMap(({ id }, i) =>
+      Array.from({ length: i < taller || (taller > 0 && id === root.id) ? 3 : 1 }, (_, j) => ({
+        id: id + '-' + j,
+        containerId: id,
+        heightEnvelope: i === 0 ? 8 : id === root.id ? 1 : 4,
+      })),
+    ),
     landmarks: [],
     edges: [],
   };

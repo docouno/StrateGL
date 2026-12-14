@@ -1,6 +1,6 @@
 import type { TargetIndex } from '../interaction/target-index.js';
 import { HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
-import type { SummaryHierarchy } from '../layout/summary.js';
+import type { SummaryTree } from '../layout/summary.js';
 import type { CameraView } from '../viewport/camera.js';
 import { visibleExtent, type Selection } from './selector.js';
 import { intersects } from './visibility.js';
@@ -33,7 +33,7 @@ function buffer(size: number): CutBuffer {
 // visible child follows the selector, or gets a summary under a closed goal.
 function refresh(
   index: TargetIndex,
-  model: SummaryHierarchy,
+  model: SummaryTree,
   camera: CameraView,
   old: Cut,
   goal: Cut,
@@ -54,20 +54,12 @@ function refresh(
     const desired = goal.level[i]!;
     let state = old.level[i] || desired || SUMMARY;
     // The selector already proved visibility for every part in its cut.
-    // For an open primary the footprint can outlive its last visible child.
     if (!desired && !intersects(camera, part.bounds)) {
       i = part.end;
       continue;
     }
-    const primary = part.kind === 'primary';
-    if (
-      (primary ? state !== SUMMARY && desired <= SUMMARY : !desired) &&
-      !visibleExtent(index, regions, i, camera)
-    ) {
-      if (!primary) {
-        i = part.end;
-        continue;
-      }
+    // Both a field and a summary block can outlive the last visible child.
+    if (state !== SUMMARY && desired <= SUMMARY && !visibleExtent(index, regions, i, camera)) {
       state = SUMMARY;
     }
     level[i] = state;
@@ -114,10 +106,7 @@ interface DetailTransition {
 
 /** Only the last submitted pair advances time. The selector owns the goal
  * until the next successful draw, including while a third cut is pending. */
-export function createDetailTransition(
-  index: TargetIndex,
-  model: SummaryHierarchy,
-): DetailTransition {
+export function createDetailTransition(index: TargetIndex, model: SummaryTree): DetailTransition {
   let buffers: [Pair, Pair] | undefined;
   let shown: Pair | undefined;
   let settled: Cut | undefined;

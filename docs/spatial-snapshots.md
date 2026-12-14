@@ -59,7 +59,7 @@ Use [the spatial index](picking-and-focus.md) to query visible chunks and pick s
 
 ## Caching a completed graph
 
-A [progressive graph installation](engine.md#opening-an-in-memory-graph) can reuse its complete geometry, summary hierarchy and matching indices. Supply `onSnapshot(snapshot)` on the graph source to receive an opaque, structured-cloneable `GraphSnapshot` (`format: 'strategl.graph.1'`, `version`) after a successful `ready` frame. The engine builds its compact wire-backed copy asynchronously in scheduled slices and stops on replacement, revocation or disposal. Keep that copy under the same authorization as the input.
+A [progressive graph installation](engine.md#opening-an-in-memory-graph) can reuse its complete geometry, summary tree and matching indices. Supply `onSnapshot(snapshot)` on the graph source to receive an opaque, structured-cloneable `GraphSnapshot` (`format: 'strategl.graph.1'`, `version`) after a successful `ready` frame. The engine builds its compact wire-backed copy asynchronously in scheduled slices and stops on replacement, revocation or disposal. Keep that copy under the same authorization as the input.
 
 To reuse the snapshot, supply it as `initialSnapshot` along with the entire current input and version. Synchronously inside `mount` or `setGraph`, the engine checks the format (`strategl.graph.1`) and all five version fields and clones only the fixed set of pooled backing `ArrayBuffer`s and view descriptors (O(1) object work, so the host may immediately transfer or discard its own buffers). Metadata cloning, SHA-256 verification, and structural/index validation run asynchronously without blocking the caller. Keep input records immutable until completion (or until `onSnapshot` finishes when saving).
 

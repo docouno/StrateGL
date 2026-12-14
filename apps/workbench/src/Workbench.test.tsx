@@ -4,7 +4,7 @@ import type { GraphState, RenderBackendState } from 'strategl';
 import { Controls } from './Controls.js';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { openSession } from './session.js';
-import { defaultSettings } from './settings.js';
+import { defaultSettings, type Settings } from './settings.js';
 import { Workbench } from './Workbench.js';
 
 const openSessionMock = vi.fn<typeof openSession>();

@@ -183,6 +183,13 @@ export const test = base.extend({
       const path = new URL(route.request().url()).pathname;
       const mime =
         path === '/' ? 'text/html' : path.endsWith('.css') ? 'text/css' : 'text/javascript';
+      if (path === '/assets/precomputed.bin') {
+        await route.fulfill({
+          contentType: 'application/octet-stream',
+          body: await readFile('dist' + path),
+        });
+        return;
+      }
       if (path !== '/' && !/^\/assets\/[\w.-]+\.(m?js|css)$/.test(path)) {
         await route.fulfill({ status: 404, body: 'Unknown asset' });
         return;

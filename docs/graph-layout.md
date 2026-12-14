@@ -26,6 +26,12 @@ make exec package=strategl command='node examples/nested-graph.mjs'
 
 Open [Workbench](workbench.md) at `/?scene=nested-graph&mode=plan` to inspect the same input. The example prints the original owner `root`, primary fragment `p:root`, physical block `b:root` and one free cell. The block is 5×6. Relative to its corner, the marker starts at (1, 1), the direct node at (1, 4) and the free cell at (3, 4).
 
+## Physical connections
+
+`GraphLayout.portalLinks` connects each child primary and each separate block of direct objects to its physical parent. The root has no outgoing link. `childId` and `parentId` identify physical rectangles. Use `fragmentId` for a primary and `id` for a leaf block. Logical entity IDs occupy a separate namespace.
+
+The points are Float64 offsets from the parent's top left. For a child at `(x, y)`, the link starts at `(x + 0.5, y)`, crosses the free lane above its shelf at `y - 0.5`, then follows the left inset at `x = 0.5` to `(0.5, 0)`. Coincident unary rectangles share one point. Each connection is stored once regardless of edge count. [Precomputed maps](precomputed-maps.md) preserve these links across technical group boundaries.
+
 ## Input and ownership
 
 `LayoutGraph` requires four dense arrays. All IDs are nonempty strings. Containers, nodes and landmarks share an ID namespace. Edge IDs are unique among edges and port IDs within their owner.

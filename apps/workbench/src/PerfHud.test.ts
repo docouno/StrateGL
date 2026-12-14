@@ -5,10 +5,11 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { PerfHud } from './PerfHud';
 import { PerfMonitor } from './perf-monitor.js';
 
-function setup() {
+function setup(pyramid: EngineStats['pyramid'] = null) {
   const host = document.createElement('div');
   const monitor = new PerfMonitor();
   const stats: EngineStats = {
+    pyramid,
     backend: 'webgl2',
     state: 'ready',
     error: null,
@@ -70,6 +71,26 @@ function setup() {
 }
 
 afterEach(() => vi.useRealTimers());
+
+it.each(['loading', 'error'] as const)(
+  'keeps the map status during wheel and drag input in the %s state',
+  (state) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { monitor, pointer, wheel } = setup(
+      state === 'error' ? { state, error: new Error('Missing map') } : { state, error: null },
+    );
+    const activity = state === 'error' ? 'unavailable' : 'loading';
+    expect(monitor.snapshot().activity).toBe(activity);
+    wheel(-1);
+    vi.advanceTimersByTime(120);
+    expect(monitor.snapshot()).toMatchObject({ activity, frame: null, fps: null });
+    pointer('pointerdown');
+    pointer('pointermove');
+    pointer('pointerup');
+    expect(monitor.snapshot()).toMatchObject({ activity, frame: null, fps: null });
+    monitor.detach();
+  },
+);
 
 it('measures separate drag frames until input goes quiet, including while held', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });

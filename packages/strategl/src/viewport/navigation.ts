@@ -1,4 +1,9 @@
-import { acceptsSurfaceKey, pathHasControl, type Surface } from './surface-events.js';
+import {
+  acceptsSurfaceKey,
+  pathHasControl,
+  type Surface,
+  type SurfaceKeys,
+} from './surface-events.js';
 import { observeSurfaceSize } from './surface-size.js';
 import type { ViewportCamera } from './camera.js';
 
@@ -12,6 +17,7 @@ interface Contact {
 interface PointerNavigation<Press> {
   /** Shared with host hover commands, pointer exits and scene resets. */
   readonly hoverRevision: number;
+  readonly keys: SurfaceKeys;
   canNavigate(): boolean;
   size(): { readonly width: number; readonly height: number };
   scale(): { readonly x: number; readonly y: number } | null;
@@ -485,7 +491,8 @@ export function attachNavigation<Press>(
     }
   }
 
-  function clearContacts(): void {
+  function reset(): void {
+    pointer?.keys.reset();
     startingId = undefined;
     pinch = null;
     press = null;
@@ -496,7 +503,7 @@ export function attachNavigation<Press>(
   }
 
   function blur(): void {
-    clearContacts();
+    reset();
     pointer?.clearHover();
   }
 
@@ -542,7 +549,7 @@ export function attachNavigation<Press>(
 
   function key(event: KeyboardEvent): void {
     if (
-      !acceptsSurfaceKey(event, surface, view) ||
+      !acceptsSurfaceKey(event, surface, view, pointer?.keys) ||
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
@@ -597,6 +604,7 @@ export function attachNavigation<Press>(
   surface.addEventListener('blur', blur, options);
   view.addEventListener('blur', blur, options);
   if (pointer) {
+    surface.addEventListener('keyup', pointer.keys.release, { ...options, capture: true });
     view.addEventListener(
       'pointerdown',
       (event) => {
@@ -615,7 +623,7 @@ export function attachNavigation<Press>(
     get trackingPress() {
       return press !== null;
     },
-    reset: clearContacts,
+    reset,
     recheck() {
       if (press !== null) {
         const contact = contacts[0]!;
@@ -628,7 +636,7 @@ export function attachNavigation<Press>(
       }
       disposed = true;
       abort.abort();
-      clearContacts();
+      reset();
     },
   };
 }

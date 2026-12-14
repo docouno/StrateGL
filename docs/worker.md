@@ -63,7 +63,7 @@ StrateGL builds private numeric columns and transfers their backing buffers once
 | --- | --- |
 | `onStart(execution, reason?)` | Execution starts on `worker` or `main`. Switching to the main thread issues another notification with a reason. |
 | `onOverview(result)` | The root, its promoted object and matching overview index passed validation. |
-| `onComplete(result)` | The snapshot, spatial index, summary hierarchy and overview index passed validation. |
+| `onComplete(result)` | The snapshot, spatial index, summary tree and overview index passed validation. |
 | `onError(reason)` | The run failed. No further results will arrive. |
 
 Before `onOverview`, the receiver validates the delivery structure, root bounds, peak identity, `members` bijectivity, `coverageChecksum` against the expanded cell runs, and `OverviewIndex`. This lightweight check catches transport corruption without repeating layout on the main thread. Use a trusted worker, since a producer controls both the data and checksum.

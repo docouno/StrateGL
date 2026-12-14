@@ -106,14 +106,16 @@ async function run(input, version, mode, path, expected, edgeCount) {
       async (mode) => (await import('/browser.mjs')).coverage(mode),
       mode,
     );
-    assert.equal(coverage.supports, expected.root.count);
+    assert.equal(coverage.supports, expected.root.supports);
 
     // Probe a hidden member on the opposite side, then navigate to the winner.
     const point = await page.evaluate(() => {
       const { root } = globalThis.opening.deliveries.overview;
       const { u, v, spanU } = root.fragment;
       const cells = root.peak.u < u + spanU / 2 ? [...root.cells].reverse() : root.cells;
-      const { runs } = cells.find((cell) => cell.count && cell.peakOffset === -1);
+      const { runs } = cells.find(
+        (cell) => cell.runs.length && (cell.far ? cell.blockCount : cell.peakOffset === -1),
+      );
       return globalThis.point(u + runs[0] + 0.5, v + runs[1] + 0.5);
     });
     await page.mouse.click(point.x, point.y);

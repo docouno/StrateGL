@@ -106,14 +106,23 @@ export interface Site extends Box {
   readonly rank: number;
 }
 
+export interface PlacedItem extends Box {
+  readonly rank: number;
+  readonly id: string;
+  readonly fragmentId: string;
+  readonly heightEnvelope: number;
+}
+
 export interface Group extends Box {
   readonly container: LayoutGraph['containers'][number];
   readonly containerIndex: number;
   readonly children: Group[];
   members: number[];
   readonly fragmentId: string;
+  index: number;
   nested: boolean;
   leaf?: Box & { grid: LayoutLeaf['grid']; sites: Site[]; units: number[] };
+  items?: PlacedItem[];
 }
 
 /** Child order follows the table even when a parent comes after its children. */
@@ -129,6 +138,7 @@ function* preorder(
   const order: Group[] = [];
   while (pending.length) {
     const group = pending.pop()!;
+    group.index = order.length;
     order.push(group);
     if (budget.spent()) {
       yield;
@@ -171,6 +181,7 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
       children: [],
       members: [],
       fragmentId: 'p:' + id,
+      index: 0,
       nested: false,
       u: 0,
       v: 0,
@@ -290,6 +301,7 @@ export function* prepareGraphFromColumns(
       children: [],
       members: [],
       fragmentId: 'p:' + id,
+      index: 0,
       nested: false,
       u: 0,
       v: 0,

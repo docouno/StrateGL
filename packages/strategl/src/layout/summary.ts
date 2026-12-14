@@ -4,18 +4,18 @@ import type { PackedColumnsResult } from './pack.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
 import type { Bounds, PackedFragment, SceneSnapshot } from './snapshot.js';
 import { drain } from './steps.js';
-import { buildSummaryTree, type DirectRow } from './summary-tree.js';
+import { defaultBetterItem, type ItemPeakComparator } from './summary-far.js';
 import {
-  buildGrid,
+  buildGridSteps,
   checkGridBox,
-  measureCell,
-  memberCell,
-  mergeChildGrids,
+  editGrid,
   type GridMember,
   type SharedCell,
   type SummaryCell,
   type SummaryGrid,
+  type SummaryItem,
 } from './summary-grid.js';
+import { buildSummaryTreeSteps, type SummaryRow, type SummarySource } from './summary-tree.js';
 
 export { RUN_STRIDE, type SummaryCell } from './summary-grid.js';
 
@@ -64,6 +64,8 @@ export interface SummaryRegion extends SummaryShape {
   readonly children: readonly number[];
   /** Source ranks in terminal parts, ordered by v, u and ID. */
   readonly rows: readonly number[];
+  /** True on frontier regions whose children/objects are not loaded in memory. */
+  readonly unloaded?: boolean;
 }
 
 export interface SummaryChange {
@@ -79,22 +81,24 @@ export interface SummaryPatch {
   commit(): void;
 }
 
-export interface SummaryHierarchy {
+export interface SummaryTree {
   readonly regions: readonly SummaryRegion[];
   readonly root: number;
   /** Primary part for each fragment. */
   readonly regionByFragment: Int32Array<ArrayBuffer>;
   /** Terminal part for each source rank, nodes first. */
   readonly regionByRank: Int32Array<ArrayBuffer>;
+  /** True when terminals only supply Coarse pages (no Full detail pages). */
+  readonly coarseOnly?: boolean;
 }
 
-export interface SummaryModel extends SummaryHierarchy {
+export interface SummaryModel extends SummaryTree {
   preparePatch(id: string, height: number): SummaryPatch | null;
 }
 
-interface Measure {
+interface Measure<T = SummaryPeak> {
   heightSum: number;
-  peak: SummaryPeak | null;
+  peak: T | null;
 }
 
 interface Reduction extends Measure {
@@ -105,24 +109,25 @@ interface Reduction extends Measure {
   occupiedArea: number;
 }
 
-type Leaf = Reduction & GridMember;
-type PeakComparator = (candidate: SummaryPeak, current: SummaryPeak) => boolean;
+type Leaf = Reduction & GridMember & { peak: SummaryPeak };
+type Candidate = Pick<SummaryPeak, 'id' | 'height'>;
+type PeakComparator<T> = (candidate: T, current: T) => boolean;
 
-function defaultBetterPeak(candidate: SummaryPeak, current: SummaryPeak): boolean {
+function defaultBetterPeak<T extends Candidate>(candidate: T, current: T): boolean {
   return (
     candidate.height > current.height ||
     (candidate.height === current.height && candidate.id < current.id)
   );
 }
 
-function measure(
-  children: Reduction[],
-  betterPeak: PeakComparator,
-  changed?: Reduction,
-  next?: Measure,
-): Measure {
+function measure<T extends Candidate>(
+  children: readonly Measure<T>[],
+  betterPeak: PeakComparator<T> = defaultBetterPeak,
+  changed?: Measure<T>,
+  next?: Measure<T>,
+): Measure<T> {
   let heightSum = 0;
-  let peak: SummaryPeak | null = null;
+  let peak: T | null = null;
   for (const child of children) {
     const value = child === changed ? next! : child;
     heightSum += value.heightSum;
@@ -134,7 +139,7 @@ function measure(
   return { heightSum, peak };
 }
 
-function join(children: Reduction[], betterPeak: PeakComparator): Reduction {
+function join(children: Reduction[], betterPeak: PeakComparator<SummaryPeak>): Reduction {
   const parent: Reduction = {
     ...measure(children, betterPeak),
     children,
@@ -149,29 +154,36 @@ function join(children: Reduction[], betterPeak: PeakComparator): Reduction {
   return parent;
 }
 
-function reduce(children: Reduction[], betterPeak: PeakComparator): Reduction {
+function reduce<T>(children: readonly T[], combine: (group: T[]) => T): T {
   while (children.length > SPATIAL_NODE_SIZE) {
-    const parents: Reduction[] = [];
+    const parents: T[] = [];
     for (let i = 0; i < children.length; i += SPATIAL_NODE_SIZE) {
-      parents.push(join(children.slice(i, i + SPATIAL_NODE_SIZE), betterPeak));
+      parents.push(combine(children.slice(i, i + SPATIAL_NODE_SIZE)));
     }
     children = parents;
   }
-  return join(children, betterPeak);
+  return combine(children.slice());
+}
+
+/** The producer and resident model sum terminal batches in the same order. */
+export function reduceSummary<T extends Candidate>(children: readonly Measure<T>[]): Measure<T> {
+  return reduce(children, (group) => measure(group));
 }
 
 function checkHeight(height: number, envelope: number): void {
   check(Number.isFinite(height) && height >= 0 && height <= envelope, 'Invalid summary height');
 }
 
-function* assembleHierarchy(
-  snapshot: SceneSnapshot,
-  direct: DirectRow[][],
+function* assembleTree(
+  source: SummarySource,
+  direct: SummaryRow[][],
   leaves: Leaf[],
-  betterPeak: PeakComparator,
-): Generator<void, { hierarchy: SummaryHierarchy; grids: SummaryGrid[] }> {
-  const { fragments } = snapshot;
-  const { order, regionByFragment, regionByRank } = yield* buildSummaryTree(snapshot, direct);
+  editable: boolean,
+  betterPeak: PeakComparator<SummaryPeak>,
+  betterItem: ItemPeakComparator,
+): Generator<void, { tree: SummaryTree; grids: SummaryGrid[] }> {
+  const { fragments } = source;
+  const { order, regionByFragment, regionByRank } = yield* buildSummaryTreeSteps(source, direct);
   const regions = new Array<SummaryRegion>(order.length);
   const branches = new Array<Reduction>(order.length);
   const grids = new Array<SummaryGrid>(order.length);
@@ -188,7 +200,9 @@ function* assembleHierarchy(
       yield;
     }
     for (const rank of rows) {
-      members.push(leaves[rank]!);
+      const leaf = leaves[rank]!;
+      leaf.order = members.length;
+      members.push(leaf);
     }
     offsets.push(members.length);
   }
@@ -198,46 +212,54 @@ function* assembleHierarchy(
     const fragment = fragments[fragmentIndex]!;
     const branch = reduce(
       rows.length ? rows.map((rank) => leaves[rank]!) : children.map((index) => branches[index]!),
-      betterPeak,
+      (group) => join(group, betterPeak),
     );
     branches[i] = branch;
     branch.regionIndex = i;
-    const { peak, count, occupiedArea } = branch;
+    const { peak, count, heightSum, occupiedArea } = branch;
     if (count >= 1024 || i % 16 === 0) {
       yield;
     }
     const end = children.length ? regions[children.at(-1)!]!.end : i + 1;
-    let grid: SummaryGrid;
-    if (children.length === 1) {
-      const only = regions[children[0]!]!.fragment;
-      if (
-        only.u === fragment.u &&
-        only.v === fragment.v &&
-        only.spanU === fragment.spanU &&
-        only.spanV === fragment.spanV
-      ) {
-        grid = grids[children[0]!]!;
-      } else {
-        grid = yield* buildGrid(fragment, members, offsets[i]!, offsets[end]!, peak, shared);
-      }
-    } else if (children.length > 1 && children.every((c) => regions[c]!.fragment === fragment)) {
-      // Every child uses the exact same fragment origin and cell partition: merge bottom-up in O(cells).
-      grid = yield* mergeChildGrids(
-        fragment,
-        children.map((c) => grids[c]!),
-        peak,
-      );
-    } else {
-      grid = yield* buildGrid(fragment, members, offsets[i]!, offsets[end]!, peak, shared);
-    }
+    const only = children.length === 1 ? order[children[0]!] : undefined;
+    // Equal unary frames have exactly the same members, grid and peak.
+    const grid =
+      only &&
+      only.exact === part.exact &&
+      only.bounds.minU === bounds.minU &&
+      only.bounds.minV === bounds.minV &&
+      only.bounds.maxU === bounds.maxU &&
+      only.bounds.maxV === bounds.maxV &&
+      fragments[only.fragmentIndex]!.u === fragment.u &&
+      fragments[only.fragmentIndex]!.v === fragment.v &&
+      fragments[only.fragmentIndex]!.spanU === fragment.spanU &&
+      fragments[only.fragmentIndex]!.spanV === fragment.spanV
+        ? grids[children[0]!]!
+        : yield* buildGridSteps(
+            fragment,
+            bounds,
+            members,
+            offsets[i]!,
+            offsets[end]!,
+            peak,
+            part.exact,
+            shared,
+            editable,
+            betterItem,
+          );
     grids[i] = grid;
-    const { heightSum } = grid;
-    const area =
-      part.kind === 'primary'
-        ? fragment.spanU * fragment.spanV
-        : (bounds.maxU - bounds.minU) * (bounds.maxV - bounds.minV);
+    const area = (bounds.maxU - bounds.minU) * (bounds.maxV - bounds.minV);
     regions[i] = {
-      ...part,
+      kind: part.kind,
+      fragmentIndex: part.fragmentIndex,
+      children: part.children,
+      rows: part.rows,
+      level: part.level,
+      tileU: part.tileU,
+      tileV: part.tileV,
+      extent: part.extent,
+      parent: part.parent,
+      bounds: part.cullingBounds ?? bounds,
       id: fragment.logicalContainerId,
       fragment,
       end,
@@ -251,7 +273,7 @@ function* assembleHierarchy(
     };
   }
   return {
-    hierarchy: { regions, root: 0, regionByFragment, regionByRank },
+    tree: { regions, root: 0, regionByFragment, regionByRank },
     grids,
   };
 }
@@ -274,7 +296,7 @@ export function* prepareSummaries(
     'Summary regions do not support corridors or routed edges',
   );
   const byId = new Map<string, Leaf>();
-  const direct = new Array<DirectRow[]>(fragments.length);
+  const direct = Array.from({ length: fragments.length }, (): SummaryRow[] => []);
   const leaves = new Array<Leaf>(snapshot.nodes.length + snapshot.landmarks.length);
   let scanned = 0;
   for (const [index, chunk] of snapshot.chunks.entries()) {
@@ -310,6 +332,7 @@ export function* prepareSummaries(
         };
         checkHeight(peak.height, peak.heightEnvelope);
         const leaf: Leaf = {
+          order: 0,
           count: 1,
           occupiedArea: peak.spanU * peak.spanV,
           heightSum: peak.height,
@@ -336,21 +359,23 @@ export function* prepareSummaries(
           maxPortZ = Math.max(maxPortZ, z);
         }
         // Keep the packed height on the public peak even when a port extends its bounds.
-        const directRow = maxPortZ > peak.heightEnvelope ? { ...peak, maxPortZ } : peak;
-        (direct[fragmentIndex] ??= []).push(directRow);
+        const directRow: SummaryRow = maxPortZ > peak.heightEnvelope ? { ...peak, maxPortZ } : peak;
+        direct[fragmentIndex]!.push(directRow);
         byId.set(id, leaf);
         leaves[peak.rank] = leaf;
       }
     }
   }
 
-  const { hierarchy, grids } = yield* assembleHierarchy(
+  const { tree, grids } = yield* assembleTree(
     snapshot,
     direct,
     leaves,
+    true,
     defaultBetterPeak,
+    defaultBetterItem,
   );
-  const { regions, root, regionByFragment, regionByRank } = hierarchy;
+  const { regions, root, regionByFragment, regionByRank } = tree;
   return {
     regions,
     root,
@@ -366,6 +391,7 @@ export function* prepareSummaries(
       const replacement = { ...leaf.peak, height };
       const path: { branch: Reduction; value: Measure }[] = [];
       const changes: SummaryChange[] = [];
+      const commitCells: (() => void)[] = [];
       let branch: Reduction = leaf;
       let value: Measure = { peak: replacement, heightSum: height };
       let visited = 1;
@@ -380,20 +406,12 @@ export function* prepareSummaries(
           if (previous && grids[previous.regionIndex] === grid) {
             changes.push({ ...previous, regionIndex: i });
           } else {
-            const cells = [memberCell(region.cells, region.fragment, replacement)];
-            if (peak.id !== region.peak!.id) {
-              const other = peak.id === id ? region.peak! : peak;
-              const cell = memberCell(region.cells, region.fragment, other);
-              if (cell !== cells[0]) {
-                cells.push(cell);
-              }
+            const edit = editGrid(grid, region.fragment, leaf, replacement, region.peak!, peak);
+            visited += edit.visited;
+            if (edit.commit) {
+              commitCells.push(edit.commit);
             }
-            const nextCells = cells.map((index) => {
-              const group = grid.groups[index]!;
-              visited += group.length;
-              return measureCell(grid.cells[index]!, group, peak, replacement);
-            });
-            changes.push({ regionIndex: i, cells, nextCells, peak });
+            changes.push({ regionIndex: i, cells: edit.cells, nextCells: edit.nextCells, peak });
           }
         }
         if (!branch.parent) {
@@ -416,6 +434,9 @@ export function* prepareSummaries(
                 meanHeight: value.heightSum / branch.count,
               });
             }
+          }
+          for (const commit of commitCells) {
+            commit();
           }
           for (const { regionIndex, cells, nextCells } of changes) {
             for (let i = 0; i < cells.length; i++) {
@@ -440,13 +461,13 @@ export interface ColumnarSummaryInput {
 }
 
 /**
- * Build the immutable SummaryHierarchy directly from freshly packed progressive columns.
+ * Build the immutable SummaryTree directly from freshly packed progressive columns.
  * Uses encoded UTF-16 ID comparison for exact peak tie-breaking without string tables.
  */
 export function* prepareGraphSummaries(
   packed: PackedColumnsResult,
   input: ColumnarSummaryInput,
-): Generator<void, SummaryHierarchy> {
+): Generator<void, SummaryTree> {
   const { snapshot, posU, posV, fragOfRank, entityChunk, entityRow } = packed;
   const { fragments } = snapshot;
   const { nodeCount, landmarkCount, spanU, spanV, envelopes, heights, compareRankId, raisedPorts } =
@@ -459,7 +480,7 @@ export function* prepareGraphSummaries(
       raisedMap.set(raisedPorts.ranks[i]!, raisedPorts.maxZ[i]!);
     }
   }
-  const direct = new Array<DirectRow[]>(fragments.length);
+  const direct = Array.from({ length: fragments.length }, (): SummaryRow[] => []);
   const leaves = new Array<Leaf>(total);
   for (let rank = 0; rank < total; rank++) {
     if (rank && !(rank % 1024)) {
@@ -490,30 +511,36 @@ export function* prepareGraphSummaries(
       height,
     };
     const leaf: Leaf = {
+      order: 0,
       count: 1,
       occupiedArea: su * sv,
       heightSum: height,
       peak,
     };
     const maxPortZ = raisedMap?.get(rank);
-    const directRow =
+    const directRow: SummaryRow =
       maxPortZ !== undefined && maxPortZ > heightEnvelope ? { ...peak, maxPortZ } : peak;
-    (direct[fragmentIndex] ??= []).push(directRow);
+    direct[fragmentIndex]!.push(directRow);
     leaves[rank] = leaf;
   }
-  const betterPeak: PeakComparator = (candidate, current) =>
+  const betterPeak: PeakComparator<SummaryPeak> = (candidate, current) =>
     candidate.height > current.height ||
     (candidate.height === current.height && compareRankId(candidate.rank, current.rank) < 0);
-  const { hierarchy } = yield* assembleHierarchy(
+  const betterItem: ItemPeakComparator = (candidate: SummaryItem, current: SummaryItem) =>
+    betterPeak(candidate as SummaryPeak, current as SummaryPeak);
+  const { tree } = yield* assembleTree(
     {
-      ...snapshot,
+      fragments,
+      containers: snapshot.containers,
       // buildSummaryTree only reads nodes.length + landmarks.length to size regionByRank.
       nodes: { length: nodeCount } as SceneSnapshot['nodes'],
       landmarks: { length: landmarkCount } as SceneSnapshot['landmarks'],
     },
     direct,
     leaves,
+    false,
     betterPeak,
+    betterItem,
   );
-  return hierarchy;
+  return tree;
 }

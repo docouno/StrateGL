@@ -1,9 +1,10 @@
 import type { Box, Group, PreparedGraph, Site } from './graph.js';
 import type { LayoutOptions } from './model.js';
+import { SLOT_PITCH } from './summary-partition.js';
 import { stableSort } from './summary-sort.js';
 import { ReadBudget } from './validation.js';
 
-export const SLOT_PITCH = 2;
+export { SLOT_PITCH };
 
 type Size = Pick<Box, 'spanU' | 'spanV'>;
 

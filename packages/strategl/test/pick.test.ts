@@ -1862,6 +1862,7 @@ it.each(['isometric', 'plan'] as const)(
       yCss: 32,
     });
     expect(hit).toEqual({
+      storage: 'snapshot',
       kind: 'background',
       geometryRevision: empty.geometryRevision,
       worldPoint: { u: 10, v: 20, z: 0 },
@@ -2096,6 +2097,7 @@ it('validates input on zero viewports and protects typed-array reads on visited 
   const query = { ...f, ...projected(f.camera, 17.5, 17.5, 0) };
   const zero = { ...query, camera: { ...f.camera, widthCss: 0 } };
   expect(pick(zero)).toEqual({
+    storage: 'snapshot',
     kind: 'background',
     geometryRevision: 7,
     worldPoint: { u: 0, v: 0, z: 0 },
