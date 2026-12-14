@@ -68,7 +68,7 @@ export async function inspect() {
   const { overview, complete } = globalThis.opening.deliveries;
   if (!complete) {
     return {
-      primaries: globalThis.opening.log.primaries,
+      primaries: await globalThis.opening.log.primariesPromise,
       root: await rootData(overview.root, overviewMembers(overview)),
     };
   }
@@ -124,7 +124,7 @@ export async function open(path, version, mode) {
   const input = await (await fetch('/input.json')).json();
   const states = [];
   const events = [];
-  const probe = (globalThis.opening = createProbe());
+  const probe = (globalThis.opening = createProbe(false, input.containers));
   const graph = { input, version };
   if (path === 'custom') {
     graph.workerFactory = () => new globalThis.Worker('/custom.mjs', { type: 'module' });

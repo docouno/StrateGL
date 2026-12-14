@@ -88,6 +88,27 @@ function* packChildren(
   };
 }
 
+function splitLeafSlice(
+  members: number[],
+  spanU: Uint32Array,
+  spanV: Uint32Array,
+  sites: Site[],
+  units: number[],
+  start: number,
+  end: number,
+): void {
+  for (let i = start; i < end; i++) {
+    const rank = members[i]!;
+    const su = spanU[rank]!;
+    const sv = spanV[rank]!;
+    if (su === 1 && sv === 1) {
+      units.push(rank);
+    } else {
+      sites.push({ rank, spanU: su, spanV: sv, u: 0, v: 0 });
+    }
+  }
+}
+
 function* packLeaf(
   members: number[],
   { spanU, spanV }: PreparedGraph,
@@ -96,15 +117,19 @@ function* packLeaf(
 ): Generator<void, NonNullable<Group['leaf']>> {
   const sites: Site[] = [];
   const units: number[] = [];
-  for (const rank of members) {
-    if (budget.spent()) {
+  for (let start = 0; start < members.length; start += 16_384) {
+    if (start > 0) {
       yield;
     }
-    if (spanU[rank] === 1 && spanV[rank] === 1) {
-      units.push(rank);
-    } else {
-      sites.push({ rank, spanU: spanU[rank]!, spanV: spanV[rank]!, u: 0, v: 0 });
-    }
+    splitLeafSlice(
+      members,
+      spanU,
+      spanV,
+      sites,
+      units,
+      start,
+      Math.min(members.length, start + 16_384),
+    );
   }
 
   const occupied = units.length;

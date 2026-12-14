@@ -1,4 +1,3 @@
-import { afterRead, type ReadSignal } from '../guards.js';
 import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../render/backend.js';
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
@@ -67,7 +66,7 @@ export function makePage(id: string, rows: number, fallback: string): Page {
     id,
     geometry: new Float64Array(rows * 6),
     attributes: new Float32Array(rows * 4),
-    materials: new Array<string>(rows).fill(fallback),
+    materials: fallback ? new Array<string>(rows).fill(fallback) : [],
   };
 }
 
@@ -179,17 +178,16 @@ export function assemblyRequest(
   spanV: number,
   heightEnvelope: number,
   accents: ReadonlyMap<string, string>,
-  signal?: ReadSignal,
 ): ObjectEntry['request'] {
   const footprint = [spanU, spanV] as const;
-  const accent = accents.get(afterRead(record.containerId, signal));
+  const accent = accents.get(record.containerId);
   return {
     source:
       landmarkKind === undefined
         ? { type: 'node', footprint, heightEnvelope }
         : { type: 'landmark', kind: landmarkKind, footprint, heightEnvelope },
     view: { mode: 'isometric' },
-    attributes: afterRead(record.attributes, signal),
+    attributes: record.attributes,
     ...(accent === undefined ? {} : { appearance: { accent } }),
   };
 }
@@ -199,7 +197,6 @@ export function prepareRows(
   chunk: Chunk,
   world: CompiledWorldPack,
   accents: ReadonlyMap<string, string>,
-  signal?: ReadSignal,
 ): PreparedRow[] {
   return (['nodes', 'landmarks'] as const).flatMap((kind) => {
     const col = chunk[kind];
@@ -212,12 +209,11 @@ export function prepareRows(
         col.spanV[row]!,
         col.heightEnvelope[row]!,
         accents,
-        signal,
       );
       const rank = kind === 'nodes' ? index : snapshot.nodes.length + index;
       return {
         rank,
-        recipe: resolveAssemblyRender(world, request, undefined, signal),
+        recipe: resolveAssemblyRender(world, request),
         record,
         request,
         u: col.u[row]!,

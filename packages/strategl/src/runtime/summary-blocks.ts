@@ -96,7 +96,7 @@ function encodeBlocks(
   const batches: Batch[] = [];
   for (let copies = 1; copies <= MAX_COPIES; copies++) {
     if (counts[copies]) {
-      batches[copies] = { copies, page: makePage(id, counts[copies]!, material), rows: 0 };
+      batches[copies] = { copies, page: makePage(id, counts[copies]!, ''), rows: 0 };
     }
   }
   for (const cell of cells) {
@@ -364,4 +364,124 @@ export function* prepareBlocks(
   }
 
   return { pages, prepareEdit };
+}
+
+/**
+ * Partition an immutable region's cells into block tiles and build GPU chunks lazily
+ * for only the requested ViewMode (plan or isometric).
+ */
+export function partitionRegionTiles(region: SummaryRegion): {
+  readonly bounds: Bounds;
+  readonly cells: readonly SummaryCell[];
+  readonly hasPeak: boolean;
+}[] {
+  const { cells } = region;
+  // Immutable progressive regions are never patched; coarser 64-unit tiles keep VBO count bounded.
+  const side = GRAPH_ROOT_PAGE_SIZE;
+  const buckets = new Map<string, SummaryCell[]>();
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i]!;
+    if (cell.count) {
+      const key = Math.floor(cell.v / side) + ':' + Math.floor(cell.u / side);
+      let list = buckets.get(key);
+      if (!list) {
+        list = [];
+        buckets.set(key, list);
+      }
+      list.push(cell);
+    }
+  }
+  const tiles: { bounds: Bounds; cells: SummaryCell[]; hasPeak: boolean }[] = [];
+  for (const group of buckets.values()) {
+    if (group.length === 1 && !group[0]!.blockCount) {
+      continue;
+    }
+    let minU = Infinity;
+    let minV = Infinity;
+    let maxU = -Infinity;
+    let maxV = -Infinity;
+    let maxHeightZ = 0;
+    let promoted = false;
+    for (const c of group) {
+      if (c.bounds.minU < minU) {
+        minU = c.bounds.minU;
+      }
+      if (c.bounds.minV < minV) {
+        minV = c.bounds.minV;
+      }
+      if (c.bounds.maxU > maxU) {
+        maxU = c.bounds.maxU;
+      }
+      if (c.bounds.maxV > maxV) {
+        maxV = c.bounds.maxV;
+      }
+      if (c.bounds.maxHeightZ > maxHeightZ) {
+        maxHeightZ = c.bounds.maxHeightZ;
+      }
+      if (c.peakOffset !== -1) {
+        promoted = true;
+      }
+    }
+    tiles.push({
+      bounds: { minU, minV, minZ: 0, maxU, maxV, maxHeightZ },
+      cells: group,
+      hasPeak: promoted,
+    });
+  }
+  return tiles;
+}
+
+/** Compute the exact GPU instance count for one block tile without allocating buffers. */
+export function countBlockInstances(
+  cells: readonly SummaryCell[],
+  mode: ViewMode,
+  hasPeakCell: boolean,
+): number {
+  const plan = mode === 'plan';
+  let total = 0;
+  for (let c = 0; c < cells.length; c++) {
+    const cell = cells[c]!;
+    const { runs } = cell;
+    let offset = hasPeakCell && (!plan || !cell.blockCount) ? cell.peakOffset : -1;
+    for (let i = 0; i < runs.length; i += RUN_STRIDE) {
+      const size = runSize(runs, i);
+      for (let n = runs[i + 5]!; n > 0; n -= size) {
+        const copies = Math.min(n, size);
+        if (offset >= 0 && offset < copies) {
+          total += copies - 1;
+        } else {
+          total += 1;
+        }
+        offset -= copies;
+      }
+    }
+  }
+  return total;
+}
+
+export function buildLazyBlockChunk(
+  id: string,
+  region: SummaryRegion,
+  cells: readonly SummaryCell[],
+  bounds: Bounds,
+  hasPeakCell: boolean,
+  material: string,
+  geometryRevision: number,
+  mode: ViewMode,
+): RenderChunk {
+  const { u, v } = region.fragment;
+  const batches = encodeBlocks(id, cells, material, mode, hasPeakCell ? 'fixed' : 'none');
+  return {
+    originU: u,
+    originV: v,
+    geometryRevision,
+    volumes: batches.map(({ copies, page }) => {
+      const volume = volumeFor(bounds, u, v, page, mode === 'plan');
+      return {
+        ...volume,
+        material,
+        template: copies > 1 ? template(mode, copies) : volume.template,
+      };
+    }),
+  };
 }

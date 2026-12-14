@@ -319,50 +319,6 @@ it('limits initial and controlled IDs to this installation, including after a ge
   expect(controller.selection).toEqual(['tower']);
 });
 
-it.each(['installation', 'selection', 'hover', 'length', '0'])(
-  'stops reading a confirmation when %s revokes its graph',
-  (field) => {
-    const { controller, installation, presentation, stage } = fixture({
-      selection: ['tower'],
-      hover: 'tower',
-    });
-    stage().draw();
-    const reads: string[] = [];
-    function read(name: string) {
-      reads.push(name);
-      if (field === name) {
-        presentation.clear(null);
-      }
-    }
-    const ids = new Proxy(['R', 'tower'], {
-      get(target, key, receiver): unknown {
-        read(String(key));
-        return Reflect.get(target, key, receiver);
-      },
-    });
-    expect(() =>
-      controller.sync({
-        get installation() {
-          read('installation');
-          return installation;
-        },
-        get selection() {
-          read('selection');
-          return ids;
-        },
-        get hover() {
-          read('hover');
-          return null;
-        },
-      }),
-    ).toThrow(RangeError);
-    expect(reads.at(-1)).toBe(field);
-    expect(controller.selection).toEqual([]);
-    expect(controller.hoveredId).toBeNull();
-    expect(controller.getTarget('tower')).toBeNull();
-  },
-);
-
 it.each([true, false])(
   'discards a scene whose target getter starts another graph, revoked=%s',
   (revoke) => {

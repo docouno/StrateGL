@@ -3,7 +3,8 @@ include .devkit/runtime/devkit.mk
 PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
 WEBGL_ARTIFACTS_DIR ?= .artifacts/webgl
 TRANSFER_ARTIFACTS_DIR ?= .artifacts/23-adapt-detail-across-regions/transfer
-OPENING_DIR := $(CURDIR)/.artifacts/25
+OPENING_DIR ?= .artifacts/25
+OPENING_DIR_ABS := $(abspath $(OPENING_DIR))
 
 .PHONY: test-webgl update-workbench-snapshots
 update-workbench-snapshots: snapshot_mount = --mount "type=bind,src=$(CURDIR)/apps/workbench/webgl/baselines,dst=/workspace/apps/workbench/webgl/baselines"
@@ -91,20 +92,20 @@ benchmark-detail:
 
 .PHONY: opening-inputs opening-routes test-opening benchmark-opening
 opening-inputs:
-	@mkdir -p "$(OPENING_DIR)/inputs"
+	@mkdir -p "$(OPENING_DIR_ABS)/inputs"
 	@docker run --rm --init --network none --user "$$(id -u):$$(id -g)" --env HOME=/tmp \
-		-v "$(CURDIR)/docs/adr/packing:/study:ro" -v "$(OPENING_DIR)/inputs:/inputs" \
+		-v "$(CURDIR)/docs/adr/packing:/study:ro" -v "$(OPENING_DIR_ABS)/inputs:/inputs" \
 		-w /study "$(PLAYWRIGHT_IMAGE)" node opening.mjs inputs /inputs
 
 opening-routes:
 	@$(MAKE) --no-print-directory build package=strategl
-	@mkdir -p "$(OPENING_DIR)"
-	@$(MAKE) --no-print-directory exec command='node docs/adr/packing/opening.mjs routes' > "$(OPENING_DIR)/routes.jsonl"
-	@cat "$(OPENING_DIR)/routes.jsonl"
+	@mkdir -p "$(OPENING_DIR_ABS)"
+	@$(MAKE) --no-print-directory exec command='node docs/adr/packing/opening.mjs routes' > "$(OPENING_DIR_ABS)/routes.jsonl"
+	@cat "$(OPENING_DIR_ABS)/routes.jsonl"
 
 test-opening: opening-inputs
 	@set -eu; \
-		results=$$(mktemp -d "$(OPENING_DIR)/matrix.XXXXXXXX"); \
+		results=$$(mktemp -d "$(OPENING_DIR_ABS)/matrix.XXXXXXXX"); \
 		printf 'Opening matrix: %s\n' "$$results"; \
 		docker run --rm --init --network none --shm-size=512m \
 			--user "$$(id -u):$$(id -g)" --env HOME=/tmp --env OPENING_CASES \
@@ -112,7 +113,7 @@ test-opening: opening-inputs
 			-v "$(CURDIR)/packages/strategl:/workspace/packages/strategl:ro" \
 			-v "$(CURDIR)/packages/strategl/opening:/workspace/apps/workbench/opening:ro" \
 			-v "$(CURDIR)/apps/workbench/node_modules:/workspace/apps/workbench/node_modules:ro" \
-			-v "$(OPENING_DIR)/inputs:/inputs:ro" -v "$$results:/probe" \
+			-v "$(OPENING_DIR_ABS)/inputs:/inputs:ro" -v "$$results:/probe" \
 			-w /workspace/packages/strategl "$(PLAYWRIGHT_IMAGE)" \
 			sh -ec 'node node_modules/tsdown/dist/run.mjs --config opening/tsdown.config.mjs && node /workspace/apps/workbench/opening/run.mjs'
 
@@ -120,7 +121,7 @@ benchmark-opening: export BENCHMARK_CDP := $(cdp)
 benchmark-opening: opening-inputs
 	@$(MAKE) --no-print-directory build package=strategl
 	@set -eu; \
-		results=$$(mktemp -d "$(OPENING_DIR)/benchmark.XXXXXXXX"); \
+		results=$$(mktemp -d "$(OPENING_DIR_ABS)/benchmark.XXXXXXXX"); \
 		printf 'Opening benchmark: %s\n' "$$results"; \
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
 		set -- --network none; \
@@ -136,5 +137,5 @@ benchmark-opening: opening-inputs
 			-v "$(CURDIR)/apps/workbench:/workspace/apps/workbench:ro" \
 			-v "$(CURDIR)/packages/strategl/dist:/workspace/packages/strategl/dist:ro" \
 			-v "$(CURDIR)/packages/strategl/package.json:/workspace/packages/strategl/package.json:ro" \
-			-v "$(OPENING_DIR)/inputs:/inputs:ro" -v "$$results:/results" \
+			-v "$(OPENING_DIR_ABS)/inputs:/inputs:ro" -v "$$results:/results" \
 			-w /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" node benchmark/open.mjs /inputs /results

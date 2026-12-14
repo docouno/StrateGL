@@ -1,10 +1,9 @@
 import type { LayoutOptions } from '../layout/model.js';
 import type { GraphVersion } from '../progressive/source.js';
 import type { WireDelivery } from '../progressive/wire.js';
-import type { WorldPack } from '../world/types.js';
 import type { GraphColumns } from './input.js';
 
-export const PROTOCOL = 'strategl.layout.4';
+export const PROTOCOL = 'strategl.layout.1';
 
 export interface Job {
   readonly format: typeof PROTOCOL;
@@ -12,7 +11,6 @@ export interface Job {
   readonly version: GraphVersion;
   readonly input: GraphColumns;
   readonly layout: LayoutOptions;
-  readonly worldPack: WorldPack;
 }
 
 export type Response =
@@ -20,10 +18,33 @@ export type Response =
   | (Pick<Job, 'format' | 'attempt' | 'version'> &
       ({ delivery: WireDelivery } | { error: string }));
 
-/** Skip the input's string tables, which can have millions of entries. */
+/** Collect the exact deduplicated ArrayBuffers in GraphColumns directly without DFS. */
 export function inputTransfers(input: GraphColumns): ArrayBuffer[] {
-  const { parents, spans, heights, owners, edges, channels, kinds, ports } = input;
-  return transferList([parents, spans, heights, owners, edges, channels, kinds, ports]);
+  const buffers = new Set<ArrayBuffer>([
+    input.parents.buffer,
+    input.owners.buffer,
+    input.spanU.buffer,
+    input.spanV.buffer,
+    input.envelopes.buffer,
+    input.heights.buffer,
+    input.idUnits.buffer,
+    input.idOffsets.buffer,
+    input.edges.from.buffer,
+    input.edges.to.buffer,
+    input.edges.weights.buffer,
+  ]);
+  const { containerPorts, raisedPorts } = input;
+  if (containerPorts) {
+    buffers.add(containerPorts.ids.buffer);
+    buffers.add(containerPorts.owners.buffer);
+    buffers.add(containerPorts.sides.buffer);
+    buffers.add(containerPorts.coordinates.buffer);
+  }
+  if (raisedPorts) {
+    buffers.add(raisedPorts.ranks.buffer);
+    buffers.add(raisedPorts.maxZ.buffer);
+  }
+  return [...buffers];
 }
 
 /** Shared backing stores and subarray views travel exactly once. */

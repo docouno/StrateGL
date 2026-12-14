@@ -1,16 +1,20 @@
 import {
-  afterRead,
   canCheckDetachedArrayBuffer,
   check,
   isDetachedArrayBuffer,
   isPlainObject,
-  type ReadSignal,
 } from '../guards.js';
 import { readObjectColumns, type ObjectColumns } from '../layout/columns.js';
 import type { RowAddress } from '../layout/handle.js';
-import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
-import type { SummaryPeak } from '../layout/summary.js';
-import type { OverviewDelivery } from '../progressive/delivery.js';
+import type {
+  Bounds,
+  Chunk,
+  PackedFragment,
+  PackedLandmark,
+  PackedNode,
+  SceneSnapshot,
+} from '../layout/snapshot.js';
+import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
 import {
   hasValidOrigin,
   validateSceneSnapshot,
@@ -39,8 +43,14 @@ export type TargetCatalog = Pick<
   'origin' | 'geometryRevision' | 'containers' | 'fragments' | 'nodes' | 'landmarks' | 'chunks'
 >;
 
-export function isResident(catalog: TargetCatalog, signal?: ReadSignal): catalog is SceneSnapshot {
-  return afterRead('schemaVersion' in catalog, signal);
+export interface OverviewTargetSource {
+  readonly overviewIndex: { readonly geometryRevision: number };
+  readonly root?: SummaryRegion;
+  readonly peak?: PackedNode | PackedLandmark | null;
+}
+
+export function isResident(catalog: TargetCatalog): catalog is SceneSnapshot {
+  return 'schemaVersion' in catalog;
 }
 
 export interface TargetIndex extends ValidatedTargetData {
@@ -51,48 +61,24 @@ export interface TargetIndex extends ValidatedTargetData {
   view: TargetView | null | undefined;
 }
 
-/** Both the table and the row can be supplied by host getters. */
-export function recordAt<K extends 'containers' | 'fragments' | 'chunks' | 'nodes' | 'landmarks'>(
-  snapshot: TargetCatalog,
-  table: K,
-  row: number,
-  signal?: ReadSignal,
-): TargetCatalog[K][number] {
-  const rows = afterRead(snapshot[table], signal);
-  return afterRead(rows[row]!, signal);
-}
-
-function slotId(
-  snapshot: TargetCatalog,
-  slot: number,
-  parent: boolean,
-  signal?: ReadSignal,
-): string | null {
-  const containers = afterRead(snapshot.containers, signal);
-  const rank = slot - afterRead(containers.length, signal);
+function slotId(snapshot: TargetCatalog, slot: number, parent: boolean): string | null {
+  const { containers } = snapshot;
+  const rank = slot - containers.length;
   if (rank < 0) {
-    const container = afterRead(containers[slot]!, signal);
-    return afterRead(parent ? container.parentId : container.id, signal);
+    const container = containers[slot]!;
+    return parent ? container.parentId : container.id;
   }
-  const nodes = afterRead(snapshot.nodes, signal);
-  const nodeCount = afterRead(nodes.length, signal);
-  const entity =
-    rank < nodeCount
-      ? afterRead(nodes[rank]!, signal)
-      : recordAt(snapshot, 'landmarks', rank - nodeCount, signal);
-  return afterRead(parent ? entity.containerId : entity.id, signal);
+  const { nodes } = snapshot;
+  const entity = rank < nodes.length ? nodes[rank]! : snapshot.landmarks[rank - nodes.length]!;
+  return parent ? entity.containerId : entity.id;
 }
 
-export function idAtSlot(snapshot: TargetCatalog, slot: number, signal?: ReadSignal): string {
-  return slotId(snapshot, slot, false, signal)!;
+export function idAtSlot(snapshot: TargetCatalog, slot: number): string {
+  return slotId(snapshot, slot, false)!;
 }
 
-export function logicalParentId(
-  snapshot: TargetCatalog,
-  slot: number,
-  signal?: ReadSignal,
-): string | null {
-  return slotId(snapshot, slot, true, signal);
+export function logicalParentId(snapshot: TargetCatalog, slot: number): string | null {
+  return slotId(snapshot, slot, true);
 }
 
 /** Resolve each frame from the original logical address, including a partial return. */
@@ -100,13 +86,12 @@ export function resolveVisibleFocus(
   index: TargetIndex,
   view: TargetView | undefined,
   id: string | null,
-  signal?: ReadSignal,
 ): string | null {
   while (id !== null && view && !view.visible(id)) {
     id =
       index.peak?.id === id
-        ? idAtSlot(index.snapshot, 0, signal)
-        : logicalParentId(index.snapshot, index.slots.get(id)!, signal);
+        ? idAtSlot(index.snapshot, 0)
+        : logicalParentId(index.snapshot, index.slots.get(id)!);
   }
   return id;
 }
@@ -161,8 +146,11 @@ const ROLES_BY_MASK: readonly (readonly HighlightRole[])[] = /* @__PURE__ */ (()
     Object.freeze(['selected', 'hovered', 'focused'] as const),
   ]))();
 
-export function buildTargetIndex(snapshot: SceneSnapshot, signal?: ReadSignal): TargetIndex {
-  return { snapshot, view: undefined, ...validateSceneSnapshot(snapshot, true, signal) };
+export function buildTargetIndex(
+  snapshot: SceneSnapshot,
+  validated?: ValidatedTargetData,
+): TargetIndex {
+  return { snapshot, view: undefined, ...(validated ?? validateSceneSnapshot(snapshot, true)) };
 }
 
 /** Only an engine-owned delivery stays private from validation to installation. */
@@ -178,7 +166,7 @@ const EMPTY_ROWS = /* @__PURE__ */ new Uint32Array();
 
 /** Only the published primary and peak have slots. The physical rank and
  * owning primary on the peak are independent of this compact display order. */
-export function buildOverviewTargets(delivery?: OverviewDelivery): TargetIndex {
+export function buildOverviewTargets(delivery?: OverviewTargetSource): TargetIndex {
   const root = delivery?.root;
   const peak = root?.peak;
   const object = delivery?.peak;
@@ -258,12 +246,7 @@ function chunkTableKey(chunk: number, isLandmark: boolean): number {
   return chunk * 2 + (isLandmark ? 1 : 0);
 }
 
-function assertTableAttached(
-  index: TargetIndex,
-  ci: number,
-  isLandmark: boolean,
-  signal?: ReadSignal,
-): void {
+function assertTableAttached(index: TargetIndex, ci: number, isLandmark: boolean): void {
   const tableBuf = (isLandmark ? index.chunkLandmarkBuffers : index.chunkNodeBuffers)[ci]!;
   if (canCheckDetachedArrayBuffer && tableBuf !== null) {
     const originBuf = index.chunkOriginBuffers[ci]!;
@@ -273,17 +256,16 @@ function assertTableAttached(
     );
     return;
   }
-  const chunk = recordAt(index.snapshot, 'chunks', ci, signal);
-  const columns = afterRead(isLandmark ? chunk.landmarks : chunk.nodes, signal);
+  const chunk = index.snapshot.chunks[ci]!;
+  const columns = isLandmark ? chunk.landmarks : chunk.nodes;
   const expected = (isLandmark ? index.chunkLandmarkCounts : index.chunkNodeCounts)[ci]!;
   check(
-    hasValidOrigin(afterRead(chunk.origin, signal)) &&
-      readObjectColumns(columns, expected, undefined, signal) !== false,
+    hasValidOrigin(chunk.origin) && readObjectColumns(columns, expected) !== false,
     'Interaction snapshot has detached geometry',
   );
 }
 
-function assertSlotAttached(index: TargetIndex, slot: number, signal?: ReadSignal): void {
+function assertSlotAttached(index: TargetIndex, slot: number): void {
   if (index.peak) {
     return;
   }
@@ -291,11 +273,10 @@ function assertSlotAttached(index: TargetIndex, slot: number, signal?: ReadSigna
     index,
     index.entityChunks[slot - index.containerCount]!,
     slot >= index.containerCount + index.nodeCount,
-    signal,
   );
 }
 
-export function assertChunkAttached(index: TargetIndex, ci: number, signal?: ReadSignal): void {
+export function assertChunkAttached(index: TargetIndex, ci: number): void {
   const nodeBuf = index.chunkNodeBuffers[ci]!;
   const landmarkBuf = index.chunkLandmarkBuffers[ci]!;
   if (canCheckDetachedArrayBuffer && nodeBuf !== null && landmarkBuf !== null) {
@@ -308,119 +289,89 @@ export function assertChunkAttached(index: TargetIndex, ci: number, signal?: Rea
     );
     return;
   }
-  const chunk = recordAt(index.snapshot, 'chunks', ci, signal);
+  const chunk = index.snapshot.chunks[ci]!;
   check(
-    hasValidOrigin(afterRead(chunk.origin, signal)) &&
-      readObjectColumns(
-        afterRead(chunk.nodes, signal),
-        index.chunkNodeCounts[ci]!,
-        undefined,
-        signal,
-      ) !== false &&
-      readObjectColumns(
-        afterRead(chunk.landmarks, signal),
-        index.chunkLandmarkCounts[ci]!,
-        undefined,
-        signal,
-      ) !== false,
+    hasValidOrigin(chunk.origin) &&
+      readObjectColumns(chunk.nodes, index.chunkNodeCounts[ci]!) !== false &&
+      readObjectColumns(chunk.landmarks, index.chunkLandmarkCounts[ci]!) !== false,
     'Interaction snapshot has detached geometry',
   );
 }
 
-export function assertAttached(index: TargetIndex, signal?: ReadSignal): void {
-  const chunks = afterRead(index.snapshot.chunks, signal);
-  const count = afterRead(chunks.length, signal);
+export function assertAttached(index: TargetIndex): void {
+  const count = index.snapshot.chunks.length;
   for (let ci = 0; ci < count; ci++) {
-    assertChunkAttached(index, ci, signal);
+    assertChunkAttached(index, ci);
   }
 }
 
-export function requireTarget(index: TargetIndex, id: string, signal?: ReadSignal): void {
+export function requireTarget(index: TargetIndex, id: string): void {
   const slot = index.slots.get(id);
   check(slot !== undefined, 'Unknown interaction target');
   if (!isContainerSlot(index, slot)) {
-    assertSlotAttached(index, slot, signal);
+    assertSlotAttached(index, slot);
   }
 }
 
-function containerBounds(f: PackedFragment, signal?: ReadSignal): Bounds {
-  const minU = afterRead(f.u, signal);
-  const minV = afterRead(f.v, signal);
+function containerBounds(f: PackedFragment): Bounds {
+  const { u: minU, v: minV, spanU, spanV } = f;
   return Object.freeze({
     minU,
     minV,
     minZ: 0,
-    maxU: minU + afterRead(f.spanU, signal),
-    maxV: minV + afterRead(f.spanV, signal),
+    maxU: minU + spanU,
+    maxV: minV + spanV,
     maxHeightZ: 0,
   });
 }
 
-function landmarkKind(
-  snapshot: TargetCatalog,
-  columns: ObjectColumns,
-  row: number,
-  signal?: ReadSignal,
-): string {
-  const entity = afterRead(columns.entityIndex, signal)[row]!;
-  const landmark = recordAt(snapshot, 'landmarks', entity, signal);
-  return afterRead(landmark.kind, signal);
+function landmarkKind(snapshot: TargetCatalog, columns: ObjectColumns, row: number): string {
+  return snapshot.landmarks[columns.entityIndex[row]!]!.kind;
 }
 
-function entityBounds(
-  chunk: Chunk,
-  columns: ObjectColumns,
-  row: number,
-  signal?: ReadSignal,
-): Bounds {
-  const origin = afterRead(chunk.origin, signal);
-  const ou = origin[0]!;
-  const ov = origin[1]!;
-  const u = afterRead(columns.u, signal)[row]!;
-  const v = afterRead(columns.v, signal)[row]!;
-  const baseZ = afterRead(columns.baseZ, signal)[row]!;
+function entityBounds(chunk: Chunk, columns: ObjectColumns, row: number): Bounds {
+  const ou = chunk.origin[0]!;
+  const ov = chunk.origin[1]!;
+  const u = columns.u[row]!;
+  const v = columns.v[row]!;
+  const baseZ = columns.baseZ[row]!;
   return Object.freeze({
     minU: ou + u,
     minV: ov + v,
     minZ: baseZ,
-    maxU: ou + (u + afterRead(columns.spanU, signal)[row]!),
-    maxV: ov + (v + afterRead(columns.spanV, signal)[row]!),
-    maxHeightZ: baseZ + afterRead(columns.heightEnvelope, signal)[row]!,
+    maxU: ou + (u + columns.spanU[row]!),
+    maxV: ov + (v + columns.spanV[row]!),
+    maxHeightZ: baseZ + columns.heightEnvelope[row]!,
   });
 }
 
-function peakTarget(peak: SummaryPeak) {
-  const {
+function peakBounds(peak: SummaryPeak): Bounds {
+  return Object.freeze({
+    minU: peak.u,
+    minV: peak.v,
+    minZ: 0,
+    maxU: peak.u + peak.spanU,
+    maxV: peak.v + peak.spanV,
+    maxHeightZ: peak.heightEnvelope,
+  });
+}
+
+function peakTarget(peak: SummaryPeak): InteractionTarget {
+  const { id, fragmentId, fragmentIndex, containerId, landmarkKind: kind } = peak;
+  const object = {
     id,
     fragmentId,
     fragmentIndex,
     containerId,
-    u,
-    v,
-    spanU,
-    spanV,
-    heightEnvelope,
-    landmarkKind,
-  } = peak;
-  const bounds = Object.freeze({
-    minU: u,
-    minV: v,
-    minZ: 0,
-    maxU: u + spanU,
-    maxV: v + spanV,
-    maxHeightZ: heightEnvelope,
-  });
-  const object = { id, fragmentId, fragmentIndex, containerId, bounds, address: null };
-  return landmarkKind === undefined
+    bounds: peakBounds(peak),
+    address: null,
+  };
+  return kind === undefined
     ? Object.freeze({ kind: 'node' as const, ...object })
-    : Object.freeze({ kind: 'landmark' as const, ...object, landmarkKind });
+    : Object.freeze({ kind: 'landmark' as const, ...object, landmarkKind: kind });
 }
 
-export function targetFor(
-  index: TargetIndex,
-  id: string | null,
-  signal?: ReadSignal,
-): InteractionTarget | null {
+export function targetFor(index: TargetIndex, id: string | null): InteractionTarget | null {
   if (id === null) {
     return null;
   }
@@ -431,40 +382,39 @@ export function targetFor(
   const { snapshot } = index;
   if (isContainerSlot(index, slot)) {
     const fi = index.primaryFragments[slot]!;
-    const container = recordAt(snapshot, 'containers', slot, signal);
-    const parentId = afterRead(container.parentId, signal);
-    const fragment = recordAt(snapshot, 'fragments', fi, signal);
+    const container = snapshot.containers[slot]!;
+    const fragment = snapshot.fragments[fi]!;
     return Object.freeze({
       kind: 'container',
       id,
-      parentId,
-      fragmentIds: Object.freeze([afterRead(fragment.fragmentId, signal)]),
+      parentId: container.parentId,
+      fragmentIds: Object.freeze([fragment.fragmentId]),
       fragmentIndices: Object.freeze([fi]),
-      bounds: containerBounds(fragment, signal),
+      bounds: containerBounds(fragment),
     });
   }
 
   if (index.peak) {
     return peakTarget(index.peak);
   }
-  assertSlotAttached(index, slot, signal);
+  assertSlotAttached(index, slot);
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const kind = entityTable(index, slot);
-  const chunk = recordAt(snapshot, 'chunks', ci, signal);
-  const columns = afterRead(chunk[kind], signal);
-  const fragmentIndex = afterRead(columns.fragmentIndex, signal)[row]!;
-  const fragment = recordAt(snapshot, 'fragments', fragmentIndex, signal);
-  const containerId = afterRead(fragment.logicalContainerId, signal);
-  const fragmentId = afterRead(fragment.fragmentId, signal);
+  const chunk = snapshot.chunks[ci]!;
+  const columns = chunk[kind];
+  const fragmentIndex = columns.fragmentIndex[row]!;
+  const fragment = snapshot.fragments[fragmentIndex]!;
+  const containerId = fragment.logicalContainerId;
+  const fragmentId = fragment.fragmentId;
   const address = Object.freeze({ chunk: ci, kind, row });
-  const bounds = entityBounds(chunk, columns, row, signal);
+  const bounds = entityBounds(chunk, columns, row);
   if (kind === 'landmarks') {
     return Object.freeze({
       kind: 'landmark',
       id,
-      landmarkKind: landmarkKind(snapshot, columns, row, signal),
+      landmarkKind: landmarkKind(snapshot, columns, row),
       containerId,
       fragmentId,
       fragmentIndex,
@@ -487,18 +437,15 @@ export function validateHit(
   index: TargetIndex,
   hit: unknown,
   backgroundPointOut?: WorldPoint,
-  signal?: ReadSignal,
 ): string | null {
-  check(isPlainObject(hit, signal), 'Invalid pick result');
-  const worldPoint = afterRead(hit.worldPoint, signal);
-  check(isPlainObject(worldPoint, signal), 'Invalid pick result');
+  check(isPlainObject(hit), 'Invalid pick result');
+  const { worldPoint } = hit;
+  check(isPlainObject(worldPoint), 'Invalid pick result');
   check(
-    afterRead(hit.geometryRevision, signal) === afterRead(index.snapshot.geometryRevision, signal),
+    hit.geometryRevision === index.snapshot.geometryRevision,
     'Pick result belongs to another geometry revision',
   );
-  const u = afterRead(worldPoint.u, signal);
-  const v = afterRead(worldPoint.v, signal);
-  const z = afterRead(worldPoint.z, signal);
+  const { u, v, z } = worldPoint;
   check(
     Number.isFinite(u) &&
       Number.isFinite(v) &&
@@ -507,7 +454,7 @@ export function validateHit(
       z >= 0,
     'Invalid pick world point',
   );
-  const kind = afterRead(hit.kind, signal);
+  const { kind } = hit;
   if (kind === 'background') {
     if (backgroundPointOut !== undefined) {
       backgroundPointOut.u = u as number;
@@ -516,22 +463,22 @@ export function validateHit(
     }
     return null;
   }
-  const id = afterRead(hit.id, signal);
+  const { id } = hit;
   check(typeof id === 'string', 'Invalid pick target ID');
   const slot = index.slots.get(id);
   check(slot !== undefined, 'Unknown pick target');
   const { snapshot } = index;
   if (kind === 'container') {
-    const fi = afterRead(hit.fragmentIndex, signal);
+    const fi = hit.fragmentIndex;
     check(typeof fi === 'number' && Number.isInteger(fi) && fi >= 0, 'Invalid pick fragment index');
-    const fragments = afterRead(snapshot.fragments, signal);
-    check(fi < afterRead(fragments.length, signal), 'Invalid pick fragment index');
-    const fragment = afterRead(fragments[fi], signal);
+    const { fragments } = snapshot;
+    check(fi < fragments.length, 'Invalid pick fragment index');
+    const fragment = fragments[fi];
     check(
       isContainerSlot(index, slot) &&
         fragment !== undefined &&
-        afterRead(fragment.logicalContainerId, signal) === id &&
-        afterRead(fragment.fragmentId, signal) === afterRead(hit.fragmentId, signal),
+        fragment.logicalContainerId === id &&
+        fragment.fragmentId === hit.fragmentId,
       'Pick result does not match the scene container',
     );
     return id;
@@ -539,44 +486,42 @@ export function validateHit(
   const nodeMatch = kind === 'node' && isNodeSlot(index, slot);
   const landmarkMatch =
     kind === 'landmark' && !isContainerSlot(index, slot) && !isNodeSlot(index, slot);
-  const address = afterRead(hit.address, signal);
-  const face = afterRead(hit.face, signal);
+  const { address, face } = hit;
   check(
     (nodeMatch || landmarkMatch) &&
       (face === undefined || face === 'top' || face === 'uMax' || face === 'vMax'),
     'Invalid pick entity, address, or face',
   );
   if (index.peak) {
-    const { fragmentIndex, fragmentId, containerId, landmarkKind } = index.peak;
+    const { fragmentIndex, fragmentId, containerId, landmarkKind: kindName } = index.peak;
     check(
       address === null &&
-        afterRead(hit.fragmentIndex, signal) === fragmentIndex &&
-        afterRead(hit.fragmentId, signal) === fragmentId &&
-        afterRead(hit.containerId, signal) === containerId &&
-        (kind === 'node' || afterRead(hit.landmarkKind, signal) === landmarkKind),
+        hit.fragmentIndex === fragmentIndex &&
+        hit.fragmentId === fragmentId &&
+        hit.containerId === containerId &&
+        (kind === 'node' || hit.landmarkKind === kindName),
       'Pick result does not match the promoted object',
     );
     return id;
   }
-  check(isPlainObject(address, signal), 'Invalid pick entity, address, or face');
-  assertSlotAttached(index, slot, signal);
+  check(isPlainObject(address), 'Invalid pick entity, address, or face');
+  assertSlotAttached(index, slot);
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const table = entityTable(index, slot);
-  const chunk = recordAt(snapshot, 'chunks', ci, signal);
-  const columns = afterRead(chunk[table], signal);
-  const fragmentIndex = afterRead(columns.fragmentIndex, signal)[row]!;
-  const fragment = recordAt(snapshot, 'fragments', fragmentIndex, signal);
+  const chunk = snapshot.chunks[ci]!;
+  const columns = chunk[table];
+  const fragmentIndex = columns.fragmentIndex[row]!;
+  const fragment = snapshot.fragments[fragmentIndex]!;
   check(
-    afterRead(address.chunk, signal) === ci &&
-      afterRead(address.kind, signal) === table &&
-      afterRead(address.row, signal) === row &&
-      afterRead(hit.fragmentIndex, signal) === fragmentIndex &&
-      afterRead(hit.fragmentId, signal) === afterRead(fragment.fragmentId, signal) &&
-      afterRead(hit.containerId, signal) === afterRead(fragment.logicalContainerId, signal) &&
-      (kind === 'node' ||
-        afterRead(hit.landmarkKind, signal) === landmarkKind(snapshot, columns, row, signal)),
+    address.chunk === ci &&
+      address.kind === table &&
+      address.row === row &&
+      hit.fragmentIndex === fragmentIndex &&
+      hit.fragmentId === fragment.fragmentId &&
+      hit.containerId === fragment.logicalContainerId &&
+      (kind === 'node' || hit.landmarkKind === landmarkKind(snapshot, columns, row)),
     'Pick result does not match the scene entity',
   );
   return id;
@@ -587,7 +532,6 @@ function highlightFor(
   id: string,
   slot: number,
   mask: number,
-  signal?: ReadSignal,
   checkAttached = true,
 ): HighlightTarget {
   const roles = ROLES_BY_MASK[mask]!;
@@ -598,24 +542,36 @@ function highlightFor(
       id,
       roles,
       fragmentIndices: Object.freeze([fi]),
-      bounds: containerBounds(recordAt(index.snapshot, 'fragments', fi, signal), signal),
+      bounds: containerBounds(index.snapshot.fragments[fi]!),
     });
   }
   if (index.peak) {
-    return Object.freeze({ ...peakTarget(index.peak), roles });
+    const { fragmentIndex, landmarkKind: kind } = index.peak;
+    const bounds = peakBounds(index.peak);
+    return kind === undefined
+      ? Object.freeze({ kind: 'node', id, roles, fragmentIndex, address: null, bounds })
+      : Object.freeze({
+          kind: 'landmark',
+          id,
+          landmarkKind: kind,
+          roles,
+          fragmentIndex,
+          address: null,
+          bounds,
+        });
   }
   if (checkAttached) {
-    assertSlotAttached(index, slot, signal);
+    assertSlotAttached(index, slot);
   }
   const entityOffset = slot - index.containerCount;
   const ci = index.entityChunks[entityOffset]!;
   const row = index.entityRows[entityOffset]!;
   const kind = entityTable(index, slot);
-  const chunk = recordAt(index.snapshot, 'chunks', ci, signal);
-  const columns = afterRead(chunk[kind], signal);
-  const bounds = entityBounds(chunk, columns, row, signal);
+  const chunk = index.snapshot.chunks[ci]!;
+  const columns = chunk[kind];
+  const bounds = entityBounds(chunk, columns, row);
   const address = Object.freeze({ chunk: ci, kind, row });
-  const fragmentIndex = afterRead(columns.fragmentIndex, signal)[row]!;
+  const fragmentIndex = columns.fragmentIndex[row]!;
   if (kind === 'nodes') {
     return Object.freeze({
       kind: 'node',
@@ -629,7 +585,7 @@ function highlightFor(
   return Object.freeze({
     kind: 'landmark',
     id,
-    landmarkKind: landmarkKind(index.snapshot, columns, row, signal),
+    landmarkKind: landmarkKind(index.snapshot, columns, row),
     roles,
     fragmentIndex,
     address,
@@ -642,7 +598,6 @@ export function buildHighlights(
   selection: readonly string[],
   hoveredId: string | null,
   focusedId: string | null,
-  signal?: ReadSignal,
 ): HighlightState {
   const result: HighlightTarget[] = [];
   const selectionChunkCounts = new Map<number, number>();
@@ -665,7 +620,7 @@ export function buildHighlights(
       sawFocus = true;
     }
     if (isContainerSlot(index, slot) || index.peak) {
-      result.push(highlightFor(index, id, slot, mask, signal, false));
+      result.push(highlightFor(index, id, slot, mask, false));
       continue;
     }
     const entityOffset = slot - index.containerCount;
@@ -674,7 +629,7 @@ export function buildHighlights(
       slot >= index.containerCount + index.nodeCount,
     );
     const prevCount = selectionChunkCounts.get(key) ?? 0;
-    result.push(highlightFor(index, id, slot, mask, signal, prevCount === 0));
+    result.push(highlightFor(index, id, slot, mask, prevCount === 0));
     selectionChunkCounts.set(key, prevCount + 1);
   }
   if (hoveredId !== null && !sawHover) {
@@ -684,13 +639,13 @@ export function buildHighlights(
       if (sameFocus) {
         sawFocus = true;
       }
-      result.push(highlightFor(index, hoveredId, slot, sameFocus ? 6 : 2, signal));
+      result.push(highlightFor(index, hoveredId, slot, sameFocus ? 6 : 2));
     }
   }
   if (focusedId !== null && !sawFocus) {
     const slot = index.slots.get(focusedId);
     if (slot !== undefined) {
-      result.push(highlightFor(index, focusedId, slot, 4, signal));
+      result.push(highlightFor(index, focusedId, slot, 4));
     }
   }
   if (result.length === 0) {
@@ -718,7 +673,6 @@ export function patchHighlights(
   prevFocus: string | null,
   nextFocus: string | null,
   selectionDelta?: SelectionDelta,
-  signal?: ReadSignal,
 ): HighlightPatch | null {
   let chunkKey = -1;
   let chunkDelta = 0;
@@ -738,23 +692,23 @@ export function patchHighlights(
       chunkDelta === -1 && (current.selectionChunkCounts.get(chunkKey) ?? 0) <= 1 ? chunkKey : -1;
     for (const key of current.selectionChunkCounts.keys()) {
       if (key !== dropKey) {
-        assertTableAttached(index, Math.trunc(key / 2), key % 2 === 1, signal);
+        assertTableAttached(index, Math.trunc(key / 2), key % 2 === 1);
       }
     }
   }
   if (chunkDelta > 0 && !current.selectionChunkCounts.has(chunkKey)) {
-    assertTableAttached(index, Math.trunc(chunkKey / 2), chunkKey % 2 === 1, signal);
+    assertTableAttached(index, Math.trunc(chunkKey / 2), chunkKey % 2 === 1);
   }
   if (nextHover !== null) {
     const slot = index.slots.get(nextHover);
     if (slot !== undefined && !isContainerSlot(index, slot)) {
-      assertSlotAttached(index, slot, signal);
+      assertSlotAttached(index, slot);
     }
   }
   if (nextFocus !== null && nextFocus !== nextHover) {
     const slot = index.slots.get(nextFocus);
     if (slot !== undefined && !isContainerSlot(index, slot)) {
-      assertSlotAttached(index, slot, signal);
+      assertSlotAttached(index, slot);
     }
   }
 
@@ -790,7 +744,7 @@ export function patchHighlights(
       merged.splice(pos, 1);
       changes.push(id);
     } else {
-      const item = highlightFor(index, id, slot, newMask, signal, false);
+      const item = highlightFor(index, id, slot, newMask, false);
       changes.push(item);
       if (oldMask !== 0) {
         merged[pos] = item;

@@ -1,5 +1,4 @@
 import {
-  afterRead,
   assertBuffersAttached,
   check,
   forEachDense,
@@ -8,21 +7,19 @@ import {
   isTypedArray,
   isTypedArrayWithLength,
   readAttachedArrayBuffer,
-  type ReadSignal,
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
-import { checkAttribute, readSnapshotAttribute } from './attributes.js';
+import { checkAttribute, readAttribute } from './attributes.js';
 import { collectTableBuffers } from './columns.js';
 import type { Scalar } from './model.js';
-import {
-  SNAPSHOT_VERSION,
-  type Chunk,
-  type PackedAttributes,
-  type SceneSnapshot,
-} from './snapshot.js';
+import { SNAPSHOT_VERSION, type Chunk, type SceneSnapshot } from './snapshot.js';
 import { decodeSpatialIndex, type SpatialIndex } from './spatial-index.js';
-import { hasValidOrigin, readAttributeRevision } from './validate-snapshot.js';
+import {
+  hasValidOrigin,
+  readAttributeRevision,
+  type ValidatedTargetData,
+} from './validate-snapshot.js';
 
 export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffer[] {
   check(isPlainObject(value), 'Expected a SceneSnapshot or SpatialIndex');
@@ -109,15 +106,6 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
   return addresses;
 }
 
-// Separate snapshot wrappers and handles can share the same attribute records.
-// Track the actual writes without changing the transferable data.
-const edits = new WeakMap<PackedAttributes, number>();
-export let editSequence = 0;
-
-export function editedSince(attributes: PackedAttributes, before: number): boolean {
-  return (edits.get(attributes) ?? 0) > before;
-}
-
 export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
   const editor = createSnapshotEditor(snapshot);
   return {
@@ -127,52 +115,62 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
   };
 }
 
-export function createSnapshotEditor(snapshot: SceneSnapshot, tables: SceneSnapshot = snapshot) {
-  if (!isPlainObject(tables) || tables.schemaVersion !== SNAPSHOT_VERSION) {
+function addressLookup(
+  snapshot: SceneSnapshot,
+  validated?: ValidatedTargetData,
+): (id: string) => RowAddress | undefined {
+  if (validated) {
+    const { slots, containerCount, nodeCount, entityChunks, entityRows } = validated;
+    return (id) => {
+      const slot = slots.get(id);
+      if (slot === undefined || slot < containerCount) {
+        return undefined;
+      }
+      const rank = slot - containerCount;
+      return {
+        chunk: entityChunks[rank]!,
+        kind: rank < nodeCount ? 'nodes' : 'landmarks',
+        row: entityRows[rank]!,
+      };
+    };
+  }
+  if (!isPlainObject(snapshot) || snapshot.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
-  const addresses = buildSnapshotAddresses(tables);
+  const addresses = buildSnapshotAddresses(snapshot);
   const pathBuffers = new Set<ArrayBuffer>();
-  collectTableBuffers(tables.corridorSpans, 'pathSpan', pathBuffers);
-  collectTableBuffers(tables.edgeSpans, 'pathSpan', pathBuffers);
+  collectTableBuffers(snapshot.corridorSpans, 'pathSpan', pathBuffers);
+  collectTableBuffers(snapshot.edgeSpans, 'pathSpan', pathBuffers);
   assertBuffersAttached([...pathBuffers], 'Cannot open a transferred snapshot');
+  return (id) => addresses.get(id);
+}
+
+export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: ValidatedTargetData) {
+  const resolveAddress = addressLookup(snapshot, validated);
   return {
-    patchAttribute(
-      id: string,
-      key: string,
-      value: Scalar,
-      signal?: ReadSignal,
-    ): AttributePatch | null {
-      const address = addresses.get(id);
+    patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null {
+      const address = resolveAddress(id);
       if (!address) {
         throw new Error(`Unknown patch target: ${id}`);
       }
       checkAttribute(key, value);
-      const chunks = afterRead(snapshot.chunks, signal);
-      const chunk = afterRead(chunks[address.chunk]!, signal);
-      const origin = afterRead(chunk.origin, signal);
+      const chunk = snapshot.chunks[address.chunk]!;
+      const origin = chunk.origin;
       if (
         !isTypedArrayWithLength(origin, 'Float64Array', 3) ||
         !isAttachedArrayBuffer(typedArrayBuffer(origin))
       ) {
         throw new Error('Cannot patch a transferred snapshot');
       }
-      const table = afterRead(chunk[address.kind], signal);
-      const indices = afterRead(table.entityIndex, signal);
-      const entityIndex = afterRead(indices[address.row], signal);
+      const entityIndex = chunk[address.kind].entityIndex[address.row];
       if (entityIndex === undefined) {
         throw new Error('Cannot patch a transferred snapshot');
       }
-      const records = afterRead(snapshot[address.kind], signal);
-      const record = afterRead(records[entityIndex]!, signal);
-      const attrs = afterRead(record.attributes, signal);
-      if (readSnapshotAttribute(attrs, key, signal) === value) {
+      const attrs = snapshot[address.kind][entityIndex]!.attributes;
+      if (readAttribute(attrs, key) === value) {
         return null;
       }
-      const geometryRevision = afterRead(chunk.geometryRevision, signal);
       const revision = Object.getOwnPropertyDescriptor(chunk, 'attributeRevision');
-      // Even the last descriptor lookup can hand this snapshot to a new owner.
-      signal?.throwIfAborted();
       check(revision?.writable === true, 'Snapshot attributeRevision must be writable');
       const current = readAttributeRevision(revision.value);
       check(current < Number.MAX_SAFE_INTEGER, 'Snapshot attributeRevision exhausted');
@@ -184,14 +182,11 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, tables: SceneSnaps
         enumerable: true,
         configurable: true,
       });
-      signal?.throwIfAborted();
       Object.defineProperty(chunk, 'attributeRevision', { value: attributeRevision });
-      signal?.throwIfAborted();
-      edits.set(attrs, ++editSequence);
       return {
         ...address,
         key,
-        geometryRevision,
+        geometryRevision: chunk.geometryRevision,
         attributeRevision,
       };
     },

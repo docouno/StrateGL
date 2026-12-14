@@ -1,0 +1,361 @@
+import { check, errorMessage } from '../guards.js';
+import {
+  buildGraphTargets,
+  buildOverviewTargets,
+  type TargetIndex,
+} from '../interaction/target-index.js';
+import type { Bounds } from '../layout/snapshot.js';
+import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
+import { readRow } from '../layout/validation.js';
+import type { CompleteDelivery, GraphDelivery } from '../progressive/produce.js';
+import { Opening } from '../progressive/open.js';
+import type {
+  GraphInstallation,
+  GraphSource,
+  GraphState,
+  WorkerLike,
+} from '../progressive/source.js';
+import { runSteps } from '../progressive/steps.js';
+import type { OwnedWebGL2Backend } from '../render/webgl2.js';
+import type { ViewMode } from '../viewport/geometry.js';
+import { getHeightSpec } from '../world/compile.js';
+import type { CompiledWorldPack, WorldPack } from '../world/types.js';
+import { createHighlights, type RuntimeHighlights } from './highlights.js';
+import type { DebugFlags } from './previews.js';
+import { prepareGraphScene, type SceneBinding } from './scene.js';
+
+export interface GraphSettings {
+  readonly lod: { maxInstances: number };
+  readonly accents: Map<string, string>;
+}
+
+export interface PendingGraphDelivery {
+  readonly binding: SceneBinding;
+  readonly targets: TargetIndex;
+  readonly highlights: RuntimeHighlights;
+  readonly result: CompleteDelivery | undefined;
+}
+
+export interface GraphHostOptions {
+  readonly defaultWorkerFactory: (() => WorkerLike) | undefined;
+  readonly onGraphState: ((state: GraphState) => void) | undefined;
+  readonly isDisposed: () => boolean;
+  readonly getBackend: () => OwnedWebGL2Backend | null;
+  readonly requireBackend: () => OwnedWebGL2Backend;
+  readonly getWorld: () => { readonly pack: WorldPack; readonly world: CompiledWorldPack };
+  readonly getViewMode: () => ViewMode;
+  readonly getInitialPitchCss: (bounds: Bounds) => number | undefined;
+  readonly getDebug: () => DebugFlags;
+  readonly hasCompleteScene: () => boolean;
+  readonly nextSceneId: () => number;
+  readonly discardPresentation: () => void;
+  readonly clearGraph: (previous: Opening | undefined, next?: Opening, fit?: boolean) => boolean;
+  readonly applyAutoFit: (bounds: Bounds) => void;
+  readonly invalidate: () => void;
+  readonly flushPresentation: () => void;
+  readonly mutate: <T>(fn: () => T) => T;
+}
+
+function readGraphOptions(
+  options: {
+    readonly lod: { readonly maxInstances: number };
+    readonly containerAccents?: ReadonlyMap<string, string>;
+  },
+  input: GraphSource['input'],
+): GraphSettings {
+  const maxInstances = options?.lod?.maxInstances;
+  check(Number.isSafeInteger(maxInstances) && maxInstances > 0, 'Invalid graph instance budget');
+  const colors = options.containerAccents;
+  check(colors !== null, 'Invalid container accents');
+  const accents = new Map<string, string>();
+  if (colors !== undefined) {
+    for (const [id, color] of colors) {
+      check(typeof color === 'string', 'Invalid container accent');
+      accents.set(id, color);
+    }
+    if (accents.size) {
+      const missing = new Set(accents.keys());
+      const containers = input.containers;
+      const count = containers.length;
+      for (let i = 0; i < count && missing.size; i++) {
+        missing.delete(readRow(containers, i, 'containers').id);
+      }
+      check(!missing.size, 'Invalid container accent');
+    }
+  }
+  return { lod: { maxInstances }, accents };
+}
+
+export interface GraphHost {
+  readonly opening: Opening | undefined;
+  readonly pending: PendingGraphDelivery | undefined;
+  readonly active: boolean;
+  install(
+    source: GraphSource,
+    options: {
+      readonly lod: { readonly maxInstances: number };
+      readonly containerAccents?: ReadonlyMap<string, string>;
+    },
+  ): GraphInstallation;
+  revoke(): void;
+  takeForExplicitScene(): Opening | undefined;
+  dropPending(): void;
+  clearTransient(): void;
+  onBackendReady(): void;
+  onBackendFailed(releaseScene: (failed: Opening) => boolean): void;
+  flushFailure(): void;
+  markPublished(owner: Opening, result: CompleteDelivery | undefined): void;
+  flushPublished(owner: Opening, canAnnounce: () => boolean): void;
+  consumePending(): void;
+  failPending(owner: Opening, replacement: PendingGraphDelivery, error: unknown): boolean;
+  setDebug(flags: DebugFlags): void;
+  dispose(): Opening | undefined;
+}
+
+/** Coordinates progressive graph opening, staged WebGL upload, and revocation lifecycle. */
+export function createGraphHost(host: GraphHostOptions): GraphHost {
+  let opening: Opening | undefined;
+  let pending: PendingGraphDelivery | undefined;
+  let waitingUploads: Partial<Record<GraphDelivery['phase'], () => void>> | undefined;
+  let graphNotification: (() => void) | undefined;
+  let graphFailure: (() => void) | undefined;
+  let onGraphState = host.onGraphState;
+
+  function dropPending(): void {
+    const next = pending;
+    pending = undefined;
+    const renderer = host.getBackend();
+    if (next && renderer) {
+      host.discardPresentation();
+      renderer.batchSceneChunks(() => {
+        next.highlights.dispose();
+        next.binding.release(renderer);
+      });
+    }
+  }
+
+  function stageDelivery(
+    job: Opening,
+    delivery: GraphDelivery,
+    { accents, lod }: GraphSettings,
+    validated?: ValidatedTargetData,
+  ): void {
+    const renderer = host.getBackend();
+    if (!renderer) {
+      return;
+    }
+    const id = host.nextSceneId();
+    const { signal } = job.work;
+    const fail = (error: unknown) => job.fail(errorMessage(error, 'Graph preparation failed'));
+    // Prepare descriptors concurrently with shader compilation. Registering
+    // them early would make backend startup replay every page in one task.
+    const wait = (resume: () => void) => {
+      (waitingUploads ??= {})[delivery.phase] = resume;
+    };
+    runSteps(
+      prepareGraphScene(
+        delivery,
+        host.getWorld().world,
+        'scene:' + id,
+        accents,
+        lod,
+        renderer,
+        () => {
+          const { state } = renderer;
+          return state === 'pending' ||
+            state === 'lost' ||
+            (state === 'ready' && renderer.contextLost)
+            ? wait
+            : undefined;
+        },
+        host.getViewMode(),
+        validated,
+        delivery.phase === 'complete'
+          ? host.getInitialPitchCss(delivery.model.regions[delivery.model.root]!.bounds)
+          : undefined,
+      ),
+      (binding) => {
+        // A tiny final delivery may overtake an overview that is still uploading.
+        if (opening !== job || signal.aborted || pending?.result || host.hasCompleteScene()) {
+          renderer.batchSceneChunks(() => binding.release(renderer));
+          return;
+        }
+        try {
+          const targets =
+            delivery.phase === 'complete'
+              ? buildGraphTargets(delivery.snapshot, validated)
+              : buildOverviewTargets(delivery);
+          const overlay = createHighlights(
+            renderer,
+            targets.snapshot,
+            binding.world,
+            'highlight:' + id,
+            host.getDebug(),
+            true,
+          );
+          dropPending();
+          if (signal.aborted || opening !== job) {
+            renderer.batchSceneChunks(() => binding.release(renderer));
+            return;
+          }
+          pending = {
+            binding,
+            targets,
+            highlights: overlay,
+            result: delivery.phase === 'complete' ? delivery : undefined,
+          };
+          if (binding.bounds) {
+            host.applyAutoFit(binding.bounds);
+          }
+          host.invalidate();
+        } catch (error) {
+          if (pending?.binding !== binding) {
+            renderer.batchSceneChunks(() => binding.release(renderer));
+          }
+          fail(error);
+        }
+      },
+      fail,
+      signal,
+    );
+  }
+
+  return {
+    get opening() {
+      return opening;
+    },
+    get pending() {
+      return pending;
+    },
+    get active() {
+      return opening !== undefined;
+    },
+    install(source, options) {
+      host.requireBackend();
+      const effectiveSource =
+        source.workerFactory === undefined && host.defaultWorkerFactory !== undefined
+          ? { ...source, workerFactory: host.defaultWorkerFactory }
+          : source;
+      let settings: GraphSettings | undefined;
+      const { pack, world } = host.getWorld();
+      const job = new Opening(effectiveSource, {
+        pack,
+        heightSpec: getHeightSpec(world),
+        prepare: (input) => {
+          settings = readGraphOptions(options, input);
+        },
+        state: (event) => {
+          if (opening === job && !host.isDisposed()) {
+            onGraphState?.(event);
+          }
+        },
+        receive: (delivery, validated) => {
+          if (opening === job && !job.work.signal.aborted) {
+            stageDelivery(job, delivery, settings!, validated);
+          }
+        },
+        discard: () => {
+          if (opening === job) {
+            waitingUploads = undefined;
+            dropPending();
+          }
+        },
+        mutate: host.mutate,
+      });
+      host.requireBackend();
+      const previous = opening;
+      opening = job;
+      if (!host.clearGraph(previous, job, true)) {
+        return job.installation;
+      }
+      // Allow mount/setGraph to return before invoking host callbacks or workerFactory.
+      queueMicrotask(() => {
+        if (opening === job && !host.isDisposed()) {
+          job.start();
+        }
+      });
+      host.flushPresentation();
+      return job.installation;
+    },
+    revoke() {
+      const previous = opening;
+      if (!previous) {
+        return;
+      }
+      opening = undefined;
+      host.mutate(() => {
+        if (host.clearGraph(previous, undefined, false)) {
+          try {
+            onGraphState?.({ stage: 'revoked', installation: previous.installation });
+          } finally {
+            if (!opening) {
+              host.flushPresentation();
+            }
+          }
+        }
+      });
+    },
+    takeForExplicitScene() {
+      const previous = opening;
+      opening = undefined;
+      return previous;
+    },
+    dropPending,
+    clearTransient() {
+      graphNotification = undefined;
+      waitingUploads = undefined;
+    },
+    onBackendReady() {
+      const uploads = waitingUploads;
+      waitingUploads = undefined;
+      uploads?.overview?.();
+      uploads?.complete?.();
+    },
+    onBackendFailed(releaseScene) {
+      if (opening) {
+        const failed = opening;
+        if (releaseScene(failed)) {
+          graphFailure = failed.ended('failed', 'Render backend failed');
+        }
+      }
+    },
+    flushFailure() {
+      const announce = graphFailure;
+      graphFailure = undefined;
+      announce?.();
+    },
+    markPublished(owner, result) {
+      graphNotification = owner.published(result);
+    },
+    flushPublished(owner, canAnnounce) {
+      if (graphNotification && owner === opening && canAnnounce()) {
+        const announce = graphNotification;
+        graphNotification = undefined;
+        announce();
+      }
+    },
+    consumePending() {
+      pending = undefined;
+    },
+    failPending(owner, replacement, error) {
+      if (pending !== replacement || opening !== owner) {
+        return false;
+      }
+      owner.fail(errorMessage(error, 'Frame preparation failed'));
+      return true;
+    },
+    setDebug(flags) {
+      pending?.highlights.setDebug(flags);
+    },
+    dispose() {
+      const previous = opening;
+      opening = undefined;
+      onGraphState = undefined;
+      graphNotification = undefined;
+      graphFailure = undefined;
+      waitingUploads = undefined;
+      pending = undefined;
+      return previous;
+    },
+  };
+}

@@ -1,7 +1,7 @@
-import { afterRead, check, isPlainObject, type ReadSignal } from '../guards.js';
+import { check, isPlainObject } from '../guards.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { Bounds, SceneSnapshot } from '../layout/snapshot.js';
-import type { GraphInstallation } from '../progressive/source.js';
+import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type { PickResult } from './pick.js';
 import {
@@ -27,6 +27,11 @@ import {
   type TargetView,
   validateHit,
 } from './target-index.js';
+
+declare const installationIdentity: unique symbol;
+
+/** Compare by reference. Never persist an installation with a snapshot. */
+export type GraphInstallation = { readonly [installationIdentity]: true };
 
 export type SelectionMode = 'replace' | 'toggle' | 'add' | 'remove';
 export type HighlightRole = 'selected' | 'hovered' | 'focused';
@@ -67,6 +72,8 @@ export type InteractionTarget =
     };
 
 export interface HoverChangeEvent {
+  /** Present while a progressive graph installation is active. */
+  readonly installation?: GraphInstallation;
   /** Previous hovered ID; remains set even when a controlled ID is absent from the scene. */
   readonly previousId: string | null;
   readonly previous: InteractionTarget | null;
@@ -76,6 +83,8 @@ export interface HoverChangeEvent {
 }
 
 export interface SelectionChangeEvent {
+  /** Present while a progressive graph installation is active. */
+  readonly installation?: GraphInstallation;
   readonly previous: readonly string[];
   readonly next: readonly string[];
   readonly target: InteractionTarget | null;
@@ -156,6 +165,8 @@ export interface InteractionControllerOptions {
 
 export interface InteractionController {
   readonly snapshot: SceneSnapshot;
+  /** Active progressive graph installation, or null for an explicit scene. */
+  readonly installation: GraphInstallation | null;
   readonly selection: readonly string[];
   readonly hoveredId: string | null;
   readonly focusedId: string | null;
@@ -194,7 +205,6 @@ interface HoverInput {
 }
 interface ControllerObservers {
   readonly input: InputCommands;
-  readonly signal: ReadSignal;
   readonly hover: HoverInput;
   readonly highlights: Set<HighlightListener>;
   readonly accessibility: Set<AccessibilityListener>;
@@ -205,7 +215,7 @@ const observers = /* @__PURE__ */ new WeakMap<InteractionController, ControllerO
 
 export function getNativeInput(
   controller: InteractionController,
-): Pick<ControllerObservers, 'hover' | 'signal'> {
+): Pick<ControllerObservers, 'hover'> {
   return observers.get(controller)!;
 }
 
@@ -228,27 +238,12 @@ export function awaitingFocus(controller: InteractionController): boolean {
 
 type AccessibilityListener = (clear?: boolean) => void;
 
-// Only cancellable internal reads can throw this exact object. A host call
-// inside a getter, listener or formatter reports its own failure unchanged.
-const INTERRUPTED_INPUT = /* @__PURE__ */ new Error('Interaction input interrupted');
-
-export function interruptedInput(error: unknown): null {
-  if (error === INTERRUPTED_INPUT) {
-    return null;
-  }
-  throw error;
-}
-
 export function dispatchInput<T>(
   controller: InteractionController,
-  command: (input: InputCommands, signal?: ReadSignal) => T,
-): T | null {
+  command: (input: InputCommands) => T,
+): T {
   const native = observers.get(controller);
-  try {
-    return command(native?.input ?? controller, native?.signal);
-  } catch (error) {
-    return interruptedInput(error);
-  }
+  return command(native?.input ?? controller);
 }
 
 export function subscribeAccessibility(
@@ -282,7 +277,6 @@ function mintSelection(ids: string[]): readonly string[] {
 
 function readSelection(
   input: unknown,
-  signal: ReadSignal,
   previous = EMPTY_SELECTION,
 ): {
   readonly ids: readonly string[];
@@ -293,14 +287,13 @@ function readSelection(
   if (mintedSelections.has(input)) {
     return { ids: input };
   }
-  const length = afterRead(items.length, signal);
+  const { length } = items;
   if (length === 0) {
     return EMPTY_PARSED_SELECTION;
   }
   let set: Set<string> | undefined;
   for (let i = 0; i < length; i++) {
     const id = items[i];
-    signal.throwIfAborted();
     if (!set && i < previous.length && id === previous[i]) {
       continue;
     }
@@ -438,7 +431,7 @@ export interface InteractionPresentation {
   /** A fallback can carry a focus contour without claiming expansion priority. */
   readonly focusOrigin: string | null;
   readonly selected: ReadonlySet<string>;
-  reset(waitForFrame: boolean): void;
+  reset(waitForFrame: boolean, restoreHover?: boolean): void;
   /** Invalidate an installation synchronously, including any queued user events. */
   clear(installation: GraphInstallation | null, notifySceneRemoval?: boolean): void;
   /** Publish the explicit scene index validated before replacing the current source. */
@@ -458,10 +451,12 @@ export function createInteractionControllerWithLifetime(
   {
     interaction: options = {},
     snapshot,
+    validatedTargets,
     invalidate,
   }: {
     readonly interaction: Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'> | undefined;
     readonly snapshot: SceneSnapshot | null;
+    readonly validatedTargets?: ValidatedTargetData | undefined;
     readonly invalidate?: (() => void) | undefined;
   },
   isLive: () => boolean,
@@ -474,9 +469,6 @@ export function createInteractionControllerWithLifetime(
   clearListeners: () => void;
 } {
   let generation = 0;
-  let retiring: TargetIndex | undefined;
-  // A nested command can supersede a speculative change without replacing
-  // the installation. Events committed on this installation stay queued.
   let revision = 0;
   // A move or blur can supersede a hit without changing any ID. Count it
   // in hover and frame reads, independently of selection and focus commands.
@@ -488,49 +480,17 @@ export function createInteractionControllerWithLifetime(
     return isLive() && owner === generation && (before === undefined || before === readRevision());
   }
 
-  // A borrowed read can change the displayed shape without changing the
-  // installation or interaction revision. Only interrupt uncommitted hits.
-  function assertHitCurrent(native: boolean, hit: PickResult | null | undefined): void {
-    if (native && hit && !isHitCurrent()) {
-      throw INTERRUPTED_INPUT;
-    }
-  }
-
-  function guardReads(native = false): ReadSignal {
-    const owner = generation;
-    return {
-      throwIfAborted() {
-        if (isCurrent(owner)) {
-          return;
-        }
-        if (native) {
-          throw INTERRUPTED_INPUT;
-        }
-        throw new RangeError('Interaction installation changed');
-      },
-    };
-  }
-
-  // Capture both signals once per installation. A public command, even
-  // inside a native handler, must report replacement to its caller.
-  let commandSignal = guardReads();
-  let inputSignal = guardReads(true);
-  function commandReads(native: boolean): ReadSignal {
-    return native ? inputSignal : commandSignal;
-  }
-
-  function advanceGeneration(): void {
-    generation++;
-    commandSignal = guardReads();
-    inputSignal = guardReads(true);
-  }
-
-  const setup = commandSignal;
-  check(isPlainObject(options, setup), 'Expected interaction controller options');
-  const onHoverChange = afterRead(options.onHoverChange, setup);
-  const onSelectionChange = afterRead(options.onSelectionChange, setup);
-  const onBackgroundClick = afterRead(options.onBackgroundClick, setup);
-  const onFocusChange = afterRead(options.onFocusChange, setup);
+  check(isPlainObject(options), 'Expected interaction controller options');
+  const {
+    onHoverChange,
+    onSelectionChange,
+    onBackgroundClick,
+    onFocusChange,
+    selection: ownedSelection,
+    defaultSelection,
+    hover: ownedHover,
+    defaultHover,
+  } = options;
   for (const callback of [
     invalidate,
     onHoverChange,
@@ -541,10 +501,6 @@ export function createInteractionControllerWithLifetime(
     check(callback === undefined || typeof callback === 'function', 'Invalid interaction callback');
   }
 
-  const ownedSelection = afterRead(options.selection, setup);
-  const defaultSelection = afterRead(options.defaultSelection, setup);
-  const ownedHover = afterRead(options.hover, setup);
-  const defaultHover = afterRead(options.defaultHover, setup);
   const selectionControlled = ownedSelection !== undefined;
   const hoverControlled = ownedHover !== undefined;
   check(!selectionControlled || defaultSelection === undefined, 'Conflicting selection options');
@@ -553,16 +509,15 @@ export function createInteractionControllerWithLifetime(
   const initialSelection = ownedSelection !== undefined ? ownedSelection : defaultSelection;
   const initialHover = ownedHover !== undefined ? ownedHover : defaultHover;
   const parsedSelection =
-    initialSelection === undefined
-      ? EMPTY_PARSED_SELECTION
-      : readSelection(initialSelection, setup);
+    initialSelection === undefined ? EMPTY_PARSED_SELECTION : readSelection(initialSelection);
   let selection = parsedSelection.ids;
   let selectionSet = parsedSelection.set ?? new Set(selection);
   let hoveredId = initialHover === undefined ? null : initialHover;
   let focusedId: string | null = null;
   validateHover(hoveredId);
 
-  let index = snapshot === null ? buildOverviewTargets() : buildTargetIndex(snapshot, setup);
+  let index =
+    snapshot === null ? buildOverviewTargets() : buildTargetIndex(snapshot, validatedTargets);
   let installation: GraphInstallation | null = null;
   let staged: StagedTargets | undefined;
   let initial = snapshot === null ? { selection, hover: hoveredId } : undefined;
@@ -584,15 +539,9 @@ export function createInteractionControllerWithLifetime(
   if (!hoverControlled && hoveredId !== null) {
     check(index.slots.has(hoveredId), 'Unknown interaction target');
   }
-  let hoveredTarget = onHoverChange === undefined ? null : targetFor(index, hoveredId, setup);
+  let hoveredTarget = onHoverChange === undefined ? null : targetFor(index, hoveredId);
   let focusedTarget: InteractionTarget | null = null;
-  let highlightState: HighlightState = buildHighlights(
-    index,
-    selection,
-    hoveredId,
-    focusedId,
-    setup,
-  );
+  let highlightState: HighlightState = buildHighlights(index, selection, hoveredId, focusedId);
   let highlightRevision = 0;
 
   const listeners = new Set<ListenerEntry>();
@@ -608,28 +557,15 @@ export function createInteractionControllerWithLifetime(
   let drainError: unknown;
   const bgPoint: WorldPoint = { u: 0, v: 0, z: 0 };
 
-  function currentTarget(id: string | null, native: boolean): InteractionTarget | null {
-    const signal = commandReads(native);
-    return afterRead(targetFor(index, id, signal), signal);
-  }
-
-  function hoverTargetFor(
-    next: TargetIndex,
-    id: string | null,
-    signal: ReadSignal,
-  ): InteractionTarget | null {
+  function hoverTargetFor(next: TargetIndex, id: string | null): InteractionTarget | null {
     return onHoverChange && (next !== index || id !== hoveredId)
-      ? targetFor(next, id, signal)
+      ? targetFor(next, id)
       : hoveredTarget;
   }
 
-  function focusTargetFor(
-    next: TargetIndex,
-    id: string | null,
-    signal: ReadSignal,
-  ): InteractionTarget | null {
+  function focusTargetFor(next: TargetIndex, id: string | null): InteractionTarget | null {
     return onFocusChange && (next !== index || id !== focusedId)
-      ? targetFor(next, id, signal)
+      ? targetFor(next, id)
       : focusedTarget;
   }
 
@@ -755,7 +691,6 @@ export function createInteractionControllerWithLifetime(
       native = false,
       hit,
       refreshHover,
-      checkingHover = false,
     }: {
       nextSelectionSet?: Set<string> | undefined;
       knownDelta?: SelectionDelta | undefined;
@@ -763,11 +698,11 @@ export function createInteractionControllerWithLifetime(
       native?: boolean;
       hit?: PickResult | null;
       refreshHover?: boolean;
-      checkingHover?: boolean;
     } = {},
   ): boolean {
-    const signal = commandReads(native);
-    const before = readRevision(checkingHover);
+    if (native && hit && !isHitCurrent()) {
+      return false;
+    }
     const sceneChanged = nextIndex !== index;
     const selectionChanged = knownDelta !== undefined || !sameArray(selection, nextSelection);
     const hoverChanged = hoveredId !== nextHover;
@@ -817,40 +752,15 @@ export function createInteractionControllerWithLifetime(
         focusedId,
         nextFocus,
         selectionDelta,
-        signal,
       );
       highlightsChanged = highlightPatch !== null;
     } else {
-      nextHighlightState = buildHighlights(
-        nextIndex,
-        nextSelection,
-        nextDisplayedHover,
-        nextFocus,
-        signal,
-      );
+      nextHighlightState = buildHighlights(nextIndex, nextSelection, nextDisplayedHover, nextFocus);
       highlightsChanged = !sameHighlights(highlightState.targets, nextHighlightState.targets);
     }
 
-    // Explicit snapshots may run host getters while resolving bounds or targets.
-    signal.throwIfAborted();
-    if (before !== readRevision(checkingHover)) {
-      return false;
-    }
-    const nextHoveredTarget = frame
-      ? frame.hoverTarget
-      : hoverTargetFor(nextIndex, nextHover, signal);
-    signal.throwIfAborted();
-    if (before !== readRevision(checkingHover)) {
-      return false;
-    }
-    const nextFocusedTarget = frame
-      ? frame.focusTarget
-      : focusTargetFor(nextIndex, nextFocus, signal);
-    signal.throwIfAborted();
-    if (before !== readRevision(checkingHover)) {
-      return false;
-    }
-    assertHitCurrent(native, hit);
+    const nextHoveredTarget = frame ? frame.hoverTarget : hoverTargetFor(nextIndex, nextHover);
+    const nextFocusedTarget = frame ? frame.focusTarget : focusTargetFor(nextIndex, nextFocus);
     check(
       !highlightsChanged || highlightRevision < Number.MAX_SAFE_INTEGER,
       'Interaction highlight revision exhausted',
@@ -905,14 +815,13 @@ export function createInteractionControllerWithLifetime(
     source: InteractionSource,
     hit: PickResult | null,
   ): boolean {
-    const before = revision;
+    if (native && hit && !isHitCurrent()) {
+      return false;
+    }
     const previous = selection;
     const next = id === null ? EMPTY_SELECTION : selectId(selection, selectionSet, id, mode);
     const notify = next !== previous && onSelectionChange;
-    const target = notify ? currentTarget(id, native) : null;
-    if (before !== revision) {
-      return false;
-    }
+    const target = notify ? targetFor(index, id) : null;
     if (next !== previous && !selectionControlled) {
       let knownDelta: SelectionDelta | undefined;
       if (id !== null && mode !== 'replace') {
@@ -925,11 +834,7 @@ export function createInteractionControllerWithLifetime(
       if (!commit(index, next, hoveredId, focusedId, { knownDelta, native, hit })) {
         return false;
       }
-    } else {
-      assertHitCurrent(native, hit);
     }
-    // Cancel a focus return only after all borrowed reads succeed. Even a
-    // declined proposal or a click on empty background counts as activation.
     const activated = id !== null || hit !== null;
     if (
       activated &&
@@ -943,7 +848,7 @@ export function createInteractionControllerWithLifetime(
     if (notify) {
       enqueue(
         notify,
-        { previous, next, target, hit, mode, source },
+        { ...(installation ? { installation } : {}), previous, next, target, hit, mode, source },
         hit !== null,
         recoverSelection,
       );
@@ -996,7 +901,6 @@ export function createInteractionControllerWithLifetime(
     hit: PickResult | null,
     source: InteractionSource,
   ): void {
-    const before = readRevision();
     const intent = hoverInput.revision;
     const previousId = hoveredId;
     const previous = hoveredTarget;
@@ -1006,21 +910,20 @@ export function createInteractionControllerWithLifetime(
     let next: InteractionTarget | null = null;
     let applied = true;
     if (changed && hoverControlled && onHoverChange) {
-      next = currentTarget(nextId, native);
-      applied = before === readRevision();
-      assertHitCurrent(native, hit);
+      if (native && hit && !isHitCurrent()) {
+        applied = false;
+      } else {
+        next = targetFor(index, nextId);
+      }
     } else if ((changed && !hoverControlled) || refreshHover) {
       applied = commit(index, selection, nextId, focusedId, {
         refreshHover,
         native,
         hit,
-        checkingHover: true,
       });
       next = hoveredTarget;
     }
     if (!applied) {
-      // Reconcile an interrupted pointer change against the next frame,
-      // even if the nested command did not alter a visible highlight.
       if (native && intent === hoverInput.revision) {
         invalidate?.();
       }
@@ -1030,15 +933,18 @@ export function createInteractionControllerWithLifetime(
       hoverInput.revision++;
     }
     if (hoverInput.pending || pendingHoverProposal || replacesHoverProposal(source)) {
-      // A host override during focus publication also supersedes the
-      // pointer hit queued by that frame.
       pendingHoverProposal = undefined;
-      // Repeating a retained ID without a hit must leave the next real hit
-      // eligible to restore its overlay after the region reopens.
       recordHover?.(suppressed && !hit ? undefined : nextId);
     }
     if (changed && onHoverChange !== undefined) {
-      enqueueHover({ previousId, previous, next, hit, source });
+      enqueueHover({
+        ...(installation ? { installation } : {}),
+        previousId,
+        previous,
+        next,
+        hit,
+        source,
+      });
     }
     if (changed || refreshHover) {
       drain();
@@ -1052,27 +958,21 @@ export function createInteractionControllerWithLifetime(
     );
   }
 
-  function requireVisibleTarget(id: string, native: boolean): void {
-    const signal = commandReads(native);
-    requireTarget(index, id, signal);
-    signal.throwIfAborted();
+  function requireVisibleTarget(id: string): void {
+    requireTarget(index, id);
     requirePresented(id);
-    signal.throwIfAborted();
   }
 
-  function hitTarget(native: boolean, hit: PickResult, point?: WorldPoint): string | null {
-    const signal = commandReads(native);
-    const id = validateHit(index, hit, point, signal);
-    signal.throwIfAborted();
-    assertHitCurrent(native, hit);
+  function hitTarget(hit: PickResult, point?: WorldPoint): string | null {
+    const id = validateHit(index, hit, point);
     requirePresented(id);
-    signal.throwIfAborted();
     return id;
   }
 
   // Compare only after the new catalog is committed. A failed placed scene
   // removes its targets too, but a graph withdrawal must drop old IDs silently.
   function sceneChanges(): () => void {
+    const currentInstallation = installation;
     const previousSelection = selection;
     const previousHoverId = hoveredId;
     const previousHover = hoveredTarget;
@@ -1081,6 +981,7 @@ export function createInteractionControllerWithLifetime(
     return () => {
       if (!hoverControlled && previousHoverId !== hoveredId && onHoverChange !== undefined) {
         enqueue(onHoverChange, {
+          ...(currentInstallation ? { installation: currentInstallation } : {}),
           previousId: previousHoverId,
           previous: previousHover,
           next: hoveredTarget,
@@ -1094,6 +995,7 @@ export function createInteractionControllerWithLifetime(
         onSelectionChange !== undefined
       ) {
         enqueue(onSelectionChange, {
+          ...(currentInstallation ? { installation: currentInstallation } : {}),
           previous: previousSelection,
           next: selection,
           target: null,
@@ -1146,7 +1048,7 @@ export function createInteractionControllerWithLifetime(
     },
     setScene(nextIndex) {
       if (nextIndex.snapshot === index.snapshot) {
-        assertAttached(index, commandSignal);
+        assertAttached(index);
         drain();
         return;
       }
@@ -1163,15 +1065,8 @@ export function createInteractionControllerWithLifetime(
       const nextHover = hoverControlled ? hoveredId : knownId(nextIndex, hoveredId);
       const nextFocus = knownId(nextIndex, focusedId);
 
-      // The mounted renderer already owns the replacement. Commands from its
-      // getters must not send old addresses to the new overlay.
-      retiring = index;
-      try {
-        commit(nextIndex, nextSelection, nextHover, nextFocus);
-      } finally {
-        retiring = undefined;
-      }
-      advanceGeneration();
+      commit(nextIndex, nextSelection, nextHover, nextFocus);
+      generation++;
       restoreId = null;
       intent = { id: null, revision: intent.revision + 1 };
       pendingHoverProposal = undefined;
@@ -1201,14 +1096,17 @@ export function createInteractionControllerWithLifetime(
       prepared = undefined;
       staged = undefined;
     },
-    reset(wait) {
+    reset(wait, restoreHover = !wait) {
       intent = { id: null, revision: intent.revision + 1 };
-      advanceGeneration();
+      generation++;
       revision++;
       pendingHoverProposal = undefined;
       restoreId = null;
       presentation.discard();
       index.view = wait ? null : undefined;
+      if (restoreHover && displayedHover !== hoveredId) {
+        commit(index, selection, hoveredId, focusedId, { refreshHover: true });
+      }
       dirtySubscribe = true;
     },
     prepare(view, hit) {
@@ -1217,92 +1115,62 @@ export function createInteractionControllerWithLifetime(
         return null;
       }
 
-      try {
-        const owner = generation;
-        const signal = inputSignal;
-        const before = readRevision();
-        const next = staged?.index ?? index;
-        const currentHover = staged ? staged.hover : hoveredId;
-        const currentDisplay = staged ? staged.displayedHover : displayedHover;
-        const origin = restoreId ?? focusedId;
-        const focus = resolveVisibleFocus(next, view, origin, signal);
-        if (!isCurrent(owner, before)) {
-          return null;
-        }
-        const restore = focus === origin ? null : origin;
+      const before = readRevision();
+      const next = staged?.index ?? index;
+      const currentHover = staged ? staged.hover : hoveredId;
+      const currentDisplay = staged ? staged.displayedHover : displayedHover;
+      const origin = restoreId ?? focusedId;
+      const focus = resolveVisibleFocus(next, view, origin);
+      const restore = focus === origin ? null : origin;
 
-        const hidden =
-          currentHover !== null && next.slots.has(currentHover) && !isPresented(view, currentHover);
-        const kind = hit?.kind;
-        signal.throwIfAborted();
-        const hitId = hit && kind !== 'background' ? afterRead(hit.id, signal) : null;
-        let proposal = currentHover;
-        if (hit !== undefined) {
-          proposal = hitId;
-        } else if (hidden && currentDisplay !== null) {
-          proposal = null;
-        }
-        const hover = hoverControlled ? currentHover : proposal;
-        const verified = hitId !== null && hitId === hover;
-        const suppressed = hoverControlled && (hidden || (currentDisplay === null && !verified));
-        const display = suppressed ? null : hover;
-        const patch =
-          focus === focusedId && display === currentDisplay
-            ? null
-            : patchHighlights(
-                next,
-                staged?.highlights ?? highlightState,
-                staged?.selected ?? selectionSet,
-                currentDisplay,
-                display,
-                focusedId,
-                focus,
-                undefined,
-                signal,
-              );
-        // Gather borrowed descriptors before draw. Publication must not call
-        // a getter after the new camera, view or interaction state is visible.
-        if (!isCurrent(owner, before)) {
-          return null;
-        }
-        const hoverTarget = hoverTargetFor(next, hover, signal);
-        if (!isCurrent(owner, before)) {
-          return null;
-        }
-        const focusTarget = focusTargetFor(next, focus, signal);
-        if (!isCurrent(owner, before)) {
-          return null;
-        }
-        const notifyHover = onHoverChange && currentHover !== proposal;
-        const previousHover =
-          notifyHover && initial && staged ? targetFor(next, currentHover, signal) : hoveredTarget;
-        if (!isCurrent(owner, before)) {
-          return null;
-        }
-        const proposalTarget =
-          notifyHover && hoverControlled ? targetFor(next, proposal, signal) : hoverTarget;
-        if (!isCurrent(owner, before)) {
-          return null;
-        }
-        prepared = {
-          revision: before,
-          view,
-          focus,
-          restore,
-          hover,
-          displayedHover: display,
-          proposal,
-          previousHover,
-          hoverTarget,
-          proposalTarget,
-          focusTarget,
-          hit,
-          patch,
-        };
-        return patch?.changes ?? null;
-      } catch (error) {
-        return interruptedInput(error);
+      const hidden =
+        currentHover !== null && next.slots.has(currentHover) && !isPresented(view, currentHover);
+      const hitId = hit && hit.kind !== 'background' ? hit.id : null;
+      let proposal = currentHover;
+      if (hit !== undefined) {
+        proposal = hitId;
+      } else if (hidden && currentDisplay !== null) {
+        proposal = null;
       }
+      const hover = hoverControlled ? currentHover : proposal;
+      const verified = hitId !== null && hitId === hover;
+      const suppressed = hoverControlled && (hidden || (currentDisplay === null && !verified));
+      const display = suppressed ? null : hover;
+      const patch =
+        focus === focusedId && display === currentDisplay
+          ? null
+          : patchHighlights(
+              next,
+              staged?.highlights ?? highlightState,
+              staged?.selected ?? selectionSet,
+              currentDisplay,
+              display,
+              focusedId,
+              focus,
+            );
+      const hoverTarget = hoverTargetFor(next, hover);
+      const focusTarget = focusTargetFor(next, focus);
+      const notifyHover = onHoverChange && currentHover !== proposal;
+      const previousHover =
+        notifyHover && initial && staged ? targetFor(next, currentHover) : hoveredTarget;
+      const proposalTarget =
+        notifyHover && hoverControlled ? targetFor(next, proposal) : hoverTarget;
+      prepared = {
+        revision: before,
+        view,
+        focus,
+        restore,
+        hover,
+        displayedHover: display,
+        proposal,
+        previousHover,
+        hoverTarget,
+        proposalTarget,
+        focusTarget,
+        hit,
+        patch,
+      };
+      return patch?.changes ?? null;
     },
     commit() {
       const frame = prepared;
@@ -1334,6 +1202,7 @@ export function createInteractionControllerWithLifetime(
       }
       if (previousHoverId !== frame.proposal && onHoverChange !== undefined) {
         enqueueHover({
+          ...(installation ? { installation } : {}),
           previousId: previousHoverId,
           previous: frame.previousHover,
           next: frame.proposalTarget,
@@ -1348,27 +1217,27 @@ export function createInteractionControllerWithLifetime(
   function commands(native: boolean): InputCommands {
     return {
       getTarget(id) {
-        return currentTarget(id, native);
+        return targetFor(index, id);
       },
       applyHoverHit(hit, source = 'pointer') {
-        if (index === retiring) {
+        validateSource(source);
+        if (native && !isHitCurrent()) {
           return;
         }
-        validateSource(source);
         const intent = hoverInput.revision;
-        const id = hitTarget(native, hit);
+        const id = hitTarget(hit);
         if (intent === hoverInput.revision) {
           changeHover(native, id, hit, source);
         }
       },
       applyClickHit(hit, mode = 'replace', source = 'pointer') {
-        if (index === retiring) {
-          return;
-        }
         validateMode(mode);
         validateSource(source);
+        if (native && !isHitCurrent()) {
+          return;
+        }
         const point = onBackgroundClick !== undefined ? bgPoint : undefined;
-        const targetId = hitTarget(native, hit, point);
+        const targetId = hitTarget(hit, point);
         if (targetId === null) {
           const previousSelection = selection;
           const clearRequested = mode === 'replace' && previousSelection.length > 0;
@@ -1392,21 +1261,13 @@ export function createInteractionControllerWithLifetime(
         drain();
       },
       select(id, mode = 'replace', source = 'programmatic') {
-        if (index === retiring) {
-          return;
-        }
-        const signal = commandReads(native);
         validateMode(mode);
         validateSource(source);
-        requireTarget(index, id, signal);
-        signal.throwIfAborted();
+        requireTarget(index, id);
         changeSelection(native, id, mode, source, null);
         drain();
       },
       clearSelection(source = 'programmatic') {
-        if (index === retiring) {
-          return;
-        }
         validateSource(source);
         if (initial && !selectionControlled) {
           initial.selection = EMPTY_SELECTION;
@@ -1415,13 +1276,10 @@ export function createInteractionControllerWithLifetime(
         drain();
       },
       setHover(id, source = 'programmatic') {
-        if (index === retiring) {
-          return;
-        }
         validateSource(source);
         const intent = hoverInput.revision;
         if (id !== null) {
-          requireVisibleTarget(id, native);
+          requireVisibleTarget(id);
         } else if (initial && !hoverControlled) {
           initial.hover = null;
         }
@@ -1430,12 +1288,9 @@ export function createInteractionControllerWithLifetime(
         }
       },
       setFocus(id, source = 'programmatic') {
-        if (index === retiring) {
-          return;
-        }
         validateSource(source);
         if (id !== null) {
-          requireVisibleTarget(id, native);
+          requireVisibleTarget(id);
         }
         const changed = id !== focusedId;
         const explicit = index.view && (id !== null || restoreId !== null || intent.id !== null);
@@ -1465,9 +1320,12 @@ export function createInteractionControllerWithLifetime(
   const controller: InteractionController = {
     ...commands(false),
     get snapshot() {
-      const snapshot = index.snapshot;
-      check(isResident(snapshot, commandSignal), 'Expected a resident scene snapshot');
+      const { snapshot } = index;
+      check(isResident(snapshot), 'Expected a resident scene snapshot');
       return snapshot;
+    },
+    get installation() {
+      return installation;
     },
     get selection() {
       return selection;
@@ -1487,35 +1345,27 @@ export function createInteractionControllerWithLifetime(
       return highlightState.targets;
     },
     sync(state) {
-      if (index === retiring) {
-        return;
-      }
-      const signal = commandSignal;
-      check(isPlainObject(state, signal), 'Expected controlled interaction state');
-      const token = afterRead(state.installation, signal);
+      check(isPlainObject(state), 'Expected controlled interaction state');
+      const token = state.installation;
       check(
-        installation
-          ? token === installation
-          : token === undefined && isResident(index.snapshot, signal),
+        installation ? token === installation : token === undefined && isResident(index.snapshot),
         'Invalid interaction installation',
       );
-      signal.throwIfAborted();
-      const syncedSelection = afterRead(state.selection, signal);
-      const syncedHover = afterRead(state.hover, signal);
+      const { selection: syncedSelection, hover: syncedHover } = state;
       check(syncedSelection === undefined || selectionControlled, 'Selection is uncontrolled');
       check(syncedHover === undefined || hoverControlled, 'Hover is uncontrolled');
       const nextSel =
-        syncedSelection === undefined ? null : readSelection(syncedSelection, signal, selection);
+        syncedSelection === undefined ? null : readSelection(syncedSelection, selection);
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
       if (installation) {
         if (nextSel) {
           for (const id of nextSel.ids) {
-            requireTarget(index, id, signal);
+            requireTarget(index, id);
           }
         }
         if (nextHover !== null) {
-          requireTarget(index, nextHover, signal);
+          requireTarget(index, nextHover);
         }
         // A clear can supersede an initial value even while the public state
         // is still empty. Preserve any field omitted by this sync.
@@ -1532,7 +1382,6 @@ export function createInteractionControllerWithLifetime(
       if (
         !commit(index, nextSel?.ids ?? selection, nextHover, focusedId, {
           nextSelectionSet: nextSel?.set,
-          checkingHover: syncedHover !== undefined,
         })
       ) {
         return;
@@ -1548,17 +1397,7 @@ export function createInteractionControllerWithLifetime(
     },
     setScene(snapshot) {
       const owner = generation;
-      // Discard a superseded candidate just as we would at publication.
-      // Errors from validation or nested host commands still reach the caller.
-      let next = index;
-      if (snapshot !== index.snapshot) {
-        try {
-          next = buildTargetIndex(snapshot, inputSignal);
-        } catch (error) {
-          interruptedInput(error);
-          return;
-        }
-      }
+      const next = snapshot === index.snapshot ? index : buildTargetIndex(snapshot);
       if (isCurrent(owner)) {
         presentation.setScene(next);
       }
@@ -1573,9 +1412,6 @@ export function createInteractionControllerWithLifetime(
   registerControllerIndex(controller, () => index);
   observers.set(controller, {
     input: commands(true),
-    get signal() {
-      return inputSignal;
-    },
     hover: hoverInput,
     highlights: overlayListeners,
     accessibility: accessibilityListeners,

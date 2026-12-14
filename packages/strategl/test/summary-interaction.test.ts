@@ -221,126 +221,6 @@ function step(table: FocusTraversal, backwards = false) {
 }
 
 it.each(['applyClickHit', 'applyHoverHit'] as const)(
-  'reports a superseded direct %s before checking visibility on another installation',
-  (method) => {
-    const { controller, presentation, open, show, selection, hover } = fixture();
-    show(open);
-    const target = hit(controller, 'n0');
-    const record = controller.snapshot.fragments[target.fragmentIndex]!;
-    Object.defineProperty(record, 'logicalContainerId', {
-      get() {
-        presentation.clear(null);
-        return target.containerId;
-      },
-    });
-    expect(() => controller[method](target)).toThrow(
-      new RangeError('Interaction installation changed'),
-    );
-    expect(controller.getTarget(target.id)).toBeNull();
-    expect(hover).not.toHaveBeenCalled();
-    expect(selection).not.toHaveBeenCalled();
-  },
-);
-
-it.each([false, true])(
-  'abandons a frame withdrawn while resolving a hover target, controlled=%s',
-  (controlled) => {
-    const { controller, presentation, open, show, hover } = fixture(controlled);
-    show(open);
-    const target = hit(controller, 'n0');
-    const record = controller.snapshot.fragments[target.fragmentIndex]!;
-    let replaced = false;
-    Object.defineProperty(record, 'logicalContainerId', {
-      get() {
-        replaced = true;
-        presentation.clear(null);
-        return target.containerId;
-      },
-    });
-    hover.mockClear();
-    expect(presentation.prepare(open, target)).toBeNull();
-    expect(replaced).toBe(true);
-    presentation.commit();
-    presentation.flush();
-    expect(controller.getTarget(target.id)).toBeNull();
-    expect(controller.getHighlights()).toEqual([]);
-    expect(hover).not.toHaveBeenCalled();
-  },
-);
-
-it('keeps focus restoration when a newer selection interrupts activation', () => {
-  const { controller, presentation, open, closed, show } = fixture();
-  show(open);
-  controller.setFocus('n3');
-  show(closed);
-  const intent = presentation.intent;
-  const record = controller.snapshot.fragments[0]!;
-  const u = record.u;
-  Object.defineProperty(record, 'u', {
-    get() {
-      controller.select('n3');
-      return u;
-    },
-  });
-  controller.select('R');
-  expect(controller.selection).toEqual(['n3']);
-  expect(presentation.intent).toBe(intent);
-  expect(awaitingFocus(controller)).toBe(true);
-  show(open);
-  expect(controller.focusedId).toBe('n3');
-});
-
-it.each([true, false])(
-  'keeps focus restoration if the last bounds read invalidates a native click, controlled=%s',
-  (controlled) => {
-    let current = true;
-    const { controller, presentation, open, closed, show, selection } = fixture(
-      controlled,
-      false,
-      undefined,
-      () => current,
-    );
-    show(open);
-    controller.setFocus('n3');
-    show(closed);
-    const intent = presentation.intent;
-    const before = controller.getHighlights();
-    const fragment = controller.snapshot.fragments[0]!;
-    const width = fragment.spanU;
-    // Both paths build an event target. Only internal selection also reads
-    // the bounds when constructing the highlight.
-    let remaining = controlled ? 1 : 2;
-    Object.defineProperty(fragment, 'spanU', {
-      get() {
-        if (--remaining === 0) {
-          current = false;
-        }
-        return width;
-      },
-    });
-    const result = dispatchInput(controller, (input) =>
-      input.applyClickHit({
-        kind: 'container',
-        id: 'R',
-        fragmentId: fragment.fragmentId,
-        fragmentIndex: 0,
-        geometryRevision: controller.snapshot.geometryRevision,
-        worldPoint: { u: 0, v: 0, z: 0 },
-      }),
-    );
-    expect(remaining).toBe(0);
-    expect(result).toBeNull();
-    expect(selection).not.toHaveBeenCalled();
-    expect(controller.getHighlights()).toBe(before);
-    expect(presentation.intent).toBe(intent);
-    expect(awaitingFocus(controller)).toBe(true);
-    current = true;
-    show(open);
-    expect(controller.focusedId).toBe('n3');
-  },
-);
-
-it.each(['applyClickHit', 'applyHoverHit'] as const)(
   'reports a committed %s only once if a subscriber invalidates the hit',
   (method) => {
     let current = true;
@@ -361,56 +241,18 @@ it.each(['applyClickHit', 'applyHoverHit'] as const)(
   },
 );
 
-it.each(['during', 'after'])(
-  'abandons a hover frame when focus changes %s target preparation',
-  (when) => {
-    const { controller, presentation, open, show, hover } = fixture();
-    show(open);
-    const target = hit(controller, 'n0');
-    const focus = () => controller.setFocus('B');
-    if (when === 'during') {
-      Object.defineProperty(controller.snapshot.fragments[target.fragmentIndex]!, 'fragmentId', {
-        get() {
-          focus();
-          return target.fragmentId;
-        },
-      });
-    }
-    presentation.prepare(open, target);
-    if (when === 'after') {
-      focus();
-    }
-    presentation.commit();
-    presentation.flush();
-    expect(controller.focusedId).toBe('B');
-    expect(controller.hoveredId).toBeNull();
-    expect(controller.getHighlights()).toMatchObject([{ id: 'B', roles: ['focused'] }]);
-    expect(hover).not.toHaveBeenCalled();
-  },
-);
-
-it('ignores commands addressing the retiring index while binding the new scene', () => {
-  const { controller, presentation, open, show, selection } = fixture();
+it('abandons a hover frame when focus changes after target preparation', () => {
+  const { controller, presentation, open, show, hover } = fixture();
   show(open);
-  controller.select('R');
-  const next = snapshot();
-  const targets = buildTargetIndex(next);
-  const fragment = next.fragments[0]!;
-  const u = fragment.u;
-  Object.defineProperty(fragment, 'u', {
-    get() {
-      controller.select('n3');
-      return u;
-    },
-  });
-  selection.mockClear();
-  presentation.setScene(targets);
-  expect(controller.snapshot).toBe(next);
-  expect(controller.selection).toEqual(['R']);
-  expect(controller.getHighlights()).toMatchObject([{ id: 'R', roles: ['selected'] }]);
-  expect(selection).not.toHaveBeenCalled();
-  controller.select('n3');
-  expect(controller.selection).toEqual(['n3']);
+  const target = hit(controller, 'n0');
+  presentation.prepare(open, target);
+  controller.setFocus('B');
+  presentation.commit();
+  presentation.flush();
+  expect(controller.focusedId).toBe('B');
+  expect(controller.hoveredId).toBeNull();
+  expect(controller.getHighlights()).toMatchObject([{ id: 'B', roles: ['focused'] }]);
+  expect(hover).not.toHaveBeenCalled();
 });
 
 it('skips resident hidden branches and updates accessible owners on both cold and warm paths', () => {

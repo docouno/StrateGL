@@ -1,12 +1,17 @@
-import { expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
 import type { LayoutGraph } from '../src/layout.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import { drain } from '../src/layout/steps.js';
 import type { SummaryRegion } from '../src/layout/summary.js';
 import { cellStats } from '../src/layout/summary-grid.js';
-import { fingerprint, saveSnapshot, verifySnapshot } from '../src/progressive/cache.js';
+import {
+  fingerprint,
+  saveSnapshot,
+  verifySnapshot,
+  type StoredGraphSnapshot,
+} from '../src/progressive/cache.js';
 import { produceGraph } from '../src/progressive/delivery.js';
-import { fromWire, toWire } from '../src/progressive/wire.js';
+import { fromWire, toWire, wireTransfers } from '../src/progressive/wire.js';
 import { decodeCells, encodeCells } from '../src/progressive/wire-cells.js';
 import { prepareBlocks } from '../src/runtime/summary-blocks.js';
 import { transferList } from '../src/worker/protocol.js';
@@ -82,7 +87,7 @@ it('keeps block pages at their world origins even when local runs share a view',
   expect(registrations(regions)).toEqual(before);
 });
 
-it('hashes a shared fragment once and binds every technical region to it', async () => {
+it('binds cached fragments and detects wire payload tampering after a structured transfer', async () => {
   const input: LayoutGraph = {
     containers: [
       { id: 'R', parentId: null, ports: [{ id: 'in', side: 'uMin', u: 0, v: 0, z: 0 }] },
@@ -95,41 +100,44 @@ it('hashes a shared fragment once and binds every technical region to it', async
   const source = { version, input };
   const { signal } = new AbortController();
   const key = await fingerprint(source, Prisms, signal);
-  const saved = await saveSnapshot(version, key, complete(input), signal);
-  const copy = structuredClone(saved, { transfer: transferList(saved.result) });
-  const { snapshot, model } = copy.result;
-  const fragment = snapshot.fragments[0]!;
-  expect(model.regions.length).toBeGreaterThan(1);
-  expect(model.regions.every((region) => region.fragment === fragment)).toBe(true);
-  const read = vi.fn(() => 'in');
-  Object.defineProperty(fragment.ports![0]!, 'id', { get: read });
+  const saved = (await saveSnapshot(version, key, complete(input), signal)) as StoredGraphSnapshot;
+  const copy = structuredClone(saved, { transfer: wireTransfers(saved.payload) });
   await verifySnapshot(copy, source, Prisms, signal);
-  expect(read).toHaveBeenCalledOnce();
-  Object.assign(model.regions[1]!, { fragment: structuredClone(fragment) });
+  const restored = drain(fromWire(copy.payload, input));
+  if (restored.phase !== 'complete') {
+    throw new Error('Expected complete delivery');
+  }
+  const fragment = restored.snapshot.fragments[0]!;
+  expect(restored.model.regions.length).toBeGreaterThan(1);
+  expect(restored.model.regions.every((region) => region.fragment === fragment)).toBe(true);
+  Object.assign(copy.payload.model.regions[1]!, { fragmentIndex: 1 });
   await expect(verifySnapshot(copy, source, Prisms, signal)).rejects.toThrow(/checksum/);
 });
 
-it('binds cached run references to their original table across a structured transfer', async () => {
+it('preserves shared unary cell references across a compact cache round trip', async () => {
   const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
   const source = { version, input: siblings };
   const { signal } = new AbortController();
   const key = await fingerprint(source, Prisms, signal);
-  const saved = await saveSnapshot(version, key, complete(siblings), signal);
-  const copy = structuredClone(saved, { transfer: transferList(saved.result) });
+  const saved = (await saveSnapshot(
+    version,
+    key,
+    complete(siblings),
+    signal,
+  )) as StoredGraphSnapshot;
+  const copy = structuredClone(saved, { transfer: wireTransfers(saved.payload) });
   await verifySnapshot(copy, source, Prisms, signal);
-  const { regions } = copy.result.model;
+  const restored = drain(fromWire(copy.payload, siblings));
+  if (restored.phase !== 'complete') {
+    throw new Error('Expected complete delivery');
+  }
+  const { regions } = restored.model;
   const x = regions[1]!.cells[0]!;
   const y = regions[2]!.cells[0]!;
   const z = regions[3]!.cells[0]!;
   expect(x.runs).not.toBe(y.runs);
   expect(y.runs).toBe(z.runs);
-  // Both X and Y occur before Z. The identity of the referenced view matters.
-  for (const runs of [x.runs, z.runs.subarray()]) {
-    Object.assign(regions[3]!, { cells: [{ ...z, runs }] });
-    await expect(verifySnapshot(copy, source, Prisms, signal)).rejects.toThrow(/checksum/);
-  }
-  Object.assign(regions[3]!, { cells: [z] });
-  Object.assign(y, { runs: x.runs });
+  copy.payload.model.cells.runs[0]! += 1;
   await expect(verifySnapshot(copy, source, Prisms, signal)).rejects.toThrow(/checksum/);
 });
 

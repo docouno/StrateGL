@@ -1,23 +1,25 @@
 import { expect, it } from 'vitest';
 import { layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
-import { captureGraph, readGraph } from '../src/layout/graph.js';
+import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
 import { validateSnapshotSteps } from '../src/layout/validate-snapshot.js';
-import { produceGraph, validateDelivery } from '../src/progressive/delivery.js';
+import { produceGraph } from '../src/progressive/delivery.js';
+import { validateDelivery } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
 import { transferList } from '../src/worker/protocol.js';
 
 function example() {
   const attributes = { value: 7 };
   const ports = [{ id: 'a', side: 'uMin', u: 0, v: 0.5, z: 0.5 }] as const;
-  const object = { containerId: 'root', attributes, ports };
   const graph: LayoutGraph = {
     containers: [{ id: 'root', parentId: null }],
-    nodes: [{ id: 'node', ...object }],
-    landmarks: [{ id: 'mark', kind: 'marker', ...object }],
+    nodes: [{ id: 'node', containerId: 'root', attributes: { ...attributes }, ports }],
+    landmarks: [
+      { id: 'mark', kind: 'marker', containerId: 'root', attributes: { ...attributes }, ports },
+    ],
     edges: [],
   };
-  const source = drain(captureGraph(graph, new AbortController().signal));
+  const source = structuredClone(graph);
   const results = Array.from(produceGraph(drain(readGraph(source)), {})).filter(Boolean);
   const [overview, complete] = results;
   if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
@@ -87,12 +89,10 @@ it('preserves shared cell lists through a worker transfer and checks every regio
   expect(() => drain(fromWire(wire, graph))).toThrow(/fragment reference/);
 });
 
-it('pauses inside a long region and rejects invalid cell ranks after resumption', () => {
+it('rejects a cell rank table exceeding decoded cell count before indexing', () => {
   const { source, wire } = example();
   Object.assign(wire.model.regions[0]!, { cells: [...Array<number>(8192).fill(0), -1] });
-  const steps = fromWire(wire, source);
-  expect(steps.next().done).toBe(false);
-  expect(() => drain(steps)).toThrow(/summary cell rank/);
+  expect(() => drain(fromWire(wire, source))).toThrow(/exceeds decoded cell count/);
 });
 
 it('can pause while preparing the independent copy of a wide overview peak', () => {
@@ -135,7 +135,7 @@ it.each(['attributes', 'ports'])('pauses while checking wide snapshot %s', (tabl
     }));
     Object.assign(row, { ports });
   }
-  const steps = validateSnapshotSteps(full.snapshot, 'targets');
+  const steps = validateSnapshotSteps(full.snapshot, true);
   let maximum = 0;
   for (;;) {
     const before = reads;
@@ -162,7 +162,7 @@ it('restores geometry in placement order with no source names or ports in either
     landmarks: [{ id: 'source-peak', kind: 'source-kind', containerId: child }],
     edges: [],
   };
-  const input = drain(captureGraph(graph, new AbortController().signal));
+  const input = structuredClone(graph);
   const replies = [];
   for (const result of produceGraph(drain(readGraph(input)), {})) {
     if (!result) {

@@ -1,11 +1,9 @@
 import {
-  afterRead,
   check,
   isAttachedArrayBuffer,
   isPlainObject,
   typedArrayBuffer,
   typedArrayLength,
-  type ReadSignal,
 } from '../guards.js';
 import {
   clearObjectColumns,
@@ -329,11 +327,11 @@ function finite(value: number, name: string): number {
   return value;
 }
 
-function readValidOrigin(chunk: unknown, signal?: ReadSignal): Float64Array<ArrayBuffer> | null {
+function readValidOrigin(chunk: unknown): Float64Array<ArrayBuffer> | null {
   if (chunk === null || typeof chunk !== 'object' || !('origin' in chunk)) {
     return null;
   }
-  const origin = afterRead(chunk.origin, signal);
+  const origin = chunk.origin;
   return hasValidOrigin(origin) ? origin : null;
 }
 
@@ -356,36 +354,25 @@ function readCheckedChunk(
   nodeCount: number,
   landmarkCount: number,
   scratch: Scratch,
-  signal?: ReadSignal,
 ): void {
-  const chunk = ci === 0 ? scratch.chunk0 : afterRead(scratch.chunks[ci], signal);
+  const chunk = ci === 0 ? scratch.chunk0 : scratch.chunks[ci];
   if (chunk === null || typeof chunk !== 'object') {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
-  const origin = ci === 0 ? scratch.origin0 : afterRead(chunk.origin, signal);
+  const origin = ci === 0 ? scratch.origin0 : chunk.origin;
   if (!hasValidOrigin(origin)) {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
   const originU = origin[0]!;
   const originV = origin[1]!;
-  if (afterRead(chunk.geometryRevision, signal) !== tree.geometryRevision) {
+  if (chunk.geometryRevision !== tree.geometryRevision) {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
-  const nodeBuf = readObjectColumns(
-    afterRead(chunk.nodes, signal),
-    nodeCount,
-    scratch.nodeCols,
-    signal,
-  );
+  const nodeBuf = readObjectColumns(chunk.nodes, nodeCount, scratch.nodeCols);
   if (nodeBuf === false) {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
-  const landmarkBuf = readObjectColumns(
-    afterRead(chunk.landmarks, signal),
-    landmarkCount,
-    scratch.landmarkCols,
-    signal,
-  );
+  const landmarkBuf = readObjectColumns(chunk.landmarks, landmarkCount, scratch.landmarkCols);
   if (landmarkBuf === false) {
     throw new RangeError(`Snapshot chunk ${ci} does not match the spatial index`);
   }
@@ -869,12 +856,11 @@ function scanChunk(
   iso: boolean,
   overview?: PickOverview,
   press?: PressGeometry,
-  signal?: ReadSignal,
 ): void {
   assertIndexAttached(tree);
   ensureEntityChunkValid(tree, ci);
   const nodeCount = tree.chunkNodeCounts[ci]!;
-  readCheckedChunk(tree, ci, nodeCount, tree.chunkLandmarkCounts[ci]!, scratch, signal);
+  readCheckedChunk(tree, ci, nodeCount, tree.chunkLandmarkCounts[ci]!, scratch);
   assertIndexAttached(tree);
   setLocalAxis(scratch.localRay, 0, scratch.centerU, scratch.chunkOriginU, scratch.rayU);
   setLocalAxis(scratch.localRay, 2, scratch.centerV, scratch.chunkOriginV, scratch.rayV);
@@ -959,11 +945,7 @@ function scanChunk(
         scratch,
         overview,
         press,
-        signal,
       );
-      // Reading attributes can retire the entire scene, including the
-      // column views reused by the next candidate in this chunk.
-      signal?.throwIfAborted();
       if (hitZ === MISS) {
         continue;
       }
@@ -994,7 +976,6 @@ function resolveObject(
   scratch: Scratch,
   overview?: PickOverview,
   press?: PressGeometry,
-  signal?: ReadSignal,
 ): number {
   const isNode = object < nodeCount;
   const row = isNode ? object : object - nodeCount;
@@ -1012,7 +993,6 @@ function resolveObject(
           typedArrayLength(columns.heightEnvelope) > row)),
     'Snapshot chunk has detached geometry',
   );
-  // Read all row values from native TypedArray views before touching user-visible arrays.
   const entityIndex = columns.entityIndex[row]!;
   const fragmentIndex = columns.fragmentIndex[row]!;
   const rank = (isNode ? 0 : scratch.nodes.length) + entityIndex;
@@ -1042,14 +1022,11 @@ function resolveObject(
           heightEnvelope >= 0)),
     'Invalid snapshot object bounds',
   );
-  const node = isNode ? afterRead(scratch.nodes[entityIndex], signal) : undefined;
-  const landmark = isNode ? undefined : afterRead(scratch.landmarks[entityIndex], signal);
+  const node = isNode ? scratch.nodes[entityIndex] : undefined;
+  const landmark = isNode ? undefined : scratch.landmarks[entityIndex];
   const entity = node ?? landmark;
-  const fragment = afterRead(scratch.fragments[fragmentIndex], signal);
-  check(
-    isPlainObject(entity, signal) && isPlainObject(fragment, signal),
-    'Invalid spatial index object reference',
-  );
+  const fragment = scratch.fragments[fragmentIndex];
+  check(isPlainObject(entity) && isPlainObject(fragment), 'Invalid spatial index object reference');
   scratch.hitEntity = entity;
   scratch.hitFragment = fragment;
   scratch.hitFragmentIndex = fragmentIndex;
@@ -1061,18 +1038,17 @@ function resolveObject(
       return MISS;
     }
     scratch.hitPlanRank = rank;
-    scratch.hitLandmarkKind = landmark !== undefined ? afterRead(landmark.kind, signal) : undefined;
+    scratch.hitLandmarkKind = landmark !== undefined ? landmark.kind : undefined;
     return 0;
   }
-  const landmarkKind = landmark !== undefined ? afterRead(landmark.kind, signal) : undefined;
+  const landmarkKind = landmark !== undefined ? landmark.kind : undefined;
   scratch.hitLandmarkKind = landmarkKind;
   const uHi = localRay[0]!;
   const uLo = localRay[1]!;
   const vHi = localRay[2]!;
   const vLo = localRay[3]!;
 
-  const attributes =
-    press?.attributes.get(afterRead(entity.id, signal)) ?? afterRead(entity.attributes, signal);
+  const attributes = press?.attributes.get(entity.id) ?? entity.attributes;
   if (fastResolve !== undefined) {
     const view = scratch.silhouette;
     fastResolve(
@@ -1084,7 +1060,6 @@ function resolveObject(
       attributes,
       detail === 'coarse',
       view,
-      signal,
     );
     if (view.flat) {
       return flatRectangleExit(u, v, baseZ, spanU, spanV, scratch);
@@ -1127,7 +1102,7 @@ function resolveObject(
   return silhouetteExit(silhouette, u, v, baseZ, spanU, spanV, scratch);
 }
 
-function findFragment(tree: DecodedSpatialIndex, scratch: Scratch, signal?: ReadSignal): number {
+function findFragment(tree: DecodedSpatialIndex, scratch: Scratch): number {
   assertIndexAttached(tree);
   ensureFragmentTreeValid(tree);
   const {
@@ -1178,12 +1153,9 @@ function findFragment(tree: DecodedSpatialIndex, scratch: Scratch, signal?: Read
     if (depth < bestDepth || (depth === bestDepth && index <= bestFragment)) {
       continue;
     }
-    const fragment = afterRead(scratch.fragments[index], signal);
-    check(isPlainObject(fragment, signal), 'Invalid spatial index fragment reference');
-    const u = afterRead(fragment.u, signal);
-    const v = afterRead(fragment.v, signal);
-    const spanU = afterRead(fragment.spanU, signal);
-    const spanV = afterRead(fragment.spanV, signal);
+    const fragment = scratch.fragments[index];
+    check(isPlainObject(fragment), 'Invalid spatial index fragment reference');
+    const { u, v, spanU, spanV } = fragment;
     check(
       Number.isFinite(u) &&
         Number.isFinite(v) &&
@@ -1220,12 +1192,7 @@ function hitPoint(scratch: Scratch): Readonly<WorldPoint> {
   return worldPoint(scratch.localRay[0]!, scratch.localRay[2]!, z);
 }
 
-function volumeHit(
-  geometryRevision: number,
-  scratch: Scratch,
-  id: string,
-  signal?: ReadSignal,
-): PickResult {
+function volumeHit(geometryRevision: number, scratch: Scratch, id: string): PickResult {
   const point = hitPoint(scratch);
   const block = scratch.bestBlock;
   if (block) {
@@ -1244,8 +1211,8 @@ function volumeHit(
   const nodes = scratch.bestNodeCount;
   const kind = (peak ? peak.landmarkKind === undefined : oi < nodes) ? 'nodes' : 'landmarks';
   const fragmentIndex = peak ? peak.fragmentIndex : scratch.bestFragmentIndex;
-  const fragmentId = peak ? peak.fragmentId : afterRead(scratch.bestFragment!.fragmentId, signal);
-  const containerId = afterRead((peak ?? scratch.bestEntity!).containerId, signal);
+  const fragmentId = peak ? peak.fragmentId : scratch.bestFragment!.fragmentId;
+  const containerId = (peak ?? scratch.bestEntity!).containerId;
   const address = peak
     ? peak.address && Object.freeze({ ...peak.address })
     : Object.freeze({ chunk: ci, kind, row: kind === 'nodes' ? oi : oi - nodes });
@@ -1298,7 +1265,6 @@ export function pickScene(
   needsHit?: (id: string | null) => boolean,
   overview?: PickOverview,
   press?: PressGeometry,
-  signal?: ReadSignal,
 ): PickResult | null {
   const { index, snapshot } = scene;
   const world = press?.world ?? scene.world;
@@ -1307,16 +1273,15 @@ export function pickScene(
   let origin0: Float64Array<ArrayBuffer> | null = null;
   let revision: number;
   check(
-    !tree || isPlainObject(snapshot, signal),
+    !tree || isPlainObject(snapshot),
     'Snapshot does not match the spatial index or has been transferred',
   );
-  const chunks = afterRead(snapshot?.chunks, signal);
-  const fragments = afterRead(snapshot?.fragments, signal);
-  const nodes = afterRead(snapshot?.nodes, signal);
-  const landmarks = afterRead(snapshot?.landmarks, signal);
+  const chunks = snapshot?.chunks;
+  const fragments = snapshot?.fragments;
+  const nodes = snapshot?.nodes;
+  const landmarks = snapshot?.landmarks;
   if (tree) {
-    const schemaVersion = afterRead(snapshot!.schemaVersion, signal);
-    const geometryRevision = afterRead(snapshot!.geometryRevision, signal);
+    const { schemaVersion, geometryRevision } = snapshot!;
     check(
       schemaVersion === SNAPSHOT_VERSION &&
         geometryRevision === tree.geometryRevision &&
@@ -1331,8 +1296,8 @@ export function pickScene(
       'Snapshot does not match the spatial index or has been transferred',
     );
     if (tree.chunkCount > 0) {
-      const raw = afterRead((chunks as readonly Chunk[])[0], signal);
-      origin0 = readValidOrigin(raw, signal);
+      const raw = (chunks as readonly Chunk[])[0];
+      origin0 = readValidOrigin(raw);
       check(origin0 !== null, 'Snapshot does not match the spatial index or has been transferred');
       chunk0 = raw!;
     }
@@ -1350,9 +1315,11 @@ export function pickScene(
     'Invalid Assembly detail',
   );
   const resolvedDetail: AssemblyDetail = detail ?? 'full';
-  const resolveWorld: unknown =
-    world !== null && typeof world === 'object' ? Reflect.get(world, 'resolve') : undefined;
-  check(typeof resolveWorld === 'function', 'Expected a compiled WorldPack');
+  check(
+    world !== null && typeof world === 'object' && typeof world.resolve === 'function',
+    'Expected a compiled WorldPack',
+  );
+  const resolveWorld = world.resolve.bind(world);
   if (tree) {
     assertIndexAttached(tree);
   }
@@ -1397,7 +1364,7 @@ export function pickScene(
         scanChunk(
           tree,
           world,
-          resolveWorld as CompiledWorldPack['resolve'],
+          resolveWorld,
           resolvedDetail,
           fastResolve,
           scratch,
@@ -1405,7 +1372,6 @@ export function pickScene(
           iso,
           overview,
           press,
-          signal,
         );
       }
     }
@@ -1417,13 +1383,13 @@ export function pickScene(
     }
     if (scratch.bestZ !== MISS) {
       const winner = scratch.bestBlock ?? scratch.bestPeak ?? scratch.bestEntity!;
-      const id = afterRead(winner.id, signal);
-      return needsHit?.(id) === false ? null : volumeHit(revision, scratch, id, signal);
+      const id = winner.id;
+      return needsHit?.(id) === false ? null : volumeHit(revision, scratch, id);
     }
-    const fragmentIndex = overview ? scratch.bestGround : findFragment(tree!, scratch, signal);
+    const fragmentIndex = overview ? scratch.bestGround : findFragment(tree!, scratch);
     if (fragmentIndex >= 0) {
       const fragment = scratch.bestFragment!;
-      const id = afterRead(fragment.logicalContainerId, signal);
+      const id = fragment.logicalContainerId;
       if (needsHit?.(id) === false) {
         return null;
       }

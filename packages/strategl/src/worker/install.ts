@@ -1,8 +1,7 @@
 import { errorMessage } from '../guards.js';
-import { produceGraph } from '../progressive/delivery.js';
-import { toWire } from '../progressive/wire.js';
-import { decodeInput } from './input.js';
-import { PROTOCOL, transferList, type Job } from './protocol.js';
+import { produceGraphFromColumns } from '../progressive/produce.js';
+import { toWire, wireTransfers } from '../progressive/wire.js';
+import { PROTOCOL, type Job } from './protocol.js';
 
 let installed = false;
 
@@ -16,16 +15,16 @@ export function installLayoutWorker(): void {
   scope.addEventListener(
     'message',
     (event: MessageEvent<Job>) => {
-      const { format, attempt, version, input, layout, worldPack } = event.data;
+      const { format, attempt, version, input, layout } = event.data;
       const context = { format, attempt, version };
       try {
         if (format !== PROTOCOL) {
           throw new Error('Unknown layout worker protocol');
         }
-        for (const result of produceGraph(decodeInput(input, worldPack), layout, worldPack)) {
+        for (const result of produceGraphFromColumns(input, layout)) {
           if (result) {
             const delivery = toWire(result);
-            scope.postMessage({ ...context, delivery }, transferList(delivery));
+            scope.postMessage({ ...context, delivery }, wireTransfers(delivery));
           }
         }
       } catch (error) {

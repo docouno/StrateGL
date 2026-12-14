@@ -1,5 +1,4 @@
 import {
-  afterRead,
   check,
   isAttachedArrayBuffer,
   isPlainObject,
@@ -8,21 +7,21 @@ import {
   readAttachedArrayBuffer,
   typedArrayBuffer,
   typedArrayLength,
-  type ReadSignal,
 } from '../guards.js';
 import { drain } from './steps.js';
 import type { ReadBudget } from './validation.js';
 
 /** Each table owns one backing buffer, partitioned into disjoint column views. */
 const objectSchema = {
+  // Place double-width columns first so pooled subarrays stay 8-byte aligned for any row count.
+  spanU: 'double',
+  spanV: 'double',
   entityIndex: 'uint',
   fragmentIndex: 'uint',
   u: 'float',
   v: 'float',
   baseZ: 'float',
   heightEnvelope: 'float',
-  spanU: 'double',
-  spanV: 'double',
 } as const;
 
 const groundSchema = {
@@ -110,19 +109,11 @@ export function readObjectColumns(
   columns: ObjectColumns,
   expectedRows: number | null,
   out?: MutableObjectColumns,
-  signal?: ReadSignal,
 ): ArrayBuffer | null | false {
   if (columns === null || typeof columns !== 'object') {
     return false;
   }
-  const entityIndex = afterRead(columns.entityIndex, signal);
-  const fragmentIndex = afterRead(columns.fragmentIndex, signal);
-  const u = afterRead(columns.u, signal);
-  const v = afterRead(columns.v, signal);
-  const baseZ = afterRead(columns.baseZ, signal);
-  const heightEnvelope = afterRead(columns.heightEnvelope, signal);
-  const spanU = afterRead(columns.spanU, signal);
-  const spanV = afterRead(columns.spanV, signal);
+  const { entityIndex, fragmentIndex, u, v, baseZ, heightEnvelope, spanU, spanV } = columns;
   if (!isTypedArray(entityIndex, 'Uint32Array')) {
     return false;
   }
@@ -233,14 +224,13 @@ export function readGeometryColumns<T extends GroundColumns | SectionColumns | P
   table: T,
   kind: 'ground' | 'section' | 'pathSpan',
   out: ArrayBuffer[],
-  signal?: ReadSignal,
 ): T {
-  check(isPlainObject(table, signal), 'Invalid snapshot geometry table');
+  check(isPlainObject(table), 'Invalid snapshot geometry table');
   const views: Record<string, unknown> = {};
   let length: number | undefined;
   let previousBuffer: ArrayBuffer | undefined;
   for (const [key, tag] of tableFields[kind]) {
-    const column = afterRead(table[key as keyof T], signal);
+    const column = table[key as keyof T];
     check(isTypedArray(column, tag), 'Invalid snapshot geometry column');
     const size = typedArrayLength(column);
     if (key !== 'offsets') {
@@ -255,6 +245,56 @@ export function readGeometryColumns<T extends GroundColumns | SectionColumns | P
     views[key] = column;
   }
   return views as T;
+}
+
+type ColumnPool<S extends Schema> = {
+  readonly full: Columns<S>;
+  slice(start: number, end: number): Columns<S>;
+};
+
+export function createColumnPool<S extends Schema>(
+  schema: S,
+  totalRows: number,
+): {
+  readonly columns: Columns<S>;
+  slice(start: number, end: number): Columns<S>;
+} {
+  const fields = Object.entries(schema).map(([key, type]) => ({ key, View: columnTypes[type] }));
+  const rowBytes = fields.reduce((sum, { View }) => sum + View.BYTES_PER_ELEMENT, 0);
+  const buffer = new ArrayBuffer(totalRows * rowBytes);
+  const full: Record<string, Uint32Array | Float32Array | Float64Array> = {};
+  let offset = 0;
+  for (const { key, View } of fields) {
+    const column = new View(buffer, offset, totalRows);
+    offset += column.byteLength;
+    full[key] = column;
+  }
+  const fullColumns = full as unknown as Columns<S>;
+  return {
+    columns: fullColumns,
+    slice(start: number, end: number): Columns<S> {
+      const view: Record<string, ArrayBufferView> = {};
+      for (const { key } of fields) {
+        view[key] = full[key]!.subarray(start, end);
+      }
+      return view as Columns<S>;
+    },
+  };
+}
+
+export function objectColumnPool(totalRows: number): ColumnPool<typeof objectSchema> {
+  const pool = createColumnPool(objectSchema, totalRows);
+  return { full: pool.columns, slice: (start, end) => pool.slice(start, end) };
+}
+
+export function groundColumnPool(totalRows: number): ColumnPool<typeof groundSchema> {
+  const pool = createColumnPool(groundSchema, totalRows);
+  return { full: pool.columns, slice: (start, end) => pool.slice(start, end) };
+}
+
+export function sectionColumnPool(totalRows: number): ColumnPool<typeof sectionSchema> {
+  const pool = createColumnPool(sectionSchema, totalRows);
+  return { full: pool.columns, slice: (start, end) => pool.slice(start, end) };
 }
 
 type Encoder<S extends Schema> = (

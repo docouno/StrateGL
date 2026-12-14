@@ -85,21 +85,22 @@ mount({}, { scene });
 
 declare const input: LayoutGraph;
 declare const initialSnapshot: GraphSnapshot;
-const { regionByRank, regionByFragment } = initialSnapshot.result.model;
-const columns: ArrayBuffer[] = [regionByRank.buffer, regionByFragment.buffer];
-void new Blob(columns);
+// @ts-expect-error GraphSnapshot payload is opaque to callers.
+void initialSnapshot.result;
+const workerFactory = () => new Worker('./layout.js', { type: 'module' });
 const graph: GraphSource = {
   input,
   version: initialSnapshot.version,
   initialSnapshot,
   signal: new AbortController().signal,
-  workerFactory: () => new Worker('./layout.js', { type: 'module' }),
+  workerFactory,
 };
 const host = document.createElement('div');
 const options: GraphOptions = { lod: { maxInstances: 48_000 } };
 const live = mount(host, {
   graph,
   ...options,
+  workerFactory,
   interaction: { selection: [] },
   onGraphState(state: GraphState) {
     const installation: GraphInstallation = state.installation;
@@ -111,7 +112,8 @@ const live = mount(host, {
     }
   },
 });
-live.setGraph(graph, options);
+const nextToken: GraphInstallation = live.setGraph(graph, options);
+void nextToken;
 live.revokeGraph();
 // @ts-expect-error A numeric attempt cannot identify a mounted installation.
 live.interaction.sync({ installation: 1, selection: [] });

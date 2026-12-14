@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
-import { createInteractionController, type CompleteDelivery } from '../src/index.js';
+import { createInteractionController } from '../src/index.js';
 import { getTransferList, layoutGraph, packScene } from '../src/layout.js';
-import { createWorkerTransport } from '../src/worker.js';
+import { createWorkerTransport, type CompleteDelivery } from '../src/worker.js';
 
 it('revalidates publicly returned snapshots before replacing controller targets', async () => {
   const input = {

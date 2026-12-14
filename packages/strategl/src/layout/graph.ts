@@ -1,55 +1,42 @@
-import { afterRead, type ReadSignal } from '../guards.js';
 import { copyAttributeSteps } from './attributes.js';
-import { decodeEdges, encodeEdges, type GraphEdges } from './edges.js';
-import type { Container, LayoutGraph, LayoutLeaf } from './model.js';
+import { encodeEdges, type GraphEdges } from './edges.js';
+import type { Container, LayoutGraph, LayoutLeaf, Port } from './model.js';
 import {
   checkId,
   ReadBudget,
+  readFootprint,
   readPortSteps,
   readRow,
   tableSize,
-  visitRows,
-  readFootprint,
   verticalExtent,
+  visitRows,
 } from './validation.js';
 
-// A cache miss can reuse its private input columns. Never cache caller-owned graphs.
-const captures = new WeakMap<LayoutGraph, GraphInput>();
-
-/** Snapshot consumers also need the named edge records for the input digest. */
-export function* captureGraph(
-  input: LayoutGraph,
-  signal: ReadSignal,
-): Generator<void, LayoutGraph> {
-  signal.throwIfAborted();
-  if (captures.has(input)) {
-    return input;
+export function checkGridFootprint(id: string, spanU: number, spanV: number): void {
+  if (
+    !Number.isInteger(spanU) ||
+    !Number.isInteger(spanV) ||
+    spanU < 1 ||
+    spanV < 1 ||
+    spanU > 0xffff_ffff ||
+    spanV > 0xffff_ffff
+  ) {
+    throw new Error(`Expected an integer grid footprint for ${id}`);
   }
-  const graph = yield* readGraph(input, signal);
-  const copy = { ...graph, edges: yield* decodeEdges(graph.edges, graph) };
-  captures.set(copy, graph);
-  return copy;
 }
 
-/** Capture named fields and indexed values once, before placement or transfer. */
-export function* readGraph(input: LayoutGraph, signal?: ReadSignal): Generator<void, GraphInput> {
-  signal?.throwIfAborted();
-  const captured = captures.get(input);
-  if (captured) {
-    return captured;
-  }
+/** Capture named fields and indexed values once, before placement. */
+export function* readGraph(input: LayoutGraph): Generator<void, GraphInput> {
   const containers: LayoutGraph['containers'][number][] = [];
   const nodes: LayoutGraph['nodes'][number][] = [];
   const landmarks: LayoutGraph['landmarks'][number][] = [];
-  const budget = new ReadBudget(signal);
+  const budget = new ReadBudget();
   yield* visitRows(
     input.containers,
     'containers',
     function* (row) {
-      const id = afterRead(row.id, signal);
+      const { id, parentId, ports } = row;
       checkId(id, 'container.id');
-      const parentId = afterRead(row.parentId, signal);
-      const ports = afterRead(row.ports, signal);
       containers.push(
         ports === undefined
           ? { id, parentId }
@@ -60,35 +47,24 @@ export function* readGraph(input: LayoutGraph, signal?: ReadSignal): Generator<v
   );
   const size = { spanU: 1, spanV: 1 };
   type ObjectRow = LayoutGraph['nodes'][number];
-  // Keep the flat case in one loop. Only optional tables need nested generators.
   function* readObjects<T extends ObjectRow>(
     rows: readonly T[],
     name: string,
     append: (record: ObjectRow, row: T) => void,
   ): Generator<void> {
-    const count = tableSize(rows, name, signal);
+    const count = tableSize(rows, name);
     for (let i = 0; i < count; i++) {
       if (budget.spent()) {
         yield;
-        signal?.throwIfAborted();
       }
-      const row = readRow(rows, i, name, signal);
-      const id = afterRead(row.id, signal);
+      const row = readRow(rows, i, name);
+      const { id, containerId, ports: source, footprint, attributes, heightEnvelope } = row;
       checkId(id, 'object.id');
-      const containerId = afterRead(row.containerId, signal);
-      const source = afterRead(row.ports, signal);
       const ports = source === undefined ? undefined : yield* readPortSteps(source, id, budget);
-      const footprint = afterRead(row.footprint, signal);
-      const attributes = afterRead(row.attributes, signal);
-      const heightEnvelope = afterRead(row.heightEnvelope, signal);
-      readFootprint(footprint, id, size, signal);
-      // Check dimensions before validating any port against the volume or
-      // writing a value to a numeric worker column.
-      if (!Number.isInteger(size.spanU) || !Number.isInteger(size.spanV)) {
-        throw new Error(`Expected an integer grid footprint for ${id}`);
-      }
-      if (heightEnvelope !== undefined && !Number.isFinite(heightEnvelope)) {
-        throw new Error('Invalid heightEnvelope: ' + id);
+      readFootprint(footprint, id, size);
+      checkGridFootprint(id, size.spanU, size.spanV);
+      if (heightEnvelope !== undefined) {
+        verticalExtent(id, 0, heightEnvelope);
       }
       append(
         {
@@ -107,10 +83,10 @@ export function* readGraph(input: LayoutGraph, signal?: ReadSignal): Generator<v
   }
   yield* readObjects(input.nodes, 'nodes', (copy) => nodes.push(copy));
   yield* readObjects(input.landmarks, 'landmarks', (copy, row) =>
-    landmarks.push({ ...copy, kind: afterRead(row.kind, signal) }),
+    landmarks.push({ ...copy, kind: row.kind }),
   );
   const tables = { containers, nodes, landmarks };
-  const edges = yield* encodeEdges({ ...tables, edges: afterRead(input.edges, signal) }, budget);
+  const edges = yield* encodeEdges({ ...tables, edges: input.edges }, budget);
   return { ...tables, edges };
 }
 
@@ -132,6 +108,7 @@ export interface Site extends Box {
 
 export interface Group extends Box {
   readonly container: LayoutGraph['containers'][number];
+  readonly containerIndex: number;
   readonly children: Group[];
   members: number[];
   readonly fragmentId: string;
@@ -140,26 +117,12 @@ export interface Group extends Box {
 }
 
 /** Child order follows the table even when a parent comes after its children. */
-function* preorder(groups: Map<string, Group>, budget: ReadBudget): Generator<void, Group[]> {
-  let root: Group | undefined;
-  for (const group of groups.values()) {
-    if (budget.spent()) {
-      yield;
-    }
-    const { parentId } = group.container;
-    if (parentId === null) {
-      if (root) {
-        throw new Error('Expected only one root container');
-      }
-      root = group;
-    } else {
-      const parent = groups.get(parentId);
-      if (!parent) {
-        throw new Error(`Unknown parent container for ${group.container.id}`);
-      }
-      parent.children.push(group);
-    }
-  }
+function* preorder(
+  groups: Iterable<Group>,
+  size: number,
+  root: Group | undefined,
+  budget: ReadBudget,
+): Generator<void, Group[]> {
   if (!root) {
     throw new Error('Missing root container');
   }
@@ -182,7 +145,7 @@ function* preorder(groups: Map<string, Group>, budget: ReadBudget): Generator<vo
       pending.push(child);
     }
   }
-  if (order.length !== groups.size) {
+  if (order.length !== size) {
     throw new Error('Cycle in containers');
   }
   return order;
@@ -200,10 +163,12 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
   const budget = new ReadBudget();
   const groups = new Map<string, Group>();
   const containers: Container[] = [];
-  for (const container of graph.containers) {
+  for (let i = 0; i < graph.containers.length; i++) {
+    const container = graph.containers[i]!;
     const { id, parentId } = container;
     groups.set(id, {
       container,
+      containerIndex: i,
       children: [],
       members: [],
       fragmentId: 'p:' + id,
@@ -216,6 +181,26 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
     containers.push({ id, parentId });
     if (budget.spent()) {
       yield;
+    }
+  }
+
+  let root: Group | undefined;
+  for (const group of groups.values()) {
+    if (budget.spent()) {
+      yield;
+    }
+    const { parentId } = group.container;
+    if (parentId === null) {
+      if (root) {
+        throw new Error('Expected only one root container');
+      }
+      root = group;
+    } else {
+      const parent = groups.get(parentId);
+      if (!parent) {
+        throw new Error(`Unknown parent container for ${group.container.id}`);
+      }
+      parent.children.push(group);
     }
   }
 
@@ -243,5 +228,99 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
     owner.members.push(rank);
     owners[rank] = owner;
   }
-  return { order: yield* preorder(groups, budget), owners, containers, spanU, spanV };
+  return {
+    order: yield* preorder(groups.values(), groups.size, root, budget),
+    owners,
+    containers,
+    spanU,
+    spanV,
+  };
+}
+
+export interface ColumnarGraphShape {
+  readonly containers: readonly string[];
+  readonly parents: Uint32Array;
+  readonly owners: Uint32Array;
+  readonly spanU: Uint32Array;
+  readonly spanV: Uint32Array;
+  readonly containerPorts?: readonly (readonly Port[] | undefined)[];
+}
+
+function assignOwnersBatch(
+  groups: Group[],
+  ownerIndices: Uint32Array,
+  owners: Group[],
+  start: number,
+  end: number,
+): void {
+  for (let rank = start; rank < end; rank++) {
+    const owner = groups[ownerIndices[rank]!]!;
+    owner.members.push(rank);
+    owners[rank] = owner;
+  }
+}
+
+/** Build PreparedGraph directly from validated numeric columns with zero per-node Map lookups. */
+export function* prepareGraphFromColumns(
+  input: ColumnarGraphShape,
+): Generator<void, PreparedGraph> {
+  const budget = new ReadBudget();
+  const {
+    containers: containerIds,
+    parents,
+    owners: ownerIndices,
+    spanU,
+    spanV,
+    containerPorts,
+  } = input;
+  const cCount = containerIds.length;
+  const groups = new Array<Group>(cCount);
+  const containers = new Array<Container>(cCount);
+  for (let i = 0; i < cCount; i++) {
+    if (budget.spent()) {
+      yield;
+    }
+    const id = containerIds[i]!;
+    const p = parents[i]!;
+    const parentId = p === 0 ? null : containerIds[p - 1]!;
+    const ports = containerPorts?.[i];
+    containers[i] = { id, parentId };
+    groups[i] = {
+      container: ports ? { id, parentId, ports } : { id, parentId },
+      containerIndex: i,
+      children: [],
+      members: [],
+      fragmentId: 'p:' + id,
+      nested: false,
+      u: 0,
+      v: 0,
+      spanU: 0,
+      spanV: 0,
+    };
+  }
+  let root: Group | undefined;
+  for (let i = 0; i < cCount; i++) {
+    if (budget.spent()) {
+      yield;
+    }
+    const group = groups[i]!;
+    const p = parents[i]!;
+    if (p === 0) {
+      if (root) {
+        throw new Error('Expected only one root container');
+      }
+      root = group;
+    } else {
+      groups[p - 1]!.children.push(group);
+    }
+  }
+  const n = ownerIndices.length;
+  const owners = new Array<Group>(n);
+  for (let start = 0; start < n; start += 16_384) {
+    if (start > 0) {
+      yield;
+    }
+    assignOwnersBatch(groups, ownerIndices, owners, start, Math.min(n, start + 16_384));
+  }
+  return { order: yield* preorder(groups, cCount, root, budget), owners, containers, spanU, spanV };
 }

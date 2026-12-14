@@ -1,4 +1,5 @@
-import { expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
+import { COARSE, FULL } from '../src/layout/detail.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
 import { produceGraph } from '../src/progressive/delivery.js';
@@ -17,86 +18,78 @@ function volumeRows(chunk: RenderChunk): number {
 }
 
 it.each([
-  { boxes: 3, nodes: 192, split: false },
-  { boxes: 256, nodes: 192, split: true },
-  { boxes: 512, nodes: 192, split: true },
-  { boxes: 5_120, nodes: 72, split: true },
-  { boxes: 24_577, nodes: 2, split: true },
-])('bounds preparation and uploads for $nodes × $boxes boxes', ({ boxes, nodes, split }) => {
-  const pack = structuredClone(Prisms);
-  Object.assign(pack.assemblies[0]!.variants[0]!.stages[0]!, {
-    boxes: Array.from({ length: boxes }, (_, i) => ({
-      material: 'accent',
-      min: [0, 0, i / boxes],
-      max: [1, 1, (i + 1) / boxes],
-    })),
-  });
-  const input = {
-    containers: [{ id: 'root', parentId: null }],
-    nodes: Array.from({ length: nodes }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
-    landmarks: [],
-    edges: [],
-  };
-  const flow = produceGraph(drain(readGraph(input)), {}, pack);
-  const delivery = Array.from(flow).find((d) => d?.phase === 'complete');
-  if (delivery?.phase !== 'complete') {
-    throw new Error('Missing complete graph');
-  }
-  const sizes = delivery.snapshot.chunks.map((chunk) => chunk.nodes.entityIndex.length);
-  expect(Math.max(...sizes)).toBeGreaterThanOrEqual(Math.min(nodes, 64));
-
-  const installed = new Map<string, number>();
-  let rows = 0;
-  const lod = { maxInstances: 4096 };
-  const steps = prepareGraphScene(delivery, compileWorldPack(pack), 'scene', undefined, lod, {
-    state: 'ready',
-    batchSceneChunks(apply) {
-      const before = installed.size;
-      apply();
-      expect(installed.size).toBeGreaterThan(before);
-    },
-    installSceneChunk(id, { source }) {
-      const count = volumeRows(source);
-      installed.set(id, count);
-      rows += count;
-    },
-    setChunk() {},
-  });
-
-  const checked = vi.spyOn(descriptors, 'validateChunk');
-  let prepared = 0;
-  const uploads: number[] = [];
-  for (;;) {
-    const before = installed.size;
-    rows = 0;
-    const step = steps.next();
-    const built = checked.mock.calls.reduce((sum, [chunk]) => sum + volumeRows(chunk), 0);
-    checked.mockClear();
-    // One indivisible object can exceed the limit. Preparation includes
-    // its coarse and plan rows, but those are uploaded separately.
-    expect(built).toBeLessThanOrEqual(Math.max(24_576, boxes + 2));
-    prepared += built;
-    if (rows) {
-      uploads.push(rows);
+  { boxes: 3, nodes: 192 },
+  { boxes: 256, nodes: 192 },
+  { boxes: 512, nodes: 192 },
+  { boxes: 5_120, nodes: 72 },
+  { boxes: 24_577, nodes: 2 },
+])(
+  'defers detail volumes during cold open and uploads exact plan/coarse/full rows on demand for $nodes × $boxes boxes',
+  ({ boxes, nodes }) => {
+    const pack = structuredClone(Prisms);
+    Object.assign(pack.assemblies[0]!.variants[0]!.stages[0]!, {
+      boxes: Array.from({ length: boxes }, (_, i) => ({
+        material: 'accent',
+        min: [0, 0, i / boxes],
+        max: [1, 1, (i + 1) / boxes],
+      })),
+    });
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: Array.from({ length: nodes }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+      landmarks: [],
+      edges: [],
+    };
+    const flow = produceGraph(drain(readGraph(input)), {}, pack);
+    const delivery = Array.from(flow).find((d) => d?.phase === 'complete');
+    if (delivery?.phase !== 'complete') {
+      throw new Error('Missing complete graph');
     }
-    if (rows > 24_576) {
-      expect(installed.size - before).toBe(1);
-      expect(rows).toBe(boxes);
-    }
-    if (step.done) {
-      checked.mockRestore();
-      const detail = step.value.lod!.detail.flat();
-      const total = detail.reduce((sum, page) => sum + installed.get(page.full)!, 0);
-      expect(total).toBe(nodes * boxes);
-      for (const page of detail) {
-        const count = installed.get(page.plan)!;
-        expect(installed.get(page.coarse)).toBe(count);
-        expect(installed.get(page.full)).toBe(count * boxes);
+    const sizes = delivery.snapshot.chunks.map((chunk) => chunk.nodes.entityIndex.length);
+    expect(Math.max(...sizes)).toBeGreaterThanOrEqual(Math.min(nodes, 64));
+
+    const installed = new Map<string, number>();
+    const binding = drain(
+      prepareGraphScene(
+        delivery,
+        compileWorldPack(pack),
+        'scene',
+        undefined,
+        { maxInstances: 4096 },
+        {
+          state: 'ready',
+          batchSceneChunks(apply) {
+            apply();
+          },
+          installSceneChunk(id, { source }) {
+            installed.set(id, volumeRows(source));
+          },
+          setChunk(id, chunk) {
+            if (!chunk) {
+              installed.delete(id);
+            }
+          },
+        },
+      ),
+    );
+    // Detail volume pages remain unbuilt until requested for a terminal region.
+    expect(binding.lod!.detail.flat()).toHaveLength(0);
+
+    const lazy = binding.lod!.lazy!;
+    for (let part = 0; part < delivery.model.regions.length; part++) {
+      if (delivery.model.regions[part]!.rows.length > 0) {
+        lazy.ensureDetail(part, 'plan', COARSE);
+        lazy.ensureDetail(part, 'isometric', COARSE);
+        lazy.ensureDetail(part, 'isometric', FULL);
       }
-      break;
     }
-  }
-  expect(prepared).toBe(uploads.reduce((a, b) => a + b, 0));
-  expect(uploads.length > 1).toBe(split);
-  expect(uploads.filter((rows) => rows > 24_576)).toHaveLength(boxes > 24_576 ? nodes : 0);
-});
+    const detail = binding.lod!.detail.flat();
+    const total = detail.reduce((sum, page) => sum + installed.get(page.full)!, 0);
+    expect(total).toBe(nodes * boxes);
+    for (const page of detail) {
+      const count = installed.get(page.plan)!;
+      expect(installed.get(page.coarse)).toBe(count);
+      expect(installed.get(page.full)).toBe(count * boxes);
+    }
+  },
+);

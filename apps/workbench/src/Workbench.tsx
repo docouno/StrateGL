@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import type { GraphState, RenderBackendState } from 'strategl';
 import { Assets } from './Assets.js';
-import { runBenchmark } from './benchmark.js';
 import { Controls } from './Controls.js';
 import { PerfHud } from './PerfHud.js';
 import { PerfMonitor } from './perf-monitor.js';
@@ -186,6 +185,7 @@ export function Workbench() {
     });
     cancel.current?.focus({ preventScroll: true });
     try {
+      const { runBenchmark } = await import('./benchmark.js');
       const result = await runBenchmark({ ...session, signal: controller.signal });
       if (measurement.current !== controller) {
         return;
@@ -208,12 +208,12 @@ export function Workbench() {
       if (measurement.current === controller) {
         measurement.current = null;
         hud.setQuiet(false);
+        try {
+          session.apply(latest.current, 'restore');
+        } catch (failure) {
+          setError(errorMessage(failure));
+        }
         flushSync(() => {
-          try {
-            session.apply(latest.current, 'restore');
-          } catch (failure) {
-            setError(errorMessage(failure));
-          }
           setRunning(false);
         });
         const run = session.engine.getStats().state === 'ready' ? runButton.current : null;
@@ -272,7 +272,7 @@ export function Workbench() {
           </nav>
           {drawer === 'assets' &&
             session &&
-            (session.specimenSource && (!graph || graph.stage === 'ready') ? (
+            (session.specimenSource && (!session.isGraph || graph?.stage === 'ready') ? (
               <Assets
                 engine={session.engine}
                 scene={session.specimenSource}

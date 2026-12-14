@@ -113,6 +113,9 @@ export function openSession(
     get specimenSource(): SpecimenSource | null {
       return prepared?.specimenSource ?? null;
     },
+    get isGraph(): boolean {
+      return prepared !== null && 'graph' in prepared;
+    },
     revoke() {
       if (prepared && 'graph' in prepared) {
         prepared = null;

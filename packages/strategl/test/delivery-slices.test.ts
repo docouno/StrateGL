@@ -2,7 +2,8 @@ import { expect, it } from 'vitest';
 import type { LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import { produceGraph, validateDelivery } from '../src/progressive/delivery.js';
+import { produceGraph } from '../src/progressive/delivery.js';
+import { validateDelivery } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
 
 function deliveries(graph: LayoutGraph) {

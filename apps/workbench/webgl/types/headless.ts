@@ -13,11 +13,11 @@ import {
   type BackgroundClickEvent,
   type Bounds,
   type CameraView,
-  type CompleteDelivery,
   type FocusAnnouncementEvent,
   type FocusChangeEvent,
   type FocusTargetInfo,
   type FrameClock,
+  type GraphInstallation,
   type GraphSnapshot,
   type GraphSource,
   type GraphVersion,
@@ -45,6 +45,8 @@ import {
 import type { buildSpatialIndex as LeakedBuildSpatialIndex } from 'strategl';
 // @ts-expect-error Graph layout is available only through the headless subpath.
 import type { layoutGraph as LeakedGraphFunction } from 'strategl';
+// @ts-expect-error Worker delivery payloads stay on the worker subpath.
+import type { CompleteDelivery as LeakedCompleteDelivery } from 'strategl';
 import {
   buildSpatialIndex,
   getTransferList,
@@ -72,12 +74,13 @@ void [leakedGraph, leaves, packScene(layout.scene)];
 declare const version: GraphVersion;
 const graph: GraphSource = { input, version, layout: options };
 declare const cache: GraphSnapshot;
+declare const leakedDelivery: LeakedCompleteDelivery;
 declare const overview: Parameters<WorkerRun['onOverview']>[0];
+declare const completed: Parameters<WorkerRun['onComplete']>[0];
 const preview: OverviewDelivery = overview;
-const restored: CompleteDelivery = cache.result;
-const completion: WorkerCompletion = restored;
+const completion: WorkerCompletion = completed;
 const transport: WorkerTransport = createWorkerTransport();
-void [graph, installLayoutWorker, preview, completion];
+void [graph, cache, leakedDelivery, installLayoutWorker, preview, completion];
 transport.dispose();
 
 declare const leakedLayoutFn: LeakedBuildSpatialIndex;
@@ -125,10 +128,12 @@ const face: PickFace | undefined =
 const controller = createInteractionController({
   snapshot,
   onHoverChange: (event: HoverChangeEvent) => {
-    void [event.previousId, event.previous, event.next, event.hit, event.source];
+    const token: GraphInstallation | undefined = event.installation;
+    void [event.previousId, event.previous, event.next, event.hit, event.source, token];
   },
   onSelectionChange: (event: SelectionChangeEvent) => {
-    void [event.previous, event.next, event.target, event.hit, event.mode, event.source];
+    const token: GraphInstallation | undefined = event.installation;
+    void [event.previous, event.next, event.target, event.hit, event.mode, event.source, token];
   },
   onBackgroundClick: (event: BackgroundClickEvent) => {
     void [event.worldPoint, event.previousSelection, event.clearRequested, event.source];
@@ -187,5 +192,7 @@ if (item) {
 }
 
 export function cachedParts(value: GraphSnapshot) {
-  return [value.result, value.result.model, value.result.overviewIndex] as const;
+  // @ts-expect-error GraphSnapshot payload is opaque to callers.
+  void value.result;
+  return [value.format, value.version] as const;
 }

@@ -25,7 +25,7 @@ export default defineConfig({
         if (id.endsWith('/layout/overview-index.ts') || id.endsWith('/layout/spatial-index.ts')) {
           return inject(
             code,
-            /export function\* build(?:Overview|Spatial)IndexSteps\([^)]*\)[^{]*\{/,
+            /export function\* (?:build(?:Overview|Spatial)IndexSteps|buildSpatialIndexFromPacked)\([^)]*\)[^{]*\{/g,
             '$& globalThis.opening?.countTree();',
           );
         }
@@ -50,7 +50,14 @@ export default defineConfig({
             '$& globalThis.opening?.finish();',
           );
         }
-        if (id.endsWith('/progressive/delivery.ts')) {
+        if (id.endsWith('/layout/pack.ts')) {
+          return inject(
+            code,
+            /export function\* packGraphColumns\([^{]*\{/,
+            '$& globalThis.opening?.finish();',
+          );
+        }
+        if (id.endsWith('/progressive/produce.ts')) {
           return inject(code, 'yield overview;', 'globalThis.opening.plan(plan); yield overview;');
         }
         if (id.endsWith('/worker/install.ts')) {
@@ -60,8 +67,8 @@ export default defineConfig({
             "import {createProbe} from '../../opening/probe.mjs';\n" +
             inject(
               code,
-              /scope\.postMessage\(\{ \.\.\.context, delivery \},\s*transferList\(delivery\)\);/,
-              'globalThis.opening.send(scope, { ...context, delivery }, transferList(delivery)); if (delivery.phase === "overview") await globalThis.opening.wait();',
+              /scope\.postMessage\(\{ \.\.\.context, delivery \},\s*wireTransfers\(delivery\)\);/,
+              'globalThis.opening.send(scope, { ...context, delivery }, wireTransfers(delivery)); if (delivery.phase === "overview") await globalThis.opening.wait();',
             )
           );
         }
@@ -73,8 +80,8 @@ export default defineConfig({
           );
           code = inject(
             code,
-            'function local(): void {',
-            '$& globalThis.opening.local(input.edges);',
+            'function local(columns: GraphColumns): void {',
+            '$& globalThis.opening.local(columns.edges);',
           );
           code = inject(
             code,

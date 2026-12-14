@@ -12,7 +12,6 @@ import {
 } from '../src/index.js';
 import { buildFlatScene, packScene, readAttribute } from '../src/layout.js';
 import { createMaterialAtlas } from '../src/world/atlas.js';
-import { captureWorldPack } from '../src/world/capture.js';
 
 const SOURCE = { type: 'node', footprint: [3, 1], heightEnvelope: 3 } as const;
 
@@ -66,67 +65,7 @@ function externalPack(): WorldPack {
   };
 }
 
-it('captures declared properties once and owns their values across a worker transfer', () => {
-  const pack = structuredClone(Prisms);
-  const node = pack.assemblies[0]!.variants[0]!;
-  const channels = node.channels!;
-  let reads = 0;
-  Object.defineProperty(node, 'channels', {
-    enumerable: false,
-    get() {
-      reads++;
-      return channels;
-    },
-  });
-  Object.defineProperty(channels[0], 'attribute', { enumerable: false });
-  Object.defineProperty(node.sizes[0], 'ports', { enumerable: false });
-  Object.defineProperty(node.stages[0]!.boxes, '0', { enumerable: false });
-  Object.defineProperty(pack.materials.tiles[0], 'tintSource', { enumerable: false });
-  Object.assign(node, { debug: () => 'host method' });
-  Object.defineProperty(pack, 'extra', {
-    enumerable: true,
-    get() {
-      throw new Error('Unrelated property read');
-    },
-  });
-
-  const owned = captureWorldPack(pack);
-  expect(reads).toBe(1);
-  Object.assign(channels[0]!, { attribute: 'ignored' });
-  Object.assign(node.stages[0]!.boxes[0]!.max, { 2: 0 });
-  pack.materials.tiles[0]!.albedo.fill(0);
-  pack.materials.tiles[0]!.masks.fill(0);
-  const received = structuredClone(owned);
-  expect(received).toStrictEqual(Prisms);
-  expect(
-    compileWorldPack(received).resolve({
-      source: SOURCE,
-      attributes: { metric: 1 },
-      view: { mode: 'isometric' },
-    }).stage,
-  ).toBe('stage-6');
-});
-
-it('reads landmark names as dictionary keys and ignores inherited variant fields', () => {
-  const pack = externalPack();
-  const variant = pack.assemblies[0]!.variants[0]!;
-  Reflect.deleteProperty(variant, 'channels');
-  Object.setPrototypeOf(variant, { channels: [{ channel: 'stage', attribute: 'count' }] });
-  const landmarks = { ['__proto__']: pack.node, alternate: pack.landmarks!.alternate! };
-  Object.defineProperty(landmarks, 'ignored', { value: null });
-  const input = { ...pack, landmarks };
-  const expected = compileWorldPack(input);
-  const received = compileWorldPack(structuredClone(captureWorldPack(input)));
-  expect(received.specimens).toEqual(expected.specimens);
-  const request: AssemblyRequest = {
-    source: SOURCE,
-    attributes: { count: 10 },
-    view: { mode: 'isometric' },
-  };
-  expect(received.resolve(request)).toEqual(expected.resolve(request));
-});
-
-it('does not make invalid WorldPack declarations valid during capture', () => {
+it('rejects invalid WorldPack declarations during compilation', () => {
   for (const corrupt of [
     (pack: WorldPack) =>
       Object.defineProperty(pack.assemblies[0]!.variants[0], 'channels', {
@@ -150,7 +89,6 @@ it('does not make invalid WorldPack declarations valid during capture', () => {
     const pack = externalPack();
     corrupt(pack);
     expect(() => compileWorldPack(pack)).toThrow(RangeError);
-    expect(() => compileWorldPack(structuredClone(captureWorldPack(pack)))).toThrow(RangeError);
   }
 });
 

@@ -1,30 +1,35 @@
-import { afterRead, check, errorMessage, isAttachedArrayBuffer } from './guards.js';
-import { decodeEdges } from './layout/edges.js';
-import { readGraph, type GraphInput } from './layout/graph.js';
+import { check, errorMessage, isAttachedArrayBuffer } from './guards.js';
 import { captureLayout } from './layout/layout-graph.js';
 import type { LayoutGraph, LayoutOptions } from './layout/model.js';
 import type { ValidatedTargetData } from './layout/validate-snapshot.js';
 import { listenForAbort, stopWork } from './progressive/abort.js';
+import { attachSource } from './progressive/delivery.js';
+import { resolveHeightSpec } from './progressive/heights.js';
 import {
-  produceGraph,
-  validateDelivery,
+  produceGraphFromColumns,
   type CompleteDelivery,
   type GraphDelivery,
   type OverviewDelivery,
-} from './progressive/delivery.js';
-import { heightResolver } from './progressive/heights.js';
+} from './progressive/produce.js';
 import {
   copyVersion,
   sameVersion,
-  type GraphVersion,
+  type AbortSignalLike,
   type GraphSource,
+  type GraphVersion,
+  type WorkerLike,
+  type WorkerMessageEvent,
 } from './progressive/source.js';
 import { runSteps } from './progressive/steps.js';
-import { edgeTables, fromWire, type WireDelivery } from './progressive/wire.js';
-import { encodeInput, type GraphColumns } from './worker/input.js';
-import { PROTOCOL, inputTransfers, type Job, type Response } from './worker/protocol.js';
-import { captureWorldPack } from './world/capture.js';
-import type { SilhouetteResolver } from './world/compile.js';
+import {
+  buildTargetDataFromSnapshot,
+  verifyWorkerDelivery,
+  type DeliveryHeightsMeta,
+} from './progressive/validate-delivery.js';
+import { fromWire, type WireDelivery } from './progressive/wire.js';
+import { extractGraphColumns, type GraphColumns } from './worker/input.js';
+import { inputTransfers, PROTOCOL, type Job, type Response } from './worker/protocol.js';
+import type { HeightSpec } from './world/heights.js';
 import { Prisms } from './world/prisms.js';
 import type { WorldPack } from './world/types.js';
 
@@ -57,39 +62,47 @@ function release(cleanup: () => void): void {
   }
 }
 
-/** A getter can cancel the run and revoke the returned function. Even binding
- * the function would read host properties before cancellation is checked. */
-function readMethod<T, K extends keyof T>(host: T, key: K, signal: AbortSignal): T[K] {
-  const method = afterRead(host[key], signal);
-  check(typeof method === 'function', 'Invalid method ' + String(key));
-  return method;
-}
-
-/** Capture all methods before registration so no host code runs between
- * the ownership check and send. Termination is needed even on cancellation. */
-function bindWorker(candidate: Worker, signal: AbortSignal) {
-  const stop = Reflect.get(candidate, 'terminate');
-  const terminate = () => Reflect.apply(stop, candidate, []);
-
-  function listenerMethod(key: 'addEventListener' | 'removeEventListener') {
-    const method = readMethod(candidate, key, signal);
-    return <K extends keyof WorkerEventMap>(
-      type: K,
-      listener: (event: WorkerEventMap[K]) => void,
-    ) => Reflect.apply<Worker, [K, typeof listener], void>(method, candidate, [type, listener]);
-  }
-
+/** Bind worker methods once so termination stays callable even on cancellation. */
+function bindWorker(candidate: WorkerLike, signal: AbortSignal) {
+  const hasStop = typeof candidate?.terminate === 'function';
+  const terminate = hasStop ? candidate.terminate.bind(candidate) : () => {};
   try {
     signal.throwIfAborted();
-    check(typeof stop === 'function', 'Invalid worker factory result');
-    const post = readMethod(candidate, 'postMessage', signal);
+    check(
+      hasStop &&
+        typeof candidate.postMessage === 'function' &&
+        typeof candidate.addEventListener === 'function' &&
+        typeof candidate.removeEventListener === 'function',
+      'Invalid worker factory result',
+    );
+    const post = candidate.postMessage.bind(candidate);
+    const add = candidate.addEventListener.bind(candidate);
+    const remove = candidate.removeEventListener.bind(candidate);
     return {
       terminate,
       postMessage(job: Job, transfers: ArrayBuffer[]) {
-        Reflect.apply<Worker, [Job, ArrayBuffer[]], void>(post, candidate, [job, transfers]);
+        post(job, transfers);
       },
-      addEventListener: listenerMethod('addEventListener'),
-      removeEventListener: listenerMethod('removeEventListener'),
+      addEventListener(
+        type: 'message' | 'error' | 'messageerror',
+        listener: (event: WorkerMessageEvent) => void,
+      ) {
+        if (type === 'message') {
+          add('message', listener);
+        } else {
+          add(type, listener as (event: object) => void);
+        }
+      },
+      removeEventListener(
+        type: 'message' | 'error' | 'messageerror',
+        listener: (event: WorkerMessageEvent) => void,
+      ) {
+        if (type === 'message') {
+          remove('message', listener);
+        } else {
+          remove(type, listener as (event: object) => void);
+        }
+      },
     };
   } catch (error) {
     release(terminate);
@@ -116,43 +129,38 @@ export function createWorkerTransport(
       runTransport(request, {
         workerFactory: factory,
         controller,
-        get cancellation() {
-          return listenForAbort(request.signal, dispose, controller.signal)?.signal;
-        },
-        get worldPack() {
-          return captureWorldPack(request.worldPack ?? Prisms, controller.signal);
-        },
-        get onComplete() {
-          const complete = readMethod(request, 'onComplete', controller.signal);
-          return (result: CompleteDelivery) => Reflect.apply(complete, request, [result]);
-        },
+        requestSignal: request.signal,
+        onDispose: dispose,
+        worldPack: request.worldPack ?? Prisms,
+        onComplete: (result) => request.onComplete(result),
       });
     },
     dispose,
   };
 }
 
-/** Only the engine receives the validated target table. The public callback
- * gets a snapshot it can transfer or mutate without leaving a stale index. */
+export interface TransportOwner {
+  readonly controller: AbortController;
+  readonly cancellation?: AbortSignalLike;
+  readonly requestSignal?: GraphSource['signal'];
+  readonly onDispose?: () => void;
+  readonly workerFactory: GraphSource['workerFactory'];
+  readonly worldPack?: WorldPack;
+  readonly heightSpec?: HeightSpec;
+  readonly onComplete: (result: CompleteDelivery, targets: ValidatedTargetData) => void;
+}
+
+/** Internal transport runner shared by createWorkerTransport and progressive Opening. */
 export function runTransport(
   request: Omit<WorkerRun, 'worldPack' | 'onComplete' | 'signal'>,
-  owner: {
-    readonly controller: AbortController;
-    readonly cancellation: AbortSignal | undefined;
-    readonly workerFactory: GraphSource['workerFactory'];
-    readonly worldPack: WorldPack;
-    readonly silhouette?: SilhouetteResolver;
-    readonly onComplete: (result: CompleteDelivery, targets: ValidatedTargetData) => void;
-  },
+  owner: TransportOwner,
 ): void {
   const { controller } = owner;
   const { signal } = controller;
-  let cancellation: AbortSignal | undefined;
-  let workerFactory: GraphSource['workerFactory'];
-  let worldPack: WorldPack;
-  let silhouette: SilhouetteResolver;
+  let cancellation: AbortSignalLike | undefined;
+  let heightSpec: HeightSpec;
   let targets: ValidatedTargetData | undefined;
-  let input: GraphInput;
+  let rawInput: LayoutGraph;
   let layout: LayoutOptions;
   let version: GraphVersion;
   const attempt = ++sequence;
@@ -161,6 +169,7 @@ export function runTransport(
   let phase: 'main' | 'starting' | 'encoding' | 'sending' | 'overview' | 'complete' | 'checking' =
     'starting';
   let prepared: GraphColumns | undefined;
+  let heightsMeta: DeliveryHeightsMeta | undefined;
   let overview: OverviewDelivery | undefined;
   let queued: WireDelivery | undefined;
   let sendFailed = false;
@@ -182,9 +191,9 @@ export function runTransport(
     }
   }
 
-  function listen<K extends keyof WorkerEventMap>(
-    type: K,
-    listener: (event: WorkerEventMap[K]) => void,
+  function listen(
+    type: 'message' | 'error' | 'messageerror',
+    listener: (event: WorkerMessageEvent) => void,
   ): void {
     const active = worker;
     if (!active) {
@@ -193,8 +202,6 @@ export function runTransport(
     try {
       active.addEventListener(type, listener);
     } finally {
-      // A custom channel may abort or reject the handshake before it
-      // actually attaches the listener. Clean up that late registration.
       if (worker !== active) {
         release(() => active.removeEventListener(type, listener));
       }
@@ -209,34 +216,17 @@ export function runTransport(
     if (signal.aborted) {
       return;
     }
-    let notify: WorkerRun['onError'];
-    let reason: string;
-    try {
-      reason = errorMessage(error, 'Graph layout failed', signal);
-      if (signal.aborted) {
-        return;
-      }
-      notify = Reflect.get(request, 'onError');
-      if (signal.aborted) {
-        return;
-      }
-    } finally {
-      stopWork(controller);
-    }
-    Reflect.apply(notify, request, [reason]);
+    const reason = errorMessage(error, 'Graph layout failed');
+    const notify = request.onError;
+    stopWork(controller);
+    notify.call(request, reason);
   }
 
   function accept(result: GraphDelivery): void {
     if (result.phase === 'complete') {
       closeWorker();
       if (!signal.aborted) {
-        let complete: typeof owner.onComplete;
-        try {
-          complete = afterRead(owner.onComplete, signal);
-        } catch (error) {
-          fail(error);
-          return;
-        }
+        const complete = owner.onComplete;
         stopWork(controller);
         complete(result, targets!);
       }
@@ -244,8 +234,7 @@ export function runTransport(
     }
     overview = result;
     try {
-      const notify = readMethod(request, 'onOverview', signal);
-      Reflect.apply(notify, request, [result]);
+      request.onOverview(result);
     } catch (error) {
       fail(error);
       return;
@@ -261,17 +250,10 @@ export function runTransport(
     }
   }
 
-  // Only the final delivery consumes individual edge records.
-  function* source(phase: GraphDelivery['phase']): Generator<void, LayoutGraph> {
-    const edges = phase === 'complete' ? yield* decodeEdges(input.edges, input) : [];
-    return { ...input, edges };
-  }
-
   function verify(delivery: WireDelivery): void {
     function* read(): Generator<void, GraphDelivery> {
-      const graph = yield* source(delivery.phase);
-      const result = yield* fromWire(delivery, graph);
-      targets = yield* validateDelivery(result, graph, layout, silhouette, overview);
+      const result = yield* fromWire(delivery, rawInput);
+      targets = yield* verifyWorkerDelivery(result, rawInput, layout, heightsMeta!, overview);
       return result;
     }
     runSteps(read(), accept, fail, signal);
@@ -285,8 +267,6 @@ export function runTransport(
     if (!worker || signal.aborted || cancellation?.aborted) {
       return false;
     }
-    // A wrapper can report failure before postMessage throws or detaches
-    // buffers. Resolve ownership only once the call has finished.
     if (phase === 'sending') {
       sendFailed = true;
       return false;
@@ -294,51 +274,44 @@ export function runTransport(
     return true;
   }
 
-  function receive(event: MessageEvent<Response>): void {
+  function receive(event: WorkerMessageEvent): void {
     if (!acceptEvent()) {
       return;
     }
     try {
-      const message = afterRead(event.data, signal);
-      const format = afterRead(message?.format, signal);
+      const message = event.data as Response | undefined;
+      const format = message?.format;
       if (phase === 'starting') {
-        if (
-          format !== PROTOCOL ||
-          !('type' in message) ||
-          afterRead(message.type, signal) !== 'ready'
-        ) {
+        if (format !== PROTOCOL || !message || !('type' in message) || message.type !== 'ready') {
           fallback('Invalid worker handshake');
           return;
         }
         clearTimer();
         phase = 'encoding';
         if (prepared) {
-          // A wrapper can announce readiness inside a host abort listener.
-          // Let that dispatch finish before checking ownership for transfer.
           queueMicrotask(send);
         }
         return;
       }
       check(
         format === PROTOCOL &&
+          message !== undefined &&
           'attempt' in message &&
-          afterRead(message.attempt, signal) === attempt &&
-          sameVersion(version, copyVersion(message.version, signal)),
+          message.attempt === attempt &&
+          sameVersion(version, copyVersion(message.version)),
         'Mismatched layout response',
       );
       if ('error' in message) {
         throw new Error(message.error);
       }
-      const delivery = afterRead(message.delivery, signal);
+      const delivery = message.delivery;
       check(
-        (phase === 'overview' || phase === 'complete') &&
-          phase === afterRead(delivery?.phase, signal),
+        (phase === 'overview' || phase === 'complete') && phase === delivery?.phase,
         'Unexpected layout response',
       );
       clearTimer();
       phase = phase === 'overview' ? 'complete' : 'checking';
       if (phase === 'checking' && !overview) {
-        // Validation of the previous message can span several browser tasks.
         queued = delivery;
       } else {
         verify(delivery);
@@ -366,11 +339,8 @@ export function runTransport(
     }
   }
 
-  function local(): void {
-    // As in the worker, placement only consumes ranks and weights. Reuse
-    // the receiver's checked edge records once detail becomes available.
-    const { from, to, weights } = input.edges;
-    const steps = produceGraph({ ...input, edges: { from, to, weights } }, layout, silhouette);
+  function local(columns: GraphColumns): void {
+    const steps = produceGraphFromColumns(columns, layout);
     function* next(): Generator<void, GraphDelivery> {
       for (;;) {
         const { done, value } = steps.next();
@@ -378,15 +348,10 @@ export function runTransport(
           throw new Error('Missing layout result');
         }
         if (value) {
-          const graph = yield* source(value.phase);
-          let delivery = value;
-          if (value.phase === 'complete') {
-            delivery = {
-              ...value,
-              snapshot: { ...value.snapshot, ...edgeTables(graph.edges) },
-            };
+          const delivery = yield* attachSource(value, rawInput);
+          if (delivery.phase === 'complete') {
+            targets = yield* buildTargetDataFromSnapshot(delivery.snapshot, false);
           }
-          targets = yield* validateDelivery(delivery, graph, layout, silhouette, overview);
           return delivery;
         }
         yield;
@@ -403,9 +368,8 @@ export function runTransport(
 
   function announce(execution: 'worker' | 'main', reason?: string): void {
     try {
-      const notify = readMethod(request, 'onStart', signal);
       if (execution === 'main' || worker) {
-        Reflect.apply(notify, request, [execution, reason]);
+        request.onStart(execution, reason);
       }
     } catch (error) {
       fail(error);
@@ -421,8 +385,9 @@ export function runTransport(
     if (!signal.aborted) {
       announce('main', reason);
       if (prepared && !signal.aborted) {
+        const columns = prepared;
         prepared = undefined;
-        local();
+        local(columns);
       }
     }
   }
@@ -431,15 +396,15 @@ export function runTransport(
     if (!worker || !prepared || phase !== 'encoding' || signal.aborted) {
       return;
     }
+    const columns = prepared;
     const job: Job = {
       format: PROTOCOL,
       attempt,
       version,
-      input: prepared,
+      input: columns,
       layout,
-      worldPack,
     };
-    const transfers = inputTransfers(prepared);
+    const transfers = inputTransfers(columns);
     phase = 'sending';
     try {
       worker.postMessage(job, transfers.slice());
@@ -447,6 +412,7 @@ export function runTransport(
       if (transfers.every(isAttachedArrayBuffer)) {
         fallback('Worker did not accept layout input');
       } else {
+        prepared = undefined;
         fail(new Error('Layout worker lost input during transfer'));
       }
       return;
@@ -463,36 +429,35 @@ export function runTransport(
     }
   }
 
-  function* prepare(): Generator<void, GraphColumns | undefined> {
-    input = yield* readGraph(request.input, signal);
-    silhouette = owner.silhouette ?? heightResolver(worldPack);
-    return worker ? yield* encodeInput(input, worldPack) : undefined;
-  }
-
   if (signal.aborted) {
     return;
   }
   signal.addEventListener('abort', closeWorker, { once: true });
   try {
-    cancellation = owner.cancellation;
+    cancellation =
+      owner.cancellation ??
+      (owner.requestSignal && owner.onDispose
+        ? listenForAbort(owner.requestSignal, owner.onDispose, signal)?.signal
+        : undefined);
     if (signal.aborted) {
       return;
     }
-    version = copyVersion(request.version, signal);
-    layout = captureLayout(request.layout, signal);
-    worldPack = afterRead(owner.worldPack, signal);
-    workerFactory = afterRead(owner.workerFactory, signal);
+    version = copyVersion(request.version);
+    layout = captureLayout(request.layout);
+    heightSpec = owner.heightSpec ?? resolveHeightSpec(owner.worldPack ?? Prisms);
   } catch (error) {
     fail(error);
     return;
   }
+
   try {
-    const candidate =
-      workerFactory !== undefined
-        ? workerFactory()
-        : new Worker(new URL('./layout-worker.mjs', import.meta.url), { type: 'module' });
+    const candidate: WorkerLike =
+      owner.workerFactory !== undefined
+        ? owner.workerFactory()
+        : new Worker(new URL('./layout-worker.mjs', import.meta.url), {
+            type: 'module',
+          });
     worker = bindWorker(candidate, signal);
-    // A custom worker can synchronously abort or report readiness during registration.
     timer = setTimeout(() => fallback('Layout worker startup timed out'), 1_000);
     listen('message', receive);
     listen('error', lost);
@@ -507,13 +472,28 @@ export function runTransport(
   if (worker && !signal.aborted) {
     announce('worker');
   }
+  if (signal.aborted) {
+    return;
+  }
+  try {
+    rawInput = request.input;
+  } catch (error) {
+    fail(error);
+    return;
+  }
   runSteps(
-    prepare(),
-    (result) => {
+    extractGraphColumns(rawInput, heightSpec),
+    (extracted) => {
+      heightsMeta = {
+        count: extracted.columns.nodeCount + extracted.columns.landmarkCount,
+        peakRank: extracted.heights.peakRank,
+        peakHeight: extracted.peakHeight,
+        maximum: extracted.heights.maximum,
+      };
       if (!worker) {
-        local();
+        local(extracted.columns);
       } else {
-        prepared = result;
+        prepared = extracted.columns;
         send();
       }
     },

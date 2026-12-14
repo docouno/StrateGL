@@ -84,8 +84,11 @@ export function loseFirstWorker() {
         if (!lost && event.data?.delivery?.phase === 'complete') {
           lost = true;
           event.stopImmediatePropagation();
-          this.terminate();
-          this.dispatchEvent(new ErrorEvent('error', { message: 'Interrupted delivery' }));
+          // Yield briefly so the worker's console transfer record flushes before termination.
+          setTimeout(() => {
+            this.terminate();
+            this.dispatchEvent(new ErrorEvent('error', { message: 'Interrupted delivery' }));
+          }, 25);
         }
       });
     }

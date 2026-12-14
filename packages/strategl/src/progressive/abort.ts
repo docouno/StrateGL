@@ -1,20 +1,23 @@
+import type { AbortSignalLike } from './source.js';
+
 /** A default AbortError can retain the finished graph through its stack. */
 export function stopWork(controller: AbortController): void {
   controller.abort('Graph work ended');
 }
 
-/** A host listener can stop dispatch of the original abort event. Observe
- * cancellation on a private dependent signal. Its flag is set before any
- * listener runs, even if the host reenters the worker channel first. */
+/** Observe external cancellation via a private dependent AbortSignal when possible. */
 export function listenForAbort(
-  source: AbortSignal | undefined,
+  source: AbortSignalLike | undefined,
   abort: () => void,
   lifetime: AbortSignal,
-): { signal: AbortSignal; release: () => void } | undefined {
+): { signal: AbortSignalLike; release: () => void } | undefined {
   if (source === undefined || lifetime.aborted) {
     return;
   }
-  const dependent = AbortSignal.any([source]);
+  const dependent: AbortSignalLike =
+    typeof AbortSignal !== 'undefined' && source instanceof AbortSignal
+      ? AbortSignal.any([source])
+      : source;
   if (lifetime.aborted) {
     return;
   }

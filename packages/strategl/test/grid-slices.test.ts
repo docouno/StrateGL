@@ -2,7 +2,8 @@ import { expect, it, vi } from 'vitest';
 import type { LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import { produceGraph, validateDelivery } from '../src/progressive/delivery.js';
+import { produceGraph } from '../src/progressive/delivery.js';
+import { validateDelivery } from '../src/progressive/validate-delivery.js';
 
 // Count sparse cell lookups between pauses, independent of CPU speed and GC.
 // Other maps (placement, chunks and indices) also contribute on the same step.

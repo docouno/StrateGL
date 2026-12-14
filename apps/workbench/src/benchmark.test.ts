@@ -269,6 +269,7 @@ async function runSimulatedFrames(
     dispose: vi.fn(),
     zoomAt: (...args) => camera.zoomAt(...args),
     interaction: {
+      installation: null,
       getTarget: vi.fn(),
       select: vi.fn(),
       subscribe: vi.fn(),

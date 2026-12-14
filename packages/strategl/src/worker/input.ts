@@ -1,256 +1,706 @@
-import { own } from '../guards.js';
-import type { GraphEdges } from '../layout/edges.js';
-import type { GraphInput } from '../layout/graph.js';
-import type { LayoutGraph, Port } from '../layout/model.js';
-import { checkId, ReadBudget, uint32 } from '../layout/validation.js';
-import { silhouetteKeys } from '../world/compile.js';
-import type { WorldPack } from '../world/types.js';
+import { checkAttribute, checkAttributes } from '../layout/attributes.js';
+import { Ranks, type GraphEdges } from '../layout/edges.js';
+import { checkGridFootprint, type GraphInput } from '../layout/graph.js';
+import type { Attributes, Edge, Landmark, LayoutGraph, Port } from '../layout/model.js';
+import {
+  checkId,
+  indexPortSteps,
+  portNameSteps,
+  ReadBudget,
+  readFootprint,
+  readRow,
+  uint32,
+} from '../layout/validation.js';
+import type { Heights } from '../progressive/heights.js';
+import { MAX_VOLUME_EXTENT } from '../render/limits.js';
+import {
+  checkedGraphEnvelope,
+  landmarkRule,
+  resolveRuleHeight,
+  type HeightSpec,
+  type VariantHeightRule,
+} from '../world/heights.js';
 
-const sides: Port['side'][] = ['uMin', 'uMax', 'vMin', 'vMax'];
+const sides: readonly Port['side'][] = ['uMin', 'uMax', 'vMin', 'vMax'];
+const EXTRACT_BATCH = 4096;
 
-interface PortColumns {
+export interface ContainerPortColumns {
   readonly ids: Uint32Array<ArrayBuffer>;
   readonly owners: Uint32Array<ArrayBuffer>;
   readonly sides: Uint8Array<ArrayBuffer>;
   readonly coordinates: Float64Array<ArrayBuffer>;
 }
 
-interface Channels {
-  stage?: Float64Array<ArrayBuffer>;
-  height?: Float64Array<ArrayBuffer>;
+export interface RaisedPortColumns {
+  readonly ranks: Uint32Array<ArrayBuffer>;
+  readonly maxZ: Float64Array<ArrayBuffer>;
 }
 
-/** The worker only needs each ID once. References are source table offsets. */
+/**
+ * Self-contained numeric graph columns transferred zero-copy to the layout worker.
+ * Object IDs travel as UTF-16 code units + offsets for exact '<' peak tie-breaking
+ * without structured-cloning string[N], and heights are precomputed on the main thread
+ * so the worker never needs WorldPack compilation.
+ */
 export interface GraphColumns {
-  readonly edges: Omit<GraphEdges, 'rows'>;
+  readonly nodeCount: number;
+  readonly landmarkCount: number;
   readonly containers: string[];
   readonly parents: Uint32Array<ArrayBuffer>;
-  readonly ids: string[];
   readonly owners: Uint32Array<ArrayBuffer>;
-  readonly spans: Float64Array<ArrayBuffer>;
+  readonly spanU: Uint32Array<ArrayBuffer>;
+  readonly spanV: Uint32Array<ArrayBuffer>;
+  readonly envelopes: Float64Array<ArrayBuffer>;
   readonly heights: Float64Array<ArrayBuffer>;
-  /** Landmark kinds and port IDs share a dictionary across all owners. */
-  readonly names: string[];
-  readonly kinds?: Uint32Array<ArrayBuffer>;
-  readonly ports: PortColumns | undefined;
-  readonly channels: Channels;
+  readonly peakRank: number;
+  readonly maximum: number;
+  readonly idUnits: Uint16Array<ArrayBuffer>;
+  readonly idOffsets: Uint32Array<ArrayBuffer>;
+  readonly edges: {
+    readonly from: Uint32Array<ArrayBuffer>;
+    readonly to: Uint32Array<ArrayBuffer>;
+    readonly weights: Float64Array<ArrayBuffer>;
+  };
+  readonly portNames: string[];
+  readonly containerPorts?: ContainerPortColumns;
+  readonly raisedPorts?: RaisedPortColumns;
 }
 
-export function* encodeInput(
-  { nodes, landmarks, containers, edges }: GraphInput,
-  worldPack: WorldPack,
-): Generator<void, GraphColumns> {
-  const keys = silhouetteKeys(worldPack);
-  const size = nodes.length + landmarks.length;
-  const containerIds = new Array<string>(containers.length);
-  const parents = new Uint32Array(containers.length);
-  const ranks = new Map<string, number>();
-  let portCount = 0;
-  for (let i = 0; i < containers.length; i++) {
-    if ((i & 2047) === 2047) {
-      yield;
+export interface ExtractedGraph {
+  readonly columns: GraphColumns;
+  readonly heights: Heights;
+  readonly peakHeight: number;
+}
+
+/** Lexicographic UTF-16 comparison matching JS `idA < idB` without allocating strings. */
+export function compareEncodedId(
+  units: Uint16Array,
+  offsets: Uint32Array,
+  a: number,
+  b: number,
+): number {
+  const startA = offsets[a]!;
+  const endA = offsets[a + 1]!;
+  const startB = offsets[b]!;
+  const endB = offsets[b + 1]!;
+  const lenA = endA - startA;
+  const lenB = endB - startB;
+  const minLen = lenA < lenB ? lenA : lenB;
+  for (let i = 0; i < minLen; i++) {
+    const diff = units[startA + i]! - units[startB + i]!;
+    if (diff !== 0) {
+      return diff;
     }
-    const row = containers[i]!;
-    containerIds[i] = row.id;
-    ranks.set(row.id, i);
-    portCount += row.ports?.length ?? 0;
   }
-  function owner(id: string): number {
-    const rank = ranks.get(id);
-    if (rank === undefined) {
-      throw new Error('Unknown container reference');
+  return lenA - lenB;
+}
+
+/** Decode container ports from GraphColumns into a container-indexed array. */
+export function decodeContainerPorts(columns: GraphColumns): (Port[] | undefined)[] | undefined {
+  const ports = columns.containerPorts;
+  if (!ports) {
+    return undefined;
+  }
+  const result = new Array<Port[] | undefined>(columns.containers.length);
+  const { ids, owners, sides: sideCols, coordinates } = ports;
+  const { portNames } = columns;
+  for (let i = 0; i < ids.length; i++) {
+    const owner = owners[i]!;
+    let list = result[owner];
+    if (!list) {
+      list = [];
+      result[owner] = list;
     }
-    return rank;
+    list.push({
+      id: portNames[ids[i]!]!,
+      side: sides[sideCols[i]!]!,
+      u: coordinates[3 * i]!,
+      v: coordinates[3 * i + 1]!,
+      z: coordinates[3 * i + 2]!,
+    });
   }
+  return result;
+}
+
+interface NodeExtractState {
+  idUnits: Uint16Array<ArrayBuffer>;
+  unitOffset: number;
+  maximum: number;
+  peakRank: number;
+  tallest: number;
+  winner: string;
+}
+
+/** Non-generator hot loop for V8 TurboFan optimization of node/landmark column extraction. */
+function extractObjectBatch(
+  rows: LayoutGraph['nodes'] | LayoutGraph['landmarks'],
+  isNode: boolean,
+  start: number,
+  end: number,
+  rankOffset: number,
+  checkOwn: boolean,
+  singleContainerId: string | undefined,
+  containerRanks: Map<string, number>,
+  entityRanks: Ranks | undefined,
+  heightSpec: HeightSpec,
+  owners: Uint32Array,
+  spanU: Uint32Array,
+  spanV: Uint32Array,
+  envelopes: Float64Array,
+  heights: Float64Array,
+  idOffsets: Uint32Array,
+  state: NodeExtractState,
+  rowsWithPorts: number[],
+  wideAttributes: Attributes[],
+): void {
+  const tableName = isNode ? 'nodes' : 'landmarks';
+  const nodeRule: VariantHeightRule = heightSpec.node;
+  const defaultStageMaxZ = nodeRule.stages[0]!.maxZ;
+  const size = { spanU: 1, spanV: 1 };
+  let idUnits = state.idUnits;
+  let unitOffset = state.unitOffset;
+  let maximum = state.maximum;
+  let peakRank = state.peakRank;
+  let tallest = state.tallest;
+  let winner = state.winner;
+
+  for (let i = start; i < end; i++) {
+    const row = rows[i];
+    if (
+      row === undefined ||
+      row === null ||
+      typeof row !== 'object' ||
+      (checkOwn && !Object.hasOwn(rows, i))
+    ) {
+      throw new Error(`Invalid row ${i} in ${tableName}`);
+    }
+    const rank = rankOffset + i;
+    const id = row.id;
+    if (entityRanks !== undefined) {
+      entityRanks.add(id, rank, 'entity ID');
+    } else {
+      checkId(id, 'object.id');
+    }
+
+    const idLen = id.length;
+    if (unitOffset + idLen > idUnits.length) {
+      let nextLen = idUnits.length * 2;
+      while (nextLen < unitOffset + idLen) {
+        nextLen *= 2;
+      }
+      const grown = new Uint16Array(nextLen);
+      grown.set(idUnits.subarray(0, unitOffset));
+      idUnits = grown;
+    }
+    for (let k = 0; k < idLen; k++) {
+      idUnits[unitOffset++] = id.charCodeAt(k);
+    }
+    idOffsets[rank + 1] = unitOffset;
+
+    const cid = row.containerId;
+    let owner: number | undefined;
+    if (singleContainerId !== undefined && cid === singleContainerId) {
+      owner = 0;
+    } else {
+      owner = containerRanks.get(cid);
+      if (owner === undefined) {
+        throw new Error(`Unknown container for ${id}`);
+      }
+    }
+    owners[rank] = owner;
+
+    let su = 1;
+    let sv = 1;
+    const fp = row.footprint;
+    if (fp !== undefined) {
+      if (Array.isArray(fp) && fp.length === 2 && fp[0] === 1 && fp[1] === 1) {
+        // Common 1x1 unit footprint fast path.
+      } else {
+        readFootprint(fp, id, size);
+        checkGridFootprint(id, size.spanU, size.spanV);
+        su = size.spanU;
+        sv = size.spanV;
+      }
+    }
+    spanU[rank] = su;
+    spanV[rank] = sv;
+
+    const rawEnv = row.heightEnvelope;
+    const env = rawEnv === undefined ? 1 : rawEnv;
+    let envF32: number;
+    if (typeof env === 'number' && env > 0 && env <= MAX_VOLUME_EXTENT) {
+      envF32 = Math.fround(env);
+      if (!(envF32 > 0 && envF32 <= MAX_VOLUME_EXTENT)) {
+        envF32 = checkedGraphEnvelope(env);
+      }
+    } else {
+      envF32 = checkedGraphEnvelope(env);
+    }
+    envelopes[rank] = env;
+    if (env > maximum) {
+      maximum = env;
+    }
+    if (envF32 > maximum) {
+      maximum = envF32;
+    }
+
+    const attributes = row.attributes;
+    let h: number;
+    if (isNode && attributes === undefined) {
+      h = defaultStageMaxZ * envF32;
+    } else {
+      let rule = nodeRule;
+      if (!isNode) {
+        const kind = (row as Landmark).kind;
+        checkId(kind, 'landmark.kind');
+        rule = landmarkRule(heightSpec, kind);
+      }
+      if (attributes !== undefined) {
+        if (Object.prototype.toString.call(attributes) !== '[object Object]') {
+          throw new Error('Invalid attributes record');
+        }
+        const keys = Object.keys(attributes);
+        if (keys.length > 512) {
+          wideAttributes.push(attributes);
+        } else {
+          for (let k = 0; k < keys.length; k++) {
+            const key = keys[k]!;
+            checkAttribute(key, attributes[key]!);
+          }
+        }
+      }
+      h = resolveRuleHeight(rule, envF32, attributes);
+    }
+    heights[rank] = h;
+    if (h > tallest || (h === tallest && id < winner)) {
+      peakRank = rank;
+      tallest = h;
+      winner = id;
+    }
+
+    if (row.ports !== undefined) {
+      rowsWithPorts.push(rank);
+    }
+  }
+
+  state.idUnits = idUnits;
+  state.unitOffset = unitOffset;
+  state.maximum = maximum;
+  state.peakRank = peakRank;
+  state.tallest = tallest;
+  state.winner = winner;
+}
+
+/** Non-generator hot loop for V8 TurboFan optimization of 300k edge extraction & validation. */
+function extractEdgeBatch(
+  rawEdges: readonly Edge[],
+  start: number,
+  end: number,
+  checkOwn: boolean,
+  entityRanks: Ranks,
+  entityPorts: Map<number, Map<string, Port>> | undefined,
+  seenEdges: Ranks,
+  edgeFrom: Uint32Array,
+  edgeTo: Uint32Array,
+  edgeWeights: Float64Array,
+): void {
+  const hasAnyPorts = entityPorts !== undefined && entityPorts.size > 0;
+  let lastSrcId: string | undefined;
+  let lastSrcRank = 0;
+  for (let i = start; i < end; i++) {
+    const edge = rawEdges[i];
+    if (
+      edge === undefined ||
+      edge === null ||
+      typeof edge !== 'object' ||
+      (checkOwn && !Object.hasOwn(rawEdges, i))
+    ) {
+      throw new Error(`Invalid row ${i} in edges`);
+    }
+    const id = edge.id;
+    seenEdges.add(id, i, 'edge.id');
+    if (typeof edge.directed !== 'boolean') {
+      throw new Error('Invalid directed flag: ' + id);
+    }
+    const weight = edge.weight;
+    if (weight !== undefined && (!Number.isFinite(weight) || weight < 0)) {
+      throw new Error('Invalid edge weight: ' + id);
+    }
+
+    const source = edge.source;
+    if (!source || typeof source !== 'object') {
+      throw new Error(`Invalid edge endpoint source of ${id}`);
+    }
+    const srcId = source.entityId;
+    let srcRank: number | undefined;
+    if (srcId === lastSrcId) {
+      srcRank = lastSrcRank;
+    } else {
+      srcRank = entityRanks.get(srcId);
+      if (srcRank !== undefined) {
+        lastSrcId = srcId;
+        lastSrcRank = srcRank;
+      }
+    }
+    const srcPort = source.portId;
+    if (
+      srcRank === undefined ||
+      (srcPort !== undefined && (!hasAnyPorts || !entityPorts.get(srcRank)?.has(srcPort)))
+    ) {
+      throw new Error(`Unknown edge endpoint source of ${id}`);
+    }
+    edgeFrom[i] = srcRank;
+
+    const target = edge.target;
+    if (!target || typeof target !== 'object') {
+      throw new Error(`Invalid edge endpoint target of ${id}`);
+    }
+    const tgtRank = entityRanks.get(target.entityId);
+    const tgtPort = target.portId;
+    if (
+      tgtRank === undefined ||
+      (tgtPort !== undefined && (!hasAnyPorts || !entityPorts.get(tgtRank)?.has(tgtPort)))
+    ) {
+      throw new Error(`Unknown edge endpoint target of ${id}`);
+    }
+    edgeTo[i] = tgtRank;
+    edgeWeights[i] = weight === undefined ? 1 : weight;
+
+    const metadata = edge.metadata;
+    if (metadata !== undefined) {
+      checkAttributes(metadata, true);
+    }
+  }
+}
+
+/**
+ * Single-pass validation and columnar extraction of a LayoutGraph (or GraphInput).
+ * Runs chunked non-generator loops for TurboFan throughput while yielding cooperatively.
+ */
+export function* extractGraphColumns(
+  input: LayoutGraph | GraphInput,
+  heightSpec: HeightSpec,
+): Generator<void, ExtractedGraph> {
+  if (!input || typeof input !== 'object') {
+    throw new Error('Invalid graph input');
+  }
+  if (!Array.isArray(input.containers)) {
+    throw new Error('Invalid table: containers');
+  }
+  if (!Array.isArray(input.nodes)) {
+    throw new Error('Invalid table: nodes');
+  }
+  if (!Array.isArray(input.landmarks)) {
+    throw new Error('Invalid table: landmarks');
+  }
+  const containers: LayoutGraph['containers'] = input.containers;
+  const nodes: LayoutGraph['nodes'] = input.nodes;
+  const landmarks: LayoutGraph['landmarks'] = input.landmarks;
+  const edges = input.edges;
+  const rawEdges = Array.isArray(edges) ? edges : undefined;
+  if (!rawEdges && (!edges || typeof edges !== 'object' || !('from' in edges))) {
+    throw new Error('Invalid table: edges');
+  }
+
+  const cCount = containers.length;
+  const nodeCount = nodes.length;
+  const landmarkCount = landmarks.length;
+  const n = nodeCount + landmarkCount;
+  uint32(n + cCount, 'entity count');
+
+  const checkOwn = Object.keys(Array.prototype).length > 0;
   const budget = new ReadBudget();
-  const raised = new Map<number, Port>();
-  const ids = new Array<string>(size);
-  const owners = new Uint32Array(size);
-  const spans = new Float64Array(size * 2);
-  const heights = new Float64Array(size);
-  const names: string[] = [];
-  let nameRanks: Map<string, number> | undefined;
-  function nameRank(name: string): number {
-    nameRanks ??= new Map();
-    const rank = nameRanks.get(name);
-    if (rank !== undefined) {
-      return rank;
+  const hasEdges = rawEdges ? rawEdges.length > 0 : false;
+  const entityRanks = rawEdges ? new Ranks(new Array<string>(n + cCount)) : undefined;
+  const entityPorts = hasEdges ? new Map<number, Map<string, Port>>() : undefined;
+
+  const containerIds = new Array<string>(cCount);
+  const containerRanks = new Map<string, number>();
+  const portNames: string[] = [];
+  let portNameRanks: Map<string, number> | undefined;
+  function portNameRank(name: string): number {
+    portNameRanks ??= new Map();
+    const existing = portNameRanks.get(name);
+    if (existing !== undefined) {
+      return existing;
     }
-    nameRanks.set(name, names.length);
-    return names.push(name) - 1;
+    portNameRanks.set(name, portNames.length);
+    return portNames.push(name) - 1;
   }
-  const kinds = landmarks.length ? new Uint32Array(landmarks.length) : undefined;
-  const channels: Channels = {};
-  for (let i = 0; i < size; i++) {
+
+  let containerPortCount = 0;
+  let maximum = 0;
+  for (let i = 0; i < cCount; i++) {
     if (budget.spent()) {
       yield;
     }
-    const row = i < nodes.length ? nodes[i]! : landmarks[i - nodes.length]!;
-    const { id, containerId, footprint, heightEnvelope = 1 } = row;
-    ids[i] = id;
-    owners[i] = owner(containerId);
-    spans[2 * i] = footprint?.[0] ?? 1;
-    spans[2 * i + 1] = footprint?.[1] ?? 1;
-    heights[i] = heightEnvelope;
-    let kind: string | undefined;
-    if (i >= nodes.length) {
-      kind = landmarks[i - nodes.length]!.kind;
-      checkId(kind, 'landmark.kind');
-      kinds![i - nodes.length] = nameRank(kind);
+    const row = readRow(containers, i, 'containers');
+    const { id, ports } = row;
+    if (entityRanks) {
+      entityRanks.add(id, n + i, 'container.id');
+    } else {
+      checkId(id, 'container.id');
+      if (containerRanks.has(id)) {
+        throw new Error('Duplicate container.id: ' + id);
+      }
     }
-    // Direct group bounds use the packed Float32 envelope. Only a port
-    // above that rounded height can increase the group's exact maximum.
-    if (row.ports && heightEnvelope > Math.fround(heightEnvelope)) {
-      let top = Math.fround(heightEnvelope);
-      for (const port of row.ports) {
+    containerIds[i] = id;
+    containerRanks.set(id, i);
+    if (ports !== undefined) {
+      const byId = yield* portNameSteps(ports, id, budget);
+      containerPortCount += byId.size;
+      for (const port of byId.values()) {
+        if (port.z > maximum) {
+          maximum = port.z;
+        }
+      }
+      if (entityPorts && byId.size) {
+        entityPorts.set(n + i, byId);
+      }
+    }
+  }
+
+  const parents = new Uint32Array(cCount);
+  let containerPorts: ContainerPortColumns | undefined;
+  if (containerPortCount > 0) {
+    uint32(containerPortCount, 'port count');
+    containerPorts = {
+      ids: new Uint32Array(containerPortCount),
+      owners: new Uint32Array(containerPortCount),
+      sides: new Uint8Array(containerPortCount),
+      coordinates: new Float64Array(containerPortCount * 3),
+    };
+  }
+  let rootCount = 0;
+  let portAt = 0;
+  for (let i = 0; i < cCount; i++) {
+    if (budget.spent()) {
+      yield;
+    }
+    const row = containers[i]!;
+    if (row.parentId === null) {
+      rootCount++;
+      if (rootCount > 1) {
+        throw new Error('Expected only one root container');
+      }
+      parents[i] = 0;
+    } else {
+      const parentRank = containerRanks.get(row.parentId);
+      if (parentRank === undefined) {
+        throw new Error(`Unknown parent container for ${row.id}`);
+      }
+      parents[i] = parentRank + 1;
+    }
+    if (containerPorts && row.ports !== undefined) {
+      for (let p = 0; p < row.ports.length; p++) {
         if (budget.spent()) {
           yield;
         }
+        const port = row.ports[p]!;
+        const side = sides.indexOf(port.side);
+        if (
+          side < 0 ||
+          !Number.isFinite(port.u) ||
+          !Number.isFinite(port.v) ||
+          !Number.isFinite(port.z)
+        ) {
+          throw new Error(`Invalid coordinates or side of port ${row.id}/${port.id}`);
+        }
+        containerPorts.ids[portAt] = portNameRank(port.id);
+        containerPorts.owners[portAt] = i;
+        containerPorts.sides[portAt] = side;
+        containerPorts.coordinates[3 * portAt] = port.u;
+        containerPorts.coordinates[3 * portAt + 1] = port.v;
+        containerPorts.coordinates[3 * portAt + 2] = port.z;
+        portAt++;
+      }
+    }
+  }
+  if (cCount > 0 && rootCount === 0) {
+    throw new Error('Missing root container');
+  }
+
+  const owners = new Uint32Array(n);
+  const spanU = new Uint32Array(n);
+  const spanV = new Uint32Array(n);
+  const envelopes = new Float64Array(n);
+  const heights = new Float64Array(n);
+  const idOffsets = new Uint32Array(n + 1);
+  const singleContainerId = cCount === 1 ? containerIds[0] : undefined;
+  const state: NodeExtractState = {
+    idUnits: new Uint16Array(Math.max(16, n * 8)),
+    unitOffset: 0,
+    maximum,
+    peakRank: -1,
+    tallest: -1,
+    winner: '',
+  };
+  const rowsWithPorts: number[] = [];
+  const wideAttributes: Attributes[] = [];
+
+  for (let start = 0; start < nodeCount; start += EXTRACT_BATCH) {
+    if (start > 0) {
+      yield;
+    }
+    extractObjectBatch(
+      nodes,
+      true,
+      start,
+      Math.min(nodeCount, start + EXTRACT_BATCH),
+      0,
+      checkOwn,
+      singleContainerId,
+      containerRanks,
+      entityRanks,
+      heightSpec,
+      owners,
+      spanU,
+      spanV,
+      envelopes,
+      heights,
+      idOffsets,
+      state,
+      rowsWithPorts,
+      wideAttributes,
+    );
+  }
+  for (let start = 0; start < landmarkCount; start += EXTRACT_BATCH) {
+    if (start > 0 || nodeCount > 0) {
+      yield;
+    }
+    extractObjectBatch(
+      landmarks,
+      false,
+      start,
+      Math.min(landmarkCount, start + EXTRACT_BATCH),
+      nodeCount,
+      checkOwn,
+      singleContainerId,
+      containerRanks,
+      entityRanks,
+      heightSpec,
+      owners,
+      spanU,
+      spanV,
+      envelopes,
+      heights,
+      idOffsets,
+      state,
+      rowsWithPorts,
+      wideAttributes,
+    );
+  }
+  if (wideAttributes.length > 0) {
+    for (let i = 0; i < wideAttributes.length; i++) {
+      const attrs = wideAttributes[i]!;
+      const keys = Object.keys(attrs);
+      for (let k = 0; k < keys.length; k++) {
+        if (budget.spent()) {
+          yield;
+        }
+        const key = keys[k]!;
+        checkAttribute(key, attrs[key]!);
+      }
+    }
+  }
+
+  const raisedRanksList: number[] = [];
+  const raisedMaxZList: number[] = [];
+  for (let i = 0; i < rowsWithPorts.length; i++) {
+    const rank = rowsWithPorts[i]!;
+    const row = rank < nodeCount ? nodes[rank]! : landmarks[rank - nodeCount]!;
+    const su = spanU[rank]!;
+    const sv = spanV[rank]!;
+    const env = envelopes[rank]!;
+    const envF32 = Math.fround(env);
+    const byId = yield* indexPortSteps(row.ports, su, sv, row.id, budget, env);
+    if (env > envF32) {
+      let top = envF32;
+      for (const port of byId.values()) {
         if (port.z > top) {
           top = port.z;
-          raised.set(i, port);
         }
       }
-    }
-    if (row.attributes !== undefined) {
-      // Capture rejects nonfinite numbers, so NaN unambiguously means absent.
-      const selected = kind === undefined ? keys.node : keys.landmark(kind);
-      for (const { channel, attribute } of selected) {
-        const value = own(row.attributes, attribute);
-        if (typeof value === 'number') {
-          const column = (channels[channel] ??= new Float64Array(size).fill(NaN));
-          column[i] = value;
-        }
+      if (top > envF32) {
+        raisedRanksList.push(rank);
+        raisedMaxZList.push(top);
       }
     }
-  }
-  portCount += raised.size;
-  const ports: PortColumns | undefined = portCount
-    ? {
-        ids: new Uint32Array(uint32(portCount, 'port count')),
-        owners: new Uint32Array(portCount),
-        sides: new Uint8Array(portCount),
-        coordinates: new Float64Array(3 * portCount),
-      }
-    : undefined;
-  let at = 0;
-  function appendPort(columns: PortColumns, rank: number, port: Port): void {
-    const { u, v, z } = port;
-    const side = sides.indexOf(port.side);
-    // Reject invalid fields before typed array writes can coerce them.
-    // The layout checks container coordinates against the computed spans.
-    if (side < 0 || !Number.isFinite(u) || !Number.isFinite(v) || !Number.isFinite(z)) {
-      const id = rank < size ? ids[rank] : containerIds[rank - size];
-      throw new Error(`Invalid coordinates or side of port ${id}/${port.id}`);
-    }
-    columns.ids[at] = nameRank(port.id);
-    columns.owners[at] = rank;
-    columns.sides[at] = side;
-    columns.coordinates[3 * at] = u;
-    columns.coordinates[3 * at + 1] = v;
-    columns.coordinates[3 * at + 2] = z;
-    at++;
-  }
-  if (ports) {
-    for (const [rank, port] of raised) {
-      if (budget.spent()) {
-        yield;
-      }
-      appendPort(ports, rank, port);
+    if (entityPorts && byId.size) {
+      entityPorts.set(rank, byId);
     }
   }
-  for (let i = 0; i < containers.length; i++) {
-    if (budget.spent()) {
-      yield;
-    }
-    const row = containers[i]!;
-    parents[i] = row.parentId === null ? 0 : owner(row.parentId) + 1;
-    if (ports && row.ports) {
-      for (const port of row.ports) {
-        if (budget.spent()) {
+
+  const idUnits =
+    state.unitOffset !== state.idUnits.length
+      ? state.idUnits.slice(0, state.unitOffset)
+      : state.idUnits;
+
+  let edgeFrom: Uint32Array<ArrayBuffer>;
+  let edgeTo: Uint32Array<ArrayBuffer>;
+  let edgeWeights: Float64Array<ArrayBuffer>;
+  if (rawEdges) {
+    const edgeCount = rawEdges.length;
+    edgeFrom = new Uint32Array(edgeCount);
+    edgeTo = new Uint32Array(edgeCount);
+    edgeWeights = new Float64Array(edgeCount);
+    if (edgeCount > 0) {
+      const seenEdges = new Ranks(new Array<string>(edgeCount));
+      for (let start = 0; start < edgeCount; start += EXTRACT_BATCH) {
+        if (start > 0) {
           yield;
         }
-        appendPort(ports, size + i, port);
+        extractEdgeBatch(
+          rawEdges,
+          start,
+          Math.min(edgeCount, start + EXTRACT_BATCH),
+          checkOwn,
+          entityRanks!,
+          entityPorts,
+          seenEdges,
+          edgeFrom,
+          edgeTo,
+          edgeWeights,
+        );
       }
     }
+  } else {
+    const encoded = edges as GraphEdges;
+    edgeFrom = encoded.from;
+    edgeTo = encoded.to;
+    edgeWeights = encoded.weights;
   }
-  return {
-    // Keep the receiver's checked ranks for reconstructing edge rows after transfer.
-    edges: { from: edges.from.slice(), to: edges.to.slice(), weights: edges.weights.slice() },
+
+  const raisedPorts: RaisedPortColumns | undefined = raisedRanksList.length
+    ? {
+        ranks: new Uint32Array(raisedRanksList),
+        maxZ: new Float64Array(raisedMaxZList),
+      }
+    : undefined;
+
+  const columns: GraphColumns = {
+    nodeCount,
+    landmarkCount,
     containers: containerIds,
     parents,
-    ids,
     owners,
-    spans,
+    spanU,
+    spanV,
+    envelopes,
     heights,
-    names,
-    ...(kinds ? { kinds } : {}),
-    ports,
-    channels,
+    peakRank: state.peakRank,
+    maximum: state.maximum,
+    idUnits,
+    idOffsets,
+    edges: { from: edgeFrom, to: edgeTo, weights: edgeWeights },
+    portNames,
+    ...(containerPorts ? { containerPorts } : {}),
+    ...(raisedPorts ? { raisedPorts } : {}),
   };
-}
 
-/** The producing worker owns these columns. Only the local, validated encoder sends them. */
-export function decodeInput(input: GraphColumns, worldPack: WorldPack): GraphInput {
-  const { edges, containers, parents, ids, owners, spans, heights, kinds, ports, channels } = input;
-  // Rows and their selected ports arrive in increasing source rank order.
-  let at = 0;
-  function readPorts(rank: number): { ports: Port[] } | undefined {
-    if (!ports || ports.owners[at] !== rank) {
-      return;
-    }
-    const rows: Port[] = [];
-    while (ports.owners[at] === rank) {
-      rows.push({
-        id: input.names[ports.ids[at]!]!,
-        side: sides[ports.sides[at]!]!,
-        u: ports.coordinates[3 * at]!,
-        v: ports.coordinates[3 * at + 1]!,
-        z: ports.coordinates[3 * at + 2]!,
-      });
-      at++;
-    }
-    return { ports: rows };
-  }
-  const landmarks = new Array<LayoutGraph['landmarks'][number]>(kinds?.length ?? 0);
-  const count = ids.length - landmarks.length;
-  const keys = channels.stage || channels.height ? silhouetteKeys(worldPack) : undefined;
-  const nodes = new Array<LayoutGraph['nodes'][number]>(count);
-  for (let i = 0; i < ids.length; i++) {
-    const kind = i < count ? undefined : input.names[kinds![i - count]!]!;
-    let attributes: Record<string, number> | undefined;
-    if (keys) {
-      const selected = kind === undefined ? keys.node : keys.landmark(kind);
-      for (const { channel, attribute } of selected) {
-        const value = channels[channel]?.[i];
-        if (value !== undefined && !Number.isNaN(value)) {
-          attributes ??= Object.create(null) as Record<string, number>;
-          attributes[attribute] = value;
-        }
-      }
-    }
-    const row = {
-      id: ids[i]!,
-      containerId: containers[owners[i]!]!,
-      footprint: [spans[2 * i]!, spans[2 * i + 1]!] as const,
-      heightEnvelope: heights[i]!,
-      ...readPorts(i),
-      ...(attributes ? { attributes } : {}),
-    };
-    if (i < count) {
-      nodes[i] = row;
-    } else {
-      landmarks[i - count] = { ...row, kind: kind! };
-    }
-  }
   return {
-    edges,
-    nodes,
-    landmarks,
-    containers: containers.map((id, i) => ({
-      id,
-      parentId: parents[i] ? containers[parents[i] - 1]! : null,
-      ...readPorts(ids.length + i),
-    })),
+    columns,
+    heights: { values: heights, peakRank: state.peakRank, maximum: state.maximum },
+    peakHeight: state.peakRank < 0 ? 0 : heights[state.peakRank]!,
   };
 }

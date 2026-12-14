@@ -135,8 +135,11 @@ test('opens the 100k preset through the application Worker module', async ({ pag
   test.setTimeout(120_000);
   const worker = page.waitForEvent('worker');
   await page.goto('https://workbench.test/?scene=progressive-100k&mode=plan&motion=reduce');
-  expect((await worker).url()).toContain('/assets/');
+  expect((await worker).url()).toMatch(/\/assets\/layout\.worker-[^/]+\.js$/);
   await graphReady(page, 'worker', 90_000);
+  const stages = await page.evaluate(() => window.appTrace.graph.map((event) => event.stage));
+  expect(stages).toContain('overview');
+  expect(stages.at(-1)).toBe('ready');
   expect((await frame(page)).stats).toMatchObject({ viewMode: 'plan', requiredInstances: null });
   expect(await page.evaluate(() => window.appTrace.readTarget!('n0'))).toMatchObject({
     kind: 'node',

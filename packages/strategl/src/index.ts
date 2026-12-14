@@ -73,18 +73,13 @@ export {
 } from './runtime/engine.js';
 export type { CssRect, DebugFlags, SpecimenPreview } from './runtime/previews.js';
 export type { LodTransition } from './render/lod-pass.js';
-export type { OverviewIndex } from './layout/overview-index.js';
 export type {
-  SummaryCell,
-  SummaryHierarchy,
-  SummaryPeak,
-  SummaryRegion,
-} from './layout/summary.js';
-export type { CompleteDelivery } from './progressive/delivery.js';
-export type {
+  AbortSignalLike,
   GraphInstallation,
   GraphSnapshot,
   GraphSource,
   GraphState,
   GraphVersion,
+  WorkerLike,
+  WorkerMessageEvent,
 } from './progressive/source.js';

@@ -1,4 +1,4 @@
-import { check, isPlainObject, type ReadSignal } from '../guards.js';
+import { check, isPlainObject } from '../guards.js';
 import type { CameraView } from '../viewport/camera.js';
 import { acceptsSurfaceKey, type Surface } from '../viewport/surface-events.js';
 import {
@@ -467,15 +467,13 @@ export function attachControllerAccessibility(
     );
   }
 
-  function table(owner: TargetIndex | null, signal?: ReadSignal): FocusTraversal | undefined {
+  function table(owner: TargetIndex | null): FocusTraversal | undefined {
     const shown = owner?.view;
     const current = targetIndexFor(owner);
     if (traversal && current === (index ?? fallbackIndex) && shown === targets) {
       return traversal;
     }
-    // Building the table reads borrowed records. Their getters can replace
-    // the scene before we cache the result, even with the same snapshot.
-    const next = buildFocusTraversal(current, signal);
+    const next = buildFocusTraversal(current);
     if (!ownsView(owner, current.snapshot, shown)) {
       return undefined;
     }
@@ -508,7 +506,7 @@ export function attachControllerAccessibility(
       }
       const cached = traversal;
       if (cached) {
-        return dispatchInput(controller, (_, signal) => cached.info(targetId, selected, signal));
+        return cached.info(targetId, selected);
       }
     }
     const target = resolvedTarget ?? readTarget(targetId);
@@ -522,16 +520,11 @@ export function attachControllerAccessibility(
         Math.max(LAZY_SCAN_ENTITY_LIMIT, totalTargets * LAZY_SCAN_BUILD_FACTOR) - fallbackScanWork;
       const callWork = estimateFallbackScanWork(targetIndex, target, remainingBudget);
       if (callWork >= remainingBudget) {
-        return dispatchInput(
-          controller,
-          (_, signal) => table(currentIndex, signal)?.info(targetId, selected, signal) ?? null,
-        );
+        return table(currentIndex)?.info(targetId, selected) ?? null;
       }
       fallbackScanWork += callWork;
     }
-    return dispatchInput(controller, (_, signal) =>
-      focusTargetInfo(targetIndex, target, selected, signal),
-    );
+    return focusTargetInfo(targetIndex, target, selected);
   }
 
   function resolveAnnouncementInfo(targetId: string, selected: boolean): FocusTargetInfo | null {
@@ -897,18 +890,16 @@ export function attachControllerAccessibility(
       );
     }
 
-    function moveFocus(read: (order: FocusTraversal, signal?: ReadSignal) => string | null): void {
-      // Event handling can replace the scene before we capture its input signal.
+    function moveFocus(read: (order: FocusTraversal) => string | null): void {
       if (!current()) {
         return;
       }
-      // Even a cached traversal reads the destination ID from the borrowed scene.
-      dispatchInput(controller, (input, signal) => {
-        const order = table(owner, signal);
+      dispatchInput(controller, (input) => {
+        const order = table(owner);
         if (!order) {
           return;
         }
-        const next = read(order, signal);
+        const next = read(order);
         if (!current()) {
           return;
         }
@@ -930,21 +921,21 @@ export function attachControllerAccessibility(
       case 'ArrowDown':
         if (shiftKey && !ctrlKey && !altKey && !metaKey) {
           event.preventDefault();
-          moveFocus((order, signal) => order.byDirection(currentFocus, key, camera, signal));
+          moveFocus((order) => order.byDirection(currentFocus, key, camera));
         }
         break;
       case '[':
       case ']':
         if (!metaKey && (!ctrlKey || altKey)) {
           event.preventDefault();
-          moveFocus((order, signal) => order.byOrder(currentFocus, key, signal));
+          moveFocus((order) => order.byOrder(currentFocus, key));
         }
         break;
       case 'Home':
       case 'End':
         if (unmodified) {
           event.preventDefault();
-          moveFocus((order, signal) => order.byOrder(currentFocus, key, signal));
+          moveFocus((order) => order.byOrder(currentFocus, key));
         }
         break;
       case 'Enter':

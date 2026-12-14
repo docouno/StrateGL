@@ -1,4 +1,3 @@
-import { afterRead, type ReadSignal } from '../guards.js';
 import { drain } from './steps.js';
 import { finite } from '../finite.js';
 import { copyAttributeSteps } from './attributes.js';
@@ -41,8 +40,6 @@ export function forEachRow<T>(
 export class ReadBudget {
   private remaining = 2048;
 
-  constructor(readonly signal: ReadSignal | undefined = undefined) {}
-
   spent(): boolean {
     if (--this.remaining) {
       return false;
@@ -52,26 +49,19 @@ export class ReadBudget {
   }
 }
 
-export function tableSize(table: readonly unknown[], name: string, signal?: ReadSignal): number {
-  signal?.throwIfAborted();
+export function tableSize(table: readonly unknown[], name: string): number {
   if (!Array.isArray(table)) {
     throw new RangeError(`Invalid table: ${name}`);
   }
-  return afterRead(table.length, signal);
+  return table.length;
 }
 
-function readIndex<T>(rows: readonly T[], index: number, signal?: ReadSignal): T | undefined {
-  // Even an ownership check may call the input's getOwnPropertyDescriptor trap.
-  return afterRead(Object.hasOwn(rows, index), signal) ? afterRead(rows[index], signal) : undefined;
+function readIndex<T>(rows: readonly T[], index: number): T | undefined {
+  return Object.hasOwn(rows, index) ? rows[index] : undefined;
 }
 
-export function readRow<T>(
-  rows: readonly T[],
-  index: number,
-  name: string,
-  signal?: ReadSignal,
-): T {
-  const row = readIndex(rows, index, signal);
+export function readRow<T>(rows: readonly T[], index: number, name: string): T {
+  const row = readIndex(rows, index);
   if (!row || typeof row !== 'object') {
     throw new RangeError(`Invalid row: ${name}[${index}]`);
   }
@@ -84,15 +74,12 @@ export function* visitRows<T>(
   visit: (row: T, index: number) => void | Generator<void>,
   budget: ReadBudget = new ReadBudget(),
 ): Generator<void> {
-  const { signal } = budget;
-  const count = tableSize(table, name, signal);
+  const count = tableSize(table, name);
   for (let i = 0; i < count; i++) {
     if (budget.spent()) {
       yield;
-      signal?.throwIfAborted();
     }
-    const steps = visit(readRow<T>(table, i, name, signal), i);
-    signal?.throwIfAborted();
+    const steps = visit(readRow<T>(table, i, name), i);
     if (steps) {
       yield* steps;
     }
@@ -107,23 +94,18 @@ export function unique<T>(map: Map<string, T>, id: string, value: T, field: stri
   map.set(id, value);
 }
 
-/** Capture the rows before a later input getter can change a port used by a route. */
+/** Capture port fields as plain records. */
 export function* readPortSteps(
   ports: readonly Port[],
   owner: string,
   budget: ReadBudget,
 ): Generator<void, Port[]> {
-  const { signal } = budget;
   const rows: Port[] = [];
   yield* visitRows(
     ports,
     `ports of ${owner}`,
     (port) => {
-      const id = afterRead(port.id, signal);
-      const side = afterRead(port.side, signal);
-      const u = afterRead(port.u, signal);
-      const v = afterRead(port.v, signal);
-      const z = afterRead(port.z, signal);
+      const { id, side, u, v, z } = port;
       rows.push({ id, side, u, v, z });
     },
     budget,
@@ -161,16 +143,14 @@ export function* portNameSteps(
   if (ports === undefined) {
     return byId;
   }
-  const { signal } = budget;
   const name = `ports of ${owner}`;
-  const count = tableSize(ports, name, signal);
+  const count = tableSize(ports, name);
   for (let i = 0; i < count; i++) {
     if (budget.spent()) {
       yield;
-      signal?.throwIfAborted();
     }
-    const port = readRow(ports, i, name, signal);
-    const id = afterRead(port.id, signal);
+    const port = readRow(ports, i, name);
+    const id = port.id;
     checkId(id, `port.id of ${owner}`);
     if (byId.has(id)) {
       throw new Error(`Duplicate port ${owner}/${id}`);
@@ -259,26 +239,25 @@ export function isDistinctSpan(origin: number, local: number, span: number): boo
   );
 }
 
-/** Capture indexed values once. A caller's tuple may have getters or a custom iterator. */
+/** Read and validate a dense 2-element footprint tuple. */
 export function readFootprint(
   footprint: Footprint | undefined,
   id: string,
   out: { spanU: number; spanV: number },
-  signal?: ReadSignal,
 ): void {
   if (footprint === undefined) {
     out.spanU = 1;
     out.spanV = 1;
     return;
   }
-  if (!Array.isArray(footprint) || afterRead(footprint.length, signal) !== 2) {
+  if (!Array.isArray(footprint) || footprint.length !== 2) {
     throw new Error(`Invalid footprint of ${id}`);
   }
-  const spanU: unknown = readIndex(footprint, 0, signal);
+  const spanU: unknown = readIndex(footprint, 0);
   if (!isPhysicalSpan(spanU)) {
     throw new Error(`Invalid footprint spanU of ${id}`);
   }
-  const spanV: unknown = readIndex(footprint, 1, signal);
+  const spanV: unknown = readIndex(footprint, 1);
   if (!isPhysicalSpan(spanV)) {
     throw new Error(`Invalid footprint spanV of ${id}`);
   }

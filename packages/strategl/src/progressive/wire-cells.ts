@@ -1,4 +1,4 @@
-import { check, isAttachedArrayBuffer, isTypedArray } from '../guards.js';
+import { check, isAttachedArrayBuffer, isTypedArray, typedArrayBuffer } from '../guards.js';
 import { RUN_STRIDE, type SummaryCell } from '../layout/summary.js';
 
 export interface CellTable {
@@ -51,9 +51,9 @@ export function encodeCells(cells: readonly SummaryCell[]): CellTable {
 export function* decodeCells({ values, runs }: CellTable): Generator<void, SummaryCell[]> {
   check(
     isTypedArray(values, 'Float64Array') &&
-      isAttachedArrayBuffer(values.buffer) &&
+      isAttachedArrayBuffer(typedArrayBuffer(values)) &&
       isTypedArray(runs, 'Float64Array') &&
-      isAttachedArrayBuffer(runs.buffer) &&
+      isAttachedArrayBuffer(typedArrayBuffer(runs)) &&
       values.length % STRIDE === 0 &&
       runs.length % RUN_STRIDE === 0,
     'Invalid summary sections',

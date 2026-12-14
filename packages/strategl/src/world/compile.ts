@@ -1,10 +1,10 @@
-import { afterRead, type ReadSignal } from '../guards.js';
 import type { ChannelMapping, Footprint, Scalar } from '../layout/model.js';
 import type { VolumeTemplate } from '../render/backend.js';
 import { fitsVolumeExtent } from '../render/limits.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { accentColor, checkedView, compileAppearance, tintColor } from './appearance.js';
 import { compileMaterials } from './atlas.js';
+import type { HeightSpec, VariantHeightRule } from './heights.js';
 import {
   ASSEMBLY_ORIGIN,
   boxTemplate,
@@ -77,10 +77,14 @@ export type SilhouetteResolver = (
   attributes: unknown,
   coarse: boolean,
   out: SilhouetteView,
-  signal?: ReadSignal,
 ) => void;
 
 const fastSilhouettes = new WeakMap<CompiledWorldPack, SilhouetteResolver>();
+const compiledHeightSpecs = new WeakMap<CompiledWorldPack, HeightSpec>();
+
+export function getHeightSpec(world: CompiledWorldPack): HeightSpec {
+  return compiledHeightSpecs.get(world)!;
+}
 
 interface AttributeEdit {
   readonly key: string;
@@ -116,12 +120,8 @@ interface AssemblyOutline {
 const renderResolvers = new WeakMap<
   CompiledWorldPack,
   {
-    resolve(
-      request: AssemblyRequest,
-      edit?: AttributeEdit,
-      signal?: ReadSignal,
-    ): AssemblyRenderData;
-    outline(request: AssemblyRequest, signal: ReadSignal): AssemblyOutline;
+    resolve(request: AssemblyRequest, edit?: AttributeEdit): AssemblyRenderData;
+    outline(request: AssemblyRequest): AssemblyOutline;
     accent(theme: WorldTheme, monochrome: boolean): AssemblyTint;
     fieldStyle(
       mode: ViewMode,
@@ -136,17 +136,15 @@ export function resolveAssemblyRender(
   world: CompiledWorldPack,
   request: AssemblyRequest,
   edit?: AttributeEdit,
-  signal?: ReadSignal,
 ): AssemblyRenderData {
-  return renderResolvers.get(world)!.resolve(request, edit, signal);
+  return renderResolvers.get(world)!.resolve(request, edit);
 }
 
 export function resolveAssemblyOutline(
   world: CompiledWorldPack,
   request: AssemblyRequest,
-  signal: ReadSignal,
 ): AssemblyOutline {
-  return renderResolvers.get(world)!.outline(request, signal);
+  return renderResolvers.get(world)!.outline(request);
 }
 
 function scaledSilhouette(boxes: readonly AssemblyBox[], scale: AssemblyScale): AssemblySilhouette {
@@ -595,10 +593,29 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     fieldStyle: appearance.fieldStyle,
     resolve,
   });
+  function toHeightRule(v: CompiledVariant): VariantHeightRule {
+    return {
+      stageAttr: v.stageAttr,
+      heightAttr: v.heightAttr,
+      stages: v.stages.map((s) => ({ threshold: s.threshold, maxZ: s.shell.max[2] })),
+    };
+  }
+  const landmarkHeightRules: Record<string, VariantHeightRule> = Object.create(null) as Record<
+    string,
+    VariantHeightRule
+  >;
+  for (const [kind, v] of landmarks) {
+    landmarkHeightRules[kind] = toHeightRule(v);
+  }
+  compiledHeightSpecs.set(compiled, {
+    node: toHeightRule(node),
+    fallback: toHeightRule(fallback),
+    landmarks: landmarkHeightRules,
+  });
   fastSilhouettes.set(compiled, resolveSilhouette);
   renderResolvers.set(compiled, {
-    outline(request, signal) {
-      const { stage, footprint, height, detail } = resolvePlacement(request, undefined, signal);
+    outline(request) {
+      const { stage, footprint, height, detail } = resolvePlacement(request);
       const flat = height === 0;
       const boxes = detail === 'coarse' ? stage.coarseBoxes : stage.boxes;
       return {
@@ -610,11 +627,10 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
           : scaledSilhouette(boxes, [footprint[0], footprint[1], height]),
       };
     },
-    resolve(request, edit, signal) {
+    resolve(request, edit) {
       const { variant, stage, footprint, height, color, emissive } = resolvePlacement(
         request,
         edit,
-        signal,
       );
       return {
         footprint,
@@ -641,9 +657,8 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     variant: CompiledVariant,
     attributes: Record<string, unknown> | undefined,
     edit?: AttributeEdit,
-    signal?: ReadSignal,
   ): CompiledStage {
-    const rawMetric = attribute(variant.stageAttr, attributes, edit, signal);
+    const rawMetric = attribute(variant.stageAttr, attributes, edit);
     const metric = finiteAttribute(rawMetric);
     let stage = variant.stages[0]!;
     if (metric !== undefined) {
@@ -662,9 +677,8 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     envelope: number,
     attributes: Record<string, unknown> | undefined,
     edit?: AttributeEdit,
-    signal?: ReadSignal,
   ): number {
-    const rawHeight = attribute(variant.heightAttr, attributes, edit, signal);
+    const rawHeight = attribute(variant.heightAttr, attributes, edit);
     const height = finiteAttribute(rawHeight) ?? 1;
     const clampedHeight = height <= 0 ? 0 : height >= 1 ? 1 : height;
     return normZero(Math.fround(envelope * clampedHeight));
@@ -679,9 +693,8 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     rawAttributes: unknown,
     coarse: boolean,
     out: SilhouetteView,
-    signal?: ReadSignal,
   ): void {
-    if (rawAttributes !== undefined && !isPlainObject(rawAttributes, signal)) {
+    if (rawAttributes !== undefined && !isPlainObject(rawAttributes)) {
       throw new RangeError('Invalid attributes record');
     }
     let variant: CompiledVariant;
@@ -694,8 +707,8 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       variant = landmark(landmarkKind);
     }
     // The picker already validated both spans and the Float32 height column.
-    const stage = selectStage(variant, rawAttributes, undefined, signal);
-    const scaledHeight = scaledHeightFor(variant, heightEnvelope, rawAttributes, undefined, signal);
+    const stage = selectStage(variant, rawAttributes);
+    const scaledHeight = scaledHeightFor(variant, heightEnvelope, rawAttributes);
     out.flat = scaledHeight === 0;
     out.shell = !coarse && stage.boxes.length > 1 ? stage.shell : null;
     out.boxes = coarse ? stage.coarseBoxes : stage.boxes;
@@ -708,7 +721,6 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     key: string | undefined,
     attributes: Record<string, unknown> | undefined,
     edit?: AttributeEdit,
-    signal?: ReadSignal,
   ): unknown {
     if (key === undefined) {
       return undefined;
@@ -716,16 +728,10 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     if (edit?.key === key) {
       return edit.value;
     }
-    return attributes && afterRead(Object.hasOwn(attributes, key), signal)
-      ? afterRead(attributes[key], signal)
-      : undefined;
+    return attributes && Object.hasOwn(attributes, key) ? attributes[key] : undefined;
   }
 
-  function resolvePlacement(
-    rawRequest: AssemblyRequest,
-    edit?: AttributeEdit,
-    signal?: ReadSignal,
-  ) {
+  function resolvePlacement(rawRequest: AssemblyRequest, edit?: AttributeEdit) {
     if (!isPlainObject(rawRequest)) {
       throw new RangeError('Expected an object for AssemblyRequest');
     }
@@ -740,7 +746,7 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
       throw new RangeError(`Invalid detail "${formatValue(detail)}"`);
     }
     const attributes = own(rawRequest, 'attributes');
-    if (attributes !== undefined && !isPlainObject(attributes, signal)) {
+    if (attributes !== undefined && !isPlainObject(attributes)) {
       throw new RangeError('Invalid attributes record');
     }
     const overrides = own(rawRequest, 'appearance');
@@ -786,15 +792,14 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     }
 
     if (stage === undefined) {
-      stage = selectStage(variant, attributes, edit, signal);
+      stage = selectStage(variant, attributes, edit);
     }
 
-    const height = scaledHeightFor(variant, envelope, attributes, edit, signal);
-    const mappedColor = attribute(variant.colorAttr, attributes, edit, signal);
+    const height = scaledHeightFor(variant, envelope, attributes, edit);
+    const mappedColor = attribute(variant.colorAttr, attributes, edit);
     const overrideAccent = overrides !== undefined ? own(overrides, 'accent') : undefined;
     const color = accentColor(mappedColor) ?? accentColor(overrideAccent);
-    const indicator =
-      specimenLit ?? attribute(variant.indicatorAttr, attributes, edit, signal) === true;
+    const indicator = specimenLit ?? attribute(variant.indicatorAttr, attributes, edit) === true;
     return { variant, stage, footprint, height, color, emissive: indicator ? 1 : 0, view, detail };
   }
 

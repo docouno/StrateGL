@@ -1,6 +1,6 @@
-import type { ReadSignal } from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import type { OverviewIndex } from '../layout/overview-index.js';
+import type { Bounds } from '../layout/snapshot.js';
 import type {
   SummaryHierarchy,
   SummaryModel,
@@ -21,7 +21,13 @@ import {
   type ObjectEntry,
   type Page,
 } from './instances.js';
-import { prepareBlocks, type BlockPage } from './summary-blocks.js';
+import {
+  buildLazyBlockChunk,
+  countBlockInstances,
+  partitionRegionTiles,
+  prepareBlocks,
+  type BlockPage,
+} from './summary-blocks.js';
 
 export { summaryTemplates } from './summary-blocks.js';
 
@@ -65,7 +71,6 @@ export interface SummaryPages {
     target: ObjectEntry,
     resolved: AssemblyRender,
     updates: InstanceEdit[],
-    signal?: ReadSignal,
   ): {
     changes: readonly SummaryPageChange[];
     commit(press?: PressGeometry): void;
@@ -77,7 +82,7 @@ export function* prepareSummaryPages(
   world: CompiledWorldPack,
   index: OverviewIndex,
   namespace: string,
-  resolve: (peak: SummaryPeak, signal?: ReadSignal) => AssemblyRender,
+  resolve: (peak: SummaryPeak) => AssemblyRender,
   register: (id: string, chunk: RenderChunk) => void,
   preparePatch?: SummaryModel['preparePatch'],
 ): Generator<void, SummaryPages> {
@@ -137,7 +142,7 @@ export function* prepareSummaryPages(
     peakPage(region, mode) {
       return peaks[region]![mode].id;
     },
-    prepareEdit(target, resolved, updates, signal) {
+    prepareEdit(target, resolved, updates) {
       const { id } = target;
       const patch = preparePatch!(id, resolved.actualHeight);
       const first = updates.length;
@@ -152,7 +157,7 @@ export function* prepareSummaryPages(
           changes.push({ regionIndex });
         }
         if ((peak.id !== current.id || peak.id === id) && !nextShapes.has(pair)) {
-          const data = peak.id === id ? resolved : resolve(peak, signal);
+          const data = peak.id === id ? resolved : resolve(peak);
           const next = peakPages(prefix, pair.owner, peak, data);
           diffPage(updates, pair.isometric, next.isometric, 'coarse');
           diffPage(updates, pair.plan, next.plan, 'plan');
@@ -205,6 +210,275 @@ export function* prepareSummaryPages(
           commitBlocks?.();
         },
       };
+    },
+  };
+}
+
+export interface LazyTilePrice {
+  readonly bounds: Bounds;
+  readonly count: number;
+}
+
+export interface LazySummaryController {
+  readonly summary: SummaryPages;
+  stageRoot(mode: ViewMode): Generator<void>;
+  stageRegion(part: number, mode: ViewMode): Generator<void>;
+  priceBlocks(part: number, mode: ViewMode): readonly LazyTilePrice[];
+  ensureSilhouette(part: number): void;
+  ensureBlocks(part: number, mode: ViewMode): void;
+  ensurePeak(part: number, mode: ViewMode): void;
+}
+
+const MODE_PLAN = 1;
+const MODE_ISO = 2;
+
+/**
+ * Lazy on-demand summary page builder for immutable progressive graphs.
+ * Stages only the root region for the active viewMode initially and builds child regions
+ * or alternate viewMode chunks on first access without eagerly uploading unused pages.
+ */
+export function createLazySummaryPages(
+  model: SummaryHierarchy,
+  world: CompiledWorldPack,
+  index: OverviewIndex,
+  namespace: string,
+  resolve: (peak: SummaryPeak) => AssemblyRender,
+  stageRegister: (id: string, chunk: RenderChunk) => void,
+  installLive: (id: string, chunk: RenderChunk) => void,
+): LazySummaryController {
+  const { regions } = model;
+  const { geometryRevision } = index;
+  const material = world.atlas.materials[0]!.id;
+  const prefix = namespace + ':region:';
+  const regionCount = regions.length;
+
+  const silhouettes = new Array<AssemblySilhouette | null>(regionCount).fill(null);
+  const blockPages = new Array<BlockPage[]>(regionCount);
+  for (let i = 0; i < regionCount; i++) {
+    blockPages[i] = [];
+  }
+  const tileSpecs = new Array<ReturnType<typeof partitionRegionTiles> | undefined>(regionCount);
+  const tilePricesPlan = new Array<LazyTilePrice[] | undefined>(regionCount);
+  const tilePricesIso = new Array<LazyTilePrice[] | undefined>(regionCount);
+  const blockFlags = new Uint8Array(regionCount);
+  const peakFlags = new Uint8Array(regionCount);
+  const peakData = new Array<AssemblyRender | undefined>(regionCount);
+  const peakIds = new Array<{ plan: string; isometric: string } | null | undefined>(regionCount);
+  let serial = 0;
+
+  function ensureTileSpecs(part: number): ReturnType<typeof partitionRegionTiles> {
+    let specs = tileSpecs[part];
+    if (!specs) {
+      specs = partitionRegionTiles(regions[part]!);
+      tileSpecs[part] = specs;
+      const pages = blockPages[part]!;
+      for (let i = 0; i < specs.length; i++) {
+        const base = prefix + 'block:' + serial++;
+        pages.push({
+          bounds: specs[i]!.bounds,
+          plan: base + ':p',
+          isometric: base + ':i',
+        });
+      }
+    }
+    return specs;
+  }
+
+  function priceBlocks(part: number, mode: ViewMode): readonly LazyTilePrice[] {
+    const cache = mode === 'plan' ? tilePricesPlan : tilePricesIso;
+    let list = cache[part];
+    if (!list) {
+      const specs = ensureTileSpecs(part);
+      list = new Array<LazyTilePrice>(specs.length);
+      for (let i = 0; i < specs.length; i++) {
+        const spec = specs[i]!;
+        list[i] = {
+          bounds: spec.bounds,
+          count: countBlockInstances(spec.cells, mode, spec.hasPeak),
+        };
+      }
+      cache[part] = list;
+    }
+    return list;
+  }
+
+  function ensurePeakOwner(part: number): number {
+    let owner = part;
+    while (owner > 0) {
+      const parent = regions[owner]!.parent;
+      if (parent >= 0 && regions[parent]!.count === regions[owner]!.count) {
+        owner = parent;
+      } else {
+        break;
+      }
+    }
+    return owner;
+  }
+
+  function buildPeakMode(
+    part: number,
+    mode: ViewMode,
+    emit: (id: string, chunk: RenderChunk) => void,
+  ): void {
+    const region = regions[part]!;
+    if (!region.peak) {
+      peakIds[part] = null;
+      return;
+    }
+    const owner = ensurePeakOwner(part);
+    const bit = mode === 'plan' ? MODE_PLAN : MODE_ISO;
+    if (!(peakFlags[owner]! & bit)) {
+      const ownerRegion = regions[owner]!;
+      let data = peakData[owner];
+      if (!data) {
+        data = resolve(ownerRegion.peak!);
+        peakData[owner] = data;
+        silhouettes[owner] = coarseSilhouette(data);
+      }
+      let ids = peakIds[owner];
+      if (!ids) {
+        ids = { plan: prefix + owner + ':plan', isometric: prefix + owner + ':coarse' };
+        peakIds[owner] = ids;
+      }
+      const { u, v } = ownerRegion.fragment;
+      const page = makePage(ids[mode], 1, data.flatPart.material);
+      encode(
+        page,
+        0,
+        mode === 'plan' ? 'plan' : 'coarse',
+        ownerRegion.peak!.u - u,
+        ownerRegion.peak!.v - v,
+        0,
+        data,
+      );
+      let maxHeightZ = 0;
+      for (const cell of ownerRegion.cells) {
+        if (cell.bounds.maxHeightZ > maxHeightZ) {
+          maxHeightZ = cell.bounds.maxHeightZ;
+        }
+      }
+      const bounds = { ...ownerRegion.bounds, maxHeightZ };
+      emit(page.id, {
+        originU: u,
+        originV: v,
+        geometryRevision,
+        volumes: [volumeFor(bounds, u, v, page, mode === 'plan')],
+      });
+      peakFlags[owner] = peakFlags[owner]! | bit;
+    }
+    if (owner !== part) {
+      peakIds[part] = peakIds[owner];
+      silhouettes[part] = silhouettes[owner]!;
+      peakFlags[part] = peakFlags[owner]!;
+    }
+  }
+
+  function buildBlocksMode(
+    part: number,
+    mode: ViewMode,
+    emit: (id: string, chunk: RenderChunk) => void,
+  ): void {
+    const bit = mode === 'plan' ? MODE_PLAN : MODE_ISO;
+    if (blockFlags[part]! & bit) {
+      return;
+    }
+    const region = regions[part]!;
+    const specs = ensureTileSpecs(part);
+    const pages = blockPages[part]!;
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i]!;
+      const id = pages[i]![mode];
+      emit(
+        id,
+        buildLazyBlockChunk(
+          id,
+          region,
+          spec.cells,
+          spec.bounds,
+          spec.hasPeak,
+          material,
+          geometryRevision,
+          mode,
+        ),
+      );
+    }
+    blockFlags[part] = blockFlags[part]! | bit;
+  }
+
+  function* stageRegion(part: number, mode: ViewMode): Generator<void> {
+    buildPeakMode(part, mode, stageRegister);
+    const bit = mode === 'plan' ? MODE_PLAN : MODE_ISO;
+    if (blockFlags[part]! & bit) {
+      return;
+    }
+    const region = regions[part]!;
+    const specs = ensureTileSpecs(part);
+    const pages = blockPages[part]!;
+    for (let i = 0; i < specs.length; i++) {
+      if (i && i % 8 === 0) {
+        yield;
+      }
+      const spec = specs[i]!;
+      const id = pages[i]![mode];
+      stageRegister(
+        id,
+        buildLazyBlockChunk(
+          id,
+          region,
+          spec.cells,
+          spec.bounds,
+          spec.hasPeak,
+          material,
+          geometryRevision,
+          mode,
+        ),
+      );
+    }
+    blockFlags[part] = blockFlags[part]! | bit;
+  }
+
+  function* stageRoot(mode: ViewMode): Generator<void> {
+    yield* stageRegion(model.root, mode);
+  }
+
+  function ensureSilhouette(part: number): void {
+    const region = regions[part]!;
+    if (!region.peak || silhouettes[part] !== null) {
+      return;
+    }
+    const owner = ensurePeakOwner(part);
+    let data = peakData[owner];
+    if (!data) {
+      data = resolve(regions[owner]!.peak!);
+      peakData[owner] = data;
+      silhouettes[owner] = coarseSilhouette(data);
+    }
+    if (owner !== part) {
+      silhouettes[part] = silhouettes[owner]!;
+    }
+  }
+
+  return {
+    summary: {
+      overview: { model, index, silhouettes },
+      blocks: blockPages,
+      peakPage(region, mode) {
+        buildPeakMode(region, mode, installLive);
+        return peakIds[region]![mode];
+      },
+      prepareEdit() {
+        throw new Error('Cannot patch a graph');
+      },
+    },
+    stageRoot,
+    stageRegion,
+    priceBlocks,
+    ensureSilhouette,
+    ensureBlocks(part, mode) {
+      buildBlocksMode(part, mode, installLive);
+    },
+    ensurePeak(part, mode) {
+      buildPeakMode(part, mode, installLive);
     },
   };
 }

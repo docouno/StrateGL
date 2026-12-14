@@ -1,37 +1,43 @@
-import { afterRead, check, errorMessage, type ReadSignal } from '../guards.js';
-import { captureGraph } from '../layout/graph.js';
+import { check, errorMessage } from '../guards.js';
 import { captureLayout } from '../layout/layout-graph.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { runTransport } from '../transport.js';
-import type { SilhouetteResolver } from '../world/compile.js';
-import { listenForAbort, stopWork } from './abort.js';
+import { extractHeightSpec, type HeightSpec } from '../world/heights.js';
 import type { WorldPack } from '../world/types.js';
-import { captureSnapshot, fingerprint, saveSnapshot, verifySnapshot } from './cache.js';
-import { validateDelivery, type GraphDelivery, type CompleteDelivery } from './delivery.js';
+import { listenForAbort, stopWork } from './abort.js';
+import {
+  captureSnapshot,
+  fingerprint,
+  saveSnapshot,
+  verifySnapshot,
+  type StoredGraphSnapshot,
+} from './cache.js';
+import type { CompleteDelivery, GraphDelivery } from './produce.js';
 import {
   copyVersion,
   type GraphInstallation,
-  type GraphSnapshot,
   type GraphSource,
   type GraphState,
   type GraphVersion,
 } from './source.js';
 import { runSteps } from './steps.js';
+import { verifyCachedDelivery } from './validate-delivery.js';
+import { fromWire } from './wire.js';
 
 type Update = Exclude<GraphState, { stage: 'revoked' }>;
 
 interface OpeningHost {
   readonly pack: WorldPack;
-  readonly silhouette: SilhouetteResolver;
+  readonly heightSpec: HeightSpec;
   readonly state: (event: GraphState) => void;
   readonly receive: (delivery: GraphDelivery, targets?: ValidatedTargetData) => void;
   readonly discard: () => void;
   readonly mutate: (update: () => void) => void;
 }
 
-interface OpeningOptions extends OpeningHost {
-  readonly prepare: (input: GraphSource['input'], guard: ReadSignal) => void;
-  readonly assertCurrent: () => void;
+interface OpeningOptions extends Omit<OpeningHost, 'heightSpec'> {
+  readonly heightSpec?: HeightSpec;
+  readonly prepare: (input: GraphSource['input']) => void;
 }
 
 /** Each operation, including a retry with identical keys, gets a new owner. */
@@ -45,80 +51,60 @@ export class Opening {
   private status: 'active' | 'published' | 'ended' = 'active';
   private source: GraphSource | undefined;
   private key: string | undefined;
-  private snapshot: GraphSnapshot | undefined;
+  private snapshot: StoredGraphSnapshot | undefined;
   private cacheError: string | undefined;
 
   private readonly host: OpeningHost;
 
-  constructor(value: GraphSource, { prepare, assertCurrent, ...host }: OpeningOptions) {
-    // The setup callbacks borrow the caller's display options only during capture.
-    this.host = host;
-    const owner = { throwIfAborted: assertCurrent };
-    const signal = afterRead(value.signal, owner);
+  constructor(value: GraphSource, { prepare, heightSpec, ...host }: OpeningOptions) {
+    this.host = { ...host, heightSpec: heightSpec ?? extractHeightSpec(host.pack) };
+    const { signal } = value;
     check(
       signal === undefined ||
-        (typeof afterRead(signal?.aborted, owner) === 'boolean' &&
-          typeof signal.throwIfAborted === 'function'),
+        (typeof signal?.aborted === 'boolean' &&
+          typeof signal.addEventListener === 'function' &&
+          typeof signal.removeEventListener === 'function'),
       'Invalid graph abort signal',
     );
-    assertCurrent();
     // Even an already cancelled installation reports its own version.
-    this.version = copyVersion(afterRead(value.version, owner), owner);
+    this.version = copyVersion(value.version);
     this.execution = 'worker';
-    const guard = {
-      throwIfAborted() {
-        assertCurrent();
-        signal?.throwIfAborted();
-        assertCurrent();
-      },
-    };
-    try {
-      guard.throwIfAborted();
-      const input = afterRead(value.input, guard);
-      check(!!input && typeof input === 'object', 'Missing graph input');
-      prepare(input, guard);
-      guard.throwIfAborted();
-      const layout = afterRead(value.layout, guard);
-      const onSnapshot = afterRead(value.onSnapshot, guard);
-      const workerFactory = afterRead(value.workerFactory, guard);
-      check(
-        onSnapshot === undefined || typeof onSnapshot === 'function',
-        'Invalid snapshot callback',
-      );
-      this.source = {
-        input,
-        version: this.version,
-        ...(signal && { signal }),
-        ...(layout === undefined ? {} : { layout: captureLayout(layout, guard) }),
-        ...(onSnapshot === undefined ? {} : { onSnapshot }),
-        ...(workerFactory === undefined ? {} : { workerFactory }),
-      };
-      const cache = afterRead(value.initialSnapshot, guard);
-      if (cache !== undefined) {
-        this.execution = 'snapshot';
-        try {
-          const captured = captureSnapshot(cache, this.version, guard);
-          if (typeof captured === 'string') {
-            this.cacheError = captured;
-          } else {
-            this.snapshot = captured;
-          }
-        } catch {
-          guard.throwIfAborted();
-          this.cacheError = 'Unreadable graph snapshot';
-        }
-      }
-    } catch (error) {
-      assertCurrent();
-      if (!signal?.aborted) {
-        throw error;
-      }
+    if (signal?.aborted) {
       this.source = undefined;
+      return;
+    }
+    const { input, layout, onSnapshot, workerFactory, initialSnapshot } = value;
+    check(!!input && typeof input === 'object', 'Missing graph input');
+    prepare(input);
+    check(
+      onSnapshot === undefined || typeof onSnapshot === 'function',
+      'Invalid snapshot callback',
+    );
+    this.source = {
+      input,
+      version: this.version,
+      ...(signal && { signal }),
+      ...(layout === undefined ? {} : { layout: captureLayout(layout) }),
+      ...(onSnapshot === undefined ? {} : { onSnapshot }),
+      ...(workerFactory === undefined ? {} : { workerFactory }),
+    };
+    if (initialSnapshot !== undefined) {
+      this.execution = 'snapshot';
+      try {
+        const captured = captureSnapshot(initialSnapshot, this.version);
+        if (typeof captured === 'string') {
+          this.cacheError = captured;
+        } else {
+          this.snapshot = captured;
+        }
+      } catch {
+        this.cacheError = 'Unreadable graph snapshot';
+      }
     }
   }
 
   private message(error: unknown): string {
-    return errorMessage(error, 'Invalid graph delivery', this.work.signal);
+    return errorMessage(error, 'Invalid graph delivery');
   }
 
   private notify(stage: Update['stage'], reason?: string): void {
@@ -134,7 +120,6 @@ export class Opening {
   start(): void {
     const source = this.source;
     if (!source) {
-      // Preparation was cancelled. Report it only after installation.
       this.cancel();
       return;
     }
@@ -150,41 +135,38 @@ export class Opening {
       this.fail(this.message(error));
       return;
     }
-    if (!source.onSnapshot && !this.snapshot) {
+    if (this.snapshot) {
+      this.load(source);
+    } else {
+      // Never block cold opening with snapshot hashing or input cloning before starting layout.
       this.compute();
-      return;
     }
-    // Hash and validate exactly the rows used to compute this delivery.
-    runSteps(
-      captureGraph(source.input, this.work.signal),
-      (input) => {
-        this.source = { ...source, input };
-        this.load(this.source);
-      },
-      (error) => this.fail(this.message(error)),
-      this.work.signal,
-    );
   }
 
   private load(source: GraphSource): void {
-    const cached = this.snapshot;
+    const cached = this.snapshot!;
     this.snapshot = undefined;
-    if (cached) {
-      const retry = (error: unknown) => this.compute(this.message(error));
-      void verifySnapshot(cached, source, this.host.pack, this.work.signal).then(() => {
-        runSteps(
-          validateDelivery(cached.result, source.input, source.layout ?? {}, this.host.silhouette),
-          (targets) => {
-            this.key = cached.fingerprint;
-            this.host.receive(cached.result, targets);
-          },
-          retry,
-          this.work.signal,
-        );
-      }, retry);
-    } else {
-      this.compute();
-    }
+    const retry = (error: unknown) => this.compute(this.message(error));
+    void verifySnapshot(cached, source, this.host.pack, this.work.signal).then(() => {
+      function* restore(): Generator<
+        void,
+        { result: CompleteDelivery; targets: ValidatedTargetData }
+      > {
+        const restored = yield* fromWire(cached.payload, source.input);
+        check(restored.phase === 'complete', 'Invalid cached graph phase');
+        const targets = yield* verifyCachedDelivery(restored, source.input, source.layout ?? {});
+        return { result: restored, targets };
+      }
+      runSteps(
+        restore(),
+        ({ result, targets }) => {
+          this.key = cached.fingerprint;
+          this.host.receive(result, targets);
+        },
+        retry,
+        this.work.signal,
+      );
+    }, retry);
   }
 
   private compute(rejection = this.cacheError): void {
@@ -208,30 +190,11 @@ export class Opening {
       },
       {
         controller: this.transport,
-        cancellation: this.cancellation?.signal,
+        ...(this.cancellation ? { cancellation: this.cancellation.signal } : {}),
         workerFactory: source.workerFactory,
-        worldPack: this.host.pack,
-        silhouette: this.host.silhouette,
+        heightSpec: this.host.heightSpec,
         onComplete: (delivery, targets) => {
-          if (!source.onSnapshot) {
-            this.host.receive(delivery, targets);
-            return;
-          }
-          // Finish reading the borrowed input before the host observes ready.
-          void fingerprint(source, this.host.pack, this.work.signal).then(
-            (key) => {
-              if (!this.work.signal.aborted) {
-                this.key = key;
-                this.host.receive(delivery, targets);
-              }
-            },
-            () => {
-              if (!this.work.signal.aborted) {
-                this.cacheError = 'Graph snapshot hashing unavailable';
-                this.host.receive(delivery, targets);
-              }
-            },
-          );
+          this.host.receive(delivery, targets);
         },
       },
     );
@@ -254,7 +217,9 @@ export class Opening {
       };
     }
     this.status = 'published';
-    const save = this.source?.onSnapshot;
+    const saveSource = this.source;
+    const save = saveSource?.onSnapshot;
+    const existingKey = this.key;
     this.release();
     return () => {
       const { signal } = this.work;
@@ -262,21 +227,26 @@ export class Opening {
         return;
       }
       try {
-        this.notify('ready', this.key ? undefined : this.cacheError);
+        this.notify('ready', existingKey ? undefined : this.cacheError);
       } finally {
-        if (save && this.key && !signal.aborted) {
-          void saveSnapshot(this.version, this.key, result, signal).then(
-            (snapshot) => {
-              if (!signal.aborted) {
-                save(snapshot);
-              }
-            },
-            () => {
-              if (!signal.aborted) {
-                this.notify('ready', 'Could not save graph snapshot');
-              }
-            },
-          );
+        if (save && saveSource && !signal.aborted) {
+          const resolveKey = existingKey
+            ? Promise.resolve(existingKey)
+            : fingerprint(saveSource, this.host.pack, signal);
+          void resolveKey
+            .then((key) => saveSnapshot(this.version, key, result, signal))
+            .then(
+              (snapshot) => {
+                if (!signal.aborted) {
+                  save(snapshot);
+                }
+              },
+              () => {
+                if (!signal.aborted) {
+                  this.notify('ready', 'Could not save graph snapshot');
+                }
+              },
+            );
         }
       }
     };
@@ -309,8 +279,6 @@ export class Opening {
     if (this.work.signal.aborted) {
       return;
     }
-    // Unwind staged uploads and the pending binding before terminate() can
-    // install another scene with a different set of templates.
     this.host.mutate(() => {
       try {
         stopWork(this.work);

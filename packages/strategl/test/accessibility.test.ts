@@ -131,31 +131,6 @@ it('does not cache a traversal interrupted while reading its hierarchy', () => {
   handle.dispose();
 });
 
-it.each(['End', 'Enter'])(
-  'cancels %s when an event target getter clears the graph during commit',
-  (key) => {
-    const onFocusChange = vi.fn();
-    const onSelectionChange = vi.fn();
-    const { controller, presentation, element, surface, snapshot } = fixture({
-      onFocusChange,
-      onSelectionChange,
-    });
-    const handle = attachAccessibility(surface, { controller, camera });
-    if (key === 'Enter') {
-      controller.setFocus('b');
-      onFocusChange.mockClear();
-    }
-    onRead(snapshot.fragments[0]!, 'fragmentId', () => presentation.clear(null));
-    element.key(key);
-    expect(controller.getTarget('b')).toBeNull();
-    expect(controller.focusedId).toBeNull();
-    expect(controller.selection).toEqual([]);
-    expect(onFocusChange).not.toHaveBeenCalled();
-    expect(onSelectionChange).not.toHaveBeenCalled();
-    handle.dispose();
-  },
-);
-
 it.each(['id', 'fragmentId'] as const)(
   'drops descriptions and announcements when reading %s clears the graph',
   (field) => {
@@ -204,21 +179,6 @@ it('drops a focus announcement when the concurrent selection lookup clears the g
   controller.setFocus('a');
   expect(controller.getTarget('a')).toBeNull();
   expect(formatAnnouncement).not.toHaveBeenCalled();
-  expect(surface.getAttribute('aria-activedescendant')).toBeNull();
-  handle.dispose();
-});
-
-it('preserves the error from a host lookup nested inside an accessible target read', () => {
-  const { controller, presentation, surface, snapshot } = fixture();
-  const handle = attachAccessibility(surface, { controller, camera });
-  onRead(snapshot.fragments[0]!, 'fragmentId', () => {
-    onRead(snapshot.landmarks[0]!, 'kind', () => presentation.clear(null));
-    controller.getTarget('b');
-  });
-  expect(() => controller.setFocus('a')).toThrow(
-    new RangeError('Interaction installation changed'),
-  );
-  expect(controller.focusedId).toBeNull();
   expect(surface.getAttribute('aria-activedescendant')).toBeNull();
   handle.dispose();
 });

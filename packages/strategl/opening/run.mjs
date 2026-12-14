@@ -183,9 +183,9 @@ async function run(input, version, mode, path, expected, edgeCount) {
         }
       }
     } else {
-      // The local path retains two ranks, a weight and the source flags.
-      assert.equal(final.log.input.buffers, 4);
-      assert.equal(final.log.input.allocated, 17 * edgeCount);
+      // The local path retains two ranks and a weight per edge (16 bytes/edge).
+      assert.equal(final.log.input.buffers, 3);
+      assert.equal(final.log.input.allocated, 16 * edgeCount);
       for (const stage of ['input', 'overview', 'complete']) {
         assert.equal(final.log[stage].transferred, 0, stage);
       }

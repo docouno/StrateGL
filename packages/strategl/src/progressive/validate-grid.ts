@@ -1,8 +1,11 @@
-import { check, isAttachedArrayBuffer, isTypedArray } from '../guards.js';
+import { check, isAttachedArrayBuffer, isTypedArray, typedArrayBuffer } from '../guards.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
 import type { SummaryRegion } from '../layout/summary.js';
 import { cellStats, CELL_WIDTH, createCellWalk, RUN_STRIDE } from '../layout/summary-grid.js';
+import { coverageChecksum } from './checksum.js';
 import { objectAt, type GraphObjects, type Heights } from './heights.js';
+
+export { coverageChecksum };
 
 interface Membership {
   rankAt(ordinal: number, u: number, v: number, spanU: number, spanV: number): number;
@@ -10,47 +13,6 @@ interface Membership {
   readonly unordered?: Uint32Array;
   /** Previous delivery, only when checking the final root. */
   readonly acceptedMembers?: Uint32Array;
-}
-
-/** Detect accidental changes between the planned slots and the decoded runs.
- * Mix both words of each safe integer, since a local offset can exceed 32 bits.
- * Only the set of members is fixed within a cell, so sort a cell-sized scratch
- * list independently of the physical order of its occupied slots. */
-export function coverageChecksum(
-  members: Uint32Array,
-  width: number,
-  depth: number,
-  extent: number,
-) {
-  let hash = 0x811c9dc5;
-  function add(value: number): void {
-    hash = Math.imul(hash ^ value, 0x01000193);
-    hash = Math.imul(hash ^ Math.floor(value / 2 ** 32), 0x01000193);
-  }
-  add(width);
-  add(depth);
-  add(extent);
-  const ranks: number[] = [];
-  return {
-    slot(u: number, v: number, spanU: number, spanV: number): void {
-      add(u);
-      add(v);
-      add(spanU);
-      add(spanV);
-    },
-    cell(start: number, count: number, peakOffset: number): void {
-      add(count);
-      add(peakOffset + 1);
-      ranks.length = 0;
-      for (let i = 0; i < count; i++) {
-        ranks.push(members[start + i]!);
-      }
-      for (const rank of ranks.sort((a, b) => a - b)) {
-        add(rank);
-      }
-    },
-    value: (): number => hash >>> 0,
-  };
 }
 
 /** Decode the occupied rectangles independently of the index. One byte
@@ -136,9 +98,9 @@ export function* validateGrid(
   let heightSum = 0;
   let selected = false;
   const values: number[] = [];
-  const shapes = new Map<number, number>();
+  const shapes = new Map<string, number>();
   function recordShape(w: number, h: number, delta: number): void {
-    const key = w * (depth + 1) + h;
+    const key = `${w}:${h}`;
     shapes.set(key, (shapes.get(key) ?? 0) + delta);
   }
   for (let i = 0; i < cells.length; i++) {
@@ -152,7 +114,7 @@ export function* validateGrid(
         count >= 0 &&
         count <= CELL_WIDTH * CELL_WIDTH &&
         isTypedArray(runs, 'Float64Array') &&
-        isAttachedArrayBuffer(runs.buffer) &&
+        isAttachedArrayBuffer(typedArrayBuffer(runs)) &&
         runs.length % RUN_STRIDE === 0 &&
         runs.length <= count * RUN_STRIDE,
       'Invalid summary runs',
@@ -195,6 +157,8 @@ export function* validateGrid(
           Number.isSafeInteger(h) &&
           w > 0 &&
           h > 0 &&
+          w <= width &&
+          h <= depth &&
           start + (copies - 1) * step + w < width &&
           v + h < depth,
         'Invalid summary run',

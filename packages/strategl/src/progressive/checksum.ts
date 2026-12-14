@@ -1,0 +1,53 @@
+/** Detect accidental changes between the planned slots and the decoded runs.
+ * Mix both words of each safe integer, since a local offset can exceed 32 bits.
+ * Only the set of members is fixed within a cell, so sort a cell-sized scratch
+ * list independently of the physical order of its occupied slots. */
+export function coverageChecksum(
+  members: Uint32Array,
+  width: number,
+  depth: number,
+  extent: number,
+) {
+  let hash = 0x811c9dc5;
+  function add(value: number): void {
+    hash = Math.imul(hash ^ value, 0x01000193);
+    hash = Math.imul(hash ^ Math.floor(value / 2 ** 32), 0x01000193);
+  }
+  add(width);
+  add(depth);
+  add(extent);
+  const ranks: number[] = [];
+  return {
+    slot(u: number, v: number, spanU: number, spanV: number): void {
+      add(u);
+      add(v);
+      add(spanU);
+      add(spanV);
+    },
+    cell(start: number, count: number, peakOffset: number): void {
+      add(count);
+      add(peakOffset + 1);
+      ranks.length = count;
+      for (let i = 0; i < count; i++) {
+        ranks[i] = members[start + i]!;
+      }
+      if (count <= 24) {
+        for (let i = 1; i < count; i++) {
+          const v = ranks[i]!;
+          let j = i - 1;
+          while (j >= 0 && ranks[j]! > v) {
+            ranks[j + 1] = ranks[j]!;
+            j--;
+          }
+          ranks[j + 1] = v;
+        }
+      } else {
+        ranks.sort((a, b) => a - b);
+      }
+      for (let i = 0; i < count; i++) {
+        add(ranks[i]!);
+      }
+    },
+    value: (): number => hash >>> 0,
+  };
+}

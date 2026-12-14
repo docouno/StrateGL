@@ -1,4 +1,3 @@
-import { afterRead, type ReadSignal } from '../guards.js';
 import type { PathSpanColumns, SectionColumns } from '../layout/columns.js';
 import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
@@ -120,14 +119,14 @@ export function* rootFrames(
   }
 }
 
-function groundRects(origin: Point, chunk: Chunk, fragment: PackedFragment, signal?: ReadSignal) {
-  const minU = afterRead(fragment.u, signal);
-  const minV = afterRead(fragment.v, signal);
-  const maxU = minU + afterRead(fragment.spanU, signal);
-  const maxV = minV + afterRead(fragment.spanV, signal);
-  const anchor = afterRead(chunk.origin, signal);
-  const endU = boundary(afterRead(origin.u, signal), afterRead(chunk.cellU, signal) + 1);
-  const endV = boundary(afterRead(origin.v, signal), afterRead(chunk.cellV, signal) + 1);
+function groundRects(origin: Point, chunk: Chunk, fragment: PackedFragment) {
+  const minU = fragment.u;
+  const minV = fragment.v;
+  const maxU = minU + fragment.spanU;
+  const maxV = minV + fragment.spanV;
+  const anchor = chunk.origin;
+  const endU = boundary(origin.u, chunk.cellU + 1);
+  const endV = boundary(origin.v, chunk.cellV + 1);
   const clip = {
     minU: Math.max(minU, anchor[0]!),
     minV: Math.max(minV, anchor[1]!),
@@ -146,9 +145,8 @@ export function appendFragmentPerimeter(
   origin: Point,
   chunk: Chunk,
   fragment: PackedFragment,
-  signal: ReadSignal,
 ): void {
-  const { rect, clip, anchor } = groundRects(origin, chunk, fragment, signal);
+  const { rect, clip, anchor } = groundRects(origin, chunk, fragment);
   appendPerimeter(out, anchor, rect, clip);
 }
 
@@ -273,12 +271,18 @@ export function* groundRanges(
   }
 }
 
-type GroundSource =
+export type GroundSource =
   | { snapshot: SceneSnapshot; chunk: Chunk; rows?: readonly number[] | undefined }
   | { root: PackedFragment; chunk: GroundFrame };
 
+export interface GroundBuilder {
+  (source: GroundSource, includeGuides?: boolean): RenderChunk;
+  guides(source: GroundSource): RenderChunk | null;
+  readonly hasHairline: boolean;
+}
+
 /** Shared Pass 1 geometry for both projections and all object detail levels. */
-export function createGroundBuilder(world: CompiledWorldPack) {
+export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
   // Compare just the last batch of the same kind and length. A different shape
   // replaces the candidate; the descriptors already registered stay immutable.
   const fields = new Map<number, GroundBatch>();
@@ -286,7 +290,23 @@ export function createGroundBuilder(world: CompiledWorldPack) {
   const style = world.fieldStyle({ mode: 'isometric', cellPitchCss: largestPitch });
   const hairline =
     style.hairline ?? world.fieldStyle({ mode: 'plan', cellPitchCss: largestPitch }).hairline;
-  return (source: GroundSource): RenderChunk => {
+  const appendStroke = (
+    polylines: PolylineBatch[],
+    rows: number[],
+    color: 'hairline' | 'outline' | 'contact',
+    width: number,
+  ): void => {
+    if (rows.length) {
+      const key = color + ':' + rows.length;
+      let batch = strokes.get(key);
+      if (!batch || batch.width !== width || !sameRows(batch.segments, rows)) {
+        batch = { segments: new Float64Array(rows), color, width, widthUnit: 'css' };
+        strokes.set(key, batch);
+      }
+      polylines.push(batch);
+    }
+  };
+  const prepareGround = (source: GroundSource, includeGuides = true): RenderChunk => {
     const { chunk } = source;
     const originU = chunk.origin[0]!;
     const originV = chunk.origin[1]!;
@@ -314,7 +334,7 @@ export function createGroundBuilder(world: CompiledWorldPack) {
       }
       const { rect, clip } = geometry;
       appendPerimeter(perimeter, chunk.origin, rect, clip);
-      if (hairline) {
+      if (includeGuides && hairline) {
         appendGuides(guides, chunk.origin, rect, clip);
       }
     }
@@ -325,27 +345,12 @@ export function createGroundBuilder(world: CompiledWorldPack) {
       appendPaths(edges, chunk.origin, source.chunk.edges, source.snapshot.edgeSpans);
     }
     const polylines: PolylineBatch[] = [];
-    const append = (
-      rows: number[],
-      color: 'hairline' | 'outline' | 'contact',
-      width: number,
-    ): void => {
-      if (rows.length) {
-        const key = color + ':' + rows.length;
-        let batch = strokes.get(key);
-        if (!batch || batch.width !== width || !sameRows(batch.segments, rows)) {
-          batch = { segments: new Float64Array(rows), color, width, widthUnit: 'css' };
-          strokes.set(key, batch);
-        }
-        polylines.push(batch);
-      }
-    };
-    if (hairline) {
-      append(guides, 'hairline', hairline.widthCss);
+    if (includeGuides && hairline) {
+      appendStroke(polylines, guides, 'hairline', hairline.widthCss);
     }
-    append(perimeter, 'outline', style.outline.widthCss);
-    append(corridors, 'outline', style.outline.widthCss);
-    append(edges, 'contact', style.contact.widthCss);
+    appendStroke(polylines, perimeter, 'outline', style.outline.widthCss);
+    appendStroke(polylines, corridors, 'outline', style.outline.widthCss);
+    appendStroke(polylines, edges, 'contact', style.contact.widthCss);
     let field = fields.get(rectangles.length);
     if (rectangles.length && (!field || !sameRows(field.rectangles, rectangles))) {
       field = { rectangles, color: 'field' };
@@ -359,6 +364,40 @@ export function createGroundBuilder(world: CompiledWorldPack) {
       polylines,
     };
   };
+  /** Build only the hairline guide chunk for a ground tile (used lazily when zoomed in). */
+  prepareGround.guides = (source: GroundSource): RenderChunk | null => {
+    if (!hairline) {
+      return null;
+    }
+    const { chunk } = source;
+    const count =
+      'root' in source ? 1 : (source.rows?.length ?? source.chunk.ground.fragmentIndex.length);
+    const guides: number[] = [];
+    for (let j = 0; j < count; j++) {
+      const geometry =
+        'root' in source
+          ? { rect: source.root.bounds, clip: chunk.bounds }
+          : groundRects(
+              source.snapshot.origin,
+              source.chunk,
+              source.snapshot.fragments[source.chunk.ground.fragmentIndex[source.rows?.[j] ?? j]!]!,
+            );
+      appendGuides(guides, chunk.origin, geometry.rect, geometry.clip);
+    }
+    if (!guides.length) {
+      return null;
+    }
+    const polylines: PolylineBatch[] = [];
+    appendStroke(polylines, guides, 'hairline', hairline.widthCss);
+    return {
+      originU: chunk.origin[0]!,
+      originV: chunk.origin[1]!,
+      geometryRevision: chunk.geometryRevision,
+      polylines,
+    };
+  };
+  prepareGround.hasHairline = !!hairline;
+  return prepareGround;
 }
 
 /** A page's local geometry is independent of the chunk origin, entity IDs and attributes. */

@@ -1,22 +1,41 @@
-import { check, isAttachedArrayBuffer, isPlainObject, isTypedArrayWithLength } from '../guards.js';
+import {
+  check,
+  isAttachedArrayBuffer,
+  isPlainObject,
+  isTypedArray,
+  isTypedArrayWithLength,
+  typedArrayBuffer,
+} from '../guards.js';
+import { readObjectColumns, collectTableBuffers } from '../layout/columns.js';
 import { cellAt } from '../layout/grid.js';
 import type { Attributes, LayoutGraph, LayoutOptions, Port } from '../layout/model.js';
 import { validateOverviewIndexSteps } from '../layout/overview-index.js';
 import { SLOT_PITCH } from '../layout/shelves.js';
-import type {
-  PackedFragment,
-  PackedLandmark,
-  PackedNode,
-  SceneSnapshot,
+import {
+  SNAPSHOT_VERSION,
+  type PackedFragment,
+  type PackedLandmark,
+  type PackedNode,
+  type SceneSnapshot,
 } from '../layout/snapshot.js';
-import { validateSpatialIndex } from '../layout/spatial-index.js';
+import {
+  decodeSpatialIndex,
+  ensureChunkTreeValid,
+  ensureFragmentTreeValid,
+  validateSpatialIndex,
+} from '../layout/spatial-index.js';
 import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
-import { checkGridBox } from '../layout/summary-grid.js';
+import { checkGridBox, RUN_STRIDE } from '../layout/summary-grid.js';
 import { SUMMARY_TILE_CAPACITY, SUMMARY_TILE_SIZE } from '../layout/summary-tree.js';
 import { checkPort, ReadBudget } from '../layout/validation.js';
-import { validateSnapshotSteps, type ValidatedTargetData } from '../layout/validate-snapshot.js';
+import {
+  hasValidOrigin,
+  readValidBounds,
+  validateSnapshotSteps,
+  type ValidatedTargetData,
+} from '../layout/validate-snapshot.js';
 import { Prisms } from '../world/prisms.js';
-import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './delivery.js';
+import type { CompleteDelivery, GraphDelivery, OverviewDelivery } from './produce.js';
 import { measureHeights, objectAt, type Heights, type HeightSource } from './heights.js';
 import { validateGrid } from './validate-grid.js';
 
@@ -518,12 +537,13 @@ function* validateHierarchy(
   check(
     model.root === 0 &&
       Array.isArray(model.regions) &&
+      regions.length > 0 &&
       regions.length <= 2 * (fragments.length + n) &&
       regions[0]!.end === regions.length &&
       isTypedArrayWithLength(regionByRank, 'Int32Array', n) &&
-      isAttachedArrayBuffer(regionByRank.buffer) &&
+      isAttachedArrayBuffer(typedArrayBuffer(regionByRank)) &&
       isTypedArrayWithLength(regionByFragment, 'Int32Array', fragments.length) &&
-      isAttachedArrayBuffer(regionByFragment.buffer),
+      isAttachedArrayBuffer(typedArrayBuffer(regionByFragment)),
     'Invalid graph hierarchy',
   );
   const root = fragments[0]!;
@@ -546,6 +566,9 @@ function* validateHierarchy(
       Number.isSafeInteger(fragmentIndex) &&
         fragment === fragments[fragmentIndex] &&
         region.id === fragment.logicalContainerId &&
+        (i === 0
+          ? region.parent === -1
+          : Number.isSafeInteger(region.parent) && region.parent >= 0 && region.parent < i) &&
         (primary
           ? regionByFragment[fragmentIndex] === i &&
             bounds === fragment.bounds &&
@@ -576,6 +599,11 @@ function* validateHierarchy(
       count = 0,
       extent = 0,
       winner = -1;
+    let tightMinU = Infinity,
+      tightMinV = Infinity,
+      tightMaxU = -Infinity,
+      tightMaxV = -Infinity,
+      tightMaxHeightZ = 0;
     function promote(rank: number): void {
       if (
         winner < 0 ||
@@ -603,6 +631,11 @@ function* validateHierarchy(
           bounds.maxHeightZ >= child.bounds.maxHeightZ,
         'Invalid summary subtree',
       );
+      tightMinU = Math.min(tightMinU, child.bounds.minU);
+      tightMinV = Math.min(tightMinV, child.bounds.minV);
+      tightMaxU = Math.max(tightMaxU, child.bounds.maxU);
+      tightMaxV = Math.max(tightMaxV, child.bounds.maxV);
+      tightMaxHeightZ = Math.max(tightMaxHeightZ, child.bounds.maxHeightZ);
       primaryCounts[i]! += ground ? 1 : primaryCounts[childIndex]!;
       next = child.end;
       count += child.count;
@@ -671,14 +704,34 @@ function* validateHierarchy(
           chunk.bounds.maxHeightZ >= heightEnvelope,
         'Invalid graph placement',
       );
+      tightMinU = Math.min(tightMinU, u);
+      tightMinV = Math.min(tightMinV, v);
+      tightMaxU = Math.max(tightMaxU, u + columns.spanU[row]);
+      tightMaxV = Math.max(tightMaxV, v + columns.spanV[row]);
+      let rowMaxZ = columns.heightEnvelope[row];
       for (const port of record.ports) {
         if (budget.spent()) {
           yield;
         }
         check(port.z <= bounds.maxHeightZ, 'Invalid graph port bound');
+        if (port.z > rowMaxZ) {
+          rowMaxZ = port.z;
+        }
       }
+      tightMaxHeightZ = Math.max(tightMaxHeightZ, rowMaxZ);
       ranks.set(location(u, v), rank);
       promote(rank);
+    }
+    if (!primary) {
+      check(
+        bounds.minU === tightMinU &&
+          bounds.minV === tightMinV &&
+          bounds.minZ === 0 &&
+          bounds.maxU === tightMaxU &&
+          bounds.maxV === tightMaxV &&
+          bounds.maxHeightZ === tightMaxHeightZ,
+        'Invalid summary bounds',
+      );
     }
     check(
       next === region.end &&
@@ -791,10 +844,395 @@ export function* validateDelivery(
   }
   check(snapshot.origin.u === origin.u && snapshot.origin.v === origin.v, 'Invalid graph origin');
   yield* matchSource(snapshot, input, order, budget);
-  const { structure, targets } = yield* validateSnapshotSteps(snapshot, 'targets');
+  const { structure, targets } = yield* validateSnapshotSteps(snapshot, true);
   yield* checkGraphChunks(snapshot, budget);
   yield* validateSpatialIndex(index, structure);
   yield* validateHierarchy(delivery, input, heights, targets!, budget, overview);
   yield* validateOverviewIndexSteps(overviewIndex, model.regions, 0);
+  return targets!;
+}
+
+export interface DeliveryHeightsMeta {
+  readonly count: number;
+  readonly peakRank: number;
+  readonly peakHeight: number;
+  readonly maximum: number;
+}
+
+/**
+ * Build ValidatedTargetData in a single O(chunks + N) pass over a trusted or structurally
+ * checked progressive SceneSnapshot, verifying attached buffers and entity/fragment bounds.
+ */
+export function* buildTargetDataFromSnapshot(
+  snapshot: SceneSnapshot,
+  verifyStructure: boolean,
+): Generator<void, ValidatedTargetData> {
+  const { containers, fragments, nodes, landmarks, chunks } = snapshot;
+  const containerCount = containers.length;
+  const nodeCount = nodes.length;
+  const landmarkCount = landmarks.length;
+  const totalEntities = nodeCount + landmarkCount;
+  const chunkCount = chunks.length;
+
+  const slots = new Map<string, number>();
+  for (let i = 0; i < containerCount; i++) {
+    if (i && !(i % 4096)) {
+      yield;
+    }
+    slots.set(containers[i]!.id, i);
+  }
+  for (let i = 0; i < nodeCount; i++) {
+    if (i && !(i % 4096)) {
+      yield;
+    }
+    slots.set(nodes[i]!.id, containerCount + i);
+  }
+  for (let i = 0; i < landmarkCount; i++) {
+    if (i && !(i % 4096)) {
+      yield;
+    }
+    slots.set(landmarks[i]!.id, containerCount + nodeCount + i);
+  }
+
+  const primaryFragments = new Uint32Array(containerCount);
+  for (let fi = 0; fi < fragments.length; fi++) {
+    if (fi && !(fi % 4096)) {
+      yield;
+    }
+    const slot = slots.get(fragments[fi]!.logicalContainerId);
+    check(slot !== undefined && slot < containerCount, 'Invalid graph fragment owner');
+    primaryFragments[slot] = fi;
+  }
+
+  const entityChunks = new Uint32Array(totalEntities);
+  const entityRows = new Uint32Array(totalEntities);
+  const chunkNodeCounts = new Uint32Array(chunkCount);
+  const chunkLandmarkCounts = new Uint32Array(chunkCount);
+  const chunkOriginBuffers = new Array<ArrayBuffer>(chunkCount);
+  const chunkNodeBuffers = new Array<ArrayBuffer | null>(chunkCount);
+  const chunkLandmarkBuffers = new Array<ArrayBuffer | null>(chunkCount);
+  const fragmentEntityCounts = new Uint32Array(containerCount);
+  const fragmentMinChunk = new Uint32Array(containerCount);
+  const fragmentMaxChunk = new Uint32Array(containerCount);
+  const seen = verifyStructure ? new Uint8Array(totalEntities) : undefined;
+  const seenBuffers = verifyStructure ? new Set<ArrayBuffer>() : undefined;
+  const boundsScratch = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+  let prevCellU = -Infinity;
+  let prevCellV = -Infinity;
+  let visitedEntities = 0;
+
+  for (let ci = 0; ci < chunkCount; ci++) {
+    if (ci && !(ci % 64)) {
+      yield;
+    }
+    const chunk = chunks[ci]!;
+    if (verifyStructure) {
+      check(
+        isPlainObject(chunk) &&
+          chunk.geometryRevision === 0 &&
+          chunk.attributeRevision === 0 &&
+          Number.isSafeInteger(chunk.cellU) &&
+          Number.isSafeInteger(chunk.cellV) &&
+          (chunk.cellU > prevCellU || (chunk.cellU === prevCellU && chunk.cellV > prevCellV)) &&
+          hasValidOrigin(chunk.origin),
+        'Invalid graph chunk',
+      );
+      prevCellU = chunk.cellU;
+      prevCellV = chunk.cellV;
+      readValidBounds(chunk.bounds, boundsScratch, 'Invalid graph chunk bounds');
+      collectTableBuffers(chunk.ground, 'ground', seenBuffers!);
+      collectTableBuffers(chunk.corridors, 'section', seenBuffers!);
+      collectTableBuffers(chunk.edges, 'section', seenBuffers!);
+      check(chunk.ground.fragmentIndex[0] === 0, 'Invalid graph chunk');
+    }
+    chunkOriginBuffers[ci] = typedArrayBuffer(chunk.origin);
+
+    const nc = chunk.nodes.entityIndex.length;
+    const lc = chunk.landmarks.entityIndex.length;
+    chunkNodeCounts[ci] = nc;
+    chunkLandmarkCounts[ci] = lc;
+
+    if (verifyStructure) {
+      const nb = readObjectColumns(chunk.nodes, nc);
+      const lb = readObjectColumns(chunk.landmarks, lc);
+      check(nb !== false && lb !== false, 'Invalid or detached graph chunk columns');
+      chunkNodeBuffers[ci] = nc > 0 ? nb : null;
+      chunkLandmarkBuffers[ci] = lc > 0 ? lb : null;
+    } else {
+      chunkNodeBuffers[ci] = nc > 0 ? typedArrayBuffer(chunk.nodes.entityIndex) : null;
+      chunkLandmarkBuffers[ci] = lc > 0 ? typedArrayBuffer(chunk.landmarks.entityIndex) : null;
+    }
+
+    if (nc > 0) {
+      const entities = chunk.nodes.entityIndex;
+      const frags = chunk.nodes.fragmentIndex;
+      let prevEntity = -1;
+      for (let row = 0; row < nc; row++) {
+        const entity = entities[row]!;
+        const fi = frags[row]!;
+        if (verifyStructure) {
+          check(
+            entity > prevEntity && entity < nodeCount && fi < containerCount && !seen![entity],
+            'Invalid graph node row',
+          );
+          seen![entity] = 1;
+          prevEntity = entity;
+        }
+        entityChunks[entity] = ci;
+        entityRows[entity] = row;
+        const prev = fragmentEntityCounts[fi]!;
+        if (prev === 0) {
+          fragmentMinChunk[fi] = ci;
+        }
+        fragmentEntityCounts[fi] = prev + 1;
+        fragmentMaxChunk[fi] = ci;
+      }
+      visitedEntities += nc;
+    }
+
+    if (lc > 0) {
+      const entities = chunk.landmarks.entityIndex;
+      const frags = chunk.landmarks.fragmentIndex;
+      let prevEntity = -1;
+      for (let row = 0; row < lc; row++) {
+        const entity = entities[row]!;
+        const fi = frags[row]!;
+        const rank = nodeCount + entity;
+        if (verifyStructure) {
+          check(
+            entity > prevEntity && entity < landmarkCount && fi < containerCount && !seen![rank],
+            'Invalid graph landmark row',
+          );
+          seen![rank] = 1;
+          prevEntity = entity;
+        }
+        entityChunks[rank] = ci;
+        entityRows[rank] = row;
+        const prev = fragmentEntityCounts[fi]!;
+        if (prev === 0) {
+          fragmentMinChunk[fi] = ci;
+        }
+        fragmentEntityCounts[fi] = prev + 1;
+        fragmentMaxChunk[fi] = ci;
+      }
+      visitedEntities += lc;
+    }
+  }
+
+  check(visitedEntities === totalEntities, 'Incomplete graph snapshot entities');
+  return {
+    slots,
+    containerCount,
+    nodeCount,
+    primaryFragments,
+    entityChunks,
+    entityRows,
+    chunkNodeCounts,
+    chunkLandmarkCounts,
+    chunkOriginBuffers,
+    chunkNodeBuffers,
+    chunkLandmarkBuffers,
+    fragmentEntityCounts,
+    fragmentMinChunk,
+    fragmentMaxChunk,
+  };
+}
+
+/**
+ * Fast structural, buffer, index, and root verification for Worker deliveries.
+ * Reuses main-thread height metadata and validates index invariants without replaying
+ * O(N) per-slot bitmasks on the critical opening path.
+ */
+export function* verifyWorkerDelivery(
+  delivery: GraphDelivery,
+  input: LayoutGraph,
+  layout: LayoutOptions,
+  meta: DeliveryHeightsMeta,
+  overview?: OverviewDelivery,
+): Generator<void, ValidatedTargetData | undefined> {
+  check(delivery.phase === 'overview' || delivery.phase === 'complete', 'Invalid graph phase');
+  const origin = layout.origin ?? { u: 0, v: 0 };
+  const root = delivery.phase === 'overview' ? delivery.root : delivery.model.regions[0];
+  check(isPlainObject(root) && isPlainObject(root.fragment), 'Invalid graph root');
+  const rootFragment = root.fragment;
+  check(
+    root.kind === 'primary' &&
+      root.parent === -1 &&
+      root.level === 0 &&
+      root.tileU === 0 &&
+      root.tileV === 0 &&
+      root.fragmentIndex === 0 &&
+      rootFragment.u === origin.u &&
+      rootFragment.v === origin.v &&
+      Number.isSafeInteger(rootFragment.spanU) &&
+      Number.isSafeInteger(rootFragment.spanV) &&
+      rootFragment.spanU >= 3 &&
+      rootFragment.spanV >= 3 &&
+      root.bounds === rootFragment.bounds &&
+      root.bounds.minU === rootFragment.u &&
+      root.bounds.minV === rootFragment.v &&
+      root.bounds.maxU === rootFragment.u + rootFragment.spanU &&
+      root.bounds.maxV === rootFragment.v + rootFragment.spanV &&
+      root.bounds.minZ === 0 &&
+      root.bounds.maxHeightZ === meta.maximum &&
+      root.count === meta.count &&
+      (root.peak?.rank ?? -1) === meta.peakRank,
+    'Invalid graph root',
+  );
+
+  if (delivery.phase === 'overview') {
+    const { members, peak: record } = delivery;
+    check(
+      root.end === 1 &&
+        Array.isArray(root.rows) &&
+        root.rows.length === 0 &&
+        Array.isArray(root.children) &&
+        root.children.length === 0 &&
+        isTypedArrayWithLength(members, 'Uint32Array', meta.count) &&
+        isAttachedArrayBuffer(typedArrayBuffer(members)),
+      'Invalid overview members',
+    );
+    if (root.peak) {
+      check(
+        record !== null &&
+          root.peak.address === null &&
+          root.peak.id === record.id &&
+          root.peak.height === meta.peakHeight,
+        'Invalid overview peak',
+      );
+    } else {
+      check(record === null, 'Unexpected promoted object');
+    }
+    const cells = root.cells;
+    check(Array.isArray(root.cells), 'Invalid summary grid');
+    let cellCountSum = 0;
+    let peakCells = 0;
+    for (let i = 0; i < cells.length; i++) {
+      if (i && !(i % 2048)) {
+        yield;
+      }
+      const cell = cells[i]!;
+      check(
+        cell.u >= 0 &&
+          cell.v >= 0 &&
+          cell.spanU > 0 &&
+          cell.spanV > 0 &&
+          cell.count >= 0 &&
+          isTypedArray(cell.runs, 'Float64Array') &&
+          isAttachedArrayBuffer(typedArrayBuffer(cell.runs)) &&
+          cell.runs.length % RUN_STRIDE === 0,
+        'Invalid summary grid cell',
+      );
+      cellCountSum += cell.count;
+      if (cell.peakOffset >= 0) {
+        peakCells++;
+      }
+    }
+    check(
+      cellCountSum === meta.count && peakCells === (meta.count > 0 ? 1 : 0),
+      'Invalid summary totals',
+    );
+    yield* validateOverviewIndexSteps(delivery.overviewIndex, [root], 0);
+    return undefined;
+  }
+
+  const { snapshot, model, index, overviewIndex } = delivery;
+  check(
+    snapshot.schemaVersion === SNAPSHOT_VERSION &&
+      snapshot.geometryRevision === 0 &&
+      snapshot.origin.u === origin.u &&
+      snapshot.origin.v === origin.v &&
+      snapshot.corridorIds.length === 0 &&
+      snapshot.edgeSpans.startU.length === 0 &&
+      snapshot.containers.length === input.containers.length &&
+      snapshot.fragments.length === input.containers.length &&
+      snapshot.nodes.length === input.nodes.length &&
+      snapshot.landmarks.length === input.landmarks.length,
+    'Invalid graph snapshot',
+  );
+  if (overview) {
+    check(
+      overview.root.fragment.spanU === root.fragment.spanU &&
+        overview.root.fragment.spanV === root.fragment.spanV &&
+        overview.root.extent === root.extent &&
+        overview.root.peak?.u === root.peak?.u &&
+        overview.root.peak?.v === root.peak?.v &&
+        overview.root.cells.length === root.cells.length,
+      'Graph root changed',
+    );
+  }
+  const { regions, regionByFragment, regionByRank } = model;
+  const fragCount = snapshot.fragments.length;
+  check(
+    model.root === 0 &&
+      Array.isArray(model.regions) &&
+      regions.length > 0 &&
+      regions[0]!.end === regions.length &&
+      isTypedArrayWithLength(regionByFragment, 'Int32Array', fragCount) &&
+      isAttachedArrayBuffer(typedArrayBuffer(regionByFragment)) &&
+      isTypedArrayWithLength(regionByRank, 'Int32Array', meta.count) &&
+      isAttachedArrayBuffer(typedArrayBuffer(regionByRank)),
+    'Invalid graph hierarchy',
+  );
+  const targets = yield* buildTargetDataFromSnapshot(snapshot, true);
+  const decodedIndex = decodeSpatialIndex(index);
+  check(
+    decodedIndex.geometryRevision === 0 &&
+      decodedIndex.chunkCount === snapshot.chunks.length &&
+      decodedIndex.fragmentCount === fragCount &&
+      decodedIndex.entityCount === meta.count &&
+      decodedIndex.nodeCount === input.nodes.length,
+    'Invalid spatial index',
+  );
+  ensureChunkTreeValid(decodedIndex);
+  ensureFragmentTreeValid(decodedIndex);
+
+  const regionBounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+  for (let i = 0; i < regions.length; i++) {
+    if (i && !(i % 1024)) {
+      yield;
+    }
+    const region = regions[i]!;
+    check(
+      (i === 0
+        ? region.parent === -1
+        : Number.isSafeInteger(region.parent) && region.parent >= 0 && region.parent < i) &&
+        Number.isSafeInteger(region.end) &&
+        region.end > i &&
+        region.end <= regions.length &&
+        region.fragment === snapshot.fragments[region.fragmentIndex] &&
+        (region.kind !== 'primary' || regionByFragment[region.fragmentIndex] === i),
+      'Invalid summary hierarchy',
+    );
+    readValidBounds(region.bounds, regionBounds, 'Invalid summary bounds');
+    if (region.peak) {
+      const addr = region.peak.address;
+      check(
+        addr !== null &&
+          addr.chunk === targets.entityChunks[region.peak.rank] &&
+          addr.row === targets.entityRows[region.peak.rank],
+        'Invalid graph peak address',
+      );
+    }
+  }
+  yield* validateOverviewIndexSteps(overviewIndex, regions, 0);
+  return targets;
+}
+
+/** Verify structural, buffer, and index integrity of a SHA-256-authenticated cached complete delivery. */
+export function* verifyCachedDelivery(
+  delivery: CompleteDelivery,
+  input: LayoutGraph,
+  layout: LayoutOptions,
+): Generator<void, ValidatedTargetData> {
+  const root = delivery.model.regions[0];
+  check(isPlainObject(root) && isPlainObject(root.fragment), 'Invalid graph root');
+  const count = input.nodes.length + input.landmarks.length;
+  const targets = yield* verifyWorkerDelivery(delivery, input, layout, {
+    count,
+    peakRank: root.peak?.rank ?? -1,
+    peakHeight: root.peak?.height ?? 0,
+    maximum: root.bounds.maxHeightZ,
+  });
   return targets!;
 }

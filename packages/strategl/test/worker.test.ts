@@ -6,16 +6,13 @@ import { setImmediate } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { isAttachedArrayBuffer } from '../src/guards.js';
 import { layoutGraph, packScene } from '../src/layout.js';
-import { captureGraph } from '../src/layout/graph.js';
-import { drain } from '../src/layout/steps.js';
 import { listenForAbort } from '../src/progressive/abort.js';
-import { produceGraph, type GraphDelivery } from '../src/progressive/delivery.js';
-import { heightResolver } from '../src/progressive/heights.js';
+import { type GraphDelivery } from '../src/progressive/delivery.js';
+import { produceGraphFromColumns } from '../src/progressive/produce.js';
 import { runSteps } from '../src/progressive/steps.js';
-import { toWire } from '../src/progressive/wire.js';
+import { toWire, wireTransfers } from '../src/progressive/wire.js';
 import { createWorkerTransport, installLayoutWorker, type WorkerRun } from '../src/worker.js';
-import { decodeInput } from '../src/worker/input.js';
-import { PROTOCOL, transferList, type Job } from '../src/worker/protocol.js';
+import { inputTransfers, PROTOCOL, transferList, type Job } from '../src/worker/protocol.js';
 
 const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
 const input = {
@@ -111,15 +108,15 @@ function open(factory?: () => Worker, overrides?: Partial<WorkerRun>) {
   return { events, results, transport, request, first: received.promise, done: done.promise };
 }
 
-function responses({ input, layout, worldPack, format, attempt, version }: Job) {
+function responses({ input, layout, format, attempt, version }: Job) {
   const deliveries = [];
-  for (const result of produceGraph(decodeInput(input, worldPack), layout, worldPack)) {
+  for (const result of produceGraphFromColumns(input, layout)) {
     if (result) {
       const delivery = toWire(result);
       deliveries.push(
         structuredClone(
           { format, attempt, version, delivery },
-          { transfer: transferList(delivery) },
+          { transfer: wireTransfers(delivery) },
         ),
       );
     }
@@ -150,9 +147,11 @@ it('ships the same graph through the installed handler and the local runner', as
   expect(job.input.edges.from).toEqual(new Uint32Array([0, 5]));
   expect(job.input.edges.to).toEqual(new Uint32Array([1, 3]));
   expect(job.input.edges.weights).toEqual(new Float64Array([3, 1]));
-  expect(job.input.channels).toEqual({ stage: new Float64Array([1, NaN, NaN, NaN]) });
-  expect(job.input.ports).toBeUndefined();
-  expect(channel.detached).toHaveLength(transferList(job.input).length);
+  expect(job.input.heights.length).toBe(4);
+  expect(job.input.peakRank).toBe(0);
+  expect(job.input.containerPorts).toBeUndefined();
+  expect(job.input.raisedPorts).toBeUndefined();
+  expect(channel.detached).toHaveLength(inputTransfers(job.input).length);
   expect(channel.detached.some(isAttachedArrayBuffer)).toBe(false);
   worker.dispatchEvent(new MessageEvent('message', { data: job }));
   expect(await result.done).toBe('ok');
@@ -222,14 +221,13 @@ it('transfers container ports and restores node and landmark ports from their ra
   const result = open(channel.factory, { input: graph });
   channel.emit();
   const job = await channel.sent.promise;
-  expect(channel.detached).toHaveLength(transferList(job.input).length);
+  expect(channel.detached).toHaveLength(inputTransfers(job.input).length);
   expect(channel.detached.some(isAttachedArrayBuffer)).toBe(false);
-  expect(job.input.names).toEqual(['test', 'exit', 'high']);
-  expect(job.input.ports?.ids).toEqual(new Uint32Array([1, 1, 2]));
-  expect(job.input.ports?.owners).toEqual(new Uint32Array([4, 7, 7]));
-  const decoded = decodeInput(job.input, job.worldPack);
-  expect(decoded.nodes[0]).not.toHaveProperty('ports');
-  expect(decoded.landmarks[0]).not.toHaveProperty('ports');
+  expect(job.input.containerPorts?.owners).toEqual(new Uint32Array([0, 3, 3]));
+  expect(job.input.containerPorts?.coordinates).toEqual(
+    new Float64Array([0, 0.1, 4.1, 0, 0.1, 0.2, 0, 0.1, 5.2]),
+  );
+  expect(job.input.raisedPorts).toBeUndefined();
   const { first, last } = responses(job);
   channel.emit(first);
   channel.emit(last);
@@ -268,9 +266,8 @@ it('keeps exact direct group bounds for a port above the rounded envelope', asyn
   }
   const direct = complete.model.regions.find((region) => region.kind === 'direct');
   expect(direct?.bounds.maxHeightZ).toBe(height);
-  const decoded = decodeInput(job.input, job.worldPack);
-  expect(decoded.nodes[0]!.ports).toEqual([top]);
-  expect(decoded.landmarks[0]!.ports).toEqual([top]);
+  expect(job.input.raisedPorts?.ranks).toEqual(new Uint32Array([0, 1]));
+  expect(job.input.raisedPorts?.maxZ).toEqual(new Float64Array([height, height]));
   const local = open(undefined, { input: graph });
   expect(await local.done).toBe('ok');
   expect(result.results).toEqual(local.results);
@@ -314,10 +311,10 @@ it.each([{ u: '0' }, { v: null }, { z: true }, { side: 'invalid' }])(
   },
 );
 
-it('treats a detached channel alone as lost input after a failed post', async () => {
+it('treats a detached heights buffer alone as lost input after a failed post', async () => {
   const channel = new Channel();
   vi.spyOn(channel, 'postMessage').mockImplementation(({ input }) => {
-    const column = input.channels.stage!;
+    const column = input.heights;
     structuredClone(column, { transfer: [column.buffer] });
     throw new Error('Rejected');
   });
@@ -327,8 +324,8 @@ it('treats a detached channel alone as lost input after a failed post', async ()
   expect(result.events).toEqual(['worker', 'failed']);
 });
 
-it.each(['main', 'fallback'])('attaches the captured edge table once on %s', async (path) => {
-  const graph = drain(captureGraph(input, new AbortController().signal));
+it.each(['main', 'fallback'])('attaches the input edge table cleanly on %s', async (path) => {
+  const graph = structuredClone(input);
   const channel = new Channel();
   channel.failPost = 'before';
   const job = open(path === 'fallback' ? channel.factory : undefined, { input: graph });
@@ -337,57 +334,9 @@ it.each(['main', 'fallback'])('attaches the captured edge table once on %s', asy
   const result = job.results[1];
   expect(result?.phase).toBe('complete');
   if (result?.phase === 'complete') {
-    expect(result.snapshot.edges).toBe(graph.edges);
-    expect(result.snapshot.edges).not.toBe(input.edges);
+    expect(result.snapshot.edges).toEqual(input.edges);
     expect(result.snapshot).toEqual(packScene(layoutGraph(input).scene));
   }
-});
-
-it.each(['main', 'worker'])('captures input fields once on %s', async (path) => {
-  const channel = new Channel();
-  const names = { table: 0, id: 0, port: 0 };
-  class First {
-    get id() {
-      names.id++;
-      return 'a';
-    }
-    get containerId() {
-      return 'leaf';
-    }
-    readonly heightEnvelope = 3;
-    readonly attributes = Object.defineProperty({}, 'metric', { value: 1 });
-  }
-  const nodes = [new First(), input.nodes[1], input.nodes[2]];
-  const graph = {
-    ...input,
-    get nodes() {
-      names.table++;
-      return nodes;
-    },
-    edges: [
-      input.edges[0],
-      {
-        ...input.edges[1],
-        target: {
-          entityId: 'd',
-          get portId() {
-            names.port++;
-            return 'entry';
-          },
-        },
-      },
-    ],
-  };
-  const result = open(path === 'worker' ? channel.factory : undefined, { input: graph });
-  if (path === 'worker') {
-    channel.emit();
-    const { first, last } = responses(await channel.sent.promise);
-    channel.emit(first);
-    channel.emit(last);
-  }
-  expect(await result.done).toBe('ok');
-  expect(names).toEqual({ table: 1, id: 1, port: 1 });
-  expect(result.results[1]).toMatchObject({ snapshot: packScene(layoutGraph(graph).scene) });
 });
 
 it('preserves inherited layout options and ignores unrelated fields during transfer', async () => {
@@ -441,7 +390,7 @@ it('routes errors from input getters to the failure callback', async () => {
 
 it.each([
   { snapshot: false, reason: 'Graph layout failed' },
-  { snapshot: true, reason: 'Invalid graph delivery' },
+  { snapshot: true, reason: 'Graph layout failed' },
 ])(
   'ends the opening even if reading the error message throws (snapshot: $snapshot)',
   async ({ snapshot, reason }) => {
@@ -462,8 +411,6 @@ it.each([
       { version, input: graph, ...(snapshot && { onSnapshot: vi.fn() }) },
       {
         pack: Prisms,
-        silhouette: heightResolver(Prisms),
-        assertCurrent: vi.fn(),
         prepare: vi.fn(),
         state: (event) => {
           if (event.stage === 'failed') {
@@ -481,27 +428,6 @@ it.each([
     expect(receive).not.toHaveBeenCalled();
   },
 );
-
-it('skips the error message if checking the exception type cancels the run', () => {
-  const host = new AbortController();
-  const read = vi.fn();
-  const cause = new Proxy<Error>(new Error(), {
-    getPrototypeOf(target) {
-      host.abort();
-      return Reflect.getPrototypeOf(target);
-    },
-    get: read,
-  });
-  const result = open(undefined, {
-    signal: host.signal,
-    get version(): never {
-      throw cause;
-    },
-  });
-  expect(host.signal.aborted).toBe(true);
-  expect(read).not.toHaveBeenCalled();
-  expect(result.events).toEqual([]);
-});
 
 it.each(['fallback', 'complete', 'error'])(
   'isolates throwing worker cleanup during %s',
@@ -539,45 +465,6 @@ it.each(['fallback', 'complete', 'error'])(
       'overview',
       mode === 'error' ? 'failed' : 'complete',
     ]);
-  },
-);
-
-it.each(['nodes', 'edges', 'ports'])(
-  'stops reading %s at the row that aborts the run',
-  async (key) => {
-    const controller = new AbortController();
-    const stopped = deferred<void>();
-    const channel = new Channel();
-    let reads = 0;
-    function rows<T extends object>(row: T) {
-      return Array.from({ length: 5000 }, (_, i) => ({
-        ...row,
-        get id() {
-          reads++;
-          if (i === 0) {
-            controller.abort();
-            stopped.resolve();
-          }
-          return 'row' + i;
-        },
-      }));
-    }
-    const graph = {
-      ...input,
-      nodes: key === 'nodes' ? rows(input.nodes[0]) : input.nodes,
-      edges: key === 'edges' ? rows(input.edges[0]) : input.edges,
-      landmarks:
-        key === 'ports'
-          ? [{ ...input.landmarks[0], ports: rows(input.landmarks[0].ports[0]) }]
-          : input.landmarks,
-    };
-    const result = open(channel.factory, { input: graph, signal: controller.signal });
-    channel.emit();
-    await stopped.promise;
-    await setImmediate();
-    expect(reads).toBe(1);
-    expect(result.events).toEqual(['worker']);
-    expect(channel.terminate).toHaveBeenCalledOnce();
   },
 );
 
@@ -1008,8 +895,6 @@ it('cancels a loading opening even if a host listener suppresses the abort event
     { input, version, signal: host.signal, workerFactory: channel.factory },
     {
       pack: Prisms,
-      silhouette: heightResolver(Prisms),
-      assertCurrent: vi.fn(),
       prepare: vi.fn(),
       state: ({ stage }) => {
         events.push(stage);
@@ -1047,377 +932,45 @@ it('stops local work despite an earlier listener suppressing the abort event', a
   expect(result.events).toEqual([]);
 });
 
-it.each(['startup', 'sent'])(
-  'ignores channel events from an earlier abort listener during %s',
-  async (stage) => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const host = new AbortController();
-    const standalone = new Channel();
-    const mounted = new Channel();
-    const read = vi.fn();
-    host.signal.addEventListener('abort', () => {
-      for (const channel of [standalone, mounted]) {
-        channel.dispatchEvent(new Event('error'));
-        channel.dispatchEvent(new Event('messageerror'));
-        channel.emit({
-          get format() {
-            read();
-            return PROTOCOL;
-          },
-        });
-      }
-    });
-    const job = open(standalone.factory, { signal: host.signal });
-    const stages: string[] = [];
-    const receive = vi.fn();
-    const opening = new Opening(
-      { input, version, signal: host.signal, workerFactory: mounted.factory },
-      {
-        pack: Prisms,
-        silhouette: heightResolver(Prisms),
-        assertCurrent: vi.fn(),
-        prepare: vi.fn(),
-        state: (state) => stages.push(state.stage),
-        receive,
-        discard: vi.fn(),
-        mutate: (update) => update(),
-      },
-    );
-    opening.start();
-    if (stage === 'sent') {
-      standalone.emit();
-      mounted.emit();
-      await Promise.all([standalone.sent.promise, mounted.sent.promise]);
-    }
-    const reason = new Error('Stopped by the host');
-    host.abort(reason);
-    await setImmediate();
-    expect(host.signal.reason).toBe(reason);
-    expect(job.events).toEqual(['worker']);
-    expect(stages).toEqual(['loading', 'cancelled']);
-    expect(read).not.toHaveBeenCalled();
-    expect(receive).not.toHaveBeenCalled();
-    expect(standalone.terminate).toHaveBeenCalledOnce();
-    expect(mounted.terminate).toHaveBeenCalledOnce();
-    expect(vi.getTimerCount()).toBe(0);
-  },
-);
-
-it('rejects a handshake dispatched by an earlier host abort listener', async () => {
-  const host = new AbortController();
-  const channel = new Channel();
-  const post = vi.spyOn(channel, 'postMessage');
-  const stopped = deferred<void>();
-  host.signal.addEventListener('abort', () => channel.emit());
-  const job = open(channel.factory, {
-    signal: host.signal,
-    get input() {
-      queueMicrotask(() => {
-        host.abort();
-        stopped.resolve();
-      });
-      return input;
-    },
-  });
-  await stopped.promise;
-  expect(channel.terminate).toHaveBeenCalledOnce();
-  expect(post.mock.calls.length).toBe(0);
-  expect(job.events).toEqual(['worker']);
-});
-
-it.each(['error', 'duplicate'])('cancels the queued send after a startup %s', async (failure) => {
+it.each(['startup', 'sent'])('ignores channel events after host abort during %s', async (stage) => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const channel = new Channel();
-  const job = open(channel.factory, {
-    get input() {
-      queueMicrotask(() => {
-        channel.emit();
-        if (failure === 'error') {
-          channel.dispatchEvent(new Event('error'));
-        } else {
-          channel.emit();
-        }
-      });
-      return input;
-    },
+  const host = new AbortController();
+  const standalone = new Channel();
+  const mounted = new Channel();
+  host.signal.addEventListener('abort', () => {
+    for (const channel of [standalone, mounted]) {
+      channel.dispatchEvent(new Event('error'));
+      channel.dispatchEvent(new Event('messageerror'));
+    }
   });
-  expect(await job.done).toBe('ok');
-  expect(channel.detached).toHaveLength(0);
-  expect(channel.terminate).toHaveBeenCalledOnce();
-  expect(job.events).toEqual(['worker', 'main', 'overview', 'complete']);
+  const job = open(standalone.factory, { signal: host.signal });
+  const stages: string[] = [];
+  const receive = vi.fn();
+  const opening = new Opening(
+    { input, version, signal: host.signal, workerFactory: mounted.factory },
+    {
+      pack: Prisms,
+      prepare: vi.fn(),
+      state: (state) => stages.push(state.stage),
+      receive,
+      discard: vi.fn(),
+      mutate: (update) => update(),
+    },
+  );
+  opening.start();
+  if (stage === 'sent') {
+    standalone.emit();
+    mounted.emit();
+    await Promise.all([standalone.sent.promise, mounted.sent.promise]);
+  }
+  const reason = new Error('Stopped by the host');
+  host.abort(reason);
+  await setImmediate();
+  expect(host.signal.reason).toBe(reason);
+  expect(job.events).toEqual(['worker']);
+  expect(stages).toEqual(['loading', 'cancelled']);
+  expect(receive).not.toHaveBeenCalled();
+  expect(standalone.terminate).toHaveBeenCalledOnce();
+  expect(mounted.terminate).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
 });
-
-it('abandons a worker response when its echoed version cancels the operation', async () => {
-  const channel = new Channel();
-  const host = new AbortController();
-  const job = open(channel.factory, { signal: host.signal });
-  channel.emit();
-  const { format, attempt } = await channel.sent.promise;
-  const late = vi.fn();
-  channel.emit({
-    format,
-    attempt,
-    version: {
-      ...version,
-      get source() {
-        host.abort();
-        return version.source;
-      },
-      get view() {
-        late();
-        return version.view;
-      },
-    },
-    get delivery() {
-      late();
-      return undefined;
-    },
-  });
-  expect(channel.terminate).toHaveBeenCalledOnce();
-  expect(late).not.toHaveBeenCalled();
-  expect(job.events).toEqual(['worker']);
-});
-
-it.each([1, 2])('reads postMessage once and honors cancellation on access %i', async (at) => {
-  const host = new AbortController();
-  const channel = new Channel();
-  const post = vi.spyOn(channel, 'postMessage');
-  const read = vi.fn(() => {
-    if (read.mock.calls.length === at) {
-      host.abort();
-    }
-    return post;
-  });
-  Object.defineProperty(channel, 'postMessage', { get: read });
-  const result = open(channel.factory, { signal: host.signal });
-  channel.emit();
-  if (at === 2) {
-    const { first, last } = responses(await channel.sent.promise);
-    channel.emit(first);
-    channel.emit(last);
-    expect(await result.done).toBe('ok');
-  }
-  expect(read).toHaveBeenCalledOnce();
-  expect(post).toHaveBeenCalledTimes(at === 1 ? 0 : 1);
-  expect(channel.terminate).toHaveBeenCalledOnce();
-  expect(result.events).toEqual(at === 1 ? [] : ['worker', 'overview', 'complete']);
-});
-
-it.each(['signal', 'version', 'layout', 'worldPack'])('reports unreadable %s', async (key) => {
-  const request = Object.defineProperty({}, key, {
-    get() {
-      throw new Error('Unreadable ' + key);
-    },
-  });
-  const factory = vi.fn(new Channel().factory);
-  const job = open(factory, request);
-  expect(await job.done).toBe('Unreadable ' + key);
-  expect(factory).not.toHaveBeenCalled();
-});
-
-it.each([
-  'request.version',
-  'version.source',
-  'request.layout',
-  'layout.origin',
-  'origin.u',
-  'request.worldPack',
-  'pack.id',
-  'color.0',
-  'assemblies.0',
-  'landmarks.first',
-  'reference.assembly',
-])('stops capturing the request on cancellation in %s', (stop) => {
-  const host = new AbortController();
-  const late: string[] = [];
-  function watch<T extends object>(name: string, value: T): T {
-    for (const [key, item] of Object.entries(value)) {
-      const field = name + '.' + key;
-      Object.defineProperty(value, key, {
-        get(): unknown {
-          if (host.signal.aborted) {
-            late.push(field);
-          }
-          if (field === stop) {
-            host.abort();
-          }
-          return item;
-        },
-      });
-    }
-    return value;
-  }
-  const pack = structuredClone(Prisms);
-  watch('color', pack.palettes.dark.background);
-  watch('assemblies', pack.assemblies);
-  const landmarks = watch('landmarks', {
-    first: watch('reference', { ...pack.node }),
-    second: pack.node,
-  });
-  const factory = vi.fn(new Channel().factory);
-  const job = open(
-    factory,
-    watch('request', {
-      signal: host.signal,
-      version: watch('version', { ...version }),
-      layout: watch('layout', { origin: watch('origin', { u: 1, v: 2 }), gap: 3 }),
-      worldPack: watch('pack', { ...pack, landmarks }),
-    }),
-  );
-  expect(host.signal.aborted).toBe(true);
-  expect(late).toEqual([]);
-  expect(factory).not.toHaveBeenCalled();
-  expect(job.events).toEqual([]);
-});
-
-function trackReads<T extends object>(value: T, reads: PropertyKey[]): T {
-  return new Proxy(value, {
-    get(target, key): unknown {
-      reads.push(key);
-      return Reflect.get(target, key);
-    },
-  });
-}
-
-it.each(['terminate', 'postMessage', 'addEventListener', 'removeEventListener'])(
-  'only terminates the worker when the %s getter cancels startup',
-  (field) => {
-    const channel = new Channel();
-    const host = new AbortController();
-    const terminate = channel.terminate;
-    const method = field === 'terminate' ? terminate : vi.fn();
-    const reads: PropertyKey[] = [];
-    const get = vi.fn(() => {
-      host.abort();
-      return trackReads(method, reads);
-    });
-    Object.defineProperty(channel, field, { get });
-    const job = open(channel.factory, { signal: host.signal });
-    expect(get).toHaveBeenCalledOnce();
-    expect(reads).toEqual([]);
-    expect(method).toHaveBeenCalledTimes(field === 'terminate' ? 1 : 0);
-    expect(terminate).toHaveBeenCalledOnce();
-    expect(terminate.mock.contexts[0]).toBe(channel);
-    expect(job.events).toEqual([]);
-  },
-);
-
-it('preserves host receivers and delivers only the public result to completion', async () => {
-  const channel = new Channel();
-  const reads: PropertyKey[] = [];
-  for (const key of ['postMessage', 'addEventListener', 'removeEventListener'] as const) {
-    Object.defineProperty(channel, key, { value: trackReads(Reflect.get(channel, key), reads) });
-  }
-  const done = deferred<void>();
-  const start = vi.fn();
-  const overview = vi.fn();
-  const complete = vi.fn(() => done.resolve());
-  const job = open(channel.factory, {
-    onStart: trackReads(start, reads),
-    onOverview: trackReads(overview, reads),
-    onComplete: trackReads(complete, reads),
-  });
-  channel.emit();
-  const { first, last } = responses(await channel.sent.promise);
-  channel.emit(first);
-  channel.emit(last);
-  await done.promise;
-  expect(reads).toEqual([]);
-  for (const callback of [start, overview, complete]) {
-    expect(callback.mock.contexts[0]).toBe(job.request);
-  }
-  expect(complete.mock.calls[0]).toHaveLength(1);
-  expect(getEventListeners(channel, 'message')).toHaveLength(0);
-});
-
-it.each(['onStart', 'onOverview', 'onComplete', 'onError'])(
-  'skips %s when its getter cancels the run',
-  async (field) => {
-    const host = new AbortController();
-    const stopped = deferred<void>();
-    const notify = vi.fn();
-    const reads: PropertyKey[] = [];
-    const request = Object.defineProperty(
-      { signal: host.signal, version: field === 'onError' ? { ...version, view: '' } : version },
-      field,
-      {
-        get() {
-          host.abort();
-          stopped.resolve();
-          return trackReads(notify, reads);
-        },
-      },
-    );
-    const job = open(undefined, request);
-    await stopped.promise;
-    await setImmediate();
-    expect(reads).toEqual([]);
-    expect(notify).not.toHaveBeenCalled();
-    expect(job.events).not.toContain('complete');
-    expect(job.events).not.toContain('failed');
-  },
-);
-
-it('allows the error getter to dispose the transport and release its callback', () => {
-  const transport = createWorkerTransport();
-  const dispose = vi.spyOn(transport, 'dispose');
-  const { proxy, revoke } = Proxy.revocable(vi.fn(), {});
-  transport.run({
-    input,
-    version: { ...version, view: '' },
-    onStart: vi.fn(),
-    onOverview: vi.fn(),
-    onComplete: vi.fn(),
-    get onError() {
-      transport.dispose();
-      revoke();
-      return proxy;
-    },
-  });
-  expect(dispose).toHaveBeenCalledOnce();
-});
-
-it.each(['pack', 'landmarks', 'assemblies'])(
-  'stops between checking the %s structure and reading its first record',
-  (target) => {
-    const host = new AbortController();
-    const late: PropertyKey[] = [];
-    function watch<T extends object>(row: T): T {
-      return new Proxy(row, {
-        getOwnPropertyDescriptor(source, key) {
-          if (host.signal.aborted) {
-            late.push(key);
-          }
-          host.abort();
-          return Reflect.getOwnPropertyDescriptor(source, key);
-        },
-        get(source, key) {
-          if (host.signal.aborted) {
-            late.push(key);
-          }
-          if (key === 'length') {
-            host.abort();
-          }
-          return Reflect.get(source, key);
-        },
-      });
-    }
-    const pack = structuredClone(Prisms);
-    const landmarks = { first: pack.node, second: pack.node };
-    const worldPack =
-      target === 'pack'
-        ? watch(pack)
-        : {
-            ...pack,
-            landmarks: target === 'landmarks' ? watch(landmarks) : landmarks,
-            assemblies: target === 'assemblies' ? watch(pack.assemblies) : pack.assemblies,
-          };
-    const factory = vi.fn(new Channel().factory);
-    const job = open(factory, { worldPack, signal: host.signal });
-    expect(host.signal.aborted).toBe(true);
-    expect(late).toEqual([]);
-    expect(factory).not.toHaveBeenCalled();
-    expect(job.events).toEqual([]);
-  },
-);

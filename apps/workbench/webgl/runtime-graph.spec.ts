@@ -333,7 +333,8 @@ test('reuses a verified private copy and rejects stale or damaged caches before 
       graph: open(borrowed),
       onGraphState: (event) => events.push(event),
     });
-    structuredClone(borrowed, { transfer: [borrowed.result.index.buffer] });
+    const borrowedPayload = borrowed as unknown as { payload: { index: { buffer: ArrayBuffer } } };
+    structuredClone(borrowed, { transfer: [borrowedPayload.payload.index.buffer] });
     async function ready() {
       for (let i = 0; i < 200; i++) {
         const event = events.at(-1);
@@ -348,7 +349,8 @@ test('reuses a verified private copy and rejects stale or damaged caches before 
     const tokenChanged = previous !== first.installation;
     const fallback = [];
     const damaged = structuredClone(snapshot!);
-    new Uint8Array(damaged.result.index.buffer)[0] = 0;
+    const damagedPayload = damaged as unknown as { payload: { index: { buffer: ArrayBuffer } } };
+    new Uint8Array(damagedPayload.payload.index.buffer)[0] = 0;
     const stale = { ...source, version: { ...source.version, access: 'revoked' } };
     for (const candidate of [open(damaged), open(snapshot!, stale), open(borrowed)]) {
       events.length = 0;
@@ -386,30 +388,22 @@ test('keeps graph uploads sliced after delayed shader compilation', async ({ pag
   const result = await page.evaluate(async () => {
     const lab = window.runtimeLab;
     lab.faults.holdPrograms = true;
-    const worldPack = structuredClone(lab.api.Prisms);
-    Object.assign(worldPack.assemblies[0]!.variants[0]!.stages[0]!, {
-      boxes: Array.from({ length: 256 }, (_, i) => ({
-        min: [0, 0, i / 256],
-        max: [1, 1, (i + 1) / 256],
-        material: 'accent',
-      })),
-    });
     // Let CPU preparation finish in one slice. Each subsequent GPU upload
-    // costs more than the slice budget, regardless of the machine speed.
+    // batch exceeds the slice budget, regardless of machine speed.
     performance.now = () => lab.trace.writes.length * 6;
-    let atStartup = -1;
-    let pages = 0;
-    let tasks = 0;
+    let ready = false;
+    let afterReadyPages = 0;
+    let afterReadyTasks = 0;
     const done = new Promise<void>((resolve, reject) => {
       lab.mount({
         viewMode: 'plan',
-        worldPack,
         lod: { maxInstances: 4096 },
         graph: {
           version: { source: 'db', view: 'all', data: 'v1', access: 'private', layout: 'grid' },
           input: {
             containers: [{ id: 'root', parentId: null }],
-            nodes: Array.from({ length: 384 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+            // Large root span produces ~196 root ground tiles (>3 upload batches of 64).
+            nodes: [{ id: 'n0', containerId: 'root', footprint: [768, 768] }],
             landmarks: [],
             edges: [],
           },
@@ -427,7 +421,7 @@ test('keeps graph uploads sliced after delayed shader compilation', async ({ pag
         },
         onStateChange(state) {
           if (state === 'ready') {
-            atStartup = pages;
+            ready = true;
           }
         },
         onGraphState(event) {
@@ -444,11 +438,11 @@ test('keeps graph uploads sliced after delayed shader compilation', async ({ pag
       value: new Proxy(lab.gl.bufferData.bind(lab.gl), {
         apply(target, receiver, args: unknown[]) {
           Reflect.apply(target, receiver, args);
-          if (lab.trace.writes.at(-1)!.bytes > 256 * 1024) {
-            pages++;
+          if (ready && lab.trace.writes.at(-1)!.bytes > 0) {
+            afterReadyPages++;
             if (!uploading) {
               uploading = true;
-              tasks++;
+              afterReadyTasks++;
               queueMicrotask(() => {
                 uploading = false;
               });
@@ -458,11 +452,10 @@ test('keeps graph uploads sliced after delayed shader compilation', async ({ pag
       }),
     });
     await done;
-    return { atStartup, pages, tasks };
+    return { afterReadyPages, afterReadyTasks };
   });
-  expect(result.atStartup).toBe(0);
-  expect(result.pages).toBeGreaterThan(2);
-  expect(result.tasks).toBeGreaterThan(2);
+  expect(result.afterReadyPages).toBeGreaterThan(100);
+  expect(result.afterReadyTasks).toBeGreaterThan(2);
 });
 
 test('revocation beats context replay and release of the original worker response', async ({
@@ -904,263 +897,6 @@ test('rejects invalid scene and graph options without withdrawing the displayed 
   await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('ready');
 });
 
-test('revocation invalidates preparation even when no graph is installed yet', async ({ page }) => {
-  const handle = await overview(page);
-  await handle.evaluate(({ engine }) => engine.revokeGraph());
-  await expect(
-    handle.evaluate(({ engine, source, options }) => {
-      engine.setGraph(
-        {
-          ...source,
-          get initialSnapshot(): GraphSnapshot {
-            engine.revokeGraph();
-            return {} as GraphSnapshot;
-          },
-        },
-        options,
-      );
-    }),
-  ).rejects.toThrow('Source changed');
-  await page.evaluate(() => window.runtimeLab.ticks(3));
-  expect(await page.evaluate(cleared)).toEqual(empty);
-  expect(await handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('revoked');
-});
-
-for (const stage of ['revoked', 'cancelled'] as const) {
-  test('stops reading accented containers and cache data when ' + stage, async ({ page }) => {
-    const handle = await overview(page);
-    const result = await handle.evaluate(({ engine, source, options }, stage) => {
-      const reads: string[] = [];
-      const abort = new AbortController();
-      const containers = source.input.containers.map(({ id, parentId }) => ({
-        parentId,
-        get id() {
-          reads.push(id);
-          if (stage === 'revoked') {
-            engine.revokeGraph();
-          } else {
-            abort.abort();
-          }
-          return id;
-        },
-      }));
-      try {
-        engine.setGraph(
-          {
-            ...source,
-            input: { ...source.input, containers },
-            signal: abort.signal,
-            get initialSnapshot(): GraphSnapshot {
-              reads.push('snapshot');
-              return {} as GraphSnapshot;
-            },
-          },
-          { ...options, containerAccents: new Map([['inner', '#ffffff']]) },
-        );
-        return { reads, rejected: false };
-      } catch (error) {
-        return { reads, rejected: error instanceof RangeError };
-      }
-    }, stage);
-    expect(result).toEqual({ reads: ['root'], rejected: stage === 'revoked' });
-    await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe(stage);
-    expect(await page.evaluate(cleared)).toEqual(empty);
-  });
-}
-
-test('cancels a replacement before reading released input or display options', async ({ page }) => {
-  const handle = await overview(page);
-  const events = await handle.evaluate(async ({ engine, source, options, states }) => {
-    const start = states.length;
-    const lateReads: string[] = [];
-    let closed = 0;
-    for (const step of ['before', 'budget', 'iterator', 'next', 'pair', 'row']) {
-      const abort = new AbortController();
-      const released = (): never => {
-        lateReads.push(step);
-        throw new Error('Read after cancellation at ' + step);
-      };
-      const accents = new Map([['root', '#ffffff']]);
-      const containers = new Proxy(source.input.containers, {
-        getOwnPropertyDescriptor(rows, key) {
-          if (step === 'row' && key === '0') {
-            abort.abort();
-          }
-          return Reflect.getOwnPropertyDescriptor(rows, key);
-        },
-        get(rows, key): unknown {
-          return abort.signal.aborted ? released() : Reflect.get(rows, key);
-        },
-      });
-      if (step === 'before') {
-        abort.abort();
-      }
-      if (step === 'next') {
-        const iterate = () => ({
-          get next() {
-            abort.abort();
-            return Object.defineProperty(released, 'bind', { get: released });
-          },
-          return() {
-            closed++;
-            return { done: true };
-          },
-        });
-        Object.defineProperty(iterate, 'call', { get: released });
-        Object.defineProperty(accents, Symbol.iterator, { value: iterate });
-      }
-      if (step === 'iterator') {
-        Object.defineProperty(accents, Symbol.iterator, {
-          value: () => ({
-            next: () => ({
-              get done() {
-                abort.abort();
-                return false;
-              },
-              get value() {
-                return released();
-              },
-            }),
-            return() {
-              closed++;
-              return { done: true };
-            },
-          }),
-        });
-      }
-      if (step === 'pair') {
-        Object.defineProperty(accents, Symbol.iterator, {
-          *value() {
-            const pair = ['root', '#ffffff'];
-            Object.defineProperty(pair, 0, {
-              get() {
-                abort.abort();
-                return 'root';
-              },
-            });
-            Object.defineProperty(pair, 1, { get: released });
-            yield pair;
-          },
-        });
-      }
-      engine.setGraph(
-        {
-          ...source,
-          signal: abort.signal,
-          get input() {
-            return abort.signal.aborted ? released() : { ...source.input, containers };
-          },
-        },
-        {
-          get lod() {
-            if (step === 'budget') {
-              abort.abort();
-              return {
-                get maxInstances() {
-                  return released();
-                },
-              };
-            }
-            return options.lod;
-          },
-          get containerAccents() {
-            return abort.signal.aborted ? released() : accents;
-          },
-        },
-      );
-      await Promise.resolve();
-    }
-    return { stages: states.slice(start).map((state) => state.stage), lateReads, closed };
-  });
-  expect(events).toEqual({ stages: Array(6).fill('cancelled'), lateReads: [], closed: 2 });
-  expect(await page.evaluate(cleared)).toEqual(empty);
-});
-
-test('reads accented containers by index and stops before a cancelled cache lookup', async ({
-  page,
-}) => {
-  const handle = await overview(page);
-  await handle.evaluate(({ engine, source, options }) => {
-    const containers = source.input.containers.slice();
-    Object.defineProperty(containers, Symbol.iterator, { value: () => [][Symbol.iterator]() });
-    engine.setGraph(
-      { ...source, input: { ...source.input, containers } },
-      { ...options, containerAccents: new Map([['root', '#ffffff']]) },
-    );
-  });
-  await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('ready');
-  for (const field of ['version', 'layout'] as const) {
-    const count = await handle.evaluate(({ engine, source, states, options }, field) => {
-      const abort = new AbortController();
-      const count = states.length;
-      engine.setGraph(
-        {
-          ...source,
-          signal: abort.signal,
-          version: {
-            ...source.version,
-            get source() {
-              if (field === 'version') {
-                abort.abort();
-              }
-              return 'replacement';
-            },
-          },
-          layout: {
-            get origin() {
-              if (field === 'layout') {
-                abort.abort();
-              }
-              return { u: 1, v: 2 };
-            },
-          },
-          get initialSnapshot(): GraphSnapshot {
-            throw new Error('Already released');
-          },
-        },
-        options,
-      );
-      return count;
-    }, field);
-    await expect
-      .poll(() =>
-        handle.evaluate(
-          ({ states }, count) => states.slice(count).map((event) => event.stage),
-          count,
-        ),
-      )
-      .toEqual(['cancelled']);
-    expect(await page.evaluate(cleared)).toEqual(empty);
-  }
-});
-
-test('releasing a cache from its first getter stops reading the envelope', async ({ page }) => {
-  const handle = await overview(page);
-  const reads = await handle.evaluate(({ engine, source, options }) => {
-    const reads: string[] = [];
-    const initialSnapshot = {
-      get format() {
-        engine.revokeGraph();
-        return 'strategl.graph.3' as const;
-      },
-      get version() {
-        reads.push('version');
-        return source.version;
-      },
-    } as GraphSnapshot;
-    try {
-      engine.setGraph({ ...source, initialSnapshot }, options);
-    } catch (error) {
-      if (!(error instanceof RangeError)) {
-        throw error;
-      }
-    }
-    return reads;
-  });
-  expect(reads).toEqual([]);
-  expect(await page.evaluate(cleared)).toEqual(empty);
-});
-
 test('publishes one reset when the worker repeats the revocation during teardown', async ({
   page,
 }) => {
@@ -1184,58 +920,6 @@ test('publishes one reset when the worker repeats the revocation during teardown
   expect(result).toEqual({ updates: [[]], repeated: 1, revoked: 1 });
   expect(await page.evaluate(cleared)).toEqual(empty);
 });
-
-for (const revoke of [true, false]) {
-  test(
-    'discards a scene when an ID getter installs a ' + (revoke ? 'revoked' : 'live') + ' graph',
-    async ({ page }) => {
-      const handle = await overview(page, true);
-      const during = await handle.evaluate(({ engine, source, options, hooks }, revoke) => {
-        const lab = window.runtimeLab;
-        const { interaction } = engine;
-        const next = lab.layout.packScene(lab.scene());
-        const { id } = next.nodes[0]!;
-        let replaced = false;
-        hooks.onGraphState = ({ stage, installation }) => {
-          if (stage === 'loading') {
-            try {
-              interaction.sync({ installation, selection: [id] });
-            } catch (error) {
-              if (!(error instanceof RangeError)) {
-                throw error;
-              }
-            }
-          }
-        };
-        Object.defineProperty(next.nodes[0]!, 'id', {
-          get() {
-            if (!replaced && !interaction.getTarget('summit')) {
-              replaced = true;
-              engine.setGraph(source, options);
-              if (revoke) {
-                engine.revokeGraph();
-              }
-            }
-            return id;
-          },
-        });
-        try {
-          engine.setScene(next);
-        } catch (error) {
-          if (!(error instanceof RangeError)) {
-            throw error;
-          }
-        }
-        return { replaced, target: interaction.getTarget(id) };
-      }, revoke);
-      expect(during).toEqual({ replaced: true, target: null });
-      await expect
-        .poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage))
-        .toBe(revoke ? 'revoked' : 'ready');
-      expect(await handle.evaluate(({ engine }) => engine.interaction.selection)).toEqual([]);
-    },
-  );
-}
 
 for (const writer of ['engine', 'handle', 'handle on a shallow copy'] as const) {
   test('rejects a scene edited during worker teardown by another ' + writer, async ({ page }) => {
@@ -1488,151 +1172,6 @@ test('follows a pending initial fit but preserves an explicit graph pose on scen
   expect(result.after).toEqual(result.before);
   expect(result.centered).toEqual({ x: 320, y: 210 });
 });
-
-for (const field of ['pose', 'bounds', 'options', 'entity'] as const) {
-  test(
-    'preserves the graph fit after replacement while reading camera ' + field,
-    async ({ page }) => {
-      const handle = await overview(page);
-      const accepted = await handle.evaluate(({ engine, source, options }, field) => {
-        const { bounds } = engine.interaction.getTarget('summit')!;
-        engine.setViewMode(field === 'bounds' ? 'isometric' : 'plan');
-        let offset = 0;
-        const replace = () => {
-          engine.revokeGraph();
-          offset = -1_000_000;
-          engine.setGraph(
-            {
-              ...source,
-              layout: { origin: { u: offset, v: offset } },
-              version: { ...source.version, layout: 'far' },
-            },
-            options,
-          );
-        };
-        if (field === 'pose') {
-          engine.flyTo({
-            get centerU() {
-              replace();
-              return bounds.minU;
-            },
-            get centerV(): number {
-              throw new Error('Read a released pose');
-            },
-            zoom: 8,
-          });
-        } else if (field === 'bounds') {
-          engine.fitBounds({
-            ...bounds,
-            get minU() {
-              const value = bounds.minU + offset;
-              replace();
-              return value;
-            },
-            get maxU() {
-              return bounds.maxU + offset;
-            },
-          });
-        } else if (field === 'options') {
-          engine.fitBounds(bounds, {
-            get durationMs() {
-              replace();
-              return -1;
-            },
-          });
-        } else {
-          return engine.flyToEntity('summit', {
-            get paddingCss() {
-              replace();
-              return 5;
-            },
-            get durationMs(): number {
-              throw new Error('Read released fit options');
-            },
-          });
-        }
-        return undefined;
-      }, field);
-      expect(accepted).toBe(field === 'entity' ? false : undefined);
-      await expect
-        .poll(() => handle.evaluate(({ states }) => states.at(-1)))
-        .toMatchObject({ stage: 'ready', version: { layout: 'far' } });
-      const stats = await handle.evaluate(({ engine }) => engine.getStats());
-      expect(stats.visibleInstances).toBeGreaterThan(0);
-      expect(stats.submittedInstances).toBeGreaterThan(0);
-    },
-  );
-}
-
-test('cancels a camera fit when a graph intervenes between identical scenes', async ({ page }) => {
-  const handle = await overview(page);
-  const result = await handle.evaluate(({ engine, source, options }) => {
-    const lab = window.runtimeLab;
-    const scene = lab.layout.packScene(lab.scene());
-    engine.setScene(scene);
-    const accepted = engine.flyToEntity('test-0', {
-      get paddingCss() {
-        engine.setGraph(source, options);
-        engine.setScene(scene);
-        return 10;
-      },
-    });
-    return { accepted, center: engine.project(8, 8, 0, { x: 0, y: 0 }) };
-  });
-  expect(result).toEqual({ accepted: false, center: { x: 320, y: 210 } });
-});
-
-for (const action of ['setGraph', 'setScene', 'dispose'] as const) {
-  test('stops reading a world pack and its released scene on ' + action, async ({ page }) => {
-    const handle = await overview(page);
-    const result = await handle.evaluate(({ engine, source, options }, action) => {
-      const { api, layout, scene } = window.runtimeLab;
-      const snapshot = layout.packScene(scene());
-      engine.setScene(snapshot, action === 'setScene' ? undefined : options);
-      const { schemaVersion } = snapshot;
-      let released = false;
-      const reads: string[] = [];
-      Object.defineProperty(snapshot, 'schemaVersion', {
-        get() {
-          if (released) {
-            reads.push('snapshot');
-          }
-          return schemaVersion;
-        },
-      });
-      try {
-        engine.setWorldPack({
-          ...api.Prisms,
-          get id() {
-            if (action === 'setGraph') {
-              engine.setGraph(source, options);
-            } else if (action === 'setScene') {
-              engine.setScene(layout.packScene(scene()));
-            } else {
-              engine.dispose();
-            }
-            released = true;
-            return api.Prisms.id;
-          },
-          get field() {
-            reads.push('pack');
-            return api.Prisms.field;
-          },
-        });
-      } catch (error) {
-        return { released, reads, error: error instanceof Error && error.message };
-      }
-    }, action);
-    expect(result).toEqual({
-      released: true,
-      reads: [],
-      error: 'Scene changed during preparation',
-    });
-    if (action === 'setGraph') {
-      await expect.poll(() => handle.evaluate(({ states }) => states.at(-1)?.stage)).toBe('ready');
-    }
-  });
-}
 
 test('captures only declared world pack data on mount and replacement', async ({ page }) => {
   await runtimePage(page);

@@ -4,26 +4,12 @@ export function check(condition: boolean, message: string): asserts condition {
   }
 }
 
-/** A getter on borrowed data may cancel the operation synchronously. */
-export interface ReadSignal {
-  throwIfAborted(): void;
-}
-
-/** A getter can revoke the graph before the next field is touched. */
-export function afterRead<T>(value: T, signal?: ReadSignal): T {
-  signal?.throwIfAborted();
-  return value;
-}
-
-/** Inspecting a host exception can itself throw or cancel the operation. */
-export function errorMessage(error: unknown, fallback: string, signal?: ReadSignal): string {
+/** Inspecting a host exception must not mask the failure if it is unreadable. */
+export function errorMessage(error: unknown, fallback: string): string {
   try {
-    signal?.throwIfAborted();
     if (error instanceof Error) {
-      // The prototype lookup can run host code before we read the message.
-      signal?.throwIfAborted();
       const message: unknown = error.message;
-      if (typeof message === 'string') {
+      if (typeof message === 'string' && message.length > 0) {
         return message;
       }
     }
@@ -33,18 +19,15 @@ export function errorMessage(error: unknown, fallback: string, signal?: ReadSign
   return fallback;
 }
 
-export function isPlainObject(
-  value: unknown,
-  signal?: ReadSignal,
-): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null) {
     return false;
   }
-  const proto: unknown = afterRead(Object.getPrototypeOf(value), signal);
+  const proto: unknown = Object.getPrototypeOf(value);
   return (
     proto === Object.prototype ||
     proto === null ||
-    afterRead(Object.prototype.toString.call(value), signal) === '[object Object]'
+    Object.prototype.toString.call(value) === '[object Object]'
   );
 }
 

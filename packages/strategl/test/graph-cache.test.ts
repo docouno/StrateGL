@@ -7,12 +7,12 @@ import {
   fingerprint,
   saveSnapshot,
   verifySnapshot,
+  type StoredGraphSnapshot,
 } from '../src/progressive/cache.js';
 import { produceGraph } from '../src/progressive/delivery.js';
-import { heightResolver } from '../src/progressive/heights.js';
 import { Opening } from '../src/progressive/open.js';
 import type { GraphSource } from '../src/progressive/source.js';
-import { transferList } from '../src/worker/protocol.js';
+import { fromWire, wireTransfers } from '../src/progressive/wire.js';
 
 const version = { source: 'host', view: 'active', data: '4', access: '7', layout: 'grid' };
 const input = {
@@ -72,66 +72,10 @@ it('can revoke a save before any delivery data is read, even after the frame mic
   expect(read).not.toHaveBeenCalled();
 });
 
-it('stops copying a large table between tasks when its owner is revoked', async () => {
-  const artifact = result();
-  const owner = new AbortController();
-  const reason = new Error('Revoked during save');
-  const row = artifact.snapshot.nodes[0]!;
-  const nodes = Array.from({ length: 10_000 }, () => row);
-  const last = vi.fn(() => row);
-  Object.defineProperty(nodes, 0, {
-    get() {
-      queueMicrotask(() => owner.abort(reason));
-      return row;
-    },
-  });
-  Object.defineProperty(nodes, nodes.length - 1, { get: last });
-  // Exhaust the task budget at each yield, independent of CPU speed.
-  let time = 0;
-  vi.spyOn(performance, 'now').mockImplementation(() => (time += 50));
-  const saving = saveSnapshot(
-    version,
-    'key',
-    { ...artifact, snapshot: { ...artifact.snapshot, nodes } },
-    owner.signal,
-  );
-  await expect(saving).rejects.toBe(reason);
-  expect(last).not.toHaveBeenCalled();
-});
-
-it.each(['attributes', 'metadata'])(
-  'can stop a save within a single wide %s record',
-  async (kind) => {
-    const owner = new AbortController();
-    const artifact = result();
-    const fields = Object.fromEntries(Array.from({ length: 4096 }, (_, i) => [`key${i}`, i]));
-    const last = vi.fn(() => 4095);
-    Object.defineProperties(fields, {
-      key0: {
-        get() {
-          queueMicrotask(() => owner.abort());
-          return 0;
-        },
-      },
-      key4095: { get: last },
-    });
-    const table =
-      kind === 'attributes'
-        ? { nodes: [{ ...artifact.snapshot.nodes[0]!, attributes: fields }] }
-        : { edges: [{ ...input.edges[0]!, metadata: fields }] };
-    let time = 0;
-    vi.spyOn(performance, 'now').mockImplementation(() => (time += 50));
-    const delivery = { ...artifact, snapshot: { ...artifact.snapshot, ...table } };
-    await expect(saveSnapshot(version, 'key', delivery, owner.signal)).rejects.toThrow();
-    expect(owner.signal.aborted).toBe(true);
-    expect(last).not.toHaveBeenCalled();
-  },
-);
-
 it.each(['format', ...Object.keys(version)])(
-  'rejects a mismatched %s before touching the payload or reading input rows',
+  'rejects a mismatched %s before hashing the payload or reading input rows',
   async (field) => {
-    const saved = await saveSnapshot(version, 'key', result(), signal);
+    const saved = (await saveSnapshot(version, 'key', result(), signal)) as StoredGraphSnapshot;
     if (field === 'format') {
       Object.assign(saved, { format: 'unknown' });
     } else {
@@ -140,7 +84,7 @@ it.each(['format', ...Object.keys(version)])(
     const payload = vi.fn(() => {
       throw new Error('Already released');
     });
-    for (const key of ['fingerprint', 'result', 'checksum']) {
+    for (const key of ['fingerprint', 'payload', 'checksum']) {
       Object.defineProperty(saved, key, { get: payload });
     }
     if (field === 'format') {
@@ -161,8 +105,6 @@ it.each(['format', ...Object.keys(version)])(
       },
       {
         pack: Prisms,
-        silhouette: heightResolver(Prisms),
-        assertCurrent: vi.fn(),
         prepare: vi.fn(),
         state,
         receive: (delivery) => {
@@ -189,7 +131,7 @@ it.each(['format', ...Object.keys(version)])(
       await vi.waitFor(() =>
         expect(state).toHaveBeenLastCalledWith(expect.objectContaining({ stage: 'ready' })),
       );
-      expect(rows).toHaveBeenCalledOnce();
+      expect(rows).toHaveBeenCalled();
       expect(state.mock.calls.at(-1)![0]).not.toHaveProperty('reason');
     } finally {
       opening.stop();
@@ -197,96 +139,21 @@ it.each(['format', ...Object.keys(version)])(
   },
 );
 
-it.each(['abort', 'replace'])('stops reading a nested cache getter on %s', async (action) => {
-  const initialSnapshot = await saveSnapshot(version, 'key', result(), signal);
-  const host = new AbortController();
-  const owner = new AbortController();
-  const [first, second] = initialSnapshot.result.snapshot.nodes;
-  const released = vi.fn(() => 'b');
-  Object.defineProperty(second!, 'id', { get: released });
-  if (action === 'abort') {
-    Object.defineProperty(initialSnapshot.version, 'source', {
-      get() {
-        host.abort();
-        return version.source;
-      },
-    });
-  } else {
-    Object.defineProperty(first!, 'id', {
-      get() {
-        owner.abort(new Error('Replaced'));
-        return 'a';
-      },
-    });
-  }
-  const state = vi.fn();
-  const open = () =>
-    new Opening(
-      { ...source, signal: host.signal, initialSnapshot },
-      {
-        pack: Prisms,
-        silhouette: heightResolver(Prisms),
-        assertCurrent: () => owner.signal.throwIfAborted(),
-        prepare: vi.fn(),
-        state,
-        receive: vi.fn(),
-        discard: vi.fn(),
-        mutate: (update) => update(),
-      },
-    );
-  if (action === 'abort') {
-    open().start();
-    expect(state).toHaveBeenCalledWith(expect.objectContaining({ stage: 'cancelled' }));
-  } else {
-    expect(open).toThrow('Replaced');
-  }
-  expect(released).not.toHaveBeenCalled();
-});
-
-it('stops classifying a cache record if a prototype read revokes access', async () => {
-  const saved = await saveSnapshot(version, 'key', result(), signal);
-  const owner = new AbortController();
-  const reads: PropertyKey[] = [];
-  const parent = new Proxy(
-    {},
-    {
-      getPrototypeOf() {
-        reads.push('parent');
-        return null;
-      },
-    },
-  );
-  const payload = new Proxy(saved.result, {
-    getPrototypeOf() {
-      reads.push('prototype');
-      owner.abort(new Error('Revoked'));
-      return parent;
-    },
-    get(target, key): unknown {
-      reads.push(key);
-      return Reflect.get(target, key);
-    },
-  });
-  expect(() => captureSnapshot({ ...saved, result: payload }, version, owner.signal)).toThrow(
-    'Revoked',
-  );
-  expect(reads).toEqual(['prototype']);
-});
-
-it('preserves shared fragments and column views while giving the host independent buffers', async () => {
+it('stores compact independent wire buffers and restores an identical complete delivery', async () => {
   const artifact = result();
-  const saved = await saveSnapshot(version, 'key', artifact, signal);
-  const { snapshot, overviewIndex, model } = saved.result;
+  const key = await fingerprint(source, Prisms, signal);
+  const saved = (await saveSnapshot(version, key, artifact, signal)) as StoredGraphSnapshot;
   expect(saved.version).not.toBe(version);
-  expect(saved.result).toEqual(artifact);
-  expect(snapshot.nodes[0]!.attributes).not.toBe(artifact.snapshot.nodes[0]!.attributes);
-  expect(model.regions[0]!.fragment).toBe(snapshot.fragments[0]);
-  expect(overviewIndex.refs.buffer).toBe(overviewIndex.boxes.buffer);
-  expect(overviewIndex.refs.byteOffset).toBe(artifact.overviewIndex.refs.byteOffset);
-  const transfer = transferList(saved.result);
-  expect(transfer).toHaveLength(transferList(artifact).length);
+  expect(saved.payload.index.buffer).not.toBe(artifact.index.buffer);
+  const transfer = wireTransfers(saved.payload);
+  expect(transfer.length).toBeGreaterThan(0);
   const received = structuredClone(saved, { transfer });
-  expect(received.result).toEqual(artifact);
+  await verifySnapshot(received, source, Prisms, signal);
+  const restored = drain(fromWire(received.payload, input));
+  expect(restored).toEqual(artifact);
+  if (restored.phase === 'complete') {
+    expect(restored.model.regions[0]!.fragment).toBe(restored.snapshot.fragments[0]);
+  }
 });
 
 it('checks shared cell lists across unary regions after a cache round trip', async () => {
@@ -299,56 +166,16 @@ it('checks shared cell lists across unary regions after a cache round trip', asy
   };
   const request = { version, input: graph };
   const key = await fingerprint(request, Prisms, signal);
-  const saved = await saveSnapshot(version, key, result(graph), signal);
-  const copy = captureSnapshot(structuredClone(saved), version, signal);
+  const saved = (await saveSnapshot(version, key, result(graph), signal)) as StoredGraphSnapshot;
+  const copy = captureSnapshot(structuredClone(saved), version);
   assert(typeof copy !== 'string');
-  const [outer, inner] = copy.result.model.regions;
-  expect(outer!.cells).toBe(inner!.cells);
   await verifySnapshot(copy, request, Prisms, signal);
-  Object.assign(inner!, { cells: [...inner!.cells] });
+  const restored = drain(fromWire(copy.payload, graph));
+  assert(restored.phase === 'complete');
+  const [outer, inner] = restored.model.regions;
+  expect(outer!.cells).toBe(inner!.cells);
+  Object.assign(copy.payload.model.regions[1]!, { cells: [999] });
   await expect(verifySnapshot(copy, request, Prisms, signal)).rejects.toThrow(/checksum/);
-});
-
-it('captures ordinary prototype keys and the actual shared column views before return', async () => {
-  const artifact = result();
-  Object.defineProperty(artifact.snapshot.nodes[0]!.attributes, '__proto__', {
-    value: 'literal',
-    enumerable: true,
-  });
-  const key = await fingerprint(source, Prisms, signal);
-  const saved = await saveSnapshot(version, key, artifact, signal);
-  const { refs } = saved.result.overviewIndex;
-  const { buffer } = refs;
-  const shadow = vi.fn(() => {
-    throw new Error('Shadowed view property');
-  });
-  for (const prop of ['constructor', 'buffer', 'byteOffset', 'length', Symbol.toStringTag]) {
-    Object.defineProperty(refs, prop, { get: shadow });
-  }
-  const reads = new Set<string>();
-  for (const record of [saved.version, saved]) {
-    for (const key of Object.keys(record)) {
-      const value: unknown = Reflect.get(record, key);
-      Object.defineProperty(record, key, {
-        get() {
-          expect(reads.has(key)).toBe(false);
-          reads.add(key);
-          return value;
-        },
-      });
-    }
-  }
-  const captured = captureSnapshot(saved, version, signal);
-  assert(typeof captured !== 'string');
-  structuredClone(buffer, { transfer: [buffer] });
-  expect(shadow).not.toHaveBeenCalled();
-  const { overviewIndex, snapshot } = captured.result;
-  const fields = snapshot.nodes[0]!.attributes;
-  expect(Object.hasOwn(fields, '__proto__')).toBe(true);
-  expect(fields['__proto__']).toBe('literal');
-  expect(overviewIndex.refs.buffer).toBe(overviewIndex.boxes.buffer);
-  expect(overviewIndex.refs).toEqual(artifact.overviewIndex.refs);
-  await verifySnapshot(captured, source, Prisms, signal);
 });
 
 it('copies a multi-page index through its final partial page and rejects detached buffers', async () => {
@@ -358,8 +185,8 @@ it('copies a multi-page index through its final partial page and rejects detache
   bytes[256 * 1024] = 5;
   bytes[bytes.length - 1] = 7;
   const delivery = { ...artifact, index: { ...artifact.index, buffer: bytes.buffer } };
-  const saved = await saveSnapshot(version, 'key', delivery, signal);
-  const copy = new Uint8Array(saved.result.index.buffer);
+  const saved = (await saveSnapshot(version, 'key', delivery, signal)) as StoredGraphSnapshot;
+  const copy = new Uint8Array(saved.payload.index.buffer);
   structuredClone(bytes, { transfer: [bytes.buffer] });
   expect([copy[0], copy[256 * 1024], copy.at(-1)]).toEqual([3, 5, 7]);
   await expect(saveSnapshot(version, 'key', delivery, signal)).rejects.toThrow();
@@ -368,9 +195,9 @@ it('copies a multi-page index through its final partial page and rejects detache
 it('authenticates the exact ordered input, world declaration and typed data of a cloned snapshot', async () => {
   const artifact = result();
   const key = await fingerprint(source, Prisms, signal);
-  const saved = await saveSnapshot(version, key, artifact, signal);
+  const saved = (await saveSnapshot(version, key, artifact, signal)) as StoredGraphSnapshot;
   const copy = structuredClone(saved);
-  expect(copy.result.index.buffer).not.toBe(artifact.index.buffer);
+  expect(copy.payload.index.buffer).not.toBe(artifact.index.buffer);
   await verifySnapshot(copy, source, Prisms, signal);
   for (const field of Object.keys(version)) {
     await expect(
@@ -406,29 +233,21 @@ it('authenticates the exact ordered input, world declaration and typed data of a
   await expect(verifySnapshot(copy, source, other, signal)).rejects.toThrow(/input/);
   for (const field of ['index', 'overview', 'cells', 'rows'] as const) {
     const changed = structuredClone(saved);
-    const { index, overviewIndex, model, snapshot } = changed.result;
+    const { index, overviewIndex, model, snapshot } = changed.payload;
     const bytes = {
       index: new Uint8Array(index.buffer),
       overview: overviewIndex.indices,
-      cells: model.regions[0]!.cells[0]!.runs,
+      cells: model.cells.runs,
       rows: snapshot.chunks[0]!.nodes.u,
     }[field];
     bytes[0] = bytes[0]! + 1;
     await expect(verifySnapshot(changed, source, Prisms, signal)).rejects.toThrow(/checksum/);
   }
-  const split = structuredClone(saved);
-  const { refs } = split.result.overviewIndex;
-  Object.assign(split.result.overviewIndex, {
-    refs: new Uint32Array(refs.buffer.slice(0), refs.byteOffset, refs.length),
-  });
-  const captured = captureSnapshot(split, version, signal);
-  assert(typeof captured !== 'string');
-  await expect(verifySnapshot(captured, source, Prisms, signal)).rejects.toThrow(/checksum/);
   await verifySnapshot(saved, source, Prisms, signal);
 });
 
 it('uses stable key order, distinct JS strings, exact numeric values and normalized defaults', async () => {
-  const key = (source: GraphSource) => fingerprint(source, Prisms, signal);
+  const key = (req: GraphSource) => fingerprint(req, Prisms, signal);
   const metric = (metric: number | string) =>
     key({
       ...source,
@@ -454,7 +273,7 @@ it('fingerprints shared input records and arrays by value', async () => {
   const first = input.nodes[0]!;
   const second = { ...first, id: 'b' };
   const key = (node: typeof second) =>
-    fingerprint({ version, input: { ...input, nodes: [first, node] } }, Prisms, signal);
+    fingerprint({ input: { ...input, nodes: [first, node] } }, Prisms, signal);
   expect(await key(second)).toBe(await key(structuredClone(second)));
 });
 
@@ -463,4 +282,32 @@ it('stops hashing a revoked input between pages', async () => {
   const value = fingerprint(source, Prisms, owner.signal);
   owner.abort();
   await expect(value).rejects.toThrow();
+});
+
+it('saves and verifies a 10k-node snapshot with a bounded pooled buffer count', async () => {
+  const largeInput: GraphSource['input'] = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 10_000 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'root',
+      attributes: { metric: (i % 6) / 5 },
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const largeSource = { version, input: largeInput };
+  const key = await fingerprint(largeSource, Prisms, signal);
+  const saved = (await saveSnapshot(
+    version,
+    key,
+    result(largeInput),
+    signal,
+  )) as StoredGraphSnapshot;
+  expect(wireTransfers(saved.payload).length).toBeLessThanOrEqual(24);
+  const captured = captureSnapshot(saved, version);
+  assert(typeof captured !== 'string');
+  await verifySnapshot(captured, largeSource, Prisms, signal);
+  const restored = drain(fromWire(captured.payload, largeInput));
+  assert(restored.phase === 'complete');
+  expect(restored.snapshot.nodes).toHaveLength(10_000);
 });

@@ -16,10 +16,10 @@ import { buildSummaries } from '../src/layout/summary.js';
 import { validateSnapshotSteps } from '../src/layout/validate-snapshot.js';
 import {
   produceGraph,
-  validateDelivery,
   type CompleteDelivery,
   type OverviewDelivery,
 } from '../src/progressive/delivery.js';
+import { validateDelivery } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
 import { ISO_HEIGHT } from '../src/viewport/geometry.js';
 import { transferList } from '../src/worker/protocol.js';

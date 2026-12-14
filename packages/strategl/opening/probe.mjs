@@ -49,20 +49,42 @@ function size(value) {
   return { useful, allocated, views, buffers: buffers.size };
 }
 
-export function createProbe(worker = false) {
+export function createProbe(worker = false, containers = null) {
   const channel = new BroadcastChannel('opening');
   const log = {};
   const deliveries = {};
   const chunks = new Map();
   let first;
-  let primaries;
+  let planFragments;
   const gate = Promise.withResolvers();
   let released = false;
   let finished = false;
   let trees = 0;
+  function hydratePrimaries({ owners, boxes }) {
+    return primaryGeometry(
+      boxes.map(([role, u, v, spanU, spanV], i) => {
+        const container = containers[owners[i]];
+        return {
+          fragmentId: 'p:' + container.id,
+          logicalContainerId: container.id,
+          spatialHostId: container.parentId ?? container.id,
+          role,
+          u,
+          v,
+          spanU,
+          spanV,
+        };
+      }),
+    );
+  }
   function record(key, value) {
     if (worker) {
       channel.postMessage({ key, value });
+    } else if (key === 'planFragments') {
+      log.primariesPromise = hydratePrimaries(value);
+      log.primariesPromise.then((digest) => {
+        log.primaries = digest;
+      });
     } else {
       log[key] = value;
     }
@@ -71,6 +93,11 @@ export function createProbe(worker = false) {
     if (data === 'continue') {
       released = true;
       gate.resolve();
+    } else if (data.key === 'planFragments') {
+      log.primariesPromise = hydratePrimaries(data.value);
+      log.primariesPromise.then((digest) => {
+        log.primaries = digest;
+      });
     } else {
       log[data.key] = data.value;
     }
@@ -109,16 +136,20 @@ export function createProbe(worker = false) {
       const histogram = {};
       for (const group of plan.groups) {
         const n = group.members.length;
-        if (n !== group.slots.length) {
+        const slotCount = group.slots.length >>> 1;
+        if (n !== slotCount) {
           throw new Error('Unbalanced slot group');
         }
         if (n > 1) {
           members += n;
-          slots += group.slots.length;
+          slots += slotCount;
           histogram[n] = (histogram[n] ?? 0) + 1;
         }
       }
-      primaries = primaryGeometry(plan.fragments);
+      planFragments = {
+        owners: Array.from(plan.fragmentOwners),
+        boxes: plan.fragments.map(({ role, u, v, spanU, spanV }) => [role, u, v, spanU, spanV]),
+      };
       record('plan', { worker, members, slots, histogram, trees });
     },
     finish() {
@@ -158,7 +189,7 @@ export function createProbe(worker = false) {
       };
     },
     async wait() {
-      record('primaries', await primaries);
+      record('planFragments', planFragments);
       record('held', true);
       const timeout = setTimeout(() => gate.reject(new Error('Opening barrier expired')), 120_000);
       try {

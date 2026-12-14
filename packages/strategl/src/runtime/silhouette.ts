@@ -123,6 +123,22 @@ export function traceSilhouette(
   v: number,
   baseZ: number,
 ): SilhouetteContour[] {
+  const world = (point: Point2): AssemblyPoint => [u + point[0], v + point[1], baseZ];
+  if (boxes.length === 1) {
+    const box = boxes[0]!;
+    const extent = Math.max(1, box.max[0], box.max[1], ISO_HEIGHT * box.max[2]);
+    const tolerance = 16 * Number.EPSILON * extent;
+    const poly = projectedBox(box);
+    const points: AssemblyPoint[] = [];
+    for (let i = 0; i < poly.length; i++) {
+      const a = poly[i]!;
+      const b = poly[(i + 1) % poly.length]!;
+      if (Math.hypot(b[0] - a[0], b[1] - a[1]) > tolerance) {
+        points.push(world(a));
+      }
+    }
+    return points.length >= 2 ? [{ points, closed: true }] : [];
+  }
   const polygons = boxes.map(projectedBox);
   let extent = 1;
   for (const box of boxes) {
@@ -132,7 +148,6 @@ export function traceSilhouette(
   const edges = boundaryEdges(polygons, tolerance);
   const used = new Uint8Array(edges.length);
   const contours: SilhouetteContour[] = [];
-  const world = (point: Point2): AssemblyPoint => [u + point[0], v + point[1], baseZ];
   for (let first = 0; first < edges.length; first++) {
     if (used[first]) {
       continue;

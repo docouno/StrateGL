@@ -1,8 +1,6 @@
-import type { ReadSignal } from '../guards.js';
 import {
   dispatchInput,
   getNativeInput,
-  interruptedInput,
   type InteractionController,
 } from '../interaction/controller.js';
 import type { PickResult } from '../interaction/pick.js';
@@ -28,7 +26,6 @@ interface RuntimeInputOptions {
     source: HitSource,
     xCss: number,
     yCss: number,
-    signal: ReadSignal,
     needsHit?: (id: string | null) => boolean,
     detail?: AssemblyDetail,
   ): PickResult | null;
@@ -97,11 +94,7 @@ export function attachRuntimeInput(
     needsHit?: (id: string | null) => boolean,
     detail?: AssemblyDetail,
   ): PickResult | null {
-    try {
-      return options.resolve(source, x, y, native.signal, needsHit, detail);
-    } catch (error) {
-      return interruptedInput(error);
-    }
+    return options.resolve(source, x, y, needsHit, detail);
   }
 
   function surfaceOwnsPoint(x: number, y: number): boolean {
@@ -286,13 +279,12 @@ export function attachRuntimeInput(
           if (!hit || press.generation !== generation) {
             continue;
           }
-          let deferred = !options.canResolve();
+          const deferred = !options.canResolve();
           if (!deferred && hit.kind === press.kind && !press.changed(targetId(hit))) {
             try {
-              deferred =
-                dispatchInput(controller, (input) =>
-                  input.applyClickHit(hit, toggle ? 'toggle' : 'replace'),
-                ) === null;
+              dispatchInput(controller, (input) =>
+                input.applyClickHit(hit, toggle ? 'toggle' : 'replace'),
+              );
             } catch (error) {
               if (!failed) {
                 failed = true;

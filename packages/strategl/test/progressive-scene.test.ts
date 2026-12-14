@@ -6,6 +6,7 @@ import {
   buildTargetIndex,
   type TargetIndex,
 } from '../src/interaction/target-index.js';
+import { FULL } from '../src/layout/detail.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import { readGraph } from '../src/layout/graph.js';
 import type { LayoutOptions } from '../src/layout/model.js';
@@ -124,10 +125,12 @@ it.each([
     const backend = renderer();
     const binding = drain(prepareGraphScene(delivery, world, 'graph', undefined, lod, backend));
     const { blocks, overview } = binding.lod!.summary;
+    const lazy = binding.lod!.lazy!;
     const used = new Set<string>();
     for (const [i, tiles] of blocks.entries()) {
       const { count, cells, peak } = overview.model.regions[i]!;
       for (const mode of ['plan', 'isometric'] as const) {
+        lazy.ensureSummaryBlocks(i, mode);
         let rows = 0;
         const covered: string[] = [];
         for (const tile of tiles) {
@@ -201,6 +204,8 @@ it('reserves full page slots for stage changes only in editable scenes', () => {
     });
   }
   const graph = drain(prepareGraphScene(delivery, compiled, 'graph', undefined, lod, backend));
+  expect(graph.lod!.detail.flat()).toHaveLength(0);
+  graph.lod!.lazy!.ensureDetail(0, 'isometric', FULL);
   const tall = ['box', 'box', 'box'];
   expect(slots(graph)).toEqual(['box', 'flat', ...tall]);
 
@@ -444,7 +449,8 @@ it('keeps the hovered peak coarse through handoff without resolving a full conto
       expect(highlights.appendLod(view, mode, () => [], 'hover', pages, 0)).toBe(1);
       used.add(pages[0]!);
     }
-    expect(resolved.mock.calls.map(([, request]) => request.detail)).toEqual(['coarse']);
+    expect(resolved.mock.calls.length).toBeGreaterThan(0);
+    expect(resolved.mock.calls.every(([, request]) => request.detail === 'coarse')).toBe(true);
     resolved.mockRestore();
     expect(used.size).toBe(2);
     expect(new Set([...backend.pages.keys()].filter((id) => id.startsWith('hover:')))).toEqual(

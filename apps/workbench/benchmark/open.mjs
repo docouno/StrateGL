@@ -155,6 +155,7 @@ async function prepare(page, session) {
     await session
       .send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'fullscreen' } })
       .catch(() => {});
+    await page.waitForTimeout(500);
   }
   await page.waitForFunction(
     ({ width, height, dpr }) =>
@@ -181,7 +182,9 @@ async function measure({ expected, ...options }, memory) {
   });
   const result = { trace, errors: [], transfers: [], samples: [] };
   let timer;
+  let sampling = Promise.resolve();
   let tracing = false;
+  let polling = false;
   try {
     await context.route('**/*', (route) => serve(route, fixture, memory));
     if (memory) {
@@ -204,12 +207,21 @@ async function measure({ expected, ...options }, memory) {
     await page.evaluate(initialize, options);
     await startTrace(client, memory);
     tracing = true;
+    polling = true;
     if (memory) {
-      const sample = async () => {
-        await sampleHeap(tab, result.samples);
-        if (tracing) {
-          timer = setTimeout(() => sample().catch((e) => result.errors.push(e.message)), 50);
-        }
+      const sample = () => {
+        sampling = sampleHeap(tab, result.samples)
+          .catch((e) => {
+            if (polling) {
+              result.errors.push(e.message);
+            }
+          })
+          .then(() => {
+            if (polling) {
+              timer = setTimeout(sample, 50);
+            }
+          });
+        return sampling;
       };
       await sample();
     }
@@ -241,13 +253,15 @@ async function measure({ expected, ...options }, memory) {
       }
     }
     if (memory) {
+      polling = false;
+      clearTimeout(timer);
+      await sampling;
       await sampleHeap(tab, result.samples);
       result.afterDispose = await page.evaluate(() => {
         window.engine.dispose();
         window.phase = 'disposed';
         return window.glStorage();
       });
-      clearTimeout(timer);
       await sampleHeap(tab, result.samples);
       if (result.afterDispose.bytes !== 0) {
         result.errors.push('Live GL allocations after disposal.');
@@ -275,7 +289,9 @@ async function measure({ expected, ...options }, memory) {
   } catch (error) {
     result.errors.push(String(error));
   } finally {
+    polling = false;
     clearTimeout(timer);
+    await sampling;
     try {
       if (tracing) {
         tracing = false;

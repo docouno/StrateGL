@@ -18,7 +18,7 @@ Open `/?scene=progressive-mixed&mode=plan&motion=reduce`. This small graph uses 
 
 Choose **Progressive · Flat 100k** or open `/?scene=progressive-100k`. This uses the same edge-free input and 32,000-instance limit as **LOD · Flat 100k**. Workbench supplies its own module Worker using `installLayoutWorker` from `strategl/worker`. Both progressive presets hand the input directly to the engine. A startup failure switches execution to the main thread.
 
-Pan or zoom while the graph opens. **Assets** enables specimen navigation after detail is ready. In **Controls**, choose **Revoke access** to clear the view and interaction state. Changing projection or theme keeps the view empty. **Reopen graph** supplies a fresh input and access version on the same canvas. The controls benchmark remains separate from the [cold opening measurements](opening-benchmark.md).
+Pan or zoom while the graph opens. The **Assets** tab displays a status message while loading or overviewing and shows the specimen catalog once detail is ready. In **Controls**, choose **Revoke access** to clear the view and interaction state. Changing projection or theme keeps the view empty. **Reopen graph** supplies a fresh input and access version on the same canvas. The controls benchmark remains separate from the [cold opening measurements](opening-benchmark.md).
 
 ## Selectable spatial summaries
 

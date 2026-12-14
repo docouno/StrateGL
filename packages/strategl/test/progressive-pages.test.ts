@@ -1,8 +1,9 @@
 import { expect, it, vi } from 'vitest';
+import { FULL } from '../src/layout/detail.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
 import { produceGraph, type GraphDelivery } from '../src/progressive/delivery.js';
-import type { RenderOverlay } from '../src/render/backend.js';
+import type { RenderBackend, RenderOverlay } from '../src/render/backend.js';
 import * as descriptors from '../src/render/descriptors.js';
 import { prepareGraphScene } from '../src/runtime/scene.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -28,60 +29,93 @@ function deliveryFor(phase: GraphDelivery['phase']) {
   throw new Error('Missing graph delivery');
 }
 
-it.each(['overview', 'complete'] as const)(
-  'pauses while preparing ground and rolls back a partial upload for %s',
-  (phase) => {
-    const delivery = deliveryFor(phase);
-    if (delivery.phase === 'complete') {
-      expect(delivery.snapshot.chunks).toHaveLength(1);
-      expect(delivery.snapshot.chunks[0]!.ground.fragmentIndex).toHaveLength(513);
-    }
-    const pages = new Set(['shown']);
-    let uploaded = 0;
-    const backend = {
-      state: 'ready' as const,
-      batchSceneChunks(apply: () => void) {
-        apply();
-      },
-      installSceneChunk(id: string, chunk: descriptors.ChunkData) {
-        pages.add(id);
-        if (chunk.source.ground?.length) {
-          uploaded++;
-        }
-      },
-      setChunk(id: string) {
-        pages.delete(id);
-      },
-    };
-    const world = compileWorldPack(Prisms);
-    const lod = { maxInstances: 100_000 };
-    const steps = prepareGraphScene(delivery, world, 'next', undefined, lod, backend);
-    // Count real surface descriptors between pauses, independently of machine speed.
-    const checked = vi.spyOn(descriptors, 'validateChunk');
-    const batches: number[] = [];
-    while (!uploaded && !steps.next().done) {
-      const fields = checked.mock.calls.filter(([chunk]) => chunk.ground?.length).length;
-      if (fields) {
-        batches.push(fields);
+it('pauses while preparing root ground and rolls back a partial upload for overview', () => {
+  const delivery = deliveryFor('overview');
+  const pages = new Set(['shown']);
+  let uploaded = 0;
+  const backend = {
+    state: 'ready' as const,
+    batchSceneChunks(apply: () => void) {
+      apply();
+    },
+    installSceneChunk(id: string, chunk: descriptors.ChunkData) {
+      pages.add(id);
+      if (chunk.source.ground?.length) {
+        uploaded++;
       }
-      checked.mockClear();
+    },
+    setChunk(id: string) {
+      pages.delete(id);
+    },
+  };
+  const world = compileWorldPack(Prisms);
+  const lod = { maxInstances: 100_000 };
+  const steps = prepareGraphScene(delivery, world, 'next', undefined, lod, backend);
+  const checked = vi.spyOn(descriptors, 'validateChunk');
+  const batches: number[] = [];
+  while (!uploaded && !steps.next().done) {
+    const fields = checked.mock.calls.filter(([chunk]) => chunk.ground?.length).length;
+    if (fields) {
+      batches.push(fields);
     }
-    checked.mockRestore();
-    expect(batches.length).toBeGreaterThan(1);
-    expect(Math.max(...batches)).toBeLessThanOrEqual(128);
-    const total = batches.reduce((a, b) => a + b, 0);
-    expect(uploaded).toBeGreaterThan(0);
-    expect(uploaded).toBeLessThan(total);
-    const candidate: Generator<void, unknown> = steps;
-    candidate.return(undefined);
-    expect([...pages]).toEqual(['shown']);
+    checked.mockClear();
+  }
+  checked.mockRestore();
+  expect(batches.length).toBeGreaterThan(1);
+  expect(Math.max(...batches)).toBeLessThanOrEqual(64);
+  const total = batches.reduce((a, b) => a + b, 0);
+  expect(uploaded).toBeGreaterThan(0);
+  expect(uploaded).toBeLessThan(total);
+  const candidate: Generator<void, unknown> = steps;
+  candidate.return(undefined);
+  expect([...pages]).toEqual(['shown']);
 
-    const retry = drain(prepareGraphScene(delivery, world, 'next', undefined, lod, backend));
-    const ground = retry.lod!.ground.flat();
-    expect(ground).toHaveLength(total);
-    expect(ground.every(({ id }) => pages.has(id))).toBe(true);
-  },
-);
+  const retry = drain(prepareGraphScene(delivery, world, 'next', undefined, lod, backend));
+  const ground = retry.lod!.ground.flat();
+  expect(ground).toHaveLength(total);
+  expect(ground.every(({ id }) => pages.has(id))).toBe(true);
+});
+
+it('stages only root ground for deep complete graphs and uploads child ground lazily on demand', () => {
+  const delivery = deliveryFor('complete');
+  if (delivery.phase !== 'complete') {
+    throw new Error('Expected complete delivery');
+  }
+  expect(delivery.snapshot.chunks).toHaveLength(1);
+  expect(delivery.snapshot.chunks[0]!.ground.fragmentIndex).toHaveLength(513);
+  const pages = new Set<string>();
+  const backend = {
+    state: 'ready' as const,
+    batchSceneChunks(apply: () => void) {
+      apply();
+    },
+    installSceneChunk(id: string) {
+      pages.add(id);
+    },
+    setChunk(id: string) {
+      pages.delete(id);
+    },
+  };
+  const binding = drain(
+    prepareGraphScene(
+      delivery,
+      compileWorldPack(Prisms),
+      'deep',
+      undefined,
+      { maxInstances: 100_000 },
+      backend,
+    ),
+  );
+  // Only root ground was uploaded eagerly; the 512 nested child ground regions remain lazy.
+  expect(binding.lod!.ground[0]).toHaveLength(1);
+  expect(binding.lod!.ground[1]).toHaveLength(0);
+  expect(binding.lod!.ground[512]).toHaveLength(0);
+  binding.lod!.lazy!.ensureGround(512);
+  expect(binding.lod!.ground[512]).toHaveLength(1);
+  expect(pages.has(binding.lod!.ground[512]![0]!.id)).toBe(true);
+  binding.release(backend as unknown as RenderBackend);
+  expect(pages.size).toBe(0);
+});
 
 it.each([
   { nodes: 48, ports: 4, split: false },
@@ -91,7 +125,7 @@ it.each([
   { nodes: 1, ports: 600, split: true },
   { nodes: 1, ports: 12_000, split: true },
 ])(
-  'bounds each step while preparing and uploading rings for $nodes × $ports ports',
+  'defers port rings until detail is demanded and splits pages cleanly for $nodes × $ports ports',
   ({ nodes, ports, split }) => {
     const input = {
       containers: [{ id: 'r', parentId: null }],
@@ -115,9 +149,7 @@ it.each([
       throw new Error('Missing complete graph');
     }
     expect(delivery.snapshot.chunks).toHaveLength(1);
-    const prepared: number[] = [];
-    const uploaded: number[] = [];
-    let segments = 0;
+    const pageSegments: number[] = [];
     let outlines = 0;
     let pages = 0;
     const backend = {
@@ -128,52 +160,37 @@ it.each([
       installSceneChunk(_id: string, _chunk: descriptors.ChunkData, overlay?: RenderOverlay) {
         if (overlay) {
           pages++;
-          segments += segmentCount(overlay.polylines, 'contact');
+          pageSegments.push(segmentCount(overlay.polylines, 'contact'));
           outlines += segmentCount(overlay.polylines, 'outline');
         }
       },
       setChunk() {},
     };
-    const lod = { maxInstances: 100_000 };
-    const steps = prepareGraphScene(
-      delivery,
-      compileWorldPack(Prisms),
-      'ports',
-      undefined,
-      lod,
-      backend,
+    const binding = drain(
+      prepareGraphScene(
+        delivery,
+        compileWorldPack(Prisms),
+        'ports',
+        undefined,
+        { maxInstances: 100_000 },
+        backend,
+      ),
     );
-    const checked = vi.spyOn(descriptors, 'checkLines');
-    let step = steps.next();
-    while (!step.done) {
-      const count = checked.mock.calls.reduce(
-        (sum, [lines]) => sum + segmentCount(lines, 'contact'),
-        0,
-      );
-      if (count) {
-        prepared.push(count);
-      }
-      checked.mockClear();
-      if (segments) {
-        uploaded.push(segments);
-        segments = 0;
-      }
-      step = steps.next();
-    }
-    checked.mockRestore();
+    // Detail overlays are never uploaded eagerly during cold opening.
+    expect(pages).toBe(0);
+    expect(binding.lod!.detail.flat()).toHaveLength(0);
+
+    binding.lod!.lazy!.ensureDetail(0, 'isometric', FULL);
     const total = nodes * ports * 16;
     expect(outlines).toBe(nodes * 4);
     if (nodes === 1) {
-      expect(step.value.lod!.detail.flat()).toHaveLength(1);
+      expect(binding.lod!.detail.flat()).toHaveLength(1);
     }
     expect(pages > 1).toBe(split);
-    for (const batches of [prepared, uploaded]) {
-      expect(batches.reduce((a, b) => a + b, 0)).toBe(total);
-      expect(batches.length > 1).toBe(split);
-      expect(Math.max(...batches)).toBeLessThanOrEqual(512 * 16);
-      const unit = ports > 512 ? 16 : ports * 16;
-      expect(batches.every((n) => n % unit === 0)).toBe(true);
-    }
+    expect(pageSegments.reduce((a, b) => a + b, 0)).toBe(total);
+    expect(Math.max(...pageSegments)).toBeLessThanOrEqual(512 * 16);
+    const unit = ports > 512 ? 16 : ports * 16;
+    expect(pageSegments.every((n) => n % unit === 0)).toBe(true);
   },
 );
 

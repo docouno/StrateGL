@@ -1,227 +1,180 @@
-import { check } from '../guards.js';
-import type { Box, GraphInput } from '../layout/graph.js';
-import { planLayout, finishLayout, type PlacementPlan } from '../layout/layout-graph.js';
-import type { LayoutOptions } from '../layout/model.js';
-import { buildOverviewIndexSteps, type OverviewIndex } from '../layout/overview-index.js';
-import { packSceneSteps } from '../layout/pack.js';
-import { SLOT_PITCH } from '../layout/shelves.js';
-import type {
-  PackedFragment,
-  PackedLandmark,
-  PackedNode,
-  SceneSnapshot,
-} from '../layout/snapshot.js';
-import { buildSpatialIndexSteps, type SpatialIndex } from '../layout/spatial-index.js';
-import {
-  prepareSummaries,
-  type SummaryCell,
-  type SummaryHierarchy,
-  type SummaryPeak,
-  type SummaryRegion,
-} from '../layout/summary.js';
-import { cellStats, createGrid, support } from '../layout/summary-grid.js';
+import { copyAttributeSteps } from '../layout/attributes.js';
+import { pathSpanColumns } from '../layout/columns.js';
+import { decodeEdges } from '../layout/edges.js';
+import type { GraphInput } from '../layout/graph.js';
+import type { Container, LayoutGraph, LayoutOptions, Port } from '../layout/model.js';
+import type { PackedFragment, PackedLandmark, PackedNode } from '../layout/snapshot.js';
+import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
+import { ReadBudget, readPortSteps } from '../layout/validation.js';
+import { extractGraphColumns } from '../worker/input.js';
 import { Prisms } from '../world/prisms.js';
-import { measureHeights, objectAt, type Heights, type HeightSource } from './heights.js';
-import { coverageChecksum } from './validate-grid.js';
-import { copyPeak } from './wire.js';
+import { resolveHeightSpec, type GraphObjects, type HeightSource } from './heights.js';
+import {
+  produceGraphFromColumns,
+  type ColumnarComplete,
+  type ColumnarDelivery,
+  type ColumnarOverview,
+  type CompleteDelivery,
+  type GraphDelivery,
+  type OverviewDelivery,
+} from './produce.js';
 
-export { validateDelivery } from './validate-delivery.js';
+export {
+  produceGraphFromColumns,
+  type ColumnarComplete,
+  type ColumnarDelivery,
+  type ColumnarOverview,
+  type CompleteDelivery,
+  type GraphDelivery,
+  type OverviewDelivery,
+};
 
-export interface OverviewDelivery {
-  readonly phase: 'overview';
-  readonly root: SummaryRegion;
-  readonly overviewIndex: OverviewIndex;
-  readonly peak: PackedNode | PackedLandmark | null;
-  /** Ranks grouped by center cell, independent of slot order. */
-  readonly members: Uint32Array<ArrayBuffer>;
-  /** Detects accidental changes to planned coverage and cell membership. */
-  readonly coverageChecksum: number;
-}
+const EMPTY_PORTS: readonly Port[] = Object.freeze([]);
+const EMPTY_ATTRS: Readonly<Record<string, never>> = Object.freeze({});
 
-export interface CompleteDelivery {
-  readonly phase: 'complete';
-  readonly snapshot: SceneSnapshot;
-  readonly index: SpatialIndex;
-  readonly overviewIndex: OverviewIndex;
-  readonly model: SummaryHierarchy;
-}
-
-export type GraphDelivery = OverviewDelivery | CompleteDelivery;
-
-function* prepareOverview(
-  input: GraphInput,
-  plan: PlacementPlan,
-  heights: Heights,
-): Generator<void, OverviewDelivery> {
-  const { values, peakRank, maximum } = heights;
-  const count = values.length;
-  const primary = plan.fragments[0]!;
-  const { u, v, spanU, spanV, logicalContainerId: id } = primary;
-  const bounds = {
-    minU: u,
-    minV: v,
-    minZ: 0,
-    maxU: u + spanU,
-    maxV: v + spanV,
-    maxHeightZ: maximum,
-  };
-  const fragment: PackedFragment = { ...primary, ports: primary.ports ?? [], bounds };
-  const grid = createGrid<PlacementPlan['groups'][number]>(fragment);
-  let peak: SummaryPeak | null = null;
-  let record: PackedNode | PackedLandmark | null = null;
-  let occupiedArea = 0;
-  let extent = 0;
-  const peakOwner = peakRank < 0 ? undefined : objectAt(input, peakRank).containerId;
-  let fragmentIndex = 0;
-  for (let i = 1; i < plan.fragments.length; i++) {
-    if (!(i % 2048)) {
-      yield;
-    }
-    const child = plan.fragments[i]!;
-    if (child.spatialHostId === id) {
-      extent = Math.max(extent, child.spanU, child.spanV);
-    }
-    if (child.logicalContainerId === peakOwner) {
-      fragmentIndex = i;
-    }
-  }
-  for (const group of plan.groups) {
-    const first = group.slots[0]!;
-    const cell = grid.center(first);
-    cell.group.push(group);
-    for (let i = 0; i < group.slots.length; i++) {
-      const slot = group.slots[i]!;
-      while (!grid.cover(slot)) {
-        yield;
-      }
-      if (i) {
-        check(grid.center(slot) === cell, 'Unresolved slots cross an overview cell');
-      }
-      occupiedArea += slot.spanU * slot.spanV;
-    }
-    const row = objectAt(input, group.members[0]!);
-    if (row.containerId === id) {
-      extent = Math.max(extent, SLOT_PITCH);
-    }
-    if (group.members[0] === peakRank) {
-      check(group.members.length === 1, 'Unresolved graph peak');
-      const owner = plan.fragments[fragmentIndex]!;
-      record = yield* copyPeak(input, peakRank);
-      peak = {
-        id: row.id,
-        address: null,
-        containerId: row.containerId,
-        fragmentIndex,
-        fragmentId: owner.fragmentId,
-        rank: peakRank,
-        ...('kind' in record ? { landmarkKind: record.kind } : {}),
-        u: first.u,
-        v: first.v,
-        spanU: first.spanU,
-        spanV: first.spanV,
-        heightEnvelope: Math.fround(row.heightEnvelope ?? 1),
-        height: values[peakRank]!,
-      };
-    }
-  }
-
-  const cells: SummaryCell[] = [];
-  const members = new Uint32Array(count);
-  const checksum = coverageChecksum(members, spanU, spanV, extent);
-  let at = 0;
-  let heightSum = 0;
-  // The slot and member lists have no pairwise correspondence. Only the
-  // promoted object has to be identified among the ordered support runs.
-  const slots: Box[] = [];
-  const heightsInCell: number[] = [];
-  for (const draft of yield* grid.ordered()) {
-    if (cells.length && !(cells.length % 256)) {
-      yield;
-    }
-    slots.length = 0;
-    heightsInCell.length = 0;
-    let maximum = 0;
-    for (const group of draft.group) {
-      for (const slot of group.slots) {
-        slots.push(slot);
-      }
-      for (const rank of group.members) {
-        members[at++] = rank;
-        heightsInCell.push(values[rank]!);
-        maximum = Math.max(maximum, Math.fround(objectAt(input, rank).heightEnvelope ?? 1));
-      }
-    }
-    slots.sort((a, b) => a.v - b.v || a.u - b.u);
-    const offset = peak ? slots.findIndex((slot) => slot.u === peak.u && slot.v === peak.v) : -1;
-    for (const slot of slots) {
-      checksum.slot(slot.u - u, slot.v - v, slot.spanU, slot.spanV);
-    }
-    checksum.cell(at - slots.length, slots.length, offset);
-    const cell = cellStats(support(fragment, draft, slots, maximum), heightsInCell, offset);
-    cells.push(cell);
-    heightSum += cell.heightSum;
-  }
-  check(at === count && !!peak === !!count, 'Incomplete graph overview');
-  const root: SummaryRegion = {
-    id,
-    kind: 'primary',
-    fragmentIndex: 0,
-    fragment,
-    bounds,
-    level: 0,
-    tileU: 0,
-    tileV: 0,
-    extent,
-    parent: -1,
-    end: 1,
-    children: [],
-    rows: [],
-    count,
-    occupiedArea,
-    density: occupiedArea / (spanU * spanV),
-    peak,
-    heightSum,
-    meanHeight: count ? heightSum / count : 0,
-    cells,
-  };
+function hydratePeak(
+  input: GraphObjects,
+  peak: SummaryPeak,
+  fragments?: readonly PackedFragment[],
+): SummaryPeak {
+  const { rank, fragmentIndex } = peak;
+  const isNode = rank < input.nodes.length;
+  const row = isNode ? input.nodes[rank]! : input.landmarks[rank - input.nodes.length]!;
+  const owner = fragments?.[fragmentIndex];
   return {
-    phase: 'overview',
-    root,
-    peak: record,
-    members,
-    coverageChecksum: checksum.value(),
-    overviewIndex: yield* buildOverviewIndexSteps([root], 0),
+    ...peak,
+    id: row.id,
+    containerId: row.containerId,
+    fragmentId: owner?.fragmentId ?? 'p:' + row.containerId,
+    ...(isNode ? {} : { landmarkKind: input.landmarks[rank - input.nodes.length]!.kind }),
   };
 }
 
-/** No continuation state is reachable through a transferred buffer. */
+function* copyPeakRecord(
+  input: GraphObjects,
+  rank: number,
+  budget: ReadBudget,
+): Generator<void, PackedNode | PackedLandmark> {
+  const isNode = rank < input.nodes.length;
+  const row = isNode ? input.nodes[rank]! : input.landmarks[rank - input.nodes.length]!;
+  const { id, containerId, ports, attributes } = row;
+  return {
+    id,
+    containerId,
+    ...(isNode ? {} : { kind: input.landmarks[rank - input.nodes.length]!.kind }),
+    ports: ports === undefined ? EMPTY_PORTS : yield* readPortSteps(ports, id, budget),
+    attributes:
+      attributes === undefined ? EMPTY_ATTRS : yield* copyAttributeSteps(attributes, false, budget),
+  };
+}
+
+/** Attach main-thread source identity records and edges to a ColumnarDelivery. */
+export function* attachSource(
+  delivery: ColumnarDelivery,
+  input: LayoutGraph,
+): Generator<void, GraphDelivery> {
+  const budget = new ReadBudget();
+  if (delivery.phase === 'overview') {
+    const rawPeak = delivery.root.peak;
+    const peak = rawPeak ? hydratePeak(input, rawPeak) : null;
+    const record = peak ? yield* copyPeakRecord(input, peak.rank, budget) : null;
+    return {
+      phase: 'overview',
+      root: { ...delivery.root, peak },
+      overviewIndex: delivery.overviewIndex,
+      peak: record,
+      members: delivery.members,
+      coverageChecksum: delivery.coverageChecksum,
+    };
+  }
+  const { snapshot, index, overviewIndex, model } = delivery;
+  const { fragments } = snapshot;
+  const hydratedPeaks = new Map<SummaryPeak, SummaryPeak>();
+  const regions = new Array<SummaryRegion>(model.regions.length);
+  for (let i = 0; i < model.regions.length; i++) {
+    if (i && !(i % 512)) {
+      yield;
+    }
+    const region = model.regions[i]!;
+    let peak = region.peak;
+    if (peak) {
+      let cached = hydratedPeaks.get(peak);
+      if (!cached) {
+        cached = hydratePeak(input, peak, fragments);
+        hydratedPeaks.set(peak, cached);
+      }
+      peak = cached;
+    }
+    regions[i] = peak === region.peak ? region : { ...region, peak };
+  }
+  const containers = new Array<Container>(input.containers.length);
+  for (let i = 0; i < input.containers.length; i++) {
+    if (budget.spent()) {
+      yield;
+    }
+    const { id, parentId } = input.containers[i]!;
+    containers[i] = { id, parentId };
+  }
+  const nodes = new Array<PackedNode>(input.nodes.length);
+  for (let i = 0; i < input.nodes.length; i++) {
+    if (i && !(i % 4096)) {
+      yield;
+    }
+    const { id, containerId, ports, attributes } = input.nodes[i]!;
+    nodes[i] = {
+      id,
+      containerId,
+      ports: ports === undefined ? EMPTY_PORTS : ports,
+      attributes: attributes === undefined ? EMPTY_ATTRS : attributes,
+    };
+  }
+  const landmarks = new Array<PackedLandmark>(input.landmarks.length);
+  for (let i = 0; i < input.landmarks.length; i++) {
+    if (i && !(i % 4096)) {
+      yield;
+    }
+    const { id, containerId, kind, ports, attributes } = input.landmarks[i]!;
+    landmarks[i] = {
+      id,
+      containerId,
+      kind,
+      ports: ports === undefined ? EMPTY_PORTS : ports,
+      attributes: attributes === undefined ? EMPTY_ATTRS : attributes,
+    };
+  }
+  const edges = input.edges;
+  const edgeSpans = pathSpanColumns(new Uint32Array(edges.length + 1), []);
+  return {
+    phase: 'complete',
+    snapshot: {
+      ...snapshot,
+      containers,
+      nodes,
+      landmarks,
+      edges,
+      edgeSpans,
+    },
+    index,
+    overviewIndex,
+    model: { ...model, regions },
+  };
+}
+
+/** Standalone producer used by unit tests and offline verification. */
 export function* produceGraph(
-  input: GraphInput,
+  input: LayoutGraph | GraphInput,
   layout: LayoutOptions,
   source: HeightSource = Prisms,
 ): Generator<void | GraphDelivery, void> {
-  const heights = yield* measureHeights(input, source);
-  const plan = yield* planLayout(input, layout, heights.peakRank);
-  const overview = yield* prepareOverview(input, plan, heights);
-  yield overview;
-  const { scene } = yield* finishLayout(plan);
-  const snapshot = yield* packSceneSteps(scene);
-  const index = yield* buildSpatialIndexSteps(snapshot);
-  const { regions, root, regionByFragment, regionByRank } = yield* prepareSummaries(
-    snapshot,
-    ({ chunk, kind, row }) => {
-      const rank =
-        snapshot.chunks[chunk]![kind].entityIndex[row]! +
-        (kind === 'nodes' ? 0 : snapshot.nodes.length);
-      return heights.values[rank]!;
-    },
-  );
-  const complete: CompleteDelivery = {
-    phase: 'complete',
-    snapshot,
-    index,
-    model: { regions, root, regionByFragment, regionByRank },
-    overviewIndex: yield* buildOverviewIndexSteps(regions, snapshot.geometryRevision),
-  };
-  yield complete;
+  const extracted = yield* extractGraphColumns(input, resolveHeightSpec(source));
+  const rawGraph: LayoutGraph = Array.isArray(input.edges)
+    ? (input as LayoutGraph)
+    : { ...input, edges: yield* decodeEdges((input as GraphInput).edges, input) };
+  for (const step of produceGraphFromColumns(extracted.columns, layout)) {
+    if (step) {
+      yield yield* attachSource(step, rawGraph);
+    } else {
+      yield;
+    }
+  }
 }

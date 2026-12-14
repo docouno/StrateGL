@@ -217,17 +217,32 @@ export function measureCell(
   replacement?: SummaryPeak,
 ): SummaryCell {
   const values = group.map(({ peak: current }) =>
-    replacement?.id === current.id ? replacement.height : current.height,
+    replacement !== undefined && replacement.rank === current.rank
+      ? replacement.height
+      : current.height,
   );
-  const peakOffset = group.findIndex(({ peak: current }) => current.id === peak?.id);
+  const peakOffset =
+    peak === null ? -1 : group.findIndex(({ peak: current }) => current.rank === peak.rank);
   return cellStats(geometry, values, peakOffset);
 }
 
 /** Physical slot order is unknown at the first reduction. Fold smaller
  * heights first and leave the maximum out of the residual when promoted. */
 export function cellStats(geometry: Support, values: number[], peakOffset: number): SummaryCell {
-  values.sort((a, b) => a - b);
   const count = values.length;
+  if (count <= 24) {
+    for (let i = 1; i < count; i++) {
+      const value = values[i]!;
+      let j = i - 1;
+      while (j >= 0 && values[j]! > value) {
+        values[j + 1] = values[j]!;
+        j--;
+      }
+      values[j + 1] = value;
+    }
+  } else {
+    values.sort((a, b) => a - b);
+  }
   const blockCount = peakOffset < 0 ? count : count - 1;
   let blockSum = 0;
   for (let i = 0; i < blockCount; i++) {
@@ -392,6 +407,123 @@ export function* buildGrid(
     }
     cells.push(cell);
     heightSum += cell.heightSum;
+  }
+  return { groups, cells, heightSum };
+}
+
+/**
+ * Exact bottom-up k-way merge of child grids sharing the same owning fragment.
+ * Disjoint cells are reused in O(1) (only adjusting peakOffset -> -1 in O(1) when
+ * a non-winning child's promoted peak is demoted); colliding cells across tile seams
+ * are merged and re-measured identically to buildGrid.
+ */
+export function* mergeChildGrids(
+  fragment: PackedFragment,
+  childGrids: readonly SummaryGrid[],
+  peak: SummaryPeak | null,
+): Generator<void, SummaryGrid> {
+  const k = childGrids.length;
+  const cursors = new Uint32Array(k);
+  const groups: GridMember[][] = [];
+  const cells: SummaryCell[] = [];
+  let heightSum = 0;
+  let emitted = 0;
+  const winners: number[] = [];
+
+  for (;;) {
+    let minV = Infinity;
+    let minU = Infinity;
+    winners.length = 0;
+    for (let c = 0; c < k; c++) {
+      const idx = cursors[c]!;
+      const list = childGrids[c]!.cells;
+      if (idx >= list.length) {
+        continue;
+      }
+      const cell = list[idx]!;
+      if (cell.v < minV || (cell.v === minV && cell.u < minU)) {
+        minV = cell.v;
+        minU = cell.u;
+        winners.length = 0;
+        winners.push(c);
+      } else if (cell.v === minV && cell.u === minU) {
+        winners.push(c);
+      }
+    }
+    if (winners.length === 0) {
+      break;
+    }
+    if (emitted && !(emitted & 511)) {
+      yield;
+    }
+    emitted++;
+    if (winners.length === 1) {
+      const c = winners[0]!;
+      const idx = cursors[c]!;
+      cursors[c] = idx + 1;
+      const srcCell = childGrids[c]!.cells[idx]!;
+      const srcGroup = childGrids[c]!.groups[idx]!;
+      let outCell = srcCell;
+      if (srcCell.peakOffset >= 0) {
+        const promotedMember = srcGroup[srcCell.peakOffset]?.peak;
+        if (promotedMember !== peak) {
+          // Demoting the child's peak to ordinary preserves heightSum and meanHeight bit-for-bit.
+          outCell = {
+            ...srcCell,
+            peakOffset: -1,
+            blockCount: srcCell.count,
+            blockHeight: srcCell.meanHeight,
+          };
+        }
+      }
+      cells.push(outCell);
+      groups.push(srcGroup);
+      heightSum += outCell.heightSum;
+    } else {
+      // Two or more children contributed to the same 8×8 summary cell across a tile seam.
+      const mergedGroup: GridMember[] = [];
+      let occupiedArea = 0;
+      let u = 0;
+      let v = 0;
+      let spanU = 0;
+      let spanV = 0;
+      for (let w = 0; w < winners.length; w++) {
+        const c = winners[w]!;
+        const idx = cursors[c]!;
+        cursors[c] = idx + 1;
+        const srcCell = childGrids[c]!.cells[idx]!;
+        const srcGroup = childGrids[c]!.groups[idx]!;
+        u = srcCell.u;
+        v = srcCell.v;
+        spanU = srcCell.spanU;
+        spanV = srcCell.spanV;
+        occupiedArea += srcCell.occupiedArea;
+        for (let m = 0; m < srcGroup.length; m++) {
+          mergedGroup.push(srcGroup[m]!);
+        }
+      }
+      mergedGroup.sort((a, b) => a.peak.v - b.peak.v || a.peak.u - b.peak.u);
+      const slots = mergedGroup.map(({ peak: p }) => p);
+      let maxHeightZ = 0;
+      for (const slot of slots) {
+        if (slot.heightEnvelope > maxHeightZ) {
+          maxHeightZ = slot.heightEnvelope;
+        }
+      }
+      const cell = measureCell(
+        support(
+          fragment,
+          { u, v, spanU, spanV, occupiedArea, group: mergedGroup },
+          slots,
+          maxHeightZ,
+        ),
+        mergedGroup,
+        peak,
+      );
+      cells.push(cell);
+      groups.push(mergedGroup);
+      heightSum += cell.heightSum;
+    }
   }
   return { groups, cells, heightSum };
 }

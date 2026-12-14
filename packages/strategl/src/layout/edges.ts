@@ -1,8 +1,6 @@
-import { afterRead } from '../guards.js';
 import { copyAttributeSteps } from './attributes.js';
 import type { Attributes, Edge, EdgeEnd, LayoutGraph, Port } from './model.js';
 import {
-  checkId,
   indexPortSteps,
   portNameSteps,
   ReadBudget,
@@ -36,27 +34,31 @@ export interface GraphEdges {
 
 /** Fixed-size tables keep four-byte ranks instead of two large string maps.
  * Compare full IDs even on a hash match. Spill unusually long probe chains. */
-class Ranks {
-  private readonly slots: Uint32Array;
-  private readonly spill = new Map<string, number>();
+export class Ranks {
+  readonly slots: Uint32Array;
+  readonly mask: number;
+  readonly spill: Map<string, number> = new Map();
   constructor(readonly ids: string[]) {
-    this.slots = new Uint32Array(2 ** Math.ceil(Math.log2(Math.max(1, ids.length * 2))));
+    const size = 2 ** Math.ceil(Math.log2(Math.max(1, ids.length * 2)));
+    this.slots = new Uint32Array(size);
+    this.mask = size - 1;
   }
 
   private slot(id: string): number {
     // Let the native map handle long keys instead of scanning a hub ID on every edge.
-    if (id.length > 128) {
+    const len = id.length;
+    if (len > 128) {
       return -1;
     }
     let hash = 2166136261;
-    for (let i = 0; i < id.length; i++) {
+    for (let i = 0; i < len; i++) {
       hash = Math.imul(hash ^ id.charCodeAt(i), 16777619);
     }
-    const mask = this.slots.length - 1;
+    const { slots, mask, ids } = this;
     for (let i = 0; i < 16; i++) {
       const index = (hash + i) & mask;
-      const value = this.slots[index]!;
-      if (!value || this.ids[value - 1] === id) {
+      const value = slots[index]!;
+      if (!value || ids[value - 1] === id) {
         return index;
       }
     }
@@ -67,35 +69,60 @@ class Ranks {
     if (typeof id !== 'string') {
       return undefined;
     }
-    const slot = this.slot(id);
-    if (slot < 0) {
-      return this.spill.get(id);
+    const len = id.length;
+    if (len <= 128) {
+      let hash = 2166136261;
+      for (let i = 0; i < len; i++) {
+        hash = Math.imul(hash ^ id.charCodeAt(i), 16777619);
+      }
+      const { slots, mask, ids } = this;
+      for (let i = 0; i < 16; i++) {
+        const value = slots[(hash + i) & mask]!;
+        if (!value) {
+          return undefined;
+        }
+        if (ids[value - 1] === id) {
+          return value - 1;
+        }
+      }
     }
-    const value = this.slots[slot]!;
-    return value ? value - 1 : undefined;
+    return this.spill.get(id);
   }
 
   add(id: string, rank: number, field: string): void {
-    checkId(id, field);
-    const slot = this.slot(id);
-    if (slot < 0) {
-      unique(this.spill, id, rank, field);
-    } else if (this.slots[slot]) {
-      throw new Error('Duplicate ' + field + ': ' + id);
-    } else {
-      this.slots[slot] = rank + 1;
+    if (typeof id !== 'string' || id.length === 0) {
+      throw new Error(`Invalid ${field}: expected a nonempty ID`);
     }
+    const len = id.length;
+    if (len <= 128) {
+      let hash = 2166136261;
+      for (let i = 0; i < len; i++) {
+        hash = Math.imul(hash ^ id.charCodeAt(i), 16777619);
+      }
+      const { slots, mask, ids } = this;
+      for (let i = 0; i < 16; i++) {
+        const index = (hash + i) & mask;
+        const value = slots[index]!;
+        if (!value) {
+          slots[index] = rank + 1;
+          ids[rank] = id;
+          return;
+        }
+        if (ids[value - 1] === id) {
+          throw new Error('Duplicate ' + field + ': ' + id);
+        }
+      }
+    }
+    unique(this.spill, id, rank, field);
     this.ids[rank] = id;
   }
 }
 
-/** Validate IDs and references once, before the worker takes ownership. */
+/** Validate IDs and references once, before placement. */
 export function* encodeEdges(
   graph: LayoutGraph,
   budget: ReadBudget = new ReadBudget(),
 ): Generator<void, GraphEdges> {
-  const { signal } = budget;
-  signal?.throwIfAborted();
   const { nodes, landmarks, containers, edges } = graph;
   const tables = { nodes, landmarks, containers, edges };
   for (const key of ['nodes', 'landmarks', 'containers', 'edges'] as const) {
@@ -106,7 +133,7 @@ export function* encodeEdges(
   uint32(nodes.length + landmarks.length + containers.length, 'entity count');
   const ranks = new Ranks(new Array<string>(nodes.length + landmarks.length + containers.length));
   const ports = new Map<number, Map<string, Port>>();
-  const size = afterRead(edges.length, signal);
+  const size = edges.length;
   type Owner = Pick<LayoutGraph['nodes'][number], 'id' | 'ports' | 'footprint' | 'heightEnvelope'>;
   for (const key of ['containers', 'nodes', 'landmarks'] as const) {
     const rows = tables[key];
@@ -115,7 +142,6 @@ export function* encodeEdges(
     for (let i = 0; i < rows.length; i++) {
       if (budget.spent()) {
         yield;
-        signal?.throwIfAborted();
       }
       const row = readRow<Owner>(rows, i, key);
       const { id, ports: names } = row;
@@ -153,8 +179,7 @@ export function* encodeEdges(
     if (!end || typeof end !== 'object') {
       throw new Error(`Invalid edge endpoint ${field} of ${id}`);
     }
-    const entityId = afterRead(end.entityId, signal);
-    const portId = afterRead(end.portId, signal);
+    const { entityId, portId } = end;
     const rank = ranks.get(entityId);
     if (rank === undefined || (portId !== undefined && !ports.get(rank)?.has(portId))) {
       throw new Error(`Unknown edge endpoint ${field} of ${id}`);
@@ -173,15 +198,9 @@ export function* encodeEdges(
   for (let i = 0; i < size; i++) {
     if (budget.spent()) {
       yield;
-      signal?.throwIfAborted();
     }
-    const edge = readRow(edges, i, 'edges', signal);
-    const id = afterRead(edge.id, signal);
-    const directed = afterRead(edge.directed, signal);
-    const source = afterRead(edge.source, signal);
-    const target = afterRead(edge.target, signal);
-    const weight = afterRead(edge.weight, signal);
-    const metadata = afterRead(edge.metadata, signal);
+    const edge = readRow(edges, i, 'edges');
+    const { id, directed, source, target, weight, metadata } = edge;
     seen.add(id, i, 'edge.id');
     if (typeof directed !== 'boolean') {
       throw new Error('Invalid directed flag: ' + id);
@@ -211,10 +230,8 @@ export function* decodeEdges(
   { nodes, landmarks, containers }: Omit<LayoutGraph, 'edges'>,
 ): Generator<void, Edge[]> {
   if (!rows) {
-    // The worker does not need edge metadata. The receiver has the original rows.
     return [];
   }
-  // Layout, cache and delivery validation share one private set of edge records.
   if (rows.decoded) {
     return rows.decoded;
   }

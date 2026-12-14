@@ -1,4 +1,3 @@
-import { afterRead, type ReadSignal } from '../guards.js';
 import type { Attributes, Scalar } from './model.js';
 import type { PackedAttributes } from './snapshot.js';
 import type { ReadBudget } from './validation.js';
@@ -8,18 +7,10 @@ export function readAttribute(
   attributes: PackedAttributes | undefined,
   key: string,
 ): Scalar | undefined {
-  return readSnapshotAttribute(attributes, key);
-}
-
-export function readSnapshotAttribute(
-  attributes: PackedAttributes | undefined,
-  key: string,
-  signal?: ReadSignal,
-): Scalar | undefined {
   return attributes !== undefined &&
-    afterRead(Object.prototype.toString.call(attributes), signal) === '[object Object]' &&
-    afterRead(Object.hasOwn(attributes, key), signal)
-    ? afterRead(attributes[key], signal)
+    Object.prototype.toString.call(attributes) === '[object Object]' &&
+    Object.hasOwn(attributes, key)
+    ? attributes[key]
     : undefined;
 }
 
@@ -61,35 +52,34 @@ function checkScalar(key: string, value: Scalar): void {
   }
 }
 
+export function checkAttributes(input: Attributes, metadata: boolean): void {
+  if (Object.prototype.toString.call(input) !== '[object Object]') {
+    throw new Error(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
+  }
+  for (const key of Object.keys(input)) {
+    const value = input[key]!;
+    if (metadata) {
+      checkScalar(key, value);
+    } else {
+      checkAttribute(key, value);
+    }
+  }
+}
+
 export function* copyAttributeSteps(
   input: Attributes,
   metadata: boolean,
   budget: ReadBudget,
 ): Generator<void, Record<string, Scalar>> {
-  const { signal } = budget;
-  signal?.throwIfAborted();
-  const tag = Object.prototype.toString.call(input);
-  signal?.throwIfAborted();
-  if (tag !== '[object Object]') {
+  if (Object.prototype.toString.call(input) !== '[object Object]') {
     throw new Error(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
   }
-  const keys = Object.getOwnPropertyNames(input);
-  signal?.throwIfAborted();
-  // Match Object.entries: a previous getter can change a later key's
-  // enumerability. Read one value at a time so cancellation stops the copy.
   const copy: Record<string, Scalar> = {};
-  for (const key of keys) {
+  for (const key of Object.keys(input)) {
     if (budget.spent()) {
       yield;
-      signal?.throwIfAborted();
-    }
-    const enumerable = Object.prototype.propertyIsEnumerable.call(input, key);
-    signal?.throwIfAborted();
-    if (!enumerable) {
-      continue;
     }
     const value = input[key]!;
-    signal?.throwIfAborted();
     if (metadata) {
       checkScalar(key, value);
     } else {

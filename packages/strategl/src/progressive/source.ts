@@ -1,6 +1,8 @@
-import { afterRead, check, type ReadSignal } from '../guards.js';
+import { check } from '../guards.js';
+import type { GraphInstallation } from '../interaction/controller.js';
 import type { LayoutGraph, LayoutOptions } from '../layout/model.js';
-import type { CompleteDelivery } from './delivery.js';
+
+export type { GraphInstallation } from '../interaction/controller.js';
 
 /** Opaque host keys. Change the corresponding key whenever the authorized input changes. */
 export interface GraphVersion {
@@ -11,14 +13,13 @@ export interface GraphVersion {
   readonly layout: string;
 }
 
-export function copyVersion(value: GraphVersion, signal?: ReadSignal): GraphVersion {
-  signal?.throwIfAborted();
+export function copyVersion(value: GraphVersion): GraphVersion {
   const version = {
-    source: afterRead(value.source, signal),
-    view: afterRead(value.view, signal),
-    data: afterRead(value.data, signal),
-    access: afterRead(value.access, signal),
-    layout: afterRead(value.layout, signal),
+    source: value.source,
+    view: value.view,
+    data: value.data,
+    access: value.access,
+    layout: value.layout,
   };
   for (const key of Object.values(version)) {
     check(typeof key === 'string' && key.length > 0, 'Invalid graph version');
@@ -36,11 +37,6 @@ export function sameVersion(a: GraphVersion, b: GraphVersion): boolean {
   );
 }
 
-declare const identity: unique symbol;
-
-/** Compare by reference. Never persist an installation with a snapshot. */
-export type GraphInstallation = { readonly [identity]: true };
-
 export type GraphState =
   | { readonly stage: 'revoked'; readonly installation: GraphInstallation }
   | {
@@ -51,15 +47,44 @@ export type GraphState =
       readonly reason?: string;
     };
 
-export const GRAPH_SNAPSHOT_FORMAT = 'strategl.graph.3';
+export const GRAPH_SNAPSHOT_FORMAT = 'strategl.graph.1';
 
-/** A structured-cloneable, host-owned copy of one complete delivery. */
+declare const snapshotBrand: unique symbol;
+
+/**
+ * Opaque, structured-cloneable snapshot of one complete graph delivery.
+ * Store it with IndexedDB or structured clone and pass it back via `GraphSource.initialSnapshot`.
+ */
 export interface GraphSnapshot {
   readonly format: typeof GRAPH_SNAPSHOT_FORMAT;
   readonly version: GraphVersion;
-  readonly fingerprint: string;
-  readonly result: CompleteDelivery;
-  readonly checksum: string;
+  readonly [snapshotBrand]: true;
+}
+
+export interface WorkerMessageEvent {
+  readonly data: unknown;
+}
+
+/** Structural subset of the Web Worker API compatible with DOM Workers and custom test doubles. */
+export interface WorkerLike {
+  postMessage(message: unknown, transfer: ArrayBuffer[]): void;
+  addEventListener(type: 'message', listener: (event: WorkerMessageEvent) => void): void;
+  addEventListener(type: 'error' | 'messageerror', listener: (event: object) => void): void;
+  removeEventListener(type: 'message', listener: (event: WorkerMessageEvent) => void): void;
+  removeEventListener(type: 'error' | 'messageerror', listener: (event: object) => void): void;
+  terminate(): void;
+}
+
+/** Structural subset of AbortSignal accepted by progressive graph sources. */
+export interface AbortSignalLike {
+  readonly aborted: boolean;
+  readonly reason?: unknown;
+  addEventListener(
+    type: 'abort',
+    listener: () => void,
+    options?: { readonly once?: boolean },
+  ): void;
+  removeEventListener(type: 'abort', listener: () => void): void;
 }
 
 export interface GraphSource {
@@ -68,9 +93,6 @@ export interface GraphSource {
   readonly layout?: LayoutOptions;
   readonly initialSnapshot?: GraphSnapshot;
   readonly onSnapshot?: (snapshot: GraphSnapshot) => void;
-  readonly workerFactory?: () => BrowserType<'Worker'>;
-  readonly signal?: BrowserType<'AbortSignal'>;
+  readonly workerFactory?: () => WorkerLike;
+  readonly signal?: AbortSignalLike;
 }
-
-type BrowserType<Key extends string> =
-  typeof globalThis extends Record<Key, { prototype: infer T }> ? T : never;
