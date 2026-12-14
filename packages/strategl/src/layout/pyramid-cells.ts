@@ -2,7 +2,13 @@ import { check } from '../guards.js';
 import { fitsVolumeExtent } from '../render/limits.js';
 import type { Box } from './graph.js';
 import type { InternalPyramidEntry, InternalPyramidSummary } from './pyramid-format.js';
-import { RUN_STRIDE, checkGridBox, gridFor, type SummaryCell } from './summary-grid.js';
+import {
+  RUN_STRIDE,
+  checkDisjoint,
+  checkGridBox,
+  gridFor,
+  type SummaryCell,
+} from './summary-grid.js';
 
 function intersection(a: Box, b: Box): number {
   const width = Math.min(a.u + a.spanU, b.u + b.spanU) - Math.max(a.u, b.u);
@@ -21,12 +27,19 @@ function sameSum(a: number, b: number, count: number): boolean {
   return Math.abs(a - b) <= Number.EPSILON * (2 * count + 2) * Math.max(a, b);
 }
 
+/** Match the page-envelope upper padding used by runtime volume batches. */
+function pageHeightCap(z: number): number {
+  const hi = z + z * (8 * Number.EPSILON);
+  return hi + hi * (8 * Number.EPSILON);
+}
+
 function checkHeights(c: SummaryCell, s: InternalPyramidSummary, promoted: boolean): void {
   const { count, heightSum, meanHeight, maxHeight, blockCount, blockHeight } = c;
   const peak = s.peak!;
   const rest = count - Number(promoted);
   check(
-    maxHeight >= 0 &&
+    fitsVolumeExtent(c.bounds.maxHeightZ) &&
+      maxHeight >= 0 &&
       maxHeight <= peak.height &&
       (!promoted || maxHeight === peak.height) &&
       maxHeight <= c.bounds.maxHeightZ &&
@@ -37,7 +50,8 @@ function checkHeights(c: SummaryCell, s: InternalPyramidSummary, promoted: boole
       fitsVolumeExtent(blockHeight) &&
       (blockHeight <= peak.height || sameSum(blockHeight, peak.height, blockCount)) &&
       (blockHeight <= c.bounds.maxHeightZ ||
-        sameSum(blockHeight, c.bounds.maxHeightZ, blockCount)) &&
+        (blockHeight <= pageHeightCap(c.bounds.maxHeightZ) &&
+          sameSum(blockHeight, c.bounds.maxHeightZ, blockCount))) &&
       (blockCount !== 0 || blockHeight === 0),
     'Invalid pyramid cell heights',
   );
@@ -232,6 +246,7 @@ export function validatePyramidCells(s: InternalPyramidSummary): Box[] {
     'Inconsistent pyramid cell totals',
   );
   if (!grid.far) {
+    checkDisjoint(exact, 0);
     check(
       exact.reduce((total, item) => total + item.spanU * item.spanV, 0) === area,
       'Incomplete pyramid support area',

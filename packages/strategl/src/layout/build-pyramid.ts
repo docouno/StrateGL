@@ -149,10 +149,9 @@ export function buildLayoutPyramid(
 ): PyramidRef {
   const version = snapshotPyramidVersion(options.version);
   const limits = snapshotPyramidLimits(options.limits);
+  const { worldPack } = options;
   const world =
-    options.worldPack === undefined
-      ? defaultPrismsHeightResolver()
-      : compileHeightResolver(options.worldPack);
+    worldPack === undefined ? defaultPrismsHeightResolver() : compileHeightResolver(worldPack);
   const { leaves, parents, fragments, order, members, starts, rowCounts, terminal } = prepare(
     graph,
     options.layout,

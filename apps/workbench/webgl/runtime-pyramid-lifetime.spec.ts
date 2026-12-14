@@ -673,3 +673,152 @@ test('aborts pending pyramid request and rotates interaction before onStateChang
     },
   });
 });
+
+test('handles mount throw without spurious disposed state, reentrant idle pack switch, detached install failure, and throwing loading subscriber', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const proof = await page.evaluate(async ({ root, bytes }) => {
+    const { host, api, mount, pack, layout, scene, step, ticks } = window.runtimeLab;
+    const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+    const lod = { maxInstances: 32_000 };
+
+    // 1. Throwing inside onPyramidStateChange('loading') during mount must NOT fire onStateChange('disposed').
+    const mountBackendStates: string[] = [];
+    let mountThrew = false;
+    try {
+      api.mount(host, {
+        scene: {
+          limits,
+          source: { root, loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer) },
+        },
+        lod,
+        onStateChange: (state) => mountBackendStates.push(state),
+        onPyramidStateChange() {
+          throw new Error('mount-boom');
+        },
+      });
+    } catch (error) {
+      mountThrew = (error as Error).message === 'mount-boom';
+    }
+
+    // 2. Reentrant idle setWorldPack inside setScene(snapshot) and setWorldPack must not crash or overwrite newer pack.
+    const packB = { ...pack(), id: 'pack-b' };
+    const engine = mount({ scene: layout.packScene(scene()) });
+    for (let i = 0; i < 60 && engine.getStats().state !== 'ready'; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    engine.setScene(null);
+    let reentrantSceneRejected = false;
+    try {
+      engine.setScene(layout.packScene(scene()), {
+        lod: {
+          get maxInstances() {
+            engine.setWorldPack(packB);
+            return 1000;
+          },
+        },
+      });
+    } catch (error) {
+      reentrantSceneRejected = error instanceof RangeError;
+    }
+    const afterReentrantScene = {
+      rejected: reentrantSceneRejected,
+      state: engine.getStats().state,
+      hasTarget: engine.interaction.getTarget('test-0') !== null,
+    };
+    const stalePackA = {
+      ...pack(),
+      get id() {
+        engine.setWorldPack(api.Prisms);
+        return 'pack-a';
+      },
+    };
+    engine.setWorldPack(stalePackA);
+    const reentrantPackBPreserved = engine.specimens.every((s) => s.assembly !== 'fixture');
+
+    // 3. Throwing loading subscriber on first ready frame must still deliver onPyramidStateChange('ready').
+    const pyramidStates: string[] = [];
+    let resolveSub!: (buffer: ArrayBuffer) => void;
+    engine.dispose();
+    const subEngine = mount({
+      scene: {
+        limits,
+        source: {
+          root,
+          loadPart: () =>
+            new Promise<ArrayBuffer>((resolve) => {
+              resolveSub = resolve;
+            }),
+        },
+      },
+      lod,
+      onPyramidStateChange: (status) => pyramidStates.push(status.state),
+    });
+    subEngine.interaction.subscribe(() => {
+      throw new Error('subscriber-boom');
+    });
+    resolveSub(Uint8Array.from(bytes).buffer);
+    for (let i = 0; i < 60; i++) {
+      await ticks(1);
+      try {
+        step();
+      } catch {
+        // Expected throw from loading subscriber on first presentation.
+      }
+      if (subEngine.getStats().pyramid?.state === 'ready') {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const readyDelivered = pyramidStates.includes('ready');
+    subEngine.dispose();
+
+    // 4. Async install() failure (surface moved to a windowless document) must transition pyramid to 'error'.
+    const failStates: string[] = [];
+    let resolveDetached!: (buffer: ArrayBuffer) => void;
+    const detachedHost = document.body.appendChild(document.createElement('div'));
+    detachedHost.style.width = '320px';
+    detachedHost.style.height = '240px';
+    const failEngine = api.mount(detachedHost, {
+      scene: {
+        limits,
+        source: {
+          root,
+          loadPart: () =>
+            new Promise<ArrayBuffer>((resolve) => {
+              resolveDetached = resolve;
+            }),
+        },
+      },
+      lod,
+      onPyramidStateChange: (status) => failStates.push(status.state),
+    });
+    document.implementation.createHTMLDocument('detached').body.append(detachedHost);
+    resolveDetached(Uint8Array.from(bytes).buffer);
+    for (let i = 0; i < 40 && failEngine.getStats().pyramid?.state === 'loading'; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const detachedFinalState = failEngine.getStats().pyramid?.state ?? null;
+    failEngine.dispose();
+
+    return {
+      mountThrew,
+      mountBackendStates,
+      afterReentrantScene,
+      reentrantPackBPreserved,
+      readyDelivered,
+      failStates,
+      detachedFinalState,
+    };
+  }, delivery());
+  expect(proof).toEqual({
+    mountThrew: true,
+    mountBackendStates: [],
+    afterReentrantScene: { rejected: true, state: 'ready', hasTarget: false },
+    reentrantPackBPreserved: true,
+    readyDelivered: true,
+    failStates: ['loading', 'error'],
+    detachedFinalState: 'error',
+  });
+});

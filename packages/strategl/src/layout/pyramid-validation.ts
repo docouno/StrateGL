@@ -317,13 +317,11 @@ function checkChildren(part: InternalPyramidPart, owners: Set<string>, supports:
     'Incomplete pyramid coverage',
   );
   const known = cuts.flat();
-  if (children.length === 1) {
-    if (sameBox(s.fragment, children[0]!.summary.fragment)) {
-      check(
-        samePyramidValue(s.cells, children[0]!.summary.cells),
-        'Pyramid grid differs from its single child',
-      );
-    }
+  if (children.length === 1 && sameBox(s.fragment, children[0]!.summary.fragment)) {
+    check(
+      samePyramidValue(s.cells, children[0]!.summary.cells),
+      'Pyramid grid differs from its single child',
+    );
   } else if (!s.cells[0]?.far) {
     // A near parent fits the same 16-by-16 limit for every contained child.
     // Different physical anchors can still put a footprint in a different cell.

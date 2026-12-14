@@ -4,6 +4,7 @@ import {
   layoutGraph,
   openPyramidPart,
   packScene,
+  type LayoutGraph,
   type Point,
 } from '../src/layout.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
@@ -383,6 +384,9 @@ it('matches lightweight height resolution identically to compileWorldPack across
   const customPack = {
     ...Prisms,
     id: 'height-parity',
+    landmarks: {
+      hub: Prisms.node,
+    },
     assemblies: Prisms.assemblies.map((assembly) => ({
       ...assembly,
       variants: assembly.variants.map((variant) => ({
@@ -401,9 +405,17 @@ it('matches lightweight height resolution identically to compileWorldPack across
         source: { type: 'node' as const, footprint: [1, 1] as const, heightEnvelope: 1 },
         attributes: {},
       },
-      {
+      ...[0.1, 0.3, 0.5, 0.7, 0.9].map((metric) => ({
         source: { type: 'node' as const, footprint: [2, 3] as const, heightEnvelope: 4 },
-        attributes: { metric: 0.9, scale: 0.5 },
+        attributes: { metric, scale: 0.5 },
+      })),
+      {
+        source: { type: 'node' as const, footprint: [1, 1] as const, heightEnvelope: 3 },
+        attributes: { metric: 0.8, scale: -2 },
+      },
+      {
+        source: { type: 'node' as const, footprint: [1, 1] as const, heightEnvelope: 3 },
+        attributes: { metric: 0.8, scale: 5 },
       },
       {
         source: { type: 'node' as const, footprint: [1, 1] as const, heightEnvelope: 0 },
@@ -416,7 +428,7 @@ it('matches lightweight height resolution identically to compileWorldPack across
           footprint: [3, 2] as const,
           heightEnvelope: 5,
         },
-        attributes: { scale: 0.75 },
+        attributes: { metric: 0.6, scale: 0.75 },
       },
       {
         source: {
@@ -492,4 +504,61 @@ it('elects n12 over n9 on tied root peak heights identically between local summa
   expect(part.summary.peak?.id).toBe('n12');
   expect(local.regions[0]!.peak?.id).toBe('n12');
   expect(part.children.map((c) => c.summary.peak?.id)).toEqual(['n12', 'n9']);
+});
+
+it('preserves weighted-edge ordering and rejects invalid edges even when buildLayoutPyramid drops edges', () => {
+  const weighted: LayoutGraph = {
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'B', parentId: 'R' },
+    ],
+    nodes: [
+      { id: 'n0', containerId: 'A' },
+      { id: 'n1', containerId: 'A' },
+      { id: 'n2', containerId: 'B' },
+    ],
+    landmarks: [{ id: 'l0', containerId: 'B', kind: 'hub', footprint: [3, 2], heightEnvelope: 4 }],
+    edges: [
+      {
+        id: 'e0',
+        source: { entityId: 'n0' },
+        target: { entityId: 'n2' },
+        directed: true,
+        weight: 5,
+      },
+      {
+        id: 'e1',
+        source: { entityId: 'n1' },
+        target: { entityId: 'l0' },
+        directed: true,
+        weight: 2,
+      },
+    ],
+  };
+  let rootBytes!: ArrayBuffer;
+  const ref = buildLayoutPyramid(weighted, { limits, version }, (_, bytes) => {
+    rootBytes = bytes;
+  });
+  const part = openPyramidPart(rootBytes, { kind: 'root', ref }, limits);
+  const local = packScene(layoutGraph(weighted).scene);
+  const localTree = buildSummaries(local, () => 1);
+  expect(part.summary.bounds).toEqual(localTree.regions[0]!.bounds);
+  expect(part.children.map((c) => ({ id: c.summary.id, bounds: c.summary.bounds }))).toEqual(
+    localTree.regions.filter((r) => r.parent === 0).map((r) => ({ id: r.id, bounds: r.bounds })),
+  );
+  // Negative edge weights must still be rejected by buildLayoutPyramid even with keepEdges=false.
+  const invalidEdge: LayoutGraph = {
+    ...weighted,
+    edges: [
+      {
+        id: 'bad',
+        source: { entityId: 'n0' },
+        target: { entityId: 'n1' },
+        directed: true,
+        weight: -1,
+      },
+    ],
+  };
+  expect(() => buildLayoutPyramid(invalidEdge, { limits, version }, () => {})).toThrow();
 });

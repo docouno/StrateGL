@@ -1,4 +1,4 @@
-import type { ChannelMapping, Scalar } from '../layout/model.js';
+import type { ChannelMapping } from '../layout/model.js';
 import type { PackedAttributes } from '../layout/snapshot.js';
 import { fitsVolumeExtent } from '../render/limits.js';
 import { normalizedBox } from './geometry.js';
@@ -243,5 +243,3 @@ export function compileHeightResolver(rawPack: WorldPack): HeightResolver {
   }
   return makeResolver(id, node, fallback, landmarks);
 }
-
-export type HeightAttribute = Scalar;

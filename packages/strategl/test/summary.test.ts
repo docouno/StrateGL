@@ -742,7 +742,7 @@ it('streams complete and partial reduction levels in the same order as the edita
 });
 
 it('leaves far grids untouched when preparePatch is discarded without commit and handles dense multi-cell buckets', () => {
-  const count = 300;
+  const count = 1100;
   const graph: LayoutGraph = {
     containers: [{ id: 'R', parentId: null }],
     nodes: Array.from({ length: count }, (_, i) => ({
@@ -755,27 +755,55 @@ it('leaves far grids untouched when preparePatch is discarded without commit and
     edges: [],
   };
   const { scene } = layoutGraph(graph, { minFreeSlots: 0 });
-  const snapshot = packScene(scene);
-  const heights = scene.nodes.map((_, i) => (i === 0 ? 5 : i === 1 ? 4 : 1 + (i % 5) * 0.2));
+  // Widen the primary fragment so step = 32 and n0 spans >= 2 dense far buckets (> 16 members each).
+  const snapshot = packScene({ ...scene, fragments: [{ ...scene.fragments[0]!, spanU: 512 }] });
+  const heights = scene.nodes.map((_, i) => (i === 0 ? 5 : i === 500 ? 4.5 : 1 + (i % 5) * 0.2));
   const model = summarize(snapshot, heights);
   const root = model.regions[0]!;
   expect(root).not.toHaveProperty('exact');
   expect(root).not.toHaveProperty('cullingBounds');
   expect(root.cells[0]!.far).toBe(true);
+  const n0 = scene.placements.find((p) => p.entityId === 'n0')!;
+  const touched = root.cells.filter(
+    (c) => c.u < n0.u + 48 && c.u + c.spanU > n0.u && c.v < n0.v + 12 && c.v + c.spanV > n0.v,
+  );
+  // Prove n0 intersects at least two dense buckets with > 16 members (levels.length >= 2).
+  expect(touched.filter((c) => c.count > 16).length).toBeGreaterThanOrEqual(2);
   const before = structuredClone(root.cells);
   const beforePeak = structuredClone(root.peak);
 
-  // Discard a multi-cell peak demotion without committing: state must remain identical.
+  // Discard a multi-cell peak demotion (which would elect n500 in another dense bucket) without commit.
   const discarded = model.preparePatch('n0', 0.5)!;
   expect(discarded.changes.length).toBeGreaterThan(0);
   expect(root.cells).toEqual(before);
   expect(root.peak).toEqual(beforePeak);
 
-  // A subsequent committed edit on the same multi-cell object must match a fresh build.
-  const committed = model.preparePatch('n0', 0.25)!;
-  committed.commit();
+  // Commit an edit on a different node in a dense bucket touched by n0: any leaked in-place mutation
+  // from the discarded patch would corrupt the bucket levels and fail parity with a fresh build.
+  const siblingIndex = scene.placements.findIndex(
+    (p, idx) =>
+      idx > 0 &&
+      idx !== 500 &&
+      p.u >= touched[0]!.u &&
+      p.u < touched[0]!.u + touched[0]!.spanU &&
+      p.v >= touched[0]!.v &&
+      p.v < touched[0]!.v + touched[0]!.spanV,
+  );
+  expect(siblingIndex).toBeGreaterThan(0);
+  const siblingId = scene.placements[siblingIndex]!.entityId;
+  const siblingRank = scene.nodes.findIndex((node) => node.id === siblingId);
+  model.preparePatch(siblingId, 2.75)!.commit();
+  heights[siblingRank] = 2.75;
+  const afterSibling = summarize(snapshot, heights);
+  expect(root.peak).toEqual(afterSibling.regions[0]!.peak);
+  expect(root.peak?.id).toBe('n0');
+  expect(root.cells).toEqual(afterSibling.regions[0]!.cells);
+
+  // Finally commit the multi-cell peak demotion on n0 across its dense buckets and verify parity.
+  model.preparePatch('n0', 0.25)!.commit();
   heights[0] = 0.25;
   const fresh = summarize(snapshot, heights);
   expect(root.peak).toEqual(fresh.regions[0]!.peak);
+  expect(root.peak?.id).toBe('n500');
   expect(root.cells).toEqual(fresh.regions[0]!.cells);
 });

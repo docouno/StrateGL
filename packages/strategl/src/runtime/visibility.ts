@@ -92,18 +92,17 @@ function visiblePyramidObject(
   const shape = snapshot.silhouettes[rank]!;
   if (shape.type === 'boxes') {
     const row = snapshot.objects[rank]!;
-    const u = row.u - camera.centerU;
-    const v = row.v - camera.centerV;
+    const { centerU, centerV } = camera;
     for (const { min, max } of shape.boxes) {
       if (
         intersectsLocal(
           camera,
           margin,
-          u + min[0],
-          v + min[1],
+          portDelta(row.u, min[0], centerU),
+          portDelta(row.v, min[1], centerV),
           min[2],
-          u + max[0],
-          v + max[1],
+          portDelta(row.u, max[0], centerU),
+          portDelta(row.v, max[1], centerV),
           max[2],
         )
       ) {
@@ -130,17 +129,21 @@ function visibleCellRuns(
   const topZ = useCellHeight ? cell.bounds.maxHeightZ : blockHeight;
   let row = 0;
   for (let i = 0; i < runs.length; i += RUN_STRIDE) {
-    const v = originV + runs[i + 1]! - centerV;
+    const baseV = originV + runs[i + 1]!;
     const spanU = runs[i + 2]!;
     const spanV = runs[i + 3]!;
+    const v0 = baseV - centerV;
+    const v1 = baseV + spanV - centerV;
     const step = runs[i + 4]!;
     const count = runs[i + 5]!;
     for (let j = 0; j < count; j++, row++) {
       if (row === peakOffset) {
         continue;
       }
-      const u = originU + (runs[i]! + j * step) - centerU;
-      if (intersectsLocal(camera, margin, u, v, 0, u + spanU, v + spanV, topZ)) {
+      const baseU = originU + (runs[i]! + j * step);
+      if (
+        intersectsLocal(camera, margin, baseU - centerU, v0, 0, baseU + spanU - centerU, v1, topZ)
+      ) {
         return true;
       }
     }

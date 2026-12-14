@@ -18,6 +18,7 @@ import {
 } from './pyramid-format.js';
 import { decodePyramidPart } from './pyramid-read.js';
 import { validatePyramidPart } from './pyramid-validation.js';
+import { MAX_PRIMARY_CHILDREN } from './summary-partition.js';
 import { checkId, uint32 } from './validation.js';
 
 export { snapshotPyramidLimits, snapshotPyramidRef } from './pyramid-format.js';
@@ -94,19 +95,40 @@ function expose(part: InternalPyramidPart, rootCount: number): PyramidPart {
   return result;
 }
 
-function checkChildExpectation(entry: PyramidEntry) {
-  check(isPlainObject(entry), 'Invalid pyramid child entry');
-  checkId(entry.worldPackId, 'worldPackId');
+function snapshotChildExpectation(raw: PyramidEntry, budget: PyramidLimits) {
+  check(isPlainObject(raw), 'Invalid pyramid child entry');
+  const {
+    ref: rawRef,
+    worldPackId,
+    parentPartId,
+    firstTerminal,
+    endTerminal,
+    childCount,
+    rootCount,
+    summary,
+  } = raw;
+  checkId(worldPackId, 'worldPackId');
+  const ref = snapshotPyramidRef(rawRef, budget, false);
   check(
-    entry.parentPartId !== null &&
-      uint32(entry.parentPartId, 'parentPartId') < entry.ref.partId &&
-      uint32(entry.firstTerminal, 'firstTerminal') < uint32(entry.endTerminal, 'endTerminal') &&
-      uint32(entry.childCount, 'childCount') <= 10 &&
-      isPlainObject(entry.summary) &&
-      uint32(entry.rootCount, 'rootCount') >= entry.summary.count,
+    parentPartId !== null &&
+      uint32(parentPartId, 'parentPartId') < ref.partId &&
+      uint32(firstTerminal, 'firstTerminal') < uint32(endTerminal, 'endTerminal') &&
+      uint32(childCount, 'childCount') <= MAX_PRIMARY_CHILDREN + 1 &&
+      isPlainObject(summary) &&
+      typeof summary.count === 'number' &&
+      uint32(rootCount, 'rootCount') >= summary.count,
     'Invalid pyramid child expectation',
   );
-  return entry;
+  return {
+    ref,
+    worldPackId,
+    parentPartId,
+    firstTerminal,
+    endTerminal,
+    childCount,
+    rootCount,
+    summary,
+  };
 }
 
 /** Consume an independently transferable packet. A child expectation carries the
@@ -120,12 +142,8 @@ export function openPyramidPart(
   check(isPlainObject(expected), 'Invalid pyramid expectation');
   const kind = expected.kind;
   check(kind === 'root' || kind === 'child', 'Invalid pyramid expectation');
-  const child = kind === 'child' ? checkChildExpectation(expected.entry) : undefined;
-  const ref = snapshotPyramidRef(
-    kind === 'root' ? expected.ref : child!.ref,
-    budget,
-    kind === 'root',
-  );
+  const child = kind === 'child' ? snapshotChildExpectation(expected.entry, budget) : undefined;
+  const ref = kind === 'child' ? child!.ref : snapshotPyramidRef(expected.ref, budget, true);
   check(
     isAttachedArrayBuffer(buffer) &&
       arrayBufferByteLength(buffer, 'Invalid pyramid buffer') === ref.byteLength,
@@ -140,6 +158,7 @@ export function openPyramidPart(
         part.firstTerminal === child.firstTerminal &&
         part.endTerminal === child.endTerminal &&
         part.childCount === child.childCount &&
+        child.rootCount >= part.summary.count &&
         samePyramidValue(part.summary, child.summary),
       'Pyramid part differs from its parent entry',
     );

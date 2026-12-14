@@ -317,6 +317,44 @@ it('picks child primaries and peaks inside an independently opened technical gro
         row: groupPart.children.indexOf(childPrimary),
       },
     });
+    const childFrag = childPrimary.summary.fragment;
+    // Use the frontmost corner (maxU, maxV) so the elevated peak never occludes the ground in isometric.
+    expect(
+      pick({
+        part: groupPart,
+        world,
+        ...screen(
+          camera,
+          childFrag.u + childFrag.spanU - 0.25,
+          childFrag.v + childFrag.spanV - 0.25,
+          0,
+        ),
+      }),
+    ).toMatchObject({
+      storage: 'pyramid',
+      partId: groupPart.ref.partId,
+      kind: 'container',
+      id: childPrimary.summary.id,
+      fragmentId: childFrag.fragmentId,
+    });
+    // Pick the shelf gap between two sibling primaries inside groupPart.summary.bounds:
+    // the technical group has no selectable identity, so the owning primary R wins.
+    const sameRow = groupPart.children
+      .filter(
+        (entry) => entry.summary.kind === 'primary' && entry.summary.fragment.v === childFrag.v,
+      )
+      .sort((a, b) => a.summary.fragment.u - b.summary.fragment.u);
+    expect(sameRow.length).toBeGreaterThanOrEqual(2);
+    const gapU = sameRow[0]!.summary.fragment.u + sameRow[0]!.summary.fragment.spanU + 0.5;
+    expect(
+      pick({ part: groupPart, world, ...screen(camera, gapU, childFrag.v + 0.5, 0) }),
+    ).toMatchObject({
+      storage: 'pyramid',
+      partId: groupPart.ref.partId,
+      kind: 'container',
+      id: groupPart.summary.id,
+      fragmentId: groupPart.summary.fragment.fragmentId,
+    });
     expect(
       pick({ part: groupPart, world, ...screen(camera, maxU + 2, maxV + 2, 0) }),
     ).toMatchObject({

@@ -359,3 +359,183 @@ it('opens each level of mixed shelves with a split direct branch and empty unary
   expect(queue.length).toBe(packets.size);
   expect(ids.size).toBe(graph.nodes.length + graph.landmarks.length);
 });
+
+it('rejects cell maxHeightZ above volume extent and blockHeight above page-envelope padding', () => {
+  // Nonterminal root with cell.bounds.maxHeightZ = 2^34 would crash runtime checkEnvelope.
+  const { reject: rejectComposite } = probe(summaryGraph());
+  rejectComposite(({ summary }) => {
+    const tall = 2 ** 34;
+    Object.assign(summary.fragment.bounds, { maxHeightZ: tall });
+    Object.assign(summary.bounds, { maxHeightZ: tall });
+    for (const cell of summary.cells) {
+      Object.assign(cell.bounds, { maxHeightZ: tall });
+    }
+  }, /heights/);
+
+  // Far cell with blockHeight = maxHeightZ + 1e-14 (passes sameSum(64) but exceeds pageEdge).
+  const { reject: rejectFar } = probe({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: 300 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      heightEnvelope: 1,
+      attributes: { metric: 1 },
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  rejectFar(({ summary }) => {
+    const peak = summary.peak!;
+    const cell = summary.cells.find(
+      (c) =>
+        !(
+          peak.u + peak.spanU / 2 >= summary.fragment.u + c.u &&
+          peak.u + peak.spanU / 2 < summary.fragment.u + c.u + c.spanU &&
+          peak.v + peak.spanV / 2 >= summary.fragment.v + c.v &&
+          peak.v + peak.spanV / 2 < summary.fragment.v + c.v + c.spanV
+        ),
+    )!;
+    const bumped = cell.bounds.maxHeightZ + 1e-14;
+    const extraCount = 64 - cell.count;
+    const extraArea = 64 - cell.occupiedArea;
+    const oldSum = cell.heightSum;
+    const newSum = 64 * bumped;
+    Object.assign(cell, {
+      count: 64,
+      blockCount: 64,
+      occupiedArea: 64,
+      density: 1,
+      blockHeight: bumped,
+      heightSum: newSum,
+      meanHeight: bumped,
+    });
+    Object.assign(summary, {
+      count: summary.count + extraCount,
+      occupiedArea: summary.occupiedArea + extraArea,
+      density:
+        (summary.occupiedArea + extraArea) / (summary.fragment.spanU * summary.fragment.spanV),
+      heightSum: summary.heightSum - oldSum + newSum,
+      meanHeight: (summary.heightSum - oldSum + newSum) / (summary.count + extraCount),
+    });
+  }, /heights/);
+});
+
+it('rejects overlapping near supports inside a near child of a far parent', () => {
+  const { reject } = probe({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'B', parentId: 'R' },
+    ],
+    nodes: [
+      { id: 'a0', containerId: 'A', attributes: { metric: 1 } },
+      { id: 'a1', containerId: 'A', attributes: { metric: 0 } },
+      ...Array.from({ length: 260 }, (_, i) => ({ id: 'b' + i, containerId: 'B' })),
+    ],
+    landmarks: [],
+    edges: [],
+  });
+  reject(({ summary, children }) => {
+    expect(summary.cells[0]!.far).toBe(true);
+    const a = children.find((child) => child.summary.id === 'A')!.summary;
+    expect(a.cells[0]!.far).toBe(false);
+    const peak = a.peak!;
+    const relU = peak.u - a.fragment.u;
+    const relV = peak.v - a.fragment.v;
+    // Duplicate peak footprint twice so total area and count match, but both squares overlap.
+    Object.assign(a.cells[0]!, {
+      runs: new Float64Array([
+        relU,
+        relV,
+        peak.spanU,
+        peak.spanV,
+        0,
+        1,
+        relU,
+        relV,
+        peak.spanU,
+        peak.spanV,
+        0,
+        1,
+      ]),
+      peakOffset: 0,
+    });
+  }, /overlap/i);
+});
+
+it('validates near supports and cell votes on a unary parent with padding', () => {
+  const { accept, reject } = probe({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+    ],
+    nodes: [
+      { id: 'n0', containerId: 'A', attributes: { metric: 1 } },
+      { id: 'n1', containerId: 'A', attributes: { metric: 0 } },
+    ],
+    landmarks: [],
+    edges: [],
+  });
+  // Expanding R with extra padding while keeping supports consistent is valid in layout-neutral D1.
+  const padded = accept(({ summary }) => {
+    const nextSpanU = summary.fragment.spanU + 5;
+    const nextMaxU = summary.fragment.u + nextSpanU;
+    Object.assign(summary.fragment, {
+      spanU: nextSpanU,
+      bounds: { ...summary.fragment.bounds, maxU: nextMaxU },
+    });
+    Object.assign(summary, {
+      bounds: { ...summary.bounds, maxU: nextMaxU },
+      density: summary.occupiedArea / (nextSpanU * summary.fragment.spanV),
+    });
+    const cell = summary.cells[0]!;
+    const cellSpanU = Math.min(8, nextSpanU - cell.u);
+    Object.assign(cell, {
+      spanU: cellSpanU,
+      density: cell.occupiedArea / (cellSpanU * cell.spanV),
+      bounds: {
+        ...cell.bounds,
+        maxU: Math.max(cell.bounds.maxU, summary.fragment.u + cell.u + cellSpanU),
+      },
+    });
+  });
+  expect(padded.summary.fragment.spanU).toBeGreaterThan(padded.children[0]!.summary.fragment.spanU);
+
+  // Moving a non-peak support into the empty padding outside child A must be rejected.
+  reject(({ summary }) => {
+    const nextSpanU = summary.fragment.spanU + 5;
+    const nextMaxU = summary.fragment.u + nextSpanU;
+    Object.assign(summary.fragment, {
+      spanU: nextSpanU,
+      bounds: { ...summary.fragment.bounds, maxU: nextMaxU },
+    });
+    Object.assign(summary, {
+      bounds: { ...summary.bounds, maxU: nextMaxU },
+      density: summary.occupiedArea / (nextSpanU * summary.fragment.spanV),
+    });
+    const cell = summary.cells[0]!;
+    const cellSpanU = Math.min(8, nextSpanU - cell.u);
+    const runs = Array.from(cell.runs);
+    const nonPeakRun = cell.peakOffset === 0 ? 6 : 0;
+    if (runs.length >= 12) {
+      runs[nonPeakRun] = cellSpanU - 1;
+    } else {
+      // Split single 2-copy run so non-peak shifts outside A's bounds.
+      const [u, v, spanU, spanV, step] = runs as [number, number, number, number, number];
+      const peakU = u + cell.peakOffset * step;
+      runs.length = 0;
+      runs.push(peakU, v, spanU, spanV, 0, 1, cellSpanU - 1, v, spanU, spanV, 0, 1);
+      Object.assign(cell, { peakOffset: 0 });
+    }
+    const cellMaxU = Math.max(
+      summary.fragment.u + cell.u + cellSpanU,
+      summary.fragment.u + Math.max(runs[0]!, runs[6]!) + 1,
+    );
+    Object.assign(cell, {
+      spanU: cellSpanU,
+      density: cell.occupiedArea / (cellSpanU * cell.spanV),
+      runs: new Float64Array(runs),
+      bounds: { ...cell.bounds, maxU: cellMaxU },
+    });
+  }, /supports differ/);
+});

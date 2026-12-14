@@ -368,3 +368,65 @@ it('rejects malformed, overlapping or unused records and non-conservative or mis
   corrupt((v, t) => v.setUint32(t(14) - 12, 0xffffffff, true));
   corrupt((v) => v.setUint32(v.byteLength - 4, 0, true));
 });
+
+it('snapshots child expectations once, rejects missing ref and childCount > 9 before detach, and resists TOCTOU getters', () => {
+  const { root, expected, buffer, buffers } = fixture();
+  const opened = openPyramidPart(buffer.slice(0), expected, limits);
+  const childEntry = opened.children.find((entry) => entry.summary.id === 'B')!;
+  const childBytes = buffers.get(childEntry.ref.partId)!;
+
+  // Missing or null entry.ref must fail with RangeError (not TypeError) without detaching buffer.
+  for (const badEntry of [
+    { worldPackId: 'prisms', parentPartId: 0 },
+    { ...childEntry, ref: null },
+    { ...childEntry, childCount: 10 },
+  ]) {
+    const copy = childBytes.slice(0);
+    expect(() =>
+      openPyramidPart(copy, { kind: 'child', entry: badEntry as never }, limits),
+    ).toThrow(RangeError);
+    expect(copy.byteLength).toBe(childBytes.byteLength);
+  }
+
+  // Mutating rootCount getter must be read once and never widen rank bounds to Infinity.
+  let rootCountReads = 0;
+  const getterEntry = {
+    ...structuredClone(childEntry),
+    get rootCount() {
+      rootCountReads++;
+      return rootCountReads === 1 ? childEntry.rootCount : Infinity;
+    },
+  };
+  const openedChild = openPyramidPart(
+    childBytes.slice(0),
+    { kind: 'child', entry: getterEntry },
+    limits,
+  );
+  expect(rootCountReads).toBe(1);
+  expect(openedChild.rootCount).toBe(childEntry.rootCount);
+
+  // Mutating ref / parentPartId getters must not smuggle a root packet through kind='child'.
+  let refReads = 0;
+  let parentReads = 0;
+  const smuggleEntry = {
+    ...structuredClone(opened),
+    get ref() {
+      refReads++;
+      return refReads === 1 ? { ...root, partId: 1 } : root;
+    },
+    get parentPartId() {
+      parentReads++;
+      return parentReads === 1 ? 0 : null;
+    },
+  };
+  const rootCopy = buffer.slice(0);
+  expect(() =>
+    openPyramidPart(
+      rootCopy,
+      { kind: 'child', entry: smuggleEntry },
+      { maxBytes: root.byteLength, maxRecords: root.recordCount },
+    ),
+  ).toThrow(RangeError);
+  expect(refReads).toBe(1);
+  expect(parentReads).toBe(1);
+});

@@ -863,9 +863,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         invalidate();
       }
       try {
-        presentation!.flush();
-        if (opening && scene === binding && presentedView()) {
-          notifyPyramid?.(pyramid!);
+        try {
+          presentation!.flush();
+        } finally {
+          if (opening && scene === binding && presentedView()) {
+            notifyPyramid?.(pyramid!);
+          }
         }
         if (scene === binding && presentedView()) {
           onFrame?.(sample.frameId);
@@ -1135,13 +1138,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function install(binding: SceneBinding): void {
     const token = lifetime;
-    try {
-      scene = binding;
-      bindController(binding.snapshot, resetInteraction);
-      if (binding.overview) {
-        presentation!.reset(true);
-      }
-      mutate(() => {
+    mutate(() => {
+      try {
+        scene = binding;
+        bindController(binding.snapshot, resetInteraction);
+        if (binding.overview) {
+          presentation!.reset(true);
+        }
         connect(binding);
         if (binding.storage === 'snapshot') {
           fit = autoFit(binding.bounds);
@@ -1150,13 +1153,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           }
         }
         invalidate();
-      });
-    } catch (error) {
-      if (!disposed && token === lifetime) {
-        revoke();
+      } catch (error) {
+        if (!disposed && token === lifetime) {
+          if (binding.storage === 'pyramid') {
+            failSource(error);
+            return;
+          }
+          revoke();
+        }
+        throw error;
       }
-      throw error;
-    }
+    });
   }
 
   function openSource(
@@ -1346,12 +1353,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     const token = lifetime;
     const current = scene;
+    const currentWorld = world;
     if (isSource(next)) {
       const options = sceneOptions as PyramidSceneOptions | undefined;
       const budget = sourceBudget(options);
       const nextPack = options?.worldPack;
       const nextWorld = nextPack === undefined ? undefined : compileWorldPack(nextPack);
-      if (!disposed && lifetime === token && scene === current) {
+      if (!disposed && lifetime === token && scene === current && world === currentWorld) {
         openSource(next, budget, nextWorld, false);
       }
       return;
@@ -1381,6 +1389,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       publishScene(current, prepared, false);
       return;
     }
+    check(world === currentWorld, 'Scene changed during preparation');
     const id = revoke();
     if (disposed || id !== lifetime) {
       return;
@@ -1443,8 +1452,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       );
       const token = lifetime;
       const current = scene;
+      const currentWorld = world;
       const nextWorld = compileWorldPack(pack);
-      if (disposed || token !== lifetime || scene !== current) {
+      if (disposed || token !== lifetime || scene !== current || world !== currentWorld) {
         return;
       }
       if (current === null) {
@@ -1606,10 +1616,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });
     applyMotion();
     watchResolution();
-    published = true;
-    if (isSource(initial)) {
-      openSource(initial, initialBudget!, undefined, true);
+    if (!snapshot) {
+      openSource(initial as PyramidScene, initialBudget!, undefined, true);
     }
+    published = true;
   } catch (error) {
     close();
     throw error;

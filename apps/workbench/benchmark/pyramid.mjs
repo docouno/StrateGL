@@ -103,7 +103,7 @@ async function measure(name) {
               elapsedMs,
               passed: elapsedMs !== null && elapsedMs < 100,
             });
-            const renderer = initial.stats.gpuRenderer;
+            const renderer = initial.stats.gpuRenderer?.trim();
             if (
               !renderer ||
               /swiftshader|llvmpipe|softpipe|software|basic render|warp|lavapipe|unknown|masked|virgl|virtual/i.test(

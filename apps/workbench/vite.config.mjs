@@ -13,9 +13,12 @@ function overview() {
   function build({ buildLayoutPyramid }) {
     const graph = lodPresets['spatial-summaries'].graph();
     const version = { source: 'workbench', view: 'prisms', data: '1', access: 'all', layout: '1' };
-    root = buildLayoutPyramid(graph, { limits: overviewLimits, version }, (_, buffer) => {
-      bytes = new Uint8Array(buffer);
+    let last;
+    const nextRoot = buildLayoutPyramid(graph, { limits: overviewLimits, version }, (_, buffer) => {
+      last = new Uint8Array(buffer);
     });
+    root = nextRoot;
+    bytes = last;
   }
   return {
     name: 'precomputed-map',
