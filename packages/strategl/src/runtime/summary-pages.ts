@@ -265,7 +265,6 @@ export interface LazySummaryController {
   priceBlocks(part: number, mode: ViewMode): readonly LazyTilePrice[];
   ensureSilhouette(part: number): void;
   ensureBlocks(part: number, mode: ViewMode): void;
-  ensurePeak(part: number, mode: ViewMode): void;
 }
 
 const MODE_PLAN = 1;
@@ -489,9 +488,6 @@ export function createLazySummaryPages(
     ensureSilhouette,
     ensureBlocks(part, mode) {
       buildBlocksMode(part, mode, installLive);
-    },
-    ensurePeak(part, mode) {
-      buildPeakMode(part, mode, installLive);
     },
   };
 }

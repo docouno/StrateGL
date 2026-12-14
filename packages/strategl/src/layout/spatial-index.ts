@@ -13,7 +13,7 @@ import { f64AddUp, froundUp } from './round-bounds.js';
 import type { SceneSnapshot } from './snapshot.js';
 import { drain } from './steps.js';
 import {
-  validateSnapshotSteps,
+  validateSnapshot,
   type ValidatedSnapshotStructure,
   type ValidatedTargetData,
 } from './validate-snapshot.js';
@@ -257,29 +257,28 @@ function* validateChunkTree(tree: DecodedSpatialIndex): Generator<void, void> {
 
 export function ensureFragmentTreeValid(tree: DecodedSpatialIndex): void {
   if (!tree.fragmentTreeValidated) {
-    drain(validateFragmentTree(tree));
+    validateFragmentTree(tree);
   }
 }
 
-function* validateFragmentTree(tree: DecodedSpatialIndex): Generator<void, void> {
+function validateFragmentTree(tree: DecodedSpatialIndex): void {
   for (let i = 0; i < tree.fragmentDepths.length; i++) {
-    if (i && !(i % INDEX_BATCH)) {
-      yield;
-    }
     check(tree.fragmentDepths[i]! < tree.fragmentCount, 'Invalid spatial index fragment depth');
   }
-  yield* validatePackedTree(
-    {
-      dimensions: 2,
-      boxes: tree.fragmentTreeBoxes,
-      indices: tree.fragmentTreeIndices,
-      levels: tree.fragmentTreeLevels,
-    },
-    tree.fragmentCount,
-    0,
-    tree.fragmentNodes,
-    0,
-    tree.fragmentLevels,
+  drain(
+    validatePackedTree(
+      {
+        dimensions: 2,
+        boxes: tree.fragmentTreeBoxes,
+        indices: tree.fragmentTreeIndices,
+        levels: tree.fragmentTreeLevels,
+      },
+      tree.fragmentCount,
+      0,
+      tree.fragmentNodes,
+      0,
+      tree.fragmentLevels,
+    ),
   );
   tree.fragmentTreeValidated = true;
 }
@@ -383,19 +382,15 @@ function* writeObjectLeaves(
 }
 
 export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
-  return drain(buildSpatialIndexSteps(snapshot));
+  return indexSnapshot(snapshot, false).index;
 }
 
-export function* buildSpatialIndexSteps(snapshot: SceneSnapshot): Generator<void, SpatialIndex> {
-  return (yield* indexSnapshot(snapshot, false)).index;
-}
-
-export function* indexSnapshot(
+export function indexSnapshot(
   snapshot: SceneSnapshot,
   collectTargets = false,
-): Generator<void, { index: SpatialIndex; targets: ValidatedTargetData | null }> {
-  const { structure, targets } = yield* validateSnapshotSteps(snapshot, collectTargets);
-  const index = yield* buildSpatialIndexFromStructure(structure);
+): { index: SpatialIndex; targets: ValidatedTargetData | null } {
+  const { structure, targets } = validateSnapshot(snapshot, collectTargets);
+  const index = drain(buildSpatialIndexFromStructure(structure));
   return { index, targets };
 }
 

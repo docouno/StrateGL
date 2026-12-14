@@ -22,10 +22,17 @@ export default defineConfig({
     {
       name: 'observe-opening',
       transform(code, id) {
-        if (id.endsWith('/layout/overview-index.ts') || id.endsWith('/layout/spatial-index.ts')) {
+        if (id.endsWith('/layout/overview-index.ts')) {
           return inject(
             code,
-            /export function\* (?:build(?:Overview|Spatial)IndexSteps|buildSpatialIndexFrom(?:Packed|Structure))\([^)]*\)[^{]*\{/g,
+            /function\* fillOverviewIndexSteps\([^{]*\{/,
+            '$& globalThis.opening?.countTree();',
+          );
+        }
+        if (id.endsWith('/layout/spatial-index.ts')) {
+          return inject(
+            code,
+            /function\* buildSpatialIndexFromStructure\([^{]*\{/,
             '$& globalThis.opening?.countTree();',
           );
         }

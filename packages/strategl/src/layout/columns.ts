@@ -8,8 +8,6 @@ import {
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
-import { drain } from './steps.js';
-import type { ReadBudget } from './validation.js';
 
 /** Each table owns one backing buffer, partitioned into disjoint column views. */
 const objectSchema = {
@@ -252,13 +250,7 @@ type ColumnPool<S extends Schema> = {
   slice(start: number, end: number): Columns<S>;
 };
 
-function createColumnPool<S extends Schema>(
-  schema: S,
-  totalRows: number,
-): {
-  readonly columns: Columns<S>;
-  slice(start: number, end: number): Columns<S>;
-} {
+function createColumnPool<S extends Schema>(schema: S, totalRows: number): ColumnPool<S> {
   const fields = Object.entries(schema).map(([key, type]) => ({ key, View: columnTypes[type] }));
   const rowBytes = fields.reduce((sum, { View }) => sum + View.BYTES_PER_ELEMENT, 0);
   const buffer = new ArrayBuffer(totalRows * rowBytes);
@@ -271,7 +263,7 @@ function createColumnPool<S extends Schema>(
   }
   const fullColumns = full as unknown as Columns<S>;
   return {
-    columns: fullColumns,
+    full: fullColumns,
     slice(start: number, end: number): Columns<S> {
       const view: Record<string, ArrayBufferView> = {};
       for (const { key } of fields) {
@@ -283,29 +275,21 @@ function createColumnPool<S extends Schema>(
 }
 
 export function objectColumnPool(totalRows: number): ColumnPool<typeof objectSchema> {
-  const pool = createColumnPool(objectSchema, totalRows);
-  return { full: pool.columns, slice: (start, end) => pool.slice(start, end) };
+  return createColumnPool(objectSchema, totalRows);
 }
 
 export function groundColumnPool(totalRows: number): ColumnPool<typeof groundSchema> {
-  const pool = createColumnPool(groundSchema, totalRows);
-  return { full: pool.columns, slice: (start, end) => pool.slice(start, end) };
+  return createColumnPool(groundSchema, totalRows);
 }
 
 export function sectionColumnPool(totalRows: number): ColumnPool<typeof sectionSchema> {
-  const pool = createColumnPool(sectionSchema, totalRows);
-  return { full: pool.columns, slice: (start, end) => pool.slice(start, end) };
+  return createColumnPool(sectionSchema, totalRows);
 }
 
-type Encoder<S extends Schema> = (
-  rows: readonly Row<S>[],
-  budget?: ReadBudget,
-) => Generator<void, Columns<S>>;
-
-function encoder<S extends Schema>(schema: S): Encoder<S> {
+function encoder<S extends Schema>(schema: S): (rows: readonly Row<S>[]) => Columns<S> {
   const fields = Object.entries(schema).map(([key, type]) => ({ key, View: columnTypes[type] }));
   const rowBytes = fields.reduce((sum, { View }) => sum + View.BYTES_PER_ELEMENT, 0);
-  return function* (rows: readonly Row<S>[], budget?: ReadBudget): Generator<void, Columns<S>> {
+  return (rows: readonly Row<S>[]): Columns<S> => {
     const buffer = new ArrayBuffer(rows.length * rowBytes);
     const columns: Record<string, ArrayBufferView> = {};
     let offset = 0;
@@ -313,9 +297,6 @@ function encoder<S extends Schema>(schema: S): Encoder<S> {
       const column = new View(buffer, offset, rows.length);
       offset += column.byteLength;
       for (let row = 0; row < rows.length; row++) {
-        if (budget?.spent()) {
-          yield;
-        }
         column[row] = rows[row]![key]!;
       }
       columns[key] = column;
@@ -324,14 +305,13 @@ function encoder<S extends Schema>(schema: S): Encoder<S> {
   };
 }
 
-export const objectColumns: Encoder<typeof objectSchema> = /* @__PURE__ */ encoder(objectSchema);
-export const groundColumns: Encoder<typeof groundSchema> = /* @__PURE__ */ encoder(groundSchema);
-export const sectionColumns: Encoder<typeof sectionSchema> = /* @__PURE__ */ encoder(sectionSchema);
+export const objectColumns: (rows: readonly ObjectRow[]) => ObjectColumns =
+  /* @__PURE__ */ encoder(objectSchema);
 const encodeSpans = /* @__PURE__ */ encoder(spanSchema);
 
 export function pathSpanColumns(
   offsets: Uint32Array<ArrayBuffer>,
   rows: PathSpanRow[],
 ): PathSpanColumns {
-  return { offsets, ...drain(encodeSpans(rows)) };
+  return { offsets, ...encodeSpans(rows) };
 }

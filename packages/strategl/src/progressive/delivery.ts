@@ -10,25 +10,7 @@ import type {
 } from '../layout/snapshot.js';
 import type { SummaryPeak, SummaryRegion } from '../layout/summary.js';
 import { ReadBudget, readPortSteps } from '../layout/validation.js';
-import {
-  produceGraphFromColumns,
-  type ColumnarComplete,
-  type ColumnarDelivery,
-  type ColumnarOverview,
-  type CompleteDelivery,
-  type GraphDelivery,
-  type OverviewDelivery,
-} from './produce.js';
-
-export {
-  produceGraphFromColumns,
-  type ColumnarComplete,
-  type ColumnarDelivery,
-  type ColumnarOverview,
-  type CompleteDelivery,
-  type GraphDelivery,
-  type OverviewDelivery,
-};
+import type { ColumnarDelivery, GraphDelivery } from './produce.js';
 
 export const EMPTY_PORTS: readonly Port[] = Object.freeze([]);
 const EMPTY_ATTRS: Readonly<Record<string, never>> = Object.freeze({});

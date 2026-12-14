@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { FULL } from '../src/layout/detail.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import type { GraphDelivery } from '../src/progressive/delivery.js';
+import type { GraphDelivery } from '../src/progressive/produce.js';
 import type { RenderBackend, RenderOverlay } from '../src/render/backend.js';
 import * as descriptors from '../src/render/descriptors.js';
 import { prepareGraphScene } from '../src/runtime/graph-scene.js';
@@ -22,7 +22,7 @@ function deliveryFor(phase: GraphDelivery['phase']) {
     edges: [],
     landmarks: [],
   };
-  for (const delivery of produceGraph(drain(readGraph(input)), {})) {
+  for (const delivery of produceGraph(readGraph(input), {})) {
     if (delivery?.phase === phase) {
       return delivery;
     }
@@ -144,7 +144,7 @@ it.each([
       edges: [],
       landmarks: [],
     };
-    const flow = produceGraph(drain(readGraph(input)), { reserveRatio: 0, minFreeSlots: 0 });
+    const flow = produceGraph(readGraph(input), { reserveRatio: 0, minFreeSlots: 0 });
     const delivery = Array.from(flow).find((d) => d?.phase === 'complete');
     if (delivery?.phase !== 'complete') {
       throw new Error('Missing complete graph');

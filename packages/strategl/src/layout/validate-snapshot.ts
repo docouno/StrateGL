@@ -40,12 +40,11 @@ import { drain } from './steps.js';
 import {
   checkId,
   checkPort,
+  forEachRow,
   isDistinctSpan,
   portNameSteps,
-  ReadBudget,
   readRow,
   tableSize,
-  visitRows,
 } from './validation.js';
 
 export type MutableBounds = { -readonly [K in keyof Bounds]: Bounds[K] };
@@ -204,7 +203,7 @@ interface SnapshotPorts {
   readonly ports: readonly Port[];
 }
 
-function* validateColumnRows(
+function validateColumnRows(
   cols: ObjectColumns,
   count: number,
   entityContainerSlots: readonly number[],
@@ -218,8 +217,7 @@ function* validateColumnRows(
   chunkIndex: number,
   entityOffset: number,
   targets: TargetBuffers | null,
-  budget: ReadBudget,
-): Generator<void> {
+): void {
   const {
     entityIndex: entityIds,
     fragmentIndex: fragmentIds,
@@ -239,9 +237,6 @@ function* validateColumnRows(
   const entityCount = entityContainerSlots.length;
   const fragmentCount = fragmentLogicalSlots.length;
   for (let row = 0; row < count; row++) {
-    if (budget.spent()) {
-      yield;
-    }
     const entityIndex = entityIds[row]!;
     const fragIndex = fragmentIds[row]!;
     check(
@@ -277,12 +272,9 @@ function* validateColumnRows(
       if (authored.ports.length === 1) {
         checkId(authored.ports[0]!.id, 'port.id of ' + authored.id);
       } else {
-        yield* portNameSteps(authored.ports, authored.id, budget);
+        drain(portNameSteps(authored.ports, authored.id));
       }
       for (const port of authored.ports) {
-        if (budget.spent()) {
-          yield;
-        }
         checkPort(port, spanU, spanV, authored.id);
         check(
           Math.fround(port.z) <= height && z + port.z <= boundMaxZ,
@@ -514,20 +506,17 @@ export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
   collectTargets = false,
 ): ValidatedSnapshotStructure | ValidatedTargetData {
-  const { structure, targets } = drain(validateSnapshotSteps(snapshot, collectTargets));
+  const { structure, targets } = validateSnapshot(snapshot, collectTargets);
   return targets ?? structure;
 }
 
-export function* validateSnapshotSteps(
+export function validateSnapshot(
   snapshot: SceneSnapshot,
   collectTargets = false,
-): Generator<
-  void,
-  {
-    structure: ValidatedSnapshotStructure;
-    targets: ValidatedTargetData | null;
-  }
-> {
+): {
+  structure: ValidatedSnapshotStructure;
+  targets: ValidatedTargetData | null;
+} {
   check(isPlainObject(snapshot), 'Invalid scene snapshot header');
   const { schemaVersion, geometryRevision } = snapshot;
   check(
@@ -547,26 +536,20 @@ export function* validateSnapshotSteps(
   const containerIds: string[] = [];
   const parentIds: (string | null)[] = [];
 
-  const budget = new ReadBudget();
   const containers = snapshot.containers;
-  yield* visitRows(
-    containers,
-    'snapshot containers',
-    (raw, i) => {
-      check(isPlainObject(raw), 'Invalid snapshot container');
-      const id = readId(raw.id);
-      const prevSize = containerSlots.size;
-      containerSlots.set(id, i);
-      if (containerSlots.size === prevSize) {
-        throw new RangeError(`Duplicate snapshot ID: ${id}`);
-      }
-      const parentId = raw.parentId;
-      check(parentId === null || typeof parentId === 'string', 'Invalid container parent');
-      containerIds.push(id);
-      parentIds.push(parentId);
-    },
-    budget,
-  );
+  forEachRow(containers, 'snapshot containers', (raw, i) => {
+    check(isPlainObject(raw), 'Invalid snapshot container');
+    const id = readId(raw.id);
+    const prevSize = containerSlots.size;
+    containerSlots.set(id, i);
+    if (containerSlots.size === prevSize) {
+      throw new RangeError(`Duplicate snapshot ID: ${id}`);
+    }
+    const parentId = raw.parentId;
+    check(parentId === null || typeof parentId === 'string', 'Invalid container parent');
+    containerIds.push(id);
+    parentIds.push(parentId);
+  });
   const containerCount = containerIds.length;
   const depthBuf = new Int32Array(containerCount);
   validateDepths(
@@ -596,7 +579,7 @@ export function* validateSnapshotSteps(
   const fragmentBoxes = new Float64Array(containerCount * 4);
   const groundCoverage: GroundCoverage[] = [];
   let matchedPrimary = 0;
-  function* validateFragment(raw: unknown, i: number): Generator<void> {
+  function validateFragment(raw: unknown, i: number): void {
     check(isPlainObject(raw), 'Invalid snapshot fragment');
     const id = readId(raw.fragmentId);
     const prevFragmentCount = fragmentIds.size;
@@ -638,13 +621,15 @@ export function* validateSnapshotSteps(
     let maxPortV = v;
     let maxPortZ = 0;
     if (ports !== undefined) {
-      yield* portNameSteps(ports, id, budget, (value, portId) => {
-        const port = { id: portId, side: value.side, u: value.u, v: value.v, z: value.z };
-        checkPort(port, spanU, spanV, id);
-        maxPortU = Math.max(maxPortU, u + port.u);
-        maxPortV = Math.max(maxPortV, v + port.v);
-        maxPortZ = Math.max(maxPortZ, port.z);
-      });
+      drain(
+        portNameSteps(ports, id, undefined, (value, portId) => {
+          const port = { id: portId, side: value.side, u: value.u, v: value.v, z: value.z };
+          checkPort(port, spanU, spanV, id);
+          maxPortU = Math.max(maxPortU, u + port.u);
+          maxPortV = Math.max(maxPortV, v + port.v);
+          maxPortZ = Math.max(maxPortZ, port.z);
+        }),
+      );
     }
     const rangeU = groundAxisRange(gridU, u, u + spanU);
     const rangeV = groundAxisRange(gridV, v, v + spanV);
@@ -668,7 +653,7 @@ export function* validateSnapshotSteps(
     matchedPrimary++;
   }
   const fragments = snapshot.fragments;
-  yield* visitRows(fragments, 'snapshot fragments', validateFragment, budget);
+  forEachRow(fragments, 'snapshot fragments', validateFragment);
   check(containerCount === matchedPrimary, 'Missing primary fragment');
   fragmentIds.clear();
 
@@ -689,28 +674,21 @@ export function* validateSnapshotSteps(
     fragmentDepths[primaryFragments[slot]!] = depthBuf[slot]!;
   }
 
-  // Keep the common case of small records in one loop, without a generator per object.
-  function* validateEntities(
+  function validateEntities(
     table: 'nodes' | 'landmarks',
     rows: SceneSnapshot['nodes'],
     outSlots: number[],
     outPorts: Map<number, SnapshotPorts>,
-  ): Generator<void> {
+  ): void {
     const name = 'snapshot ' + table;
     const count = tableSize(rows, name);
     for (let i = 0; i < count; i++) {
-      if (budget.spent()) {
-        yield;
-      }
       const raw = readRow<unknown>(rows, i, name);
       check(isPlainObject(raw), 'Invalid snapshot entity');
       const id = readId(raw.id);
       const attributes = raw.attributes;
       check(isPlainObject(attributes), 'Invalid snapshot attributes');
       for (const key of Object.keys(attributes)) {
-        if (budget.spent()) {
-          yield;
-        }
         const value = attributes[key];
         check(
           typeof value === 'string' || typeof value === 'boolean' || typeof value === 'number',
@@ -724,9 +702,6 @@ export function* validateSnapshotSteps(
       if (portCount > 0) {
         const values: Port[] = [];
         for (let j = 0; j < portCount; j++) {
-          if (budget.spent()) {
-            yield;
-          }
           const port = readRow<unknown>(ports, j, 'snapshot ports');
           check(isPlainObject(port), 'Invalid snapshot port');
           const point = port as unknown as Port;
@@ -766,11 +741,11 @@ export function* validateSnapshotSteps(
   const nodeContainerSlots: number[] = [];
   const nodePorts = new Map<number, SnapshotPorts>();
   const nodes = snapshot.nodes;
-  yield* validateEntities('nodes', nodes, nodeContainerSlots, nodePorts);
+  validateEntities('nodes', nodes, nodeContainerSlots, nodePorts);
   const landmarkContainerSlots: number[] = [];
   const landmarkPorts = new Map<number, SnapshotPorts>();
   const landmarks = snapshot.landmarks;
-  yield* validateEntities('landmarks', landmarks, landmarkContainerSlots, landmarkPorts);
+  validateEntities('landmarks', landmarks, landmarkContainerSlots, landmarkPorts);
   if (slots === null) {
     containerSlots.clear();
     ids!.clear();
@@ -784,15 +759,10 @@ export function* validateSnapshotSteps(
     check(totalTargets <= 0xffffffff, 'Too many interaction targets');
   }
   const chunkList: Record<string, unknown>[] = [];
-  yield* visitRows(
-    snapshot.chunks,
-    'snapshot chunks',
-    (raw) => {
-      check(isPlainObject(raw), 'Invalid snapshot chunk');
-      chunkList.push(raw);
-    },
-    budget,
-  );
+  forEachRow(snapshot.chunks, 'snapshot chunks', (raw) => {
+    check(isPlainObject(raw), 'Invalid snapshot chunk');
+    chunkList.push(raw);
+  });
   const chunkCount = chunkList.length;
   const targets: TargetBuffers | null = collectTargets
     ? {
@@ -838,9 +808,6 @@ export function* validateSnapshotSteps(
 
   // Pass 1: read chunk properties, bounds, and column views once.
   for (let i = 0; i < chunkCount; i++) {
-    if (!(i % 128)) {
-      yield;
-    }
     const chunk = chunkList[i]! as unknown as Chunk;
     const {
       geometryRevision: chunkRev,
@@ -929,9 +896,6 @@ export function* validateSnapshotSteps(
   const corridorCoverage = validatePathSpans(corridorSpans, corridorCount, false, gridOrigin);
   const edgeCoverage = validatePathSpans(edgeSpans, edgeCount, true, gridOrigin);
   for (let i = 0; i < chunkCount; i++) {
-    if (!(i % 128)) {
-      yield;
-    }
     const cellU = chunkCells[i * 2]!;
     const cellV = chunkCells[i * 2 + 1]!;
     const origin = chunkOrigins[i]!;
@@ -974,16 +938,13 @@ export function* validateSnapshotSteps(
   const seenNodes = new Uint8Array(totalNodes);
   const seenLandmarks = new Uint8Array(totalLandmarks);
   for (let i = 0; i < chunkCount; i++) {
-    if (!(i % 128)) {
-      yield;
-    }
     const origin = chunkOrigins[i]!;
     const ou = origin[0]!;
     const ov = origin[1]!;
     const bo = i * 6;
     const nodeCols = chunkNodes[i]!;
     if (nodeCols !== null) {
-      yield* validateColumnRows(
+      validateColumnRows(
         nodeCols,
         chunkNodeCounts[i]!,
         nodeContainerSlots,
@@ -997,12 +958,11 @@ export function* validateSnapshotSteps(
         i,
         0,
         targets,
-        budget,
       );
     }
     const landmarkCols = chunkLandmarks[i]!;
     if (landmarkCols !== null) {
-      yield* validateColumnRows(
+      validateColumnRows(
         landmarkCols,
         chunkLandmarkCounts[i]!,
         landmarkContainerSlots,
@@ -1016,7 +976,6 @@ export function* validateSnapshotSteps(
         i,
         totalNodes,
         targets,
-        budget,
       );
     }
   }

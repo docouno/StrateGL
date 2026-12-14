@@ -29,8 +29,8 @@ function slotPairs(slots: Float64Array): [number, number][] {
 
 it('leaves unpaired members and slots in the edgeless case, then solves a local snake', () => {
   const input = flat(64);
-  const graph = { ...input, edges: drain(encodeEdges(input)) };
-  const plan = drain(planLayout(graph, {}, 0));
+  const graph = { ...input, edges: encodeEdges(input) };
+  const plan = planLayout(graph, {}, 0);
   const peak = plan.groups.find((group) => group.members.includes(0))!;
   expect(peak.members).toEqual([0]);
   expect(slotPairs(peak.slots)).toEqual([[1, 1]]);
@@ -40,7 +40,7 @@ it('leaves unpaired members and slots in the edgeless case, then solves a local 
   expect(plan).not.toHaveProperty('placements');
   expect(pending.members[4]).toBe(20);
   expect([pending.slots[8], pending.slots[9]]).toEqual([9, 3]);
-  const result = drain(finishLayout(plan));
+  const result = finishLayout(plan);
   expect(result.scene.placements[20]).toMatchObject({ u: 15, v: 3 });
   expect(result).toEqual(layoutGraph(input));
 });
@@ -57,12 +57,12 @@ it('uses weighted internal links to settle a group after choosing its members', 
       weight: id,
     })),
   };
-  const graph = { ...input, edges: drain(encodeEdges(input)) };
-  const plan = drain(planLayout(graph, {}, 33));
+  const graph = { ...input, edges: encodeEdges(input) };
+  const plan = planLayout(graph, {}, 33);
   const group = plan.groups[0]!;
   expect(group.members[0]).toBe(0);
   expect(group.members).toContain(7);
-  const result = drain(finishLayout(plan));
+  const result = finishLayout(plan);
   expect(result.scene.placements[7]).toMatchObject({ u: 1, v: 1 });
   expect(result.scene.placements[3]).toMatchObject({ u: 3, v: 1 });
   expect(result).toEqual(layoutGraph(input));
@@ -84,12 +84,12 @@ it('solves a weighted peak group early without disturbing deferred sibling group
       },
     ],
   };
-  const graph = { ...input, edges: drain(encodeEdges(input)) };
-  const plan = drain(planLayout(graph, {}, 5));
+  const graph = { ...input, edges: encodeEdges(input) };
+  const plan = planLayout(graph, {}, 5);
   const peakGroup = plan.groups.find((group) => group.members.includes(5))!;
   expect(peakGroup.members).toEqual([5]);
   expect(plan.groups.some((group) => group.members.length > 1)).toBe(true);
-  const result = drain(finishLayout(plan));
+  const result = finishLayout(plan);
   expect(result).toEqual(layoutGraph(input));
   const peakPlacement = result.scene.placements[5]!;
   expect([peakPlacement.u, peakPlacement.v]).toEqual([peakGroup.slots[0], peakGroup.slots[1]]);
@@ -127,7 +127,7 @@ it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd sn
       },
     ],
   };
-  const distEdges = drain(encodeEdges(distGraph));
+  const distEdges = encodeEdges(distGraph);
   const distLinks = drain(localLinks([], distEdges, new Uint32Array(4), true));
   const distGroup: SlotGroup = {
     fragmentId: 'p:root',
@@ -204,7 +204,7 @@ it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd sn
       },
     ],
   };
-  const snakeEdges = drain(encodeEdges(snakeGraph));
+  const snakeEdges = encodeEdges(snakeGraph);
   const snakeLinks = drain(localLinks([], snakeEdges, new Uint32Array(8), true));
   const snakeGroup: SlotGroup = {
     fragmentId: 'p:root',
@@ -251,7 +251,7 @@ it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd sn
       },
     ],
   };
-  const tieEdges = drain(encodeEdges(tieGraph));
+  const tieEdges = encodeEdges(tieGraph);
   const tieLinks = drain(localLinks([], tieEdges, new Uint32Array(12), true));
   const tieGroup: SlotGroup = {
     fragmentId: 'p:root',
@@ -279,8 +279,8 @@ it('groups many tiny leaves beside a huge landmark without allocating root-sized
     edges: [],
   };
   const expected = layoutGraph(graph);
-  const plan = drain(planLayout({ ...graph, edges: drain(encodeEdges(graph)) }, {}, 0));
-  expect(drain(finishLayout(plan))).toEqual(expected);
+  const plan = planLayout({ ...graph, edges: encodeEdges(graph) }, {}, 0);
+  expect(finishLayout(plan)).toEqual(expected);
 });
 
 it('reuses the primary ID in promoted, pending and multi-slot groups', () => {
@@ -288,19 +288,17 @@ it('reuses the primary ID in promoted, pending and multi-slot groups', () => {
     ...flat(64),
     landmarks: [{ id: 'm', kind: 'marker', containerId: 'root', footprint: [3, 2] as const }],
   };
-  const plan = drain(planLayout({ ...input, edges: drain(encodeEdges(input)) }, {}, 0));
+  const plan = planLayout({ ...input, edges: encodeEdges(input) }, {}, 0);
   const primary = plan.fragments[0]!;
   expect(plan.groups.every((group) => group.fragmentId === primary.fragmentId)).toBe(true);
 
   // Give the plan an opaque ID so re-deriving it from each container would be observable.
   const fragmentId = 'shared';
-  const { scene } = drain(
-    finishLayout({
-      ...plan,
-      fragments: [{ ...primary, fragmentId }],
-      groups: plan.groups.map((group) => ({ ...group, fragmentId })),
-    }),
-  );
+  const { scene } = finishLayout({
+    ...plan,
+    fragments: [{ ...primary, fragmentId }],
+    groups: plan.groups.map((group) => ({ ...group, fragmentId })),
+  });
   expect(scene.placements).toHaveLength(65);
   expect(scene.placements.every((p) => p.fragmentId === fragmentId)).toBe(true);
 });
@@ -316,12 +314,12 @@ it('fixes sites and solves just the winning group without changing the final lay
       { id: 'b', kind: 'marker', containerId: 'child', footprint: [3, 1] },
     ],
   };
-  const graph = { ...input, edges: drain(encodeEdges(input)) };
+  const graph = { ...input, edges: encodeEdges(input) };
   const options = { origin: { u: 2 ** 52, v: -(2 ** 52) }, padding: 3 };
   const expected = layoutGraph(input, options);
   const rows = [...input.nodes, ...input.landmarks];
   for (const winner of [0, 65, 128, 129]) {
-    const plan = drain(planLayout(graph, options, winner));
+    const plan = planLayout(graph, options, winner);
     const { u, v } = plan.fragments[0]!;
     expect(plan.fragments).toEqual(expected.scene.fragments);
     expect(plan.leaves).toEqual(expected.leaves);
@@ -343,23 +341,23 @@ it('fixes sites and solves just the winning group without changing the final lay
         expect(group.spanV).toBe(1);
       }
     }
-    expect(drain(finishLayout(plan))).toEqual(expected);
+    expect(finishLayout(plan)).toEqual(expected);
   }
 });
 
 it('supports an empty root and no pending assignment', () => {
   const input = flat(0);
-  const plan = drain(planLayout({ ...input, edges: drain(encodeEdges(input)) }));
+  const plan = planLayout({ ...input, edges: encodeEdges(input) });
   expect(plan.groups).toEqual([]);
-  expect(drain(finishLayout(plan))).toEqual(layoutGraph(input));
+  expect(finishLayout(plan)).toEqual(layoutGraph(input));
 });
 
 it('sub-buckets far-grid unit groups to 8-unit sub-cells when farStep > 8 is not a multiple of 8', () => {
   // 5000 unit nodes produce a ~153x155 root whose farStep = ceil(155/16) = 10 (> 8, 10 % 8 !== 0).
   const input = flat(5000);
-  const graph = { ...input, edges: drain(encodeEdges(input)) };
+  const graph = { ...input, edges: encodeEdges(input) };
   const expected = layoutGraph(input);
-  const plan = drain(planLayout(graph, {}, 0));
+  const plan = planLayout(graph, {}, 0);
   const root = plan.fragments[0]!;
   const farStep = Math.max(8, Math.ceil(Math.max(root.spanU, root.spanV) / 16));
   expect(farStep).toBeGreaterThan(8);
@@ -376,7 +374,19 @@ it('sub-buckets far-grid unit groups to 8-unit sub-cells when farStep > 8 is not
         ),
       );
       expect(farKeys.size).toBe(1);
+      const subKeys = new Set(
+        pairs.map(([su, sv]) => {
+          const fu = Math.floor((su - root.u) / farStep);
+          const fv = Math.floor((sv - root.v) / farStep);
+          return (
+            Math.floor((su - root.u - fu * farStep) / 8) +
+            ':' +
+            Math.floor((sv - root.v - fv * farStep) / 8)
+          );
+        }),
+      );
+      expect(subKeys.size).toBe(1);
     }
   }
-  expect(drain(finishLayout(plan))).toEqual(expected);
+  expect(finishLayout(plan)).toEqual(expected);
 });

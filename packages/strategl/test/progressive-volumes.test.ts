@@ -40,7 +40,7 @@ it.each([
       landmarks: [],
       edges: [],
     };
-    const flow = produceGraph(drain(readGraph(input)), {}, pack);
+    const flow = produceGraph(readGraph(input), {}, pack);
     const delivery = Array.from(flow).find((d) => d?.phase === 'complete');
     if (delivery?.phase !== 'complete') {
       throw new Error('Missing complete graph');

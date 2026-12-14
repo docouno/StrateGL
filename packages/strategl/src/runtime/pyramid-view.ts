@@ -2,7 +2,6 @@ import { check, isAttachedArrayBuffer } from '../guards.js';
 import type { TargetSnapshot } from '../interaction/target-index.js';
 import { createObjectColumns, objectColumns } from '../layout/columns.js';
 import type { Container } from '../layout/model.js';
-import { drain } from '../layout/steps.js';
 import type { PyramidAddress, PyramidObject, PyramidPart } from '../layout/pyramid.js';
 import { readPyramidPart } from '../layout/pyramid-codec.js';
 import type { InternalPyramidPart } from '../layout/pyramid-format.js';
@@ -207,11 +206,9 @@ export function createPyramidView(opened: PyramidPart, world: CompiledWorldPack)
     const kind = landmarkKind === undefined ? 'nodes' : 'landmarks';
     const fragmentIndex = model.regions[model.regionByRank[rank]!]!.fragmentIndex;
     // Every anchor is the exact lower corner, independent of world magnitude.
-    const columns = drain(
-      objectColumns([
-        { entityIndex, fragmentIndex, u: 0, v: 0, baseZ: 0, spanU, spanV, heightEnvelope },
-      ]),
-    );
+    const columns = objectColumns([
+      { entityIndex, fragmentIndex, u: 0, v: 0, baseZ: 0, spanU, spanV, heightEnvelope },
+    ]);
     chunks.push({
       origin: new Float64Array([u, v, 0]),
       bounds: {

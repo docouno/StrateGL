@@ -283,13 +283,6 @@ export function buildSummaries(
   snapshot: SceneSnapshot,
   height: (address: RowAddress) => number,
 ): SummaryModel {
-  return drain(prepareSummaries(snapshot, height));
-}
-
-export function* prepareSummaries(
-  snapshot: SceneSnapshot,
-  height: (address: RowAddress) => number,
-): Generator<void, SummaryModel> {
   const { fragments } = snapshot;
   check(
     !snapshot.corridorIds.length && !snapshot.edgeSpans.startU.length,
@@ -298,17 +291,10 @@ export function* prepareSummaries(
   const byId = new Map<string, Leaf>();
   const direct = Array.from({ length: fragments.length }, (): SummaryRow[] => []);
   const leaves = new Array<Leaf>(snapshot.nodes.length + snapshot.landmarks.length);
-  let scanned = 0;
   for (const [index, chunk] of snapshot.chunks.entries()) {
-    if (!(index % 32)) {
-      yield;
-    }
     for (const kind of ['nodes', 'landmarks'] as const) {
       const columns = chunk[kind];
       for (let row = 0; row < columns.entityIndex.length; row++) {
-        if (++scanned % 512 === 0) {
-          yield;
-        }
         const entity = columns.entityIndex[row]!;
         const { id, containerId, ports } = snapshot[kind][entity]!;
         const fragmentIndex = columns.fragmentIndex[row]!;
@@ -351,9 +337,6 @@ export function* prepareSummaries(
         );
         let maxPortZ = 0;
         for (const port of ports) {
-          if (++scanned % 512 === 0) {
-            yield;
-          }
           const z = port.z;
           check(z <= fragment.bounds.maxHeightZ, 'Summary bounds exclude a port');
           maxPortZ = Math.max(maxPortZ, z);
@@ -367,13 +350,8 @@ export function* prepareSummaries(
     }
   }
 
-  const { tree, grids } = yield* assembleTree(
-    snapshot,
-    direct,
-    leaves,
-    true,
-    defaultBetterPeak,
-    defaultBetterItem,
+  const { tree, grids } = drain(
+    assembleTree(snapshot, direct, leaves, true, defaultBetterPeak, defaultBetterItem),
   );
   const { regions, root, regionByFragment, regionByRank } = tree;
   return {

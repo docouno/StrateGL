@@ -75,21 +75,17 @@ export interface PackOptions {
   readonly geometryRevision?: number;
 }
 
-export function packScene(scene: PlacedScene, options?: PackOptions): SceneSnapshot {
-  return drain(packSceneSteps(scene, options));
-}
-
-export function* packSceneSteps(
+export function packScene(
   scene: PlacedScene,
   { geometryRevision = 0 }: PackOptions = {},
-): Generator<void, SceneSnapshot> {
+): SceneSnapshot {
   if (!Number.isSafeInteger(geometryRevision) || geometryRevision < 0) {
     throw new Error('Invalid geometryRevision');
   }
   const { u: gridU, v: gridV } = scene.origin;
   const origin = { u: gridU, v: gridV };
   checkOrigin(origin);
-  const index = yield* indexScene(scene);
+  const index = indexScene(scene);
   const drafts: DraftChunk[] = [];
   const columns = new Map<number, Map<number, DraftChunk>>();
 
@@ -120,14 +116,10 @@ export function* packSceneSteps(
   }
 
   const { fragments, edges } = index;
-  const budget = new ReadBudget();
 
   // Check all ranges and path ordinals before a large ground or path expands into cells.
   const ground: { us: AxisRange; vs: AxisRange }[] = [];
   for (const f of fragments) {
-    if (budget.spent()) {
-      yield;
-    }
     const us = groundAxisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
     const vs = groundAxisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
     // A ground rectangle needs one distinct output chunk per covered cell.
@@ -180,9 +172,6 @@ export function* packSceneSteps(
   for (let row = 0; row < index.sources.length; row++) {
     const kind = row < index.nodes.length ? 'nodes' : 'landmarks';
     const entityIndex = kind === 'nodes' ? row : row - index.nodes.length;
-    if (!(entityIndex % 512)) {
-      yield;
-    }
     const { id, containerId, ports } = index[kind][entityIndex]!;
     const fragmentIndex = index.primary.get(containerId)!;
     const {
@@ -223,9 +212,6 @@ export function* packSceneSteps(
       localTop,
     );
     for (const port of ports) {
-      if (budget.spent()) {
-        yield;
-      }
       checkPort(port, spanU, spanV, id, height);
       include(bounds, worldU + port.u, worldV + port.v, worldZ + port.z);
       include(bounds, ou + u + port.u, ov + v + port.v, baseZ + port.z);
@@ -235,37 +221,29 @@ export function* packSceneSteps(
     chunk[kind].push({ entityIndex, fragmentIndex, u, v, baseZ, heightEnvelope, spanU, spanV });
   }
 
-  yield* checkChunkCount(function* (add) {
-    for (const c of drafts) {
-      if (budget.spent()) {
-        yield;
+  drain(
+    checkChunkCount((add) => {
+      for (const c of drafts) {
+        add(c.cellU, c.cellU + 1, c.cellV, c.cellV + 1);
       }
-      add(c.cellU, c.cellU + 1, c.cellV, c.cellV + 1);
-    }
-    for (const { us, vs } of ground) {
-      if (budget.spent()) {
-        yield;
+      for (const { us, vs } of ground) {
+        add(us.first, us.last + 1, vs.first, vs.last + 1);
       }
-      add(us.first, us.last + 1, vs.first, vs.last + 1);
-    }
-    for (const path of paths) {
-      for (const { horizontal, range, fixedCell } of path.segments) {
-        if (budget.spent()) {
-          yield;
-        }
-        if (horizontal) {
-          add(range.first, range.last + 1, fixedCell, fixedCell + 1);
-        } else {
-          add(fixedCell, fixedCell + 1, range.first, range.last + 1);
+      for (const path of paths) {
+        for (const { horizontal, range, fixedCell } of path.segments) {
+          if (horizontal) {
+            add(range.first, range.last + 1, fixedCell, fixedCell + 1);
+          } else {
+            add(fixedCell, fixedCell + 1, range.first, range.last + 1);
+          }
         }
       }
-    }
-  });
+    }),
+  );
 
   // A single fragment can cover many cells, and nested fragments can share all their cells.
   const uSlice = { lo: 0, hi: 0 };
   const vSlice = { lo: 0, hi: 0 };
-  let groundRows = 0;
   for (let fragmentIndex = 0; fragmentIndex < ground.length; fragmentIndex++) {
     const { us, vs } = ground[fragmentIndex]!;
     const f = fragments[fragmentIndex]!;
@@ -291,15 +269,9 @@ export function* packSceneSteps(
         include(chunk.bounds, highU, highV, 0);
         include(f.bounds, lowU, lowV, 0);
         include(f.bounds, highU, highV, 0);
-        if (!(++groundRows % 512)) {
-          yield;
-        }
       }
     }
     for (const port of f.ports ?? []) {
-      if (budget.spent()) {
-        yield;
-      }
       const owner = chunkAt(us.first, vs.first);
       include(owner.bounds, f.u + port.u, f.v + port.v, port.z);
       include(f.bounds, f.u + port.u, f.v + port.v, port.z);
@@ -308,9 +280,6 @@ export function* packSceneSteps(
 
   // Merge children after their own contents and descendants have contributed.
   for (let i = index.parentFirst.length - 1; i >= 0; i--) {
-    if (budget.spent()) {
-      yield;
-    }
     const id = index.parentFirst[i]!;
     const f = fragments[index.primary.get(id)!]!;
     if (f.spatialHostId !== id) {
@@ -351,7 +320,7 @@ export function* packSceneSteps(
     packPath(path.segments, path.pathIndex, path.kind);
   }
 
-  const ordered = yield* stableSort(drafts, (a, b) => a.cellU - b.cellU || a.cellV - b.cellV);
+  const ordered = drafts.sort((a, b) => a.cellU - b.cellU || a.cellV - b.cellV);
   let totalNodes = 0;
   let totalLandmarks = 0;
   let totalGround = 0;
@@ -391,9 +360,6 @@ export function* packSceneSteps(
   const ef = edgesPool.full;
 
   for (let ci = 0; ci < ordered.length; ci++) {
-    if (ci && !(ci % 64)) {
-      yield;
-    }
     const c = ordered[ci]!;
     const originStart = ci * 3;
     originsPool[originStart] = c.originU;

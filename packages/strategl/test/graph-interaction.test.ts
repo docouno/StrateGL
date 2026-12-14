@@ -39,7 +39,7 @@ function fixture(
       ? [{ id: 'tower', kind: 'marker', containerId: 'A2', footprint: [3, 2], heightEnvelope: 9 }]
       : [],
   };
-  const flow = produceGraph({ ...graph, edges: drain(encodeEdges(graph)) }, {});
+  const flow = produceGraph({ ...graph, edges: encodeEdges(graph) }, {});
   const world = compileWorldPack(Prisms);
   const camera = createViewportCamera({ mode: 'plan', widthCss: 800, heightCss: 600, zoom: 4 });
   const { controller, presentation } = createInteractionControllerWithLifetime(
@@ -439,7 +439,7 @@ it('rejects re-entrant sync() when reading state clears or replaces the installa
 it('passes undefined to recordHover when sync() adopts a hidden controlled hover target', () => {
   const recordHover = vi.fn();
   const graph = summaryGraph();
-  const flow = produceGraph({ ...graph, edges: drain(encodeEdges(graph)) }, {});
+  const flow = produceGraph({ ...graph, edges: encodeEdges(graph) }, {});
   let completeDelivery;
   for (const step of flow) {
     if (step?.phase === 'complete') {

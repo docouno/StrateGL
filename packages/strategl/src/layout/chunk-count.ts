@@ -3,14 +3,17 @@ import { stableSort } from './summary-sort.js';
 /** Half-open ranges of occupied cell indices, before geometry is expanded into rows. */
 type VisitRanges = (
   add: (minU: number, endU: number, minV: number, endV: number) => void,
-) => Generator<void>;
+) => Generator<void> | void;
 
 export function* checkChunkCount(visit: VisitRanges): Generator<void> {
   const maxChunks = 0xffff_ffff; // Maximum length of snapshot.chunks.
   let upperBound = 0;
-  yield* visit((u, endU, v, endV) => {
+  const first = visit((u, endU, v, endV) => {
     upperBound += (endU - u) * (endV - v);
   });
+  if (first) {
+    yield* first;
+  }
   if (upperBound <= maxChunks) {
     return;
   }
@@ -19,10 +22,13 @@ export function* checkChunkCount(visit: VisitRanges): Generator<void> {
   // rectangle boundaries so the check itself never enumerates individual cells.
   const ranges: { u: number; endU: number; v: number; endV: number }[] = [];
   const boundaries: number[] = [];
-  yield* visit((u, endU, v, endV) => {
+  const second = visit((u, endU, v, endV) => {
     ranges.push({ u, endU, v, endV });
     boundaries.push(u, endU);
   });
+  if (second) {
+    yield* second;
+  }
   const cuts = yield* stableSort(boundaries, (a, b) => a - b);
   const ordered = yield* stableSort(ranges, (a, b) => a.v - b.v);
   let count = 0;

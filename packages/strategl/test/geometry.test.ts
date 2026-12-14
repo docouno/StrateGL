@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import * as grid from '../src/layout/grid.js';
-import { packSceneSteps } from '../src/layout/pack.js';
+import { packGraphColumns } from '../src/layout/pack.js';
 import { packScene, type SceneSnapshot } from '../src/layout.js';
 import { sampleScene } from './scene-fixture.js';
 
@@ -240,24 +240,36 @@ it.each([
     parentId: i ? String(i - 1) : null,
   }));
   const { origin, fragments } = sampleScene();
-  const steps = packSceneSteps({
-    origin,
-    containers,
-    fragments: containers.map(({ id, parentId }) => ({
-      ...fragments[0]!,
-      fragmentId: id,
-      logicalContainerId: id,
-      spatialHostId: parentId ?? id,
-      spanU: width * 16 - 1,
-      spanV: depth * 16 - 2,
-    })),
-    nodes: [],
-    placements: [],
-    landmarks: [],
-    edges: [],
-    routes: [],
-    corridors: [],
-  });
+  const steps = packGraphColumns(
+    {
+      origin,
+      containers,
+      fragments: containers.map(({ id, parentId }) => ({
+        ...fragments[0]!,
+        fragmentId: id,
+        logicalContainerId: id,
+        spatialHostId: parentId ?? id,
+        spanU: width * 16 - 1,
+        spanV: depth * 16 - 2,
+      })),
+      fragmentOwners: Uint32Array.from(containers, (_, i) => i),
+      leaves: [],
+      portalLinks: [],
+      groups: [],
+      links: {
+        offsets: new Uint32Array(1),
+        peers: new Uint32Array(0),
+        weights: new Float64Array(0),
+      },
+    },
+    {
+      nodeCount: 0,
+      landmarkCount: 0,
+      spanU: new Uint32Array(0),
+      spanV: new Uint32Array(0),
+      envelopes: new Float64Array(0),
+    },
+  );
   // Only count steps that convert ground coordinates, excluding later column writes.
   const coordinates = vi.spyOn(grid, 'local');
   let batches = 0;
@@ -270,8 +282,8 @@ it.each([
     result = steps.next();
   }
   expect(batches).toBeGreaterThan(1);
-  expect(result.value.chunks).toHaveLength(width * depth);
-  const last = result.value.chunks.at(-1)!.ground;
+  expect(result.value.snapshot.chunks).toHaveLength(width * depth);
+  const last = result.value.snapshot.chunks.at(-1)!.ground;
   expect(last.fragmentIndex).toHaveLength(count);
   expect([last.fragmentIndex.at(-1), last.maxU.at(-1), last.maxV.at(-1)]).toEqual([
     count - 1,

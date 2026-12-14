@@ -227,7 +227,7 @@ export function Workbench() {
   }
   const available = settings.scene !== 'precomputed' || mapState === 'ready';
   const mapLoading =
-    settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
+    !failed && settings.scene === 'precomputed' && (mapState === null || mapState === 'loading');
   const drawer = running ? 'closed' : visibleDrawer(settings, failed);
   const message = error ?? (failed ? 'Rendering failed. Reload the page to try again.' : null);
   return (

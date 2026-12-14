@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { GraphState, RenderBackendState } from 'strategl';
 import { Controls } from './Controls.js';
@@ -118,10 +118,11 @@ it('treats a restarting graph with graph===null as preparing in Assets and Contr
   }
 });
 
-it('keeps Run benchmark focusable while precomputed overview reloads and shows Assets wait state', async () => {
+it('keeps Run benchmark focusable while precomputed overview reloads, updates on transitions, and disables on backend failure', async () => {
   const original = location.href;
   try {
     history.replaceState(null, '', '?scene=precomputed&drawer=assets');
+    let emitState: ((state: RenderBackendState) => void) | undefined;
     let emitMapState: ((state: 'loading' | 'ready' | 'error' | null) => void) | undefined;
     openSessionMock.mockImplementation(
       (
@@ -132,6 +133,7 @@ it('keeps Run benchmark focusable while precomputed overview reloads and shows A
         _onGraph: (state: GraphState | null) => void,
         onMapState?: (state: 'loading' | 'ready' | 'error' | null) => void,
       ) => {
+        emitState = onState;
         emitMapState = onMapState;
         onState('ready');
         onMapState?.('loading');
@@ -154,32 +156,36 @@ it('keeps Run benchmark focusable while precomputed overview reloads and shows A
       await screen.findByText('Specimens will appear when the precomputed overview is ready.'),
     ).toBeTruthy();
     expect(emitMapState).toBeTypeOf('function');
+    expect(emitState).toBeTypeOf('function');
 
-    const onRun = vi.fn();
-    render(
-      <Controls
-        settings={{ ...defaultSettings, scene: 'precomputed', drawer: 'controls' }}
-        runButton={{ current: null }}
-        backend="ready"
-        available={false}
-        mapLoading={true}
-        isGraph={false}
-        graph={null}
-        onRevoke={() => {}}
-        onReopen={() => {}}
-        onChange={() => {}}
-        onRun={onRun}
-        download={null}
-        status={null}
-      />,
-    );
+    // Switch to Controls tab inside <Workbench /> to verify real state transitions end-to-end.
+    fireEvent.click(screen.getByRole('button', { name: 'Controls' }));
     const runBtn = screen.getByRole<HTMLButtonElement>('button', { name: 'Run benchmark' });
     expect(runBtn.disabled).toBe(false);
     expect(runBtn.getAttribute('aria-disabled')).toBe('true');
     runBtn.focus();
     expect(document.activeElement).toBe(runBtn);
-    fireEvent.click(runBtn);
-    expect(onRun).not.toHaveBeenCalled();
+
+    // Map error clears loading state so Run benchmark becomes truly disabled.
+    act(() => {
+      emitMapState!('error');
+    });
+    expect(runBtn.disabled).toBe(true);
+    expect(runBtn.getAttribute('aria-disabled')).toBeNull();
+
+    // Map reset to null re-enters loading while backend is ready.
+    act(() => {
+      emitMapState!(null);
+    });
+    expect(runBtn.disabled).toBe(false);
+    expect(runBtn.getAttribute('aria-disabled')).toBe('true');
+
+    // Terminal backend failure must clear preparing/mapLoading and truly disable Run benchmark.
+    act(() => {
+      emitState!('failed');
+    });
+    expect(runBtn.disabled).toBe(true);
+    expect(runBtn.getAttribute('aria-disabled')).toBeNull();
   } finally {
     history.replaceState(null, '', original);
   }

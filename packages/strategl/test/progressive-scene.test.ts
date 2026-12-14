@@ -41,7 +41,7 @@ function deliveries(options: LayoutOptions = {}) {
       },
     ],
   };
-  const results = produceGraph({ ...input, edges: drain(encodeEdges(input)) }, options);
+  const results = produceGraph({ ...input, edges: encodeEdges(input) }, options);
   const [first, second] = Array.from(results).filter((value) => value !== undefined);
   if (first?.phase !== 'overview' || second?.phase !== 'complete') {
     throw new Error('Missing graph delivery');
@@ -119,7 +119,7 @@ it.each([
     edges: [],
   };
   const templates = summaryTemplates();
-  for (const delivery of produceGraph(drain(readGraph(input)), {})) {
+  for (const delivery of produceGraph(readGraph(input), {})) {
     if (!delivery) {
       continue;
     }
@@ -206,7 +206,7 @@ it('reserves full page slots for stage changes only in editable scenes', () => {
     landmarks: [],
     edges: [],
   };
-  const flow = produceGraph(drain(readGraph(input)), {}, pack);
+  const flow = produceGraph(readGraph(input), {}, pack);
   const delivery = Array.from(flow).find((d) => d?.phase === 'complete');
   if (delivery?.phase !== 'complete') {
     throw new Error('Missing complete graph');

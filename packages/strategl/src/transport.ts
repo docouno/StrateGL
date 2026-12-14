@@ -109,6 +109,10 @@ function bindWorker(candidate: WorkerLike, signal: AbortSignal) {
 
 /** Each run owns its dedicated worker, timeout, cancellation and pending tasks. */
 export function createWorkerTransport(workerFactory?: () => WorkerLike): WorkerTransport {
+  check(
+    workerFactory === undefined || typeof workerFactory === 'function',
+    'Invalid worker factory',
+  );
   let started = false;
   const controller = new AbortController();
   function dispose(): void {

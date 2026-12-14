@@ -1,6 +1,7 @@
 import { check, isAttachedArrayBuffer, isTypedArray, typedArrayBuffer } from '../guards.js';
 import { drain } from '../layout/steps.js';
 import { RUN_STRIDE, type SummaryCell } from '../layout/summary.js';
+import { fitsVolumeExtent } from '../render/limits.js';
 
 export interface CellTable {
   readonly values: Float64Array<ArrayBuffer>;
@@ -25,6 +26,7 @@ export function validateCellScalars(
   peakOffset: number,
   message: string,
 ): void {
+  const area = spanU * spanV;
   check(
     Number.isFinite(u) &&
       u >= 0 &&
@@ -34,8 +36,13 @@ export function validateCellScalars(
       spanU > 0 &&
       Number.isFinite(spanV) &&
       spanV > 0 &&
+      Number.isFinite(u + spanU) &&
+      Number.isFinite(v + spanV) &&
+      Number.isFinite(area) &&
+      area > 0 &&
       Number.isFinite(occupiedArea) &&
       occupiedArea >= 0 &&
+      occupiedArea <= area &&
       Number.isSafeInteger(count) &&
       count >= 0 &&
       count <= 0xffff_ffff &&
@@ -43,11 +50,15 @@ export function validateCellScalars(
       heightSum >= 0 &&
       Number.isFinite(maxHeight) &&
       maxHeight >= 0 &&
+      fitsVolumeExtent(maxHeight) &&
       Number.isSafeInteger(blockCount) &&
       blockCount >= 0 &&
       blockCount <= 0xffff_ffff &&
       Number.isFinite(blockHeight) &&
       blockHeight >= 0 &&
+      fitsVolumeExtent(blockHeight) &&
+      (count > 0 || (heightSum === 0 && maxHeight === 0)) &&
+      (blockCount > 0 || blockHeight === 0) &&
       Number.isSafeInteger(peakOffset) &&
       (far
         ? peakOffset === -1
@@ -97,15 +108,23 @@ export function validateCellRuns(
     const copies = runs[r + 5]!;
     check(
       Number.isFinite(ru) &&
+        ru >= 0 &&
         Number.isFinite(rv) &&
+        rv >= 0 &&
         Number.isFinite(rsu) &&
         rsu > 0 &&
+        fitsVolumeExtent(rsu) &&
+        Math.fround(rsu) > 0 &&
         Number.isFinite(rsv) &&
         rsv > 0 &&
+        fitsVolumeExtent(rsv) &&
+        Math.fround(rsv) > 0 &&
         Number.isFinite(step) &&
         step >= 0 &&
         Number.isSafeInteger(copies) &&
         copies >= 1 &&
+        Number.isFinite(ru + (copies - 1) * step + rsu) &&
+        Number.isFinite(rv + rsv) &&
         (far
           ? step === 0 &&
             copies === 1 &&
@@ -231,7 +250,8 @@ export function* decodeCells({ values, runs }: CellTable): Generator<void, Summa
         Number.isFinite(maxHeightZ) &&
         minU <= maxU &&
         minV <= maxV &&
-        maxHeightZ >= 0,
+        maxHeightZ >= 0 &&
+        fitsVolumeExtent(maxHeightZ),
       'Invalid summary cell values',
     );
     validateCellScalars(

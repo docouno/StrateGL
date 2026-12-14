@@ -43,7 +43,7 @@ const source = { version, input };
 const { signal } = new AbortController();
 
 function result(graph: GraphSource['input'] = input) {
-  const edges = drain(encodeEdges(graph));
+  const edges = encodeEdges(graph);
   for (const delivery of produceGraph({ ...graph, edges }, {}, Prisms)) {
     if (delivery?.phase === 'complete') {
       return delivery;

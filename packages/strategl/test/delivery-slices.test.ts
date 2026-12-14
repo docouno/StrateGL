@@ -106,3 +106,54 @@ it('pauses inside port lists on containers and objects during extraction', () =>
   expect(result.total).toBeGreaterThanOrEqual(ports.length * 2);
   expect(result.maximum).toBeLessThanOrEqual(2048);
 });
+
+it('yields between nodes and edges and skips empty ports arrays during extraction', () => {
+  const fields: Record<string, number> = {};
+  let reads = 0;
+  for (let i = 0; i < 2048; i++) {
+    Object.defineProperty(fields, 'k' + i, {
+      enumerable: true,
+      get() {
+        reads++;
+        return i;
+      },
+    });
+  }
+  const mixedGraph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null, ports: [] }],
+    nodes: [{ id: 'n0', containerId: 'root', attributes: fields, ports: [] }],
+    landmarks: [],
+    edges: [
+      {
+        id: 'e0',
+        source: { entityId: 'root' },
+        target: { entityId: 'n0' },
+        directed: true,
+        metadata: fields,
+      },
+    ],
+  };
+  const spec = extractHeightSpec(Prisms);
+  const mixed = measure(extractGraphColumns(mixedGraph, spec), () => reads);
+  expect(mixed.total).toBe(4096);
+  // Boundary yield between objects and edges keeps a single slice <= 2048 field reads.
+  expect(mixed.maximum).toBeLessThanOrEqual(2048);
+
+  // Mass empty ports arrays must bypass rowsWithPorts and keep extraction sliced cleanly.
+  const emptyPortsGraph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null, ports: [] }],
+    nodes: Array.from({ length: 10_000 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'root',
+      ports: [],
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const steps = extractGraphColumns(emptyPortsGraph, spec);
+  let yields = 0;
+  while (!steps.next().done) {
+    yields++;
+  }
+  expect(yields).toBeGreaterThanOrEqual(3);
+});

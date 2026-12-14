@@ -1293,6 +1293,25 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
     const overrideCallsAfterOverride = overrideCalls;
 
     events.length = 0;
+    const inheritedToken = engine.setGraph(
+      { input, version: { ...version, data: '2b' } },
+      { lod: { maxInstances: 1000 } },
+    );
+    currentReturned = inheritedToken;
+    const inheritedInstallMatches = engine.interaction.installation === inheritedToken;
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (events.some((e) => e.stage === 'ready')) {
+          resolve();
+        } else {
+          setTimeout(check, 10);
+        }
+      };
+      check();
+    });
+    const defaultCallsAfterInherited = defaultCalls;
+
+    events.length = 0;
     const abortedToken = engine.setGraph(
       { input, version: { ...version, data: '3' }, signal: AbortSignal.abort() },
       { lod: { maxInstances: 1000 } },
@@ -1308,6 +1327,8 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
       overrideInstallMatches,
       defaultCallsAfterOverride,
       overrideCallsAfterOverride,
+      inheritedInstallMatches,
+      defaultCallsAfterInherited,
       defaultCallsAfterAbort: defaultCalls,
       cancelledMatchesReturned: cancelledEvent?.sameAsReturned ?? false,
     };
@@ -1320,7 +1341,9 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
     overrideInstallMatches: true,
     defaultCallsAfterOverride: 1,
     overrideCallsAfterOverride: 1,
-    defaultCallsAfterAbort: 1,
+    inheritedInstallMatches: true,
+    defaultCallsAfterInherited: 2,
+    defaultCallsAfterAbort: 2,
     cancelledMatchesReturned: true,
   });
 });
@@ -1481,4 +1504,79 @@ test('emits revoked when setScene(null) clears an active progressive graph', asy
     return stages;
   });
   expect(stages).toContain('revoked');
+});
+
+test('handles reentrant setScene(snapshot) inside pyramid abort during setGraph without crash or borrowed leak', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const result = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const { layout } = lab;
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n0', containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    };
+    const parts = new Map<number, ArrayBuffer>();
+    const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+    const root = layout.buildLayoutPyramid(
+      input,
+      {
+        version: { source: 's', view: 'v', data: '1', access: 'a', layout: 'l' },
+        limits,
+      },
+      (ref, part) => {
+        parts.set(ref.partId, part);
+      },
+    );
+    const replacement = layout.packScene(layout.layoutGraph(input).scene);
+    const graphEvents: string[] = [];
+    const engine = lab.mount({
+      scene: {
+        limits,
+        source: {
+          root,
+          loadPart(_ref, signal) {
+            signal.addEventListener('abort', () => {
+              engine.setScene(replacement);
+            });
+            return new Promise<ArrayBuffer>(() => {});
+          },
+        },
+      },
+      lod: { maxInstances: 4096 },
+      onGraphState(event) {
+        graphEvents.push(event.stage);
+      },
+    });
+    await lab.ticks(2);
+    // Switching from loading pyramid -> setGraph aborts loadPart, which reentrantly installs replacement.
+    engine.setGraph(
+      {
+        input,
+        version: { source: 's', view: 'v', data: '2', access: 'a', layout: 'l' },
+        workerFactory: () => {
+          throw new Error('main');
+        },
+      },
+      { lod: { maxInstances: 4096 } },
+    );
+    await lab.ticks(2);
+    const targetWhileMounted = engine.interaction.getTarget('n0')?.id ?? null;
+    const hasInstallation = engine.interaction.installation !== null;
+    engine.setScene(null);
+    // Verify replacement was NOT leaked in borrowed set.
+    engine.setScene(replacement);
+    const targetAfterRemount = engine.interaction.getTarget('n0')?.id ?? null;
+    engine.dispose();
+    return { targetWhileMounted, hasInstallation, targetAfterRemount, graphEvents };
+  });
+  expect(result).toEqual({
+    targetWhileMounted: 'n0',
+    hasInstallation: false,
+    targetAfterRemount: 'n0',
+    graphEvents: [],
+  });
 });

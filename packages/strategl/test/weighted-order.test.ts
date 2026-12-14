@@ -50,8 +50,8 @@ function reference(ids: number[], links: Link[]): number[] {
 }
 
 function order(graph: LayoutGraph): number[] {
-  const edges = drain(encodeEdges(graph));
-  const { order, owners } = drain(prepareGraph({ ...graph, edges }));
+  const edges = encodeEdges(graph);
+  const { order, owners } = prepareGraph({ ...graph, edges });
   drain(weightedOrder(order, drain(localLinks(owners, edges))));
   const rows = [...graph.nodes, ...graph.landmarks];
   return order[0]!.members.map((rank) => Number(rows[rank]!.id));

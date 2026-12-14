@@ -1121,7 +1121,15 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
     let signal2: AbortSignal | null = null;
     let interaction2: ReturnType<typeof mount>['interaction'] | null = null;
     const pyramidStates2: string[] = [];
-    let failCheck2 = { aborted: false, rotated: false, pyramidNull: false, canvasHidden: false };
+    let failCheck2 = {
+      aborted: false,
+      rotated: false,
+      pyramidNull: false,
+      canvasHidden: false,
+      statsPreserved: false,
+    };
+    let beforeFailSubmitted = 0;
+    let beforeFailDetail = 'empty';
     const engine2 = mount({
       scene: {
         limits,
@@ -1139,11 +1147,17 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
       },
       onStateChange(state) {
         if (state === 'failed') {
+          const stats = engine2.getStats();
           failCheck2 = {
             aborted: signal2?.aborted ?? false,
             rotated: engine2.interaction !== interaction2,
-            pyramidNull: engine2.getStats().pyramid === null,
+            pyramidNull: stats.pyramid === null,
             canvasHidden: host.querySelector('canvas')!.style.visibility === 'hidden',
+            statsPreserved:
+              beforeFailSubmitted > 0 &&
+              stats.submittedInstances === beforeFailSubmitted &&
+              beforeFailDetail !== 'empty' &&
+              stats.detail === beforeFailDetail,
           };
         }
       },
@@ -1152,6 +1166,9 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
       await ticks(1);
       step();
     }
+    const readyStats = engine2.getStats();
+    beforeFailSubmitted = readyStats.submittedInstances;
+    beforeFailDetail = readyStats.detail;
     interaction2 = engine2.interaction;
     const gl2 = host.querySelector('canvas')!.getContext('webgl2')!;
     gl2.enable(0);
@@ -1225,7 +1242,13 @@ test('revokes active/loading pyramid on terminal backend failure and rejects rep
     canvasHiddenAtFail: true,
     pyramidStates: ['loading'],
     pyramidStates2: ['loading', 'ready'],
-    failCheck2: { aborted: true, rotated: true, pyramidNull: true, canvasHidden: true },
+    failCheck2: {
+      aborted: true,
+      rotated: true,
+      pyramidNull: true,
+      canvasHidden: true,
+      statsPreserved: true,
+    },
     setPyramidRejected: true,
     detachError: 'Scene changed during preparation',
   });

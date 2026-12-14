@@ -187,7 +187,7 @@ function validateOptions(options: RuntimeAccessibilityOptions, receiver?: object
     label: fields.label,
     describeTarget: fields.describeTarget,
     formatAnnouncement: fields.formatAnnouncement,
-    receiver: receiver ?? options,
+    receiver: fields.receiver !== undefined ? (receiver ?? fields.receiver) : undefined,
   };
 }
 

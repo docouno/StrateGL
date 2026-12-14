@@ -1,7 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import type { LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
-import { drain } from '../src/layout/steps.js';
 import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
 import { heightsMetaFor, produceGraph } from './produce-graph.js';
 
@@ -41,7 +40,7 @@ it.each([
       landmarks: [],
     };
     const meta = heightsMetaFor(graph);
-    const flow = produceGraph(drain(readGraph(graph)), {});
+    const flow = produceGraph(readGraph(graph), {});
     const first = measureSteps(flow);
     const last = measureSteps(flow);
     const overview = first.next.value;

@@ -36,7 +36,7 @@ function registrations(regions: readonly SummaryRegion[]) {
 }
 
 function complete(graph: LayoutGraph) {
-  const input = { ...graph, edges: drain(encodeEdges(graph)) };
+  const input = { ...graph, edges: encodeEdges(graph) };
   const result = Array.from(produceGraph(input, {})).at(-1);
   if (!result || result.phase !== 'complete') {
     throw new Error('Missing complete graph');

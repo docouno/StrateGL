@@ -22,6 +22,7 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from '../src/layout.js';
+import { createInteractionControllerWithLifetime } from '../src/interaction/controller.js';
 import { sampleScene } from './scene-fixture.js';
 
 const worldPoint = Object.freeze({ u: 0.5, v: 0.5, z: 0 });
@@ -1381,4 +1382,184 @@ it('accepts prototype-like IDs and exposes frozen target descriptors', () => {
   expect(Object.isFrozen(container.fragmentIndices)).toBe(true);
   expect(Object.isFrozen(container.bounds)).toBe(true);
   expect(controller.getTarget('toString')).toBeNull();
+});
+
+it('drops stale commits when snapshot or hit getters reenter setScene during commands', () => {
+  function trapChunks(snapshot: SceneSnapshot, onRead: () => void): SceneSnapshot {
+    let armed = false;
+    const realChunks = snapshot.chunks;
+    const wrapped = { ...snapshot };
+    Object.defineProperty(wrapped, 'chunks', {
+      enumerable: true,
+      get() {
+        if (armed) {
+          armed = false;
+          onRead();
+        }
+        return realChunks;
+      },
+    });
+    return Object.assign(wrapped, {
+      arm() {
+        armed = true;
+      },
+    });
+  }
+
+  // 1. setFocus reentering setScene via snapshot getter must keep the newer scene.
+  const sB = packScene(withNeighbor(sampleScene(), 'onlyB'));
+  const focusEvents: FocusChangeEvent[] = [];
+  const sA1 = trapChunks(packScene(sampleScene()), () => ctrl1.setScene(sB)) as SceneSnapshot & {
+    arm(): void;
+  };
+  const ctrl1 = createInteractionController({
+    snapshot: sA1,
+    onFocusChange: (e) => focusEvents.push(e),
+  });
+  sA1.arm();
+  ctrl1.setFocus('a');
+  expect(ctrl1.snapshot).toBe(sB);
+  expect(ctrl1.focusedId).toBeNull();
+  expect(focusEvents).toEqual([]);
+
+  // 2. setScene(sB) reentering setScene(sC) inside commit must keep sC.
+  const sC = packScene(withNeighbor(sampleScene(), 'onlyC'));
+  const sB2 = { ...packScene(sampleScene()) };
+  const ctrl2 = createInteractionController({
+    snapshot: packScene(sampleScene()),
+    defaultSelection: ['a'],
+  });
+  // buildTargetIndex reads chunks once; commit's buildHighlights reads chunks again.
+  const realChunksB2 = sB2.chunks;
+  let chunkReads = 0;
+  let reenteredB2 = false;
+  Object.defineProperty(sB2, 'chunks', {
+    enumerable: true,
+    get() {
+      if (++chunkReads === 2) {
+        reenteredB2 = true;
+        ctrl2.setScene(sC);
+      }
+      return realChunksB2;
+    },
+  });
+  ctrl2.setScene(sB2);
+  expect(reenteredB2).toBe(true);
+  expect(ctrl2.snapshot).toBe(sC);
+
+  // 3. select reentering setScene during targetFor must keep the newer scene and emit no stale event.
+  const selEvents: SelectionChangeEvent[] = [];
+  const sA3 = trapChunks(packScene(sampleScene()), () => ctrl3.setScene(sB)) as SceneSnapshot & {
+    arm(): void;
+  };
+  const ctrl3 = createInteractionController({
+    snapshot: sA3,
+    onSelectionChange: (e) => selEvents.push(e),
+  });
+  sA3.arm();
+  ctrl3.select('a');
+  expect(ctrl3.snapshot).toBe(sB);
+  expect(ctrl3.selection).toEqual([]);
+  expect(selEvents).toEqual([]);
+
+  // 4. setHover (uncontrolled and controlled) reentering setScene must keep the newer scene.
+  for (const controlled of [false, true]) {
+    const hoverEvents: HoverChangeEvent[] = [];
+    const sA4 = trapChunks(packScene(sampleScene()), () => ctrl4.setScene(sB)) as SceneSnapshot & {
+      arm(): void;
+    };
+    const ctrl4 = createInteractionController({
+      snapshot: sA4,
+      ...(controlled ? { hover: null } : {}),
+      onHoverChange: (e) => hoverEvents.push(e),
+    });
+    sA4.arm();
+    ctrl4.setHover('a');
+    expect(ctrl4.snapshot).toBe(sB);
+    expect(ctrl4.hoveredId).toBeNull();
+    expect(hoverEvents).toEqual([]);
+  }
+
+  // 5. applyClickHit and applyHoverHit when a hit getter reenters setScene must abort cleanly.
+  const clickEvents: SelectionChangeEvent[] = [];
+  const bgEvents: BackgroundClickEvent[] = [];
+  const hoverHitEvents: HoverChangeEvent[] = [];
+  const s5 = packScene(sampleScene());
+  const ctrl5 = createInteractionController({
+    snapshot: s5,
+    onSelectionChange: (e) => clickEvents.push(e),
+    onBackgroundClick: (e) => bgEvents.push(e),
+    onHoverChange: (e) => hoverHitEvents.push(e),
+  });
+  const trappedHit = {
+    storage: 'snapshot',
+    geometryRevision: s5.geometryRevision,
+    kind: 'background',
+    worldPoint: {
+      get u() {
+        ctrl5.setScene(sB);
+        return 0.5;
+      },
+      v: 0.5,
+      z: 0,
+    },
+  } as unknown as SnapshotPickResult;
+  ctrl5.applyClickHit(trappedHit);
+  expect(ctrl5.snapshot).toBe(sB);
+  expect(clickEvents).toEqual([]);
+  expect(bgEvents).toEqual([]);
+
+  const ctrl6 = createInteractionController({
+    snapshot: s5,
+    onHoverChange: (e) => hoverHitEvents.push(e),
+  });
+  const trappedHoverHit = {
+    storage: 'snapshot',
+    geometryRevision: s5.geometryRevision,
+    kind: 'background',
+    worldPoint: {
+      get u() {
+        ctrl6.setScene(sB);
+        return 0.5;
+      },
+      v: 0.5,
+      z: 0,
+    },
+  } as unknown as SnapshotPickResult;
+  ctrl6.applyHoverHit(trappedHoverHit);
+  expect(ctrl6.snapshot).toBe(sB);
+  expect(hoverHitEvents).toEqual([]);
+});
+
+it('reads options.invalidate once when standalone and skips it when overridden', () => {
+  const snapshot = packScene(sampleScene());
+  let standaloneReads = 0;
+  const standaloneInvalidate = vi.fn();
+  const standaloneOptions = {
+    snapshot,
+    get invalidate() {
+      standaloneReads++;
+      return standaloneInvalidate;
+    },
+  };
+  const standalone = createInteractionController(standaloneOptions);
+  standalone.select('a');
+  expect(standaloneReads).toBe(1);
+  expect(standaloneInvalidate).toHaveBeenCalledTimes(1);
+
+  let overrideReads = 0;
+  const overrideInvalidate = vi.fn();
+  const runtimeInteraction = {
+    get invalidate() {
+      overrideReads++;
+      return standaloneInvalidate;
+    },
+  } as Omit<InteractionControllerOptions, 'snapshot' | 'invalidate'>;
+  const { controller } = createInteractionControllerWithLifetime(
+    { interaction: runtimeInteraction, snapshot, invalidate: overrideInvalidate },
+    () => true,
+  );
+  controller.select('a');
+  expect(overrideReads).toBe(0);
+  expect(overrideInvalidate).toHaveBeenCalledTimes(1);
 });

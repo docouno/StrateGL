@@ -3,7 +3,6 @@ import {
   createFrameLoop,
   createInteractionController,
   createViewportCamera,
-  type mount,
   pick,
   queryFrustumChunks,
   type AssemblyDetail,
@@ -13,6 +12,7 @@ import {
   type BackgroundClickEvent,
   type Bounds,
   type CameraView,
+  type Engine,
   type FocusAnnouncementEvent,
   type FocusChangeEvent,
   type FocusTargetInfo,
@@ -124,7 +124,7 @@ queryFrustumChunks(index, cameraView, { out: [] });
 getTransferList(snapshot);
 getTransferList(index);
 
-declare const runtime: ReturnType<typeof mount>;
+declare const runtime: Engine;
 const frameId: number = runtime.getStats().frameId;
 void frameId;
 const result = pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
@@ -265,4 +265,7 @@ export function highlightsProbe() {
 }
 export function runtimeTargetProbe(id: string) {
   return runtime.interaction.getTarget(id);
+}
+export function runtimeInteractionProbe() {
+  return runtime.interaction;
 }

@@ -2,9 +2,10 @@ import { expect, it } from 'vitest';
 import { layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import { validateSnapshotSteps } from '../src/layout/validate-snapshot.js';
 import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire, wireTransfers } from '../src/progressive/wire.js';
+import { extractGraphColumns } from '../src/worker/input.js';
+import { defaultPrismsHeightSpec } from '../src/world/heights.js';
 import { heightsMetaFor, produceGraph } from './produce-graph.js';
 
 function example() {
@@ -19,7 +20,7 @@ function example() {
     edges: [],
   };
   const source = structuredClone(graph);
-  const results = Array.from(produceGraph(drain(readGraph(source)), {})).filter(Boolean);
+  const results = Array.from(produceGraph(readGraph(source), {})).filter(Boolean);
   const [overview, complete] = results;
   if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
     throw new Error('Expected both deliveries');
@@ -61,7 +62,7 @@ it('preserves shared cell lists through a worker transfer and checks every regio
     landmarks: [],
     edges: [],
   };
-  const complete = Array.from(produceGraph(drain(readGraph(graph)), {})).at(-1);
+  const complete = Array.from(produceGraph(readGraph(graph), {})).at(-1);
   if (complete?.phase !== 'complete') {
     throw new Error('Expected full snapshot');
   }
@@ -96,7 +97,7 @@ it('rejects a cell rank table exceeding decoded cell count before indexing', () 
 
 it('can pause while preparing the independent copy of a wide overview peak', () => {
   const { graph } = example();
-  const input = drain(readGraph({ ...graph, landmarks: [] }));
+  const input = readGraph({ ...graph, landmarks: [] });
   const { attributes } = input.nodes[0]!;
   let reads = 0;
   for (let i = 0; i < 8192; i++) {
@@ -111,30 +112,42 @@ it('can pause while preparing the independent copy of a wide overview peak', () 
   expect(reads).toBeLessThan(8192);
 });
 
-it.each(['attributes', 'ports'])('pauses while checking wide snapshot %s', (table) => {
-  const { source, wire } = example();
-  const full = drain(fromWire(wire, source));
-  if (full.phase !== 'complete') {
-    throw new Error('Expected full snapshot');
-  }
-  const row = full.snapshot.nodes[0]!;
+it.each(['attributes', 'ports'])('pauses while extracting wide input %s', (table) => {
+  const { graph } = example();
+  const baseRow = structuredClone(graph.nodes[0]!);
   const fields = Array.from({ length: 8192 }, (_, i) => 'key' + i);
   let reads = 0;
-  if (table === 'attributes') {
-    for (const key of fields) {
-      Object.defineProperty(row.attributes, key, { enumerable: true, get: () => ++reads });
-    }
-  } else {
-    const ports = fields.map((key) => ({
-      ...row.ports[0]!,
-      get id() {
-        reads++;
-        return key;
-      },
-    }));
-    Object.assign(row, { ports });
-  }
-  const steps = validateSnapshotSteps(full.snapshot, true);
+  const row =
+    table === 'attributes'
+      ? {
+          ...baseRow,
+          attributes: Object.defineProperties(
+            {},
+            Object.fromEntries(
+              fields.map((key) => [
+                key,
+                {
+                  enumerable: true,
+                  get: () => ++reads,
+                },
+              ]),
+            ),
+          ),
+        }
+      : {
+          ...baseRow,
+          ports: fields.map((key) => ({
+            ...baseRow.ports![0]!,
+            get id() {
+              reads++;
+              return key;
+            },
+          })),
+        };
+  const steps = extractGraphColumns(
+    { ...graph, nodes: [row], landmarks: [] },
+    defaultPrismsHeightSpec(),
+  );
   let maximum = 0;
   for (;;) {
     const before = reads;
@@ -163,7 +176,7 @@ it('restores geometry in placement order with no source names or ports in either
   };
   const input = structuredClone(graph);
   const replies = [];
-  for (const result of produceGraph(drain(readGraph(input)), {})) {
+  for (const result of produceGraph(readGraph(input), {})) {
     if (!result) {
       continue;
     }

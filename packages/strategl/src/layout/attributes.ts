@@ -55,14 +55,14 @@ export function checkScalar(key: string, value: Scalar): void {
 export function* copyAttributeSteps(
   input: Attributes,
   metadata: boolean,
-  budget: ReadBudget,
+  budget?: ReadBudget,
 ): Generator<void, Record<string, Scalar>> {
   if (Object.prototype.toString.call(input) !== '[object Object]') {
     throw new Error(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
   }
   const copy: Record<string, Scalar> = {};
   for (const key of Object.keys(input)) {
-    if (budget.spent()) {
+    if (budget?.spent()) {
       yield;
     }
     const value = input[key]!;

@@ -419,14 +419,14 @@ function* planPrepared(
 }
 
 /** At this boundary only singleton groups identify the occupant of a slot. */
-export function* planLayout(
+export function planLayout(
   graph: GraphInput,
   options: LayoutOptions = {},
   peakRank = -1,
-): Generator<void, PlacementPlan> {
+): PlacementPlan {
   const layout = captureLayout(options);
-  const prepared = yield* prepareGraph(graph);
-  const core = yield* planPrepared(prepared, graph.edges, layout, peakRank);
+  const prepared = prepareGraph(graph);
+  const core = drain(planPrepared(prepared, graph.edges, layout, peakRank));
   return { graph, ...core };
 }
 
@@ -454,9 +454,9 @@ export function placeGraph(
   readonly landmarks: readonly LayoutGraph['landmarks'][number][];
   readonly origin: Point;
 } {
-  const graph = drain(readGraph(input));
+  const graph = readGraph(input);
   const layout = captureLayout(options);
-  const prepared = drain(prepareGraph(graph));
+  const prepared = prepareGraph(graph);
   const core = drain(planPrepared(prepared, graph.edges, layout, -1));
   const { order } = prepared;
   for (const group of order) {
@@ -495,17 +495,16 @@ export function placeGraph(
   };
 }
 
-export function* finishLayout(plan: PlacementPlan): Generator<void, GraphLayout> {
+export function finishLayout(plan: PlacementPlan): GraphLayout {
   const { graph, origin, containers, fragments, leaves, portalLinks, groups, links } = plan;
   const n = graph.nodes.length;
   const nodes = new Array<Node>(n);
   const landmarks = new Array<Landmark>(graph.landmarks.length);
   const placements = new Array<Placement>(n + landmarks.length);
   const scratch = createAssignScratch();
-  let assignedCount = 0;
   for (const group of groups) {
     const order =
-      group.members.length === 1 ? group.members : yield* assignSlots(group, links, scratch);
+      group.members.length === 1 ? group.members : drain(assignSlots(group, links, scratch));
     for (let i = 0; i < order.length; i++) {
       const rank = order[i]!;
       const u = group.slots[2 * i]!;
@@ -526,13 +525,8 @@ export function* finishLayout(plan: PlacementPlan): Generator<void, GraphLayout>
         heightEnvelope,
       };
     }
-    assignedCount += order.length;
-    if (assignedCount >= 256) {
-      assignedCount = 0;
-      yield;
-    }
   }
-  const edges = yield* decodeEdges(graph.edges, graph);
+  const edges = decodeEdges(graph.edges, graph);
   return {
     scene: {
       origin,
@@ -552,7 +546,5 @@ export function* finishLayout(plan: PlacementPlan): Generator<void, GraphLayout>
 
 /** Exhaust the same two stages used for progressive opening. */
 export function layoutGraph(input: LayoutGraph, options: LayoutOptions = {}): GraphLayout {
-  const graph = drain(readGraph(input));
-  const plan = drain(planLayout(graph, options));
-  return drain(finishLayout(plan));
+  return finishLayout(planLayout(readGraph(input), options));
 }

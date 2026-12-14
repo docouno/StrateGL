@@ -45,7 +45,6 @@ import {
   preparedPackResources,
   type OverviewBinding,
   type ProgressiveSceneBinding,
-  type SceneBinding,
 } from './scene.js';
 import { OPEN_PITCH } from './selector.js';
 import { GRAPH_ROOT_PAGE_SIZE } from './summary-blocks.js';
@@ -127,7 +126,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       volumes.length > 0 &&
       chunk.ground === undefined &&
       chunk.polylines === undefined &&
-      volumes.every((v) => v.bounds !== undefined && typeof v.material === 'string')
+      volumes.every((v) => v.bounds !== undefined)
     ) {
       let minU = Infinity;
       let minV = Infinity;
@@ -762,7 +761,6 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     priceSummaryBlocks: (part, mode) => lazySummary.priceBlocks(part, mode),
     ensureSilhouette: (part) => lazySummary.ensureSilhouette(part),
     ensureSummaryBlocks: (part, mode) => lazySummary.ensureBlocks(part, mode),
-    ensureSummaryPeak: (part, mode) => lazySummary.ensurePeak(part, mode),
     priceDetail,
     ensureDetail,
   };
@@ -773,15 +771,8 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   const rootFragment = model.regions[model.root]!.fragment;
   let rootTileIndex = 0;
   for (const chunk of rootFrames(rootFragment, revision)) {
-    const id = namespace + ':root:' + rootTileIndex;
-    const groundSource: GroundFrameSource = { root: rootFragment, chunk };
-    const page = prepareGround(groundSource, false);
-    const gridId = prepareGround.hasHairline ? id + ':grid' : undefined;
-    if (gridId) {
-      pendingGuides.set(gridId, groundSource);
-    }
-    lodBuilder.addGround(model.root, id, chunk.origin, chunk.bounds, page, gridId);
-    if (++rootTileIndex % 16 === 0) {
+    addPrimaryGroundTile(model.root, rootTileIndex++, rootFragment, chunk, stageRegister);
+    if (rootTileIndex % 16 === 0) {
       yield;
     }
   }
@@ -811,11 +802,15 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       const part = stack.pop()!;
       const region = model.regions[part]!;
       if (region.kind === 'primary') {
+        const groundTiles = priceGround(part);
         let estimatedGround = 0;
-        for (const tile of priceGround(part)) {
+        for (const tile of groundTiles) {
           estimatedGround += tile.count;
         }
-        if (stagedInstances + estimatedGround > budget) {
+        if (
+          staged.size + groundTiles.length > PREWARM_CAP ||
+          stagedInstances + estimatedGround > budget
+        ) {
           continue;
         }
         stagedTiles = yield* stageChildGround(part, stagedTiles);
@@ -830,6 +825,18 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           }
         }
       } else {
+        const blockTiles = lazySummary.priceBlocks(part, initialMode);
+        const peakPages = region.peak ? 1 : 0;
+        let estimatedSummary = peakPages;
+        for (const tile of blockTiles) {
+          estimatedSummary += tile.count;
+        }
+        if (
+          staged.size + blockTiles.length + peakPages > PREWARM_CAP ||
+          stagedInstances + estimatedSummary > budget
+        ) {
+          continue;
+        }
         yield* lazySummary.stageRegion(part, initialMode);
       }
     }
@@ -926,5 +933,3 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     }
   }
 }
-
-export type { SceneBinding };

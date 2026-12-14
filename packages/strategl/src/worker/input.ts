@@ -282,7 +282,8 @@ function extractObjectBatch(
       winner = id;
     }
 
-    if (row.ports !== undefined) {
+    const ports = row.ports;
+    if (ports !== undefined && !(Array.isArray(ports) && ports.length === 0)) {
       rowsWithPorts.push(rank);
     }
   }
@@ -461,12 +462,16 @@ export function* extractGraphColumns(
     entityRanks.add(id, n + i, 'container.id');
     containerIds[i] = id;
     containerRanks.set(id, i);
-    if (ports !== undefined) {
+    if (ports !== undefined && !(Array.isArray(ports) && ports.length === 0)) {
       const byId = yield* portNameSteps(ports, id, budget);
       containerPortCount += byId.size;
       for (const port of byId.values()) {
-        if (port.z > maximum) {
-          maximum = port.z;
+        if (budget.spent()) {
+          yield;
+        }
+        const z = port.z;
+        if (z > maximum) {
+          maximum = z;
         }
       }
       if (entityPorts && byId.size) {
@@ -512,21 +517,20 @@ export function* extractGraphColumns(
           yield;
         }
         const port = row.ports[p]!;
+        const pid = port.id;
         const side = sides.indexOf(port.side);
-        if (
-          side < 0 ||
-          !Number.isFinite(port.u) ||
-          !Number.isFinite(port.v) ||
-          !Number.isFinite(port.z)
-        ) {
-          throw new Error(`Invalid coordinates or side of port ${row.id}/${port.id}`);
+        const pu = port.u;
+        const pv = port.v;
+        const pz = port.z;
+        if (side < 0 || !Number.isFinite(pu) || !Number.isFinite(pv) || !Number.isFinite(pz)) {
+          throw new Error(`Invalid coordinates or side of port ${row.id}/${pid}`);
         }
-        containerPorts.ids[portAt] = portNameRank(port.id);
+        containerPorts.ids[portAt] = portNameRank(pid);
         containerPorts.owners[portAt] = i;
         containerPorts.sides[portAt] = side;
-        containerPorts.coordinates[3 * portAt] = port.u;
-        containerPorts.coordinates[3 * portAt + 1] = port.v;
-        containerPorts.coordinates[3 * portAt + 2] = port.z;
+        containerPorts.coordinates[3 * portAt] = pu;
+        containerPorts.coordinates[3 * portAt + 1] = pv;
+        containerPorts.coordinates[3 * portAt + 2] = pz;
         portAt++;
       }
     }
@@ -580,7 +584,7 @@ export function* extractGraphColumns(
   }
 
   for (let start = 0; start < nodeCount; start += EXTRACT_BATCH) {
-    if (start > 0) {
+    if (start > 0 || cCount > 0) {
       yield;
     }
     extractObjectBatch(
@@ -637,6 +641,9 @@ export function* extractGraphColumns(
   const raisedRanksList: number[] = [];
   const raisedMaxZList: number[] = [];
   for (let i = 0; i < rowsWithPorts.length; i++) {
+    if (budget.spent()) {
+      yield;
+    }
     const rank = rowsWithPorts[i]!;
     const row = rank < nodeCount ? nodes[rank]! : landmarks[rank - nodeCount]!;
     const su = spanU[rank]!;
@@ -647,8 +654,12 @@ export function* extractGraphColumns(
     if (env > envF32) {
       let top = envF32;
       for (const port of byId.values()) {
-        if (port.z > top) {
-          top = port.z;
+        if (budget.spent()) {
+          yield;
+        }
+        const pz = port.z;
+        if (pz > top) {
+          top = pz;
         }
       }
       if (top > envF32) {
@@ -674,7 +685,7 @@ export function* extractGraphColumns(
     const seenEdges = new Ranks(new Array<string>(edgeCount));
     const deferredMetadata: DeferredAttrs[] = [];
     for (let start = 0; start < edgeCount; start += EXTRACT_BATCH) {
-      if (start > 0) {
+      if (start > 0 || n > 0) {
         yield;
       }
       extractEdgeBatch(

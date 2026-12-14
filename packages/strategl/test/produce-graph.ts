@@ -13,7 +13,7 @@ import type { WorldPack } from '../src/world/types.js';
 function toLayoutGraph(input: LayoutGraph | GraphInput): LayoutGraph {
   return Array.isArray(input.edges)
     ? (input as LayoutGraph)
-    : { ...input, edges: drain(decodeEdges((input as GraphInput).edges, input)) };
+    : { ...input, edges: decodeEdges((input as GraphInput).edges, input) };
 }
 
 /** Test-only helper mirroring worker/main-thread extraction + progressive production. */

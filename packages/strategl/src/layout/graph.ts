@@ -1,15 +1,16 @@
 import { copyAttributeSteps } from './attributes.js';
 import { encodeEdges, type GraphEdges } from './edges.js';
 import type { Container, LayoutGraph, LayoutLeaf, Port } from './model.js';
+import { drain } from './steps.js';
 import {
   checkId,
+  forEachRow,
   ReadBudget,
   readFootprint,
   readPortSteps,
   readRow,
   tableSize,
   verticalExtent,
-  visitRows,
 } from './validation.js';
 
 export function checkGridFootprint(id: string, spanU: number, spanV: number): void {
@@ -26,41 +27,32 @@ export function checkGridFootprint(id: string, spanU: number, spanV: number): vo
 }
 
 /** Capture named fields and indexed values once, before placement. */
-export function* readGraph(input: LayoutGraph): Generator<void, GraphInput> {
+export function readGraph(input: LayoutGraph): GraphInput {
   const containers: LayoutGraph['containers'][number][] = [];
   const nodes: LayoutGraph['nodes'][number][] = [];
   const landmarks: LayoutGraph['landmarks'][number][] = [];
-  const budget = new ReadBudget();
-  yield* visitRows(
-    input.containers,
-    'containers',
-    function* (row) {
-      const { id, parentId, ports } = row;
-      checkId(id, 'container.id');
-      containers.push(
-        ports === undefined
-          ? { id, parentId }
-          : { id, parentId, ports: yield* readPortSteps(ports, id, budget) },
-      );
-    },
-    budget,
-  );
+  forEachRow(input.containers, 'containers', (row) => {
+    const { id, parentId, ports } = row;
+    checkId(id, 'container.id');
+    containers.push(
+      ports === undefined
+        ? { id, parentId }
+        : { id, parentId, ports: drain(readPortSteps(ports, id)) },
+    );
+  });
   const size = { spanU: 1, spanV: 1 };
   type ObjectRow = LayoutGraph['nodes'][number];
-  function* readObjects<T extends ObjectRow>(
+  function readObjects<T extends ObjectRow>(
     rows: readonly T[],
     name: string,
     append: (record: ObjectRow, row: T) => void,
-  ): Generator<void> {
+  ): void {
     const count = tableSize(rows, name);
     for (let i = 0; i < count; i++) {
-      if (budget.spent()) {
-        yield;
-      }
       const row = readRow(rows, i, name);
       const { id, containerId, ports: source, footprint, attributes, heightEnvelope } = row;
       checkId(id, 'object.id');
-      const ports = source === undefined ? undefined : yield* readPortSteps(source, id, budget);
+      const ports = source === undefined ? undefined : drain(readPortSteps(source, id));
       readFootprint(footprint, id, size);
       checkGridFootprint(id, size.spanU, size.spanV);
       if (heightEnvelope !== undefined) {
@@ -75,18 +67,18 @@ export function* readGraph(input: LayoutGraph): Generator<void, GraphInput> {
           ...(heightEnvelope === undefined ? {} : { heightEnvelope }),
           ...(attributes === undefined
             ? {}
-            : { attributes: yield* copyAttributeSteps(attributes, false, budget) }),
+            : { attributes: drain(copyAttributeSteps(attributes, false)) }),
         },
         row,
       );
     }
   }
-  yield* readObjects(input.nodes, 'nodes', (copy) => nodes.push(copy));
-  yield* readObjects(input.landmarks, 'landmarks', (copy, row) =>
+  readObjects(input.nodes, 'nodes', (copy) => nodes.push(copy));
+  readObjects(input.landmarks, 'landmarks', (copy, row) =>
     landmarks.push({ ...copy, kind: row.kind }),
   );
   const tables = { containers, nodes, landmarks };
-  const edges = yield* encodeEdges({ ...tables, edges: input.edges }, budget);
+  const edges = encodeEdges({ ...tables, edges: input.edges });
   return { ...tables, edges };
 }
 
@@ -168,8 +160,7 @@ export interface PreparedGraph {
   spanV: Uint32Array;
 }
 
-export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph> {
-  const budget = new ReadBudget();
+export function prepareGraph(graph: GraphInput): PreparedGraph {
   const groups = new Map<string, Group>();
   const containers: Container[] = [];
   for (let i = 0; i < graph.containers.length; i++) {
@@ -189,16 +180,10 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
       spanV: 0,
     });
     containers.push({ id, parentId });
-    if (budget.spent()) {
-      yield;
-    }
   }
 
   let root: Group | undefined;
   for (const group of groups.values()) {
-    if (budget.spent()) {
-      yield;
-    }
     const { parentId } = group.container;
     if (parentId === null) {
       if (root) {
@@ -219,9 +204,6 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
   const spanV = new Uint32Array(n);
   const owners = new Array<Group>(n);
   for (let rank = 0; rank < n; rank++) {
-    if (budget.spent()) {
-      yield;
-    }
     const landmark = rank - graph.nodes.length;
     const input = landmark < 0 ? graph.nodes[rank]! : graph.landmarks[landmark]!;
     if (landmark >= 0) {
@@ -239,7 +221,7 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
     owners[rank] = owner;
   }
   return {
-    order: yield* preorder(groups.size, root, budget),
+    order: drain(preorder(groups.size, root, new ReadBudget())),
     owners,
     containers,
     spanU,

@@ -7,7 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { isAttachedArrayBuffer } from '../src/guards.js';
 import { layoutGraph, packScene } from '../src/layout.js';
 import { listenForAbort } from '../src/progressive/abort.js';
-import { type GraphDelivery } from '../src/progressive/delivery.js';
+import type { GraphDelivery } from '../src/progressive/produce.js';
 import { produceGraphFromColumns } from '../src/progressive/produce.js';
 import { runSteps } from '../src/progressive/steps.js';
 import { toWire, wireTransfers } from '../src/progressive/wire.js';
@@ -992,4 +992,9 @@ it.each(['startup', 'sent'])('ignores channel events after host abort during %s'
   expect(standalone.terminate).toHaveBeenCalledOnce();
   expect(mounted.terminate).toHaveBeenCalledOnce();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it('rejects a non-function workerFactory synchronously in createWorkerTransport', () => {
+  expect(() => createWorkerTransport('bad' as never)).toThrow(RangeError);
+  expect(() => createWorkerTransport('bad' as never)).toThrow('Invalid worker factory');
 });

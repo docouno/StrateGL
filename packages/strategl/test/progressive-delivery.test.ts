@@ -8,14 +8,16 @@ import {
   type LayoutOptions,
   type Port,
 } from '../src/layout.js';
-import { groundColumns } from '../src/layout/columns.js';
+import { groundColumnPool } from '../src/layout/columns.js';
 import { encodeEdges } from '../src/layout/edges.js';
+import { buildOverviewIndex } from '../src/layout/overview-index.js';
 import { drain } from '../src/layout/steps.js';
 import { buildSummaries } from '../src/layout/summary.js';
-import { validateSnapshotSteps } from '../src/layout/validate-snapshot.js';
-import type { CompleteDelivery, OverviewDelivery } from '../src/progressive/delivery.js';
+import type { CompleteDelivery, OverviewDelivery } from '../src/progressive/produce.js';
 import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire, wireTransfers } from '../src/progressive/wire.js';
+import { extractGraphColumns } from '../src/worker/input.js';
+import { defaultPrismsHeightSpec } from '../src/world/heights.js';
 import { ISO_HEIGHT } from '../src/viewport/geometry.js';
 import { compileWorldPack, resolveAssemblyRender } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -25,7 +27,7 @@ import { summaryGraph } from './summary-fixture.js';
 
 function deliveries(graph: LayoutGraph, pack = Prisms, layout: LayoutOptions = {}) {
   const meta = heightsMetaFor(graph, pack);
-  const steps = produceGraph({ ...graph, edges: drain(encodeEdges(graph)) }, layout, pack);
+  const steps = produceGraph({ ...graph, edges: encodeEdges(graph) }, layout, pack);
   let overview: OverviewDelivery | undefined;
   let complete: CompleteDelivery | undefined;
   for (const result of steps) {
@@ -129,7 +131,8 @@ it('requires the first ground chunk to cover fragment ports in plan and isometri
 });
 
 it('bounds fragment port reads across pauses and checks the highest port after a pause', () => {
-  const snapshot = packScene(layoutGraph(unitGraph(1)).scene);
+  const graph = unitGraph(1);
+  const snapshot = packScene(layoutGraph(graph).scene);
   let reads = 0;
   let height = 1;
   const ports = Array.from({ length: 4097 }, (_, i) => ({
@@ -142,8 +145,10 @@ it('bounds fragment port reads across pauses and checks the highest port after a
       return i === 3000 ? height : 0;
     },
   }));
-  const fragments = [{ ...snapshot.fragments[0]!, ports }];
-  const steps = validateSnapshotSteps({ ...snapshot, fragments });
+  const steps = extractGraphColumns(
+    { ...graph, containers: [{ ...graph.containers[0]!, ports }] },
+    defaultPrismsHeightSpec(),
+  );
   for (;;) {
     const before = reads;
     const { done } = steps.next();
@@ -152,6 +157,7 @@ it('bounds fragment port reads across pauses and checks the highest port after a
       break;
     }
   }
+  const fragments = [{ ...snapshot.fragments[0]!, ports }];
   height = 100;
   expect(() => buildSpatialIndex({ ...snapshot, fragments })).toThrow(/fragment port coverage/);
 });
@@ -211,7 +217,7 @@ it('rejects a second chunk for the same cell even if the object is local to it',
   const chunk = complete.snapshot.chunks[0]!;
   const chunks = [
     { ...chunk, nodes: chunk.landmarks },
-    { ...chunk, ground: drain(groundColumns([])) },
+    { ...chunk, ground: groundColumnPool(0).full },
   ];
   const snapshot = { ...complete.snapshot, chunks };
   Object.assign(complete.model.regions[0]!.peak!.address!, { chunk: 1 });
@@ -475,7 +481,8 @@ it('preserves Floating Origin center precision on far grids at |origin| >= 2^52'
     nodes: Array.from({ length: 260 }, (_, i) => ({
       id: 'n' + i,
       containerId: 'root',
-      heightEnvelope: i === 0 ? 5 : 1,
+      // n3 sits at local u = 7, where world (2^52 + 7) + 0.5 rounds up to 2^52 + 8 (the next bucket).
+      heightEnvelope: i === 3 ? 10 : 1,
     })),
     landmarks: [
       {
@@ -490,7 +497,47 @@ it('preserves Floating Origin center precision on far grids at |origin| >= 2^52'
   };
   const { overview, complete } = deliveries(graph, Prisms, { origin });
   const meta = heightsMetaFor(graph);
+  const peak = overview.root.peak!;
   expect(overview.root.cells.some((c) => c.far)).toBe(true);
+  expect(peak.id).toBe('n3');
+  const firstCell = overview.root.cells[0]!;
+  expect(peak.u - origin.u).toBe(firstCell.spanU - 1);
+  // Confirm world-space half-span addition crosses the bucket boundary (proving origin subtraction is active).
+  expect(peak.u + peak.spanU / 2).toBeGreaterThanOrEqual(origin.u + firstCell.spanU);
   drain(verifyWorkerDelivery(overview, graph, { origin }, meta));
   drain(verifyWorkerDelivery(complete, graph, { origin }, meta, overview));
+});
+
+it('allows Float32-widened root bounds on complete while rejecting shrunk complete and widened overview bounds', () => {
+  const graph = unitGraph(4);
+  const { overview, complete, meta } = deliveries(graph);
+
+  const widenedComplete = structuredClone(complete);
+  const f = widenedComplete.snapshot.fragments[0]!;
+  const widened = {
+    ...f.bounds,
+    minU: f.bounds.minU - 1,
+    minV: f.bounds.minV - 1,
+    maxU: f.bounds.maxU + 1,
+    maxV: f.bounds.maxV + 1,
+  };
+  Object.assign(f, { bounds: widened });
+  Object.assign(widenedComplete.model.regions[0]!, { fragment: f, bounds: widened });
+  Object.assign(widenedComplete, {
+    overviewIndex: buildOverviewIndex(widenedComplete.model.regions),
+  });
+  expect(() => drain(verifyWorkerDelivery(widenedComplete, graph, {}, meta))).not.toThrow();
+
+  const shrunkComplete = structuredClone(complete);
+  const fs = shrunkComplete.snapshot.fragments[0]!;
+  const shrunk = { ...fs.bounds, maxU: fs.bounds.maxU - 1 };
+  Object.assign(fs, { bounds: shrunk });
+  Object.assign(shrunkComplete.model.regions[0]!, { fragment: fs, bounds: shrunk });
+  expect(() => drain(verifyWorkerDelivery(shrunkComplete, graph, {}, meta))).toThrow(/root/);
+
+  const widenedOverview = structuredClone(overview);
+  const ovBounds = { ...widenedOverview.root.bounds, maxU: widenedOverview.root.bounds.maxU + 1 };
+  Object.assign(widenedOverview.root.fragment, { bounds: ovBounds });
+  Object.assign(widenedOverview.root, { bounds: ovBounds });
+  expect(() => drain(verifyWorkerDelivery(widenedOverview, graph, {}, meta))).toThrow(/root/);
 });

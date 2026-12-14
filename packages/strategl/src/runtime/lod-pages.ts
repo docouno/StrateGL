@@ -60,7 +60,6 @@ export interface LazyGraphPages {
   priceSummaryBlocks(part: number, mode: ViewMode): readonly LazyTilePrice[];
   ensureSilhouette(part: number): void;
   ensureSummaryBlocks(part: number, mode: ViewMode): void;
-  ensureSummaryPeak(part: number, mode: ViewMode): void;
   priceDetail(part: number, mode: ViewMode, level: number): readonly LazyDetailPrice[];
   ensureDetail(part: number, mode: ViewMode, level: number): void;
 }
@@ -82,7 +81,6 @@ export interface LodPageBuilder {
     origin: Float64Array,
     bounds: Bounds,
     page: RenderChunk,
-    lazyGridId?: string,
   ): void;
   addGroundPage(part: number, page: GroundPage): void;
   addTerminal(part: number, page: DetailPage): void;
@@ -114,23 +112,18 @@ export function createLodPages(
       origin: Float64Array,
       bounds: Bounds,
       page: RenderChunk,
-      lazyGridId?: string,
     ): void {
-      let grid: string | undefined = lazyGridId;
-      let polylines = page.polylines!;
-      if (lazyGridId === undefined) {
-        const guides = polylines.filter((line) => line.color === 'hairline');
-        grid = guides.length ? id + ':grid' : undefined;
-        if (grid) {
-          register(grid, {
-            originU: page.originU,
-            originV: page.originV,
-            geometryRevision: page.geometryRevision,
-            polylines: guides,
-          });
-        }
-        polylines = polylines.filter((line) => line.color !== 'hairline');
+      const guides = page.polylines!.filter((line) => line.color === 'hairline');
+      const grid = guides.length ? id + ':grid' : undefined;
+      if (grid) {
+        register(grid, {
+          originU: page.originU,
+          originV: page.originV,
+          geometryRevision: page.geometryRevision,
+          polylines: guides,
+        });
       }
+      const polylines = page.polylines!.filter((line) => line.color !== 'hairline');
       // Each grid ground page owns a single clipped fragment and no routes.
       ground[part]!.push({
         id,
@@ -559,7 +552,6 @@ export function createLodFrame(
       const peak = regions[part]!.peak;
       if (peak && visibleRank(index, camera, peak.rank, margin)) {
         if (out) {
-          lazy?.ensureSummaryPeak(part, camera.mode);
           out.push(summary.peakPage(part, camera.mode));
         } else if (lazy) {
           count += 1;

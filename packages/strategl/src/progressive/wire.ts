@@ -20,6 +20,7 @@ import type { OverviewIndex } from '../layout/overview-index.js';
 import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import { drain } from '../layout/steps.js';
 import type { SummaryCell, SummaryPeak, SummaryRegion, SummaryTree } from '../layout/summary.js';
+import { FAR_GRID_SIDE } from '../layout/summary-grid.js';
 import { ReadBudget, readPortSteps, readRow, tableSize } from '../layout/validation.js';
 import {
   copyPeakRecord,
@@ -738,7 +739,8 @@ export function* fromWire(
           ports: ports ? yield* readPortSteps(ports, id, budget) : EMPTY_PORTS,
         });
         check(
-          root.bounds.minU === fragment.bounds.minU &&
+          isPlainObject(root.bounds) &&
+            root.bounds.minU === fragment.bounds.minU &&
             root.bounds.minV === fragment.bounds.minV &&
             root.bounds.minZ === fragment.bounds.minZ &&
             root.bounds.maxU === fragment.bounds.maxU &&
@@ -836,6 +838,7 @@ export function* fromWire(
     const { cells: ranks, peak } = region;
     const size = tableSize(ranks, 'summary cell ranks');
     check(size <= cells.length, 'Summary cell rank table exceeds decoded cell count');
+    check(size <= FAR_GRID_SIDE * FAR_GRID_SIDE, 'Invalid summary grid cell');
     let references = cellLists.get(ranks);
     if (!references) {
       references = new Array<SummaryCell>(size);
@@ -850,6 +853,7 @@ export function* fromWire(
       cellLists.set(ranks, references);
     }
     let bounds = region.bounds;
+    check(isPlainObject(bounds), 'Invalid summary bounds');
     if (region.kind === 'primary') {
       check(
         bounds.minU === fragment.bounds.minU &&
@@ -885,13 +889,23 @@ export function* fromWire(
       cells: references,
     });
   }
+  check(
+    isPlainObject(delivery.snapshot.origin) &&
+      Number.isFinite(delivery.snapshot.origin.u) &&
+      Number.isFinite(delivery.snapshot.origin.v),
+    'Invalid complete delivery',
+  );
   const model = { root, regionByRank, regionByFragment, regions };
   const sourceTables = yield* hydrateSourceTables(input, budget);
   return {
-    ...delivery,
+    phase: 'complete',
+    index: delivery.index,
+    overviewIndex: delivery.overviewIndex,
     model,
     snapshot: {
-      ...delivery.snapshot,
+      schemaVersion: delivery.snapshot.schemaVersion,
+      geometryRevision: delivery.snapshot.geometryRevision,
+      origin: { u: delivery.snapshot.origin.u, v: delivery.snapshot.origin.v },
       fragments,
       chunks,
       corridorIds: [],

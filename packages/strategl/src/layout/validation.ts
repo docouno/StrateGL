@@ -98,7 +98,7 @@ export function unique<T>(map: Map<string, T>, id: string, value: T, field: stri
 export function* readPortSteps(
   ports: readonly Port[],
   owner: string,
-  budget: ReadBudget,
+  budget?: ReadBudget,
 ): Generator<void, Port[]> {
   const rows: Port[] = [];
   yield* visitRows(
@@ -119,7 +119,7 @@ export function indexPorts(
   v: number,
   owner: string,
 ): Map<string, Port> {
-  return drain(indexPortSteps(ports, u, v, owner, new ReadBudget()));
+  return drain(indexPortSteps(ports, u, v, owner));
 }
 
 export function indexPortSteps(
@@ -127,7 +127,7 @@ export function indexPortSteps(
   u: number,
   v: number,
   owner: string,
-  budget: ReadBudget,
+  budget?: ReadBudget,
   height?: number,
 ): Generator<void, Map<string, Port>> {
   return portNameSteps(ports, owner, budget, (p) => checkPort(p, u, v, owner, height));
@@ -136,7 +136,7 @@ export function indexPortSteps(
 export function* portNameSteps(
   ports: readonly Port[] | undefined,
   owner: string,
-  budget: ReadBudget,
+  budget?: ReadBudget,
   validate?: (port: Port, id: string) => void,
 ): Generator<void, Map<string, Port>> {
   const byId = new Map<string, Port>();
@@ -146,7 +146,7 @@ export function* portNameSteps(
   const name = `ports of ${owner}`;
   const count = tableSize(ports, name);
   for (let i = 0; i < count; i++) {
-    if (budget.spent()) {
+    if (budget?.spent()) {
       yield;
     }
     const port = readRow(ports, i, name);
@@ -162,39 +162,34 @@ export function* portNameSteps(
 }
 
 export function checkPort(p: Port, u: number, v: number, owner: string, height?: number): void {
+  const { side, u: pu, v: pv, z: pz } = p;
   const onFace =
-    (p.side === 'uMin' && p.u === 0) ||
-    (p.side === 'uMax' && p.u === u) ||
-    (p.side === 'vMin' && p.v === 0) ||
-    (p.side === 'vMax' && p.v === v);
+    (side === 'uMin' && pu === 0) ||
+    (side === 'uMax' && pu === u) ||
+    (side === 'vMin' && pv === 0) ||
+    (side === 'vMax' && pv === v);
   if (
     !onFace ||
-    !Number.isFinite(p.u) ||
-    !Number.isFinite(p.v) ||
-    !Number.isFinite(p.z) ||
-    !(p.u >= 0 && p.u <= u && p.v >= 0 && p.v <= v && p.z >= 0)
+    !Number.isFinite(pu) ||
+    !Number.isFinite(pv) ||
+    !Number.isFinite(pz) ||
+    !(pu >= 0 && pu <= u && pv >= 0 && pv <= v && pz >= 0)
   ) {
     throw new Error(`Invalid coordinates or side of port ${owner}/${p.id}`);
   }
-  if (height !== undefined && p.z > height) {
+  if (height !== undefined && pz > height) {
     throw new Error(`Port above heightEnvelope: ${owner}/${p.id}`);
   }
 }
 
 /** A parent walk per unvisited chain gives a parent-first order without recursive calls. */
-function* parentOrder(
-  containers: Map<string, Container>,
-  budget: ReadBudget,
-): Generator<void, string[]> {
+function parentOrder(containers: Map<string, Container>): string[] {
   const ordered: string[] = [];
   const state = new Map<string, 'visiting' | 'done'>();
   const chain: string[] = [];
   for (const start of containers.keys()) {
     let id: string | null = start;
     while (id !== null) {
-      if (budget.spent()) {
-        yield;
-      }
       const current = state.get(id);
       if (current === 'done') {
         break;
@@ -211,9 +206,6 @@ function* parentOrder(
       id = container.parentId;
     }
     while (chain.length) {
-      if (budget.spent()) {
-        yield;
-      }
       const member = chain.pop()!;
       ordered.push(member);
       state.set(member, 'done');
@@ -265,12 +257,11 @@ export function readFootprint(
   out.spanV = spanV;
 }
 
-function* indexEdges(
+function indexEdges(
   edges: readonly Edge[],
   owners: Owners,
   visit: (edge: Edge) => void,
-  budget: ReadBudget,
-): Generator<void, Map<string, number>> {
+): Map<string, number> {
   function checkEnd(end: EdgeEnd, edgeId: string, field: 'source' | 'target'): EdgeEnd {
     if (!end || typeof end !== 'object') {
       throw new Error(`Invalid edge endpoint ${field} of ${edgeId}`);
@@ -285,9 +276,6 @@ function* indexEdges(
   const edgeIndices = new Map<string, number>();
   const count = tableSize(edges, 'edges');
   for (let index = 0; index < count; index++) {
-    if (budget.spent()) {
-      yield;
-    }
     const { id, source, target, directed, weight, metadata } = readRow(edges, index, 'edges');
     unique(edgeIndices, id, index, 'edge.id');
     if (typeof directed !== 'boolean') {
@@ -302,9 +290,7 @@ function* indexEdges(
       target: checkEnd(target, id, 'target'),
       directed,
       ...(weight === undefined ? {} : { weight }),
-      ...(metadata === undefined
-        ? {}
-        : { metadata: yield* copyAttributeSteps(metadata, true, budget) }),
+      ...(metadata === undefined ? {} : { metadata: drain(copyAttributeSteps(metadata, true)) }),
     });
   }
   return edgeIndices;
@@ -335,8 +321,7 @@ export interface SceneIndex {
   readonly edgeIndices: Map<string, number>;
 }
 
-export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
-  const budget = new ReadBudget();
+export function indexScene(scene: PlacedScene): SceneIndex {
   const containers = new Map<string, Container>();
   const owners = new Map<string, Map<string, Port>>();
   const ports: Owners = new Map();
@@ -347,59 +332,46 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
       ports.set(id, names);
     }
   }
-  yield* visitRows(
-    scene.containers,
-    'containers',
-    ({ id, parentId }) => {
-      unique(containers, id, { id, parentId }, 'container.id');
-    },
-    budget,
-  );
-  const parentFirst = yield* parentOrder(containers, budget);
+  forEachRow(scene.containers, 'containers', ({ id, parentId }) => {
+    unique(containers, id, { id, parentId }, 'container.id');
+  });
+  const parentFirst = parentOrder(containers);
   const primary = new Map<string, number>();
   const fragmentOwners = new Map<string, string>();
   const fragments: SceneIndex['fragments'] = [];
-  yield* visitRows(
-    scene.fragments,
-    'fragments',
-    function* (f, index) {
-      const { fragmentId, logicalContainerId, role, spatialHostId, u, v, spanU, spanV } = f;
-      unique(fragmentOwners, fragmentId, logicalContainerId, 'fragmentId');
-      const container = containers.get(logicalContainerId);
-      if (
-        !container ||
-        role !== 'primary' ||
-        spatialHostId !== (container.parentId ?? container.id)
-      ) {
-        throw new Error(`Invalid primary fragment or host: ${fragmentId}`);
-      }
-      unique(primary, container.id, index, 'primary of container');
-      const source = f.ports;
-      const rows = source === undefined ? [] : yield* readPortSteps(source, container.id, budget);
-      addOwner(
-        container.id,
-        rows.length ? yield* indexPortSteps(rows, spanU, spanV, container.id, budget) : emptyNames,
-      );
-      fragments.push({
-        fragmentId,
-        logicalContainerId,
-        role,
-        spatialHostId,
-        u,
-        v,
-        spanU,
-        spanV,
-        ports: rows,
-        bounds: emptyBounds(),
-      });
-    },
-    budget,
-  );
+  forEachRow(scene.fragments, 'fragments', (f, index) => {
+    const { fragmentId, logicalContainerId, role, spatialHostId, u, v, spanU, spanV } = f;
+    unique(fragmentOwners, fragmentId, logicalContainerId, 'fragmentId');
+    const container = containers.get(logicalContainerId);
+    if (
+      !container ||
+      role !== 'primary' ||
+      spatialHostId !== (container.parentId ?? container.id)
+    ) {
+      throw new Error(`Invalid primary fragment or host: ${fragmentId}`);
+    }
+    unique(primary, container.id, index, 'primary of container');
+    const source = f.ports;
+    const rows = source === undefined ? [] : drain(readPortSteps(source, container.id));
+    addOwner(
+      container.id,
+      rows.length ? drain(indexPortSteps(rows, spanU, spanV, container.id)) : emptyNames,
+    );
+    fragments.push({
+      fragmentId,
+      logicalContainerId,
+      role,
+      spatialHostId,
+      u,
+      v,
+      spanU,
+      spanV,
+      ports: rows,
+      bounds: emptyBounds(),
+    });
+  });
   const containerRows: Container[] = [];
   for (const container of containers.values()) {
-    if (budget.spent()) {
-      yield;
-    }
     if (!primary.has(container.id)) {
       throw new Error(`Missing primary fragment for ${container.id}`);
     }
@@ -412,16 +384,13 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
   const sources: Node[] = [];
   const nodes: PackedNode[] = [];
   const landmarks: PackedLandmark[] = [];
-  function* addObjects<T extends Node>(
+  function addObjects<T extends Node>(
     table: readonly T[],
     name: string,
     readKind?: (node: T) => string,
-  ): Generator<void> {
+  ): void {
     const count = tableSize(table, name);
     for (let i = 0; i < count; i++) {
-      if (budget.spent()) {
-        yield;
-      }
       const node = readRow(table, i, name);
       let kind: string | undefined;
       if (readKind) {
@@ -433,8 +402,8 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
         throw new Error(`Unknown container for ${id}`);
       }
       const source = node.ports;
-      const rows = source === undefined ? [] : yield* readPortSteps(source, id, budget);
-      addOwner(id, rows.length ? yield* portNameSteps(rows, id, budget) : emptyNames);
+      const rows = source === undefined ? [] : drain(readPortSteps(source, id));
+      addOwner(id, rows.length ? drain(portNameSteps(rows, id)) : emptyNames);
       objects.set(id, containerId);
       sources.push(node);
       const attributes = node.attributes;
@@ -442,8 +411,7 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
         id,
         containerId,
         ports: rows,
-        attributes:
-          attributes === undefined ? {} : yield* copyAttributeSteps(attributes, false, budget),
+        attributes: attributes === undefined ? {} : drain(copyAttributeSteps(attributes, false)),
       };
       if (kind === undefined) {
         nodes.push(record);
@@ -452,10 +420,10 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
       }
     }
   }
-  yield* addObjects(scene.nodes, 'nodes');
-  yield* addObjects(scene.landmarks, 'landmarks', (node) => node.kind);
+  addObjects(scene.nodes, 'nodes');
+  addObjects(scene.landmarks, 'landmarks', (node) => node.kind);
   const placements: SceneIndex['placements'] = new Map();
-  yield* visitRows(scene.placements, 'placements', (p) => {
+  forEachRow(scene.placements, 'placements', (p) => {
     const { entityId, fragmentId } = p;
     const containerId = objects.get(entityId);
     if (containerId === undefined || fragmentOwners.get(fragmentId) !== containerId) {
@@ -468,16 +436,13 @@ export function* indexScene(scene: PlacedScene): Generator<void, SceneIndex> {
     unique(placements, entityId, placement, 'placement');
   });
   for (const id of objects.keys()) {
-    if (budget.spent()) {
-      yield;
-    }
     if (!placements.has(id)) {
       throw new Error(`Missing placement for ${id}`);
     }
   }
 
   const edges: Edge[] = [];
-  const edgeIndices = yield* indexEdges(scene.edges, owners, (edge) => edges.push(edge), budget);
+  const edgeIndices = indexEdges(scene.edges, owners, (edge) => edges.push(edge));
   return {
     containers: containerRows,
     sources,

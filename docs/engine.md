@@ -89,7 +89,7 @@ Use `engine.setScene({ source, limits }, { lod: { maxInstances: 32_000 }, worldP
 
 A new source or logical view starts fitted to the ground and visible heights at the first confirmed surface size. Other replacements keep the camera when the ground, the root summary or an eligible expansion stays in view. A visible overview block stays on screen if expansion would hide every surface. If only the expansion is visible and exceeds the budget, the engine reports the limit needed to retry at that pose. When no eligible surface is visible, the engine fits the map before submitting its first frame. A failed opening discards its automatic fit. An invisible port cannot push the ground off screen.
 
-Projection, light and dark themes work without another read. To switch to a different WorldPack, pass `worldPack` in `setScene(pyramid, { lod, worldPack })` or call `setScene(null)` followed by `setWorldPack(pack)` before loading a matching map. Supply attribute changes in a new publication. `patchAttribute` and `containerAccents` require a snapshot; `setWorldPack` works on snapshots and on a cleared idle engine.
+Projection, light and dark themes work without another read. To switch to a different WorldPack, pass `worldPack` in `setScene(pyramid, { lod, worldPack })` or call `setScene(null)` followed by `setWorldPack(pack)` before loading a matching map. Supply attribute changes in a new publication. `patchAttribute` requires a snapshot, `containerAccents` requires a snapshot or progressive graph, and `setWorldPack` works on snapshots and on a cleared idle engine.
 
 ## Local snapshots
 

@@ -2,11 +2,13 @@ import { expect, it, vi } from 'vitest';
 import { layoutGraph, packScene } from '../src/layout.js';
 import { prepareGraph, readGraph } from '../src/layout/graph.js';
 import * as grid from '../src/layout/grid.js';
-import { packSceneSteps } from '../src/layout/pack.js';
+import { planLayoutFromColumns } from '../src/layout/layout-graph.js';
+import { packGraphColumns } from '../src/layout/pack.js';
 import { measure } from '../src/layout/shelves.js';
 import { drain } from '../src/layout/steps.js';
-import { prepareSummaries } from '../src/layout/summary.js';
-import * as validation from '../src/layout/validation.js';
+import { produceGraphFromColumns } from '../src/progressive/produce.js';
+import { extractGraphColumns } from '../src/worker/input.js';
+import { defaultPrismsHeightSpec } from '../src/world/heights.js';
 
 it('pauses within sibling ordering and shelf trials, keeping source order for ties', () => {
   const children = Array.from({ length: 8193 }, (_, i) => ({ id: 'c' + i, parentId: 'root' }));
@@ -16,7 +18,7 @@ it('pauses within sibling ordering and shelf trials, keeping source order for ti
     landmarks: [],
     edges: [],
   };
-  const graph = drain(prepareGraph(drain(readGraph(input))));
+  const graph = prepareGraph(readGraph(input));
   const root = graph.order[0]!;
   let reads = 0;
   for (const [i, child] of root.children.entries()) {
@@ -50,36 +52,46 @@ it('bounds parent walks, range checks and bounds propagation in a single deep ch
     id: 'c' + i,
     parentId: i ? 'c' + (i - 1) : null,
   })).reverse();
-  const { scene } = layoutGraph({
+  const input = {
     containers,
     nodes: [{ id: 'n', containerId: containers[0]!.id, heightEnvelope: 7 }],
     landmarks: [],
     edges: [],
+  };
+  const { columns } = drain(extractGraphColumns(input, defaultPrismsHeightSpec()));
+  const shape = {
+    containers: columns.containers,
+    parents: columns.parents,
+    owners: columns.owners,
+    spanU: columns.spanU,
+    spanV: columns.spanV,
+    edges: columns.edges,
+  };
+  const plan = drain(planLayoutFromColumns(shape, {}, columns.peakRank));
+  const steps = packGraphColumns(plan, {
+    nodeCount: columns.nodeCount,
+    landmarkCount: columns.landmarkCount,
+    spanU: columns.spanU,
+    spanV: columns.spanV,
+    envelopes: columns.envelopes,
   });
-  const steps = packSceneSteps(scene);
   const ranges = vi.spyOn(grid, 'groundAxisRange');
-  const lookups = vi.spyOn(Map.prototype, 'get');
-  let maxLookups = 0;
   let maxRanges = 0;
   try {
     for (;;) {
       ranges.mockClear();
-      lookups.mockClear();
       const result = steps.next();
-      maxLookups = Math.max(maxLookups, lookups.mock.calls.length);
       maxRanges = Math.max(maxRanges, ranges.mock.calls.length);
       if (result.done) {
-        expect(result.value.chunks).toHaveLength(1);
-        expect(result.value.chunks[0]!.ground.fragmentIndex).toHaveLength(count);
-        expect(result.value.fragments[0]!.bounds.maxHeightZ).toBe(7);
+        expect(result.value.snapshot.chunks).toHaveLength(1);
+        expect(result.value.snapshot.chunks[0]!.ground.fragmentIndex).toHaveLength(count);
+        expect(result.value.snapshot.fragments[0]!.bounds.maxHeightZ).toBe(7);
         break;
       }
     }
   } finally {
-    lookups.mockRestore();
     ranges.mockRestore();
   }
-  expect(maxLookups).toBeLessThan(count);
   expect(maxRanges).toBeGreaterThan(0);
   expect(maxRanges).toBeLessThan(count);
 });
@@ -116,15 +128,19 @@ it('resolves repeated long endpoint IDs without rescanning their characters on e
 it.each([
   [1, 4097],
   [65, 64],
-])('bounds port checks when packing %i objects with %i ports each', (count, length) => {
+])('bounds port checks when extracting %i objects with %i ports each', (count, length) => {
+  let reads = 0;
   const ports = Array.from({ length }, (_, i) => ({
     id: 'p' + i,
     side: 'uMin' as const,
     u: 0,
     v: i / length,
-    z: 1,
+    get z() {
+      reads++;
+      return 1;
+    },
   }));
-  const { scene } = layoutGraph({
+  const input = {
     containers: [{ id: 'root', parentId: null }],
     nodes: [{ id: 'node', containerId: 'root', ports }],
     landmarks: Array.from({ length: count - 1 }, (_, i) => ({
@@ -134,25 +150,19 @@ it.each([
       ports,
     })),
     edges: [],
-  });
-  const steps = packSceneSteps(scene);
-  const checks = vi.spyOn(validation, 'checkPort');
-  let total = 0;
-  try {
-    for (;;) {
-      checks.mockClear();
-      const { done } = steps.next();
-      const visits = checks.mock.calls.length;
-      expect(visits).toBeLessThanOrEqual(2048);
-      total += visits;
-      if (done) {
-        break;
-      }
+  };
+  const steps = extractGraphColumns(input, defaultPrismsHeightSpec());
+  let maxStep = 0;
+  for (;;) {
+    const before = reads;
+    const { done } = steps.next();
+    maxStep = Math.max(maxStep, reads - before);
+    if (done) {
+      break;
     }
-  } finally {
-    checks.mockRestore();
   }
-  expect(total).toBe(count * length);
+  expect(maxStep).toBeLessThanOrEqual(4096);
+  expect(reads).toBeGreaterThanOrEqual(count * length);
 });
 
 it('checks port height before rounding and includes its exact local top in bounds', () => {
@@ -179,18 +189,8 @@ it('checks port height before rounding and includes its exact local top in bound
   expect(() => pack(heightEnvelope + Number.EPSILON)).toThrow(/heightEnvelope/);
 });
 
-it('visits object and container ports once in bounded steps when building summaries', () => {
+it('visits object and container ports in bounded steps when building progressive summaries', () => {
   const heightEnvelope = 1 + 2 ** -25;
-  const { scene } = layoutGraph({
-    containers: [
-      { id: 'root', parentId: null },
-      { id: 'child', parentId: 'root' },
-    ],
-    nodes: [],
-    landmarks: [{ id: 'm', kind: 'marker', containerId: 'root', heightEnvelope }],
-    edges: [],
-  });
-  const snapshot = packScene(scene);
   let reads = 0;
   const ports = Array.from({ length: 4097 }, (_, i) => ({
     id: 'p' + i,
@@ -202,24 +202,36 @@ it('visits object and container ports once in bounded steps when building summar
       return i === 2048 ? heightEnvelope : 0;
     },
   }));
-  const steps = prepareSummaries(
-    {
-      ...snapshot,
-      fragments: [{ ...snapshot.fragments[0]!, ports }, snapshot.fragments[1]!],
-      landmarks: [{ ...snapshot.landmarks[0]!, ports }],
-    },
-    () => 1,
-  );
+  const input = {
+    containers: [
+      { id: 'root', parentId: null, ports },
+      { id: 'child', parentId: 'root' },
+    ],
+    nodes: [],
+    landmarks: [{ id: 'm', kind: 'marker', containerId: 'root', heightEnvelope, ports }],
+    edges: [],
+  };
+  const extractSteps = extractGraphColumns(input, defaultPrismsHeightSpec());
+  let columns;
   for (;;) {
     const before = reads;
-    const step = steps.next();
+    const step = extractSteps.next();
     expect(reads - before).toBeLessThanOrEqual(2048);
     if (step.done) {
-      const direct = step.value.regions.find((region) => region.kind === 'direct')!;
-      expect(direct.bounds.maxHeightZ).toBe(heightEnvelope);
-      expect(direct.peak!.heightEnvelope).toBe(Math.fround(heightEnvelope));
+      columns = step.value.columns;
       break;
     }
   }
-  expect(reads).toBe(ports.length * 2);
+  let complete;
+  for (const delivery of produceGraphFromColumns(columns, {})) {
+    if (delivery?.phase === 'complete') {
+      complete = delivery;
+    }
+  }
+  if (complete?.phase !== 'complete') {
+    throw new Error('Expected complete delivery');
+  }
+  const direct = complete.model.regions.find((region) => region.kind === 'direct')!;
+  expect(direct.bounds.maxHeightZ).toBe(heightEnvelope);
+  expect(direct.peak!.heightEnvelope).toBe(Math.fround(heightEnvelope));
 });

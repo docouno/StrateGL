@@ -1,13 +1,7 @@
 import { copyAttributeSteps } from './attributes.js';
 import type { Attributes, Edge, EdgeEnd, LayoutGraph, Port } from './model.js';
-import {
-  indexPortSteps,
-  portNameSteps,
-  ReadBudget,
-  readRow,
-  uint32,
-  unique,
-} from './validation.js';
+import { drain } from './steps.js';
+import { indexPortSteps, portNameSteps, readRow, uint32, unique } from './validation.js';
 
 const DIRECTED = 1;
 const WEIGHTED = 2;
@@ -98,10 +92,7 @@ export class Ranks {
 }
 
 /** Validate IDs and references once, before placement. */
-export function* encodeEdges(
-  graph: LayoutGraph,
-  budget: ReadBudget = new ReadBudget(),
-): Generator<void, GraphEdges> {
+export function encodeEdges(graph: LayoutGraph): GraphEdges {
   const { nodes, landmarks, containers, edges } = graph;
   const tables = { nodes, landmarks, containers, edges };
   for (const key of ['nodes', 'landmarks', 'containers', 'edges'] as const) {
@@ -119,9 +110,6 @@ export function* encodeEdges(
     const start =
       key === 'containers' ? nodes.length + landmarks.length : key === 'nodes' ? 0 : nodes.length;
     for (let i = 0; i < rows.length; i++) {
-      if (budget.spent()) {
-        yield;
-      }
       const row = readRow<Owner>(rows, i, key);
       const { id, ports: names } = row;
       ranks.add(id, start + i, key === 'containers' ? 'container.id' : 'entity ID');
@@ -129,16 +117,18 @@ export function* encodeEdges(
         // Check the whole object volume here. Container spans depend on placement.
         let byId: Map<string, Port>;
         if (key === 'containers') {
-          byId = yield* portNameSteps(names, id, budget);
+          byId = drain(portNameSteps(names, id));
         } else {
           const { footprint, heightEnvelope = 1 } = row;
-          byId = yield* indexPortSteps(
-            names,
-            footprint?.[0] ?? 1,
-            footprint?.[1] ?? 1,
-            id,
-            budget,
-            heightEnvelope,
+          byId = drain(
+            indexPortSteps(
+              names,
+              footprint?.[0] ?? 1,
+              footprint?.[1] ?? 1,
+              id,
+              undefined,
+              heightEnvelope,
+            ),
           );
         }
         if (size && byId.size) {
@@ -175,9 +165,6 @@ export function* encodeEdges(
   const details = new Map<number, Detail>();
   const seen = new Ranks(ids);
   for (let i = 0; i < size; i++) {
-    if (budget.spent()) {
-      yield;
-    }
     const edge = readRow(edges, i, 'edges');
     const { id, directed, source, target, weight, metadata } = edge;
     seen.add(id, i, 'edge.id');
@@ -201,18 +188,17 @@ export function* encodeEdges(
       details.set(i, {
         sourcePortId,
         targetPortId,
-        metadata:
-          metadata === undefined ? undefined : yield* copyAttributeSteps(metadata, true, budget),
+        metadata: metadata === undefined ? undefined : drain(copyAttributeSteps(metadata, true)),
       });
     }
   }
   return { from, to, weights, rows: { ids, flags, details } };
 }
 
-export function* decodeEdges(
+export function decodeEdges(
   { rows, from, to, weights }: GraphEdges,
   { nodes, landmarks, containers }: Omit<LayoutGraph, 'edges'>,
-): Generator<void, Edge[]> {
+): Edge[] {
   if (!rows) {
     return [];
   }
@@ -233,9 +219,6 @@ export function* decodeEdges(
   }
   const edges = new Array<Edge>(ids.length);
   for (let i = 0; i < edges.length; i++) {
-    if ((i & 2047) === 2047) {
-      yield;
-    }
     const detail = details.get(i);
     edges[i] = {
       id: ids[i]!,

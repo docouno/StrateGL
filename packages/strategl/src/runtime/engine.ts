@@ -492,6 +492,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     getDebug: () => debug,
     hasCompleteScene: () => Boolean(scene?.kind === 'graph'),
+    needsModeSwitch: () => pyramid !== null || scene?.storage === 'pyramid' || !controller,
     nextSceneId: () => ++generation,
     discardPresentation: () => presentation?.discard(),
     clearGraph: (previous, next, withAutoFit) =>
@@ -612,7 +613,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       stateNotification = undefined;
       if (state === 'failed' && !graphHost.active) {
         if (pyramid !== null || request !== undefined || scene?.storage === 'pyramid') {
-          revoke();
+          revoke(undefined, false, true);
         } else if (scene) {
           releaseScene(undefined, undefined, null, true);
         }
@@ -669,11 +670,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return { paddingCss, durationMs };
   }
 
-  function requestFit(token: number, bounds: Bounds, options: Required<FitOptions>): void {
+  function requestFit(
+    token: number,
+    bounds: Bounds,
+    options: Required<FitOptions>,
+    rev?: number,
+  ): void {
     const next = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
     readBounds(bounds, next);
     alive();
-    if (token !== lifetime || (!scene && !graphHost.active)) {
+    if (
+      token !== lifetime ||
+      (rev !== undefined && rev !== generation) ||
+      (!scene && !graphHost.active)
+    ) {
       return;
     }
     if (camera.mode === 'isometric') {
@@ -1349,7 +1359,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         throw error;
       }
     }
-    return generation === revision && lifetime === expectedLifetime && !disposed;
+    return (
+      generation === revision && lifetime === expectedLifetime && !disposed && !backendFailed()
+    );
   }
 
   function publishScene(
@@ -1457,7 +1469,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     });
   }
 
-  function revoke(next?: CameraMap, notifyGraphRevoked = false): number {
+  function revoke(next?: CameraMap, notifyGraphRevoked = false, preserveStats = false): number {
     const id = ++lifetime;
     generation++;
     if (!next || next.source !== cameraMap?.source || next.view !== cameraMap.view) {
@@ -1472,7 +1484,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     attachment!.canvas.style.visibility = 'hidden';
     camera.flyTo(pose ?? camera, 0);
     stopFrames();
-    clearSampleStats();
+    if (!preserveStats) {
+      clearSampleStats();
+    }
     const renderer = backend!;
     mutate(() => {
       try {
@@ -1532,7 +1546,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           presentation!.reset(true);
         }
         connect(binding);
-        if (binding.storage === 'snapshot') {
+        if (binding.storage === 'snapshot' && scene === binding && !backendFailed()) {
           fit = autoFit(binding.bounds);
           if (confirmSurfaceSize()) {
             applyFit();
@@ -1833,10 +1847,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (disposed || token !== lifetime || backendFailed()) {
       return;
     }
+    check(generation === rev, 'Scene changed during preparation');
     generation++;
     if (previousGraph) {
       check(
-        graphHost.opening === previousGraph && world === currentWorld,
+        graphHost.opening === previousGraph && world === currentWorld && controller !== null,
         'Scene changed during preparation',
       );
       const detached = graphHost.takeForExplicitScene();
@@ -1848,9 +1863,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       try {
-        check(!borrowed.has(next), 'Scene is already mounted');
         assertSnapshotUnchanged(next, revisions);
-        check(scene === null, 'Scene changed during preparation');
+        if (disposed || backendFailed()) {
+          return;
+        }
+        check(
+          scene === null && !graphHost.active && world === currentWorld,
+          'Scene changed during preparation',
+        );
         check(!borrowed.has(next), 'Scene is already mounted');
         publishScene(null, prepared, false);
       } finally {
@@ -1881,9 +1901,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
-    check(!borrowed.has(next), 'Scene is already mounted');
     assertSnapshotUnchanged(next, revisions);
-    check(scene === null, 'Scene changed during preparation');
+    if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
+      return;
+    }
+    check(scene === null && !graphHost.active, 'Scene changed during preparation');
+    check(!borrowed.has(next), 'Scene is already mounted');
     borrowed.add(next);
     install(prepared);
   }
@@ -2022,9 +2045,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     zoomAt,
     flyTo(pose, durationMs) {
       const { token } = active();
+      const rev = generation;
       const { centerU, centerV, zoom } = pose;
       alive();
-      if (token !== lifetime || (!scene && !graphHost.active)) {
+      if (token !== lifetime || rev !== generation || (!scene && !graphHost.active)) {
         return;
       }
       camera.flyTo({ centerU, centerV, zoom }, durationMs);
@@ -2033,7 +2057,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     fitBounds(bounds, fitOptions) {
       const { token } = active();
-      requestFit(token, bounds, readFitOptions(fitOptions));
+      const rev = generation;
+      requestFit(token, bounds, readFitOptions(fitOptions), rev);
     },
     flyToEntity(id, fitOptions) {
       alive();
@@ -2043,8 +2068,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       const settings = readFitOptions(fitOptions);
       alive();
-      // A local edit can move the same target. A new installation owns
-      // different targets even when their IDs are identical.
+      // Same-lifetime scene replacements keep the controller and resolve the ID
+      // against the newly installed scene. A new lifetime revokes the fit.
       if (token !== lifetime || (!scene && !graphHost.active)) {
         return false;
       }
@@ -2073,9 +2098,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
     setDebug(flags) {
       const { token } = active();
+      const rev = generation;
       const next = copyDebugFlags(flags);
       alive();
-      if (token !== lifetime || (!scene && !graphHost.active)) {
+      if (token !== lifetime || rev !== generation || (!scene && !graphHost.active)) {
         return;
       }
       mutate(() => {

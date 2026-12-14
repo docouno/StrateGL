@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import type { LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import type { GraphDelivery } from '../src/progressive/delivery.js';
+import type { GraphDelivery } from '../src/progressive/produce.js';
 import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
 import { createWorkerTransport, installLayoutWorker } from '../src/worker.js';
@@ -99,9 +99,7 @@ it('sends precomputed numeric heights with zero WorldPack or attribute payloads 
     expect(sent!.input.heights[4]).toBeGreaterThan(sent!.input.heights[0]!);
     expect(received).toBeDefined();
     expect(received).not.toHaveProperty('delivery.peak');
-    expect(results).toEqual(
-      Array.from(produceGraph(drain(readGraph(graph)), {}, pack)).filter(Boolean),
-    );
+    expect(results).toEqual(Array.from(produceGraph(readGraph(graph), {}, pack)).filter(Boolean));
     const [overview, complete] = results;
     if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
       throw new Error('Expected both deliveries');
@@ -166,7 +164,7 @@ it('rejects invalid variants and channel declarations when extracting height rul
 });
 
 it('rejects an extra record, out-of-range rank or mismatched summary before publication', () => {
-  const first = Array.from(produceGraph(drain(readGraph(graph)), {}, pack)).find(Boolean)!;
+  const first = Array.from(produceGraph(readGraph(graph), {}, pack)).find(Boolean)!;
   const wire = toWire(first);
   if (wire.phase !== 'overview') {
     throw new Error('Expected overview');

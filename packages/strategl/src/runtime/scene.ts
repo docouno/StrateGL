@@ -6,7 +6,6 @@ import type { Scalar } from '../layout/model.js';
 import type { PyramidPart } from '../layout/pyramid.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { indexSnapshot, type SpatialIndex } from '../layout/spatial-index.js';
-import { drain } from '../layout/steps.js';
 import { buildSummaries, type SummaryModel } from '../layout/summary.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
@@ -390,7 +389,7 @@ export function prepareScene(
       accents.set(id, color);
     }
   }
-  const indexed = drain(indexSnapshot(snapshot, true));
+  const indexed = indexSnapshot(snapshot, true);
   const index = indexed.index;
   const targets = indexed.targets ?? undefined;
   const handle = createSnapshotEditor(snapshot, targets);

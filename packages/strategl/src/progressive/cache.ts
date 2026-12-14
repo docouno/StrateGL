@@ -412,6 +412,9 @@ async function hashGraphInput(
     }
     if (c.ports === undefined) {
       hasher.byte(1);
+    } else if (isArrayObject(c.ports) && c.ports.length === 0) {
+      hasher.byte(6);
+      hasher.u32(0);
     } else {
       await hashPorts(hasher, c.ports, signal);
     }
@@ -452,6 +455,9 @@ async function hashGraphInput(
     }
     if (n.ports === undefined) {
       hasher.byte(1);
+    } else if (isArrayObject(n.ports) && n.ports.length === 0) {
+      hasher.byte(6);
+      hasher.u32(0);
     } else {
       await hashPorts(hasher, n.ports, signal);
     }
@@ -502,6 +508,9 @@ async function hashGraphInput(
     }
     if (lm.ports === undefined) {
       hasher.byte(1);
+    } else if (isArrayObject(lm.ports) && lm.ports.length === 0) {
+      hasher.byte(6);
+      hasher.u32(0);
     } else {
       await hashPorts(hasher, lm.ports, signal);
     }
@@ -1130,21 +1139,28 @@ export function captureSnapshot(
   };
 }
 
-/** Cooperatively materialize a CapturedGraphSnapshot into an isolated StoredGraphSnapshot. */
-export async function materializeSnapshot(
-  captured: CapturedGraphSnapshot,
-  signal: AbortSignal,
-): Promise<StoredGraphSnapshot> {
+function runStepsPromise<T>(steps: Generator<void, T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
   let cancel: () => void;
-  const payload = await new Promise<WireComplete>((resolve, reject) => {
+  return new Promise<T>((resolve, reject) => {
     cancel = () => {
       const reason: unknown = signal.reason;
       reject(reason instanceof Error ? reason : new Error('Graph snapshot cancelled'));
     };
     signal.addEventListener('abort', cancel, { once: true });
-    runSteps(cloneWireMetadata(captured.rawPayload, captured.buffers), resolve, reject, signal);
+    runSteps(steps, resolve, reject, signal);
   }).finally(() => signal.removeEventListener('abort', cancel));
+}
+
+/** Cooperatively materialize a CapturedGraphSnapshot into an isolated StoredGraphSnapshot. */
+export async function materializeSnapshot(
+  captured: CapturedGraphSnapshot,
+  signal: AbortSignal,
+): Promise<StoredGraphSnapshot> {
+  const payload = await runStepsPromise(
+    cloneWireMetadata(captured.rawPayload, captured.buffers),
+    signal,
+  );
   return {
     format: captured.format,
     version: captured.version,
@@ -1160,21 +1176,12 @@ export async function saveSnapshot(
   result: CompleteDelivery,
   signal: AbortSignal,
 ): Promise<GraphSnapshot> {
-  signal.throwIfAborted();
   // Defer reading delivery into a fresh task so revocation after ready cancels before reading.
-  let cancel: () => void;
-  const payload = await new Promise<WireComplete>((resolve, reject) => {
-    cancel = () => {
-      const reason: unknown = signal.reason;
-      reject(reason instanceof Error ? reason : new Error('Graph snapshot cancelled'));
-    };
-    signal.addEventListener('abort', cancel, { once: true });
-    function* encode(): Generator<void, WireComplete> {
-      yield;
-      return yield* toWireCompleteSteps(result, true);
-    }
-    runSteps(encode(), resolve, reject, signal);
-  }).finally(() => signal.removeEventListener('abort', cancel));
+  function* encode(): Generator<void, WireComplete> {
+    yield;
+    return yield* toWireCompleteSteps(result, true);
+  }
+  const payload = await runStepsPromise(encode(), signal);
   const versionCopy = { ...version };
   const checksum = await snapshotChecksum(FORMAT, versionCopy, key, payload, signal);
   return {

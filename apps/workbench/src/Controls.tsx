@@ -34,7 +34,11 @@ export function Controls({
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
   const failed = backend === 'failed';
   const preparing =
-    mapLoading || (isGraph && !graph) || graph?.stage === 'loading' || graph?.stage === 'overview';
+    backend === 'ready' &&
+    (mapLoading ||
+      (isGraph && !graph) ||
+      graph?.stage === 'loading' ||
+      graph?.stage === 'overview');
   const canRun =
     backend === 'ready' && available && !preparing && (!graph || graph.stage === 'ready');
   return (

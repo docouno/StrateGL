@@ -12,7 +12,7 @@ import { buildTargetIndex, targetFor } from '../src/interaction/target-index.js'
 import { buildSpatialIndex, layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import { validateSnapshotSteps } from '../src/layout/validate-snapshot.js';
+import { validateSnapshot } from '../src/layout/validate-snapshot.js';
 import {
   captureSnapshot,
   fingerprint,
@@ -33,7 +33,7 @@ import { Prisms } from '../src/world/prisms.js';
 import { heightsMetaFor, produceGraph } from './produce-graph.js';
 
 function completeFor(graph: LayoutGraph) {
-  const deliveries = [...produceGraph(drain(readGraph(graph)), {})].filter(Boolean);
+  const deliveries = [...produceGraph(readGraph(graph), {})].filter(Boolean);
   const overview = deliveries[0];
   const complete = deliveries[1];
   if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
@@ -183,7 +183,7 @@ it('rejects malformed hierarchy, runs, owners, chunk counts, and mutated same-re
     edges: [],
     routes: [],
   });
-  expect(() => drain(validateSnapshotSteps({ ...emptySnap, origin: { u: NaN, v: 0 } }))).toThrow();
+  expect(() => validateSnapshot({ ...emptySnap, origin: { u: NaN, v: 0 } })).toThrow();
 });
 
 it('rejects chunkNodeCounts swap between snapshot and SpatialIndex in verifyWorkerDelivery', () => {
@@ -412,14 +412,82 @@ it('rejects forged wire cell counts, summary region metadata, unloaded flags, an
   };
   const { overview, complete, meta } = completeFor(graph);
 
-  // Oversized forged cell.count must be rejected immediately without DoS/OOM.
+  // Self-consistent oversized forged cell.count must be rejected by the count bound without DoS/OOM.
   const badOverview = structuredClone(overview);
-  Object.assign(badOverview.root.cells[0]!, { count: 50_000_000 });
-  expect(() => drain(verifyWorkerDelivery(badOverview, graph, {}, meta))).toThrow();
+  Object.assign(badOverview.root.cells[0]!, {
+    count: 50_000_000,
+    blockCount: 49_999_999,
+    peakOffset: 0,
+    runs: new Float64Array([0, 0, 1, 1, 0, 50_000_000]),
+  });
+  expect(() => drain(verifyWorkerDelivery(badOverview, graph, {}, meta))).toThrow(
+    /Invalid overview coverage checksum/,
+  );
 
   const badCompleteCount = structuredClone(complete);
-  Object.assign(badCompleteCount.model.regions[0]!.cells[0]!, { count: 50_000_000 });
-  expect(() => drain(verifyWorkerDelivery(badCompleteCount, graph, {}, meta))).toThrow();
+  Object.assign(badCompleteCount.model.regions[0]!.cells[0]!, {
+    count: 50_000_000,
+    blockCount: 49_999_999,
+    peakOffset: 0,
+    runs: new Float64Array([0, 0, 1, 1, 0, 50_000_000]),
+  });
+  expect(() => drain(verifyWorkerDelivery(badCompleteCount, graph, {}, meta))).toThrow(
+    /Invalid summary grid cell/,
+  );
+
+  // Underflowed area (NaN density), occupiedArea > area, oversized blockHeight/runs, bad cell density/bounds.
+  for (const patch of [
+    { spanU: 1e-200, spanV: 1e-200, occupiedArea: 0 },
+    { occupiedArea: 1000 },
+    { density: 2 },
+    { blockHeight: 1e308 },
+    { maxHeight: 1e308 },
+    { runs: new Float64Array([0, 0, 1e308, 1, 0, 2]) },
+    { runs: new Float64Array([0, 0, 1e-46, 1, 0, 2]) },
+    { bounds: { minU: 0, minV: 0, minZ: 1, maxU: 1, maxV: 1, maxHeightZ: 1 } },
+    { bounds: { minU: 0, minV: 0, minZ: 0, maxU: 1, maxV: 1, maxHeightZ: 1e308 } },
+  ]) {
+    const badCell = structuredClone(overview);
+    Object.assign(badCell.root.cells[0]!, patch);
+    expect(() => drain(verifyWorkerDelivery(badCell, graph, {}, meta))).toThrow();
+  }
+
+  // Overview root density > 1 and oversized empty near cells array (> 256).
+  const badOverviewDensity = structuredClone(overview);
+  Object.assign(badOverviewDensity.root, { density: 2 });
+  expect(() => drain(verifyWorkerDelivery(badOverviewDensity, graph, {}, meta))).toThrow();
+
+  const emptyNearCell = {
+    ...structuredClone(overview.root.cells[0]!),
+    count: 0,
+    blockCount: 0,
+    peakOffset: -1,
+    heightSum: 0,
+    meanHeight: 0,
+    maxHeight: 0,
+    blockHeight: 0,
+    runs: new Float64Array(0),
+  };
+  const floodedCells = structuredClone(overview);
+  Object.assign(floodedCells.root, {
+    cells: [floodedCells.root.cells[0]!, ...Array.from({ length: 5000 }, () => emptyNearCell)],
+  });
+  expect(() => drain(verifyWorkerDelivery(floodedCells, graph, {}, meta))).toThrow(
+    /Invalid summary grid/,
+  );
+
+  // Subnormal peak span and out-of-range chunk origin.
+  const subnormalPeak = structuredClone(overview);
+  Object.assign(subnormalPeak.root.peak!, { spanU: 1e-46 });
+  expect(() => drain(verifyWorkerDelivery(subnormalPeak, graph, {}, meta))).toThrow();
+
+  const badCompletePeak = structuredClone(complete);
+  Object.assign(badCompletePeak.model.regions[0]!.peak!, { spanU: 1e-46 });
+  expect(() => drain(verifyWorkerDelivery(badCompletePeak, graph, {}, meta))).toThrow();
+
+  const hugeOrigin = structuredClone(complete);
+  hugeOrigin.snapshot.chunks[0]!.origin[0] = 1e30;
+  expect(() => drain(verifyWorkerDelivery(hugeOrigin, graph, {}, meta))).toThrow();
 
   // Corrupted SummaryRegion metadata (level, tileU, count, unloaded).
   for (const patch of [

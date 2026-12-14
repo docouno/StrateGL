@@ -224,6 +224,13 @@ function presentedInfo(
     }
   }
   if (container) {
+    if (!index.peak) {
+      assertContainerAttached(
+        index,
+        index.primaryFragments[slot]!,
+        parent >= 0 ? index.primaryFragments[parent]! : -1,
+      );
+    }
     return Object.freeze({
       kind: 'container',
       id: target.id,

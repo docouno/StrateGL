@@ -1,5 +1,6 @@
 import { check } from '../guards.js';
 import {
+  checkedEnvelope,
   defaultPrismsHeightSpec,
   extractHeightSpec,
   resolveSpecHeight,
@@ -50,7 +51,7 @@ function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: Hei
       const { rank, id, fragmentId, u, v, spanU, spanV } = item;
       const mark = rank < nodes.length ? undefined : landmarks[rank - nodes.length]!;
       const { containerId, attributes = NO_ATTRIBUTES, ports = NO_PORTS } = mark ?? nodes[rank]!;
-      const heightEnvelope = Math.fround(item.heightEnvelope);
+      const heightEnvelope = checkedEnvelope(item.heightEnvelope, 'placement', true);
       maxHeightZ = Math.max(maxHeightZ, item.heightEnvelope, heightEnvelope);
       const actualHeight = resolveSpecHeight(world, mark?.kind, heightEnvelope, attributes);
       const object: PyramidObject = {

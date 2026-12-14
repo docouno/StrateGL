@@ -23,7 +23,7 @@ import type { CompiledWorldPack, WorldPack } from '../world/types.js';
 import { prepareGraphScene, type PrewarmView } from './graph-scene.js';
 import { createHighlights, type RuntimeHighlights } from './highlights.js';
 import type { DebugFlags } from './previews.js';
-import type { SceneBinding } from './scene.js';
+import { checkLodBudget, type SceneBinding } from './scene.js';
 
 export interface GraphSettings {
   readonly lod: { maxInstances: number };
@@ -49,6 +49,7 @@ export interface GraphHostOptions {
   readonly getPrewarmView: (bounds: Bounds) => PrewarmView | undefined;
   readonly getDebug: () => DebugFlags;
   readonly hasCompleteScene: () => boolean;
+  readonly needsModeSwitch: () => boolean;
   readonly nextSceneId: () => number;
   readonly discardPresentation: () => void;
   readonly clearGraph: (previous: Opening | undefined, next?: Opening, fit?: boolean) => boolean;
@@ -66,7 +67,7 @@ function readGraphOptions(
   input: GraphSource['input'],
 ): GraphSettings {
   const maxInstances = options?.lod?.maxInstances;
-  check(Number.isSafeInteger(maxInstances) && maxInstances > 0, 'Invalid graph instance budget');
+  checkLodBudget(maxInstances);
   const colors = options.containerAccents;
   check(colors !== null, 'Invalid container accents');
   const accents = new Map<string, string>();
@@ -274,14 +275,31 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
         return job.installation;
       }
       const previous = opening;
+      const switchingMode = host.needsModeSwitch();
       failing = undefined;
-      opening = job;
-      if (!host.clearGraph(previous, job, true)) {
-        if (opening === job) {
-          opening = undefined;
+      if (!switchingMode) {
+        opening = job;
+      }
+      let cleared = false;
+      try {
+        cleared = host.clearGraph(previous, job, true);
+      } finally {
+        if (!cleared) {
+          if (opening === job) {
+            opening = undefined;
+          }
           job.stop();
         }
+      }
+      if (!cleared) {
         return job.installation;
+      }
+      if (switchingMode) {
+        if (host.isDisposed() || host.getBackend()?.state === 'failed' || opening !== undefined) {
+          job.stop();
+          return job.installation;
+        }
+        opening = job;
       }
       // Allow mount/setGraph to return before invoking host callbacks or workerFactory.
       queueMicrotask(() => {

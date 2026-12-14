@@ -116,6 +116,20 @@ export interface SilhouetteContour {
   readonly closed: boolean;
 }
 
+function distinctContour(points: AssemblyPoint[], closed: boolean): SilhouetteContour | null {
+  // Large world coordinates may collapse a short projected edge.
+  const distinct = points.filter(
+    (p, i) => i === 0 || p[0] !== points[i - 1]![0] || p[1] !== points[i - 1]![1],
+  );
+  if (closed && distinct.length > 1) {
+    const end = distinct[distinct.length - 1]!;
+    if (end[0] === distinct[0]![0] && end[1] === distinct[0]![1]) {
+      distinct.pop();
+    }
+  }
+  return distinct.length > 1 ? { points: distinct, closed: closed && distinct.length > 2 } : null;
+}
+
 /** Trace the boundary of the union, with its holes and disconnected components. */
 export function traceSilhouette(
   boxes: readonly AssemblyLocalBox[],
@@ -137,7 +151,8 @@ export function traceSilhouette(
         points.push(world(a));
       }
     }
-    return points.length >= 2 ? [{ points, closed: true }] : [];
+    const contour = distinctContour(points, true);
+    return contour ? [contour] : [];
   }
   const polygons = boxes.map(projectedBox);
   let extent = 1;
@@ -182,18 +197,9 @@ export function traceSilhouette(
         }
       }
     }
-    // Large world coordinates may collapse a short projected edge.
-    const distinct = points.filter(
-      (p, i) => i === 0 || p[0] !== points[i - 1]![0] || p[1] !== points[i - 1]![1],
-    );
-    if (closed && distinct.length > 1) {
-      const end = distinct[distinct.length - 1]!;
-      if (end[0] === distinct[0]![0] && end[1] === distinct[0]![1]) {
-        distinct.pop();
-      }
-    }
-    if (distinct.length > 1) {
-      contours.push({ points: distinct, closed: closed && distinct.length > 2 });
+    const contour = distinctContour(points, closed);
+    if (contour) {
+      contours.push(contour);
     }
   }
   return contours;

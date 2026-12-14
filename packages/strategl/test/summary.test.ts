@@ -7,13 +7,8 @@ import {
   type PlacedScene,
   type SceneSnapshot,
 } from '../src/layout.js';
-import { buildStaticGrid } from '../src/layout/summary-grid.js';
-import {
-  buildSummaries,
-  prepareSummaries,
-  RUN_STRIDE,
-  type SummaryRegion,
-} from '../src/layout/summary.js';
+import { buildStaticGrid, checkDisjointSteps } from '../src/layout/summary-grid.js';
+import { buildSummaries, RUN_STRIDE, type SummaryRegion } from '../src/layout/summary.js';
 import { stableSort } from '../src/layout/summary-sort.js';
 import { createSelector } from '../src/runtime/selector.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
@@ -466,23 +461,17 @@ it('checks containment, integer grid and disjoint interiors, allowing a shared b
 it('yields during a wide sibling sweep before reporting overlapping interiors', () => {
   const { scene } = layoutGraph(flat(4097));
   const first = scene.placements[0]!;
-  const snapshot = packScene({
-    ...scene,
-    placements: scene.placements.map((row, i) =>
-      i === 4096 ? { ...row, u: first.u, v: first.v } : row,
-    ),
-  });
-  let scanned = 0;
-  const steps = prepareSummaries(snapshot, () => {
-    scanned++;
-    return 1;
-  });
+  const boxes = scene.placements.map((row, i) => ({
+    u: i === 4096 ? first.u : row.u,
+    v: i === 4096 ? first.v : row.v,
+    spanU: 1,
+    spanV: 1,
+  }));
+  const steps = checkDisjointSteps(boxes, []);
   let pauses = 0;
   expect(() => {
     while (!steps.next().done) {
-      if (scanned === snapshot.nodes.length) {
-        pauses++;
-      }
+      pauses++;
     }
   }).toThrow(/Overlapping/);
   expect(pauses).toBeGreaterThan(1);
