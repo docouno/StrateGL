@@ -11,7 +11,7 @@ export function precomputedScene() {
   const root = JSON.parse(descriptor.textContent) as PyramidRef;
   const source: PyramidSource = {
     root,
-    async loadChildren(ref, signal) {
+    async loadPart(ref, signal) {
       if (ref.partId !== root.partId) {
         throw new Error('Detail requests are disabled');
       }

@@ -1,7 +1,8 @@
 import type { Box, Group, Item } from './graph.js';
+import { SLOT_PITCH } from './summary-partition.js';
 import { weightedOrder } from './weighted-order.js';
 
-export const SLOT_PITCH = 2;
+export { SLOT_PITCH };
 
 type Size = Pick<Box, 'spanU' | 'spanV'>;
 

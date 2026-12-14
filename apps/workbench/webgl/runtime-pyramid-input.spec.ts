@@ -20,7 +20,7 @@ test('requires a new key press after replacement even when the surface stays foc
   // The new controller is installed, but the manual clock has not drawn its first frame.
   await page.evaluate(async () => {
     const { engine, ticks } = window.runtimeLab;
-    engine.setScene(window.pyramidLab.scene);
+    engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32_000 } });
     await ticks(1);
   });
   await expect(surface).toBeFocused();
@@ -78,7 +78,7 @@ test('ignores pointer gestures until the first map frame', async ({ page }) => {
   const point = await page.evaluate(async () => {
     const { engine, ticks } = window.runtimeLab;
     const point = engine.project(4.5, 19.5, 0, { x: 0, y: 0 });
-    engine.setScene(window.pyramidLab.scene);
+    engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32_000 } });
     await ticks(1);
     return point;
   });

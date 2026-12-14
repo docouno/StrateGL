@@ -16,6 +16,7 @@ import {
   validateInstancePatches,
   type ChunkData,
 } from '../render/descriptors.js';
+import { MAX_VOLUME_EXTENT } from '../render/limits.js';
 import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { CameraView } from '../viewport/camera.js';
 import { sortIndices } from '../viewport/frustum.js';
@@ -136,18 +137,60 @@ export interface SnapshotBinding extends Resources {
   ): number;
 }
 
-function prepareResources(world: CompiledWorldPack, summaries: boolean) {
-  const registrations = new Map<string, { chunk: ChunkData; overlay?: RenderOverlay }>();
-  const templates = new Map(
-    Array.from(world.templates, ([id, template]) => [id, prepareTemplate(template)]),
-  );
-  templates.set(SCENE_BOX, prepareTemplate(unitBoxTemplate()));
+type PreparedPackResources = {
+  readonly templates: Map<string, ReturnType<typeof prepareTemplate>>;
+  readonly atlas: ReturnType<typeof prepareAtlas>;
+};
+
+const packResourceCache = /* @__PURE__ */ new WeakMap<
+  CompiledWorldPack,
+  { plain?: PreparedPackResources; summaries?: PreparedPackResources }
+>();
+let cachedUnitBox: ReturnType<typeof prepareTemplate> | undefined;
+let cachedSummaryTemplates: Map<string, ReturnType<typeof prepareTemplate>> | undefined;
+
+function preparedPackResources(
+  world: CompiledWorldPack,
+  summaries: boolean,
+): PreparedPackResources {
+  let entry = packResourceCache.get(world);
+  if (!entry) {
+    entry = {};
+    packResourceCache.set(world, entry);
+  }
+  const cached = summaries ? entry.summaries : entry.plain;
+  if (cached) {
+    return cached;
+  }
+  const base = entry.plain;
+  const templates = base
+    ? new Map(base.templates)
+    : new Map(Array.from(world.templates, ([id, template]) => [id, prepareTemplate(template)]));
+  if (!base) {
+    cachedUnitBox ??= prepareTemplate(unitBoxTemplate());
+    templates.set(SCENE_BOX, cachedUnitBox);
+  }
   if (summaries) {
-    for (const [id, template] of summaryTemplates()) {
-      templates.set(id, prepareTemplate(template));
+    cachedSummaryTemplates ??= new Map(
+      Array.from(summaryTemplates(), ([id, template]) => [id, prepareTemplate(template)]),
+    );
+    for (const [id, template] of cachedSummaryTemplates) {
+      templates.set(id, template);
     }
   }
-  const atlas = prepareAtlas(world.atlas);
+  const atlas = base?.atlas ?? prepareAtlas(world.atlas);
+  const prepared: PreparedPackResources = { templates, atlas };
+  if (summaries) {
+    entry.summaries = prepared;
+  } else {
+    entry.plain = prepared;
+  }
+  return prepared;
+}
+
+function prepareResources(world: CompiledWorldPack, summaries: boolean) {
+  const registrations = new Map<string, { chunk: ChunkData; overlay?: RenderOverlay }>();
+  const { templates, atlas } = preparedPackResources(world, summaries);
   function register(id: string, chunk: RenderChunk, overlay?: RenderOverlay): void {
     // Runtime pages and their arrays are private to this binding and its owned backend.
     checkRevision(chunk.geometryRevision);
@@ -208,29 +251,61 @@ export function preparePyramidScene(
   // A terminal contains at most 256 exact records. Preserve source order
   // for plan ties and physical traversal order for the isometric page.
   if (root.rows.length) {
-    const { u: originU, v: originV } = root.fragment;
     const material = world.atlas.materials[0]!.id;
-    const plan = makePage(namespace + ':plan', root.rows.length, material);
-    const coarse = makePage(namespace + ':coarse', root.rows.length, material);
-    let maxHeightZ = 0;
-    for (const [i, rank] of root.rows.entries()) {
-      const row = snapshot.objects[rank]!;
-      const u = row.u - originU;
-      const v = row.v - originV;
-      maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
-      encode(plan, rank, 'plan', u, v, 0, snapshot.recipes[rank]!);
-      encode(coarse, i, 'coarse', u, v, 0, snapshot.recipes[rank]!);
+    const spanU = root.bounds.maxU - root.bounds.minU;
+    const spanV = root.bounds.maxV - root.bounds.minV;
+    if (spanU <= MAX_VOLUME_EXTENT && spanV <= MAX_VOLUME_EXTENT) {
+      const originU = root.bounds.minU;
+      const originV = root.bounds.minV;
+      const plan = makePage(namespace + ':plan', root.rows.length, material);
+      const coarse = makePage(namespace + ':coarse', root.rows.length, material);
+      let maxHeightZ = 0;
+      for (const [i, rank] of root.rows.entries()) {
+        const row = snapshot.objects[rank]!;
+        const u = row.u - originU;
+        const v = row.v - originV;
+        maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
+        encode(plan, rank, 'plan', u, v, 0, snapshot.recipes[rank]!);
+        encode(coarse, i, 'coarse', u, v, 0, snapshot.recipes[rank]!);
+      }
+      const bounds = { ...root.bounds, maxHeightZ };
+      for (const page of [plan, coarse]) {
+        register(page.id, {
+          originU,
+          originV,
+          geometryRevision,
+          volumes: [volumeFor(bounds, originU, originV, page, page === plan)],
+        });
+      }
+      pages.addTerminal(model.root, { bounds, plan: plan.id, coarse: coarse.id });
+    } else {
+      for (const [i, rank] of root.rows.entries()) {
+        const row = snapshot.objects[rank]!;
+        const originU = row.u;
+        const originV = row.v;
+        const bounds: Bounds = {
+          minU: originU,
+          minV: originV,
+          minZ: 0,
+          maxU: originU + row.spanU,
+          maxV: originV + row.spanV,
+          maxHeightZ: row.heightEnvelope,
+        };
+        const plan = makePage(namespace + ':plan:' + i, 1, material);
+        const coarse = makePage(namespace + ':coarse:' + i, 1, material);
+        encode(plan, 0, 'plan', 0, 0, 0, snapshot.recipes[rank]!);
+        encode(coarse, 0, 'coarse', 0, 0, 0, snapshot.recipes[rank]!);
+        for (const page of [plan, coarse]) {
+          register(page.id, {
+            originU,
+            originV,
+            geometryRevision,
+            volumes: [volumeFor(bounds, originU, originV, page, page === plan)],
+          });
+        }
+        pages.addTerminal(model.root, { bounds, plan: plan.id, coarse: coarse.id });
+      }
     }
-    const bounds = { ...root.bounds, maxHeightZ };
-    for (const page of [plan, coarse]) {
-      register(page.id, {
-        originU,
-        originV,
-        geometryRevision,
-        volumes: [volumeFor(bounds, originU, originV, page, page === plan)],
-      });
-    }
-    pages.addTerminal(model.root, { bounds, plan: plan.id, coarse: coarse.id });
   }
   return {
     storage: 'pyramid',

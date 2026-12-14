@@ -17,7 +17,7 @@ import { createViewportCamera, type ViewportCamera } from '../src/viewport/camer
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import type { CompiledWorldPack } from '../src/world/types.js';
-import { summaryGraph } from './summary-fixture.js';
+import { broad, summaryGraph } from './summary-fixture.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
@@ -113,7 +113,7 @@ it.each(['plan', 'isometric'] as const)(
           kind: 'node',
           containerId: 'A1',
           fragmentId: 'p:A1',
-          address: { version, partId: part.ref.partId, row, kind: 'nodes' },
+          address: { version, partId: part.ref.partId, row, source: 'peak' },
           ...(mode === 'isometric' ? { face: 'top' } : {}),
         });
       }
@@ -124,7 +124,7 @@ it.each(['plan', 'isometric'] as const)(
     expect(reads).toEqual([part.ref.partId]);
 
     const b = child(part.children.find((entry) => entry.summary.id === 'B')!);
-    expect(b.index.levels.length).toBeGreaterThan(1);
+    expect(b.index.levelCount).toBeGreaterThan(1);
     const exact = presented(b, camera, true);
     const summary = presented(b, camera, false);
     for (const [row, object] of b.objects.entries()) {
@@ -136,7 +136,7 @@ it.each(['plan', 'isometric'] as const)(
         id,
         kind: 'node',
         partId: b.ref.partId,
-        address: { version, partId: b.ref.partId, row, kind: 'nodes' },
+        address: { version, partId: b.ref.partId, row, source: 'object' },
       });
       if (id !== 'n12') {
         expect(summary(point.xCss, point.yCss)).not.toMatchObject({ id });
@@ -249,7 +249,7 @@ it('does not clip elevated silhouettes at ground boundaries or expose unverified
     id: 'tower',
     landmarkKind: 'marker',
     face: 'top',
-    address: { row: 0, kind: 'landmarks' },
+    address: { row: 0, source: 'object' },
   });
   expect(() => pick({ ...query, part: { ...part } })).toThrow();
   expect(() => pick({ ...query, detail: 'coarse' } as unknown as PickQuery)).toThrow();
@@ -281,4 +281,48 @@ it('visits the indexed terminal row and rejects a cut from a different installat
   expect(() => pickScene(other, camera, xCss, yCss, undefined, undefined, view)).toThrow(
     /presentation/,
   );
+});
+
+it('picks child primaries and peaks inside an independently opened technical group part', () => {
+  const host = serve(broad(9));
+  const groupEntry = host.part.children.find((entry) => entry.summary.kind === 'group')!;
+  const groupPart = host.child(groupEntry);
+  expect(groupPart.summary.kind).toBe('group');
+  expect(groupPart.children.length).toBeGreaterThan(1);
+  const childPrimary = groupPart.children.find((entry) => entry.summary.kind === 'primary')!;
+  const peak = childPrimary.summary.peak!;
+  const { maxU, maxV } = groupPart.summary.bounds;
+  for (const mode of ['plan', 'isometric'] as const) {
+    const camera = createViewportCamera({ mode, widthCss: 1280, heightCss: 720 });
+    camera.fitBounds(groupPart.summary.bounds, { durationMs: 0 });
+    expect(
+      pick({
+        part: groupPart,
+        world,
+        ...screen(
+          camera,
+          peak.u + peak.spanU / 2,
+          peak.v + peak.spanV / 2,
+          mode === 'plan' ? 0 : peak.height,
+        ),
+      }),
+    ).toMatchObject({
+      storage: 'pyramid',
+      partId: groupPart.ref.partId,
+      kind: 'node',
+      id: peak.id,
+      address: {
+        partId: groupPart.ref.partId,
+        source: 'peak',
+        row: groupPart.children.indexOf(childPrimary),
+      },
+    });
+    expect(
+      pick({ part: groupPart, world, ...screen(camera, maxU + 2, maxV + 2, 0) }),
+    ).toMatchObject({
+      storage: 'pyramid',
+      partId: groupPart.ref.partId,
+      kind: 'background',
+    });
+  }
 });

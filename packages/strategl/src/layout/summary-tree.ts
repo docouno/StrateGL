@@ -1,9 +1,14 @@
 import { check } from '../guards.js';
-import { SLOT_PITCH } from './shelves.js';
 import type { Box } from './graph.js';
 import type { Container, Port } from './model.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
-import { MAX_PRIMARY_CHILDREN, MAX_ROWS, overlaps, partition } from './summary-partition.js';
+import {
+  MAX_PRIMARY_CHILDREN,
+  MAX_ROWS,
+  SLOT_PITCH,
+  overlaps,
+  partition,
+} from './summary-partition.js';
 import type { SummaryRegion } from './summary.js';
 import { checkDisjoint, checkGridBox } from './summary-grid.js';
 import { readValidBounds } from './validate-snapshot.js';

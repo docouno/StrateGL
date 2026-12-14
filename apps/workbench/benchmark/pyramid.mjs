@@ -88,7 +88,14 @@ async function measure(name) {
         const { initial, replacement } = run.phases;
         if (!memory) {
           const elapsedMs = initial.presentation?.elapsedMs ?? null;
-          console.log({ elapsedMs, replacementMs: replacement.presentation?.elapsedMs ?? null });
+          const replacementMs = replacement.presentation?.elapsedMs ?? null;
+          console.log({ elapsedMs, replacementMs });
+          if (elapsedMs === null) {
+            reasons.add('Missing first-frame presentation evidence');
+          }
+          if (replacementMs === null) {
+            reasons.add('Missing replacement presentation evidence');
+          }
           if (scored) {
             report.gates.push({
               name,
@@ -96,9 +103,6 @@ async function measure(name) {
               elapsedMs,
               passed: elapsedMs !== null && elapsedMs < 100,
             });
-            if (elapsedMs === null) {
-              reasons.add('Missing first-frame presentation evidence');
-            }
             const renderer = initial.stats.gpuRenderer;
             if (
               !renderer ||
@@ -115,7 +119,7 @@ async function measure(name) {
       }
     }
   } finally {
-    provider.close();
+    await provider.close();
     await browser?.close();
   }
 }

@@ -4,11 +4,13 @@ import {
   createViewportCamera,
   createWebGL2Backend,
   mount,
+  Prisms,
   type AccessibilityHandle,
   type InteractionController,
+  type PyramidSceneOptions,
   type ViewportNavigationHandle,
 } from 'strategl';
-import type { PyramidRef, PyramidSource, SceneSnapshot } from 'strategl/layout';
+import type { PyramidRef, PyramidSource, SceneSnapshot, WorldPack } from 'strategl/layout';
 
 const camera = createViewportCamera();
 const nav: ViewportNavigationHandle = attachViewportNavigation(
@@ -81,7 +83,7 @@ mount({}, { scene });
 declare const root: PyramidRef;
 const source: PyramidSource = {
   root,
-  async loadChildren(ref, signal) {
+  async loadPart(ref, signal) {
     const abort: AbortSignal = signal;
     const response = await fetch('/parts/' + ref.partId, { signal: abort });
     return response.arrayBuffer();
@@ -89,6 +91,8 @@ const source: PyramidSource = {
 };
 const map = { source, limits: { maxBytes: 2_097_152, maxRecords: 32_768 } };
 const lod = { maxInstances: 32_000 };
+const layoutWorldPack: WorldPack = Prisms;
+const pyramidOptions: PyramidSceneOptions = { lod, worldPack: layoutWorldPack };
 const explorer = mount(document.createElement('div'), {
   scene: map,
   lod,
@@ -99,13 +103,19 @@ const explorer = mount(document.createElement('div'), {
   },
 });
 explorer.setScene(null);
-explorer.setScene(map, { lod });
+explorer.setWorldPack(layoutWorldPack);
+explorer.setScene(map, pyramidOptions);
+// @ts-expect-error Replacing with a pyramid map requires an explicit lod budget.
+explorer.setScene(map);
 const target = explorer.interaction.getTarget('peak');
 if (target?.storage === 'pyramid' && target.kind !== 'container') {
   const row: number = target.address.row;
-  void [row, target.fragmentId, target.version.access];
+  const addressSource: 'object' | 'peak' = target.address.source;
+  void [row, addressSource, target.fragmentId, target.version.access];
   // @ts-expect-error A pyramid address does not borrow a chunk from a snapshot.
   void target.address.chunk;
+  // @ts-expect-error A pyramid address uses source ('object' | 'peak'), not table kind.
+  void target.address.kind;
 }
 // @ts-expect-error Opening a map requires an explicit budget.
 mount(document.createElement('div'), { scene: map });

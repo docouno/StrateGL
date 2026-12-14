@@ -89,7 +89,7 @@ interface PreparedGraph {
   edges: Edge[];
 }
 
-export function prepareGraph(graph: LayoutGraph): PreparedGraph {
+export function prepareGraph(graph: LayoutGraph, keepEdges = true): PreparedGraph {
   const groups = new Map<string, Group>();
   const owners = new Map<string, Map<string, Port>>();
   // Entities without explicit ports can share an empty index.
@@ -184,7 +184,9 @@ export function prepareGraph(graph: LayoutGraph): PreparedGraph {
       a.neighbors.push({ to: b.localIndex, weight: weight ?? 1 });
       b.neighbors.push({ to: a.localIndex, weight: weight ?? 1 });
     }
-    edges.push(edge);
+    if (keepEdges) {
+      edges.push(edge);
+    }
   });
   return { order, objects, containers, nodes, landmarks, edges };
 }

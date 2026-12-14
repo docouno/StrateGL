@@ -74,8 +74,9 @@ async function record(browser, memory) {
 // Keep the interval and the phase boundaries on the same Node clock. A slow
 // renderer can delay a reply. Never queue more probes behind that reply or
 // attribute it to a later phase.
-async function measureMemory(page, client, trace, phase, action) {
+async function measureMemory(page, client, trace, provider, phase, action) {
   const samples = [];
+  let providerHighWaterRssKiB = 0;
   const startMs = performance.now();
   await page.evaluate((name) => {
     window.glStorage(true);
@@ -83,9 +84,17 @@ async function measureMemory(page, client, trace, phase, action) {
   }, phase);
   async function sample() {
     const requestedMs = performance.now();
-    const clientBytes = await client.send('Runtime.getHeapUsage');
-    const providerBytes = process.memoryUsage();
-    samples.push({ requestedMs, atMs: performance.now(), clientBytes, providerBytes });
+    const [clientBytes, providerSample] = await Promise.all([
+      client.send('Runtime.getHeapUsage'),
+      provider.sampleMemory(),
+    ]);
+    providerHighWaterRssKiB = Math.max(providerHighWaterRssKiB, providerSample.highWaterRssKiB);
+    samples.push({
+      requestedMs,
+      atMs: performance.now(),
+      clientBytes,
+      providerBytes: providerSample.memoryUsage,
+    });
   }
   await sample();
   let pending;
@@ -113,7 +122,6 @@ async function measureMemory(page, client, trace, phase, action) {
   }
   await sample();
   const endMs = performance.now();
-  const providerHighWaterRssKiB = process.resourceUsage().maxRSS;
   assert.ok((await trace.dump()).success);
   const gl = await page.evaluate((name) => {
     performance.mark('memory:' + name + ':end');
@@ -251,7 +259,7 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
   });
   const result = { mode, memory, phases: {} };
   const faults = [];
-  provider.requests.length = 0;
+  await provider.resetRequests();
   const captures = new Map();
   let trace;
   try {
@@ -280,10 +288,12 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
       if (!memory) {
         return action();
       }
-      return measureMemory(page, client, trace, name, action).then(({ value, storage }) => {
-        result.storage.phases[name] = storage;
-        return value;
-      });
+      return measureMemory(page, client, trace, provider, name, action).then(
+        ({ value, storage }) => {
+          result.storage.phases[name] = storage;
+          return value;
+        },
+      );
     }
     for (const phase of ['initial', 'replacement']) {
       const proof = await run(phase, () =>
@@ -318,15 +328,16 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
     const events = await trace.stop();
     trace = null;
     await writeFile(path + '.json.gz', gzipSync(JSON.stringify({ traceEvents: events })));
-    result.requests = [...provider.requests];
+    result.requests = await provider.getRequests();
     // Offline reference only. Reopen a private copy of the root after the browser
     // has finished and all process and transfer measurements are complete.
     const { openPyramidPart } = await import('strategl/layout');
     const expected = [];
     for (const [phase, proof] of Object.entries(result.phases)) {
-      const { root, start } = host[phase];
+      const { root, index } = host[phase];
+      const descriptorBytes = provider.io[phase].descriptorBytes;
       expected.push(
-        { path: '/' + phase + '/ref', bytes: start.byteLength - root.byteLength },
+        { path: '/' + phase + '/ref', bytes: descriptorBytes },
         { path: '/' + phase + '/' + root.partId, bytes: root.byteLength },
       );
       const marks = Object.fromEntries(
@@ -337,21 +348,22 @@ export async function trial(browser, provider, host, hardware, mode, memory, pat
       proof.marksUs = marks;
       proof.transferMs = (marks.received - marks.request) / 1000;
       proof.presentation = presentation(events, phase, proof.frameId);
-      const packet = provider.copyRoot(phase);
+      const packet = await provider.copyRoot(phase);
       const part = openPyramidPart(packet, { kind: 'root', ref: root }, limits);
       if (memory) {
         const storage = result.storage.phases[phase];
         storage.records = clientRecords(part, proof.stats.chunkUploads);
-        assert.equal(
-          storage.records.index.levels + storage.records.index.nodes + storage.records.index.leaves,
-          host[phase].sections.index.recordCount,
-        );
+        assert.deepEqual(storage.records.index, {
+          levels: index.levelCount,
+          nodes: index.nodeCount,
+          leaves: index.leafCount,
+        });
         storage.payloadBytes = {
           providerOriginals: provider.originals,
-          transferred: start.byteLength,
-          descriptor: start.byteLength - root.byteLength,
+          transferred: descriptorBytes + root.byteLength,
+          descriptor: descriptorBytes,
           packet: root.byteLength,
-          sharedIndex: host[phase].sections.index.byteLength,
+          sharedIndex: index.byteLength,
         };
       } else {
         await checkScreenshot(page, captures.get(phase), proof, part);

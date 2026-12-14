@@ -1,7 +1,7 @@
 import { check } from '../guards.js';
 import type { Box } from './graph.js';
 import type { Bounds, PackedFragment } from './snapshot.js';
-import { buildFarGrid, editFarGrid } from './summary-far.js';
+import { buildFarGrid, buildFarGridStatic, editFarGrid } from './summary-far.js';
 import { MAX_ROWS } from './summary-partition.js';
 import type { SummaryPeak } from './summary.js';
 
@@ -279,9 +279,158 @@ function measureCell(
   };
 }
 
+interface StaticCellDraft extends Box {
+  occupiedArea: number;
+  group: SummaryItem[];
+}
+
+function coverageItems(
+  fragment: PackedFragment,
+  group: readonly SummaryItem[],
+): Float64Array<ArrayBuffer> {
+  const runs: number[] = [];
+  for (let i = 0; i < group.length;) {
+    const { u, v, spanU, spanV } = group[i]!;
+    let count = 1;
+    let step = 0;
+    while (i + count < group.length) {
+      const next = group[i + count]!;
+      if (next.v !== v || next.spanU !== spanU || next.spanV !== spanV) {
+        break;
+      }
+      if (count === 1) {
+        step = next.u - u;
+      } else if (next.u - u !== count * step) {
+        break;
+      }
+      count++;
+    }
+    runs.push(u - fragment.u, v - fragment.v, spanU, spanV, step, count);
+    i += count;
+  }
+  return new Float64Array(runs);
+}
+
+function supportItems(fragment: PackedFragment, draft: StaticCellDraft): Support {
+  const { u, v, spanU, spanV, group, occupiedArea } = draft;
+  let minU = fragment.u + u;
+  let minV = fragment.v + v;
+  let maxU = minU + spanU;
+  let maxV = minV + spanV;
+  let maxHeightZ = 0;
+  for (const item of group) {
+    minU = Math.min(minU, item.u);
+    minV = Math.min(minV, item.v);
+    maxU = Math.max(maxU, item.u + item.spanU);
+    maxV = Math.max(maxV, item.v + item.spanV);
+    maxHeightZ = Math.max(maxHeightZ, item.heightEnvelope);
+  }
+  return {
+    u,
+    v,
+    spanU,
+    spanV,
+    occupiedArea,
+    density: occupiedArea / (spanU * spanV),
+    bounds: { minU, minV, minZ: 0, maxU, maxV, maxHeightZ },
+    runs: coverageItems(fragment, group),
+  };
+}
+
+function measureCellItems(
+  geometry: Support,
+  group: readonly SummaryItem[],
+  peak: SummaryItem | null,
+): SummaryCell {
+  let heightSum = 0;
+  let maxHeight = 0;
+  let blockSum = 0;
+  let peakOffset = -1;
+  for (let i = 0; i < group.length; i++) {
+    const item = group[i]!;
+    heightSum += item.height;
+    maxHeight = Math.max(maxHeight, item.height);
+    if (item.id === peak?.id) {
+      peakOffset = i;
+    } else {
+      blockSum += item.height;
+    }
+  }
+  const count = group.length;
+  const blockCount = peakOffset < 0 ? count : count - 1;
+  return {
+    ...geometry,
+    far: false,
+    maxHeight,
+    count,
+    heightSum,
+    blockCount,
+    peakOffset,
+    meanHeight: count ? heightSum / count : 0,
+    blockHeight: blockCount ? blockSum / blockCount : 0,
+  };
+}
+
+function buildNearGridStatic(
+  fragment: PackedFragment,
+  items: readonly SummaryItem[],
+  start: number,
+  end: number,
+  peak: SummaryItem | null,
+): SummaryCell[] {
+  const drafts = new Map<number, StaticCellDraft>();
+  const columns = Math.ceil(fragment.spanU / NEAR_GRID_STEP);
+  function cell(x: number, y: number): StaticCellDraft {
+    const key = y * columns + x;
+    let entry = drafts.get(key);
+    if (!entry) {
+      const u = x * NEAR_GRID_STEP;
+      const v = y * NEAR_GRID_STEP;
+      entry = {
+        u,
+        v,
+        spanU: Math.min(NEAR_GRID_STEP, fragment.spanU - u),
+        spanV: Math.min(NEAR_GRID_STEP, fragment.spanV - v),
+        occupiedArea: 0,
+        group: [],
+      };
+      drafts.set(key, entry);
+    }
+    return entry;
+  }
+  for (let i = start; i < end; i++) {
+    const item = items[i]!;
+    const { u, v, spanU, spanV } = item;
+    const du = u - fragment.u;
+    const dv = v - fragment.v;
+    const endU = du + spanU;
+    const endV = dv + spanV;
+    for (let y = Math.floor(dv / NEAR_GRID_STEP); y * NEAR_GRID_STEP < endV; y++) {
+      for (let x = Math.floor(du / NEAR_GRID_STEP); x * NEAR_GRID_STEP < endU; x++) {
+        const part = cell(x, y);
+        const w = Math.min(endU, part.u + part.spanU) - Math.max(du, part.u);
+        const h = Math.min(endV, part.v + part.spanV) - Math.max(dv, part.v);
+        part.occupiedArea += w * h;
+      }
+    }
+    cell(
+      Math.floor((du + spanU / 2) / NEAR_GRID_STEP),
+      Math.floor((dv + spanV / 2) / NEAR_GRID_STEP),
+    ).group.push(item);
+  }
+  const cells: SummaryCell[] = [];
+  for (const draft of [...drafts.values()].sort((a, b) => a.v - b.v || a.u - b.u)) {
+    draft.group.sort((a, b) => a.v - b.v || a.u - b.u);
+    cells.push(measureCellItems(supportItems(fragment, draft), draft.group, peak));
+  }
+  return cells;
+}
+
 function buildNearGrid(
   fragment: PackedFragment,
-  members: Iterable<GridMember>,
+  members: readonly GridMember[],
+  start: number,
+  end: number,
   peak: SummaryItem | null,
   shared?: Map<GridMember, SharedCell>,
 ): { groups: GridMember[][]; cells: SummaryCell[] } {
@@ -305,7 +454,8 @@ function buildNearGrid(
     }
     return entry;
   }
-  for (const member of members) {
+  for (let i = start; i < end; i++) {
+    const member = members[i]!;
     const { u, v, spanU, spanV } = member.peak;
     const du = u - fragment.u;
     const dv = v - fragment.v;
@@ -359,38 +509,35 @@ function buildNearGrid(
 export function buildStaticGrid(
   fragment: PackedFragment,
   bounds: Bounds,
-  members: Iterable<SummaryItem>,
+  items: readonly SummaryItem[],
+  start: number,
+  end: number,
   peak: SummaryItem | null,
   exact: boolean,
-  count: number,
 ): SummaryCell[] {
   if (!peak) {
     return [];
   }
-  function* rows() {
-    let order = 0;
-    for (const item of members) {
-      yield { peak: item, order: order++ };
-    }
-  }
-  const grid = gridFor(fragment, bounds, count, exact);
+  const grid = gridFor(fragment, bounds, end - start, exact);
   return grid.far
-    ? buildFarGrid(fragment, grid, rows(), peak, false).cells
-    : buildNearGrid(fragment, rows(), peak).cells;
+    ? buildFarGridStatic(fragment, grid, items, start, end, peak)
+    : buildNearGridStatic(fragment, items, start, end, peak);
 }
 
 export function buildGrid(
   fragment: PackedFragment,
   bounds: Bounds,
   members: readonly GridMember[],
+  start: number,
+  end: number,
   peak: SummaryPeak | null,
   exact: boolean,
   shared: Map<GridMember, SharedCell>,
 ): ReturnType<typeof buildNearGrid> | ReturnType<typeof buildFarGrid> {
-  const grid = gridFor(fragment, bounds, members.length, exact);
+  const grid = gridFor(fragment, bounds, end - start, exact);
   return grid.far && peak
-    ? buildFarGrid(fragment, grid, members, peak, true)
-    : buildNearGrid(fragment, members, peak, shared);
+    ? buildFarGrid(fragment, grid, members, start, end, peak)
+    : buildNearGrid(fragment, members, start, end, peak, shared);
 }
 
 export function editGrid(

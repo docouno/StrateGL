@@ -1,5 +1,4 @@
 import type { Point } from '../layout/model.js';
-import { SLOT_PITCH } from '../layout/shelves.js';
 import type { Bounds } from '../layout/snapshot.js';
 import {
   RUN_STRIDE,
@@ -7,7 +6,7 @@ import {
   type SummaryChange,
   type SummaryRegion,
 } from '../layout/summary.js';
-import { SUMMARY_TILE_SIZE } from '../layout/summary-partition.js';
+import { SLOT_PITCH, SUMMARY_TILE_SIZE } from '../layout/summary-partition.js';
 import { FAR_GRID_SIDE } from '../layout/summary-grid.js';
 import type { RenderChunk, VolumeTemplate } from '../render/backend.js';
 import { MAX_VOLUME_EXTENT } from '../render/limits.js';

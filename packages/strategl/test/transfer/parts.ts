@@ -59,7 +59,7 @@ export function probe(part: PyramidPart): string[] {
             : hit.kind === 'node' &&
               hit.containerId === owner &&
               hit.address.partId === partId &&
-              hit.address.kind === 'nodes' &&
+              hit.address.source === (part.childCount ? 'peak' : 'object') &&
               samePyramidVersion(hit.address.version, version) &&
               (part.childCount
                 ? part.children[hit.address.row]?.summary.peak?.id

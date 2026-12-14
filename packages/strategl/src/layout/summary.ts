@@ -59,6 +59,8 @@ export interface SummaryRegion extends SummaryShape {
   readonly children: readonly number[];
   /** Source ranks in terminal parts, ordered by v, u and ID. */
   readonly rows: readonly number[];
+  /** True on frontier regions whose children/objects are not loaded in memory. */
+  readonly unloaded?: boolean;
 }
 
 export interface SummaryChange {
@@ -81,6 +83,8 @@ export interface SummaryTree {
   readonly regionByFragment: Int32Array;
   /** Terminal part for each source rank, nodes first. */
   readonly regionByRank: Int32Array;
+  /** True when terminals only supply Coarse pages (no Full detail pages). */
+  readonly coarseOnly?: boolean;
 }
 
 export interface SummaryModel extends SummaryTree {
@@ -269,7 +273,9 @@ export function buildSummaries(
         : buildGrid(
             fragment,
             bounds,
-            members.slice(offsets[i], offsets[end]),
+            members,
+            offsets[i]!,
+            offsets[end]!,
             peak,
             part.exact,
             shared,
@@ -277,7 +283,15 @@ export function buildSummaries(
     grids[i] = grid;
     const area = (bounds.maxU - bounds.minU) * (bounds.maxV - bounds.minV);
     regions[i] = {
-      ...part,
+      kind: part.kind,
+      fragmentIndex: part.fragmentIndex,
+      children: part.children,
+      rows: part.rows,
+      level: part.level,
+      tileU: part.tileU,
+      tileV: part.tileV,
+      extent: part.extent,
+      parent: part.parent,
       bounds: part.cullingBounds ?? bounds,
       id: fragment.logicalContainerId,
       fragment,

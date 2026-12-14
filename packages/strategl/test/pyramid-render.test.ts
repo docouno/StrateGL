@@ -9,6 +9,7 @@ import {
 } from '../src/layout.js';
 import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
+import { createSelector } from '../src/runtime/selector.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -244,3 +245,135 @@ it.each(['plan', 'isometric'] as const)(
     }
   },
 );
+
+it('anchors wide terminal objects individually when the terminal spans more than MAX_VOLUME_EXTENT', () => {
+  const graph: LayoutGraph = {
+    containers: [{ id: 'R', parentId: null }],
+    nodes: [
+      { id: 'left', containerId: 'R', footprint: [2 ** 32 - 1, 1] },
+      { id: 'right', containerId: 'R', footprint: [1, 1] },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const remote = prepare(graph, { ...layout, gap: 100, minFreeSlots: 0 });
+  expect(remote.binding.lod.detail[0]!.length).toBe(2);
+  const { minU, minV } = remote.binding.bounds;
+  const camera = createViewportCamera({
+    mode: 'plan',
+    widthCss: 640,
+    heightCss: 480,
+    centerU: minU + 10,
+    centerV: minV + 1,
+    zoom: 16,
+  });
+  const drawn = remote.replay(camera, 2)();
+  expect(drawn.choice.level[0]).toBe(COARSE);
+  expect(drawn.count).toBeGreaterThan(0);
+});
+
+it('keeps the root open when zooming inside unloaded direct or group children with peak offscreen', () => {
+  for (const graph of [flat(300), broad(9)]) {
+    const remote = prepare(graph);
+    const regions = remote.binding.snapshot.model.regions;
+    const child = regions.find(
+      (r, i) => i > 0 && r.unloaded && r.cells.some((c) => !c.far && c.blockCount > 0),
+    )!;
+    expect(child).toBeDefined();
+    const cell = child.cells.find((c) => !c.far && c.blockCount > 0)!;
+    // Find the first non-peak object footprint inside this near cell.
+    let targetU = 0;
+    let targetV = 0;
+    let found = false;
+    let ordinal = 0;
+    for (let i = 0; i < cell.runs.length && !found; i += 6) {
+      for (let j = 0; j < cell.runs[i + 5]!; j++, ordinal++) {
+        if (ordinal !== cell.peakOffset) {
+          targetU =
+            child.fragment.u + cell.runs[i]! + j * cell.runs[i + 4]! + cell.runs[i + 2]! / 2;
+          targetV = child.fragment.v + cell.runs[i + 1]! + cell.runs[i + 3]! / 2;
+          found = true;
+          break;
+        }
+      }
+    }
+    expect(found).toBe(true);
+    for (const mode of ['plan', 'isometric'] as const) {
+      const camera = createViewportCamera({
+        mode,
+        widthCss: 24,
+        heightCss: 24,
+        centerU: targetU,
+        centerV: targetV,
+        zoom: 16,
+      });
+      const drawn = remote.replay(camera, 2)();
+      expect(drawn.choice.level[0]).toBe(OPEN);
+    }
+  }
+});
+
+it('reports retry-sufficient requiredInstances on already-open above-ground budget failure and null in hysteresis', () => {
+  const heights = [28, ...Array<number>(48).fill(23), 29];
+  const graph: LayoutGraph = {
+    containers: [{ id: 'R', parentId: null }],
+    nodes: heights.map((heightEnvelope, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      heightEnvelope,
+      attributes: { metric: 0 },
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const remote = prepare(graph, { origin: { u: 0, v: 0 }, minFreeSlots: 0, reserveRatio: 0 });
+  const n0 = remote.binding.snapshot.objects.find((o) => o.id === 'n0')!;
+  const center = n0.u + 0.2 - Math.sqrt(1.5) * n0.height;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 640,
+    heightCss: 420,
+    centerU: center,
+    centerV: center,
+    zoom: 8192,
+  });
+  const selector = createSelector(remote.index, remote.binding.snapshot.model);
+  const prices = {
+    cost: (_region: number, level: number) => (level === COARSE ? 50 : 2),
+  };
+  const noFocus = { id: null, revision: 0 };
+  const rootFocus = { id: 'R', revision: 1 };
+  // Open cleanly on generous budget so previous.openOrder[0] === 1.
+  const opened = selector.select(camera, 1000, noFocus, prices);
+  expect(opened.level[0]).toBe(COARSE);
+  expect(opened.openOrder[0]).toBeGreaterThan(0);
+
+  // Refusal on a fresh selector, on an already-open selector, and with root focus
+  // must all report 52 (50 + 2% reserve), never 50.
+  const freshRefusal = selector.select(camera, 49, noFocus, prices);
+  const retainedRefusal = selector.select(camera, 49, noFocus, prices, opened);
+  const focusedRefusal = selector.select(camera, 49, rootFocus, prices, opened);
+  expect(freshRefusal.requiredInstances).toBe(52);
+  expect(retainedRefusal.requiredInstances).toBe(52);
+  expect(focusedRefusal.requiredInstances).toBe(52);
+
+  // Fresh retry at 52 succeeds; 51 fails with requiredInstances === 52.
+  expect(selector.select(camera, 52, noFocus, prices).level[0]).toBe(COARSE);
+  expect(selector.select(camera, 51, noFocus, prices).requiredInstances).toBe(52);
+
+  // In the [5.1, 6) hysteresis band, an already-open refusal must report null because
+  // a fresh retry at this zoom cannot reopen the root without refitting.
+  const hystCamera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 1,
+    heightCss: 1,
+    centerU: center,
+    centerV: center,
+    zoom: 5.5 / Math.sqrt(1.25),
+  });
+  expect(hystCamera.cellPitchCss(2)).toBeGreaterThan(5.1);
+  expect(hystCamera.cellPitchCss(2)).toBeLessThan(6);
+  const hystRefusal = selector.select(hystCamera, 49, noFocus, prices, opened);
+  expect(hystRefusal.active).toEqual([]);
+  expect(hystRefusal.requiredInstances).toBeNull();
+});

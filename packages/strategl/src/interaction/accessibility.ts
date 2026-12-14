@@ -6,8 +6,8 @@ import {
   acceptsKeyboardInput,
   awaitingFocus,
   subscribeAccessibility,
+  type BaseController,
   type InteractionController,
-  type ActiveController,
   type InteractionTarget,
 } from './controller.js';
 import {
@@ -124,12 +124,28 @@ function estimateFallbackScanWork(
 }
 
 type RuntimeAccessibilityOptions = Omit<AccessibilityOptions, 'controller'> & {
-  readonly controller: ActiveController;
+  readonly controller: BaseController;
 };
 
-function validateOptions(options: RuntimeAccessibilityOptions): void {
+export function validateAccessibilityOptions(
+  options: Omit<AccessibilityOptions, 'controller' | 'camera'>,
+): void {
   check(isPlainObject(options), 'Expected accessibility options');
-  const { controller, camera, label, describeTarget, formatAnnouncement } = options;
+  const { label, describeTarget, formatAnnouncement } = options;
+  check(
+    label === undefined || (typeof label === 'string' && label.trim().length > 0),
+    'Expected a nonempty accessibility label',
+  );
+  check(
+    (describeTarget === undefined || typeof describeTarget === 'function') &&
+      (formatAnnouncement === undefined || typeof formatAnnouncement === 'function'),
+    'Expected accessibility callbacks to be functions',
+  );
+}
+
+function validateOptions(options: RuntimeAccessibilityOptions): void {
+  validateAccessibilityOptions(options);
+  const { controller, camera } = options;
   check(
     Boolean(controller) &&
       typeof controller.getTarget === 'function' &&
@@ -145,15 +161,6 @@ function validateOptions(options: RuntimeAccessibilityOptions): void {
       Number.isFinite(camera.centerU) &&
       Number.isFinite(camera.centerV),
     'Expected a valid focus camera',
-  );
-  check(
-    label === undefined || (typeof label === 'string' && label.trim().length > 0),
-    'Expected a nonempty accessibility label',
-  );
-  check(
-    (describeTarget === undefined || typeof describeTarget === 'function') &&
-      (formatAnnouncement === undefined || typeof formatAnnouncement === 'function'),
-    'Expected accessibility callbacks to be functions',
   );
 }
 

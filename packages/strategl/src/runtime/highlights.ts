@@ -258,7 +258,11 @@ export function createHighlights(
     if (target.storage === 'snapshot') {
       return target.address;
     }
-    return { chunk: pyramid!.ranks.get(target.id)!, kind: target.address.kind, row: 0 };
+    return {
+      chunk: pyramid!.ranks.get(target.id)!,
+      kind: target.kind === 'node' ? 'nodes' : 'landmarks',
+      row: 0,
+    };
   }
 
   function placement(target: HighlightObject) {

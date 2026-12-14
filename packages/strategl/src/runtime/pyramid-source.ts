@@ -28,7 +28,7 @@ interface Receiver {
 interface RootRequest {
   readonly ref: PyramidRef;
   readonly limits: PyramidLimits;
-  readonly read: PyramidSource['loadChildren'];
+  readonly read: PyramidSource['loadPart'];
 }
 
 /** Take a value snapshot before notifying the outgoing or incoming host. */
@@ -36,9 +36,9 @@ export function captureSource(input: PyramidScene): RootRequest {
   const limits = snapshotPyramidLimits(input.limits);
   const source = input.source;
   const ref = snapshotPyramidRef(source.root, limits, true);
-  const read: unknown = Reflect.get(source, 'loadChildren');
+  const read: unknown = Reflect.get(source, 'loadPart');
   check(typeof read === 'function', 'Missing pyramid supplier');
-  return { limits, ref, read: (read as PyramidSource['loadChildren']).bind(source) };
+  return { limits, ref, read: (read as PyramidSource['loadPart']).bind(source) };
 }
 
 /** One operation per installation, even on an A → B → A switch. Detach

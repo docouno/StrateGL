@@ -68,6 +68,7 @@ export {
   type EngineOptions,
   type EngineStats,
   type PyramidScene,
+  type PyramidSceneOptions,
   type PyramidState,
   type ReducedMotion,
   type SceneOptions,

@@ -8,10 +8,11 @@ import {
 } from '../src/layout.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
+import { compileHeightResolver, defaultPrismsHeightResolver } from '../src/world/heights.js';
 import { Prisms } from '../src/world/prisms.js';
 import { pick } from '../src/interaction/pick.js';
 import { buildSummaries, RUN_STRIDE, type SummaryRegion } from '../src/layout/summary.js';
-import { broad } from './summary-fixture.js';
+import { broad, summaryGraph } from './summary-fixture.js';
 
 const root = { id: 'R', parentId: null };
 const limits = { maxRecords: 32_768, maxBytes: 2_097_152 };
@@ -108,11 +109,13 @@ it.each([8, 9, 1484])(
       store.set(ref.partId, structuredClone(buffer, { transfer: [buffer] }));
     });
     const part = openPyramidPart(store.get(ref.partId)!, { kind: 'root', ref }, limits);
-    expect(part.summary.cells).toEqual(top.cells);
+    expect(part.summary.cells).toEqual(top.cells.map((c) => ({ ...c, runs: [...c.runs] })));
     expect(part.children.map((entry) => entry.ref.partId)).toEqual(top.children);
     for (const entry of part.children) {
       const child = openPyramidPart(store.get(entry.ref.partId)!, { kind: 'child', entry }, limits);
-      expect(child.summary.cells).toEqual(regions[entry.ref.partId]!.cells);
+      expect(child.summary.cells).toEqual(
+        regions[entry.ref.partId]!.cells.map((c) => ({ ...c, runs: [...c.runs] })),
+      );
     }
     const world = compileWorldPack(Prisms);
     for (const mode of ['plan', 'isometric'] as const) {
@@ -352,4 +355,141 @@ it('measures every shelf with the same validated options', () => {
     spanV: result.summary.fragment.spanV,
   });
   expect(reads.size).toBe(6);
+});
+
+it('builds and opens a container chain of depth 2000 iteratively without overflowing the stack', () => {
+  const depth = 2000;
+  const graph = {
+    containers: Array.from({ length: depth }, (_, i) => ({
+      id: 'c' + i,
+      parentId: i ? 'c' + (i - 1) : null,
+    })),
+    nodes: [{ id: 'leaf', containerId: 'c' + (depth - 1) }],
+    landmarks: [],
+    edges: [],
+  };
+  const packets = new Map<number, ArrayBuffer>();
+  const ref = buildLayoutPyramid(graph, { limits, version }, (r, bytes) => {
+    packets.set(r.partId, bytes);
+  });
+  expect(packets.size).toBe(depth);
+  const top = openPyramidPart(packets.get(ref.partId)!, { kind: 'root', ref }, limits);
+  expect(top.summary.count).toBe(1);
+  expect(top.summary.peak?.id).toBe('leaf');
+  expect(top.children).toHaveLength(1);
+});
+
+it('matches lightweight height resolution identically to compileWorldPack across nodes and landmarks', () => {
+  const customPack = {
+    ...Prisms,
+    id: 'height-parity',
+    assemblies: Prisms.assemblies.map((assembly) => ({
+      ...assembly,
+      variants: assembly.variants.map((variant) => ({
+        ...variant,
+        channels: [...(variant.channels ?? []), { attribute: 'scale', channel: 'height' as const }],
+      })),
+    })),
+  };
+  for (const [pack, resolver] of [
+    [Prisms, defaultPrismsHeightResolver()],
+    [customPack, compileHeightResolver(customPack)],
+  ] as const) {
+    const compiled = compileWorldPack(pack);
+    const samples = [
+      {
+        source: { type: 'node' as const, footprint: [1, 1] as const, heightEnvelope: 1 },
+        attributes: {},
+      },
+      {
+        source: { type: 'node' as const, footprint: [2, 3] as const, heightEnvelope: 4 },
+        attributes: { metric: 0.9, scale: 0.5 },
+      },
+      {
+        source: { type: 'node' as const, footprint: [1, 1] as const, heightEnvelope: 0 },
+        attributes: { metric: 1 },
+      },
+      {
+        source: {
+          type: 'landmark' as const,
+          kind: 'hub',
+          footprint: [3, 2] as const,
+          heightEnvelope: 5,
+        },
+        attributes: { scale: 0.75 },
+      },
+      {
+        source: {
+          type: 'landmark' as const,
+          kind: 'unknown-fallback',
+          footprint: [2, 2] as const,
+          heightEnvelope: 3.5,
+        },
+        attributes: {},
+      },
+    ];
+    for (const sample of samples) {
+      const { silhouette } = compiled.resolve({
+        ...sample,
+        detail: 'coarse',
+        view: { mode: 'isometric' },
+      });
+      const expected =
+        silhouette.type === 'rectangle'
+          ? 0
+          : silhouette.boxes.reduce((top, b) => Math.max(top, b.max[2]), -Infinity);
+      expect(
+        resolver.height(
+          sample.source.type === 'landmark' ? sample.source.kind : undefined,
+          sample.source.heightEnvelope,
+          sample.attributes,
+        ),
+      ).toBe(expected);
+    }
+  }
+});
+
+it('elects n12 over n9 on tied root peak heights identically between local summaries and pyramid', () => {
+  const base = summaryGraph();
+  const tied = {
+    ...base,
+    nodes: base.nodes.map((node) =>
+      node.id === 'n0' ? { ...node, attributes: { metric: 0 } } : node,
+    ),
+  };
+  let rootBytes!: ArrayBuffer;
+  const ref = buildLayoutPyramid(tied, { limits, version }, (_, bytes) => {
+    rootBytes = bytes;
+  });
+  const part = openPyramidPart(rootBytes, { kind: 'root', ref }, limits);
+  const world = compileWorldPack(Prisms);
+  const snapshot = packScene(layoutGraph(tied).scene);
+  const local = buildSummaries(snapshot, ({ chunk, kind, row }) => {
+    const cols = snapshot.chunks[chunk]![kind];
+    const entity = snapshot[kind][cols.entityIndex[row]!]!;
+    const { silhouette } = world.resolve({
+      source:
+        kind === 'nodes'
+          ? {
+              type: 'node',
+              footprint: [cols.spanU[row]!, cols.spanV[row]!],
+              heightEnvelope: cols.heightEnvelope[row]!,
+            }
+          : {
+              type: 'landmark',
+              kind: (entity as { kind: string }).kind,
+              footprint: [cols.spanU[row]!, cols.spanV[row]!],
+              heightEnvelope: cols.heightEnvelope[row]!,
+            },
+      attributes: entity.attributes,
+      detail: 'coarse',
+      view: { mode: 'isometric' },
+    });
+    return silhouette.type === 'rectangle'
+      ? 0
+      : silhouette.boxes.reduce((t, b) => Math.max(t, b.max[2]), -Infinity);
+  });
+  expect(part.summary.peak?.id).toBe('n12');
+  expect(local.regions[0]!.peak?.id).toBe('n12');
+  expect(part.children.map((c) => c.summary.peak?.id)).toEqual(['n12', 'n9']);
 });

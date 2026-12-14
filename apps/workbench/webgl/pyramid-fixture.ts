@@ -63,7 +63,7 @@ export async function pyramidPage(page: Page, options: Settings = {}) {
           limits,
           source: {
             root,
-            loadChildren(ref, signal) {
+            loadPart(ref, signal) {
               calls.push({ ref, signal });
               if (
                 !(signal instanceof AbortSignal) ||

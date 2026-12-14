@@ -54,7 +54,7 @@ for (const [mode, raised] of [
         let reads = 0;
         const source: PyramidSource = {
           root,
-          loadChildren(ref) {
+          loadPart(ref) {
             if (++reads !== 1 || ref.partId !== root.partId) {
               throw new Error('Only one root read is available');
             }

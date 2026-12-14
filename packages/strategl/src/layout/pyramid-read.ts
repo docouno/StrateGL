@@ -2,15 +2,10 @@ import { check } from '../guards.js';
 import { checkAttribute } from './attributes.js';
 import type { Attributes, LayoutLeaf, Point, PortalLink, Port, Scalar } from './model.js';
 import { overviewViews, validateOverviewIndex } from './overview-index.js';
-import type { PyramidLimits, PyramidObject, PyramidRef, PyramidSummary } from './pyramid.js';
+import type { PyramidObject, PyramidRef } from './pyramid.js';
 import {
   align,
-  checkBudget,
-  countedTables,
-  sizeFields,
-  type PartSize,
-  type StoredPart,
-  type StoredEntry,
+  checkPyramidRef,
   DATA_START,
   DIRECTORY_ROW,
   FORMAT,
@@ -24,6 +19,9 @@ import {
   sides,
   tableBytes,
   tables,
+  type InternalPyramidEntry,
+  type InternalPyramidPart,
+  type InternalPyramidSummary,
   type Table,
 } from './pyramid-format.js';
 import { F64_LO_WORD } from './round-bounds.js';
@@ -62,7 +60,6 @@ class Reader {
   constructor(
     buffer: ArrayBuffer,
     readonly ref: PyramidRef,
-    readonly limits: PyramidLimits,
   ) {
     this.data = new DataView(buffer);
     check(F64_LO_WORD === 0, 'Pyramid indexes require little-endian arrays');
@@ -141,7 +138,6 @@ class Reader {
         records === this.ref.recordCount &&
         entries.count > 0 &&
         entries.count <= 10 &&
-        this.ranges.sizes.count === entries.count - 1 &&
         summaries.count === entries.count &&
         fragments.count === entries.count &&
         this.u(48) <= 256 &&
@@ -383,7 +379,7 @@ class Reader {
     });
   }
 
-  summary(): PyramidSummary {
+  summary(): InternalPyramidSummary {
     const at = this.take('summaries');
     const kind = kinds[this.u(at)];
     const count = this.u(at + 20);
@@ -395,7 +391,7 @@ class Reader {
       this.reserved(p + 12);
       parentOrigin = this.point(p + 16);
       const length = this.u(p + 8);
-      check(length <= 4, 'Invalid pyramid portal');
+      check(length >= 1, 'Invalid pyramid portal');
       const points: Point[] = [];
       for (let i = 0; i < length; i++) {
         points.push(this.point(this.take('points')));
@@ -434,27 +430,7 @@ class Reader {
     });
   }
 
-  size(self: boolean): PartSize {
-    const size = {} as PartSize;
-    if (self) {
-      for (const table of countedTables) {
-        size[table] = this.ranges[table].count;
-      }
-      size.stringBytes = this.ranges.strings.byteLength;
-      size.runs = this.ranges.runs.byteLength / sections.runs;
-      size.copies = this.ranges.runs.count - size.runs;
-      size.indexLeaves = this.u(52);
-    } else {
-      let at = this.take('sizes');
-      for (const field of sizeFields) {
-        size[field] = this.u(at);
-        at += 4;
-      }
-    }
-    return freeze(size);
-  }
-
-  entry(self: boolean): StoredEntry {
+  entry(self: boolean): InternalPyramidEntry {
     const at = this.take('entries');
     const ref = freeze({
       version: this.ref.version,
@@ -462,7 +438,10 @@ class Reader {
       byteLength: this.u(at + 4),
       recordCount: this.u(at + 8),
     });
-    checkBudget(ref, this.limits, false);
+    if (!self) {
+      // Child byte/record limits are enforced when opening that child.
+      checkPyramidRef(ref);
+    }
     const parentPartId = this.flag(at + 16) ? this.u(at + 12) : null;
     if (parentPartId === null) {
       this.reserved(at + 12);
@@ -470,7 +449,6 @@ class Reader {
     return freeze({
       ref,
       parentPartId,
-      size: this.size(self),
       firstTerminal: this.u(at + 20),
       endTerminal: this.u(at + 24),
       childCount: this.u(at + 28),
@@ -479,12 +457,8 @@ class Reader {
   }
 }
 
-export function decodePyramidPart(
-  buffer: ArrayBuffer,
-  ref: PyramidRef,
-  limits: PyramidLimits,
-): StoredPart {
-  const reader = new Reader(buffer, ref, limits);
+export function decodePyramidPart(buffer: ArrayBuffer, ref: PyramidRef): InternalPyramidPart {
+  const reader = new Reader(buffer, ref);
   const worldPackId = reader.id(44);
   const entry = reader.entry(true);
   check(
@@ -493,7 +467,7 @@ export function decodePyramidPart(
       entry.ref.recordCount === ref.recordCount,
     'Pyramid record address mismatch',
   );
-  const children: StoredEntry[] = [];
+  const children: InternalPyramidEntry[] = [];
   const regions = [entry.summary];
   for (let i = 1; i < reader.ranges.entries.count; i++) {
     const child = reader.entry(false);

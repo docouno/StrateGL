@@ -13,7 +13,7 @@ it('captures the exact version, method and limits before notifying the outgoing 
   const control = new AbortController();
   const source: PyramidSource = {
     root: { ...root, version },
-    loadChildren(ref, signal) {
+    loadPart(ref, signal) {
       expect(this).toBe(source);
       expect(signal).toBe(control.signal);
       expect(ref).toEqual(root);
@@ -22,7 +22,7 @@ it('captures the exact version, method and limits before notifying the outgoing 
     },
   };
   const request = captureSource({ limits, source });
-  source.loadChildren = () => Promise.reject(new Error('New operation'));
+  source.loadPart = () => Promise.reject(new Error('New operation'));
   version.data = '2';
   limits.maxBytes = 1;
   await new Promise<void>((resolve, reject) => {
@@ -45,14 +45,14 @@ it('does not consume a late response from a supplier that ignored cancellation',
     bytes = part;
   });
   const control = new AbortController();
-  const loadChildren = vi.fn(() => Promise.resolve(bytes));
+  const loadPart = vi.fn(() => Promise.resolve(bytes));
   const result = { install: vi.fn(), fail: vi.fn() };
-  const request = captureSource({ source: { root, loadChildren }, limits });
+  const request = captureSource({ source: { root, loadPart }, limits });
   requestRoot(request, control.signal, result);
   control.abort();
   requestRoot(request, control.signal, result);
   await Promise.resolve();
-  expect(loadChildren).toHaveBeenCalledTimes(1);
+  expect(loadPart).toHaveBeenCalledTimes(1);
   expect(result.install).not.toHaveBeenCalled();
   expect(result.fail).not.toHaveBeenCalled();
   expect(bytes.byteLength).toBe(root.byteLength);
@@ -65,7 +65,7 @@ it('reads a supplier getter once and keeps its receiver', async () => {
   let reads = 0;
   const source: PyramidSource = {
     root,
-    get loadChildren() {
+    get loadPart() {
       reads++;
       return function (this: PyramidSource) {
         expect(this).toBe(source);

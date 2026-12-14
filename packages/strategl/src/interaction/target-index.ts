@@ -20,9 +20,9 @@ import {
 } from '../layout/validate-snapshot.js';
 import type { WorldPoint } from '../viewport/geometry.js';
 import type {
+  BaseController,
   HighlightRole,
   HighlightTarget,
-  ActiveController,
   InteractionTarget,
 } from './controller.js';
 
@@ -99,16 +99,16 @@ export function isPresented(view: TargetIndex['view'], id: string): boolean {
   return view === undefined || (view !== null && view.visible(id));
 }
 
-const controllerIndices = /* @__PURE__ */ new WeakMap<ActiveController, () => TargetIndex>();
+const controllerIndices = /* @__PURE__ */ new WeakMap<BaseController, () => TargetIndex>();
 
 export function registerControllerIndex(
-  controller: ActiveController,
+  controller: BaseController,
   readIndex: () => TargetIndex,
 ): void {
   controllerIndices.set(controller, readIndex);
 }
 
-export function getControllerTargetIndex(controller: ActiveController): TargetIndex | null {
+export function getControllerTargetIndex(controller: BaseController): TargetIndex | null {
   return controllerIndices.get(controller)?.() ?? null;
 }
 
@@ -517,7 +517,7 @@ export function validateHit(
     check(
       address.partId === expected.partId &&
         samePyramidVersion(address.version, expected.version) &&
-        address.kind === expected.kind &&
+        address.source === expected.source &&
         address.row === expected.row &&
         hit.fragmentId === object.fragmentId &&
         hit.containerId === object.containerId &&
@@ -556,7 +556,58 @@ function highlightFor(
 ): HighlightTarget {
   const roles = ROLES_BY_MASK[mask]!;
   if (index.storage === 'pyramid') {
-    return Object.freeze({ ...pyramidTarget(index, slot, id), roles });
+    const { snapshot } = index;
+    const { version, partId } = snapshot.part.ref;
+    if (isContainerSlot(index, slot)) {
+      const fi = index.primaryFragments[slot]!;
+      return Object.freeze({
+        storage: 'pyramid',
+        version,
+        partId,
+        kind: 'container',
+        id,
+        roles,
+        fragmentIds: Object.freeze([snapshot.fragments[fi]!.fragmentId]),
+        bounds: containerBounds(snapshot, fi),
+      });
+    }
+    const rank = slot - index.containerCount;
+    const { fragmentId, landmarkKind, u, v, spanU, spanV, heightEnvelope } =
+      snapshot.objects[rank]!;
+    const bounds = Object.freeze({
+      minU: u,
+      minV: v,
+      minZ: 0,
+      maxU: u + spanU,
+      maxV: v + spanV,
+      maxHeightZ: heightEnvelope,
+    });
+    const address = snapshot.addresses[rank]!;
+    if (landmarkKind === undefined) {
+      return Object.freeze({
+        storage: 'pyramid',
+        version,
+        partId,
+        kind: 'node',
+        id,
+        roles,
+        fragmentId,
+        address,
+        bounds,
+      });
+    }
+    return Object.freeze({
+      storage: 'pyramid',
+      version,
+      partId,
+      kind: 'landmark',
+      id,
+      landmarkKind,
+      roles,
+      fragmentId,
+      address,
+      bounds,
+    });
   }
   if (isContainerSlot(index, slot)) {
     const fi = index.primaryFragments[slot]!;

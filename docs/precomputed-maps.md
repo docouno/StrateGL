@@ -65,7 +65,7 @@ const root = await (await fetch('./root.json')).json();
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 const source = {
   root,
-  async loadChildren(ref, signal) {
+  async loadPart(ref, signal) {
     if (ref.partId !== root.partId) throw new Error('Detail is disabled');
     const response = await fetch('./' + ref.partId + '.bin', { signal });
     if (!response.ok) throw new Error('Map unavailable');
@@ -85,43 +85,43 @@ const engine = mount(host, {
 });
 ```
 
-Mount returns immediately. The engine checks both limits before calling `loadChildren` once with a copied ref and an AbortSignal. It prepares the delivered index, ground, blocks and exact objects. The first submitted view already has working input. The [detail selector](spatial-summaries.md) chooses the root or one complete available expansion under the CSS thresholds and instance limit. A terminal can expand to Coarse. An unloaded level stays closed, including during zoom, keyboard navigation and clicks.
+Mount returns immediately. The engine checks both limits before calling `loadPart` once with a copied ref and an AbortSignal. It prepares the delivered index, ground, blocks and exact objects. The first submitted view already has working input. The [detail selector](spatial-summaries.md) chooses the root or one complete available expansion under the CSS thresholds and instance limit. A terminal can expand to Coarse. An unloaded level stays closed, including during zoom, keyboard navigation and clicks.
 
 For the running version open [the Workbench preset](workbench.md#precomputed-overview). It builds in Node and serves only the descriptor and root. See [the engine lifecycle](engine.md#opening-and-revoking-a-map) for replacement, failure and retry.
 
 ## Reading one part
 
-The same source interface can also supply individual parts. In the static example, allow the chosen child file in the provider and request a fresh copy of the root. Use the actual entry returned by an open parent in the same library instance.
+The same source interface can also supply individual parts. In the static example, allow the chosen child file in the provider and request a fresh copy of the root. Pass an entry returned by an open parent or a plain structured-cloned or JSON copy of that entry.
 
 ```js
 import { openPyramidPart } from 'strategl/layout';
 
 const { signal } = new AbortController();
 const parent = openPyramidPart(
-  await source.loadChildren(root, signal),
+  await source.loadPart(root, signal),
   { kind: 'root', ref: root },
   limits,
 );
 const entry = parent.children.find(child => child.summary.id === 'B');
 const part = openPyramidPart(
-  await source.loadChildren(entry.ref, signal),
+  await source.loadPart(entry.ref, signal),
   { kind: 'child', entry },
   limits,
 );
 console.log(part.summary.count, part.objects.length);
 ```
 
-An open consumes one attached fixed-length ArrayBuffer. Treat it as transferred even if validation later fails. Retain the original in storage and send an exact-size copy. The returned part is immutable. Reading public typed arrays makes inspection copies. The engine and [standalone pick](picking-and-focus.md#open-parts) use the checked index directly. Standalone reads leave mounted state untouched. Check that the request still belongs to the current publication after every wait.
+An open consumes one attached fixed-length ArrayBuffer. Treat it as transferred even if validation later fails. Retain the original in storage and send an exact-size copy. The returned part and its public views (including `part.index` metadata and summary cell `runs`) are frozen and immutable. The engine and [standalone pick](picking-and-focus.md#open-parts) use the checked index directly. Standalone reads leave mounted state untouched. Check that the request still belongs to the current publication after every wait.
 
 ## Packet and limits
 
 Both limits are required positive Uint32 values. Each part and the entire opening must independently fit both. The benchmark fixes them at **2,097,152 bytes and 32,768 records** before generation. Add the external descriptor once to the root. It costs six records and `32 + 2 * sum(version string lengths)` bytes in the binary accounting. JSON and HTTP overhead depend on the host. A budget error reports the required size. Long IDs, attributes or port lists can exceed a limit even for a single object.
 
 - The [format](../packages/strategl/src/layout/pyramid-format.ts) has a 56-byte little-endian header. Its 14 Uint32 fields are magic `0x50594c53`, format `1`, byte length, record count, directory length, part ID, dictionary references for the five keys in table order, pack ID reference, terminal object count and index leaf count. Other formats are rejected.
-- Sixteen directory rows give offset, byte length and record count. The sections hold strings, entries, summaries, fragments, portal links, points, leaves, grids, objects, attributes, ports, cells, runs, index identity, child sizes and the packed spatial index. Sections start at eight-byte boundaries with zero padding. Strings are length-prefixed UTF-16LE code units. Float64 geometry uses local offsets and explicit anchors. Decoded object positions are in world coordinates.
-- Count the header, every directory row, dictionary string, table row, support run and represented rectangle, each repeated record, the embedded index identity and every index level, node and leaf reference. The packet length includes all padding. The reader checks the directory and counts before decoding variable-size sections, then validates geometry, statistics, peaks and the index against the actual records.
+- Fifteen directory rows give offset, byte length and record count. The sections hold strings, entries, summaries, fragments, portal links, points, leaves, grids, objects, attributes, ports, cells, runs, index identity and the packed spatial index. Sections start at eight-byte boundaries with zero padding. Strings are length-prefixed UTF-16LE code units. Float64 geometry uses local offsets and explicit anchors. Decoded object positions are in world coordinates.
+- Count the header, every directory row, dictionary string, table row, support run and represented rectangle, each repeated record, the embedded index identity and every index level, node and leaf reference. The packet length includes all padding. The reader checks the directory and counts before decoding variable-size sections, then validates wire bounds, local layout-neutral invariants, render/pick safety, statistics, peaks and the index against the actual records.
 - A part carries its summary and the full next set of child summaries with references, or up to 256 exact objects at a terminal. The builder groups up to eight physical children at a time. Mixed containers have a separate branch for direct objects. Technical groups have no selectable identity. The [near and far grids](spatial-summaries.md#what-the-overview-preserves) are shared with local rendering.
-- Each child reference has one 52-byte size row. It records ten variable table counts, dictionary bytes, expanded run copies and index leaves. The reader prices the complete layout with the same alignment and counting rules as the writer. It checks both totals against the reference and the limits, then compares the actual section counts when the child arrives. Each child must match its parent entry, including the parent part ID, child count, pack, summary and half-open terminal interval `[firstTerminal, endTerminal)`. Ordered child intervals partition their parent's interval. Empty terminals also have an ordinal. The root starts at zero and has no parent. The host audits membership across the whole tree.
+- Each child entry records its `PyramidRef`, `parentPartId`, `childCount`, summary and half-open terminal interval `[firstTerminal, endTerminal)`. Ordered child intervals partition their parent's interval. Empty terminals also have an ordinal. The root starts at zero and has no parent. When a child part arrives, the reader verifies that its header, totals, pack, summary and interval match its parent entry and fit the declared limits. Client validation stays layout-neutral and bounded to the delivered packet; the host audits hidden levels and membership across the whole tree.
 
 ## Measurement
 

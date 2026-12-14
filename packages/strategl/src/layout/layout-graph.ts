@@ -39,10 +39,11 @@ function readOptions(options: LayoutOptions): ShelfOptions & { origin: Point } {
 export function placeGraph(
   graph: LayoutGraph,
   options: LayoutOptions = {},
+  keepEdges = true,
 ): ReturnType<typeof prepareGraph> & { origin: Point } {
   const settings = readOptions(options);
   const { origin } = settings;
-  const prepared = prepareGraph(graph);
+  const prepared = prepareGraph(graph, keepEdges);
   const { order } = prepared;
   for (let i = order.length - 1; i >= 0; i--) {
     measure(order[i]!, settings);

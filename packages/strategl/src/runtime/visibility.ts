@@ -2,6 +2,7 @@ import type { TargetIndex } from '../interaction/target-index.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { COARSE, SUMMARY } from '../layout/detail.js';
 import type { Bounds, Chunk } from '../layout/snapshot.js';
+import type { SummaryCell, SummaryRegion } from '../layout/summary.js';
 import { RUN_STRIDE } from '../layout/summary-grid.js';
 import type { CameraView } from '../viewport/camera.js';
 import { intersectsFrustum, ISO_HEIGHT, upper } from '../viewport/geometry.js';
@@ -82,6 +83,113 @@ export function visibleGround(camera: CameraView, bounds: Bounds, margin: number
   );
 }
 
+function visiblePyramidObject(
+  camera: CameraView,
+  snapshot: PyramidView,
+  rank: number,
+  margin: number,
+): boolean {
+  const shape = snapshot.silhouettes[rank]!;
+  if (shape.type === 'boxes') {
+    const row = snapshot.objects[rank]!;
+    const u = row.u - camera.centerU;
+    const v = row.v - camera.centerV;
+    for (const { min, max } of shape.boxes) {
+      if (
+        intersectsLocal(
+          camera,
+          margin,
+          u + min[0],
+          v + min[1],
+          min[2],
+          u + max[0],
+          v + max[1],
+          max[2],
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function visibleCellRuns(
+  camera: CameraView,
+  originU: number,
+  originV: number,
+  cell: SummaryCell,
+  margin: number,
+  useCellHeight = false,
+): boolean {
+  if (!intersects(camera, cell.bounds, margin)) {
+    return false;
+  }
+  const { centerU, centerV } = camera;
+  const { runs, blockHeight, peakOffset } = cell;
+  const topZ = useCellHeight ? cell.bounds.maxHeightZ : blockHeight;
+  let row = 0;
+  for (let i = 0; i < runs.length; i += RUN_STRIDE) {
+    const v = originV + runs[i + 1]! - centerV;
+    const spanU = runs[i + 2]!;
+    const spanV = runs[i + 3]!;
+    const step = runs[i + 4]!;
+    const count = runs[i + 5]!;
+    for (let j = 0; j < count; j++, row++) {
+      if (row === peakOffset) {
+        continue;
+      }
+      const u = originU + (runs[i]! + j * step) - centerU;
+      if (intersectsLocal(camera, margin, u, v, 0, u + spanU, v + spanV, topZ)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function visibleSummaryRuns(
+  camera: CameraView,
+  originU: number,
+  originV: number,
+  cells: readonly SummaryCell[],
+  margin: number,
+  useCellHeight = false,
+): boolean {
+  for (let c = 0; c < cells.length; c++) {
+    if (visibleCellRuns(camera, originU, originV, cells[c]!, margin, useCellHeight)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 0 = nothing visible, 1 = proven member visible, 2 = promoted peak visible.
+ * Near runs represent exact object footprints; far cells witness a member only
+ * when the whole occupied cell is contained in the viewport (never empty gaps). */
+export function visibleFrontier(
+  index: TargetIndex,
+  region: SummaryRegion,
+  camera: CameraView,
+): 0 | 1 | 2 {
+  if (region.peak !== null && visibleContent(index, camera, region.peak.rank, 0)) {
+    return 2;
+  }
+  const { u, v } = region.fragment;
+  const { cells } = region;
+  for (let c = 0; c < cells.length; c++) {
+    const cell = cells[c]!;
+    if (!cell.far) {
+      if (visibleCellRuns(camera, u, v, cell, 0, true)) {
+        return 1;
+      }
+    } else if (cell.count > 0 && contains(camera, cell.bounds)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /** Above the ground only rendered surfaces count. A port or a tall
  * culling envelope alone is insufficient. */
 export function visiblePyramidVolume(
@@ -90,70 +198,27 @@ export function visiblePyramidVolume(
   view: Pick<Selection, 'active' | 'level'>,
   margin: number,
 ): boolean {
-  const { centerU, centerV } = camera;
   const { regions } = snapshot.model;
-  function visibleObject(rank: number): boolean {
-    const shape = snapshot.silhouettes[rank]!;
-    if (shape.type === 'boxes') {
-      const row = snapshot.objects[rank]!;
-      const u = row.u - centerU;
-      const v = row.v - centerV;
-      for (const { min, max } of shape.boxes) {
-        if (
-          intersectsLocal(
-            camera,
-            margin,
-            u + min[0],
-            v + min[1],
-            min[2],
-            u + max[0],
-            v + max[1],
-            max[2],
-          )
-        ) {
+  for (let a = 0; a < view.active.length; a++) {
+    const part = view.active[a]!;
+    const { rows, peak, fragment, cells } = regions[part]!;
+    const level = view.level[part];
+    if (level === COARSE) {
+      for (let r = 0; r < rows.length; r++) {
+        if (visiblePyramidObject(camera, snapshot, rows[r]!, margin)) {
           return true;
         }
       }
-    }
-    return false;
-  }
-  for (const part of view.active) {
-    const { rows, peak, fragment, cells } = regions[part]!;
-    const level = view.level[part];
-    if (level === COARSE && rows.some(visibleObject)) {
-      return true;
+      continue;
     }
     if (level !== SUMMARY) {
       continue;
     }
-    if (peak && visibleObject(peak.rank)) {
+    if (peak && visiblePyramidObject(camera, snapshot, peak.rank, margin)) {
       return true;
     }
-    for (const { runs, blockHeight, peakOffset } of cells) {
-      let row = 0;
-      for (let i = 0; i < runs.length; i += RUN_STRIDE) {
-        const v = fragment.v + runs[i + 1]! - centerV;
-        for (let j = 0; j < runs[i + 5]!; j++, row++) {
-          if (row === peakOffset) {
-            continue;
-          }
-          const u = fragment.u + (runs[i]! + j * runs[i + 4]!) - centerU;
-          if (
-            intersectsLocal(
-              camera,
-              margin,
-              u,
-              v,
-              0,
-              u + runs[i + 2]!,
-              v + runs[i + 3]!,
-              blockHeight,
-            )
-          ) {
-            return true;
-          }
-        }
-      }
+    if (visibleSummaryRuns(camera, fragment.u, fragment.v, cells, margin)) {
+      return true;
     }
   }
   return false;

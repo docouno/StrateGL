@@ -1,8 +1,9 @@
-import { arrayBufferByteLength, check, isAttachedArrayBuffer } from '../guards.js';
-import { overviewViews } from './overview-index.js';
+import { arrayBufferByteLength, check, isAttachedArrayBuffer, isPlainObject } from '../guards.js';
 import type {
+  PyramidCell,
   PyramidEntry,
   PyramidExpectation,
+  PyramidIndexInfo,
   PyramidLimits,
   PyramidPart,
   PyramidSummary,
@@ -11,110 +12,117 @@ import {
   samePyramidValue,
   snapshotPyramidLimits,
   snapshotPyramidRef,
-  type StoredEntry,
-  type StoredPart,
+  type InternalPyramidEntry,
+  type InternalPyramidPart,
+  type InternalPyramidSummary,
 } from './pyramid-format.js';
 import { decodePyramidPart } from './pyramid-read.js';
 import { validatePyramidPart } from './pyramid-validation.js';
-import type { SummaryCell } from './summary-grid.js';
+import { checkId, uint32 } from './validation.js';
 
 export { snapshotPyramidLimits, snapshotPyramidRef } from './pyramid-format.js';
 export { encodePyramidPart } from './pyramid-write.js';
 
-const opened = /* @__PURE__ */ new WeakMap<PyramidPart, PyramidPart>();
-const verified = /* @__PURE__ */ new WeakMap<
-  PyramidEntry,
-  { entry: StoredEntry; worldPackId: string; rootCount: number }
->();
+const opened = /* @__PURE__ */ new WeakMap<PyramidPart, InternalPyramidPart>();
 
 /** Runtime and picking use the exact checked slices without rebuilding or copying the tree. */
-export function readPyramidPart(value: PyramidPart): PyramidPart {
+export function readPyramidPart(value: PyramidPart): InternalPyramidPart {
   const part = opened.get(value);
   check(!!part && isAttachedArrayBuffer(part.index.boxes.buffer), 'Expected an open pyramid part');
   return part;
 }
 
-// Freezing an object does not protect the backing buffer of a typed array.
-// Public inspection copies only the arrays requested by the caller.
-function publicSummary(summary: PyramidSummary): PyramidSummary {
-  let cells: readonly SummaryCell[] | undefined;
+// Convert zero-copy Float64Array runs to frozen plain number arrays lazily once per
+// inspected cell so external readers stay immutable without O(N^2) per-access copies.
+function publicSummary(summary: InternalPyramidSummary): PyramidSummary {
+  let cells: readonly PyramidCell[] | undefined;
   return Object.freeze({
     ...summary,
     get cells() {
       return (cells ??= Object.freeze(
-        summary.cells.map((cell) =>
-          Object.freeze({
+        summary.cells.map((cell) => {
+          let runs: readonly number[] | undefined;
+          return Object.freeze({
             ...cell,
             get runs() {
-              return cell.runs.slice();
+              return (runs ??= Object.freeze(Array.from(cell.runs)));
             },
-          }),
-        ),
+          });
+        }),
       ));
     },
   });
 }
 
-// Table counts stay behind the public reference and travel with verified entries.
-function publicEntry({
-  ref,
-  parentPartId,
-  firstTerminal,
-  endTerminal,
-  childCount,
-  summary,
-}: PyramidEntry): PyramidEntry {
-  return {
-    ref,
-    parentPartId,
-    firstTerminal,
-    endTerminal,
-    childCount,
-    summary: publicSummary(summary),
-  };
+function publicEntry(
+  entry: InternalPyramidEntry,
+  worldPackId: string,
+  rootCount: number,
+): PyramidEntry {
+  return Object.freeze({
+    ref: entry.ref,
+    worldPackId,
+    parentPartId: entry.parentPartId,
+    firstTerminal: entry.firstTerminal,
+    endTerminal: entry.endTerminal,
+    childCount: entry.childCount,
+    rootCount,
+    summary: publicSummary(entry.summary),
+  });
 }
 
-function expose(part: StoredPart, rootCount: number): PyramidPart {
+function expose(part: InternalPyramidPart, rootCount: number): PyramidPart {
   const { worldPackId, index } = part;
-  const children = part.children.map((entry) => {
-    const child = Object.freeze(publicEntry(entry));
-    verified.set(child, { entry, worldPackId, rootCount });
-    return child;
+  const children = Object.freeze(
+    part.children.map((entry) => publicEntry(entry, worldPackId, rootCount)),
+  );
+  const indexInfo: PyramidIndexInfo = Object.freeze({
+    version: index.version,
+    partId: index.partId,
+    leafCount: index.refs.length / 2,
+    nodeCount: index.indices.length,
+    levelCount: index.levels.length,
+    byteLength: index.refs.byteOffset + index.refs.byteLength - index.boxes.byteOffset,
   });
-  const result = Object.freeze({
-    ...publicEntry(part),
-    worldPackId,
+  const result: PyramidPart = Object.freeze({
+    ...publicEntry(part, worldPackId, rootCount),
     objects: part.objects,
-    children: Object.freeze(children),
-    get index() {
-      const start = index.boxes.byteOffset;
-      const end = index.refs.byteOffset + index.refs.byteLength;
-      return {
-        ...overviewViews(index.boxes.buffer.slice(start, end), 0, index.refs.length / 2),
-        version: index.version,
-        partId: index.partId,
-      };
-    },
+    children,
+    index: indexInfo,
   });
   opened.set(result, part);
-  opened.set(part, part);
   return result;
 }
 
-/** Consume an independently transferable packet. A child must match a verified
- * entry returned by a previous open, including its entire advertised summary. */
+function checkChildExpectation(entry: PyramidEntry) {
+  check(isPlainObject(entry), 'Invalid pyramid child entry');
+  checkId(entry.worldPackId, 'worldPackId');
+  check(
+    entry.parentPartId !== null &&
+      uint32(entry.parentPartId, 'parentPartId') < entry.ref.partId &&
+      uint32(entry.firstTerminal, 'firstTerminal') < uint32(entry.endTerminal, 'endTerminal') &&
+      uint32(entry.childCount, 'childCount') <= 10 &&
+      isPlainObject(entry.summary) &&
+      uint32(entry.rootCount, 'rootCount') >= entry.summary.count,
+    'Invalid pyramid child expectation',
+  );
+  return entry;
+}
+
+/** Consume an independently transferable packet. A child expectation carries the
+ * parent entry (serializable across Worker boundaries) and is matched verbatim. */
 export function openPyramidPart(
   buffer: ArrayBuffer,
   expected: PyramidExpectation,
   limits: PyramidLimits,
 ): PyramidPart {
   const budget = snapshotPyramidLimits(limits);
+  check(isPlainObject(expected), 'Invalid pyramid expectation');
   const kind = expected.kind;
   check(kind === 'root' || kind === 'child', 'Invalid pyramid expectation');
-  const child = kind === 'child' ? verified.get(expected.entry) : undefined;
-  check(kind === 'root' || !!child, 'Expected a verified pyramid child entry');
+  const child = kind === 'child' ? checkChildExpectation(expected.entry) : undefined;
   const ref = snapshotPyramidRef(
-    kind === 'root' ? expected.ref : child!.entry.ref,
+    kind === 'root' ? expected.ref : child!.ref,
     budget,
     kind === 'root',
   );
@@ -124,17 +132,15 @@ export function openPyramidPart(
     'Invalid, detached or incorrectly sized pyramid buffer',
   );
   const owned = structuredClone(buffer, { transfer: [buffer] });
-  const part = decodePyramidPart(owned, ref, budget);
+  const part = decodePyramidPart(owned, ref);
   if (child) {
-    const { entry } = child;
     check(
       part.worldPackId === child.worldPackId &&
-        part.parentPartId === entry.parentPartId &&
-        part.firstTerminal === entry.firstTerminal &&
-        part.endTerminal === entry.endTerminal &&
-        part.childCount === entry.childCount &&
-        samePyramidValue(part.size, entry.size) &&
-        samePyramidValue(part.summary, entry.summary),
+        part.parentPartId === child.parentPartId &&
+        part.firstTerminal === child.firstTerminal &&
+        part.endTerminal === child.endTerminal &&
+        part.childCount === child.childCount &&
+        samePyramidValue(part.summary, child.summary),
       'Pyramid part differs from its parent entry',
     );
   } else {

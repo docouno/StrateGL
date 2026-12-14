@@ -45,12 +45,14 @@ import {
   buildLayoutPyramid,
   buildSpatialIndex,
   openPyramidPart,
+  type PyramidIndexInfo,
   type PyramidSource,
   type PyramidVersion,
   getTransferList,
   layoutGraph,
   packScene,
   type SceneSnapshot,
+  type WorldPack as LayoutWorldPack,
 } from 'strategl/layout';
 
 declare const leakedGraph: LeakedGraphFunction;
@@ -80,6 +82,8 @@ const theme: WorldTheme = 'dark';
 const detail: AssemblyDetail = 'full';
 const field: WorldFieldConfig = Prisms.field;
 const declaration: WorldPack = { ...Prisms, field };
+const headlessPack: LayoutWorldPack = declaration;
+void headlessPack;
 const world = compileWorldPack(declaration);
 declare const snapshot: SceneSnapshot;
 const schema: 3 = snapshot.schemaVersion;
@@ -96,10 +100,9 @@ getTransferList(index);
 declare const runtime: ReturnType<typeof mount>;
 const frameId: number = runtime.getStats().frameId;
 void frameId;
-const result: PickResult = pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
-if (result.storage !== 'snapshot') {
-  throw new Error();
-}
+const result = pick({ snapshot, index, camera: cameraView, world, xCss: 0, yCss: 0 });
+const resultAsUnion: PickResult = result;
+void resultAsUnion;
 const revision: number = result.geometryRevision;
 declare const version: PyramidVersion;
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
@@ -108,20 +111,25 @@ const root = buildLayoutPyramid(input, { version, limits, layout: options }, (re
   parts.set(ref.partId, part);
 });
 const part = openPyramidPart(parts.get(root.partId)!, { kind: 'root', ref: root }, limits);
+const indexInfo: PyramidIndexInfo = part.index;
+void [indexInfo.byteLength, indexInfo.leafCount, indexInfo.nodeCount, indexInfo.levelCount];
+// @ts-expect-error Cell runs are immutable readonly number arrays.
+part.summary.cells[0]!.runs[0] = 0;
 const child = part.children[0]!;
 openPyramidPart(parts.get(child.ref.partId)!, { kind: 'child', entry: child }, limits);
 // @ts-expect-error Child validation requires the full entry from its parent.
 openPyramidPart(parts.get(child.ref.partId)!, { kind: 'child', ref: child.ref }, limits);
 const pyramidHit = pick({ part, camera: cameraView, world, xCss: 0, yCss: 0 });
-if (pyramidHit.storage === 'pyramid' && pyramidHit.kind === 'node') {
+if (pyramidHit.kind === 'node') {
   const identity: PyramidVersion = pyramidHit.address.version;
-  void [identity, pyramidHit.address.row, pyramidHit.partId, pyramidHit.fragmentId];
+  const addressSource: 'object' | 'peak' = pyramidHit.address.source;
+  void [identity, addressSource, pyramidHit.address.row, pyramidHit.partId, pyramidHit.fragmentId];
   // @ts-expect-error A hidden ancestor has no local fragment ordinal.
   void pyramidHit.fragmentIndex;
 }
 const source: PyramidSource = {
   root,
-  loadChildren(ref, signal) {
+  loadPart(ref, signal) {
     // DOM-free compilation has no ambient AbortSignal dependency.
     void signal;
     return Promise.resolve(parts.get(ref.partId)!.slice());
@@ -150,6 +158,10 @@ const controller = createInteractionController({
   },
 });
 controller.applyHoverHit(result);
+// @ts-expect-error Snapshot interaction controllers reject pyramid pick results.
+controller.applyHoverHit(pyramidHit);
+// @ts-expect-error Snapshot interaction controllers reject pyramid pick results.
+controller.applyClickHit(pyramidHit);
 const subscribeUnbound: (listener: () => void) => () => void = controller.subscribe;
 const getHighlightsUnbound: () => readonly HighlightTarget[] = controller.getHighlights;
 const highlights: readonly HighlightTarget[] = getHighlightsUnbound();

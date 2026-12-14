@@ -661,7 +661,7 @@ it('keeps logical peak ownership distinct from its accessible parent in a compac
     id: 'n0',
     containerId: 'A1',
     fragmentId: 'p:A1',
-    address: { version, partId, row, kind: 'nodes' },
+    address: { version, partId, row, source: 'peak' },
   });
   expect(tower).not.toHaveProperty('fragmentIndex');
   if (tower.storage !== 'pyramid' || tower.kind !== 'node') {
@@ -682,6 +682,8 @@ it('keeps logical peak ownership distinct from its accessible parent in a compac
       roles: ['selected', 'focused'],
     },
   ]);
+  expect(controller.getHighlights()[0]).not.toHaveProperty('containerId');
+  expect(controller.getHighlights()[0]).not.toHaveProperty('parentId');
   const table = buildFocusTraversal(index);
   expect(step(table)).toEqual(['R', 'B', 'n12', 'A', 'n0']);
   expect(table.info('n0', true)).toEqual(focusTargetInfo(index, tower, true));
@@ -722,7 +724,7 @@ it('addresses exact rows in terminal order and limits controlled writes to deliv
     expect(controller.getTarget(id)).toMatchObject({
       storage: 'pyramid',
       kind: landmarkKind ? 'landmark' : 'node',
-      address: { row, kind: landmarkKind ? 'landmarks' : 'nodes' },
+      address: { row, source: 'object' },
     });
   }
   const shifted = part.objects.find(({ rank }, i) => rank !== i)!;

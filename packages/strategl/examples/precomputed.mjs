@@ -26,7 +26,7 @@ const root = buildLayoutPyramid(graph, { limits, version }, (ref, bytes) => {
 });
 const source = {
   root,
-  async loadChildren(ref, signal) {
+  async loadPart(ref, signal) {
     signal.throwIfAborted();
     assert.deepEqual(ref.version, version);
     const original = store.get(ref.partId);
@@ -37,14 +37,14 @@ const source = {
 };
 
 const { signal } = new AbortController();
-const packet = await source.loadChildren(root, signal);
+const packet = await source.loadPart(root, signal);
 const overview = openPyramidPart(packet, { kind: 'root', ref: root }, limits);
 assert.equal(packet.byteLength, 0);
 assert.equal(overview.summary.count, graph.nodes.length);
 const world = compileWorldPack(Prisms);
 for (const entry of overview.children) {
   const part = openPyramidPart(
-    await source.loadChildren(entry.ref, signal),
+    await source.loadPart(entry.ref, signal),
     { kind: 'child', entry },
     limits,
   );

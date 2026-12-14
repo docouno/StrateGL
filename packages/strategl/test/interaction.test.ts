@@ -26,7 +26,9 @@ import { sampleScene } from './scene-fixture.js';
 
 const worldPoint = Object.freeze({ u: 0.5, v: 0.5, z: 0 });
 
-function backgroundFor(snapshot: SceneSnapshot): PickResult {
+type SnapshotPickResult = Extract<PickResult, { storage: 'snapshot' }>;
+
+function backgroundFor(snapshot: SceneSnapshot): SnapshotPickResult {
   return {
     storage: 'snapshot',
     kind: 'background',
@@ -35,10 +37,7 @@ function backgroundFor(snapshot: SceneSnapshot): PickResult {
   };
 }
 
-function hitFor(
-  controller: InteractionController,
-  id: string,
-): Extract<PickResult, { storage: 'snapshot' }> {
+function hitFor(controller: InteractionController, id: string): SnapshotPickResult {
   const target = controller.getTarget(id);
   if (target === null) {
     throw new Error(`Fixture is missing ${id}`);
@@ -1142,8 +1141,8 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
     { storage: 'snapshot', kind: 'background', geometryRevision: 1, worldPoint },
   ];
   for (const hit of badHits) {
-    expect(() => controller.applyHoverHit(hit as PickResult)).toThrow(RangeError);
-    expect(() => controller.applyClickHit(hit as PickResult)).toThrow(RangeError);
+    expect(() => controller.applyHoverHit(hit as SnapshotPickResult)).toThrow(RangeError);
+    expect(() => controller.applyClickHit(hit as SnapshotPickResult)).toThrow(RangeError);
   }
   const invalidScenes: SceneSnapshot[] = [
     { ...snapshot, fragments: [] },

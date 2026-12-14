@@ -3,6 +3,7 @@ import { createObjectColumns, objectColumns } from '../layout/columns.js';
 import type { Container } from '../layout/model.js';
 import type { PyramidAddress, PyramidObject, PyramidPart } from '../layout/pyramid.js';
 import { readPyramidPart } from '../layout/pyramid-codec.js';
+import type { InternalPyramidPart } from '../layout/pyramid-format.js';
 import type {
   Chunk,
   PackedFragment,
@@ -30,7 +31,7 @@ type ObjectChunk = Pick<
 /** Only loaded primaries and unique promoted or terminal objects have slots.
  * Local ranks index these arrays. Source ranks stay on the original records. */
 export interface PyramidPickView {
-  readonly part: PyramidPart;
+  readonly part: InternalPyramidPart;
   readonly world: CompiledWorldPack;
   readonly model: SummaryTree;
   readonly objects: readonly PyramidObject[];
@@ -60,13 +61,16 @@ export function assertPyramidAttached(view: PyramidPickView): void {
   check(isAttachedArrayBuffer(view.part.index.boxes.buffer), 'Detached pyramid index');
 }
 
-function collectRows(part: PyramidPart) {
+function collectRows(part: InternalPyramidPart) {
   const summaries = [part.summary, ...part.children.map((entry) => entry.summary)];
   const containers: Container[] = [];
   const fragments: PackedFragment[] = [];
   const primaries: number[] = [];
   const owners = new Map<string, number>();
-  const entries = new Map<string, { object: PyramidObject; region: number; row: number }>();
+  const entries = new Map<
+    string,
+    { object: PyramidObject; region: number; source: 'object' | 'peak'; row: number }
+  >();
   for (const [region, summary] of summaries.entries()) {
     if (region === 0 || summary.kind === 'primary') {
       owners.set(summary.id, containers.length);
@@ -76,11 +80,11 @@ function collectRows(part: PyramidPart) {
     }
     const object = summary.peak;
     if (region > 0 && object) {
-      entries.set(object.id, { object, region, row: region - 1 });
+      entries.set(object.id, { object, region, source: 'peak', row: region - 1 });
     }
   }
   for (const [row, object] of part.objects.entries()) {
-    entries.set(object.id, { object, region: 0, row });
+    entries.set(object.id, { object, region: 0, source: 'object', row });
   }
 
   const ranks = new Map<string, number>();
@@ -90,13 +94,12 @@ function collectRows(part: PyramidPart) {
   // Assign stable local slots in entity order, even when both summaries
   // promote the same row. Its public address belongs to the loaded part.
   const ordered = [...entries.values()].sort((a, b) => a.object.rank - b.object.rank);
-  for (const [rank, { object, region, row }] of ordered.entries()) {
+  for (const [rank, { object, region, source, row }] of ordered.entries()) {
     ranks.set(object.id, rank);
     regionByRank[rank] = region;
     objects.push(object);
-    const kind = object.landmarkKind === undefined ? 'nodes' : 'landmarks';
     addresses.push(
-      Object.freeze({ version: part.ref.version, partId: part.ref.partId, row, kind }),
+      Object.freeze({ version: part.ref.version, partId: part.ref.partId, source, row }),
     );
   }
 
@@ -112,13 +115,18 @@ function collectRows(part: PyramidPart) {
               ...peak,
               rank,
               fragmentIndex: owners.get(summaries[regionByRank[rank]!]!.id)!,
-              address: { chunk: rank, row: 0, kind: addresses[rank]!.kind },
+              address: {
+                chunk: rank,
+                row: 0,
+                kind: peak.landmarkKind === undefined ? 'nodes' : 'landmarks',
+              },
             }
           : null,
       parent: i === 0 ? -1 : 0,
       end: i === 0 ? summaries.length : i + 1,
       children: i === 0 ? part.children.map((_, j) => j + 1) : [],
       rows: i === 0 ? part.objects.map((object) => ranks.get(object.id)!) : [],
+      unloaded: i > 0,
     };
   });
   const model: SummaryTree = {
@@ -126,6 +134,7 @@ function collectRows(part: PyramidPart) {
     root: 0,
     regionByFragment: Int32Array.from(primaries),
     regionByRank,
+    coarseOnly: true,
   };
   return { part, model, containers, fragments, objects, ranks, addresses };
 }
@@ -172,7 +181,7 @@ export function createPyramidView(opened: PyramidPart, world: CompiledWorldPack)
   const part = readPyramidPart(opened);
   check(part.worldPackId === world.id, 'Pyramid WorldPack mismatch');
   const rows = collectRows(part);
-  const { model, addresses } = rows;
+  const { model } = rows;
   const nodes: PackedNode[] = [];
   const landmarks: PackedLandmark[] = [];
   const chunks: ObjectChunk[] = [];
@@ -191,7 +200,7 @@ export function createPyramidView(opened: PyramidPart, world: CompiledWorldPack)
       landmarkKind === undefined
         ? nodes.push({ id, containerId, attributes, ports }) - 1
         : landmarks.push({ id, containerId, attributes, ports, kind: landmarkKind }) - 1;
-    const { kind } = addresses[rank]!;
+    const kind = landmarkKind === undefined ? 'nodes' : 'landmarks';
     const fragmentIndex = model.regions[model.regionByRank[rank]!]!.fragmentIndex;
     // Every anchor is the exact lower corner, independent of world magnitude.
     const columns = objectColumns([

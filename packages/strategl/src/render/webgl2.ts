@@ -244,6 +244,7 @@ function createBackend(
       return;
     }
 
+    let pollDelay = 1;
     function waitForPrograms(): void {
       if (state !== 'pending' || renderer !== generation || context.isContextLost()) {
         return;
@@ -251,7 +252,8 @@ function createBackend(
       pollTimer = null;
       try {
         if (!generation.poll(completionEnum)) {
-          pollTimer = setTimeout(waitForPrograms, 16);
+          pollTimer = setTimeout(waitForPrograms, pollDelay);
+          pollDelay = Math.min(16, pollDelay * 2);
           return;
         }
         generation.finish();
@@ -472,7 +474,7 @@ function createBackend(
       for (const [chunk, value] of bounds) {
         chunk.bounds = value;
       }
-      updateGpu((active) => active.setTemplate(id, template));
+      updateGpu((active) => active.setTemplate(id, template), 'Update volume template');
     },
 
     setMaterialAtlas(source) {
@@ -499,7 +501,7 @@ function createBackend(
         }
       }
       atlas = next;
-      updateGpu((active) => active.setAtlas(next));
+      updateGpu((active) => active.setAtlas(next), 'Upload material atlas');
     },
 
     setChunk(id, source, registration) {

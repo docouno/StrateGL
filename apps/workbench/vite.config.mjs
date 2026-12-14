@@ -21,9 +21,16 @@ function overview() {
     name: 'precomputed-map',
     configureServer(server) {
       dev = server;
-      server.middlewares.use('/' + overviewFile, (_, response) => {
-        response.setHeader('Content-Type', 'application/octet-stream');
-        response.end(bytes);
+      server.middlewares.use('/' + overviewFile, async (_, response, next) => {
+        try {
+          if (!bytes) {
+            build(await dev.ssrLoadModule('strategl/layout'));
+          }
+          response.setHeader('Content-Type', 'application/octet-stream');
+          response.end(bytes);
+        } catch (error) {
+          next(error);
+        }
       });
     },
     buildStart() {

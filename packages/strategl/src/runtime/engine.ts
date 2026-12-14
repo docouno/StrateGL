@@ -72,11 +72,17 @@ import {
   chooseDetail,
   prepareScene,
   preparePyramidScene,
-  checkLodBudget,
   type PyramidBinding,
   type SceneBinding,
   type SnapshotBinding,
 } from './scene.js';
+import {
+  createInteractionSlot,
+  prepareAccessibilitySettings,
+  prepareInteractionSettings,
+  sourceBudget,
+  sourceError,
+} from './interaction-slot.js';
 
 import {
   captureSource,
@@ -97,24 +103,17 @@ export interface SceneOptions {
   readonly containerAccents?: ReadonlyMap<string, string>;
 }
 
-interface PyramidSceneOptions {
-  readonly lod?: { readonly maxInstances: number };
+export interface PyramidSceneOptions {
+  readonly lod: { readonly maxInstances: number };
+  readonly worldPack?: WorldPack;
   readonly containerAccents?: never;
 }
 
 type CameraMap = Pick<PyramidVersion, 'source' | 'view'>;
 
-type SceneChange =
-  | [scene: SceneSnapshot, options?: SceneOptions]
-  | [scene: PyramidScene, options?: PyramidSceneOptions]
-  | [scene: null];
-
 export type EngineOptions = (
   | (SceneOptions & { readonly scene: SceneSnapshot })
-  | (PyramidSceneOptions & {
-      readonly scene: PyramidScene;
-      readonly lod: { readonly maxInstances: number };
-    })
+  | (PyramidSceneOptions & { readonly scene: PyramidScene })
 ) & {
   readonly onPyramidStateChange?: (state: PyramidState) => void;
   readonly worldPack?: WorldPack;
@@ -177,7 +176,9 @@ export interface EngineStats {
 export interface Engine {
   readonly interaction: EngineInteraction;
   readonly specimens: readonly AssemblySpecimen[];
-  setScene(...args: SceneChange): void;
+  setScene(scene: SceneSnapshot, options?: SceneOptions): void;
+  setScene(scene: PyramidScene, options: PyramidSceneOptions): void;
+  setScene(scene: null): void;
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
   setWorldPack(pack: WorldPack): void;
   setViewMode(mode: ViewMode): void;
@@ -235,70 +236,6 @@ function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
   }
 }
 
-function sourceBudget(options?: SceneOptions, previous?: number): number {
-  check(options?.containerAccents === undefined, 'Pyramid scenes do not accept containerAccents');
-  const lod = options?.lod;
-  const budget = lod === undefined ? previous : lod?.maxInstances;
-  checkLodBudget(budget);
-  return budget;
-}
-
-// A retained method keeps only this slot. Revocation clears its sole
-// reference to the controller before the outgoing host can run.
-function interactionSlot() {
-  let current: ActiveController | null = null;
-  function write() {
-    check(current !== null, 'No current interaction');
-    return current;
-  }
-  const api: EngineInteraction = {
-    get selection() {
-      return current?.selection ?? [];
-    },
-    get hoveredId() {
-      return current?.hoveredId ?? null;
-    },
-    get focusedId() {
-      return current?.focusedId ?? null;
-    },
-    getTarget(id) {
-      return current?.getTarget(id) ?? null;
-    },
-    select(id, mode, source) {
-      write().select(id, mode, source);
-    },
-    clearSelection(source) {
-      write().clearSelection(source);
-    },
-    setHover(id, source) {
-      write().setHover(id, source);
-    },
-    setFocus(id, source) {
-      write().setFocus(id, source);
-    },
-    sync(state) {
-      write().sync(state);
-    },
-    subscribe(listener) {
-      return write().subscribe(listener);
-    },
-  };
-  return {
-    api,
-    set(controller: ActiveController | null) {
-      current = controller;
-    },
-  };
-}
-
-function sourceError(error: unknown): Error {
-  try {
-    return error instanceof Error ? error : new Error(String(error));
-  } catch {
-    return new Error('Pyramid source failed');
-  }
-}
-
 export function mount(container: Surface, options: EngineOptions): Engine {
   let view = container?.ownerDocument?.defaultView;
   check(
@@ -314,30 +251,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     notifyPyramid === undefined || typeof notifyPyramid === 'function',
     'Invalid onPyramidStateChange callback',
   );
-  const initialInteraction = { ...options.interaction };
-  let accessibilityOptions: EngineOptions['accessibility'] = { ...options.accessibility };
   const initialBudget = snapshot ? undefined : sourceBudget(options);
-  if (!snapshot) {
-    const { selection, defaultSelection, hover, defaultHover } = initialInteraction;
-    check(
-      (selection === undefined || defaultSelection === undefined) &&
-        (hover === undefined || defaultHover === undefined) &&
-        [selection, defaultSelection].every(
-          (value) => value === undefined || (Array.isArray(value) && !value.length),
-        ) &&
-        (hover === undefined || hover === null) &&
-        (defaultHover === undefined || defaultHover === null),
-      'Expected empty initial pyramid interaction',
-    );
-  }
-  // Keep the ownership modes and callbacks, never the previous proposal.
-  let resetInteraction: typeof initialInteraction | undefined = {
-    ...initialInteraction,
-    ...(initialInteraction.selection !== undefined && { selection: [] }),
-    ...(initialInteraction.hover !== undefined && { hover: null }),
-  };
-  delete resetInteraction.defaultSelection;
-  delete resetInteraction.defaultHover;
+  const interactionSettings = prepareInteractionSettings(options.interaction, !snapshot);
+  const initialInteraction = interactionSettings.initial;
+  let resetInteraction: typeof initialInteraction | undefined = interactionSettings.reset;
+  let accessibilityOptions: EngineOptions['accessibility'] = prepareAccessibilitySettings(
+    options.accessibility,
+  );
 
   let theme = options.theme ?? 'dark';
   let monochrome = options.monochrome ?? false;
@@ -417,9 +337,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let lifetime = 0;
   let pyramid: PyramidState | null = null;
   let request: AbortController | undefined;
-  let lastBudget = initialBudget;
   let controller: ActiveController | null = null;
-  let interaction = interactionSlot();
+  let interaction = createInteractionSlot(!snapshot);
   let presentation:
     ReturnType<typeof createInteractionControllerWithLifetime>['presentation'] | undefined;
   let clearListeners: (() => void) | undefined;
@@ -456,9 +375,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
   if (scene?.overview) {
     presentation!.reset(true);
-  }
-  if (scene) {
-    lastBudget = scene.lod?.budget;
   }
   let motion: MediaQueryList | null = view.matchMedia('(prefers-reduced-motion: reduce)');
   let resolution: MediaQueryList | undefined;
@@ -941,7 +857,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         pyramid = Object.freeze({ state: 'ready', error: null });
         const { source, view } = binding.snapshot.part.ref.version;
         cameraMap = { source, view };
-        interaction.set(controller);
+        interaction.set(controller!);
       }
       if (animated || lodFrame?.transitioning) {
         invalidate();
@@ -1052,7 +968,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       scene = next;
       world = next.world;
-      lastBudget = next.lod?.budget;
       lodFrame = undefined;
       if (changingPack) {
         preservePress(previous);
@@ -1103,21 +1018,34 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     notifyPyramid?.(pyramid);
   }
 
-  function revoke(next?: CameraMap): number {
-    const id = ++lifetime;
+  function switchPack(nextWorld: CompiledWorldPack): void {
+    const renderer = backend!;
+    const previousWorld = world;
+    world = nextWorld;
+    mutate(() => {
+      renderer.batchSceneChunks(() => {
+        previews?.clear();
+        previews?.resetCommitted();
+        for (const id of previousWorld.templates.keys()) {
+          renderer.setTemplate(id, null);
+        }
+        registerPack(renderer, nextWorld);
+      });
+    });
+  }
+
+  function resetSessionState(): {
+    readonly previous: SceneBinding | null;
+    readonly pending: AbortController | undefined;
+  } {
     const pending = request;
     request = undefined;
     const previous = scene;
     scene = null;
     pyramid = null;
-    interaction.set(null);
-    if (!next || next.source !== cameraMap?.source || next.view !== cameraMap.view) {
-      cameraMap = undefined;
-    }
+    interaction.revoke();
     controller = null;
     presentation = undefined;
-    // Cover a still-composited canvas before any observer, including abort.
-    attachment!.canvas.style.visibility = 'hidden';
     shown = false;
     shownShape = -1;
     directDetail = 'full';
@@ -1125,8 +1053,33 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     regions = selection = candidate = undefined;
     pressed = undefined;
     fit = resizeAnchor = null;
-    camera.flyTo(poseBeforeFit ?? camera, 0);
     poseBeforeFit = undefined;
+    chunks.length = drawIds.length = 0;
+    delete submission.views;
+    unsubscribe?.();
+    unsubscribe = undefined;
+    clearListeners?.();
+    clearListeners = undefined;
+    accessibility?.dispose();
+    accessibility = undefined;
+    input?.dispose();
+    input = undefined;
+    if (previous?.storage === 'snapshot') {
+      borrowed.delete(previous.snapshot);
+    }
+    return { previous, pending };
+  }
+
+  function revoke(next?: CameraMap, acceptPending = false): number {
+    const id = ++lifetime;
+    if (!next || next.source !== cameraMap?.source || next.view !== cameraMap.view) {
+      cameraMap = undefined;
+    }
+    const pose = poseBeforeFit ?? camera;
+    const { previous, pending } = resetSessionState();
+    // Cover a still-composited canvas before any observer, including abort.
+    attachment!.canvas.style.visibility = 'hidden';
+    camera.flyTo(pose, 0);
     stopFrames();
     Object.assign(sample, {
       detail: 'empty',
@@ -1142,33 +1095,26 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       chunkUploads: 0,
       previewChunkUploads: 0,
     });
-    chunks.length = drawIds.length = 0;
-    delete submission.views;
-    unsubscribe?.();
-    unsubscribe = undefined;
-    clearListeners?.();
-    clearListeners = undefined;
-    accessibility?.dispose();
-    accessibility = undefined;
-    input?.dispose();
-    input = undefined;
-    if (previous?.storage === 'snapshot') {
-      borrowed.delete(previous.snapshot);
-    }
     const renderer = backend!;
     mutate(() => {
-      renderer.batchSceneChunks(() => {
-        highlights?.dispose();
-        highlights = undefined;
-        previews?.clear();
-        previews?.resetCommitted();
-        previous?.release(renderer);
-      });
+      try {
+        renderer.batchSceneChunks(() => {
+          highlights?.dispose();
+          highlights = undefined;
+          previews?.clear();
+          previews?.resetCommitted();
+          previous?.release(renderer);
+        });
+      } finally {
+        try {
+          pending?.abort();
+        } finally {
+          if (!disposed && id === lifetime) {
+            interaction = createInteractionSlot(acceptPending);
+          }
+        }
+      }
     });
-    pending?.abort();
-    if (!disposed && id === lifetime) {
-      interaction = interactionSlot();
-    }
     return id;
   }
 
@@ -1188,24 +1134,37 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function install(binding: SceneBinding): void {
-    scene = binding;
-    bindController(binding.snapshot, resetInteraction);
-    if (binding.overview) {
-      presentation!.reset(true);
-    }
-    mutate(() => {
-      connect(binding);
-      if (binding.storage === 'snapshot') {
-        fit = autoFit(binding.bounds);
-        if (confirmSurfaceSize()) {
-          applyFit();
-        }
+    const token = lifetime;
+    try {
+      scene = binding;
+      bindController(binding.snapshot, resetInteraction);
+      if (binding.overview) {
+        presentation!.reset(true);
       }
-      invalidate();
-    });
+      mutate(() => {
+        connect(binding);
+        if (binding.storage === 'snapshot') {
+          fit = autoFit(binding.bounds);
+          if (confirmSurfaceSize()) {
+            applyFit();
+          }
+        }
+        invalidate();
+      });
+    } catch (error) {
+      if (!disposed && token === lifetime) {
+        revoke();
+      }
+      throw error;
+    }
   }
 
-  function openSource(next: PyramidScene, budget: number): void {
+  function openSource(
+    next: PyramidScene,
+    budget: number,
+    nextWorld?: CompiledWorldPack,
+    fromMount = false,
+  ): void {
     const before = lifetime;
     const current = scene;
     let captured;
@@ -1220,36 +1179,50 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (disposed || before !== lifetime || scene !== current) {
       return;
     }
-    const token = revoke(captured.ref.version);
+    const token = revoke(captured.ref.version, true);
     if (disposed || token !== lifetime) {
       return;
     }
-    lastBudget = budget;
+    if (nextWorld) {
+      switchPack(nextWorld);
+      if (disposed || token !== lifetime) {
+        return;
+      }
+    }
     const operation = new view!.AbortController();
     request = operation;
-    try {
+    const handlers = {
+      install(part: Parameters<typeof preparePyramidScene>[0]) {
+        if (disposed || token !== lifetime) {
+          return;
+        }
+        const binding = preparePyramidScene(part, world, 'scene:' + ++generation, {
+          maxInstances: budget,
+        });
+        if (!disposed && token === lifetime) {
+          install(binding);
+        }
+      },
+      fail(error: unknown) {
+        if (!disposed && token === lifetime) {
+          failSource(error);
+        }
+      },
+    };
+    if (fromMount) {
       setPyramidState({ state: 'loading', error: null });
-    } finally {
-      // A throwing observer must not strand the current operation. If it
-      // installed a different map, requestRoot sees the aborted signal.
-      requestRoot(captured, operation.signal, {
-        install(part) {
-          if (disposed || token !== lifetime) {
-            return;
-          }
-          const binding = preparePyramidScene(part, world, 'scene:' + ++generation, {
-            maxInstances: budget,
-          });
-          if (!disposed && token === lifetime) {
-            install(binding);
-          }
-        },
-        fail(error) {
-          if (!disposed && token === lifetime) {
-            failSource(error);
-          }
-        },
-      });
+      if (disposed || token !== lifetime) {
+        return;
+      }
+      requestRoot(captured, operation.signal, handlers);
+    } else {
+      try {
+        setPyramidState({ state: 'loading', error: null });
+      } finally {
+        // A throwing observer must not strand the current operation. If it
+        // installed a different map, requestRoot sees the aborted signal.
+        requestRoot(captured, operation.signal, handlers);
+      }
     }
   }
 
@@ -1264,8 +1237,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       debug,
       !!binding.lod,
     );
-    binding.install(renderer);
-    highlights.sync(owner.getHighlights());
+    renderer.batchSceneChunks(() => {
+      binding.install(renderer);
+      highlights!.sync(owner.getHighlights());
+    });
     unsubscribe = subscribeHighlightChanges(owner, (changes) =>
       mutate(() => {
         if (changes) {
@@ -1327,15 +1302,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     disposed = true;
     lifetime++;
-    interaction.set(null);
     notifyPyramid = undefined;
     cameraMap = undefined;
     resetInteraction = undefined;
     accessibilityOptions = undefined;
-    pyramid = null;
-    const pending = request;
-    request = undefined;
-    pressed = undefined;
+    const { pending } = resetSessionState();
     loop.dispose();
     frameQueued = false;
     deferredSurfaceFrame = false;
@@ -1343,28 +1314,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     surfaceSize = undefined;
     resolution?.removeEventListener('change', watchResolution);
     resolution = undefined;
-    input?.dispose();
-    input = undefined;
-    accessibility?.dispose();
-    accessibility = undefined;
-    unsubscribe?.();
-    unsubscribe = undefined;
-    clearListeners?.();
-    clearListeners = undefined;
     previews = undefined;
     highlights = undefined;
-    if (scene) {
-      if (scene.storage === 'snapshot') {
-        borrowed.delete(scene.snapshot);
-      }
-      scene = null;
-    }
-    controller = null;
-    lodFrame = undefined;
-    selection = undefined;
-    regions = undefined;
-    candidate = undefined;
-    presentation = undefined;
     const attached = attachment;
     attachment = undefined;
     if (attached) {
@@ -1374,15 +1325,69 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     onFrame = undefined;
     motion = null;
     view = null;
-    fit = null;
-    resizeAnchor = null;
-    chunks.length = drawIds.length = 0;
-    delete submission.views;
     const renderer = backend;
     terminalError = renderer?.error ?? null;
     backend = null;
     pending?.abort();
     renderer?.dispose();
+  }
+
+  function setScene(scene: SceneSnapshot, options?: SceneOptions): void;
+  function setScene(scene: PyramidScene, options: PyramidSceneOptions): void;
+  function setScene(scene: null): void;
+  function setScene(
+    next: SceneSnapshot | PyramidScene | null,
+    sceneOptions?: SceneOptions | PyramidSceneOptions,
+  ): void {
+    alive();
+    if (next === null) {
+      revoke();
+      return;
+    }
+    const token = lifetime;
+    const current = scene;
+    if (isSource(next)) {
+      const options = sceneOptions as PyramidSceneOptions | undefined;
+      const budget = sourceBudget(options);
+      const nextPack = options?.worldPack;
+      const nextWorld = nextPack === undefined ? undefined : compileWorldPack(nextPack);
+      if (!disposed && lifetime === token && scene === current) {
+        openSource(next, budget, nextWorld, false);
+      }
+      return;
+    }
+    const snapshotOptions = sceneOptions as SceneOptions | undefined;
+    if (
+      current?.storage === 'snapshot' &&
+      next === current.snapshot &&
+      snapshotOptions === undefined &&
+      !current.overview &&
+      !current.accents.size
+    ) {
+      return;
+    }
+    check(next === current?.snapshot || !borrowed.has(next), 'Scene is already mounted');
+    const prepared = prepareScene(
+      next,
+      world,
+      'scene:' + ++generation,
+      snapshotOptions?.containerAccents,
+      snapshotOptions?.lod,
+    );
+    if (disposed || token !== lifetime) {
+      return;
+    }
+    if (current?.storage === 'snapshot') {
+      publishScene(current, prepared, false);
+      return;
+    }
+    const id = revoke();
+    if (disposed || id !== lifetime) {
+      return;
+    }
+    check(!borrowed.has(next), 'Scene is already mounted');
+    borrowed.add(next);
+    install(prepared);
   }
 
   let terminalError: Error | null = null;
@@ -1393,54 +1398,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     get specimens() {
       return disposed ? [] : world.specimens;
     },
-    setScene(...[next, sceneOptions]: SceneChange) {
-      alive();
-      if (next === null) {
-        revoke();
-        return;
-      }
-      const token = lifetime;
-      const current = scene;
-      if (isSource(next)) {
-        const budget = sourceBudget(sceneOptions, lastBudget);
-        if (!disposed && lifetime === token && scene === current) {
-          openSource(next, budget);
-        }
-        return;
-      }
-      if (
-        current?.storage === 'snapshot' &&
-        next === current.snapshot &&
-        sceneOptions === undefined &&
-        !current.overview &&
-        !current.accents.size
-      ) {
-        return;
-      }
-      check(next === current?.snapshot || !borrowed.has(next), 'Scene is already mounted');
-      const prepared = prepareScene(
-        next,
-        world,
-        'scene:' + ++generation,
-        sceneOptions?.containerAccents,
-        sceneOptions?.lod,
-      );
-      if (disposed || token !== lifetime) {
-        return;
-      }
-      if (current?.storage === 'snapshot') {
-        publishScene(current, prepared, false);
-        return;
-      }
-      const id = revoke();
-      if (disposed || id !== lifetime) {
-        return;
-      }
-      check(!borrowed.has(next), 'Scene is already mounted');
-      borrowed.add(next);
-      lastBudget = prepared.lod?.budget;
-      install(prepared);
-    },
+    setScene,
     patchAttribute(id, key, value) {
       const { scene: current, backend: renderer } = active();
       check(current.storage === 'snapshot', 'Pyramid scenes are immutable');
@@ -1478,14 +1436,28 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       });
     },
     setWorldPack(pack) {
-      const { scene: current } = active();
-      check(current.storage === 'snapshot', 'Pyramid scenes require a matching WorldPack');
-      const world = compileWorldPack(pack);
+      alive();
+      check(
+        scene?.storage === 'snapshot' || (scene === null && pyramid === null),
+        'Pyramid scenes require a matching WorldPack',
+      );
+      const token = lifetime;
+      const current = scene;
+      const nextWorld = compileWorldPack(pack);
+      if (disposed || token !== lifetime || scene !== current) {
+        return;
+      }
+      if (current === null) {
+        if (pyramid === null) {
+          switchPack(nextWorld);
+        }
+        return;
+      }
       publishScene(
         current,
         prepareScene(
           current.snapshot,
-          world,
+          nextWorld,
           'scene:' + ++generation,
           current.accents,
           current.lod ? { maxInstances: current.lod.budget } : undefined,
@@ -1636,7 +1608,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     watchResolution();
     published = true;
     if (isSource(initial)) {
-      openSource(initial, initialBudget!);
+      openSource(initial, initialBudget!, undefined, true);
     }
   } catch (error) {
     close();

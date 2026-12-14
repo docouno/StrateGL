@@ -82,7 +82,11 @@ function checkPacket(buffer: ArrayBuffer, expected: PyramidExpectation) {
     rejects(buffer.slice(0), { kind: 'root', ref: { ...ref, partId: ref.partId + 1 } }, 'address');
   } else {
     rejects(buffer.slice(0), { kind: 'root', ref }, 'Expected pyramid root');
-    rejects(buffer.slice(0), { kind: 'child', entry: { ...expected.entry } }, 'verified');
+    rejects(
+      buffer.slice(0),
+      { kind: 'child', entry: { ...expected.entry, worldPackId: 'mismatch' } },
+      'parent entry',
+    );
     const entry = view.getUint32(directory('entries'), true);
     for (const offsets of [[20, 24], [12]]) {
       const shifted = buffer.slice(0);

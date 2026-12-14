@@ -1279,6 +1279,13 @@ function volumeHit(geometryRevision: number, scratch: Scratch): PickResult {
 }
 
 /** Resolve one CSS-pixel point against a snapshot or one complete expansion of an open part. */
+export function pick(
+  query: Extract<PickQuery, { readonly snapshot: SceneSnapshot }>,
+): Extract<PickResult, { storage: 'snapshot' }>;
+export function pick(
+  query: Extract<PickQuery, { readonly part: PyramidPart }>,
+): Extract<PickResult, { storage: 'pyramid' }>;
+export function pick(query: PickQuery): PickResult;
 export function pick(query: PickQuery): PickResult {
   check(typeof query === 'object' && query !== null, 'Expected a pick query object');
   const part = query.part;

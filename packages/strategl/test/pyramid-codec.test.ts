@@ -8,6 +8,7 @@ import {
   type PyramidVersion,
 } from '../src/layout.js';
 import { readPyramidPart } from '../src/layout/pyramid-codec.js';
+import { DATA_START, REF_RECORDS, refBytes } from '../src/layout/pyramid-format.js';
 import { summaryGraph } from './summary-fixture.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
@@ -47,37 +48,84 @@ it('opens one verified child without consuming storage or mutating the opened pa
   const internal = readPyramidPart(opened);
   expect(internal.index.boxes.buffer.byteLength).toBe(root.byteLength);
   expect(internal.summary.cells[0]!.runs.buffer).toBe(internal.index.boxes.buffer);
-  expect(opened.index).toMatchObject({ version, partId: root.partId });
-  const inspected = opened.index;
-  inspected.boxes.fill(Infinity);
-  structuredClone(inspected, { transfer: [inspected.boxes.buffer] });
-  expect(opened.index.boxes).toEqual(internal.index.boxes);
-  expect(Number.isFinite(opened.index.boxes[0])).toBe(true);
+  expect(opened.index).toEqual({
+    version,
+    partId: root.partId,
+    byteLength:
+      internal.index.boxes.byteLength +
+      internal.index.indices.byteLength +
+      internal.index.levels.byteLength +
+      internal.index.refs.byteLength,
+    leafCount: internal.index.refs.length / 2,
+    nodeCount: internal.index.boxes.length / 6,
+    levelCount: internal.index.levels.length,
+  });
+  expect(Object.isFrozen(opened.index)).toBe(true);
+  expect(opened.index).toBe(opened.index);
+  const firstRuns = opened.summary.cells[0]!.runs;
+  expect(Object.isFrozen(firstRuns)).toBe(true);
+  expect(opened.summary.cells[0]!.runs).toBe(firstRuns);
+  expect(firstRuns).toEqual([...internal.summary.cells[0]!.runs]);
   const original = structuredClone(opened);
   for (const entry of [...opened.children].reverse()) {
     const packet = buffers.get(entry.ref.partId)!;
-    for (const cell of entry.summary.cells) {
-      cell.runs.fill(NaN);
-    }
     expect(Object.isFrozen(entry)).toBe(true);
     expect(Object.isFrozen(entry.summary.peak!.attributes)).toBe(true);
     expect(Object.isFrozen(entry.summary.cells[0]!.bounds)).toBe(true);
-    expect(() =>
-      openPyramidPart(packet.slice(0), { kind: 'child', entry: { ...entry } }, limits),
-    ).toThrow(/verified/);
-    const child = openPyramidPart(packet.slice(0), { kind: 'child', entry }, limits);
+    // Expectations are plain serializable values (e.g. transferred from a Worker).
+    const clonedEntry = structuredClone(entry);
+    const child = openPyramidPart(packet.slice(0), { kind: 'child', entry: clonedEntry }, limits);
     expect(child.summary).toEqual(entry.summary);
     expect(child.index.partId).toBe(entry.ref.partId);
     expect(child.parentPartId).toBe(root.partId);
+    expect(() =>
+      openPyramidPart(
+        packet.slice(0),
+        { kind: 'child', entry: { ...clonedEntry, worldPackId: 'wrong' } },
+        limits,
+      ),
+    ).toThrow(/parent entry/);
+    expect(() =>
+      openPyramidPart(
+        packet.slice(0),
+        { kind: 'child', entry: { ...clonedEntry, rootCount: 1 } },
+        limits,
+      ),
+    ).toThrow(/child expectation/);
     if (child.summary.id === 'B') {
+      expect(() =>
+        openPyramidPart(
+          packet.slice(0),
+          { kind: 'child', entry: { ...clonedEntry, rootCount: 24 } },
+          limits,
+        ),
+      ).toThrow(/rank outside/);
       expect(child.objects).toHaveLength(24);
-      const { refs } = child.index;
+      const childInternal = readPyramidPart(child);
+      const { refs } = childInternal.index;
       const firstExact = child.summary.cells.length + 1;
       expect(refs.slice(-2)).toEqual(Uint32Array.of(1, firstExact + 23));
     }
   }
   expect(opened).toEqual(original);
   expect(buffer.byteLength).toBe(root.byteLength);
+});
+
+it('opens only the root under its exact budget even when an unopened child is larger', () => {
+  const { root, expected, buffer, buffers } = fixture();
+  const opened = openPyramidPart(buffer.slice(0), expected, limits);
+  const b = opened.children.find((entry) => entry.summary.id === 'B')!;
+  expect(b.ref.byteLength).toBeGreaterThan(root.byteLength);
+  const exactRoot = {
+    maxBytes: root.byteLength + refBytes(version),
+    maxRecords: root.recordCount + REF_RECORDS,
+  };
+  const part = openPyramidPart(buffer.slice(0), expected, exactRoot);
+  expect(part.ref).toEqual(root);
+  expect(part.children.find((entry) => entry.summary.id === 'B')!.ref).toEqual(b.ref);
+  expect(() =>
+    openPyramidPart(buffers.get(b.ref.partId)!.slice(0), { kind: 'child', entry: b }, exactRoot),
+  ).toThrow(/maxBytes/);
 });
 
 it('includes the external reference exactly once when budgeting the entire opening', () => {
@@ -119,9 +167,9 @@ it('checks per-part budgets and rejects non-positive, fractional and oversized l
   }
 });
 
-it('rejects impossible sizes in both the root descriptor and advertised children', () => {
+it('rejects impossible header-minimum sizes in both the root descriptor and advertised children', () => {
   const { root, expected, buffer } = fixture();
-  const invalid = [{ byteLength: 1 }, { recordCount: 1 }, { byteLength: root.byteLength - 1 }];
+  const invalid = [{ byteLength: 1 }, { recordCount: 1 }, { byteLength: DATA_START - 1 }];
   for (const change of invalid) {
     const ref = { ...root, ...change };
     expect(() => openPyramidPart(buffer, { kind: 'root', ref }, limits)).toThrow(/reference size/);
@@ -130,36 +178,17 @@ it('rejects impossible sizes in both the root descriptor and advertised children
   const original = new DataView(buffer);
   const child = original.getUint32(68, true) + 32;
   for (const [offset, value] of [
+    [4, 0],
     [4, 1],
-    [4, 512],
-    [4, 1024],
-    [4, original.getUint32(child + 4, true) - 1],
+    [4, DATA_START - 1],
+    [8, 0],
     [8, 1],
-    [8, 16],
-    [8, 40],
+    [8, 15],
   ] as const) {
     const damaged = buffer.slice(0);
     new DataView(damaged).setUint32(child + offset, value, true);
     expect(() => openPyramidPart(damaged, expected, limits)).toThrow(/reference size/);
   }
-});
-
-it('counts distinct version strings in the minimum packet size', () => {
-  const word = 'prisms';
-  const version = { source: word, view: 'p:' + word, data: word, access: word, layout: word };
-  const graph = { ...terminal, containers: [{ id: word, parentId: null }], nodes: [] };
-  const packets: ArrayBuffer[] = [];
-  const ref = buildLayoutPyramid(
-    graph,
-    { version, limits, layout: { minFreeSlots: 0 } },
-    (_, bytes) => packets.push(bytes),
-  );
-  const buffer = packets[0]!;
-  for (const change of [{ byteLength: ref.byteLength - 4 }, { recordCount: ref.recordCount - 1 }]) {
-    const expected = { kind: 'root', ref: { ...ref, ...change } } as const;
-    expect(() => openPyramidPart(buffer, expected, limits)).toThrow(/reference size/);
-  }
-  expect(openPyramidPart(buffer, { kind: 'root', ref }, limits).summary.count).toBe(0);
 });
 
 it('checks terminal capacity even when parent and child intervals agree', () => {
@@ -313,7 +342,7 @@ it('rejects malformed, overlapping or unused records and non-conservative or mis
   }
   corrupt((v, t) => {
     const end = t(13) + v.getUint32(56 + 13 * 12 + 4, true);
-    expect(end).toBeLessThan(t(15));
+    expect(end).toBeLessThan(t(14));
     v.setUint8(end, 1);
   });
   corrupt((v, t) => v.setUint32(68, t(0), true));
@@ -324,35 +353,18 @@ it('rejects malformed, overlapping or unused records and non-conservative or mis
   corrupt((v, t) => v.setFloat64(t(9) + 8, Infinity, true));
   corrupt((v, t) => v.setFloat64(t(11) + 96, NaN, true));
   corrupt((v, t) => v.setFloat64(t(12) + 40, 0xffffffff, true));
-  corrupt((v, t) => v.setFloat64(t(15) + 40, 0, true));
+  corrupt((v, t) => v.setFloat64(t(14) + 40, 0, true));
   corrupt((v, t) => {
     const count = v.getUint32(52, true);
     const nodes = count + Math.ceil(count / 16);
-    const indices = t(15) + nodes * 48;
+    const indices = t(14) + nodes * 48;
     v.setUint32(indices, v.getUint32(indices + 4, true), true);
   });
   corrupt((v, t) => {
     const count = v.getUint32(52, true);
     const nodes = count + Math.ceil(count / 16);
-    v.setUint32(t(15) + nodes * 52, count - 1, true);
+    v.setUint32(t(14) + nodes * 52, count - 1, true);
   });
-  corrupt((v, t) => v.setUint32(t(15) - 12, 0xffffffff, true));
+  corrupt((v, t) => v.setUint32(t(14) - 12, 0xffffffff, true));
   corrupt((v) => v.setUint32(v.byteLength - 4, 0, true));
-});
-
-it('binds exact section counts to a child even when padding hides a size change', () => {
-  const { buffer, expected, buffers } = fixture();
-  const view = new DataView(buffer);
-  const sizes = view.getUint32(56 + 14 * 12, true);
-  const stringBytes = sizes + 10 * 4;
-  const bytes = view.getUint32(stringBytes, true);
-  // A hidden ID could have a different length without changing the packet size.
-  view.setUint32(stringBytes, bytes % 8 === 0 ? bytes - 2 : bytes + 2, true);
-  const parent = openPyramidPart(buffer, expected, limits);
-  const entry = parent.children[0]!;
-  expect(parent).not.toHaveProperty('size');
-  expect(entry).not.toHaveProperty('size');
-  expect(() =>
-    openPyramidPart(buffers.get(entry.ref.partId)!, { kind: 'child', entry }, limits),
-  ).toThrow(/parent entry/);
 });

@@ -1,13 +1,7 @@
 import { check } from '../guards.js';
 import type { Point, Port } from './model.js';
 import { fillOverviewIndex, overviewLeafCount, overviewViews } from './overview-index.js';
-import type {
-  PyramidLimits,
-  PyramidObject,
-  PyramidRef,
-  PyramidSummary,
-  PyramidVersion,
-} from './pyramid.js';
+import type { PyramidLimits, PyramidObject, PyramidRef, PyramidVersion } from './pyramid.js';
 import {
   checkBudget,
   DIRECTORY_ROW,
@@ -18,12 +12,12 @@ import {
   MAGIC,
   PyramidPlan,
   sections,
-  sizeFields,
-  type PartSize,
-  type StoredPart,
   sides,
   tableBytes,
   tables,
+  type InternalPyramidEntry,
+  type InternalPyramidPart,
+  type InternalPyramidSummary,
   type Table,
 } from './pyramid-format.js';
 import { F64_LO_WORD } from './round-bounds.js';
@@ -31,7 +25,7 @@ import type { Bounds } from './snapshot.js';
 import type { SummaryCell } from './summary-grid.js';
 import { uint32 } from './validation.js';
 
-type Part = Omit<StoredPart, 'ref' | 'index' | 'size'>;
+type Part = Omit<InternalPyramidPart, 'ref' | 'index'>;
 
 class Writer {
   readonly data: DataView<ArrayBuffer>;
@@ -187,7 +181,7 @@ class Writer {
     }
   }
 
-  summary(s: PyramidSummary) {
+  summary(s: InternalPyramidSummary) {
     const at = this.cursor.summaries;
     this.cursor.summaries += sections.summaries;
     const { fragment, portalLink, parentOrigin, leaf, peak } = s;
@@ -260,7 +254,7 @@ class Writer {
   entry(
     ref: PyramidRef,
     entry: Pick<
-      StoredPart,
+      InternalPyramidEntry,
       'summary' | 'parentPartId' | 'firstTerminal' | 'endTerminal' | 'childCount'
     >,
   ) {
@@ -283,7 +277,7 @@ export function encodePyramidPart(
   version: PyramidVersion,
   partId: number,
   limits: PyramidLimits,
-): { ref: PyramidRef; buffer: ArrayBuffer; size: PartSize } {
+): { ref: PyramidRef; buffer: ArrayBuffer } {
   check(F64_LO_WORD === 0, 'Pyramid indexes require little-endian arrays');
   const plan = new PyramidPlan(version, part.worldPackId, part.summary);
   const regions = [part.summary];
@@ -300,15 +294,11 @@ export function encodePyramidPart(
   writer.entry(writer.ref, part);
   for (const child of part.children) {
     writer.entry(child.ref, child);
-    for (const field of sizeFields) {
-      writer.u(writer.cursor.sizes, child.size[field]);
-      writer.cursor.sizes += 4;
-    }
   }
   for (const object of part.objects) {
     writer.object(object);
   }
   const index = overviewViews(writer.buffer, writer.cursor.index, leaves);
   fillOverviewIndex(index, regions, part.objects);
-  return { ref: writer.ref, buffer: writer.buffer, size: plan.size(leaves) };
+  return { ref: writer.ref, buffer: writer.buffer };
 }

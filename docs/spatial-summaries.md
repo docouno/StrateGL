@@ -117,8 +117,8 @@ Run `make test-transfer` after setup. A Chromium Worker builds the [36-node fixt
 
 | Part | Bytes including index | Records | Index bytes |
 | --- | ---: | ---: | ---: |
-| Root with A and B summaries | 5,676 | 209 | 844 |
-| B with 24 exact objects | 6,244 | 208 | 1,732 |
-| A with A1 and A2 summaries | 3,504 | 128 | 424 |
+| Root with A and B summaries | 5,564 | 206 | 844 |
+| B with 24 exact objects | 6,236 | 207 | 1,732 |
+| A with A1 and A2 summaries | 3,392 | 125 | 424 |
 
-The opening including the root descriptor costs 5,746 bytes and 215 records with the probe's version strings. In both projections B resolves n12 and n15. A resolves n0 and a block representing A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.
+The opening including the root descriptor costs 5,634 bytes and 212 records with the probe's version strings. In both projections B resolves n12 and n15. A resolves n0 and a block representing A1. The probe checks sender detachment and rejects damaged sections, stale identities, shifted terminal intervals and incorrect parent or index bindings. This Worker is a test provider. Storage and transport belong to the host application.

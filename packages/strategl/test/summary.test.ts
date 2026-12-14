@@ -736,7 +736,46 @@ it('streams complete and partial reduction levels in the same order as the edita
     );
     expect(region.cells).toHaveLength(1);
     expect(
-      buildStaticGrid(region.fragment, region.bounds, items, region.peak, false, count),
+      buildStaticGrid(region.fragment, region.bounds, items, 0, items.length, region.peak, false),
     ).toEqual(region.cells);
   }
+});
+
+it('leaves far grids untouched when preparePatch is discarded without commit and handles dense multi-cell buckets', () => {
+  const count = 300;
+  const graph: LayoutGraph = {
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: count }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      heightEnvelope: 5,
+      footprint: i === 0 ? ([48, 12] as const) : ([1, 1] as const),
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const { scene } = layoutGraph(graph, { minFreeSlots: 0 });
+  const snapshot = packScene(scene);
+  const heights = scene.nodes.map((_, i) => (i === 0 ? 5 : i === 1 ? 4 : 1 + (i % 5) * 0.2));
+  const model = summarize(snapshot, heights);
+  const root = model.regions[0]!;
+  expect(root).not.toHaveProperty('exact');
+  expect(root).not.toHaveProperty('cullingBounds');
+  expect(root.cells[0]!.far).toBe(true);
+  const before = structuredClone(root.cells);
+  const beforePeak = structuredClone(root.peak);
+
+  // Discard a multi-cell peak demotion without committing: state must remain identical.
+  const discarded = model.preparePatch('n0', 0.5)!;
+  expect(discarded.changes.length).toBeGreaterThan(0);
+  expect(root.cells).toEqual(before);
+  expect(root.peak).toEqual(beforePeak);
+
+  // A subsequent committed edit on the same multi-cell object must match a fresh build.
+  const committed = model.preparePatch('n0', 0.25)!;
+  committed.commit();
+  heights[0] = 0.25;
+  const fresh = summarize(snapshot, heights);
+  expect(root.peak).toEqual(fresh.regions[0]!.peak);
+  expect(root.cells).toEqual(fresh.regions[0]!.cells);
 });

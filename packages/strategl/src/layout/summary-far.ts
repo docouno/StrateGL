@@ -14,6 +14,17 @@ class Totals {
   maxU: number = -Infinity;
   maxV: number = -Infinity;
 
+  copyFrom(other: Totals): void {
+    this.count = other.count;
+    this.heightSum = other.heightSum;
+    this.intersections = other.intersections;
+    this.intersectionSum = other.intersectionSum;
+    this.minU = other.minU;
+    this.minV = other.minV;
+    this.maxU = other.maxU;
+    this.maxV = other.maxV;
+  }
+
   add(item: SummaryItem, center: boolean): void {
     if (center) {
       this.count++;
@@ -49,13 +60,13 @@ class Aggregate {
 
   private promote(item: SummaryItem): boolean {
     const { winner } = this;
-    if (
-      !winner ||
-      item.height > winner.height ||
-      (item.height === winner.height && item.id < winner.id)
-    ) {
+    if (!winner) {
       this.winner = item;
-      Object.assign(this.rest, this.all);
+      return true;
+    }
+    if (item.height > winner.height || (item.height === winner.height && item.id < winner.id)) {
+      this.winner = item;
+      this.rest.copyFrom(this.all);
       return true;
     }
     return false;
@@ -174,60 +185,71 @@ function flush(levels: Aggregate[][]): void {
   }
 }
 
-/** Stream leaves during precomputation. Only the editable local model keeps
- * the source members and reductions needed for later path copies. */
-export function buildFarGrid(
-  fragment: PackedFragment,
+function accumulateBucket(
+  slots: (Bucket | undefined)[],
+  columns: number,
+  originU: number,
+  originV: number,
   grid: Box & { step: number },
-  members: Iterable<GridMember>,
-  peak: SummaryItem,
-  editable: boolean,
-): { cells: SummaryCell[]; buckets: Bucket[] } {
+  item: SummaryItem,
+  member: GridMember | null,
+): void {
   const { step } = grid;
-  const originU = fragment.u + grid.u;
-  const originV = fragment.v + grid.v;
-  const columns = Math.ceil(grid.spanU / step);
-  const drafts = new Map<number, Bucket>();
-  for (const member of members) {
-    const item = member.peak;
-    const endU = item.u + item.spanU;
-    const endV = item.v + item.spanV;
-    for (let y = Math.floor((item.v - originV) / step); y * step < endV - originV; y++) {
-      for (let x = Math.floor((item.u - originU) / step); x * step < endU - originU; x++) {
-        const key = y * columns + x;
-        let bucket = drafts.get(key);
-        if (!bucket) {
-          bucket = {
-            u: originU + x * step,
-            v: originV + y * step,
-            spanU: Math.min(step, grid.spanU - x * step),
-            spanV: Math.min(step, grid.spanV - y * step),
-            occupiedArea: 0,
-            maxHeightZ: 0,
-            members: [],
-            levels: [[]],
-          };
-          drafts.set(key, bucket);
-        }
-        const w = Math.min(endU, bucket.u + bucket.spanU) - Math.max(item.u, bucket.u);
-        const h = Math.min(endV, bucket.v + bucket.spanV) - Math.max(item.v, bucket.v);
-        bucket.occupiedArea += w * h;
-        bucket.maxHeightZ = Math.max(bucket.maxHeightZ, item.heightEnvelope);
-        const level = bucket.levels[0]!;
-        if (!level.length || level.at(-1)!.all.intersections === FANOUT) {
-          level.push(new Aggregate());
-        }
-        const current = level.at(-1)!;
-        current.add(item, bucket);
-        if (editable) {
-          bucket.members.push(member);
-        } else if (current.all.intersections === FANOUT) {
-          flush(bucket.levels);
-        }
+  const endU = item.u + item.spanU;
+  const endV = item.v + item.spanV;
+  for (let y = Math.floor((item.v - originV) / step); y * step < endV - originV; y++) {
+    const rowOffset = y * columns;
+    for (let x = Math.floor((item.u - originU) / step); x * step < endU - originU; x++) {
+      const key = rowOffset + x;
+      let bucket = slots[key];
+      if (!bucket) {
+        bucket = {
+          u: originU + x * step,
+          v: originV + y * step,
+          spanU: Math.min(step, grid.spanU - x * step),
+          spanV: Math.min(step, grid.spanV - y * step),
+          occupiedArea: 0,
+          maxHeightZ: 0,
+          members: [],
+          levels: [[]],
+        };
+        slots[key] = bucket;
+      }
+      const w = Math.min(endU, bucket.u + bucket.spanU) - Math.max(item.u, bucket.u);
+      const h = Math.min(endV, bucket.v + bucket.spanV) - Math.max(item.v, bucket.v);
+      bucket.occupiedArea += w * h;
+      if (item.heightEnvelope > bucket.maxHeightZ) {
+        bucket.maxHeightZ = item.heightEnvelope;
+      }
+      const level = bucket.levels[0]!;
+      let current = level[level.length - 1];
+      if (!current || current.all.intersections === FANOUT) {
+        current = new Aggregate();
+        level.push(current);
+      }
+      current.add(item, bucket);
+      if (member) {
+        bucket.members.push(member);
+      } else if (current.all.intersections === FANOUT) {
+        flush(bucket.levels);
       }
     }
   }
-  const buckets = [...drafts.values()].sort((a, b) => a.v - b.v || a.u - b.u);
+}
+
+function finalizeBuckets(
+  fragment: PackedFragment,
+  slots: (Bucket | undefined)[],
+  peak: SummaryItem,
+  editable: boolean,
+): { cells: SummaryCell[]; buckets: Bucket[] } {
+  const buckets: Bucket[] = [];
+  for (let i = 0; i < slots.length; i++) {
+    const bucket = slots[i];
+    if (bucket) {
+      buckets.push(bucket);
+    }
+  }
   const cells = buckets.map((bucket) => {
     const { levels } = bucket;
     for (let i = 0; ; i++) {
@@ -248,6 +270,47 @@ export function buildFarGrid(
     }
   });
   return { cells, buckets };
+}
+
+/** Stream static items into at most 16x16 dense slots with zero member wrappers. */
+export function buildFarGridStatic(
+  fragment: PackedFragment,
+  grid: Box & { step: number },
+  items: readonly SummaryItem[],
+  start: number,
+  end: number,
+  peak: SummaryItem,
+): SummaryCell[] {
+  const originU = fragment.u + grid.u;
+  const originV = fragment.v + grid.v;
+  const columns = Math.ceil(grid.spanU / grid.step);
+  const rows = Math.ceil(grid.spanV / grid.step);
+  const slots = new Array<Bucket | undefined>(columns * rows);
+  for (let i = start; i < end; i++) {
+    accumulateBucket(slots, columns, originU, originV, grid, items[i]!, null);
+  }
+  return finalizeBuckets(fragment, slots, peak, false).cells;
+}
+
+/** Editable local model retains source members and reductions for incremental path copies. */
+export function buildFarGrid(
+  fragment: PackedFragment,
+  grid: Box & { step: number },
+  members: readonly GridMember[],
+  start: number,
+  end: number,
+  peak: SummaryItem,
+): { cells: SummaryCell[]; buckets: Bucket[] } {
+  const originU = fragment.u + grid.u;
+  const originV = fragment.v + grid.v;
+  const columns = Math.ceil(grid.spanU / grid.step);
+  const rows = Math.ceil(grid.spanV / grid.step);
+  const slots = new Array<Bucket | undefined>(columns * rows);
+  for (let i = start; i < end; i++) {
+    const member = members[i]!;
+    accumulateBucket(slots, columns, originU, originV, grid, member.peak, member);
+  }
+  return finalizeBuckets(fragment, slots, peak, true);
 }
 
 export function editFarGrid(

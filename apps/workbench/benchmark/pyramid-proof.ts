@@ -95,9 +95,9 @@ export function clientRecords(part: PyramidPart, chunkUploads: number) {
     (n, { fragment }) => n + spans(fragment.spanU) * spans(fragment.spanV),
     0,
   );
-  const { boxes, refs, levels } = part.index;
+  const { levelCount, nodeCount, leafCount } = part.index;
   return {
-    index: { levels: levels.length, nodes: boxes.length / 6, leaves: refs.length / 2 },
+    index: { levels: levelCount, nodes: nodeCount, leaves: leafCount },
     regions: regions.length,
     primaries: primaries.length,
     objectAnchors: ids.size,

@@ -13,7 +13,7 @@ test('rejects invalid source options before reading accents or calling the host'
     let iterations = 0;
     const source: PyramidSource = {
       root,
-      loadChildren() {
+      loadPart() {
         calls++;
         return Promise.resolve(new ArrayBuffer(0));
       },
@@ -33,6 +33,11 @@ test('rejects invalid source options before reading accents or calling the host'
       { interaction: { selection: ['n0'] } },
       { interaction: { defaultHover: 'n0' } },
       { interaction: { hover: 'n0' } },
+      { interaction: null },
+      { interaction: { onSelectionChange: 123 } },
+      { accessibility: null },
+      { accessibility: { label: '   ' } },
+      { accessibility: { describeTarget: 42 } },
     ].map((extra) => {
       try {
         const engine = Reflect.apply(api.mount, null, [
@@ -47,7 +52,7 @@ test('rejects invalid source options before reading accents or calling the host'
     });
     return { calls, iterations, rejected };
   }, delivery());
-  expect(proof).toEqual({ calls: 0, iterations: 0, rejected: Array(7).fill(true) });
+  expect(proof).toEqual({ calls: 0, iterations: 0, rejected: Array(12).fill(true) });
 });
 
 test('rejects each stale version and part address, then retries explicitly', async ({ page }) => {
@@ -73,9 +78,10 @@ test('rejects each stale version and part address, then retries explicitly', asy
       ...root,
       version: { ...root.version, [field]: 'x' },
     }));
+    const lod = { maxInstances: 32_000 };
     const failures = [];
     for (const ref of [...versions, { ...root, partId: root.partId + 1 }]) {
-      engine.setScene(prepare({ ...payload, root: ref }));
+      engine.setScene(prepare({ ...payload, root: ref }), { lod });
       await ticks(1);
       const stats = step();
       failures.push([
@@ -90,7 +96,7 @@ test('rejects each stale version and part address, then retries explicitly', asy
       { maxRecords: root.recordCount + 5, maxBytes: 2_097_152 },
       { maxRecords: 32_768, maxBytes: root.byteLength + 41 },
     ]) {
-      engine.setScene({ ...prepare(payload), limits });
+      engine.setScene({ ...prepare(payload), limits }, { lod });
       await ticks(1);
       failures.push([
         engine.getStats().state,
@@ -106,7 +112,9 @@ test('rejects each stale version and part address, then retries explicitly', asy
   expect(proof.before).toBe(7);
   expect(proof.after).toBe(7);
   expect(await page.evaluate(readState)).toEqual({ ...cleared, status: 'error' });
-  await page.evaluate(() => window.runtimeLab.engine.setScene(window.pyramidLab.scene));
+  await page.evaluate(() =>
+    window.runtimeLab.engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32_000 } }),
+  );
   await ready(page);
   expect(await page.evaluate(readState)).toMatchObject({ visible: true, root: 'R' });
 });
@@ -180,7 +188,11 @@ for (const controlled of [false, true]) {
       await page.locator('#sentinel').focus();
       await page.evaluate(() => window.runtimeLab.engine.setScene(null));
       expect(await page.evaluate(readState)).toEqual({ ...cleared, status: null });
-      await page.evaluate(() => window.runtimeLab.engine.setScene(window.pyramidLab.scene));
+      await page.evaluate(() =>
+        window.runtimeLab.engine.setScene(window.pyramidLab.scene, {
+          lod: { maxInstances: 32_000 },
+        }),
+      );
       await ready(page);
       await page.mouse.up();
       const attempts = await old.evaluate((stale) => {
@@ -230,21 +242,22 @@ test('ignores a late success and rejection across A → B → A and after dispos
     const replies: { resolve(value: ArrayBuffer): void; reject(reason: Error): void }[] = [];
     const source: PyramidSource = {
       root,
-      loadChildren(_, signal) {
+      loadPart(_, signal) {
         signals.push(signal);
         return new Promise((resolve, reject) => {
           replies.push({ resolve, reject });
         });
       },
     };
+    const lod = { maxInstances: 32_000 };
     const a = { ...scene, source };
     const b = {
       ...scene,
       source: { ...source, root: { ...root, version: { ...root.version, source: 'b' } } },
     };
-    engine.setScene(a);
-    engine.setScene(b);
-    engine.setScene(a);
+    engine.setScene(a, { lod });
+    engine.setScene(b, { lod });
+    engine.setScene(a, { lod });
     replies[2]!.resolve(Uint8Array.from(bytes).buffer);
     await ticks(1);
     step();
@@ -262,7 +275,7 @@ test('ignores a late success and rejection across A → B → A and after dispos
     await ticks(2);
     step();
     const late = observe();
-    engine.setScene(a);
+    engine.setScene(a, { lod });
     engine.dispose();
     const ended = observe();
     replies[3]!.resolve(Uint8Array.from(bytes).buffer);
@@ -283,15 +296,18 @@ test('gives a nested installation from abort priority over the outer request', a
     (next) => {
       const { engine } = window.runtimeLab;
       const { scene, prepare } = window.pyramidLab;
+      const lod = { maxInstances: 32_000 };
       const source: PyramidSource = {
         root: scene.source.root,
-        loadChildren(_, signal) {
-          signal.addEventListener('abort', () => engine.setScene(prepare(next)), { once: true });
+        loadPart(_, signal) {
+          signal.addEventListener('abort', () => engine.setScene(prepare(next), { lod }), {
+            once: true,
+          });
           return new Promise(() => {});
         },
       };
-      engine.setScene({ ...scene, source });
-      engine.setScene(scene);
+      engine.setScene({ ...scene, source }, { lod });
+      engine.setScene(scene, { lod });
     },
     delivery(undefined, { ...version, source: 'b' }),
   );
@@ -347,7 +363,9 @@ test('restores only the current map and keeps a revoked surface empty during con
   await lose.evaluate((toggle) => toggle(true));
   await page.evaluate(
     (next) => {
-      window.runtimeLab.engine.setScene(window.pyramidLab.prepare(next));
+      window.runtimeLab.engine.setScene(window.pyramidLab.prepare(next), {
+        lod: { maxInstances: 32_000 },
+      });
     },
     delivery(undefined, { ...version, source: 'b' }),
   );
@@ -377,7 +395,7 @@ test('waits for a visible surface and cancels an already delivered replacement',
     const { host, ticks, engine, step } = window.runtimeLab;
     host.style.width = '0px';
     await ticks(2);
-    engine.setScene(window.pyramidLab.scene);
+    engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32_000 } });
     await ticks(2);
     step();
   });
@@ -396,7 +414,262 @@ test('waits for a visible surface and cancels an already delivered replacement',
     'ready',
     'loading',
   ]);
-  await page.evaluate(() => window.runtimeLab.engine.setScene(window.pyramidLab.scene));
+  await page.evaluate(() =>
+    window.runtimeLab.engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32_000 } }),
+  );
   await ready(page);
   expect(await page.evaluate(() => window.pyramidLab.calls.length)).toBe(3);
+});
+
+test('supports loading subscribe, frozen empty selection, explicit lod, WorldPack switch, and mount throw isolation', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const proof = await page.evaluate(
+    async ({ payload }) => {
+      const { host, api, mount, pack, layout, step, ticks } = window.runtimeLab;
+      async function waitReady(target: ReturnType<typeof api.mount>) {
+        for (let i = 0; i < 60; i++) {
+          await ticks(1);
+          const stats = step();
+          if (stats.pyramid?.state === 'ready' && target.getStats().state === 'ready') {
+            return stats.pyramid.state;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        return target.getStats().pyramid?.state ?? null;
+      }
+      const lod = { maxInstances: 32_000 };
+      const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+
+      // Throwing in onPyramidStateChange('loading') during mount must NOT invoke loadPart.
+      let mountCalls = 0;
+      let mountThrew = false;
+      try {
+        api.mount(host, {
+          scene: {
+            limits,
+            source: {
+              root: payload.root,
+              loadPart() {
+                mountCalls++;
+                return Promise.resolve(Uint8Array.from(payload.bytes).buffer);
+              },
+            },
+          },
+          lod,
+          onPyramidStateChange(status) {
+            if (status.state === 'loading') {
+              throw new Error('mount observer failed');
+            }
+          },
+        });
+      } catch (error) {
+        mountThrew = (error as Error).message === 'mount observer failed';
+      }
+
+      // Subscribe immediately during loading; it must attach once ready and revoke on replacement.
+      let resolvePart!: (buffer: ArrayBuffer) => void;
+      const engine = mount({
+        scene: {
+          limits,
+          source: {
+            root: payload.root,
+            loadPart() {
+              return new Promise<ArrayBuffer>((resolve) => {
+                resolvePart = resolve;
+              });
+            },
+          },
+        },
+        lod,
+      });
+      const loadingSelection = engine.interaction.selection;
+      const selectionFrozen = Object.isFrozen(loadingSelection);
+      const sameLoadingSelection = engine.interaction.selection === loadingSelection;
+      let notifications = 0;
+      const unsub = engine.interaction.subscribe(() => {
+        notifications++;
+      });
+      const oldInteraction = engine.interaction;
+
+      const beforeReady = notifications;
+      resolvePart(Uint8Array.from(payload.bytes).buffer);
+      await waitReady(engine);
+      const afterReady = notifications;
+      engine.interaction.select('n0');
+      const afterSelect = notifications;
+
+      // Missing lod on setScene(pyramid) must throw synchronously (no lastBudget leak).
+      let missingLodRejected = false;
+      try {
+        (engine as { setScene(scene: unknown): void }).setScene({
+          limits,
+          source: {
+            root: payload.root,
+            loadPart: () => Promise.resolve(Uint8Array.from(payload.bytes).buffer),
+          },
+        });
+      } catch {
+        missingLodRejected = true;
+      }
+
+      // Switch WorldPack cleanly on an active pyramid via setScene(pyramid, { lod, worldPack })
+      // AND on an idle cleared engine via setScene(null) + setWorldPack(pack).
+      const customPack = pack();
+      const customGraph = {
+        containers: [{ id: 'R', parentId: null }],
+        nodes: [{ id: 'n0', containerId: 'R', attributes: { color: '#20b020', height: 1 } }],
+        edges: [],
+        landmarks: [],
+      };
+      let customBytes!: ArrayBuffer;
+      const customRoot = layout.buildLayoutPyramid(
+        customGraph,
+        { limits, version: { ...payload.root.version, view: 'custom' }, worldPack: customPack },
+        (_, buffer) => {
+          customBytes = buffer;
+        },
+      );
+      const customScene = {
+        limits,
+        source: {
+          root: customRoot,
+          loadPart: () => Promise.resolve(customBytes.slice(0)),
+        },
+      };
+      engine.setScene(customScene, { lod, worldPack: customPack });
+      const switchedState = await waitReady(engine);
+      const oldSubRejected = (() => {
+        try {
+          oldInteraction.subscribe(() => {});
+          return false;
+        } catch {
+          return true;
+        }
+      })();
+      unsub();
+
+      engine.setScene(null);
+      const idleSelectionFrozen = Object.isFrozen(engine.interaction.selection);
+      engine.setWorldPack(api.Prisms);
+      engine.setScene(
+        {
+          limits,
+          source: {
+            root: payload.root,
+            loadPart: () => Promise.resolve(Uint8Array.from(payload.bytes).buffer),
+          },
+        },
+        { lod },
+      );
+      const restoredState = await waitReady(engine);
+      engine.dispose();
+      return {
+        mountCalls,
+        mountThrew,
+        selectionFrozen,
+        sameLoadingSelection,
+        beforeReady,
+        afterReady,
+        afterSelect,
+        missingLodRejected,
+        switchedState,
+        oldSubRejected,
+        idleSelectionFrozen,
+        restoredState,
+      };
+    },
+    { payload: delivery() },
+  );
+  expect(proof).toEqual({
+    mountCalls: 0,
+    mountThrew: true,
+    selectionFrozen: true,
+    sameLoadingSelection: true,
+    beforeReady: 0,
+    afterReady: 1,
+    afterSelect: 2,
+    missingLodRejected: true,
+    switchedState: 'ready',
+    oldSubRejected: true,
+    idleSelectionFrozen: true,
+    restoredState: 'ready',
+  });
+});
+
+test('aborts pending pyramid request and rotates interaction before onStateChange(failed) during revoke', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const proof = await page.evaluate(async ({ root }) => {
+    const { host, api, layout, scene } = window.runtimeLab;
+    const events: string[] = [];
+    let pendingSignal: AbortSignal | null = null;
+    let pendingInteraction: ReturnType<typeof api.mount>['interaction'] | null = null;
+    let readyResolve!: () => void;
+    const isReady = new Promise<void>((resolve) => {
+      readyResolve = resolve;
+    });
+    let failedSnapshot: {
+      abortedAtFail: boolean;
+      rotatedAtFail: boolean;
+      selectionReadableAtFail: boolean;
+      oldRevokedAtFail: boolean;
+    } | null = null;
+    const engine = api.mount(host, {
+      scene: layout.packScene(scene()),
+      onStateChange(state) {
+        if (state === 'ready') {
+          readyResolve();
+        }
+        if (state === 'failed') {
+          events.push('failed');
+          let oldRevokedAtFail = false;
+          try {
+            pendingInteraction!.subscribe(() => {});
+          } catch {
+            oldRevokedAtFail = true;
+          }
+          failedSnapshot = {
+            abortedAtFail: pendingSignal!.aborted,
+            rotatedAtFail: engine.interaction !== pendingInteraction,
+            selectionReadableAtFail: Object.isFrozen(engine.interaction.selection),
+            oldRevokedAtFail,
+          };
+        }
+      },
+    });
+    await isReady;
+    engine.setScene(
+      {
+        limits: { maxBytes: 2_097_152, maxRecords: 32_768 },
+        source: {
+          root,
+          loadPart(_ref, signal) {
+            pendingSignal = signal;
+            signal.addEventListener('abort', () => events.push('abort'));
+            return new Promise<ArrayBuffer>(() => {});
+          },
+        },
+      },
+      { lod: { maxInstances: 32_000 } },
+    );
+    pendingInteraction = engine.interaction;
+    const gl = host.querySelector('canvas')!.getContext('webgl2')!;
+    // Inject a real GL_INVALID_ENUM so revoke()'s batchSceneChunks fails the backend.
+    gl.enable(0);
+    engine.setScene(null);
+    engine.dispose();
+    return { events, failedSnapshot };
+  }, delivery());
+  expect(proof).toEqual({
+    events: ['abort', 'failed'],
+    failedSnapshot: {
+      abortedAtFail: true,
+      rotatedAtFail: true,
+      selectionReadableAtFail: true,
+      oldRevokedAtFail: true,
+    },
+  });
 });

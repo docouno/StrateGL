@@ -1,16 +1,19 @@
 import { check } from '../guards.js';
-import { compileWorldPack, placementRequest, resolveAssemblyRender } from '../world/compile.js';
-import { Prisms } from '../world/prisms.js';
-import type { CompiledWorldPack } from '../world/types.js';
+import {
+  compileHeightResolver,
+  defaultPrismsHeightResolver,
+  type HeightResolver,
+} from '../world/heights.js';
 import { leafOf, placeGraph, portalLink, primaryOf } from './layout-graph.js';
 import type { LayoutGraph, LayoutLeaf, LayoutOptions, Point, PortalLink } from './model.js';
 import { encodePyramidPart } from './pyramid-codec.js';
 import {
   snapshotPyramidLimits,
   snapshotPyramidVersion,
-  type StoredEntry,
+  type InternalPyramidEntry,
+  type InternalPyramidSummary,
 } from './pyramid-format.js';
-import type { PyramidObject, PyramidOptions, PyramidRef, PyramidSummary } from './pyramid.js';
+import type { PyramidObject, PyramidOptions, PyramidRef } from './pyramid.js';
 import type { PackedFragment } from './snapshot.js';
 import { buildStaticGrid } from './summary-grid.js';
 import { buildSummaryTree } from './summary-tree.js';
@@ -19,10 +22,11 @@ import { uint32 } from './validation.js';
 
 const NO_PORTS = Object.freeze([]);
 const NO_ATTRIBUTES = Object.freeze({});
+const NO_OBJECTS: readonly PyramidObject[] = Object.freeze([]);
 
 /** Retain the placed entities and their physical anchors, without packing chunks or routes. */
-function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: CompiledWorldPack) {
-  const { order, containers, nodes, landmarks } = placeGraph(graph, layout);
+function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: HeightResolver) {
+  const { order, containers, nodes, landmarks } = placeGraph(graph, layout, false);
   const fragments = new Array<PackedFragment>(order.length);
   const leaves = new Array<LayoutLeaf | null>(order.length);
   const parents = new Int32Array(order.length).fill(-1);
@@ -47,10 +51,7 @@ function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: Com
       const { containerId, attributes = NO_ATTRIBUTES, ports = NO_PORTS } = mark ?? nodes[rank]!;
       const heightEnvelope = Math.fround(item.heightEnvelope);
       maxHeightZ = Math.max(maxHeightZ, item.heightEnvelope, heightEnvelope);
-      const { actualHeight } = resolveAssemblyRender(
-        world,
-        placementRequest(mark?.kind, [spanU, spanV], heightEnvelope, attributes),
-      );
+      const actualHeight = world.height(mark?.kind, heightEnvelope, attributes);
       const object: PyramidObject = {
         id,
         rank,
@@ -79,16 +80,17 @@ function place(graph: LayoutGraph, layout: LayoutOptions | undefined, world: Com
   return { leaves, parents, fragments, direct, containers, nodes, landmarks, objects };
 }
 
-function prepare(graph: LayoutGraph, layout: LayoutOptions | undefined, world: CompiledWorldPack) {
+function prepare(graph: LayoutGraph, layout: LayoutOptions | undefined, world: HeightResolver) {
   const placed = place(graph, layout, world);
   const { leaves, parents, fragments, direct, objects } = placed;
   const { order } = buildSummaryTree(placed, direct);
   uint32(order.length, 'pyramid part count');
   uint32(objects.length, 'pyramid object count');
   // Preorder makes every subtree a single range of this one table, including
-  // terminal parts with no objects. Internal parts never cache their own list.
+  // terminal parts with no objects. Release per-part row arrays immediately.
   const members = new Array<PyramidObject>(objects.length);
   const starts = new Uint32Array(order.length);
+  const rowCounts = new Uint16Array(order.length);
   let terminal = 0;
   let next = 0;
   for (let i = 0; i < order.length; i++) {
@@ -97,22 +99,18 @@ function prepare(graph: LayoutGraph, layout: LayoutOptions | undefined, world: C
     starts[i] = next;
     if (!part.children.length) {
       terminal++;
+      rowCounts[i] = part.rows.length;
       for (const rank of part.rows) {
         members[next++] = objects[rank]!;
       }
+      part.rows = [];
     }
   }
-  return { leaves, parents, fragments, order, members, starts, terminal };
-}
-
-function* range(rows: PyramidObject[], start: number, count: number) {
-  for (let i = start; i < start + count; i++) {
-    yield rows[i]!;
-  }
+  return { leaves, parents, fragments, order, members, starts, rowCounts, terminal };
 }
 
 function physical(
-  kind: PyramidSummary['kind'],
+  kind: InternalPyramidSummary['kind'],
   fragment: PackedFragment,
   parent: PackedFragment | undefined,
   block: LayoutLeaf | null,
@@ -151,8 +149,11 @@ export function buildLayoutPyramid(
 ): PyramidRef {
   const version = snapshotPyramidVersion(options.version);
   const limits = snapshotPyramidLimits(options.limits);
-  const world = compileWorldPack(options.worldPack ?? Prisms);
-  const { leaves, parents, fragments, order, members, starts, terminal } = prepare(
+  const world =
+    options.worldPack === undefined
+      ? defaultPrismsHeightResolver()
+      : compileHeightResolver(options.worldPack);
+  const { leaves, parents, fragments, order, members, starts, rowCounts, terminal } = prepare(
     graph,
     options.layout,
     world,
@@ -160,7 +161,7 @@ export function buildLayoutPyramid(
 
   // Reverse preorder leaves exactly the unclaimed child entries on this stack.
   // An emitted buffer may be transferred even before its siblings are encoded.
-  const ready: StoredEntry[] = [];
+  const ready: InternalPyramidEntry[] = [];
   let nextTerminal = terminal;
   while (order.length) {
     const part = order.pop()!;
@@ -169,7 +170,8 @@ export function buildLayoutPyramid(
     const fragment = fragments[fragmentIndex]!;
     const children = part.children.map(() => ready.pop()!);
     const start = starts[partId]!;
-    const objects = members.slice(start, start + part.rows.length);
+    const rowCount = rowCounts[partId]!;
+    const objects = rowCount ? members.slice(start, start + rowCount) : NO_OBJECTS;
     let count = objects.length;
     let occupiedArea = 0;
     for (const child of children) {
@@ -185,7 +187,7 @@ export function buildLayoutPyramid(
         : objects.map((item) => ({ heightSum: item.height, peak: item })),
     );
     const area = (bounds.maxU - bounds.minU) * (bounds.maxV - bounds.minV);
-    const summary: PyramidSummary = {
+    const summary: InternalPyramidSummary = {
       id: fragment.logicalContainerId,
       fragment,
       kind,
@@ -203,7 +205,7 @@ export function buildLayoutPyramid(
       cells:
         children.length === 1
           ? children[0]!.summary.cells
-          : buildStaticGrid(fragment, bounds, range(members, start, count), peak, false, count),
+          : buildStaticGrid(fragment, bounds, members, start, start + count, peak, false),
       ...physical(
         kind,
         fragment,
@@ -222,14 +224,14 @@ export function buildLayoutPyramid(
       childCount: children.length,
       summary,
     };
-    const { ref, buffer, size } = encodePyramidPart(
+    const { ref, buffer } = encodePyramidPart(
       { ...entry, worldPackId: world.id, children, objects },
       version,
       partId,
       limits,
     );
     emit(ref, buffer);
-    ready.push({ ...entry, ref, size });
+    ready.push({ ...entry, ref });
   }
   return ready[0]!.ref;
 }

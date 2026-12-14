@@ -13,29 +13,8 @@ async function read(path, budget, signal) {
   return buffer;
 }
 
-// The descriptor has the same UTF-16LE representation charged by the builder.
 function descriptor(buffer) {
-  const view = new DataView(buffer);
-  let offset = 0;
-  const u32 = () => {
-    const value = view.getUint32(offset, true);
-    offset += 4;
-    return value;
-  };
-  const version = {};
-  for (const field of ['source', 'view', 'data', 'access', 'layout']) {
-    let value = '';
-    for (let i = u32(); i > 0; i--) {
-      value += String.fromCharCode(view.getUint16(offset, true));
-      offset += 2;
-    }
-    version[field] = value;
-  }
-  const ref = { version, partId: u32(), byteLength: u32(), recordCount: u32() };
-  if (offset !== buffer.byteLength) {
-    throw new Error('Invalid descriptor');
-  }
-  return ref;
+  return JSON.parse(new TextDecoder().decode(buffer));
 }
 
 export function start({ limits, maxInstances, mode }) {
@@ -96,13 +75,13 @@ export function start({ limits, maxInstances, mode }) {
     let reads = 0;
     const source = {
       root,
-      async loadChildren(request, signal) {
+      async loadPart(request, signal) {
         requests.push(request);
         if (++reads !== 1 || request.partId !== root.partId || !(signal instanceof AbortSignal)) {
           throw new Error('Unexpected detail read');
         }
         mark('request');
-        const packet = await read(path + request.partId, limits.maxBytes - ref.byteLength, signal);
+        const packet = await read(path + request.partId, limits.maxBytes, signal);
         mark('received');
         return packet;
       },

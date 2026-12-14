@@ -44,7 +44,7 @@ function save() {
 }
 save(); // Record the limits before generation or any read.
 
-const sampleInterval = 8192;
+const sampleInterval = 256;
 const memory = (report.memory = {
   method:
     'Node process, byte samples at phase boundaries and per packet interval. RSS high-water mark in KiB on Linux.',
@@ -77,48 +77,6 @@ function distribution(rows) {
     p99: percentile(0.99),
     max: rows.at(-1),
   };
-}
-
-// Read the wire directory independently to include index, padding and repeated
-// rows in the accounting. No private builders or validators in this probe.
-const sections = [
-  'strings',
-  'entries',
-  'summaries',
-  'fragments',
-  'portals',
-  'points',
-  'leaves',
-  'grids',
-  'objects',
-  'attributes',
-  'ports',
-  'cells',
-  'runs',
-  'indexRef',
-  'sizes',
-  'index',
-];
-
-function breakdown(buffer, ref) {
-  const view = new DataView(buffer);
-  assert.equal(view.getUint32(16, true), sections.length);
-  const bytes = 56 + sections.length * 12;
-  const rows = 1 + sections.length;
-  const tables = { metadata: { byteLength: bytes, recordCount: rows } };
-  let used = bytes;
-  let records = rows;
-  for (const [i, name] of sections.entries()) {
-    const byteLength = view.getUint32(56 + i * 12 + 4, true);
-    const recordCount = view.getUint32(56 + i * 12 + 8, true);
-    tables[name] = { byteLength, recordCount };
-    used += byteLength;
-    records += recordCount;
-  }
-  assert(used <= buffer.byteLength);
-  assert.equal(records, ref.recordCount);
-  tables.padding = { byteLength: buffer.byteLength - used, recordCount: 0 };
-  return tables;
 }
 
 function check(ref, opening) {
@@ -218,7 +176,6 @@ function build(name, graph, version, file) {
     const before = performance.now();
     const buffer = read(root);
     result.rootReadMs = performance.now() - before;
-    result.sections = breakdown(buffer, root);
     writeFileSync(join(directory, name + '.bin'), new Uint8Array(buffer));
     const expected = { kind: 'root', ref: root };
     assert.throws(
@@ -236,6 +193,7 @@ function build(name, graph, version, file) {
     );
     const begin = performance.now();
     const part = openPyramidPart(buffer, expected, limits);
+    result.index = { ...part.index };
     let reads = 0;
     function child(entry) {
       if (++reads % sampleInterval === 0) {

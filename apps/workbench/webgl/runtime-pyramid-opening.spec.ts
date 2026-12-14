@@ -146,10 +146,11 @@ for (const mode of ['plan', 'isometric'] as const) {
         engine.flyTo({ centerU: 3, centerV: 1, zoom: 32 }, 0);
         const frame = step().frameId;
         const before = origin();
-        engine.setScene(prepare(large));
+        const lod = { maxInstances: 6 };
+        engine.setScene(prepare(large), { lod });
         await Promise.resolve();
         const failed = step();
-        engine.setScene(scene);
+        engine.setScene(scene, { lod });
         await Promise.resolve();
         return {
           frame,
@@ -177,7 +178,7 @@ for (const mode of ['plan', 'isometric'] as const) {
       const { engine, step } = window.runtimeLab;
       const { scene, calls } = window.pyramidLab;
       const before = engine.project(0, 0, 0, { x: 0, y: 0 });
-      engine.setScene(scene);
+      engine.setScene(scene, { lod: { maxInstances: 32_000 } });
       await Promise.resolve();
       engine.flyTo({ centerU: 1_000_000, centerV: 0, zoom: 32 }, 1);
       const stats = step(32);
@@ -207,12 +208,13 @@ test('fits after a projection switch and when the old view only touches the root
       const { calls, scene, prepare } = window.pyramidLab;
       const project = (u: number, v: number) => engine.project(u, v, 0, { x: 0, y: 0 });
       const origin = project(0, 0);
+      const lod = { maxInstances: 32_000 };
       engine.flyTo({ centerU: -10, centerV: 5, zoom: 32 }, 0);
-      engine.setScene(scene);
+      engine.setScene(scene, { lod });
       await Promise.resolve();
       step();
       const refitted = project(0, 0);
-      engine.setScene(prepare(other));
+      engine.setScene(prepare(other), { lod });
       await Promise.resolve();
       engine.setViewMode('isometric');
       const stats = step();
@@ -250,17 +252,21 @@ test('a stale rejection cannot overwrite the installation started by its own con
   await page.evaluate(() => {
     const { engine } = window.runtimeLab;
     const { scene } = window.pyramidLab;
+    const lod = { maxInstances: 32_000 };
     // Exercise malformed rejection reasons from untyped suppliers.
     const reason = {
       toString() {
-        engine.setScene(scene);
+        engine.setScene(scene, { lod });
         return 'stale';
       },
     } as unknown as Error;
-    engine.setScene({
-      limits: scene.limits,
-      source: { root: scene.source.root, loadChildren: () => Promise.reject(reason) },
-    });
+    engine.setScene(
+      {
+        limits: scene.limits,
+        source: { root: scene.source.root, loadPart: () => Promise.reject(reason) },
+      },
+      { lod },
+    );
   });
   await ready(page);
   expect(await page.evaluate(() => window.pyramidLab.states)).toEqual([
@@ -274,10 +280,13 @@ test('a stale rejection cannot overwrite the installation started by its own con
     const { engine, ticks } = window.runtimeLab;
     const { scene } = window.pyramidLab;
     const reason = Object.create(null) as Error;
-    engine.setScene({
-      limits: scene.limits,
-      source: { root: scene.source.root, loadChildren: () => Promise.reject(reason) },
-    });
+    engine.setScene(
+      {
+        limits: scene.limits,
+        source: { root: scene.source.root, loadPart: () => Promise.reject(reason) },
+      },
+      { lod: { maxInstances: 32_000 } },
+    );
     await ticks(1);
     return engine.getStats().pyramid?.error?.message;
   });
@@ -296,7 +305,7 @@ test('an abort listener cannot capture authority over the next installation', as
       aborted = true;
       captured = engine.interaction;
     });
-    engine.setScene(scene);
+    engine.setScene(scene, { lod: { maxInstances: 32_000 } });
     await Promise.resolve();
     step();
     let rejected = false;
@@ -436,7 +445,7 @@ for (const mode of ['plan', 'isometric'] as const) {
       async ({ gap, mode }) => {
         const { engine, pixel, step } = window.runtimeLab;
         engine.flyTo({ centerU: 3.5, centerV: gap / 2 + 5, zoom: mode === 'plan' ? 64 : 8192 }, 0);
-        engine.setScene(window.pyramidLab.scene);
+        engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32_000 } });
         await Promise.resolve();
         const stats = step();
         return {
@@ -486,7 +495,7 @@ for (const mode of ['plan', 'isometric'] as const) {
               },
               0,
             );
-            engine.setScene(window.pyramidLab.scene);
+            engine.setScene(window.pyramidLab.scene, { lod: { maxInstances: 32_000 } });
             await Promise.resolve();
             step();
             // All three points lie within the center texels of the lit indicator.
@@ -515,13 +524,14 @@ for (const mode of ['plan', 'isometric'] as const) {
           engine.flyTo({ centerU: 3, centerV: 1, zoom: 32 }, 0);
           step();
           const before = point();
+          const lod = { maxInstances: 32_000 };
           const results = [];
           for (const loaded of [false, true]) {
-            engine.setScene(prepare(next));
+            engine.setScene(prepare(next), { lod });
             if (loaded) {
               await Promise.resolve();
             }
-            engine.setScene(scene);
+            engine.setScene(scene, { lod });
             await Promise.resolve();
             results.push({ state: step().pyramid?.state, point: point() });
           }
@@ -546,17 +556,21 @@ for (const mode of ['plan', 'isometric'] as const) {
         engine.flyTo({ centerU: 3, centerV: 1, zoom: 32 }, 0);
         step();
         const before = point();
-        engine.setScene({
-          ...scene,
-          source: {
-            root: scene.source.root,
-            loadChildren: () => Promise.reject(new Error('retry')),
+        const lod = { maxInstances: 32_000 };
+        engine.setScene(
+          {
+            ...scene,
+            source: {
+              root: scene.source.root,
+              loadPart: () => Promise.reject(new Error('retry')),
+            },
           },
-        });
+          { lod },
+        );
         await Promise.resolve();
         await Promise.resolve();
         const failed = engine.getStats().pyramid?.state;
-        engine.setScene(scene);
+        engine.setScene(scene, { lod });
         await Promise.resolve();
         return { before, failed, ready: step().pyramid?.state, after: point() };
       });
@@ -580,7 +594,7 @@ test('reads the new root even if the loading observer throws', async ({ page }) 
     };
     let threw = false;
     try {
-      engine.setScene(lab.scene);
+      engine.setScene(lab.scene, { lod: { maxInstances: 32_000 } });
     } catch (error) {
       threw = (error as Error).message === 'test observer';
     }

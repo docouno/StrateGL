@@ -1,6 +1,6 @@
 import type { TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, HIDDEN, OPEN, SUMMARY } from '../layout/detail.js';
-import { SLOT_PITCH } from '../layout/shelves.js';
+import { SLOT_PITCH } from '../layout/summary-partition.js';
 import type { SummaryTree, SummaryRegion } from '../layout/summary.js';
 import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import {
@@ -8,6 +8,7 @@ import {
   intersects,
   reserveMargin,
   visibleContent,
+  visibleFrontier,
   visibleGround,
   visiblePyramidVolume,
   visibleRank,
@@ -101,11 +102,18 @@ export function visibleExtent(
       } else if (child.children.length) {
         i++;
         continue;
-      } else if (!child.rows.length && child.kind === 'direct' && child.peak) {
-        // A visible promoted object witnesses a slot pitch in a partially
-        // loaded direct branch. A group alone cannot prove a primary's size.
-        if (visibleContent(index, camera, child.peak.rank, 0)) {
-          best = SLOT_PITCH;
+      } else if (child.unloaded) {
+        // An unloaded frontier exposes its peak and summary support runs.
+        // Any visible member witnesses at least one slot pitch (or peak span in a group).
+        const frontier = visibleFrontier(index, child, camera);
+        if (frontier) {
+          const witnessed =
+            child.kind === 'group' && frontier === 2 && child.peak
+              ? Math.min(child.extent, Math.max(SLOT_PITCH, child.peak.spanU, child.peak.spanV))
+              : Math.min(child.extent, SLOT_PITCH);
+          if (witnessed > best) {
+            best = witnessed;
+          }
         }
       } else {
         for (const rank of child.rows) {
@@ -342,8 +350,7 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
     function offer(i: number): void {
       const part = regions[i]!;
       const full = level[i] === COARSE;
-      // The root response contains exactly one complete replacement.
-      if (precomputed && (i !== root || full)) {
+      if (part.unloaded || (full && model.coarseOnly)) {
         return;
       }
       const retained = full ? previous?.fullOrder[i] : previous?.openOrder[i];
@@ -454,9 +461,12 @@ export function createSelector(index: TargetIndex, model: SummaryTree): Selector
           continue;
         }
         if (!summaryVisible) {
-          // A retry reserves 2% of its own limit. The other 49 shares pay for the cut.
+          if (!reaches(queue.measure[i]!, OPEN_PITCH)) {
+            return hideRoot(null);
+          }
+          // A fresh retry opens without retained priority and reserves 2% of its own limit.
           const floor = Math.ceil(nextCost / (RESERVE_DENOMINATOR - 1));
-          return hideRoot(nextCost + (hold ? Math.max(floor, nextReserve) : 0));
+          return hideRoot(nextCost + (growing ? Math.max(floor, nextReserve) : 0));
         }
         deferred[rejected++] = i;
         continue;
