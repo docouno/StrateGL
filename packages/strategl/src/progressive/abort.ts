@@ -63,5 +63,10 @@ export function listenForAbort(
     release();
     return;
   }
+  if (dependent.aborted) {
+    release();
+    abort();
+    return;
+  }
   return { signal: dependent, release };
 }

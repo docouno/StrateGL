@@ -183,6 +183,7 @@ test('keeps keyboard focus while restoring a graph after benchmark cancellation'
   const run = page.getByRole('button', { name: 'Run benchmark' });
   await run.press('Enter');
   await expect(page.getByRole('button', { name: 'Cancel benchmark' })).toBeFocused();
+  await expect.poll(() => page.evaluate(() => window.appTrace.readTarget!('tower'))).toBeNull();
   await page.keyboard.press('Enter');
   await expect.poll(() => pending.evaluate((delivery) => delivery.held())).toBe(true);
   await page.clock.resume();

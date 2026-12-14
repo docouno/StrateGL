@@ -48,14 +48,15 @@ describe('loading the benchmark', () => {
     const loadBenchmark = vi.fn(() => pending);
     render(<Workbench loadBenchmark={loadBenchmark} />);
     await screen.findByRole('button', { name: 'Revoke access' });
+    const setQuiet = vi.spyOn(openSessionMock.mock.calls[0]![2], 'setQuiet');
     fireEvent.click(screen.getByRole('button', { name: 'Run benchmark' }));
     expect(loadBenchmark).toHaveBeenCalledOnce();
     const cancel = screen.getByRole('button', { name: 'Cancel benchmark' });
-    return { apply, cancel, pending, resolve, reject };
+    return { apply, cancel, pending, resolve, reject, setQuiet };
   }
 
-  it('cancels before the module arrives without running or restoring the graph', async () => {
-    const { apply, cancel, pending, resolve } = await startLoading();
+  it('cancels a pending import without silencing the HUD or restoring the graph', async () => {
+    const { apply, cancel, pending, resolve, setQuiet } = await startLoading();
     fireEvent.click(cancel);
     const run = await screen.findByRole('button', { name: 'Run benchmark' });
     expect(document.activeElement).toBe(run);
@@ -68,6 +69,7 @@ describe('loading the benchmark', () => {
       await pending;
     });
     expect(runBenchmark).not.toHaveBeenCalled();
+    expect(setQuiet).not.toHaveBeenCalled();
     expect(apply).not.toHaveBeenCalled();
     expect(screen.queryByRole('alert')).toBeNull();
   });

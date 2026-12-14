@@ -277,6 +277,7 @@ async function hashPorts(
   hasher.byte(6);
   hasher.u32(len);
   for (let i = 0; i < len; i++) {
+    signal.throwIfAborted();
     check(Object.hasOwn(ports, i), 'Sparse graph cache ports');
     const p = ports[i]!;
     check(hasPlainObject(p), 'Invalid graph cache port');
@@ -297,7 +298,10 @@ function* hashAttributes(
   attrs: Attributes,
   signal: AbortSignal,
 ): Generator<Promise<void>, void> {
-  check(isPlainObject(attrs), 'Invalid graph cache attributes');
+  check(
+    isPlainObject(attrs) && Object.prototype.toString.call(attrs) === '[object Object]',
+    'Invalid graph cache attributes',
+  );
   const keys = Object.keys(attrs).sort();
   hasher.byte(8);
   hasher.u32(keys.length);
@@ -534,8 +538,15 @@ export async function fingerprint(
   hasher.f64(reserveRatio);
   const canonicalPack = snapshotWorldPack(pack);
   await hashGeneric(hasher, canonicalPack, signal);
+  signal.throwIfAborted();
   for (const step of hashGraphInput(hasher, source.input, signal)) {
+    if (signal.aborted) {
+      // A getter can cancel while the generator starts this promise.
+      void step.catch(() => {});
+      signal.throwIfAborted();
+    }
     await step;
+    signal.throwIfAborted();
   }
   return hasher.finish(signal);
 }
@@ -949,7 +960,7 @@ function* cloneWireMetadata(
     }
     check(Object.hasOwn(rawRows, i), 'Sparse fragment rows');
     const f = rawRows[i]!;
-    check(isPlainObject(f), 'Invalid fragment row');
+    check(isPlainObject(f) && !('ports' in f), 'Invalid fragment row');
     const { u, v, spanU, spanV, bounds: rawBounds } = f;
     check(isPlainObject(rawBounds), 'Invalid fragment row');
     const { minU, minV, minZ, maxU, maxV, maxHeightZ } = rawBounds;
@@ -981,7 +992,7 @@ function* cloneWireMetadata(
     }
     check(Object.hasOwn(rawRegions, i), 'Sparse summary regions');
     const r = rawRegions[i]!;
-    check(isPlainObject(r), 'Invalid summary region');
+    check(isPlainObject(r) && !('unloaded' in r), 'Invalid summary region');
     const {
       kind,
       fragmentIndex,

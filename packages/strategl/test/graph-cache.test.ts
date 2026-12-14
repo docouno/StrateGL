@@ -181,6 +181,20 @@ it('rejects a cached overview index with chunkCount and recomputes the graph', a
   }
 });
 
+it.each(['ports', 'unloaded'])('rejects cached %s before projecting metadata', async (field) => {
+  const saved = (await saveSnapshot(version, 'key', result(), signal)) as StoredGraphSnapshot;
+  if (field === 'ports') {
+    Object.assign(saved.payload.snapshot.fragments.rows[0]!, { ports: [] });
+  } else {
+    Object.assign(saved.payload.model.regions[0]!, { unloaded: false });
+  }
+  const captured = captureSnapshot(saved, version);
+  assert(typeof captured !== 'string');
+  await expect(materializeSnapshot(captured, signal)).rejects.toThrow(
+    field === 'ports' ? 'Invalid fragment row' : 'Invalid summary region',
+  );
+});
+
 it('stores compact independent wire buffers and restores an identical complete delivery', async () => {
   const artifact = result();
   const key = await fingerprint(source, Prisms, signal);
@@ -343,6 +357,54 @@ it('fingerprints shared input records and arrays by value', async () => {
     fingerprint({ input: { ...input, nodes: [first, node] } }, Prisms, signal);
   expect(await key(second)).toBe(await key(structuredClone(second)));
 });
+
+it.each(['attributes', 'metadata'])(
+  'rejects custom tags on %s during fingerprinting',
+  async (field) => {
+    const graph = structuredClone(input);
+    const record = field === 'attributes' ? graph.nodes[0]!.attributes! : graph.edges[0]!.metadata;
+    Object.defineProperty(record, Symbol.toStringTag, { value: 'Custom' });
+    await expect(fingerprint({ input: graph }, Prisms, signal)).rejects.toThrow(
+      'Invalid graph cache attributes',
+    );
+  },
+);
+
+it.each(['pack', 'first port', 'last port', 'port getter'])(
+  'stops before reading nodes when cancelled while hashing the %s',
+  async (phase) => {
+    const owner = new AbortController();
+    const reason = new Error('Opening stopped');
+    const cancel = () => queueMicrotask(() => owner.abort(reason));
+    const readNode = vi.fn(() => input.nodes[0]);
+    const nodes = input.nodes.slice();
+    Object.defineProperty(nodes, 0, { get: readNode });
+    const port = input.nodes[0]!.ports![0]!;
+    const ports = [port];
+    const readPort = vi.fn(() => ({ ...port, id: 'second' }));
+    Object.defineProperty(ports, 0, {
+      get() {
+        if (phase === 'port getter') {
+          owner.abort(reason);
+        } else {
+          cancel();
+        }
+        return port;
+      },
+    });
+    if (phase === 'first port' || phase === 'port getter') {
+      Object.defineProperty(ports, 1, { get: readPort });
+    }
+    const containers = phase === 'pack' ? input.containers : [{ ...input.containers[0]!, ports }];
+    const pending = fingerprint({ input: { ...input, containers, nodes } }, Prisms, owner.signal);
+    if (phase === 'pack') {
+      cancel();
+    }
+    await expect(pending).rejects.toBe(reason);
+    expect(readPort).not.toHaveBeenCalled();
+    expect(readNode).not.toHaveBeenCalled();
+  },
+);
 
 it('stops hashing a revoked input between pages', async () => {
   const owner = new AbortController();

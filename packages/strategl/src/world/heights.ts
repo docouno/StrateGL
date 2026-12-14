@@ -280,11 +280,15 @@ function resolveRuleHeight(
 ): number {
   const { stageAttr, heightAttr } = rule;
   const stageValue =
-    stageAttr !== undefined && attributes !== undefined && Object.hasOwn(attributes, stageAttr)
+    stageAttr !== undefined &&
+    attributes !== undefined &&
+    Object.prototype.propertyIsEnumerable.call(attributes, stageAttr)
       ? attributes[stageAttr]
       : undefined;
   const heightValue =
-    heightAttr !== undefined && attributes !== undefined && Object.hasOwn(attributes, heightAttr)
+    heightAttr !== undefined &&
+    attributes !== undefined &&
+    Object.prototype.propertyIsEnumerable.call(attributes, heightAttr)
       ? attributes[heightAttr]
       : undefined;
   return resolveRuleHeightValues(rule, envelopeF32, stageValue, heightValue);

@@ -336,8 +336,8 @@ export function snapshotWorldPack(rawPack: WorldPack): WorldPack {
     tiles.push({
       id: own(tile, 'id') as string,
       tintSource: (rawTint === undefined ? 'accent' : rawTint) as 'accent' | 'outline',
-      albedo: albedo.slice(),
-      masks: masks.slice(),
+      albedo: new Uint8Array(albedo),
+      masks: new Uint8Array(masks),
     });
   });
 

@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { expect, it } from 'vitest';
 import {
   type EngineOptions,
@@ -39,7 +40,7 @@ import {
   verifyWorkerDelivery,
 } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
-import { decodeCells } from '../src/progressive/wire-cells.js';
+import { decodeCells, encodeCells } from '../src/progressive/wire-cells.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { groundTileStep } from '../src/runtime/ground.js';
 import { extractGraphColumns } from '../src/worker/input.js';
@@ -90,6 +91,95 @@ it('handles distinct tall non-unit footprints without shape key collisions in li
   const { overview, complete, meta } = completeFor(graph);
   expect(() => drain(verifyWorkerDelivery(overview, graph, {}, meta))).not.toThrow();
   expect(() => drain(verifyWorkerDelivery(complete, graph, {}, meta, overview))).not.toThrow();
+});
+
+it('enforces the page height bound for wire and live summary cells', () => {
+  const graph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'a', containerId: 'root' }],
+    landmarks: [],
+    edges: [],
+  };
+  const { overview, meta } = completeFor(graph);
+  const cell = overview.root.cells[0]!;
+  expect(cell.count).toBe(1);
+  const verify = () => drain(verifyWorkerDelivery(overview, graph, {}, meta));
+  const decode = () => drain(decodeCells(encodeCells([cell])));
+  Object.assign(cell, { meanHeight: 1e20 });
+  expect(verify).toThrow('Invalid summary grid cell');
+  Object.assign(cell, { heightSum: 1e20 });
+  expect(decode).toThrow('Invalid summary cell values');
+
+  const pair = { ...graph, nodes: [...graph.nodes, { id: 'b', containerId: 'root' }] };
+  const two = completeFor(pair);
+  const block = two.overview.root.cells[0]!;
+  expect(block.blockCount).toBe(1);
+  Object.assign(block, { blockHeight: block.bounds.maxHeightZ * (1 + 1e-9) });
+  expect(() => drain(decodeCells(encodeCells([block])))).toThrow('Invalid summary cell values');
+  expect(() => drain(verifyWorkerDelivery(two.overview, pair, {}, two.meta))).toThrow(
+    'Invalid summary grid cell',
+  );
+});
+
+it('checks the overview peak against its source footprint and Float32 envelope', () => {
+  const graph: LayoutGraph = {
+    containers: [
+      {
+        id: 'root',
+        parentId: null,
+        ports: [{ id: 'p', side: 'uMin', u: 0, v: 0, z: 2 }],
+      },
+    ],
+    nodes: [{ id: 'a', containerId: 'root', footprint: [129, 1] }],
+    landmarks: [],
+    edges: [],
+  };
+  const { overview, meta } = completeFor(graph);
+  expect(overview.root.cells[0]!.far).toBe(true);
+  expect(() => drain(verifyWorkerDelivery(overview, graph, {}, meta))).not.toThrow();
+  for (const change of [
+    { heightEnvelope: 0.5 },
+    { heightEnvelope: 1 + 2 ** -24 + 2 ** -25 },
+    { spanU: 128 },
+  ]) {
+    const forged = structuredClone(overview);
+    Object.assign(forged.root.peak!, change);
+    expect(() => drain(verifyWorkerDelivery(forged, graph, {}, meta))).toThrow(
+      'Invalid overview peak',
+    );
+  }
+});
+
+it('checks chunk grid positions and clipped ground rows at a shifted origin', () => {
+  const graph: LayoutGraph = {
+    containers: [
+      {
+        id: 'root',
+        parentId: null,
+        ports: [{ id: 'p', side: 'vMin', u: 0, v: 0, z: 2 }],
+      },
+    ],
+    nodes: [{ id: 'a', containerId: 'root', footprint: [24, 24] }],
+    landmarks: [],
+    edges: [],
+  };
+  const layout = { origin: { u: -31, v: 17 } };
+  const { complete, meta } = completeFor(graph, layout);
+  const verify = () => drain(verifyWorkerDelivery(complete, graph, layout, meta));
+  expect(verify).not.toThrow();
+  const chunk = complete.snapshot.chunks.at(-1)!;
+  const { cellU, origin, ground } = chunk;
+  Object.assign(chunk, { cellU: Number.MAX_SAFE_INTEGER });
+  expect(verify).toThrow('Invalid graph chunk');
+  Object.assign(chunk, { cellU });
+  origin[0]!++;
+  expect(verify).toThrow('Invalid graph chunk');
+  origin[0]!--;
+  ground.minU[0] = ground.maxU[0]!;
+  expect(verify).toThrow('Invalid graph ground row');
+  ground.minU[0] = -2e38;
+  ground.maxU[0] = 2e38;
+  expect(verify).toThrow('Invalid graph ground row');
 });
 
 it('rejects malformed hierarchy, runs, owners, chunk counts, and mutated same-realm SpatialIndex in live validators', () => {
@@ -246,6 +336,15 @@ const spatialGraph: LayoutGraph = {
   edges: [],
 };
 
+it('hydrates the overview root by index even when a frozen container table hides it', () => {
+  const { overview } = completeFor(spatialGraph);
+  const containers = spatialGraph.containers.slice();
+  Object.defineProperty(containers, Symbol.iterator, { value: () => [][Symbol.iterator]() });
+  const graph = { ...spatialGraph, containers: Object.freeze(containers) };
+  const restored = drain(fromWire(toWire(overview), graph));
+  expect(restored).toMatchObject({ phase: 'overview', root: { id: 'root' } });
+});
+
 it('rejects a spatial index from the same graph at a different origin', () => {
   const { complete, meta } = completeFor(spatialGraph);
   const layout = { origin: { u: 64, v: 64 } };
@@ -340,6 +439,19 @@ it('rejects detached sibling chunk buffers inside focusTargetInfo/presentedInfo 
   const siblingOriginBuf = snapshot.chunks[chunkN2]!.origin.buffer;
   structuredClone(siblingOriginBuf, { transfer: [siblingOriginBuf] });
   expect(() => focusTargetInfo(index, targetN0, false)).toThrow(/detached/i);
+});
+
+it('copies material bytes from Node buffers when capturing a WorldPack', () => {
+  const pack = structuredClone(Prisms);
+  const tile = pack.materials.tiles[0]!;
+  const albedo = Buffer.from(tile.albedo);
+  const masks = Buffer.from(tile.masks);
+  Object.assign(tile, { albedo, masks });
+  const captured = snapshotWorldPack(pack).materials.tiles[0]!;
+  albedo.fill(0);
+  masks.fill(0);
+  expect(captured.albedo).toEqual(Prisms.materials.tiles[0]!.albedo);
+  expect(captured.masks).toEqual(Prisms.materials.tiles[0]!.masks);
 });
 
 it('handles extra host methods, non-enumerable declared WorldPack fields, and strict PageHasher types', async () => {

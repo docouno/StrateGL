@@ -18,7 +18,7 @@ import type { CompleteDelivery, VerifiedOverviewDelivery } from '../src/progress
 import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire, wireTransfers } from '../src/progressive/wire.js';
 import { extractGraphColumns } from '../src/worker/input.js';
-import { defaultPrismsHeightSpec } from '../src/world/heights.js';
+import { defaultPrismsHeightSpec, resolveSpecHeight } from '../src/world/heights.js';
 import { ISO_HEIGHT } from '../src/viewport/geometry.js';
 import { compileWorldPack, resolveAssemblyRender } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
@@ -120,6 +120,7 @@ it('ignores a non-enumerable metric in Prisms stages, heights and peak selection
   } as const;
   const baseline = world.resolve(request);
   const height = resolveAssemblyRender(world, request).actualHeight;
+  expect(resolveSpecHeight(defaultPrismsHeightSpec(), undefined, 1, attributes)).toBe(height);
   const resolved = world.resolve({ ...request, attributes });
   expect(resolved.stage).toBe(baseline.stage);
   expect(resolved.scale).toEqual(baseline.scale);
@@ -173,6 +174,32 @@ it.each(['containers', 'nodes', 'landmarks', 'edges'] as const)(
     );
   },
 );
+
+it('preserves exact near region totals through placement and height edits', () => {
+  const graph = {
+    ...unitGraph(0),
+    nodes: [6, 0.03, 0.03].map((heightEnvelope, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      heightEnvelope,
+    })),
+  };
+  const { overview, complete } = deliveries(graph);
+  const root = complete.model.regions[0]!;
+  expect(root.cells[0]!.far).toBe(false);
+  expect(root.heightSum).toBe(overview.root.heightSum);
+  expect(root.meanHeight).toBe(overview.root.meanHeight);
+
+  const spec = defaultPrismsHeightSpec();
+  const model = buildSummaries(complete.snapshot, ({ chunk, row }) => {
+    const columns = complete.snapshot.chunks[chunk]!.nodes;
+    return resolveSpecHeight(spec, undefined, columns.heightEnvelope[row]!, undefined);
+  });
+  model.preparePatch('n0', 0)!.commit();
+  model.preparePatch('n0', root.peak!.height)!.commit();
+  expect(model.regions[0]!.heightSum).toBe(root.heightSum);
+  expect(model.regions[0]!.meanHeight).toBe(root.meanHeight);
+});
 
 it('reduces near cell heights in exactly the same order before and after placement', () => {
   const heights = [1, 0.375, ...new Array<number>(6).fill(2 ** -54)];

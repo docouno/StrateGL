@@ -10,6 +10,7 @@ import {
 import { drain } from '../layout/steps.js';
 import { RUN_STRIDE, type SummaryCell } from '../layout/summary.js';
 import { fitsVolumeCoordinate, fitsVolumeExtent, fitsWorldOrigin } from '../render/limits.js';
+import { upper } from '../viewport/geometry.js';
 
 export interface CellTable {
   readonly values: Float64Array<ArrayBuffer>;
@@ -36,7 +37,7 @@ export function validateCellScalars(
   message: string,
 ): void {
   const area = spanU * spanV;
-  const maxZBound = Math.max(maxHeightZ, Math.fround(maxHeightZ));
+  const maxZBound = upper(upper(maxHeightZ));
   check(
     Number.isFinite(u) &&
       u >= 0 &&
@@ -58,6 +59,7 @@ export function validateCellScalars(
       count <= 0xffff_ffff &&
       Number.isFinite(heightSum) &&
       heightSum >= 0 &&
+      (count === 0 || (fitsVolumeExtent(heightSum / count) && heightSum / count <= maxZBound)) &&
       Number.isFinite(maxHeight) &&
       maxHeight >= 0 &&
       fitsVolumeExtent(maxHeight) &&
@@ -68,7 +70,7 @@ export function validateCellScalars(
       Number.isFinite(blockHeight) &&
       blockHeight >= 0 &&
       fitsVolumeExtent(blockHeight) &&
-      blockHeight <= maxZBound * (1 + 1e-9) &&
+      blockHeight <= maxZBound &&
       (count > 0 || (heightSum === 0 && maxHeight === 0)) &&
       (blockCount > 0 || blockHeight === 0) &&
       Number.isSafeInteger(peakOffset) &&

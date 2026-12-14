@@ -17,7 +17,8 @@ import { buildTargetDataFromSnapshot } from '../src/progressive/validate-deliver
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
 import { createWebGL2Backend } from '../src/render/webgl2.js';
-import { mount, type PyramidScene } from '../src/runtime/engine.js';
+import { worldPalette } from '../src/runtime/appearance.js';
+import { mount, type EngineInteraction, type PyramidScene } from '../src/runtime/engine.js';
 import * as hosts from '../src/runtime/graph-host.js';
 import { prepareGraphScene } from '../src/runtime/graph-scene.js';
 import * as ground from '../src/runtime/ground.js';
@@ -155,7 +156,26 @@ it('rejects a null initial scene but permits clearing a mounted scene', () => {
   try {
     engine.setScene(null);
     expect(engine.interaction.installation).toBeNull();
+    expect(() => engine.interaction.subscribe(() => {})).toThrow('No current interaction');
     expect(engine.getStats().pyramid).toBeNull();
+  } finally {
+    engine.dispose();
+  }
+});
+
+it('keeps the interaction captured during pyramid abort detached from the new graph', () => {
+  let stale!: EngineInteraction;
+  const engine = mount(container(), {
+    scene: pendingPyramid(() => {
+      stale = engine.interaction;
+    }),
+    lod,
+  });
+  try {
+    const installation = engine.setGraph({ input: summaryGraph(), version }, { lod });
+    expect(engine.interaction.installation).toBe(installation);
+    expect(() => stale.sync({ installation })).toThrow('No current interaction');
+    expect(() => stale.subscribe(() => {})).toThrow('No current interaction');
   } finally {
     engine.dispose();
   }
@@ -163,6 +183,8 @@ it('rejects a null initial scene but permits clearing a mounted scene', () => {
 
 it('revokes an incoming graph synchronously from the outgoing pyramid abort', async () => {
   const events: GraphState[] = [];
+  const updates: EngineInteraction['installation'][] = [];
+  let revokedInteraction: EngineInteraction | undefined;
   const workerFactory = vi.fn(() => {
     throw new Error('Unexpected worker start');
   });
@@ -170,12 +192,21 @@ it('revokes an incoming graph synchronously from the outgoing pyramid abort', as
     scene: pendingPyramid(() => engine.revokeGraph()),
     lod,
     workerFactory,
-    onGraphState: (event) => events.push(event),
+    onGraphState(event) {
+      events.push(event);
+      if (event.stage === 'revoked') {
+        expect(engine.interaction.installation).toBeNull();
+        engine.interaction.subscribe(() => updates.push(engine.interaction.installation));
+        revokedInteraction = engine.interaction;
+      }
+    },
   });
   try {
     expect(engine.getStats().pyramid?.state).toBe('loading');
     const installation = engine.setGraph({ input: summaryGraph(), version }, { lod });
     expect(engine.interaction.installation).toBeNull();
+    expect(engine.interaction).toBe(revokedInteraction);
+    expect(engine.interaction.subscribe(() => {})).toBeTypeOf('function');
     expect(events).toEqual([{ stage: 'revoked', installation }]);
     await Promise.resolve();
     expect(workerFactory).not.toHaveBeenCalled();
@@ -183,6 +214,10 @@ it('revokes an incoming graph synchronously from the outgoing pyramid abort', as
     expect(events).toHaveLength(1);
     expect(engine.interaction.installation).toBeNull();
     expect(() => engine.panBy(1, 1)).toThrow('Engine has no active scene');
+    const next = engine.setGraph({ input: summaryGraph(), version }, { lod });
+    expect(engine.interaction).toBe(revokedInteraction);
+    expect(engine.interaction.installation).toBe(next);
+    expect(updates.at(-1)).toBe(next);
   } finally {
     engine.dispose();
   }
@@ -380,6 +415,7 @@ function lazyView(delivery: GraphDelivery, camera: ViewportCamera) {
   const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
   function draw(budget: number) {
     const chunks: string[] = [];
+    const paint = worldPalette(world, camera.mode, 'dark', false, camera.cellPitchCss(1));
     const frame = createLodFrame(
       { ...binding.lod, budget },
       index,
@@ -388,7 +424,8 @@ function lazyView(delivery: GraphDelivery, camera: ViewportCamera) {
         camera,
         widthPx: camera.widthCss,
         heightPx: camera.heightCss,
-        background: [0, 0, 0, 1],
+        background: paint.background,
+        palette: paint.palette,
         chunks,
       },
       camera,
@@ -493,30 +530,38 @@ it('defers a 12k-port page in the same leaf until visible and affordable', () =>
 it('skips grid construction and upload until the whole layer fits', () => {
   const input = {
     containers: [{ id: 'r', parentId: null }],
-    nodes: [{ id: 'node', containerId: 'r' }],
+    nodes: [{ id: 'node', containerId: 'r', footprint: [120, 1] as const }],
     landmarks: [],
     edges: [],
   };
-  const first = Array.from(produceGraph(readGraph(input), { padding: 8 })).find(
-    (d) => d?.phase === 'overview',
-  );
+  const first = Array.from(produceGraph(readGraph(input), {})).find((d) => d?.phase === 'overview');
   if (first?.phase !== 'overview') {
     throw new Error('Missing graph overview');
   }
-  const camera = createViewportCamera({ mode: 'plan', widthCss: 1600, heightCss: 1200, zoom: 1 });
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 1600,
+    heightCss: 1200,
+    centerU: 60,
+    zoom: 24,
+  });
+  expect(camera.cellPitchCss(1)).toBeGreaterThanOrEqual(12);
   const { draw, lazy, backend } = lazyView(first, camera);
   const build = vi.spyOn(lazy, 'ensureGrid');
   const install = vi.spyOn(backend, 'installSceneChunk');
-  const small = draw(10);
+  const budget = 96;
+  const small = draw(budget);
   expect(small.selection.cost).toBeGreaterThan(0);
   expect(build).not.toHaveBeenCalled();
   expect(install.mock.calls.some(([id]) => id.endsWith(':grid'))).toBe(false);
   const large = draw(10_000);
   const grids = large.chunks.filter((id) => id.endsWith(':grid'));
-  expect(grids.length).toBeGreaterThan(0);
+  expect(grids).toHaveLength(2);
   for (const id of grids) {
     expect(lazy.priceGrid(id)).toBe(backend.instanceCount(id));
+    expect(small.selection.cost + lazy.priceGrid(id)).toBeLessThanOrEqual(budget);
   }
+  expect(large.count).toBeGreaterThan(budget);
   expect(large.count).toBe(large.chunks.reduce((sum, id) => sum + backend.instanceCount(id), 0));
 });
 

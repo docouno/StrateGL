@@ -1392,7 +1392,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       pyramid = null;
       cameraMap = undefined;
       detachSurfaceAndController();
-      interaction = createInteractionSlot(false);
     } else {
       input?.reset(true);
       presentation?.clear(next?.installation ?? null, !previous && !next);
@@ -1430,14 +1429,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     ) {
       return false;
     }
-    if (switchingMode) {
+    // An abort listener can revoke the incoming graph while the surface is detached.
+    if (switchingMode || (previous && !controller && !backendFailed())) {
       try {
+        interaction = createInteractionSlot(false);
         bindController(null, resetInteraction);
         connectSurface(controller!);
-        if (disposed || generation !== revision || next.work.signal.aborted) {
+        if (disposed || generation !== revision || next?.work.signal.aborted) {
           return false;
         }
-        presentation!.clear(next.installation, false);
+        presentation!.clear(next?.installation ?? null, !next);
       } catch (error) {
         detachSurfaceAndController();
         if (!disposed) {

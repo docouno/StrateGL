@@ -200,7 +200,6 @@ export function Workbench({
     let started = false;
     let nextReport: typeof report = null;
     measurement.current = controller;
-    hud.setQuiet(true);
     flushSync(() => {
       setRunning(true);
       setReport(null);
@@ -212,6 +211,7 @@ export function Workbench({
         return;
       }
       started = true;
+      hud.setQuiet(true);
       const result = await module.runBenchmark({ ...session, signal: controller.signal });
       if (measurement.current !== controller) {
         return;
@@ -243,7 +243,9 @@ export function Workbench({
         } catch (failure) {
           setError(errorMessage(failure));
         }
-        hud.setQuiet(false);
+        if (started) {
+          hud.setQuiet(false);
+        }
         flushSync(() => {
           setReport(nextReport);
           setRunning(false);

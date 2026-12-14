@@ -741,10 +741,11 @@ export function* fromWire(
         rawRows.length === 0,
       'Invalid overview members',
     );
-    for (const owner of input.containers) {
+    for (let i = 0; i < input.containers.length; i++) {
       if (budget.spent()) {
         yield;
       }
+      const owner = readRow(input.containers, i, 'containers');
       if (owner.parentId === null) {
         const { id, ports } = owner;
         const fragment = decodeFragment(rawFragment, {

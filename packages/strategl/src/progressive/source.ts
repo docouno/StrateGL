@@ -37,11 +37,11 @@ export function sameVersion(a: GraphVersion, b: GraphVersion): boolean {
   );
 }
 
-interface GraphProgress {
+type GraphProgress = {
   readonly installation: GraphInstallation;
   readonly version: GraphVersion;
   readonly execution: 'worker' | 'main' | 'snapshot';
-}
+};
 
 export type GraphState =
   | { readonly stage: 'revoked'; readonly installation: GraphInstallation }

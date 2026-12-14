@@ -247,18 +247,16 @@ export class Opening {
             : fingerprint(saveSource, this.host.pack, signal);
           void resolveKey
             .then((key) => saveSnapshot(this.version, key, result, signal))
-            .then(
-              (snapshot) => {
-                if (!signal.aborted) {
-                  save(snapshot);
-                }
-              },
-              () => {
-                if (!signal.aborted) {
-                  this.notify('ready', 'Could not save graph snapshot');
-                }
-              },
-            );
+            .then((snapshot) => {
+              if (!signal.aborted) {
+                return save(snapshot);
+              }
+            })
+            .catch(() => {
+              if (!signal.aborted) {
+                this.notify('ready', 'Could not save graph snapshot');
+              }
+            });
         }
       }
     };

@@ -281,3 +281,6 @@ export function runtimeTargetProbe(id: string) {
 export function runtimeInteractionProbe() {
   return runtime.interaction;
 }
+export function failedGraphStateProbe(state: GraphState) {
+  return state.stage === 'failed' ? state : null;
+}

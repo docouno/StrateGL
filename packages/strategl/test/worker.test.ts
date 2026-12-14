@@ -755,6 +755,23 @@ it('closes the old channel before a new attempt with the same version', async ()
   expect(next.events).toEqual(['worker', 'overview', 'failed']);
 });
 
+it('terminates without subscribing when reading a worker method cancels the run', () => {
+  const channel = new Channel();
+  const controller = new AbortController();
+  const add = vi.spyOn(channel, 'addEventListener');
+  const remove = channel.removeEventListener.bind(channel);
+  Object.defineProperty(channel, 'removeEventListener', {
+    get() {
+      controller.abort();
+      return remove;
+    },
+  });
+  const job = open(channel.factory, { signal: controller.signal });
+  expect(job.events).toEqual([]);
+  expect(add).not.toHaveBeenCalled();
+  expect(channel.terminate).toHaveBeenCalledOnce();
+});
+
 it('closes a worker cancelled inside the factory before sending data', () => {
   const channel = new Channel();
   const controller = new AbortController();
@@ -1035,6 +1052,45 @@ it('calls the opening worker factory and snapshot callback without a receiver', 
   }
 });
 
+it.each(['throw', 'rejection'])(
+  'reports a snapshot callback %s without failing the published graph',
+  async (failure) => {
+    const state = vi.fn();
+    const onSnapshot = vi.fn<() => unknown>(() => {
+      if (failure === 'rejection') {
+        return Promise.reject(new Error('Storage unavailable'));
+      }
+      throw new Error('Storage unavailable');
+    });
+    const opening = new Opening(
+      { input, version, onSnapshot },
+      {
+        pack: Prisms,
+        prepare: vi.fn(),
+        state,
+        receive(delivery) {
+          if (delivery.phase === 'complete') {
+            opening.published(delivery)();
+          }
+        },
+        discard: vi.fn(),
+        mutate: (update) => update(),
+      },
+    );
+    try {
+      opening.start();
+      await vi.waitFor(() =>
+        expect(state).toHaveBeenLastCalledWith(
+          expect.objectContaining({ stage: 'ready', reason: 'Could not save graph snapshot' }),
+        ),
+      );
+      expect(onSnapshot).toHaveBeenCalledOnce();
+    } finally {
+      opening.stop();
+    }
+  },
+);
+
 it('rejects a non-function workerFactory synchronously in createWorkerTransport', () => {
   expect(() => createWorkerTransport('bad' as never)).toThrow(RangeError);
   expect(() => createWorkerTransport('bad' as never)).toThrow('Invalid worker factory');
@@ -1147,6 +1203,22 @@ it.each([false, true])(
     expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0);
   },
 );
+
+it('catches a silent abort just before the adapter registers its listener', () => {
+  const lifetime = new AbortController();
+  const abort = vi.fn();
+  const adapter = {
+    aborted: false,
+    addEventListener() {
+      this.aborted = true;
+    },
+    removeEventListener: vi.fn(),
+  };
+  expect(listenForAbort(adapter, abort, lifetime.signal)).toBeUndefined();
+  expect(abort).toHaveBeenCalledOnce();
+  expect(adapter.removeEventListener).toHaveBeenCalledWith('abort', abort);
+  expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0);
+});
 
 it('keeps listenForAbort idempotent, resilient to throwing removeEventListener, and safe on sync abort', () => {
   const lifetime1 = new AbortController();

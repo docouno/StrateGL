@@ -170,6 +170,18 @@ function checkHeight(height: number, envelope: number): void {
   check(Number.isFinite(height) && height >= 0 && height <= envelope, 'Invalid summary height');
 }
 
+// Near regions must accumulate in the same cell order as the initial overview.
+function regionHeightSum(grid: SummaryGrid, reduced: number): number {
+  if ('buckets' in grid) {
+    return reduced;
+  }
+  let sum = 0;
+  for (const cell of grid.cells) {
+    sum += cell.heightSum;
+  }
+  return sum;
+}
+
 function* assembleTree(
   source: SummarySource,
   direct: SummaryRow[][],
@@ -212,7 +224,7 @@ function* assembleTree(
     );
     branches[i] = branch;
     branch.regionIndex = i;
-    const { peak, count, heightSum, occupiedArea } = branch;
+    const { peak, count, occupiedArea } = branch;
     if (count >= 1024 || i % 16 === 0) {
       yield;
     }
@@ -244,6 +256,7 @@ function* assembleTree(
             betterItem,
           );
     grids[i] = grid;
+    const heightSum = regionHeightSum(grid, branch.heightSum);
     const area = (bounds.maxU - bounds.minU) * (bounds.maxV - bounds.minV);
     regions[i] = {
       kind: part.kind,
@@ -401,20 +414,23 @@ export function buildSummaries(
         changes,
         visited,
         commit() {
-          for (const { branch, value } of path) {
-            Object.assign(branch, value);
-            if (branch.regionIndex !== undefined) {
-              Object.assign(regions[branch.regionIndex]!, value, {
-                meanHeight: value.heightSum / branch.count,
-              });
-            }
-          }
           for (const commit of commitCells) {
             commit();
           }
           for (const { regionIndex, cells, nextCells } of changes) {
             for (let i = 0; i < cells.length; i++) {
               grids[regionIndex]!.cells[cells[i]!] = nextCells[i]!;
+            }
+          }
+          for (const { branch, value } of path) {
+            Object.assign(branch, value);
+            if (branch.regionIndex !== undefined) {
+              const heightSum = regionHeightSum(grids[branch.regionIndex]!, value.heightSum);
+              Object.assign(regions[branch.regionIndex]!, {
+                peak: value.peak,
+                heightSum,
+                meanHeight: heightSum / branch.count,
+              });
             }
           }
         },

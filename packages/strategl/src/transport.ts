@@ -86,6 +86,7 @@ function bindWorker(candidate: WorkerLike, signal: AbortSignal) {
     const post = candidate.postMessage.bind(candidate);
     const add = candidate.addEventListener.bind(candidate);
     const remove = candidate.removeEventListener.bind(candidate);
+    signal.throwIfAborted();
     return {
       terminate,
       postMessage(job: Job, transfers: ArrayBuffer[]) {

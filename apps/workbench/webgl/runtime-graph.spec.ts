@@ -1240,19 +1240,18 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
       };
     }
     const classSource = new ClassBackedSource();
-    const events: { stage: string; matchesCurrent: boolean; sameAsReturned?: boolean }[] = [];
+    const events: { stage: string; sameAsReturned?: boolean }[] = [];
+    let allMatchedCurrent = true;
     let currentReturned: unknown;
     const engine = lab.mount({
       workerFactory: defaultFactory,
       graph: classSource,
       lod: { maxInstances: 1000 },
       onGraphState(state) {
+        allMatchedCurrent &&=
+          state.stage === 'revoked' || state.installation === engine.interaction.installation;
         events.push({
           stage: state.stage,
-          matchesCurrent:
-            state.stage === 'revoked'
-              ? true
-              : state.installation === engine.interaction.installation,
           ...(currentReturned ? { sameAsReturned: state.installation === currentReturned } : {}),
         });
       },
@@ -1321,6 +1320,7 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
     const cancelledEvent = events.find((e) => e.stage === 'cancelled');
     return {
       hasMountInstall: mountInstall !== null,
+      allMatchedCurrent,
       defaultCallsAfterMount,
       classFactoryTag,
       classSavedTag,
@@ -1335,6 +1335,7 @@ test('supports EngineOptions.workerFactory inheritance, override, class-backed G
   });
   expect(result).toEqual({
     hasMountInstall: true,
+    allMatchedCurrent: true,
     defaultCallsAfterMount: 1,
     classFactoryTag: 'bound-class',
     classSavedTag: 'bound-class',
