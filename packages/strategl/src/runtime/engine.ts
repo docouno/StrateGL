@@ -65,7 +65,13 @@ import type { FrameDetail, RegionView } from './region-view.js';
 import type { Selection } from './selector.js';
 import { createLodFrame } from './lod-pages.js';
 import { summaryTemplates } from './summary-pages.js';
-import { chooseDetail, prepareScene, readSceneOptions, type SceneBinding } from './scene.js';
+import {
+  chooseDetail,
+  prepareScene,
+  readSceneOptions,
+  type ParsedSceneOptions,
+  type SceneBinding,
+} from './scene.js';
 
 export type { EdgeHighlight, FrameDetail };
 
@@ -199,6 +205,33 @@ function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
   }
 }
 
+function prepareInitialScene(
+  interactionOptions: InteractionControllerOptions,
+  world: CompiledWorldPack,
+  parsed: ParsedSceneOptions,
+  isActive: () => boolean,
+  canPick: () => boolean,
+  recordHover: (id: string | null | undefined) => void,
+  hasView: () => boolean,
+) {
+  let initialScene!: SceneBinding;
+  const interactionBinding = createInteractionControllerWithLifetime(
+    interactionOptions,
+    isActive,
+    canPick,
+    recordHover,
+    hasView,
+    (candidateSnapshot) => {
+      initialScene = prepareScene(candidateSnapshot, world, 'scene:0', {
+        parsed,
+        collectTargets: true,
+      });
+      return initialScene.targetIndex!;
+    },
+  );
+  return { interactionBinding, initialScene };
+}
+
 export function mount(container: Surface, options: EngineOptions): Engine {
   let view = container?.ownerDocument?.defaultView;
   check(
@@ -283,7 +316,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let shapeRevision = 0;
   let frameStateRevision = 0;
   let patchGeneration = 0;
-  let activeFrameCheck = () => true;
+  let activeFrameBinding: SceneBinding | null = null;
+  let activeFrameRenderer: OwnedWebGL2Backend | null = null;
+  let activeFrameRevision = 0;
+  let activeControllerRevision = 0;
   let shownShape = -1;
   let shown = false;
   let directDetail: AssemblyDetail = 'full';
@@ -295,23 +331,17 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     invalidate,
     now: () => clock.now(),
   });
-  let initialScene!: SceneBinding;
-  const interactionBinding = createInteractionControllerWithLifetime(
+  const { interactionBinding, initialScene } = prepareInitialScene(
     { ...interactionOptions, snapshot, invalidate },
+    world,
+    initialSceneOptions,
     () => !disposed,
     canPick,
     (id) => input?.recordHover(id),
     () => presentedView() !== null,
-    (candidateSnapshot) => {
-      initialScene = prepareScene(candidateSnapshot, world, 'scene:0', {
-        parsed: initialSceneOptions,
-        collectTargets: true,
-      });
-      return initialScene.targetIndex!;
-    },
   );
   let scene: SceneBinding | null = initialScene;
-  if (initialScene.overview) {
+  if (scene.overview) {
     interactionBinding.presentation.reset(true);
   }
   let presentation: typeof interactionBinding.presentation | undefined =
@@ -546,6 +576,40 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   let previewsDirty = false;
 
+  function isFrameValid(): boolean {
+    const binding = activeFrameBinding;
+    const renderer = activeFrameRenderer;
+    return (
+      binding !== null &&
+      renderer !== null &&
+      scene === binding &&
+      !disposed &&
+      frameStateRevision === activeFrameRevision &&
+      presentation!.stateRevision === activeControllerRevision &&
+      renderer.state === 'ready' &&
+      !renderer.contextLost
+    );
+  }
+
+  function abortStale(): boolean {
+    if (isFrameValid()) {
+      return false;
+    }
+    const binding = activeFrameBinding;
+    const renderer = activeFrameRenderer;
+    if (
+      binding !== null &&
+      renderer !== null &&
+      scene === binding &&
+      !disposed &&
+      renderer.state === 'ready' &&
+      !renderer.contextLost
+    ) {
+      invalidate();
+    }
+    return true;
+  }
+
   function frame(now: number): void {
     frameQueued = false;
     const binding = scene;
@@ -576,25 +640,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       const animated = camera.advance(now);
-      const startRevision = frameStateRevision;
-      const startControllerRevision = presentation!.stateRevision;
-      const frameValid = () =>
-        scene === binding &&
-        !disposed &&
-        frameStateRevision === startRevision &&
-        presentation!.stateRevision === startControllerRevision &&
-        renderer.state === 'ready' &&
-        !renderer.contextLost;
-      const abortStale = (): boolean => {
-        if (frameValid()) {
-          return false;
-        }
-        if (scene === binding && !disposed && renderer.state === 'ready' && !renderer.contextLost) {
-          invalidate();
-        }
-        return true;
-      };
-      activeFrameCheck = frameValid;
+      activeFrameBinding = binding;
+      activeFrameRenderer = renderer;
+      activeFrameRevision = frameStateRevision;
+      activeControllerRevision = presentation!.stateRevision;
       const pitch = camera.cellPitchCss(1);
       const paint = worldPalette(binding.world, camera.mode, theme, monochrome, pitch);
       submission.background = paint.background;
@@ -621,7 +670,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           camera,
           highlights!,
           presentation!,
-          () => activeFrameCheck(),
+          isFrameValid,
         );
         const preparedView = lodFrame.prepare(margin, now, reduce, selection, regions);
         if (abortStale() || !preparedView) {
@@ -772,7 +821,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
       }
     } finally {
-      activeFrameCheck = () => true;
+      activeFrameBinding = null;
+      activeFrameRenderer = null;
       candidate = undefined;
       preparing = false;
       continuous = presentedFrame && frameQueued;
@@ -857,6 +907,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (replacingSnapshot && fit?.automatic && next.bounds && camera.mode === 'isometric') {
       validateIsometricFitBounds(next.bounds);
     }
+    active();
+    check(scene === previous, 'Scene changed during preparation');
+    check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
     mutate(() => {
       frameStateRevision++;
       if (replacingSnapshot) {
@@ -906,11 +959,13 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       invalidate();
       if (nextTargetIndex) {
         commitControllerScene!(nextTargetIndex);
-      } else if (replacingRegions) {
-        controller!.setScene(next.snapshot);
-      }
-      if (!replacingSnapshot && scene === next && !disposed) {
-        highlights.sync(controller!.getHighlights());
+      } else {
+        if (scene === next && !disposed) {
+          highlights.sync(controller!.getHighlights());
+        }
+        if (replacingRegions && scene === next && !disposed) {
+          controller!.setScene(next.snapshot);
+        }
       }
     });
   }
@@ -920,6 +975,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     disposed = true;
+    activeFrameBinding = null;
+    activeFrameRenderer = null;
     pressed = undefined;
     loop.dispose();
     frameQueued = false;
@@ -1207,9 +1264,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       active();
       mutate(() => {
         frameStateRevision++;
-        highlights!.setDebug(next);
-        previews!.setDebug(next);
         debug = next;
+        previews!.setDebug(next);
+        highlights!.setDebug(next);
         invalidate();
       });
     },
@@ -1251,14 +1308,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     previews = createPreviews(backend);
     highlights = createHighlights(
       backend,
-      snapshot,
-      initialScene.world,
+      scene.snapshot,
+      scene.world,
       'highlight:0',
       debug,
-      !!initialScene.lod,
+      !!scene.lod,
     );
-    registerPack(backend, initialScene.world);
-    initialScene.install(backend);
+    registerPack(backend, scene.world);
+    scene.install(backend);
     highlights.sync(controller.getHighlights());
     assertAttached(getControllerTargetIndex(controller)!);
     unsubscribe = subscribeHighlightChanges(controller, (changes) =>

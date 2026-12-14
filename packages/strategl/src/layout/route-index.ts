@@ -295,7 +295,6 @@ export function buildRouteEnds(
   const children = new Map<string, Box[]>();
   const items = new Map<string, Box[]>();
   const leafRegions = collectEnds ? new Map<string, Region>() : undefined;
-  const leafOwners = collectEnds ? undefined : new Set<string>();
 
   for (let i = 0; i < leaves.length; i++) {
     const leaf = leaves[i]!;
@@ -352,8 +351,6 @@ export function buildRouteEnds(
       );
       if (leafRegions) {
         leafRegions.set(id, (primary as Endpoint).region);
-      } else {
-        leafOwners!.add(id);
       }
     } else {
       if (leaf) {
@@ -361,8 +358,6 @@ export function buildRouteEnds(
         boxes.push(leaf);
         if (leafRegions) {
           leafRegions.set(id, region(leaf.u, leaf.v, (primary as Endpoint).region));
-        } else {
-          leafOwners!.add(id);
         }
       }
       if (boxes.length === 1) {
@@ -374,6 +369,7 @@ export function buildRouteEnds(
   }
 
   visitObjects((id, containerId, objU, objV, spanU, spanV, baseZ, ports) => {
+    let box: Box;
     if (ends) {
       const group = leafRegions!.get(containerId);
       check(!!group && baseZ === 0, 'Expected a grounded object in a leaf');
@@ -386,23 +382,18 @@ export function buildRouteEnds(
         container: false,
         ports,
       };
-      checkBox(item);
       ends.set(id, item);
-      let list = items.get(containerId);
-      if (!list) {
-        items.set(containerId, (list = []));
-      }
-      list.push(item);
+      box = item;
     } else {
-      check(leafOwners!.has(containerId) && baseZ === 0, 'Expected a grounded object in a leaf');
-      const box: Box = { u: objU, v: objV, spanU, spanV };
-      checkBox(box);
-      let list = items.get(containerId);
-      if (!list) {
-        items.set(containerId, (list = []));
-      }
-      list.push(box);
+      check(blocks.has(containerId) && baseZ === 0, 'Expected a grounded object in a leaf');
+      box = { u: objU, v: objV, spanU, spanV };
     }
+    checkBox(box);
+    let list = items.get(containerId);
+    if (!list) {
+      items.set(containerId, (list = []));
+    }
+    list.push(box);
   });
 
   for (const [id, leaf] of blocks) {

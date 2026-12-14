@@ -1,4 +1,4 @@
-import { typedArrayLength } from '../guards.js';
+import { check, typedArrayLength } from '../guards.js';
 import type { InstancePatch, RenderBackend, RenderChunk, VolumeBatch } from '../render/backend.js';
 import { fitsVolumeCoordinate, MAX_VOLUME_COORDINATE } from '../render/limits.js';
 import type { Bounds, Chunk, PackedNode, SceneSnapshot } from '../layout/snapshot.js';
@@ -175,8 +175,12 @@ export function prepareRows(
   return (['nodes', 'landmarks'] as const).flatMap((kind) => {
     const col = chunk[kind];
     return Array.from({ length: typedArrayLength(col.entityIndex) }, (_, row) => {
-      const index = col.entityIndex[row]!;
+      const index = col.entityIndex[row];
+      check(index !== undefined, 'Invalid or detached snapshot chunk');
       const record = snapshot[kind][index]!;
+      const u = col.u[row]!;
+      const v = col.v[row]!;
+      const z = col.baseZ[row]!;
       const footprint = [col.spanU[row]!, col.spanV[row]!] as const;
       const heightEnvelope = col.heightEnvelope[row]!;
       const source =
@@ -201,9 +205,9 @@ export function prepareRows(
         recipe: resolveAssemblyRender(world, request),
         record,
         request,
-        u: col.u[row]!,
-        v: col.v[row]!,
-        z: col.baseZ[row]!,
+        u,
+        v,
+        z,
       };
     });
   });

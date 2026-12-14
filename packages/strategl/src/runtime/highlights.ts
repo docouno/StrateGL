@@ -132,8 +132,9 @@ export function createHighlights(
   let debug = initialDebug;
   let nextPageId = 0;
   let disposed = false;
-  let mutationEpoch = 0;
-  let isoEpoch = 0;
+  let busy = false;
+  let patchEpoch = 0;
+  let pending: (() => void)[] | undefined;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
   // Hidden selections need no GPU resources until they first enter a view.
@@ -303,18 +304,41 @@ export function createHighlights(
     return segments;
   }
 
-  function activeEntry(entry: Entry, role: HighlightRole): boolean {
-    return (
-      !disposed && entries.get(entry.target.id) === entry && dominantRole(entry.target) === role
-    );
+  function drainPending(): void {
+    while (!disposed && pending && pending.length > 0) {
+      const next = pending.shift()!;
+      next();
+    }
+  }
+
+  function run(op: () => void): void {
+    if (disposed) {
+      return;
+    }
+    if (busy) {
+      (pending ??= []).push(op);
+      return;
+    }
+    busy = true;
+    try {
+      op();
+      drainPending();
+    } catch (error) {
+      pending = undefined;
+      throw error;
+    } finally {
+      busy = false;
+      if (!disposed && dirty.size > 0) {
+        flush();
+      }
+    }
   }
 
   function updateIso(entry: Entry, target: Exclude<HighlightTarget, { kind: 'container' }>): void {
     const { chunk, kind, row } = target.address;
     const role = dominantRole(target);
-    const iso = isoEpoch;
     const object = placement(target);
-    if (!activeEntry(entry, role) || isoEpoch !== iso) {
+    if (disposed) {
       return;
     }
     for (const detail of ['full', 'coarse'] as const) {
@@ -324,7 +348,7 @@ export function createHighlights(
         view: { mode: 'isometric' },
         detail,
       });
-      if (!activeEntry(entry, role) || isoEpoch !== iso) {
+      if (disposed) {
         return;
       }
       const height = scale[2];
@@ -354,13 +378,16 @@ export function createHighlights(
       return;
     }
     const object = placement(target);
-    if (disposed || entries.get(target.id) !== entry) {
+    if (disposed) {
       return;
     }
     const { chunk, kind, row } = target.address;
     for (const mode of ['plan', 'isometric'] as const) {
       const segments = { outline: [] as number[], contact: [] as number[] };
       appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, debug);
+      if (disposed) {
+        return;
+      }
       if (segments.outline.length > 0) {
         entry.decorations.push(write(chunk, kind, row, mode, 'debugOutline', segments.outline));
       }
@@ -371,55 +398,65 @@ export function createHighlights(
   }
 
   function upsert(target: HighlightTarget): Entry {
-    let entry = entries.get(target.id);
+    const existing = entries.get(target.id);
     const role = dominantRole(target);
-    if (entry && dominantRole(entry.target) === role) {
-      entry.target = target;
-      return entry;
+    if (existing && dominantRole(existing.target) === role) {
+      existing.target = target;
+      return existing;
     }
-    if (entry) {
-      remove(entry.contours);
-      entry.isoShapes.clear();
-      entry.ground?.clear();
-      entry.target = target;
-    } else {
-      entry = { target, contours: [], decorations: [], isoShapes: new Map() };
-      entries.set(target.id, entry);
-      forgetEstimate(target.id);
+    if (existing) {
+      remove(existing.contours);
+      remove(existing.decorations);
+      existing.isoShapes.clear();
+      existing.ground?.clear();
+      entries.delete(target.id);
+    }
+    const entry: Entry = { target, contours: [], decorations: [], isoShapes: new Map() };
+    entries.set(target.id, entry);
+    forgetEstimate(target.id);
+    try {
       updateDebug(entry);
-      if (!activeEntry(entry, role)) {
+      if (disposed) {
         return entry;
       }
-    }
-    if (target.kind === 'container') {
-      if (!fragmentRows) {
-        return entry;
-      }
-      for (const fragmentIndex of target.fragmentIndices) {
-        for (const piece of fragmentRows[fragmentIndex]!) {
-          const segments = perimeter(piece, fragmentIndex);
-          if (segments.length > 0) {
-            entry.contours.push(
-              write(piece.chunk, 'ground', piece.row, 'container', role, segments),
-            );
+      if (target.kind === 'container') {
+        if (!fragmentRows) {
+          return entry;
+        }
+        for (const fragmentIndex of target.fragmentIndices) {
+          for (const piece of fragmentRows[fragmentIndex]!) {
+            const segments = perimeter(piece, fragmentIndex);
+            if (segments.length > 0) {
+              entry.contours.push(
+                write(piece.chunk, 'ground', piece.row, 'container', role, segments),
+              );
+            }
           }
         }
+      } else {
+        const { chunk, kind, row } = target.address;
+        const { u, v, footprint } = placement(target);
+        if (disposed) {
+          return entry;
+        }
+        const segments: number[] = [];
+        addPolyline(
+          segments,
+          footprintPath(u, v, 0, footprint[0], footprint[1]),
+          true,
+          role === 'focused' ? 'plan' : undefined,
+        );
+        entry.contours.push(write(chunk, kind, row, 'plan', role, segments));
+        updateIso(entry, target);
       }
-    } else {
-      const { chunk, kind, row } = target.address;
-      const { u, v, footprint } = placement(target);
-      if (!activeEntry(entry, role)) {
-        return entry;
+    } catch (error) {
+      if (!disposed && entries.get(target.id) === entry) {
+        remove(entry.contours);
+        remove(entry.decorations);
+        entry.isoShapes.clear();
+        entries.delete(target.id);
       }
-      const segments: number[] = [];
-      addPolyline(
-        segments,
-        footprintPath(u, v, 0, footprint[0], footprint[1]),
-        true,
-        role === 'focused' ? 'plan' : undefined,
-      );
-      entry.contours.push(write(chunk, kind, row, 'plan', role, segments));
-      updateIso(entry, target);
+      throw error;
     }
     return entry;
   }
@@ -464,7 +501,7 @@ export function createHighlights(
       return offset;
     }
     const entry = entries.get(target.id) ?? upsert(target);
-    if (disposed || entries.get(target.id) !== entry) {
+    if (disposed || pending?.length) {
       return offset;
     }
     if (target.kind === 'container') {
@@ -513,77 +550,78 @@ export function createHighlights(
     return offset;
   }
 
+  function doSync(incoming: readonly HighlightTarget[]): void {
+    const next = new Set(incoming.map((target) => target.id));
+    for (const id of (targets ?? entries).keys()) {
+      if (!next.has(id)) {
+        drop(id);
+      }
+    }
+    for (const target of incoming) {
+      if (disposed) {
+        return;
+      }
+      register(target);
+    }
+  }
+
+  function doApply(changes: readonly (HighlightTarget | string)[]): void {
+    for (const change of changes) {
+      if (disposed) {
+        return;
+      }
+      if (typeof change === 'string') {
+        drop(change);
+      } else {
+        register(change);
+      }
+    }
+  }
+
+  function doSetDebug(flags: DebugFlags): void {
+    debug = flags;
+    for (const entry of entries.values()) {
+      if (disposed) {
+        return;
+      }
+      updateDebug(entry);
+    }
+  }
+
   return {
     sync(incoming: readonly HighlightTarget[]): void {
       if (disposed) {
         return;
       }
-      const epoch = ++mutationEpoch;
-      const next = new Set(incoming.map((target) => target.id));
-      for (const id of (targets ?? entries).keys()) {
-        if (!next.has(id)) {
-          drop(id);
-        }
-      }
-      for (const target of incoming) {
-        if (disposed || mutationEpoch !== epoch) {
-          return;
-        }
-        register(target);
-      }
-      if (!disposed && mutationEpoch === epoch) {
-        flush();
-      }
+      const list = busy ? [...incoming] : incoming;
+      run(() => doSync(list));
     },
     apply(changes: readonly (HighlightTarget | string)[]): void {
       if (disposed) {
         return;
       }
-      const epoch = ++mutationEpoch;
-      for (const change of changes) {
-        if (disposed || mutationEpoch !== epoch) {
-          return;
-        }
-        if (typeof change === 'string') {
-          drop(change);
-        } else {
-          register(change);
-        }
-      }
-      if (!disposed && mutationEpoch === epoch) {
-        flush();
-      }
+      const list = busy ? [...changes] : changes;
+      run(() => doApply(list));
     },
     patch(id) {
       if (disposed) {
         return;
       }
-      const epoch = mutationEpoch;
-      const iso = ++isoEpoch;
+      patchEpoch++;
       forgetEstimate(id);
-      const entry = entries.get(id);
-      if (entry && entry.target.kind !== 'container') {
-        updateIso(entry, entry.target);
-        if (!disposed && mutationEpoch === epoch && isoEpoch === iso) {
-          flush();
+      run(() => {
+        const entry = entries.get(id);
+        if (entry && entry.target.kind !== 'container') {
+          updateIso(entry, entry.target);
         }
-      }
+      });
     },
     setDebug(flags: DebugFlags): void {
       if (disposed) {
         return;
       }
-      const epoch = ++mutationEpoch;
-      debug = flags;
-      for (const entry of entries.values()) {
-        if (disposed || mutationEpoch !== epoch) {
-          return;
-        }
-        updateDebug(entry);
-      }
-      if (!disposed && mutationEpoch === epoch) {
-        flush();
-      }
+      const next = busy ? { ...flags } : flags;
+      run(() => doSetDebug(next));
     },
     append(chunk, mode, detail, out, offset) {
       const groups = chunkPages[chunk]!;
@@ -626,9 +664,9 @@ export function createHighlights(
         if (target.kind === 'container') {
           throw new Error('Expected an object highlight');
         }
-        const iso = isoEpoch;
+        const epoch = patchEpoch;
         const object = placement(target);
-        if (disposed || isoEpoch !== iso) {
+        if (disposed) {
           return 0;
         }
         const { silhouette } = world.resolve({
@@ -637,11 +675,13 @@ export function createHighlights(
           view: { mode: 'isometric' },
           detail,
         });
-        if (disposed || isoEpoch !== iso) {
+        if (disposed) {
           return 0;
         }
         count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
-        costs.set(id, count);
+        if (patchEpoch === epoch) {
+          costs.set(id, count);
+        }
       }
       return count;
     },
@@ -653,31 +693,39 @@ export function createHighlights(
       ) {
         return offset;
       }
-      // Iterate the smaller set. A collapsed region can hide a large selection.
-      const epoch = mutationEpoch;
-      const { slots } = view.targets;
-      if (slots.length < targets.size) {
-        for (let i = 0; i < slots.length; i++) {
-          if (disposed || mutationEpoch !== epoch) {
-            return offset;
+      busy = true;
+      try {
+        // Iterate the smaller set. A collapsed region can hide a large selection.
+        const { slots } = view.targets;
+        if (slots.length < targets.size) {
+          for (let i = 0; i < slots.length; i++) {
+            if (disposed || pending?.length) {
+              break;
+            }
+            const target = targets.get(idAtSlot(snapshot, slots[i]!));
+            if (target) {
+              offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
+            }
           }
-          const target = targets.get(idAtSlot(snapshot, slots[i]!));
-          if (target) {
-            offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
+        } else {
+          for (const target of targets.values()) {
+            if (disposed || pending?.length) {
+              break;
+            }
+            if (view.targets.visible(target.id)) {
+              offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
+            }
           }
         }
-      } else {
-        for (const target of targets.values()) {
-          if (disposed || mutationEpoch !== epoch) {
-            return offset;
-          }
-          if (view.targets.visible(target.id)) {
-            offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
-          }
+        drainPending();
+      } catch (error) {
+        pending = undefined;
+        throw error;
+      } finally {
+        busy = false;
+        if (!disposed && dirty.size > 0) {
+          flush();
         }
-      }
-      if (!disposed && mutationEpoch === epoch && dirty.size) {
-        flush();
       }
       return offset;
     },
@@ -686,6 +734,7 @@ export function createHighlights(
         return;
       }
       disposed = true;
+      pending = undefined;
       for (const id of entries.keys()) {
         drop(id);
       }

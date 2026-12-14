@@ -2,7 +2,7 @@ import { assertBuffersAttached, check, isPlainObject, typedArrayLength } from '.
 import type { PressGeometry } from '../interaction/pick.js';
 import { buildTargetIndexFromValidated, type TargetIndex } from '../interaction/target-index.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
-import { openSnapshot, type AttributePatch } from '../layout/handle.js';
+import { openCheckedSnapshot, type AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
 import type { RouteIndex } from '../layout/route-index.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
@@ -201,7 +201,7 @@ export function prepareScene(
     ? buildTargetIndexFromValidated(snapshot, validated.targets)
     : undefined;
   const index = buildSpatialIndexFromValidated(validated);
-  const handle = openSnapshot(snapshot);
+  const handle = openCheckedSnapshot(snapshot);
   const bounds = sceneBounds(validated.chunkBounds, validated.chunkCount);
   if (accents.size) {
     const ids = new Set<string>();
@@ -400,11 +400,18 @@ export function prepareScene(
       }
       // Only a shape change can affect the current ray. A replacement pack
       // may map different attributes from the pack that is still on screen.
-      if (press && (reshaped.length || press.world !== world) && !press.attributes.has(id)) {
-        press.attributes.set(id, { ...target.record.attributes });
-      }
+      const savedAttributes =
+        press && (reshaped.length || press.world !== world) && !press.attributes.has(id)
+          ? { ...target.record.attributes }
+          : undefined;
       check(!isCurrent || isCurrent(), 'Scene changed during attribute patch');
-      const patch = handle.patchAttribute(id, key, value);
+      const patch = handle.patchAttribute(id, key, value, isCurrent);
+      if (patch === null) {
+        return { patch: null, reshaped: [], visualChanged: false, changes: [] };
+      }
+      if (savedAttributes && press && !press.attributes.has(id)) {
+        press.attributes.set(id, savedAttributes);
+      }
       edit?.commit(press);
       publishInstanceEdits(backend, updates);
       return {

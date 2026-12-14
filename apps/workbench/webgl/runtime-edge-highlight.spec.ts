@@ -1100,18 +1100,25 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
       engine.setScene(snapshot, { routing: true, lod: { maxInstances: 100 } });
       const base = sample();
       const baseInstances = submissions.at(-1)!.instances;
+      const beforeSkipDraws = submissions.length;
       engine.interaction.setHover('b');
       armed = true;
-      sample();
+      const skipped = sample();
+      const skipDraws = submissions.length - beforeSkipDraws;
       const settled = sample();
+      const settledInstances = submissions.at(-1)!.instances;
       engine.interaction.clearSelection();
       const afterClear = sample();
       const afterClearInstances = submissions.at(-1)!.instances;
       return {
         armed,
-        baseInstances,
-        settledFrame: settled.frameId,
+        skipDraws,
         baseFrame: base.frameId,
+        skippedFrame: skipped.frameId,
+        settledFrame: settled.frameId,
+        afterClearFrame: afterClear.frameId,
+        baseInstances,
+        settledInstances,
         hoveredId: engine.interaction.hoveredId,
         selection: engine.interaction.selection,
         afterClearInstances,
@@ -1119,62 +1126,79 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
       };
     });
     expect(proof.armed).toBe(false);
+    expect(proof.skipDraws).toBe(0);
+    expect(proof.skippedFrame).toBe(proof.baseFrame);
+    expect(proof.settledFrame).toBe(proof.baseFrame + 1);
+    expect(proof.settledInstances).toBe(proof.baseInstances + 8);
+    expect(proof.afterClearFrame).toBe(proof.baseFrame + 2);
     expect(proof.hoveredId).toBe('b');
     expect(proof.selection).toEqual([]);
     expect(proof.afterClearSubmitted).toBe(proof.afterClearInstances);
-    expect(proof.afterClearInstances).toBeGreaterThan(proof.baseInstances);
+    expect(proof.afterClearInstances).toBe(proof.baseInstances + 4);
   }
 
-  // 2. Reentrant patchAttribute during isometric LOD objectCost must settle without throwing.
-  {
+  // 2. Reentrant mapped patchAttribute during isometric LOD objectCost/upsert settles without crash.
+  for (const targetNode of ['b', 'a'] as const) {
     const fixture = await openEdges(page, 'isometric', true);
-    const proof = await fixture.evaluate(({ routing, sample }) => {
-      const { engine, layout } = window.runtimeLab;
+    const proof = await fixture.evaluate(({ pose, routing, sample }, targetNode) => {
+      const { engine, layout, submissions } = window.runtimeLab;
       const snapshot = layout.packScene(routing);
       const b = snapshot.nodes[1]!;
       const { attributes } = b;
       let armed = false;
+      let reads = 0;
+      // targetNode === 'b' fires on 1st read inside objectCost(); 'a' fires on 2nd read inside upsert().
+      const triggerOn = targetNode === 'b' ? 1 : 2;
       Object.defineProperty(b, 'attributes', {
         get() {
-          if (armed) {
+          if (armed && ++reads === triggerOn) {
             armed = false;
-            engine.patchAttribute('a', 'weight', 3);
+            engine.patchAttribute(targetNode, 'metric', 1);
           }
           return attributes;
         },
       });
       engine.setScene(snapshot, { routing: true, lod: { maxInstances: 100 } });
+      pose(12);
       const before = sample();
-      engine.interaction.setHover('b');
+      const drawCount = submissions.length;
+      engine.interaction.select('b');
       armed = true;
       const skipped = sample();
+      const draws = submissions.length - drawCount;
       const settled = sample();
       return {
         armed,
+        draws,
         beforeFrame: before.frameId,
         skippedFrame: skipped.frameId,
         settledFrame: settled.frameId,
-        metric: snapshot.nodes[0]!.attributes.weight,
+        settledSubmitted: settled.submittedInstances,
+        settledActual: settled.actual,
+        metric: snapshot.nodes[targetNode === 'a' ? 0 : 1]!.attributes.metric,
       };
-    });
+    }, targetNode);
     expect(proof.armed).toBe(false);
+    expect(proof.draws).toBe(0);
     expect(proof.skippedFrame).toBe(proof.beforeFrame);
     expect(proof.settledFrame).toBe(proof.beforeFrame + 1);
-    expect(proof.metric).toBe(3);
+    expect(proof.settledSubmitted).toBe(proof.settledActual);
+    expect(proof.metric).toBe(1);
   }
 
-  // 3. Reentrant dispose inside patchAttribute getter must abort before mutating the snapshot.
-  {
+  // 3. Reentrant dispose inside patchAttribute (1st or 2nd read) must abort before mutating snapshot.
+  for (const triggerOn of [1, 2] as const) {
     const fixture = await openEdges(page, 'plan', true);
-    const proof = await fixture.evaluate(({ routing }) => {
+    const proof = await fixture.evaluate(({ routing }, triggerOn) => {
       const { engine, layout } = window.runtimeLab;
       const snapshot = layout.packScene(routing);
       const a = snapshot.nodes[0]!;
       const attributes = { ...a.attributes };
       let armed = false;
+      let reads = 0;
       Object.defineProperty(a, 'attributes', {
         get() {
-          if (armed) {
+          if (armed && ++reads === triggerOn) {
             armed = false;
             engine.dispose();
           }
@@ -1190,8 +1214,67 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
         threw = error instanceof RangeError;
       }
       return { threw, mutated: 'weight' in attributes, state: engine.getStats().state };
-    });
+    }, triggerOn);
     expect(proof).toEqual({ threw: true, mutated: false, state: 'disposed' });
+  }
+
+  // 3b. Throwing subscribe on direct->LOD setScene and reentrant dispose inside setDebug stay safe.
+  {
+    const fixture = await openEdges(page, 'isometric', false);
+    const proof = await fixture.evaluate(({ scene, sample }) => {
+      const { engine } = window.runtimeLab;
+      engine.interaction.select('a');
+      sample();
+      let throwOnce = true;
+      const unsub = engine.interaction.subscribe(() => {
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error('subscriber failure');
+        }
+      });
+      let caught = false;
+      try {
+        engine.setScene(scene, { routing: true, lod: { maxInstances: 100 } });
+      } catch {
+        caught = true;
+      }
+      unsub();
+      const afterLod = sample();
+      return {
+        caught,
+        submitted: afterLod.submittedInstances,
+        actual: afterLod.actual,
+        selection: engine.interaction.selection,
+      };
+    });
+    expect(proof.caught).toBe(true);
+    expect(proof.selection).toEqual(['a']);
+    expect(proof.submitted).toBe(proof.actual);
+  }
+  {
+    const fixture = await openEdges(page, 'plan', false);
+    const proof = await fixture.evaluate(({ routing }) => {
+      const { engine, layout } = window.runtimeLab;
+      const snapshot = layout.packScene(routing);
+      const a = snapshot.nodes[0]!;
+      const { attributes } = a;
+      let armed = false;
+      Object.defineProperty(a, 'attributes', {
+        get() {
+          if (armed) {
+            armed = false;
+            engine.dispose();
+          }
+          return attributes;
+        },
+      });
+      engine.setScene(snapshot, { routing: true });
+      engine.interaction.select('a');
+      armed = true;
+      engine.setDebug({ footprint: true });
+      return { armed, state: engine.getStats().state };
+    });
+    expect(proof).toEqual({ armed: false, state: 'disposed' });
   }
 
   // 4. Reentrant dispose inside setEdgeHighlight must throw and keep highlightedEdgeId null.
@@ -1341,17 +1424,25 @@ test('preserves budget priority edge > hover > grid > debug and rejects route mi
     engine.setEdgeHighlight('objects');
     const ample = step();
     const ampleInstances = submissions.at(-1)!.instances;
-    // Cap = mandatory + 9 edge rows: edge wins, hover + grid + debug are dropped.
+    // Exact costs: edge = 9, hover > 9, grid > hover, debug > 0.
+    // Competitive caps uniquely identify edge > hover > grid > debug out of all 24 permutations:
+    const gridCost = withGrid.submittedInstances - mandatoryFull.submittedInstances;
     const capForEdgeOnly = mandatoryFull.submittedInstances + 9;
-    engine.setScene(scene, { routing: true, lod: { maxInstances: capForEdgeOnly } });
+    const capForEdgeAndHover = capForEdgeOnly + hoverCost;
+    const capForEdgeHoverGrid = capForEdgeAndHover + gridCost;
+    const debugCost = ampleInstances - capForEdgeHoverGrid;
+
+    // 1. Cap = mandatory + max(9, hoverCost): hover fits alone, yet edge (9) wins and excludes hover & debug.
+    const capEdgeOverHover = mandatoryFull.submittedInstances + Math.max(9, hoverCost);
+    engine.setScene(scene, { routing: true, lod: { maxInstances: capEdgeOverHover } });
     step();
     engine.setDebug({ footprint: true });
     engine.interaction.setHover('b');
     engine.setEdgeHighlight('objects');
     const edgeWins = step();
     const edgeWinsInstances = submissions.at(-1)!.instances;
-    // Cap = mandatory + 9 edge rows + hoverCost: edge + hover win, grid + debug are dropped.
-    const capForEdgeAndHover = capForEdgeOnly + hoverCost;
+
+    // 2. Cap = mandatory + 9 + hoverCost: edge + hover win, debug dropped.
     engine.setScene(scene, { routing: true, lod: { maxInstances: capForEdgeAndHover } });
     step();
     engine.setDebug({ footprint: true });
@@ -1359,9 +1450,18 @@ test('preserves budget priority edge > hover > grid > debug and rejects route mi
     engine.setEdgeHighlight('objects');
     const edgeAndHoverWin = step();
     const edgeAndHoverInstances = submissions.at(-1)!.instances;
-    // Cap = mandatory + 9 edge rows + hoverCost + gridCost: edge + hover + grid win, debug dropped.
-    const gridCost = withGrid.submittedInstances - mandatoryFull.submittedInstances;
-    const capForEdgeHoverGrid = capForEdgeAndHover + gridCost;
+
+    // 3. Cap = mandatory + 9 + gridCost: grid fits after edge, yet hover beats grid and debug fills remainder.
+    const capHoverOverGrid = capForEdgeOnly + gridCost;
+    engine.setScene(scene, { routing: true, lod: { maxInstances: capHoverOverGrid } });
+    step();
+    engine.setDebug({ footprint: true });
+    engine.interaction.setHover('b');
+    engine.setEdgeHighlight('objects');
+    const hoverBeatsGrid = step();
+    const hoverBeatsGridInstances = submissions.at(-1)!.instances;
+
+    // 4. Cap = mandatory + 9 + hoverCost + gridCost: edge + hover + grid win, debug dropped.
     engine.setScene(scene, { routing: true, lod: { maxInstances: capForEdgeHoverGrid } });
     step();
     engine.setDebug({ footprint: true });
@@ -1392,6 +1492,7 @@ test('preserves budget priority edge > hover > grid > debug and rejects route mi
       withGrid: withGrid.submittedInstances,
       hoverCost,
       gridCost,
+      debugCost,
       ample,
       ampleInstances,
       capForEdgeOnly,
@@ -1400,6 +1501,8 @@ test('preserves budget priority edge > hover > grid > debug and rejects route mi
       capForEdgeAndHover,
       edgeAndHoverWin,
       edgeAndHoverInstances,
+      hoverBeatsGrid,
+      hoverBeatsGridInstances,
       capForEdgeHoverGrid,
       edgeHoverGridWin,
       edgeHoverGridInstances,
@@ -1408,14 +1511,17 @@ test('preserves budget priority edge > hover > grid > debug and rejects route mi
     };
   });
   expect(proof.withGrid).toBeGreaterThan(proof.mandatoryFull);
-  expect(proof.hoverCost).toBeGreaterThan(0);
-  expect(proof.gridCost).toBeGreaterThan(0);
+  expect(proof.hoverCost).toBeGreaterThan(9);
+  expect(proof.gridCost).toBeGreaterThan(proof.hoverCost + proof.debugCost);
+  expect(proof.debugCost).toBeGreaterThan(0);
   expect(proof.ample.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
-  expect(proof.ampleInstances).toBeGreaterThan(proof.capForEdgeHoverGrid);
+  expect(proof.ampleInstances).toBe(proof.capForEdgeHoverGrid + proof.debugCost);
   expect(proof.edgeWins.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
   expect(proof.edgeWinsInstances).toBe(proof.capForEdgeOnly);
   expect(proof.edgeAndHoverWin.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
   expect(proof.edgeAndHoverInstances).toBe(proof.capForEdgeAndHover);
+  expect(proof.hoverBeatsGrid.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
+  expect(proof.hoverBeatsGridInstances).toBe(proof.capForEdgeAndHover + proof.debugCost);
   expect(proof.edgeHoverGridWin.edgeHighlight).toEqual({ edgeId: 'objects', status: 'shown' });
   expect(proof.edgeHoverGridInstances).toBe(proof.capForEdgeHoverGrid);
   expect(proof.blendBudget.detailTransition).toMatchObject({

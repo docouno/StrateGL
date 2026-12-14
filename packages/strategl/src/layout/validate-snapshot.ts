@@ -651,7 +651,10 @@ export function validateSceneSnapshot(
     const rawPorts = (raw as unknown as SpatialFragment).ports;
     let portMap: Map<string, Port> | undefined;
     if (rawPorts !== undefined) {
-      portMap = indexPorts(readPorts(rawPorts, id), spanU, spanV, id);
+      check(Array.isArray(rawPorts), `Invalid table: ports of ${id}`);
+      if (rawPorts.length > 0) {
+        portMap = indexPorts(readPorts(rawPorts, id), spanU, spanV, id);
+      }
     }
     if (buildRouting) {
       const expectedHost = routeParents!.get(logicalContainerId) ?? logicalContainerId;
@@ -663,7 +666,7 @@ export function validateSceneSnapshot(
         v,
         spanU,
         spanV,
-        portMap: portMap && portMap.size > 0 ? portMap : undefined,
+        portMap,
       });
     }
     const rangeU = groundAxisRange(gridU, u, u + spanU);

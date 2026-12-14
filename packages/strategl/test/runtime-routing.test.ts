@@ -3,6 +3,7 @@ import { compileWorldPack, createViewportCamera, Prisms } from '../src/index.js'
 import {
   buildFlatScene,
   buildSpatialIndex,
+  createEdgeRouter,
   getTransferList,
   layoutGraph,
   openSnapshot,
@@ -12,8 +13,9 @@ import {
   type PackOptions,
   type SceneSnapshot,
 } from '../src/layout.js';
+import { createInteractionController } from '../src/interaction/controller.js';
 import { buildTargetIndex } from '../src/interaction/target-index.js';
-import { FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
+import { COARSE, FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
 import {
   createDecorationBuilder,
   createGroundBuilder,
@@ -691,4 +693,269 @@ it('preserves routing leaves across structured transfer and rejects malformed la
   expect(() =>
     packScene({ scene: layout.scene, leaves: undefined } as unknown as GraphLayout),
   ).toThrow(RangeError);
+});
+
+it('rejects invalid GraphLayout routing topology and negative weights before ground expansion', () => {
+  const withLandmark = layoutGraph(
+    {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n1', containerId: 'root' }],
+      landmarks: [{ id: 'lm', kind: 'hub', containerId: 'root', footprint: [2, 2] }],
+      edges: [{ id: 'e', source: { entityId: 'n1' }, target: { entityId: 'lm' }, directed: true }],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+  // Negative edge weight, shifted leaf, fractional node/landmark footprints, and non-zero baseZ.
+  expect(() =>
+    packScene({
+      ...layout,
+      scene: {
+        ...layout.scene,
+        edges: layout.scene.edges.map((e, i) => (i === 0 ? { ...e, weight: -0.5 } : e)),
+      },
+    }),
+  ).toThrow(/Invalid routing weight/);
+  expect(() =>
+    packScene({
+      ...layout,
+      leaves: layout.leaves.map((l, i) => (i === 0 ? { ...l, u: l.u + 1 } : l)),
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    packScene({
+      ...withLandmark,
+      scene: {
+        ...withLandmark.scene,
+        nodes: withLandmark.scene.nodes.map((n) => ({ ...n, footprint: [1.5, 1] as const })),
+      },
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    packScene({
+      ...withLandmark,
+      scene: {
+        ...withLandmark.scene,
+        landmarks: withLandmark.scene.landmarks.map((m) => ({
+          ...m,
+          footprint: [1.5, 2] as const,
+        })),
+      },
+    }),
+  ).toThrow(RangeError);
+  expect(() =>
+    packScene({
+      ...layout,
+      scene: {
+        ...layout.scene,
+        placements: layout.scene.placements.map((p, i) => (i === 0 ? { ...p, baseZ: 1 } : p)),
+      },
+    }),
+  ).toThrow(RangeError);
+
+  // Huge root (would fail chunk count if ground expanded first) must fail on routing validation first.
+  const hugeRoot = {
+    ...withLandmark,
+    scene: {
+      ...withLandmark.scene,
+      fragments: withLandmark.scene.fragments.map((f) => ({
+        ...f,
+        spanU: 100_000,
+        spanV: 100_000,
+      })),
+      edges: withLandmark.scene.edges.map((e) => ({ ...e, weight: -1 })),
+    },
+  };
+  expect(() => packScene(hugeRoot)).toThrow(/Invalid routing weight/);
+  const hugeBadLeaf = {
+    ...hugeRoot,
+    scene: { ...hugeRoot.scene, edges: withLandmark.scene.edges },
+  };
+  expect(() => packScene(hugeBadLeaf)).toThrow(/Missing or mismatched physical leaf/);
+});
+
+it('routes landmark endpoints across direct and LOD cuts and rejects static paths with leaves', () => {
+  const landmarkLayout = layoutGraph(
+    {
+      containers: [
+        { id: 'root', parentId: null },
+        { id: 'left', parentId: 'root' },
+        { id: 'right', parentId: 'root' },
+      ],
+      nodes: [{ id: 'n1', containerId: 'left', heightEnvelope: 1 }],
+      landmarks: [
+        {
+          id: 'lm',
+          kind: 'hub',
+          containerId: 'right',
+          footprint: [2, 2],
+          heightEnvelope: 12,
+          ports: [{ id: 'p', side: 'vMin', u: 1, v: 0, z: 0 }],
+        },
+      ],
+      edges: [
+        {
+          id: 'to-lm',
+          source: { entityId: 'n1' },
+          target: { entityId: 'lm', portId: 'p' },
+          directed: true,
+        },
+      ],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+  const snapshot = packScene(landmarkLayout);
+  const binding = prepareScene(snapshot, world, 'lm-route', {
+    routing: true,
+    lod: { maxInstances: 1000 },
+  });
+  const index = buildTargetIndex(snapshot);
+  const req = prepareHighlight(binding.routing!, index, 'to-lm', 1000);
+  const views = createRegionView(index, binding.overview!);
+  const { regions, regionByFragment } = binding.overview!.model;
+  const rootPart = regionByFragment[0]!;
+  const leftPart = regionByFragment[1]!;
+  const rightPart = regionByFragment[2]!;
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 800,
+    heightCss: 600,
+    centerU: 5,
+    centerV: 5,
+    zoom: 24,
+  });
+  expect(req.admit(camera, 1000)).toBe('shown');
+
+  const summaryLevel = new Uint8Array(regions.length);
+  summaryLevel[rootPart] = OPEN;
+  summaryLevel[leftPart] = FULL;
+  summaryLevel[rightPart] = SUMMARY;
+  const summaryView = views.prepare(camera, {
+    level: summaryLevel,
+    active: [rootPart, leftPart, rightPart],
+    requiredInstances: null,
+  });
+  expect(req.admit(camera, 1000, summaryView)).toBe('hidden');
+
+  for (const detailLevel of [COARSE, FULL] as const) {
+    const level = new Uint8Array(regions.length);
+    level[rootPart] = OPEN;
+    level[leftPart] = detailLevel;
+    level[rightPart] = detailLevel;
+    const view = views.prepare(camera, {
+      level,
+      active: [rootPart, leftPart, rightPart],
+      requiredInstances: null,
+    });
+    expect(req.admit(camera, 1000, view)).toBe('shown');
+  }
+
+  // Snapshots that carry valid leaves alongside static corridors or edgeSpans fail at prepareScene.
+  const staticCorridor = packScene({
+    ...layout.scene,
+    corridors: [
+      {
+        id: 'c0',
+        points: [
+          { u: 0, v: 0 },
+          { u: 1, v: 0 },
+        ],
+      },
+    ],
+  });
+  const routed = createEdgeRouter(layout).route('a-b');
+  expect(routed.status).toBe('routed');
+  const staticRoute = packScene({
+    ...layout.scene,
+    routes: [{ edgeId: 'a-b', points: routed.status === 'routed' ? routed.route.points : [] }],
+  });
+  for (const polluted of [staticCorridor, staticRoute]) {
+    expect(() =>
+      prepareScene({ ...polluted, leaves: layout.leaves }, world, 'static-reject', {
+        routing: true,
+      }),
+    ).toThrow(/Routing snapshot must not contain static paths/);
+  }
+});
+
+it('rejects mid-loop chunk detach with RangeError and serializes reentrant highlights cleanly', () => {
+  // 1. Mid-loop detach during prepareRows must throw RangeError, never raw TypeError.
+  const twoNodes = packScene(layout);
+  const firstNode = twoNodes.nodes[0]!;
+  const firstAttrs = firstNode.attributes;
+  let detachArmed = true;
+  Object.defineProperty(firstNode, 'attributes', {
+    get() {
+      if (detachArmed) {
+        detachArmed = false;
+        const buf = twoNodes.chunks[0]!.nodes.entityIndex.buffer;
+        structuredClone(buf, { transfer: [buf] });
+      }
+      return firstAttrs;
+    },
+  });
+  expect(() => prepareScene(twoNodes, world, 'detach-mid-loop')).toThrow(RangeError);
+
+  // 2. Reentrant setDebug, patch, and drop inside highlights getters leave no unflushed or orphan pages.
+  const snap = packScene(layout);
+  const registered = new Set<string>();
+  const backend = {
+    setChunk(id: string, chunk: unknown) {
+      if (chunk === null) {
+        registered.delete(id);
+      } else {
+        registered.add(id);
+      }
+    },
+    setOverlay(id: string) {
+      expect(registered.has(id)).toBe(true);
+    },
+  };
+  const controller = createInteractionController({ snapshot: snap });
+  const highlights = createHighlights(backend, snap, world, 're:', {}, false);
+  const nodeA = snap.nodes[0]!;
+  const nodeB = snap.nodes[1]!;
+  const attrsB = nodeB.attributes;
+  const portsA = nodeA.ports;
+  let mode: 'none' | 'debug-and-patch' | 'drop-on-port' = 'debug-and-patch';
+  Object.defineProperty(nodeB, 'attributes', {
+    get() {
+      if (mode === 'debug-and-patch') {
+        mode = 'none';
+        highlights.setDebug({ footprint: true });
+        highlights.patch('a');
+      }
+      return attrsB;
+    },
+  });
+  controller.select('b');
+  highlights.apply(controller.getHighlights());
+  const fullPages: string[] = [];
+  const coarsePages: string[] = [];
+  highlights.append(0, 'isometric', 'full', fullPages, 0);
+  highlights.append(0, 'isometric', 'coarse', coarsePages, 0);
+  expect(fullPages.length).toBeGreaterThan(0);
+  expect(coarsePages.length).toBeGreaterThan(0);
+  for (const id of [...fullPages, ...coarsePages]) {
+    expect(registered.has(id)).toBe(true);
+  }
+
+  // Reentrant drop inside ports getter during setDebug({ ports: true }) must leave zero orphan pages.
+  controller.select('a');
+  highlights.sync(controller.getHighlights());
+  const origPort = portsA[0]!;
+  const portWithGetter = {
+    ...origPort,
+    get u() {
+      if (mode === 'drop-on-port') {
+        mode = 'none';
+        highlights.apply(['a']);
+      }
+      return origPort.u;
+    },
+  };
+  (portsA as unknown as (typeof portWithGetter)[])[0] = portWithGetter;
+  mode = 'drop-on-port';
+  highlights.setDebug({ ports: true });
+  expect(registered.size).toBe(0);
+  highlights.dispose();
 });

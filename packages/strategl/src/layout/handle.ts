@@ -103,7 +103,16 @@ function buildSnapshotAddresses(
   return addresses;
 }
 
-export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
+export interface CheckedSnapshotHandle {
+  patchAttribute(
+    id: string,
+    key: string,
+    value: Scalar,
+    isCurrent?: () => boolean,
+  ): AttributePatch | null;
+}
+
+export function openCheckedSnapshot(snapshot: SceneSnapshot): CheckedSnapshotHandle {
   if (!isPlainObject(snapshot) || snapshot.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
@@ -117,7 +126,7 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
   }
   assertBuffersAttached(checkedBuffers, 'Cannot open a transferred snapshot');
   return {
-    patchAttribute(id, key, value) {
+    patchAttribute(id, key, value, isCurrent) {
       const address = addresses.get(id);
       if (!address) {
         throw new Error(`Unknown patch target: ${id}`);
@@ -144,6 +153,7 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
       check(revision?.writable === true, 'Snapshot attributeRevision must be writable');
       const current = readAttributeRevision(revision.value);
       check(current < Number.MAX_SAFE_INTEGER, 'Snapshot attributeRevision exhausted');
+      check(!isCurrent || isCurrent(), 'Scene changed during attribute patch');
       const attributeRevision = current + 1;
       // Define an own data property even for keys such as "__proto__" after structured clone.
       Object.defineProperty(attrs, key, {
@@ -159,6 +169,16 @@ export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
         geometryRevision,
         attributeRevision,
       };
+    },
+  };
+}
+
+/** Validate a snapshot and return a handle for in-place attribute updates. */
+export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
+  const checked = openCheckedSnapshot(snapshot);
+  return {
+    patchAttribute(id, key, value) {
+      return checked.patchAttribute(id, key, value);
     },
   };
 }

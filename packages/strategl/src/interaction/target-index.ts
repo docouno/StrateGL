@@ -225,7 +225,7 @@ export function assertChunkAttached(index: TargetIndex, ci: number): void {
 }
 
 export function assertAttached(index: TargetIndex): void {
-  for (let ci = 0; ci < index.snapshot.chunks.length; ci++) {
+  for (let ci = 0; ci < index.chunkOriginBuffers.length; ci++) {
     assertChunkAttached(index, ci);
   }
 }
