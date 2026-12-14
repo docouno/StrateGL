@@ -186,7 +186,7 @@ export function visibleFrontier(
       if (visibleCellRuns(camera, u, v, cell, 0, true)) {
         return 1;
       }
-    } else if (cell.count > 0 && contains(camera, cell.bounds)) {
+    } else if ((cell.count > 0 || cell.blockCount > 0) && contains(camera, cell.bounds)) {
       return 1;
     }
   }

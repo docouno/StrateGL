@@ -802,6 +802,97 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
     const detachedFinalState = failEngine.getStats().pyramid?.state ?? null;
     failEngine.dispose();
 
+    // 5. Reentrant idle setWorldPack inside captureSource getter and inside revoke()'s abort listener.
+    const reHost = document.body.appendChild(document.createElement('div'));
+    reHost.style.width = '320px';
+    reHost.style.height = '240px';
+    const reEngine = api.mount(reHost, { scene: layout.packScene(scene()) });
+    for (let i = 0; i < 60 && reEngine.getStats().state !== 'ready'; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    reEngine.setScene(null);
+    reEngine.setScene(
+      {
+        limits: {
+          get maxBytes() {
+            reEngine.setWorldPack(packB);
+            return limits.maxBytes;
+          },
+          maxRecords: limits.maxRecords,
+        },
+        source: { root, loadPart: () => Promise.resolve(Uint8Array.from(bytes).buffer) },
+      },
+      { lod, worldPack: api.Prisms },
+    );
+    let idleSubRejected = false;
+    try {
+      reEngine.interaction.subscribe(() => {});
+    } catch {
+      idleSubRejected = true;
+    }
+    const capturePackPreserved =
+      reEngine.specimens.some((s) => s.assembly === 'fixture') &&
+      reEngine.getStats().pyramid === null &&
+      idleSubRejected;
+
+    // Reentrant setWorldPack from abort listener during setScene(snapshot) must not install stale snapshot.
+    reEngine.setWorldPack(api.Prisms);
+    reEngine.setScene(
+      {
+        limits,
+        source: {
+          root,
+          loadPart(_ref, signal) {
+            signal.addEventListener('abort', () => {
+              reEngine.setWorldPack(packB);
+            });
+            return new Promise<ArrayBuffer>(() => {});
+          },
+        },
+      },
+      { lod },
+    );
+    reEngine.setScene(layout.packScene(scene()));
+    const abortPackPreserved =
+      reEngine.getStats().state === 'ready' &&
+      reEngine.specimens.some((s) => s.assembly === 'fixture') &&
+      reEngine.interaction.getTarget('test-0') === null;
+    reEngine.dispose();
+
+    // 6. Loading subscriber losing context during presentation.flush() synchronously clears presentedView(),
+    //    yet onPyramidStateChange('ready') must still be delivered.
+    const lostStates: string[] = [];
+    let resolveLost!: (buffer: ArrayBuffer) => void;
+    const lostEngine = mount({
+      scene: {
+        limits,
+        source: {
+          root,
+          loadPart: () =>
+            new Promise<ArrayBuffer>((resolve) => {
+              resolveLost = resolve;
+            }),
+        },
+      },
+      lod,
+      onPyramidStateChange: (status) => lostStates.push(status.state),
+    });
+    const lostGl = host.querySelector('canvas')!.getContext('webgl2')!;
+    const loseExt = lostGl.getExtension('WEBGL_lose_context')!;
+    let lostInsideFlush = false;
+    lostEngine.interaction.subscribe(() => {
+      loseExt.loseContext();
+      lostInsideFlush = lostGl.isContextLost();
+    });
+    resolveLost(Uint8Array.from(bytes).buffer);
+    for (let i = 0; i < 60 && !lostStates.includes('ready'); i++) {
+      await ticks(1);
+      step();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const readyAfterContextLoss = lostInsideFlush && lostStates.includes('ready');
+    lostEngine.dispose();
+
     return {
       mountThrew,
       mountBackendStates,
@@ -810,6 +901,9 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
       readyDelivered,
       failStates,
       detachedFinalState,
+      capturePackPreserved,
+      abortPackPreserved,
+      readyAfterContextLoss,
     };
   }, delivery());
   expect(proof).toEqual({
@@ -820,5 +914,8 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
     readyDelivered: true,
     failStates: ['loading', 'error'],
     detachedFinalState: 'error',
+    capturePackPreserved: true,
+    abortPackPreserved: true,
+    readyAfterContextLoss: true,
   });
 });

@@ -246,7 +246,7 @@ export function validatePyramidCells(s: InternalPyramidSummary): Box[] {
     'Inconsistent pyramid cell totals',
   );
   if (!grid.far) {
-    checkDisjoint(exact, 0);
+    checkDisjoint(exact);
     check(
       exact.reduce((total, item) => total + item.spanU * item.spanV, 0) === area,
       'Incomplete pyramid support area',

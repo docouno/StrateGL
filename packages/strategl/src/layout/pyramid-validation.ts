@@ -108,6 +108,7 @@ function checkPhysical(s: InternalPyramidSummary): void {
       Number.isSafeInteger(parentOrigin.v) &&
       s.portalLink !== null &&
       s.portalLink.points.length >= 1 &&
+      s.portalLink.childId !== s.portalLink.parentId &&
       s.portalLink.childId === (primary ? f.fragmentId : leaf!.id) &&
       (primary || (sameOrigin(f, parentOrigin) && s.portalLink.parentId === f.fragmentId)),
     'Invalid pyramid portal link',
@@ -246,14 +247,19 @@ function checkTerminal(part: InternalPyramidPart): void {
     );
     previous = row;
   }
-  checkDisjoint(rows, 0);
+  checkDisjoint(rows);
   checkHull(s, rows);
   // A terminal exposes every member, so all grid fields are locally provable.
   const cells = buildStaticGrid(s.fragment, s.bounds, rows, 0, rows.length, s.peak, false);
   check(samePyramidValue(s.cells, cells), 'Pyramid grid does not match exact objects');
 }
 
-function checkChildren(part: InternalPyramidPart, owners: Set<string>, supports: Box[]): void {
+function checkChildren(
+  part: InternalPyramidPart,
+  owners: Set<string>,
+  bindFragment: (fragmentId: string, ownerId: string) => void,
+  supports: Box[],
+): void {
   const { summary: s, children } = part;
   let first = part.firstTerminal;
   let prevPartId = part.ref.partId;
@@ -287,6 +293,7 @@ function checkChildren(part: InternalPyramidPart, owners: Set<string>, supports:
         'Invalid pyramid child owner or portal',
       );
       owners.add(c.id);
+      bindFragment(c.fragment.fragmentId, c.id);
       extent = Math.max(extent, c.fragment.spanU, c.fragment.spanV);
     } else {
       check(
@@ -308,7 +315,7 @@ function checkChildren(part: InternalPyramidPart, owners: Set<string>, supports:
     }
     rectangles.push(c.leaf ?? box(c.bounds));
   }
-  checkDisjoint(rectangles, 0);
+  checkDisjoint(rectangles);
   checkHull(s, rectangles);
   check(
     first === part.endTerminal &&
@@ -332,7 +339,7 @@ function checkChildren(part: InternalPyramidPart, owners: Set<string>, supports:
       known.length === supports.length && supports.every((row, i) => sameBox(row, known[i]!)),
       'Pyramid supports differ from child footprints',
     );
-    checkDisjoint(known, 0);
+    checkDisjoint(known);
     validateNearChildVotes(s, children, cuts);
   }
 }
@@ -357,8 +364,14 @@ export function validatePyramidPart(part: InternalPyramidPart, rootCount: number
   if (s.parentId !== null) {
     owners.add(s.parentId);
   }
+  const fragmentOwners = new Map<string, string>([[s.fragment.fragmentId, s.id]]);
+  function bindFragment(fragmentId: string, ownerId: string): void {
+    const existing = fragmentOwners.get(fragmentId);
+    check(existing === undefined || existing === ownerId, 'Duplicate pyramid fragment ID');
+    fragmentOwners.set(fragmentId, ownerId);
+  }
   if (childCount) {
-    checkChildren(part, owners, supports);
+    checkChildren(part, owners, bindFragment, supports);
   } else {
     checkTerminal(part);
   }
@@ -373,6 +386,7 @@ export function validatePyramidPart(part: InternalPyramidPart, rootCount: number
   function add(row: PyramidObject): void {
     check(row.rank < rootCount, 'Pyramid rank outside the source table');
     check(!ids.has(row.id) && !ranks.has(row.rank), 'Duplicate pyramid object');
+    bindFragment(row.fragmentId, row.containerId);
     ids.add(row.id);
     ranks.add(row.rank);
     if (row.landmarkKind === undefined) {

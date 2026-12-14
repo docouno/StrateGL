@@ -338,7 +338,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let pyramid: PyramidState | null = null;
   let request: AbortController | undefined;
   let controller: ActiveController | null = null;
-  let interaction = createInteractionSlot(!snapshot);
+  let interaction = createInteractionSlot(false);
   let presentation:
     ReturnType<typeof createInteractionControllerWithLifetime>['presentation'] | undefined;
   let clearListeners: (() => void) | undefined;
@@ -642,7 +642,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function prepareCut(now: number): RegionView {
     const style = preparePaint(camera.cellPitchCss(1));
-    const margin = strokeMarginCss(style, camera, camera.widthCss, camera.heightCss);
+    const margin = strokeMarginCss(
+      style,
+      camera,
+      Math.min(camera.widthCss, submission.widthPx),
+      Math.min(camera.heightCss, submission.heightPx),
+    );
     return lodFrame!.prepare(margin, now, reduce, selection, regions);
   }
 
@@ -866,7 +871,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         try {
           presentation!.flush();
         } finally {
-          if (opening && scene === binding && presentedView()) {
+          if (opening && scene === binding) {
             notifyPyramid?.(pyramid!);
           }
         }
@@ -1073,7 +1078,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return { previous, pending };
   }
 
-  function revoke(next?: CameraMap, acceptPending = false): number {
+  function revoke(next?: CameraMap): number {
     const id = ++lifetime;
     if (!next || next.source !== cameraMap?.source || next.view !== cameraMap.view) {
       cameraMap = undefined;
@@ -1113,7 +1118,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           pending?.abort();
         } finally {
           if (!disposed && id === lifetime) {
-            interaction = createInteractionSlot(acceptPending);
+            interaction = createInteractionSlot(false);
           }
         }
       }
@@ -1174,28 +1179,31 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   ): void {
     const before = lifetime;
     const current = scene;
+    const currentWorld = world;
     let captured;
     try {
       captured = captureSource(next);
     } catch (error) {
-      if (!disposed && before === lifetime && scene === current) {
+      if (!disposed && before === lifetime && scene === current && world === currentWorld) {
         failSource(error);
       }
       return;
     }
-    if (disposed || before !== lifetime || scene !== current) {
+    if (disposed || before !== lifetime || scene !== current || world !== currentWorld) {
       return;
     }
-    const token = revoke(captured.ref.version, true);
-    if (disposed || token !== lifetime) {
+    const token = revoke(captured.ref.version);
+    if (disposed || token !== lifetime || world !== currentWorld) {
       return;
     }
     if (nextWorld) {
       switchPack(nextWorld);
-      if (disposed || token !== lifetime) {
+      if (disposed || token !== lifetime || world !== nextWorld) {
         return;
       }
     }
+    interaction.revoke();
+    interaction = createInteractionSlot(true);
     const operation = new view!.AbortController();
     request = operation;
     const handlers = {
@@ -1391,7 +1399,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     check(world === currentWorld, 'Scene changed during preparation');
     const id = revoke();
-    if (disposed || id !== lifetime) {
+    if (disposed || id !== lifetime || world !== currentWorld) {
       return;
     }
     check(!borrowed.has(next), 'Scene is already mounted');

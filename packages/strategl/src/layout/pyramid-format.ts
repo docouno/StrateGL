@@ -1,11 +1,9 @@
 import { check, isPlainObject } from '../guards.js';
-import type { Port } from './model.js';
 import { overviewByteLength, type OverviewIndex } from './overview-index.js';
 import { treeLevelCount, treeNodeCount } from './packed-tree.js';
 import type {
   PyramidEntry,
   PyramidLimits,
-  PyramidObject,
   PyramidPart,
   PyramidRef,
   PyramidSummary,
@@ -222,131 +220,4 @@ export function samePyramidValue(a: unknown, b: unknown): boolean {
         samePyramidValue((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]),
     )
   );
-}
-
-// Count all variable rows and UTF-16 code units first. The first allocation
-// sized like the packet is the final, independently transferable buffer.
-export class PyramidPlan {
-  readonly strings: Map<string, number> = new Map();
-  stringBytes: number = 0;
-  copies: number = 0;
-  readonly rows: Record<Table, number> = {
-    strings: 0,
-    entries: 0,
-    summaries: 0,
-    fragments: 0,
-    portals: 0,
-    points: 0,
-    leaves: 0,
-    grids: 0,
-    objects: 0,
-    attributes: 0,
-    ports: 0,
-    cells: 0,
-    runs: 0,
-    indexRef: REF_RECORDS,
-    index: 0,
-  };
-
-  constructor(version: PyramidVersion, worldPackId: string, summary: InternalPyramidSummary) {
-    for (const key of keys) {
-      this.add(version[key]);
-    }
-    this.add(worldPackId);
-    this.summary(summary);
-  }
-
-  add(value: string): void {
-    if (!this.strings.has(value)) {
-      this.strings.set(value, ++this.rows.strings);
-      this.stringBytes += 4 + value.length * 2;
-    }
-  }
-
-  private ports(ports: readonly Port[]) {
-    this.rows.ports += ports.length;
-    for (const port of ports) {
-      this.add(port.id);
-    }
-  }
-
-  object(row: PyramidObject): void {
-    this.rows.objects++;
-    this.add(row.id);
-    this.add(row.containerId);
-    this.add(row.fragmentId);
-    if (row.landmarkKind !== undefined) {
-      this.add(row.landmarkKind);
-    }
-    this.ports(row.ports);
-    for (const name of Object.keys(row.attributes)) {
-      this.rows.attributes++;
-      this.add(name);
-      const value = row.attributes[name];
-      if (typeof value === 'string') {
-        this.add(value);
-      }
-    }
-  }
-
-  summary({ fragment, parentId, portalLink, leaf, peak, cells }: InternalPyramidSummary): void {
-    this.rows.entries++;
-    this.rows.summaries++;
-    this.rows.fragments++;
-    if (parentId !== null) {
-      this.add(parentId);
-    }
-    this.add(fragment.fragmentId);
-    this.add(fragment.logicalContainerId);
-    this.add(fragment.spatialHostId);
-    if (fragment.ports) {
-      this.ports(fragment.ports);
-    }
-    if (portalLink) {
-      this.rows.portals++;
-      this.rows.points += portalLink.points.length;
-      this.add(portalLink.childId);
-      this.add(portalLink.parentId);
-    }
-    if (leaf) {
-      this.rows.leaves++;
-      if (leaf.grid) {
-        this.rows.grids++;
-      }
-      this.add(leaf.id);
-    }
-    if (peak) {
-      this.object(peak);
-    }
-    this.grid(cells);
-  }
-
-  grid(cells: InternalPyramidSummary['cells']): void {
-    this.rows.cells += cells.length;
-    for (const { runs } of cells) {
-      this.rows.runs += runs.length / 6;
-      for (let i = 5; i < runs.length; i += 6) {
-        this.copies += runs[i]!;
-      }
-    }
-  }
-
-  measure(
-    version: PyramidVersion,
-    leaves: number,
-  ): { offsets: Record<Table, number>; byteLength: number; recordCount: number } {
-    const { rows, copies, stringBytes } = this;
-    rows.index = indexRecords(leaves);
-    const offsets = { ...rows };
-    let byteLength = DATA_START;
-    let recordCount = 1 + tables.length + copies;
-    for (const table of tables) {
-      offsets[table] = align(byteLength);
-      recordCount += rows[table];
-      byteLength =
-        offsets[table] +
-        (table === 'strings' ? stringBytes : tableBytes(table, rows[table], version, leaves));
-    }
-    return { offsets, byteLength, recordCount };
-  }
 }

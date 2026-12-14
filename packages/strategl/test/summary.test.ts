@@ -765,7 +765,11 @@ it('leaves far grids untouched when preparePatch is discarded without commit and
   expect(root.cells[0]!.far).toBe(true);
   const n0 = scene.placements.find((p) => p.entityId === 'n0')!;
   const touched = root.cells.filter(
-    (c) => c.u < n0.u + 48 && c.u + c.spanU > n0.u && c.v < n0.v + 12 && c.v + c.spanV > n0.v,
+    (c) =>
+      c.bounds.minU < n0.u + 48 &&
+      c.bounds.maxU > n0.u &&
+      c.bounds.minV < n0.v + 12 &&
+      c.bounds.maxV > n0.v,
   );
   // Prove n0 intersects at least two dense buckets with > 16 members (levels.length >= 2).
   expect(touched.filter((c) => c.count > 16).length).toBeGreaterThanOrEqual(2);
@@ -778,26 +782,30 @@ it('leaves far grids untouched when preparePatch is discarded without commit and
   expect(root.cells).toEqual(before);
   expect(root.peak).toEqual(beforePeak);
 
-  // Commit an edit on a different node in a dense bucket touched by n0: any leaked in-place mutation
-  // from the discarded patch would corrupt the bucket levels and fail parity with a fresh build.
-  const siblingIndex = scene.placements.findIndex(
-    (p, idx) =>
-      idx > 0 &&
-      idx !== 500 &&
-      p.u >= touched[0]!.u &&
-      p.u < touched[0]!.u + touched[0]!.spanU &&
-      p.v >= touched[0]!.v &&
-      p.v < touched[0]!.v + touched[0]!.spanV,
-  );
-  expect(siblingIndex).toBeGreaterThan(0);
-  const siblingId = scene.placements[siblingIndex]!.entityId;
-  const siblingRank = scene.nodes.findIndex((node) => node.id === siblingId);
-  model.preparePatch(siblingId, 2.75)!.commit();
-  heights[siblingRank] = 2.75;
-  const afterSibling = summarize(snapshot, heights);
-  expect(root.peak).toEqual(afterSibling.regions[0]!.peak);
-  expect(root.peak?.id).toBe('n0');
-  expect(root.cells).toEqual(afterSibling.regions[0]!.cells);
+  // Commit edits on nodes in DIFFERENT FANOUT-16 leaf groups (at >= 1, via findLastIndex / high v)
+  // in BOTH dense buckets touched by n0: reduce(levels[0], 0, at, value) must read untouched levels[0][0],
+  // so any leaked in-place mutation from the discarded n0 patch immediately breaks parity.
+  for (const [bIndex, bucketCell] of touched.slice(0, 2).entries()) {
+    const siblingIndex = scene.placements.findLastIndex(
+      (p, idx) =>
+        idx > 0 &&
+        idx !== 500 &&
+        p.u >= bucketCell.bounds.minU &&
+        p.u < bucketCell.bounds.maxU &&
+        p.v >= bucketCell.bounds.minV + 16 &&
+        p.v < bucketCell.bounds.maxV,
+    );
+    expect(siblingIndex).toBeGreaterThan(16);
+    const siblingId = scene.placements[siblingIndex]!.entityId;
+    const siblingRank = scene.nodes.findIndex((node) => node.id === siblingId);
+    const nextHeight = 2.75 + bIndex * 0.25;
+    model.preparePatch(siblingId, nextHeight)!.commit();
+    heights[siblingRank] = nextHeight;
+    const afterSibling = summarize(snapshot, heights);
+    expect(root.peak).toEqual(afterSibling.regions[0]!.peak);
+    expect(root.peak?.id).toBe('n0');
+    expect(root.cells).toEqual(afterSibling.regions[0]!.cells);
+  }
 
   // Finally commit the multi-cell peak demotion on n0 across its dense buckets and verify parity.
   model.preparePatch('n0', 0.25)!.commit();

@@ -372,13 +372,13 @@ it('rejects cell maxHeightZ above volume extent and blockHeight above page-envel
     }
   }, /heights/);
 
-  // Far cell with blockHeight = maxHeightZ + 1e-14 (passes sameSum(64) but exceeds pageEdge).
+  // Far cell with blockHeight = z + 5e-15 (passes maxHeight/peak/sameSum(count >= 16) but exceeds pageHeightCap).
   const { reject: rejectFar } = probe({
     containers: [{ id: 'R', parentId: null }],
     nodes: Array.from({ length: 300 }, (_, i) => ({
       id: 'n' + i,
       containerId: 'R',
-      heightEnvelope: 1,
+      heightEnvelope: i === 0 ? 2 : 1,
       attributes: { metric: 1 },
     })),
     landmarks: [],
@@ -388,6 +388,7 @@ it('rejects cell maxHeightZ above volume extent and blockHeight above page-envel
     const peak = summary.peak!;
     const cell = summary.cells.find(
       (c) =>
+        c.count >= 16 &&
         !(
           peak.u + peak.spanU / 2 >= summary.fragment.u + c.u &&
           peak.u + peak.spanU / 2 < summary.fragment.u + c.u + c.spanU &&
@@ -395,27 +396,15 @@ it('rejects cell maxHeightZ above volume extent and blockHeight above page-envel
           peak.v + peak.spanV / 2 < summary.fragment.v + c.v + c.spanV
         ),
     )!;
-    const bumped = cell.bounds.maxHeightZ + 1e-14;
-    const extraCount = 64 - cell.count;
-    const extraArea = 64 - cell.occupiedArea;
-    const oldSum = cell.heightSum;
-    const newSum = 64 * bumped;
+    expect(cell).toBeDefined();
+    const z = cell.maxHeight;
+    const bumped = z + 5e-15;
+    const newSum = cell.count * bumped;
     Object.assign(cell, {
-      count: 64,
-      blockCount: 64,
-      occupiedArea: 64,
-      density: 1,
+      bounds: { ...cell.bounds, maxHeightZ: z },
       blockHeight: bumped,
       heightSum: newSum,
-      meanHeight: bumped,
-    });
-    Object.assign(summary, {
-      count: summary.count + extraCount,
-      occupiedArea: summary.occupiedArea + extraArea,
-      density:
-        (summary.occupiedArea + extraArea) / (summary.fragment.spanU * summary.fragment.spanV),
-      heightSum: summary.heightSum - oldSum + newSum,
-      meanHeight: (summary.heightSum - oldSum + newSum) / (summary.count + extraCount),
+      meanHeight: newSum / cell.count,
     });
   }, /heights/);
 });
@@ -538,4 +527,41 @@ it('validates near supports and cell votes on a unary parent with padding', () =
       bounds: { ...cell.bounds, maxU: cellMaxU },
     });
   }, /supports differ/);
+});
+
+it('rejects duplicate fragment IDs across containers and self-referential portals', () => {
+  const { reject } = probe(summaryGraph());
+  // Self-portal / parent-child fragment collision.
+  reject(({ summary, children }) => {
+    const child = children[0]!.summary;
+    const parentFragId = summary.fragment.fragmentId;
+    Object.assign(child.fragment, { fragmentId: parentFragId });
+    Object.assign(child.portalLink!, { childId: parentFragId });
+    if (child.leaf) {
+      Object.assign(child.leaf, { id: parentFragId });
+    }
+    if (child.peak?.containerId === child.id) {
+      Object.assign(child.peak, { fragmentId: parentFragId });
+    }
+  }, /Invalid pyramid portal link/);
+  // Sibling primary fragment collision.
+  reject(({ children }) => {
+    const firstId = children[0]!.summary.fragment.fragmentId;
+    const second = children[1]!.summary;
+    Object.assign(second.fragment, { fragmentId: firstId });
+    Object.assign(second.portalLink!, { childId: firstId });
+    if (second.leaf) {
+      Object.assign(second.leaf, { id: firstId });
+    }
+    if (second.peak?.containerId === second.id) {
+      Object.assign(second.peak, { fragmentId: firstId });
+    }
+  }, /Duplicate pyramid fragment ID/);
+  // Deep descendant peak reusing parent fragment ID.
+  reject(({ summary, children }) => {
+    const a = children.find((c) => c.summary.id === 'A')!.summary;
+    expect(a.peak!.containerId).not.toBe(a.id);
+    Object.assign(a.peak!, { fragmentId: summary.fragment.fragmentId });
+    Object.assign(summary.peak!, { fragmentId: summary.fragment.fragmentId });
+  }, /Duplicate pyramid fragment ID/);
 });

@@ -405,7 +405,7 @@ it('matches lightweight height resolution identically to compileWorldPack across
         source: { type: 'node' as const, footprint: [1, 1] as const, heightEnvelope: 1 },
         attributes: {},
       },
-      ...[0.1, 0.3, 0.5, 0.7, 0.9].map((metric) => ({
+      ...[0.1, 0.25, 0.4, 0.55, 0.75, 0.9].map((metric) => ({
         source: { type: 'node' as const, footprint: [2, 3] as const, heightEnvelope: 4 },
         attributes: { metric, scale: 0.5 },
       })),
@@ -507,32 +507,64 @@ it('elects n12 over n9 on tied root peak heights identically between local summa
 });
 
 it('preserves weighted-edge ordering and rejects invalid edges even when buildLayoutPyramid drops edges', () => {
+  // Single container with 16 nodes (> 8 threshold in weightedOrder) and asymmetric intra-container weights.
+  const nodes = Array.from({ length: 16 }, (_, i) => ({
+    id: 'n' + String(i).padStart(2, '0'),
+    containerId: 'R',
+  }));
   const weighted: LayoutGraph = {
-    containers: [
-      { id: 'R', parentId: null },
-      { id: 'A', parentId: 'R' },
-      { id: 'B', parentId: 'R' },
-    ],
-    nodes: [
-      { id: 'n0', containerId: 'A' },
-      { id: 'n1', containerId: 'A' },
-      { id: 'n2', containerId: 'B' },
-    ],
-    landmarks: [{ id: 'l0', containerId: 'B', kind: 'hub', footprint: [3, 2], heightEnvelope: 4 }],
+    containers: [{ id: 'R', parentId: null }],
+    nodes,
+    landmarks: [],
     edges: [
       {
         id: 'e0',
-        source: { entityId: 'n0' },
-        target: { entityId: 'n2' },
+        source: { entityId: 'n00' },
+        target: { entityId: 'n15' },
         directed: true,
-        weight: 5,
+        weight: 100,
       },
       {
         id: 'e1',
-        source: { entityId: 'n1' },
-        target: { entityId: 'l0' },
+        source: { entityId: 'n00' },
+        target: { entityId: 'n14' },
         directed: true,
-        weight: 2,
+        weight: 100,
+      },
+      {
+        id: 'e2',
+        source: { entityId: 'n15' },
+        target: { entityId: 'n14' },
+        directed: true,
+        weight: 100,
+      },
+      {
+        id: 'e3',
+        source: { entityId: 'n00' },
+        target: { entityId: 'n13' },
+        directed: true,
+        weight: 100,
+      },
+      {
+        id: 'e4',
+        source: { entityId: 'n01' },
+        target: { entityId: 'n12' },
+        directed: true,
+        weight: 100,
+      },
+      {
+        id: 'e5',
+        source: { entityId: 'n01' },
+        target: { entityId: 'n11' },
+        directed: true,
+        weight: 100,
+      },
+      {
+        id: 'e6',
+        source: { entityId: 'n12' },
+        target: { entityId: 'n11' },
+        directed: true,
+        weight: 100,
       },
     ],
   };
@@ -541,24 +573,35 @@ it('preserves weighted-edge ordering and rejects invalid edges even when buildLa
     rootBytes = bytes;
   });
   const part = openPyramidPart(rootBytes, { kind: 'root', ref }, limits);
-  const local = packScene(layoutGraph(weighted).scene);
-  const localTree = buildSummaries(local, () => 1);
-  expect(part.summary.bounds).toEqual(localTree.regions[0]!.bounds);
-  expect(part.children.map((c) => ({ id: c.summary.id, bounds: c.summary.bounds }))).toEqual(
-    localTree.regions.filter((r) => r.parent === 0).map((r) => ({ id: r.id, bounds: r.bounds })),
-  );
+  const byId = (items: readonly { id: string; u: number; v: number }[]) =>
+    new Map(items.map((item) => [item.id, [item.u, item.v]]));
+  const weightedLocal = layoutGraph(weighted).scene.placements.map((p) => ({
+    id: p.entityId,
+    u: p.u,
+    v: p.v,
+  }));
+  const unweightedLocal = layoutGraph({ ...weighted, edges: [] }).scene.placements.map((p) => ({
+    id: p.entityId,
+    u: p.u,
+    v: p.v,
+  }));
+  expect(byId(part.objects)).toEqual(byId(weightedLocal));
+  // Prove weighted ordering actually changed node positions compared to the edgeless graph.
+  expect(byId(part.objects)).not.toEqual(byId(unweightedLocal));
   // Negative edge weights must still be rejected by buildLayoutPyramid even with keepEdges=false.
   const invalidEdge: LayoutGraph = {
     ...weighted,
     edges: [
       {
         id: 'bad',
-        source: { entityId: 'n0' },
-        target: { entityId: 'n1' },
+        source: { entityId: 'n00' },
+        target: { entityId: 'n01' },
         directed: true,
         weight: -1,
       },
     ],
   };
-  expect(() => buildLayoutPyramid(invalidEdge, { limits, version }, () => {})).toThrow();
+  expect(() => buildLayoutPyramid(invalidEdge, { limits, version }, () => {})).toThrow(
+    /Negative edge weight/,
+  );
 });

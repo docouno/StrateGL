@@ -184,6 +184,7 @@ function presentedInfo(
   for (let ancestor = parent; ancestor >= 0; ancestor = view.parent(ancestor)) {
     level++;
   }
+  let lastChunk = -1;
   for (let i = 0; i < view.slots.length; i++) {
     const sibling = view.slots[i]!;
     const owner = view.parent(sibling);
@@ -213,7 +214,12 @@ function presentedInfo(
       posInSet++;
     } else {
       const rank = sibling - containerCount;
-      const chunk = snapshot.chunks[index.entityChunks[rank]!]!;
+      const chunkIndex = index.entityChunks[rank]!;
+      if (chunkIndex !== lastChunk) {
+        assertChunkAttached(index, chunkIndex);
+        lastChunk = chunkIndex;
+      }
+      const chunk = snapshot.chunks[chunkIndex]!;
       const columns = rank < nodeCount ? chunk.nodes : chunk.landmarks;
       const row = index.entityRows[rank]!;
       const v = chunk.origin[1]! + columns.v[row]!;
