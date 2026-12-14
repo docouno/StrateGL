@@ -13,9 +13,16 @@ import {
   resolveVisibleFocus,
   targetFor,
 } from '../src/interaction/target-index.js';
-import { buildSpatialIndex, layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
+import {
+  buildSpatialIndex,
+  layoutGraph,
+  packScene,
+  type LayoutGraph,
+  type LayoutOptions,
+} from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
 import { validateOverviewIndexSteps } from '../src/layout/overview-index.js';
+import { decodeSpatialIndex } from '../src/layout/spatial-index.js';
 import { drain } from '../src/layout/steps.js';
 import { validateSnapshot } from '../src/layout/validate-snapshot.js';
 import { hydratePeak } from '../src/progressive/delivery.js';
@@ -41,14 +48,14 @@ import { compileWorldPack, snapshotWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { heightsMetaFor, produceGraph } from './produce-graph.js';
 
-function completeFor(graph: LayoutGraph) {
-  const deliveries = [...produceGraph(readGraph(graph), {})].filter(Boolean);
+function completeFor(graph: LayoutGraph, layout: LayoutOptions = {}) {
+  const deliveries = [...produceGraph(readGraph(graph), layout)].filter(Boolean);
   const overview = deliveries[0];
   const complete = deliveries[1];
   if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
     throw new Error('Expected overview and complete deliveries');
   }
-  return { overview, complete, meta: heightsMetaFor(graph) };
+  return { overview, complete, meta: heightsMetaFor(graph, Prisms, layout) };
 }
 
 it('rejects subnormal and oversized heightEnvelope values consistently in layout and worker extraction', () => {
@@ -227,6 +234,71 @@ it('rejects chunkNodeCounts swap between snapshot and SpatialIndex in verifyWork
   expect(() =>
     drain(verifyWorkerDelivery({ ...complete, index: other.index }, graph, {}, meta)),
   ).toThrow(/spatial index|chunk counts/i);
+});
+
+const spatialGraph: LayoutGraph = {
+  containers: [
+    { id: 'child', parentId: 'root' },
+    { id: 'root', parentId: null },
+  ],
+  nodes: [{ id: 'node', containerId: 'child' }],
+  landmarks: [{ id: 'mark', kind: 'marker', containerId: 'child' }],
+  edges: [],
+};
+
+it('rejects a spatial index from the same graph at a different origin', () => {
+  const { complete, meta } = completeFor(spatialGraph);
+  const layout = { origin: { u: 64, v: 64 } };
+  const shifted = completeFor(spatialGraph, layout).complete;
+  expect(() => drain(verifyWorkerDelivery(shifted, spatialGraph, layout, meta))).not.toThrow();
+  const { chunkCount, fragmentCount, entityCount } = complete.index;
+  expect(shifted.index).toMatchObject({ chunkCount, fragmentCount, entityCount });
+  const swapped = { ...complete, index: shifted.index };
+  expect(() => drain(verifyWorkerDelivery(swapped, spatialGraph, {}, meta))).toThrow(
+    /Invalid spatial index (fragment|chunk) bounds/,
+  );
+});
+
+it.each([
+  ['chunkTreeBoxes', 'Invalid spatial index chunk bounds'],
+  ['fragmentTreeBoxes', 'Invalid spatial index fragment bounds'],
+  ['fragmentDepths', 'Invalid spatial index fragment depth'],
+  ['entityTreeBoxes', 'Invalid spatial index entity bounds'],
+  ['entityTreeLevels', 'Invalid spatial tree level offset'],
+] as const)('rejects a single changed %s entry before publication', (field, message) => {
+  const { complete, meta } = completeFor(spatialGraph);
+  const values = decodeSpatialIndex(complete.index)[field];
+  // Shrink a leaf within its parent or change the root depth to another in-range value.
+  values[0] = values[0]! + 1;
+  expect(() => drain(verifyWorkerDelivery(complete, spatialGraph, {}, meta))).toThrow(message);
+});
+
+it('rejects a correctly addressed peak whose rank belongs to a sibling subtree', () => {
+  const graph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 300 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+    landmarks: [],
+    edges: [],
+  };
+  const { complete, meta } = completeFor(graph);
+  const verify = () => drain(verifyWorkerDelivery(complete, graph, {}, meta));
+  expect(verify).not.toThrow();
+
+  const { regions, regionByRank } = complete.model;
+  const leaf = regions.find((r) => r.kind === 'direct' && r.rows.length > 1)!;
+  const sibling = regions.find((r) => r !== leaf && r.parent === leaf.parent && r.rows.length > 1)!;
+  const peak = leaf.peak!.rank;
+  const other = sibling.rows.find((rank) => rank !== sibling.peak!.rank)!;
+  const owner = regionByRank[peak]!;
+  const outside = regionByRank[other]!;
+  expect(outside).toBeGreaterThanOrEqual(leaf.end);
+
+  // Move membership only. Both peak records keep their exact geometry and chunk addresses.
+  Object.assign(leaf, { rows: leaf.rows.map((rank) => (rank === peak ? other : rank)) });
+  Object.assign(sibling, { rows: sibling.rows.map((rank) => (rank === other ? peak : rank)) });
+  regionByRank[peak] = outside;
+  regionByRank[other] = owner;
+  expect(verify).toThrow(/^Invalid graph peak address$/);
 });
 
 it('rejects detached sibling chunk buffers inside focusTargetInfo/presentedInfo with an active view', () => {
@@ -889,7 +961,7 @@ it('blocks shadowed TypedArray methods, wire iterator/phase/kind TOCTOU, decoupl
     Math.ceil(16_000_000 / extremeStep.stepU) * Math.ceil(16_000_000 / extremeStep.stepV),
   ).toBeLessThanOrEqual(4096);
 
-  // 10. Complete delivery rejects unary non-primary chains and out-of-subtree peaks.
+  // 10. Complete delivery rejects unary non-primary chains.
   const { overview: threeOverview, complete: threeComp, meta: threeMeta } = completeFor(threeGraph);
   const unaryComp = structuredClone(threeComp);
   const rootReg = unaryComp.model.regions[0]!;
@@ -917,14 +989,6 @@ it('blocks shadowed TypedArray methods, wire iterator/phase/kind TOCTOU, decoupl
   expect(() =>
     drain(verifyWorkerDelivery(unaryComp, threeGraph, {}, threeMeta, threeOverview)),
   ).toThrow(/Invalid summary hierarchy/);
-
-  const foreignPeak = structuredClone(complete);
-  const childReg = foreignPeak.model.regions.find((r) => r.id === 'child' && r.peak !== null)!;
-  const foreignRank = foreignPeak.model.regions[0]!.rows[0] ?? 0;
-  Object.assign(childReg.peak!, { rank: foreignRank });
-  expect(() => drain(verifyWorkerDelivery(foreignPeak, graph, {}, meta, overview))).toThrow(
-    /Invalid graph peak address/,
-  );
 
   // 11. resolveVisibleFocus rejects mutated cyclic parentId chains without hanging.
   const cycScene = packScene(layoutGraph(threeGraph).scene);

@@ -18,7 +18,7 @@ import {
   type AxisRange,
 } from './grid.js';
 import type { LayoutPlanCore } from './layout-graph.js';
-import type { EdgeEnd, PlacedScene, Port } from './model.js';
+import type { EdgeEnd, PlacedScene, Point, Port, SpatialFragment } from './model.js';
 import { packPathSpans, pathParameter, preparePath, type PathSegment } from './path.js';
 import { f64AddUp, froundUp } from './round-bounds.js';
 import { stableSort } from './summary-sort.js';
@@ -44,17 +44,48 @@ import {
 } from './validation.js';
 import { assignSlots, createAssignScratch } from './weighted-order.js';
 
-interface DraftChunk {
+interface DraftChunk<T> {
   cellU: number;
   cellV: number;
   originU: number;
   originV: number;
   bounds: MutableBounds;
-  nodes: ObjectRow[];
-  landmarks: ObjectRow[];
+  nodes: T[];
+  landmarks: T[];
   ground: GroundRow[];
-  corridors: SectionRow[];
-  edges: SectionRow[];
+  corridors?: SectionRow[];
+  edges?: SectionRow[];
+}
+
+function createDrafts<T>(origin: Point) {
+  const drafts: DraftChunk<T>[] = [];
+  const columns = new Map<number, Map<number, DraftChunk<T>>>();
+
+  function chunkAt(cellU: number, cellV: number): DraftChunk<T> {
+    let column = columns.get(cellU);
+    if (!column) {
+      column = new Map();
+      columns.set(cellU, column);
+    }
+    let chunk = column.get(cellV);
+    if (!chunk) {
+      chunk = {
+        cellU,
+        cellV,
+        originU: boundary(origin.u, cellU),
+        originV: boundary(origin.v, cellV),
+        bounds: emptyBounds(),
+        nodes: [],
+        landmarks: [],
+        ground: [],
+      };
+      column.set(cellV, chunk);
+      drafts.push(chunk);
+    }
+    return chunk;
+  }
+
+  return { drafts, chunkAt };
 }
 
 function include(bounds: MutableBounds, u: number, v: number, z: number): void {
@@ -69,6 +100,262 @@ function include(bounds: MutableBounds, u: number, v: number, z: number): void {
 function union(target: MutableBounds, source: Bounds): void {
   include(target, source.minU, source.minV, source.minZ);
   include(target, source.maxU, source.maxV, source.maxHeightZ);
+}
+
+// Cover the authored extent, the packed local extent and the Float32 vertex arithmetic.
+function includeEntityBounds(
+  bounds: MutableBounds,
+  chunk: DraftChunk<unknown>,
+  box: Omit<ObjectRow, 'entityIndex' | 'fragmentIndex'>,
+  worldU: number,
+  worldV: number,
+  endU: number,
+  endV: number,
+  top: number,
+  worldZ = 0,
+  localTop = box.heightEnvelope,
+  id?: string,
+): void {
+  const { originU: ou, originV: ov } = chunk;
+  const { u, v, baseZ, spanU, spanV, heightEnvelope } = box;
+  if (!isDistinctSpan(ou, u, spanU) || !isDistinctSpan(ov, v, spanV)) {
+    throw new RangeError(
+      id === undefined ? 'Collapsed object footprint' : `Collapsed footprint of ${id}`,
+    );
+  }
+  const localMaxZ = f64AddUp(baseZ, heightEnvelope);
+  froundUp(localMaxZ);
+  bounds.minU = bounds.minV = bounds.minZ = Infinity;
+  bounds.maxU = bounds.maxV = bounds.maxHeightZ = -Infinity;
+  include(bounds, worldU, worldV, worldZ);
+  include(bounds, endU, endV, top);
+  include(bounds, ou + u, ov + v, baseZ);
+  include(bounds, ou + u + spanU, ov + v + spanV, baseZ + heightEnvelope);
+  include(bounds, ou + f64AddUp(u, spanU), ov + f64AddUp(v, spanV), localMaxZ);
+  include(
+    bounds,
+    ou + Math.fround(u + Math.fround(spanU)),
+    ov + Math.fround(v + Math.fround(spanV)),
+    localTop,
+  );
+}
+
+interface GroundRange {
+  us: AxisRange;
+  vs: AxisRange;
+}
+
+function groundRange(origin: Point, f: SpatialFragment): GroundRange {
+  const us = groundAxisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
+  const vs = groundAxisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
+  // A ground rectangle needs one distinct output chunk per covered cell.
+  uint32((us.last - us.first + 1) * (vs.last - vs.first + 1), 'ground chunk count');
+  return { us, vs };
+}
+
+function appendGroundCell(
+  chunk: DraftChunk<unknown>,
+  fragmentIndex: number,
+  bounds: MutableBounds,
+  loU: number,
+  hiU: number,
+  loV: number,
+  hiV: number,
+): void {
+  const { originU: ou, originV: ov } = chunk;
+  const minU = local(loU, ou);
+  const minV = local(loV, ov);
+  const maxU = local(hiU, ou);
+  const maxV = local(hiV, ov);
+  chunk.ground.push({ fragmentIndex, minU, minV, maxU, maxV });
+  const lowU = Math.min(loU, ou + minU);
+  const lowV = Math.min(loV, ov + minV);
+  const highU = Math.max(hiU, ou + maxU);
+  const highV = Math.max(hiV, ov + maxV);
+  include(chunk.bounds, lowU, lowV, 0);
+  include(chunk.bounds, highU, highV, 0);
+  include(bounds, lowU, lowV, 0);
+  include(bounds, highU, highV, 0);
+}
+
+// A single fragment can cover many cells, and nested fragments can share all their cells.
+function* packGround(
+  fragments: readonly PackedFragment[],
+  ground: readonly GroundRange[],
+  chunkAt: (cellU: number, cellV: number) => DraftChunk<unknown>,
+  primary: ReadonlyMap<string, number>,
+  parentFirst?: readonly string[],
+  budget?: ReadBudget,
+): Generator<void> {
+  const uSlice = { lo: 0, hi: 0 };
+  const vSlice = { lo: 0, hi: 0 };
+  let groundRows = 0;
+  for (let fragmentIndex = 0; fragmentIndex < ground.length; fragmentIndex++) {
+    const { us, vs } = ground[fragmentIndex]!;
+    const f = fragments[fragmentIndex]!;
+    for (let cellU = us.first; cellU <= us.last; cellU++) {
+      readSlice(us, cellU, uSlice);
+      for (let cellV = vs.first; cellV <= vs.last; cellV++) {
+        readSlice(vs, cellV, vSlice);
+        appendGroundCell(
+          chunkAt(cellU, cellV),
+          fragmentIndex,
+          f.bounds,
+          uSlice.lo,
+          uSlice.hi,
+          vSlice.lo,
+          vSlice.hi,
+        );
+        if (!(++groundRows % 1024)) {
+          yield;
+        }
+      }
+    }
+    for (const port of f.ports ?? []) {
+      if (budget?.spent()) {
+        yield;
+      }
+      const owner = chunkAt(us.first, vs.first);
+      include(owner.bounds, f.u + port.u, f.v + port.v, port.z);
+      include(f.bounds, f.u + port.u, f.v + port.v, port.z);
+    }
+  }
+
+  // Columnar fragments are already in preorder. Authored scenes supply their primary order.
+  for (let i = (parentFirst?.length ?? fragments.length) - 1; i >= 0; i--) {
+    if (budget?.spent()) {
+      yield;
+    }
+    const f = fragments[parentFirst ? primary.get(parentFirst[i]!)! : i]!;
+    if (f.spatialHostId !== f.logicalContainerId) {
+      union(fragments[primary.get(f.spatialHostId)!]!.bounds, f.bounds);
+    }
+  }
+}
+
+const objectKinds = ['nodes', 'landmarks'] as const;
+const sectionKinds = ['corridors', 'edges'] as const;
+
+// Both sources share the same pool layout. Progressive drafts keep only ranks until this pass.
+function* finalizeChunkPools<T>(
+  ordered: readonly DraftChunk<T>[],
+  geometryRevision: number,
+  writeObject: (
+    target: Chunk['nodes'],
+    offset: number,
+    row: T,
+    chunk: DraftChunk<T>,
+    chunkIndex: number,
+    rowIndex: number,
+  ) => void,
+): Generator<void, Chunk[]> {
+  let totalNodes = 0;
+  let totalLandmarks = 0;
+  let totalGround = 0;
+  let totalCorridors = 0;
+  let totalEdges = 0;
+  for (const c of ordered) {
+    totalNodes += c.nodes.length;
+    totalLandmarks += c.landmarks.length;
+    totalGround += c.ground.length;
+    totalCorridors += c.corridors?.length ?? 0;
+    totalEdges += c.edges?.length ?? 0;
+  }
+
+  const origins = new Float64Array(ordered.length * 3);
+  const objects = {
+    nodes: objectColumnPool(totalNodes),
+    landmarks: objectColumnPool(totalLandmarks),
+  };
+  const ground = groundColumnPool(totalGround);
+  const corridors = sectionColumnPool(totalCorridors);
+  const sections = { corridors, edges: totalEdges ? sectionColumnPool(totalEdges) : corridors };
+  const emptyNodes = objects.nodes.slice(0, 0);
+  const emptyLandmarks = objects.landmarks.slice(0, 0);
+  const emptyGround = ground.slice(0, 0);
+  const emptySections = totalCorridors ? corridors.slice(0, 0) : corridors.full;
+  const offsets = { nodes: 0, landmarks: 0, ground: 0, corridors: 0, edges: 0 };
+  const chunks = new Array<Chunk>(ordered.length);
+  let packWork = 0;
+  for (let ci = 0; ci < ordered.length; ci++) {
+    if (packWork >= 4096) {
+      packWork = 0;
+      yield;
+    }
+    packWork += 64;
+    const c = ordered[ci]!;
+    const originStart = ci * 3;
+    origins[originStart] = c.originU;
+    origins[originStart + 1] = c.originV;
+    const chunk = {
+      cellU: c.cellU,
+      cellV: c.cellV,
+      origin: origins.subarray(originStart, originStart + 3),
+      bounds: c.bounds,
+      geometryRevision,
+      attributeRevision: 0,
+      nodes: emptyNodes,
+      landmarks: emptyLandmarks,
+      ground: emptyGround,
+      corridors: emptySections,
+      edges: emptySections,
+    };
+
+    for (const kind of objectKinds) {
+      const rows = c[kind];
+      if (!rows.length) {
+        continue;
+      }
+      const pool = objects[kind];
+      const start = offsets[kind];
+      for (let k = 0; k < rows.length; k++) {
+        if (++packWork >= 4096) {
+          packWork = 0;
+          yield;
+        }
+        writeObject(pool.full, start + k, rows[k]!, c, ci, k);
+      }
+      offsets[kind] += rows.length;
+      chunk[kind] = pool.slice(start, offsets[kind]);
+    }
+
+    if (c.ground.length) {
+      const start = offsets.ground;
+      const target = ground.full;
+      for (const r of c.ground) {
+        if (++packWork >= 4096) {
+          packWork = 0;
+          yield;
+        }
+        const offset = offsets.ground++;
+        target.fragmentIndex[offset] = r.fragmentIndex;
+        target.minU[offset] = r.minU;
+        target.minV[offset] = r.minV;
+        target.maxU[offset] = r.maxU;
+        target.maxV[offset] = r.maxV;
+      }
+      chunk.ground = ground.slice(start, offsets.ground);
+    }
+
+    for (const kind of sectionKinds) {
+      const rows = c[kind];
+      if (!rows?.length) {
+        continue;
+      }
+      const pool = sections[kind];
+      const start = offsets[kind];
+      for (const r of rows) {
+        const offset = offsets[kind]++;
+        pool.full.t0[offset] = r.t0;
+        pool.full.t1[offset] = r.t1;
+        pool.full.pathIndex[offset] = r.pathIndex;
+        pool.full.spanIndex[offset] = r.spanIndex;
+      }
+      chunk[kind] = pool.slice(start, offsets[kind]);
+    }
+    chunks[ci] = chunk;
+  }
+  return chunks;
 }
 
 export interface PackOptions {
@@ -86,46 +373,11 @@ export function packScene(
   const origin = { u: gridU, v: gridV };
   checkOrigin(origin);
   const index = indexScene(scene);
-  const drafts: DraftChunk[] = [];
-  const columns = new Map<number, Map<number, DraftChunk>>();
-
-  function chunkAt(cellU: number, cellV: number): DraftChunk {
-    let column = columns.get(cellU);
-    if (!column) {
-      column = new Map();
-      columns.set(cellU, column);
-    }
-    let chunk = column.get(cellV);
-    if (!chunk) {
-      chunk = {
-        cellU,
-        cellV,
-        originU: boundary(origin.u, cellU),
-        originV: boundary(origin.v, cellV),
-        bounds: emptyBounds(),
-        nodes: [],
-        landmarks: [],
-        ground: [],
-        corridors: [],
-        edges: [],
-      };
-      column.set(cellV, chunk);
-      drafts.push(chunk);
-    }
-    return chunk;
-  }
-
+  const { drafts, chunkAt } = createDrafts<ObjectRow>(origin);
   const { fragments, edges } = index;
 
   // Check all ranges and path ordinals before a large ground or path expands into cells.
-  const ground: { us: AxisRange; vs: AxisRange }[] = [];
-  for (const f of fragments) {
-    const us = groundAxisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
-    const vs = groundAxisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
-    // A ground rectangle needs one distinct output chunk per covered cell.
-    uint32((us.last - us.first + 1) * (vs.last - vs.first + 1), 'ground chunk count');
-    ground.push({ us, vs });
-  }
+  const ground = fragments.map((f) => groundRange(origin, f));
   function checkRouteEnd(id: string, end: EdgeEnd, u: number, v: number): void {
     const { entityId, portId } = end;
     if (portId === undefined) {
@@ -168,6 +420,7 @@ export function packScene(
   const corridorSpans = packPathSpans(corridorPaths);
   const edgeSpans = packPathSpans(edgePaths);
 
+  const bounds = emptyBounds();
   const size = { spanU: 1, spanV: 1 };
   for (let row = 0; row < index.sources.length; row++) {
     const kind = row < index.nodes.length ? 'nodes' : 'landmarks';
@@ -194,22 +447,19 @@ export function packScene(
     const ov = chunk.originV;
     const u = local(worldU, ou);
     const v = local(worldV, ov);
-    if (!isDistinctSpan(ou, u, spanU) || !isDistinctSpan(ov, v, spanV)) {
-      throw new RangeError(`Collapsed footprint of ${id}`);
-    }
-    const localMaxZ = f64AddUp(baseZ, heightEnvelope);
-    froundUp(localMaxZ);
-    const bounds = emptyBounds();
-    include(bounds, worldU, worldV, worldZ);
-    include(bounds, endU, endV, top);
-    include(bounds, ou + u, ov + v, baseZ);
-    include(bounds, ou + u + spanU, ov + v + spanV, baseZ + heightEnvelope);
-    include(bounds, ou + f64AddUp(u, spanU), ov + f64AddUp(v, spanV), localMaxZ);
-    include(
+    const object = { entityIndex, fragmentIndex, u, v, baseZ, heightEnvelope, spanU, spanV };
+    includeEntityBounds(
       bounds,
-      ou + Math.fround(u + Math.fround(spanU)),
-      ov + Math.fround(v + Math.fround(spanV)),
+      chunk,
+      object,
+      worldU,
+      worldV,
+      endU,
+      endV,
+      top,
+      worldZ,
       localTop,
+      id,
     );
     for (const port of ports) {
       checkPort(port, spanU, spanV, id, height);
@@ -218,7 +468,7 @@ export function packScene(
     }
     union(chunk.bounds, bounds);
     union(fragments[fragmentIndex]!.bounds, bounds);
-    chunk[kind].push({ entityIndex, fragmentIndex, u, v, baseZ, heightEnvelope, spanU, spanV });
+    chunk[kind].push(object);
   }
 
   drain(
@@ -241,51 +491,7 @@ export function packScene(
     }),
   );
 
-  // A single fragment can cover many cells, and nested fragments can share all their cells.
-  const uSlice = { lo: 0, hi: 0 };
-  const vSlice = { lo: 0, hi: 0 };
-  for (let fragmentIndex = 0; fragmentIndex < ground.length; fragmentIndex++) {
-    const { us, vs } = ground[fragmentIndex]!;
-    const f = fragments[fragmentIndex]!;
-    for (let cellU = us.first; cellU <= us.last; cellU++) {
-      readSlice(us, cellU, uSlice);
-      const { lo: loU, hi: hiU } = uSlice;
-      for (let cellV = vs.first; cellV <= vs.last; cellV++) {
-        readSlice(vs, cellV, vSlice);
-        const { lo: loV, hi: hiV } = vSlice;
-        const chunk = chunkAt(cellU, cellV);
-        const ou = chunk.originU;
-        const ov = chunk.originV;
-        const minU = local(loU, ou);
-        const minV = local(loV, ov);
-        const maxU = local(hiU, ou);
-        const maxV = local(hiV, ov);
-        chunk.ground.push({ fragmentIndex, minU, minV, maxU, maxV });
-        const lowU = Math.min(loU, ou + minU);
-        const lowV = Math.min(loV, ov + minV);
-        const highU = Math.max(hiU, ou + maxU);
-        const highV = Math.max(hiV, ov + maxV);
-        include(chunk.bounds, lowU, lowV, 0);
-        include(chunk.bounds, highU, highV, 0);
-        include(f.bounds, lowU, lowV, 0);
-        include(f.bounds, highU, highV, 0);
-      }
-    }
-    for (const port of f.ports ?? []) {
-      const owner = chunkAt(us.first, vs.first);
-      include(owner.bounds, f.u + port.u, f.v + port.v, port.z);
-      include(f.bounds, f.u + port.u, f.v + port.v, port.z);
-    }
-  }
-
-  // Merge children after their own contents and descendants have contributed.
-  for (let i = index.parentFirst.length - 1; i >= 0; i--) {
-    const id = index.parentFirst[i]!;
-    const f = fragments[index.primary.get(id)!]!;
-    if (f.spatialHostId !== id) {
-      union(fragments[index.primary.get(f.spatialHostId)!]!.bounds, f.bounds);
-    }
-  }
+  drain(packGround(fragments, ground, chunkAt, index.primary, index.parentFirst));
 
   function packPath(
     segments: readonly PathSegment[],
@@ -309,7 +515,8 @@ export function packScene(
         if (!(0 <= t0 && t0 < t1 && t1 <= 1)) {
           throw new RangeError('Collapsed path section parameter');
         }
-        chunk[kind].push({ pathIndex, spanIndex, t0, t1 });
+        const sections: SectionRow[] = (chunk[kind] ??= []);
+        sections.push({ pathIndex, spanIndex, t0, t1 });
         include(chunk.bounds, horizontal ? start : fixed, horizontal ? fixed : start, 0);
         include(chunk.bounds, horizontal ? end : fixed, horizontal ? fixed : end, 0);
       }
@@ -321,139 +528,18 @@ export function packScene(
   }
 
   const ordered = drafts.sort((a, b) => a.cellU - b.cellU || a.cellV - b.cellV);
-  let totalNodes = 0;
-  let totalLandmarks = 0;
-  let totalGround = 0;
-  let totalCorridors = 0;
-  let totalEdges = 0;
-  for (const c of ordered) {
-    totalNodes += c.nodes.length;
-    totalLandmarks += c.landmarks.length;
-    totalGround += c.ground.length;
-    totalCorridors += c.corridors.length;
-    totalEdges += c.edges.length;
-  }
-
-  // Pool chunk buffers per column kind so a large snapshot transfers ~6 ArrayBuffers instead of thousands.
-  const originsPool = new Float64Array(ordered.length * 3);
-  const nodesPool = objectColumnPool(totalNodes);
-  const landmarksPool = objectColumnPool(totalLandmarks);
-  const groundPool = groundColumnPool(totalGround);
-  const corridorsPool = sectionColumnPool(totalCorridors);
-  const edgesPool = totalEdges ? sectionColumnPool(totalEdges) : corridorsPool;
-  const emptyNodes = nodesPool.slice(0, 0);
-  const emptyLandmarks = landmarksPool.slice(0, 0);
-  const emptyGround = groundPool.slice(0, 0);
-  const emptyCorridors = corridorsPool.slice(0, 0);
-  const emptyEdges = emptyCorridors;
-
-  let nodeOffset = 0;
-  let landmarkOffset = 0;
-  let groundOffset = 0;
-  let corridorOffset = 0;
-  let edgeOffset = 0;
-  const chunks = new Array<Chunk>(ordered.length);
-  const nf = nodesPool.full;
-  const lf = landmarksPool.full;
-  const gf = groundPool.full;
-  const cf = corridorsPool.full;
-  const ef = edgesPool.full;
-
-  for (let ci = 0; ci < ordered.length; ci++) {
-    const c = ordered[ci]!;
-    const originStart = ci * 3;
-    originsPool[originStart] = c.originU;
-    originsPool[originStart + 1] = c.originV;
-    originsPool[originStart + 2] = 0;
-
-    let nodesCols = emptyNodes;
-    if (c.nodes.length) {
-      const start = nodeOffset;
-      for (const r of c.nodes) {
-        nf.spanU[nodeOffset] = r.spanU;
-        nf.spanV[nodeOffset] = r.spanV;
-        nf.entityIndex[nodeOffset] = r.entityIndex;
-        nf.fragmentIndex[nodeOffset] = r.fragmentIndex;
-        nf.u[nodeOffset] = r.u;
-        nf.v[nodeOffset] = r.v;
-        nf.baseZ[nodeOffset] = r.baseZ;
-        nf.heightEnvelope[nodeOffset] = r.heightEnvelope;
-        nodeOffset++;
-      }
-      nodesCols = nodesPool.slice(start, nodeOffset);
-    }
-
-    let landmarksCols = emptyLandmarks;
-    if (c.landmarks.length) {
-      const start = landmarkOffset;
-      for (const r of c.landmarks) {
-        lf.spanU[landmarkOffset] = r.spanU;
-        lf.spanV[landmarkOffset] = r.spanV;
-        lf.entityIndex[landmarkOffset] = r.entityIndex;
-        lf.fragmentIndex[landmarkOffset] = r.fragmentIndex;
-        lf.u[landmarkOffset] = r.u;
-        lf.v[landmarkOffset] = r.v;
-        lf.baseZ[landmarkOffset] = r.baseZ;
-        lf.heightEnvelope[landmarkOffset] = r.heightEnvelope;
-        landmarkOffset++;
-      }
-      landmarksCols = landmarksPool.slice(start, landmarkOffset);
-    }
-
-    let groundCols = emptyGround;
-    if (c.ground.length) {
-      const start = groundOffset;
-      for (const r of c.ground) {
-        gf.fragmentIndex[groundOffset] = r.fragmentIndex;
-        gf.minU[groundOffset] = r.minU;
-        gf.minV[groundOffset] = r.minV;
-        gf.maxU[groundOffset] = r.maxU;
-        gf.maxV[groundOffset] = r.maxV;
-        groundOffset++;
-      }
-      groundCols = groundPool.slice(start, groundOffset);
-    }
-
-    let corridorCols = emptyCorridors;
-    if (c.corridors.length) {
-      const start = corridorOffset;
-      for (const r of c.corridors) {
-        cf.t0[corridorOffset] = r.t0;
-        cf.t1[corridorOffset] = r.t1;
-        cf.pathIndex[corridorOffset] = r.pathIndex;
-        cf.spanIndex[corridorOffset] = r.spanIndex;
-        corridorOffset++;
-      }
-      corridorCols = corridorsPool.slice(start, corridorOffset);
-    }
-
-    let edgeCols = emptyEdges;
-    if (c.edges.length) {
-      const start = edgeOffset;
-      for (const r of c.edges) {
-        ef.t0[edgeOffset] = r.t0;
-        ef.t1[edgeOffset] = r.t1;
-        ef.pathIndex[edgeOffset] = r.pathIndex;
-        ef.spanIndex[edgeOffset] = r.spanIndex;
-        edgeOffset++;
-      }
-      edgeCols = edgesPool.slice(start, edgeOffset);
-    }
-
-    chunks[ci] = {
-      cellU: c.cellU,
-      cellV: c.cellV,
-      origin: originsPool.subarray(originStart, originStart + 3),
-      bounds: c.bounds,
-      geometryRevision,
-      attributeRevision: 0,
-      nodes: nodesCols,
-      landmarks: landmarksCols,
-      ground: groundCols,
-      corridors: corridorCols,
-      edges: edgeCols,
-    };
-  }
+  const chunks = drain(
+    finalizeChunkPools(ordered, geometryRevision, (target, offset, row) => {
+      target.spanU[offset] = row.spanU;
+      target.spanV[offset] = row.spanV;
+      target.entityIndex[offset] = row.entityIndex;
+      target.fragmentIndex[offset] = row.fragmentIndex;
+      target.u[offset] = row.u;
+      target.v[offset] = row.v;
+      target.baseZ[offset] = row.baseZ;
+      target.heightEnvelope[offset] = row.heightEnvelope;
+    }),
+  );
   return {
     schemaVersion: SNAPSHOT_VERSION,
     geometryRevision,
@@ -468,17 +554,6 @@ export function packScene(
     corridorSpans,
     edgeSpans,
   };
-}
-
-interface ColumnarChunkDraft {
-  cellU: number;
-  cellV: number;
-  originU: number;
-  originV: number;
-  bounds: MutableBounds;
-  nodeRanks: number[];
-  landmarkRanks: number[];
-  ground: GroundRow[];
 }
 
 export interface ColumnarPackInput {
@@ -537,9 +612,8 @@ export function* packGraphColumns(
   const budget = new ReadBudget();
   const fragCount = rawFragments.length;
   const fragments = new Array<PackedFragment>(fragCount);
-  const parentFragment = new Int32Array(fragCount);
   const byContainerId = new Map<string, number>();
-  const ground = new Array<{ us: AxisRange; vs: AxisRange }>(fragCount);
+  const ground = new Array<GroundRange>(fragCount);
 
   for (let i = 0; i < fragCount; i++) {
     if (budget.spent()) {
@@ -550,42 +624,14 @@ export function* packGraphColumns(
     const bounds = emptyBounds();
     fragments[i] = { ...f, ports, bounds };
     byContainerId.set(f.logicalContainerId, i);
-    parentFragment[i] =
-      f.spatialHostId === f.logicalContainerId ? -1 : byContainerId.get(f.spatialHostId)!;
-    const us = groundAxisRange(origin.u, f.u, positiveEnd(f.u, f.spanU, 'ground width'));
-    const vs = groundAxisRange(origin.v, f.v, positiveEnd(f.v, f.spanV, 'ground depth'));
-    uint32((us.last - us.first + 1) * (vs.last - vs.first + 1), 'ground chunk count');
-    ground[i] = { us, vs };
+    ground[i] = groundRange(origin, f);
   }
 
-  const drafts: ColumnarChunkDraft[] = [];
-  const chunkMap = new Map<number, Map<number, ColumnarChunkDraft>>();
-  function chunkAt(cellU: number, cellV: number): ColumnarChunkDraft {
-    let column = chunkMap.get(cellU);
-    if (!column) {
-      column = new Map();
-      chunkMap.set(cellU, column);
-    }
-    let chunk = column.get(cellV);
-    if (!chunk) {
-      chunk = {
-        cellU,
-        cellV,
-        originU: boundary(origin.u, cellU),
-        originV: boundary(origin.v, cellV),
-        bounds: emptyBounds(),
-        nodeRanks: [],
-        landmarkRanks: [],
-        ground: [],
-      };
-      column.set(cellV, chunk);
-      drafts.push(chunk);
-    }
-    return chunk;
-  }
+  const { drafts, chunkAt } = createDrafts<number>(origin);
 
   // Entities are visited strictly in source rank order so entityIndex per chunk is naturally ascending.
   const bounds = emptyBounds();
+  const box = { u: 0, v: 0, baseZ: 0, spanU: 0, spanV: 0, heightEnvelope: 0 };
   for (let rank = 0; rank < n; rank++) {
     if (rank && !(rank % 1024)) {
       yield;
@@ -595,39 +641,21 @@ export function* packGraphColumns(
     const su = spanU[rank]!;
     const sv = spanV[rank]!;
     const height = envelopes[rank]!;
-    const fi = fragOfRank[rank]!;
     const endU = positiveEnd(worldU, su, 'footprint width');
     const endV = positiveEnd(worldV, sv, 'footprint depth');
-    const heightEnvelope = Math.fround(height);
     const chunk = chunkAt(cellAt(worldU, origin.u), cellAt(worldV, origin.v));
-    const ou = chunk.originU;
-    const ov = chunk.originV;
-    const u = local(worldU, ou);
-    const v = local(worldV, ov);
-    if (!isDistinctSpan(ou, u, su) || !isDistinctSpan(ov, v, sv)) {
-      throw new RangeError('Collapsed object footprint');
-    }
-    const localMaxZ = f64AddUp(0, heightEnvelope);
-    froundUp(localMaxZ);
-    bounds.minU = bounds.minV = bounds.minZ = Infinity;
-    bounds.maxU = bounds.maxV = bounds.maxHeightZ = -Infinity;
-    include(bounds, worldU, worldV, 0);
-    include(bounds, endU, endV, height);
-    include(bounds, ou + u, ov + v, 0);
-    include(bounds, ou + u + su, ov + v + sv, heightEnvelope);
-    include(bounds, ou + f64AddUp(u, su), ov + f64AddUp(v, sv), localMaxZ);
-    include(
-      bounds,
-      ou + Math.fround(u + Math.fround(su)),
-      ov + Math.fround(v + Math.fround(sv)),
-      heightEnvelope,
-    );
+    box.u = local(worldU, chunk.originU);
+    box.v = local(worldV, chunk.originV);
+    box.spanU = su;
+    box.spanV = sv;
+    box.heightEnvelope = Math.fround(height);
+    includeEntityBounds(bounds, chunk, box, worldU, worldV, endU, endV, height);
     union(chunk.bounds, bounds);
-    union(fragments[fi]!.bounds, bounds);
+    union(fragments[fragOfRank[rank]!]!.bounds, bounds);
     if (rank < nodeCount) {
-      chunk.nodeRanks.push(rank);
+      chunk.nodes.push(rank);
     } else {
-      chunk.landmarkRanks.push(rank);
+      chunk.landmarks.push(rank);
     }
   }
 
@@ -646,180 +674,23 @@ export function* packGraphColumns(
     }
   });
 
-  const uSlice = { lo: 0, hi: 0 };
-  const vSlice = { lo: 0, hi: 0 };
-  let groundRows = 0;
-  for (let fragmentIndex = 0; fragmentIndex < fragCount; fragmentIndex++) {
-    const { us, vs } = ground[fragmentIndex]!;
-    const f = fragments[fragmentIndex]!;
-    for (let cellU = us.first; cellU <= us.last; cellU++) {
-      readSlice(us, cellU, uSlice);
-      const { lo: loU, hi: hiU } = uSlice;
-      for (let cellV = vs.first; cellV <= vs.last; cellV++) {
-        readSlice(vs, cellV, vSlice);
-        const { lo: loV, hi: hiV } = vSlice;
-        const chunk = chunkAt(cellU, cellV);
-        const ou = chunk.originU;
-        const ov = chunk.originV;
-        const minU = local(loU, ou);
-        const minV = local(loV, ov);
-        const maxU = local(hiU, ou);
-        const maxV = local(hiV, ov);
-        chunk.ground.push({ fragmentIndex, minU, minV, maxU, maxV });
-        const lowU = Math.min(loU, ou + minU);
-        const lowV = Math.min(loV, ov + minV);
-        const highU = Math.max(hiU, ou + maxU);
-        const highV = Math.max(hiV, ov + maxV);
-        include(chunk.bounds, lowU, lowV, 0);
-        include(chunk.bounds, highU, highV, 0);
-        include(f.bounds, lowU, lowV, 0);
-        include(f.bounds, highU, highV, 0);
-        if (!(++groundRows % 1024)) {
-          yield;
-        }
-      }
-    }
-    for (const port of f.ports ?? []) {
-      if (budget.spent()) {
-        yield;
-      }
-      const owner = chunkAt(us.first, vs.first);
-      include(owner.bounds, f.u + port.u, f.v + port.v, port.z);
-      include(f.bounds, f.u + port.u, f.v + port.v, port.z);
-    }
-  }
-
-  // fragments[] is in preorder, so reverse order merges every child before its parent.
-  for (let i = fragCount - 1; i >= 0; i--) {
-    if (budget.spent()) {
-      yield;
-    }
-    const parent = parentFragment[i]!;
-    if (parent >= 0) {
-      union(fragments[parent]!.bounds, fragments[i]!.bounds);
-    }
-  }
+  yield* packGround(fragments, ground, chunkAt, byContainerId, undefined, budget);
 
   const ordered = yield* stableSort(drafts, (a, b) => a.cellU - b.cellU || a.cellV - b.cellV);
-  let totalGround = 0;
-  for (const c of ordered) {
-    totalGround += c.ground.length;
-  }
-
-  const originsPool = new Float64Array(ordered.length * 3);
-  const nodesPool = objectColumnPool(nodeCount);
-  const landmarksPool = objectColumnPool(landmarkCount);
-  const groundPool = groundColumnPool(totalGround);
-  const emptySections = sectionColumnPool(0).full;
-  const emptyNodes = nodesPool.slice(0, 0);
-  const emptyLandmarks = landmarksPool.slice(0, 0);
-  const emptyGround = groundPool.slice(0, 0);
-
-  const nf = nodesPool.full;
-  const lf = landmarksPool.full;
-  const gf = groundPool.full;
   const entityChunk = new Uint32Array(n);
   const entityRow = new Uint32Array(n);
-  let nodeOffset = 0;
-  let landmarkOffset = 0;
-  let groundOffset = 0;
-  const chunks = new Array<Chunk>(ordered.length);
-
-  let packWork = 0;
-  for (let ci = 0; ci < ordered.length; ci++) {
-    if (packWork >= 4096) {
-      packWork = 0;
-      yield;
-    }
-    packWork += 64;
-    const c = ordered[ci]!;
-    const originStart = ci * 3;
-    const ou = c.originU;
-    const ov = c.originV;
-    originsPool[originStart] = ou;
-    originsPool[originStart + 1] = ov;
-    originsPool[originStart + 2] = 0;
-
-    let nodesCols = emptyNodes;
-    if (c.nodeRanks.length) {
-      const start = nodeOffset;
-      for (let k = 0; k < c.nodeRanks.length; k++) {
-        if (++packWork >= 4096) {
-          packWork = 0;
-          yield;
-        }
-        const rank = c.nodeRanks[k]!;
-        entityChunk[rank] = ci;
-        entityRow[rank] = k;
-        nf.spanU[nodeOffset] = spanU[rank]!;
-        nf.spanV[nodeOffset] = spanV[rank]!;
-        nf.entityIndex[nodeOffset] = rank;
-        nf.fragmentIndex[nodeOffset] = fragOfRank[rank]!;
-        nf.u[nodeOffset] = local(posU[rank]!, ou);
-        nf.v[nodeOffset] = local(posV[rank]!, ov);
-        nf.baseZ[nodeOffset] = 0;
-        nf.heightEnvelope[nodeOffset] = Math.fround(envelopes[rank]!);
-        nodeOffset++;
-      }
-      nodesCols = nodesPool.slice(start, nodeOffset);
-    }
-
-    let landmarksCols = emptyLandmarks;
-    if (c.landmarkRanks.length) {
-      const start = landmarkOffset;
-      for (let k = 0; k < c.landmarkRanks.length; k++) {
-        if (++packWork >= 4096) {
-          packWork = 0;
-          yield;
-        }
-        const rank = c.landmarkRanks[k]!;
-        entityChunk[rank] = ci;
-        entityRow[rank] = k;
-        lf.spanU[landmarkOffset] = spanU[rank]!;
-        lf.spanV[landmarkOffset] = spanV[rank]!;
-        lf.entityIndex[landmarkOffset] = rank - nodeCount;
-        lf.fragmentIndex[landmarkOffset] = fragOfRank[rank]!;
-        lf.u[landmarkOffset] = local(posU[rank]!, ou);
-        lf.v[landmarkOffset] = local(posV[rank]!, ov);
-        lf.baseZ[landmarkOffset] = 0;
-        lf.heightEnvelope[landmarkOffset] = Math.fround(envelopes[rank]!);
-        landmarkOffset++;
-      }
-      landmarksCols = landmarksPool.slice(start, landmarkOffset);
-    }
-
-    let groundCols = emptyGround;
-    if (c.ground.length) {
-      const start = groundOffset;
-      for (const r of c.ground) {
-        if (++packWork >= 4096) {
-          packWork = 0;
-          yield;
-        }
-        gf.fragmentIndex[groundOffset] = r.fragmentIndex;
-        gf.minU[groundOffset] = r.minU;
-        gf.minV[groundOffset] = r.minV;
-        gf.maxU[groundOffset] = r.maxU;
-        gf.maxV[groundOffset] = r.maxV;
-        groundOffset++;
-      }
-      groundCols = groundPool.slice(start, groundOffset);
-    }
-
-    chunks[ci] = {
-      cellU: c.cellU,
-      cellV: c.cellV,
-      origin: originsPool.subarray(originStart, originStart + 3),
-      bounds: c.bounds,
-      geometryRevision: 0,
-      attributeRevision: 0,
-      nodes: nodesCols,
-      landmarks: landmarksCols,
-      ground: groundCols,
-      corridors: emptySections,
-      edges: emptySections,
-    };
-  }
+  const chunks = yield* finalizeChunkPools(ordered, 0, (target, offset, rank, chunk, ci, row) => {
+    entityChunk[rank] = ci;
+    entityRow[rank] = row;
+    target.spanU[offset] = spanU[rank]!;
+    target.spanV[offset] = spanV[rank]!;
+    target.entityIndex[offset] = rank < nodeCount ? rank : rank - nodeCount;
+    target.fragmentIndex[offset] = fragOfRank[rank]!;
+    target.u[offset] = local(posU[rank]!, chunk.originU);
+    target.v[offset] = local(posV[rank]!, chunk.originV);
+    target.baseZ[offset] = 0;
+    target.heightEnvelope[offset] = Math.fround(envelopes[rank]!);
+  });
 
   const emptySpans = pathSpanColumns(new Uint32Array(1), []);
   return {

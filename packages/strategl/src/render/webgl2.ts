@@ -234,9 +234,19 @@ function createBackend(
         }
       }
       completionEnum = context.getExtension('KHR_parallel_shader_compile')?.COMPLETION_STATUS_KHR;
+      if (token !== epoch) {
+        return;
+      }
       generation = new WebGLRenderer(context, ownsContext, experimentalLod);
+      if (token !== epoch) {
+        generation.dispose();
+        return;
+      }
       renderer = generation;
     } catch (cause) {
+      if (token !== epoch) {
+        return;
+      }
       // Keep factory callbacks asynchronous even when allocation fails.
       pollTimer = setTimeout(() => {
         if (token !== epoch) {
@@ -290,8 +300,12 @@ function createBackend(
         fail(cause);
         return;
       }
+      const name =
+        state === 'pending' && renderer === generation && !context.isContextLost()
+          ? rendererName(context)
+          : null;
       if (state === 'pending' && renderer === generation && !context.isContextLost()) {
-        gpuRenderer = rendererName(context);
+        gpuRenderer = name;
         try {
           transition('ready');
         } finally {

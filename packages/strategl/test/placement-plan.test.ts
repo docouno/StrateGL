@@ -137,10 +137,10 @@ it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd sn
     spanU: 1,
     spanV: 1,
   };
-  const withoutScratch = drain(assignSlots(distGroup, distLinks));
-  const withScratch = drain(assignSlots(distGroup, distLinks, createAssignScratch()));
-  expect(withScratch).toEqual(withoutScratch);
-  expect(withoutScratch).toEqual([3, 2, 0, 1]);
+  const scratch = createAssignScratch();
+  const first = drain(assignSlots(distGroup, distLinks, scratch));
+  expect(first).toEqual([3, 2, 0, 1]);
+  expect(drain(assignSlots(distGroup, distLinks, scratch))).toEqual(first);
 
   // 2. Odd snake row indexing on a 4x2 cell (visit order: 0,1,2,3, 7,6,5,4):
   // Chain 0-1-2-3-4 fills slots 0,1,2,3,7. At placed=5 (slot 6 = (4,2)), member 5 links to
@@ -214,7 +214,7 @@ it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd sn
     spanU: 1,
     spanV: 1,
   };
-  const snakeAssigned = drain(assignSlots(snakeGroup, snakeLinks, createAssignScratch()));
+  const snakeAssigned = drain(assignSlots(snakeGroup, snakeLinks, scratch));
   // Slot 0 gets highest degree s1 (190), slot 1 gets s0 (100/2=50), slot 2 gets s2 (90/2=45),
   // slot 3 gets s3 (80/2=40), slot 7 (visit[4]) gets s4 (70/2=35), slot 6 (visit[5]) gets s5
   // (3/2=1.5 > s6 5/4=1.25), slot 5 (visit[6]) gets s6, slot 4 (visit[7]) gets s7.
@@ -261,7 +261,7 @@ it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd sn
     spanU: 1,
     spanV: 1,
   };
-  expect(drain(assignSlots(tieGroup, tieLinks, createAssignScratch()))).toEqual([2, 5, 8, 10]);
+  expect(drain(assignSlots(tieGroup, tieLinks, scratch))).toEqual([2, 5, 8, 10]);
 });
 
 it('groups many tiny leaves beside a huge landmark without allocating root-sized cell tables', () => {

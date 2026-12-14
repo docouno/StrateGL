@@ -3,9 +3,12 @@ import { FULL } from '../src/layout/detail.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
 import type { GraphDelivery } from '../src/progressive/produce.js';
+import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
 import type { RenderBackend, RenderOverlay } from '../src/render/backend.js';
 import * as descriptors from '../src/render/descriptors.js';
 import { prepareGraphScene } from '../src/runtime/graph-scene.js';
+import { countDecorations } from '../src/runtime/ground.js';
+import * as lines from '../src/runtime/lines.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { produceGraph } from './produce-graph.js';
@@ -105,6 +108,9 @@ it('stages only root ground for deep complete graphs and uploads child ground la
       undefined,
       { maxInstances: 100_000 },
       backend,
+      undefined,
+      'isometric',
+      drain(buildTargetDataFromSnapshot(delivery.snapshot, false)),
     ),
   );
   // Only root ground was uploaded eagerly; the 512 nested child ground regions remain lazy.
@@ -175,14 +181,32 @@ it.each([
         undefined,
         { maxInstances: 100_000 },
         backend,
+        undefined,
+        'isometric',
+        drain(buildTargetDataFromSnapshot(delivery.snapshot, false)),
       ),
     );
     // Detail overlays are never uploaded eagerly during cold opening.
     expect(pages).toBe(0);
     expect(binding.lod.detail.flat()).toHaveLength(0);
 
-    binding.lod.lazy!.ensureDetail(0, 'isometric', FULL);
+    const lazy = binding.lod.lazy!;
+    const allocate = vi.spyOn(lines, 'allocateObjectDecor');
+    let price = 0;
+    try {
+      for (const [i] of lazy.detailPages(0).entries()) {
+        price += lazy.priceDetailPage(0, i, 'isometric', FULL, false, true);
+      }
+      expect(allocate).not.toHaveBeenCalled();
+    } finally {
+      allocate.mockRestore();
+    }
+    expect(pages).toBe(0);
+    for (const [i] of lazy.detailPages(0).entries()) {
+      lazy.ensureDetailPage(0, i, 'isometric', FULL, true, true);
+    }
     const total = nodes * ports * 16;
+    expect(price).toBe(total + nodes * 4);
     expect(outlines).toBe(nodes * 4);
     if (nodes === 1) {
       expect(binding.lod.detail.flat()).toHaveLength(1);
@@ -202,3 +226,36 @@ function segmentCount(lines: RenderOverlay['polylines'], color: 'contact' | 'out
     0,
   );
 }
+
+it('prices collapsed port rings like the closed contact paths', () => {
+  const ports = [{ id: 'p', side: 'uMin' as const, u: 0, v: 0.5, z: 0 }];
+  const input = {
+    containers: [{ id: 'r', parentId: null }],
+    nodes: [{ id: 'n', containerId: 'r', ports }],
+    landmarks: [],
+    edges: [],
+  };
+  const delivery = Array.from(produceGraph(readGraph(input), {})).find(
+    (d) => d?.phase === 'complete',
+  );
+  if (delivery?.phase !== 'complete') {
+    throw new Error('Missing complete graph');
+  }
+  const { snapshot } = delivery;
+  const chunk = snapshot.chunks.find((item) => item.nodes.entityIndex.length)!;
+  const u = chunk.nodes.u[0]!;
+  const v = chunk.nodes.v[0]!;
+  for (const radius of [Number.MIN_VALUE, Number.EPSILON, 0.05]) {
+    const out = lines.allocateObjectDecor(1, 1);
+    lines.appendObjectDecor(
+      out,
+      { u, v, z: 0, footprint: [1, 1], ports },
+      'isometric',
+      radius,
+      true,
+    );
+    expect(countDecorations(snapshot, chunk, 0, 1, new Uint32Array([0]), radius)).toBe(
+      (out.outline!.length + out.contact.length) / descriptors.SEGMENT_STRIDE,
+    );
+  }
+});

@@ -660,11 +660,7 @@ export function toWire(delivery: VerifiedGraphDelivery | ColumnarDelivery): Wire
 }
 
 function decodePeak(input: LayoutGraph, peak: WirePeak, fragments?: PackedFragment[]): SummaryPeak {
-  check(
-    isPlainObject(peak) &&
-      !('id' in peak || 'containerId' in peak || 'fragmentId' in peak || 'landmarkKind' in peak),
-    'Invalid summary peak reference',
-  );
+  check(isPlainObject(peak), 'Invalid summary peak reference');
   return hydratePeak(input, peak, fragments);
 }
 
@@ -678,17 +674,7 @@ function decodeFragment(
   row: WireFragment,
   { id, parentId, ports = EMPTY_PORTS }: LayoutGraph['containers'][number],
 ): PackedFragment {
-  check(
-    isPlainObject(row) &&
-      !(
-        'ports' in row ||
-        'role' in row ||
-        'fragmentId' in row ||
-        'logicalContainerId' in row ||
-        'spatialHostId' in row
-      ),
-    'Unexpected fragment record',
-  );
+  check(isPlainObject(row) && !('ports' in row), 'Unexpected fragment record');
   const { u, v, spanU, spanV, bounds } = row;
   return {
     fragmentId: 'p:' + id,
@@ -720,7 +706,7 @@ export function* fromWire(
     } = delivery as WireOverview;
     check(
       isPlainObject(rawRoot) &&
-        !('peak' in delivery || 'id' in rawRoot || 'unloaded' in rawRoot) &&
+        !('peak' in delivery || 'unloaded' in rawRoot) &&
         isTypedArray(rawMembers, 'Uint32Array') &&
         isAttachedArrayBuffer(typedArrayBuffer(rawMembers)),
       'Unexpected overview record',
@@ -908,8 +894,7 @@ export function* fromWire(
       cells: ranks,
     } = region;
     check(
-      isRank(fragmentIndex, count) &&
-        !('id' in region || 'fragment' in region || 'unloaded' in region),
+      isRank(fragmentIndex, count) && !('unloaded' in region),
       'Invalid summary fragment reference',
     );
     const fragment = fragments[fragmentIndex]!;

@@ -12,6 +12,7 @@ import {
   type BackgroundClickEvent,
   type Bounds,
   type CameraView,
+  type ControlledInteractionState,
   type Engine,
   type FocusAnnouncementEvent,
   type FocusChangeEvent,
@@ -20,6 +21,7 @@ import {
   type GraphInstallation,
   type GraphSnapshot,
   type GraphSource,
+  type GraphState,
   type GraphVersion,
   type HighlightTarget,
   type LayoutGraph,
@@ -79,6 +81,11 @@ void [leakedGraph, leaves, packScene(layout.scene)];
 // All three entry points are importable with only the ECMAScript library.
 declare const version: GraphVersion;
 const graph: GraphSource = { input, version, layout: options };
+declare const progress: GraphState;
+if (progress.stage === 'failed') {
+  const reason: string = progress.reason;
+  void reason;
+}
 declare const cache: GraphSnapshot;
 declare const leakedDelivery: LeakedCompleteDelivery;
 declare const overview: Parameters<WorkerRun['onOverview']>[0];
@@ -191,6 +198,11 @@ const controller = createInteractionController({
   },
 });
 controller.applyHoverHit(result);
+declare const installation: GraphInstallation;
+const proposal: ControlledInteractionState = { installation, selection: ['node'] };
+runtime.interaction.sync(proposal);
+// @ts-expect-error Standalone controllers cannot accept a graph installation.
+controller.sync(proposal);
 // @ts-expect-error Snapshot interaction controllers reject pyramid pick results.
 controller.applyHoverHit(pyramidHit);
 // @ts-expect-error Snapshot interaction controllers reject pyramid pick results.

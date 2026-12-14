@@ -293,30 +293,30 @@ export function* validateFragmentTreeSteps(tree: DecodedSpatialIndex): Generator
 export function ensureEntityChunkValid(tree: DecodedSpatialIndex, ci: number): void {
   const validated = tree.validatedEntityChunks;
   if (validated !== null && !validated[ci]) {
-    validateEntityChunk(tree, ci, validated);
+    drain(validateEntityChunkSteps(tree, ci));
   }
 }
 
-function validateEntityChunk(tree: DecodedSpatialIndex, ci: number, validated: Uint8Array): void {
+function* validateEntityChunkSteps(tree: DecodedSpatialIndex, ci: number): Generator<void, void> {
   const leafCount = tree.chunkNodeCounts[ci]! + tree.chunkLandmarkCounts[ci]!;
   const nodeStart = tree.chunkEntityNodeOffsets[ci]!;
   const levelStart = tree.chunkEntityLevelOffsets[ci]!;
-  drain(
-    validatePackedTree(
-      {
-        dimensions: 3,
-        boxes: tree.entityTreeBoxes,
-        indices: tree.entityTreeIndices,
-        levels: tree.entityTreeLevels,
-      },
-      leafCount,
-      nodeStart,
-      tree.chunkEntityNodeOffsets[ci + 1]! - nodeStart,
-      levelStart,
-      tree.chunkEntityLevelOffsets[ci + 1]! - levelStart,
-    ),
+  yield* validatePackedTree(
+    {
+      dimensions: 3,
+      boxes: tree.entityTreeBoxes,
+      indices: tree.entityTreeIndices,
+      levels: tree.entityTreeLevels,
+    },
+    leafCount,
+    nodeStart,
+    tree.chunkEntityNodeOffsets[ci + 1]! - nodeStart,
+    levelStart,
+    tree.chunkEntityLevelOffsets[ci + 1]! - levelStart,
   );
-  validated[ci] = 1;
+  if (tree.validatedEntityChunks) {
+    tree.validatedEntityChunks[ci] = 1;
+  }
 }
 
 export function decodeSpatialIndex(index: SpatialIndex, fresh = false): DecodedSpatialIndex {
@@ -353,6 +353,95 @@ export function decodeSpatialIndex(index: SpatialIndex, fresh = false): DecodedS
   return result;
 }
 
+function objectMax(min: number, span: number): number {
+  return froundUp(f64AddUp(min, span));
+}
+
+/** Match packed leaf permutations to a validated snapshot without rebuilding any tree. */
+export function* validateSpatialIndexSteps(
+  tree: DecodedSpatialIndex,
+  snapshot: SceneSnapshot,
+  targets: ValidatedTargetData,
+): Generator<void, void> {
+  yield* validateChunkTreeSteps(tree);
+  yield* validateFragmentTreeSteps(tree);
+  const { fragmentTreeBoxes, fragmentDepths, chunkTreeBoxes, entityTreeBoxes } = tree;
+  for (let leaf = 0; leaf < tree.fragmentCount; leaf++) {
+    if (leaf && !(leaf % INDEX_BATCH)) {
+      yield;
+    }
+    const fi = tree.fragmentTreeIndices[leaf]!;
+    const fragment = snapshot.fragments[fi]!;
+    const offset = leaf * 4;
+    check(
+      fragmentTreeBoxes[offset] === fragment.u &&
+        fragmentTreeBoxes[offset + 1] === fragment.v &&
+        fragmentTreeBoxes[offset + 2] === fragment.u + fragment.spanU &&
+        fragmentTreeBoxes[offset + 3] === fragment.v + fragment.spanV,
+      'Invalid spatial index fragment bounds',
+    );
+    // The verified host hierarchy is acyclic and only the root hosts itself.
+    const host = targets.primaryFragments[targets.slots.get(fragment.spatialHostId)!]!;
+    check(
+      fragmentDepths[fi] === (host === fi ? 0 : fragmentDepths[host]! + 1),
+      'Invalid spatial index fragment depth',
+    );
+  }
+
+  let pending = 0;
+  for (let leaf = 0; leaf < tree.chunkCount; leaf++) {
+    if (leaf && !(leaf % 128)) {
+      pending = 0;
+      yield;
+    }
+    const ci = tree.chunkTreeIndices[leaf]!;
+    const chunk = snapshot.chunks[ci]!;
+    const nodes = tree.chunkNodeCounts[ci]!;
+    const landmarks = tree.chunkLandmarkCounts[ci]!;
+    check(
+      nodes === targets.chunkNodeCounts[ci] && landmarks === targets.chunkLandmarkCounts[ci],
+      'Spatial index chunk counts mismatch snapshot',
+    );
+    const bounds = chunk.bounds;
+    const offset = leaf * 6;
+    check(
+      chunkTreeBoxes[offset] === bounds.minU &&
+        chunkTreeBoxes[offset + 1] === bounds.minV &&
+        chunkTreeBoxes[offset + 2] === bounds.minZ &&
+        chunkTreeBoxes[offset + 3] === bounds.maxU &&
+        chunkTreeBoxes[offset + 4] === bounds.maxV &&
+        chunkTreeBoxes[offset + 5] === bounds.maxHeightZ,
+      'Invalid spatial index chunk bounds',
+    );
+
+    yield* validateEntityChunkSteps(tree, ci);
+    const start = tree.chunkEntityNodeOffsets[ci]!;
+    const end = start + nodes + landmarks;
+    for (let i = start; i < end; i++) {
+      if (++pending >= INDEX_BATCH) {
+        pending = 0;
+        yield;
+      }
+      const local = tree.entityTreeIndices[i]!;
+      const cols = local < nodes ? chunk.nodes : chunk.landmarks;
+      const row = local < nodes ? local : local - nodes;
+      const u = cols.u[row]!;
+      const v = cols.v[row]!;
+      const z = cols.baseZ[row]!;
+      const o = i * 6;
+      check(
+        entityTreeBoxes[o] === u &&
+          entityTreeBoxes[o + 1] === v &&
+          entityTreeBoxes[o + 2] === z &&
+          entityTreeBoxes[o + 3] === objectMax(u, cols.spanU[row]!) &&
+          entityTreeBoxes[o + 4] === objectMax(v, cols.spanV[row]!) &&
+          entityTreeBoxes[o + 5] === objectMax(z, cols.heightEnvelope[row]!),
+        'Invalid spatial index entity bounds',
+      );
+    }
+  }
+}
+
 function* writeObjectLeaves(
   columns: ObjectColumns,
   count: number,
@@ -378,9 +467,9 @@ function* writeObjectLeaves(
     leaves[offset] = u;
     leaves[offset + 1] = v;
     leaves[offset + 2] = z;
-    leaves[offset + 3] = froundUp(f64AddUp(u, spanUs[i]!));
-    leaves[offset + 4] = froundUp(f64AddUp(v, spanVs[i]!));
-    leaves[offset + 5] = froundUp(f64AddUp(z, heights[i]!));
+    leaves[offset + 3] = objectMax(u, spanUs[i]!);
+    leaves[offset + 4] = objectMax(v, spanVs[i]!);
+    leaves[offset + 5] = objectMax(z, heights[i]!);
   }
 }
 

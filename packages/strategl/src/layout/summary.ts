@@ -434,6 +434,8 @@ export interface ColumnarSummaryInput {
   readonly raisedPorts?: { readonly ranks: Uint32Array; readonly maxZ: Float64Array };
 }
 
+const EMPTY_SUMMARY_ROWS: SummaryRow[] = [];
+
 /**
  * Build the immutable SummaryTree directly from freshly packed progressive columns.
  * Uses encoded UTF-16 ID comparison for exact peak tie-breaking without string tables.
@@ -447,14 +449,8 @@ export function* prepareGraphSummaries(
   const { nodeCount, landmarkCount, spanU, spanV, envelopes, heights, compareRankId, raisedPorts } =
     input;
   const total = nodeCount + landmarkCount;
-  let raisedMap: Map<number, number> | undefined;
-  if (raisedPorts && raisedPorts.ranks.length > 0) {
-    raisedMap = new Map();
-    for (let i = 0; i < raisedPorts.ranks.length; i++) {
-      raisedMap.set(raisedPorts.ranks[i]!, raisedPorts.maxZ[i]!);
-    }
-  }
-  const direct = Array.from({ length: fragments.length }, (): SummaryRow[] => []);
+  let raisedIdx = 0;
+  const direct = new Array<SummaryRow[]>(fragments.length);
   const leaves = new Array<Leaf>(total);
   for (let rank = 0; rank < total; rank++) {
     if (rank && !(rank % 1024)) {
@@ -491,11 +487,24 @@ export function* prepareGraphSummaries(
       heightSum: height,
       peak,
     };
-    const maxPortZ = raisedMap?.get(rank);
+    const maxPortZ =
+      raisedPorts?.ranks[raisedIdx] === rank ? raisedPorts.maxZ[raisedIdx++] : undefined;
     const directRow: SummaryRow =
       maxPortZ !== undefined && maxPortZ > heightEnvelope ? { ...peak, maxPortZ } : peak;
-    direct[fragmentIndex]!.push(directRow);
+    let bucket = direct[fragmentIndex];
+    if (!bucket) {
+      bucket = [];
+      direct[fragmentIndex] = bucket;
+    }
+    bucket.push(directRow);
     leaves[rank] = leaf;
+  }
+  // The tree builder expects a dense table, including fragments with no direct rows.
+  for (let i = 0; i < direct.length; i++) {
+    if (i && !(i % 2048)) {
+      yield;
+    }
+    direct[i] ??= EMPTY_SUMMARY_ROWS;
   }
   const betterPeak: PeakComparator<SummaryPeak> = (candidate, current) =>
     candidate.height > current.height ||

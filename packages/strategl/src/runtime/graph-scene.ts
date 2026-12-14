@@ -1,6 +1,6 @@
 import { check } from '../guards.js';
 import { FULL } from '../layout/detail.js';
-import type { Bounds, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
+import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { SummaryPeak, SummaryTree } from '../layout/summary.js';
 import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { GraphDelivery } from '../progressive/produce.js';
@@ -20,6 +20,8 @@ import type { ViewMode } from '../viewport/geometry.js';
 import { placementRequest, resolveAssemblyRender } from '../world/compile.js';
 import type { CompiledWorldPack } from '../world/types.js';
 import {
+  countDecorations,
+  countGuides,
   createDecorationBuilder,
   createGroundBuilder,
   groundTileStep,
@@ -38,7 +40,6 @@ import {
 import {
   createLodPages,
   type DetailPage,
-  type LazyDetailPrice,
   type LazyGraphPages,
   type LazyGroundPrice,
 } from './lod-pages.js';
@@ -75,12 +76,12 @@ export interface PrewarmView {
 interface LazyDetailPageSpec {
   readonly chunkIndex: number;
   readonly ordinals: Uint32Array;
-  readonly portTops: Float64Array;
   readonly first: number;
   readonly end: number;
   readonly portCount: number;
   readonly maxHeightZ: number;
   readonly page: DetailPage;
+  builtMask: number;
   fullVolumeCount: number | undefined;
   decorCount: number | undefined;
 }
@@ -107,6 +108,9 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
 ): Generator<void | Wait, OverviewBinding | ProgressiveSceneBinding> {
   const budget = lod.maxInstances;
   checkLodBudget(budget);
+  if (delivery.phase === 'complete') {
+    check(validated !== undefined, 'Missing validated graph targets');
+  }
   const accents = copyContainerAccents(containerAccents);
   const { templates, atlas } = preparedPackResources(world, true);
   const staged: Registrations = new Map();
@@ -225,28 +229,22 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   }
 
   const prepareGround = createGroundBuilder(world);
-  const pendingGuides = new Map<string, GroundFrameSource>();
-  const builtGrids = new Map<string, boolean>();
+  // After upload only the exact price is needed for subsequent frames.
+  const grids = new Map<string, GroundFrameSource | number>();
 
-  function ensureGrid(gridId: string): boolean {
-    const existing = builtGrids.get(gridId);
-    if (existing !== undefined) {
-      return existing;
+  function priceGrid(id: string): number {
+    const grid = grids.get(id) ?? 0;
+    return typeof grid === 'number' ? grid : countGuides(grid);
+  }
+
+  function ensureGrid(id: string): void {
+    const grid = grids.get(id);
+    if (grid && typeof grid !== 'number') {
+      const guides = prepareGround.guides(grid);
+      check(guides !== null, 'Expected nonempty graph guides');
+      installLive(id, guides);
+      grids.set(id, chunkInstanceCount(guides));
     }
-    const source = pendingGuides.get(gridId);
-    pendingGuides.delete(gridId);
-    if (!source) {
-      builtGrids.set(gridId, false);
-      return false;
-    }
-    const guides = prepareGround.guides(source);
-    if (!guides) {
-      builtGrids.set(gridId, false);
-      return false;
-    }
-    installLive(gridId, guides);
-    builtGrids.set(gridId, true);
-    return true;
   }
 
   const model: SummaryTree =
@@ -298,48 +296,10 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
   // Lazy ground & detail state for complete deliveries.
   const groundBuilt = new Uint8Array(model.regions.length);
   const groundPrices = new Array<LazyGroundPrice[] | undefined>(model.regions.length);
-  const detailMask = new Uint8Array(model.regions.length);
   const detailSpecs = new Array<LazyDetailPageSpec[] | undefined>(model.regions.length);
-  const detailPrices = new Array<
-    | [
-        readonly LazyDetailPrice[] | undefined,
-        readonly LazyDetailPrice[] | undefined,
-        readonly LazyDetailPrice[] | undefined,
-      ]
-    | undefined
-  >(model.regions.length);
   const prepareDecorations = completeSnapshot ? createDecorationBuilder(world) : undefined;
+  const contactRadius = world.fieldStyle({ mode: 'isometric' }).contact.radiusWorld;
   const fallbackMaterial = world.atlas.materials[0]!.id;
-  let entityChunks = validated?.entityChunks;
-  let entityRows = validated?.entityRows;
-
-  function ensureEntityAddresses(): void {
-    if (entityChunks && entityRows) {
-      return;
-    }
-    const snap = completeSnapshot!;
-    const nodeCount = snap.nodes.length;
-    const total = nodeCount + snap.landmarks.length;
-    const chunks = new Uint32Array(total);
-    const rows = new Uint32Array(total);
-    for (let ci = 0; ci < snap.chunks.length; ci++) {
-      const c = snap.chunks[ci]!;
-      const nc = c.nodes.entityIndex;
-      for (let r = 0; r < nc.length; r++) {
-        const idx = nc[r]!;
-        chunks[idx] = ci;
-        rows[idx] = r;
-      }
-      const lc = c.landmarks.entityIndex;
-      for (let r = 0; r < lc.length; r++) {
-        const idx = nodeCount + lc[r]!;
-        chunks[idx] = ci;
-        rows[idx] = r;
-      }
-    }
-    entityChunks = chunks;
-    entityRows = rows;
-  }
 
   function priceGround(part: number): readonly LazyGroundPrice[] {
     let list = groundPrices[part];
@@ -392,7 +352,7 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     const page = prepareGround(groundSource, false);
     const gridId = prepareGround.hasHairline ? id + ':grid' : undefined;
     if (gridId) {
-      pendingGuides.set(gridId, groundSource);
+      grids.set(gridId, groundSource);
     }
     const polylines = page.polylines!;
     lodBuilder.addGroundPage(part, {
@@ -452,14 +412,14 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       return existing;
     }
     const snap = completeSnapshot!;
-    ensureEntityAddresses();
+    const { entityChunks, entityRows } = validated!;
     const region = model.regions[part]!;
     const nodeCount = snap.nodes.length;
     // Group region.rows by spatial chunk while keeping deterministic source order per chunk.
     const byChunk = new Map<number, number[]>();
     for (let i = 0; i < region.rows.length; i++) {
       const rank = region.rows[i]!;
-      const ci = entityChunks![rank]!;
+      const ci = entityChunks[rank]!;
       let list = byChunk.get(ci);
       if (!list) {
         list = [];
@@ -473,23 +433,10 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
       const chunk = snap.chunks[ci]!;
       const chunkNodeCount = chunk.nodes.entityIndex.length;
       const ordinals = new Uint32Array(ranks.length);
-      const portTops = new Float64Array(chunkNodeCount + chunk.landmarks.entityIndex.length);
       for (let i = 0; i < ranks.length; i++) {
         const rank = ranks[i]!;
-        const row = entityRows![rank]!;
-        const ordinal = rank < nodeCount ? row : chunkNodeCount + row;
-        ordinals[i] = ordinal;
-        const kind = rank < nodeCount ? 'nodes' : 'landmarks';
-        const entityIdx = rank < nodeCount ? rank : rank - nodeCount;
-        const record = snap[kind][entityIdx]!;
-        const z = chunk[kind].baseZ[row]!;
-        let top = z;
-        for (const port of record.ports) {
-          if (z + port.z > top) {
-            top = z + port.z;
-          }
-        }
-        portTops[ordinal] = top;
+        const row = entityRows[rank]!;
+        ordinals[i] = rank < nodeCount ? row : chunkNodeCount + row;
       }
       const prefix = namespace + ':' + ci + ':r' + part;
       for (let start = 0; start < ordinals.length;) {
@@ -530,7 +477,11 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
           if (env > maxHeightZ) {
             maxHeightZ = env;
           }
-          const top = Math.max(env, portTops[ordinal]!);
+          // A port can round down to the Float32 envelope. Bound that half-ULP
+          // without reading any port coordinates on an offscreen page.
+          const top = count
+            ? Math.min(chunk.bounds.maxHeightZ, env + Math.max(env * 2 ** -24, 2 ** -150))
+            : env;
           if (top > maxBoundZ) {
             maxBoundZ = top;
           }
@@ -551,12 +502,12 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
         specs.push({
           chunkIndex: ci,
           ordinals,
-          portTops,
           first: start,
           end,
           portCount,
           maxHeightZ,
           page,
+          builtMask: 0,
           fullVolumeCount: undefined,
           decorCount: undefined,
         });
@@ -567,199 +518,152 @@ export function* prepareGraphScene<Wait extends WaitForStep | void = void>(
     return specs;
   }
 
-  function priceDetail(part: number, mode: ViewMode, level: number): readonly LazyDetailPrice[] {
-    if (!completeSnapshot) {
-      return [];
-    }
-    const cacheSlot = level === FULL ? (mode === 'plan' ? 1 : 2) : 0;
-    let partCache = detailPrices[part];
-    const cached = partCache?.[cacheSlot];
-    if (cached !== undefined) {
-      return cached;
-    }
-    const specs = initDetailSpecs(part);
-    const snap = completeSnapshot;
-    const isFull = level === FULL;
-    const needFullVolumes = isFull && mode !== 'plan';
-    const priced = new Array<LazyDetailPrice>(specs.length);
-    for (let s = 0; s < specs.length; s++) {
-      const spec = specs[s]!;
-      const count = spec.end - spec.first;
-      let volumeCount = count;
-      if (needFullVolumes) {
-        if (spec.fullVolumeCount === undefined) {
-          const chunk = snap.chunks[spec.chunkIndex]!;
-          const chunkNodeCount = chunk.nodes.entityIndex.length;
-          let rows = 0;
-          for (let i = 0; i < count; i++) {
-            const ordinal = spec.ordinals[spec.first + i]!;
-            const isNode = ordinal < chunkNodeCount;
-            const kind = isNode ? 'nodes' : 'landmarks';
-            const row = isNode ? ordinal : ordinal - chunkNodeCount;
-            const cols = chunk[kind];
-            const entityIdx = cols.entityIndex[row]!;
-            const record = snap[kind][entityIdx]!;
-            const request = placementRequest(
-              isNode ? undefined : snap.landmarks[entityIdx]!.kind,
-              [cols.spanU[row]!, cols.spanV[row]!],
-              cols.heightEnvelope[row]!,
-              record.attributes,
-              accents.get(record.containerId),
-            );
-            const recipe = resolveAssemblyRender(world, request);
-            rows += recipe.height === 0 ? 1 : recipe.boxes.length;
-          }
-          spec.fullVolumeCount = rows;
-        }
-        volumeCount = spec.fullVolumeCount;
-      }
-      let decorCount = 0;
-      if (isFull) {
-        if (spec.decorCount === undefined) {
-          if (spec.portCount === 0) {
-            spec.decorCount = count * 4;
-          } else {
-            const chunk = snap.chunks[spec.chunkIndex]!;
-            const { decor } = spec.page.full!;
-            const parts = typeof decor === 'string' ? 1 : decor.length;
-            let segments = 0;
-            for (let i = 0; i < parts; i++) {
-              const overlay = prepareDecorations!(
-                snap,
-                chunk,
-                spec.first,
-                spec.end,
-                spec.portTops,
-                spec.ordinals,
-                i * PORTS_PER_PAGE,
-              );
-              for (const line of overlay.polylines) {
-                segments += line.segments.length / SEGMENT_STRIDE;
-              }
-            }
-            spec.decorCount = segments;
-          }
-        }
-        decorCount = spec.decorCount;
-      }
-      priced[s] = { bounds: spec.page.bounds, volumeCount, decorCount };
-    }
-    if (!partCache) {
-      partCache = [undefined, undefined, undefined];
-      detailPrices[part] = partCache;
-    }
-    partCache[cacheSlot] = priced;
-    return priced;
+  function resolveRecipe(snap: SceneSnapshot, chunk: Chunk, ordinal: number): AssemblyRender {
+    const nodeCount = chunk.nodes.entityIndex.length;
+    const isNode = ordinal < nodeCount;
+    const kind = isNode ? 'nodes' : 'landmarks';
+    const row = isNode ? ordinal : ordinal - nodeCount;
+    const cols = chunk[kind];
+    const index = cols.entityIndex[row]!;
+    const record = snap[kind][index]!;
+    const request = placementRequest(
+      isNode ? undefined : snap.landmarks[index]!.kind,
+      [cols.spanU[row]!, cols.spanV[row]!],
+      cols.heightEnvelope[row]!,
+      record.attributes,
+      accents.get(record.containerId),
+    );
+    return resolveAssemblyRender(world, request);
   }
 
-  function ensureDetail(part: number, mode: ViewMode, level: number): void {
-    if (!completeSnapshot) {
-      return;
+  function fullRows(recipe: AssemblyRender): number {
+    return recipe.height === 0 ? 1 : recipe.boxes.length;
+  }
+
+  function volumeCount(spec: LazyDetailPageSpec, full: boolean): number {
+    if (!full) {
+      return spec.end - spec.first;
     }
-    const repBit = mode === 'plan' ? DETAIL_PLAN : level === FULL ? DETAIL_FULL : DETAIL_COARSE;
-    const needRep = (detailMask[part]! & repBit) === 0;
-    const needDecor = level === FULL && (detailMask[part]! & DETAIL_DECOR) === 0;
-    if (!needRep && !needDecor) {
-      return;
-    }
-    const specs = initDetailSpecs(part);
-    const snap = completeSnapshot;
-    const rep: Representation = mode === 'plan' ? 'plan' : level === FULL ? 'full' : 'coarse';
-    for (const spec of specs) {
+    if (spec.fullVolumeCount === undefined) {
+      const snap = completeSnapshot!;
       const chunk = snap.chunks[spec.chunkIndex]!;
-      const originU = chunk.origin[0]!;
-      const originV = chunk.origin[1]!;
-      if (needRep) {
-        const chunkNodeCount = chunk.nodes.entityIndex.length;
-        const count = spec.end - spec.first;
-        const resolved = new Array<{
-          u: number;
-          v: number;
-          z: number;
-          recipe: AssemblyRender;
-          capacity: number;
-        }>(count);
-        let totalRows = 0;
-        for (let i = 0; i < count; i++) {
-          const ordinal = spec.ordinals[spec.first + i]!;
-          const isNode = ordinal < chunkNodeCount;
-          const kind = isNode ? 'nodes' : 'landmarks';
-          const row = isNode ? ordinal : ordinal - chunkNodeCount;
-          const cols = chunk[kind];
-          const entityIdx = cols.entityIndex[row]!;
-          const record = snap[kind][entityIdx]!;
-          const request = placementRequest(
-            isNode ? undefined : snap.landmarks[entityIdx]!.kind,
-            [cols.spanU[row]!, cols.spanV[row]!],
-            cols.heightEnvelope[row]!,
-            record.attributes,
-            accents.get(record.containerId),
-          );
-          const recipe = resolveAssemblyRender(world, request);
-          const capacity = rep === 'full' ? (recipe.height === 0 ? 1 : recipe.boxes.length) : 1;
-          totalRows += capacity;
-          resolved[i] = {
-            u: cols.u[row]!,
-            v: cols.v[row]!,
-            z: cols.baseZ[row]!,
-            recipe,
-            capacity,
-          };
-        }
-        if (rep === 'full') {
-          spec.fullVolumeCount = totalRows;
-        }
-        const id = rep === 'full' ? spec.page.full!.volume : spec.page[rep];
-        const page = makePage(id, totalRows, fallbackMaterial);
-        let offset = 0;
-        for (let i = 0; i < count; i++) {
-          const item = resolved[i]!;
-          encode(page, offset, rep, item.u, item.v, item.z, item.recipe);
-          offset += item.capacity;
-        }
-        const volBounds = { ...chunk.bounds, minZ: 0, maxHeightZ: spec.maxHeightZ };
-        installLive(id, {
-          originU,
-          originV,
-          geometryRevision: 0,
-          volumes: [volumeFor(volBounds, originU, originV, page, rep === 'plan')],
-        });
+      let rows = 0;
+      for (let i = spec.first; i < spec.end; i++) {
+        rows += fullRows(resolveRecipe(snap, chunk, spec.ordinals[i]!));
       }
-      if (needDecor) {
-        const { decor } = spec.page.full!;
-        const parts = typeof decor === 'string' ? 1 : decor.length;
-        for (let i = 0; i < parts; i++) {
-          const portOffset = i * PORTS_PER_PAGE;
-          const decorId = typeof decor === 'string' ? decor : decor[i]!;
-          installLive(
-            decorId,
-            { originU, originV, geometryRevision: 0 },
-            prepareDecorations!(
-              snap,
-              chunk,
-              spec.first,
-              spec.end,
-              spec.portTops,
-              spec.ordinals,
-              portOffset,
-            ),
-          );
-        }
+      spec.fullVolumeCount = rows;
+    }
+    return spec.fullVolumeCount;
+  }
+
+  function priceDetailPage(
+    part: number,
+    pageIndex: number,
+    mode: ViewMode,
+    level: number,
+    needVolume: boolean,
+    needDecor: boolean,
+  ): number {
+    const spec = initDetailSpecs(part)[pageIndex]!;
+    const rows = needVolume ? volumeCount(spec, mode !== 'plan' && level === FULL) : 0;
+    if (!needDecor) {
+      return rows;
+    }
+    if (spec.decorCount === undefined) {
+      const snap = completeSnapshot!;
+      spec.decorCount = spec.portCount
+        ? countDecorations(
+            snap,
+            snap.chunks[spec.chunkIndex]!,
+            spec.first,
+            spec.end,
+            spec.ordinals,
+            contactRadius,
+          )
+        : (spec.end - spec.first) * 4;
+    }
+    return rows + spec.decorCount;
+  }
+
+  function ensureDetailPage(
+    part: number,
+    pageIndex: number,
+    mode: ViewMode,
+    level: number,
+    needVolume: boolean,
+    needDecor: boolean,
+  ): void {
+    const spec = initDetailSpecs(part)[pageIndex]!;
+    const repBit = mode === 'plan' ? DETAIL_PLAN : level === FULL ? DETAIL_FULL : DETAIL_COARSE;
+    const missing = ((needVolume ? repBit : 0) | (needDecor ? DETAIL_DECOR : 0)) & ~spec.builtMask;
+    if (!missing) {
+      return;
+    }
+    const snap = completeSnapshot!;
+    const chunk = snap.chunks[spec.chunkIndex]!;
+    const originU = chunk.origin[0]!;
+    const originV = chunk.origin[1]!;
+    if (missing & repBit) {
+      const rep: Representation = mode === 'plan' ? 'plan' : level === FULL ? 'full' : 'coarse';
+      const id = rep === 'full' ? spec.page.full!.volume : spec.page[rep];
+      const page = makePage(id, volumeCount(spec, rep === 'full'), fallbackMaterial);
+      const nodeCount = chunk.nodes.entityIndex.length;
+      let offset = 0;
+      for (let i = spec.first; i < spec.end; i++) {
+        const ordinal = spec.ordinals[i]!;
+        const cols = ordinal < nodeCount ? chunk.nodes : chunk.landmarks;
+        const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
+        const recipe = resolveRecipe(snap, chunk, ordinal);
+        encode(page, offset, rep, cols.u[row]!, cols.v[row]!, cols.baseZ[row]!, recipe);
+        offset += rep === 'full' ? fullRows(recipe) : 1;
+      }
+      const volBounds = { ...chunk.bounds, minZ: 0, maxHeightZ: spec.maxHeightZ };
+      installLive(id, {
+        originU,
+        originV,
+        geometryRevision: 0,
+        volumes: [volumeFor(volBounds, originU, originV, page, rep === 'plan')],
+      });
+    }
+    if (missing & DETAIL_DECOR) {
+      const { decor } = spec.page.full!;
+      const parts = typeof decor === 'string' ? 1 : decor.length;
+      for (let i = 0; i < parts; i++) {
+        installLive(
+          typeof decor === 'string' ? decor : decor[i]!,
+          { originU, originV, geometryRevision: 0 },
+          prepareDecorations!(
+            snap,
+            chunk,
+            spec.first,
+            spec.end,
+            undefined,
+            spec.ordinals,
+            i * PORTS_PER_PAGE,
+          ),
+        );
       }
     }
-    detailMask[part] = detailMask[part]! | (needRep ? repBit : 0) | (needDecor ? DETAIL_DECOR : 0);
+    spec.builtMask |= missing;
   }
 
   const lazy: LazyGraphPages = {
     isGroundBuilt: (part) => groundBuilt[part] === 1,
     priceGround,
     ensureGround,
+    priceGrid,
     ensureGrid,
     priceSummaryBlocks: (part, mode) => lazySummary.priceBlocks(part, mode),
     ensureSilhouette: (part) => lazySummary.ensureSilhouette(part),
     ensureSummaryBlocks: (part, mode) => lazySummary.ensureBlocks(part, mode),
-    priceDetail,
-    ensureDetail,
+    detailPages(part) {
+      if (completeSnapshot) {
+        initDetailSpecs(part);
+      }
+      return lodBuilder.detail[part]!;
+    },
+    priceDetailPage,
+    ensureDetailPage,
   };
 
   const lodBuilder = createLodPages(model, budget, stageRegister, lazy);

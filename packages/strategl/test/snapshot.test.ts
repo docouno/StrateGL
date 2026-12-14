@@ -32,15 +32,17 @@ it('shares empty tables within a snapshot and keeps sibling transfers independen
 it('reads only own scalar attributes and optional edge metadata after transfer', () => {
   const s = packScene(sampleScene());
   const received = structuredClone(s, { transfer: getTransferList(s) });
-  const attrs = received.nodes[0]!.attributes;
-  expect(readAttribute(attrs, 'state')).toBeUndefined();
+  const node = received.nodes[0]!;
+  const original = node.attributes;
+  expect(readAttribute(node.attributes, 'state')).toBeUndefined();
   expect(readAttribute(undefined, 'label')).toBeUndefined();
   expect(readAttribute(received.edges[0]!.metadata, 'label')).toBe('main');
   const handle = openSnapshot(received);
   for (const key of ['constructor', 'toString', '__proto__']) {
-    expect(readAttribute(attrs, key)).toBeUndefined();
+    expect(readAttribute(node.attributes, key)).toBeUndefined();
     handle.patchAttribute('a', key, false);
-    expect(readAttribute(attrs, key)).toBe(false);
+    expect(readAttribute(node.attributes, key)).toBe(false);
+    expect(readAttribute(original, key)).toBeUndefined();
   }
 });
 
@@ -284,6 +286,7 @@ it.each([NaN, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])(
 
 it('preserves the scalar when its owner chunk has a read-only revision', () => {
   const snapshot = packScene(sampleScene());
+  const attrs = snapshot.nodes[0]!.attributes;
   const chunk = snapshot.chunks.find((part) => part.nodes.entityIndex.length)!;
   Object.freeze(chunk);
   const handle = openSnapshot(snapshot);
@@ -292,6 +295,7 @@ it('preserves the scalar when its owner chunk has a read-only revision', () => {
     /attributeRevision must be writable/,
   );
   expect(readAttribute(snapshot.nodes[0]!.attributes, 'metric')).toBe(2);
+  expect(snapshot.nodes[0]!.attributes).toBe(attrs);
   expect(chunk.attributeRevision).toBe(0);
 });
 

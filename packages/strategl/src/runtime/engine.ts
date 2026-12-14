@@ -8,8 +8,12 @@ import {
   createInteractionControllerWithLifetime,
   subscribeHighlightChanges,
   type ActiveController,
+  type ControlledInteractionState,
   type GraphInstallation,
   type InteractionControllerOptions,
+  type InteractionSource,
+  type InteractionTarget,
+  type SelectionMode,
 } from '../interaction/controller.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import { buildTargetIndex, getControllerTargetIndex } from '../interaction/target-index.js';
@@ -141,20 +145,20 @@ export type EngineOptions = (
   readonly onStateChange?: (state: RenderBackendState) => void;
 };
 
-export type EngineInteraction = Pick<
-  ActiveController,
-  | 'installation'
-  | 'selection'
-  | 'hoveredId'
-  | 'focusedId'
-  | 'getTarget'
-  | 'select'
-  | 'clearSelection'
-  | 'setHover'
-  | 'setFocus'
-  | 'sync'
-  | 'subscribe'
->;
+export interface EngineInteraction {
+  /** Active progressive graph installation, or null for an explicit scene or pyramid. */
+  readonly installation: GraphInstallation | null;
+  readonly selection: readonly string[];
+  readonly hoveredId: string | null;
+  readonly focusedId: string | null;
+  getTarget(this: void, id: string): InteractionTarget | null;
+  select(this: void, id: string, mode?: SelectionMode, source?: InteractionSource): void;
+  clearSelection(this: void, source?: InteractionSource): void;
+  setHover(this: void, id: string | null, source?: InteractionSource): void;
+  setFocus(this: void, id: string | null, source?: InteractionSource): void;
+  sync(this: void, state: ControlledInteractionState): void;
+  subscribe(this: void, listener: () => void): () => void;
+}
 
 export interface EngineStats {
   readonly pyramid: PyramidState | null;
@@ -253,15 +257,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     'Expected an HTML mount container',
   );
   check(!mounted.has(container), 'Container already has a mounted engine');
-  const { scene: initial, graph, workerFactory } = options;
-  check((initial === undefined) !== (graph === undefined), 'Expected exactly one scene or graph');
-  const isPyramid = initial !== undefined && isSource(initial);
-  const snapshot = initial !== undefined && !isPyramid ? initial : null;
+  const { scene: initial, graph, workerFactory, onGraphState } = options;
+  const hasScene = initial !== undefined && initial !== null;
+  const hasGraph = graph !== undefined && graph !== null;
+  check(hasScene !== hasGraph, 'Expected exactly one scene or graph');
+  const isPyramid = hasScene && isSource(initial);
+  const snapshot = hasScene && !isPyramid ? initial : null;
   check(
     workerFactory === undefined || typeof workerFactory === 'function',
     'Invalid worker factory',
   );
-  const onGraphState = options.onGraphState;
   check(onGraphState === undefined || typeof onGraphState === 'function', 'Invalid graph observer');
   let notifyPyramid = options.onPyramidStateChange;
   check(
@@ -387,7 +392,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   // Interaction options may run host getters. Resolve recipes only after
   // those reads, and keep only the empty control modes for future installs.
-  if (graph !== undefined) {
+  if (hasGraph) {
     bindController(null, initialInteraction);
   }
   let world = compileWorldPack(options.worldPack ?? Prisms);
@@ -398,7 +403,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   if (snapshot && scene?.kind === 'explicit') {
     bindController(snapshot, initialInteraction, scene.targets);
   }
-  let fit: Fit | null = scene ? autoFit(scene.bounds) : graph !== undefined ? autoFit(null) : null;
+  let fit: Fit | null = scene ? autoFit(scene.bounds) : hasGraph ? autoFit(null) : null;
   if (scene?.overview) {
     presentation!.reset(true);
   }
@@ -1421,7 +1426,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       disposed ||
       generation !== revision ||
       lifetime !== expectedLifetime ||
-      (switchingMode && renderer?.state === 'failed')
+      (switchingMode && (next.work.signal.aborted || renderer?.state === 'failed'))
     ) {
       return false;
     }
@@ -1429,7 +1434,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       try {
         bindController(null, resetInteraction);
         connectSurface(controller!);
-        presentation!.clear(next?.installation ?? null, false);
+        if (disposed || generation !== revision || next.work.signal.aborted) {
+          return false;
+        }
+        presentation!.clear(next.installation, false);
       } catch (error) {
         detachSurfaceAndController();
         if (!disposed) {
@@ -2296,14 +2304,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
     if (scene?.kind === 'explicit') {
       connect(scene);
-    } else if (graph !== undefined) {
+    } else if (hasGraph) {
       connectSurface(controller!);
     }
     motion.addEventListener('change', applyMotion, { signal: lifecycle.signal });
     applyMotion();
     watchResolution();
-    if (graph !== undefined) {
-      graphHost.install(graph, options);
+    if (hasGraph) {
+      const { lod, containerAccents } = options;
+      graphHost.install(graph, {
+        lod,
+        ...(containerAccents === undefined ? {} : { containerAccents }),
+      });
     } else if (isPyramid) {
       openSource(initial, initialBudget!, undefined, true);
     }

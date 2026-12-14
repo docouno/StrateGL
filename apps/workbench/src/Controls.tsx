@@ -1,4 +1,4 @@
-import type { Ref } from 'react';
+import { useId, type Ref } from 'react';
 import type { GraphState, RenderBackendState } from 'strategl';
 import { sceneLabels, type Settings, type ScenePreset } from './settings.js';
 
@@ -31,6 +31,7 @@ export function Controls({
   download: string | null;
   status: string | null;
 }) {
+  const statusId = useId();
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
   const failed = backend === 'failed';
   const preparing =
@@ -132,11 +133,16 @@ export function Controls({
           ref={runButton}
           disabled={!canRun && !preparing}
           aria-disabled={preparing || undefined}
+          aria-describedby={status ? statusId : undefined}
           onClick={canRun ? onRun : undefined}
         >
           Run benchmark
         </button>
-        {status && <p role="status">{status}</p>}
+        {status && (
+          <p id={statusId} role="status">
+            {status}
+          </p>
+        )}
         {download && (
           <a download="strategl-benchmark.json" href={download}>
             Download report

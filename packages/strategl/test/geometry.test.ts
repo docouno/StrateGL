@@ -253,8 +253,6 @@ it.each([
         spanV: depth * 16 - 2,
       })),
       fragmentOwners: Uint32Array.from(containers, (_, i) => i),
-      leaves: [],
-      portalLinks: [],
       groups: [],
       links: {
         offsets: new Uint32Array(1),

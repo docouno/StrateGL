@@ -994,6 +994,47 @@ it.each(['startup', 'sent'])('ignores channel events after host abort during %s'
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it('calls the standalone worker factory without a receiver', () => {
+  const channel = new Channel();
+  const factory = vi.fn(channel.factory);
+  const { transport } = open(factory);
+  transport.dispose();
+  expect(factory.mock.contexts).toStrictEqual([undefined]);
+});
+
+it('calls the opening worker factory and snapshot callback without a receiver', async () => {
+  const channel = new Channel();
+  const workerFactory = vi.fn(channel.factory);
+  const onSnapshot = vi.fn();
+  const opening = new Opening(
+    { input, version, workerFactory, onSnapshot },
+    {
+      pack: Prisms,
+      prepare: vi.fn(),
+      state: vi.fn(),
+      receive(delivery) {
+        if (delivery.phase === 'complete') {
+          opening.published(delivery)();
+        }
+      },
+      discard: vi.fn(),
+      mutate: (update) => update(),
+    },
+  );
+  try {
+    opening.start();
+    expect(workerFactory.mock.contexts).toStrictEqual([undefined]);
+    channel.emit();
+    const { first, last } = responses(await channel.sent.promise);
+    channel.emit(first);
+    channel.emit(last);
+    await vi.waitFor(() => expect(onSnapshot).toHaveBeenCalledOnce());
+    expect(onSnapshot.mock.contexts).toStrictEqual([undefined]);
+  } finally {
+    opening.stop();
+  }
+});
+
 it('rejects a non-function workerFactory synchronously in createWorkerTransport', () => {
   expect(() => createWorkerTransport('bad' as never)).toThrow(RangeError);
   expect(() => createWorkerTransport('bad' as never)).toThrow('Invalid worker factory');
@@ -1079,6 +1120,33 @@ it('validates AbortSignalLike and reads signal/worldPack once in createWorkerTra
   expect(liveErrors).toEqual([]);
   expect(completed).toBe(false);
 });
+
+it.each([false, true])(
+  'cleans up when the host throws after registration (reentrant cancellation: %s)',
+  (cancel) => {
+    const lifetime = new AbortController();
+    const listeners = new Set<() => void>();
+    const abort = vi.fn();
+    const signal = {
+      aborted: false,
+      addEventListener(_type: 'abort', listener: () => void) {
+        if (cancel) {
+          lifetime.abort();
+        }
+        listeners.add(listener);
+        throw new Error('Registration failed');
+      },
+      removeEventListener: vi.fn((_type: 'abort', listener: () => void) => {
+        listeners.delete(listener);
+      }),
+    };
+    expect(() => listenForAbort(signal, abort, lifetime.signal)).toThrow('Registration failed');
+    expect(signal.removeEventListener).toHaveBeenCalledOnce();
+    expect(signal.removeEventListener).toHaveBeenCalledWith('abort', abort);
+    expect(listeners.size).toBe(0);
+    expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0);
+  },
+);
 
 it('keeps listenForAbort idempotent, resilient to throwing removeEventListener, and safe on sync abort', () => {
   const lifetime1 = new AbortController();

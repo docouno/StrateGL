@@ -315,35 +315,17 @@ function measureCell(
   peak: SummaryItem | null,
   replacement?: SummaryItem,
 ): SummaryCell {
-  let heightSum = 0;
-  let maxHeight = 0;
-  let blockSum = 0;
+  const values = new Array<number>(group.length);
   let peakOffset = -1;
   for (let i = 0; i < group.length; i++) {
     const current = group[i]!.peak;
     const item = replacement && sameItem(current, replacement) ? replacement : current;
-    heightSum += item.height;
-    maxHeight = Math.max(maxHeight, item.height);
+    values[i] = item.height;
     if (sameItem(item, peak)) {
       peakOffset = i;
-    } else {
-      // Subtraction from heightSum would erase small neighbors of a tall peak.
-      blockSum += item.height;
     }
   }
-  const count = group.length;
-  const blockCount = peakOffset < 0 ? count : count - 1;
-  return {
-    ...geometry,
-    far: false,
-    maxHeight,
-    count,
-    heightSum,
-    blockCount,
-    peakOffset,
-    meanHeight: count ? heightSum / count : 0,
-    blockHeight: blockCount ? blockSum / blockCount : 0,
-  };
+  return cellStats(geometry, values, peakOffset);
 }
 
 /** Physical slot order is unknown at the first reduction. Fold smaller
@@ -370,40 +352,6 @@ export function cellStats(geometry: Support, values: number[], peakOffset: numbe
   }
   const maxHeight = count ? values[count - 1]! : 0;
   const heightSum = peakOffset < 0 ? blockSum : blockSum + values[blockCount]!;
-  return {
-    ...geometry,
-    far: false,
-    maxHeight,
-    count,
-    heightSum,
-    blockCount,
-    peakOffset,
-    meanHeight: count ? heightSum / count : 0,
-    blockHeight: blockCount ? blockSum / blockCount : 0,
-  };
-}
-
-function measureCellItems(
-  geometry: Support,
-  group: readonly SummaryItem[],
-  peak: SummaryItem | null,
-): SummaryCell {
-  let heightSum = 0;
-  let maxHeight = 0;
-  let blockSum = 0;
-  let peakOffset = -1;
-  for (let i = 0; i < group.length; i++) {
-    const item = group[i]!;
-    heightSum += item.height;
-    maxHeight = Math.max(maxHeight, item.height);
-    if (sameItem(item, peak)) {
-      peakOffset = i;
-    } else {
-      blockSum += item.height;
-    }
-  }
-  const count = group.length;
-  const blockCount = peakOffset < 0 ? count : count - 1;
   return {
     ...geometry,
     far: false,
@@ -555,13 +503,18 @@ function buildNearGridStatic(
   const cells: SummaryCell[] = [];
   for (const draft of [...drafts.values()].sort((a, b) => a.v - b.v || a.u - b.u)) {
     draft.group.sort((a, b) => a.v - b.v || a.u - b.u);
+    const values = new Array<number>(draft.group.length);
+    let peakOffset = -1;
     let maxHeightZ = 0;
-    for (const item of draft.group) {
+    for (let i = 0; i < draft.group.length; i++) {
+      const item = draft.group[i]!;
+      values[i] = item.height;
+      if (sameItem(item, peak)) {
+        peakOffset = i;
+      }
       maxHeightZ = Math.max(maxHeightZ, item.heightEnvelope);
     }
-    cells.push(
-      measureCellItems(support(fragment, draft, draft.group, maxHeightZ), draft.group, peak),
-    );
+    cells.push(cellStats(support(fragment, draft, draft.group, maxHeightZ), values, peakOffset));
   }
   return cells;
 }

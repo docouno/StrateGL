@@ -43,8 +43,8 @@ export interface PendingGraphDelivery {
 }
 
 export interface GraphHostOptions {
-  readonly defaultWorkerFactory: (() => WorkerLike) | undefined;
-  readonly onGraphState: ((state: GraphState) => void) | undefined;
+  defaultWorkerFactory: (() => WorkerLike) | undefined;
+  onGraphState: ((state: GraphState) => void) | undefined;
   readonly isDisposed: () => boolean;
   readonly getBackend: () => OwnedWebGL2Backend | null;
   readonly requireBackend: () => OwnedWebGL2Backend;
@@ -117,7 +117,18 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
   let waitingUploads: Partial<Record<GraphDelivery['phase'], () => void>> | undefined;
   let graphNotification: (() => void) | undefined;
   let graphFailure: (() => void) | undefined;
-  let onGraphState = host.onGraphState;
+
+  function notify(event: GraphState): void {
+    const observer = host.onGraphState;
+    observer?.(event);
+  }
+
+  function detach(): Opening | undefined {
+    const previous = opening ?? starting;
+    opening = undefined;
+    starting = undefined;
+    return previous;
+  }
 
   function dropPending(): void {
     const next = pending;
@@ -243,7 +254,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
         },
         state: (event) => {
           if ((opening === job || failing === job) && !host.isDisposed()) {
-            onGraphState?.(event);
+            notify(event);
           }
         },
         receive: (delivery, validated) => {
@@ -280,8 +291,12 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       try {
         cleared = host.clearGraph(previous, job, true);
       } finally {
-        if (starting === job) {
-          starting = undefined;
+        if (switchingMode) {
+          if (starting !== job) {
+            cleared = false;
+          } else {
+            starting = undefined;
+          }
         }
         if (!cleared) {
           if (opening === job) {
@@ -310,16 +325,15 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       return job.installation;
     },
     revoke() {
-      const previous = opening;
+      const previous = detach();
       if (!previous) {
         return;
       }
-      opening = undefined;
       host.mutate(() => {
         try {
           const cleared = host.clearGraph(previous, undefined, false);
           if (cleared || (!host.isDisposed() && !opening && !host.hasMountedScene())) {
-            onGraphState?.({ stage: 'revoked', installation: previous.installation });
+            notify({ stage: 'revoked', installation: previous.installation });
           }
         } finally {
           if (!opening) {
@@ -330,15 +344,10 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
     },
     emitRevoked(installation) {
       if (!host.isDisposed()) {
-        onGraphState?.({ stage: 'revoked', installation });
+        notify({ stage: 'revoked', installation });
       }
     },
-    takeForExplicitScene() {
-      const previous = opening;
-      opening = undefined;
-      starting = undefined;
-      return previous;
-    },
+    takeForExplicitScene: detach,
     dropPending,
     clearTransient() {
       graphNotification = undefined;
@@ -351,33 +360,24 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       uploads?.complete?.();
     },
     onBackendFailed(releaseScene) {
-      if (opening) {
-        const failed = opening;
-        opening = undefined;
-        failing = failed;
-        try {
+      const mounted = opening !== undefined;
+      const failed = detach();
+      if (!failed) {
+        return;
+      }
+      failing = failed;
+      try {
+        if (mounted) {
           releaseScene(failed);
-        } finally {
-          if (!host.isDisposed()) {
-            graphFailure = failed.ended('failed', 'Render backend failed');
-          }
-          if (!graphFailure) {
-            failing = undefined;
-          }
-        }
-      } else if (starting) {
-        const failed = starting;
-        starting = undefined;
-        failing = failed;
-        try {
+        } else {
           failed.stop();
-        } finally {
-          if (!host.isDisposed()) {
-            graphFailure = failed.ended('failed', 'Render backend failed');
-          }
-          if (!graphFailure) {
-            failing = undefined;
-          }
+        }
+      } finally {
+        if (!host.isDisposed()) {
+          graphFailure = failed.ended('failed', 'Render backend failed');
+        }
+        if (!graphFailure) {
+          failing = undefined;
         }
       }
     },
@@ -391,7 +391,10 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       }
     },
     markPublished(owner, result) {
-      graphNotification = owner.published(result);
+      const announce = owner.published(result);
+      if (owner === opening && !host.isDisposed()) {
+        graphNotification = announce;
+      }
     },
     flushPublished(owner, canAnnounce) {
       if (graphNotification && owner === opening && canAnnounce()) {
@@ -414,16 +417,14 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       pending?.highlights.setDebug(flags);
     },
     dispose() {
-      const previous = opening;
-      opening = undefined;
-      starting = undefined;
       failing = undefined;
-      onGraphState = undefined;
+      host.onGraphState = undefined;
+      host.defaultWorkerFactory = undefined;
       graphNotification = undefined;
       graphFailure = undefined;
       waitingUploads = undefined;
       pending = undefined;
-      return previous;
+      return detach();
     },
   };
 }

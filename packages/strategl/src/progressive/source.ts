@@ -37,15 +37,19 @@ export function sameVersion(a: GraphVersion, b: GraphVersion): boolean {
   );
 }
 
+interface GraphProgress {
+  readonly installation: GraphInstallation;
+  readonly version: GraphVersion;
+  readonly execution: 'worker' | 'main' | 'snapshot';
+}
+
 export type GraphState =
   | { readonly stage: 'revoked'; readonly installation: GraphInstallation }
-  | {
-      readonly stage: 'loading' | 'overview' | 'ready' | 'failed' | 'cancelled';
-      readonly installation: GraphInstallation;
-      readonly version: GraphVersion;
-      readonly execution: 'worker' | 'main' | 'snapshot';
+  | (GraphProgress & { readonly stage: 'failed'; readonly reason: string })
+  | (GraphProgress & {
+      readonly stage: 'loading' | 'overview' | 'ready' | 'cancelled';
       readonly reason?: string;
-    };
+    });
 
 export const GRAPH_SNAPSHOT_FORMAT = 'strategl.graph.1';
 

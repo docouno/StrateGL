@@ -140,6 +140,47 @@ it.each(['format', ...Object.keys(version)])(
   },
 );
 
+it('rejects a cached overview index with chunkCount and recomputes the graph', async () => {
+  const key = await fingerprint(source, Prisms, signal);
+  const saved = (await saveSnapshot(version, key, result(), signal)) as StoredGraphSnapshot;
+  Object.assign(saved.payload.overviewIndex, { chunkCount: saved.payload.index.chunkCount });
+  expect(() => captureSnapshot(saved, version)).toThrow('Invalid overview index sections');
+
+  const state = vi.fn();
+  const opening = new Opening(
+    { ...source, initialSnapshot: saved },
+    {
+      pack: Prisms,
+      prepare: vi.fn(),
+      state,
+      receive(delivery) {
+        if (delivery.phase === 'complete') {
+          opening.published(delivery)();
+        }
+      },
+      discard: vi.fn(),
+      mutate: (update) => update(),
+    },
+  );
+  try {
+    opening.start();
+    expect(state).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        stage: 'loading',
+        execution: 'main',
+        reason: 'Unreadable graph snapshot',
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(state).toHaveBeenLastCalledWith(
+        expect.objectContaining({ stage: 'ready', execution: 'main' }),
+      ),
+    );
+  } finally {
+    opening.stop();
+  }
+});
+
 it('stores compact independent wire buffers and restores an identical complete delivery', async () => {
   const artifact = result();
   const key = await fingerprint(source, Prisms, signal);
@@ -271,6 +312,30 @@ it('uses stable key order, distinct JS strings, exact numeric values and normali
   expect(await metric(large + 'b')).not.toBe(await metric(large + 'a'));
 });
 
+it('hashes kind only for landmarks and reads it once', async () => {
+  const node = {
+    ...input.nodes[0]!,
+    get kind() {
+      throw new Error('Unexpected node kind read');
+    },
+  };
+  const key = (kind: () => string) => {
+    const mark = {
+      id: 'm',
+      containerId: 'root',
+      get kind() {
+        return kind();
+      },
+    };
+    const graph = { ...input, nodes: [node, input.nodes[1]!], landmarks: [mark] };
+    return fingerprint({ input: graph }, Prisms, signal);
+  };
+  const kind = vi.fn(() => 'marker');
+  const original = await key(kind);
+  expect(kind).toHaveBeenCalledOnce();
+  expect(await key(() => 'changed')).not.toBe(original);
+});
+
 it('fingerprints shared input records and arrays by value', async () => {
   const first = input.nodes[0]!;
   const second = { ...first, id: 'b' };
@@ -349,7 +414,7 @@ it('reads untrusted cache snapshot and input getters once during capture and fin
   expect(captured.rawSnapshot).toBe(saved.payload.snapshot);
   expect(captured.rawModel).toBe(saved.payload.model);
 
-  // hashGraphInput must read ports and fallback attributes once each, and reject sparse footprints.
+  // Hashing reads ports and attributes once each, including maps with long strings.
   let portsReads = 0;
   let attrReads = 0;
   const singleReadInput: GraphSource['input'] = {

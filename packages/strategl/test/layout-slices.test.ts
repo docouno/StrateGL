@@ -2,14 +2,48 @@ import { expect, it, vi } from 'vitest';
 import { layoutGraph, packScene } from '../src/layout.js';
 import { prepareGraph, readGraph } from '../src/layout/graph.js';
 import * as grid from '../src/layout/grid.js';
-import { planLayoutFromColumns } from '../src/layout/layout-graph.js';
+import { planLayout, planLayoutFromColumns } from '../src/layout/layout-graph.js';
 import { packGraphColumns } from '../src/layout/pack.js';
 import { measure } from '../src/layout/shelves.js';
 import { drain } from '../src/layout/steps.js';
 import { produceGraphFromColumns } from '../src/progressive/produce.js';
 import { localLinks, weightedOrder } from '../src/layout/weighted-order.js';
-import { extractGraphColumns } from '../src/worker/input.js';
+import { extractGraphColumns, type GraphColumns } from '../src/worker/input.js';
 import { defaultPrismsHeightSpec } from '../src/world/heights.js';
+
+function layoutShape(columns: GraphColumns) {
+  const { containers, parents, owners, spanU, spanV, edges } = columns;
+  return { containers, parents, owners, spanU, spanV, edges };
+}
+
+it('keeps leaf grids and portal links only on the full placement plan and layout', () => {
+  const graph = {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'child', parentId: 'root' },
+    ],
+    nodes: [
+      { id: 'a', containerId: 'root' },
+      { id: 'b', containerId: 'child' },
+      { id: 'c', containerId: 'child' },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const options = { origin: { u: 77, v: -35 } };
+  const plan = planLayout(readGraph(graph), options);
+  const layout = layoutGraph(graph, options);
+  expect(plan.leaves).toHaveLength(2);
+  expect(plan.portalLinks).toHaveLength(2);
+  expect(layout.leaves).toEqual(plan.leaves);
+  expect(layout.portalLinks).toEqual(plan.portalLinks);
+  const { columns } = drain(extractGraphColumns(graph, defaultPrismsHeightSpec()));
+  const core = drain(planLayoutFromColumns(layoutShape(columns), options));
+  expect(core).not.toHaveProperty('leaves');
+  expect(core).not.toHaveProperty('portalLinks');
+  expect(core.groups).toEqual(plan.groups);
+  expect(core.fragments).toEqual(plan.fragments);
+});
 
 it('pauses within sibling ordering and shelf trials, keeping source order for ties', () => {
   const children = Array.from({ length: 8193 }, (_, i) => ({ id: 'c' + i, parentId: 'root' }));
@@ -60,15 +94,7 @@ it('bounds parent walks, range checks and bounds propagation in a single deep ch
     edges: [],
   };
   const { columns } = drain(extractGraphColumns(input, defaultPrismsHeightSpec()));
-  const shape = {
-    containers: columns.containers,
-    parents: columns.parents,
-    owners: columns.owners,
-    spanU: columns.spanU,
-    spanV: columns.spanV,
-    edges: columns.edges,
-  };
-  const plan = drain(planLayoutFromColumns(shape, {}, columns.peakRank));
+  const plan = drain(planLayoutFromColumns(layoutShape(columns), {}, columns.peakRank));
   const steps = packGraphColumns(plan, {
     nodeCount: columns.nodeCount,
     landmarkCount: columns.landmarkCount,

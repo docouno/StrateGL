@@ -1960,11 +1960,13 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
       },
     });
     await lab.ticks(2);
-    const previewSpecimen = engine5.specimens[0]!.id;
+    // The catalog lookup must run only if the graph survives preview capture.
+    const specimenId = '__stale_missing_specimen__';
+    const rectCss = { x: 10, y: 10, width: 120, height: 110 };
     engine5.setPreviews([
       {
         key: 'stale',
-        specimenId: previewSpecimen,
+        specimenId,
         mode: 'plan',
         get rectCss() {
           if (!swappedInPreviews) {
@@ -1988,12 +1990,17 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
               { lod: { maxInstances: 4096 } },
             );
           }
-          return { x: 10, y: 10, width: 120, height: 110 };
+          return rectCss;
         },
       },
     ]);
+    let previewError: string | null = null;
+    try {
+      engine5.setPreviews([{ key: 'ctrl', specimenId, mode: 'plan', rectCss }]);
+    } catch (error) {
+      previewError = error instanceof Error ? error.message : String(error);
+    }
     await lab.ticks(2);
-    const previewUploadsAfterSwap = engine5.getStats().previewChunkUploads;
     engine5.setScene(null);
     engine5.dispose();
 
@@ -2019,7 +2026,7 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
       sub4Count: sub4.length,
       swappedInPreviews,
       clearedInTerminate,
-      previewUploadsAfterSwap,
+      previewError,
       events5,
     };
   });
@@ -2044,6 +2051,6 @@ test('delivers failed graph state on GPU error during mode-switch teardown, keep
   expect(outcome.sub4Count).toBeGreaterThanOrEqual(1);
   expect(outcome.swappedInPreviews).toBe(true);
   expect(outcome.clearedInTerminate).toBe(true);
-  expect(outcome.previewUploadsAfterSwap).toBe(0);
+  expect(outcome.previewError).toMatch(/Unknown preview specimen/);
   expect(outcome.events5).toContain('revoked');
 });

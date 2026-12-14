@@ -145,8 +145,19 @@ function addressLookup(
   return (id) => addresses.get(id);
 }
 
+function defineAttribute(attrs: object, key: string, value: Scalar): void {
+  // Define an own data property even for keys such as "__proto__" after structured clone.
+  Object.defineProperty(attrs, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
 export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: ValidatedTargetData) {
   const resolveAddress = addressLookup(snapshot, validated);
+  let owned: WeakSet<object> | undefined;
   return {
     patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null {
       const address = resolveAddress(id);
@@ -166,7 +177,8 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
       if (entityIndex === undefined) {
         throw new Error('Cannot patch a transferred snapshot');
       }
-      const attrs = snapshot[address.kind][entityIndex]!.attributes;
+      const record = snapshot[address.kind][entityIndex]!;
+      const attrs = record.attributes;
       if (readAttribute(attrs, key) === value) {
         return null;
       }
@@ -175,13 +187,22 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
       const current = readAttributeRevision(revision.value);
       check(current < Number.MAX_SAFE_INTEGER, 'Snapshot attributeRevision exhausted');
       const attributeRevision = current + 1;
-      // Define an own data property even for keys such as "__proto__" after structured clone.
-      Object.defineProperty(attrs, key, {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      if (owned?.has(attrs)) {
+        defineAttribute(attrs, key, value);
+      } else {
+        // Progressive snapshots can share frozen empty records or borrow input attributes.
+        const nextAttrs: Record<string, Scalar> =
+          Object.getPrototypeOf(attrs) === null
+            ? (Object.create(null) as Record<string, Scalar>)
+            : {};
+        for (const name of Object.keys(attrs)) {
+          defineAttribute(nextAttrs, name, attrs[name]!);
+        }
+        defineAttribute(nextAttrs, key, value);
+        (record as { attributes: Record<string, Scalar> }).attributes = nextAttrs;
+        owned ??= new WeakSet<object>();
+        owned.add(nextAttrs);
+      }
       Object.defineProperty(chunk, 'attributeRevision', { value: attributeRevision });
       return {
         ...address,

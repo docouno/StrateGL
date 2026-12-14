@@ -1,6 +1,31 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 
+function hiddenProbe(placements, nodes, root, winner) {
+  if (placements.length < 2) {
+    return null;
+  }
+  // Aim across the root from the peak, away from the outer edges of the fitted view.
+  const targetU = root.u + root.spanU * (winner.u < root.u + root.spanU / 2 ? 0.75 : 0.25);
+  const targetV = root.v + root.spanV * (winner.v < root.v + root.spanV / 2 ? 0.75 : 0.25);
+  let nearest = Infinity;
+  let probe = null;
+  for (const [rank, placement] of placements.entries()) {
+    if (rank === winner.rank) {
+      continue;
+    }
+    const { id, footprint } = nodes[rank];
+    const u = placement.u + footprint[0] / 2;
+    const v = placement.v + footprint[1] / 2;
+    const distance = (u - targetU) ** 2 + (v - targetV) ** 2;
+    if (distance < nearest) {
+      nearest = distance;
+      probe = { id, u, v };
+    }
+  }
+  return probe;
+}
+
 // Build the oracle in Node from final public placements. Do not feed any part
 // of it into the browser's layout, promotion, summary or picking code.
 export function reference({ scene }, world) {
@@ -212,6 +237,7 @@ export function reference({ scene }, world) {
     });
   const sha = (data) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
   return {
+    hiddenProbe: hiddenProbe(placements, nodes, root, winner),
     positions: sha(positions),
     primaries: sha(
       fragments.map((f) => [

@@ -6,7 +6,6 @@ import {
   pick,
   Prisms,
   type BackgroundClickEvent,
-  type ControlledInteractionState,
   type FocusChangeEvent,
   type HoverChangeEvent,
   type InteractionController,
@@ -1223,9 +1222,7 @@ it('validates runtime arguments and scene geometry without a partial commit', ()
   expect(allocatedLengths.every((len) => len < 1e8)).toBe(true);
   const before = controller.selection;
   const highlights = controller.getHighlights();
-  expect(() =>
-    controller.sync({ selection: ['a'], hover: 123 } as unknown as ControlledInteractionState),
-  ).toThrow(RangeError);
+  expect(() => controller.sync({ selection: ['a'], hover: 123 } as never)).toThrow(RangeError);
   expect(() => controller.select('a', 'invalid' as never)).toThrow(RangeError);
   expect(() => controller.clearSelection('invalid' as never)).toThrow(RangeError);
   expect(() => controller.setFocus('unknown')).toThrow(RangeError);

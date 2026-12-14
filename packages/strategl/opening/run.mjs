@@ -87,13 +87,6 @@ async function run(input, version, mode, path, expected, edgeCount) {
     assert.equal(initial.peak.address, null);
     assert.equal(initial.root.id, id);
     assert.equal(initial.hidden, null);
-    assert.equal(
-      await page.evaluate(() => {
-        const { peak } = globalThis.opening.deliveries.overview.root;
-        return globalThis.engine.flyToEntity(peak.id === 'n0' ? 'n1' : 'n0');
-      }),
-      false,
-    );
     assert.equal(initial.log.held, true);
     assert.equal(initial.log.resumed, undefined);
     const { members, slots, worker, trees } = initial.log.plan;
@@ -108,20 +101,21 @@ async function run(input, version, mode, path, expected, edgeCount) {
     );
     assert.equal(coverage.supports, expected.root.supports);
 
-    // Probe a hidden member on the opposite side, then navigate to the winner.
-    const point = await page.evaluate(() => {
-      const { root } = globalThis.opening.deliveries.overview;
-      const { u, v, spanU } = root.fragment;
-      const cells = root.peak.u < u + spanU / 2 ? [...root.cells].reverse() : root.cells;
-      const { runs } = cells.find(
-        (cell) => cell.runs.length && (cell.far ? cell.blockCount : cell.peakOffset === -1),
-      );
-      return globalThis.point(u + runs[0] + 0.5, v + runs[1] + 0.5);
-    });
+    // A far block can span gaps. Probe the centre of an actual nonpeak footprint.
+    const { hiddenProbe, ...geometry } = expected;
+    const target = () =>
+      page.evaluate((id) => globalThis.engine.interaction.getTarget(id), hiddenProbe.id);
+    assert.equal(await target(), null);
+    assert.equal(
+      await page.evaluate((id) => globalThis.engine.flyToEntity(id), hiddenProbe.id),
+      false,
+    );
+    const point = await page.evaluate(({ u, v }) => globalThis.point(u, v), hiddenProbe);
     await page.mouse.click(point.x, point.y);
     const region = await wait('overview');
     assert.deepEqual(region.selection, [id]);
     assert.equal(region.hover, id);
+    assert.equal(await target(), null);
     await page.getByRole('application').focus();
     await page.keyboard.press('End');
     await page.keyboard.press('Enter');
@@ -224,7 +218,7 @@ async function run(input, version, mode, path, expected, edgeCount) {
     assert.equal(returned.stats.requiredInstances, null);
     assert.equal(returned.stats.detailTransition, null);
     assert.ok(returned.stats.submittedInstances > 0);
-    assert.deepEqual(await page.evaluate(() => globalThis.inspect()), expected);
+    assert.deepEqual(await page.evaluate(() => globalThis.inspect()), geometry);
     assert.deepEqual(errors, []);
     return {
       version,
@@ -289,6 +283,11 @@ try {
           assert.equal(createHash('sha256').update(input).digest('hex'), fixture.sha256);
           expected = reference(layoutGraph(JSON.parse(input)), world);
         }
+        if (expected.hiddenProbe === null) {
+          assert.ok(expected.root.count < 2);
+          console.log('Skipping', key, 'because the root has no hidden member');
+          continue;
+        }
         const version = {
           source: name,
           view: 'root',
@@ -310,7 +309,7 @@ try {
       }
     }
   }
-  assert.ok(cases.length, 'No matching opening cases');
+  assert.ok(cases.length, 'No matching opening cases with a hidden member');
 } finally {
   await browser.close();
 }

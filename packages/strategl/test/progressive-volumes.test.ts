@@ -2,9 +2,11 @@ import { expect, it, vi } from 'vitest';
 import { COARSE, FULL } from '../src/layout/detail.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
+import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
 import type { RenderChunk } from '../src/render/backend.js';
 import * as descriptors from '../src/render/descriptors.js';
 import { prepareGraphScene } from '../src/runtime/graph-scene.js';
+import * as instances from '../src/runtime/instances.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import { produceGraph } from './produce-graph.js';
@@ -70,17 +72,33 @@ it.each([
             }
           },
         },
+        undefined,
+        'isometric',
+        drain(buildTargetDataFromSnapshot(delivery.snapshot, false)),
       ),
     );
     // Detail volume pages remain unbuilt until requested for a terminal region.
     expect(binding.lod.detail.flat()).toHaveLength(0);
 
     const lazy = binding.lod.lazy!;
+    const allocate = vi.spyOn(instances, 'makePage');
+    let priced = 0;
+    try {
+      for (let part = 0; part < delivery.model.regions.length; part++) {
+        for (const [i] of lazy.detailPages(part).entries()) {
+          priced += lazy.priceDetailPage(part, i, 'isometric', FULL, true, false);
+        }
+      }
+      expect(priced).toBe(nodes * boxes);
+      expect(allocate).not.toHaveBeenCalled();
+    } finally {
+      allocate.mockRestore();
+    }
     for (let part = 0; part < delivery.model.regions.length; part++) {
-      if (delivery.model.regions[part]!.rows.length > 0) {
-        lazy.ensureDetail(part, 'plan', COARSE);
-        lazy.ensureDetail(part, 'isometric', COARSE);
-        lazy.ensureDetail(part, 'isometric', FULL);
+      for (const [i] of lazy.detailPages(part).entries()) {
+        lazy.ensureDetailPage(part, i, 'plan', COARSE, true, false);
+        lazy.ensureDetailPage(part, i, 'isometric', COARSE, true, false);
+        lazy.ensureDetailPage(part, i, 'isometric', FULL, true, true);
       }
     }
     const detail = binding.lod.detail.flat();
@@ -142,14 +160,17 @@ it('uploads multi-material detail volume chunks through the precomputed-bounds f
             }
           },
         },
+        undefined,
+        'isometric',
+        drain(buildTargetDataFromSnapshot(delivery.snapshot, false)),
       ),
     );
     expect(validateSpy).toHaveBeenCalled();
     validateSpy.mockClear();
     const lazy = binding.lod.lazy!;
     for (let part = 0; part < delivery.model.regions.length; part++) {
-      if (delivery.model.regions[part]!.rows.length > 0) {
-        lazy.ensureDetail(part, 'isometric', FULL);
+      for (const [i] of lazy.detailPages(part).entries()) {
+        lazy.ensureDetailPage(part, i, 'isometric', FULL, true, true);
       }
     }
     // Every volume chunk must bypass validateChunk through the precomputed-bounds fast path.

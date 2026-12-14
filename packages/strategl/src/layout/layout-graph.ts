@@ -75,14 +75,14 @@ export interface LayoutPlanCore {
   readonly fragments: SpatialFragment[];
   /** Source container index for each fragment in preorder. */
   readonly fragmentOwners: Uint32Array<ArrayBuffer>;
-  readonly leaves: LayoutLeaf[];
-  readonly portalLinks: PortalLink[];
   readonly groups: SlotGroup[];
   readonly links: Adjacency;
 }
 
 export interface PlacementPlan extends LayoutPlanCore {
   readonly graph: GraphInput;
+  readonly leaves: LayoutLeaf[];
+  readonly portalLinks: PortalLink[];
 }
 
 const UNIT_BATCH = 8192;
@@ -140,7 +140,9 @@ function bucketUnitsDense(
 function* groupUnits(
   fragmentId: string,
   fragmentIndex: number,
-  grid: NonNullable<LayoutLeaf['grid']>,
+  columns: number,
+  gridU: number,
+  gridV: number,
   units: number[],
   root: Box,
   farStep: number,
@@ -150,7 +152,6 @@ function* groupUnits(
   scratch: AssignScratch,
   budget: ReadBudget,
 ): Generator<void> {
-  const { columns, u: gridU, v: gridV } = grid;
   const total = units.length;
   if (total === 1) {
     groups.push({
@@ -309,6 +310,7 @@ function* planPrepared(
   edges: Pick<GraphEdges, 'from' | 'to' | 'weights'>,
   layout: LayoutOptions & { origin: Point },
   peakRank: number,
+  meta?: Pick<PlacementPlan, 'leaves' | 'portalLinks'>,
 ): Generator<void, LayoutPlanCore> {
   const { origin } = layout;
   const { order, owners, containers } = prepared;
@@ -336,8 +338,6 @@ function* planPrepared(
   const farStep = rootOverviewStep(root, owners.length);
   const fragments: SpatialFragment[] = [];
   const fragmentOwners = new Uint32Array(order.length);
-  const leaves: LayoutLeaf[] = [];
-  const portalLinks: PortalLink[] = [];
   const groups: SlotGroup[] = [];
   const scratch = createAssignScratch();
   for (let fragmentIndex = 0; fragmentIndex < order.length; fragmentIndex++) {
@@ -359,7 +359,7 @@ function* planPrepared(
       if (budget.spent()) {
         yield;
       }
-      portalLinks.push(portalLink(child.fragmentId, fragmentId, child.u, child.v));
+      meta?.portalLinks.push(portalLink(child.fragmentId, fragmentId, child.u, child.v));
       child.u += u;
       child.v += v;
     }
@@ -370,11 +370,13 @@ function* planPrepared(
       const lv = v + relV;
       leaf.u = lu;
       leaf.v = lv;
-      const { sites, units } = leaf;
-      const leafEntry = leafOf(group)!;
-      leaves.push(leafEntry);
-      if (children.length) {
-        portalLinks.push(portalLink(leafEntry.id, fragmentId, relU, relV));
+      const { sites, units, grid } = leaf;
+      if (meta) {
+        const entry = leafOf(group)!;
+        meta.leaves.push(entry);
+        if (children.length) {
+          meta.portalLinks.push(portalLink(entry.id, fragmentId, relU, relV));
+        }
       }
       if (sites.length) {
         const siteCoords = new Float64Array(sites.length * 2);
@@ -397,11 +399,13 @@ function* planPrepared(
           });
         }
       }
-      if (leafEntry.grid && units.length) {
+      if (grid && units.length) {
         yield* groupUnits(
           fragmentId,
           fragmentIndex,
-          leafEntry.grid,
+          grid.columns,
+          lu + grid.u,
+          lv + grid.v,
           units,
           root,
           farStep,
@@ -414,7 +418,7 @@ function* planPrepared(
       }
     }
   }
-  return { origin, containers, fragments, fragmentOwners, leaves, portalLinks, groups, links };
+  return { origin, containers, fragments, fragmentOwners, groups, links };
 }
 
 /** At this boundary only singleton groups identify the occupant of a slot. */
@@ -425,8 +429,9 @@ export function planLayout(
 ): PlacementPlan {
   const layout = captureLayout(options);
   const prepared = prepareGraph(graph);
-  const core = drain(planPrepared(prepared, graph.edges, layout, peakRank));
-  return { graph, ...core };
+  const meta: Pick<PlacementPlan, 'leaves' | 'portalLinks'> = { leaves: [], portalLinks: [] };
+  const core = drain(planPrepared(prepared, graph.edges, layout, peakRank, meta));
+  return { graph, ...core, ...meta };
 }
 
 /** Columnar Stage 1 planning for the progressive layout pipeline. */

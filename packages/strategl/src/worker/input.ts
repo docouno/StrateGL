@@ -146,6 +146,21 @@ interface NodeExtractState {
   siteSumV: number;
 }
 
+function recordHeight(
+  state: NodeExtractState,
+  heights: Float64Array,
+  rank: number,
+  id: string,
+  height: number,
+): void {
+  heights[rank] = height;
+  if (height > state.tallest || (height === state.tallest && id < state.winner)) {
+    state.peakRank = rank;
+    state.tallest = height;
+    state.winner = id;
+  }
+}
+
 /** Non-generator hot loop for V8 TurboFan optimization of node/landmark column extraction. */
 function extractObjectBatch(
   rows: LayoutGraph['nodes'] | LayoutGraph['landmarks'],
@@ -153,7 +168,6 @@ function extractObjectBatch(
   start: number,
   end: number,
   rankOffset: number,
-  checkOwn: boolean,
   singleContainerId: string | undefined,
   containerRanks: Map<string, number>,
   entityRanks: Ranks,
@@ -174,9 +188,6 @@ function extractObjectBatch(
   let idUnits = state.idUnits;
   let unitOffset = state.unitOffset;
   let maximum = state.maximum;
-  let peakRank = state.peakRank;
-  let tallest = state.tallest;
-  let winner = state.winner;
   let unitCount = state.unitCount;
   let siteSumU = state.siteSumU;
   let siteSumV = state.siteSumV;
@@ -188,13 +199,8 @@ function extractObjectBatch(
       nextStart = i;
       break;
     }
-    const row = rows[i];
-    if (
-      row === undefined ||
-      row === null ||
-      typeof row !== 'object' ||
-      (checkOwn && !Object.hasOwn(rows, i))
-    ) {
+    const row = Object.hasOwn(rows, i) ? rows[i] : undefined;
+    if (!row || typeof row !== 'object') {
       throw new Error(`Invalid row ${i} in ${tableName}`);
     }
     const rank = rankOffset + i;
@@ -318,12 +324,7 @@ function extractObjectBatch(
       }
     }
     if (!deferred) {
-      heights[rank] = h;
-      if (h > tallest || (h === tallest && id < winner)) {
-        peakRank = rank;
-        tallest = h;
-        winner = id;
-      }
+      recordHeight(state, heights, rank, id, h);
     }
 
     const ports = row.ports;
@@ -335,9 +336,6 @@ function extractObjectBatch(
   state.idUnits = idUnits;
   state.unitOffset = unitOffset;
   state.maximum = maximum;
-  state.peakRank = peakRank;
-  state.tallest = tallest;
-  state.winner = winner;
   state.unitCount = unitCount;
   state.siteSumU = siteSumU;
   state.siteSumV = siteSumV;
@@ -349,7 +347,6 @@ function extractEdgeBatch(
   rawEdges: readonly Edge[],
   start: number,
   end: number,
-  checkOwn: boolean,
   entityRanks: Ranks,
   entityPorts: Map<number, Map<string, Port>> | undefined,
   seenEdges: Ranks,
@@ -368,13 +365,8 @@ function extractEdgeBatch(
       nextStart = i;
       break;
     }
-    const edge = rawEdges[i];
-    if (
-      edge === undefined ||
-      edge === null ||
-      typeof edge !== 'object' ||
-      (checkOwn && !Object.hasOwn(rawEdges, i))
-    ) {
+    const edge = Object.hasOwn(rawEdges, i) ? rawEdges[i] : undefined;
+    if (!edge || typeof edge !== 'object') {
       throw new Error(`Invalid row ${i} in edges`);
     }
     const id = edge.id;
@@ -487,7 +479,6 @@ export function* extractGraphColumns(
   const n = nodeCount + landmarkCount;
   uint32(n + cCount, 'entity count');
 
-  const checkOwn = Object.keys(Array.prototype).length > 0;
   const budget = new ReadBudget();
   const edgeCount = rawEdges.length;
   const hasEdges = edgeCount > 0;
@@ -652,12 +643,7 @@ export function* extractGraphColumns(
         }
       }
       const h = resolveRuleHeightValues(rule, envF32, stageVal, heightVal);
-      heights[rank] = h;
-      if (h > state.tallest || (h === state.tallest && id < state.winner)) {
-        state.peakRank = rank;
-        state.tallest = h;
-        state.winner = id;
-      }
+      recordHeight(state, heights, rank, id, h);
     }
     deferred.length = 0;
   }
@@ -694,7 +680,6 @@ export function* extractGraphColumns(
       start,
       Math.min(nodeCount, start + EXTRACT_BATCH),
       0,
-      checkOwn,
       singleContainerId,
       containerRanks,
       entityRanks,
@@ -721,7 +706,6 @@ export function* extractGraphColumns(
       start,
       Math.min(landmarkCount, start + EXTRACT_BATCH),
       nodeCount,
-      checkOwn,
       singleContainerId,
       containerRanks,
       entityRanks,
@@ -791,7 +775,6 @@ export function* extractGraphColumns(
         rawEdges,
         start,
         Math.min(edgeCount, start + EXTRACT_BATCH),
-        checkOwn,
         entityRanks,
         entityPorts,
         seenEdges,

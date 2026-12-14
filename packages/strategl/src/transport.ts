@@ -472,9 +472,10 @@ export function runTransport(
   }
 
   try {
+    const createWorker = owner.workerFactory;
     const candidate: WorkerLike =
-      owner.workerFactory !== undefined
-        ? owner.workerFactory()
+      createWorker !== undefined
+        ? createWorker()
         : new Worker(new URL('./layout-worker.mjs', import.meta.url), {
             type: 'module',
           });

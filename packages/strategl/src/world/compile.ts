@@ -896,7 +896,9 @@ export function compileWorldPack(rawPack: WorldPack): CompiledWorldPack {
     if (edit?.key === key) {
       return edit.value;
     }
-    return attributes && Object.hasOwn(attributes, key) ? attributes[key] : undefined;
+    return attributes && Object.prototype.propertyIsEnumerable.call(attributes, key)
+      ? attributes[key]
+      : undefined;
   }
 
   function resolvePlacement(rawRequest: AssemblyRequest, edit?: AttributeEdit) {

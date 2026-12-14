@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GraphState, RenderBackendState } from 'strategl';
+import type * as Benchmark from './benchmark.js';
 import { Controls } from './Controls.js';
 import type { PerfMonitor } from './perf-monitor.js';
 import type { openSession } from './session.js';
@@ -16,6 +17,88 @@ vi.mock('./session.js', () => ({
 afterEach(() => {
   cleanup();
   openSessionMock.mockReset();
+});
+
+describe('loading the benchmark', () => {
+  const original = location.href;
+
+  afterEach(() => {
+    history.replaceState(null, '', original);
+  });
+
+  async function startLoading() {
+    history.replaceState(null, '', '?scene=progressive-100k&drawer=controls');
+    const apply = vi.fn<ReturnType<typeof openSession>['apply']>();
+    openSessionMock.mockImplementation((_host, _initial, _hud, onState, onGraph) => {
+      onState('ready');
+      onGraph({ stage: 'ready', execution: 'main' } as GraphState);
+      return {
+        engine: { getStats: () => ({ state: 'ready' }) },
+        isGraph: true,
+        apply,
+        dispose() {},
+      } as unknown as ReturnType<typeof openSession>;
+    });
+    let resolve!: (module: typeof Benchmark) => void;
+    let reject!: (error: Error) => void;
+    const pending = new Promise<typeof Benchmark>((accept, fail) => {
+      resolve = accept;
+      reject = fail;
+    });
+    const loadBenchmark = vi.fn(() => pending);
+    render(<Workbench loadBenchmark={loadBenchmark} />);
+    await screen.findByRole('button', { name: 'Revoke access' });
+    fireEvent.click(screen.getByRole('button', { name: 'Run benchmark' }));
+    expect(loadBenchmark).toHaveBeenCalledOnce();
+    const cancel = screen.getByRole('button', { name: 'Cancel benchmark' });
+    return { apply, cancel, pending, resolve, reject };
+  }
+
+  it('cancels before the module arrives without running or restoring the graph', async () => {
+    const { apply, cancel, pending, resolve } = await startLoading();
+    fireEvent.click(cancel);
+    const run = await screen.findByRole('button', { name: 'Run benchmark' });
+    expect(document.activeElement).toBe(run);
+    expect(screen.queryByText('Benchmark running')).toBeNull();
+    expect(apply).not.toHaveBeenCalled();
+
+    const runBenchmark = vi.fn<typeof Benchmark.runBenchmark>();
+    await act(async () => {
+      resolve({ runBenchmark });
+      await pending;
+    });
+    expect(runBenchmark).not.toHaveBeenCalled();
+    expect(apply).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('reports a failed import in Controls and leaves the current graph usable', async () => {
+    const { apply, reject } = await startLoading();
+    reject(new Error('Chunk unavailable'));
+    const run = await screen.findByRole('button', {
+      name: 'Run benchmark',
+      description: 'Could not load benchmark · Chunk unavailable',
+    });
+    expect(document.activeElement).toBe(run);
+    expect(screen.queryByText('Benchmark running')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Plan' }));
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ mode: 'plan' }));
+  });
+
+  it('applies deferred history navigation once and ignores a late import failure', async () => {
+    const { apply, reject } = await startLoading();
+    history.replaceState(null, '', '?scene=progressive-100k&drawer=controls&mode=plan');
+    fireEvent.popState(window);
+    await screen.findByRole('button', { name: 'Run benchmark' });
+    expect(apply).toHaveBeenCalledWith(expect.objectContaining({ mode: 'plan' }), 'navigate');
+    reject(new Error('Late failure'));
+    await screen.findByRole('button', { name: 'Plan', pressed: true });
+    expect(screen.queryByText(/Late failure/)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(apply).toHaveBeenCalledOnce();
+  });
 });
 
 it('keeps startup failures visible and the performance pill out of idle', async () => {

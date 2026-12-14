@@ -41,7 +41,7 @@ Omit `workerFactory` to use the packaged entry, or set it once on `mount` (`Engi
 
 ## Ownership and failure
 
-Keep the authorized graph and declarative `WorldPack` as plain, immutable data objects while in use. Change the appropriate version fields whenever the source, logical view, data, access or layout configuration changes. The client owns the input records throughout; extra host properties stay on the client.
+Supply the authorized graph and declarative `WorldPack` as plain, immutable data objects. The client owns the input records. The engine borrows nested `attributes`, `ports` and `edges` even after `ready`. Keep the input immutable until replacement, revocation or disposal. Change the appropriate version fields whenever the source, logical view, data, access or layout configuration changes. Extra host properties stay on the client.
 
 On the main thread, StrateGL extracts a compact GPU-free height specification from the declarative `WorldPack` (no compiled materials, textures, or `WorldPack` objects are sent to the worker) and packs numeric geometry, parent/container indices, resolved stage/height values, container IDs, and compact UTF-16 entity ID code units (`idUnits`/`idOffsets`, used solely for exact lexicographic peak tie-breaking without structured-cloning string arrays) into transferable typed columns. Node and landmark ports (except Float32-raised port tops), landmark kinds, raw attributes, edge IDs, and edge metadata stay on the main thread.
 
@@ -53,11 +53,11 @@ StrateGL builds private numeric columns and transfers their backing buffers once
 
 - The worker has one second to announce the current protocol. A missing worker, a startup error or an invalid handshake switches execution to `main` once. The same calculation then runs in browser tasks so that input and rendering can proceed between slices.
 - After transfer, the worker has 30 seconds to send the overview. A second 30-second wait for detail starts when the overview passes validation. A timeout, malformed result or worker loss after transfer fails the run. The engine can keep an already displayed, authorized overview interactive. Otherwise it leaves the view empty. Resupply current authorized input through `engine.setGraph` to retry.
-- Aborting the graph's `signal` stops pending work. To withdraw access, call `engine.revokeGraph()` and discard the host's cached snapshots, UI state and copies of the old data.
+- Aborting the graph's `signal` stops pending layout and validation before completion. Once the engine publishes `ready`, aborting the signal leaves background saving for `onSnapshot` running. To withdraw access and cancel saving, call `engine.revokeGraph()` and discard the host's cached snapshots, UI state and copies of the old data.
 
 ## Running without a mounted engine
 
-`createWorkerTransport(workerFactory?)` from `strategl/worker` returns a single-use transport. Call `run` once with `input`, `version`, optional `layout`, `worldPack` and `signal`, and the four callbacks below. Keep all input and result objects immutable. Use a new transport for another request.
+`createWorkerTransport(workerFactory?)` from `strategl/worker` returns a single-use transport. Call `run` once with `input`, `version`, optional `layout`, `worldPack` and `signal`, and the four callbacks below. Keep input and result objects immutable while the transport or any consumer uses them. Results borrow nested records from the input. Use a new transport for another request.
 
 | Callback | Meaning |
 | --- | --- |

@@ -46,22 +46,27 @@ export interface DetailPage {
   };
 }
 
-export interface LazyDetailPrice {
-  readonly bounds: Bounds;
-  readonly volumeCount: number;
-  readonly decorCount: number;
-}
+type DetailPageAction<T> = (
+  part: number,
+  pageIndex: number,
+  mode: ViewMode,
+  level: number,
+  needVolume: boolean,
+  needDecor: boolean,
+) => T;
 
 export interface LazyGraphPages {
   isGroundBuilt(part: number): boolean;
   priceGround(part: number): readonly LazyGroundPrice[];
   ensureGround(part: number): void;
-  ensureGrid(gridId: string): boolean;
+  priceGrid(gridId: string): number;
+  ensureGrid(gridId: string): void;
   priceSummaryBlocks(part: number, mode: ViewMode): readonly LazyTilePrice[];
   ensureSilhouette(part: number): void;
   ensureSummaryBlocks(part: number, mode: ViewMode): void;
-  priceDetail(part: number, mode: ViewMode, level: number): readonly LazyDetailPrice[];
-  ensureDetail(part: number, mode: ViewMode, level: number): void;
+  detailPages(part: number): readonly DetailPage[];
+  readonly priceDetailPage: DetailPageAction<number>;
+  readonly ensureDetailPage: DetailPageAction<void>;
 }
 
 export interface LodPages {
@@ -590,32 +595,34 @@ export function createLodFrame(
         }
       }
     } else if (level !== OPEN) {
-      if (lazy && !out) {
-        for (const page of lazy.priceDetail(part, camera.mode, level)) {
-          if (intersects(camera, page.bounds, margin)) {
-            count += page.volumeCount;
-          }
-          if (level === FULL && intersects(camera, page.bounds, stroke + margin)) {
-            count += page.decorCount;
-          }
+      const pages = lazy ? lazy.detailPages(part) : detail[part]!;
+      for (let i = 0; i < pages.length; i++) {
+        const page = pages[i]!;
+        const volumeVisible = intersects(camera, page.bounds, margin);
+        const decorVisible = level === FULL && intersects(camera, page.bounds, stroke + margin);
+        if (!volumeVisible && !decorVisible) {
+          continue;
         }
-      } else {
-        lazy?.ensureDetail(part, camera.mode, level);
-        for (const page of detail[part]!) {
-          if (intersects(camera, page.bounds, margin)) {
-            count += submit(
-              camera.mode === 'plan' ? page.plan : level === FULL ? page.full!.volume : page.coarse,
-              out,
-            );
+        if (lazy) {
+          if (!out) {
+            count += lazy.priceDetailPage(part, i, camera.mode, level, volumeVisible, decorVisible);
+            continue;
           }
-          if (level === FULL && intersects(camera, page.bounds, stroke + margin)) {
-            const decor = page.full!.decor;
-            if (typeof decor === 'string') {
-              count += submit(decor, out);
-            } else {
-              for (const id of decor) {
-                count += submit(id, out);
-              }
+          lazy.ensureDetailPage(part, i, camera.mode, level, volumeVisible, decorVisible);
+        }
+        if (volumeVisible) {
+          count += submit(
+            camera.mode === 'plan' ? page.plan : level === FULL ? page.full!.volume : page.coarse,
+            out,
+          );
+        }
+        if (decorVisible) {
+          const decor = page.full!.decor;
+          if (typeof decor === 'string') {
+            count += submit(decor, out);
+          } else {
+            for (const id of decor) {
+              count += submit(id, out);
             }
           }
         }
@@ -642,6 +649,22 @@ export function createLodFrame(
     for (let i = start; i < ids.length; i++) {
       cost += renderer.instanceCount(ids[i]!, frame);
     }
+    return cost;
+  }
+  function gridCost(ids: string[]): number {
+    if (!lazy) {
+      return total(ids);
+    }
+    let cost = 0;
+    let kept = 0;
+    for (const id of ids) {
+      const segments = lazy.priceGrid(id);
+      if (segments) {
+        ids[kept++] = id;
+        cost += segments;
+      }
+    }
+    ids.length = kept;
     return cost;
   }
   function ready() {
@@ -802,32 +825,26 @@ export function createLodFrame(
           if (frame.palette && frame.palette.hairline === null) {
             continue;
           }
-          if (lazy) {
-            let kept = 0;
-            for (let i = 0; i < mainGrid.length; i++) {
-              const id = mainGrid[i]!;
-              if (lazy.ensureGrid(id)) {
-                mainGrid[kept++] = id;
+          const cost = gridCost(mainGrid);
+          const extra = double ? gridCost(otherGrid) : 0;
+          if (
+            (cost > 0 || extra > 0) &&
+            count + cost <= budget &&
+            (!double || otherCost + extra <= budget)
+          ) {
+            if (lazy) {
+              for (const id of mainGrid) {
+                lazy.ensureGrid(id);
               }
-            }
-            mainGrid.length = kept;
-            if (double) {
-              let keptOther = 0;
-              for (let i = 0; i < otherGrid.length; i++) {
-                const id = otherGrid[i]!;
-                if (lazy.ensureGrid(id)) {
-                  otherGrid[keptOther++] = id;
+              if (double) {
+                for (const id of otherGrid) {
+                  lazy.ensureGrid(id);
                 }
               }
-              otherGrid.length = keptOther;
+              if (!ready()) {
+                return null;
+              }
             }
-            if (!ready()) {
-              return null;
-            }
-          }
-          const cost = total(mainGrid);
-          const extra = double ? total(otherGrid) : 0;
-          if (count + cost <= budget && (!double || otherCost + extra <= budget)) {
             if (cost) {
               prepend(main, mainGrid);
               count += cost;

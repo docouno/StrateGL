@@ -17,7 +17,6 @@ import type { CompleteDelivery, GraphDelivery } from './produce.js';
 import {
   copyVersion,
   type GraphInstallation,
-  type GraphSnapshot,
   type GraphSource,
   type GraphState,
   type GraphVersion,
@@ -54,6 +53,7 @@ export class Opening {
   private execution: Update['execution'];
   private status: 'active' | 'published' | 'ended' = 'active';
   private source: GraphSource | undefined;
+  private signal: GraphSource['signal'];
   private key: string | undefined;
   private snapshot: CapturedGraphSnapshot | undefined;
   private cacheError: string | undefined;
@@ -79,20 +79,13 @@ export class Opening {
     );
     const rawFactory = value.workerFactory;
     check(rawFactory === undefined || typeof rawFactory === 'function', 'Invalid worker factory');
-    const workerFactory = rawFactory
-      ? () => Reflect.apply(rawFactory, value, [])
-      : this.host.defaultWorkerFactory;
-    const boundSnapshot = onSnapshot
-      ? (snapshot: GraphSnapshot) => {
-          Reflect.apply(onSnapshot, value, [snapshot]);
-        }
-      : undefined;
+    const workerFactory = rawFactory ?? this.host.defaultWorkerFactory;
+    this.signal = signal;
     this.source = {
       input,
       version: this.version,
-      ...(signal && { signal }),
       ...(layout === undefined ? {} : { layout: captureLayout(layout) }),
-      ...(boundSnapshot === undefined ? {} : { onSnapshot: boundSnapshot }),
+      ...(onSnapshot === undefined ? {} : { onSnapshot }),
       ...(workerFactory === undefined ? {} : { workerFactory }),
     };
     if (initialSnapshot !== undefined) {
@@ -114,14 +107,19 @@ export class Opening {
     return errorMessage(error, 'Invalid graph delivery');
   }
 
+  private notify(stage: 'failed', reason: string): void;
+  private notify(stage: Exclude<Update['stage'], 'failed'>, reason?: string): void;
   private notify(stage: Update['stage'], reason?: string): void {
-    this.host.state({
-      stage,
+    const base = {
       version: this.version,
       installation: this.installation,
       execution: this.execution,
-      ...(reason === undefined ? {} : { reason }),
-    });
+    };
+    this.host.state(
+      stage === 'failed'
+        ? { ...base, stage, reason: reason ?? 'Invalid graph delivery' }
+        : { ...base, stage, ...(reason === undefined ? {} : { reason }) },
+    );
   }
 
   start(): void {
@@ -131,7 +129,8 @@ export class Opening {
       return;
     }
     try {
-      this.cancellation = listenForAbort(source.signal, this.cancel, this.work.signal);
+      this.cancellation = listenForAbort(this.signal, this.cancel, this.work.signal);
+      this.signal = undefined;
       if (this.work.signal.aborted) {
         return;
       }
@@ -215,6 +214,7 @@ export class Opening {
   private release(): void {
     this.cancellation?.release();
     this.cancellation = undefined;
+    this.signal = undefined;
     this.source = undefined;
     this.snapshot = undefined;
   }
@@ -270,20 +270,29 @@ export class Opening {
     this.finish('failed', reason);
   }
 
+  private finish(stage: 'failed', reason: string): void;
+  private finish(stage: 'cancelled'): void;
   private finish(stage: 'failed' | 'cancelled', reason?: string): void {
     if (this.status !== 'active' || this.work.signal.aborted) {
       return;
     }
     this.stop();
-    this.ended(stage, reason)?.();
+    (stage === 'failed'
+      ? this.ended('failed', reason ?? 'Invalid graph delivery')
+      : this.ended('cancelled'))?.();
   }
 
   /** Reserve one outcome before calling observers. A backend failure during
    * stop() takes precedence over the cancellation or work error that led here. */
+  ended(stage: 'failed', reason: string): (() => void) | undefined;
+  ended(stage: 'cancelled'): (() => void) | undefined;
   ended(stage: 'failed' | 'cancelled', reason?: string): (() => void) | undefined {
     if (this.status !== 'ended') {
       this.status = 'ended';
-      return () => this.notify(stage, reason);
+      return () =>
+        stage === 'failed'
+          ? this.notify('failed', reason ?? 'Invalid graph delivery')
+          : this.notify('cancelled');
     }
   }
 

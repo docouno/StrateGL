@@ -252,6 +252,25 @@ function appendPerimeter(
   }
 }
 
+function guideCount(origin: number, min: number, max: number): number {
+  let first = Math.max(1, Math.ceil(min - origin));
+  let end = Math.ceil(max - origin);
+  // Match the half-open clip test after rounding back to world coordinates.
+  if (origin + first < min) {
+    first++;
+  }
+  if (origin + (end - 1) >= max) {
+    end--;
+  }
+  return Math.max(0, end - first);
+}
+
+export function countGuides({ root, chunk: { bounds } }: GroundFrameSource): number {
+  return (
+    guideCount(root.u, bounds.minU, bounds.maxU) + guideCount(root.v, bounds.minV, bounds.maxV)
+  );
+}
+
 function appendGuides(
   out: number[],
   origin: Float64Array,
@@ -455,6 +474,61 @@ export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
   return prepareGround;
 }
 
+const RING_SEGMENTS = 16;
+
+/** Match the closed polyline's removal of coincident vertices at tiny radii. */
+function countRing(u: number, v: number, radius: number): number {
+  const firstU = u + radius;
+  let lastU = firstU;
+  let lastV = v;
+  let vertices = 1;
+  for (let i = 1; i < RING_SEGMENTS; i++) {
+    const angle = (i * Math.PI) / (RING_SEGMENTS / 2);
+    const x = u + Math.cos(angle) * radius;
+    const y = v + Math.sin(angle) * radius;
+    if (Math.fround(x - lastU) !== 0 || Math.fround(y - lastV) !== 0) {
+      vertices++;
+      lastU = x;
+      lastV = y;
+    }
+  }
+  if (Math.fround(lastU - firstU) === 0 && Math.fround(lastV - v) === 0) {
+    vertices--;
+  }
+  return vertices < 2 ? 0 : vertices;
+}
+
+export function countDecorations(
+  snapshot: SceneSnapshot,
+  chunk: Chunk,
+  first: number,
+  end: number,
+  ordinals: Uint32Array,
+  radius: number,
+): number {
+  let segments = (end - first) * 4;
+  const nodeCount = chunk.nodes.entityIndex.length;
+  for (let i = first; i < end; i++) {
+    const ordinal = ordinals[i]!;
+    const kind = ordinal < nodeCount ? 'nodes' : 'landmarks';
+    const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
+    const columns = chunk[kind];
+    const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
+    const u = columns.u[row]!;
+    const v = columns.v[row]!;
+    // At least one axis advances by over a quarter radius on every ring edge.
+    const extent = Math.max(u + columns.spanU[row]!, v + columns.spanV[row]!);
+    if (radius > Math.max(8 * Number.EPSILON * extent, 2 ** -147)) {
+      segments += RING_SEGMENTS * ports.length;
+    } else {
+      for (const port of ports) {
+        segments += countRing(u + port.u, v + port.v, radius);
+      }
+    }
+  }
+  return segments;
+}
+
 /** A page's local geometry is independent of the chunk origin, entity IDs and attributes. */
 function decorationKey(objects: readonly ObjectDecorPlacement[]): string {
   const values: number[] = [];
@@ -480,7 +554,7 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
     chunk: Chunk,
     first: number,
     end: number,
-    portTops: Float64Array,
+    portTops: Float64Array | undefined,
     ordinals?: Uint32Array,
     portOffset = 0,
   ): RenderOverlay {
@@ -502,11 +576,13 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
       // height scan as well as the geometry and validation work.
       const ports =
         all.length > PORTS_PER_PAGE ? all.slice(portOffset, portOffset + PORTS_PER_PAGE) : all;
-      let top = portOffset ? portTops[ordinal]! : z;
-      for (const port of ports) {
-        top = Math.max(top, z + port.z);
+      if (portTops) {
+        let top = portOffset ? portTops[ordinal]! : z;
+        for (const port of ports) {
+          top = Math.max(top, z + port.z);
+        }
+        portTops[ordinal] = top;
       }
-      portTops[ordinal] = top;
       objects.push({ u, v, z, footprint: [spanU, spanV], ports });
       portCount += ports.length;
     }

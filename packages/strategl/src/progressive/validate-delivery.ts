@@ -14,15 +14,12 @@ import {
   createObjectColumns,
   readGeometryColumns,
   readObjectColumns,
+  type ObjectColumns,
 } from '../layout/columns.js';
 import type { LayoutGraph, LayoutOptions } from '../layout/model.js';
 import { validateOverviewIndexSteps } from '../layout/overview-index.js';
 import { SNAPSHOT_VERSION, type SceneSnapshot } from '../layout/snapshot.js';
-import {
-  decodeSpatialIndex,
-  validateChunkTreeSteps,
-  validateFragmentTreeSteps,
-} from '../layout/spatial-index.js';
+import { decodeSpatialIndex, validateSpatialIndexSteps } from '../layout/spatial-index.js';
 import type { SummaryCell } from '../layout/summary.js';
 import { FAR_GRID_SIDE, NEAR_GRID_STEP, RUN_STRIDE } from '../layout/summary-grid.js';
 import {
@@ -393,6 +390,82 @@ export function* buildTargetDataFromSnapshot(
   let visitedEntities = 0;
   let chunkWork = 0;
 
+  function* collectRows(
+    ci: number,
+    table: 'nodes' | 'landmarks',
+    columns: ObjectColumns,
+    count: number,
+  ): Generator<void, void> {
+    const records = table === 'nodes' ? nodes : landmarks;
+    const rankOffset = table === 'nodes' ? 0 : nodeCount;
+    const invalid = table === 'nodes' ? 'Invalid graph node row' : 'Invalid graph landmark row';
+    const {
+      entityIndex: entities,
+      fragmentIndex: frags,
+      u: us,
+      v: vs,
+      baseZ: zs,
+      heightEnvelope: envs,
+      spanU: spanUs,
+      spanV: spanVs,
+    } = columns;
+    const origin = chunks[ci]!.origin;
+    const ou = origin[0]!;
+    const ov = origin[1]!;
+    let prevEntity = -1;
+    for (let row = 0; row < count; row++) {
+      if (++chunkWork >= 4096) {
+        chunkWork = 0;
+        yield;
+      }
+      const entity = entities[row]!;
+      const fi = frags[row]!;
+      const rank = rankOffset + entity;
+      if (verifyStructure) {
+        const u = us[row]!;
+        const v = vs[row]!;
+        const baseZ = zs[row]!;
+        const env = envs[row]!;
+        const su = spanUs[row]!;
+        const sv = spanVs[row]!;
+        check(
+          entity > prevEntity &&
+            entity < records.length &&
+            fi < containerCount &&
+            fragments[fi]!.logicalContainerId === records[entity]!.containerId &&
+            !seen![rank] &&
+            fitsVolumeExtent(u) &&
+            fitsVolumeExtent(v) &&
+            baseZ === 0 &&
+            isDistinctSpan(ou, u, su) &&
+            isDistinctSpan(ov, v, sv) &&
+            fitsVolumeCoordinate(u + su) &&
+            fitsVolumeCoordinate(v + sv) &&
+            Number.isFinite(env) &&
+            env >= 0 &&
+            fitsVolumeExtent(env) &&
+            boundsScratch.minU <= ou + u &&
+            boundsScratch.minV <= ov + v &&
+            boundsScratch.maxU >= ou + u + su &&
+            boundsScratch.maxV >= ov + v + sv &&
+            boundsScratch.maxHeightZ >= env,
+          invalid,
+        );
+        seen![rank] = 1;
+        prevEntity = entity;
+      }
+      entityChunks[rank] = ci;
+      entityRows[rank] = row;
+      const prev = fragmentEntityCounts[fi]!;
+      if (prev === 0) {
+        fragmentMinChunk[fi] = ci;
+      }
+      fragmentEntityCounts[fi] = prev + 1;
+      fragmentMaxChunk[fi] = ci;
+    }
+    visitedEntities += count;
+  }
+
   for (let ci = 0; ci < chunkCount; ci++) {
     if (chunkWork >= 4096) {
       chunkWork = 0;
@@ -494,132 +567,10 @@ export function* buildTargetDataFromSnapshot(
     chunkLandmarkCounts[ci] = lc;
 
     if (nc > 0) {
-      const entities = nodeCols.entityIndex;
-      const frags = nodeCols.fragmentIndex;
-      const us = nodeCols.u;
-      const vs = nodeCols.v;
-      const zs = nodeCols.baseZ;
-      const envs = nodeCols.heightEnvelope;
-      const spanUs = nodeCols.spanU;
-      const spanVs = nodeCols.spanV;
-      const ou = chunk.origin[0]!;
-      const ov = chunk.origin[1]!;
-      let prevEntity = -1;
-      for (let row = 0; row < nc; row++) {
-        if (++chunkWork >= 4096) {
-          chunkWork = 0;
-          yield;
-        }
-        const entity = entities[row]!;
-        const fi = frags[row]!;
-        if (verifyStructure) {
-          const u = us[row]!;
-          const v = vs[row]!;
-          const baseZ = zs[row]!;
-          const env = envs[row]!;
-          const su = spanUs[row]!;
-          const sv = spanVs[row]!;
-          check(
-            entity > prevEntity &&
-              entity < nodeCount &&
-              fi < containerCount &&
-              fragments[fi]!.logicalContainerId === nodes[entity]!.containerId &&
-              !seen![entity] &&
-              fitsVolumeExtent(u) &&
-              fitsVolumeExtent(v) &&
-              baseZ === 0 &&
-              isDistinctSpan(ou, u, su) &&
-              isDistinctSpan(ov, v, sv) &&
-              fitsVolumeCoordinate(u + su) &&
-              fitsVolumeCoordinate(v + sv) &&
-              Number.isFinite(env) &&
-              env >= 0 &&
-              fitsVolumeExtent(env) &&
-              boundsScratch.minU <= ou + u &&
-              boundsScratch.minV <= ov + v &&
-              boundsScratch.maxU >= ou + u + su &&
-              boundsScratch.maxV >= ov + v + sv &&
-              boundsScratch.maxHeightZ >= env,
-            'Invalid graph node row',
-          );
-          seen![entity] = 1;
-          prevEntity = entity;
-        }
-        entityChunks[entity] = ci;
-        entityRows[entity] = row;
-        const prev = fragmentEntityCounts[fi]!;
-        if (prev === 0) {
-          fragmentMinChunk[fi] = ci;
-        }
-        fragmentEntityCounts[fi] = prev + 1;
-        fragmentMaxChunk[fi] = ci;
-      }
-      visitedEntities += nc;
+      yield* collectRows(ci, 'nodes', nodeCols, nc);
     }
-
     if (lc > 0) {
-      const entities = landmarkCols.entityIndex;
-      const frags = landmarkCols.fragmentIndex;
-      const us = landmarkCols.u;
-      const vs = landmarkCols.v;
-      const zs = landmarkCols.baseZ;
-      const envs = landmarkCols.heightEnvelope;
-      const spanUs = landmarkCols.spanU;
-      const spanVs = landmarkCols.spanV;
-      const ou = chunk.origin[0]!;
-      const ov = chunk.origin[1]!;
-      let prevEntity = -1;
-      for (let row = 0; row < lc; row++) {
-        if (++chunkWork >= 4096) {
-          chunkWork = 0;
-          yield;
-        }
-        const entity = entities[row]!;
-        const fi = frags[row]!;
-        const rank = nodeCount + entity;
-        if (verifyStructure) {
-          const u = us[row]!;
-          const v = vs[row]!;
-          const baseZ = zs[row]!;
-          const env = envs[row]!;
-          const su = spanUs[row]!;
-          const sv = spanVs[row]!;
-          check(
-            entity > prevEntity &&
-              entity < landmarkCount &&
-              fi < containerCount &&
-              fragments[fi]!.logicalContainerId === landmarks[entity]!.containerId &&
-              !seen![rank] &&
-              fitsVolumeExtent(u) &&
-              fitsVolumeExtent(v) &&
-              baseZ === 0 &&
-              isDistinctSpan(ou, u, su) &&
-              isDistinctSpan(ov, v, sv) &&
-              fitsVolumeCoordinate(u + su) &&
-              fitsVolumeCoordinate(v + sv) &&
-              Number.isFinite(env) &&
-              env >= 0 &&
-              fitsVolumeExtent(env) &&
-              boundsScratch.minU <= ou + u &&
-              boundsScratch.minV <= ov + v &&
-              boundsScratch.maxU >= ou + u + su &&
-              boundsScratch.maxV >= ov + v + sv &&
-              boundsScratch.maxHeightZ >= env,
-            'Invalid graph landmark row',
-          );
-          seen![rank] = 1;
-          prevEntity = entity;
-        }
-        entityChunks[rank] = ci;
-        entityRows[rank] = row;
-        const prev = fragmentEntityCounts[fi]!;
-        if (prev === 0) {
-          fragmentMinChunk[fi] = ci;
-        }
-        fragmentEntityCounts[fi] = prev + 1;
-        fragmentMaxChunk[fi] = ci;
-      }
-      visitedEntities += lc;
+      yield* collectRows(ci, 'landmarks', landmarkCols, lc);
     }
     if (nodesOut) {
       clearObjectColumns(nodesOut);
@@ -953,18 +904,7 @@ export function* verifyWorkerDelivery(
       decodedIndex.nodeCount === input.nodes.length,
     'Invalid spatial index',
   );
-  for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-    if (ci && !(ci % 4096)) {
-      yield;
-    }
-    check(
-      decodedIndex.chunkNodeCounts[ci] === targets.chunkNodeCounts[ci] &&
-        decodedIndex.chunkLandmarkCounts[ci] === targets.chunkLandmarkCounts[ci],
-      'Spatial index chunk counts mismatch snapshot',
-    );
-  }
-  yield* validateChunkTreeSteps(decodedIndex);
-  yield* validateFragmentTreeSteps(decodedIndex);
+  yield* validateSpatialIndexSteps(decodedIndex, snapshot, targets);
 
   const regionBounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
   const regionPrimary = new Int32Array(regions.length);

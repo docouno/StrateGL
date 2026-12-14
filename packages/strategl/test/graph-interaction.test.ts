@@ -16,6 +16,7 @@ import { encodeEdges } from '../src/layout/edges.js';
 import type { LayoutGraph } from '../src/layout/model.js';
 import { drain } from '../src/layout/steps.js';
 import type { GraphInstallation } from '../src/progressive/source.js';
+import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
 import { prepareGraphScene } from '../src/runtime/graph-scene.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createRegionView } from '../src/runtime/region-view.js';
@@ -65,6 +66,11 @@ function fixture(
         undefined,
         { maxInstances: 10_000 },
         { state: 'ready', installSceneChunk() {}, batchSceneChunks: (fn) => fn(), setChunk() {} },
+        undefined,
+        'isometric',
+        delivery.phase === 'complete'
+          ? drain(buildTargetDataFromSnapshot(delivery.snapshot, false))
+          : undefined,
       ),
     );
     const targets =

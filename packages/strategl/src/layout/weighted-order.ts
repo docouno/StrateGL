@@ -1,4 +1,5 @@
 import { finite } from '../finite.js';
+import { check } from '../guards.js';
 import type { GraphEdges } from './edges.js';
 import type { Group } from './graph.js';
 import { uint32 } from './validation.js';
@@ -275,18 +276,13 @@ export function createAssignScratch(): AssignScratch {
 export function* assignSlots(
   { members, slots }: SlotGroup,
   { offsets, peers, weights }: Adjacency,
-  scratch?: AssignScratch,
+  scratch: AssignScratch,
 ): Generator<void, number[]> {
   const n = members.length;
-  const useScratch = scratch !== undefined && n <= MAX_SCRATCH_SLOTS;
-  const links = useScratch ? scratch.links : new Float64Array(n * n);
-  const degree = useScratch ? scratch.degree : new Float64Array(n);
-  const visit = useScratch ? scratch.visit : new Uint8Array(n);
-  const order = useScratch ? scratch.order : new Uint8Array(n);
-  if (useScratch) {
-    links.fill(0, 0, n * n);
-    degree.fill(0, 0, n);
-  }
+  check(n <= MAX_SCRATCH_SLOTS, 'Slot group exceeds the 4 × 4 cell capacity');
+  const { links, degree, visit, order } = scratch;
+  links.fill(0, 0, n * n);
+  degree.fill(0, 0, n);
   for (let i = 0; i < n; i++) {
     const rank = members[i]!;
     const end = offsets[rank + 1]!;

@@ -145,6 +145,10 @@ export interface InteractionControllerOptions {
 
 type SnapshotPickResult = Extract<PickResult, { storage: 'snapshot' }>;
 
+type StandaloneInteractionState = Omit<ControlledInteractionState, 'installation'> & {
+  readonly installation?: never;
+};
+
 export interface BaseController {
   readonly snapshot: SceneSnapshot | null;
   readonly selection: readonly string[];
@@ -160,7 +164,7 @@ export interface BaseController {
   clearSelection(source?: InteractionSource): void;
   setHover(id: string | null, source?: InteractionSource): void;
   setFocus(id: string | null, source?: InteractionSource): void;
-  sync(state: Omit<ControlledInteractionState, 'installation'>): void;
+  sync(state: StandaloneInteractionState): void;
   setScene(snapshot: SceneSnapshot): void;
   subscribe(this: void, listener: () => void): () => void;
 }
@@ -182,7 +186,7 @@ export interface InteractionController {
   clearSelection(source?: InteractionSource): void;
   setHover(id: string | null, source?: InteractionSource): void;
   setFocus(id: string | null, source?: InteractionSource): void;
-  sync(state: Omit<ControlledInteractionState, 'installation'>): void;
+  sync(state: StandaloneInteractionState): void;
   setScene(snapshot: SceneSnapshot): void;
   subscribe(this: void, listener: () => void): () => void;
 }

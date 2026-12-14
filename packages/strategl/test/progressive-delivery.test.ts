@@ -3,6 +3,7 @@ import { queryFrustumChunks, type CameraView } from '../src/index.js';
 import {
   buildSpatialIndex,
   layoutGraph,
+  openSnapshot,
   packScene,
   type LayoutGraph,
   type LayoutOptions,
@@ -99,6 +100,112 @@ function unitGraph(count: number): LayoutGraph {
     edges: [],
   };
 }
+
+it('ignores a non-enumerable metric in Prisms stages, heights and peak selection', () => {
+  const attributes = Object.freeze(
+    Object.defineProperty({}, 'metric', { value: 1, enumerable: false }),
+  );
+  const graph: LayoutGraph = {
+    ...unitGraph(0),
+    nodes: [
+      { id: 'hidden', containerId: 'R', attributes },
+      { id: 'peak', containerId: 'R', heightEnvelope: 2 },
+    ],
+  };
+  const world = compileWorldPack(Prisms);
+  const request = {
+    source: { type: 'node', footprint: [1, 1], heightEnvelope: 1 },
+    view: { mode: 'isometric' },
+    attributes: {},
+  } as const;
+  const baseline = world.resolve(request);
+  const height = resolveAssemblyRender(world, request).actualHeight;
+  const resolved = world.resolve({ ...request, attributes });
+  expect(resolved.stage).toBe(baseline.stage);
+  expect(resolved.scale).toEqual(baseline.scale);
+  expect(resolveAssemblyRender(world, { ...request, attributes }).actualHeight).toBe(height);
+  const root = compare(graph);
+  expect(root.peak).toMatchObject({ id: 'peak', height: 2 * height });
+  expect(root.cells[0]!.blockHeight).toBe(height);
+});
+
+it('isolates the first attribute edit on cloned and directly opened progressive snapshots', () => {
+  const shared = { metric: 0.25, title: 'shared' };
+  const base = unitGraph(4);
+  const graph = {
+    ...base,
+    nodes: base.nodes.map((node, i) => (i < 2 ? node : { ...node, attributes: shared })),
+  };
+  const { complete } = deliveries(graph);
+  for (const snapshot of [structuredClone(complete.snapshot), complete.snapshot]) {
+    const [empty, target, first, sibling] = snapshot.nodes;
+    const editor = openSnapshot(snapshot);
+    expect(editor.patchAttribute('n1', 'metric', 0.66)).not.toBeNull();
+    expect(target!.attributes.metric).toBe(0.66);
+    expect(empty!.attributes).toEqual({});
+    expect(first!.attributes).toEqual(shared);
+    expect(sibling!.attributes).toEqual(shared);
+    const owned = target!.attributes;
+    editor.patchAttribute('n1', 'state', true);
+    expect(target!.attributes).toBe(owned);
+    expect(target!.attributes).toEqual({ metric: 0.66, state: true });
+    editor.patchAttribute('n2', 'metric', 0.5);
+    expect(first!.attributes).toEqual({ metric: 0.5, title: 'shared' });
+    expect(sibling!.attributes).toEqual({ metric: 0.25, title: 'shared' });
+    expect(shared).toEqual({ metric: 0.25, title: 'shared' });
+  }
+});
+
+it.each(['containers', 'nodes', 'landmarks', 'edges'] as const)(
+  'rejects a sparse %s table whose prototype supplies a valid row',
+  (table) => {
+    const graph: LayoutGraph = {
+      ...unitGraph(1),
+      landmarks: [{ id: 'm', kind: 'marker', containerId: 'R' }],
+      edges: [{ id: 'e', source: { entityId: 'n0' }, target: { entityId: 'm' }, directed: true }],
+    };
+    const sparse = new Array<unknown>(1);
+    Object.setPrototypeOf(sparse, [graph[table][0]!]);
+    const invalid = { ...graph, [table]: sparse };
+    expect(() => layoutGraph(invalid)).toThrow();
+    expect(() => drain(extractGraphColumns(invalid, defaultPrismsHeightSpec()))).toThrow(
+      /Invalid row/,
+    );
+  },
+);
+
+it('reduces near cell heights in exactly the same order before and after placement', () => {
+  const heights = [1, 0.375, ...new Array<number>(6).fill(2 ** -54)];
+  const base = unitGraph(heights.length);
+  const graph = {
+    ...base,
+    nodes: base.nodes.map((node, i) => ({ ...node, heightEnvelope: heights[i]! })),
+  };
+  const pack: WorldPack = {
+    ...Prisms,
+    assemblies: Prisms.assemblies.map((assembly) => ({
+      ...assembly,
+      variants: assembly.variants.map((variant) => ({
+        ...variant,
+        stages: variant.stages.map((stage) => ({
+          ...stage,
+          boxes: [
+            { min: [0, 0, 0] as const, max: [1, 1, 1] as const, material: variant.coarseMaterial },
+          ],
+        })),
+      })),
+    })),
+  };
+  const { overview, complete } = deliveries(graph, pack);
+  const before = overview.root.cells[0]!;
+  const after = complete.model.regions[0]!.cells[0]!;
+  expect(before).toMatchObject({ far: false, count: 8, maxHeight: 1 });
+  const residual = 0.375 + 6 * 2 ** -54;
+  expect(before.meanHeight).toBe((1 + residual) / 8);
+  expect(before.blockHeight).toBe(residual / 7);
+  expect(after.meanHeight).toBe(before.meanHeight);
+  expect(after.blockHeight).toBe(before.blockHeight);
+});
 
 function viewAt(u: number, v: number, z: number): CameraView {
   return {

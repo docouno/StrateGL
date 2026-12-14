@@ -24,7 +24,25 @@ function writeLocation(settings: Settings) {
   );
 }
 
-export function Workbench() {
+const importBenchmark = () => import('./benchmark.js');
+
+async function waitForBenchmark(load: typeof importBenchmark, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const cancelled = new Promise<null>((resolve) => {
+    signal.onabort = () => resolve(null);
+  });
+  try {
+    return await Promise.race([load(), cancelled]);
+  } finally {
+    signal.onabort = null;
+  }
+}
+
+export function Workbench({
+  loadBenchmark = importBenchmark,
+}: {
+  loadBenchmark?: typeof importBenchmark;
+}) {
   const host = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
@@ -40,7 +58,7 @@ export function Workbench() {
   const [hud] = useState(() => new PerfMonitor());
   const [error, setError] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
-  const [report, setReport] = useState<{ url: string; summary: string } | null>(null);
+  const [report, setReport] = useState<{ url?: string; summary: string } | null>(null);
   const measurement = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -70,7 +88,7 @@ export function Workbench() {
 
   useEffect(
     () => () => {
-      if (report) {
+      if (report?.url) {
         URL.revokeObjectURL(report.url);
       }
     },
@@ -178,6 +196,9 @@ export function Workbench() {
       return;
     }
     const controller = new AbortController();
+    const initial = latest.current;
+    let started = false;
+    let nextReport: typeof report = null;
     measurement.current = controller;
     hud.setQuiet(true);
     flushSync(() => {
@@ -186,35 +207,45 @@ export function Workbench() {
     });
     cancel.current?.focus({ preventScroll: true });
     try {
-      const { runBenchmark } = await import('./benchmark.js');
-      const result = await runBenchmark({ ...session, signal: controller.signal });
+      const module = await waitForBenchmark(loadBenchmark, controller.signal);
+      if (!module || controller.signal.aborted) {
+        return;
+      }
+      started = true;
+      const result = await module.runBenchmark({ ...session, signal: controller.signal });
       if (measurement.current !== controller) {
         return;
       }
       const url = URL.createObjectURL(
         new Blob([JSON.stringify(result, null, 2) + '\n'], { type: 'application/json' }),
       );
-      setReport({
+      nextReport = {
         url,
         summary:
           result.status === 'invalid'
             ? 'Invalid run · ' + result.reasons.join(', ')
             : 'Diagnostic run complete',
-      });
+      };
     } catch (failure) {
-      if (measurement.current === controller) {
-        setError(errorMessage(failure));
+      if (measurement.current === controller && !controller.signal.aborted) {
+        const message = started ? 'Benchmark failed' : 'Could not load benchmark';
+        nextReport = { summary: message + ' · ' + errorMessage(failure) };
       }
     } finally {
       if (measurement.current === controller) {
         measurement.current = null;
         try {
-          session.apply(latest.current, 'restore');
+          if (started) {
+            session.apply(latest.current, 'restore');
+          } else if (latest.current !== initial) {
+            session.apply(latest.current, 'navigate');
+          }
         } catch (failure) {
           setError(errorMessage(failure));
         }
         hud.setQuiet(false);
         flushSync(() => {
+          setReport(nextReport);
           setRunning(false);
         });
         const run =

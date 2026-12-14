@@ -51,12 +51,12 @@ export function listenForAbort(
       // A broken host signal must not block teardown or release of owned resources.
     }
   }
-  lifetime.addEventListener('abort', release, { once: true });
   try {
+    // A custom signal can end the lifetime before it finishes registering the listener.
     dependent.addEventListener('abort', abort, { once: true });
+    lifetime.addEventListener('abort', release, { once: true });
   } catch (error) {
-    lifetime.removeEventListener('abort', release);
-    released = true;
+    release();
     throw error;
   }
   if (lifetime.aborted) {
