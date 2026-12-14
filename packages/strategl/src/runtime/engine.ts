@@ -424,7 +424,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function active(): { scene: SceneBinding; backend: OwnedWebGL2Backend; token: number } {
     alive();
-    check(scene !== null && backend !== null, 'Engine has no active scene');
+    check(
+      scene !== null && pyramid?.state !== 'loading' && backend !== null,
+      'Engine has no active scene',
+    );
     return { scene, backend, token: lifetime };
   }
 

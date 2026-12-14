@@ -919,3 +919,144 @@ test('handles mount throw without spurious disposed state, reentrant idle pack s
     readyAfterContextLoss: true,
   });
 });
+
+test('rejects active scene commands while a staged pyramid waits for its first frame', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const proof = await page.evaluate(async ({ root, bytes }) => {
+    const { mount, step, ticks } = window.runtimeLab;
+    const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+    let resolveLoad!: (buffer: ArrayBuffer) => void;
+    const engine = mount({
+      scene: {
+        limits,
+        source: {
+          root,
+          loadPart: () =>
+            new Promise<ArrayBuffer>((resolve) => {
+              resolveLoad = resolve;
+            }),
+        },
+      },
+      lod: { maxInstances: 32_000 },
+    });
+    for (let i = 0; i < 60 && engine.getStats().state !== 'ready'; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+
+    const sampleBounds = { minU: 0, minV: 0, minZ: 0, maxU: 10, maxV: 10, maxHeightZ: 1 };
+    const samplePreview = [
+      {
+        key: 'specimen',
+        specimenId: engine.specimens[0]!.id,
+        mode: 'plan' as const,
+        rectCss: { x: 0, y: 0, width: 64, height: 64 },
+      },
+    ];
+    const probeRejected = () =>
+      [
+        () => engine.panBy(12, 8),
+        () => engine.zoomAt(100, 100, 1.5),
+        () => engine.flyTo({ centerU: 1234, centerV: -567, zoom: 4 }, 0),
+        () => engine.fitBounds(sampleBounds, { durationMs: 0 }),
+        () => engine.setPreviews(samplePreview),
+        () => engine.setDebug({ footprint: true }),
+        () => engine.patchAttribute('n0', 'metric', 1),
+      ].map((fn) => {
+        try {
+          fn();
+          return null;
+        } catch (error) {
+          return error instanceof RangeError ? error.message : String(error);
+        }
+      });
+
+    const poseBefore = engine.project(0, 0, 0, { x: 0, y: 0 });
+    const beforeResolve = probeRejected();
+
+    // Resolve loadPart so install() runs and queues the opening frame while still 'loading'.
+    resolveLoad(Uint8Array.from(bytes).buffer);
+    await ticks(4);
+    const stagedStats = engine.getStats();
+    const afterInstall = probeRejected();
+    const poseAfterInstall = engine.project(0, 0, 0, { x: 0, y: 0 });
+
+    // Present the opening frame -> state transitions to 'ready' and commands unlock.
+    step();
+    const readyState = engine.getStats().pyramid?.state ?? null;
+    engine.panBy(4, 2);
+    engine.zoomAt(100, 100, 1.25);
+    engine.flyTo({ centerU: 10, centerV: 10, zoom: 8 }, 0);
+    engine.fitBounds(sampleBounds, { durationMs: 0 });
+    engine.setPreviews(samplePreview);
+    engine.setDebug({ footprint: true });
+    let readyPatchError: string | null = null;
+    try {
+      engine.patchAttribute('n0', 'metric', 1);
+    } catch (error) {
+      readyPatchError = error instanceof Error ? error.message : String(error);
+    }
+    step();
+    const readyPose = engine.project(0, 0, 0, { x: 0, y: 0 });
+
+    // Failed first frame preserves the pre-opening pose despite rejected staged commands.
+    let resolveFail!: (buffer: ArrayBuffer) => void;
+    engine.setScene(
+      {
+        limits,
+        source: {
+          root,
+          loadPart: () =>
+            new Promise<ArrayBuffer>((resolve) => {
+              resolveFail = resolve;
+            }),
+        },
+      },
+      { lod: { maxInstances: 1 } },
+    );
+    resolveFail(Uint8Array.from(bytes).buffer);
+    await ticks(4);
+    const stagedFailIdle = engine.getStats().idle;
+    let stagedFailFlyRejected = false;
+    try {
+      engine.flyTo({ centerU: 9999, centerV: 9999, zoom: 2 }, 0);
+    } catch {
+      stagedFailFlyRejected = true;
+    }
+    step();
+    const failedState = engine.getStats().pyramid?.state ?? null;
+    const poseAfterFail = engine.project(0, 0, 0, { x: 0, y: 0 });
+    engine.dispose();
+
+    return {
+      beforeResolve,
+      stagedLoading: stagedStats.pyramid?.state === 'loading',
+      stagedQueued: stagedStats.idle === false,
+      stagedPreviewUploads: stagedStats.previewChunkUploads,
+      afterInstall,
+      poseUnchangedDuringLoading:
+        poseAfterInstall.x === poseBefore.x && poseAfterInstall.y === poseBefore.y,
+      readyState,
+      readyPatchError,
+      stagedFailQueued: stagedFailIdle === false,
+      stagedFailFlyRejected,
+      failedState,
+      poseRestoredAfterFail: poseAfterFail.x === readyPose.x && poseAfterFail.y === readyPose.y,
+    };
+  }, delivery());
+  expect(proof).toEqual({
+    beforeResolve: Array(7).fill('Engine has no active scene'),
+    stagedLoading: true,
+    stagedQueued: true,
+    stagedPreviewUploads: 0,
+    afterInstall: Array(7).fill('Engine has no active scene'),
+    poseUnchangedDuringLoading: true,
+    readyState: 'ready',
+    readyPatchError: 'Pyramid scenes are immutable',
+    stagedFailQueued: true,
+    stagedFailFlyRejected: true,
+    failedState: 'error',
+    poseRestoredAfterFail: true,
+  });
+});

@@ -171,30 +171,45 @@ for (const mode of ['plan', 'isometric'] as const) {
     expect(result.after).toEqual(result.before);
   });
 
-  test('checks the advanced pose on the first ' + mode + ' frame', async ({ page }) => {
-    await pyramidPage(page, { mode, motion: true });
-    await ready(page);
-    const result = await page.evaluate(async () => {
-      const { engine, step } = window.runtimeLab;
-      const { scene, calls } = window.pyramidLab;
-      const before = engine.project(0, 0, 0, { x: 0, y: 0 });
-      engine.setScene(scene, { lod: { maxInstances: 32_000 } });
-      await Promise.resolve();
-      engine.flyTo({ centerU: 1_000_000, centerV: 0, zoom: 32 }, 1);
-      const stats = step(32);
-      return {
-        before,
-        after: engine.project(0, 0, 0, { x: 0, y: 0 }),
-        state: stats.pyramid?.state,
-        draws: stats.submittedInstances,
-        idle: stats.idle,
-        reads: calls.length,
-      };
-    });
-    expect(result.after).toEqual(result.before);
-    expect(result.draws).toBeGreaterThan(0);
-    expect(result).toMatchObject({ state: 'ready', idle: true, reads: 2 });
-  });
+  test(
+    'cancels an active flight and rejects staged camera moves before the first ' + mode + ' frame',
+    async ({ page }) => {
+      await pyramidPage(page, { mode, motion: true });
+      await ready(page);
+      const result = await page.evaluate(async () => {
+        const { engine, step } = window.runtimeLab;
+        const { scene, calls } = window.pyramidLab;
+        const before = engine.project(0, 0, 0, { x: 0, y: 0 });
+        engine.flyTo({ centerU: 1_000_000, centerV: 0, zoom: 32 }, 100);
+        engine.setScene(scene, { lod: { maxInstances: 32_000 } });
+        await Promise.resolve();
+        let stagedError: string | null = null;
+        try {
+          engine.flyTo({ centerU: 1_000_000, centerV: 0, zoom: 32 }, 1);
+        } catch (error) {
+          stagedError = error instanceof RangeError ? error.message : String(error);
+        }
+        const stats = step(32);
+        return {
+          before,
+          after: engine.project(0, 0, 0, { x: 0, y: 0 }),
+          stagedError,
+          state: stats.pyramid?.state,
+          draws: stats.submittedInstances,
+          idle: stats.idle,
+          reads: calls.length,
+        };
+      });
+      expect(result.after).toEqual(result.before);
+      expect(result.draws).toBeGreaterThan(0);
+      expect(result).toMatchObject({
+        stagedError: 'Engine has no active scene',
+        state: 'ready',
+        idle: true,
+        reads: 2,
+      });
+    },
+  );
 }
 
 test('fits after a projection switch and when the old view only touches the root', async ({

@@ -7,7 +7,7 @@ import { checkLodBudget } from './scene.js';
 const EMPTY_SELECTION: readonly string[] = /* @__PURE__ */ Object.freeze([]);
 
 interface PendingListener {
-  readonly listener: () => void;
+  listener: (() => void) | null;
   unsub: (() => void) | null;
 }
 
@@ -64,17 +64,18 @@ export function createInteractionSlot(acceptPending = false): InteractionSlot {
       }
       check(open && !revoked, 'No current interaction');
       check(typeof listener === 'function', 'Expected an interaction listener');
-      const entry: PendingListener = { listener, unsub: null };
+      let entry: PendingListener | null = { listener, unsub: null };
       pending.add(entry);
-      let active = true;
       return () => {
-        if (!active) {
+        if (!entry) {
           return;
         }
-        active = false;
-        pending.delete(entry);
-        const unsub = entry.unsub;
-        entry.unsub = null;
+        const currentEntry = entry;
+        entry = null;
+        pending.delete(currentEntry);
+        const unsub = currentEntry.unsub;
+        currentEntry.listener = null;
+        currentEntry.unsub = null;
         unsub?.();
       };
     },
@@ -89,7 +90,10 @@ export function createInteractionSlot(acceptPending = false): InteractionSlot {
       current = controller;
       open = false;
       for (const entry of pending) {
-        entry.unsub = controller.subscribe(entry.listener);
+        if (entry.listener) {
+          entry.unsub = controller.subscribe(entry.listener);
+          entry.listener = null;
+        }
       }
     },
     revoke() {
@@ -98,6 +102,7 @@ export function createInteractionSlot(acceptPending = false): InteractionSlot {
       current = null;
       for (const entry of pending) {
         const unsub = entry.unsub;
+        entry.listener = null;
         entry.unsub = null;
         unsub?.();
       }
