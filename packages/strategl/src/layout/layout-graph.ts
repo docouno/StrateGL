@@ -93,7 +93,9 @@ function bucketUnitsDense(
   gridV: number,
   rootU: number,
   rootV: number,
-  stride: number,
+  minCX: number,
+  minCY: number,
+  leafCols: number,
   indexTable: Int32Array,
   buckets: number[][],
 ): void {
@@ -104,7 +106,8 @@ function bucketUnitsDense(
     const u = gridU + SLOT_PITCH * (column + inset);
     const v = gridV + SLOT_PITCH * row;
     const key =
-      Math.floor((v - rootV) / CELL_WIDTH) * stride + Math.floor((u - rootU) / CELL_WIDTH);
+      (Math.floor((v - rootV) / CELL_WIDTH) - minCY) * leafCols +
+      (Math.floor((u - rootU) / CELL_WIDTH) - minCX);
     let idx = indexTable[key]!;
     if (idx === 0) {
       idx = buckets.push([]);
@@ -130,15 +133,31 @@ function* groupUnits(
   scratch: AssignScratch,
   budget: ReadBudget,
 ): Generator<void> {
-  const stride = Math.ceil(root.spanU / CELL_WIDTH);
-  const cellRows = Math.ceil(root.spanV / CELL_WIDTH);
   const { columns, u: gridU, v: gridV } = grid;
+  const total = units.length;
+  if (total === 1) {
+    groups.push({
+      fragmentId,
+      fragmentIndex,
+      members: [units[0]!],
+      slots: Float64Array.of(gridU, gridV),
+      spanU: 1,
+      spanV: 1,
+    });
+    return;
+  }
   const rootU = root.u;
   const rootV = root.v;
-  const total = units.length;
+  const minCX = Math.floor((gridU - rootU) / CELL_WIDTH);
+  const maxCX = Math.floor((gridU + SLOT_PITCH * (columns - 1) - rootU) / CELL_WIDTH);
+  const lastRow = Math.floor((total - 1) / columns);
+  const minCY = Math.floor((gridV - rootV) / CELL_WIDTH);
+  const maxCY = Math.floor((gridV + SLOT_PITCH * lastRow - rootV) / CELL_WIDTH);
+  const leafCols = maxCX - minCX + 1;
+  const leafRows = maxCY - minCY + 1;
   let cellList: Iterable<number[]>;
-  if (stride * cellRows <= 262_144) {
-    const indexTable = new Int32Array(stride * cellRows);
+  if (leafCols * leafRows <= 262_144) {
+    const indexTable = new Int32Array(leafCols * leafRows);
     const buckets: number[][] = [];
     for (let start = 0; start < total; start += UNIT_BATCH) {
       if (start > 0) {
@@ -153,13 +172,16 @@ function* groupUnits(
         gridV,
         rootU,
         rootV,
-        stride,
+        minCX,
+        minCY,
+        leafCols,
         indexTable,
         buckets,
       );
     }
     cellList = buckets;
   } else {
+    const stride = Math.ceil(root.spanU / CELL_WIDTH);
     const cells = new Map<number, number[]>();
     for (let i = 0; i < total; i++) {
       if (budget.spent()) {

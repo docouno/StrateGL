@@ -1,4 +1,8 @@
-import type { CompleteDelivery, OverviewDelivery, WorkerRun } from 'strategl/worker';
+import { type CompleteDelivery, type OverviewDelivery, type WorkerRun } from 'strategl/worker';
+
+// @ts-expect-error Compiled/GPU WorldPack types must not be exported from strategl/worker.
+import type { CompiledWorldPack, createWorkerTransport } from 'strategl/worker';
+export type RejectedCompiled = CompiledWorldPack;
 
 // Compile this file alone. Other imports can make otherwise hidden types nameable.
 export function overviewParts(value: OverviewDelivery) {
@@ -24,6 +28,15 @@ export function completeParts(value: CompleteDelivery) {
   ] as const;
 }
 
-export function runOptions(run: WorkerRun) {
-  return [run.input, run.version, run.layout, run.worldPack] as const;
+export function runOptions(run: WorkerRun, factory?: Parameters<typeof createWorkerTransport>[0]) {
+  return [
+    run.input,
+    run.version,
+    run.layout,
+    run.signal,
+    run.worldPack,
+    run.worldPack?.palettes.dark.background,
+    run.worldPack?.field.hairline.modes,
+    factory,
+  ] as const;
 }

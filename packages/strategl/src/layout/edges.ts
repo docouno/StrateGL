@@ -44,27 +44,6 @@ export class Ranks {
     this.mask = size - 1;
   }
 
-  private slot(id: string): number {
-    // Let the native map handle long keys instead of scanning a hub ID on every edge.
-    const len = id.length;
-    if (len > 128) {
-      return -1;
-    }
-    let hash = 2166136261;
-    for (let i = 0; i < len; i++) {
-      hash = Math.imul(hash ^ id.charCodeAt(i), 16777619);
-    }
-    const { slots, mask, ids } = this;
-    for (let i = 0; i < 16; i++) {
-      const index = (hash + i) & mask;
-      const value = slots[index]!;
-      if (!value || ids[value - 1] === id) {
-        return index;
-      }
-    }
-    return -1;
-  }
-
   get(id: string): number | undefined {
     if (typeof id !== 'string') {
       return undefined;

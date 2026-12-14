@@ -12,7 +12,7 @@ import { produceGraphFromColumns } from '../src/progressive/produce.js';
 import { runSteps } from '../src/progressive/steps.js';
 import { toWire, wireTransfers } from '../src/progressive/wire.js';
 import { createWorkerTransport, installLayoutWorker, type WorkerRun } from '../src/worker.js';
-import { inputTransfers, PROTOCOL, transferList, type Job } from '../src/worker/protocol.js';
+import { inputTransfers, PROTOCOL, type Job } from '../src/worker/protocol.js';
 
 const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
 const input = {
@@ -176,30 +176,49 @@ it('ships the same graph through the installed handler and the local runner', as
   expect(channel.terminate).toHaveBeenCalledOnce();
 });
 
-it('deduplicates backing buffers across subarrays and sections', () => {
-  const bytes = new Uint32Array(16);
-  expect(
-    transferList([bytes.subarray(0, 5), { index: bytes.buffer, data: bytes.subarray(5) }]),
-  ).toEqual([bytes.buffer]);
+it('deduplicates pooled backing buffers in wireTransfers and inputTransfers', async () => {
+  const channel = new Channel();
+  const result = open(channel.factory);
+  channel.emit();
+  const job = await channel.sent.promise;
+  const inBuffers = inputTransfers(job.input);
+  expect(new Set(inBuffers).size).toBe(inBuffers.length);
+  const { first, last } = responses(job);
+  const firstBuffers = wireTransfers(first.delivery);
+  const lastBuffers = wireTransfers(last.delivery);
+  expect(new Set(firstBuffers).size).toBe(firstBuffers.length);
+  expect(new Set(lastBuffers).size).toBe(lastBuffers.length);
+  expect(lastBuffers.length).toBeLessThanOrEqual(16);
+  channel.emit(first);
+  channel.emit(last);
+  expect(await result.done).toBe('ok');
 });
 
-it('visits shared fragments once and includes buffers from distinct regions', () => {
-  const shared = new Uint32Array(2);
-  const extra = new Float32Array(3);
-  const read = vi.fn(() => shared.subarray(1));
-  const fragment = {
-    ports: [Object.defineProperty({}, 'values', { enumerable: true, get: read })],
-  };
-  const buffers = transferList({
-    fragments: [fragment],
-    regions: [
-      { fragment, data: shared },
-      { fragment, data: extra },
-    ],
-  });
-  expect(read).toHaveBeenCalledOnce();
-  expect(buffers).toEqual([shared.buffer, extra.buffer]);
-});
+it.each(['error', 'duplicate'] as const)(
+  'falls back to main thread if worker emits %s while still encoding input',
+  async (failure) => {
+    // Give enough nodes so extractGraphColumns yields across tasks while worker is in 'encoding'.
+    const big = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: Array.from({ length: 12_000 }, (_, i) => ({ id: 'n' + i, containerId: 'root' })),
+      landmarks: [],
+      edges: [],
+    };
+    const channel = new Channel();
+    const result = open(channel.factory, { input: big });
+    // Handshake succeeds synchronously -> transport enters 'encoding' while extraction yields.
+    channel.emit();
+    if (failure === 'error') {
+      channel.dispatchEvent(new Event('error'));
+    } else {
+      // Duplicate handshake / unexpected message during 'encoding' triggers fallback.
+      channel.emit();
+    }
+    expect(await result.done).toBe('ok');
+    expect(result.events).toEqual(['worker', 'main', 'overview', 'complete']);
+    expect(channel.terminate).toHaveBeenCalledOnce();
+  },
+);
 
 it('transfers container ports and restores node and landmark ports from their ranks', async () => {
   const gate = { id: 'exit', side: 'uMin', u: 0, v: 0.1, z: 0.2 } as const;

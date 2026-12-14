@@ -46,27 +46,3 @@ export function inputTransfers(input: GraphColumns): ArrayBuffer[] {
   }
   return [...buffers];
 }
-
-/** Shared backing stores and subarray views travel exactly once. */
-export function transferList(data: unknown): ArrayBuffer[] {
-  const buffers = new Set<ArrayBuffer>();
-  const visited = new Set<object>();
-  function visit(value: unknown): void {
-    if (!value || typeof value !== 'object') {
-      return;
-    }
-    if (value instanceof ArrayBuffer) {
-      buffers.add(value);
-    } else if (ArrayBuffer.isView(value)) {
-      buffers.add(value.buffer as ArrayBuffer);
-    } else if (!visited.has(value)) {
-      // Many summary regions can reference the same fragment and all its ports.
-      visited.add(value);
-      for (const child of Array.isArray(value) ? value : Object.values(value)) {
-        visit(child);
-      }
-    }
-  }
-  visit(data);
-  return [...buffers];
-}

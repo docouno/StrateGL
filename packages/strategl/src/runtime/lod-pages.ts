@@ -44,6 +44,12 @@ export interface DetailPage {
   readonly decor: InstancePage['decor'];
 }
 
+export interface LazyDetailPrice {
+  readonly bounds: Bounds;
+  readonly volumeCount: number;
+  readonly decorCount: number;
+}
+
 export interface LazyGraphPages {
   isGroundBuilt(part: number): boolean;
   priceGround(part: number): readonly LazyGroundPrice[];
@@ -53,6 +59,7 @@ export interface LazyGraphPages {
   ensureSilhouette(part: number): void;
   ensureSummaryBlocks(part: number, mode: ViewMode): void;
   ensureSummaryPeak(part: number, mode: ViewMode): void;
+  priceDetail(part: number, mode: ViewMode, level: number): readonly LazyDetailPrice[];
   ensureDetail(part: number, mode: ViewMode, level: number): void;
 }
 
@@ -313,6 +320,23 @@ export function createLodFrame(
     let price = fields[part];
     if (needPages && lazy && !lazy.isGroundBuilt(part)) {
       lazy.ensureGround(part);
+      if (!ready()) {
+        if (price) {
+          price.visible.length = 0;
+          price.pass = -1;
+          return price;
+        }
+        return {
+          query: undefined,
+          visible: [],
+          pass: -1,
+          built: false,
+          cost: 0,
+          wide: 0,
+          perimeter: 0,
+          widePerimeter: 0,
+        };
+      }
       if (price) {
         price.built = true;
         price.pass = -1;
@@ -556,20 +580,31 @@ export function createLodFrame(
         }
       }
     } else if (level !== OPEN) {
-      lazy?.ensureDetail(part, camera.mode, level);
-      for (const page of detail[part]!) {
-        if (intersects(camera, page.bounds, margin)) {
-          count += submit(
-            camera.mode === 'plan' ? page.plan : level === FULL ? page.full : page.coarse,
-            out,
-          );
+      if (lazy && !out) {
+        for (const page of lazy.priceDetail(part, camera.mode, level)) {
+          if (intersects(camera, page.bounds, margin)) {
+            count += page.volumeCount;
+          }
+          if (level === FULL && intersects(camera, page.bounds, stroke + margin)) {
+            count += page.decorCount;
+          }
         }
-        if (level === FULL && intersects(camera, page.bounds, stroke + margin)) {
-          if (typeof page.decor === 'string') {
-            count += submit(page.decor, out);
-          } else {
-            for (const id of page.decor) {
-              count += submit(id, out);
+      } else {
+        lazy?.ensureDetail(part, camera.mode, level);
+        for (const page of detail[part]!) {
+          if (intersects(camera, page.bounds, margin)) {
+            count += submit(
+              camera.mode === 'plan' ? page.plan : level === FULL ? page.full : page.coarse,
+              out,
+            );
+          }
+          if (level === FULL && intersects(camera, page.bounds, stroke + margin)) {
+            if (typeof page.decor === 'string') {
+              count += submit(page.decor, out);
+            } else {
+              for (const id of page.decor) {
+                count += submit(id, out);
+              }
             }
           }
         }

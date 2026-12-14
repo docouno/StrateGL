@@ -2,8 +2,8 @@ import { expect, it, vi } from 'vitest';
 import type { LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import { produceGraph, type GraphDelivery } from '../src/progressive/delivery.js';
-import { validateDelivery } from '../src/progressive/validate-delivery.js';
+import type { GraphDelivery } from '../src/progressive/delivery.js';
+import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
 import { fromWire, toWire } from '../src/progressive/wire.js';
 import { createWorkerTransport, installLayoutWorker } from '../src/worker.js';
 import { extractGraphColumns } from '../src/worker/input.js';
@@ -11,6 +11,7 @@ import { inputTransfers, type Job, type Response } from '../src/worker/protocol.
 import { extractHeightSpec } from '../src/world/heights.js';
 import { Prisms } from '../src/world/prisms.js';
 import type { WorldPack } from '../src/world/types.js';
+import { heightsMetaFor, produceGraph } from './produce-graph.js';
 
 const assembly = Prisms.assemblies[0]!;
 const pack: WorldPack = {
@@ -172,8 +173,9 @@ it('rejects an extra record, out-of-range rank or mismatched summary before publ
   }
   expect(() => drain(fromWire(Object.assign({ peak: null }, wire), graph))).toThrow(/record/);
   Object.assign(wire.root.peak!, { rank: 5 });
-  expect(() => drain(fromWire(wire, graph))).toThrow(/rank/);
+  expect(() => drain(fromWire(wire, graph))).toThrow(/peak reference/);
   Object.assign(wire.root.peak!, { rank: 0 });
   const wrong = drain(fromWire(wire, graph));
-  expect(() => drain(validateDelivery(wrong, graph, {}, pack))).toThrow(/root/);
+  const meta = heightsMetaFor(graph, pack);
+  expect(() => drain(verifyWorkerDelivery(wrong, graph, {}, meta))).toThrow(/root/);
 });

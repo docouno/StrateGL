@@ -1345,6 +1345,7 @@ export function createInteractionControllerWithLifetime(
       return highlightState.targets;
     },
     sync(state) {
+      const owner = generation;
       check(isPlainObject(state), 'Expected controlled interaction state');
       const token = state.installation;
       check(
@@ -1358,6 +1359,7 @@ export function createInteractionControllerWithLifetime(
         syncedSelection === undefined ? null : readSelection(syncedSelection, selection);
       const nextHover = syncedHover === undefined ? hoveredId : syncedHover;
       validateHover(nextHover);
+      check(isCurrent(owner), 'Invalid interaction installation');
       if (installation) {
         if (nextSel) {
           for (const id of nextSel.ids) {
@@ -1390,7 +1392,7 @@ export function createInteractionControllerWithLifetime(
         hoverInput.revision++;
         if (hoverInput.pending || (changedHover && pendingHoverProposal)) {
           pendingHoverProposal = undefined;
-          recordHover?.(nextHover);
+          recordHover?.(displayedHover === nextHover ? nextHover : undefined);
         }
       }
       drain();

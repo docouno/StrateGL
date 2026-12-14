@@ -148,6 +148,7 @@ function createBackend(
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let viewNumber = 0;
   let batchingSceneChunks = false;
+  let batchedGpuOps = false;
   let epoch = 0;
   let atlas: AtlasData | null = null;
   let pendingChunkUploads = 0;
@@ -326,7 +327,9 @@ function createBackend(
     if (state === 'ready' && renderer && !context.isContextLost()) {
       try {
         apply(renderer);
-        if (chunkOperation && !batchingSceneChunks) {
+        if (batchingSceneChunks) {
+          batchedGpuOps = true;
+        } else if (chunkOperation) {
           renderer.resources.check(chunkOperation);
         }
       } catch (cause) {
@@ -379,13 +382,19 @@ function createBackend(
       return;
     }
     // WebGL retains errors until read. Check the synchronous replacement
-    // before notifying observers, without a round trip for each chunk.
+    // before notifying observers, without a round trip for each chunk,
+    // and skip gl.getError() completely when no GPU mutations occurred.
     batchingSceneChunks = true;
+    batchedGpuOps = false;
     try {
       update();
     } finally {
+      const checkNeeded = batchedGpuOps;
       batchingSceneChunks = false;
-      updateGpu((active) => active.resources.check('Replace scene chunks'));
+      batchedGpuOps = false;
+      if (checkNeeded) {
+        updateGpu((active) => active.resources.check('Replace scene chunks'));
+      }
     }
   }
 
@@ -417,7 +426,9 @@ function createBackend(
       return submittedInstances;
     },
     instanceCount(id, frame) {
-      return state === 'ready' ? renderer!.instanceCount(id, frame.palette) : 0;
+      return state === 'ready' && !context.isContextLost()
+        ? renderer!.instanceCount(id, frame.palette)
+        : 0;
     },
     resizeDrawingBuffer(widthPx, heightPx, out) {
       const width = Math.min(maxWidth, widthPx);

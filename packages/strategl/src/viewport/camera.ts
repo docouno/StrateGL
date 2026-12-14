@@ -162,6 +162,53 @@ export function validateIsometricFitBounds(bounds: Bounds): void {
   finite(fitCenter(bounds.minV, bounds.maxV, lift), 'centerV');
 }
 
+export interface ComputedFitPose {
+  readonly centerU: number;
+  readonly centerV: number;
+  readonly planZoom: number | null;
+  readonly pitchCss: number | null;
+}
+
+/** Pure pose computation matching ViewportCamera.fitBounds() and cellPitchCss(1). */
+export function fitBoundsPose(
+  mode: ViewMode,
+  width: number,
+  height: number,
+  bounds: Bounds,
+  paddingCss = 0,
+): ComputedFitPose | undefined {
+  readBounds(bounds, fitBoundsScratch);
+  const { minU, minV, minZ, maxU, maxV, maxHeightZ } = fitBoundsScratch;
+  nonnegative(paddingCss, 'paddingCss');
+  const w = width - 2 * paddingCss;
+  const h = height - 2 * paddingCss;
+  if (w <= 0 || h <= 0) {
+    return undefined;
+  }
+  const iso = mode === 'isometric';
+  const lift = iso ? fitLift(fitBoundsScratch) : 0;
+  const centerU = fitCenter(minU, maxU, lift);
+  const centerV = fitCenter(minV, maxV, lift);
+  if (minU === maxU && minV === maxV && (!iso || minZ === maxHeightZ)) {
+    return { centerU, centerV, planZoom: null, pitchCss: null };
+  }
+  const u0 = minU - centerU;
+  const u1 = maxU - centerU;
+  const v0 = minV - centerV;
+  const v1 = maxV - centerV;
+  const radiusX = iso ? Math.max(v1 - u0, u1 - v0) : Math.max(-u0, u1);
+  const radiusY = iso
+    ? Math.max(ISO_HEIGHT * maxHeightZ - (u0 / 2 + v0 / 2), u1 / 2 + v1 / 2 - ISO_HEIGHT * minZ)
+    : Math.max(-v0, v1);
+  const planZoom = clampPlan(Math.min(fitAxisScale(w, radiusX), fitAxisScale(h, radiusY)));
+  return {
+    centerU,
+    centerV,
+    planZoom,
+    pitchCss: planZoom * (iso ? Math.sqrt(1.25) : 1),
+  };
+}
+
 interface Flight {
   start: number;
   duration: number;
@@ -350,36 +397,12 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       transitionTo(target.centerU, target.centerV, toPlan(target.zoom, mode), durationMs);
     },
     fitBounds(bounds, { paddingCss = 0, durationMs = 240 } = {}) {
-      readBounds(bounds, fitBoundsScratch);
-      const { minU, minV, minZ, maxU, maxV, maxHeightZ } = fitBoundsScratch;
-      nonnegative(paddingCss, 'paddingCss');
       nonnegative(durationMs, 'durationMs');
-      const w = width - 2 * paddingCss,
-        h = height - 2 * paddingCss;
-      if (w <= 0 || h <= 0) {
+      const computed = fitBoundsPose(mode, width, height, bounds, paddingCss);
+      if (!computed) {
         return;
       }
-      const iso = mode === 'isometric';
-      const lift = iso ? fitLift(fitBoundsScratch) : 0;
-      const u = fitCenter(minU, maxU, lift);
-      const v = fitCenter(minV, maxV, lift);
-      if (minU === maxU && minV === maxV && (!iso || minZ === maxHeightZ)) {
-        transitionTo(u, v, null, durationMs);
-        return;
-      }
-
-      // The representable center can be off by half a cell at large origins.
-      // Fit the farther edge on each projected axis relative to that actual pose.
-      const u0 = minU - u,
-        u1 = maxU - u;
-      const v0 = minV - v,
-        v1 = maxV - v;
-      const radiusX = iso ? Math.max(v1 - u0, u1 - v0) : Math.max(-u0, u1);
-      const radiusY = iso
-        ? Math.max(ISO_HEIGHT * maxHeightZ - (u0 / 2 + v0 / 2), u1 / 2 + v1 / 2 - ISO_HEIGHT * minZ)
-        : Math.max(-v0, v1);
-      const scale = clampPlan(Math.min(fitAxisScale(w, radiusX), fitAxisScale(h, radiusY)));
-      transitionTo(u, v, scale, durationMs);
+      transitionTo(computed.centerU, computed.centerV, computed.planZoom, durationMs);
     },
     setReducedMotion(reduce) {
       reduced = reduce;

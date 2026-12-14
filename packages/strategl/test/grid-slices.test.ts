@@ -2,8 +2,8 @@ import { expect, it, vi } from 'vitest';
 import type { LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import { produceGraph } from '../src/progressive/delivery.js';
-import { validateDelivery } from '../src/progressive/validate-delivery.js';
+import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
+import { heightsMetaFor, produceGraph } from './produce-graph.js';
 
 // Count sparse cell lookups between pauses, independent of CPU speed and GC.
 // Other maps (placement, chunks and indices) also contribute on the same step.
@@ -40,6 +40,7 @@ it.each([
       edges: [],
       landmarks: [],
     };
+    const meta = heightsMetaFor(graph);
     const flow = produceGraph(drain(readGraph(graph)), {});
     const first = measureSteps(flow);
     const last = measureSteps(flow);
@@ -48,8 +49,8 @@ it.each([
     if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
       throw new Error('Expected both deliveries');
     }
-    const accepted = measureSteps(validateDelivery(overview, graph, {}));
-    const checked = measureSteps(validateDelivery(complete, graph, {}, undefined, overview));
+    const accepted = measureSteps(verifyWorkerDelivery(overview, graph, {}, meta));
+    const checked = measureSteps(verifyWorkerDelivery(complete, graph, {}, meta, overview));
     expect(accepted.next.done && checked.next.done).toBe(true);
     for (const result of [first, last, accepted, checked]) {
       expect(result.maximum).toBeLessThan(4096);

@@ -118,7 +118,6 @@ export interface Group extends Box {
 
 /** Child order follows the table even when a parent comes after its children. */
 function* preorder(
-  groups: Iterable<Group>,
   size: number,
   root: Group | undefined,
   budget: ReadBudget,
@@ -229,7 +228,7 @@ export function* prepareGraph(graph: GraphInput): Generator<void, PreparedGraph>
     owners[rank] = owner;
   }
   return {
-    order: yield* preorder(groups.values(), groups.size, root, budget),
+    order: yield* preorder(groups.size, root, budget),
     owners,
     containers,
     spanU,
@@ -322,5 +321,5 @@ export function* prepareGraphFromColumns(
     }
     assignOwnersBatch(groups, ownerIndices, owners, start, Math.min(n, start + 16_384));
   }
-  return { order: yield* preorder(groups, cCount, root, budget), owners, containers, spanU, spanV };
+  return { order: yield* preorder(cCount, root, budget), owners, containers, spanU, spanV };
 }

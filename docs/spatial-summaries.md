@@ -43,9 +43,9 @@ Use the integer grid produced by [layoutGraph](graph-layout.md) with a single ro
 
 When [mounting a graph](engine.md), supply `lod.maxInstances` with the graph. The first delivery covers the entire root with its final ground, support runs, cell statistics, promoted object and picking index. A zoom or pan during layout keeps that summary at the new pose. The root and its visible peak are the only interaction targets at this stage. The peak already has its final ID, owner, primary fragment and footprint. Its detail address is `null`.
 
-Both deliveries group the root field and its blocks into 64 × 64 world-unit render pages. This reduces setup work and draw calls for the full overview while keeping the same cells and exact support geometry. A page at the viewport edge can include offscreen rows, which still count toward the instance limit. Explicitly placed scenes keep their smaller pages.
+Both deliveries group progressive primary fields (root and child primaries) and root blocks into 64 × 64 world-unit render pages. This reduces setup work, draw calls, and GPU buffer allocations while keeping the same cells and exact support geometry. A page at the viewport edge can include offscreen rows, which still count toward the instance limit. Explicitly placed scenes keep their smaller pages.
 
-For progressive graphs, the engine stages only the root ground (without guides) and root summary for the active projection eagerly in sliced batches. Child ground, guides, alternate-projection summaries and terminal Coarse/Full detail pages build and upload lazily on demand as the camera or LOD selector requests them. On a successful handoff to `ready`, the peak acquires its detail address and the last displayed root becomes the starting level for a transition toward the current camera's choice. If detail is ready before the first draw, the engine can show that choice immediately. A valid initial graph snapshot also starts with the full hierarchy available.
+For progressive graphs, the engine stages the root ground (without guides) and root summary for the active projection eagerly in sliced batches, and for complete deliveries cooperatively pre-stages the visible initial summary frontier (matching the viewport frustum and opening pitch threshold) up to a fixed cap so the first `ready` frame avoids synchronous GPU upload stalls. Offscreen or deeper child ground, guides, alternate-projection summaries and terminal Coarse/Full detail pages build and upload lazily on demand as the camera or LOD selector requests them, while budget pricing evaluates candidate detail costs without allocating GPU buffers. On a successful handoff to `ready`, the peak acquires its detail address and the last displayed root becomes the starting level for a transition toward the current camera's choice. If detail is ready before the first draw, the engine can show that choice immediately. A valid initial graph snapshot also starts with the full hierarchy available.
 
 The graph owns an immutable version of its attributes and layout. Supply a new graph version through `setGraph` to change them. The in-place attribute edits below apply to explicitly placed scenes.
 
@@ -126,9 +126,9 @@ Run `make setup` and `make test-transfer`. The command builds private test entri
 
 | Payload | Data bytes | Index bytes | Total bytes | Unique buffers |
 | --- | ---: | ---: | ---: | ---: |
-| Complete snapshot and detail index | 1,744 | 1,632 | 3,376 | 18 |
+| Complete snapshot and detail index | 1,744 | 1,632 | 3,376 | 10 |
 | Overview with two peaks | 672 | 544 | 1,216 | 5 |
-| A with 12 nodes | 636 | 680 | 1,316 | 13 |
+| A with 12 nodes | 636 | 680 | 1,316 | 10 |
 | B with 24 nodes | 1,012 | 928 | 1,940 | 10 |
 
 Each total counts distinct backing `ArrayBuffer` lengths once. Strings, object records, scalar statistics and other structured-clone metadata are excluded. The full snapshot is a separate control. Its two binary64 span columns use 16 bytes per object. Run `make test package=strategl` for the grid, path, numerical and patch checks and `make test-webgl` for pixel and interaction checks.

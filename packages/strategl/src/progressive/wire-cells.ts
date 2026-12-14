@@ -64,13 +64,51 @@ export function* decodeCells({ values, runs }: CellTable): Generator<void, Summa
     if (cells.length && !(cells.length % 1024)) {
       yield;
     }
-    const spanU = values[i + 2]!,
-      spanV = values[i + 3]!,
-      occupiedArea = values[i + 9]!;
-    const count = values[i + 10]!,
-      heightSum = values[i + 11]!,
-      peakOffset = values[i + 13]!;
+    const u = values[i]!;
+    const v = values[i + 1]!;
+    const spanU = values[i + 2]!;
+    const spanV = values[i + 3]!;
+    const minU = values[i + 4]!;
+    const minV = values[i + 5]!;
+    const maxU = values[i + 6]!;
+    const maxV = values[i + 7]!;
+    const maxHeightZ = values[i + 8]!;
+    const occupiedArea = values[i + 9]!;
+    const count = values[i + 10]!;
+    const heightSum = values[i + 11]!;
+    const blockHeight = values[i + 12]!;
+    const peakOffset = values[i + 13]!;
     const end = values[i + 14]!;
+    check(
+      Number.isFinite(u) &&
+        u >= 0 &&
+        Number.isFinite(v) &&
+        v >= 0 &&
+        Number.isFinite(spanU) &&
+        spanU > 0 &&
+        Number.isFinite(spanV) &&
+        spanV > 0 &&
+        Number.isFinite(minU) &&
+        Number.isFinite(minV) &&
+        Number.isFinite(maxU) &&
+        Number.isFinite(maxV) &&
+        Number.isFinite(maxHeightZ) &&
+        minU <= maxU &&
+        minV <= maxV &&
+        maxHeightZ >= 0 &&
+        Number.isFinite(occupiedArea) &&
+        occupiedArea >= 0 &&
+        Number.isSafeInteger(count) &&
+        count >= 0 &&
+        count <= 0xffff_ffff &&
+        Number.isFinite(heightSum) &&
+        heightSum >= 0 &&
+        Number.isFinite(blockHeight) &&
+        blockHeight >= 0 &&
+        Number.isSafeInteger(peakOffset) &&
+        (peakOffset === -1 || (peakOffset >= 0 && peakOffset < count)),
+      'Invalid summary cell values',
+    );
     let view: Float64Array<ArrayBuffer>;
     if (end < 0) {
       const owner = -end - 1;
@@ -93,28 +131,53 @@ export function* decodeCells({ values, runs }: CellTable): Generator<void, Summa
           (count === 0 ? end === start : end > start && end - start <= count * RUN_STRIDE),
         'Invalid summary run range',
       );
+      let expanded = 0;
+      for (let r = start; r < end; r += RUN_STRIDE) {
+        const ru = runs[r]!;
+        const rv = runs[r + 1]!;
+        const rsu = runs[r + 2]!;
+        const rsv = runs[r + 3]!;
+        const step = runs[r + 4]!;
+        const copies = runs[r + 5]!;
+        check(
+          Number.isFinite(ru) &&
+            Number.isFinite(rv) &&
+            Number.isFinite(rsu) &&
+            rsu > 0 &&
+            Number.isFinite(rsv) &&
+            rsv > 0 &&
+            Number.isFinite(step) &&
+            step >= 0 &&
+            Number.isSafeInteger(copies) &&
+            copies >= 1 &&
+            copies <= count - expanded,
+          'Invalid summary run values',
+        );
+        expanded += copies;
+      }
+      check(expanded === count, 'Mismatched summary run count');
       view = runs.subarray(start, end);
       start = end;
     }
     cells.push({
-      u: values[i]!,
-      v: values[i + 1]!,
+      u,
+      v,
       spanU,
       spanV,
       bounds: {
-        minU: values[i + 4]!,
-        minV: values[i + 5]!,
+        minU,
+        minV,
         minZ: 0,
-        maxU: values[i + 6]!,
-        maxV: values[i + 7]!,
-        maxHeightZ: values[i + 8]!,
+        maxU,
+        maxV,
+        maxHeightZ,
       },
       occupiedArea,
       density: occupiedArea / (spanU * spanV),
       count,
       heightSum,
       meanHeight: count ? heightSum / count : 0,
-      blockHeight: values[i + 12]!,
+      blockHeight,
       blockCount: peakOffset < 0 ? count : count - 1,
       peakOffset,
       runs: view,

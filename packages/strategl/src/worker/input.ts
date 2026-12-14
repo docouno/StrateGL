@@ -1,6 +1,6 @@
-import { checkAttribute, checkAttributes } from '../layout/attributes.js';
-import { Ranks, type GraphEdges } from '../layout/edges.js';
-import { checkGridFootprint, type GraphInput } from '../layout/graph.js';
+import { checkAttribute, checkScalar } from '../layout/attributes.js';
+import { Ranks } from '../layout/edges.js';
+import { checkGridFootprint } from '../layout/graph.js';
 import type { Attributes, Edge, Landmark, LayoutGraph, Port } from '../layout/model.js';
 import {
   checkId,
@@ -11,7 +11,6 @@ import {
   readRow,
   uint32,
 } from '../layout/validation.js';
-import type { Heights } from '../progressive/heights.js';
 import { MAX_VOLUME_EXTENT } from '../render/limits.js';
 import {
   checkedGraphEnvelope,
@@ -23,6 +22,9 @@ import {
 
 const sides: readonly Port['side'][] = ['uMin', 'uMax', 'vMin', 'vMax'];
 const EXTRACT_BATCH = 4096;
+const MAX_BATCH_ATTR_KEYS = 2048;
+
+type DeferredAttrs = readonly [record: Attributes, keys: readonly string[]];
 
 export interface ContainerPortColumns {
   readonly ids: Uint32Array<ArrayBuffer>;
@@ -68,7 +70,6 @@ export interface GraphColumns {
 
 export interface ExtractedGraph {
   readonly columns: GraphColumns;
-  readonly heights: Heights;
   readonly peakHeight: number;
 }
 
@@ -141,7 +142,7 @@ function extractObjectBatch(
   checkOwn: boolean,
   singleContainerId: string | undefined,
   containerRanks: Map<string, number>,
-  entityRanks: Ranks | undefined,
+  entityRanks: Ranks,
   heightSpec: HeightSpec,
   owners: Uint32Array,
   spanU: Uint32Array,
@@ -151,7 +152,7 @@ function extractObjectBatch(
   idOffsets: Uint32Array,
   state: NodeExtractState,
   rowsWithPorts: number[],
-  wideAttributes: Attributes[],
+  deferredAttributes: DeferredAttrs[],
 ): void {
   const tableName = isNode ? 'nodes' : 'landmarks';
   const nodeRule: VariantHeightRule = heightSpec.node;
@@ -163,6 +164,7 @@ function extractObjectBatch(
   let peakRank = state.peakRank;
   let tallest = state.tallest;
   let winner = state.winner;
+  let checkedKeys = 0;
 
   for (let i = start; i < end; i++) {
     const row = rows[i];
@@ -176,11 +178,7 @@ function extractObjectBatch(
     }
     const rank = rankOffset + i;
     const id = row.id;
-    if (entityRanks !== undefined) {
-      entityRanks.add(id, rank, 'entity ID');
-    } else {
-      checkId(id, 'object.id');
-    }
+    entityRanks.add(id, rank, 'entity ID');
 
     const idLen = id.length;
     if (unitOffset + idLen > idUnits.length) {
@@ -260,9 +258,10 @@ function extractObjectBatch(
           throw new Error('Invalid attributes record');
         }
         const keys = Object.keys(attributes);
-        if (keys.length > 512) {
-          wideAttributes.push(attributes);
+        if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
+          deferredAttributes.push([attributes, keys]);
         } else {
+          checkedKeys += keys.length;
           for (let k = 0; k < keys.length; k++) {
             const key = keys[k]!;
             checkAttribute(key, attributes[key]!);
@@ -303,10 +302,12 @@ function extractEdgeBatch(
   edgeFrom: Uint32Array,
   edgeTo: Uint32Array,
   edgeWeights: Float64Array,
+  deferredMetadata: DeferredAttrs[],
 ): void {
   const hasAnyPorts = entityPorts !== undefined && entityPorts.size > 0;
   let lastSrcId: string | undefined;
   let lastSrcRank = 0;
+  let checkedKeys = 0;
   for (let i = start; i < end; i++) {
     const edge = rawEdges[i];
     if (
@@ -368,17 +369,29 @@ function extractEdgeBatch(
 
     const metadata = edge.metadata;
     if (metadata !== undefined) {
-      checkAttributes(metadata, true);
+      if (Object.prototype.toString.call(metadata) !== '[object Object]') {
+        throw new Error('Invalid metadata record');
+      }
+      const keys = Object.keys(metadata);
+      if (checkedKeys + keys.length > MAX_BATCH_ATTR_KEYS) {
+        deferredMetadata.push([metadata, keys]);
+      } else {
+        checkedKeys += keys.length;
+        for (let k = 0; k < keys.length; k++) {
+          const key = keys[k]!;
+          checkScalar(key, metadata[key]!);
+        }
+      }
     }
   }
 }
 
 /**
- * Single-pass validation and columnar extraction of a LayoutGraph (or GraphInput).
+ * Single-pass validation and columnar extraction of a LayoutGraph.
  * Runs chunked non-generator loops for TurboFan throughput while yielding cooperatively.
  */
 export function* extractGraphColumns(
-  input: LayoutGraph | GraphInput,
+  input: LayoutGraph,
   heightSpec: HeightSpec,
 ): Generator<void, ExtractedGraph> {
   if (!input || typeof input !== 'object') {
@@ -393,14 +406,13 @@ export function* extractGraphColumns(
   if (!Array.isArray(input.landmarks)) {
     throw new Error('Invalid table: landmarks');
   }
+  if (!Array.isArray(input.edges)) {
+    throw new Error('Invalid table: edges');
+  }
   const containers: LayoutGraph['containers'] = input.containers;
   const nodes: LayoutGraph['nodes'] = input.nodes;
   const landmarks: LayoutGraph['landmarks'] = input.landmarks;
-  const edges = input.edges;
-  const rawEdges = Array.isArray(edges) ? edges : undefined;
-  if (!rawEdges && (!edges || typeof edges !== 'object' || !('from' in edges))) {
-    throw new Error('Invalid table: edges');
-  }
+  const rawEdges: LayoutGraph['edges'] = input.edges;
 
   const cCount = containers.length;
   const nodeCount = nodes.length;
@@ -410,8 +422,8 @@ export function* extractGraphColumns(
 
   const checkOwn = Object.keys(Array.prototype).length > 0;
   const budget = new ReadBudget();
-  const hasEdges = rawEdges ? rawEdges.length > 0 : false;
-  const entityRanks = rawEdges ? new Ranks(new Array<string>(n + cCount)) : undefined;
+  const hasEdges = rawEdges.length > 0;
+  const entityRanks = new Ranks(new Array<string>(n + cCount));
   const entityPorts = hasEdges ? new Map<number, Map<string, Port>>() : undefined;
 
   const containerIds = new Array<string>(cCount);
@@ -436,14 +448,7 @@ export function* extractGraphColumns(
     }
     const row = readRow(containers, i, 'containers');
     const { id, ports } = row;
-    if (entityRanks) {
-      entityRanks.add(id, n + i, 'container.id');
-    } else {
-      checkId(id, 'container.id');
-      if (containerRanks.has(id)) {
-        throw new Error('Duplicate container.id: ' + id);
-      }
-    }
+    entityRanks.add(id, n + i, 'container.id');
     containerIds[i] = id;
     containerRanks.set(id, i);
     if (ports !== undefined) {
@@ -536,7 +541,7 @@ export function* extractGraphColumns(
     winner: '',
   };
   const rowsWithPorts: number[] = [];
-  const wideAttributes: Attributes[] = [];
+  const deferredAttributes: DeferredAttrs[] = [];
 
   for (let start = 0; start < nodeCount; start += EXTRACT_BATCH) {
     if (start > 0) {
@@ -561,7 +566,7 @@ export function* extractGraphColumns(
       idOffsets,
       state,
       rowsWithPorts,
-      wideAttributes,
+      deferredAttributes,
     );
   }
   for (let start = 0; start < landmarkCount; start += EXTRACT_BATCH) {
@@ -587,20 +592,17 @@ export function* extractGraphColumns(
       idOffsets,
       state,
       rowsWithPorts,
-      wideAttributes,
+      deferredAttributes,
     );
   }
-  if (wideAttributes.length > 0) {
-    for (let i = 0; i < wideAttributes.length; i++) {
-      const attrs = wideAttributes[i]!;
-      const keys = Object.keys(attrs);
-      for (let k = 0; k < keys.length; k++) {
-        if (budget.spent()) {
-          yield;
-        }
-        const key = keys[k]!;
-        checkAttribute(key, attrs[key]!);
+  for (let i = 0; i < deferredAttributes.length; i++) {
+    const [attrs, keys] = deferredAttributes[i]!;
+    for (let k = 0; k < keys.length; k++) {
+      if (budget.spent()) {
+        yield;
       }
+      const key = keys[k]!;
+      checkAttribute(key, attrs[key]!);
     }
   }
 
@@ -636,39 +638,41 @@ export function* extractGraphColumns(
       ? state.idUnits.slice(0, state.unitOffset)
       : state.idUnits;
 
-  let edgeFrom: Uint32Array<ArrayBuffer>;
-  let edgeTo: Uint32Array<ArrayBuffer>;
-  let edgeWeights: Float64Array<ArrayBuffer>;
-  if (rawEdges) {
-    const edgeCount = rawEdges.length;
-    edgeFrom = new Uint32Array(edgeCount);
-    edgeTo = new Uint32Array(edgeCount);
-    edgeWeights = new Float64Array(edgeCount);
-    if (edgeCount > 0) {
-      const seenEdges = new Ranks(new Array<string>(edgeCount));
-      for (let start = 0; start < edgeCount; start += EXTRACT_BATCH) {
-        if (start > 0) {
+  const edgeCount = rawEdges.length;
+  const edgeFrom = new Uint32Array(edgeCount);
+  const edgeTo = new Uint32Array(edgeCount);
+  const edgeWeights = new Float64Array(edgeCount);
+  if (edgeCount > 0) {
+    const seenEdges = new Ranks(new Array<string>(edgeCount));
+    const deferredMetadata: DeferredAttrs[] = [];
+    for (let start = 0; start < edgeCount; start += EXTRACT_BATCH) {
+      if (start > 0) {
+        yield;
+      }
+      extractEdgeBatch(
+        rawEdges,
+        start,
+        Math.min(edgeCount, start + EXTRACT_BATCH),
+        checkOwn,
+        entityRanks,
+        entityPorts,
+        seenEdges,
+        edgeFrom,
+        edgeTo,
+        edgeWeights,
+        deferredMetadata,
+      );
+    }
+    for (let i = 0; i < deferredMetadata.length; i++) {
+      const [meta, keys] = deferredMetadata[i]!;
+      for (let k = 0; k < keys.length; k++) {
+        if (budget.spent()) {
           yield;
         }
-        extractEdgeBatch(
-          rawEdges,
-          start,
-          Math.min(edgeCount, start + EXTRACT_BATCH),
-          checkOwn,
-          entityRanks!,
-          entityPorts,
-          seenEdges,
-          edgeFrom,
-          edgeTo,
-          edgeWeights,
-        );
+        const key = keys[k]!;
+        checkScalar(key, meta[key]!);
       }
     }
-  } else {
-    const encoded = edges as GraphEdges;
-    edgeFrom = encoded.from;
-    edgeTo = encoded.to;
-    edgeWeights = encoded.weights;
   }
 
   const raisedPorts: RaisedPortColumns | undefined = raisedRanksList.length
@@ -700,7 +704,6 @@ export function* extractGraphColumns(
 
   return {
     columns,
-    heights: { values: heights, peakRank: state.peakRank, maximum: state.maximum },
     peakHeight: state.peakRank < 0 ? 0 : heights[state.peakRank]!,
   };
 }

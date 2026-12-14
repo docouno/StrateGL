@@ -4,7 +4,6 @@ import type { LayoutGraph, LayoutOptions } from './layout/model.js';
 import type { ValidatedTargetData } from './layout/validate-snapshot.js';
 import { listenForAbort, stopWork } from './progressive/abort.js';
 import { attachSource } from './progressive/delivery.js';
-import { resolveHeightSpec } from './progressive/heights.js';
 import {
   produceGraphFromColumns,
   type CompleteDelivery,
@@ -15,7 +14,6 @@ import {
   copyVersion,
   sameVersion,
   type AbortSignalLike,
-  type GraphSource,
   type GraphVersion,
   type WorkerLike,
   type WorkerMessageEvent,
@@ -29,7 +27,7 @@ import {
 import { fromWire, type WireDelivery } from './progressive/wire.js';
 import { extractGraphColumns, type GraphColumns } from './worker/input.js';
 import { inputTransfers, PROTOCOL, type Job, type Response } from './worker/protocol.js';
-import type { HeightSpec } from './world/heights.js';
+import { extractHeightSpec, type HeightSpec } from './world/heights.js';
 import { Prisms } from './world/prisms.js';
 import type { WorldPack } from './world/types.js';
 
@@ -38,7 +36,7 @@ export interface WorkerRun {
   readonly version: GraphVersion;
   readonly layout?: LayoutOptions;
   readonly worldPack?: WorldPack;
-  readonly signal?: GraphSource['signal'];
+  readonly signal?: AbortSignalLike;
   onStart(execution: 'worker' | 'main', reason?: string): void;
   onOverview(delivery: OverviewDelivery): void;
   onComplete(delivery: CompleteDelivery): void;
@@ -111,9 +109,7 @@ function bindWorker(candidate: WorkerLike, signal: AbortSignal) {
 }
 
 /** Each run owns its dedicated worker, timeout, cancellation and pending tasks. */
-export function createWorkerTransport(
-  workerFactory?: GraphSource['workerFactory'],
-): WorkerTransport {
+export function createWorkerTransport(workerFactory?: () => WorkerLike): WorkerTransport {
   let started = false;
   const controller = new AbortController();
   function dispose(): void {
@@ -126,12 +122,29 @@ export function createWorkerTransport(
       started = true;
       const factory = workerFactory;
       workerFactory = undefined;
+      let cancellation: AbortSignalLike | undefined;
+      let heightSpec: HeightSpec;
+      try {
+        cancellation = request.signal
+          ? listenForAbort(request.signal, dispose, controller.signal)?.signal
+          : undefined;
+        if (controller.signal.aborted) {
+          return;
+        }
+        heightSpec = extractHeightSpec(request.worldPack ?? Prisms);
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          const reason = errorMessage(error, 'Graph layout failed');
+          stopWork(controller);
+          request.onError(reason);
+        }
+        return;
+      }
       runTransport(request, {
         workerFactory: factory,
         controller,
-        requestSignal: request.signal,
-        onDispose: dispose,
-        worldPack: request.worldPack ?? Prisms,
+        ...(cancellation ? { cancellation } : {}),
+        heightSpec,
         onComplete: (result) => request.onComplete(result),
       });
     },
@@ -142,11 +155,8 @@ export function createWorkerTransport(
 export interface TransportOwner {
   readonly controller: AbortController;
   readonly cancellation?: AbortSignalLike;
-  readonly requestSignal?: GraphSource['signal'];
-  readonly onDispose?: () => void;
-  readonly workerFactory: GraphSource['workerFactory'];
-  readonly worldPack?: WorldPack;
-  readonly heightSpec?: HeightSpec;
+  readonly workerFactory: (() => WorkerLike) | undefined;
+  readonly heightSpec: HeightSpec;
   readonly onComplete: (result: CompleteDelivery, targets: ValidatedTargetData) => void;
 }
 
@@ -155,10 +165,8 @@ export function runTransport(
   request: Omit<WorkerRun, 'worldPack' | 'onComplete' | 'signal'>,
   owner: TransportOwner,
 ): void {
-  const { controller } = owner;
+  const { controller, cancellation, heightSpec } = owner;
   const { signal } = controller;
-  let cancellation: AbortSignalLike | undefined;
-  let heightSpec: HeightSpec;
   let targets: ValidatedTargetData | undefined;
   let rawInput: LayoutGraph;
   let layout: LayoutOptions;
@@ -434,17 +442,9 @@ export function runTransport(
   }
   signal.addEventListener('abort', closeWorker, { once: true });
   try {
-    cancellation =
-      owner.cancellation ??
-      (owner.requestSignal && owner.onDispose
-        ? listenForAbort(owner.requestSignal, owner.onDispose, signal)?.signal
-        : undefined);
-    if (signal.aborted) {
-      return;
-    }
     version = copyVersion(request.version);
     layout = captureLayout(request.layout);
-    heightSpec = owner.heightSpec ?? resolveHeightSpec(owner.worldPack ?? Prisms);
+    rawInput = request.input;
   } catch (error) {
     fail(error);
     return;
@@ -475,20 +475,14 @@ export function runTransport(
   if (signal.aborted) {
     return;
   }
-  try {
-    rawInput = request.input;
-  } catch (error) {
-    fail(error);
-    return;
-  }
   runSteps(
     extractGraphColumns(rawInput, heightSpec),
     (extracted) => {
       heightsMeta = {
         count: extracted.columns.nodeCount + extracted.columns.landmarkCount,
-        peakRank: extracted.heights.peakRank,
+        peakRank: extracted.columns.peakRank,
         peakHeight: extracted.peakHeight,
-        maximum: extracted.heights.maximum,
+        maximum: extracted.columns.maximum,
       };
       if (!worker) {
         local(extracted.columns);

@@ -15,14 +15,14 @@ import { SUMMARY } from '../src/layout/detail.js';
 import { encodeEdges } from '../src/layout/edges.js';
 import type { LayoutGraph } from '../src/layout/model.js';
 import { drain } from '../src/layout/steps.js';
-import { produceGraph } from '../src/progressive/delivery.js';
 import type { GraphInstallation } from '../src/progressive/source.js';
+import { prepareGraphScene } from '../src/runtime/graph-scene.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createRegionView } from '../src/runtime/region-view.js';
-import { prepareGraphScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
+import { produceGraph } from './produce-graph.js';
 import { summaryGraph } from './summary-fixture.js';
 
 function token(): GraphInstallation {
@@ -71,7 +71,7 @@ function fixture(
       delivery.phase === 'overview'
         ? buildOverviewTargets(delivery)
         : buildTargetIndex(delivery.snapshot);
-    const overview = binding.overview!;
+    const overview = binding.overview;
     const peak = overview.model.regions[0]!.peak!;
     const levels = new Uint8Array(overview.model.regions.length);
     levels[0] = SUMMARY;
@@ -383,4 +383,93 @@ it('clears a pending return, accessibility and queued events synchronously durin
   });
   controller.select('R');
   expect(onSelectionChange).not.toHaveBeenCalled();
+});
+
+it('exposes controller.installation and includes installation on selection and hover events', () => {
+  const selectionEvents: { installation: GraphInstallation | undefined; ids: readonly string[] }[] =
+    [];
+  const hoverEvents: { installation: GraphInstallation | undefined; id: string | null }[] = [];
+  const { controller, presentation, installation, stage } = fixture({
+    onSelectionChange(event) {
+      selectionEvents.push({ installation: event.installation, ids: event.next });
+    },
+    onHoverChange(event) {
+      hoverEvents.push({ installation: event.installation, id: event.next?.id ?? null });
+    },
+  });
+  expect(controller.installation).toBe(installation);
+  stage().draw();
+  controller.select('R');
+  controller.setHover('tower');
+  expect(selectionEvents).toEqual([{ installation, ids: ['R'] }]);
+  expect(hoverEvents).toEqual([{ installation, id: 'tower' }]);
+  presentation.clear(null);
+  expect(controller.installation).toBeNull();
+});
+
+it('rejects re-entrant sync() when reading state clears or replaces the installation', () => {
+  // Case 1: reading selection calls clear(null) while state carries an unknown ['ghost'] target.
+  const first = fixture({ selection: [] });
+  first.stage().draw();
+  const stateClearNull = {
+    installation: first.installation,
+    get selection() {
+      first.presentation.clear(null);
+      return ['ghost'];
+    },
+  };
+  expect(() => first.controller.sync(stateClearNull)).toThrow(/Invalid interaction installation/);
+  expect(first.controller.selection).toEqual([]);
+
+  // Case 2: reading selection replaces with a new installation token while passing [].
+  const second = fixture({ selection: [] });
+  second.stage().draw();
+  const replacement = token();
+  const stateReplace = {
+    installation: second.installation,
+    get selection() {
+      second.presentation.clear(replacement);
+      return [];
+    },
+  };
+  expect(() => second.controller.sync(stateReplace)).toThrow(/Invalid interaction installation/);
+  expect(second.controller.installation).toBe(replacement);
+});
+
+it('passes undefined to recordHover when sync() adopts a hidden controlled hover target', () => {
+  const recordHover = vi.fn();
+  const graph = summaryGraph();
+  const flow = produceGraph({ ...graph, edges: drain(encodeEdges(graph)) }, {});
+  let completeDelivery;
+  for (const step of flow) {
+    if (step?.phase === 'complete') {
+      completeDelivery = step;
+    }
+  }
+  if (!completeDelivery) {
+    throw new Error('Expected complete delivery');
+  }
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    {
+      snapshot: completeDelivery.snapshot,
+      interaction: { hover: null },
+    },
+    () => true,
+    undefined,
+    recordHover,
+  );
+  // Hide 'n1' under an LOD view where only 'R' is visible.
+  presentation.prepare({
+    slots: [0],
+    unsupported: false,
+    visible: (id) => id === 'R',
+    parent: () => -1,
+  });
+  presentation.commit();
+  // Trigger a pending hover proposal so sync() hits the recordHover branch.
+  controller.setHover('R');
+  recordHover.mockClear();
+  controller.sync({ hover: 'n1' });
+  expect(controller.hoveredId).toBe('n1');
+  expect(recordHover).toHaveBeenCalledWith(undefined);
 });

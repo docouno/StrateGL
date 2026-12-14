@@ -46,7 +46,7 @@ export function checkAttribute(key: string, value: Scalar): void {
   checkScalar(key, value);
 }
 
-function checkScalar(key: string, value: Scalar): void {
+export function checkScalar(key: string, value: Scalar): void {
   if (typeof value !== 'string' && typeof value !== 'boolean' && !Number.isFinite(value)) {
     throw new Error(`Invalid scalar for ${key}`);
   }

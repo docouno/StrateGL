@@ -1,20 +1,10 @@
 import { expect, it } from 'vitest';
 import type { LayoutGraph } from '../src/layout.js';
-import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import { produceGraph } from '../src/progressive/delivery.js';
-import { validateDelivery } from '../src/progressive/validate-delivery.js';
-import { fromWire, toWire } from '../src/progressive/wire.js';
+import { extractGraphColumns } from '../src/worker/input.js';
+import { extractHeightSpec } from '../src/world/heights.js';
+import { Prisms } from '../src/world/prisms.js';
 
-function deliveries(graph: LayoutGraph) {
-  const [overview, complete] = [...produceGraph(drain(readGraph(graph)), {})].filter(Boolean);
-  if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
-    throw new Error('Expected both deliveries');
-  }
-  return { overview, complete };
-}
-
-// Count source reads so the independent snapshot validation cannot mask a long comparison.
 function measure(steps: Generator<void, unknown>, reads: () => number) {
   const start = reads();
   let maximum = 0;
@@ -29,31 +19,34 @@ function measure(steps: Generator<void, unknown>, reads: () => number) {
 }
 
 it.each([
-  { table: 'peak', rows: 1, width: 8192 },
   { table: 'nodes', rows: 64, width: 128 },
   { table: 'edges', rows: 64, width: 128 },
-])('pauses within and across records while comparing $table', ({ table, rows, width }) => {
-  const fields: Record<string, number> = {};
-  let reads = 0;
-  for (let i = 0; i < width; i++) {
-    Object.defineProperty(fields, 'field' + i, {
-      enumerable: true,
-      get() {
-        reads++;
-        return i;
-      },
-    });
-  }
-  const graph: LayoutGraph = {
-    containers: [{ id: 'root', parentId: null }],
-    nodes: Array.from({ length: rows }, (_, i) => ({
-      id: 'n' + i,
-      containerId: 'root',
-      attributes: table === 'edges' ? {} : fields,
-    })),
-    landmarks: [],
-    edges:
-      table === 'edges'
+  { table: 'wide-node', rows: 1, width: 8192 },
+  { table: 'wide-edge', rows: 1, width: 8192 },
+])(
+  'pauses within and across records while validating $table attributes/metadata',
+  ({ table, rows, width }) => {
+    const isEdge = table === 'edges' || table === 'wide-edge';
+    const fields: Record<string, number> = {};
+    let reads = 0;
+    for (let i = 0; i < width; i++) {
+      Object.defineProperty(fields, 'field' + i, {
+        enumerable: true,
+        get() {
+          reads++;
+          return i;
+        },
+      });
+    }
+    const graph: LayoutGraph = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: Array.from({ length: rows }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'root',
+        attributes: isEdge ? {} : fields,
+      })),
+      landmarks: [],
+      edges: isEdge
         ? Array.from({ length: rows }, (_, i) => ({
             id: 'e' + i,
             source: { entityId: 'root' },
@@ -62,31 +55,36 @@ it.each([
             metadata: fields,
           }))
         : [],
-  };
-  const { overview, complete } = deliveries(graph);
-  const delivery = table === 'peak' ? overview : complete;
-  const result = measure(validateDelivery(delivery, graph, {}), () => reads);
-  expect(result.total).toBe(rows * width);
-  expect(result.maximum).toBeLessThanOrEqual(2048);
+    };
+    const spec = extractHeightSpec(Prisms);
+    const result = measure(extractGraphColumns(graph, spec), () => reads);
+    expect(result.total).toBe(rows * width);
+    // Batched inline check + ReadBudget deferred loop bounds reads per generator step.
+    expect(result.maximum).toBeLessThanOrEqual(4096);
 
-  if (table !== 'peak') {
-    // Wire detail reuses the captured fields. Only the snapshot's scalar checks remain.
-    const shared = drain(fromWire(toWire(complete), graph));
-    const reused = measure(validateDelivery(shared, graph, {}), () => reads);
-    expect(reused.total).toBe(table === 'edges' ? 0 : rows * width);
-  }
+    const badGraph: LayoutGraph = {
+      ...graph,
+      ...(isEdge
+        ? {
+            edges: [
+              {
+                id: 'e-bad',
+                source: { entityId: 'root' },
+                target: { entityId: 'n0' },
+                directed: true,
+                metadata: { bad: Number.NaN },
+              },
+            ],
+          }
+        : {
+            nodes: [{ id: 'n0', containerId: 'root', attributes: { bad: Number.NaN } }],
+          }),
+    };
+    expect(() => drain(extractGraphColumns(badGraph, spec))).toThrow(/Invalid scalar/);
+  },
+);
 
-  const tail =
-    table === 'peak'
-      ? overview.peak!.attributes
-      : table === 'edges'
-        ? complete.snapshot.edges.at(-1)!.metadata!
-        : complete.snapshot.nodes.at(-1)!.attributes;
-  Object.assign(tail, { ['field' + (width - 1)]: -1 });
-  expect(() => drain(validateDelivery(delivery, graph, {}))).toThrow(/Invalid graph (object|edge)/);
-});
-
-it('pauses inside port lists on both the root fragment and the promoted object', () => {
+it('pauses inside port lists on containers and objects during extraction', () => {
   let reads = 0;
   const ports = Array.from({ length: 4096 }, (_, i) => ({
     get id() {
@@ -104,10 +102,7 @@ it('pauses inside port lists on both the root fragment and the promoted object',
     landmarks: [],
     edges: [],
   };
-  const { overview, complete } = deliveries(graph);
-  for (const delivery of [overview, complete]) {
-    const result = measure(validateDelivery(delivery, graph, {}), () => reads);
-    expect(result.total).toBeGreaterThanOrEqual(ports.length * 2);
-    expect(result.maximum).toBeLessThanOrEqual(2048);
-  }
+  const result = measure(extractGraphColumns(graph, extractHeightSpec(Prisms)), () => reads);
+  expect(result.total).toBeGreaterThanOrEqual(ports.length * 2);
+  expect(result.maximum).toBeLessThanOrEqual(2048);
 });

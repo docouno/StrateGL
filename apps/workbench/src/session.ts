@@ -141,6 +141,9 @@ export function openSession(
       }
       if (prepared && (changed || restoreScene || action === 'reopen')) {
         if ('graph' in prepared) {
+          graphStage = null;
+          onGraph(null);
+          hud.clearFrame();
           engine.setGraph(prepared.graph, prepared.options);
         } else {
           graphStage = null;

@@ -10,6 +10,7 @@ export function Controls({
   status,
   runButton,
   backend,
+  isGraph,
   graph,
   onRevoke,
   onReopen,
@@ -18,6 +19,7 @@ export function Controls({
   onChange: (patch: Partial<Settings>) => void;
   runButton: Ref<HTMLButtonElement>;
   backend: RenderBackendState;
+  isGraph?: boolean;
   graph: GraphState | null;
   onRevoke: () => void;
   onReopen: () => void;
@@ -27,8 +29,9 @@ export function Controls({
 }) {
   const color = settings.mono ? 'Monochrome' : settings.night ? 'Dark' : 'Light';
   const failed = backend === 'failed';
-  const canRun = backend === 'ready' && (!graph || graph.stage === 'ready');
-  const preparing = graph?.stage === 'loading' || graph?.stage === 'overview';
+  const preparing =
+    (isGraph && !graph) || graph?.stage === 'loading' || graph?.stage === 'overview';
+  const canRun = backend === 'ready' && !preparing && (!graph || graph.stage === 'ready');
   return (
     <div className="controls">
       <section>
@@ -51,9 +54,9 @@ export function Controls({
           <dt>World pack</dt>
           <dd>Prisms</dd>
         </dl>
-        {graph && (
+        {(graph || isGraph) && (
           <div className="choices graph-actions">
-            <button disabled={failed || graph.stage === 'revoked'} onClick={onRevoke}>
+            <button disabled={failed || graph?.stage === 'revoked'} onClick={onRevoke}>
               Revoke access
             </button>
             <button disabled={backend !== 'ready'} onClick={onReopen}>

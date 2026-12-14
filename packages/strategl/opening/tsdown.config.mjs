@@ -43,13 +43,6 @@ export default defineConfig({
             'globalThis.opening.submit(submission.chunks); $&',
           );
         }
-        if (id.endsWith('/layout/layout-graph.ts')) {
-          return inject(
-            code,
-            /export function\* finishLayout\([^{]*\{/,
-            '$& globalThis.opening?.finish();',
-          );
-        }
         if (id.endsWith('/layout/pack.ts')) {
           return inject(
             code,

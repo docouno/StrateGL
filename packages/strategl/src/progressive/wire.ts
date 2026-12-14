@@ -5,15 +5,18 @@ import {
   isTypedArrayWithLength,
   typedArrayBuffer,
 } from '../guards.js';
-import { copyAttributeSteps } from '../layout/attributes.js';
-import { pathSpanColumns } from '../layout/columns.js';
-import type { Container, LayoutGraph, Node, Port } from '../layout/model.js';
-import type {
-  PackedFragment,
-  PackedLandmark,
-  PackedNode,
-  SceneSnapshot,
-} from '../layout/snapshot.js';
+import {
+  groundColumnPool,
+  objectColumnPool,
+  pathSpanColumns,
+  readGeometryColumns,
+  readObjectColumns,
+  sectionColumnPool,
+  type GroundColumns,
+  type ObjectColumns,
+} from '../layout/columns.js';
+import type { LayoutGraph } from '../layout/model.js';
+import type { Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type {
   SummaryCell,
   SummaryHierarchy,
@@ -21,7 +24,13 @@ import type {
   SummaryRegion,
 } from '../layout/summary.js';
 import { ReadBudget, readPortSteps, readRow, tableSize } from '../layout/validation.js';
-import type { GraphObjects } from './heights.js';
+import {
+  copyPeakRecord,
+  EMPTY_PORTS,
+  hydratePeak,
+  hydrateSourceTables,
+  isRank,
+} from './delivery.js';
 import type {
   ColumnarDelivery,
   CompleteDelivery,
@@ -37,23 +46,44 @@ interface WireRegion extends Omit<SummaryRegion, 'id' | 'fragment' | 'peak' | 'c
   readonly peak: WirePeak | null;
 }
 
+/**
+ * Columnar representation of progressive snapshot chunks.
+ * Avoids cloning tens of thousands of per-chunk JS objects and subarray wrappers across postMessage.
+ */
+export interface WireChunks {
+  readonly count: number;
+  readonly cellUV: Float64Array<ArrayBuffer>;
+  readonly bounds: Float64Array<ArrayBuffer>;
+  readonly origins: Float64Array<ArrayBuffer>;
+  readonly nodeEnds: Uint32Array<ArrayBuffer>;
+  readonly landmarkEnds: Uint32Array<ArrayBuffer>;
+  readonly groundEnds: Uint32Array<ArrayBuffer>;
+  readonly nodes: ObjectColumns;
+  readonly landmarks: ObjectColumns;
+  readonly ground: GroundColumns;
+}
+
 export interface WireOverview extends Omit<OverviewDelivery, 'root' | 'peak'> {
   readonly root: WireRegion & { fragment: WireFragment; cells: CellTable };
 }
 
 export interface WireComplete extends Omit<CompleteDelivery, 'snapshot' | 'model'> {
-  readonly snapshot: Omit<SceneSnapshot, keyof LayoutGraph | 'edgeSpans' | 'fragments'> & {
-    fragments: { owners: Uint32Array<ArrayBuffer>; rows: WireFragment[] };
+  readonly snapshot: Omit<
+    SceneSnapshot,
+    keyof LayoutGraph | 'edgeSpans' | 'fragments' | 'chunks' | 'corridorIds' | 'corridorSpans'
+  > & {
+    readonly fragments: {
+      readonly owners: Uint32Array<ArrayBuffer>;
+      readonly rows: WireFragment[];
+    };
+    readonly chunks: WireChunks;
   };
   readonly model: Omit<SummaryHierarchy, 'regions'> & {
-    regions: (WireRegion & { cells: readonly number[] })[];
-    cells: CellTable;
+    readonly regions: (WireRegion & { readonly cells: readonly number[] })[];
+    readonly cells: CellTable;
   };
 }
 export type WireDelivery = WireOverview | WireComplete;
-
-const EMPTY_PORTS: readonly Port[] = Object.freeze([]);
-const EMPTY_ATTRS: Readonly<Record<string, never>> = Object.freeze({});
 
 /** Ancestors can share a peak, individual cells or an entire grid. */
 function shared<T extends object, U>(convert: (source: T) => U) {
@@ -82,6 +112,342 @@ function encodeRegion({ id, fragment, ...region }: SummaryRegion) {
   return region;
 }
 
+function encodeObjectPool(
+  chunks: readonly Chunk[],
+  kind: 'nodes' | 'landmarks',
+  ends: Uint32Array,
+  total: number,
+): ObjectColumns {
+  if (total === 0) {
+    return objectColumnPool(0).full;
+  }
+  let buf: ArrayBuffer | undefined;
+  let pooled = true;
+  let prev = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const end = ends[i]!;
+    if (end > prev) {
+      const cols = chunks[i]![kind];
+      if (buf === undefined) {
+        buf = cols.spanU.buffer;
+        if (buf.byteLength !== total * 40) {
+          pooled = false;
+          break;
+        }
+      }
+      if (
+        cols.spanU.buffer !== buf ||
+        cols.spanV.buffer !== buf ||
+        cols.entityIndex.buffer !== buf ||
+        cols.fragmentIndex.buffer !== buf ||
+        cols.u.buffer !== buf ||
+        cols.v.buffer !== buf ||
+        cols.baseZ.buffer !== buf ||
+        cols.heightEnvelope.buffer !== buf ||
+        cols.spanU.byteOffset !== prev * 8 ||
+        cols.spanV.byteOffset !== (total + prev) * 8 ||
+        cols.entityIndex.byteOffset !== total * 16 + prev * 4 ||
+        cols.fragmentIndex.byteOffset !== total * 20 + prev * 4 ||
+        cols.u.byteOffset !== total * 24 + prev * 4 ||
+        cols.v.byteOffset !== total * 28 + prev * 4 ||
+        cols.baseZ.byteOffset !== total * 32 + prev * 4 ||
+        cols.heightEnvelope.byteOffset !== total * 36 + prev * 4
+      ) {
+        pooled = false;
+        break;
+      }
+      prev = end;
+    }
+  }
+  if (pooled && buf !== undefined) {
+    return {
+      spanU: new Float64Array(buf, 0, total),
+      spanV: new Float64Array(buf, total * 8, total),
+      entityIndex: new Uint32Array(buf, total * 16, total),
+      fragmentIndex: new Uint32Array(buf, total * 20, total),
+      u: new Float32Array(buf, total * 24, total),
+      v: new Float32Array(buf, total * 28, total),
+      baseZ: new Float32Array(buf, total * 32, total),
+      heightEnvelope: new Float32Array(buf, total * 36, total),
+    };
+  }
+  const pool = objectColumnPool(total).full;
+  prev = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const end = ends[i]!;
+    if (end > prev) {
+      const cols = chunks[i]![kind];
+      pool.spanU.set(cols.spanU, prev);
+      pool.spanV.set(cols.spanV, prev);
+      pool.entityIndex.set(cols.entityIndex, prev);
+      pool.fragmentIndex.set(cols.fragmentIndex, prev);
+      pool.u.set(cols.u, prev);
+      pool.v.set(cols.v, prev);
+      pool.baseZ.set(cols.baseZ, prev);
+      pool.heightEnvelope.set(cols.heightEnvelope, prev);
+      prev = end;
+    }
+  }
+  return pool;
+}
+
+function encodeGroundPool(
+  chunks: readonly Chunk[],
+  ends: Uint32Array,
+  total: number,
+): GroundColumns {
+  if (total === 0) {
+    return groundColumnPool(0).full;
+  }
+  let buf: ArrayBuffer | undefined;
+  let pooled = true;
+  let prev = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const end = ends[i]!;
+    if (end > prev) {
+      const cols = chunks[i]!.ground;
+      if (buf === undefined) {
+        buf = cols.fragmentIndex.buffer;
+        if (buf.byteLength !== total * 20) {
+          pooled = false;
+          break;
+        }
+      }
+      if (
+        cols.fragmentIndex.buffer !== buf ||
+        cols.minU.buffer !== buf ||
+        cols.minV.buffer !== buf ||
+        cols.maxU.buffer !== buf ||
+        cols.maxV.buffer !== buf ||
+        cols.fragmentIndex.byteOffset !== prev * 4 ||
+        cols.minU.byteOffset !== total * 4 + prev * 4 ||
+        cols.minV.byteOffset !== total * 8 + prev * 4 ||
+        cols.maxU.byteOffset !== total * 12 + prev * 4 ||
+        cols.maxV.byteOffset !== total * 16 + prev * 4
+      ) {
+        pooled = false;
+        break;
+      }
+      prev = end;
+    }
+  }
+  if (pooled && buf !== undefined) {
+    return {
+      fragmentIndex: new Uint32Array(buf, 0, total),
+      minU: new Float32Array(buf, total * 4, total),
+      minV: new Float32Array(buf, total * 8, total),
+      maxU: new Float32Array(buf, total * 12, total),
+      maxV: new Float32Array(buf, total * 16, total),
+    };
+  }
+  const pool = groundColumnPool(total).full;
+  prev = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const end = ends[i]!;
+    if (end > prev) {
+      const cols = chunks[i]!.ground;
+      pool.fragmentIndex.set(cols.fragmentIndex, prev);
+      pool.minU.set(cols.minU, prev);
+      pool.minV.set(cols.minV, prev);
+      pool.maxU.set(cols.maxU, prev);
+      pool.maxV.set(cols.maxV, prev);
+      prev = end;
+    }
+  }
+  return pool;
+}
+
+function encodeWireChunks(chunks: readonly Chunk[]): WireChunks {
+  const count = chunks.length;
+  const metaBuf = new ArrayBuffer(count * 76);
+  const cellUV = new Float64Array(metaBuf, 0, count * 2);
+  const bounds = new Float64Array(metaBuf, count * 16, count * 6);
+  const nodeEnds = new Uint32Array(metaBuf, count * 64, count);
+  const landmarkEnds = new Uint32Array(metaBuf, count * 68, count);
+  const groundEnds = new Uint32Array(metaBuf, count * 72, count);
+
+  let totalNodes = 0;
+  let totalLandmarks = 0;
+  let totalGround = 0;
+  const originBuf = count > 0 ? chunks[0]!.origin.buffer : undefined;
+  let pooledOrigins = originBuf !== undefined && originBuf.byteLength === count * 24;
+
+  for (let i = 0; i < count; i++) {
+    const c = chunks[i]!;
+    check(
+      c.geometryRevision === 0 &&
+        c.attributeRevision === 0 &&
+        c.corridors.pathIndex.length === 0 &&
+        c.edges.pathIndex.length === 0,
+      'Invalid progressive chunk',
+    );
+    cellUV[2 * i] = c.cellU;
+    cellUV[2 * i + 1] = c.cellV;
+    const b = c.bounds;
+    const bo = 6 * i;
+    bounds[bo] = b.minU;
+    bounds[bo + 1] = b.minV;
+    bounds[bo + 2] = b.minZ;
+    bounds[bo + 3] = b.maxU;
+    bounds[bo + 4] = b.maxV;
+    bounds[bo + 5] = b.maxHeightZ;
+    if (pooledOrigins && (c.origin.buffer !== originBuf || c.origin.byteOffset !== i * 24)) {
+      pooledOrigins = false;
+    }
+    totalNodes += c.nodes.entityIndex.length;
+    totalLandmarks += c.landmarks.entityIndex.length;
+    totalGround += c.ground.fragmentIndex.length;
+    nodeEnds[i] = totalNodes;
+    landmarkEnds[i] = totalLandmarks;
+    groundEnds[i] = totalGround;
+  }
+
+  let origins: Float64Array<ArrayBuffer>;
+  if (pooledOrigins && originBuf !== undefined) {
+    origins = new Float64Array(originBuf, 0, count * 3);
+  } else {
+    origins = new Float64Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      origins.set(chunks[i]!.origin, 3 * i);
+    }
+  }
+
+  return {
+    count,
+    cellUV,
+    bounds,
+    origins,
+    nodeEnds,
+    landmarkEnds,
+    groundEnds,
+    nodes: encodeObjectPool(chunks, 'nodes', nodeEnds, totalNodes),
+    landmarks: encodeObjectPool(chunks, 'landmarks', landmarkEnds, totalLandmarks),
+    ground: encodeGroundPool(chunks, groundEnds, totalGround),
+  };
+}
+
+function sliceObjects(cols: ObjectColumns, start: number, end: number): ObjectColumns {
+  return {
+    spanU: cols.spanU.subarray(start, end),
+    spanV: cols.spanV.subarray(start, end),
+    entityIndex: cols.entityIndex.subarray(start, end),
+    fragmentIndex: cols.fragmentIndex.subarray(start, end),
+    u: cols.u.subarray(start, end),
+    v: cols.v.subarray(start, end),
+    baseZ: cols.baseZ.subarray(start, end),
+    heightEnvelope: cols.heightEnvelope.subarray(start, end),
+  };
+}
+
+function sliceGround(cols: GroundColumns, start: number, end: number): GroundColumns {
+  return {
+    fragmentIndex: cols.fragmentIndex.subarray(start, end),
+    minU: cols.minU.subarray(start, end),
+    minV: cols.minV.subarray(start, end),
+    maxU: cols.maxU.subarray(start, end),
+    maxV: cols.maxV.subarray(start, end),
+  };
+}
+
+function* decodeWireChunks(wire: WireChunks): Generator<void, Chunk[]> {
+  check(isPlainObject(wire), 'Invalid chunk table');
+  const {
+    count,
+    cellUV,
+    bounds,
+    origins,
+    nodeEnds,
+    landmarkEnds,
+    groundEnds,
+    nodes,
+    landmarks,
+    ground,
+  } = wire;
+  check(
+    Number.isSafeInteger(count) &&
+      count >= 0 &&
+      count <= 0xffff_ffff &&
+      isTypedArrayWithLength(cellUV, 'Float64Array', count * 2) &&
+      isAttachedArrayBuffer(typedArrayBuffer(cellUV)) &&
+      isTypedArrayWithLength(bounds, 'Float64Array', count * 6) &&
+      isAttachedArrayBuffer(typedArrayBuffer(bounds)) &&
+      isTypedArrayWithLength(origins, 'Float64Array', count * 3) &&
+      isAttachedArrayBuffer(typedArrayBuffer(origins)) &&
+      isTypedArrayWithLength(nodeEnds, 'Uint32Array', count) &&
+      isAttachedArrayBuffer(typedArrayBuffer(nodeEnds)) &&
+      isTypedArrayWithLength(landmarkEnds, 'Uint32Array', count) &&
+      isAttachedArrayBuffer(typedArrayBuffer(landmarkEnds)) &&
+      isTypedArrayWithLength(groundEnds, 'Uint32Array', count) &&
+      isAttachedArrayBuffer(typedArrayBuffer(groundEnds)) &&
+      readObjectColumns(nodes, null) !== false &&
+      readObjectColumns(landmarks, null) !== false,
+    'Invalid chunk columns',
+  );
+  readGeometryColumns(ground, 'ground', []);
+
+  const totalNodes = nodes.entityIndex.length;
+  const totalLandmarks = landmarks.entityIndex.length;
+  const totalGround = ground.fragmentIndex.length;
+  const emptyNodes = sliceObjects(nodes, 0, 0);
+  const emptyLandmarks = sliceObjects(landmarks, 0, 0);
+  const emptyGround = sliceGround(ground, 0, 0);
+  const emptySections = sectionColumnPool(0).full;
+
+  const chunks = new Array<Chunk>(count);
+  let nodeStart = 0;
+  let landmarkStart = 0;
+  let groundStart = 0;
+  for (let i = 0; i < count; i++) {
+    if (i && !(i % 256)) {
+      yield;
+    }
+    const nodeEnd = nodeEnds[i]!;
+    const landmarkEnd = landmarkEnds[i]!;
+    const groundEnd = groundEnds[i]!;
+    check(
+      nodeEnd >= nodeStart &&
+        nodeEnd <= totalNodes &&
+        landmarkEnd >= landmarkStart &&
+        landmarkEnd <= totalLandmarks &&
+        groundEnd >= groundStart &&
+        groundEnd <= totalGround,
+      'Invalid chunk row ranges',
+    );
+    const bo = 6 * i;
+    chunks[i] = {
+      cellU: cellUV[2 * i]!,
+      cellV: cellUV[2 * i + 1]!,
+      origin: origins.subarray(3 * i, 3 * i + 3),
+      bounds: {
+        minU: bounds[bo]!,
+        minV: bounds[bo + 1]!,
+        minZ: bounds[bo + 2]!,
+        maxU: bounds[bo + 3]!,
+        maxV: bounds[bo + 4]!,
+        maxHeightZ: bounds[bo + 5]!,
+      },
+      geometryRevision: 0,
+      attributeRevision: 0,
+      nodes: nodeEnd > nodeStart ? sliceObjects(nodes, nodeStart, nodeEnd) : emptyNodes,
+      landmarks:
+        landmarkEnd > landmarkStart
+          ? sliceObjects(landmarks, landmarkStart, landmarkEnd)
+          : emptyLandmarks,
+      ground: groundEnd > groundStart ? sliceGround(ground, groundStart, groundEnd) : emptyGround,
+      corridors: emptySections,
+      edges: emptySections,
+    };
+    nodeStart = nodeEnd;
+    landmarkStart = landmarkEnd;
+    groundStart = groundEnd;
+  }
+  check(
+    nodeStart === totalNodes && landmarkStart === totalLandmarks && groundStart === totalGround,
+    'Unaccounted chunk rows',
+  );
+  return chunks;
+}
+
 /** Collect the exact deduplicated ArrayBuffers from a WireDelivery without object-graph DFS. */
 export function wireTransfers(delivery: WireDelivery): ArrayBuffer[] {
   const buffers = new Set<ArrayBuffer>([
@@ -97,50 +463,40 @@ export function wireTransfers(delivery: WireDelivery): ArrayBuffer[] {
     return [...buffers];
   }
   const { snapshot, index, model } = delivery;
+  const { chunks } = snapshot;
   buffers.add(index.buffer);
   buffers.add(snapshot.fragments.owners.buffer);
-  buffers.add(snapshot.corridorSpans.offsets.buffer);
-  buffers.add(snapshot.corridorSpans.startU.buffer);
-  buffers.add(snapshot.corridorSpans.startV.buffer);
-  buffers.add(snapshot.corridorSpans.endU.buffer);
-  buffers.add(snapshot.corridorSpans.endV.buffer);
-  buffers.add(snapshot.corridorSpans.distance.buffer);
+  buffers.add(chunks.cellUV.buffer);
+  buffers.add(chunks.bounds.buffer);
+  buffers.add(chunks.origins.buffer);
+  buffers.add(chunks.nodeEnds.buffer);
+  buffers.add(chunks.landmarkEnds.buffer);
+  buffers.add(chunks.groundEnds.buffer);
+  buffers.add(chunks.nodes.spanU.buffer);
+  buffers.add(chunks.nodes.spanV.buffer);
+  buffers.add(chunks.nodes.entityIndex.buffer);
+  buffers.add(chunks.nodes.fragmentIndex.buffer);
+  buffers.add(chunks.nodes.u.buffer);
+  buffers.add(chunks.nodes.v.buffer);
+  buffers.add(chunks.nodes.baseZ.buffer);
+  buffers.add(chunks.nodes.heightEnvelope.buffer);
+  buffers.add(chunks.landmarks.spanU.buffer);
+  buffers.add(chunks.landmarks.spanV.buffer);
+  buffers.add(chunks.landmarks.entityIndex.buffer);
+  buffers.add(chunks.landmarks.fragmentIndex.buffer);
+  buffers.add(chunks.landmarks.u.buffer);
+  buffers.add(chunks.landmarks.v.buffer);
+  buffers.add(chunks.landmarks.baseZ.buffer);
+  buffers.add(chunks.landmarks.heightEnvelope.buffer);
+  buffers.add(chunks.ground.fragmentIndex.buffer);
+  buffers.add(chunks.ground.minU.buffer);
+  buffers.add(chunks.ground.minV.buffer);
+  buffers.add(chunks.ground.maxU.buffer);
+  buffers.add(chunks.ground.maxV.buffer);
   buffers.add(model.regionByFragment.buffer);
   buffers.add(model.regionByRank.buffer);
   buffers.add(model.cells.values.buffer);
   buffers.add(model.cells.runs.buffer);
-  for (const chunk of snapshot.chunks) {
-    buffers.add(chunk.origin.buffer);
-    buffers.add(chunk.nodes.entityIndex.buffer);
-    buffers.add(chunk.nodes.fragmentIndex.buffer);
-    buffers.add(chunk.nodes.u.buffer);
-    buffers.add(chunk.nodes.v.buffer);
-    buffers.add(chunk.nodes.baseZ.buffer);
-    buffers.add(chunk.nodes.heightEnvelope.buffer);
-    buffers.add(chunk.nodes.spanU.buffer);
-    buffers.add(chunk.nodes.spanV.buffer);
-    buffers.add(chunk.landmarks.entityIndex.buffer);
-    buffers.add(chunk.landmarks.fragmentIndex.buffer);
-    buffers.add(chunk.landmarks.u.buffer);
-    buffers.add(chunk.landmarks.v.buffer);
-    buffers.add(chunk.landmarks.baseZ.buffer);
-    buffers.add(chunk.landmarks.heightEnvelope.buffer);
-    buffers.add(chunk.landmarks.spanU.buffer);
-    buffers.add(chunk.landmarks.spanV.buffer);
-    buffers.add(chunk.ground.fragmentIndex.buffer);
-    buffers.add(chunk.ground.minU.buffer);
-    buffers.add(chunk.ground.minV.buffer);
-    buffers.add(chunk.ground.maxU.buffer);
-    buffers.add(chunk.ground.maxV.buffer);
-    buffers.add(chunk.corridors.pathIndex.buffer);
-    buffers.add(chunk.corridors.spanIndex.buffer);
-    buffers.add(chunk.corridors.t0.buffer);
-    buffers.add(chunk.corridors.t1.buffer);
-    buffers.add(chunk.edges.pathIndex.buffer);
-    buffers.add(chunk.edges.spanIndex.buffer);
-    buffers.add(chunk.edges.t0.buffer);
-    buffers.add(chunk.edges.t1.buffer);
-  }
   return [...buffers];
 }
 
@@ -164,6 +520,10 @@ export function toWire(delivery: GraphDelivery | ColumnarDelivery): WireDelivery
   }
   const { schemaVersion, geometryRevision, origin, fragments, chunks, corridorIds, corridorSpans } =
     delivery.snapshot;
+  check(
+    corridorIds.length === 0 && corridorSpans.startU.length === 0,
+    'Unexpected corridors in progressive snapshot',
+  );
   let owners: Uint32Array<ArrayBuffer>;
   let rows: WireFragment[];
   if ('fragmentOwners' in delivery) {
@@ -199,48 +559,19 @@ export function toWire(delivery: GraphDelivery | ColumnarDelivery): WireDelivery
       geometryRevision,
       origin,
       fragments: { owners, rows },
-      chunks,
-      corridorIds,
-      corridorSpans,
+      chunks: encodeWireChunks(chunks),
     },
     model: { ...delivery.model, regions, cells: encodeCells(cells) },
   };
 }
 
-function isRank(index: number, size: number): boolean {
-  return Number.isSafeInteger(index) && index >= 0 && index < size;
-}
-
-function peakRecord({ nodes, landmarks }: GraphObjects, rank: number) {
-  check(isRank(rank, nodes.length + landmarks.length), 'Invalid summary peak rank');
-  const mark = rank < nodes.length ? undefined : landmarks[rank - nodes.length];
-  return { row: mark ?? nodes[rank]!, mark };
-}
-
-function decodePeak(
-  input: GraphObjects,
-  peak: WirePeak,
-  fragments?: PackedFragment[],
-): SummaryPeak {
-  check(isPlainObject(peak), 'Invalid summary peak reference');
-  const { rank, fragmentIndex } = peak;
+function decodePeak(input: LayoutGraph, peak: WirePeak, fragments?: PackedFragment[]): SummaryPeak {
   check(
-    isRank(fragmentIndex, input.containers.length) &&
+    isPlainObject(peak) &&
       !('id' in peak || 'containerId' in peak || 'fragmentId' in peak || 'landmarkKind' in peak),
     'Invalid summary peak reference',
   );
-  const { row, mark } = peakRecord(input, rank);
-  const { id, containerId } = row;
-  // The overview can promote a hidden child before its fragment arrives.
-  const owner = fragments?.[fragmentIndex];
-  check(!owner || owner.logicalContainerId === containerId, 'Invalid peak owner');
-  return {
-    ...peak,
-    id,
-    containerId,
-    fragmentId: owner?.fragmentId ?? 'p:' + containerId,
-    ...(mark ? { landmarkKind: mark.kind } : {}),
-  };
+  return hydratePeak(input, peak, fragments);
 }
 
 function decodeFragment(
@@ -272,40 +603,6 @@ function decodeFragment(
   };
 }
 
-/** Publish a private copy of the promoted overview peak while placement still runs. */
-export function* copyPeak(
-  input: GraphObjects,
-  rank: number,
-  budget: ReadBudget = new ReadBudget(),
-): Generator<void, PackedNode | PackedLandmark> {
-  const { row, mark } = peakRecord(input, rank);
-  const { id, containerId, ports, attributes } = row;
-  return {
-    id,
-    containerId,
-    ...(mark ? { kind: mark.kind } : {}),
-    ports: ports === undefined ? EMPTY_PORTS : yield* readPortSteps(ports, id, budget),
-    attributes:
-      attributes === undefined ? EMPTY_ATTRS : yield* copyAttributeSteps(attributes, false, budget),
-  };
-}
-
-function capturedNode({ id, containerId, ports, attributes }: Node): PackedNode {
-  return {
-    id,
-    containerId,
-    ports: ports === undefined ? EMPTY_PORTS : ports,
-    attributes: attributes === undefined ? EMPTY_ATTRS : attributes,
-  };
-}
-
-/** Only the receiver needs individual edges. Layout does not route them yet. */
-export function edgeTables(
-  edges: LayoutGraph['edges'],
-): Pick<SceneSnapshot, 'edges' | 'edgeSpans'> {
-  return { edges, edgeSpans: pathSpanColumns(new Uint32Array(edges.length + 1), []) };
-}
-
 export function* fromWire(
   delivery: WireDelivery,
   input: LayoutGraph,
@@ -331,7 +628,7 @@ export function* fromWire(
         });
         const cells = yield* decodeCells(root.cells);
         const summary = root.peak === null ? null : decodePeak(input, root.peak);
-        const peak = summary ? yield* copyPeak(input, summary.rank, budget) : null;
+        const peak = summary ? yield* copyPeakRecord(input, summary.rank, budget) : null;
         return { ...delivery, root: { ...root, id, fragment, cells, peak: summary }, peak };
       }
     }
@@ -353,15 +650,18 @@ export function* fromWire(
       isAttachedArrayBuffer(typedArrayBuffer(owners)),
     'Invalid fragment table',
   );
+  const seenOwners = new Uint8Array(count);
   const fragments: PackedFragment[] = [];
   for (let i = 0; i < count; i++) {
     if (budget.spent()) {
       yield;
     }
     const rank = owners[i]!;
-    check(rank < count, 'Invalid fragment owner rank');
+    check(rank < count && !seenOwners[rank], 'Invalid fragment owner rank');
+    seenOwners[rank] = 1;
     fragments.push(decodeFragment(readRow(rows, i, 'fragments'), input.containers[rank]!));
   }
+  const chunks = yield* decodeWireChunks(delivery.snapshot.chunks);
   const { root, regionByRank, regionByFragment } = delivery.model;
   check(
     Array.isArray(delivery.model.regions) &&
@@ -409,39 +709,17 @@ export function* fromWire(
     });
   }
   const model = { root, regionByRank, regionByFragment, regions };
-  const containers = new Array<Container>(input.containers.length);
-  for (let i = 0; i < input.containers.length; i++) {
-    const { id, parentId } = input.containers[i]!;
-    containers[i] = { id, parentId };
-    if (budget.spent()) {
-      yield;
-    }
-  }
-  const nodes = new Array<PackedNode>(input.nodes.length);
-  for (let i = 0; i < input.nodes.length; i++) {
-    nodes[i] = capturedNode(input.nodes[i]!);
-    if (i && !(i % 4096)) {
-      yield;
-    }
-  }
-  const landmarks = new Array<PackedLandmark>(input.landmarks.length);
-  for (let i = 0; i < input.landmarks.length; i++) {
-    const mark = input.landmarks[i]!;
-    landmarks[i] = { ...capturedNode(mark), kind: mark.kind };
-    if (i && !(i % 4096)) {
-      yield;
-    }
-  }
+  const sourceTables = yield* hydrateSourceTables(input, budget);
   return {
     ...delivery,
     model,
     snapshot: {
       ...delivery.snapshot,
       fragments,
-      containers,
-      nodes,
-      landmarks,
-      ...edgeTables(input.edges),
+      chunks,
+      corridorIds: [],
+      corridorSpans: pathSpanColumns(new Uint32Array(1), []),
+      ...sourceTables,
     },
   };
 }

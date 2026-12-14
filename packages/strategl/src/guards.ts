@@ -31,6 +31,16 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   );
 }
 
+/** Runtime plain-object check without widening already-typed values. */
+export function hasPlainObject(value: unknown): boolean {
+  return isPlainObject(value);
+}
+
+/** Runtime array check without narrowing `readonly T[]` into `any[]`. */
+export function isArrayObject(value: unknown): boolean {
+  return Array.isArray(value);
+}
+
 export function own<T extends object, K extends keyof T>(input: T, key: K): T[K] | undefined;
 export function own(input: object, key: string): unknown;
 export function own(input: object, key: string): unknown {

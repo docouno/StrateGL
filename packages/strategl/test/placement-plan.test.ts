@@ -95,8 +95,11 @@ it('solves a weighted peak group early without disturbing deferred sibling group
   expect([peakPlacement.u, peakPlacement.v]).toEqual([peakGroup.slots[0], peakGroup.slots[1]]);
 });
 
-it('assigns Stage 2 slots by strongest internal degree and nearest assigned neighbor', () => {
-  const input: LayoutGraph = {
+it('assigns Stage 2 slots by strongest internal degree, inverse distance, odd snake row, and rank tie-break', () => {
+  // 1. Inverse-distance weighting on a 2x2 cell (visit order: 0 -> 1 -> 3 -> 2):
+  // n3 (deg 15) takes (0,0), n2 (10/2) takes (2,0). At (2,2), n1 has weight 3 at dist 2 (1.5)
+  // vs n0 weight 5 at dist 4 (1.25), so n1 wins (2,2) and n0 takes (0,2).
+  const distGraph: LayoutGraph = {
     containers: [{ id: 'root', parentId: null }],
     nodes: [0, 1, 2, 3].map((i) => ({ id: 'n' + i, containerId: 'root' })),
     landmarks: [],
@@ -110,23 +113,23 @@ it('assigns Stage 2 slots by strongest internal degree and nearest assigned neig
       },
       {
         id: 'e1',
-        source: { entityId: 'n2' },
-        target: { entityId: 'n0' },
-        directed: true,
-        weight: 2,
-      },
-      {
-        id: 'e2',
-        source: { entityId: 'n3' },
-        target: { entityId: 'n1' },
+        source: { entityId: 'n0' },
+        target: { entityId: 'n3' },
         directed: true,
         weight: 5,
       },
+      {
+        id: 'e2',
+        source: { entityId: 'n1' },
+        target: { entityId: 'n2' },
+        directed: true,
+        weight: 3,
+      },
     ],
   };
-  const edges = drain(encodeEdges(input));
-  const links = drain(localLinks([], edges, new Uint32Array(4), true));
-  const group: SlotGroup = {
+  const distEdges = drain(encodeEdges(distGraph));
+  const distLinks = drain(localLinks([], distEdges, new Uint32Array(4), true));
+  const distGroup: SlotGroup = {
     fragmentId: 'p:root',
     fragmentIndex: 0,
     members: [0, 1, 2, 3],
@@ -134,13 +137,149 @@ it('assigns Stage 2 slots by strongest internal degree and nearest assigned neig
     spanU: 1,
     spanV: 1,
   };
-  const withoutScratch = drain(assignSlots(group, links));
-  const withScratch = drain(assignSlots(group, links, createAssignScratch()));
+  const withoutScratch = drain(assignSlots(distGroup, distLinks));
+  const withScratch = drain(assignSlots(distGroup, distLinks, createAssignScratch()));
   expect(withScratch).toEqual(withoutScratch);
-  // n3 has the highest internal degree (15) and takes slot 0; n2 (weight 10) takes an adjacent slot.
-  expect(withoutScratch[0]).toBe(3);
-  expect([withoutScratch[1], withoutScratch[2]]).toContain(2);
-  expect(new Set(withoutScratch)).toEqual(new Set([0, 1, 2, 3]));
+  expect(withoutScratch).toEqual([3, 2, 0, 1]);
+
+  // 2. Odd snake row indexing on a 4x2 cell (visit order: 0,1,2,3, 7,6,5,4):
+  // Chain 0-1-2-3-4 fills slots 0,1,2,3,7. At placed=5 (slot 6 = (4,2)), member 5 links to
+  // member 4 at visit[4]=slot 7 (6,2) with weight 3 (dist 2 -> score 1.5), while member 6 links
+  // to member 0 at (0,0) with weight 5 (dist 6 -> score 0.833). Using slots[j] instead of
+  // slots[visit[j]] would misplace member 4 at slot 4 (0,2) (dist 4 -> 0.75 < 0.833).
+  const snakeGraph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 8 }, (_, i) => ({ id: 's' + i, containerId: 'root' })),
+    landmarks: [],
+    edges: [
+      {
+        id: 's01',
+        source: { entityId: 's0' },
+        target: { entityId: 's1' },
+        directed: true,
+        weight: 100,
+      },
+      {
+        id: 's12',
+        source: { entityId: 's1' },
+        target: { entityId: 's2' },
+        directed: true,
+        weight: 90,
+      },
+      {
+        id: 's23',
+        source: { entityId: 's2' },
+        target: { entityId: 's3' },
+        directed: true,
+        weight: 80,
+      },
+      {
+        id: 's34',
+        source: { entityId: 's3' },
+        target: { entityId: 's4' },
+        directed: true,
+        weight: 70,
+      },
+      {
+        id: 's45',
+        source: { entityId: 's4' },
+        target: { entityId: 's5' },
+        directed: true,
+        weight: 3,
+      },
+      {
+        id: 's06',
+        source: { entityId: 's0' },
+        target: { entityId: 's6' },
+        directed: true,
+        weight: 5,
+      },
+      {
+        id: 's07',
+        source: { entityId: 's0' },
+        target: { entityId: 's7' },
+        directed: true,
+        weight: 1,
+      },
+    ],
+  };
+  const snakeEdges = drain(encodeEdges(snakeGraph));
+  const snakeLinks = drain(localLinks([], snakeEdges, new Uint32Array(8), true));
+  const snakeGroup: SlotGroup = {
+    fragmentId: 'p:root',
+    fragmentIndex: 0,
+    members: [0, 1, 2, 3, 4, 5, 6, 7],
+    slots: new Float64Array([0, 0, 2, 0, 4, 0, 6, 0, 0, 2, 2, 2, 4, 2, 6, 2]),
+    spanU: 1,
+    spanV: 1,
+  };
+  const snakeAssigned = drain(assignSlots(snakeGroup, snakeLinks, createAssignScratch()));
+  // Slot 0 gets highest degree s1 (190), slot 1 gets s0 (100/2=50), slot 2 gets s2 (90/2=45),
+  // slot 3 gets s3 (80/2=40), slot 7 (visit[4]) gets s4 (70/2=35), slot 6 (visit[5]) gets s5
+  // (3/2=1.5 > s6 5/4=1.25), slot 5 (visit[6]) gets s6, slot 4 (visit[7]) gets s7.
+  expect(snakeAssigned).toEqual([1, 0, 2, 3, 7, 6, 5, 4]);
+
+  // 3. Positive-score tie-break with non-monotonic members order ([10, 5, 2, 8]):
+  // n2 has highest degree (9) and takes slot 0. At slot 1, n10 (first in members) and n5
+  // tie with positive score 4/2 = 2; lower rank n5 must win over n10.
+  const tieGraph: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 12 }, (_, i) => ({ id: 't' + i, containerId: 'root' })),
+    landmarks: [],
+    edges: [
+      {
+        id: 't0',
+        source: { entityId: 't2' },
+        target: { entityId: 't10' },
+        directed: true,
+        weight: 4,
+      },
+      {
+        id: 't1',
+        source: { entityId: 't2' },
+        target: { entityId: 't5' },
+        directed: true,
+        weight: 4,
+      },
+      {
+        id: 't2',
+        source: { entityId: 't2' },
+        target: { entityId: 't8' },
+        directed: true,
+        weight: 1,
+      },
+    ],
+  };
+  const tieEdges = drain(encodeEdges(tieGraph));
+  const tieLinks = drain(localLinks([], tieEdges, new Uint32Array(12), true));
+  const tieGroup: SlotGroup = {
+    fragmentId: 'p:root',
+    fragmentIndex: 0,
+    members: [10, 5, 2, 8],
+    slots: new Float64Array([0, 0, 2, 0, 0, 2, 2, 2]),
+    spanU: 1,
+    spanV: 1,
+  };
+  expect(drain(assignSlots(tieGroup, tieLinks, createAssignScratch()))).toEqual([2, 5, 8, 10]);
+});
+
+it('groups many tiny leaves beside a huge landmark without allocating root-sized cell tables', () => {
+  const leafCount = 128;
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'root', parentId: null },
+      ...Array.from({ length: leafCount }, (_, i) => ({ id: 'c' + i, parentId: 'root' })),
+    ],
+    nodes: Array.from({ length: leafCount * 2 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'c' + (i % leafCount),
+    })),
+    landmarks: [{ id: 'mega', kind: 'hub', containerId: 'root', footprint: [4096, 4096] as const }],
+    edges: [],
+  };
+  const expected = layoutGraph(graph);
+  const plan = drain(planLayout({ ...graph, edges: drain(encodeEdges(graph)) }, {}, 0));
+  expect(drain(finishLayout(plan))).toEqual(expected);
 });
 
 it('reuses the primary ID in promoted, pending and multi-slot groups', () => {

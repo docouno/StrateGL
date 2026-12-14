@@ -11,16 +11,17 @@ import { encodeEdges } from '../src/layout/edges.js';
 import { readGraph } from '../src/layout/graph.js';
 import type { LayoutOptions } from '../src/layout/model.js';
 import { drain } from '../src/layout/steps.js';
-import { produceGraph } from '../src/progressive/delivery.js';
 import type { RenderChunk, RenderOverlay } from '../src/render/backend.js';
 import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
+import { prepareGraphScene } from '../src/runtime/graph-scene.js';
 import { createHighlights } from '../src/runtime/highlights.js';
 import { createLodFrame } from '../src/runtime/lod-pages.js';
-import { prepareGraphScene, prepareScene, type SceneBinding } from '../src/runtime/scene.js';
+import { prepareScene, type SceneBinding } from '../src/runtime/scene.js';
 import { summaryTemplates } from '../src/runtime/summary-blocks.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import * as assemblies from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
+import { produceGraph } from './produce-graph.js';
 import { summaryGraph } from './summary-fixture.js';
 
 const world = assemblies.compileWorldPack(Prisms);
@@ -124,8 +125,8 @@ it.each([
     }
     const backend = renderer();
     const binding = drain(prepareGraphScene(delivery, world, 'graph', undefined, lod, backend));
-    const { blocks, overview } = binding.lod!.summary;
-    const lazy = binding.lod!.lazy!;
+    const { blocks, overview } = binding.lod.summary;
+    const lazy = binding.lod.lazy!;
     const used = new Set<string>();
     for (const [i, tiles] of blocks.entries()) {
       const { count, cells, peak } = overview.model.regions[i]!;
@@ -204,8 +205,8 @@ it('reserves full page slots for stage changes only in editable scenes', () => {
     });
   }
   const graph = drain(prepareGraphScene(delivery, compiled, 'graph', undefined, lod, backend));
-  expect(graph.lod!.detail.flat()).toHaveLength(0);
-  graph.lod!.lazy!.ensureDetail(0, 'isometric', FULL);
+  expect(graph.lod.detail.flat()).toHaveLength(0);
+  graph.lod.lazy!.ensureDetail(0, 'isometric', FULL);
   const tall = ['box', 'box', 'box'];
   expect(slots(graph)).toEqual(['box', 'flat', ...tall]);
 
@@ -238,7 +239,7 @@ it.each(['plan', 'isometric'] as const)(
       function draw(budget: number) {
         const chunks: string[] = [];
         const frame = createLodFrame(
-          { ...binding.lod!, budget },
+          { ...binding.lod, budget },
           index,
           backend,
           { camera, widthPx: 1600, heightPx: 1200, background: [0, 0, 0, 1], chunks },
@@ -322,7 +323,7 @@ it.each(['plan', 'isometric'] as const)(
     const root = drain(prepareGraphScene(first, world, 'root', undefined, lod, early));
     expect(root.snapshot).toBeUndefined();
     expect(root.index).toBeUndefined();
-    expect(root.overview!.index).toBe(first.overviewIndex);
+    expect(root.overview.index).toBe(first.overviewIndex);
     const before = frame(root, buildOverviewTargets(first), camera, early);
     const view = before.prepare(0, 0, false);
     expect(view.detail).toBe('summary');
@@ -345,8 +346,8 @@ it.each(['plan', 'isometric'] as const)(
     const full = renderer();
     const resident = drain(prepareGraphScene(second, world, 'detail', undefined, lod, full));
     expect(resident.index).toBe(second.index);
-    expect(resident.overview!.index).toBe(second.overviewIndex);
-    expect(resident.overview!.model).toBe(second.model);
+    expect(resident.overview.index).toBe(second.overviewIndex);
+    expect(resident.overview.model).toBe(second.model);
     const after = frame(resident, buildTargetIndex(second.snapshot), camera, full, true);
     const start = after.prepare(0, 10, false);
     expect(start.detail).toBe('summary');
@@ -381,7 +382,7 @@ it('keeps the same clipped root pages across deliveries at a distant origin', ()
   const { spanU, spanV } = first.root.fragment;
   const pages = [first, second].map((delivery) => {
     const binding = drain(prepareGraphScene(delivery, world, 'scene', undefined, lod, renderer()));
-    return binding.lod!.ground[binding.overview!.model.root]!;
+    return binding.lod.ground[binding.overview.model.root]!;
   });
   expect(pages[0]).toEqual(pages[1]);
   expect(pages[0]!.length).toBeGreaterThan(1);

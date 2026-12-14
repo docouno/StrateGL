@@ -1,15 +1,27 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
+import type { GraphState, RenderBackendState } from 'strategl';
+import { Controls } from './Controls.js';
+import type { PerfMonitor } from './perf-monitor.js';
+import type { openSession } from './session.js';
+import { defaultSettings } from './settings.js';
 import { Workbench } from './Workbench.js';
 
+const openSessionMock = vi.fn<typeof openSession>();
 vi.mock('./session.js', () => ({
-  openSession() {
-    throw new Error('WebGL 2 is unavailable');
-  },
+  openSession: (...args: Parameters<typeof openSession>): ReturnType<typeof openSession> =>
+    openSessionMock(...args),
 }));
-afterEach(cleanup);
+
+afterEach(() => {
+  cleanup();
+  openSessionMock.mockReset();
+});
 
 it('keeps startup failures visible and the performance pill out of idle', async () => {
+  openSessionMock.mockImplementation(() => {
+    throw new Error('WebGL 2 is unavailable');
+  });
   render(<Workbench />);
   expect((await screen.findByRole('alert')).textContent).toContain('WebGL 2 is unavailable');
   expect(screen.getByRole('button', { name: 'Performance and state' }).textContent).toContain(
@@ -18,6 +30,9 @@ it('keeps startup failures visible and the performance pill out of idle', async 
 });
 
 it('opens Controls on the first D when startup failure hides the requested Assets panel', async () => {
+  openSessionMock.mockImplementation(() => {
+    throw new Error('WebGL 2 is unavailable');
+  });
   const original = location.href;
   try {
     history.replaceState(null, '', '?drawer=assets');
@@ -36,6 +51,68 @@ it('opens Controls on the first D when startup failure hides the requested Asset
     history.replaceState(null, '', '?drawer=assets');
     fireEvent.popState(window);
     expect(fireEvent.keyDown(controls, { key: 'Escape' })).toBe(true);
+  } finally {
+    history.replaceState(null, '', original);
+  }
+});
+
+it('treats a restarting graph with graph===null as preparing in Assets and Controls', async () => {
+  const original = location.href;
+  try {
+    history.replaceState(null, '', '?drawer=assets');
+    const specimenSource = { kind: 'prisms' };
+    openSessionMock.mockImplementation(
+      (
+        _host: HTMLElement,
+        _initial: Settings,
+        _hud: PerfMonitor,
+        onState: (state: RenderBackendState) => void,
+        onGraph: (state: GraphState | null) => void,
+      ) => {
+        onState('ready');
+        onGraph(null);
+        return {
+          engine: { getStats: () => ({ state: 'ready' }), dispose() {} },
+          canvas: document.createElement('canvas'),
+          surface: document.createElement('div'),
+          specimenSource,
+          isGraph: true,
+          revoke() {},
+          apply() {},
+          subscribeFrame: () => () => {},
+          subscribeState: () => () => {},
+          dispose() {},
+        } as unknown as ReturnType<typeof openSession>;
+      },
+    );
+    render(<Workbench />);
+    expect(await screen.findByText('Specimens will appear when the graph is ready.')).toBeTruthy();
+
+    const onRun = vi.fn();
+    render(
+      <Controls
+        settings={{
+          ...defaultSettings,
+          scene: 'progressive-100k',
+          drawer: 'controls',
+        }}
+        runButton={{ current: null }}
+        backend="ready"
+        isGraph={true}
+        graph={null}
+        onRevoke={() => {}}
+        onReopen={() => {}}
+        onChange={() => {}}
+        onRun={onRun}
+        download={null}
+        status={null}
+      />,
+    );
+    const runBtn = screen.getByRole('button', { name: 'Run benchmark' });
+    expect(runBtn.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(runBtn);
+    expect(onRun).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Revoke access' })).toBeTruthy();
   } finally {
     history.replaceState(null, '', original);
   }

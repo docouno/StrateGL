@@ -319,7 +319,11 @@ export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
       const i = j * 4;
       let geometry;
       if ('root' in source) {
-        geometry = { rect: source.root.bounds, clip: chunk.bounds };
+        const { u, v, spanU, spanV } = source.root;
+        geometry = {
+          rect: { minU: u, minV: v, maxU: u + spanU, maxV: v + spanV },
+          clip: chunk.bounds,
+        };
         rectangles[2] = geometry.clip.maxU - originU;
         rectangles[3] = geometry.clip.maxV - originV;
       } else {
@@ -376,7 +380,15 @@ export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
     for (let j = 0; j < count; j++) {
       const geometry =
         'root' in source
-          ? { rect: source.root.bounds, clip: chunk.bounds }
+          ? {
+              rect: {
+                minU: source.root.u,
+                minV: source.root.v,
+                maxU: source.root.u + source.root.spanU,
+                maxV: source.root.v + source.root.spanV,
+              },
+              clip: chunk.bounds,
+            }
           : groundRects(
               source.snapshot.origin,
               source.chunk,

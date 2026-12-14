@@ -51,7 +51,7 @@ function buffer(size: number) {
   };
 }
 
-const OPEN_PITCH = 6;
+export const OPEN_PITCH = 6;
 const CLOSE_PITCH = 5.1;
 
 function summaryThreshold(retained: number | undefined): number {

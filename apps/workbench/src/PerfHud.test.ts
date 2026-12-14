@@ -214,3 +214,19 @@ it('keeps the preset limit off benchmark frames during scene restoration', async
   expect(monitor.snapshot().maxInstances).toBe(32_000);
   monitor.detach();
 });
+
+it('does not revive stale benchmark frames as idle when clearFrame runs while quiet', async () => {
+  const { monitor, frame } = setup();
+  await frame(10, null, true, 154);
+  monitor.setQuiet(true);
+  await frame(20, null, true);
+  monitor.clearFrame();
+  monitor.setQuiet(false);
+  expect(monitor.snapshot()).toMatchObject({
+    activity: 'ready',
+    frame: null,
+    fps: null,
+    maxInstances: null,
+  });
+  monitor.detach();
+});

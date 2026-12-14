@@ -1,4 +1,4 @@
-import { check } from '../guards.js';
+import { check, isAttachedArrayBuffer, typedArrayBuffer } from '../guards.js';
 import {
   attachControllerAccessibility,
   type AccessibilityHandle,
@@ -13,6 +13,7 @@ import {
 } from '../interaction/controller.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import { buildTargetIndex, getControllerTargetIndex } from '../interaction/target-index.js';
+import { readGeometryColumns, readObjectColumns } from '../layout/columns.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -26,6 +27,7 @@ import {
 } from '../render/webgl2.js';
 import {
   createViewportCamera,
+  fitBoundsPose,
   validateIsometricFitBounds,
   type CameraPose,
   type CameraView,
@@ -35,7 +37,7 @@ import { createFrameLoop, type FrameClock } from '../viewport/frame-loop.js';
 import { queryFrustumChunks } from '../viewport/frustum.js';
 import { nonnegative, readBounds, type ScreenPoint, type ViewMode } from '../viewport/geometry.js';
 import type { Surface } from '../viewport/surface-events.js';
-import { compileWorldPack } from '../world/compile.js';
+import { compileWorldPack, getWorldPackSnapshot } from '../world/compile.js';
 import { unitBoxTemplate } from '../world/geometry.js';
 import { Prisms } from '../world/prisms.js';
 import type {
@@ -60,7 +62,12 @@ import {
   type SpecimenPreview,
 } from './previews.js';
 import type { FrameDetail, RegionView } from './region-view.js';
-import { prepareScene, chooseDetail, type ResidentBinding, type SceneBinding } from './scene.js';
+import {
+  prepareScene,
+  chooseDetail,
+  type ExplicitSceneBinding,
+  type SceneBinding,
+} from './scene.js';
 import type { Selection } from './selector.js';
 import { summaryTemplates } from './summary-pages.js';
 import { observeRuntimeSurface } from './surface-size.js';
@@ -394,24 +401,40 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     requireBackend: installationBackend,
     getWorld: () => attachment!,
     getViewMode: () => camera.mode,
-    getInitialPitchCss(bounds) {
+    getPrewarmView(bounds) {
       const w = camera.widthCss;
       const h = camera.heightCss;
-      if (w <= 16 || h <= 16) {
+      if (w <= 0 || h <= 0) {
         return undefined;
       }
       if (fit?.automatic) {
-        const spanU = Math.max(1, bounds.maxU - bounds.minU);
-        const spanV = Math.max(1, bounds.maxV - bounds.minV);
-        if (camera.mode === 'plan') {
-          return Math.min((w - 16) / spanU, (h - 16) / spanV);
+        const computed = fitBoundsPose(camera.mode, w, h, bounds, fit.options.paddingCss);
+        if (!computed || computed.planZoom === null || computed.pitchCss === null) {
+          return undefined;
         }
-        return Math.min(
-          (w - 16) / (spanU + spanV),
-          (h - 16) / ((spanU + spanV) * 0.5 + bounds.maxHeightZ),
-        );
+        return {
+          camera: {
+            mode: camera.mode,
+            centerU: computed.centerU,
+            centerV: computed.centerV,
+            zoom: camera.mode === 'plan' ? computed.planZoom : 2 * computed.planZoom,
+            widthCss: w,
+            heightCss: h,
+          },
+          pitchCss: computed.pitchCss,
+        };
       }
-      return camera.cellPitchCss(1);
+      return {
+        camera: {
+          mode: camera.mode,
+          centerU: camera.centerU,
+          centerV: camera.centerV,
+          zoom: camera.zoom,
+          widthCss: w,
+          heightCss: h,
+        },
+        pitchCss: camera.cellPitchCss(1),
+      };
     },
     getDebug: () => debug,
     hasCompleteScene: () => Boolean(scene?.snapshot),
@@ -445,10 +468,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return renderer;
   }
 
-  function editable(action: string): ResidentBinding {
+  function editable(action: string): ExplicitSceneBinding {
     installationBackend();
     check(
-      !graphHost.active && scene?.snapshot !== undefined,
+      !graphHost.active && scene?.kind === 'explicit',
       `${action} is only supported on explicit scenes mounted via scene/setScene, not progressive graphs`,
     );
     return scene;
@@ -740,7 +763,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         detail = 'coarse';
       } else {
         frustum.marginCss = strokeMarginCss(paint.style, camera, widthPx, heightPx);
-        check(binding.index !== undefined, 'Missing resident index');
+        check(binding.kind === 'explicit', 'Missing resident index');
         queryFrustumChunks(binding.index, camera, frustum);
         visible = binding.countVisible(camera, chunks, frustum.marginCss);
         detail = chooseDetail(directDetail, visible, pitch);
@@ -788,7 +811,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         expected = rows;
       } else {
-        check(binding.snapshot !== undefined, 'Missing resident scene');
+        check(binding.kind === 'explicit', 'Missing resident scene');
         let draws = binding.append(chunks, camera.mode, detail, drawIds);
         for (const index of chunks) {
           draws = highlights!.append(index, camera.mode, detail, drawIds, draws);
@@ -1029,8 +1052,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function publishScene(
-    previous: ResidentBinding | null,
-    next: ResidentBinding,
+    previous: ExplicitSceneBinding | null,
+    next: ExplicitSceneBinding,
     declaration?: WorldPack,
   ): void {
     const revision = generation;
@@ -1058,7 +1081,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       scene = next;
       lodFrame = undefined;
       if (declaration) {
-        attachment!.pack = declaration;
+        attachment!.pack = getWorldPackSnapshot(next.world);
         attachment!.world = next.world;
         preservePress(previous!);
         if (presented.mode === 'isometric' || next.overview) {
@@ -1261,14 +1284,30 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       try {
         if (revisions) {
           check(!borrowed.has(next), 'Scene is already mounted');
-          for (let i = 0; i < revisions.length; i++) {
-            check(
-              next.chunks[i]!.attributeRevision === revisions[i],
-              'Scene changed during preparation',
-            );
+          const scratch: ArrayBuffer[] = [];
+          try {
+            readGeometryColumns(next.corridorSpans, 'pathSpan', scratch);
+            readGeometryColumns(next.edgeSpans, 'pathSpan', scratch);
+            check(next.chunks.length === revisions.length, 'Scene changed during preparation');
+            for (let i = 0; i < revisions.length; i++) {
+              const c = next.chunks[i]!;
+              check(
+                c.attributeRevision === revisions[i] &&
+                  isAttachedArrayBuffer(typedArrayBuffer(c.origin)) &&
+                  readObjectColumns(c.nodes, null) !== false &&
+                  readObjectColumns(c.landmarks, null) !== false,
+                'Scene changed during preparation',
+              );
+              scratch.length = 0;
+              readGeometryColumns(c.ground, 'ground', scratch);
+              readGeometryColumns(c.corridors, 'section', scratch);
+              readGeometryColumns(c.edges, 'section', scratch);
+            }
+          } catch {
+            throw new RangeError('Scene changed during preparation');
           }
         }
-        if (current && current.snapshot === undefined) {
+        if (current && current.kind !== 'explicit') {
           throw new Error('Expected a placed scene');
         }
         check(scene === current, 'Scene changed during preparation');
@@ -1433,7 +1472,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   check(!mounted.has(container), 'Container already has a mounted engine');
   check(snapshot === undefined || !borrowed.has(snapshot), 'Scene is already mounted');
-  attachment = { container, surface, canvas, pack, world };
+  attachment = { container, surface, canvas, pack: getWorldPackSnapshot(world), world };
   mounted.add(container);
   if (snapshot) {
     borrowed.add(snapshot);
@@ -1442,7 +1481,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     backend = createOwnedWebGL2Backend(canvas, { invalidate, onStateChange: notifyState });
     previews = createPreviews(backend);
     registerPack(backend, world);
-    if (scene && snapshot) {
+    if (scene?.kind === 'explicit' && snapshot) {
       highlights = createHighlights(backend, snapshot, world, 'highlight:0', debug, !!scene.lod);
       scene.install(backend);
       highlights.sync(controller.getHighlights());

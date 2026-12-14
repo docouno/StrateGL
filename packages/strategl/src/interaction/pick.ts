@@ -848,7 +848,6 @@ function scanOverview(
 function scanChunk(
   tree: DecodedSpatialIndex,
   world: CompiledWorldPack,
-  resolveWorld: CompiledWorldPack['resolve'],
   detail: AssemblyDetail,
   fastResolve: SilhouetteResolver | undefined,
   scratch: Scratch,
@@ -936,7 +935,6 @@ function scanChunk(
       }
       const hitZ = resolveObject(
         world,
-        resolveWorld,
         detail,
         fastResolve,
         object,
@@ -967,7 +965,6 @@ function scanChunk(
 
 function resolveObject(
   world: CompiledWorldPack,
-  resolveWorld: CompiledWorldPack['resolve'],
   detail: AssemblyDetail,
   fastResolve: SilhouetteResolver | undefined,
   object: number,
@@ -1093,7 +1090,7 @@ function resolveObject(
   const source: AssemblySource = landmark
     ? { type: 'landmark', kind: landmarkKind!, footprint, heightEnvelope }
     : { type: 'node', footprint, heightEnvelope };
-  const { silhouette } = resolveWorld.call(world, {
+  const { silhouette } = world.resolve({
     source,
     view: ISOMETRIC,
     detail,
@@ -1319,7 +1316,6 @@ export function pickScene(
     world !== null && typeof world === 'object' && typeof world.resolve === 'function',
     'Expected a compiled WorldPack',
   );
-  const resolveWorld = world.resolve.bind(world);
   if (tree) {
     assertIndexAttached(tree);
   }
@@ -1364,7 +1360,6 @@ export function pickScene(
         scanChunk(
           tree,
           world,
-          resolveWorld,
           resolvedDetail,
           fastResolve,
           scratch,

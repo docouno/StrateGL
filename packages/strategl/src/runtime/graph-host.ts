@@ -20,9 +20,10 @@ import type { OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { getHeightSpec } from '../world/compile.js';
 import type { CompiledWorldPack, WorldPack } from '../world/types.js';
+import { prepareGraphScene, type PrewarmView } from './graph-scene.js';
 import { createHighlights, type RuntimeHighlights } from './highlights.js';
 import type { DebugFlags } from './previews.js';
-import { prepareGraphScene, type SceneBinding } from './scene.js';
+import type { SceneBinding } from './scene.js';
 
 export interface GraphSettings {
   readonly lod: { maxInstances: number };
@@ -44,7 +45,7 @@ export interface GraphHostOptions {
   readonly requireBackend: () => OwnedWebGL2Backend;
   readonly getWorld: () => { readonly pack: WorldPack; readonly world: CompiledWorldPack };
   readonly getViewMode: () => ViewMode;
-  readonly getInitialPitchCss: (bounds: Bounds) => number | undefined;
+  readonly getPrewarmView: (bounds: Bounds) => PrewarmView | undefined;
   readonly getDebug: () => DebugFlags;
   readonly hasCompleteScene: () => boolean;
   readonly nextSceneId: () => number;
@@ -115,6 +116,7 @@ export interface GraphHost {
 /** Coordinates progressive graph opening, staged WebGL upload, and revocation lifecycle. */
 export function createGraphHost(host: GraphHostOptions): GraphHost {
   let opening: Opening | undefined;
+  let failing: Opening | undefined;
   let pending: PendingGraphDelivery | undefined;
   let waitingUploads: Partial<Record<GraphDelivery['phase'], () => void>> | undefined;
   let graphNotification: (() => void) | undefined;
@@ -171,7 +173,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
         host.getViewMode(),
         validated,
         delivery.phase === 'complete'
-          ? host.getInitialPitchCss(delivery.model.regions[delivery.model.root]!.bounds)
+          ? host.getPrewarmView(delivery.model.regions[delivery.model.root]!.bounds)
           : undefined,
       ),
       (binding) => {
@@ -232,20 +234,17 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
     },
     install(source, options) {
       host.requireBackend();
-      const effectiveSource =
-        source.workerFactory === undefined && host.defaultWorkerFactory !== undefined
-          ? { ...source, workerFactory: host.defaultWorkerFactory }
-          : source;
       let settings: GraphSettings | undefined;
       const { pack, world } = host.getWorld();
-      const job = new Opening(effectiveSource, {
+      const job = new Opening(source, {
         pack,
         heightSpec: getHeightSpec(world),
+        ...(host.defaultWorkerFactory ? { defaultWorkerFactory: host.defaultWorkerFactory } : {}),
         prepare: (input) => {
           settings = readGraphOptions(options, input);
         },
         state: (event) => {
-          if (opening === job && !host.isDisposed()) {
+          if ((opening === job || failing === job) && !host.isDisposed()) {
             onGraphState?.(event);
           }
         },
@@ -262,8 +261,8 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
         },
         mutate: host.mutate,
       });
-      host.requireBackend();
       const previous = opening;
+      failing = undefined;
       opening = job;
       if (!host.clearGraph(previous, job, true)) {
         return job.installation;
@@ -314,15 +313,24 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
     onBackendFailed(releaseScene) {
       if (opening) {
         const failed = opening;
+        opening = undefined;
+        failing = failed;
         if (releaseScene(failed)) {
           graphFailure = failed.ended('failed', 'Render backend failed');
+        }
+        if (!graphFailure) {
+          failing = undefined;
         }
       }
     },
     flushFailure() {
       const announce = graphFailure;
       graphFailure = undefined;
-      announce?.();
+      try {
+        announce?.();
+      } finally {
+        failing = undefined;
+      }
     },
     markPublished(owner, result) {
       graphNotification = owner.published(result);
@@ -350,6 +358,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
     dispose() {
       const previous = opening;
       opening = undefined;
+      failing = undefined;
       onGraphState = undefined;
       graphNotification = undefined;
       graphFailure = undefined;

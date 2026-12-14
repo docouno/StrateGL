@@ -1186,3 +1186,208 @@ test('captures only declared world pack data on mount and replacement', async ({
   });
   expect(result).toBe('test-0');
 });
+
+test('supports EngineOptions.workerFactory inheritance, override, class-backed GraphSource, pre-aborted signal, and installation tokens', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const result = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n0', containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    };
+    const version = { source: 's', view: 'v', data: '1', access: 'a', layout: 'l' };
+    let defaultCalls = 0;
+    let overrideCalls = 0;
+    const defaultFactory = () => {
+      defaultCalls++;
+      throw new Error('use main');
+    };
+    const overrideFactory = () => {
+      overrideCalls++;
+      throw new Error('use override main');
+    };
+    class ClassBackedSource {
+      get input() {
+        return input;
+      }
+      get version() {
+        return version;
+      }
+    }
+    const events: { stage: string; matchesCurrent: boolean; sameAsReturned?: boolean }[] = [];
+    let currentReturned: unknown;
+    const engine = lab.mount({
+      workerFactory: defaultFactory,
+      graph: new ClassBackedSource(),
+      lod: { maxInstances: 1000 },
+      onGraphState(state) {
+        events.push({
+          stage: state.stage,
+          matchesCurrent:
+            state.stage === 'revoked'
+              ? true
+              : state.installation === engine.interaction.installation,
+          ...(currentReturned ? { sameAsReturned: state.installation === currentReturned } : {}),
+        });
+      },
+    });
+    const mountInstall = engine.interaction.installation;
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (events.some((e) => e.stage === 'ready')) {
+          resolve();
+        } else {
+          setTimeout(check, 10);
+        }
+      };
+      check();
+    });
+    const defaultCallsAfterMount = defaultCalls;
+
+    events.length = 0;
+    const overrideToken = engine.setGraph(
+      { input, version: { ...version, data: '2' }, workerFactory: overrideFactory },
+      { lod: { maxInstances: 1000 } },
+    );
+    currentReturned = overrideToken;
+    const overrideInstallMatches = engine.interaction.installation === overrideToken;
+    await new Promise<void>((resolve) => {
+      const check = () => {
+        if (events.some((e) => e.stage === 'ready')) {
+          resolve();
+        } else {
+          setTimeout(check, 10);
+        }
+      };
+      check();
+    });
+    const defaultCallsAfterOverride = defaultCalls;
+    const overrideCallsAfterOverride = overrideCalls;
+
+    events.length = 0;
+    const abortedToken = engine.setGraph(
+      { input, version: { ...version, data: '3' }, signal: AbortSignal.abort() },
+      { lod: { maxInstances: 1000 } },
+    );
+    currentReturned = abortedToken;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const cancelledEvent = events.find((e) => e.stage === 'cancelled');
+    return {
+      hasMountInstall: mountInstall !== null,
+      defaultCallsAfterMount,
+      overrideInstallMatches,
+      defaultCallsAfterOverride,
+      overrideCallsAfterOverride,
+      defaultCallsAfterAbort: defaultCalls,
+      cancelledMatchesReturned: cancelledEvent?.sameAsReturned ?? false,
+    };
+  });
+  expect(result).toEqual({
+    hasMountInstall: true,
+    defaultCallsAfterMount: 1,
+    overrideInstallMatches: true,
+    defaultCallsAfterOverride: 1,
+    overrideCallsAfterOverride: 1,
+    defaultCallsAfterAbort: 1,
+    cancelledMatchesReturned: true,
+  });
+});
+
+test('rejects setScene when worker teardown detaches the replacement snapshot buffers', async ({
+  page,
+}) => {
+  const handle = await overview(page);
+  const result = await handle.evaluate(({ engine, hooks, options }) => {
+    const { layout } = window.runtimeLab;
+    const snapshot = layout.packScene(
+      layout.layoutGraph({
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [{ id: 'peak', containerId: 'root' }],
+        edges: [],
+        landmarks: [],
+      }).scene,
+    );
+    hooks.onTerminate = () => {
+      structuredClone(snapshot, { transfer: layout.getTransferList(snapshot) });
+    };
+    let message = '';
+    try {
+      engine.setScene(snapshot, options);
+    } catch (error) {
+      message = error instanceof RangeError ? error.message : String(error);
+    }
+    return { message, target: engine.interaction.getTarget('peak') };
+  });
+  expect(result).toEqual({ message: 'Scene changed during preparation', target: null });
+});
+
+test('hashes compiled WorldPack snapshot independently of post-mount host mutations', async ({
+  page,
+}) => {
+  await runtimePage(page);
+  const execution = await page.evaluate(async () => {
+    const lab = window.runtimeLab;
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n0', containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    };
+    const version = { source: 's', view: 'v', data: '1', access: 'a', layout: 'l' };
+    const mutablePack = Object.assign(structuredClone(lab.api.Prisms), {
+      debug: () => 'host method',
+    });
+    let saved: unknown;
+    const engine1 = lab.mount({
+      worldPack: mutablePack,
+      workerFactory: () => {
+        throw new Error('main');
+      },
+      graph: {
+        input,
+        version,
+        onSnapshot(snapshot) {
+          saved = snapshot;
+        },
+      },
+      lod: { maxInstances: 1000 },
+    });
+    // Mutate raw host WorldPack immediately after mount.
+    Object.assign(mutablePack, { id: 'mutated-after-mount' });
+    await new Promise<void>((resolve) => {
+      const check = () => (saved ? resolve() : setTimeout(check, 10));
+      check();
+    });
+    engine1.dispose();
+
+    let restoredExec: string | undefined;
+    const engine2 = lab.mount({
+      worldPack: lab.api.Prisms,
+      workerFactory: () => {
+        throw new Error('main');
+      },
+      graph: {
+        input,
+        version,
+        initialSnapshot: saved as never,
+      },
+      lod: { maxInstances: 1000 },
+      onGraphState(state) {
+        if (state.stage === 'ready') {
+          restoredExec = state.execution;
+        }
+      },
+    });
+    await new Promise<void>((resolve) => {
+      const check = () => (restoredExec ? resolve() : setTimeout(check, 10));
+      check();
+    });
+    engine2.dispose();
+    return restoredExec;
+  });
+  expect(execution).toBe('snapshot');
+});

@@ -5,14 +5,15 @@ import { drain } from '../src/layout/steps.js';
 import {
   captureSnapshot,
   fingerprint,
+  materializeSnapshot,
   saveSnapshot,
   verifySnapshot,
   type StoredGraphSnapshot,
 } from '../src/progressive/cache.js';
-import { produceGraph } from '../src/progressive/delivery.js';
 import { Opening } from '../src/progressive/open.js';
 import type { GraphSource } from '../src/progressive/source.js';
 import { fromWire, wireTransfers } from '../src/progressive/wire.js';
+import { produceGraph } from './produce-graph.js';
 
 const version = { source: 'host', view: 'active', data: '4', access: '7', layout: 'grid' };
 const input = {
@@ -167,8 +168,9 @@ it('checks shared cell lists across unary regions after a cache round trip', asy
   const request = { version, input: graph };
   const key = await fingerprint(request, Prisms, signal);
   const saved = (await saveSnapshot(version, key, result(graph), signal)) as StoredGraphSnapshot;
-  const copy = captureSnapshot(structuredClone(saved), version);
-  assert(typeof copy !== 'string');
+  const captured = captureSnapshot(structuredClone(saved), version);
+  assert(typeof captured !== 'string');
+  const copy = await materializeSnapshot(captured, signal);
   await verifySnapshot(copy, request, Prisms, signal);
   const restored = drain(fromWire(copy.payload, graph));
   assert(restored.phase === 'complete');
@@ -238,7 +240,7 @@ it('authenticates the exact ordered input, world declaration and typed data of a
       index: new Uint8Array(index.buffer),
       overview: overviewIndex.indices,
       cells: model.cells.runs,
-      rows: snapshot.chunks[0]!.nodes.u,
+      rows: snapshot.chunks.nodes.u,
     }[field];
     bytes[0] = bytes[0]! + 1;
     await expect(verifySnapshot(changed, source, Prisms, signal)).rejects.toThrow(/checksum/);
@@ -306,8 +308,9 @@ it('saves and verifies a 10k-node snapshot with a bounded pooled buffer count', 
   expect(wireTransfers(saved.payload).length).toBeLessThanOrEqual(24);
   const captured = captureSnapshot(saved, version);
   assert(typeof captured !== 'string');
-  await verifySnapshot(captured, largeSource, Prisms, signal);
-  const restored = drain(fromWire(captured.payload, largeInput));
+  const materialized = await materializeSnapshot(captured, signal);
+  await verifySnapshot(materialized, largeSource, Prisms, signal);
+  const restored = drain(fromWire(materialized.payload, largeInput));
   assert(restored.phase === 'complete');
   expect(restored.snapshot.nodes).toHaveLength(10_000);
 });

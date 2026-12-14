@@ -207,12 +207,12 @@ export function Workbench() {
     } finally {
       if (measurement.current === controller) {
         measurement.current = null;
-        hud.setQuiet(false);
         try {
           session.apply(latest.current, 'restore');
         } catch (failure) {
           setError(errorMessage(failure));
         }
+        hud.setQuiet(false);
         flushSync(() => {
           setRunning(false);
         });
@@ -284,7 +284,9 @@ export function Workbench() {
             ) : (
               <div className="controls-scroll">
                 <p className="assets-wait">
-                  {graph?.stage === 'overview' || graph?.stage === 'loading'
+                  {(session.isGraph && !graph) ||
+                  graph?.stage === 'overview' ||
+                  graph?.stage === 'loading'
                     ? 'Specimens will appear when the graph is ready.'
                     : 'Reopen the graph in Controls to inspect specimens.'}
                 </p>
@@ -296,6 +298,7 @@ export function Workbench() {
                 settings={settings}
                 runButton={runButton}
                 backend={backend}
+                isGraph={session?.isGraph ?? false}
                 graph={graph}
                 onRevoke={() => session?.revoke()}
                 onReopen={() => session?.apply(latest.current, 'reopen')}

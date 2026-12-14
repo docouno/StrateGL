@@ -2,12 +2,13 @@ import { expect, it, vi } from 'vitest';
 import { FULL } from '../src/layout/detail.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import { produceGraph, type GraphDelivery } from '../src/progressive/delivery.js';
+import type { GraphDelivery } from '../src/progressive/delivery.js';
 import type { RenderBackend, RenderOverlay } from '../src/render/backend.js';
 import * as descriptors from '../src/render/descriptors.js';
-import { prepareGraphScene } from '../src/runtime/scene.js';
+import { prepareGraphScene } from '../src/runtime/graph-scene.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
+import { produceGraph } from './produce-graph.js';
 
 function deliveryFor(phase: GraphDelivery['phase']) {
   const depth = phase === 'complete' ? 513 : 1;
@@ -71,7 +72,7 @@ it('pauses while preparing root ground and rolls back a partial upload for overv
   expect([...pages]).toEqual(['shown']);
 
   const retry = drain(prepareGraphScene(delivery, world, 'next', undefined, lod, backend));
-  const ground = retry.lod!.ground.flat();
+  const ground = retry.lod.ground.flat();
   expect(ground).toHaveLength(total);
   expect(ground.every(({ id }) => pages.has(id))).toBe(true);
 });
@@ -107,12 +108,12 @@ it('stages only root ground for deep complete graphs and uploads child ground la
     ),
   );
   // Only root ground was uploaded eagerly; the 512 nested child ground regions remain lazy.
-  expect(binding.lod!.ground[0]).toHaveLength(1);
-  expect(binding.lod!.ground[1]).toHaveLength(0);
-  expect(binding.lod!.ground[512]).toHaveLength(0);
-  binding.lod!.lazy!.ensureGround(512);
-  expect(binding.lod!.ground[512]).toHaveLength(1);
-  expect(pages.has(binding.lod!.ground[512]![0]!.id)).toBe(true);
+  expect(binding.lod.ground[0]).toHaveLength(1);
+  expect(binding.lod.ground[1]).toHaveLength(0);
+  expect(binding.lod.ground[512]).toHaveLength(0);
+  binding.lod.lazy!.ensureGround(512);
+  expect(binding.lod.ground[512]).toHaveLength(1);
+  expect(pages.has(binding.lod.ground[512]![0]!.id)).toBe(true);
   binding.release(backend as unknown as RenderBackend);
   expect(pages.size).toBe(0);
 });
@@ -178,13 +179,13 @@ it.each([
     );
     // Detail overlays are never uploaded eagerly during cold opening.
     expect(pages).toBe(0);
-    expect(binding.lod!.detail.flat()).toHaveLength(0);
+    expect(binding.lod.detail.flat()).toHaveLength(0);
 
-    binding.lod!.lazy!.ensureDetail(0, 'isometric', FULL);
+    binding.lod.lazy!.ensureDetail(0, 'isometric', FULL);
     const total = nodes * ports * 16;
     expect(outlines).toBe(nodes * 4);
     if (nodes === 1) {
-      expect(binding.lod!.detail.flat()).toHaveLength(1);
+      expect(binding.lod.detail.flat()).toHaveLength(1);
     }
     expect(pages > 1).toBe(split);
     expect(pageSegments.reduce((a, b) => a + b, 0)).toBe(total);

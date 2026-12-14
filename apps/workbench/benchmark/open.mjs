@@ -155,18 +155,33 @@ async function prepare(page, session) {
     await session
       .send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'fullscreen' } })
       .catch(() => {});
-    await page.waitForTimeout(500);
   }
   await page.waitForFunction(
-    ({ width, height, dpr }) =>
-      !document.hidden &&
-      document.hasFocus() &&
-      innerWidth >= width &&
-      innerHeight >= height &&
-      screen.width >= width &&
-      screen.height >= height &&
-      devicePixelRatio === dpr,
-    hardwareViewport,
+    ({ width, height, dpr, settleMs }) => {
+      const ok =
+        !document.hidden &&
+        document.hasFocus() &&
+        innerWidth >= width &&
+        innerHeight >= height &&
+        screen.width >= width &&
+        screen.height >= height &&
+        devicePixelRatio === dpr;
+      const key = `${innerWidth}x${innerHeight}@${devicePixelRatio}`;
+      if (!ok) {
+        window.__openingStable = undefined;
+        return false;
+      }
+      if (!settleMs) {
+        return true;
+      }
+      const now = performance.now();
+      if (!window.__openingStable || window.__openingStable.key !== key) {
+        window.__openingStable = { key, since: now };
+        return false;
+      }
+      return now - window.__openingStable.since >= settleMs;
+    },
+    { ...hardwareViewport, settleMs: diagnostic ? 0 : 500 },
     { timeout: 15000 },
   );
 }
@@ -226,6 +241,7 @@ async function measure({ expected, ...options }, memory) {
       await sample();
     }
     const finish = page.evaluate(start, options);
+    finish.catch(() => {});
     let deadline;
     try {
       const timeout = new Promise((_, reject) => {

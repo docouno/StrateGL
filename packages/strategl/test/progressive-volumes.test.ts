@@ -2,12 +2,12 @@ import { expect, it } from 'vitest';
 import { COARSE, FULL } from '../src/layout/detail.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
-import { produceGraph } from '../src/progressive/delivery.js';
 import type { RenderChunk } from '../src/render/backend.js';
 import * as descriptors from '../src/render/descriptors.js';
-import { prepareGraphScene } from '../src/runtime/scene.js';
+import { prepareGraphScene } from '../src/runtime/graph-scene.js';
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
+import { produceGraph } from './produce-graph.js';
 
 function volumeRows(chunk: RenderChunk): number {
   let count = 0;
@@ -73,9 +73,9 @@ it.each([
       ),
     );
     // Detail volume pages remain unbuilt until requested for a terminal region.
-    expect(binding.lod!.detail.flat()).toHaveLength(0);
+    expect(binding.lod.detail.flat()).toHaveLength(0);
 
-    const lazy = binding.lod!.lazy!;
+    const lazy = binding.lod.lazy!;
     for (let part = 0; part < delivery.model.regions.length; part++) {
       if (delivery.model.regions[part]!.rows.length > 0) {
         lazy.ensureDetail(part, 'plan', COARSE);
@@ -83,7 +83,7 @@ it.each([
         lazy.ensureDetail(part, 'isometric', FULL);
       }
     }
-    const detail = binding.lod!.detail.flat();
+    const detail = binding.lod.detail.flat();
     const total = detail.reduce((sum, page) => sum + installed.get(page.full)!, 0);
     expect(total).toBe(nodes * boxes);
     for (const page of detail) {

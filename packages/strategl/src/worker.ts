@@ -25,4 +25,20 @@ export type {
   SummaryRegion,
   SummaryShape,
 } from './layout/summary.js';
-export type * from './world/types.js';
+export type { ResourceId, SrgbColor } from './render/backend.js';
+export type { ViewMode } from './viewport/geometry.js';
+export type {
+  Assembly,
+  AssemblyBox,
+  AssemblyPoint,
+  AssemblySize,
+  AssemblyStage,
+  AssemblyVariant,
+  AssemblyVariantRef,
+  WorldFieldConfig,
+  WorldMaterials,
+  WorldMaterialTile,
+  WorldPack,
+  WorldPalette,
+  WorldTheme,
+} from './world/types.js';

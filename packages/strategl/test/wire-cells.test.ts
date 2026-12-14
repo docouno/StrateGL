@@ -10,12 +10,11 @@ import {
   verifySnapshot,
   type StoredGraphSnapshot,
 } from '../src/progressive/cache.js';
-import { produceGraph } from '../src/progressive/delivery.js';
 import { fromWire, toWire, wireTransfers } from '../src/progressive/wire.js';
 import { decodeCells, encodeCells } from '../src/progressive/wire-cells.js';
 import { prepareBlocks } from '../src/runtime/summary-blocks.js';
-import { transferList } from '../src/worker/protocol.js';
 import { Prisms } from '../src/world/prisms.js';
+import { produceGraph } from './produce-graph.js';
 
 function registrations(regions: readonly SummaryRegion[]) {
   let uploads = 0;
@@ -57,7 +56,7 @@ it('retains the same block pages and upload budget after a worker transfer', () 
   const result = complete(graph);
   const direct = registrations(result.model.regions);
   const wire = toWire(result);
-  const received = drain(fromWire(structuredClone(wire, { transfer: transferList(wire) }), graph));
+  const received = drain(fromWire(structuredClone(wire, { transfer: wireTransfers(wire) }), graph));
   expect(received.phase === 'complete' && registrations(received.model.regions)).toEqual(direct);
 });
 

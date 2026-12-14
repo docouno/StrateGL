@@ -8,9 +8,10 @@ import { listenForAbort, stopWork } from './abort.js';
 import {
   captureSnapshot,
   fingerprint,
+  materializeSnapshot,
   saveSnapshot,
   verifySnapshot,
-  type StoredGraphSnapshot,
+  type CapturedGraphSnapshot,
 } from './cache.js';
 import type { CompleteDelivery, GraphDelivery } from './produce.js';
 import {
@@ -19,6 +20,7 @@ import {
   type GraphSource,
   type GraphState,
   type GraphVersion,
+  type WorkerLike,
 } from './source.js';
 import { runSteps } from './steps.js';
 import { verifyCachedDelivery } from './validate-delivery.js';
@@ -29,6 +31,7 @@ type Update = Exclude<GraphState, { stage: 'revoked' }>;
 interface OpeningHost {
   readonly pack: WorldPack;
   readonly heightSpec: HeightSpec;
+  readonly defaultWorkerFactory?: () => WorkerLike;
   readonly state: (event: GraphState) => void;
   readonly receive: (delivery: GraphDelivery, targets?: ValidatedTargetData) => void;
   readonly discard: () => void;
@@ -51,7 +54,7 @@ export class Opening {
   private status: 'active' | 'published' | 'ended' = 'active';
   private source: GraphSource | undefined;
   private key: string | undefined;
-  private snapshot: StoredGraphSnapshot | undefined;
+  private snapshot: CapturedGraphSnapshot | undefined;
   private cacheError: string | undefined;
 
   private readonly host: OpeningHost;
@@ -73,13 +76,14 @@ export class Opening {
       this.source = undefined;
       return;
     }
-    const { input, layout, onSnapshot, workerFactory, initialSnapshot } = value;
+    const { input, layout, onSnapshot, initialSnapshot } = value;
     check(!!input && typeof input === 'object', 'Missing graph input');
     prepare(input);
     check(
       onSnapshot === undefined || typeof onSnapshot === 'function',
       'Invalid snapshot callback',
     );
+    const workerFactory = value.workerFactory ?? this.host.defaultWorkerFactory;
     this.source = {
       input,
       version: this.version,
@@ -144,29 +148,34 @@ export class Opening {
   }
 
   private load(source: GraphSource): void {
-    const cached = this.snapshot!;
+    const captured = this.snapshot!;
     this.snapshot = undefined;
     const retry = (error: unknown) => this.compute(this.message(error));
-    void verifySnapshot(cached, source, this.host.pack, this.work.signal).then(() => {
-      function* restore(): Generator<
-        void,
-        { result: CompleteDelivery; targets: ValidatedTargetData }
-      > {
-        const restored = yield* fromWire(cached.payload, source.input);
-        check(restored.phase === 'complete', 'Invalid cached graph phase');
-        const targets = yield* verifyCachedDelivery(restored, source.input, source.layout ?? {});
-        return { result: restored, targets };
-      }
-      runSteps(
-        restore(),
-        ({ result, targets }) => {
-          this.key = cached.fingerprint;
-          this.host.receive(result, targets);
-        },
-        retry,
-        this.work.signal,
-      );
-    }, retry);
+    void materializeSnapshot(captured, this.work.signal)
+      .then(async (cached) => {
+        await verifySnapshot(cached, source, this.host.pack, this.work.signal);
+        return cached;
+      })
+      .then((cached) => {
+        function* restore(): Generator<
+          void,
+          { result: CompleteDelivery; targets: ValidatedTargetData }
+        > {
+          const restored = yield* fromWire(cached.payload, source.input);
+          check(restored.phase === 'complete', 'Invalid cached graph phase');
+          const targets = yield* verifyCachedDelivery(restored, source.input, source.layout ?? {});
+          return { result: restored, targets };
+        }
+        runSteps(
+          restore(),
+          ({ result, targets }) => {
+            this.key = cached.fingerprint;
+            this.host.receive(result, targets);
+          },
+          retry,
+          this.work.signal,
+        );
+      }, retry);
   }
 
   private compute(rejection = this.cacheError): void {
@@ -227,7 +236,7 @@ export class Opening {
         return;
       }
       try {
-        this.notify('ready', existingKey ? undefined : this.cacheError);
+        this.notify('ready');
       } finally {
         if (save && saveSource && !signal.aborted) {
           const resolveKey = existingKey

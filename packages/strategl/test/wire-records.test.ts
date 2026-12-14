@@ -3,10 +3,9 @@ import { layoutGraph, packScene, type LayoutGraph } from '../src/layout.js';
 import { readGraph } from '../src/layout/graph.js';
 import { drain } from '../src/layout/steps.js';
 import { validateSnapshotSteps } from '../src/layout/validate-snapshot.js';
-import { produceGraph } from '../src/progressive/delivery.js';
-import { validateDelivery } from '../src/progressive/validate-delivery.js';
-import { fromWire, toWire } from '../src/progressive/wire.js';
-import { transferList } from '../src/worker/protocol.js';
+import { verifyWorkerDelivery } from '../src/progressive/validate-delivery.js';
+import { fromWire, toWire, wireTransfers } from '../src/progressive/wire.js';
+import { heightsMetaFor, produceGraph } from './produce-graph.js';
 
 function example() {
   const attributes = { value: 7 };
@@ -38,7 +37,7 @@ it('reuses captured records for detail while keeping host and overview data inde
   if (result.phase !== 'complete') {
     throw new Error('Expected full snapshot');
   }
-  drain(validateDelivery(result, source, {}, undefined, overview));
+  drain(verifyWorkerDelivery(result, source, {}, heightsMetaFor(source), overview));
   for (const table of ['nodes', 'landmarks'] as const) {
     const row = result.snapshot[table][0]!;
     const host = graph[table][0]!;
@@ -71,7 +70,7 @@ it('preserves shared cell lists through a worker transfer and checks every regio
   expect(root!.cells).toBe(leaf!.cells);
   Object.assign(middle!, { cells: [...root!.cells] });
   const message = toWire(complete);
-  const wire = structuredClone(message, { transfer: transferList(message) });
+  const wire = structuredClone(message, { transfer: wireTransfers(message) });
   if (wire.phase !== 'complete') {
     throw new Error('Expected full geometry');
   }
@@ -79,7 +78,7 @@ it('preserves shared cell lists through a worker transfer and checks every regio
   if (result.phase !== 'complete') {
     throw new Error('Expected full snapshot');
   }
-  drain(validateDelivery(result, graph, {}));
+  drain(verifyWorkerDelivery(result, graph, {}, heightsMetaFor(graph)));
   for (const regions of [wire.model.regions, result.model.regions]) {
     expect(regions[0]!.cells).toBe(regions[2]!.cells);
     expect(regions[0]!.cells).not.toBe(regions[1]!.cells);
@@ -170,15 +169,16 @@ it('restores geometry in placement order with no source names or ports in either
     }
     const message = toWire(result);
     expect(JSON.stringify(message)).not.toContain('source-');
-    const wire = structuredClone(message, { transfer: transferList(message) });
+    const wire = structuredClone(message, { transfer: wireTransfers(message) });
     replies.push(drain(fromWire(wire, input)));
   }
   const [first, last] = replies;
   if (first?.phase !== 'overview' || last?.phase !== 'complete') {
     throw new Error('Expected both deliveries');
   }
-  drain(validateDelivery(first, input, {}));
-  drain(validateDelivery(last, input, {}, undefined, first));
+  const inputMeta = heightsMetaFor(input);
+  drain(verifyWorkerDelivery(first, input, {}, inputMeta));
+  drain(verifyWorkerDelivery(last, input, {}, inputMeta, first));
   expect(first.root.peak).toMatchObject({
     fragmentIndex: 1,
     fragmentId: 'p:' + child,
