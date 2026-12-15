@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GraphState, RenderBackendState } from 'strategl';
 import type * as Benchmark from './benchmark.js';
 import { Controls } from './Controls.js';
-import type { PerfMonitor } from './perf-monitor.js';
+import { PerfMonitor } from './perf-monitor.js';
 import type { openSession } from './session.js';
 import { defaultSettings, type Settings } from './settings.js';
 import { Workbench } from './Workbench.js';
@@ -176,6 +176,8 @@ it('treats a restarting graph with graph===null as preparing in Assets and Contr
     const onRun = vi.fn();
     render(
       <Controls
+        session={null}
+        monitor={new PerfMonitor()}
         settings={{
           ...defaultSettings,
           scene: 'progressive-100k',

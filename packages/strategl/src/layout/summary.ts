@@ -1,4 +1,4 @@
-import { check } from '../guards.js';
+import { check, typedArrayLength } from '../guards.js';
 import type { RowAddress } from './handle.js';
 import type { PackedColumnsResult } from './pack.js';
 import { SPATIAL_NODE_SIZE } from './packed-tree.js';
@@ -295,19 +295,41 @@ export function buildSummaries(
 ): SummaryModel {
   const { fragments } = snapshot;
   check(
-    !snapshot.corridorIds.length && !snapshot.edgeSpans.startU.length,
+    !snapshot.corridorIds.length && !typedArrayLength(snapshot.edgeSpans.startU),
     'Summary regions do not support corridors or routed edges',
   );
   const byId = new Map<string, Leaf>();
   const direct = Array.from({ length: fragments.length }, (): SummaryRow[] => []);
   const leaves = new Array<Leaf>(snapshot.nodes.length + snapshot.landmarks.length);
-  for (const [index, chunk] of snapshot.chunks.entries()) {
+  for (let index = 0; index < snapshot.chunks.length; index++) {
+    const chunk = snapshot.chunks[index]!;
     for (const kind of ['nodes', 'landmarks'] as const) {
       const columns = chunk[kind];
-      for (let row = 0; row < columns.entityIndex.length; row++) {
-        const entity = columns.entityIndex[row]!;
+      for (let row = 0, count = typedArrayLength(columns.entityIndex); row < count; row++) {
+        const originU = chunk.origin[0];
+        const originV = chunk.origin[1];
+        const entity = columns.entityIndex[row];
+        const fragmentIndex = columns.fragmentIndex[row];
+        const localU = columns.u[row];
+        const localV = columns.v[row];
+        const baseZ = columns.baseZ[row];
+        const spanU = columns.spanU[row];
+        const spanV = columns.spanV[row];
+        const heightEnvelope = columns.heightEnvelope[row];
+        check(
+          originU !== undefined &&
+            originV !== undefined &&
+            entity !== undefined &&
+            fragmentIndex !== undefined &&
+            localU !== undefined &&
+            localV !== undefined &&
+            baseZ !== undefined &&
+            spanU !== undefined &&
+            spanV !== undefined &&
+            heightEnvelope !== undefined,
+          'Invalid or detached snapshot chunk',
+        );
         const { id, containerId, ports } = snapshot[kind][entity]!;
-        const fragmentIndex = columns.fragmentIndex[row]!;
         const fragment = fragments[fragmentIndex]!;
         check(fragment.logicalContainerId === containerId, 'Invalid summary owner');
         const address = { chunk: index, kind, row };
@@ -319,11 +341,11 @@ export function buildSummaries(
           fragmentId: fragment.fragmentId,
           rank: kind === 'nodes' ? entity : snapshot.nodes.length + entity,
           ...(kind === 'landmarks' ? { landmarkKind: snapshot.landmarks[entity]!.kind } : {}),
-          u: chunk.origin[0]! + columns.u[row]!,
-          v: chunk.origin[1]! + columns.v[row]!,
-          spanU: columns.spanU[row]!,
-          spanV: columns.spanV[row]!,
-          heightEnvelope: columns.heightEnvelope[row]!,
+          u: originU + localU,
+          v: originV + localV,
+          spanU,
+          spanV,
+          heightEnvelope,
           height: height(address),
         };
         checkHeight(peak.height, peak.heightEnvelope);
@@ -334,26 +356,20 @@ export function buildSummaries(
           heightSum: peak.height,
           peak,
         };
-        check(columns.baseZ[row] === 0, 'Expected a grounded summary object');
+        check(baseZ === 0, 'Expected a grounded summary object');
         checkGridBox(peak, fragment);
         check(
-          peak.u - chunk.origin[0]! === columns.u[row] &&
-            peak.v - chunk.origin[1]! === columns.v[row],
+          peak.u - originU === localU && peak.v - originV === localV,
           'Summary origin loses local precision',
         );
-        check(
-          peak.heightEnvelope <= fragment.bounds.maxHeightZ,
-          'Summary bounds exclude a height envelope',
-        );
+        const maxFragmentZ = fragment.bounds.maxHeightZ;
         let maxPortZ = 0;
-        for (const port of ports) {
-          const z = port.z;
-          check(z <= fragment.bounds.maxHeightZ, 'Summary bounds exclude a port');
-          maxPortZ = Math.max(maxPortZ, z);
+        check(peak.heightEnvelope <= maxFragmentZ, 'Summary bounds exclude a height envelope');
+        for (let p = 0; p < ports.length; p++) {
+          maxPortZ = Math.max(maxPortZ, ports[p]!.z);
+          check(maxPortZ <= maxFragmentZ, 'Summary bounds exclude a port');
         }
-        // Keep the packed height on the public peak even when a port extends its bounds.
-        const directRow: SummaryRow = maxPortZ > peak.heightEnvelope ? { ...peak, maxPortZ } : peak;
-        direct[fragmentIndex]!.push(directRow);
+        direct[fragmentIndex]!.push(maxPortZ > peak.heightEnvelope ? { ...peak, maxPortZ } : peak);
         byId.set(id, leaf);
         leaves[peak.rank] = leaf;
       }

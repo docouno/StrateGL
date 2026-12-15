@@ -12,6 +12,12 @@ Expand **Performance and state** to compare the last presented detail, exact vis
 
 For the [summary and LOD experiment](adr/004-spatial-summaries.md), open `/?spike=lod` to compare two synchronized views.
 
+## Shared corridors
+
+Open `/?scene=shared-corridors&drawer=controls` at 1280 × 720 or larger. Select an object. Under **Highlight edge**, choose **A** to follow `tower.west` through the common corridor to `hall.west`. Switch to **B** for the corner entrance `depot.corner`. The two lines share a stretch across the chunk boundary at v = 16. The old branch disappears and the camera and selection stay put. Try both Plan and Isometric.
+
+Choose **Blocked** for an outward connection from the enclosing root to the tower. The line clears and the caption reports `blocked`. Choose **A** again and zoom out until its ends collapse. The caption changes to `hidden`. Zoom back in to restore the route or choose **Off** to remove the request. Pressed state reflects the active request (`highlightedEdgeId`), while the caption reports [the last presented frame](engine.md#highlight-one-edge). During context loss the control waits for the next frame and the request survives restoration. If the renderer fails or is disposed, the edge buttons are disabled and announce that the renderer is unavailable. The choice is local to this scene installation.
+
 ## Progressive opening
 
 Open `/?scene=progressive-mixed&mode=plan&motion=reduce`. This small graph uses the packaged Worker. The graph status above the HUD shows the actual execution path. It can go straight from loading to ready if the full result arrives before the first frame. The root and the promoted tower are selectable during the overview. At full detail, compare `tower` in the nested branch and the wide `low` node. Both have a height envelope of four units and use different Prisms growth stages. Switch to isometric and inspect the same selection.
@@ -50,7 +56,7 @@ Copy the address bar to share the controls and the preset's initial framing. For
 
 | Query | Values | Default |
 | --- | --- | --- |
-| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
+| `scene` | `prisms-100`, `prisms-10k`, `multi-footprint`, `nested-graph`, `shared-corridors`, `progressive-mixed`, `progressive-100k`, `precomputed`, `spatial-summaries`, `lod-regions`, `lod-uneven`, `lod-deep`, `lod-flat-100k`, `far-coords` | `prisms-10k` |
 | `mode` | `isometric`, `plan` | `isometric` |
 | `pack` | `prisms` | `prisms` |
 | `drawer` | `closed`, `assets`, `controls` | `closed` |

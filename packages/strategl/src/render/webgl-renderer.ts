@@ -1,3 +1,4 @@
+import { pointAt } from '../segment.js';
 import { LodPass, type LodTransition } from './lod-pass.js';
 import { srgbToLinear } from '../color.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
@@ -152,16 +153,6 @@ interface ChunkMesh {
 }
 
 type ViewUniforms = Record<ViewUniform, WebGLUniformLocation | null>;
-
-function pointAt(start: number, end: number, t: number): number {
-  if (t === 0) {
-    return start;
-  }
-  if (t === 1) {
-    return end;
-  }
-  return t <= 0.5 ? start + t * (end - start) : end + (1 - t) * (start - end);
-}
 
 // Each endpoint stores local U, local V and projected height in high and low words.
 function packEndpoints(

@@ -56,12 +56,11 @@ export function forEachDense(
     throw new RangeError(`Expected an array for ${context}`);
   }
   const items: readonly unknown[] = value;
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (item === undefined && !Object.hasOwn(items, i)) {
+  for (let i = 0, count = items.length; i < count; i++) {
+    if (!Object.hasOwn(items, i)) {
       throw new RangeError(`Sparse entry at index ${i} in ${context}`);
     }
-    visit(item, i);
+    visit(items[i], i);
   }
 }
 
@@ -162,7 +161,7 @@ export function isResizableArrayBuffer(buffer: ArrayBuffer): boolean {
   return arrayBufferResizableGetter?.call(buffer) === true;
 }
 
-export const canCheckDetachedArrayBuffer: boolean = arrayBufferDetachedGetter !== undefined;
+const canCheckDetachedArrayBuffer: boolean = arrayBufferDetachedGetter !== undefined;
 
 export function isDetachedArrayBuffer(buffer: ArrayBuffer): boolean {
   return arrayBufferDetachedGetter!.call(buffer);
@@ -194,17 +193,35 @@ export function readAttachedArrayBuffer(buffer: unknown): ArrayBuffer {
   return buffer;
 }
 
+function isBufferList(
+  entry: ArrayBuffer | readonly ArrayBuffer[],
+): entry is readonly ArrayBuffer[] {
+  return Array.isArray(entry);
+}
+
+function isSingleBufferAttached(buffer: ArrayBuffer): boolean {
+  return canCheckDetachedArrayBuffer
+    ? !isDetachedArrayBuffer(buffer)
+    : isAttachedArrayBuffer(buffer);
+}
+
+export function isBufferAttached(entry: ArrayBuffer | readonly ArrayBuffer[]): boolean {
+  if (!isBufferList(entry)) {
+    return isSingleBufferAttached(entry);
+  }
+  for (let i = 0; i < entry.length; i++) {
+    if (!isSingleBufferAttached(entry[i]!)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function assertBuffersAttached(
-  buffers: readonly (ArrayBuffer | null)[],
+  buffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[],
   message: string,
 ): void {
   for (let i = 0; i < buffers.length; i++) {
-    const buf = buffers[i]!;
-    if (buf !== null) {
-      check(
-        canCheckDetachedArrayBuffer ? !isDetachedArrayBuffer(buf) : isAttachedArrayBuffer(buf),
-        message,
-      );
-    }
+    check(isBufferAttached(buffers[i]!), message);
   }
 }

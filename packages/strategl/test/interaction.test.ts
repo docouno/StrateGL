@@ -1434,103 +1434,42 @@ it('accepts prototype-like IDs and exposes frozen target descriptors', () => {
   expect(controller.getTarget('toString')).toBeNull();
 });
 
-it('drops stale commits when snapshot or hit getters reenter setScene during commands', () => {
-  function trapChunks(snapshot: SceneSnapshot, onRead: () => void): SceneSnapshot {
-    let armed = false;
-    const realChunks = snapshot.chunks;
-    const wrapped = { ...snapshot };
-    Object.defineProperty(wrapped, 'chunks', {
-      enumerable: true,
-      get() {
-        if (armed) {
-          armed = false;
-          onRead();
-        }
-        return realChunks;
-      },
-    });
-    return Object.assign(wrapped, {
-      arm() {
-        armed = true;
-      },
-    });
-  }
-
-  // 1. setFocus reentering setScene via snapshot getter must keep the newer scene.
-  const sB = packScene(withNeighbor(sampleScene(), 'onlyB'));
-  const focusEvents: FocusChangeEvent[] = [];
-  const sA1 = trapChunks(packScene(sampleScene()), () => ctrl1.setScene(sB)) as SceneSnapshot & {
-    arm(): void;
+it('uses captured chunks for commands and drops stale scenes and hits during reentry', () => {
+  const snapshot = packScene(sampleScene());
+  const chunks = vi.fn(() => snapshot.chunks);
+  const wrapped = {
+    ...snapshot,
+    get chunks() {
+      return chunks();
+    },
   };
-  const ctrl1 = createInteractionController({
-    snapshot: sA1,
-    onFocusChange: (e) => focusEvents.push(e),
-  });
-  sA1.arm();
-  ctrl1.setFocus('a');
-  expect(ctrl1.snapshot).toBe(sB);
-  expect(ctrl1.focusedId).toBeNull();
-  expect(focusEvents).toEqual([]);
+  const ctrl = createInteractionController({ snapshot: wrapped });
+  ctrl.setFocus('a');
+  ctrl.select('a');
+  ctrl.setHover('a');
+  expect([ctrl.focusedId, ctrl.selection, ctrl.hoveredId]).toEqual(['a', ['a'], 'a']);
+  expect(chunks).toHaveBeenCalledTimes(1);
 
-  // 2. setScene(sB) reentering setScene(sC) inside commit must keep sC.
+  const sB = packScene(withNeighbor(sampleScene(), 'onlyB'));
+  // A scene installed during validation supersedes the outer setScene call.
   const sC = packScene(withNeighbor(sampleScene(), 'onlyC'));
   const sB2 = { ...packScene(sampleScene()) };
   const ctrl2 = createInteractionController({
     snapshot: packScene(sampleScene()),
     defaultSelection: ['a'],
   });
-  // buildTargetIndex reads chunks once; commit's buildHighlights reads chunks again.
   const realChunksB2 = sB2.chunks;
-  let chunkReads = 0;
-  let reenteredB2 = false;
   Object.defineProperty(sB2, 'chunks', {
     enumerable: true,
     get() {
-      if (++chunkReads === 2) {
-        reenteredB2 = true;
-        ctrl2.setScene(sC);
-      }
+      ctrl2.setScene(sC);
       return realChunksB2;
     },
   });
   ctrl2.setScene(sB2);
-  expect(reenteredB2).toBe(true);
   expect(ctrl2.snapshot).toBe(sC);
 
-  // 3. select reentering setScene during targetFor must keep the newer scene and emit no stale event.
-  const selEvents: SelectionChangeEvent[] = [];
-  const sA3 = trapChunks(packScene(sampleScene()), () => ctrl3.setScene(sB)) as SceneSnapshot & {
-    arm(): void;
-  };
-  const ctrl3 = createInteractionController({
-    snapshot: sA3,
-    onSelectionChange: (e) => selEvents.push(e),
-  });
-  sA3.arm();
-  ctrl3.select('a');
-  expect(ctrl3.snapshot).toBe(sB);
-  expect(ctrl3.selection).toEqual([]);
-  expect(selEvents).toEqual([]);
-
-  // 4. setHover (uncontrolled and controlled) reentering setScene must keep the newer scene.
-  for (const controlled of [false, true]) {
-    const hoverEvents: HoverChangeEvent[] = [];
-    const sA4 = trapChunks(packScene(sampleScene()), () => ctrl4.setScene(sB)) as SceneSnapshot & {
-      arm(): void;
-    };
-    const ctrl4 = createInteractionController({
-      snapshot: sA4,
-      ...(controlled ? { hover: null } : {}),
-      onHoverChange: (e) => hoverEvents.push(e),
-    });
-    sA4.arm();
-    ctrl4.setHover('a');
-    expect(ctrl4.snapshot).toBe(sB);
-    expect(ctrl4.hoveredId).toBeNull();
-    expect(hoverEvents).toEqual([]);
-  }
-
-  // 5. applyClickHit and applyHoverHit when a hit getter reenters setScene must abort cleanly.
+  // A hit getter that replaces the scene must suppress stale events.
   const clickEvents: SelectionChangeEvent[] = [];
   const bgEvents: BackgroundClickEvent[] = [];
   const hoverHitEvents: HoverChangeEvent[] = [];
@@ -1554,7 +1493,7 @@ it('drops stale commits when snapshot or hit getters reenter setScene during com
       z: 0,
     },
   } as unknown as SnapshotPickResult;
-  ctrl5.applyClickHit(trappedHit);
+  expect(() => ctrl5.applyClickHit(trappedHit)).toThrow('Scene changed during pick validation');
   expect(ctrl5.snapshot).toBe(sB);
   expect(clickEvents).toEqual([]);
   expect(bgEvents).toEqual([]);
@@ -1576,7 +1515,9 @@ it('drops stale commits when snapshot or hit getters reenter setScene during com
       z: 0,
     },
   } as unknown as SnapshotPickResult;
-  ctrl6.applyHoverHit(trappedHoverHit);
+  expect(() => ctrl6.applyHoverHit(trappedHoverHit)).toThrow(
+    'Scene changed during pick validation',
+  );
   expect(ctrl6.snapshot).toBe(sB);
   expect(hoverHitEvents).toEqual([]);
 });
@@ -1614,49 +1555,56 @@ it('reads options.invalidate once when standalone and skips it when overridden',
   expect(overrideInvalidate).toHaveBeenCalledTimes(1);
 });
 
+it('rolls back a presentation that cannot stabilize after repeated interaction changes', () => {
+  const snapshot = packScene(sampleScene());
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot, interaction: { defaultSelection: ['root'] } },
+    () => true,
+  );
+  const next = packScene(withNeighbor(sampleScene(), 'only2'));
+  const targets = buildTargetIndex(next);
+  const fragment = targets.snapshot.fragments[0]!;
+  const { u } = fragment;
+  let changes = 0;
+  Object.defineProperty(fragment, 'u', {
+    configurable: true,
+    get() {
+      controller.setHover(++changes % 2 ? 'a' : 'b');
+      return u;
+    },
+  });
+  expect(() => presentation.setScene(targets)).toThrow(/Scene changed during preparation/);
+  expect(changes).toBeGreaterThanOrEqual(8);
+  expect(controller.snapshot).toBe(snapshot);
+  expect(controller.getTarget('only2')).toBeNull();
+  Object.defineProperty(fragment, 'u', { value: u });
+  presentation.setScene(targets);
+  expect(controller.getTarget('only2')?.id).toBe('only2');
+});
+
 it('commits setScene across reentrant interaction mutations, distinguishes prepare abort from empty patch, and retries native applyHoverHit', () => {
-  // 1. Reentrant revision++ (ctrl.select) inside s2.chunks getter must retry and commit s2.
+  // Selection changed during validation must carry into the new scene.
   const s1 = packScene(sampleScene());
   const s2 = { ...packScene(withNeighbor(sampleScene(), 'only2')) };
   const realChunks2 = s2.chunks;
   let reads2 = 0;
-  let mutatedOnce = false;
   const ctrl = createInteractionController({ snapshot: s1, defaultSelection: ['a'] });
   Object.defineProperty(s2, 'chunks', {
     enumerable: true,
     get() {
-      if (++reads2 === 2 && !mutatedOnce) {
-        mutatedOnce = true;
-        ctrl.select('b');
-      }
+      reads2++;
+      ctrl.select('b');
       return realChunks2;
     },
   });
   ctrl.setScene(s2);
-  expect(mutatedOnce).toBe(true);
+  expect(reads2).toBe(1);
   expect(ctrl.snapshot).toBe(s2);
   expect(ctrl.selection).toEqual(['b']);
 
-  // Oscillating getter that mutates revision on every commit attempt must fail explicitly rather than silently dropping s2.
-  const sOsc = { ...packScene(sampleScene()) };
-  const realOsc = sOsc.chunks;
-  let oscReads = 0;
-  const ctrlOsc = createInteractionController({ snapshot: s1, defaultSelection: ['a'] });
-  Object.defineProperty(sOsc, 'chunks', {
-    enumerable: true,
-    get() {
-      if (++oscReads >= 2) {
-        ctrlOsc.select(oscReads % 2 === 0 ? 'b' : 'a');
-      }
-      return realOsc;
-    },
-  });
-  expect(() => ctrlOsc.setScene(sOsc)).toThrow(/Scene changed during preparation/);
-
-  // 2. presentation.prepare returns false (not null) on highlight-neutral reentrant abort, and commit ignores stale frames without mutating view.
-  const sPrep = { ...packScene(sampleScene()) };
-  const realPrep = sPrep.chunks;
-  let armPrep = false;
+  // A reentrant change during presentation must invalidate even an empty patch.
+  const sPrep = packScene(sampleScene());
+  let armPrep = true;
   let prepSyncCount = 0;
   const invalidatePrep = vi.fn();
   const { controller: prepCtrl, presentation: prepPres } = createInteractionControllerWithLifetime(
@@ -1667,20 +1615,15 @@ it('commits setScene across reentrant interaction mutations, distinguishes prepa
     },
     () => true,
   );
-  Object.defineProperty(sPrep, 'chunks', {
-    enumerable: true,
-    get() {
-      if (armPrep) {
-        armPrep = false;
-        prepSyncCount++;
-        prepCtrl.sync({ selection: ['ghost'] });
-      }
-      return realPrep;
-    },
-  });
   const hitB = hitFor(ctrl, 'b');
-  armPrep = true;
-  const visibleA = vi.fn((id: string) => id === 'a');
+  const visibleA = vi.fn((id: string) => {
+    if (armPrep) {
+      armPrep = false;
+      prepSyncCount++;
+      prepCtrl.sync({ selection: ['ghost'] });
+    }
+    return id === 'a';
+  });
   const viewA = {
     slots: [0],
     unsupported: false,
@@ -1705,10 +1648,8 @@ it('commits setScene across reentrant interaction mutations, distinguishes prepa
   expect(prepPres.prepare(viewA)).toBeNull();
   expect(visibleA).toHaveBeenCalledTimes(3);
 
-  // 3. Native applyHoverHit retries via invalidate when hitTarget aborts on highlight-neutral reentrancy.
-  const sHover = { ...packScene(sampleScene()) };
-  const realHover = sHover.chunks;
-  let armHover = false;
+  // Native hover retries when the hit getter changes controlled selection.
+  const sHover = packScene(sampleScene());
   const invalidateHover = vi.fn();
   const { controller: hoverCtrl } = createInteractionControllerWithLifetime(
     {
@@ -1718,18 +1659,15 @@ it('commits setScene across reentrant interaction mutations, distinguishes prepa
     },
     () => true,
   );
-  Object.defineProperty(sHover, 'chunks', {
-    enumerable: true,
-    get() {
-      if (armHover) {
-        armHover = false;
-        hoverCtrl.sync({ selection: ['ghost'] });
-      }
-      return realHover;
-    },
-  });
   const hitA = hitFor(ctrl, 'a');
-  armHover = true;
-  dispatchInput(hoverCtrl, (input) => input.applyHoverHit(hitA));
+  dispatchInput(hoverCtrl, (input) =>
+    input.applyHoverHit({
+      ...hitA,
+      get geometryRevision() {
+        hoverCtrl.sync({ selection: ['ghost'] });
+        return hitA.geometryRevision;
+      },
+    }),
+  );
   expect(invalidateHover).toHaveBeenCalledTimes(1);
 });

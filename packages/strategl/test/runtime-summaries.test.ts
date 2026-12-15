@@ -37,8 +37,7 @@ function prepare(scene: PlacedScene, lod = false) {
     snapshot,
     world,
     'test',
-    undefined,
-    lod ? { maxInstances: 1_000_000 } : undefined,
+    lod ? { lod: { maxInstances: 1_000_000 } } : {},
   );
   const pages = new Map<string, RenderChunk>();
   const overlays = new Map<string, RenderOverlay>();
@@ -983,13 +982,15 @@ it('rejects nongrid data only with a budget, before a page can be installed', ()
     })),
   ]) {
     expect(() =>
-      prepareScene(snapshot, world, 'test', undefined, lod as { maxInstances: number }),
+      prepareScene(snapshot, world, 'test', { lod: lod as { maxInstances: number } }),
     ).toThrow(/maxInstances/);
   }
   let reads = 0;
-  const binding = prepareScene(snapshot, world, 'test', undefined, {
-    get maxInstances() {
-      return ++reads;
+  const binding = prepareScene(snapshot, world, 'test', {
+    lod: {
+      get maxInstances() {
+        return ++reads;
+      },
     },
   });
   expect(binding.lod?.budget).toBe(1);

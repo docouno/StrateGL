@@ -56,7 +56,7 @@ export class DrawnSupport {
 
 export function drawProbe(snapshot: SceneSnapshot) {
   const world = compileWorldPack(Prisms);
-  const binding = prepareScene(snapshot, world, 'flat', undefined, { maxInstances: 32_000 });
+  const binding = prepareScene(snapshot, world, 'flat', { lod: { maxInstances: 32_000 } });
   return drawPrepared(binding);
 }
 

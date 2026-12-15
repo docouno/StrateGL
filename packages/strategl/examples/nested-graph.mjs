@@ -1,4 +1,4 @@
-import { buildSpatialIndex, layoutGraph, packScene } from 'strategl/layout';
+import { buildSpatialIndex, createEdgeRouter, layoutGraph, packScene } from 'strategl/layout';
 
 function node(id, containerId, width = 1) {
   return {
@@ -10,7 +10,7 @@ function node(id, containerId, width = 1) {
   };
 }
 
-const { scene, leaves } = layoutGraph({
+const layout = layoutGraph({
   containers: [
     { id: 'root', parentId: null },
     { id: 'wrap', parentId: 'root' },
@@ -31,11 +31,16 @@ const { scene, leaves } = layoutGraph({
   ],
 });
 
+const { scene, leaves } = layout;
+const result = createEdgeRouter(layout).route('cross');
+if (result.status === 'blocked') {
+  throw new Error('Expected the direct block to reach its sibling');
+}
 const direct = scene.nodes.find((item) => item.id === 'direct');
 const placement = scene.placements.find((item) => item.entityId === direct.id);
 const leaf = leaves.find((item) => item.logicalContainerId === direct.containerId);
 const { grid } = leaf;
-const snapshot = packScene(scene);
+const snapshot = packScene(layout);
 const index = buildSpatialIndex(snapshot);
 console.log({
   owner: direct.containerId,
@@ -43,7 +48,8 @@ console.log({
   leaf: leaf.id,
   grid,
   freeSlots: grid ? grid.columns * grid.rows - grid.occupied : 0,
-  edge: snapshot.edges[0],
+  edge: result.edge,
+  route: result.route.points,
   fragments: index.fragmentCount,
   objects: index.entityCount,
 });

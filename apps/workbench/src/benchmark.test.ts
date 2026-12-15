@@ -195,6 +195,7 @@ async function runSimulatedFrames(
     visibleInstances: 0,
     submittedInstances: 0,
     detailTransition: null,
+    edgeHighlight: null,
     deferredExpansions: 0,
     requiredInstances: null,
     dpr: 1,
@@ -261,6 +262,8 @@ async function runSimulatedFrames(
   });
   const engine: Engine = {
     specimens: [],
+    highlightedEdgeId: null,
+    setEdgeHighlight: vi.fn(),
     setGraph: vi.fn(),
     revokeGraph: vi.fn(),
     patchAttribute: vi.fn(),

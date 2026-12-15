@@ -5,6 +5,7 @@ export const sceneLabels = {
   'prisms-10k': 'Prisms 10k',
   'multi-footprint': 'Multi-footprint · 1×1 / 3×1 / 3×2',
   'nested-graph': 'Nested graph',
+  'shared-corridors': 'Shared corridors',
   'progressive-mixed': 'Progressive · Mixed tree',
   'progressive-100k': 'Progressive · Flat 100k',
   precomputed: 'Precomputed map · Overview only',

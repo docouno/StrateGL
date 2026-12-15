@@ -1,3 +1,4 @@
+import { check, typedArrayLength } from '../guards.js';
 import type {
   HighlightRole,
   HighlightTarget,
@@ -165,11 +166,12 @@ export function createHighlights(
   const pyramid = isPyramidView(snapshot) ? snapshot : undefined;
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
-  const fragmentRows = direct?.fragments.map(() => [] as GroundPiece[]);
+  const fragmentRows =
+    direct && Array.from({ length: direct.fragments.length }, (): GroundPiece[] => []);
   if (direct && fragmentRows) {
     for (let ci = 0; ci < direct.chunks.length; ci++) {
       const fragments = direct.chunks[ci]!.ground.fragmentIndex;
-      for (let row = 0; row < fragments.length; row++) {
+      for (let row = 0; row < typedArrayLength(fragments); row++) {
         fragmentRows[fragments[row]!]!.push({ chunk: ci, row });
       }
     }
@@ -198,6 +200,7 @@ export function createHighlights(
     segments: ArrayLike<number>,
     origin: ArrayLike<number>,
   ): Piece {
+    check(origin[0] !== undefined && origin[1] !== undefined, 'Invalid or detached snapshot chunk');
     let groups = chunkPages.get(chunk);
     if (!groups) {
       groups = new Map();
@@ -252,65 +255,83 @@ export function createHighlights(
     }
   }
 
-  function flush(fromDispose = false): void {
-    if (disposed && !fromDispose) {
-      dirty.clear();
+  // The backend can synchronously replace a selection or dispose the scene.
+  // Nested edits enqueue their pages in the same set. Only the outer call drains it.
+  let flushing = false;
+  function flush(): void {
+    if (flushing) {
       return;
     }
-    for (const page of dirty) {
-      if (disposed && !fromDispose) {
-        break;
-      }
-      if (page.slots.size === 0) {
-        if (page.revision > 0) {
-          backend.setChunk(page.id, null);
-          if (disposed && !fromDispose) {
-            break;
+    flushing = true;
+    let failed = false;
+    let failure: unknown;
+    try {
+      for (const page of dirty) {
+        dirty.delete(page);
+        try {
+          if (!page.slots.size) {
+            page.siblings.delete(page.key);
+            if (!page.siblings.size) {
+              const groups = chunkPages.get(page.chunk)!;
+              groups.delete(page.group);
+              if (!groups.size) {
+                chunkPages.delete(page.chunk);
+              }
+            }
+            if (page.revision) {
+              backend.setChunk(page.id, null);
+            }
+            continue;
+          }
+          if (!page.revision) {
+            backend.setChunk(page.id, {
+              originU: page.origin[0]!,
+              originV: page.origin[1]!,
+              geometryRevision: 0,
+            });
+            page.revision = 1;
+            if (dirty.has(page)) {
+              continue;
+            }
+          }
+          let length = 0;
+          for (const slot of page.slots.values()) {
+            length += slot.length;
+          }
+          const segments = new Float64Array(length);
+          let offset = 0;
+          for (const slot of page.slots.values()) {
+            segments.set(slot, offset);
+            offset += slot.length;
+          }
+          backend.setOverlay(page.id, {
+            revision: page.revision++,
+            dynamic: true,
+            polylines: [{ ...stroke(field, page.layer), segments }],
+          });
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            failure = error;
+          }
+          // Discard all variants of an incomplete contour. Keep LOD targets so
+          // a later visible frame can reconstruct them without another selection.
+          for (const [id, entry] of entries) {
+            if (
+              entry.contours.some((p) => p.page === page) ||
+              entry.decorations.some((p) => p.page === page)
+            ) {
+              evict(id, entry);
+            }
           }
         }
-        page.siblings.delete(page.key);
-        if (page.siblings.size === 0) {
-          const groups = chunkPages.get(page.chunk)!;
-          groups.delete(page.group);
-          if (!groups.size) {
-            chunkPages.delete(page.chunk);
-          }
-        }
-        continue;
       }
-      if (page.revision === 0) {
-        backend.setChunk(page.id, {
-          originU: page.origin[0]!,
-          originV: page.origin[1]!,
-          geometryRevision: 0,
-        });
-        if (disposed && !fromDispose) {
-          backend.setChunk(page.id, null);
-          break;
-        }
-      }
-      let length = 0;
-      for (const slot of page.slots.values()) {
-        length += slot.length;
-      }
-      const segments = new Float64Array(length);
-      let offset = 0;
-      // Concatenate only one bounded page. The backend compares its encoded
-      // rows with the existing buffer and retains unchanged prefix/suffix rows.
-      for (const slot of page.slots.values()) {
-        segments.set(slot, offset);
-        offset += slot.length;
-      }
-      backend.setOverlay(page.id, {
-        revision: ++page.revision,
-        dynamic: true,
-        polylines: [{ ...stroke(field, page.layer), segments }],
-      });
-      if (disposed && !fromDispose) {
-        break;
-      }
+    } finally {
+      flushing = false;
     }
-    dirty.clear();
+    if (failed) {
+      throw failure;
+    }
   }
 
   type HighlightObject = Exclude<HighlightTarget | InteractionTarget, { kind: 'container' }>;
@@ -335,7 +356,13 @@ export function createHighlights(
     const owner = address ? snapshot.chunks[address.chunk]! : null;
     const columns = owner?.[kind];
     const row = address?.row ?? 0;
-    const entity = snapshot[kind][columns ? columns.entityIndex[row]! : 0]!;
+    const entityIndex = columns ? columns.entityIndex[row] : 0;
+    check(
+      entityIndex !== undefined &&
+        (!owner || (owner.origin[0] !== undefined && owner.origin[1] !== undefined)),
+      'Invalid or detached snapshot chunk',
+    );
+    const entity = snapshot[kind][entityIndex]!;
     const footprint = columns
       ? ([columns.spanU[row]!, columns.spanV[row]!] as const)
       : ([bounds.maxU - bounds.minU, bounds.maxV - bounds.minV] as const);
@@ -615,11 +642,15 @@ export function createHighlights(
     forgetEstimate(id);
     const entry = entries.get(id);
     if (entry) {
-      releaseGround(entry);
-      remove(entry.contours);
-      remove(entry.decorations);
-      entries.delete(id);
+      evict(id, entry);
     }
+  }
+
+  function evict(id: string, entry: Entry): void {
+    entries.delete(id);
+    releaseGround(entry);
+    remove(entry.contours);
+    remove(entry.decorations);
   }
 
   function contourCost(id: string, detail: 'plan' | AssemblyDetail, index?: TargetIndex): number {
@@ -721,10 +752,15 @@ export function createHighlights(
             backend.setChunk(id, null);
             return offset;
           }
-          backend.setOverlay(id, {
-            revision: 1,
-            polylines: [{ ...stroke(field, dominantRole(target)), segments: perimeter }],
-          });
+          try {
+            backend.setOverlay(id, {
+              revision: 1,
+              polylines: [{ ...stroke(field, dominantRole(target)), segments: perimeter }],
+            });
+          } catch (error) {
+            backend.setChunk(id, null);
+            throw error;
+          }
           if (!liveEntry(target.id, entry, target)) {
             backend.setChunk(id, null);
             return offset;
@@ -748,9 +784,9 @@ export function createHighlights(
         variant = view.detailAt(pyramid!.ranks.get(target.id)!)!;
       } else if (target.address) {
         const { chunk, kind, row } = target.address;
-        const rank =
-          snapshot.chunks[chunk]![kind].entityIndex[row]! +
-          (kind === 'landmarks' ? snapshot.nodes.length : 0);
+        const entityIndex = snapshot.chunks[chunk]![kind].entityIndex[row];
+        check(entityIndex !== undefined, 'Invalid or detached snapshot chunk');
+        const rank = entityIndex + (kind === 'landmarks' ? snapshot.nodes.length : 0);
         variant = view.detailAt(rank)!;
       } else {
         variant = 'coarse';
@@ -975,7 +1011,7 @@ export function createHighlights(
       targets?.clear();
       estimates.coarse.clear();
       estimates.full.clear();
-      flush(true);
+      flush();
     },
   };
 }

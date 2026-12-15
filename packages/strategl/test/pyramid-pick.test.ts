@@ -73,7 +73,7 @@ it.each(['plan', 'isometric'] as const)(
     camera.fitBounds(part.summary.bounds, { durationMs: 0 });
     const mounted = presented(part, camera, true);
     const closed = presented(part, camera, false);
-    const local = prepareScene(packScene(layoutGraph(graph).scene), world, 'local', undefined, lod);
+    const local = prepareScene(packScene(layoutGraph(graph).scene), world, 'local', { lod });
     const localOverview = local.overview!;
     const active = [0, ...localOverview.model.regions[0]!.children];
     const level = new Uint8Array(localOverview.model.regions.length);
