@@ -5,6 +5,7 @@ import { prepareScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
 import { readLabelInput } from '../src/labels/owners.js';
 import { prepareLabels } from '../src/labels/placement.js';
+import { Atlas } from '../src/labels/atlas.js';
 import { DynamicText } from '../src/labels/dynamic-text.js';
 import { fontPixels, type Glyph } from '../src/labels/font.js';
 
@@ -17,8 +18,9 @@ function fixture() {
     empty: '',
     substitute: false,
     direction: '',
+    advance: 20,
     measureText(text: string) {
-      const width = text.length * 20;
+      const width = text.length * this.advance;
       return {
         width,
         actualBoundingBoxLeft: 0,
@@ -56,16 +58,16 @@ function fixture() {
     const line = text.measure(name, 16)!;
     return text.reserve(line, out);
   }
-  return { text, ctx, canvas, bdi, reads, reserve, out };
+  return { text, ctx, canvas, bdi, ownerDocument, reads, reserve, out };
 }
 
-function roads(count: number) {
-  const { text, reads } = fixture();
+function roads(count: number, name: (i: number) => string = () => '北京', step = 0) {
+  const { text, reads, ctx } = fixture();
   const corridors = Array.from({ length: count }, (_, i) => ({
     id: 'r' + i,
     points: [
-      { u: 0, v: 0 },
-      { u: 32, v: 0 },
+      { u: 0, v: i * step },
+      { u: 32, v: i * step },
     ],
   }));
   const snapshot = packScene({
@@ -81,10 +83,10 @@ function roads(count: number) {
   });
   const scene = prepareScene(snapshot, compileWorldPack(Prisms), 'map');
   const input = readLabelInput(
-    corridors.map(({ id }) => ({
+    corridors.map(({ id }, i) => ({
       id,
       kind: 'corridor',
-      text: '北京',
+      text: name(i),
       priority: 1,
     })),
     snapshot,
@@ -93,7 +95,7 @@ function roads(count: number) {
   const camera = createViewportCamera({
     mode: 'plan',
     centerU: 16,
-    centerV: 0,
+    centerV: ((count - 1) * step) / 2,
     widthCss: 400,
     heightCss: 200,
     zoom: 1,
@@ -101,7 +103,7 @@ function roads(count: number) {
   const chunks = snapshot.chunks.map((_, i) => i);
   function paint(gap: number) {
     // At two texels per CSS pixel, the 50-texel line spans 25 CSS pixels.
-    camera.flyTo({ centerU: 16, centerV: 0, zoom: (12.5 + gap) / 16 }, 0);
+    camera.flyTo({ centerU: 16, centerV: ((count - 1) * step) / 2, zoom: (12.5 + gap) / 16 }, 0);
     const batch = labels.prepare(
       { visitPages() {} },
       { camera, background: [0, 0, 0, 1], chunks: [] },
@@ -116,20 +118,77 @@ function roads(count: number) {
     text.release();
     return [batch.groundCount, batch.screenCount];
   }
-  return { text, reads, paint };
+  return { text, ctx, reads, paint };
 }
 
-it('shapes coincident names once per font revision before collision checks', () => {
-  const { text, reads, paint } = roads(1024);
+it('shares a measurement across separate visible anchors at each revision', () => {
+  const { text, reads, paint } = roads(3, undefined, 16);
   const measure = vi.spyOn(text, 'measure');
-  expect(paint(5)).toEqual([2, 0]);
-  expect(paint(5)).toEqual([2, 0]);
+  expect(paint(50)).toEqual([6, 0]);
+  expect(paint(50)).toEqual([6, 0]);
   expect(measure).toHaveBeenCalledTimes(1);
   expect(reads).toHaveLength(4);
   vi.spyOn(text, 'revision', 'get').mockReturnValue(1);
-  expect(paint(5)).toEqual([2, 0]);
+  expect(paint(50)).toEqual([6, 0]);
   expect(measure).toHaveBeenCalledTimes(2);
   expect(reads).toHaveLength(8);
+  text.dispose();
+});
+
+it('skips shaping different names at an already covered anchor', () => {
+  const { text, reads, paint } = roads(1024, (i) => '北' + String.fromCharCode(0x5100 + i));
+  expect(paint(5)).toEqual([2, 0]);
+  expect(reads).toHaveLength(4);
+  vi.spyOn(text, 'revision', 'get').mockReturnValue(1);
+  expect(paint(5)).toEqual([2, 0]);
+  expect(reads).toHaveLength(8);
+  text.dispose();
+});
+
+it('does not let an impossible reservation set the area cutoff', () => {
+  const { text, reads, paint } = roads(3, (i) => ['é', 'é'.repeat(20), 'I'][i]!, 16);
+  // A wide plaque exceeds the remaining area. It can stop admission only
+  // if the run would actually fit in the atlas.
+  expect(paint(50)).toEqual([1, 0]);
+  text.runs = new Atlas(4, 1);
+  expect(paint(50)).toEqual([2, 0]);
+  expect(reads).toHaveLength(2);
+  text.dispose();
+});
+
+it('retries a transient read failure while comparing independent CJK masks', () => {
+  const { text, ctx, paint } = roads(1);
+  ctx.fail = '北京';
+  expect(paint(5)).toEqual([0, 0]);
+  ctx.fail = '';
+  expect(paint(5)).toEqual([2, 0]);
+  text.dispose();
+});
+
+it.each(['京', 'é'])('discards a raster taken before a synchronous font change for %s', (name) => {
+  const { text, ctx, reads, out, ownerDocument } = fixture();
+  const events = new EventTarget();
+  const fonts = Object.assign(new Set(), {
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+  });
+  Object.assign(ownerDocument, { fonts });
+  const read = ctx.getImageData.bind(ctx);
+  vi.spyOn(ctx, 'getImageData').mockImplementationOnce((...args) => {
+    const image = read(...args);
+    ctx.advance = 40;
+    fonts.add({ family: 'sans-serif', status: 'loaded' });
+    events.dispatchEvent(new Event('loadingdone'));
+    return image;
+  });
+  text.begin(false);
+  expect(text.reserve(text.measure(name, 16)!, out)).toBe(false);
+  text.release();
+  text.begin(false);
+  const line = text.measure(name, 16)!;
+  expect(text.reserve(line, out)).toBe(true);
+  expect(reads).toHaveLength(2);
+  expect(out[0]!.right - out[0]!.left).toBe(50 / 32);
   text.dispose();
 });
 

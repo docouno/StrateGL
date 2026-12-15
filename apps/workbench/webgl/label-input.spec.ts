@@ -1119,3 +1119,70 @@ test('remeasures an unchanged CJK name after a reentrant priority change', async
     rows: [4],
   });
 });
+
+for (const stage of ['measureText', 'fillText'] as const) {
+  test(`stops using old corridor pages after a scene change from ${stage}`, async ({ page }) => {
+    await runtimePage(page, { manual: true });
+    await page.evaluate(() => {
+      const { layout, mount, scene } = window.runtimeLab;
+      mount({
+        scene: layout.packScene({
+          ...scene(),
+          corridors: [
+            {
+              id: 'walk',
+              points: [
+                { u: 1, v: 4 },
+                { u: 6, v: 4 },
+              ],
+            },
+          ],
+        }),
+        viewMode: 'plan',
+      }).flyTo({ centerU: 3.5, centerV: 2.5, zoom: 80 }, 0);
+    });
+    await startFrames(page);
+    const result = await page.evaluate((stage) => {
+      const { engine, layout, scene, resetTrace, step, trace } = window.runtimeLab;
+      const next = layout.packScene(scene());
+      const road = { kind: 'corridor', id: 'walk', text: 'Way', priority: 1 } as const;
+      const first = stage === 'measureText' ? road : ({ kind: 'node', id: 'test-0' } as const);
+      engine.setLabels([
+        { ...first, text: '京', priority: 2 },
+        ...(stage === 'fillText' ? [road] : []),
+      ]);
+      const before = engine.getStats().frameId;
+      const proto = CanvasRenderingContext2D.prototype;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, stage)!;
+      const original = descriptor.value as (...args: unknown[]) => unknown;
+      let replaced = false;
+      resetTrace();
+      try {
+        Object.defineProperty(proto, stage, {
+          configurable: true,
+          value(this: CanvasRenderingContext2D, ...args: unknown[]) {
+            const value: unknown = Reflect.apply(original, this, args);
+            if (!replaced && args[0] === '京') {
+              replaced = true;
+              engine.setScene(next);
+            }
+            return value;
+          },
+        });
+        step();
+      } finally {
+        Object.defineProperty(proto, stage, descriptor);
+      }
+      const aborted = engine.getStats().frameId;
+      const { frameId, idle } = step();
+      return { before, replaced, aborted, frameId, idle, draws: trace.labelDraws.length };
+    }, stage);
+    expect(result).toMatchObject({
+      replaced: true,
+      aborted: result.before,
+      frameId: result.before + 1,
+      idle: true,
+      draws: 0,
+    });
+  });
+}

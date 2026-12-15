@@ -281,7 +281,7 @@ export function prepareLabels(
       count = batches.groundCount = batches.screenCount = 0;
       // An adaptive view has only screen labels (pointer, plaque and ink).
       const minimum = view ? 3 : 1;
-      if (budget < minimum) {
+      if (budget < minimum || dynamic?.cancelled) {
         return batches;
       }
       const { camera } = frame;
@@ -313,12 +313,26 @@ export function prepareLabels(
           } else if (dynamic) {
             const revision = dynamic.revision;
             if (entry.revision !== revision) {
+              // Every candidate, including the pointer, covers the anchor.
+              // An occupied point rules out all sides before shaping.
+              box.left = box.right = owner.x;
+              box.top = box.bottom = owner.y;
+              if (!fits(owner.shown ? GAP : GAP + ENTER)) {
+                continue;
+              }
               const { text, kind } = owner.label;
               // A canvas callback may rebind the same name. Only publish a
               // new revision after its matching measurement is available.
-              entry.value = drawable(text)
+              const value = drawable(text)
                 ? dynamic.measure(text, kind === 'container' ? 18 : 16)
                 : undefined;
+              if (dynamic.cancelled) {
+                return batches;
+              }
+              if (value === null) {
+                continue;
+              }
+              entry.value = value;
               entry.revision = revision;
             }
             metrics = entry.value;
@@ -334,7 +348,19 @@ export function prepareLabels(
               break;
             }
             const next = area + (box.right - box.left + 2 * GAP) * (box.bottom - box.top + 2 * GAP);
-            if (used && next > quota * (previous ? 1 : 0.98)) {
+            const overQuota = used > 0 && next > quota * (previous ? 1 : 0.98);
+            // An unavailable name cannot set the area cutoff for the rest.
+            // Above quota only check capacity, without producing pixels.
+            if (metrics.kind !== 0 && !dynamic?.reserve(metrics, overQuota ? null : glyphs)) {
+              if (dynamic?.cancelled) {
+                return batches;
+              }
+              if (previous) {
+                remember(owner, previous);
+              }
+              break;
+            }
+            if (overQuota) {
               if (!previous) {
                 return batches;
               }
@@ -346,18 +372,10 @@ export function prepareLabels(
             if (metrics.kind === 0) {
               batches.msdf = true;
               writeGlyphs(metrics, glyphs);
+            } else if (metrics.kind === 3) {
+              batches.sdf = dynamic!.sdf;
             } else {
-              if (!dynamic?.reserve(metrics, glyphs)) {
-                if (previous) {
-                  remember(owner, previous);
-                }
-                break;
-              }
-              if (metrics.kind === 3) {
-                batches.sdf = dynamic.sdf;
-              } else {
-                batches.runs = dynamic.runs;
-              }
+              batches.runs = dynamic!.runs;
             }
             area = next;
             emit(owner, metrics, position);

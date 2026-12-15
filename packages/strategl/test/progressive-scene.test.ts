@@ -544,17 +544,17 @@ it.each(['getComputedStyle', 'getContext', 'measureText'])(
   },
 );
 
-it('can revoke labels and release the snapshot even if clearing the scratch surface fails', () => {
+it('revokes labels and releases the snapshot without canvas calls during publication', () => {
   const { engine, snapshot, clearRect, requestFrame } = labelSurface();
   try {
     requestFrame.mock.calls.at(-1)![0]();
     engine.setLabels([]);
-    expect(clearRect).toHaveBeenCalledOnce();
+    expect(clearRect).not.toHaveBeenCalled();
     expect(requestFrame).toHaveBeenCalledTimes(2);
     requestFrame.mock.calls.at(-1)![0]();
     expect(engine.getStats().frameId).toBe(2);
     engine.setScene(null);
-    expect(clearRect).toHaveBeenCalledTimes(2);
+    expect(clearRect).not.toHaveBeenCalled();
     engine.setScene(snapshot);
   } finally {
     engine.dispose();

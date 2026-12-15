@@ -27,7 +27,7 @@ export class DynamicText {
   private distance: DistanceField | undefined;
   private staging: Uint8Array | undefined;
   private readonly pending = new Map<number, Stamp | undefined>();
-  private cancelled = false;
+  cancelled = false;
   private lightInk = false;
   sdf: Atlas | undefined;
   runs: Atlas | undefined;
@@ -53,9 +53,10 @@ export class DynamicText {
   }
 
   retain(labels: readonly MapLabel[] | undefined): void {
+    // Called inside scene publication. Do not call into the host here.
+    // The scratch canvas is cleared before each draw and reset on disposal.
     this.cancelled = true;
     this.runs?.retain(labels);
-    this.raster?.clear();
   }
 
   dispose(): void {
@@ -65,13 +66,18 @@ export class DynamicText {
     this.raster = this.fonts = this.distance = this.staging = this.runs = this.sdf = undefined;
   }
 
-  measure(text: string, em: number): DynamicMetrics | undefined {
+  /** Undefined means undrawable at this revision. Null allows a later retry. */
+  measure(text: string, em: number): DynamicMetrics | undefined | null {
     if (this.cancelled) {
       return;
     }
     try {
       if (!this.fonts) {
-        const fonts = watchFonts(this.surface, this.invalidate);
+        const fonts = watchFonts(this.surface, () => {
+          // A notification can arrive synchronously inside a canvas call.
+          this.cancelled = true;
+          this.invalidate();
+        });
         if (this.cancelled) {
           fonts.dispose();
           return;
@@ -88,11 +94,12 @@ export class DynamicText {
       }
       return this.raster?.measure(text, em * 2);
     } catch {
-      return;
+      return null;
     }
   }
 
-  reserve(line: DynamicMetrics, out: Glyph[]): boolean {
+  /** With no output, only test availability, leaving pins and LRU intact. */
+  reserve(line: DynamicMetrics, out: Glyph[] | null): boolean {
     const ink = line.kind === 4 && this.lightInk ? 2 : 1;
     if (this.cancelled || (line.rejected & ink) !== 0) {
       return false;
@@ -101,13 +108,17 @@ export class DynamicText {
     if (line.kind === 4) {
       // Base direction is a pure function of the exact string.
       const key = variant + (this.lightInk ? 2 : 0);
-      let entry = this.runs?.get(line.text, key);
-      if (entry?.revision === this.revision) {
+      const cached = this.runs?.get(line.text, key);
+      let entry = cached?.revision === this.revision ? cached : undefined;
+      if (!entry && this.runs && !this.runs.fitsRun(line.stamp)) {
+        return false;
+      }
+      if (!out) {
+        return true;
+      }
+      if (entry) {
         this.runs!.touch(entry);
       } else {
-        if (this.runs && !this.runs.fitsRun(line.stamp)) {
-          return false;
-        }
         let data;
         try {
           data = this.raster!.run(line, this.lightInk);
@@ -130,33 +141,33 @@ export class DynamicText {
       return true;
     }
 
-    const atlas = (this.sdf ??= new Atlas(1));
-    const start = atlas.tiles.length;
+    const start = this.sdf?.tiles.length ?? 0;
     const { pending } = this;
     const { text, em } = line;
-    let missing = 0;
+    let available = this.sdf?.availableGlyphs ?? (SIZE / CELL) ** 2;
     let success = false;
     try {
       for (let i = 0; i < text.length; i++) {
         const c = text.charCodeAt(i);
-        const old = atlas.get(c, variant);
-        if (old) {
-          atlas.pin(old);
+        const old = this.sdf?.get(c, variant);
+        if (old && !old.pinned) {
+          this.sdf!.pin(old);
+          available--;
         }
-        if (old?.revision === this.revision || pending.has(c)) {
-          continue;
+        if (old?.revision !== this.revision && !pending.has(c)) {
+          if (!old) {
+            available--;
+          }
+          pending.set(c, undefined);
         }
-        if (!old) {
-          missing++;
-        }
-        if (missing > atlas.availableGlyphs) {
+        if (available < 0) {
           return false;
         }
-        pending.set(c, undefined);
       }
-      if (missing > atlas.availableGlyphs) {
-        return false;
+      if (!out) {
+        return true;
       }
+      const atlas = (this.sdf ??= new Atlas(1));
       if (pending.size) {
         let offset = 0;
         for (const c of pending.keys()) {
@@ -201,7 +212,7 @@ export class DynamicText {
         pending.clear();
       }
       if (!success) {
-        atlas.release(start);
+        this.sdf?.release(start);
       }
     }
   }

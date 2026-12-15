@@ -65,7 +65,6 @@ interface Raster {
   measure(text: string, em: number): DynamicMetrics | undefined;
   glyph(text: string, em: number): { data: Uint8ClampedArray; stamp: Stamp } | undefined;
   run(line: DynamicMetrics, lightInk: boolean): Uint8ClampedArray | undefined;
-  clear(): void;
   dispose(): void;
 }
 
@@ -82,13 +81,8 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
   bdi.dir = 'auto';
   const pens: number[] = [];
 
-  function reset(width: number) {
-    try {
-      canvas.width = width;
-    } catch {
-      // Cleanup must not interrupt revocation. Every draw clears before use.
-    }
-  }
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
 
   function direction(text: string) {
     bdi.textContent = text;
@@ -100,8 +94,6 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
   }
 
   function setup(em: number, dir: 'ltr' | 'rtl', lightInk: boolean) {
-    ctx!.textAlign = 'left';
-    ctx!.textBaseline = 'alphabetic';
     ctx!.font = em + 'px ' + family;
     ctx!.direction = dir;
     ctx!.fillStyle = lightInk ? '#f3f3f3' : '#181818';
@@ -227,15 +219,12 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
       }
       return data;
     },
-    clear() {
-      try {
-        ctx.clearRect(0, 0, SIZE, CELL);
-      } catch {
-        reset(SIZE);
-      }
-    },
     dispose() {
-      reset(0);
+      try {
+        canvas.width = 0;
+      } catch {
+        // A detached canvas must not interrupt disposal of the engine.
+      }
     },
   };
 }
