@@ -847,6 +847,10 @@ export function attachRuntimeAccessibility(
     }
     activeDomDirty = false;
     if (!notify || !surface.matches(':focus') || nextTargets === null) {
+      if (nextIndex?.storage === 'pyramid' && (focusChanged || selectionChanged)) {
+        lives[0].textContent = '';
+        lives[1].textContent = '';
+      }
       return;
     }
     const passes = retry?.passes ?? 0;
@@ -946,6 +950,12 @@ export function attachRuntimeAccessibility(
           return;
         }
         if (next === null) {
+          if (owner?.storage === 'pyramid' && awaitingFocus(controller)) {
+            input.setFocus(null, 'keyboard');
+            if (!current()) {
+              return;
+            }
+          }
           const message = formatEvent({ type: 'empty' });
           if (current()) {
             publishLive(message);

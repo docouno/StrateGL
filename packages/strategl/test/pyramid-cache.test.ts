@@ -1,0 +1,664 @@
+import { expect, it, vi } from 'vitest';
+import {
+  buildLayoutPyramid,
+  openPyramidPart,
+  type LayoutGraph,
+  type PyramidLimits,
+  type PyramidLocation,
+  type PyramidRef,
+  type PyramidSource,
+} from '../src/layout.js';
+import { encodePyramidPart } from '../src/layout/pyramid-codec.js';
+import { decodePyramidPart } from '../src/layout/pyramid-read.js';
+import { createPyramidCache } from '../src/runtime/pyramid-cache.js';
+import { captureSource } from '../src/runtime/pyramid-source.js';
+import { summaryGraph } from './summary-fixture.js';
+
+const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+const version = { source: 's', view: 'v', data: '1', layout: 'l', access: 'a' };
+
+function leaves(): LayoutGraph {
+  const branches = ['A', 'B', 'C', 'D', 'E'];
+  return {
+    containers: [{ id: 'R', parentId: null }, ...branches.map((id) => ({ id, parentId: 'R' }))],
+    nodes: branches.flatMap((id) => [
+      { id: id + '0', containerId: id, heightEnvelope: 3 },
+      { id: id + '1', containerId: id, heightEnvelope: 1 },
+    ]),
+    landmarks: [],
+    edges: [],
+  };
+}
+
+function opening(ref: PyramidRef) {
+  return {
+    maxBytes: ref.byteLength + 32 + 2 * Object.values(ref.version).join('').length,
+    maxRecords: ref.recordCount + 6,
+  };
+}
+
+function capacity(root: PyramidRef, refs: readonly PyramidRef[], count: number) {
+  const budget = opening(root);
+  return {
+    maxBytes: budget.maxBytes + count * Math.max(...refs.map((ref) => ref.byteLength)),
+    maxRecords: budget.maxRecords + count * Math.max(...refs.map((ref) => ref.recordCount)),
+  };
+}
+
+interface Read {
+  id: number;
+  signal: AbortSignal;
+  succeed(buffer?: ArrayBuffer): ArrayBuffer;
+  fail(error?: Error): void;
+}
+
+function prepare(
+  graph = leaves(),
+  budget: number | ((root: PyramidRef, children: PyramidRef[]) => PyramidLimits) = 8,
+  overrides: Partial<PyramidSource> = {},
+  packetLimits: (root: PyramidRef) => PyramidLimits = () => limits,
+) {
+  const packets = new Map<number, ArrayBuffer>();
+  const locations = new Map<string, PyramidLocation>();
+  const root = buildLayoutPyramid(
+    graph,
+    {
+      version,
+      limits,
+      onLocation(id, terminal) {
+        locations.set(id, { id, version, terminal });
+      },
+    },
+    ({ partId }, buffer) => packets.set(partId, buffer),
+  );
+  const opened = openPyramidPart(packets.get(0)!.slice(0), { kind: 'root', ref: root }, limits);
+  const children = opened.children.map(({ ref }) => ref);
+  const cache =
+    typeof budget === 'number' ? capacity(root, children, budget) : budget(root, children);
+  const reads: Read[] = [];
+  const locate = vi.fn((id: string) => Promise.resolve(locations.get(id) ?? null));
+  const source: PyramidSource = {
+    root,
+    locate,
+    loadPart({ partId: id }, signal) {
+      return new Promise<ArrayBuffer>((resolve, reject) => {
+        reads.push({
+          id,
+          signal,
+          succeed(buffer = packets.get(id)!.slice(0)) {
+            resolve(buffer);
+            return buffer;
+          },
+          fail: (error = new Error('Part failed')) => reject(error),
+        });
+      });
+    },
+    ...overrides,
+  };
+  const hooks = { changed: vi.fn(), error: vi.fn(), evict: vi.fn() };
+  const runtime = createPyramidCache(
+    captureSource({ source, limits: packetLimits(root), cache }),
+    opened,
+    hooks,
+  );
+  const ids = children.map(({ partId }) => partId);
+  const reveal = (id: string, location = locations.get(id)) => {
+    const control = new AbortController();
+    const result = runtime.resolve(id, location, control.signal);
+    return { result, cancel: () => control.abort() };
+  };
+  return {
+    runtime,
+    packets,
+    reads,
+    locate,
+    reveal,
+    hooks,
+    children,
+    opened,
+    locations,
+    ids,
+    cache,
+    root,
+  };
+}
+
+async function settle() {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+it.each(['maxBytes', 'maxRecords'] as const)(
+  'reserves and releases exactly up to %s',
+  async (axis) => {
+    function exact(root: PyramidRef, children: PyramidRef[]) {
+      return capacity(root, [children[0]!], 1);
+    }
+    const { runtime, cache, reads, children, root } = prepare(leaves(), exact);
+    const { partId, byteLength, recordCount } = children[0]!;
+    runtime.commit([], [partId], [], 1);
+    expect(runtime.detail()).toMatchObject({
+      residentBytes: opening(root).maxBytes,
+      residentRecords: opening(root).maxRecords,
+      reservedBytes: byteLength,
+      reservedRecords: recordCount,
+      pending: 1,
+    });
+    reads[0]!.succeed();
+    await settle();
+    expect(runtime.detail()).toMatchObject({
+      residentBytes: cache.maxBytes,
+      residentRecords: cache.maxRecords,
+      reservedBytes: 0,
+      reservedRecords: 0,
+      pending: 0,
+    });
+
+    const tight = prepare(leaves(), (root, children) => {
+      const budget = exact(root, children);
+      budget[axis]--;
+      return budget;
+    });
+    tight.runtime.commit([], [partId], [], 1);
+    expect(tight.runtime.detail()).toMatchObject({ budgetBlocked: 1, pending: 0, failed: 0 });
+    expect(await tight.reveal('A1').result).toBe('budget');
+    expect(tight.reads).toHaveLength(0);
+  },
+);
+
+it('deduplicates path and visible reads until their last consumer goes away', async () => {
+  const { runtime, reads, ids, reveal } = prepare();
+  runtime.commit([], [ids[0]!], [], 1);
+  const one = reveal('A1');
+  expect(reads).toHaveLength(1);
+  one.cancel();
+  expect(await one.result).toBe('cancelled');
+  expect(reads[0]!.signal.aborted).toBe(false);
+  const two = reveal('A1');
+  runtime.commit([], [], [], 2);
+  expect(reads[0]!.signal.aborted).toBe(false);
+  reads[0]!.succeed();
+  expect(await two.result).toMatchObject({ object: { id: 'A1' } });
+  expect(reads).toHaveLength(1);
+  two.cancel();
+
+  const three = reveal('B1');
+  runtime.commit([], [ids[1]!], [], 3);
+  runtime.commit([], [], [], 4);
+  expect(reads).toHaveLength(2);
+  expect(reads[1]!.signal.aborted).toBe(false);
+  three.cancel();
+  expect(reads[1]!.signal.aborted).toBe(true);
+  expect(runtime.detail()).toMatchObject({ reservedBytes: 0, reservedRecords: 0, pending: 0 });
+  expect(await three.result).toBe('cancelled');
+});
+
+it('reserves a fourth slot for navigation, including a target absent from visible demand', async () => {
+  const { runtime, reads, ids, reveal } = prepare();
+  runtime.commit([], ids.slice(0, 4), [], 1);
+  expect(reads.map(({ id }) => id)).toEqual(ids.slice(0, 3));
+  const target = reveal('E1');
+  expect(reads.map(({ id }) => id)).toEqual([...ids.slice(0, 3), ids[4]]);
+  expect(runtime.detail().pending).toBe(4);
+  reads[3]!.succeed();
+  expect(await target.result).toMatchObject({ object: { id: 'E1' } });
+  expect(runtime.detail().pending).toBe(3);
+  expect(reads.some(({ signal }) => signal.aborted)).toBe(false);
+  target.cancel();
+});
+
+it('preempts the lowest visibility reservation once, then resumes after route release', async () => {
+  const { runtime, reads, ids, reveal } = prepare(leaves(), 3);
+  runtime.commit([], ids.slice(0, 3), [], 1);
+  const target = reveal('D1');
+  expect(reads.map(({ signal }) => signal.aborted)).toEqual([false, false, true, false]);
+  for (let i = 0; i < 10; i++) {
+    runtime.commit([], ids.slice(0, 3), [], 1);
+  }
+  expect(reads).toHaveLength(4);
+  reads[3]!.succeed();
+  expect(await target.result).toMatchObject({ object: { id: 'D1' } });
+  runtime.commit([], ids.slice(0, 3), [], 1);
+  expect(runtime.detail().budgetBlocked).toBe(1);
+  target.cancel();
+  runtime.commit([], ids.slice(0, 3), [], 1);
+  expect(reads).toHaveLength(5);
+  expect(reads[4]!.id).toBe(ids[2]);
+});
+
+it.each(['reply', 'failure'] as const)(
+  'ignores a late %s after newer success at the same address',
+  async (outcome) => {
+    const { runtime, reads, ids, hooks } = prepare();
+    const id = ids[0]!;
+    runtime.commit([], [id], [], 1);
+    runtime.commit([], [], [], 2);
+    expect(reads[0]!.signal.aborted).toBe(true);
+    runtime.commit([], [id], [], 3);
+    reads[1]!.succeed();
+    await settle();
+    const accepted = runtime.parts.get(id);
+    expect(accepted).toBeDefined();
+    const before = runtime.detail();
+    hooks.changed.mockClear();
+    if (outcome === 'reply') {
+      const late = reads[0]!.succeed();
+      await settle();
+      expect(late.byteLength).toBeGreaterThan(0);
+    } else {
+      reads[0]!.fail();
+      await settle();
+    }
+    expect(runtime.parts.get(id)).toBe(accepted);
+    expect(runtime.detail()).toEqual(before);
+    expect(hooks.changed).not.toHaveBeenCalled();
+    expect(hooks.error).not.toHaveBeenCalled();
+  },
+);
+
+it('keeps a failed child closed, permits explicit retry and drops failures on exit', async () => {
+  const { runtime, reads, ids, hooks } = prepare();
+  const [a, b] = ids;
+  runtime.commit([], [a!, b!], [], 1);
+  reads[0]!.fail();
+  reads[1]!.succeed(new ArrayBuffer(16));
+  await settle();
+  expect(runtime.detail()).toMatchObject({
+    failed: 2,
+    reservedBytes: 0,
+    pending: 0,
+    lastError: { operation: 'part', partId: b! },
+  });
+  expect(runtime.parts.size).toBe(1);
+  for (let i = 0; i < 10; i++) {
+    runtime.commit([], [a!, b!], [], 1);
+  }
+  expect(hooks.error).toHaveBeenCalledTimes(2);
+  expect(reads).toHaveLength(2);
+  runtime.commit([], [b!], [], 2);
+  expect(runtime.detail().failed).toBe(1);
+  runtime.retry();
+  expect(hooks.error).toHaveBeenCalledTimes(4);
+  expect(runtime.detail()).toMatchObject({ failed: 0, pending: 1, lastError: null });
+  expect(reads.map(({ id }) => id)).toEqual([a, b, b]);
+  reads[2]!.succeed();
+  await settle();
+  runtime.commit([b!], [a!], [], 3);
+  expect(reads).toHaveLength(4);
+  reads[3]!.fail();
+  await settle();
+  runtime.commit([b!], [], [], 4);
+  expect(runtime.detail()).toMatchObject({ failed: 0, lastError: null });
+  expect(runtime.parts.has(b!)).toBe(true);
+});
+
+it('starts a new route read on explicit reveal without retrying other visible failures', async () => {
+  const { runtime, reads, reveal, ids } = prepare();
+  runtime.commit([], ids.slice(0, 2), [], 1);
+  const target = reveal('B1');
+  reads[0]!.fail();
+  reads[1]!.fail();
+  expect(await target.result).toBe('error');
+  expect(runtime.detail().failed).toBe(2);
+  const retry = reveal('B1');
+  expect(reads).toHaveLength(3);
+  expect(runtime.detail().failed).toBe(1);
+  reads[2]!.succeed();
+  expect(await retry.result).toMatchObject({ object: { id: 'B1' } });
+  retry.cancel();
+});
+
+it('detaches all attempts, the route and the index before notifying the first abort listener', async () => {
+  const { runtime, reads, ids, reveal, hooks } = prepare();
+  runtime.commit([], ids.slice(0, 3), [], 1);
+  const target = reveal('E1');
+  const observations: unknown[] = [];
+  for (const { signal } of reads) {
+    signal.addEventListener('abort', () => {
+      observations.push([runtime.parts.size, runtime.detail()]);
+      runtime.retry();
+      runtime.commit([], ids, [], 2);
+    });
+  }
+  runtime.dispose();
+  expect(observations).toHaveLength(4);
+  for (const row of observations) {
+    expect(row).toMatchObject([0, { pending: 0, residentBytes: 0, reservedBytes: 0, failed: 0 }]);
+  }
+  expect(await target.result).toBe('cancelled');
+  expect(await reveal('A1').result).toBe('cancelled');
+  const late = reads.map((read) => read.succeed());
+  await settle();
+  expect(late.every((buffer) => buffer.byteLength)).toBe(true);
+  expect(reads).toHaveLength(4);
+  expect(hooks.changed).not.toHaveBeenCalled();
+});
+
+it('uses committed access order instead of arrival order and releases old branches', async () => {
+  const { runtime, ids, reads, hooks, cache } = prepare(leaves(), 2);
+  const a = ids[0]!;
+  const b = ids[1]!;
+  const c = ids[2]!;
+  runtime.commit([], [a], [], 1);
+  reads[0]!.succeed();
+  await settle();
+  runtime.commit([a], [b], [], 2);
+  reads[1]!.succeed();
+  await settle();
+  runtime.commit([b], [], [], 3);
+  runtime.commit([a], [], [], 4);
+  runtime.commit([], [], [], 5);
+  runtime.commit([], [c], [], 6);
+  expect(hooks.evict).toHaveBeenCalledExactlyOnceWith(b);
+  expect(runtime.parts.has(a)).toBe(true);
+  expect(runtime.parts.has(b)).toBe(false);
+  reads[2]!.succeed();
+  await settle();
+  runtime.commit([c], [], [], 7);
+  for (let turn = 0; turn < 30; turn++) {
+    const next = [b, a, c][turn % 3]!;
+    runtime.commit([], [next], [], turn + 8);
+    expect(reads).toHaveLength(turn + 4);
+    expect(reads.at(-1)!.id).toBe(next);
+    const { residentBytes, reservedBytes, residentRecords, reservedRecords } = runtime.detail();
+    expect(residentBytes + reservedBytes).toBeLessThanOrEqual(cache.maxBytes);
+    expect(residentRecords + reservedRecords).toBeLessThanOrEqual(cache.maxRecords);
+    reads.at(-1)!.succeed();
+    await settle();
+    runtime.commit([next], [], [], turn + 8);
+    expect(runtime.parts.size).toBe(3);
+  }
+  expect(runtime.detail().evictions).toBe(31);
+});
+
+it.each(['A1', 'A0'])(
+  'pins %s to its deepest available carrier, but never pins a primary’s children',
+  async (selected) => {
+    const { runtime, ids, reads, hooks, reveal } = prepare(leaves(), 1);
+    const a = ids[0]!;
+    const b = ids[1]!;
+    runtime.commit([], [a], selected === 'A0' ? [selected] : [], 1);
+    reads[0]!.succeed();
+    await settle();
+    runtime.commit([], [b], [selected], 2);
+    expect(reads).toHaveLength(1);
+    expect(runtime.detail().budgetBlocked).toBe(1);
+    expect(await reveal('B1').result).toBe('budget');
+    runtime.select(['A']);
+    const target = reveal('B1');
+    expect(hooks.evict).toHaveBeenCalledExactlyOnceWith(a);
+    reads[1]!.succeed();
+    expect(await target.result).toMatchObject({ object: { id: 'B1' } });
+    target.cancel();
+  },
+);
+
+it('bounds rejected probes by a stable frontier, yet allows another region to refine', async () => {
+  const { runtime, ids, reads } = prepare(leaves(), 1);
+  const a = ids[0]!;
+  const b = ids[1]!;
+  runtime.commit([], [a, b], [], 1);
+  expect(reads.map(({ id }) => id)).toEqual([a]);
+  reads[0]!.succeed();
+  await settle();
+  runtime.commit([], [b], [], 1);
+  expect(reads.map(({ id }) => id)).toEqual([a, b]);
+  reads[1]!.succeed();
+  await settle();
+  for (let turn = 0; turn < 10; turn++) {
+    runtime.commit([], [a], [], 1);
+    expect(runtime.detail().pending).toBe(0);
+  }
+  expect(reads).toHaveLength(2);
+  runtime.commit([b], [a], [], 2);
+  expect(runtime.detail().budgetBlocked).toBe(1);
+  runtime.commit([], [a], [], 2);
+  expect(reads.map(({ id }) => id)).toEqual([a, b, a]);
+});
+
+it('walks only the missing half-open intervals, including a peak whose terminal is cold', async () => {
+  const { runtime, reads, locate, reveal, opened } = prepare(summaryGraph());
+  const a = opened.children.find(({ summary }) => summary.id === 'A')!;
+  expect(a.summary.peak?.id).toBe('n0');
+  const target = reveal('n0');
+  expect(reads.map(({ id }) => id)).toEqual([a.ref.partId]);
+  reads[0]!.succeed();
+  await settle();
+  const a1 = runtime.parts.get(a.ref.partId)!.children.find(({ summary }) => summary.id === 'A1')!;
+  expect(reads.map(({ id }) => id)).toEqual([a.ref.partId, a1.ref.partId]);
+  reads[1]!.succeed();
+  expect(await target.result).toMatchObject({ object: { id: 'n0' } });
+  target.cancel();
+
+  const control = new AbortController();
+  expect(await runtime.resolve('n1', undefined, control.signal)).toMatchObject({
+    object: { id: 'n1' },
+  });
+  control.abort();
+  const sibling = reveal('A2');
+  expect(await sibling.result).toMatchObject({ entry: { summary: { id: 'A2' } } });
+  sibling.cancel();
+  expect(locate).not.toHaveBeenCalled();
+  expect(reads).toHaveLength(2);
+});
+
+it('discards a foreign hint and asks for a current location exactly once', async () => {
+  const { ids, locate, reads, reveal } = prepare();
+  const target = reveal('B1', { id: 'B1', terminal: 0, version: { ...version, layout: 'old' } });
+  await settle();
+  expect(locate).toHaveBeenCalledTimes(1);
+  expect(reads.map(({ id }) => id)).toEqual([ids[1]]);
+  reads[0]!.succeed();
+  expect(await target.result).toMatchObject({ object: { id: 'B1' } });
+  target.cancel();
+});
+
+it('does not follow a mismatched location or search adjacent branches for an absent ID', async () => {
+  const { runtime, reads, opened, reveal, locate } = prepare();
+  for (const terminal of [-1, 0.5, opened.endTerminal, 2 ** 32]) {
+    expect(await reveal('A1', { id: 'A1', version, terminal }).result).toBe('error');
+  }
+  expect(await reveal('A1', { id: 'B1', version, terminal: 1 }).result).toBe('error');
+  expect(reads).toHaveLength(0);
+  expect(locate).not.toHaveBeenCalled();
+  const target = reveal('A1', { id: 'A1', version, terminal: 1 });
+  reads[0]!.succeed();
+  expect(await target.result).toBe('error');
+  expect(runtime.detail().lastError).toMatchObject({ operation: 'locate', partId: null });
+  expect(reads).toHaveLength(1);
+  expect(await reveal('missing').result).toBe('missing');
+  expect(runtime.detail().lastError).toBeNull();
+  expect(locate).toHaveBeenCalledTimes(1);
+});
+
+it('limits the lookup request before sending, then bounds and validates its response separately', async () => {
+  const locate = vi.fn((id: string) => Promise.resolve({ id, terminal: 0, version }));
+  const { runtime, reads } = prepare(leaves(), 8, { locate });
+  const control = new AbortController();
+  const id = 'x'.repeat((limits.maxBytes - 4) / 2);
+  expect(await runtime.resolve(id + 'z', undefined, control.signal)).toBe('budget');
+  expect(locate).not.toHaveBeenCalled();
+  expect(await runtime.resolve(id, undefined, control.signal)).toBe('error');
+  expect(locate).toHaveBeenCalledTimes(1);
+  locate.mockResolvedValueOnce({ id: 'A1', version: { ...version, data: 'old' }, terminal: 0 });
+  expect(await runtime.resolve('A1', undefined, control.signal)).toBe('error');
+  expect(runtime.detail().lastError?.operation).toBe('locate');
+  expect(reads).toHaveLength(0);
+});
+
+it('prevents a fourth visible operation from crowding out the next command', async () => {
+  const { runtime, reads, ids, reveal } = prepare();
+  runtime.commit([], ids.slice(0, 4), [], 1);
+  const old = reveal('D1');
+  expect(runtime.detail().pending).toBe(4);
+  old.cancel();
+  expect(await old.result).toBe('cancelled');
+  expect(runtime.detail().pending).toBe(3);
+  const next = reveal('E1');
+  expect(runtime.detail().pending).toBe(4);
+  expect(reads.filter(({ signal }) => !signal.aborted)).toHaveLength(4);
+  reads.at(-1)!.succeed();
+  expect(await next.result).toMatchObject({ object: { id: 'E1' } });
+  next.cancel();
+});
+
+it('treats a synchronous supplier throw as a failed operation without stranding a route', async () => {
+  const { runtime, ids, reveal } = prepare(leaves(), 8, {
+    loadPart() {
+      throw new Error('Part unavailable');
+    },
+    locate() {
+      throw new Error('Address unavailable');
+    },
+  });
+  runtime.commit([], [ids[0]!], [], 1);
+  expect(await reveal('A1').result).toBe('error');
+  expect(runtime.detail()).toMatchObject({
+    failed: 1,
+    pending: 0,
+    lastError: { operation: 'part' },
+  });
+  const control = new AbortController();
+  expect(await runtime.resolve('C1', undefined, control.signal)).toBe('error');
+  expect(runtime.detail().lastError).toMatchObject({ operation: 'locate', partId: null });
+});
+
+it('detaches an ignored locate when the next command starts and rejects the late result', async () => {
+  let signal!: AbortSignal;
+  let answer!: (location: PyramidLocation) => void;
+  const { runtime, reveal, reads, locations } = prepare(leaves(), 8, {
+    locate(_, owned) {
+      signal = owned;
+      return new Promise((resolve) => {
+        answer = resolve;
+      });
+    },
+  });
+  const first = runtime.resolve('A1', undefined, new AbortController().signal);
+  const second = reveal('B1');
+  expect(await first).toBe('cancelled');
+  expect(signal.aborted).toBe(true);
+  answer(locations.get('A1')!);
+  await settle();
+  expect(reads).toHaveLength(1);
+  reads[0]!.succeed();
+  expect(await second.result).toMatchObject({ object: { id: 'B1' } });
+  second.cancel();
+});
+
+it.each(['maxBytes', 'maxRecords'] as const)(
+  'checks a child against limits.%s even with enough cache',
+  async (axis) => {
+    const graph: LayoutGraph = {
+      containers: [
+        { id: 'R', parentId: null },
+        { id: 'A', parentId: 'R' },
+      ],
+      nodes: Array.from({ length: 240 }, (_, i) => ({
+        id: 'n' + i,
+        containerId: 'A',
+        heightEnvelope: 1,
+        attributes: { label: 'row-' + i + '-'.repeat(100), size: i, value: i },
+      })),
+      landmarks: [],
+      edges: [],
+    };
+    const { runtime, reads, children, ids, root, reveal } = prepare(graph, 4, {}, (ref) => ({
+      ...limits,
+      [axis]: opening(ref)[axis],
+    }));
+    const child = children[0]!;
+    expect(axis === 'maxBytes' ? child.byteLength : child.recordCount).toBeGreaterThan(
+      opening(root)[axis],
+    );
+    runtime.commit([], ids, [], 1);
+    expect(runtime.detail().budgetBlocked).toBe(1);
+    expect(await reveal('n7').result).toBe('budget');
+    expect(reads).toHaveLength(0);
+  },
+);
+
+it('retains the path under an active request and evicts a child before its parent', async () => {
+  const graph: LayoutGraph = {
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'A1', parentId: 'A' },
+      { id: 'B', parentId: 'R' },
+      { id: 'B1', parentId: 'B' },
+    ],
+    nodes: [
+      { id: 'one', containerId: 'A1', heightEnvelope: 3 },
+      { id: 'two', containerId: 'B1', heightEnvelope: 3 },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const { runtime, ids, reads, hooks, reveal } = prepare(graph, 2);
+  const a = ids[0]!;
+  const b = ids[1]!;
+  const first = reveal('one');
+  reads[0]!.succeed();
+  await settle();
+  const a1 = reads[1]!.id;
+  runtime.commit([], [b], [], 1);
+  expect(reads).toHaveLength(2);
+  expect(reads[1]!.signal.aborted).toBe(false);
+  reads[1]!.succeed();
+  expect(await first.result).toMatchObject({ object: { id: 'one' } });
+  first.cancel();
+
+  runtime.commit([], [b], ['one'], 2);
+  expect(runtime.detail().budgetBlocked).toBe(1);
+  runtime.select([]);
+  const second = reveal('two');
+  expect(hooks.evict.mock.calls).toEqual([[a1]]);
+  reads[2]!.succeed();
+  await settle();
+  expect(hooks.evict.mock.calls).toEqual([[a1], [a]]);
+  reads[3]!.succeed();
+  expect(await second.result).toMatchObject({ object: { id: 'two' } });
+  second.cancel();
+});
+
+it('revocation inside the supplier prevents a stale transfer and further demand', async () => {
+  let late!: ArrayBuffer;
+  const loadPart = vi.fn((ref: PyramidRef) => {
+    late = new ArrayBuffer(ref.byteLength);
+    map.runtime.dispose();
+    return Promise.resolve(late);
+  });
+  const map = prepare(leaves(), 8, { loadPart });
+  map.runtime.commit([], map.ids, [], 1);
+  await settle();
+  expect(loadPart).toHaveBeenCalledTimes(1);
+  expect(late.byteLength).toBeGreaterThan(0);
+  expect(map.runtime.parts.size).toBe(0);
+  expect(map.runtime.detail()).toMatchObject({ pending: 0, reservedBytes: 0, failed: 0 });
+});
+
+it.each(['id', 'rank'] as const)(
+  'rejects a locally valid %s collision between sibling terminals before indexing it',
+  async (field) => {
+    const { runtime, ids, reads, packets, opened } = prepare();
+    const entry = opened.children[1]!;
+    const part = structuredClone(decodePyramidPart(packets.get(entry.ref.partId)!, entry.ref));
+    const nonPeak = part.objects.find(({ id }) => id === 'B1')!;
+    expect(part.summary.peak?.id).not.toBe(nonPeak.id);
+    Object.assign(nonPeak, { [field]: field === 'id' ? 'A1' : 1 });
+    const { buffer } = encodePyramidPart(part, version, entry.ref.partId, limits);
+    expect(() => openPyramidPart(buffer.slice(0), { kind: 'child', entry }, limits)).not.toThrow();
+    runtime.commit([], ids.slice(0, 2), [], 1);
+    reads[0]!.succeed();
+    reads[1]!.succeed(buffer);
+    await settle();
+    expect(runtime.detail().lastError?.error.message).toMatch(/conflicting pyramid object/i);
+    expect(runtime.parts.has(ids[0]!)).toBe(true);
+    expect(runtime.parts.has(ids[1]!)).toBe(false);
+    runtime.retry();
+    reads[2]!.succeed();
+    await settle();
+    expect(runtime.detail()).toMatchObject({ failed: 0, lastError: null });
+    expect(runtime.parts.size).toBe(3);
+  },
+);

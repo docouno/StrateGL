@@ -1,5 +1,56 @@
 import { expect, test } from '@playwright/test';
-import { delivery, pyramidPage, readState, ready, version } from './pyramid-fixture.js';
+import {
+  delivery,
+  fullDelivery,
+  pyramidPage,
+  readState,
+  ready,
+  version,
+} from './pyramid-fixture.js';
+
+test('presents the selectable root before reading any detail and sleeps with reads pending', async ({
+  page,
+}) => {
+  const initial = fullDelivery();
+  const hold = initial.parts
+    .map(({ ref }) => ref.partId)
+    .filter((id) => id !== initial.root.partId);
+  await pyramidPage(page, { initial, hold });
+  await ready(page);
+  const opening = await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    const { calls } = window.pyramidLab;
+    const stats = step();
+    const detail = stats.pyramid?.state === 'ready' ? stats.pyramid.detail : null;
+    return {
+      detail,
+      states: calls.map(({ presented }) => presented),
+      unchanged: step(500).frameId === stats.frameId,
+      idle: engine.getStats().idle,
+      target: engine.interaction.getTarget('n0'),
+    };
+  });
+  expect(opening).toMatchObject({
+    detail: {
+      residentBytes: initial.rootCache.maxBytes,
+      residentRecords: initial.rootCache.maxRecords,
+      pending: 2,
+      budgetBlocked: 0,
+    },
+    states: [false, true, true],
+    unchanged: true,
+    idle: true,
+    target: { id: 'n0', address: { source: 'peak', partId: initial.root.partId } },
+  });
+  const surface = page.getByRole('application');
+  await surface.press('End');
+  await surface.press('Enter');
+  expect(await page.evaluate(readState)).toMatchObject({
+    active: 'n0 in A',
+    selection: ['n0'],
+    status: 'ready',
+  });
+});
 
 test('fits the visible ground when a port exceeds the isometric zoom range', async ({ page }) => {
   const initial = delivery({
@@ -277,8 +328,8 @@ test('a stale rejection cannot overwrite the installation started by its own con
     } as unknown as Error;
     engine.setScene(
       {
-        limits: scene.limits,
-        source: { root: scene.source.root, loadPart: () => Promise.reject(reason) },
+        ...scene,
+        source: { ...scene.source, loadPart: () => Promise.reject(reason) },
       },
       { lod },
     );
@@ -297,8 +348,8 @@ test('a stale rejection cannot overwrite the installation started by its own con
     const reason = Object.create(null) as Error;
     engine.setScene(
       {
-        limits: scene.limits,
-        source: { root: scene.source.root, loadPart: () => Promise.reject(reason) },
+        ...scene,
+        source: { ...scene.source, loadPart: () => Promise.reject(reason) },
       },
       { lod: { maxInstances: 32_000 } },
     );
@@ -325,12 +376,12 @@ test('an abort listener cannot capture authority over the next installation', as
     step();
     let rejected = false;
     try {
-      captured.sync({ selection: ['n0'] });
+      captured.sync({ installation: engine.pyramid!, selection: ['n0'] });
     } catch {
       rejected = true;
     }
     const before = engine.interaction.selection;
-    engine.interaction.sync({ selection: ['n0'] });
+    engine.interaction.sync({ installation: engine.pyramid!, selection: ['n0'] });
     return {
       aborted,
       rejected,
@@ -576,7 +627,7 @@ for (const mode of ['plan', 'isometric'] as const) {
           {
             ...scene,
             source: {
-              root: scene.source.root,
+              ...scene.source,
               loadPart: () => Promise.reject(new Error('retry')),
             },
           },

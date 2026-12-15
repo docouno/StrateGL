@@ -1,6 +1,12 @@
 import { expect, it, vi } from 'vitest';
-import { pick, pickScene, type PickQuery } from '../src/interaction/pick.js';
-import { buildPyramidTargetIndex, buildTargetIndex } from '../src/interaction/target-index.js';
+import { pick, pickScene, type PickQuery, type PickResult } from '../src/interaction/pick.js';
+import {
+  buildPyramidTargetIndex,
+  buildTargetIndex,
+  requireTarget,
+  targetFor,
+  validateHit,
+} from '../src/interaction/target-index.js';
 import {
   buildLayoutPyramid,
   layoutGraph,
@@ -11,7 +17,10 @@ import {
   type PyramidPart,
 } from '../src/layout.js';
 import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
-import { createRegionView } from '../src/runtime/region-view.js';
+import { encodePyramidPart, readPyramidPart } from '../src/layout/pyramid-codec.js';
+import { indexSnapshot } from '../src/layout/spatial-index.js';
+import { buildStaticGrid } from '../src/layout/summary-grid.js';
+import { createRegionView, type RegionView } from '../src/runtime/region-view.js';
 import { preparePyramidScene, prepareScene } from '../src/runtime/scene.js';
 import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
 import { compileWorldPack } from '../src/world/compile.js';
@@ -48,6 +57,20 @@ function serve(graph: LayoutGraph, origin = { u: 0, v: 0 }) {
 function screen(camera: ViewportCamera, u: number, v: number, z = 0) {
   const { x, y } = camera.project(u, v, z, { x: 0, y: 0 });
   return { camera, xCss: x, yCss: y };
+}
+
+function loaded(host: Pick<ReturnType<typeof serve>, 'part' | 'child'>) {
+  const parts = new Map<number, PyramidPart>();
+  const pending = [host.part];
+  while (pending.length) {
+    const part = pending.pop()!;
+    parts.set(part.ref.partId, part);
+    pending.push(...part.children.map(host.child));
+  }
+  const { snapshot, overview } = preparePyramidScene(host.part, world, 'mounted', lod).stage(parts);
+  const index = buildPyramidTargetIndex(snapshot);
+  const views = createRegionView(index, overview);
+  return { snapshot, index, views };
 }
 
 function presented(part: PyramidPart, camera: ViewportCamera, expanded: boolean) {
@@ -362,5 +385,253 @@ it('picks child primaries and peaks inside an independently opened technical gro
       partId: groupPart.ref.partId,
       kind: 'background',
     });
+  }
+});
+
+it.each(['plan', 'isometric'] as const)(
+  'tracks the displayed carrier through three levels of the same promoted ID in %s',
+  (mode) => {
+    const host = serve(summaryGraph());
+    const { snapshot, index, views } = loaded(host);
+    const { regions } = snapshot.model;
+    const camera = createViewportCamera({ mode, widthCss: 1280, heightCss: 720 });
+    camera.fitBounds(host.part.summary.bounds, { durationMs: 0 });
+    const { xCss, yCss } = screen(camera, 4.5, 19.5, 3.98);
+    const a = host.part.children.find((entry) => entry.summary.id === 'A')!;
+    const child = snapshot.parts.get(a.ref.partId)!;
+    const a1 = child.children.find((entry) => entry.summary.id === 'A1')!;
+    const terminal = snapshot.parts.get(a1.ref.partId)!;
+    const exact = {
+      partId: terminal.ref.partId,
+      source: 'object',
+      row: terminal.objects.findIndex((row) => row.id === 'n0'),
+    };
+    const first = {
+      partId: host.part.ref.partId,
+      source: 'peak',
+      row: host.part.children.indexOf(a),
+    };
+    const second = { partId: child.ref.partId, source: 'peak', row: child.children.indexOf(a1) };
+    expect(targetFor(index, 'n0')).toMatchObject({ address: exact });
+
+    let displayed: RegionView | undefined;
+    const cut = (open: readonly string[]) => {
+      const level = new Uint8Array(regions.length);
+      const active: number[] = [];
+      for (const [i, region] of regions.entries()) {
+        if (i !== 0 && level[region.parent] !== OPEN) {
+          continue;
+        }
+        active.push(i);
+        level[i] = open.includes(region.id) ? (region.children.length ? OPEN : COARSE) : SUMMARY;
+      }
+      displayed = views.prepare(camera, { level, active, requiredInstances: null }, displayed);
+      return displayed;
+    };
+
+    let previous: PickResult | undefined;
+    for (const [open, address] of [
+      [[], first],
+      [['R'], first],
+      [['R', 'A'], second],
+      [['R', 'A', 'A1'], exact],
+    ] as const) {
+      const view = cut(open);
+      index.view = view.targets;
+      const hit = pickScene({ snapshot }, camera, xCss, yCss, undefined, undefined, view)!;
+      const expected = {
+        id: 'n0',
+        partId: address.partId,
+        address,
+        containerId: 'A1',
+        fragmentId: 'p:A1',
+      };
+      expect(hit).toMatchObject(expected);
+      expect(targetFor(index, 'n0')).toMatchObject(expected);
+      expect(validateHit(index, hit)).toBe('n0');
+      if (previous?.storage === 'pyramid' && previous.partId !== address.partId) {
+        expect(() => validateHit(index, previous)).toThrow(/pyramid object/);
+      }
+      previous = hit;
+      if (address === second) {
+        for (const [u, v, z] of [
+          [6.5, 19.5, 0.36],
+          [7.5, 19.5, 0],
+        ] as const) {
+          const point = screen(camera, u, v, z);
+          const ground = pickScene(
+            { snapshot },
+            camera,
+            point.xCss,
+            point.yCss,
+            undefined,
+            undefined,
+            view,
+          );
+          expect(ground).toMatchObject({ id: 'A1', partId: a.ref.partId, kind: 'container' });
+          expect(validateHit(index, ground)).toBe('A1');
+          expect(() => validateHit(index, { ...ground, partId: host.part.ref.partId })).toThrow();
+        }
+      }
+    }
+
+    // Hidden residents are immediately unavailable on eviction. A higher
+    // carrier remains valid even before the next projection is committed.
+    index.view = cut(['R', 'A']).targets;
+    expect(targetFor(index, 'n1')).toMatchObject({ address: { source: 'object' } });
+    for (const entry of child.children) {
+      snapshot.evict(entry.ref.partId);
+    }
+    expect(targetFor(index, 'n1')).toBeNull();
+    expect(() => requireTarget(index, 'n1')).toThrow(/Unknown/);
+    expect(targetFor(index, 'n0')).toMatchObject({ address: second });
+    index.view = cut(['R']).targets;
+    snapshot.evict(a.ref.partId);
+    expect(targetFor(index, 'A1')).toBeNull();
+    expect(() => requireTarget(index, 'A1')).toThrow(/Unknown/);
+    expect(targetFor(index, 'n0')).toMatchObject({ address: first });
+    expect(targetFor(index, 'n0', null)).toMatchObject({ address: first });
+  },
+);
+
+it('compares depths across technical groups and visits only indices under the ray', () => {
+  const shape = broad(64);
+  const graph = {
+    ...shape,
+    nodes: shape.nodes.map((node) => ({ ...node, heightEnvelope: 64, attributes: { metric: 1 } })),
+  };
+  const origin = { u: 1_000_000, v: -1_000_000 };
+  const host = serve(graph, origin);
+  const { snapshot, views } = loaded(host);
+  const local = packScene(layoutGraph(graph, { origin }).scene);
+  const { index } = indexSnapshot(local);
+  const camera = createViewportCamera({ mode: 'isometric', widthCss: 1280, heightCss: 720 });
+  camera.fitBounds(host.part.summary.bounds, { durationMs: 0 });
+  const { regions } = snapshot.model;
+  const level = Uint8Array.from(regions, (region) => (region.children.length ? OPEN : COARSE));
+  const view = views.prepare(camera, {
+    level,
+    active: regions.map((_, i) => i),
+    requiredInstances: null,
+  });
+  const groups = new Map<string, number>();
+  for (const part of snapshot.parts.values()) {
+    const terminal = part.firstTerminal;
+    const group = host.part.children.find(
+      (entry) => entry.firstTerminal <= terminal && terminal < entry.endTerminal,
+    )!;
+    for (const object of part.objects) {
+      groups.set(object.id, group.ref.partId);
+    }
+  }
+  const visit = vi.spyOn(snapshot.parts, 'get');
+  let occlusions = 0;
+  for (const row of snapshot.objects) {
+    const point = screen(camera, row.u + 0.5, row.v + 0.5);
+    const expected = pick({ snapshot: local, index, ...point, world, detail: 'coarse' });
+    if (expected.kind !== 'node') {
+      throw new Error('Expected to hit the object or an occluding neighbor');
+    }
+    if (groups.get(expected.id) !== groups.get(row.id)) {
+      occlusions++;
+    }
+    visit.mockClear();
+    const hit = pickScene({ snapshot }, camera, point.xCss, point.yCss, undefined, undefined, view);
+    expect(hit).toMatchObject({
+      kind: expected.kind,
+      id: expected.id,
+      worldPoint: expected.worldPoint,
+    });
+    expect(visit.mock.calls.length).toBeLessThan(snapshot.parts.size);
+  }
+  expect(occlusions).toBeGreaterThan(0);
+});
+
+it('resolves a shared edge by source rank in plan and submission order in isometric', () => {
+  // The built-in shelf layout leaves gaps. Publish a checked alternative
+  // with two touching terminals, reversing the physical and source orders.
+  const source = serve({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'B', parentId: 'R' },
+    ],
+    nodes: [],
+    landmarks: ['A', 'B'].map((containerId) => ({
+      id: 'l' + containerId,
+      kind: 'marker',
+      containerId,
+      heightEnvelope: 0,
+    })),
+    edges: [],
+  });
+  const root = readPyramidPart(source.part);
+  const rows = root.children.map(({ summary }, i) => ({
+    ...summary.peak!,
+    id: i === 0 ? 'left' : 'right',
+    rank: 1 - i,
+    origin: { u: i, v: 0 },
+    u: i,
+    v: 0,
+    spanU: 1,
+    spanV: 1,
+  }));
+  const packets = root.children.map((entry, i) => {
+    const peak = rows[i]!;
+    const bounds = { minU: i, minV: 0, minZ: 0, maxU: i + 1, maxV: 2, maxHeightZ: 0 };
+    const box = { u: i, v: 0, spanU: 1, spanV: 2 };
+    const fragment = { ...entry.summary.fragment, ...box, bounds };
+    const leaf = { ...entry.summary.leaf!, ...box, grid: null };
+    const cells = buildStaticGrid(fragment, bounds, [peak], 0, 1, peak, false);
+    const summary = { ...entry.summary, fragment, leaf, peak, cells, bounds, density: 0.5 };
+    const child = { ...entry, summary, children: [], objects: [peak], worldPackId: world.id };
+    const { ref, buffer } = encodePyramidPart(child, version, entry.ref.partId, limits);
+    return { entry: { ...entry, summary, ref }, buffer };
+  });
+  const peak = rows[0]!;
+  const cells = buildStaticGrid(
+    root.summary.fragment,
+    root.summary.bounds,
+    rows,
+    0,
+    2,
+    peak,
+    false,
+  );
+  const summary = { ...root.summary, peak, cells, extent: 2 };
+  const children = packets.map(({ entry }) => entry);
+  const { ref, buffer } = encodePyramidPart({ ...root, summary, children }, version, 0, limits);
+  const part = openPyramidPart(buffer, { kind: 'root', ref }, limits);
+  const { snapshot, views } = loaded({
+    part,
+    child: (entry) =>
+      openPyramidPart(packets[entry.ref.partId - 1]!.buffer, { kind: 'child', entry }, limits),
+  });
+  const camera = createViewportCamera({ widthCss: 600, heightCss: 400, centerU: 1, centerV: 0.5 });
+  for (const mode of ['plan', 'isometric'] as const) {
+    camera.setViewMode(mode);
+    for (const left of [SUMMARY, COARSE]) {
+      for (const right of [SUMMARY, COARSE]) {
+        const view = views.prepare(camera, {
+          level: Uint8Array.of(OPEN, left, right),
+          active: [0, 1, 2],
+          requiredInstances: null,
+        });
+        const hit = pickScene({ snapshot }, camera, 300, 200, undefined, undefined, view);
+        const exact = (mode === 'plan' ? right : left) === COARSE;
+        expect(hit).toMatchObject({
+          kind: 'landmark',
+          id: mode === 'plan' ? 'right' : 'left',
+          partId: exact ? (mode === 'plan' ? 2 : 1) : 0,
+          address: { source: exact ? 'object' : 'peak' },
+        });
+        const { x, y } = camera.project(1, 1.5, 0, { x: 0, y: 0 });
+        expect(pickScene({ snapshot }, camera, x, y, undefined, undefined, view)).toMatchObject({
+          kind: 'container',
+          partId: 0,
+          id: children[1]!.summary.id,
+        });
+      }
+    }
   }
 });

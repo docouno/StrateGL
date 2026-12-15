@@ -1,75 +1,135 @@
-import { check } from '../guards.js';
+import { check, errorMessage } from '../guards.js';
 import {
   openPyramidPart,
   snapshotPyramidLimits,
   snapshotPyramidRef,
 } from '../layout/pyramid-codec.js';
-import type { PyramidLimits, PyramidPart, PyramidRef, PyramidSource } from '../layout/pyramid.js';
+import { checkBudget } from '../layout/pyramid-format.js';
+import type {
+  PyramidLimits,
+  PyramidLocation,
+  PyramidPart,
+  PyramidRef,
+  PyramidSource,
+} from '../layout/pyramid.js';
 import type { SceneSnapshot } from '../layout/snapshot.js';
+import type { AbortSignalLike } from '../progressive/source.js';
 
 export interface PyramidScene {
   readonly source: PyramidSource;
+  /** Bounds a single packet (including the descriptor for the root) or location. */
   readonly limits: PyramidLimits;
+  /** Bounds all resident packets plus reservations for in-flight reads. */
+  readonly cache: PyramidLimits;
+}
+
+export type PyramidRevealResult = 'focused' | 'missing' | 'cancelled' | 'budget' | 'error';
+
+export interface PyramidNavigation {
+  /** Move the camera and focus to the confirmed target without changing selection. */
+  reveal(
+    id: string,
+    options?: { readonly location?: PyramidLocation; readonly signal?: AbortSignalLike },
+  ): Promise<PyramidRevealResult>;
+  /** Retry failed requests that are still needed by the current view. */
+  retry(): void;
+}
+
+export interface PyramidDetail {
+  readonly residentBytes: number;
+  readonly residentRecords: number;
+  readonly reservedBytes: number;
+  readonly reservedRecords: number;
+  readonly pending: number;
+  readonly evictions: number;
+  readonly budgetBlocked: number;
+  readonly failed: number;
+  readonly lastError: {
+    readonly operation: 'locate' | 'part';
+    readonly partId: number | null;
+    readonly error: Error;
+  } | null;
 }
 
 export type PyramidState =
-  | { readonly state: 'loading' | 'ready'; readonly error: null }
+  | { readonly state: 'loading'; readonly error: null }
+  | { readonly state: 'ready'; readonly error: null; readonly detail: PyramidDetail }
   | { readonly state: 'error'; readonly error: Error };
 
 export function isSource(scene: SceneSnapshot | PyramidScene): scene is PyramidScene {
   return !('schemaVersion' in scene) && 'source' in scene;
 }
 
-interface Receiver {
-  install(part: PyramidPart): void;
+interface Receiver<T> {
+  install(value: T): void;
   fail(error: unknown): void;
 }
 
-interface RootRequest {
+export interface CapturedSource {
   readonly ref: PyramidRef;
   readonly limits: PyramidLimits;
+  readonly cache: PyramidLimits;
   readonly read: PyramidSource['loadPart'];
+  readonly locate: PyramidSource['locate'];
 }
 
 /** Take a value snapshot before notifying the outgoing or incoming host. */
-export function captureSource(input: PyramidScene): RootRequest {
+export function captureSource(input: PyramidScene): CapturedSource {
   const limits = snapshotPyramidLimits(input.limits);
+  const cache = snapshotPyramidLimits(input.cache);
   const source = input.source;
   const ref = snapshotPyramidRef(source.root, limits, true);
+  checkBudget(ref, cache, true);
   const read: unknown = Reflect.get(source, 'loadPart');
-  check(typeof read === 'function', 'Missing pyramid supplier');
-  return { limits, ref, read: (read as PyramidSource['loadPart']).bind(source) };
+  const locate: unknown = Reflect.get(source, 'locate');
+  check(typeof read === 'function' && typeof locate === 'function', 'Missing pyramid supplier');
+  return {
+    limits,
+    cache,
+    ref,
+    read: (read as PyramidSource['loadPart']).bind(source),
+    locate: (locate as PyramidSource['locate']).bind(source),
+  };
 }
 
-/** One operation per installation, even on an A → B → A switch. Detach
- * the receiver on abort so a stalled supplier cannot retain the engine. */
-export function requestRoot(
-  { limits, ref, read }: RootRequest,
+/** A supplier may ignore cancellation forever. Its Promise must keep neither
+ * the consuming engine nor the packet that described the expected result. */
+export function request<T>(
+  start: () => Promise<T>,
   signal: AbortSignal,
-  receiver: Receiver | undefined,
+  receiver: Receiver<T> | undefined,
 ): void {
   if (signal.aborted) {
     return;
   }
-  signal.addEventListener(
-    'abort',
-    () => {
-      receiver = undefined;
-    },
-    { once: true },
-  );
+  const detach = () => {
+    receiver = undefined;
+  };
+  signal.addEventListener('abort', detach, { once: true });
+  let result: Promise<T>;
   try {
-    const result = read(ref, signal);
-    void Promise.resolve(result)
-      .then((buffer) => {
-        if (!receiver) {
-          return;
-        }
-        const part = openPyramidPart(buffer, { kind: 'root', ref }, limits);
-        receiver?.install(part);
-      })
-      .catch((error) => receiver?.fail(error));
+    result = start();
   } catch (error) {
-    receiver?.fail(error);
+    result = Promise.reject(new Error(errorMessage(error, 'Pyramid source failed')));
   }
+  void Promise.resolve(result)
+    .then((value) => receiver?.install(value))
+    .catch((error) => receiver?.fail(error))
+    .finally(() => signal.removeEventListener('abort', detach));
+}
+
+export function requestRoot(
+  { limits, ref, read }: CapturedSource,
+  signal: AbortSignal,
+  receiver: Receiver<PyramidPart>,
+): void {
+  request(() => read(ref, signal), signal, {
+    install(buffer) {
+      const part = openPyramidPart(buffer, { kind: 'root', ref }, limits);
+      if (!signal.aborted) {
+        receiver.install(part);
+      }
+    },
+    fail: (error) => receiver.fail(error),
+  });
 }

@@ -11,6 +11,9 @@ import {
   type InteractionControllerOptions,
 } from '../src/interaction/controller.js';
 import { packScene } from '../src/layout/pack.js';
+import { compileWorldPack, Prisms } from '../src/index.js';
+import { buildLayoutPyramid, openPyramidPart } from '../src/layout.js';
+import { createPyramidView } from '../src/runtime/pyramid-view.js';
 import { prepareAccessibilitySettings } from '../src/runtime/interaction-slot.js';
 import { sampleScene } from './scene-fixture.js';
 
@@ -97,6 +100,68 @@ function onRead<T>(record: T, key: keyof T, callback: () => void) {
     },
   });
 }
+
+it('cancels a pending navigation from an empty view and drops stale text while blurred', () => {
+  const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
+  const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+  let root!: ArrayBuffer;
+  const ref = buildLayoutPyramid(
+    { containers: [{ id: 'r', parentId: null }], nodes: [], edges: [], landmarks: [] },
+    { version, limits },
+    (_, buffer) => {
+      root = buffer;
+    },
+  );
+  const part = openPyramidPart(root, { kind: 'root', ref }, limits);
+  const onIntent = vi.fn();
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    {
+      interaction: {},
+      pyramid: {
+        installation: { reveal: vi.fn(), retry: vi.fn() },
+        onIntent,
+        onSelection: vi.fn(),
+      },
+      snapshot: createPyramidView(part, compileWorldPack(Prisms)),
+    },
+    () => true,
+  );
+  function show(visible: boolean) {
+    presentation.prepare({
+      slots: visible ? [0] : [],
+      visible: (id) => visible && id === 'r',
+      parent: () => -1,
+      unsupported: false,
+    });
+    presentation.commit();
+    presentation.flush();
+  }
+  const element = new Element();
+  const handle = attachRuntimeAccessibility(element as unknown as HTMLElement, {
+    controller,
+    camera,
+  });
+  show(false);
+  for (const key of ['Escape', 'Home']) {
+    presentation.beginReveal();
+    onIntent.mockClear();
+    element.key(key);
+    expect(onIntent).toHaveBeenCalledExactlyOnceWith();
+  }
+  show(true);
+  element.key('Home');
+  element.key('Enter');
+  const [tree, a, b] = element.children[0]!.children;
+  expect(a!.textContent + b!.textContent).toContain('Container r');
+  vi.spyOn(element, 'matches').mockReturnValue(false);
+  element.dispatchEvent(new Event('blur'));
+  expect(controller.focusedId).toBe('r');
+  controller.setFocus(null);
+  expect(a!.textContent + b!.textContent).toBe('');
+  expect(element.getAttribute('aria-activedescendant')).toBeNull();
+  expect(tree!.children.every((entry) => !entry.hasAttribute('aria-label'))).toBe(true);
+  handle.dispose();
+});
 
 it.each(['End', 'ArrowDown'])(
   'drops %s when a target getter replaces the scene with matching IDs',

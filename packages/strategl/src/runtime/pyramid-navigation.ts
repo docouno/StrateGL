@@ -1,0 +1,235 @@
+import { hasPlainObject } from '../guards.js';
+import type { PyramidLocation } from '../layout/pyramid.js';
+import { listenForAbort, validateAbortSignal } from '../progressive/abort.js';
+import { fitBoundsPose, type ViewportCamera } from '../viewport/camera.js';
+import type { PyramidCache, PyramidDestination } from './pyramid-cache.js';
+import type { PyramidNavigation, PyramidRevealResult } from './pyramid-source.js';
+import { OPEN_PITCH } from './selector.js';
+import { SLOT_PITCH } from '../layout/summary-partition.js';
+
+interface Host {
+  available(): boolean;
+  inFrame(): boolean;
+  begin(): void;
+  focus(id: string | null): void;
+  invalidate(): void;
+}
+
+interface Intent {
+  readonly id: string;
+  readonly work: AbortController;
+  readonly complete: (result: PyramidRevealResult) => void;
+  target?: PyramidDestination;
+  positioned?: boolean;
+}
+
+// Keep the public capability in a separate scope. Even retaining its methods
+// after revocation must not retain the installation, supplier or engine.
+function capability(receiver: PyramidNavigation | null) {
+  const installation: PyramidNavigation = Object.freeze({
+    reveal(id, options) {
+      return receiver?.reveal(id, options) ?? Promise.resolve('cancelled' as const);
+    },
+    retry() {
+      receiver?.retry();
+    },
+  } satisfies PyramidNavigation);
+  return {
+    installation,
+    detach() {
+      receiver = null;
+    },
+  };
+}
+
+function copyHint({ id, terminal, version }: PyramidLocation): PyramidLocation {
+  const { source, view, access, layout, data } = version;
+  return { id, terminal, version: { source, view, access, layout, data } };
+}
+
+function position(camera: ViewportCamera, { entry, object }: PyramidDestination) {
+  const { mode, widthCss, heightCss } = camera;
+  const { fragment, peak } = entry.summary;
+  const row = object ?? fragment;
+  const { u, v, spanU, spanV } = row;
+  const bounds = {
+    minU: u,
+    minV: v,
+    minZ: 0,
+    maxU: u + spanU,
+    maxV: v + spanV,
+    maxHeightZ: object?.height ?? peak?.height ?? 0,
+  };
+  const pose = fitBoundsPose(mode, widthCss, heightCss, bounds);
+  if (!pose?.planZoom || !pose.pitchCss) {
+    throw new Error('Cannot fit pyramid target');
+  }
+  // An extremely tall object may fit below the opening threshold. Increase
+  // scale about the fitted center, leaving the projected midpoint fixed.
+  const extent = object ? SLOT_PITCH : Math.max(spanU, spanV);
+  const factor = Math.max(1, OPEN_PITCH / (pose.pitchCss * extent));
+  camera.flyTo(
+    {
+      centerU: pose.centerU,
+      centerV: pose.centerV,
+      zoom: pose.planZoom * factor * (mode === 'plan' ? 1 : 2),
+    },
+    0,
+  );
+}
+
+interface NavigationFrame {
+  readonly focusedReveal: boolean;
+  readonly revealDeferred: boolean;
+  readonly transitioning: boolean;
+}
+
+export interface NavigationSession {
+  readonly installation: PyramidNavigation;
+  cancel(this: void, activation?: string | null): void;
+  prepare(camera: ViewportCamera): void;
+  commit(frame: NavigationFrame): void;
+  dispose(): void;
+}
+
+export function createPyramidNavigation(cache: PyramidCache, host: Host): NavigationSession {
+  let intent: Intent | undefined;
+  let revision = 0;
+  let revoked = false;
+
+  function finish(command: Intent, result: PyramidRevealResult) {
+    if (command !== intent) {
+      return;
+    }
+    intent = undefined;
+    if (!revoked) {
+      host.focus(null);
+    }
+    command.complete(result);
+    // Last, since abort callbacks may install a new source or start another command.
+    command.work.abort('Pyramid navigation ended');
+  }
+
+  function cancel(activation?: string | null) {
+    revision++;
+    if (intent && activation !== intent.id) {
+      finish(intent, 'cancelled');
+    }
+  }
+
+  function fail(command: Intent, error: unknown) {
+    if (intent === command) {
+      try {
+        cache.failNavigation(error instanceof Error ? error : new Error('Cannot reveal target'));
+      } finally {
+        finish(command, 'error');
+      }
+    }
+  }
+
+  function retry() {
+    if (!revoked && host.available()) {
+      cache.retry();
+    }
+  }
+
+  const handle = capability({
+    async reveal(id, options = {}) {
+      const before = revision;
+      if (typeof id !== 'string' || !id || !hasPlainObject(options)) {
+        throw new TypeError('Expected a nonempty pyramid target ID and reveal options');
+      }
+      const { location, signal } = options;
+      let hint: PyramidLocation | undefined;
+      try {
+        validateAbortSignal(signal);
+        hint = location === undefined ? undefined : copyHint(location);
+      } catch {
+        throw new TypeError('Invalid pyramid location or abort signal');
+      }
+      if (signal?.aborted || revoked || before !== revision || !host.available()) {
+        return 'cancelled';
+      }
+      let resolve!: Intent['complete'];
+      const promise = new Promise<PyramidRevealResult>((settle) => {
+        resolve = settle;
+      });
+      const command: Intent = { id, work: new AbortController(), complete: resolve };
+      const previous = intent;
+      intent = command;
+      revision++;
+      host.begin();
+      if (previous) {
+        previous.complete('cancelled');
+        previous.work.abort('Superseded pyramid navigation');
+      }
+      const owned = command.work.signal;
+      try {
+        listenForAbort(signal, () => finish(command, 'cancelled'), owned);
+        // A reentrant command must not evict packets used by an uncommitted frame.
+        if (host.inFrame()) {
+          await Promise.resolve();
+        }
+        if (!owned.aborted) {
+          const value = await cache.resolve(id, hint, owned);
+          if (intent === command) {
+            if (typeof value === 'string') {
+              finish(command, value);
+            } else {
+              command.target = value;
+              host.focus(id);
+              host.invalidate();
+            }
+          }
+        }
+      } catch (error) {
+        fail(command, error);
+      }
+      return promise;
+    },
+    retry() {
+      if (host.inFrame()) {
+        queueMicrotask(retry);
+      } else {
+        retry();
+      }
+    },
+  });
+
+  return {
+    installation: handle.installation,
+    cancel,
+    prepare(camera: ViewportCamera) {
+      const current = intent;
+      if (!current?.target || current.positioned) {
+        return;
+      }
+      try {
+        position(camera, current.target);
+        current.positioned = true;
+      } catch (error) {
+        fail(current, error);
+      }
+    },
+    commit(frame) {
+      if (!intent?.positioned) {
+        return;
+      }
+      if (frame.focusedReveal) {
+        finish(intent, 'focused');
+      } else if (!frame.transitioning) {
+        if (frame.revealDeferred) {
+          finish(intent, 'budget');
+        } else {
+          fail(intent, new Error('Target is outside the reachable pyramid view'));
+        }
+      }
+    },
+    dispose() {
+      revoked = true;
+      handle.detach();
+      cache.dispose();
+      cancel();
+    },
+  };
+}

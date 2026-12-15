@@ -88,18 +88,92 @@ export interface EditableSummaryPages extends SummaryPages<SummaryModel> {
   };
 }
 
-function createPages<T extends SummaryTree>(
-  model: T,
+function registerPeak(
+  prefix: string,
+  origin: Point,
+  peak: SummaryPeak,
+  data: AssemblyRender,
+  bounds: Bounds,
+  geometryRevision: number,
+  register: (id: string, chunk: RenderChunk) => void,
+): PeakPages {
+  const pair = peakPages(prefix, origin, peak, data);
+  for (const page of [pair.plan, pair.isometric]) {
+    register(page.id, {
+      originU: origin.u,
+      originV: origin.v,
+      geometryRevision,
+      volumes: [volumeFor(bounds, origin.u, origin.v, page, page === pair.plan)],
+    });
+  }
+  return pair;
+}
+
+export interface PyramidSummaryPage {
+  readonly blocks: readonly BlockPage[];
+  readonly peak: Readonly<Record<ViewMode, string>> | undefined;
+}
+
+/** One lifetime per carrier. Immutable peaks use the exact lower corner,
+ * even when a primary spans billions of world units. */
+export function preparePyramidSummary(
+  view: PyramidView,
+  region: SummaryRegion,
+  prefix: string,
+  register: (id: string, chunk: RenderChunk) => void,
+  inherited: PyramidSummaryPage['peak'],
+): PyramidSummaryPage {
+  const blocks = prepareBlocks(
+    [region],
+    view.world.atlas.materials[0]!.id,
+    view.geometryRevision,
+    prefix,
+    register,
+    false,
+  ).pages[0]!;
+  const peak = region.peak;
+  if (!peak || inherited) {
+    return { blocks, peak: inherited };
+  }
+  const pair = registerPeak(
+    prefix,
+    peak,
+    peak,
+    view.recipes[peak.rank]!,
+    view.chunks[peak.rank]!.bounds,
+    view.geometryRevision,
+    register,
+  );
+  return { blocks, peak: { plan: pair.plan.id, isometric: pair.isometric.id } };
+}
+
+/** Bind stable page keys to the current dense preorder. The picker uses
+ * each packet's supplied index through the same view. */
+export function preparePyramidPages(
+  view: PyramidView,
+  pages: readonly PyramidSummaryPage[],
+): SummaryPages {
+  const silhouettes = view.model.regions.map(({ peak }) =>
+    peak ? view.silhouettes[peak.rank]! : null,
+  );
+  return {
+    overview: { model: view.model, index: view.part.index, silhouettes },
+    blocks: pages.map((page) => page.blocks),
+    peakPage(region, mode) {
+      return pages[region]!.peak![mode];
+    },
+  };
+}
+
+export function prepareSummaryPages(
+  model: SummaryModel,
   world: CompiledWorldPack,
   geometryRevision: number,
   namespace: string,
-  source: PyramidView | ReadonlyMap<string, ObjectEntry>,
+  objects: ReadonlyMap<string, ObjectEntry>,
   register: (id: string, chunk: RenderChunk) => void,
-) {
+): EditableSummaryPages {
   const { regions } = model;
-  const precomputed = 'part' in source;
-  const index = precomputed ? source.part.index : buildOverviewIndex(regions);
-  const silhouettes: (AssemblySilhouette | null)[] = [];
   const prefix = namespace + ':region:';
   const blocks = prepareBlocks(
     regions,
@@ -107,9 +181,10 @@ function createPages<T extends SummaryTree>(
     geometryRevision,
     prefix,
     register,
-    !precomputed,
+    true,
   );
   const peaks: (PeakPages | null)[] = [];
+  const silhouettes: (AssemblySilhouette | null)[] = [];
   for (const [i, region] of regions.entries()) {
     if (!region.peak) {
       peaks.push(null);
@@ -122,65 +197,26 @@ function createPages<T extends SummaryTree>(
       silhouettes.push(silhouettes[parent]!);
       continue;
     }
-    // An immutable winner has its own exact anchor even when the primary
-    // spans billions of units. Editable pages retain their promotion range.
-    const origin = precomputed ? region.peak : region.fragment;
-    const data = precomputed
-      ? source.recipes[region.peak.rank]!
-      : resolveAssemblyRender(world, source.get(region.peak.id)!.request);
-    const pair = peakPages(prefix + i, origin, region.peak, data);
-    const bounds = precomputed ? source.chunks[region.peak.rank]!.bounds : promotionBounds(region);
-    for (const page of [pair.plan, pair.isometric]) {
-      register(page.id, {
-        originU: origin.u,
-        originV: origin.v,
+    const data = resolveAssemblyRender(world, objects.get(region.peak.id)!.request);
+    peaks.push(
+      registerPeak(
+        prefix + i,
+        region.fragment,
+        region.peak,
+        data,
+        promotionBounds(region),
         geometryRevision,
-        volumes: [volumeFor(bounds, origin.u, origin.v, page, page === pair.plan)],
-      });
-    }
-    peaks.push(pair);
-    silhouettes.push(precomputed ? source.silhouettes[region.peak.rank]! : coarseSilhouette(data));
+        register,
+      ),
+    );
+    silhouettes.push(coarseSilhouette(data));
   }
-
-  const pages: SummaryPages<T> = {
-    overview: { model, index, silhouettes },
+  return {
+    overview: { model, index: buildOverviewIndex(regions), silhouettes },
     blocks: blocks.pages,
     peakPage(region, mode) {
       return peaks[region]![mode].id;
     },
-  };
-  return { pages, prefix, peaks, silhouettes, blocks };
-}
-
-/** The supplied index is already complete for both available cuts. */
-export function preparePyramidPages(
-  view: PyramidView,
-  world: CompiledWorldPack,
-  namespace: string,
-  register: (id: string, chunk: RenderChunk) => void,
-): SummaryPages {
-  return createPages(view.model, world, view.geometryRevision, namespace, view, register).pages;
-}
-
-export function prepareSummaryPages(
-  model: SummaryModel,
-  world: CompiledWorldPack,
-  geometryRevision: number,
-  namespace: string,
-  objects: ReadonlyMap<string, ObjectEntry>,
-  register: (id: string, chunk: RenderChunk) => void,
-): EditableSummaryPages {
-  const { regions } = model;
-  const { pages, prefix, peaks, silhouettes, blocks } = createPages(
-    model,
-    world,
-    geometryRevision,
-    namespace,
-    objects,
-    register,
-  );
-  return {
-    ...pages,
     prepareEdit(target, resolved, updates) {
       const { id } = target;
       const patch = model.preparePatch(id, resolved.actualHeight);

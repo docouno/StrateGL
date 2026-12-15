@@ -106,7 +106,13 @@ function prepare(scene: PlacedScene, lod = false) {
         },
         createViewportCamera(camera),
         highlights,
-        { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
+        {
+          intent: { id: null, revision: 0 },
+          focusOrigin: null,
+          focusAncestors: [],
+          reveal: null,
+          selected: new Set<string>(),
+        },
       );
       const view = lod.prepare(0, 0, true);
       visible = view.visibleInstances;
@@ -479,7 +485,13 @@ it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit f
     { camera, widthPx: 4, heightPx: 4, background: [0, 0, 0, 1], chunks: [] },
     camera,
     highlights,
-    { intent: { id: 'R', revision: 1 }, focusOrigin: 'R', selected: new Set<string>() },
+    {
+      intent: { id: 'R', revision: 1 },
+      focusOrigin: 'R',
+      focusAncestors: [],
+      reveal: null,
+      selected: new Set<string>(),
+    },
   );
   function show(center: number, margin = 0) {
     camera.flyTo({ centerU: center, centerV: center, zoom: 1 }, 0);

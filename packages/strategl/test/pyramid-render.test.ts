@@ -6,9 +6,11 @@ import {
   packScene,
   type LayoutGraph,
   type LayoutOptions,
+  type PyramidPart,
 } from '../src/layout.js';
 import { COARSE, OPEN, SUMMARY } from '../src/layout/detail.js';
-import { SEGMENT_STRIDE } from '../src/render/descriptors.js';
+import type { RenderBackend } from '../src/render/backend.js';
+import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
 import { createSelector } from '../src/runtime/selector.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
 import { createViewportCamera } from '../src/viewport/camera.js';
@@ -376,4 +378,173 @@ it('reports retry-sufficient requiredInstances on already-open above-ground budg
   const hystRefusal = selector.select(hystCamera, 49, noFocus, prices, opened);
   expect(hystRefusal.active).toEqual([]);
   expect(hystRefusal.requiredInstances).toBeNull();
+});
+
+function packets(graph: LayoutGraph) {
+  const buffers = new Map<number, ArrayBuffer>();
+  const ref = buildLayoutPyramid(graph, { limits, version, layout }, (ref, buffer) => {
+    buffers.set(ref.partId, buffer);
+  });
+  const root = openPyramidPart(buffers.get(ref.partId)!, { kind: 'root', ref }, limits);
+  const parts = new Map<number, PyramidPart>([[ref.partId, root]]);
+  for (const packet of parts.values()) {
+    for (const entry of packet.children) {
+      const id = entry.ref.partId;
+      parts.set(id, openPyramidPart(buffers.get(id)!, { kind: 'child', entry }, limits));
+    }
+  }
+  return { root, parts };
+}
+
+it.each(['plan', 'isometric'] as const)(
+  'draws a complete %s cut from packet-local pages regardless of delivery order',
+  (mode) => {
+    const graph = summaryGraph();
+    const { root, parts } = packets(graph);
+    const { placements } = layoutGraph(graph, layout).scene;
+    function project(resident: ReadonlyMap<number, PyramidPart>) {
+      const binding = preparePyramidScene(root, world, 'mounted', { maxInstances: 32_000 });
+      const remote = drawPrepared(binding.stage(resident));
+      const camera = createViewportCamera({ mode, widthCss: 1280, heightCss: 720 });
+      camera.fitBounds(remote.binding.bounds, { durationMs: 0 });
+      const shown = remote.replay(camera, 2)();
+      const support = remote.decode(camera, shown);
+      expect(shown.view.visibleInstances).toBe(placements.length);
+      expect(shown.view.targets.slots).toHaveLength(placements.length + graph.containers.length);
+      expect(remote.binding.lod.ground.flat()).toHaveLength(graph.containers.length);
+      for (const { entityId, u, v } of placements) {
+        expect(support.get(u, v)).toEqual({ objects: 1, blocks: 0 });
+        const { snapshot } = remote.binding;
+        const rank = snapshot.ranks.get(entityId)!;
+        const address = snapshot.addressAt(rank)!;
+        expect(address.source).toBe('object');
+        expect(parts.get(address.partId)!.objects[address.row]!.id).toBe(entityId);
+      }
+      return shown.ids;
+    }
+    expect(project(new Map([...parts].reverse()))).toEqual(project(parts));
+  },
+);
+
+it('stages additions, rolls back and evicts a subtree without re-registering a moved sibling', () => {
+  const graph = summaryGraph();
+  const { root, parts } = packets({
+    ...graph,
+    containers: [...graph.containers, { id: 'B1', parentId: 'B' }],
+    nodes: graph.nodes.map((node) =>
+      node.containerId === 'B' ? { ...node, containerId: 'B1' } : node,
+    ),
+  });
+  const a = parts.get(root.children[0]!.ref.partId)!;
+  const b = parts.get(root.children[1]!.ref.partId)!;
+  const firstLeaf = b.children[0]!.ref.partId;
+  const small = new Map(parts);
+  for (const packet of [a, ...a.children]) {
+    small.delete(packet.ref.partId);
+  }
+  const pages = new Map<string, ChunkData>();
+  const backend = {
+    installSceneChunk(id: string, chunk: ChunkData) {
+      expect(pages.has(id)).toBe(false);
+      pages.set(id, chunk);
+    },
+    setChunk(id: string, value: null) {
+      expect(value).toBeNull();
+      expect(pages.delete(id)).toBe(true);
+    },
+  };
+  const renderer = backend as unknown as RenderBackend;
+  const base = preparePyramidScene(root, world, 'mounted', { maxInstances: 32_000 });
+  base.install(backend);
+  const neighbor = base.stage(small);
+  neighbor.install(backend);
+  neighbor.commit(renderer);
+  const before = new Map(pages);
+  const bIndex = neighbor.snapshot.regionByPart.get(firstLeaf)!;
+  const terminal = neighbor.lod.detail[bIndex]![0]!;
+
+  const rejected = neighbor.stage(parts);
+  rejected.install(backend);
+  expect(pages.size).toBeGreaterThan(before.size);
+  rejected.rollback(renderer);
+  expect(pages).toEqual(before);
+
+  const full = neighbor.stage(parts);
+  full.install(backend);
+  full.commit(renderer);
+  const moved = full.snapshot.regionByPart.get(firstLeaf)!;
+  expect(moved).not.toBe(bIndex);
+  expect(full.lod.detail[moved]![0]).toBe(terminal);
+  const { snapshot } = full;
+  const id = a.summary.peak!.id;
+  const hiddenId = parts.get(a.children[0]!.ref.partId)!.objects.find((row) => row.id !== id)!.id;
+  const peak = snapshot.ranks.get(id)!;
+  const hidden = snapshot.ranks.get(hiddenId)!;
+  expect(snapshot.addressAt(peak)?.source).toBe('object');
+  for (const packet of [...a.children, a]) {
+    full.evict(packet.ref.partId, renderer);
+  }
+  expect(pages.size).toBe(before.size);
+  for (const [id, chunk] of before) {
+    expect(pages.get(id)).toBe(chunk);
+  }
+  expect(snapshot.addressAt(hidden)).toBeUndefined();
+  expect(snapshot.addressAt(peak)).toMatchObject({ partId: root.ref.partId, source: 'peak' });
+  expect(snapshot.parts.size).toBe(small.size);
+  const retained = full.stage(small);
+  retained.install(backend);
+  retained.commit(renderer);
+  expect(retained.lod.detail[bIndex]![0]).toBe(terminal);
+  expect(retained.snapshot.ranks.has(hiddenId)).toBe(false);
+  retained.release(renderer);
+  expect(pages.size).toBe(0);
+});
+
+it('rejects a mismatched physical height before attaching a terminal to a working parent', () => {
+  const { root, parts } = packets(summaryGraph());
+  const pack = structuredClone(Prisms);
+  // All delivered peaks are tall. Only an exact short row uses this stage.
+  const short = pack.assemblies[0]!.variants[0]!.stages[0]!.boxes.at(-1)!;
+  Object.assign(short, { max: [short.max[0], short.max[1], 0.39] });
+  const scene = preparePyramidScene(root, compileWorldPack(pack), 'new', { maxInstances: 32_000 });
+  const b = [...parts.values()].find((part) => part.summary.id === 'B')!;
+  expect(() => scene.validate(b)).toThrow('Pyramid assembly height mismatch');
+  expect(scene.snapshot.parts.size).toBe(1);
+  expect(scene.snapshot.ranks.has('n21')).toBe(false);
+  const a = [...parts.values()].find((part) => part.summary.id === 'A')!;
+  scene.validate(a);
+  const resident = new Map([
+    [root.ref.partId, root],
+    [a.ref.partId, a],
+  ]);
+  expect(scene.stage(resident).snapshot.ranks.has('n9')).toBe(true);
+});
+
+it('retains exact CPU columns and addresses when inserting an earlier terminal', () => {
+  const { root, parts } = packets({
+    ...flat(512),
+    landmarks: [{ id: 'm', kind: 'marker', containerId: 'R' }],
+  });
+  const firstLeaf = [...parts.values()].find((part) =>
+    part.objects.some((row) => row.id === 'n0'),
+  )!;
+  const smaller = new Map(parts);
+  smaller.delete(firstLeaf.ref.partId);
+  const scene = preparePyramidScene(root, world, 'mounted', { maxInstances: 32_000 });
+  const partial = scene.stage(smaller);
+  const before = partial.snapshot;
+  const after = partial.stage(parts).snapshot;
+  expect(before.objects.length).toBeLessThan(after.objects.length);
+  expect(after.objects).toHaveLength(513);
+  expect(after.landmarks[0]!.id).toBe('m');
+  let checked = 0;
+  for (const [rank, address] of before.addresses.entries()) {
+    if (address.source === 'object') {
+      const current = after.ranks.get(before.objects[rank]!.id)!;
+      expect(after.chunks[current]).toBe(before.chunks[rank]);
+      expect(after.addressAt(current)).toBe(address);
+      checked++;
+    }
+  }
+  expect(checked).toBeGreaterThan(0);
 });

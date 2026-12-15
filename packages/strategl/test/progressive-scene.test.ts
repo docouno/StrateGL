@@ -146,8 +146,10 @@ const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
 function pendingPyramid(onAbort: () => void): PyramidScene {
   return {
     limits: { maxBytes: 2_097_152, maxRecords: 32_768 },
+    cache: { maxBytes: 2_097_152, maxRecords: 32_768 },
     source: {
       root: { version, partId: 0, byteLength: 16_384, recordCount: 512 },
+      locate: () => Promise.resolve(null),
       loadPart(_ref, signal) {
         signal.addEventListener('abort', onAbort);
         return new Promise<ArrayBuffer>(() => {});
@@ -853,7 +855,13 @@ function lazyView(delivery: GraphDelivery, camera: ViewportCamera) {
       },
       camera,
       highlights,
-      { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
+      {
+        intent: { id: null, revision: 0 },
+        focusOrigin: null,
+        focusAncestors: [],
+        reveal: null,
+        selected: new Set<string>(),
+      },
     );
     const view = frame.prepare(0, 0, true);
     const count = frame.append(view, chunks);
@@ -1203,7 +1211,13 @@ it.each(['plan', 'isometric'] as const)(
           { camera, widthPx: 1600, heightPx: 1200, background: [0, 0, 0, 1], chunks },
           camera,
           highlights,
-          { intent: { id: null, revision: 0 }, focusOrigin: 'tower', selected: new Set<string>() },
+          {
+            intent: { id: null, revision: 0 },
+            focusOrigin: 'tower',
+            focusAncestors: [],
+            reveal: null,
+            selected: new Set<string>(),
+          },
         );
         const view = frame.prepare(0, 0, true);
         expect(view.targets.visible('tower')).toBe(true);
@@ -1257,7 +1271,13 @@ function frame(
     },
     camera,
     highlights,
-    { intent: { id: 'tower', revision: 1 }, focusOrigin: 'tower', selected: new Set(targets) },
+    {
+      intent: { id: 'tower', revision: 1 },
+      focusOrigin: 'tower',
+      focusAncestors: [],
+      reveal: null,
+      selected: new Set(targets),
+    },
     fromOverview,
   );
 }

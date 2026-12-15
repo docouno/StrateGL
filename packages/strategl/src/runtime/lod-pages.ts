@@ -15,13 +15,25 @@ import type { DetailBlend, OwnedWebGL2Backend } from '../render/webgl2.js';
 import type { ViewportCamera } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { queryFrustumLeaves, sortIndices } from '../viewport/frustum.js';
-import { createDetailTransition, type Cut } from './detail-transition.js';
+import { createDetailTransition, type Cut, type DetailHistory } from './detail-transition.js';
 import type { GroundContour, RuntimeHighlights } from './highlights.js';
 import type { InstancePage } from './instances.js';
 import { createRegionView, type RegionView } from './region-view.js';
-import { createSelector, type Selection } from './selector.js';
+import {
+  createSelector,
+  remapSelection,
+  type RuntimeSummaryTree,
+  type Selection,
+} from './selector.js';
 import { EMPTY_BLOCKS, type LazyTilePrice, type SummaryPages } from './summary-pages.js';
-import { intersects, pyramidMargin, reserveMargin, visibleRank } from './visibility.js';
+import {
+  intersects,
+  pyramidMargin,
+  reserveMargin,
+  visibleGround as intersectsGround,
+  visiblePyramidVolume,
+  visibleRank,
+} from './visibility.js';
 
 export interface GroundPage extends GroundContour {
   readonly id: string;
@@ -221,6 +233,27 @@ function indexPages(pages: readonly { readonly bounds: Bounds }[]) {
   };
 }
 
+export interface LodHistory {
+  readonly model: RuntimeSummaryTree;
+  readonly selection: Selection;
+  readonly transition: DetailHistory | undefined;
+}
+
+function resumeHistory(
+  history: LodHistory,
+  index: TargetIndex,
+  transition: ReturnType<typeof createDetailTransition>,
+) {
+  check(index.storage === 'pyramid', 'Expected pyramid history');
+  const { model, regionByPart } = index.snapshot;
+  const remap = (i: number) => regionByPart.get(history.model.regions[i]!.partId!) ?? -1;
+  const restored = remapSelection(history.selection, model.regions.length, remap);
+  if (history.transition) {
+    transition.restore(history.transition, restored, remap);
+  }
+  return restored;
+}
+
 /** All stages refer to the same resident pages. Price a proposed step locally,
  * then submit just the final active parts in stable depth-tie order. */
 export function createLodFrame(
@@ -230,18 +263,23 @@ export function createLodFrame(
   frame: RenderFrame,
   camera: ViewportCamera,
   highlights: RuntimeHighlights,
-  interaction: Pick<InteractionPresentation, 'intent' | 'focusOrigin' | 'selected'>,
+  interaction: Pick<
+    InteractionPresentation,
+    'intent' | 'focusOrigin' | 'selected' | 'reveal' | 'focusAncestors'
+  >,
   fromOverview = false,
   isCurrent: () => boolean = () => true,
+  history?: LodHistory,
 ) {
   const { summary, ground, detail, budget, lazy } = pages;
-  const { model } = summary.overview;
+  const model: RuntimeSummaryTree = summary.overview.model;
   const { regions } = model;
   const selector = createSelector(index, model);
   const views = createRegionView(index, summary.overview);
   const blocks: string[] = [];
   const transition = createDetailTransition(index, model);
-  if (fromOverview) {
+  let committed = history && resumeHistory(history, index, transition);
+  if (!history && fromOverview) {
     // Rebind the successful summary by its identity in the new model.
     // Neither target slots nor part ordinals survive the handoff.
     const level = new Uint8Array(regions.length);
@@ -276,9 +314,40 @@ export function createLodFrame(
   let cursor = -1;
   let pending = -1;
   let focused = false;
+  let reveal: string | null = null;
+  let revealRegion = -1;
+  let revealObject = false;
+  let focusId: string | null = null;
+  let focusedReveal = false;
   function resetFocus() {
     cursor = pending = model.root;
-    const id = interaction.focusOrigin;
+    let id = interaction.focusOrigin;
+    if (index.storage === 'pyramid') {
+      if (id !== null && !index.slots.has(id)) {
+        id = null;
+        for (const ancestor of interaction.focusAncestors) {
+          if (index.slots.has(ancestor)) {
+            id = ancestor;
+            break;
+          }
+        }
+      }
+      reveal = interaction.reveal;
+      const slot = reveal === null ? undefined : index.slots.get(reveal);
+      revealRegion = -1;
+      if (slot !== undefined) {
+        const row = slot - index.containerCount;
+        revealObject = row >= 0;
+        if (!revealObject) {
+          revealRegion = model.regionByFragment[index.primaryFragments[slot]!]!;
+        } else if (
+          index.snapshot.addresses[row]!.source === 'object' &&
+          visibleRank(index, camera, row)
+        ) {
+          revealRegion = model.regionByRank[row]!;
+        }
+      }
+    }
     if (id !== origin) {
       origin = id;
       rank = -1;
@@ -409,10 +478,43 @@ export function createLodFrame(
     );
   }
 
+  function presentsReveal(level: Uint8Array): boolean {
+    return (
+      revealRegion >= 0 && (revealObject ? level[revealRegion] === COARSE : !!level[revealRegion])
+    );
+  }
+
+  function representative(level: Uint8Array, part: number): string | null {
+    if (presentsReveal(level)) {
+      return reveal;
+    }
+    if (origin === null || !index.slots.has(origin) || !level[part]) {
+      return null;
+    }
+    return focused && presentsObject(part, level[part]) ? origin : regions[part]!.id;
+  }
+
+  function focusPart(cut: Cut) {
+    if (presentsReveal(cut.level)) {
+      return revealRegion;
+    }
+    let i = model.root;
+    if (origin !== null && index.slots.has(origin)) {
+      while (next[i]! >= 0 && cut.level[next[i]!]) {
+        i = next[i]!;
+      }
+    }
+    return i;
+  }
+
   function focusCost(level: Uint8Array, changed: number, inBand: (i: number) => boolean) {
     pending = cursor;
     proposal.fallback = accepted.fallback;
-    if (origin === null || !index.slots.has(origin)) {
+    if (presentsReveal(level)) {
+      const state = level[revealRegion]!;
+      proposal.cost = focusOutline(reveal!, state, 0);
+      proposal.reserve = focusOutline(reveal!, state, band) - proposal.cost;
+    } else if (origin === null || !index.slots.has(origin)) {
       proposal.cost = proposal.reserve = 0;
     } else if (changed !== cursor) {
       proposal.cost = accepted.cost;
@@ -423,8 +525,8 @@ export function createLodFrame(
         pending = child;
       }
       const state = level[pending]!;
-      const exact = focused && presentsObject(pending, state);
-      const id = exact ? origin : regions[pending]!.id;
+      const id = representative(level, pending)!;
+      const exact = rank >= 0 && id === origin;
       proposal.cost = focusOutline(id, state, 0);
       // At the edge the target can leave or return. Carry the largest
       // fallback on the active path up to the nearest primary that cannot
@@ -662,6 +764,23 @@ export function createLodFrame(
   let activeCost = 0;
   let otherCost = 0;
   let rowsB = 0;
+  const used: number[] = [];
+
+  // An open part supplies all child summaries. A closed summary needs
+  // only its parent's packet, except at the root. Keep both sides and
+  // the admitted destination until the last frame of a reversal.
+  function retain(cut: Cut, first?: Cut, second?: Cut) {
+    for (const i of cut.active) {
+      const threshold = i === model.root ? 0 : SUMMARY;
+      if (
+        cut.level[i]! > threshold &&
+        !(first && first.level[i]! > threshold) &&
+        !(second && second.level[i]! > threshold)
+      ) {
+        used.push(regions[i]!.partId!);
+      }
+    }
+  }
 
   // A retained cut can now be too expensive, even at the same camera.
   // Reserve its projected focus as if it were about to take control.
@@ -673,14 +792,10 @@ export function createLodFrame(
     for (const i of cut.active) {
       count += prices.cost(i, cut.level[i]!, false);
     }
-    if (origin !== null && index.slots.has(origin)) {
-      let i = model.root;
-      while (next[i]! >= 0 && cut.level[next[i]!]) {
-        i = next[i]!;
-      }
-      const state = cut.level[i]!;
-      const id = focused && presentsObject(i, state) ? origin : regions[i]!.id;
-      count += focusOutline(id, state, 0);
+    const part = focusPart(cut);
+    const id = representative(cut.level, part);
+    if (id !== null) {
+      count += focusOutline(id, cut.level[part]!, 0);
     }
     return count;
   }
@@ -717,6 +832,24 @@ export function createLodFrame(
   }
 
   return {
+    get history(): LodHistory | undefined {
+      return committed && { model, selection: committed, transition: transition.history };
+    },
+    get used(): readonly number[] {
+      return used;
+    },
+    get demand(): readonly number[] {
+      return selector.demand;
+    },
+    get focusId(): string | null {
+      return focusId;
+    },
+    get focusedReveal(): boolean {
+      return focusedReveal;
+    },
+    get revealDeferred(): boolean {
+      return choice.requiredInstances !== null || selector.focusDeferred;
+    },
     get selection(): Selection {
       return choice;
     },
@@ -733,6 +866,7 @@ export function createLodFrame(
       return transition.running;
     },
     commit(): void {
+      committed = choice;
       transition.commit(choice, step);
     },
     prepare(
@@ -746,15 +880,26 @@ export function createLodFrame(
       stroke = marginCss;
       band = reserveMargin(camera);
       resetFocus();
+      const surfaceMargin = index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0;
       choice = selector.select(
         camera,
         budget,
         interaction.intent,
         prices,
-        previous,
-        index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0,
+        previous ?? committed,
+        surfaceMargin,
       );
       step = transition.prepare(camera, choice, now, reduced);
+      if (
+        step &&
+        index.storage === 'pyramid' &&
+        camera.mode === 'isometric' &&
+        !intersectsGround(camera, regions[model.root]!.bounds, surfaceMargin) &&
+        (!visiblePyramidVolume(camera, index.snapshot, step.a, surfaceMargin) ||
+          !visiblePyramidVolume(camera, index.snapshot, step.b, surfaceMargin))
+      ) {
+        step = undefined;
+      }
       if (step) {
         const costA = mandatory(step.a);
         const costB = mandatory(step.b);
@@ -767,6 +912,20 @@ export function createLodFrame(
         }
       }
       const activeCut = step ? (step.active === 'a' ? step.a : step.b) : choice;
+      if (index.storage === 'pyramid') {
+        focusId = representative(activeCut.level, focusPart(activeCut));
+        focusedReveal = presentsReveal(activeCut.level);
+        used.length = 0;
+        retain(choice);
+        if (step) {
+          if (step.a !== choice) {
+            retain(step.a, choice);
+          }
+          if (step.b !== choice) {
+            retain(step.b, choice, step.a);
+          }
+        }
+      }
       if (lazy) {
         for (let i = 0; i < activeCut.active.length; i++) {
           const part = activeCut.active[i]!;

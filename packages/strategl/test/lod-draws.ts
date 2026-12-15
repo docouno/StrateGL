@@ -1,11 +1,15 @@
 import { expect } from 'vitest';
-import { buildPyramidTargetIndex, buildTargetIndex } from '../src/interaction/target-index.js';
+import {
+  buildHighlights,
+  buildPyramidTargetIndex,
+  buildTargetIndex,
+} from '../src/interaction/target-index.js';
 import type { Bounds, SceneSnapshot } from '../src/layout.js';
 import type { RenderChunk, RenderFrame, RenderOverlay } from '../src/render/backend.js';
 import { worldPalette } from '../src/runtime/appearance.js';
 import { strokeMarginCss } from '../src/runtime/ground.js';
 import { createHighlights } from '../src/runtime/highlights.js';
-import { createLodFrame } from '../src/runtime/lod-pages.js';
+import { createLodFrame, type LodHistory } from '../src/runtime/lod-pages.js';
 import type { RegionView } from '../src/runtime/region-view.js';
 import {
   prepareScene,
@@ -79,7 +83,22 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
     },
   });
   const highlights = createHighlights(
-    { setChunk() {}, setOverlay() {} },
+    {
+      setChunk(id, chunk) {
+        if (chunk) {
+          pages.set(id, chunk);
+        } else {
+          pages.delete(id);
+        }
+      },
+      setOverlay(id, overlay) {
+        if (overlay) {
+          overlays.set(id, overlay);
+        } else {
+          overlays.delete(id);
+        }
+      },
+    },
     snapshot,
     world,
     'probe',
@@ -106,7 +125,15 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
     return count;
   }
 
-  function replay(camera: ViewportCamera, dpr: number, budget = 32_000) {
+  function replay(
+    camera: ViewportCamera,
+    dpr: number,
+    budget = 32_000,
+    options: {
+      history?: LodHistory;
+      interaction?: Parameters<typeof createLodFrame>[6];
+    } = {},
+  ) {
     const ids: string[] = [];
     const paint = worldPalette(world, camera.mode, 'dark', false, camera.cellPitchCss(1));
     const lod = createLodFrame(
@@ -123,13 +150,28 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
       },
       camera,
       highlights,
-      { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
+      options.interaction ?? {
+        intent: { id: null, revision: 0 },
+        focusOrigin: null,
+        focusAncestors: [],
+        reveal: null,
+        selected: new Set<string>(),
+      },
+      false,
+      undefined,
+      options.history,
     );
     let last: Selection | undefined;
     let shown: RegionView | undefined;
     return function draw(now?: number, accepted = true) {
       const margin = strokeMarginCss(paint.style, camera, camera.widthCss, camera.heightCss);
       const view = lod.prepare(margin, now ?? 0, now === undefined, last, shown);
+      if (options.interaction) {
+        highlights.sync(
+          buildHighlights(index, [...options.interaction.selected], null, lod.focusId, view.targets)
+            .targets,
+        );
+      }
       const count = lod.append(view, ids);
       const { blend, expectedB } = lod;
       expect(count! - expectedB).toBeLessThanOrEqual(budget);
@@ -144,7 +186,7 @@ export function drawPrepared<T extends ExplicitSceneBinding | PyramidBinding>(bi
         shown = view;
         lod.commit();
       }
-      return { choice: lod.selection, view, previous, ids, count, blend };
+      return { choice: lod.selection, view, previous, ids, count, blend, lod };
     };
   }
   function decode(

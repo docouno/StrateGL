@@ -16,7 +16,11 @@ import {
   type SelectionMode,
 } from '../interaction/controller.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
-import { buildTargetIndex, getControllerTargetIndex } from '../interaction/target-index.js';
+import {
+  buildPyramidTargetIndex,
+  buildTargetIndex,
+  getControllerTargetIndex,
+} from '../interaction/target-index.js';
 import { readGeometryColumns, readObjectColumns } from '../layout/columns.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
@@ -94,7 +98,10 @@ import {
   sourceError,
 } from './interaction-slot.js';
 
+import { createPyramidCache, type PyramidCache } from './pyramid-cache.js';
+import { createPyramidNavigation, type NavigationSession } from './pyramid-navigation.js';
 import {
+  type PyramidNavigation,
   captureSource,
   isSource,
   requestRoot,
@@ -104,7 +111,13 @@ import {
 import { assertPyramidAttached, type SceneData } from './pyramid-view.js';
 import { intersects, pyramidMargin, visibleGround } from './visibility.js';
 
-export type { PyramidScene, PyramidState } from './pyramid-source.js';
+export type {
+  PyramidScene,
+  PyramidState,
+  PyramidDetail,
+  PyramidNavigation,
+  PyramidRevealResult,
+} from './pyramid-source.js';
 export type ReducedMotion = 'system' | boolean;
 
 export interface SceneOptions {
@@ -146,8 +159,8 @@ export type EngineOptions = (
 };
 
 export interface EngineInteraction {
-  /** Active progressive graph installation, or null for an explicit scene or pyramid. */
-  readonly installation: GraphInstallation | null;
+  /** The active graph or pyramid installation. An explicit snapshot has no token. */
+  readonly installation: GraphInstallation | PyramidNavigation | null;
   readonly selection: readonly string[];
   readonly hoveredId: string | null;
   readonly focusedId: string | null;
@@ -193,6 +206,8 @@ export interface EngineStats {
 }
 
 export interface Engine {
+  /** Available after the first successful frame and until replacement or revocation. */
+  readonly pyramid: PyramidNavigation | null;
   readonly interaction: EngineInteraction;
   readonly specimens: readonly AssemblySpecimen[];
   setGraph(source: GraphSource, options: GraphOptions): GraphInstallation;
@@ -371,6 +386,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let lifetime = 0;
   let pyramid: PyramidState | null = null;
   let request: AbortController | undefined;
+  let cache: PyramidCache | undefined;
+  let navigation: NavigationSession | undefined;
+  let residentRevision = 0;
+  let staging: PyramidBinding | undefined;
+  let stagedOverlay: ReturnType<typeof createHighlights> | undefined;
+  let demandRevision = 0;
+  let lastPrice = 0;
+  let lastIntent = 0;
   let controller: ActiveController | null = null;
   let interaction = createInteractionSlot(false);
   let presentation:
@@ -388,7 +411,24 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   ) {
     const token = lifetime;
     const binding = createInteractionControllerWithLifetime(
-      { interaction: settings, snapshot: data, validatedTargets, invalidate },
+      {
+        interaction: settings,
+        snapshot: data,
+        validatedTargets,
+        invalidate,
+        ...(navigation && {
+          pyramid: {
+            installation: navigation.installation,
+            onIntent: navigation.cancel,
+            onSelection(ids: ReadonlySet<string>) {
+              if (token === lifetime) {
+                demandRevision++;
+                cache?.select(ids);
+              }
+            },
+          },
+        }),
+      },
       () => !disposed && token === lifetime,
       canPick,
       (id) => input?.recordHover(id),
@@ -594,6 +634,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     } else {
       discardPresentation();
       stopFrames();
+      if (state === 'lost') {
+        pauseNavigation();
+      }
     }
     if (attachment && (state === 'failed' || (graphHost.active && state !== 'ready'))) {
       attachment.canvas.style.visibility = 'hidden';
@@ -612,6 +655,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         graphHost.onBackendFailed((failed) => releaseScene(failed, undefined, null, true));
       }
     });
+  }
+
+  function pauseNavigation() {
+    const current = cache;
+    navigation?.cancel();
+    current?.pause();
   }
 
   function deliverState(state: RenderBackendState): void {
@@ -739,6 +788,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (confirmSurfaceSize()) {
       applyFit();
     }
+    navigation?.cancel();
   }
 
   function resize(width: number, height: number): void {
@@ -756,6 +806,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (!width || !height) {
       discardPresentation();
       stopFrames();
+      pauseNavigation();
       if (graphHost.active) {
         attachment!.canvas.style.visibility = 'hidden';
       }
@@ -870,6 +921,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let frameHeightCss: number;
   let frameShape: number;
   let frameInteraction: number;
+  let frameCache: number | undefined;
   let frameDebug: DebugFlags;
   let framePreviews: number;
   let frameTheme: WorldTheme;
@@ -886,6 +938,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     frameHeightCss = camera.heightCss;
     frameShape = shapeRevision;
     frameInteraction = presentation!.revision;
+    frameCache = cache?.revision;
     frameDebug = debug;
     framePreviews = previewRevision;
     frameTheme = theme;
@@ -904,6 +957,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       camera.heightCss === frameHeightCss &&
       shapeRevision === frameShape &&
       presentation?.revision === frameInteraction &&
+      cache?.revision === frameCache &&
       debug === frameDebug &&
       previewRevision === framePreviews &&
       theme === frameTheme &&
@@ -913,11 +967,27 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     );
   }
 
+  function ownsLod(binding: SceneBinding) {
+    return () =>
+      !disposed &&
+      (scene === binding || graphHost.pending?.binding === binding || staging === binding);
+  }
+
+  function publishDemand(current: PyramidCache, frame: ReturnType<typeof createLodFrame>): void {
+    const { intent, selected } = presentation!;
+    if (intent.revision !== lastIntent || frame.selection.cost < lastPrice) {
+      demandRevision++;
+    }
+    lastIntent = intent.revision;
+    lastPrice = frame.selection.cost;
+    current.commit(frame.used, frame.demand, selected, demandRevision);
+  }
+
   function frame(now: number): void {
     frameQueued = false;
     const replacement = graphHost.pending;
-    const binding = replacement?.binding ?? scene;
-    const overlay = replacement?.highlights ?? highlights;
+    let binding = replacement?.binding ?? scene;
+    let overlay = replacement?.highlights ?? highlights;
     const owner = graphHost.opening;
     const renderer = backend;
     if (
@@ -938,11 +1008,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     let stagedHighlights = false;
     let committedFrame = false;
     let preparedLod = replacement ? undefined : lodFrame;
+    let nextMap: PyramidBinding | undefined;
     const stillCurrent = () =>
       !disposed &&
       (replacement
         ? graphHost.pending === replacement && graphHost.opening === owner
-        : scene === binding);
+        : scene === binding || staging === binding);
     const frameReady = () => stillCurrent() && renderer.state === 'ready' && !renderer.contextLost;
     preparing = true;
     try {
@@ -953,15 +1024,37 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       const opening = binding.storage === 'pyramid' && pyramid?.state === 'loading';
-      let animated = camera.advance(now);
       if (binding.storage === 'pyramid') {
+        navigation!.prepare(camera);
+        if (!frameReady()) {
+          return;
+        }
         try {
+          if (residentRevision !== cache!.revision) {
+            const next = binding.stage(cache!.parts);
+            if (!frameReady()) {
+              return;
+            }
+            nextMap = staging = binding = next;
+            preparedLod = undefined;
+            overlay = stagedOverlay = createHighlights(
+              renderer,
+              next.snapshot,
+              next.world,
+              'highlight:' + ++generation,
+              debug,
+              true,
+            );
+          }
           assertPyramidAttached(binding.snapshot);
         } catch (error) {
-          failSource(error);
+          if (stillCurrent()) {
+            failSource(error);
+          }
           return;
         }
       }
+      let animated = camera.advance(now);
       submission.widthPx = widthPx;
       submission.heightPx = heightPx;
       submission.views = previews!.collect(
@@ -976,8 +1069,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       let visible: number;
       let detail: AssemblyDetail;
       if (binding.lod) {
-        if (replacement) {
-          batchHighlights(() => overlay!.sync(presentation!.stage(replacement.targets)));
+        const targets = nextMap ? buildPyramidTargetIndex(nextMap.snapshot) : replacement?.targets;
+        if (targets) {
+          batchHighlights(() => {
+            nextMap?.install(renderer);
+            if (frameReady()) {
+              overlay!.sync(presentation!.stage(targets));
+            }
+          });
           if (!frameReady()) {
             continuous = false;
             return;
@@ -985,19 +1084,20 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         preparedLod ??= createLodFrame(
           binding.lod,
-          replacement?.targets ?? getControllerTargetIndex(controller!)!,
+          targets ?? getControllerTargetIndex(controller!)!,
           renderer,
           submission,
           camera,
           overlay!,
           presentation!,
           !!replacement && shown && presented.mode === camera.mode && regions?.detail === 'summary',
-          () => !disposed && (scene === binding || graphHost.pending?.binding === binding),
+          ownsLod(binding),
+          nextMap ? lodFrame?.history : undefined,
         );
-        if (!replacement) {
+        if (!targets) {
           lodFrame = preparedLod;
         }
-        if (opening) {
+        if (opening && binding.storage === 'pyramid') {
           try {
             candidate = prepareOpening(binding, preparedLod, now);
             if (poseBeforeFit) {
@@ -1009,7 +1109,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             return;
           }
         } else {
-          candidate = prepareCut(preparedLod, now, !!replacement);
+          candidate = prepareCut(preparedLod, now, !!targets);
         }
         if (!frameReady() || !frameViewIntact()) {
           continuous = false;
@@ -1075,7 +1175,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         return;
       }
-      const updates = presentation!.prepare(candidate?.targets, hover);
+      const updates = presentation!.prepare(
+        candidate?.targets,
+        hover,
+        binding.storage === 'pyramid' ? preparedLod : undefined,
+      );
       if (updates === false) {
         continuous = false;
         if (stillCurrent()) {
@@ -1139,6 +1243,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       ) {
         if (stillCurrent() && (!presentation!.isPrepared() || !frameViewIntact())) {
           presentation!.discard();
+          if (binding.storage === 'pyramid') {
+            // The draw reached the canvas but its targets were revoked during submission.
+            attachment!.canvas.style.visibility = 'hidden';
+            shown = false;
+            input?.reset();
+          }
           invalidate();
         }
         continuous = false;
@@ -1163,6 +1273,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         scene = binding;
         highlights = overlay;
         graphHost.consumePending();
+      } else if (nextMap) {
+        scene = nextMap;
+        highlights = overlay;
+        staging = stagedOverlay = undefined;
+        residentRevision = frameCache!;
       }
       lodFrame = preparedLod;
       lodFrame?.commit();
@@ -1188,6 +1303,18 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       sample.chunkUploads = renderer.chunkUploads;
       sample.previewChunkUploads = renderer.previewChunkUploads;
       sample.attributeUploadBytes = renderer.attributeUploadBytes;
+      if (
+        cache &&
+        (!shown ||
+          presented.mode !== camera.mode ||
+          presented.zoom !== camera.zoom ||
+          presented.centerU !== camera.centerU ||
+          presented.centerV !== camera.centerV ||
+          presented.widthCss !== camera.widthCss ||
+          presented.heightCss !== camera.heightCss)
+      ) {
+        demandRevision++;
+      }
       presented.mode = camera.mode;
       presented.centerU = camera.centerU;
       presented.centerV = camera.centerV;
@@ -1203,6 +1330,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       directDetail = detail;
       presentation!.commit();
       committedFrame = true;
+      if (nextMap) {
+        renderer.batchSceneChunks(() => {
+          nextMap!.commit(renderer);
+          oldHighlights?.dispose();
+        }, true);
+      }
       if (replacement) {
         graphHost.markPublished(owner!, replacement.result);
         if (oldHighlights || previous) {
@@ -1224,9 +1357,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (canvas.style.visibility) {
         canvas.style.visibility = '';
       }
-      if (opening) {
+      if (opening && binding.storage === 'pyramid') {
         poseBeforeFit = undefined;
-        pyramid = Object.freeze({ state: 'ready', error: null });
+        pyramid = readyPyramid();
         const { source, view } = binding.snapshot.part.ref.version;
         cameraMap = { source, view };
         interaction.set(controller!);
@@ -1235,6 +1368,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         invalidate();
       }
       let failure: { error: unknown } | undefined;
+      if (navigation && !opening) {
+        try {
+          navigation.commit(lodFrame!);
+        } catch (error) {
+          failure = { error };
+        }
+        if (scene !== binding) {
+          return;
+        }
+      }
       try {
         presentation!.flush();
       } catch (error) {
@@ -1270,6 +1413,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       } catch (error) {
         failure ??= { error };
       }
+      // Publish input and accessibility before a supplier can observe a new view.
+      if (cache && scene === binding && presentedView()) {
+        publishDemand(cache, lodFrame!);
+      }
       if (failure) {
         throw failure.error;
       }
@@ -1283,6 +1430,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         (stillCurrent() || (replacement && replacement === graphHost.pending))
       ) {
         presentation?.discard();
+      }
+      if (nextMap && staging === nextMap) {
+        const abandoned = stagedOverlay;
+        staging = stagedOverlay = undefined;
+        renderer.batchSceneChunks(() => {
+          abandoned?.dispose();
+          nextMap!.rollback(renderer);
+        }, true);
       }
       // The fit belongs to the candidate until its first successful draw.
       if (poseBeforeFit && scene === binding) {
@@ -1326,6 +1481,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     active();
     camera.panBy(x, y);
     fit = null;
+    navigation?.cancel();
   }
 
   function zoomAt(x: number, y: number, factor: number): void {
@@ -1333,6 +1489,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     camera.zoomAt(x, y, factor);
     resizeAnchor = null;
     fit = null;
+    navigation?.cancel();
   }
 
   function zoomFromPointer(x: number, y: number, factor: number): void {
@@ -1344,6 +1501,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (resizing && !resizeAnchor && camera.zoom !== previousZoom) {
       resizeAnchor = { x, y, zoom: previousZoom };
     }
+    navigation?.cancel();
   }
 
   function clearSampleStats(): void {
@@ -1378,15 +1536,31 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function clearSceneBindings(nextFit: Fit | null): {
     readonly previous: SceneBinding | null;
     readonly overlay: ReturnType<typeof createHighlights> | undefined;
-    readonly pending: AbortController | undefined;
+    readonly pending: { abort(): void } | undefined;
     readonly pose: CameraPose | undefined;
   } {
-    const pending = request;
+    const loading = request;
+    const outgoing = navigation;
+    const pending = loading && {
+      abort() {
+        try {
+          outgoing?.dispose();
+        } finally {
+          loading.abort();
+        }
+      },
+    };
     request = undefined;
+    cache = undefined;
+    navigation = undefined;
+    staging = undefined;
+    residentRevision = lastPrice = 0;
     const previous = scene;
     scene = null;
     const overlay = highlights;
     highlights = undefined;
+    stagedOverlay?.dispose();
+    stagedOverlay = undefined;
     const pose = poseBeforeFit;
     poseBeforeFit = undefined;
     shown = false;
@@ -1643,6 +1817,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     });
   }
 
+  function readyPyramid(): PyramidState {
+    return Object.freeze({ state: 'ready', error: null, detail: cache!.detail() });
+  }
+
   function setPyramidState(state: PyramidState): void {
     pyramid = Object.freeze(state);
     notifyPyramid?.(pyramid);
@@ -1827,6 +2005,44 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           maxInstances: budget,
         });
         if (!disposed && token === lifetime) {
+          cache = createPyramidCache(captured, part, {
+            changed: invalidate,
+            validate: (child) => binding.validate(child),
+            error() {
+              if (token === lifetime && pyramid?.state === 'ready') {
+                setPyramidState(readyPyramid());
+              }
+            },
+            evict(partId) {
+              if (token === lifetime && scene?.storage === 'pyramid') {
+                scene.evict(partId, backend!);
+              }
+            },
+          });
+          residentRevision = cache.revision;
+          navigation = createPyramidNavigation(cache, {
+            inFrame: () => preparing,
+            available: () =>
+              token === lifetime &&
+              presentedView() !== null &&
+              camera.widthCss > 0 &&
+              camera.heightCss > 0,
+            begin() {
+              if (token === lifetime) {
+                presentation!.beginReveal();
+              }
+            },
+            focus(id) {
+              if (token === lifetime) {
+                if (id !== null) {
+                  resizeAnchor = null;
+                  fit = null;
+                }
+                presentation!.setReveal(id);
+              }
+            },
+            invalidate,
+          });
           install(binding);
         }
       },
@@ -1911,7 +2127,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         resolve(source, xCss, yCss, needsHit, detail) {
           const next = source === 'candidate';
           return pickScene(
-            (next && graphHost.pending ? graphHost.pending.binding : scene)!,
+            (next ? (staging ?? graphHost.pending?.binding ?? scene) : scene)!,
             next ? camera : presented,
             xCss,
             yCss,
@@ -1963,7 +2179,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     resetInteraction = undefined;
     accessibilityOptions = undefined;
     const { opening, pendingHighlights } = graphHost.dispose();
-    const { overlay, pending } = clearSceneBindings(null);
+    const { overlay, pending, previous } = clearSceneBindings(null);
     pyramid = null;
     detachSurfaceAndController();
     loop.dispose();
@@ -1987,7 +2203,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     backend = null;
     try {
       try {
-        pending?.abort();
+        try {
+          if (previous?.storage === 'pyramid' && renderer) {
+            renderer.batchSceneChunks(() => {
+              overlay?.dispose();
+              previous.release(renderer);
+            }, true);
+          }
+        } finally {
+          pending?.abort();
+        }
       } finally {
         opening?.stop();
       }
@@ -2133,6 +2358,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   let terminalError: Error | null = null;
   const engine: Engine = {
+    get pyramid() {
+      return pyramid?.state === 'ready' ? navigation!.installation : null;
+    },
     get interaction() {
       return interaction.api;
     },
@@ -2249,6 +2477,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         if (graphHost.active && !scene && fit?.automatic && fit.bounds && confirmSurfaceSize()) {
           applyFit();
         }
+        navigation?.cancel();
       }
     },
     setTheme(next, mono = false) {
@@ -2279,6 +2508,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       camera.flyTo({ centerU, centerV, zoom }, durationMs);
       fit = null;
       resizeAnchor = null;
+      navigation?.cancel();
     },
     fitBounds(bounds, fitOptions) {
       const { token } = active();
@@ -2356,7 +2586,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const state = backend?.state ?? 'disposed';
       return Object.freeze({
         ...sample,
-        pyramid,
+        pyramid: pyramid?.state === 'ready' ? readyPyramid() : pyramid,
         detailTransition: sample.detailTransition && Object.freeze({ ...sample.detailTransition }),
         backend: 'webgl2',
         state,

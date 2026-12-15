@@ -60,6 +60,28 @@ function buffer(size: number) {
   };
 }
 
+/** Transfer only committed steps. An unrelated branch may have shifted
+ * every dense ordinal on the focus path. */
+export function remapSelection(
+  previous: Selection,
+  size: number,
+  remap: (i: number) => number,
+): Selection {
+  const mapped = buffer(size);
+  mapped.focusRegion = previous.focusRegion < 0 ? -1 : remap(previous.focusRegion);
+  mapped.focusRevision = previous.focusRevision;
+  for (const old of previous.active) {
+    const i = remap(old);
+    if (i >= 0) {
+      mapped.active.push(i);
+      mapped.level[i] = previous.level[old]!;
+      mapped.openOrder[i] = previous.openOrder[old]!;
+      mapped.fullOrder[i] = previous.fullOrder[old]!;
+    }
+  }
+  return mapped;
+}
+
 export const OPEN_PITCH = 6;
 const CLOSE_PITCH = 5.1;
 const RESERVE_DENOMINATOR = 50;
@@ -73,6 +95,10 @@ function reaches(pitch: number, threshold: number): boolean {
 }
 
 export interface RuntimeSummaryRegion extends SummaryRegion {
+  /** Stable addresses within one precomputed installation. Local ordinals
+   * can change on each arrival. A summary is supplied by its parent. */
+  readonly partId?: number;
+  readonly carrierId?: number;
   /** True on frontier regions whose children/objects are not loaded in memory. */
   readonly unloaded?: boolean;
 }
@@ -147,14 +173,16 @@ function distance(camera: CameraView, part: SummaryRegion): number {
   return camera.mode === 'plan' ? Math.hypot(u, v) : Math.hypot(u - v, (u + v) / 2);
 }
 
-function byKey(a: SummaryRegion, b: SummaryRegion): number {
+function byKey(a: RuntimeSummaryRegion, b: RuntimeSummaryRegion): number {
   if (a.kind !== b.kind) {
     return a.kind < b.kind ? -1 : 1;
   }
   if (a.id !== b.id) {
     return a.id < b.id ? -1 : 1;
   }
-  return a.level - b.level || a.tileV - b.tileV || a.tileU - b.tileU;
+  return (
+    a.level - b.level || a.tileV - b.tileV || a.tileU - b.tileU || (a.partId ?? 0) - (b.partId ?? 0)
+  );
 }
 
 // Keep the eligible prefix of the last successful choice, including when a
@@ -229,7 +257,7 @@ function focusRegion(
 }
 
 /** At most one available step per region. Retained steps replay in acceptance order. */
-function frontier(regions: readonly SummaryRegion[]) {
+function frontier(regions: readonly RuntimeSummaryRegion[]) {
   const heap = new Uint32Array(regions.length);
   const priority = new Float64Array(regions.length);
   const measure = new Float64Array(regions.length);
@@ -293,6 +321,9 @@ function replacement(region: SummaryRegion, current: number): number {
 }
 
 export interface Selector {
+  /** Unopened parts on the visible frontier in the same order as refinements. */
+  readonly demand: readonly number[];
+  readonly focusDeferred: boolean;
   /** Only a successful draw may supply the next frame's previous selection. */
   select(
     this: void,
@@ -318,6 +349,9 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
   const bandCost = new Float64Array(size);
   const delta = new Float64Array(size);
   const extra = new Float64Array(size);
+  const demand: number[] = [];
+  const tentative: number[] = [];
+  let focusDeferred = false;
 
   function select(
     camera: ViewportCamera,
@@ -339,6 +373,8 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     result.focusRevision = focus.revision;
     result.focusRegion = -1;
     result.visited = 1;
+    demand.length = tentative.length = 0;
+    focusDeferred = false;
     queue.clear();
     if (!intersects(camera, regions[root]!.bounds)) {
       return result;
@@ -356,27 +392,63 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       return intersects(camera, regions[i]!.bounds, margin);
     }
 
+    function prioritize(i: number, pitch: number, full: boolean, retained?: number) {
+      const part = regions[i]!;
+      const focused = i <= goal && goal < part.end && (!full || focusObject);
+      queue.priority[i] = focused ? 0 : retained || Infinity;
+      queue.measure[i] = pitch;
+      queue.proximity[i] = distance(camera, part);
+      queue.push(i);
+    }
+
+    // A clipped technical group can hide the only visible object. Its
+    // aggregate extent permits a probe, never publication without a witness.
+    // Stay inside this branch and stop at physical container boundaries.
+    function probeGroups(i: number) {
+      const end = regions[i]!.end;
+      for (let j = i + 1; j < end;) {
+        const child = regions[j]!;
+        if (child.kind !== 'primary' && intersects(camera, child.bounds)) {
+          const pitch = camera.cellPitchCss(child.extent);
+          const retained = previous?.openOrder[j];
+          if (reaches(pitch, summaryThreshold(retained))) {
+            if (child.unloaded) {
+              prioritize(j, pitch, false, retained);
+            } else {
+              j++;
+              continue;
+            }
+          }
+        }
+        j = child.end;
+      }
+    }
+
     // Only the focus outline can depend on the rest of the candidate. Keep
     // both local price deltas across retries, including incoming neighbors.
     function offer(i: number): void {
       const part = regions[i]!;
       const full = level[i] === COARSE;
-      if (part.unloaded || (full && model.coarseOnly)) {
+      if (full && model.coarseOnly) {
         return;
       }
       const retained = full ? previous?.fullOrder[i] : previous?.openOrder[i];
       const threshold = full ? (retained ? 8 : 10) : summaryThreshold(retained);
-      if (!full && !reaches(camera.cellPitchCss(part.extent), threshold)) {
+      const upper = camera.cellPitchCss(part.extent);
+      if (!full && !reaches(upper, threshold)) {
+        return;
+      }
+      if (part.unloaded) {
+        prioritize(i, upper, false, retained);
         return;
       }
       const pitch = camera.cellPitchCss(full ? 1 : visibleExtent(index, regions, i, camera));
       if (!reaches(pitch, threshold)) {
+        if (precomputed) {
+          probeGroups(i);
+        }
         return;
       }
-      const focused = i <= goal && goal < part.end && (!full || focusObject);
-      queue.priority[i] = focused ? 0 : retained || Infinity;
-      queue.measure[i] = pitch;
-      queue.proximity[i] = distance(camera, part);
       const next = replacement(part, level[i]!);
       const old = localCost[i]!;
       const wide = bandCost[i]!;
@@ -400,12 +472,15 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       }
       delta[i] = change;
       extra[i] = withBand - change;
-      queue.push(i);
+      prioritize(i, pitch, full, retained);
     }
 
     function hideRoot(required: number | null): Selection {
       result.requiredInstances = required;
-      level[root] = HIDDEN;
+      for (const i of active) {
+        level[i] = HIDDEN;
+        openOrder[i] = fullOrder[i] = 0;
+      }
       active.length = 0;
       return result;
     }
@@ -418,14 +493,16 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       precomputed &&
       camera.mode === 'isometric' &&
       !visibleGround(camera, regions[root]!.bounds, surfaceMargin);
-    const summaryVisible =
-      !aboveGround || visiblePyramidVolume(camera, index.snapshot, result, surfaceMargin);
+    let covered =
+      !aboveGround || visiblePyramidVolume(camera, index.snapshot, result, surfaceMargin)
+        ? active.length
+        : 0;
     localCost[root] = prices.cost(root, SUMMARY, false);
     const initial = prices.focusCost?.(level, root, inBand);
     let outline = initial?.cost ?? 0;
     let focusReserve = initial?.reserve ?? 0;
     let cost = localCost[root] + outline;
-    if (cost > budget && summaryVisible) {
+    if (cost > budget && covered) {
       return hideRoot(cost);
     }
     prices.accept?.(root);
@@ -443,8 +520,18 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       reserve = bandCost[root] - localCost[root] + focusReserve;
       offer(root);
     }
+    // Above the ground only a deeper roof may be visible. Tentative
+    // intermediate cuts can be empty or expensive. Test the complete
+    // replacement against the last presentable cut and keep it on failure.
+    let coveredCost = cost;
+    let coveredReserve = reserve;
+    let required: number | null = null;
     for (let i = queue.pop(); i >= 0; i = queue.pop()) {
       const region = regions[i]!;
+      if (region.unloaded) {
+        demand.push(region.partId!);
+        continue;
+      }
       const prior = level[i]!;
       const start = active.length;
       level[i] = replacement(region, prior);
@@ -459,33 +546,40 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       const nextFocusReserve = proposed?.reserve ?? 0;
       const nextCost = cost + delta[i]! + nextOutline - outline;
       const nextReserve = reserve + extra[i]! + nextFocusReserve - focusReserve;
-      const growing = nextCost > cost || nextReserve > reserve;
+      const growing = nextCost > coveredCost || nextReserve > coveredReserve;
       const hold =
         growing && queue.priority[i] === Infinity ? Math.max(minimumReserve, nextReserve) : 0;
       const empty =
         aboveGround && !visiblePyramidVolume(camera, index.snapshot, result, surfaceMargin);
-      if (empty || nextCost + hold > budget) {
+      const exceeds = nextCost + hold > budget;
+      if (!covered && !empty && exceeds && reaches(queue.measure[i]!, OPEN_PITCH)) {
+        // A fresh retry opens without retained priority and reserves 2% of its own limit.
+        const floor = Math.ceil(nextCost / (RESERVE_DENOMINATOR - 1));
+        const minimum = nextCost + (growing ? Math.max(floor, nextReserve) : 0);
+        required = Math.min(required ?? Infinity, minimum);
+      }
+      const probing = empty || (!covered && exceeds);
+      if (probing ? !region.children.length : exceeds) {
         level[i] = prior;
         while (active.length > start) {
           level[active.pop()!] = HIDDEN;
         }
-        if (empty) {
-          continue;
+        if (!empty) {
+          deferred[rejected++] = i;
         }
-        if (!summaryVisible) {
-          if (!reaches(queue.measure[i]!, OPEN_PITCH)) {
-            return hideRoot(null);
-          }
-          // A fresh retry opens without retained priority and reserves 2% of its own limit.
-          const floor = Math.ceil(nextCost / (RESERVE_DENOMINATOR - 1));
-          return hideRoot(nextCost + (growing ? Math.max(floor, nextReserve) : 0));
-        }
-        deferred[rejected++] = i;
         continue;
       }
 
       prices.accept?.(i);
       (prior === SUMMARY ? openOrder : fullOrder)[i] = ++order;
+      if (probing) {
+        tentative.push(i);
+      } else {
+        covered = active.length;
+        coveredCost = nextCost;
+        coveredReserve = nextReserve;
+        tentative.length = 0;
+      }
       if (nextCost < cost || nextReserve < reserve) {
         while (rejected) {
           queue.push(deferred[--rejected]!);
@@ -502,13 +596,32 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
         offer(active[k]!);
       }
     }
-    if (!summaryVisible && level[root] === SUMMARY) {
-      return hideRoot(null);
+    if (!covered) {
+      return hideRoot(required);
     }
-    result.cost = cost;
+    for (const i of tentative) {
+      level[i] = SUMMARY;
+      openOrder[i] = 0;
+    }
+    while (active.length > covered) {
+      level[active.pop()!] = HIDDEN;
+    }
+    for (let j = 0; j < rejected; j++) {
+      if (queue.priority[deferred[j]!] === 0) {
+        focusDeferred = true;
+        break;
+      }
+    }
+    result.cost = coveredCost;
     result.deferredExpansions = rejected;
     return result;
   }
 
-  return { select };
+  return {
+    select,
+    demand,
+    get focusDeferred() {
+      return focusDeferred;
+    },
+  };
 }

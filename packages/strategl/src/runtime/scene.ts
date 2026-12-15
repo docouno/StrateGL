@@ -48,11 +48,14 @@ import {
   type PlanRun,
   type Representation,
 } from './instances.js';
-import { createLodPages, type LodPages } from './lod-pages.js';
+import { createLodPages, type DetailPage, type GroundPage, type LodPages } from './lod-pages.js';
 import { orderedPlanChunks } from './plan-order.js';
+import { visitPyramidRows } from './pyramid-residency.js';
 import { createPyramidView, type PyramidView } from './pyramid-view.js';
 import {
   preparePyramidPages,
+  preparePyramidSummary,
+  type PyramidSummaryPage,
   prepareSummaryPages,
   summaryTemplates,
   type Overview,
@@ -136,6 +139,11 @@ export interface PyramidBinding extends Resources {
   readonly overview: Overview;
   readonly bounds: Bounds;
   readonly accents: ReadonlyMap<string, string>;
+  validate(part: PyramidPart): void;
+  stage(resident: ReadonlyMap<number, PyramidPart>): PyramidBinding;
+  commit(backend: RenderBackend): void;
+  rollback(backend: RenderBackend): void;
+  evict(partId: number, backend: RenderBackend): void;
 }
 
 export interface ExplicitSceneBinding extends Resources {
@@ -248,108 +256,196 @@ function prepareResources(world: CompiledWorldPack, summaries: boolean) {
   return { resources, register, registrations, templates, atlas };
 }
 
-/** One bounded level. No scene packing, resident tree or per-slot ground mesh. */
+function prepareTerminal(
+  view: PyramidView,
+  region: number,
+  namespace: string,
+  register: (id: string, chunk: RenderChunk) => void,
+): DetailPage[] {
+  const material = view.world.atlas.materials[0]!.id;
+  function build(id: string, rows: readonly number[], bounds: Bounds): DetailPage {
+    const { minU: originU, minV: originV } = bounds;
+    const plan = makePage(id + ':plan', rows.length, material);
+    const coarse = makePage(id + ':coarse', rows.length, material);
+    // Keep source-rank order within a bounded terminal in plan. Isometric
+    // ties follow the (v, u, ID) traversal of the supplied terminal.
+    const order = [...rows].sort((a, b) => view.objects[a]!.rank - view.objects[b]!.rank);
+    for (const [i, rank] of rows.entries()) {
+      const row = view.objects[rank]!;
+      const other = order[i]!;
+      const flat = view.objects[other]!;
+      encode(plan, i, 'plan', flat.u - originU, flat.v - originV, 0, view.recipes[other]!);
+      encode(coarse, i, 'coarse', row.u - originU, row.v - originV, 0, view.recipes[rank]!);
+    }
+    for (const page of [plan, coarse]) {
+      register(page.id, {
+        originU,
+        originV,
+        geometryRevision: view.geometryRevision,
+        volumes: [volumeFor(bounds, originU, originV, page, page === plan)],
+      });
+    }
+    return { bounds, plan: plan.id, coarse: coarse.id };
+  }
+  const { rows, bounds } = view.model.regions[region]!;
+  if (
+    bounds.maxU - bounds.minU > MAX_VOLUME_EXTENT ||
+    bounds.maxV - bounds.minV > MAX_VOLUME_EXTENT
+  ) {
+    return rows.map((rank, i) => build(namespace + ':' + i, [rank], view.chunks[rank]!.bounds));
+  }
+  let maxHeightZ = 0;
+  for (const rank of rows) {
+    maxHeightZ = Math.max(maxHeightZ, view.objects[rank]!.heightEnvelope);
+  }
+  return [build(namespace, rows, { ...bounds, maxHeightZ })];
+}
+
+interface PacketPages extends Pick<
+  ReturnType<typeof prepareResources>,
+  'resources' | 'register' | 'registrations'
+> {
+  readonly summaries: Map<number, { page: PyramidSummaryPage; ground?: GroundPage }>;
+  terminal?: DetailPage[];
+}
+
+/** A packet owns its children's summaries and fields, or its own terminal.
+ * The root packet also owns the root summary. A new dense preorder only
+ * binds these retained resources to slots, never replacing a neighbor. */
 export function preparePyramidScene(
   part: PyramidPart,
   world: CompiledWorldPack,
   namespace: string,
   lod: { readonly maxInstances: number },
 ): PyramidBinding {
-  const snapshot = createPyramidView(part, world);
-  const { model, geometryRevision } = snapshot;
-  const { register, resources } = prepareResources(world, true);
-  const pages = createLodPages(lod.maxInstances, register);
+  const installed = new Map<number, PacketPages>();
   const style = world.fieldStyle({ mode: 'isometric' });
-  for (const [region, summary] of model.regions.entries()) {
-    if (summary.kind !== 'primary') {
-      continue;
+  let disposed = false;
+
+  function remove(id: number, backend: RenderBackend) {
+    const packet = installed.get(id);
+    if (packet) {
+      installed.delete(id);
+      packet.resources.release(backend);
+      packet.registrations.clear();
     }
-    const id = namespace + ':ground:' + region;
-    const field = primaryGround(summary.fragment, style.outline.widthCss);
-    register(id, field);
-    pages.addGroundPage(region, {
-      id,
-      bounds: { ...summary.bounds, maxHeightZ: 0 },
-      grid: undefined,
-      originU: field.originU,
-      originV: field.originV,
-      perimeter: field.polylines![0]!.segments,
-    });
   }
-  const summary = preparePyramidPages(snapshot, world, namespace, register);
-  const root = model.regions[model.root]!;
-  // A terminal contains at most 256 exact records. Preserve source order
-  // for plan ties and physical traversal order for the isometric page.
-  if (root.rows.length) {
-    const material = world.atlas.materials[0]!.id;
-    const spanU = root.bounds.maxU - root.bounds.minU;
-    const spanV = root.bounds.maxV - root.bounds.minV;
-    if (spanU <= MAX_VOLUME_EXTENT && spanV <= MAX_VOLUME_EXTENT) {
-      const originU = root.bounds.minU;
-      const originV = root.bounds.minV;
-      const plan = makePage(namespace + ':plan', root.rows.length, material);
-      const coarse = makePage(namespace + ':coarse', root.rows.length, material);
-      let maxHeightZ = 0;
-      for (const [i, rank] of root.rows.entries()) {
-        const row = snapshot.objects[rank]!;
-        const u = row.u - originU;
-        const v = row.v - originV;
-        maxHeightZ = Math.max(maxHeightZ, row.heightEnvelope);
-        encode(plan, rank, 'plan', u, v, 0, snapshot.recipes[rank]!);
-        encode(coarse, i, 'coarse', u, v, 0, snapshot.recipes[rank]!);
+
+  function project(snapshot: PyramidView): PyramidBinding {
+    const { model } = snapshot;
+    const added = new Map<number, PacketPages>();
+    function packet(id: number): PacketPages {
+      let pages = installed.get(id) ?? added.get(id);
+      if (!pages) {
+        pages = { ...prepareResources(world, true), summaries: new Map() };
+        added.set(id, pages);
       }
-      const bounds = { ...root.bounds, maxHeightZ };
-      for (const page of [plan, coarse]) {
-        register(page.id, {
-          originU,
-          originV,
-          geometryRevision,
-          volumes: [volumeFor(bounds, originU, originV, page, page === plan)],
-        });
-      }
-      pages.addTerminal(model.root, { bounds, plan: plan.id, coarse: coarse.id });
-    } else {
-      for (const [i, rank] of root.rows.entries()) {
-        const row = snapshot.objects[rank]!;
-        const originU = row.u;
-        const originV = row.v;
-        const bounds: Bounds = {
-          minU: originU,
-          minV: originV,
-          minZ: 0,
-          maxU: originU + row.spanU,
-          maxV: originV + row.spanV,
-          maxHeightZ: row.heightEnvelope,
-        };
-        const plan = makePage(namespace + ':plan:' + i, 1, material);
-        const coarse = makePage(namespace + ':coarse:' + i, 1, material);
-        encode(plan, 0, 'plan', 0, 0, 0, snapshot.recipes[rank]!);
-        encode(coarse, 0, 'coarse', 0, 0, 0, snapshot.recipes[rank]!);
-        for (const page of [plan, coarse]) {
-          register(page.id, {
-            originU,
-            originV,
-            geometryRevision,
-            volumes: [volumeFor(bounds, originU, originV, page, page === plan)],
-          });
+      return pages;
+    }
+    const summaries: PyramidSummaryPage[] = [];
+    const ground: GroundPage[][] = [];
+    const detail: DetailPage[][] = [];
+    for (const [i, region] of model.regions.entries()) {
+      const id = region.partId!;
+      const owner = packet(region.carrierId!);
+      let stored = owner.summaries.get(id);
+      if (!stored) {
+        const { register } = owner;
+        const prefix = namespace + ':region:' + id;
+        const inherited =
+          region.peak && model.regions[region.parent]?.peak?.id === region.peak.id
+            ? summaries[region.parent]!.peak
+            : undefined;
+        stored = { page: preparePyramidSummary(snapshot, region, prefix, register, inherited) };
+        if (region.kind === 'primary') {
+          const field = primaryGround(region.fragment, style.outline.widthCss);
+          const key = prefix + ':ground';
+          register(key, field);
+          stored.ground = {
+            id: key,
+            bounds: { ...region.bounds, maxHeightZ: 0 },
+            grid: undefined,
+            originU: field.originU,
+            originV: field.originV,
+            perimeter: field.polylines![0]!.segments,
+          };
         }
-        pages.addTerminal(model.root, { bounds, plan: plan.id, coarse: coarse.id });
+        owner.summaries.set(id, stored);
+      }
+      summaries.push(stored.page);
+      if (stored.ground) {
+        ground[i] = [stored.ground];
+      }
+      if (region.rows.length) {
+        const terminal = packet(id);
+        detail[i] = terminal.terminal ??= prepareTerminal(
+          snapshot,
+          i,
+          namespace + ':terminal:' + id,
+          terminal.register,
+        );
       }
     }
+    const summary = preparePyramidPages(snapshot, summaries);
+    const root = model.regions[model.root]!;
+    return {
+      kind: 'pyramid',
+      storage: 'pyramid',
+      snapshot,
+      world,
+      bounds: { ...root.bounds, maxHeightZ: root.peak?.height ?? 0 },
+      accents: new Map(),
+      lod: { budget: lod.maxInstances, summary, ground, detail },
+      overview: summary.overview,
+      validate(packet) {
+        const inherited = packet.summary.peak?.id;
+        visitPyramidRows(packet, (object) => {
+          if (object.id !== inherited) {
+            snapshot.resolve(object);
+          }
+        });
+      },
+      stage(resident) {
+        return project(createPyramidView(part, world, resident, snapshot));
+      },
+      install(backend) {
+        for (const [id, packet] of added) {
+          if (disposed || installed.has(id)) {
+            continue;
+          }
+          installed.set(id, packet);
+          packet.resources.install(backend);
+        }
+      },
+      commit(backend) {
+        added.clear();
+        for (const id of installed.keys()) {
+          if (!snapshot.parts.has(id)) {
+            remove(id, backend);
+          }
+        }
+      },
+      rollback(backend) {
+        for (const [id, packet] of added) {
+          if (installed.get(id) === packet) {
+            remove(id, backend);
+          }
+        }
+        added.clear();
+      },
+      evict(id, backend) {
+        snapshot.evict(id);
+        remove(id, backend);
+      },
+      release(backend) {
+        disposed = true;
+        for (const id of installed.keys()) {
+          remove(id, backend);
+        }
+      },
+    };
   }
-  return {
-    kind: 'pyramid',
-    storage: 'pyramid',
-    snapshot,
-    world,
-    // The highest submitted object bounds every summary block. Authored
-    // ports still participate in culling through the original region bounds.
-    bounds: { ...root.bounds, maxHeightZ: root.peak?.height ?? 0 },
-    accents: new Map(),
-    lod: pages.finish(summary),
-    overview: summary.overview,
-    ...resources,
-  };
+  return project(createPyramidView(part, world));
 }
 
 export function checkLodBudget(budget: unknown): asserts budget is number {

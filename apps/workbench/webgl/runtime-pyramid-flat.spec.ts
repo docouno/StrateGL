@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import type { SelectionChangeEvent } from 'strategl';
 import type { LayoutGraph, PyramidSource } from 'strategl/layout';
-import { limits, ready, version } from './pyramid-fixture.js';
+import { descriptor, limits, ready, version } from './pyramid-fixture.js';
 import { runtimePage } from './runtime-fixture.js';
 
 function expectColor(actual: number[], rgb: number[]) {
@@ -23,8 +23,9 @@ for (const [mode, raised] of [
   test(`matches the local 100k flat overview in ${name}`, async ({ page }) => {
     test.setTimeout(180_000);
     await runtimePage(page, { manual: true });
+    const revision = { ...version, source: 'flat-100000', data: raised ? '2' : '1' };
     const trial = await page.evaluateHandle(
-      ({ limits, version, mode, raised }) => {
+      ({ limits, version, mode, raised, overhead }) => {
         const { layout, mount, step, pixel, area } = window.runtimeLab;
         // The flat:100000 benchmark input. Both paths consume the very same graph.
         // Raising the unit objects changes depth without moving a single footprint.
@@ -54,6 +55,7 @@ for (const [mode, raised] of [
         let reads = 0;
         const source: PyramidSource = {
           root,
+          locate: () => Promise.resolve(null),
           loadPart(ref) {
             if (++reads !== 1 || ref.partId !== root.partId) {
               throw new Error('Only one root read is available');
@@ -65,7 +67,14 @@ for (const [mode, raised] of [
         const lod = { maxInstances: 32_000 };
         const engine = mount({
           viewMode: mode,
-          scene: { source, limits },
+          scene: {
+            source,
+            limits,
+            cache: {
+              maxBytes: root.byteLength + overhead.maxBytes,
+              maxRecords: root.recordCount + overhead.maxRecords,
+            },
+          },
           lod,
           interaction: {
             selection: [],
@@ -128,7 +137,8 @@ for (const [mode, raised] of [
       },
       {
         limits,
-        version: { ...version, source: 'flat-100000', data: raised ? '2' : '1' },
+        version: revision,
+        overhead: descriptor(revision),
         mode,
         raised,
       },

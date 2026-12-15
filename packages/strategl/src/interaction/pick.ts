@@ -231,6 +231,8 @@ function createScratch() {
     stackLevels: new Uint32Array(STACK_CAPACITY),
     stackExits: new Float64Array(STACK_CAPACITY),
     candidates: new Candidates(),
+    // Global regions whose packet indices intersect this ray.
+    pendingParts: [] as number[],
     silhouette: {
       flat: false,
       shell: null,
@@ -272,6 +274,7 @@ function createScratch() {
     hitRegion: 0,
     hitPlanRank: 0,
     bestPeak: null as SummaryPeak | null,
+    bestPeakRegion: 0,
     bestBlock: null as SummaryShape | null,
     bestGroundRegion: -1,
     bestChunk: 0,
@@ -433,8 +436,7 @@ function considerGround(
   const { fragmentIndex, fragment } = region;
   const previous = scratch.bestGroundRegion;
   if (previous >= 0) {
-    // At most a parent and its immediate children are present in one
-    // pyramid part. Preorder alone suffices there, including shared edges.
+    // Pyramid ground is submitted in primary preorder across all packets.
     const depth = depths?.[fragmentIndex] ?? 0;
     const best = depths?.[scratch.bestFragmentIndex] ?? 0;
     if (depth < best || (depth === best && owner < previous)) {
@@ -448,6 +450,15 @@ function considerGround(
   }
 }
 
+/** A packet index names its own region as 0 and its immediate children
+ * as 1..n. Snapshot indices already use the full tree's preorder. */
+function overviewOwner(local: number, pyramid: PyramidPickView | undefined, base: number): number {
+  if (!pyramid) {
+    return local;
+  }
+  return local === 0 ? base : pyramid.model.regions[base]!.children[local - 1]!;
+}
+
 function collectCandidates(
   tree: DecodedSpatialIndex | OverviewIndex,
   iso: boolean,
@@ -455,6 +466,7 @@ function collectCandidates(
   overview?: PickOverview,
   depths?: Uint32Array,
   pyramid?: PyramidPickView,
+  base = 0,
 ): void {
   const detail = 'chunkCount' in tree;
   const levels = detail ? tree.chunkTreeLevels : tree.levels;
@@ -498,7 +510,7 @@ function collectCandidates(
     }
     const index = indices[offset / 6]!;
     if (level > 0) {
-      if (!detail && overview && !hasActivePart(overview, offset / 6)) {
+      if (!detail && !pyramid && overview && !hasActivePart(overview, offset / 6)) {
         continue;
       }
       sp = pushRange(
@@ -518,9 +530,15 @@ function collectCandidates(
         candidates.push(index, zExit);
       }
     } else {
-      const owner = tree.refs[2 * index]! - 1;
+      const local = tree.refs[2 * index]! - 1;
+      const owner = overviewOwner(local, pyramid, base);
       const row = tree.refs[2 * index + 1]!;
       const region = (overview ?? pyramid)!.model.regions[owner]!;
+      // The parent owns this summary and its ground. Only terminal rows
+      // can add hits for the packet's own region on a deeper visit.
+      if (base !== 0 && local === 0 && row <= region.cells.length) {
+        continue;
+      }
       // A standalone part presents one complete expansion. The mounted
       // selector instead supplies the committed side of a transition.
       const state = overview
@@ -532,6 +550,11 @@ function collectCandidates(
             : COARSE;
       if (!state) {
         continue;
+      }
+      if (pyramid && overview && local !== 0 && row === 0 && state !== SUMMARY) {
+        // The child's complete bounds include its elevated volumes. Skip all
+        // descendants of a closed region or one that the ray cannot reach.
+        scratch.pendingParts.push(owner);
       }
       if (row === 0 && scratch.bestZ === MISS) {
         considerGround(region, owner, depths, scratch);
@@ -785,20 +808,22 @@ function scanOverview(
   iso: boolean,
   scratch: Scratch,
   mounted?: PickOverview,
+  base = 0,
   press?: PressGeometry,
   depths?: Uint32Array,
 ): void {
   const { regions } = query.model;
   const pyramid = 'part' in query ? query : undefined;
   const presented = 'part' in query ? mounted : query;
-  const index = 'part' in query ? query.part.index : query.index;
+  const index =
+    'part' in query ? query.parts.get(query.model.regions[base]!.partId!)!.index : query.index;
   const { boxes, refs } = index;
   check(isAttachedArrayBuffer(boxes.buffer), 'Detached overview index');
-  collectCandidates(index, iso, scratch, presented, depths, pyramid);
+  collectCandidates(index, iso, scratch, presented, depths, pyramid, base);
   const candidates = scratch.candidates;
   while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
     const leaf = candidates.pop();
-    const owner = refs[2 * leaf]! - 1;
+    const owner = overviewOwner(refs[2 * leaf]! - 1, pyramid, base);
     const row = refs[2 * leaf + 1]!;
     const region = regions[owner]!;
     const displayed = press?.regions.get(region);
@@ -827,6 +852,7 @@ function scanOverview(
       // source rank determines submission order in plan view.
       if (acceptHit(scratch, z, iso ? owner : 0, 0, iso ? row : object.rank)) {
         scratch.bestPeak = peak;
+        scratch.bestPeakRegion = owner;
         scratch.bestObject = rank;
         scratch.bestBlock = null;
         scratch.bestFace = scratch.hitFace;
@@ -1413,7 +1439,7 @@ function pickSnapshot(
       if (tree) {
         ensureFragmentTreeValid(tree);
       }
-      scanOverview(overview, iso, scratch, undefined, press, tree?.fragmentDepths);
+      scanOverview(overview, iso, scratch, undefined, 0, press, tree?.fragmentDepths);
     }
     if (scratch.bestZ !== MISS) {
       const winner = scratch.bestBlock ?? scratch.bestPeak ?? scratch.bestEntity!;
@@ -1461,6 +1487,7 @@ function acquireScratch(): Scratch {
 
 function releaseScratch(scratch: Scratch): void {
   if (scratch === sharedScratch) {
+    scratch.pendingParts.length = 0;
     scratch.chunk0 = null;
     scratch.origin0 = null;
     scratch.chunks = EMPTY_CHUNKS;
@@ -1517,6 +1544,9 @@ function pickPyramid(
   try {
     setRay(scratch, centerU, centerV, dx, dy, iso);
     scanOverview(view, iso, scratch, presented);
+    while (scratch.pendingParts.length) {
+      scanOverview(view, iso, scratch, presented, scratch.pendingParts.pop());
+    }
     const rank = scratch.bestObject;
     const object = scratch.bestZ !== MISS && !scratch.bestBlock ? view.objects[rank]! : null;
     const fragment = scratch.bestBlock?.fragment ?? scratch.bestFragment;
@@ -1533,26 +1563,34 @@ function pickPyramid(
           : worldPoint(centerU + scratch.rayU, centerV + scratch.rayV, 0),
     };
     if (object) {
+      const address = scratch.bestPeak
+        ? view.peakAddresses[scratch.bestPeakRegion]!
+        : view.addresses[rank]!;
       const entity = {
         ...hit,
+        partId: address.partId,
         id: object.id,
         containerId: object.containerId,
         fragmentId: object.fragmentId,
-        address: view.addresses[rank]!,
+        address,
         ...(scratch.bestFace === undefined ? {} : { face: scratch.bestFace }),
       };
       return object.landmarkKind === undefined
         ? { ...entity, kind: 'node' }
         : { ...entity, kind: 'landmark', landmarkKind: object.landmarkKind };
     }
-    return fragment
-      ? {
-          ...hit,
-          kind: 'container',
-          id: fragment.logicalContainerId,
-          fragmentId: fragment.fragmentId,
-        }
-      : { ...hit, kind: 'background' };
+    if (!fragment) {
+      return { ...hit, kind: 'background' };
+    }
+    const fragmentIndex = scratch.bestBlock?.fragmentIndex ?? scratch.bestFragmentIndex;
+    const primary = view.model.regionByFragment[fragmentIndex]!;
+    return {
+      ...hit,
+      partId: view.model.regions[primary]!.carrierId!,
+      kind: 'container',
+      id: fragment.logicalContainerId,
+      fragmentId: fragment.fragmentId,
+    };
   } finally {
     releaseScratch(scratch);
   }

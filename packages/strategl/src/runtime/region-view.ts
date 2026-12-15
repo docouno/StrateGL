@@ -3,6 +3,7 @@ import type { TargetIndex, TargetView } from '../interaction/target-index.js';
 import { buildPartRanges } from '../layout/overview-index.js';
 import { sortIndices } from '../viewport/frustum.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
+import type { PyramidAddress } from '../layout/pyramid.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { AssemblyDetail } from '../world/types.js';
 import type { Selection } from './selector.js';
@@ -23,6 +24,10 @@ function targetBuffer(index: TargetIndex) {
   let count = 0;
   // Store parent + 2 so zero-initialized memory represents absent entries without an O(N) fill.
   const parents = new Int32Array(index.slots.size);
+  const addresses =
+    index.storage === 'pyramid'
+      ? new Array<PyramidAddress | undefined>(index.entityRows.length)
+      : undefined;
   return {
     slots,
     unsupported: false,
@@ -33,16 +38,26 @@ function targetBuffer(index: TargetIndex) {
     parent(slot: number) {
       return parents[slot]! - 2;
     },
+    address(rank: number) {
+      return addresses?.[rank];
+    },
     reset(unsupported: boolean) {
       for (let i = 0; i < count; i++) {
-        parents[slots[i]!] = 0;
+        const slot = slots[i]!;
+        parents[slot] = 0;
+        if (addresses && slot >= index.containerCount) {
+          addresses[slot - index.containerCount] = undefined;
+        }
       }
       count = 0;
       this.unsupported = unsupported;
     },
-    add(slot: number, parent: number) {
+    add(slot: number, parent: number, address?: PyramidAddress) {
       slots[count++] = slot;
       parents[slot] = parent + 2;
+      if (addresses && address) {
+        addresses[slot - index.containerCount] = address;
+      }
     },
     finish(other?: TargetView): TargetView {
       // Truncate only the unused tail. Clearing and regrowing this array
@@ -56,6 +71,12 @@ function targetBuffer(index: TargetIndex) {
         if (other.parent(slot) !== parents[slot]! - 2) {
           return this;
         }
+        if (addresses && slot >= index.containerCount) {
+          const rank = slot - index.containerCount;
+          if (other.address?.(rank) !== addresses[rank]) {
+            return this;
+          }
+        }
       }
       return other;
     },
@@ -68,6 +89,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
   const { regions } = overview.model;
   let partRanges: Uint32Array | undefined;
   const { containerCount, snapshot } = index;
+  const pyramid = index.storage === 'pyramid' ? index.snapshot : undefined;
   const peak = index.peak;
   const first = targetBuffer(index);
   const second = targetBuffer(index);
@@ -151,7 +173,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
           if (rank !== undefined && visibleRank(index, camera, rank)) {
             // The first delivery names the source rank but owns just one object slot.
             const row = peak ? 0 : rank;
-            targets.add(containerCount + row, owner);
+            targets.add(containerCount + row, owner, pyramid?.peakAddresses[part] ?? undefined);
             view.add(row, part);
           }
         } else if (level === COARSE || level === FULL) {
@@ -160,7 +182,7 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
           for (let i = 0; i < region.rows.length; i++) {
             const rank = region.rows[i]!;
             if (whole || visibleRank(index, camera, rank)) {
-              targets.add(containerCount + rank, owner);
+              targets.add(containerCount + rank, owner, pyramid?.addresses[rank]);
               view.add(rank, part);
             }
           }
