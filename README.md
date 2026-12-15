@@ -42,7 +42,9 @@ Run the packaging command from a clean Git checkout. It writes the npm tarball a
 
 ## Browser verification
 
-After `make setup`, run `make test-webgl`. It builds the Workbench and library, then runs the engine suites and the visual regressions against the production app in pinned Chromium with SwiftShader. The first run pulls a separate Playwright image. Results are stored under `.artifacts/webgl/`. See the [Workbench guide](docs/workbench.md) for snapshot updates and the hardware benchmark.
+After `make setup`, run `make test-webgl` for the full browser suite. It builds the Workbench and library, then runs engine tests, visual regressions and the 10k benchmark against the production build in pinned Chromium with SwiftShader. The first run pulls a separate Playwright image. Results are stored under `.artifacts/webgl/`.
+
+Pull requests targeting `main` and pushes to `main` run the workspace commands above in `quality` alongside three independent browser jobs. To reproduce a browser failure, run `make test-webgl group=engine`, `make test-webgl group=workbench` or `make test-webgl group=benchmark`. See the [Workbench guide](docs/workbench.md#verify-the-build) for test selection and snapshot updates. The required `verify` check needs all four jobs to pass. For a transient failure, rerun the failed jobs in GitHub Actions to repeat the affected checks and `verify`.
 
 Use `make test-opening` to [interact before placement finishes](docs/opening-matrix.md), `make opening-routes` to [compare route quality](docs/opening-study.md), and `make benchmark-opening` for [cold opening diagnostics](docs/opening-benchmark.md). The hardware timing gate requires a separate target laptop run.
 

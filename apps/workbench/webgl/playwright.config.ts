@@ -1,7 +1,10 @@
 import { defineConfig } from '@playwright/test';
+import process from 'node:process';
+import { ignoredFiles } from './groups.js';
 
 export default defineConfig({
   testDir: '.',
+  testIgnore: ignoredFiles(process.env.WEBGL_GROUP),
   // Load the shipped ESM directly. Mixed static and dynamic imports can otherwise
   // reuse Playwright's CommonJS transform of the same workspace bundle.
   build: { external: ['**/packages/strategl/dist/**'] },
