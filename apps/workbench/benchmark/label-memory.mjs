@@ -66,8 +66,11 @@ export function trackLabelMemory(compareMasks = false) {
     'Uint8Array',
     'Int8Array',
   ];
+  function backing(value) {
+    return ArrayBuffer.isView(value) ? value.buffer : value;
+  }
   function allocation(name, value, input) {
-    const buffer = ArrayBuffer.isView(value) ? value.buffer : value;
+    const buffer = backing(value);
     if (allocations.has(buffer)) {
       return;
     }
@@ -94,7 +97,9 @@ export function trackLabelMemory(compareMasks = false) {
       record(kind, bytes, previous);
     } else if (
       (canvas || encodedBytes) &&
-      (bytes >= 1024 ** 2 || (bytes >= 4096 && pixelStores.includes(name)))
+      (allocations.has(backing(input)) ||
+        bytes >= 1024 ** 2 ||
+        (bytes >= 4096 && pixelStores.includes(name)))
     ) {
       // An unknown page or tile-sized copy invalidates the run even when its
       // exact lifetime is unknown. Charge its backing store once immediately.
@@ -126,16 +131,27 @@ export function trackLabelMemory(compareMasks = false) {
     });
   }
 
-  // Native slice can copy a whole page without calling the global constructor.
-  for (const prototype of [Object.getPrototypeOf(Uint8Array.prototype), ArrayBuffer.prototype]) {
-    const slice = prototype.slice;
-    prototype.slice = function (...args) {
-      const result = slice.apply(this, args);
-      if (allocations.has(this.buffer ?? this)) {
-        allocation(result.constructor.name, result);
-      }
-      return result;
-    };
+  // Native copies bypass the global constructors. Track direct copies of
+  // known stores, including views whose element type differs from the page.
+  for (const [target, methods] of [
+    [
+      Object.getPrototypeOf(Uint8Array.prototype),
+      ['slice', 'map', 'filter', 'with', 'toReversed', 'toSorted'],
+    ],
+    [ArrayBuffer.prototype, ['slice']],
+    [window, ['structuredClone']],
+  ]) {
+    for (const method of methods) {
+      const copy = target[method];
+      target[method] = function (...args) {
+        const source = target === window ? args[0] : this;
+        const result = copy.apply(this, args);
+        if (allocations.has(backing(source))) {
+          allocation(result.constructor.name, result, source);
+        }
+        return result;
+      };
+    }
   }
 
   const original = HTMLCanvasElement.prototype.getContext;

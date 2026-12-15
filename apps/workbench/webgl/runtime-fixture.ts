@@ -206,6 +206,7 @@ export async function runtimePage(page: Page, { manual = false } = {}): Promise<
         }
         Object.defineProperty(gl, key, {
           configurable: true,
+          writable: true,
           value: (...args: unknown[]) => tap(args, () => Reflect.apply(original, gl, args)),
         });
       }
