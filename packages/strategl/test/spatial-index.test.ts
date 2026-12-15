@@ -1518,12 +1518,22 @@ describe('spatial index', () => {
       ).toThrow(RangeError);
     }
 
-    // Single-read capture between validateSceneSnapshot and buildSpatialIndex prevents TOCTOU
-    // getters on geometryRevision, entity.containerId, columns, chunk bounds, and fragments from poisoning the index.
     const colGetterSnap = packScene(sampleScene());
+    let revisionReads = 0;
+    expect(() =>
+      buildSpatialIndex({
+        ...colGetterSnap,
+        get geometryRevision() {
+          revisionReads++;
+          return colGetterSnap.geometryRevision;
+        },
+      }),
+    ).toThrow(RangeError);
+    expect(revisionReads).toBe(0);
+
+    // Capture references, columns, bounds and fragment dimensions once during validation.
     const targetColChunk = colGetterSnap.chunks.find((c) => c.nodes.entityIndex.length > 0)!;
     const singleReadCounts = {
-      rev: 0,
       containerId: 0,
       entityIndex: 0,
       baseZ: 0,
@@ -1532,9 +1542,6 @@ describe('spatial index', () => {
     };
     const trickyColSnap: SceneSnapshot = {
       ...colGetterSnap,
-      get geometryRevision() {
-        return singleReadCounts.rev++ === 0 ? colGetterSnap.geometryRevision : -1;
-      },
       nodes: colGetterSnap.nodes.map((n, i) =>
         i !== 0
           ? n
@@ -1585,14 +1592,13 @@ describe('spatial index', () => {
     const builtFromGetters = buildSpatialIndex(trickyColSnap);
     expect(builtFromGetters.entityCount).toBe(2);
     expect(singleReadCounts).toEqual({
-      rev: 1,
       containerId: 1,
       entityIndex: 1,
       baseZ: 1,
       minZ: 1,
       spanU: 1,
     });
-    // Full byte equality proves no poisoned boxes or negative geometryRevision entered the buffer.
+    // Full byte equality proves no poisoned boxes entered the buffer.
     const transferredGetters = structuredClone(builtFromGetters, {
       transfer: getTransferList(builtFromGetters),
     });
@@ -2003,7 +2009,7 @@ describe('spatial index', () => {
       ),
     };
     expect(() => openSnapshot(evilOpenRowSnap)).toThrow(RangeError);
-    expect(openRowChunk.nodes.entityIndex.buffer.byteLength).toBe(0);
+    expect(openRowChunk.nodes.entityIndex.buffer.byteLength).toBeGreaterThan(0);
 
     const outResetDetachIdx = buildSpatialIndex(packScene(sampleScene()));
     const resetProxyOut = new Proxy<number[]>([], {

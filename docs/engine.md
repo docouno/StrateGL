@@ -108,6 +108,8 @@ Pass `lod: { maxInstances: 32_000 }` on mount or in the second argument to `setS
 
 Map labels require a placed `SceneSnapshot`. Progressive graphs and precomputed maps reject the `labels` option. Switching to either source or clearing the scene drops all names. Calling `setLabels` without a placed snapshot throws.
 
+Options and label fields may use getters. For a manually constructed snapshot, follow the [data property rules for IDs and revisions](spatial-snapshots.md#reading-the-snapshot).
+
 Pass a complete `labels` array to `mount` or `setScene`. Omitting it clears the names, even on the same snapshot. Use `setLabels` to replace just the names, keeping the camera, any gesture in progress and the current detail transition.
 
 ```ts

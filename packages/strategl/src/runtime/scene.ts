@@ -8,7 +8,7 @@ import type { PyramidPart } from '../layout/pyramid.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { indexSnapshot, type SpatialIndex } from '../layout/spatial-index.js';
 import { buildSummaries, type SummaryModel } from '../layout/summary.js';
-import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
+import type { ValidatedStorage, ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
   checkRevision,
@@ -145,8 +145,8 @@ export interface ExplicitSceneBinding extends Resources {
   readonly kind: 'explicit';
   readonly storage: 'snapshot';
   readonly snapshot: SceneSnapshot;
-  readonly chunkRevisions: readonly number[];
   readonly targets: ValidatedTargetData;
+  readonly tables: ValidatedStorage['tables'];
   readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
   readonly lod: LodPages | undefined;
@@ -429,11 +429,13 @@ export function prepareScene(
   world: CompiledWorldPack,
   namespace: string,
   { budget, accents }: ReturnType<typeof readSceneStyle> = readSceneStyle(),
+  {
+    index,
+    targets: validated,
+    storage: { tables },
+  }: ReturnType<typeof indexSnapshot> = indexSnapshot(snapshot, true),
 ): ExplicitSceneBinding {
-  const indexed = indexSnapshot(snapshot, true);
-  const index = indexed.index;
-  const targets = indexed.targets!;
-  const chunkRevisions = snapshot.chunks.map((chunk) => chunk.attributeRevision);
+  const targets = validated!;
   const handle = createSnapshotEditor(snapshot, targets);
   const bounds = sceneBounds(snapshot);
   validateContainerAccents(accents, snapshot.containers, targets);
@@ -525,15 +527,15 @@ export function prepareScene(
   });
   const summary =
     model &&
-    prepareSummaryPages(model, world, snapshot.geometryRevision, namespace, objectsById, register);
+    prepareSummaryPages(model, world, index.geometryRevision, namespace, objectsById, register);
 
   return {
     kind: 'explicit',
     storage: 'snapshot',
     snapshot,
-    chunkRevisions,
     objectsById,
     labels: undefined,
+    tables,
     targets,
     world,
     index,

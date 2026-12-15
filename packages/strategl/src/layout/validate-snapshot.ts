@@ -3,6 +3,7 @@ import {
   check,
   isAttachedArrayBuffer,
   isPlainObject,
+  snapshotField,
   isTypedArrayWithLength,
   typedArrayBuffer,
   typedArrayLength,
@@ -510,15 +511,27 @@ export function validateSceneSnapshot(
   return targets ?? structure;
 }
 
+export interface ValidatedStorage {
+  tables: Pick<
+    SceneSnapshot,
+    'containers' | 'fragments' | 'nodes' | 'landmarks' | 'corridorIds' | 'chunks'
+  >;
+  chunks: readonly Chunk[];
+  revisions: readonly number[];
+  buffers: readonly ArrayBuffer[];
+}
+
 export function validateSnapshot(
   snapshot: SceneSnapshot,
   collectTargets = false,
 ): {
   structure: ValidatedSnapshotStructure;
   targets: ValidatedTargetData | null;
+  storage: ValidatedStorage;
 } {
   check(isPlainObject(snapshot), 'Invalid scene snapshot header');
-  const { schemaVersion, geometryRevision } = snapshot;
+  const { schemaVersion } = snapshot;
+  const geometryRevision = snapshotField(snapshot, 'geometryRevision');
   check(
     schemaVersion === SNAPSHOT_VERSION &&
       Number.isSafeInteger(geometryRevision) &&
@@ -539,7 +552,7 @@ export function validateSnapshot(
   const containers = snapshot.containers;
   forEachRow(containers, 'snapshot containers', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot container');
-    const id = readId(raw.id);
+    const id = readId(snapshotField(raw, 'id'));
     const prevSize = containerSlots.size;
     containerSlots.set(id, i);
     if (containerSlots.size === prevSize) {
@@ -581,7 +594,7 @@ export function validateSnapshot(
   let matchedPrimary = 0;
   function validateFragment(raw: unknown, i: number): void {
     check(isPlainObject(raw), 'Invalid snapshot fragment');
-    const id = readId(raw.fragmentId);
+    const id = readId(snapshotField(raw, 'fragmentId'));
     const prevFragmentCount = fragmentIds.size;
     fragmentIds.add(id);
     if (fragmentIds.size === prevFragmentCount) {
@@ -589,7 +602,8 @@ export function validateSnapshot(
     }
 
     const fragment = raw as unknown as PackedFragment;
-    const { u, v, spanU, spanV, role, logicalContainerId, spatialHostId } = fragment;
+    const { u, v, spanU, spanV, role, spatialHostId } = fragment;
+    const logicalContainerId = snapshotField(fragment, 'logicalContainerId');
     const logicalSlot = containerSlots.get(logicalContainerId);
     const hostSlot = containerSlots.get(spatialHostId);
     if (
@@ -685,7 +699,7 @@ export function validateSnapshot(
     for (let i = 0; i < count; i++) {
       const raw = readRow<unknown>(rows, i, name);
       check(isPlainObject(raw), 'Invalid snapshot entity');
-      const id = readId(raw.id);
+      const id = readId(snapshotField(raw, 'id'));
       const attributes = raw.attributes;
       check(isPlainObject(attributes), 'Invalid snapshot attributes');
       for (const key of Object.keys(attributes)) {
@@ -758,8 +772,10 @@ export function validateSnapshot(
   if (collectTargets) {
     check(totalTargets <= 0xffffffff, 'Too many interaction targets');
   }
-  const chunkList: Record<string, unknown>[] = [];
-  forEachRow(snapshot.chunks, 'snapshot chunks', (raw) => {
+  const chunkList: Chunk[] = [];
+  const revisions: number[] = [];
+  const chunks = snapshot.chunks;
+  forEachRow(chunks, 'snapshot chunks', (raw) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     chunkList.push(raw);
   });
@@ -797,6 +813,9 @@ export function validateSnapshot(
   const { corridorIds, edges } = snapshot;
   check(Array.isArray(corridorIds) && Array.isArray(edges), 'Invalid snapshot path metadata');
   const corridorCount = corridorIds.length;
+  for (let i = 0; i < corridorCount; i++) {
+    readId(snapshotField(corridorIds, i));
+  }
   const edgeCount = edges.length;
   const corridorSpans = readGeometryColumns(snapshot.corridorSpans, 'pathSpan', checkedBuffers);
   const edgeSpans = readGeometryColumns(snapshot.edgeSpans, 'pathSpan', checkedBuffers);
@@ -808,10 +827,10 @@ export function validateSnapshot(
 
   // Pass 1: read chunk properties, bounds, and column views once.
   for (let i = 0; i < chunkCount; i++) {
-    const chunk = chunkList[i]! as unknown as Chunk;
+    const chunk = chunkList[i]!;
+    const chunkRev = snapshotField(chunk, 'geometryRevision');
+    const attributeRevision = snapshotField(chunk, 'attributeRevision');
     const {
-      geometryRevision: chunkRev,
-      attributeRevision,
       cellU,
       cellV,
       origin,
@@ -827,6 +846,9 @@ export function validateSnapshot(
       'Invalid or detached snapshot chunk',
     );
     readAttributeRevision(attributeRevision);
+    if (collectTargets) {
+      revisions.push(attributeRevision);
+    }
     check(
       Number.isSafeInteger(cellU) && Number.isSafeInteger(cellV),
       'Invalid snapshot chunk cell',
@@ -1000,6 +1022,12 @@ export function validateSnapshot(
         };
   return {
     targets: targetData,
+    storage: {
+      tables: { containers, fragments, nodes, landmarks, corridorIds, chunks },
+      chunks: chunkList,
+      revisions,
+      buffers: checkedBuffers,
+    },
     structure: {
       geometryRevision,
       chunkCount,

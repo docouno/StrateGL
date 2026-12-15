@@ -1,9 +1,4 @@
-import {
-  assertBuffersAttached,
-  check,
-  isAttachedArrayBuffer,
-  typedArrayBuffer,
-} from '../guards.js';
+import { assertBuffersAttached, check, snapshotField } from '../guards.js';
 import {
   attachRuntimeAccessibility,
   type AccessibilityHandle,
@@ -22,7 +17,7 @@ import {
 } from '../interaction/controller.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
 import {
-  assertCorridorIds,
+  assertLabelOwners,
   copyLabels,
   readLabelInput,
   type LabelInput,
@@ -34,7 +29,7 @@ import {
   buildTargetIndex,
   getControllerTargetIndex,
 } from '../interaction/target-index.js';
-import { readGeometryColumns, readObjectColumns } from '../layout/columns.js';
+import { indexSnapshot } from '../layout/spatial-index.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -304,42 +299,6 @@ function sameStyle(scene: ExplicitSceneBinding, style: ReturnType<typeof readSce
   return true;
 }
 
-function assertSnapshotUnchanged(
-  next: SceneSnapshot,
-  revisions: readonly number[],
-  input: LabelInput | undefined,
-): void {
-  const message = 'Scene changed during preparation';
-  const buffers: ArrayBuffer[] = [];
-  try {
-    const chunks = next.chunks;
-    check(chunks.length === revisions.length, message);
-    readGeometryColumns(next.corridorSpans, 'pathSpan', buffers);
-    readGeometryColumns(next.edgeSpans, 'pathSpan', buffers);
-    for (const chunk of chunks) {
-      readGeometryColumns(chunk.ground, 'ground', buffers);
-      readGeometryColumns(chunk.corridors, 'section', buffers);
-      readGeometryColumns(chunk.edges, 'section', buffers);
-    }
-    // Reading the geometry may rename a path. Conversely, reading a key
-    // may edit the candidate or detach one of the buffers just inspected.
-    assertCorridorIds(next, input);
-    for (let i = 0; i < revisions.length; i++) {
-      const c = chunks[i]!;
-      check(
-        c.attributeRevision === revisions[i] &&
-          isAttachedArrayBuffer(typedArrayBuffer(c.origin)) &&
-          readObjectColumns(c.nodes, null) !== false &&
-          readObjectColumns(c.landmarks, null) !== false,
-        message,
-      );
-    }
-    assertBuffersAttached(buffers, message);
-  } catch {
-    throw new RangeError(message);
-  }
-}
-
 function prepareSnapshot(
   snapshot: SceneSnapshot,
   world: CompiledWorldPack,
@@ -347,13 +306,47 @@ function prepareSnapshot(
   style: ReturnType<typeof readSceneStyle>,
   input: LabelInput | undefined,
   previous?: ExplicitSceneBinding,
-): ExplicitSceneBinding {
-  const binding = prepareScene(snapshot, world, namespace, style);
+) {
+  const indexed = indexSnapshot(snapshot, true);
+  const binding = prepareScene(snapshot, world, namespace, style, indexed);
   binding.labels = prepareLabels(input, binding, previous?.labels);
-  if (input) {
-    assertSnapshotUnchanged(snapshot, binding.chunkRevisions, input);
+
+  // The checkpoint is transient. Use the buffers captured by validation so
+  // checking revisions cannot trigger another read of host column getters.
+  function verify() {
+    const message = 'Scene changed during preparation';
+    const { tables, chunks, revisions, buffers } = indexed.storage;
+    // Keep the tables captured by validation. A host may expose a stable
+    // table via a getter, but must never replace it during installation.
+    for (const key of Object.keys(tables) as (keyof typeof tables)[]) {
+      const field = Object.getOwnPropertyDescriptor(snapshot, key);
+      check(
+        field !== undefined && (!Object.hasOwn(field, 'value') || field.value === tables[key]),
+        message,
+      );
+    }
+    if (input) {
+      assertLabelOwners(binding, input);
+    }
+    check(tables.chunks.length === chunks.length, message);
+    const { targets } = binding;
+    const revision = indexed.index.geometryRevision;
+    check(snapshotField(snapshot, 'geometryRevision') === revision, message);
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i]!;
+      check(
+        snapshotField(tables.chunks, i) === chunk &&
+          snapshotField(chunk, 'geometryRevision') === revision &&
+          snapshotField(chunk, 'attributeRevision') === revisions[i],
+        message,
+      );
+    }
+    assertBuffersAttached(targets.chunkOriginBuffers, message);
+    assertBuffersAttached(targets.chunkNodeBuffers, message);
+    assertBuffersAttached(targets.chunkLandmarkBuffers, message);
+    assertBuffersAttached(buffers, message);
   }
-  return binding;
+  return { binding, verify };
 }
 
 export function mount(container: Surface, options: EngineOptions): Engine {
@@ -509,7 +502,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
   let world = compileWorldPack(options.worldPack ?? Prisms);
   let worldPack = getWorldPackSnapshot(world);
-  let scene: SceneBinding | null = snapshot
+  const initialScene = snapshot
     ? prepareSnapshot(
         snapshot,
         world,
@@ -518,6 +511,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         readLabelInput(sceneLabels(options), snapshot),
       )
     : null;
+  let scene: SceneBinding | null = initialScene?.binding ?? null;
   if (snapshot && scene?.kind === 'explicit') {
     bindController(snapshot, initialInteraction, scene.targets);
   }
@@ -1626,8 +1620,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     const input = readLabelInput(names, current.snapshot);
     const next = prepareLabels(input, current, current.labels);
-    assertCorridorIds(current.snapshot, input);
     assertAttached(buildTargetIndex(current.snapshot, current.targets));
+    if (input) {
+      assertLabelOwners(current, input);
+    }
     check(
       !disposed && labelRevision === rev && scene === current,
       'Scene changed during preparation',
@@ -1642,9 +1638,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
 
   function publishScene(
     previous: ExplicitSceneBinding | null,
-    next: ExplicitSceneBinding,
+    prepared: ReturnType<typeof prepareSnapshot>,
     changingPack = false,
   ): void {
+    const next = prepared.binding;
     const token = lifetime;
     const revision = generation;
     const labelRev = labelRevision;
@@ -1664,6 +1661,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       debug,
       !!next.lod,
     );
+    prepared.verify();
     if (disposed || token !== lifetime || renderer.state === 'failed') {
       return;
     }
@@ -1849,7 +1847,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
   }
 
-  function install(binding: ExplicitSceneBinding | PyramidBinding): void {
+  function install(binding: ExplicitSceneBinding | PyramidBinding, verify?: () => void): void {
     const token = lifetime;
     mutate(() => {
       try {
@@ -1862,7 +1860,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         if (binding.overview) {
           presentation!.reset(true);
         }
-        connect(binding);
+        connect(binding, verify);
         if (binding.storage === 'snapshot' && scene === binding && !backendFailed()) {
           fit = autoFit(binding.bounds);
           if (confirmSurfaceSize()) {
@@ -2041,7 +2039,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     );
   }
 
-  function connect(binding: ExplicitSceneBinding | PyramidBinding) {
+  function connect(binding: ExplicitSceneBinding | PyramidBinding, verify?: () => void) {
     const renderer = backend!;
     const owner = controller!;
     const nextHighlights = createHighlights(
@@ -2055,6 +2053,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (disposed || scene !== binding || controller !== owner || backendFailed()) {
       return;
     }
+    verify?.();
     highlights = nextHighlights;
     renderer.batchSceneChunks(() => {
       binding.install(renderer);
@@ -2169,6 +2168,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     check(!!previous || !borrowed.has(next), 'Scene is already mounted');
     const input = readLabelInput(names, next);
     const prepared = prepareSnapshot(next, world, 'scene:' + (rev + 1), style, input, previous);
+    // Fail before withdrawing a live source, then verify after its callbacks.
+    if (previousGraph || pyramid) {
+      prepared.verify();
+    }
     if (disposed || token !== lifetime || backendFailed()) {
       return;
     }
@@ -2188,7 +2191,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           return;
         }
         const afterClearRev = generation;
-        assertSnapshotUnchanged(next, prepared.chunkRevisions, input);
+        prepared.verify();
         if (
           disposed ||
           token !== lifetime ||
@@ -2231,14 +2234,14 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
-    assertSnapshotUnchanged(next, prepared.chunkRevisions, input);
+    prepared.verify();
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
     check(scene === null && !graphHost.active, 'Scene changed during preparation');
     check(!borrowed.has(next), 'Scene is already mounted');
     borrowed.add(next);
-    install(prepared);
+    install(prepared.binding, prepared.verify);
   }
 
   let terminalError: Error | null = null;
@@ -2494,6 +2497,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     },
   };
 
+  initialScene?.verify();
   check(!mounted.has(container), 'Container already has a mounted engine');
   check(!snapshot || !borrowed.has(snapshot), 'Scene is already mounted');
   attachment = { container, surface, canvas };
@@ -2508,7 +2512,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     container.append(surface);
     surfaceSize = observeRuntimeSurface(surface, view, lifecycle.signal, resize);
     if (scene?.kind === 'explicit') {
-      connect(scene);
+      connect(scene, initialScene?.verify);
     } else if (hasGraph) {
       connectSurface(controller!);
     }

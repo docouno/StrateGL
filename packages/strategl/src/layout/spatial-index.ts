@@ -15,6 +15,7 @@ import { drain } from './steps.js';
 import {
   validateSnapshot,
   type ValidatedSnapshotStructure,
+  type ValidatedStorage,
   type ValidatedTargetData,
 } from './validate-snapshot.js';
 
@@ -480,10 +481,14 @@ export function buildSpatialIndex(snapshot: SceneSnapshot): SpatialIndex {
 export function indexSnapshot(
   snapshot: SceneSnapshot,
   collectTargets = false,
-): { index: SpatialIndex; targets: ValidatedTargetData | null } {
-  const { structure, targets } = validateSnapshot(snapshot, collectTargets);
+): {
+  index: SpatialIndex;
+  targets: ValidatedTargetData | null;
+  storage: ValidatedStorage;
+} {
+  const { structure, targets, storage } = validateSnapshot(snapshot, collectTargets);
   const index = drain(buildSpatialIndexFromStructure(structure));
-  return { index, targets };
+  return { index, targets, storage };
 }
 
 /** Build SpatialIndex directly from a freshly packed progressive snapshot without re-validating it. */

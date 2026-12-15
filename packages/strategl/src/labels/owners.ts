@@ -1,4 +1,4 @@
-import { check, isPlainObject } from '../guards.js';
+import { check, isPlainObject, snapshotField } from '../guards.js';
 import type { PathSpanColumns } from '../layout/columns.js';
 import { COARSE, FULL, SUMMARY } from '../layout/detail.js';
 import { boundary, cellAt } from '../layout/grid.js';
@@ -148,8 +148,8 @@ export interface LabelInput {
   readonly corridors: ReadonlyMap<string, number>;
 }
 
-/** Read the host's corridor keys before indexing the snapshot. Their
- * getters can change the candidate. Verify the mapping again at commit. */
+/** Read the corridor table before indexing the snapshot. Resolving the
+ * table can change the candidate. Its ID entries must be data fields. */
 export function readLabelInput(
   labels: readonly MapLabel[],
   snapshot: SceneSnapshot,
@@ -162,24 +162,47 @@ export function readLabelInput(
     const ids = snapshot.corridorIds;
     for (let i = 0; i < ids.length; i++) {
       check(Object.hasOwn(ids, i), 'Missing corridor ID');
-      unique(corridors, ids[i]!, i, 'corridor ID');
+      unique(corridors, snapshotField(ids, i), i, 'corridor ID');
     }
   }
   return { labels, corridors };
 }
 
-// Later snapshot reads or teardown of the previous source can change
-// existing entries in place. Validate their positions at installation.
-export function assertCorridorIds(snapshot: SceneSnapshot, input: LabelInput | undefined): void {
-  const keys = input?.corridors;
-  if (!keys?.size) {
-    return;
-  }
-  const ids = snapshot.corridorIds;
+// Preparation and teardown can change a key even if the table itself is
+// unchanged. Check named owners against the single validated catalog.
+export function assertLabelOwners(scene: ExplicitSceneBinding, input: LabelInput): void {
+  const {
+    targets,
+    tables: { containers, fragments, nodes, landmarks, corridorIds: ids },
+  } = scene;
+  const { labels, corridors } = input;
   const error = 'Scene changed during preparation';
-  check(ids.length === keys.size, error);
-  for (let i = 0; i < keys.size; i++) {
-    check(Object.hasOwn(ids, i) && keys.get(ids[i]!) === i, error);
+  if (corridors.size) {
+    check(ids.length === corridors.size, error);
+    for (let i = 0; i < ids.length; i++) {
+      check(corridors.get(snapshotField(ids, i)) === i, error);
+    }
+  }
+  for (const { kind, id } of labels) {
+    if (kind === 'corridor') {
+      continue;
+    }
+    const slot = targets.slots.get(id)!;
+    if (kind === 'container') {
+      const fragment = snapshotField(fragments, targets.primaryFragments[slot]!);
+      check(
+        snapshotField(snapshotField(containers, slot), 'id') === id &&
+          snapshotField(fragment, 'logicalContainerId') === id,
+        error,
+      );
+    } else {
+      const rank = slot - targets.containerCount;
+      const row =
+        kind === 'node'
+          ? snapshotField(nodes, rank)
+          : snapshotField(landmarks, rank - targets.nodeCount);
+      check(snapshotField(row, 'id') === id, error);
+    }
   }
 }
 

@@ -7,6 +7,7 @@ import {
   isTypedArray,
   isTypedArrayWithLength,
   readAttachedArrayBuffer,
+  snapshotField,
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
@@ -73,7 +74,8 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     const chunk = raw as unknown as Chunk;
-    readAttributeRevision(chunk.attributeRevision);
+    snapshotField(chunk, 'geometryRevision');
+    readAttributeRevision(snapshotField(chunk, 'attributeRevision'));
     const origin = chunk.origin;
     if (!isTypedArray(origin, 'Float64Array')) {
       throw new RangeError('Invalid snapshot origin');
@@ -98,7 +100,7 @@ function buildSnapshotAddresses(snapshot: SceneSnapshot): Map<string, RowAddress
         if (entityIndex === undefined) {
           throw new RangeError('Cannot open a transferred snapshot');
         }
-        addresses.set(entities[entityIndex]!.id, { chunk: index, kind, row });
+        addresses.set(snapshotField(entities[entityIndex]!, 'id'), { chunk: index, kind, row });
       }
     }
   });
@@ -137,6 +139,7 @@ function addressLookup(
   if (!isPlainObject(snapshot) || snapshot.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
+  snapshotField(snapshot, 'geometryRevision');
   const addresses = buildSnapshotAddresses(snapshot);
   const pathBuffers = new Set<ArrayBuffer>();
   collectTableBuffers(snapshot.corridorSpans, 'pathSpan', pathBuffers);
@@ -182,6 +185,7 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
       if (readAttribute(attrs, key) === value) {
         return null;
       }
+      const geometryRevision = snapshotField(chunk, 'geometryRevision');
       const revision = Object.getOwnPropertyDescriptor(chunk, 'attributeRevision');
       check(revision?.writable === true, 'Snapshot attributeRevision must be writable');
       const current = readAttributeRevision(revision.value);
@@ -207,7 +211,7 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
       return {
         ...address,
         key,
-        geometryRevision: chunk.geometryRevision,
+        geometryRevision,
         attributeRevision,
       };
     },

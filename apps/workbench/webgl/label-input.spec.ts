@@ -289,14 +289,13 @@ test('reads corridor keys before validating buffers and resolving geometry', asy
     const labels = [{ kind: 'corridor', id: 'road', text: 'Way', priority: 1 }] as const;
     function candidate(onRead: () => void) {
       const packed = layout.packScene(data);
-      const corridorIds = ['road'];
-      Object.defineProperty(corridorIds, 0, {
-        get() {
+      return {
+        ...packed,
+        get corridorIds() {
           onRead();
-          return 'road';
+          return packed.corridorIds;
         },
-      });
-      return { ...packed, corridorIds };
+      };
     }
     const transferred = candidate(() => {
       structuredClone(0, { transfer: [transferred.chunks[0]!.origin.buffer] });
@@ -517,13 +516,19 @@ test('resolves names against the final snapshot after reading corridor IDs', asy
     const before = build('P');
     const after = build('Q');
     function change(id: string, road = 'road') {
-      const candidate = { ...before, corridorIds: ['road'] };
-      Object.defineProperty(candidate.corridorIds, 0, {
-        get() {
-          Object.assign(candidate, after, { corridorIds: [road] });
-          return 'road';
+      let first = true;
+      const candidate = {
+        ...before,
+        get corridorIds() {
+          if (first) {
+            first = false;
+            const { nodes, containers, fragments } = after;
+            Object.assign(candidate, { nodes, containers, fragments });
+            return ['road'];
+          }
+          return [road];
         },
-      });
+      };
       try {
         engine.setScene(candidate, {
           labels: [
@@ -629,7 +634,7 @@ test('a label update during camera input keeps the requested pose', async ({ pag
   expect(result).toEqual({ center: { x: 320, y: 210 }, labels: [5] });
 });
 
-test('one name does not rescan unrelated node IDs', async ({ page }) => {
+test('one name does not rescan unrelated node records', async ({ page }) => {
   await runtimePage(page, { manual: true });
   const result = await page.evaluate(() => {
     const { layout, scene, mount } = window.runtimeLab;
@@ -646,11 +651,11 @@ test('one name does not rescan unrelated node IDs', async ({ page }) => {
       const snapshot = layout.packScene(data);
       const nodes = snapshot.nodes.map((node) => ({
         ...node,
-        get id() {
+        get attributes() {
           if (node.id !== 'n0') {
             reads++;
           }
-          return node.id;
+          return node.attributes;
         },
       }));
       engine.setScene({ ...snapshot, nodes }, named ? { labels } : {});
@@ -669,7 +674,7 @@ test('rejects renamed corridors and changed heights before publishing the candid
   const result = await page.evaluate(() => {
     const { layout, mount, scene } = window.runtimeLab;
     const engine = mount({ scene: layout.packScene(scene()) });
-    function attempt(when: 'keys' | 'chunks' | 'anchors') {
+    function attempt(when: 'keys' | 'chunks' | 'anchors' | 'highlights' | 'node') {
       const corridorIds = ['road', 'spur'];
       const packed = layout.packScene({
         ...scene(0, 1),
@@ -685,8 +690,7 @@ test('rejects renamed corridors and changed heights before publishing the candid
       if (when === 'keys') {
         Object.defineProperty(corridorIds, 1, {
           get() {
-            corridorIds[0] = 'other';
-            return 'spur';
+            throw new Error('An ID getter ran');
           },
         });
       }
@@ -700,7 +704,17 @@ test('rejects renamed corridors and changed heights before publishing the candid
           }
           return packed.chunks;
         },
+        get fragments() {
+          // Direct highlights assemble their fragment rows just before publication.
+          if (when === 'highlights' && ++reads === 3) {
+            editor.patchAttribute('test-0', 'metric', 1);
+          }
+          return packed.fragments;
+        },
         get corridorSpans() {
+          if (when === 'node' && ++reads === 3) {
+            Object.assign(packed.nodes[0]!, { id: 'other' });
+          }
           // One read for validation, one for the ground, then the label anchor.
           if (when === 'anchors' && ++reads === 3) {
             editor.patchAttribute('test-0', 'metric', 1);
@@ -720,11 +734,133 @@ test('rejects renamed corridors and changed heights before publishing the candid
       }
       return 'accepted';
     }
-    return [attempt('keys'), attempt('chunks'), attempt('anchors')];
+    return [
+      attempt('keys'),
+      attempt('chunks'),
+      attempt('anchors'),
+      attempt('highlights'),
+      attempt('node'),
+    ];
   });
   expect(result).toEqual([
-    ['Scene changed during preparation', 'test-1'],
-    ['Scene changed during preparation', 'test-1'],
-    ['Scene changed during preparation', 'test-1'],
+    ['Expected a snapshot data property', 'test-1'],
+    ...Array.from({ length: 4 }, () => ['Scene changed during preparation', 'test-1']),
   ]);
+});
+
+test('accepts label getters but never calls getters for snapshot IDs or revisions', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const result = await page.evaluate(() => {
+    const { layout, mount, scene } = window.runtimeLab;
+    const engine = mount({ scene: layout.packScene(scene()) });
+    let reads = 0;
+    let labels = 0;
+    const failures = [];
+    for (const field of [
+      'node',
+      'container',
+      'path',
+      'attributeRevision',
+      'geometryRevision',
+    ] as const) {
+      const packed = layout.packScene({
+        ...scene(0, 1),
+        corridors: [
+          {
+            id: 'road',
+            points: [
+              { u: 0, v: 5 },
+              { u: 15, v: 5 },
+            ],
+          },
+        ],
+      });
+      const fields = {
+        node: [packed.nodes[0]!, 'id', 'test-0'],
+        container: [packed.containers[0]!, 'id', 'root'],
+        path: [packed.corridorIds, 0, 'road'],
+        attributeRevision: [
+          packed.chunks[0]!,
+          'attributeRevision',
+          packed.chunks[0]!.attributeRevision,
+        ],
+        geometryRevision: [packed, 'geometryRevision', packed.geometryRevision],
+      } as const;
+      const [record, key, value] = fields[field];
+      Object.defineProperty(record, key, {
+        get() {
+          reads++;
+          return value;
+        },
+      });
+      try {
+        engine.setScene(packed, {
+          get labels() {
+            labels++;
+            return [
+              {
+                kind: 'node',
+                id: 'test-0',
+                get text() {
+                  labels++;
+                  return 'A';
+                },
+                priority: 1,
+              },
+            ] as const;
+          },
+        });
+      } catch (error) {
+        if (error instanceof RangeError) {
+          failures.push(field);
+        }
+      }
+    }
+    return { reads, labels, failures, retained: engine.interaction.getTarget('test-1')?.id };
+  });
+  expect(result).toEqual({
+    reads: 0,
+    labels: 10,
+    failures: ['node', 'container', 'path', 'attributeRevision', 'geometryRevision'],
+    retained: 'test-1',
+  });
+});
+
+test('rejects a late edit during initial highlight creation and releases the surface', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const result = await page.evaluate(() => {
+    const { api, layout, scene, host } = window.runtimeLab;
+    const packed = layout.packScene(scene());
+    const editor = layout.openSnapshot(packed);
+    const candidate = {
+      ...packed,
+      get fragments() {
+        if (host.querySelector('canvas')) {
+          editor.patchAttribute('test-0', 'metric', 1);
+        }
+        return packed.fragments;
+      },
+    };
+    const labels = [{ kind: 'node', id: 'test-0', text: 'Sky', priority: 1 }] as const;
+    let message = '';
+    try {
+      api.mount(host, { scene: candidate, labels }).dispose();
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    const clean = !host.querySelector('canvas');
+    const retried = api.mount(host, { scene: candidate, labels });
+    const id = retried.interaction.getTarget('test-0')?.id;
+    retried.dispose();
+    return { message, clean, id };
+  });
+  expect(result).toEqual({
+    message: 'Scene changed during preparation',
+    clean: true,
+    id: 'test-0',
+  });
 });
