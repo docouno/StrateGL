@@ -196,13 +196,9 @@ export function* portNameSteps(
     if (byId.has(id)) {
       throw new RangeError(`Duplicate port ${owner}/${id}`);
     }
-    if (validate) {
-      const captured = validate(port, id);
-      byId.set(id, captured ?? port);
-    } else {
-      const { side, u, v, z } = port;
-      byId.set(id, { id, side, u, v, z });
-    }
+    // Names alone need no second copy. Geometry consumers supply a capture
+    // callback for host records or pass ports they have already captured.
+    byId.set(id, validate?.(port, id) ?? port);
   }
   return byId;
 }

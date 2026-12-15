@@ -555,10 +555,13 @@ export interface CapturedSnapshot extends SceneSnapshot {
 export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
   options?: {
-    readonly targetsOnly?: false;
-    readonly collectTargets?: boolean;
+    readonly collectTargets: true;
     readonly buildRouting?: boolean;
   },
+): ValidatedSnapshotStructure;
+export function validateSceneSnapshot(
+  snapshot: CapturedSnapshot,
+  options: { readonly buildRouting: true },
 ): ValidatedSnapshotStructure;
 export function validateSceneSnapshot(
   snapshot: SceneSnapshot,
@@ -575,6 +578,8 @@ export function validateSceneSnapshot(
   const targetsOnly = options.targetsOnly === true;
   const collectTargets = targetsOnly || options.collectTargets === true;
   const buildRouting = !targetsOnly && options.buildRouting === true;
+  // Enabling routing on the current installation reuses its checked port records.
+  const reindex = buildRouting && !collectTargets;
   check(isPlainObject(snapshot), 'Invalid scene snapshot header');
   const schemaVersion = snapshot.schemaVersion;
   const geometryRevision = snapshot.geometryRevision;
@@ -729,7 +734,9 @@ export function validateSceneSnapshot(
     if (rawPorts !== undefined) {
       check(Array.isArray(rawPorts), `Invalid table: ports of ${id}`);
       if (rawPorts.length > 0) {
-        portMap = indexPorts(rawPorts, spanU, spanV, id);
+        portMap = reindex
+          ? drain(portNameSteps(rawPorts, id))
+          : indexPorts(rawPorts, spanU, spanV, id);
       }
     }
     if (buildRouting) {
@@ -849,12 +856,16 @@ export function validateSceneSnapshot(
     check(Array.isArray(ports), 'Invalid snapshot port list');
     let portMap: ReadonlyMap<string, Port> | undefined;
     if (ports.length > 0) {
-      const values: Port[] = [];
-      forEachDense(ports, 'snapshot ports', (port) => {
-        check(isPlainObject(port), 'Invalid snapshot port');
-        const { id: portId, side, u, v, z } = port as unknown as Port;
-        values.push({ id: portId, side, u, v, z });
-      });
+      let values: readonly Port[] = ports;
+      if (!reindex) {
+        const captured: Port[] = [];
+        forEachDense(ports, 'snapshot ports', (port) => {
+          check(isPlainObject(port), 'Invalid snapshot port');
+          const { id: portId, side, u, v, z } = port as unknown as Port;
+          captured.push({ id: portId, side, u, v, z });
+        });
+        values = captured;
+      }
       outPorts.set(outSlots.length, { id, ports: values });
       if (buildRouting) {
         portMap = drain(portNameSteps(values, id));

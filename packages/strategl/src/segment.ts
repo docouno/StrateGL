@@ -10,7 +10,7 @@ export function pointAt(start: number, end: number, t: number): number {
 }
 
 /** Reconstruct the double-single Float32 value encoded for GPU line endpoints. */
-function packedLineCoordinate(value: number): number {
+export function packedLineCoordinate(value: number): number {
   const high = Math.fround(value);
   return high + Math.fround(value - high);
 }

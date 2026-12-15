@@ -67,7 +67,6 @@ export interface GraphHostOptions {
 }
 
 function readGraphOptions(options: GraphOptions, input: GraphSource['input']): GraphSettings {
-  check(options?.routing === undefined, 'Routing requires a packed layout snapshot');
   const maxInstances = options?.lod?.maxInstances;
   checkLodBudget(maxInstances);
   const accents = copyContainerAccents(options.containerAccents);
@@ -236,6 +235,8 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       let settings: GraphSettings | undefined;
       const rev = host.getRevision();
       const { pack, world } = host.getWorld();
+      // A pre-aborted graph skips input preparation but still replaces the scene.
+      check(options?.routing === undefined, 'Routing requires a packed layout snapshot');
       const job = new Opening(source, {
         pack,
         heightSpec: getHeightSpec(world),

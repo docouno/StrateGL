@@ -102,6 +102,11 @@ test('clears routing across progressive installation and restores it only on opt
     const shown = sample().edgeHighlight;
     const invalid = { ...options, routing: true };
     const rejected = rejects(() => engine.setGraph(graph, invalid as typeof options));
+    const cancelled = { ...graph, signal: AbortSignal.abort() };
+    const cancelledRejected = [true, false, 'yes'].map((routing) => {
+      const settings = { ...options, routing };
+      return rejects(() => engine.setGraph(cancelled, settings as typeof options));
+    });
     const preserved = engine.highlightedEdgeId;
     const injected = {
       ...options,
@@ -130,6 +135,7 @@ test('clears routing across progressive installation and restores it only on opt
     return {
       shown,
       rejected,
+      cancelledRejected,
       preserved,
       reentrant,
       during,
@@ -143,6 +149,7 @@ test('clears routing across progressive installation and restores it only on opt
   expect(result).toEqual({
     shown,
     rejected: true,
+    cancelledRejected: [true, true, true],
     preserved: 'objects',
     reentrant: 'leaves',
     during: null,

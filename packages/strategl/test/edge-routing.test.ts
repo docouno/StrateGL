@@ -520,6 +520,25 @@ function checkPorts(nodes: LayoutGraph['nodes'], u: number, valid: Edge[], block
   }
 }
 
+it('blocks lost fixed coordinates when two different faces meet at the same packed corner', () => {
+  checkPorts(
+    [
+      {
+        ...a,
+        ports: [
+          { id: 'west', side: 'uMin', u: 0, v: 0, z: 0 },
+          north('near', 1e-17),
+          north('decimal', 0.1),
+        ],
+      },
+      b,
+    ],
+    -1,
+    [edge('visible', 'a', 'a', 'decimal', 'west')],
+    [edge('collapsed', 'a', 'a', 'near', 'west')],
+  );
+});
+
 it('keeps decimal ports but blocks an offset rounded to another interior exit', () => {
   const half = edge('half', 'a', 'b', 'half');
   const decimal = edge('decimal', 'a', 'b', 'decimal');

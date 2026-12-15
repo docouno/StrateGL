@@ -1,6 +1,6 @@
-import { isDistinctLineSpan, pointAt } from '../segment.js';
+import { isDistinctLineSpan, packedLineCoordinate, pointAt } from '../segment.js';
 import { check } from '../guards.js';
-import { axisRange, boundary, type AxisRange } from './grid.js';
+import { axisRange, boundary, cellAt, type AxisRange } from './grid.js';
 import type { Edge, EdgeRoute, GraphLayout, Point, Port } from './model.js';
 import { pathParameter } from './path.js';
 import {
@@ -35,25 +35,32 @@ interface Branch {
   readonly left: number;
 }
 
-function lost(base: number, offset: number): boolean {
+function lost(base: number, offset: number, grid: number): boolean {
   if (Number.isInteger(offset)) {
     return false;
   }
   // An interior port can round onto a different interior position too.
   // Allow one Float32 step within a unit interval for decimal offsets.
-  const actual = base + offset - base;
-  return Number.isInteger(actual) || Math.abs(actual - offset) > 2 ** -24;
+  const world = base + offset;
+  const actual = world - base;
+  if (Number.isInteger(actual) || Math.abs(actual - offset) > 2 ** -24) {
+    return true;
+  }
+  // The coordinate along the face is constant on the first leg. Its
+  // fractional part must survive the chunk subtraction and both GPU words.
+  const anchor = boundary(grid, cellAt(world, grid));
+  return Number.isInteger(packedLineCoordinate(world - anchor));
 }
 
 /** Leave on the declared normal, then follow the item's own clearance
  * up to the horizontal lane above its shelf. */
-function exit(owner: Endpoint, portId: string | undefined): Branch | undefined {
+function exit(owner: Endpoint, portId: string | undefined, origin: Point): Branch | undefined {
   const { u: x, v: y, spanU, spanV, region, container } = owner;
   const port = portId === undefined ? undefined : owner.ports!.get(portId)!;
   const side = port?.side ?? 'vMin';
   const u = port?.u ?? spanU / 2;
   const v = port?.v ?? 0;
-  if (lost(x, u) || lost(y, v)) {
+  if (lost(x, u, origin.u) || lost(y, v, origin.v)) {
     return;
   }
   const start = { u: x + u, v: y + v };
@@ -222,8 +229,8 @@ function drawable(points: Point[], origin: Point): boolean {
 }
 
 function trace(index: RouteIndex, entry: RouteEdgeEntry): Point[] | undefined {
-  const a = exit(index.ends.get(entry.sourceId)!, entry.sourcePort);
-  const b = exit(index.ends.get(entry.targetId)!, entry.targetPort);
+  const a = exit(index.ends.get(entry.sourceId)!, entry.sourcePort, index.origin);
+  const b = exit(index.ends.get(entry.targetId)!, entry.targetPort, index.origin);
   const points = a && b && join(a, b);
   return points && drawable(points, index.origin) ? points : undefined;
 }

@@ -25,7 +25,7 @@ import { createHighlights } from '../src/runtime/highlights.js';
 import { orderedPlanChunks } from '../src/runtime/plan-order.js';
 import { createRegionView } from '../src/runtime/region-view.js';
 import { prepareHighlight } from '../src/runtime/routing.js';
-import { prepareScene } from '../src/runtime/scene.js';
+import { prepareExplicit, prepareScene, readSceneOptions } from '../src/runtime/scene.js';
 
 const world = compileWorldPack(Prisms);
 const edge = { id: 'a-b', source: { entityId: 'a' }, target: { entityId: 'b' }, directed: true };
@@ -2163,4 +2163,34 @@ it('checks routing cell ownership even when world positions match', () => {
     ];
     expect(() => prepare([separate, ...rest])).toThrow(/routing chunk address/);
   }
+});
+
+it('indexes the same captured ports on installation and when enabling routing later', () => {
+  const snapshot = packScene(layout);
+  const port = snapshot.nodes[0]!.ports[0]!;
+  const fragments = snapshot.fragments;
+  Object.assign(fragments[0]!, { ports: [port] });
+  Object.assign(snapshot.landmarks[0]!, { ports: [port] });
+  for (const lod of [undefined, { maxInstances: 100 }]) {
+    const options = { routing: true, ...(lod && { lod }) };
+    const installed = prepareScene(snapshot, world, 'ports', options);
+    const plain = prepareScene(snapshot, world, 'plain', lod ? { lod } : {});
+    const enabled = prepareExplicit(snapshot, world, 'enabled', readSceneOptions(options), plain);
+    for (const binding of [installed, enabled]) {
+      const { nodes, landmarks, fragments } = binding.snapshot;
+      for (const [id, ports] of [
+        [nodes[0]!.id, nodes[0]!.ports],
+        [landmarks[0]!.id, landmarks[0]!.ports],
+        [fragments[0]!.logicalContainerId, fragments[0]!.ports!],
+      ] as const) {
+        const owner = binding.routing!.ends.get(id)!;
+        expect(owner.ports!.get(port.id)).toBe(ports[0]);
+        expect(ports[0]).not.toBe(port);
+      }
+    }
+  }
+  Object.assign(snapshot.nodes[0]!, { ports: [port, port] });
+  expect(() => prepareScene(snapshot, world, 'duplicate', { routing: true })).toThrow(
+    /Duplicate port/,
+  );
 });
