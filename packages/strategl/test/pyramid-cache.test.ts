@@ -505,6 +505,40 @@ it('rejects a cold hint as soon as the parent reveals a different primary addres
   expect(runtime.detail().lastError?.operation).toBe('locate');
 });
 
+it.each([true, false])(
+  'rejects a location when a narrower peak interval excludes it (hint %s)',
+  async (hint) => {
+    const { runtime, reads, locations, locate, reveal } = prepare(summaryGraph());
+    const wrong = { ...locations.get('A2')!, id: 'n0' };
+    locate.mockResolvedValueOnce(wrong);
+    const result = runtime.resolve('n0', hint ? wrong : undefined, new AbortController().signal);
+    await settle();
+    expect(locate).toHaveBeenCalledTimes(hint ? 0 : 1);
+    reads[0]!.succeed();
+    await settle();
+    expect(reads).toHaveLength(1);
+    expect(await result).toBe('error');
+    expect(runtime.detail().lastError?.operation).toBe('locate');
+
+    const valid = reveal('n0');
+    reads[1]!.succeed();
+    expect(await valid.result).toMatchObject({ object: { id: 'n0' } });
+    valid.cancel();
+  },
+);
+
+it('ends a pending read when a visible sibling reveals a conflicting peak', async () => {
+  const { runtime, reads, locations, opened, reveal } = prepare(summaryGraph());
+  const target = reveal('n9', { ...locations.get('B')!, id: 'n9' });
+  const a = opened.children.find(({ summary }) => summary.id === 'A')!;
+  runtime.commit([], [a.ref.partId], [], 1);
+  reads[1]!.succeed();
+  await settle();
+  expect(reads[0]!.signal.aborted).toBe(true);
+  expect(await target.result).toBe('error');
+  expect(runtime.detail().lastError?.operation).toBe('locate');
+});
+
 it('checks a lookup against an exact row that arrived while it was pending', async () => {
   const { runtime, reads, ids, locations, locate } = prepare();
   let answer!: (location: PyramidLocation) => void;
@@ -1274,6 +1308,46 @@ it('finishes an untested sibling while preserving a failed roof for explicit ret
   expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, lastError: null });
 });
 
+it.each([
+  { path: 'A', failParent: true },
+  { path: 'XA', failParent: false },
+])(
+  'retries only the failed roof after evicting $path (parent failure $failParent)',
+  async ({ path, failParent }) => {
+    const { runtime, camera, finish, requests, reply, id } = roofMap(
+      [path + 'B', path + 'C', 'DE', 'DF'],
+      path + 'B',
+      { heights: [100, 90, 101] },
+    );
+    camera.flyTo({ centerU: -111, centerV: -51, zoom: 10 }, 0);
+    // The view rules out C before B fails. Probing D then evicts their ancestors.
+    await finish(1, 'B');
+    expect(requests()).toContain('ACB');
+    await reply('B', true);
+    await finish();
+    expect(runtime.parts.has(id(path[0]!))).toBe(false);
+    expect(runtime.detail()).toMatchObject({ pending: 0, failed: 1 });
+    if (failParent) {
+      runtime.retry();
+      await reply('A', true);
+      await finish();
+      expect(runtime.detail()).toMatchObject({
+        pending: 0,
+        failed: 1,
+        lastError: { partId: id('A') },
+      });
+    }
+
+    const before = requests();
+    runtime.retry();
+    // Leave any second read of C stalled. Its reservation would block B.
+    const shown = await finish(1, 'C');
+    expect(requests()).toBe(before + path + 'B');
+    expect(shown.view.targets.visible('B0')).toBe(true);
+    expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, lastError: null });
+  },
+);
+
 it('drops an offscreen failure when switching to a plan view of its sibling', async () => {
   const { camera, finish, runtime, frame, reads } = await competingRoofs(-54, true);
   camera.setViewMode('plan');
@@ -1441,6 +1515,44 @@ it('uses the fourth slot when a route joins a stalled visible read', async () =>
   target.cancel();
   expect(await target.result).toBe('cancelled');
 });
+
+it.each([
+  { budget: 'DE', textSizes: { C: 300 }, initial: 'C', centerV: 26.5, zoom: 32, next: 'D' },
+  { budget: 'ABDE', textSizes: { C: 300 }, initial: 'ABC', centerV: 4.5, zoom: 8, next: 'D' },
+  {
+    budget: 'ABC',
+    textSizes: { B: 300, E: 300 },
+    initial: 'ABC',
+    centerV: 4.5,
+    zoom: 8,
+    next: 'C',
+  },
+] as const)(
+  'shows a neighbor while a route stalls after preemption with room for $budget',
+  async ({ budget, textSizes, initial, centerV, zoom, next }) => {
+    const { camera, frame, requests, reads, hooks, reveal, reply } = roofMap([...'ABCDE'], budget, {
+      textSizes,
+    });
+    camera.setViewMode('plan');
+    camera.flyTo({ centerU: 3, centerV, zoom }, 0);
+    frame();
+    expect(requests()).toBe(initial);
+    const firstC = reads.at(-1)!;
+    hooks.changed.mockClear();
+    const target = reveal('E0', { id: 'E0', version, terminal: 4 });
+    await settle();
+    expect(firstC.signal.aborted).toBe(true);
+    if (hooks.changed.mock.calls.length) {
+      frame();
+    }
+    // E displaces a large C, or both C and B. Use any spare space immediately.
+    expect(requests()).toBe(initial + 'E' + next);
+    await reply(next);
+    expect(frame().view.targets.visible(next + '0')).toBe(true);
+    target.cancel();
+    expect(await target.result).toBe('cancelled');
+  },
+);
 
 it('reconsiders a queued neighbor after an offscreen route releases its reservation', async () => {
   const { camera, frame, pending, id, hooks, revealRow, reply } = roofMap(

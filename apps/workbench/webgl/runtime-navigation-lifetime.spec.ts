@@ -59,7 +59,7 @@ async function delayed(page: Page, options: { controlled?: boolean; motion?: boo
         async locate(id, signal) {
           lookups.push(id);
           const value = await scene.source.locate(id, signal);
-          if (id !== 'n14' && id !== 'n1') {
+          if (id !== 'n14' && id !== 'n1' && id !== 'absent') {
             return value;
           }
           return new Promise((resolve, reject) => {
@@ -98,12 +98,27 @@ async function delayed(page: Page, options: { controlled?: boolean; motion?: boo
         step(200);
         await ticks(1);
       }
-      function observe() {
+      function onNextDraw(interrupt: () => void) {
+        const { gl } = window.runtimeLab;
+        const drawElements = gl.drawElementsInstanced.bind(gl);
+        Object.defineProperty(gl, 'drawElementsInstanced', {
+          configurable: true,
+          value(...args: Parameters<typeof drawElements>) {
+            Object.defineProperty(gl, 'drawElementsInstanced', {
+              configurable: true,
+              value: drawElements,
+            });
+            interrupt();
+            drawElements(...args);
+          },
+        });
+      }
+      function observe(id = 'n13') {
         const { frameId, pyramid } = engine.getStats();
         return {
           frameId,
           pyramid,
-          target: engine.interaction.getTarget('n13'),
+          target: engine.interaction.getTarget(id),
           focus: engine.interaction.focusedId,
           origin: engine.project(0, 0, 0, { x: 0, y: 0 }),
           calls: calls.length,
@@ -115,7 +130,19 @@ async function delayed(page: Page, options: { controlled?: boolean; motion?: boo
       move(far);
       step(200);
       engine.setScene({ ...scene, source }, options);
-      return { parts, addresses, lookups, terminal, move, near, far, draw, observe, options };
+      return {
+        parts,
+        addresses,
+        lookups,
+        terminal,
+        move,
+        near,
+        far,
+        draw,
+        onNextDraw,
+        observe,
+        options,
+      };
     },
     { data, position },
   );
@@ -203,6 +230,140 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
   expect(proof.after).toEqual(proof.before);
 });
 
+async function waitForRestoredFrame(page: Page, frameId: number) {
+  await expect
+    .poll(() => page.evaluate(() => window.runtimeLab.step(200).frameId))
+    .toBeGreaterThan(frameId);
+}
+
+for (const stage of ['queued lookup', 'budget refusal'] as const) {
+  test('cancels a reveal before webglcontextlost during ' + stage, async ({ page }) => {
+    const data = fullDelivery();
+    await pyramidPage(page, { initial: data, cache: data.rootCache });
+    await ready(page);
+    await page.getByRole('application').press('Home');
+    const proof = await page.evaluate(
+      async ({ stage, location }) => {
+        const { engine, gl } = window.runtimeLab;
+        const lab = window.pyramidLab;
+        const navigation = engine.pyramid!;
+        let command: Promise<string> | undefined;
+        if (stage === 'queued lookup') {
+          lab.onDescribe = () => {
+            delete lab.onDescribe;
+            command = navigation.reveal('n1');
+          };
+          engine.interaction.setFocus('n0');
+        } else {
+          // The root-only cache rejects this path synchronously. The reveal still
+          // has to consume its result in a microtask.
+          command = navigation.reveal('n13', { location });
+        }
+        gl.getExtension('WEBGL_lose_context')!.loseContext();
+        return { outcome: await command, lookups: lab.locates.length };
+      },
+      { stage, location: data.locations.find(({ id }) => id === 'n13')! },
+    );
+    expect(proof).toEqual({ outcome: 'cancelled', lookups: 0 });
+  });
+}
+
+for (const reply of [
+  'address',
+  'missing address',
+  'address error',
+  'part',
+  'part error',
+] as const) {
+  test('ignores a late ' + reply + ' before webglcontextlost', async ({ page }) => {
+    const probe = await delayed(page);
+    const proof = await probe.evaluate(async ({ addresses, parts, terminal, observe }, reply) => {
+      const { engine, canvas, gl, ticks } = window.runtimeLab;
+      const extension = gl.getExtension('WEBGL_lose_context')!;
+      const part = reply === 'part' || reply === 'part error';
+      // n1 needs two new reads. For n13, wait for the terminal request.
+      const id = part ? 'n13' : reply === 'missing address' ? 'absent' : 'n1';
+      const { frameId, pyramid, origin, focus, target } = observe(id);
+      const command = engine.pyramid!.reveal(id);
+      await ticks(1);
+      const calls = observe().calls;
+      const lost = new Promise((resolve) =>
+        canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+      );
+      extension.loseContext();
+      // The reply's promise reactions run before the browser delivers the loss event.
+      const nativeLoss = gl.isContextLost();
+      if (part) {
+        parts[0]!.send(reply === 'part error' ? 'reject' : 'ok');
+      } else {
+        addresses[0]!.send(reply === 'address error');
+      }
+      await lost;
+      const outcome = await command;
+      const retained = !part || parts[0]!.buffer.byteLength === terminal.byteLength;
+      await ticks(1);
+      extension.restoreContext();
+      return {
+        id,
+        frameId,
+        nativeLoss,
+        outcome,
+        retained,
+        expected: { pyramid, origin, focus, target, calls },
+      };
+    }, reply);
+    expect(proof).toMatchObject({ nativeLoss: true, outcome: 'cancelled', retained: true });
+    await waitForRestoredFrame(page, proof.frameId);
+    const after = await probe.evaluate(({ observe }, id) => observe(id), proof.id);
+    expect(after).toMatchObject(proof.expected);
+  });
+}
+
+test('stops scheduling visible siblings when the first read loses WebGL', async ({ page }) => {
+  const data = fullDelivery();
+  await pyramidPage(page, { initial: data, cache: data.rootCache });
+  await ready(page);
+  const loss = await page.evaluate(async (cache) => {
+    const { engine, canvas, gl, step, ticks } = window.runtimeLab;
+    const { scene, calls } = window.pyramidLab;
+    const extension = gl.getExtension('WEBGL_lose_context')!;
+    const lost = new Promise((resolve) =>
+      canvas.addEventListener('webglcontextlost', resolve, { once: true }),
+    );
+    let first = true;
+    const source: PyramidSource = {
+      ...scene.source,
+      loadPart(ref, signal) {
+        const result = scene.source.loadPart(ref, signal);
+        if (first && ref.partId !== scene.source.root.partId) {
+          first = false;
+          extension.loseContext();
+        }
+        return result;
+      },
+    };
+    engine.setScene({ ...scene, source, cache }, { lod: { maxInstances: 32_000 } });
+    await ticks(1);
+    const { frameId } = step();
+    await lost;
+    const reads = calls.filter(({ presented }) => presented).map(({ signal }) => signal.aborted);
+    await ticks(1);
+    extension.restoreContext();
+    return { frameId, reads, pyramid: engine.getStats().pyramid };
+  }, data.cache);
+  expect(loss.reads).toEqual([true]);
+  expect(loss.pyramid).toMatchObject({
+    detail: { residentBytes: data.rootCache.maxBytes, pending: 0, lastError: null },
+  });
+  await waitForRestoredFrame(page, loss.frameId);
+  const fresh = await page.evaluate(() =>
+    window.pyramidLab.calls
+      .filter(({ presented, signal }) => presented && !signal.aborted)
+      .map(({ ref }) => ref.partId),
+  );
+  expect(new Set(fresh).size).toBe(2);
+});
+
 for (const stage of ['pending lookup', 'submitted focus'] as const) {
   test('settles a reveal on context loss with a ' + stage, async ({ page }) => {
     const probe = await delayed(page);
@@ -274,9 +435,7 @@ for (const stage of ['pending lookup', 'submitted focus'] as const) {
       extension.restoreContext();
       return window.runtimeLab.engine.getStats().frameId;
     });
-    await expect
-      .poll(() => page.evaluate(() => window.runtimeLab.step(200).frameId))
-      .toBeGreaterThan(frame);
+    await waitForRestoredFrame(page, frame);
     expect(await page.evaluate(() => window.pyramidLab.focus.length)).toBe(proof.events.length);
   });
 }
@@ -418,6 +577,41 @@ test('releases the previous highlight during a reentrant map replacement', async
   expect(proof.after).toBe(proof.atRevoke);
 });
 
+test('keeps useful replies when a theme change interrupts a draw with a live context', async ({
+  page,
+}) => {
+  const probe = await delayed(page);
+  const proof = await probe.evaluate(async ({ move, near, parts, addresses, draw, onNextDraw }) => {
+    const { engine, canvas, gl, step, ticks } = window.runtimeLab;
+    move(near);
+    const command = engine.pyramid!.reveal('n1');
+    await ticks(1);
+    const before = engine.getStats().frameId;
+    engine.setTheme('dark', true);
+    onNextDraw(() => engine.setTheme('light', false));
+    const interrupted =
+      step().frameId === before && getComputedStyle(canvas).visibility === 'hidden';
+    // Both replies belong to the same installation, even while the canvas is hidden.
+    addresses[0]!.send(false);
+    parts[0]!.send();
+    await draw();
+    return {
+      interrupted,
+      lost: gl.isContextLost(),
+      accepted: parts[0]!.buffer.byteLength === 0,
+      outcome: await Promise.race([command, Promise.resolve('pending')]),
+      focus: engine.interaction.focusedId,
+    };
+  });
+  expect(proof).toEqual({
+    interrupted: true,
+    lost: false,
+    accepted: true,
+    outcome: 'focused',
+    focus: 'n1',
+  });
+});
+
 test('cancels a terminal request at keyboard intent and again inside the first draw', async ({
   page,
 }) => {
@@ -434,8 +628,8 @@ test('cancels a terminal request at keyboard intent and again inside the first d
   expect(await probe.evaluate(({ parts }) => parts[0]!.signal.aborted)).toBe(true);
   expect(await probe.evaluate(({ parts }) => typeof parts[0]!.signal.reason)).toBe('string');
   expect(await issued.evaluate(({ result }) => result)).toBe('cancelled');
-  const proof = await probe.evaluate(async ({ parts, draw, observe }) => {
-    const { engine, ticks, gl, step, canvas } = window.runtimeLab;
+  const proof = await probe.evaluate(async ({ parts, draw, observe, onNextDraw }) => {
+    const { engine, ticks, step, canvas } = window.runtimeLab;
     step();
     const abort = new AbortController();
     const outcome: string[] = [];
@@ -446,18 +640,7 @@ test('cancels a terminal request at keyboard intent and again inside the first d
     parts[1]!.send();
     await ticks(1);
     const staged = { target: observe().target, focus: observe().focus, results: [...outcome] };
-    const drawElements = gl.drawElementsInstanced.bind(gl);
-    Object.defineProperty(gl, 'drawElementsInstanced', {
-      configurable: true,
-      value(...args: Parameters<typeof drawElements>) {
-        Object.defineProperty(gl, 'drawElementsInstanced', {
-          configurable: true,
-          value: drawElements,
-        });
-        abort.abort();
-        drawElements(...args);
-      },
-    });
+    onNextDraw(() => abort.abort());
     const frame = engine.getStats().frameId;
     const rejected = step();
     const hidden = getComputedStyle(canvas).visibility === 'hidden';
@@ -684,6 +867,85 @@ for (const replacement of ['snapshot', 'graph'] as const) {
     },
   );
 }
+
+test('dispose hides the canvas and cancels work before blur and focusout', async ({ page }) => {
+  const probe = await delayed(page);
+  const surface = page.getByRole('application');
+  await surface.focus();
+  const proof = await probe.evaluate(async ({ move, near, parts, addresses }) => {
+    const { engine, canvas, host, ticks } = window.runtimeLab;
+    const surface = host.querySelector('[role="application"]')!;
+    move(near);
+    await ticks(1);
+    let listening = false;
+    const command = engine.pyramid!.reveal('n1', {
+      signal: {
+        aborted: false,
+        addEventListener() {
+          listening = true;
+        },
+        removeEventListener() {
+          listening = false;
+        },
+      },
+    });
+    await ticks(1);
+    function inspect(type: string) {
+      return {
+        type,
+        visible: canvas.checkVisibility({ visibilityProperty: true }),
+        state: engine.getStats().state,
+        reading: !parts[0]!.signal.aborted,
+        locating: !addresses[0]!.signal.aborted,
+        listening,
+      };
+    }
+    const events = [inspect('before')];
+    let hiddenAtAbort = false;
+    addresses[0]!.signal.addEventListener('abort', () => {
+      hiddenAtAbort = !canvas.checkVisibility({ visibilityProperty: true });
+    });
+    for (const type of ['blur', 'focusout']) {
+      surface.addEventListener(type, () => events.push(inspect(type)));
+    }
+    engine.dispose();
+    return {
+      events,
+      hiddenAtAbort,
+      removed: !surface.isConnected && !canvas.isConnected,
+      outcome: await command,
+    };
+  });
+  const stopped = {
+    visible: false,
+    state: 'disposed',
+    reading: false,
+    locating: false,
+    listening: false,
+  };
+  expect(proof).toEqual({
+    events: [
+      {
+        type: 'before',
+        visible: true,
+        state: 'ready',
+        reading: true,
+        locating: true,
+        listening: true,
+      },
+      { type: 'blur', ...stopped },
+      { type: 'focusout', ...stopped },
+    ],
+    hiddenAtAbort: true,
+    removed: true,
+    outcome: 'cancelled',
+  });
+  await page.evaluate(() => {
+    window.runtimeLab.mount({ scene: window.pyramidLab.scene, lod: { maxInstances: 32_000 } });
+  });
+  await ready(page);
+  await expect(surface).toHaveCount(1);
+});
 
 for (const phase of ['idle', 'transition', 'context loss'] as const) {
   test(

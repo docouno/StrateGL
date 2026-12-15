@@ -10,7 +10,7 @@ import { OPEN_PITCH } from './selector.js';
 import { SLOT_PITCH } from '../layout/summary-partition.js';
 
 interface Host {
-  available(): boolean;
+  available(phase: 'start' | 'continue'): boolean;
   publishing(): boolean;
   begin(): void;
   focus(id: string | null): void;
@@ -146,8 +146,15 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
     finish(command, 'error', error instanceof Error ? error : new Error('Cannot reveal target'));
   }
 
+  function active(command: Intent) {
+    if (intent === command && !host.available('continue')) {
+      finish(command, 'cancelled');
+    }
+    return intent === command;
+  }
+
   function retry() {
-    if (!revoked && host.available()) {
+    if (!revoked && host.available('start')) {
       cache.retry();
     }
   }
@@ -172,7 +179,7 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
         error.stack = error.toString();
         throw error;
       }
-      if (revoked || before !== revision || !host.available()) {
+      if (revoked || !host.available('start') || before !== revision) {
         return 'cancelled';
       }
       let resolve!: Intent['complete'];
@@ -198,9 +205,9 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
         if (host.publishing()) {
           await Promise.resolve();
         }
-        if (intent === command && !owned.aborted) {
+        if (active(command) && !owned.aborted) {
           const value = await cache.resolve(id, hint, owned);
-          if (intent === command) {
+          if (active(command)) {
             if (typeof value === 'string') {
               finish(command, value);
             } else {
@@ -211,7 +218,9 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
           }
         }
       } catch (error) {
-        fail(command, error);
+        if (active(command)) {
+          fail(command, error);
+        }
       }
       return promise;
     },

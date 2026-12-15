@@ -77,6 +77,7 @@ export function sourceError(error: unknown, fallback = 'Pyramid source failed'):
 }
 
 interface Receiver<T> {
+  available?(): boolean;
   install(value: T): void;
   fail(error: unknown): void;
 }
@@ -115,7 +116,10 @@ export function request<T>(
   signal: AbortSignal,
   receiver: Receiver<T> | undefined,
 ): void {
-  if (signal.aborted) {
+  // Checking the view may itself cancel a request. Read the receiver
+  // again after that check and retain no separate reference to the host.
+  const current = () => (receiver?.available?.() === false ? undefined : receiver);
+  if (!current() || signal.aborted) {
     return;
   }
   const detach = () => {
@@ -129,8 +133,8 @@ export function request<T>(
     result = Promise.reject(new Error(errorMessage(error, 'Pyramid source failed')));
   }
   void Promise.resolve(result)
-    .then((value) => receiver?.install(value))
-    .catch((error) => receiver?.fail(error))
+    .then((value) => current()?.install(value))
+    .catch((error) => current()?.fail(error))
     .finally(() => signal.removeEventListener('abort', detach));
 }
 

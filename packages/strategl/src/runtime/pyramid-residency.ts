@@ -136,6 +136,22 @@ export class PyramidResidency {
     return this.depths.get(id)!;
   }
 
+  /** The deepest resident carrier narrows a peak to one child interval.
+   * Only a primary or an exact row confirms the terminal. */
+  allowsTerminal(id: string, terminal: number): boolean {
+    const known = this.terminals.get(id);
+    if (known !== undefined) {
+      return known === terminal;
+    }
+    const carrier = this.carriers.get(id);
+    if (carrier === undefined) {
+      return true;
+    }
+    const part = this.parts.get(carrier)!;
+    const entry = part.children.find(({ summary }) => summary.peak?.id === id)!;
+    return entry.firstTerminal <= terminal && terminal < entry.endTerminal;
+  }
+
   /** Shared by all denied candidates until admission or a callback changes
    * ownership. Only a candidate's own path needs to be priced separately. */
   protect(root: PyramidPart, used: Iterable<number>, selected: Iterable<string>): Protection {

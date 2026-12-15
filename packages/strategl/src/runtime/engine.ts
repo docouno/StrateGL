@@ -726,9 +726,26 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
 
   function pauseNavigation() {
+    shown = false;
     const current = cache;
     navigation?.cancel();
     current?.pause();
+  }
+
+  // isContextLost() can precede webglcontextlost by a task. Stop both
+  // consumers before a supplier or command continuation can use that gap.
+  function pyramidReady(token: number): boolean {
+    if (token !== lifetime || backend?.state !== 'ready') {
+      return false;
+    }
+    const ready = !backend.contextLost && camera.widthCss > 0 && camera.heightCss > 0;
+    if (token !== lifetime) {
+      return false;
+    }
+    if (!ready) {
+      pauseNavigation();
+    }
+    return ready;
   }
 
   function deliverState(state: RenderBackendState): void {
@@ -1051,6 +1068,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       !camera.heightCss
     ) {
       continuous = false;
+      if (binding?.storage === 'pyramid' && binding === scene && shown) {
+        pauseNavigation();
+      }
       return;
     }
     const prepStart = clock.now();
@@ -1516,15 +1536,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         failure ??= { error };
       }
       // Publish input and accessibility before a supplier can observe a new view.
-      if (cache && scene === binding) {
-        if (presentedView()) {
-          const { used, demand, demandKey } = lodFrame!;
-          cache.commit(used, demand, committedPresentation.selected, demandKey);
-        } else if (scene === binding && renderer.state === 'ready') {
-          // isContextLost() can precede the event by a task. A late location
-          // must not start a read in the intervening microtasks.
-          pauseNavigation();
-        }
+      if (cache && scene === binding && shown && pyramidReady(lifetime)) {
+        const { used, demand, demandKey } = lodFrame!;
+        cache.commit(used, demand, committedPresentation.selected, demandKey);
       }
       if (failure) {
         throw failure.error;
@@ -2149,7 +2163,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           maxInstances: budget,
         });
         if (!disposed && token === lifetime) {
+          const available = () => pyramidReady(token);
           cache = createPyramidCache(captured, part, {
+            available,
             changed: invalidate,
             validate: (child) => binding.validate(child),
             error() {
@@ -2172,11 +2188,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           residentRevision = cache.revision;
           navigation = createPyramidNavigation(cache, {
             publishing: () => preparing || !!presentation?.publishing,
-            available: () =>
-              token === lifetime &&
-              presentedView() !== null &&
-              camera.widthCss > 0 &&
-              camera.heightCss > 0,
+            // A reentrant draw can hide the surface for a frame. Only
+            // starting a command requires a published view in that gap.
+            available: (phase) => (phase === 'continue' || shown) && available(),
             begin() {
               if (token === lifetime) {
                 presentation!.beginReveal();
@@ -2342,6 +2356,10 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     cameraMap = undefined;
     resetInteraction = undefined;
     accessibilityOptions = undefined;
+    const attached = attachment;
+    if (attached && request) {
+      attached.canvas.style.visibility = 'hidden';
+    }
     const { opening, pendingHighlights } = graphHost.dispose();
     const { overlay, pending, previous } = clearSceneBindings(null);
     pyramid = null;
@@ -2354,11 +2372,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     resolution?.removeEventListener('change', watchResolution);
     resolution = undefined;
     previews = undefined;
-    const attached = attachment;
     attachment = undefined;
     if (attached) {
       mounted.delete(attached.container);
-      attached.surface.remove();
+      if (!pending) {
+        attached.surface.remove();
+      }
     }
     onFrame = undefined;
     motion = null;
@@ -2375,7 +2394,16 @@ export function mount(container: Surface, options: EngineOptions): Engine {
             }, true);
           }
         } finally {
-          pending?.abort();
+          if (pending) {
+            try {
+              pending.abort();
+            } finally {
+              // Removing a focused surface fires blur and focusout synchronously.
+              // Its observers must see a fully revoked map.
+              attached?.surface.remove();
+              attached?.canvas.remove();
+            }
+          }
         }
       } finally {
         opening?.stop();

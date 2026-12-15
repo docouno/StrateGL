@@ -29,6 +29,7 @@ export interface PyramidDestination {
 type Resolution = PyramidDestination | Exclude<PyramidRevealResult, 'focused'>;
 
 interface Hooks {
+  available?(this: void): boolean;
   validate?(part: PyramidPart): void;
   changed(): void;
   error(): void;
@@ -76,10 +77,11 @@ interface Route {
 
 const VISIBLE_READS = 3;
 
-/** An evicted part remembers the cost of reaching any untested child.
- * An empty list means the entire branch has already been ruled out. */
+/** Prices from an evicted part to its unfinished probes. Failed paths
+ * become eligible separately so retry preserves already rejected siblings. */
 interface ProbeStep {
   readonly needs: readonly Charge[];
+  readonly retry?: readonly Charge[];
   readonly children?: ReadonlyMap<number, ProbeStep>;
 }
 
@@ -103,6 +105,7 @@ export function createPyramidCache(
   root: PyramidPart,
   hooks: Hooks,
 ): PyramidCache {
+  const available = hooks.available ?? (() => true);
   const store = new PyramidResidency(root);
   const pending = new Map<number, Attempt>();
   // A failure identifies a read, not the whole branch that carries it.
@@ -178,11 +181,13 @@ export function createPyramidCache(
   function suspendProbes(part: PyramidPart): void {
     const id = part.ref.partId;
     const needs: Charge[] = [];
+    const retry: Charge[] = [];
     let children: Map<number, ProbeStep> | undefined;
     for (const entry of part.children) {
       const { ref } = entry;
       const child = ref.partId;
-      if (failed.has(child)) {
+      const failedRead = failed.has(child);
+      if (failedRead) {
         suspend(id, child);
       }
       const failures = collapsed.get(child);
@@ -197,9 +202,20 @@ export function createPyramidCache(
         (children ??= new Map()).set(child, probe);
         frontier.delete(child);
         for (const need of probe.needs) {
-          addNeed(needs, ref.byteLength + need.bytes, ref.recordCount + need.records);
+          addNeed(
+            failedRead ? retry : needs,
+            ref.byteLength + need.bytes,
+            ref.recordCount + need.records,
+          );
         }
-      } else if (demand.has(child) && !failed.has(child)) {
+        if (probe.retry) {
+          for (const need of probe.retry) {
+            addNeed(retry, ref.byteLength + need.bytes, ref.recordCount + need.records);
+          }
+        }
+      } else if (failedRead) {
+        addNeed(retry, ref.byteLength, ref.recordCount);
+      } else if (demand.has(child)) {
         if (fitsPacket(entry)) {
           addNeed(needs, ref.byteLength, ref.recordCount);
         } else {
@@ -211,18 +227,31 @@ export function createPyramidCache(
     }
     // A settled subtree costs one negative result. On interruption keep
     // completed siblings until this frontier can finish the outstanding work.
-    frontier.set(id, children && needs.length ? { needs, children } : { needs });
+    frontier.set(id, {
+      needs,
+      ...(retry.length && { retry }),
+      ...(children && (needs.length || retry.length) && { children }),
+    });
+  }
+
+  // Activate one edge at a time as its parent comes back. Deeper probes
+  // can stay collapsed until a request reaches them.
+  function restoreProbe(id: number, probe: ProbeStep): void {
+    if (probe.retry && !collapsed.has(id)) {
+      const needs = probe.needs.slice();
+      for (const { bytes, records } of probe.retry) {
+        addNeed(needs, bytes, records);
+      }
+      frontier.set(id, probe.children ? { needs, children: probe.children } : { needs });
+    } else {
+      frontier.set(id, probe);
+    }
   }
 
   function resume(part: PyramidPart): void {
     const { partId } = part.ref;
     const probe = frontier.get(partId);
     frontier.delete(partId);
-    if (probe?.children) {
-      for (const [id, child] of probe.children) {
-        frontier.set(id, child);
-      }
-    }
     const failures = collapsed.get(partId);
     if (failures) {
       for (const id of failures) {
@@ -235,6 +264,11 @@ export function createPyramidCache(
         }
       }
       collapsed.delete(partId);
+    }
+    if (probe?.children) {
+      for (const [id, child] of probe.children) {
+        restoreProbe(id, child);
+      }
     }
   }
 
@@ -286,7 +320,7 @@ export function createPyramidCache(
       return;
     }
     hooks.validate?.(part);
-    if (!current(attempt)) {
+    if (!available() || !current(attempt)) {
       return;
     }
     const id = part.ref.partId;
@@ -307,13 +341,12 @@ export function createPyramidCache(
 
   function fail(attempt: Attempt, reason: unknown): void {
     const error = sourceError(reason, 'Pyramid part failed');
-    if (!current(attempt)) {
+    if (!available() || !current(attempt)) {
       return;
     }
     const partId = attempt.entry.ref.partId;
     release(attempt);
     if (demand.has(partId)) {
-      frontier.delete(partId);
       failed.set(partId, attempt.entry.firstTerminal);
     }
     lastError = Object.freeze({ operation: 'part', partId, error });
@@ -461,6 +494,11 @@ export function createPyramidCache(
       }
       blocked.add(lowest.entry.ref.partId);
       abort(lowest);
+      // A smaller command reservation can leave room for a different
+      // visible packet, even if the command itself never gets a reply.
+      if (!disposed) {
+        hooks.changed();
+      }
       if (route !== path) {
         return 'budget';
       }
@@ -477,6 +515,7 @@ export function createPyramidCache(
     forgetFailure(id);
     const { signal } = controller;
     request(() => source.read(ref, signal), signal, {
+      available,
       install: (buffer) => accept(attempt, buffer),
       fail: (reason) => fail(attempt, reason),
     });
@@ -633,6 +672,7 @@ export function createPyramidCache(
           forgetFailure(id);
         }
         collapsed.delete(edge);
+        frontier.delete(edge);
       }
     }
     for (const [id, attempt] of pending) {
@@ -672,9 +712,12 @@ export function createPyramidCache(
         forgetFailure(id);
       }
       for (const edge of collapsed.keys()) {
-        frontier.delete(edge);
+        collapsed.delete(edge);
+        const probe = frontier.get(edge);
+        if (probe) {
+          restoreProbe(edge, probe);
+        }
       }
-      collapsed.clear();
       schedule();
       notify();
     }
@@ -710,7 +753,7 @@ export function createPyramidCache(
 
   function failNavigation(reason: unknown, path?: Route): void {
     const error = sourceError(reason, 'Invalid pyramid location');
-    if (disposed || (path && route !== path)) {
+    if (disposed || !available() || (path && route !== path)) {
       return;
     }
     lastError = Object.freeze({ operation: 'locate', partId: null, error });
@@ -724,10 +767,9 @@ export function createPyramidCache(
    * The command's pin advances to its deepest confirmed carrier. */
   function advance(path: Route): void {
     const { terminal, id } = path;
-    // A concurrent view read can reveal the target's primary or exact row
-    // while the command is waiting for its location or a different packet.
-    const local = store.terminals.get(id);
-    if (local !== undefined && local !== terminal) {
+    // A concurrent view read can rule out the address even while
+    // the command is waiting for a different packet.
+    if (!store.allowsTerminal(id, terminal)) {
       failNavigation(new Error('Invalid pyramid location'), path);
       return;
     }
@@ -790,7 +832,7 @@ export function createPyramidCache(
           terminal < root.endTerminal,
         'Invalid pyramid location',
       );
-      if (route === path) {
+      if (available() && route === path) {
         path.terminal = terminal;
         advance(path);
       }
@@ -812,6 +854,7 @@ export function createPyramidCache(
       path.lookup = lookup;
       const { signal } = lookup;
       request(() => source.locate(id, signal), signal, {
+        available,
         install(result) {
           if (route !== path) {
             return;
