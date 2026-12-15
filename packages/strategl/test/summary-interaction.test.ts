@@ -30,15 +30,20 @@ import {
   layoutGraph,
   openPyramidPart,
   packScene,
+  type LayoutGraph,
   type PyramidPart,
 } from '../src/layout.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../src/layout/detail.js';
 import { buildOverviewIndex } from '../src/layout/overview-index.js';
 import { buildSummaries } from '../src/layout/summary.js';
 import { createHighlights } from '../src/runtime/highlights.js';
+import { createPyramidCache } from '../src/runtime/pyramid-cache.js';
+import { createPyramidNavigation } from '../src/runtime/pyramid-navigation.js';
 import { createPyramidView } from '../src/runtime/pyramid-view.js';
 import { createRegionView } from '../src/runtime/region-view.js';
 import { preparePyramidScene } from '../src/runtime/scene.js';
+import { createViewportCamera } from '../src/viewport/camera.js';
+import { drawPrepared } from './lod-draws.js';
 import { summaryGraph } from './summary-fixture.js';
 
 function snapshot(landmark = false) {
@@ -676,7 +681,7 @@ function navigation() {
   };
 }
 
-function pyramidFixture(graph = summaryGraph(), controlled = false) {
+function pyramidScene(graph: LayoutGraph) {
   const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
   const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
   const buffers = new Map<number, ArrayBuffer>();
@@ -695,6 +700,11 @@ function pyramidFixture(graph = summaryGraph(), controlled = false) {
   const scene = preparePyramidScene(part, compileWorldPack(Prisms), 'test', {
     maxInstances: 32_000,
   });
+  return { scene, part, load, buffers, limits };
+}
+
+function pyramidFixture(graph = summaryGraph(), controlled = false) {
+  const { scene, part, load } = pyramidScene(graph);
   const pyramid = navigation();
   const focus = vi.fn<(event: FocusChangeEvent) => void>();
   const hover = vi.fn<(event: HoverChangeEvent) => void>();
@@ -772,13 +782,13 @@ function pyramidFixture(graph = summaryGraph(), controlled = false) {
 }
 
 it('binds proposals to their installation and pins only the accepted IDs', () => {
-  const { controller, installation, selection, hover, onSelection, show } = pyramidFixture(
-    summaryGraph(),
-    true,
-  );
+  const { controller, presentation, installation, selection, hover, onSelection, show } =
+    pyramidFixture(summaryGraph(), true);
   show(true);
+  const initial = presentation.selection;
   controller.select('n0');
   controller.setHover('A');
+  expect(presentation.selection).toBe(initial);
   expect(controller.installation).toBe(installation);
   expect(selection.mock.calls[0]![0].installation).toBe(installation);
   expect(hover.mock.calls[0]![0].installation).toBe(installation);
@@ -797,6 +807,8 @@ it('binds proposals to their installation and pins only the accepted IDs', () =>
   expect(read).not.toHaveBeenCalled();
   controller.sync({ installation, selection: ['n0'] });
   expect(onSelection).toHaveLastReturnedWith(['n0']);
+  expect(presentation.selection).toBe(controller.selection);
+  expect(presentation.selection).not.toBe(initial);
   controller.sync({ installation, selection: [] });
   expect(onSelection).toHaveLastReturnedWith([]);
 });
@@ -899,6 +911,130 @@ it('cancels a pyramid focus return on a modified background click', () => {
   expect(awaitingFocus(controller)).toBe(false);
   publish([parent, terminal]);
   expect(controller.focusedId).toBe('A');
+});
+
+// The exact destination with a focus contour costs 22 instances. Selecting P
+// first forces even that cut to wait for the host to move selection to B1.
+async function focusTransfer(budget: number, accept: boolean) {
+  const { scene, part, buffers, limits } = pyramidScene({
+    containers: [
+      { id: 'P', parentId: null },
+      { id: 'A', parentId: 'P' },
+      { id: 'B', parentId: 'P' },
+    ],
+    nodes: ['A', 'B'].flatMap((containerId) =>
+      Array.from({ length: 8 }, (_, i) => ({
+        id: containerId + i,
+        containerId,
+        heightEnvelope: i === 0 ? (containerId === 'A' ? 5 : 4) : 1,
+        attributes: { metric: Number(i === 0) },
+      })),
+    ),
+    edges: [],
+    landmarks: [],
+  });
+  const cache = createPyramidCache(
+    {
+      ref: part.ref,
+      limits,
+      cache: limits,
+      read: ({ partId }) => Promise.resolve(buffers.get(partId)!.slice(0)),
+      locate: vi.fn(),
+    },
+    part,
+    { changed: vi.fn(), evict: vi.fn(), error: vi.fn() },
+  );
+  const demand = part.children.map(({ ref }) => ref.partId);
+  cache.commit([], demand, [], 0);
+  await Promise.resolve();
+  const resident = scene.stage(cache.parts);
+  const nav = createPyramidNavigation(cache, {
+    inFrame: () => false,
+    available: () => true,
+    begin: () => presentation.beginReveal(),
+    focus: (id) => presentation.setReveal(id),
+    invalidate: vi.fn(),
+  });
+  const { installation } = nav;
+  const selection = vi.fn<(event: SelectionChangeEvent) => void>();
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    {
+      snapshot: resident.snapshot,
+      interaction: { selection: [], onSelectionChange: selection },
+      pyramid: { installation, onIntent: nav.cancel, onSelection: (ids) => cache.select(ids) },
+    },
+    () => true,
+  );
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 640, heightCss: 420, zoom: 0.1 });
+  const draw = drawPrepared(resident).replay(camera, 1, budget, { interaction: presentation });
+  function frame(now: number) {
+    nav.prepare(camera);
+    const { lod, view } = draw(now);
+    presentation.prepare(view.targets, undefined, lod);
+    presentation.commit();
+    nav.commit(lod);
+    presentation.flush();
+    return lod;
+  }
+  frame(0);
+  controller.setFocus('A0');
+  if (accept) {
+    controller.sync({ installation, selection: ['P'] });
+  }
+  frame(200);
+  const result = installation.reveal('B1');
+  await Promise.resolve();
+  expect(frame(400).transitioning).toBe(true);
+  expect(controller.focusedId).toBe('P');
+  expect(presentation.focusOrigin).toBe('A0');
+  expect(presentation.reveal).toBe('B1');
+  return { controller, presentation, result, selection, frame, cache };
+}
+
+it.each([
+  [false, 21, 'budget'],
+  [false, 22, 'focused'],
+  [false, 23, 'focused'],
+  [true, 21, 'budget'],
+  [true, 22, 'focused'],
+  [true, 23, 'focused'],
+] as const)(
+  'keeps reveal priority when selecting its destination mid-transition, accepted=%s budget=%i',
+  async (accepted, budget, expected) => {
+    const { controller, presentation, result, selection, frame, cache } = await focusTransfer(
+      budget,
+      accepted,
+    );
+    const intent = presentation.intent;
+    controller.select('B1');
+    const proposal = selection.mock.calls[0]![0];
+    if (accepted) {
+      controller.sync({ installation: proposal.installation!, selection: proposal.next });
+      controller.select('B1');
+      expect(selection).toHaveBeenCalledOnce();
+    }
+    expect(presentation.focusOrigin).toBe('P');
+    expect(presentation.focusAncestors).toEqual([]);
+    frame(600);
+    frame(900);
+    expect(await result).toBe(expected);
+    expect(cache.detail().lastError).toBeNull();
+    expect(controller.selection).toEqual(accepted ? ['B1'] : []);
+    expect(controller.focusedId).toBe(expected === 'focused' ? 'B1' : 'P');
+    expect(awaitingFocus(controller)).toBe(false);
+    if (expected === 'focused') {
+      expect(presentation.intent).toBe(intent);
+    }
+  },
+);
+
+it.each(['A0', 'P'])('cancels a competing reveal when selecting %s mid-transition', async (id) => {
+  const { controller, presentation, result } = await focusTransfer(22, false);
+  controller.select(id);
+  expect(await result).toBe('cancelled');
+  expect(presentation.intent.id).toBeNull();
+  expect(presentation.focusOrigin).toBe(id);
+  expect(awaitingFocus(controller)).toBe(id === 'A0');
 });
 
 it('rebinds an unchanged focus and selection when the carrier changes in a resident tree', () => {

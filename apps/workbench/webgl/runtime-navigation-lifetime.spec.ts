@@ -133,18 +133,33 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
     const launch = () => nav.reveal('n14').then((result) => completed.push(result));
     const first = launch();
     await ticks(1);
-    const invalid = await nav.reveal('').catch((error: unknown) => error instanceof TypeError);
-    const invalidVersions = [];
-    for (const version of [
-      false,
-      {},
-      { ...window.pyramidLab.scene.source.root.version, data: '' },
-    ]) {
-      const location = { id: 'missing', version: version as never, terminal: 0 };
-      invalidVersions.push(
-        await nav
-          .reveal(location.id, { location })
-          .catch((error: unknown) => error instanceof TypeError),
+    const location = {
+      id: 'missing',
+      version: window.pyramidLab.scene.source.root.version,
+      terminal: 0,
+    };
+    const stale = { ...location.version, data: 'old' };
+    const invalid: unknown[] = [
+      { signal: {} },
+      { location: { ...location, version: false } },
+      { location: { ...location, version: {} } },
+      { location: { ...location, version: { ...stale, data: '' } } },
+      { location: { version: stale } },
+      { location: { ...location, id: '' } },
+      { location: { ...location, id: 1 } },
+      { location: { ...location, terminal: '1' } },
+      { location: { ...location, terminal: -1 } },
+      { location: { ...location, terminal: 0.5 } },
+      { location: { ...location, version: stale, terminal: '1' } },
+    ];
+    function detached(error: unknown) {
+      return error instanceof TypeError && error.stack === error.toString();
+    }
+    const badId = await nav.reveal('').catch(detached);
+    const rejected = [];
+    for (const options of invalid) {
+      rejected.push(
+        await nav.reveal(location.id, options as Parameters<typeof nav.reveal>[1]).catch(detached),
       );
     }
     const skipped = await nav.reveal('n13', { signal: AbortSignal.abort() });
@@ -160,8 +175,8 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
     addresses[1]!.send(true);
     await draw();
     return {
-      invalid,
-      invalidVersions,
+      badId,
+      invalidOptions: rejected.every((result) => result === true),
       lookups,
       primitiveReasons: addresses.every(({ signal }) => typeof signal.reason === 'string'),
       skipped,
@@ -174,8 +189,8 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
     };
   });
   expect(proof).toMatchObject({
-    invalid: true,
-    invalidVersions: [true, true, true],
+    badId: true,
+    invalidOptions: true,
     lookups: ['n14', 'n14'],
     primitiveReasons: true,
     skipped: 'cancelled',
@@ -562,6 +577,9 @@ test('a failed address or insufficient cache never moves the overview or changes
     const invalid = await navigation.reveal('n13', {
       location: { id: 'n14', terminal: 0, version: scene.source.root.version },
     });
+    const outside = await navigation.reveal('n13', {
+      location: { id: 'n13', terminal: 0xffff_ffff, version: scene.source.root.version },
+    });
     const diagnostic = engine.getStats().pyramid;
     const budget = await navigation.reveal('n13');
     navigation.retry();
@@ -569,6 +587,7 @@ test('a failed address or insufficient cache never moves the overview or changes
       before,
       missing,
       invalid,
+      outside,
       diagnostic,
       budget,
       lookups: locates.map(({ id }) => id),
@@ -580,6 +599,7 @@ test('a failed address or insufficient cache never moves the overview or changes
   expect(proof).toMatchObject({
     missing: 'missing',
     invalid: 'error',
+    outside: 'error',
     diagnostic: { state: 'ready', detail: { lastError: { operation: 'locate', partId: null } } },
     budget: 'budget',
     lookups: ['absent', 'n13'],

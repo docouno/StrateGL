@@ -121,6 +121,7 @@ it.each(['plan', 'isometric'] as const)(
       focusOrigin: 'n1',
       reveal: null,
       focusAncestors: ['A1', 'A', 'R'],
+      selection: [],
       selected: new Set<string>(),
     };
     const cold = first.replay(camera, 1, 32_000, { interaction: old })(0);
@@ -139,6 +140,7 @@ it.each(['plan', 'isometric'] as const)(
       focusOrigin: null,
       focusAncestors: [],
       reveal: 'n13',
+      selection: [],
       selected: new Set<string>(),
     };
     const exact = full.replay(camera, 1, 32_000, { interaction })();
@@ -147,7 +149,7 @@ it.each(['plan', 'isometric'] as const)(
     const price = exact.choice.cost;
     expect(exact.count).toBe(price);
     const shared = full.replay(camera, 1, 32_000, {
-      interaction: { ...interaction, selected: new Set(['n13']) },
+      interaction: { ...interaction, selection: ['n13'], selected: new Set(['n13']) },
     })();
     expect(shared.choice.cost).toBe(price);
 
@@ -252,6 +254,7 @@ it('continues past invisible intermediate summaries to a late exact roof', () =>
     focusOrigin: 'n0',
     reveal: null,
     focusAncestors: ['B', 'A', 'R'],
+    selection: [],
     selected: new Set<string>(),
   };
   const focused = exact.replay(camera, 1, 32_000, { interaction })();
@@ -332,6 +335,165 @@ it('retains the first visible summary above the ground and probes past an unaffo
   expect(final.cost).toBe(30);
 });
 
+it('blocks input on a refused roof in the hysteresis band even without a retry price', () => {
+  const { root, project, open } = delivery(
+    {
+      containers: [
+        { id: 'R', parentId: null },
+        { id: 'A', parentId: 'R' },
+        { id: 'B', parentId: 'A' },
+      ],
+      nodes: [28, ...Array<number>(48).fill(23), 29].map((heightEnvelope, i) => ({
+        id: 'B' + i,
+        containerId: 'B',
+        heightEnvelope,
+        attributes: { metric: 0 },
+      })),
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+  const b = open(open(root));
+  const roof = b.objects.find((o) => o.id === 'B0')!;
+  const peak = b.objects.find((o) => o.id === 'B49')!;
+  const model = project();
+  for (const budget of [56, 55]) {
+    const offset = 0.2 - Math.sqrt(1.5) * peak.height;
+    const camera = createViewportCamera({
+      mode: 'isometric',
+      widthCss: 640,
+      heightCss: 420,
+      centerU: peak.u + offset,
+      centerV: peak.v + offset,
+      zoom: 8192,
+    });
+    const interaction = {
+      intent: { id: null, revision: 0 },
+      focusOrigin: null,
+      focusAncestors: [],
+      reveal: null,
+      selection: [] as string[],
+      selected: new Set<string>(),
+    };
+    const draw = model.replay(camera, 1, budget, { interaction });
+    expect(draw().view.targets.visible('B49')).toBe(true);
+    interaction.selection = ['B0'];
+    interaction.selected.add('B0');
+    draw();
+    const zoom = 5.5 / Math.sqrt(1.25);
+    const shift = 0.2 - Math.sqrt(1.5) * roof.height - (camera.heightCss - 4) / zoom;
+    camera.flyTo({ centerU: roof.u + shift, centerV: roof.v + shift, zoom }, 0);
+    for (let i = 0; i < 2; i++) {
+      const { choice, view, count, lod } = draw();
+      expect(lod.demand).toEqual([]);
+      expect(choice.requiredInstances).toBeNull();
+      expect(count).toBe(budget === 56 ? 56 : 0);
+      expect(view.targets.visible('B0')).toBe(budget === 56);
+      expect(view.targets.unsupported).toBe(budget === 55);
+    }
+    camera.flyTo({ centerU: -1000, centerV: -1000, zoom }, 0);
+    expect(draw().view.targets.unsupported).toBe(false);
+  }
+});
+
+it('keeps the minimum roof price while the cache probes another branch at the same pose', () => {
+  const branches = ['A', 'C', 'D', 'E'];
+  const { root, project, loaded, open } = delivery(
+    {
+      containers: [
+        { id: 'R', parentId: null },
+        ...branches.map((id) => ({ id, parentId: 'R' })),
+        { id: 'B', parentId: 'A' },
+        { id: 'F', parentId: 'E' },
+      ],
+      nodes: branches.flatMap((name) => {
+        const id = name === 'A' ? 'B' : name === 'E' ? 'F' : name;
+        return Array.from({ length: 15 }, (_, i) => ({
+          id: id + i,
+          containerId: id,
+          heightEnvelope: i === 0 ? 28 : i === 14 ? 29 : 23,
+          footprint: [1, 1] as const,
+          attributes: { metric: 0 },
+        }));
+      }),
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+  const child = (id: string) =>
+    open(
+      root,
+      root.children.findIndex((e) => e.summary.id === id),
+    );
+  const a = child('A');
+  const b = open(a);
+  const roof = b.objects.find((o) => o.id === 'B0')!;
+  const offset = 0.2 - Math.sqrt(1.5) * roof.height;
+  const pose = { centerU: roof.u + offset, centerV: roof.v + offset, zoom: 8192 };
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 640,
+    heightCss: 420,
+    ...pose,
+  });
+  const probe = project();
+  const proof = probe.replay(camera, 1, 12)();
+  expect(proof.choice.requiredInstances).toBe(20);
+  const success = probe.replay(camera, 1, 20, { history: proof.lod.history! })();
+  expect(success.view.targets.visible('B0')).toBe(true);
+  expect(success.count).toBe(20);
+  expect(success.choice.requiredInstances).toBeNull();
+
+  loaded.delete(b.ref.partId);
+  const e = child('E');
+  const partial = project();
+  const mid = partial.replay(camera, 1, 12, { history: proof.lod.history! })();
+  expect(mid.choice.requiredInstances).toBe(20);
+  const selected = {
+    intent: { id: null, revision: 0 },
+    focusOrigin: null,
+    focusAncestors: [],
+    reveal: null,
+    selection: ['B0'],
+    selected: new Set(['B0']),
+  };
+  const changed = partial.replay(camera, 1, 12, {
+    history: proof.lod.history!,
+    interaction: selected,
+  })();
+  expect(changed.choice.requiredInstances).toBeNull();
+  const priced = probe.replay(camera, 1, 12, {
+    history: changed.lod.history!,
+    interaction: selected,
+  })();
+  expect(priced.choice.requiredInstances).toBeGreaterThan(20);
+  expect(
+    partial.replay(camera, 2, 12, { history: proof.lod.history! })().choice.requiredInstances,
+  ).toBeNull();
+  expect(
+    partial.replay(camera, 1, 20, { history: proof.lod.history! })().choice.requiredInstances,
+  ).toBeNull();
+  loaded.delete(a.ref.partId);
+  open(e);
+  const end = project();
+  const draw = end.replay(camera, 1, 12, { history: mid.lod.history! });
+  for (let i = 0; i < 2; i++) {
+    const { choice, view } = draw();
+    expect(choice.requiredInstances).toBe(20);
+    expect(view.targets.unsupported).toBe(true);
+  }
+  camera.flyTo({ ...pose, zoom: 4096 }, 0);
+  expect(draw(undefined, false).choice.requiredInstances).toBeNull();
+  camera.flyTo(pose, 0);
+  expect(draw().choice.requiredInstances).toBe(20);
+  camera.flyTo({ ...pose, zoom: 4096 }, 0);
+  expect(draw().choice.requiredInstances).toBeNull();
+  camera.flyTo(pose, 0);
+  expect(draw().choice.requiredInstances).toBeNull();
+});
+
 it('invalidates an otherwise identical target set when a peak gains its exact address', () => {
   const { root, project, open } = delivery({
     containers: [
@@ -378,6 +540,7 @@ it('extends the focus path when a technical frontier acquires children', () => {
     focusOrigin: 'R',
     focusAncestors: [],
     reveal: null,
+    selection: [],
     selected: new Set<string>(),
   };
   const cold = project().replay(camera, 1, 122, { interaction })();

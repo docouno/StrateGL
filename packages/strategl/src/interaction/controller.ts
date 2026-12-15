@@ -460,6 +460,8 @@ export interface InteractionPresentation {
   readonly focusOrigin: string | null;
   readonly focusAncestors: readonly string[];
   readonly reveal: string | null;
+  /** Stable cache key for selection costs. The selected set can mutate in place. */
+  readonly selection: readonly string[];
   readonly selected: ReadonlySet<string>;
   beginReveal(): void;
   setReveal(id: string | null): void;
@@ -960,10 +962,18 @@ export function createInteractionControllerWithLifetime(
   }
 
   function activate(id: string | null): void {
-    if ((restoreId !== null && id !== restoreId) || (intent.id !== null && id !== intent.id)) {
+    // During a reveal, the old focus may still be represented by an ancestor.
+    // Activating either destination only supersedes the other one.
+    const cancelReturn = restoreId !== null && id !== restoreId;
+    const cancelIntent = intent.id !== null && id !== intent.id;
+    if (cancelReturn) {
       restoreId = null;
       rememberFocus(focusedId);
+    }
+    if (cancelIntent) {
       intent = { id: null, revision: intent.revision + 1 };
+    }
+    if (cancelReturn || cancelIntent) {
       revision++;
       dirtyInvalidate = true;
     }
@@ -1218,6 +1228,9 @@ export function createInteractionControllerWithLifetime(
       reveal = id;
       intent = { id, revision: intent.revision + 1 };
       revision++;
+    },
+    get selection() {
+      return staged?.selection ?? selection;
     },
     get selected() {
       return staged?.selected ?? selectionSet;

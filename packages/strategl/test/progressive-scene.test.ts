@@ -860,6 +860,7 @@ function lazyView(delivery: GraphDelivery, camera: ViewportCamera) {
         focusOrigin: null,
         focusAncestors: [],
         reveal: null,
+        selection: [],
         selected: new Set<string>(),
       },
     );
@@ -1216,6 +1217,7 @@ it.each(['plan', 'isometric'] as const)(
             focusOrigin: 'tower',
             focusAncestors: [],
             reveal: null,
+            selection: [],
             selected: new Set<string>(),
           },
         );
@@ -1276,6 +1278,7 @@ function frame(
       focusOrigin: 'tower',
       focusAncestors: [],
       reveal: null,
+      selection: targets,
       selected: new Set(targets),
     },
     fromOverview,

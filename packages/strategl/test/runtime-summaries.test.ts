@@ -111,6 +111,7 @@ function prepare(scene: PlacedScene, lod = false) {
           focusOrigin: null,
           focusAncestors: [],
           reveal: null,
+          selection: [],
           selected: new Set<string>(),
         },
       );
@@ -490,6 +491,7 @@ it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit f
       focusOrigin: 'R',
       focusAncestors: [],
       reveal: null,
+      selection: [],
       selected: new Set<string>(),
     },
   );

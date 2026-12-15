@@ -128,7 +128,7 @@ Starting at the root, the engine follows the single child interval containing th
 | `budget` | A request, the protected path or the required rendering exceeds a limit. |
 | `error` | The provider failed, the current address or packet was invalid, or the camera could not expose the target. |
 
-Invalid arguments reject the promise with `TypeError`. A new reveal supersedes the previous one, even for the same ID. Camera commands, changing projection, moving or clearing focus and activating a different target also cancel the pending return. Blurring the surface preserves it. See [picking and focus](picking-and-focus.md#open-parts) for keyboard traversal and [the engine lifecycle](engine.md#opening-and-revoking-a-map) for diagnostics, retry and revocation.
+Invalid arguments reject the promise with `TypeError` before interrupting an existing command. A hint must include a nonempty ID, a Uint32 terminal number and all five nonempty version keys. A well-formed hint for the current version returns `error` if its ID differs or its terminal falls outside the map. A new valid reveal supersedes the previous one, even for the same ID. Camera commands, changing projection, moving or clearing focus and activating a different target also cancel the pending return. Blurring the surface preserves it. See [picking and focus](picking-and-focus.md#open-parts) for keyboard traversal and [the engine lifecycle](engine.md#opening-and-revoking-a-map) for diagnostics, retry and revocation.
 
 ## Reading one part
 

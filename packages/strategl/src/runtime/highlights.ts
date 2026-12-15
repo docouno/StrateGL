@@ -11,6 +11,7 @@ import {
 } from '../interaction/target-index.js';
 import type { RowAddress } from '../layout/handle.js';
 import type { PyramidObject } from '../layout/pyramid.js';
+import type { PackedFragment } from '../layout/snapshot.js';
 import { isPyramidView } from './pyramid-view.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
@@ -63,20 +64,19 @@ interface RetainedContour {
   owners: number;
 }
 
-// Object rows and ground tiles survive dense slot changes. Only immutable
-// geometry and GPU handles cross the staging boundary, never the old view.
+// The installation owns page IDs. Each projection indexes only the entries
+// it has acquired, by immutable source records that survive slot changes.
 interface PyramidContours {
-  readonly namespace: string;
-  nextId: number;
-  readonly objects: WeakMap<PyramidObject, Map<string, Page>>;
-  readonly ground: WeakMap<GroundContour, Map<HighlightRole, RetainedContour>>;
+  readonly ids: { readonly namespace: string; next: number };
+  readonly entries: WeakMap<PyramidObject | PackedFragment, Entry>;
+  debug: DebugFlags;
 }
 
 interface Page extends RetainedContour {
   readonly chunk: number;
   readonly origin: ArrayLike<number>;
   readonly slots: Map<number, ArrayLike<number>>;
-  readonly siblings: Map<string, Page>;
+  readonly siblings: Map<string, Page> | undefined;
   readonly group: string;
   readonly key: string;
   readonly layer: Layer;
@@ -93,7 +93,7 @@ interface Entry {
   target: HighlightTarget;
   patchRevision: number;
   readonly contours: Piece[];
-  ground?: Map<GroundContour, ResourceId>;
+  ground?: Map<GroundContour, RetainedContour>;
   readonly decorations: Piece[];
   debugRows: number | undefined;
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
@@ -155,6 +155,15 @@ function dominantRole(target: HighlightTarget): HighlightRole {
       : 'hovered';
 }
 
+function retainPieces(from: readonly Piece[], into: Piece[]): void {
+  for (const piece of from) {
+    if (piece.page.revision) {
+      piece.page.owners++;
+      into.push(piece);
+    }
+  }
+}
+
 export function createHighlights(
   backend: Pick<RenderBackend, 'setChunk' | 'setOverlay'>,
   snapshot: TargetSnapshot,
@@ -180,7 +189,7 @@ export function createHighlights(
   const dirty = new Set<Page>();
   const pyramid = isPyramidView(snapshot) ? snapshot : undefined;
   const retained: PyramidContours | undefined = pyramid
-    ? (previous ?? { namespace, nextId: 0, objects: new WeakMap(), ground: new WeakMap() })
+    ? { ids: previous?.ids ?? { namespace, next: 0 }, entries: new WeakMap(), debug }
     : undefined;
   const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
   const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
@@ -209,19 +218,10 @@ export function createHighlights(
   }
 
   function pageId(): ResourceId {
-    return retained ? retained.namespace + retained.nextId++ : namespace + nextPageId++;
+    return retained ? retained.ids.namespace + retained.ids.next++ : namespace + nextPageId++;
   }
 
   function pageGroup(chunk: number, group: string) {
-    if (retained) {
-      const source = pyramid!.objects[chunk]!;
-      let pages = retained.objects.get(source);
-      if (!pages) {
-        pages = new Map();
-        retained.objects.set(source, pages);
-      }
-      return pages;
-    }
     let groups = chunkPages.get(chunk);
     if (!groups) {
       groups = new Map();
@@ -245,19 +245,11 @@ export function createHighlights(
     origin: ArrayLike<number>,
   ): Piece {
     const group = variant + layer;
-    const siblings = pageGroup(chunk, group);
+    const siblings = retained ? undefined : pageGroup(chunk, group);
     // A single LOD target can leave a chunk or become its only promoted object.
     // Keep its contour addressable without repacking adjacent selections on pan.
-    const key = retained
-      ? layer === 'debugContact'
-        ? group + (debug.ports ? 'ports' : '') + (debug.origin ? 'origin' : '')
-        : group
-      : kind + (lod ? row : Math.floor(row / PAGE_SIZE));
-    let page = siblings.get(key);
-    if (retained && page) {
-      page.owners++;
-      return { page, row };
-    }
+    const key = kind + (lod ? row : Math.floor(row / PAGE_SIZE));
+    let page = siblings?.get(key);
     if (!page) {
       page = {
         id: pageId(),
@@ -272,7 +264,7 @@ export function createHighlights(
         slots: new Map(),
         revision: 0,
       };
-      siblings.set(key, page);
+      siblings?.set(key, page);
     }
     page.slots.set(row, segments);
     dirty.add(page);
@@ -281,11 +273,8 @@ export function createHighlights(
 
   function remove(pieces: Piece[]): void {
     for (const { page, row } of pieces) {
-      if (retained) {
-        if (--page.owners > 0) {
-          continue;
-        }
-        page.siblings.delete(page.key);
+      if (retained && --page.owners > 0) {
+        continue;
       }
       page.slots.delete(row);
       dirty.add(page);
@@ -320,7 +309,7 @@ export function createHighlights(
             break;
           }
         }
-        if (retained) {
+        if (!page.siblings) {
           continue;
         }
         page.siblings.delete(page.key);
@@ -566,17 +555,18 @@ export function createHighlights(
     if (!entry.ground) {
       return;
     }
-    const role = dominantRole(entry.target);
-    for (const [piece, id] of entry.ground) {
-      const variants = retained?.ground.get(piece);
-      const contour = variants?.get(role);
-      if (contour && --contour.owners > 0) {
-        continue;
+    for (const contour of entry.ground.values()) {
+      if (--contour.owners === 0) {
+        backend.setChunk(contour.id, null);
       }
-      variants?.delete(role);
-      backend.setChunk(id, null);
     }
     entry.ground.clear();
+  }
+
+  function sourceOf(target: HighlightTarget) {
+    return target.kind === 'container'
+      ? pyramid!.fragments[primary!.get(target.id)!]!
+      : pyramid!.objects[pyramid!.ranks.get(target.id)!]!;
   }
 
   function upsert(target: HighlightTarget): Entry {
@@ -603,9 +593,40 @@ export function createHighlights(
         isoShapes: new Map(),
       };
       entries.set(target.id, entry);
+      retained?.entries.set(sourceOf(target), entry);
       forgetEstimate(target.id);
     }
     return entry;
+  }
+
+  // Transfer all ready variants at selection sync, including the ones outside
+  // the new cut. Each side can still add, drop or roll back its own pieces.
+  function inherit(target: HighlightTarget, prior: PyramidContours): void {
+    const old = prior.entries.get(sourceOf(target));
+    if (!old || dominantRole(old.target) !== dominantRole(target)) {
+      return;
+    }
+    const entry = upsert(target);
+    retainPieces(old.contours, entry.contours);
+    for (const [detail, shape] of old.isoShapes) {
+      if (shape.piece.page.revision) {
+        entry.isoShapes.set(detail, shape);
+      }
+    }
+    if (old.ground?.size) {
+      entry.ground = new Map(old.ground);
+      for (const contour of entry.ground.values()) {
+        contour.owners++;
+      }
+    }
+    if (
+      debug.footprint === prior.debug.footprint &&
+      debug.ports === prior.debug.ports &&
+      debug.origin === prior.debug.origin
+    ) {
+      entry.debugRows = old.debugRows;
+      retainPieces(old.decorations, entry.decorations);
+    }
   }
 
   function build(entry: Entry, target: HighlightTarget): void {
@@ -639,6 +660,8 @@ export function createHighlights(
 
   function apply(changes: readonly (HighlightTarget | string)[]): void {
     revision++;
+    const prior = previous;
+    previous = undefined;
     // Register the whole batch before a geometry getter can change the selection.
     for (const change of changes) {
       if (disposed) {
@@ -650,6 +673,8 @@ export function createHighlights(
         targets?.set(change.id, change);
         if (!lod || entries.has(change.id)) {
           upsert(change);
+        } else if (retained && prior) {
+          inherit(change, prior);
         }
       }
     }
@@ -680,6 +705,7 @@ export function createHighlights(
       releaseGround(entry);
       remove(entry.contours);
       remove(entry.decorations);
+      retained?.entries.delete(sourceOf(entry.target));
       entries.delete(id);
     }
   }
@@ -769,24 +795,16 @@ export function createHighlights(
           }
         }
       }
-      const pages = (entry.ground ??= new Map<GroundContour, ResourceId>());
+      const pages = (entry.ground ??= new Map<GroundContour, RetainedContour>());
       for (const piece of visible) {
         const { originU, originV, perimeter } = piece;
         if (!perimeter) {
           continue;
         }
-        let id = pages.get(piece);
-        if (id === undefined) {
+        let contour = pages.get(piece);
+        if (!contour) {
           const role = dominantRole(target);
-          let variants = retained?.ground.get(piece);
-          const contour = variants?.get(role);
-          if (contour) {
-            contour.owners++;
-            pages.set(piece, contour.id);
-            out[offset++] = contour.id;
-            continue;
-          }
-          id = pageId();
+          const id = pageId();
           backend.setChunk(id, { originU, originV, geometryRevision: 0 });
           if (!liveEntry(target.id, entry, target)) {
             backend.setChunk(id, null);
@@ -800,16 +818,10 @@ export function createHighlights(
             backend.setChunk(id, null);
             return offset;
           }
-          pages.set(piece, id);
-          if (retained) {
-            if (!variants) {
-              variants = new Map();
-              retained.ground.set(piece, variants);
-            }
-            variants.set(role, { id, owners: 1 });
-          }
+          contour = { id, owners: 1 };
+          pages.set(piece, contour);
         }
-        out[offset++] = id;
+        out[offset++] = contour.id;
       }
       return offset;
     }
@@ -969,6 +981,9 @@ export function createHighlights(
         return;
       }
       debug = flags;
+      if (retained) {
+        retained.debug = flags;
+      }
       const current = ++debugRevision;
       for (const entry of entries.values()) {
         if (disposed || debugRevision !== current) {
@@ -1048,6 +1063,7 @@ export function createHighlights(
         return;
       }
       disposed = true;
+      previous = undefined;
       for (const id of entries.keys()) {
         drop(id);
       }

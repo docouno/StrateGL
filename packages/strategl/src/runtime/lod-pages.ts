@@ -12,7 +12,7 @@ import type { Bounds, Chunk } from '../layout/snapshot.js';
 import type { RenderChunk, RenderFrame } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { DetailBlend, OwnedWebGL2Backend } from '../render/webgl2.js';
-import type { ViewportCamera } from '../viewport/camera.js';
+import type { CameraView, ViewportCamera } from '../viewport/camera.js';
 import type { ViewMode } from '../viewport/geometry.js';
 import { queryFrustumLeaves, sortIndices } from '../viewport/frustum.js';
 import { createDetailTransition, type Cut, type DetailHistory } from './detail-transition.js';
@@ -239,10 +239,26 @@ function indexPages(pages: readonly { readonly bounds: Bounds }[]) {
   };
 }
 
+// A probe can lose its only visible roof when the cache advances to a
+// sibling. Keep the minimum proven price for this view without pinning
+// the packet, its slots or the old projection.
+interface RoofRefusal extends CameraView {
+  readonly budget: number;
+  readonly surfaceMargin: number;
+  readonly stroke: number;
+  readonly outline: boolean;
+  readonly focusRevision: number;
+  readonly focusOrigin: string | null;
+  readonly reveal: string | null;
+  readonly selection: readonly string[];
+  readonly requiredInstances: number | null;
+}
+
 export interface LodHistory {
   readonly model: RuntimeSummaryTree;
   readonly selection: Selection;
   readonly transition: DetailHistory | undefined;
+  readonly refusal: RoofRefusal | undefined;
 }
 
 function resumeHistory(
@@ -271,7 +287,7 @@ export function createLodFrame(
   highlights: RuntimeHighlights,
   interaction: Pick<
     InteractionPresentation,
-    'intent' | 'focusOrigin' | 'selected' | 'reveal' | 'focusAncestors'
+    'intent' | 'focusOrigin' | 'selected' | 'selection' | 'reveal' | 'focusAncestors'
   >,
   fromOverview = false,
   isCurrent: () => boolean = () => true,
@@ -285,6 +301,8 @@ export function createLodFrame(
   const blocks: string[] = [];
   const transition = createDetailTransition(index, model);
   let committed = history && resumeHistory(history, index, transition);
+  let refusal = history?.refusal;
+  let pendingRefusal: RoofRefusal | undefined;
   if (!history && fromOverview) {
     // Rebind the successful summary by its identity in the new model.
     // Neither target slots nor part ordinals survive the handoff.
@@ -780,6 +798,56 @@ export function createLodFrame(
   let rowsB = 0;
   const used: number[] = [];
 
+  function priorRefusal(surfaceMargin: number): RoofRefusal | undefined {
+    return refusal &&
+      refusal.mode === camera.mode &&
+      refusal.centerU === camera.centerU &&
+      refusal.centerV === camera.centerV &&
+      refusal.zoom === camera.zoom &&
+      refusal.widthCss === camera.widthCss &&
+      refusal.heightCss === camera.heightCss &&
+      refusal.budget === budget &&
+      refusal.surfaceMargin === surfaceMargin &&
+      refusal.stroke === stroke &&
+      refusal.outline === (frame.palette?.outline[3] !== 0) &&
+      refusal.focusRevision === interaction.intent.revision &&
+      refusal.focusOrigin === interaction.focusOrigin &&
+      refusal.reveal === interaction.reveal &&
+      refusal.selection === interaction.selection
+      ? refusal
+      : undefined;
+  }
+
+  function nextRefusal(
+    prior: RoofRefusal | undefined,
+    surfaceMargin: number,
+  ): RoofRefusal | undefined {
+    if (!selector.roofRefused) {
+      return;
+    }
+    if (prior?.requiredInstances === choice.requiredInstances) {
+      return prior;
+    }
+    const { mode, centerU, centerV, zoom, widthCss, heightCss } = camera;
+    return {
+      mode,
+      centerU,
+      centerV,
+      zoom,
+      widthCss,
+      heightCss,
+      budget,
+      surfaceMargin,
+      stroke,
+      outline: frame.palette?.outline[3] !== 0,
+      focusRevision: interaction.intent.revision,
+      focusOrigin: interaction.focusOrigin,
+      reveal: interaction.reveal,
+      selection: interaction.selection,
+      requiredInstances: choice.requiredInstances,
+    };
+  }
+
   // An open part supplies all child summaries. A closed summary needs
   // only its parent's packet, except at the root. Keep both sides and
   // the admitted destination until the last frame of a reversal.
@@ -848,7 +916,7 @@ export function createLodFrame(
 
   return {
     get history(): LodHistory | undefined {
-      return committed && { model, selection: committed, transition: transition.history };
+      return committed && { model, selection: committed, transition: transition.history, refusal };
     },
     get used(): readonly number[] {
       return used;
@@ -882,6 +950,7 @@ export function createLodFrame(
     },
     commit(): void {
       committed = choice;
+      refusal = pendingRefusal;
       transition.commit(choice, step);
     },
     prepare(
@@ -896,6 +965,7 @@ export function createLodFrame(
       band = reserveMargin(camera);
       resetFocus();
       const surfaceMargin = index.storage === 'pyramid' ? pyramidMargin(camera, frame) : 0;
+      const prior = priorRefusal(surfaceMargin);
       choice = selector.select(
         camera,
         budget,
@@ -903,7 +973,9 @@ export function createLodFrame(
         prices,
         previous ?? committed,
         surfaceMargin,
+        prior,
       );
+      pendingRefusal = nextRefusal(prior, surfaceMargin);
       step = transition.prepare(camera, choice, now, reduced);
       if (
         step &&
@@ -956,8 +1028,9 @@ export function createLodFrame(
         return views.prepare(camera, a ? step.a : step.b, shown);
       }
       activeCost = choice.cost;
-      // An unresolved roof is not background. Outside the map no probe is pending.
-      const awaitingCoverage = !choice.active.length && selector.demand.length > 0;
+      // Both an unanswered probe and a refused roof suspend background clicks.
+      const awaitingCoverage =
+        !choice.active.length && (selector.demand.length > 0 || selector.roofRefused);
       return views.prepare(camera, choice, shown, awaitingCoverage);
     },
     append(view: RegionView, out: string[], intact?: () => boolean): number | null {

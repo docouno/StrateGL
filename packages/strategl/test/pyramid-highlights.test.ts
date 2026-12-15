@@ -15,7 +15,7 @@ const world = compileWorldPack(Prisms);
 const limits = { maxRecords: 32_768, maxBytes: 2_097_152 };
 const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
 
-function fixture() {
+function fixture(selection = ['tower', 'B', 'A2']) {
   const graph = {
     ...summaryGraph(),
     landmarks: [{ id: 'tower', kind: 'marker', containerId: 'B', heightEnvelope: 9 }],
@@ -54,13 +54,7 @@ function fixture() {
     const camera = createViewportCamera({ mode: 'plan', widthCss: 1280, heightCss: 720 });
     camera.fitBounds(binding.bounds, { durationMs: 0 });
     const { regions, regionByFragment } = snapshot.model;
-    const view = createRegionView(index, overview).prepare(camera, {
-      active: regions.map((_, i) => i),
-      level: Uint8Array.from(regions, (r) =>
-        r.children.length ? OPEN : r.rows.length ? COARSE : SUMMARY,
-      ),
-      requiredInstances: null,
-    });
+    const views = createRegionView(index, overview);
     const overlay = createHighlights(
       backend,
       snapshot,
@@ -70,8 +64,16 @@ function fixture() {
       true,
       previous?.retained,
     );
-    function draw(mode: 'plan' | 'isometric', focus: string | null = null) {
-      overlay.sync(buildHighlights(index, ['tower', 'B', 'A2'], null, focus, view.targets).targets);
+    function draw(mode: 'plan' | 'isometric', focus: string | null = null, hideB = false) {
+      const level = Uint8Array.from(regions, (r) =>
+        hideB && r.id === 'B' ? 0 : r.children.length ? OPEN : r.rows.length ? COARSE : SUMMARY,
+      );
+      const view = views.prepare(camera, {
+        active: regions.map((_, i) => i).filter((i) => level[i]),
+        level,
+        requiredInstances: null,
+      });
+      overlay.sync(buildHighlights(index, selection, null, focus, view.targets).targets);
       const ids: string[] = [];
       overlay.appendLod(view, mode, (i) => lod.ground[regionByFragment[i]!]!, 'mandatory', ids, 0);
       for (const id of ids) {
@@ -83,6 +85,44 @@ function fixture() {
   }
   return { first, next, part, show, live, writes, removed, backend };
 }
+
+it.each([true, false])(
+  'keeps every prepared projection across delivery in plan (selection offscreen: %s)',
+  (hideB) => {
+    const { first, next, show, live, writes, removed } = fixture(['tower', 'B']);
+    const active = show(first);
+    const plan = active.draw('plan');
+    const iso = active.draw('isometric');
+    expect(new Set([...plan, ...iso]).size).toBe(3);
+    expect(active.draw('plan', null, true)).toEqual([]);
+    writes.length = 0;
+    const staged = show(next, active.overlay);
+    expect(staged.draw('plan', null, hideB)).toEqual(hideB ? [] : plan);
+    active.overlay.dispose();
+    expect(removed).toEqual([]);
+    expect(staged.draw('isometric')).toEqual(iso);
+    expect(staged.draw('plan')).toEqual(plan);
+    expect(writes).toEqual([]);
+    staged.overlay.sync([]);
+    expect(live.size).toBe(0);
+    staged.overlay.dispose();
+  },
+);
+
+it('rolls back a hidden selection without preparing the unopened projection', () => {
+  const { first, next, show, live, writes, removed } = fixture(['tower', 'B']);
+  const active = show(first);
+  const plan = active.draw('plan');
+  writes.length = 0;
+  const staged = show(next, active.overlay);
+  expect(staged.draw('isometric', null, true)).toEqual([]);
+  staged.overlay.dispose();
+  expect(active.draw('plan')).toEqual(plan);
+  expect(writes).toEqual([]);
+  expect(removed).toEqual([]);
+  active.overlay.dispose();
+  expect(live.size).toBe(0);
+});
 
 it.each(['plan', 'isometric'] as const)(
   'retains a selected %s landmark and its field as packet delivery renumbers both',

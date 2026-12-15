@@ -1,5 +1,6 @@
-import { hasPlainObject } from '../guards.js';
+import { check, hasPlainObject } from '../guards.js';
 import { snapshotPyramidVersion } from '../layout/pyramid-format.js';
+import { checkId, uint32 } from '../layout/validation.js';
 import type { PyramidLocation } from '../layout/pyramid.js';
 import { listenForAbort, validateAbortSignal } from '../progressive/abort.js';
 import { fitBoundsPose, type ViewportCamera } from '../viewport/camera.js';
@@ -44,10 +45,10 @@ function capability(receiver: PyramidNavigation | null) {
 }
 
 function copyHint(location: PyramidLocation): PyramidLocation {
-  if (!hasPlainObject(location)) {
-    throw new TypeError('Expected a pyramid location');
-  }
+  check(hasPlainObject(location), 'Expected a pyramid location');
   const { id, terminal, version } = location;
+  checkId(id, 'location.id');
+  uint32(terminal, 'location.terminal');
   return { id, terminal, version: snapshotPyramidVersion(version) };
 }
 
@@ -140,18 +141,24 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
   const handle = capability({
     async reveal(id, options = {}) {
       const before = revision;
-      if (typeof id !== 'string' || !id || !hasPlainObject(options)) {
-        throw new TypeError('Expected a nonempty pyramid target ID and reveal options');
-      }
-      const { location, signal } = options;
       let hint: PyramidLocation | undefined;
+      let signal: ReturnType<typeof validateAbortSignal>;
       try {
-        validateAbortSignal(signal);
+        checkId(id, 'target');
+        check(hasPlainObject(options), 'Expected reveal options');
+        const { location } = options;
         hint = location === undefined ? undefined : copyHint(location);
+        signal = validateAbortSignal(options.signal);
+        if (signal?.aborted) {
+          return 'cancelled';
+        }
       } catch {
-        throw new TypeError('Invalid pyramid location or abort signal');
+        // A retained rejection must not keep the installation through its lazy stack.
+        const error = new TypeError('Invalid pyramid target ID, location or abort signal');
+        error.stack = error.toString();
+        throw error;
       }
-      if (signal?.aborted || revoked || before !== revision || !host.available()) {
+      if (revoked || before !== revision || !host.available()) {
         return 'cancelled';
       }
       let resolve!: Intent['complete'];

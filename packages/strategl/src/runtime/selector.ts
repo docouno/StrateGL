@@ -325,6 +325,9 @@ export interface Selector {
   /** Unopened parts on the visible frontier in the same order as refinements. */
   readonly demand: readonly number[];
   readonly focusDeferred: boolean;
+  /** A visible roof exceeded the limit. In the hysteresis band a fresh
+   * retry cannot necessarily reopen it, so there may be no retry price. */
+  readonly roofRefused: boolean;
   /** Only a successful draw may supply the next frame's previous selection. */
   select(
     this: void,
@@ -334,6 +337,7 @@ export interface Selector {
     prices: Prices,
     previous?: Selection,
     surfaceMargin?: number,
+    previousRefusal?: Pick<Selection, 'requiredInstances'>,
   ): Selection;
 }
 
@@ -353,6 +357,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
   const demand: number[] = [];
   const ancestors: number[] = [];
   let focusDeferred = false;
+  let roofRefused = false;
 
   function select(
     camera: ViewportCamera,
@@ -361,6 +366,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     prices: Prices,
     previous?: Selection,
     surfaceMargin = 0,
+    previousRefusal?: Pick<Selection, 'requiredInstances'>,
   ): Selection {
     const result = previous === a ? b : a;
     const { level, active, openOrder, fullOrder } = result;
@@ -376,6 +382,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     result.visited = 1;
     demand.length = 0;
     focusDeferred = false;
+    roofRefused = false;
     queue.clear();
     if (!intersects(camera, regions[root]!.bounds)) {
       return result;
@@ -528,7 +535,8 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       }
     }
 
-    let required: number | null = null;
+    let required = previousRefusal?.requiredInstances ?? null;
+    let refused = previousRefusal !== undefined;
     for (let i = queue.pop(); i >= 0; i = queue.pop()) {
       const region = regions[i]!;
       if (region.unloaded) {
@@ -569,11 +577,14 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       const empty =
         aboveGround && !visiblePyramidVolume(camera, index.snapshot, result, surfaceMargin);
       const exceeds = nextCost + hold > budget;
-      if (!covered && !empty && exceeds && reaches(queue.measure[i]!, OPEN_PITCH)) {
-        // A fresh retry opens without retained priority and reserves 2% of its own limit.
-        const floor = Math.ceil(nextCost / (RESERVE_DENOMINATOR - 1));
-        const minimum = nextCost + (growing ? Math.max(floor, nextReserve) : 0);
-        required = Math.min(required ?? Infinity, minimum);
+      if (!covered && !empty && exceeds) {
+        refused = true;
+        if (reaches(queue.measure[i]!, OPEN_PITCH)) {
+          // A fresh retry opens without retained priority and reserves 2% of its own limit.
+          const floor = Math.ceil(nextCost / (RESERVE_DENOMINATOR - 1));
+          const minimum = nextCost + (growing ? Math.max(floor, nextReserve) : 0);
+          required = Math.min(required ?? Infinity, minimum);
+        }
       }
       if (empty || exceeds) {
         if ((empty || !covered) && region.children.length) {
@@ -613,6 +624,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       }
     }
     if (!covered) {
+      roofRefused = refused;
       return hideRoot(required);
     }
     for (let j = 0; j < rejected; j++) {
@@ -631,6 +643,9 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     demand,
     get focusDeferred() {
       return focusDeferred;
+    },
+    get roofRefused() {
+      return roofRefused;
     },
   };
 }
