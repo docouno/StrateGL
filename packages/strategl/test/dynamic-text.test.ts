@@ -13,6 +13,12 @@ function fixture() {
   let last = '';
   const reads: number[] = [];
   const ctx = {
+    lost: false,
+    isContextLost() {
+      return this.lost;
+    },
+    textAlign: 'start',
+    textBaseline: 'top',
     fail: '',
     clipped: '',
     empty: '',
@@ -43,7 +49,7 @@ function fixture() {
       reads.push(data.byteLength);
       const pixel =
         last === this.clipped ? 0 : width * 12 + (this.substitute && last.length > 1 ? 14 : 12);
-      if (last !== this.empty) {
+      if (!this.lost && last !== this.empty) {
         data.set([255, 128, 64, 128], pixel * 4);
       }
       return { data };
@@ -171,6 +177,82 @@ it('retries a missing canvas once per requested frame without poisoning any name
   expect(reads).toHaveLength(4);
   text.dispose();
 });
+
+it.each(['京', '北京', 'é', 'محطة A 12'])(
+  'discards a transparent read during context loss and restores text state for %s',
+  (name) => {
+    const { ctx, text, paint } = roads(1, () => name);
+    const read = ctx.getImageData.bind(ctx);
+    vi.spyOn(ctx, 'getImageData').mockImplementationOnce((...args) => {
+      ctx.lost = true;
+      return read(...args);
+    });
+    expect(paint(60)).toEqual([0, 0]);
+    ctx.lost = false;
+    ctx.textAlign = 'start';
+    ctx.textBaseline = 'top';
+    expect(paint(60)).toEqual([name === '北京' ? 2 : 1, 0]);
+    expect(ctx.textAlign).toBe('left');
+    expect(ctx.textBaseline).toBe('alphabetic');
+    text.dispose();
+  },
+);
+
+it('does not cache invalid bounds measured during context loss', () => {
+  const { ctx, text, paint } = roads(1);
+  ctx.lost = true;
+  ctx.advance = 0;
+  expect(paint(5)).toEqual([0, 0]);
+  ctx.lost = false;
+  ctx.advance = 20;
+  expect(paint(5)).toEqual([2, 0]);
+  text.dispose();
+});
+
+it('excludes missing tiles from the area cutoff when the context is known to be lost', () => {
+  const { ctx, text, reserve } = fixture();
+  const names = ['京', 'é', '北', 'è'].map((name) => text.measure(name, 16, 'shape')!);
+  expect(reserve('京')).toBe(true);
+  expect(reserve('é')).toBe(true);
+  text.release();
+  text.begin(false);
+  ctx.lost = true;
+  expect(text.measure('字', 16, 'bounds')).toBeNull();
+  expect(names.map((line) => text.reserve(line, null))).toEqual([true, true, false, false]);
+  text.dispose();
+});
+
+it('continues drawing resident names during a raster context loss', () => {
+  const { ctx, text, paint } = roads(2, (i) => (i ? 'é' : '京'), 16);
+  ctx.fail = 'é';
+  expect(paint(50)).toEqual([1, 0]);
+  ctx.fail = '';
+  ctx.lost = true;
+  expect(paint(50)).toEqual([1, 0]);
+  ctx.lost = false;
+  expect(paint(50)).toEqual([2, 0]);
+  text.dispose();
+});
+
+it.each([
+  { name: '北京北', fail: '京', calls: 2 },
+  { name: '北京', fail: '京', calls: 2 },
+  { name: 'é', fail: 'é', calls: 1 },
+])(
+  'shares a transient failure of $name across all owners until the next frame',
+  ({ name, fail, calls }) => {
+    const { ctx, text, paint } = roads(1024, () => name);
+    const read = vi.spyOn(ctx, 'getImageData');
+    ctx.fail = fail;
+    expect(paint(5)).toEqual([0, 0]);
+    read.mockClear();
+    expect(paint(5)).toEqual([0, 0]);
+    expect(read).toHaveBeenCalledTimes(calls);
+    ctx.fail = '';
+    expect(paint(5)).not.toEqual([0, 0]);
+    text.dispose();
+  },
+);
 
 it('retains the placement margin on a transient measurement failure after a font change', () => {
   const { text, ctx, paint } = roads(1);

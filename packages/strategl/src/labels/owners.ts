@@ -116,6 +116,7 @@ export type Position = 'above' | 'below' | 'ground';
 
 interface Measurement {
   revision: number;
+  deferredAt: number;
   value: DynamicMetrics | undefined;
 }
 
@@ -214,7 +215,7 @@ export function bindOwners(
       const entries = kind === 'container' ? titles : normal;
       dynamic = entries.get(text);
       if (!dynamic) {
-        dynamic = { revision: -1, value: undefined };
+        dynamic = { revision: -1, deferredAt: 0, value: undefined };
         entries.set(text, dynamic);
       }
       if (same?.dynamic && same.dynamic.revision > dynamic.revision) {

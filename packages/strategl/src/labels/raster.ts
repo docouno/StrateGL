@@ -63,6 +63,7 @@ function hasInk(data: Uint8ClampedArray, stamp: Stamp): boolean {
 }
 
 interface Raster {
+  isContextLost(): boolean;
   measure(text: string, em: number, phase: 'bounds' | 'shape'): DynamicMetrics | undefined;
   glyph(text: string, em: number): { data: Uint8ClampedArray; stamp: Stamp } | undefined;
   run(line: DynamicMetrics, lightInk: boolean): Uint8ClampedArray | undefined;
@@ -82,9 +83,6 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
   bdi.dir = 'auto';
   const pens: number[] = [];
 
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'alphabetic';
-
   function direction(text: string) {
     bdi.textContent = text;
     try {
@@ -95,6 +93,9 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
   }
 
   function setup(em: number, dir: 'ltr' | 'rtl', lightInk: boolean) {
+    // A restored 2D context has reset all of its drawing state.
+    ctx!.textAlign = 'left';
+    ctx!.textBaseline = 'alphabetic';
     ctx!.font = em + 'px ' + family;
     ctx!.direction = dir;
     ctx!.fillStyle = lightInk ? '#f3f3f3' : '#181818';
@@ -169,6 +170,7 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
   }
 
   return {
+    isContextLost: () => ctx.isContextLost(),
     measure(text: string, em: number, phase: 'bounds' | 'shape'): DynamicMetrics | undefined {
       const simple = SIMPLE.test(text);
       const dir = simple ? 'ltr' : direction(text);

@@ -69,6 +69,13 @@ export class DynamicText {
     this.raster = this.fonts = this.distance = this.staging = this.runs = this.sdf = undefined;
   }
 
+  // A lost context may return transparent pixels instead of throwing.
+  // Never publish them as a permanent rejection for this font revision.
+  private validRaster(): boolean {
+    this.unavailable = !this.raster || this.raster.isContextLost();
+    return !this.unavailable && !this.cancelled;
+  }
+
   /** Undefined means undrawable at this revision. Null allows a later retry. */
   measure(text: string, em: number, phase: 'bounds' | 'shape'): DynamicMetrics | undefined | null {
     if (this.cancelled) {
@@ -102,7 +109,8 @@ export class DynamicText {
         }
         this.raster = raster;
       }
-      return this.raster.measure(text, em * 2, phase);
+      const result = this.raster.measure(text, em * 2, phase);
+      return this.validRaster() ? result : null;
     } catch {
       // Retry an unavailable surface once on the next requested frame.
       this.unavailable = !this.raster;
@@ -122,7 +130,7 @@ export class DynamicText {
       const key = variant + (this.lightInk ? 2 : 0);
       const cached = this.runs?.get(line.text, key);
       let entry = cached?.revision === this.revision ? cached : undefined;
-      if (!entry && this.runs && !this.runs.fitsRun(line.stamp)) {
+      if (!entry && (this.unavailable || (this.runs && !this.runs.fitsRun(line.stamp)))) {
         return false;
       }
       if (!out) {
@@ -134,10 +142,10 @@ export class DynamicText {
         let data;
         try {
           data = this.raster!.run(line, this.lightInk);
+          if (!this.validRaster()) {
+            return false;
+          }
         } catch {
-          return false;
-        }
-        if (this.cancelled) {
           return false;
         }
         if (!data) {
@@ -186,6 +194,9 @@ export class DynamicText {
           missing[count++] = c;
         }
       }
+      if (count && this.unavailable) {
+        return false;
+      }
       if (!out) {
         return true;
       }
@@ -194,10 +205,10 @@ export class DynamicText {
         let glyph;
         try {
           glyph = this.raster!.glyph(String.fromCharCode(missing[i]!), em);
+          if (!this.validRaster()) {
+            return false;
+          }
         } catch {
-          return false;
-        }
-        if (this.cancelled) {
           return false;
         }
         if (!glyph) {

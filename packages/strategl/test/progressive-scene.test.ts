@@ -506,6 +506,7 @@ function labelSurface(disposeAt?: string) {
       }
       return {
         clearRect,
+        isContextLost: () => false,
         measureText() {
           if (disposeAt === 'measureText') {
             engine.dispose();

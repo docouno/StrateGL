@@ -112,6 +112,7 @@ export function prepareLabels(
   let shownCount = shown.length;
   let pending: Placement[] = [];
   let count = 0;
+  let attempt = 0;
   const box = { left: 0, top: 0, right: 0, bottom: 0 };
   const axes = { ux: 0, uy: 0, vx: 0, vy: 0 };
   const viewport = { width: 0, height: 0, iso: false, scale: 0 };
@@ -278,12 +279,22 @@ export function prepareLabels(
     count++;
   }
 
+  // Owners of a name share the result of a failed read for this preparation.
+  // Capacity can only shrink while accepted entries are pinned.
+  function defer(owner: Owner, previous: Position | undefined): void {
+    owner.dynamic!.deferredAt = attempt;
+    if (previous) {
+      remember(owner, previous);
+    }
+  }
+
   return {
     ...binding,
     prepare(renderer, frame, previews, chunks, detail, view, budget, dynamic, canSubmit) {
       batches.msdf = false;
       batches.sdf = batches.runs = undefined;
       batches.lightInk = lightLabelInk(frame.palette?.field ?? frame.background);
+      attempt++;
       dynamic?.begin(batches.lightInk);
       count = batches.groundCount = batches.screenCount = 0;
       // An adaptive view has only screen labels (pointer, plaque and ink).
@@ -318,6 +329,10 @@ export function prepareLabels(
           if (!entry) {
             metrics = owner.metrics ??= measureLabel(owner.label.text);
           } else if (dynamic) {
+            if (entry.deferredAt === attempt) {
+              defer(owner, owner.shown);
+              continue;
+            }
             const revision = dynamic.revision;
             if (entry.revision !== revision) {
               // Every candidate, including the pointer, covers the anchor.
@@ -337,9 +352,7 @@ export function prepareLabels(
                 return batches;
               }
               if (value === null) {
-                if (owner.shown) {
-                  remember(owner, owner.shown);
-                }
+                defer(owner, owner.shown);
                 continue;
               }
               entry.value = value;
@@ -373,9 +386,7 @@ export function prepareLabels(
                 return batches;
               }
               if (exact === null) {
-                if (previous) {
-                  remember(owner, previous);
-                }
+                defer(owner, previous);
                 break;
               }
               metrics = entry!.value = exact;
@@ -389,9 +400,7 @@ export function prepareLabels(
               if (dynamic?.cancelled) {
                 return batches;
               }
-              if (previous) {
-                remember(owner, previous);
-              }
+              defer(owner, previous);
               break;
             }
             if (overQuota) {

@@ -183,6 +183,24 @@ test('rechecks collisions on font completion before the rest of the page settles
   expect(changed.uploads).toHaveLength(1);
   expect(changed.uploads).not.toEqual(regular.uploads);
   expect(changed.pixels).not.toBe(regular.pixels);
+
+  // The host can reinstall the same loaded face with narrower coverage.
+  // Family, order and face identity stay unchanged. Only the pixels differ.
+  const limited = await fixture.evaluate(async ({ sample, station }, text) => {
+    const face = Array.from(document.fonts).find((face) => face.family === 'SecondMapFace')!;
+    document.fonts.delete(face);
+    face.unicodeRange = 'U+0042';
+    document.fonts.add(face);
+    await document.fonts.ready;
+    window.runtimeLab.engine.setLabels([{ ...station, text, priority: 3 }]);
+    return sample(text);
+  }, text);
+  expect(limited).toMatchObject({
+    width: regular.width,
+    rows: regular.rows,
+    pixels: regular.pixels,
+    uploads: regular.uploads,
+  });
   await fixture.dispose();
 });
 
