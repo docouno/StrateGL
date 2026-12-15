@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { buildDigest } from './driver.ts';
 import { trackStorage } from './gl-memory.mjs';
-import { trackLabelMemory, checkMemory } from './label-memory.mjs';
+import { trackLabelMemory, checkMemory, checkMsdf } from './label-memory.mjs';
 
 // Each stop has the same 16 plaques and three clear corridors. The first
 // glyph and first run each appear once on the ground and once on screen.
@@ -153,6 +153,7 @@ async function traverse() {
 export function verifyStress({ frames, cpu, disposed, labels }) {
   const transfers = { sdf: 0, runs: 0 };
   const expected = new Map();
+  const masks = new Map(cpu.masks);
   const evictions = { sdf: 0, runs: 0 };
   const slots = { sdf: new Set(), runs: new Set() };
   let reads = 0;
@@ -181,6 +182,13 @@ export function verifyStress({ frames, cpu, disposed, labels }) {
     ) {
       throw new Error('Invalid stress submission in ' + phase + ' ' + JSON.stringify(gl.counts));
     }
+    if (first) {
+      checkMsdf(
+        gl.writes.find((w) => w.kind === 'msdf'),
+        cpu,
+        gl.generation,
+      );
+    }
     reads = current;
     for (const [i, sample] of gl.samples.entries()) {
       const { id, text } = names[i];
@@ -188,6 +196,8 @@ export function verifyStress({ frames, cpu, disposed, labels }) {
         phase !== 'partial' ? text : id === 'node-0-7' ? '京' : id === 'node-0-15' ? 'é999' : text;
       sample.text = key;
       if (
+        !masks.has(key) ||
+        sample.mask !== masks.get(key) ||
         sample.kind !== (key.startsWith('é') ? 'runs' : 'sdf') ||
         (expected.has(key) && expected.get(key) !== sample.hash)
       ) {
@@ -212,6 +222,7 @@ export function verifyStress({ frames, cpu, disposed, labels }) {
         );
         if (
           !sample ||
+          sample.mask !== write.mask ||
           write.replaced.includes(write.hash) ||
           write.bytes !== (kind === 'sdf' ? 4096 : 32768)
         ) {
@@ -235,6 +246,7 @@ export function verifyStress({ frames, cpu, disposed, labels }) {
     evictions.sdf !== 24 ||
     evictions.runs !== 152 ||
     Object.values(disposed.atlas).some(Boolean) ||
+    new Set(masks.values()).size !== expected.size ||
     new Set(expected.values()).size !== expected.size
   ) {
     throw new Error('Did not prove both page limits, unique rasters, replacement and release');
@@ -275,7 +287,7 @@ export async function stress(browser, failures) {
           <main></main>`,
       });
     });
-    await page.addInitScript(trackLabelMemory);
+    await page.addInitScript(trackLabelMemory, true);
     await page.addInitScript(trackStorage, true);
     await page.goto('https://stress.test/');
     const run = await page.evaluate(traverse);

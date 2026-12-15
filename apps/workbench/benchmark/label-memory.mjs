@@ -1,7 +1,7 @@
 // Inject before the page loads, only on the untimed replay. Track logical
 // storage lifetimes independently of GL. Keep identities weak so the probe
 // does not extend the lifetime of revoked names or released pixel buffers.
-export function trackLabelMemory() {
+export function trackLabelMemory(compareMasks = false) {
   const allocations = new WeakMap();
   const pages = {};
   const work = {};
@@ -24,6 +24,9 @@ export function trackLabelMemory() {
   let images = 0;
   let fills = 0;
   let previous = 0;
+  let msdfHash;
+  let text;
+  const masks = new Map();
 
   function record(kind, change, temporary = 0) {
     live += change;
@@ -42,35 +45,78 @@ export function trackLabelMemory() {
     }
     encodedBytes = value.length;
     decodeBytes = raw.length;
+    // Reconstruct the expected RGBA fingerprint directly from the encoded RGB,
+    // before the renderer creates its upload buffer.
+    let hash = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+      hash = Math.imul(hash ^ raw.charCodeAt(i), 16777619);
+      if (i % 3 === 2) {
+        hash = Math.imul(hash ^ 255, 16777619);
+      }
+    }
+    msdfHash = hash >>> 0;
     return raw;
   };
 
+  const pixelStores = [
+    'ArrayBuffer',
+    'SharedArrayBuffer',
+    'DataView',
+    'Uint8ClampedArray',
+    'Uint8Array',
+    'Int8Array',
+  ];
   function allocation(name, value, input) {
-    if (allocations.has(value.buffer)) {
+    const buffer = ArrayBuffer.isView(value) ? value.buffer : value;
+    if (allocations.has(buffer)) {
       return;
     }
-    const { byteLength: bytes, length } = value;
+    const { byteLength: bytes } = buffer;
+    const { length } = value;
     if (name === 'Float32Array' && Array.isArray(input) && length === 193 * 9) {
+      allocations.set(buffer, { kind: 'glyphs', bytes });
       glyphBytes += bytes;
     } else if (name === 'Int16Array' && length === 193 * 193) {
+      allocations.set(buffer, { kind: 'pairs', bytes });
       pairBytes += bytes;
     } else if (name === 'Int32Array' && Array.isArray(input) && length === 1916 * 2) {
+      allocations.set(buffer, { kind: 'sparse', bytes });
       sparseBytes += bytes;
     } else if (name === 'Uint8Array' && decodeBytes && bytes === (decodeBytes / 3) * 4) {
-      allocations.set(value.buffer, { kind: 'msdf', bytes });
+      allocations.set(buffer, { kind: 'msdf', bytes });
       record('msdf', bytes, decodeBytes);
       decodeBytes = 0;
     } else if (canvas && sizes[name]?.[length]) {
       const kind = sizes[name][length];
-      allocations.set(value.buffer, { kind, bytes });
+      allocations.set(buffer, { kind, bytes });
       work[kind] = (work[kind] ?? 0) + bytes;
       // A lazy allocation can happen while consuming the first ImageData.
       record(kind, bytes, previous);
-    } else if (canvas && name === 'Uint8Array' && typeof input === 'number' && bytes >= 4096) {
+    } else if (
+      (canvas || encodedBytes) &&
+      (bytes >= 1024 ** 2 || (bytes >= 4096 && pixelStores.includes(name)))
+    ) {
+      // An unknown page or tile-sized copy invalidates the run even when its
+      // exact lifetime is unknown. Charge its backing store once immediately.
+      allocations.set(buffer, { kind: 'unattributed', bytes });
       work.unattributed = (work.unattributed ?? 0) + bytes;
+      record('unattributed', bytes, previous);
     }
   }
-  for (const name of [...Object.keys(sizes), 'Int16Array']) {
+  const constructors = new Set([
+    ...pixelStores,
+    ...Object.keys(sizes),
+    'Int16Array',
+    'Uint16Array',
+    'Uint32Array',
+    'Float16Array',
+    'BigInt64Array',
+    'BigUint64Array',
+  ]);
+  for (const name of constructors) {
+    if (!window[name]) {
+      continue;
+    }
     window[name] = new Proxy(window[name], {
       construct(target, args, receiver) {
         const value = Reflect.construct(target, args, receiver);
@@ -78,6 +124,18 @@ export function trackLabelMemory() {
         return value;
       },
     });
+  }
+
+  // Native slice can copy a whole page without calling the global constructor.
+  for (const prototype of [Object.getPrototypeOf(Uint8Array.prototype), ArrayBuffer.prototype]) {
+    const slice = prototype.slice;
+    prototype.slice = function (...args) {
+      const result = slice.apply(this, args);
+      if (allocations.has(this.buffer ?? this)) {
+        allocation(result.constructor.name, result);
+      }
+      return result;
+    };
   }
 
   const original = HTMLCanvasElement.prototype.getContext;
@@ -111,11 +169,24 @@ export function trackLabelMemory() {
       const read = context.getImageData.bind(context);
       context.fillText = (...params) => {
         fills++;
+        if (compareMasks) {
+          text = params[0];
+        }
         return draw(...params);
       };
       context.getImageData = (...params) => {
         const image = read(...params);
         const bytes = image.data.buffer.byteLength;
+        allocations.set(image.data.buffer, { kind: 'image', bytes });
+        // In the stress run each raster is a single draw. Capture its shape
+        // before any distance transform, packing, eviction or GPU upload.
+        if (compareMasks && fills === 1) {
+          let mask = 2166136261;
+          for (let i = 3; i < image.data.length; i += 4) {
+            mask = Math.imul(mask ^ (image.data[i] >> 7), 16777619);
+          }
+          masks.set(text, mask >>> 0);
+        }
         // A composed CJK line is compared against the still-live browser
         // rendering. Other reads consume the image before starting another.
         record('image', 0, bytes + (fills > 1 ? previous : 0));
@@ -147,6 +218,8 @@ export function trackLabelMemory() {
         canvasBytes,
         work,
         encodedBytes,
+        msdfHash,
+        masks: [...masks],
         glyphBytes,
         pairBytes,
         sparseBytes,
@@ -155,6 +228,19 @@ export function trackLabelMemory() {
       };
     },
   };
+}
+
+export function checkMsdf(write, cpu, generation) {
+  if (
+    write.generation !== generation ||
+    !write.bytes ||
+    write.bytes !== write.allocated ||
+    write.bytes !== cpu.mirrors.msdf ||
+    !Number.isInteger(write.hash) ||
+    write.hash !== cpu.msdfHash
+  ) {
+    throw new Error('Missing or incorrect MSDF transfer in generation ' + generation);
+  }
 }
 
 export function checkMemory(cpu, gl, dynamic) {

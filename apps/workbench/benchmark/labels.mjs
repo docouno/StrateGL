@@ -5,7 +5,7 @@ import { chromium } from '@playwright/test';
 import { buildDigest } from './driver.ts';
 import { serveBuild } from './serve-build.mjs';
 import { trackStorage } from './gl-memory.mjs';
-import { trackLabelMemory, checkMemory } from './label-memory.mjs';
+import { trackLabelMemory, checkMemory, checkMsdf } from './label-memory.mjs';
 import { stress, verifyStress } from './label-stress.mjs';
 
 function observe() {
@@ -227,6 +227,40 @@ function uploads(frames) {
   return totals;
 }
 
+// The camera trace is deterministic, but the same input can land on a
+// different side of a transition under instrumentation. Compare only like
+// views, retaining command order because placement has hysteresis.
+function compareSubmissions(measured, replay) {
+  const compared = {};
+  for (const phase of ['off', 'offAgain', 'on', 'onAgain']) {
+    let count = 0;
+    for (let i = 0; i < measured.inputs.length; i++) {
+      const { stats: a } = measured[phase].frames[i];
+      const { stats: b, gl } = replay[phase].frames[i];
+      const mix = a.detailTransition;
+      if (
+        mix?.active !== b.detailTransition?.active ||
+        a.detail !== b.detail ||
+        a.visibleInstances !== b.visibleInstances
+      ) {
+        continue;
+      }
+      if (
+        a.submittedInstances !== gl.instances ||
+        (mix && mix.submittedA !== b.detailTransition.submittedA)
+      ) {
+        throw new Error('Timed submission differs from replay in ' + phase + ' at command ' + i);
+      }
+      count++;
+    }
+    if (!count) {
+      throw new Error('No matching submissions in ' + phase);
+    }
+    compared[phase] = count;
+  }
+  return compared;
+}
+
 function check(run, baseline, replay, multilingual) {
   const { scene, inputs, cold, offWarm, off, first, onWarm, on, onAgain, hide, offAgain, show } =
     run;
@@ -332,6 +366,9 @@ function check(run, baseline, replay, multilingual) {
       }
       for (const { gl } of frames) {
         for (const write of gl.writes) {
+          if (write.kind === 'msdf') {
+            checkMsdf(write, run.cpu, 0);
+          }
           if (write.hash === undefined) {
             continue;
           }
@@ -442,6 +479,7 @@ try {
         item.summary = { off, on, delta };
         const replay = (item.replay = await trial(scene, mode, true, multilingual));
         item.uploads = check(replay, measured.off, true, multilingual);
+        item.compared = compareSubmissions(measured, replay);
         item.font = checkMemory(replay.cpu, replay.show.frames.at(-1).gl, multilingual);
         console.log(scene, mode, item.names, item.summary, item.font, item.uploads.on);
       }

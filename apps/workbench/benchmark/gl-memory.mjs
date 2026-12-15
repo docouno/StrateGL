@@ -162,9 +162,18 @@ export function trackStorage(inspectLabels = false) {
     const kind = format === api.SRGB8_ALPHA8 || format === api.RG8 ? 'material' : undefined;
     const texture = { id: ++nextId, kind, format, width, height, allocated, slots: new Map() };
     textures.set(bound.get(textureUnit), texture);
-    writes.push({ texture, width, height, allocated, bytes: data ? allocated : 0 });
+    const write = { texture, width, height, allocated, bytes: data ? allocated : 0 };
+    writes.push(write);
     if (format === api.RGBA8 && data) {
       window.labelMemory.page('msdf', data);
+      if (channels !== api.RGBA || type !== api.UNSIGNED_BYTE || data.byteLength !== allocated) {
+        throw new Error('Unexpected MSDF upload layout');
+      }
+      let hash = 2166136261;
+      for (const byte of data) {
+        hash = Math.imul(hash ^ byte, 16777619);
+      }
+      write.hash = hash >>> 0;
     }
   });
   observe('framebufferTexture2D', (target, point, unit, value) => {
@@ -207,6 +216,7 @@ export function trackStorage(inspectLabels = false) {
     }
     window.labelMemory.page(stride === 1 ? 'sdf' : 'runs', data);
     let hash = 2166136261;
+    let mask = 2166136261;
     let nonzero = false;
     for (let row = 0; row < height; row++) {
       const start = offset + row * pitch * stride;
@@ -216,12 +226,17 @@ export function trackStorage(inspectLabels = false) {
           nonzero = true;
         }
         hash = Math.imul(hash ^ byte, 16777619);
+        // R8 has its contour at 0.5. In RGBA the last channel is coverage.
+        if ((i + 1) % stride === 0) {
+          mask = Math.imul(mask ^ (byte >> 7), 16777619);
+        }
       }
     }
     if (!nonzero) {
       throw new Error('Empty atlas upload');
     }
     write.hash = hash >>> 0;
+    write.mask = mask >>> 0;
     write.replaced = [];
     for (const [slot, old] of texture.slots) {
       if (old.y === y && old.x < x + width && old.x + old.width > x) {
@@ -293,7 +308,7 @@ export function trackStorage(inspectLabels = false) {
             throw new Error('Sample outside uploaded slot for ' + kind);
           }
           slot.sampled = true;
-          samples.push({ kind, x: slot.x, y: slot.y, hash: slot.hash });
+          samples.push({ kind, x: slot.x, y: slot.y, hash: slot.hash, mask: slot.mask });
         }
       }
     }
@@ -305,7 +320,7 @@ export function trackStorage(inspectLabels = false) {
         delete write.buffer;
       } else {
         const { kind, id, format } = write.texture;
-        if (!kind || (write.hash !== undefined && !write.sampled)) {
+        if (!kind || (write.mask !== undefined && !write.sampled)) {
           throw new Error('Unattributed or unused texture transfer');
         }
         Object.assign(write, { kind, id, format, generation });
