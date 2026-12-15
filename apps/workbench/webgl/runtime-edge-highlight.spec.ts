@@ -74,6 +74,69 @@ async function openEdges(page: Page, viewMode: ViewMode = 'plan', adaptive = tru
   return fixture;
 }
 
+for (const adaptive of [false, true]) {
+  test(
+    'prioritizes nested clears over pending names with adaptive=' + adaptive,
+    async ({ page }) => {
+      const fixture = await openEdges(page, 'plan', adaptive);
+      const runs = await fixture.evaluate(({ scene }, adaptive) => {
+        const { engine, step, trace, resetTrace } = window.runtimeLab;
+        const label = { kind: 'node', id: 'a', text: 'Sky', priority: 1 } as const;
+        function run(action: 'scene' | 'labels', named: boolean) {
+          engine.setLabels(named ? [label] : []);
+          engine.setEdgeHighlight('objects');
+          const before = step();
+          resetTrace();
+          let error = '';
+          try {
+            engine.setLabels([
+              {
+                ...label,
+                get text() {
+                  if (action === 'scene') {
+                    engine.setScene(scene, {
+                      routing: true,
+                      ...(adaptive && { lod: { maxInstances: 100 } }),
+                    });
+                  } else {
+                    engine.setLabels([]);
+                  }
+                  return 'STALE';
+                },
+              },
+            ]);
+          } catch (reason) {
+            error = (reason as Error).message;
+          }
+          const after = step();
+          return {
+            error,
+            rows: trace.labelDraws.reduce((sum, batch) => sum + batch.instances, 0),
+            edge: engine.highlightedEdgeId,
+            frames: after.frameId - before.frameId,
+            idle: after.idle,
+          };
+        }
+        return [run('scene', false), run('scene', true), run('labels', false), run('labels', true)];
+      }, adaptive);
+      const cleared = {
+        error: 'Scene changed during preparation',
+        rows: 0,
+        edge: null,
+        frames: 1,
+        idle: true,
+      };
+      expect(runs).toEqual([
+        cleared,
+        cleared,
+        { ...cleared, edge: 'objects', frames: 0 },
+        { ...cleared, edge: 'objects' },
+      ]);
+      await fixture.dispose();
+    },
+  );
+}
+
 test('clears routing across progressive installation and restores it only on opt-in', async ({
   page,
 }) => {
@@ -281,6 +344,70 @@ for (const mode of ['plan', 'isometric'] as const) {
       expect(after.submittedInstances).toBe(after.actual);
       expect(after.idle).toBe(true);
     }
+  });
+
+  test('reserves the active route before labels in ' + mode, async ({ page }) => {
+    const fixture = await openEdges(page, mode);
+    const result = await fixture.evaluate(({ scene, pose, sample }) => {
+      const { engine, resetTrace, trace, api } = window.runtimeLab;
+      const labels = [
+        { kind: 'node', id: 'a', text: 'Bay', priority: 2 },
+        { kind: 'container', id: 'C', text: 'Port', priority: 1 },
+      ] as const;
+      function frame(ms = 0) {
+        resetTrace();
+        const { detailTransition, edgeHighlight, actual, submittedInstances, center } = sample(ms);
+        return {
+          rows: trace.labelDraws.reduce((sum, batch) => sum + batch.instances, 0),
+          edge: edgeHighlight?.status,
+          active: detailTransition?.active,
+          actual,
+          submittedInstances,
+          center,
+        };
+      }
+      engine.setEdgeHighlight('objects');
+      const route = frame();
+      engine.setLabels(labels);
+      const both = frame();
+      const tight = { routing: true, labels, lod: { maxInstances: route.actual + 4 } };
+      engine.setScene(scene, tight);
+      const cleared = engine.highlightedEdgeId;
+      engine.setEdgeHighlight('objects');
+      const reserved = frame();
+      engine.setEdgeHighlight(null);
+      const recovered = frame();
+      engine.setScene(scene, { routing: true, labels, lod: { maxInstances: 100 } });
+      engine.setEdgeHighlight('objects');
+      pose(2.2);
+      const summary = frame();
+      engine.setReducedMotion(false);
+      pose(4);
+      frame();
+      const half = frame(90);
+      const open = frame(45);
+      frame(45);
+      engine.setWorldPack(api.Prisms);
+      const changed = frame();
+      engine.setScene(scene, { routing: true, labels, lod: { maxInstances: 100 } });
+      const reset = engine.highlightedEdgeId;
+      return { route, both, cleared, reserved, recovered, summary, half, open, changed, reset };
+    });
+    const { route, both, reserved, recovered, summary, half, open, changed } = result;
+    expect(result.cleared).toBeNull();
+    expect(result.reset).toBeNull();
+    expect(route).toMatchObject({ rows: 0, edge: 'shown', center: accent });
+    expect(both).toMatchObject({ rows: 5, edge: 'shown', actual: route.actual + 5 });
+    expect(reserved).toMatchObject({ rows: 0, edge: 'shown', actual: route.actual });
+    expect(recovered).toMatchObject({ rows: 5, actual: route.actual - 9 + 5 });
+    expect(summary).toMatchObject({ rows: 6, edge: 'hidden' });
+    expect(half).toMatchObject({ rows: 6, edge: 'hidden', active: 'a' });
+    expect(open).toMatchObject({ rows: 5, edge: 'shown', active: 'b' });
+    expect(changed).toMatchObject({ rows: 5, edge: 'shown' });
+    for (const frame of [route, both, reserved, recovered, summary, half, open, changed]) {
+      expect(frame.submittedInstances).toBe(frame.actual);
+    }
+    await fixture.dispose();
   });
 
   test('admits one route on the active side of a reversible blend in ' + mode, async ({ page }) => {

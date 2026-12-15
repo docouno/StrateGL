@@ -14,6 +14,7 @@ import {
   type GraphSource,
   type GraphState,
   type InteractionController,
+  type MapLabel,
   type PyramidSceneOptions,
   type ViewportNavigationHandle,
 } from 'strategl';
@@ -57,7 +58,10 @@ const engine = mount(document.createElement('div'), {
   routing: true,
   onFrame: (frame: number) => void frame,
 });
-engine.setScene(scene, { lod: { maxInstances: 64_000 }, routing: true });
+const labels: readonly MapLabel[] = [{ kind: 'node', id: 'n', text: 'Gate', priority: 1 }];
+engine.setScene(scene, { lod: { maxInstances: 64_000 }, labels });
+engine.setLabels(labels);
+engine.setScene(scene, { lod: { maxInstances: 64_000 }, labels, routing: true });
 engine.setEdgeHighlight('edge');
 engine.setEdgeHighlight(null);
 const highlightedEdgeId: string | null = engine.highlightedEdgeId;
@@ -166,6 +170,13 @@ const map = { source, limits: { maxBytes: 2_097_152, maxRecords: 32_768 } };
 const lod = { maxInstances: 32_000 };
 const layoutWorldPack: WorldPack = Prisms;
 const pyramidOptions: PyramidSceneOptions = { lod, worldPack: layoutWorldPack };
+const named = { lod, labels };
+// @ts-expect-error Graph sources do not accept snapshot labels, even through a variable.
+live.setGraph(graph, named);
+// @ts-expect-error Only a placed snapshot accepts map labels.
+mount(host, { scene: map, ...named });
+// @ts-expect-error The graph mount has no snapshot owners.
+mount(host, { graph, ...named });
 const explorer = mount(document.createElement('div'), {
   scene: map,
   lod,
@@ -178,6 +189,8 @@ const explorer = mount(document.createElement('div'), {
 explorer.setScene(null);
 explorer.setWorldPack(layoutWorldPack);
 explorer.setScene(map, pyramidOptions);
+// @ts-expect-error Precomputed maps do not accept names for local owners.
+explorer.setScene(map, named);
 // @ts-expect-error Replacing with a pyramid map requires an explicit lod budget.
 explorer.setScene(map);
 const target = explorer.interaction.getTarget('peak');

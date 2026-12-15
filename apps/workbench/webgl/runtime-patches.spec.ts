@@ -45,7 +45,7 @@ test('patches an interior instance with the same bounded range writes at 100 and
         writes: lab.trace.writes.slice(),
         created: lab.trace.createdBuffers,
         deleted: lab.trace.deletedBuffers,
-        atlas: lab.trace.atlasUploads,
+        atlas: lab.trace.materialUploads,
       };
     }, baseline);
     expect(recolored.target).not.toEqual(baseline.target);
@@ -185,7 +185,7 @@ test('reuses resident resources across a stage, zero-height and palette switch',
     return {
       pixel: lab.pixel(x, y),
       writes: lab.trace.writes.length,
-      atlas: lab.trace.atlasUploads,
+      atlas: lab.trace.materialUploads,
       stats: lab.engine.getStats(),
     };
   }, points.top);

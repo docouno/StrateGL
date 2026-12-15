@@ -155,6 +155,38 @@ it('pauses inside a single wide region during both overview build and validation
   expect(reads).toBe(cells.length);
 });
 
+it('captures one fragment and landmark kind for promoted hits and interaction targets', () => {
+  const {
+    scene: { snapshot, world },
+    camera,
+    at,
+    level,
+  } = setup();
+  const tower = snapshot.landmarks[0]!;
+  const ports = tower.ports;
+  let reads = 0;
+  Object.defineProperty(tower, 'ports', {
+    get() {
+      if (++reads > 1) {
+        Object.assign(tower, { kind: 'temporary' });
+      }
+      return ports;
+    },
+  });
+  const scene = prepareScene(snapshot, world, 'captured', { lod: { maxInstances: 1000 } });
+  const index = buildTargetIndex(scene.snapshot, scene.targets);
+  const view = createRegionView(index, scene.overview!).prepare(camera, selection(level));
+  const { xCss, yCss } = at(16, 3.25);
+  expect(pickScene(scene, camera, xCss, yCss, 'full', undefined, view)).toMatchObject({
+    kind: 'landmark',
+    id: 'tower',
+    containerId: 'child',
+    fragmentId: 'p:child',
+    landmarkKind: 'marker',
+  });
+  expect(reads).toBe(1);
+});
+
 it('filters hidden leaves and fragments before choosing the winner on shared pages and edges', () => {
   const { scene, level, a, child, camera, at, hit } = setup();
   const region = { kind: 'container', id: 'A', fragmentId: 'p:A', fragmentIndex: 1 };

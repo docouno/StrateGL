@@ -663,6 +663,7 @@ export function createLodFrame(
   let activeCost = 0;
   let otherCost = 0;
   let rowsB = 0;
+  let remaining = 0;
   let edgeStatus: EdgeHighlight['status'] | undefined;
 
   // A retained cut can now be too expensive, even at the same camera.
@@ -724,6 +725,9 @@ export function createLodFrame(
     },
     get blend(): DetailBlend | undefined {
       return step?.weightB ? blend : undefined;
+    },
+    get remaining(): number {
+      return remaining;
     },
     get edgeStatus(): EdgeHighlight['status'] | undefined {
       return edgeStatus;
@@ -894,6 +898,7 @@ export function createLodFrame(
             count += cost;
           }
         }
+        remaining = budget - count;
         // Reserve the route ahead of hover and debug, then draw it over their strokes.
         if (edge && edgeStatus === 'shown') {
           edge.append(lines);

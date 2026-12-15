@@ -1,7 +1,14 @@
+import type { prepareLabels } from '../labels/placement.js';
 import type { RouteIndex } from '../layout/route-index.js';
 import { drain } from '../layout/steps.js';
 import type { SceneOptions } from './engine.js';
-import { assertBuffersAttached, check, isBufferAttached, hasPlainObject } from '../guards.js';
+import {
+  assertBuffersAttached,
+  snapshotField,
+  check,
+  isBufferAttached,
+  hasPlainObject,
+} from '../guards.js';
 import type { PressGeometry } from '../interaction/pick.js';
 import { checkAttribute, readAttribute } from '../layout/attributes.js';
 import { createSnapshotEditor, type AttributePatch } from '../layout/handle.js';
@@ -14,6 +21,7 @@ import {
   readChunkRevision,
   validateSceneSnapshot,
   type CapturedSnapshot,
+  type SourceTables,
   type ValidatedTargetData,
 } from '../layout/validate-snapshot.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
@@ -154,6 +162,7 @@ interface ExplicitGeometry {
   readonly snapshot: CapturedSnapshot;
   readonly source: SceneSnapshot;
   readonly sourceChunks: readonly Chunk[];
+  readonly sourceTables: SourceTables;
   readonly targets: ValidatedTargetData;
   readonly routing: RouteIndex | undefined;
   readonly index: SpatialIndex;
@@ -162,6 +171,8 @@ interface ExplicitGeometry {
 }
 
 export interface ExplicitSceneBinding extends Resources, ExplicitGeometry {
+  objectById(id: string): ObjectEntry | undefined;
+  labels: ReturnType<typeof prepareLabels>;
   readonly kind: 'explicit';
   readonly storage: 'snapshot';
   readonly world: CompiledWorldPack;
@@ -434,7 +445,7 @@ export function validateContainerAccents(
   check(!missing.size, 'Invalid container accent');
 }
 
-function verifySnapshotBuffers(
+export function verifySnapshotBuffers(
   validated: ValidatedTargetData,
   message = 'Invalid or detached snapshot chunk',
 ): void {
@@ -444,16 +455,57 @@ function verifySnapshotBuffers(
   assertBuffersAttached(validated.chunkLandmarkBuffers, message);
 }
 
-// Recipe getters and graph teardown can edit a candidate before publication.
-export function assertSnapshotUnchanged(binding: ExplicitSceneBinding): void {
-  const { snapshot, sourceChunks, targets } = binding;
-  for (let i = 0; i < sourceChunks.length; i++) {
+// Only attributes remain live. A getter or a teardown callback can edit a
+// candidate before publication, so compare data properties without invoking it.
+export function assertTargetId(binding: ExplicitSceneBinding, slot: number, id: string): void {
+  const { snapshot, sourceTables: tables, targets } = binding;
+  const error = 'Scene changed during preparation';
+  const rank = slot - targets.containerCount;
+  if (rank < 0) {
+    const index = targets.primaryFragments[slot]!;
+    const fragment = snapshotField(tables.fragments, index);
     check(
-      readChunkRevision(sourceChunks[i]!) === snapshot.chunks[i]!.attributeRevision,
-      'Scene changed during preparation',
+      snapshotField(snapshotField(tables.containers, slot), 'id') === id &&
+        snapshotField(fragment, 'logicalContainerId') === id &&
+        snapshotField(fragment, 'fragmentId') === snapshot.fragments[index]!.fragmentId,
+      error,
+    );
+    return;
+  }
+  const node = rank < targets.nodeCount;
+  const kind = node ? 'nodes' : 'landmarks';
+  const index = node ? rank : rank - targets.nodeCount;
+  const row = snapshotField(tables[kind], index);
+  check(row === snapshot[kind][index]!.source && snapshotField(row, 'id') === id, error);
+}
+
+export function assertSnapshotUnchanged(binding: ExplicitSceneBinding): void {
+  const { source, snapshot, sourceChunks, sourceTables: tables, targets } = binding;
+  const error = 'Scene changed during preparation';
+  for (const key of Object.keys(tables) as (keyof SourceTables)[]) {
+    const field = Object.getOwnPropertyDescriptor(source, key);
+    check(
+      field !== undefined &&
+        (!Object.hasOwn(field, 'value') || field.value === tables[key]) &&
+        tables[key].length === snapshot[key].length,
+      error,
     );
   }
-  verifySnapshotBuffers(targets, 'Scene changed during preparation');
+  check(snapshotField(source, 'geometryRevision') === snapshot.geometryRevision, error);
+  for (let i = 0; i < sourceChunks.length; i++) {
+    const chunk = sourceChunks[i]!;
+    check(
+      snapshotField(tables.chunks, i) === chunk &&
+        snapshotField(chunk, 'geometryRevision') === snapshot.geometryRevision &&
+        readChunkRevision(chunk) === snapshot.chunks[i]!.attributeRevision,
+      error,
+    );
+  }
+  for (let i = 0; i < tables.corridorIds.length; i++) {
+    check(snapshotField(tables.corridorIds, i) === snapshot.corridorIds[i], error);
+  }
+  targets.slots.forEach((slot, id) => assertTargetId(binding, slot, id));
+  verifySnapshotBuffers(targets, error);
 }
 
 interface ResolvedSceneOptions {
@@ -484,7 +536,9 @@ export function prepareScene(
   namespace: string,
   options: SceneOptions = {},
 ): ExplicitSceneBinding {
-  return prepareExplicit(snapshot, world, namespace, readSceneOptions(options));
+  const binding = prepareExplicit(snapshot, world, namespace, readSceneOptions(options));
+  assertSnapshotUnchanged(binding);
+  return binding;
 }
 
 export function prepareExplicit(
@@ -507,7 +561,7 @@ export function prepareExplicit(
   const snapshot = validated.captured!;
   const bounds = sceneBounds(validated.chunkBounds, validated.chunkCount);
   validateContainerAccents(accents, snapshot.containers, targets);
-  const binding = preparePages(
+  return preparePages(
     {
       source,
       snapshot,
@@ -517,18 +571,27 @@ export function prepareExplicit(
       accents,
       index: drain(buildSpatialIndexFromStructure(validated)),
       sourceChunks: validated.sourceChunks!,
+      sourceTables: validated.sourceTables!,
     },
     world,
     namespace,
     budget,
   );
-  assertSnapshotUnchanged(binding);
-  return binding;
 }
 
 // A pack change replaces recipes and pages without reopening host geometry.
 export function preparePages(
-  { source, snapshot, targets, routing, bounds, accents, index, sourceChunks }: ExplicitGeometry,
+  {
+    source,
+    snapshot,
+    targets,
+    routing,
+    bounds,
+    accents,
+    index,
+    sourceChunks,
+    sourceTables,
+  }: ExplicitGeometry,
   world: CompiledWorldPack,
   namespace: string,
   budget: number | undefined,
@@ -544,7 +607,15 @@ export function preparePages(
     chunkLandmarkBuffers,
   } = targets;
   const handle = createSnapshotEditor(source, { targets, sourceChunks, captured: snapshot });
-  const objectsById = new Map<string, ObjectEntry>();
+  // The target catalog already owns the ID-to-rank mapping. Index draw
+  // entries by the same rank used for picking and attribute edits.
+  const objects = new Array<ObjectEntry>(targets.entityRows.length);
+  function objectById(id: string): ObjectEntry | undefined {
+    const slot = targets.slots.get(id);
+    return slot === undefined || slot < targets.containerCount
+      ? undefined
+      : objects[slot - targets.containerCount];
+  }
   const { resources, register, registrations, templates, atlas } = prepareResources(
     world,
     budget !== undefined,
@@ -613,7 +684,7 @@ export function preparePages(
       chunk.bounds,
       world.atlas.materials[0]!.id,
       prefix,
-      objectsById,
+      objects,
       register,
       model?.regionByRank,
       ordinals && keys?.length ? ordinals.map((i) => keys[i]!) : keys,
@@ -649,7 +720,7 @@ export function preparePages(
   });
   const summary =
     model &&
-    prepareSummaryPages(model, world, snapshot.geometryRevision, namespace, objectsById, register);
+    prepareSummaryPages(model, world, snapshot.geometryRevision, namespace, objects, register);
 
   verifySnapshotBuffers(targets);
   return {
@@ -658,6 +729,9 @@ export function preparePages(
     source,
     snapshot,
     sourceChunks,
+    sourceTables,
+    objectById,
+    labels: undefined,
     targets,
     routing,
     world,
@@ -675,7 +749,7 @@ export function preparePages(
       press?: PressGeometry,
       isCurrent?: () => boolean,
     ) {
-      const target = objectsById.get(id);
+      const target = objectById(id);
       check(target !== undefined, 'Unknown patch target: ' + id);
       checkAttribute(key, value);
       const attributes = entity(target.rank).attributes;
@@ -689,7 +763,9 @@ export function preparePages(
       const reshaped = updates
         .filter(({ update }) => update.geometry !== undefined)
         .map(({ representation }) => representation);
-      const edit = resolved ? summary?.prepareEdit(target, resolved, updates) : undefined;
+      const edit = resolved
+        ? summary?.prepareEdit(id, target.region, resolved, updates)
+        : undefined;
       for (const { page, update } of updates) {
         validateInstancePatches(
           registrations.get(page.id)!.chunk.source,

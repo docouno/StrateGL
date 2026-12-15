@@ -104,6 +104,37 @@ The mount creates one focusable surface, a canvas and a virtual ARIA tree. It re
 
 Pass `lod: { maxInstances: 32_000 }` on mount or in the second argument to `setScene` to enable [adaptive detail](spatial-summaries.md) for a grid layout. Theme, projection and pack changes keep the limit. The limit covers each complete main view across all passes. An [interrupted transition](spatial-summaries.md#interrupting-a-transition) can submit two such views in a frame. Invalid limits and unsupported layouts throw before replacing the displayed scene.
 
+## Map labels
+
+Map labels require a placed `SceneSnapshot`. Progressive graphs and precomputed maps reject the `labels` option. Switching to either source or clearing the scene drops all names. Calling `setLabels` without a placed snapshot throws.
+
+Options and label fields may use getters. For a manually constructed snapshot, follow the [data property rules for IDs and revisions](spatial-snapshots.md#reading-the-snapshot).
+
+Pass a complete `labels` array to `mount` or `setScene`. Omitting it clears the names, even on the same snapshot. Use `setLabels` to replace just the names, keeping the camera, any gesture in progress and the current detail transition.
+
+```ts
+import type { MapLabel } from 'strategl';
+
+const names: MapLabel[] = [
+  { kind: 'node', id: scene.nodes[0]!.id, text: 'Gate A', priority: 2 },
+  { kind: 'container', id: scene.containers[0]!.id, text: 'Harbor', priority: 1 },
+];
+engine.setLabels(names);
+engine.setLabels([]); // Hide all text.
+```
+
+The host supplies the exact text and a finite numeric priority. Each pair of `kind` and `id` must identify a single existing `container`, `corridor`, `landmark` or `node`. Different owners can share text. A corridor can share its ID with a node. The engine copies the input and rejects a sparse list, duplicate owner, invalid reference or malformed entry synchronously, leaving the current set in place. Empty and whitespace-only strings are invalid. Keep leading, internal and trailing spaces where needed. A string containing anything outside printable ASCII (U+0020 through U+007E) is skipped in full. See the [font coverage and cost](map-font.md).
+
+The `corridor` kind addresses an authored path in `snapshot.corridorIds`. A [highlighted edge](#highlight-one-edge) creates temporary overlay sections and has no corridor label ID. With routing enabled, you can label nodes, landmarks and containers. Calling `setLabels` keeps the edge request. In adaptive scenes the active view reserves the route before admitting labels.
+
+A corridor uses the midpoint of its longest straight run. Consecutive segments in the same direction count as one, including across the closing point of a loop. Equal lengths use the lexicographically first ordered pair of world endpoints. Text follows the ground plane if the entire word fits and stays clear of volumes and overlaid strokes. Otherwise a plaque points to the same midpoint. A container points to the center of its primary rectangle and an object to the center of its footprint at the current top height. Plan ignores height. The engine tries a plaque above or below the anchor and hides the entire label when neither fits.
+
+Higher priorities go first. Ties use container, corridor, landmark, node order, then ascending ID in JavaScript code unit order. Titles use 18 CSS px and names use 16. The protected bounds include glyph overhang, spaces, the plaque and the whole pointer. The engine leaves 2 CSS px of clearance and requires 2 more for a new position. It remembers the previous side after a successful frame. Labels stay outside preview windows. Zoom and motion can change placement. Changing DPR alone keeps the same CSS decisions.
+
+To keep the underlying map recognizable even without collisions, placement stops when the next eligible label would take the combined padded rectangles above 6% of the viewport. A newly appearing label needs 2% headroom within that allowance. If a retained position exceeds the allowance, the engine checks the same name once with the entry thresholds before deciding where to stop. This keeps the result stable on redraw. The first fitting label can exceed the area allowance. The [adaptive instance limit](spatial-summaries.md#budget-and-recovery) always applies.
+
+Map labels have no interaction targets. Picking through a plaque, changing names or clearing them preserves the geometry and keyboard order. Provide full accessible names independently through `accessibility.describeTarget`. Pack changes and attribute patches retain names and update their placement against the new geometry.
+
 ## Highlight one edge
 
 Pack a [grid layout](graph-layout.md#route-one-edge) directly with `packScene(layout)` so the snapshot carries its physical leaves, and pass `routing: true` on `mount` or `setScene`. The engine builds its routing index once from the validated snapshot at installation. The same API works with direct rendering and adaptive detail. Progressive graphs and precomputed maps do not expose the complete routing layout. Their installation options reject `routing`, and switching to either source clears the active request.
@@ -157,7 +188,7 @@ In a local snapshot a scalar update looks up one source row and patches its reta
 - `chunkUploads` and `previewChunkUploads` count complete geometry registrations uploaded since the previous successful frame. `attributeUploadBytes` counts actual attribute range writes in the same interval. Initial upload and restore count toward the first successful frame of their context generation.
 - `visibleInstances` counts exact node and landmark envelopes in the main CSS frustum, including one per visible promoted object. Blocks and hidden objects contribute zero. `detail` is `summary`, `coarse`, `full`, `mixed` or `empty` for adaptive scenes. In direct mode it is the ordinary assembly level. `viewMode` gives the projection of the last successful frame.
 - `detailTransition` is `null` for a single view, including the first and last frames of a transition. During a blend it is a frozen snapshot of `{ weightB, active, submittedA, submittedB }`. The weight of view B is strictly between 0 and 1. `active` is `'a'` or `'b'` and identifies the view described by `detail` and `visibleInstances`.
-- `submittedInstances` counts all main-view instanced rows. During a blend it equals `submittedA + submittedB`. Each side stays within `lod.maxInstances`. The active side pays for interactive lines. Preview windows are separate.
+- `submittedInstances` counts all main-view instanced rows. During a blend it equals `submittedA + submittedB`. Each side stays within `lod.maxInstances`. The active side pays for interactive lines and complete labels. Each non-space glyph costs one row. Each screen label adds two rows for its plaque and pointer. Preview windows are separate.
 - Budget diagnostics follow the latest detail decision even while another view is active. `deferredExpansions` counts remaining eligible steps blocked by the budget or its reserve. An expansion that would hide every surface is ineligible. When coverage fails, `requiredInstances` gives the minimum budget for the current pose, including any [expansion reserve](spatial-summaries.md#choosing-detail) needed to show the only visible surface. Otherwise it is `null`. The failed coverage frame clears the main view and reports zero submitted and visible instances. An offscreen root gives an empty frame with `requiredInstances: null`.
 - `dpr` reports the window's device pixel ratio at that frame. GPU size limits can reduce the backing buffer scale on either axis while the camera and input retain the CSS viewport. `gpuRenderer` is available when the browser exposes renderer information.
 - `idle` means the ready engine has no pending or in-progress frame. During `onFrame(frameId)` the successful frame is available, and the engine is still processing that frame. Use `onStateChange(state)` to observe backend transitions, including a failure before the first frame.
@@ -187,6 +218,6 @@ if (specimen) {
 }
 ```
 
-Each window may specify a clip rectangle, theme, monochrome flag, lit state and debug flags. Windows render in array order with the last on top. Clipping preserves the original framing and only the visible area intercepts graph pointer input. Windows share the canvas, WebGL context, atlas and scheduler. Call `setPreviews([])` to close them. Switching the pack clears previews and makes the new catalog available immediately.
+Each window may specify a clip rectangle, theme, monochrome flag, lit state and debug flags. Windows render in array order with the last on top. Clipping preserves the original framing. The intersection of the window, clip and viewport intercepts input in local CSS pixels, including the left and top edges and excluding the right and bottom. Even a positive sliver that rounds to zero backing pixels blocks input and labels. An empty intersection blocks neither. Windows share the canvas, WebGL context, atlas and scheduler. Call `setPreviews([])` to close them. Switching the pack clears previews and makes the new catalog available immediately.
 
 Use `setDebug({ footprint: true, ports: true, origin: true })` for diagnostic marks on highlighted targets and previews. Each preview can override inherited flags. Ordinary Full footprint and port strokes remain available independently of diagnostic marks.

@@ -996,19 +996,19 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
   expect(() => multiCtrl.getTarget('a')).toThrow(RangeError);
   expect(spanReads).toBe(readsAfterInit);
 
-  // 1d. openSnapshot.patchAttribute rejects buffer detach triggered by geometryRevision getter.
+  // 1d. openSnapshot.patchAttribute rejects buffer detach triggered by an attribute getter.
   const revDetach = packScene(layout);
   const revChunk = revDetach.chunks[0]!;
-  const origRev = revChunk.geometryRevision;
+  const revAttributes = revDetach.nodes[0]!.attributes;
   let revArmed = false;
-  Object.defineProperty(revChunk, 'geometryRevision', {
+  Object.defineProperty(revDetach.nodes[0]!, 'attributes', {
     get() {
       if (revArmed) {
         revArmed = false;
         const buf = revChunk.origin.buffer;
         structuredClone(buf, { transfer: [buf] });
       }
-      return origRev;
+      return revAttributes;
     },
   });
   const revHandle = openSnapshot(revDetach);
@@ -1230,22 +1230,22 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   };
   expect(() => hitCtrl.applyClickHit(hitObj)).toThrow(RangeError);
 
-  // 4. openSnapshot.patchAttribute catches detached swapped entityIndex triggered inside geometryRevision.
+  // 4. openSnapshot.patchAttribute catches detached swapped entityIndex triggered while reading attributes.
   const swapSnap = packScene(layout);
   const swapChunk = swapSnap.chunks[0]!;
-  const swapOrigRev = swapChunk.geometryRevision;
+  const swapAttributes = swapSnap.nodes[0]!.attributes;
   const swappedIds = new Uint32Array(swapChunk.nodes.entityIndex);
   let swapArmed = false;
   const swapHandle = openSnapshot(swapSnap);
   Object.defineProperty(swapChunk.nodes, 'entityIndex', { value: swappedIds, configurable: true });
-  Object.defineProperty(swapChunk, 'geometryRevision', {
+  Object.defineProperty(swapSnap.nodes[0]!, 'attributes', {
     get() {
       if (swapArmed) {
         swapArmed = false;
         const buf = swappedIds.buffer;
         structuredClone(buf, { transfer: [buf] });
       }
-      return swapOrigRev;
+      return swapAttributes;
     },
   });
   swapArmed = true;
@@ -1857,12 +1857,12 @@ it('does not redirect a patch or overwrite a nested edit during copy-on-write', 
     expect(snapshot.nodes.map((n) => n.attributes.tag)).toEqual([undefined, undefined]);
     expect(chunk.attributeRevision).toBe(0);
   }
-  for (const field of ['geometryRevision', 'attributes']) {
+  for (const field of ['origin', 'attributes']) {
     const snapshot = packScene(layout);
     const chunk = snapshot.chunks[0]!;
     const handle = openSnapshot(snapshot);
     let nested = false;
-    const initial = chunk.geometryRevision;
+    const initial = field === 'origin' ? chunk.origin : chunk.geometryRevision;
     Object.defineProperty(field === 'attributes' ? snapshot.nodes[0]!.attributes : chunk, field, {
       enumerable: true,
       get() {
@@ -2097,6 +2097,18 @@ it('requires a data property for chunk revisions without executing a late getter
       }
       return 0;
     },
+  });
+  Object.defineProperty(snapshot.chunks[0]!, 'geometryRevision', {
+    get() {
+      reads++;
+      return snapshot.geometryRevision;
+    },
+    configurable: true,
+  });
+  expect(() => editor.patchAttribute('n0', 'metric', 1)).toThrow(/data property/);
+  expect(() => openSnapshot(snapshot)).toThrow(/data property/);
+  Object.defineProperty(snapshot.chunks[0]!, 'geometryRevision', {
+    value: snapshot.geometryRevision,
   });
   expect(() => openSnapshot(snapshot)).toThrow(/attributeRevision/);
   for (const lod of [undefined, { maxInstances: 100 }]) {

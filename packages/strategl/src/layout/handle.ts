@@ -8,6 +8,7 @@ import {
   isTypedArray,
   isTypedArrayWithLength,
   readAttachedArrayBuffer,
+  snapshotField,
   typedArrayBuffer,
   typedArrayLength,
 } from '../guards.js';
@@ -92,6 +93,7 @@ function buildSnapshotAddresses(
   forEachDense(snapshot.chunks, 'snapshot chunks', (raw, index) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     const chunk = raw as unknown as Chunk;
+    snapshotField(chunk, 'geometryRevision');
     readChunkRevision(chunk);
     const origin = chunk.origin;
     if (!isTypedArray(origin, 'Float64Array')) {
@@ -118,7 +120,7 @@ function buildSnapshotAddresses(
           throw new RangeError('Cannot open a transferred snapshot');
         }
         const record = readRow(entities, entityIndex, kind);
-        const id = record.id;
+        const id = snapshotField(record, 'id');
         check(
           typeof id === 'string' && id.length > 0 && !addresses.has(id),
           'Invalid snapshot entity ID',
@@ -167,6 +169,7 @@ function addressLookup(
   if (!isPlainObject(snapshot) || snapshot.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
+  snapshotField(snapshot, 'geometryRevision');
   const addresses = buildSnapshotAddresses(snapshot, chunkBuffers);
   const pathBuffers = new Set<ArrayBuffer>();
   collectTableBuffers(snapshot.corridorSpans, 'pathSpan', pathBuffers);
@@ -230,7 +233,7 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, source?: EditSourc
       if (readAttribute(attrs, key) === value) {
         return null;
       }
-      const geometryRevision = chunk.geometryRevision;
+      const geometryRevision = snapshotField(chunk, 'geometryRevision');
       check(revision?.writable === true, 'Snapshot attributeRevision must be writable');
       check(current < Number.MAX_SAFE_INTEGER, 'Snapshot attributeRevision exhausted');
       const openOriginBuf =
@@ -285,6 +288,11 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, source?: EditSourc
         owned.add(nextAttrs);
       }
       Object.defineProperty(chunk, 'attributeRevision', { value: attributeRevision });
+      if (source) {
+        Object.defineProperty(source.captured.chunks[address.chunk]!, 'attributeRevision', {
+          value: attributeRevision,
+        });
+      }
       return {
         patch: {
           chunk: address.chunk,

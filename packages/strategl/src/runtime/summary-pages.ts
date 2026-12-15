@@ -79,7 +79,8 @@ export interface SummaryPages<T extends SummaryTree = SummaryTree> {
 
 export interface EditableSummaryPages extends SummaryPages<SummaryModel> {
   prepareEdit(
-    target: ObjectEntry,
+    id: string,
+    region: number,
     resolved: AssemblyRender,
     updates: InstanceEdit[],
   ): {
@@ -93,7 +94,7 @@ function createPages<T extends SummaryTree>(
   world: CompiledWorldPack,
   geometryRevision: number,
   namespace: string,
-  source: PyramidView | ReadonlyMap<string, ObjectEntry>,
+  source: PyramidView | readonly ObjectEntry[],
   register: (id: string, chunk: RenderChunk) => void,
 ) {
   const { regions } = model;
@@ -127,7 +128,7 @@ function createPages<T extends SummaryTree>(
     const origin = precomputed ? region.peak : region.fragment;
     const data = precomputed
       ? source.recipes[region.peak.rank]!
-      : resolveAssemblyRender(world, source.get(region.peak.id)!.request);
+      : resolveAssemblyRender(world, source[region.peak.rank]!.request);
     const pair = peakPages(prefix + i, origin, region.peak, data);
     const bounds = precomputed ? source.chunks[region.peak.rank]!.bounds : promotionBounds(region);
     for (const page of [pair.plan, pair.isometric]) {
@@ -167,7 +168,7 @@ export function prepareSummaryPages(
   world: CompiledWorldPack,
   geometryRevision: number,
   namespace: string,
-  objects: ReadonlyMap<string, ObjectEntry>,
+  objects: readonly ObjectEntry[],
   register: (id: string, chunk: RenderChunk) => void,
 ): EditableSummaryPages {
   const { regions } = model;
@@ -181,8 +182,7 @@ export function prepareSummaryPages(
   );
   return {
     ...pages,
-    prepareEdit(target, resolved, updates) {
-      const { id } = target;
+    prepareEdit(id, region, resolved, updates) {
       const patch = model.preparePatch(id, resolved.actualHeight);
       const first = updates.length;
       const changes: SummaryPageChange[] = [];
@@ -197,7 +197,7 @@ export function prepareSummaryPages(
         }
         if ((peak.id !== current.id || peak.id === id) && !nextShapes.has(pair)) {
           const data =
-            peak.id === id ? resolved : resolveAssemblyRender(world, objects.get(peak.id)!.request);
+            peak.id === id ? resolved : resolveAssemblyRender(world, objects[peak.rank]!.request);
           const next = peakPages(prefix, pair.origin, peak, data);
           diffPage(updates, pair.isometric, next.isometric, 'coarse');
           diffPage(updates, pair.plan, next.plan, 'plan');
@@ -211,7 +211,7 @@ export function prepareSummaryPages(
         }
       } else {
         // A different stage or tint can preserve the actual height.
-        for (let i = target.region; i >= 0; i = regions[i]!.parent) {
+        for (let i = region; i >= 0; i = regions[i]!.parent) {
           const peak = regions[i]!.peak!;
           if (peak.id !== id) {
             break;

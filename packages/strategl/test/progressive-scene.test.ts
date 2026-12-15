@@ -454,6 +454,9 @@ function graphSurface() {
   vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
     ...base,
     batchSceneChunks: batch,
+    visitPages() {
+      throw new Error('Progressive graphs have no ground labels');
+    },
     error: null,
     gpuRenderer: null,
     chunkUploads: 0,

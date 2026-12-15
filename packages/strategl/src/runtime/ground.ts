@@ -728,20 +728,15 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
   };
 }
 
-/** Conservative screen-space reach outside a chunk's structural bounds. */
-export function strokeMarginCss(
-  style: WorldFieldStyle,
-  camera: CameraView,
-  widthPx: number,
-  heightPx: number,
-): number {
-  const aa = Math.hypot(camera.widthCss / widthPx, camera.heightCss / heightPx);
+// Use a CSS pixel diagonal for coverage. Backing-size rounding must not
+// change which pages compete with labels for the main-view budget.
+export function strokeMarginCss(style: WorldFieldStyle, camera: CameraView): number {
   const halfWidth =
     Math.max(4, style.outline.widthCss, style.contact.widthCss, style.hairline?.widthCss ?? 0) / 2;
   // For orthogonal world paths the projected turn's half-angle tangent is
   // at most 2. Bevel joins and the AA extension fit an axis-aligned margin
   // of 3 radii plus one extra AA pixel, where the radius includes AA.
-  const stroke = 3 * halfWidth + 4 * aa;
+  const stroke = 3 * halfWidth + 4 * Math.SQRT2;
   const projection = camera.mode === 'plan' ? camera.zoom : camera.zoom / Math.SQRT2;
   return stroke + projection * objectDecorRadius(style.contact.radiusWorld);
 }

@@ -1,3 +1,4 @@
+import { FONT_RANGE } from '../labels/font.js';
 import { ISO_HEIGHT } from '../viewport/geometry.js';
 import type { ShaderSource } from './webgl-resources.js';
 
@@ -5,6 +6,7 @@ export type ViewUniform =
   'u_css' | 'u_origin' | 'u_originResidual' | 'u_zoom' | 'u_iso' | 'u_clipScale' | 'u_clipOffset';
 
 export type GroundUniform = ViewUniform | 'u_color';
+export type LabelUniform = 'u_css' | 'u_scale' | 'u_field' | 'u_msdf' | 'u_ground';
 export type VolumeUniform =
   | ViewUniform
   | 'u_mask'
@@ -605,6 +607,89 @@ void main() {
     coverage = min(coverage, edge(d, along));
   }
   outColor = u_color * coverage;
+}
+`,
+  };
+}
+
+export function createLabelShaders(): ShaderSource<LabelUniform> {
+  return {
+    name: 'labels',
+    uniforms: ['u_css', 'u_scale', 'u_field', 'u_msdf', 'u_ground'],
+    vertex:
+      HEADER +
+      `
+layout(location=0) in vec2 a_origin;
+layout(location=1) in vec2 a_x;
+layout(location=2) in vec2 a_y;
+layout(location=3) in vec4 a_uv;
+layout(location=4) in float a_kind;
+uniform vec2 u_css;
+out vec2 v_uv;
+out vec2 v_offset;
+flat out vec2 v_half;
+flat out float v_kind;
+void main() {
+  vec2 corner = vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1);
+  vec2 pixel = a_origin + corner.x * a_x + corner.y * a_y;
+  gl_Position = vec4((2.0 * pixel / u_css - 1.0) * vec2(1.0, -1.0), 0.0, 1.0);
+  v_uv = mix(a_uv.xy, a_uv.zw, corner);
+  v_half = 0.5 * vec2(length(a_x), length(a_y));
+  v_offset = (2.0 * corner - 1.0) * v_half;
+  v_kind = a_kind;
+}
+`,
+    fragment:
+      HEADER +
+      `
+uniform highp sampler2D u_msdf;
+uniform vec2 u_scale;
+uniform vec3 u_field;
+uniform bool u_ground;
+in vec2 v_uv;
+in vec2 v_offset;
+flat in vec2 v_half;
+flat in float v_kind;
+out vec4 outColor;
+void main() {
+  vec3 msd = texture(u_msdf, v_uv).rgb;
+  float sd = max(min(msd.r, msd.g), min(max(msd.r, msd.g), msd.b)) - 0.5;
+  vec2 gradient = vec2(dFdx(sd), dFdy(sd));
+  // Two taps straddling a thin stem can see the same distance. Use the
+  // projected em normal as a lower bound when the local gradient collapses.
+  vec2 normal = vec2(dFdx(v_uv.y), dFdy(v_uv.y)) * float(textureSize(u_msdf, 0).y)
+    / float(${FONT_RANGE});
+  bool dark = dot(u_field, vec3(0.2126, 0.7152, 0.0722)) < 0.18;
+  vec3 ink = dark ? vec3(0.90) : vec3(0.009);
+  vec3 paper = mix(u_field, dark ? vec3(0.008) : vec3(1.0), 0.6);
+  float aa = 1.0 / min(u_scale.x, u_scale.y);
+
+  if (v_kind == 0.0) {
+    float width = clamp(max(length(gradient), 0.75 * length(normal)), 1.0 / 255.0, 1.0);
+    float css = max(length(gradient * u_scale), 0.75 * length(normal * u_scale));
+    // Linear blending optically thins dark ink on light paper. Keep both
+    // the subpixel weight compensation and the CSS halo inside the field.
+    float room = 0.5 - width * 0.5;
+    float weight = dark ? 0.0 : min(0.24 * width, room);
+    sd += weight;
+    float halo = u_ground ? min(1.15 * css, room - weight) : 0.0;
+    float fill = clamp(0.5 + sd / width, 0.0, 1.0);
+    float coverage = clamp(0.5 + (sd + halo) / width, 0.0, 1.0);
+    outColor = vec4(ink * fill + paper * (coverage - fill), coverage);
+  } else if (v_kind == 1.0) {
+    vec2 q = abs(v_offset) - v_half + 5.5;
+    float edge = min(max(q.x, q.y), 0.0) + length(max(q, vec2(0.0))) - 5.0;
+    float alpha = 0.96 * clamp(0.5 - edge / aa, 0.0, 1.0);
+    float rim = clamp(0.5 + (edge + 0.8) / aa, 0.0, 1.0);
+    outColor = vec4(mix(paper, ink, 0.18 * rim) * alpha, alpha);
+  } else {
+    // The local y axis always points from the plaque to the anchor.
+    vec2 p = v_offset - vec2(0.0, v_half.y - v_half.x);
+    float edge = min(length(p) - 2.2, max(abs(p.x) - 0.7, p.y));
+    float fill = clamp(0.5 - edge / aa, 0.0, 1.0);
+    float alpha = clamp(0.5 - (edge - 1.0) / aa, 0.0, 1.0);
+    outColor = vec4(ink * fill + paper * (alpha - fill), alpha);
+  }
 }
 `,
   };

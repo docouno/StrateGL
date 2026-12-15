@@ -6,6 +6,14 @@ The `strategl` entry point exports the domain-level `RenderBackend` contract and
 
 The [mounted engine](spatial-summaries.md) prices each retained page using its active mesh counts and current palette. The submitted total sums the instance argument of every instanced draw across all three passes of the main view. Empty volume slots with zero width and fully transparent lines cost zero. A flat instance with positive width counts. Fullscreen resolves and preview windows are separate. A page crossing the viewport boundary costs all its submitted rows. A single row can reference a mesh with several disconnected supports, so triangles, draw calls, exact visible objects and submitted rows measure different work.
 
+## Mounted text passes
+
+The mounted engine prepares [map labels](engine.md#map-labels) internally. It subtracts the camera in double precision before writing CSS quad origins, two edge vectors, UV bounds and a kind to the instance buffer. Direct scenes draw ground names after all ground lines and before depth-tested volumes. The engine tests the full projected band against the submitted pages, including port rings, highlights and diagnostic strokes. Page envelopes narrow the search. Projected boxes and stroke segments determine contact.
+
+Screen names draw after highlights, before specimen windows and the single color resolve. During a blend the engine draws one set at full opacity over the composite and charges it to the active view. Text disables depth testing and writes no depth. Both passes share the [linear MSDF atlas](map-font.md), with bilinear filtering and no mipmaps. The shader uses the median RGB distance and its screen gradient for coverage, with a contrasting halo on ground text.
+
+The first visible text creates the resources for that context. Each pass retains a dynamic buffer and transfers changed runs of whole instances. Clearing labels sets the active count to zero. The atlas can stay resident until disposal or context loss. After recovery the next text draw uses the current names. Geometry upload counters exclude these transfers. Use the [instrumented replay](label-benchmark.md) for actual byte counts.
+
 ## First frame
 
 This browser module assumes a `<canvas>` and a bundler or import map that resolves `strategl`. It submits an indexed wedge, a ground rectangle, and a dashed route. The camera and backend share one demand-driven frame loop.

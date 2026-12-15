@@ -113,6 +113,7 @@ export const flatPreset: LodPreset = { graph: flat, maxInstances: 32_000 };
 export const lodPresets: Partial<Record<PlacedPreset, LodPreset>> = {
   'spatial-summaries': { graph: summaries, maxInstances: 48_000 },
   'lod-regions': { graph: neighbors, maxInstances: 154 },
+  'labels-regions': { graph: neighbors, maxInstances: 2048 },
   'lod-uneven': { graph: uneven, maxInstances: 48_000 },
   'lod-deep': { graph: deep, maxInstances: 48_000 },
   'lod-flat-100k': flatPreset,

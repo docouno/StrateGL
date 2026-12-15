@@ -234,6 +234,7 @@ export function createGraphHost(host: GraphHostOptions): GraphHost {
       host.requireBackend();
       let settings: GraphSettings | undefined;
       const rev = host.getRevision();
+      check(options?.labels === undefined, 'Map labels require a scene snapshot');
       const { pack, world } = host.getWorld();
       // A pre-aborted graph skips input preparation but still replaces the scene.
       check(options?.routing === undefined, 'Routing requires a packed layout snapshot');

@@ -1,8 +1,10 @@
 import type { LodTransition } from './lod-pass.js';
+import type { LabelBatches } from './label-batch.js';
 import { check } from '../guards.js';
 import type {
   RenderBackend,
   RenderBackendState,
+  RenderChunk,
   RenderFrame,
   RenderOverlay,
   RenderRect,
@@ -48,7 +50,12 @@ export interface OwnedWebGL2Backend extends WebGL2Backend {
   readonly contextLost: boolean;
   /** Main view only, committed with the last successful draw. */
   readonly submittedInstances: number;
-  draw(frame: RenderFrame, blend?: DetailBlend): boolean;
+  draw(frame: RenderFrame, blend?: DetailBlend, labels?: LabelBatches): boolean;
+  /** Visit exactly the pages in this submission for CPU occlusion tests. */
+  visitPages(
+    ids: readonly ResourceId[],
+    visit: (source: RenderChunk, overlay: RenderOverlay | undefined) => void,
+  ): void;
   /** Price a resident chunk with its overlay before submitting the frame. */
   instanceCount(id: ResourceId, frame: RenderFrame): number;
   batchSceneChunks(update: () => void, onlyIfMutated?: boolean): void;
@@ -95,8 +102,12 @@ export function createOwnedWebGL2Backend(
   canvas: Canvas,
   options: OwnedBackendOptions,
 ): OwnedWebGL2Backend {
-  const { backend, batchSceneChunks, installSceneChunk } = createBackend(canvas, options, true);
-  return Object.assign(backend, { batchSceneChunks, installSceneChunk });
+  const { backend, batchSceneChunks, installSceneChunk, visitPages } = createBackend(
+    canvas,
+    options,
+    true,
+  );
+  return Object.assign(backend, { batchSceneChunks, installSceneChunk, visitPages });
 }
 
 type RegisteredChunk = ChunkData & { readonly preview: boolean; view?: number };
@@ -446,7 +457,15 @@ function createBackend(
     }
   }
 
-  const backend: Omit<OwnedWebGL2Backend, 'batchSceneChunks' | 'installSceneChunk'> = {
+  const visitPages: OwnedWebGL2Backend['visitPages'] = (ids, visit) => {
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i]!;
+      visit(chunks.get(id)!.source, overlays.get(id));
+    }
+  };
+
+  type Backend = Omit<OwnedWebGL2Backend, 'batchSceneChunks' | 'installSceneChunk' | 'visitPages'>;
+  const backend: Backend = {
     get contextLost() {
       return context.isContextLost();
     },
@@ -630,8 +649,8 @@ function createBackend(
       storeOverlay(id, data);
     },
 
-    draw(input, blend) {
-      return submit(input, undefined, ownsContext ? blend : undefined);
+    draw(input, blend, labels) {
+      return ownsContext ? submit(input, undefined, blend, labels) : submit(input);
     },
 
     dispose() {
@@ -648,7 +667,12 @@ function createBackend(
       transition('disposed');
     },
   };
-  function submit(input: RenderFrame, transition?: LodTransition, blend?: DetailBlend): boolean {
+  function submit(
+    input: RenderFrame,
+    transition?: LodTransition,
+    blend?: DetailBlend,
+    labels?: LabelBatches,
+  ): boolean {
     if (state !== 'ready' || !renderer || context.isContextLost()) {
       return false;
     }
@@ -698,7 +722,7 @@ function createBackend(
       }
     }
     try {
-      const submitted = active.draw(frame, chunks, transition, blend);
+      const submitted = active.draw(frame, chunks, transition, blend, labels);
       if (renderer !== active || context.isContextLost()) {
         return false;
       }
@@ -723,5 +747,5 @@ function createBackend(
       ...(clipCss ? { clipCss: readRect(clipCss) } : {}),
     });
   }
-  return { backend, batchSceneChunks, installSceneChunk, drawTransition };
+  return { backend, batchSceneChunks, installSceneChunk, visitPages, drawTransition };
 }

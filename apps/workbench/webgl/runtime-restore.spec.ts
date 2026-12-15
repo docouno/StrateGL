@@ -77,7 +77,7 @@ test('replays the latest scene and previews after real WebGL context loss', asyn
       baseline,
       stats: engine.getStats(),
       writes: lab.trace.writes.length,
-      atlas: lab.trace.atlasUploads,
+      atlas: lab.trace.materialUploads,
       draws: lab.trace.draws,
       requests: lab.trace.requests,
     };
@@ -102,7 +102,7 @@ test('replays the latest scene and previews after real WebGL context loss', asyn
       preview: lab.pixel(500, 60),
       removed: lab.pixel(553, 23),
       target: lab.pixel(380, 210),
-      uploads: lab.trace.atlasUploads,
+      uploads: lab.trace.materialUploads,
       contexts: lab.contexts.size,
       resolves: lab.trace.resolves,
       rendererChecks: lab.trace.rendererInfoQueries,

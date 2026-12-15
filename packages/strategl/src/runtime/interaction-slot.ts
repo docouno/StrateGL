@@ -119,8 +119,10 @@ export function createInteractionSlot(acceptPending = false): InteractionSlot {
 
 export function sourceBudget(options?: {
   readonly lod?: { readonly maxInstances: number };
+  readonly labels?: unknown;
   readonly containerAccents?: unknown;
 }): number {
+  check(options?.labels === undefined, 'Map labels require a scene snapshot');
   check(options?.containerAccents === undefined, 'Pyramid scenes do not accept containerAccents');
   const budget = options?.lod?.maxInstances;
   checkLodBudget(budget);

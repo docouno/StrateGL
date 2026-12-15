@@ -4,6 +4,17 @@ export function check(condition: boolean, message: string): asserts condition {
   }
 }
 
+// Identity and revision checks must not run a getter that can modify an
+// already checked row. Packed snapshots use ordinary own data properties.
+export function snapshotField<T extends object, K extends keyof T>(row: T, key: K): T[K] {
+  const descriptor = row ? Object.getOwnPropertyDescriptor(row, key) : undefined;
+  check(
+    descriptor !== undefined && Object.hasOwn(descriptor, 'value'),
+    'Expected a snapshot data property',
+  );
+  return descriptor.value as T[K];
+}
+
 /** Inspecting a host exception must not mask the failure if it is unreadable. */
 export function errorMessage(error: unknown, fallback: string): string {
   try {

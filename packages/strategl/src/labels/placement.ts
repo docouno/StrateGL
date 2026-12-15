@@ -1,0 +1,345 @@
+import type { RenderView } from '../render/backend.js';
+import { LABEL_STRIDE, type LabelBatches } from '../render/label-batch.js';
+import type { OwnedWebGL2Backend } from '../render/webgl2.js';
+import type { PreviewMask } from '../runtime/previews.js';
+import type { RegionView } from '../runtime/region-view.js';
+import type { ExplicitSceneBinding } from '../runtime/scene.js';
+import type { AssemblyDetail } from '../world/types.js';
+import { measureLabel, writeGlyphs, type Glyph, type LabelMetrics } from './font.js';
+import { createGrid } from './grid.js';
+import { createOcclusion, type Band } from './occlusion.js';
+import { bindOwners, type LabelInput, type Owner, type Owners, type Position } from './owners.js';
+
+const GAP = 2;
+const ENTER = 2;
+const AREA_SHARE = 0.06;
+
+function reserve(data: Float32Array, count: number): Float32Array {
+  const size = count * LABEL_STRIDE;
+  if (size <= data.length) {
+    return data;
+  }
+  const next = new Float32Array(Math.max(size, data.length * 2, 32 * LABEL_STRIDE));
+  next.set(data);
+  return next;
+}
+
+function quad(
+  data: Float32Array,
+  row: number,
+  x: number,
+  y: number,
+  ux: number,
+  uy: number,
+  vx: number,
+  vy: number,
+  kind: number,
+  u0 = 0,
+  v0 = 0,
+  u1 = 1,
+  v1 = 1,
+): void {
+  const i = row * LABEL_STRIDE;
+  data[i] = x;
+  data[i + 1] = y;
+  data[i + 2] = ux;
+  data[i + 3] = uy;
+  data[i + 4] = vx;
+  data[i + 5] = vy;
+  data[i + 6] = u0;
+  data[i + 7] = v0;
+  data[i + 8] = u1;
+  data[i + 9] = v1;
+  data[i + 10] = kind;
+}
+
+interface Masks {
+  readonly masks: readonly PreviewMask[];
+  readonly maskCount: number;
+}
+
+interface Accepted {
+  owner: Owner;
+  position: Position;
+}
+
+interface Labels extends Owners {
+  prepare(
+    renderer: Pick<OwnedWebGL2Backend, 'visitPages'>,
+    frame: RenderView,
+    previews: Masks,
+    chunks: readonly number[],
+    detail: AssemblyDetail,
+    view: RegionView | undefined,
+    budget: number,
+  ): LabelBatches;
+  commit(): void;
+}
+
+export function prepareLabels(
+  sources: LabelInput | undefined,
+  scene: ExplicitSceneBinding,
+  previous?: Owners,
+): Labels | undefined {
+  if (!sources) {
+    return;
+  }
+  const binding = bindOwners(sources, scene, previous);
+  const grid = createGrid();
+  const occlusion = binding.byKind.corridor.size ? createOcclusion() : undefined;
+  const batches: { -readonly [K in keyof LabelBatches]: LabelBatches[K] } = {
+    ground: new Float32Array(),
+    groundCount: 0,
+    screen: new Float32Array(),
+    screenCount: 0,
+  };
+  const band: Band = { x: 0, y: 0, ux: 0, uy: 0, vx: 0, vy: 0 };
+  const glyphs: Glyph[] = [];
+  let shown: Accepted[] = [];
+  for (const owner of binding.owners) {
+    if (owner.shown) {
+      shown.push({ owner, position: owner.shown });
+    }
+  }
+  let shownCount = shown.length;
+  let pending: Accepted[] = [];
+  let count = 0;
+  const box = { left: 0, top: 0, right: 0, bottom: 0 };
+  const axes = { ux: 0, uy: 0, vx: 0, vy: 0 };
+  const viewport = { width: 0, height: 0, iso: false, scale: 0 };
+
+  function fits(gap: number): boolean {
+    return (
+      box.left >= gap &&
+      box.right <= viewport.width - gap &&
+      box.top >= gap &&
+      box.bottom <= viewport.height - gap &&
+      !grid.some(box, gap)
+    );
+  }
+
+  function ground(owner: Owner, metrics: LabelMetrics, em: number, gap: number): boolean {
+    const { iso, scale } = viewport;
+    const vertical = owner.dv > 0;
+    // The projected unit axes have length sqrt(1.25) and determinant 1
+    // in the dimetric basis. Normalize the em perpendicular to the baseline.
+    const s = (iso ? Math.sqrt(1.25) : 1) * em;
+    const halfLength = (owner.du + owner.dv) * scale;
+    if ((metrics.right + gap / em) * s > halfLength) {
+      return false;
+    }
+    axes.ux = iso || !vertical ? s : 0;
+    axes.uy = iso ? (vertical ? -s / 2 : s / 2) : vertical ? -s : 0;
+    axes.vx = vertical ? s : iso ? -s : 0;
+    axes.vy = iso ? s / 2 : vertical ? 0 : s;
+    const dx = metrics.right * axes.ux;
+    const dy = metrics.right * axes.uy;
+    const ex = metrics.bottom * axes.vx;
+    const ey = metrics.bottom * axes.vy;
+    box.left = owner.x - Math.abs(dx) - Math.abs(ex);
+    box.right = owner.x + Math.abs(dx) + Math.abs(ex);
+    box.top = owner.y - Math.abs(dy) - Math.abs(ey);
+    box.bottom = owner.y + Math.abs(dy) + Math.abs(ey);
+    if (!fits(gap)) {
+      return false;
+    }
+    band.x = owner.x - dx - ex;
+    band.y = owner.y - dy - ey;
+    band.ux = dx * 2;
+    band.uy = dy * 2;
+    band.vx = ex * 2;
+    band.vy = ey * 2;
+    return true;
+  }
+
+  function screen(
+    owner: Owner,
+    metrics: LabelMetrics,
+    em: number,
+    side: 'above' | 'below',
+    previous: Position | undefined,
+  ): boolean {
+    const half = metrics.right * em + 4;
+    const h = metrics.bottom * em * 2 + 2;
+    box.left = owner.x - half;
+    box.right = owner.x + half;
+    box.top = side === 'above' ? owner.y - 8 - h : owner.y - 4;
+    box.bottom = side === 'above' ? owner.y + 4 : owner.y + 8 + h;
+    axes.ux = axes.vy = em;
+    axes.uy = axes.vx = 0;
+    return fits(GAP + (previous === side ? 0 : ENTER));
+  }
+
+  let prepared = false;
+
+  function choose(
+    owner: Owner,
+    metrics: LabelMetrics,
+    previous: Position | undefined,
+    canScreen: boolean,
+    renderer: Pick<OwnedWebGL2Backend, 'visitPages'>,
+    frame: RenderView,
+  ): Position | undefined {
+    const { kind } = owner.label;
+    const em = kind === 'container' ? 18 : 16;
+    if (kind === 'corridor') {
+      const gap = GAP + (previous === 'ground' ? 0 : ENTER);
+      if (ground(owner, metrics, em, gap)) {
+        if (!prepared) {
+          prepared = true;
+          occlusion!.prepare(renderer, frame);
+        }
+        if (occlusion!.clear(band, gap)) {
+          return 'ground';
+        }
+      }
+    }
+    if (canScreen) {
+      const first = previous === 'below' ? 'below' : 'above';
+      const second = first === 'above' ? 'below' : 'above';
+      if (screen(owner, metrics, em, first, previous)) {
+        return first;
+      }
+      if (screen(owner, metrics, em, second, previous)) {
+        return second;
+      }
+    }
+    return undefined;
+  }
+
+  function emit(owner: Owner, metrics: LabelMetrics, pos: Position): void {
+    const { left, top, right, bottom } = box;
+    const { ux, uy, vx, vy } = axes;
+    const { x, y } = owner;
+    const flat = pos === 'ground';
+    let row = flat ? batches.groundCount : batches.screenCount;
+    const end = row + metrics.count + (flat ? 0 : 2);
+    let centerY = y;
+    let data: Float32Array;
+    if (flat) {
+      data = batches.ground = reserve(batches.ground, end);
+      batches.groundCount = end;
+    } else {
+      data = batches.screen = reserve(batches.screen, end);
+      batches.screenCount = end;
+      const sign = pos === 'above' ? 1 : -1;
+      const edge = y - sign * 8;
+      const y0 = sign > 0 ? top : edge;
+      const y1 = sign > 0 ? edge : bottom;
+      centerY = (y0 + y1) / 2;
+      // Extend one CSS pixel under the plaque to meet its inset edge.
+      // Keep the tip four pixels from the far end of the pointer quad.
+      quad(data, row++, x - 4, edge - sign, 8, 0, 0, sign * 13, 2);
+      quad(data, row++, left, y0, right - left, 0, 0, y1 - y0, 1);
+    }
+    writeGlyphs(metrics, glyphs);
+    for (let i = 0; i < metrics.count; i++) {
+      const g = glyphs[i]!;
+      const w = g.right - g.left;
+      const h = g.bottom - g.top;
+      quad(
+        data,
+        row++,
+        x + ux * g.left + vx * g.top,
+        centerY + uy * g.left + vy * g.top,
+        w * ux,
+        w * uy,
+        h * vx,
+        h * vy,
+        0,
+        g.u0,
+        g.v0,
+        g.u1,
+        g.v1,
+      );
+    }
+    grid.add(box, count);
+    const item = (pending[count] ??= { owner, position: pos });
+    item.owner = owner;
+    item.position = pos;
+    count++;
+  }
+
+  return {
+    ...binding,
+    prepare(renderer, frame, previews, chunks, detail, view, budget) {
+      count = batches.groundCount = batches.screenCount = 0;
+      // An adaptive view has only screen labels (pointer, plaque and ink).
+      const minimum = view ? 3 : 1;
+      if (budget < minimum) {
+        return batches;
+      }
+      const { camera } = frame;
+      viewport.width = camera.widthCss;
+      viewport.height = camera.heightCss;
+      if (occlusion) {
+        viewport.iso = camera.mode === 'isometric';
+        viewport.scale = viewport.iso ? camera.zoom / 2 : camera.zoom;
+      }
+      grid.reset(viewport.width, viewport.height);
+      for (let i = 0; i < previews.maskCount; i++) {
+        grid.add(previews.masks[i]!, -1);
+      }
+      const visibleCount = binding.collect(camera, chunks, detail, view);
+      const quota = viewport.width * viewport.height * AREA_SHARE;
+      let area = 0;
+      try {
+        for (let i = 0; i < visibleCount; i++) {
+          const used = batches.groundCount + batches.screenCount;
+          if (used + minimum > budget) {
+            break;
+          }
+          const rank = binding.visible[i]!;
+          const owner = binding.owners[rank]!;
+          if (owner.metrics === undefined) {
+            owner.metrics = measureLabel(owner.label.text) ?? null;
+          }
+          const metrics = owner.metrics;
+          if (!metrics || used + metrics.count > budget) {
+            continue;
+          }
+          const canScreen = used + metrics.count + 2 <= budget;
+          let previous = owner.shown;
+          for (;;) {
+            const position = choose(owner, metrics, previous, canScreen, renderer, frame);
+            if (!position) {
+              break;
+            }
+            const next = area + (box.right - box.left + 2 * GAP) * (box.bottom - box.top + 2 * GAP);
+            if (count && next > quota * (previous ? 1 : 0.98)) {
+              if (!previous) {
+                return batches;
+              }
+              // Rejecting a retained position clears its history on commit.
+              // Test fresh entry now so a redraw cannot change the cutoff.
+              previous = undefined;
+              continue;
+            }
+            area = next;
+            emit(owner, metrics, position);
+            break;
+          }
+        }
+      } finally {
+        if (prepared) {
+          prepared = false;
+          occlusion!.reset();
+        }
+      }
+      return batches;
+    },
+    commit() {
+      for (let i = 0; i < shownCount; i++) {
+        shown[i]!.owner.shown = undefined;
+      }
+      shownCount = count;
+      for (let i = 0; i < count; i++) {
+        const { owner, position } = pending[i]!;
+        owner.shown = position;
+      }
+      const old = shown;
+      shown = pending;
+      pending = old;
+    },
+  };
+}

@@ -17,6 +17,7 @@ import {
   type SceneSnapshot,
 } from 'strategl/layout';
 import { flatPreset, flatSpecimens, lodPresets } from './lod-presets.js';
+import { regionNames, streetMap } from './label-presets.js';
 import { precomputedScene } from './precomputed.js';
 import type { PlacedPreset, ScenePreset } from './settings.js';
 
@@ -189,6 +190,10 @@ export function buildPreset(scene: PlacedPreset): {
   readonly placed: PlacedScene;
   readonly options: SceneOptions;
 } {
+  if (scene === 'labels-sparse' || scene === 'labels-dense') {
+    const { placed, labels } = streetMap(scene === 'labels-dense');
+    return { input: placed, placed, options: { labels } };
+  }
   if (scene === 'shared-corridors') {
     const layout = sharedCorridors();
     return {
@@ -203,7 +208,10 @@ export function buildPreset(scene: PlacedPreset): {
     return {
       input: layout,
       placed: layout.scene,
-      options: { lod: { maxInstances: preset.maxInstances } },
+      options: {
+        lod: { maxInstances: preset.maxInstances },
+        ...(scene === 'labels-regions' && { labels: regionNames }),
+      },
     };
   }
   let placed: PlacedScene;

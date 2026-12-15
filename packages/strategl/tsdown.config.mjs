@@ -6,6 +6,7 @@ export default defineConfig([
     format: ['esm'],
     dts: { isolatedDeclarations: true },
     clean: true,
+    copy: ['src/labels/OFL.txt'],
     deps: {
       neverBundle: [/^[^./]/],
     },

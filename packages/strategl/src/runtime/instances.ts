@@ -51,7 +51,6 @@ export interface InstancePage {
 
 export interface ObjectEntry {
   readonly region: number;
-  readonly id: string;
   readonly rank: number;
   readonly request: ReturnType<typeof placementRequest>;
   readonly u: number;
@@ -253,7 +252,7 @@ export function prepareInstances(
   chunkBounds: Bounds,
   fallback: string,
   prefix: string,
-  byId: Map<string, ObjectEntry>,
+  objects: ObjectEntry[],
   register: (id: string, descriptor: RenderChunk) => void,
   regionByRank: Int32Array | undefined,
   order: Uint32Array | undefined,
@@ -324,14 +323,13 @@ export function prepareInstances(
       const planPage = makePage(prefix + ':plan:' + first, next - first, fallback);
       for (let i = first; i < next; i++) {
         const entry = rows[i]!;
-        const { record, request, u, v, z, recipe } = entry;
+        const { request, u, v, z, recipe } = entry;
         const capacity = recipe.maxBoxes;
         encode(fullPage, offset, 'full', u, v, z, recipe);
         encode(coarsePage, i - start, 'coarse', u, v, z, recipe);
         encode(planPage, i - first, 'plan', u, v, z, recipe);
-        byId.set(record.id, {
+        objects[entry.rank] = {
           region,
-          id: record.id,
           rank: entry.rank,
           request,
           u,
@@ -343,7 +341,7 @@ export function prepareInstances(
             { page: planPage, offset: i - first, capacity: 1 },
           ],
           mappedAttributes: recipe.mappedAttributes,
-        });
+        };
         offset += capacity;
       }
       install(planPage, true, bounds);

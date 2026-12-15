@@ -4,6 +4,7 @@ import {
   forEachDense,
   isAttachedArrayBuffer,
   isPlainObject,
+  snapshotField,
   isTypedArrayWithLength,
   typedArrayBuffer,
   typedArrayLength,
@@ -73,6 +74,7 @@ export interface ValidatedSnapshotStructure extends SpatialStructure {
   /** Stable geometry for an explicit installation. Numeric views still borrow their original buffers. */
   readonly captured?: CapturedSnapshot;
   readonly sourceChunks?: readonly Chunk[];
+  readonly sourceTables?: SourceTables;
   readonly chunkOrigins: readonly Float64Array<ArrayBuffer>[];
   readonly chunkOriginBuffers: readonly ArrayBuffer[];
   readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
@@ -547,6 +549,11 @@ class CapturedNode implements PackedNode {
   }
 }
 
+export type SourceTables = Pick<
+  SceneSnapshot,
+  'containers' | 'fragments' | 'nodes' | 'landmarks' | 'corridorIds' | 'chunks'
+>;
+
 export interface CapturedSnapshot extends SceneSnapshot {
   readonly nodes: readonly CapturedNode[];
   readonly landmarks: readonly (CapturedNode & PackedLandmark)[];
@@ -582,13 +589,23 @@ export function validateSceneSnapshot(
   const reindex = buildRouting && !collectTargets;
   check(isPlainObject(snapshot), 'Invalid scene snapshot header');
   const schemaVersion = snapshot.schemaVersion;
-  const geometryRevision = snapshot.geometryRevision;
+  const geometryRevision = snapshotField(snapshot, 'geometryRevision');
   check(
     schemaVersion === SNAPSHOT_VERSION &&
       Number.isSafeInteger(geometryRevision) &&
       geometryRevision >= 0,
     'Invalid scene snapshot header',
   );
+  const rawCorridorIds = snapshot.corridorIds;
+  check(Array.isArray(rawCorridorIds), 'Invalid snapshot path metadata');
+  const corridorCount = rawCorridorIds.length;
+  const corridorIds: string[] = [];
+  for (let i = 0; i < corridorCount; i++) {
+    const id = readId(snapshotField(rawCorridorIds, i));
+    if (collectTargets) {
+      corridorIds.push(id);
+    }
+  }
   const rawOrigin = snapshot.origin;
   check(isPlainObject(rawOrigin), 'Invalid scene snapshot origin');
   const gridOrigin = { u: rawOrigin.u, v: rawOrigin.v };
@@ -615,9 +632,10 @@ export function validateSceneSnapshot(
   const containerIds: string[] = [];
   const parentIds: (string | null)[] = [];
 
-  forEachDense(snapshot.containers, 'snapshot containers', (raw, i) => {
+  const rawContainers = snapshot.containers;
+  forEachDense(rawContainers, 'snapshot containers', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot container');
-    const id = readId(raw.id);
+    const id = readId(snapshotField(raw, 'id'));
     const prevSize = containerSlots.size;
     containerSlots.set(id, i);
     if (containerSlots.size === prevSize) {
@@ -692,17 +710,21 @@ export function validateSceneSnapshot(
   const fragmentBoxes = targetsOnly ? null : new Float64Array(containerCount * 4);
   const groundCoverage: GroundCoverage[] = [];
   let matchedPrimary = 0;
-  forEachDense(snapshot.fragments, 'snapshot fragments', (raw, i) => {
+  const rawFragments = snapshot.fragments;
+  forEachDense(rawFragments, 'snapshot fragments', (raw, i) => {
     check(isPlainObject(raw), 'Invalid snapshot fragment');
-    const id = readId(raw.fragmentId);
+    const id = readId(snapshotField(raw, 'fragmentId'));
     const prevFragmentCount = fragmentIds.size;
     fragmentIds.add(id);
     if (fragmentIds.size === prevFragmentCount) {
       throw new RangeError(`Duplicate fragment ID: ${id}`);
     }
 
-    const { u, v, spanU, spanV, role, logicalContainerId, spatialHostId } =
-      raw as unknown as SpatialFragment;
+    const logicalContainerId = snapshotField(
+      raw as unknown as SpatialFragment,
+      'logicalContainerId',
+    );
+    const { u, v, spanU, spanV, role, spatialHostId } = raw as unknown as SpatialFragment;
     const logicalSlot = containerSlots.get(logicalContainerId);
     const hostSlot = containerSlots.get(spatialHostId);
     if (
@@ -842,7 +864,7 @@ export function validateSceneSnapshot(
     outRoutePorts: (ReadonlyMap<string, Port> | undefined)[] | null,
   ): void {
     check(isPlainObject(raw), 'Invalid snapshot entity');
-    const id = readId(raw.id);
+    const id = readId(snapshotField(raw, 'id'));
     const attributes = raw.attributes;
     check(isPlainObject(attributes), 'Invalid snapshot attributes');
     for (const [key, value] of Object.entries(attributes)) {
@@ -917,12 +939,14 @@ export function validateSceneSnapshot(
   }
   const nodeContainerSlots: number[] = [];
   const nodePorts = new Map<number, SnapshotPorts>();
-  forEachDense(snapshot.nodes, 'snapshot nodes', (raw) => {
+  const rawNodes = snapshot.nodes;
+  forEachDense(rawNodes, 'snapshot nodes', (raw) => {
     validateEntity(raw, false, nodeContainerSlots, nodePorts, routeNodeIds, routeNodePorts);
   });
   const landmarkContainerSlots: number[] = [];
   const landmarkPorts = new Map<number, SnapshotPorts>();
-  forEachDense(snapshot.landmarks, 'snapshot landmarks', (raw) => {
+  const rawLandmarks = snapshot.landmarks;
+  forEachDense(rawLandmarks, 'snapshot landmarks', (raw) => {
     validateEntity(
       raw,
       true,
@@ -945,7 +969,8 @@ export function validateSceneSnapshot(
     check(totalTargets <= 0xffffffff, 'Too many interaction targets');
   }
   const chunkList: Record<string, unknown>[] = [];
-  forEachDense(snapshot.chunks, 'snapshot chunks', (raw) => {
+  const rawChunks = snapshot.chunks;
+  forEachDense(rawChunks, 'snapshot chunks', (raw) => {
     check(isPlainObject(raw), 'Invalid snapshot chunk');
     chunkList.push(raw);
   });
@@ -980,10 +1005,8 @@ export function validateSceneSnapshot(
   };
   const cols = createObjectColumns();
   const checkedBuffers: ArrayBuffer[] = [];
-  const corridorIds = snapshot.corridorIds;
   const edges = snapshot.edges;
-  check(Array.isArray(corridorIds) && Array.isArray(edges), 'Invalid snapshot path metadata');
-  const corridorCount = corridorIds.length;
+  check(Array.isArray(edges), 'Invalid snapshot path metadata');
   const edgeCount = edges.length;
   const corridorSpans = readGeometryColumns(snapshot.corridorSpans, 'pathSpan', checkedBuffers);
   const edgeSpans = readGeometryColumns(snapshot.edgeSpans, 'pathSpan', checkedBuffers);
@@ -1006,8 +1029,8 @@ export function validateSceneSnapshot(
 
   // Pass 1: read all user-visible chunk properties, bounds, and column views once.
   for (let i = 0; i < chunkCount; i++) {
+    const chunkRev = snapshotField(chunkList[i]!, 'geometryRevision');
     const {
-      geometryRevision: chunkRev,
       cellU,
       cellV,
       origin,
@@ -1330,6 +1353,14 @@ export function validateSceneSnapshot(
     checkedBuffers,
     ...(captured && {
       sourceChunks: chunkList as unknown as Chunk[],
+      sourceTables: {
+        containers: rawContainers,
+        fragments: rawFragments,
+        nodes: rawNodes,
+        landmarks: rawLandmarks,
+        chunks: rawChunks,
+        corridorIds: rawCorridorIds,
+      },
       captured,
     }),
     ...(targetData ? { targets: targetData } : {}),

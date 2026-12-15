@@ -17,11 +17,9 @@ import {
   type SelectionMode,
 } from '../interaction/controller.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
-import {
-  assertAttached,
-  buildTargetIndex,
-  getControllerTargetIndex,
-} from '../interaction/target-index.js';
+import { buildTargetIndex, getControllerTargetIndex } from '../interaction/target-index.js';
+import { copyLabels, readLabelInput, type MapLabel } from '../labels/owners.js';
+import { prepareLabels } from '../labels/placement.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -80,10 +78,12 @@ import {
 } from './previews.js';
 import type { FrameDetail, RegionView } from './region-view.js';
 import {
+  assertTargetId,
   chooseDetail,
   preparePyramidScene,
   prepareScene,
   assertSnapshotUnchanged,
+  verifySnapshotBuffers,
   readSceneOptions,
   prepareExplicit,
   preparePages,
@@ -117,6 +117,8 @@ export type { PyramidScene, PyramidState } from './pyramid-source.js';
 export type ReducedMotion = 'system' | boolean;
 
 export interface SceneOptions {
+  /** Complete set for this snapshot. Omit to show no map labels. */
+  readonly labels?: readonly MapLabel[];
   /** Enable requests for individual edges of a packed grid layout. */
   readonly routing?: boolean;
   /** Adapt a grid scene recursively within a hard main-view instance limit. */
@@ -124,13 +126,15 @@ export interface SceneOptions {
   readonly containerAccents?: ReadonlyMap<string, string>;
 }
 
-export interface GraphOptions extends Omit<SceneOptions, 'routing'> {
+export interface GraphOptions extends Omit<SceneOptions, 'routing' | 'labels'> {
   readonly routing?: never;
+  readonly labels?: never;
   readonly lod: { readonly maxInstances: number };
 }
 
 export interface PyramidSceneOptions {
   readonly routing?: never;
+  readonly labels?: never;
   readonly lod: { readonly maxInstances: number };
   readonly worldPack?: WorldPack;
   readonly containerAccents?: never;
@@ -216,6 +220,8 @@ export interface Engine {
   setScene(scene: SceneSnapshot, options?: SceneOptions): void;
   setScene(scene: PyramidScene, options: PyramidSceneOptions): void;
   setScene(scene: null): void;
+  /** Replace the names on a placed snapshot without changing geometry or interaction. */
+  setLabels(labels: readonly MapLabel[]): void;
   patchAttribute(id: string, key: string, value: Scalar): AttributePatch | null;
   setWorldPack(pack: WorldPack): void;
   setViewMode(mode: ViewMode): void;
@@ -278,6 +284,38 @@ function registerPack(backend: WebGL2Backend, world: CompiledWorldPack): void {
   }
 }
 
+function sceneLabels(options: SceneOptions | undefined) {
+  const labels = options?.labels;
+  return labels === undefined ? [] : copyLabels(labels);
+}
+
+function sameStyle(
+  scene: ExplicitSceneBinding,
+  style: ReturnType<typeof readSceneOptions>,
+): boolean {
+  if (
+    style.enabled !== !!scene.routing ||
+    style.budget !== scene.lod?.budget ||
+    style.accents.size !== scene.accents.size
+  ) {
+    return false;
+  }
+  for (const [id, color] of style.accents) {
+    if (!scene.accents.has(id) || scene.accents.get(id) !== color) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function bindLabels(
+  scene: ExplicitSceneBinding,
+  names: readonly MapLabel[],
+  previous?: ExplicitSceneBinding,
+) {
+  return prepareLabels(readLabelInput(names, scene.snapshot), scene, previous?.labels);
+}
+
 export function mount(container: Surface, options: EngineOptions): Engine {
   let view = container?.ownerDocument?.defaultView;
   check(
@@ -307,6 +345,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     'Invalid onPyramidStateChange callback',
   );
   check(!snapshot || !borrowed.has(snapshot), 'Scene is already mounted');
+  if (hasGraph) {
+    check(options.labels === undefined, 'Map labels require a scene snapshot');
+  }
   const initialBudget = isPyramid ? sourceBudget(options) : undefined;
   const interactionSettings = prepareInteractionSettings(options.interaction, isPyramid);
   const initialInteraction = interactionSettings.initial;
@@ -360,6 +401,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   let previews: ReturnType<typeof createPreviews> | undefined;
   let highlights: ReturnType<typeof createHighlights> | undefined;
   let generation = 0;
+  // A nested rename (even set then clear) supersedes pending names. It
+  // does not invalidate camera commands or replace the scene geometry.
+  let labelRevision = 0;
   let pressed: PressGeometry | undefined;
   let debug: DebugFlags = {};
   let dpr = view.devicePixelRatio || 1;
@@ -430,10 +474,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   }
   let world = compileWorldPack(options.worldPack ?? Prisms);
   let worldPack = getWorldPackSnapshot(world);
+  const initialLabels = snapshot ? sceneLabels(options) : [];
   let scene: SceneBinding | null = snapshot
     ? prepareScene(snapshot, world, 'scene:0', options)
     : null;
   if (snapshot && scene?.kind === 'explicit') {
+    scene.labels = bindLabels(scene, initialLabels);
     bindController(scene.snapshot, initialInteraction, scene.targets);
   }
   let fit: Fit | null = scene ? autoFit(scene.bounds) : hasGraph ? autoFit(null) : null;
@@ -873,12 +919,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     isReplacement = false,
   ): RegionView {
     const style = preparePaint(camera.cellPitchCss(1));
-    const margin = strokeMarginCss(
-      style,
-      camera,
-      Math.min(camera.widthCss, submission.widthPx),
-      Math.min(camera.heightCss, submission.heightPx),
-    );
+    const margin = strokeMarginCss(style, camera);
     return activeLod.prepare(
       margin,
       now,
@@ -990,14 +1031,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       submission.widthPx = widthPx;
       submission.heightPx = heightPx;
-      submission.views = previews!.collect(
-        camera.widthCss,
-        camera.heightCss,
-        widthPx,
-        heightPx,
-        theme,
-        monochrome,
-      );
+      submission.views = previews!.collect(camera.widthCss, camera.heightCss, theme, monochrome);
       captureFrameView();
       let visible: number;
       let detail: AssemblyDetail;
@@ -1061,7 +1095,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       } else {
         check(binding.kind === 'explicit', 'Missing resident index');
         const pitch = camera.cellPitchCss(1);
-        frustum.marginCss = strokeMarginCss(preparePaint(pitch), camera, widthPx, heightPx);
+        frustum.marginCss = strokeMarginCss(preparePaint(pitch), camera);
         queryFrustumChunks(binding.index, camera, frustum);
         visible = binding.countVisible(camera, chunks, frustum.marginCss);
         if (!frameReady()) {
@@ -1188,11 +1222,26 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         }
         return;
       }
-      const prepMs = clock.now() - prepStart;
       const blend = preparedLod?.blend;
+      const labels = binding.kind === 'explicit' ? binding.labels : undefined;
+      const text = labels?.prepare(
+        renderer,
+        submission,
+        previews!,
+        chunks,
+        detail,
+        candidate,
+        preparedLod?.remaining ?? Infinity,
+      );
+      if (text && expected !== undefined) {
+        expected += text.screenCount;
+      }
+      const expectedB =
+        (preparedLod?.expectedB ?? 0) + (blend?.active === 'b' ? (text?.screenCount ?? 0) : 0);
+      const prepMs = clock.now() - prepStart;
       if (
         !frameReady() ||
-        !renderer.draw(submission, blend) ||
+        !renderer.draw(submission, blend, text) ||
         !frameReady() ||
         !presentation!.isPrepared() ||
         !frameViewIntact()
@@ -1207,7 +1256,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const submittedB = blend?.submittedB ?? 0;
       check(
         expected === undefined ||
-          (expected === renderer.submittedInstances && preparedLod!.expectedB === submittedB),
+          (expected === renderer.submittedInstances && expectedB === submittedB),
         'Unexpected main view submission',
       );
       stagedHighlights = false;
@@ -1226,6 +1275,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       lodFrame = preparedLod;
       lodFrame?.commit();
+      labels?.commit();
       selection = lodFrame?.selection;
       if (blend) {
         transitionStats.active = blend.active;
@@ -1576,6 +1626,39 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     );
   }
 
+  function replaceLabels(
+    current: ExplicitSceneBinding,
+    names: readonly MapLabel[],
+    rev: number,
+  ): void {
+    check(
+      !disposed && labelRevision === rev && scene === current,
+      'Scene changed during preparation',
+    );
+    if (!names.length && !current.labels) {
+      // A nested clear supersedes pending names even when no redraw is needed.
+      labelRevision++;
+      return;
+    }
+    const next = bindLabels(current, names, current);
+    verifySnapshotBuffers(current.targets);
+    for (const { kind, id } of names) {
+      if (kind !== 'corridor') {
+        assertTargetId(current, current.targets.slots.get(id)!, id);
+      }
+    }
+    check(
+      !disposed && labelRevision === rev && scene === current,
+      'Scene changed during preparation',
+    );
+    current.labels = next;
+    labelRevision++;
+    if (preparing) {
+      framePatched = true;
+    }
+    invalidate();
+  }
+
   function publishScene(
     previous: ExplicitSceneBinding | null,
     next: ExplicitSceneBinding,
@@ -1584,6 +1667,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   ): void {
     const token = lifetime;
     const revision = generation;
+    const labelRev = labelRevision;
     const renderer = installationBackend();
     const current = () => scene === next && renderer.state !== 'failed';
     const replacingSnapshot = previous?.source !== next.source;
@@ -1606,6 +1690,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     check(
       generation === revision &&
+        labelRevision === labelRev &&
         !graphHost.active &&
         controller !== null &&
         scene === previous &&
@@ -1613,7 +1698,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         (changingPack || world === next.world),
       'Scene changed during preparation',
     );
-    assertAttached(targets ?? getControllerTargetIndex(controller)!);
+    assertSnapshotUnchanged(next);
     check(!replacingSnapshot || !borrowed.has(next.source), 'Scene is already mounted');
     mutate(() => {
       if (replacingSnapshot) {
@@ -2001,6 +2086,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       debug,
       !!binding.lod,
     );
+    if (binding.kind === 'explicit') {
+      assertSnapshotUnchanged(binding);
+    }
     if (disposed || scene !== binding || controller !== owner || backendFailed()) {
       return;
     }
@@ -2088,6 +2176,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const token = lifetime;
     const rev = generation;
     const currentWorld = world;
+    const labelRev = labelRevision;
     if (isSource(next)) {
       const current = scene;
       const options = sceneOptions as PyramidSceneOptions | undefined;
@@ -2110,37 +2199,36 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const snapshotOptions = sceneOptions as SceneOptions | undefined;
     const previousGraph = graphHost.opening;
     const current = previousGraph ? null : scene;
-    if (
-      current?.kind === 'explicit' &&
-      next === current.source &&
-      snapshotOptions === undefined &&
-      !current.overview &&
-      !current.routing &&
-      !current.accents.size
-    ) {
-      return;
-    }
-    check(
-      (current?.kind === 'explicit' && next === current.source) || !borrowed.has(next),
-      'Scene is already mounted',
-    );
+    const previous = current?.kind === 'explicit' && next === current.source ? current : undefined;
+    check(!!previous || !borrowed.has(next), 'Scene is already mounted');
     const settings = readSceneOptions(snapshotOptions);
+    const names = sceneLabels(snapshotOptions);
     if (disposed || token !== lifetime || backendFailed()) {
       return;
     }
-    check(generation === rev, 'Scene changed during preparation');
+    check(generation === rev && labelRevision === labelRev, 'Scene changed during preparation');
+    if (previous && sameStyle(previous, settings)) {
+      replaceLabels(previous, names, labelRev);
+      // A setScene call supersedes a pending installation even if it can
+      // reuse every page. setLabels alone leaves that lifetime unchanged.
+      generation++;
+      if (requested) {
+        engine.setEdgeHighlight(null);
+      }
+      return;
+    }
     const expectedPatch = patchGeneration;
-    const prepared = prepareExplicit(
-      next,
-      world,
-      'scene:' + (generation + 1),
-      settings,
-      current?.kind === 'explicit' ? current : undefined,
-    );
+    const prepared = prepareExplicit(next, world, 'scene:' + (generation + 1), settings, previous);
+    prepared.labels = bindLabels(prepared, names, previous);
+    // Reject a bad candidate before withdrawing a live source. Publication
+    // checks again after teardown and highlight preparation.
+    if (previousGraph || pyramid) {
+      assertSnapshotUnchanged(prepared);
+    }
     if (disposed || token !== lifetime || backendFailed()) {
       return;
     }
-    check(generation === rev, 'Scene changed during preparation');
+    check(generation === rev && labelRevision === labelRev, 'Scene changed during preparation');
     generation++;
     if (previousGraph) {
       check(
@@ -2155,15 +2243,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         ) {
           return;
         }
-        const afterClearRev = generation;
-        assertSnapshotUnchanged(prepared);
-        if (
-          disposed ||
-          token !== lifetime ||
-          generation !== afterClearRev ||
-          world !== currentWorld ||
-          backendFailed()
-        ) {
+        if (disposed || token !== lifetime || world !== currentWorld || backendFailed()) {
           return;
         }
         check(
@@ -2250,6 +2330,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       graphHost.revoke();
     },
     setScene,
+    setLabels(input) {
+      installationBackend();
+      check(!graphHost.active && scene?.kind === 'explicit', 'Map labels require a scene snapshot');
+      const rev = labelRevision;
+      replaceLabels(scene, copyLabels(input), rev);
+    },
     patchAttribute(id, key, value) {
       const { backend: renderer } = active();
       check(
@@ -2309,6 +2395,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const rev = generation;
       const current = scene;
       const currentWorld = world;
+      const labelRev = labelRevision;
       const nextWorld = compileWorldPack(pack);
       if (
         disposed ||
@@ -2329,10 +2416,11 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       }
       const expectedPatch = patchGeneration;
       const prepared = preparePages(current, nextWorld, 'scene:' + (rev + 1), current.lod?.budget);
+      prepared.labels = bindLabels(prepared, current.labels?.labels ?? [], current);
       if (disposed || token !== lifetime || backendFailed()) {
         return;
       }
-      check(generation === rev, 'Scene changed during preparation');
+      check(generation === rev && labelRevision === labelRev, 'Scene changed during preparation');
       generation++;
       publishScene(current, prepared, true, expectedPatch);
     },

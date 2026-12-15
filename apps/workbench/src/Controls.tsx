@@ -122,6 +122,17 @@ export function Controls({
             ))}
           </select>
         </label>
+        {settings.scene.startsWith('labels-') && (
+          <label className="label-toggle">
+            <input
+              type="checkbox"
+              disabled={failed}
+              checked={settings.labels}
+              onChange={(e) => onChange({ labels: e.target.checked })}
+            />
+            Labels
+          </label>
+        )}
         {session?.routeEdges && <EdgeControls session={session} monitor={monitor} />}
         <dl className="pack-name">
           <dt>World pack</dt>

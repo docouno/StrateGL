@@ -1,8 +1,18 @@
-import { mount, type GraphState, type PyramidState, type RenderBackendState } from 'strategl';
+import {
+  mount,
+  type SceneOptions,
+  type GraphState,
+  type PyramidState,
+  type RenderBackendState,
+} from 'strategl';
 import { observeFrame, observeScene } from './observations.js';
 import { fitScene, prepareSource, type SpecimenSource } from './scenes.js';
 import type { Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
+
+function sceneOptions(options: SceneOptions, { labels }: Settings) {
+  return !labels && options.labels ? { ...options, labels: [] } : options;
+}
 
 function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
@@ -32,7 +42,7 @@ export function openSession(
       ? { graph: prepared.graph, ...prepared.options }
       : prepared.kind === 'precomputed'
         ? { scene: prepared.source, ...prepared.options }
-        : { scene: prepared.snapshot, ...prepared.options }),
+        : { scene: prepared.snapshot, ...sceneOptions(prepared.options, initial) }),
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {
@@ -103,7 +113,11 @@ export function openSession(
     if (prepared?.kind !== 'placed') {
       return;
     }
-    if (scene !== 'lod-regions') {
+    if (scene === 'labels-sparse' || scene === 'labels-dense') {
+      engine.flyTo({ centerU: 16, centerV: 8, zoom: mode === 'plan' ? 24 : 48 }, 0);
+      return;
+    }
+    if (scene !== 'lod-regions' && scene !== 'labels-regions') {
       fitScene(engine, prepared.snapshot);
       return;
     }
@@ -179,7 +193,7 @@ export function openSession(
           engine.setScene(prepared.source, prepared.options);
         } else {
           try {
-            engine.setScene(prepared.snapshot, prepared.options);
+            engine.setScene(prepared.snapshot, sceneOptions(prepared.options, settings));
           } catch (error) {
             if (engine.getStats().state !== 'failed') {
               throw error;
@@ -195,6 +209,12 @@ export function openSession(
           sceneFrameId = engine.getStats().frameId;
           observeScene(settings.scene, prepared);
         }
+      } else if (
+        prepared?.kind === 'placed' &&
+        applied.labels !== settings.labels &&
+        prepared.options.labels
+      ) {
+        engine.setLabels(settings.labels ? prepared.options.labels : []);
       }
       if (applied.mode !== settings.mode || restoreScene) {
         engine.setViewMode(settings.mode);
