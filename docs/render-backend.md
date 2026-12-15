@@ -10,9 +10,19 @@ The [mounted engine](spatial-summaries.md) prices each retained page using its a
 
 The mounted engine prepares [map labels](engine.md#map-labels) internally. It subtracts the camera in double precision before writing CSS quad origins, two edge vectors, UV bounds and a kind to the instance buffer. Direct scenes draw ground names after all ground lines and before depth-tested volumes. The engine tests the full projected band against the submitted pages, including port rings, highlights and diagnostic strokes. Page envelopes narrow the search. Projected boxes and stroke segments determine contact.
 
-Screen names draw after highlights, before specimen windows and the single color resolve. During a blend the engine draws one set at full opacity over the composite and charges it to the active view. Text disables depth testing and writes no depth. Both passes share the [linear MSDF atlas](map-font.md), with bilinear filtering and no mipmaps. The shader uses the median RGB distance and its screen gradient for coverage, with a contrasting halo on ground text.
+Screen names draw after highlights, before specimen windows and the single color resolve. During a blend the engine draws one set at full opacity over the composite and charges it to the active view. Text disables depth testing and writes no depth. A glyph or a complete shaped run costs one instance. A screen label also costs one instance each for its plaque and pointer.
 
-The first visible text creates the resources for that context. Each pass retains a dynamic buffer and transfers changed runs of whole instances. Clearing labels sets the active count to zero. The atlas can stay resident until disposal or context loss. After recovery the next text draw uses the current names. Geometry upload counters exclude these transfers. Use the [instrumented replay](label-benchmark.md) for actual byte counts.
+Both passes share the [map font](map-font.md) textures. They use bilinear filtering without mipmaps and preserve label order in one instanced draw per pass.
+
+| Texture | GPU storage | Coverage and color |
+| --- | --- | --- |
+| Base glyphs | Linear RGBA8, up to 1 MiB | Median RGB distance and its screen gradient |
+| Simple CJK glyphs | 1024 × 1024 R8, 1 MiB | Signed distance and its screen gradient |
+| Shaped runs | 1024 × 1024 RGBA8, 4 MiB | Premultiplied linear color, including color emoji |
+
+Ground labels have a contrasting halo. The shader expands distance coverage for glyphs and samples nearby alpha behind shaped runs. Filtering stays within each dynamic quad so a neighboring slot cannot tint its edge.
+
+Each texture is created on first use in a context generation. The base atlas uploads once. The dynamic pages transfer changed regions directly from their CPU mirrors in rows of 64 × 64 cells. A slot can acquire different pixels at unchanged UVs. The renderer tracks successfully uploaded cell versions independently of the two instance buffers, which transfer only changed rows. A region used by both passes uploads once. Clearing labels sets the active count to zero. Textures can stay allocated until disposal or context loss. After recovery only regions required by the current names upload. Geometry upload counters exclude these transfers. Use the [instrumented replay](label-benchmark.md) for actual byte counts.
 
 ## First frame
 

@@ -12,7 +12,7 @@ import type {
 } from 'strategl';
 import type { PyramidLocation } from 'strategl/layout';
 import type { preparePreset } from './scenes.js';
-import type { ScenePreset } from './settings.js';
+import type { ScenePreset, Settings } from './settings.js';
 
 export type WorkbenchObservation =
   | { type: 'selection'; event: SelectionChangeEvent }
@@ -71,17 +71,17 @@ export function observeFrame(engine: Engine, submittedAtMs: number) {
 }
 
 export function observeScene(
-  preset: ScenePreset,
-  { placed: scene, options }: ReturnType<typeof preparePreset>,
+  { scene: preset, names }: Settings,
+  { placed: scene, options, labels }: ReturnType<typeof preparePreset>,
 ) {
   const first = scene.placements[0]!;
   window.__observeWorkbench?.({
     type: 'scene',
     preset,
-    ...(options.labels || preset === 'nested-graph' || (options.lod && preset !== 'lod-flat-100k')
+    ...(labels || preset === 'nested-graph' || (options.lod && preset !== 'lod-flat-100k')
       ? { nested: scene }
       : {}),
-    ...(options.labels && { labels: options.labels }),
+    ...(labels && { labels: labels[names] }),
     maxInstances: options.lod?.maxInstances ?? null,
     nodes: scene.nodes.length,
     edges: scene.edges.length,

@@ -182,10 +182,11 @@ export function buildPreset(scene: PlacedPreset): {
   readonly input: PlacedScene | GraphLayout;
   readonly placed: PlacedScene;
   readonly options: SceneOptions;
+  readonly labels?: typeof regionNames;
 } {
   if (scene === 'labels-sparse' || scene === 'labels-dense') {
     const { placed, labels } = streetMap(scene === 'labels-dense');
-    return { input: placed, placed, options: { labels } };
+    return { input: placed, placed, options: {}, labels };
   }
   if (scene === 'shared-corridors') {
     const layout = sharedCorridors();
@@ -201,10 +202,8 @@ export function buildPreset(scene: PlacedPreset): {
     return {
       input: layout,
       placed: layout.scene,
-      options: {
-        lod: { maxInstances: preset.maxInstances },
-        ...(scene === 'labels-regions' && { labels: regionNames }),
-      },
+      options: { lod: { maxInstances: preset.maxInstances } },
+      ...(scene === 'labels-regions' && { labels: regionNames }),
     };
   }
   let placed: PlacedScene;
@@ -253,11 +252,13 @@ export function preparePreset(scene: PlacedPreset): {
   placed: PlacedScene;
   snapshot: SceneSnapshot;
   options: SceneOptions;
+  labels?: typeof regionNames;
   specimenSource: SpecimenSource;
 } {
-  const { input, placed, options } = buildPreset(scene);
+  const { input, ...preset } = buildPreset(scene);
+  const { placed } = preset;
   const specimenSource = lodPresets[scene] === flatPreset ? flatSpecimens(placed) : placed;
-  return { placed, snapshot: packScene(input), options, specimenSource };
+  return { ...preset, snapshot: packScene(input), specimenSource };
 }
 
 export function fitScene(engine: Pick<Engine, 'fitBounds'>, snapshot: SceneSnapshot): void {

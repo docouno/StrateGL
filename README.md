@@ -15,7 +15,7 @@ To load regions as you navigate, try `/?scene=precomputed&mode=plan&drawer=contr
 
 Try [adaptive detail](docs/spatial-summaries.md) with `/?scene=lod-regions&mode=plan&motion=allow`. Zoom in, reverse partway, then move focus between the [two neighboring regions](docs/workbench.md#selectable-spatial-summaries). The focused region gets detail while the other stays on the map. Use `scene=lod-flat-100k` for a single large leaf.
 
-Try [map labels](docs/engine.md#map-labels) with `/?scene=labels-sparse&mode=plan`. Switch to isometric view to see Bay Springs move above the tower. Compare the same camera with **Labels** on and off in Controls.
+Try [map labels](docs/engine.md#map-labels) with `/?scene=labels-sparse&mode=plan`. Switch to isometric view to see Bay Springs move above the tower. Open `/?scene=labels-dense&mode=plan&names=multilingual` for Cyrillic, CJK, joined emoji and bidirectional text. Compare the same camera with **Labels** on and off in Controls. The [map font guide](docs/map-font.md) explains which scripts need fonts on the host.
 
 Use the [engine runtime guide](docs/engine.md) to mount a graph, navigate, and render live specimen previews. See [World packs and Assembly](docs/world-packs.md) to render Prisms and author a pack. See [Render backend](docs/render-backend.md) for a first frame, retained resources, and context recovery. See [Viewport camera and frame loop](docs/viewport.md) for a browser example, projection units and input handling. See [Spatial snapshots](docs/spatial-snapshots.md) for chunk ownership, the column format and a runnable Node example.
 
@@ -32,17 +32,16 @@ The initial setup downloads the pinned tools, container images, and dependencies
 ```sh
 make setup
 make doctor
-make check
-make test
-make build
-make package package=strategl
+make check test build package
 ```
 
-Run the packaging command from a clean Git checkout. It writes the npm tarball and a validation receipt to `packages/strategl/release/`. See the [Devkit project guide](.devkit/runtime/GUIDE.md) for additional commands and the dependency workflow.
+The combined command shares one library build across the four targets. During development, run `make check test build` or any of those targets individually. Packaging requires a clean Git checkout. Run `make package package=strategl` for packaging alone. The npm tarball and validation receipt go to `packages/strategl/release/`. See the [Devkit project guide](.devkit/runtime/GUIDE.md) for additional commands and the dependency workflow.
 
 ## Browser verification
 
-After `make setup`, run `make test-webgl`. It builds the Workbench and library, then runs the engine suites and the visual regressions against the production app in pinned Chromium with SwiftShader. The first run pulls a separate Playwright image. Results are stored under `.artifacts/webgl/`. See the [Workbench guide](docs/workbench.md) for snapshot updates and the hardware benchmark.
+After `make setup`, run `make test-webgl` for the full browser suite. It builds the Workbench and library, then runs engine tests, visual regressions and the 10k benchmark against the production build in pinned Chromium with SwiftShader. The first run pulls a separate Playwright image. Results are stored under `.artifacts/webgl/`.
+
+Pull requests targeting `main` and pushes to `main` run the workspace commands above in `quality` alongside three independent browser jobs. To reproduce a browser failure, run `make test-webgl group=engine`, `make test-webgl group=workbench` or `make test-webgl group=benchmark`. See the [Workbench guide](docs/workbench.md#verify-the-build) for test selection and snapshot updates. The required `verify` check needs all four jobs to pass. For a transient failure, rerun the failed jobs in GitHub Actions to repeat the affected checks and `verify`.
 
 Use `make test-opening` to [interact before placement finishes](docs/opening-matrix.md), `make opening-routes` to [compare route quality](docs/opening-study.md), and `make benchmark-opening` for [cold opening diagnostics](docs/opening-benchmark.md). The hardware timing gate requires a separate target laptop run.
 

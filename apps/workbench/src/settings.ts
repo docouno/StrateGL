@@ -32,6 +32,7 @@ export interface Settings {
   readonly night: boolean;
   readonly mono: boolean;
   readonly labels: boolean;
+  readonly names: 'base' | 'multilingual';
   readonly motion: 'system' | 'reduce' | 'allow';
   readonly preview: 'iso' | 'plan' | 'both';
   readonly previewTheme: 'inherit' | WorldTheme;
@@ -47,6 +48,7 @@ export const defaultSettings: Settings = {
   night: true,
   mono: false,
   labels: true,
+  names: 'base',
   motion: 'system',
   preview: 'both',
   previewTheme: 'inherit',
@@ -92,6 +94,7 @@ export function parseSettings(search: string): Settings {
     night: flag('night'),
     mono: flag('mono'),
     labels: flag('labels'),
+    names: choice('names', ['base', 'multilingual'], defaultSettings.names),
     motion: choice('motion', ['system', 'reduce', 'allow'], defaultSettings.motion),
     preview: choice('preview', ['iso', 'plan', 'both'], defaultSettings.preview),
     previewTheme: choice(

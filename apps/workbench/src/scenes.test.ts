@@ -9,22 +9,36 @@ it('keeps both street maps aligned across a chunk boundary with the same route a
   expect(dense.placed.corridors).toEqual(sparse.placed.corridors);
   expect(dense.placed.routes).toEqual(sparse.placed.routes);
   expect(dense.placed.placements).toEqual(expect.arrayContaining([...sparse.placed.placements]));
-  expect(dense.options.labels).toEqual(expect.arrayContaining([...sparse.options.labels!]));
-  expect(dense.options.labels!.length).toBeGreaterThan(30);
+  for (const names of ['base', 'multilingual'] as const) {
+    expect(dense.labels![names]).toEqual(expect.arrayContaining(sparse.labels![names]));
+    expect(dense.labels![names]).toHaveLength(dense.placed.nodes.length + 2);
+  }
   expect(sparse.snapshot.chunks.filter((c) => c.corridors.pathIndex.includes(0))).toHaveLength(2);
   expect(sparse.options.lod).toBeUndefined();
   expect(sparse.placed.nodes.find((n) => n.id === 'tower')?.attributes).toEqual({ metric: 1 });
 });
 
 it('gives region titles and exact items room without changing the neighbor workload', () => {
-  const { placed, options } = preparePreset('labels-regions');
+  const { placed, options, labels } = preparePreset('labels-regions');
   expect(placed).toEqual(buildPreset('lod-regions').placed);
   expect(options.lod?.maxInstances).toBe(2048);
   expect(
-    options.labels?.filter((label) => label.kind === 'container').map((label) => label.id),
+    labels!.base.filter((label) => label.kind === 'container').map((label) => label.id),
   ).toEqual(['P', 'L', 'R']);
-  expect(options.labels?.find((label) => label.id === 'l0')?.text).toBe('Mill');
+  expect(labels!.base.find((label) => label.id === 'l0')?.text).toBe('Mill');
 });
+
+it.each(['labels-sparse', 'labels-dense', 'labels-regions'] as const)(
+  'keeps owner identity and priority fixed across dictionaries for %s',
+  (scene) => {
+    const { base, multilingual } = preparePreset(scene).labels!;
+    expect(multilingual).toHaveLength(base.length);
+    for (const [i, { text, ...owner }] of base.entries()) {
+      expect(multilingual[i]).toMatchObject(owner);
+      expect(multilingual[i]!.text).not.toBe(text);
+    }
+  },
+);
 
 it('builds the 10k workload with reproducible ordered nodes, routes and a separate landmark', () => {
   const first = buildPreset('prisms-10k').placed;

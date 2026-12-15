@@ -150,9 +150,12 @@ it('toggles names in place and respects the hidden state across scene changes', 
     lod: { maxInstances: 2048 },
   });
   session.apply({ ...settings, labels: true });
+  session.apply({ ...settings, names: 'multilingual', labels: true }, 'navigate');
+  session.apply({ ...settings, names: 'multilingual' });
   session.apply(settings);
   expect(engine.setLabels.mock.calls).toEqual([
     [expect.arrayContaining([expect.objectContaining({ id: 'L', text: 'Bay' })])],
+    [expect.arrayContaining([expect.objectContaining({ id: 'L', text: '北京' })])],
     [[]],
   ]);
   expect(engine.setScene).not.toHaveBeenCalled();
