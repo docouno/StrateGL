@@ -1210,13 +1210,38 @@ function volumeHit(geometryRevision: number, scratch: Scratch, id: string): Pick
   const ci = scratch.bestChunk;
   const oi = scratch.bestObject;
   const nodes = scratch.bestNodeCount;
-  const kind = (peak ? peak.landmarkKind === undefined : oi < nodes) ? 'nodes' : 'landmarks';
-  const fragmentIndex = peak ? peak.fragmentIndex : scratch.bestFragmentIndex;
-  const fragmentId = peak ? peak.fragmentId : scratch.bestFragment!.fragmentId;
-  const containerId = (peak ?? scratch.bestEntity!).containerId;
+  const kind = peak
+    ? (peak.address?.kind ?? (peak.landmarkKind === undefined ? 'nodes' : 'landmarks'))
+    : oi < nodes
+      ? 'nodes'
+      : 'landmarks';
   const address = peak
     ? peak.address && Object.freeze({ ...peak.address })
     : Object.freeze({ chunk: ci, kind, row: kind === 'nodes' ? oi : oi - nodes });
+  let fragmentIndex: number;
+  let fragmentId: string;
+  let containerId: string;
+  let landmarkKind: string | undefined;
+  if (!peak) {
+    fragmentIndex = scratch.bestFragmentIndex;
+    fragmentId = scratch.bestFragment!.fragmentId;
+    containerId = scratch.bestEntity!.containerId;
+    landmarkKind = scratch.bestLandmarkKind;
+  } else if (address) {
+    // Resolve a promoted row from the same tables as the interaction target.
+    const { chunk, row } = address;
+    const columns = scratch.chunks[chunk]![kind];
+    fragmentIndex = columns.fragmentIndex[row]!;
+    const fragment = scratch.fragments[fragmentIndex]!;
+    fragmentId = fragment.fragmentId;
+    containerId = fragment.logicalContainerId;
+    if (kind === 'landmarks') {
+      landmarkKind = scratch.landmarks[columns.entityIndex[row]!]!.kind;
+    }
+  } else {
+    // A standalone overview has no resident rows.
+    ({ fragmentIndex, fragmentId, containerId, landmarkKind } = peak);
+  }
   const face = scratch.bestFace;
   const hit: PickResult =
     kind === 'nodes'
@@ -1236,7 +1261,7 @@ function volumeHit(geometryRevision: number, scratch: Scratch, id: string): Pick
           id,
           storage: 'snapshot',
           geometryRevision,
-          landmarkKind: peak ? peak.landmarkKind! : scratch.bestLandmarkKind!,
+          landmarkKind: landmarkKind!,
           containerId,
           fragmentId,
           fragmentIndex,

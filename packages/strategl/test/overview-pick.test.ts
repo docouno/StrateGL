@@ -155,6 +155,23 @@ it('pauses inside a single wide region during both overview build and validation
   expect(reads).toBe(cells.length);
 });
 
+it('resolves promoted metadata from the same resident row as detail hits', () => {
+  const { overview, a, hit } = setup();
+  // Metadata observed during summary construction can be transient.
+  Object.assign(overview.model.regions[a]!.peak!, {
+    fragmentId: 'temporary',
+    containerId: 'temporary',
+    landmarkKind: 'temporary',
+  });
+  expect(hit(16, 3.25)).toMatchObject({
+    kind: 'landmark',
+    id: 'tower',
+    containerId: 'child',
+    fragmentId: 'p:child',
+    landmarkKind: 'marker',
+  });
+});
+
 it('filters hidden leaves and fragments before choosing the winner on shared pages and edges', () => {
   const { scene, level, a, child, camera, at, hit } = setup();
   const region = { kind: 'container', id: 'A', fragmentId: 'p:A', fragmentIndex: 1 };

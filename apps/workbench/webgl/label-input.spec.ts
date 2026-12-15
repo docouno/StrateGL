@@ -921,3 +921,56 @@ test('uses the same object row for late names, patches and picking', async ({ pa
   });
   expect(result).toEqual({ same: true, row: 0, minU: 1 });
 });
+
+test('keeps promoted hits valid when binding a container label reads the fragment table', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const fixture = await page.evaluateHandle(() => {
+    const { layout, mount } = window.runtimeLab;
+    const packed = layout.packScene(
+      layout.layoutGraph({
+        containers: [{ id: 'P', parentId: null }],
+        nodes: [{ id: 'A', containerId: 'P' }],
+        landmarks: [],
+        edges: [],
+      }).scene,
+    );
+    let binding = false;
+    const engine = mount({
+      scene: {
+        ...packed,
+        get fragments() {
+          if (binding) {
+            Object.assign(packed.fragments[0]!, { fragmentId: 'updated' });
+          }
+          return packed.fragments;
+        },
+      },
+      lod: { maxInstances: 1000 },
+      viewMode: 'plan',
+    });
+    engine.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 1.75 }, 0);
+    return {
+      bind(this: void) {
+        binding = true;
+        engine.setLabels([{ kind: 'container', id: 'P', text: 'Sky', priority: 1 }]);
+        binding = false;
+        return window.runtimeLab.step().detail;
+      },
+    };
+  });
+  await startFrames(page);
+  expect(await fixture.evaluate(({ bind }) => bind())).toBe('summary');
+  await page.mouse.move(320, 210);
+  await page.mouse.click(320, 210);
+  const state = await page.evaluate(() => {
+    const { hoveredId, selection } = window.runtimeLab.engine.interaction;
+    return { hoveredId, selection };
+  });
+  expect(errors).toEqual([]);
+  expect(state).toEqual({ hoveredId: 'A', selection: ['A'] });
+  await fixture.dispose();
+});
