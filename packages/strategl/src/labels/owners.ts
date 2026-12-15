@@ -148,8 +148,8 @@ export interface LabelInput {
   readonly corridors: ReadonlyMap<string, number>;
 }
 
-/** Corridor IDs are supplied by the host. Finish reading their getters before
- * validating the candidate and resolving any of its owners. */
+/** Read the host's corridor keys before indexing the snapshot. Their
+ * getters can change the candidate. Verify the mapping again at commit. */
 export function readLabelInput(
   labels: readonly MapLabel[],
   snapshot: SceneSnapshot,
@@ -164,18 +164,23 @@ export function readLabelInput(
       check(Object.hasOwn(ids, i), 'Missing corridor ID');
       unique(corridors, ids[i]!, i, 'corridor ID');
     }
-    // A key getter may have replaced the table along with the geometry.
-    // The positions we just read must still refer to the same corridors.
-    const current = snapshot.corridorIds;
-    if (current !== ids) {
-      const error = 'Corridor IDs changed during preparation';
-      check(current.length === corridors.size, error);
-      for (const [id, i] of corridors) {
-        check(Object.hasOwn(current, i) && current[i] === id, error);
-      }
-    }
   }
   return { labels, corridors };
+}
+
+// Later snapshot reads or teardown of the previous source can change
+// existing entries in place. Validate their positions at installation.
+export function assertCorridorIds(snapshot: SceneSnapshot, input: LabelInput | undefined): void {
+  const keys = input?.corridors;
+  if (!keys?.size) {
+    return;
+  }
+  const ids = snapshot.corridorIds;
+  const error = 'Scene changed during preparation';
+  check(ids.length === keys.size, error);
+  for (let i = 0; i < keys.size; i++) {
+    check(Object.hasOwn(ids, i) && keys.get(ids[i]!) === i, error);
+  }
 }
 
 function pageAt(pages: Map<number, Page>, index: number): Page {

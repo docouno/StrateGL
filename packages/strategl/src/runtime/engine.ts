@@ -1,4 +1,9 @@
-import { check, isAttachedArrayBuffer, typedArrayBuffer } from '../guards.js';
+import {
+  assertBuffersAttached,
+  check,
+  isAttachedArrayBuffer,
+  typedArrayBuffer,
+} from '../guards.js';
 import {
   attachRuntimeAccessibility,
   type AccessibilityHandle,
@@ -16,7 +21,13 @@ import {
   type SelectionMode,
 } from '../interaction/controller.js';
 import { pickScene, type PressGeometry } from '../interaction/pick.js';
-import { copyLabels, readLabelInput, type MapLabel } from '../labels/owners.js';
+import {
+  assertCorridorIds,
+  copyLabels,
+  readLabelInput,
+  type LabelInput,
+  type MapLabel,
+} from '../labels/owners.js';
 import { prepareLabels } from '../labels/placement.js';
 import {
   assertAttached,
@@ -293,19 +304,54 @@ function sameStyle(scene: ExplicitSceneBinding, style: ReturnType<typeof readSce
   return true;
 }
 
+function assertSnapshotUnchanged(
+  next: SceneSnapshot,
+  revisions: readonly number[],
+  input: LabelInput | undefined,
+): void {
+  const message = 'Scene changed during preparation';
+  const buffers: ArrayBuffer[] = [];
+  try {
+    const chunks = next.chunks;
+    check(chunks.length === revisions.length, message);
+    readGeometryColumns(next.corridorSpans, 'pathSpan', buffers);
+    readGeometryColumns(next.edgeSpans, 'pathSpan', buffers);
+    for (const chunk of chunks) {
+      readGeometryColumns(chunk.ground, 'ground', buffers);
+      readGeometryColumns(chunk.corridors, 'section', buffers);
+      readGeometryColumns(chunk.edges, 'section', buffers);
+    }
+    // Reading the geometry may rename a path. Conversely, reading a key
+    // may edit the candidate or detach one of the buffers just inspected.
+    assertCorridorIds(next, input);
+    for (let i = 0; i < revisions.length; i++) {
+      const c = chunks[i]!;
+      check(
+        c.attributeRevision === revisions[i] &&
+          isAttachedArrayBuffer(typedArrayBuffer(c.origin)) &&
+          readObjectColumns(c.nodes, null) !== false &&
+          readObjectColumns(c.landmarks, null) !== false,
+        message,
+      );
+    }
+    assertBuffersAttached(buffers, message);
+  } catch {
+    throw new RangeError(message);
+  }
+}
+
 function prepareSnapshot(
   snapshot: SceneSnapshot,
   world: CompiledWorldPack,
   namespace: string,
   style: ReturnType<typeof readSceneStyle>,
-  names: readonly MapLabel[],
+  input: LabelInput | undefined,
   previous?: ExplicitSceneBinding,
 ): ExplicitSceneBinding {
-  const input = readLabelInput(names, snapshot);
   const binding = prepareScene(snapshot, world, namespace, style);
   binding.labels = prepareLabels(input, binding, previous?.labels);
   if (input) {
-    assertAttached(buildTargetIndex(snapshot, binding.targets));
+    assertSnapshotUnchanged(snapshot, binding.chunkRevisions, input);
   }
   return binding;
 }
@@ -469,7 +515,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         world,
         'scene:0',
         readSceneStyle(options.containerAccents, options.lod),
-        sceneLabels(options),
+        readLabelInput(sceneLabels(options), snapshot),
       )
     : null;
   if (snapshot && scene?.kind === 'explicit') {
@@ -1469,31 +1515,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     return { previous, overlay, pending, pose };
   }
 
-  function assertSnapshotUnchanged(next: SceneSnapshot, revisions: readonly number[]): void {
-    const scratch: ArrayBuffer[] = [];
-    try {
-      readGeometryColumns(next.corridorSpans, 'pathSpan', scratch);
-      readGeometryColumns(next.edgeSpans, 'pathSpan', scratch);
-      check(next.chunks.length === revisions.length, 'Scene changed during preparation');
-      for (let i = 0; i < revisions.length; i++) {
-        const c = next.chunks[i]!;
-        check(
-          c.attributeRevision === revisions[i] &&
-            isAttachedArrayBuffer(typedArrayBuffer(c.origin)) &&
-            readObjectColumns(c.nodes, null) !== false &&
-            readObjectColumns(c.landmarks, null) !== false,
-          'Scene changed during preparation',
-        );
-        scratch.length = 0;
-        readGeometryColumns(c.ground, 'ground', scratch);
-        readGeometryColumns(c.corridors, 'section', scratch);
-        readGeometryColumns(c.edges, 'section', scratch);
-      }
-    } catch {
-      throw new RangeError('Scene changed during preparation');
-    }
-  }
-
   function clearGraph(
     previous: ReturnType<typeof graphHost.takeForExplicitScene>,
     next?: ReturnType<typeof graphHost.takeForExplicitScene>,
@@ -1605,6 +1626,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     }
     const input = readLabelInput(names, current.snapshot);
     const next = prepareLabels(input, current, current.labels);
+    assertCorridorIds(current.snapshot, input);
     assertAttached(buildTargetIndex(current.snapshot, current.targets));
     check(
       !disposed && labelRevision === rev && scene === current,
@@ -2145,7 +2167,8 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return;
     }
     check(!!previous || !borrowed.has(next), 'Scene is already mounted');
-    const prepared = prepareSnapshot(next, world, 'scene:' + (rev + 1), style, names, previous);
+    const input = readLabelInput(names, next);
+    const prepared = prepareSnapshot(next, world, 'scene:' + (rev + 1), style, input, previous);
     if (disposed || token !== lifetime || backendFailed()) {
       return;
     }
@@ -2165,7 +2188,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           return;
         }
         const afterClearRev = generation;
-        assertSnapshotUnchanged(next, prepared.chunkRevisions);
+        assertSnapshotUnchanged(next, prepared.chunkRevisions, input);
         if (
           disposed ||
           token !== lifetime ||
@@ -2208,7 +2231,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
-    assertSnapshotUnchanged(next, prepared.chunkRevisions);
+    assertSnapshotUnchanged(next, prepared.chunkRevisions, input);
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
@@ -2321,7 +2344,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         nextWorld,
         'scene:' + (rev + 1),
         { accents: current.accents, budget: current.lod?.budget },
-        current.labels?.labels ?? [],
+        readLabelInput(current.labels?.labels ?? [], current.snapshot),
         current,
       );
       if (disposed || token !== lifetime || backendFailed()) {

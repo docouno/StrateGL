@@ -1377,6 +1377,41 @@ test('rejects setScene when worker teardown detaches the replacement snapshot bu
   expect(result).toEqual({ message: 'Scene changed during preparation', target: null });
 });
 
+test('rechecks corridor names after the previous graph worker stops', async ({ page }) => {
+  const handle = await overview(page);
+  const result = await handle.evaluate(({ engine, hooks }) => {
+    const { layout, scene } = window.runtimeLab;
+    const corridorIds = ['road'];
+    const next = {
+      ...layout.packScene({
+        ...scene(),
+        corridors: [
+          {
+            id: 'road',
+            points: [
+              { u: 0, v: 5 },
+              { u: 15, v: 5 },
+            ],
+          },
+        ],
+      }),
+      corridorIds,
+    };
+    hooks.onTerminate = () => {
+      corridorIds[0] = 'other';
+    };
+    try {
+      engine.setScene(next, {
+        labels: [{ kind: 'corridor', id: 'road', text: 'Way', priority: 1 }],
+      });
+    } catch (error) {
+      return [error instanceof RangeError, corridorIds[0], engine.interaction.getTarget('test-0')];
+    }
+    return 'accepted';
+  });
+  expect(result).toEqual([true, 'other', null]);
+});
+
 test('hashes compiled WorldPack snapshot independently of post-mount host mutations', async ({
   page,
 }) => {

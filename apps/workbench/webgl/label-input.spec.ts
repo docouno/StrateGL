@@ -545,7 +545,7 @@ test('resolves names against the final snapshot after reading corridor IDs', asy
   });
   expect(result).toEqual([
     'Unknown container label owner',
-    'Corridor IDs changed during preparation',
+    'Scene changed during preparation',
     'test-0',
     'Q',
   ]);
@@ -660,4 +660,71 @@ test('one name does not rescan unrelated node IDs', async ({ page }) => {
   });
   expect(result.plain).toBeGreaterThan(0);
   expect(result.named).toBe(result.plain);
+});
+
+test('rejects renamed corridors and changed heights before publishing the candidate', async ({
+  page,
+}) => {
+  await runtimePage(page, { manual: true });
+  const result = await page.evaluate(() => {
+    const { layout, mount, scene } = window.runtimeLab;
+    const engine = mount({ scene: layout.packScene(scene()) });
+    function attempt(when: 'keys' | 'chunks' | 'anchors') {
+      const corridorIds = ['road', 'spur'];
+      const packed = layout.packScene({
+        ...scene(0, 1),
+        corridors: corridorIds.map((id, i) => ({
+          id,
+          points: [
+            { u: 0, v: 5 + i },
+            { u: 15, v: 5 + i },
+          ],
+        })),
+      });
+      const editor = layout.openSnapshot(packed);
+      if (when === 'keys') {
+        Object.defineProperty(corridorIds, 1, {
+          get() {
+            corridorIds[0] = 'other';
+            return 'spur';
+          },
+        });
+      }
+      let reads = 0;
+      const next = {
+        ...packed,
+        corridorIds,
+        get chunks() {
+          if (when === 'chunks') {
+            corridorIds[0] = 'other';
+          }
+          return packed.chunks;
+        },
+        get corridorSpans() {
+          // One read for validation, one for the ground, then the label anchor.
+          if (when === 'anchors' && ++reads === 3) {
+            editor.patchAttribute('test-0', 'metric', 1);
+          }
+          return packed.corridorSpans;
+        },
+      };
+      try {
+        engine.setScene(next, {
+          labels: [
+            { kind: 'corridor', id: 'road', text: 'Way', priority: 2 },
+            { kind: 'node', id: 'test-0', text: 'Tower', priority: 1 },
+          ],
+        });
+      } catch (error) {
+        return [(error as Error).message, engine.interaction.getTarget('test-1')?.id];
+      }
+      return 'accepted';
+    }
+    return [attempt('keys'), attempt('chunks'), attempt('anchors')];
+  });
+  expect(result).toEqual([
+    ['Scene changed during preparation', 'test-1'],
+    ['Scene changed during preparation', 'test-1'],
+    ['Scene changed during preparation', 'test-1'],
+  ]);
 });
