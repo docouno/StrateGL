@@ -31,10 +31,11 @@ export function listenForAbort(
     typeof AbortSignal !== 'undefined' && source instanceof AbortSignal
       ? AbortSignal.any([source])
       : source;
+  const aborted = dependent.aborted;
   if (lifetime.aborted) {
     return;
   }
-  if (dependent.aborted) {
+  if (aborted) {
     abort();
     return;
   }
@@ -45,25 +46,35 @@ export function listenForAbort(
     }
     released = true;
     lifetime.removeEventListener('abort', release);
+    detach();
+  }
+  function detach(): void {
     try {
       dependent.removeEventListener('abort', abort);
     } catch {
       // A broken host signal must not block teardown or release of owned resources.
     }
   }
+  // The host can end the lifetime inside addEventListener, before or
+  // after attaching the listener. Detach immediately and cover a late
+  // attachment once the call returns, even if it throws.
+  lifetime.addEventListener('abort', release, { once: true });
+  let added = false;
   try {
-    // A custom signal can end the lifetime before it finishes registering the listener.
     dependent.addEventListener('abort', abort, { once: true });
-    lifetime.addEventListener('abort', release, { once: true });
-  } catch (error) {
-    release();
-    throw error;
+    added = true;
+  } finally {
+    if (released) {
+      detach();
+    } else if (!added) {
+      release();
+    }
   }
-  if (lifetime.aborted) {
-    release();
+  const cancelled = !released && dependent.aborted;
+  if (released) {
     return;
   }
-  if (dependent.aborted) {
+  if (cancelled) {
     release();
     abort();
     return;

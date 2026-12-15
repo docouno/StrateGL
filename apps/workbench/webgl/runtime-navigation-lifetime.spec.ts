@@ -868,6 +868,55 @@ for (const replacement of ['snapshot', 'graph'] as const) {
   );
 }
 
+for (const timing of ['before', 'after'] as const) {
+  test(
+    'dispose inside addEventListener ' + timing + ' attaching the listener',
+    async ({ page }) => {
+      await pyramidPage(page);
+      await ready(page);
+      const surface = page.getByRole('application');
+      await surface.focus();
+      const proof = await surface.evaluate(async (element, timing) => {
+        const { engine } = window.runtimeLab;
+        const listeners = new Set<() => void>();
+        let atBlur: number | undefined;
+        element.addEventListener('blur', () => {
+          atBlur = listeners.size;
+          for (const listener of listeners) {
+            listener();
+          }
+        });
+        const command = engine.pyramid!.reveal('n1', {
+          signal: {
+            get aborted() {
+              return atBlur !== undefined;
+            },
+            addEventListener(_type, listener) {
+              if (timing === 'before') {
+                engine.dispose();
+              }
+              listeners.add(listener);
+              if (timing === 'after') {
+                engine.dispose();
+              }
+            },
+            removeEventListener(_type, listener) {
+              listeners.delete(listener);
+            },
+          },
+        });
+        return {
+          atBlur,
+          remaining: listeners.size,
+          lookups: window.pyramidLab.locates.length,
+          outcome: await command,
+        };
+      }, timing);
+      expect(proof).toEqual({ atBlur: 0, remaining: 0, lookups: 0, outcome: 'cancelled' });
+    },
+  );
+}
+
 for (const trigger of [
   'direct',
   'after revoke',
