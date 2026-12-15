@@ -124,6 +124,7 @@ export function createPyramidCache(
   let priceRevision = 0;
   let soleRoof: number | null = null;
   const used = new Set<number>();
+  const arrivals = new Set<number>();
   const demand = new Set<number>();
   const ordered: number[] = [];
   const selected = new Set<string>();
@@ -165,8 +166,15 @@ export function createPyramidCache(
     }
   }
 
-  function protect(): Protection {
+  function protect(forView: boolean): Protection {
     const charge = store.protect(root, used, selected);
+    // Give visible replies one frame to compete for coverage. An explicit
+    // route can reclaim them until that frame actually uses them.
+    if (forView) {
+      for (const id of arrivals) {
+        store.retain(charge, id, true);
+      }
+    }
     charge.total.bytes += reservedBytes;
     charge.total.records += reservedRecords;
     for (const { entry } of pending.values()) {
@@ -189,6 +197,7 @@ export function createPyramidCache(
 
   function suspendProbes(part: PyramidPart): void {
     const id = part.ref.partId;
+    arrivals.delete(id);
     const needs: Charge[] = [];
     const retry: Charge[] = [];
     let children: Map<number, ProbeStep> | undefined;
@@ -367,9 +376,8 @@ export function createPyramidCache(
     store.insert(part);
     resume(part);
     release(attempt);
-    // Keep an arriving visible packet until one full frame has evaluated it.
     if (demand.has(id)) {
-      used.add(id);
+      arrivals.add(id);
     }
     if (route && route.waiting !== null) {
       advance(route);
@@ -502,7 +510,7 @@ export function createPyramidCache(
       store.residentBytes + reservedBytes + ref.byteLength > source.cache.maxBytes ||
       store.residentRecords + reservedRecords + ref.recordCount > source.cache.maxRecords
     ) {
-      const charge = shared ? shared() : protect();
+      const charge = shared ? shared() : protect(false);
       const evicted: number[] = [];
       const result = store.makeRoom(
         entry,
@@ -576,7 +584,7 @@ export function createPyramidCache(
     // Reuse the common protection cost across refusals. An accepted read
     // can reenter the host, so the next candidate needs a fresh snapshot.
     let charge: Protection | undefined;
-    const shared = () => (charge ??= protect());
+    const shared = () => (charge ??= protect(true));
     // First offer one request per parent, then fill remaining slots in LOD order.
     const parents = new Set<number>();
     for (const [id, { entry }] of pending) {
@@ -756,6 +764,7 @@ export function createPyramidCache(
     for (const id of coverage.deferred) {
       refusals.set(id, 'price');
     }
+    arrivals.clear();
     used.clear();
     for (const id of presented) {
       used.add(id);
@@ -977,6 +986,7 @@ export function createPyramidCache(
   let aborting: AbortController[] | undefined;
   function dispose(beforeAbort?: () => void): void {
     disposed = true;
+    arrivals.clear();
     used.clear();
     demand.clear();
     ordered.length = 0;

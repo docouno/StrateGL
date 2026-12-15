@@ -455,6 +455,24 @@ it('bounds rejected probes by a stable frontier, yet allows another region to re
   expect(reads.map(({ id }) => id)).toEqual([a, b, a]);
 });
 
+it('keeps an arriving probe until its first frame despite a visibility retry', async () => {
+  const { runtime, ids, reads } = prepare(leaves(), 1);
+  const a = ids[0]!;
+  const b = ids[1]!;
+  runtime.commit(cut(1, [a, b]), []);
+  reads[0]!.fail();
+  await settle();
+  runtime.commit(cut(1, [a, b]), []);
+  reads[1]!.succeed();
+  await settle();
+  runtime.retry();
+  expect(reads.map(({ id }) => id)).toEqual([a, b]);
+  expect(runtime.parts.has(b)).toBe(true);
+  expect(runtime.detail()).toMatchObject({ failed: 0, budgetBlocked: 1 });
+  runtime.commit(cut(1, [a], [], { missed: [b] }), []);
+  expect(reads.map(({ id }) => id)).toEqual([a, b, a]);
+});
+
 it('walks only the missing half-open intervals, including a peak whose terminal is cold', async () => {
   const { runtime, reads, locate, reveal, opened } = prepare(summaryGraph());
   const a = opened.children.find(({ summary }) => summary.id === 'A')!;
@@ -1129,6 +1147,68 @@ function roofMap(
     cache,
   };
 }
+
+function routeAndProbe(axis: keyof PyramidLimits, visible = false) {
+  // The cache fits P and either A or B. Only A's summary reaches the edge view.
+  const map = roofMap(['PB', 'A'], 'PB', {
+    onlyLimit: axis,
+    heights: { A: [4, 5, 6], B: [4, 5, 6, 4, 5] },
+  });
+  map.camera.setViewMode('plan');
+  map.camera.flyTo({ centerU: visible ? 14 : 12, centerV: visible ? 3 : 0.5, zoom: 128 }, 0);
+  map.frame();
+  expect(map.requests()).toBe('A');
+  return map;
+}
+
+it.each([
+  { axis: 'maxBytes', probe: 'arrived' },
+  { axis: 'maxRecords', probe: 'arrived' },
+  { axis: 'maxBytes', probe: 'pending' },
+  { axis: 'maxRecords', probe: 'pending' },
+  { axis: 'maxBytes', probe: 'missed' },
+] as const)('reserves the route through P with probe A $probe ($axis)', async ({ axis, probe }) => {
+  const { runtime, frame, reply, requests, reads, id, revealRow } = routeAndProbe(axis);
+  const target = revealRow();
+  expect(requests()).toBe('AP');
+  if (probe !== 'pending') {
+    await reply('A');
+    expect(runtime.parts.has(id('A'))).toBe(true);
+  }
+  if (probe === 'missed') {
+    expect(frame().lod.coverage.missed).toEqual([id('A')]);
+  }
+  await reply('P');
+  if (probe === 'pending') {
+    expect(reads[0]!.signal.aborted).toBe(true);
+    reads[0]!.succeed();
+  }
+  expect(requests()).toBe('APB');
+  await reply('B');
+  expect(await target.result).toMatchObject({ object: { id: 'B0' } });
+  expect(runtime.parts.has(id('A'))).toBe(false);
+  expect(runtime.detail()).toMatchObject({ pending: 0, evictions: probe === 'pending' ? 0 : 1 });
+  target.cancel();
+});
+
+it.each(['selected', 'presented'])(
+  'protects a %s probe from the next route step',
+  async (owner) => {
+    const map = routeAndProbe('maxBytes', owner === 'presented');
+    if (owner === 'selected') {
+      map.runtime.select(['A2']); // Pin the peak before its exact row arrives.
+    }
+    const target = map.revealRow();
+    await map.reply('A');
+    if (owner === 'presented') {
+      expect(map.frame().lod.used).toContain(map.id('A'));
+    }
+    await map.reply('P');
+    expect(map.requests()).toBe('AP');
+    expect(await target.result).toBe('budget');
+    expect(map.runtime.parts.has(map.id('A'))).toBe(true);
+  },
+);
 
 function planEdge(axis: keyof PyramidLimits, maxInstances: number, parent = '') {
   const heights = Array<number>(8).fill(4);
