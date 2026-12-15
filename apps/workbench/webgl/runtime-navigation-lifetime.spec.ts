@@ -882,17 +882,31 @@ async function holdVisibleReads(page: Page) {
   return surface;
 }
 
-for (const timing of ['before', 'after'] as const) {
+for (const timing of ['before', 'after', 'read error'] as const) {
   test(
-    'dispose inside addEventListener ' + timing + ' attaching the listener',
+    timing === 'read error'
+      ? 'detaches the reveal listener before a signal read error triggers disposal'
+      : 'dispose inside addEventListener ' + timing + ' attaching the listener',
     async ({ page }) => {
       const surface = await holdVisibleReads(page);
       const proof = await surface.evaluate(async (element, timing) => {
         const { engine } = window.runtimeLab;
+        const lab = window.pyramidLab;
         const listeners = new Set<() => void>();
+        let atError: number | undefined;
         let atReadAbort: number | undefined;
         let atBlur: number | undefined;
-        window.pyramidLab.calls[1]!.signal.addEventListener('abort', () => {
+        if (timing === 'read error') {
+          lab.onState = () => {
+            const state = engine.getStats().pyramid;
+            if (state?.state === 'ready' && state.detail.lastError) {
+              delete lab.onState;
+              atError = listeners.size;
+              engine.dispose();
+            }
+          };
+        }
+        lab.calls[1]!.signal.addEventListener('abort', () => {
           atReadAbort = listeners.size;
         });
         element.addEventListener('blur', () => {
@@ -904,6 +918,9 @@ for (const timing of ['before', 'after'] as const) {
         const command = engine.pyramid!.reveal('n1', {
           signal: {
             get aborted() {
+              if (timing === 'read error' && listeners.size) {
+                throw new Error('Cannot read aborted after registration');
+              }
               return atBlur !== undefined;
             },
             addEventListener(_type, listener) {
@@ -921,19 +938,21 @@ for (const timing of ['before', 'after'] as const) {
           },
         });
         return {
+          atError,
           atReadAbort,
           atBlur,
           remaining: listeners.size,
-          lookups: window.pyramidLab.locates.length,
+          lookups: lab.locates.length,
           outcome: await command,
         };
       }, timing);
       expect(proof).toEqual({
+        atError: timing === 'read error' ? 0 : undefined,
         atReadAbort: 0,
         atBlur: 0,
         remaining: 0,
         lookups: 0,
-        outcome: 'cancelled',
+        outcome: timing === 'read error' ? 'error' : 'cancelled',
       });
     },
   );

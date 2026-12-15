@@ -1177,15 +1177,25 @@ it('validates AbortSignalLike and reads signal/worldPack once in createWorkerTra
   expect(completed).toBe(false);
 });
 
-it.each(['none', 'before', 'after'])(
-  'cleans up when the host throws during registration (cancellation: %s)',
-  (cancel) => {
+it.each([
+  { failure: 'add', cancel: 'none' },
+  { failure: 'add', cancel: 'before' },
+  { failure: 'add', cancel: 'after' },
+  { failure: 'read', cancel: 'none' },
+])(
+  'cleans up when the host throws during registration ($failure, cancellation: $cancel)',
+  ({ failure, cancel }) => {
     const lifetime = new AbortController();
     const listeners = new Set<() => void>();
     const abort = vi.fn();
     const observed: number[] = [];
     const signal = {
-      aborted: false,
+      get aborted() {
+        if (failure === 'read' && listeners.size) {
+          throw new Error('Registration failed');
+        }
+        return false;
+      },
       addEventListener(_type: 'abort', listener: () => void) {
         if (cancel === 'before') {
           lifetime.abort();
@@ -1195,13 +1205,16 @@ it.each(['none', 'before', 'after'])(
           lifetime.abort();
           observed.push(listeners.size);
         }
-        throw new Error('Registration failed');
+        if (failure === 'add') {
+          throw new Error('Registration failed');
+        }
       },
       removeEventListener: vi.fn((_type: 'abort', listener: () => void) => {
         listeners.delete(listener);
       }),
     };
     expect(() => listenForAbort(signal, abort, lifetime.signal)).toThrow('Registration failed');
+    expect(abort).not.toHaveBeenCalled();
     expect(observed).toEqual(cancel === 'after' ? [0] : []);
     expect(signal.removeEventListener).toHaveBeenCalledTimes(cancel === 'none' ? 1 : 2);
     expect(signal.removeEventListener).toHaveBeenCalledWith('abort', abort);

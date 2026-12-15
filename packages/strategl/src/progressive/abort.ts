@@ -59,18 +59,21 @@ export function listenForAbort(
   // after attaching the listener. Detach immediately and cover a late
   // attachment once the call returns, even if it throws.
   lifetime.addEventListener('abort', release, { once: true });
-  let added = false;
+  let cancelled: boolean;
   try {
-    dependent.addEventListener('abort', abort, { once: true });
-    added = true;
-  } finally {
-    if (released) {
-      detach();
-    } else if (!added) {
-      release();
+    try {
+      dependent.addEventListener('abort', abort, { once: true });
+    } finally {
+      if (released) {
+        detach();
+      }
     }
+    cancelled = !released && dependent.aborted;
+  } catch (error) {
+    // Registration owns both listeners until the last host read succeeds.
+    release();
+    throw error;
   }
-  const cancelled = !released && dependent.aborted;
   if (released) {
     return;
   }
