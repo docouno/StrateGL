@@ -192,12 +192,16 @@ export class PerfMonitor {
       this.scheduleQuiet();
     }
 
-    // The engine clears its in-progress flag after returning from onFrame.
+    // The engine publishes map demand and clears its drawing flag after onFrame.
     queueMicrotask(() => {
       if (this.source !== source || this.frameStats !== stats || this.quiet) {
         return;
       }
-      this.refresh(source.getStats());
+      const completed = source.getStats();
+      if (completed.frameId === stats.frameId) {
+        this.frameStats = completed;
+        this.refresh(completed);
+      }
     });
   }
 

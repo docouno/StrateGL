@@ -112,8 +112,8 @@ export function registerProvider(server, properties) {
     } else if (message.type === 'getRequests') {
       process.send({ id: message.id, requests: [...server.requests] });
     } else if (message.type === 'control') {
-      server.control(message.command, message.partId);
-      process.send({ id: message.id });
+      const result = server.control(message.command, message.partId);
+      process.send({ id: message.id, result });
     } else if (message.type === 'close') {
       server.close();
       process.send({ id: message.id }, () => process.exit(0));

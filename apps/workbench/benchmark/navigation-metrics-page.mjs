@@ -51,10 +51,29 @@ export function observeNavigation() {
         startedMs: performance.now(),
         cache: cache(stats),
       });
-      options?.signal?.addEventListener(
-        'abort',
-        () => out.aborts.push({ id, atMs: performance.now() }),
-        { once: true },
+      // The installation signal can outlive a delivered root. Count an
+      // interrupted fetch or stream, never the later revocation itself.
+      function interrupted() {
+        if (options.signal.aborted) {
+          out.aborts.push({ id, atMs: performance.now() });
+        }
+      }
+      return fetch.call(this, url, options).then(
+        (response) => {
+          if (response.body) {
+            const getReader = response.body.getReader;
+            response.body.getReader = function (...args) {
+              const reader = getReader.apply(this, args);
+              void reader.closed.catch(interrupted);
+              return reader;
+            };
+          }
+          return response;
+        },
+        (error) => {
+          interrupted();
+          throw error;
+        },
       );
     }
     return fetch.call(this, url, options);
@@ -66,6 +85,8 @@ export function observeNavigation() {
   let handles = new WeakMap();
   const meshes = new WeakMap();
   const bound = new Map();
+  const uniforms = new WeakMap();
+  let originU, originV, upload;
   let serial = 0;
   let liveBuffers = 0;
   let vao;
@@ -90,7 +111,26 @@ export function observeNavigation() {
     }
   });
   tap('bindBuffer', ([target, buffer]) => bound.set(target, handles.get(buffer)));
-  tap('bindVertexArray', ([next]) => (vao = next));
+  tap('bindVertexArray', ([next]) => {
+    vao = next;
+    upload = undefined;
+  });
+  tap('getUniformLocation', ([, name], location) => {
+    if (location) {
+      uniforms.set(location, name);
+    }
+  });
+  tap('uniform2f', ([location, u, v]) => {
+    switch (uniforms.get(location)) {
+      case 'u_origin':
+        originU = u;
+        originV = v;
+        break;
+      case 'u_originResidual':
+        originU += u;
+        originV += v;
+    }
+  });
   tap('deleteBuffer', ([buffer]) => {
     const handle = handles.get(buffer);
     if (handle) {
@@ -115,6 +155,8 @@ export function observeNavigation() {
         handle.dynamic = b === gl.DYNAMIC_DRAW;
         if (!vao) {
           handle.kind = 'template';
+        } else {
+          upload = source;
         }
       }
       out.writes.push({ method, handle, bytes, offset: full ? 0 : a });
@@ -123,13 +165,50 @@ export function observeNavigation() {
 
   // The first input of a VAO names its instance stream. Template vertices
   // are bound afterwards. Dynamic line writes track changes of focus.
-  tap('vertexAttribPointer', ([location, size]) => {
+  tap('vertexAttribPointer', ([location, size, , , , offset]) => {
     if (vao && !meshes.has(vao)) {
       const handle = bound.get(gl.ARRAY_BUFFER);
       handle.kind =
         location === 3 ? 'volume' : size === 4 ? 'ground' : handle.dynamic ? 'outline' : 'line';
+      if (handle.kind === 'ground') {
+        out.writes.at(-1).anchors = Array.from(upload);
+      }
+      // A primary installs its rectangle and static perimeter together.
+      // A separate contour uses the line shader too, even when immutable.
+      const field = out.writes.at(-2);
+      if (
+        handle.kind === 'line' &&
+        field?.method === 'bufferData' &&
+        field.handle.kind === 'ground'
+      ) {
+        handle.kind = 'perimeter';
+        handle.field = field.handle.id;
+      }
       meshes.set(vao, handle);
     }
+    const handle = meshes.get(vao);
+    if (handle?.kind !== 'volume') {
+      return;
+    }
+    if (location === 8) {
+      // The color input starts after packed high/low position and size
+      // triples plus three normal terms. Keep only the Coarse supports.
+      const anchors = [];
+      for (let i = 0; i < offset / 4; i += 15) {
+        anchors.push(
+          upload[i] + upload[i + 3],
+          upload[i + 1] + upload[i + 4],
+          upload[i + 6] + upload[i + 9],
+          upload[i + 7] + upload[i + 10],
+          upload[i + 8] + upload[i + 11],
+        );
+      }
+      out.writes.at(-1).anchors = anchors;
+      upload = undefined;
+    }
+    if (location === 9) {
+      handle.object = true;
+    } // per-instance atlas region
   });
   window.addEventListener(
     'webglcontextlost',
@@ -146,7 +225,7 @@ export function observeNavigation() {
 
   // The renderer clears one color/depth target for each complete view,
   // composites, then draws a shared outline and scissored specimens.
-  const view = () => ({ instances: 0, buffers: [] });
+  const view = () => ({ instances: 0, buffers: [], draws: [] });
   tap('enable', ([cap]) => {
     if (cap === gl.SCISSOR_TEST) {
       scissor = true;
@@ -168,15 +247,16 @@ export function observeNavigation() {
       overlay = view();
     }
   });
-  function draw(count) {
+  function draw(count, indices) {
     if (!scissor) {
       const side = overlay ?? views.at(-1);
       side.instances += count;
       side.buffers.push(meshes.get(vao).id);
+      side.draws.push(originU, originV, count, indices);
     }
   }
-  tap('drawArraysInstanced', (args) => draw(args[3]));
-  tap('drawElementsInstanced', (args) => draw(args[4]));
+  tap('drawArraysInstanced', (args) => draw(args[3], 0));
+  tap('drawElementsInstanced', (args) => draw(args[4], args[1]));
 
   window.__measureNavigation = (event) => {
     if (event.type === 'mount') {
@@ -204,6 +284,7 @@ export function observeNavigation() {
         submissionIntervalMs: continuous ? submittedAtMs - lastFrame.submittedAtMs : null,
         cpuFramePrepMs,
         focusedId,
+        pose: window.journey.pose(),
         mode: stats.viewMode,
         renderer: stats.gpuRenderer,
         submitted: stats.submittedInstances,

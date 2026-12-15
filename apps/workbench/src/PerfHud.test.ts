@@ -67,7 +67,27 @@ function setup(pyramid: EngineStats['pyramid'] = null) {
   function wheel(deltaY: number) {
     host.dispatchEvent(new WheelEvent('wheel', { deltaY }));
   }
-  return { monitor, frame, pointer, wheel };
+  function publishDemand(budgetBlocked: number) {
+    current = {
+      ...current,
+      pyramid: {
+        state: 'ready',
+        error: null,
+        detail: {
+          residentBytes: 1024,
+          residentRecords: 32,
+          reservedBytes: 0,
+          reservedRecords: 0,
+          pending: 0,
+          evictions: 0,
+          budgetBlocked,
+          failed: 0,
+          lastError: null,
+        },
+      },
+    };
+  }
+  return { monitor, frame, pointer, wheel, publishDemand };
 }
 
 afterEach(() => vi.useRealTimers());
@@ -194,6 +214,29 @@ it('announces an unsupported budget without opening the HUD and clears it on rec
   expect(screen.getByRole('button').getAttribute('aria-expanded')).toBe('false');
   await act(() => frame(20, null, true, 158));
   expect(screen.queryByRole('status')).toBeNull();
+  hud.unmount();
+  monitor.detach();
+});
+
+it('uses the final demand of each idle frame for the map data warning', async () => {
+  const { monitor, frame, publishDemand } = setup();
+  const hud = render(createElement(PerfHud, { monitor, graph: null, partial: false }));
+  publishDemand(0);
+  for (const [index, budgetBlocked] of [0, 4, 0].entries()) {
+    await act(() => {
+      const completed = frame(10 + index * 16, null, true);
+      // The engine updates demand after onFrame, then sleeps without another draw.
+      publishDemand(budgetBlocked);
+      return completed;
+    });
+    expect(monitor.snapshot()).toMatchObject({
+      activity: 'idle',
+      frame: { frameId: index + 1, pyramid: { detail: { budgetBlocked } } },
+    });
+    expect(screen.queryByRole('status')?.textContent).toBe(
+      budgetBlocked ? 'Map data limits prevent loading some details.' : undefined,
+    );
+  }
   hud.unmount();
   monitor.detach();
 });

@@ -30,10 +30,21 @@ it('requests only the addressed resource and forwards the live signal', async ()
     new Uint8Array([97, 98, 99]),
   );
   expect(fetch).toHaveBeenLastCalledWith('/maps/one/7.bin', { signal, cache: 'no-store' });
+});
 
-  fetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
+it('reports a missing ID instead of parsing the preview server HTML shell', async () => {
+  const { fetch, source, signal } = setup();
+  fetch.mockImplementationOnce((_, options) => {
+    const accept = new Headers(options?.headers).get('accept');
+    return Promise.resolve(
+      accept === 'application/json'
+        ? new Response(null, { status: 404 })
+        : new Response('<!doctype html>'),
+    );
+  });
   expect(await source.locate('a/b', signal)).toBeNull();
   expect(fetch).toHaveBeenLastCalledWith('/maps/one/location/a%2Fb.json', {
+    headers: { Accept: 'application/json' },
     signal,
     cache: 'no-store',
   });

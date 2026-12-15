@@ -61,6 +61,7 @@ export function precomputedScene() {
     },
     async locate(id, signal) {
       const response = await fetch(base + '/location/' + encodeURIComponent(id) + '.json', {
+        headers: { Accept: 'application/json' },
         signal,
         cache: 'no-store',
       });

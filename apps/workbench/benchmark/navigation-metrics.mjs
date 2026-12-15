@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { gzipSync } from 'node:zlib';
 import { distribution } from '../src/benchmark-report.ts';
 import { trackStorage } from './gl-memory.mjs';
+import { checkCoverage, identifyFields } from './navigation-metrics-coverage.mjs';
 import { observeNavigation } from './navigation-metrics-page.mjs';
 import { memoryWindow } from './pyramid-trace.ts';
 
@@ -109,10 +110,12 @@ async function monitor(browser, client, provider) {
   };
 }
 
-function checkFrames(windows, profiles) {
+function checkFrames(windows, profiles, trees, target) {
   // Retain physical buffer identity across phase boundaries. A replacement
   // with a fresh handle would otherwise escape a check for writes in place.
-  const geometry = new Set();
+  const geometry = new Map();
+  let pinned;
+  const proof = { sides: 0, pinned: null };
   const warm = new Map();
   let released = 0;
   let previous;
@@ -120,17 +123,19 @@ function checkFrames(windows, profiles) {
     let cursor = 0;
     function inspectWrites(end) {
       while (cursor < end) {
-        const { method, handle } = window.writes[cursor++];
+        const op = window.writes[cursor++];
+        const { method, handle } = op;
         if (!isGeometry(handle)) {
           continue;
         }
         if (method === 'deleteBuffer') {
-          geometry.delete(handle.id);
+          assert.ok(!pinned?.includes(handle.id), 'Deleted a page of the selected branch');
+          assert.ok(geometry.delete(handle.id), 'Released an unregistered page');
           released++;
         } else {
           assert.equal(method, 'bufferData', 'Patched resident geometry');
           assert.ok(!geometry.has(handle.id), 'Rewrote a resident buffer');
-          geometry.add(handle.id);
+          geometry.set(handle.id, { handle, anchors: op.anchors });
         }
       }
     }
@@ -172,13 +177,36 @@ function checkFrames(windows, profiles) {
             'Released resident geometry before eviction at frame ' + frame.frameId,
           );
         }
-        const { maxInstances } = profiles.get(installation);
+        const { maxInstances, root } = profiles.get(installation);
+        identifyFields(frame, geometry);
         assert.equal(views.length, transition ? 2 : 1);
         assert.equal(weight, transition?.weightB ?? null);
         const a = views[0].instances + (transition?.active === 'a' ? overlay.instances : 0);
         const b = (views[1]?.instances ?? 0) + (transition?.active === 'b' ? overlay.instances : 0);
         assert.equal(a + b, submitted, 'WebGL and public instance counts disagree');
         assert.ok(Math.max(a, b) <= maxInstances);
+        const pin = window.name === 'pin' || window.name === 'pinnedReturn';
+        if (transition || (pin && frame === window.frames.at(-1))) {
+          for (const view of views) {
+            const ids = checkCoverage(
+              frame,
+              view,
+              geometry,
+              trees[root.version.layout],
+              transition ? null : target,
+            );
+            proof.sides++;
+            if (ids) {
+              if (window.name === 'pin') {
+                pinned = ids;
+              } else {
+                assert.deepEqual(ids, pinned, 'Reloaded the selected branch');
+                proof.pinned = ids;
+                pinned = null;
+              }
+            }
+          }
+        }
         if (transition) {
           assert.ok(
             views.every((view) => view.instances > 0),
@@ -226,10 +254,12 @@ function checkFrames(windows, profiles) {
   const end = windows.at(-1);
   assert.equal(end.liveBuffers, 0, 'WebGL buffers still live after disposal');
   assert.equal(end.storage.bytes, 0, 'WebGL storage still live after disposal');
+  assert.ok(proof.pinned, 'Missing the selected return trip');
+  return proof;
 }
 
 function isGeometry({ kind }) {
-  return kind === 'ground' || kind === 'volume';
+  return kind === 'ground' || kind === 'volume' || kind === 'perimeter';
 }
 
 function summary(windows, requests) {
@@ -368,15 +398,17 @@ export async function startMeasurements({ browser, context, page, provider, dire
                   : 'visible';
         }
       }
+      const trees = await provider.coverage();
       await writeFile(
         directory + '/metrics.json.gz',
-        gzipSync(JSON.stringify({ windows, requests, samples, events })),
+        gzipSync(JSON.stringify({ windows, requests, samples, events, trees })),
       );
-      checkFrames(windows, profiles);
+      const coverage = checkFrames(windows, profiles, trees, provider.host.initial.targets.A);
       assert.ok(samples.every((s) => Number.isFinite(s.browserBytes.backingStorageSize)));
       return {
         method:
           'Instrumented submissions. Independent peaks, 20 ms samples skipping busy probes. Renderer high-water RSS from Chromium trace. WebGL logical storage includes shared targets.',
+        coverage,
         renderer: windows.flatMap((w) => w.frames).find((f) => f.renderer)?.renderer,
         ...summary(windows, requests),
         phases: windows

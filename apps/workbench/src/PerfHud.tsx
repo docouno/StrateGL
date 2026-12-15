@@ -59,7 +59,7 @@ export function PerfHud({
         <div className="perf-hud-budget" role="status">
           {partial
             ? 'Some details failed to load. Retry in Controls.'
-            : 'Map cache full. Some details are deferred.'}
+            : 'Map data limits prevent loading some details.'}
         </div>
       )}
       {frame && maxInstances !== null && frame.requiredInstances !== null && (

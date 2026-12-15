@@ -99,7 +99,7 @@ Pass `scene: { source, limits, cache }` with a positive `lod.maxInstances`. The 
 On a ready map, inspect `engine.getStats().pyramid.detail` to decide what to do next.
 
 - `pending` counts active part reads. `residentBytes` plus `reservedBytes` stays within `cache.maxBytes`. The corresponding record counters are `residentRecords` and `reservedRecords`.
-- `evictions` counts parts removed in this installation. `budgetBlocked` counts regions waiting for cache space. The [rendering diagnostics](#retained-data-and-diagnostics) separately describe the instance budget.
+- `evictions` counts parts removed in this installation. `budgetBlocked` counts regions whose next part exceeds a per-packet limit or cannot currently fit in the cache. The [rendering diagnostics](#retained-data-and-diagnostics) separately describe the instance budget.
 - `failed` counts failed visible reads. `lastError` is either `null` or `{ operation, partId, error }`, with operation `'locate'` or `'part'` and a nullable part ID. Call `engine.pyramid.retry()` to repeat failed reads still needed by the current view. Leaving a region and returning also allows a fresh attempt. To retry a failed ID lookup, issue a new `reveal` command.
 
 Use `engine.setScene({ source, limits, cache }, { lod: { maxInstances: 32_000 } })` for each replacement. Every installation starts with a fresh request and new handles, even if the source and IDs match. Read `engine.interaction` again and resubscribe. `engine.pyramid` is `null` outside a ready map. The old navigation handle returns `'cancelled'` from `reveal` and ignores `retry`.

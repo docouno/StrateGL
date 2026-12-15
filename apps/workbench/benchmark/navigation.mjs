@@ -167,16 +167,40 @@ async function eviction({ page, ui, measure, provider, mode, trips }) {
   const away = inset(initial);
   await ui.fly(away);
   await ui.reopen({ ...initial.profile, cache });
-  await measure('pin', () => ui.go(A, A.location), { path: path(A) });
-  await page.keyboard.press('Enter');
-  await ui.idle();
-  assert.deepEqual(await page.evaluate(() => window.journey.engine.interaction.selection), [A.id]);
+  const atA = center(mode, A.object, 2048);
+  async function showPinned() {
+    await ui.fly(atA);
+    await page.evaluate((id) => window.journey.engine.interaction.setFocus(id), A.id);
+    const settled = await ui.idle();
+    assert.equal(settled.detailTransition, null);
+    assert.deepEqual(await page.evaluate(() => window.journey.engine.interaction.selection), [
+      A.id,
+    ]);
+    const shown = await ui.getTarget(A.id);
+    assert.deepEqual(shown.address, {
+      source: 'object',
+      version: A.location.version,
+      partId: path(A).at(-1),
+      row: A.row,
+    });
+    return { frame: settled.frameId, shown, pose: await ui.checkPose(atA) };
+  }
+  const pin = await measure(
+    'pin',
+    async () => {
+      await ui.go(A, A.location);
+      await page.keyboard.press('Enter');
+      await page.evaluate((id) => (window.journey.pin = id), A.id);
+      return showPinned();
+    },
+    { path: path(A) },
+  );
+  const before = (await provider.getRequests()).length;
   await ui.fly(away);
   const warm = await measure('beforePressure', () => ui.go(victim, victim.location), {
     path: path(victim),
   });
   const keyboard = await ui.traverse();
-  const before = (await provider.getRequests()).length;
   async function displace() {
     await ui.fly(away);
     if (shape === 'flat') {
@@ -217,11 +241,16 @@ async function eviction({ page, ui, measure, provider, mode, trips }) {
     path: missing,
   });
   assert.deepEqual(await ui.traverse(), keyboard);
+  await ui.fly(away);
+  const pinnedReturn = await measure('pinnedReturn', showPinned);
+  await page.evaluate(() => (window.journey.pin = null));
   const reads = (await provider.getRequests()).slice(before);
   assert.ok(!reads.some((r) => path(A).includes(r.partId)), 'Reloaded the selected branch');
   trips.eviction = {
     cache,
     pinned: A.id,
+    pin,
+    pinnedReturn,
     victim: victim.id,
     pressure: pressure.id,
     state,
@@ -231,7 +260,7 @@ async function eviction({ page, ui, measure, provider, mode, trips }) {
   };
 }
 
-async function depth({ ui, page, provider, mode, trips }) {
+async function descent({ ui, page, provider, mode, trips }) {
   const { initial } = provider.host;
   const { A, B } = initial.targets;
   const { steps } = A;
@@ -267,7 +296,12 @@ async function depth({ ui, page, provider, mode, trips }) {
       (await provider.getRequests()).some((r) => r.partId === ref.partId && r.status === 'pending'),
     );
     const proof = await ui.roof('depth-' + i, peak, parentPartId, 1);
-    assert.equal(proof.hit.address.source, 'peak');
+    assert.deepEqual(proof.hit.address, {
+      source: 'peak',
+      version: A.location.version,
+      partId: parentPartId,
+      row: steps[i - 1].children.findIndex((child) => child.ref.partId === ref.partId),
+    });
     journey.levels.push({ primary: current, pose, proof });
   }
 
@@ -295,20 +329,6 @@ async function depth({ ui, page, provider, mode, trips }) {
   );
   assert.notDeepEqual(journey.block.rgb, journey.gap.rgb);
 
-  const camera = createViewportCamera({
-    mode,
-    widthCss: viewport.width,
-    heightCss: viewport.height,
-  });
-  camera.fitBounds(steps[0].summary.bounds, { paddingCss: 8, durationMs: 0 });
-  // Return far enough to close the first child. Fitting the map to the
-  // surface can leave several levels of large containers expanded.
-  const scaleFactor = mode === 'plan' ? 1 : 2 / Math.sqrt(1.25);
-  const overview = {
-    zoom: Math.min(camera.zoom, (scaleFactor * 4.8) / steps[1].summary.extent),
-    centerU: camera.centerU,
-    centerV: camera.centerV,
-  };
   const mid = center(mode, A.object, 2);
   await ui.fly(mid);
   const delivered = async () => (await provider.getRequests()).filter((r) => r.partId === last);
@@ -339,52 +359,68 @@ async function depth({ ui, page, provider, mode, trips }) {
     journey.onlyRoof = await ui.roof('only-roof', peak, last);
   }
   await ui.fly(pose);
-  await page.evaluate(
-    ({ mid, pose }) => {
-      const trace = window.journey;
-      const log = (trace.turns = []);
-      trace.redirect = { pose, log };
-      trace.engine.flyTo(mid, 0);
-    },
-    { mid, pose },
-  );
-  await ui.idle();
-  journey.reversal = await page.evaluate(() => window.journey.turns);
-  assert.equal(journey.reversal.length, 1, 'Expected a mixed frame before reversing');
-  await page.evaluate(
-    ({ mid, target }) => {
-      const trace = window.journey;
-      trace.redirect = { pose: target, log: trace.turns };
-      trace.engine.flyTo(mid, 0);
-    },
-    { mid, target: center(mode, B.object, 10) },
-  );
-  await ui.idle();
-  journey.redirect = await page.evaluate(() => window.journey.turns.at(1));
-  assert.ok(journey.redirect, 'Expected an interruptible second transition');
+}
 
-  await ui.fly(pose);
-  await page.evaluate((id) => window.journey.engine.interaction.setFocus(id), peak.id);
-  journey.return = [];
-  for (const step of steps.slice(1).reverse()) {
-    // The tightest pair of boundaries is 74 / 76 world units. Cross
-    // just the lower, hysteretic threshold in both projections.
-    const zoom = (scaleFactor * 5.05) / step.summary.extent;
-    const at = center(mode, peak, mode === 'plan' ? zoom : zoom / 2);
-    const state = await ui.fly(at);
-    const shown = await ui.getTarget(peak.id);
-    assert.equal(shown.address.source, 'peak');
-    assert.equal(shown.partId, step.parentPartId, 'Did not return to ' + step.summary.id);
-    journey.return.push({
-      pose: at,
-      frame: state.frameId,
-      instances: state.submittedInstances,
-      shown,
-    });
+async function depth(setup) {
+  const { ui, page, provider, mode, trips, measure } = setup;
+  const { A, B } = provider.host.initial.targets;
+  await measure('depth', () => descent(setup));
+  const journey = trips.depth;
+  const mid = center(mode, A.object, 2);
+  for (const [name, target, scale] of [
+    ['reversal', A, 7],
+    ['redirect', B, 80],
+  ]) {
+    const pose = center(mode, target.object, scale);
+    journey[name] = await measure(name, () => ui.interrupt(name, mid, pose, target));
   }
-  const end = await ui.fly(overview);
-  journey.overview = { pose: overview, frame: end.frameId, instances: end.submittedInstances };
-  assert.ok(end.submittedInstances > 0);
+
+  const { steps } = A;
+  const { peak } = steps.at(-1).summary;
+  const camera = createViewportCamera({
+    mode,
+    widthCss: viewport.width,
+    heightCss: viewport.height,
+  });
+  camera.fitBounds(steps[0].summary.bounds, { paddingCss: 8, durationMs: 0 });
+  // Return far enough to close the first child. Fitting the map to the
+  // surface can leave several levels of large containers expanded.
+  const scaleFactor = mode === 'plan' ? 1 : 2 / Math.sqrt(1.25);
+  const overview = {
+    zoom: Math.min(camera.zoom, (scaleFactor * 4.8) / steps[1].summary.extent),
+    centerU: camera.centerU,
+    centerV: camera.centerV,
+  };
+  await measure('return', async () => {
+    await ui.fly(center(mode, A.object, 7));
+    await page.evaluate((id) => window.journey.engine.interaction.setFocus(id), peak.id);
+    journey.return = [];
+    for (let i = steps.length - 1; i > 0; i--) {
+      // Equal extents close together. Otherwise stay just below the closing
+      // threshold for this part and above the threshold for its parent.
+      const step = steps[i];
+      const extent = step.summary.extent;
+      const parent = steps[i - 1].summary.extent;
+      if (parent === extent) {
+        continue;
+      }
+      const between = 5.1 / ((extent + parent) / 2);
+      const zoom = scaleFactor * Math.max(5.05 / extent, between);
+      const at = center(mode, peak, mode === 'plan' ? zoom : zoom / 2);
+      await page.evaluate(() => window.journey.engine.interaction.clearSelection());
+      const state = await ui.fly(at);
+      // The top can be smaller than one physical pixel on the way out.
+      // Probe the same carrier as on descent at the exact projected center.
+      const proof = await ui.clickAt(viewport.width / 2, viewport.height / 2, state.frameId);
+      assert.equal(proof.hit.id, peak.id);
+      assert.equal(proof.hit.partId, step.parentPartId, 'Did not return to ' + step.summary.id);
+      assert.deepEqual(proof.hit.address, journey.levels[i - 1].proof.hit.address);
+      journey.return.push({ pose: at, instances: state.submittedInstances, proof });
+    }
+    const end = await ui.fly(overview);
+    journey.overview = { pose: overview, frame: end.frameId, instances: end.submittedInstances };
+    assert.ok(end.submittedInstances > 0);
+  });
 }
 
 async function budgets({ ui, provider, mode, trips }) {
@@ -475,7 +511,7 @@ async function trial(browser, provider, mode, directory, run) {
     await addresses(setup);
     await eviction(setup);
     if (provider.host.shape === 'deep') {
-      await measure('depth', () => depth(setup));
+      await depth(setup);
       await measure('budgets', () => budgets(setup));
     }
     const checks = await page.evaluate((id) => {

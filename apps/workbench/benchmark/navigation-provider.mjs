@@ -5,6 +5,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import process from 'node:process';
 import { buildDigest } from './driver.ts';
+import { coverageTree } from './navigation-metrics-coverage.mjs';
 import { prepareMaps } from './navigation-provider-data.mjs';
 import { registerProvider, startProvider } from './pyramid-provider.mjs';
 
@@ -178,7 +179,18 @@ async function listen(host, maps) {
     buildSha,
     url: 'http://127.0.0.1:' + server.address().port,
     control(command, partId) {
-      if (command === 'hold') {
+      if (command === 'coverage') {
+        return Object.fromEntries(
+          Object.entries(maps).map(([edition, map]) => [
+            edition,
+            coverageTree(
+              map.store,
+              host.limits,
+              requests.filter((r) => r.edition === edition),
+            ),
+          ]),
+        );
+      } else if (command === 'hold') {
         if (!held.has(partId)) {
           held.set(partId, new Set());
         }
@@ -219,6 +231,7 @@ export async function serveNavigation(directory, shape, size) {
   );
   return {
     ...provider,
+    coverage: async () => (await control('coverage')).result,
     hold: (partId) => control('hold', partId),
     release: (partId) => control('release', partId),
     fail: (partId) => control('fail', partId),

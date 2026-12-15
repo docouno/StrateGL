@@ -67,10 +67,13 @@ function observePage() {
       if (trace.cover && (!submittedInstances || requiredInstances !== null)) {
         trace.faults.push({ frameId, submittedInstances, requiredInstances });
       }
+      if (trace.pin && (event.selection.length !== 1 || event.selection[0] !== trace.pin)) {
+        trace.faults.push({ frameId, pinned: trace.pin, selection: event.selection });
+      }
       if (trace.redirect && detailTransition) {
-        const { pose, log } = trace.redirect;
+        const pose = trace.redirect;
         trace.redirect = null;
-        log.push({ frameId, ...detailTransition });
+        trace.turn = { frameId, ...detailTransition };
         trace.engine.flyTo(pose, 0);
       }
     }
@@ -148,6 +151,45 @@ export async function pageDriver(page, provider, mode, directory) {
   const getPose = () => page.evaluate(() => window.journey.pose());
   const getTarget = (id) =>
     page.evaluate((id) => window.journey.engine.interaction.getTarget(id), id);
+
+  async function checkPose(expected) {
+    const actual = await getPose();
+    const distance = Math.hypot(
+      actual.centerU - expected.centerU,
+      actual.centerV - expected.centerV,
+    );
+    assert.ok(
+      Math.abs(actual.zoom - expected.zoom) < 1e-6 && distance * expected.zoom < 1e-4,
+      'Unexpected camera after settling: ' + JSON.stringify({ expected, actual }),
+    );
+    return actual;
+  }
+
+  async function interrupt(name, mid, pose, target) {
+    await page.evaluate(() => window.journey.engine.interaction.clearSelection());
+    await idle();
+    await page.evaluate(
+      ({ mid, pose }) => {
+        const trace = window.journey;
+        trace.turn = null;
+        trace.redirect = pose;
+        trace.engine.flyTo(mid, 0);
+      },
+      { mid, pose },
+    );
+    const settled = await idle();
+    const mixed = await page.evaluate(() => window.journey.turn);
+    assert.ok(mixed && mixed.frameId < settled.frameId, 'Did not interrupt a mixed frame');
+    assert.equal(settled.detailTransition, null);
+    const end = await checkPose(pose);
+    const proof = await roof(name, target.object, target.steps.at(-1).ref.partId);
+    assert.equal(proof.frameId, settled.frameId);
+    assert.equal(proof.hit.address.source, 'object');
+    assert.equal(proof.hit.address.row, target.row);
+    assert.deepEqual(proof.hit.address.version, target.location.version);
+    await idle();
+    return { mixed, end, proof };
+  }
 
   async function go(target, hint, expected = 'focused') {
     await controls(true);
@@ -249,16 +291,39 @@ export async function pageDriver(page, provider, mode, directory) {
     return { order, directions, focus };
   }
 
+  async function clickAt(x, y, frameId) {
+    await page.evaluate(() => (window.journey.click = null));
+    await Promise.all(
+      ['mousePressed', 'mouseReleased'].map((type) =>
+        client.send('Input.dispatchMouseEvent', {
+          type,
+          x,
+          y,
+          button: 'left',
+          buttons: type === 'mousePressed' ? 1 : 0,
+          clickCount: 1,
+        }),
+      ),
+    );
+    const { click, down } = await page.evaluate(() => {
+      const { click, down } = window.journey;
+      return { click, down };
+    });
+    assert.equal(down, frameId);
+    assert.equal(click?.frameId, frameId);
+    return click;
+  }
+
   // Decode the compositor capture. Reading from the engine's drawing buffer
   // would miss a stale, hidden or covered canvas.
   async function sample(name, point, id, partId, pending = 0) {
     await controls(false);
     await page.evaluate(() => window.journey.engine.interaction.clearSelection());
     const state = await idle(pending);
-    const screen = await page.evaluate(({ u, v, z }) => {
-      window.journey.click = null;
-      return window.journey.engine.project(u, v, z, {});
-    }, point);
+    const screen = await page.evaluate(
+      ({ u, v, z }) => window.journey.engine.project(u, v, z, {}),
+      point,
+    );
     const camera = createViewportCamera({
       mode,
       ...(await getPose()),
@@ -274,19 +339,8 @@ export async function pageDriver(page, provider, mode, directory) {
       'Probe outside viewport: ' + JSON.stringify({ point, screen }),
     );
     const png = await page.screenshot({ path: directory + '/' + name + '.png' });
-    await Promise.all(
-      ['mousePressed', 'mouseReleased'].map((type) =>
-        client.send('Input.dispatchMouseEvent', {
-          type,
-          x,
-          y,
-          button: 'left',
-          buttons: type === 'mousePressed' ? 1 : 0,
-          clickCount: 1,
-        }),
-      ),
-    );
-    const { click, down, rgb } = await page.evaluate(
+    const click = await clickAt(x, y, state.frameId);
+    const rgb = await page.evaluate(
       async ({ capture, x, y }) => {
         const decoder = new ImageDecoder({
           type: 'image/png',
@@ -302,8 +356,7 @@ export async function pageDriver(page, provider, mode, directory) {
           };
           const pixel = new Uint8Array(4);
           await image.copyTo(pixel, { format: 'RGBA', rect });
-          const { click, down } = window.journey;
-          return { click, down, rgb: [...pixel.slice(0, 3)] };
+          return [...pixel.slice(0, 3)];
         } finally {
           image.close();
           decoder.close();
@@ -311,8 +364,6 @@ export async function pageDriver(page, provider, mode, directory) {
       },
       { capture: png.toString('base64'), x, y },
     );
-    assert.equal(down, state.frameId);
-    assert.equal(click?.frameId, state.frameId);
     assert.equal(click.hit.id, id, JSON.stringify({ point, click, rgb }));
     assert.equal(click.hit.partId, partId);
     assert.ok(Math.abs(click.hit.worldPoint.z - (mode === 'plan' ? 0 : point.z)) < 1e-4);
@@ -337,5 +388,19 @@ export async function pageDriver(page, provider, mode, directory) {
     return proof;
   }
 
-  return { idle, fly, getPose, getTarget, go, traverse, sample, roof, reopen, controls, button };
+  return {
+    idle,
+    fly,
+    checkPose,
+    getTarget,
+    go,
+    traverse,
+    sample,
+    roof,
+    interrupt,
+    clickAt,
+    reopen,
+    controls,
+    button,
+  };
 }
