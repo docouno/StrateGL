@@ -96,10 +96,9 @@ export function trackLabelMemory(compareMasks = false) {
       // A lazy allocation can happen while consuming the first ImageData.
       record(kind, bytes, previous);
     } else if (
-      (canvas || encodedBytes) &&
-      (allocations.has(backing(input)) ||
-        bytes >= 1024 ** 2 ||
-        (bytes >= 4096 && pixelStores.includes(name)))
+      allocations.has(backing(input)) ||
+      ((canvas || encodedBytes) &&
+        (bytes >= 1024 ** 2 || (bytes >= 4096 && pixelStores.includes(name))))
     ) {
       // An unknown page or tile-sized copy invalidates the run even when its
       // exact lifetime is unknown. Charge its backing store once immediately.
@@ -136,22 +135,62 @@ export function trackLabelMemory(compareMasks = false) {
   for (const [target, methods] of [
     [
       Object.getPrototypeOf(Uint8Array.prototype),
-      ['slice', 'map', 'filter', 'with', 'toReversed', 'toSorted'],
+      ['slice', 'map', 'filter', 'with', 'toReversed', 'toSorted', 'set'],
     ],
+    [Object.getPrototypeOf(Uint8Array), ['from']],
     [ArrayBuffer.prototype, ['slice']],
     [window, ['structuredClone']],
   ]) {
     for (const method of methods) {
       const copy = target[method];
       target[method] = function (...args) {
-        const source = target === window ? args[0] : this;
+        const source = target === window || method === 'from' || method === 'set' ? args[0] : this;
         const result = copy.apply(this, args);
         if (allocations.has(backing(source))) {
-          allocation(result.constructor.name, result, source);
+          // A length-only constructor cannot identify the source. set writes
+          // an existing view, and from may already have charged the result.
+          const destination = method === 'set' ? this : result;
+          allocation(destination.constructor.name, destination, source);
         }
         return result;
       };
     }
+  }
+
+  // Exercise the hooks before loading the stress scene. Tiny copies must
+  // register by source identity alone, without any size-based classification.
+  if (compareMasks) {
+    const source = new Uint32Array(2);
+    allocations.set(source.buffer, { kind: 'control', bytes: source.byteLength });
+    const target = new Uint32Array(6);
+    const view = target.subarray(1, 3);
+    view.set(source);
+    view.set(new Uint32Array(source.buffer));
+    const copies = [
+      target,
+      new Uint32Array(source),
+      new Uint8ClampedArray(source),
+      Uint32Array.from(source),
+      source.buffer.slice(0),
+      structuredClone(source),
+      source.slice(),
+      source.map((v) => v),
+      source.filter(() => true),
+      source.with(0, 0),
+      source.toReversed(),
+      source.toSorted(),
+    ];
+    const expected = copies.reduce((sum, store) => sum + store.byteLength, 0);
+    if (
+      copies.some((store) => !allocations.has(backing(store))) ||
+      events.length !== copies.length ||
+      work.unattributed !== expected ||
+      peak !== expected
+    ) {
+      throw new Error('CPU probe missed or double-counted a direct pixel copy');
+    }
+    events.length = live = peak = 0;
+    delete work.unattributed;
   }
 
   const original = HTMLCanvasElement.prototype.getContext;
