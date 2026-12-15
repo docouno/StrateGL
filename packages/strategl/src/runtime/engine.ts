@@ -1025,6 +1025,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         ? graphHost.pending === replacement && graphHost.opening === owner
         : scene === binding);
     const frameReady = () => stillCurrent() && renderer.state === 'ready' && !renderer.contextLost;
+    const canSubmit = () => frameReady() && frameViewIntact() && presentation!.isPrepared();
     preparing = true;
     try {
       surfaceSize!.writeBackingSize(dpr, drawingBuffer);
@@ -1198,12 +1199,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       if (candidate) {
         let rows: number | null = null;
         renderer.batchSceneChunks(() => {
-          rows = preparedLod!.append(
-            candidate!,
-            drawIds,
-            () => frameReady() && frameViewIntact() && presentation!.isPrepared(),
-            edge,
-          );
+          rows = preparedLod!.append(candidate!, drawIds, canSubmit, edge);
         }, true);
         if (rows === null || !frameReady() || !frameViewIntact()) {
           continuous = false;
@@ -1250,6 +1246,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         candidate,
         preparedLod?.remaining ?? Infinity,
         dynamic,
+        canSubmit,
       );
       // Measuring text calls into the host document, which may have disposed
       // the engine and released the window backing the clock.
@@ -1262,15 +1259,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       const expectedB =
         (preparedLod?.expectedB ?? 0) + (blend?.active === 'b' ? (text?.screenCount ?? 0) : 0);
       const prepMs = clock.now() - prepStart;
-      if (
-        !frameReady() ||
-        !presentation!.isPrepared() ||
-        !frameViewIntact() ||
-        !renderer.draw(submission, blend, text) ||
-        !frameReady() ||
-        !presentation!.isPrepared() ||
-        !frameViewIntact()
-      ) {
+      if (!canSubmit() || !renderer.draw(submission, blend, text) || !canSubmit()) {
         if (stillCurrent() && (!presentation!.isPrepared() || !frameViewIntact())) {
           presentation!.discard();
           invalidate();

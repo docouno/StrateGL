@@ -149,3 +149,30 @@ it('sees silent replacements, reordering and removal before a draw', () => {
   expect(invalidate).not.toHaveBeenCalled();
   watch.dispose();
 });
+
+it('rechecks the family of a reinstalled face without observing its promise twice', async () => {
+  const map = face('Staging');
+  const { fonts, watch, signal, invalidate } = fixture('Map, Alternate', map);
+  expect(map.read).not.toHaveBeenCalled();
+  for (const name of ['Map', 'Staging', 'Map']) {
+    fonts.delete(map);
+    map.family = name;
+    fonts.add(map);
+    signal('loading');
+  }
+  expect(map.read).toHaveBeenCalledTimes(1);
+  expect(invalidate).not.toHaveBeenCalled();
+  map.settle();
+  await Promise.resolve();
+  signal('loadingdone');
+  expect(invalidate).toHaveBeenCalledTimes(1);
+  expect(watch.revision).toBe(1);
+  for (const name of ['Alternate', 'Other', 'Map']) {
+    map.family = name;
+    watch.refresh();
+  }
+  signal('loadingdone');
+  expect(watch.revision).toBe(4);
+  expect(invalidate).toHaveBeenCalledTimes(1);
+  watch.dispose();
+});

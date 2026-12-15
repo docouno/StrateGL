@@ -75,6 +75,7 @@ interface Labels extends Owners {
     view: RegionView | undefined,
     budget: number,
     dynamic?: DynamicText,
+    canSubmit?: () => boolean,
   ): LabelBatches;
   commit(): void;
 }
@@ -186,13 +187,19 @@ export function prepareLabels(
     canScreen: boolean,
     renderer: Pick<OwnedWebGL2Backend, 'visitPages'>,
     frame: RenderView,
-  ): Position | undefined {
+    canSubmit: (() => boolean) | undefined,
+  ): Position | undefined | false {
     const { kind } = owner.label;
     const em = kind === 'container' ? 18 : 16;
     if (kind === 'corridor') {
       const gap = GAP + (previous === 'ground' ? 0 : ENTER);
       if (ground(owner, metrics, em, gap)) {
         if (!prepared) {
+          // A canvas callback may have removed highlight or scene pages
+          // since the draw list was built. Validate once before reading it.
+          if (canSubmit && !canSubmit()) {
+            return false;
+          }
           prepared = true;
           occlusion!.prepare(renderer, frame);
         }
@@ -273,7 +280,7 @@ export function prepareLabels(
 
   return {
     ...binding,
-    prepare(renderer, frame, previews, chunks, detail, view, budget, dynamic) {
+    prepare(renderer, frame, previews, chunks, detail, view, budget, dynamic, canSubmit) {
       batches.msdf = false;
       batches.sdf = batches.runs = undefined;
       batches.lightInk = lightLabelInk(frame.palette?.field ?? frame.background);
@@ -324,12 +331,15 @@ export function prepareLabels(
               // A canvas callback may rebind the same name. Only publish a
               // new revision after its matching measurement is available.
               const value = drawable(text)
-                ? dynamic.measure(text, kind === 'container' ? 18 : 16)
+                ? dynamic.measure(text, kind === 'container' ? 18 : 16, 'bounds')
                 : undefined;
               if (dynamic.cancelled) {
                 return batches;
               }
               if (value === null) {
+                if (owner.shown) {
+                  remember(owner, owner.shown);
+                }
                 continue;
               }
               entry.value = value;
@@ -337,15 +347,39 @@ export function prepareLabels(
             }
             metrics = entry.value;
           }
-          if (!metrics || used + metrics.count > budget) {
-            continue;
-          }
-          const canScreen = used + metrics.count + 2 <= budget;
           let previous = owner.shown;
-          for (;;) {
-            const position = choose(owner, metrics, previous, canScreen, renderer, frame);
+          while (metrics && used + metrics.count <= budget) {
+            const canScreen = used + metrics.count + 2 <= budget;
+            const position = choose(
+              owner,
+              metrics,
+              previous,
+              canScreen,
+              renderer,
+              frame,
+              canSubmit,
+            );
+            if (position === false) {
+              return batches;
+            }
             if (!position) {
               break;
+            }
+            if (metrics.kind !== 0 && metrics.needsComparison) {
+              // Splitting may only enlarge the whole run's bounds. Defer
+              // pixel reads until that minimum box has somewhere to fit.
+              const exact = dynamic!.measure(metrics.text, metrics.em / 2, 'shape');
+              if (dynamic!.cancelled) {
+                return batches;
+              }
+              if (exact === null) {
+                if (previous) {
+                  remember(owner, previous);
+                }
+                break;
+              }
+              metrics = entry!.value = exact;
+              continue;
             }
             const next = area + (box.right - box.left + 2 * GAP) * (box.bottom - box.top + 2 * GAP);
             const overQuota = used > 0 && next > quota * (previous ? 1 : 0.98);

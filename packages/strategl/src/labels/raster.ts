@@ -6,6 +6,7 @@ import type { BaseMetrics } from './font.js';
 export interface DynamicMetrics {
   /** Ink variants with an unsafe or empty mask at this font revision. */
   rejected: number;
+  readonly needsComparison: boolean;
   readonly kind: 3 | 4;
   readonly text: string;
   readonly count: number;
@@ -62,7 +63,7 @@ function hasInk(data: Uint8ClampedArray, stamp: Stamp): boolean {
 }
 
 interface Raster {
-  measure(text: string, em: number): DynamicMetrics | undefined;
+  measure(text: string, em: number, phase: 'bounds' | 'shape'): DynamicMetrics | undefined;
   glyph(text: string, em: number): { data: Uint8ClampedArray; stamp: Stamp } | undefined;
   run(line: DynamicMetrics, lightInk: boolean): Uint8ClampedArray | undefined;
   dispose(): void;
@@ -168,7 +169,7 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
   }
 
   return {
-    measure(text: string, em: number): DynamicMetrics | undefined {
+    measure(text: string, em: number, phase: 'bounds' | 'shape'): DynamicMetrics | undefined {
       const simple = SIMPLE.test(text);
       const dir = simple ? 'ltr' : direction(text);
       setup(em, dir, false);
@@ -177,10 +178,12 @@ export function createRaster(surface: HTMLElement, family: string): Raster | und
       if (!whole) {
         return;
       }
-      const split = simple ? simpleStamp(text, metrics, whole) : undefined;
+      const needsComparison = simple && text.length > 1 && phase === 'bounds';
+      const split = simple && !needsComparison ? simpleStamp(text, metrics, whole) : undefined;
       const stamp = split ?? whole;
       return {
         rejected: 0,
+        needsComparison,
         text,
         em,
         direction: dir,

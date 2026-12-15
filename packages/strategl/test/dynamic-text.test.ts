@@ -50,24 +50,24 @@ function fixture() {
     },
   };
   const bdi = { textContent: '', matches: () => true };
-  const canvas = { width: 0, height: 0, getContext: () => ctx };
+  const canvas = { width: 0, height: 0, getContext: (): typeof ctx | null => ctx };
   const ownerDocument = { createElement: (tag: string) => (tag === 'canvas' ? canvas : bdi) };
   const text = new DynamicText({ ownerDocument } as unknown as HTMLElement, vi.fn());
   const out: Glyph[] = [];
   function reserve(name: string) {
-    const line = text.measure(name, 16)!;
+    const line = text.measure(name, 16, 'shape')!;
     return text.reserve(line, out);
   }
   return { text, ctx, canvas, bdi, ownerDocument, reads, reserve, out };
 }
 
-function roads(count: number, name: (i: number) => string = () => '北京', step = 0) {
-  const { text, reads, ctx } = fixture();
+function roads(count: number, name: (i: number) => string = () => '北京', step = 0, shift = 0) {
+  const { text, reads, ctx, canvas } = fixture();
   const corridors = Array.from({ length: count }, (_, i) => ({
     id: 'r' + i,
     points: [
-      { u: 0, v: i * step },
-      { u: 32, v: i * step },
+      { u: i ? shift : 0, v: i * step },
+      { u: 32 + (i ? shift : 0), v: i * step },
     ],
   }));
   const snapshot = packScene({
@@ -101,9 +101,9 @@ function roads(count: number, name: (i: number) => string = () => '北京', step
     zoom: 1,
   });
   const chunks = snapshot.chunks.map((_, i) => i);
-  function paint(gap: number) {
+  function paint(gap: number, centerU = 16) {
     // At two texels per CSS pixel, the 50-texel line spans 25 CSS pixels.
-    camera.flyTo({ centerU: 16, centerV: ((count - 1) * step) / 2, zoom: (12.5 + gap) / 16 }, 0);
+    camera.flyTo({ centerU, centerV: ((count - 1) * step) / 2, zoom: (12.5 + gap) / 16 }, 0);
     const batch = labels.prepare(
       { visitPages() {} },
       { camera, background: [0, 0, 0, 1], chunks: [] },
@@ -118,7 +118,7 @@ function roads(count: number, name: (i: number) => string = () => '北京', step
     text.release();
     return [batch.groundCount, batch.screenCount];
   }
-  return { text, ctx, reads, paint };
+  return { text, ctx, canvas, reads, paint };
 }
 
 it('shares a measurement across separate visible anchors at each revision', () => {
@@ -126,11 +126,11 @@ it('shares a measurement across separate visible anchors at each revision', () =
   const measure = vi.spyOn(text, 'measure');
   expect(paint(50)).toEqual([6, 0]);
   expect(paint(50)).toEqual([6, 0]);
-  expect(measure).toHaveBeenCalledTimes(1);
+  expect(measure.mock.calls.map((call) => call[2])).toEqual(['bounds', 'shape']);
   expect(reads).toHaveLength(4);
   vi.spyOn(text, 'revision', 'get').mockReturnValue(1);
   expect(paint(50)).toEqual([6, 0]);
-  expect(measure).toHaveBeenCalledTimes(2);
+  expect(measure).toHaveBeenCalledTimes(4);
   expect(reads).toHaveLength(8);
   text.dispose();
 });
@@ -142,6 +142,45 @@ it('skips shaping different names at an already covered anchor', () => {
   vi.spyOn(text, 'revision', 'get').mockReturnValue(1);
   expect(paint(5)).toEqual([2, 0]);
   expect(reads).toHaveLength(8);
+  text.dispose();
+});
+
+it('defers pixel comparisons for names near a viewport edge or an occupied box', () => {
+  const { text, reads, paint } = roads(1024, (i) => '北' + String.fromCharCode(0x5100 + i), 0, 20);
+  // At unit zoom the rightmost anchor is 10 px from the left edge.
+  expect(paint(3.5, 226)).toEqual([0, 0]);
+  expect(reads).toHaveLength(0);
+  // The other anchors are free, but neither a ground nor a screen box fits.
+  expect(paint(5)).toEqual([2, 0]);
+  expect(paint(5)).toEqual([2, 0]);
+  expect(reads).toHaveLength(4);
+  text.dispose();
+});
+
+it('retries a missing canvas once per requested frame without poisoning any names', () => {
+  const { text, canvas, reads, paint } = roads(1024, (i) => '北' + String.fromCharCode(0x5100 + i));
+  const context = vi
+    .spyOn(canvas, 'getContext')
+    .mockReturnValueOnce(null)
+    .mockReturnValueOnce(null);
+  expect(paint(5)).toEqual([0, 0]);
+  expect(paint(5)).toEqual([0, 0]);
+  expect(context).toHaveBeenCalledTimes(2);
+  expect(paint(5)).toEqual([2, 0]);
+  expect(context).toHaveBeenCalledTimes(3);
+  expect(reads).toHaveLength(4);
+  text.dispose();
+});
+
+it('retains the placement margin on a transient measurement failure after a font change', () => {
+  const { text, ctx, paint } = roads(1);
+  expect(paint(5)).toEqual([2, 0]);
+  expect(paint(3)).toEqual([2, 0]);
+  vi.spyOn(text, 'revision', 'get').mockReturnValue(1);
+  ctx.fail = '北京';
+  expect(paint(3)).toEqual([0, 0]);
+  ctx.fail = '';
+  expect(paint(3)).toEqual([2, 0]);
   text.dispose();
 });
 
@@ -182,10 +221,10 @@ it.each(['京', 'é'])('discards a raster taken before a synchronous font change
     return image;
   });
   text.begin(false);
-  expect(text.reserve(text.measure(name, 16)!, out)).toBe(false);
+  expect(text.reserve(text.measure(name, 16, 'shape')!, out)).toBe(false);
   text.release();
   text.begin(false);
-  const line = text.measure(name, 16)!;
+  const line = text.measure(name, 16, 'shape')!;
   expect(text.reserve(line, out)).toBe(true);
   expect(reads).toHaveLength(2);
   expect(out[0]!.right - out[0]!.left).toBe(50 / 32);
@@ -225,7 +264,7 @@ it('keeps whole shaped strings, reuses both ink variants and drops unowned runs'
 
 it('rejects a complete CJK candidate on the last bad mask, preserving earlier pins', () => {
   const { text, ctx, reserve, out } = fixture();
-  const line = text.measure('北京北', 16)!;
+  const line = text.measure('北京北', 16, 'shape')!;
   expect(line.kind).toBe(3);
   expect(reserve('中')).toBe(true);
   ctx.fail = '京';
@@ -237,23 +276,23 @@ it('rejects a complete CJK candidate on the last bad mask, preserving earlier pi
   expect(out[0]!.u0).toBe(out[2]!.u0);
   expect(text.sdf!.tiles).toHaveLength(3);
   ctx.substitute = true;
-  expect(text.measure('北京', 16)!.kind).toBe(4);
+  expect(text.measure('北京', 16, 'shape')!.kind).toBe(4);
   for (const name of ['東京 2', 'は\u3099', 'Á', '🪐', '👩🏽‍🚀', '🇨🇦', '한']) {
-    expect(text.measure(name, 16)!.kind).toBe(4);
+    expect(text.measure(name, 16, 'shape')!.kind).toBe(4);
   }
   ctx.clipped = '🪐';
   ctx.empty = '\u200d';
   expect(reserve(ctx.clipped)).toBe(false);
   expect(reserve(ctx.empty)).toBe(false);
   expect(text.runs).toBeUndefined();
-  expect(text.measure('站'.repeat(60), 16)).toBeUndefined();
+  expect(text.measure('站'.repeat(60), 16, 'shape')).toBeUndefined();
   text.dispose();
 });
 
 it('skips raster work for a whole word or strip that cannot fit among pinned entries', () => {
   const { text, reads, reserve, out } = fixture();
-  const word = text.measure('東京', 16)!;
-  const run = text.measure('é'.repeat(28), 16)!;
+  const word = text.measure('東京', 16, 'shape')!;
+  const run = text.measure('é'.repeat(28), 16, 'shape')!;
   for (let frame = 0; frame < 2; frame++) {
     text.begin(false);
     for (let i = 0; i < 255; i++) {
@@ -277,8 +316,8 @@ it('remembers empty and unsafe masks until the ink or measurement changes', () =
   const { text, reads, ctx, out } = fixture();
   ctx.clipped = '京';
   ctx.empty = 'é';
-  const glyph = text.measure(ctx.clipped, 16)!;
-  const run = text.measure(ctx.empty, 16)!;
+  const glyph = text.measure(ctx.clipped, 16, 'shape')!;
+  const run = text.measure(ctx.empty, 16, 'shape')!;
   for (const light of [false, false, true, true]) {
     text.begin(light);
     expect(text.reserve(glyph, out)).toBe(false);
@@ -287,8 +326,8 @@ it('remembers empty and unsafe masks until the ink or measurement changes', () =
     text.release();
   }
   ctx.clipped = ctx.empty = '';
-  expect(text.reserve(text.measure('京', 16)!, out)).toBe(true);
-  expect(text.reserve(text.measure('é', 16)!, out)).toBe(true);
+  expect(text.reserve(text.measure('京', 16, 'shape')!, out)).toBe(true);
+  expect(text.reserve(text.measure('é', 16, 'shape')!, out)).toBe(true);
   text.dispose();
 });
 

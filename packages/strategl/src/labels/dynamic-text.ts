@@ -26,7 +26,9 @@ export class DynamicText {
   private raster: ReturnType<typeof createRaster>;
   private distance: DistanceField | undefined;
   private staging: Uint8Array | undefined;
-  private readonly pending = new Map<number, Stamp | undefined>();
+  private readonly missing: number[] = [];
+  private readonly stamps: Stamp[] = [];
+  private unavailable = false;
   cancelled = false;
   private lightInk = false;
   sdf: Atlas | undefined;
@@ -43,6 +45,7 @@ export class DynamicText {
 
   begin(lightInk: boolean): void {
     this.cancelled = false;
+    this.unavailable = false;
     this.fonts?.refresh();
     this.lightInk = lightInk;
   }
@@ -67,9 +70,12 @@ export class DynamicText {
   }
 
   /** Undefined means undrawable at this revision. Null allows a later retry. */
-  measure(text: string, em: number): DynamicMetrics | undefined | null {
+  measure(text: string, em: number, phase: 'bounds' | 'shape'): DynamicMetrics | undefined | null {
     if (this.cancelled) {
       return;
+    }
+    if (this.unavailable) {
+      return null;
     }
     try {
       if (!this.fonts) {
@@ -90,10 +96,16 @@ export class DynamicText {
           raster?.dispose();
           return;
         }
+        if (!raster) {
+          this.unavailable = true;
+          return null;
+        }
         this.raster = raster;
       }
-      return this.raster?.measure(text, em * 2);
+      return this.raster.measure(text, em * 2, phase);
     } catch {
+      // Retry an unavailable surface once on the next requested frame.
+      this.unavailable = !this.raster;
       return null;
     }
   }
@@ -142,7 +154,8 @@ export class DynamicText {
     }
 
     const start = this.sdf?.tiles.length ?? 0;
-    const { pending } = this;
+    const { missing, stamps } = this;
+    let count = 0;
     const { text, em } = line;
     let available = this.sdf?.availableGlyphs ?? (SIZE / CELL) ** 2;
     let success = false;
@@ -151,52 +164,62 @@ export class DynamicText {
         const c = text.charCodeAt(i);
         const old = this.sdf?.get(c, variant);
         if (old && !old.pinned) {
+          if (!available) {
+            return false;
+          }
           this.sdf!.pin(old);
           available--;
         }
-        if (old?.revision !== this.revision && !pending.has(c)) {
-          if (!old) {
-            available--;
-          }
-          pending.set(c, undefined);
+        if (old?.revision === this.revision) {
+          continue;
         }
-        if (available < 0) {
-          return false;
+        // Only the prefix belongs to this word. Reuse it even on a full
+        // page, where an entire frame of rejected words can hit this path.
+        let j = 0;
+        while (j < count && missing[j] !== c) {
+          j++;
+        }
+        if (j === count) {
+          if (!old && --available < 0) {
+            return false;
+          }
+          missing[count++] = c;
         }
       }
       if (!out) {
         return true;
       }
       const atlas = (this.sdf ??= new Atlas(1));
-      if (pending.size) {
-        let offset = 0;
-        for (const c of pending.keys()) {
-          let glyph;
-          try {
-            glyph = this.raster!.glyph(String.fromCharCode(c), em);
-          } catch {
-            return false;
-          }
-          if (this.cancelled) {
-            return false;
-          }
-          if (!glyph) {
-            line.rejected |= ink;
-            return false;
-          }
-          // A single scratch page covers the worst case of 256 distinct
-          // signs. No evictions until every mask in the word has succeeded.
-          this.staging ??= new Uint8Array(SIZE * SIZE);
-          this.distance ??= new DistanceField();
-          this.distance.write(glyph.data, this.staging, offset);
-          offset += CELL * CELL;
-          pending.set(c, glyph.stamp);
+      for (let i = 0; i < count; i++) {
+        let glyph;
+        try {
+          glyph = this.raster!.glyph(String.fromCharCode(missing[i]!), em);
+        } catch {
+          return false;
         }
-        offset = 0;
-        for (const [key, stamp] of pending) {
-          atlas.write(key, variant, stamp!, this.revision, this.staging!, offset);
-          offset += CELL * CELL;
+        if (this.cancelled) {
+          return false;
         }
+        if (!glyph) {
+          line.rejected |= ink;
+          return false;
+        }
+        // A single scratch page covers the worst case of 256 distinct
+        // signs. No evictions until every mask in the word has succeeded.
+        this.staging ??= new Uint8Array(SIZE * SIZE);
+        this.distance ??= new DistanceField();
+        this.distance.write(glyph.data, this.staging, i * CELL * CELL);
+        stamps[i] = glyph.stamp;
+      }
+      for (let i = 0; i < count; i++) {
+        atlas.write(
+          missing[i]!,
+          variant,
+          stamps[i]!,
+          this.revision,
+          this.staging!,
+          i * CELL * CELL,
+        );
       }
       let pen = 0;
       for (let i = 0; i < text.length; i++) {
@@ -208,9 +231,6 @@ export class DynamicText {
       success = true;
       return true;
     } finally {
-      if (pending.size) {
-        pending.clear();
-      }
       if (!success) {
         this.sdf?.release(start);
       }

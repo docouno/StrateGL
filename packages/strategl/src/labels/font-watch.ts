@@ -29,8 +29,9 @@ export function watchFonts(surface: HTMLElement, invalidate: () => void): FontWa
   // Computed font-family may contain a quoted name with a comma.
   const names = family.match(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,'"]+/gu);
   const stack = new Set(names?.map(familyKey));
-  const observed = new WeakMap<FontFace, 'other' | 'pending' | 'settled'>();
-  const active: FontFace[] = [];
+  type Face = { family: string; relevant: boolean; watching: boolean };
+  const observed = new WeakMap<FontFace, Face>();
+  const active: Face[] = [];
   const sink: { notify?: () => void } = { notify };
   const wake = relay(sink);
   let count = 0;
@@ -38,27 +39,31 @@ export function watchFonts(surface: HTMLElement, invalidate: () => void): FontWa
   let revision = 0;
 
   function visit(face: FontFace): void {
-    const state = observed.get(face);
-    if (state === 'other') {
+    let state = observed.get(face);
+    // A host can rename and reinstall the same face. Use a new identity
+    // for the active list, but subscribe to its loaded promise only once.
+    const name = face.family;
+    if (state?.family !== name) {
+      state = {
+        family: name,
+        relevant: stack.has(familyKey(name)),
+        watching: state?.watching ?? false,
+      };
+      observed.set(face, state);
+    }
+    if (!state.relevant) {
       return;
     }
-    if (state !== 'settled') {
-      if (!state && !stack.has(familyKey(face.family))) {
-        observed.set(face, 'other');
-        return;
+    if (!settled(face)) {
+      if (!state.watching) {
+        state.watching = true;
+        // The document-wide ready promise can wait for unrelated fonts.
+        face.loaded.then(wake, wake);
       }
-      if (!settled(face)) {
-        if (!state) {
-          observed.set(face, 'pending');
-          // The document-wide ready promise can wait for unrelated fonts.
-          face.loaded.then(wake, wake);
-        }
-        return;
-      }
-      observed.set(face, 'settled');
+      return;
     }
-    if (active[count] !== face) {
-      active[count] = face;
+    if (active[count] !== state) {
+      active[count] = state;
       changed = true;
     }
     count++;
