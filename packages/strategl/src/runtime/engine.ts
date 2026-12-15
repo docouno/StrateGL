@@ -1688,10 +1688,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const pending = loading && {
       abort() {
         try {
-          outgoing?.dispose();
-          // Revocation can interrupt the active descendant's description.
-          // The old ARIA tree is gone, so finish its pending cleanup now.
-          releasePublished?.();
+          outgoing?.dispose(releasePublished);
         } finally {
           loading.abort('Pyramid installation ended');
           revoking.delete(this);

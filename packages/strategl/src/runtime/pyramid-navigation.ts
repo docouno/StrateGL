@@ -96,7 +96,7 @@ export interface NavigationSession {
   cancel(this: void, activation?: string | null): void;
   prepare(camera: ViewportCamera): void;
   commit(frame: NavigationFrame): void;
-  dispose(): void;
+  dispose(releasePublished?: () => void): void;
 }
 
 export function createPyramidNavigation(cache: PyramidCache, host: Host): NavigationSession {
@@ -262,11 +262,15 @@ export function createPyramidNavigation(cache: PyramidCache, host: Host): Naviga
         }
       }
     },
-    dispose() {
+    dispose(releasePublished) {
       revoked = true;
       handle.detach();
-      cache.dispose();
-      cancel();
+      cache.dispose(() => {
+        cancel();
+        // Revocation can interrupt an active descendant's description.
+        // Its ARIA tree is gone, so also finish any queued cancellations.
+        releasePublished?.();
+      });
     },
   };
 }

@@ -60,7 +60,7 @@ export interface PyramidCache {
   failNavigation(error: Error): void;
   retry(): void;
   pause(): void;
-  dispose(): void;
+  dispose(beforeAbort?: () => void): void;
 }
 
 interface Attempt {
@@ -975,7 +975,7 @@ export function createPyramidCache(
   // A supplier's abort callback can reenter disposal. It must be able to
   // finish the remaining signals after all reservations have been released.
   let aborting: AbortController[] | undefined;
-  function dispose(): void {
+  function dispose(beforeAbort?: () => void): void {
     disposed = true;
     used.clear();
     demand.clear();
@@ -993,9 +993,19 @@ export function createPyramidCache(
     pending.clear();
     reservedBytes = 0;
     reservedRecords = 0;
+    // A lookup is another supplier call. Detach the route now but notify
+    // all suppliers only after the command has released its host listeners.
+    if (route?.lookup) {
+      aborting.unshift(route.lookup);
+      delete route.lookup;
+    }
     route?.cancel();
-    while (aborting.length) {
-      aborting.shift()!.abort('Pyramid installation disposed');
+    try {
+      beforeAbort?.();
+    } finally {
+      while (aborting.length) {
+        aborting.shift()!.abort('Pyramid installation disposed');
+      }
     }
   }
 

@@ -868,18 +868,33 @@ for (const replacement of ['snapshot', 'graph'] as const) {
   );
 }
 
+async function holdVisibleReads(page: Page) {
+  const initial = fullDelivery();
+  await pyramidPage(page, {
+    initial,
+    hold: initial.parts
+      .filter(({ ref }) => ref.partId !== initial.root.partId)
+      .map(({ ref }) => ref.partId),
+  });
+  await ready(page);
+  const surface = page.getByRole('application');
+  await surface.focus();
+  return surface;
+}
+
 for (const timing of ['before', 'after'] as const) {
   test(
     'dispose inside addEventListener ' + timing + ' attaching the listener',
     async ({ page }) => {
-      await pyramidPage(page);
-      await ready(page);
-      const surface = page.getByRole('application');
-      await surface.focus();
+      const surface = await holdVisibleReads(page);
       const proof = await surface.evaluate(async (element, timing) => {
         const { engine } = window.runtimeLab;
         const listeners = new Set<() => void>();
+        let atReadAbort: number | undefined;
         let atBlur: number | undefined;
+        window.pyramidLab.calls[1]!.signal.addEventListener('abort', () => {
+          atReadAbort = listeners.size;
+        });
         element.addEventListener('blur', () => {
           atBlur = listeners.size;
           for (const listener of listeners) {
@@ -906,13 +921,20 @@ for (const timing of ['before', 'after'] as const) {
           },
         });
         return {
+          atReadAbort,
           atBlur,
           remaining: listeners.size,
           lookups: window.pyramidLab.locates.length,
           outcome: await command,
         };
       }, timing);
-      expect(proof).toEqual({ atBlur: 0, remaining: 0, lookups: 0, outcome: 'cancelled' });
+      expect(proof).toEqual({
+        atReadAbort: 0,
+        atBlur: 0,
+        remaining: 0,
+        lookups: 0,
+        outcome: 'cancelled',
+      });
     },
   );
 }
@@ -923,32 +945,24 @@ for (const trigger of [
   'lookup abort',
   'read abort',
   'unsubscribe',
+  'describeTarget',
 ] as const) {
   test('dispose cancels work before blur and focusout (' + trigger + ')', async ({ page }) => {
-    const initial = fullDelivery();
-    await pyramidPage(page, {
-      initial,
-      hold: initial.parts
-        .filter(({ ref }) => ref.partId !== initial.root.partId)
-        .map(({ ref }) => ref.partId),
-    });
-    await ready(page);
-    const surface = page.getByRole('application');
-    await surface.focus();
+    const surface = await holdVisibleReads(page);
     const proof = await page.evaluate(async (trigger) => {
       const { engine, canvas, host } = window.runtimeLab;
       const { calls, locates } = window.pyramidLab;
       const surface = host.querySelector('[role="application"]')!;
-      let listening = false;
+      const listeners = new Set<() => void>();
       // Both visible reads are held. Revoke before the lookup can settle.
       const command = engine.pyramid!.reveal('n1', {
         signal: {
           aborted: false,
-          addEventListener() {
-            listening = true;
+          addEventListener(_type, listener) {
+            listeners.add(listener);
           },
-          removeEventListener() {
-            listening = false;
+          removeEventListener(_type, listener) {
+            listeners.delete(listener);
             if (trigger === 'unsubscribe') {
               dispose();
             }
@@ -963,28 +977,40 @@ for (const trigger of [
           state: engine.getStats().state,
           liveSignals: calls.filter(({ signal }) => !signal.aborted).length,
           locating: !lookup.aborted,
-          listening,
+          listening: listeners.size > 0,
         };
       }
       const events = [inspect('before')];
+      const atAbort: { lookup?: number; read?: number } = {};
       let hiddenAtAbort = false;
       function dispose() {
         engine.dispose();
         events.push(inspect('returned'));
       }
       lookup.addEventListener('abort', () => {
+        atAbort.lookup = listeners.size;
         hiddenAtAbort = !canvas.checkVisibility({ visibilityProperty: true });
         if (trigger === 'lookup abort') {
           dispose();
         }
       });
-      if (trigger === 'read abort') {
-        calls[1]!.signal.addEventListener('abort', dispose);
-      }
+      calls[1]!.signal.addEventListener('abort', () => {
+        atAbort.read = listeners.size;
+        if (trigger === 'read abort') {
+          dispose();
+        }
+      });
       for (const type of ['blur', 'focusout']) {
         surface.addEventListener(type, () => events.push(inspect(type)));
       }
-      if (trigger !== 'direct') {
+      if (trigger === 'describeTarget') {
+        // The focus change cancels the command but queues cleanup until ARIA is published.
+        window.pyramidLab.onDescribe = () => {
+          delete window.pyramidLab.onDescribe;
+          dispose();
+        };
+        engine.interaction.setFocus('A');
+      } else if (trigger !== 'direct') {
         engine.setScene(null);
       }
       if (trigger === 'direct' || trigger === 'after revoke') {
@@ -992,6 +1018,7 @@ for (const trigger of [
       }
       return {
         events,
+        atAbort,
         hiddenAtAbort,
         removed: !surface.isConnected && !canvas.isConnected,
         outcome: await command,
@@ -1018,6 +1045,7 @@ for (const trigger of [
         { type: 'focusout', ...stopped },
         { type: 'returned', ...stopped },
       ],
+      atAbort: { lookup: 0, read: 0 },
       hiddenAtAbort: true,
       removed: true,
       outcome: 'cancelled',
