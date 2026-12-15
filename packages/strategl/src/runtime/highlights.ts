@@ -4,11 +4,18 @@ import type {
   HighlightTarget,
   InteractionTarget,
 } from '../interaction/controller.js';
-import { idAtSlot, targetFor, type TargetIndex } from '../interaction/target-index.js';
-import type { SceneSnapshot } from '../layout/snapshot.js';
+import {
+  idAtSlot,
+  targetFor,
+  type TargetIndex,
+  type TargetSnapshot,
+} from '../interaction/target-index.js';
+import type { RowAddress } from '../layout/handle.js';
+import { isPyramidView } from './pyramid-view.js';
 import type { PolylineBatch, RenderBackend, ResourceId } from '../render/backend.js';
 import { SEGMENT_STRIDE } from '../render/descriptors.js';
 import type { ViewMode } from '../viewport/geometry.js';
+import { resolveAssemblyOutline } from '../world/compile.js';
 import type {
   AssemblyDetail,
   AssemblySilhouette,
@@ -17,12 +24,19 @@ import type {
   WorldFieldStyle,
 } from '../world/types.js';
 import { appendFragmentPerimeter } from './ground.js';
-import { addPolyline, appendObjectDecor, footprintPath, type DebugFlags } from './lines.js';
+import {
+  addPolyline,
+  appendObjectDecor,
+  footprintPath,
+  gridDebugRows,
+  type DebugFlags,
+} from './lines.js';
 import type { RegionView } from './region-view.js';
 import { traceSilhouette } from './silhouette.js';
 
 const PAGE_SIZE = 32;
-const MAX_RECOVERY_STEPS = 32;
+// Grid footprints have positive, integer sides.
+const PLAN_EDGES = 4;
 const LAYERS = ['debugOutline', 'debugContact', 'hovered', 'selected', 'focused'] as const;
 
 type Layer = (typeof LAYERS)[number];
@@ -31,7 +45,8 @@ type LodLayer = 'mandatory' | 'hover' | 'debug';
 type LodView = Pick<RegionView, 'targets' | 'detailAt'>;
 
 export interface GroundContour {
-  readonly chunk: number;
+  readonly originU: number;
+  readonly originV: number;
   readonly perimeter: Float64Array | undefined;
 }
 
@@ -46,6 +61,7 @@ interface GroundPiece {
 interface Page {
   readonly id: ResourceId;
   readonly chunk: number;
+  readonly origin: ArrayLike<number>;
   readonly slots: Map<number, ArrayLike<number>>;
   readonly siblings: Map<string, Page>;
   readonly group: string;
@@ -62,9 +78,11 @@ interface Piece {
 
 interface Entry {
   target: HighlightTarget;
+  patchRevision: number;
   readonly contours: Piece[];
-  ground?: Map<number, ResourceId>;
+  ground?: Map<GroundContour, ResourceId>;
   readonly decorations: Piece[];
+  debugRows: number | undefined;
   readonly isoShapes: Map<AssemblyDetail, IsoShape>;
 }
 
@@ -78,7 +96,7 @@ interface IsoShape {
 export interface RuntimeHighlights {
   sync(targets: readonly HighlightTarget[]): void;
   apply(changes: readonly (HighlightTarget | string)[]): void;
-  patch(id: string): void;
+  patch(id: string, displayed?: AssemblyDetail): void;
   setDebug(flags: DebugFlags): void;
   append(
     chunk: number,
@@ -95,6 +113,7 @@ export interface RuntimeHighlights {
     layer: LodLayer,
     out: ResourceId[],
     offset: number,
+    remaining?: number,
   ): number;
   dispose(): void;
 }
@@ -124,7 +143,7 @@ function dominantRole(target: HighlightTarget): HighlightRole {
 
 export function createHighlights(
   backend: Pick<RenderBackend, 'setChunk' | 'setOverlay'>,
-  snapshot: SceneSnapshot,
+  snapshot: TargetSnapshot,
   world: CompiledWorldPack,
   namespace: string,
   initialDebug: DebugFlags,
@@ -132,35 +151,30 @@ export function createHighlights(
 ): RuntimeHighlights {
   let debug = initialDebug;
   let nextPageId = 0;
+  let revision = 0;
+  let debugRevision = 0;
   let disposed = false;
-  let busy = false;
-  let patchEpoch = 0;
-  let pending: (() => void)[] | undefined;
   const field = world.fieldStyle({ mode: 'isometric' });
   const entries = new Map<string, Entry>();
+  const liveEntry = (id: string, entry: Entry, target: HighlightTarget): boolean =>
+    !disposed && entries.get(id) === entry && entry.target === target;
   // Hidden selections need no GPU resources until they first enter a view.
   const targets = lod ? new Map<string, HighlightTarget>() : undefined;
   const estimates = { coarse: new Map<string, number>(), full: new Map<string, number>() };
-  const chunkPages = Array.from(
-    { length: snapshot.chunks.length },
-    () => new Map<string, Map<string, Page>>(),
-  );
+  const chunkPages = new Map<number, Map<string, Map<string, Page>>>();
   const dirty = new Set<Page>();
-  const fragmentRows = lod
-    ? undefined
-    : Array.from({ length: snapshot.fragments.length }, () => [] as GroundPiece[]);
-  if (fragmentRows) {
-    for (let ci = 0; ci < snapshot.chunks.length; ci++) {
-      const fragments = snapshot.chunks[ci]!.ground.fragmentIndex;
-      for (let row = 0, count = typedArrayLength(fragments); row < count; row++) {
+  const pyramid = isPyramidView(snapshot) ? snapshot : undefined;
+  const primary = pyramid && new Map(pyramid.fragments.map((f, i) => [f.logicalContainerId, i]));
+  const direct = !lod && !isPyramidView(snapshot) ? snapshot : undefined;
+  const fragmentRows =
+    direct && Array.from({ length: direct.fragments.length }, (): GroundPiece[] => []);
+  if (direct && fragmentRows) {
+    for (let ci = 0; ci < direct.chunks.length; ci++) {
+      const fragments = direct.chunks[ci]!.ground.fragmentIndex;
+      for (let row = 0; row < typedArrayLength(fragments); row++) {
         fragmentRows[fragments[row]!]!.push({ chunk: ci, row });
       }
     }
-  }
-
-  function checkChunkOrigin(chunk: number): void {
-    const origin = snapshot.chunks[chunk]!.origin;
-    check(origin[0] !== undefined && origin[1] !== undefined, 'Invalid or detached snapshot chunk');
   }
 
   function perimeter(piece: GroundPiece, fragmentIndex: number): number[] {
@@ -168,13 +182,11 @@ export function createHighlights(
       const segments: number[] = [];
       appendFragmentPerimeter(
         segments,
-        snapshot.origin,
-        snapshot.chunks[piece.chunk]!,
-        snapshot.fragments[fragmentIndex]!,
+        direct!.origin,
+        direct!.chunks[piece.chunk]!,
+        direct!.fragments[fragmentIndex]!,
       );
       piece.segments = segments;
-    } else {
-      checkChunkOrigin(piece.chunk);
     }
     return piece.segments;
   }
@@ -186,8 +198,14 @@ export function createHighlights(
     variant: Variant,
     layer: Layer,
     segments: ArrayLike<number>,
+    origin: ArrayLike<number>,
   ): Piece {
-    const groups = chunkPages[chunk]!;
+    check(origin[0] !== undefined && origin[1] !== undefined, 'Invalid or detached snapshot chunk');
+    let groups = chunkPages.get(chunk);
+    if (!groups) {
+      groups = new Map();
+      chunkPages.set(chunk, groups);
+    }
     const group = variant + layer;
     let siblings = groups.get(group);
     if (!siblings) {
@@ -202,6 +220,7 @@ export function createHighlights(
       page = {
         id: namespace + nextPageId++,
         chunk,
+        origin,
         key,
         group,
         layer,
@@ -225,184 +244,129 @@ export function createHighlights(
     pieces.length = 0;
   }
 
-  function hasPage(pieces: readonly Piece[], page: Page): boolean {
-    for (let i = 0; i < pieces.length; i++) {
-      if (pieces[i]!.page === page) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function evictEntry(id: string, entry: Entry): void {
-    remove(entry.contours);
-    remove(entry.decorations);
-    entry.isoShapes.clear();
-    entry.ground?.clear();
-    entries.delete(id);
-    forgetEstimate(id);
-  }
-
-  function rollbackFailedPage(page: Page, unregister: boolean): void {
-    for (const [id, entry] of entries) {
-      if (hasPage(entry.contours, page) || hasPage(entry.decorations, page)) {
-        evictEntry(id, entry);
-      }
-    }
-    if (unregister) {
-      dirty.delete(page);
-      page.slots.clear();
-      page.siblings.delete(page.key);
-      if (page.siblings.size === 0) {
-        chunkPages[page.chunk]!.delete(page.group);
-      }
+  function removeShape(entry: Entry, detail: AssemblyDetail): void {
+    const shape = entry.isoShapes.get(detail);
+    if (shape) {
+      const { piece } = shape;
+      piece.page.slots.delete(piece.row);
+      dirty.add(piece.page);
+      entry.contours.splice(entry.contours.indexOf(piece), 1);
+      entry.isoShapes.delete(detail);
     }
   }
 
+  // The backend can synchronously replace a selection or dispose the scene.
+  // Nested edits enqueue their pages in the same set. Only the outer call drains it.
+  let flushing = false;
   function flush(): void {
+    if (flushing) {
+      return;
+    }
+    flushing = true;
     let failed = false;
     let failure: unknown;
-    const uploads: Page[] = [];
-    // Phase 1: release emptied pages first so dropped GPU buffers never leak on upload failure.
-    for (const page of dirty) {
-      dirty.delete(page);
-      if (page.slots.size === 0) {
-        page.siblings.delete(page.key);
-        if (page.siblings.size === 0) {
-          chunkPages[page.chunk]!.delete(page.group);
-        }
-        if (page.revision > 0) {
-          try {
-            backend.setChunk(page.id, null);
-          } catch (error) {
-            if (!failed) {
-              failed = true;
-              failure = error;
+    try {
+      for (const page of dirty) {
+        dirty.delete(page);
+        try {
+          if (!page.slots.size) {
+            page.siblings.delete(page.key);
+            if (!page.siblings.size) {
+              const groups = chunkPages.get(page.chunk)!;
+              groups.delete(page.group);
+              if (!groups.size) {
+                chunkPages.delete(page.chunk);
+              }
+            }
+            if (page.revision) {
+              backend.setChunk(page.id, null);
+            }
+            continue;
+          }
+          if (!page.revision) {
+            backend.setChunk(page.id, {
+              originU: page.origin[0]!,
+              originV: page.origin[1]!,
+              geometryRevision: 0,
+            });
+            page.revision = 1;
+            if (dirty.has(page)) {
+              continue;
             }
           }
-        }
-      } else if (!disposed) {
-        uploads.push(page);
-      }
-    }
-    // Phase 2: upload remaining non-empty pages, rolling back any failed page and incomplete entries.
-    for (let i = 0; i < uploads.length; i++) {
-      const page = uploads[i]!;
-      if (disposed || page.slots.size === 0) {
-        continue;
-      }
-      const creating = page.revision === 0;
-      let registered = !creating;
-      try {
-        let originU = 0;
-        let originV = 0;
-        if (creating) {
-          const origin = snapshot.chunks[page.chunk]!.origin;
-          const u = origin[0];
-          const v = origin[1];
-          check(u !== undefined && v !== undefined, 'Invalid or detached snapshot chunk');
-          originU = u;
-          originV = v;
-        }
-        let length = 0;
-        for (const slot of page.slots.values()) {
-          length += slot.length;
-        }
-        const segments = new Float64Array(length);
-        let offset = 0;
-        // Concatenate only one bounded page. The backend compares its encoded
-        // rows with the existing buffer and retains unchanged prefix/suffix rows.
-        for (const slot of page.slots.values()) {
-          segments.set(slot, offset);
-          offset += slot.length;
-        }
-        if (creating) {
-          backend.setChunk(page.id, {
-            originU,
-            originV,
-            geometryRevision: 0,
+          let length = 0;
+          for (const slot of page.slots.values()) {
+            length += slot.length;
+          }
+          const segments = new Float64Array(length);
+          let offset = 0;
+          for (const slot of page.slots.values()) {
+            segments.set(slot, offset);
+            offset += slot.length;
+          }
+          backend.setOverlay(page.id, {
+            revision: page.revision++,
+            dynamic: true,
+            polylines: [{ ...stroke(field, page.layer), segments }],
           });
-          registered = true;
-          if (disposed) {
-            try {
-              backend.setChunk(page.id, null);
-            } catch {
-              // Already disposed; ignore teardown error.
-            }
-            rollbackFailedPage(page, true);
-            break;
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            failure = error;
           }
-        }
-        const nextRevision = page.revision + 1;
-        backend.setOverlay(page.id, {
-          revision: nextRevision,
-          dynamic: true,
-          polylines: [{ ...stroke(field, page.layer), segments }],
-        });
-        if (disposed) {
-          if (creating) {
-            try {
-              backend.setChunk(page.id, null);
-            } catch {
-              // Already disposed; ignore teardown error.
-            }
-            rollbackFailedPage(page, true);
-          }
-          break;
-        }
-        page.revision = nextRevision;
-      } catch (error) {
-        if (creating) {
-          if (registered || disposed) {
-            try {
-              backend.setChunk(page.id, null);
-            } catch {
-              // Preserve the primary upload failure.
+          // Discard all variants of an incomplete contour. Keep LOD targets so
+          // a later visible frame can reconstruct them without another selection.
+          for (const [id, entry] of entries) {
+            if (
+              entry.contours.some((p) => p.page === page) ||
+              entry.decorations.some((p) => p.page === page)
+            ) {
+              evict(id, entry);
             }
           }
-          rollbackFailedPage(page, true);
-        } else if (!disposed) {
-          rollbackFailedPage(page, false);
-        }
-        if (!failed) {
-          failed = true;
-          failure = error;
         }
       }
+    } finally {
+      flushing = false;
     }
     if (failed) {
       throw failure;
     }
   }
 
-  function placement(target: Exclude<HighlightTarget | InteractionTarget, { kind: 'container' }>) {
-    const { chunk, kind, row } = target.address;
-    const owner = snapshot.chunks[chunk]!;
-    const origin = owner.origin;
-    const columns = owner[kind];
-    const originU = origin[0];
-    const originV = origin[1];
-    const entityIndex = columns.entityIndex[row];
-    const spanU = columns.spanU[row];
-    const spanV = columns.spanV[row];
-    const heightEnvelope = columns.heightEnvelope[row];
-    const u = columns.u[row];
-    const v = columns.v[row];
-    const z = columns.baseZ[row];
+  type HighlightObject = Exclude<HighlightTarget | InteractionTarget, { kind: 'container' }>;
+
+  function localRow(target: HighlightObject): RowAddress | null {
+    if (target.storage === 'snapshot') {
+      return target.address;
+    }
+    return {
+      chunk: pyramid!.ranks.get(target.id)!,
+      kind: target.kind === 'node' ? 'nodes' : 'landmarks',
+      row: 0,
+    };
+  }
+
+  function placement(target: HighlightObject) {
+    // A promoted object has its own local overlay page, anchored at its
+    // physical corner. It never needs a row or a chunk from the final scene.
+    const { bounds } = target;
+    const address = localRow(target);
+    const kind = target.kind === 'node' ? 'nodes' : 'landmarks';
+    const owner = address ? snapshot.chunks[address.chunk]! : null;
+    const columns = owner?.[kind];
+    const row = address?.row ?? 0;
+    const entityIndex = columns ? columns.entityIndex[row] : 0;
     check(
-      originU !== undefined &&
-        originV !== undefined &&
-        entityIndex !== undefined &&
-        spanU !== undefined &&
-        spanV !== undefined &&
-        heightEnvelope !== undefined &&
-        u !== undefined &&
-        v !== undefined &&
-        z !== undefined,
+      entityIndex !== undefined &&
+        (!owner || (owner.origin[0] !== undefined && owner.origin[1] !== undefined)),
       'Invalid or detached snapshot chunk',
     );
     const entity = snapshot[kind][entityIndex]!;
-    const footprint = [spanU, spanV] as const;
+    const footprint = columns
+      ? ([columns.spanU[row]!, columns.spanV[row]!] as const)
+      : ([bounds.maxU - bounds.minU, bounds.maxV - bounds.minV] as const);
+    const heightEnvelope = columns ? columns.heightEnvelope[row]! : bounds.maxHeightZ;
     const source: AssemblySource =
       target.kind === 'node'
         ? { type: 'node', footprint, heightEnvelope }
@@ -412,9 +376,13 @@ export function createHighlights(
       attributes: entity.attributes,
       footprint,
       ports: entity.ports,
-      u,
-      v,
-      z,
+      chunk: address?.chunk ?? -1,
+      anchor: owner?.origin ?? [bounds.minU, bounds.minV],
+      kind,
+      row,
+      u: columns?.u[row] ?? 0,
+      v: columns?.v[row] ?? 0,
+      z: columns?.baseZ[row] ?? 0,
     };
   }
 
@@ -436,92 +404,58 @@ export function createHighlights(
     return segments;
   }
 
-  function finishPending(failed: boolean, failure: unknown): void {
-    let recoverySteps = 0;
-    while (!disposed) {
-      if (pending && pending.length > 0) {
-        if (failed && ++recoverySteps > MAX_RECOVERY_STEPS) {
-          break;
-        }
-        const next = pending.shift()!;
-        try {
-          next();
-        } catch (error) {
-          if (!failed) {
-            failed = true;
-            failure = error;
-          }
-        }
-        continue;
-      }
-      if (dirty.size === 0) {
-        break;
-      }
-      if (failed && ++recoverySteps > MAX_RECOVERY_STEPS) {
-        break;
-      }
-      try {
-        flush();
-      } catch (error) {
-        if (!failed) {
-          failed = true;
-          failure = error;
-        }
-      }
-    }
-    if (!disposed && dirty.size > 0) {
-      try {
-        flush();
-      } catch (error) {
-        if (!failed) {
-          failed = true;
-          failure = error;
-        }
-      }
-    }
-    pending = undefined;
-    busy = false;
-    if (failed) {
-      throw failure;
-    }
+  function resolveIso(object: ReturnType<typeof placement>, detail: AssemblyDetail) {
+    return resolveAssemblyOutline(world, {
+      source: object.source,
+      attributes: object.attributes,
+      view: { mode: 'isometric' },
+      detail,
+    });
   }
 
-  function run(op: () => void): void {
-    if (busy) {
-      (pending ??= []).push(op);
-      return;
-    }
-    busy = true;
-    let failed = false;
-    let failure: unknown;
-    try {
-      op();
-    } catch (error) {
-      failed = true;
-      failure = error;
-    }
-    finishPending(failed, failure);
-  }
-
-  function updateIso(entry: Entry, target: Exclude<HighlightTarget, { kind: 'container' }>): void {
-    const { chunk, kind, row } = target.address;
-    const role = dominantRole(target);
-    const object = placement(target);
+  function updateObject(
+    entry: Entry,
+    target: Exclude<HighlightTarget, { kind: 'container' }>,
+    requested?: 'plan' | AssemblyDetail,
+  ): void {
+    const before = revision;
     if (disposed) {
       return;
     }
+    const object = placement(target);
+    // Direct contours have no lazy retry when an unrelated target changes.
+    if (
+      !liveEntry(target.id, entry, target) ||
+      (lod ? revision !== before : entry.patchRevision > before)
+    ) {
+      return;
+    }
+    const { chunk, kind, row, anchor: origin, u, v, footprint } = object;
+    const role = dominantRole(target);
+    if (!entry.contours.length) {
+      const segments: number[] = [];
+      addPolyline(
+        segments,
+        footprintPath(u, v, 0, footprint[0], footprint[1]),
+        true,
+        role === 'focused' ? 'plan' : undefined,
+      );
+      entry.contours.push(write(chunk, kind, row, 'plan', role, segments, origin));
+    }
     for (const detail of ['full', 'coarse'] as const) {
-      const { stage, scale, silhouette } = world.resolve({
-        source: object.source,
-        attributes: object.attributes,
-        view: { mode: 'isometric' },
-        detail,
-      });
       if (disposed) {
         return;
       }
-      const height = scale[2];
-      const flat = silhouette.type === 'rectangle';
+      if ((pyramid && detail === 'full') || (requested && requested !== detail)) {
+        continue;
+      }
+      const { stage, height, flat, silhouette } = resolveIso(object, detail);
+      if (
+        !liveEntry(target.id, entry, target) ||
+        (lod ? revision !== before : entry.patchRevision > before)
+      ) {
+        return;
+      }
       const previous = entry.isoShapes.get(detail);
       if (previous?.stage === stage && previous.height === height && previous.flat === flat) {
         continue;
@@ -533,101 +467,169 @@ export function createHighlights(
         piece.page.slots.set(piece.row, segments);
         dirty.add(piece.page);
       } else {
-        piece = write(chunk, kind, row, detail, role, segments);
+        piece = write(chunk, kind, row, detail, role, segments, origin);
         entry.contours.push(piece);
       }
       entry.isoShapes.set(detail, { stage, height, flat, piece });
     }
   }
 
-  function updateDebug(entry: Entry): void {
-    remove(entry.decorations);
-    const target = entry.target;
-    if (target.kind === 'container' || !(debug.footprint || debug.ports || debug.origin)) {
-      return;
+  function hasDebugMode(entry: Entry, mode: ViewMode): boolean {
+    for (const { page } of entry.decorations) {
+      if (page.variant === mode) {
+        return true;
+      }
     }
-    const object = placement(target);
+    return false;
+  }
+
+  function writeDebug(entry: Entry, mode: ViewMode): void {
     if (disposed) {
       return;
     }
-    const { chunk, kind, row } = target.address;
-    for (const mode of ['plan', 'isometric'] as const) {
-      const segments = { outline: [] as number[], contact: [] as number[] };
-      appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, debug);
-      if (disposed) {
-        return;
-      }
-      if (segments.outline.length > 0) {
-        entry.decorations.push(write(chunk, kind, row, mode, 'debugOutline', segments.outline));
-      }
-      if (segments.contact.length > 0) {
-        entry.decorations.push(write(chunk, kind, row, mode, 'debugContact', segments.contact));
+    const target = entry.target;
+    if (target.kind === 'container' || hasDebugMode(entry, mode)) {
+      return;
+    }
+    const activeDebug = debug;
+    const beforeDebug = debugRevision;
+    const object = placement(target);
+    if (
+      !liveEntry(target.id, entry, target) ||
+      debugRevision !== beforeDebug ||
+      hasDebugMode(entry, mode)
+    ) {
+      return;
+    }
+    const { chunk, kind, row, anchor: origin } = object;
+    const segments = { outline: [] as number[], contact: [] as number[] };
+    appendObjectDecor(segments, object, mode, field.contact.radiusWorld, false, activeDebug);
+    if (
+      !liveEntry(target.id, entry, target) ||
+      debugRevision !== beforeDebug ||
+      hasDebugMode(entry, mode)
+    ) {
+      return;
+    }
+    if (segments.outline.length > 0) {
+      entry.decorations.push(
+        write(chunk, kind, row, mode, 'debugOutline', segments.outline, origin),
+      );
+    }
+    if (segments.contact.length > 0) {
+      entry.decorations.push(
+        write(chunk, kind, row, mode, 'debugContact', segments.contact, origin),
+      );
+    }
+  }
+
+  function prepareDebug(entry: Entry): void {
+    if (!lod && (debug.footprint || debug.ports || debug.origin)) {
+      const { target } = entry;
+      const beforeDebug = debugRevision;
+      writeDebug(entry, 'plan');
+      if (debugRevision === beforeDebug && liveEntry(target.id, entry, target)) {
+        writeDebug(entry, 'isometric');
       }
     }
   }
 
+  function releaseGround(entry: Entry): void {
+    if (!entry.ground) {
+      return;
+    }
+    for (const id of entry.ground.values()) {
+      backend.setChunk(id, null);
+    }
+    entry.ground.clear();
+  }
+
   function upsert(target: HighlightTarget): Entry {
-    const existing = entries.get(target.id);
-    const role = dominantRole(target);
-    if (existing && dominantRole(existing.target) === role) {
-      existing.target = target;
-      return existing;
+    let entry = entries.get(target.id);
+    if (entry && dominantRole(entry.target) === dominantRole(target)) {
+      // Keep an in-progress direct build live when only a secondary role changes.
+      if (lod) {
+        entry.target = target;
+      }
+      return entry;
     }
-    if (existing) {
-      evictEntry(target.id, existing);
-    }
-    const entry: Entry = { target, contours: [], decorations: [], isoShapes: new Map() };
-    entries.set(target.id, entry);
-    forgetEstimate(target.id);
-    try {
-      updateDebug(entry);
-      if (disposed) {
-        return entry;
-      }
-      if (target.kind === 'container') {
-        if (!fragmentRows) {
-          return entry;
-        }
-        for (const fragmentIndex of target.fragmentIndices) {
-          for (const piece of fragmentRows[fragmentIndex]!) {
-            const segments = perimeter(piece, fragmentIndex);
-            if (segments.length > 0) {
-              entry.contours.push(
-                write(piece.chunk, 'ground', piece.row, 'container', role, segments),
-              );
-            }
-          }
-        }
-      } else {
-        const { chunk, kind, row } = target.address;
-        const { u, v, footprint } = placement(target);
-        if (disposed) {
-          return entry;
-        }
-        const segments: number[] = [];
-        addPolyline(
-          segments,
-          footprintPath(u, v, 0, footprint[0], footprint[1]),
-          true,
-          role === 'focused' ? 'plan' : undefined,
-        );
-        entry.contours.push(write(chunk, kind, row, 'plan', role, segments));
-        updateIso(entry, target);
-      }
-    } catch (error) {
-      if (!disposed && entries.get(target.id) === entry) {
-        evictEntry(target.id, entry);
-      }
-      throw error;
+    if (entry) {
+      remove(entry.contours);
+      entry.isoShapes.clear();
+      releaseGround(entry);
+      entry.target = target;
+    } else {
+      entry = {
+        target,
+        patchRevision: 0,
+        contours: [],
+        decorations: [],
+        debugRows: undefined,
+        isoShapes: new Map(),
+      };
+      entries.set(target.id, entry);
+      forgetEstimate(target.id);
     }
     return entry;
   }
 
-  function register(target: HighlightTarget): void {
-    targets?.set(target.id, target);
-    if (!targets || entries.has(target.id)) {
-      upsert(target);
+  function build(entry: Entry, target: HighlightTarget): void {
+    prepareDebug(entry);
+    if (!liveEntry(target.id, entry, target)) {
+      return;
     }
+    const role = dominantRole(target);
+    if (target.kind === 'container') {
+      if (target.storage !== 'snapshot' || !fragmentRows) {
+        return;
+      }
+      for (const fragmentIndex of target.fragmentIndices) {
+        for (const piece of fragmentRows[fragmentIndex]!) {
+          const segments = perimeter(piece, fragmentIndex);
+          const origin = snapshot.chunks[piece.chunk]!.origin;
+          if (!liveEntry(target.id, entry, target)) {
+            return;
+          }
+          if (segments.length > 0) {
+            entry.contours.push(
+              write(piece.chunk, 'ground', piece.row, 'container', role, segments, origin),
+            );
+          }
+        }
+      }
+    } else {
+      updateObject(entry, target);
+    }
+  }
+
+  function apply(changes: readonly (HighlightTarget | string)[]): void {
+    revision++;
+    // Register the whole batch before a geometry getter can change the selection.
+    for (const change of changes) {
+      if (disposed) {
+        return;
+      }
+      if (typeof change === 'string') {
+        drop(change);
+      } else {
+        targets?.set(change.id, change);
+        if (!lod || entries.has(change.id)) {
+          upsert(change);
+        }
+      }
+    }
+    if (!lod) {
+      for (const target of changes) {
+        if (typeof target === 'string') {
+          continue;
+        }
+        const entry = entries.get(target.id);
+        if (entry && !entry.contours.length && liveEntry(target.id, entry, target)) {
+          build(entry, target);
+        }
+      }
+    }
+    flush();
   }
 
   function forgetEstimate(id: string): void {
@@ -637,73 +639,173 @@ export function createHighlights(
 
   function drop(id: string): void {
     targets?.delete(id);
+    forgetEstimate(id);
     const entry = entries.get(id);
     if (entry) {
-      evictEntry(id, entry);
-    } else {
-      forgetEstimate(id);
+      evict(id, entry);
     }
   }
 
-  function appendTarget(
+  function evict(id: string, entry: Entry): void {
+    entries.delete(id);
+    releaseGround(entry);
+    remove(entry.contours);
+    remove(entry.decorations);
+  }
+
+  function contourCost(id: string, detail: 'plan' | AssemblyDetail, index?: TargetIndex): number {
+    if (disposed) {
+      return 0;
+    }
+    if (detail === 'plan') {
+      return PLAN_EDGES;
+    }
+    const piece = entries.get(id)?.isoShapes.get(detail)?.piece;
+    if (piece) {
+      return piece.page.slots.get(piece.row)!.length / SEGMENT_STRIDE;
+    }
+    const costs = estimates[detail];
+    let count = costs.get(id);
+    if (count === undefined) {
+      const target = targets?.get(id) ?? (index && targetFor(index, id));
+      if (!target || target.kind === 'container') {
+        throw new Error('Expected an object highlight');
+      }
+      const before = revision;
+      const object = placement(target);
+      if (disposed || revision !== before) {
+        return 0;
+      }
+      const { silhouette } = resolveIso(object, detail);
+      count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
+      if (!disposed && revision === before) {
+        costs.set(id, count);
+      }
+    }
+    return count;
+  }
+
+  function visitTarget(
     target: HighlightTarget,
     view: LodView,
     mode: ViewMode,
     visibleGround: VisibleGround,
     layer: LodLayer,
-    out: ResourceId[],
+    out: ResourceId[] | undefined,
     offset: number,
+    remaining: number,
   ): number {
-    if (
-      disposed ||
-      (layer !== 'debug' && (layer === 'hover') !== (dominantRole(target) === 'hovered'))
-    ) {
+    if (disposed) {
+      return offset;
+    }
+    if (!out) {
+      if (target.kind === 'container') {
+        return offset;
+      }
+      const entry = entries.get(target.id);
+      if (entry?.debugRows !== undefined) {
+        return offset + entry.debugRows;
+      }
+      const activeDebug = debug;
+      const beforeDebug = debugRevision;
+      const rows = gridDebugRows(placement(target), field.contact.radiusWorld, activeDebug);
+      if (entry && liveEntry(target.id, entry, target) && debugRevision === beforeDebug) {
+        entry.debugRows = rows;
+      }
+      return offset + rows;
+    }
+    if (layer !== 'debug' && (layer === 'hover') !== (dominantRole(target) === 'hovered')) {
       return offset;
     }
     const entry = entries.get(target.id) ?? upsert(target);
-    if (disposed || pending?.length) {
-      return offset;
-    }
     if (target.kind === 'container') {
       if (layer === 'debug') {
         return offset;
       }
-      // A grid container has one primary. Share its clipped field segments
-      // and upload a contour only when its chunk first enters the view.
-      const fragment = target.fragmentIndices[0]!;
-      const pages = (entry.ground ??= new Map<number, ResourceId>());
-      for (const { chunk, perimeter } of visibleGround(fragment)) {
+      // Ground pages have their own anchors, even in a package that has
+      // no object rows. Retain the contour by the resident page identity.
+      const fragment =
+        target.storage === 'snapshot' ? target.fragmentIndices[0]! : primary!.get(target.id)!;
+      const visible = visibleGround(fragment);
+      if (!liveEntry(target.id, entry, target)) {
+        return offset;
+      }
+      if (layer === 'hover') {
+        for (const { perimeter } of visible) {
+          remaining -= (perimeter?.length ?? 0) / SEGMENT_STRIDE;
+          if (remaining < 0) {
+            return offset;
+          }
+        }
+      }
+      const pages = (entry.ground ??= new Map<GroundContour, ResourceId>());
+      for (const piece of visible) {
+        const { originU, originV, perimeter } = piece;
         if (!perimeter) {
           continue;
         }
-        let id = pages.get(chunk);
+        let id = pages.get(piece);
         if (id === undefined) {
-          checkChunkOrigin(chunk);
-          const piece = write(
-            chunk,
-            'ground',
-            fragment,
-            'container',
-            dominantRole(target),
-            perimeter,
-          );
-          entry.contours.push(piece);
-          id = piece.page.id;
-          pages.set(chunk, id);
+          id = namespace + nextPageId++;
+          backend.setChunk(id, { originU, originV, geometryRevision: 0 });
+          if (!liveEntry(target.id, entry, target)) {
+            backend.setChunk(id, null);
+            return offset;
+          }
+          try {
+            backend.setOverlay(id, {
+              revision: 1,
+              polylines: [{ ...stroke(field, dominantRole(target)), segments: perimeter }],
+            });
+          } catch (error) {
+            backend.setChunk(id, null);
+            throw error;
+          }
+          if (!liveEntry(target.id, entry, target)) {
+            backend.setChunk(id, null);
+            return offset;
+          }
+          pages.set(piece, id);
         }
         out[offset++] = id;
       }
       return offset;
     }
     let variant: Variant = mode;
-    if (layer !== 'debug' && mode === 'isometric') {
-      const { chunk, kind, row } = target.address;
-      const entityIndex = snapshot.chunks[chunk]![kind].entityIndex[row];
-      check(entityIndex !== undefined, 'Invalid or detached snapshot chunk');
-      const rank = entityIndex + (kind === 'landmarks' ? snapshot.nodes.length : 0);
-      const detail = view.detailAt(rank);
-      check(detail !== undefined, 'Invalid or detached snapshot chunk');
-      variant = detail;
+    if (layer === 'debug') {
+      if (entry.debugRows === 0) {
+        return offset;
+      }
+      writeDebug(entry, mode);
+    } else {
+      if (mode === 'plan') {
+        variant = 'plan';
+      } else if (target.storage === 'pyramid') {
+        variant = view.detailAt(pyramid!.ranks.get(target.id)!)!;
+      } else if (target.address) {
+        const { chunk, kind, row } = target.address;
+        const entityIndex = snapshot.chunks[chunk]![kind].entityIndex[row];
+        check(entityIndex !== undefined, 'Invalid or detached snapshot chunk');
+        const rank = entityIndex + (kind === 'landmarks' ? snapshot.nodes.length : 0);
+        variant = view.detailAt(rank)!;
+      } else {
+        variant = 'coarse';
+      }
+      const costBefore = revision;
+      if (
+        layer === 'hover' &&
+        (contourCost(target.id, variant) > remaining ||
+          revision !== costBefore ||
+          !liveEntry(target.id, entry, target))
+      ) {
+        return offset;
+      }
+      if (!entry.contours.length || (variant !== 'plan' && !entry.isoShapes.has(variant))) {
+        updateObject(entry, target, variant);
+      }
+    }
+    if (!liveEntry(target.id, entry, target)) {
+      return offset;
     }
     for (const { page } of layer === 'debug' ? entry.decorations : entry.contours) {
       if (page.variant === variant) {
@@ -713,42 +815,51 @@ export function createHighlights(
     return offset;
   }
 
-  function doSync(incoming: readonly HighlightTarget[]): void {
-    const next = new Set(incoming.map((target) => target.id));
-    for (const id of (targets ?? entries).keys()) {
-      if (!next.has(id)) {
-        drop(id);
+  function visitLod(
+    view: LodView,
+    mode: ViewMode,
+    visibleGround: VisibleGround,
+    layer: LodLayer,
+    out: ResourceId[] | undefined,
+    offset: number,
+    remaining = Infinity,
+  ): number {
+    if (!targets?.size) {
+      return offset;
+    }
+    // Iterate the smaller set. A collapsed region can hide a large selection.
+    const before = revision;
+    const beforeDebug = debugRevision;
+    const { slots } = view.targets;
+    if (slots.length < targets.size) {
+      for (let i = 0; i < slots.length; i++) {
+        const target = targets.get(idAtSlot(snapshot, slots[i]!));
+        if (target) {
+          offset = visitTarget(target, view, mode, visibleGround, layer, out, offset, remaining);
+          if (
+            disposed ||
+            revision !== before ||
+            (layer === 'debug' && debugRevision !== beforeDebug)
+          ) {
+            break;
+          }
+        }
+      }
+    } else {
+      for (const target of targets.values()) {
+        if (view.targets.visible(target.id)) {
+          offset = visitTarget(target, view, mode, visibleGround, layer, out, offset, remaining);
+          if (
+            disposed ||
+            revision !== before ||
+            (layer === 'debug' && debugRevision !== beforeDebug)
+          ) {
+            break;
+          }
+        }
       }
     }
-    for (const target of incoming) {
-      if (disposed) {
-        return;
-      }
-      register(target);
-    }
-  }
-
-  function doApply(changes: readonly (HighlightTarget | string)[]): void {
-    for (const change of changes) {
-      if (disposed) {
-        return;
-      }
-      if (typeof change === 'string') {
-        drop(change);
-      } else {
-        register(change);
-      }
-    }
-  }
-
-  function doSetDebug(flags: DebugFlags): void {
-    debug = flags;
-    for (const entry of entries.values()) {
-      if (disposed) {
-        return;
-      }
-      updateDebug(entry);
-    }
+    return offset;
   }
 
   return {
@@ -756,39 +867,85 @@ export function createHighlights(
       if (disposed) {
         return;
       }
-      const list = busy ? [...incoming] : incoming;
-      run(() => doSync(list));
-    },
-    apply(changes: readonly (HighlightTarget | string)[]): void {
-      if (disposed) {
-        return;
-      }
-      const list = busy ? [...changes] : changes;
-      run(() => doApply(list));
-    },
-    patch(id) {
-      if (disposed) {
-        return;
-      }
-      patchEpoch++;
-      forgetEstimate(id);
-      run(() => {
-        const entry = entries.get(id);
-        if (entry && entry.target.kind !== 'container') {
-          updateIso(entry, entry.target);
+      const next = new Set(incoming.map((target) => target.id));
+      for (const id of (targets ?? entries).keys()) {
+        if (!next.has(id)) {
+          drop(id);
         }
-      });
+      }
+      apply(incoming);
+    },
+    apply,
+    patch(id, displayed): void {
+      if (disposed) {
+        return;
+      }
+      revision++;
+      forgetEstimate(id);
+      const entry = entries.get(id);
+      if (entry && entry.target.kind !== 'container') {
+        entry.patchRevision = revision;
+        if (!lod) {
+          const target = entry.target;
+          const before = revision;
+          if (!entry.contours.length) {
+            prepareDebug(entry);
+          }
+          if (liveEntry(id, entry, target) && entry.patchRevision === before) {
+            updateObject(entry, target);
+          }
+        } else {
+          const keep =
+            displayed && dominantRole(entry.target) !== 'hovered' && entry.isoShapes.has(displayed)
+              ? displayed
+              : undefined;
+          for (const detail of entry.isoShapes.keys()) {
+            if (detail !== keep) {
+              removeShape(entry, detail);
+            }
+          }
+          if (keep) {
+            const target = entry.target;
+            const before = revision;
+            updateObject(entry, target, keep);
+            if (
+              !disposed &&
+              entries.get(id) === entry &&
+              entry.patchRevision === before &&
+              (entry.target !== target || revision !== before)
+            ) {
+              removeShape(entry, keep);
+            }
+          }
+        }
+        flush();
+      }
     },
     setDebug(flags: DebugFlags): void {
       if (disposed) {
         return;
       }
-      const next = busy ? { ...flags } : flags;
-      run(() => doSetDebug(next));
+      debug = flags;
+      const current = ++debugRevision;
+      for (const entry of entries.values()) {
+        if (disposed || debugRevision !== current) {
+          return;
+        }
+        if (entries.get(entry.target.id) !== entry) {
+          continue;
+        }
+        remove(entry.decorations);
+        entry.debugRows = undefined;
+        prepareDebug(entry);
+      }
+      flush();
     },
     append(chunk, mode, detail, out, offset) {
-      const groups = chunkPages[chunk]!;
-      if (groups.size === 0) {
+      if (disposed) {
+        return offset;
+      }
+      const groups = chunkPages.get(chunk);
+      if (!groups) {
         return offset;
       }
       const variantGroups = mode === 'plan' ? PLAN_GROUPS : ISO_GROUPS;
@@ -806,87 +963,41 @@ export function createHighlights(
       return offset;
     },
     objectCost(id, detail, mode, index) {
-      if (disposed) {
-        return 0;
-      }
-      // The pack's outline is opaque. Focus only adds dashes, never segments.
-      if (mode === 'plan') {
-        // Grid footprints have positive, integer sides.
-        return 4;
-      }
-      const piece = entries.get(id)?.isoShapes.get(detail)?.piece;
-      if (piece) {
-        return piece.page.slots.get(piece.row)!.length / SEGMENT_STRIDE;
-      }
-      const costs = estimates[detail];
-      let count = costs.get(id);
-      if (count === undefined) {
-        // The target may be a pending focus return or a selection in a
-        // deferred branch. Resolve its contour without touching the backend.
-        const target = targets?.get(id) ?? targetFor(index, id)!;
-        if (target.kind === 'container') {
-          throw new Error('Expected an object highlight');
-        }
-        const epoch = patchEpoch;
-        const object = placement(target);
-        if (disposed) {
-          return 0;
-        }
-        const { silhouette } = world.resolve({
-          source: object.source,
-          attributes: object.attributes,
-          view: { mode: 'isometric' },
-          detail,
-        });
-        if (disposed) {
-          return 0;
-        }
-        count = isoSegments(object, silhouette, false).length / SEGMENT_STRIDE;
-        if (patchEpoch === epoch) {
-          costs.set(id, count);
-        }
-      }
-      return count;
+      return contourCost(id, mode === 'plan' ? 'plan' : detail, index);
     },
-    appendLod(view, mode, visibleGround, layer, out, offset) {
-      if (
-        disposed ||
-        !targets?.size ||
-        (layer === 'debug' && !(debug.ports || debug.footprint || debug.origin))
-      ) {
-        return offset;
-      }
-      busy = true;
-      let failed = false;
-      let failure: unknown;
-      try {
-        // Iterate the smaller set. A collapsed region can hide a large selection.
-        const { slots } = view.targets;
-        if (slots.length < targets.size) {
-          for (let i = 0; i < slots.length; i++) {
-            if (disposed || pending?.length) {
-              break;
-            }
-            const target = targets.get(idAtSlot(snapshot, slots[i]!));
-            if (target) {
-              offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
-            }
-          }
-        } else {
-          for (const target of targets.values()) {
-            if (disposed || pending?.length) {
-              break;
-            }
-            if (view.targets.visible(target.id)) {
-              offset = appendTarget(target, view, mode, visibleGround, layer, out, offset);
-            }
+    appendLod(view, mode, visibleGround, layer, out, offset, remaining = Infinity) {
+      const start = offset;
+      const before = revision;
+      const beforeDebug = debugRevision;
+      if (!disposed && remaining > 0) {
+        const fits =
+          layer !== 'debug' ||
+          ((debug.ports || debug.footprint || debug.origin) &&
+            visitLod(view, mode, visibleGround, layer, undefined, 0) <= remaining);
+        if (
+          fits &&
+          !disposed &&
+          before === revision &&
+          (layer !== 'debug' || beforeDebug === debugRevision)
+        ) {
+          offset = visitLod(view, mode, visibleGround, layer, out, offset, remaining);
+          if (
+            !disposed &&
+            revision === before &&
+            (layer !== 'debug' || debugRevision === beforeDebug) &&
+            dirty.size
+          ) {
+            flush();
           }
         }
-      } catch (error) {
-        failed = true;
-        failure = error;
       }
-      finishPending(failed, failure);
+      // A later getter can also release pages already appended for earlier targets.
+      if (disposed || before !== revision || (layer === 'debug' && beforeDebug !== debugRevision)) {
+        if (out.length > start) {
+          out.length = start;
+        }
+        return start;
+      }
       return offset;
     },
     dispose(): void {
@@ -894,7 +1005,6 @@ export function createHighlights(
         return;
       }
       disposed = true;
-      pending = undefined;
       for (const id of entries.keys()) {
         drop(id);
       }

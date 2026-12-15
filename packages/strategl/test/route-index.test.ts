@@ -102,6 +102,7 @@ it('rejects empty mixed blocks, wrong block addresses, extra unary leaves and mu
   ).toThrow(/mixed block/);
   expect(() =>
     createEdgeRouter({
+      ...mixed,
       scene: { ...mixed.scene, nodes: [], placements: [] },
       leaves: [
         { ...rootLeaf, grid: rootLeaf.grid && { ...rootLeaf.grid, occupied: 0 } },
@@ -183,7 +184,11 @@ it('captures leaves, grids and edges once against mutating getters', () => {
       return ++edgesReads === 1 ? [edgeObj] : [];
     },
   };
-  const router = createEdgeRouter({ scene: mutatingScene, leaves: [rootBlock, gridLeaf] });
+  const router = createEdgeRouter({
+    ...layout,
+    scene: mutatingScene,
+    leaves: [rootBlock, gridLeaf],
+  });
   expect(uReads).toBe(1);
   expect(guReads).toBe(1);
   expect(sourceReads).toBe(1);
@@ -209,6 +214,7 @@ it('rejects touching siblings and false unary boundaries before a request', () =
   const v = fragments[1]!.v;
   expect(() =>
     createEdgeRouter({
+      ...siblings,
       scene: {
         ...siblings.scene,
         fragments: [fragments[0]!, fragments[1]!, { ...fragments[2]!, u, v }],

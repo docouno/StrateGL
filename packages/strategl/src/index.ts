@@ -77,10 +77,25 @@ export {
   type Engine,
   type EngineInteraction,
   type EngineOptions,
+  type GraphOptions,
   type EngineStats,
   type FrameDetail,
+  type PyramidScene,
+  type PyramidSceneOptions,
+  type PyramidState,
   type ReducedMotion,
   type SceneOptions,
 } from './runtime/engine.js';
 export type { CssRect, DebugFlags, SpecimenPreview } from './runtime/previews.js';
 export type { LodTransition } from './render/lod-pass.js';
+export type {
+  AbortSignalLike,
+  GraphInstallation,
+  GraphSnapshot,
+  GraphSource,
+  GraphState,
+  GraphVersion,
+  WorkerLike,
+  WorkerMessageEvent,
+} from './progressive/source.js';
+export type * from './layout/pyramid.js';

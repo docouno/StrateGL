@@ -5,10 +5,11 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { PerfHud } from './PerfHud';
 import { PerfMonitor } from './perf-monitor.js';
 
-function setup() {
+function setup(pyramid: EngineStats['pyramid'] = null) {
   const host = document.createElement('div');
   const monitor = new PerfMonitor();
   const stats: EngineStats = {
+    pyramid,
     backend: 'webgl2',
     state: 'ready',
     error: null,
@@ -73,6 +74,26 @@ function setup() {
 }
 
 afterEach(() => vi.useRealTimers());
+
+it.each(['loading', 'error'] as const)(
+  'keeps the map status during wheel and drag input in the %s state',
+  (state) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { monitor, pointer, wheel } = setup(
+      state === 'error' ? { state, error: new Error('Missing map') } : { state, error: null },
+    );
+    const activity = state === 'error' ? 'unavailable' : 'loading';
+    expect(monitor.snapshot().activity).toBe(activity);
+    wheel(-1);
+    vi.advanceTimersByTime(120);
+    expect(monitor.snapshot()).toMatchObject({ activity, frame: null, fps: null });
+    pointer('pointerdown');
+    pointer('pointermove');
+    pointer('pointerup');
+    expect(monitor.snapshot()).toMatchObject({ activity, frame: null, fps: null });
+    monitor.detach();
+  },
+);
 
 it('measures separate drag frames until input goes quiet, including while held', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -156,9 +177,19 @@ it('ignores a queued idle update after context loss or detach', async () => {
   expect(monitor.snapshot()).toMatchObject({ activity: 'disposed', frame: null });
 });
 
+it('drops the previous graph metrics immediately when access is revoked', async () => {
+  const { monitor, frame } = setup();
+  await frame(10, null, true, 154, 158);
+  const pending = frame(20, null, true, 154, 160);
+  monitor.clearFrame();
+  await pending;
+  expect(monitor.snapshot()).toMatchObject({ frame: null, maxInstances: null, activity: 'ready' });
+  monitor.detach();
+});
+
 it('announces an unsupported budget without opening the HUD and clears it on recovery', async () => {
   const { monitor, frame } = setup();
-  const hud = render(createElement(PerfHud, { monitor }));
+  const hud = render(createElement(PerfHud, { monitor, graph: null }));
   await act(() => frame(10, null, true, 154, 158));
   expect(screen.getByRole('status').textContent).toBe(
     'Overview needs 158 instances. Limit is 154.',
@@ -172,7 +203,7 @@ it('announces an unsupported budget without opening the HUD and clears it on rec
 
 it('shows per-view costs and ownership changes inside one HUD sampling interval', async () => {
   const { monitor, frame } = setup();
-  const hud = render(createElement(PerfHud, { monitor }));
+  const hud = render(createElement(PerfHud, { monitor, graph: null }));
   act(() => screen.getByRole('button').click());
   const metric = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
   await act(() => frame(10, null, false, 154));
@@ -223,5 +254,58 @@ it('keeps the preset limit off benchmark frames during scene restoration', async
   expect(monitor.snapshot().maxInstances).toBeNull();
   await frame(30, null, true, 32_000);
   expect(monitor.snapshot().maxInstances).toBe(32_000);
+  monitor.detach();
+});
+
+it('does not revive stale benchmark frames as idle when clearFrame runs while quiet', async () => {
+  const { monitor, frame } = setup();
+  await frame(10, null, true, 154);
+  monitor.setQuiet(true);
+  await frame(20, null, true);
+  monitor.clearFrame();
+  monitor.setQuiet(false);
+  expect(monitor.snapshot()).toMatchObject({
+    activity: 'ready',
+    frame: null,
+    fps: null,
+    maxInstances: null,
+  });
+  monitor.detach();
+});
+
+it('clears MAP UNAVAILABLE once pyramid becomes null before clearFrame()', () => {
+  const host = document.createElement('div');
+  const monitor = new PerfMonitor();
+  let pyramid: EngineStats['pyramid'] = { state: 'error', error: new Error('Corrupt map') };
+  const base: EngineStats = {
+    edgeHighlight: null,
+    pyramid,
+    backend: 'webgl2',
+    state: 'ready',
+    error: null,
+    gpuRenderer: null,
+    viewMode: 'plan',
+    detail: 'empty',
+    visibleInstances: 0,
+    submittedInstances: 0,
+    detailTransition: null,
+    requiredInstances: null,
+    deferredExpansions: 0,
+    dpr: 1,
+    frameId: 0,
+    frameAtMs: null,
+    frameTimeMs: null,
+    cpuFramePrepMs: null,
+    chunkUploads: 0,
+    previewChunkUploads: 0,
+    attributeUploadBytes: 0,
+    idle: true,
+  };
+  monitor.attach({ getStats: () => ({ ...base, pyramid }) }, host);
+  expect(monitor.snapshot().activity).toBe('unavailable');
+  // Calling clearFrame() after switching away from precomputed (pyramid === null) clears unavailable.
+  pyramid = null;
+  monitor.clearFrame();
+  expect(monitor.snapshot().activity).toBe('ready');
   monitor.detach();
 });

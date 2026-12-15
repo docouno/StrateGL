@@ -65,6 +65,33 @@ function externalPack(): WorldPack {
   };
 }
 
+it('rejects invalid WorldPack declarations during compilation', () => {
+  for (const corrupt of [
+    (pack: WorldPack) =>
+      Object.defineProperty(pack.assemblies[0]!.variants[0], 'channels', {
+        value: null,
+        enumerable: false,
+      }),
+    (pack: WorldPack) => Object.assign(pack, { node: Object.create(pack.node) as object }),
+    (pack: WorldPack) => Object.assign(pack, { landmarks: [] }),
+    (pack: WorldPack) => Object.assign(pack.landmarks!.alternate!, { variant: 'missing' }),
+    (pack: WorldPack) => Object.assign(pack.assemblies[0]!.variants[1]!, { id: pack.node.variant }),
+    (pack: WorldPack) =>
+      Object.assign(pack.materials.tiles[0]!, {
+        albedo: new Uint8ClampedArray([255, 0, 0, 255]),
+      }),
+    (pack: WorldPack) => Reflect.deleteProperty(pack.assemblies, 0),
+    (pack: WorldPack) =>
+      Object.assign(pack.assemblies[0]!.variants[0]!.stages[0]!, {
+        threshold: NaN,
+      }),
+  ]) {
+    const pack = externalPack();
+    corrupt(pack);
+    expect(() => compileWorldPack(pack)).toThrow(RangeError);
+  }
+});
+
 it('compiles each specimen into reproducible recipes, roles, and authored ports', () => {
   for (const [pack, count] of [
     [Prisms, 13],

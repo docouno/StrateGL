@@ -175,7 +175,8 @@ it('leaves the named side at a corner and folds a loop without losing its entran
 });
 
 it('rejects a shortcut through a footprint even when both port normals match', () => {
-  const e = edge('across', 'a', 'b', 'out', 'in');
+  // Keep the obstacle between the two endpoints during weighted placement.
+  const e = { ...edge('across', 'a', 'b', 'out', 'in'), weight: 0 };
   const layout = layoutGraph(
     {
       containers: [root],
@@ -429,7 +430,8 @@ it('blocks lost offsets without poisoning representable edges', () => {
 });
 
 it('checks half-lanes before folding a retrace between facing ports', () => {
-  const e = edge('across', 'a', 'b', 'out', 'in');
+  // Keep the obstacle between the two endpoints during weighted placement.
+  const e = { ...edge('across', 'a', 'b', 'out', 'in'), weight: 0 };
   const graph: LayoutGraph = {
     containers: [root],
     nodes: [

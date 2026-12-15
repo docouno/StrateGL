@@ -106,9 +106,8 @@ function prepare(scene: PlacedScene, lod = false) {
         createViewportCamera(camera),
         highlights,
         { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
-        () => true,
       );
-      const view = lod.prepare(0, 0, true)!;
+      const view = lod.prepare(0, 0, true);
       visible = view.visibleInstances;
       expect(lod.append(view, ids)).toBeLessThanOrEqual(budget);
     } else {
@@ -354,6 +353,46 @@ function placed(values: readonly [number, number, number, number][]): PlacedScen
   };
 }
 
+it('draws all contact pages together with one footprint and the highest port bound', () => {
+  const high = 1 + 2 ** -30;
+  const base = placed([[11, 11, 1, high]]);
+  // Repeat the first 512 positions to exercise the shared overlay cache.
+  const ports = Array.from({ length: 1025 }, (_, i) => ({
+    id: 'p' + i,
+    side: 'uMin' as const,
+    u: 0,
+    v: (i % 512) / 512,
+    z: i === 1024 ? 0 : high,
+  }));
+  const scene = { ...base, nodes: [{ ...base.nodes[0]!, ports }] };
+  for (const adaptive of [false, true]) {
+    const { frame, binding } = prepare(scene, adaptive);
+    if (adaptive) {
+      expect(
+        binding.lod!.detail.flatMap((pages) => pages ?? []).map(({ bounds }) => bounds.maxHeightZ),
+      ).toEqual([high]);
+    }
+    for (const mode of ['plan', 'isometric'] as const) {
+      const camera = { ...whole, mode, zoom: 30 };
+      const full = frame(camera);
+      expect(full.visible).toBe(1);
+      expect(full.decor.map(({ color }) => color)).toEqual([
+        'outline',
+        'contact',
+        'contact',
+        'contact',
+      ]);
+      expect(full.decor.map(({ segments }) => segments.length / 15)).toEqual([4, 8192, 8192, 16]);
+      expect(full.decor.at(-1)!.segments[2]).toBe(0);
+      if (adaptive) {
+        const tight = frame(camera, ports.length * 16);
+        expect(tight.visible).toBe(1);
+        expect(tight.decor).toEqual([]);
+      }
+    }
+  }
+});
+
 it('keeps depth local to each volume page while allowing a taller peak after a patch', () => {
   const scene = placed(
     Array.from({ length: 65 }, (_, i) => [1 + (i % 9), 1 + Math.floor(i / 9), 1, i === 64 ? 4 : 3]),
@@ -380,8 +419,8 @@ it('keeps depth local to each volume page while allowing a taller peak after a p
   expect(root.bounds.maxHeightZ).toBe(2 ** 30);
   const top = (id: string) => pages.get(id)!.volumes![0]!.bounds!.maxHeightZ;
   expect(detail[0]!.map((page) => top(page.plan))).toEqual([0, 0]);
-  for (const level of ['coarse', 'full'] as const) {
-    expect(detail[0]!.map((page) => top(page[level]))).toEqual([
+  for (const full of [false, true]) {
+    expect(detail[0]!.map((page) => top(full ? page.full!.volume : page.coarse))).toEqual([
       expect.closeTo(3),
       expect.closeTo(4),
     ]);
@@ -440,12 +479,11 @@ it.each([48, 665])('prices and uploads only the visible perimeter of a %i-unit f
     camera,
     highlights,
     { intent: { id: 'R', revision: 1 }, focusOrigin: 'R', selected: new Set<string>() },
-    () => true,
   );
   function show(center: number, margin = 0) {
     camera.flyTo({ centerU: center, centerV: center, zoom: 1 }, 0);
     reads.mockClear();
-    const count = lod.append(lod.prepare(margin, 0, true)!, []);
+    const count = lod.append(lod.prepare(margin, 0, true), []);
     expect(count).toBe(lod.selection.cost);
     expect(reads.mock.calls.length).toBeLessThan(128);
     return count;
@@ -521,7 +559,7 @@ it('never commits a prepared peak change if the source revision cannot advance',
   const before = frame({ ...whole, zoom: 1 });
   const region = binding.overview!.model.regions[0]!;
   const aggregate = structuredClone(region);
-  Object.freeze(snapshot.chunks[region.peak!.address.chunk]);
+  Object.freeze(snapshot.chunks[region.peak!.address!.chunk]);
   expect(() => patch('0', 'metric', 0)).toThrow(/attributeRevision/);
   expect(snapshot.nodes[0]!.attributes['metric']).toBe(1);
   expect(writes).toEqual([]);

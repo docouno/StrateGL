@@ -1,6 +1,6 @@
 import { finite } from '../finite.js';
 import { pathSpanColumns, type PathSpanColumns, type PathSpanRow } from './columns.js';
-import { axisRange, cellAt, forEachSlice, type AxisRange } from './grid.js';
+import { axisRange, cellAt, readSlice, type AxisRange } from './grid.js';
 import type { Point } from './model.js';
 import { forEachRow, uint32 } from './validation.js';
 
@@ -71,7 +71,11 @@ export function forEachSection(
 ): void {
   const sourceStart = reverse ? range.max : range.min;
   const sourceEnd = reverse ? range.min : range.max;
-  forEachSlice(range, reverse, (cell, lo, hi) => {
+  const slice = { lo: 0, hi: 0 };
+  const { first, last } = range;
+  for (let cell = reverse ? last : first; cell >= first && cell <= last; cell += reverse ? -1 : 1) {
+    readSlice(range, cell, slice);
+    const { lo, hi } = slice;
     const start = reverse ? hi : lo;
     const end = reverse ? lo : hi;
     const t0 = pathParameter(sourceStart, sourceEnd, start);
@@ -80,7 +84,7 @@ export function forEachSection(
       throw new RangeError('Collapsed path section parameter');
     }
     visit(horizontal ? cell : fixedCell, horizontal ? fixedCell : cell, start, end, t0, t1);
-  });
+  }
 }
 
 /** Source spans follow metadata order, including empty ranges for unrouted edges. */

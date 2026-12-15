@@ -1,5 +1,10 @@
 import { expect, it, vi } from 'vitest';
-import { createViewportCamera, type ViewMode } from '../src/index.js';
+import {
+  createViewportCamera,
+  type Bounds,
+  type ViewMode,
+  type ViewportCamera,
+} from '../src/index.js';
 
 const modes: ViewMode[] = ['isometric', 'plan'];
 const view = { widthCss: 800, heightCss: 600 };
@@ -48,25 +53,74 @@ it('samples a replacement flight at command time, and interrupts direct input at
   expect(invalidate).toHaveBeenCalledTimes(6);
 });
 
-it.each(modes)('fits every raised corner and uses all available space in %s', (mode) => {
-  const cam = createViewportCamera({ ...view, mode });
-  cam.fitBounds(box, { paddingCss: 30, durationMs: 0 });
+function closestEdge(cam: ViewportCamera, bounds: Bounds): number {
   let gap = Infinity;
-  for (const u of [box.minU, box.maxU]) {
-    for (const v of [box.minV, box.maxV]) {
-      for (const z of [box.minZ, box.maxHeightZ]) {
+  for (const u of [bounds.minU, bounds.maxU]) {
+    for (const v of [bounds.minV, bounds.maxV]) {
+      for (const z of [bounds.minZ, bounds.maxHeightZ]) {
         cam.project(u, v, z, out);
-        gap = Math.min(gap, out.x, out.y, view.widthCss - out.x, view.heightCss - out.y);
+        gap = Math.min(gap, out.x, out.y, cam.widthCss - out.x, cam.heightCss - out.y);
       }
     }
   }
-  expect(gap).toBeCloseTo(30, 9);
+  return gap;
+}
+
+it.each(modes)('fits every raised corner and uses all available space in %s', (mode) => {
+  const cam = createViewportCamera({ ...view, mode });
+  cam.fitBounds(box, { paddingCss: 30, durationMs: 0 });
+  expect(closestEdge(cam, box)).toBeCloseTo(30, 9);
   const zoom = cam.zoom;
   cam.fitBounds({ ...box, minU: 6, maxV: 24, maxHeightZ: 2 }, { durationMs: 0 });
   expect(cam.zoom).toBe(zoom);
   cam.project(6, 24, 2, out);
   expect(out.x).toBeCloseTo(400, 10);
   expect(out.y).toBeCloseTo(300, 10);
+});
+
+it.each(modes)('fits odd grid extents around the representable %s center', (mode) => {
+  const cam = createViewportCamera({ mode });
+  for (const origin of [2 ** 52, -(2 ** 52) - 8]) {
+    const bounds = {
+      minU: origin,
+      minV: origin,
+      minZ: 0,
+      maxU: origin + 5,
+      maxV: origin + 3,
+      maxHeightZ: 1,
+    };
+    for (const width of [480, 640, 1024]) {
+      cam.resize(width, 420);
+      cam.fitBounds(bounds, { paddingCss: 8, durationMs: 0 });
+      expect(cam.centerU).toBe(origin + 2);
+      expect(cam.centerV).toBe(origin + (mode === 'plan' ? 2 : 1));
+      expect(closestEdge(cam, bounds)).toBeCloseTo(8, 9);
+    }
+    const zoom = cam.zoom;
+    cam.fitBounds({ ...bounds, minZ: 1, maxU: origin, maxV: origin }, { durationMs: 0 });
+    expect(cam.zoom).toBe(zoom);
+  }
+});
+
+it.each(modes)('fits bounds wider than the largest finite number in %s', (mode) => {
+  const limit = Number.MAX_VALUE;
+  const cam = createViewportCamera({ mode, widthCss: limit, heightCss: limit });
+  const bounds = { minU: -limit, maxU: limit, minV: 0, maxV: 0, minZ: 0, maxHeightZ: 0 };
+  cam.fitBounds(bounds, { durationMs: 0 });
+  expect(closestEdge(cam, bounds)).toBe(0);
+  expect(cam.zoom).toBe(mode === 'plan' ? 0.5 : 1);
+});
+
+it('clamps the scale when both isometric offsets overflow', () => {
+  const cam = createViewportCamera({ ...view, mode: 'isometric' });
+  const z = Number.MAX_VALUE / Math.sqrt(1.5);
+  const halfUlp = 2 ** 970; // Half a step at the largest finite number.
+  const low = 3 * halfUlp;
+  cam.fitBounds(
+    { minU: low, maxU: low, minV: low, maxV: 7 * halfUlp, minZ: z, maxHeightZ: z },
+    { durationMs: 0 },
+  );
+  expect(cam.zoom).toBe(2 / 256);
 });
 
 it('fits lines, clamps enormous bounds and ignores a collapsed usable surface', () => {

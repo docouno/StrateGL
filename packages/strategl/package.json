@@ -10,7 +10,9 @@
   "files": [
     "dist"
   ],
-  "sideEffects": false,
+  "sideEffects": [
+    "./dist/layout-worker.mjs"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.mts",

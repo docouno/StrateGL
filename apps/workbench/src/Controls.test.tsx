@@ -17,6 +17,7 @@ function makeFixture(routing: boolean) {
   let highlighted: string | null = null;
   let stats: EngineStats = {
     backend: 'webgl2',
+    pyramid: null,
     state: 'ready',
     error: null,
     gpuRenderer: null,
@@ -54,8 +55,7 @@ function makeFixture(routing: boolean) {
   let sceneFrameId = 0;
   const session = {
     engine,
-    scene: preset.snapshot,
-    routing,
+    routeEdges: routing ? preset.snapshot.edges : null,
     get sceneFrameId() {
       return sceneFrameId;
     },
@@ -96,7 +96,10 @@ it('hides edge controls when the active session has no routing enabled', () => {
       download={null}
       status={null}
       runButton={createRef()}
-      ready
+      backend="ready"
+      graph={null}
+      onRevoke={() => {}}
+      onReopen={() => {}}
     />,
   );
   expect(screen.queryByRole('group', { name: 'Highlight edge' })).toBeNull();
@@ -114,7 +117,10 @@ it('updates pressed state synchronously, announces waiting while lost, and disab
       download={null}
       status={null}
       runButton={createRef()}
-      ready
+      backend="ready"
+      graph={null}
+      onRevoke={() => {}}
+      onReopen={() => {}}
     />,
   );
   const group = screen.getByRole('group', { name: 'Highlight edge' });
@@ -166,7 +172,10 @@ it('ignores stale frame edgeHighlight from a previous scene installation until t
       download={null}
       status={null}
       runButton={createRef()}
-      ready
+      backend="ready"
+      graph={null}
+      onRevoke={() => {}}
+      onReopen={() => {}}
     />,
   );
   const group = screen.getByRole('group', { name: 'Highlight edge' });
@@ -190,7 +199,10 @@ it('ignores stale frame edgeHighlight from a previous scene installation until t
       download={null}
       status={null}
       runButton={createRef()}
-      ready
+      backend="ready"
+      graph={null}
+      onRevoke={() => {}}
+      onReopen={() => {}}
     />,
   );
   expect(off.getAttribute('aria-pressed')).toBe('true');

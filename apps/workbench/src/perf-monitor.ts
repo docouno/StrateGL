@@ -1,5 +1,6 @@
 import type { Engine, EngineStats, RenderBackendState } from 'strategl';
-export type Activity = RenderBackendState | 'idle' | 'drawing' | 'measuring';
+type Status = RenderBackendState | 'loading' | 'unavailable';
+export type Activity = Status | 'idle' | 'drawing' | 'measuring';
 type Gesture = 'pointer' | 'wheel' | 'key';
 type Source = Pick<Engine, 'getStats'>;
 
@@ -26,6 +27,7 @@ export class PerfMonitor {
   private source: Source | null = null;
   private inputs: AbortController | null = null;
   private quiet = false;
+  private clearedWhileQuiet = false;
   private readonly subscribers = new Set<() => void>();
   private readonly intervals: number[] = [];
   private previousAt: number | null = null;
@@ -111,21 +113,42 @@ export class PerfMonitor {
     this.inputs = null;
     this.source = null;
     this.quiet = false;
+    this.clearedWhileQuiet = false;
     this.state('disposed');
   }
 
-  state(state: RenderBackendState): void {
+  state(state: Status): void {
     this.endSeries();
     this.frameStats = null;
     this.maxInstances = null;
-    this.publish(state);
+    if (this.quiet) {
+      this.clearedWhileQuiet = true;
+    }
+    const map = state === 'ready' ? this.source?.getStats().pyramid : null;
+    this.publish(
+      map?.state === 'loading' ? 'loading' : map?.state === 'error' ? 'unavailable' : state,
+    );
+  }
+
+  clearFrame(): void {
+    this.state(this.source?.getStats().state ?? 'pending');
   }
 
   setQuiet(quiet: boolean): void {
     this.quiet = quiet;
+    if (quiet) {
+      this.clearedWhileQuiet = false;
+    }
     this.endSeries();
     if (this.source) {
       const stats = this.source.getStats();
+      if (!quiet && this.clearedWhileQuiet) {
+        this.clearedWhileQuiet = false;
+        this.frameStats = null;
+        this.maxInstances = null;
+        this.refresh(stats);
+        return;
+      }
       if (stats.state === 'ready' && stats.frameId > 0) {
         // Frames submitted while quiet belong to the unbounded benchmark.
         if (stats.frameId !== this.frameStats?.frameId) {
@@ -221,14 +244,21 @@ export class PerfMonitor {
 
   private showIdle(): void {
     this.endSeries();
-    const activity = this.frameStats ? 'idle' : 'ready';
-    if (this.reading.activity !== activity || this.reading.frame !== this.frameStats) {
-      this.publish(activity);
+    // The backend can be idle while the map is still loading or has failed.
+    if (!this.frameStats) {
+      return;
+    }
+    if (this.reading.activity !== 'idle' || this.reading.frame !== this.frameStats) {
+      this.publish('idle');
     }
   }
 
   private refresh(stats: EngineStats): void {
-    if (stats.state !== 'ready' || !this.frameStats) {
+    if (stats.state !== 'ready') {
+      this.publish(stats.state);
+    } else if (stats.pyramid?.state === 'loading' || stats.pyramid?.state === 'error') {
+      this.state(stats.pyramid.state === 'loading' ? 'loading' : 'unavailable');
+    } else if (!this.frameStats) {
       this.publish(stats.state);
     } else if (this.quiet) {
       this.publish('measuring');

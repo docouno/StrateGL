@@ -99,7 +99,7 @@ export function readCameraView(camera: CameraView, out: ReadCameraView): void {
   out.heightCss = heightCss;
 }
 
-const MIN_PLAN = 1 / 256;
+export const MIN_PLAN: number = 1 / 256;
 const MAX_PLAN = 4096;
 const fitBoundsScratch: MutableBounds = {
   minU: 0,
@@ -140,11 +140,73 @@ function fitLift(bounds: Bounds): number {
   return ISO_HEIGHT * lerp(bounds.minZ, bounds.maxHeightZ, 0.5);
 }
 
+function fitCenter(min: number, max: number, lift: number): number {
+  const mid = lerp(min, max, 0.5);
+  // Include any half-step lost to midpoint rounding before applying the height shift.
+  const residual = (max - mid - (mid - min)) / 2;
+  return mid + (residual - lift);
+}
+
+function fitAxisScale(size: number, radius: number): number {
+  // Subtracting two overflowing isometric offsets can produce NaN.
+  if (!Number.isFinite(radius)) {
+    return MIN_PLAN;
+  }
+  return radius === 0 ? Infinity : size / 2 / radius;
+}
+
 /** A pending fit can be applied after switching to isometric view. */
 export function validateIsometricFitBounds(bounds: Bounds): void {
   const lift = fitLift(bounds);
-  finite(lerp(bounds.minU, bounds.maxU, 0.5) - lift, 'centerU');
-  finite(lerp(bounds.minV, bounds.maxV, 0.5) - lift, 'centerV');
+  finite(fitCenter(bounds.minU, bounds.maxU, lift), 'centerU');
+  finite(fitCenter(bounds.minV, bounds.maxV, lift), 'centerV');
+}
+
+export interface ComputedFitPose {
+  readonly centerU: number;
+  readonly centerV: number;
+  readonly planZoom: number | null;
+  readonly pitchCss: number | null;
+}
+
+/** Pure pose computation matching ViewportCamera.fitBounds() and cellPitchCss(1). */
+export function fitBoundsPose(
+  mode: ViewMode,
+  width: number,
+  height: number,
+  bounds: Bounds,
+  paddingCss = 0,
+): ComputedFitPose | undefined {
+  readBounds(bounds, fitBoundsScratch);
+  const { minU, minV, minZ, maxU, maxV, maxHeightZ } = fitBoundsScratch;
+  nonnegative(paddingCss, 'paddingCss');
+  const w = width - 2 * paddingCss;
+  const h = height - 2 * paddingCss;
+  if (w <= 0 || h <= 0) {
+    return undefined;
+  }
+  const iso = mode === 'isometric';
+  const lift = iso ? fitLift(fitBoundsScratch) : 0;
+  const centerU = fitCenter(minU, maxU, lift);
+  const centerV = fitCenter(minV, maxV, lift);
+  if (minU === maxU && minV === maxV && (!iso || minZ === maxHeightZ)) {
+    return { centerU, centerV, planZoom: null, pitchCss: null };
+  }
+  const u0 = minU - centerU;
+  const u1 = maxU - centerU;
+  const v0 = minV - centerV;
+  const v1 = maxV - centerV;
+  const radiusX = iso ? Math.max(v1 - u0, u1 - v0) : Math.max(-u0, u1);
+  const radiusY = iso
+    ? Math.max(ISO_HEIGHT * maxHeightZ - (u0 / 2 + v0 / 2), u1 / 2 + v1 / 2 - ISO_HEIGHT * minZ)
+    : Math.max(-v0, v1);
+  const planZoom = clampPlan(Math.min(fitAxisScale(w, radiusX), fitAxisScale(h, radiusY)));
+  return {
+    centerU,
+    centerV,
+    planZoom,
+    pitchCss: planZoom * (iso ? Math.sqrt(1.25) : 1),
+  };
 }
 
 interface Flight {
@@ -335,26 +397,12 @@ export function createViewportCamera(options: ViewportCameraOptions = {}): Viewp
       transitionTo(target.centerU, target.centerV, toPlan(target.zoom, mode), durationMs);
     },
     fitBounds(bounds, { paddingCss = 0, durationMs = 240 } = {}) {
-      readBounds(bounds, fitBoundsScratch);
-      const { minU, minV, minZ, maxU, maxV, maxHeightZ } = fitBoundsScratch;
-      nonnegative(paddingCss, 'paddingCss');
       nonnegative(durationMs, 'durationMs');
-      const w = width - 2 * paddingCss,
-        h = height - 2 * paddingCss;
-      if (w <= 0 || h <= 0) {
+      const computed = fitBoundsPose(mode, width, height, bounds, paddingCss);
+      if (!computed) {
         return;
       }
-      const du = maxU - minU,
-        dv = maxV - minV;
-      const iso = mode === 'isometric';
-      const spanX = iso ? du + dv : du;
-      const spanY = iso ? du / 2 + dv / 2 + ISO_HEIGHT * (maxHeightZ - minZ) : dv;
-      const scale =
-        spanX === 0 && spanY === 0
-          ? null
-          : clampPlan(Math.min(spanX ? w / spanX : Infinity, spanY ? h / spanY : Infinity));
-      const lift = iso ? fitLift(fitBoundsScratch) : 0;
-      transitionTo(lerp(minU, maxU, 0.5) - lift, lerp(minV, maxV, 0.5) - lift, scale, durationMs);
+      transitionTo(computed.centerU, computed.centerV, computed.planZoom, durationMs);
     },
     setReducedMotion(reduce) {
       reduced = reduce;

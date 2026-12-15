@@ -74,6 +74,39 @@ it('matches every block to its source footprint after partial changes of height 
         return delta > 0 || (delta === 0 && row.id < best.id) ? row : best;
       });
       for (const mode of ['plan', 'isometric'] as const) {
+        if (region.cells[0]?.far) {
+          // A far cell may bridge gaps. Every covered slot must still receive
+          // one block at its independently averaged, nonpeak height.
+          const seen = new Set<number>();
+          const step = Math.max(
+            8,
+            Math.ceil(Math.max(region.fragment.spanU, region.fragment.spanV) / 16),
+          );
+          scan(i, mode, (u, v, w, h, height) => {
+            const column = Math.floor((u - origin.u) / step);
+            const line = Math.floor((v - origin.v) / step);
+            const residual = members.filter((row) => {
+              const p = placements.get(row.id)!;
+              const [du, dv] = scene.nodes[row.i]!.footprint!;
+              if (p.u < u + w && p.u + du > u && p.v < v + h && p.v + dv > v) {
+                expect(row).not.toBe(peak);
+                seen.add(row.i);
+              }
+              return (
+                row !== peak &&
+                Math.floor((p.u - origin.u + du / 2) / step) === column &&
+                Math.floor((p.v - origin.v + dv / 2) / step) === line
+              );
+            });
+            expect(height).toBe(
+              mode === 'plan'
+                ? 0
+                : residual.reduce((sum, row) => sum + heights[row.i]!, 0) / residual.length,
+            );
+          });
+          expect(seen.size).toBe(members.length - 1);
+          continue;
+        }
         const expected = new Map<string, number>();
         for (const row of members) {
           const rest = members.filter((other) => other !== peak && other.cell === row.cell);
@@ -146,4 +179,47 @@ it('keeps off-pitch rows separate and omits the base under an isolated peak', ()
   patch('n2', 2);
   expect(positions('plan')).toEqual([1, 2, 3, 4, 5, 6, 9]);
   expect(positions('isometric')).toEqual([1, 2, 4, 5, 6, 9]);
+});
+
+it('reserves both end cuts when a new winner splits all sixteen far cells', () => {
+  const { scene } = layoutGraph({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: 33 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      heightEnvelope: 5,
+      footprint: i === 32 ? [152, 2] : [1, 1],
+    })),
+    edges: [],
+    landmarks: [],
+  });
+  const snapshot = packScene({
+    ...scene,
+    fragments: [{ ...scene.fragments[0]!, spanU: 160, spanV: 10 }],
+    placements: scene.placements.map((row, i) => ({
+      ...row,
+      u: i === 32 ? 4 : Math.floor(i / 2) * 10 + (i % 2 ? 8 : 1),
+      v: i === 32 ? 4 : i % 2 ? 8 : 1,
+    })),
+  });
+  const model = buildSummaries(snapshot, () => 1);
+  const { scan, patch } = blockPages(model);
+  for (const height of [5, 0, 5]) {
+    patch('n32', height);
+    for (const mode of ['plan', 'isometric'] as const) {
+      let area = 0;
+      const stats = scan(0, mode, (u, v, w, h) => {
+        if (height === 5) {
+          expect(v + h <= 4 || v >= 6 || u + w <= 4 || u >= 156).toBe(true);
+        }
+        area += w * h;
+      });
+      if (height === 5) {
+        expect(stats.instances).toBe(34);
+        expect(area).toBe(16 * 8 * 8 - (16 * 8 - 6) * 2);
+      } else {
+        expect(area).toBeGreaterThan(16 * 8 * 8 - 16 * 8 * 2);
+      }
+    }
+  }
 });

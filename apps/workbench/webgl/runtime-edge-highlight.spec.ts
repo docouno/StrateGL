@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import type { ViewMode } from 'strategl';
+import type { SceneSnapshot, ViewMode } from 'strategl';
 import { runtimePage, startFrames } from './runtime-fixture.js';
 
 const accent = [255, 0, 255, 255];
@@ -73,6 +73,69 @@ async function openEdges(page: Page, viewMode: ViewMode = 'plan', adaptive = tru
   await startFrames(page);
   return fixture;
 }
+
+test('clears routing across progressive installation and restores it only on opt-in', async ({
+  page,
+}) => {
+  const fixture = await openEdges(page);
+  const result = await fixture.evaluate(({ scene, pose, sample }) => {
+    const { engine } = window.runtimeLab;
+    const graph = {
+      version: { source: 'other', view: 'v', data: 'd', access: 'a', layout: 'l' },
+      input: {
+        containers: [{ id: 'root', parentId: null }],
+        nodes: [{ id: 'a', containerId: 'root' }],
+        landmarks: [],
+        edges: [],
+      },
+    };
+    const options = { lod: { maxInstances: 100 } };
+    function rejects(fn: () => void) {
+      try {
+        fn();
+      } catch (e) {
+        return e instanceof RangeError;
+      }
+      return false;
+    }
+    engine.setEdgeHighlight('objects');
+    const shown = sample().edgeHighlight;
+    const invalid = { ...options, routing: true };
+    const rejected = rejects(() => engine.setGraph(graph, invalid as typeof options));
+    const preserved = engine.highlightedEdgeId;
+    engine.setGraph(graph, options);
+    const during = engine.highlightedEdgeId;
+    const unavailable = rejects(() => engine.setEdgeHighlight('objects'));
+    engine.setScene(scene, options);
+    const disabled = rejects(() => engine.setEdgeHighlight('objects'));
+    pose(4);
+    const cleared = sample().edgeHighlight;
+    engine.setScene(scene, { ...options, routing: true });
+    engine.setEdgeHighlight('objects');
+    pose(4);
+    return {
+      shown,
+      rejected,
+      preserved,
+      during,
+      unavailable,
+      disabled,
+      cleared,
+      restored: sample().edgeHighlight,
+    };
+  });
+  const shown = { edgeId: 'objects', status: 'shown' };
+  expect(result).toEqual({
+    shown,
+    rejected: true,
+    preserved: 'objects',
+    during: null,
+    unavailable: true,
+    disabled: true,
+    cleared: null,
+    restored: shown,
+  });
+});
 
 for (const mode of ['plan', 'isometric'] as const) {
   test(
@@ -977,8 +1040,7 @@ test('keeps an offscreen container endpoint hidden in isometric despite tall des
   await startFrames(page);
   const results = await page.evaluate(() => {
     const { engine, step } = window.runtimeLab;
-    const scene = (window as unknown as { __tallScene: Parameters<typeof engine.setScene>[0] })
-      .__tallScene;
+    const scene = (window as unknown as { __tallScene: SceneSnapshot }).__tallScene;
     return [undefined, { maxInstances: 100 }].map((lod) => {
       engine.setScene(scene, lod ? { routing: true, lod } : { routing: true });
       // Pose where low, n1, and tall's elevated node n2 (z=0..20) are all in view,
@@ -1148,7 +1210,7 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
       const { engine, layout, submissions } = window.runtimeLab;
       const snapshot = layout.packScene(routing);
       const b = snapshot.nodes[1]!;
-      const { attributes } = b;
+      let { attributes } = b;
       let armed = false;
       let reads = 0;
       // At pose(12): read 1 = objectCost('coarse'), read 2 = objectCost('full'), read 3 = upsert().
@@ -1159,6 +1221,9 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
             engine.patchAttribute(targetNode, 'metric', 1);
           }
           return attributes;
+        },
+        set(next: typeof attributes) {
+          attributes = next;
         },
       });
       engine.setScene(snapshot, { routing: true, lod: { maxInstances: 100 } });
@@ -1505,8 +1570,7 @@ test('preserves budget priority edge > hover > grid > debug and rejects route mi
   await startFrames(page);
   const proof = await page.evaluate(() => {
     const { api, engine, step, submissions } = window.runtimeLab;
-    const scene = (window as unknown as { __priorityScene: Parameters<typeof engine.setScene>[0] })
-      .__priorityScene;
+    const scene = (window as unknown as { __priorityScene: SceneSnapshot }).__priorityScene;
     const noHairline = {
       ...api.Prisms,
       field: { ...api.Prisms.field, hairline: { ...api.Prisms.field.hairline, modes: [] } },

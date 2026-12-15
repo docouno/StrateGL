@@ -1,6 +1,6 @@
-import { mount, type RenderBackendState } from 'strategl';
+import { mount, type GraphState, type PyramidState, type RenderBackendState } from 'strategl';
 import { observeFrame, observeScene } from './observations.js';
-import { fitScene, preparePreset } from './scenes.js';
+import { fitScene, prepareSource, type SpecimenSource } from './scenes.js';
 import type { Settings } from './settings.js';
 import type { PerfMonitor } from './perf-monitor.js';
 
@@ -8,19 +8,28 @@ function reducedMotion({ motion }: Settings) {
   return motion === 'system' ? 'system' : motion === 'reduce';
 }
 
+export type MapState = PyramidState['state'] | null;
+
 export function openSession(
   host: HTMLElement,
   initial: Settings,
   hud: PerfMonitor,
   onState: (state: RenderBackendState) => void,
+  onGraph: (state: GraphState | null) => void,
+  onMapState?: (state: MapState) => void,
 ) {
-  let prepared = preparePreset(initial.scene);
+  let grant = 1;
+  let prepared: ReturnType<typeof prepareSource> | null = prepareSource(initial.scene, grant);
+  let graphStage: GraphState['stage'] | null = null;
   let frameListener: ((time: number) => void) | null = null;
   let stateListener: ((state: RenderBackendState) => void) | null = null;
   let active = true;
   const engine = mount(host, {
-    scene: prepared.snapshot,
-    ...prepared.options,
+    ...(prepared.kind === 'graph'
+      ? { graph: prepared.graph, ...prepared.options }
+      : prepared.kind === 'precomputed'
+        ? { scene: prepared.source, ...prepared.options }
+        : { scene: prepared.snapshot, ...prepared.options }),
     ...(window.__observeWorkbench && {
       interaction: {
         onSelectionChange(event) {
@@ -37,11 +46,44 @@ export function openSession(
       if (active) {
         observeFrame(engine, submittedAt);
         frameListener?.(submittedAt);
-        hud.frame(prepared.options.lod?.maxInstances ?? null);
+        hud.frame(prepared?.options.lod?.maxInstances ?? null);
+      }
+    },
+    onGraphState(state) {
+      if (!active) {
+        return;
+      }
+      if (state.stage === 'loading' || state.stage === 'revoked') {
+        hud.clearFrame();
+      }
+      graphStage = state.stage;
+      window.__observeWorkbench?.({
+        type: 'graph',
+        stage: state.stage,
+        execution: state.stage === 'revoked' ? null : state.execution,
+      });
+      onGraph(state);
+    },
+    onPyramidStateChange({ state }) {
+      if (active) {
+        onMapState?.(state);
+        if (state !== 'ready') {
+          hud.clearFrame();
+        }
       }
     },
     onStateChange(state) {
       if (active) {
+        if (state === 'failed') {
+          prepared = null;
+          onMapState?.(null);
+          // A benchmark replaces the graph with an explicit scene. Only a
+          // still mounted graph can report its own terminal failure.
+          if (graphStage && graphStage !== 'failed') {
+            graphStage = null;
+            onGraph(null);
+          }
+        }
         window.__observeWorkbench?.({ type: 'state', state });
         stateListener?.(state);
         hud.state(state);
@@ -53,6 +95,10 @@ export function openSession(
   const surface = canvas.parentElement!;
 
   function resetView({ mode, scene }: Settings) {
+    // Live graphs and precomputed sources fit themselves after validation.
+    if (prepared?.kind !== 'placed') {
+      return;
+    }
     if (scene !== 'lod-regions') {
       fitScene(engine, prepared.snapshot);
       return;
@@ -63,10 +109,16 @@ export function openSession(
     engine.flyTo({ centerU: u + spanU / 2, centerV: v + spanV / 2, zoom }, 0);
   }
 
-  window.__observeWorkbench?.({ type: 'mount', readStats: () => engine.getStats() });
+  window.__observeWorkbench?.({
+    type: 'mount',
+    readStats: () => engine.getStats(),
+    readTarget: (id) => engine.interaction.getTarget(id),
+  });
   hud.attach(engine, host);
   onState(engine.getStats().state);
-  observeScene(initial.scene, prepared);
+  if (prepared.kind === 'placed') {
+    observeScene(initial.scene, prepared);
+  }
   resetView(initial);
   let applied = initial;
   let sceneFrameId = engine.getStats().frameId;
@@ -74,29 +126,73 @@ export function openSession(
     engine,
     canvas,
     surface,
-    get scene() {
-      return prepared.placed;
+    get specimenSource(): SpecimenSource | null {
+      return prepared?.specimenSource ?? null;
     },
-    get routing() {
-      return prepared.options.routing === true;
+    get routeEdges() {
+      return prepared?.kind === 'placed' && prepared.options.routing
+        ? prepared.snapshot.edges
+        : null;
     },
     get sceneFrameId() {
       return sceneFrameId;
     },
-    apply(settings: Settings, action: 'change' | 'navigate' | 'restore' = 'change') {
+    get isGraph(): boolean {
+      return prepared?.kind === 'graph';
+    },
+    revoke() {
+      if (prepared?.kind === 'graph') {
+        prepared = null;
+        engine.revokeGraph();
+      }
+    },
+    apply(settings: Settings, action: 'change' | 'navigate' | 'restore' | 'reopen' = 'change') {
+      // History and benchmark cleanup can bypass the disabled controls.
+      if (!active || engine.getStats().state === 'failed') {
+        return;
+      }
       const restoreScene = action === 'restore';
       const changed = applied.scene !== settings.scene;
-      if (changed) {
-        prepared = preparePreset(settings.scene);
-        // Presets have independent ID spaces, even when they reuse an ID.
-        engine.interaction.clearSelection();
-        engine.interaction.setFocus(null);
-        engine.interaction.setHover(null);
+      const wasPrecomputed = prepared?.kind === 'precomputed';
+      if (changed || action === 'reopen') {
+        const next = prepareSource(settings.scene, ++grant);
+        // Local presets have independent IDs. Switching sources or graphs already clears interaction.
+        if (prepared?.kind === 'placed' && next.kind === 'placed') {
+          engine.interaction.clearSelection();
+          engine.interaction.setFocus(null);
+          engine.interaction.setHover(null);
+        }
+        prepared = next;
       }
-      if (changed || restoreScene) {
-        engine.setScene(prepared.snapshot, prepared.options);
-        sceneFrameId = engine.getStats().frameId;
-        observeScene(settings.scene, prepared);
+      if (prepared && (changed || restoreScene || action === 'reopen')) {
+        graphStage = null;
+        onGraph(null);
+        onMapState?.(prepared.kind === 'precomputed' ? 'loading' : null);
+        if (prepared.kind === 'graph') {
+          engine.setGraph(prepared.graph, prepared.options);
+          if (active && engine.getStats().state !== 'failed') {
+            hud.clearFrame();
+          }
+        } else if (prepared.kind === 'precomputed') {
+          engine.setScene(prepared.source, prepared.options);
+        } else {
+          try {
+            engine.setScene(prepared.snapshot, prepared.options);
+          } catch (error) {
+            if (engine.getStats().state !== 'failed') {
+              throw error;
+            }
+            return;
+          }
+          if (!prepared) {
+            return;
+          }
+          if (wasPrecomputed) {
+            hud.clearFrame();
+          }
+          sceneFrameId = engine.getStats().frameId;
+          observeScene(settings.scene, prepared);
+        }
       }
       if (applied.mode !== settings.mode || restoreScene) {
         engine.setViewMode(settings.mode);
@@ -107,7 +203,22 @@ export function openSession(
       if (applied.motion !== settings.motion || restoreScene) {
         engine.setReducedMotion(reducedMotion(settings));
       }
-      if (changed || action !== 'change') {
+      if (
+        action === 'navigate' &&
+        !changed &&
+        (prepared?.kind === 'graph' || prepared?.kind === 'precomputed')
+      ) {
+        // A pending first frame still owns its automatic fit. After that,
+        // combine the ground footprint and peak envelope without reopening.
+        const root = engine.interaction.getTarget(prepared.rootId);
+        const peak = engine.interaction.getTarget(prepared.peakId);
+        if (root && peak) {
+          engine.fitBounds(
+            { ...root.bounds, maxHeightZ: peak.bounds.maxHeightZ },
+            { paddingCss: 8, durationMs: 0 },
+          );
+        }
+      } else if (changed || action !== 'change') {
         resetView(settings);
       }
       applied = settings;

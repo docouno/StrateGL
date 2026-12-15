@@ -16,7 +16,11 @@ import { collectTableBuffers } from './columns.js';
 import type { Scalar } from './model.js';
 import { SNAPSHOT_VERSION, type Chunk, type SceneSnapshot } from './snapshot.js';
 import { decodeSpatialIndex, type SpatialIndex } from './spatial-index.js';
-import { hasValidOrigin, readAttributeRevision } from './validate-snapshot.js';
+import {
+  hasValidOrigin,
+  readAttributeRevision,
+  type ValidatedTargetData,
+} from './validate-snapshot.js';
 
 export function getTransferList(value: SceneSnapshot | SpatialIndex): ArrayBuffer[] {
   check(isPlainObject(value), 'Expected a SceneSnapshot or SpatialIndex');
@@ -104,20 +108,38 @@ function buildSnapshotAddresses(
   return addresses;
 }
 
-export interface CheckedSnapshotHandle {
-  patchAttribute(
-    id: string,
-    key: string,
-    value: Scalar,
-    isCurrent?: () => boolean,
-  ): AttributePatch | null;
+export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
+  const editor = createSnapshotEditor(snapshot);
+  return {
+    patchAttribute(id, key, value) {
+      return editor.patchAttribute(id, key, value);
+    },
+  };
 }
 
-export function openCheckedSnapshot(snapshot: SceneSnapshot): CheckedSnapshotHandle {
+function addressLookup(
+  snapshot: SceneSnapshot,
+  chunkBuffers: ArrayBuffer[],
+  validated?: ValidatedTargetData,
+): (id: string) => RowAddress | undefined {
+  if (validated) {
+    const { slots, containerCount, nodeCount, entityChunks, entityRows } = validated;
+    return (id) => {
+      const slot = slots.get(id);
+      if (slot === undefined || slot < containerCount) {
+        return undefined;
+      }
+      const rank = slot - containerCount;
+      return {
+        chunk: entityChunks[rank]!,
+        kind: rank < nodeCount ? 'nodes' : 'landmarks',
+        row: entityRows[rank]!,
+      };
+    };
+  }
   if (!isPlainObject(snapshot) || snapshot.schemaVersion !== SNAPSHOT_VERSION) {
     throw new Error('Unsupported snapshot schemaVersion');
   }
-  const chunkBuffers: ArrayBuffer[] = [];
   const addresses = buildSnapshotAddresses(snapshot, chunkBuffers);
   const pathBuffers = new Set<ArrayBuffer>();
   collectTableBuffers(snapshot.corridorSpans, 'pathSpan', pathBuffers);
@@ -128,9 +150,31 @@ export function openCheckedSnapshot(snapshot: SceneSnapshot): CheckedSnapshotHan
       throw new RangeError('Cannot open a transferred snapshot');
     }
   }
+  return (id) => addresses.get(id);
+}
+
+function defineAttribute(attrs: object, key: string, value: Scalar): void {
+  // Define an own data property even for keys such as "__proto__" after structured clone.
+  Object.defineProperty(attrs, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: ValidatedTargetData) {
+  const chunkBuffers: ArrayBuffer[] = [];
+  const resolveAddress = addressLookup(snapshot, chunkBuffers, validated);
+  let owned: WeakSet<object> | undefined;
   return {
-    patchAttribute(id, key, value, isCurrent) {
-      const address = addresses.get(id);
+    patchAttribute(
+      id: string,
+      key: string,
+      value: Scalar,
+      isCurrent?: () => boolean,
+    ): AttributePatch | null {
+      const address = resolveAddress(id);
       if (!address) {
         throw new Error(`Unknown patch target: ${id}`);
       }
@@ -155,34 +199,53 @@ export function openCheckedSnapshot(snapshot: SceneSnapshot): CheckedSnapshotHan
       if (entityIndex === undefined) {
         throw new Error('Cannot patch a transferred snapshot');
       }
-      const attrs = snapshot[address.kind][entityIndex]!.attributes;
+      const record = snapshot[address.kind][entityIndex]!;
+      const attrs = record.attributes;
       if (readAttribute(attrs, key) === value) {
         return null;
       }
-      const { geometryRevision } = chunk;
+      const geometryRevision = chunk.geometryRevision;
       const revision = Object.getOwnPropertyDescriptor(chunk, 'attributeRevision');
       check(revision?.writable === true, 'Snapshot attributeRevision must be writable');
       const current = readAttributeRevision(revision.value);
       check(current < Number.MAX_SAFE_INTEGER, 'Snapshot attributeRevision exhausted');
-      const openOriginBuf = chunkBuffers[address.chunk * 3]!;
-      const entityIdsBuf = chunkBuffers[address.chunk * 3 + (address.kind === 'nodes' ? 1 : 2)]!;
-      if (
-        !isBufferAttached(openOriginBuf) ||
-        !isBufferAttached(originBuf) ||
-        !isBufferAttached(entityIdsBuf) ||
-        (liveEntityIdsBuf !== null && !isBufferAttached(liveEntityIdsBuf))
-      ) {
-        throw new Error('Cannot patch a transferred snapshot');
-      }
-      check(!isCurrent || isCurrent(), 'Scene changed during attribute patch');
+      const openOriginBuf =
+        validated?.chunkOriginBuffers[address.chunk] ?? chunkBuffers[address.chunk * 3]!;
+      const entityIdsBuf =
+        (address.kind === 'nodes'
+          ? validated?.chunkNodeBuffers
+          : validated?.chunkLandmarkBuffers)?.[address.chunk] ??
+        chunkBuffers[address.chunk * 3 + (address.kind === 'nodes' ? 1 : 2)]!;
       const attributeRevision = current + 1;
-      // Define an own data property even for keys such as "__proto__" after structured clone.
-      Object.defineProperty(attrs, key, {
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
+      const verify = () => {
+        if (
+          !isBufferAttached(openOriginBuf) ||
+          !isBufferAttached(originBuf) ||
+          !isBufferAttached(entityIdsBuf) ||
+          (liveEntityIdsBuf !== null && !isBufferAttached(liveEntityIdsBuf))
+        ) {
+          throw new Error('Cannot patch a transferred snapshot');
+        }
+        check(!isCurrent || isCurrent(), 'Scene changed during attribute patch');
+      };
+      if (owned?.has(attrs)) {
+        verify();
+        defineAttribute(attrs, key, value);
+      } else {
+        // Progressive snapshots can share frozen empty records or borrow input attributes.
+        const nextAttrs: Record<string, Scalar> =
+          Object.getPrototypeOf(attrs) === null
+            ? (Object.create(null) as Record<string, Scalar>)
+            : {};
+        for (const name of Object.keys(attrs)) {
+          defineAttribute(nextAttrs, name, attrs[name]!);
+        }
+        defineAttribute(nextAttrs, key, value);
+        verify();
+        (record as { attributes: Record<string, Scalar> }).attributes = nextAttrs;
+        owned ??= new WeakSet<object>();
+        owned.add(nextAttrs);
+      }
       Object.defineProperty(chunk, 'attributeRevision', { value: attributeRevision });
       return {
         ...address,
@@ -190,16 +253,6 @@ export function openCheckedSnapshot(snapshot: SceneSnapshot): CheckedSnapshotHan
         geometryRevision,
         attributeRevision,
       };
-    },
-  };
-}
-
-/** Validate a snapshot and return a handle for in-place attribute updates. */
-export function openSnapshot(snapshot: SceneSnapshot): SnapshotHandle {
-  const checked = openCheckedSnapshot(snapshot);
-  return {
-    patchAttribute(id, key, value) {
-      return checked.patchAttribute(id, key, value);
     },
   };
 }

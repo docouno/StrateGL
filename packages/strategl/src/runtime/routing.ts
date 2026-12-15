@@ -1,5 +1,5 @@
 import { check } from '../guards.js';
-import { assertSlotAttached, type TargetIndex } from '../interaction/target-index.js';
+import { assertSlotAttached, type SnapshotTargets } from '../interaction/target-index.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../layout/detail.js';
 import { routeEdgePath } from '../layout/edge-router.js';
 import type { RouteIndex } from '../layout/route-index.js';
@@ -27,7 +27,7 @@ export interface RequestedEdge {
 }
 
 // Containers are flat ground surfaces at z = 0 across picking, highlights and routes.
-function endpointBounds(routing: RouteIndex, index: TargetIndex, id: string): Bounds {
+function endpointBounds(routing: RouteIndex, index: SnapshotTargets, id: string): Bounds {
   const { u, v, spanU, spanV, container } = routing.ends.get(id)!;
   let maxHeightZ = 0;
   if (!container) {
@@ -43,7 +43,7 @@ function endpointBounds(routing: RouteIndex, index: TargetIndex, id: string): Bo
   return { minU: u, minV: v, minZ: 0, maxU: u + spanU, maxV: v + spanV, maxHeightZ };
 }
 
-function revealed(id: string, index: TargetIndex, view: RegionView): boolean {
+function revealed(id: string, index: SnapshotTargets, view: RegionView): boolean {
   const slot = index.slots.get(id)!;
   const rank = slot - index.containerCount;
   if (rank >= 0) {
@@ -66,7 +66,7 @@ function revealed(id: string, index: TargetIndex, view: RegionView): boolean {
 /** The request outlives a frame. Only its admission depends on the active cut. */
 export function prepareHighlight(
   routing: RouteIndex,
-  index: TargetIndex,
+  index: SnapshotTargets,
   edgeId: string,
   budget: number,
 ): RequestedEdge {

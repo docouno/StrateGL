@@ -1,6 +1,6 @@
 # Picking and focus
 
-Build a spatial index once for each packed geometry revision. Use the same snapshot and camera view for rendering and hit testing.
+For a local snapshot, build a spatial index once for each packed geometry revision. Use the same snapshot and camera view for rendering and hit testing.
 
 ```ts
 import {
@@ -33,13 +33,21 @@ An index holds one opaque, read-only `ArrayBuffer`. It stores world bounds in Fl
 
 ## Hit results
 
-`pick()` runs synchronously on the CPU. Set `detail` to the assembly detail used for the scene, either `'full'` (the default) or `'coarse'`. In isometric view it picks the nearest visible assembly face, including elevated flat surfaces. In plan view it compares the inverse-projected point with the closed footprint at ground level. Plan ties use source order across all chunks, with nodes before landmarks. In isometric view equal depths follow submission order. A camera projection round trip can shift a point on an exact edge by floating-point roundoff. Every hit carries the snapshot's `geometryRevision` and a frozen `worldPoint`. A node or landmark hit includes its row address and, for 3D box hits in isometric mode, the hit `face` (`'top'`, `'uMax'` or `'vMax'`; omitted in plan mode and for flat shapes). Otherwise, the deepest spatially nested container covering the ground point wins. A background hit carries the ground point. In a [nested layout](graph-layout.md), a direct object in a generated block still resolves to its logical container and primary fragment. The block adds no selectable target.
+`pick()` runs synchronously on the CPU. Set `detail` to the assembly detail used for the scene, either `'full'` (the default) or `'coarse'`. In isometric view it picks the nearest visible assembly face, including elevated flat surfaces. In plan view it compares the inverse-projected point with the closed footprint at ground level. Plan ties use source order across all chunks, with nodes before landmarks. In isometric view equal depths follow submission order. A camera projection round trip can shift a point on an exact edge by floating-point roundoff. Snapshot hits have `storage: 'snapshot'`, a `geometryRevision` and a frozen `worldPoint`. A node or landmark hit includes its row address and, for 3D box hits in isometric mode, the hit `face` (`'top'`, `'uMax'` or `'vMax'`; omitted in plan mode and for flat shapes). Otherwise, the deepest spatially nested container covering the ground point wins. A background hit carries the ground point. In a [nested layout](graph-layout.md), a direct object in a generated block still resolves to its logical container and primary fragment. The block adds no selectable target.
 
 Run a fresh `pick()` after replacing the scene with a new `geometryRevision`. The controller rejects any hit whose `geometryRevision` or structural identity does not match the active snapshot.
 
+## Open parts
+
+Call `pick({ part, camera, world, xCss, yCss })` with an [opened part](precomputed-maps.md#reading-one-part). It tests the immediate summaries of a composite or the Coarse objects of a terminal. The part supplies its own index. The deepest presented primary wins on the ground. A technical group's bounds limit the query without creating a selectable rectangle.
+
+Narrow hits, targets and highlights by `storage`. A pyramid result has `storage: 'pyramid'`, `version` and `partId`. For a node or landmark, `address` holds the same identity plus `source` (`'object' | 'peak'`) and a local `row`. Read `part.objects[row]` when `source` is `'object'` on a terminal or `part.children[row].summary.peak` when `source` is `'peak'` on a composite. Check the version and part before dereferencing. A peak retains its original `containerId` and `fragmentId`. Only snapshot addresses use chunks and only snapshot hits can have `fragmentIndex`.
+
+Mounted maps expose the current view through `engine.interaction`. For an undelivered ID, `getTarget` returns null, `select` rejects the ID and `flyToEntity` returns false. Initialize selection and hover empty. You may call `engine.interaction.subscribe()` immediately while `pyramid.state === 'loading'`; queued listeners attach on the first ready frame and are dropped if that loading attempt fails or is revoked. Capture the interaction object at event time for deferred controlled updates. Clear host-owned values before switching publications. A stale interaction object rejects writes and subscriptions even when IDs coincide. Obtain the current object and subscribe again after replacement.
+
 ## Mounted summaries
 
-Standalone `pick()` and `createInteractionController()` operate on the full supplied snapshot. With [adaptive detail](spatial-summaries.md), the mounted engine uses the last successful frame for pointer hits and keyboard navigation. A block hits its region's primary, including on an elevated side. An exact object wins a tie with a block. Empty space hits the deepest accessible ground or background. The promoted object's hit, `getTarget()` and interaction events retain its original owner. ARIA and formatter arguments describe the accessible tree. Each peak appears under its nearest presented primary, alongside the other visible objects of that owner. The traversal visits a container, then direct objects and peaks, then child containers recursively. Each group uses vertical position, horizontal position and ID in that order. Technical groups have no address. A page can include rows outside the CSS frustum. Those rows are unavailable to picking and navigation. The analytical plan test includes both sides of a shared boundary and applies source order. Rasterized pixels follow the triangle coverage rule.
+For local scenes, standalone `pick()` and `createInteractionController()` operate on the full supplied snapshot. With [adaptive detail](spatial-summaries.md), the mounted engine uses the last successful frame for pointer hits and keyboard navigation. A block hits its region's primary, including on an elevated side. An exact object wins a tie with a block. Empty space hits the deepest accessible ground or background. The promoted object's hit, `getTarget()` and interaction events retain its original owner. ARIA and formatter arguments describe the accessible tree. Each peak appears under its nearest presented primary, alongside the other visible objects of that owner. The traversal visits a container, then direct objects and peaks, then child containers recursively. Each group uses vertical position, horizontal position and ID in that order. Technical groups have no address. A page can include rows outside the CSS frustum. Those rows are unavailable to picking and navigation. The analytical plan test includes both sides of a shared boundary and applies source order. Rasterized pixels follow the triangle coverage rule.
 
 The engine's [edge highlight](engine.md#highlight-one-edge) is visual only. A pointer over a route hits the underlying scene. Routes add no focus targets, selection entries or ARIA items.
 
@@ -47,9 +55,50 @@ During a [detail transition](spatial-summaries.md#interrupting-a-transition), on
 
 A hidden selection stays selected without an overlay. `select()`, `getTarget()` and `flyToEntity()` still address resident IDs. `setFocus()` and `setHover()` reject hidden targets. When focus becomes hidden it moves to the nearest accessible ancestor with source `'scene'`. The engine restores the original ID once it becomes accessible again. Moving or explicitly clearing focus, activating another target, clearing on background, replacing the snapshot or disabling adaptive detail cancels restoration. Explicitly confirming the fallback container also cancels the pending return. When no ancestor remains available, focus becomes empty. Escape or `setFocus(null)` cancels a pending return even then, without clearing the selection. Activation counts even if the controlled host declines the proposal or the item is already selected. Blur alone preserves the pending return.
 
+## Opening an in-memory graph
+
+Before the first successful frame, there is no target, background click or active descendant. The first overview exposes only the root primary and, when the graph has nodes or landmarks, its promoted node or landmark. For other IDs, `interaction.getTarget(id)` returns `null`, `engine.flyToEntity(id)` returns `false`, and `select`, `setFocus` and `setHover` reject the request. You can pick the root and peak (if present), use Home and End, select with Enter and change the camera while placement continues.
+
+An object's `address` in `PickResult`, `InteractionTarget` and `HighlightTarget` is `RowAddress | null`. A promoted object in the initial overview has no detail row yet. Its ID, real owner, primary fragment index and bounds are already final. Picking follows the displayed level of detail. Keyboard navigation and ARIA place it under the visible root. On a successful detail frame, the row becomes available without a second selection event. Read the current address with `getTarget(id)`. Store IDs within the current installation when you need stable references.
+
+### Controlled graph interaction
+
+`HoverChangeEvent` and `SelectionChangeEvent` include the active `installation` token directly while a progressive graph is active (and `engine.setGraph` returns the new token synchronously). Capture `installation` from the proposal callback and pass it to `sync` only if `engine.interaction.installation` still matches when confirmation arrives.
+
+```ts
+import { mount, type GraphSource } from 'strategl';
+
+const lod = { maxInstances: 100_000 };
+const engine = mount(container, {
+  graph,
+  lod,
+  interaction: {
+    selection: [],
+    onSelectionChange({ installation, next }) {
+      if (!installation) return;
+      void confirmSelection(next).then((accepted) => {
+        if (accepted && engine.interaction.installation === installation) {
+          engine.interaction.sync({ installation, selection: next });
+        }
+      });
+    },
+  },
+});
+
+export function replaceGraph(next: GraphSource) {
+  return engine.setGraph(next, { lod });
+}
+```
+
+The backend's `failed` and `disposed` states end interaction. A `failed` or `cancelled` event from `onGraphState` can leave an authorized overview interactive, so keep its token.
+
+The same rule applies to `sync({ installation, hover })`. Each `setGraph` starts a new installation, even with identical IDs and versions. Missing or stale tokens and IDs absent from the current catalog are rejected. Only the first installation uses the mount's initial values, limited to IDs present on its first delivery. Explicit scenes reject graph tokens. Clear the host's pending confirmations, selection, names and saved snapshots whenever access is revoked.
+
+`revokeGraph()` synchronously clears the engine's graph, highlights, held and pending gestures, hover, selection, focus and pending focus return. Both live regions and hidden tree entries lose their labels even when the surface lacks DOM focus. Cancelling unfinished work can preserve a previously displayed authorized overview.
+
 ## Interaction state
 
-Omit `selection` or `hover` to let the controller own that field. Use `defaultSelection` and `defaultHover` to supply initial values. Passing `selection`, `hover` (including `hover: null`), or both makes each supplied field independently controlled. A controlled interaction emits proposed changes through `onSelectionChange` (`event.next` is `readonly string[]`, alongside `previous`, `target`, `hit`, `mode` and `source`) or `onHoverChange` (`event.next` is `InteractionTarget | null`, alongside `previousId`, `previous`, `hit` and `source`). Apply accepted changes through `interaction.sync({ selection: event.next })` or `interaction.sync({ hover: event.next?.id ?? null })`, which updates state without echoing the proposal callback. Background clicks emit `onBackgroundClick` with `worldPoint`, `previousSelection`, `clearRequested` and `source`. Selection is an ordered set of IDs and supports `replace`, `toggle`, `add` and `remove`. Programmatic selection, hover and focus use `select()`, `clearSelection()`, `setHover()` (for example `setHover(null, 'pointer')` on `pointerleave`) and `setFocus()`. Pointer routing and distinguishing clicks from drags belong to the host.
+Omit `selection` or `hover` to let the controller own that field. Use `defaultSelection` and `defaultHover` to supply initial values. Passing `selection`, `hover` (including `hover: null`), or both makes each supplied field independently controlled. A controlled interaction emits proposed changes through `onSelectionChange` (`event.next` is `readonly string[]`, alongside `previous`, `target`, `hit`, `mode`, `source` and optional `installation`) or `onHoverChange` (`event.next` is `InteractionTarget | null`, alongside `previousId`, `previous`, `hit`, `source` and optional `installation`). For standalone controllers and explicit scenes, apply accepted changes through `interaction.sync({ selection: event.next })` or `interaction.sync({ hover: event.next?.id ?? null })`, which updates state without echoing the proposal callback. Background clicks emit `onBackgroundClick` with `worldPoint`, `previousSelection`, `clearRequested` and `source`. Selection is an ordered set of IDs and supports `replace`, `toggle`, `add` and `remove`. Programmatic selection, hover and focus use `select()`, `clearSelection()`, `setHover()` (for example `setHover(null, 'pointer')` on `pointerleave`) and `setFocus()`. Pointer routing and distinguishing clicks from drags belong to the host.
 
 When a mounted engine owns selection or hover, a subscriber can change the displayed shape after the engine commits a change and before the application receives its event. If the change is still current in the same scene, the callback receives the committed state with `hit: null` and `source: 'scene'`. This prevents a stale hit from reaching the application.
 

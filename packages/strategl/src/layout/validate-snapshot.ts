@@ -19,7 +19,14 @@ import {
   type PathSpanColumns,
   type SectionColumns,
 } from './columns.js';
-import { axisRange, boundary, groundAxisRange, local, type AxisRange } from './grid.js';
+import {
+  axisRange,
+  boundary,
+  checkOrigin,
+  groundAxisRange,
+  local,
+  type AxisRange,
+} from './grid.js';
 import type { LayoutLeaf, Point, Port, SpatialFragment } from './model.js';
 import { pathParameter } from './path.js';
 import {
@@ -33,11 +40,12 @@ import {
 } from './route-index.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
 import { SNAPSHOT_VERSION, type Bounds, type Chunk, type SceneSnapshot } from './snapshot.js';
-import { checkPort, indexPorts, isDistinctSpan, portNames, readPorts } from './validation.js';
+import { drain } from './steps.js';
+import { checkPort, indexPorts, isDistinctSpan, portNameSteps } from './validation.js';
 
 export type MutableBounds = { -readonly [K in keyof Bounds]: Bounds[K] };
 
-export interface ValidatedSnapshotStructure {
+export interface SpatialStructure {
   readonly geometryRevision: number;
   readonly chunkCount: number;
   readonly fragmentCount: number;
@@ -48,9 +56,12 @@ export interface ValidatedSnapshotStructure {
   readonly chunkBounds: Float64Array;
   readonly chunkNodeCounts: Uint32Array;
   readonly chunkLandmarkCounts: Uint32Array;
-  readonly chunkOrigins: readonly Float64Array<ArrayBuffer>[];
   readonly chunkNodes: readonly (ObjectColumns | null)[];
   readonly chunkLandmarks: readonly (ObjectColumns | null)[];
+}
+
+export interface ValidatedSnapshotStructure extends SpatialStructure {
+  readonly chunkOrigins: readonly Float64Array<ArrayBuffer>[];
   readonly chunkOriginBuffers: readonly ArrayBuffer[];
   readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
   readonly chunkLandmarkBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
@@ -177,7 +188,7 @@ function validateDepths(
   }
 }
 
-function captureTableBuffers(
+export function captureTableBuffers(
   sharedBuffer: ArrayBuffer | null,
   cols: MutableObjectColumns,
 ): ArrayBuffer | readonly ArrayBuffer[] {
@@ -327,6 +338,9 @@ interface PathCoverage {
 interface GroundCoverage {
   readonly u: AxisRange;
   readonly v: AxisRange;
+  readonly maxPortU: number;
+  readonly maxPortV: number;
+  readonly maxPortZ: number;
   nextU: number;
   nextV: number;
 }
@@ -481,6 +495,16 @@ function validateGround(
         bounds[boundsOffset + 2] === 0,
       'Invalid snapshot ground rectangle coverage',
     );
+    // The first ground cell owns every fragment port, including ones on
+    // distant faces. Its ground already covers the three lower bounds.
+    if (cell.u === expected.u.first && cell.v === expected.v.first) {
+      check(
+        expected.maxPortU <= bounds[boundsOffset + 3]! &&
+          expected.maxPortV <= bounds[boundsOffset + 4]! &&
+          expected.maxPortZ <= bounds[boundsOffset + 5]!,
+        'Invalid snapshot fragment port coverage',
+      );
+    }
     if (expected.nextV < expected.v.last) {
       expected.nextV++;
     } else {
@@ -524,16 +548,9 @@ export function validateSceneSnapshot(
   );
   const rawOrigin = snapshot.origin;
   check(isPlainObject(rawOrigin), 'Invalid scene snapshot origin');
-  const gridU = rawOrigin.u;
-  const gridV = rawOrigin.v;
-  check(
-    typeof gridU === 'number' &&
-      Number.isFinite(gridU) &&
-      typeof gridV === 'number' &&
-      Number.isFinite(gridV),
-    'Invalid scene snapshot origin',
-  );
-  const gridOrigin = { u: gridU, v: gridV };
+  const gridOrigin = { u: rawOrigin.u, v: rawOrigin.v };
+  checkOrigin(gridOrigin);
+  const { u: gridU, v: gridV } = gridOrigin;
   const rawLeaves = snapshot.leaves;
   check(Array.isArray(rawLeaves), 'Invalid snapshot leaves');
   let leaves: readonly LayoutLeaf[] = EMPTY_LEAVES;
@@ -665,7 +682,7 @@ export function validateSceneSnapshot(
     if (rawPorts !== undefined) {
       check(Array.isArray(rawPorts), `Invalid table: ports of ${id}`);
       if (rawPorts.length > 0) {
-        portMap = indexPorts(readPorts(rawPorts, id), spanU, spanV, id);
+        portMap = indexPorts(rawPorts, spanU, spanV, id);
       }
     }
     if (buildRouting) {
@@ -683,7 +700,25 @@ export function validateSceneSnapshot(
     }
     const rangeU = groundAxisRange(gridU, u, u + spanU);
     const rangeV = groundAxisRange(gridV, v, v + spanV);
-    groundCoverage.push({ u: rangeU, v: rangeV, nextU: rangeU.first, nextV: rangeV.first });
+    let maxPortU = u;
+    let maxPortV = v;
+    let maxPortZ = 0;
+    if (portMap) {
+      for (const port of portMap.values()) {
+        maxPortU = Math.max(maxPortU, u + port.u);
+        maxPortV = Math.max(maxPortV, v + port.v);
+        maxPortZ = Math.max(maxPortZ, port.z);
+      }
+    }
+    groundCoverage.push({
+      u: rangeU,
+      v: rangeV,
+      maxPortU,
+      maxPortV,
+      maxPortZ,
+      nextU: rangeU.first,
+      nextV: rangeV.first,
+    });
     primaryFragments[logicalSlot] = i;
     fragmentLogicalSlots[i] = logicalSlot;
     hostSlotsByContainer[logicalSlot] = hostSlot;
@@ -758,7 +793,7 @@ export function validateSceneSnapshot(
       });
       outPorts.set(outSlots.length, { id, ports: values });
       if (buildRouting) {
-        portMap = portNames(values, id);
+        portMap = drain(portNameSteps(values, id));
       }
     }
     if (slots !== null) {
@@ -1070,6 +1105,7 @@ export function validateSceneSnapshot(
       {
         origin: gridOrigin,
         parentFirst: routeParentFirst!,
+        links: null,
         parents: routeParents!,
         getPrimary: (id) => routePrimaryBoxes!.get(id),
         leaves,

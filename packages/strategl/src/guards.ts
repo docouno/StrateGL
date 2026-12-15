@@ -4,6 +4,21 @@ export function check(condition: boolean, message: string): asserts condition {
   }
 }
 
+/** Inspecting a host exception must not mask the failure if it is unreadable. */
+export function errorMessage(error: unknown, fallback: string): string {
+  try {
+    if (error instanceof Error) {
+      const message: unknown = error.message;
+      if (typeof message === 'string' && message.length > 0) {
+        return message;
+      }
+    }
+  } catch {
+    // The failure still needs a diagnostic if the original error is unreadable.
+  }
+  return fallback;
+}
+
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null) {
     return false;
@@ -14,6 +29,16 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
     proto === null ||
     Object.prototype.toString.call(value) === '[object Object]'
   );
+}
+
+/** Runtime plain-object check without widening already-typed values. */
+export function hasPlainObject(value: unknown): boolean {
+  return isPlainObject(value);
+}
+
+/** Runtime array check without narrowing `readonly T[]` into `any[]`. */
+export function isArrayObject(value: unknown): boolean {
+  return Array.isArray(value);
 }
 
 export function own<T extends object, K extends keyof T>(input: T, key: K): T[K] | undefined;
@@ -61,6 +86,12 @@ const typedArrayBufferGetter = /* @__PURE__ */ (() =>
 const typedArrayLengthGetter = /* @__PURE__ */ (() =>
   intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'length')!)();
 
+const typedArrayByteOffsetGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'byteOffset')!)();
+
+const typedArrayByteLengthGetter = /* @__PURE__ */ (() =>
+  intrinsicGetter<ArrayBufferView, number>(typedArrayProto, 'byteLength')!)();
+
 const NativeDataView = DataView;
 
 const arrayBufferByteLengthGetter = /* @__PURE__ */ (() =>
@@ -73,11 +104,16 @@ const arrayBufferDetachedGetter = /* @__PURE__ */ (() =>
   intrinsicGetter<ArrayBuffer, boolean>(ArrayBuffer.prototype, 'detached'))();
 
 interface TypedArrayTagMap {
+  Int32Array: Int32Array;
   Uint8Array: Uint8Array;
   Uint16Array: Uint16Array;
   Uint32Array: Uint32Array;
   Float32Array: Float32Array;
   Float64Array: Float64Array;
+}
+
+export function typedArrayTagName(value: unknown): string | undefined {
+  return typedArrayTag.call(value);
 }
 
 export function isTypedArray<Tag extends keyof TypedArrayTagMap>(
@@ -93,6 +129,14 @@ export function typedArrayBuffer(value: ArrayBufferView): ArrayBuffer {
 
 export function typedArrayLength(value: ArrayBufferView): number {
   return typedArrayLengthGetter.call(value);
+}
+
+export function typedArrayByteOffset(value: ArrayBufferView): number {
+  return typedArrayByteOffsetGetter.call(value);
+}
+
+export function typedArrayByteLength(value: ArrayBufferView): number {
+  return typedArrayByteLengthGetter.call(value);
 }
 
 export function isTypedArrayWithLength<Tag extends keyof TypedArrayTagMap>(

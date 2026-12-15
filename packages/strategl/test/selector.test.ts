@@ -48,7 +48,9 @@ function neighbors() {
   const nodes = ['L', 'R'].flatMap((id) =>
     objects(id, 64).map((node, i) => ({
       ...node,
-      footprint: [i < 61 ? 1 : 3, 1] as const,
+      // Three sites make a single five-unit shelf. The 19×23 leaves
+      // meet the horizontal reserve band at u=21 and u=25.
+      footprint: i < 61 ? ([1, 1] as const) : ([3, 5] as const),
     })),
   );
   const { scene } = layoutGraph({

@@ -1,7 +1,14 @@
 include .devkit/runtime/devkit.mk
+include apps/workbench/benchmark/pyramid.mk
+
+TRANSFER_ARTIFACTS_DIR ?= .artifacts/23-adapt-detail-across-regions/transfer
+DETAIL_ARTIFACTS_DIR ?= .artifacts/24-interruptible-detail-transitions/benchmark
+BENCHMARK_ARTIFACTS_DIR ?= .artifacts/8-visual-workbench-and-benchmarks/benchmark
 
 PLAYWRIGHT_IMAGE := mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
 WEBGL_ARTIFACTS_DIR ?= .artifacts/webgl
+OPENING_DIR ?= .artifacts/25
+OPENING_DIR_ABS := $(abspath $(OPENING_DIR))
 
 .PHONY: test-webgl update-workbench-snapshots
 update-workbench-snapshots: snapshot_mount = --mount "type=bind,src=$(CURDIR)/apps/workbench/webgl/baselines,dst=/workspace/apps/workbench/webgl/baselines"
@@ -24,18 +31,21 @@ test-webgl update-workbench-snapshots:
 			--mount "type=bind,src=$(CURDIR)/packages/strategl/package.json,dst=/workspace/packages/strategl/package.json,readonly" \
 			--mount "type=bind,src=$$results,dst=/test-results" \
 			--workdir /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" \
-			sh -ec 'node node_modules/typescript/bin/tsc -p webgl/types && \
+			sh -ec 'emit_declarations() { node node_modules/typescript/bin/tsc --noEmit false --declaration --emitDeclarationOnly "$$@"; }; \
+				emit_declarations -p webgl/types --outDir /test-results/declarations && \
+				emit_declarations -p webgl/types/tsconfig.worker.json --outDir /test-results/declarations/bundler && \
+				emit_declarations -p webgl/types/tsconfig.worker.json --module NodeNext --moduleResolution NodeNext --outDir /test-results/declarations/nodenext && \
 				node node_modules/typescript/bin/tsc -p webgl/types/tsconfig.browser.json && \
-				node node_modules/@playwright/test/cli.js test --config webgl/playwright.config.ts --output /test-results/output $(snapshot_options)'
+				node node_modules/@playwright/test/cli.js test --config webgl/playwright.config.ts --output /test-results/output $(snapshot_options) $(WEBGL_OPTIONS)'
 
 .PHONY: benchmark-workbench
 benchmark-workbench: export BENCHMARK_CDP := $(cdp)
 benchmark-workbench:
 	@test -n "$$BENCHMARK_CDP" && test -f "$(profile)" || { echo 'Usage: make benchmark-workbench cdp=http://127.0.0.1:9222 profile=operator.json'; exit 2; }
 	@$(MAKE) --no-print-directory build app=workbench
-	@mkdir -p .artifacts/8-visual-workbench-and-benchmarks/benchmark
+	@mkdir -p "$(BENCHMARK_ARTIFACTS_DIR)"
 	@set -eu; \
-		results=$$(mktemp -d "$(CURDIR)/.artifacts/8-visual-workbench-and-benchmarks/benchmark/run.XXXXXXXX"); \
+		results=$$(mktemp -d "$(abspath $(BENCHMARK_ARTIFACTS_DIR))/run.XXXXXXXX"); \
 		printf 'Hardware benchmark report: %s/report.json\n' "$$results"; \
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
 		tty_flag=; if test -t 0; then tty_flag=-it; fi; \
@@ -50,7 +60,7 @@ benchmark-workbench:
 
 .PHONY: test-transfer
 test-transfer:
-	@mkdir -p .artifacts/23-adapt-detail-across-regions/transfer
+	@mkdir -p "$(TRANSFER_ARTIFACTS_DIR)"
 	@printf 'Source tree: %s\n' "$$(git rev-parse HEAD^{tree})"
 	@test -z "$$(git status --porcelain)" || echo 'Working tree has local changes'
 	@docker run --rm --init --network none --shm-size=256m \
@@ -58,7 +68,7 @@ test-transfer:
 		--mount "type=bind,src=$(CURDIR)/node_modules,dst=/workspace/node_modules,readonly" \
 		--mount "type=bind,src=$(CURDIR)/apps/workbench/node_modules,dst=/workspace/tests/transfer/node_modules,readonly" \
 		--mount "type=bind,src=$(CURDIR)/packages/strategl/transfer/run.mjs,dst=/workspace/tests/transfer/run.mjs,readonly" \
-		--mount "type=bind,src=$(CURDIR)/.artifacts/23-adapt-detail-across-regions/transfer,dst=/probe" \
+		--mount "type=bind,src=$(abspath $(TRANSFER_ARTIFACTS_DIR)),dst=/probe" \
 		--mount "type=bind,src=$(CURDIR)/packages/strategl,dst=/workspace/packages/strategl,readonly" \
 		--workdir /workspace/packages/strategl "$(PLAYWRIGHT_IMAGE)" \
 		sh -ec 'node node_modules/tsdown/dist/run.mjs --config transfer/tsdown.config.mjs && \
@@ -69,9 +79,9 @@ benchmark-detail: export DETAIL_WIDTH := $(or $(detail_width),640)
 benchmark-detail: export DETAIL_DPR := $(or $(detail_dpr),1)
 benchmark-detail:
 	@$(MAKE) --no-print-directory build app=workbench
-	@mkdir -p .artifacts/24-interruptible-detail-transitions/benchmark
+	@mkdir -p "$(DETAIL_ARTIFACTS_DIR)"
 	@set -eu; \
-		results=$$(mktemp -d "$(CURDIR)/.artifacts/24-interruptible-detail-transitions/benchmark/run.XXXXXXXX"); \
+		results=$$(mktemp -d "$(abspath $(DETAIL_ARTIFACTS_DIR))/run.XXXXXXXX"); \
 		printf 'Detail transition diagnostics: %s/report.json\n' "$$results"; \
 		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
 		docker run --rm --init --network none --shm-size=256m \
@@ -83,3 +93,53 @@ benchmark-detail:
 			--mount "type=bind,src=$$results,dst=/results" \
 			--workdir /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" \
 			node benchmark/detail.mjs /results/report.json
+
+.PHONY: opening-inputs opening-routes test-opening benchmark-opening
+opening-inputs:
+	@mkdir -p "$(OPENING_DIR_ABS)/inputs"
+	@docker run --rm --init --network none --user "$$(id -u):$$(id -g)" --env HOME=/tmp \
+		-v "$(CURDIR)/docs/adr/packing:/study:ro" -v "$(OPENING_DIR_ABS)/inputs:/inputs" \
+		-w /study "$(PLAYWRIGHT_IMAGE)" node opening.mjs inputs /inputs
+
+opening-routes:
+	@$(MAKE) --no-print-directory build package=strategl
+	@mkdir -p "$(OPENING_DIR_ABS)"
+	@$(MAKE) --no-print-directory exec command='node docs/adr/packing/opening.mjs routes' > "$(OPENING_DIR_ABS)/routes.jsonl"
+	@cat "$(OPENING_DIR_ABS)/routes.jsonl"
+
+test-opening: opening-inputs
+	@set -eu; \
+		results=$$(mktemp -d "$(OPENING_DIR_ABS)/matrix.XXXXXXXX"); \
+		printf 'Opening matrix: %s\n' "$$results"; \
+		docker run --rm --init --network none --shm-size=512m \
+			--user "$$(id -u):$$(id -g)" --env HOME=/tmp --env OPENING_CASES \
+			-v "$(CURDIR)/node_modules:/workspace/node_modules:ro" \
+			-v "$(CURDIR)/packages/strategl:/workspace/packages/strategl:ro" \
+			-v "$(CURDIR)/packages/strategl/opening:/workspace/apps/workbench/opening:ro" \
+			-v "$(CURDIR)/apps/workbench/node_modules:/workspace/apps/workbench/node_modules:ro" \
+			-v "$(OPENING_DIR_ABS)/inputs:/inputs:ro" -v "$$results:/probe" \
+			-w /workspace/packages/strategl "$(PLAYWRIGHT_IMAGE)" \
+			sh -ec 'node node_modules/tsdown/dist/run.mjs --config opening/tsdown.config.mjs && node /workspace/apps/workbench/opening/run.mjs'
+
+benchmark-opening: export BENCHMARK_CDP := $(cdp)
+benchmark-opening: opening-inputs
+	@$(MAKE) --no-print-directory build package=strategl
+	@set -eu; \
+		results=$$(mktemp -d "$(OPENING_DIR_ABS)/benchmark.XXXXXXXX"); \
+		printf 'Opening benchmark: %s\n' "$$results"; \
+		dirty=0; test -z "$$(git status --porcelain)" || dirty=1; \
+		set -- --network none; \
+		if test -n "$$BENCHMARK_CDP" || test -n "$(profile)"; then \
+			test -n "$$BENCHMARK_CDP" && test -f "$(profile)" || { echo 'Usage: make benchmark-opening cdp=http://127.0.0.1:9222 profile=operator.json'; exit 2; }; \
+			set -- --network host -v "$(abspath $(profile)):/operator.json:ro"; \
+			if test -t 0; then set -- "$$@" -it; fi; \
+		fi; \
+		docker run --rm --init "$$@" --shm-size=512m --user "$$(id -u):$$(id -g)" --env HOME=/tmp \
+			--env BENCHMARK_CDP --env BENCHMARK_SHA="$$(git rev-parse HEAD)" \
+			--env BENCHMARK_TREE="$$(git rev-parse HEAD^{tree})" --env BENCHMARK_DIRTY="$$dirty" --env OPENING_CASES \
+			-v "$(CURDIR)/node_modules:/workspace/node_modules:ro" \
+			-v "$(CURDIR)/apps/workbench:/workspace/apps/workbench:ro" \
+			-v "$(CURDIR)/packages/strategl/dist:/workspace/packages/strategl/dist:ro" \
+			-v "$(CURDIR)/packages/strategl/package.json:/workspace/packages/strategl/package.json:ro" \
+			-v "$(OPENING_DIR_ABS)/inputs:/inputs:ro" -v "$$results:/results" \
+			-w /workspace/apps/workbench "$(PLAYWRIGHT_IMAGE)" node benchmark/open.mjs /inputs /results

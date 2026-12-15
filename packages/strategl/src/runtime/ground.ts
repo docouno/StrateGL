@@ -4,11 +4,13 @@ import { checkLines } from '../render/descriptors.js';
 import { boundary } from '../layout/grid.js';
 import { forEachSection, preparePath } from '../layout/path.js';
 import type { EdgeRoute, Point } from '../layout/model.js';
-import type { SummaryModel } from '../layout/summary.js';
+import type { SummaryTree } from '../layout/summary.js';
 import type { Bounds, Chunk, PackedFragment, SceneSnapshot } from '../layout/snapshot.js';
 import type { GroundBatch, PolylineBatch, RenderChunk, RenderOverlay } from '../render/backend.js';
 import type { CameraView } from '../viewport/camera.js';
 import type { CompiledWorldPack, WorldFieldStyle } from '../world/types.js';
+import { PORTS_PER_PAGE } from './instances.js';
+import { GRAPH_ROOT_PAGE_SIZE } from './summary-blocks.js';
 import {
   allocateObjectDecor,
   type ObjectDecorPlacement,
@@ -191,34 +193,113 @@ interface GroundRect {
   readonly maxV: number;
 }
 
-function groundRects(
-  origin: Point,
-  chunk: Chunk,
-  fragment: PackedFragment,
-): { originU: number; originV: number; rect: GroundRect; clip: GroundRect } {
+type GroundFrame = Pick<Chunk, 'origin' | 'bounds' | 'geometryRevision'>;
+
+const MAX_GROUND_TILES = 4096;
+const MAX_GROUND_STEP = 1 << 24;
+
+export function groundTileStep(
+  spanU: number,
+  spanV: number,
+): { readonly stepU: number; readonly stepV: number } {
+  let stepU = GRAPH_ROOT_PAGE_SIZE;
+  let stepV = GRAPH_ROOT_PAGE_SIZE;
+  let cols = Math.ceil(spanU / stepU);
+  let rows = Math.ceil(spanV / stepV);
+  while (cols * rows > MAX_GROUND_TILES && (stepU < MAX_GROUND_STEP || stepV < MAX_GROUND_STEP)) {
+    if (cols >= rows && stepU < MAX_GROUND_STEP) {
+      stepU *= 2;
+      cols = Math.ceil(spanU / stepU);
+    } else if (stepV < MAX_GROUND_STEP) {
+      stepV *= 2;
+      rows = Math.ceil(spanV / stepV);
+    } else {
+      stepU *= 2;
+      cols = Math.ceil(spanU / stepU);
+    }
+  }
+  return { stepU, stepV };
+}
+
+/** Both graph deliveries draw the same ground pages. Their anchors and
+ * clipping are independent of the smaller detail chunks. */
+export function* rootFrames(
+  root: PackedFragment,
+  geometryRevision: number,
+): Generator<GroundFrame> {
+  const { stepU, stepV } = groundTileStep(root.spanU, root.spanV);
+  const endU = root.u + root.spanU;
+  const endV = root.v + root.spanV;
+  for (let v = root.v; v < endV; v += stepV) {
+    for (let u = root.u; u < endU; u += stepU) {
+      const origin = new Float64Array([u, v, 0]);
+      const bounds = {
+        minU: u,
+        minV: v,
+        minZ: 0,
+        maxU: Math.min(endU, u + stepU),
+        maxV: Math.min(endV, v + stepV),
+        maxHeightZ: 0,
+      };
+      yield { origin, bounds, geometryRevision };
+    }
+  }
+}
+
+function groundRects(origin: Point, chunk: Chunk, fragment: PackedFragment) {
   const minU = fragment.u;
   const minV = fragment.v;
   const maxU = minU + fragment.spanU;
   const maxV = minV + fragment.spanV;
-  const originU = chunk.origin[0];
-  const originV = chunk.origin[1];
-  check(originU !== undefined && originV !== undefined, 'Invalid or detached snapshot chunk');
-  const rect = { minU, minV, maxU, maxV };
+  const anchor = chunk.origin;
+  check(anchor[0] !== undefined && anchor[1] !== undefined, 'Invalid or detached snapshot chunk');
+  const endU = boundary(origin.u, chunk.cellU + 1);
+  const endV = boundary(origin.v, chunk.cellV + 1);
   const clip = {
-    minU: Math.max(rect.minU, originU),
-    minV: Math.max(rect.minV, originV),
-    maxU: Math.min(rect.maxU, boundary(origin.u, chunk.cellU + 1)),
-    maxV: Math.min(rect.maxV, boundary(origin.v, chunk.cellV + 1)),
+    minU: Math.max(minU, anchor[0]),
+    minV: Math.max(minV, anchor[1]),
+    maxU: Math.min(maxU, endU),
+    maxV: Math.min(maxV, endV),
   };
-  return { originU, originV, rect, clip };
+  return { rect: { minU, minV, maxU, maxV }, clip, anchor };
 }
 
-export function groundBounds(
-  snapshot: SceneSnapshot,
-  chunk: Chunk,
-  fragment: PackedFragment,
-): Bounds {
-  return { ...groundRects(snapshot.origin, chunk, fragment).clip, minZ: 0, maxHeightZ: 0 };
+export function groundBounds(origin: Point, chunk: Chunk, fragment: PackedFragment): Bounds {
+  return { ...groundRects(origin, chunk, fragment).clip, minZ: 0, maxHeightZ: 0 };
+}
+
+// A grid axis spans at most (2^32 - 1) chunks of 16 units. Both the low
+// 16 bits and the remaining multiple of 2^16 fit exactly in Float32.
+function fieldInset(span: number): number {
+  return Math.fround(span) === span ? 0 : span % 65_536;
+}
+
+/** Split at the anchor so each local endpoint is either zero or one exact
+ * span. Only the outer four edges belong to the perimeter. */
+export function primaryGround(fragment: PackedFragment, width: number): RenderChunk {
+  const { u, v, spanU, spanV } = fragment;
+  const lowU = fieldInset(spanU);
+  const lowV = fieldInset(spanV);
+  const originU = u + lowU;
+  const originV = v + lowV;
+  const rectangles: number[] = [];
+  for (const y of lowV ? [-lowV, 0] : [0]) {
+    for (const x of lowU ? [-lowU, 0] : [0]) {
+      rectangles.push(x, y, x < 0 ? lowU : spanU - lowU, y < 0 ? lowV : spanV - lowV);
+    }
+  }
+  const rect = { minU: u, minV: v, maxU: u + spanU, maxV: v + spanV };
+  const perimeter: number[] = [];
+  appendPerimeter(perimeter, new Float64Array([originU, originV]), rect, rect);
+  return {
+    originU,
+    originV,
+    geometryRevision: 0,
+    ground: [{ rectangles: new Float32Array(rectangles), color: 'field' }],
+    polylines: [
+      { segments: new Float64Array(perimeter), color: 'outline', width, widthUnit: 'css' },
+    ],
+  };
 }
 
 export function appendFragmentPerimeter(
@@ -227,14 +308,13 @@ export function appendFragmentPerimeter(
   chunk: Chunk,
   fragment: PackedFragment,
 ): void {
-  const { originU, originV, rect, clip } = groundRects(origin, chunk, fragment);
-  appendPerimeter(out, originU, originV, rect, clip);
+  const { rect, clip, anchor } = groundRects(origin, chunk, fragment);
+  appendPerimeter(out, anchor, rect, clip);
 }
 
 function appendPerimeter(
   out: number[],
-  originU: number,
-  originV: number,
+  origin: Float64Array,
   rect: GroundRect,
   clip: GroundRect,
 ): void {
@@ -260,8 +340,8 @@ function appendPerimeter(
       const end = corners[(i + 1) % 4]!;
       appendSection(
         out,
-        originU,
-        originV,
+        origin[0]!,
+        origin[1]!,
         start,
         end,
         direction(corners[(i + 3) % 4]!, start),
@@ -275,10 +355,28 @@ function appendPerimeter(
   }
 }
 
+function guideCount(origin: number, min: number, max: number): number {
+  let first = Math.max(1, Math.ceil(min - origin));
+  let end = Math.ceil(max - origin);
+  // Match the half-open clip test after rounding back to world coordinates.
+  if (origin + first < min) {
+    first++;
+  }
+  if (origin + (end - 1) >= max) {
+    end--;
+  }
+  return Math.max(0, end - first);
+}
+
+export function countGuides({ root, chunk: { bounds } }: GroundFrameSource): number {
+  return (
+    guideCount(root.u, bounds.minU, bounds.maxU) + guideCount(root.v, bounds.minV, bounds.maxV)
+  );
+}
+
 function appendGuides(
   out: number[],
-  originU: number,
-  originV: number,
+  origin: Float64Array,
   rect: GroundRect,
   clip: GroundRect,
 ): void {
@@ -296,8 +394,8 @@ function appendGuides(
     if (u > previous && u >= clip.minU && u < clip.maxU) {
       appendSection(
         out,
-        originU,
-        originV,
+        origin[0]!,
+        origin[1]!,
         { u, v: rect.minV },
         { u, v: rect.maxV },
         noDirection,
@@ -315,8 +413,8 @@ function appendGuides(
     if (v > previous && v >= clip.minV && v < clip.maxV) {
       appendSection(
         out,
-        originU,
-        originV,
+        origin[0]!,
+        origin[1]!,
         { u: rect.minU, v },
         { u: rect.maxU, v },
         noDirection,
@@ -340,26 +438,35 @@ function sameRows(a: Float32Array | Float64Array, b: ArrayLike<number>): boolean
 }
 
 /** Region fields remain visible while their descendants switch with the detail pages. */
-export function groundRanges(
+export function* groundRanges(
   chunk: Chunk,
-  model: SummaryModel | undefined,
-): Array<{ region: number; rows: number[] | undefined }> {
+  model: SummaryTree | undefined,
+): Generator<{ region: number; rows: number[] | undefined }> {
   if (!model) {
-    return [{ region: -1, rows: undefined }];
+    yield { region: -1, rows: undefined };
+    return;
   }
   const ids = chunk.ground.fragmentIndex;
-  return Array.from({ length: typedArrayLength(ids) }, (_, row) => {
-    const fi = ids[row];
-    check(fi !== undefined, 'Invalid or detached snapshot chunk');
-    return {
-      region: model.regionByFragment[fi]!,
-      rows: [row],
-    };
-  });
+  for (let row = 0, n = typedArrayLength(ids); row < n; row++) {
+    const fragment = ids[row]!;
+    yield { region: model.regionByFragment[fragment]!, rows: [row] };
+  }
+}
+
+export type GroundFrameSource = { root: PackedFragment; chunk: GroundFrame };
+
+export type GroundSource =
+  | { snapshot: SceneSnapshot; chunk: Chunk; rows?: readonly number[] | undefined }
+  | GroundFrameSource;
+
+export interface GroundBuilder {
+  (source: GroundSource, includeGuides?: boolean): RenderChunk;
+  guides(source: GroundFrameSource): RenderChunk | null;
+  readonly hasHairline: boolean;
 }
 
 /** Shared Pass 1 geometry for both projections and all object detail levels. */
-export function createGroundBuilder(world: CompiledWorldPack) {
+export function createGroundBuilder(world: CompiledWorldPack): GroundBuilder {
   // Compare just the last batch of the same kind and length. A different shape
   // replaces the candidate; the descriptors already registered stay immutable.
   const fields = new Map<number, GroundBatch>();
@@ -367,73 +474,79 @@ export function createGroundBuilder(world: CompiledWorldPack) {
   const style = world.fieldStyle({ mode: 'isometric', cellPitchCss: largestPitch });
   const hairline =
     style.hairline ?? world.fieldStyle({ mode: 'plan', cellPitchCss: largestPitch }).hairline;
-  return (snapshot: SceneSnapshot, chunk: Chunk, rows?: readonly number[]): RenderChunk => {
-    const { ground } = chunk;
-    const count = rows?.length ?? typedArrayLength(ground.fragmentIndex);
+  const appendStroke = (
+    polylines: PolylineBatch[],
+    rows: number[],
+    color: 'hairline' | 'outline' | 'contact',
+    width: number,
+  ): void => {
+    if (rows.length) {
+      const key = color + ':' + rows.length;
+      let batch = strokes.get(key);
+      if (!batch || batch.width !== width || !sameRows(batch.segments, rows)) {
+        batch = { segments: new Float64Array(rows), color, width, widthUnit: 'css' };
+        strokes.set(key, batch);
+      }
+      polylines.push(batch);
+    }
+  };
+  const prepareGround = (source: GroundSource, includeGuides = true): RenderChunk => {
+    const { chunk } = source;
+    const originU = chunk.origin[0]!;
+    const originV = chunk.origin[1]!;
+    const count =
+      'root' in source
+        ? 1
+        : (source.rows?.length ?? typedArrayLength(source.chunk.ground.fragmentIndex));
     const rectangles = new Float32Array(count * 4);
     const perimeter: number[] = [];
     const guides: number[] = [];
     for (let j = 0; j < count; j++) {
-      const row = rows?.[j] ?? j;
-      const fragmentIndex = ground.fragmentIndex[row];
-      const minU = ground.minU[row];
-      const minV = ground.minV[row];
-      const maxU = ground.maxU[row];
-      const maxV = ground.maxV[row];
-      check(
-        fragmentIndex !== undefined &&
-          minU !== undefined &&
-          minV !== undefined &&
-          maxU !== undefined &&
-          maxV !== undefined,
-        'Invalid or detached snapshot chunk',
-      );
-      const fragment = snapshot.fragments[fragmentIndex]!;
-      const {
-        originU: rowOriginU,
-        originV: rowOriginV,
-        rect,
-        clip,
-      } = groundRects(snapshot.origin, chunk, fragment);
       const i = j * 4;
-      rectangles[i] = minU;
-      rectangles[i + 1] = minV;
-      rectangles[i + 2] = maxU - minU;
-      rectangles[i + 3] = maxV - minV;
-      appendPerimeter(perimeter, rowOriginU, rowOriginV, rect, clip);
-      if (hairline) {
-        appendGuides(guides, rowOriginU, rowOriginV, rect, clip);
+      let geometry;
+      if ('root' in source) {
+        const { u, v, spanU, spanV } = source.root;
+        geometry = {
+          rect: { minU: u, minV: v, maxU: u + spanU, maxV: v + spanV },
+          clip: chunk.bounds,
+        };
+        rectangles[2] = geometry.clip.maxU - originU;
+        rectangles[3] = geometry.clip.maxV - originV;
+      } else {
+        const row = source.rows?.[j] ?? j;
+        const { ground } = source.chunk;
+        const fragment = source.snapshot.fragments[ground.fragmentIndex[row]!]!;
+        geometry = groundRects(source.snapshot.origin, source.chunk, fragment);
+        rectangles[i] = ground.minU[row]!;
+        rectangles[i + 1] = ground.minV[row]!;
+        rectangles[i + 2] = ground.maxU[row]! - ground.minU[row]!;
+        rectangles[i + 3] = ground.maxV[row]! - ground.minV[row]!;
+      }
+      const { rect, clip } = geometry;
+      appendPerimeter(perimeter, chunk.origin, rect, clip);
+      if (includeGuides && hairline) {
+        appendGuides(guides, chunk.origin, rect, clip);
       }
     }
-    const originU = chunk.origin[0];
-    const originV = chunk.origin[1];
-    check(originU !== undefined && originV !== undefined, 'Invalid or detached snapshot chunk');
     const corridors: number[] = [];
     const edges: number[] = [];
-    appendPaths(corridors, originU, originV, chunk.corridors, snapshot.corridorSpans);
-    appendPaths(edges, originU, originV, chunk.edges, snapshot.edgeSpans);
-    const polylines: PolylineBatch[] = [];
-    const append = (
-      rows: number[],
-      color: 'hairline' | 'outline' | 'contact',
-      width: number,
-    ): void => {
-      if (rows.length) {
-        const key = color + ':' + rows.length;
-        let batch = strokes.get(key);
-        if (!batch || batch.width !== width || !sameRows(batch.segments, rows)) {
-          batch = { segments: new Float64Array(rows), color, width, widthUnit: 'css' };
-          strokes.set(key, batch);
-        }
-        polylines.push(batch);
-      }
-    };
-    if (hairline) {
-      append(guides, 'hairline', hairline.widthCss);
+    if ('snapshot' in source) {
+      appendPaths(
+        corridors,
+        originU,
+        originV,
+        source.chunk.corridors,
+        source.snapshot.corridorSpans,
+      );
+      appendPaths(edges, originU, originV, source.chunk.edges, source.snapshot.edgeSpans);
     }
-    append(perimeter, 'outline', style.outline.widthCss);
-    append(corridors, 'outline', style.outline.widthCss);
-    append(edges, 'contact', style.contact.widthCss);
+    const polylines: PolylineBatch[] = [];
+    if (includeGuides && hairline) {
+      appendStroke(polylines, guides, 'hairline', hairline.widthCss);
+    }
+    appendStroke(polylines, perimeter, 'outline', style.outline.widthCss);
+    appendStroke(polylines, corridors, 'outline', style.outline.widthCss);
+    appendStroke(polylines, edges, 'contact', style.contact.widthCss);
     let field = fields.get(rectangles.length);
     if (rectangles.length && (!field || !sameRows(field.rectangles, rectangles))) {
       field = { rectangles, color: 'field' };
@@ -447,6 +560,88 @@ export function createGroundBuilder(world: CompiledWorldPack) {
       polylines,
     };
   };
+  /** Build only the hairline guide chunk for a ground tile (used lazily when zoomed in). */
+  prepareGround.guides = (source: GroundFrameSource): RenderChunk | null => {
+    if (!hairline) {
+      return null;
+    }
+    const { root, chunk } = source;
+    const guides: number[] = [];
+    appendGuides(
+      guides,
+      chunk.origin,
+      { minU: root.u, minV: root.v, maxU: root.u + root.spanU, maxV: root.v + root.spanV },
+      chunk.bounds,
+    );
+    if (!guides.length) {
+      return null;
+    }
+    const polylines: PolylineBatch[] = [];
+    appendStroke(polylines, guides, 'hairline', hairline.widthCss);
+    return {
+      originU: chunk.origin[0]!,
+      originV: chunk.origin[1]!,
+      geometryRevision: chunk.geometryRevision,
+      polylines,
+    };
+  };
+  prepareGround.hasHairline = !!hairline;
+  return prepareGround;
+}
+
+const RING_SEGMENTS = 16;
+
+/** Match the closed polyline's removal of coincident vertices at tiny radii. */
+function countRing(u: number, v: number, radius: number): number {
+  const firstU = u + radius;
+  let lastU = firstU;
+  let lastV = v;
+  let vertices = 1;
+  for (let i = 1; i < RING_SEGMENTS; i++) {
+    const angle = (i * Math.PI) / (RING_SEGMENTS / 2);
+    const x = u + Math.cos(angle) * radius;
+    const y = v + Math.sin(angle) * radius;
+    if (Math.fround(x - lastU) !== 0 || Math.fround(y - lastV) !== 0) {
+      vertices++;
+      lastU = x;
+      lastV = y;
+    }
+  }
+  if (Math.fround(lastU - firstU) === 0 && Math.fround(lastV - v) === 0) {
+    vertices--;
+  }
+  return vertices < 2 ? 0 : vertices;
+}
+
+export function countDecorations(
+  snapshot: SceneSnapshot,
+  chunk: Chunk,
+  first: number,
+  end: number,
+  ordinals: Uint32Array,
+  radius: number,
+): number {
+  let segments = (end - first) * 4;
+  const nodeCount = typedArrayLength(chunk.nodes.entityIndex);
+  for (let i = first; i < end; i++) {
+    const ordinal = ordinals[i]!;
+    const kind = ordinal < nodeCount ? 'nodes' : 'landmarks';
+    const row = ordinal < nodeCount ? ordinal : ordinal - nodeCount;
+    const columns = chunk[kind];
+    const { ports } = snapshot[kind][columns.entityIndex[row]!]!;
+    const u = columns.u[row]!;
+    const v = columns.v[row]!;
+    // At least one axis advances by over a quarter radius on every ring edge.
+    const extent = Math.max(u + columns.spanU[row]!, v + columns.spanV[row]!);
+    if (radius > Math.max(8 * Number.EPSILON * extent, 2 ** -147)) {
+      segments += RING_SEGMENTS * ports.length;
+    } else {
+      for (const port of ports) {
+        segments += countRing(u + port.u, v + port.v, radius);
+      }
+    }
+  }
+  return segments;
 }
 
 /** A page's local geometry is independent of the chunk origin, entity IDs and attributes. */
@@ -454,8 +649,7 @@ function decorationKey(objects: readonly ObjectDecorPlacement[]): string {
   const values: number[] = [];
   for (const { u, v, z, footprint, ports } of objects) {
     values.push(u, v, z, footprint[0], footprint[1], ports.length);
-    for (let i = 0; i < ports.length; i++) {
-      const port = ports[i]!;
+    for (const port of ports) {
       values.push(port.u, port.v, port.z);
     }
   }
@@ -475,8 +669,9 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
     chunk: Chunk,
     first: number,
     end: number,
-    portTops: Float64Array,
+    portTops: Float64Array | undefined,
     ordinals?: Uint32Array,
+    portOffset = 0,
   ): RenderOverlay {
     const objects: ObjectDecorPlacement[] = [];
     let portCount = 0;
@@ -501,21 +696,28 @@ export function createDecorationBuilder(world: CompiledWorldPack) {
           spanV !== undefined,
         'Invalid or detached snapshot chunk',
       );
-      const { ports } = snapshot[kind][entityIndex]!;
-      let top = z;
-      for (let j = 0; j < ports.length; j++) {
-        top = Math.max(top, z + ports[j]!.z);
+      const { ports: all } = snapshot[kind][entityIndex]!;
+      // Only a single-row page can continue. Bound the cache key and
+      // height scan as well as the geometry and validation work.
+      const ports =
+        all.length > PORTS_PER_PAGE ? all.slice(portOffset, portOffset + PORTS_PER_PAGE) : all;
+      if (portTops) {
+        let top = portOffset ? portTops[ordinal]! : z;
+        for (let p = 0; p < ports.length; p++) {
+          top = Math.max(top, z + ports[p]!.z);
+        }
+        portTops[ordinal] = top;
       }
-      portTops[ordinal] = top;
       objects.push({ u, v, z, footprint: [spanU, spanV], ports });
       portCount += ports.length;
     }
-    const key = decorationKey(objects);
+    // Identical rings can recur on the same row. Only its first page owns the footprint.
+    const key = (portOffset ? 'rings:' : '') + decorationKey(objects);
     const existing = pages.get(key);
     if (existing) {
       return existing;
     }
-    const out = allocateObjectDecor(objects.length, portCount);
+    const out = allocateObjectDecor(portOffset ? 0 : objects.length, portCount);
     for (const object of objects) {
       appendObjectDecor(out, object, 'isometric', field.contact.radiusWorld, true);
     }

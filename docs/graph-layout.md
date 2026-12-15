@@ -26,6 +26,12 @@ make exec package=strategl command='node examples/nested-graph.mjs'
 
 Open [Workbench](workbench.md) at `/?scene=nested-graph&mode=plan` to inspect the same input. The example prints the original owner `root`, primary fragment `p:root`, physical block `b:root` and one free cell. The block is 5×6. Relative to its corner, the marker starts at (1, 1), the direct node at (1, 4) and the free cell at (3, 4).
 
+## Physical connections
+
+`GraphLayout.portalLinks` connects each child primary and each separate block of direct objects to its physical parent. The root has no outgoing link. `childId` and `parentId` identify physical rectangles. Use `fragmentId` for a primary and `id` for a leaf block. Logical entity IDs occupy a separate namespace.
+
+The points are Float64 offsets from the parent's top left. For a child at `(x, y)`, the link starts at `(x + 0.5, y)`, crosses the free lane above its shelf at `y - 0.5`, then follows the left inset at `x = 0.5` to `(0.5, 0)`. Coincident unary rectangles share one point. Each connection is stored once regardless of edge count. [Precomputed maps](precomputed-maps.md) preserve these links across technical group boundaries.
+
 ## Input and ownership
 
 `LayoutGraph` requires four dense arrays. All IDs are nonempty strings. Containers, nodes and landmarks share an ID namespace. Edge IDs are unique among edges and port IDs within their owner.
@@ -54,7 +60,7 @@ if (result.status === 'routed') {
 }
 ```
 
-Both results borrow the original layout edge, including its direction, named ports, weight and metadata. The factory captures validated endpoints once during preparation so later `route()` calls never re-read external getters. The points are absolute ground coordinates in source-to-target order, even for an undirected edge. Each call produces an independent answer. An unknown ID throws. The factory checks physical ownership, addresses, integer footprints, spacing and occupied slots. It rejects layouts with supplied paths. Use [explicit scene paths](spatial-snapshots.md#placed-input) for custom geometry. Both `strategl/layout` and `strategl` export the `EdgeRouter` and `EdgeRouteResult` types.
+Both results borrow the original layout edge, including its direction, named ports, weight and metadata. The factory captures validated endpoints once during preparation so later `route()` calls never re-read external getters. The points are absolute ground coordinates in source-to-target order, even for an undirected edge. Each call produces an independent answer. An unknown ID throws. The factory checks physical ownership, addresses, integer footprints, spacing and occupied slots. Both `createEdgeRouter(layout)` and `packScene(layout)` check each portal link against the physical rectangles. The snapshot keeps enough geometry to derive these links again, so it needs no separate point arrays for them. It rejects layouts with supplied paths. Use [explicit scene paths](spatial-snapshots.md#placed-input) for custom geometry. Both `strategl/layout` and `strategl` export the `EdgeRouter` and `EdgeRouteResult` types.
 
 The first step leaves the source along its port's outward normal. The last step approaches the target from outside. A corner uses its named side. A raised port uses its plan position. An unnamed end uses the midpoint of the minimum-v side. Each object reaches the clear lane above its shelf. The router can go straight across this lane or use a clear column between rows. For separate regions it follows parent links to the lowest common physical ancestor. Each transit boundary has one portal half a unit from the left on its minimum-v edge. Coincident wrappers share the crossing. An addressed container uses its own exit through all coincident boundaries.
 
@@ -78,9 +84,9 @@ All corners and spans use absolute world units with equal scale on both axes. Co
 
 Explicit gap and padding apply at every branch. Wrappers add no spacing and consume no branching level. At each branch the layout sorts rectangles by descending height then width, retaining input order for ties with the direct block last among equals. It tries five [shelf widths](adr/003-recursive-packing.md) and scores actual area with a penalty for a long side.
 
-Multi-cell objects keep their size and orientation on shelves above the unit grid. A one-unit lane surrounds each leaf's contents, separates the two fields and separates adjacent objects. These lanes remain open space. A leaf with `n` unit objects requests `n + max(minFreeSlots, ceil(n * reserveRatio))` slots. Rounding up to complete rows can leave extra slots. Set both reserve options to zero to disable the requested reserve. Zero capacity yields `grid: null`. The minimum size of an empty leaf is 3×3. For example, `minFreeSlots: 2` expands it to 5×3.
+Multi-cell objects keep their size and orientation on shelves above the unit grid. Their shelves use at least the width already reserved by unit rows. A one-unit lane surrounds each leaf's contents, separates the two fields and separates adjacent objects. These lanes remain open space. A leaf with `n` unit objects requests `n + max(minFreeSlots, ceil(n * reserveRatio))` slots. Rounding up to complete rows can leave extra slots. Set both reserve options to zero to disable the requested reserve. Zero capacity yields `grid: null`. The minimum size of an empty leaf is 3×3. For example, `minFreeSlots: 2` expands it to 5×3.
 
-For a non-null `grid`, slots start at its world corner and advance in steps of two, reversing direction every row. Slots from `grid.occupied` to `grid.columns * grid.rows - 1` are free. To locate any valid zero-based index `i` use
+For a non-null `grid`, slots start at its world corner and advance in steps of two, reversing direction every row. The slot index describes occupancy. To find an object's slot, read its placement by ID. Slots from `grid.occupied` to `grid.columns * grid.rows - 1` are free. To locate any valid zero-based index `i` use
 
 ```js
 const row = Math.floor(i / grid.columns);
@@ -89,10 +95,17 @@ const u = grid.u + 2 * (row % 2 ? grid.columns - 1 - column : column);
 const v = grid.v + 2 * row;
 ```
 
-## Weighted order and limits
+## Weighted placement and progressive opening
 
-Only links between distinct direct objects of the same leaf influence placement. Each contributes in both directions. Omitted weights contribute 1 and zero weights contribute nothing. A local interval of more than eight objects is ordered by breadth-first traversal and split at the lowest weighted conductance among prefixes leaving at least one third of the objects on each side. Conductance divides the crossing weight by the smaller sum of incident weights on either side. The first minimum wins. An empty cut has exactly zero crossing weight. Nonempty sums use binary64 arithmetic. When all denominators vanish the split is at the midpoint. The two sides repeat this process independently. Smaller intervals keep their current order. The resulting order is preserved within each size class. Changing a weight can move objects, but an individual edge has no guarantee of moving its endpoints closer.
+The synchronous `layoutGraph` call runs both stages of the same calculation used by [the engine](engine.md). Only links between distinct direct objects of the same leaf influence placement. Each contributes in both directions. Parallel weights add in input order using binary64 arithmetic. An omitted weight contributes 1 and zero contributes nothing. Object ranks follow source order, with landmarks after nodes.
 
-The same ordered inputs and settings reproduce the geometry and physical IDs on the same platform. Changes to order, topology, dimensions or weights can move objects. The function leaves its input untouched and can share edge ends with the result. Keep those values immutable while using it.
+1. Begin each leaf at its lowest unused rank. Follow the strongest total link to another unused object, breaking ties by lower rank. Restart at the lowest unused rank when no such link remains. Use this walk to place multi-cell objects and distribute unit objects among 8-unit sub-cells aligned inside each occupied cell of the root [summary grid](spatial-summaries.md) (whether near 8-unit cells or bounded 16 × 16 far cells). Each group belongs to one leaf and one sub-cell inside a single root cell. Its member IDs and set of occupied slots are final. This determines coverage, open lanes and per-cell statistics before most units have individual positions.
+2. Within each group, visit slots row by row from the upper left, reversing direction each row. Assign the greatest internal weighted degree first. For each later slot, choose the remaining member with the greatest sum of link weight divided by Manhattan distance to each already placed neighbor in the group. Lower rank wins ties, including the case with no edges. Because sub-cells are at most 8 × 8 units on a 2-unit slot pitch, every group has at most 16 unit objects and needs no positions from other groups.
 
-Validation fails synchronously on bad references, invalid geometry, non-finite weight sums, unsafe integer extents or an unrepresentable chunk count. Layout measures subtrees iteratively and stores grid dimensions without allocating empty cells. Packing expands every primary into all intersecting chunks, including coincident wrappers. Budget memory for that separate step.
+For a progressive opening the group of the tallest visible shape runs early so that the overview can draw and pick the exact object. Tied heights favor the smaller string ID. The winner gets the same position it would get if its group ran last. A change of appearance can change which object appears in the overview without moving any objects.
+
+The same ordered inputs and settings reproduce the geometry and physical IDs on the same platform. Changes to order, topology, dimensions or weights can move objects. An individual link has no guarantee of becoming shorter. See the [route comparison](opening-study.md#route-results) for costs on flat and nested trees.
+
+`layoutGraph` throws synchronously on bad references, invalid geometry, non-finite weight sums, unsafe integer extents or an unrepresentable chunk count. Progressive opening reports graph data errors asynchronously through the engine's `failed` state or the `onError` callback on the [worker transport](worker.md#running-without-a-mounted-engine). Startup checks such as layout option validation run synchronously.
+
+Layout measures subtrees iteratively and stores grid dimensions without allocating empty cells. Packing expands every primary into all intersecting chunks, including coincident wrappers. Budget memory for that separate step.

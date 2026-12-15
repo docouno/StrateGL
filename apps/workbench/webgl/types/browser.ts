@@ -4,13 +4,26 @@ import {
   createViewportCamera,
   createWebGL2Backend,
   mount,
+  Prisms,
   type AccessibilityHandle,
   type EdgeHighlight,
   type FrameDetail,
+  type GraphInstallation,
+  type GraphOptions,
+  type GraphSnapshot,
+  type GraphSource,
+  type GraphState,
   type InteractionController,
+  type PyramidSceneOptions,
   type ViewportNavigationHandle,
 } from 'strategl';
-import type { SceneSnapshot } from 'strategl/layout';
+import type {
+  LayoutGraph,
+  PyramidRef,
+  PyramidSource,
+  SceneSnapshot,
+  WorldPack,
+} from 'strategl/layout';
 
 const camera = createViewportCamera();
 const nav: ViewportNavigationHandle = attachViewportNavigation(
@@ -92,3 +105,95 @@ engine.setPreviews([
 engine.dispose();
 // @ts-expect-error The runtime mount target must be an HTML element.
 mount({}, { scene });
+
+declare const input: LayoutGraph;
+declare const initialSnapshot: GraphSnapshot;
+// @ts-expect-error GraphSnapshot payload is opaque to callers.
+void initialSnapshot.result;
+const workerFactory = () => new Worker('./layout.js', { type: 'module' });
+const graph: GraphSource = {
+  input,
+  version: initialSnapshot.version,
+  initialSnapshot,
+  signal: new AbortController().signal,
+  workerFactory,
+};
+const host = document.createElement('div');
+const options: GraphOptions = { lod: { maxInstances: 48_000 } };
+const live = mount(host, {
+  graph,
+  ...options,
+  workerFactory,
+  interaction: { selection: [] },
+  onGraphState(state: GraphState) {
+    const installation: GraphInstallation = state.installation;
+    if (state.stage === 'revoked') {
+      // @ts-expect-error A revocation does not disclose the previous graph.
+      void state.version;
+    } else if (state.stage === 'ready') {
+      live.interaction.sync({ installation, selection: [] });
+    }
+  },
+});
+const nextToken: GraphInstallation = live.setGraph(graph, options);
+void nextToken;
+// @ts-expect-error Progressive graphs do not provide a complete routing layout.
+live.setGraph(graph, { ...options, routing: true });
+// @ts-expect-error The same restriction applies at mount.
+mount(host, { ...options, graph, routing: true });
+live.revokeGraph();
+// @ts-expect-error A numeric attempt cannot identify a mounted installation.
+live.interaction.sync({ installation: 1, selection: [] });
+// @ts-expect-error A graph always needs an instance budget.
+live.setGraph(graph);
+// @ts-expect-error A graph always needs an instance budget, including at mount.
+mount(host, { graph });
+// @ts-expect-error Mount accepts exactly one source.
+mount(host, { scene, graph, ...options });
+// @ts-expect-error An empty source cannot produce a frame.
+mount(host, {});
+
+declare const root: PyramidRef;
+const source: PyramidSource = {
+  root,
+  async loadPart(ref, signal) {
+    const abort: AbortSignal = signal;
+    const response = await fetch('/parts/' + ref.partId, { signal: abort });
+    return response.arrayBuffer();
+  },
+};
+const map = { source, limits: { maxBytes: 2_097_152, maxRecords: 32_768 } };
+const lod = { maxInstances: 32_000 };
+const layoutWorldPack: WorldPack = Prisms;
+const pyramidOptions: PyramidSceneOptions = { lod, worldPack: layoutWorldPack };
+const explorer = mount(document.createElement('div'), {
+  scene: map,
+  lod,
+  onPyramidStateChange(status) {
+    const state: 'loading' | 'ready' | 'error' = status.state;
+    const error: Error | null = status.error;
+    void [state, error];
+  },
+});
+explorer.setScene(null);
+explorer.setWorldPack(layoutWorldPack);
+explorer.setScene(map, pyramidOptions);
+// @ts-expect-error Replacing with a pyramid map requires an explicit lod budget.
+explorer.setScene(map);
+const target = explorer.interaction.getTarget('peak');
+if (target?.storage === 'pyramid' && target.kind !== 'container') {
+  const row: number = target.address.row;
+  const addressSource: 'object' | 'peak' = target.address.source;
+  void [row, addressSource, target.fragmentId, target.version.access];
+  // @ts-expect-error A pyramid address does not borrow a chunk from a snapshot.
+  void target.address.chunk;
+  // @ts-expect-error A pyramid address uses source ('object' | 'peak'), not table kind.
+  void target.address.kind;
+}
+// @ts-expect-error Opening a map requires an explicit budget.
+mount(document.createElement('div'), { scene: map });
+// @ts-expect-error An external accent map requires a full snapshot.
+mount(document.createElement('div'), { scene: map, lod, containerAccents: new Map() });
+// @ts-expect-error A source installation cannot supply external container colors.
+explorer.setScene(map, { lod, containerAccents: new Map() });
+explorer.dispose();

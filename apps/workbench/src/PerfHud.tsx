@@ -1,9 +1,12 @@
 import { useId, useState, useSyncExternalStore } from 'react';
+import type { GraphState } from 'strategl';
 import type { Activity, PerfMonitor } from './perf-monitor.js';
 import './hud.css';
 
 const label: Record<Activity, string> = {
   pending: 'STARTING',
+  loading: 'LOADING MAP',
+  unavailable: 'MAP UNAVAILABLE',
   ready: 'STARTING',
   disposed: 'STOPPED',
   lost: 'CONTEXT LOST',
@@ -13,16 +16,36 @@ const label: Record<Activity, string> = {
   measuring: 'MEASURING',
 };
 
-export function PerfHud({ monitor }: { monitor: PerfMonitor }) {
+function graphStatus(graph: GraphState) {
+  if (graph.stage === 'revoked') {
+    return 'Access revoked';
+  }
+  const path = { worker: 'Worker', main: 'Main thread', snapshot: 'Snapshot' }[graph.execution];
+  return `Graph ${graph.stage} · ${path}${graph.reason ? ' · ' + graph.reason : ''}`;
+}
+
+export function PerfHud({ monitor, graph }: { monitor: PerfMonitor; graph: GraphState | null }) {
   const reading = useSyncExternalStore(monitor.subscribe, monitor.snapshot);
   const [expanded, setExpanded] = useState(false);
   const panel = useId();
   const statusId = useId();
   const { activity, maxInstances, frame, fps, p95 } = reading;
   const blend = frame?.detailTransition;
-  const status = activity === 'drawing' && fps !== null ? `${fps.toFixed(1)} FPS` : label[activity];
+  const unavailable =
+    graph?.stage === 'revoked' || graph?.stage === 'failed' || graph?.stage === 'cancelled';
+  const status =
+    activity === 'drawing' && fps !== null
+      ? `${fps.toFixed(1)} FPS`
+      : activity === 'ready' && unavailable
+        ? 'NO GRAPH'
+        : label[activity];
   return (
     <div className="perf-hud" data-activity={activity}>
+      {graph && (
+        <div className="perf-hud-graph" role="status">
+          {graphStatus(graph)}
+        </div>
+      )}
       {frame && maxInstances !== null && frame.requiredInstances !== null && (
         <div className="perf-hud-budget" role="status">
           Overview needs {frame.requiredInstances.toLocaleString('en-US')} instances. Limit is{' '}

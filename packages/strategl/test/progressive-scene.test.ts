@@ -1,0 +1,1687 @@
+import { expect, it, vi } from 'vitest';
+import { pickScene } from '../src/interaction/pick.js';
+import {
+  buildHighlights,
+  buildOverviewTargets,
+  buildTargetIndex,
+  type TargetIndex,
+} from '../src/interaction/target-index.js';
+import { COARSE, FULL } from '../src/layout/detail.js';
+import { encodeEdges } from '../src/layout/edges.js';
+import { readGraph } from '../src/layout/graph.js';
+import type { LayoutGraph, LayoutOptions } from '../src/layout/model.js';
+import { drain } from '../src/layout/steps.js';
+import type { GraphDelivery } from '../src/progressive/produce.js';
+import type { GraphState } from '../src/progressive/source.js';
+import { buildTargetDataFromSnapshot } from '../src/progressive/validate-delivery.js';
+import type { RenderChunk, RenderFrame, RenderOverlay } from '../src/render/backend.js';
+import { SEGMENT_STRIDE, type ChunkData } from '../src/render/descriptors.js';
+import * as webgl from '../src/render/webgl2.js';
+import { worldPalette } from '../src/runtime/appearance.js';
+import { mount, type EngineInteraction, type PyramidScene } from '../src/runtime/engine.js';
+import * as hosts from '../src/runtime/graph-host.js';
+import { prepareGraphScene } from '../src/runtime/graph-scene.js';
+import * as ground from '../src/runtime/ground.js';
+import { createHighlights } from '../src/runtime/highlights.js';
+import * as lines from '../src/runtime/lines.js';
+import { createLodFrame } from '../src/runtime/lod-pages.js';
+import { prepareScene, type SceneBinding } from '../src/runtime/scene.js';
+import { summaryTemplates } from '../src/runtime/summary-blocks.js';
+import * as surface from '../src/runtime/surface-size.js';
+import * as transport from '../src/transport.js';
+import { createViewportCamera, type ViewportCamera } from '../src/viewport/camera.js';
+import * as assemblies from '../src/world/compile.js';
+import { Prisms } from '../src/world/prisms.js';
+import { produceGraph } from './produce-graph.js';
+import { summaryGraph } from './summary-fixture.js';
+
+vi.mock('../src/render/webgl-renderer.js', () => ({
+  WebGLRenderer: class {
+    readonly resources = { check() {} };
+    poll() {
+      return true;
+    }
+    finish() {}
+    setAtlas() {}
+    dispose() {}
+  },
+}));
+vi.mock('../src/runtime/surface-size.js', () => ({ observeRuntimeSurface: () => ({}) }));
+vi.mock('../src/runtime/input.js', () => ({
+  attachRuntimeInput: () => ({
+    reset() {},
+    prepareHover() {},
+    recordHover() {},
+    commit() {},
+    flush() {},
+    dispose() {},
+  }),
+}));
+vi.mock('../src/interaction/accessibility.js', () => ({
+  attachRuntimeAccessibility: () => ({ dispose() {} }),
+}));
+
+const world = assemblies.compileWorldPack(Prisms);
+const lod = { maxInstances: 10_000 };
+
+it('stays disposed when a renderer query disposes the backend', () => {
+  vi.useFakeTimers();
+  try {
+    const states: string[] = [];
+    const gl = {
+      NO_ERROR: 0,
+      getError: () => 0,
+      isContextLost: () => false,
+      getExtension(name: string) {
+        if (name === 'WEBGL_debug_renderer_info') {
+          backend.dispose();
+        }
+        return null;
+      },
+    };
+    const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
+    const backend = webgl.createWebGL2Backend(canvas as unknown as HTMLCanvasElement, {
+      onStateChange: (state) => states.push(state),
+    });
+    vi.runAllTimers();
+    expect(states).toEqual(['disposed']);
+    expect(backend.state).toBe('disposed');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('does not restart shader polling after disposal during a context restore', () => {
+  vi.useFakeTimers();
+  try {
+    let lost = true;
+    const gl = {
+      NO_ERROR: 0,
+      getError: () => 0,
+      isContextLost: () => lost,
+      getExtension(name: string) {
+        if (name === 'KHR_parallel_shader_compile') {
+          backend.dispose();
+        }
+        return null;
+      },
+    };
+    const canvas = Object.assign(new EventTarget(), { getContext: () => gl });
+    const backend = webgl.createWebGL2Backend(canvas as unknown as HTMLCanvasElement);
+    lost = false;
+    canvas.dispatchEvent(new Event('webglcontextrestored'));
+    expect(backend.state).toBe('disposed');
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+// Hold the context lost so lifecycle tests never need a drawing surface.
+function container(): HTMLElement {
+  class Element extends EventTarget {
+    readonly style = {};
+    readonly ownerDocument: object = doc;
+    append() {}
+    remove() {}
+    setAttribute() {}
+    getContext() {
+      return { isContextLost: () => true };
+    }
+  }
+  const doc = {
+    defaultView: {
+      HTMLElement: Element,
+      AbortController,
+      performance,
+      matchMedia: () => new EventTarget(),
+    },
+    createElement: () => new Element(),
+  };
+  return new Element() as unknown as HTMLElement;
+}
+
+const version = { source: 's', view: 'v', data: 'd', access: 'a', layout: 'l' };
+
+function pendingPyramid(onAbort: () => void): PyramidScene {
+  return {
+    limits: { maxBytes: 2_097_152, maxRecords: 32_768 },
+    source: {
+      root: { version, partId: 0, byteLength: 16_384, recordCount: 512 },
+      loadPart(_ref, signal) {
+        signal.addEventListener('abort', onAbort);
+        return new Promise<ArrayBuffer>(() => {});
+      },
+    },
+  };
+}
+
+it('rejects a null initial scene but permits clearing a mounted scene', () => {
+  const host = container();
+  expect(() => mount(host, { scene: null as never })).toThrow(
+    'Expected exactly one scene or graph',
+  );
+  const engine = mount(host, { scene: pendingPyramid(() => {}), lod });
+  try {
+    engine.setScene(null);
+    expect(engine.interaction.installation).toBeNull();
+    expect(() => engine.interaction.subscribe(() => {})).toThrow('No current interaction');
+    expect(engine.getStats().pyramid).toBeNull();
+  } finally {
+    engine.dispose();
+  }
+});
+
+it('keeps the interaction captured during pyramid abort detached from the new graph', () => {
+  let stale!: EngineInteraction;
+  const engine = mount(container(), {
+    scene: pendingPyramid(() => {
+      stale = engine.interaction;
+    }),
+    lod,
+  });
+  try {
+    const installation = engine.setGraph({ input: summaryGraph(), version }, { lod });
+    expect(engine.interaction.installation).toBe(installation);
+    expect(() => stale.sync({ installation })).toThrow('No current interaction');
+    expect(() => stale.subscribe(() => {})).toThrow('No current interaction');
+  } finally {
+    engine.dispose();
+  }
+});
+
+it('revokes an incoming graph synchronously from the outgoing pyramid abort', async () => {
+  const events: GraphState[] = [];
+  const updates: EngineInteraction['installation'][] = [];
+  let revokedInteraction: EngineInteraction | undefined;
+  const workerFactory = vi.fn(() => {
+    throw new Error('Unexpected worker start');
+  });
+  const engine = mount(container(), {
+    scene: pendingPyramid(() => engine.revokeGraph()),
+    lod,
+    workerFactory,
+    onGraphState(event) {
+      events.push(event);
+      if (event.stage === 'revoked') {
+        expect(engine.interaction.installation).toBeNull();
+        engine.interaction.subscribe(() => updates.push(engine.interaction.installation));
+        revokedInteraction = engine.interaction;
+      }
+    },
+  });
+  try {
+    expect(engine.getStats().pyramid?.state).toBe('loading');
+    const installation = engine.setGraph({ input: summaryGraph(), version }, { lod });
+    expect(engine.interaction.installation).toBeNull();
+    expect(engine.interaction).toBe(revokedInteraction);
+    expect(engine.interaction.subscribe(() => {})).toBeTypeOf('function');
+    expect(events).toEqual([{ stage: 'revoked', installation }]);
+    await Promise.resolve();
+    expect(workerFactory).not.toHaveBeenCalled();
+    engine.revokeGraph();
+    expect(events).toHaveLength(1);
+    expect(engine.interaction.installation).toBeNull();
+    expect(() => engine.panBy(1, 1)).toThrow('Engine has no active scene');
+    const next = engine.setGraph({ input: summaryGraph(), version }, { lod });
+    expect(engine.interaction).toBe(revokedInteraction);
+    expect(engine.interaction.installation).toBe(next);
+    expect(updates.at(-1)).toBe(next);
+  } finally {
+    engine.dispose();
+  }
+});
+
+it('drops graph callbacks on disposal even before the first graph installation', () => {
+  const create = vi.spyOn(hosts, 'createGraphHost');
+  const onGraphState = vi.fn();
+  const workerFactory = vi.fn(() => {
+    throw new Error('Unexpected worker start');
+  });
+  try {
+    const engine = mount(container(), {
+      scene: pendingPyramid(() => {}),
+      lod,
+      onGraphState,
+      workerFactory,
+    });
+    const [host] = create.mock.calls[0]!;
+    engine.dispose();
+    expect(host.onGraphState).toBeUndefined();
+    expect(host.defaultWorkerFactory).toBeUndefined();
+    expect(onGraphState).not.toHaveBeenCalled();
+    expect(workerFactory).not.toHaveBeenCalled();
+  } finally {
+    create.mockRestore();
+  }
+});
+
+it.each(['revokeGraph', 'dispose'] as const)(
+  'discards the pending announcement when removeEventListener calls %s',
+  async (action) => {
+    const create = vi.spyOn(hosts, 'createGraphHost');
+    const events: GraphState[] = [];
+    const remove = vi.fn(() => {
+      engine[action]();
+      if (action === 'revokeGraph') {
+        // Install before published() returns so the next clear cannot hide a stale announcement.
+        engine.setGraph({ input: summaryGraph(), version }, { lod });
+      }
+    });
+    const engine = mount(container(), {
+      graph: {
+        input: summaryGraph(),
+        version,
+        signal: { aborted: false, addEventListener() {}, removeEventListener: remove },
+      },
+      workerFactory: () => ({
+        addEventListener() {},
+        removeEventListener() {},
+        postMessage() {},
+        terminate() {},
+      }),
+      lod,
+      onGraphState: (event) => events.push(event),
+    });
+    try {
+      const created = create.mock.results[0]!;
+      if (created.type !== 'return') {
+        throw new Error('Missing graph host');
+      }
+      const host = created.value;
+      const owner = host.opening!;
+      await Promise.resolve();
+      expect(remove).not.toHaveBeenCalled();
+      host.markPublished(owner, deliveries().second);
+      expect(remove).toHaveBeenCalledTimes(1);
+      if (action === 'revokeGraph') {
+        expect(host.opening).toBeDefined();
+        expect(host.opening).not.toBe(owner);
+        expect(engine.interaction.installation).toBe(host.opening!.installation);
+      } else {
+        expect(host.opening).toBeUndefined();
+        expect(engine.interaction.installation).toBeNull();
+        expect(engine.getStats().state).toBe('disposed');
+      }
+      const canAnnounce = vi.fn(() => true);
+      host.flushPublished(host.opening ?? owner, canAnnounce);
+      expect(canAnnounce).not.toHaveBeenCalled();
+      expect(events.some((event) => event.stage === 'ready')).toBe(false);
+    } finally {
+      engine.dispose();
+      create.mockRestore();
+    }
+  },
+);
+
+function sceneSteps(
+  delivery: GraphDelivery,
+  namespace: string,
+  backend: Parameters<typeof prepareGraphScene>[5],
+  compiled = world,
+  mode: 'plan' | 'isometric' = 'isometric',
+) {
+  const targets =
+    delivery.phase === 'complete'
+      ? drain(buildTargetDataFromSnapshot(delivery.snapshot, false))
+      : undefined;
+  return prepareGraphScene(
+    delivery,
+    compiled,
+    namespace,
+    undefined,
+    lod,
+    backend,
+    undefined,
+    mode,
+    targets,
+  );
+}
+
+function deliveries(options: LayoutOptions = {}) {
+  const input = {
+    ...summaryGraph(),
+    landmarks: [
+      {
+        id: 'tower',
+        containerId: 'A2',
+        kind: 'marker',
+        footprint: [3, 2] as const,
+        heightEnvelope: 10,
+        ports: [{ id: 'raised', side: 'uMin' as const, u: 0, v: 1, z: 2 }],
+      },
+    ],
+  };
+  const results = produceGraph({ ...input, edges: encodeEdges(input) }, options);
+  const [first, second] = Array.from(results).filter((value) => value !== undefined);
+  if (first?.phase !== 'overview' || second?.phase !== 'complete') {
+    throw new Error('Missing graph delivery');
+  }
+  return { input, first, second };
+}
+
+function renderer() {
+  const pages = new Map<string, RenderChunk>();
+  const costs = new Map<string, number>();
+  const contacts = new Map<string, Float64Array>();
+  return {
+    pages,
+    contacts,
+    state: 'ready' as const,
+    contextLost: false,
+    batchSceneChunks(apply: () => void) {
+      apply();
+    },
+    installSceneChunk(id: string, chunk: ChunkData, overlay?: RenderOverlay) {
+      pages.set(id, chunk.source);
+      let rows = 0;
+      for (const { rectangles } of chunk.source.ground ?? []) {
+        rows += rectangles.length / 4;
+      }
+      for (const { segments } of [
+        ...(chunk.source.polylines ?? []),
+        ...(overlay?.polylines ?? []),
+      ]) {
+        rows += segments.length / SEGMENT_STRIDE;
+      }
+      for (const { geometry } of chunk.source.volumes ?? []) {
+        for (let i = 3; i < geometry.length; i += 6) {
+          rows += Number(geometry[i]! > 0);
+        }
+      }
+      costs.set(id, rows);
+    },
+    setChunk(id: string, chunk: RenderChunk | null) {
+      if (chunk) {
+        pages.set(id, chunk);
+      } else {
+        pages.delete(id);
+        costs.delete(id);
+        contacts.delete(id);
+      }
+    },
+    setOverlay(id: string, overlay: RenderOverlay | null) {
+      if (overlay) {
+        costs.set(id, overlay.polylines[0]!.segments.length / SEGMENT_STRIDE);
+        if (overlay.polylines[0]!.color === 'contact') {
+          contacts.set(id, overlay.polylines[0]!.segments);
+        }
+      }
+    },
+    instanceCount(id: string) {
+      return costs.get(id)!;
+    },
+  };
+}
+
+function graphSurface() {
+  const host = container();
+  const requestFrame = vi.fn<(callback: () => void) => number>().mockReturnValue(1);
+  Object.assign(host.ownerDocument.defaultView!, {
+    requestAnimationFrame: requestFrame,
+    cancelAnimationFrame() {},
+  });
+  const size = { width: 800, height: 600 };
+  vi.spyOn(surface, 'observeRuntimeSurface').mockImplementation((_, _v, _s, resize) => {
+    resize(size.width, size.height);
+    return {
+      readSize: () => size,
+      readInputScale: () => null,
+      sizeIsCurrent: () => true,
+      writeBackingSize: (_, out) => Object.assign(out, size),
+    };
+  });
+  const base = renderer();
+  const batch = vi.fn((apply: () => void) => {
+    const before = base.pages.size;
+    apply();
+    return before - base.pages.size;
+  });
+  const install = vi.spyOn(base, 'installSceneChunk');
+  const count = (ids: readonly string[]) =>
+    ids.reduce((sum, id) => sum + base.instanceCount(id), 0);
+  let rows = 0;
+  const draw = vi.fn(({ chunks }: RenderFrame, blend?: webgl.DetailBlend) => {
+    rows = count(chunks);
+    if (blend) {
+      const highlights = count(blend.highlights);
+      const secondary = count(blend.chunksB);
+      rows += secondary + highlights;
+      blend.submittedB = secondary + (blend.active === 'b' ? highlights : 0);
+    }
+    return true;
+  });
+  vi.spyOn(webgl, 'createOwnedWebGL2Backend').mockReturnValue({
+    ...base,
+    batchSceneChunks: batch,
+    error: null,
+    gpuRenderer: null,
+    chunkUploads: 0,
+    previewChunkUploads: 0,
+    attributeUploadBytes: 0,
+    setTemplate() {},
+    setMaterialAtlas() {},
+    patchInstances() {},
+    resizeDrawingBuffer() {},
+    dispose() {},
+    draw,
+    get submittedInstances() {
+      return rows;
+    },
+  });
+  return { host, requestFrame, batch, install, draw, pages: base.pages };
+}
+
+it.each(['dispose', 'revokeGraph'] as const)(
+  'stops prewarming and uploading when the root peak calls %s',
+  async (action) => {
+    const { host, batch, install } = graphSurface();
+    const { input, second } = deliveries();
+    const targets = drain(buildTargetDataFromSnapshot(second.snapshot, false));
+    const run = vi.spyOn(transport, 'runTransport').mockImplementation(() => {});
+    const engine = mount(host, { graph: { input, version }, lod });
+    try {
+      await Promise.resolve();
+      const reads: string[] = [];
+      const root = second.model.regions[second.model.root]!.peak!;
+      for (const entity of [...second.snapshot.nodes, ...second.snapshot.landmarks]) {
+        const attributes = entity.attributes;
+        Object.defineProperty(entity, 'attributes', {
+          get() {
+            reads.push(entity.id);
+            if (entity.id === root.id) {
+              engine[action]();
+              // Exclude the engine's own synchronous teardown batch.
+              batch.mockClear();
+            }
+            return attributes;
+          },
+        });
+      }
+      run.mock.calls[0]![1].onComplete(second, targets);
+      await vi.waitFor(() => expect(reads).toEqual([root.id]));
+      expect(install).not.toHaveBeenCalled();
+      expect(batch).not.toHaveBeenCalled();
+    } finally {
+      engine.dispose();
+    }
+  },
+);
+
+it.each(['revokeGraph', 'setGraph'] as const)(
+  'abandons the frame when a detail attribute calls %s during upload',
+  async (action) => {
+    const { host, requestFrame, pages } = graphSurface();
+    const create = vi.spyOn(hosts, 'createGraphHost');
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n', containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    };
+    // Plan pricing does not resolve attributes, so the first read is in append().
+    const engine = mount(host, { graph: { input, version }, lod, viewMode: 'plan' });
+    try {
+      const created = create.mock.results[0]!;
+      if (created.type !== 'return') {
+        throw new Error('Missing graph host');
+      }
+      await vi.waitFor(() => expect(created.value.pending?.result).toBeDefined());
+      const node = created.value.pending!.result!.snapshot.nodes[0]!;
+      const attributes = node.attributes;
+      const read = vi.fn(() => {
+        if (action === 'revokeGraph') {
+          engine.revokeGraph();
+        } else {
+          engine.setGraph({ input, version }, { lod });
+        }
+        return attributes;
+      });
+      Object.defineProperty(node, 'attributes', { get: read });
+      expect(pages.size).toBeGreaterThan(0);
+      expect(requestFrame.mock.calls.at(-1)![0]).not.toThrow();
+      expect(read).toHaveBeenCalledOnce();
+      expect(pages.size).toBe(0);
+    } finally {
+      engine.dispose();
+    }
+  },
+);
+
+it.each(['pricing', 'upload', 'highlights'] as const)(
+  'stops reading pending graph attributes on disposal during %s',
+  async (phase) => {
+    const { host, requestFrame } = graphSurface();
+    const create = vi.spyOn(hosts, 'createGraphHost');
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: ['a', 'b'].map((id) => ({ id, containerId: 'root' })),
+      landmarks: [],
+      edges: [],
+    };
+    const engine = mount(host, {
+      graph: { input, version },
+      lod,
+      viewMode: phase === 'pricing' ? 'isometric' : 'plan',
+      interaction: { defaultSelection: phase === 'highlights' ? ['a', 'b'] : [] },
+    });
+    try {
+      const created = create.mock.results[0]!;
+      if (created.type !== 'return') {
+        throw new Error('Missing graph host');
+      }
+      await vi.waitFor(() => expect(created.value.pending?.result).toBeDefined());
+      const pending = created.value.pending!;
+      const append = vi.spyOn(pending.highlights, 'appendLod');
+      const reads: string[] = [];
+      for (const node of pending.result!.snapshot.nodes) {
+        const attributes = node.attributes;
+        Object.defineProperty(node, 'attributes', {
+          get() {
+            // Plan uploads visit both nodes before building their contours.
+            if (phase !== 'highlights' || append.mock.calls.length) {
+              reads.push(node.id);
+              engine.dispose();
+            }
+            return attributes;
+          },
+        });
+      }
+      expect(requestFrame.mock.calls.at(-1)![0]).not.toThrow();
+      expect(reads).toHaveLength(1);
+      expect(engine.getStats().state).toBe('disposed');
+    } finally {
+      engine.dispose();
+    }
+  },
+);
+
+const frameChanges = [
+  'setViewMode',
+  'panBy',
+  'select',
+  'setDebug',
+  'setPreviews',
+  'setTheme',
+  'setMonochrome',
+  'setReducedMotion',
+  'handoff',
+] as const;
+
+it.each(frameChanges)(
+  'publishes the complete graph in the updated view after %s',
+  async (action) => {
+    const { host, requestFrame, pages, draw } = graphSurface();
+    const input = {
+      containers: [{ id: 'root', parentId: null }],
+      nodes: [{ id: 'n', containerId: 'root' }],
+      landmarks: [],
+      edges: [],
+    };
+    const [overview, complete] = Array.from(produceGraph(input, {})).filter((step) => !!step);
+    if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
+      throw new Error('Missing graph delivery');
+    }
+    const run = vi.spyOn(transport, 'runTransport').mockImplementation(() => {});
+    const events: GraphState[] = [];
+    const engine = mount(host, {
+      graph: { input, version },
+      lod,
+      viewMode: action === 'panBy' || action === 'setReducedMotion' ? 'isometric' : 'plan',
+      reducedMotion: action !== 'handoff' && action !== 'setReducedMotion',
+      onGraphState: (event) => events.push(event),
+    });
+    try {
+      await Promise.resolve();
+      const [request, owner] = run.mock.calls[0]!;
+      request.onOverview(overview);
+      await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledOnce());
+      requestFrame.mock.calls[0]![0]();
+      expect(engine.getStats().detail).toBe('summary');
+      owner.onComplete(complete, drain(buildTargetDataFromSnapshot(complete.snapshot, false)));
+      await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledTimes(2));
+      if (action === 'setPreviews') {
+        engine.setPreviews([
+          {
+            key: 'preview',
+            specimenId: world.specimens[0]!.id,
+            mode: 'plan',
+            rectCss: { x: 0, y: 0, width: 80, height: 80 },
+          },
+        ]);
+      }
+      if (action === 'handoff') {
+        engine.setViewMode('isometric');
+      } else {
+        // Full isometric pages resolve attributes while pricing. Plan reads them on upload.
+        const node = complete.snapshot.nodes[0]!;
+        const attributes = node.attributes;
+        const before = engine.project(0, 0, 0, { x: 0, y: 0 });
+        const mutate = vi.fn(() => {
+          if (action === 'setViewMode') {
+            engine.setViewMode('isometric');
+          } else if (action === 'panBy') {
+            engine.panBy(20, 0);
+          } else if (action === 'setDebug') {
+            engine.setDebug({ origin: true });
+          } else if (action === 'setPreviews') {
+            engine.setPreviews([]);
+          } else if (action === 'setTheme') {
+            engine.setTheme('light', false);
+          } else if (action === 'setMonochrome') {
+            engine.setTheme('dark', true);
+          } else if (action === 'setReducedMotion') {
+            engine.setReducedMotion(true);
+          } else {
+            engine.interaction.select('root');
+          }
+          return attributes;
+        });
+        Object.defineProperty(node, 'attributes', {
+          get: vi.fn(() => attributes).mockImplementationOnce(mutate),
+        });
+        expect(requestFrame.mock.calls[1]![0]).not.toThrow();
+        expect(mutate).toHaveBeenCalledOnce();
+        expect(draw).toHaveBeenCalledOnce();
+        expect(events.map((event) => event.stage)).toEqual(['overview']);
+        expect(engine.getStats().frameId).toBe(1);
+        expect(requestFrame).toHaveBeenCalledTimes(3);
+        if (action === 'panBy') {
+          expect(engine.project(0, 0, 0, { x: 0, y: 0 }).x).toBeCloseTo(before.x + 20);
+        }
+      }
+      expect(requestFrame.mock.calls.at(-1)![0]).not.toThrow();
+      expect(events.map((event) => event.stage)).toEqual(['overview', 'ready']);
+      const submitted = draw.mock.calls.at(-1)![0];
+      if (action === 'setPreviews') {
+        expect(submitted.views).toHaveLength(0);
+      } else if (action === 'setTheme') {
+        expect(submitted.palette).toEqual(worldPalette(world, 'plan', 'light', false).palette);
+      } else if (action === 'setMonochrome') {
+        expect(submitted.palette).toEqual(worldPalette(world, 'plan', 'dark', true).palette);
+      }
+      expect(engine.getStats()).toMatchObject({
+        frameId: 2,
+        viewMode: ['setViewMode', 'panBy', 'setReducedMotion', 'handoff'].includes(action)
+          ? 'isometric'
+          : 'plan',
+        detail: 'full',
+        detailTransition: null,
+        idle: true,
+      });
+      if (action === 'select') {
+        expect(engine.interaction.selection).toEqual(['root']);
+        expect([...pages.keys()].some((id) => id.startsWith('highlight:'))).toBe(true);
+      }
+    } finally {
+      engine.dispose();
+    }
+  },
+);
+
+it('discards a blended frame when a getter enables reduced motion mid-transition', async () => {
+  const { host, requestFrame, draw } = graphSurface();
+  let now = 0;
+  Object.assign(host.ownerDocument.defaultView!, { performance: { now: () => now } });
+  const { input, first, second } = deliveries();
+  const run = vi.spyOn(transport, 'runTransport').mockImplementation(() => {});
+  const engine = mount(host, {
+    graph: { input, version },
+    lod,
+    viewMode: 'plan',
+    reducedMotion: false,
+  });
+  try {
+    await Promise.resolve();
+    const [request, owner] = run.mock.calls[0]!;
+    request.onOverview(first);
+    await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledOnce());
+    requestFrame.mock.calls[0]![0]();
+    owner.onComplete(second, drain(buildTargetDataFromSnapshot(second.snapshot, false)));
+    await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledTimes(2));
+    requestFrame.mock.calls[1]![0]();
+    now = 30;
+    requestFrame.mock.calls[2]![0]();
+    const transition = engine.getStats().detailTransition;
+    expect(transition).not.toBeNull();
+
+    engine.interaction.select('tower');
+    const peak = second.snapshot.landmarks[0]!;
+    const attributes = peak.attributes;
+    const reduce = vi.fn(() => {
+      engine.setReducedMotion(true);
+      return attributes;
+    });
+    Object.defineProperty(peak, 'attributes', {
+      get: vi.fn(() => attributes).mockImplementationOnce(reduce),
+    });
+    now = 60;
+    requestFrame.mock.calls[3]![0]();
+    expect(reduce).toHaveBeenCalledOnce();
+    expect(draw).toHaveBeenCalledTimes(3);
+    expect(engine.getStats()).toMatchObject({ frameId: 3, detailTransition: transition });
+    requestFrame.mock.calls[4]![0]();
+    expect(draw).toHaveBeenCalledTimes(4);
+    expect(engine.getStats()).toMatchObject({ frameId: 4, detailTransition: null, idle: true });
+  } finally {
+    engine.dispose();
+  }
+});
+
+it('fits the ground below an extreme port during prewarm and first paint', async () => {
+  const input: LayoutGraph = {
+    containers: [
+      {
+        id: 'root',
+        parentId: null,
+        ports: [{ id: 'p', side: 'uMin', u: 0, v: 0, z: 1_000_000 }],
+      },
+    ],
+    nodes: [{ id: 'n', containerId: 'root' }],
+    edges: [],
+    landmarks: [],
+  };
+  const { host, requestFrame, batch } = graphSurface();
+  const create = vi.spyOn(hosts, 'createGraphHost');
+  const engine = mount(host, { graph: { input, version }, lod, viewMode: 'isometric' });
+  try {
+    await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledOnce());
+    const [options] = create.mock.calls[0]!;
+    const bounds = { minU: 2, minV: 4, minZ: 1, maxU: 10, maxV: 18, maxHeightZ: 1_000_000 };
+    expect(options.getPrewarmView(bounds)?.camera).toMatchObject({ centerU: 6, centerV: 11 });
+    batch.mockClear();
+    requestFrame.mock.calls[0]![0]();
+    expect(engine.getStats().visibleInstances).toBe(1);
+    expect(engine.getStats().submittedInstances).toBeGreaterThan(0);
+    expect(batch.mock.calls).toEqual([
+      [expect.any(Function), true],
+      [expect.any(Function), true],
+    ]);
+  } finally {
+    engine.dispose();
+  }
+});
+
+it('clears a multi-tile container hover in one batch', async () => {
+  const { host, requestFrame, batch } = graphSurface();
+  const input: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'n', containerId: 'root', footprint: [512, 512] }],
+    edges: [],
+    landmarks: [],
+  };
+  const engine = mount(host, {
+    graph: { input, version },
+    lod,
+    interaction: { defaultHover: 'root' },
+  });
+  try {
+    await vi.waitFor(() => expect(requestFrame).toHaveBeenCalledOnce());
+    requestFrame.mock.calls[0]![0]();
+    expect(engine.interaction.hoveredId).toBe('root');
+    batch.mockClear();
+    engine.interaction.setHover(null, 'pointer');
+    expect(batch).toHaveBeenCalledExactlyOnceWith(expect.any(Function), true);
+    expect(batch.mock.results[0]!.value).toBeGreaterThan(1);
+  } finally {
+    engine.dispose();
+  }
+});
+
+function lazyView(delivery: GraphDelivery, camera: ViewportCamera) {
+  const backend = renderer();
+  const binding = drain(sceneSteps(delivery, 'lazy', backend, world, camera.mode));
+  const index =
+    delivery.phase === 'complete'
+      ? buildTargetIndex(delivery.snapshot)
+      : buildOverviewTargets(delivery);
+  const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
+  function draw(budget: number) {
+    const chunks: string[] = [];
+    const paint = worldPalette(world, camera.mode, 'dark', false, camera.cellPitchCss(1));
+    const frame = createLodFrame(
+      { ...binding.lod, budget },
+      index,
+      backend,
+      {
+        camera,
+        widthPx: camera.widthCss,
+        heightPx: camera.heightCss,
+        background: paint.background,
+        palette: paint.palette,
+        chunks,
+      },
+      camera,
+      highlights,
+      { intent: { id: null, revision: 0 }, focusOrigin: null, selected: new Set<string>() },
+    );
+    const view = frame.prepare(0, 0, true);
+    const count = frame.append(view, chunks);
+    expect(count).not.toBeNull();
+    return { chunks, count, selection: frame.selection };
+  }
+  return { backend, draw, lazy: binding.lod.lazy! };
+}
+
+it('requires validated addresses before staging any complete graph pages', () => {
+  const { second } = deliveries();
+  const backend = renderer();
+  expect(() => drain(prepareGraphScene(second, world, 'invalid', undefined, lod, backend))).toThrow(
+    'Missing validated graph targets',
+  );
+  expect(backend.pages.size).toBe(0);
+});
+
+it('stops resolving summary peaks after the first attribute getter releases the scene', () => {
+  const { second } = deliveries();
+  const backend = renderer();
+  const binding = drain(sceneSteps(second, 'summary', backend));
+  const release = vi.fn(() => binding.release(backend as unknown as webgl.OwnedWebGL2Backend));
+  for (const entity of [...second.snapshot.nodes, ...second.snapshot.landmarks]) {
+    const attributes = entity.attributes;
+    Object.defineProperty(entity, 'attributes', {
+      get() {
+        release();
+        return attributes;
+      },
+    });
+  }
+  for (const part of second.model.regions.keys()) {
+    binding.lod.lazy!.ensureSilhouette(part);
+  }
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it('validates host accent keys in slices without copying the map', () => {
+  const { first, second } = deliveries();
+  const accents = new Map<string, string>();
+  const targets = drain(buildTargetDataFromSnapshot(second.snapshot, false));
+  const slots = new Map(targets.slots);
+  for (let i = 0; i < 5000; i++) {
+    const id = 'container-' + i;
+    accents.set(id, '#abcdef');
+    slots.set(id, 0);
+  }
+  accents.set(second.snapshot.nodes[0]!.id, '#abcdef');
+  const iterate = vi.spyOn(accents, Symbol.iterator);
+  const lookup = vi.spyOn(slots, 'get');
+  drain(prepareGraphScene(first, world, 'overview', accents, lod, renderer()));
+  const steps = prepareGraphScene(
+    second,
+    world,
+    'graph',
+    accents,
+    lod,
+    renderer(),
+    undefined,
+    'plan',
+    {
+      ...targets,
+      slots,
+    },
+  );
+  expect(steps.next().done).toBe(false);
+  expect(iterate).not.toHaveBeenCalled();
+  expect(lookup).toHaveBeenCalledTimes(4096);
+  expect(() => steps.next()).toThrow('Invalid container accent');
+  expect(lookup).toHaveBeenCalledTimes(accents.size);
+});
+
+it('defers a 12k-port page in the same leaf until visible and affordable', () => {
+  const input = {
+    containers: [{ id: 'r', parentId: null }],
+    nodes: [
+      { id: 'a', containerId: 'r' },
+      {
+        id: 'b',
+        containerId: 'r',
+        ports: Array.from({ length: 12_000 }, (_, i) => ({
+          id: 'p' + i,
+          side: 'uMin' as const,
+          u: 0,
+          v: i / 12_000,
+          z: 0,
+        })),
+      },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const delivery = Array.from(produceGraph(readGraph(input), {})).find(
+    (d) => d?.phase === 'complete',
+  );
+  if (delivery?.phase !== 'complete') {
+    throw new Error('Missing complete graph');
+  }
+  const { model, snapshot } = delivery;
+  expect(model.regionByRank[0]).toBe(model.regionByRank[1]);
+  const part = model.regionByRank[0]!;
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 64, heightCss: 64 });
+  const { backend, draw, lazy } = lazyView(delivery, camera);
+  const { entityChunks, entityRows } = drain(buildTargetDataFromSnapshot(snapshot, false));
+  function center(rank: number) {
+    const chunk = snapshot.chunks[entityChunks[rank]!]!;
+    const row = entityRows[rank]!;
+    const centerU = chunk.origin[0]! + chunk.nodes.u[row]! + 0.5;
+    const centerV = chunk.origin[1]! + chunk.nodes.v[row]! + 0.5;
+    camera.flyTo({ centerU, centerV, zoom: 256 }, 0);
+  }
+  const price = vi.spyOn(ground, 'countDecorations');
+  const allocate = vi.spyOn(lines, 'allocateObjectDecor');
+  const install = vi.spyOn(backend, 'installSceneChunk');
+  try {
+    center(0);
+    expect(draw(250_000).selection.level[part]).toBe(FULL);
+    expect(price).not.toHaveBeenCalled();
+    expect(allocate.mock.calls.every(([, ports]) => ports === 0)).toBe(true);
+    const heavy = lazy.detailPages(part).find((page) => Array.isArray(page.full!.decor))!;
+    const ids = heavy.full!.decor;
+    expect(typeof ids).not.toBe('string');
+    expect(backend.pages.has(heavy.plan)).toBe(false);
+    expect([...ids].some((id) => backend.pages.has(id))).toBe(false);
+
+    center(1);
+    allocate.mockClear();
+    expect(draw(256).selection.level[part]).toBe(COARSE);
+    expect(price).toHaveBeenCalledTimes(1);
+    expect(allocate).not.toHaveBeenCalled();
+    expect([...ids].some((id) => backend.pages.has(id))).toBe(false);
+
+    install.mockClear();
+    const accepted = draw(250_000);
+    expect(accepted.selection.level[part]).toBe(FULL);
+    expect([...ids].every((id) => accepted.chunks.includes(id))).toBe(true);
+    expect(allocate).toHaveBeenCalledTimes(ids.length);
+    expect(install.mock.calls.filter(([, , overlay]) => overlay)).toHaveLength(ids.length);
+    install.mockClear();
+    allocate.mockClear();
+    expect(draw(250_000).chunks).toEqual(accepted.chunks);
+    expect(install).not.toHaveBeenCalled();
+    expect(allocate).not.toHaveBeenCalled();
+  } finally {
+    install.mockRestore();
+    allocate.mockRestore();
+    price.mockRestore();
+  }
+});
+
+it('skips grid construction and upload until the whole layer fits', () => {
+  const input = {
+    containers: [{ id: 'r', parentId: null }],
+    nodes: [{ id: 'node', containerId: 'r', footprint: [120, 1] as const }],
+    landmarks: [],
+    edges: [],
+  };
+  const first = Array.from(produceGraph(readGraph(input), {})).find((d) => d?.phase === 'overview');
+  if (first?.phase !== 'overview') {
+    throw new Error('Missing graph overview');
+  }
+  const camera = createViewportCamera({
+    mode: 'isometric',
+    widthCss: 1600,
+    heightCss: 1200,
+    centerU: 60,
+    zoom: 24,
+  });
+  expect(camera.cellPitchCss(1)).toBeGreaterThanOrEqual(12);
+  const { draw, lazy, backend } = lazyView(first, camera);
+  const build = vi.spyOn(lazy, 'ensureGrid');
+  const install = vi.spyOn(backend, 'installSceneChunk');
+  const budget = 96;
+  const small = draw(budget);
+  expect(small.selection.cost).toBeGreaterThan(0);
+  expect(build).not.toHaveBeenCalled();
+  expect(install.mock.calls.some(([id]) => id.endsWith(':grid'))).toBe(false);
+  const large = draw(10_000);
+  const grids = large.chunks.filter((id) => id.endsWith(':grid'));
+  expect(grids).toHaveLength(2);
+  for (const id of grids) {
+    expect(lazy.priceGrid(id)).toBe(backend.instanceCount(id));
+    expect(small.selection.cost + lazy.priceGrid(id)).toBeLessThanOrEqual(budget);
+  }
+  expect(large.count).toBeGreaterThan(budget);
+  expect(large.count).toBe(large.chunks.reduce((sum, id) => sum + backend.instanceCount(id), 0));
+});
+
+it.each([
+  { size: 1, plan: 0, isometric: 0 },
+  { size: 2, plan: 1, isometric: 1 },
+  { size: 257, plan: 22, isometric: 22 },
+])('uploads only reachable, occupied summary rows at size $size', (fixture) => {
+  const input = {
+    containers: [{ id: 'r', parentId: null }],
+    nodes: Array.from({ length: fixture.size }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'r',
+      attributes: { metric: i === 1 ? 1 : 0 },
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const templates = summaryTemplates();
+  for (const delivery of produceGraph(readGraph(input), {})) {
+    if (!delivery) {
+      continue;
+    }
+    const backend = renderer();
+    const binding = drain(sceneSteps(delivery, 'graph', backend));
+    const { blocks, overview } = binding.lod.summary;
+    const lazy = binding.lod.lazy!;
+    const used = new Set<string>();
+    for (const [i, { count, cells, peak }] of overview.model.regions.entries()) {
+      for (const mode of ['plan', 'isometric'] as const) {
+        lazy.ensureSummaryBlocks(i, mode);
+        let rows = 0;
+        const covered: string[] = [];
+        const far = cells[0]?.far ?? false;
+        const rects: [number, number, number, number][] = [];
+        for (const tile of blocks[i]!) {
+          const id = tile[mode];
+          used.add(id);
+          rows += backend.instanceCount(id);
+          const { volumes, originU, originV } = backend.pages.get(id)!;
+          expect(volumes!.length).toBeGreaterThan(0);
+          for (const { geometry, template } of volumes!) {
+            const vertices = templates.get(template)?.vertices ?? [0];
+            expect(geometry.length).toBeGreaterThan(0);
+            for (let j = 0; j < geometry.length; j += 6) {
+              expect(geometry[j + 3]).toBeGreaterThan(0);
+              const u = originU + geometry[j]!;
+              const v = originV + geometry[j + 1]!;
+              if (far) {
+                rects.push([u, v, geometry[j + 3]!, geometry[j + 4]!]);
+              } else {
+                // Read the first vertex of each top face in the unit run.
+                for (let k = 0; k < vertices.length; k += mode === 'plan' ? 32 : 192) {
+                  covered.push([u + vertices[k]!, v].join(','));
+                }
+              }
+            }
+          }
+        }
+        if (far) {
+          expect(rects.length).toBeGreaterThan(0);
+          expect(rects.length).toBeLessThan(count);
+          for (const [u, v, w, h] of rects) {
+            expect(
+              u + w <= peak!.u ||
+                u >= peak!.u + peak!.spanU ||
+                v + h <= peak!.v ||
+                v >= peak!.v + peak!.spanV,
+            ).toBe(true);
+          }
+        } else {
+          // Plan retains the base under a peak only if the cell has other members.
+          const omit = mode === 'isometric' || cells.some((cell) => cell.blockCount === 0);
+          expect(covered).toHaveLength(count - Number(omit));
+          expect(new Set(covered).size).toBe(covered.length);
+          expect(covered.includes([peak!.u, peak!.v].join(','))).toBe(!omit);
+        }
+        if (i === overview.model.root) {
+          expect(rows).toBe(fixture[mode]);
+        }
+      }
+    }
+    expect(new Set([...backend.pages.keys()].filter((id) => id.includes(':block:')))).toEqual(used);
+  }
+});
+
+it('reserves full page slots for stage changes only in editable scenes', () => {
+  const pack = structuredClone(Prisms);
+  const variant = pack.assemblies[0]!.variants[0]!;
+  const early = variant.stages[0]!;
+  Object.assign(early, { boxes: early.boxes.slice(0, 1) });
+  Object.assign(variant, {
+    channels: [...variant.channels!, { attribute: 'scale', channel: 'height' }],
+  });
+  const compiled = assemblies.compileWorldPack(pack);
+  const input = {
+    containers: [{ id: 'r', parentId: null }],
+    nodes: [
+      { id: 'short', containerId: 'r', attributes: { metric: 0, scale: 1 } },
+      { id: 'flat', containerId: 'r', attributes: { metric: 1, scale: 0 } },
+      { id: 'tall', containerId: 'r', attributes: { metric: 1, scale: 1 } },
+    ],
+    landmarks: [],
+    edges: [],
+  };
+  const flow = produceGraph(readGraph(input), {}, pack);
+  const delivery = Array.from(flow).find((d) => d?.phase === 'complete');
+  if (delivery?.phase !== 'complete') {
+    throw new Error('Missing complete graph');
+  }
+  const backend = renderer();
+  function slots(binding: SceneBinding) {
+    const pages = binding.lod!.detail.flat();
+    expect(pages).toHaveLength(1);
+    const { geometry } = backend.pages.get(pages[0]!.full!.volume)!.volumes![0]!;
+    return Array.from({ length: geometry.length / 6 }, (_, i) => {
+      if (geometry[i * 6 + 3] === 0) {
+        return 'empty';
+      }
+      return geometry[i * 6 + 5] === 0 ? 'flat' : 'box';
+    });
+  }
+  const graph = drain(sceneSteps(delivery, 'graph', backend, compiled));
+  expect(graph.lod.detail.flat()).toHaveLength(0);
+  graph.lod.lazy!.ensureDetailPage(0, 0, 'isometric', FULL, true, true);
+  const tall = ['box', 'box', 'box'];
+  expect(slots(graph)).toEqual(['box', 'flat', ...tall]);
+
+  const snapshot = structuredClone(delivery.snapshot);
+  const placed = prepareScene(snapshot, compiled, 'placed', { lod });
+  placed.install(backend);
+  const neighbors = ['flat', 'empty', 'empty', ...tall];
+  expect(slots(placed)).toEqual(['box', 'empty', 'empty', ...neighbors]);
+  const writer = { patchInstances() {} };
+  placed.patch(writer, 'short', 'metric', 1);
+  expect(slots(placed)).toEqual([...tall, ...neighbors]);
+  placed.patch(writer, 'flat', 'scale', 1);
+  expect(slots(placed)).toEqual([...tall, ...tall, ...tall]);
+});
+
+it.each(['plan', 'isometric'] as const)(
+  'uploads diagnostics only when the entire visible layer fits in %s',
+  (mode) => {
+    const { first, second } = deliveries();
+    const camera = createViewportCamera({ mode, widthCss: 1600, heightCss: 1200, zoom: 1 });
+    for (const delivery of [first, second]) {
+      const backend = renderer();
+      const binding = drain(sceneSteps(delivery, 'graph', backend));
+      const index =
+        delivery.phase === 'overview'
+          ? buildOverviewTargets(delivery)
+          : buildTargetIndex(delivery.snapshot);
+      const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
+      highlights.sync(buildHighlights(index, [], 'R', 'tower').targets);
+      function draw(budget: number) {
+        const chunks: string[] = [];
+        const frame = createLodFrame(
+          { ...binding.lod, budget },
+          index,
+          backend,
+          { camera, widthPx: 1600, heightPx: 1200, background: [0, 0, 0, 1], chunks },
+          camera,
+          highlights,
+          { intent: { id: null, revision: 0 }, focusOrigin: 'tower', selected: new Set<string>() },
+        );
+        const view = frame.prepare(0, 0, true);
+        expect(view.targets.visible('tower')).toBe(true);
+        return { count: frame.append(view, chunks), chunks };
+      }
+      const base = draw(lod.maxInstances);
+      expect(base.chunks.some((id) => id.endsWith(':grid'))).toBe(true);
+      highlights.setDebug({ ports: true, origin: true, footprint: true });
+      expect(backend.contacts.size).toBe(0);
+      expect(draw(base.count! + 7)).toEqual(base);
+      expect(backend.contacts.size).toBe(0);
+      const complete = draw(base.count! + 8);
+      expect(complete.count).toBe(base.count! + 8);
+      expect(backend.contacts.size).toBe(1);
+      const [id, segments] = [...backend.contacts][0]!;
+      expect(complete.chunks).toContain(id);
+      expect(segments[2]).toBe(mode === 'plan' ? 0 : 2);
+      expect(draw(base.count! + 7)).toEqual(base);
+      highlights.setDebug({});
+      expect(backend.contacts.size).toBe(0);
+      highlights.setDebug({ ports: true });
+      backend.setOverlay = () => {
+        backend.contextLost = true;
+      };
+      expect(draw(base.count! + 2).count).toBeNull();
+      highlights.dispose();
+    }
+  },
+);
+
+function frame(
+  binding: SceneBinding,
+  index: TargetIndex,
+  camera: ViewportCamera,
+  backend: ReturnType<typeof renderer>,
+  fromOverview = false,
+) {
+  const highlights = createHighlights(backend, index.snapshot, world, 'lines', {}, true);
+  const targets = ['R', 'tower'];
+  highlights.sync(buildHighlights(index, targets, null, 'tower').targets);
+  return createLodFrame(
+    binding.lod!,
+    index,
+    backend,
+    {
+      camera,
+      widthPx: camera.widthCss,
+      heightPx: camera.heightCss,
+      background: [0, 0, 0, 1],
+      chunks: [],
+    },
+    camera,
+    highlights,
+    { intent: { id: 'tower', revision: 1 }, focusOrigin: 'tower', selected: new Set(targets) },
+    fromOverview,
+  );
+}
+
+it.each(['plan', 'isometric'] as const)(
+  'hands the exact root to local detail with a nonzero promoted rank in %s',
+  (mode) => {
+    const { first, second } = deliveries({ origin: { u: 2 ** 40, v: -(2 ** 40) } });
+    const peak = first.root.peak!;
+    expect(peak).toMatchObject({ id: 'tower', rank: 36, containerId: 'A2', address: null });
+    const camera = createViewportCamera({
+      mode,
+      centerU: peak.u + 1.5,
+      centerV: peak.v + 1,
+      zoom: 12,
+      widthCss: 1600,
+      heightCss: 1200,
+    });
+    const point = camera.project(camera.centerU, camera.centerV, peak.height, { x: 0, y: 0 });
+    const early = renderer();
+    const root = drain(sceneSteps(first, 'root', early));
+    expect(root.snapshot).toBeUndefined();
+    expect(root.index).toBeUndefined();
+    expect(root.overview.index).toBe(first.overviewIndex);
+    const before = frame(root, buildOverviewTargets(first), camera, early);
+    const view = before.prepare(0, 0, false);
+    expect(view.detail).toBe('summary');
+    expect(view.targets.slots).toEqual([0, 1]);
+    expect(view.targets.parent(1)).toBe(0);
+    expect(view.detailAt(36)).toBe('coarse');
+    expect(view.detailAt(0)).toBeUndefined();
+    expect(view.targets.visible('n0')).toBe(false);
+    expect(pickScene(root, camera, point.x, point.y, 'coarse', undefined, view)).toMatchObject({
+      id: 'tower',
+      address: null,
+      fragmentIndex: peak.fragmentIndex,
+      kind: 'landmark',
+    });
+    const cost = before.append(view, []);
+    expect(cost).toBeGreaterThan(0);
+    before.commit();
+    expect(before.transitioning).toBe(false);
+
+    const full = renderer();
+    const resident = drain(sceneSteps(second, 'detail', full));
+    expect(resident.index).toBe(second.index);
+    expect(resident.overview.index).toBe(second.overviewIndex);
+    expect(resident.overview.model).toBe(second.model);
+    const after = frame(resident, buildTargetIndex(second.snapshot), camera, full, true);
+    const start = after.prepare(0, 10, false);
+    expect(start.detail).toBe('summary');
+    expect(start.targets.visible('tower')).toBe(true);
+    expect(start.targets.visible('n0')).toBe(false);
+    expect(after.append(start, [])).toBe(cost);
+    expect(pickScene(resident, camera, point.x, point.y, 'coarse', undefined, start)).toMatchObject(
+      {
+        id: 'tower',
+        address: { kind: 'landmarks' },
+        fragmentIndex: peak.fragmentIndex,
+      },
+    );
+    after.commit();
+    expect(after.transitioning).toBe(true);
+    const middle = after.prepare(0, 100, false, after.selection, start);
+    expect(middle.detail).toBe('summary');
+    expect(after.blend).toMatchObject({ weightB: 0.5, active: 'a' });
+    expect(after.append(middle, [])).toBeGreaterThan(cost!);
+    after.commit();
+    const end = after.prepare(0, 190, false, after.selection, middle);
+    expect(end.targets.visible('tower')).toBe(true);
+    expect(end.targets.visible('n0')).toBe(true);
+    after.commit();
+    expect(after.transitioning).toBe(false);
+  },
+);
+
+it('keeps the same clipped root pages across deliveries at a distant origin', () => {
+  const origin = { u: 2 ** 40, v: -(2 ** 40) };
+  const { first, second } = deliveries({ padding: 32, origin });
+  const { spanU, spanV } = first.root.fragment;
+  const pages = [first, second].map((delivery) => {
+    const binding = drain(sceneSteps(delivery, 'scene', renderer()));
+    return binding.lod.ground[binding.overview.model.root]!;
+  });
+  expect(pages[0]).toEqual(pages[1]);
+  expect(pages[0]!.length).toBeGreaterThan(1);
+  let area = 0;
+  for (const { bounds, originU, originV } of pages[0]!) {
+    expect(originU).toBe(bounds.minU);
+    expect(originV).toBe(bounds.minV);
+    expect(bounds.minU).toBeGreaterThanOrEqual(origin.u);
+    expect(bounds.minV).toBeGreaterThanOrEqual(origin.v);
+    expect(bounds.maxU).toBeLessThanOrEqual(origin.u + spanU);
+    expect(bounds.maxV).toBeLessThanOrEqual(origin.v + spanV);
+    area += (bounds.maxU - bounds.minU) * (bounds.maxV - bounds.minV);
+  }
+  expect(area).toBe(spanU * spanV);
+});
+
+it('unwinds a partially registered candidate on cancellation and failed upload', () => {
+  const { first, second } = deliveries({ padding: 32 });
+  const backend = renderer();
+  drain(sceneSteps(first, 'first', backend));
+  const shown = backend.pages.size;
+  const steps = sceneSteps(second, 'next', backend);
+  while (backend.pages.size === shown && !steps.next().done) {
+    // Cancel once the first batch has actually acquired resources.
+  }
+  expect(backend.pages.size).toBeGreaterThan(shown);
+  const open: Generator<void, unknown> = steps;
+  open.return(undefined);
+  expect(backend.pages.size).toBe(shown);
+  let count = 0;
+  const interrupted = {
+    ...backend,
+    installSceneChunk(id: string, chunk: ChunkData) {
+      backend.installSceneChunk(id, chunk);
+      if (++count === 3) {
+        throw new Error('Upload stopped');
+      }
+    },
+  };
+  expect(() => drain(sceneSteps(second, 'retry', interrupted))).toThrow('Upload stopped');
+  expect(backend.pages.size).toBe(shown);
+  expect([...backend.pages.keys()].every((id) => id.startsWith('first:'))).toBe(true);
+});
+
+it('keeps the hovered peak coarse through handoff without resolving a full contour', () => {
+  const { first, second } = deliveries();
+  const camera = createViewportCamera({ widthCss: 1600, heightCss: 1200, zoom: 1 });
+  for (const delivery of [first, second]) {
+    const backend = renderer();
+    const binding = drain(sceneSteps(delivery, 'root', backend));
+    const index =
+      delivery.phase === 'overview'
+        ? buildOverviewTargets(delivery)
+        : buildTargetIndex(delivery.snapshot);
+    const view = frame(binding, index, camera, backend, delivery === second).prepare(0, 0, false);
+    expect(view.detailAt(first.root.peak!.rank)).toBe('coarse');
+    const resolved = vi.spyOn(assemblies, 'resolveAssemblyOutline');
+    const highlights = createHighlights(backend, index.snapshot, world, 'hover:', {}, true);
+    highlights.sync(buildHighlights(index, [], 'tower', null).targets);
+    const used = new Set<string>();
+    for (const mode of ['plan', 'isometric'] as const) {
+      const pages: string[] = [];
+      expect(highlights.appendLod(view, mode, () => [], 'hover', pages, 0)).toBe(1);
+      used.add(pages[0]!);
+    }
+    expect(resolved.mock.calls.length).toBeGreaterThan(0);
+    expect(resolved.mock.calls.every(([, request]) => request.detail === 'coarse')).toBe(true);
+    resolved.mockRestore();
+    expect(used.size).toBe(2);
+    expect(new Set([...backend.pages.keys()].filter((id) => id.startsWith('hover:')))).toEqual(
+      used,
+    );
+  }
+});
+
+it('prewarms and draws only visible ground tiles of a large child region', () => {
+  const input: LayoutGraph = {
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'R', parentId: 'root' },
+    ],
+    nodes: [{ id: 'tower', containerId: 'R', footprint: [512, 512] }],
+    edges: [],
+    landmarks: [],
+  };
+  const layout = { reserveRatio: 0, minFreeSlots: 0 };
+  const delivery = Array.from(produceGraph(input, layout)).find((d) => d?.phase === 'complete');
+  if (delivery?.phase !== 'complete') {
+    throw new Error('Missing complete graph');
+  }
+  const { model, snapshot } = delivery;
+  const part = model.regions.findIndex((r) => r.kind === 'primary' && r.id === 'R');
+  const root = model.regions[part]!.fragment;
+  const tiles = Array.from(ground.rootFrames(root, 0));
+  expect(tiles.length).toBeGreaterThanOrEqual(64);
+  const camera = createViewportCamera({ mode: 'plan', widthCss: 128, heightCss: 128 });
+  function center(index: number) {
+    const { minU, minV, maxU, maxV } = tiles[index]!.bounds;
+    camera.flyTo({ centerU: (minU + maxU) / 2, centerV: (minV + maxV) / 2, zoom: 128 }, 0);
+  }
+  center(0);
+  const backend = renderer();
+  const binding = drain(
+    prepareGraphScene(
+      delivery,
+      world,
+      'large',
+      undefined,
+      { maxInstances: 150 },
+      backend,
+      undefined,
+      'plan',
+      drain(buildTargetDataFromSnapshot(snapshot, false)),
+      { camera, pitchCss: camera.cellPitchCss(1) },
+    ),
+  );
+  const prefix = 'large:p' + part + ':g';
+  const isTile = (id: string) => id.startsWith(prefix) && !id.endsWith(':grid');
+  const resident = () => [...backend.pages.keys()].filter(isTile);
+  expect(resident()).toEqual([prefix + 0]);
+  const lodFrame = frame(binding, buildTargetIndex(snapshot), camera, backend);
+  const prepare = ground.createGroundBuilder(world);
+  const last = tiles.length - 1;
+  for (const index of [0, last, 0]) {
+    center(index);
+    const view = lodFrame.prepare(0, 0, true);
+    const chunks: string[] = [];
+    expect(lodFrame.append(view, chunks)).toBeGreaterThan(0);
+    const id = prefix + index;
+    expect(chunks.filter(isTile)).toEqual([id]);
+    const chunk = tiles[index]!;
+    expect(binding.lod.lazy!.getGroundTile(part, index)?.bounds).toEqual(chunk.bounds);
+    expect(backend.pages.get(id)).toEqual(prepare({ root, chunk }, false));
+    lodFrame.commit();
+  }
+  expect(resident()).toEqual([prefix + 0, prefix + last]);
+});
+
+it('recovers lazy primary ground state after a WebGL context loss inside ensureGroundTile', () => {
+  const { second } = deliveries();
+  const base = renderer();
+  let lostOnce = false;
+  const backend = {
+    ...base,
+    state: 'ready' as const,
+    contextLost: false,
+    installSceneChunk(id: string, chunk: ChunkData, overlay?: RenderOverlay) {
+      base.installSceneChunk(id, chunk, overlay);
+      if (!lostOnce && !id.startsWith('ctx:p0:') && id.includes(':p') && id.includes(':g')) {
+        lostOnce = true;
+        backend.contextLost = true;
+      }
+    },
+  };
+  const binding = drain(sceneSteps(second, 'ctx', backend));
+  expect(lostOnce).toBe(false);
+  expect(backend.contextLost).toBe(false);
+  const index = buildTargetIndex(second.snapshot);
+  const rootBounds = second.model.regions[second.model.root]!.bounds;
+  const camera = createViewportCamera({ widthCss: 1280, heightCss: 720, zoom: 8 });
+  camera.flyTo(
+    {
+      centerU: (rootBounds.minU + rootBounds.maxU) / 2,
+      centerV: (rootBounds.minV + rootBounds.maxV) / 2,
+      zoom: 8,
+    },
+    0,
+  );
+  const lodFrame = frame(binding, index, camera, backend, true);
+  const firstView = lodFrame.prepare(0, 0, true);
+  expect(lodFrame.append(firstView, [])).toBeNull();
+  expect(lostOnce).toBe(true);
+
+  backend.contextLost = false;
+  const nextView = lodFrame.prepare(0, 16, true);
+  const count = lodFrame.append(nextView, []);
+  expect(count).not.toBeNull();
+  expect(count!).toBeGreaterThan(0);
+});
+
+it('cooperatively slices prewarmView on direct/group frontiers, honors budgets, and supports ViewMode switching', () => {
+  const input: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: Array.from({ length: 2_000 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'root',
+      heightEnvelope: 2,
+    })),
+    landmarks: [],
+    edges: [],
+  };
+  const flow = produceGraph(readGraph(input), {}, Prisms);
+  const complete = Array.from(flow).find((d) => d?.phase === 'complete');
+  if (complete?.phase !== 'complete') {
+    throw new Error('Missing complete graph');
+  }
+  expect(complete.model.regions.length).toBeGreaterThan(32);
+
+  const rootBounds = complete.model.regions[complete.model.root]!.bounds;
+  const centerU = (rootBounds.minU + rootBounds.maxU) / 2;
+  const centerV = (rootBounds.minV + rootBounds.maxV) / 2;
+  const prewarm = {
+    camera: {
+      mode: 'plan' as const,
+      centerU,
+      centerV,
+      zoom: 4,
+      widthCss: 1280,
+      heightCss: 720,
+    },
+    pitchCss: 4,
+  };
+
+  // Run prepareGraphScene step-by-step and verify prewarm yields cooperatively before upload batches.
+  const base = renderer();
+  const targets = drain(buildTargetDataFromSnapshot(complete.snapshot, false));
+  const steps = prepareGraphScene(
+    complete,
+    world,
+    'pw',
+    undefined,
+    { maxInstances: 256 },
+    base,
+    undefined,
+    'plan',
+    targets,
+    prewarm,
+  );
+  let yieldsBeforeUpload = 0;
+  let totalYields = 0;
+  let binding;
+  for (;;) {
+    const step = steps.next();
+    if (step.done) {
+      binding = step.value;
+      break;
+    }
+    totalYields++;
+    if (base.pages.size === 0) {
+      yieldsBeforeUpload++;
+    }
+  }
+  expect(yieldsBeforeUpload).toBeGreaterThanOrEqual(2);
+  expect(totalYields).toBeGreaterThan(yieldsBeforeUpload);
+  expect(base.pages.size).toBeGreaterThan(1);
+
+  let cappedInstances = 0;
+  for (const id of base.pages.keys()) {
+    cappedInstances += base.instanceCount(id);
+    // Plan prewarm must not eagerly upload isometric summary or coarse detail pages.
+    expect(id).not.toMatch(/:i(?:$|:)/);
+    expect(id).not.toContain(':coarse');
+  }
+  // Compare with a generous budget to prove maxInstances: 256 actually bounded prewarm.
+  const wideBase = renderer();
+  drain(
+    prepareGraphScene(
+      complete,
+      world,
+      'pw-wide',
+      undefined,
+      { maxInstances: 65_536 },
+      wideBase,
+      undefined,
+      'plan',
+      targets,
+      prewarm,
+    ),
+  );
+  let wideInstances = 0;
+  for (const id of wideBase.pages.keys()) {
+    wideInstances += wideBase.instanceCount(id);
+  }
+  expect(cappedInstances).toBeGreaterThan(0);
+  expect(cappedInstances).toBeLessThanOrEqual(256);
+  expect(cappedInstances).toBeLessThan(wideInstances);
+  expect(base.pages.size).toBeLessThan(wideBase.pages.size);
+
+  // Switching ViewMode after plan prewarm cleanly renders isometric without stale cached plan pages.
+  const index = buildTargetIndex(complete.snapshot);
+  const isoCamera = createViewportCamera({
+    widthCss: 1280,
+    heightCss: 720,
+    mode: 'isometric',
+    zoom: 8,
+  });
+  isoCamera.flyTo({ centerU, centerV, zoom: 8 }, 0);
+  const lodFrame = frame(binding, index, isoCamera, base, true);
+  const view = lodFrame.prepare(0, 0, true);
+  const ids: string[] = [];
+  const rows = lodFrame.append(view, ids);
+  expect(rows).not.toBeNull();
+  expect(rows!).toBeGreaterThan(0);
+  expect(ids.length).toBeGreaterThan(0);
+  const volumeOrSummaryIds = ids.filter((id) => !id.includes(':g'));
+  expect(volumeOrSummaryIds.length).toBeGreaterThan(0);
+  for (const id of volumeOrSummaryIds) {
+    expect(id).not.toMatch(/:p(?:$|:)/);
+    expect(id).not.toContain(':plan');
+  }
+});
+
+it('renders valid heightEnvelope at MAX_VOLUME_EXTENT (2^32) in isometric and across plan -> isometric switch', () => {
+  const maxHeight = 2 ** 32;
+  const input: LayoutGraph = {
+    containers: [{ id: 'root', parentId: null }],
+    nodes: [{ id: 'tall', containerId: 'root', heightEnvelope: maxHeight }],
+    landmarks: [],
+    edges: [],
+  };
+  const results = Array.from(produceGraph(readGraph(input), {}, Prisms)).filter(
+    (d): d is NonNullable<typeof d> => d !== undefined,
+  );
+  const [overview, complete] = results;
+  if (overview?.phase !== 'overview' || complete?.phase !== 'complete') {
+    throw new Error('Expected overview and complete deliveries');
+  }
+
+  // Direct isometric preparation for both overview and complete plus full detail upload.
+  const isoBase = renderer();
+  const ovBinding = drain(sceneSteps(overview, 'max-ov', isoBase));
+  expect(ovBinding.bounds.maxHeightZ).toBe(maxHeight);
+  const fullBinding = drain(sceneSteps(complete, 'max-full', isoBase));
+  fullBinding.lod.lazy!.ensureDetailPage(complete.model.root, 0, 'isometric', FULL, true, true);
+  expect(isoBase.pages.size).toBeGreaterThan(0);
+
+  // Plan preparation followed by switching ViewMode to isometric.
+  const planBase = renderer();
+  const planBinding = drain(sceneSteps(complete, 'max-plan', planBase, world, 'plan'));
+  const index = buildTargetIndex(complete.snapshot);
+  const isoCamera = createViewportCamera({
+    widthCss: 800,
+    heightCss: 600,
+    mode: 'isometric',
+    zoom: 32,
+  });
+  isoCamera.flyTo({ centerU: 1.5, centerV: 1.5, zoom: 32 }, 0);
+  const lodFrame = frame(planBinding, index, isoCamera, planBase, true);
+  const view = lodFrame.prepare(0, 0, true);
+  const ids: string[] = [];
+  const rows = lodFrame.append(view, ids);
+  expect(rows).not.toBeNull();
+  expect(rows!).toBeGreaterThan(0);
+});

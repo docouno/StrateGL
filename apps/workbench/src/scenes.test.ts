@@ -136,10 +136,10 @@ it('lays out equal neighbors with a shared budget and two individually addressab
   const { placed, options } = preparePreset('lod-regions');
   expect(options.lod?.maxInstances).toBe(154);
   expect(placed.fragments.slice(1)).toMatchObject([
-    { logicalContainerId: 'L', u: 2, v: 2, spanU: 19, spanV: 23 },
-    { logicalContainerId: 'R', u: 25, v: 2, spanU: 19, spanV: 23 },
+    { logicalContainerId: 'L', u: 2, v: 2, spanU: 19, spanV: 21 },
+    { logicalContainerId: 'R', u: 25, v: 2, spanU: 19, spanV: 21 },
   ]);
-  expect(placed.nodes.filter((n) => n.footprint![0] === 3)).toHaveLength(6);
+  expect(placed.nodes.filter((n) => n.footprint![0] === 3)).toHaveLength(10);
   expect(placed.placements.filter((p) => p.heightEnvelope === 4).map((p) => p.entityId)).toEqual([
     'l0',
     'r0',
@@ -163,7 +163,10 @@ it('preserves the small neighbor and branches at every eighth level', () => {
 });
 
 it('packs the complete 100k grid under a smaller submission limit', () => {
-  const { snapshot, options } = preparePreset('lod-flat-100k');
+  const { snapshot, options, specimenSource } = preparePreset('lod-flat-100k');
+  expect(specimenSource.nodes).toHaveLength(2);
+  expect(specimenSource.placements).toHaveLength(2);
+  expect([...specimenTargets(specimenSource).values()]).toEqual(['n0', 'n1']);
   expect(options.lod?.maxInstances).toBe(32_000);
   expect(snapshot.chunks).toHaveLength(1764);
   expect(snapshot.fragments).toMatchObject([{ logicalContainerId: 'R', spanU: 665, spanV: 665 }]);

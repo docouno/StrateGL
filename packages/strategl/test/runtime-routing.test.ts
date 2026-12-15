@@ -182,7 +182,7 @@ it('validates packScene options, blocks corridor TOCTOU, and validates leaves ev
       return layout.scene.origin;
     },
   };
-  const clean = packScene({ scene: poisonedScene, leaves: layout.leaves });
+  const clean = packScene({ ...layout, scene: poisonedScene });
   expect(clean.corridorIds).toEqual([]);
   expect(clean.corridorSpans.startU).toHaveLength(0);
   expect(prepareScene(clean, world, 'toctou-free', { routing: true }).routing).toBeDefined();
@@ -605,6 +605,7 @@ it('drops highlight writes if disposed reentrantly while reading lazy entity att
   const chunk = index.entityChunks[0]!;
   const row = index.entityRows[0]!;
   const target = {
+    storage: 'snapshot' as const,
     kind: 'node' as const,
     id: 'a',
     fragmentIndex: snapshot.chunks[chunk]!.nodes.fragmentIndex[row]!,
@@ -645,7 +646,8 @@ it.each([-1_000_000, -19, 0, 1_000_000])(
         const cell = cells.get(chunk.cellU + ':' + chunk.cellV)!;
         expect(cell.rows).toEqual(
           Array.from(
-            build(packed, chunk).polylines!.find((line) => line.color === 'contact')!.segments,
+            build({ snapshot: packed, chunk }).polylines!.find((line) => line.color === 'contact')!
+              .segments,
           ),
         );
         rows += count;
@@ -683,6 +685,47 @@ it('prices a long route before materializing any page', () => {
   const { cost, cells } = routeSections(route, { u: 0, v: 0 }, 64_000);
   expect(cost).toBe(2 ** 30);
   expect(cells.size).toBe(0);
+});
+
+it('agrees on physical links for mixed blocks and coincident wrappers', () => {
+  const mixed = layoutGraph({
+    containers: [
+      { id: 'root', parentId: null },
+      { id: 'wrapper', parentId: 'root' },
+      { id: 'child', parentId: 'wrapper' },
+    ],
+    nodes: [
+      { id: 'a', containerId: 'child' },
+      { id: 'b', containerId: 'root' },
+    ],
+    edges: [edge],
+    landmarks: [],
+  });
+  const links = mixed.portalLinks;
+  expect(links).toHaveLength(3);
+  const block = links.find((l) => l.childId === 'b:root')!;
+  expect(block.points).toHaveLength(4);
+  expect(links.find((l) => l.childId === 'p:child')!.points).toHaveLength(1);
+  const reordered = { ...mixed, portalLinks: [...links].reverse() };
+  expect(createEdgeRouter(reordered).route(edge.id).status).toBe('routed');
+  expect(
+    prepareScene(packScene(reordered), world, 'mixed', { routing: true }).routing?.edges.has(
+      edge.id,
+    ),
+  ).toBe(true);
+  for (const portalLinks of [
+    undefined,
+    null,
+    [],
+    links.slice(1),
+    [...links, block],
+    links.map((l) => (l === block ? { ...l, parentId: 'p:child' } : l)),
+    links.map((l) => (l === block ? { ...l, points: [...l.points].reverse() } : l)),
+  ]) {
+    const invalid = { ...mixed, portalLinks } as GraphLayout;
+    expect(() => createEdgeRouter(invalid)).toThrow(/portal/);
+    expect(() => packScene(invalid)).toThrow(/portal/);
+  }
 });
 
 it('preserves routing leaves across structured transfer and rejects malformed layout wrappers', () => {
@@ -1162,6 +1205,7 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
     throw new Error('Expected landmark target');
   }
   const hitObj = {
+    storage: 'snapshot' as const,
     kind: 'landmark' as const,
     id: landmarkTarget.id,
     geometryRevision: hitSnap.geometryRevision,
@@ -1393,7 +1437,7 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   // Failing creating===false setOverlay during patch('a') evicts stale GPU page so next appendLod rebuilds cleanly.
   (lodSnap.nodes[0]!.attributes as { metric?: number }).metric = 1;
   failLodUpdate = true;
-  expect(() => lodHighlights.patch('a')).toThrow('Transient LOD overlay update failure');
+  expect(() => lodHighlights.patch('a', 'full')).toThrow('Transient LOD overlay update failure');
   expect(failLodUpdate).toBe(false);
   expect(lodRegistered.size).toBe(0);
   const isoAfterPatchFail: string[] = [];
@@ -1466,6 +1510,7 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
       throw new Error('Expected node target');
     }
     const evilHit = {
+      storage: 'snapshot' as const,
       kind: 'node' as const,
       id: nodeTarget.id,
       geometryRevision: snap1.geometryRevision,
@@ -1626,7 +1671,6 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   const capSnap = packScene(layout);
   const capBinding = prepareScene(capSnap, world, 'captured-views', {
     routing: true,
-    collectTargets: true,
   });
   const capCtrl = createInteractionController({ snapshot: capSnap });
   const capChunk = capSnap.chunks[0]!;
@@ -1647,7 +1691,12 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   expect(capCtrl.getTarget('c')?.kind).toBe('landmark');
   capCtrl.select('a');
   expect(capCtrl.getHighlights()).toHaveLength(1);
-  const capReq = prepareHighlight(capBinding.routing!, capBinding.targetIndex!, 'a-b', Infinity);
+  const capReq = prepareHighlight(
+    capBinding.routing!,
+    buildTargetIndex(capSnap, capBinding.targets),
+    'a-b',
+    Infinity,
+  );
   expect(capReq.edgeId).toBe('a-b');
   const capCamera = createViewportCamera({ mode: 'isometric', widthCss: 400, heightCss: 300 });
   expect(capBinding.countVisible(capCamera, [0], 0)).toBeGreaterThanOrEqual(0);
@@ -1656,7 +1705,12 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   const capNodeBuf = capNodes.heightEnvelope.buffer;
   structuredClone(capNodeBuf, { transfer: [capNodeBuf] });
   expect(() =>
-    prepareHighlight(capBinding.routing!, capBinding.targetIndex!, 'a-b', Infinity),
+    prepareHighlight(
+      capBinding.routing!,
+      buildTargetIndex(capSnap, capBinding.targets),
+      'a-b',
+      Infinity,
+    ),
   ).toThrow(RangeError);
   expect(() => capBinding.countVisible(capCamera, [0], 0)).toThrow(RangeError);
   expect(liveChunkReads).toBe(0);
