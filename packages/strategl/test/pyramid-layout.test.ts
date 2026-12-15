@@ -282,6 +282,79 @@ it('resolves stage, mapped height and fallback landmarks before transfer', () =>
   });
 });
 
+it('indexes each primary and exact row once through mixed, grouped and empty branches', () => {
+  const base = broad(50);
+  const graph = {
+    ...base,
+    containers: [
+      ...base.containers,
+      { id: 'wrapper', parentId: 'R' },
+      { id: 'empty', parentId: 'wrapper' },
+    ],
+    landmarks: [{ id: 'hub', kind: 'site', footprint: [3, 2] as const, containerId: 'R' }],
+  };
+  const packets = new Map<number, ArrayBuffer>();
+  const locations = new Map<string, number>();
+  const ref = buildLayoutPyramid(
+    graph,
+    {
+      limits,
+      version,
+      onLocation(id, terminal) {
+        expect(locations.has(id)).toBe(false);
+        locations.set(id, terminal);
+      },
+    },
+    (ref, buffer) => packets.set(ref.partId, buffer),
+  );
+  const ids = [...graph.containers, ...graph.nodes, ...graph.landmarks].map(({ id }) => id);
+  expect(new Set(locations.keys())).toEqual(new Set(ids));
+  expect(locations.get('wrapper')).toBe(locations.get('empty'));
+
+  // Number terminals independently in tree order, including empty leaves.
+  const top = openPyramidPart(packets.get(ref.partId)!, { kind: 'root', ref }, limits);
+  const stack = [top];
+  let terminal = 0;
+  while (stack.length) {
+    const part = stack.pop()!;
+    expect(part.firstTerminal).toBe(terminal);
+    expect(part.endTerminal).toBeGreaterThan(terminal);
+    if (part.summary.kind === 'primary') {
+      expect(locations.get(part.summary.id)).toBe(terminal);
+    }
+    for (const { id } of part.objects) {
+      expect(locations.get(id)).toBe(terminal);
+    }
+    if (!part.children.length) {
+      terminal++;
+    }
+    let end = part.endTerminal;
+    for (const entry of part.children.toReversed()) {
+      expect(entry.endTerminal).toBe(end);
+      end = entry.firstTerminal;
+      stack.push(openPyramidPart(packets.get(entry.ref.partId)!, { kind: 'child', entry }, limits));
+    }
+    expect(end).toBe(terminal);
+  }
+  expect(terminal).toBe(top.endTerminal);
+});
+
+it('aborts publication when the location sink fails after staging child packets', () => {
+  const written: number[] = [];
+  function onLocation(id: string) {
+    if (id === root.id) {
+      throw new Error('Index unavailable');
+    }
+  }
+  expect(() =>
+    buildLayoutPyramid(broad(9), { limits, version, onLocation }, (ref) => {
+      written.push(ref.partId);
+    }),
+  ).toThrow('Index unavailable');
+  expect(written.length).toBeGreaterThan(0);
+  expect(written).not.toContain(0);
+});
+
 it('stops at a failed write and emits every parent only after its children', () => {
   const graph = broad(9);
   const written: number[] = [];
