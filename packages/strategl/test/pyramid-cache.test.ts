@@ -10,21 +10,30 @@ import {
 } from '../src/layout.js';
 import { encodePyramidPart } from '../src/layout/pyramid-codec.js';
 import { decodePyramidPart } from '../src/layout/pyramid-read.js';
+import type { LodHistory } from '../src/runtime/lod-pages.js';
 import { createPyramidCache } from '../src/runtime/pyramid-cache.js';
 import { captureSource } from '../src/runtime/pyramid-source.js';
+import { preparePyramidScene } from '../src/runtime/scene.js';
+import { createViewportCamera } from '../src/viewport/camera.js';
+import { compileWorldPack } from '../src/world/compile.js';
+import { Prisms } from '../src/world/prisms.js';
+import { drawPrepared } from './lod-draws.js';
 import { summaryGraph } from './summary-fixture.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
 const version = { source: 's', view: 'v', data: '1', layout: 'l', access: 'a' };
 
-function leaves(): LayoutGraph {
-  const branches = ['A', 'B', 'C', 'D', 'E'];
+function leaves(counts = [2, 2, 2, 2, 2]): LayoutGraph {
+  const branches = counts.map((_, i) => String.fromCodePoint(65 + i));
   return {
     containers: [{ id: 'R', parentId: null }, ...branches.map((id) => ({ id, parentId: 'R' }))],
-    nodes: branches.flatMap((id) => [
-      { id: id + '0', containerId: id, heightEnvelope: 3 },
-      { id: id + '1', containerId: id, heightEnvelope: 1 },
-    ]),
+    nodes: branches.flatMap((id, i) =>
+      Array.from({ length: counts[i]! }, (_, j) => ({
+        id: id + j,
+        containerId: id,
+        heightEnvelope: j === 0 ? 3 : 1,
+      })),
+    ),
     landmarks: [],
     edges: [],
   };
@@ -660,5 +669,178 @@ it.each(['id', 'rank'] as const)(
     await settle();
     expect(runtime.detail()).toMatchObject({ failed: 0, lastError: null });
     expect(runtime.parts.size).toBe(3);
+  },
+);
+
+it.each([2, 80])(
+  'keeps one reservation across synchronous retry when preempting a %i-row sibling',
+  async (count) => {
+    const { runtime, reads, opened, reveal } = prepare(leaves([2, count]), 1);
+    const a = opened.children.find((child) => child.summary.id === 'A')!.ref;
+    const b = opened.children.find((child) => child.summary.id === 'B')!.ref;
+    runtime.commit([], [a.partId], [], 1);
+    reads[0]!.fail();
+    await settle();
+    runtime.commit([], [a.partId, b.partId], [], 2);
+    reads[1]!.signal.addEventListener('abort', () => runtime.retry());
+    const target = reveal('A1');
+    expect(reads.map(({ id }) => id)).toEqual([a.partId, b.partId, a.partId]);
+    expect(typeof reads[1]!.signal.reason).toBe('string');
+    expect(runtime.detail()).toMatchObject({
+      reservedBytes: a.byteLength,
+      reservedRecords: a.recordCount,
+      pending: 1,
+    });
+    reads[2]!.succeed();
+    expect(await target.result).toMatchObject({ object: { id: 'A1' } });
+    target.cancel();
+    runtime.commit([a.partId], [], [], 3);
+    expect(runtime.detail()).toMatchObject({ pending: 0, reservedBytes: 0, reservedRecords: 0 });
+  },
+);
+
+it('does not preempt another sibling for a route already being reserved during retry', async () => {
+  const { runtime, reads, opened, reveal } = prepare(leaves([21, 13, 13, 2]), (root, children) =>
+    capacity(root, [children[1]!], 2),
+  );
+  const ids = ['A', 'B', 'C', 'D'].map(
+    (name) => opened.children.find(({ summary }) => summary.id === name)!.ref.partId,
+  );
+  runtime.commit([], ids, [], 1);
+  reads[0]!.fail();
+  await settle();
+  runtime.commit([], ids, [], 1);
+  reads[2]!.signal.addEventListener('abort', () => runtime.retry());
+  const target = reveal('D1');
+  expect(reads.map(({ id }) => id)).toEqual(ids);
+  expect(reads.map(({ signal }) => signal.aborted)).toEqual([false, false, true, false]);
+  for (const read of reads) {
+    read.succeed();
+  }
+  expect(await target.result).toMatchObject({ object: { id: 'D1' } });
+  target.cancel();
+  runtime.commit([], [], [], 2);
+  expect(runtime.detail()).toMatchObject({ pending: 0, reservedBytes: 0, reservedRecords: 0 });
+});
+
+it('resumes preempted visibility when a failed sibling frees enough space beside a stalled route', async () => {
+  const { runtime, ids, reads, reveal } = prepare(leaves([12, 12, 12, 2]), 2);
+  const visible = ids.slice(1, 3);
+  runtime.commit([], visible, [], 1);
+  const target = reveal('D1');
+  expect(reads[1]!.signal.aborted).toBe(true);
+  reads[0]!.fail();
+  await settle();
+  for (let i = 0; i < 5; i++) {
+    runtime.commit([], visible, [], 1);
+  }
+  expect(reads.map(({ id }) => id)).toEqual([...visible, ids[3], visible[1]]);
+  expect(runtime.detail()).toMatchObject({ pending: 2, budgetBlocked: 0, failed: 1 });
+  expect(reads[2]!.signal.aborted).toBe(false);
+  reads[3]!.succeed();
+  await settle();
+  expect(runtime.parts.has(visible[1]!)).toBe(true);
+  target.cancel();
+  expect(await target.result).toBe('cancelled');
+});
+
+it('clears a route-only error when that same part is read for visibility', async () => {
+  const { runtime, ids, reads, hooks, reveal } = prepare();
+  const target = reveal('A1');
+  reads[0]!.fail();
+  expect(await target.result).toBe('error');
+  expect(runtime.detail()).toMatchObject({ failed: 0, lastError: { partId: ids[0] } });
+  expect(runtime.detail().lastError?.error.stack).toBe('Error: Part failed');
+  runtime.commit([], [ids[0]!], [], 1);
+  expect(runtime.detail().lastError).toBeNull();
+  expect(hooks.error).toHaveBeenCalledTimes(2);
+  reads[1]!.succeed();
+  await settle();
+  runtime.commit([ids[0]!], [], [], 1);
+  expect(runtime.detail().lastError).toBeNull();
+});
+
+it.each([false, true])(
+  'finishes the only visible roof before a competing probe can evict its parent (opening %s)',
+  async (openingFrame) => {
+    const branches = ['A', 'C', 'D', 'E'];
+    const graph: LayoutGraph = {
+      containers: [
+        { id: 'R', parentId: null },
+        ...branches.map((id) => ({ id, parentId: 'R' })),
+        { id: 'B', parentId: 'A' },
+        { id: 'F', parentId: 'E' },
+      ],
+      nodes: ['B', 'C', 'D', 'F'].flatMap((containerId) =>
+        [28, 23, 29].map((heightEnvelope, i) => ({
+          id: containerId + i,
+          containerId,
+          heightEnvelope,
+          footprint: [1, 1] as const,
+          attributes: { metric: 0 },
+        })),
+      ),
+      landmarks: [],
+      edges: [],
+    };
+    const packets = new Map<number, ArrayBuffer>();
+    const root = buildLayoutPyramid(
+      graph,
+      { limits, version, layout: { minFreeSlots: 0, reserveRatio: 0 } },
+      ({ partId }, buffer) => packets.set(partId, buffer),
+    );
+    const copy = ({ partId }: PyramidRef) => packets.get(partId)!.slice(0);
+    const opened = openPyramidPart(copy(root), { kind: 'root', ref: root }, limits);
+    const a = opened.children.find(({ summary }) => summary.id === 'A')!;
+    const b = openPyramidPart(copy(a.ref), { kind: 'child', entry: a }, limits).children[0]!;
+    const row = openPyramidPart(copy(b.ref), { kind: 'child', entry: b }, limits).objects[0]!;
+    const cache = {
+      maxBytes: opening(root).maxBytes + a.ref.byteLength + b.ref.byteLength,
+      maxRecords: opening(root).maxRecords + a.ref.recordCount + b.ref.recordCount,
+    };
+    const reads: number[] = [];
+    const source: PyramidSource = {
+      root,
+      locate: () => Promise.resolve(null),
+      loadPart(ref) {
+        reads.push(ref.partId);
+        return Promise.resolve(copy(ref));
+      },
+    };
+    const runtime = createPyramidCache(captureSource({ source, limits, cache }), opened, {
+      changed: vi.fn(),
+      error: vi.fn(),
+      evict: vi.fn(),
+    });
+    const world = compileWorldPack(Prisms);
+    const camera = createViewportCamera({ mode: 'isometric', widthCss: 640, heightCss: 420 });
+    let history: LodHistory | undefined;
+    function frame(key: number) {
+      const scene = preparePyramidScene(opened, world, 'test', { maxInstances: 32_000 });
+      const draw = drawPrepared(scene.stage(runtime.parts));
+      const result = draw.replay(camera, 1, 32_000, history ? { history } : {})();
+      history = result.lod.history;
+      runtime.commit(result.lod.used, result.lod.demand, [], key);
+      return result;
+    }
+    if (openingFrame) {
+      camera.fitBounds(
+        { ...opened.summary.bounds, maxHeightZ: opened.summary.peak!.height },
+        { paddingCss: 8, durationMs: 0 },
+      );
+      expect(frame(0).count).toBeGreaterThan(0);
+    }
+    // Only the roof of the exact non-peak intersects this tiny frustum.
+    const offset = 0.2 - Math.sqrt(1.5) * row.height;
+    camera.flyTo({ centerU: row.u + offset, centerV: row.v + offset, zoom: 8192 }, 0);
+    frame(1);
+    await settle();
+    frame(1);
+    await settle();
+    const shown = frame(1);
+    expect(reads).toEqual([a.ref.partId, b.ref.partId]);
+    expect(shown.count).toBe(5);
+    expect(shown.view.targets.visible(row.id)).toBe(true);
+    expect(runtime.detail()).toMatchObject({ pending: 0, evictions: 0, budgetBlocked: 1 });
   },
 );

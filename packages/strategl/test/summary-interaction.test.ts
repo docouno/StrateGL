@@ -456,12 +456,19 @@ it.each([true, false])(
     expect(controller.focusedId).toBe('n3');
 
     show(closed);
-    controller.applyClickHit({
-      storage: 'snapshot',
-      kind: 'background',
+    const background = {
+      storage: 'snapshot' as const,
+      kind: 'background' as const,
       geometryRevision: controller.snapshot!.geometryRevision,
       worldPoint: { u: 0, v: 0, z: 0 },
-    });
+    };
+    controller.applyClickHit(background, 'toggle');
+    expect(awaitingFocus(controller)).toBe(true);
+    show(open);
+    expect(controller.focusedId).toBe('n3');
+
+    show(closed);
+    controller.applyClickHit(background);
     expect(awaitingFocus(controller)).toBe(false);
     show(open);
     expect(controller.focusedId).toBe('A');
@@ -868,6 +875,30 @@ it('requires a committed exact target to complete a reveal of an already visible
   });
   expect(awaitingFocus(controller)).toBe(false);
   expect(presentation.focusOrigin).toBe('n0');
+});
+
+it('cancels a pyramid focus return on a modified background click', () => {
+  const { controller, part, load, publish, onIntent } = pyramidFixture();
+  const parent = load(part, 'A');
+  const terminal = load(parent, 'A1');
+  publish([parent, terminal]);
+  controller.setFocus('n3');
+  publish([]);
+  expect(controller.focusedId).toBe('A');
+  controller.applyClickHit(
+    {
+      storage: 'pyramid',
+      kind: 'background',
+      partId: part.ref.partId,
+      version: part.ref.version,
+      worldPoint: { u: 0, v: 0, z: 0 },
+    },
+    'toggle',
+  );
+  expect(onIntent).toHaveBeenLastCalledWith(null);
+  expect(awaitingFocus(controller)).toBe(false);
+  publish([parent, terminal]);
+  expect(controller.focusedId).toBe('A');
 });
 
 it('rebinds an unchanged focus and selection when the carrier changes in a resident tree', () => {

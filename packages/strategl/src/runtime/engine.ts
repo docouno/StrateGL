@@ -95,7 +95,6 @@ import {
   prepareAccessibilitySettings,
   prepareInteractionSettings,
   sourceBudget,
-  sourceError,
 } from './interaction-slot.js';
 
 import { createPyramidCache, type PyramidCache } from './pyramid-cache.js';
@@ -105,6 +104,7 @@ import {
   captureSource,
   isSource,
   requestRoot,
+  sourceError,
   type PyramidScene,
   type PyramidState,
 } from './pyramid-source.js';
@@ -867,7 +867,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (cameraMap && intersects(camera, bounds, margin)) {
       const current = prepareCut(activeLod, now);
       // The selector charges only a cut that would present a visible surface.
-      if (current.targets.unsupported || current.targets.slots.length) {
+      if (activeLod.selection.requiredInstances !== null || current.targets.slots.length) {
         return current;
       }
     }
@@ -1044,6 +1044,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
               'highlight:' + ++generation,
               debug,
               true,
+              highlights?.retained,
             );
           }
           assertPyramidAttached(binding.snapshot);
@@ -1546,7 +1547,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         try {
           outgoing?.dispose();
         } finally {
-          loading.abort();
+          loading.abort('Pyramid installation ended');
         }
       },
     };

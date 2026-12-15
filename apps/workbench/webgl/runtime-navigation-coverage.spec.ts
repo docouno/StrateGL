@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import type { ViewMode } from 'strategl';
 import { openPyramidPart, type LayoutGraph, type PyramidPart } from 'strategl/layout';
 import { fullDelivery, limits, pyramidPage, ready, version } from './pyramid-fixture.js';
+import { runtimePage } from './runtime-fixture.js';
 
 type Delivery = ReturnType<typeof fullDelivery>;
 
@@ -338,6 +339,148 @@ for (const mode of ['plan', 'isometric'] as const) {
   }
 }
 
+test('focuses the ground of a primary beneath a tall descendant', async ({ page }) => {
+  const initial = fullDelivery({
+    containers: [
+      { id: 'P', parentId: null },
+      { id: 'A', parentId: 'P' },
+    ],
+    nodes: [{ id: 'n', containerId: 'A', heightEnvelope: 2048, attributes: { metric: 1 } }],
+    edges: [],
+    landmarks: [],
+  });
+  const { fragment } = openRoot(initial).children[0]!.summary;
+  await pyramidPage(page, { initial, mode: 'isometric', cache: initial.rootCache });
+  await ready(page);
+  await page.getByRole('application').focus();
+  const proof = await page.evaluate(async ({ u, v, spanU, spanV }) => {
+    const { engine, step, ticks, pixel, area, submissions } = window.runtimeLab;
+    const pending = engine.pyramid!.reveal('A');
+    await ticks(1);
+    step();
+    const result = await pending;
+    const focused = engine.interaction.focusedId;
+    const ground = (u: number, v: number) => engine.project(u, v, 0, { x: 0, y: 0 });
+    const center = ground(u + spanU / 2, v + spanV / 2);
+    const field = ground(u + spanU - 0.5, v + spanV / 2);
+    const edge = ground(u + spanU, v + spanV / 2);
+    // Sample the perimeter away from the tower. Removing logical focus must
+    // remove four submitted segments and change the pixels on this edge.
+    const contour = () => area(Math.floor(edge.x) - 6, Math.floor(edge.y) - 6, 12, 12);
+    const color = pixel(field.x, field.y);
+    const before = contour();
+    const rows = submissions.at(-1)!.instances;
+    engine.interaction.setFocus(null);
+    step();
+    const after = contour();
+    return {
+      result,
+      focused,
+      center,
+      field,
+      color,
+      contourRows: rows - submissions.at(-1)!.instances,
+      changed: before.some((value, i) => value !== after[i]),
+    };
+  }, fragment);
+  expect(proof).toMatchObject({
+    result: 'focused',
+    focused: 'A',
+    center: { x: 320, y: 210 },
+    color: [21, 30, 42, 255],
+    contourRows: 4,
+    changed: true,
+  });
+  await page.mouse.click(proof.field.x, proof.field.y);
+  expect(await page.evaluate(() => window.pyramidLab.selections.at(-1)?.hit)).toMatchObject({
+    kind: 'container',
+    id: 'A',
+    partId: initial.root.partId,
+  });
+});
+
+const hiddenRoof: LayoutGraph = {
+  containers: [root, { id: 'A', parentId: 'R' }, { id: 'B', parentId: 'A' }],
+  nodes: rows('B', [28, 23, 29]),
+  edges: [],
+  landmarks: [],
+};
+
+test('distinguishes a missing roof from clickable background outside the map', async ({ page }) => {
+  const initial = fullDelivery(hiddenRoof, version, { minFreeSlots: 0, reserveRatio: 0 });
+  const a = child(initial, openRoot(initial), 'A');
+  const b = child(initial, a, 'B');
+  const roof = b.objects.find(({ id }) => id === 'B0')!;
+  await runtimePage(page, { manual: true });
+  const probe = await page.evaluateHandle(
+    ({ initial, limits, held }) => {
+      let backgrounds = 0;
+      const engine = window.runtimeLab.mount({
+        viewMode: 'isometric',
+        lod: { maxInstances: 32_000 },
+        scene: {
+          limits,
+          cache: initial.cache,
+          source: {
+            root: initial.root,
+            locate: (id) => Promise.resolve(initial.locations.find((row) => row.id === id) ?? null),
+            loadPart({ partId }, signal) {
+              if (partId === held) {
+                return new Promise<ArrayBuffer>((_, reject) => {
+                  signal.addEventListener('abort', () => reject(new Error('Cancelled')), {
+                    once: true,
+                  });
+                });
+              }
+              const packet = initial.parts.find(({ ref }) => ref.partId === partId)!;
+              return Promise.resolve(Uint8Array.from(packet.bytes).buffer);
+            },
+          },
+        },
+        interaction: {
+          onBackgroundClick() {
+            backgrounds++;
+          },
+        },
+      });
+      return () => ({ backgrounds, selection: engine.interaction.selection });
+    },
+    { initial, limits, held: b.ref.partId },
+  );
+  await ready(page);
+  await page.evaluate(({ u, v, height }) => {
+    const { engine } = window.runtimeLab;
+    engine.interaction.select('R');
+    const shift = 0.2 - Math.sqrt(1.5) * height;
+    engine.flyTo({ centerU: u + shift, centerV: v + shift, zoom: 8192 }, 0);
+  }, roof);
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const { engine, step } = window.runtimeLab;
+        const { idle, detail, pyramid } = step();
+        return (
+          idle &&
+          detail === 'empty' &&
+          pyramid?.state === 'ready' &&
+          pyramid.detail.pending === 1 &&
+          engine.interaction.getTarget('B') !== null
+        );
+      }),
+    )
+    .toBe(true);
+  await page.mouse.click(320, 210);
+  expect(await probe.evaluate((read) => read())).toEqual({ backgrounds: 0, selection: ['R'] });
+  await page.evaluate(() => {
+    const { engine, step } = window.runtimeLab;
+    engine.flyTo({ centerU: 2000, centerV: 2000, zoom: 100 }, 0);
+    step();
+  });
+  await page.mouse.click(320, 210);
+  expect(await probe.evaluate((read) => read())).toEqual({ backgrounds: 1, selection: [] });
+  await probe.dispose();
+});
+
 for (const expensive of [false, true]) {
   const title = expensive
     ? 'retains a visible child peak when its exact replacement is too expensive'
@@ -347,16 +490,14 @@ for (const expensive of [false, true]) {
     // block can be seen. Move the tallest object to C to expose B0 as
     // the next summary's peak instead of an exact-only roof.
     const initial = fullDelivery(
-      {
-        containers: expensive
-          ? [root, leaf, { id: 'C', parentId: 'R' }]
-          : [root, { id: 'A', parentId: 'R' }, { id: 'B', parentId: 'A' }],
-        nodes: expensive
-          ? [...rows('B', [28, ...Array<number>(48).fill(23)]), ...rows('C', [29])]
-          : rows('B', [28, 23, 29]),
-        edges: [],
-        landmarks: [],
-      },
+      expensive
+        ? {
+            containers: [root, leaf, { id: 'C', parentId: 'R' }],
+            nodes: [...rows('B', [28, ...Array<number>(48).fill(23)]), ...rows('C', [29])],
+            edges: [],
+            landmarks: [],
+          }
+        : hiddenRoof,
       version,
       { minFreeSlots: 0, reserveRatio: 0 },
     );

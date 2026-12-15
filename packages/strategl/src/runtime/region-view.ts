@@ -143,10 +143,11 @@ export function createRegionView(index: TargetIndex, overview: Overview) {
       camera: CameraView,
       selection: Pick<Selection, 'level' | 'active' | 'requiredInstances'>,
       previous?: RegionView,
+      awaitingCoverage = false,
     ): RegionView {
       const view = previous === front ? back : front;
       const targets = previous?.targets === first ? second : first;
-      targets.reset(selection.requiredInstances !== null);
+      targets.reset(selection.requiredInstances !== null || awaitingCoverage);
       view.clear();
       view.level = selection.level;
       let mask = 0;

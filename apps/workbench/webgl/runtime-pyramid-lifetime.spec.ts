@@ -306,11 +306,19 @@ test('ignores a late success and rejection across A → B → A and after dispos
     replies[3]!.resolve(Uint8Array.from(bytes).buffer);
     await ticks(2);
     step();
-    return { before, late, ended, disposed: observe(), aborted: signals.map((s) => s.aborted) };
+    return {
+      before,
+      late,
+      ended,
+      disposed: observe(),
+      primitiveReasons: signals.every((s) => typeof s.reason === 'string'),
+      aborted: signals.map((s) => s.aborted),
+    };
   }, delivery());
   expect(proof.before.version).toMatchObject({ id: 'n0', version });
   expect(proof.late).toEqual(proof.before);
   expect(proof.disposed).toEqual(proof.ended);
+  expect(proof.primitiveReasons).toBe(true);
   expect(proof.aborted).toEqual([true, true, true, true]);
 });
 

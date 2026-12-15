@@ -35,6 +35,8 @@ export interface PyramidPickView {
   readonly part: InternalPyramidPart;
   readonly parts: ReadonlyMap<number, InternalPyramidPart>;
   readonly regionByPart: ReadonlyMap<number, number>;
+  /** Physical depth excludes technical groups and direct leaves. */
+  readonly fragmentDepths: Uint32Array;
   /** Address for a summary on the presented side, indexed by region. */
   readonly peakAddresses: readonly (PyramidAddress | null)[];
   /** Best available address for a resident ID between presentations. */
@@ -225,19 +227,25 @@ function collectRows(
       first.push(item.first);
     }
   }
+  const fragmentDepths = new Uint32Array(fragments.length);
   const regions = tree.map(({ entry, parent, end, children }): RuntimeSummaryRegion => {
     const {
       summary,
       ref: { partId },
     } = entry;
     const packet = parts.get(partId);
+    const fragmentIndex = owners.get(summary.id)!;
+    if (parent >= 0 && summary.kind === 'primary') {
+      const host = owners.get(summary.parentId!)!;
+      fragmentDepths[fragmentIndex] = fragmentDepths[host]! + 1;
+    }
     const peak = summary.peak;
     const rank = peak && ranks.get(peak.id)!;
     return {
       ...summary,
       partId,
       carrierId: parent < 0 ? partId : tree[parent]!.entry.ref.partId,
-      fragmentIndex: owners.get(summary.id)!,
+      fragmentIndex,
       peak:
         peak && rank !== null
           ? {
@@ -269,6 +277,7 @@ function collectRows(
     part,
     parts,
     regionByPart,
+    fragmentDepths,
     model,
     containers,
     fragments,

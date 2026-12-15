@@ -529,9 +529,22 @@ export function createLodFrame(
       proposal.cost = accepted.cost;
       proposal.reserve = accepted.reserve;
     } else {
-      const child = next[cursor]!;
-      if (child >= 0 && level[child]) {
+      // One probe can jump through several unpresentable summaries.
+      // Keep every physical fallback on this path provisional until accept().
+      let child = next[cursor]!;
+      if (cursor === model.root) {
+        proposal.fallback = focusOutline(regions[cursor]!.id, level[cursor]!, band);
+      }
+      while (child >= 0 && level[child]) {
         pending = child;
+        const owner = regions[pending]!;
+        if (owner.kind === 'primary') {
+          const perimeter = focusOutline(owner.id, level[pending]!, band);
+          proposal.fallback = intersects(camera, owner.bounds, -band)
+            ? perimeter
+            : Math.max(proposal.fallback, perimeter);
+        }
+        child = next[pending]!;
       }
       const state = level[pending]!;
       const id = representative(level, pending)!;
@@ -540,20 +553,12 @@ export function createLodFrame(
       // At the edge the target can leave or return. Carry the largest
       // fallback on the active path up to the nearest primary that cannot
       // leave during this pan. Technical parts keep their logical owner.
-      const owner = regions[pending]!;
-      if (pending === model.root || (pending !== cursor && owner.kind === 'primary')) {
-        const perimeter = focusOutline(owner.id, state, band);
-        proposal.fallback =
-          pending === model.root || intersects(camera, owner.bounds, -band)
-            ? perimeter
-            : Math.max(accepted.fallback, perimeter);
-      }
       let wide =
         exact && visibleRank(index, camera, rank, -band)
           ? proposal.cost
           : Math.max(proposal.cost, proposal.fallback);
       // A child and then its peak can enter under an already open parent.
-      const incoming = pending === cursor && state === OPEN && child >= 0 && inBand(child);
+      const incoming = state === OPEN && child >= 0 && inBand(child);
       if (incoming) {
         wide = Math.max(wide, focusOutline(regions[child]!.id, SUMMARY, band));
       }
@@ -951,7 +956,9 @@ export function createLodFrame(
         return views.prepare(camera, a ? step.a : step.b, shown);
       }
       activeCost = choice.cost;
-      return views.prepare(camera, choice, shown);
+      // An unresolved roof is not background. Outside the map no probe is pending.
+      const awaitingCoverage = !choice.active.length && selector.demand.length > 0;
+      return views.prepare(camera, choice, shown, awaitingCoverage);
     },
     append(view: RegionView, out: string[], intact?: () => boolean): number | null {
       try {

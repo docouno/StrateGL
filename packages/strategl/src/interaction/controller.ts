@@ -1545,7 +1545,9 @@ export function createInteractionControllerWithLifetime(
               true,
             );
           }
-          activate(null);
+          if (pyramid || mode === 'replace') {
+            activate(null);
+          }
         } else {
           changeSelection(native, targetId, mode, source, hit);
         }

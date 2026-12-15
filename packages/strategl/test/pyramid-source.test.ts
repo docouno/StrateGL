@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { buildLayoutPyramid, type PyramidSource } from '../src/layout.js';
-import { captureSource, requestRoot } from '../src/runtime/pyramid-source.js';
+import { captureSource, requestRoot, sourceError } from '../src/runtime/pyramid-source.js';
 import { summaryGraph } from './summary-fixture.js';
 
 it('captures the exact version, method and limits before notifying the outgoing host', async () => {
@@ -110,3 +110,14 @@ it.each(['maxBytes', 'maxRecords'] as const)(
     expect(loadPart).not.toHaveBeenCalled();
   },
 );
+
+it('publishes a standalone diagnostic without supplier data or a lazy stack', () => {
+  const error = Object.assign(new Error('Invalid source'), { payload: new ArrayBuffer(16) });
+  const result = sourceError(error);
+  expect(result).not.toBe(error);
+  expect(result.message).toBe(error.message);
+  expect(result).not.toHaveProperty('payload');
+  expect(result.stack).toBe(result.toString());
+  expect(sourceError(Object.create(null)).message).toBe('Pyramid source failed');
+  expect(sourceError(undefined).message).toBe('Pyramid source failed');
+});

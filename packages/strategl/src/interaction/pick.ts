@@ -423,7 +423,7 @@ function considerGround(
   scratch: Scratch,
 ): void {
   if (region.kind !== 'primary') {
-    if (depths || owner !== 0) {
+    if (owner !== 0) {
       return;
     }
     const { minU, minV, maxU, maxV } = region.bounds;
@@ -436,7 +436,7 @@ function considerGround(
   const { fragmentIndex, fragment } = region;
   const previous = scratch.bestGroundRegion;
   if (previous >= 0) {
-    // Pyramid ground is submitted in primary preorder across all packets.
+    // At equal physical depth the last submitted ground wins.
     const depth = depths?.[fragmentIndex] ?? 0;
     const best = depths?.[scratch.bestFragmentIndex] ?? 0;
     if (depth < best || (depth === best && owner < previous)) {
@@ -819,7 +819,8 @@ function scanOverview(
     'part' in query ? query.parts.get(query.model.regions[base]!.partId!)!.index : query.index;
   const { boxes, refs } = index;
   check(isAttachedArrayBuffer(boxes.buffer), 'Detached overview index');
-  collectCandidates(index, iso, scratch, presented, depths, pyramid, base);
+  const fragmentDepths = depths ?? pyramid?.fragmentDepths;
+  collectCandidates(index, iso, scratch, presented, fragmentDepths, pyramid, base);
   const candidates = scratch.candidates;
   while (candidates.size > 0 && candidates.exits[0]! >= scratch.bestZ) {
     const leaf = candidates.pop();

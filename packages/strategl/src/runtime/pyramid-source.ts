@@ -60,6 +60,21 @@ export function isSource(scene: SceneSnapshot | PyramidScene): scene is PyramidS
   return !('schemaVersion' in scene) && 'source' in scene;
 }
 
+/** A published diagnostic can outlive the installation. Keep neither a
+ * supplier's attached objects nor the lazy stack of the receiving call. */
+export function sourceError(error: unknown, fallback = 'Pyramid source failed'): Error {
+  let message: string;
+  try {
+    const text = error instanceof Error ? errorMessage(error, fallback) : String(error);
+    message = error === null || error === undefined ? fallback : text;
+  } catch {
+    message = fallback;
+  }
+  const reason = new Error(message);
+  reason.stack = reason.toString();
+  return reason;
+}
+
 interface Receiver<T> {
   install(value: T): void;
   fail(error: unknown): void;

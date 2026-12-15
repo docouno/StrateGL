@@ -52,9 +52,11 @@ async function delayed(page: Page, options: { controlled?: boolean; motion?: boo
         send(outcome?: 'ok' | 'reject' | 'corrupt'): void;
       }[] = [];
       const addresses: { signal: AbortSignal; send(fail: boolean): void }[] = [];
+      const lookups: string[] = [];
       const source: PyramidSource = {
         root: data.root,
         async locate(id, signal) {
+          lookups.push(id);
           const value = await scene.source.locate(id, signal);
           if (id !== 'n14') {
             return value;
@@ -112,7 +114,7 @@ async function delayed(page: Page, options: { controlled?: boolean; motion?: boo
       move(far);
       step(200);
       engine.setScene({ ...scene, source }, options);
-      return { parts, addresses, terminal, move, near, far, draw, observe, options };
+      return { parts, addresses, lookups, terminal, move, near, far, draw, observe, options };
     },
     { data, position },
   );
@@ -124,7 +126,7 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
   page,
 }) => {
   const probe = await delayed(page);
-  const proof = await probe.evaluate(async ({ addresses, parts, observe, draw }) => {
+  const proof = await probe.evaluate(async ({ addresses, parts, observe, draw, lookups }) => {
     const { engine, ticks } = window.runtimeLab;
     const nav = engine.pyramid!;
     const completed: string[] = [];
@@ -132,6 +134,19 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
     const first = launch();
     await ticks(1);
     const invalid = await nav.reveal('').catch((error: unknown) => error instanceof TypeError);
+    const invalidVersions = [];
+    for (const version of [
+      false,
+      {},
+      { ...window.pyramidLab.scene.source.root.version, data: '' },
+    ]) {
+      const location = { id: 'missing', version: version as never, terminal: 0 };
+      invalidVersions.push(
+        await nav
+          .reveal(location.id, { location })
+          .catch((error: unknown) => error instanceof TypeError),
+      );
+    }
     const skipped = await nav.reveal('n13', { signal: AbortSignal.abort() });
     const stillWaiting = !addresses[0]!.signal.aborted && completed.length === 0;
     const second = launch();
@@ -146,6 +161,9 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
     await draw();
     return {
       invalid,
+      invalidVersions,
+      lookups,
+      primitiveReasons: addresses.every(({ signal }) => typeof signal.reason === 'string'),
       skipped,
       stillWaiting,
       aborted,
@@ -157,6 +175,9 @@ test('invalid and pre-aborted lookups preserve a pending address until real canc
   });
   expect(proof).toMatchObject({
     invalid: true,
+    invalidVersions: [true, true, true],
+    lookups: ['n14', 'n14'],
+    primitiveReasons: true,
     skipped: 'cancelled',
     stillWaiting: true,
     aborted: [true, true],
@@ -180,6 +201,7 @@ test('cancels a terminal request at keyboard intent and again inside the first d
   });
   await page.keyboard.press('Home');
   expect(await probe.evaluate(({ parts }) => parts[0]!.signal.aborted)).toBe(true);
+  expect(await probe.evaluate(({ parts }) => typeof parts[0]!.signal.reason)).toBe('string');
   expect(await issued.evaluate(({ result }) => result)).toBe('cancelled');
   const proof = await probe.evaluate(async ({ parts, draw, observe }) => {
     const { engine, ticks, gl, step, canvas } = window.runtimeLab;

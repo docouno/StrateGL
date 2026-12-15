@@ -26,6 +26,7 @@ import { createViewportCamera, type ViewportCamera } from '../src/viewport/camer
 import { compileWorldPack } from '../src/world/compile.js';
 import { Prisms } from '../src/world/prisms.js';
 import type { CompiledWorldPack } from '../src/world/types.js';
+import { drawPrepared } from './lod-draws.js';
 import { broad, summaryGraph } from './summary-fixture.js';
 
 const limits = { maxBytes: 2_097_152, maxRecords: 32_768 };
@@ -545,6 +546,63 @@ it('compares depths across technical groups and visits only indices under the ra
     expect(visit.mock.calls.length).toBeLessThan(snapshot.parts.size);
   }
   expect(occlusions).toBeGreaterThan(0);
+});
+
+it('prefers the deepest presented primary on a shared ground edge across packets', () => {
+  const host = serve({
+    containers: [
+      { id: 'R', parentId: null },
+      { id: 'A', parentId: 'R' },
+      { id: 'A1', parentId: 'A' },
+      { id: 'B', parentId: 'R' },
+    ],
+    nodes: [],
+    landmarks: [],
+    edges: [],
+  });
+  // Remove the shelf gap so B touches the boundary shared by A and A1.
+  const root = readPyramidPart(host.part);
+  const a = host.child(host.part.children[0]!);
+  const b = readPyramidPart(host.child(host.part.children[1]!));
+  const v = a.summary.bounds.maxV;
+  const fragment = b.summary.fragment;
+  const bounds = { ...fragment.bounds, minV: v, maxV: v + fragment.spanV };
+  const summary = {
+    ...b.summary,
+    bounds,
+    fragment: { ...fragment, v, bounds },
+    leaf: { ...b.summary.leaf!, v, grid: null },
+    portalLink: { ...b.summary.portalLink!, points: [{ u: fragment.u, v }] },
+  };
+  const packet = encodePyramidPart({ ...b, summary }, version, b.ref.partId, limits);
+  const children = [root.children[0]!, { ...root.children[1]!, summary, ref: packet.ref }];
+  const { ref, buffer } = encodePyramidPart({ ...root, children }, version, 0, limits);
+  const part = openPyramidPart(buffer, { kind: 'root', ref }, limits);
+  openPyramidPart(packet.buffer, { kind: 'child', entry: part.children[1]! }, limits);
+  const scene = preparePyramidScene(part, world, 'mounted', lod).stage(
+    new Map([
+      [ref.partId, part],
+      [a.ref.partId, a],
+    ]),
+  );
+  const draw = drawPrepared(scene);
+  for (const mode of ['plan', 'isometric'] as const) {
+    const camera = createViewportCamera({
+      mode,
+      widthCss: 600,
+      heightCss: 400,
+      centerU: fragment.u + fragment.spanU / 2,
+      centerV: v,
+      zoom: 16,
+    });
+    const { view } = draw.replay(camera, 1)();
+    const hit = (y: number) => pickScene(scene, camera, 300, y, undefined, undefined, view);
+    expect(hit(199)).toMatchObject({ id: 'A1', partId: a.ref.partId });
+    expect(hit(200)).toMatchObject({ id: 'A1', partId: a.ref.partId });
+    expect(hit(201)).toMatchObject({ id: 'B', partId: ref.partId });
+    // At standalone root depth the tie between A and B follows submission order.
+    expect(pick({ part, world, camera, xCss: 300, yCss: 200 })).toMatchObject({ id: 'B' });
+  }
 });
 
 it('resolves a shared edge by source rank in plan and submission order in isometric', () => {

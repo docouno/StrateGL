@@ -20,6 +20,7 @@ import {
   buildTargetIndex,
   findSingleSelectionDelta,
   getControllerTargetIndex,
+  idAtSlot,
   isPresented,
   sameArray,
   type SelectionDelta,
@@ -224,6 +225,51 @@ function defaultAnnouncement(
     case 'empty':
       return 'No graph items.';
   }
+}
+
+// A hidden delivery can renumber every slot. Compare only the presented
+// IDs, their displayed parents and their carriers within the same map.
+function samePyramidTargets(before: TargetIndex | null, after: TargetIndex | null): boolean {
+  if (
+    before === after ||
+    before?.storage !== 'pyramid' ||
+    after?.storage !== 'pyramid' ||
+    before.snapshot.part !== after.snapshot.part
+  ) {
+    return false;
+  }
+  const a = before.view;
+  const b = after.view;
+  if (!a || !b || a.unsupported !== b.unsupported || a.slots.length !== b.slots.length) {
+    return false;
+  }
+  for (let i = 0; i < a.slots.length; i++) {
+    const slot = a.slots[i]!;
+    const id = idAtSlot(before.snapshot, slot);
+    if (!b.visible(id)) {
+      return false;
+    }
+    const next = after.slots.get(id)!;
+    const parent = a.parent(slot);
+    const nextParent = b.parent(next);
+    const owner = parent < 0 ? null : idAtSlot(before.snapshot, parent);
+    const nextOwner = nextParent < 0 ? null : idAtSlot(after.snapshot, nextParent);
+    if (owner !== nextOwner) {
+      return false;
+    }
+    if (slot >= before.containerCount) {
+      const old = a.address?.(slot - before.containerCount);
+      const current = b.address?.(next - after.containerCount);
+      if (
+        old?.partId !== current?.partId ||
+        old?.source !== current?.source ||
+        old?.row !== current?.row
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 function setAttribute(element: HTMLElement, name: string, value: string): void {
@@ -726,38 +772,39 @@ export function attachRuntimeAccessibility(
     const nextSelection = controller.selection;
     const focusChanged = nextFocus !== focusedId;
     const selectionChanged = !sameSelection(nextSelection, selection);
-    const sceneChanged = nextSnapshot !== snapshot || nextIndex !== index;
     const viewChanged = nextTargets !== targets;
+    const rebind = viewChanged || nextSnapshot !== snapshot || nextIndex !== index;
+    const presentationChanged = rebind && !samePyramidTargets(index, nextIndex);
+    // Even when the ARIA tree is unchanged, traversal must use the new slots.
+    if (rebind) {
+      snapshot = nextSnapshot;
+      index = nextIndex;
+      targets = nextTargets;
+      traversal = undefined;
+      fallbackIndex = undefined;
+      fallbackScanWork = 0;
+    }
     if (
       notify &&
       !activeDomDirty &&
       !pendingAnnouncement &&
-      !sceneChanged &&
-      !viewChanged &&
+      !presentationChanged &&
       !focusChanged &&
       !selectionChanged
     ) {
       return;
     }
-    const intent = sceneChanged || viewChanged ? null : pending;
-    // A compact traversal belongs to the shown hierarchy. Build one only
-    // on demand and share it across frames with the same accessible set.
-    if (sceneChanged || viewChanged) {
-      snapshot = nextSnapshot;
-      index = nextIndex;
-      traversal = undefined;
-      fallbackIndex = undefined;
-      fallbackScanWork = 0;
+    const intent = presentationChanged ? null : pending;
+    if (presentationChanged) {
       // The lookup cache switches views before calling the host. A description
       // interrupted by sync() still owes the new view its own active slot.
       activeViewDirty ||= viewChanged;
-      targets = nextTargets;
       pendingAnnouncement = undefined;
       resetIntent();
       lives[0].textContent = '';
       lives[1].textContent = '';
     }
-    if (sceneChanged || viewChanged || focusChanged) {
+    if (presentationChanged || focusChanged) {
       focusedTarget = null;
     }
     let previousIds: ReadonlySet<string> | null = null;

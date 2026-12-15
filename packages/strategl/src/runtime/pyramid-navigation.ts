@@ -1,4 +1,5 @@
 import { hasPlainObject } from '../guards.js';
+import { snapshotPyramidVersion } from '../layout/pyramid-format.js';
 import type { PyramidLocation } from '../layout/pyramid.js';
 import { listenForAbort, validateAbortSignal } from '../progressive/abort.js';
 import { fitBoundsPose, type ViewportCamera } from '../viewport/camera.js';
@@ -42,14 +43,17 @@ function capability(receiver: PyramidNavigation | null) {
   };
 }
 
-function copyHint({ id, terminal, version }: PyramidLocation): PyramidLocation {
-  const { source, view, access, layout, data } = version;
-  return { id, terminal, version: { source, view, access, layout, data } };
+function copyHint(location: PyramidLocation): PyramidLocation {
+  if (!hasPlainObject(location)) {
+    throw new TypeError('Expected a pyramid location');
+  }
+  const { id, terminal, version } = location;
+  return { id, terminal, version: snapshotPyramidVersion(version) };
 }
 
 function position(camera: ViewportCamera, { entry, object }: PyramidDestination) {
   const { mode, widthCss, heightCss } = camera;
-  const { fragment, peak } = entry.summary;
+  const { fragment } = entry.summary;
   const row = object ?? fragment;
   const { u, v, spanU, spanV } = row;
   const bounds = {
@@ -58,7 +62,7 @@ function position(camera: ViewportCamera, { entry, object }: PyramidDestination)
     minZ: 0,
     maxU: u + spanU,
     maxV: v + spanV,
-    maxHeightZ: object?.height ?? peak?.height ?? 0,
+    maxHeightZ: object?.height ?? 0,
   };
   const pose = fitBoundsPose(mode, widthCss, heightCss, bounds);
   if (!pose?.planZoom || !pose.pitchCss) {

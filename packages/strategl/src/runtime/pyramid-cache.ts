@@ -1,4 +1,4 @@
-import { check, errorMessage } from '../guards.js';
+import { check } from '../guards.js';
 import { openPyramidPart } from '../layout/pyramid-codec.js';
 import { keys, samePyramidVersion } from '../layout/pyramid-format.js';
 import type {
@@ -10,6 +10,7 @@ import type {
 import { PyramidResidency } from './pyramid-residency.js';
 import {
   request,
+  sourceError,
   type CapturedSource,
   type PyramidDetail,
   type PyramidRevealResult,
@@ -78,7 +79,6 @@ export function createPyramidCache(
   const pending = new Map<number, Attempt>();
   const failed = new Set<number>();
   const blocked = new Set<number>();
-  const deferred = new Set<number>();
   const rejected = new Set<number>();
   const used = new Set<number>();
   const demand = new Set<number>();
@@ -128,14 +128,19 @@ export function createPyramidCache(
 
   function evict(part: PyramidPart): void {
     const id = part.ref.partId;
-    // Eviction of an unaccepted probe isn't evidence that it is now cheaper.
-    // Remember only rejected edges whose parent is still in the working set.
-    rejected.add(id);
+    // An untried descendant can still supply the only visible roof. Never
+    // turn interruption of that probe into a negative visibility result.
+    const unfinished = part.children.some(
+      ({ ref: { partId } }) =>
+        demand.has(partId) && !rejected.has(partId) && !failed.has(partId) && !blocked.has(partId),
+    );
+    if (!unfinished) {
+      rejected.add(id);
+    }
     for (const { ref } of part.children) {
       rejected.delete(ref.partId);
       demand.delete(ref.partId);
       blocked.delete(ref.partId);
-      deferred.delete(ref.partId);
       forgetFailure(ref.partId);
     }
     hooks.evict(id);
@@ -143,7 +148,8 @@ export function createPyramidCache(
   }
 
   function forgetFailure(id: number): void {
-    if (failed.delete(id) && lastError?.partId === id) {
+    failed.delete(id);
+    if (lastError?.partId === id) {
       lastError = null;
     }
   }
@@ -157,7 +163,7 @@ export function createPyramidCache(
 
   function abort(attempt: Attempt): void {
     release(attempt);
-    attempt.controller.abort();
+    attempt.controller.abort('Pyramid read no longer needed');
   }
 
   function current(attempt: Attempt): boolean {
@@ -199,7 +205,7 @@ export function createPyramidCache(
   }
 
   function fail(attempt: Attempt, reason: unknown): void {
-    const error = new Error(errorMessage(reason, 'Pyramid part failed'));
+    const error = sourceError(reason, 'Pyramid part failed');
     if (!current(attempt)) {
       return;
     }
@@ -259,7 +265,6 @@ export function createPyramidCache(
       if (!lowest) {
         return false;
       }
-      deferred.add(lowest.entry.ref.partId);
       blocked.add(lowest.entry.ref.partId);
       abort(lowest);
       if (route !== path) {
@@ -286,6 +291,12 @@ export function createPyramidCache(
   }
 
   function schedule(): void {
+    // An abort listener may retry synchronously while a route is reclaiming
+    // space. Finish reserving that step before any view can take its slot.
+    if (route && route.waiting !== null && !pending.has(route.waiting)) {
+      hooks.changed();
+      return;
+    }
     blocked.clear();
     if (!demand.size) {
       return;
@@ -315,7 +326,7 @@ export function createPyramidCache(
         if (!entry || (first && parents.has(entry.parentPartId!))) {
           continue;
         }
-        if (deferred.has(id) || !admit(entry)) {
+        if (!admit(entry)) {
           if (demand.has(id)) {
             blocked.add(id);
           }
@@ -337,19 +348,28 @@ export function createPyramidCache(
 
   function setDemand(ids: Iterable<number>): void {
     demand.clear();
+    // Finish tentative branches before an unrelated request can evict
+    // their unpresented parent. Keep LOD order inside both groups.
+    let ordinary: number[] | undefined;
     for (const id of ids) {
-      if (store.entries.has(id) && id !== root.ref.partId) {
+      const parent = store.entries.get(id)?.parentPartId;
+      if (parent === undefined || parent === null) {
+        continue;
+      }
+      if (parent !== root.ref.partId && !used.has(parent)) {
+        demand.add(id);
+      } else {
+        (ordinary ??= []).push(id);
+      }
+    }
+    if (ordinary) {
+      for (const id of ordinary) {
         demand.add(id);
       }
     }
     for (const id of failed) {
       if (!demand.has(id)) {
         forgetFailure(id);
-      }
-    }
-    for (const id of deferred) {
-      if (!demand.has(id)) {
-        deferred.delete(id);
       }
     }
     for (const [id, attempt] of pending) {
@@ -400,8 +420,7 @@ export function createPyramidCache(
     route = undefined;
     path.signal.removeEventListener('abort', path.cancel);
     path.finish(result);
-    const resume = deferred.size > 0 || blocked.size > 0;
-    deferred.clear();
+    const resume = blocked.size > 0;
     const id = path.waiting;
     if (id !== null && !demand.has(id)) {
       const attempt = pending.get(id);
@@ -416,25 +435,22 @@ export function createPyramidCache(
         abort(lowest);
       }
     }
-    path.lookup?.abort();
+    path.lookup?.abort('Pyramid lookup ended');
     if (!disposed && resume) {
       hooks.changed();
     }
   }
 
-  function failNavigation(error: Error): void {
-    if (!disposed) {
-      lastError = Object.freeze({ operation: 'locate', partId: null, error });
-      notify();
+  function failNavigation(reason: unknown, path?: Route): void {
+    const error = sourceError(reason, 'Invalid pyramid location');
+    if (disposed || (path && route !== path)) {
+      return;
     }
-  }
-
-  function invalid(path: Route, reason: unknown): void {
-    const error = new Error(errorMessage(reason, 'Invalid pyramid location'));
-    if (route === path) {
+    lastError = Object.freeze({ operation: 'locate', partId: null, error });
+    if (path) {
       end(path, 'error');
-      failNavigation(error);
     }
+    notify();
   }
 
   /** Continue through resident intervals, stopping at the first missing packet.
@@ -446,7 +462,7 @@ export function createPyramidCache(
     for (;;) {
       if (entry.summary.kind === 'primary' && entry.summary.id === id) {
         if (terminal !== entry.firstTerminal) {
-          invalid(path, new Error('Invalid primary terminal'));
+          failNavigation(new Error('Invalid primary terminal'), path);
           return;
         }
         store.touch([path.carrier]);
@@ -466,7 +482,7 @@ export function createPyramidCache(
       if (!part.childCount) {
         const object = part.objects.find((row) => row.id === id);
         if (!object) {
-          invalid(path, new Error('Pyramid location does not contain target'));
+          failNavigation(new Error('Pyramid location does not contain target'), path);
           return;
         }
         store.touch([path.carrier]);
@@ -541,7 +557,7 @@ export function createPyramidCache(
         },
         fail(reason) {
           delete path.lookup;
-          invalid(path, reason);
+          failNavigation(reason, path);
         },
       });
     }
@@ -577,7 +593,7 @@ export function createPyramidCache(
       try {
         locate(path, location);
       } catch (reason) {
-        invalid(path, reason);
+        failNavigation(reason, path);
       }
       notify();
     });
@@ -600,7 +616,7 @@ export function createPyramidCache(
     reservedRecords = 0;
     route?.cancel();
     for (const attempt of attempts) {
-      attempt.controller.abort();
+      attempt.controller.abort('Pyramid installation disposed');
     }
   }
 

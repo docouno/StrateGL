@@ -236,13 +236,31 @@ it('continues past invisible intermediate summaries to a late exact roof', () =>
   const start = cold.replay(camera, 1)();
   expect(start.choice.active).toEqual([]);
   expect(start.lod.demand).toEqual([a.ref.partId]);
-  const pending = mid.replay(camera, 1)();
+  expect(start.view.targets.unsupported).toBe(true);
+  const draw = mid.replay(camera, 1);
+  const pending = draw();
   expect(pending.choice.active).toEqual([]);
   expect(pending.lod.demand).toEqual([b.ref.partId]);
+  expect(pending.view.targets.unsupported).toBe(true);
   const final = exact.replay(camera, 1)();
   expect([...final.view.level]).toEqual([OPEN, OPEN, COARSE]);
   expect(final.view.targets.visible('n0')).toBe(true);
   expect(final.lod.demand).toEqual([]);
+  expect(final.view.targets.unsupported).toBe(false);
+  const interaction = {
+    intent: { id: 'n0', revision: 1 },
+    focusOrigin: 'n0',
+    reveal: null,
+    focusAncestors: ['B', 'A', 'R'],
+    selected: new Set<string>(),
+  };
+  const focused = exact.replay(camera, 1, 32_000, { interaction })();
+  expect(focused.lod.focusId).toBe('n0');
+  expect(focused.count).toBeGreaterThan(final.count!);
+  expect(exact.replay(camera, 1, focused.count!, { interaction })().count).toBe(focused.count);
+  expect(
+    exact.replay(camera, 1, focused.count! - 1, { interaction })().view.targets.unsupported,
+  ).toBe(true);
   const selector = createSelector(exact.index, exact.binding.snapshot.model);
   const prices = {
     cost: (i: number, level: number) =>
@@ -253,6 +271,10 @@ it('continues past invisible intermediate summaries to a late exact roof', () =>
   expect(over.requiredInstances).toBe(52);
   expect(over.active).toEqual([]);
   expect(selector.select(camera, 52, noFocus, prices).cost).toBe(50);
+  camera.flyTo({ centerU: -1000, centerV: -1000, zoom: 8192 }, 0);
+  const outside = draw();
+  expect(outside.view.targets.slots.length).toBe(0);
+  expect(outside.view.targets.unsupported).toBe(false);
 });
 
 it('retains the first visible summary above the ground and probes past an unaffordable one', () => {
@@ -330,4 +352,118 @@ it('invalidates an otherwise identical target set when a peak gains its exact ad
   expect(Array.from(next.slots)).toEqual(Array.from(prior.slots));
   expect(next.address?.(0)).toMatchObject({ source: 'object', partId: child.ref.partId });
   expect(next).not.toBe(prior);
+});
+
+it('extends the focus path when a technical frontier acquires children', () => {
+  const { root, project, open } = delivery({
+    containers: [{ id: 'R', parentId: null }],
+    nodes: Array.from({ length: 600 }, (_, i) => ({
+      id: 'n' + i,
+      containerId: 'R',
+      footprint: [1, 1],
+    })),
+    landmarks: [],
+    edges: [],
+  });
+  const camera = createViewportCamera({
+    mode: 'plan',
+    widthCss: 100,
+    heightCss: 100,
+    centerU: 18,
+    centerV: 20,
+    zoom: 4,
+  });
+  const interaction = {
+    intent: { id: 'R', revision: 1 },
+    focusOrigin: 'R',
+    focusAncestors: [],
+    reveal: null,
+    selected: new Set<string>(),
+  };
+  const cold = project().replay(camera, 1, 122, { interaction })();
+  const group = open(root);
+  const mid = project().replay(camera, 1, 122, { interaction, history: cold.lod.history! })();
+  const leaf = open(group, 3);
+  const ready = project();
+  const draw = ready.replay(camera, 1, 122, { interaction, history: mid.lod.history! });
+  const frame = draw();
+  const index = ready.binding.snapshot.regionByPart.get(leaf.ref.partId)!;
+  expect(frame.choice.focusRegion).toBe(index);
+  expect(frame.choice.level[index]).toBe(COARSE);
+  expect(frame.count).toBe(122);
+  expect(frame.view.visibleInstances).toBe(57);
+  expect(draw().choice.focusRegion).toBe(index);
+});
+
+it('isolates the price of an invisible branch from a simultaneously delivered roof', () => {
+  const { root, project, open } = delivery(
+    {
+      containers: [
+        { id: 'R', parentId: null },
+        { id: 'A', parentId: 'R' },
+        { id: 'B', parentId: 'R' },
+        ...[0, 1, 2, 3].map((i) => ({ id: 'c' + i, parentId: 'A' })),
+      ],
+      nodes: [
+        ...Array.from({ length: 900 }, (_, i) => ({
+          id: 'm' + i,
+          containerId: 'c' + (i % 4),
+          heightEnvelope: 80,
+          attributes: { metric: 0 },
+        })),
+        ...[220, ...Array<number>(62).fill(23), 221].map((heightEnvelope, i) => ({
+          id: 'b' + i,
+          containerId: 'B',
+          heightEnvelope,
+          attributes: { metric: 0 },
+        })),
+      ],
+      landmarks: [],
+      edges: [],
+    },
+    { minFreeSlots: 0, reserveRatio: 0 },
+  );
+  const initial = project();
+  const b = open(
+    root,
+    root.children.findIndex((p) => p.summary.id === 'B'),
+  );
+  const alone = project();
+  const a = open(
+    root,
+    root.children.findIndex((p) => p.summary.id === 'A'),
+  );
+  const together = project();
+  for (const i of [0, 2, 3]) {
+    open(a, i);
+  }
+  const complete = project();
+  const camera = createViewportCamera({ mode: 'isometric', widthCss: 640, heightCss: 420 });
+  camera.fitBounds(initial.binding.bounds, { paddingCss: 8, durationMs: 0 });
+  const draw = initial.replay(camera, 1, 135);
+  draw();
+  const roof = b.objects.find((o) => o.id === 'b0')!;
+  const zoom = 10;
+  const offset = 0.2 - Math.sqrt(1.5) * roof.height - 410 / zoom;
+  camera.flyTo({ centerU: roof.u + offset, centerV: roof.v + offset, zoom }, 0);
+  const awaiting = draw();
+  const history = awaiting.lod.history!;
+  const expected = alone.replay(camera, 1, 135, { history })();
+  expect(expected.view.targets.visible('b0')).toBe(true);
+  expect(expected.count).toBe(129);
+  const minimum = alone.replay(camera, 1, 129, { history })().choice.requiredInstances;
+  expect(minimum).toBeGreaterThan(129);
+  for (const probe of [together, complete]) {
+    const index = probe.binding.snapshot.regionByPart;
+    expect(probe.replay(camera, 1, 129, { history })().choice.requiredInstances).toBe(minimum);
+    const show = probe.replay(camera, 1, 135, { history });
+    for (let i = 0; i < 2; i++) {
+      const frame = show();
+      expect(frame.choice.requiredInstances).toBeNull();
+      expect(frame.choice.level[index.get(a.ref.partId)!]).toBe(SUMMARY);
+      expect(frame.choice.level[index.get(b.ref.partId)!]).toBe(COARSE);
+      expect(frame.view.targets.visible('b0')).toBe(true);
+      expect(frame.count).toBe(expected.count);
+    }
+  }
 });
