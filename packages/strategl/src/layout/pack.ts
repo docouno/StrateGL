@@ -432,7 +432,7 @@ export function packScene(
     const port = index.ports.get(entityId)?.get(portId);
     const base = index.placements.get(entityId) ?? fragments[index.primary.get(entityId)!]!;
     if (!port || u !== base.u + port.u || v !== base.v + port.v) {
-      throw new Error(`Route ${id} misses port ${entityId}/${portId}`);
+      throw new RangeError(`Route ${id} misses port ${entityId}/${portId}`);
     }
   }
   const paths: { kind: 'corridors' | 'edges'; pathIndex: number; segments: PathSegment[] }[] = [];
@@ -443,7 +443,7 @@ export function packScene(
     forEachRow(rawCorridors, 'corridors', ({ id, points }, pathIndex) => {
       checkId(id, 'corridor.id');
       if (corridorIds.has(id)) {
-        throw new Error(`Duplicate corridor: ${id}`);
+        throw new RangeError(`Duplicate corridor: ${id}`);
       }
       corridorIds.add(id);
       const segments = preparePath(points, origin, id);
@@ -453,7 +453,7 @@ export function packScene(
     forEachRow(rawRoutes, 'routes', ({ edgeId, points }) => {
       const pathIndex = index.edgeIndices.get(edgeId);
       if (pathIndex === undefined || edgePaths[pathIndex] !== undefined) {
-        throw new Error(`Invalid route: ${edgeId}`);
+        throw new RangeError(`Invalid route: ${edgeId}`);
       }
       const edge = edges[pathIndex]!;
       const segments = preparePath(points, origin, edgeId);
@@ -487,7 +487,7 @@ export function packScene(
     } = index.placements.get(id)!;
     const source = index.sources[row]!;
     if (source.id !== id) {
-      throw new Error(`Changed source identity for ${id}`);
+      throw new RangeError(`Changed source identity for ${id}`);
     }
     readFootprint(source.footprint, id, size);
     const { spanU, spanV } = size;

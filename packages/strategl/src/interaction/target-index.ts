@@ -302,8 +302,12 @@ function chunkTableKey(chunk: number, isLandmark: boolean): number {
   return chunk * 2 + (isLandmark ? 1 : 0);
 }
 
-function assertTableAttached(index: TargetIndex, ci: number, isLandmark: boolean): void {
-  if (index.storage === 'pyramid') {
+function assertTableAttached(
+  index: ValidatedTargetData | PyramidTargets,
+  ci: number,
+  isLandmark: boolean,
+): void {
+  if (!('chunkNodeBuffers' in index)) {
     assertPyramidAttached(index.snapshot);
     return;
   }
@@ -318,6 +322,14 @@ export function assertSlotAttached(index: TargetIndex, slot: number): void {
   if (index.peak) {
     return;
   }
+  if (index.storage === 'pyramid') {
+    assertPyramidAttached(index.snapshot);
+    return;
+  }
+  assertObjectAttached(index, slot);
+}
+
+export function assertObjectAttached(index: ValidatedTargetData, slot: number): void {
   assertTableAttached(
     index,
     index.entityChunks[slot - index.containerCount]!,

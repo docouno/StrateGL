@@ -13,14 +13,14 @@ export function positiveEnd(start: number, span: number, field: string): number 
   finite(span, field);
   const end = finite(start + span, field);
   if (!(span > 0 && end > start)) {
-    throw new Error(`Invalid or collapsed ${field}`);
+    throw new RangeError(`Invalid or collapsed ${field}`);
   }
   return end;
 }
 
 export function boundary(origin: number, index: number): number {
   if (!Number.isSafeInteger(index)) {
-    throw new Error('Unsafe chunk index');
+    throw new RangeError('Unsafe chunk index');
   }
   return finite(origin + index * SIZE, 'chunk boundary');
 }
@@ -28,7 +28,7 @@ export function boundary(origin: number, index: number): number {
 function cellStart(origin: number, index: number): number {
   const start = boundary(origin, index);
   if (!(boundary(origin, index + 1) > start)) {
-    throw new Error('Collapsed chunk grid');
+    throw new RangeError('Collapsed chunk grid');
   }
   return start;
 }
@@ -66,7 +66,7 @@ export function axisRange(origin: number, min: number, max: number): AxisRange {
   const end = cellAt(max, origin);
   const last = max === boundary(origin, end) ? end - 1 : end;
   if (!(max > min && last >= first)) {
-    throw new Error('Collapsed world interval');
+    throw new RangeError('Collapsed world interval');
   }
   uint32(last - first + 1, 'chunk count');
   // At magnitudes with a binary64 spacing of 16 or more, rounding to even
@@ -91,7 +91,7 @@ export function groundAxisRange(origin: number, min: number, max: number): AxisR
     const lo = Math.max(start, min);
     const hi = Math.min(boundary(origin, index + 1), max);
     if (!(local(hi, start) > local(lo, start))) {
-      throw new Error('Collapsed chunk-local interval');
+      throw new RangeError('Collapsed chunk-local interval');
     }
   }
   return range;
@@ -103,6 +103,6 @@ export function readSlice(range: AxisRange, cell: number, out: { lo: number; hi:
   out.lo = Math.max(cellStart(origin, cell), min);
   out.hi = Math.min(boundary(origin, cell + 1), max);
   if (!(out.hi > out.lo)) {
-    throw new Error('Chunk split failed to advance');
+    throw new RangeError('Chunk split failed to advance');
   }
 }

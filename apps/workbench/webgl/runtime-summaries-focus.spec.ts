@@ -391,24 +391,32 @@ test('keeps hidden rows out of keyboard traversal after zoom, edits and budget c
       ...graph.nodes,
       ...Array.from({ length: 64 }, (_, i) => ({ id: 'extra' + i, containerId: 'A1' })),
     ];
-    const packed = layout.packScene(layout.layoutGraph({ ...graph, nodes }).scene);
-    let reads = 0;
-    const scene = {
-      ...packed,
-      get chunks() {
-        reads++;
-        return packed.chunks;
-      },
-    };
+    const scene = layout.packScene(layout.layoutGraph({ ...graph, nodes }).scene);
     const engine = mount({ scene, viewMode: 'plan' });
     const surface = host.querySelector<HTMLElement>('[role="application"]')!;
     surface.focus();
-    // Building traversal reads each entity's coordinates. A warm Home
-    // targets the root without visiting any entity rows.
+    // A cold traversal allocates one coordinate per navigable object for each
+    // axis. Count full-size columns even when the engine has captured the rows.
     function home() {
-      reads = 0;
-      surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', cancelable: true }));
-      return reads >= nodes.length;
+      const original = window.Float64Array;
+      let fullColumns = 0;
+      window.Float64Array = new Proxy(original, {
+        construct(target, args) {
+          if (args[0] === nodes.length) {
+            fullColumns++;
+          }
+          return Reflect.construct(target, args) as Float64Array;
+        },
+      });
+      try {
+        surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', cancelable: true }));
+        if (engine.interaction.focusedId === null) {
+          throw new Error('Home did not focus a visible target');
+        }
+        return fullColumns;
+      } finally {
+        window.Float64Array = original;
+      }
     }
     const changes = {
       grouped: () => {
@@ -423,7 +431,7 @@ test('keeps hidden rows out of keyboard traversal after zoom, edits and budget c
     return { home, changes };
   }, summaryGraph());
   await rendered(page);
-  const builds: Record<string, boolean> = { ordinary: await probe.evaluate(({ home }) => home()) };
+  const builds: Record<string, number> = { ordinary: await probe.evaluate(({ home }) => home()) };
   for (const step of ['grouped', 'expanded', 'collapsed', 'promoted', 'rebudgeted'] as const) {
     const before = await probe.evaluate(({ changes }, step) => {
       const { frameId } = window.runtimeLab.engine.getStats();
@@ -434,12 +442,12 @@ test('keeps hidden rows out of keyboard traversal after zoom, edits and budget c
     builds[step] = await probe.evaluate(({ home }) => home());
   }
   expect(builds).toEqual({
-    ordinary: true,
-    grouped: false,
-    expanded: false,
-    collapsed: false,
-    promoted: false,
-    rebudgeted: false,
+    ordinary: 2,
+    grouped: 0,
+    expanded: 0,
+    collapsed: 0,
+    promoted: 0,
+    rebudgeted: 0,
   });
 });
 

@@ -56,12 +56,11 @@ export function forEachDense(
     throw new RangeError(`Expected an array for ${context}`);
   }
   const items: readonly unknown[] = value;
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    if (item === undefined && !Object.hasOwn(items, i)) {
+  for (let i = 0, count = items.length; i < count; i++) {
+    if (!Object.hasOwn(items, i)) {
       throw new RangeError(`Sparse entry at index ${i} in ${context}`);
     }
-    visit(item, i);
+    visit(items[i], i);
   }
 }
 

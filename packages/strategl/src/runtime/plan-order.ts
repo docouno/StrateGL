@@ -2,36 +2,21 @@ import { check, typedArrayLength } from '../guards.js';
 import type { ObjectColumns } from '../layout/columns.js';
 import { boundary } from '../layout/grid.js';
 import { f64AddUp } from '../layout/round-bounds.js';
-import type { Chunk, SceneSnapshot } from '../layout/snapshot.js';
+import type { SceneSnapshot } from '../layout/snapshot.js';
 import type { SpatialIndex } from '../layout/spatial-index.js';
 
-export interface CapturedPlanChunks {
-  readonly chunkBounds: Float64Array;
-  readonly chunkOrigins: readonly Float64Array<ArrayBuffer>[];
-  readonly chunkNodes: readonly (ObjectColumns | null)[];
-  readonly chunkLandmarks: readonly (ObjectColumns | null)[];
+function rowCount(nodeCols: ObjectColumns, landmarkCols: ObjectColumns) {
+  return typedArrayLength(nodeCols.entityIndex) + typedArrayLength(landmarkCols.entityIndex);
 }
 
-function rowCount(nodeCols: ObjectColumns | null, landmarkCols: ObjectColumns | null) {
-  return (
-    (nodeCols ? typedArrayLength(nodeCols.entityIndex) : 0) +
-    (landmarkCols ? typedArrayLength(landmarkCols.entityIndex) : 0)
-  );
-}
-
-function rankAt(
-  nodeCols: ObjectColumns | null,
-  landmarkCols: ObjectColumns | null,
-  row: number,
-  nodes: number,
-) {
-  const count = nodeCols ? typedArrayLength(nodeCols.entityIndex) : 0;
+function rankAt(nodeCols: ObjectColumns, landmarkCols: ObjectColumns, row: number, nodes: number) {
+  const count = typedArrayLength(nodeCols.entityIndex);
   if (row < count) {
-    const id = nodeCols!.entityIndex[row];
+    const id = nodeCols.entityIndex[row];
     check(id !== undefined, 'Invalid or detached snapshot chunk');
     return id;
   }
-  const id = landmarkCols?.entityIndex[row - count];
+  const id = landmarkCols.entityIndex[row - count];
   check(id !== undefined, 'Invalid or detached snapshot chunk');
   return nodes + id;
 }
@@ -250,7 +235,6 @@ export function orderedPlanChunks(
   snapshot: SceneSnapshot,
   index: SpatialIndex,
   visits?: OrderVisits,
-  captured?: CapturedPlanChunks,
 ): Map<number, Uint32Array> {
   const nodes = snapshot.nodes.length;
   const orders = new Map<number, Uint32Array>();
@@ -259,18 +243,9 @@ export function orderedPlanChunks(
   let natural = true;
   const unordered = new Set<number>();
   const snapshotChunks = snapshot.chunks;
-  const chunkOrigins = captured
-    ? captured.chunkOrigins
-    : snapshotChunks.map((chunk: Chunk) => chunk.origin);
-  const chunkNodes = captured
-    ? captured.chunkNodes
-    : snapshotChunks.map((chunk: Chunk) => chunk.nodes);
-  const chunkLandmarks = captured
-    ? captured.chunkLandmarks
-    : snapshotChunks.map((chunk: Chunk) => chunk.landmarks);
   for (let ci = 0; ci < snapshotChunks.length; ci++) {
-    const nodeCols = chunkNodes[ci]!;
-    const landmarkCols = chunkLandmarks[ci]!;
+    const nodeCols = snapshotChunks[ci]!.nodes;
+    const landmarkCols = snapshotChunks[ci]!.landmarks;
     const count = rowCount(nodeCols, landmarkCols);
     let previous = -1;
     for (let i = 0; i < count; i++) {
@@ -291,7 +266,7 @@ export function orderedPlanChunks(
     if (!natural) {
       const whole = new Uint32Array(0);
       for (let ci = 0; ci < snapshotChunks.length; ci++) {
-        if (rowCount(chunkNodes[ci]!, chunkLandmarks[ci]!)) {
+        if (rowCount(snapshotChunks[ci]!.nodes, snapshotChunks[ci]!.landmarks)) {
           orders.set(ci, whole);
         }
       }
@@ -307,16 +282,13 @@ export function orderedPlanChunks(
   let back = -Infinity;
   for (let ci = 0; ci < snapshotChunks.length; ci++) {
     const chunk = snapshotChunks[ci]!;
-    const origin = chunkOrigins[ci]!;
+    const origin = chunk.origin;
     const ou = origin[0];
     const ov = origin[1];
     check(ou !== undefined && ov !== undefined, 'Invalid or detached snapshot chunk');
     const width = boundary(snapshot.origin.u, chunk.cellU + 1) - ou;
     const depth = boundary(snapshot.origin.v, chunk.cellV + 1) - ov;
-    for (const cols of [chunkNodes[ci]!, chunkLandmarks[ci]!]) {
-      if (!cols) {
-        continue;
-      }
+    for (const cols of [chunk.nodes, chunk.landmarks]) {
       const { entityIndex, u, v, spanU, spanV } = cols;
       for (let i = 0, len = typedArrayLength(entityIndex); i < len; i++) {
         const x = u[i];
@@ -347,20 +319,8 @@ export function orderedPlanChunks(
   const chunks: number[] = [];
   let count = 0;
   for (let ci = 0; ci < snapshotChunks.length; ci++) {
-    const rows = rowCount(chunkNodes[ci]!, chunkLandmarks[ci]!);
-    let minU: number;
-    let minV: number;
-    let maxU: number;
-    let maxV: number;
-    if (captured) {
-      const bo = ci * 6;
-      minU = captured.chunkBounds[bo]!;
-      minV = captured.chunkBounds[bo + 1]!;
-      maxU = captured.chunkBounds[bo + 3]!;
-      maxV = captured.chunkBounds[bo + 4]!;
-    } else {
-      ({ minU, maxU, minV, maxV } = snapshotChunks[ci]!.bounds);
-    }
+    const rows = rowCount(snapshotChunks[ci]!.nodes, snapshotChunks[ci]!.landmarks);
+    const { minU, maxU, minV, maxV } = snapshotChunks[ci]!.bounds;
     if (
       rows &&
       (unordered.has(ci) || (minU < right && minV < back && maxU > left && maxV > front))
@@ -376,8 +336,8 @@ export function orderedPlanChunks(
   const subset = count < index.entityCount ? new Uint32Array(index.entityCount) : undefined;
   if (subset) {
     for (const ci of chunks) {
-      const nodeCols = chunkNodes[ci]!;
-      const landmarkCols = chunkLandmarks[ci]!;
+      const nodeCols = snapshotChunks[ci]!.nodes;
+      const landmarkCols = snapshotChunks[ci]!.landmarks;
       for (let i = 0, total = rowCount(nodeCols, landmarkCols); i < total; i++) {
         subset[rankAt(nodeCols, landmarkCols, i, nodes)] = 1;
       }
@@ -392,15 +352,13 @@ export function orderedPlanChunks(
   const sweep = overlapOrder(count, snapshotChunks.length, visits);
   let placed = 0;
   for (const ci of chunks) {
-    const origin = chunkOrigins[ci]!;
+    const origin = snapshotChunks[ci]!.origin;
     const originU = origin[0];
     const originV = origin[1];
     check(originU !== undefined && originV !== undefined, 'Invalid or detached snapshot chunk');
     for (let tableIndex = 0; tableIndex < 2; tableIndex++) {
-      const cols = tableIndex === 0 ? chunkNodes[ci]! : chunkLandmarks[ci]!;
-      if (!cols) {
-        continue;
-      }
+      const cols = tableIndex === 0 ? snapshotChunks[ci]!.nodes : snapshotChunks[ci]!.landmarks;
+
       const { entityIndex, u, v, spanU, spanV } = cols;
       const rankOffset = tableIndex === 0 ? 0 : nodes;
       for (let i = 0, len = typedArrayLength(entityIndex); i < len; i++) {
@@ -429,8 +387,8 @@ export function orderedPlanChunks(
   const layers = sweep.resolve(unordered);
   if (layers) {
     for (const ci of chunks) {
-      const nodeCols = chunkNodes[ci]!;
-      const landmarkCols = chunkLandmarks[ci]!;
+      const nodeCols = snapshotChunks[ci]!.nodes;
+      const landmarkCols = snapshotChunks[ci]!.landmarks;
       const order = new Uint32Array(rowCount(nodeCols, landmarkCols));
       for (let i = 0; i < order.length; i++) {
         const rank = rankAt(nodeCols, landmarkCols, i, nodes);

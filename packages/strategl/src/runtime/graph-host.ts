@@ -1,4 +1,5 @@
-import { errorMessage } from '../guards.js';
+import type { GraphOptions } from './engine.js';
+import { check, errorMessage } from '../guards.js';
 import {
   buildGraphTargets,
   buildOverviewTargets,
@@ -65,13 +66,8 @@ export interface GraphHostOptions {
   readonly mutate: <T>(fn: () => T) => T;
 }
 
-function readGraphOptions(
-  options: {
-    readonly lod: { readonly maxInstances: number };
-    readonly containerAccents?: ReadonlyMap<string, string>;
-  },
-  input: GraphSource['input'],
-): GraphSettings {
+function readGraphOptions(options: GraphOptions, input: GraphSource['input']): GraphSettings {
+  check(options?.routing === undefined, 'Routing requires a packed layout snapshot');
   const maxInstances = options?.lod?.maxInstances;
   checkLodBudget(maxInstances);
   const accents = copyContainerAccents(options.containerAccents);
@@ -85,13 +81,7 @@ export interface GraphHost {
   readonly opening: Opening | undefined;
   readonly pending: PendingGraphDelivery | undefined;
   readonly active: boolean;
-  install(
-    source: GraphSource,
-    options: {
-      readonly lod: { readonly maxInstances: number };
-      readonly containerAccents?: ReadonlyMap<string, string>;
-    },
-  ): GraphInstallation;
+  install(source: GraphSource, options: GraphOptions): GraphInstallation;
   revoke(): void;
   emitRevoked(installation: GraphInstallation): void;
   takeForExplicitScene(): Opening | undefined;

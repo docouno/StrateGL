@@ -10,11 +10,7 @@ import type { PyramidPart } from '../layout/pyramid.js';
 import type { Bounds, Chunk, SceneSnapshot } from '../layout/snapshot.js';
 import { buildSpatialIndexFromStructure, type SpatialIndex } from '../layout/spatial-index.js';
 import { buildSummaries, type SummaryModel } from '../layout/summary.js';
-import {
-  validateSceneSnapshot,
-  type ValidatedSnapshotStructure,
-  type ValidatedTargetData,
-} from '../layout/validate-snapshot.js';
+import { validateSceneSnapshot, type ValidatedTargetData } from '../layout/validate-snapshot.js';
 import type { RenderBackend, RenderChunk, RenderOverlay } from '../render/backend.js';
 import {
   checkRevision,
@@ -149,19 +145,23 @@ export interface PyramidBinding extends Resources {
   readonly accents: ReadonlyMap<string, string>;
 }
 
-export interface ExplicitSceneBinding extends Resources {
-  readonly kind: 'explicit';
-  readonly storage: 'snapshot';
+interface ExplicitGeometry {
   readonly snapshot: SceneSnapshot;
-  readonly chunkRevisions: readonly number[];
+  readonly source: SceneSnapshot;
+  readonly sourceChunks: readonly Chunk[];
   readonly targets: ValidatedTargetData;
   readonly routing: RouteIndex | undefined;
-  readonly world: CompiledWorldPack;
   readonly index: SpatialIndex;
-  readonly lod: LodPages | undefined;
-  readonly overview: Overview<SummaryModel> | undefined;
   readonly bounds: Bounds | null;
   readonly accents: ReadonlyMap<string, string>;
+}
+
+export interface ExplicitSceneBinding extends Resources, ExplicitGeometry {
+  readonly kind: 'explicit';
+  readonly storage: 'snapshot';
+  readonly world: CompiledWorldPack;
+  readonly lod: LodPages | undefined;
+  readonly overview: Overview<SummaryModel> | undefined;
   patch(
     backend: Pick<RenderBackend, 'patchInstances'>,
     id: string,
@@ -429,20 +429,23 @@ export function validateContainerAccents(
   check(!missing.size, 'Invalid container accent');
 }
 
-function verifySnapshotBuffers(validated: ValidatedSnapshotStructure): void {
-  assertBuffersAttached(validated.checkedBuffers, 'Invalid or detached snapshot chunk');
-  assertBuffersAttached(validated.chunkOriginBuffers, 'Invalid or detached snapshot chunk');
-  assertBuffersAttached(validated.chunkNodeBuffers, 'Invalid or detached snapshot chunk');
-  assertBuffersAttached(validated.chunkLandmarkBuffers, 'Invalid or detached snapshot chunk');
+export function verifySnapshotBuffers(
+  validated: ValidatedTargetData,
+  message = 'Invalid or detached snapshot chunk',
+): void {
+  assertBuffersAttached(validated.checkedBuffers, message);
+  assertBuffersAttached(validated.chunkOriginBuffers, message);
+  assertBuffersAttached(validated.chunkNodeBuffers, message);
+  assertBuffersAttached(validated.chunkLandmarkBuffers, message);
 }
 
-export function prepareScene(
-  snapshot: SceneSnapshot,
-  world: CompiledWorldPack,
-  namespace: string,
-  options: SceneOptions = {},
-  existingRouting?: RouteIndex,
-): ExplicitSceneBinding {
+interface ResolvedSceneOptions {
+  readonly budget: number | undefined;
+  readonly accents: ReadonlyMap<string, string>;
+  readonly enabled: boolean;
+}
+
+export function readSceneOptions(options: SceneOptions = {}): ResolvedSceneOptions {
   check(hasPlainObject(options), 'Invalid scene options');
   const { lod, containerAccents, routing: enabled } = options;
   check(enabled === undefined || typeof enabled === 'boolean', 'Expected a boolean for routing');
@@ -455,13 +458,63 @@ export function prepareScene(
     checkLodBudget(budget);
   }
   const accents = copyContainerAccents(containerAccents);
-  const validated = validateSceneSnapshot(snapshot, {
-    collectTargets: true,
-    buildRouting: enabled === true && !existingRouting,
-  });
-  const routing = existingRouting ?? validated.routing;
-  const index = drain(buildSpatialIndexFromStructure(validated));
+  return { budget, accents, enabled: enabled === true };
+}
+
+export function prepareScene(
+  snapshot: SceneSnapshot,
+  world: CompiledWorldPack,
+  namespace: string,
+  options: SceneOptions = {},
+): ExplicitSceneBinding {
+  return prepareExplicit(snapshot, world, namespace, readSceneOptions(options));
+}
+
+export function prepareExplicit(
+  source: SceneSnapshot,
+  world: CompiledWorldPack,
+  namespace: string,
+  { budget, accents, enabled }: ResolvedSceneOptions,
+  current?: ExplicitSceneBinding,
+): ExplicitSceneBinding {
+  // Options on a borrowed snapshot change the presentation, not its target identity.
+  if (current?.source === source) {
+    validateContainerAccents(accents, current.snapshot.containers, current.targets);
+    const routing = enabled
+      ? (current.routing ?? validateSceneSnapshot(current.snapshot, { buildRouting: true }).routing)
+      : undefined;
+    return preparePages({ ...current, accents, routing }, world, namespace, budget);
+  }
+  const validated = validateSceneSnapshot(source, { collectTargets: true, buildRouting: enabled });
   const targets = validated.targets!;
+  const snapshot = validated.captured!;
+  const bounds = sceneBounds(validated.chunkBounds, validated.chunkCount);
+  validateContainerAccents(accents, snapshot.containers, targets);
+  return preparePages(
+    {
+      source,
+      snapshot,
+      targets,
+      routing: validated.routing,
+      bounds,
+      accents,
+      index: drain(buildSpatialIndexFromStructure(validated)),
+      sourceChunks: validated.sourceChunks!,
+    },
+    world,
+    namespace,
+    budget,
+  );
+}
+
+// A pack change replaces recipes and pages without reopening host geometry.
+export function preparePages(
+  { source, snapshot, targets, routing, bounds, accents, index, sourceChunks }: ExplicitGeometry,
+  world: CompiledWorldPack,
+  namespace: string,
+  budget: number | undefined,
+): ExplicitSceneBinding {
+  verifySnapshotBuffers(targets);
   const {
     chunkOrigins,
     chunkNodeCounts,
@@ -471,13 +524,7 @@ export function prepareScene(
     chunkNodeBuffers,
     chunkLandmarkBuffers,
   } = targets;
-  const chunkRevisions = Array.from(
-    { length: validated.chunkCount },
-    (_, i) => snapshot.chunks[i]!.attributeRevision,
-  );
-  const handle = createSnapshotEditor(snapshot, targets);
-  const bounds = sceneBounds(validated.chunkBounds, validated.chunkCount);
-  validateContainerAccents(accents, snapshot.containers, targets);
+  const handle = createSnapshotEditor(source, targets);
   const objectsById = new Map<string, ObjectEntry>();
   const { resources, register, registrations, templates, atlas } = prepareResources(
     world,
@@ -491,10 +538,10 @@ export function prepareScene(
   const resolveRows = (chunk: Chunk) => prepareRows(snapshot, chunk, world, accents);
   const rows =
     budget !== undefined
-      ? Array.from({ length: validated.chunkCount }, (_, i) => resolveRows(snapshot.chunks[i]!))
+      ? Array.from({ length: snapshot.chunks.length }, (_, i) => resolveRows(snapshot.chunks[i]!))
       : undefined;
   if (rows) {
-    verifySnapshotBuffers(validated);
+    verifySnapshotBuffers(targets);
   }
   const model =
     rows &&
@@ -502,14 +549,14 @@ export function prepareScene(
       const first = kind === 'nodes' ? 0 : chunkNodeCounts[chunk]!;
       return rows[chunk]![first + row]!.recipe.actualHeight;
     });
-  verifySnapshotBuffers(validated);
-  const conflicts = model ? undefined : orderedPlanChunks(snapshot, index, undefined, validated);
+  verifySnapshotBuffers(targets);
+  const conflicts = model ? undefined : orderedPlanChunks(snapshot, index);
   const ordered: PlanRun[] = [];
   const visibleOrder: number[] = [];
   const prepareDecorations = createDecorationBuilder(world);
   const lodPages = model && createLodPages(budget!, register);
   const draw: DrawChunk[] = [];
-  for (let chunkIndex = 0; chunkIndex < validated.chunkCount; chunkIndex++) {
+  for (let chunkIndex = 0; chunkIndex < snapshot.chunks.length; chunkIndex++) {
     const chunk = snapshot.chunks[chunkIndex]!;
     const prefix = namespace + ':' + chunkIndex;
     const ground: DrawChunk['ground'] = [];
@@ -533,28 +580,18 @@ export function prepareScene(
     const resolved = rows?.[chunkIndex] ?? resolveRows(chunk);
     if (!rows) {
       check(
-        isBufferAttached(validated.chunkOriginBuffers[chunkIndex]!) &&
-          isBufferAttached(validated.chunkNodeBuffers[chunkIndex]!) &&
-          isBufferAttached(validated.chunkLandmarkBuffers[chunkIndex]!),
+        isBufferAttached(targets.chunkOriginBuffers[chunkIndex]!) &&
+          isBufferAttached(targets.chunkNodeBuffers[chunkIndex]!) &&
+          isBufferAttached(targets.chunkLandmarkBuffers[chunkIndex]!),
         'Invalid or detached snapshot chunk',
       );
     }
     const keys = conflicts?.get(chunkIndex);
     const ordinals = groupRegionRows(resolved, model?.regionByRank, keys);
-    const bo = chunkIndex * 6;
-    const chunkBounds: Bounds = {
-      minU: validated.chunkBounds[bo]!,
-      minV: validated.chunkBounds[bo + 1]!,
-      minZ: validated.chunkBounds[bo + 2]!,
-      maxU: validated.chunkBounds[bo + 3]!,
-      maxV: validated.chunkBounds[bo + 4]!,
-      maxHeightZ: validated.chunkBounds[bo + 5]!,
-    };
-    const chunkOrigin = validated.chunkOrigins[chunkIndex]!;
     const pages = prepareInstances(
       ordinals ? Array.from(ordinals, (i) => resolved[i]!) : resolved,
-      chunkOrigin,
-      chunkBounds,
+      chunk.origin,
+      chunk.bounds,
       world.atlas.materials[0]!.id,
       prefix,
       objectsById,
@@ -595,12 +632,13 @@ export function prepareScene(
     model &&
     prepareSummaryPages(model, world, snapshot.geometryRevision, namespace, objectsById, register);
 
-  verifySnapshotBuffers(validated);
+  verifySnapshotBuffers(targets);
   return {
     kind: 'explicit',
     storage: 'snapshot',
+    source,
     snapshot,
-    chunkRevisions,
+    sourceChunks,
     targets,
     routing,
     world,
@@ -678,8 +716,8 @@ export function prepareScene(
       for (const index of chunks) {
         check(
           isBufferAttached(chunkOriginBuffers[index]!) &&
-            isBufferAttached(chunkNodeBuffers[index]!) &&
-            isBufferAttached(chunkLandmarkBuffers[index]!),
+            (!chunkNodes[index] || isBufferAttached(chunkNodeBuffers[index]!)) &&
+            (!chunkLandmarks[index] || isBufferAttached(chunkLandmarkBuffers[index]!)),
           'Invalid or detached snapshot chunk',
         );
         const origin = chunkOrigins[index]!;

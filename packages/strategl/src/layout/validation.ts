@@ -17,13 +17,13 @@ import type { MutableBounds } from './validate-snapshot.js';
 
 export function checkId(id: string, field: string): void {
   if (typeof id !== 'string' || id.length === 0) {
-    throw new Error(`Invalid ${field}: expected a nonempty ID`);
+    throw new RangeError(`Invalid ${field}: expected a nonempty ID`);
   }
 }
 
 export function uint32(value: number, field: string): number {
   if (!Number.isInteger(value) || value < 0 || value > 0xffff_ffff) {
-    throw new Error(`Invalid Uint32 ${field}`);
+    throw new RangeError(`Invalid Uint32 ${field}`);
   }
   return value;
 }
@@ -80,7 +80,7 @@ export function readRow<T>(rows: readonly T[], index: number, name: string): T {
 export function unique<T>(map: Map<string, T>, id: string, value: T, field: string): void {
   checkId(id, field);
   if (map.has(id)) {
-    throw new Error(`Duplicate ${field}: ${id}`);
+    throw new RangeError(`Duplicate ${field}: ${id}`);
   }
   map.set(id, value);
 }
@@ -150,14 +150,14 @@ export function* validatePortSteps(
       firstId = id;
     } else if (i === 1) {
       if (id === firstId) {
-        throw new Error(`Duplicate port ${owner}/${id}`);
+        throw new RangeError(`Duplicate port ${owner}/${id}`);
       }
       if (count > 2) {
         seen = new Set([firstId!, id]);
       }
     } else {
       if (seen!.has(id)) {
-        throw new Error(`Duplicate port ${owner}/${id}`);
+        throw new RangeError(`Duplicate port ${owner}/${id}`);
       }
       seen!.add(id);
     }
@@ -174,13 +174,13 @@ export function* validatePortSteps(
       !Number.isFinite(pz) ||
       !(pu >= 0 && pu <= u && pv >= 0 && pv <= v && pz >= 0 && fitsVolumeExtent(pz))
     ) {
-      throw new Error(`Invalid coordinates or side of port ${owner}/${id}`);
+      throw new RangeError(`Invalid coordinates or side of port ${owner}/${id}`);
     }
     if (
       (maxZ !== undefined && pz > maxZ) ||
       (envelopeZ !== undefined && Math.fround(pz) > envelopeZ)
     ) {
-      throw new Error(`Port above heightEnvelope: ${owner}/${id}`);
+      throw new RangeError(`Port above heightEnvelope: ${owner}/${id}`);
     }
   }
 }
@@ -205,7 +205,7 @@ export function* portNameSteps(
     const id = port.id;
     checkId(id, `port.id of ${owner}`);
     if (byId.has(id)) {
-      throw new Error(`Duplicate port ${owner}/${id}`);
+      throw new RangeError(`Duplicate port ${owner}/${id}`);
     }
     if (validate) {
       const captured = validate(port, id);
@@ -240,10 +240,10 @@ export function checkPort(
     !Number.isFinite(pz) ||
     !(pu >= 0 && pu <= u && pv >= 0 && pv <= v && pz >= 0 && fitsVolumeExtent(pz))
   ) {
-    throw new Error(`Invalid coordinates or side of port ${owner}/${id}`);
+    throw new RangeError(`Invalid coordinates or side of port ${owner}/${id}`);
   }
   if (height !== undefined && pz > height) {
-    throw new Error(`Port above heightEnvelope: ${owner}/${id}`);
+    throw new RangeError(`Port above heightEnvelope: ${owner}/${id}`);
   }
   return { id, side, u: pu, v: pv, z: pz };
 }
@@ -261,11 +261,11 @@ export function parentOrder(parents: ReadonlyMap<string, string | null>): string
         break;
       }
       if (current === 'visiting') {
-        throw new Error(`Container cycle at ${id}`);
+        throw new RangeError(`Container cycle at ${id}`);
       }
       const parent = parents.get(id);
       if (parent === undefined) {
-        throw new Error(`Unknown parent container: ${id}`);
+        throw new RangeError(`Unknown parent container: ${id}`);
       }
       state.set(id, 'visiting');
       chain.push(id);
@@ -326,15 +326,15 @@ export function readFootprint(
     return;
   }
   if (!Array.isArray(footprint) || footprint.length !== 2) {
-    throw new Error(`Invalid footprint of ${id}`);
+    throw new RangeError(`Invalid footprint of ${id}`);
   }
   const spanU: unknown = readIndex(footprint, 0);
   if (!isPhysicalSpan(spanU)) {
-    throw new Error(`Invalid footprint spanU of ${id}`);
+    throw new RangeError(`Invalid footprint spanU of ${id}`);
   }
   const spanV: unknown = readIndex(footprint, 1);
   if (!isPhysicalSpan(spanV)) {
-    throw new Error(`Invalid footprint spanV of ${id}`);
+    throw new RangeError(`Invalid footprint spanV of ${id}`);
   }
   out.spanU = spanU;
   out.spanV = spanV;
@@ -351,7 +351,7 @@ function indexEdges(
     const { id, source, target, directed, weight, metadata } = readRow(edges, index, 'edges');
     unique(edgeIndices, id, index, 'edge.id');
     if (typeof directed !== 'boolean') {
-      throw new Error(`Invalid directed flag: ${id}`);
+      throw new RangeError(`Invalid directed flag: ${id}`);
     }
     if (weight !== undefined) {
       finite(weight, 'edge.weight');
@@ -423,7 +423,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
       role !== 'primary' ||
       spatialHostId !== (parentId ?? logicalContainerId)
     ) {
-      throw new Error(`Invalid primary fragment or host: ${fragmentId}`);
+      throw new RangeError(`Invalid primary fragment or host: ${fragmentId}`);
     }
     unique(primary, logicalContainerId, index, 'primary of container');
     const source = f.ports;
@@ -447,7 +447,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   });
   for (const id of parents.keys()) {
     if (!primary.has(id)) {
-      throw new Error(`Missing primary fragment for ${id}`);
+      throw new RangeError(`Missing primary fragment for ${id}`);
     }
   }
 
@@ -472,7 +472,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
       }
       const { id, containerId } = node;
       if (!parents.has(containerId)) {
-        throw new Error(`Unknown container for ${id}`);
+        throw new RangeError(`Unknown container for ${id}`);
       }
       const source = node.ports;
       const rows = source === undefined ? [] : drain(readPortSteps(source, id));
@@ -500,7 +500,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
     const { entityId, fragmentId } = p;
     const containerId = objects.get(entityId);
     if (containerId === undefined || fragmentOwners.get(fragmentId) !== containerId) {
-      throw new Error(`Invalid placement of ${entityId} in ${fragmentId}`);
+      throw new RangeError(`Invalid placement of ${entityId} in ${fragmentId}`);
     }
     // Capture placement coordinates once so later readers cannot observe a mutated getter.
     const placement = { u: p.u, v: p.v, baseZ: p.baseZ, heightEnvelope: p.heightEnvelope };
@@ -508,7 +508,7 @@ export function indexScene(scene: PlacedScene): SceneIndex {
   });
   for (const id of objects.keys()) {
     if (!placements.has(id)) {
-      throw new Error(`Missing placement for ${id}`);
+      throw new RangeError(`Missing placement for ${id}`);
     }
   }
 
@@ -544,13 +544,13 @@ export function verticalExtent(
   finite(height, 'heightEnvelope');
   const top = finite(base + height, 'object top');
   if (base < 0 || height < 0 || (height > 0 && top <= base)) {
-    throw new Error(`Invalid vertical extent (heightEnvelope) of ${id}`);
+    throw new RangeError(`Invalid vertical extent (heightEnvelope) of ${id}`);
   }
   const baseZ = finite(Math.fround(base), 'chunk-local coordinate');
   const heightEnvelope = finite(Math.fround(height), 'heightEnvelope');
   const localTop = finite(Math.fround(baseZ + heightEnvelope), 'local top');
   if (height > 0 && !(localTop > baseZ)) {
-    throw new Error(`Collapsed height of ${id}`);
+    throw new RangeError(`Collapsed height of ${id}`);
   }
   return { top, baseZ, heightEnvelope, localTop };
 }

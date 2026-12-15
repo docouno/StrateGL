@@ -41,14 +41,14 @@ const structuralKeys = new Set([
 
 export function checkAttribute(key: string, value: Scalar): void {
   if (typeof key !== 'string' || key.length === 0 || structuralKeys.has(key)) {
-    throw new Error(`Invalid attribute key: ${key}`);
+    throw new RangeError(`Invalid attribute key: ${key}`);
   }
   checkScalar(key, value);
 }
 
 export function checkScalar(key: string, value: Scalar): void {
   if (typeof value !== 'string' && typeof value !== 'boolean' && !Number.isFinite(value)) {
-    throw new Error(`Invalid scalar for ${key}`);
+    throw new RangeError(`Invalid scalar for ${key}`);
   }
 }
 
@@ -58,7 +58,7 @@ export function* validateAttributeSteps(
   budget?: ReadBudget,
 ): Generator<void> {
   if (Object.prototype.toString.call(input) !== '[object Object]') {
-    throw new Error(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
+    throw new RangeError(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
   }
   for (const key of Object.keys(input)) {
     if (budget?.spent()) {
@@ -79,7 +79,7 @@ export function* copyAttributeSteps(
   budget?: ReadBudget,
 ): Generator<void, Record<string, Scalar>> {
   if (Object.prototype.toString.call(input) !== '[object Object]') {
-    throw new Error(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
+    throw new RangeError(`Invalid ${metadata ? 'metadata' : 'attributes'} record`);
   }
   const copy: Record<string, Scalar> = {};
   for (const key of Object.keys(input)) {

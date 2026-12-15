@@ -1,5 +1,6 @@
 import { check } from '../guards.js';
-import { assertSlotAttached, type SnapshotTargets } from '../interaction/target-index.js';
+import { assertObjectAttached } from '../interaction/target-index.js';
+import type { ValidatedTargetData } from '../layout/validate-snapshot.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../layout/detail.js';
 import { routeEdgePath } from '../layout/edge-router.js';
 import type { RouteIndex } from '../layout/route-index.js';
@@ -27,12 +28,12 @@ export interface RequestedEdge {
 }
 
 // Containers are flat ground surfaces at z = 0 across picking, highlights and routes.
-function endpointBounds(routing: RouteIndex, index: SnapshotTargets, id: string): Bounds {
+function endpointBounds(routing: RouteIndex, index: ValidatedTargetData, id: string): Bounds {
   const { u, v, spanU, spanV, container } = routing.ends.get(id)!;
   let maxHeightZ = 0;
   if (!container) {
     const slot = index.slots.get(id)!;
-    assertSlotAttached(index, slot);
+    assertObjectAttached(index, slot);
     const rank = slot - index.containerCount;
     const ci = index.entityChunks[rank]!;
     const columns = (rank < index.nodeCount ? index.chunkNodes : index.chunkLandmarks)[ci]!;
@@ -43,7 +44,7 @@ function endpointBounds(routing: RouteIndex, index: SnapshotTargets, id: string)
   return { minU: u, minV: v, minZ: 0, maxU: u + spanU, maxV: v + spanV, maxHeightZ };
 }
 
-function revealed(id: string, index: SnapshotTargets, view: RegionView): boolean {
+function revealed(id: string, index: ValidatedTargetData, view: RegionView): boolean {
   const slot = index.slots.get(id)!;
   const rank = slot - index.containerCount;
   if (rank >= 0) {
@@ -66,7 +67,7 @@ function revealed(id: string, index: SnapshotTargets, view: RegionView): boolean
 /** The request outlives a frame. Only its admission depends on the active cut. */
 export function prepareHighlight(
   routing: RouteIndex,
-  index: SnapshotTargets,
+  index: ValidatedTargetData,
   edgeId: string,
   budget: number,
 ): RequestedEdge {

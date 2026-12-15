@@ -1555,6 +1555,33 @@ it('reads options.invalidate once when standalone and skips it when overridden',
   expect(overrideInvalidate).toHaveBeenCalledTimes(1);
 });
 
+it('rolls back a presentation that cannot stabilize after repeated interaction changes', () => {
+  const snapshot = packScene(sampleScene());
+  const { controller, presentation } = createInteractionControllerWithLifetime(
+    { snapshot, interaction: { defaultSelection: ['root'] } },
+    () => true,
+  );
+  const next = packScene(withNeighbor(sampleScene(), 'only2'));
+  const targets = buildTargetIndex(next);
+  const fragment = targets.snapshot.fragments[0]!;
+  const { u } = fragment;
+  let changes = 0;
+  Object.defineProperty(fragment, 'u', {
+    configurable: true,
+    get() {
+      controller.setHover(++changes % 2 ? 'a' : 'b');
+      return u;
+    },
+  });
+  expect(() => presentation.setScene(targets)).toThrow(/Scene changed during preparation/);
+  expect(changes).toBeGreaterThanOrEqual(8);
+  expect(controller.snapshot).toBe(snapshot);
+  expect(controller.getTarget('only2')).toBeNull();
+  Object.defineProperty(fragment, 'u', { value: u });
+  presentation.setScene(targets);
+  expect(controller.getTarget('only2')?.id).toBe('only2');
+});
+
 it('commits setScene across reentrant interaction mutations, distinguishes prepare abort from empty patch, and retries native applyHoverHit', () => {
   // Selection changed during validation must carry into the new scene.
   const s1 = packScene(sampleScene());

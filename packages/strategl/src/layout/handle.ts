@@ -180,6 +180,8 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
       }
       checkAttribute(key, value);
       const chunk = snapshot.chunks[address.chunk]!;
+      const revision = Object.getOwnPropertyDescriptor(chunk, 'attributeRevision');
+      const current = readAttributeRevision(revision?.value);
       const origin = chunk.origin;
       if (!isTypedArrayWithLength(origin, 'Float64Array', 3)) {
         throw new Error('Cannot patch a transferred snapshot');
@@ -189,25 +191,20 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
         throw new Error('Cannot patch a transferred snapshot');
       }
       const entityIds = chunk[address.kind].entityIndex;
-      const liveEntityIdsBuf = isTypedArray(entityIds, 'Uint32Array')
-        ? typedArrayBuffer(entityIds)
-        : null;
-      if (liveEntityIdsBuf !== null && !isAttachedArrayBuffer(liveEntityIdsBuf)) {
-        throw new Error('Cannot patch a transferred snapshot');
-      }
+      check(isTypedArray(entityIds, 'Uint32Array'), 'Invalid snapshot entityIndex');
+      const liveEntityIdsBuf = typedArrayBuffer(entityIds);
       const entityIndex = entityIds[address.row];
       if (entityIndex === undefined) {
         throw new Error('Cannot patch a transferred snapshot');
       }
       const record = snapshot[address.kind][entityIndex]!;
+      check(record?.id === id, 'Snapshot patch address changed');
       const attrs = record.attributes;
       if (readAttribute(attrs, key) === value) {
         return null;
       }
       const geometryRevision = chunk.geometryRevision;
-      const revision = Object.getOwnPropertyDescriptor(chunk, 'attributeRevision');
       check(revision?.writable === true, 'Snapshot attributeRevision must be writable');
-      const current = readAttributeRevision(revision.value);
       check(current < Number.MAX_SAFE_INTEGER, 'Snapshot attributeRevision exhausted');
       const openOriginBuf =
         validated?.chunkOriginBuffers[address.chunk] ?? chunkBuffers[address.chunk * 3]!;
@@ -222,11 +219,16 @@ export function createSnapshotEditor(snapshot: SceneSnapshot, validated?: Valida
           !isBufferAttached(openOriginBuf) ||
           !isBufferAttached(originBuf) ||
           !isBufferAttached(entityIdsBuf) ||
-          (liveEntityIdsBuf !== null && !isBufferAttached(liveEntityIdsBuf))
+          !isBufferAttached(liveEntityIdsBuf)
         ) {
           throw new Error('Cannot patch a transferred snapshot');
         }
         check(!isCurrent || isCurrent(), 'Scene changed during attribute patch');
+        const latest = Object.getOwnPropertyDescriptor(chunk, 'attributeRevision');
+        check(
+          latest?.writable === true && latest.value === current,
+          'Snapshot changed during attribute patch',
+        );
       };
       if (owned?.has(attrs)) {
         verify();

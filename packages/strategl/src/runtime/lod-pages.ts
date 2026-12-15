@@ -1,5 +1,5 @@
 import type { EdgeHighlight, RequestedEdge } from './routing.js';
-import { check } from '../guards.js';
+import { check, typedArrayLength } from '../guards.js';
 import type { InteractionPresentation } from '../interaction/controller.js';
 import { idAtSlot, type TargetIndex } from '../interaction/target-index.js';
 import { COARSE, FULL, OPEN, SUMMARY } from '../layout/detail.js';
@@ -159,7 +159,7 @@ export function createLodPages(
       let maxU = -Infinity;
       let maxV = -Infinity;
       let maxHeightZ = 0;
-      const count = chunk.nodes.entityIndex.length;
+      const count = typedArrayLength(chunk.nodes.entityIndex);
       for (let i = first; i < end; i++) {
         const ordinal = ordinals?.[i] ?? i;
         const columns = ordinal < count ? chunk.nodes : chunk.landmarks;

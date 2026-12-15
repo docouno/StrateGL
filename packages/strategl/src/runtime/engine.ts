@@ -1,5 +1,5 @@
 import { prepareHighlight, type EdgeHighlight, type RequestedEdge } from './routing.js';
-import { check, isPlainObject, isAttachedArrayBuffer, typedArrayBuffer } from '../guards.js';
+import { check, isPlainObject } from '../guards.js';
 import {
   attachRuntimeAccessibility,
   type AccessibilityHandle,
@@ -22,7 +22,6 @@ import {
   buildTargetIndex,
   getControllerTargetIndex,
 } from '../interaction/target-index.js';
-import { readGeometryColumns, readObjectColumns } from '../layout/columns.js';
 import { SUMMARY } from '../layout/detail.js';
 import type { AttributePatch } from '../layout/handle.js';
 import type { Scalar } from '../layout/model.js';
@@ -84,6 +83,10 @@ import {
   chooseDetail,
   preparePyramidScene,
   prepareScene,
+  verifySnapshotBuffers,
+  readSceneOptions,
+  prepareExplicit,
+  preparePages,
   type ExplicitSceneBinding,
   type PyramidBinding,
   type SceneBinding,
@@ -431,7 +434,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     ? prepareScene(snapshot, world, 'scene:0', options)
     : null;
   if (snapshot && scene?.kind === 'explicit') {
-    bindController(snapshot, initialInteraction, scene.targets);
+    bindController(scene.snapshot, initialInteraction, scene.targets);
   }
   let fit: Fit | null = scene ? autoFit(scene.bounds) : hasGraph ? autoFit(null) : null;
   if (scene?.overview) {
@@ -1441,36 +1444,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     chunks.length = drawIds.length = 0;
     delete submission.views;
     if (previous?.kind === 'explicit') {
-      borrowed.delete(previous.snapshot);
+      borrowed.delete(previous.source);
     }
     const edge = requested;
     requested = undefined;
     return { previous, overlay, pending, pose, edge };
   }
 
-  function assertSnapshotUnchanged(next: SceneSnapshot, revisions: readonly number[]): void {
-    const scratch: ArrayBuffer[] = [];
-    try {
-      readGeometryColumns(next.corridorSpans, 'pathSpan', scratch);
-      readGeometryColumns(next.edgeSpans, 'pathSpan', scratch);
-      check(next.chunks.length === revisions.length, 'Scene changed during preparation');
-      for (let i = 0; i < revisions.length; i++) {
-        const c = next.chunks[i]!;
-        check(
-          c.attributeRevision === revisions[i] &&
-            isAttachedArrayBuffer(typedArrayBuffer(c.origin)) &&
-            readObjectColumns(c.nodes, null) !== false &&
-            readObjectColumns(c.landmarks, null) !== false,
-          'Scene changed during preparation',
-        );
-        scratch.length = 0;
-        readGeometryColumns(c.ground, 'ground', scratch);
-        readGeometryColumns(c.corridors, 'section', scratch);
-        readGeometryColumns(c.edges, 'section', scratch);
-      }
-    } catch {
-      throw new RangeError('Scene changed during preparation');
+  // A graph or pyramid teardown can run host callbacks after validation.
+  function assertSnapshotUnchanged(binding: ExplicitSceneBinding): void {
+    const { snapshot, sourceChunks, targets } = binding;
+    for (let i = 0; i < sourceChunks.length; i++) {
+      check(
+        sourceChunks[i]!.attributeRevision === snapshot.chunks[i]!.attributeRevision,
+        'Scene changed during preparation',
+      );
     }
+    verifySnapshotBuffers(targets, 'Scene changed during preparation');
   }
 
   function clearGraph(
@@ -1582,7 +1572,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const revision = generation;
     const renderer = installationBackend();
     const current = () => scene === next && renderer.state !== 'failed';
-    const replacingSnapshot = previous?.snapshot !== next.snapshot;
+    const replacingSnapshot = previous?.source !== next.source;
     const initialDebug = debug;
     const needsControllerScene = replacingSnapshot || controller?.snapshot !== next.snapshot;
     const replacingRegions = !!previous?.lod !== !!next.lod;
@@ -1613,12 +1603,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (replacingSnapshot && fit?.automatic && next.bounds && camera.mode === 'isometric') {
       validateIsometricFitBounds(next.bounds);
     }
-    check(!replacingSnapshot || !borrowed.has(next.snapshot), 'Scene is already mounted');
+    check(!replacingSnapshot || !borrowed.has(next.source), 'Scene is already mounted');
     mutate(() => {
       if (replacingSnapshot) {
-        borrowed.add(next.snapshot);
+        borrowed.add(next.source);
         if (previous) {
-          borrowed.delete(previous.snapshot);
+          borrowed.delete(previous.source);
         }
       }
       scene = next;
@@ -1989,6 +1979,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
   function connect(binding: ExplicitSceneBinding | PyramidBinding) {
     const renderer = backend!;
     const owner = controller!;
+    const initialDebug = debug;
     const nextHighlights = createHighlights(
       renderer,
       binding.snapshot,
@@ -1999,6 +1990,9 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     );
     if (disposed || scene !== binding || controller !== owner || backendFailed()) {
       return;
+    }
+    if (debug !== initialDebug) {
+      nextHighlights.setDebug(debug);
     }
     highlights = nextHighlights;
     renderer.batchSceneChunks(() => {
@@ -2105,7 +2099,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     const current = previousGraph ? null : scene;
     if (
       current?.kind === 'explicit' &&
-      next === current.snapshot &&
+      next === current.source &&
       snapshotOptions === undefined &&
       !current.overview &&
       !current.routing &&
@@ -2113,9 +2107,23 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     ) {
       return;
     }
-    check(next === current?.snapshot || !borrowed.has(next), 'Scene is already mounted');
+    check(
+      (current?.kind === 'explicit' && next === current.source) || !borrowed.has(next),
+      'Scene is already mounted',
+    );
+    const settings = readSceneOptions(snapshotOptions);
+    if (disposed || token !== lifetime || backendFailed()) {
+      return;
+    }
+    check(generation === rev, 'Scene changed during preparation');
     const expectedPatch = patchGeneration;
-    const prepared = prepareScene(next, world, 'scene:' + (generation + 1), snapshotOptions);
+    const prepared = prepareExplicit(
+      next,
+      world,
+      'scene:' + (generation + 1),
+      settings,
+      current?.kind === 'explicit' ? current : undefined,
+    );
     if (disposed || token !== lifetime || backendFailed()) {
       return;
     }
@@ -2135,7 +2143,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
           return;
         }
         const afterClearRev = generation;
-        assertSnapshotUnchanged(next, prepared.chunkRevisions);
+        assertSnapshotUnchanged(prepared);
         if (
           disposed ||
           token !== lifetime ||
@@ -2178,7 +2186,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
-    assertSnapshotUnchanged(next, prepared.chunkRevisions);
+    assertSnapshotUnchanged(prepared);
     if (disposed || id !== lifetime || world !== currentWorld || backendFailed()) {
       return;
     }
@@ -2200,7 +2208,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       return requested?.edgeId ?? null;
     },
     setEdgeHighlight(edgeId) {
-      const { backend: renderer } = active();
+      const renderer = alive();
       check(edgeId === null || typeof edgeId === 'string', 'Invalid edge ID');
       if ((requested?.edgeId ?? null) === edgeId) {
         return;
@@ -2208,9 +2216,12 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       let next: RequestedEdge | undefined;
       if (edgeId !== null) {
         check(scene?.kind === 'explicit' && !!scene.routing, 'Scene has no routing layout');
-        const index = getControllerTargetIndex(controller!);
-        check(index?.storage === 'snapshot', 'Missing routing targets');
-        next = prepareHighlight(scene.routing, index, edgeId, scene.lod?.budget ?? Infinity);
+        next = prepareHighlight(
+          scene.routing,
+          scene.targets,
+          edgeId,
+          scene.lod?.budget ?? Infinity,
+        );
       }
       mutate(() => {
         if (preparing) {
@@ -2226,7 +2237,6 @@ export function mount(container: Surface, options: EngineOptions): Engine {
       });
     },
     setGraph(source, graphOptions) {
-      check(graphOptions?.routing === undefined, 'Routing requires a packed layout snapshot');
       return graphHost.install(source, graphOptions);
     },
     revokeGraph() {
@@ -2312,16 +2322,7 @@ export function mount(container: Surface, options: EngineOptions): Engine {
         return;
       }
       const expectedPatch = patchGeneration;
-      const prepared = prepareScene(
-        current.snapshot,
-        nextWorld,
-        'scene:' + (rev + 1),
-        {
-          containerAccents: current.accents,
-          ...(current.lod && { lod: { maxInstances: current.lod.budget } }),
-        },
-        current.routing,
-      );
+      const prepared = preparePages(current, nextWorld, 'scene:' + (rev + 1), current.lod?.budget);
       if (disposed || token !== lifetime || backendFailed()) {
         return;
       }

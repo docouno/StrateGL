@@ -365,12 +365,19 @@ it('captures snapshot metadata once and resists shadowed iterators, lengths and 
   });
   Object.defineProperty(control.containers, Symbol.iterator, { value: () => [].values() });
   Object.defineProperty(control.edges, Symbol.iterator, { value: () => [].values() });
-  for (const chunk of control.chunks) {
+  for (let ci = 0; ci < control.chunks.length; ci++) {
+    const chunk = control.chunks[ci]!;
     Object.defineProperty(chunk.nodes.entityIndex, 'length', { value: 0 });
     Object.defineProperty(chunk.landmarks.entityIndex, 'length', { value: 0 });
   }
   const bound = prepareScene(control, world, 'test', { routing: true, lod: { maxInstances: 200 } });
   expect(bound.bounds).toEqual(baselineBounds);
+  expect(control.chunks[0]!.nodes.entityIndex.length).toBe(0);
+  const reference = prepareScene(snapshot, world, 'test', {
+    routing: true,
+    lod: { maxInstances: 200 },
+  });
+  expect(bound.lod!.detail).toEqual(reference.lod!.detail);
   expect(bound.routing).toBeDefined();
   const noopBackend = { setChunk() {}, setOverlay() {} };
   expect(() => createHighlights(noopBackend, control, world, 'hl:', {}, false)).not.toThrow();
@@ -1137,24 +1144,24 @@ it('rejects mid-loop/last-row chunk detach, multi-buffer/handle TOCTOU, and seri
 });
 
 it('guards summary/direct/hit/handle detach edges and keeps highlights flush atomic across reentrancy and failures', () => {
-  // 1. LOD buildSummaries throws RangeError (never TypeError) if node.ports detaches chunk columns.
+  // 1. Detachment while resolving a recipe must abort before summarization.
   const summarySnap = packScene(layout);
   const summaryNode = summarySnap.nodes[0]!;
-  const summaryPorts = summaryNode.ports;
-  let portReads = 0;
-  Object.defineProperty(summaryNode, 'ports', {
+  const summaryAttrs = summaryNode.attributes;
+  let attributeReads = 0;
+  Object.defineProperty(summaryNode, 'attributes', {
     get() {
-      if (++portReads === 2) {
+      if (++attributeReads === 2) {
         const buf = summarySnap.chunks[0]!.nodes.entityIndex.buffer;
         structuredClone(buf, { transfer: [buf] });
       }
-      return summaryPorts;
+      return summaryAttrs;
     },
   });
   expect(() =>
     prepareScene(summarySnap, world, 'detach-summary', { lod: { maxInstances: 100 } }),
   ).toThrow(new RangeError('Invalid or detached snapshot chunk'));
-  expect(portReads).toBe(2);
+  expect(attributeReads).toBe(2);
 
   // 2. Direct-mode multi-buffer column detach on the last row throws RangeError before prepareInstances/decor.
   const directMulti = packScene(layout);
@@ -1546,10 +1553,16 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
       return origFragU;
     },
   });
-  expect(() => prepareScene(groundDetachSnap, world, 'ground-origin-detach')).toThrow(
-    new RangeError('Invalid or detached snapshot chunk'),
-  );
-  expect(fragUReads).toBe(2);
+  const groundBinding = prepareScene(groundDetachSnap, world, 'ground-origin-detach');
+  expect(fragUReads).toBe(1);
+  expect(frag0.u).toBe(origFragU);
+  expect(groundBinding.snapshot.chunks[0]!.origin.byteLength).toBe(0);
+  expect(() =>
+    createGroundBuilder(world)({
+      snapshot: groundBinding.snapshot,
+      chunk: groundBinding.snapshot.chunks[0]!,
+    }),
+  ).toThrow(RangeError);
   const visSnap = packScene(layout);
   const visBinding = prepareScene(visSnap, world, 'vis-detach');
   const visCam = createViewportCamera({ widthCss: 800, heightCss: 600, mode: 'plan' });
@@ -1780,4 +1793,129 @@ it('guards summary/direct/hit/handle detach edges and keeps highlights flush ato
   expect(() => orderedPlanChunks(ohDetachedSnap, ohIndex)).toThrow(
     new RangeError('Invalid or detached snapshot chunk'),
   );
+});
+
+it('validates own rows and reports invalid layout data consistently', () => {
+  const snapshot = packScene(layout);
+  function inherited<T>(rows: readonly T[]) {
+    const copy = rows.slice();
+    Reflect.deleteProperty(copy, 0);
+    Object.setPrototypeOf(copy, rows);
+    return copy;
+  }
+  expect(() => buildSpatialIndex({ ...snapshot, nodes: inherited(snapshot.nodes) })).toThrow(
+    RangeError,
+  );
+  for (const invalid of [
+    { ...layout, scene: { ...scene, nodes: inherited(scene.nodes) } },
+    { ...layout, leaves: inherited(layout.leaves) },
+    { ...layout, portalLinks: inherited(layout.portalLinks) },
+  ]) {
+    expect(() => createEdgeRouter(invalid)).toThrow(RangeError);
+    expect(() => packScene(invalid)).toThrow(RangeError);
+  }
+  const bad = structuredClone(layout);
+  Object.assign(bad.scene.nodes[0]!.ports![0]!, { u: 1 });
+  expect(() => createEdgeRouter(bad)).toThrow(RangeError);
+  expect(() => packScene(bad)).toThrow(RangeError);
+  Object.assign(snapshot.nodes[0]!.ports[0]!, { u: 1 });
+  expect(() => prepareScene(snapshot, world, 'invalid', { routing: true })).toThrow(RangeError);
+});
+
+it('does not redirect a patch or overwrite a nested edit during copy-on-write', () => {
+  for (const mode of ['standalone', 'direct', 'lod']) {
+    const snapshot = packScene(layout);
+    const chunk = snapshot.chunks[0]!;
+    const ids = chunk.nodes.entityIndex;
+    let swapped = false;
+    Object.defineProperty(chunk.nodes, 'entityIndex', {
+      get() {
+        return swapped ? Uint32Array.of(1, 0) : ids;
+      },
+    });
+    const handle = mode === 'standalone' ? openSnapshot(snapshot) : null;
+    const binding = handle
+      ? null
+      : prepareScene(snapshot, world, 'patch', {
+          routing: true,
+          ...(mode === 'lod' && { lod: { maxInstances: 100 } }),
+        });
+    swapped = true;
+    const patch = () =>
+      handle
+        ? handle.patchAttribute('a', 'tag', 1)
+        : binding!.patch({ patchInstances() {} }, 'a', 'tag', 1);
+    expect(patch).toThrow(RangeError);
+    expect(snapshot.nodes.map((n) => n.attributes.tag)).toEqual([undefined, undefined]);
+    expect(chunk.attributeRevision).toBe(0);
+  }
+  for (const field of ['geometryRevision', 'attributes']) {
+    const snapshot = packScene(layout);
+    const chunk = snapshot.chunks[0]!;
+    const handle = openSnapshot(snapshot);
+    let nested = false;
+    const initial = chunk.geometryRevision;
+    Object.defineProperty(field === 'attributes' ? snapshot.nodes[0]!.attributes : chunk, field, {
+      enumerable: true,
+      get() {
+        if (!nested) {
+          nested = true;
+          expect(handle.patchAttribute('a', 'inner', 42)?.attributeRevision).toBe(1);
+        }
+        return initial;
+      },
+    });
+    expect(() => handle.patchAttribute('a', 'outer', 99)).toThrow(/changed during attribute patch/);
+    expect(snapshot.nodes[0]!.attributes.inner).toBe(42);
+    expect(snapshot.nodes[0]!.attributes.outer).toBeUndefined();
+    expect(chunk.attributeRevision).toBe(1);
+  }
+});
+
+it('prepares rows, contacts and detail from one set of validated geometry views', () => {
+  for (const lod of [undefined, { maxInstances: 100 }]) {
+    const snapshot = packScene(layout);
+    function once<T extends object, K extends keyof T>(target: T, key: K) {
+      const value = target[key];
+      let reads = 0;
+      Object.defineProperty(target, key, {
+        get() {
+          if (++reads > 1) {
+            throw new Error('Second read of ' + String(key));
+          }
+          return value;
+        },
+      });
+    }
+    const chunk = snapshot.chunks[0]!;
+    const columns = chunk.nodes;
+    const port = snapshot.nodes[0]!.ports[0]!;
+    const u = columns.u;
+    once(port, 'v');
+    once(columns, 'u');
+    once(snapshot.fragments[0]!, 'u');
+    for (const key of [
+      'origin',
+      'nodes',
+      'landmarks',
+      'cellU',
+      'cellV',
+      'ground',
+      'bounds',
+    ] as const) {
+      once(chunk, key);
+    }
+    once(snapshot, 'chunks');
+    once(snapshot, 'origin');
+    const binding = prepareScene(snapshot, world, 'captured', {
+      routing: true,
+      ...(lod && { lod }),
+    });
+    const index = buildTargetIndex(binding.snapshot, binding.targets);
+    const req = prepareHighlight(binding.routing!, index, 'a-b', 100);
+    expect(req.cost).toBeGreaterThan(0);
+    expect(binding.snapshot.chunks[0]!.nodes).toBe(binding.targets.chunkNodes[0]);
+    expect(binding.snapshot.nodes[0]!.ports[0]!.v).toBe(0);
+    expect(binding.snapshot.chunks[0]!.nodes.u).toBe(u);
+  }
 });

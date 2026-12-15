@@ -367,19 +367,29 @@ it.each([100, 10_000])(
         },
       });
     }
+    const failScan = () => {
+      throw new Error('Unexpected entityIndex scan');
+    };
     const watched = {
       ...snapshot,
       nodes: observe(snapshot.nodes, 'nodes'),
       landmarks: observe(snapshot.landmarks, 'landmarks'),
       chunks: observe(
         snapshot.chunks.map((c) => {
-          const observedRow = observe(c.nodes.entityIndex, 'row');
+          // Keep the native typed array brand. Watch the column lookup and
+          // fail an ordinary length-based scan or iteration after attachment.
+          const { entityIndex } = c.nodes;
+          Object.defineProperty(entityIndex, 'length', { get: failScan });
+          Object.defineProperty(entityIndex, Symbol.iterator, { value: failScan });
           return {
             ...c,
             nodes: {
               ...c.nodes,
               get entityIndex() {
-                return armed ? observedRow : c.nodes.entityIndex;
+                if (armed) {
+                  reads.push('entityIndex');
+                }
+                return entityIndex;
               },
             },
           };
@@ -391,6 +401,7 @@ it.each([100, 10_000])(
     armed = true;
     const change = handle.patchAttribute(`node-${nodeCount - 1}`, 'status', true);
     expect(change?.attributeRevision).toBe(1);
-    expect(reads).toEqual(['chunks', 'row', 'nodes']);
+    expect(reads).toEqual(['chunks', 'entityIndex', 'nodes']);
+    expect(snapshot.nodes[nodeCount - 1]!.attributes.status).toBe(true);
   },
 );

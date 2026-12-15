@@ -39,7 +39,15 @@ import {
   type RoutePrimaryBox,
 } from './route-index.js';
 import { f64AddUp, MAX_FLOAT32 } from './round-bounds.js';
-import { SNAPSHOT_VERSION, type Bounds, type Chunk, type SceneSnapshot } from './snapshot.js';
+import {
+  SNAPSHOT_VERSION,
+  type Bounds,
+  type Chunk,
+  type PackedFragment,
+  type PackedNode,
+  type PackedLandmark,
+  type SceneSnapshot,
+} from './snapshot.js';
 import { drain } from './steps.js';
 import { checkPort, indexPorts, isDistinctSpan, portNameSteps } from './validation.js';
 
@@ -61,6 +69,9 @@ export interface SpatialStructure {
 }
 
 export interface ValidatedSnapshotStructure extends SpatialStructure {
+  /** Stable geometry for an explicit installation. Numeric views still borrow their original buffers. */
+  readonly captured?: SceneSnapshot;
+  readonly sourceChunks?: readonly Chunk[];
   readonly chunkOrigins: readonly Float64Array<ArrayBuffer>[];
   readonly chunkOriginBuffers: readonly ArrayBuffer[];
   readonly chunkNodeBuffers: readonly (ArrayBuffer | readonly ArrayBuffer[])[];
@@ -559,7 +570,14 @@ export function validateSceneSnapshot(
     check(leaves.length > 0, 'Scene snapshot has no routing layout');
   } else if (rawLeaves.length > 0) {
     validateLeaves(rawLeaves);
+    leaves = rawLeaves;
   }
+  const capture = collectTargets && !targetsOnly;
+  const containers: SceneSnapshot['containers'][number][] = [];
+  const fragments: PackedFragment[] = [];
+  const nodes: PackedNode[] = [];
+  const landmarks: PackedLandmark[] = [];
+  const chunks: Chunk[] = [];
   const slots = collectTargets ? new Map<string, number>() : null;
   const ids = collectTargets ? null : new Set<string>();
   const containerSlots = slots ?? new Map<string, number>();
@@ -576,6 +594,9 @@ export function validateSceneSnapshot(
     }
     const parentId = raw.parentId;
     check(parentId === null || typeof parentId === 'string', 'Invalid container parent');
+    if (capture) {
+      containers.push({ id, parentId });
+    }
     containerIds.push(id);
     parentIds.push(parentId);
   });
@@ -698,6 +719,22 @@ export function validateSceneSnapshot(
         portMap,
       });
     }
+    if (capture) {
+      const bounds = { minU: 0, minV: 0, minZ: 0, maxU: 0, maxV: 0, maxHeightZ: 0 };
+      readValidBounds(raw.bounds, bounds, 'Invalid snapshot fragment bounds');
+      fragments.push({
+        fragmentId: id,
+        logicalContainerId,
+        spatialHostId,
+        role,
+        u,
+        v,
+        spanU,
+        spanV,
+        bounds,
+        ...(rawPorts !== undefined && { ports: portMap ? [...portMap.values()] : [] }),
+      });
+    }
     const rangeU = groundAxisRange(gridU, u, u + spanU);
     const rangeV = groundAxisRange(gridV, v, v + spanV);
     let maxPortU = u;
@@ -765,11 +802,12 @@ export function validateSceneSnapshot(
 
   function validateEntity(
     raw: unknown,
+    landmark: boolean,
     outSlots: number[],
     outPorts: Map<number, SnapshotPorts>,
     outRouteIds: string[] | null,
     outRoutePorts: (ReadonlyMap<string, Port> | undefined)[] | null,
-  ): Record<string, unknown> {
+  ): void {
     check(isPlainObject(raw), 'Invalid snapshot entity');
     const id = readId(raw.id);
     const attributes = raw.attributes;
@@ -825,24 +863,65 @@ export function validateSceneSnapshot(
       outRouteIds!.push(id);
       outRoutePorts!.push(portMap);
     }
-    return raw;
+    const kind = landmark ? readId(raw.kind) : undefined;
+    if (capture) {
+      // Only attributes remain live for copy-on-write edits. Reuse plain portless
+      // records, which make up most of a large scene, when no accessor can drift.
+      const source = raw as unknown as PackedNode;
+      const stable =
+        ports.length === 0 &&
+        Object.getOwnPropertyDescriptor(raw, 'id')?.value === id &&
+        Object.getOwnPropertyDescriptor(raw, 'containerId')?.value === containerId &&
+        Object.getOwnPropertyDescriptor(raw, 'ports')?.value === ports &&
+        (!landmark || Object.getOwnPropertyDescriptor(raw, 'kind')?.value === kind);
+      if (stable) {
+        if (landmark) {
+          landmarks.push(source as PackedLandmark);
+        } else {
+          nodes.push(source);
+        }
+      } else {
+        const capturedPorts = outPorts.get(outSlots.length - 1)?.ports ?? [];
+        const owner = containers[containerSlot]!.id;
+        if (kind !== undefined) {
+          landmarks.push({
+            id,
+            containerId: owner,
+            kind,
+            ports: capturedPorts,
+            get attributes() {
+              return source.attributes;
+            },
+          });
+        } else {
+          nodes.push({
+            id,
+            containerId: owner,
+            ports: capturedPorts,
+            get attributes() {
+              return source.attributes;
+            },
+          });
+        }
+      }
+    }
   }
   const nodeContainerSlots: number[] = [];
   const nodePorts = new Map<number, SnapshotPorts>();
   forEachDense(snapshot.nodes, 'snapshot nodes', (raw) => {
-    validateEntity(raw, nodeContainerSlots, nodePorts, routeNodeIds, routeNodePorts);
+    validateEntity(raw, false, nodeContainerSlots, nodePorts, routeNodeIds, routeNodePorts);
   });
   const landmarkContainerSlots: number[] = [];
   const landmarkPorts = new Map<number, SnapshotPorts>();
   forEachDense(snapshot.landmarks, 'snapshot landmarks', (raw) => {
-    const entity = validateEntity(
+    validateEntity(
       raw,
+      true,
       landmarkContainerSlots,
       landmarkPorts,
       routeLandmarkIds,
       routeLandmarkPorts,
     );
-    readId(entity.kind);
   });
   if (slots === null) {
     containerSlots.clear();
@@ -962,7 +1041,8 @@ export function validateSceneSnapshot(
     const chunkNodeCount = typedArrayLength(cols.entityIndex);
     chunkNodeCounts[i] = chunkNodeCount;
     nodeCount += chunkNodeCount;
-    chunkNodes.push(chunkNodeCount > 0 ? { ...cols } : null);
+    const capturedNodes = chunkNodeCount > 0 || capture ? { ...cols } : null;
+    chunkNodes.push(chunkNodeCount > 0 ? capturedNodes : null);
     chunkOriginBuffers.push(originBuf);
     chunkNodeBuffers.push(captureTableBuffers(nodeShared, cols));
 
@@ -971,7 +1051,23 @@ export function validateSceneSnapshot(
     const chunkLandmarkCount = typedArrayLength(cols.entityIndex);
     chunkLandmarkCounts[i] = chunkLandmarkCount;
     landmarkCount += chunkLandmarkCount;
-    chunkLandmarks.push(chunkLandmarkCount > 0 ? { ...cols } : null);
+    const capturedLandmarks = chunkLandmarkCount > 0 || capture ? { ...cols } : null;
+    chunkLandmarks.push(chunkLandmarkCount > 0 ? capturedLandmarks : null);
+    if (capture) {
+      chunks.push({
+        cellU,
+        cellV,
+        origin,
+        bounds: { ...chunkBounds },
+        geometryRevision,
+        attributeRevision,
+        nodes: capturedNodes!,
+        landmarks: capturedLandmarks!,
+        ground: groundTables[i]!,
+        corridors: corridorTables[i]!,
+        edges: edgeTables[i]!,
+      });
+    }
     chunkLandmarkBuffers.push(captureTableBuffers(landmarkShared, cols));
   }
   check(
@@ -1194,6 +1290,24 @@ export function validateSceneSnapshot(
     chunkNodeBuffers,
     chunkLandmarkBuffers,
     checkedBuffers,
+    ...(capture && {
+      sourceChunks: chunkList as unknown as Chunk[],
+      captured: {
+        schemaVersion,
+        geometryRevision,
+        origin: gridOrigin,
+        containers,
+        fragments,
+        nodes,
+        landmarks,
+        chunks,
+        leaves,
+        edges,
+        corridorIds,
+        corridorSpans,
+        edgeSpans,
+      },
+    }),
     ...(targetData ? { targets: targetData } : {}),
     ...(routing ? { routing } : {}),
   };

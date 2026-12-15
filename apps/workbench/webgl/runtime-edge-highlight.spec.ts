@@ -103,9 +103,23 @@ test('clears routing across progressive installation and restores it only on opt
     const invalid = { ...options, routing: true };
     const rejected = rejects(() => engine.setGraph(graph, invalid as typeof options));
     const preserved = engine.highlightedEdgeId;
+    const injected = {
+      ...options,
+      get routing() {
+        engine.setScene(scene, { ...options, routing: true });
+        engine.setEdgeHighlight('leaves');
+        return undefined;
+      },
+    };
+    engine.setGraph(graph, injected as typeof options);
+    const reentrant = engine.highlightedEdgeId;
     engine.setGraph(graph, options);
     const during = engine.highlightedEdgeId;
     const unavailable = rejects(() => engine.setEdgeHighlight('objects'));
+    engine.revokeGraph();
+    engine.setEdgeHighlight(null);
+    engine.setScene(null);
+    engine.setEdgeHighlight(null);
     engine.setScene(scene, options);
     const disabled = rejects(() => engine.setEdgeHighlight('objects'));
     pose(4);
@@ -117,6 +131,7 @@ test('clears routing across progressive installation and restores it only on opt
       shown,
       rejected,
       preserved,
+      reentrant,
       during,
       unavailable,
       disabled,
@@ -129,6 +144,7 @@ test('clears routing across progressive installation and restores it only on opt
     shown,
     rejected: true,
     preserved: 'objects',
+    reentrant: 'leaves',
     during: null,
     unavailable: true,
     disabled: true,
@@ -684,7 +700,9 @@ test('keeps addressed container surfaces aligned with the indexed ground rows', 
   const frames = await fixture.evaluate(({ scene, routing, sample }) => {
     const { engine, layout } = window.runtimeLab;
     const snapshot = layout.packScene(routing);
-    for (const { ground } of snapshot.chunks) {
+    for (const { ground, nodes, landmarks } of snapshot.chunks) {
+      Object.defineProperty(nodes.entityIndex, 'length', { value: 0 });
+      Object.defineProperty(landmarks.entityIndex, 'length', { value: 0 });
       Object.defineProperty(ground.fragmentIndex, Symbol.iterator, { value: () => [].values() });
       Object.defineProperty(ground.fragmentIndex, 'length', { value: 0 });
     }
@@ -1440,40 +1458,44 @@ test('keeps reentrant selection, attribute patch, disposal, and single-read moun
       const chunk = snapshot.chunks[0]!;
       const { ground } = chunk;
       let groundReads = 0;
-      let triggerOn = 0;
-      let triggered = false;
+      let armed = false;
+      const node = snapshot.nodes[0]!;
+      const { attributes } = node;
+      Object.defineProperty(node, 'attributes', {
+        get() {
+          if (armed) {
+            armed = false;
+            engine.setDebug({ footprint: true });
+          }
+          return attributes;
+        },
+      });
       Object.defineProperty(chunk, 'ground', {
         get() {
           groundReads++;
-          if (triggerOn > 0 && groundReads === triggerOn) {
-            triggerOn = 0;
-            triggered = true;
-            engine.setDebug({ footprint: true });
-          }
           return ground;
         },
       });
+      engine.setScene(null);
+      engine.setWorldPack(api.Prisms);
       engine.setScene(snapshot, { routing: true });
-      const lastRead = groundReads;
       engine.interaction.select('a');
       const before = sample().submittedInstances;
-      groundReads = 0;
-      triggerOn = lastRead;
+      armed = true;
       engine.setWorldPack(api.Prisms);
       const afterPack = sample().submittedInstances;
       engine.setDebug({});
       const afterClear = sample().submittedInstances;
       return {
-        triggered,
-        totalReads: groundReads,
-        lastRead,
+        triggered: !armed,
+        groundReads,
         before,
         afterPack,
         afterClear,
       };
     });
     expect(proof.triggered).toBe(true);
-    expect(proof.totalReads).toBe(proof.lastRead);
+    expect(proof.groundReads).toBe(1);
     expect(proof.afterPack).toBeGreaterThan(proof.before);
     expect(proof.afterClear).toBe(proof.before);
   }
