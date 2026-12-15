@@ -967,12 +967,16 @@ function roofMap(
   budget = paths[0]!,
   {
     short,
+    onlyLimit,
     heights = [28, 23, 29],
+    wide = [],
     maxInstances = 32_000,
     textSizes = {},
   }: {
     short?: keyof PyramidLimits;
+    onlyLimit?: keyof PyramidLimits;
     heights?: number[] | Record<string, number[]>;
+    wide?: string[];
     maxInstances?: number;
     textSizes?: Record<string, number>;
   } = {},
@@ -994,7 +998,7 @@ function roofMap(
         id: containerId + i,
         containerId,
         heightEnvelope,
-        footprint: [1, 1] as const,
+        footprint: [wide.includes(containerId + i) ? 2 : 1, 1] as const,
         attributes: { metric: 0, ...(i === 0 && size ? { text: 'x'.repeat(size) } : {}) },
       }));
     }),
@@ -1027,6 +1031,10 @@ function roofMap(
   }
   if (short) {
     cache[short]--;
+  }
+  if (onlyLimit) {
+    const other = onlyLimit === 'maxBytes' ? 'maxRecords' : 'maxBytes';
+    cache[other] = limits[other];
   }
   const { runtime, reads, reveal, hooks } = openCache(opened, packets, cache);
   const world = compileWorldPack(Prisms);
@@ -1106,6 +1114,80 @@ function roofMap(
     cache,
   };
 }
+
+function planEdge(axis: keyof PyramidLimits, maxInstances: number, parent = '') {
+  const heights = Array<number>(8).fill(4);
+  const map = roofMap(['A', parent + 'C', 'B'], 'A' + parent + 'B', {
+    onlyLimit: axis,
+    heights: { A: heights.slice(0, 4), B: heights, C: heights },
+    wide: ['A0', 'A1', 'A2', 'A3', 'B5', 'B6', 'B7', 'C0'],
+    maxInstances,
+  });
+  map.camera.setViewMode('plan');
+  map.camera.resize(640, 440);
+  return map;
+}
+
+it.each([
+  { axis: 'maxBytes', centerU: 37.1, maxInstances: 37, retry: true },
+  { axis: 'maxRecords', centerU: 37.1, maxInstances: 37, retry: true },
+  { axis: 'maxBytes', centerU: 37.9, maxInstances: 36, retry: false },
+] as const)(
+  'revisits an evicted step only when its reserve falls ($axis, retry $retry)',
+  async ({ axis, centerU, maxInstances, retry }) => {
+    const { camera, frame, reply, requests, finish, runtime } = planEdge(axis, maxInstances);
+    camera.flyTo({ centerU, centerV: 24, zoom: 10 }, 0);
+    // C evicts B while A is pending. Neither rejected step changes the price.
+    for (const name of 'BCA') {
+      expect(frame().count).toBe(33);
+      await reply(name);
+    }
+    expect(requests()).toBe('BAC');
+    // Opening A still costs 33. At the left edge its reserve drops from
+    // two to one, allowing B to fit at 36 + 1. Outside the band it stays zero.
+    const opened = frame();
+    expect(opened.count).toBe(33);
+    expect(opened.view.targets.visible('A1')).toBe(true);
+    const shown = await finish();
+    expect(shown.view.targets.visible('B1')).toBe(retry);
+    expect(shown.view.visibleInstances).toBe(retry ? 7 : 2);
+    expect(requests()).toBe(retry ? 'BACB' : 'BAC');
+    expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, evictions: retry ? 2 : 1 });
+  },
+);
+
+it.each([
+  { centerU: 37.1, centerV: 31.5, maxInstances: 39, before: 38, after: 38 },
+  { centerU: 32, centerV: 32.5, maxInstances: 40, before: 36, after: 35 },
+])(
+  'keeps a clipped child ruled out when a neighbor gets cheaper at $maxInstances',
+  async ({ centerU, centerV, maxInstances, before, after }) => {
+    const { camera, frame, reply, requests, finish, runtime, id } = planEdge(
+      'maxBytes',
+      maxInstances,
+      'P',
+    );
+    camera.flyTo({ centerU, centerV, zoom: 10 }, 0);
+    frame();
+    await reply('P');
+    frame();
+    await reply('C');
+    // C has no visible rows. B evicts it, then fails on price alone.
+    expect(frame().choice.deferredExpansions).toBe(0);
+    expect(runtime.parts.has(id('C'))).toBe(false);
+    await reply('B');
+    const rejected = frame();
+    expect(rejected.count).toBe(before);
+    expect(rejected.choice.deferredExpansions).toBe(1);
+    const reads = requests();
+    await reply('A');
+    const shown = await finish();
+    expect(shown.count).toBe(after);
+    expect(shown.view.targets.visible('A1')).toBe(true);
+    expect(requests()).toBe(reads);
+    expect(runtime.detail()).toMatchObject({ pending: 0, failed: 0, evictions: 1 });
+  },
+);
 
 it.each([false, true])(
   'finishes the only visible roof before a competing probe can evict its parent (opening %s)',

@@ -1,5 +1,5 @@
 import { check } from '../guards.js';
-import type { RoofCoverage } from './selector.js';
+import type { ProbeConditions } from './selector.js';
 import { openPyramidPart } from '../layout/pyramid-codec.js';
 import { keys, samePyramidVersion, snapshotPyramidVersion } from '../layout/pyramid-format.js';
 import type {
@@ -47,7 +47,7 @@ export interface PyramidCache {
     demand: Iterable<number>,
     selection: Iterable<string>,
     demandKey: string | number,
-    coverage?: RoofCoverage,
+    coverage?: ProbeConditions,
   ): void;
   select(ids: Iterable<string>): void;
   resolve(
@@ -84,6 +84,7 @@ const VISIBLE_READS = 3;
 interface ProbeStep {
   readonly needs: readonly Charge[];
   readonly roof?: number;
+  readonly priceRevision?: number;
   readonly retry?: readonly Charge[];
   readonly children?: ReadonlyMap<number, ProbeStep>;
 }
@@ -117,7 +118,8 @@ export function createPyramidCache(
   const collapsed = new Map<number, number[]>();
   const blocked = new Set<number>();
   const frontier = new Map<number, ProbeStep>();
-  const waitingForRoof = new Set<number>();
+  const deferred = new Map<number, 'roof' | 'price'>();
+  let priceRevision = 0;
   let soleRoof: number | null = null;
   const used = new Set<number>();
   const demand = new Set<number>();
@@ -188,6 +190,8 @@ export function createPyramidCache(
     const needs: Charge[] = [];
     const retry: Charge[] = [];
     let children: Map<number, ProbeStep> | undefined;
+    const refusal = deferred.get(id);
+    let priced = refusal === 'price';
     for (const entry of part.children) {
       const { ref } = entry;
       const child = ref.partId;
@@ -205,6 +209,7 @@ export function createPyramidCache(
       const probe = frontier.get(child);
       if (probe) {
         (children ??= new Map()).set(child, probe);
+        priced ||= probe.priceRevision !== undefined;
         frontier.delete(child);
         for (const need of probe.needs) {
           addNeed(
@@ -232,19 +237,24 @@ export function createPyramidCache(
     }
     // A settled subtree costs one negative result. While a price, retry
     // or sole roof can still reopen it, keep its completed siblings too.
-    const roof = soleRoof !== null && waitingForRoof.has(id) ? soleRoof : undefined;
+    const roof = soleRoof !== null && refusal === 'roof' ? soleRoof : undefined;
     frontier.set(id, {
       needs,
       ...(roof !== undefined && { roof }),
+      ...(priced && { priceRevision }),
       ...(retry.length && { retry }),
-      ...(children && (needs.length || retry.length || roof !== undefined) && { children }),
+      ...(children &&
+        (needs.length || retry.length || priced || roof !== undefined) && { children }),
     });
   }
 
   // Activate one edge at a time as its parent comes back. Deeper probes
   // can stay collapsed until a request reaches them.
   function restoreProbe(id: number, probe: ProbeStep): void {
-    if (probe.roof !== undefined && probe.roof !== soleRoof) {
+    if (
+      (probe.roof !== undefined && probe.roof !== soleRoof) ||
+      (probe.priceRevision !== undefined && probe.priceRevision !== priceRevision)
+    ) {
       // The packet itself is eligible now. Keep any unrelated results
       // below it until it reopens, including siblings of a failed read.
       if (probe.children) {
@@ -261,6 +271,7 @@ export function createPyramidCache(
         needs,
         ...(probe.children && { children: probe.children }),
         ...(probe.roof !== undefined && { roof: probe.roof }),
+        ...(probe.priceRevision !== undefined && { priceRevision: probe.priceRevision }),
       });
     } else {
       frontier.set(id, probe);
@@ -708,7 +719,7 @@ export function createPyramidCache(
     wanted: Iterable<number>,
     selection: Iterable<string>,
     key: string | number,
-    coverage?: RoofCoverage,
+    coverage?: ProbeConditions,
   ): void {
     if (disposed) {
       return;
@@ -718,19 +729,25 @@ export function createPyramidCache(
     if (key !== lastKey) {
       lastKey = key;
       frontier.clear();
-    } else if (previousRoof !== null && previousRoof !== soleRoof) {
-      // An independent roof can make a previously empty replacement safe
-      // even when the frame got more expensive. Keep unrelated refusals.
+    } else if (coverage?.cheaper || (previousRoof !== null && previousRoof !== soleRoof)) {
+      // Restore only the edges whose refusal no longer holds. The revision
+      // also reaches deferred descendants when a collapsed parent reopens.
+      if (coverage?.cheaper) {
+        priceRevision++;
+      }
       for (const [id, probe] of frontier) {
-        if (probe.roof !== undefined) {
+        if (probe.roof !== undefined || probe.priceRevision !== undefined) {
           restoreProbe(id, probe);
         }
       }
     }
-    waitingForRoof.clear();
+    deferred.clear();
     if (coverage) {
       for (const id of coverage.waiting) {
-        waitingForRoof.add(id);
+        deferred.set(id, 'roof');
+      }
+      for (const id of coverage.deferred) {
+        deferred.set(id, 'price');
       }
     }
     used.clear();
@@ -961,7 +978,7 @@ export function createPyramidCache(
     failed.clear();
     collapsed.clear();
     frontier.clear();
-    waitingForRoof.clear();
+    deferred.clear();
     selected.clear();
     lastError = null;
     reported = null;

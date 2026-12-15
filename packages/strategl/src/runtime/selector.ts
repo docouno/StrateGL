@@ -53,6 +53,7 @@ export interface Selection {
   readonly focusRegion: number;
   readonly focusRevision: number;
   readonly cost: number;
+  readonly bandCost: number;
   readonly requiredInstances: number | null;
   readonly deferredExpansions: number;
   /** Root plus children examined for replacement, before viewport rejection. */
@@ -70,6 +71,7 @@ function buffer(size: number) {
     focusRegion: -1,
     focusRevision: -1,
     cost: 0,
+    bandCost: 0,
     requiredInstances: null as number | null,
     deferredExpansions: 0,
     visited: 0,
@@ -87,6 +89,8 @@ export function remapSelection(
   const mapped = buffer(model.regions.length);
   mapped.focusRegion = previous.focusRegion < 0 ? -1 : remap(previous.focusRegion);
   mapped.focusRevision = previous.focusRevision;
+  mapped.cost = previous.cost;
+  mapped.bandCost = previous.bandCost;
   const shown = previous.active.length > 0;
   const destination = shown ? mapped.active : mapped.held;
   for (const old of shown ? previous.active : previous.held) {
@@ -361,15 +365,17 @@ function replacement(region: SummaryRegion, current: number): number {
   return current === COARSE ? FULL : region.children.length ? OPEN : COARSE;
 }
 
-/** An otherwise eligible probe may remove the only visible summary.
- * Its rejection lasts only while that same summary supplies all coverage. */
-export interface RoofCoverage {
+/** A cheaper frame and an independent roof can each unblock a different
+ * set of evicted probes. Neither changes a negative visibility test. */
+export interface ProbeConditions {
   readonly sole: number | null;
   readonly waiting: readonly number[];
+  readonly cheaper: boolean;
+  readonly deferred: readonly number[];
 }
 
 export interface Selector {
-  readonly coverage: RoofCoverage;
+  readonly coverage: ProbeConditions;
   /** Unopened parts on the visible frontier in the same order as refinements. */
   readonly demand: readonly number[];
   readonly focusDeferred: boolean;
@@ -405,7 +411,12 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
   const volumeDelta = new Int32Array(precomputed ? size : 0);
   const probed = new Uint8Array(precomputed ? size : 0);
   const waiting: number[] = [];
-  const coverage = { sole: null as number | null, waiting };
+  const coverage = {
+    sole: null as number | null,
+    waiting,
+    cheaper: false,
+    deferred: [] as number[],
+  };
   const prefix = new Uint32Array(precomputed ? size : 0);
   const touched: number[] = [];
   const demand: number[] = [];
@@ -432,7 +443,7 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     if (result.missing.size) {
       result.missing.clear();
     }
-    result.cost = result.deferredExpansions = 0;
+    result.cost = result.bandCost = result.deferredExpansions = 0;
     result.requiredInstances = null;
     result.focusRevision = focus.revision;
     result.focusRegion = -1;
@@ -440,6 +451,8 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
     demand.length = 0;
     waiting.length = 0;
     coverage.sole = null;
+    coverage.cheaper = false;
+    coverage.deferred.length = 0;
     for (const i of touched) {
       prefix[i] = 0;
     }
@@ -835,9 +848,14 @@ export function createSelector(index: TargetIndex, model: RuntimeSummaryTree): S
       if (level[i] !== OPEN) {
         focusDeferred ||= queue.priority[i] === 0;
         result.deferredExpansions++;
+        if (precomputed) {
+          coverage.deferred.push(regions[i]!.partId!);
+        }
       }
     }
     result.cost = cost;
+    result.bandCost = cost + reserve;
+    coverage.cheaper = !!previous && (cost < previous.cost || result.bandCost < previous.bandCost);
     return result;
   }
 

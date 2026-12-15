@@ -24,7 +24,7 @@ import { createRegionView, type RegionView } from './region-view.js';
 import {
   createSelector,
   remapSelection,
-  type RoofCoverage,
+  type ProbeConditions,
   type RuntimeSummaryTree,
   type Selection,
 } from './selector.js';
@@ -955,7 +955,7 @@ export function createLodFrame(
     get history(): LodHistory | undefined {
       return committed && { model, selection: committed, transition: transition.history, probe };
     },
-    get coverage(): RoofCoverage {
+    get coverage(): ProbeConditions {
       return selector.coverage;
     },
     get demandKey(): number {
@@ -1026,11 +1026,9 @@ export function createLodFrame(
         surfaceMargin,
         prior?.refused ? prior : undefined,
       );
-      // A cheaper cut can admit an earlier refusal. The first visible
-      // roof can also make a previously empty sibling eligible.
-      demandKey =
-        (probe?.revision ?? 0) +
-        Number(!prior || choice.cost < prior.cost || (!prior.cost && choice.cost > 0));
+      // The first visible roof changes which paths may be explored.
+      // Later price changes only affect probes that exceeded the budget.
+      demandKey = (probe?.revision ?? 0) + Number(!prior || (!prior.cost && choice.cost > 0));
       step = transition.prepare(camera, choice, now, reduced);
       if (
         step &&
